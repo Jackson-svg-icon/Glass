@@ -1,0 +1,819 @@
+/* SPDX-License-Identifier: MIT */
+#include "AppleBcmWifiScanCore.h"
+
+#include <string.h>
+
+/*
+ * Sanity on the derived sizes, so a bad edit to one of the layout constants
+ * fails the build rather than the firmware.
+ */
+_Static_assert(APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET == 72u,
+               "escan channel_list no longer starts at +72");
+_Static_assert(APPLE_BCM_WIFI_ESCAN_REQUEST_MAX_BYTES == 344u,
+               "escan request worst case changed");
+_Static_assert(APPLE_BCM_WIFI_ESCAN_ABORT_BYTES == 74u,
+               "escan abort payload size changed");
+_Static_assert(APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES == 36u,
+               "802.11 beacon header + fixed body is 24 + 12 bytes");
+
+/* ------------------------------------------------------------------ */
+/* Little-endian primitives. Everything on this wire is little-endian, */
+/* including the 802.11 fixed fields in the synthesized beacon.        */
+/* ------------------------------------------------------------------ */
+
+static uint16_t
+AppleBcmScanReadLe16(const uint8_t *Bytes)
+{
+    return (uint16_t)((uint16_t)Bytes[0] | (uint16_t)((uint16_t)Bytes[1] << 8));
+}
+
+static uint32_t
+AppleBcmScanReadLe32(const uint8_t *Bytes)
+{
+    return (uint32_t)Bytes[0] | ((uint32_t)Bytes[1] << 8) |
+           ((uint32_t)Bytes[2] << 16) | ((uint32_t)Bytes[3] << 24);
+}
+
+static void
+AppleBcmScanWriteLe16(uint8_t *Bytes, uint16_t Value)
+{
+    Bytes[0] = (uint8_t)(Value & 0xffu);
+    Bytes[1] = (uint8_t)((Value >> 8) & 0xffu);
+}
+
+static void
+AppleBcmScanWriteLe32(uint8_t *Bytes, uint32_t Value)
+{
+    Bytes[0] = (uint8_t)(Value & 0xffu);
+    Bytes[1] = (uint8_t)((Value >> 8) & 0xffu);
+    Bytes[2] = (uint8_t)((Value >> 16) & 0xffu);
+    Bytes[3] = (uint8_t)((Value >> 24) & 0xffu);
+}
+
+/* ------------------------------------------------------------------ */
+/* A. The escan request.                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The default parameter block brcmf_scan_param_set_defaults() writes
+ * (scan_param.c:14-26), laid into an already-zeroed buffer whose scan
+ * parameters start at ParamsBase:
+ *
+ *     eth_broadcast_addr(bssid);          scan_param.c:19
+ *     bss_type    = DOT11_BSSTYPE_ANY;    scan_param.c:20
+ *     channel_num = 0;                    scan_param.c:21
+ *     nprobes = active_time = passive_time = home_time = -1;
+ *                                         scan_param.c:22-25
+ *
+ * scan_type is deliberately not touched here: upstream leaves it at the
+ * kzalloc zero and only assigns it later (scan_param.c:165), and zero is
+ * BRCMF_SCANTYPE_ACTIVE (fwil_types.h:61) anyway.
+ */
+static void
+AppleBcmWifiWriteScanDefaults(uint8_t *ParamsBase)
+{
+    memset(ParamsBase + 0, 0, 36);   /* ssid_le: len 0, SSID all zero */
+    memset(ParamsBase + 36, 0xff, 6); /* bssid: broadcast */
+    ParamsBase[42] = (uint8_t)APPLE_BCM_WIFI_DOT11_BSSTYPE_ANY;
+    ParamsBase[43] = (uint8_t)APPLE_BCM_WIFI_SCANTYPE_ACTIVE;
+    AppleBcmScanWriteLe32(ParamsBase + 44, 0xffffffffu); /* nprobes      */
+    AppleBcmScanWriteLe32(ParamsBase + 48, 0xffffffffu); /* active_time  */
+    AppleBcmScanWriteLe32(ParamsBase + 52, 0xffffffffu); /* passive_time */
+    AppleBcmScanWriteLe32(ParamsBase + 56, 0xffffffffu); /* home_time    */
+    AppleBcmScanWriteLe32(ParamsBase + 60, 0u);          /* channel_num  */
+}
+
+static void
+AppleBcmWifiWriteEscanHeader(uint8_t *Buffer, uint16_t Action, uint16_t SyncId)
+{
+    AppleBcmScanWriteLe32(Buffer + 0, APPLE_BCM_WIFI_ESCAN_VERSION);
+    AppleBcmScanWriteLe16(Buffer + 4, Action);
+    AppleBcmScanWriteLe16(Buffer + 6, SyncId);
+}
+
+size_t
+AppleBcmWifiBuildEscanRequest(const struct apple_bcm_wifi_scan_request *Request,
+                              uint8_t *Buffer, size_t BufferCapacity)
+{
+    size_t channelBytes;
+    size_t ssidOffset;
+    size_t total;
+    size_t i;
+    uint8_t *params;
+    int bssidIsZero;
+
+    if (Request == NULL || Buffer == NULL) {
+        return 0;
+    }
+    /* sync_id is __le16 on the wire (fwil_types.h:569); anything wider would
+     * be silently truncated and would never match the echoed result. */
+    if (Request->sync_id > 0xffffu) {
+        return 0;
+    }
+    if (Request->ssid_count > APPLE_BCM_WIFI_SCAN_MAX_SSIDS) {
+        return 0;
+    }
+    if (Request->channel_count > APPLE_BCM_WIFI_SCAN_MAX_CHANNELS) {
+        return 0;
+    }
+    for (i = 0; i < Request->ssid_count; i++) {
+        if (Request->ssids[i].length > 32u) {
+            return 0;
+        }
+    }
+    for (i = 0; i < Request->channel_count; i++) {
+        /* A zero chanspec means channel 0, which does not exist in any band.
+         * It is the signature of an uninitialised array, and the firmware
+         * would either reject the whole scan or dwell on nothing. */
+        if (Request->channels[i] == 0u) {
+            return 0;
+        }
+    }
+
+    channelBytes = (size_t)Request->channel_count * 2u;
+    /* roundup(offsetof(channel_list) + 2 * n_channels, sizeof(u32)),
+     * scan_param.c:140 and :153-156. The offset itself is already 4-aligned,
+     * so rounding the channel bytes up is the same arithmetic. */
+    ssidOffset = APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET +
+                 ((channelBytes + 3u) & ~(size_t)3u);
+    total = ssidOffset +
+            ((size_t)Request->ssid_count * APPLE_BCM_WIFI_SSID_LE_BYTES);
+    if (total > BufferCapacity) {
+        return 0;
+    }
+
+    memset(Buffer, 0, total);
+    AppleBcmWifiWriteEscanHeader(
+        Buffer, (uint16_t)APPLE_BCM_WIFI_ESCAN_ACTION_START,
+        (uint16_t)Request->sync_id);
+
+    params = Buffer + APPLE_BCM_WIFI_ESCAN_HEADER_BYTES;
+    AppleBcmWifiWriteScanDefaults(params);
+
+    bssidIsZero = 1;
+    for (i = 0; i < 6u; i++) {
+        if (Request->bssid[i] != 0u) {
+            bssidIsZero = 0;
+        }
+    }
+    if (!bssidIsZero) {
+        memcpy(params + 36, Request->bssid, 6);
+    }
+
+    /* scan_type: from the caller, not inferred from the SSID count. See the
+     * header for why this diverges from scan_param.c:161-163. */
+    params[43] = Request->active ? (uint8_t)APPLE_BCM_WIFI_SCANTYPE_ACTIVE
+                                 : (uint8_t)APPLE_BCM_WIFI_SCANTYPE_PASSIVE;
+
+    /* channel_num: SSID count in the high 16 bits, channel count in the low
+     * 16 (scan_param.c:167-169, fwil_types.h:56-57). */
+    {
+        uint32_t channelNum =
+            ((uint32_t)Request->ssid_count)
+            << APPLE_BCM_WIFI_SCAN_NSSID_SHIFT;
+
+        channelNum |= (uint32_t)Request->channel_count &
+                      APPLE_BCM_WIFI_SCAN_COUNT_MASK;
+        AppleBcmScanWriteLe32(params + 60, channelNum);
+    }
+
+    for (i = 0; i < Request->channel_count; i++) {
+        AppleBcmScanWriteLe16(
+            Buffer + APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET + (i * 2u),
+            Request->channels[i]);
+    }
+
+    /* The SSID array follows the (padded) channel list, one 36-byte
+     * brcmf_ssid_le each (scan_param.c:42-60, fwil_types.h:394-397). */
+    for (i = 0; i < Request->ssid_count; i++) {
+        uint8_t *entry = Buffer + ssidOffset +
+                         (i * APPLE_BCM_WIFI_SSID_LE_BYTES);
+        AppleBcmScanWriteLe32(entry, (uint32_t)Request->ssids[i].length);
+        memcpy(entry + 4, Request->ssids[i].ssid, Request->ssids[i].length);
+    }
+
+    return total;
+}
+
+size_t
+AppleBcmWifiBuildEscanAbort(uint32_t SyncId, uint8_t *Buffer,
+                            size_t BufferCapacity)
+{
+    uint8_t *params;
+
+    if (Buffer == NULL || SyncId > 0xffffu) {
+        return 0;
+    }
+    if (BufferCapacity < APPLE_BCM_WIFI_ESCAN_ABORT_BYTES) {
+        return 0;
+    }
+
+    memset(Buffer, 0, APPLE_BCM_WIFI_ESCAN_ABORT_BYTES);
+    AppleBcmWifiWriteEscanHeader(Buffer,
+                                 (uint16_t)APPLE_BCM_WIFI_ESCAN_ACTION_ABORT,
+                                 (uint16_t)SyncId);
+
+    params = Buffer + APPLE_BCM_WIFI_ESCAN_HEADER_BYTES;
+    AppleBcmWifiWriteScanDefaults(params);
+
+    /* scan_param.c:128-130: channel_num = 1 and a single channel_list[0] of
+     * -1 is what tells the firmware to stop rather than to scan. */
+    AppleBcmScanWriteLe32(params + 60, 1u);
+    AppleBcmScanWriteLe16(Buffer + APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET,
+                          0xffffu);
+
+    return APPLE_BCM_WIFI_ESCAN_ABORT_BYTES;
+}
+
+/* ------------------------------------------------------------------ */
+/* B. Chanspecs.                                                      */
+/* ------------------------------------------------------------------ */
+
+uint16_t
+AppleBcmWifiChanspecFromChannel(uint32_t ChannelNumber, uint32_t BandGhz)
+{
+    uint16_t band;
+
+    if (ChannelNumber == 0u ||
+        ChannelNumber > APPLE_BCM_WIFI_CHSPEC_CHAN_MASK) {
+        return 0;
+    }
+
+    switch (BandGhz) {
+    case 2u:
+        /* brcmu_wifi.h:27-28, CH_MIN_2G_CHANNEL / CH_MAX_2G_CHANNEL. This is
+         * the one band whose extent is fixed by the spec, and the d11n
+         * encoder picks the band from exactly this bound (d11.c:54-57). */
+        if (ChannelNumber > 14u) {
+            return 0;
+        }
+        band = APPLE_BCM_WIFI_CHSPEC_BAND_2G;
+        break;
+    case 5u:
+        band = APPLE_BCM_WIFI_CHSPEC_BAND_5G;
+        break;
+    case 6u:
+        /* 6 GHz tops out at channel 233 (5950 + 5 * 233 = 7115 MHz). */
+        if (ChannelNumber > 233u) {
+            return 0;
+        }
+        band = APPLE_BCM_WIFI_CHSPEC_BAND_6G;
+        break;
+    default:
+        return 0;
+    }
+
+    /* d11.c:82-103: channel in bits 0-7, sideband 0 (SB_L, forced for a
+     * 20 MHz channel at d11.c:79-80), BW_20, then the band bits. */
+    return (uint16_t)((uint16_t)ChannelNumber | APPLE_BCM_WIFI_CHSPEC_BW_20 |
+                      band);
+}
+
+int
+AppleBcmWifiChanspecDecode(uint16_t Chanspec, uint32_t *ChannelNumber,
+                           uint32_t *BandGhz, uint32_t *WidthMhz)
+{
+    /* Control-channel offsets from the centre channel, in channel-number
+     * units of 5 MHz: CH_10MHZ_APART 2, CH_30MHZ_APART 6, CH_50MHZ_APART 10,
+     * CH_70MHZ_APART 14 (brcmu_wifi.h:21-25). */
+    static const int32_t sb80[4] = {-6, -2, 2, 6};
+    static const int32_t sb160[8] = {-14, -10, -6, -2, 2, 6, 10, 14};
+
+    uint32_t centre;
+    uint32_t sideband;
+    uint32_t band;
+    uint32_t width;
+    int32_t delta;
+    int32_t control;
+
+    centre = (uint32_t)(Chanspec & APPLE_BCM_WIFI_CHSPEC_CHAN_MASK);
+    if (centre == 0u) {
+        return 0;
+    }
+    sideband = (uint32_t)((Chanspec & APPLE_BCM_WIFI_CHSPEC_SB_MASK) >>
+                          APPLE_BCM_WIFI_CHSPEC_SB_SHIFT);
+
+    /* d11.c:245-260. The 4G code (brcmu_d11.h:103) has no meaning on this
+     * part and is refused rather than guessed at. */
+    switch ((uint32_t)(Chanspec & APPLE_BCM_WIFI_CHSPEC_BAND_MASK)) {
+    case APPLE_BCM_WIFI_CHSPEC_BAND_2G:
+        band = 2u;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_BAND_5G:
+        band = 5u;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_BAND_6G:
+        band = 6u;
+        break;
+    default:
+        return 0;
+    }
+
+    /* d11.c:157-243. */
+    switch ((uint32_t)(Chanspec & APPLE_BCM_WIFI_CHSPEC_BW_MASK)) {
+    case APPLE_BCM_WIFI_CHSPEC_BW_20:
+        /* d11.c:158-161 sets sb = SB_NONE and never reads the field, so a
+         * non-zero sideband on a 20 MHz chanspec is ignored, not refused. */
+        width = 20u;
+        delta = 0;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_BW_40:
+        width = 40u;
+        if (sideband == 0u) {            /* BRCMU_CHSPEC_D11AC_SB_L */
+            delta = -2;
+        } else if (sideband == 1u) {     /* BRCMU_CHSPEC_D11AC_SB_U */
+            delta = 2;
+        } else {
+            return 0;                    /* d11.c:171-175 WARN path */
+        }
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_BW_80:
+        width = 80u;
+        if (sideband > 3u) {
+            return 0;                    /* d11.c:194-199 WARN path */
+        }
+        delta = sb80[sideband];
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_BW_160:
+        width = 160u;
+        /* sideband is 0-7 by construction of the 3-bit mask. */
+        delta = sb160[sideband];
+        break;
+    default:
+        /* 10 MHz, 80+80 and 320 MHz all land here, as they do in
+         * brcmu_d11ac_decchspec's default (d11.c:237-243). */
+        return 0;
+    }
+
+    control = (int32_t)centre + delta;
+    if (control < 1 || control > 255) {
+        return 0;
+    }
+
+    if (ChannelNumber != NULL) {
+        *ChannelNumber = (uint32_t)control;
+    }
+    if (BandGhz != NULL) {
+        *BandGhz = band;
+    }
+    if (WidthMhz != NULL) {
+        *WidthMhz = width;
+    }
+    return 1;
+}
+
+uint32_t
+AppleBcmWifiChannelToFrequencyMhz(uint32_t ChannelNumber, uint32_t BandGhz)
+{
+    switch (BandGhz) {
+    case 2u:
+        if (ChannelNumber == 14u) {
+            return 2484u;
+        }
+        if (ChannelNumber >= 1u && ChannelNumber <= 13u) {
+            return 2407u + (ChannelNumber * 5u);
+        }
+        return 0u;
+    case 5u:
+        if (ChannelNumber == 0u || ChannelNumber > 255u) {
+            return 0u;
+        }
+        if (ChannelNumber >= 182u && ChannelNumber <= 196u) {
+            return 4000u + (ChannelNumber * 5u);
+        }
+        return 5000u + (ChannelNumber * 5u);
+    case 6u:
+        if (ChannelNumber == 2u) {
+            return 5935u;
+        }
+        if (ChannelNumber >= 1u && ChannelNumber <= 233u) {
+            return 5950u + (ChannelNumber * 5u);
+        }
+        return 0u;
+    default:
+        return 0u;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* C. Escan results.                                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Decodes one brcmf_bss_info_le at Bss, of which Available bytes remain
+ * inside the reported buflen. Returns 1 and fills *Out and *RecordLength on
+ * success; on any inconsistency returns 0 having written neither. Field
+ * offsets are the table in AppleBcmWifiScanCore.h.
+ */
+static int
+AppleBcmWifiDecodeBssInfo(const uint8_t *Bss, size_t Available,
+                          struct apple_bcm_wifi_bss *Out,
+                          uint32_t *RecordLength)
+{
+    uint32_t recordLength;
+    uint32_t ieLength;
+    uint16_t ieOffset;
+    uint16_t chanspec;
+    uint16_t rssiRaw;
+    uint8_t ssidLength;
+    uint8_t controlChannel;
+    uint32_t band;
+    uint32_t channel;
+    uint32_t frequency;
+
+    if (Available < APPLE_BCM_WIFI_BSS_INFO_MIN_FIXED) {
+        return 0;
+    }
+
+    /* fwil_types.h:325: length covers the record from `version` through the
+     * IEs, and is what the vector is walked by (cfg80211.c:3615-3620). */
+    recordLength = AppleBcmScanReadLe32(Bss + 4);
+    if (recordLength < APPLE_BCM_WIFI_BSS_INFO_MIN_FIXED ||
+        recordLength > APPLE_BCM_WIFI_BSS_INFO_MAX ||
+        recordLength > Available) {
+        return 0;
+    }
+
+    ssidLength = Bss[18];
+    if (ssidLength > 32u) {
+        return 0;
+    }
+
+    ieOffset = AppleBcmScanReadLe16(Bss + 116);
+    ieLength = AppleBcmScanReadLe32(Bss + 120);
+    /* An ie_offset inside the fixed fields would make the IE blob alias the
+     * very bytes decoded above, which no firmware means and which would let a
+     * crafted record dictate what this parser reports. */
+    if ((uint32_t)ieOffset < APPLE_BCM_WIFI_BSS_INFO_MIN_FIXED ||
+        (uint32_t)ieOffset > recordLength ||
+        ieLength > (recordLength - (uint32_t)ieOffset)) {
+        return 0;
+    }
+
+    chanspec = AppleBcmScanReadLe16(Bss + 72);
+
+    /* cfg80211.c:3250-3255. Note this takes the band straight from the two
+     * band bits and, unlike AppleBcmWifiChanspecDecode, falls through to
+     * 2.4 GHz for the reserved 4G code -- because that is what the reference
+     * driver's if/else-if/else chain does, and a BSS is better reported on a
+     * wrong band than dropped. */
+    switch ((uint32_t)(chanspec & APPLE_BCM_WIFI_CHSPEC_BAND_MASK)) {
+    case APPLE_BCM_WIFI_CHSPEC_BAND_6G:
+        band = 6u;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_BAND_5G:
+        band = 5u;
+        break;
+    default:
+        band = 2u;
+        break;
+    }
+
+    /* cfg80211.c:3242-3247: prefer the firmware's own ctl_ch, and only decode
+     * the chanspec when it is zero. */
+    controlChannel = Bss[88];
+    if (controlChannel != 0u) {
+        channel = controlChannel;
+    } else if (!AppleBcmWifiChanspecDecode(chanspec, &channel, NULL, NULL)) {
+        /* decchspec WARNs and leaves control_ch_num at the centre channel
+         * (d11.c:154-155) rather than failing; match that here. */
+        channel = (uint32_t)(chanspec & APPLE_BCM_WIFI_CHSPEC_CHAN_MASK);
+    }
+
+    frequency = AppleBcmWifiChannelToFrequencyMhz(channel, band);
+    if (frequency == 0u) {
+        /* cfg80211.c:3258-3269 skips such a BSS rather than reporting a
+         * zero-frequency channel. */
+        return 0;
+    }
+
+    memcpy(Out->bssid, Bss + 8, 6);
+    memset(Out->ssid, 0, sizeof(Out->ssid));
+    memcpy(Out->ssid, Bss + 19, ssidLength);
+    Out->ssid_length = ssidLength;
+
+    /* fwil_types.h:342: RSSI is a signed dBm value carried in a __le16.
+     * Sign-extended by hand so the result does not depend on the host's
+     * conversion of an out-of-range unsigned to a signed type. */
+    rssiRaw = AppleBcmScanReadLe16(Bss + 78);
+    Out->rssi_dbm = ((rssiRaw & 0x8000u) != 0u)
+                        ? ((int32_t)rssiRaw - 65536)
+                        : (int32_t)rssiRaw;
+
+    Out->beacon_interval = AppleBcmScanReadLe16(Bss + 14);
+    Out->capability = AppleBcmScanReadLe16(Bss + 16);
+    Out->chanspec = chanspec;
+    Out->channel_number = channel;
+    Out->band_ghz = band;
+    Out->frequency_mhz = frequency;
+    Out->ie_offset = ieOffset;
+    Out->ie_length = (uint16_t)ieLength;
+    Out->ies = (ieLength != 0u) ? (Bss + ieOffset) : NULL;
+
+    *RecordLength = recordLength;
+    return 1;
+}
+
+/*
+ * Validates the 12-byte brcmf_escan_result_le header (fwil_types.h:578-584)
+ * against the event payload, mirroring cfg80211.c:3561-3576.
+ */
+static int
+AppleBcmWifiDecodeEscanHeader(const uint8_t *Payload, size_t Length,
+                              uint32_t *BufferLength, uint32_t *SyncId,
+                              uint16_t *BssCount)
+{
+    uint32_t bufferLength;
+
+    if (Payload == NULL) {
+        return 0;
+    }
+    if (Length < APPLE_BCM_WIFI_ESCAN_RESULT_FIXED_BYTES) {
+        return 0;
+    }
+
+    bufferLength = AppleBcmScanReadLe32(Payload + 0);
+    if (bufferLength < APPLE_BCM_WIFI_ESCAN_RESULT_FIXED_BYTES ||
+        bufferLength > APPLE_BCM_WIFI_ESCAN_BUF_MAX ||
+        (size_t)bufferLength > Length) {
+        return 0;
+    }
+
+    *BufferLength = bufferLength;
+    *SyncId = AppleBcmScanReadLe16(Payload + 8);
+    *BssCount = AppleBcmScanReadLe16(Payload + 10);
+    return 1;
+}
+
+int
+AppleBcmWifiParseEscanResultAt(const uint8_t *Payload, size_t Length,
+                               uint32_t Index, struct apple_bcm_wifi_bss *Out)
+{
+    struct apple_bcm_wifi_bss scratch;
+    uint32_t bufferLength;
+    uint32_t syncId;
+    uint16_t bssCount;
+    size_t offset;
+    uint32_t i;
+
+    if (Out == NULL) {
+        return 0;
+    }
+    if (!AppleBcmWifiDecodeEscanHeader(Payload, Length, &bufferLength, &syncId,
+                                       &bssCount)) {
+        return 0;
+    }
+    if (Index >= (uint32_t)bssCount) {
+        return 0;
+    }
+
+    offset = APPLE_BCM_WIFI_ESCAN_RESULT_FIXED_BYTES;
+    for (i = 0; i <= Index; i++) {
+        uint32_t recordLength = 0;
+
+        if (offset >= (size_t)bufferLength) {
+            return 0;
+        }
+        if (!AppleBcmWifiDecodeBssInfo(Payload + offset,
+                                       (size_t)bufferLength - offset,
+                                       (i == Index) ? Out : &scratch,
+                                       &recordLength)) {
+            return 0;
+        }
+        if (i == Index) {
+            return 1;
+        }
+        offset += (size_t)recordLength;
+    }
+
+    return 0;
+}
+
+int
+AppleBcmWifiParseEscanResult(const uint8_t *Payload, size_t Length,
+                             uint32_t *SyncIdOut, uint16_t *BssCountOut,
+                             struct apple_bcm_wifi_bss *Out)
+{
+    uint32_t bufferLength;
+    uint32_t syncId;
+    uint16_t bssCount;
+
+    if (!AppleBcmWifiDecodeEscanHeader(Payload, Length, &bufferLength, &syncId,
+                                       &bssCount)) {
+        return 0;
+    }
+    if (!AppleBcmWifiParseEscanResultAt(Payload, Length, 0u, Out)) {
+        return 0;
+    }
+
+    if (SyncIdOut != NULL) {
+        *SyncIdOut = syncId;
+    }
+    if (BssCountOut != NULL) {
+        *BssCountOut = bssCount;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* D. Beacon synthesis.                                               */
+/* ------------------------------------------------------------------ */
+
+size_t
+AppleBcmWifiBuildBeaconFrame(const struct apple_bcm_wifi_bss *Bss,
+                             uint8_t *Buffer, size_t BufferCapacity)
+{
+    size_t total;
+
+    if (Bss == NULL || Buffer == NULL) {
+        return 0;
+    }
+    if (Bss->ie_length != 0u && Bss->ies == NULL) {
+        return 0;
+    }
+
+    total = APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES + (size_t)Bss->ie_length;
+    if (total > BufferCapacity) {
+        return 0;
+    }
+
+    memset(Buffer, 0, total);
+
+    /* 24-byte MAC header. */
+    AppleBcmScanWriteLe16(Buffer + 0, APPLE_BCM_WIFI_FC_BEACON);
+    /* +2 duration stays 0 */
+    memset(Buffer + 4, 0xff, 6);          /* addr1: DA, broadcast */
+    memcpy(Buffer + 10, Bss->bssid, 6);   /* addr2: SA == BSSID       */
+    memcpy(Buffer + 16, Bss->bssid, 6);   /* addr3: BSSID             */
+    /* +22 sequence control stays 0 */
+
+    /* 12-byte fixed beacon body: timestamp (synthetic zero), beacon
+     * interval, capability information -- all little-endian. */
+    /* +24 .. +31 timestamp stays 0 */
+    AppleBcmScanWriteLe16(Buffer + 32, Bss->beacon_interval);
+    AppleBcmScanWriteLe16(Buffer + 34, Bss->capability);
+
+    if (Bss->ie_length != 0u) {
+        memcpy(Buffer + APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES, Bss->ies,
+               Bss->ie_length);
+    }
+
+    return total;
+}
+
+/* ------------------------------------------------------------------ */
+/* E. Information elements.                                           */
+/* ------------------------------------------------------------------ */
+
+const uint8_t *
+AppleBcmWifiFindIe(const uint8_t *Ies, size_t IesLength, uint8_t ElementId,
+                   size_t *BodyLength)
+{
+    size_t offset = 0;
+
+    if (Ies == NULL) {
+        return NULL;
+    }
+
+    while (offset + APPLE_BCM_WIFI_IE_HEADER_BYTES <= IesLength) {
+        uint8_t id = Ies[offset];
+        size_t bodyLength = Ies[offset + 1];
+
+        /* Validated BEFORE the step, for every element, matched or not --
+         * see the note on brcmf_parse_tlvs in the header. */
+        if (offset + APPLE_BCM_WIFI_IE_HEADER_BYTES + bodyLength > IesLength) {
+            return NULL;
+        }
+        if (id == ElementId) {
+            if (BodyLength != NULL) {
+                *BodyLength = bodyLength;
+            }
+            return Ies + offset + APPLE_BCM_WIFI_IE_HEADER_BYTES;
+        }
+        offset += APPLE_BCM_WIFI_IE_HEADER_BYTES + bodyLength;
+    }
+
+    return NULL;
+}
+
+/*
+ * A BSS normally carries several id-221 vendor IEs (WMM, vendor-specific,
+ * and possibly WPA1), so AppleBcmWifiFindIe -- which returns the FIRST match
+ * -- cannot be used to look for WPA1. This walks them all.
+ */
+static int
+AppleBcmWifiHasWpa1Ie(const uint8_t *Ies, size_t IesLength)
+{
+    size_t offset = 0;
+
+    while (offset + APPLE_BCM_WIFI_IE_HEADER_BYTES <= IesLength) {
+        uint8_t id = Ies[offset];
+        size_t bodyLength = Ies[offset + 1];
+        const uint8_t *body;
+
+        if (offset + APPLE_BCM_WIFI_IE_HEADER_BYTES + bodyLength > IesLength) {
+            return 0;
+        }
+        body = Ies + offset + APPLE_BCM_WIFI_IE_HEADER_BYTES;
+        if (id == APPLE_BCM_WIFI_IE_ID_VENDOR && bodyLength >= 4u &&
+            body[0] == 0x00u && body[1] == 0x50u && body[2] == 0xf2u &&
+            body[3] == 0x01u) {
+            return 1;
+        }
+        offset += APPLE_BCM_WIFI_IE_HEADER_BYTES + bodyLength;
+    }
+
+    return 0;
+}
+
+static enum apple_bcm_wifi_bss_security
+AppleBcmWifiClassifyRsnIe(const uint8_t *Body, size_t BodyLength)
+{
+    size_t offset;
+    uint16_t count;
+    uint16_t i;
+    int haveSae = 0;
+    int havePsk = 0;
+
+    /* version */
+    if (BodyLength < 2u || AppleBcmScanReadLe16(Body) != 1u) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+    }
+    offset = 2u;
+
+    /* group cipher suite */
+    if (BodyLength - offset < 4u) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+    }
+    offset += 4u;
+
+    /* pairwise cipher suite count + list */
+    if (BodyLength - offset < 2u) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+    }
+    count = AppleBcmScanReadLe16(Body + offset);
+    offset += 2u;
+    if ((size_t)count > (BodyLength - offset) / 4u) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+    }
+    offset += (size_t)count * 4u;
+
+    /* AKM suite count + list */
+    if (BodyLength - offset < 2u) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+    }
+    count = AppleBcmScanReadLe16(Body + offset);
+    offset += 2u;
+    if ((size_t)count > (BodyLength - offset) / 4u) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+    }
+
+    for (i = 0; i < count; i++) {
+        const uint8_t *suite = Body + offset + ((size_t)i * 4u);
+
+        if (suite[0] != 0x00u || suite[1] != 0x0fu || suite[2] != 0xacu) {
+            continue;
+        }
+        if (suite[3] == 8u) {
+            haveSae = 1;        /* 00-0F-AC:8 SAE */
+        } else if (suite[3] == 2u || suite[3] == 6u) {
+            havePsk = 1;        /* 00-0F-AC:2 PSK, :6 PSK-SHA256 */
+        }
+    }
+
+    if (haveSae) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_WPA3_SAE;
+    }
+    if (havePsk) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_WPA2_PSK;
+    }
+    return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+}
+
+enum apple_bcm_wifi_bss_security
+AppleBcmWifiClassifyBssSecurity(const struct apple_bcm_wifi_bss *Bss)
+{
+    if (Bss == NULL) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+    }
+
+    if (Bss->ie_length != 0u && Bss->ies != NULL) {
+        size_t rsnLength = 0;
+        const uint8_t *rsn = AppleBcmWifiFindIe(
+            Bss->ies, Bss->ie_length, (uint8_t)APPLE_BCM_WIFI_IE_ID_RSN,
+            &rsnLength);
+
+        if (rsn != NULL) {
+            return AppleBcmWifiClassifyRsnIe(rsn, rsnLength);
+        }
+        if (AppleBcmWifiHasWpa1Ie(Bss->ies, Bss->ie_length)) {
+            /* Real encryption this enum cannot name. Never OPEN. */
+            return APPLE_BCM_WIFI_BSS_SECURITY_UNKNOWN;
+        }
+    }
+
+    if ((Bss->capability & APPLE_BCM_WIFI_CAPABILITY_PRIVACY) != 0u) {
+        return APPLE_BCM_WIFI_BSS_SECURITY_WEP;
+    }
+    return APPLE_BCM_WIFI_BSS_SECURITY_OPEN;
+}

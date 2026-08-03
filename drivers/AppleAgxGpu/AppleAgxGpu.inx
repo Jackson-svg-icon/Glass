@@ -1,0 +1,135 @@
+;/*++
+;
+;Module Name:
+;    AppleAgxGpu.INF
+;
+;Abstract:
+;    INF file for AppleAgxGpu.sys -- the Windows KMDF "render node" driver
+;    for the Apple AGX GPU (see README.md). This is the AppleAgxGpu port of
+;    gpu/agxkmd/agxkmd.inx from ~/Developer/WindowsASi (BUILD-STATUS.md in
+;    this directory has the full build history for that project). Renamed
+;    into this repo's Apple<Name>.inx convention (drivers/_SCAFFOLD_SPEC.md
+;    item 3): CatalogFile, service names, and the enumeration ID moved from
+;    agxkmd.inx's placeholder `root\AGXKMD` to this repo's assigned
+;    `ACPI\NTAS0023`. Modeled closely
+;    on the stock WDK KMDF echo sample's .inx
+;    (wds/general/echo/kmdf/driver/AutoSync/echo.inx), same as the original,
+;    for the same reason: known-good stampinf/inf2cat shape on this
+;    toolchain.
+;
+;    ACPI\NTAS0023 is a dedicated project ID for the future SGX ACPI node,
+;    not an Apple hardware fact. It must remain distinct from NTAS0050,
+;    which is the live J414s MTP keyboard/trackpad transport. Until firmware
+;    publishes an NTAS0023 node with the measured SGX resources this driver
+;    intentionally matches nothing.
+;
+;Installation Notes:
+;    Not installed anywhere by this deliverable (task scope: repo layout
+;    only). See BUILD-STATUS.md for what has actually been built and
+;    verified (cl.exe/link.exe only -- stampinf/inf2cat/InfVerif were not
+;    run against this exact file).
+;
+;--*/
+
+[Version]
+Signature="$WINDOWS NT$"
+; Use the INBOX "Display" class rather than defining our own. AppleAgxGpu is
+; a GPU-adjacent render-node KMD (non-WDDM, per drivers/AppleAgxGpu/README.md
+; §7 in the source project), so Display is the closest inbox class -- also
+; drivers/_SCAFFOLD_SPEC.md's own suggestion ("GPU -> Display"). Defining a
+; private class -- as the echo-sample-derived "Sample" class did -- triggers
+; INF warnings 1284 ("Class reserved for use by Microsoft") and 1285
+; ("cannot specify [ClassInstall32] for a Microsoft-defined class") and
+; would not pass validation. Because Display is inbox, there is NO
+; [ClassInstall32]/class-registration section: Windows already provides it.
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderString%
+; 0.5.0.0: DIRQL mailbox ISR + passive interrupt work item, and the
+; PLUGPLAY_REGKEY_DRIVER start-telemetry record. The version MUST move
+; whenever AppleAgxGpu.sys changes: AppleDart shipped 0.4.0.0 twice with
+; different .sys bytes and dism kept the old image, which cost a boot.
+; 0.6.0.0: start-telemetry record v2 (224 bytes; the power-up forensic block
+; at offset 144 and the measured calibration-blob facts at 184), and the
+; retirement of the GPX PS_MIN precondition that made 0.5.0.0 refuse
+; EvtDeviceD0Entry with STATUS_DEVICE_NOT_READY at stage 10 on every boot.
+; 0.7.0.0: 0.6.0.0 was the first build ever to return STATUS_SUCCESS from
+; EvtDeviceD0Entry, and therefore the first build in which KMDF ever ran
+; PowerD0StartingConnectInterrupt() and connected AIC line 1146 -- on the
+; documented fail-open path, i.e. with the ASC CPU never started, its
+; transport all-zero, and the GFX power domain that contains the ASC aperture
+; put back to PWRGATE. That start deterministically took the machine down
+; with BUGCODE_USB3_DRIVER 0x144. 0.7.0.0 creates the mailbox WDFINTERRUPT in
+; EvtDevicePrepareHardware and only when the mailbox is genuinely
+; serviceable, reorders the DIRQL ISR so every software-state test precedes
+; the first MMIO access, adds the AgxMaxInitStage registry stage gate and the
+; persisted crash-once-then-refuse start guard, and publishes both in
+; start-telemetry record v3 (264 bytes; the new block at offset 224).
+; 0.8.0.0: 0.7.0.0 is CONFIRMED on hardware -- the devnode reached Started with
+; mailbox_interrupt_created = 0, the predicted safe signature, and the machine
+; stayed up. It stops at stage 16 because the calibration-blob gate refuses:
+; _CRS 5/6/7 are Mu's zero-filled placeholders. 0.8.0.0 changes nothing about
+; that verdict; it makes the run that FOLLOWS it bisectable. The whole of
+; AgxkmdFirmwareBoot() -- ASC-CPU start, context-0 UAT, RTKit platform init,
+; initdata publication, the RTKit boot handshake, both endpoint starts, GFX
+; INIT and two doorbells -- is a single stage (12), so the first boot that ever
+; runs any of it would name none of them. 0.8.0.0 adds enum
+; apple_agx_gpu_firmware_step, the AgxMaxFirmwareStep registry knob that caps
+; it, and start-telemetry record v4 (280 bytes; the new block at offset 264).
+; A capped run quiesces the ASC through the existing proven path and is never
+; given a mailbox WDFINTERRUPT, so it fails OPEN and reaches Started -- one
+; step per devnode restart instead of one step per boot.
+DriverVer=08/01/2026,0.8.0.0
+CatalogFile=AppleAgxGpu.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskId1%,,,""
+
+[SourceDisksFiles]
+AppleAgxGpu.sys  = 1,,
+
+;*****************************************
+; AppleAgxGpu  Install Section
+;*****************************************
+
+[Manufacturer]
+%StdMfg%=Standard,NT$ARCH$.10.0...26100
+
+[Standard.NT$ARCH$.10.0...26100]
+%AppleAgxGpu.DeviceDesc%=AppleAgxGpu_Device, ACPI\NTAS0023
+
+[AppleAgxGpu_Device.NT]
+CopyFiles=Drivers_Dir
+
+[Drivers_Dir]
+AppleAgxGpu.sys
+
+;-------------- Service installation
+[AppleAgxGpu_Device.NT.Services]
+AddService = AppleAgxGpu, %SPSVCINST_ASSOCSERVICE%, AppleAgxGpu_Service_Inst
+
+; -------------- AppleAgxGpu driver install sections
+[AppleAgxGpu_Service_Inst]
+DisplayName    = %AppleAgxGpu.SVCDESC%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START (README.md: never boot-critical)
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\AppleAgxGpu.sys
+
+[AppleAgxGpu_Device.NT.Wdf]
+KmdfService =  AppleAgxGpu, AppleAgxGpu_wdfsect
+
+[AppleAgxGpu_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+SPSVCINST_ASSOCSERVICE= 0x00000002
+ProviderString = "Asahi Windows-on-Apple-Silicon project (lab build, not WHQL)"
+StdMfg = "(Standard system devices)"
+DiskId1 = "AppleAgxGpu Installation Disk #1"
+AppleAgxGpu.DeviceDesc = "Apple AGX GPU (AppleAgxGpu render node, lab build)"
+AppleAgxGpu.SVCDESC = "Apple AGX GPU KMD Service"

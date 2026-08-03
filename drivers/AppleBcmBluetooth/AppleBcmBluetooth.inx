@@ -1,0 +1,792 @@
+; SPDX-License-Identifier: MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Bluetooth
+ClassGuid = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider = %ProviderName%
+; 0.8.0.0 (2026-08-01): the DART-transport forensics block.
+;
+; MEASURED on 0.7.0.0: StartTelemetry read Stage=255 (Failed),
+; LastStatus=0xC0000010 (STATUS_INVALID_DEVICE_REQUEST), SequenceNumber=10 --
+; i.e. the tenth AppleBcmBtTelemetrySetStage call, which is the DART client
+; step -- with DartClientAcquired=0 and TerminalGate=0. (0.6.0.0 failed at the
+; same step with 0xC00000A3.) That record cannot distinguish three histories
+; with three OPPOSITE repairs:
+;
+;   1. the acquire IRP was completed by WDF before AppleDart's handler ran,
+;      because the deployed AppleDart.sys has no dispatch target for
+;      IRP_MJ_INTERNAL_DEVICE_CONTROL -- the defect AppleDart 0.7.0.0 fixed
+;      with WdfDeviceConfigureRequestDispatching. Repair: deploy the provider.
+;   2. AppleDart's handler ran and rejected the control code. Repair: an ABI
+;      mismatch between the two binaries.
+;   3. AppleDart's handler ran, accepted the request, and REFUSED the
+;      operation -- e.g. core status -43, "a client already holds this RID on
+;      the shared SID-1 stream". Repair: an ordering/sharing bug in these
+;      drivers.
+;
+; Only (3) produces a reply, and only (3) is a sharing question. The client
+; library maps every provider refusal to STATUS_DEVICE_CONFIGURATION_ERROR
+; (0xC0000182), never 0xC0000010, so the observed status already argues for
+; (1) -- but the record could not SAY so, and the confirmation lived only in
+; the provider's telemetry, which does not exist if the provider never
+; started. The record now carries the answer itself: telemetry v4 (124 bytes)
+; appends DartStep, DartReplyReceived (a provider that refuses ALWAYS answers),
+; DartCoreStatus, DartOpenStatus/DartAcquireStatus kept apart, the control code
+; THIS binary issues, the RID/SID it asked for, and the partition it was
+; granted. It also appends ResetPath, because stage 5 returns STATUS_SUCCESS
+; for three different reset histories and "the default-deny FLR gate declined"
+; had no persisted proof.
+;
+; Also fixed here: AppleBcmBtCleanupPhysicalFailure only closed the DART client
+; when the ACQUIRE had succeeded, so the one path that matters -- target open,
+; acquire failed -- leaked the WDFIOTARGET and left an
+; IoRegisterPlugPlayNotification registration pointing at a client struct that
+; the next PrepareHardware zeroes. Every failed device restart added another.
+;
+; Both the .sys and the record layout changed, so the version must move.
+;
+; 0.9.0.0 (2026-08-01): THE TRANSPORT-DDI FIX. Everything above is now green on
+; hardware -- StartTelemetry read Stage=21 (TransportReady), TransportKind=2
+; (PHYSICAL), OtpValid=1, ManifestResolved=1, FirmwareVerified=1,
+; DartClientAcquired=1 with partition 0x21804000+0x7f8000, DartStep=11
+; (Acquired), ExtendedRingsReady=1 -- and Windows STILL had no Bluetooth:
+;
+;   Instance ID:  APPLEBCM\BCM4388_HCI\5&23f0ff0&0&0
+;   Driver Name:  bth.inf     Problem Code:   31 (CM_PROB_FAILED_ADD)
+;   Class:        Bluetooth   Problem Status: 0xC0000010
+;
+; 0xC0000010 is STATUS_INVALID_DEVICE_REQUEST, the same number from the same
+; mechanism as the AppleDart defect fixed in AppleDart 0.7.0.0: WDF completes a
+; request whose TYPE has no dispatch target before dispatch, and the driver's
+; handler never runs. bthxddi.h calls IOCTL_BTHX_* "kernel-level (internal)
+; IOCTLs" and this driver believed it, registering EvtIoInternalDeviceControl
+; alone on the HCI child PDO. Microsoft's own reference transport --
+; Windows-driver-samples/bluetooth/serialhcibus, whose PDO carries the
+; identical MS_BTHX_BTHMINI compatible id -- registers EvtIoDeviceControl on
+; its PDO (pdo.c:750) and on its FDO (driver.c:260) and NO internal handler at
+; all. Every IOCTL_BTHX_GET_VERSION this machine ever saw was refused by the
+; framework, so BthMini's AddDevice failed. Both majors are now routed on both
+; devices, and the record says which one arrived.
+;
+; Three more defects on the same path, all of which would have fired on the
+; very next boot once requests started arriving:
+;   - the parent's default queue had no explicit ExecutionLevel, so KMDF could
+;     call it at DISPATCH_LEVEL, while IOCTL_BTHX_WRITE_HCI runs
+;     AppleBcmBtSendHciCommand, which waits on a KEVENT. It is now
+;     WdfExecutionLevelPassive.
+;   - BTHX_CAPABILITIES.MaxAclTransferInSize reported the ACL application-data
+;     size (1024), four bytes short of the 1028-byte inbound frame this driver
+;     delivers, so a maximum-length ACL packet would have been completed
+;     STATUS_BUFFER_TOO_SMALL against a buffer BthMini sized from that very
+;     number. It now includes the 4-byte HCI ACL header, as the sample's
+;     MAX_HCI_ACLDATA_SIZE does.
+;   - AppleBcmBtCreateChild leaked the WDFDEVICE_INIT on a WdfDeviceCreate
+;     failure and the WDFDEVICE on a queue-create failure.
+;
+; Telemetry v5 (164 bytes) appends the transport-DDI block: which major
+; function arrived, which requests were seen, the first and last status, the
+; accepted read/write counts, the offered and selected DDI versions, and how
+; far AppleBcmBtCreateChild got. v4's last word on this device was
+; "TransportReady = 1", which was true and said nothing about the step that
+; actually failed.
+;
+; Both the .sys and the record layout changed; the version must move or dism
+; keeps the old image.
+; 0.10.0.0 (2026-08-01): 0.9.0.0 WORKED. MEASURED: the HCI child moved from
+; CM_PROB_FAILED_ADD/0xC0000010 to CM_PROB_FAILED_START, AddDevice succeeds,
+; the BT PCI function left the problem list entirely, and v5 telemetry read
+; RequestCount=3 SeenMask=0x0e (GET_VERSION|SET_VERSION|QUERY_CAPABILITIES)
+; RejectCount=0 MajorFunction=1 VersionOffered=1 VersionSet=1 ChildPdoStep=10.
+; MajorFunction=1 PROVES the EvtIoDeviceControl diagnosis: BthMini uses
+; IRP_MJ_DEVICE_CONTROL, exactly as serialhcibus does, not the "internal"
+; IOCTLs bthxddi.h's comment describes.
+;
+; The new stop is WriteCount=0/ReadCount=0: the handshake completes and no HCI
+; ever flows. This version does four things about that.
+;
+; 1. THE ACL CAPABILITY, WHICH 0.9.0.0 GOT WRONG IN THE OTHER DIRECTION.
+;    MaxAclTransferInSize was 1024 (missing the 4-byte ACL header), 0.9.0.0
+;    "fixed" it to 1028 -- the mapped payload size -- and 1028 is THREE BYTES
+;    PAST the largest ACL packet the Bluetooth spec permits (4 + 1021 = 1025).
+;    BthMini consumes this field between QUERY_CAPABILITIES and its first read,
+;    which is precisely where this boot stopped. It is now the minimum of what
+;    the transport can deliver and what the protocol can produce: 1025, the
+;    reference transport's own MAX_HCI_ACLDATA_SIZE. LEADING SUSPECT, and it
+;    was introduced by 0.9.0.0.
+;
+; 2. THE CAPABILITIES ARE NOW OPERATOR-OVERRIDABLE, read on EVERY
+;    QUERY_CAPABILITIES so a change takes effect on a CHILD devnode restart --
+;    no rebuild, no reboot, no disturbing a booted controller. Absent by
+;    default; add under the device hardware key
+;      HKLM\SYSTEM\CurrentControlSet\Enum\PCI\VEN_14E4&DEV_5F72&...\<inst>\
+;        Device Parameters
+;      BthxMaxAclTransferInSize  REG_DWORD  clamped to [5, 1025]
+;      BthxScoSupport            REG_DWORD  0 None (default) 1 HCI 2 HCIBypass
+;      BthxMaxScoChannels        REG_DWORD  0..255
+;      BthxIsDeviceIdleCapable   REG_DWORD  0/1 (default 0)
+;      BthxIsDeviceWakeCapable   REG_DWORD  0/1 (default 0)
+;      BthxChildPowerCaps        REG_DWORD  0 = leave WDF defaults alone,
+;                                           1 = declare D0-only (default)
+;    BthxChildPowerCaps exists because the child's D0-only power capabilities
+;    were also introduced by 0.9.0.0 and have never been separable from it.
+;
+; 3. TELEMETRY v6 (208 bytes) makes the three histories behind
+;    "handshake complete, no HCI" separable. v5 could not tell "BthMini never
+;    asked for more" from "it asked for a code we do not implement" -- an
+;    unrecognised control code was completed STATUS_INVALID_PARAMETER by the
+;    child forwarder and recorded NOWHERE, not even in RejectCount. v6 appends
+;    TransportDdiUnknownCount and the raw first/last codes, the child devnode's
+;    PnP/power counters (the child had NO callbacks, so "did our PDO reach D0?"
+;    -- the question that decides whether a FAILED_START is even ours -- was
+;    unanswerable), what was actually declared, and ChildForwardFailureCount.
+;    Also fixed: AppleBcmBtTelemetrySetRtiState was never called by anything,
+;    so every record ever written said RtiState=0 while the log said state 2.
+;
+; 4. IRQL/LOCKING REPAIRS ON THE PATHS BTHMINI CAN NOW REACH.
+;    - AppleBcmBtPersistTelemetry's PASSIVE_LEVEL guard sat AFTER it mutated
+;      the (unlocked, now 208-byte) record. Callers reach it from the DPC --
+;      including from inside AppleBcmBtDrainCompletionRings with InterruptLock
+;      HELD -- so the guard protected the registry call and nothing else. It is
+;      now the first statement. This was the only path in this driver whose
+;      mechanism matches the IRQL_NOT_LESS_OR_EQUAL seen once in
+;      RtlpHpLfhSubsegmentCommitBlock (a registry open commits paged-pool heap
+;      blocks); there is no paged-pool allocation anywhere in this driver.
+;    - AppleBcmBtDrainCompletionRings completed BthMini's read requests while
+;      holding InterruptLock, running its completion routine synchronously
+;      under one of our spinlocks. The drain now only enqueues; readers are
+;      serviced after the lock is dropped.
+;    - The child PDO's forward-failure path wrote the unlocked record from a
+;      DISPATCH-capable queue; it now uses interlocked context counters, and
+;      the wrapper that made that mistake possible has been deleted.
+;
+; Both the .sys and the record layout changed; the version must move.
+;
+; 0.11.0.0 (2026-08-01): THE LAST MILE, AND IT IS NO LONGER A GUESS.
+;
+; MEASURED with 0.10.0.0 on the live J414s: the PCI function
+; (PCI\VEN_14E4&DEV_5F72, service AppleBcmBluetooth) is Started with
+; problem=0, StartTelemetry v6 reads Stage=21 (TransportReady) LastStatus=0
+; TransportKind=2 OtpValid=1 ManifestResolved=1 FirmwareVerified=1
+; DartClientAcquired=1 RtiState=2 ExtendedRingsReady=1 TransportReady=1 -- and
+; the radio child is still dead:
+;
+;   APPLEBCM\BCM4388_HCI\5&23f0ff0&0&0   Class: Bluetooth
+;   Manufacturer:   Microsoft            Problem Code:   10 (CM_PROB_FAILED_START)
+;                                        Problem Status: 0xC0000182
+;
+; 0xC0000182 is STATUS_DEVICE_CONFIGURATION_ERROR and it was NOT guessed at
+; this time. bthmini.sys 10.0.26100.8972 (sha256
+; 8912b4c3f6fd1a2192a6bca492c6c6d8ac0357d932e103547f684c208e674505) contains
+; that constant at exactly ONE instruction, at RVA 0xe3fb, inside
+; Fdo::EvtDevicePrepareHardware (RVA 0xe0a0). That function issues
+; IOCTL_BTHX_QUERY_CAPABILITIES into a 16-byte BTHX_CAPABILITIES and then runs
+; three compares in this order:
+;
+;   14000e2a3  cmp r9d, 0x103          jb  fail   ; MaxAclTransferInSize >= 259
+;   14000e2b0  cmp dword [rdx+0xc], 2  jne fail   ; ScoSupport == HCIBypass
+;   14000e2ba  cmp [rdx+0x10], esi     jne fail   ; MaxScoChannels == 1
+;
+; 0.10.0.0 published 1025 / ScoSupportNone(0) / 0. The ACL size passed; the SCO
+; pair failed both remaining compares, and ScoSupport is the one bthmini
+; reaches first. Passing the gate is what creates bthmini's ReceiveQueue and
+; TransmitQueue, and those are the ONLY emitters of IOCTL_BTHX_READ_HCI and
+; IOCTL_BTHX_WRITE_HCI -- which is why every record since 0.9.0.0 has read
+; RequestCount=3, SeenMask=0x0e, WriteCount=0, ReadCount=0. The two IOCTLs we
+; never answered were never the cause; they were a consequence.
+;
+; 1. THE FIX. ScoSupport now defaults to ScoSupportHCIBypass and
+;    MaxScoChannels to 1. This declares no capability this driver lacks:
+;    bthmini's own BthMini_ScoAddChannel / ScoRemoveChannel /
+;    ScoControlChannel / ScoValidateChannel (RVAs 0x10d0/0x11b0/0x1140/0x1220)
+;    are stubs that trace and return STATUS_NOT_IMPLEMENTED, so no bypass
+;    channel can ever be opened against this transport whatever it declares.
+;    Microsoft's reference transport declares the identical pair and its
+;    comment on the value is "Only option" (serialhcibus/Fdo.c:481-482).
+;    MaxAclTransferInSize stays 1025 and is now also clamped from BELOW at
+;    bthmini's floor of 259, so the operator-override mechanism can no longer
+;    manufacture the failure it exists to investigate.
+;
+; 2. TELEMETRY v7 (216 bytes) NAMES THE IOCTL AND THE FIELD. The driver
+;    evaluates bthmini's own three predicates against the exact bytes it is
+;    about to return, on every IOCTL_BTHX_QUERY_CAPABILITIES, and records
+;    TransportDdiCapsGateIoctl (0x0041040b), TransportDdiCapsGateField (which
+;    member would be refused, in bthmini's order), TransportDdiCapsGateMask
+;    (all failing predicates) and TransportDdiCapsGateChecked. Checked is a
+;    separate byte because Field==0 means "accepted" and a record that never
+;    reached the capability exchange would otherwise read as a clean bill of
+;    health. The next boot is therefore a decision procedure and not another
+;    round of inference.
+;
+; Both the .sys and the record layout changed; the version must move or dism
+; keeps the old image.
+;
+; 0.12.0.0 (2026-08-01): FAIL-CLOSED APERTURES, AND AN ABORT THAT WAS NOT OURS.
+;
+; A cold boot with 0.11.0.0 installed took a synchronous external abort with
+; this driver the only one in StartPending:
+;
+;   ESR = 0x92000010  EC 0x24 DABORT_LOWER, DFSC 0x10 = sync external abort
+;   FAR = 0x5c20f0408   ldr w8,[x8]  x8 = 0xfffff904e956a408
+;
+; IT IS NOT THIS DRIVER'S ACCESS, and that is provable rather than asserted:
+;
+;   * 0x5c20f0408 is BAR0 + 0x408. APPLE_BCM_WIFI_AI_IOCTL is 0x0408
+;     (AppleBcmWifiCore.h:700) -- the backplane AI/AIDMP wrapper IOCTL
+;     register, read through Wi-Fi's DYNAMIC BAR0 window. The identical FAR is
+;     already recorded in-tree, three times, as the abort that bugchecked
+;     AppleBcmWifi 0.20.0.0 (AppleBcmWifiHardware.c:1651 and :3444,
+;     AppleBcmWifiTelemetry.h:923); 0.21.0.0 removed the read.
+;   * This driver has NO 32-bit BAR0 reader at all -- AppleBcmBluetooth.c
+;     states that as a deliberate property, since BAR0 is write-only here
+;     apart from the byte-wise OTP window at 0x415c. A 32-bit load from BAR0
+;     is structurally impossible in this binary.
+;   * Its complete MMIO surface is enumerable and contains no 0x408: BAR0
+;     32-bit writes {0x140,0x144,0x150,0x174,0x590,0x594,0x598}, BAR0 byte
+;     reads [0x415c,0x415c+0xe0), BAR2 32-bit {0x400450,0x400454,0x40045c,
+;     0x400478,0x40047c,0x400480,0x40048c,0x400494,0x400498,0x40049c}. No MMIO
+;     offset in this driver is derived from data, and `#0x408` does not occur
+;     as an MMIO immediate anywhere in the built ARM64 image.
+;   * 0.11.0.0 added no MMIO whatsoever over 0.10.0.0, so it cannot be a
+;     regression either way.
+;
+; What this driver deserved to be blamed for is that its record could not SAY
+; any of that. All it could contribute was one bit -- TerminalGate ==
+; BarAccessRefused -- which was clear, and "we refused nothing" is equally
+; consistent with "we issued the access that aborted". Attributing the abort
+; took disassembling two binaries. It should have taken one field.
+;
+; 1. THE APERTURES NOW FAIL CLOSED ON A CONDITION THE LENGTH CHECK CANNOT SEE.
+;    Being inside the granted BAR length was never the same claim as "the
+;    device will answer": BAR0 and BAR2 are WINDOWS whose decode is chosen by
+;    configuration dwords 0x70/0x74/0x78/0x80/0x84, and BAR0+0x415c is
+;    measured to abort until they are programmed. Every BAR access is now
+;    additionally gated on VendorWindowsProgrammed, which is set only on
+;    AppleBcmBtProgramConfigWindows' successful return and cleared on its entry
+;    and at the top of every teardown. The existing start order already
+;    satisfied it; it is now a property of the code rather than of the sequence
+;    somebody happened to write.
+;
+; 2. ONE NAMED STATUS. Every refused access returns STATUS_DEVICE_NOT_READY
+;    (0xC00000A3) -- the same number AppleBcmWifi 0.24.0.0 refuses with, whose
+;    refusal was measured to cost nothing: the driver declined, the machine
+;    stayed up and answered a ping, and the record was still published.
+;
+; 3. TELEMETRY v8 (240 bytes) DESCRIBES THE REFUSED ACCESS. BarRefusedCount,
+;    BarRefusedBar (biased by one so 0 means "nothing refused" and BAR0 is not
+;    confusable with it), BarRefusedReason (not-mapped / out-of-aperture /
+;    window-not-programmed), BarRefusedOffset (the EFFECTIVE offset, vendor
+;    windows and the BAR2 variant offset folded in -- i.e. the number that
+;    would have appeared in FAR), BarRefusedLength, BarRefusedMappedLength and
+;    BarRefusedStatus. FIRST refusal wins; the count still rises, so one
+;    refusal and a storm stay distinguishable. The next external abort is
+;    either matched to a refusal recorded here or excluded from this driver on
+;    this driver's own evidence.
+;
+; The 0.11.0.0 capability-gate fix below is unchanged and re-lands on top: it
+; has never run on hardware, because the boot it shipped on never reached it.
+;
+; Both the .sys and the record layout changed; the version must move.
+;
+; 0.13.0.0 (2026-08-01): THE RX PATH THREW AWAY THE ANSWER.
+;
+; 0.12.0.0 WORKED. MEASURED: the capability gate ran and was ACCEPTED
+; (TransportDdiCapsGateChecked=1, Field=0, Mask=0), BarRefusedCount=0,
+; Stage=21, and Windows had a real Bluetooth radio for the first time --
+; bthserv Running, inquiry returning a populated device list.
+;
+; The new stop: the pairing UI closes itself a few seconds into a scan, and
+; the System log says why -- provider BthMini, Event ID 3, three times in
+; twenty minutes: "A command sent to the adapter has timed out. The adapter
+; did not respond."
+;
+; THE ADAPTER HAD RESPONDED. This driver destroyed the response.
+;
+; AppleBcmBtServicePendingQueue peeked the inbound ring, CONSUMED the frame,
+; and only THEN asked for a reader -- and when there was no pended
+; IOCTL_BTHX_READ_HCI it returned, having already thrown the frame away. The
+; line was even labelled "frame is lost". The window is not rare, it is
+; STRUCTURAL: the parent's queue is WdfIoQueueDispatchSequential and
+; IOCTL_BTHX_WRITE_HCI blocks inside AppleBcmBtSendHciCommand waiting on the
+; controller, so for the entire duration of every command BthMini's reads
+; cannot be dispatched and the pending-read queue is empty BY CONSTRUCTION.
+; Every event the DPC drained in that window was destroyed -- including the
+; Command Complete the command was about to republish. Inquiry, which wraps a
+; command in a burst of Inquiry Result events, hits it every time.
+;
+; 1. THE ORDERING IS INVERTED. A reader is acquired FIRST and a frame is never
+;    consumed without one in hand. With no reader the frame stays in the ring,
+;    where the next READ_HCI finds it (that handler already peeks before
+;    pending). A reader taken when no frame turns up is handed back with
+;    WdfRequestRequeue, so this can neither lose a frame nor swallow a request.
+;
+; 2. THE ARM-THEN-CHECK RACE IS CLOSED. Between READ_HCI finding the ring empty
+;    and its request reaching the pending queue, a frame enqueued by the DPC
+;    correctly stays in the ring -- and with nothing left to poke the queue it
+;    would sit there until the NEXT event arrived. For the last event of a
+;    burst, which is exactly what a Command Complete is, that is a timeout by
+;    another route. The read path now services the queue once more after
+;    pending itself.
+;
+; 3. THE QUEUES ARE 32 DEEP, NOT 8. Overflow is now the ONLY remaining
+;    frame-loss path in this driver, and it is counted rather than only logged
+;    -- as is a delivery that fails because the reader's buffer was short.
+;
+; 4. TELEMETRY v9 (272 bytes) NAMES THE COMMAND. Event ID 3 carries no opcode,
+;    so the identity of a hung command existed nowhere. The record now carries
+;    HciCommandsWritten / HciCommandsCompleted / HciCommandTimeouts,
+;    HciLastCommandOpcode and HciLastCompletedOpcode (both BIASED BY ONE so 0
+;    is "none seen"; decode as value-1, OGF = opcode >> 10, OCF = opcode &
+;    0x3ff), HciEventDropCount / HciAclDropCount, HciNoReaderCount and
+;    HciInboundQueueDepth. Written > Completed names the unanswered command by
+;    construction; a nonzero drop count is this driver losing frames and
+;    nothing else; a high NoReaderCount with zero drops is the sequential queue
+;    stalling BthMini's read pump without losing anything.
+;
+; THE SCO DECLARATION OBLIGES NOTHING. ScoSupportHCIBypass was checked against
+; the concern that it might make the stack ask for something this transport
+; cannot do: it cannot, structurally. BTHX_HCI_PACKET_TYPE has exactly three
+; values -- Command, ACL, Event -- and none is SCO, so SCO data cannot cross
+; this interface whatever is declared, and bthmini's four SCO channel entry
+; points are STATUS_NOT_IMPLEMENTED stubs. SCO-adjacent HCI commands
+; (Write_Voice_Setting, Write_SCO_Flow_Control_Enable) are ordinary commands on
+; the ordinary command path -- and if one is ever left unanswered, item 4 now
+; names its opcode.
+;
+; Both the .sys and the record layout changed; the version must move.
+;
+; 0.14.0.0 (2026-08-02): THE WARM-START PATH. EVERY SUCCESS HAS BEEN A COLD
+; BOOT AND EVERY WARM RESTART HAS FAILED.
+;
+;   0.11.0.0  warm `pnputil /restart-device` -> 0xC000009E
+;   0.12.0.0  COLD BOOT                      -> stage 21, radio live, scan OK
+;   0.13.0.0  warm `pnputil /restart-device` -> 0xC00000A3, stage 255,
+;                                               0 HCI commands, 0 BAR refusals
+;
+; On a restart the BCM4388 is still running the firmware the PREVIOUS instance
+; downloaded: the vendor config windows are programmed, RTI is up, the rings
+; are live, and the controller is bus-mastering into IOVAs that instance owned
+; and the DART provider has since retracted. The start path then issues a
+; function-level reset into exactly that, and the function does not come back
+; inside the spec's 1 s budget -- which is what every pre-BAR
+; STATUS_DEVICE_NOT_READY in the reset/config-restore path reports. Nothing in
+; this driver had ever asked which of the two devices it was talking to.
+;
+; NOTE ON THE STATUS: 0xC00000A3 here is NOT a BAR refusal, and the record
+; already proved it -- BarRefusedCount was 0. STATUS_DEVICE_NOT_READY has
+; fourteen producers in this driver and all of them are reset/config-restore
+; preconditions; 0.12.0.0 added more of the same number for refused apertures,
+; which made a distinctive number ambiguous. Item 4 below fixes that properly.
+;
+; 1. THE PROBE, AND IT CANNOT FAULT. AppleBcmBtProbeStartPath reads the five
+;    vendor window dwords (config 0x80/0x70/0x74/0x78/0x84) from CONFIGURATION
+;    space, which the host bridge answers whatever state the memory decodes are
+;    in. A cold part out of iBoot does not hold the five exact values this
+;    driver writes, so all five matching means a previous instance programmed
+;    them. ONLY THEN -- with the aperture's decode established rather than
+;    assumed -- is BAR2's BOOTSTAGE/RTI_STATUS read to confirm. On a cold part
+;    the probe issues no MMIO at all. Anything short of unanimous is treated as
+;    COLD, which is the conservative direction: a device wrongly called warm
+;    would take BAR writes into windows pointing anywhere.
+;
+; 2. WARM MEANS QUIESCE THEN RESET, NEVER ADOPT. Adoption was considered and
+;    rejected on DMA grounds: this start allocated a fresh DART arena, fresh
+;    firmware/context IOVAs and fresh ring generations, while the running
+;    controller holds the previous instance's -- already retracted. Adopting it
+;    would leave a bus master writing into retracted mappings, the same hazard
+;    class as a DART left in bypass. So a warm device is MADE cold:
+;    HOST_WINDOW_SIZE/LO/HI = 0 revokes its access to host memory FIRST, then
+;    RTI_CONTROL = 0 takes the transport down, then a settle, then the ordinary
+;    reset -- which now lands on a device that is provably no longer mastering
+;    the bus. A quiesce that does not take is NOT fatal and is recorded, because
+;    "could not quiesce" and "never tried" must not look alike.
+;
+; 3. TELEMETRY v10 (288 bytes) PUBLISHES start_path, the way AppleNvme
+;    publishes rtkit_boot_path: StartPath (not-probed / cold / warm-quiesced /
+;    warm-unconfirmed), StartPathQuiesced, and the evidence behind the verdict
+;    -- StartPathWindowMask (one bit per matching window dword, 0x1f = all
+;    five), StartPathBootstage and StartPathRtiStatus (0xffffffff when BAR2 was
+;    deliberately not read). NotProbed is deliberately distinct from Cold: a
+;    failure before the probe must not read as "the device was cold".
+;
+; 4. STAGE 255 NOW NAMES THE FAILING PRECONDITION, the way ANS's
+;    pmgr_preflight_status does. StartPathPrecondition: config-all-ones,
+;    reset-no-return, decode-not-restored, bar-moved, decode-off,
+;    decode-repair-failed. First refusal wins. `reset-no-return` on a WARM path
+;    is the exact signature of the bug this version exists to remove, and its
+;    presence with StartPathQuiesced=1 would mean quiescing was not sufficient
+;    -- a different and much more interesting fact than the driver had before.
+;
+; The 0.13.0.0 RX fix below is unchanged and still unevaluated: the boot it
+; shipped on never reached the transport.
+;
+; Both the .sys and the record layout changed; the version must move.
+;
+; 0.15.0.0 (2026-08-02): 0.14.0.0'S QUIESCE RAN WITHOUT THE RESET IT DEPENDS
+; ON. THAT WAS MINE, AND IT IS REVERTED BY CONSTRUCTION.
+;
+; MEASURED on the live J414s after `pnputil /restart-device` with 0.14.0.0:
+;
+;   devnode  CM_PROB_FAILED_START, problem status 0xC000009E
+;   record   v10/288: Stage=255 (Failed), LastStatus=0xC00000A3,
+;            StartPath=2 (warm), StartPathQuiesced=1,
+;            StartPathPrecondition=0 (nothing refused),
+;            WindowMask=0x1f, Bootstage=2, RtiStatus=2
+;
+; TWO CORRECTIONS FIRST, BECAUSE BOTH COST TIME.
+;
+;   * The record was decoded a field early. Offset 12 is TransportKind (=2,
+;     physical), NOT Stage; Stage is at 16 and read 255, LastStatus at 20 and
+;     read 0xC00000A3. There is now a checked-in
+;     AppleBcmBluetoothTelemetry.layout.json so this cannot happen again.
+;   * 0xC000009E is not produced anywhere in this driver. It is the PnP
+;     manager's rendering of a failed POWER IRP -- i.e. of
+;     EvtDeviceD0EntryPostInterruptsEnabled returning an error, as against a
+;     PrepareHardware failure, which surfaces as the driver's own status. So
+;     the outer status was already naming the failing callback and nothing in
+;     the record said so. It does now: FailPhase.
+;
+; THE BUG. AppleBcmBtResetFunction is DEFAULT-DENY on this part, and correctly
+; so: a function-level reset here has been measured to take the whole BCM4388
+; off the PCIe bus until PERST, after which pci.sys can enumerate neither
+; function. Without AllowFunctionLevelReset=1 it does nothing and returns
+; STATUS_SUCCESS with ResetPath=SkippedByPolicy. 0.14.0.0's warm path quiesced
+; the running controller -- revoking its host window and dropping RTI -- and
+; then relied on a reset that never happened. It half-destroyed a working radio
+; and left the firmware boot in the D0 phase to fail against the wreckage.
+; PrepareHardware succeeded, which is why no precondition fired and why the
+; failure moved into the power callback.
+;
+; This also retires the 0.14.0.0 hypothesis that the original warm failure was
+; the reset: the reset was never running. Warm restarts have always failed in
+; the interrupt-dependent phase, because the firmware boot sequence is not
+; idempotent against an already-booted controller and no reset is available to
+; make one cold.
+;
+; 1. THE DECISION MOVES AHEAD OF THE DAMAGE. On a WARM device the reset policy
+;    is consulted BEFORE anything is touched. With no reset permitted this
+;    driver refuses the start outright and LEAVES THE RUNNING RADIO EXACTLY AS
+;    IT WAS -- the previous instance's Bluetooth keeps working until a cold
+;    boot. Quiescing now happens only on the path where a reset provably
+;    follows it.
+;
+; 2. NO ADOPTION, AND THE REASON IS STATED. This start holds a fresh DART
+;    arena and fresh firmware/context IOVAs; the running controller holds the
+;    previous instance's, which the provider has retracted. The firmware's RTI
+;    handshake is not re-enterable from state 2 either. Adoption would leave a
+;    bus master writing into retracted mappings.
+;
+; 3. EVERY PRODUCER OF STATUS_DEVICE_NOT_READY IS NOW STAMPED. The last
+;    unstamped one was AppleBcmBtConfigRead32/Write32 returning it on a short
+;    BUS_INTERFACE_STANDARD access -- reachable from BOTH callbacks, which is
+;    how a record could show that status with Precondition=0. New values:
+;    warm-start-needs-reset, quiesce-failed, config-access-short,
+;    interrupt-not-message-signaled.
+;
+; 4. TELEMETRY v11 (292 bytes) adds FailPhase (which callback died) and
+;    ResetAllowed (whether a reset was even permitted), so a warm restart on a
+;    default-configured devnode is one line to read instead of a
+;    cross-reference against ResetPath at offset 122.
+;
+; 5. AppleBcmBluetoothTelemetry.layout.json is checked in, generated from the
+;    struct rather than typed, and validates against the generator's own
+;    normalize_sidecar.
+;
+; The 0.13.0.0 RX fix remains unevaluated; it needs a cold boot.
+;
+; Both the .sys and the record layout changed; the version must move.
+; 0.16.0.0 (2026-08-02): INBOUND ACL WAS READ FROM THE WRONG BUFFER. THAT IS
+; THE BUG, AND IT IS NOT A TIMEOUT.
+;
+; MEASURED on the live J414s with 0.14.0.0, devnode Started, Stage 21, and the
+; record showing zero drops, zero timeouts, zero no-reader events:
+;
+;   * Settings "Add device" opens, lists devices, and then VANISHES -- no
+;     error dialog, no "could not connect". It closes FASTER when more devices
+;     are in range.
+;   * The tray Bluetooth panel discovers SOME devices but not all.
+;   * An iPhone pairs successfully, after a long stall on "Connecting".
+;   * A DualSense NEVER connects.
+;
+; THE DEFECT. The ACL device-to-host transfer ring is a MAPPED-PAYLOAD ring.
+; Ring creation lends the controller 128 buffers out of a separate pool (1028
+; bytes each, addressed by the entry index carried back in the completion's
+; message id) and the controller DMAs each inbound ACL packet into the lent
+; buffer. Its FooterSize is 0 -- nothing is ever written into the completion
+; entry itself.
+;
+; AppleBcmBtDrainCompletionRings read the completion FOOTER anyway. That is the
+; correct expression for the HCI EVENT ring, and both rings report into
+; completion ring 2, so the same line served both. Every inbound ACL frame
+; handed to the Windows Bluetooth stack was therefore 260 bytes of stale
+; completion-ring memory, and the frame the controller actually delivered was
+; never read at all.
+;
+; The same branch was additionally gated on `completion->Length <=
+; config->FooterSize`, i.e. the EVENT ring's 260 -- so every inbound ACL frame
+; longer than 260 bytes fell out of the if/else with NO counter, NO log and no
+; record. It ceased to exist. That is why the counters were clean.
+;
+; WHY THAT EXPLAINS ALL FOUR OBSERVATIONS, WITH ONE MECHANISM.
+;
+;   Secure Simple Pairing is carried entirely in HCI EVENTS -- IO Capability
+;   Request/Response, User Confirmation Request, Link Key Notification -- which
+;   were always delivered correctly. So a phone BONDS. Everything past the
+;   bond, and everything a HID peripheral needs (L2CAP signalling, SDP, the HID
+;   interrupt/control channels), rides on ACL, which was garbage: hence a
+;   DualSense that never connects. Discovery is partial because a device that
+;   needs an ACL round trip to qualify never qualifies. And the pairing UI
+;   faults rather than times out because it is being fed L2CAP headers made of
+;   arbitrary ring memory -- lengths and CIDs that never existed. More devices
+;   in range means ACL traffic starts sooner, which is why the modal dies
+;   sooner. The failure is DATA-DEPENDENT, not time-dependent, and that is what
+;   the observation predicts.
+;
+; 1. ACL IS READ FROM THE POOL, INDEXED BY THE COMPLETION'S MESSAGE ID, with
+;    the generation and entry-count validation the control ring already used.
+;    A completion that cannot be placed delivers NOTHING and is counted --
+;    delivering the wrong buffer is precisely the mistake being repaired.
+;    The length guard is now the ACL ring's own capacity, not the event ring's.
+;
+; 2. THE COMMAND REPLY IS NO LONGER TAKEN OUT OF THE STREAM. The synchronous
+;    sender used to consume the Command Complete and the write path re-injected
+;    it afterwards -- at the TAIL of a queue the drain had meanwhile filled
+;    with everything that arrived later. BthMini saw its reply behind up to 32
+;    later events, each costing its own read round trip, in an order the
+;    controller never produced. The waiter is now signalled with a COPY and the
+;    frame is enqueued in controller order; only this driver's OWN commands are
+;    absorbed, because BthPort has no business seeing a Command Complete for a
+;    command it never issued.
+;
+; 3. A REPLY MUST NOW MATCH THE PENDING OPCODE. The drain used to consume the
+;    first 0x0e/0x0f it saw while a command was outstanding, whatever opcode it
+;    carried -- so a Command Complete for opcode 0x0000, which is the
+;    controller re-granting command credit and carries no return parameters,
+;    could satisfy and corrupt a real command's completion. Overridable with
+;    HciStrictReplyMatch=0.
+;
+; 4. THE COMPLETION RINGS ARE NOW DRAINED WHEN NOTHING IS ASKING. They had two
+;    drain sites and BOTH required the host to be mid-command: the MSI DPC, and
+;    the poll slice inside a synchronous command's wait. An event the stack was
+;    WAITING for but had not asked a question to get -- Connection Complete, IO
+;    Capability Request, Inquiry Complete -- sat in the ring until the stack's
+;    own retry timer fired the next command. That is the long "Connecting"
+;    stall. Added: a drain on every IOCTL_BTHX_READ_HCI (the stack's read pump
+;    becomes the poll engine while traffic flows) and a periodic timer
+;    (HciPollIntervalMs, default 1 ms, 0 disables) for the idle case.
+;
+; 5. HciCommandsWritten NOW COUNTS THE SAME POPULATION AS HciCommandsCompleted.
+;    A 0.14.0.0 record read "Written=1, Completed=99" and was reported as a
+;    transposed argument pair. IT WAS NOT -- the arguments were in the right
+;    order and both numbers were accurate. Written counted only
+;    IOCTL_BTHX_WRITE_HCI while Completed counted every reply the controller
+;    sent, including the ~96 replies to this driver's own firmware chunk
+;    uploads. Written is now incremented in AppleBcmBtSendHciCommand, which
+;    every command goes through, and the host subset moved to
+;    HciHostCommandsWritten. A host test pins Completed <= Written.
+;
+; 6. TELEMETRY v12 (504 bytes) ADDS A RUNTIME BLOCK THAT IS RE-PERSISTED WHILE
+;    BLUETOOTH IS IN USE. The record was read before and after a pairing
+;    attempt and was BYTE-IDENTICAL, because it is only persisted when the
+;    transport DDI sees something new and after the first write nothing ever
+;    is. The v12 block carries the MSI verdict (InterruptCount,
+;    PolledFallbackUsed, four Drain* source counters), the ACL regression guard
+;    (AclFromMappedPoolCount, MalformedCompletionCount, TruncatedFrameCount,
+;    AclPayloadSource), latency high-water marks, the outstanding opcode, and
+;    an eight-deep ring of recent frames carrying -- per frame -- the event
+;    code, the drain source, the length the CONTROLLER reported, the length we
+;    DELIVERED, and the mapped-pool slot. A single reported/delivered mismatch
+;    there names a truncation outright.
+;
+; Both the .sys and the record layout changed; the version must move.
+; 0.17.0.0 (2026-08-02): 0.16.0.0'S POLL DEFAULT WAS 1 ms. THAT WAS MINE, IT
+; WAS INDEFENSIBLE, AND IT IS THE PRIME SUSPECT FOR THE GUEST-WIDE LATENCY
+; COLLAPSE MEASURED IN THE SAME WINDOW.
+;
+; MEASURED on the serial harness with 0.16.0.0 running: PING round trips at
+; ~50 ms immediately after a cold boot, six consecutive, rock steady; later in
+; the same boot median_ttfb 9.1-9.3 s, with trivial PowerShell commands timing
+; out entirely while in_flight drained normally -- i.e. the transport was fine
+; and the GUEST was taking that long to execute anything.
+;
+; WHAT 0.16.0.0 ACTUALLY SCHEDULED. WDF_TIMER_CONFIG_INIT_PERIODIC with a
+; period of 1 passes Period=1 to KeSetTimerEx. A periodic KTIMER whose period
+; is shorter than the system clock interval does not fire at 1 ms -- it fires
+; on EVERY CLOCK TICK, which is ~64 Hz at the default 15.625 ms interval and
+; 1000 Hz if anything in the guest has raised the timer resolution (ordinary
+; applications do this routinely). Either way it defeats tickless idle.
+;
+; And each tick was not free. AppleBcmBtDrainCompletionRings took InterruptLock
+; ONCE PER RING -- five times -- and AppleBcmBtServiceInboundQueues took
+; EventLock twice more, so a completely idle drain cost SEVEN WdfSpinLock
+; acquire/release pairs, i.e. fourteen IRQL transitions to DISPATCH_LEVEL, plus
+; five unconditional stores into the DART-mapped arena. On an ordinary machine
+; that is noise. Here the HAL is a bespoke AIC extension running under m1n1's
+; EL2 hypervisor, so an IRQL transition is not guaranteed to stay in the guest,
+; and the arena is device-visible rather than ordinary cached memory.
+;
+; THIS IS NOT PROVEN. It is a correlation plus a mechanism, and 0.17.0.0 makes
+; it both cheap and measurable rather than arguing about it.
+;
+; 1. AN IDLE TICK NOW COSTS NOTHING. All five head/tail pairs are compared
+;    WITHOUT ANY LOCK first; if every ring is empty the drain returns having
+;    taken no lock, raised no IRQL and written no device memory. This is safe,
+;    not merely fast: a completion tail is only advanced by the drain under
+;    InterruptLock and a head only by the controller's DMA, so a disagreement
+;    seen unlocked is real and is re-read authoritatively under the lock, while
+;    an agreement can at worst be one controller write stale -- picked up by the
+;    next tick, the next DPC, or the next IOCTL_BTHX_READ_HCI. It can DELAY a
+;    frame by one interval. It cannot drop one. The tail writeback is likewise
+;    now conditional on the tail having moved.
+;
+; 2. THE DEFAULT IS 32 ms, NOT 1, AND THERE IS A FLOOR OF 8. 32 ms is well
+;    inside every HCI timeout that matters -- the shortest thing the Bluetooth
+;    stack times is a command at ~1 s -- so it buys the entire benefit the 1 ms
+;    tick was reaching for at 1/30th of the wakeups. The floor exists so that
+;    no future override or edit can re-create a 1 ms tick without deliberately
+;    removing it. 0 stays meaningful and un-floored: it disables the timer.
+;
+; 3. THE TIMER DEMOTES ITSELF THE MOMENT MSI PROVES ITSELF. The timer exists
+;    for ONE failure mode: an interrupt that never reaches the guest. If MSI
+;    delivers, the DPC already drains on every message and the timer is pure
+;    overhead paid by the whole guest forever. So the first interrupt this
+;    device takes drops the period to HciPollIdleIntervalMs (default 512 ms).
+;    It is NOT stopped outright -- an interrupt path that works for command
+;    replies but drops one unsolicited message would strand exactly the event
+;    this whole change exists to deliver, and a stopped timer could not recover
+;    it. That is between 30x and 500x less periodic work than 0.16.0.0 and
+;    still strictly better than the unbounded wait that preceded 0.16.0.0.
+;
+; 4. TELEMETRY v13 (516 bytes) MAKES THE COST READABLE. PollTicks is the real
+;    tick count; DrainSkippedIdle is how many of those returned on the
+;    lock-free pre-check; PollTimerBackedOff says whether MSI was observed and
+;    the timer demoted. DrainSkippedIdle/PollTicks near 1 with
+;    PollTimerBackedOff=1 exonerates the poll as a latency source, from the
+;    record, without another A/B boot.
+;
+; THE A/B KNOB, AND WHERE IT ACTUALLY LIVES. HciPollIntervalMs is read with
+; PLUGPLAY_REGKEY_DRIVER -- the DRIVER SOFTWARE key, NOT the service Parameters
+; key:
+;
+;   HKLM\SYSTEM\CurrentControlSet\Control\Class
+;     \{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\<NNNN>
+;
+; where <NNNN> is the four-digit subkey whose MatchingDeviceId names this
+; driver. Setting it under Services\...\Parameters is silently ignored, which
+; would make an A/B falsely exonerate the driver.
+;
+; The 0.16.0.0 ACL fix is unchanged and still unevaluated by hand test.
+;
+; Both the .sys and the record layout changed; the version must move.
+;
+; 0.18.0.0 (2026-08-02): CORRECT THE BTHX WRITE COMPLETION CONTRACT.
+; IOCTL_BTHX_WRITE_HCI returns an ULONG byte count, not the packet-type enum,
+; and a host command completes when its bytes have been accepted by the
+; transport. Its Command Complete/Status arrives independently through
+; IOCTL_BTHX_READ_HCI. The old path reported 1 byte for every command and 2
+; for every ACL packet, then blocked the sequential parent queue waiting for a
+; reply whose read could not dispatch. Exact command/event/ACL embedded-length
+; checks now keep malformed firmware frames out of BthMini as well.
+;
+; The telemetry layout is unchanged, but the transport binary is not; move the
+; package version so Windows cannot retain 0.17.0.0 during validation.
+DriverVer = 08/02/2026,0.18.0.0
+CatalogFile = AppleBcmBluetooth.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleBcmBluetooth.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%Bcm4388Qemu.DeviceDesc% = Synthetic_Install, PCI\VEN_14E4&DEV_5F72&SUBSYS_00021B36
+%Bcm4387.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_5F71
+%Bcm4388.DeviceDesc% = Physical_Install, PCI\VEN_14E4&DEV_5F72
+
+[Physical_Install.NT]
+CopyFiles = DriverCopyFiles
+AddReg = Device_FirmwarePolicy
+
+[Physical_Install.NT.HW]
+AddReg = PhysicalTransportPolicy, Device_InterruptPolicy
+
+[Synthetic_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[Synthetic_Install.NT.HW]
+AddReg = SyntheticTransportPolicy, Device_InterruptPolicy
+
+[PhysicalTransportPolicy]
+HKR,,"SyntheticTransport",0x00010001,0
+
+[SyntheticTransportPolicy]
+HKR,,"SyntheticTransport",0x00010001,1
+
+; AppleBcmBtResolveFirmwareManifest reads "FirmwarePackagePath" from
+; PLUGPLAY_REGKEY_DRIVER -- the DRIVER SOFTWARE key, not the device hardware
+; key (AppleBcmBluetooth.c:1751-1765). An AddReg in a .HW section writes the
+; hardware key and would never be seen, so this deliberately hangs off the
+; plain [Physical_Install.NT] section instead. It is also a DIRECTORY: the
+; driver appends "\manifest.json" itself. Both differences are
+; why this is not the same edit as AppleBcmWifi's "ManifestPath".
+; Synthetic never downloads firmware, so it is not referenced there.
+;
+; THE VALUE MUST BE AN NT OBJECT-MANAGER PATH -- "\??\..." or "\Device\..." --
+; and is now ENFORCED as one (AppleBcmBtQueryPackageDirectory). The driver
+; opens files with ZwCreateFile and no base directory, so the Win32 form
+; "C:\NTASI\wireless" cannot be opened from kernel mode, even though that is
+; exactly the directory the generator's ntasi-wireless-firmware-install.cmd
+; copies the payload into. A trailing separator and a trailing REG_SZ
+; terminator are both trimmed before "\manifest.json" is appended, because
+; either one produces a name the object manager cannot resolve and neither is
+; visible in a %wZ log line.
+[Device_FirmwarePolicy]
+HKR,,"FirmwarePackagePath",0x00000000,"\??\C:\NTASI\wireless"
+
+[Device_InterruptPolicy]
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MSISupported",0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MessageNumberLimit",0x00010001,1
+HKR,"Interrupt Management\Affinity Policy","DevicePolicy",0x00010001,3
+
+[DriverCopyFiles]
+AppleBcmBluetooth.sys
+
+[Physical_Install.NT.Services]
+AddService = AppleBcmBluetooth, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Synthetic_Install.NT.Services]
+AddService = AppleBcmBluetooth, %SPSVCINST_ASSOCSERVICE%, Service_Install
+
+[Service_Install]
+DisplayName = %ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleBcmBluetooth.sys
+
+[Physical_Install.NT.Wdf]
+KmdfService = AppleBcmBluetooth, KmdfSection
+
+[Synthetic_Install.NT.Wdf]
+KmdfService = AppleBcmBluetooth, KmdfSection
+
+[KmdfSection]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple Broadcom Bluetooth driver"
+Bcm4387.DeviceDesc = "Apple BCM4387 Bluetooth"
+Bcm4388.DeviceDesc = "Apple BCM4388 Bluetooth"
+Bcm4388Qemu.DeviceDesc = "Apple BCM4388 Bluetooth synthetic test transport"
+ServiceDesc = "Apple Broadcom PCIe Bluetooth transport"

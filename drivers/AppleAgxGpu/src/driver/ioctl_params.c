@@ -1,0 +1,172 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * agxkmd.sys -- GET_PARAMS / GET_TIME. See ../../README.md SS4
+ * "Object model" (these two ioctls are the only ones with no object-table
+ * effect at all -- pure queries).
+ *
+ * REQUIRES THE WDK. See ../../README.md "Build reality".
+ */
+
+#include "agxkmd.h"
+
+#define AGXKMD_SGX_ID_VERSION 0xd04000u
+#define AGXKMD_SGX_ID_COUNTS_1 0xd04010u
+#define AGXKMD_SGX_ID_COUNTS_2 0xd04014u
+#define AGXKMD_SGX_CORE_MASKS_G14X 0xe01500u
+#define AGXKMD_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
+
+static NTSTATUS
+AgxkmdParamsRefresh(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    int rc;
+
+    Dev->MeasuredParamsValid = FALSE;
+    if (!Dev->GpuIdentityValid || !Dev->MaxFrequencyValid)
+        return STATUS_DEVICE_NOT_READY;
+    rc = agxkmd_t6020_params_measured(
+        &Dev->GpuIdRegisters, Dev->MaxFrequencyKHz,
+        false, &Dev->MeasuredParams);
+    if (rc != AGXKMD_T6020_ID_OK) {
+        RtlZeroMemory(&Dev->MeasuredParams, sizeof(Dev->MeasuredParams));
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Dev->MeasuredParamsValid = TRUE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AgxkmdParamsMeasureIdentity(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    struct agxkmd_t6020_identity identity;
+    int rc;
+
+    if (Dev == NULL || !Dev->HardwarePresent || Dev->SgxBase == NULL ||
+        Dev->SgxLength < AGXKMD_SGX_CORE_MASKS_G14X +
+                             3u * sizeof(uint32_t))
+        return STATUS_DEVICE_NOT_READY;
+    Dev->GpuIdentityValid = FALSE;
+    Dev->MeasuredParamsValid = FALSE;
+    Dev->GpuIdRegisters.id_version = READ_REGISTER_ULONG(
+        (volatile ULONG *)(Dev->SgxBase + AGXKMD_SGX_ID_VERSION));
+    Dev->GpuIdRegisters.id_counts_1 = READ_REGISTER_ULONG(
+        (volatile ULONG *)(Dev->SgxBase + AGXKMD_SGX_ID_COUNTS_1));
+    Dev->GpuIdRegisters.id_counts_2 = READ_REGISTER_ULONG(
+        (volatile ULONG *)(Dev->SgxBase + AGXKMD_SGX_ID_COUNTS_2));
+    for (uint32_t i = 0; i < 3u; i++) {
+        Dev->GpuIdRegisters.core_masks_g14x[i] = READ_REGISTER_ULONG(
+            (volatile ULONG *)(Dev->SgxBase +
+                AGXKMD_SGX_CORE_MASKS_G14X + i * sizeof(uint32_t)));
+    }
+    rc = agxkmd_t6020_identity_decode(&Dev->GpuIdRegisters, &identity);
+    if (rc != AGXKMD_T6020_ID_OK) {
+        RtlZeroMemory(&Dev->GpuIdRegisters, sizeof(Dev->GpuIdRegisters));
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Dev->GpuIdentityValid = TRUE;
+    if (!Dev->MaxFrequencyValid)
+        return STATUS_SUCCESS;
+    return AgxkmdParamsRefresh(Dev);
+}
+
+NTSTATUS
+AgxkmdParamsSetMaxFrequency(PAGXKMD_DEVICE_CONTEXT Dev,
+                             uint32_t MaxFrequencyKHz)
+{
+    if (Dev == NULL || MaxFrequencyKHz == 0)
+        return STATUS_INVALID_PARAMETER;
+    Dev->MaxFrequencyKHz = MaxFrequencyKHz;
+    Dev->MaxFrequencyValid = TRUE;
+    if (!Dev->GpuIdentityValid)
+        return STATUS_SUCCESS;
+    return AgxkmdParamsRefresh(Dev);
+}
+
+NTSTATUS
+AgxkmdIoctlGetParams(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, WDFREQUEST Request)
+{
+    struct ntasi_kmd_uapi_get_params *args;
+    struct ntasi_kmd_uapi_params_global out;
+    NTSTATUS status;
+    SIZE_T copyLen;
+    size_t len;
+
+    UNREFERENCED_PARAMETER(FileCtx);
+
+    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*args), (PVOID *)&args, &len);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return status;
+    }
+
+    if (agxkmd_validate_get_params(args) != AGXKMD_OK) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* A running firmware instance must only expose measured fuse, topology,
+     * frequency, and feature values. Until that discovery path lands, fail
+     * closed instead of returning the pre-firmware diagnostic identity as if
+     * it described the live GPU. */
+    if (Dev->FirmwareBooted) {
+        if (!Dev->MeasuredParamsValid) {
+            WdfRequestComplete(Request, STATUS_NOT_SUPPORTED);
+            return STATUS_NOT_SUPPORTED;
+        }
+        out = Dev->MeasuredParams;
+    } else {
+        agxkmd_t6020_params_provisional(&out);
+    }
+    copyLen = args->size < sizeof(out) ? (SIZE_T)args->size : sizeof(out);
+    status = AgxkmdCopyOutToUser((PVOID)(uintptr_t)args->pointer, &out, copyLen);
+    if (NT_SUCCESS(status) && !Dev->FirmwareBooted) {
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleAgxGpu: GET_PARAMS returned provisional T6020 identity; "
+                   "fused/runtime fields are zero\n");
+    }
+    WdfRequestComplete(Request, status);
+    return status;
+}
+
+NTSTATUS
+AgxkmdIoctlGetTime(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, WDFREQUEST Request)
+{
+    struct ntasi_kmd_uapi_get_time *args;
+    uint64_t rawCounter;
+    uint64_t timestampNs;
+    NTSTATUS status;
+    size_t len;
+
+    UNREFERENCED_PARAMETER(Dev);
+    UNREFERENCED_PARAMETER(FileCtx);
+
+    status = WdfRequestRetrieveInputBuffer(Request, sizeof(*args), (PVOID *)&args, &len);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return status;
+    }
+
+    if (agxkmd_validate_get_time(args) != AGXKMD_OK) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Linux Asahi reads the architectural physical counter, not SGX MMIO.
+     * T6020's source-pinned 24-MHz base clock reduces exactly to 125/3 ns
+     * per tick. The portable helper preserves the floor result without an
+     * overflowing raw*125 intermediate. */
+    if ((uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0) !=
+        NTASI_AGX_T6020_COUNTER_HZ) {
+        WdfRequestComplete(Request, STATUS_DEVICE_CONFIGURATION_ERROR);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    rawCounter = (uint64_t)_ReadStatusReg(AGXKMD_ARM64_CNTPCT_EL0);
+    if (ntasi_agx_t6020_ticks_to_ns(rawCounter, &timestampNs) !=
+        NTASI_AGX_TIME_OK) {
+        WdfRequestComplete(Request, STATUS_INTEGER_OVERFLOW);
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    args->gpu_timestamp = timestampNs;
+    WdfRequestSetInformation(Request, sizeof(*args));
+    WdfRequestComplete(Request, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}

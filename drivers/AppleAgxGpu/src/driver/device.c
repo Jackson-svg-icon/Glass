@@ -1,0 +1,1568 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * agxkmd.sys -- device object creation, PNP/power callbacks, the device
+ * interface, and per-file-handle lifecycle. See ../../README.md SS2
+ * ("The `\\.\AGXKMD` device") for the design this implements.
+ *
+ * REQUIRES THE WDK. See ../../README.md "Build reality".
+ */
+
+/*
+ * <initguid.h> must be included, in exactly one translation unit, before
+ * whatever header expands DEFINE_GUID(GUID_DEVINTERFACE_AGXKMD, ...)
+ * (agxkmd.h) -- otherwise every DEFINE_GUID in every including .c file
+ * expands to a mere `extern const GUID ...;` declaration and no
+ * translation unit ever allocates storage for it, which is exactly what a
+ * real link caught here: `LNK2001: unresolved external symbol
+ * GUID_DEVINTERFACE_AGXKMD` (this file is the natural place for it,
+ * being the sole caller of WdfDeviceCreateDeviceInterface(&GUID_DEVINTERFACE_AGXKMD)).
+ * See ../../BUILD-STATUS.md "Mechanical fixes".
+ */
+#include <initguid.h>
+#include "agxkmd.h"
+
+#define AGXKMD_CLOSE_BIND_POOL_TAG 'CBGA' /* "AGBC": close-time unbind batch */
+
+/*
+ * How long a start must survive before the crash-once-then-refuse guard
+ * believes it.
+ *
+ * The 0.6.0.0 failure did not happen inside any driver callback: KMDF
+ * connects this device's interrupt AFTER EvtDeviceD0Entry returns, and the
+ * machine died some seconds later when the boot USB controller stopped being
+ * serviced. Thirty seconds of wall clock with the interrupt live is long
+ * enough to have covered that, and short enough that an operator who set
+ * AgxForceStart does not have to wait for the guard to re-arm behaviour they
+ * are watching.
+ */
+#define AGXKMD_START_SETTLE_MS 30000
+
+static VOID
+AgxkmdUnmapHardwareResources(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    if (Dev->HwGlobalsBase != NULL)
+        MmUnmapIoSpace(Dev->HwGlobalsBase, Dev->HwGlobalsLength);
+    if (Dev->HwDataBBase != NULL)
+        MmUnmapIoSpace(Dev->HwDataBBase, Dev->HwDataBLength);
+    if (Dev->HwDataABase != NULL)
+        MmUnmapIoSpace(Dev->HwDataABase, Dev->HwDataALength);
+    if (Dev->UatHandoffBase != NULL)
+        MmUnmapIoSpace(Dev->UatHandoffBase, Dev->UatHandoffLength);
+    if (Dev->KernelTtbr1Va != NULL)
+        MmUnmapIoSpace(Dev->KernelTtbr1Va, Dev->KernelTtbr1Length);
+    if (Dev->UatTtbatBase != NULL)
+        MmUnmapIoSpace(Dev->UatTtbatBase, Dev->UatTtbatLength);
+    if (Dev->SgxBase != NULL)
+        MmUnmapIoSpace(Dev->SgxBase, Dev->SgxLength);
+    if (Dev->AscCpuBase != NULL)
+        MmUnmapIoSpace(Dev->AscCpuBase, Dev->AscCpuLength);
+
+    Dev->AscCpuBase = NULL;
+    Dev->AscCpuLength = 0;
+    Dev->AscMailboxBase = NULL;
+    Dev->AscMailboxLength = 0;
+    Dev->SgxBase = NULL;
+    Dev->SgxLength = 0;
+    Dev->PmgrBase = NULL;
+    Dev->PmgrLength = 0;
+    Dev->UatTtbatBase = NULL;
+    Dev->UatTtbatLength = 0;
+    Dev->KernelTtbr1Va = NULL;
+    Dev->KernelTtbr1Length = 0;
+    Dev->UatHandoffBase = NULL;
+    Dev->UatHandoffLength = 0;
+    Dev->HwDataABase = NULL;
+    Dev->HwDataALength = 0;
+    Dev->HwDataBBase = NULL;
+    Dev->HwDataBLength = 0;
+    Dev->HwGlobalsBase = NULL;
+    Dev->HwGlobalsLength = 0;
+    Dev->UatTtbat = NULL;
+    Dev->UatHandoff = NULL;
+    Dev->KernelTtbr1Pa = 0;
+    Dev->AscHw = NULL;
+    (VOID)InterlockedExchange(&Dev->CompletionPathPoisoned, 0);
+    /* Nothing may replay a message captured against an aperture that is
+     * about to be unmapped. */
+    AgxkmdMailboxRingReset(Dev);
+    /* The recovery budget is per D0 cycle: a fresh power-up starts over. */
+    Dev->RecoveryAttempts = 0;
+    Dev->RecoverySuccesses = 0;
+    RtlZeroMemory(&Dev->GpuIdRegisters, sizeof(Dev->GpuIdRegisters));
+    RtlZeroMemory(&Dev->MeasuredParams, sizeof(Dev->MeasuredParams));
+    Dev->MaxFrequencyKHz = 0;
+    Dev->GpuIdentityValid = FALSE;
+    Dev->MaxFrequencyValid = FALSE;
+    Dev->MeasuredParamsValid = FALSE;
+    RtlZeroMemory(&Dev->GpuPower, sizeof(Dev->GpuPower));
+    Dev->HardwarePresent = FALSE;
+}
+
+static PVOID
+AgxkmdMapResource(const struct ntasi_agx_resource_range *Range,
+                   ULONG Protection)
+{
+    PHYSICAL_ADDRESS address;
+
+    address.QuadPart = (LONGLONG)Range->start;
+    return MmMapIoSpaceEx(address, (SIZE_T)Range->length, Protection);
+}
+
+/*
+ * Refuse to map any DRAM-backed GPU carveout that Windows' memory manager
+ * still owns.
+ *
+ * Descriptors 2..7 of the GPU _CRS are system DRAM, not MMIO: the three UAT
+ * regions plus m1n1's HwDataA/HwDataB/Globals. The boot chain is only
+ * partially trustworthy here -- Mu reserves the three UAT regions from the
+ * live ADT (and even that reservation is non-fatal), while HwDataA/HwDataB/
+ * Globals are documented as having "no known live source; not reserved".
+ *
+ * If such a range is still part of OS-managed memory then mapping it would
+ * create a non-cacheable alias of a page the OS maps cacheable, and would hand
+ * live kernel memory to GPU firmware as its private DMA region. The firmware
+ * workstream already lost two boots to exactly this (a computed HwDataA range
+ * that contained Mu's own live SP_EL1), so the Windows side proves it instead
+ * of assuming it.
+ *
+ * MmGetPhysicalMemoryRanges() enumerates the ranges the memory manager
+ * manages; a properly reserved range is absent from it. Intersection therefore
+ * means "not reserved", and is fatal to PrepareHardware. A query that fails
+ * outright is also fatal -- an unrunnable safety check is not a pass.
+ *
+ * See cores/agx-carveout-core for the pure decision logic and its tests.
+ */
+static NTSTATUS
+AgxkmdVerifyCarveoutsNotOsOwned(
+    const struct ntasi_agx_resource_range Ranges[NTASI_AGX_RESOURCE_COUNT])
+{
+    /* _CRS order 2..7: the DRAM-backed descriptors, in publication order. */
+    static const enum ntasi_agx_resource_role dramRoles[] = {
+        NTASI_AGX_RESOURCE_TTBS,
+        NTASI_AGX_RESOURCE_PAGETABLES,
+        NTASI_AGX_RESOURCE_HANDOFF,
+        NTASI_AGX_RESOURCE_HWDATA_A,
+        NTASI_AGX_RESOURCE_HWDATA_B,
+        NTASI_AGX_RESOURCE_GLOBALS,
+    };
+    static const PCSTR dramNames[] = {
+        "uat_ttbs", "uat_pagetables", "uat_handoff",
+        "hw_data_a", "hw_data_b", "globals",
+    };
+    const ULONG dramCount = ARRAYSIZE(dramRoles);
+    PPHYSICAL_MEMORY_RANGE osRanges;
+    struct ntasi_agx_carveout_range *osList = NULL;
+    size_t osCount = 0;
+    ULONG unsafeCount = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    NT_ASSERT(dramCount == ARRAYSIZE(dramNames));
+
+    /* Caller owns the returned array and must free it from paged pool. */
+    osRanges = MmGetPhysicalMemoryRanges();
+    if (osRanges == NULL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: MmGetPhysicalMemoryRanges failed; cannot "
+                   "prove GPU carveouts are reserved\n");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    /* The array is terminated by a zeroed entry. */
+    while (osRanges[osCount].BaseAddress.QuadPart != 0 ||
+           osRanges[osCount].NumberOfBytes.QuadPart != 0)
+        osCount++;
+    if (osCount == 0) {
+        ExFreePool(osRanges);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: empty OS physical-memory range list; GPU "
+                   "carveout safety is unverifiable\n");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    osList = (struct ntasi_agx_carveout_range *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, osCount * sizeof(*osList),
+        AGXKMD_CARVEOUT_POOL_TAG);
+    if (osList == NULL) {
+        ExFreePool(osRanges);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    for (size_t index = 0; index < osCount; index++) {
+        LONGLONG base = osRanges[index].BaseAddress.QuadPart;
+        LONGLONG bytes = osRanges[index].NumberOfBytes.QuadPart;
+
+        /* A negative base or length is nonsensical; publish it as a malformed
+         * zero-length entry, which the core skips rather than trusting. */
+        osList[index].start = base < 0 ? 0 : (uint64_t)base;
+        osList[index].length = bytes <= 0 ? 0 : (uint64_t)bytes;
+    }
+    ExFreePool(osRanges);
+
+    for (ULONG index = 0; index < dramCount; index++) {
+        const struct ntasi_agx_resource_range *range =
+            &Ranges[dramRoles[index]];
+        struct ntasi_agx_carveout_range carveout;
+        struct ntasi_agx_carveout_conflict conflict;
+        enum ntasi_agx_carveout_verdict verdict;
+
+        carveout.start = range->start;
+        carveout.length = range->length;
+        RtlZeroMemory(&conflict, sizeof(conflict));
+        if (ntasi_agx_carveout_classify(&carveout, osList, osCount, &verdict,
+                                        &conflict) !=
+            NTASI_AGX_CARVEOUT_OK) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        if (ntasi_agx_carveout_verdict_is_safe(verdict))
+            continue;
+
+        /* Report every offending descriptor in one boot: the firmware
+         * workstream needs the whole list, not one item per attempt. */
+        unsafeCount++;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: carveout %s [0x%llx +0x%llx] is %s; refusing "
+                   "to map it (conflict 0x%llx +0x%llx)\n",
+                   dramNames[index],
+                   (unsigned long long)carveout.start,
+                   (unsigned long long)carveout.length,
+                   ntasi_agx_carveout_verdict_name(verdict),
+                   (unsigned long long)conflict.start,
+                   (unsigned long long)conflict.length);
+    }
+
+    RtlSecureZeroMemory(osList, osCount * sizeof(*osList));
+    ExFreePoolWithTag(osList, AGXKMD_CARVEOUT_POOL_TAG);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (unsafeCount != 0) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: %lu of %lu DRAM-backed GPU carveouts are not "
+                   "reserved by firmware; the GPU cannot be started safely\n",
+                   unsafeCount, dramCount);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AgxkmdCollectResourceContract(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    WDFCMRESLIST ResourcesTranslated,
+    struct ntasi_agx_resource_range Ranges[NTASI_AGX_RESOURCE_COUNT],
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR *Interrupt)
+{
+    ULONG memoryCount = 0;
+    ULONG interruptCount = 0;
+    ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
+
+    *Interrupt = NULL;
+    RtlZeroMemory(Ranges, sizeof(*Ranges) * NTASI_AGX_RESOURCE_COUNT);
+    for (ULONG index = 0; index < count; index++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor =
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
+        if (descriptor == NULL) {
+            AgxkmdTelemetryRecordInterrupt(Dev, NULL, memoryCount,
+                                           interruptCount);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        if (descriptor->Type == CmResourceTypeMemory) {
+            if (memoryCount < NTASI_AGX_RESOURCE_COUNT) {
+                if (descriptor->u.Memory.Start.QuadPart < 0) {
+                    AgxkmdTelemetryRecordInterrupt(Dev, *Interrupt,
+                                                   memoryCount,
+                                                   interruptCount);
+                    return STATUS_DEVICE_CONFIGURATION_ERROR;
+                }
+                Ranges[memoryCount].start =
+                    (uint64_t)descriptor->u.Memory.Start.QuadPart;
+                Ranges[memoryCount].length = descriptor->u.Memory.Length;
+            }
+            memoryCount++;
+        } else if (descriptor->Type == CmResourceTypeInterrupt) {
+            if (interruptCount == 0)
+                *Interrupt = descriptor;
+            interruptCount++;
+        }
+    }
+    /* Record the interrupt facts BEFORE any early return: the whole point of
+     * the record is to survive the failure that follows. */
+    AgxkmdTelemetryRecordInterrupt(Dev, *Interrupt, memoryCount,
+                                   interruptCount);
+    if (Dev != NULL && memoryCount >= 2u) {
+        Dev->StartTelemetry.asc_physical_address =
+            Ranges[NTASI_AGX_RESOURCE_ASC].start;
+        Dev->StartTelemetry.sgx_physical_address =
+            Ranges[NTASI_AGX_RESOURCE_SGX].start;
+    }
+    if (memoryCount != NTASI_AGX_RESOURCE_COUNT || interruptCount != 1)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (ntasi_agx_t6020_resources_validate(
+            Ranges, NTASI_AGX_RESOURCE_COUNT) != NTASI_AGX_RESOURCE_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG index = 0; index < NTASI_AGX_RESOURCE_COUNT; index++) {
+        if (Ranges[index].length > MAXSIZE_T)
+            return STATUS_INTEGER_OVERFLOW;
+    }
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN
+AgxkmdFileOwnsVm(PAGXKMD_FILE_CONTEXT FileCtx, uint32_t VmId)
+{
+    for (uint32_t i = 0; i < FileCtx->OwnedVmCount; i++) {
+        if (FileCtx->OwnedVmIds[i] == VmId)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+BOOLEAN
+AgxkmdFileOwnsBo(PAGXKMD_FILE_CONTEXT FileCtx, uint32_t Handle)
+{
+    for (uint32_t i = 0; i < FileCtx->OwnedBoCount; i++) {
+        if (FileCtx->OwnedBoHandles[i] == Handle)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+BOOLEAN
+AgxkmdFileOwnsQueue(PAGXKMD_FILE_CONTEXT FileCtx, uint32_t QueueId)
+{
+    for (uint32_t i = 0; i < FileCtx->OwnedQueueCount; i++) {
+        if (FileCtx->OwnedQueueIds[i] == QueueId)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+BOOLEAN
+AgxkmdFileOwnsSync(PAGXKMD_FILE_CONTEXT FileCtx, uint32_t Handle)
+{
+    for (uint32_t i = 0; i < FileCtx->OwnedSyncCount; i++) {
+        if (FileCtx->OwnedSyncHandles[i] == Handle)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static NTSTATUS
+AgxkmdReleaseFileBindings(PAGXKMD_DEVICE_CONTEXT Dev,
+                           PAGXKMD_FILE_CONTEXT FileCtx)
+{
+    NTSTATUS result = STATUS_SUCCESS;
+    NTSTATUS status;
+
+    status = WdfWaitLockAcquire(Dev->BindLock, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+    for (uint32_t vmIndex = 0; vmIndex < FileCtx->OwnedVmCount; vmIndex++) {
+        uint32_t vmId = FileCtx->OwnedVmIds[vmIndex];
+        uint32_t count = 0;
+        struct agxkmd_binding *bindings = NULL;
+        struct ntasi_kmd_uapi_gem_bind_op *ops = NULL;
+        int rc = AgxkmdObjBindingSnapshotVm(Dev, vmId, NULL, 0, &count);
+
+        if (rc == AGXKMD_OK && count == 0)
+            continue;
+        if (rc != AGXKMD_ERR_NO_SPACE || count == 0) {
+            result = AgxkmdNtStatusFromObjStatus(rc);
+            break;
+        }
+        bindings = (struct agxkmd_binding *)ExAllocatePool2(
+            POOL_FLAG_PAGED, (SIZE_T)count * sizeof(*bindings),
+            AGXKMD_CLOSE_BIND_POOL_TAG);
+        ops = (struct ntasi_kmd_uapi_gem_bind_op *)ExAllocatePool2(
+            POOL_FLAG_PAGED, (SIZE_T)count * sizeof(*ops),
+            AGXKMD_CLOSE_BIND_POOL_TAG);
+        if (bindings == NULL || ops == NULL) {
+            result = STATUS_INSUFFICIENT_RESOURCES;
+            if (bindings != NULL)
+                ExFreePoolWithTag(bindings, AGXKMD_CLOSE_BIND_POOL_TAG);
+            if (ops != NULL)
+                ExFreePoolWithTag(ops, AGXKMD_CLOSE_BIND_POOL_TAG);
+            break;
+        }
+        rc = AgxkmdObjBindingSnapshotVm(Dev, vmId, bindings, count, &count);
+        if (rc == AGXKMD_OK) {
+            RtlZeroMemory(ops, (SIZE_T)count * sizeof(*ops));
+            for (uint32_t i = 0; i < count; i++) {
+                ops[i].flags = NTASI_KMD_UAPI_BIND_UNBIND;
+                ops[i].range = bindings[i].range;
+                ops[i].addr = bindings[i].addr;
+            }
+
+            /* Validate the complete teardown set before changing hardware.
+             * BindLock keeps the snapshot stable through every chunk. */
+            rc = AgxkmdObjBindingValidateBatch(Dev, vmId, ops, count);
+            status = AgxkmdNtStatusFromObjStatus(rc);
+            for (uint32_t first = 0; NT_SUCCESS(status) && first < count;) {
+                uint32_t batchCount = 0;
+                uint64_t batchPages = 0;
+
+                while (first + batchCount < count) {
+                    uint64_t pages = ops[first + batchCount].range /
+                                     NTASI_AGX_UAT_PAGE_SIZE;
+                    if (pages == 0 || pages > AGXKMD_UAT_MAX_BATCH_PAGES) {
+                        status = STATUS_INTERNAL_ERROR;
+                        break;
+                    }
+                    if (batchPages > AGXKMD_UAT_MAX_BATCH_PAGES - pages)
+                        break;
+                    batchPages += pages;
+                    batchCount++;
+                }
+                if (!NT_SUCCESS(status))
+                    break;
+                if (batchCount == 0) {
+                    status = STATUS_INTERNAL_ERROR;
+                    break;
+                }
+                status = AgxkmdUatBindBatch(Dev, vmId, &ops[first], batchCount);
+                if (!NT_SUCCESS(status))
+                    break;
+                rc = AgxkmdObjBindingCommitBatch(Dev, vmId, &ops[first],
+                                                 batchCount);
+                if (rc != AGXKMD_OK) {
+                    status = STATUS_INTERNAL_ERROR;
+                    break;
+                }
+                first += batchCount;
+            }
+            if (!NT_SUCCESS(status))
+                result = status;
+        } else {
+            result = AgxkmdNtStatusFromObjStatus(rc);
+        }
+        ExFreePoolWithTag(ops, AGXKMD_CLOSE_BIND_POOL_TAG);
+        ExFreePoolWithTag(bindings, AGXKMD_CLOSE_BIND_POOL_TAG);
+        if (!NT_SUCCESS(result))
+            break;
+    }
+    WdfWaitLockRelease(Dev->BindLock);
+    return result;
+}
+
+NTSTATUS
+AgxkmdCreateDevice(PWDFDEVICE_INIT DeviceInit)
+{
+    NTSTATUS status;
+    WDFDEVICE device;
+    WDF_OBJECT_ATTRIBUTES deviceAttributes;
+    WDF_OBJECT_ATTRIBUTES requestAttributes;
+    WDF_PNPPOWER_EVENT_CALLBACKS pnpPowerCallbacks;
+    WDF_FILEOBJECT_CONFIG fileConfig;
+    WDF_OBJECT_ATTRIBUTES fileAttributes;
+    WDF_OBJECT_ATTRIBUTES queueAttributes;
+    WDF_IO_QUEUE_CONFIG queueConfig;
+    WDFQUEUE queue;
+    PAGXKMD_DEVICE_CONTEXT devCtx;
+
+    /*
+     * Non-WDDM: no DxgkInitialize, no WDF_DEVICE_CLASS_MONITOR/display
+     * class registration. This is exactly the KMDF shape of a plain bus
+     * function driver -- README.md SS1 "why K1 is not a WDDM adapter".
+     */
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpPowerCallbacks);
+    pnpPowerCallbacks.EvtDevicePrepareHardware = AgxkmdEvtDevicePrepareHardware;
+    pnpPowerCallbacks.EvtDeviceReleaseHardware = AgxkmdEvtDeviceReleaseHardware;
+    pnpPowerCallbacks.EvtDeviceD0Entry = AgxkmdEvtDeviceD0Entry;
+    /* Only reached once KMDF's own interrupt connect succeeded; it exists to
+     * put that fact in the start telemetry record. See
+     * AgxkmdEvtDeviceD0EntryPostInterruptsEnabled(). */
+    pnpPowerCallbacks.EvtDeviceD0EntryPostInterruptsEnabled =
+        AgxkmdEvtDeviceD0EntryPostInterruptsEnabled;
+    pnpPowerCallbacks.EvtDeviceD0Exit = AgxkmdEvtDeviceD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
+
+    /* Demand-start, never boot-critical (roadmap SS7 / README.md
+     * "Signing"): the INF's Service entry sets StartType = SERVICE_DEMAND_START
+     * (3), not code here -- WDF has no per-device "start type" API, this is
+     * purely an INF/registry property. Noted here so the two halves of the
+     * "demand-start" claim (code + INF) are cross-referenced from the code
+     * that would otherwise look boot-path-adjacent. */
+
+    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, AgxkmdEvtFileCreate, AgxkmdEvtFileClose,
+                                WDF_NO_EVENT_CALLBACK);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttributes, AGXKMD_FILE_CONTEXT);
+    WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, &fileAttributes);
+
+    /* METHOD_BUFFERED for every ioctl (NTASI_KMD_UAPI_CTL()'s
+     * METHOD_BUFFERED=0 encoding, kmd_uapi.h "Windows DeviceIoControl
+     * transport") -- WDF hands the handler a single flat buffer for both
+     * input and output, which is exactly the flat fixed-size struct shape
+     * every ntasi_kmd_uapi_* argument struct already has. */
+    WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
+
+    WdfDeviceInitSetExclusive(DeviceInit, FALSE); /* multiple UMD clients,
+                                                    * like a DRM render node */
+
+    /* Every request receives a zeroed async context. EvtIoStop can therefore
+     * inspect a request safely even while SUBMIT is still in its synchronous
+     * copy/validation phase and before it publishes persistent ownership. */
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
+        &requestAttributes, AGXKMD_ASYNC_REQUEST_CONTEXT);
+    WdfDeviceInitSetRequestAttributes(DeviceInit, &requestAttributes);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes, AGXKMD_DEVICE_CONTEXT);
+    deviceAttributes.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfDeviceCreate(&DeviceInit, &deviceAttributes, &device);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    devCtx = AgxkmdGetDeviceContext(device);
+    RtlZeroMemory(devCtx, sizeof(*devCtx));
+    devCtx->WdfDevice = device;
+    /* Seed the start record and publish it immediately: an AddDevice that
+     * dies below this line is then distinguishable from an image that never
+     * loaded at all. */
+    AgxkmdTelemetryInit(devCtx);
+    AgxkmdPublishStartTelemetry(devCtx);
+
+    {
+        WDF_OBJECT_ATTRIBUTES lockAttrs;
+        WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+        lockAttrs.ParentObject = device;
+        status = WdfSpinLockCreate(&lockAttrs, &devCtx->ObjTableLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfSpinLockCreate(&lockAttrs, &devCtx->SyncLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfSpinLockCreate(&lockAttrs, &devCtx->AsyncLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfSpinLockCreate(&lockAttrs, &devCtx->SubmissionLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfSpinLockCreate(&lockAttrs, &devCtx->BufferSlotLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfSpinLockCreate(&lockAttrs, &devCtx->RtkitDvaLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfWaitLockCreate(&lockAttrs, &devCtx->BoLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfWaitLockCreate(&lockAttrs, &devCtx->TimestampLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfWaitLockCreate(&lockAttrs, &devCtx->UatLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfWaitLockCreate(&lockAttrs, &devCtx->BindLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfWaitLockCreate(&lockAttrs, &devCtx->HeapLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfWaitLockCreate(&lockAttrs, &devCtx->VmHeapLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfWaitLockCreate(&lockAttrs, &devCtx->QueueLock);
+        if (!NT_SUCCESS(status))
+            return status;
+        status = WdfWaitLockCreate(&lockAttrs, &devCtx->AsyncWorkerLock);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
+    ntasi_agx_timestamp_table_init(&devCtx->TimestampObjects);
+    devCtx->NextTimestampOwnerId = 1;
+
+    {
+        WDF_OBJECT_ATTRIBUTES workItemAttrs;
+        WDF_WORKITEM_CONFIG workItemConfig;
+
+        WDF_OBJECT_ATTRIBUTES_INIT(&workItemAttrs);
+        workItemAttrs.ParentObject = device;
+        WDF_WORKITEM_CONFIG_INIT(&workItemConfig,
+                                 AgxkmdEvtCompletionWorkItem);
+        status = WdfWorkItemCreate(&workItemConfig, &workItemAttrs,
+                                   &devCtx->CompletionWorkItem);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    {
+        WDF_OBJECT_ATTRIBUTES workItemAttrs;
+        WDF_WORKITEM_CONFIG workItemConfig;
+
+        WDF_OBJECT_ATTRIBUTES_INIT(&workItemAttrs);
+        workItemAttrs.ParentObject = device;
+        WDF_WORKITEM_CONFIG_INIT(&workItemConfig,
+                                 AgxkmdEvtSubmissionWorkItem);
+        status = WdfWorkItemCreate(&workItemConfig, &workItemAttrs,
+                                   &devCtx->SubmissionWorkItem);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    {
+        WDF_OBJECT_ATTRIBUTES timerAttrs;
+        WDF_TIMER_CONFIG timerConfig;
+
+        WDF_OBJECT_ATTRIBUTES_INIT(&timerAttrs);
+        timerAttrs.ParentObject = device;
+        /* Stated, not inherited. See the StartSettleTimer below for why. */
+        timerAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+        WDF_TIMER_CONFIG_INIT(&timerConfig, AgxkmdEvtSyncWaitTimer);
+        timerConfig.AutomaticSerialization = FALSE;
+        status = WdfTimerCreate(
+            &timerConfig, &timerAttrs, &devCtx->SyncWaitTimer);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
+    agxkmd_objtable_init(&devCtx->ObjTable);
+    ntasi_kmd_syncobj_store_init(&devCtx->SyncStore);
+    ntasi_agx_sync_wait_registry_init(&devCtx->SyncWaits);
+    ntasi_agx_async_fence_store_init(&devCtx->AsyncFences);
+    ntasi_agx_async_scheduler_init(&devCtx->AsyncScheduler);
+    agxkmd_async_bridge_init(&devCtx->AsyncBridge);
+    ntasi_agx_queue_store_init(&devCtx->SubmissionStore);
+    ntasi_agx_submission_owner_store_init(&devCtx->SubmissionOwners);
+    ntasi_agx_completion_fifo_init(&devCtx->CompletionRetirements);
+    ntasi_agx_buffer_slot_allocator_init(&devCtx->BufferSlots);
+
+    {
+        WDF_OBJECT_ATTRIBUTES timerAttrs;
+        WDF_TIMER_CONFIG timerConfig;
+
+        WDF_OBJECT_ATTRIBUTES_INIT(&timerAttrs);
+        timerAttrs.ParentObject = device;
+        /*
+         * STATED EXPLICITLY, NOT INHERITED.
+         *
+         * This callback writes and flushes the registry
+         * (AgxkmdStartGuardPersist -> WdfDeviceOpenRegistryKey /
+         * WdfRegistryAssignValue / ZwFlushKey), all of which are
+         * PASSIVE_LEVEL-only and pull PAGED pool through the configuration
+         * manager. Run at DISPATCH_LEVEL it is an IRQL_NOT_LESS_OR_EQUAL
+         * inside the heap's LFH commit path -- and on 2026-08-01 this machine
+         * took exactly that bugcheck
+         * (ntoskrnl!RtlpHpLfhSubsegmentCommitBlock+0x278, IRQL 2), once,
+         * shortly after a forced GPU start, with no attribution.
+         *
+         * Source audit says this timer was already passive: the WDFDEVICE sets
+         * WdfExecutionLevelPassive (above), WDF_OBJECT_ATTRIBUTES_INIT leaves
+         * WdfExecutionLevelInheritFromParent, and the two WdfWorkItemCreate
+         * calls above -- which KMDF fails with
+         * STATUS_WDF_INCOMPATIBLE_EXECUTION_LEVEL under a non-passive parent
+         * -- succeeded on that boot. That is an argument, not a guarantee, and
+         * it silently stops holding the day someone drops ParentObject.
+         *
+         * Saying it here costs nothing and turns the argument into a fact.
+         * AgxkmdStartGuardPersist additionally refuses at raised IRQL rather
+         * than bugchecking, so the containment survives even this being wrong.
+         */
+        timerAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+        WDF_TIMER_CONFIG_INIT(&timerConfig, AgxkmdEvtStartSettleTimer);
+        timerConfig.AutomaticSerialization = FALSE;
+        status = WdfTimerCreate(
+            &timerConfig, &timerAttrs, &devCtx->StartSettleTimer);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
+    /*
+     * THE MAILBOX WDFINTERRUPT IS **NOT** CREATED HERE. See
+     * AgxkmdEvtDevicePrepareHardware().
+     *
+     * This is the 0.7.0.0 fix for the 0.6.0.0 BUGCODE_USB3_DRIVER (0x144).
+     * KMDF connects every WDFINTERRUPT a device owns as soon as
+     * EvtDeviceD0Entry returns success -- FxPkgPnp::
+     * PowerD0StartingConnectInterrupt() runs after that callback, which is
+     * exactly why AgxkmdEvtDeviceD0EntryPostInterruptsEnabled() can be used
+     * as proof the connect happened. 0.6.0.0 was the first build ever to
+     * return success from EvtDeviceD0Entry, and it returned success on the
+     * DOCUMENTED FAIL-OPEN PATH, i.e. with:
+     *
+     *   - the ASC CPU never started (AgxkmdFirmwareBoot's calibration-blob
+     *     gate returns before AgxkmdRtkitPlatformStartAsc),
+     *   - Dev->AscTransport therefore all-zero: ops.mailbox_read32 == NULL
+     *     and hw == NULL, and
+     *   - the GFX power domain put BACK to its inherited PWRGATE state by
+     *     the fail-open AgxkmdPowerDown().
+     *
+     * Connecting a level-triggered, exclusive AIC line (physical 1146,
+     * published GSIV 46) in that state arms a DIRQL ISR whose first act is
+     * ntasi_asc_can_receive(&Dev->AscTransport) -- a NULL function-pointer
+     * call through a NULL `hw` pointer, into an aperture this driver's own
+     * NEEDS-HARDWARE.md SS9 and AppleAgxGpuTelemetry.h both state "sits
+     * inside the GFX power domain ... reading it unpowered takes an SError".
+     * Nothing can deassert that level line while the block is unpowered, so
+     * the first assertion is unrecoverable.
+     *
+     * Creating the interrupt in PrepareHardware instead -- which KMDF
+     * explicitly permits, provided ReleaseHardware deletes it -- lets the
+     * driver decide, from the calibration blobs it can already read, whether
+     * this boot will ever have a mailbox worth listening to. When it will
+     * not, no WDFINTERRUPT exists, KMDF is never asked to connect AIC 1146,
+     * and the fail-open start is genuinely fail-open.
+     *
+     * The configuration below moved with it; the reasoning is unchanged:
+     *
+     * The generated J414s _CRS contains one level-triggered, exclusive ASC
+     * v4 I2A recv-not-empty interrupt. It is LINE-BASED (no
+     * CM_RESOURCE_INTERRUPT_MESSAGE) and PRIMARY: a plain AIC line aliased
+     * to GSIV 46 through the CSRT ALI2 table, so the arbiter assigns it a
+     * real DIRQL in the translated descriptor's u.Interrupt.Level.
+     *
+     * THIS INTERRUPT CANNOT BE PASSIVE-HANDLED. DO NOT SET PassiveHandling
+     * BACK TO WdfTrue.
+     *
+     * KMDF implements passive handling by OVERWRITING the descriptor's IRQL:
+     * FxInterrupt::AssignResources() does
+     *     m_InterruptInfo.Irql = (KIRQL)CmDescTrans->u.Interrupt.Level;
+     *     if (IsPassiveConnect()) { m_InterruptInfo.Irql = PASSIVE_LEVEL; }
+     * and FxInterrupt::ConnectInternal() then hands that Irql, together with
+     * m_SynchronizeIrql (PASSIVE_LEVEL) and a NULL SpinLock, to
+     * IoConnectInterruptEx as CONNECT_FULLY_SPECIFIED[_GROUP]. wdm.h's
+     * contract for that member is "SynchronizeIrql ... must be greater than
+     * or equal to the IRQL associated with the interrupt", and the
+     * documented passive rule is that the ISR runs at PASSIVE_LEVEL only
+     * "if SynchronizeIrql = PASSIVE_LEVEL, and the maximum IRQL of this set
+     * of interrupts is PASSIVE_LEVEL". Only SECONDARY interrupts -- GPIO
+     * pins behind a secondary interrupt controller, flagged
+     * CM_RESOURCE_INTERRUPT_SECONDARY_INTERRUPT -- have a translated Level
+     * of PASSIVE_LEVEL. That is exactly why drivers/AppleSpi3Diag may
+     * passive-handle its nub GPIO 6 line and this driver may not
+     * passive-handle a primary AIC line: the request is rejected at connect
+     * time, inside FxPkgPnp::PowerD0StartingConnectInterrupt(), which runs
+     * AFTER EvtDeviceD0Entry returns success and reports the failure with
+     * the same STATUS_DEVICE_POWER_FAILURE (0xC000009E) constant.
+     *
+     * The RTKit drain genuinely does need PASSIVE_LEVEL -- it allocates pool
+     * and maps UAT pages -- so the work is split the way Linux's
+     * apple-mailbox splits it. The DIRQL ISR performs only the MMIO-only
+     * I2A FIFO drain, which is the ONLY thing that deasserts this
+     * level-triggered line and therefore must not be deferred, and stores
+     * the raw messages in Dev->MailboxRing. EvtInterruptWorkItem then
+     * replays that ring at PASSIVE_LEVEL and does everything else.
+     *
+     * The translated descriptor's real Level is published in the start
+     * telemetry record (interrupt_level) so this reasoning is checkable
+     * from the desktop rather than assumed.
+     */
+
+    /* Device interface: GUID_DEVINTERFACE_AGXKMD lets a UMD enumerate this
+     * adapter via SetupAPI/CM_Get_Device_Interface_List, the mechanism
+     * drivers/AppleAgxGpu/README.md SS4 item 4 specifies for
+     * hk_enumerate_physical_devices_win(). */
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_AGXKMD, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Plus a fixed \\.\AGXKMD symbolic link (the task's own naming) for
+     * direct CreateFile() access without an interface-GUID walk -- a
+     * convenience on top of the interface, not a replacement for it. */
+    {
+        UNICODE_STRING symlink;
+        RtlInitUnicodeString(&symlink, AGXKMD_SYMBOLIC_LINK_NAME);
+        status = WdfDeviceCreateSymbolicLink(device, &symlink);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
+    /* One default parallel I/O queue for IRP_MJ_DEVICE_CONTROL. Parallel
+     * (not sequential) because SUBMIT on one queue must not block
+     * GET_PARAMS/SYNCOBJ_WAIT on another client's handle -- README.md SS3
+     * "Dispatch". Per-queue serialization for anything that needs it (the
+     * object tables) is the ObjTableLock/SyncLock spinlocks, not queue
+     * dispatch policy. */
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
+    queueConfig.EvtIoDeviceControl = AgxkmdEvtIoDeviceControl;
+    queueConfig.EvtIoStop = AgxkmdEvtIoStop;
+    queueConfig.EvtIoResume = AgxkmdEvtIoResume;
+    /* Serialize framework queue callbacks for one request.  In particular,
+     * EvtIoStop must not race a synchronous handler (or SUBMIT's pre-pending
+     * failure path) that completes the same WDFREQUEST.  A successfully
+     * accepted SUBMIT returns STATUS_PENDING before its PASSIVE work begins,
+     * so this does not serialize the independent async submission engine. */
+    WDF_OBJECT_ATTRIBUTES_INIT(&queueAttributes);
+    queueAttributes.SynchronizationScope = WdfSynchronizationScopeQueue;
+
+    status = WdfIoQueueCreate(device, &queueConfig, &queueAttributes, &queue);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* This queue has no queue-level context. Per-file cleanup owns every
+     * client-visible VM, BO, queue, and sync object. */
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
+                                _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(Device);
+    struct ntasi_agx_resource_range ranges[NTASI_AGX_RESOURCE_COUNT];
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR interrupt;
+    uint32_t maxFrequencyKHz;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED,
+                         STATUS_PENDING);
+
+    if (devCtx->HardwarePresent || devCtx->AscCpuBase != NULL) {
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED,
+                             STATUS_INVALID_DEVICE_STATE);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    /*
+     * THE CRASH-ONCE-THEN-REFUSE GUARD RUNS FIRST, BEFORE ANYTHING IS READ,
+     * MAPPED, POWERED OR CONNECTED.
+     *
+     * This devnode is started on every boot. A start sequence that takes the
+     * machine down is therefore a boot loop, and a boot loop on this machine
+     * is recovered by physically moving the SSD. If the previous attempt
+     * armed the guard and never reached its settle point, refuse: the start
+     * telemetry from that attempt already says how far it got, and repeating
+     * it buys nothing.
+     */
+    if (AgxkmdStartGuardEvaluate(devCtx) == NTASI_AGX_START_GUARD_REFUSE) {
+        AgxkmdStartGuardNoteRefusal(devCtx);
+        devCtx->StartTelemetry.flags |=
+            APPLE_AGX_GPU_TELEMETRY_FLAG_START_REFUSED;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: REFUSING TO START. A previous start armed "
+                   "the crash guard at stage %lu and never survived to its "
+                   "settle point (attempts=%lu unclean=%lu refusals=%lu). "
+                   "Nothing was mapped, powered, or connected. To retry "
+                   "once: reg add \"<driver key>\" /v AgxForceStart /t "
+                   "REG_DWORD /d 1 /f, then restart the devnode.\n",
+                   (ULONG)devCtx->StartGuard.armed_stage,
+                   (ULONG)devCtx->StartGuard.attempt_count,
+                   (ULONG)devCtx->StartGuard.unclean_count,
+                   (ULONG)devCtx->StartGuard.refuse_count);
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED,
+                             STATUS_CANCELLED);
+        return STATUS_CANCELLED;
+    }
+
+    if (!AgxkmdStageAllowed(devCtx,
+                            APPLE_AGX_GPU_STAGE_RESOURCES_COLLECTED)) {
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED,
+                             STATUS_NOT_SUPPORTED);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    /*
+     * Arm now. Everything below this line either touches the device or hands
+     * a resource to Windows, and the whole point of the marker is that it is
+     * already on disk, already flushed, when the dangerous part runs.
+     */
+    AgxkmdStartGuardArm(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED);
+
+    status = AgxkmdCollectResourceContract(
+        devCtx, ResourcesTranslated, ranges, &interrupt);
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_RESOURCES_COLLECTED,
+                         status);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: refusing ambiguous/incomplete T6020 _CRS: "
+                   "0x%08lx\n", (ULONG)status);
+        return status;
+    }
+    if (interrupt == NULL ||
+        interrupt->ShareDisposition != CmResourceShareDeviceExclusive ||
+        (interrupt->Flags & CM_RESOURCE_INTERRUPT_LATCHED) != 0) {
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_INTERRUPT_VETTED,
+                             STATUS_DEVICE_CONFIGURATION_ERROR);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: refusing non-level/non-exclusive ASC "
+                   "recv-not-empty interrupt\n");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_INTERRUPT_VETTED,
+                         STATUS_SUCCESS);
+
+    if (!AgxkmdStageAllowed(devCtx, APPLE_AGX_GPU_STAGE_CARVEOUTS_VERIFIED))
+        return STATUS_NOT_SUPPORTED;
+
+    /* Prove every DRAM-backed carveout is genuinely reserved BEFORE mapping
+     * anything or touching power. A non-cacheable alias of OS-owned memory,
+     * or GPU firmware DMA into it, is unrecoverable kernel corruption. */
+    status = AgxkmdVerifyCarveoutsNotOsOwned(ranges);
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_CARVEOUTS_VERIFIED,
+                         status);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (!AgxkmdStageAllowed(devCtx, APPLE_AGX_GPU_STAGE_DSD_EVALUATED))
+        return STATUS_NOT_SUPPORTED;
+
+    /* Maximum frequency is a required firmware/board fact, not an SGX fuse.
+     * Evaluate the generated standard device-properties _DSD and strictly
+     * validate its typed package before mapping or powering hardware. */
+    status = AgxkmdAcpiReadMaxFrequency(Device, &maxFrequencyKHz);
+    if (!NT_SUCCESS(status)) {
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_DSD_EVALUATED,
+                             status);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: refusing missing/malformed GPU _DSD: "
+                   "0x%08lx\n", (ULONG)status);
+        return status;
+    }
+    status = AgxkmdParamsSetMaxFrequency(devCtx, maxFrequencyKHz);
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_DSD_EVALUATED, status);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    if (!AgxkmdStageAllowed(devCtx, APPLE_AGX_GPU_STAGE_APERTURES_MAPPED))
+        return STATUS_NOT_SUPPORTED;
+
+    devCtx->AscCpuBase = (PUCHAR)AgxkmdMapResource(
+        &ranges[NTASI_AGX_RESOURCE_ASC], PAGE_READWRITE | PAGE_NOCACHE);
+    devCtx->AscCpuLength =
+        (SIZE_T)ranges[NTASI_AGX_RESOURCE_ASC].length;
+    devCtx->SgxBase = (PUCHAR)AgxkmdMapResource(
+        &ranges[NTASI_AGX_RESOURCE_SGX], PAGE_READWRITE | PAGE_NOCACHE);
+    devCtx->SgxLength = (SIZE_T)ranges[NTASI_AGX_RESOURCE_SGX].length;
+    if (devCtx->SgxBase != NULL &&
+        devCtx->SgxLength >=
+            (SIZE_T)(NTASI_AGX_T6020_PMGR_OFFSET +
+                     NTASI_AGX_T6020_PMGR_SIZE)) {
+        devCtx->PmgrBase =
+            devCtx->SgxBase + (SIZE_T)NTASI_AGX_T6020_PMGR_OFFSET;
+        devCtx->PmgrLength = (SIZE_T)NTASI_AGX_T6020_PMGR_SIZE;
+    }
+    devCtx->UatTtbatBase = AgxkmdMapResource(
+        &ranges[NTASI_AGX_RESOURCE_TTBS], PAGE_READWRITE);
+    devCtx->UatTtbatLength =
+        (SIZE_T)ranges[NTASI_AGX_RESOURCE_TTBS].length;
+    devCtx->KernelTtbr1Va = AgxkmdMapResource(
+        &ranges[NTASI_AGX_RESOURCE_PAGETABLES], PAGE_READWRITE);
+    devCtx->KernelTtbr1Length =
+        (SIZE_T)ranges[NTASI_AGX_RESOURCE_PAGETABLES].length;
+    devCtx->UatHandoffBase = AgxkmdMapResource(
+        &ranges[NTASI_AGX_RESOURCE_HANDOFF], PAGE_READWRITE);
+    devCtx->UatHandoffLength =
+        (SIZE_T)ranges[NTASI_AGX_RESOURCE_HANDOFF].length;
+    devCtx->HwDataABase = AgxkmdMapResource(
+        &ranges[NTASI_AGX_RESOURCE_HWDATA_A], PAGE_READONLY);
+    devCtx->HwDataALength =
+        (SIZE_T)ranges[NTASI_AGX_RESOURCE_HWDATA_A].length;
+    devCtx->HwDataBBase = AgxkmdMapResource(
+        &ranges[NTASI_AGX_RESOURCE_HWDATA_B], PAGE_READONLY);
+    devCtx->HwDataBLength =
+        (SIZE_T)ranges[NTASI_AGX_RESOURCE_HWDATA_B].length;
+    devCtx->HwGlobalsBase = AgxkmdMapResource(
+        &ranges[NTASI_AGX_RESOURCE_GLOBALS], PAGE_READONLY);
+    devCtx->HwGlobalsLength =
+        (SIZE_T)ranges[NTASI_AGX_RESOURCE_GLOBALS].length;
+    if (devCtx->AscCpuBase == NULL || devCtx->SgxBase == NULL ||
+        devCtx->UatTtbatBase == NULL || devCtx->KernelTtbr1Va == NULL ||
+        devCtx->UatHandoffBase == NULL || devCtx->HwDataABase == NULL ||
+        devCtx->HwDataBBase == NULL || devCtx->HwGlobalsBase == NULL) {
+        AgxkmdUnmapHardwareResources(devCtx);
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_APERTURES_MAPPED,
+                             STATUS_INSUFFICIENT_RESOURCES);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_APERTURES_MAPPED,
+                         STATUS_SUCCESS);
+
+    /*
+     * Measure the three calibration apertures NOW, while nothing has been
+     * powered and nothing can have written to them, and record firmware's
+     * own ntasp,preboot-handoff-present claim next to the measurement.
+     * Diagnostic only -- it cannot fail the start. See
+     * telemetry.c AgxkmdTelemetryRecordHandoff().
+     */
+    AgxkmdTelemetryRecordHandoff(devCtx, Device);
+
+    devCtx->AscMailboxBase =
+        devCtx->AscCpuBase + NTASI_AGX_T6020_MAILBOX_OFFSET;
+    devCtx->AscMailboxLength = NTASI_AGX_T6020_MAILBOX_SIZE;
+    devCtx->UatTtbat = (volatile struct ntasi_agx_uat_slot_ttbs *)
+        devCtx->UatTtbatBase;
+    devCtx->UatHandoff = (volatile struct ntasi_agx_uat_handoff *)
+        devCtx->UatHandoffBase;
+    devCtx->KernelTtbr1Pa =
+        ranges[NTASI_AGX_RESOURCE_PAGETABLES].start;
+    devCtx->AscHw = &ntasi_asc_hw_v4;
+    (VOID)InterlockedExchange(&devCtx->CompletionPathPoisoned, 0);
+    AgxkmdMailboxRingReset(devCtx);
+
+    /*
+     * CREATE THE MAILBOX WDFINTERRUPT ONLY IF THIS BOOT CAN EVER SERVICE IT.
+     *
+     * See the long comment at the (now interrupt-free) end of
+     * AgxkmdCreateDevice(). KMDF connects -- and the AIC unmasks -- every
+     * WDFINTERRUPT this device owns the moment EvtDeviceD0Entry returns
+     * success, including on the fail-open path where the ASC CPU was never
+     * started and the GFX domain that contains the ASC aperture has been put
+     * back to PWRGATE. A level-triggered line on an unpowered block with an
+     * uninitialised transport is not recoverable in software.
+     *
+     * The predicate is the SAME fact AgxkmdFirmwareBoot() uses to decide
+     * whether to start the ASC at all: are the published calibration blobs
+     * real, or Mu's zero-filled placeholders? It is a pure read of three
+     * already-mapped apertures, it is available here, and if it says
+     * "placeholders" then AgxkmdFirmwareBoot() is going to return before
+     * AgxkmdRtkitPlatformStartAsc() and no mailbox message can ever arrive.
+     *
+     * The stage gate is honoured too: a bisection run that stops before
+     * firmware boot must not leave a live line behind either.
+     */
+    {
+        int calibrationRc =
+            ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(
+                devCtx->HwDataABase,
+                NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
+                devCtx->HwDataBBase,
+                NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+                devCtx->HwGlobalsBase,
+                NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+        BOOLEAN mailboxUsable =
+            calibrationRc == NTASI_AGX_INITDATA_G14X_V13_5_OK &&
+            ntasi_agx_start_stage_gate_allows(
+                &devCtx->StageGate,
+                (uint32_t)APPLE_AGX_GPU_STAGE_FIRMWARE_BOOT_ATTEMPTED) &&
+            /*
+             * ... and the firmware-step gate must permit the boot to actually
+             * COMPLETE. The ISR self-gates on FirmwareBooted, which only the
+             * final step sets, so a run capped short of DEVCTRL_INITIALIZED
+             * would connect AIC line 1146 to an ISR that returns FALSE without
+             * draining -- the 0.6.0.0 shape exactly. AgxkmdFirmwareBoot()
+             * evaluates this same query and refuses to complete a boot when
+             * the object is missing, which makes the two sides one checked
+             * invariant rather than two comments.
+             */
+            ntasi_agx_start_stage_gate_allows(
+                &devCtx->FirmwareStepGate,
+                (uint32_t)APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED);
+
+        devCtx->StartTelemetry.calibration_rc = (uint32_t)calibrationRc;
+        if (mailboxUsable) {
+            WDF_INTERRUPT_CONFIG interruptConfig;
+
+            WDF_INTERRUPT_CONFIG_INIT(
+                &interruptConfig, AgxkmdEvtInterruptIsr, NULL);
+            interruptConfig.EvtInterruptWorkItem =
+                AgxkmdEvtInterruptWorkItem;
+            interruptConfig.PassiveHandling = WdfFalse;
+            interruptConfig.AutomaticSerialization = WdfFalse;
+            status = WdfInterruptCreate(
+                Device, &interruptConfig, WDF_NO_OBJECT_ATTRIBUTES,
+                &devCtx->MailboxInterrupt);
+            if (!NT_SUCCESS(status)) {
+                devCtx->MailboxInterrupt = NULL;
+                AgxkmdUnmapHardwareResources(devCtx);
+                AgxkmdTelemetryStage(
+                    devCtx, APPLE_AGX_GPU_STAGE_PREPARE_COMPLETE, status);
+                return status;
+            }
+            devCtx->StartTelemetry.mailbox_interrupt_created = 1u;
+            devCtx->StartTelemetry.flags |=
+                APPLE_AGX_GPU_TELEMETRY_FLAG_MAILBOX_ARMED;
+        } else {
+            devCtx->MailboxInterrupt = NULL;
+            devCtx->StartTelemetry.mailbox_interrupt_created = 0u;
+            devCtx->StartTelemetry.flags &=
+                ~APPLE_AGX_GPU_TELEMETRY_FLAG_MAILBOX_ARMED;
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: NOT creating the ASC mailbox interrupt "
+                       "(calibration rc=%d, gate max stage %lu). Firmware "
+                       "cannot boot on this chain, so AIC line 1146 is never "
+                       "connected and the level line can never assert into "
+                       "an unpowered ASC aperture.\n",
+                       calibrationRc,
+                       (ULONG)devCtx->StageGate.max_stage);
+        }
+    }
+
+    devCtx->HardwarePresent = TRUE;
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_COMPLETE,
+                         STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AgxkmdEvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+    PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(Device);
+
+    AgxkmdCompletionRetirementKick(devCtx);
+    WdfWorkItemFlush(devCtx->CompletionWorkItem);
+    if (AgxkmdCompletionRetirementPending(devCtx))
+        return STATUS_DEVICE_BUSY;
+    AgxkmdAsyncSubmissionKick(devCtx);
+    WdfWorkItemFlush(devCtx->SubmissionWorkItem);
+    if (AgxkmdAsyncSubmissionPending(devCtx))
+        return STATUS_DEVICE_BUSY;
+    if (!NT_SUCCESS(AgxkmdQueuePersistentShutdown(devCtx)))
+        return STATUS_DEVICE_BUSY;
+
+    if (devCtx->FirmwareBooted || devCtx->AscCpuStarted ||
+        devCtx->RtkitInitialized ||
+        devCtx->KernelUatReady)
+        AgxkmdFirmwareShutdown(devCtx);
+
+    if (devCtx->KernelUatReady) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: refusing to unmap live context-0 UAT\n");
+        return STATUS_DEVICE_BUSY;
+    }
+    if (devCtx->GpuPower.active || devCtx->GpuPower.recovery_required) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: refusing to unmap PMGR subrange with live "
+                   "or recovery-required GPU power ownership\n");
+        return STATUS_DEVICE_BUSY;
+    }
+    AgxkmdUnmapHardwareResources(devCtx);
+
+    /*
+     * The mailbox interrupt is created in PrepareHardware, so KMDF requires
+     * it to be deleted here. Deleting it also guarantees that the next
+     * PrepareHardware re-decides, from that boot's own calibration blobs and
+     * stage gate, whether a line should exist at all.
+     */
+    if (devCtx->MailboxInterrupt != NULL) {
+        WdfObjectDelete(devCtx->MailboxInterrupt);
+        devCtx->MailboxInterrupt = NULL;
+    }
+    devCtx->StartTelemetry.mailbox_interrupt_created = 0u;
+    devCtx->StartTelemetry.flags &=
+        ~APPLE_AGX_GPU_TELEMETRY_FLAG_MAILBOX_ARMED;
+
+    /*
+     * An orderly ReleaseHardware is proof the machine survived this start:
+     * PnP got to run a full stop. Disarm the crash guard so a deliberate
+     * disable/enable cycle does not read as a crash.
+     */
+    (VOID)WdfTimerStop(devCtx->StartSettleTimer, TRUE);
+    AgxkmdStartGuardDisarm(devCtx);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AgxkmdEvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(Device);
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    /*
+     * EVERY FAILURE RETURN BELOW IS ERASED BY KMDF. A non-success return from
+     * EvtDeviceD0Entry fails the implicit D0 transition, and
+     * FxPkgPnp::PnpEventHardwareAvailablePowerPolicyFailed() then reports the
+     * pending START irp with the CONSTANT status STATUS_DEVICE_POWER_FAILURE
+     * (0xC000009E) -- the driver's own status never reaches Device Manager,
+     * which shows only CM_PROB_FAILED_START (0xA) plus that constant. So every
+     * stage here names itself and its real status before returning; without
+     * that a start failure is indistinguishable from any other, and 0xC000009E
+     * reads (wrongly) like an ACPI power-object failure.
+     *
+     * Corollary, useful in both directions: 0xC000009E on this devnode PROVES
+     * EvtDevicePrepareHardware succeeded. A PrepareHardware failure is
+     * reported with its own status (pnpstatemachine.cpp calls
+     * SetPendingPnpIrpStatus(status) on that path), so the _CRS, the _DSD and
+     * the carveout gate all passed and the failure is strictly in power-up.
+     *
+     * Second corollary, and the reason every exit below also stamps the
+     * PLUGPLAY_REGKEY_DRIVER telemetry record: the SAME constant is stamped
+     * when FxPkgPnp::PowerD0StartingConnectInterrupt() fails, and that step
+     * runs AFTER this callback has already returned success. DbgPrintEx alone
+     * therefore cannot settle "the driver refused" versus "KMDF could not
+     * connect the interrupt" from the desktop -- the telemetry stage can.
+     * See AppleAgxGpuTelemetry.h.
+     */
+
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_D0_ENTERED,
+                         STATUS_PENDING);
+
+    /*
+     * A gated stop inside D0Entry returns SUCCESS on purpose. The devnode
+     * then reaches Started having done nothing to the device, and the next
+     * bisection step costs a `reg add` plus a devnode restart instead of a
+     * boot. That is the whole reason the knob exists.
+     */
+    if (!AgxkmdStageAllowed(devCtx, APPLE_AGX_GPU_STAGE_POWER_UP)) {
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_D0_ENTRY_SUCCEEDED,
+                             STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
+
+    /* power.c validates inherited always-on GPX, transactionally applies
+     * Linux-Asahi's AFR PS_MIN=4 probe policy, then runs the bounded
+     * AFR -> GFX sequence through SGX's PMGR subrange. */
+    status = AgxkmdPowerUp(devCtx);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: D0Entry failed at power-up: 0x%08lx "
+                   "(Windows will report this as 0xC000009E / code 10)\n",
+                   (ULONG)status);
+        AgxkmdTelemetryD0EntryFailed(
+            devCtx, APPLE_AGX_GPU_STAGE_POWER_UP, status);
+        return status;
+    }
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_POWER_UP,
+                         STATUS_SUCCESS);
+
+    if (!AgxkmdStageAllowed(devCtx, APPLE_AGX_GPU_STAGE_IDENTITY_MEASURED)) {
+        NTSTATUS gatedAbort = AgxkmdPowerDown(devCtx);
+
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_FIRMWARE_FAIL_OPEN,
+                             gatedAbort);
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_D0_ENTRY_SUCCEEDED,
+                             STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
+
+    status = AgxkmdParamsMeasureIdentity(devCtx);
+    if (!NT_SUCCESS(status)) {
+        NTSTATUS abortStatus;
+
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: D0Entry failed at identity measurement: "
+                   "0x%08lx (Windows will report this as 0xC000009E / "
+                   "code 10)\n", (ULONG)status);
+        abortStatus = AgxkmdPowerDown(devCtx);
+        if (!NT_SUCCESS(abortStatus)) {
+            AgxkmdTelemetryD0EntryFailed(
+                devCtx, APPLE_AGX_GPU_STAGE_IDENTITY_MEASURED, abortStatus);
+            return abortStatus;
+        }
+        AgxkmdTelemetryD0EntryFailed(
+            devCtx, APPLE_AGX_GPU_STAGE_IDENTITY_MEASURED, status);
+        return status;
+    }
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_IDENTITY_MEASURED,
+                         STATUS_SUCCESS);
+
+    /* Firmware boot (RTKit handshake -> initdata -> T6020 GFX INIT message,
+     * README.md SS6) happens once hardware is powered, before this device
+     * accepts any ioctl that touches the GPU. GET_PARAMS/GET_TIME/VM_*,
+     * GEM_* bookkeeping ioctls do not require FirmwareBooted (they are pure
+     * object-table operations); QUEUE_CREATE/SUBMIT do -- see
+     * ioctl_queue.c. */
+    (VOID)InterlockedExchange(&devCtx->CompletionPathPoisoned, 0);
+    AgxkmdMailboxRingReset(devCtx);
+    if (!AgxkmdStageAllowed(devCtx,
+                            APPLE_AGX_GPU_STAGE_FIRMWARE_BOOT_ATTEMPTED))
+        status = STATUS_NOT_SUPPORTED;
+    else
+        status = AgxkmdFirmwareBoot(devCtx);
+    AgxkmdTelemetryStage(
+        devCtx, APPLE_AGX_GPU_STAGE_FIRMWARE_BOOT_ATTEMPTED, status);
+    if (!NT_SUCCESS(status)) {
+        /* Fail-open on purpose: an agxkmd that cannot boot firmware still
+         * lets GET_PARAMS/GEM_CREATE work for diagnostics, and Windows
+         * keeps booting on WARP (roadmap SS7's "degrades to WARP" contract)
+         * -- this driver must never be the reason boot fails. */
+        NTSTATUS abortStatus;
+
+        devCtx->FirmwareBooted = FALSE;
+        if (devCtx->AscCpuStarted || devCtx->RtkitInitialized ||
+            devCtx->KernelUatReady ||
+            devCtx->InitdataPublishedToFirmware) {
+            /* FirmwareBootFail could not prove peer quiesce/UAT teardown.
+             * Retain PMGR ownership so WDF cannot gate or unmap under a
+             * possibly live firmware peer.
+             *
+             * This is the ONLY firmware-boot outcome that fails the device
+             * start, and it is now unreachable on the expected boot chain:
+             * AgxkmdFirmwareBoot() rejects placeholder calibration blobs
+             * before it starts the ASC CPU, so the advertised
+             * ntasp,preboot-handoff-present=0 case leaves all four flags
+             * clear and falls through to the fail-open path below. Reaching
+             * here means a real live firmware peer that could not be
+             * quiesced. */
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: D0Entry failing the start: firmware boot "
+                       "failed (0x%08lx) and quiesce could not be proven "
+                       "(asc=%u rtkit=%u uat=%u initdata=%u). Windows will "
+                       "report this as 0xC000009E / code 10\n",
+                       (ULONG)status, (ULONG)devCtx->AscCpuStarted,
+                       (ULONG)devCtx->RtkitInitialized,
+                       (ULONG)devCtx->KernelUatReady,
+                       (ULONG)devCtx->InitdataPublishedToFirmware);
+            devCtx->GpuPower.recovery_required = TRUE;
+            AgxkmdTelemetryD0EntryFailed(
+                devCtx, APPLE_AGX_GPU_STAGE_FIRMWARE_BOOT_ATTEMPTED, status);
+            return status;
+        }
+        abortStatus = AgxkmdPowerDown(devCtx);
+        if (!NT_SUCCESS(abortStatus)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: D0Entry failed powering back down after a "
+                       "clean firmware-boot abort: 0x%08lx (Windows will "
+                       "report this as 0xC000009E / code 10)\n",
+                       (ULONG)abortStatus);
+            AgxkmdTelemetryD0EntryFailed(
+                devCtx, APPLE_AGX_GPU_STAGE_FIRMWARE_FAIL_OPEN, abortStatus);
+            return abortStatus;
+        }
+        /*
+         * FAIL-OPEN IS ONLY SAFE WITH NO INTERRUPT OBJECT.
+         *
+         * Returning success here is what makes KMDF run
+         * PowerD0StartingConnectInterrupt() and unmask AIC line 1146. On the
+         * expected chain PrepareHardware already declined to create the
+         * interrupt (same calibration predicate), so this is a no-op
+         * invariant check. It becomes load-bearing the moment real
+         * calibration blobs arrive and firmware boot fails for some OTHER
+         * reason: a live level line on an ASC this path has just powered
+         * down is the 0.6.0.0 defect exactly, and a code-10 devnode is
+         * enormously cheaper than a machine that will not boot.
+         */
+        if (devCtx->MailboxInterrupt != NULL) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: refusing to fail open with a mailbox "
+                       "interrupt object present -- KMDF would connect AIC "
+                       "line 1146 to an ASC this path just powered down. "
+                       "Failing the start instead (Windows keeps rendering "
+                       "on WARP either way).\n");
+            AgxkmdTelemetryD0EntryFailed(
+                devCtx, APPLE_AGX_GPU_STAGE_FIRMWARE_FAIL_OPEN, status);
+            return status;
+        }
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: firmware not booted (0x%08lx); starting the "
+                   "device anyway with FirmwareBooted=FALSE -- GET_PARAMS/"
+                   "GEM_* remain available and Windows keeps rendering on "
+                   "WARP\n", (ULONG)status);
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_FIRMWARE_FAIL_OPEN,
+                             STATUS_SUCCESS);
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_D0_ENTRY_SUCCEEDED,
+                             STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
+    status = AgxkmdPowerCommit(devCtx);
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_POWER_COMMITTED, status);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: D0Entry failed at power commit: 0x%08lx "
+                   "(Windows will report this as 0xC000009E / code 10)\n",
+                   (ULONG)status);
+        AgxkmdTelemetryD0EntryFailed(
+            devCtx, APPLE_AGX_GPU_STAGE_POWER_COMMITTED, status);
+        return status;
+    }
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_D0_ENTRY_SUCCEEDED,
+                         STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * KMDF invokes this ONLY after FxPkgPnp::PowerD0StartingConnectInterrupt()
+ * has already run NotifyResourceObjectsD0() successfully -- that is, after
+ * IoConnectInterruptEx accepted every WDFINTERRUPT on this device
+ * (powersm.cpp: a failed NotifyResourceObjectsD0 returns
+ * WdfDevStatePowerInitialConnectInterruptFailed and this callback is never
+ * reached).
+ *
+ * So reaching here is PROOF that the mailbox interrupt connected, and its
+ * absence from the telemetry record -- with stage 15
+ * (D0_ENTRY_SUCCEEDED) present -- is proof that the connect is what failed,
+ * not this driver. It does nothing else on purpose.
+ */
+NTSTATUS
+AgxkmdEvtDeviceD0EntryPostInterruptsEnabled(
+    _In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(Device);
+
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_INTERRUPTS_CONNECTED,
+                         STATUS_SUCCESS);
+
+    /*
+     * Start the settle clock HERE, not earlier: this is the first moment at
+     * which everything dangerous has actually happened -- resources mapped,
+     * PMGR driven, and (when it exists) AIC line 1146 connected and unmasked.
+     * If the machine is still alive when the timer fires, the persisted crash
+     * marker is cleared; if it is not, the marker survives on disk and the
+     * next start refuses.
+     */
+    (VOID)WdfTimerStart(devCtx->StartSettleTimer,
+                        WDF_REL_TIMEOUT_IN_MS(AGXKMD_START_SETTLE_MS));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AgxkmdEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(Device);
+
+    UNREFERENCED_PARAMETER(TargetState);
+
+    /* Leaving D0 in an orderly way means the machine survived this start.
+     * Cancel the settle clock and disarm now rather than waiting for it. */
+    (VOID)WdfTimerStop(devCtx->StartSettleTimer, TRUE);
+    AgxkmdStartGuardDisarm(devCtx);
+
+    AgxkmdCompletionRetirementKick(devCtx);
+    WdfWorkItemFlush(devCtx->CompletionWorkItem);
+    if (AgxkmdCompletionRetirementPending(devCtx))
+        return STATUS_DEVICE_BUSY;
+    AgxkmdAsyncSubmissionKick(devCtx);
+    WdfWorkItemFlush(devCtx->SubmissionWorkItem);
+    if (AgxkmdAsyncSubmissionPending(devCtx))
+        return STATUS_DEVICE_BUSY;
+    if (!NT_SUCCESS(AgxkmdQueuePersistentShutdown(devCtx)))
+        return STATUS_DEVICE_BUSY;
+
+    if (devCtx->FirmwareBooted || devCtx->AscCpuStarted ||
+        devCtx->RtkitInitialized ||
+        devCtx->KernelUatReady)
+        AgxkmdFirmwareShutdown(devCtx);
+
+    return AgxkmdPowerDown(devCtx);
+}
+
+/* EVT_WDF_DEVICE_FILE_CREATE (wdfdevice.h) returns VOID, not NTSTATUS -- the
+ * callback owns completing Request itself and has no status to hand back to
+ * WDF. The original NTSTATUS signature here was a genuine mismatch against
+ * agxkmd.h's `EVT_WDF_DEVICE_FILE_CREATE AgxkmdEvtFileCreate;` forward
+ * declaration, caught by a real build (MSVC error C2371: redefinition;
+ * different basic types) -- see ../../BUILD-STATUS.md "Mechanical fixes". */
+VOID
+AgxkmdEvtFileCreate(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request, _In_ WDFFILEOBJECT FileObject)
+{
+    PAGXKMD_FILE_CONTEXT fileCtx = AgxkmdGetFileContext(FileObject);
+    WDF_OBJECT_ATTRIBUTES lockAttrs;
+    NTSTATUS status;
+
+    RtlZeroMemory(fileCtx, sizeof(*fileCtx));
+    fileCtx->WdfDevice = Device;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+    lockAttrs.ParentObject = FileObject;
+    status = WdfWaitLockCreate(&lockAttrs, &fileCtx->OperationLock);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    status = WdfWaitLockAcquire(
+        AgxkmdGetDeviceContext(Device)->TimestampLock, NULL);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    {
+        PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(Device);
+
+        if (devCtx->NextTimestampOwnerId == 0) {
+            WdfWaitLockRelease(devCtx->TimestampLock);
+            WdfRequestComplete(Request, STATUS_INTEGER_OVERFLOW);
+            return;
+        }
+        fileCtx->TimestampOwnerId = devCtx->NextTimestampOwnerId++;
+        WdfWaitLockRelease(devCtx->TimestampLock);
+    }
+
+    WdfRequestComplete(Request, STATUS_SUCCESS);
+}
+
+VOID
+AgxkmdEvtFileClose(_In_ WDFFILEOBJECT FileObject)
+{
+    PAGXKMD_FILE_CONTEXT fileCtx = AgxkmdGetFileContext(FileObject);
+    PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(fileCtx->WdfDevice);
+    uint32_t i;
+
+    /*
+     * Handle-scoped teardown, mirroring what closing a DRM render-node fd
+     * does on Linux: destroy every queue, BO, and VM this handle created
+     * that the client did not already destroy explicitly, in dependency
+     * order (queues and VM-private BOs before their owning VM, syncobjs
+     * last since nothing else depends on them). This is real, hardware-free
+     * bookkeeping (the portable object table + the syncobj store), so it is
+     * NOT behind TODO_GPU -- only AgxkmdObjQueueDestroy()'s eventual
+     * "actually retire in-flight work first" step is (see ioctl_queue.c).
+     */
+    for (i = 0; i < fileCtx->OwnedQueueCount; i++) {
+        uint32_t queueId = fileCtx->OwnedQueueIds[i];
+        NTSTATUS status = AgxkmdQueueHwDestroy(devCtx, queueId);
+
+        if (NT_SUCCESS(status))
+            (VOID)AgxkmdObjQueueDestroy(devCtx, queueId);
+        else
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: file-close retained queue %lu after "
+                       "0x%08lx\n", (ULONG)queueId, (ULONG)status);
+    }
+
+    {
+        NTSTATUS status = AgxkmdTimestampOwnerCleanup(
+            devCtx, fileCtx->TimestampOwnerId);
+
+        if (!NT_SUCCESS(status))
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: file-close retained timestamp mappings "
+                       "after 0x%08lx\n", (ULONG)status);
+    }
+
+    /* Drop this DRM-file-equivalent handle's GPU mappings before releasing
+     * backing pages. A hardware failure leaves registry references intact,
+     * so the BO/VM loops below retain all still-reachable memory safely. */
+    {
+        NTSTATUS status = AgxkmdReleaseFileBindings(devCtx, fileCtx);
+        if (!NT_SUCCESS(status)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: file-close VM unbind failed: 0x%08lx; "
+                       "retaining referenced BO/UAT backing\n", (ULONG)status);
+        }
+    }
+
+    for (i = 0; i < fileCtx->OwnedBoCount; i++) {
+        uint32_t handle = fileCtx->OwnedBoHandles[i];
+        struct agxkmd_bo bo;
+        BOOLEAN timestampDeferred = TRUE;
+
+        if (AgxkmdObjBoLookup(devCtx, handle, &bo) != AGXKMD_OK ||
+            bo.binding_count != 0)
+            continue;
+        if (!NT_SUCCESS(AgxkmdTimestampPrepareBoClose(
+                devCtx, fileCtx->TimestampOwnerId, handle,
+                &timestampDeferred)))
+            continue;
+        if (timestampDeferred)
+            continue;
+        if (NT_SUCCESS(AgxkmdBoReleaseBacking(devCtx, handle)))
+            (VOID)AgxkmdObjBoClose(devCtx, handle);
+    }
+
+    for (i = 0; i < fileCtx->OwnedVmCount; i++) {
+        uint32_t vmId = fileCtx->OwnedVmIds[i];
+        struct agxkmd_vm vm;
+
+        /* Never free page tables beneath registry-visible mappings or other
+         * surviving VM children. This deliberately retains the full
+         * dependency graph after any hardware-side teardown failure. */
+        if (AgxkmdObjVmLookup(devCtx, vmId, &vm) != AGXKMD_OK ||
+            vm.binding_count != 0 || vm.bo_count != 0 || vm.queue_count != 0)
+            continue;
+        if (NT_SUCCESS(AgxkmdUatContextDestroy(devCtx, vmId)))
+            (VOID)AgxkmdObjVmDestroy(devCtx, vmId);
+    }
+
+    WdfSpinLockAcquire(devCtx->SyncLock);
+    for (i = 0; i < fileCtx->OwnedSyncCount; i++) {
+        uint32_t handle = fileCtx->OwnedSyncHandles[i];
+        int rc = ntasi_kmd_syncobj_destroy(&devCtx->SyncStore, handle);
+
+        if (rc == NTASI_KMD_SYNCOBJ_OK) {
+            WdfSpinLockAcquire(devCtx->AsyncLock);
+            if (agxkmd_async_forget_handle(
+                    &devCtx->AsyncBridge, &devCtx->AsyncFences,
+                    handle) != AGXKMD_ASYNC_OK)
+                rc = NTASI_KMD_SYNCOBJ_ERR_ARGUMENT;
+            WdfSpinLockRelease(devCtx->AsyncLock);
+        }
+        if (rc == NTASI_KMD_SYNCOBJ_ERR_BUSY && handle != 0 &&
+            handle <= NTASI_KMD_SYNCOBJ_MAX_OBJECTS)
+            devCtx->DeferredSyncDestroyMask |=
+                UINT64_C(1) << (handle - 1u);
+    }
+    WdfSpinLockRelease(devCtx->SyncLock);
+}

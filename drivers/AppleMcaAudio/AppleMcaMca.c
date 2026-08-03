@@ -1,0 +1,319 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * AppleMcaAudio MCA + NCO layer.
+ *
+ * Register values all come from AppleMcaCore / AppleNcoCore, which are
+ * host-tested.  This file owns only the *ordering*, which is the part that
+ * cannot be unit-tested without hardware and is documented step by step in
+ * drivers/AppleMcaAudio/README.md sections 3, 4 and 6.
+ */
+
+#include "AppleMcaAudio.h"
+
+/*
+ * m1n1's clk_set_mca_muxes() equivalent.  It is only reachable if the optional
+ * ninth _CRS window is present; see docs section 3 for why its address cannot
+ * be guessed and why absence is fail-open rather than fail-closed.
+ */
+NTSTATUS AppleMcaProgramClkMuxes(PNTASI_MCA_ADAPTER Adapter)
+{
+    PVOID base = Adapter->Mapped[NTASI_MCA_RES_CLK_MUX];
+    ULONG length = Adapter->MappedLength[NTASI_MCA_RES_CLK_MUX];
+    ULONG words;
+    ULONG i;
+
+    if (base == NULL || length < sizeof(ULONG)) {
+        Adapter->Telemetry.ClkMuxWindowPresent = FALSE;
+        return STATUS_NOT_FOUND;
+    }
+
+    Adapter->Telemetry.ClkMuxWindowPresent = TRUE;
+    words = length / sizeof(ULONG);
+
+    for (i = 0; i < words; i++) {
+        ULONG offset = i * sizeof(ULONG);
+        ULONG current = AppleMcaRead32(base, offset);
+
+        AppleMcaWrite32(base, offset, ntasi_mca_clk_mux_write_value(current, i));
+    }
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleMcaNcoSetRate(PNTASI_MCA_ADAPTER Adapter, ULONG Channel, ULONG64 Rate)
+{
+    PVOID nco = Adapter->Mapped[NTASI_MCA_RES_NCO];
+    struct ntasi_nco_rate_regs regs;
+    ULONG chan_off;
+    ULONG ctrl;
+    BOOLEAN was_enabled;
+    int rc;
+
+    if (nco == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    if (Channel >= NTASI_NCO_T6020_CHANNELS)
+        return STATUS_INVALID_PARAMETER;
+
+    chan_off = ntasi_nco_channel_offset(Channel);
+    if (chan_off + NTASI_NCO_CHANNEL_REGSIZE > Adapter->MappedLength[NTASI_MCA_RES_NCO])
+        return STATUS_INVALID_PARAMETER;
+
+    rc = ntasi_nco_compute_rate_regs(&Adapter->NcoTables, NTASI_NCO_J414S_REF_HZ, Rate,
+                                     &regs);
+    if (rc != NTASI_NCO_OK)
+        return STATUS_NOT_SUPPORTED;
+
+    /* clk-apple-nco.c disables the channel before touching DIV/INC. */
+    ctrl = AppleMcaRead32(nco, chan_off + NTASI_NCO_REG_CTRL);
+    was_enabled = (ctrl & NTASI_NCO_CTRL_ENABLE) != 0;
+    AppleMcaWrite32(nco, chan_off + NTASI_NCO_REG_CTRL, ctrl & ~NTASI_NCO_CTRL_ENABLE);
+
+    AppleMcaWrite32(nco, chan_off + NTASI_NCO_REG_DIV, regs.div);
+    AppleMcaWrite32(nco, chan_off + NTASI_NCO_REG_INC1, regs.inc1);
+    AppleMcaWrite32(nco, chan_off + NTASI_NCO_REG_INC2, regs.inc2);
+    AppleMcaWrite32(nco, chan_off + NTASI_NCO_REG_ACCINIT, regs.accinit);
+
+    /*
+     * Enable unconditionally rather than only restoring the previous state:
+     * ps_mcaN is apple,externally-clocked, so the clock must be running before
+     * that domain will settle, and this is the only place that starts it.
+     */
+    (VOID)was_enabled;
+    AppleMcaWrite32(nco, chan_off + NTASI_NCO_REG_CTRL,
+                    AppleMcaRead32(nco, chan_off + NTASI_NCO_REG_CTRL) |
+                        NTASI_NCO_CTRL_ENABLE);
+
+    if (Channel < NTASI_MCA_MAX_CLUSTERS) {
+        Adapter->Telemetry.NcoCtrl[Channel] =
+            AppleMcaRead32(nco, chan_off + NTASI_NCO_REG_CTRL);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+VOID AppleMcaNcoDisable(PNTASI_MCA_ADAPTER Adapter, ULONG Channel)
+{
+    PVOID nco = Adapter->Mapped[NTASI_MCA_RES_NCO];
+    ULONG chan_off;
+
+    if (nco == NULL || Channel >= NTASI_NCO_T6020_CHANNELS)
+        return;
+
+    chan_off = ntasi_nco_channel_offset(Channel);
+    if (chan_off + NTASI_NCO_CHANNEL_REGSIZE > Adapter->MappedLength[NTASI_MCA_RES_NCO])
+        return;
+
+    AppleMcaModify32(nco, chan_off + NTASI_NCO_REG_CTRL, NTASI_NCO_CTRL_ENABLE, 0);
+}
+
+static ULONG AppleMcaPsForCluster(ULONG Cluster)
+{
+    switch (Cluster) {
+    case 0: return NTASI_MCA_PS_MCA0;
+    case 1: return NTASI_MCA_PS_MCA1;
+    case 2: return NTASI_MCA_PS_MCA2;
+    /*
+     * There is deliberately no case 3.  mca-switch reports numClusters = 4 and
+     * the register window spans four, but the live ADT instantiates mca0, mca1
+     * and mca2 only: there is no fourth cluster, and raising ps_mca3 would be
+     * powering a domain with nothing behind it.
+     */
+    default: return 0;
+    }
+}
+
+/*
+ * Bring up one cluster's clock tree, in the only order that works:
+ *
+ *   1. program and enable the cluster's NCO channel
+ *   2. raise ps_mca<cluster>            (needs 1: apple,externally-clocked)
+ *   3. SYNCGEN_MCLK_SEL = cluster + 1
+ *   4. SYNCGEN_STATUS.EN
+ *   5. STATUS.MCLK_EN
+ *
+ * Steps 3-5 mirror mca_fe_enable_clocks().  Reversing 1 and 2 gives a power
+ * domain that never reports ACTIVE, which is the failure this ordering exists
+ * to avoid (docs section 2).
+ */
+NTSTATUS AppleMcaClusterEnableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster,
+                                     ULONG BclkRatio, ULONG SampleRate)
+{
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    ULONG cl_off;
+    ULONG ps_offset;
+    uint32_t mclk_sel = 0;
+    uint32_t hi = 0, lo = 0;
+    uint64_t nco_rate = 0;
+    NTSTATUS status;
+
+    if (clusters == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    if (Cluster >= Adapter->ClusterCount)
+        return STATUS_INVALID_PARAMETER;
+
+    ps_offset = AppleMcaPsForCluster(Cluster);
+    if (ps_offset == 0)
+        return STATUS_INVALID_PARAMETER;
+
+    if (ntasi_mca_nco_rate(BclkRatio, SampleRate, &nco_rate) != NTASI_MCA_OK)
+        return STATUS_NOT_SUPPORTED;
+    if (ntasi_mca_syncgen_mclk_sel_provider(Cluster, &mclk_sel) != NTASI_MCA_OK)
+        return STATUS_INVALID_PARAMETER;
+    if (ntasi_mca_syncgen_periods(BclkRatio, &hi, &lo) != NTASI_MCA_OK)
+        return STATUS_NOT_SUPPORTED;
+
+    /* 1 */
+    status = AppleMcaNcoSetRate(Adapter, Cluster, nco_rate);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* 2 */
+    status = AppleMcaPmgrRaise(Adapter, ps_offset);
+    if (!NT_SUCCESS(status)) {
+        AppleMcaNcoDisable(Adapter, Cluster);
+        return status;
+    }
+
+    cl_off = ntasi_mca_cluster_offset(Cluster);
+
+    /* FSYNC duty cycle and MCLK divider (mca_fe_hw_params). */
+    AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_HI_PERIOD, hi);
+    AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_LO_PERIOD, lo);
+    AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_MCLK_CONF,
+                    ntasi_mca_mclk_conf_value(1));
+
+    /* 3, 4, 5 */
+    AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_MCLK_SEL, mclk_sel);
+    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
+                     NTASI_MCA_SYNCGEN_STATUS_EN, NTASI_MCA_SYNCGEN_STATUS_EN);
+    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS, NTASI_MCA_STATUS_MCLK_EN,
+                     NTASI_MCA_STATUS_MCLK_EN);
+
+    if (Cluster < NTASI_MCA_MAX_CLUSTERS) {
+        Adapter->Telemetry.ClusterStatus[Cluster] =
+            AppleMcaRead32(clusters, cl_off + NTASI_MCA_REG_STATUS);
+        Adapter->Telemetry.SyncgenStatus[Cluster] =
+            AppleMcaRead32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+VOID AppleMcaClusterDisableClocks(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
+{
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    ULONG cl_off;
+    ULONG ps_offset;
+
+    if (clusters == NULL || Cluster >= Adapter->ClusterCount)
+        return;
+
+    cl_off = ntasi_mca_cluster_offset(Cluster);
+
+    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_SYNCGEN_STATUS,
+                     NTASI_MCA_SYNCGEN_STATUS_EN, 0);
+    AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_STATUS, NTASI_MCA_STATUS_MCLK_EN, 0);
+
+    ps_offset = AppleMcaPsForCluster(Cluster);
+    if (ps_offset != 0)
+        (VOID)AppleMcaPmgrLower(Adapter, ps_offset);
+
+    AppleMcaNcoDisable(Adapter, Cluster);
+}
+
+/*
+ * Configure the SERDES and DMA-adapter registers for the two speaker clusters.
+ * This programs the data path but does NOT enable a SERDES and does NOT start
+ * the DMA -- mca_fe_trigger's SERDES_STATUS.EN write and the ADMAC start bit are
+ * the only things that make the link live, and they belong to the render path.
+ */
+NTSTATUS AppleMcaConfigureSpeakerLink(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate,
+                                      ULONG SampleWidth)
+{
+    static const ULONG clusters_used[2] = {
+        NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT,
+        NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT,
+    };
+    static const ULONG tdm_masks[2] = {
+        NTASI_MCA_J414S_TDM_MASK_LEFT,
+        NTASI_MCA_J414S_TDM_MASK_RIGHT,
+    };
+    PVOID clusters = Adapter->Mapped[NTASI_MCA_RES_MCA_CLUSTERS];
+    PVOID sw = Adapter->Mapped[NTASI_MCA_RES_MCA_SWITCH];
+    ULONG i;
+
+    if (clusters == NULL || sw == NULL)
+        return STATUS_DEVICE_NOT_READY;
+
+    for (i = 0; i < RTL_NUMBER_OF(clusters_used); i++) {
+        ULONG cl = clusters_used[i];
+        ULONG cl_off = ntasi_mca_cluster_offset(cl);
+        ULONG tx_base = cl_off + NTASI_MCA_CLUSTER_TX_OFF;
+        uint32_t conf_mask = 0, conf_value = 0;
+        uint32_t slotmask[4];
+        uint32_t adapter_value = 0;
+        uint32_t slots = 0, fe_mask = 0;
+        uint32_t data_sel = 0, clock_sel = 0;
+        NTSTATUS status;
+
+        if (cl >= Adapter->ClusterCount)
+            return STATUS_INVALID_DEVICE_STATE;
+
+        status = AppleMcaClusterEnableClocks(Adapter, cl,
+                                            NTASI_MCA_J414S_BCLK_RATIO_SECONDARY,
+                                            SampleRate);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        if (ntasi_mca_fe_tdm_params(NTASI_MCA_J414S_BCLK_RATIO_SECONDARY, &slots,
+                                    &fe_mask) != NTASI_MCA_OK)
+            return STATUS_NOT_SUPPORTED;
+
+        if (ntasi_mca_serdes_conf(cl, slots, NTASI_MCA_J414S_SLOT_WIDTH, true, &conf_mask,
+                                  &conf_value) != NTASI_MCA_OK)
+            return STATUS_NOT_SUPPORTED;
+
+        AppleMcaModify32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_CONF, conf_mask,
+                         conf_value);
+
+        /* I2S: BITSTART = 1 (mca_fe_set_fmt). */
+        AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_BITSTART, 1);
+
+        /* Four slot-mask words, two of them inverted. */
+        ntasi_mca_tx_slotmask_words(tdm_masks[i], NTASI_TAS2764_J414S_AMP_COUNT / 2,
+                                    slotmask);
+        AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0x0,
+                        slotmask[0]);
+        AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0x4,
+                        slotmask[1]);
+        AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0x8,
+                        slotmask[2]);
+        AppleMcaWrite32(clusters, tx_base + NTASI_MCA_REG_TX_SERDES_SLOTMASK + 0xc,
+                        slotmask[3]);
+
+        /* DMA adapter A, because this is the TXA (playback) unit. */
+        if (ntasi_mca_dma_adapter_value(NTASI_TAS2764_J414S_AMP_COUNT, SampleWidth,
+                                        &adapter_value) != NTASI_MCA_OK)
+            return STATUS_NOT_SUPPORTED;
+        AppleMcaWrite32(sw, ntasi_mca_dma_adapter_a_offset(cl), adapter_value);
+
+        /* Port routing: this cluster's port takes its data and clocks from
+         * this cluster's frontend (mca_be_startup). */
+        if (ntasi_mca_port_data_sel_txa(cl, &data_sel) != NTASI_MCA_OK ||
+            ntasi_mca_port_clock_sel(cl, &clock_sel) != NTASI_MCA_OK)
+            return STATUS_INVALID_PARAMETER;
+
+        AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_PORT_DATA_SEL, data_sel);
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                         NTASI_MCA_PORT_ENABLES_TX_DATA, NTASI_MCA_PORT_ENABLES_TX_DATA);
+        AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_PORT_CLOCK_SEL, clock_sel);
+        AppleMcaModify32(clusters, cl_off + NTASI_MCA_REG_PORT_ENABLES,
+                         NTASI_MCA_PORT_ENABLES_CLOCKS, NTASI_MCA_PORT_ENABLES_CLOCKS);
+
+        /* Mask every cluster interrupt: this driver runs without an AIC line.
+         * See README.md "No interrupt by design". */
+        AppleMcaWrite32(clusters, cl_off + NTASI_MCA_REG_INTMASK, 0xFFFFFFFFu);
+    }
+
+    return STATUS_SUCCESS;
+}

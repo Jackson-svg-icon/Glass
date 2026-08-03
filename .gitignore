@@ -1,0 +1,34 @@
+# Local
+.DS_Store
+.vs
+.vs/
+.vscode
+.vscode/
+
+# Local build, VM, and Python cache output
+/build/
+__pycache__/
+*.py[cod]
+
+# Agent scratch worktrees -- never part of the tree
+.claude/worktrees/
+
+# Generated hardware captures
+screen-*.ppm
+screen-*.png
+screen-*.jpg
+
+# Compiled driver and firmware output
+**/build-*/
+*.dll
+*.exe
+*.obj
+*.pdb
+*.sys
+*.cat
+*.fd
+*.efi
+*.wim
+*.iso
+*.dmg
+/*.plist

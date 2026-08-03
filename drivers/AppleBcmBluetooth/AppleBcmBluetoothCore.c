@@ -1,0 +1,969 @@
+/* SPDX-License-Identifier: MIT */
+#include "AppleBcmBluetoothCore.h"
+#include "AppleBcmBluetoothOtp.h"
+
+#include <string.h>
+
+void
+AppleBcmBtBuildContext(APPLE_BCM_BT_CONTEXT *Context,
+                       const APPLE_BCM_BT_CONTEXT_ADDRESSES *Addresses,
+                       uint16_t ControlTransferEntryCount,
+                       uint16_t ControlCompletionEntryCount,
+                       uint32_t ScratchSize)
+{
+    memset(Context, 0, sizeof(*Context));
+    Context->Version = APPLE_BCM_BT_CONTEXT_VERSION;
+    Context->Size = (uint16_t)sizeof(*Context);
+    Context->EnabledCapabilities = APPLE_BCM_BT_CONTEXT_CAPABILITIES;
+    Context->PeripheralInfoAddress = Addresses->PeripheralInfo;
+    Context->CompletionRingHeadsAddress = Addresses->CompletionHeads;
+    Context->TransferRingTailsAddress = Addresses->TransferTails;
+    Context->CompletionRingTailsAddress = Addresses->CompletionTails;
+    Context->TransferRingHeadsAddress = Addresses->TransferHeads;
+    Context->CompletionRingCount = APPLE_BCM_BT_COMPLETION_RING_COUNT;
+    Context->TransferRingCount = APPLE_BCM_BT_TRANSFER_RING_COUNT;
+    Context->ControlCompletionRingAddress = Addresses->ControlCompletionRing;
+    Context->ControlTransferRingAddress = Addresses->ControlTransferRing;
+    Context->ControlTransferEntryCount = ControlTransferEntryCount;
+    Context->ControlCompletionEntryCount = ControlCompletionEntryCount;
+    Context->ControlCompletionDoorbell = UINT16_MAX;
+    /*
+     * THE CONTROL TRANSFER RING'S STRIDE, AND THE ONLY PLACE FIRMWARE CAN
+     * LEARN IT.
+     *
+     * Every other ring's geometry is negotiated by a control message -- but
+     * the control ring is the one that carries those messages, so its own
+     * stride has to come from this context structure and nowhere else.
+     * hci_bcm4377.c:1667-1669 sets:
+     *
+     *     ctx->control_xfer_ring_header_size = 0;
+     *     ctx->control_xfer_ring_footer_size =
+     *         control_h2d_ring.payload_size / 4;   // 0x34 / 4 == 13
+     *
+     * This was left at the memset's 0, which meant firmware computed a stride
+     * of sizeof(entry) == 0x10 while AppleBcmBtSendControl writes entries at
+     * 0x10 + 0x34 == 0x44 (AppleBcmBluetooth.c, `stride`). From entry 1
+     * onwards the two disagree, so the very first control message -- "create
+     * completion ring 1" -- is read from the wrong offset, is never acked, and
+     * ring creation times out after RTI has already reached state 2.
+     *
+     * Every other field this function leaves at 0 is genuinely 0 upstream
+     * (BCM4377_DOORBELL_CONTROL is 0 at hci_bcm4377.c:139, both MSI fields and
+     * the three other header/footer bytes are explicitly zeroed at :1655-1666).
+     * This one is not, and it is the only one.
+     */
+    Context->ControlTransferHeaderWords = 0;
+    Context->ControlTransferFooterWords =
+        (uint8_t)(APPLE_BCM_BT_CONTROL_MESSAGE_SIZE / 4u);
+    Context->ScratchAddress = Addresses->Scratch;
+    Context->ScratchSize = ScratchSize;
+}
+
+int
+AppleBcmBtClassifySyntheticBars(const uint32_t *Lengths, size_t Count,
+                                size_t *Bar0Index, size_t *Bar2Index)
+{
+    size_t index;
+    size_t bar0 = SIZE_MAX;
+    size_t bar2 = SIZE_MAX;
+
+    if (Lengths == NULL || Bar0Index == NULL || Bar2Index == NULL || Count != 2)
+        return 0;
+
+    for (index = 0; index < Count; index++) {
+        if (Lengths[index] == APPLE_BCM_BT_SYNTHETIC_BAR0_SIZE) {
+            if (bar0 != SIZE_MAX)
+                return 0;
+            bar0 = index;
+        } else if (Lengths[index] == APPLE_BCM_BT_SYNTHETIC_BAR2_SIZE) {
+            if (bar2 != SIZE_MAX)
+                return 0;
+            bar2 = index;
+        } else {
+            return 0;
+        }
+    }
+
+    if (bar0 == SIZE_MAX || bar2 == SIZE_MAX)
+        return 0;
+    *Bar0Index = bar0;
+    *Bar2Index = bar2;
+    return 1;
+}
+
+uint32_t
+AppleBcmBtEncodeDoorbell(uint8_t Doorbell, uint16_t Value)
+{
+    return ((uint32_t)Value << 16) | ((uint32_t)Doorbell << 8) |
+           APPLE_BCM_BT_DOORBELL_RING;
+}
+
+uint16_t
+AppleBcmBtEncodeMessageId(uint8_t Generation, uint8_t Id)
+{
+    return (uint16_t)(((uint16_t)Generation << 8) | Id);
+}
+
+int
+AppleBcmBtDecodeMessageId(uint16_t Raw, uint8_t ExpectedGeneration,
+                          uint16_t EntryCount, uint8_t *Id)
+{
+    uint8_t generation = (uint8_t)(Raw >> 8);
+    uint8_t id = (uint8_t)Raw;
+
+    if (generation != ExpectedGeneration || id >= EntryCount)
+        return 0;
+    if (Id != NULL)
+        *Id = id;
+    return 1;
+}
+
+void
+AppleBcmBtBuildTransfer(APPLE_BCM_BT_TRANSFER_ENTRY *Entry,
+                        uint16_t RawMessageId, uint64_t PayloadAddress,
+                        uint16_t Length, int PayloadMapped)
+{
+    memset(Entry, 0, sizeof(*Entry));
+    Entry->Flags = PayloadMapped ? APPLE_BCM_BT_XFER_PAYLOAD_MAPPED :
+                                   APPLE_BCM_BT_XFER_PAYLOAD_IN_FOOTER;
+    Entry->Length = Length;
+    Entry->Payload = PayloadAddress;
+    Entry->MessageId = RawMessageId;
+}
+
+int
+AppleBcmBtValidateCompletion(const APPLE_BCM_BT_COMPLETION_ENTRY *Completion,
+                             uint16_t ExpectedRing,
+                             uint8_t ExpectedGeneration,
+                             uint16_t EntryCount, uint8_t *MessageId)
+{
+    if (Completion == NULL || Completion->RingId != ExpectedRing)
+        return 0;
+    return AppleBcmBtDecodeMessageId(Completion->MessageId,
+                                     ExpectedGeneration, EntryCount,
+                                     MessageId);
+}
+
+void
+AppleBcmBtBuildCreateCompletion(APPLE_BCM_BT_CREATE_COMPLETION *Message,
+                                uint16_t RingId, uint64_t RingAddress,
+                                uint16_t EntryCount, uint16_t FooterBytes)
+{
+    memset(Message, 0, sizeof(*Message));
+    Message->MessageType = APPLE_BCM_BT_CONTROL_CREATE_COMPLETION;
+    Message->FooterWords = (uint8_t)(FooterBytes / 4);
+    Message->RingId = RingId;
+    Message->RingIdAgain = RingId;
+    Message->RingAddress = RingAddress;
+    Message->EntryCount = EntryCount;
+    Message->Unknown = UINT32_MAX;
+    Message->InterruptModerationBytes = UINT32_MAX;
+}
+
+void
+AppleBcmBtBuildCreateTransfer(APPLE_BCM_BT_CREATE_TRANSFER *Message,
+                              uint16_t RingId, uint64_t RingAddress,
+                              uint16_t EntryCount,
+                              uint16_t CompletionRingId, uint16_t Doorbell,
+                              uint16_t FooterBytes, int VirtualRing)
+{
+    memset(Message, 0, sizeof(*Message));
+    Message->MessageType = APPLE_BCM_BT_CONTROL_CREATE_TRANSFER;
+    Message->FooterWords = (uint8_t)(FooterBytes / 4);
+    Message->RingId = RingId;
+    Message->RingIdAgain = RingId;
+    Message->RingAddress = RingAddress;
+    Message->EntryCount = EntryCount;
+    Message->CompletionRingId = CompletionRingId;
+    Message->Doorbell = Doorbell;
+    Message->Flags = VirtualRing ? APPLE_BCM_BT_TRANSFER_VIRTUAL : 0;
+}
+
+int
+AppleBcmBtClassifyPhysicalBars(size_t Count, size_t *Bar0Index,
+                               size_t *Bar2Index)
+{
+    if (Bar0Index == NULL || Bar2Index == NULL || Count != 2)
+        return 0;
+    *Bar0Index = 0;
+    *Bar2Index = 1;
+    return 1;
+}
+
+/*
+ * Highest byte offsets this driver reads or writes in each aperture. Kept next
+ * to the coverage check so the two cannot drift; the BAR2 figure is the
+ * variant-relative part only, and the caller adds Bar2Offset.
+ */
+#define APPLE_BCM_BT_BAR0_HIGHEST_TOUCHED 0x423cu /* OTP 0x415c + 0xe0 */
+#define APPLE_BCM_BT_BAR2_HIGHEST_TOUCHED 0x2004a0u /* RTI_WINDOW_SIZE + 4 */
+
+int
+AppleBcmBtValidateBarCoverage(uint32_t Bar0Length, uint32_t Bar2Length,
+                              uint32_t Bar2Offset)
+{
+    uint64_t bar2Required =
+        (uint64_t)Bar2Offset + APPLE_BCM_BT_BAR2_HIGHEST_TOUCHED;
+
+    if (Bar0Length < APPLE_BCM_BT_BAR0_HIGHEST_TOUCHED)
+        return 0;
+    if ((uint64_t)Bar2Length < bar2Required)
+        return 0;
+    return 1;
+}
+
+int
+AppleBcmBtPlanBarAccess(uint32_t MappedLength, uint32_t Offset,
+                        uint32_t AccessLength)
+{
+    if (AccessLength == 0u)
+        return 0;
+    if (AccessLength > MappedLength)
+        return 0;
+    /* Subtraction, never addition: `Offset + AccessLength` wraps for a large
+     * Offset and would let the caller issue the very access this refuses. */
+    if (Offset > MappedLength - AccessLength)
+        return 0;
+    return 1;
+}
+
+int
+AppleBcmBtPlanBar2Access(uint32_t MappedLength, uint32_t Bar2Offset,
+                         uint32_t RegisterOffset, uint32_t AccessLength,
+                         uint32_t *EffectiveOffset)
+{
+    uint64_t effective = (uint64_t)Bar2Offset + (uint64_t)RegisterOffset;
+
+    if (effective > 0xffffffffull)
+        return 0;
+    if (!AppleBcmBtPlanBarAccess(MappedLength, (uint32_t)effective,
+                                 AccessLength))
+        return 0;
+    if (EffectiveOffset != NULL)
+        *EffectiveOffset = (uint32_t)effective;
+    return 1;
+}
+
+/*
+ * hci_bcm4377.c bcm4377_hw_variants[BCM4388] (:2503-2516) and
+ * bcm4377_devid_table (:2525-2531). Only the fields this driver actually uses
+ * are carried; see the header for why BCM4387 has no entry.
+ */
+static const APPLE_BCM_BT_VARIANT AppleBcmBtVariantTable[] = {
+    { APPLE_BCM4388_BT_DEVICE_ID, /* ChipId */ 0x4388u,
+      /* OtpOffset */ 0x415cu, /* Bar2Offset */ 0x200000u },
+};
+
+const APPLE_BCM_BT_VARIANT *
+AppleBcmBtGetVariant(uint16_t PciDeviceId)
+{
+    size_t index;
+
+    for (index = 0;
+         index < sizeof(AppleBcmBtVariantTable) /
+                     sizeof(AppleBcmBtVariantTable[0]);
+         index++) {
+        if (AppleBcmBtVariantTable[index].PciDeviceId == PciDeviceId)
+            return &AppleBcmBtVariantTable[index];
+    }
+    return NULL;
+}
+
+uint16_t
+AppleBcmBtDeviceIdFromConfigDword(uint32_t IdentityDword)
+{
+    return (uint16_t)(IdentityDword >> 16);
+}
+
+int
+AppleBcmBtSteppingFromChipId(uint32_t ChipCommonId, char *SteppingLetter)
+{
+    uint32_t chip = ChipCommonId & 0x0000ffffu;
+    uint32_t revision = (ChipCommonId & 0x000f0000u) >> 16;
+
+    if (SteppingLetter == NULL || chip != 0x4388u)
+        return 0;
+    *SteppingLetter = revision >= 4u ? 'C' : 'B';
+    return 1;
+}
+
+int
+AppleBcmBtSteppingAgreesWithSilicon(const char *OtpStepping,
+                                    char SiliconLetter)
+{
+    char otpLetter;
+    char siliconUpper;
+
+    if (OtpStepping == NULL || OtpStepping[0] == '\0')
+        return 0;
+    /* Compare only the letter; the trailing digit ("c0" vs "c") is not part of
+     * the revision-class decision. */
+    otpLetter = (char)(OtpStepping[0] & ~0x20);
+    siliconUpper = (char)(SiliconLetter & ~0x20);
+    return otpLetter == siliconUpper ? 1 : 0;
+}
+
+void
+AppleBcmBt4388GetConfigWindows(APPLE_BCM_BT_CONFIG_WINDOWS *Windows)
+{
+    if (Windows == NULL)
+        return;
+    /* hci_bcm4377.c bcm4377_hw_variants[BCM4388]. */
+    Windows->Bar0Window1 = 0x18002000u;
+    Windows->Bar0Window2 = 0x18109000u;
+    /* BCM4377_PCIECFG_BAR0_CORE2_WINDOW1_DEFAULT, written unconditionally
+     * for every chip variant in bcm4377_init_cfg(). */
+    Windows->Core2Window1 = 0x18011000u;
+    Windows->Core2Window2 = 0x18106000u;
+    /* BCM4377_PCIECFG_BAR2_WINDOW_DEFAULT, written unconditionally. */
+    Windows->Bar2Window = 0x19000000u;
+}
+
+uint32_t
+AppleBcmBt4388ApplySubsystemControl(uint32_t CurrentValue)
+{
+    /* bcm4377_init_cfg(): BCM4388's hw->clear_pciecfg_subsystem_ctrl_bit19
+     * is false (only BCM4387 sets it), so bit 19 must be left untouched
+     * here; only bit 16 is unconditionally set for every variant. */
+    return CurrentValue | (1u << 16);
+}
+
+size_t
+AppleBcmBtBuildConfigRestoreOrder(uint32_t *OffsetsOut, size_t OffsetsOutCount)
+{
+    size_t produced = 0;
+    uint32_t offset;
+    int index;
+
+    if (OffsetsOut == NULL ||
+        OffsetsOutCount < APPLE_BCM_BT_CONFIG_SNAPSHOT_DWORDS)
+        return 0;
+
+    /*
+     * 1. Capability region 0x40..0xfc, ascending. MSI and PCI Express live
+     *    here, and both must be back before the decodes are re-enabled below.
+     */
+    for (offset = APPLE_BCM_BT_CFG_FIRST_CAP_OFFSET;
+         offset < APPLE_BCM_BT_CONFIG_SNAPSHOT_BYTES; offset += 4u)
+        OffsetsOut[produced++] = offset;
+
+    /* 2. Header dwords 15..10 (0x3c..0x28), descending -- pci.c:1803. */
+    for (index = 15; index >= 10; index--)
+        OffsetsOut[produced++] = (uint32_t)index * 4u;
+
+    /* 3. Header dwords 9..4 (0x24..0x10): the BARs, before COMMAND -- :1805. */
+    for (index = 9; index >= 4; index--)
+        OffsetsOut[produced++] = (uint32_t)index * 4u;
+
+    /* 4. Header dwords 3..0 (0x0c..0x00): COMMAND at 0x04 next to last, and
+     *    the read-only ID dword at 0x00 last -- pci.c:1806. */
+    for (index = 3; index >= 0; index--)
+        OffsetsOut[produced++] = (uint32_t)index * 4u;
+
+    return produced;
+}
+
+uint32_t
+AppleBcmBtSanitizeConfigRestoreValue(uint32_t Offset, uint32_t Value,
+                                     uint32_t PcieCapOffset)
+{
+    if (PcieCapOffset != 0u &&
+        Offset == PcieCapOffset + APPLE_BCM_BT_PCIE_DEVICE_CONTROL)
+        return Value & ~(uint32_t)APPLE_BCM_BT_PCIE_INITIATE_FLR;
+    return Value;
+}
+
+int
+AppleBcmBtCommandEnablesMemoryDecode(uint32_t CommandDword)
+{
+    return (CommandDword & APPLE_BCM_BT_CMD_MEMORY_SPACE) != 0u ? 1 : 0;
+}
+
+uint32_t
+AppleBcmBtCommandWithMemoryDecode(uint32_t CommandDword)
+{
+    uint32_t command = CommandDword & 0xffffu;
+
+    command |= APPLE_BCM_BT_CMD_MEMORY_SPACE;
+    command |= APPLE_BCM_BT_CMD_BUS_MASTER;
+    command |= APPLE_BCM_BT_CMD_INTX_DISABLE;
+    /* High half is STATUS, write-1-to-clear. Zero it so a repair of COMMAND
+     * never has the side effect of clearing error status the platform may
+     * still want to report. */
+    return command;
+}
+
+int
+AppleBcmBtConfigReadIsAllOnes(uint32_t Value)
+{
+    return Value == 0xffffffffu ? 1 : 0;
+}
+
+static const APPLE_BCM_BT_TRANSFER_RING_CONFIG AppleBcmBtTransferRingTable[] = {
+    { AppleBcmBtControlH2D, 0 /* CONTROL */, 0 /* ack ring 0 */, 0, 0, 0,
+      APPLE_BCM_BT_CONTROL_ENTRIES, (uint16_t)APPLE_BCM_BT_CONTROL_MESSAGE_SIZE,
+      0, APPLE_BCM_BT_CONTROL_XFER_OFFSET },
+    { AppleBcmBtHciH2D, 1 /* HCI_H2D */, 1 /* hci/acl ack */, 0, 0, 0,
+      APPLE_BCM_BT_HCI_ENTRIES, (uint16_t)APPLE_BCM_BT_HCI_FOOTER_SIZE, 0,
+      APPLE_BCM_BT_HCI_XFER_OFFSET },
+    { AppleBcmBtHciD2H, 2 /* HCI_D2H */, 2 /* hci/acl event */, 1, 0, 0,
+      APPLE_BCM_BT_HCI_ENTRIES, 0, 0, 0 },
+    { AppleBcmBtScoH2D, 6 /* SCO doorbell */, 3 /* sco ack */, 0, 1, 0,
+      APPLE_BCM_BT_SCO_ENTRIES, (uint16_t)APPLE_BCM_BT_SCO_FOOTER_SIZE, 0,
+      APPLE_BCM_BT_SCO_XFER_OFFSET },
+    { AppleBcmBtScoD2H, 6 /* SCO doorbell */, 4 /* sco event */, 1, 1, 0,
+      APPLE_BCM_BT_SCO_ENTRIES, 0, 0, 0 },
+    { AppleBcmBtAclH2D, 3 /* ACL_H2D */, 1 /* hci/acl ack */, 0, 0, 0,
+      APPLE_BCM_BT_ACL_ENTRIES, 0,
+      (uint16_t)APPLE_BCM_BT_ACL_MAPPED_PAYLOAD_SIZE,
+      APPLE_BCM_BT_ACL_H2D_OFFSET },
+    { AppleBcmBtAclD2H, 4 /* ACL_D2H */, 2 /* hci/acl event */, 0, 0, 1,
+      APPLE_BCM_BT_ACL_ENTRIES, 0,
+      (uint16_t)APPLE_BCM_BT_ACL_MAPPED_PAYLOAD_SIZE,
+      APPLE_BCM_BT_ACL_D2H_OFFSET },
+};
+
+static const APPLE_BCM_BT_COMPLETION_RING_CONFIG AppleBcmBtCompletionRingTable[] = {
+    { 0, APPLE_BCM_BT_CONTROL_ACK_ENTRIES, 0, APPLE_BCM_BT_CONTROL_ACK_OFFSET },
+    { 1, APPLE_BCM_BT_HCI_COMPLETION_ENTRIES, 0, APPLE_BCM_BT_HCI_ACK_OFFSET },
+    { 2, APPLE_BCM_BT_HCI_COMPLETION_ENTRIES,
+      (uint16_t)APPLE_BCM_BT_HCI_FOOTER_SIZE, APPLE_BCM_BT_HCI_EVENT_OFFSET },
+    { 3, APPLE_BCM_BT_SCO_COMPLETION_ENTRIES, 0, APPLE_BCM_BT_SCO_ACK_OFFSET },
+    { 4, APPLE_BCM_BT_SCO_COMPLETION_ENTRIES,
+      (uint16_t)APPLE_BCM_BT_SCO_FOOTER_SIZE, APPLE_BCM_BT_SCO_EVENT_OFFSET },
+};
+
+const APPLE_BCM_BT_TRANSFER_RING_CONFIG *
+AppleBcmBtGetTransferRingConfig(uint8_t RingId)
+{
+    size_t index;
+
+    for (index = 0;
+         index < sizeof(AppleBcmBtTransferRingTable) /
+                     sizeof(AppleBcmBtTransferRingTable[0]);
+         index++) {
+        if (AppleBcmBtTransferRingTable[index].RingId == RingId)
+            return &AppleBcmBtTransferRingTable[index];
+    }
+    return NULL;
+}
+
+const APPLE_BCM_BT_COMPLETION_RING_CONFIG *
+AppleBcmBtGetCompletionRingConfig(uint8_t RingId)
+{
+    size_t index;
+
+    for (index = 0;
+         index < sizeof(AppleBcmBtCompletionRingTable) /
+                     sizeof(AppleBcmBtCompletionRingTable[0]);
+         index++) {
+        if (AppleBcmBtCompletionRingTable[index].RingId == RingId)
+            return &AppleBcmBtCompletionRingTable[index];
+    }
+    return NULL;
+}
+
+size_t
+AppleBcmBtChunkCount(size_t DataLength, size_t ChunkSize)
+{
+    if (ChunkSize == 0)
+        return 0;
+    return (DataLength + ChunkSize - 1) / ChunkSize;
+}
+
+static size_t
+AppleBcmBtBuildVendorCommand(uint8_t *CommandOut, size_t CommandOutSize,
+                             uint16_t Opcode, const uint8_t *LeadingByte,
+                             uint16_t BlocksLeft, const uint8_t *ChunkData,
+                             size_t ChunkLength, size_t ChunkCapacity)
+{
+    size_t headerSize = 3;
+    size_t paramLength = (LeadingByte != NULL ? 1u : 0u) + 2u + ChunkCapacity;
+    size_t offset;
+
+    if (CommandOut == NULL || (ChunkData == NULL && ChunkLength != 0))
+        return 0;
+    if (ChunkLength > ChunkCapacity)
+        return 0;
+    if (CommandOutSize < headerSize + paramLength)
+        return 0;
+
+    CommandOut[0] = (uint8_t)Opcode;
+    CommandOut[1] = (uint8_t)(Opcode >> 8);
+    CommandOut[2] = (uint8_t)paramLength;
+    offset = headerSize;
+
+    if (LeadingByte != NULL)
+        CommandOut[offset++] = *LeadingByte;
+    CommandOut[offset++] = (uint8_t)BlocksLeft;
+    CommandOut[offset++] = (uint8_t)(BlocksLeft >> 8);
+
+    if (ChunkLength != 0)
+        memcpy(&CommandOut[offset], ChunkData, ChunkLength);
+    if (ChunkCapacity > ChunkLength)
+        memset(&CommandOut[offset + ChunkLength], 0,
+               ChunkCapacity - ChunkLength);
+
+    return headerSize + paramLength;
+}
+
+size_t
+AppleBcmBtBuildCalibrationCommand(uint8_t *CommandOut, size_t CommandOutSize,
+                                  const uint8_t *ChunkData, size_t ChunkLength,
+                                  uint16_t BlocksLeft)
+{
+    uint8_t leading = APPLE_BCM_BT_CALIBRATION_LEADING_BYTE;
+
+    return AppleBcmBtBuildVendorCommand(
+        CommandOut, CommandOutSize, (uint16_t)APPLE_BCM_BT_HCI_OP_CALIBRATION,
+        &leading, BlocksLeft, ChunkData, ChunkLength,
+        APPLE_BCM_BT_CALIBRATION_CHUNK_SIZE);
+}
+
+size_t
+AppleBcmBtBuildPtbCommand(uint8_t *CommandOut, size_t CommandOutSize,
+                          const uint8_t *ChunkData, size_t ChunkLength,
+                          uint16_t BlocksLeft)
+{
+    return AppleBcmBtBuildVendorCommand(
+        CommandOut, CommandOutSize, (uint16_t)APPLE_BCM_BT_HCI_OP_PTB, NULL,
+        BlocksLeft, ChunkData, ChunkLength, APPLE_BCM_BT_PTB_CHUNK_SIZE);
+}
+
+/* ------------------------------------------------------------------ *
+ * BTHX -- the Windows Bluetooth transport DDI
+ * ------------------------------------------------------------------ */
+
+uint32_t
+AppleBcmBtBthxControlCode(uint32_t Function)
+{
+    return (APPLE_BCM_BT_BTHX_DEVICE_TYPE << 16) |
+           (APPLE_BCM_BT_BTHX_ACCESS_ANY << 14) |
+           ((Function & 0xfffu) << 2) | APPLE_BCM_BT_BTHX_METHOD_NEITHER;
+}
+
+uint8_t
+AppleBcmBtClassifyBthxControlCode(uint32_t ControlCode)
+{
+    switch (ControlCode) {
+    case APPLE_BCM_BT_IOCTL_BTHX_GET_VERSION:
+        return AppleBcmBtBthxRequestGetVersion;
+    case APPLE_BCM_BT_IOCTL_BTHX_SET_VERSION:
+        return AppleBcmBtBthxRequestSetVersion;
+    case APPLE_BCM_BT_IOCTL_BTHX_QUERY_CAPABILITIES:
+        return AppleBcmBtBthxRequestQueryCapabilities;
+    case APPLE_BCM_BT_IOCTL_BTHX_WRITE_HCI:
+        return AppleBcmBtBthxRequestWriteHci;
+    case APPLE_BCM_BT_IOCTL_BTHX_READ_HCI:
+        return AppleBcmBtBthxRequestReadHci;
+    default:
+        return AppleBcmBtBthxRequestUnknown;
+    }
+}
+
+uint8_t
+AppleBcmBtValidateBthxRequest(uint8_t Request, size_t InputLength,
+                              size_t OutputLength)
+{
+    switch (Request) {
+    case AppleBcmBtBthxRequestGetVersion:
+        return OutputLength >= APPLE_BCM_BT_BTHX_VERSION_SIZE
+                   ? (uint8_t)AppleBcmBtBthxCheckOk
+                   : (uint8_t)AppleBcmBtBthxCheckOutputTooSmall;
+    case AppleBcmBtBthxRequestSetVersion:
+        return InputLength >= APPLE_BCM_BT_BTHX_VERSION_SIZE
+                   ? (uint8_t)AppleBcmBtBthxCheckOk
+                   : (uint8_t)AppleBcmBtBthxCheckInputTooSmall;
+    case AppleBcmBtBthxRequestQueryCapabilities:
+        return OutputLength >= APPLE_BCM_BT_BTHX_CAPABILITIES_SIZE
+                   ? (uint8_t)AppleBcmBtBthxCheckOk
+                   : (uint8_t)AppleBcmBtBthxCheckOutputTooSmall;
+    case AppleBcmBtBthxRequestWriteHci:
+        if (InputLength < APPLE_BCM_BT_BTHX_CONTEXT_HEADER_SIZE)
+            return AppleBcmBtBthxCheckInputTooSmall;
+        return OutputLength >= APPLE_BCM_BT_BTHX_WRITE_RESULT_SIZE
+                   ? (uint8_t)AppleBcmBtBthxCheckOk
+                   : (uint8_t)AppleBcmBtBthxCheckOutputTooSmall;
+    case AppleBcmBtBthxRequestReadHci:
+        if (InputLength < APPLE_BCM_BT_BTHX_PACKET_TYPE_SIZE)
+            return AppleBcmBtBthxCheckInputTooSmall;
+        return OutputLength >= APPLE_BCM_BT_BTHX_CONTEXT_HEADER_SIZE
+                   ? (uint8_t)AppleBcmBtBthxCheckOk
+                   : (uint8_t)AppleBcmBtBthxCheckOutputTooSmall;
+    default:
+        return AppleBcmBtBthxCheckUnknownCode;
+    }
+}
+
+uint8_t
+AppleBcmBtValidateBthxWritePayload(uint32_t PacketType, uint32_t DataLen,
+                                   size_t InputLength)
+{
+    size_t available;
+
+    if (PacketType != APPLE_BCM_BT_HCI_PACKET_COMMAND &&
+        PacketType != APPLE_BCM_BT_HCI_PACKET_ACL_DATA)
+        return AppleBcmBtBthxCheckPacketTypeInvalid;
+    if (InputLength < APPLE_BCM_BT_BTHX_CONTEXT_HEADER_SIZE)
+        return AppleBcmBtBthxCheckInputTooSmall;
+    /* Subtraction, never addition: DataLen is the one field in the request the
+     * transport does not choose, and 5 + DataLen is exactly the shape that
+     * wraps. */
+    available = InputLength - APPLE_BCM_BT_BTHX_CONTEXT_HEADER_SIZE;
+    if ((size_t)DataLen > available)
+        return AppleBcmBtBthxCheckDataLenOverrun;
+    /* An HCI command is opcode LE16 + parameter length; an ACL packet is
+     * handle/flags LE16 + length LE16. Anything shorter cannot be parsed and
+     * must not reach the ring. */
+    if (PacketType == APPLE_BCM_BT_HCI_PACKET_COMMAND && DataLen < 3u)
+        return AppleBcmBtBthxCheckDataLenTooShort;
+    if (PacketType == APPLE_BCM_BT_HCI_PACKET_ACL_DATA &&
+        DataLen < APPLE_BCM_BT_ACL_HDR_SIZE)
+        return AppleBcmBtBthxCheckDataLenTooShort;
+    return AppleBcmBtBthxCheckOk;
+}
+
+uint8_t
+AppleBcmBtValidateBthxReadPacketType(uint32_t PacketType)
+{
+    if (PacketType != APPLE_BCM_BT_HCI_PACKET_EVENT &&
+        PacketType != APPLE_BCM_BT_HCI_PACKET_ACL_DATA)
+        return AppleBcmBtBthxCheckPacketTypeInvalid;
+    return AppleBcmBtBthxCheckOk;
+}
+
+int
+AppleBcmBtValidateHciCommandFrame(const uint8_t *Data, size_t Length)
+{
+    if (Data == NULL || Length < APPLE_BCM_BT_HCI_COMMAND_HEADER_SIZE ||
+        Length > APPLE_BCM_BT_HCI_MAX_COMMAND_TRANSFER)
+        return 0;
+    return (size_t)Data[2] ==
+                   Length - APPLE_BCM_BT_HCI_COMMAND_HEADER_SIZE
+               ? 1
+               : 0;
+}
+
+int
+AppleBcmBtValidateHciEventFrame(const uint8_t *Data, size_t Length)
+{
+    if (Data == NULL || Length < APPLE_BCM_BT_HCI_EVENT_HEADER_SIZE ||
+        Length > APPLE_BCM_BT_HCI_MAX_EVENT_TRANSFER)
+        return 0;
+    return (size_t)Data[1] == Length - APPLE_BCM_BT_HCI_EVENT_HEADER_SIZE
+               ? 1
+               : 0;
+}
+
+int
+AppleBcmBtValidateHciAclFrame(const uint8_t *Data, size_t Length)
+{
+    uint16_t payloadLength;
+
+    if (Data == NULL || Length < APPLE_BCM_BT_ACL_HDR_SIZE ||
+        Length > APPLE_BCM_BT_HCI_MAX_ACL_TRANSFER)
+        return 0;
+    payloadLength = (uint16_t)((uint16_t)Data[2] |
+                               ((uint16_t)Data[3] << 8));
+    return (size_t)payloadLength == Length - APPLE_BCM_BT_ACL_HDR_SIZE ? 1
+                                                                        : 0;
+}
+
+uint32_t
+AppleBcmBtBthxWriteBytes(uint32_t DataLen)
+{
+    return DataLen;
+}
+
+size_t
+AppleBcmBtBthxWriteInformation(void)
+{
+    return APPLE_BCM_BT_BTHX_WRITE_RESULT_SIZE;
+}
+
+uint32_t
+AppleBcmBtBthxMaxAclTransferInSize(void)
+{
+    /* The smaller of "what this transport can deliver" and "what the Bluetooth
+     * protocol can produce". See the header for why overshooting either way is
+     * a measured failure and not a style question. */
+    return APPLE_BCM_BT_ACL_MAPPED_PAYLOAD_SIZE <
+                   APPLE_BCM_BT_HCI_MAX_ACL_TRANSFER
+               ? (uint32_t)APPLE_BCM_BT_ACL_MAPPED_PAYLOAD_SIZE
+               : (uint32_t)APPLE_BCM_BT_HCI_MAX_ACL_TRANSFER;
+}
+
+uint32_t
+AppleBcmBtBthxClampAclTransferInSize(uint32_t Requested, uint32_t Capacity)
+{
+    uint32_t ceiling = Capacity < APPLE_BCM_BT_HCI_MAX_ACL_TRANSFER
+                           ? Capacity
+                           : (uint32_t)APPLE_BCM_BT_HCI_MAX_ACL_TRANSFER;
+
+    /* A zero ceiling would mean the transport can deliver nothing, which is not
+     * a state this driver can declare; fall back to the compiled default rather
+     * than publish 0 and have BthMini size a zero-length buffer. */
+    if (ceiling == 0)
+        return AppleBcmBtBthxMaxAclTransferInSize();
+    if (Requested == 0 || Requested > ceiling)
+        return ceiling;
+    /*
+     * An override must still clear bthmini's own floor. Below 259 bytes
+     * Fdo::EvtDevicePrepareHardware refuses the transport outright with
+     * STATUS_DEVICE_CONFIGURATION_ERROR, so accepting such a value would let
+     * the operator-override mechanism -- which exists to make a hypothesis
+     * testable -- manufacture the very failure it is meant to investigate.
+     */
+    if (Requested < APPLE_BCM_BT_BTHMINI_MIN_ACL_TRANSFER_IN)
+        return ceiling;
+    return Requested;
+}
+
+/*
+ * bthmini's acceptance test, restated. See the header for the disassembly it
+ * is transcribed from; the order below is bthmini's order, so the field this
+ * returns is the field the inbox stack would actually have stopped on.
+ */
+uint8_t
+AppleBcmBtBthxCapabilitiesGate(uint32_t MaxAclTransferInSize,
+                               uint32_t ScoSupport, uint32_t MaxScoChannels)
+{
+    if (MaxAclTransferInSize < APPLE_BCM_BT_BTHMINI_MIN_ACL_TRANSFER_IN)
+        return (uint8_t)AppleBcmBtBthxCapsGateAclTransferInTooSmall;
+    if (ScoSupport != APPLE_BCM_BT_BTHMINI_SCO_SUPPORT)
+        return (uint8_t)AppleBcmBtBthxCapsGateScoSupportNotBypass;
+    if (MaxScoChannels != APPLE_BCM_BT_BTHMINI_MAX_SCO_CHANNELS)
+        return (uint8_t)AppleBcmBtBthxCapsGateScoChannelsNotOne;
+    return (uint8_t)AppleBcmBtBthxCapsGateOk;
+}
+
+uint8_t
+AppleBcmBtBthxCapabilitiesGateMask(uint32_t MaxAclTransferInSize,
+                                   uint32_t ScoSupport, uint32_t MaxScoChannels)
+{
+    uint8_t mask = 0;
+
+    if (MaxAclTransferInSize < APPLE_BCM_BT_BTHMINI_MIN_ACL_TRANSFER_IN)
+        mask |= (uint8_t)APPLE_BCM_BT_BTHX_CAPS_GATE_ACL_BIT;
+    if (ScoSupport != APPLE_BCM_BT_BTHMINI_SCO_SUPPORT)
+        mask |= (uint8_t)APPLE_BCM_BT_BTHX_CAPS_GATE_SCO_BIT;
+    if (MaxScoChannels != APPLE_BCM_BT_BTHMINI_MAX_SCO_CHANNELS)
+        mask |= (uint8_t)APPLE_BCM_BT_BTHX_CAPS_GATE_CHANNELS_BIT;
+    return mask;
+}
+
+const char *
+AppleBcmBtBarRefusalName(uint8_t Reason)
+{
+    switch (Reason) {
+    case AppleBcmBtBarRefusalNone:
+        return "none";
+    case AppleBcmBtBarRefusalNotMapped:
+        return "not-mapped";
+    case AppleBcmBtBarRefusalOutOfAperture:
+        return "out-of-aperture";
+    case AppleBcmBtBarRefusalWindowNotProgrammed:
+        return "window-not-programmed";
+    default:
+        return "unknown";
+    }
+}
+
+const char *
+AppleBcmBtBthxCapsGateFieldName(uint8_t Field)
+{
+    switch (Field) {
+    case AppleBcmBtBthxCapsGateOk:
+        return "accepted";
+    case AppleBcmBtBthxCapsGateAclTransferInTooSmall:
+        return "MaxAclTransferInSize";
+    case AppleBcmBtBthxCapsGateScoSupportNotBypass:
+        return "ScoSupport";
+    case AppleBcmBtBthxCapsGateScoChannelsNotOne:
+        return "MaxScoChannels";
+    default:
+        return "unknown";
+    }
+}
+
+uint8_t
+AppleBcmBtClassifyStartPath(uint32_t WindowMask, uint32_t Bootstage,
+                            uint32_t RtiStatus)
+{
+    /*
+     * ALL FIVE, not a majority. Four out of five would mean either a cold part
+     * that happens to share four values or a previous instance that died
+     * mid-programming -- and the second of those is a device whose windows
+     * point somewhere this driver never chose, which is exactly the state in
+     * which a BAR read aborts. Anything short of unanimous is treated as cold,
+     * which is the conservative answer: the cold path resets first and touches
+     * no BAR until it has programmed every window itself.
+     */
+    if (WindowMask != APPLE_BCM_BT_CONFIG_WINDOW_ALL)
+        return (uint8_t)AppleBcmBtStartPathCold;
+    if (Bootstage == APPLE_BCM_BT_CORE_BOOTSTAGE_BOOTED &&
+        RtiStatus == APPLE_BCM_BT_CORE_RTI_STATE_TWO)
+        return (uint8_t)AppleBcmBtStartPathWarmQuiesced;
+    return (uint8_t)AppleBcmBtStartPathWarmUnconfirmed;
+}
+
+const char *
+AppleBcmBtStartPathName(uint8_t Path)
+{
+    switch (Path) {
+    case AppleBcmBtStartPathNotProbed:
+        return "not-probed";
+    case AppleBcmBtStartPathCold:
+        return "cold";
+    case AppleBcmBtStartPathWarmQuiesced:
+        return "warm-quiesced";
+    case AppleBcmBtStartPathWarmUnconfirmed:
+        return "warm-unconfirmed";
+    default:
+        return "unknown";
+    }
+}
+
+int
+AppleBcmBtHciCommandOpcode(const uint8_t *Command, size_t Length,
+                           uint16_t *Opcode)
+{
+    /* Opcode (2) + parameter length (1). Anything shorter is not a command. */
+    if (Command == NULL || Opcode == NULL || Length < 3u)
+        return 0;
+    *Opcode = (uint16_t)((uint16_t)Command[0] | ((uint16_t)Command[1] << 8));
+    return 1;
+}
+
+int
+AppleBcmBtHciEventCompletedOpcode(const uint8_t *Event, size_t Length,
+                                  uint16_t *Opcode)
+{
+    if (Event == NULL || Opcode == NULL || Length < 2u)
+        return 0;
+    if (Event[0] == APPLE_BCM_BT_HCI_EVT_COMMAND_COMPLETE) {
+        /* code, plen, num_allowed, opcode_lo, opcode_hi */
+        if (Length < 5u)
+            return 0;
+        *Opcode = (uint16_t)((uint16_t)Event[3] | ((uint16_t)Event[4] << 8));
+        return 1;
+    }
+    if (Event[0] == APPLE_BCM_BT_HCI_EVT_COMMAND_STATUS) {
+        /* code, plen, status, num_allowed, opcode_lo, opcode_hi */
+        if (Length < 6u)
+            return 0;
+        *Opcode = (uint16_t)((uint16_t)Event[4] | ((uint16_t)Event[5] << 8));
+        return 1;
+    }
+    return 0;
+}
+
+size_t
+AppleBcmBtBthxReadInformation(size_t FrameLength)
+{
+    return APPLE_BCM_BT_BTHX_CONTEXT_HEADER_SIZE + FrameLength;
+}
+
+int
+AppleBcmBtHciReplyMatchesPending(uint16_t ReplyOpcode, uint16_t PendingOpcode)
+{
+    /* Nothing outstanding: nothing may be consumed. */
+    if (PendingOpcode == 0u)
+        return 0;
+    /* The credit-grant NOP belongs to the host stack, never to a waiter. It is
+     * checked before the equality test so that a driver bug which somehow left
+     * PendingOpcode at 0x0000 still cannot swallow one. */
+    if (ReplyOpcode == 0u)
+        return 0;
+    return ReplyOpcode == PendingOpcode ? 1 : 0;
+}
+
+uint32_t
+AppleBcmBtClampPollIntervalMs(uint32_t Requested, int Present)
+{
+    if (!Present)
+        return APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS;
+    /* 0 is a MEANINGFUL value here -- "disable the timer" -- and must survive
+     * the clamp rather than being read as "unset" and replaced by the default.
+     * That is the whole point of the separate Present flag, and it is the A/B
+     * control for the 0.16.0.0 latency regression. */
+    if (Requested == 0u)
+        return 0u;
+    /*
+     * FLOORED, not just capped. 0.16.0.0 ran a 1 ms periodic timer and the
+     * whole guest paid for it; nothing below the floor is a supportable
+     * interval on this platform, and an operator asking for one has almost
+     * certainly mistaken this for a latency budget rather than a poll rate.
+     */
+    if (Requested < APPLE_BCM_BT_POLL_INTERVAL_MIN_MS)
+        return APPLE_BCM_BT_POLL_INTERVAL_MIN_MS;
+    if (Requested > APPLE_BCM_BT_POLL_INTERVAL_MAX_MS)
+        return APPLE_BCM_BT_POLL_INTERVAL_MAX_MS;
+    return Requested;
+}
+
+uint32_t
+AppleBcmBtQpcDeltaMicroseconds(uint64_t Start, uint64_t End, uint64_t Frequency)
+{
+    uint64_t ticks;
+    uint64_t micros;
+
+    if (Frequency == 0u || End <= Start)
+        return 0u;
+    ticks = End - Start;
+    /*
+     * Scale before dividing, but only when it cannot overflow. At the ARM
+     * generic timer's 24 MHz this branch covers a delta of ~768 seconds, which
+     * is far beyond any latency worth recording; past that the divide-first
+     * form loses sub-second precision that no longer matters.
+     */
+    if (ticks <= 0xffffffffffffffffull / 1000000ull)
+        micros = (ticks * 1000000ull) / Frequency;
+    else
+        micros = (ticks / Frequency) * 1000000ull;
+    return micros > 0xffffffffull ? 0xffffffffu : (uint32_t)micros;
+}
+
+/*
+ * The control codes, re-derived. If CTL_CODE's own arithmetic and the five
+ * literals ever disagree, this is a build failure rather than five requests
+ * that silently classify as Unknown and get refused.
+ */
+_Static_assert(APPLE_BCM_BT_IOCTL_BTHX_GET_VERSION ==
+                   ((APPLE_BCM_BT_BTHX_DEVICE_TYPE << 16) |
+                    ((APPLE_BCM_BT_BTHX_FUNCTION_BASE + 0u) << 2) |
+                    APPLE_BCM_BT_BTHX_METHOD_NEITHER),
+               "IOCTL_BTHX_GET_VERSION literal disagrees with CTL_CODE");
+_Static_assert(APPLE_BCM_BT_IOCTL_BTHX_SET_VERSION ==
+                   ((APPLE_BCM_BT_BTHX_DEVICE_TYPE << 16) |
+                    ((APPLE_BCM_BT_BTHX_FUNCTION_BASE + 1u) << 2) |
+                    APPLE_BCM_BT_BTHX_METHOD_NEITHER),
+               "IOCTL_BTHX_SET_VERSION literal disagrees with CTL_CODE");
+_Static_assert(APPLE_BCM_BT_IOCTL_BTHX_QUERY_CAPABILITIES ==
+                   ((APPLE_BCM_BT_BTHX_DEVICE_TYPE << 16) |
+                    ((APPLE_BCM_BT_BTHX_FUNCTION_BASE + 2u) << 2) |
+                    APPLE_BCM_BT_BTHX_METHOD_NEITHER),
+               "IOCTL_BTHX_QUERY_CAPABILITIES literal disagrees with CTL_CODE");
+_Static_assert(APPLE_BCM_BT_IOCTL_BTHX_WRITE_HCI ==
+                   ((APPLE_BCM_BT_BTHX_DEVICE_TYPE << 16) |
+                    ((APPLE_BCM_BT_BTHX_FUNCTION_BASE + 3u) << 2) |
+                    APPLE_BCM_BT_BTHX_METHOD_NEITHER),
+               "IOCTL_BTHX_WRITE_HCI literal disagrees with CTL_CODE");
+_Static_assert(APPLE_BCM_BT_IOCTL_BTHX_READ_HCI ==
+                   ((APPLE_BCM_BT_BTHX_DEVICE_TYPE << 16) |
+                    ((APPLE_BCM_BT_BTHX_FUNCTION_BASE + 4u) << 2) |
+                    APPLE_BCM_BT_BTHX_METHOD_NEITHER),
+               "IOCTL_BTHX_READ_HCI literal disagrees with CTL_CODE");
+
+_Static_assert(sizeof(APPLE_BCM_BT_TRANSFER_ENTRY) == 0x10,
+               "Broadcom Bluetooth transfer entry ABI changed");
+_Static_assert(sizeof(APPLE_BCM_BT_COMPLETION_ENTRY) == 0x10,
+               "Broadcom Bluetooth completion entry ABI changed");
+_Static_assert(sizeof(APPLE_BCM_BT_CREATE_COMPLETION) == 0x34,
+               "Broadcom Bluetooth create-completion ABI changed");
+_Static_assert(sizeof(APPLE_BCM_BT_CREATE_TRANSFER) == 0x34,
+               "Broadcom Bluetooth create-transfer ABI changed");
+_Static_assert(sizeof(APPLE_BCM_BT_CONTEXT) == 0x68,
+               "Broadcom Bluetooth context ABI changed");
+_Static_assert(sizeof(APPLE_BCM_BT_RING_STATE) == 0x3c,
+               "Broadcom Bluetooth ring-state ABI changed");

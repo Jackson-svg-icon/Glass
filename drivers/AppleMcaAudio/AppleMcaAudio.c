@@ -1,0 +1,775 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * AppleMcaAudio -- J414s (M2 Pro / T6020) audio driver.
+ *
+ * KMDF + ACX driver for ACPI\NTAS0080.  It powers, clocks and configures the
+ * MCA I2S complex and the six TAS2764/SN012776 speaker amplifiers, reads
+ * everything back, runs the two CAPTURE paths this machine has, and exposes the
+ * evidence over a private IOCTL surface.
+ *
+ * The two capture paths are:
+ *   - MCA cluster 0 receive unit A / ADMAC 1: the twelve I/V sense channels
+ *     that feed the voice-coil thermal supervisor.  This is what makes the
+ *     protection in AppleSpeakerSafetyCore able to arm at all.
+ *   - MCA cluster 2 receive unit B / ADMAC 11: the mono headset microphone on
+ *     the 3.5 mm jack, published as an ACX capture endpoint.
+ *
+ * SAFETY POSTURE (drivers/AppleMcaAudio/README.md section 8):
+ *   - the amplifiers are left in PWR_CTRL = SHUTDOWN, always;
+ *   - the digital volume is left at 0xc8 (about -100 dB), Asahi's locked value;
+ *   - the analog gain is clamped to 15 (+18.5 dBV), never the chip's 20;
+ *   - no MEM_TO_DEV (even) ADMAC channel is ever started, and the ring refuses
+ *     to build a descriptor for one;
+ *   - no transmit SERDES is ever enabled;
+ *   - the ACX circuit is AcxCircuitTypeCapture and there is no render pin;
+ *   - there is no IOCTL that can change any of the above.
+ *
+ * Windows has no speakersafetyd, so the thermal model lives in this driver.
+ * It starts closed, and the sense capture above is the only thing that can open
+ * it -- see AppleMcaSense.c for what "live sense" does and does not prove while
+ * the amplifiers are in shutdown.
+ */
+
+#include <initguid.h>
+
+#include "AppleMcaAudio.h"
+#include "AppleMcaSpeakerSafety.h"
+#include "AppleMcaIoctl.h"
+
+/* {6c1f37e0-2c9a-4b3e-9d1a-51a4e0c6a501} -- AppleMcaAudio telemetry interface */
+DEFINE_GUID(GUID_DEVINTERFACE_APPLE_MCA_AUDIO, 0x6c1f37e0, 0x2c9a, 0x4b3e, 0x9d, 0x1a,
+            0x51, 0xa4, 0xe0, 0xc6, 0xa5, 0x01);
+
+DRIVER_INITIALIZE DriverEntry;
+
+typedef struct _NTASI_MCA_DEVICE_CONTEXT {
+    NTASI_MCA_ADAPTER Adapter;
+} NTASI_MCA_DEVICE_CONTEXT, *PNTASI_MCA_DEVICE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NTASI_MCA_DEVICE_CONTEXT, AppleMcaGetContext)
+
+static BOOLEAN g_AcpiRenderOptIn;
+static BOOLEAN g_RegistryRenderOptIn;
+
+PNTASI_MCA_ADAPTER AppleMcaAdapterFromDevice(WDFDEVICE Device)
+{
+    PNTASI_MCA_DEVICE_CONTEXT ctx = AppleMcaGetContext(Device);
+
+    return (ctx != NULL) ? &ctx->Adapter : NULL;
+}
+
+/* ---------------------------------------------------------------- helpers */
+
+static VOID AppleMcaFillTelemetryReport(PNTASI_MCA_ADAPTER Adapter,
+                                        PNTASI_MCA_TELEMETRY_REPORT Report)
+{
+    ULONG i;
+
+    RtlZeroMemory(Report, sizeof(*Report));
+    Report->Version = NTASI_MCA_TELEMETRY_VERSION;
+    Report->Size = sizeof(*Report);
+
+    Report->ClusterCount = Adapter->Telemetry.ClusterCount;
+    Report->AdmacImprint = Adapter->Telemetry.AdmacImprint;
+    Report->AdmacTxSramSize = Adapter->Telemetry.AdmacTxSramSize;
+    Report->AdmacRxSramSize = Adapter->Telemetry.AdmacRxSramSize;
+
+    for (i = 0; i < RTL_NUMBER_OF(Report->PmgrBefore); i++) {
+        Report->PmgrBefore[i] = Adapter->Telemetry.PmgrBefore[i];
+        Report->PmgrAfter[i] = Adapter->Telemetry.PmgrAfter[i];
+    }
+    Report->PmgrFailedOffset = Adapter->Telemetry.PmgrFailedOffset;
+
+    for (i = 0; i < NTASI_MCA_MAX_CLUSTERS && i < RTL_NUMBER_OF(Report->ClusterStatus);
+         i++) {
+        Report->ClusterStatus[i] = Adapter->Telemetry.ClusterStatus[i];
+        Report->SyncgenStatus[i] = Adapter->Telemetry.SyncgenStatus[i];
+        Report->NcoCtrl[i] = Adapter->Telemetry.NcoCtrl[i];
+    }
+
+    Report->AmpProbeMask = Adapter->Telemetry.AmpProbeMask;
+    for (i = 0; i < NTASI_MCA_AMP_COUNT && i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
+        Report->AmpTemp[i] = Adapter->Telemetry.AmpTemp[i];
+        Report->AmpLatchedFault[i] = Adapter->Telemetry.AmpLatchedFault[i];
+        Report->AmpDvcReadback[i] = Adapter->Telemetry.AmpDvcReadback[i];
+        Report->AmpGainReadback[i] = Adapter->Telemetry.AmpGainReadback[i];
+    }
+
+    Report->ClkMuxWindowPresent = Adapter->Telemetry.ClkMuxWindowPresent ? 1 : 0;
+    Report->RenderPermitted = Adapter->Telemetry.RenderPermitted ? 1 : 0;
+    Report->AmpsInitialised = Adapter->Telemetry.AmpsInitialised ? 1 : 0;
+    Report->HardwareReady = Adapter->HardwareReady ? 1 : 0;
+    Report->LastError = (LONG)Adapter->Telemetry.LastError;
+}
+
+static VOID AppleMcaFillSafetyPosture(PNTASI_MCA_ADAPTER Adapter,
+                                      PNTASI_MCA_SAFETY_POSTURE Posture)
+{
+    RtlZeroMemory(Posture, sizeof(*Posture));
+    Posture->Version = NTASI_MCA_TELEMETRY_VERSION;
+    Posture->Size = sizeof(*Posture);
+
+    Posture->DvcFloor = NTASI_TAS2764_DVC_FLOOR;
+    Posture->DvcResting = NTASI_TAS2764_DVC_LOCKED;
+    Posture->DvcChipMax = NTASI_TAS2764_DVC_CHIP_MAX;
+    Posture->AmpGainCeiling = NTASI_TAS2764_AMP_GAIN_MAX;
+    Posture->AmpGainChipMax = NTASI_TAS2764_AMP_GAIN_CHIP_MAX;
+
+    Posture->AcpiRenderOptIn = g_AcpiRenderOptIn ? 1 : 0;
+    Posture->RegistryRenderOptIn = g_RegistryRenderOptIn ? 1 : 0;
+    Posture->RenderPermitted = Adapter->RenderPermitted ? 1 : 0;
+    /*
+     * The thermal protection now exists in-driver, and this field reports
+     * whether it is actually ARMED rather than whether the code is present.
+     * Armed means the supervisor has been fed at least
+     * NTASI_SPKSAFE_ARM_MIN_BLOCKS of live I/V sense; a 1 here therefore says
+     * the sense transport works, not that the amplifiers are safe to drive.
+     */
+    Posture->ThermalProtectionPresent =
+        (UCHAR)((Adapter->Safety.armed && !Adapter->Safety.tripped) ? 1 : 0);
+}
+
+static VOID AppleMcaFillCaptureReport(PNTASI_MCA_ADAPTER Adapter,
+                                      PNTASI_MCA_CAPTURE_REPORT Report)
+{
+    ULONG i;
+
+    RtlZeroMemory(Report, sizeof(*Report));
+    Report->Version = NTASI_MCA_CAPTURE_VERSION;
+    Report->Size = sizeof(*Report);
+
+    for (i = 0; i < RTL_NUMBER_OF(Report->DartParams); i++)
+        Report->DartParams[i] = Adapter->Telemetry.DartParams[i];
+    Report->DartProtect = Adapter->Telemetry.DartProtect;
+    Report->DartTcrBefore = Adapter->Telemetry.DartTcrBefore;
+    Report->DartTtbrBefore = Adapter->Telemetry.DartTtbrBefore;
+    Report->DartTcrAfter = Adapter->Telemetry.DartTcrAfter;
+    Report->DartTtbrAfter = Adapter->Telemetry.DartTtbrAfter;
+    Report->DartStatus = (LONG)Adapter->Telemetry.DartStatus;
+    Report->DmaStatus = (LONG)Adapter->Telemetry.DmaStatus;
+    Report->DmaArenaPhysical = Adapter->Telemetry.DmaArenaPhysical;
+    Report->DmaArenaLength = Adapter->Telemetry.DmaArenaLength;
+
+    Report->SenseIova = Adapter->Telemetry.SenseIova;
+    Report->SensePeriodsDone = Adapter->Telemetry.SensePeriodsDone;
+    Report->SenseBlocksSubmitted = Adapter->Telemetry.SenseBlocksSubmitted;
+    Report->SenseStatus = (LONG)Adapter->Telemetry.SenseStatus;
+
+    Report->MicIova = Adapter->Telemetry.MicIova;
+    Report->MicPeriodsDone = Adapter->Telemetry.MicPeriodsDone;
+    Report->JackStatus = (LONG)Adapter->Telemetry.JackStatus;
+    Report->JackDeviceId = Adapter->Telemetry.JackDeviceId;
+    Report->JackRevision = Adapter->Telemetry.JackRevision;
+    Report->JackPlugStatus = Adapter->Telemetry.JackPlugStatus;
+    Report->JackHeadsetType = Adapter->Telemetry.JackHeadsetType;
+
+    Report->CaptureResourcesPresent = Adapter->Telemetry.CaptureResourcesPresent ? 1 : 0;
+    Report->DartInstalled = Adapter->Telemetry.DartInstalled ? 1 : 0;
+    Report->SenseRunning = Adapter->Telemetry.SenseRunning ? 1 : 0;
+    Report->MicRunning = Adapter->Telemetry.MicRunning ? 1 : 0;
+    Report->SafetyArmed = Adapter->Telemetry.SafetyArmed ? 1 : 0;
+    Report->AcxCircuitCreated = Adapter->Telemetry.AcxCircuitCreated ? 1 : 0;
+}
+
+/* --------------------------------------------------------- resource setup */
+
+static NTSTATUS AppleMcaMapResources(PNTASI_MCA_ADAPTER Adapter,
+                                     WDFCMRESLIST ResourcesTranslated)
+{
+    ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
+    ULONG memIndex = 0;
+    ULONG i;
+
+    for (i = 0; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+
+        if (desc == NULL)
+            continue;
+        if (desc->Type != CmResourceTypeMemory && desc->Type != CmResourceTypeMemoryLarge)
+            continue;
+        if (memIndex >= NTASI_MCA_RES_MAX)
+            break;
+
+        Adapter->Mapped[memIndex] =
+            MmMapIoSpaceEx(desc->u.Memory.Start, desc->u.Memory.Length,
+                           PAGE_NOCACHE | PAGE_READWRITE);
+        if (Adapter->Mapped[memIndex] == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+
+        Adapter->MappedLength[memIndex] = desc->u.Memory.Length;
+        memIndex++;
+    }
+
+    Adapter->ResourceCount = memIndex;
+
+    if (memIndex < NTASI_MCA_RES_REQUIRED) {
+        /*
+         * Fail closed and say exactly what was missing.  The _CRS order is a
+         * contract with the SSDT (integration/hardware/m2-pro/project-mu/MCA.asl)
+         * and a short list means the SSDT and the driver disagree.
+         */
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    /*
+     * The capture windows (i2c2, pinctrl_nub, sio_dart) are all-or-nothing.
+     * Because the list is matched positionally, a partial set would silently
+     * shift the meaning of every index after the gap -- window 9 would be read
+     * as i2c2 whatever it actually was, and this driver would then reset a GPIO
+     * and program a DART through the wrong aperture.  Accept only the two shapes
+     * that can be interpreted unambiguously.
+     */
+    if (memIndex >= NTASI_MCA_RES_CAPTURE_SET) {
+        Adapter->CaptureResourcesPresent = TRUE;
+    } else if (memIndex <= NTASI_MCA_RES_CLK_MUX + 1u) {
+        Adapter->CaptureResourcesPresent = FALSE;
+    } else {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Adapter->Telemetry.CaptureResourcesPresent = Adapter->CaptureResourcesPresent;
+
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleMcaUnmapResources(PNTASI_MCA_ADAPTER Adapter)
+{
+    ULONG i;
+
+    for (i = 0; i < NTASI_MCA_RES_MAX; i++) {
+        if (Adapter->Mapped[i] != NULL) {
+            MmUnmapIoSpace(Adapter->Mapped[i], Adapter->MappedLength[i]);
+            Adapter->Mapped[i] = NULL;
+            Adapter->MappedLength[i] = 0;
+        }
+    }
+    Adapter->ResourceCount = 0;
+}
+
+/*
+ * The ACPI half of the render gate.  Absent property means "no", which is the
+ * intended default: the shipped MCA.asl does not set it.
+ */
+static VOID AppleMcaReadAcpiRenderOptIn(PNTASI_MCA_ADAPTER Adapter)
+{
+    UNREFERENCED_PARAMETER(Adapter);
+    /*
+     * Deliberately not implemented as an _DSD evaluation yet.  Leaving this
+     * hard FALSE means the render gate cannot be opened at all by this build,
+     * which is the correct posture until a thermal-protection story exists.
+     * See README.md, "Opening the render gate", for the two changes required.
+     */
+    g_AcpiRenderOptIn = FALSE;
+}
+
+static VOID AppleMcaReadRegistryRenderOptIn(WDFDEVICE Device)
+{
+    WDFKEY key = NULL;
+    ULONG value = 0;
+    DECLARE_CONST_UNICODE_STRING(name, L"AllowSpeakerRender");
+    NTSTATUS status;
+
+    g_RegistryRenderOptIn = FALSE;
+
+    status = WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status))
+        return;
+
+    status = WdfRegistryQueryULong(key, &name, &value);
+    if (NT_SUCCESS(status) && value == 1)
+        g_RegistryRenderOptIn = TRUE;
+
+    WdfRegistryClose(key);
+}
+
+/* ------------------------------------------------------------- bring-up */
+
+static VOID AppleMcaReadAdmacIdentity(PNTASI_MCA_ADAPTER Adapter)
+{
+    PVOID admac = Adapter->Mapped[NTASI_MCA_RES_ADMAC];
+
+    if (admac == NULL)
+        return;
+
+    Adapter->Telemetry.AdmacImprint = AppleMcaRead32(admac, NTASI_ADMAC_REG_IMPRINT);
+    Adapter->Telemetry.AdmacTxSramSize =
+        AppleMcaRead32(admac, NTASI_ADMAC_REG_TX_SRAM_SIZE);
+    Adapter->Telemetry.AdmacRxSramSize =
+        AppleMcaRead32(admac, NTASI_ADMAC_REG_RX_SRAM_SIZE);
+}
+
+/* ------------------------------------------------------ the capture timer */
+
+/*
+ * The whole capture path is polled.  Every AIC line this subsystem owns --
+ * MCA clusters 1211-1213, ADMAC 1218, i2c 1220/1222 -- is above 1019 and is
+ * therefore illegal as a GSIV under the GIC carrier, so connecting an interrupt
+ * would first require CSRT ALI2 translation entries that do not exist yet.  See
+ * README.md, "No interrupt by design", and the report accompanying this driver
+ * for the exact aliases requested.
+ *
+ * Ordering: CaptureLock is taken here and the sense drain calls into
+ * AppleMcaSpeakerSafety, which takes HwLock.  Nothing that holds HwLock reaches
+ * back into the capture path, so the order CaptureLock -> HwLock is total.
+ */
+static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
+
+    if (adapter == NULL) {
+        return;
+    }
+
+    WdfSpinLockAcquire(adapter->CaptureLock);
+    AppleMcaSenseDrainLocked(adapter);
+    AppleMcaJackDrainLocked(adapter);
+    WdfSpinLockRelease(adapter->CaptureLock);
+}
+
+static NTSTATUS AppleMcaStartCaptureTimer(PNTASI_MCA_ADAPTER Adapter)
+{
+    WDF_TIMER_CONFIG config;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    NTSTATUS status;
+
+    if (Adapter->CaptureTimer != NULL) {
+        (VOID)WdfTimerStart(Adapter->CaptureTimer,
+                            WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
+        return STATUS_SUCCESS;
+    }
+
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&config, AppleMcaCaptureTimerFunc,
+                                   NTASI_MCA_CAPTURE_TIMER_MS);
+    config.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = Adapter->Device;
+
+    status = WdfTimerCreate(&config, &attributes, &Adapter->CaptureTimer);
+    if (!NT_SUCCESS(status)) {
+        Adapter->CaptureTimer = NULL;
+        return status;
+    }
+
+    (VOID)WdfTimerStart(Adapter->CaptureTimer,
+                        WDF_REL_TIMEOUT_IN_MS(NTASI_MCA_CAPTURE_TIMER_MS));
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Bring up everything the capture paths need, in dependency order, and treat
+ * every step as optional: a machine whose SSDT predates the capture windows,
+ * or whose SIO DART is already owned, must still complete PrepareHardware with
+ * its bring-up telemetry intact.  What is NOT optional is the consequence --
+ * without the sense capture the thermal supervisor never arms, and without an
+ * armed supervisor no output path can ever open.
+ */
+static VOID AppleMcaStartCapture(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (!Adapter->CaptureResourcesPresent) {
+        return;
+    }
+
+    if (!NT_SUCCESS(AppleMcaDmaStart(Adapter))) {
+        return;
+    }
+
+    /* The sense path first: it is the one that matters. */
+    (VOID)AppleMcaSenseStart(Adapter);
+
+    /* Then the jack.  A codec that does not answer costs the microphone
+     * endpoint and nothing else. */
+    (VOID)AppleMcaJackStart(Adapter);
+
+    if (!NT_SUCCESS(AppleMcaStartCaptureTimer(Adapter))) {
+        AppleMcaSenseStop(Adapter);
+        AppleMcaJackStop(Adapter);
+        return;
+    }
+
+    if (Adapter->JackReady) {
+        (VOID)AppleMcaAcxCreateCaptureCircuit(Adapter);
+    }
+}
+
+static VOID AppleMcaStopCapture(PNTASI_MCA_ADAPTER Adapter)
+{
+    if (Adapter->CaptureTimer != NULL) {
+        (VOID)WdfTimerStop(Adapter->CaptureTimer, TRUE);
+    }
+    AppleMcaJackStop(Adapter);
+    AppleMcaSenseStop(Adapter);
+    AppleMcaDmaStop(Adapter);
+}
+
+NTSTATUS AppleMcaEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
+                                    WDFCMRESLIST ResourcesTranslated)
+{
+    PNTASI_MCA_DEVICE_CONTEXT ctx = AppleMcaGetContext(Device);
+    PNTASI_MCA_ADAPTER adapter = &ctx->Adapter;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+
+    status = AppleMcaMapResources(adapter, ResourcesTranslated);
+    if (!NT_SUCCESS(status)) {
+        adapter->Telemetry.LastError = status;
+        return status;
+    }
+
+    /*
+     * Start the voice-coil thermal supervisor BEFORE anything is powered.  It
+     * comes up closed and latched-closed-on-fault, so from this point on there
+     * is no window in which the amplifiers could be driven without protection,
+     * not even a failed-part-way-through start.  If the watchdog timer cannot
+     * be created, the supervisor panics and render stays impossible.
+     */
+    status = AppleMcaSafetyStart(adapter);
+    if (!NT_SUCCESS(status)) {
+        adapter->Telemetry.LastError = status;
+        return status;
+    }
+
+    /* Cluster count comes from the mapped window, exactly as mca.c derives it. */
+    adapter->ClusterCount =
+        ntasi_mca_cluster_count(adapter->MappedLength[NTASI_MCA_RES_MCA_CLUSTERS]);
+    adapter->Telemetry.ClusterCount = adapter->ClusterCount;
+    if (adapter->ClusterCount == 0 || adapter->ClusterCount > NTASI_MCA_MAX_CLUSTERS) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        adapter->Telemetry.LastError = status;
+        goto fail;
+    }
+
+    ntasi_nco_compute_tables(&adapter->NcoTables);
+
+    /*
+     * Step 2 of the hardware test order: the parent power chain.  ps_mca0..3 are
+     * deliberately excluded here; they are raised per-cluster after their NCO is
+     * running, because they carry apple,externally-clocked.
+     */
+    status = AppleMcaPowerUpChain(adapter);
+    if (!NT_SUCCESS(status)) {
+        adapter->Telemetry.LastError = status;
+        goto fail;
+    }
+
+    /* Step 4: ADMAC identity proves the block is powered and mapped. */
+    AppleMcaReadAdmacIdentity(adapter);
+
+    /*
+     * Step 3: the clock muxes.  Fail-open by design -- the ADT window address is
+     * not derivable, so absence is recorded rather than treated as fatal, and
+     * the cluster read-backs below tell us whether it mattered.
+     */
+    (VOID)AppleMcaProgramClkMuxes(adapter);
+
+    /* Step 7: NCO + cluster configuration for the two speaker clusters. */
+    status = AppleMcaConfigureSpeakerLink(adapter, NTASI_MCA_DEFAULT_RATE,
+                                          NTASI_MCA_DEFAULT_BITS);
+    if (!NT_SUCCESS(status)) {
+        adapter->Telemetry.LastError = status;
+        goto fail_power;
+    }
+
+    /* Step 5: raise SDZ and see which amplifiers answer on I2C. */
+    status = AppleMcaAmpProbeAll(adapter);
+    if (!NT_SUCCESS(status)) {
+        adapter->Telemetry.LastError = status;
+        goto fail_power;
+    }
+
+    /* Step 6: full amp init with the clamps, leaving every part in SHUTDOWN. */
+    status = AppleMcaAmpInitAll(adapter);
+    if (!NT_SUCCESS(status)) {
+        adapter->Telemetry.LastError = status;
+        goto fail_amps;
+    }
+
+    adapter->HardwareReady = TRUE;
+
+    AppleMcaSafetyPollAmps(adapter);
+
+    /*
+     * The capture paths.  The supervisor is still not armed at this point and
+     * cannot be: arming requires NTASI_SPKSAFE_ARM_MIN_BLOCKS of I/V sense
+     * blocks, which only start arriving once the ring below is running and the
+     * poll timer has drained it a few times.  A driver that reaches this line
+     * has initialised every amplifier and can make no sound whatsoever, and
+     * that stays true whether or not any of the following succeeds.
+     */
+    AppleMcaStartCapture(adapter);
+    return STATUS_SUCCESS;
+
+fail_amps:
+    AppleMcaAmpShutdownAll(adapter);
+fail_power:
+    AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT);
+    AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+    AppleMcaPowerDownChain(adapter);
+fail:
+    /*
+     * Keep the windows mapped on failure so the telemetry IOCTL can still be
+     * served: a failed start whose evidence is unreadable is a wasted boot.
+     * ReleaseHardware unmaps.
+     */
+    return status;
+}
+
+NTSTATUS AppleMcaEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTranslated)
+{
+    PNTASI_MCA_DEVICE_CONTEXT ctx = AppleMcaGetContext(Device);
+    PNTASI_MCA_ADAPTER adapter = &ctx->Adapter;
+
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    /* Capture first: the DART domain must come down before the windows it was
+     * programmed through are unmapped, and no ADMAC channel may still be
+     * running when the arena is freed. */
+    AppleMcaStopCapture(adapter);
+
+    AppleMcaSafetyStop(adapter);
+
+    if (adapter->HardwareReady) {
+        AppleMcaAmpShutdownAll(adapter);
+        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_LEFT);
+        AppleMcaClusterDisableClocks(adapter, NTASI_MCA_J414S_SPEAKER_CLUSTER_RIGHT);
+        AppleMcaPowerDownChain(adapter);
+        adapter->HardwareReady = FALSE;
+    }
+
+    AppleMcaUnmapResources(adapter);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleMcaEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+    /*
+     * All bring-up happens in PrepareHardware.  There is nothing to resume
+     * because there is no active stream: the amps are in SHUTDOWN and no DMA
+     * is running.  When the render path is added, this must replay the amp
+     * register cache (tas2764 loses everything across SDZ) before anything else.
+     */
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleMcaEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+    return STATUS_SUCCESS;
+}
+
+/* ---------------------------------------------------------------- IOCTL */
+
+VOID AppleMcaEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
+                                size_t InputLength, ULONG IoControlCode)
+{
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    PNTASI_MCA_DEVICE_CONTEXT ctx = AppleMcaGetContext(device);
+    PNTASI_MCA_ADAPTER adapter = &ctx->Adapter;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t written = 0;
+
+    UNREFERENCED_PARAMETER(InputLength);
+
+    switch (IoControlCode) {
+    case IOCTL_NTASI_MCA_REFRESH_AMP_STATE:
+    case IOCTL_NTASI_MCA_GET_TELEMETRY: {
+        PNTASI_MCA_TELEMETRY_REPORT report = NULL;
+
+        if (OutputLength < sizeof(*report)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*report), (PVOID *)&report,
+                                                NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        if (IoControlCode == IOCTL_NTASI_MCA_REFRESH_AMP_STATE && adapter->HardwareReady) {
+            WdfSpinLockAcquire(adapter->HwLock);
+            /*
+             * Re-read only the volatile registers.  This is a pure read: no
+             * amplifier state is changed, and there is no code path from here
+             * to PWR_CTRL or DVC.
+             */
+            {
+                unsigned int i;
+
+                for (i = 0; i < NTASI_TAS2764_J414S_AMP_COUNT; i++) {
+                    const struct ntasi_tas2764_amp_desc *amp =
+                        &ntasi_tas2764_j414s_amps[i];
+                    PVOID bus = (amp->bus_index == 1)
+                                    ? adapter->Mapped[NTASI_MCA_RES_I2C1]
+                                    : adapter->Mapped[NTASI_MCA_RES_I2C3];
+
+                    if (bus == NULL || (adapter->Telemetry.AmpProbeMask & (1u << i)) == 0)
+                        continue;
+
+                    (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr, NTASI_TAS2764_REG_TEMP,
+                                             &adapter->Telemetry.AmpTemp[i]);
+                    (VOID)AppleMcaI2cReadReg(bus, amp->i2c_addr,
+                                             NTASI_TAS2764_REG_INT_LTCH0,
+                                             &adapter->Telemetry.AmpLatchedFault[i]);
+                }
+            }
+            WdfSpinLockRelease(adapter->HwLock);
+        }
+
+        AppleMcaFillTelemetryReport(adapter, report);
+        written = sizeof(*report);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_GET_SAFETY_POSTURE: {
+        PNTASI_MCA_SAFETY_POSTURE posture = NULL;
+
+        if (OutputLength < sizeof(*posture)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*posture),
+                                                (PVOID *)&posture, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        AppleMcaFillSafetyPosture(adapter, posture);
+        written = sizeof(*posture);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_NTASI_MCA_GET_CAPTURE_STATE: {
+        PNTASI_MCA_CAPTURE_REPORT report = NULL;
+
+        if (OutputLength < sizeof(*report)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*report),
+                                                (PVOID *)&report, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        WdfSpinLockAcquire(adapter->CaptureLock);
+        AppleMcaFillCaptureReport(adapter, report);
+        WdfSpinLockRelease(adapter->CaptureLock);
+        written = sizeof(*report);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    default:
+        break;
+    }
+
+    WdfRequestCompleteWithInformation(Request, status, written);
+}
+
+/* ---------------------------------------------------------------- PnP */
+
+NTSTATUS AppleMcaEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
+{
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_IO_QUEUE_CONFIG queueConfig;
+    WDFDEVICE device = NULL;
+    WDFQUEUE queue = NULL;
+    PNTASI_MCA_DEVICE_CONTEXT ctx;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(Driver);
+
+    /*
+     * ACX must be told about the device init BEFORE WdfDeviceCreate.  Doing it
+     * afterwards is the classic ACX mistake and produces a device that
+     * enumerates cleanly and has no audio endpoint anywhere.
+     */
+    status = AppleMcaAcxPrepareDeviceInit(DeviceInit);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDevicePrepareHardware = AppleMcaEvtPrepareHardware;
+    pnp.EvtDeviceReleaseHardware = AppleMcaEvtReleaseHardware;
+    pnp.EvtDeviceD0Entry = AppleMcaEvtD0Entry;
+    pnp.EvtDeviceD0Exit = AppleMcaEvtD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
+
+    WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, NTASI_MCA_DEVICE_CONTEXT);
+    status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    ctx = AppleMcaGetContext(device);
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->Adapter.Device = device;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfSpinLockCreate(&attributes, &ctx->Adapter.HwLock);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfSpinLockCreate(&attributes, &ctx->Adapter.CaptureLock);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AppleMcaAcxInitializeDevice(&ctx->Adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /*
+     * Evaluate both halves of the render gate now, so the safety-posture IOCTL
+     * reports the truth even if PrepareHardware later fails.  Both default to
+     * FALSE and the AND of them is the only thing that could ever permit output.
+     */
+    AppleMcaReadAcpiRenderOptIn(&ctx->Adapter);
+    AppleMcaReadRegistryRenderOptIn(device);
+    ctx->Adapter.RenderPermitted =
+        (g_AcpiRenderOptIn && g_RegistryRenderOptIn) ? TRUE : FALSE;
+    ctx->Adapter.Telemetry.RenderPermitted = ctx->Adapter.RenderPermitted;
+
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchSequential);
+    queueConfig.EvtIoDeviceControl = AppleMcaEvtIoDeviceControl;
+    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &queue);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_APPLE_MCA_AUDIO,
+                                            NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+{
+    WDF_DRIVER_CONFIG config;
+    ACX_DRIVER_CONFIG acxConfig;
+    WDFDRIVER driver = NULL;
+    NTSTATUS status;
+
+    WDF_DRIVER_CONFIG_INIT(&config, AppleMcaEvtDeviceAdd);
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
+                             &config, &driver);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Bind to the audio class extension.  Without this every Acx* call
+     * dereferences a null function table. */
+    ACX_DRIVER_CONFIG_INIT(&acxConfig);
+    return AcxDriverInitialize(driver, &acxConfig);
+}

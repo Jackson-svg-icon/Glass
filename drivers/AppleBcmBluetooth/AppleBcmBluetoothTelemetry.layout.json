@@ -1,0 +1,1218 @@
+{
+  "schema": "ntasi-driver-telemetry/1",
+  "driver": "AppleBcmBluetooth",
+  "kind": "reg_binary_record",
+  "header": "drivers/AppleBcmBluetooth/AppleBcmBluetoothTelemetry.h",
+  "struct": "APPLE_BCM_BT_TELEMETRY_RECORD",
+  "byte_order": "little",
+  "size": 516,
+  "version": 13,
+  "purpose": "The BCM4388 Bluetooth transport's record, written by the driver and read offline from the SSD because the machine this matters on has no usable debugger. Bytes 0-291 describe the START and never change after it. Bytes 292-503 are the v12 RUNTIME block and are re-persisted on a throttled cadence while Bluetooth is in use -- added because on 2026-08-02 the blob was read before and after a pairing attempt and was byte-identical, so a session that stalled for seconds and then succeeded left no evidence at all. Read Stage, then FailPhase, then StartPath; then, for anything about a live session, RuntimePersistCount (must be > 1), InterruptCount, AclFromMappedPoolCount and the EventTrace ring.",
+  "registry": {
+    "root": "HKLM\\SYSTEM\\CurrentControlSet",
+    "key": "Control\\Class\\{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\\<index>",
+    "plugplay_key": "PLUGPLAY_REGKEY_DRIVER",
+    "value": "StartTelemetry",
+    "type": "REG_BINARY",
+    "note": "The DRIVER software key, not the device hardware key. AppleBcmBtPersistTelemetry opens PLUGPLAY_REGKEY_DRIVER; an earlier revision of this file said DEVICE and would have sent a reader to a key that never holds the record."
+  },
+  "signature": {
+    "field": "Magic",
+    "offset": 0,
+    "value": 1413628481,
+    "ascii": "ABBT"
+  },
+  "success_marker": {
+    "field": "Stage",
+    "offset": 16,
+    "value": 21,
+    "set_when": "The transport reached AppleBcmBtStageTransportReady: firmware booted, RTI in state 2, rings up, HCI answering, BTHX child published.",
+    "absent_means": "The start did not complete. 255 is an explicit failure; any other value is the last step that succeeded."
+  },
+  "fields": [
+    {
+      "name": "Magic",
+      "offset": 0,
+      "size": 4,
+      "type": "u32",
+      "doc": "Record signature, \"ABBT\" little-endian. Anything else means the blob is not this driver's record and nothing after it may be decoded."
+    },
+    {
+      "name": "Version",
+      "offset": 4,
+      "size": 2,
+      "type": "u16",
+      "doc": "Record version. Every prefix is frozen, so a reader that knows only an older version still decodes what it knew, at the offsets it knew."
+    },
+    {
+      "name": "Size",
+      "offset": 6,
+      "size": 2,
+      "type": "u16",
+      "doc": "sizeof the record this driver wrote; discriminates versions together with Version."
+    },
+    {
+      "name": "SequenceNumber",
+      "offset": 8,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "TransportKind",
+      "offset": 12,
+      "size": 4,
+      "type": "u32",
+      "doc": "Physical or synthetic transport. NOT the stage -- it sits at offset 12 and has been misread as Stage."
+    },
+    {
+      "name": "Stage",
+      "offset": 16,
+      "size": 4,
+      "type": "u32",
+      "doc": "APPLE_BCM_BT_TELEMETRY_STAGE. 21 = TransportReady (success), 255 = Failed. READ THIS FIRST; it is at offset 16, not 12."
+    },
+    {
+      "name": "LastStatus",
+      "offset": 20,
+      "size": 4,
+      "type": "u32",
+      "doc": "The NTSTATUS the failing step returned -- this driver's OWN status. If the devnode shows 0xC000009E STATUS_DEVICE_POWER_FAILURE, that is the PnP manager rendering a failed POWER IRP; this driver never produces it. See FailPhase."
+    },
+    {
+      "name": "OtpValid",
+      "offset": 24,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "BdAddrIsPlaceholder",
+      "offset": 25,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "ManifestResolved",
+      "offset": 26,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "FirmwareVerified",
+      "offset": 27,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "DartClientAcquired",
+      "offset": 28,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "RtiState",
+      "offset": 29,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "ExtendedRingsReady",
+      "offset": 30,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "TransportReady",
+      "offset": 31,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "BluetoothStepping",
+      "offset": 32,
+      "size": 8,
+      "type": "bytes"
+    },
+    {
+      "name": "BluetoothVendor",
+      "offset": 40,
+      "size": 8,
+      "type": "bytes"
+    },
+    {
+      "name": "TimestampQpc",
+      "offset": 48,
+      "size": 8,
+      "type": "u64",
+      "doc": "---- end of the frozen 56-byte v1 prefix; v2 appends only ----"
+    },
+    {
+      "name": "ManifestStatus",
+      "offset": 56,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "ManifestFailure",
+      "offset": 60,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_TELEMETRY_MANIFEST_FAILURE"
+    },
+    {
+      "name": "ManifestFailureRole",
+      "offset": 61,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_MANIFEST_ROLE"
+    },
+    {
+      "name": "ManifestRejectReason",
+      "offset": 62,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_MANIFEST_REJECT_REASON"
+    },
+    {
+      "name": "Reserved0",
+      "offset": 63,
+      "size": 1,
+      "type": "u8",
+      "doc": "---- end of the frozen 64-byte v2 prefix; v3 appends only ----"
+    },
+    {
+      "name": "ManifestDirectoryChars",
+      "offset": 64,
+      "size": 2,
+      "type": "u16"
+    },
+    {
+      "name": "ManifestPathFlags",
+      "offset": 66,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_PACKAGE_PATH_FLAG"
+    },
+    {
+      "name": "TerminalGate",
+      "offset": 67,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_TELEMETRY_TERMINAL_GATE"
+    },
+    {
+      "name": "DartIoControlCode",
+      "offset": 68,
+      "size": 4,
+      "type": "u32",
+      "doc": "IOCTL_NTASI_DART_CLIENT_REQUEST as built"
+    },
+    {
+      "name": "DartRequestedRid",
+      "offset": 72,
+      "size": 4,
+      "type": "u32",
+      "doc": "0x101 for Bluetooth"
+    },
+    {
+      "name": "DartRequestedSid",
+      "offset": 76,
+      "size": 4,
+      "type": "u32",
+      "doc": "1, shared with Wi-Fi"
+    },
+    {
+      "name": "DartOpenStatus",
+      "offset": 80,
+      "size": 4,
+      "type": "u32",
+      "doc": "NTSTATUS from AppleBcmDartClientOpen"
+    },
+    {
+      "name": "DartAcquireStatus",
+      "offset": 84,
+      "size": 4,
+      "type": "u32",
+      "doc": "NTSTATUS from AppleBcmDartClientAcquire"
+    },
+    {
+      "name": "DartCoreStatus",
+      "offset": 88,
+      "size": 4,
+      "type": "i32",
+      "doc": "the provider's reply.core_status"
+    },
+    {
+      "name": "DartProviderFlags",
+      "offset": 92,
+      "size": 4,
+      "type": "u32",
+      "doc": "NTASI_DART_CLIENT_PROVIDER_FLAG_*"
+    },
+    {
+      "name": "DartPartitionBase",
+      "offset": 96,
+      "size": 8,
+      "type": "u64",
+      "doc": "usable IOVA window the provider granted"
+    },
+    {
+      "name": "DartPartitionLength",
+      "offset": 104,
+      "size": 8,
+      "type": "u64"
+    },
+    {
+      "name": "DartMsiDoorbellIova",
+      "offset": 112,
+      "size": 8,
+      "type": "u64"
+    },
+    {
+      "name": "DartStep",
+      "offset": 120,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_TELEMETRY_DART_STEP"
+    },
+    {
+      "name": "DartReplyReceived",
+      "offset": 121,
+      "size": 1,
+      "type": "u8",
+      "doc": "a full-size reply came back at all"
+    },
+    {
+      "name": "ResetPath",
+      "offset": 122,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_TELEMETRY_RESET_PATH. 1 = SkippedByPolicy, the DEFAULT on this part, because a function-level reset has been measured to take both radios off the bus until PERST."
+    },
+    {
+      "name": "Reserved1",
+      "offset": 123,
+      "size": 1,
+      "type": "u8",
+      "doc": "explicit; the record is #pragma pack(1)"
+    },
+    {
+      "name": "TransportDdiRequestCount",
+      "offset": 124,
+      "size": 4,
+      "type": "u32",
+      "doc": "BTHX requests dispatched to us"
+    },
+    {
+      "name": "TransportDdiFirstStatus",
+      "offset": 128,
+      "size": 4,
+      "type": "u32",
+      "doc": "NTSTATUS returned to the first one"
+    },
+    {
+      "name": "TransportDdiLastStatus",
+      "offset": 132,
+      "size": 4,
+      "type": "u32",
+      "doc": "..and to the most recent one"
+    },
+    {
+      "name": "TransportDdiRejectCount",
+      "offset": 136,
+      "size": 4,
+      "type": "u32",
+      "doc": "how many we failed"
+    },
+    {
+      "name": "TransportDdiWriteCount",
+      "offset": 140,
+      "size": 4,
+      "type": "u32",
+      "doc": "IOCTL_BTHX_WRITE_HCI accepted"
+    },
+    {
+      "name": "TransportDdiReadCount",
+      "offset": 144,
+      "size": 4,
+      "type": "u32",
+      "doc": "IOCTL_BTHX_READ_HCI accepted"
+    },
+    {
+      "name": "ChildPdoStatus",
+      "offset": 148,
+      "size": 4,
+      "type": "u32",
+      "doc": "NTSTATUS from the step below"
+    },
+    {
+      "name": "TransportDdiSeenMask",
+      "offset": 152,
+      "size": 2,
+      "type": "u16",
+      "doc": "bit (1 << request) per request"
+    },
+    {
+      "name": "TransportDdiFirstRequest",
+      "offset": 154,
+      "size": 1,
+      "type": "u8",
+      "doc": "_TELEMETRY_BTHX_REQUEST"
+    },
+    {
+      "name": "TransportDdiLastRequest",
+      "offset": 155,
+      "size": 1,
+      "type": "u8",
+      "doc": "_TELEMETRY_BTHX_REQUEST"
+    },
+    {
+      "name": "TransportDdiMajorFunction",
+      "offset": 156,
+      "size": 1,
+      "type": "u8",
+      "doc": "_TELEMETRY_DDI_MAJOR"
+    },
+    {
+      "name": "TransportDdiVersionOffered",
+      "offset": 157,
+      "size": 1,
+      "type": "u8",
+      "doc": "what GET_VERSION returned"
+    },
+    {
+      "name": "TransportDdiVersionSet",
+      "offset": 158,
+      "size": 1,
+      "type": "u8",
+      "doc": "what SET_VERSION carried"
+    },
+    {
+      "name": "ChildPdoStep",
+      "offset": 159,
+      "size": 1,
+      "type": "u8",
+      "doc": "_TELEMETRY_CHILD_PDO_STEP"
+    },
+    {
+      "name": "ChildPdoPresent",
+      "offset": 160,
+      "size": 1,
+      "type": "u8",
+      "doc": "the PDO exists right now"
+    },
+    {
+      "name": "Reserved2",
+      "offset": 161,
+      "size": 3,
+      "type": "bytes",
+      "doc": "explicit; the record is pack(1)"
+    },
+    {
+      "name": "TransportDdiUnknownCount",
+      "offset": 164,
+      "size": 4,
+      "type": "u32",
+      "doc": "control codes we did not know"
+    },
+    {
+      "name": "TransportDdiUnknownCodeFirst",
+      "offset": 168,
+      "size": 4,
+      "type": "u32",
+      "doc": "the raw IOCTL, verbatim"
+    },
+    {
+      "name": "TransportDdiUnknownCodeLast",
+      "offset": 172,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "ChildD0EntryCount",
+      "offset": 176,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "ChildD0ExitCount",
+      "offset": 180,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "ChildPrepareHardwareCount",
+      "offset": 184,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "ChildReleaseHardwareCount",
+      "offset": 188,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "DeclaredMaxAclTransferInSize",
+      "offset": 192,
+      "size": 4,
+      "type": "u32",
+      "doc": "what QUERY_CAPABILITIES said"
+    },
+    {
+      "name": "DeclaredScoSupport",
+      "offset": 196,
+      "size": 1,
+      "type": "u8",
+      "doc": "BTHX_SCO_SUPPORT as published"
+    },
+    {
+      "name": "DeclaredMaxScoChannels",
+      "offset": 197,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "ChildLifecycleMask",
+      "offset": 198,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_CHILD_LIFECYCLE_*"
+    },
+    {
+      "name": "DeclaredFlags",
+      "offset": 199,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_DECLARED_*"
+    },
+    {
+      "name": "ChildForwardFailureCount",
+      "offset": 200,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "ChildForwardFailureStatus",
+      "offset": 204,
+      "size": 4,
+      "type": "u32",
+      "doc": "---- end of the frozen 208-byte v6 prefix; v7 appends only ----"
+    },
+    {
+      "name": "TransportDdiCapsGateIoctl",
+      "offset": 208,
+      "size": 4,
+      "type": "u32",
+      "doc": "0x0041040b when the gate ran"
+    },
+    {
+      "name": "TransportDdiCapsGateField",
+      "offset": 212,
+      "size": 1,
+      "type": "u8",
+      "doc": "Which BTHX_CAPABILITIES member bthmini.sys would refuse. 0 = accepted, but meaningful ONLY when TransportDdiCapsGateChecked is 1."
+    },
+    {
+      "name": "TransportDdiCapsGateMask",
+      "offset": 213,
+      "size": 1,
+      "type": "u8",
+      "doc": "every failing predicate, as bits"
+    },
+    {
+      "name": "TransportDdiCapsGateChecked",
+      "offset": 214,
+      "size": 1,
+      "type": "u8",
+      "doc": "the gate was evaluated at all"
+    },
+    {
+      "name": "Reserved3",
+      "offset": 215,
+      "size": 1,
+      "type": "u8",
+      "doc": "explicit; the record is pack(1)"
+    },
+    {
+      "name": "BarRefusedCount",
+      "offset": 216,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "BarRefusedMappedLength",
+      "offset": 220,
+      "size": 4,
+      "type": "u32",
+      "doc": "the granted aperture it was judged on"
+    },
+    {
+      "name": "BarRefusedOffset",
+      "offset": 224,
+      "size": 4,
+      "type": "u32",
+      "doc": "EFFECTIVE offset within that aperture"
+    },
+    {
+      "name": "BarRefusedLength",
+      "offset": 228,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "BarRefusedStatus",
+      "offset": 232,
+      "size": 4,
+      "type": "u32",
+      "doc": "NTSTATUS returned instead of faulting"
+    },
+    {
+      "name": "BarRefusedBar",
+      "offset": 236,
+      "size": 1,
+      "type": "u8",
+      "doc": "Which aperture a refused MMIO access would have touched, BIASED BY ONE so 0 means nothing was refused."
+    },
+    {
+      "name": "BarRefusedReason",
+      "offset": 237,
+      "size": 1,
+      "type": "u8",
+      "doc": "_TELEMETRY_BAR_REFUSAL"
+    },
+    {
+      "name": "Reserved4",
+      "offset": 238,
+      "size": 2,
+      "type": "bytes",
+      "doc": "explicit; the record is pack(1)"
+    },
+    {
+      "name": "HciCommandsWritten",
+      "offset": 240,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "HciCommandsCompleted",
+      "offset": 244,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "HciCommandTimeouts",
+      "offset": 248,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "HciEventDropCount",
+      "offset": 252,
+      "size": 4,
+      "type": "u32",
+      "doc": "Inbound HCI events this driver destroyed. Since 0.13.0.0 this is the only frame-loss path left, so nonzero is directly actionable."
+    },
+    {
+      "name": "HciAclDropCount",
+      "offset": 256,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "HciNoReaderCount",
+      "offset": 260,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "HciLastCommandOpcode",
+      "offset": 264,
+      "size": 2,
+      "type": "u16",
+      "doc": "Most recent HCI command opcode written, BIASED BY ONE (0 = none). If HciCommandsWritten > HciCommandsCompleted this names the command the stack timed out on. Decode (value-1); OGF = op>>10, OCF = op & 0x3ff."
+    },
+    {
+      "name": "HciLastCompletedOpcode",
+      "offset": 266,
+      "size": 2,
+      "type": "u16",
+      "doc": "Most recent opcode answered by a Command Complete/Status, BIASED BY ONE (0 = none)."
+    },
+    {
+      "name": "HciInboundQueueDepth",
+      "offset": 268,
+      "size": 2,
+      "type": "u16",
+      "doc": "usable slots, so a drop count is * interpretable without the source"
+    },
+    {
+      "name": "Reserved5",
+      "offset": 270,
+      "size": 2,
+      "type": "bytes",
+      "doc": "explicit; the record is pack(1)"
+    },
+    {
+      "name": "StartPath",
+      "offset": 272,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_TELEMETRY_START_PATH: cold boot or warm restart. 0 (not-probed) means the failure is EARLIER than the probe and must not be read as \"cold\"."
+    },
+    {
+      "name": "StartPathPrecondition",
+      "offset": 273,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_TELEMETRY_PRECONDITION: which check refused the start, first refusal winning. Exists because STATUS_DEVICE_NOT_READY has ten producers on this path."
+    },
+    {
+      "name": "StartPathQuiesced",
+      "offset": 274,
+      "size": 1,
+      "type": "u8"
+    },
+    {
+      "name": "Reserved6",
+      "offset": 275,
+      "size": 1,
+      "type": "u8",
+      "doc": "explicit; the record is pack(1)"
+    },
+    {
+      "name": "StartPathWindowMask",
+      "offset": 276,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "StartPathBootstage",
+      "offset": 280,
+      "size": 4,
+      "type": "u32"
+    },
+    {
+      "name": "StartPathRtiStatus",
+      "offset": 284,
+      "size": 4,
+      "type": "u32",
+      "doc": "---- end of the frozen 288-byte v10 prefix; v11 appends only ----"
+    },
+    {
+      "name": "FailPhase",
+      "offset": 288,
+      "size": 1,
+      "type": "u8",
+      "doc": "APPLE_BCM_BT_TELEMETRY_FAIL_PHASE: which callback failed. A D0-entry failure is a power IRP, which PnP renders on the devnode as 0xC000009E."
+    },
+    {
+      "name": "ResetAllowed",
+      "offset": 289,
+      "size": 1,
+      "type": "u8",
+      "doc": "AllowFunctionLevelReset was set on this devnode. A WARM start with this 0 is refused before anything is touched: without a reset the controller cannot be made cold and this driver will not adopt a running one."
+    },
+    {
+      "name": "Reserved7",
+      "offset": 290,
+      "size": 2,
+      "type": "bytes",
+      "doc": "explicit; the record is pack(1)"
+    },
+    {
+      "name": "InterruptCount",
+      "offset": 292,
+      "size": 4,
+      "type": "u32",
+      "doc": "MSI messages the ISR claimed this session. READ THIS FIRST for any latency question: 0 together with PolledFallbackUsed=1 means MSI never delivered on this platform and every inbound frame was found by a poll."
+    },
+    {
+      "name": "SpuriousInterruptCount",
+      "offset": 296,
+      "size": 4,
+      "type": "u32",
+      "doc": "Messages that changed neither BOOTSTAGE nor RTI_STATUS while the transport was not yet ready."
+    },
+    {
+      "name": "DrainFromDpc",
+      "offset": 300,
+      "size": 4,
+      "type": "u32",
+      "doc": "Completion-ring drains initiated by the MSI DPC. The only interrupt-driven source; 0 here corroborates InterruptCount=0."
+    },
+    {
+      "name": "DrainFromCommandPoll",
+      "offset": 304,
+      "size": 4,
+      "type": "u32",
+      "doc": "Drains from AppleBcmBtWaitRouted's 10 ms poll slice, i.e. while a synchronous HCI command was outstanding. Before 0.16.0.0 this and the DPC were the ONLY two sources, which is why an unsolicited event waited for the next host command."
+    },
+    {
+      "name": "DrainFromReadIoctl",
+      "offset": 308,
+      "size": 4,
+      "type": "u32",
+      "doc": "Drains initiated by IOCTL_BTHX_READ_HCI. Added in 0.16.0.0 so the Bluetooth stack's own read pump doubles as a poll engine: while traffic flows, delivery latency is one read round trip."
+    },
+    {
+      "name": "DrainFromTimer",
+      "offset": 312,
+      "size": 4,
+      "type": "u32",
+      "doc": "Drains from the periodic poll timer (HciPollIntervalMs). The only source that runs when the transport is idle, and therefore the bound on how long an unsolicited event can sit unread. 0 with PollIntervalMs>0 means the timer never fired -- treat that as the fix not being in effect."
+    },
+    {
+      "name": "InboundEventsDelivered",
+      "offset": 316,
+      "size": 4,
+      "type": "u32",
+      "doc": "HCI event frames actually completed to a reader, as opposed to merely queued."
+    },
+    {
+      "name": "InboundAclDelivered",
+      "offset": 320,
+      "size": 4,
+      "type": "u32",
+      "doc": "Inbound ACL frames completed to a reader."
+    },
+    {
+      "name": "HciHostCommandsWritten",
+      "offset": 324,
+      "size": 4,
+      "type": "u32",
+      "doc": "IOCTL_BTHX_WRITE_HCI commands only. HciCommandsWritten (offset 240) counts EVERY command placed on the ring including this driver's own firmware uploads, so that it and HciCommandsCompleted describe one population; this is the host-originated subset. A 0.14.0.0 record read 'Written=1, Completed=99' purely because those two counted different populations."
+    },
+    {
+      "name": "HciReplyMismatchCount",
+      "offset": 328,
+      "size": 4,
+      "type": "u32",
+      "doc": "Command Complete/Status events whose opcode was NOT the outstanding one. Before 0.16.0.0 the first such reply was consumed as the pending command's answer without any opcode check, so a credit-grant NOP could satisfy -- and corrupt -- a command completion. Nonzero here means the controller is answering out of order and HciLastMismatchOpcode names the last one."
+    },
+    {
+      "name": "MaxEventDeliveryLatencyUs",
+      "offset": 332,
+      "size": 4,
+      "type": "u32",
+      "doc": "Longest gap, in microseconds, between a frame being taken off the completion ring and being handed to a reader. Large => the READ PUMP is the bottleneck (cross-check HciNoReaderCount). Small, on a session that felt slow => the delay was upstream, in how long the frame sat in the CONTROLLER's ring before anything drained it."
+    },
+    {
+      "name": "MaxCommandLatencyUs",
+      "offset": 336,
+      "size": 4,
+      "type": "u32",
+      "doc": "Longest doorbell-to-reply for a synchronous HCI command. Approaching 1000000 (APPLE_BCM_BT_TIMEOUT_MS) means commands are nearly timing out."
+    },
+    {
+      "name": "RuntimePersistCount",
+      "offset": 340,
+      "size": 4,
+      "type": "u32",
+      "doc": "How many times this runtime block has been refreshed. 1 means it is a START SNAPSHOT and says nothing about a session, whatever the other fields show. >1 means the poll timer re-persisted it while Bluetooth was in use. Saturates at 0xffffffff."
+    },
+    {
+      "name": "AclFromMappedPoolCount",
+      "offset": 344,
+      "size": 4,
+      "type": "u32",
+      "doc": "Inbound ACL frames read from the ring's MAPPED PAYLOAD POOL. THE 2026-08-02 REGRESSION GUARD: the ACL device-to-host ring is created with FooterSize 0 and a 1028-byte mapped payload, and the controller DMAs each frame into a lent pool buffer -- but the drain read the COMPLETION FOOTER, which is what the HCI event ring correctly uses because both report into completion ring 2. Every ACL frame Windows received was therefore stale ring memory. If this stays 0 while InboundAclDelivered rises, the corrected read is not in this build."
+    },
+    {
+      "name": "MalformedCompletionCount",
+      "offset": 348,
+      "size": 4,
+      "type": "u32",
+      "doc": "Completions matching neither accepted shape. Structurally unrecordable before 0.16.0.0: they fell out of an if/else with no counter, no log and no record. Because the ACL branch was gated on the EVENT ring's 260-byte footer size, EVERY inbound ACL frame above 260 bytes took that silent path."
+    },
+    {
+      "name": "TruncatedFrameCount",
+      "offset": 352,
+      "size": 4,
+      "type": "u32",
+      "doc": "Frames where the controller reported more bytes than the ring could have lent it, clamped rather than trusted. Nonzero means the controller and this driver disagree about a buffer size, which is the class of defect that makes a caller fault on a structure it believes is complete."
+    },
+    {
+      "name": "HciLastMismatchOpcode",
+      "offset": 356,
+      "size": 2,
+      "type": "u16",
+      "doc": "BIASED +1 (0 = none). The last Command Complete/Status opcode that did not match the outstanding command."
+    },
+    {
+      "name": "HciPendingOpcode",
+      "offset": 358,
+      "size": 2,
+      "type": "u16",
+      "doc": "BIASED +1 (0 = none). The opcode STILL OUTSTANDING when this record was written -- the direct answer to 'which command hung'. Decode as (value-1); OGF = opcode>>10, OCF = opcode & 0x3ff."
+    },
+    {
+      "name": "PollIntervalMs",
+      "offset": 360,
+      "size": 2,
+      "type": "u16",
+      "doc": "The periodic drain interval in force (HciPollIntervalMs on the driver software key). 0 means the timer is DISABLED and the pre-0.16.0.0 drain topology is in effect."
+    },
+    {
+      "name": "EventQueueHighWater",
+      "offset": 362,
+      "size": 2,
+      "type": "u16",
+      "doc": "Deepest occupancy the inbound EVENT ring ever reached, out of HciInboundQueueDepth. Lets a zero drop count be read as 'never close' rather than only 'never overflowed'."
+    },
+    {
+      "name": "AclQueueHighWater",
+      "offset": 364,
+      "size": 2,
+      "type": "u16",
+      "doc": "Same for the inbound ACL ring."
+    },
+    {
+      "name": "MaxAclFrameLength",
+      "offset": 366,
+      "size": 2,
+      "type": "u16",
+      "doc": "Largest inbound ACL frame delivered. A value above 260 is positive proof that the old event-sized guard is gone, because such a frame used to be discarded silently."
+    },
+    {
+      "name": "MalformedCompletionRing",
+      "offset": 368,
+      "size": 2,
+      "type": "u16",
+      "doc": "Transfer ring id named by the FIRST malformed completion. First, not last: the first describes the state the device was actually in."
+    },
+    {
+      "name": "MalformedCompletionLength",
+      "offset": 370,
+      "size": 2,
+      "type": "u16",
+      "doc": "..and the byte count it reported."
+    },
+    {
+      "name": "PolledFallbackUsed",
+      "offset": 372,
+      "size": 1,
+      "type": "u8",
+      "doc": "A poll slice had to do the interrupt's work because no MSI arrived in time. 1 together with InterruptCount=0 is the MSI verdict."
+    },
+    {
+      "name": "EventTraceCount",
+      "offset": 373,
+      "size": 1,
+      "type": "u8",
+      "doc": "Entries written into EventTrace. <= 8 means exactly that many exist and the newest is at index (count-1). > 8 means the ring has WRAPPED and all 8 are valid, with the newest still at (count-1) % 8."
+    },
+    {
+      "name": "AclPayloadSource",
+      "offset": 374,
+      "size": 1,
+      "type": "u8",
+      "doc": "Where this build reads inbound ACL from: 1 = the mapped payload pool (correct), 2 = the completion footer (the 2026-08-02 defect), 0 = no ACL seen. A hard version stamp on the fix."
+    },
+    {
+      "name": "Reserved8",
+      "offset": 375,
+      "size": 1,
+      "type": "bytes",
+      "doc": "explicit; the record is pack(1)"
+    },
+    {
+      "name": "EventTrace.EventCode",
+      "offset": 376,
+      "size": 1,
+      "type": "u8",
+      "doc": "EventTrace is an ARRAY of 8 such entries with a 16-byte stride, so entry i lives at 376 + i*16; the offset given here is entry 0. Order them with the EventTraceCount rule: newest at index (EventTraceCount - 1) % 8. HCI event code for an event frame (0x0e Command Complete, 0x0f Command Status, 0x02/0x22/0x2f inquiry results, 0x03 Connection Complete, 0x3e LE meta); for an ACL frame, the first data byte; 0 for an unused slot."
+    },
+    {
+      "name": "EventTrace.Source",
+      "offset": 377,
+      "size": 1,
+      "type": "u8",
+      "doc": "EventTrace is an ARRAY of 8 such entries with a 16-byte stride, so entry i lives at 376 + i*16; the offset given here is entry 0. Order them with the EventTraceCount rule: newest at index (EventTraceCount - 1) % 8. APPLE_BCM_BT_TELEMETRY_DRAIN_SOURCE (see the DrainSource enum) -- WHICH SITE pulled this frame off the completion ring. This is the field that decides the latency question: Dpc means MSI delivered it, anything else means a poll found it."
+    },
+    {
+      "name": "EventTrace.Kind",
+      "offset": 378,
+      "size": 1,
+      "type": "u8",
+      "doc": "EventTrace is an ARRAY of 8 such entries with a 16-byte stride, so entry i lives at 376 + i*16; the offset given here is entry 0. Order them with the EventTraceCount rule: newest at index (EventTraceCount - 1) % 8. APPLE_BCM_BT_TELEMETRY_FRAME_KIND: event, acl, or malformed."
+    },
+    {
+      "name": "EventTrace.Flags",
+      "offset": 379,
+      "size": 1,
+      "type": "u8",
+      "doc": "EventTrace is an ARRAY of 8 such entries with a 16-byte stride, so entry i lives at 376 + i*16; the offset given here is entry 0. Order them with the EventTraceCount rule: newest at index (EventTraceCount - 1) % 8. EventTraceFlags bitfield: TRUNCATED, ABSORBED, MISMATCH, FROM_POOL, DROPPED."
+    },
+    {
+      "name": "EventTrace.Opcode",
+      "offset": 380,
+      "size": 2,
+      "type": "u16",
+      "doc": "EventTrace is an ARRAY of 8 such entries with a 16-byte stride, so entry i lives at 376 + i*16; the offset given here is entry 0. Order them with the EventTraceCount rule: newest at index (EventTraceCount - 1) % 8. BIASED +1, and only set for Command Complete/Status; 0 otherwise."
+    },
+    {
+      "name": "EventTrace.ReportedLength",
+      "offset": 382,
+      "size": 2,
+      "type": "u16",
+      "doc": "EventTrace is an ARRAY of 8 such entries with a 16-byte stride, so entry i lives at 376 + i*16; the offset given here is entry 0. Order them with the EventTraceCount rule: newest at index (EventTraceCount - 1) % 8. Byte count the controller's completion entry declared."
+    },
+    {
+      "name": "EventTrace.DeliveredLength",
+      "offset": 384,
+      "size": 2,
+      "type": "u16",
+      "doc": "EventTrace is an ARRAY of 8 such entries with a 16-byte stride, so entry i lives at 376 + i*16; the offset given here is entry 0. Order them with the EventTraceCount rule: newest at index (EventTraceCount - 1) % 8. Byte count this driver actually handed onward. ANY entry where this is less than ReportedLength, without the ABSORBED flag, is a truncation -- the defect class that makes a caller fault on a structure it believes is complete."
+    },
+    {
+      "name": "EventTrace.PayloadSlot",
+      "offset": 386,
+      "size": 2,
+      "type": "u16",
+      "doc": "EventTrace is an ARRAY of 8 such entries with a 16-byte stride, so entry i lives at 376 + i*16; the offset given here is entry 0. Order them with the EventTraceCount rule: newest at index (EventTraceCount - 1) % 8. Mapped-pool index an ACL frame was read from, or 0xffff when the payload came from the completion footer. On a correct build every acl entry carries a slot below 128 and the FROM_POOL flag."
+    },
+    {
+      "name": "EventTrace.DeltaUs",
+      "offset": 388,
+      "size": 4,
+      "type": "u32",
+      "doc": "EventTrace is an ARRAY of 8 such entries with a 16-byte stride, so entry i lives at 376 + i*16; the offset given here is entry 0. Order them with the EventTraceCount rule: newest at index (EventTraceCount - 1) % 8. Microseconds since the previous traced frame, saturating. A run of entries sharing one Source with near-zero deltas is a BURST released by a single poll -- frames that had been sitting in the controller's ring."
+    },
+    {
+      "name": "PollTicks",
+      "offset": 504,
+      "size": 4,
+      "type": "u32",
+      "doc": "Times the periodic completion-ring poll fired. Divide by the session length for the ACTUAL tick rate and compare against PollIntervalMs: far higher than 1000/interval means the timer is firing on the system clock tick rather than the requested period. 0.16.0.0 requested 1 ms, which is below the clock interval and therefore fires every tick and defeats tickless idle; guest-wide latency collapsed in the same window (PowerShell round trips ~50 ms -> 9 s) and the record could not say a thing about it."
+    },
+    {
+      "name": "DrainSkippedIdle",
+      "offset": 508,
+      "size": 4,
+      "type": "u32",
+      "doc": "Drains that returned on the LOCK-FREE pre-check: every completion ring empty, so no spinlock taken, no IRQL raised to DISPATCH, no store into the DART-mapped arena. DrainSkippedIdle/PollTicks close to 1 on a quiet radio is what makes a periodic poll affordable, and is the reading that EXONERATES the timer as a latency source. Close to 0 means the rings genuinely had work."
+    },
+    {
+      "name": "PollIdleIntervalMs",
+      "offset": 512,
+      "size": 2,
+      "type": "u16",
+      "doc": "The interval the timer demotes to once an interrupt has actually been observed. Default 512 ms."
+    },
+    {
+      "name": "PollTimerBackedOff",
+      "offset": 514,
+      "size": 1,
+      "type": "u8",
+      "doc": "1 = MSI was observed and the timer demoted itself from PollIntervalMs to PollIdleIntervalMs, so the periodic load is ~2 wakeups/sec and the poll cannot be causing latency. 0 with InterruptCount=0 means MSI never delivered and the fallback rate ran all session."
+    },
+    {
+      "name": "Reserved9",
+      "offset": 515,
+      "size": 1,
+      "type": "bytes",
+      "doc": "explicit; the record is pack(1)"
+    }
+  ],
+  "enums": {
+    "Stage": {
+      "0": "AppleBcmBtStageNotStarted",
+      "1": "AppleBcmBtStageTransportGateChecked",
+      "2": "AppleBcmBtStageResourcesClassified",
+      "3": "AppleBcmBtStageBarsMapped",
+      "4": "AppleBcmBtStageBusInterfaceAcquired",
+      "5": "AppleBcmBtStageFunctionReset",
+      "6": "AppleBcmBtStageConfigWindowsProgrammed",
+      "7": "AppleBcmBtStageOtpParsed",
+      "8": "AppleBcmBtStageManifestResolved",
+      "9": "AppleBcmBtStageFirmwareVerified",
+      "10": "AppleBcmBtStageInterruptConnected",
+      "11": "AppleBcmBtStageDartClientAcquired",
+      "12": "AppleBcmBtStageDartMappingPublished",
+      "13": "AppleBcmBtStageFirmwareBooted",
+      "14": "AppleBcmBtStageRtiState1",
+      "15": "AppleBcmBtStageRtiState2",
+      "16": "AppleBcmBtStageCoreRingsReady",
+      "17": "AppleBcmBtStageExtendedRingsReady",
+      "18": "AppleBcmBtStageCalibrationSent",
+      "19": "AppleBcmBtStagePtbSent",
+      "20": "AppleBcmBtStageBdAddrChecked",
+      "21": "AppleBcmBtStageTransportReady",
+      "255": "AppleBcmBtStageFailed"
+    },
+    "TransportKind": {
+      "0": "AppleBcmBtTelemetryTransportUnknown",
+      "1": "AppleBcmBtTelemetryTransportSynthetic",
+      "2": "AppleBcmBtTelemetryTransportPhysical"
+    },
+    "ManifestFailure": {
+      "0": "AppleBcmBtManifestFailureNone",
+      "1": "AppleBcmBtManifestFailureDriverKeyUnreadable",
+      "2": "AppleBcmBtManifestFailurePathNotConfigured",
+      "3": "AppleBcmBtManifestFailurePathTooLong",
+      "4": "AppleBcmBtManifestFailureManifestUnreadable",
+      "5": "AppleBcmBtManifestFailureSchemaRejected",
+      "6": "but its OTP is not this unit's OTP. */\n    AppleBcmBtManifestFailureOtpMismatch",
+      "7": "AppleBcmBtManifestFailureBlobUnreadable",
+      "8": "AppleBcmBtManifestFailureBlobSha256",
+      "9": "this one is pool exhaustion.\n     */\n    AppleBcmBtManifestFailureStringObject",
+      "10": "so the operator believes they configured it.\n     */\n    AppleBcmBtManifestFailurePathEmpty",
+      "11": "which is exactly\n     * what the generator's install .cmd copies the payload to and therefore\n     * what an operator naturally types. Previously this died inside\n     * ZwCreateFile and arrived as code 4 with a status that named no cause.\n     */\n    AppleBcmBtManifestFailurePathNotNtForm",
+      "12": "so ZwCreateFile -- which this driver calls with no\n     * RootDirectory -- can never open anything under it. The overwhelmingly\n     * likely value is the Win32 form \"C:\\NTASI\\wireless\""
+    },
+    "TerminalGate": {
+      "0": "AppleBcmBtTerminalGateNone",
+      "1": "AppleBcmBtTerminalGateNoInterruptResource",
+      "2": "AppleBcmBtTerminalGateLineBasedResource",
+      "3": "AppleBcmBtTerminalGateFirmwareUnverified",
+      "4": "AppleBcmBtTerminalGateLineBasedConnect",
+      "5": "so no register access\n     * was ever issued. See AppleBcmBtValidateBarCoverage.\n     */\n    AppleBcmBtTerminalGateBarCoverage",
+      "6": "so the two point at\n     * completely different repairs.\n     */\n    AppleBcmBtTerminalGateBarAccessRefused",
+      "7": "and applying BCM4388's to another part is exactly how an\n     * access lands outside an aperture. See AppleBcmBtGetVariant.\n     */\n    AppleBcmBtTerminalGateUnsupportedVariant",
+      "8": "BAR2 variant offset",
+      "9": "chip id) is\n     * per-variant"
+    },
+    "DartStep": {
+      "0": "AppleBcmBtDartStepNotAttempted",
+      "1": "AppleBcmBtDartStepTargetCreateFailed",
+      "2": "AppleBcmBtDartStepInterfaceAbsent",
+      "3": "AppleBcmBtDartStepArrivalTimeout",
+      "4": "AppleBcmBtDartStepTargetOpenFailed",
+      "5": "AppleBcmBtDartStepTargetOpen",
+      "6": "not a refusal. */\n    AppleBcmBtDartStepAcquireTransportFailed",
+      "7": "AppleBcmBtDartStepAcquireShortReply",
+      "8": "AppleBcmBtDartStepAcquireMalformedReply",
+      "9": "AppleBcmBtDartStepAcquireRefused",
+      "10": "AppleBcmBtDartStepGeometryMismatch",
+      "11": "AppleBcmBtDartStepAcquired"
+    },
+    "ResetPath": {
+      "0": "AppleBcmBtResetPathNotReached",
+      "1": "so no\n     * reset was requested and none was performed. Config space was still\n     * snapshotted for the later intactness checks.\n     */\n    AppleBcmBtResetPathSkippedByPolicy",
+      "2": "so none was performed. */\n    AppleBcmBtResetPathBusDriverUnavailable",
+      "3": "AppleBcmBtResetPathBusDriver",
+      "4": "AppleBcmBtResetPathBusDriverRepaired"
+    },
+    "TransportDdiMajorFunction": {
+      "0": "AppleBcmBtDdiMajorNone",
+      "1": "AppleBcmBtDdiMajorDeviceControl",
+      "2": "AppleBcmBtDdiMajorInternalDeviceControl",
+      "3": "AppleBcmBtDdiMajorMixed"
+    },
+    "TransportDdiFirstRequest": {
+      "0": "AppleBcmBtTelemetryBthxUnknown",
+      "1": "AppleBcmBtTelemetryBthxGetVersion",
+      "2": "AppleBcmBtTelemetryBthxSetVersion",
+      "3": "AppleBcmBtTelemetryBthxQueryCapabilities",
+      "4": "AppleBcmBtTelemetryBthxWriteHci",
+      "5": "AppleBcmBtTelemetryBthxReadHci"
+    },
+    "TransportDdiLastRequest": {
+      "0": "AppleBcmBtTelemetryBthxUnknown",
+      "1": "AppleBcmBtTelemetryBthxGetVersion",
+      "2": "AppleBcmBtTelemetryBthxSetVersion",
+      "3": "AppleBcmBtTelemetryBthxQueryCapabilities",
+      "4": "AppleBcmBtTelemetryBthxWriteHci",
+      "5": "AppleBcmBtTelemetryBthxReadHci"
+    },
+    "ChildPdoStep": {
+      "0": "AppleBcmBtChildStepNotAttempted",
+      "1": "AppleBcmBtChildStepInitAllocate",
+      "2": "AppleBcmBtChildStepDeviceId",
+      "3": "AppleBcmBtChildStepHardwareId",
+      "4": "AppleBcmBtChildStepCompatibleId",
+      "5": "AppleBcmBtChildStepInstanceId",
+      "6": "AppleBcmBtChildStepDeviceText",
+      "7": "AppleBcmBtChildStepDeviceCreate",
+      "8": "AppleBcmBtChildStepQueueCreate",
+      "9": "AppleBcmBtChildStepAddStaticChild",
+      "10": "AppleBcmBtChildStepPublished"
+    },
+    "TransportDdiCapsGateField": {
+      "0": "AppleBcmBtTelemetryCapsGateOk",
+      "1": "AppleBcmBtTelemetryCapsGateAclTransferInTooSmall",
+      "2": "AppleBcmBtTelemetryCapsGateScoSupportNotBypass",
+      "3": "AppleBcmBtTelemetryCapsGateScoChannelsNotOne"
+    },
+    "BarRefusedBar": {
+      "0": "AppleBcmBtTelemetryBarNone",
+      "1": "AppleBcmBtTelemetryBar0",
+      "2": "AppleBcmBtTelemetryBar2"
+    },
+    "BarRefusedReason": {
+      "0": "AppleBcmBtTelemetryBarRefusalNone",
+      "1": "AppleBcmBtTelemetryBarRefusalNotMapped",
+      "2": "AppleBcmBtTelemetryBarRefusalOutOfAperture",
+      "3": "AppleBcmBtTelemetryBarRefusalWindowNotProgrammed"
+    },
+    "StartPath": {
+      "0": "AppleBcmBtTelemetryStartPathNotProbed",
+      "1": "AppleBcmBtTelemetryStartPathCold",
+      "2": "AppleBcmBtTelemetryStartPathWarmQuiesced",
+      "3": "AppleBcmBtTelemetryStartPathWarmUnconfirmed"
+    },
+    "StartPathPrecondition": {
+      "0": "AppleBcmBtPreconditionNone",
+      "1": "AppleBcmBtPreconditionConfigAllOnes",
+      "2": "DMA-ING CONTROLLER. */\n    AppleBcmBtPreconditionResetNoReturn",
+      "3": "but COMMAND came back without memory decode. */\n    AppleBcmBtPreconditionDecodeNotRestored",
+      "4": "AppleBcmBtPreconditionBarMoved",
+      "5": "AppleBcmBtPreconditionDecodeOff",
+      "6": "AppleBcmBtPreconditionDecodeRepairFailed",
+      "7": "leaving a\n     * half-destroyed controller the firmware boot could not rebuild.\n     */\n    AppleBcmBtPreconditionWarmStartNeedsReset",
+      "8": "AppleBcmBtPreconditionQuiesceFailed",
+      "9": "so a record could show that status\n     * with no precondition at all -- which is exactly what the 2026-08-02 warm\n     * restart produced and what cost a diagnosis cycle.\n     */\n    AppleBcmBtPreconditionConfigAccessShort",
+      "10": "but it shared its\n     * status with eight other checks.\n     */\n    AppleBcmBtPreconditionInterruptNotMessageSignaled"
+    },
+    "FailPhase": {
+      "0": "AppleBcmBtFailPhaseNone",
+      "1": "AppleBcmBtFailPhasePrepareHardware",
+      "2": "AppleBcmBtFailPhaseD0EntryPostInterrupts"
+    },
+    "AclPayloadSource": {
+      "0": "none-seen",
+      "1": "mapped-pool (correct)",
+      "2": "completion-footer (the 2026-08-02 defect)"
+    },
+    "EventTrace.Source": {
+      "0": "AppleBcmBtDrainSourceNone",
+      "1": "AppleBcmBtDrainSourceDpc",
+      "2": "AppleBcmBtDrainSourceCommandPoll",
+      "3": "AppleBcmBtDrainSourceReadIoctl",
+      "4": "AppleBcmBtDrainSourceTimer"
+    },
+    "EventTrace.Kind": {
+      "0": "AppleBcmBtFrameKindNone",
+      "1": "AppleBcmBtFrameKindEvent",
+      "2": "AppleBcmBtFrameKindAcl",
+      "3": "AppleBcmBtFrameKindMalformed"
+    }
+  },
+  "bitfields": {
+    "ChildLifecycleMask": {
+      "1": "PREPARE_HARDWARE",
+      "2": "D0_ENTRY",
+      "4": "D0_EXIT",
+      "8": "RELEASE_HARDWARE"
+    },
+    "TransportDdiCapsGateMask": {
+      "1": "ACL_TRANSFER_IN_TOO_SMALL",
+      "2": "SCO_SUPPORT_NOT_BYPASS",
+      "4": "SCO_CHANNELS_NOT_ONE"
+    },
+    "StartPathWindowMask": {
+      "1": "CFG_0x80",
+      "2": "CFG_0x70",
+      "4": "CFG_0x74",
+      "8": "CFG_0x78",
+      "16": "CFG_0x84"
+    },
+    "EventTrace.Flags": {
+      "1": "TRUNCATED (delivered < reported)",
+      "2": "ABSORBED (internal command reply)",
+      "4": "MISMATCH (reply opcode != pending)",
+      "8": "FROM_POOL (read from the ACL mapped pool)",
+      "16": "DROPPED (never reached a queue)"
+    }
+  }
+}

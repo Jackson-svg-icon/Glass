@@ -1,0 +1,730 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * GPU firmware boot over the shared AppleRtkit runtime and the AGX-specific
+ * UAT transport. The standard RTKit handshake, exact G14X/13.5 initdata and
+ * channel graph, DeviceControl Initialize, application-endpoint start, INIT,
+ * and doorbell sequence are live code. Every measured-resource mismatch and
+ * bounded wait failure remains fail-closed.
+ */
+
+#include "agxkmd.h"
+
+#define AGXKMD_DEVCTRL_INIT_POLL_LIMIT 1000000u /* 1 second at 1 us/poll */
+
+static NTSTATUS
+AgxkmdRtkitStatusToNtStatus(int Status)
+{
+    switch (Status) {
+    case NTASI_RTKIT_RUNTIME_OK:
+        return STATUS_SUCCESS;
+    case NTASI_RTKIT_RUNTIME_ERR_TIMEOUT:
+        return STATUS_IO_TIMEOUT;
+    case NTASI_RTKIT_RUNTIME_ERR_BUFFER:
+    case NTASI_AGX_RTKIT_TRANSPORT_ERR_ALLOCATE:
+    case NTASI_AGX_RTKIT_TRANSPORT_ERR_NO_SPACE:
+        return STATUS_INSUFFICIENT_RESOURCES;
+    case NTASI_RTKIT_RUNTIME_ERR_VERSION:
+        return STATUS_REVISION_MISMATCH;
+    case NTASI_RTKIT_RUNTIME_ERR_PROTOCOL:
+    case NTASI_RTKIT_RUNTIME_ERR_CRASHED:
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    case NTASI_RTKIT_RUNTIME_ERR_STATE:
+    case NTASI_AGX_RTKIT_TRANSPORT_ERR_STATE:
+        return STATUS_INVALID_DEVICE_STATE;
+    default:
+        return STATUS_UNSUCCESSFUL;
+    }
+}
+
+static NTSTATUS
+AgxkmdInitdataRelease(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    NTSTATUS result = STATUS_SUCCESS;
+    uint32_t retained = 0;
+
+    if (Dev == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Dev->InitdataGraphReady = FALSE;
+    for (uint32_t index = Dev->InitdataAllocationCount;
+         index > 0; index--) {
+        PAGXKMD_INITDATA_ALLOCATION record =
+            &Dev->InitdataAllocations[index - 1u];
+        NTSTATUS status;
+
+        if (record->SecondaryMapped) {
+            status = AgxkmdUatKernelUnmapPages(
+                Dev, record->SecondaryDva, record->Backing.PageCount);
+            if (NT_SUCCESS(status))
+                record->SecondaryMapped = FALSE;
+            else if (NT_SUCCESS(result))
+                result = status;
+        }
+        if (record->PrimaryMapped) {
+            status = AgxkmdUatKernelUnmapPages(
+                Dev, record->PrimaryDva, record->Backing.PageCount);
+            if (NT_SUCCESS(status))
+                record->PrimaryMapped = FALSE;
+            else if (NT_SUCCESS(result))
+                result = status;
+        }
+        if (!record->PrimaryMapped && !record->SecondaryMapped &&
+            record->Backing.Mdl != NULL) {
+            AgxkmdKernelPagesRelease(&record->Backing);
+            RtlZeroMemory(record, sizeof(*record));
+        }
+        if (record->Backing.Mdl != NULL && index > retained)
+            retained = index;
+    }
+    Dev->InitdataAllocationCount = retained;
+    if (retained == 0) {
+        RtlZeroMemory(&Dev->InitdataPlan, sizeof(Dev->InitdataPlan));
+        RtlZeroMemory(&Dev->InitdataAddresses,
+                      sizeof(Dev->InitdataAddresses));
+        Dev->InitdataPublishedToFirmware = FALSE;
+    }
+    return result;
+}
+
+static NTSTATUS
+AgxkmdInitdataQueueDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    struct ntasi_agx_initdata_g14x_v13_5_channel_layout layout;
+    PAGXKMD_INITDATA_ALLOCATION privateRecord;
+    PAGXKMD_INITDATA_ALLOCATION sharedRecord;
+    const struct ntasi_agx_initdata_channel_layout_entry *channel;
+    volatile LONG *readPointer;
+    volatile LONG *writePointer;
+    uint8_t *message;
+    size_t messageLength;
+    int rc;
+
+    if (Dev == NULL)
+        return STATUS_INVALID_PARAMETER;
+    rc = ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout);
+    if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    privateRecord =
+        &Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE];
+    sharedRecord =
+        &Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED];
+    channel = &layout.channels[NTASI_AGX_INITDATA_CHAN_DEVCTRL];
+    if (privateRecord->Backing.CpuAddress == NULL ||
+        privateRecord->Backing.Mdl == NULL ||
+        sharedRecord->Backing.CpuAddress == NULL ||
+        channel->ring_access != NTASI_AGX_INITDATA_CHANNEL_RING_PRIVATE ||
+        channel->ring_offset > privateRecord->Backing.Size ||
+        channel->ring_size > privateRecord->Backing.Size -
+                                 channel->ring_offset ||
+        channel->state_offset > sharedRecord->Backing.Size ||
+        NTASI_AGX_CHANSTATE_WPTR + sizeof(*writePointer) >
+            sharedRecord->Backing.Size - channel->state_offset)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    message = (uint8_t *)privateRecord->Backing.CpuAddress +
+              channel->ring_offset;
+    readPointer = (volatile LONG *)((uint8_t *)
+        sharedRecord->Backing.CpuAddress + channel->state_offset +
+        NTASI_AGX_CHANSTATE_RPTR);
+    writePointer = (volatile LONG *)((uint8_t *)
+        sharedRecord->Backing.CpuAddress + channel->state_offset +
+        NTASI_AGX_CHANSTATE_WPTR);
+    if (*readPointer != 0 || *writePointer != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    messageLength = channel->message_size;
+    rc = ntasi_agx_pack_device_control_initialize(
+        &ntasi_agx_ver_g14x, message, &messageLength);
+    if (rc != NTASI_AGX_OK || messageLength != channel->message_size)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    /* Cached TX bytes become visible before the release publication of the
+     * shared write pointer, matching Asahi's TxChannel::put ordering. */
+    KeFlushIoBuffers(privateRecord->Backing.Mdl, FALSE, TRUE);
+    KeMemoryBarrier();
+    /* The state allocation is noncached. Windows forbids InterlockedXxx on
+     * noncached memory; this aligned 32-bit single-producer store is ordered
+     * explicitly instead. */
+    *writePointer = 1;
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AgxkmdWaitForDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    struct ntasi_agx_initdata_g14x_v13_5_channel_layout layout;
+    PAGXKMD_INITDATA_ALLOCATION sharedRecord;
+    const struct ntasi_agx_initdata_channel_layout_entry *channel;
+    volatile LONG *readPointer;
+    int rc;
+
+    if (Dev == NULL)
+        return STATUS_INVALID_PARAMETER;
+    rc = ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout);
+    if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    sharedRecord =
+        &Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED];
+    channel = &layout.channels[NTASI_AGX_INITDATA_CHAN_DEVCTRL];
+    if (sharedRecord->Backing.CpuAddress == NULL ||
+        channel->state_offset > sharedRecord->Backing.Size ||
+        NTASI_AGX_CHANSTATE_RPTR + sizeof(*readPointer) >
+            sharedRecord->Backing.Size - channel->state_offset)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    readPointer = (volatile LONG *)((uint8_t *)
+        sharedRecord->Backing.CpuAddress + channel->state_offset +
+        NTASI_AGX_CHANSTATE_RPTR);
+
+    for (uint32_t attempt = 0;
+         attempt < AGXKMD_DEVCTRL_INIT_POLL_LIMIT; attempt++) {
+        struct ntasi_asc_message applicationMessage;
+        LONG observed = *readPointer;
+
+        KeMemoryBarrier();
+
+        if (observed == 1)
+            return STATUS_SUCCESS;
+        if (observed < 0 || observed >= (LONG)channel->message_count)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        rc = ntasi_agx_rtkit_transport_service(
+            &Dev->RtkitTransport, &applicationMessage);
+        if (rc == NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
+            if (applicationMessage.endpoint != NTASI_AGX_EP_FIRMWARE ||
+                !ntasi_agx_msg_is_rx_doorbell(
+                    applicationMessage.payload))
+                return STATUS_DEVICE_PROTOCOL_ERROR;
+        } else if (rc != NTASI_RTKIT_RUNTIME_OK &&
+                   rc != NTASI_RTKIT_RUNTIME_NO_MESSAGE) {
+            return AgxkmdRtkitStatusToNtStatus(rc);
+        }
+        KeStallExecutionProcessor(1);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS
+AgxkmdInitdataInstantiate(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    struct ntasi_agx_initdata_root_verstamped *root;
+    struct ntasi_agx_initdata_region_b_g14x *runtime;
+    struct ntasi_agx_initdata_fw_status *fwStatus;
+    NTSTATUS status = STATUS_SUCCESS;
+    int rc;
+
+    if (Dev == NULL || Dev->InitdataAllocationCount != 0 ||
+        Dev->InitdataGraphReady || Dev->InitdataPublishedToFirmware)
+        return STATUS_INVALID_DEVICE_STATE;
+    rc = ntasi_agx_initdata_g14x_v13_5_plan_make(&Dev->InitdataPlan);
+    if (rc == NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        rc = ntasi_agx_initdata_g14x_v13_5_plan_addresses(
+            &Dev->InitdataPlan, &Dev->InitdataAddresses);
+    if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    for (uint32_t index = 0; index < NTASI_AGX_INITDATA_ALLOC_COUNT;
+         index++) {
+        const struct ntasi_agx_initdata_allocation *planned =
+            &Dev->InitdataPlan.allocations[index];
+        PAGXKMD_INITDATA_ALLOCATION record =
+            &Dev->InitdataAllocations[index];
+        AGXKMD_UAT_KERNEL_PROTECTION protection;
+        BOOLEAN cached = FALSE;
+
+        switch (planned->access) {
+        case NTASI_AGX_INITDATA_ACCESS_FW_PRIVATE_RW:
+            protection = AgxkmdUatKernelFwPrivateRw;
+            cached = TRUE;
+            break;
+        case NTASI_AGX_INITDATA_ACCESS_FW_SHARED_RW:
+            protection = AgxkmdUatKernelFwSharedRw;
+            break;
+        case NTASI_AGX_INITDATA_ACCESS_FW_SHARED_RO:
+            protection = AgxkmdUatKernelFwSharedRo;
+            break;
+        case NTASI_AGX_INITDATA_ACCESS_BUFFER_MGR_DUAL:
+            protection = AgxkmdUatKernelGpuSharedRw;
+            break;
+        default:
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            goto fail;
+        }
+
+        status = AgxkmdKernelPagesAllocate(
+            planned->map_size, cached, &record->Backing);
+        if (!NT_SUCCESS(status))
+            goto fail;
+        record->PrimaryDva = planned->dva;
+        record->SecondaryDva = planned->secondary_dva;
+        Dev->InitdataAllocationCount = index + 1u;
+        status = AgxkmdUatKernelMapPages(
+            Dev, record->PrimaryDva, record->Backing.PhysicalPages,
+            record->Backing.PageCount, protection);
+        if (!NT_SUCCESS(status))
+            goto fail;
+        record->PrimaryMapped = TRUE;
+        if (planned->access == NTASI_AGX_INITDATA_ACCESS_BUFFER_MGR_DUAL) {
+            status = AgxkmdUatKernelMapPages(
+                Dev, record->SecondaryDva, record->Backing.PhysicalPages,
+                record->Backing.PageCount, AgxkmdUatKernelFwSharedRw);
+            if (!NT_SUCCESS(status))
+                goto fail;
+            record->SecondaryMapped = TRUE;
+        }
+    }
+
+    rc = ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(
+        Dev->HwDataABase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
+        Dev->HwDataBBase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+        Dev->HwGlobalsBase, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+    if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+        /*
+         * This is the EXPECTED stop on the current boot chain, and it must be
+         * distinguishable from the dozen other paths in this function that
+         * also end in STATUS_DEVICE_CONFIGURATION_ERROR. Without this line a
+         * boot yields a bare start failure and cannot tell "reached the known
+         * gate" from "died earlier for an unknown reason" -- which costs a
+         * whole boot to re-diagnose.
+         *
+         * Mu publishes hw_data_a/hw_data_b/globals as ZERO-FILLED
+         * EfiReservedMemoryType placeholders whenever the live ADT carries no
+         * hw-data-a-base/hw-data-b-base/gpu-globals-base -- measured on 45
+         * boots, and announced in _DSD as ntasp,preboot-handoff-present = 0.
+         * The validator rejects an all-zero payload deliberately, so ERR_SIZE
+         * here means "placeholders, as advertised", not "wrong length".
+         *
+         * The fix is to BUILD these three from the ADT perf/power tables the
+         * way Asahi does, not to weaken this gate. See
+         * cores/agx-hwdata-iomap-core and cores/agx-hwdata-perf-core.
+         */
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: calibration blobs rejected (rc=%d): "
+                   "hwdata_a=%p hwdata_b=%p globals=%p. If _DSD says "
+                   "ntasp,preboot-handoff-present=0 these are firmware "
+                   "placeholders and this stop is expected -- HwDataA/HwDataB/"
+                   "Globals must be built at runtime from the /arm-io/sgx "
+                   "perf tables.\n",
+                   rc, Dev->HwDataABase, Dev->HwDataBBase, Dev->HwGlobalsBase);
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto fail;
+    }
+    RtlCopyMemory(
+        Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_HWDATA_A]
+            .Backing.CpuAddress,
+        Dev->HwDataABase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE);
+    RtlCopyMemory(
+        Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_HWDATA_B]
+            .Backing.CpuAddress,
+        Dev->HwDataBBase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE);
+    RtlCopyMemory(
+        Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS]
+            .Backing.CpuAddress,
+        Dev->HwGlobalsBase, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+
+    root = (struct ntasi_agx_initdata_root_verstamped *)
+        Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_ROOT]
+            .Backing.CpuAddress;
+    runtime = (struct ntasi_agx_initdata_region_b_g14x *)
+        Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_RUNTIME_POINTERS]
+            .Backing.CpuAddress;
+    fwStatus = (struct ntasi_agx_initdata_fw_status *)
+        Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_FW_STATUS]
+            .Backing.CpuAddress;
+    rc = ntasi_agx_initdata_g14x_v13_5_build(
+        root, runtime, &Dev->InitdataAddresses);
+    if (rc == NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        rc = ntasi_agx_initdata_g14x_v13_5_channels_publish(
+            runtime, fwStatus,
+            Dev->InitdataPlan
+                .allocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].dva,
+            Dev->InitdataPlan
+                .allocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].data_size,
+            Dev->InitdataPlan
+                .allocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].dva,
+            Dev->InitdataPlan
+                .allocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].data_size);
+    if (rc == NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        rc = ntasi_agx_initdata_g14x_v13_5_stats_frag_init(
+            Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_STATS_FRAG]
+                .Backing.CpuAddress,
+            Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_STATS_FRAG]
+                .Backing.Size);
+    if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto fail;
+    }
+    status = AgxkmdInitdataQueueDeviceControlInitialize(Dev);
+    if (!NT_SUCCESS(status))
+        goto fail;
+
+    for (uint32_t index = 0; index < Dev->InitdataAllocationCount; index++) {
+        PAGXKMD_KERNEL_ALLOCATION backing =
+            &Dev->InitdataAllocations[index].Backing;
+        if (backing->CacheType == MmCached)
+            /* Host-to-firmware DMA direction: FALSE is the Windows
+             * memory-to-device cache writeback operation. */
+            KeFlushIoBuffers(backing->Mdl, FALSE, TRUE);
+    }
+    KeMemoryBarrier();
+    Dev->InitdataGraphReady = TRUE;
+    return STATUS_SUCCESS;
+
+fail:
+    /* Keep every partial allocation reachable. FirmwareBootFail first stops
+     * ASC/RTKit, then releases this graph in reverse ownership order. */
+    return status;
+}
+
+static NTSTATUS
+AgxkmdFirmwareBootFail(PAGXKMD_DEVICE_CONTEXT Dev, NTSTATUS Status,
+                        PCSTR Stage)
+{
+    NTSTATUS shutdownStatus;
+    NTSTATUS uatStatus;
+    NTSTATUS initdataStatus;
+    NTSTATUS heapStatus;
+
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+               "AppleAgxGpu: firmware boot failed at %s: 0x%08lx\n",
+               Stage, (ULONG)Status);
+    Dev->FirmwareBooted = FALSE;
+
+    /* ASC starts before context-0 UAT exists, and RTKit boot can allocate
+     * firmware-owned buffers before INIT. Always prove the peer stopped and
+     * release those buffers before tearing down anything it could address. */
+    shutdownStatus = AgxkmdRtkitPlatformShutdown(Dev, FALSE);
+    if (!NT_SUCCESS(shutdownStatus)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: RTKit/ASC recovery retained live state: "
+                   "0x%08lx\n", (ULONG)shutdownStatus);
+        return Status;
+    }
+
+    heapStatus = AgxkmdHeapRuntimeShutdown(Dev);
+    if (!NT_SUCCESS(heapStatus)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: heap recovery retained live mappings: "
+                   "0x%08lx\n", (ULONG)heapStatus);
+        return Status;
+    }
+    initdataStatus = AgxkmdInitdataRelease(Dev);
+    if (!NT_SUCCESS(initdataStatus)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: initdata recovery retained live mappings: "
+                   "0x%08lx\n", (ULONG)initdataStatus);
+        return Status;
+    }
+
+    if (Dev->KernelUatReady) {
+        uatStatus = AgxkmdUatKernelShutdown(Dev);
+        if (!NT_SUCCESS(uatStatus)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: context-0 teardown retained page "
+                       "tables: 0x%08lx\n", (ULONG)uatStatus);
+        }
+    }
+    return Status;
+}
+
+NTSTATUS
+AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    NTSTATUS status;
+    BOOLEAN completingBoot;
+    int rc;
+
+    if (Dev == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Dev->FirmwareBooted = FALSE;
+
+    /*
+     * THE PLACEHOLDER GATE RUNS BEFORE ANY HARDWARE IS STARTED. DO NOT MOVE IT
+     * BACK DOWN.
+     *
+     * The identical check inside AgxkmdInitdataInstantiate() is kept as
+     * defence in depth, but it is reached only AFTER ASC-start, context-0 UAT
+     * and RTKit-platform have all succeeded, i.e. after AscCpuStarted,
+     * KernelUatReady and RtkitInitialized are set. AgxkmdEvtDeviceD0Entry()
+     * only takes its documented fail-open path ("degrades to WARP", README.md
+     * SS7) when all four of those flags are clear; with any of them still set
+     * it returns the failure, and KMDF converts ANY EvtDeviceD0Entry failure
+     * into a device START failure reported with the fixed status
+     * STATUS_DEVICE_POWER_FAILURE (0xC000009E) -- see
+     * FxPkgPnp::PnpEventHardwareAvailablePowerPolicyFailed() in
+     * Windows-Driver-Frameworks, src/framework/shared/irphandlers/pnp/
+     * pnpstatemachine.cpp, which calls
+     * SetPendingPnpIrpStatus(STATUS_DEVICE_POWER_FAILURE) as a constant. The
+     * real reason is erased, and Device Manager shows CM_PROB_FAILED_START
+     * (0xA) with 0xC000009E.
+     *
+     * That is exactly what the 2026-07-31 boot produced. On this boot chain
+     * the gate is not a rare error path, it is the GUARANTEED outcome: Mu's
+     * live-hardware log for that boot reads "preboot handoff is ABSENT from
+     * the live ADT; published hw_data_a/hw_data_b/globals are firmware-owned
+     * EfiReservedMemoryType placeholders ..., zero-filled" and _DSD carries
+     * ntasp,preboot-handoff-present = 0. Firmware documents the intended
+     * outcome as "the driver's blob validator will reject them and stop, which
+     * is the intended, non-destructive outcome" -- which is only true if the
+     * rejection happens where fail-open still applies.
+     *
+     * Checking here makes that true, and is strictly safer than checking
+     * later: when the driver already knows it cannot supply initdata it never
+     * starts the ASC CPU, never builds context-0 UAT, and never hands the
+     * firmware peer a DMA-capable mapping it would then have to prove it took
+     * back. The gate itself is NOT weakened -- an all-zero payload is still
+     * rejected; it is only detected earlier.
+     */
+    rc = ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(
+        Dev->HwDataABase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
+        Dev->HwDataBBase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+        Dev->HwGlobalsBase, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+    if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: calibration blobs rejected before ASC start "
+                   "(rc=%d): hwdata_a=%p hwdata_b=%p globals=%p. If _DSD says "
+                   "ntasp,preboot-handoff-present=0 these are firmware "
+                   "placeholders and this stop is expected -- HwDataA/HwDataB/"
+                   "Globals must be built at runtime from the /arm-io/sgx "
+                   "perf tables. No hardware was started; the device starts "
+                   "without firmware and Windows keeps rendering on WARP.\n",
+                   rc, Dev->HwDataABase, Dev->HwDataBBase,
+                   Dev->HwGlobalsBase);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    AgxkmdFirmwareStepReached(Dev,
+                              APPLE_AGX_GPU_FW_STEP_CALIBRATION_ACCEPTED);
+
+    /*
+     * THE MAILBOX INTERRUPT AND A *COMPLETED* BOOT ARE ONE OWNERSHIP UNIT.
+     *
+     * 0.7.0.0 creates the WDFINTERRUPT in EvtDevicePrepareHardware and only
+     * when the mailbox is genuinely serviceable, so that a fail-open start
+     * never leaves AIC line 1146 connected to a powered-down ASC (see
+     * device.c). The converse must hold too: finishing the boot with no
+     * interrupt object means firmware would post I2A messages that nothing
+     * ever drains, and the ASC-v4 mailbox has no ack register other than the
+     * drain -- the level line would assert and stay asserted forever.
+     *
+     * THE BOUNDARY IS THE COMPLETED BOOT, NOT THE ASC START. Every step below
+     * is synchronous MMIO/DRAM polling on this thread; none of them needs the
+     * ISR, and the ISR could not help even if it were connected, because
+     * AgxkmdEvtInterruptIsr self-gates on Dev->FirmwareBooted (completion.c)
+     * which is not set until the very last line of this function. So a run
+     * that AgxMaxFirmwareStep stops short of DEVCTRL_INITIALIZED never wants
+     * an interrupt object at all, and PrepareHardware is asked not to create
+     * one -- which is also what lets such a run fail OPEN and reach Started
+     * instead of code 10.
+     *
+     * PrepareHardware evaluates the identical two-part predicate (the
+     * calibration validator above plus this gate query), so on any coherent
+     * boot both are true or both are false; this test is what makes that a
+     * checked invariant instead of a comment.
+     */
+    completingBoot = ntasi_agx_start_stage_gate_allows(
+        &Dev->FirmwareStepGate,
+        (uint32_t)APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED);
+    if (completingBoot && Dev->MailboxInterrupt == NULL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: refusing to complete firmware boot with no "
+                   "mailbox interrupt object; nothing would ever drain I2A "
+                   "and the level line could not be deasserted. No hardware "
+                   "was started.\n");
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    /*
+     * NOTHING HAS BEEN STARTED YET, so this gated stop may return directly.
+     * Every gated stop AFTER this point goes through AgxkmdFirmwareBootFail()
+     * instead, because from ASC-start onward there is a live coprocessor peer
+     * and only that path proves it stopped (rtkit.c: ntasi_asc_cpu_stop plus a
+     * CPU-control readback, which needs no mailbox and no interrupt).
+     */
+    if (!AgxkmdFirmwareStepAllowed(Dev, APPLE_AGX_GPU_FW_STEP_ASC_STARTED))
+        return STATUS_NOT_SUPPORTED;
+
+    status = AgxkmdRtkitPlatformStartAsc(Dev);
+    if (!NT_SUCCESS(status) && Dev->AscCpuStarted)
+        return AgxkmdFirmwareBootFail(Dev, status, "ASC-start");
+    if (!NT_SUCCESS(status))
+        return status;
+    AgxkmdFirmwareStepReached(Dev, APPLE_AGX_GPU_FW_STEP_ASC_STARTED);
+
+    if (!AgxkmdFirmwareStepAllowed(Dev,
+                                   APPLE_AGX_GPU_FW_STEP_KERNEL_UAT_READY))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:context-0-UAT");
+    status = AgxkmdUatKernelInitialize(
+        Dev, Dev->KernelTtbr1Va, Dev->KernelTtbr1Pa,
+        Dev->KernelTtbr1Length);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "context-0-UAT");
+    AgxkmdFirmwareStepReached(Dev, APPLE_AGX_GPU_FW_STEP_KERNEL_UAT_READY);
+
+    if (!AgxkmdFirmwareStepAllowed(
+            Dev, APPLE_AGX_GPU_FW_STEP_RTKIT_PLATFORM_READY))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:RTKit-platform");
+    status = AgxkmdRtkitPlatformInitialize(Dev);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "RTKit-platform");
+    AgxkmdFirmwareStepReached(Dev,
+                              APPLE_AGX_GPU_FW_STEP_RTKIT_PLATFORM_READY);
+
+    /* Current Asahi publishes every channel and queues DeviceControl
+     * Initialize before starting RTKit and transferring initdata ownership. */
+    if (!AgxkmdFirmwareStepAllowed(Dev,
+                                   APPLE_AGX_GPU_FW_STEP_INITDATA_BUILT))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:initdata-instantiate");
+    status = AgxkmdInitdataInstantiate(Dev);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "initdata-instantiate");
+    AgxkmdFirmwareStepReached(Dev, APPLE_AGX_GPU_FW_STEP_INITDATA_BUILT);
+
+    if (!AgxkmdFirmwareStepAllowed(Dev,
+                                   APPLE_AGX_GPU_FW_STEP_HEAP_RUNTIME_READY))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:heap-runtime");
+    status = AgxkmdHeapRuntimeInitialize(Dev);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "heap-runtime");
+    AgxkmdFirmwareStepReached(Dev,
+                              APPLE_AGX_GPU_FW_STEP_HEAP_RUNTIME_READY);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+               "AppleAgxGpu: complete G14X/V13.5 initdata root DVA "
+               "0x%llx\n",
+               Dev->InitdataPlan
+                   .allocations[NTASI_AGX_INITDATA_ALLOC_ROOT].dva);
+
+    if (!AgxkmdFirmwareStepAllowed(Dev, APPLE_AGX_GPU_FW_STEP_RTKIT_BOOTED))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:RTKit-boot");
+    rc = ntasi_agx_rtkit_transport_boot(&Dev->RtkitTransport);
+    status = AgxkmdRtkitStatusToNtStatus(rc);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "RTKit-boot");
+    AgxkmdFirmwareStepReached(Dev, APPLE_AGX_GPU_FW_STEP_RTKIT_BOOTED);
+
+    if (!AgxkmdFirmwareStepAllowed(
+            Dev, APPLE_AGX_GPU_FW_STEP_GFX_ENDPOINT_STARTED))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:GFX-endpoint");
+    rc = ntasi_agx_rtkit_transport_start_endpoint(
+        &Dev->RtkitTransport, NTASI_AGX_EP_FIRMWARE);
+    status = AgxkmdRtkitStatusToNtStatus(rc);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "GFX-endpoint");
+    AgxkmdFirmwareStepReached(Dev,
+                              APPLE_AGX_GPU_FW_STEP_GFX_ENDPOINT_STARTED);
+
+    if (!AgxkmdFirmwareStepAllowed(
+            Dev, APPLE_AGX_GPU_FW_STEP_DOORBELL_ENDPOINT_STARTED))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:doorbell-endpoint");
+    rc = ntasi_agx_rtkit_transport_start_endpoint(
+        &Dev->RtkitTransport, NTASI_AGX_EP_DOORBELL);
+    status = AgxkmdRtkitStatusToNtStatus(rc);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "doorbell-endpoint");
+    AgxkmdFirmwareStepReached(
+        Dev, APPLE_AGX_GPU_FW_STEP_DOORBELL_ENDPOINT_STARTED);
+
+    /*
+     * THE LAST STOP BEFORE FIRMWARE OWNS THE GRAPH. Gating here leaves the
+     * whole initdata graph built, mapped and verifiable with the RTKit
+     * handshake complete, and firmware still unable to touch any of it.
+     */
+    if (!AgxkmdFirmwareStepAllowed(Dev, APPLE_AGX_GPU_FW_STEP_INIT_SENT))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:GFX-INIT");
+    rc = ntasi_agx_rtkit_transport_send(
+        &Dev->RtkitTransport, NTASI_AGX_EP_FIRMWARE,
+        ntasi_agx_msg_init(
+            Dev->InitdataPlan
+                .allocations[NTASI_AGX_INITDATA_ALLOC_ROOT].dva));
+    status = AgxkmdRtkitStatusToNtStatus(rc);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "GFX-INIT");
+    /* INIT is the ownership-transfer boundary. Every failure after this
+     * point must quiesce RTKit before initdata pages can be unmapped. */
+    Dev->InitdataPublishedToFirmware = TRUE;
+    AgxkmdFirmwareStepReached(Dev, APPLE_AGX_GPU_FW_STEP_INIT_SENT);
+
+    if (!AgxkmdFirmwareStepAllowed(
+            Dev, APPLE_AGX_GPU_FW_STEP_DEVCTRL_DOORBELL_SENT))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:DevCtrl-doorbell");
+    rc = ntasi_agx_rtkit_transport_send(
+        &Dev->RtkitTransport, NTASI_AGX_EP_DOORBELL,
+        ntasi_agx_msg_doorbell(NTASI_AGX_DOORBELL_DEVCTRL));
+    status = AgxkmdRtkitStatusToNtStatus(rc);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "DevCtrl-doorbell");
+    AgxkmdFirmwareStepReached(Dev,
+                              APPLE_AGX_GPU_FW_STEP_DEVCTRL_DOORBELL_SENT);
+
+    if (!AgxkmdFirmwareStepAllowed(
+            Dev, APPLE_AGX_GPU_FW_STEP_KICKFW_DOORBELL_SENT))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:KickFW-doorbell");
+    rc = ntasi_agx_rtkit_transport_send(
+        &Dev->RtkitTransport, NTASI_AGX_EP_DOORBELL,
+        ntasi_agx_msg_doorbell(NTASI_AGX_DOORBELL_KICKFW));
+    status = AgxkmdRtkitStatusToNtStatus(rc);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "KickFW-doorbell");
+    AgxkmdFirmwareStepReached(Dev,
+                              APPLE_AGX_GPU_FW_STEP_KICKFW_DOORBELL_SENT);
+
+    /* No gate query here: reaching this line means the gate already allowed
+     * DEVCTRL_INITIALIZED (it is monotone, and KICKFW is its predecessor), so
+     * the mailbox-interrupt invariant checked above holds. */
+    status = AgxkmdWaitForDeviceControlInitialize(Dev);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "DevCtrl-initialize");
+    AgxkmdFirmwareStepReached(Dev,
+                              APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED);
+    Dev->FirmwareBooted = TRUE;
+    return STATUS_SUCCESS;
+}
+
+VOID
+AgxkmdFirmwareShutdown(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    NTSTATUS status;
+    NTSTATUS uatStatus;
+
+    if (Dev == NULL)
+        return;
+    Dev->FirmwareBooted = FALSE;
+    if (Dev->AscCpuStarted || Dev->RtkitInitialized) {
+        status = AgxkmdRtkitPlatformShutdown(
+            Dev, Dev->RtkitTransport.rtkit.booted ? TRUE : FALSE);
+        if (!NT_SUCCESS(status)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: firmware shutdown retained live RTKit "
+                       "resources: 0x%08lx\n", (ULONG)status);
+            return;
+        }
+    }
+    status = AgxkmdHeapRuntimeShutdown(Dev);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: firmware shutdown retained heap mappings: "
+                   "0x%08lx\n", (ULONG)status);
+        return;
+    }
+    status = AgxkmdInitdataRelease(Dev);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: firmware shutdown retained initdata "
+                   "mappings: 0x%08lx\n", (ULONG)status);
+        return;
+    }
+    if (Dev->KernelUatReady) {
+        uatStatus = AgxkmdUatKernelShutdown(Dev);
+        if (!NT_SUCCESS(uatStatus)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: firmware shutdown retained context-0 "
+                       "page tables: 0x%08lx\n", (ULONG)uatStatus);
+        }
+    }
+}

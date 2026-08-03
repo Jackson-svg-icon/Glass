@@ -1,0 +1,375 @@
+/* SPDX-License-Identifier: MIT */
+#include "AppleBcmWifiCore.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int g_failures;
+
+#define CHECK(cond, msg)                                                    \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); \
+            g_failures++;                                                   \
+        }                                                                   \
+    } while (0)
+
+static void
+TestSyntheticBarClassify(void)
+{
+    uint32_t lengths[2];
+    size_t bar0, bar2;
+
+    lengths[0] = APPLE_BCM_WIFI_SYNTHETIC_BAR0_SIZE;
+    lengths[1] = APPLE_BCM_WIFI_SYNTHETIC_BAR2_SIZE;
+    CHECK(AppleBcmWifiClassifySyntheticBars(lengths, 2, &bar0, &bar2) == 1 &&
+              bar0 == 0 && bar2 == 1,
+          "synthetic bars classify in natural order");
+
+    lengths[0] = APPLE_BCM_WIFI_SYNTHETIC_BAR2_SIZE;
+    lengths[1] = APPLE_BCM_WIFI_SYNTHETIC_BAR0_SIZE;
+    CHECK(AppleBcmWifiClassifySyntheticBars(lengths, 2, &bar0, &bar2) == 1 &&
+              bar0 == 1 && bar2 == 0,
+          "synthetic bars classify in reversed order");
+
+    lengths[0] = APPLE_BCM_WIFI_SYNTHETIC_BAR0_SIZE;
+    lengths[1] = APPLE_BCM_WIFI_SYNTHETIC_BAR0_SIZE;
+    CHECK(AppleBcmWifiClassifySyntheticBars(lengths, 2, &bar0, &bar2) == 0,
+          "two identical BAR0-sized resources are rejected");
+
+    CHECK(AppleBcmWifiClassifySyntheticBars(NULL, 2, &bar0, &bar2) == 0,
+          "NULL lengths rejected");
+    CHECK(AppleBcmWifiClassifySyntheticBars(lengths, 3, &bar0, &bar2) == 0,
+          "wrong resource count rejected");
+}
+
+static void
+TestPhysicalBarClassify(void)
+{
+    uint32_t lengths[2];
+    size_t bar0, bar2;
+
+    /*
+     * MEASURED GEOMETRY. The J414s WiFi function's BARs were sized on live
+     * hardware by writing all-ones and reading back the mask: BAR0 = 64 KiB,
+     * BAR2 = 16 MiB. The classifier must accept exactly this, which the
+     * previous exact-match-against-32-KiB version did not -- it would have
+     * rejected the real device. This case is the regression pin for that bug.
+     */
+    lengths[0] = APPLE_BCM_WIFI_PHYSICAL_BAR0_MEASURED_SIZE;
+    lengths[1] = APPLE_BCM_WIFI_PHYSICAL_BAR2_MEASURED_SIZE;
+    CHECK(AppleBcmWifiClassifyPhysicalBars(lengths, 2, &bar0, &bar2) == 1 &&
+              bar0 == 0 && bar2 == 1,
+          "the measured J414s geometry (64 KiB BAR0 / 16 MiB BAR2) classifies");
+
+    /* Re-derive the measured sizes rather than trusting the macros: 64 KiB and
+     * 16 MiB, stated as arithmetic. */
+    CHECK(APPLE_BCM_WIFI_PHYSICAL_BAR0_MEASURED_SIZE == 64u * 1024u,
+          "measured BAR0 size must be 64 KiB");
+    CHECK(APPLE_BCM_WIFI_PHYSICAL_BAR2_MEASURED_SIZE == 16u * 1024u * 1024u,
+          "measured BAR2 size must be 16 MiB");
+    /* The measured BAR0 must cover every register the driver touches. */
+    CHECK(APPLE_BCM_WIFI_PHYSICAL_BAR0_MEASURED_SIZE >=
+              APPLE_BCM_WIFI_PHYSICAL_BAR0_REQUIRED_SIZE,
+          "measured BAR0 must cover the highest register offset used");
+    /* And the highest offset is the 64-bit MAILBOXMASK, 0xc34, plus its width,
+     * reached through the latched PCIe2 window at BAR0 + offset. Re-derived
+     * here so a change to either constant is caught. */
+    CHECK(APPLE_BCM_WIFI_PHYSICAL_BAR0_REQUIRED_SIZE >= 0x0c34u + 4u,
+          "required BAR0 size must cover MAILBOXMASK at 0xc34");
+
+    /*
+     * Classification is by SIZE, not resource-list position: the register
+     * aperture is always the smaller of the two. Reversing the list must
+     * therefore still classify correctly rather than being rejected -- the
+     * driver has no business depending on the PCI bus driver's ordering.
+     */
+    lengths[0] = APPLE_BCM_WIFI_PHYSICAL_BAR2_MEASURED_SIZE;
+    lengths[1] = APPLE_BCM_WIFI_PHYSICAL_BAR0_MEASURED_SIZE;
+    CHECK(AppleBcmWifiClassifyPhysicalBars(lengths, 2, &bar0, &bar2) == 1 &&
+              bar0 == 1 && bar2 == 0,
+          "a reversed resource list still classifies by size");
+
+    /* The historical 32 KiB BAR0 remains acceptable: it still covers every
+     * register used, so rejecting it would be gratuitous. */
+    lengths[0] = 0x8000u;
+    lengths[1] = APPLE_BCM_WIFI_PHYSICAL_BAR2_MEASURED_SIZE;
+    CHECK(AppleBcmWifiClassifyPhysicalBars(lengths, 2, &bar0, &bar2) == 1,
+          "a 32 KiB BAR0 is still accepted (it covers every register used)");
+
+    /* A BAR0 too small to hold the mailbox registers must be refused, because
+     * the driver would otherwise read outside the aperture. */
+    lengths[0] = 0x1000u;
+    lengths[1] = APPLE_BCM_WIFI_PHYSICAL_BAR2_MEASURED_SIZE;
+    CHECK(AppleBcmWifiClassifyPhysicalBars(lengths, 2, &bar0, &bar2) == 0,
+          "a BAR0 too small for the mailbox registers is rejected");
+
+    lengths[0] = APPLE_BCM_WIFI_PHYSICAL_BAR0_MEASURED_SIZE;
+    lengths[1] = 0x10u; /* absurdly small TCM aperture */
+    CHECK(AppleBcmWifiClassifyPhysicalBars(lengths, 2, &bar0, &bar2) == 0,
+          "implausibly small BAR2 is rejected");
+
+    lengths[0] = APPLE_BCM_WIFI_PHYSICAL_BAR0_MEASURED_SIZE;
+    lengths[1] = 0x10000000u; /* implausibly large TCM aperture */
+    CHECK(AppleBcmWifiClassifyPhysicalBars(lengths, 2, &bar0, &bar2) == 0,
+          "implausibly large BAR2 is rejected");
+
+    /* Two equal lengths are unclassifiable and must be refused rather than
+     * guessed. */
+    lengths[0] = APPLE_BCM_WIFI_PHYSICAL_BAR0_MEASURED_SIZE;
+    lengths[1] = APPLE_BCM_WIFI_PHYSICAL_BAR0_MEASURED_SIZE;
+    CHECK(AppleBcmWifiClassifyPhysicalBars(lengths, 2, &bar0, &bar2) == 0,
+          "two equally-sized apertures are rejected, not guessed");
+}
+
+/*
+ * The BCM4388 firmware RAM window must fit inside the measured BAR2. This is
+ * the cross-check that makes the m1n1-derived SRAM_BASE/SRAM_SIZE constants
+ * safe to use: they are a hardware observation from a tracer, and this proves
+ * they are at least self-consistent with the aperture the PCI bus driver
+ * actually assigns. Arithmetic is re-derived rather than asserted.
+ */
+static void
+TestFirmwareRamWindowFitsBar2(void)
+{
+    const uint32_t ramBase = 0x200000u;   /* m1n1 WLANBackplane4388.SRAM_BASE */
+    const uint32_t ramSize = 0x2e0000u;   /* m1n1 WLANBackplane4388.SRAM_SIZE */
+
+    CHECK(ramBase + ramSize == 0x4e0000u,
+          "the 4388 RAM window ends at 0x4e0000");
+    CHECK(APPLE_BCM_WIFI_PHYSICAL_BAR2_MEASURED_SIZE >= ramBase + ramSize,
+          "the 4388 RAM window must fit inside the measured 16 MiB BAR2");
+    /* It must NOT fit in the old, smaller apertures this project once assumed,
+     * which is why the measurement mattered. */
+    CHECK(0x200000u < ramBase + ramSize,
+          "a 2 MiB BAR2 would not have held the RAM window");
+}
+
+/*
+ * BCM4388 chipid decode. MEASURED on the target: ChipCommon chipid reads
+ * 0x10044388 once the BAR0 window is pointed at SI_ENUM_BASE. Decoded per
+ * brcmfmac's CID masks (chip = bits[15:0], rev = bits[19:16]) that is chip
+ * 0x4388 revision 4, and the project's rev<=3 => 'B' / rev>=4 => 'C'
+ * threshold makes it BCM4388 C0.
+ *
+ * This also pins the method note that nearly misled the hardware session: a
+ * read taken WITHOUT setting the window returned 0x00018216, whose low 16 bits
+ * (0x8216) are not a plausible Broadcom part number. The revision-letter
+ * function must reject that rather than produce a letter for it.
+ */
+static void
+TestChipIdDecode(void)
+{
+    char letter = 0;
+
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x10044388u, &letter) == 1 &&
+              letter == 'C',
+          "measured chipid 0x10044388 decodes as BCM4388 C0");
+    CHECK((0x10044388u & 0xffffu) == 0x4388u,
+          "chip field of the measured chipid is 0x4388");
+    CHECK(((0x10044388u >> 16) & 0xfu) == 4u,
+          "revision field of the measured chipid is 4");
+
+    letter = 0;
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x00018216u, &letter) == 0,
+          "the unwindowed misread 0x00018216 is refused, not decoded");
+
+    /* A rev-3 part would be B0; the staged Tokara firmware set has no B0 .ptb,
+     * so this boundary is load-bearing for firmware selection. */
+    letter = 0;
+    CHECK(AppleBcmWifiWifiRevisionLetter(0x10034388u, &letter) == 1 &&
+              letter == 'B',
+          "revision 3 decodes as BCM4388 B0");
+}
+
+static void
+TestSharedInfoParse(void)
+{
+    uint8_t tcm[256];
+    APPLE_BCM_WIFI_SHARED_INFO info;
+
+    memset(tcm, 0, sizeof(tcm));
+    /* version 7, DMA index + 2-byte index flags set. */
+    tcm[0] = 7u | 0x00u; /* flags low byte = version */
+    tcm[2] = 0x01u;      /* DMA_INDEX bit (0x10000) high byte of word */
+    tcm[4] = 0x00u;
+    /* DMA_INDEX = 0x10000 -> byte offset 2 bit0; DMA_2B_INDEX = 0x100000 ->
+     * byte offset 2 bit4. Set both. */
+    tcm[2] = 0x11u;
+    tcm[34] = 0x05u; /* MaxReceiveBufferPosts = 5 (LE16) */
+    tcm[36] = 0x40u; /* ReceiveDataOffset low byte */
+    tcm[40] = 0x10u; /* HostToDeviceMailboxAddress */
+    tcm[44] = 0x20u; /* DeviceToHostMailboxAddress */
+    tcm[48] = 0x30u; /* RingInfoAddress */
+
+    CHECK(AppleBcmWifiParseSharedInfo(tcm, sizeof(tcm), 0x1000u, 0x1000u,
+                                      &info) == 1,
+          "shared info parses at TcmBase == SharedAddress");
+    CHECK(info.Version == 7, "shared info version decodes");
+    CHECK(info.MaxReceiveBufferPosts == 5, "max rx buf posts decodes");
+    CHECK(info.DmaIndexSize == 2, "2-byte DMA index size decodes");
+    CHECK(info.RingInfoAddress == 0x30u, "ring info address decodes");
+
+    CHECK(AppleBcmWifiParseSharedInfo(tcm, sizeof(tcm), 0x2000u, 0x1000u,
+                                      &info) == 0,
+          "SharedAddress below TcmBase is rejected");
+    CHECK(AppleBcmWifiParseSharedInfo(tcm, 8, 0x1000u, 0x1000u, &info) == 0,
+          "truncated TCM buffer is rejected");
+
+    tcm[0] = 99u; /* out-of-range version */
+    CHECK(AppleBcmWifiParseSharedInfo(tcm, sizeof(tcm), 0x1000u, 0x1000u,
+                                      &info) == 0,
+          "out-of-range shared version is rejected");
+}
+
+static void
+TestIoctlRequestCompletion(void)
+{
+    APPLE_BCM_WIFI_IOCTL_REQUEST request;
+    APPLE_BCM_WIFI_IOCTL_COMPLETION completion;
+    uint16_t firmwareStatus = 0xffffu;
+    uint16_t responseLength = 0xffffu;
+    uint32_t responseBufferId = 0xffffffffu;
+
+    AppleBcmWifiBuildIoctlRequest(&request, APPLE_BCM_WIFI_IOCTL_REQ_PKTID, 3,
+                                  1, 0x123456789ABCDEF0ULL, 0, 13);
+    CHECK(request.Header.Type == APPLE_BCM_WIFI_MSG_IOCTL_PTR_REQUEST,
+          "ioctl request header type set");
+    CHECK(request.Header.RequestId == APPLE_BCM_WIFI_IOCTL_REQ_PKTID,
+          "ioctl request id is the fixed BRCMF_IOCTL_REQ_PKTID sentinel");
+    CHECK(request.BufferAddress.Low == 0x9ABCDEF0u &&
+              request.BufferAddress.High == 0x12345678u,
+          "ioctl request buffer address split correctly");
+
+    /*
+     * The completion's request_id is the IOCTLRESP BUFFER's pktid, not the
+     * request's -- msgbuf.c:456 sends the fixed sentinel 0xFFFE on the
+     * request and msgbuf.c:866 reads the completion's request_id back as
+     * ioctl_resp_pktid. A completion whose request_id is nothing like the
+     * request's must therefore still match on transaction id alone.
+     */
+    memset(&completion, 0, sizeof(completion));
+    completion.Header.Type = APPLE_BCM_WIFI_MSG_IOCTL_COMPLETE;
+    completion.Header.RequestId = 0x2a; /* a response-buffer pktid */
+    completion.TransactionId = 3;
+    completion.Completion.Status = 0;
+    completion.ResponseLength = 13;
+    CHECK(AppleBcmWifiParseIoctlCompletion(&completion, 3, &firmwareStatus,
+                                           &responseLength,
+                                           &responseBufferId) == 1,
+          "a completion whose request id is a response-buffer pktid matches");
+    CHECK(firmwareStatus == 0 && responseLength == 13,
+          "completion firmware status/response length decode");
+    CHECK(responseBufferId == 0x2a,
+          "the completion's request id is reported as the response buffer id");
+
+    CHECK(AppleBcmWifiParseIoctlCompletion(&completion, 4, NULL, NULL,
+                                           NULL) == 0,
+          "mismatched transaction id rejected");
+    completion.Header.Type = APPLE_BCM_WIFI_MSG_IOCTL_PTR_REQUEST;
+    CHECK(AppleBcmWifiParseIoctlCompletion(&completion, 3, NULL, NULL,
+                                           NULL) == 0,
+          "a non-completion message type is rejected");
+}
+
+static void
+TestResponseBufferPost(void)
+{
+    APPLE_BCM_WIFI_RESPONSE_BUFFER_POST post;
+
+    AppleBcmWifiBuildResponseBufferPost(
+        &post, APPLE_BCM_WIFI_MSG_EVENT_BUF_POST, 42, 0x100000200ULL, 2048);
+    CHECK(post.Header.Type == APPLE_BCM_WIFI_MSG_EVENT_BUF_POST,
+          "response buffer post type set");
+    CHECK(post.Header.RequestId == 42, "response buffer post request id set");
+    CHECK(post.HostBufferLength == 2048, "response buffer post length set");
+    CHECK(post.HostBufferAddress.Low == 0x00000200u &&
+              post.HostBufferAddress.High == 0x00000001u,
+          "response buffer post address split correctly");
+}
+
+static void
+TestRingInfoParse(void)
+{
+    uint8_t tcm[128];
+    APPLE_BCM_WIFI_RING_INFO info;
+    size_t i;
+
+    memset(tcm, 0, sizeof(tcm));
+    for (i = 0; i < sizeof(APPLE_BCM_WIFI_RING_INFO); i++)
+        tcm[0x40 + i] = (uint8_t)(i + 1);
+
+    CHECK(AppleBcmWifiParseRingInfo(tcm, sizeof(tcm), 0x1000u, 0x1040u,
+                                    &info) == 1,
+          "ring info parses at a nonzero offset");
+    CHECK(info.RingMemoryAddress == 0x04030201u,
+          "ring info first LE32 field decodes");
+    CHECK(AppleBcmWifiParseRingInfo(tcm, 4, 0x1000u, 0x1040u, &info) == 0,
+          "truncated ring info buffer is rejected");
+}
+
+static void
+TestRingLayout(void)
+{
+    struct apple_bcm_wifi_ring_layout layout[APPLE_BCM_WIFI_COMMON_RING_COUNT];
+
+    AppleBcmWifiGetCommonRingLayout(layout);
+    CHECK(layout[APPLE_BCM_WIFI_RING_H2D_CONTROL_SUBMIT].max_items == 64,
+          "H2D control submit depth");
+    CHECK(AppleBcmWifiRingItemSize(
+              &layout[APPLE_BCM_WIFI_RING_D2H_TX_COMPLETE], 5) == 16,
+          "pre-v7 TX complete item size is 16");
+    CHECK(AppleBcmWifiRingItemSize(
+              &layout[APPLE_BCM_WIFI_RING_D2H_TX_COMPLETE], 7) == 24,
+          "v7 TX complete item size is 24");
+    CHECK(AppleBcmWifiRingItemSize(
+              &layout[APPLE_BCM_WIFI_RING_D2H_RX_COMPLETE], 6) == 32,
+          "pre-v7 RX complete item size is 32");
+    CHECK(AppleBcmWifiRingItemSize(
+              &layout[APPLE_BCM_WIFI_RING_D2H_RX_COMPLETE], 7) == 40,
+          "v7 RX complete item size is 40");
+}
+
+static void
+TestFlowRingIdStart(void)
+{
+    /*
+     * BRCMF_H2D_MSGRING_FLOWRING_IDSTART == 2 (brcmfmac bus.h:17): flow ring
+     * ids continue the H2D SUBMISSION ring numbering (control-submit 0,
+     * rxpost-submit 1), not the combined 5-ring common numbering. This test
+     * previously asserted 5, which is why the wrong value survived review.
+     *
+     * The equality with the H2D index-slot class is the load-bearing part:
+     * pcie.c:1356-1371 gives flow ring i the write-index slot at
+     * `h2d_w_idx_ptr + (2 + i) * idx_offset`, so id and slot are the same
+     * number and a driver that disagrees posts TX into a ring the firmware
+     * is not watching.
+     */
+    CHECK(APPLE_BCM_WIFI_FLOWRING_ID_START == 2,
+          "flow ring ids start at BRCMF_H2D_MSGRING_FLOWRING_IDSTART (2)");
+    CHECK(APPLE_BCM_WIFI_FLOWRING_ID_START ==
+              APPLE_BCM_WIFI_H2D_COMMON_RING_COUNT,
+          "the flow ring's id equals its H2D write-index slot");
+}
+
+int
+main(void)
+{
+    TestSyntheticBarClassify();
+    TestPhysicalBarClassify();
+    TestFirmwareRamWindowFitsBar2();
+    TestChipIdDecode();
+    TestSharedInfoParse();
+    TestIoctlRequestCompletion();
+    TestResponseBufferPost();
+    TestRingInfoParse();
+    TestRingLayout();
+    TestFlowRingIdStart();
+
+    if (g_failures != 0) {
+        fprintf(stderr, "%d failure(s)\n", g_failures);
+        return 1;
+    }
+    printf("AppleBcmWifiCoreTests: all tests passed\n");
+    return 0;
+}

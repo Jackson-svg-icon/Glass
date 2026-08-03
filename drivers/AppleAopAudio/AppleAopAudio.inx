@@ -1,0 +1,84 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleAopAudio -- J414s (M2 Pro / T6020) internal PDM microphone array.
+;
+; Unlike AppleMcaAudio, this driver DOES publish an audio endpoint, so its Class
+; is MEDIA rather than System.  The endpoint is CAPTURE ONLY: the ACX circuit is
+; created with AcxCircuitTypeCapture and there is no render pin anywhere in the
+; binary.  Installing it cannot make a sound.
+;
+; The circuit is only created once the AOP coprocessor has answered and the PDM
+; front end has been configured.  A boot on which the coprocessor does not come
+; up, or on which aop_dart is translating rather than bypassing, leaves the
+; device started with telemetry available and NO microphone published -- which
+; is deliberate: a capture endpoint that returns silence would be selected as
+; the default microphone and would fail with no error anywhere.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = MEDIA
+ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 07/30/2026,0.1.0.0
+CatalogFile = AppleAopAudio.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAopAudio.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleAopAudio.DeviceDesc% = AppleAopAudio_Install, ACPI\NTAS0081
+
+[AppleAopAudio_Install.NT]
+Include = ks.inf,wdmaudio.inf
+Needs = KS.Registration,WDMAUDIO.Registration
+CopyFiles = DriverCopyFiles
+
+[DriverCopyFiles]
+AppleAopAudio.sys
+
+[AppleAopAudio_Install.NT.Services]
+AddService = AppleAopAudio, %SPSVCINST_ASSOCSERVICE%, AppleAopAudio_Service
+
+[AppleAopAudio_Service]
+DisplayName = %AppleAopAudio.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleAopAudio.sys
+
+; BootPolicy selects how the driver treats the AOP coprocessor's state:
+;   0 AUTO          read CPU_CONTROL and decide (default)
+;   1 FORCE_ATTACH  never write CPU_CONTROL or the bootargs
+;   2 FORCE_COLD    always patch the bootargs and set CPU_RUN
+;   3 PROBE_ONLY    take the five measurements, write nothing, stop
+;
+; AUTO is shipped.  PROBE_ONLY is the setting for the one boot that answers
+; "was the AOP already running when Windows started?" with certainty; see
+; drivers/AppleAopAudio/README.md, "The two open questions".
+[AppleAopAudio_Install.NT.AddReg]
+HKR,, BootPolicy, %REG_DWORD%, 0
+
+[AppleAopAudio_Install.NT.Wdf]
+KmdfService = AppleAopAudio, AppleAopAudio_Wdf
+
+[AppleAopAudio_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+REG_DWORD = 0x00010001
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple AOP audio driver"
+AppleAopAudio.DeviceDesc = "Apple Internal Microphone Array (AOP)"
+AppleAopAudio.ServiceDesc = "Apple AOP microphone array capture driver"

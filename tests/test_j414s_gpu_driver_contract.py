@@ -1,0 +1,375 @@
+import pathlib
+import unittest
+
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+GPU_INF = REPO / "drivers" / "AppleAgxGpu" / "AppleAgxGpu.inx"
+MTP_INF = REPO / "drivers" / "AppleMtpHid" / "AppleMtpHid.inx"
+GPU_DRIVER = REPO / "drivers" / "AppleAgxGpu" / "src" / "driver"
+GPU_BUILD = REPO / "drivers" / "AppleAgxGpu" / "build-macos.sh"
+GPU_PROJECT = REPO / "drivers" / "AppleAgxGpu" / "AppleAgxGpu.vcxproj"
+GPU_RESOURCE_CORE = (
+    REPO / "drivers" / "AppleAgxGpu" / "cores" / "agx-resource-core"
+)
+
+
+def function_body(source: str, name: str) -> str:
+    start = source.index(name)
+    brace = source.index("{", start)
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace:index + 1]
+    raise AssertionError(f"unterminated function {name}")
+
+
+class J414sGpuDriverContractTests(unittest.TestCase):
+    def test_gpu_uses_dedicated_acpi_identity(self):
+        gpu = GPU_INF.read_text(encoding="utf-8")
+        mtp = MTP_INF.read_text(encoding="utf-8")
+
+        self.assertIn("ACPI\\NTAS0023", gpu)
+        self.assertNotIn("ACPI\\NTAS0050", gpu)
+        self.assertIn("ACPI\\NTAS0050", mtp)
+
+    def test_gpu_driver_remains_demand_start(self):
+        gpu = GPU_INF.read_text(encoding="utf-8")
+
+        self.assertIn("StartType      = 3", gpu)
+        self.assertNotIn("StartType      = 0", gpu)
+        self.assertNotIn("StartType      = 1", gpu)
+
+    def test_gpu_dsd_frequency_is_required_before_identity_measurement(self):
+        device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")
+        acpi = (GPU_DRIVER / "acpi.c").read_text(encoding="utf-8")
+        build = GPU_BUILD.read_text(encoding="utf-8")
+        project = GPU_PROJECT.read_text(encoding="utf-8")
+
+        self.assertIn("IOCTL_ACPI_EVAL_METHOD", acpi)
+        self.assertIn("ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE", acpi)
+        self.assertIn("ntasi_agx_dsd_parse_max_frequency", acpi)
+        self.assertIn('"$driver/src/driver/acpi.c"', build)
+        self.assertIn('"$driver/cores/agx-dsd-core/agx_dsd.c"', build)
+        self.assertIn('src\\driver\\acpi.c', project)
+        self.assertIn('cores\\agx-dsd-core\\agx_dsd.c', project)
+        self.assertLess(
+            device.index("AgxkmdAcpiReadMaxFrequency"),
+            device.index("AgxkmdParamsMeasureIdentity"),
+        )
+
+    def test_get_time_uses_source_pinned_architectural_counter(self):
+        params = (GPU_DRIVER / "ioctl_params.c").read_text(
+            encoding="utf-8"
+        )
+        build = GPU_BUILD.read_text(encoding="utf-8")
+        project = GPU_PROJECT.read_text(encoding="utf-8")
+
+        self.assertIn("AGXKMD_ARM64_CNTPCT_EL0", params)
+        self.assertIn("ARM64_CNTFRQ_EL0", params)
+        self.assertIn("NTASI_AGX_T6020_COUNTER_HZ", params)
+        self.assertIn("ntasi_agx_t6020_ticks_to_ns", params)
+        self.assertIn("WdfRequestSetInformation(Request, sizeof(*args))",
+                      params)
+        self.assertNotIn("GET_TIME: read the live GPU timestamp counter",
+                         params)
+        self.assertIn('"$driver/cores/agx-time-core/agx_time.c"', build)
+        self.assertIn('cores\\agx-time-core\\agx_time.c', project)
+
+    def test_gpu_rtkit_platform_path_is_linked_and_fail_closed(self):
+        firmware = (GPU_DRIVER / "firmware.c").read_text(encoding="utf-8")
+        device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")
+        params = (GPU_DRIVER / "ioctl_params.c").read_text(encoding="utf-8")
+        rtkit = (GPU_DRIVER / "rtkit.c").read_text(encoding="utf-8")
+        uat = (GPU_DRIVER / "uat.c").read_text(encoding="utf-8")
+        build = GPU_BUILD.read_text(encoding="utf-8")
+        project = GPU_PROJECT.read_text(encoding="utf-8")
+
+        self.assertIn('"$driver/src/driver/rtkit.c"', build)
+        self.assertIn('src\\driver\\rtkit.c', project)
+        self.assertIn("ntasi_agx_rtkit_transport_boot", firmware)
+        self.assertLess(
+            firmware.index("AgxkmdRtkitPlatformStartAsc"),
+            firmware.index("AgxkmdUatKernelInitialize"),
+        )
+        self.assertLess(
+            firmware.index("AgxkmdUatKernelInitialize"),
+            firmware.index("AgxkmdRtkitPlatformInitialize"),
+        )
+        self.assertIn("Dev->AscCpuStarted = TRUE", rtkit)
+        self.assertIn("ntasi_asc_cpu_running", rtkit)
+        self.assertIn("ntasi_asc_cpu_stop", rtkit)
+        self.assertIn("posted START", rtkit)
+        self.assertEqual(rtkit.count("ntasi_asc_init_variant"), 1)
+        self.assertIn("only handle that can stop", rtkit)
+        self.assertIn("Keep every partial allocation reachable", firmware)
+        self.assertLess(
+            firmware.index("AgxkmdRtkitPlatformShutdown", firmware.index(
+                "AgxkmdFirmwareBootFail"
+            )),
+            firmware.index("AgxkmdHeapRuntimeShutdown", firmware.index(
+                "AgxkmdFirmwareBootFail"
+            )),
+        )
+        self.assertLess(
+            firmware.index("AgxkmdHeapRuntimeShutdown", firmware.index(
+                "AgxkmdFirmwareBootFail"
+            )),
+            firmware.index("AgxkmdInitdataRelease", firmware.index(
+                "AgxkmdFirmwareBootFail"
+            )),
+        )
+        self.assertIn('AgxkmdFirmwareBootFail(Dev, status, "ASC-start")',
+                      firmware)
+        self.assertIn('"context-0-UAT"', firmware)
+        self.assertGreaterEqual(
+            device.count("devCtx->AscCpuStarted"), 3,
+        )
+        self.assertIn("NTASI_AGX_EP_FIRMWARE", firmware)
+        self.assertIn("NTASI_AGX_EP_DOORBELL", firmware)
+        self.assertNotIn("placeholder peer_min", firmware)
+        self.assertIn("MmAllocatePagesForMdlEx", rtkit)
+        self.assertIn("MmNonCached", rtkit)
+        self.assertIn("AgxkmdUatKernelMapPages", rtkit)
+        self.assertIn("AgxkmdUatKernelInitialize", uat)
+        self.assertIn("AgxkmdUatKernelShutdown", uat)
+        self.assertIn("slot->ttb0, 0", uat)
+        self.assertIn("AgxkmdUatTlbiAsid(0)", uat)
+        self.assertIn("NTASI_AGX_UAT_TTBR1", uat)
+        self.assertIn(".os = 1,       /* host-owned", uat)
+        self.assertIn("AgxkmdParamsMeasureIdentity", params)
+        self.assertIn("AGXKMD_SGX_ID_VERSION 0xd04000u", params)
+        self.assertIn("AGXKMD_SGX_CORE_MASKS_G14X 0xe01500u", params)
+        self.assertIn("agxkmd_t6020_params_measured", params)
+        self.assertIn("!Dev->MeasuredParamsValid", params)
+
+        resource = (GPU_RESOURCE_CORE / "agx_resource.c").read_text(
+            encoding="utf-8"
+        )
+        resource_header = (GPU_RESOURCE_CORE / "agx_resource.h").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"$driver/cores/agx-resource-core/agx_resource.c"', build)
+        self.assertIn('cores\\agx-resource-core\\agx_resource.c', project)
+        self.assertIn("ntasi_agx_t6020_resources_validate", device)
+        self.assertIn("memoryCount != NTASI_AGX_RESOURCE_COUNT", device)
+        self.assertIn("interruptCount != 1", device)
+        self.assertIn("NTASI_AGX_RESOURCE_ERR_OVERLAP", resource)
+        self.assertIn("NTASI_AGX_T6020_RECV_NOT_EMPTY_AIC_LINE 1146u",
+                      resource_header)
+
+    def test_kernel_uat_mapping_contract_matches_current_asahi(self):
+        header = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
+        rtkit = (GPU_DRIVER / "rtkit.c").read_text(encoding="utf-8")
+        uat = (GPU_DRIVER / "uat.c").read_text(encoding="utf-8")
+
+        for protection in (
+            "AgxkmdUatKernelFwPrivateRw",
+            "AgxkmdUatKernelFwSharedRw",
+            "AgxkmdUatKernelFwSharedRo",
+            "AgxkmdUatKernelGpuSharedRw",
+        ):
+            self.assertIn(protection, header)
+            self.assertIn(protection, uat)
+        for boundary in (
+            "NTASI_AGX_INITDATA_IOVA_PRIVATE_START",
+            "NTASI_AGX_INITDATA_IOVA_PRIVATE_END",
+            "NTASI_AGX_INITDATA_IOVA_SHARED_START",
+            "NTASI_AGX_INITDATA_IOVA_SHARED_END",
+            "NTASI_AGX_INITDATA_IOVA_SHARED_RO_START",
+            "NTASI_AGX_INITDATA_IOVA_SHARED_RO_END",
+            "NTASI_AGX_RTKIT_DVA_BASE",
+            "NTASI_AGX_RTKIT_DVA_LIMIT",
+            "NTASI_AGX_INITDATA_BUFFER_MGR_LOW",
+            "NTASI_AGX_INITDATA_BUFFER_MGR_HIGH",
+        ):
+            self.assertIn(boundary, uat)
+        self.assertIn("context->Root[NTASI_AGX_UAT_TTBR0]->Pa", uat)
+        self.assertIn("context->Root[NTASI_AGX_UAT_TTBR1]->Pa", uat)
+        self.assertIn("Dev->KernelMappingCount != 0", uat)
+        self.assertIn("AGXKMD_MAX_KERNEL_MAPPINGS", header)
+        self.assertIn("AGXKMD_KERNEL_ALLOCATION_RETRIES", rtkit)
+        self.assertIn("AgxkmdKernelPagesAllocate(Size, FALSE, record)", rtkit)
+
+    def test_initdata_uses_bootloader_calibration_resources(self):
+        device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")
+        firmware = (GPU_DRIVER / "firmware.c").read_text(encoding="utf-8")
+        header = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
+        resource_header = (GPU_RESOURCE_CORE / "agx_resource.h").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("NTASI_AGX_RESOURCE_COUNT = 8", resource_header)
+        for role in (
+            "NTASI_AGX_RESOURCE_HWDATA_A",
+            "NTASI_AGX_RESOURCE_HWDATA_B",
+            "NTASI_AGX_RESOURCE_GLOBALS",
+        ):
+            self.assertIn(role, resource_header)
+            self.assertIn(role, device)
+        self.assertIn("PAGE_READONLY", device)
+        self.assertIn("HwDataABase", header)
+        self.assertIn("HwDataBBase", header)
+        self.assertIn("HwGlobalsBase", header)
+        self.assertIn(
+            "ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate",
+            firmware,
+        )
+        self.assertIn("NTASI_AGX_INITDATA_ALLOC_COUNT", firmware)
+        self.assertIn("KeFlushIoBuffers", firmware)
+        self.assertIn("AgxkmdInitdataRelease", firmware)
+        self.assertIn(
+            "ntasi_agx_initdata_g14x_v13_5_channels_publish", firmware
+        )
+        self.assertIn("ntasi_agx_pack_device_control_initialize", firmware)
+        self.assertIn("NTASI_AGX_DOORBELL_DEVCTRL", firmware)
+        self.assertIn("NTASI_AGX_DOORBELL_KICKFW", firmware)
+        self.assertIn("Dev->InitdataPublishedToFirmware = TRUE", firmware)
+        self.assertIn("AgxkmdWaitForDeviceControlInitialize", firmware)
+        self.assertNotIn('"GFX-INIT-not-sent"', firmware)
+
+    def test_async_submit_detaches_wdf_at_durable_acceptance(self):
+        header = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
+        device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")
+        queue = (GPU_DRIVER / "ioctl_queue.c").read_text(encoding="utf-8")
+        submit = function_body(queue, "AgxkmdIoctlSubmit(")
+        worker = function_body(queue, "AgxkmdEvtSubmissionWorkItem(")
+        complete = function_body(
+            queue, "AgxkmdAsyncSubmissionCompleteHardwareLocked("
+        )
+        complete_wrapper = function_body(
+            queue, "AgxkmdAsyncSubmissionCompleteHardware("
+        )
+
+        self.assertIn("WDFWAITLOCK AsyncWorkerLock", header)
+        self.assertIn("WdfWaitLockCreate(&lockAttrs, &devCtx->AsyncWorkerLock)",
+                      device)
+        self.assertNotIn("WdfRequestMarkCancelableEx(", submit)
+        accept = submit.index("agxkmd_async_accept_uapi(")
+        detach = submit.index("context->Request = NULL")
+        complete_request = submit.index(
+            "WdfRequestComplete(Request, STATUS_SUCCESS)"
+        )
+        self.assertLess(accept, detach)
+        self.assertLess(detach, complete_request)
+        self.assertIn("context->RequestCompleted = TRUE", submit)
+        self.assertIn("requestContext->Submission = NULL", submit)
+
+        # The worker consumes scheduler dependencies, passes only the
+        # original outputs to hardware ownership, and retains the context
+        # until the exact hardware token is terminalized.
+        self.assertIn("workerArgs.in_sync_count = 0", worker)
+        self.assertIn(
+            "&context->Syncs[context->Args.in_sync_count]", worker
+        )
+        enqueue = worker.index("AgxkmdSubmitEnqueue(")
+        publish = worker.index("ntasi_agx_async_worker_publish(")
+        self.assertLess(enqueue, publish)
+        self.assertIn("context->HardwareToken = hardwareToken", worker)
+        self.assertIn("context->HardwarePublished = TRUE", worker)
+        self.assertIn("candidate->HardwareToken == HardwareToken", complete)
+        self.assertIn("context->OutputsTerminated = TRUE", complete)
+        self.assertIn("AgxkmdAsyncTerminal(context, FALSE)", complete)
+        self.assertIn(
+            "WdfWaitLockAcquire(Dev->AsyncWorkerLock", complete_wrapper)
+        self.assertIn(
+            "AgxkmdAsyncSubmissionCompleteHardwareLocked(",
+            complete_wrapper)
+
+
+class D0EntryFailOpenContractTests(unittest.TestCase):
+    """The 0xC000009E / CM_PROB_FAILED_START contract.
+
+    KMDF reports EVERY failed EvtDeviceD0Entry with the constant
+    STATUS_DEVICE_POWER_FAILURE (0xC000009E): see
+    FxPkgPnp::PnpEventHardwareAvailablePowerPolicyFailed() in
+    Windows-Driver-Frameworks
+    (src/framework/shared/irphandlers/pnp/pnpstatemachine.cpp), which calls
+    SetPendingPnpIrpStatus(STATUS_DEVICE_POWER_FAILURE) unconditionally.  So a
+    D0Entry failure is a device START failure whose real cause is erased --
+    which is exactly what the 2026-07-31 boot produced.
+
+    The expected outcome on the current boot chain is NOT a start failure.  Mu
+    publishes hw_data_a/hw_data_b/globals as zero-filled placeholders and says
+    so (_DSD ntasp,preboot-handoff-present = 0); the driver must reject them
+    where its documented fail-open path still applies, i.e. before it starts
+    the ASC CPU, builds context-0 UAT or initializes RTKit.
+    """
+
+    @staticmethod
+    def _code_only(body: str) -> str:
+        # Ordering is a property of the CODE.  The comments in these functions
+        # name the very symbols being ordered, so strip them first.
+        out = []
+        index = 0
+        while index < len(body):
+            start = body.find("/*", index)
+            if start < 0:
+                out.append(body[index:])
+                break
+            out.append(body[index:start])
+            end = body.find("*/", start + 2)
+            index = len(body) if end < 0 else end + 2
+        return "".join(out)
+
+    def setUp(self):
+        self.firmware = (GPU_DRIVER / "firmware.c").read_text(
+            encoding="utf-8")
+        self.device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")
+        self.boot = self._code_only(
+            function_body(self.firmware, "AgxkmdFirmwareBoot("))
+        self.d0entry = function_body(self.device, "AgxkmdEvtDeviceD0Entry(")
+
+    def test_calibration_blobs_are_rejected_before_any_hardware_starts(self):
+        validate = self.boot.index(
+            "ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(")
+        for later in (
+            "AgxkmdRtkitPlatformStartAsc(",
+            "AgxkmdUatKernelInitialize(",
+            "AgxkmdRtkitPlatformInitialize(",
+            "AgxkmdInitdataInstantiate(",
+        ):
+            self.assertLess(
+                validate, self.boot.index(later),
+                f"the placeholder gate must run before {later}")
+
+    def test_the_early_gate_returns_without_the_teardown_path(self):
+        # A return that reached AgxkmdFirmwareBootFail() would have started
+        # hardware; the early gate must not need it.
+        head = self.boot[:self.boot.index("AgxkmdRtkitPlatformStartAsc(")]
+        self.assertIn("STATUS_DEVICE_CONFIGURATION_ERROR", head)
+        self.assertNotIn("AgxkmdFirmwareBootFail(", head)
+
+    def test_the_deep_gate_is_retained_as_defence_in_depth(self):
+        instantiate = function_body(
+            self.firmware, "AgxkmdInitdataInstantiate(")
+        self.assertIn(
+            "ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(",
+            instantiate)
+
+    def test_d0entry_fail_open_still_gates_on_all_four_ownership_flags(self):
+        for flag in (
+            "devCtx->AscCpuStarted",
+            "devCtx->RtkitInitialized",
+            "devCtx->KernelUatReady",
+            "devCtx->InitdataPublishedToFirmware",
+        ):
+            self.assertIn(flag, self.d0entry)
+        self.assertIn("return STATUS_SUCCESS;", self.d0entry)
+
+    def test_every_d0entry_failure_names_itself_before_returning(self):
+        # KMDF erases the status, so each stage must log its own.
+        for stage in (
+            "D0Entry failed at power-up",
+            "D0Entry failed at identity measurement",
+            "D0Entry failing the start",
+            "D0Entry failed at power commit",
+        ):
+            self.assertIn(stage, self.d0entry)
+
+
+if __name__ == "__main__":
+    unittest.main()

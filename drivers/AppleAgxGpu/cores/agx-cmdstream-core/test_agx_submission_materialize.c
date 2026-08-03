@@ -1,0 +1,393 @@
+/* SPDX-License-Identifier: MIT */
+#include "agx_submission_materialize.h"
+#include "agx_cmdstream.h"
+#include "agx_queue_memory.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct fixture {
+    struct ntasi_agx_submit_plan submit;
+    struct ntasi_agx_submission_memory_plan memory;
+    struct ntasi_agx_submission_binding *global;
+    struct ntasi_agx_submission_indexed_binding *vm;
+    struct ntasi_agx_submission_binding tpc;
+    struct ntasi_agx_submission_binding_set *bindings;
+    struct ntasi_agx_queue_reservation reservation;
+    struct ntasi_agx_submission_queue_resources resources;
+    struct ntasi_agx_submission_user_timestamps timestamps[2];
+    uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS];
+    struct ntasi_agx_submission_materialized *result;
+    uint32_t vm_count;
+};
+
+static void check(int condition, const char *what)
+{
+    if (!condition) {
+        printf("agx-submission-materialize: FAIL: %s\n", what);
+        exit(1);
+    }
+}
+
+static uint32_t get_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t get_u64le(const uint8_t *p)
+{
+    return (uint64_t)get_u32le(p) | ((uint64_t)get_u32le(p + 4) << 32);
+}
+
+static uint64_t align_up(uint64_t value, uint64_t alignment)
+{
+    return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
+static struct ntasi_kmd_uapi_cmd_render valid_render(void)
+{
+    struct ntasi_kmd_uapi_cmd_render render;
+
+    memset(&render, 0, sizeof(render));
+    render.vdm_ctrl_stream_base = UINT64_C(0x700000000);
+    render.vertex_helper.binary = 0x98001;
+    render.vertex_helper.cfg = 0x40;
+    render.vertex_helper.data = UINT64_C(0x700010000);
+    render.fragment_helper.binary = 0xa8001;
+    render.fragment_helper.cfg = 0x80;
+    render.fragment_helper.data = UINT64_C(0x700020000);
+    render.isp_scissor_base = UINT64_C(0x700030000);
+    render.isp_dbias_base = UINT64_C(0x700040000);
+    render.isp_oclqry_base = UINT64_C(0x700050000);
+    render.width_px = 1920;
+    render.height_px = 1080;
+    render.layers = 1;
+    render.utile_width_px = 32;
+    render.utile_height_px = 32;
+    render.samples = 1;
+    render.sample_size_B = 4;
+    return render;
+}
+
+static struct ntasi_kmd_uapi_cmd_compute valid_compute(void)
+{
+    struct ntasi_kmd_uapi_cmd_compute compute;
+
+    memset(&compute, 0, sizeof(compute));
+    compute.cdm_ctrl_stream_base = UINT64_C(0x710000000);
+    compute.cdm_ctrl_stream_end = UINT64_C(0x710001000);
+    compute.helper.binary = 0x98001;
+    compute.helper.cfg = 0x40;
+    compute.helper.data = UINT64_C(0x710010000);
+    return compute;
+}
+
+static void allocation_init(struct ntasi_agx_submission_binding *binding,
+                            uint64_t dva, uint64_t size, uint64_t alignment,
+                            uint16_t role, uint16_t command_index,
+                            uint8_t memory_class, uint8_t lifetime)
+{
+    uint64_t reserved = align_up(size, alignment < 0x80 ? 0x80 : alignment);
+
+    binding->dva = align_up(dva, alignment);
+    binding->reserved_size = reserved;
+    binding->size = size;
+    binding->cpu_address = (uintptr_t)aligned_alloc(
+        (size_t)alignment, (size_t)reserved);
+    binding->role = role;
+    binding->command_index = command_index;
+    binding->memory_class = memory_class;
+    binding->lifetime = lifetime;
+    check(binding->cpu_address != 0, "allocate fixture binding");
+    memset((void *)binding->cpu_address, 0, (size_t)reserved);
+}
+
+static struct fixture *fixture_new(void)
+{
+    struct fixture *f = calloc(1, sizeof(*f));
+    struct ntasi_agx_submission_memory_options options;
+    uint64_t global_dva = UINT64_C(0x100000000);
+    uint64_t vm_dva = UINT64_C(0x200000000);
+
+    check(f != NULL, "allocate fixture");
+    f->global = calloc(NTASI_AGX_HEAP_SET_MAX_ALLOCATIONS,
+                       sizeof(*f->global));
+    f->vm = calloc(NTASI_AGX_SUBMISSION_MAX_VM_ALLOCATIONS,
+                   sizeof(*f->vm));
+    f->bindings = calloc(1, sizeof(*f->bindings));
+    f->result = calloc(1, sizeof(*f->result));
+    check(f->global != NULL && f->vm != NULL && f->bindings != NULL &&
+              f->result != NULL,
+          "allocate fixture arrays");
+    for (uint32_t i = 0; i < NTASI_AGX_SUBMIT_MAX_HW_COMMANDS; i++)
+        f->scene_slot[i] = UINT32_MAX;
+
+    f->submit.hardware_command_count = 2;
+    f->submit.commands[0].cmd_type = NTASI_KMD_UAPI_CMD_RENDER;
+    f->submit.commands[0].payload.render = valid_render();
+    f->submit.commands[1].cmd_type = NTASI_KMD_UAPI_CMD_COMPUTE;
+    f->submit.commands[1].payload.compute = valid_compute();
+    f->submit.commands[1].explicit_barrier_mask = 1;
+    f->submit.commands[1].explicit_barrier_index[0] = 1;
+    f->submit.commands[1].explicit_barrier_index[1] =
+        NTASI_KMD_UAPI_BARRIER_NONE;
+    f->submit.command_count[0] = 1;
+    f->submit.command_count[1] = 2;
+    f->submit.command_count[2] = 2;
+    f->submit.event_count[0] = 1;
+    f->submit.event_count[1] = 1;
+    f->submit.event_count[2] = 1;
+
+    memset(&options, 0, sizeof(options));
+    options.measured_clusters = 2;
+    options.init_buffer_mask = 1;
+    check(ntasi_agx_submission_memory_plan_build(
+              &f->submit, &options, &f->memory) ==
+              NTASI_AGX_SUBMISSION_MEMORY_OK,
+          "build mixed allocation plan");
+    for (uint32_t i = 0; i < f->memory.global_count; i++) {
+        const struct ntasi_agx_submission_global_spec *spec =
+            &f->memory.global[i];
+
+        allocation_init(&f->global[i], global_dva, spec->size,
+                        spec->alignment, spec->role, spec->command_index,
+                        spec->heap_class,
+                        NTASI_AGX_MEMORY_LIFETIME_SUBMISSION);
+        global_dva = f->global[i].dva + f->global[i].reserved_size + 0x10000;
+    }
+    for (uint32_t i = 0; i < f->memory.vm_count; i++) {
+        const struct ntasi_agx_submission_vm_spec *spec = &f->memory.vm[i];
+        struct ntasi_agx_submission_indexed_binding *indexed;
+
+        if (spec->lifetime != NTASI_AGX_MEMORY_LIFETIME_SUBMISSION)
+            continue;
+        indexed = &f->vm[f->vm_count++];
+        indexed->plan_index = (uint16_t)i;
+        allocation_init(&indexed->binding, vm_dva, spec->size,
+                        spec->alignment, spec->role, spec->command_index,
+                        spec->memory_class, spec->lifetime);
+        vm_dva = indexed->binding.dva + indexed->binding.reserved_size +
+                 0x10000;
+    }
+    allocation_init(&f->tpc, UINT64_C(0x300000000),
+                    f->memory.final_tpc_size, NTASI_AGX_VM_MIN_ALIGNMENT,
+                    NTASI_AGX_MEMORY_TPC, 0,
+                    NTASI_AGX_VM_MEMORY_GPU_FW_PRIVATE_RW,
+                    NTASI_AGX_MEMORY_LIFETIME_QUEUE_BUFFER);
+    check(ntasi_agx_submission_binding_set_build(
+              &f->memory, f->global, f->memory.global_count, f->vm,
+              f->vm_count, &f->tpc, f->bindings) ==
+              NTASI_AGX_SUBMISSION_BINDINGS_OK,
+          "build mixed binding set");
+
+    f->reservation.token = 9;
+    f->reservation.queue_id = 7;
+    f->reservation.pipe_mask = 7;
+    f->reservation.event_slot[0] = 3;
+    f->reservation.event_slot[1] = 4;
+    f->reservation.event_slot[2] = 5;
+    f->reservation.command_count[0] = 2; /* InitBuffer + vertex */
+    f->reservation.command_count[1] = 2; /* internal barrier + fragment */
+    f->reservation.command_count[2] = 2; /* explicit barrier + compute */
+    for (uint32_t pipe = 0; pipe < 3; pipe++) {
+        f->reservation.event_count[pipe] = 1;
+        f->reservation.start_stamp[pipe] =
+            ntasi_agx_stamp_init(f->reservation.event_slot[pipe]);
+        f->reservation.target_stamp[pipe] =
+            ntasi_agx_stamp_next(f->reservation.start_stamp[pipe]);
+        f->reservation.start_event_seq[pipe] = 10u + pipe;
+    }
+
+    f->resources.queue_id = 7;
+    f->resources.vm_slot = 6;
+    f->resources.counter_base = 100;
+    f->resources.notifier_dva = UINT64_C(0x500000000);
+    f->resources.queue_info_dva[0] = UINT64_C(0x500010000);
+    f->resources.queue_info_dva[1] = UINT64_C(0x500020000);
+    f->resources.queue_info_dva[2] = UINT64_C(0x500030000);
+    f->resources.stats_dva[0] = UINT64_C(0x500040000);
+    f->resources.stats_dva[1] = UINT64_C(0x500050000);
+    f->resources.stats_dva[2] = UINT64_C(0x500060000);
+    f->resources.buffer_info_dva = UINT64_C(0x500070000);
+    f->resources.buffer_kernel_dva = UINT64_C(0x500080000);
+    f->resources.buffer_stats_dva = UINT64_C(0x500090000);
+    f->resources.usc_exec_base = UINT64_C(0x5000a0000);
+    f->resources.tvb_block_count = 16;
+    f->resources.events.driver_stamps_dva = UINT64_C(0x5000b0000);
+    f->resources.events.firmware_stamps_dva = UINT64_C(0x5000c0000);
+    f->scene_slot[0] = 7;
+    return f;
+}
+
+static void fixture_free(struct fixture *f)
+{
+    if (f == NULL)
+        return;
+    for (uint32_t i = 0; i < f->memory.global_count; i++)
+        free((void *)f->global[i].cpu_address);
+    for (uint32_t i = 0; i < f->vm_count; i++)
+        free((void *)f->vm[i].binding.cpu_address);
+    free((void *)f->tpc.cpu_address);
+    free(f->global);
+    free(f->vm);
+    free(f->bindings);
+    free(f->result);
+    free(f);
+}
+
+static struct ntasi_agx_submission_binding binding(
+    const struct fixture *f, uint32_t command, uint16_t role)
+{
+    struct ntasi_agx_submission_binding result;
+
+    check(ntasi_agx_submission_binding_find(
+              f->bindings, (uint16_t)command, role, &result) ==
+              NTASI_AGX_SUBMISSION_BINDINGS_OK,
+          "find fixture binding");
+    return result;
+}
+
+static void test_mixed_materialization(void)
+{
+    struct fixture *f = fixture_new();
+    struct ntasi_agx_submission_binding scene =
+        binding(f, 0, NTASI_AGX_MEMORY_SCENE);
+    struct ntasi_agx_submission_binding control =
+        binding(f, 0, NTASI_AGX_MEMORY_CONTROL_WORD);
+    struct ntasi_agx_submission_binding user =
+        binding(f, 0, NTASI_AGX_MEMORY_USER_BUFFER);
+    struct ntasi_agx_submission_binding internal =
+        binding(f, 0, NTASI_AGX_MEMORY_RENDER_INTERNAL_BARRIER);
+    struct ntasi_agx_submission_binding explicit =
+        binding(f, 1, NTASI_AGX_MEMORY_EXPLICIT_VDM_BARRIER);
+    struct ntasi_agx_submission_binding init =
+        binding(f, 0, NTASI_AGX_MEMORY_INIT_BUFFER);
+    struct ntasi_agx_submission_binding vertex =
+        binding(f, 0, NTASI_AGX_MEMORY_VERTEX_WORK);
+    struct ntasi_agx_submission_binding fragment =
+        binding(f, 0, NTASI_AGX_MEMORY_FRAGMENT_WORK);
+    struct ntasi_agx_submission_binding compute =
+        binding(f, 1, NTASI_AGX_MEMORY_COMPUTE_WORK);
+    const uint8_t *scene_raw;
+    const uint8_t *explicit_raw;
+
+    memset((void *)f->tpc.cpu_address, 0x5a, (size_t)f->tpc.size);
+    check(ntasi_agx_submission_materialize(
+              &f->submit, &f->memory, f->bindings, &f->reservation,
+              &f->resources, f->timestamps, f->scene_slot, f->result) ==
+              NTASI_AGX_SUBMISSION_MATERIALIZE_OK,
+          "materialize mixed render/barrier/compute submission");
+    check(f->result->ring_count[0] == 2 &&
+              f->result->ring_dva[0][0] == init.dva &&
+              f->result->ring_dva[0][1] == vertex.dva,
+          "vertex ring order is InitBuffer then RunVertex");
+    check(f->result->ring_count[1] == 2 &&
+              f->result->ring_dva[1][0] == internal.dva &&
+              f->result->ring_dva[1][1] == fragment.dva,
+          "fragment ring order is internal barrier then RunFragment");
+    check(f->result->ring_count[2] == 2 &&
+              f->result->ring_dva[2][0] == explicit.dva &&
+              f->result->ring_dva[2][1] == compute.dva,
+          "compute ring order preserves explicit render dependency");
+    check(f->result->counter_end == 103 &&
+              f->result->commands[0].stamp[0] ==
+                  ntasi_agx_stamp_next(ntasi_agx_stamp_init(3)) &&
+              f->result->commands[0].stamp[1] ==
+                  ntasi_agx_stamp_next(ntasi_agx_stamp_init(4)) &&
+              f->result->commands[1].event_seq[0] == 12,
+          "source-pinned counters, stamps, and event sequences");
+
+    scene_raw = (const uint8_t *)scene.cpu_address;
+    check(get_u64le(scene_raw + 0x00) == control.dva &&
+              get_u64le(scene_raw + 0x08) == control.dva &&
+              get_u64le(scene_raw + 0x28) == user.dva &&
+              get_u64le(scene_raw + 0x40) ==
+                  f->resources.buffer_stats_dva,
+          "exact G14X Scene control/user/stats pointers");
+    explicit_raw = (const uint8_t *)explicit.cpu_address;
+    check(get_u32le(explicit_raw) == 4 &&
+              get_u64le(explicit_raw + 4) ==
+                  f->resources.events.firmware_stamps_dva + 4u * 4u &&
+              get_u32le(explicit_raw + 0xc) ==
+                  ntasi_agx_stamp_next(ntasi_agx_stamp_init(4)) &&
+              get_u32le(explicit_raw + 0x14) ==
+                  ntasi_agx_stamp_next(ntasi_agx_stamp_init(5)) &&
+              get_u32le(explicit_raw + 0x18) == 0xffffbbbb,
+          "explicit barrier waits on render fragment and stamps compute");
+    check(((const uint8_t *)f->tpc.cpu_address)[0] == 0x5a,
+          "materializer never clears retained queue TPC generation");
+    fixture_free(f);
+}
+
+static void test_preflight_atomicity(void)
+{
+    struct fixture *f = fixture_new();
+    unsigned char snapshot[sizeof(*f->result)];
+    uint8_t *first = (uint8_t *)f->global[0].cpu_address;
+
+    memset(first, 0xa5, (size_t)f->global[0].size);
+    memset(f->result, 0x6b, sizeof(*f->result));
+    memcpy(snapshot, f->result, sizeof(snapshot));
+    f->submit.commands[1].payload.compute.cdm_ctrl_stream_end =
+        f->submit.commands[1].payload.compute.cdm_ctrl_stream_base;
+    check(ntasi_agx_submission_materialize(
+              &f->submit, &f->memory, f->bindings, &f->reservation,
+              &f->resources, f->timestamps, f->scene_slot, f->result) ==
+              NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_SERIALIZER,
+          "reject invalid late compute stream in preflight");
+    check(first[0] == 0xa5 &&
+              memcmp(snapshot, f->result, sizeof(snapshot)) == 0,
+          "failed second-command preflight mutates no binding or output");
+    fixture_free(f);
+}
+
+static void test_index_zero_prior_event(void)
+{
+    struct fixture *f = fixture_new();
+    struct ntasi_agx_submission_binding explicit =
+        binding(f, 1, NTASI_AGX_MEMORY_EXPLICIT_VDM_BARRIER);
+    const uint8_t *raw;
+
+    f->submit.commands[1].explicit_barrier_index[0] = 0;
+    f->reservation.prior_event_valid[0] = true;
+    f->reservation.prior_event_slot[0] = 9;
+    f->reservation.prior_event_stamp[0] = 0x09005500;
+    check(ntasi_agx_submission_materialize(
+              &f->submit, &f->memory, f->bindings, &f->reservation,
+              &f->resources, f->timestamps, f->scene_slot, f->result) ==
+              NTASI_AGX_SUBMISSION_MATERIALIZE_OK,
+          "materialize barrier index zero from prior render event");
+    raw = (const uint8_t *)explicit.cpu_address;
+    check(get_u64le(raw + 4) ==
+              f->resources.events.firmware_stamps_dva + 9u * 4u &&
+              get_u32le(raw + 0xc) == 0x09005500,
+          "index-zero barrier uses snapshotted prior slot and stamp");
+    fixture_free(f);
+}
+
+static void test_tvb_growth_is_fail_closed(void)
+{
+    struct fixture *f = fixture_new();
+
+    f->resources.tvb_block_count =
+        NTASI_AGX_QUEUE_MEMORY_INITIAL_TVB_BLOCKS;
+    check(f->memory.commands[0].tile_info.min_tvb_blocks == 16 &&
+              ntasi_agx_submission_materialize(
+                  &f->submit, &f->memory, f->bindings, &f->reservation,
+                  &f->resources, f->timestamps, f->scene_slot, f->result) ==
+                  NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESOURCE,
+          "reject render until queue TVB backing reaches scene minimum");
+    fixture_free(f);
+}
+
+int main(void)
+{
+    test_mixed_materialization();
+    test_index_zero_prior_event();
+    test_tvb_growth_is_fail_closed();
+    test_preflight_atomicity();
+    printf("agx-submission-materialize: exact composite serializer passed\n");
+    return 0;
+}

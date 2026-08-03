@@ -1,0 +1,460 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * agxkmd.sys -- start telemetry writer.
+ *
+ * See AppleAgxGpuTelemetry.h for the record layout, why the stage enum is
+ * append-only, and why this lives under PLUGPLAY_REGKEY_DRIVER rather than
+ * PLUGPLAY_REGKEY_DEVICE.
+ *
+ * REQUIRES THE WDK. See ../../README.md "Build reality".
+ */
+
+#include "agxkmd.h"
+
+VOID
+AgxkmdTelemetryInit(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    if (Dev == NULL)
+        return;
+    RtlZeroMemory(&Dev->StartTelemetry, sizeof(Dev->StartTelemetry));
+    Dev->StartTelemetry.signature = APPLE_AGX_GPU_TELEMETRY_SIGNATURE;
+    Dev->StartTelemetry.version = APPLE_AGX_GPU_TELEMETRY_VERSION;
+    Dev->StartTelemetry.size = (uint32_t)sizeof(Dev->StartTelemetry);
+    Dev->StartTelemetry.stage = (uint32_t)APPLE_AGX_GPU_STAGE_DEVICE_ADD;
+    Dev->StartTelemetry.terminal_status = (int32_t)STATUS_PENDING;
+    /* NOT zero: 0 is firmware saying "placeholders", which is a real and
+     * different answer from "never sampled". */
+    Dev->StartTelemetry.preboot_handoff_present =
+        APPLE_AGX_GPU_HANDOFF_PRESENT_UNKNOWN;
+}
+
+/*
+ * Record the translated interrupt descriptor verbatim.
+ *
+ * This is the evidence that decides whether the interrupt can legally be
+ * handled at PASSIVE_LEVEL: KMDF connects a passive interrupt with
+ * CONNECT_FULLY_SPECIFIED and Irql = SynchronizeIrql = PASSIVE_LEVEL, and
+ * wdm.h requires SynchronizeIrql to be >= the interrupt's own IRQL. A
+ * non-zero interrupt_level therefore rules passive handling out.
+ *
+ * Descriptor is allowed to be NULL: the record then carries the counts only,
+ * and APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_FOUND stays clear, which is
+ * itself a distinct and useful diagnosis.
+ */
+VOID
+AgxkmdTelemetryRecordInterrupt(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor,
+    ULONG MemoryCount,
+    ULONG InterruptCount)
+{
+    if (Dev == NULL)
+        return;
+    Dev->StartTelemetry.memory_count = (uint32_t)MemoryCount;
+    Dev->StartTelemetry.interrupt_count = (uint32_t)InterruptCount;
+    Dev->StartTelemetry.interrupt_vector = 0;
+    Dev->StartTelemetry.interrupt_level = 0;
+    Dev->StartTelemetry.interrupt_flags = 0;
+    Dev->StartTelemetry.interrupt_share_disposition = 0;
+    Dev->StartTelemetry.interrupt_group = 0;
+    Dev->StartTelemetry.interrupt_affinity = 0;
+    Dev->StartTelemetry.flags &=
+        ~(APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_FOUND |
+          APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_MESSAGE |
+          APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_LEVEL |
+          APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_SECONDARY |
+          APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_EXCLUSIVE);
+    if (Descriptor == NULL || Descriptor->Type != CmResourceTypeInterrupt)
+        return;
+
+    Dev->StartTelemetry.flags |= APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_FOUND;
+    Dev->StartTelemetry.interrupt_vector =
+        (uint32_t)Descriptor->u.Interrupt.Vector;
+    Dev->StartTelemetry.interrupt_level =
+        (uint32_t)Descriptor->u.Interrupt.Level;
+    Dev->StartTelemetry.interrupt_flags = (uint32_t)Descriptor->Flags;
+    Dev->StartTelemetry.interrupt_share_disposition =
+        (uint32_t)Descriptor->ShareDisposition;
+    /* u.Interrupt.Group only exists when NT_PROCESSOR_GROUPS is defined; the
+     * cross-build does not define it, and on a single-group machine the
+     * value is always 0 anyway. Keep the field so the record layout never
+     * depends on a build flag. */
+#if defined(NT_PROCESSOR_GROUPS)
+    Dev->StartTelemetry.interrupt_group =
+        (uint32_t)Descriptor->u.Interrupt.Group;
+#else
+    Dev->StartTelemetry.interrupt_group = 0;
+#endif
+    Dev->StartTelemetry.interrupt_affinity =
+        (uint64_t)Descriptor->u.Interrupt.Affinity;
+    if ((Descriptor->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0)
+        Dev->StartTelemetry.flags |=
+            APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_MESSAGE;
+    if ((Descriptor->Flags & CM_RESOURCE_INTERRUPT_LATCHED) == 0)
+        Dev->StartTelemetry.flags |=
+            APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_LEVEL;
+    if ((Descriptor->Flags & CM_RESOURCE_INTERRUPT_SECONDARY_INTERRUPT) != 0)
+        Dev->StartTelemetry.flags |=
+            APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_SECONDARY;
+    if (Descriptor->ShareDisposition == CmResourceShareDeviceExclusive)
+        Dev->StartTelemetry.flags |=
+            APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_EXCLUSIVE;
+}
+
+/*
+ * Additive 32-bit sum over a mapped aperture.
+ *
+ * Deliberately NOT a CRC: the only question this has to answer offline is
+ * "was every byte zero?", and a sum answers it with a single glance at a hex
+ * dump while still being sensitive enough to notice two different boots'
+ * blobs differing. It is also cheap enough to run once over the full 0x24000
+ * bytes of hw_data_a + hw_data_b + globals at PASSIVE_LEVEL.
+ */
+static uint32_t
+AgxkmdTelemetrySum(const VOID *Base, SIZE_T Length)
+{
+    const UCHAR *bytes = (const UCHAR *)Base;
+    uint32_t sum = 0;
+    SIZE_T i;
+
+    if (bytes == NULL)
+        return 0;
+    for (i = 0; i < Length; i++)
+        sum += bytes[i];
+    return sum;
+}
+
+/*
+ * Measure the three published calibration apertures, and separately record
+ * firmware's own claim about them.
+ *
+ * These two facts are kept apart on purpose. Mu's AcpiPlatform.c publishes
+ * ntasp,preboot-handoff-present = 0 when it backs hw_data_a/hw_data_b/
+ * globals with zero-filled EfiReservedMemoryType placeholders, and = 1 when
+ * the live ADT carried the real m1n1 preboot handoff. Recording the claim
+ * AND the measurement means a single telemetry read distinguishes:
+ *
+ *   claim 0 + all-zero  -> firmware placeholders, exactly as advertised
+ *   claim 1 + all-zero  -> firmware or m1n1 regressed; the blobs are absent
+ *                          despite the promise
+ *   claim 0 + non-zero  -> the driver is reading something that is not the
+ *                          published placeholder aperture
+ *   absent (0xffffffff) -> an older Mu that predates the property
+ *
+ * Called once, from PrepareHardware, after all eight mappings exist.
+ */
+VOID
+AgxkmdTelemetryRecordHandoff(PAGXKMD_DEVICE_CONTEXT Dev, WDFDEVICE Device)
+{
+    uint32_t present = 0;
+    NTSTATUS status;
+
+    if (Dev == NULL)
+        return;
+
+    Dev->StartTelemetry.handoff_flags = APPLE_AGX_GPU_HANDOFF_SAMPLED;
+    Dev->StartTelemetry.preboot_handoff_present =
+        APPLE_AGX_GPU_HANDOFF_PRESENT_UNKNOWN;
+
+    Dev->StartTelemetry.hwdata_a_length = (uint32_t)Dev->HwDataALength;
+    Dev->StartTelemetry.hwdata_b_length = (uint32_t)Dev->HwDataBLength;
+    Dev->StartTelemetry.globals_length = (uint32_t)Dev->HwGlobalsLength;
+
+    if (Dev->HwDataABase != NULL) {
+        Dev->StartTelemetry.handoff_flags |=
+            APPLE_AGX_GPU_HANDOFF_HWDATA_A_MAPPED;
+        Dev->StartTelemetry.hwdata_a_checksum =
+            AgxkmdTelemetrySum(Dev->HwDataABase, Dev->HwDataALength);
+        if (Dev->StartTelemetry.hwdata_a_checksum != 0)
+            Dev->StartTelemetry.handoff_flags |=
+                APPLE_AGX_GPU_HANDOFF_HWDATA_A_NONZERO;
+    }
+    if (Dev->HwDataBBase != NULL) {
+        Dev->StartTelemetry.handoff_flags |=
+            APPLE_AGX_GPU_HANDOFF_HWDATA_B_MAPPED;
+        Dev->StartTelemetry.hwdata_b_checksum =
+            AgxkmdTelemetrySum(Dev->HwDataBBase, Dev->HwDataBLength);
+        if (Dev->StartTelemetry.hwdata_b_checksum != 0)
+            Dev->StartTelemetry.handoff_flags |=
+                APPLE_AGX_GPU_HANDOFF_HWDATA_B_NONZERO;
+    }
+    if (Dev->HwGlobalsBase != NULL) {
+        Dev->StartTelemetry.handoff_flags |=
+            APPLE_AGX_GPU_HANDOFF_GLOBALS_MAPPED;
+        Dev->StartTelemetry.globals_checksum =
+            AgxkmdTelemetrySum(Dev->HwGlobalsBase, Dev->HwGlobalsLength);
+        if (Dev->StartTelemetry.globals_checksum != 0)
+            Dev->StartTelemetry.handoff_flags |=
+                APPLE_AGX_GPU_HANDOFF_GLOBALS_NONZERO;
+    }
+
+    status = AgxkmdAcpiReadPrebootHandoffPresent(Device, &present);
+    Dev->StartTelemetry.preboot_handoff_status = (int32_t)status;
+    if (NT_SUCCESS(status)) {
+        Dev->StartTelemetry.preboot_handoff_present = present;
+        Dev->StartTelemetry.handoff_flags |= APPLE_AGX_GPU_HANDOFF_DSD_READ;
+    } else {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+                   "AppleAgxGpu: ntasp,preboot-handoff-present not readable "
+                   "(0x%08lx); recording UNKNOWN, not 0\n", (ULONG)status);
+    }
+
+    AgxkmdPublishStartTelemetry(Dev);
+}
+
+/*
+ * Advance the stage watermark and publish.
+ *
+ * `stage` is a watermark, never a cursor: it only ever moves forward within
+ * one start attempt, so a late failure cannot erase the evidence that an
+ * earlier stage was reached. Status is always overwritten -- the LAST status
+ * is the interesting one.
+ */
+VOID
+AgxkmdTelemetryStage(PAGXKMD_DEVICE_CONTEXT Dev,
+                      enum apple_agx_gpu_stage Stage, NTSTATUS Status)
+{
+    if (Dev == NULL)
+        return;
+    if ((uint32_t)Stage > Dev->StartTelemetry.stage)
+        Dev->StartTelemetry.stage = (uint32_t)Stage;
+    Dev->StartTelemetry.terminal_status = (int32_t)Status;
+
+    switch (Stage) {
+    case APPLE_AGX_GPU_STAGE_RESOURCES_COLLECTED:
+        Dev->StartTelemetry.resource_status = (int32_t)Status;
+        break;
+    case APPLE_AGX_GPU_STAGE_INTERRUPT_VETTED:
+        Dev->StartTelemetry.interrupt_vet_status = (int32_t)Status;
+        break;
+    case APPLE_AGX_GPU_STAGE_CARVEOUTS_VERIFIED:
+        Dev->StartTelemetry.carveout_status = (int32_t)Status;
+        break;
+    case APPLE_AGX_GPU_STAGE_DSD_EVALUATED:
+        Dev->StartTelemetry.dsd_status = (int32_t)Status;
+        break;
+    case APPLE_AGX_GPU_STAGE_APERTURES_MAPPED:
+        Dev->StartTelemetry.map_status = (int32_t)Status;
+        break;
+    case APPLE_AGX_GPU_STAGE_PREPARE_COMPLETE:
+        Dev->StartTelemetry.prepare_status = (int32_t)Status;
+        if (NT_SUCCESS(Status))
+            Dev->StartTelemetry.flags |=
+                APPLE_AGX_GPU_TELEMETRY_FLAG_PREPARE_SUCCEEDED;
+        break;
+    case APPLE_AGX_GPU_STAGE_POWER_UP:
+        Dev->StartTelemetry.power_up_status = (int32_t)Status;
+        break;
+    case APPLE_AGX_GPU_STAGE_IDENTITY_MEASURED:
+        Dev->StartTelemetry.identity_status = (int32_t)Status;
+        break;
+    case APPLE_AGX_GPU_STAGE_FIRMWARE_BOOT_ATTEMPTED:
+        Dev->StartTelemetry.firmware_status = (int32_t)Status;
+        break;
+    case APPLE_AGX_GPU_STAGE_FIRMWARE_FAIL_OPEN:
+        Dev->StartTelemetry.power_down_status = (int32_t)Status;
+        Dev->StartTelemetry.flags |=
+            APPLE_AGX_GPU_TELEMETRY_FLAG_FAIL_OPEN_TAKEN;
+        break;
+    case APPLE_AGX_GPU_STAGE_POWER_COMMITTED:
+        Dev->StartTelemetry.power_commit_status = (int32_t)Status;
+        if (NT_SUCCESS(Status))
+            Dev->StartTelemetry.flags |=
+                APPLE_AGX_GPU_TELEMETRY_FLAG_POWER_COMMITTED;
+        break;
+    case APPLE_AGX_GPU_STAGE_D0_ENTRY_SUCCEEDED:
+        Dev->StartTelemetry.d0_entry_status = (int32_t)Status;
+        if (NT_SUCCESS(Status))
+            Dev->StartTelemetry.flags |=
+                APPLE_AGX_GPU_TELEMETRY_FLAG_D0ENTRY_SUCCEEDED;
+        break;
+    case APPLE_AGX_GPU_STAGE_INTERRUPTS_CONNECTED:
+        Dev->StartTelemetry.flags |=
+            APPLE_AGX_GPU_TELEMETRY_FLAG_INTERRUPT_CONNECTED;
+        break;
+    case APPLE_AGX_GPU_STAGE_NONE:
+    case APPLE_AGX_GPU_STAGE_DEVICE_ADD:
+    case APPLE_AGX_GPU_STAGE_PREPARE_ENTERED:
+    case APPLE_AGX_GPU_STAGE_D0_ENTERED:
+    default:
+        break;
+    }
+    AgxkmdPublishStartTelemetry(Dev);
+}
+
+/*
+ * Record a failing EvtDeviceD0Entry return.
+ *
+ * D0Entry's own return value is the thing KMDF is about to destroy, so it is
+ * stored in d0_entry_status on EVERY exit -- success and failure alike -- and
+ * the D0ENTRY_SUCCEEDED flag is only set for the success case.
+ */
+VOID
+AgxkmdTelemetryD0EntryFailed(PAGXKMD_DEVICE_CONTEXT Dev,
+                              enum apple_agx_gpu_stage Stage,
+                              NTSTATUS Status)
+{
+    if (Dev == NULL)
+        return;
+    AgxkmdTelemetryStage(Dev, Stage, Status);
+    Dev->StartTelemetry.d0_entry_status = (int32_t)Status;
+    Dev->StartTelemetry.terminal_status = (int32_t)Status;
+    Dev->StartTelemetry.flags &=
+        ~APPLE_AGX_GPU_TELEMETRY_FLAG_D0ENTRY_SUCCEEDED;
+    AgxkmdPublishStartTelemetry(Dev);
+}
+
+VOID
+AgxkmdPublishStartTelemetry(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, APPLE_AGX_GPU_TELEMETRY_VALUE);
+    WDFKEY key;
+    NTSTATUS status;
+
+    if (Dev == NULL || Dev->WdfDevice == NULL)
+        return;
+
+    /*
+     * Same fail-closed IRQL rule as AgxkmdStartGuardPersist (startguard.c):
+     * this function opens and writes the driver software key, which is
+     * PASSIVE_LEVEL-only and reaches PAGED pool. Declining is a lost record;
+     * proceeding at DISPATCH_LEVEL is a bugcheck that destroys the record AND
+     * the machine. Note the counter is NOT advanced on this path, so a
+     * declined publish cannot be mistaken for one that happened.
+     */
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: start telemetry NOT published: called at "
+                   "IRQL %u, not PASSIVE_LEVEL. Refusing the registry write "
+                   "instead of bugchecking. THIS IS A DRIVER DEFECT.\n",
+                   (ULONG)KeGetCurrentIrql());
+        return;
+    }
+
+    Dev->StartTelemetry.publish_count++;
+    Dev->StartTelemetry.signature = APPLE_AGX_GPU_TELEMETRY_SIGNATURE;
+    Dev->StartTelemetry.version = APPLE_AGX_GPU_TELEMETRY_VERSION;
+    Dev->StartTelemetry.size = (uint32_t)sizeof(Dev->StartTelemetry);
+
+    /* Live device facts, refreshed on every publish so the record never
+     * describes a stale mixture of two different attempts. */
+    Dev->StartTelemetry.max_frequency_khz = Dev->MaxFrequencyKHz;
+
+    /*
+     * The power-up forensic block. AgxkmdPowerUp() rewrites Dev->GpuPowerTrace
+     * from scratch on every attempt, so this is always the LAST attempt --
+     * matching how terminal_status behaves -- and never a mixture.
+     */
+    Dev->StartTelemetry.power_up_step = Dev->GpuPowerTrace.step;
+    Dev->StartTelemetry.power_up_rc = Dev->GpuPowerTrace.rc;
+    Dev->StartTelemetry.pmgr_gpx = Dev->GpuPowerTrace.gpx;
+    Dev->StartTelemetry.pmgr_afr = Dev->GpuPowerTrace.afr;
+    Dev->StartTelemetry.pmgr_afr_after_min = Dev->GpuPowerTrace.afr_after_min;
+    Dev->StartTelemetry.pmgr_gfx = Dev->GpuPowerTrace.gfx;
+    Dev->StartTelemetry.pmgr_observed = Dev->GpuPowerTrace.observed;
+    Dev->StartTelemetry.pmgr_poll_us = Dev->GpuPowerTrace.poll_us;
+    /* Where the PMGR subrange was derived, so the three registers above can
+     * be trusted (or convicted) without a second boot. */
+    Dev->StartTelemetry.pmgr_offset = (uint32_t)NTASI_AGX_T6020_PMGR_OFFSET;
+    Dev->StartTelemetry.pmgr_length = (uint32_t)Dev->PmgrLength;
+
+    /*
+     * The v3 bring-up-safety block, also refreshed on every publish so the
+     * record never mixes two attempts. start_guard_status is NOT refreshed
+     * here: it is written by startguard.c at the moment of the persist it
+     * describes, and overwriting it would erase the one fact that says
+     * whether crash-once protection is actually in force.
+     */
+    Dev->StartTelemetry.start_guard_flags = Dev->StartGuard.flags;
+    Dev->StartTelemetry.start_guard_attempts = Dev->StartGuard.attempt_count;
+    Dev->StartTelemetry.start_guard_unclean = Dev->StartGuard.unclean_count;
+    Dev->StartTelemetry.start_guard_refusals = Dev->StartGuard.refuse_count;
+    Dev->StartTelemetry.stage_gate_present = Dev->StageGate.present ? 1u : 0u;
+    Dev->StartTelemetry.stage_gate_max_stage = Dev->StageGate.max_stage;
+    Dev->StartTelemetry.mailbox_interrupt_created =
+        Dev->MailboxInterrupt != NULL ? 1u : 0u;
+    if (Dev->MailboxInterrupt != NULL)
+        Dev->StartTelemetry.flags |=
+            APPLE_AGX_GPU_TELEMETRY_FLAG_MAILBOX_ARMED;
+    else
+        Dev->StartTelemetry.flags &=
+            ~APPLE_AGX_GPU_TELEMETRY_FLAG_MAILBOX_ARMED;
+
+    Dev->StartTelemetry.asc_cpu_started = Dev->AscCpuStarted ? 1u : 0u;
+    Dev->StartTelemetry.rtkit_initialized = Dev->RtkitInitialized ? 1u : 0u;
+    Dev->StartTelemetry.kernel_uat_ready = Dev->KernelUatReady ? 1u : 0u;
+    Dev->StartTelemetry.initdata_published =
+        Dev->InitdataPublishedToFirmware ? 1u : 0u;
+    if (Dev->FirmwareBooted)
+        Dev->StartTelemetry.flags |=
+            APPLE_AGX_GPU_TELEMETRY_FLAG_FIRMWARE_BOOTED;
+    else
+        Dev->StartTelemetry.flags &=
+            ~APPLE_AGX_GPU_TELEMETRY_FLAG_FIRMWARE_BOOTED;
+
+    /*
+     * PLUGPLAY_REGKEY_DRIVER, NOT PLUGPLAY_REGKEY_DEVICE. The device key is
+     * where an earlier driver in this project (AppleDisplay) wrote its
+     * equivalent record; the open failed, the failure hit a bare `return;`,
+     * and the telemetry silently never landed -- see
+     * drivers/AppleBcmWifi/AppleBcmWifiTelemetry.h, which documents that
+     * defect. Both failure paths below are logged rather than swallowed.
+     */
+    status = WdfDeviceOpenRegistryKey(Dev->WdfDevice, PLUGPLAY_REGKEY_DRIVER,
+                                      KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES,
+                                      &key);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: start telemetry NOT published: cannot open "
+                   "the driver software key (0x%08lx); stage=%lu "
+                   "status=0x%08lx\n",
+                   (ULONG)status, (ULONG)Dev->StartTelemetry.stage,
+                   (ULONG)Dev->StartTelemetry.terminal_status);
+        return;
+    }
+    status = WdfRegistryAssignValue(key, &valueName, REG_BINARY,
+                                    (ULONG)sizeof(Dev->StartTelemetry),
+                                    &Dev->StartTelemetry);
+    if (!NT_SUCCESS(status))
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: start telemetry NOT published: "
+                   "WdfRegistryAssignValue failed (0x%08lx)\n",
+                   (ULONG)status);
+    else
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+                   "AppleAgxGpu: start telemetry stage=%lu status=0x%08lx "
+                   "flags=0x%08lx irq vector=%lu level=%lu flags=0x%lx | "
+                   "pmgr step=%lu rc=%ld gpx=0x%08lx afr=0x%08lx "
+                   "afr'=0x%08lx gfx=0x%08lx | handoff flags=0x%08lx "
+                   "dsd=%lu sums=%lu/%lu/%lu\n",
+                   (ULONG)Dev->StartTelemetry.stage,
+                   (ULONG)Dev->StartTelemetry.terminal_status,
+                   (ULONG)Dev->StartTelemetry.flags,
+                   (ULONG)Dev->StartTelemetry.interrupt_vector,
+                   (ULONG)Dev->StartTelemetry.interrupt_level,
+                   (ULONG)Dev->StartTelemetry.interrupt_flags,
+                   (ULONG)Dev->StartTelemetry.power_up_step,
+                   (LONG)Dev->StartTelemetry.power_up_rc,
+                   (ULONG)Dev->StartTelemetry.pmgr_gpx,
+                   (ULONG)Dev->StartTelemetry.pmgr_afr,
+                   (ULONG)Dev->StartTelemetry.pmgr_afr_after_min,
+                   (ULONG)Dev->StartTelemetry.pmgr_gfx,
+                   (ULONG)Dev->StartTelemetry.handoff_flags,
+                   (ULONG)Dev->StartTelemetry.preboot_handoff_present,
+                   (ULONG)Dev->StartTelemetry.hwdata_a_checksum,
+                   (ULONG)Dev->StartTelemetry.hwdata_b_checksum,
+                   (ULONG)Dev->StartTelemetry.globals_checksum);
+
+    /*
+     * Flush. A start failure is frequently followed by the user power-cycling
+     * the machine before the registry lazy-writer runs, and an unflushed
+     * record is exactly as useless as no record at all.
+     */
+    {
+        HANDLE rawHandle = WdfRegistryWdmGetHandle(key);
+
+        if (rawHandle != NULL)
+            (VOID)ZwFlushKey(rawHandle);
+    }
+    WdfRegistryClose(key);
+}

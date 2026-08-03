@@ -1,0 +1,269 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef APPLE_BCM_WIFI_H
+#define APPLE_BCM_WIFI_H
+
+#include <ntddk.h>
+#include <wdf.h>
+#include <netadaptercx.h>
+/* netadaptercx.h pulls in net/fragment.h but NOT the fragment
+ * virtual-address extension, which is where
+ * NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME/_VERSION_1 and
+ * NetExtensionGetFragmentVirtualAddress() live. */
+#include <net/virtualaddress.h>
+#include <wificx.h>
+
+#include "AppleBcmWifiCore.h"
+#include "AppleBcmWifiTelemetry.h"
+#include "../AppleBcmCommon/AppleBcmDartClient.h"
+#include "../AppleBcmCommon/AppleBcmInterruptDiag.h"
+/* Defines APPLE_BCM_WIFI_HARDWARE and only forward-declares the device
+ * context, so this include direction is the acyclic one. */
+#include "AppleBcmWifiHardware.h"
+/* Same acyclic rule as AppleBcmWifiHardware.h: AppleBcmWifiWdi.h only ever
+ * refers to the device context by its struct tag, so it can be included here
+ * and its state block embedded below. */
+#include "AppleBcmWifiWdi.h"
+
+#define APPLE_BCM_WIFI_POOL_TAG 'fWmB' /* "BmWf" */
+
+/*
+ * Staging FIFO between the completion DPC and the NetAdapterCx RX queue.
+ *
+ * The DPC cannot write into a NET_RING directly: NetAdapterCx owns the ring's
+ * producer/consumer indices and only the EvtPacketQueueAdvance callback may
+ * move them. So the DPC copies each completed frame into this FIFO and asks
+ * NetAdapterCx for an advance; AppleBcmWifiEvtAdvanceRxQueue then drains it
+ * into whatever OS-provided buffers the ring is offering.
+ *
+ * Depth is generous relative to the number of RX buffers posted to the device
+ * (APPLE_BCM_WIFI_RX_BUFFER_COUNT), so a burst cannot overrun it before the
+ * advance callback runs. An overrun drops the oldest frame and is counted, not
+ * silently ignored -- a drop counter that never moves is evidence, and one
+ * that does move is a tuning signal.
+ */
+#define APPLE_BCM_WIFI_RX_STAGE_DEPTH 512u
+#define APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE 2048u
+
+typedef struct _APPLE_BCM_WIFI_RX_STAGE_ENTRY {
+    ULONG Length;
+    UCHAR Frame[APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE];
+} APPLE_BCM_WIFI_RX_STAGE_ENTRY, *PAPPLE_BCM_WIFI_RX_STAGE_ENTRY;
+
+#define APPLE_BCM_WIFI_TEST_DOORBELL_OFFSET 0x7f04u
+#define APPLE_BCM_WIFI_TEST_REQUEST_LO      0x7f08u
+#define APPLE_BCM_WIFI_TEST_REQUEST_HI      0x7f0cu
+#define APPLE_BCM_WIFI_TEST_STATUS          0x7f10u
+#define APPLE_BCM_WIFI_TEST_COMPLETE        1u
+#define APPLE_BCM_WIFI_TEST_COMMAND_ID      2u
+#define APPLE_BCM_WIFI_DMA_SIZE             PAGE_SIZE
+#define APPLE_BCM_WIFI_COMPLETION_OFFSET    0x40u
+#define APPLE_BCM_WIFI_PAYLOAD_OFFSET       0x100u
+#define APPLE_BCM_WIFI_TEST_IDENTITY_SIZE   13u
+
+/* Physical BAR0/ChipCommon/PCIe2 offsets, cited from
+ * drivers/AppleBcmWifi/README.md and
+ * the m1n1 OTP capture path. */
+#define APPLE_BCM_WIFI_PHYS_BAR0_BACKPLANE_WINDOW 0x80u
+#define APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET     0x2000u
+#define APPLE_BCM_WIFI_PHYS_BAR0_CHIPCOMMON_OFFSET 0x3000u
+/* ChipCommon "chipid" and "eromptr" registers, cited from
+ * linux/include/linux/bcma/bcma_driver_chipcommon.h (BCMA_CC_ID==0x0,
+ * BCMA_CC_EROM==0xfc); this project has not independently confirmed these
+ * two offsets against live BCM4388 hardware. */
+#define APPLE_BCM_WIFI_CHIPCOMMON_ID_OFFSET   0x0000u
+#define APPLE_BCM_WIFI_CHIPCOMMON_EROM_OFFSET 0x00fcu
+/*
+ * How much of the EROM to snapshot before walking it.
+ *
+ * brcmfmac has no equivalent: brcmf_chip_dmp_erom_scan() reads the live
+ * device one descriptor at a time until it hits an end-of-table descriptor
+ * (chip.c:905-967), so it is bounded by the table, not by a buffer. This
+ * driver snapshots instead, because every windowed read costs a PCI config
+ * write and reading the table twice (once to size it, once to walk it) would
+ * double that.
+ *
+ * 256 words (1 KiB) was too tight to be comfortable: m1n1 observed NINETEEN
+ * components on this part (trace_wlan.py:462-482) and a component costs 2
+ * identifier words plus its port, address and wrapper descriptors, so a
+ * long table could genuinely have run off the end -- silently, because the
+ * old walk treated running out of words as success. 1024 words is one full
+ * backplane page, comfortably more than any bcma EROM, and
+ * apple_bcm_wifi_erom_result::words_exhausted now reports the case rather
+ * than hiding it.
+ *
+ * WHY 1024 IS SAFE, RE-EXAMINED 2026-07-31.
+ *
+ * This value bounds a HOST BUFFER, not a hardware access. It decides how many
+ * separate, individually window-bounded reads AppleBcmWifiReadBackplaneWords()
+ * issues -- it can never widen one of them, because every access is planned by
+ * AppleBcmWifiPlanWindowedAccess(), which refuses anything that would straddle
+ * the 4 KiB window regardless of what the caller asked for. Raising it further
+ * would move the window forward more times; it would not reach further within
+ * a window. The address bound is therefore enforced independently of this
+ * number, which is exactly the condition under which relaxing the old 256-word
+ * limit is defensible.
+ */
+#define APPLE_BCM_WIFI_EROM_MAX_WORDS 1024u
+
+/*
+ * REMOVED, and left as a tombstone so it cannot come back by accident:
+ *
+ *   #define APPLE_BCM_WIFI_GCI_CORE_BASE       0x18010000u
+ *   #define APPLE_BCM_WIFI_GCI_OTP_PAGE_OFFSET 0x1000u
+ *   #define APPLE_BCM_WIFI_GCI_PAGE_SIZE       0x1000u
+ *
+ * A hard-coded backplane address plus an invented 4 KiB length. Reading it
+ * froze the guest on 2026-07-31 (backplane 0x18011800 was an Unsupported
+ * Request -> synchronous external abort -> trapped by m1n1) and had already
+ * cost two physical reboots at the m1n1 proxy. Its own source
+ * (the m1n1 OTP capture path) calls it "a documented hypothesis
+ * set, not settled fact".
+ *
+ * The OTP region is now decided by AppleBcmWifiOtpPlanForChip() -- a port of
+ * brcmf_pcie_read_otp()'s per-chip table, in which BCM4388 has no entry --
+ * and resolved against the EROM-enumerated core base, never a constant. See
+ * AppleBcmWifiReadWifiOtp() in AppleBcmWifi.c.
+ */
+
+/* Registry configuration under the device hardware key. */
+#define APPLE_BCM_WIFI_REG_SYNTHETIC_TRANSPORT L"SyntheticTransport"
+#define APPLE_BCM_WIFI_REG_MANIFEST_PATH L"ManifestPath"
+/*
+ * Written by the driver, not the operator: a monotonic count of
+ * EvtDevicePrepareHardware entries that survives device removal. Lives under
+ * the service Parameters key, alongside the aperture-quirk breadcrumb, for
+ * the same reason -- the device context is zeroed at every AddDevice, and a
+ * devnode restart makes a new device object, so nothing in the context can
+ * tell the first start from the fifteenth. Reported as start_generation.
+ */
+#define APPLE_BCM_WIFI_REG_START_GENERATION L"StartGeneration"
+#define APPLE_BCM_WIFI_MANIFEST_MAX_FILE_SIZE (1u * 1024u * 1024u)
+#define APPLE_BCM_WIFI_BLOB_MAX_FILE_SIZE (16u * 1024u * 1024u)
+
+typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
+    WDFDEVICE Device;
+    PUCHAR Bar0;
+    ULONG Bar0Length;
+    PHYSICAL_ADDRESS Bar0Physical;
+    PUCHAR Bar2;
+    ULONG Bar2Length;
+    PHYSICAL_ADDRESS Bar2Physical;
+    WDFDMAENABLER DmaEnabler;
+    WDFCOMMONBUFFER ControlBuffer;
+    NETADAPTER Adapter;
+    WDFINTERRUPT Interrupt;
+    BUS_INTERFACE_STANDARD BusInterface;
+    BOOLEAN BusInterfaceAcquired;
+    BOOLEAN SyntheticDevice;
+    BOOLEAN FirmwareReady;
+    BOOLEAN DartClientActive;
+    BOOLEAN ManifestLoaded;
+    struct apple_bcm_wifi_manifest Manifest;
+    struct apple_bcm_wifi_erom_result Erom;
+    struct apple_bcm_wifi_otp_identity OtpIdentity;
+    char ChipRevisionLetter;
+    ULONG ChipCommonId;
+    struct apple_bcm_wifi_start_telemetry_v1 StartTelemetry;
+
+    /* DART provider client + the single DMA arena every device-visible buffer
+     * is carved out of. See AppleBcmDartClient.h. */
+    APPLE_BCM_DART_CLIENT DartClient;
+    APPLE_BCM_DART_ARENA Arena;
+
+    /* Physical bring-up state (AppleBcmWifiHardware.h). */
+    APPLE_BCM_WIFI_HARDWARE Hardware;
+
+    /*
+     * The five-gate MSI diagnosis (AppleBcmInterruptDiag.h). Filled in across
+     * PrepareHardware (gates 1-2) and D0EntryPostInterruptsEnabled (gates 3-4),
+     * summarized once with the delivery count at the end of bring-up.
+     */
+    APPLE_BCM_INTERRUPT_FACTS InterruptFacts;
+
+    /*
+     * Phase 2 -- everything that can only be correct once the framework has
+     * connected this device's interrupt -- runs exactly once per
+     * PrepareHardware. A D0 exit/entry cycle without an intervening
+     * ReleaseHardware would otherwise re-run a firmware boot on a device that
+     * is already up, which is worse than declining.
+     */
+    BOOLEAN InterruptPhaseEligible;
+    BOOLEAN InterruptPhaseComplete;
+
+    /* Permanent MAC address, from the manifest's captured ADT link address.
+     * Never invented for the physical path. */
+    UCHAR MacAddress[6];
+    BOOLEAN MacAddressValid;
+
+    /* NDIS datapath. */
+    NETPACKETQUEUE RxQueue;
+    NETPACKETQUEUE TxQueue;
+    BOOLEAN LinkUp;
+
+    /*
+     * The fragment virtual-address extension. NetAdapterCx does not put buffer
+     * pointers in NET_FRAGMENT itself; the VA is carried in a named extension
+     * that each queue must query once and then index per fragment. Cached per
+     * queue because NetTxQueueGetExtension/NetRxQueueGetExtension are
+     * queue-scoped and must not be called from the advance callback.
+     */
+    NET_EXTENSION TxVirtualAddressExtension;
+    NET_EXTENSION RxVirtualAddressExtension;
+
+    PAPPLE_BCM_WIFI_RX_STAGE_ENTRY RxStage;
+    volatile LONG RxStageHead;   /* producer: the DPC */
+    volatile LONG RxStageTail;   /* consumer: EvtAdvanceRxQueue */
+    volatile LONG RxStageDropped;
+    volatile LONG RxIndicated;
+    volatile LONG TxSubmitted;
+    volatile LONG TxDropped;
+    KSPIN_LOCK RxStageLock;
+
+    /*
+     * WDI command surface (AppleBcmWifiWdi.c). WdiLock guards the task slots,
+     * which are touched both by EvtWifiDeviceSendCommand (<= DISPATCH_LEVEL)
+     * and by firmware event delivery in the completion DPC.
+     */
+    APPLE_BCM_WIFI_WDI_STATE Wdi;
+    KSPIN_LOCK WdiLock;
+} APPLE_BCM_WIFI_DEVICE_CONTEXT, *PAPPLE_BCM_WIFI_DEVICE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_DEVICE_CONTEXT,
+                                   AppleBcmWifiGetContext)
+
+/*
+ * This WDK's NetAdapterCx exposes no NetAdapterGetDevice() and no
+ * NetTxQueueGetDevice()/NetRxQueueGetDevice() -- checked against
+ * netadapter.h / nettxqueue.h / netrxqueue.h in
+ * Include/10.0.26100.0/km/netcx/kmdf/adapter/2.5, which between them declare
+ * only Create, Start, Stop, the Set-capability family,
+ * GetRingCollection, GetExtension and GetNetLuid.
+ * So the datapath callbacks cannot walk back to the WDFDEVICE, and the device
+ * context pointer is instead stashed in a small object context attached to the
+ * NETADAPTER and to each NETPACKETQUEUE at creation time. This is the
+ * documented NetAdapterCx pattern, not a workaround.
+ */
+typedef struct _APPLE_BCM_WIFI_OBJECT_CONTEXT {
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT DeviceContext;
+} APPLE_BCM_WIFI_OBJECT_CONTEXT, *PAPPLE_BCM_WIFI_OBJECT_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_OBJECT_CONTEXT,
+                                   AppleBcmWifiGetObjectContext)
+
+DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_DRIVER_DEVICE_ADD AppleBcmWifiEvtDeviceAdd;
+EVT_WDF_DEVICE_PREPARE_HARDWARE AppleBcmWifiEvtPrepareHardware;
+EVT_WDF_DEVICE_RELEASE_HARDWARE AppleBcmWifiEvtReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
+    AppleBcmWifiEvtD0EntryPostInterruptsEnabled;
+EVT_WIFI_DEVICE_SEND_COMMAND AppleBcmWifiEvtSendCommand;
+EVT_WIFI_DEVICE_CREATE_ADAPTER AppleBcmWifiEvtCreateAdapter;
+EVT_NET_ADAPTER_CREATE_TXQUEUE AppleBcmWifiEvtCreateTxQueue;
+EVT_NET_ADAPTER_CREATE_RXQUEUE AppleBcmWifiEvtCreateRxQueue;
+EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceTxQueue;
+EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceRxQueue;
+EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelQueue;
+EVT_WDF_INTERRUPT_ISR AppleBcmWifiEvtInterruptIsr;
+EVT_WDF_INTERRUPT_DPC AppleBcmWifiEvtInterruptDpc;
+
+#endif
