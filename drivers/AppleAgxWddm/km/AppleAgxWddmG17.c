@@ -24,6 +24,7 @@
 #include "agxw_g17_boot.h"
 #include "agxw_g17_bundle.h"
 #include "agxw_g17_job.h"
+#include "agxw_g17_pmc.h"
 
 #define AGXW_G17_TAG 'B71G'
 #define AGXW_G17_RESOURCES 9u
@@ -67,6 +68,10 @@ struct agxw_g17_platform
     struct agxw_g17_boot_config config;
     /* First render job (optional, armed separately). */
     PUCHAR gfx_data_view;
+    /* T8142 PMC voter interface (integration/agx-wddm-g17-pmc), job probe only. */
+    PUCHAR pmc_windows[2];
+    ULONG pmc_floor;    /* 0 capture only (default), 1 CLPC-style DCS/fabric floor for the jobs */
+    struct agxw_g17_pmc pmc;
     uint8_t *bundle_data;
     SIZE_T bundle_size;
     struct agxw_g17_bundle bundle;
@@ -426,7 +431,41 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         PAGE_READONLY | PAGE_NOCACHE);
     if (P->gfx_data_view == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+    if (P->job_armed)
+    {
+        /* Inside Aura's /arm-io passthrough (0x210000000..0x600000000). */
+        pa.QuadPart = (LONGLONG)AGXW_G17_PMC_VOTERS_PA;
+        P->pmc_windows[AGXW_G17_PMC_REGION_VOTERS] = (PUCHAR)MmMapIoSpaceEx(
+            pa, AGXW_G17_PMC_VOTERS_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        pa.QuadPart = (LONGLONG)AGXW_G17_PMC_RAILS_PA;
+        P->pmc_windows[AGXW_G17_PMC_REGION_RAILS] = (PUCHAR)MmMapIoSpaceEx(
+            pa, AGXW_G17_PMC_RAILS_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    }
     return STATUS_SUCCESS;
+}
+
+/* ---- PMC voter interface --------------------------------------------------------------- */
+
+static uint32_t AgxwG17PmcRead32(void *Context, uint32_t Region, uint32_t Offset)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    ULONG size = Region == AGXW_G17_PMC_REGION_VOTERS ? AGXW_G17_PMC_VOTERS_SIZE
+                                                       : AGXW_G17_PMC_RAILS_SIZE;
+    if (Region > AGXW_G17_PMC_REGION_RAILS || p->pmc_windows[Region] == NULL || Offset > size - 4u ||
+        (Offset & 3u))
+        return 0;
+    return READ_REGISTER_ULONG((volatile ULONG *)(p->pmc_windows[Region] + Offset));
+}
+
+static void AgxwG17PmcWrite32(void *Context, uint32_t Region, uint32_t Offset, uint32_t Value)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    ULONG size = Region == AGXW_G17_PMC_REGION_VOTERS ? AGXW_G17_PMC_VOTERS_SIZE
+                                                       : AGXW_G17_PMC_RAILS_SIZE;
+    if (Region > AGXW_G17_PMC_REGION_RAILS || p->pmc_windows[Region] == NULL || Offset > size - 4u ||
+        (Offset & 3u))
+        return;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(p->pmc_windows[Region] + Offset), Value);
 }
 
 /* ---- Job memory ------------------------------------------------------------------- */
@@ -674,6 +713,9 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
     P->job_repeat = 0u;
     P->job_repeat_delay_ms = 0u;
     P->job_gpc_perf = 1u;
+    P->pmc_floor = 0u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PmcFloor", &value))
+        P->pmc_floor = value != 0u;
     P->perf_policy = AGXW_G17_PERF_NATIVE;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
         P->perf_policy = value; /* the boot core refuses anything but 0 or 1 (P3) */
@@ -748,6 +790,11 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         RtlInitUnicodeString(&name, L"AgxwG17JobGenerations");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->generations,
                             P->job->generation_count * (ULONG)sizeof(P->job->generations[0]));
+    }
+    if (P->pmc.magic == AGXW_G17_PMC_BLOB_MAGIC)
+    {
+        RtlInitUnicodeString(&name, L"AgxwG17Pmc");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->pmc, sizeof(P->pmc));
     }
     RtlInitUnicodeString(&name, L"AgxwG17ReportLog");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.report_log,
@@ -893,6 +940,16 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         {
             struct agxw_g17_job_ops jobOps = {p, AgxwG17JobAllocate,
                                               p->job_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u};
+            struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
+            /* PMC items 1-7: capture always; raise only when asked, for the jobs. */
+            agxw_g17_pmc_init(&p->pmc, (p->pmc_windows[0] && p->pmc_windows[1]) ? &pmcOps : NULL);
+            if (p->pmc_windows[0] && p->pmc_windows[1])
+            {
+                if (p->pmc_floor)
+                    (VOID)agxw_g17_pmc_raise(&p->pmc);
+                else
+                    agxw_g17_pmc_capture(&p->pmc, &p->pmc.before);
+            }
             p->job = (struct agxw_g17_job *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p->job),
                                                             AGXW_G17_TAG);
             jobResult = p->job == NULL
@@ -915,6 +972,10 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                 }
                 jobResult = (LONG)agxw_g17_job_run_next(p->job, &p->expect);
             }
+            if (p->pmc.raised)
+                (VOID)agxw_g17_pmc_restore(&p->pmc);
+            else if (p->pmc_windows[0] && p->pmc_windows[1])
+                agxw_g17_pmc_capture(&p->pmc, &p->pmc.after);
             /* The boot trace may have gained a fault from the job. */
             AgxwG17Persist(Adapter, p, status);
             if (p->job != NULL)
