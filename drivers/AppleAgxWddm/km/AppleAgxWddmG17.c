@@ -21,11 +21,15 @@
  */
 #include "AppleAgxWddm.h"
 #include "agxw_g17_boot.h"
+#include "agxw_g17_bundle.h"
+#include "agxw_g17_job.h"
 
 #define AGXW_G17_TAG 'B71G'
 #define AGXW_G17_RESOURCES 9u
 #define AGXW_G17_ALIGN 0x4000u
-#define AGXW_G17_TABLES (AGXW_KERNEL_UAT_MAX_TABLES + 8u)
+/* Kernel mapper plus the job's user-VM mapper, both through the same ops. */
+#define AGXW_G17_TABLES (2u * AGXW_KERNEL_UAT_MAX_TABLES + 16u)
+#define AGXW_G17_BUNDLE_MAX (8u << 20)
 #define AGXW_ARM64_TLBI_VMALLE1OS ARM64_SYSINSTR(1, 0, 8, 1, 0)
 #define AGXW_ARM64_CNTVCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 2)
 /* Probe outcome as seen by PnP; the registry trace is the real evidence. */
@@ -56,6 +60,15 @@ struct agxw_g17_platform
     struct agxw_g17_table_ref tables[AGXW_G17_TABLES];
     ULONG table_count;
     struct agxw_g17_boot_config config;
+    /* First render job (optional, armed separately). */
+    PUCHAR gfx_data_view;
+    uint8_t *bundle_data;
+    SIZE_T bundle_size;
+    struct agxw_g17_bundle bundle;
+    struct agxw_g17_job_expect expect;
+    BOOLEAN job_armed;
+    WCHAR output_path[260];
+    struct agxw_g17_job *job;
     struct agxw_g17_boot boot;
 };
 
@@ -386,7 +399,47 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         if (g->cpu == NULL)
             return STATUS_INSUFFICIENT_RESOURCES;
     }
+    /* The job checks queue registration in the GFX DATA segment: read only and
+     * uncached, so no stale line can hide a firmware update (spec 2.6). The
+     * startup core itself never dereferences DATA. */
+    pa.QuadPart = (LONGLONG)P->config.regions[AGXW_G17_REGION_DATA_GFX].physical;
+    P->gfx_data_view = (PUCHAR)MmMapIoSpaceEx(
+        pa, (SIZE_T)P->config.regions[AGXW_G17_REGION_DATA_GFX].size,
+        PAGE_READONLY | PAGE_NOCACHE);
+    if (P->gfx_data_view == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
     return STATUS_SUCCESS;
+}
+
+/* ---- Job memory ------------------------------------------------------------------- */
+
+/* Zeroed, physically contiguous, write-combined, never freed (agxw_g17_job.h). */
+static int AgxwG17JobAllocate(void *Context, uint32_t Purpose, uint64_t Bytes,
+                              struct agxw_g17_job_memory *Out)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    uint64_t pa;
+    PUCHAR cpu;
+
+    if (Out == NULL || Bytes == 0u || (Bytes & (AGXW_G17_ALIGN - 1u)) != 0u ||
+        Bytes > (64u << 20))
+        return -1;
+    cpu = AgxwG17AllocateContiguous((SIZE_T)Bytes, TRUE, &pa);
+    if (cpu == NULL)
+        return -1;
+    /* Roots must be resolvable like every other page-table page. */
+    if (Purpose == AGXW_G17_JOB_MEM_ROOT)
+    {
+        if (p->table_count >= AGXW_G17_TABLES || Bytes != AGXW_G17_ALIGN)
+            return -1;
+        p->tables[p->table_count].physical = pa;
+        p->tables[p->table_count].cpu = cpu;
+        p->table_count++;
+    }
+    Out->cpu = cpu;
+    Out->physical = pa;
+    Out->bytes = Bytes;
+    return 0;
 }
 
 /* ---- Evidence --------------------------------------------------------------------- */
@@ -451,6 +504,194 @@ static NTSTATUS AgxwG17ConsumeArm(PAGXW_ADAPTER Adapter)
     return NT_SUCCESS(status) ? STATUS_SUCCESS : AGXW_G17_STATUS_ARM_STUCK;
 }
 
+/* ---- First render job: arming and input -------------------------------------------- */
+
+#define AGXW_G17_JOB_ARM_VALUE_NAME L"AgxwG17JobArm"
+#define AGXW_G17_STATUS_BOOT_FAILED (-1000)
+
+static NTSTATUS AgxwG17ReadValue(PAGXW_ADAPTER Adapter, PCWSTR Name, ULONG Type, PVOID Out,
+                                 ULONG OutSize, ULONG *Length)
+{
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+    ULONG bytes = 0, size = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + OutSize;
+    PKEY_VALUE_PARTIAL_INFORMATION info;
+    NTSTATUS status;
+
+    *Length = 0;
+    info = (PKEY_VALUE_PARTIAL_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, size, AGXW_G17_TAG);
+    if (info == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    status = IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+                                     KEY_READ, &key);
+    if (NT_SUCCESS(status))
+    {
+        RtlInitUnicodeString(&name, Name);
+        status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, info, size, &bytes);
+        ZwClose(key);
+    }
+    if (NT_SUCCESS(status) && (info->Type != Type || info->DataLength > OutSize))
+        status = STATUS_OBJECT_TYPE_MISMATCH;
+    if (NT_SUCCESS(status))
+    {
+        RtlCopyMemory(Out, info->Data, info->DataLength);
+        *Length = info->DataLength;
+    }
+    ExFreePoolWithTag(info, AGXW_G17_TAG);
+    return status;
+}
+
+static NTSTATUS AgxwG17ReadFile(PCWSTR Path, uint8_t **Data, SIZE_T *Size)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attributes;
+    IO_STATUS_BLOCK io;
+    FILE_STANDARD_INFORMATION standard;
+    HANDLE file = NULL;
+    NTSTATUS status;
+    uint8_t *buffer;
+
+    *Data = NULL;
+    *Size = 0;
+    RtlInitUnicodeString(&name, Path);
+    InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL,
+                               NULL);
+    status = ZwCreateFile(&file, GENERIC_READ | SYNCHRONIZE, &attributes, &io, NULL,
+                          FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = ZwQueryInformationFile(file, &io, &standard, sizeof(standard),
+                                    FileStandardInformation);
+    if (NT_SUCCESS(status) && (standard.EndOfFile.QuadPart <= 0 ||
+                               standard.EndOfFile.QuadPart > AGXW_G17_BUNDLE_MAX))
+        status = STATUS_FILE_TOO_LARGE;
+    if (!NT_SUCCESS(status))
+    {
+        ZwClose(file);
+        return status;
+    }
+    buffer = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                        (SIZE_T)standard.EndOfFile.QuadPart, AGXW_G17_TAG);
+    if (buffer == NULL)
+    {
+        ZwClose(file);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    status = ZwReadFile(file, NULL, NULL, NULL, &io, buffer,
+                        (ULONG)standard.EndOfFile.QuadPart, NULL, NULL);
+    ZwClose(file);
+    if (NT_SUCCESS(status) && io.Information != (ULONG_PTR)standard.EndOfFile.QuadPart)
+        status = STATUS_END_OF_FILE;
+    if (!NT_SUCCESS(status))
+    {
+        ExFreePoolWithTag(buffer, AGXW_G17_TAG);
+        return status;
+    }
+    *Data = buffer;
+    *Size = (SIZE_T)standard.EndOfFile.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+static VOID AgxwG17WriteFile(PCWSTR Path, const uint8_t *Data, ULONG Size)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attributes;
+    IO_STATUS_BLOCK io;
+    HANDLE file = NULL;
+
+    RtlInitUnicodeString(&name, Path);
+    InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL,
+                               NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&file, GENERIC_WRITE | SYNCHRONIZE, &attributes, &io, NULL,
+                                 FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
+                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL,
+                                 0)))
+        return;
+    (VOID)ZwWriteFile(file, NULL, NULL, NULL, &io, (PVOID)Data, Size, NULL, NULL);
+    ZwClose(file);
+}
+
+/* An armed job needs its bundle loaded and parsed BEFORE any arm is consumed or
+ * any register touched, so a bad input never costs the one-shot startup. */
+static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platform *P)
+{
+    WCHAR path[260];
+    ULONG value = 0, length = 0;
+    NTSTATUS status;
+
+    if (!AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, AGXW_G17_JOB_ARM_VALUE_NAME,
+                                &value) ||
+        value != AGXW_START_MODE_G17_BOOT_PROBE_REGISTRY)
+        return STATUS_SUCCESS; /* no job: the probe runs the startup only */
+    RtlZeroMemory(path, sizeof(path));
+    status = AgxwG17ReadValue(Adapter, L"AgxwG17JobBundlePath", REG_SZ, path,
+                              sizeof(path) - sizeof(WCHAR), &length);
+    if (NT_SUCCESS(status))
+        status = AgxwG17ReadValue(Adapter, L"AgxwG17JobBundleSha256", REG_BINARY,
+                                  P->expect.bundle_sha256, sizeof(P->expect.bundle_sha256),
+                                  &length);
+    if (NT_SUCCESS(status) && length != sizeof(P->expect.bundle_sha256))
+        status = STATUS_INVALID_PARAMETER;
+    if (NT_SUCCESS(status))
+        (VOID)AgxwG17ReadValue(Adapter, L"AgxwG17JobOutputPath", REG_SZ, P->output_path,
+                               sizeof(P->output_path) - sizeof(WCHAR), &length);
+    if (NT_SUCCESS(status))
+        status = AgxwG17ReadFile(path, &P->bundle_data, &P->bundle_size);
+    if (NT_SUCCESS(status) &&
+        agxw_g17_bundle_parse(P->bundle_data, P->bundle_size, &P->bundle) != AGXW_G17_BUNDLE_OK)
+        status = STATUS_INVALID_IMAGE_FORMAT;
+    if (!NT_SUCCESS(status))
+        return status;
+    RtlCopyMemory(P->expect.output_sha256, agxw_g17_triangle_rgba_sha256,
+                  sizeof(P->expect.output_sha256));
+    P->job_armed = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwG17ConsumeJobArm(PAGXW_ADAPTER Adapter)
+{
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+    ULONG bytes = 0;
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    NTSTATUS status = IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+                                              PLUGPLAY_REGKEY_DRIVER, KEY_ALL_ACCESS, &key);
+    if (!NT_SUCCESS(status))
+        return AGXW_G17_STATUS_ARM_STUCK;
+    RtlInitUnicodeString(&name, AGXW_G17_JOB_ARM_VALUE_NAME);
+    status = ZwDeleteValueKey(key, &name);
+    if (NT_SUCCESS(status))
+        status = ZwFlushKey(key);
+    if (NT_SUCCESS(status) &&
+        ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer),
+                        &bytes) != STATUS_OBJECT_NAME_NOT_FOUND)
+        status = AGXW_G17_STATUS_ARM_STUCK;
+    ZwClose(key);
+    return NT_SUCCESS(status) ? STATUS_SUCCESS : AGXW_G17_STATUS_ARM_STUCK;
+}
+
+static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform *P,
+                              LONG Result)
+{
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+                                            PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
+        return;
+    if (P->job != NULL)
+    {
+        RtlInitUnicodeString(&name, L"AgxwG17JobTrace");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->job->trace,
+                            sizeof(P->job->trace));
+    }
+    RtlInitUnicodeString(&name, L"AgxwG17JobResult");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &Result, sizeof(Result));
+    (VOID)ZwFlushKey(key);
+    ZwClose(key);
+}
+
 /* ---- Entry ------------------------------------------------------------------------- */
 
 NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface)
@@ -490,14 +731,28 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * records what the firmware published even when the probe is not armed. */
     status = AgxwG17AdmitResources(p, DxgkInterface, interfaceSize);
     p->resources.admission_status = (int32_t)status;
+    /* Only an armed probe may read the job input: an unarmed start stays
+     * registry-only. A bad job input stops here with both arms intact. */
+    if (NT_SUCCESS(status))
+    {
+        ULONG armed = 0;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, AGXW_G17_ARM_VALUE_NAME,
+                                   &armed) &&
+            armed == AGXW_START_MODE_G17_BOOT_PROBE_REGISTRY)
+            status = AgxwG17PrepareJob(Adapter, p);
+    }
     if (NT_SUCCESS(status))
         status = AgxwG17ConsumeArm(Adapter);
+    if (NT_SUCCESS(status) && p->job_armed)
+        status = AgxwG17ConsumeJobArm(Adapter);
     if (NT_SUCCESS(status) && AgxwClaimUptimeMarkerNamed(AGXW_G17_MARKER))
         status = STATUS_PNP_REBOOT_REQUIRED; /* already probed in this boot */
     if (!NT_SUCCESS(status))
     {
         /* Nothing firmware-visible exists: nothing to retain. */
         AgxwG17Persist(Adapter, p, status);
+        if (p->bundle_data != NULL)
+            ExFreePoolWithTag(p->bundle_data, AGXW_G17_TAG);
         ExFreePoolWithTag(p, AGXW_G17_TAG);
         return status;
     }
@@ -529,10 +784,34 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * bounded wait sixteen-fold. Restored before returning. */
     (VOID)ExSetTimerResolution(10000u, TRUE);
     result = agxw_g17_boot_run(&p->boot, &bound, &p->config);
-    (VOID)ExSetTimerResolution(0, FALSE);
-
     status = result == AGXW_G17_BOOT_OK ? AGXW_G17_STATUS_RUNNING : AGXW_G17_STATUS_FAILED;
     AgxwG17Persist(Adapter, p, status);
-    /* `p` and everything it reaches are retained until reboot. */
+
+    if (p->job_armed)
+    {
+        LONG jobResult = AGXW_G17_STATUS_BOOT_FAILED;
+        if (result == AGXW_G17_BOOT_OK)
+        {
+            struct agxw_g17_job_ops jobOps = {p, AgxwG17JobAllocate};
+            p->job = (struct agxw_g17_job *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p->job),
+                                                            AGXW_G17_TAG);
+            jobResult = p->job == NULL
+                            ? (LONG)STATUS_INSUFFICIENT_RESOURCES
+                            : (LONG)agxw_g17_job_run_triangle(p->job, &p->boot, &p->bundle,
+                                                              &jobOps, p->gfx_data_view,
+                                                              &p->expect);
+            /* The boot trace may have gained a fault from the job. */
+            AgxwG17Persist(Adapter, p, status);
+        }
+        AgxwG17PersistJob(Adapter, p, jobResult);
+        /* The image is evidence either way (a mismatch is still worth seeing). */
+        if (p->job != NULL && p->output_path[0] != 0)
+            AgxwG17WriteFile(p->output_path, p->job->rgba, (ULONG)sizeof(p->job->rgba));
+        /* The bundle source is CPU-only: the job copied it into retained pages. */
+        ExFreePoolWithTag(p->bundle_data, AGXW_G17_TAG);
+        p->bundle_data = NULL;
+    }
+    (VOID)ExSetTimerResolution(0, FALSE);
+    /* `p` and everything the firmware can reach are retained until reboot. */
     return status;
 }
