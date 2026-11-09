@@ -723,6 +723,7 @@ configure_mesa() {
     # $TOOLCHAINS (see the toolchain manifest); a missing one fails configure.
     "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
         --wrap-mode=nodownload \
+        -Dzlib:default_library=static \
         -Db_ndebug=true \
         -Dvulkan-drivers=asahi -Dgallium-drivers= -Dplatforms=windows \
         -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \
