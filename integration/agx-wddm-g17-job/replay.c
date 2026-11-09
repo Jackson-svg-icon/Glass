@@ -755,6 +755,16 @@ static void fw_check_draw(void)
     fw_check_user_vm();
 }
 
+/* Items 59-61: what fragment +0x2104 / +0x210c must hold at a draw doorbell. */
+static struct agxw_g17_job_ops job_ops;
+static void expect_gpc_words(uint32_t gen)
+{
+    int copy = (job_ops.flags & AGXW_G17_JOB_GPC_PERF) && m.k.gpc_nonzero;
+    expect(k32(X_JOB_HIGH + 0x4000 + 0x2104) == (copy ? 1u : 0u) &&
+               k32(X_JOB_HIGH + 0x4000 + 0x210c) == (copy ? 5u : 0u),
+           "generation %u: fragment +0x2104/+0x210c hold the sampled GPC bits (or zero)", gen);
+}
+
 /* Generation N at its doorbell (items 52-57), checked from the model's memory. */
 static void mask_stamps(uint8_t *g)
 {
@@ -816,6 +826,7 @@ static void fw_check_next(uint32_t gen)
     for (int i = 0; i < 16; i++)
         a5 &= region_is(X_CTX, X_PIXELS + (uint64_t)i * PAGE, PAGE, 0xa5);
     expect(a5, "generation %u: output refilled with 0xa5 before its doorbell", gen);
+    expect_gpc_words(gen);
 }
 
 static void write_pixels(void)
@@ -911,6 +922,7 @@ static int job_control(int role, uint64_t msg)
         jm.generation = 1;
         jm.gen1_saved = xread(0, X_JOB_HIGH, jm.gen1_graph, sizeof(jm.gen1_graph)) == 0;
         fw_check_draw();
+        expect_gpc_words(1);
         /* The firmware links the scheduler into the job list while it runs. */
         kput32(X_JOB_HIGH + 0x8000 + 0x94, 1);
         kput64(X_JOB_LIST, X_JOB_HIGH + 0x8000);
@@ -993,7 +1005,8 @@ static int32_t failing_table_allocate(void *c, uint32_t level, struct agxw_kerne
 static struct agxw_g17_job *job, *job2;
 static struct agxw_g17_bundle bundle;
 static struct agxw_g17_job_expect expectation;
-static const struct agxw_g17_job_ops job_ops = {&jm, job_allocate};
+static struct agxw_g17_job_ops job_ops = {&jm, job_allocate, AGXW_G17_JOB_GPC_PERF};
+/* (declared above for the model's doorbell checks) */
 static int happy_allocations;
 
 static int start(const struct jknobs *k, FILE *transcript)
@@ -1546,7 +1559,33 @@ int main(int argc, char **argv)
               "generation 6: pixels read back after its own draw, stamps 0x600 by firmware");
         check(boot->perf.updates == 0 && job->generations[5].perf_state == UINT32_MAX,
               "model GFX1 emits no power decisions: none recorded (item 58)");
+        check(job->generations[0].gpc_control == 0 && job->generations[0].gpc_map == 0 &&
+                  job->generations[5].gpc_control == 0 && gpc_reads == 12,
+              "GPC perf words sampled before every draw; zero keeps Linux's bytes (items 59, 61)");
     }
+    for (int copy = 1; copy >= 0; copy--)
+    {
+        /* Items 59, 60: nonzero GPC perf words, copied (or only recorded). */
+        struct jknobs none2 = {0};
+        const char *name = copy ? "GPC perf words nonzero, copied" : "GPC perf words nonzero, copy off";
+        int okg = 1;
+        job_ops.flags = copy ? AGXW_G17_JOB_GPC_PERF : 0u;
+        check(start(&none2, NULL) == 0 && boot->running, "%s: startup reached RUNNING", name);
+        m.k.gpc_nonzero = 1;
+        okg &= run_job(job) == 0;
+        for (int n = 0; n < 3 && okg; n++)
+            okg &= agxw_g17_job_run_next(job, &expectation) == 0;
+        for (uint32_t i = 0; i < job->generation_count; i++)
+            okg &= job->generations[i].gpc_control == 0x80000003u && job->generations[i].gpc_map == 0xa5u;
+        check(okg && job->generation == 4 && m.violations == 0 &&
+                  k32(X_JOB_HIGH + 0x4000 + 0x2104) == (copy ? 1u : 0u) &&
+                  k32(X_JOB_HIGH + 0x4000 + 0x210c) == (copy ? 5u : 0u),
+              "%s: four generations, raw words recorded, descriptor bits %s", name,
+              copy ? "1 and 5" : "left zero");
+        m.k.gpc_nonzero = 0;
+        jm.running = 0;
+    }
+    job_ops.flags = AGXW_G17_JOB_GPC_PERF;
 
     /* ---- Faults after publication. ---- */
 #define K(field) ((struct jknobs){.field = 1})

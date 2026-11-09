@@ -69,7 +69,11 @@ struct agxw_g17_job_ops {
      * Nonzero = refused; anything returned in `out` is kept, not freed. */
     int (*allocate)(void *context, uint32_t purpose, uint64_t bytes,
                     struct agxw_g17_job_memory *out);
+    /* AGXW_G17_JOB_GPC_PERF: copy the sampled GPC perf-state bits into the
+     * fragment descriptor at each draw (items 59-61). */
+    uint32_t flags;
 };
+#define AGXW_G17_JOB_GPC_PERF 0x1u
 
 /* The operator-armed digests. bundle_sha256 is checked before anything is
  * allocated; success requires the read-back RGBA to hash to output_sha256
@@ -285,6 +289,8 @@ struct agxw_g17_job_generation {
     uint32_t perf_events_21d; /* GFX1 0x300021d records while it ran */
     uint64_t draw_counter;
     uint64_t done_counter;
+    uint32_t gpc_control; /* raw SGX 0xe0141c sampled before this draw */
+    uint32_t gpc_map;     /* raw SGX 0xe01480 */
 };
 
 /* A user-VM driver object: VA, size, trailing unmapped guard pages. */

@@ -172,7 +172,7 @@ static struct
 
 struct knobs
 {
-    int cpu_busy_after_stop, other_queue_selected;
+    int cpu_busy_after_stop, other_queue_selected, gpc_nonzero;
     int gfx_off, power_stuck, bad_family, bad_cores, bad_boot_control, hello_bad,
         hello_silent, ap_bad, ack_bad, crash_initdata, recovery, corrupt_cursor,
         root_change, root2_absent, a2i_stuck, openings_stuck, idle_stuck, dma_fail,
@@ -555,11 +555,22 @@ static uint64_t stopped_value(uint32_t off, int width)
     return ((uint64_t)off << 8) | (uint64_t)width;
 }
 
+static unsigned long gpc_reads;
 static uint32_t mmio_read32(void *c, uint32_t w, uint32_t off)
 {
     (void)c;
     if (w == AGXW_G17_WINDOW_SGX && stopped_offset(off, 32))
         return (uint32_t)stopped_value(off, 32);
+    /* Items 59-61: the GPC perf-state words, only while powered and running. */
+    if (w == AGXW_G17_WINDOW_SGX && (off == 0xe0141c || off == 0xe01480))
+    {
+        if (!powered() || ((m.cpu[0] & 0x30) == 0 && (m.cpu[1] & 0x30) == 0))
+            violation("GPC perf-state read %x while off or stopped", off);
+        gpc_reads++;
+        if (!m.k.gpc_nonzero)
+            return 0;
+        return off == 0xe0141c ? 0x80000003u : 0x000000a5u;
+    }
     if (w == AGXW_G17_WINDOW_SGX)
     {
         if (off != 0xe80000 && off != 0xe80110 && !powered())

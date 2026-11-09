@@ -279,6 +279,23 @@ Draw and evidence
     hash, draw and completion counters and GFX1's decisions while it ran
     (0x3000209 updates and last state, 0x300021d events).
 
+## GPC performance-state fields (after boot 62, 2026-11-09)
+
+Every failure (boots 57-59, 62) coincides with GFX1's limiter engaging
+(0x3000209 state 5, 6 or 25 and 0x300021d carrying 74, the target of the
+startup data's thermal/power block); the one completion and all of Linux
+stayed at 0. Native 3D submit copies bit 0 of SGX 0xe0141c into fragment
++0x2104 and the low nibble of SGX 0xe01480 into +0x210c; Linux's M5 path
+leaves both 0, which only matters once the limiter engages.
+
+59. Copy anything but those bits, into other offsets, or sample them earlier
+    than the draw publication (native copies at submit); generation N must
+    re-sample after restoring the template.
+60. Sample them while the GPU is off, after a stop, or write any register;
+    lose the raw values (the trace keeps both, per job the generation record).
+61. Change the descriptors when both read 0: they must stay byte-identical
+    to Linux's (the zero case is today's behaviour).
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -321,6 +338,8 @@ firmware model and injects one fault per case. Item -> case:
 | 51 | generation 2 before retirement (scheduler linked): refused, no write, session continues; no generation after a failure |
 | 52, 53, 54, 55, 57 | generations 2..6: model checks at each doorbell the outer records, items, kicks, stamp fields, cleared scheduler and timestamps, descriptors restored from generation 1, previous stamps untouched, output refilled with 0xa5 (a wrong stamp field is caught: mutation run) |
 | 56, 58 | recovery in generation 2: fails closed with the full fault evidence and a generation-2 record; every generation records polls, oracle, hash and counters |
+| 59, 60 | nonzero GPC words: raw values recorded per generation, bits copied to +0x2104/+0x210c at every doorbell (a wrong offset is caught: mutation run), copy off leaves zero; the model refuses the reads while off or stopped |
+| 61 | happy path: both words read 0, descriptors byte-identical to the independent encoding |
 | 48 | after a job fault: registers read with the guard passed; CPU still busy after the stop: nothing past the ASC status read |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

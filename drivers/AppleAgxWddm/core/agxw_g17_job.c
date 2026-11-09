@@ -1427,6 +1427,8 @@ static int install(struct agxw_g17_job *j)
     return fail(j, AGXW_G17_JOB_ERR_TIMEOUT, pack(outer, inner));
 }
 
+static void apply_gpc_perf(struct agxw_g17_job *j, struct agxw_g17_job_generation *g);
+
 static int publish(struct agxw_g17_job *j)
 {
     static const uint32_t one[3] = {1, 1, 1};
@@ -1459,6 +1461,8 @@ static int publish(struct agxw_g17_job *j)
         return fail(j, AGXW_G17_JOB_ERR_BUSY, pack(t->outer[AGXW_G17_JOB_SNAP_BEFORE_DRAW], inner));
     for (unsigned s = 0; s < 2u; s++)
         put32(j->queues.cpu, pointers_at[s] + 0x40u, agxw_g17_graphics_pointer_head(1));
+    if (j->generation_count != 0u)
+        apply_gpc_perf(j, &j->generations[0]);
     if ((status = publish_records(j, 2, (uint16_t)agxw_g17_graphics_pointer_head(1))) != 0)
         return status;
     if (j->boot->ops.counter)
@@ -1741,6 +1745,24 @@ static void end_generation(struct agxw_g17_job *j, struct agxw_g17_job_generatio
     g->done_counter = now(j);
 }
 
+/* Items 59-61: native 3D submit copies bit 0 of SGX 0xe0141c to fragment
+ * +0x2104 and the low nibble of SGX 0xe01480 to +0x210c. Sampled right
+ * before the draw is published; both raw words are kept. Zero leaves the
+ * Linux bytes unchanged. */
+static void apply_gpc_perf(struct agxw_g17_job *j, struct agxw_g17_job_generation *g)
+{
+    const struct agxw_g17_boot_ops *o = &j->boot->ops;
+    if (o->read32 == NULL)
+        return;
+    g->gpc_control = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe0141cu);
+    g->gpc_map = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe01480u);
+    if ((j->ops.flags & AGXW_G17_JOB_GPC_PERF) == 0u)
+        return;
+    put32(j->graph.cpu, FRAGMENT + 0x2104u, g->gpc_control & 1u);
+    put32(j->graph.cpu, FRAGMENT + 0x210cu, g->gpc_map & 0xfu);
+    barrier(j);
+}
+
 /* Item 51: every retirement condition of generation `previous`, reads only. */
 static int retired(struct agxw_g17_job *j, uint32_t previous)
 {
@@ -1878,6 +1900,7 @@ int agxw_g17_job_run_next(struct agxw_g17_job *j, const struct agxw_g17_job_expe
     barrier(j);
     if ((status = publish_next_draw(j, generation)) != 0)
         goto failed;
+    apply_gpc_perf(j, g);
     /* Item 55: fresh flags, then both records at the application head. */
     j->boot->signalled[0] = j->boot->signalled[1] = 0;
     if ((status = publish_records(j, j->outer_head,
