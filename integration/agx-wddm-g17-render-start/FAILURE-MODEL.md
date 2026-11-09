@@ -656,13 +656,10 @@ returning success. dxgkrnl then abandoned the adapter.
     wait in those DDIs or a submit that cannot rebind (the device then
     breaks, as in boot 98). DestroyDevice already holds the lock for up to
     1 s waiting for idle (F3).
-  - Cost: one memset of 46,088,192 bytes of write-combined memory.
-    Estimated 5-12 ms at 4-10 GB/s of streaming stores, at most ~50 ms at
-    1 GB/s. Not measured on hardware yet.
-  - Residual: the scrub resets the USC owner record with the pool,
-    assuming the firmware takes the owner from memory at each generation
-    (job item 91). Linux aliases without a reset, so no hardware run has
-    shown it either way.
+  - Cost: one memset of 46,088,192 bytes of write-combined memory; boot 101
+    measured 5,122 us and 4,121 us.
+  - Boot 101 drew a wrong image on the second device's sixth generation
+    (A13): 0.19.13.0 reset the lists but not the rings' counters.
   - Bring-up opt-out (fail-closed): a build compiled with
     AGXW_G17_BRINGUP_UNSAFE_HANDOFF (AGXW_EXTRA_DEFINES in build-macos.sh)
     reads the admin-only driver-key DWORD AgxwG17HandoffUnsafeNoScrub; 1
@@ -686,6 +683,32 @@ returning success. dxgkrnl then abandoned the adapter.
     `SCRUB` OK, pages 2813, and its elapsed_us. The second run then journals
     A11's sequence and draws its image.
 
+- **A13. The second device's sixth generation draws a wrong image after the
+  scrub (boot 101, 0.19.13.0, run 33).** Device 1: 8/8 Linux SHA. Teardown:
+  `REDIRECTED`, `SCRUB` (2813 pages, 5,122 us), `RETAINED`. Device 2:
+  `CREATE_DEVICE` / `HANDOFF` generation 8, `JOB_OPEN` / `HANDOFF` OK;
+  generations 1-5 match the Linux SHA, generation 6 retires normally (121 ms,
+  no fault) with 864 pixels (0,0,0,0): 27 aligned 8x4 groups, all background,
+  the triangle intact. 0.19.12.0 (no scrub) drew 16/16 on devices 2 and 3 in
+  boot 100.
+  - Cause (job item 92, a reading: the receipts hold no allocator state):
+    the scrub rebuilt the USC directory, free list and owner and the PB page
+    list but kept PB slot 0 and UMA slot 1, which carry the rings' counters
+    (Linux g18/fw/submission.rs halLoadPBDesc/halLoadUMADesc;
+    g17/fw/buffer.rs reload_descriptor). The firmware went on from device
+    1's positions over lists holding only the open's prefix. Thread-group
+    sized losses of background pixels point at the USC ring.
+  - Fix (0.19.14.0): the scrub is a fresh open by the open's encoders,
+    descriptor slots and PB manager records included (job item 92). The km
+    side is unchanged: DestroyDevice (and CreateDevice as a fallback) at
+    PASSIVE under DeviceLock, never a submit.
+  - Not proven offline: the replay reproduces the sixth-generation failure
+    with the 0.19.13.0 core only because its USC rate per render is fitted
+    to boot 101. If the M5 firmware keeps the counters in a private cache
+    instead of the slots, 0.19.14.0 fails the same way.
+  - Next boot: the second client's 8 generations all match the Linux SHA;
+    teardowns journal `SCRUB` OK with 2813 pages.
+
 How to read a start failure: Microsoft-Windows-DxgKrnl-Admin event 549
 gives the stage and NTSTATUS. A DxgKrnl ETW session around the restart
 (`etw-start.ps1` / `etw-stop.ps1` / `etw-window.ps1` in the hardware package)
@@ -707,3 +730,4 @@ gives the dxgkrnl triage text (AzureTriage events) and the DDI order.
 11. After `JOB_SUBMIT`: the first-pass `SERVICE` / `OK` record, and any `SERVICE` / `STALL` with its last service result and progress (A9).
 12. A second client run: `CREATE_DEVICE` / `HANDOFF` on the first device's slot, `JOB_OPEN` / `HANDOFF` OK, and its `NOTIFY` (A11).
 13. The first client's teardown: `DESTROY_DEVICE` / `SCRUB` OK with 2813 pages and its elapsed_us, before the second client's `CREATE_DEVICE` (A12).
+14. Every generation of the second client after the scrub matches the Linux SHA, past the sixth (A13).

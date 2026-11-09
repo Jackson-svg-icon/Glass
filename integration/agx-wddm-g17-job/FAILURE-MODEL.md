@@ -566,21 +566,18 @@ since all of it is mapped RW in its VM too.
       allocators would fault. The scrub re-runs the open's own encoders
       (`encode_usc_pool`, `encode_page_list`, `encode_deflake`), the same
       functions the open calls.
-    - The pool reset without its owner. Linux graphics_usc.rs notes that the
-      firmware advances the free-ring cursors and returns directory units
-      while the pool is in use, and that the owner record must agree with
-      the free list. So the kernel-only USC owner and inner word are
-      re-encoded (`encode_usc_owner`) with the directory and free list.
+    - The lists reset without the firmware's ring state. In 0.19.13.0 only
+      the USC owner went back with them; item 92 (boot 101) shows the ring
+      counters in PB slot 0 / UMA slot 1 must go back too.
     - Kernel-only bytes holding the previous client's data flow on: its
       command's values in the graph descriptors (and the host template),
       the USC statistics, the timestamps and the host RGBA copy are zeroed.
       The next generation must carry the new VM's command, which encodes the
       descriptors anew before its doorbell (item 90).
-    - The scrub disturbs what the firmware holds across generations. The
-      scheduler block (the retirement proof), PM records, scene records,
-      signals, queues, job list, SKSM rings, PB slot 0 and UMA slot 1 are
-      not written: they hold addresses, counts, cursors and generation
-      numbers, the same for every VM. The session stays handoff-ready.
+    - The scrub disturbs what the queues hold across generations. The
+      scheduler block (the retirement proof), signals, queues, job list,
+      SKSM rings and outer ring are not written. The session stays
+      handoff-ready.
     - The scrub runs while work may still use the objects: refused (STATE,
       nothing written) unless `agxw_g17_job_handoff_ready`.
     - The scrub runs while the previous VM can still reach them: refused
@@ -604,13 +601,66 @@ since all of it is mapped RW in its VM too.
       0.19.12.0's (render-start A12: the admin-only driver-key DWORD
       AgxwG17HandoffUnsafeNoScrub, set by the bring-up arm step).
 
-    Not proven: that the firmware takes the USC owner from memory at each
-    generation (the runtime config names it with update/owner context set)
-    rather than caching cursors privately. Linux aliases the pool without
-    resetting it. If B's first generation faults in the USC allocator on
-    hardware, this is the first suspect. The PM records are kept: Linux
-    keeps them across a hand-off and nothing shows the firmware moving the
-    page list.
+    0.19.13.0 kept the PM records and both descriptor slots; item 92
+    replaces that part.
+
+## The scrub left the rings' counters behind (0.19.14.0, after boot 101)
+
+Boot 101 (0.19.13.0, run 33): device 1 drew 8/8; DestroyDevice journaled
+REDIRECTED, SCRUB (2813 pages, 5122 us), RETAINED. Device 2 took the job over
+(CREATE_DEVICE HANDOFF generation 8, JOB_OPEN HANDOFF OK). Its generations
+1-5 matched the Linux image; generation 6 retired normally (no fault, fence 6
+in 121 ms) with 864 wrong pixels: 27 groups of 8x4 pixels, x aligned to 8 and
+y to 4, every one a clear-colour (16,16,16,255) pixel stored as (0,0,0,0); the
+triangle was intact. 0.19.12.0 (no scrub) drew 16/16 on devices 2 and 3 in
+boot 100.
+
+92. Rebuild an allocator's lists without its ring state. The native driver
+    loads each pool's ring counters into its descriptor before every submit
+    and stores them back on completion (Linux g18/fw/submission.rs, decoded
+    from the 25G83 kernelcache: halLoadPBDesc/halStorePBDesc, the PB
+    counters in descriptor words 2/3; halLoadUMADesc/halStoreUMADesc, the UMA
+    ring counters, from a pool state whose fields sit where the USC owner's
+    do). g17/fw/buffer.rs reload_descriptor resets both PB counters whenever
+    the page list is rebuilt. 0.19.13.0 rebuilt the USC directory, free list
+    and owner and the PB page list but kept PB slot 0 and UMA slot 1, so the
+    firmware went on from device 1's ring positions over lists that held only
+    the open's prefix.
+    - Reading of boot 101: the 8x4 groups are 32-pixel thread groups, and
+      only background (clear) pixels were lost, the per-thread-group USC
+      allocations that the background program uses. That fits the USC ring
+      running past the rebuilt 0x2600 units at the sixth render better than
+      the PB (a bad PB page would lose tile lists, the triangle with them).
+      The receipts hold no allocator state, so this is a reading, not a
+      measurement.
+    - Fix: the scrub is a fresh open, by the open's own encoders:
+      `encode_usc_pool`, `encode_page_list`, `encode_deflake`,
+      `encode_allocator_records` (the PB manager records, scene 1 and the
+      USC owner, factored out of `build_job_graph`) and `encode_slots` /
+      `write_slots` (factored out of `attach`), over zeroed objects and a
+      zeroed [PM, timestamps] graph range. PB slot 0 and UMA slot 1 go back
+      to their open values with the lists, and the PB control's host reset
+      request (+0x60 = 1, g17/fw/buffer.rs Control) is set again.
+    - Placement (the client-writable lists): Linux puts the USC directory,
+      free list and blocks and the PB page list in the application VM,
+      PROT_GPU_SHARED_RW (m5/resources/graphics_usc.rs new_in_range,
+      parameter_buffer.rs new_reference via graphics_memory.rs
+      allocate_compact), and the hardware reads them through the client VAs
+      the descriptors carry. Nothing moves; a client's writes there are
+      overwritten by the rebuild before another client can see them.
+    - Evidence offline: the replay's firmware model keeps both rings' counters
+      in the slots and takes from the lists each render (720 USC units and 2
+      PB pages per render). 720 is fitted: it is the rate that puts device
+      B's sixth render past the rebuilt prefix after device A's eight. So the
+      replay shows the mechanism is consistent with boot 101 and that the fix
+      removes it under that model; it is not an independent measurement. The
+      shipped 0.19.13.0 core (42ae01e), run against it by `run.py`, draws
+      device B's generations 1-5 and gets the sixth wrong with no fault.
+    - Not proven: that the M5 firmware takes the counters from the slots
+      rather than a private cache (G15's managers are ASC-cached, Linux
+      g15/pools.rs, and are reset only through a firmware re-initialization).
+      If it caches them, this fix fails like 0.19.13.0 and the hand-off has
+      to keep the lists instead.
 
 ## Replay coverage
 
@@ -680,7 +730,7 @@ firmware model and injects one fault per case. Item -> case:
 | 88 | device vm, split: at submit the probe sees only the TA record out (producer 3, consumers 2), nothing stamped, and leaves the job byte-identical; once the fragment record is out, the TA timed and not yet stamped; at retirement every retirement condition, the render-start A9 "done" detail 0x040404444444a8f3, and the FINAL snapshot refreshed |
 | 89 | stamps (device VM, the translated M5 payload, split with a 1000 us settle, first two submits): at each submit the published descriptors name signals STAMPS_A + 10/11 * 4 with generation x 0x100 (0x100, then 0x200 after re-translating) and the TA end at TIMESTAMPS + 8, and the probe expects that value; the model then retires the TA as boot 97 showed (outer at the head, TA pointers moved, TA end landed, scheduler 1/1, stamps still the previous generation's; for generation 1 the probe packs to boot 97's detail 0x030303444111922c); the very next service call publishes the fragment record; completion reads the stamps the model wrote through the descriptors' own targets and values. `run.py` mutation runs, each failing this case: the stamp wait restored (stalls at 200000 polls with the TA retired, boot 97's shape), the first submit encoding generation 0's stamp (caught by the core check, and with it disabled by completion), the TA end timestamp moved (with the core check disabled: the split rule never holds) |
 | 90 | handoff (device VMs A then B, split with a 1000 us settle): A opens on slot 5, submits and retires; TTBAT[5] is redirected to A's empty root (A destroyed); a second open on slot 6 is refused BUSY at JOB_GRAPH (detail 0x900001) with nothing allocated or mapped; B on slot 6 is refused; B's owner replaces TTBAT[5] and the job rebinds to B (every object at the same VA, PA and RW leaf through both roots, PB aliases on the same backing, no doorbell); a NULL command is refused; B's command draws generations 2 and 3 into B's pages (0xa5 before, the Linux J813 image after) and A's pages stay untouched. The model checks every driver object through TTBAT[5] at every generation-N doorbell. `run.py` mutation runs, each failing this case: the second open not refused (boot 98: MAPPING at JOB_GRAPH after the objects were allocated and mapped), a rebind that aliases nothing, a rebind onto another slot |
-| 91 | handoff, before A goes: A's shaders write 0x5a over all 35 driver objects (46,088,192 bytes) through TTBAT[5], and the USC owner, inner word, statistics and timestamps are overwritten; a scrub while TTBAT[5] names A is refused (detail 0x5c2b05) with every byte intact; after the redirect a rebind before the scrub is refused (detail 0x910000) with nothing mapped; the scrub zeroes 46,088,192 bytes and re-encodes the directory, free list, page list, deflake page and USC owner (every object equal to an independent encoding of the open's contents, no 0x5a byte where the open puts none), zeroes A's descriptors, the statistics and the timestamps, leaves the scheduler, PM and scene records, signals, queues, job list, SKSM rings, PB/UMA slots and outer ring byte-identical, and ends with a barrier at which every object already held its final bytes; through B's root after the rebind every object equals the open's contents; B's two draws give the Linux J813 image. At every generation-N doorbell the model checks the directory, free list, owner, page list and deflake page against the open's encoding and faults the draw otherwise. `run.py` mutation runs, each failing this case: a scrub that writes nothing (A's bytes reach B; the draw faults), a scrub without the re-initialization (the draw faults), a scrub that keeps the old USC owner (the draw faults) |
+| 91, 92 | handoff: A retires 8 generations (the model's rings move on in the slots); A's shaders then write 0x5a over all 35 driver objects (46,088,192 bytes) through TTBAT[5] and aim the next 64 USC units and PB pages at B's framebuffer, and the USC owner, inner word, statistics, PB read cursor and timestamps are overwritten; a scrub while TTBAT[5] names A is refused (detail 0x5c2b05) with nothing written; after the redirect a rebind before the scrub is refused (detail 0x910000) with nothing mapped; the scrub zeroes 46,088,192 bytes and runs the open's encoders (every object equal to an independent encoding of the open's contents, no byte A wrote left), leaves the graph's [0xc000, 0x38010) and both descriptor slots byte-identical to the open's and A's descriptors zero, leaves the scheduler block, signals, queues, job list, SKSM rings and outer ring byte-identical, and ends with a barrier at which every object already held its final bytes; through B's root every object equals the open's contents; B's 24 generations each retire and give the Linux J813 image, and the model never takes an entry outside the pools. `run.py` mutation runs, each failing this case: a scrub that writes nothing, a scrub without the open's encoders, the ring counters kept (0.19.13.0), the UMA counters kept, the PB counters kept, the client's lists kept. Regression: the 0.19.13.0 core (42ae01e) draws device B's generations 1-5 and gets the sixth wrong with no fault, as boot 101 |
 | 91 | handoff-unsafe (built without and, by `run.py`, with AGXW_G17_BRINGUP_UNSAFE_HANDOFF): a job asking for AGXW_G17_JOB_UNSAFE_NO_SCRUB; without the define the rebind without a scrub is refused (detail 0x910000) with nothing mapped, then the scrub and rebind run; with it B rebinds with no scrub and every object aliased as A left it (0.19.12.0's hand-off); B's generation 2 draws the Linux J813 image either way. `run.py` mutation run failing this case: the opt-out honoured without the define |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 
@@ -56,6 +57,10 @@ RETIRED = {"outer": [4, 4, 4], "inner": [4] * 6, "progress": [2, 0x100, 0, 0x100
 GUARD_OFF = ("            return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0x89000000u | (s << 16) | (generation & 0xffffu));\n",
              "            continue;\n")
 FIRST_STAMP_0 = ("    put32(ta, 0x8b6, 0x100u);\n", "    put32(ta, 0x8b6, 0u);\n")
+# Item 92: the scrub's open encoders, and its rewrite of the descriptor slots.
+REINIT = ("    encode_usc_pool(j);\n    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||\n"
+          "        (status = encode_allocator_records(j, g)) != 0 || (status = encode_slots(j, pb, umad)) != 0)\n")
+SLOTS = "    /* Item 92: the firmware's ring counters, in step with the lists. */\n    write_slots(j, pb, umad);\n"
 MUTANTS = [
     ("split_waits_for_ta_stamp", "stamps",  # 1cfc4c3's rule, the boot 97 stall
      [("    if (!same3(outer, j->outer_head) || end == 0u)\n",
@@ -97,19 +102,31 @@ MUTANTS = [
      [("    j->scrubbed = 0;\n    for (uint32_t i = 0; i < count; i++)\n",
        "    j->scrubbed = 1;\n    j->scrubs++;\n    j->needs_command = 1;\n    return 0;\n"
        "    for (uint32_t i = 0; i < count; i++)\n")]),
-    # The scrub zeroes but does not re-run the open's encoding (directory, free
-    # list, page list, deflake page, USC owner): the firmware's allocators break.
+    # The scrub zeroes but does not re-run the open's encoders (lists, deflake,
+    # allocator records, slots): the firmware takes empty entries.
     ("scrub_without_reinit", "handoff",
-     [("    /* What agxw_g17_job_open encodes into them. */\n    encode_usc_pool(j);\n"
-       "    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0)\n",
-       "    /* What agxw_g17_job_open encodes into them. */\n    if (0)\n"),
-      ("    encode_usc_owner(j, g);\n    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);\n",
-       "    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);\n")]),
-    # The pool is reset but its owner record keeps what the firmware left.
-    ("scrub_without_usc_owner", "handoff",
-     [("    encode_usc_owner(j, g);\n    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);\n",
-       "    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);\n")]),
+     [(REINIT, "    if (0)\n"), (SLOTS, "")]),
+    # Item 92 (render-start A13, boot 101): the lists rebuilt, the firmware's
+    # ring counters in PB slot 0 / UMA slot 1 kept (0.19.13.0's scrub).
+    ("scrub_keeps_ring_counters", "handoff", [(SLOTS, "")]),
+    ("scrub_keeps_uma_counters", "handoff",
+     [(SLOTS, "    write_slots(j, pb, NULL);\n")]),
+    ("scrub_keeps_pb_counters", "handoff",
+     [(SLOTS, "    write_slots(j, NULL, umad);\n")]),
+    # The malicious client's lists (directory, free list, page list) kept as A
+    # left them, with everything else reset: B takes A's entries.
+    ("scrub_keeps_client_allocator_lists", "handoff",
+     [("        memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);\n",
+       "        if (objects[i] != &j->usc_directory && objects[i] != &j->usc_freelist &&\n"
+       "            objects[i] != &j->page_list)\n"
+       "            memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);\n"),
+      ("    encode_usc_pool(j);\n    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||\n",
+       "    if ((status = encode_deflake(j)) != 0 ||\n")]),
 ]
+# Item 92 (boot 101): a shipped job core run against this replay. Its "handoff"
+# case must fail the way the hardware did: device B's first `good` generations
+# draw the Linux image, the next one retires with no fault and a wrong image.
+REGRESSIONS = [("0.19.13.0_scrub", "42ae01e", 5)]
 DOORBELL = "ap  -> fw0 ep 21 008300000000000a"
 UNSOLICITED = "fw0 -> ep 20 0042000000000000"
 STARTUP_DOORBELLS = ["ap  -> fw1 ep 20 00810c20001b0000", "ap  -> fw0 ep 20 00810c20001a8000"]
@@ -293,6 +310,47 @@ def main():
                             "killed": bool(built and rc != 0 and caught)})
         report["mutants"] = {"total": len(mutants), "killed": sum(m["killed"] for m in mutants),
                              "runs": mutants}
+
+        regressions = []
+        for name, revision, good in REGRESSIONS:
+            work = out / "regressions" / name
+            work.mkdir(parents=True)
+            text = subprocess.run(["git", "show", f"{revision}:drivers/AppleAgxWddm/core/agxw_g17_job.c"],
+                                  cwd=ROOT, capture_output=True, text=True, check=True).stdout
+            appended_gate = "agxw_g17_job_scrub_enforced" not in text
+            if appended_gate:
+                # Before 278017c the scrub was always required: that gate, so
+                # the replay (handoff-unsafe calls it) links.
+                text += ("\nint agxw_g17_job_scrub_enforced(const struct agxw_g17_job *j)\n"
+                         "{\n    (void)j;\n    return 1;\n}\n")
+            (work / "agxw_g17_job.c").write_text(text)
+            sources = [work / "agxw_g17_job.c" if p == job_c else p for p in c_sources]
+            built = run(mutant_flags + [HERE / "replay.c"] + sources + ["-o", work / "replay"],
+                        f"regression-{name}-build.log") == 0
+            rc = run([work / "replay", work] + ([bundle] if bundle else []) +
+                     ([rgba] if bundle and rgba else []), f"regression-{name}.log") if built else None
+            lines = (out / f"regression-{name}.log").read_text().splitlines() if built else []
+            drew, retired = {}, {}
+            for line in lines:
+                hit = re.match(r"(PASS|FAIL) handoff: generation \d+ \(device B's (\d+)\) drew", line)
+                if hit:
+                    drew[int(hit.group(2))] = hit.group(1) == "PASS"
+                hit = re.match(r"(PASS|FAIL) handoff: generation \d+ \(device B's (\d+), B's command\) retired",
+                               line)
+                if hit:
+                    retired[int(hit.group(2))] = hit.group(1) == "PASS"
+            first_wrong = min((n for n, ok in drew.items() if not ok), default=None)
+            regressions.append({
+                "name": name, "revision": revision, "appended_gate": appended_gate,
+                "source_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                "built": built, "exit": rc, "device_b_drawn": sorted(n for n, ok in drew.items() if ok),
+                "first_wrong_device_b_generation": first_wrong,
+                "first_wrong_retired_without_fault": retired.get(first_wrong) if first_wrong else None,
+                "reproduced": bool(built and rc != 0 and first_wrong == good + 1 and
+                                   all(drew.get(n) for n in range(1, good + 1)) and retired.get(first_wrong))})
+        report["regressions"] = regressions
+        assert all(r["reproduced"] for r in regressions), \
+            "regression not reproduced: " + ", ".join(r["name"] for r in regressions if not r["reproduced"])
         assert all(m["built"] for m in mutants), "a mutant did not build"
         assert all(m["killed"] for m in mutants), \
             "mutant survived its case: " + ", ".join(m["name"] for m in mutants if not m["killed"])

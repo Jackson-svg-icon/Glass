@@ -455,10 +455,11 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
 
-/* A12 (job item 91): return a retained job's driver objects to a fresh open's
- * contents before any later device's VM can map them; the rebind refuses a
- * job that is not scrubbed. ~46 MB of write-combined memset (the 256x256
- * geometry), so never in a submit: DestroyDevice (retain) and, if that one
+/* A12, A13 (job items 91, 92): return a retained job to a first open's state,
+ * its allocators' firmware ring counters included, before any later device's
+ * VM can map its objects; the rebind refuses a job that is not scrubbed. 46 MB
+ * of write-combined memset (the 256x256 geometry; boot 101: 5.1 and 4.1 ms),
+ * so never in a submit: DestroyDevice (retain) and, if that one
  * was refused, CreateDevice, both at PASSIVE under DeviceLock and before the
  * next device's SetRootPageTable. Journals Ddi / SCRUB. Returns TRUE when the
  * job may be handed over (scrubbed now, or since its last alias, or not

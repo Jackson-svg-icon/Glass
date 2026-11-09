@@ -542,21 +542,24 @@ int agxw_g17_job_handoff_ready(struct agxw_g17_job *job);
 #define AGXW_G17_JOB_NOT_SCRUBBED UINT64_C(0x910000)
 int agxw_g17_job_rebind(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm);
 
-/* Item 91 (render-start A12): return the retired session to what a fresh
- * agxw_g17_job_open builds before another VM can see it. Every driver object
- * mapped into a client VM is zeroed and gets the open's encoding again
- * (USC directory and free list, PB page list, deflake); in the kernel-only
- * graph the previous command's descriptors, the USC statistics and the
- * timestamps are zeroed and the USC owner is re-encoded to agree with the
- * reset pool. The scheduler, signals, queues, job list, rings, PM records and
- * PB/UMA slots the firmware holds are left as they are (classification in
- * agxw_g17_job.c). Ends with the platform barrier. Needs a handoff-ready job
- * whose VM is no longer published: ERR_STATE otherwise, nothing written,
- * job->scrub_detail = inflight << 32 | generation, AGXW_G17_JOB_SCRUB_PUBLISHED
- * | context, or the VA of an object that is not intact. Sets job->scrubbed,
- * job->scrub_bytes (46,088,192 for the 256x256 geometry) and job->scrubs.
- * Bounded memset of that many write-combined bytes: call it at PASSIVE
- * outside any submit path (the WDDM driver does it in DestroyDevice). */
+/* Items 91, 92 (render-start A12, A13): before another VM can see the retired
+ * session, return its allocators and driver objects to exactly what a first
+ * agxw_g17_job_open builds, by the open's own encoders. Every driver object
+ * mapped into a client VM is zeroed; the USC directory and free list, PB page
+ * list and deflake page are encoded again; in the graph the previous
+ * command's descriptors are zeroed and the PB manager records, scene 1, USC
+ * owner, statistics and timestamps go back to the open's; PB slot 0 and UMA
+ * slot 1 are rewritten with both rings at their start (item 92: 0.19.13.0
+ * reset the lists but kept these counters, and boot 101's second device drew
+ * a wrong image at its sixth generation). The scheduler, signals, queues,
+ * job list and rings are left as they are (classification in agxw_g17_job.c).
+ * Ends with the platform barrier. Needs a handoff-ready job whose VM is no
+ * longer published: ERR_STATE otherwise, nothing written, job->scrub_detail =
+ * inflight << 32 | generation, AGXW_G17_JOB_SCRUB_PUBLISHED | context, or the
+ * VA of an object that is not intact. Sets job->scrubbed, job->scrub_bytes
+ * (46,088,192 for the 256x256 geometry) and job->scrubs. Bounded memset of
+ * that many write-combined bytes: call it at PASSIVE outside any submit path
+ * (the WDDM driver does it in DestroyDevice). */
 #define AGXW_G17_JOB_SCRUB_PUBLISHED UINT64_C(0x5c2b00)
 int agxw_g17_job_scrub(struct agxw_g17_job *job);
 /* 1 when agxw_g17_job_rebind requires the scrub for `job` (every build

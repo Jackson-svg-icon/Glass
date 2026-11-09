@@ -111,6 +111,12 @@ static struct
     int state_broken;
     int barriers, barrier_scan, barrier_owner_open;
     uint64_t barrier_root, barrier_mismatch;
+    /* Item 92: renders the allocator model ran, invalid entries a render took
+     * from the USC directory or the PB page list, and the first generation
+     * that took one. */
+    uint32_t renders;
+    uint64_t render_bad, bad_units, bad_pages;
+    uint32_t first_bad_generation;
 } jm;
 
 static void expect(int ok, const char *fmt, ...)
@@ -664,10 +670,11 @@ static void x_all_object(int i, uint64_t *va, uint64_t *bytes)
     *va = i < (int)X_OBJECTS ? x_objects[i].va : X_USC_BLOCK0 + (uint64_t)(i - (int)X_OBJECTS) * X_USC_BLOCK_STRIDE;
     *bytes = i < (int)X_OBJECTS ? x_objects[i].bytes : 0x200000;
 }
-static int x_metadata(uint64_t va)
+enum xscan_set
 {
-    return va == X_USC_DIR || va == X_FREELIST || va == X_PAGE_LIST || va == X_DEFLAKE;
-}
+    X_SCAN_ALL,    /* all 35 objects */
+    X_SCAN_DEFLAKE /* the deflake page alone */
+};
 static void x_open_content(uint64_t va, uint8_t *out, uint64_t bytes)
 {
     memset(out, 0, bytes);
@@ -699,10 +706,10 @@ struct xscan
     uint64_t bytes, sentinel, residue, mismatch;
     int unread;
 };
-/* Every object (or only those the firmware reads as allocator/PB/size input)
- * through a VM root: sentinel bytes, sentinel bytes the open would not put
- * there (residue), and bytes that differ from the open's content. */
-static void x_scan(uint64_t ttb0, int metadata_only, struct xscan *s)
+/* Every object (or the deflake page alone) through a VM root: sentinel
+ * bytes, sentinel bytes the open would not put there (residue), and bytes
+ * that differ from the open's content. */
+static void x_scan(uint64_t ttb0, enum xscan_set set, struct xscan *s)
 {
     memset(s, 0, sizeof(*s));
     for (int i = 0; i < X_ALL_OBJECTS; i++)
@@ -710,7 +717,7 @@ static void x_scan(uint64_t ttb0, int metadata_only, struct xscan *s)
         uint64_t va, bytes;
         uint8_t *have, *want;
         x_all_object(i, &va, &bytes);
-        if (metadata_only && !x_metadata(va))
+        if (set == X_SCAN_DEFLAKE && va != X_DEFLAKE)
             continue;
         have = malloc(bytes), want = malloc(bytes);
         if (have == NULL || want == NULL || vm_read(ttb0, va, have, bytes) != 0)
@@ -745,6 +752,88 @@ static int x_owner_open(void)
     st64(want, 0x4c, X_JOB_HIGH + 0x20000);
     return xread(0, X_JOB_HIGH + 0x1c000, have, sizeof(have)) == 0 && !memcmp(have, want, sizeof(want)) &&
            k32(X_JOB_HIGH + 0x20000) == 1;
+}
+
+/*
+ * Item 92 (boot 101): the firmware's allocators across generations. The ring
+ * state lives in the descriptor slots, where the native handshake loads it
+ * before every submit and stores it back on completion (Linux
+ * g18/fw/submission.rs: halLoadPBDesc/halStorePBDesc, halLoadUMADesc/
+ * halStoreUMADesc, decoded from the 25G83 kernelcache; "a real Metal render
+ * leaves the ring state {7, 7, 0, 0}"). The model's reading of it:
+ * - PB slot 0 words 2 and 3, low 22 bits (the decoded counters A and B; zero
+ *   at the open, g17/fw/buffer.rs reload_descriptor): consumer and producer
+ *   of a ring of 0x1c000 / 4 page indices; the free pages are
+ *   [A, B + 48). Each render takes X_PB_PAGES at A and returns them at B + 48.
+ * - UMA slot 1 word 1: consumer in the low half, producer in the high half
+ *   (the open writes 0x2600 << 32: every unit of the directory free), over a
+ *   ring of 0x80000 unit addresses (word 2's high half). Each render takes
+ *   X_USC_UNITS at the consumer and returns them at the producer
+ *   (graphics_usc.rs: "the firmware has been advancing the free-ring cursors
+ *   and returning directory units").
+ * Fitted, not measured: 720 units per render makes the second device's sixth
+ * render the first to read past the 0x2600 entries 0.19.13.0 rebuilt, as boot
+ * 101 showed; two PB pages per render is assumed (with four or more, that
+ * rebuild would have broken the fifth). A render that takes an entry that is
+ * not one of the pool's units or pages stores one 8x4 group of background as
+ * (0,0,0,0) per entry (at most 64) and still completes, the shape of boot
+ * 101's sixth generation.
+ */
+#define X_USC_RING 0x80000u
+#define X_USC_UNITS 720u
+#define X_PB_RING (0x1c000u / 4u)
+#define X_PB_PAGES 2u
+#define X_PB_COUNT 0x3fffffu
+static int x_valid_unit(uint64_t a)
+{
+    uint64_t off = a - X_USC_BLOCK0;
+    return a >= X_USC_BLOCK0 && off / X_USC_BLOCK_STRIDE < 19 && off % X_USC_BLOCK_STRIDE < 0x200000 &&
+           (off & 0xfff) == 0;
+}
+static int x_valid_page(uint32_t p)
+{
+    for (int b = 0; b < 3; b++)
+    {
+        uint32_t first = (uint32_t)((x_pb_blocks[b] - UINT64_C(0x1000000000)) >> 15);
+        if (p >= first && p < first + 16)
+            return 1;
+    }
+    return 0;
+}
+static void fw_take_and_return(uint32_t gen)
+{
+    static uint64_t units[X_USC_UNITS];
+    const uint64_t uma1 = k64(X_UMA_TABLE + 0x20 + 8);
+    uint32_t pages[X_PB_PAGES], w2 = k32(X_PB_TABLE + 8), w3 = k32(X_PB_TABLE + 12);
+    uint32_t read = w2 & X_PB_COUNT, write = w3 & X_PB_COUNT;
+    uint32_t consumer = (uint32_t)uma1, producer = (uint32_t)(uma1 >> 32);
+    uint64_t bad = 0;
+    for (uint32_t i = 0; i < X_USC_UNITS; i++)
+    {
+        units[i] = 0;
+        if (xread(X_CTX, X_USC_DIR + (uint64_t)((consumer + i) % X_USC_RING) * 8, &units[i], 8) ||
+            !x_valid_unit(units[i]))
+            jm.bad_units++, bad++;
+    }
+    for (uint32_t i = 0; i < X_USC_UNITS; i++)
+        xwrite(X_CTX, X_USC_DIR + (uint64_t)((producer + i) % X_USC_RING) * 8, &units[i], 8);
+    kput64(X_UMA_TABLE + 0x20 + 8,
+           ((uint64_t)(producer + X_USC_UNITS) << 32) | (uint32_t)(consumer + X_USC_UNITS));
+    for (uint32_t i = 0; i < X_PB_PAGES; i++)
+    {
+        pages[i] = 0;
+        if (xread(X_CTX, X_PAGE_LIST + (uint64_t)((read + i) % X_PB_RING) * 4, &pages[i], 4) ||
+            !x_valid_page(pages[i]))
+            jm.bad_pages++, bad++;
+    }
+    for (uint32_t i = 0; i < X_PB_PAGES; i++)
+        xwrite(X_CTX, X_PAGE_LIST + (uint64_t)((write + 48 + i) % X_PB_RING) * 4, &pages[i], 4);
+    kput32(X_PB_TABLE + 8, (w2 & ~X_PB_COUNT) | ((read + X_PB_PAGES) & X_PB_COUNT));
+    kput32(X_PB_TABLE + 12, (w3 & ~X_PB_COUNT) | ((write + X_PB_PAGES) & X_PB_COUNT));
+    jm.renders++;
+    jm.render_bad = bad;
+    if (bad && jm.first_bad_generation == 0)
+        jm.first_bad_generation = gen;
 }
 
 static void fw_check_user_vm(void)
@@ -1029,17 +1118,15 @@ static void fw_check_next(uint32_t gen)
            "generation %u: every driver object (and USC block) at its placement through TTBAT[5], RW with "
            "guards unmapped; PB page-list/metrics aliases on the same backing (item 90)", gen);
     {
-        /* Item 91: what this firmware takes from the driver objects for a
-         * render. It never moves the allocator itself, so it expects the
-         * open's state; anything else (an emptied or foreign free list,
-         * directory, page list, owner or deflake page) faults the render. */
+        /* Item 91: the deflake page a render reads, as the open made it; the
+         * model faults a render without it. The allocators are checked as the
+         * render takes from them (fw_take_and_return, item 92). */
         struct xscan sc;
-        x_scan(ld64(m.ttbs, X_CTX * 16), 1, &sc);
-        if (sc.unread || sc.mismatch || !x_owner_open())
+        x_scan(ld64(m.ttbs, X_CTX * 16), X_SCAN_DEFLAKE, &sc);
+        if (sc.unread || sc.mismatch)
             jm.state_broken = 1;
-        expect(!jm.state_broken,
-               "generation %u: USC directory, free list and owner, PB page list and deflake page as the "
-               "open made them (item 91; %llu bytes differ)", gen, (unsigned long long)sc.mismatch);
+        expect(!jm.state_broken, "generation %u: deflake page as the open made it (item 91; %llu bytes differ)",
+               gen, (unsigned long long)sc.mismatch);
     }
     for (int i = 0; i < 16; i++)
         a5 &= region_is(X_CTX, X_PIXELS + (uint64_t)i * PAGE, PAGE, 0xa5);
@@ -1064,6 +1151,21 @@ static void write_pixels(void)
                 img[i] = 65; /* still inside the +-1 oracle tolerance */
                 break;
             }
+    /* Item 92: a USC unit or PB page that is not the pool's stores one 8x4
+     * group of background (the corner pixel's value) as (0,0,0,0) per entry,
+     * spread over the image. */
+    {
+        uint8_t background[4];
+        memcpy(background, img, 4);
+        for (uint64_t g = 0; g < jm.render_bad && g < 64; g++)
+        {
+            const size_t group = (size_t)((g * 397u) % 2048u), x0 = (group % 32) * 8, y0 = (group / 32) * 4;
+            for (size_t y = y0; y < y0 + 4; y++)
+                for (size_t x = x0; x < x0 + 8; x++)
+                    if (!memcmp(img + (y * 256 + x) * 4, background, 4))
+                        memset(img + (y * 256 + x) * 4, 0, 4);
+        }
+    }
     for (int pg = 0; pg < 16; pg++)
     {
         uint64_t pa, pte, va = X_PIXELS + (uint64_t)pg * PAGE;
@@ -1104,6 +1206,7 @@ static void fw_draw_complete(void)
             st32(p, 0xee40 + 0x40 + 0x20, 999);
         return;
     }
+    fw_take_and_return(gen); /* item 92 */
     write_pixels();
     for (int s = 0; s < 2; s++)
         if (!(jm.k.fragment_stuck && s == 1))
@@ -1778,8 +1881,9 @@ static int unmapped_in(struct agxw_kernel_uat_mapper *mapper, uint64_t va)
     uint64_t pa = 0, pte = 0;
     return agxw_kernel_uat_translate(mapper, va, &pa, &pte) == NTASI_AGX_UAT_ERR_UNMAPPED;
 }
-/* Item 91: client A's shaders write every byte of every driver object its VM
- * maps, through TTBAT[5]. Returns the bytes written. */
+/* Items 91, 92: client A's shaders write every byte of every driver object
+ * its VM maps, allocator lists included, through TTBAT[5]. Returns the bytes
+ * written. */
 static uint64_t fill_objects_via_ttbat(uint8_t value)
 {
     uint8_t page[PAGE];
@@ -1795,19 +1899,20 @@ static uint64_t fill_objects_via_ttbat(uint8_t value)
     }
     return total;
 }
-/* Item 91: the kernel-only state the firmware holds across generations, read
- * through context 0: the graph outside the scrubbed ranges (descriptors, USC
- * owner and inner, USC statistics, timestamps), signals, queues, job list,
- * both SKSM rings, PB slot 0, UMA slot 1, the outer ring and its state. */
-#define X_HELD_BYTES (0x40000 + 0xc000 + 0x20000 + 0x4000 + 0x40000 + 16 + 64 + 256 * 24 + 0x30)
+/* Items 91, 92: the kernel-only state the scrub must leave as the firmware
+ * holds it, read through context 0: the graph's scheduler block and its tail
+ * past the timestamps, signals, queues, job list, both SKSM rings, the outer
+ * ring and its state. (Descriptors, the allocator records [0xc000, 0x38010)
+ * and PB/UMA slots are rebuilt; the case checks them against the open.) */
+#define X_HELD_BYTES (0x4000 + 0x7ff0 + 0xc000 + 0x20000 + 0x4000 + 0x40000 + 256 * 24 + 0x30)
 static int held_snapshot(uint8_t *out)
 {
     static const struct
     {
         uint64_t va, bytes;
-    } held[] = {{X_JOB_HIGH, 0x40000}, {X_SIGNALS, 0xc000}, {X_QUEUE_HIGH, 0x20000}, {X_JOB_LIST, 0x4000},
-                {X_ENTRY_HIGH, 0x40000}, {X_PB_TABLE, 16}, {X_UMA_TABLE, 64}, {X_RING, 256 * 24},
-                {PRIVATE_VA + 0x240, 0x30}};
+    } held[] = {{X_JOB_HIGH + 0x8000, 0x4000}, {X_JOB_HIGH + 0x38010, 0x7ff0}, {X_SIGNALS, 0xc000},
+                {X_QUEUE_HIGH, 0x20000}, {X_JOB_LIST, 0x4000}, {X_ENTRY_HIGH, 0x40000},
+                {X_RING, 256 * 24}, {PRIVATE_VA + 0x240, 0x30}};
     size_t at = 0;
     for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++)
     {
@@ -1815,11 +1920,6 @@ static int held_snapshot(uint8_t *out)
             return -1;
         at += (size_t)held[i].bytes;
     }
-    memset(out, 0, 0x8000);              /* descriptors (the previous command) */
-    memset(out + 0x1c000, 0, 0x70);      /* USC owner */
-    memset(out + 0x20000, 0, 4);         /* USC inner */
-    memset(out + 0x24000, 0, 0x80);      /* USC statistics */
-    memset(out + 0x38000, 0, 16);        /* timestamps */
     return at == X_HELD_BYTES ? 0 : -1;
 }
 /* Item 91: the platform barrier (the WDDM ops' DSB SY), counted; while
@@ -1831,7 +1931,7 @@ static void job_barrier(void *c)
     if (jm.barrier_scan)
     {
         struct xscan sc;
-        x_scan(jm.barrier_root, 0, &sc);
+        x_scan(jm.barrier_root, X_SCAN_ALL, &sc);
         jm.barrier_mismatch = sc.mismatch + (uint64_t)sc.unread;
         jm.barrier_owner_open = x_owner_open();
     }
@@ -2579,19 +2679,23 @@ int main(int argc, char **argv)
         job_ops.split_delay_us = 0;
     }
     {
-        /* Item 90 (render-start A11, boot 98): successive devices in one boot,
-         * as the WDDM path drives them. Device A (slot 5) opens, submits and
-         * retires; DestroyDevice redirects TTBAT[5] to A's empty root and
-         * retains the job. A device on another slot may not open a second
-         * graph (boot 98: MAPPING at JOB_GRAPH after 37 pool blocks). Device B
-         * takes the retired session over on slot 5: its owner publishes B's
-         * roots, the job aliases its objects into B, and B's own command draws
-         * into B's pages, twice. Split with the WDDM 1000 us settle. */
+        /* Items 90-92 (render-start A11-A13, boots 98 and 101): successive
+         * devices in one boot, as the WDDM path drives them. Device A (slot 5)
+         * opens and retires eight generations, as boot 101's first device did.
+         * Before it goes, its shaders scribble every driver object its VM maps
+         * and aim the allocators' next entries at B's framebuffer. DestroyDevice
+         * redirects TTBAT[5] and scrubs the retained session back to the open's
+         * state, ring counters included. A device on another slot may not open a
+         * second graph (boot 98). Device B takes the session over on slot 5 and
+         * draws 24 generations with its own command. Split with the WDDM 1000 us
+         * settle. */
         struct jknobs k90 = {.split = 1};
         struct agxw_g17_uapi_cmd_render cmd;
         struct agxw_g17_job_vm vma, vmb, vm6;
         uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0, tag = 0;
         uint8_t *img = malloc(AGXW_G17_TRIANGLE_BYTES), *was_a = malloc(AGXW_G17_TRIANGLE_BYTES);
+        static uint8_t open_graph[0x40000], open_slots[48];
+        uint32_t a_ok = 0;
         int r, d0, a0k, ready;
         triangle_uapi(&cmd);
         job_ops.split_delay_us = 1000;
@@ -2602,43 +2706,67 @@ int main(int argc, char **argv)
         r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vma, &cmd, sizeof(cmd));
         if (r == 0)
             r = agxw_g17_boot_publish_context(boot, X_CTX, a0, a1);
-        if (r == 0)
-            r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xa1, NULL);
-        if (r == 0)
-            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
-                agxw_g17_boot_sleep(boot, 1000);
-        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0xa1 && job->generation == 1 &&
-                  vm_read(a0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
-                  !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES) && m.violations == 0,
-              "handoff: VM A opens, submits and retires generation 1; A's pages hold the Linux J813 image (got %d)", r);
+        /* Item 92's reference: the graph and both descriptor slots as the open left them. */
+        if (r == 0 && (xread(0, X_JOB_HIGH, open_graph, sizeof(open_graph)) != 0 ||
+                       xread(0, X_PB_TABLE, open_slots, 16) != 0 || xread(0, X_UMA_TABLE + 0x20, open_slots + 16, 32) != 0))
+            r = -100;
+        for (uint32_t gen = 1; r == 0 && gen <= 8u; gen++)
+        {
+            jm.no_refill = gen != 1u; /* generation 1: A's pages still hold the bundle's 0xa5 */
+            r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xa0u + gen, NULL);
+            if (r == 0)
+                while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                    agxw_g17_boot_sleep(boot, 1000);
+            if (r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0xa0u + gen && job->generation == gen &&
+                vm_read(a0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
+                !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES))
+                a_ok++, r = 0;
+        }
+        check(a_ok == 8u && m.violations == 0 && jm.renders == 8u && jm.bad_units == 0 && jm.bad_pages == 0 &&
+                  k64(X_UMA_TABLE + 0x28) == ((UINT64_C(0x2600) + 8u * X_USC_UNITS) << 32 | 8u * X_USC_UNITS) &&
+                  (k32(X_PB_TABLE + 8) & X_PB_COUNT) == 8u * X_PB_PAGES,
+              "handoff: VM A opens on slot 5 and retires 8 generations, each the Linux J813 image; the model's rings "
+              "moved on in the slots (UMA 0x%llx, PB %u) (got %d, %u drawn)",
+              (unsigned long long)k64(X_UMA_TABLE + 0x28), k32(X_PB_TABLE + 8) & X_PB_COUNT, r, a_ok);
         memcpy(was_a, img, AGXW_G17_TRIANGLE_BYTES);
-        /* Item 91: before A goes, A's shaders write the sentinel over every
-         * driver object A's VM maps (through TTBAT[5]); the firmware leaves
-         * the USC owner, inner word, statistics and timestamps changed too.
-         * A's command is in the descriptors. */
+        /* Items 91, 92: before A goes, A's shaders write the sentinel over every
+         * byte of every driver object A's VM maps, then aim the next 64 entries
+         * of each ring at B's framebuffer (out of the pools' ranges). The
+         * firmware's own records changed too (USC owner, inner, statistics, the
+         * PB control's read cursor, timestamps). A's command is in the descriptors. */
         {
             uint8_t junk[0x80];
             struct xscan sc;
-            uint64_t filled = fill_objects_via_ttbat(X_SENTINEL);
+            const uint64_t filled = fill_objects_via_ttbat(X_SENTINEL);
+            const uint32_t consumer = (uint32_t)k64(X_UMA_TABLE + 0x28), pb_read = k32(X_PB_TABLE + 8) & X_PB_COUNT;
+            for (uint32_t i = 0; i < 64u; i++)
+            {
+                const uint64_t unit = X_PIXELS + (uint64_t)(i % 16u) * PAGE;
+                const uint32_t page = (uint32_t)((X_PIXELS - UINT64_C(0x1000000000)) >> 15) + i % 8u;
+                xwrite(X_CTX, X_USC_DIR + (uint64_t)((consumer + i) % X_USC_RING) * 8, &unit, 8);
+                xwrite(X_CTX, X_PAGE_LIST + (uint64_t)((pb_read + i) % X_PB_RING) * 4, &page, 4);
+            }
             memset(junk, X_SENTINEL, sizeof(junk));
             xwrite(0, X_JOB_HIGH + 0x1c000, junk, 0x70);
             xwrite(0, X_JOB_HIGH + 0x20000, junk, 4);
             xwrite(0, X_JOB_HIGH + 0x24000, junk, 0x80);
+            xwrite(0, X_JOB_HIGH + 0x10008, junk, 4);
             xwrite(0, X_JOB_HIGH + 0x38000, junk, 16);
-            x_scan(a0, 0, &sc);
-            check(filled == sc.bytes && filled == UINT64_C(46088192) && sc.sentinel == sc.bytes && sc.unread == 0 &&
-                      !x_owner_open() && !region_is(0, X_JOB_HIGH, 0x8000, 0),
-                  "handoff: A's shaders filled all %d driver objects (%llu bytes) with 0x%02x through TTBAT[5]; "
-                  "the USC owner, statistics and timestamps changed; A's descriptors in the graph",
+            x_scan(a0, X_SCAN_ALL, &sc);
+            check(filled == sc.bytes && filled == UINT64_C(46088192) && sc.unread == 0 &&
+                      sc.sentinel == sc.bytes - 64u * 12u && !x_owner_open() && !region_is(0, X_JOB_HIGH, 0x8000, 0),
+                  "handoff: A's shaders filled all %d driver objects (%llu bytes) with 0x%02x through TTBAT[5] and aimed "
+                  "the next 64 USC units and PB pages at B's framebuffer; the USC owner, statistics, PB read cursor and "
+                  "timestamps changed; A's descriptors in the graph",
                   X_ALL_OBJECTS, (unsigned long long)filled, X_SENTINEL);
             /* The scrub needs A unpublished first: refused, nothing written. */
             r = agxw_g17_job_scrub(job);
-            x_scan(a0, 0, &sc);
+            x_scan(a0, X_SCAN_ALL, &sc);
             check(r == AGXW_G17_JOB_ERR_STATE &&
                       job->scrub_detail == (AGXW_G17_JOB_SCRUB_PUBLISHED | X_CTX) && !job->scrubbed &&
-                      job->scrubs == 0 && sc.sentinel == sc.bytes,
-                  "handoff: a scrub while TTBAT[5] still names A is refused STATE (detail 0x%llx), every sentinel "
-                  "byte still there (got %d)", (unsigned long long)job->scrub_detail, r);
+                      job->scrubs == 0 && sc.sentinel == sc.bytes - 64u * 12u,
+                  "handoff: a scrub while TTBAT[5] still names A is refused STATE (detail 0x%llx), nothing written "
+                  "(got %d)", (unsigned long long)job->scrub_detail, r);
         }
         /* DestroyDevice A (render-start F3): the job's slot names A's empty root. */
         r = agxw_g17_boot_redirect_context(boot, X_CTX, a1, a1);
@@ -2653,35 +2781,43 @@ int main(int argc, char **argv)
                   unmapped_in(&dev_mapper_b, X_USC_BLOCK0) && unmapped_in(&dev_mapper_b, x_pb_blocks[0]),
               "handoff: a rebind before the scrub is refused STATE (detail 0x%llx), nothing mapped into B (got %d)",
               (unsigned long long)job->handoff_detail, r);
-        /* Item 91: DestroyDevice A scrubs the retained session (render-start A12). */
+        /* Items 91, 92: DestroyDevice A scrubs the retained session (render-start A12, A13). */
         {
-            static uint8_t held_before[X_HELD_BYTES], held_after[X_HELD_BYTES];
+            static uint8_t held_before[X_HELD_BYTES], held_after[X_HELD_BYTES], graph_after[0x40000];
+            uint8_t slots_after[48];
             const int barriers = jm.barriers, doorbells = jm.doorbells;
-            int during;
+            int during, held = held_snapshot(held_before) == 0;
             struct xscan sc;
-            int held = held_snapshot(held_before) == 0;
             boot->ops.barrier = job_barrier;
             jm.barrier_scan = 1, jm.barrier_root = a0;
             r = agxw_g17_job_scrub(job);
             jm.barrier_scan = 0;
             during = jm.barriers - barriers;
             held = held && held_snapshot(held_after) == 0 && !memcmp(held_before, held_after, X_HELD_BYTES);
-            x_scan(a0, 0, &sc);
+            x_scan(a0, X_SCAN_ALL, &sc);
+            xread(0, X_JOB_HIGH, graph_after, sizeof(graph_after));
+            xread(0, X_PB_TABLE, slots_after, 16);
+            xread(0, X_UMA_TABLE + 0x20, slots_after + 16, 32);
             check(r == 0 && job->scrubbed && job->scrubs == 1 && job->scrub_bytes == sc.bytes &&
                       job->scrub_bytes == UINT64_C(46088192) && job->needs_command && sc.unread == 0 &&
                       sc.residue == 0 && sc.mismatch == 0,
-                  "handoff: scrub: %llu bytes in %d objects zeroed, then the open's directory, free list, page list "
-                  "and deflake page; no sentinel byte left (%llu bytes read 0x%02x, %llu of them where the open "
-                  "does not put that value)",
-                  (unsigned long long)job->scrub_bytes, X_ALL_OBJECTS, (unsigned long long)sc.sentinel, X_SENTINEL,
+                  "handoff: scrub: all %d objects (%llu bytes) zeroed, then the open's encoders: directory, free "
+                  "list, page list and deflake page equal the open's; nothing A wrote is left (%llu bytes read 0x%02x, "
+                  "%llu of them where the open does not put that value)",
+                  X_ALL_OBJECTS, (unsigned long long)job->scrub_bytes, (unsigned long long)sc.sentinel, X_SENTINEL,
                   (unsigned long long)sc.residue);
-            check(x_owner_open() && region_is(0, X_JOB_HIGH, 0x8000, 0) && region_is(0, X_JOB_HIGH + 0x24000, 0x80, 0) &&
-                      region_is(0, X_JOB_HIGH + 0x38000, 16, 0),
-                  "handoff: scrub: USC owner and inner as the open encodes them; A's descriptors, the USC "
-                  "statistics and the timestamps zero");
+            check(region_is(0, X_JOB_HIGH, 0x8000, 0) &&
+                      !memcmp(graph_after + 0xc000, open_graph + 0xc000, 0x38010 - 0xc000),
+                  "handoff: scrub: A's descriptors zero; PB manager (reset request, read cursor), scene 1, USC owner, "
+                  "statistics and timestamps byte-identical to the open's");
+            check(!memcmp(slots_after, open_slots, sizeof(open_slots)),
+                  "handoff: scrub: PB slot 0 and UMA slot 1 byte-identical to the open's: both rings back at their "
+                  "start, in step with the rebuilt lists (item 92; UMA word 1 0x%llx, PB counters %u/%u)",
+                  (unsigned long long)ld64(slots_after, 24), ld32(slots_after, 8) & X_PB_COUNT,
+                  ld32(slots_after, 12) & X_PB_COUNT);
             check(held && agxw_g17_job_handoff_ready(job) && jm.doorbells == doorbells,
-                  "handoff: scrub: scheduler, PM and scene records, signals, queues, job list, SKSM rings, PB/UMA "
-                  "slots and the outer ring byte-identical; still handoff-ready; no doorbell");
+                  "handoff: scrub: scheduler block, signals, queues, job list, SKSM rings and the outer ring "
+                  "byte-identical; still handoff-ready; no doorbell");
             check(during > 0 && jm.barrier_mismatch == 0 && jm.barrier_owner_open,
                   "handoff: scrub: the platform barrier issued after the last object write, before B's TTBAT "
                   "(at its last barrier every object and the USC owner held their final bytes; %d barriers)",
@@ -2705,7 +2841,6 @@ int main(int argc, char **argv)
                   unmapped_in(&dev_mapper_b, X_USC_DIR),
               "handoff: B on slot 6 refused (the queues and descriptors name slot 5), nothing mapped (got %d)", r);
         /* B's owner publishes B in the job's slot (SetRootPageTable replaces the redirect). */
-        vmb.mapper = &dev_mapper_b, vmb.context = X_CTX, vmb.ttb0 = b0, vmb.ttb1 = b1;
         r = agxw_g17_boot_replace_context(boot, X_CTX, b0, b1);
         if (r == 0)
             r = agxw_g17_job_rebind(job, &vmb);
@@ -2717,11 +2852,11 @@ int main(int argc, char **argv)
         {
             /* Item 91: what B's shaders can read: no byte A left. */
             struct xscan sc;
-            x_scan(b0, 0, &sc);
+            x_scan(b0, X_SCAN_ALL, &sc);
             check(!job->scrubbed && sc.unread == 0 && sc.bytes == UINT64_C(46088192) && sc.residue == 0 &&
                       sc.mismatch == 0,
                   "handoff: through B's root all %d driver objects (%llu bytes) hold exactly what a fresh open "
-                  "makes: no sentinel byte from A (residue %llu, %llu bytes differ); the rebind consumed the scrub",
+                  "makes: no byte from A (residue %llu, %llu bytes differ); the rebind consumed the scrub",
                   X_ALL_OBJECTS, (unsigned long long)sc.bytes, (unsigned long long)sc.residue,
                   (unsigned long long)sc.mismatch);
         }
@@ -2732,24 +2867,37 @@ int main(int argc, char **argv)
         check(vm_read(b0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 && img[0] == 0xa5 &&
                   img[AGXW_G17_TRIANGLE_BYTES - 1] == 0xa5,
               "handoff: B's output pages hold the bundle's 0xa5 before its draw");
-        for (uint32_t gen = 2; gen <= 3u; gen++)
+        /* Item 92: 24 generations on device B (boot 101 broke at its sixth). */
+        jm.bad_units = jm.bad_pages = 0, jm.first_bad_generation = 0;
+        for (uint32_t n = 1; n <= 24u; n++)
         {
-            jm.no_refill = gen == 3u; /* generation 2: B's pages are still 0xa5 */
+            const uint32_t gen = 8u + n;
+            const uint64_t bad_before = jm.bad_units + jm.bad_pages;
+            int retired;
+            jm.no_refill = n != 1u; /* B's first: its pages are still 0xa5 */
             r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xb0u + gen, NULL);
             if (r == 0)
                 while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
                     agxw_g17_boot_sleep(boot, 1000);
-            check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0xb0u + gen && job->generation == gen &&
-                      !job->needs_command && ld64(m.ttbs, X_CTX * 16) == b0 &&
-                      ld64(m.ttbs, X_CTX * 16 + 8) == b1 && !job->faulted && !boot->faulted &&
-                      m.violations == 0,
-                  "handoff: VM B generation %u (B's command) retired on slot 5, TTBAT[5] still B's (got %d)", gen, r);
+            retired = r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0xb0u + gen && job->generation == gen &&
+                      !job->needs_command && ld64(m.ttbs, X_CTX * 16) == b0 && ld64(m.ttbs, X_CTX * 16 + 8) == b1 &&
+                      !job->faulted && !boot->faulted;
+            check(retired, "handoff: generation %u (device B's %u, B's command) retired on slot 5 with no fault, "
+                           "TTBAT[5] still B's (got %d)", gen, n, r);
             check(vm_read(b0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
                       !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES) &&
                       vm_read(a0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
                       !memcmp(img, was_a, AGXW_G17_TRIANGLE_BYTES),
-                  "handoff: generation %u drew the Linux J813 image into B's pages; A's pages untouched", gen);
+                  "handoff: generation %u (device B's %u) drew the Linux J813 image into B's pages; A's pages "
+                  "untouched (the model took %llu invalid allocator entries)",
+                  gen, n, (unsigned long long)(jm.bad_units + jm.bad_pages - bad_before));
+            if (!retired)
+                break;
         }
+        check(jm.bad_units == 0 && jm.bad_pages == 0 && jm.first_bad_generation == 0 && m.violations == 0,
+              "handoff: over B's 24 renders the model took only the pools' own units and pages, none of A's "
+              "values (%llu invalid units, %llu invalid pages; first at generation %u)",
+              (unsigned long long)jm.bad_units, (unsigned long long)jm.bad_pages, jm.first_bad_generation);
         jm.no_refill = 0;
         free(img);
         free(was_a);

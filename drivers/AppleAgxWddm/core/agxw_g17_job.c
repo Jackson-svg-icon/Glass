@@ -996,41 +996,17 @@ static void encode_usc_owner(struct agxw_g17_job *j, uint8_t *g)
     put64(o, 0x4c, JOB_HIGH + USC_INNER);
 }
 
-static int build_job_graph(struct agxw_g17_job *j)
+/* Every record the open writes into a zeroed graph for the two allocators:
+ * the PB manager (state, control with its host reset request at +0x60,
+ * counter, block table; g17/fw/buffer.rs State/Control) with scene 1, and
+ * the USC owner (pool state). The open and the hand-off scrub (item 92). */
+static int encode_allocator_records(struct agxw_g17_job *j, uint8_t *g)
 {
-    struct agxw_kernel_uat_mapper *kernel = &j->boot->mapper;
-    uint8_t *g;
     uint32_t bases[3];
     int status;
-
-    if ((status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, JOB_BYTES, &j->graph)) != 0 ||
-        (status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, SIGNALS_BYTES, &j->signals)) != 0)
-        return status;
-    j->trace.kernel_physical[AGXW_G17_JOB_K_GRAPH] = j->graph.physical;
-    j->trace.kernel_physical[AGXW_G17_JOB_K_SIGNALS] = j->signals.physical;
-    if ((status = map_kernel(j, JOB_HIGH, &j->graph, &prot_fw_priv_rw)) != 0 ||
-        (status = map_kernel(j, SIGNALS_HIGH, &j->signals, &prot_fw_shared_rw)) != 0)
-        return status;
-    /* Host-owned submitted total; firmware never decrements it. */
-    put32(j->signals.cpu, SUBMITTED, 2u);
-    if ((status = map_kernel(j, JOB_LOW, &j->graph, &prot_lower_rw)) != 0 ||
-        (status = same_backing(j, kernel, JOB_HIGH, kernel, JOB_LOW, JOB_BYTES)) != 0)
-        return status;
-    /* PB firmware aliases share the user backing. */
-    if ((status = map_kernel(j, PAGE_LIST_HIGH, &j->page_list.memory, &prot_fw_shared_rw)) != 0 ||
-        (status = same_backing(j, kernel, PAGE_LIST_HIGH, j->vm, j->page_list.va,
-                               PB_PAGE_LIST_BYTES)) != 0 ||
-        (status = map_kernel(j, METRICS_HIGH, &j->metrics.memory, &prot_fw_shared_rw)) != 0 ||
-        (status = same_backing(j, kernel, METRICS_HIGH, j->vm, j->metrics.va,
-                               0x4000u)) != 0)
-        return status;
     for (uint32_t b = 0; b < 3u; b++)
         if ((status = block_base(j, j->pb_blocks[b].va, &bases[b])) != 0)
             return status;
-
-    g = j->graph.cpu;
-    put64(g, SCHEDULER, SIGNALS_HIGH + SUBMITTED);
-    put32(g, SCHEDULER + 0x10u, 0x50u);
     for (uint32_t b = 0; b < 3u; b++)
         put32(g, PM_BLOCKS + b * 8u, bases[b]);
     put32(g, PM_SHARED, 3u);
@@ -1059,7 +1035,41 @@ static int build_job_graph(struct agxw_g17_job *j)
     put64(g, SCENES + 0x80u + 0x40u, JOB_HIGH + PM_SHARED + 0x40u);
     put64(g, SCENES + 0x80u + 0x4cu, 1u);
     encode_usc_owner(j, g);
-    if ((status = encode_descriptors(j, g)) != 0)
+    return 0;
+}
+
+static int build_job_graph(struct agxw_g17_job *j)
+{
+    struct agxw_kernel_uat_mapper *kernel = &j->boot->mapper;
+    uint8_t *g;
+    int status;
+
+    if ((status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, JOB_BYTES, &j->graph)) != 0 ||
+        (status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, SIGNALS_BYTES, &j->signals)) != 0)
+        return status;
+    j->trace.kernel_physical[AGXW_G17_JOB_K_GRAPH] = j->graph.physical;
+    j->trace.kernel_physical[AGXW_G17_JOB_K_SIGNALS] = j->signals.physical;
+    if ((status = map_kernel(j, JOB_HIGH, &j->graph, &prot_fw_priv_rw)) != 0 ||
+        (status = map_kernel(j, SIGNALS_HIGH, &j->signals, &prot_fw_shared_rw)) != 0)
+        return status;
+    /* Host-owned submitted total; firmware never decrements it. */
+    put32(j->signals.cpu, SUBMITTED, 2u);
+    if ((status = map_kernel(j, JOB_LOW, &j->graph, &prot_lower_rw)) != 0 ||
+        (status = same_backing(j, kernel, JOB_HIGH, kernel, JOB_LOW, JOB_BYTES)) != 0)
+        return status;
+    /* PB firmware aliases share the user backing. */
+    if ((status = map_kernel(j, PAGE_LIST_HIGH, &j->page_list.memory, &prot_fw_shared_rw)) != 0 ||
+        (status = same_backing(j, kernel, PAGE_LIST_HIGH, j->vm, j->page_list.va,
+                               PB_PAGE_LIST_BYTES)) != 0 ||
+        (status = map_kernel(j, METRICS_HIGH, &j->metrics.memory, &prot_fw_shared_rw)) != 0 ||
+        (status = same_backing(j, kernel, METRICS_HIGH, j->vm, j->metrics.va,
+                               0x4000u)) != 0)
+        return status;
+
+    g = j->graph.cpu;
+    put64(g, SCHEDULER, SIGNALS_HIGH + SUBMITTED);
+    put32(g, SCHEDULER + 0x10u, 0x50u);
+    if ((status = encode_allocator_records(j, g)) != 0 || (status = encode_descriptors(j, g)) != 0)
         return status;
     /* Item 52: generation N restores exactly these bytes. */
     memcpy(j->descriptor_template, g, SCHEDULER);
@@ -1223,27 +1233,51 @@ static int build_queues(struct agxw_g17_job *j)
     return 0;
 }
 
-/* resources.rs attach_graphics: PB slot 0, UMA slot 1. */
-static int attach(struct agxw_g17_job *j)
+/* resources.rs attach_graphics / graphics_usc.rs descriptor: the PB and UMA
+ * descriptors as a first open makes them, with both pools' ring state at its
+ * start (the PB counters in words 2/3 zero, g17/fw/buffer.rs
+ * reload_descriptor; the UMA ring empty-to-full over the directory's units).
+ * Item 92: the firmware advances these counters in the slots; a rebuilt list
+ * needs them rewritten with it. */
+static int encode_slots(struct agxw_g17_job *j, uint32_t pb[4], uint64_t umad[4])
 {
-    uint8_t *pbt = cluster(j, AGXW_G17_PB_DESCRIPTOR), *uma = cluster(j, AGXW_G17_UMA_DESCRIPTOR);
-    uint32_t pb[4];
-    uint64_t umad[4];
     if (agxw_g17_initial_parameter_buffer_descriptor(j->page_list.va, PB_PAGE_COUNT, pb) != 0)
         return fail(j, AGXW_G17_JOB_ERR_ENCODE, j->page_list.va);
     umad[0] = j->usc_directory.va >> 7;
     umad[1] = (uint64_t)UNIT_COUNT << 32;
     umad[2] = ((uint64_t)DIRECTORY_ENTRIES << 32) | UNIT_COUNT;
     umad[3] = 0;
-    if (!all_zero(pbt + PB_HARDWARE_ID * 16u, 16) || !all_zero(uma + USC_HARDWARE_ID * 32u, 32))
-        return fail(j, AGXW_G17_JOB_ERR_BUSY, 0xde5c);
-    for (unsigned i = 0; i < 4u; i++)
+    return 0;
+}
+
+/* PB slot 0 and/or UMA slot 1 (NULL leaves that slot as it is). */
+static void write_slots(struct agxw_g17_job *j, const uint32_t *pb, const uint64_t *umad)
+{
+    uint8_t *pbt = cluster(j, AGXW_G17_PB_DESCRIPTOR), *uma = cluster(j, AGXW_G17_UMA_DESCRIPTOR);
+    for (unsigned i = 0; pb != NULL && i < 4u; i++)
     {
         put32(pbt, PB_HARDWARE_ID * 16u + i * 4u, pb[i]);
-        put64(uma, USC_HARDWARE_ID * 32u + i * 8u, umad[i]);
         j->trace.pb_descriptor[i] = pb[i];
+    }
+    for (unsigned i = 0; umad != NULL && i < 4u; i++)
+    {
+        put64(uma, USC_HARDWARE_ID * 32u + i * 8u, umad[i]);
         j->trace.uma_descriptor[i] = umad[i];
     }
+}
+
+/* resources.rs attach_graphics: PB slot 0, UMA slot 1. */
+static int attach(struct agxw_g17_job *j)
+{
+    uint8_t *pbt = cluster(j, AGXW_G17_PB_DESCRIPTOR), *uma = cluster(j, AGXW_G17_UMA_DESCRIPTOR);
+    uint32_t pb[4];
+    uint64_t umad[4];
+    int status;
+    if ((status = encode_slots(j, pb, umad)) != 0)
+        return status;
+    if (!all_zero(pbt + PB_HARDWARE_ID * 16u, 16) || !all_zero(uma + USC_HARDWARE_ID * 32u, 32))
+        return fail(j, AGXW_G17_JOB_ERR_BUSY, 0xde5c);
+    write_slots(j, pb, umad);
     /* Lower aliases changed: invalidate every context naming the lower root
      * (0 and 1). The platform TLBI is vmalle1os, which covers both. */
     agxw_g17_boot_invalidate(j->boot);
@@ -2481,52 +2515,56 @@ static int user_object_intact(const struct agxw_g17_job_object *o)
 }
 
 /*
- * Item 91 (render-start A12): the hand-off scrub. Every object the job maps
- * into a client VM is mapped RW there, so the previous client's shaders could
- * read and write all of it, and the next client's shaders can read all of it
+ * Items 91, 92 (render-start A12, A13): the hand-off scrub. Every object the
+ * job maps into a client VM is mapped RW there, as Linux maps them (graphics_usc.rs
+ * new_in_range, parameter_buffer.rs new_reference: PROT_GPU_SHARED_RW in the
+ * application VM; the hardware reads the directory and page list through the
+ * client VAs in the UMA and PB descriptors). So the previous client could have
+ * read and written all of it, and the next client's shaders can read all of it
  * once the rebind aliases it. Before any of it is aliased into another VM, the
- * job goes back to what a fresh agxw_g17_job_open builds. The firmware-held
- * kernel structures stay as they are, except the parts that hold the previous
- * client's data or must agree with an object that is reset.
+ * job goes back to exactly what agxw_g17_job_open builds, by the open's own
+ * encoders, including the firmware-held ring state of both allocators.
+ *
+ * Item 92 (boot 101): 0.19.13.0 rebuilt the USC directory, free list and owner
+ * and the PB page list but kept PB slot 0 and UMA slot 1, where the firmware
+ * keeps the rings' counters (the native handshake loads them there before every
+ * submit and stores them back on completion: Linux g18/fw/submission.rs
+ * halLoadPBDesc/halStorePBDesc, halLoadUMADesc/halStoreUMADesc; g17/fw/buffer.rs
+ * reload_descriptor resets both PB counters with a rebuilt page list). The
+ * second device's sixth render then took entries past the rebuilt prefix and
+ * stored 27 8x4 groups of clear colour as zero. The slots are now rewritten
+ * with the lists, and so are the PB manager records (control +0x60 = 1 is the
+ * host's reset request, g17/fw/buffer.rs Control).
  *
  * Object (256x256 bytes)            Mapped in   Scrub        Why
- * usc_directory (4 MiB)             client VM   zero + open  units in block order (encode_usc_pool);
- *                                                            client-writable allocator state
- * usc_freelist (16 KiB)             client VM   zero + open  19 free blocks (encode_usc_pool)
+ * usc_directory (4 MiB)             client VM   zero + open  encode_usc_pool: units in block order
+ * usc_freelist (16 KiB)             client VM   zero + open  encode_usc_pool: 19 free blocks
  * usc_blocks[19] (38 MiB)           client VM   zero         shader private/scratch memory
  * pb_blocks[3] (1.5 MiB)            client VM   zero         TA output (tiled vertex data)
- * page_list (112 KiB, +fw alias)    client VM   zero + open  48 block pages (encode_page_list)
+ * page_list (112 KiB, +fw alias)    client VM   zero + open  encode_page_list: 48 block pages
  * metrics (16 KiB, +fw alias)       client VM   zero         scene metrics of the last render
- * scene, discard (16+32 KiB)        client VM   zero         PB scene cycle / discard scratch
+ * scene, discard (16+32 KiB)        client VM   zero         per-scene scratch / discard
  * target (tilemap + heapmeta), tpc  client VM   zero         tile lists of the last render
- * deflake (16 KiB)                  client VM   zero + open  size words (encode_deflake)
+ * deflake (16 KiB)                  client VM   zero + open  encode_deflake: size words
  * ta/fragment status (16 KiB each)  client VM   zero         per-render status
  * auxiliary (32 KiB)                client VM   zero         aux framebuffer
  * compute (160 KiB)                 client VM   zero         compute operand/preemption storage
  * graph descriptors [0, 0x8000)     kernel      zero         the previous command's values; the
  *   and descriptor_template                                  next generation must bring its own
- *                                                            command, which encodes them anew
- *                                                            (agxw_g17_job_submit, needs_command)
- * graph USC owner + inner           kernel      open         must agree with the reset directory
- *                                                            and free list (encode_usc_owner;
- *                                                            graphics_usc.rs: the firmware
- *                                                            advances them together)
- * graph USC statistics (0x80)       kernel      zero         the previous renders' USC usage
- * graph timestamps (16)             kernel      zero         the previous render's times
+ *                                                            command (needs_command)
+ * graph [0xc000, 0x38010): PM,      kernel      zero + open  encode_allocator_records: PB manager
+ *   PM shared/counter/blocks, USC                            and its reset request, scene 1, USC
+ *   owner and inner, statistics,                             owner; statistics and other scenes
+ *   scenes, timestamps                                       zero, as the open leaves them
+ * PB slot 0, UMA slot 1             kernel      open         encode_slots: both rings at their
+ *                                                            start, in step with the lists
  * host rgba copy                    kernel      zero         the previous output, if read back
  * graph scheduler                   kernel      kept         completion counters: the retirement
  *                                                            proof; restored every generation
- * graph PM, PM shared/counter,      kernel      kept         PB manager config and counts: block
- *   PM blocks                                                bases, sizes, addresses; no client
- *                                                            data (Linux keeps them on hand-off)
- * graph scene records               kernel      kept         scene 1 is restored from its
- *                                                            address-only template every generation
  * signals (submitted, stamps)       kernel      kept         generation stamps the next one is
  *                                                            checked against
- * queues, job list, SKSM rings,     kernel      kept         addresses, cursors and generation
- *   outer ring records                                       numbers the installed queues hold
- * PB slot 0, UMA slot 1             kernel      kept         page_list / directory addresses and
- *                                                            constants, the same in every VM
+ * queues, job list, SKSM rings,     kernel      kept         the installed queues 10/11: addresses,
+ *   outer ring records                                       cursors and generation numbers
  *
  * Runs only on a handoff-ready job whose VM is no longer published
  * (TTBAT[context] names another root), writes nothing on a refusal, and
@@ -2534,13 +2572,12 @@ static int user_object_intact(const struct agxw_g17_job_object *o)
  * object) so it is complete before the next VM's TTBAT and leaves exist.
  * The rebind refuses a job that is not scrubbed and consumes the scrub.
  */
-#define USC_STATISTICS_BYTES 0x80u
 #define TIMESTAMPS_BYTES 16u
 int agxw_g17_job_scrub(struct agxw_g17_job *j)
 {
     struct agxw_g17_job_object *objects[USER_OBJECTS];
-    uint64_t bytes = 0;
-    uint32_t count;
+    uint64_t bytes = 0, umad[4];
+    uint32_t count, pb[4];
     uint8_t *g;
     int status;
 
@@ -2576,21 +2613,22 @@ int agxw_g17_job_scrub(struct agxw_g17_job *j)
         memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);
         bytes += objects[i]->bytes;
     }
-    /* What agxw_g17_job_open encodes into them. */
+    g = j->graph.cpu;
+    memset(g, 0, SCHEDULER);
+    memset(j->descriptor_template, 0, sizeof(j->descriptor_template));
+    memset(g + PM, 0, (size_t)(TIMESTAMPS + TIMESTAMPS_BYTES - PM));
+    memset(j->rgba, 0, sizeof(j->rgba));
+    /* What agxw_g17_job_open encodes into them, by its own encoders. */
     encode_usc_pool(j);
-    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0)
+    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||
+        (status = encode_allocator_records(j, g)) != 0 || (status = encode_slots(j, pb, umad)) != 0)
     {
         j->scrub_detail = j->trace.detail;
         barrier(j);
         return status; /* not scrubbed: the rebind stays refused */
     }
-    g = j->graph.cpu;
-    memset(g, 0, SCHEDULER);
-    memset(j->descriptor_template, 0, sizeof(j->descriptor_template));
-    encode_usc_owner(j, g);
-    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);
-    memset(g + TIMESTAMPS, 0, TIMESTAMPS_BYTES);
-    memset(j->rgba, 0, sizeof(j->rgba));
+    /* Item 92: the firmware's ring counters, in step with the lists. */
+    write_slots(j, pb, umad);
     barrier(j);
     j->needs_command = 1;
     j->scrub_bytes = bytes;
