@@ -93,6 +93,11 @@ MUTANTS = [
        "        vm->mapper->geometry_id != 1u ||\n")]),
     # Item 91 (render-start A12): B would read A's driver scratch. The scrub
     # claims success without writing anything.
+    # Items 51, 71: no cap on the boot's 64 generation records (generation 65
+    # writes past generations[]).
+    ("generation_cap_removed", "cap",
+     [("        j->generation_count >= AGXW_G17_JOB_GENERATIONS || j->inflight_generation != 0u)\n",
+       "        j->inflight_generation != 0u)\n")]),
     # Item 91 (render-start A12): the bring-up opt-out honoured in a build
     # without AGXW_G17_BRINGUP_UNSAFE_HANDOFF (fail-open).
     ("unsafe_opt_out_without_define", "handoff-unsafe",

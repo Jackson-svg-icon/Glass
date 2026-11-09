@@ -2971,6 +2971,60 @@ int main(int argc, char **argv)
         jm.running = 0;
     }
     {
+        /* Items 51, 71 (the 64-generation cap, shared by every device that
+         * holds the boot's job): generation 64 retires, then the next submit
+         * is a clean refusal. ERR_STATE before anything is written: no record,
+         * no doorbell, no generation record past generations[63], nothing in
+         * flight for a fence to wait on, the session not faulted. The retired
+         * session can no longer be handed over either. */
+        struct jknobs kc = {0};
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_vm vm;
+        static uint8_t after_before[sizeof(struct agxw_g17_job_postmortem)];
+        uint64_t ttb0 = 0, ttb1 = 0, tag = 0;
+        uint32_t drawn = 0;
+        int r, doorbells, refused, idle;
+        triangle_uapi(&cmd);
+        check(start(&kc, NULL) == 0 && boot->running && device_vm(&ttb0, &ttb1, 0, 0) == 0,
+              "cap: startup reached RUNNING; client pages mapped in the device VM");
+        vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
+        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
+        if (r == 0)
+            r = agxw_g17_boot_publish_context(boot, X_CTX, ttb0, ttb1);
+        for (uint32_t gen = 1; r == 0 && gen <= AGXW_G17_JOB_GENERATIONS; gen++)
+        {
+            jm.no_refill = gen != 1u;
+            r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xd000u + gen, NULL);
+            if (r == 0)
+                while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                    agxw_g17_boot_sleep(boot, 1000);
+            if (r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0xd000u + gen && job->generation == gen)
+                drawn++, r = 0;
+        }
+        check(r == 0 && drawn == AGXW_G17_JOB_GENERATIONS && job->generation_count == AGXW_G17_JOB_GENERATIONS &&
+                  job->generations[AGXW_G17_JOB_GENERATIONS - 1u].generation == AGXW_G17_JOB_GENERATIONS &&
+                  job->generations[AGXW_G17_JOB_GENERATIONS - 1u].status == 0 && !job->faulted &&
+                  m.violations == 0,
+              "cap: %u generations retired on one job, every record filled, no fault (got %d)", drawn, r);
+        memcpy(after_before, &job->postmortem, sizeof(after_before));
+        doorbells = jm.doorbells;
+        refused = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xd041u, NULL);
+        idle = agxw_g17_job_service(job, &tag);
+        check(refused == AGXW_G17_JOB_ERR_STATE && jm.doorbells == doorbells &&
+                  job->generation_count == AGXW_G17_JOB_GENERATIONS &&
+                  job->generation == AGXW_G17_JOB_GENERATIONS && job->inflight_generation == 0u &&
+                  !job->faulted && !boot->faulted &&
+                  !memcmp(after_before, &job->postmortem, sizeof(after_before)) &&
+                  idle == AGXW_G17_JOB_SERVICE_IDLE && m.violations == 0,
+              "cap: submit 65 refused ERR_STATE (got %d): no doorbell, no record past generations[63] (the "
+              "next field unchanged), nothing in flight (service %d: idle), session and boot not faulted",
+              refused, idle);
+        check(agxw_g17_job_handoff_ready(job) == 0,
+              "cap: a session at the cap is not handed over (the next device's open is refused BUSY, item 90)");
+        jm.no_refill = 0;
+        jm.running = 0;
+    }
+    {
         /* Item 87: the WDDM prewarm's pool serves the open. One USC block and
          * the job list were never made (a prewarm still running, or a failed
          * block): those two are allocated live, every made block is taken
