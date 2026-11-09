@@ -344,6 +344,26 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * software-aperture commit budget, not a claim of dedicated VRAM. */
     caps->ApertureSegmentCommitLimit = (SIZE_T)Adapter->ApertureSegmentSize;
 
+    /* G17 render-only (checkpoint 2): boot 80 showed dxgkrnl refusing the
+     * started render-only adapter (StartAdapter_PostDeviceIsRenderOnly,
+     * STATUS_GRAPHICS_INVALID_DRIVER_MODEL) while AppleDisplay held POST.
+     * A render-only adapter has no scanout, so it claims no pointer, overlay,
+     * flip, DirectFlip, MPO or CDD/DWM presentation capability. */
+    if (AgxwIsG17Render(Adapter)) {
+        caps->MaxPointerWidth = 0;
+        caps->MaxPointerHeight = 0;
+        RtlZeroMemory(&caps->PointerCaps, sizeof(caps->PointerCaps));
+        caps->MaxOverlays = 0;
+        caps->MaxOverlayPlanes = 0;
+        caps->SupportDirectFlip = FALSE;
+        caps->SupportMultiPlaneOverlay = FALSE;
+        caps->SupportMultiPlaneOverlayImmediateFlip = FALSE;
+        caps->MaxQueuedMultiPlaneOverlayFlipVSync = 0;
+        RtlZeroMemory(&caps->FlipCaps, sizeof(caps->FlipCaps));
+        caps->MaxQueuedFlipOnVSync = 0;
+        caps->PresentationCaps.DriverSupportsCddDwmInterop = 0;
+        caps->SupportSmoothRotation = FALSE;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -4395,6 +4415,18 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
     agxw_probe_note_query_call(&Adapter->Probe, (uint32_t)Query->Type,
                                Query->InputDataSize, Query->OutputDataSize,
                                (int32_t)status);
+
+    /* G17 render: every adapter-info query is journaled and flushed, so a
+     * start that dxgkrnl abandons still shows how far its queries got. */
+    if (AgxwIsG17Render(Adapter)) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_ADAPTER_INFO,
+                             NT_SUCCESS(status) ? AGXW_G17_REASON_OK
+                                                : AGXW_G17_REASON_NOT_READY,
+                             (LONG)status, 0u,
+                             (ULONGLONG)(ULONG)Query->Type |
+                                 ((ULONGLONG)Query->OutputDataSize << 32));
+        AgxwG17RenderFlushJournal(Adapter);
+    }
 
     /* Normal query state remains in the adapter and is persisted only during
      * an explicit FULL forensic run. A failing query remains exceptional and

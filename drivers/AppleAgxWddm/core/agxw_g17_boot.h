@@ -495,7 +495,8 @@ enum agxw_g17_ddi {
     AGXW_G17_DDI_NOTIFY = 14,
     AGXW_G17_DDI_RESET = 15,
     AGXW_G17_DDI_RESTART = 16,
-    AGXW_G17_DDI_CREATE_PROCESS = 17
+    AGXW_G17_DDI_CREATE_PROCESS = 17,
+    AGXW_G17_DDI_QUERY_ADAPTER_INFO = 18 /* detail = DXGK_QUERYADAPTERINFOTYPE */
 };
 enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_OK = 0,            /* milestone */
