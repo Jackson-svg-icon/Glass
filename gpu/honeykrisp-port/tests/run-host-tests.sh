@@ -19,6 +19,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 port=$(dirname "$here")
 project_dir=$(dirname "$(dirname "$port")")
 wddm_core=${AGXW_CONTRACT_CORE:-$project_dir/drivers/AppleAgxWddm/core}
+uat_core=$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core
 
 if [ -z "${MESA_SOURCE:-}" ]; then
     echo "MESA_SOURCE must name the applied Honeykrisp Mesa worktree" >&2
@@ -91,6 +92,20 @@ suites() {
         "$lib_src/agx_d3dkmt_core.c" \
         "$wddm_core/agxw_contract.c" \
         "$lib_src/agx_d3dkmt_core_tests.c"
+    # J813 GET_PARAMS bytes from the KMD's own builder, through the winsys
+    # core: recognition, VM_CREATE reservations, a USC-window bind and a
+    # submit naming a USC-window buffer. Needs a J813 Mesa (agx_m5_va.h).
+    if [ -f "$lib_src/agx_m5_va.h" ] && [ -f "$wddm_core/agxw_g17_params.c" ]; then
+        "$runner" hk-j813-params \
+            -I"$uat_core" \
+            "$lib_src/agx_d3dkmt_core.c" \
+            "$wddm_core/agxw_contract.c" \
+            "$wddm_core/agxw_g17_params.c" \
+            "$wddm_core/agxw_profile.c" \
+            "$here/HkJ813ParamsTests.c"
+    else
+        echo "==> SKIPPED: hk-j813-params (no J813 Mesa or KMD params builder)"
+    fi
     if [ "$have_scanout" = 1 ]; then
         "$runner" aurora-scanout-stride \
             -I"$scanout_src" \
