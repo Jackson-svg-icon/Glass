@@ -229,6 +229,56 @@ Stopped-register read (boot core)
     +0x21180, +0x10398, +0xc020..+0xc170 slot/fault/active/DM masks,
     +0x103a8, +0x21008/+0x21020/+0x21028, +0xd800, +0xd8c0).
 
+## Generation N: repeating the job on the installed queues (2026-11-09)
+
+Boot 60 completed generation 1; boots 57-59 did not, each after GFX1 moved
+the GPU off performance state 0 right before the job (Linux's logs never
+leave state 0). Linux `prepare_application_frame` + `rebuild_retired_frame`
++ `publish_next_draw` + `publish_graphics_records` repeat a retired job on
+the same queues. Porting it is the first step of the WDDM submit path and
+lets one boot measure many jobs. Written before the code.
+
+Admission
+
+51. Start generation N before generation N-1 fully retired: outer at the
+    application head, inner `[[1+3(N-1)]x3]x2`, scheduler 2/0, stamps
+    `(N-1)*0x100` for queues 10 and 11, job list `[0, JOB_LIST]`, 0xc00 —
+    refuse (BUSY) before writing anything; or run past generation 1 after
+    any failure, or past the results capacity.
+
+Frame
+
+52. Restore the descriptors from anything but generation 1's encoded
+    template, skip clearing the scheduler's 0xc8 bytes, the scene record or
+    the timestamps, or write the per-generation fields other than Linux:
+    TA +0x7a0 = stamp (u64), +0x7a8 = N (u64), +0x8b6 = stamp (u32), +0x8c6
+    = 1 << 40 | N; fragment +0x2150 = stamp, +0x2160 = 1 << 40 | N; stamp =
+    N * 0x100.
+53. Host-write a completion stamp: the previous stamps stay until firmware
+    supersedes them.
+
+Queues and records
+
+54. Write a non-empty SKSM entry slot (N < 256) or a non-empty item slot
+    (absolute < pointer count), or place them differently from Linux:
+    entry from prepare_entry(stage, N), kick tags (dm, queue, 2, N, 1) at
+    config + 0x200, items at absolute = 1 + 3(N-1) + {descriptor, config +
+    0x100, config + 0x200}, both pointer heads 1 + 3N at +0x40.
+55. Publish the two outer records before the queues are updated, at any
+    index but the application head, or move the producer to anything but
+    head + 2 (mod 256); keep stale signalled bits.
+
+Draw and evidence
+
+56. Poll without draining, faster than 50 us or without a bound (10 s), or
+    treat a recovery, a crash or a timeout as anything but a fault.
+57. Claim generation N drew without first refilling the output pages with
+    0xa5 (only after retirement was verified, before its records), or read
+    them before its completion.
+58. Lose a generation's evidence: each records its status, polls, oracle,
+    hash, draw and completion counters and GFX1's decisions while it ran
+    (0x3000209 updates and last state, 0x300021d events).
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -268,6 +318,9 @@ firmware model and injects one fault per case. Item -> case:
 | 46 | recovery report during draw: every firmware view resolves and equals the model's memory at its VA (an unresolved view is reported by page index; not modelled) |
 | 47 | recovery report during draw: doorbell and failure counters recorded, failure after doorbell |
 | 44, 45 | Windows glue only (hardware run); not modelled |
+| 51 | generation 2 before retirement (scheduler linked): refused, no write, session continues; no generation after a failure |
+| 52, 53, 54, 55, 57 | generations 2..6: model checks at each doorbell the outer records, items, kicks, stamp fields, cleared scheduler and timestamps, descriptors restored from generation 1, previous stamps untouched, output refilled with 0xa5 (a wrong stamp field is caught: mutation run) |
+| 56, 58 | recovery in generation 2: fails closed with the full fault evidence and a generation-2 record; every generation records polls, oracle, hash and counters |
 | 48 | after a job fault: registers read with the guard passed; CPU still busy after the stop: nothing past the ASC status read |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

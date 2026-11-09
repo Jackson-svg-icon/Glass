@@ -316,6 +316,13 @@ struct agxw_g17_boot {
      * into [1]. Render completion needs 0xc00, compute bit 12. */
     uint64_t signalled[2];
     struct agxw_g17_report_log report_log;
+    /* GFX1 power-controller decisions seen in drained trace records. */
+    struct {
+        uint32_t updates;    /* 0x3000209 */
+        uint32_t last_state; /* its state argument (record + 20) */
+        uint32_t events_21d; /* 0x300021d */
+        uint32_t reserved;
+    } perf;
     uint8_t attempted;
     uint8_t running;
     uint8_t faulted;

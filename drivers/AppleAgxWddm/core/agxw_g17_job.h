@@ -272,6 +272,21 @@ struct agxw_g17_job_postmortem {
     uint8_t usc_state[0x400];
 };
 
+/* One generation of the repeated job (items 51-58). */
+#define AGXW_G17_JOB_GENERATIONS 64u
+struct agxw_g17_job_generation {
+    uint32_t generation;
+    int32_t status;           /* agxw_g17_job_result */
+    uint32_t polls;
+    uint32_t oracle_passed;
+    uint32_t output_matches;
+    uint32_t perf_updates;    /* GFX1 0x3000209 records while it ran */
+    uint32_t perf_state;      /* last state argument seen (0xffffffff: none) */
+    uint32_t perf_events_21d; /* GFX1 0x300021d records while it ran */
+    uint64_t draw_counter;
+    uint64_t done_counter;
+};
+
 /* A user-VM driver object: VA, size, trailing unmapped guard pages. */
 struct agxw_g17_job_object {
     uint64_t va;
@@ -311,6 +326,13 @@ struct agxw_g17_job {
     uint8_t faulted;
     uint8_t succeeded;
     struct agxw_g17_job_trace trace;
+    /* Generation N (items 51-58): generation 1's encoded descriptors and
+     * scene record, the last completed generation and per-generation results. */
+    uint8_t descriptor_template[0x8000];
+    uint8_t scene_template[0x80];
+    uint32_t generation;
+    uint32_t generation_count;
+    struct agxw_g17_job_generation generations[AGXW_G17_JOB_GENERATIONS];
     struct agxw_g17_job_postmortem postmortem;
     uint8_t rgba[AGXW_G17_TRIANGLE_BYTES];
 };
@@ -320,6 +342,15 @@ extern const uint8_t agxw_g17_triangle_bundle_sha256[32];
 extern const uint8_t agxw_g17_triangle_rgba_sha256[32];
 
 void agxw_g17_sha256(const uint8_t *data, size_t size, uint8_t out[32]);
+
+/* Repeat the triangle as the next generation on the running session, after
+ * the previous generation completed (Linux prepare_application_frame +
+ * rebuild_retired_frame + publish_next_draw + publish_graphics_records).
+ * The output pages are refilled with 0xa5 first, so a pass proves this
+ * generation drew. Returns AGXW_G17_JOB_OK, a refusal before any write
+ * (ERR_STATE / ERR_BUSY: the session continues), or a failure after
+ * publication (the session faults, both CPUs stop, everything is kept). */
+int agxw_g17_job_run_next(struct agxw_g17_job *job, const struct agxw_g17_job_expect *expect);
 
 /* `job` must be zero-initialized by the caller and outlive the session.
  * Requires boot->running (not faulted, not crashed). `gfx_data_view` is a

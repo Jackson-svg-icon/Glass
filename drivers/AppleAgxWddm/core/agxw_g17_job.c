@@ -113,6 +113,9 @@ static const uint8_t queue_ids[2] = {10u, 11u};
 #define INSTALL_POLLS 1000u
 #define DRAW_POLLS (10000u * 20u)
 #define POLL_US 1000u
+/* completion.rs MAX_GRAPHICS_GENERATION; generation N polls at most 10 s. */
+#define GENERATION_MAX UINT32_C(0x00ffffff)
+#define NEXT_POLLS 10000u
 
 /* command.rs */
 #define RENDER_PROCESS_EMPTY_TILES (1u << 1)
@@ -1061,7 +1064,12 @@ static int build_job_graph(struct agxw_g17_job *j)
         put64(o, 0x30, j->usc_freelist.va);
         put64(o, 0x4c, JOB_HIGH + USC_INNER);
     }
-    return encode_descriptors(j, g);
+    if ((status = encode_descriptors(j, g)) != 0)
+        return status;
+    /* Item 52: generation N restores exactly these bytes. */
+    memcpy(j->descriptor_template, g, SCHEDULER);
+    memcpy(j->scene_template, g + SCENES + 0x80u, sizeof(j->scene_template));
+    return 0;
 }
 
 /* ---- Queues (graphics_queues.rs) -------------------------------------------------------------- */
@@ -1074,15 +1082,16 @@ static uint64_t queue_address(uint32_t stage)
 static int prepare_entry(struct agxw_g17_job *j, uint32_t stage, uint32_t generation,
                          struct agxw_g17_sksm_prepared *prepared)
 {
-    struct agxw_g17_sksm_queue queue = {queue_ids[stage], 2, generation, 0, 0, 0};
+    struct agxw_g17_sksm_queue queue = {queue_ids[stage], 2, generation, 0,
+                                        generation != 1u, generation - 1u};
     struct agxw_g17_sksm_dependency barrier_dep = {queue_ids[0], generation, 1};
     struct agxw_g17_sksm_operands o;
     uint64_t low = JOB_LOW + (stage ? FRAGMENT : TA);
     int status;
 
     memset(&o, 0, sizeof(o));
-    if (generation != 1u)
-        return fail(j, AGXW_G17_JOB_ERR_ARGUMENT, generation); /* only generation 1 here */
+    if (generation == 0u || generation > GENERATION_MAX)
+        return fail(j, AGXW_G17_JOB_ERR_ARGUMENT, generation);
     o.barriers = stage ? &barrier_dep : NULL;
     o.barrier_count = stage ? 1u : 0u;
     o.first_predecessor = 0;
@@ -1702,6 +1711,196 @@ static void fault(struct agxw_g17_job *j)
     postmortem(j);
 }
 
+/* ---- Generation N (items 51-58) --------------------------------------------------------- */
+
+static uint64_t now(const struct agxw_g17_job *j)
+{
+    return j->boot->ops.counter ? j->boot->ops.counter(j->boot->ops.context) : 0u;
+}
+
+static struct agxw_g17_job_generation *begin_generation(struct agxw_g17_job *j, uint32_t generation)
+{
+    struct agxw_g17_job_generation *g = &j->generations[j->generation_count++];
+    memset(g, 0, sizeof(*g));
+    g->generation = generation;
+    g->perf_state = UINT32_MAX;
+    g->perf_updates = j->boot->perf.updates;     /* turned into deltas at the end */
+    g->perf_events_21d = j->boot->perf.events_21d;
+    return g;
+}
+
+static void end_generation(struct agxw_g17_job *j, struct agxw_g17_job_generation *g, int status)
+{
+    g->status = status;
+    g->perf_updates = j->boot->perf.updates - g->perf_updates;
+    g->perf_events_21d = j->boot->perf.events_21d - g->perf_events_21d;
+    if (g->perf_updates)
+        g->perf_state = j->boot->perf.last_state;
+    g->oracle_passed = j->trace.oracle_passed;
+    g->output_matches = j->trace.output_matches;
+    g->done_counter = now(j);
+}
+
+/* Item 51: every retirement condition of generation `previous`, reads only. */
+static int retired(struct agxw_g17_job *j, uint32_t previous)
+{
+    const uint32_t head = agxw_g17_graphics_pointer_head(previous);
+    const uint32_t heads[3] = {head, head, head};
+    struct agxw_g17_graphics_completion c;
+    uint32_t outer[3], inner[6];
+    read_outer(j, outer);
+    read_inner(j, inner);
+    completion(j, &c);
+    return same3(outer, j->outer_head) && inner_are(inner, heads) &&
+           agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, previous * 0x100u) && installed(j);
+}
+
+/* Item 52: graphics_job.rs rebuild_retired_frame. */
+static void rebuild_frame(struct agxw_g17_job *j, uint32_t generation)
+{
+    uint8_t *g = j->graph.cpu;
+    const uint32_t stamp = generation * 0x100u;
+    memcpy(g, j->descriptor_template, SCHEDULER);
+    memset(g + SCHEDULER, 0, 0xc8u);
+    put64(g, SCHEDULER, SIGNALS_HIGH + SUBMITTED);
+    put32(g, SCHEDULER + 0x10u, 0x50u);
+    memcpy(g + SCENES + 0x80u, j->scene_template, sizeof(j->scene_template));
+    memset(g + TIMESTAMPS, 0, 16u);
+    put64(g, TA + 0x7a0u, stamp);
+    put64(g, TA + 0x7a8u, generation);
+    put32(g, TA + 0x8b6u, stamp);
+    put64(g, TA + 0x8c6u, (UINT64_C(1) << 40) | generation);
+    put32(g, FRAGMENT + 0x2150u, stamp);
+    put64(g, FRAGMENT + 0x2160u, (UINT64_C(1) << 40) | generation);
+    /* Item 53: the previous stamps stay until firmware supersedes them. */
+}
+
+/* Item 54: graphics_queues.rs publish_next_draw. */
+static int publish_next_draw(struct agxw_g17_job *j, uint32_t generation)
+{
+    uint8_t *q = j->queues.cpu;
+    for (uint32_t s = 0; s < 2u; s++)
+    {
+        struct agxw_g17_sksm_prepared prepared;
+        uint8_t kick[AGXW_G17_SKSM_ADD_KICKS_BYTES];
+        uint64_t addresses[3];
+        int status;
+        if ((status = prepare_entry(j, s, generation, &prepared)) != 0)
+            return status;
+        if (prepared.offset > ENTRY_BYTES - AGXW_G17_SKSM_ENTRY_BYTES ||
+            (generation < 256u &&
+             !all_zero(j->entries[s].cpu + prepared.offset, AGXW_G17_SKSM_ENTRY_BYTES)))
+            return fail(j, AGXW_G17_JOB_ERR_BUSY, ((uint64_t)s << 32) | prepared.offset);
+        memcpy(j->entries[s].cpu + prepared.offset, prepared.bytes, AGXW_G17_SKSM_ENTRY_BYTES);
+        if ((status = agxw_g17_encode_sksm_add_kicks_for(
+                 s ? AGXW_G17_DATA_MASTER_FRAGMENT : AGXW_G17_DATA_MASTER_TILING, queue_ids[s], 2,
+                 generation, 1, kick)) != 0)
+            return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0x1c100000u | (s << 8) | (uint32_t)status);
+        memcpy(q + config_at[s] + 0x200u, kick, sizeof(kick));
+        addresses[0] = JOB_HIGH + (s ? FRAGMENT : TA);
+        addresses[1] = QUEUE_HIGH + config_at[s] + 0x100u;
+        addresses[2] = QUEUE_HIGH + config_at[s] + 0x200u;
+        for (uint32_t i = 0; i < 3u; i++)
+        {
+            uint32_t absolute = 1u + (generation - 1u) * 3u + i;
+            size_t at = items_at[s] + (size_t)(absolute % AGXW_G17_GRAPHICS_POINTER_COUNT) * 8u;
+            if (absolute < AGXW_G17_GRAPHICS_POINTER_COUNT && !all_zero(q + at, 8))
+                return fail(j, AGXW_G17_JOB_ERR_BUSY, ((uint64_t)s << 32) | absolute);
+            put64(q, at, addresses[i]);
+        }
+    }
+    for (uint32_t s = 0; s < 2u; s++)
+        put32(q, pointers_at[s] + 0x40u, agxw_g17_graphics_pointer_head(generation));
+    barrier(j);
+    return 0;
+}
+
+/* Item 56: poll generation N to retirement, bounded, draining every step. */
+static int next_poll(struct agxw_g17_job *j, uint32_t generation, struct agxw_g17_job_generation *g)
+{
+    const uint32_t head = agxw_g17_graphics_pointer_head(generation);
+    const uint32_t heads[3] = {head, head, head};
+    uint32_t outer[3], inner[6];
+    int status;
+    enter(j, AGXW_G17_JOB_STAGE_DRAW_POLL);
+    for (uint32_t poll = 0; poll < NEXT_POLLS; poll++)
+    {
+        struct agxw_g17_graphics_completion c;
+        g->polls = poll + 1u;
+        if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+            return fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status);
+        read_outer(j, outer);
+        read_inner(j, inner);
+        completion(j, &c);
+        if (same3(outer, j->outer_head) && inner_are(inner, heads) &&
+            agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, generation * 0x100u))
+            return 0;
+        agxw_g17_boot_sleep(j->boot, POLL_US);
+    }
+    return fail(j, AGXW_G17_JOB_ERR_TIMEOUT, pack(outer, inner));
+}
+
+int agxw_g17_job_run_next(struct agxw_g17_job *j, const struct agxw_g17_job_expect *expect)
+{
+    struct agxw_g17_job_generation *g;
+    uint32_t generation;
+    int status;
+
+    if (j == NULL || expect == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    /* Item 51: only after a completed generation on a live session. */
+    if (!j->published || !j->succeeded || j->faulted || j->boot == NULL || !j->boot->running ||
+        j->boot->faulted || j->generation == 0u || j->generation >= GENERATION_MAX ||
+        j->generation_count >= AGXW_G17_JOB_GENERATIONS)
+        return AGXW_G17_JOB_ERR_STATE;
+    generation = j->generation + 1u;
+    if (!retired(j, j->generation))
+        return AGXW_G17_JOB_ERR_BUSY; /* nothing written: the session continues */
+
+    /* From the first write on, failures fault (items 52-56). */
+    g = begin_generation(j, generation);
+    j->succeeded = 0;
+    enter(j, AGXW_G17_JOB_STAGE_PUBLISH);
+    rebuild_frame(j, generation);
+    /* Item 57: the retired output gets the sentinel before this draw. */
+    for (uint64_t off = 0; off < AGXW_G17_TRIANGLE_BYTES; off += PAGE)
+    {
+        uint8_t *cpu = run_cpu(j, AGXW_G17_TRIANGLE_PIXELS + off);
+        if (cpu == NULL)
+        {
+            status = fail(j, AGXW_G17_JOB_ERR_STATE, AGXW_G17_TRIANGLE_PIXELS + off);
+            goto failed;
+        }
+        memset(cpu, 0xa5, PAGE);
+    }
+    memset(j->rgba, 0, sizeof(j->rgba));
+    j->trace.oracle_passed = j->trace.output_matches = 0;
+    barrier(j);
+    if ((status = publish_next_draw(j, generation)) != 0)
+        goto failed;
+    /* Item 55: fresh flags, then both records at the application head. */
+    j->boot->signalled[0] = j->boot->signalled[1] = 0;
+    if ((status = publish_records(j, j->outer_head,
+                                  (uint16_t)agxw_g17_graphics_pointer_head(generation))) != 0)
+        goto failed;
+    g->draw_counter = now(j);
+    if ((status = doorbell(j)) != 0 || (status = next_poll(j, generation, g)) != 0)
+        goto failed;
+    record_completion(j);
+    if ((status = readback(j, expect)) != 0)
+        goto failed;
+    enter(j, AGXW_G17_JOB_STAGE_DONE);
+    j->generation = generation;
+    j->succeeded = 1;
+    end_generation(j, g, 0);
+    return 0;
+
+failed:
+    fault(j);
+    end_generation(j, g, status);
+    return status;
+}
+
 /* ---- Top level ------------------------------------------------------------------------------ */
 
 static int admit(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle,
@@ -1818,6 +2017,7 @@ int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *bo
                               const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
                               const struct agxw_g17_job_expect *expect)
 {
+    struct agxw_g17_job_generation *first;
     uint32_t apps_before;
     int status;
 
@@ -1846,6 +2046,7 @@ int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *bo
     job->published = 1;
     job->trace.published = 1;
     job->trace.retained = 1;
+    first = begin_generation(job, 1);
     status = install(job);
     if (status == 0)
         status = publish(job);
@@ -1861,12 +2062,17 @@ int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *bo
         if (r->app_count > apps_before && r->app_count <= AGXW_G17_TRACE_APP_MESSAGES)
             job->trace.unsolicited_message = r->app[r->app_count - 1u];
     }
+    first->polls = job->trace.draw_polls;
+    first->draw_counter = job->postmortem.draw_counter;
     if (status != 0)
     {
         fault(job);
+        end_generation(job, first, status);
         return status;
     }
     enter(job, AGXW_G17_JOB_STAGE_DONE);
     job->succeeded = 1;
+    job->generation = 1;
+    end_generation(job, first, 0);
     return 0;
 }

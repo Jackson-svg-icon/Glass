@@ -923,6 +923,19 @@ static void log_report(struct agxw_g17_boot *b, uint32_t role, uint32_t channel,
         memcpy(e->raw, record, AGXW_G17_REPORT_BYTES);
     }
     log->ordinals[role & 1u][channel & 1u]++;
+    if (channel == 1u && role == AGXW_G17_ROLE_GFX1)
+    {
+        uint32_t point = ld32(record, 44);
+        if (point == UINT32_C(0x3000209))
+        {
+            b->perf.updates++;
+            b->perf.last_state = ld32(record, 20);
+        }
+        else if (point == UINT32_C(0x300021d))
+        {
+            b->perf.events_21d++;
+        }
+    }
 }
 
 /* Returns 1 when a recovery (type 4) report was drained, 0 otherwise. */

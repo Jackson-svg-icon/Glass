@@ -78,7 +78,7 @@ struct jknobs
         crash_install, fifo_full_install, ttbat_busy_before, ttbat_busy_after_install,
         recovery_draw, crash_draw, corrupt_cursor_draw, no_c00, no_report, stale_c00,
         wrong_stamps, linked_stuck, list_not_empty, fragment_stuck, wrong_pixels, off_by_one,
-        table_fail, pb_slot_busy, alloc_fail_at, many_traces;
+        table_fail, pb_slot_busy, alloc_fail_at, many_traces, recovery_next;
 };
 static struct
 {
@@ -88,6 +88,10 @@ static struct
     int lower_tlbi_seen, ttbat_tlbi_seen, ttbat_tlbi_installed;
     uint32_t ttbat_tlbi_ptr[2], ttbat_tlbi_producer;
     int a5_at_draw;
+    /* Generation N: the draw generation in flight, generation 1's graph at its doorbell. */
+    uint32_t generation;
+    int gen1_saved;
+    uint8_t gen1_graph[0x8000];
     uint8_t *gfx, *gfx_shadow;
     const uint8_t *pixels, *captured_deflake;
     const struct agxw_g17_bundle *bundle;
@@ -751,6 +755,69 @@ static void fw_check_draw(void)
     fw_check_user_vm();
 }
 
+/* Generation N at its doorbell (items 52-57), checked from the model's memory. */
+static void mask_stamps(uint8_t *g)
+{
+    memset(g + 0x7a0, 0, 16);
+    memset(g + 0x8b6, 0, 4);
+    memset(g + 0x8c6, 0, 8);
+    memset(g + 0x4000 + 0x2150, 0, 4);
+    memset(g + 0x4000 + 0x2160, 0, 8);
+}
+static void fw_check_next(uint32_t gen)
+{
+    static const uint32_t items[2] = {0x8000, 0x10000}, cfg[2] = {0xa800, 0x12800};
+    const uint32_t head = 1u + 3u * gen, stamp = gen * 0x100u;
+    static uint8_t g[0x8000];
+    int ok = 1, a5 = 1;
+    expect(pointer_word(0, 0x40) == head && pointer_word(1, 0x40) == head &&
+               outer_word(2) == (2u + 2u * gen) % 256u,
+           "generation %u doorbell: pointer heads %u, CL_2 producer %u", gen, head, (2u + 2u * gen) % 256u);
+    for (int s = 0; s < 2; s++)
+    {
+        uint8_t r[24], w[24] = {0}, kick[AGXW_G17_SKSM_ADD_KICKS_BYTES], have[AGXW_G17_SKSM_ADD_KICKS_BYTES];
+        uint64_t want[3] = {X_JOB_HIGH + (s ? 0x4000 : 0), X_QUEUE_HIGH + cfg[s] + 0x100,
+                            X_QUEUE_HIGH + cfg[s] + 0x200};
+        st64(w, 8, X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0), st32(w, 16, 2);
+        w[20] = (uint8_t)head, w[21] = (uint8_t)(head >> 8), w[22] = (uint8_t)(10 + s), w[23] = 1;
+        ok &= xread(0, X_RING + (uint64_t)((2u * gen + (uint32_t)s) % 256u) * 24, r, 24) == 0 &&
+              !memcmp(r, w, 24);
+        for (uint32_t i = 0; i < 3; i++)
+        {
+            uint32_t absolute = 1u + (gen - 1u) * 3u + i;
+            ok &= k64(X_QUEUE_HIGH + items[s] + (uint64_t)(absolute % 0x500u) * 8) == want[i];
+        }
+        ok &= agxw_g17_encode_sksm_add_kicks_for(s ? AGXW_G17_DATA_MASTER_FRAGMENT
+                                                    : AGXW_G17_DATA_MASTER_TILING,
+                                                (uint8_t)(10 + s), 2, gen, 1, kick) == 0 &&
+              xread(0, X_QUEUE_HIGH + cfg[s] + 0x200, have, sizeof(have)) == 0 &&
+              !memcmp(kick, have, sizeof(kick));
+    }
+    expect(ok, "generation %u: two outer records (head %u), items at 1+3(N-1).., kicks for N", gen, head);
+    expect(k64(X_JOB_HIGH + 0x7a0) == stamp && k64(X_JOB_HIGH + 0x7a8) == gen &&
+               k32(X_JOB_HIGH + 0x8b6) == stamp && k64(X_JOB_HIGH + 0x8c6) == ((UINT64_C(1) << 40) | gen) &&
+               k32(X_JOB_HIGH + 0x4000 + 0x2150) == stamp &&
+               k64(X_JOB_HIGH + 0x4000 + 0x2160) == ((UINT64_C(1) << 40) | gen),
+           "generation %u: per-generation TA/fragment stamp fields as Linux", gen);
+    expect(k64(X_JOB_HIGH + 0x8000) == X_SIGNALS && k32(X_JOB_HIGH + 0x8010) == 0x50 &&
+               k32(X_JOB_HIGH + 0x800c) == 0 && k64(X_JOB_HIGH + 0x38000) == 0 &&
+               k64(X_JOB_HIGH + 0x38008) == 0,
+           "generation %u: scheduler cleared and re-armed, timestamps zero", gen);
+    if (jm.gen1_saved && xread(0, X_JOB_HIGH, g, sizeof(g)) == 0)
+    {
+        static uint8_t first[0x8000];
+        memcpy(first, jm.gen1_graph, sizeof(first));
+        mask_stamps(first);
+        mask_stamps(g);
+        expect(!memcmp(first, g, sizeof(g)), "generation %u: descriptors restored from generation 1", gen);
+    }
+    expect(k32(X_SIGNALS + 0x4000 + 40) == stamp - 0x100 && k32(X_SIGNALS + 0x4000 + 44) == stamp - 0x100,
+           "generation %u: previous stamps left for firmware (no host-written stamp)", gen);
+    for (int i = 0; i < 16; i++)
+        a5 &= region_is(X_CTX, X_PIXELS + (uint64_t)i * PAGE, PAGE, 0xa5);
+    expect(a5, "generation %u: output refilled with 0xa5 before its doorbell", gen);
+}
+
 static void write_pixels(void)
 {
     uint8_t *img = malloc(AGXW_G17_TRIANGLE_BYTES);
@@ -777,7 +844,9 @@ static void write_pixels(void)
 
 static void fw_draw_complete(void)
 {
-    if (jm.k.recovery_draw)
+    const uint32_t gen = jm.generation ? jm.generation : 1u;
+    const uint32_t head = 1u + 3u * gen, outer = (2u + 2u * gen) % 256u, stamp = gen * 0x100u;
+    if (jm.k.recovery_draw || (jm.k.recovery_next && gen >= 2u))
     {
         report(0, 0, 4);
         return;
@@ -798,13 +867,13 @@ static void fw_draw_complete(void)
     for (int s = 0; s < 2; s++)
         if (!(jm.k.fragment_stuck && s == 1))
         {
-            kput32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000), 4);
-            kput32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000) + 0x30, 4);
+            kput32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000), head);
+            kput32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000) + 0x30, head);
         }
-    kput32(PRIVATE_VA + 0x240, 4);
-    kput32(PRIVATE_VA + 0x250, 4);
-    kput32(X_SIGNALS + 0x4000 + 40, jm.k.wrong_stamps ? 0x200 : 0x100);
-    kput32(X_SIGNALS + 0x4000 + 44, jm.k.wrong_stamps ? 0x200 : 0x100);
+    kput32(PRIVATE_VA + 0x240, outer);
+    kput32(PRIVATE_VA + 0x250, outer);
+    kput32(X_SIGNALS + 0x4000 + 40, jm.k.wrong_stamps ? stamp + 0x100 : stamp);
+    kput32(X_SIGNALS + 0x4000 + 44, jm.k.wrong_stamps ? stamp + 0x100 : stamp);
     kput32(X_JOB_HIGH + 0x8000 + 0xc, 2);
     if (!jm.k.linked_stuck)
         kput32(X_JOB_HIGH + 0x8000 + 0x94, 0);
@@ -839,6 +908,8 @@ static int job_control(int role, uint64_t msg)
     else if (jm.doorbells == 2)
     {
         jm.draw_doorbell = 1;
+        jm.generation = 1;
+        jm.gen1_saved = xread(0, X_JOB_HIGH, jm.gen1_graph, sizeof(jm.gen1_graph)) == 0;
         fw_check_draw();
         /* The firmware links the scheduler into the job list while it runs. */
         kput32(X_JOB_HIGH + 0x8000 + 0x94, 1);
@@ -846,7 +917,17 @@ static int job_control(int role, uint64_t msg)
         jm.draw_countdown = 20;
     }
     else
-        violation("third job doorbell");
+    {
+        /* Generation N only after generation N-1 completed. */
+        if (!jm.completed)
+            violation("generation %d doorbell before the previous one completed", jm.doorbells - 1);
+        jm.completed = 0;
+        jm.generation = (uint32_t)(jm.doorbells - 1);
+        fw_check_next(jm.generation);
+        kput32(X_JOB_HIGH + 0x8000 + 0x94, 1);
+        kput64(X_JOB_LIST, X_JOB_HIGH + 0x8000);
+        jm.draw_countdown = 20;
+    }
     return 1;
 }
 static void job_tick(void)
@@ -1435,6 +1516,38 @@ int main(int argc, char **argv)
               "happy: a second job on the same boot is refused at the context claim (TTBAT[5] taken)");
     }
 
+    /* ---- Generation N on the happy session (items 51-58). ---- */
+    {
+        int okn = 1, sn;
+        /* Item 51: not retired (scheduler still linked) -> refused, nothing written. */
+        kput32(X_JOB_HIGH + 0x8000 + 0x94, 1);
+        sn = agxw_g17_job_run_next(job, &expectation);
+        check(sn == AGXW_G17_JOB_ERR_BUSY && jm.doorbells == 2 && job->generation == 1 &&
+                  job->generation_count == 1 && boot->running && !boot->faulted && job->succeeded,
+              "generation 2 before retirement: refused, no write, session continues (item 51)");
+        kput32(X_JOB_HIGH + 0x8000 + 0x94, 0);
+        for (uint32_t n = 2; n <= 6; n++)
+        {
+            const struct agxw_g17_job_generation *g;
+            sn = agxw_g17_job_run_next(job, &expectation);
+            g = &job->generations[n - 1];
+            okn &= sn == 0 && job->generation == n && job->succeeded && job->generation_count == n &&
+                   g->generation == n && g->status == 0 && g->oracle_passed && g->output_matches &&
+                   g->polls >= 1 && g->done_counter >= g->draw_counter && g->draw_counter != 0;
+        }
+        check(okn && jm.doorbells == 7 && m.violations == 0 && boot->running && !boot->faulted,
+              "generations 2..6 repeat the triangle on the installed queues (items 52-58)");
+        check(job->generations[0].generation == 1 && job->generations[0].status == 0 &&
+                  job->generations[0].oracle_passed && job->generations[0].output_matches &&
+                  job->generations[0].polls >= 1 && job->generations[0].draw_counter != 0,
+              "generation 1 recorded");
+        check(!memcmp(job->rgba, jm.pixels, AGXW_G17_TRIANGLE_BYTES) && job->trace.output_matches &&
+                  k32(X_SIGNALS + 0x4000 + 40) == 6 * 0x100 && k32(X_SIGNALS + 0x4000 + 44) == 6 * 0x100,
+              "generation 6: pixels read back after its own draw, stamps 0x600 by firmware");
+        check(boot->perf.updates == 0 && job->generations[5].perf_state == UINT32_MAX,
+              "model GFX1 emits no power decisions: none recorded (item 58)");
+    }
+
     /* ---- Faults after publication. ---- */
 #define K(field) ((struct jknobs){.field = 1})
     fault_case("install never completes", K(install_never), AGXW_G17_JOB_ERR_TIMEOUT,
@@ -1523,6 +1636,23 @@ int main(int argc, char **argv)
             if ((a = fopen(out, "wb")) != NULL)
                 fwrite(job->rgba, AGXW_G17_TRIANGLE_BYTES, 1, a), fclose(a);
         }
+    }
+    {
+        /* Items 56, 58: a recovery in generation 2 faults with evidence. */
+        struct jknobs k = K(recovery_next);
+        int s1, s2;
+        check(start(&k, NULL) == 0 && boot->running, "recovery in generation 2: startup reached RUNNING");
+        s1 = run_job(job);
+        s2 = s1 == 0 ? agxw_g17_job_run_next(job, &expectation) : s1;
+        check(s1 == 0 && s2 == AGXW_G17_JOB_ERR_FIRMWARE && job->generation == 1 &&
+                  job->generation_count == 2 && job->generations[1].status == AGXW_G17_JOB_ERR_FIRMWARE &&
+                  job->generations[1].generation == 2 && jm.doorbells == 3,
+              "recovery in generation 2: fails closed, recorded as generation 2");
+        after_fault("recovery in generation 2", job);
+        check(agxw_g17_job_run_next(job, &expectation) == AGXW_G17_JOB_ERR_STATE && jm.doorbells == 3,
+              "recovery in generation 2: no generation after a failure (item 51)");
+        common("recovery in generation 2", job);
+        jm.running = 0;
     }
     fault_case("crash during draw", K(crash_draw), AGXW_G17_JOB_ERR_FIRMWARE,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
