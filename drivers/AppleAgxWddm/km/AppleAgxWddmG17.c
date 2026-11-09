@@ -74,6 +74,8 @@ struct agxw_g17_platform
     BOOLEAN job_armed;
     ULONG job_clock;    /* 1 = physical counter for the boot timestamp (default) */
     ULONG job_delay_ms; /* serviced pause between RUNNING and the job (default 2000) */
+    ULONG job_repeat;   /* extra generations after a completed first one (0..63) */
+    ULONG job_repeat_delay_ms; /* serviced pause between generations (0..10000) */
     WCHAR output_path[260];
     struct agxw_g17_job *job;
     struct agxw_g17_stopped_regs stopped;
@@ -667,6 +669,12 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
         P->job_clock = value != 0u ? 1u : 0u;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobDelayMs", &value))
         P->job_delay_ms = value > 30000u ? 30000u : value;
+    P->job_repeat = 0u;
+    P->job_repeat_delay_ms = 0u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobRepeat", &value))
+        P->job_repeat = value > AGXW_G17_JOB_GENERATIONS - 1u ? AGXW_G17_JOB_GENERATIONS - 1u : value;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobRepeatDelayMs", &value))
+        P->job_repeat_delay_ms = value > 10000u ? 10000u : value;
     P->job_armed = TRUE;
     return STATUS_SUCCESS;
 }
@@ -722,11 +730,33 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         RtlInitUnicodeString(&name, L"AgxwG17StoppedRegs");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->stopped, sizeof(P->stopped));
     }
+    if (P->job != NULL && P->job->generation_count != 0u)
+    {
+        RtlInitUnicodeString(&name, L"AgxwG17JobGenerations");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->generations,
+                            P->job->generation_count * (ULONG)sizeof(P->job->generations[0]));
+    }
     RtlInitUnicodeString(&name, L"AgxwG17ReportLog");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.report_log,
                         sizeof(P->boot.report_log));
     (VOID)ZwFlushKey(key);
     ZwClose(key);
+}
+
+/* Item 45: a pause that keeps servicing both mailboxes and report rings.
+ * Returns 0, or the poll status that ended it (the caller faults). */
+static int AgxwG17ServicedPause(struct agxw_g17_platform *P, ULONG Ms)
+{
+    ULONGLONG start = KeQueryInterruptTime();
+    int status = 0;
+    while (KeQueryInterruptTime() - start < (ULONGLONG)Ms * 10000u)
+    {
+        status = agxw_g17_boot_poll(&P->boot);
+        if (status != 0)
+            break;
+        agxw_g17_boot_sleep(&P->boot, 1000u);
+    }
+    return status;
 }
 
 /* ---- Entry ------------------------------------------------------------------------- */
@@ -834,16 +864,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         LONG pauseStatus = 0;
         if (result == AGXW_G17_BOOT_OK && p->job_delay_ms != 0u)
         {
-            /* Item 45: Linux's first job always came seconds after startup.
-             * Keep servicing both mailboxes and report rings meanwhile. */
-            ULONGLONG start = KeQueryInterruptTime();
-            while (KeQueryInterruptTime() - start < (ULONGLONG)p->job_delay_ms * 10000u)
-            {
-                pauseStatus = agxw_g17_boot_poll(&p->boot);
-                if (pauseStatus != 0)
-                    break;
-                agxw_g17_boot_sleep(&p->boot, 1000u);
-            }
+            /* Item 45: Linux's first job always came seconds after startup. */
+            pauseStatus = AgxwG17ServicedPause(p, p->job_delay_ms);
             if (pauseStatus != 0)
             {
                 /* A recovery or crash before the job: stop both CPUs, retain all. */
@@ -863,6 +885,21 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                             : (LONG)agxw_g17_job_run_triangle(p->job, &p->boot, &p->bundle,
                                                               &jobOps, p->gfx_data_view,
                                                               &p->expect);
+            /* Items 51-58: repeat on the installed queues until the first failure. */
+            for (ULONG n = 0; jobResult == 0 && n < p->job_repeat; n++)
+            {
+                if (p->job_repeat_delay_ms != 0u)
+                {
+                    int paused = AgxwG17ServicedPause(p, p->job_repeat_delay_ms);
+                    if (paused != 0)
+                    {
+                        agxw_g17_boot_fault(&p->boot, paused, 0x5047u /* 'PG' */);
+                        jobResult = AGXW_G17_STATUS_PAUSE_FAILED;
+                        break;
+                    }
+                }
+                jobResult = (LONG)agxw_g17_job_run_next(p->job, &p->expect);
+            }
             /* The boot trace may have gained a fault from the job. */
             AgxwG17Persist(Adapter, p, status);
             if (p->job != NULL)
