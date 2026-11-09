@@ -4860,6 +4860,29 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return STATUS_INVALID_PARAMETER;
     }
     AgxwDriverEntryBreadcrumb(RegistryPath, 1u, STATUS_SUCCESS);
+    /* Image base and size of this load (KASLR differs per boot), flushed:
+     * the hypervisor reports a crash's exception address with no module
+     * list, and a later boot can only map it against this record (boot 90's
+     * 0x7E). */
+    {
+        OBJECT_ATTRIBUTES attributes;
+        UNICODE_STRING name;
+        HANDLE key = NULL;
+        ULONGLONG image[2];
+
+        image[0] = (ULONGLONG)(ULONG_PTR)DriverObject->DriverStart;
+        image[1] = (ULONGLONG)DriverObject->DriverSize;
+        InitializeObjectAttributes(&attributes, RegistryPath,
+                                   OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                                   NULL, NULL);
+        if (NT_SUCCESS(ZwOpenKey(&key, KEY_SET_VALUE, &attributes))) {
+            RtlInitUnicodeString(&name, L"AgxwImageBase");
+            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, image,
+                                sizeof(image));
+            (VOID)ZwFlushKey(key);
+            (VOID)ZwClose(key);
+        }
+    }
 
     /*
      * NX POOL -- this call is what makes /DPOOL_NX_OPTIN mean anything.

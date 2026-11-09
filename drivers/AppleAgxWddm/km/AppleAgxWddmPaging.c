@@ -2913,7 +2913,8 @@ enum agxw_paging_update_detail {
     AGXW_UPDATE_DETAIL_INITIAL_ENCODE = 15,
     AGXW_UPDATE_DETAIL_LEAF_64K = 16,
     AGXW_UPDATE_DETAIL_LEAF_4K = 17,
-    AGXW_UPDATE_DETAIL_TABLE = 18
+    AGXW_UPDATE_DETAIL_TABLE = 18,
+    AGXW_UPDATE_DETAIL_PARTIAL_LIVE = 19
 };
 
 /* Virtual paging context-resolution refusals. The low nibble carries the
@@ -3453,9 +3454,15 @@ static NTSTATUS AgxwUpdatePageTable(
      * 4 KiB pages. Invalidate every group it touches instead: the AGX side
      * never gets more access than VidMm asked for, and a GPU access to those
      * pages faults (G17 fault = adapter lost) rather than crashing Windows.
-     * Client memory is 16 KiB-granular by contract, so it never lands here. */
+     * Only allocationless (VidMm-internal) updates take this path, so no KMD
+     * allocation's leaf bookkeeping is bypassed; client allocations are
+     * 64 KiB-aligned and 64 KiB-sized (CreateAllocation) and keep the
+     * ordinary refusal. Before the commit every touched group must already be
+     * invalid in the AGX twin (PARTIAL_LIVE otherwise), so a live neighbouring
+     * mapping is never zeroed. */
     if (AgxwIsG17Render(Adapter) && !initial_table_leaf && !use64k &&
         !partial_initial_clear && Update->PageTableLevel == 0u &&
+        Update->hAllocation == NULL &&
         ((Update->StartIndex % group_size) != 0u ||
          (Update->NumPageTableEntries % group_size) != 0u)) {
         struct agxw_dxgk_pte partial_pte;
@@ -3736,6 +3743,23 @@ static NTSTATUS AgxwUpdatePageTable(
     hardware_destination =
         (volatile LONG64 *)table_shadow->HardwareCpuAddress +
         destination_index;
+
+    /* G17 partial leaf: refuse rather than zero a live group. Groups the
+     * driver-range guard keeps are not written to the twin and are exempt. */
+    if (g17_partial_leaf) {
+        for (index = 0; index < output_count; index++) {
+            if (index - g17_skip_first < g17_skip_count)
+                continue;
+            if ((((uint64_t)hardware_destination[index]) &
+                 NTASI_AGX_UAT_PTE_VALID) != 0u) {
+                AgxwPageTableTransactionAbortLocked(table_transaction);
+                AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
+                return AgxwUpdateRefuse(
+                    Adapter, AGXW_UPDATE_DETAIL_PARTIAL_LIVE,
+                    STATUS_INVALID_PARAMETER);
+            }
+        }
+    }
 
     /* All validation, allocation, source gathering, alias creation, table-
      * shadow resolution, and PTE encoding has completed.  Commit cannot fail:
