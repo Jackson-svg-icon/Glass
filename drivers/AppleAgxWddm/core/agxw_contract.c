@@ -131,19 +131,73 @@ int agxw_va_range_is_user(uint64_t base, uint64_t size)
     return 1;
 }
 
-static int agxw_va_u64_is_user(uint64_t address)
+void agxw_va_layout_g14(struct agxw_va_layout *out)
+{
+    if (out == NULL)
+        return;
+    out->user_start = AGXW_VM_USER_START;
+    out->user_end = AGXW_VM_USER_END;
+    out->internal_start = AGXW_VM_KERNEL_CARVEOUT_BASE;
+    out->internal_end =
+        AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE;
+}
+
+int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
+                               uint64_t vm_end, uint64_t vm_kernel_min_size,
+                               struct agxw_va_layout *out)
+{
+    if (out == NULL)
+        return -1;
+    if (gpu_generation < 17u) {
+        agxw_va_layout_g14(out);
+        return 0;
+    }
+
+    out->user_start = out->user_end = 0u;
+    out->internal_start = out->internal_end = 0u;
+    if ((vm_start & AGXW_PAGE_MASK) != 0u || (vm_end & AGXW_PAGE_MASK) != 0u ||
+        (vm_kernel_min_size & AGXW_PAGE_MASK) != 0u || vm_start == 0u ||
+        vm_start >= vm_end || vm_end > AGXW_J813_VA_LIMIT ||
+        vm_kernel_min_size == 0u ||
+        vm_kernel_min_size > AGXW_J813_DRIVER_END - vm_start ||
+        AGXW_J813_DRIVER_END > vm_end)
+        return -1;
+
+    out->user_start = vm_start;
+    out->user_end = vm_end;
+    out->internal_start = AGXW_J813_DRIVER_END - vm_kernel_min_size;
+    out->internal_end = AGXW_J813_DRIVER_END;
+    return 0;
+}
+
+int agxw_va_layout_range_is_user(const struct agxw_va_layout *layout,
+                                 uint64_t base, uint64_t size)
 {
     uint64_t end;
 
-    if ((address & (sizeof(uint64_t) - 1u)) != 0u ||
+    if (layout == NULL || !agxw_va_range_is_bindable(base, size))
+        return 0;
+    end = base + size;
+    if (base < layout->user_start || end > layout->user_end)
+        return 0;
+    /* Half-open intervals overlap iff each start is below the other's end. */
+    if (base < layout->internal_end && layout->internal_start < end)
+        return 0;
+    return 1;
+}
+
+static int agxw_va_layout_u64_is_user(const struct agxw_va_layout *layout,
+                                      uint64_t address)
+{
+    uint64_t end;
+
+    if (layout == NULL || (address & (sizeof(uint64_t) - 1u)) != 0u ||
         address > UINT64_MAX - sizeof(uint64_t))
         return 0;
     end = address + sizeof(uint64_t);
-    if (address < AGXW_VM_USER_START || end > AGXW_VM_USER_END)
+    if (address < layout->user_start || end > layout->user_end)
         return 0;
-    if (address <
-            AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE &&
-        AGXW_VM_KERNEL_CARVEOUT_BASE < end)
+    if (address < layout->internal_end && layout->internal_start < end)
         return 0;
     return 1;
 }
@@ -395,6 +449,18 @@ int agxw_context_private_validate(const struct agxw_context_private *ctx,
                                   uint32_t blob_size, uint64_t usc_window_base,
                                   uint64_t usc_window_size)
 {
+    struct agxw_va_layout g14;
+
+    agxw_va_layout_g14(&g14);
+    return agxw_context_private_validate_layout(ctx, blob_size, usc_window_base,
+                                                usc_window_size, &g14);
+}
+
+int agxw_context_private_validate_layout(
+    const struct agxw_context_private *ctx, uint32_t blob_size,
+    uint64_t usc_window_base, uint64_t usc_window_size,
+    const struct agxw_va_layout *layout)
+{
     if (ctx == NULL) {
         return -1;
     }
@@ -420,7 +486,8 @@ int agxw_context_private_validate(const struct agxw_context_private *ctx,
     /* usc_exec_base is the origin of a 32-bit USC offset window, so the whole
      * window has to be a legal user address. Check the base page here; the
      * window containment check is the caller's reservation, below. */
-    if (!agxw_va_range_is_user(ctx->usc_exec_base, AGXW_PAGE_SIZE)) {
+    if (!agxw_va_layout_range_is_user(layout, ctx->usc_exec_base,
+                                      AGXW_PAGE_SIZE)) {
         return -1;
     }
     if (usc_window_size != 0) {
@@ -437,6 +504,16 @@ int agxw_context_private_validate(const struct agxw_context_private *ctx,
 
 int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                                  uint32_t blob_size)
+{
+    struct agxw_va_layout g14;
+
+    agxw_va_layout_g14(&g14);
+    return agxw_submit_private_validate_layout(submit, blob_size, &g14);
+}
+
+int agxw_submit_private_validate_layout(
+    const struct agxw_submit_private *submit, uint32_t blob_size,
+    const struct agxw_va_layout *layout)
 {
     uint64_t total_syncs;
     uint64_t read_range_bytes = 0;
@@ -536,7 +613,7 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                 ranges[index].gpu_va > UINT64_MAX - ranges[index].length)
                 return -1;
             end = ranges[index].gpu_va + ranges[index].length;
-            if (!agxw_va_range_is_user(
+            if (!agxw_va_layout_range_is_user(layout,
                     ranges[index].gpu_va, ranges[index].length) ||
                 (index != 0u && ranges[index].gpu_va < previous_end))
                 return -1;
@@ -564,7 +641,7 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                     return -1;
                 end = clean_ranges[index].gpu_va +
                       clean_ranges[index].length;
-                if (!agxw_va_range_is_user(
+                if (!agxw_va_layout_range_is_user(layout,
                         clean_ranges[index].gpu_va,
                         clean_ranges[index].length) ||
                     (index != 0u &&
@@ -613,9 +690,9 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                      operation != AGXW_SUBMIT_FENCE_SIGNAL) ||
                     dependencies[index].current_gpu_va == 0u ||
                     dependencies[index].monitored_gpu_va == 0u ||
-                    !agxw_va_u64_is_user(
+                    !agxw_va_layout_u64_is_user(layout,
                         dependencies[index].current_gpu_va) ||
-                    !agxw_va_u64_is_user(
+                    !agxw_va_layout_u64_is_user(layout,
                         dependencies[index].monitored_gpu_va))
                     return -1;
                 if (operation == AGXW_SUBMIT_FENCE_SIGNAL) {

@@ -3942,6 +3942,41 @@ int agxw_va_range_is_bindable(uint64_t base, uint64_t size);
  * and does not touch the kernel carve-out page. */
 int agxw_va_range_is_user(uint64_t base, uint64_t size);
 
+/*
+ * The user GPU VA a device publishes: [user_start, user_end) minus one range
+ * inside it that is never the client's. On G13/G14 that range is the single
+ * firmware page at AGXW_VM_KERNEL_CARVEOUT_BASE inside the fixed 39-bit
+ * window above; every validator without a layout argument uses that layout,
+ * unchanged. On J813 (G17) the window is the GET_PARAMS vm_start..vm_end of
+ * the 42-bit VM and the range is the KMD's fixed driver range, which ends at
+ * AGXW_J813_DRIVER_END and is vm_kernel_min_size long (agxw_g17_params.c).
+ */
+struct agxw_va_layout {
+    uint64_t user_start;
+    uint64_t user_end;
+    uint64_t internal_start;
+    uint64_t internal_end;
+};
+
+#define AGXW_J813_VA_LIMIT    (UINT64_C(1) << 42)
+#define AGXW_J813_DRIVER_END  UINT64_C(0x1800000000)
+
+/* The G13/G14 layout every layout-free validator applies. */
+void agxw_va_layout_g14(struct agxw_va_layout *out);
+
+/* The layout a GET_PARAMS reply describes. gpu_generation 17 and later take
+ * vm_start/vm_end/vm_kernel_min_size; earlier generations take the fixed
+ * G14 layout whatever the reply says, as before. Returns 0, or -1 (and a
+ * zeroed `out`) for a G17 reply that is not a well-formed J813 window. */
+int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
+                               uint64_t vm_end, uint64_t vm_kernel_min_size,
+                               struct agxw_va_layout *out);
+
+/* agxw_va_range_is_user against an explicit layout. With the G14 layout it
+ * gives the same answer as agxw_va_range_is_user for every input. */
+int agxw_va_layout_range_is_user(const struct agxw_va_layout *layout,
+                                 uint64_t base, uint64_t size);
+
 /* Validate an allocation private-data blob. Returns 0 on success, -1 on any
  * violation. Accepts a short struct per the extensibility law: `blob_size` is
  * the caller's PrivateDriverDataSize. */
@@ -3988,6 +4023,17 @@ int agxw_context_private_validate(const struct agxw_context_private *ctx,
  * `blob_size` covers the header and the syncs together. */
 int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                                  uint32_t blob_size);
+
+/* The two validators above against an explicit user VA layout (the J813 USC
+ * window sits at 2^40, outside the G14 window). With the G14 layout they are
+ * the functions above. */
+int agxw_context_private_validate_layout(
+    const struct agxw_context_private *ctx, uint32_t blob_size,
+    uint64_t usc_window_base, uint64_t usc_window_size,
+    const struct agxw_va_layout *layout);
+int agxw_submit_private_validate_layout(
+    const struct agxw_submit_private *submit, uint32_t blob_size,
+    const struct agxw_va_layout *layout);
 
 /* A v5 clean vector owns the complete CPU-to-GPU ownership handoff. Derived
  * plan and executable ranges still need their normal mapping, permission and
