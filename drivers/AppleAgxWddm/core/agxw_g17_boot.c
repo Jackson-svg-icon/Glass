@@ -1450,6 +1450,24 @@ void agxw_g17_ddi_journal_record(struct agxw_g17_ddi_journal *j, uint16_t ddi, u
     j->total++;
 }
 
+static uint64_t saturate(uint64_t value, unsigned bits)
+{
+    uint64_t max = (UINT64_C(1) << bits) - 1u;
+    return value > max ? max : value;
+}
+
+uint64_t agxw_g17_ddi_pool_detail(uint32_t hits, uint32_t misses, uint64_t live_us)
+{
+    return (saturate(hits, 8) << 56) | (saturate(misses, 8) << 48) | saturate(live_us, 48);
+}
+
+uint64_t agxw_g17_ddi_prewarm_detail(uint32_t pass, uint32_t blocks, uint64_t bytes,
+                                     uint64_t elapsed_us)
+{
+    return (saturate(pass, 8) << 56) | (saturate(blocks, 8) << 48) |
+           (saturate(bytes >> 14, 16) << 32) | saturate(elapsed_us, 32);
+}
+
 void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
 {
     if (b == NULL)

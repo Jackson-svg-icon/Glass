@@ -41,7 +41,10 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           19: "PLAN_REFUSED", 20: "SHADOW_LEASE", 21: "RETAINED", 22: "QUEUE_FULL",
           23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT", 26: "DRIVER_RANGE_SKIP",
           27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY",
-          31: "PARTIAL_LEAF"}
+          31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED"}
+# FENCE_REFUSED status (enum agxw_g17_fence_refusal) and what detail's high word is.
+FENCE_REFUSAL = {1: ("STALE", "last_completed"), 2: ("REPEATED", "newest_accepted"),
+                 3: ("HELD", "behind_g17_fence"), 4: ("SUBSUMED", "last_completed")}
 # Job core results (agxw_g17_job.h) and boot core results (agxw_g17_boot.h).
 JOB = {0: "OK", -1: "ERR_ARGUMENT", -2: "ERR_STATE", -3: "ERR_BUNDLE", -4: "ERR_ALLOCATION",
        -5: "ERR_MAPPING", -6: "ERR_TRANSLATE", -7: "ERR_ENCODE", -8: "ERR_BUSY",
@@ -73,6 +76,10 @@ def read_input(arg):
 
 
 def status_name(ddi, reason, status):
+    if reason == 33:
+        return FENCE_REFUSAL.get(status, (str(status),))[0]
+    if reason == 32:  # an NTSTATUS (the prewarm's), 0x00000103 = still pending
+        return f"0x{status & 0xFFFFFFFF:08x}"
     if ddi in (11, 12, 13) and reason != 0:
         return JOB.get(status, str(status))
     if ddi in (3, 4, 9) and -32 < status < 0:
@@ -82,8 +89,18 @@ def status_name(ddi, reason, status):
     return f"0x{status & 0xFFFFFFFF:08x}"
 
 
-def detail_text(ddi, reason, detail):
+def detail_text(ddi, reason, detail, status=0):
     va42 = detail & 0x3FFFFFFFFFF
+    if reason == 33:  # A8: nothing was sent to dxgkrnl
+        label = FENCE_REFUSAL.get(status, (None, "reference"))[1]
+        return f"fence={detail & 0xFFFFFFFF} {label}={detail >> 32}"
+    if reason == 32 and ddi == 11:  # A7: this open's pool use
+        return (f"pool_hits={detail >> 56} live_allocations={(detail >> 48) & 0xFF} "
+                f"live_us={detail & 0xFFFFFFFFFFFF}")
+    if reason == 32:  # A7: one prewarm pass ended
+        pages = (detail >> 32) & 0xFFFF
+        return (f"prewarm_pass={detail >> 56} blocks={(detail >> 48) & 0xFF} "
+                f"bytes=0x{pages << 14:x} elapsed_us={detail & 0xFFFFFFFF}")
     if reason == 31:  # a 4 KiB leaf update not whole 16 KiB groups, invalidated (where = StartIndex)
         return (f"first_va=0x{va42:x} entries={(detail >> 42) & 0x7FF} "
                 f"valid={(detail >> 53) & 0x7FF}")
@@ -154,7 +171,7 @@ def decode(blob):
             "seq": seq, "ddi": DDI.get(ddi, str(ddi)), "reason": REASON.get(reason, str(reason)),
             "status": status, "status_text": status_name(ddi, reason, status),
             "vm": where & 0xFF, "ctx": (where >> 8) & 0xFF, "context": where >> 16,
-            "detail": detail, "detail_text": detail_text(ddi, reason, detail)})
+            "detail": detail, "detail_text": detail_text(ddi, reason, detail, status)})
     for key in ("sync_first", "sync_last"):
         header[key + "_text"] = "none" if header[key] == STATUS_NONE else \
             f"0x{header[key] & 0xFFFFFFFF:08x}"

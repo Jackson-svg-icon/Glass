@@ -82,6 +82,10 @@ struct agxw_g17_job_ops {
     uint32_t split_delay_us;
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u
+/* Item 87: allocate only ever returns memory that is already zero and was
+ * neither mapped nor written since it was zeroed; the job does not zero it
+ * again. Without the flag every allocation is zeroed here (mapped.rs). */
+#define AGXW_G17_JOB_ZEROED 0x2u
 
 /* The operator-armed digests. bundle_sha256 is checked before anything is
  * allocated; success requires the read-back RGBA to hash to output_sha256
@@ -417,6 +421,67 @@ struct agxw_g17_job_vm {
     uint32_t context;
     uint64_t ttb0, ttb1;
 };
+
+/* Item 86: one ops->allocate request. */
+struct agxw_g17_job_request {
+    uint32_t purpose; /* enum agxw_g17_job_purpose */
+    uint32_t reserved;
+    uint64_t bytes;
+};
+#define AGXW_G17_JOB_PLAN_MAX 48u
+/* The first-command geometry the WDDM driver prewarms for: the J813 triangle
+ * client's (gpu/g17-triangle-client): 256x256, one layer, 32x32 utiles. */
+#define AGXW_G17_JOB_PREWARM_WIDTH 256u
+#define AGXW_G17_JOB_PREWARM_HEIGHT 256u
+#define AGXW_G17_JOB_PREWARM_LAYERS 1u
+#define AGXW_G17_JOB_PREWARM_UTILE 32u
+
+/* Item 86: the exact (purpose, bytes) sequence agxw_g17_job_open asks
+ * ops->allocate for, in order, when it opens on a device VM and succeeds.
+ * Only the target and TPC sizes depend on the input: the first command's
+ * geometry (agxw_g17_render_target_layout); a refusal or failure asks for a
+ * prefix of it. Pure. Returns the count, or 0 when the geometry has no
+ * target layout or `capacity` is too small. */
+uint32_t agxw_g17_job_memory_plan(uint32_t width, uint32_t height, uint16_t layers,
+                                  uint8_t utile_width, uint8_t utile_height,
+                                  struct agxw_g17_job_request *out, uint32_t capacity);
+
+/* Item 87: blocks made ahead of agxw_g17_job_open, one slot per plan entry.
+ * Single-threaded: the caller serializes every call (the WDDM driver holds a
+ * spin lock around each one, never across the allocation itself). Memory is
+ * handed out at most once and never returned. */
+enum agxw_g17_job_pool_state {
+    AGXW_G17_POOL_EMPTY = 0,
+    AGXW_G17_POOL_FILLING = 1, /* claimed: its backing is being allocated */
+    AGXW_G17_POOL_READY = 2,
+    AGXW_G17_POOL_TAKEN = 3    /* handed out; claimable again for a refill */
+};
+struct agxw_g17_job_pool {
+    uint32_t count; /* plan entries */
+    uint32_t ready;
+    uint32_t hits;
+    uint32_t misses;
+    struct agxw_g17_job_request plan[AGXW_G17_JOB_PLAN_MAX];
+    uint32_t state[AGXW_G17_JOB_PLAN_MAX];
+    struct agxw_g17_job_memory memory[AGXW_G17_JOB_PLAN_MAX];
+};
+/* Empty slots for agxw_g17_job_memory_plan of this geometry. Returns the
+ * slot count, 0 on a refused geometry (then every take misses). */
+uint32_t agxw_g17_job_pool_init(struct agxw_g17_job_pool *pool, uint32_t width, uint32_t height,
+                                uint16_t layers, uint8_t utile_width, uint8_t utile_height);
+/* 1 and the slot's request when slot `index` needs backing (empty, or its
+ * block was taken): the slot is then FILLING until agxw_g17_job_pool_publish.
+ * 0 when there is nothing to do. */
+int agxw_g17_job_pool_claim(struct agxw_g17_job_pool *pool, uint32_t index,
+                            struct agxw_g17_job_request *request);
+/* End a claim. `memory` (exactly the requested bytes, zeroed) makes the slot
+ * READY; NULL or a mismatch leaves it EMPTY (it is not taken back). */
+void agxw_g17_job_pool_publish(struct agxw_g17_job_pool *pool, uint32_t index,
+                               const struct agxw_g17_job_memory *memory);
+/* 0 and a READY block of exactly (purpose, bytes), now TAKEN (a hit);
+ * otherwise -1 (a miss) and `out` is untouched. Never waits. */
+int agxw_g17_job_pool_take(struct agxw_g17_job_pool *pool, uint32_t purpose, uint64_t bytes,
+                           struct agxw_g17_job_memory *out);
 
 /* Open a session on `vm`, whose client pages are already mapped: translate
  * `first` against them (it sizes the target memory), build the driver

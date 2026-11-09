@@ -387,13 +387,18 @@ static VOID AgxwCompletionNoteTerminalLatency(
     }
 }
 
+/* *Subsumed (optional): the terminal was not newer than LastCompletedFence
+ * inside the synchronized boundary, so DxgkCbNotifyInterrupt was not called. */
 static NTSTATUS AgxwCompletionSynchronize(
-    PAGXW_ADAPTER Adapter, DXGKARGCB_NOTIFY_INTERRUPT_DATA *Data)
+    PAGXW_ADAPTER Adapter, DXGKARGCB_NOTIFY_INTERRUPT_DATA *Data,
+    PBOOLEAN Subsumed)
 {
     AGXW_SCHEDULER_NOTIFY_CONTEXT notify;
     BOOLEAN callback_result = FALSE;
     NTSTATUS status;
 
+    if (Subsumed != NULL)
+        *Subsumed = FALSE;
     if (Adapter == NULL || Data == NULL ||
         Adapter->DxgkInterfaceSize < RTL_SIZEOF_THROUGH_FIELD(
             DXGKRNL_INTERFACE, DxgkCbSynchronizeExecution) ||
@@ -419,6 +424,8 @@ static NTSTATUS AgxwCompletionSynchronize(
         return status;
     if (!callback_result || !notify.Notified)
         return STATUS_DEVICE_PROTOCOL_ERROR;
+    if (Subsumed != NULL)
+        *Subsumed = notify.Subsumed;
     return STATUS_SUCCESS;
 }
 
@@ -485,8 +492,19 @@ NTSTATUS AgxwCompletionNotifyScheduler(
     PAGXW_ADAPTER Adapter,
     const struct agxw_completion_notification *Notification)
 {
+    return AgxwCompletionNotifySchedulerEx(Adapter, Notification, NULL);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwCompletionNotifySchedulerEx(
+    PAGXW_ADAPTER Adapter,
+    const struct agxw_completion_notification *Notification,
+    PBOOLEAN Subsumed)
+{
     DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
 
+    if (Subsumed != NULL)
+        *Subsumed = FALSE;
     if (Adapter == NULL || Notification == NULL ||
         Notification->token == 0u ||
         (!Notification->succeeded &&
@@ -539,7 +557,7 @@ NTSTATUS AgxwCompletionNotifyScheduler(
                 (LONG)data.DmaPageFaulted.PageFaultFlags);
         (void)InterlockedExchange(
             &Adapter->CompletionNotifyStatus, (LONG)STATUS_PENDING);
-        status = AgxwCompletionSynchronize(Adapter, &data);
+        status = AgxwCompletionSynchronize(Adapter, &data, Subsumed);
         (void)InterlockedExchange(
             &Adapter->CompletionNotifyStatus, (LONG)status);
 
@@ -3002,7 +3020,7 @@ static NTSTATUS AgxwLegacyNotificationTry(
             &data, fence_id, NTASI_AGX_QUEUE_FAULT_TRANSPORT);
     }
     {
-        return AgxwCompletionSynchronize(Adapter, &data);
+        return AgxwCompletionSynchronize(Adapter, &data, NULL);
     }
 }
 
@@ -3094,6 +3112,13 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
     }
     while (completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET &&
            AgxwLegacyNotificationPeek(Adapter, &packed)) {
+        /* G17 render (A8): a node's fences complete in order. A CPU-completed
+         * paging/present fence newer than a G17 fence still queued or running
+         * would tell VidSch that render finished; hold it until the G17 fence
+         * is reported (the G17 notify kicks this drain again). */
+        if (AgxwIsG17Render(Adapter) &&
+            AgxwG17RenderHoldsFence(Adapter, (UINT)(uint32_t)packed))
+            break;
         if (!NT_SUCCESS(AgxwLegacyNotificationTry(Adapter, packed)))
             break;
         if (!AgxwLegacyNotificationPopExact(Adapter, packed)) {
@@ -3250,7 +3275,7 @@ static NTSTATUS AgxwPreemptNotificationTry(
     data.DmaPreempted.PreemptionFenceId = PreemptionFenceId;
     data.DmaPreempted.NodeOrdinal = 0u;
     data.DmaPreempted.EngineOrdinal = 0u;
-    return AgxwCompletionSynchronize(Adapter, &data);
+    return AgxwCompletionSynchronize(Adapter, &data, NULL);
 }
 
 static VOID AgxwPreemptTimingUpdateMax(
@@ -3344,9 +3369,17 @@ static ULONG AgxwImmediateFenceQueueDepth(PAGXW_ADAPTER Adapter)
     return depth;
 }
 
+/* G17 render (FAILURE-MODEL.md A8): G17 work never raises
+ * AcceptedSubmissionCount. Acknowledging while a G17 fence is queued or
+ * running reports LastCompletedFenceId below it: VidSch then treats that
+ * fence as preempted (to be resubmitted), and the job's own DMA_COMPLETED
+ * for it is an invalid fence (0x119/1, boot 93). Wait until every G17 fence
+ * was reported; admission is closed, so none can be added meanwhile. G14
+ * adapters never take this branch. */
 static BOOLEAN AgxwPreemptCanAcknowledge(PAGXW_ADAPTER Adapter)
 {
     return Adapter != NULL &&
+           !(AgxwIsG17Render(Adapter) && AgxwG17RenderFencesOutstanding(Adapter)) &&
            AgxwSubmitPreemptAdmissionReferenceCount(Adapter) == 0u &&
            InterlockedCompareExchange(
                &Adapter->PreemptTransactionBoundaryReady, 0, 0) != 0 &&

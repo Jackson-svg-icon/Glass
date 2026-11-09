@@ -60,6 +60,17 @@ MUTANTS = [
     ("f4_detail_unchecked", "agxw_profile.c",
      "blob_size < offsetof(struct agxw_context_private, usc_exec_base) + sizeof(uint64_t))",
      "0)"),
+    # A8 (boot 93, 0x119/1): one per fence-order guard of the G17 notify path.
+    ("a8_repeat_admitted", "agxw_vm.c",
+     "return ring->pushed == 0u || agxw_vm_g17_fence_newer(fence, ring->newest) ? 0 : -1;",
+     "return 0;"),
+    ("a8_stale_reported", "agxw_vm.c",
+     "return agxw_vm_g17_fence_newer(f->fence, last_completed) ? AGXW_VM_G17_REPORT_SEND\n"
+     "                                                             : AGXW_VM_G17_REPORT_STALE;",
+     "return AGXW_VM_G17_REPORT_SEND;"),
+    ("a8_cpu_fence_overtakes", "agxw_vm.c",
+     "return (snapshot >> 32) != 0u && agxw_vm_g17_fence_newer(fence, (uint32_t)snapshot);",
+     "return 0;"),
 ]
 
 
@@ -123,9 +134,19 @@ def main():
         decoded = json.loads((out / "journal.json").read_text())
         h, entries = decoded["header"], decoded["entries"]
         assert (h["total"], h["lost"], h["sync_ok"], h["sync_fail"], h["root_bits"]) == \
-            (79, 1, 3, 1, 6), f"header {h}"
+            (83, 1, 3, 1, 6), f"header {h}"
         assert h["sync_first_text"] == "0x00000000" and h["sync_last_text"] == "0xc0000184"
-        assert len(entries) == 64 and [e["seq"] for e in entries] == list(range(15, 79))
+        assert len(entries) == 64 and [e["seq"] for e in entries] == list(range(19, 83))
+        prewarm, pool, stale, repeat = entries[-8:-4]
+        assert (prewarm["ddi"], prewarm["reason"], prewarm["status_text"], prewarm["detail_text"]) == \
+            ("START", "JOB_POOL", "0x00000000",
+             "prewarm_pass=1 blocks=41 bytes=0x2e58000 elapsed_us=812345"), prewarm
+        assert (pool["ddi"], pool["reason"], pool["vm"], pool["ctx"], pool["detail_text"]) == \
+            ("JOB_OPEN", "JOB_POOL", 1, 5, "pool_hits=39 live_allocations=2 live_us=1234"), pool
+        assert (stale["ddi"], stale["reason"], stale["status_text"], stale["detail_text"]) == \
+            ("NOTIFY", "FENCE_REFUSED", "STALE", "fence=4 last_completed=5"), stale
+        assert (repeat["ddi"], repeat["reason"], repeat["status_text"], repeat["detail_text"]) == \
+            ("SUBMIT", "FENCE_REFUSED", "REPEATED", "fence=2 newest_accepted=2"), repeat
         skip, reassert, redirect = entries[-4], entries[-3], entries[-2]
         assert (skip["reason"], skip["detail_text"]) == \
             ("DRIVER_RANGE_SKIP", "first_va=0x1000400000 skipped=1792 valid_skipped=0"), skip

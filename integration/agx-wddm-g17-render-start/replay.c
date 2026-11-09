@@ -866,6 +866,25 @@ static void test_journal(const char *dir)
     journal.notified = 3;
     journal.root_bits = 6;
     journal.persisted = 9;
+    /* A7/A8 entries through the km's encoders, decoded by run.py: a prewarm
+     * pass, a JOB_OPEN served from it, a stale report and a repeated submit
+     * that were refused. */
+    check(agxw_g17_ddi_prewarm_detail(1, 41, UINT64_C(0x2e58000), 812345) ==
+                  ((UINT64_C(1) << 56) | (UINT64_C(41) << 48) | (UINT64_C(0xb96) << 32) | 812345u) &&
+              agxw_g17_ddi_prewarm_detail(300, 300, UINT64_C(1) << 31, UINT64_C(1) << 40) ==
+                  UINT64_C(0xffffffffffffffff) &&
+              agxw_g17_ddi_pool_detail(41, 0, 0) == (UINT64_C(41) << 56) &&
+              agxw_g17_ddi_pool_detail(1000, 1000, UINT64_C(1) << 50) == UINT64_C(0xffffffffffffffff),
+          "A7: pool and prewarm details pack their fields and saturate instead of wrapping");
+    agxw_g17_ddi_journal_record(&journal, AGXW_G17_DDI_START, AGXW_G17_REASON_JOB_POOL, 0, 0,
+                                agxw_g17_ddi_prewarm_detail(1, 41, UINT64_C(0x2e58000), 812345));
+    agxw_g17_ddi_journal_record(&journal, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_JOB_POOL, 0,
+                                1u | (5u << 8) | (1u << 16), agxw_g17_ddi_pool_detail(39, 2, 1234));
+    agxw_g17_ddi_journal_record(&journal, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_FENCE_REFUSED,
+                                AGXW_G17_FENCE_STALE, 1, ((uint64_t)5 << 32) | 4);
+    agxw_g17_ddi_journal_record(&journal, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_FENCE_REFUSED,
+                                AGXW_G17_FENCE_REPEATED, 1u | (5u << 8) | (1u << 16),
+                                ((uint64_t)2 << 32) | 2);
     /* The security-fix entries (F1b, F1c, F3), decoded by run.py. */
     agxw_g17_ddi_journal_record(&journal, AGXW_G17_DDI_BUILD_PAGING,
                                 AGXW_G17_REASON_DRIVER_RANGE_SKIP, 0, 0,
@@ -885,7 +904,64 @@ static void test_journal(const char *dir)
     agxw_g17_ddi_journal_record(NULL, 1, 0, 0, 0, 0);
     journal.magic = 0;
     agxw_g17_ddi_journal_record(&journal, 1, 0, 0, 0, 0);
-    check(journal.total == 79, "D1: recording into a NULL or uninitialised journal does nothing");
+    check(journal.total == 83, "D1: recording into a NULL or uninitialised journal does nothing");
+}
+
+/* A8 (boot 93, 0x119/1 on fence 2): the G17 path may report only the oldest
+ * outstanding G17 fence, only once, and only when it is newer than every
+ * fence dxgkrnl was told completed; and a CPU-completed fence never overtakes
+ * an outstanding G17 fence. */
+static void test_a8_fences(void)
+{
+    static struct agxw_vm_g17_fence_ring ring;
+    struct agxw_vm_g17_fence head, *f;
+    uint32_t completed = 1; /* the paging fence before the triangle */
+    uint64_t snap;
+
+    memset(&ring, 0, sizeof(ring));
+    check(agxw_vm_g17_fence_push(&ring, 2, 1, AGXW_VM_G17_FENCE_PUBLISHED) == 0 &&
+              agxw_vm_g17_fence_report(&ring, completed, &head) == AGXW_VM_G17_REPORT_WAIT,
+          "A8: fence 2 published; nothing is reported while it runs");
+    snap = agxw_vm_g17_fence_snapshot(&ring);
+    check(snap == ((UINT64_C(1) << 32) | 2) && agxw_vm_g17_fence_holds(snap, 3) &&
+              !agxw_vm_g17_fence_holds(snap, 1) && !agxw_vm_g17_fence_holds(0, 3),
+          "A8: a paging fence 3 waits behind running fence 2; an older one does not; none when idle");
+    check(agxw_vm_g17_fence_admissible(&ring, 2) != 0 &&
+              agxw_vm_g17_fence_push(&ring, 2, 1, AGXW_VM_G17_FENCE_QUEUED) == -2 &&
+              agxw_vm_g17_fence_push(&ring, 1, 1, AGXW_VM_G17_FENCE_QUEUED) == -2 &&
+              ring.count == 1 && agxw_vm_g17_fence_live(&ring, 1) == 1,
+          "A8: a resubmitted fence 2, or an older fence, is refused and the ring is unchanged");
+    f = agxw_vm_g17_fence_find(&ring, 2, 1);
+    f->state = AGXW_VM_G17_FENCE_RETIRED;
+    check(agxw_vm_g17_fence_report(&ring, completed, &head) == AGXW_VM_G17_REPORT_SEND &&
+              head.fence == 2 && agxw_vm_g17_fence_pop(&ring, 2) == 0 &&
+              agxw_vm_g17_fence_report(&ring, 2, &head) == AGXW_VM_G17_REPORT_WAIT &&
+              !agxw_vm_g17_fence_holds(agxw_vm_g17_fence_snapshot(&ring), 3),
+          "A8: retired fence 2 is reported once, then popped; paging fence 3 may go");
+    completed = 3;
+    check(agxw_vm_g17_fence_admissible(&ring, 2) != 0 &&
+              agxw_vm_g17_fence_push(&ring, 4, 1, AGXW_VM_G17_FENCE_PUBLISHED) == 0 &&
+              agxw_vm_g17_fence_push(&ring, 5, 1, AGXW_VM_G17_FENCE_QUEUED) == 0,
+          "A8: fence 2 stays refused after it was reported; 4 and 5 are accepted");
+    agxw_vm_g17_fence_find(&ring, 4, 1)->state = AGXW_VM_G17_FENCE_RETIRED;
+    check(agxw_vm_g17_fence_report(&ring, 6, &head) == AGXW_VM_G17_REPORT_STALE && head.fence == 4 &&
+              agxw_vm_g17_fence_report(&ring, 4, &head) == AGXW_VM_G17_REPORT_STALE &&
+              agxw_vm_g17_fence_report(&ring, completed, &head) == AGXW_VM_G17_REPORT_SEND,
+          "A8: a retired fence at or below the last completed one is STALE, never sent");
+    ring.entries[ring.head].state = AGXW_VM_G17_FENCE_FAULTED; /* fence 4, retired above */
+    check(agxw_vm_g17_fence_report(&ring, 4, &head) == AGXW_VM_G17_REPORT_STALE &&
+              agxw_vm_g17_fence_pop(&ring, 4) == 0 &&
+              agxw_vm_g17_fence_drop(&ring, AGXW_VM_G17_ALL_SLOTS) == 1 &&
+              agxw_vm_g17_fence_report(&ring, 4, &head) == AGXW_VM_G17_REPORT_DROP &&
+              head.fence == 5,
+          "A8: a stale fault is not sent either; a dropped head is popped, never reported");
+    memset(&ring, 0, sizeof(ring));
+    check(agxw_vm_g17_fence_push(&ring, UINT32_C(0xffffffff), 1, AGXW_VM_G17_FENCE_QUEUED) == 0 &&
+              agxw_vm_g17_fence_push(&ring, 0, 1, AGXW_VM_G17_FENCE_QUEUED) == 0 &&
+              agxw_vm_g17_fence_push(&ring, UINT32_C(0xfffffffe), 1, AGXW_VM_G17_FENCE_QUEUED) == -2 &&
+              agxw_vm_g17_fence_holds(agxw_vm_g17_fence_snapshot(&ring), 1) &&
+              !agxw_vm_g17_fence_holds(agxw_vm_g17_fence_snapshot(&ring), UINT32_C(0xfffffff0)),
+          "A8: fence order is modular: 0 follows 0xffffffff, 0xfffffffe is refused after them");
 }
 
 int main(int argc, char **argv)
@@ -904,6 +980,7 @@ int main(int argc, char **argv)
     test_f1b_leaf_guard();
     test_f1cd_objects();
     test_f2_fences();
+    test_a8_fences();
     test_f3_destroy();
     test_f4_detail();
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);

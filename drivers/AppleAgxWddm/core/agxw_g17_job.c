@@ -306,7 +306,10 @@ static int allocate(struct agxw_g17_job *j, uint32_t purpose, uint64_t bytes,
         (out->physical & (PAGE - 1u)) != 0u || out->physical >= PHYS42 ||
         bytes > PHYS42 - out->physical)
         return fail(j, AGXW_G17_JOB_ERR_ALLOCATION, ((uint64_t)purpose << 56) | 0xBADu);
-    memset(out->cpu, 0, (size_t)bytes); /* mapped.rs zero-fills every object */
+    /* mapped.rs zero-fills every object; item 87: unless the platform
+     * guarantees it already did and nothing wrote it since. */
+    if ((j->ops.flags & AGXW_G17_JOB_ZEROED) == 0u)
+        memset(out->cpu, 0, (size_t)bytes);
     return 0;
 }
 
@@ -695,12 +698,31 @@ static int translate(struct agxw_g17_job *j, const void *payload, size_t bytes)
 
 /* ---- Driver objects in the user VM ------------------------------------------------------- */
 
+#define USC_DIRECTORY_BYTES ((uint64_t)DIRECTORY_ENTRIES * 8u)
+/* Parameter-buffer objects: three blocks, page list, metrics, scene, discard. */
+static const uint64_t pb_object_bytes[7] = {PB_BLOCK_BYTES, PB_BLOCK_BYTES, PB_BLOCK_BYTES,
+                                            PB_PAGE_LIST_BYTES, 0x4000u, 0x4000u, 0x8000u};
+
+/* Target, TPC, deflake, TA status, fragment status, auxiliary. */
+static int target_object_bytes(uint32_t width, uint32_t height, uint16_t layers, uint8_t utile_width,
+                               uint8_t utile_height, uint64_t sizes[6],
+                               struct agxw_g17_target_layout *layout)
+{
+    if (agxw_g17_render_target_layout(width, height, layers, utile_width, utile_height, 1, layout) != 0)
+        return -1;
+    sizes[0] = layout->target_bytes;
+    sizes[1] = layout->tpc_bytes;
+    sizes[2] = sizes[3] = sizes[4] = AGXW_G17_TARGET_PAGE_BYTES;
+    sizes[5] = AGXW_G17_TARGET_AUX_BYTES;
+    return 0;
+}
+
 static int build_usc(struct agxw_g17_job *j)
 {
     uint8_t *dir, *fl;
     int status;
     j->auxiliary_next = COMPACT_END; /* vm_layout::auxiliary_range */
-    if ((status = user_object(j, &j->auxiliary_next, KERNEL_END, (uint64_t)DIRECTORY_ENTRIES * 8u,
+    if ((status = user_object(j, &j->auxiliary_next, KERNEL_END, USC_DIRECTORY_BYTES,
                               2, AGXW_G17_JOB_MEM_USC, &j->usc_directory)) != 0 ||
         (status = user_object(j, &j->auxiliary_next, KERNEL_END, PAGE, 1, AGXW_G17_JOB_MEM_USC,
                               &j->usc_freelist)) != 0)
@@ -732,12 +754,10 @@ static int build_parameter_buffer(struct agxw_g17_job *j)
 {
     struct agxw_g17_job_object *objects[7] = {&j->pb_blocks[0], &j->pb_blocks[1], &j->pb_blocks[2],
                                               &j->page_list, &j->metrics, &j->scene, &j->discard};
-    static const uint64_t sizes[7] = {PB_BLOCK_BYTES, PB_BLOCK_BYTES, PB_BLOCK_BYTES,
-                                      PB_PAGE_LIST_BYTES, 0x4000u, 0x4000u, 0x8000u};
     int status;
     j->compact_next = KERNEL_START; /* vm_layout::compact_range */
     for (unsigned i = 0; i < 7u; i++)
-        if ((status = user_object(j, &j->compact_next, COMPACT_END, sizes[i], 2,
+        if ((status = user_object(j, &j->compact_next, COMPACT_END, pb_object_bytes[i], 2,
                                   AGXW_G17_JOB_MEM_PARAMETER, objects[i])) != 0)
             return status;
     for (uint32_t b = 0; b < 3u; b++)
@@ -760,13 +780,9 @@ static int build_target(struct agxw_g17_job *j)
     uint64_t sizes[6];
     int status;
 
-    if (agxw_g17_render_target_layout(p->width, p->height, p->layers, p->utile_width,
-                                      p->utile_height, 1, &layout) != 0)
+    if (target_object_bytes(p->width, p->height, p->layers, p->utile_width, p->utile_height, sizes,
+                            &layout) != 0)
         return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0x7a);
-    sizes[0] = layout.target_bytes;
-    sizes[1] = layout.tpc_bytes;
-    sizes[2] = sizes[3] = sizes[4] = AGXW_G17_TARGET_PAGE_BYTES;
-    sizes[5] = AGXW_G17_TARGET_AUX_BYTES;
     for (unsigned i = 0; i < 6u; i++)
     {
         if (sizes[i] == 0u || (sizes[i] & (PAGE - 1u)) != 0u)
@@ -2185,6 +2201,111 @@ static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_by
         return status;
     enter(j, AGXW_G17_JOB_STAGE_ATTACH);
     return attach(j);
+}
+
+/* ---- Memory plan and pool (items 86, 87) ---------------------------------------------------- */
+
+static void plan_add(struct agxw_g17_job_request *out, uint32_t *n, uint32_t purpose, uint64_t bytes)
+{
+    out[*n].purpose = purpose;
+    out[*n].reserved = 0;
+    out[*n].bytes = bytes;
+    (*n)++;
+}
+
+/* build_rest's order on a device VM: build_usc, build_parameter_buffer,
+ * build_target, compute storage, build_job_graph, build_queues. */
+uint32_t agxw_g17_job_memory_plan(uint32_t width, uint32_t height, uint16_t layers,
+                                  uint8_t utile_width, uint8_t utile_height,
+                                  struct agxw_g17_job_request *out, uint32_t capacity)
+{
+    struct agxw_g17_target_layout layout;
+    uint64_t target[6];
+    uint32_t n = 0;
+
+    if (out == NULL || capacity < 2u + USC_BLOCKS + 7u + 6u + 1u + 2u + 4u ||
+        target_object_bytes(width, height, layers, utile_width, utile_height, target, &layout) != 0)
+        return 0;
+    for (unsigned i = 0; i < 6u; i++)
+        if (target[i] == 0u || (target[i] & (PAGE - 1u)) != 0u)
+            return 0; /* build_target refuses (ENCODE) before allocating it */
+    plan_add(out, &n, AGXW_G17_JOB_MEM_USC, USC_DIRECTORY_BYTES);
+    plan_add(out, &n, AGXW_G17_JOB_MEM_USC, PAGE);
+    for (uint32_t b = 0; b < USC_BLOCKS; b++)
+        plan_add(out, &n, AGXW_G17_JOB_MEM_USC, USC_BLOCK_BYTES);
+    for (unsigned i = 0; i < 7u; i++)
+        plan_add(out, &n, AGXW_G17_JOB_MEM_PARAMETER, pb_object_bytes[i]);
+    for (unsigned i = 0; i < 6u; i++)
+        plan_add(out, &n, AGXW_G17_JOB_MEM_TARGET, target[i]);
+    plan_add(out, &n, AGXW_G17_JOB_MEM_COMPUTE, COMPUTE_STORAGE_BYTES);
+    plan_add(out, &n, AGXW_G17_JOB_MEM_KERNEL, JOB_BYTES);
+    plan_add(out, &n, AGXW_G17_JOB_MEM_KERNEL, SIGNALS_BYTES);
+    plan_add(out, &n, AGXW_G17_JOB_MEM_KERNEL, QUEUE_BYTES);
+    plan_add(out, &n, AGXW_G17_JOB_MEM_KERNEL, JOB_LIST_BYTES);
+    plan_add(out, &n, AGXW_G17_JOB_MEM_KERNEL, ENTRY_BYTES);
+    plan_add(out, &n, AGXW_G17_JOB_MEM_KERNEL, ENTRY_BYTES);
+    return n;
+}
+
+uint32_t agxw_g17_job_pool_init(struct agxw_g17_job_pool *pool, uint32_t width, uint32_t height,
+                                uint16_t layers, uint8_t utile_width, uint8_t utile_height)
+{
+    if (pool == NULL)
+        return 0;
+    memset(pool, 0, sizeof(*pool));
+    pool->count = agxw_g17_job_memory_plan(width, height, layers, utile_width, utile_height,
+                                           pool->plan, AGXW_G17_JOB_PLAN_MAX);
+    return pool->count;
+}
+
+int agxw_g17_job_pool_claim(struct agxw_g17_job_pool *pool, uint32_t index,
+                            struct agxw_g17_job_request *request)
+{
+    if (pool == NULL || index >= pool->count ||
+        (pool->state[index] != AGXW_G17_POOL_EMPTY && pool->state[index] != AGXW_G17_POOL_TAKEN))
+        return 0;
+    pool->state[index] = AGXW_G17_POOL_FILLING;
+    memset(&pool->memory[index], 0, sizeof(pool->memory[index]));
+    if (request != NULL)
+        *request = pool->plan[index];
+    return 1;
+}
+
+void agxw_g17_job_pool_publish(struct agxw_g17_job_pool *pool, uint32_t index,
+                               const struct agxw_g17_job_memory *memory)
+{
+    if (pool == NULL || index >= pool->count || pool->state[index] != AGXW_G17_POOL_FILLING)
+        return;
+    if (memory == NULL || memory->cpu == NULL || memory->physical == 0u ||
+        (memory->physical & (PAGE - 1u)) != 0u || memory->bytes != pool->plan[index].bytes)
+    {
+        pool->state[index] = AGXW_G17_POOL_EMPTY;
+        return;
+    }
+    pool->memory[index] = *memory;
+    pool->state[index] = AGXW_G17_POOL_READY;
+    pool->ready++;
+}
+
+int agxw_g17_job_pool_take(struct agxw_g17_job_pool *pool, uint32_t purpose, uint64_t bytes,
+                           struct agxw_g17_job_memory *out)
+{
+    if (pool == NULL)
+        return -1;
+    if (out != NULL)
+        for (uint32_t i = 0; i < pool->count; i++)
+            if (pool->state[i] == AGXW_G17_POOL_READY && pool->plan[i].purpose == purpose &&
+                pool->plan[i].bytes == bytes)
+            {
+                *out = pool->memory[i];
+                memset(&pool->memory[i], 0, sizeof(pool->memory[i]));
+                pool->state[i] = AGXW_G17_POOL_TAKEN;
+                pool->ready--;
+                pool->hits++;
+                return 0;
+            }
+    pool->misses++;
+    return -1;
 }
 
 int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,

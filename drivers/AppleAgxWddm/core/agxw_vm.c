@@ -253,6 +253,19 @@ static struct agxw_vm_g17_fence *agxw_vm_g17_fence_at(struct agxw_vm_g17_fence_r
     return &ring->entries[(ring->head + i) % AGXW_VM_G17_FENCES];
 }
 
+int agxw_vm_g17_fence_newer(uint32_t candidate, uint32_t reference)
+{
+    /* The scheduler never has half the sequence outstanding. */
+    return (int32_t)(candidate - reference) > 0;
+}
+
+int agxw_vm_g17_fence_admissible(const struct agxw_vm_g17_fence_ring *ring, uint32_t fence)
+{
+    if (ring == NULL)
+        return -1;
+    return ring->pushed == 0u || agxw_vm_g17_fence_newer(fence, ring->newest) ? 0 : -1;
+}
+
 int agxw_vm_g17_fence_push(struct agxw_vm_g17_fence_ring *ring, uint32_t fence, uint32_t slot,
                            uint8_t state)
 {
@@ -261,13 +274,49 @@ int agxw_vm_g17_fence_push(struct agxw_vm_g17_fence_ring *ring, uint32_t fence, 
     if (ring == NULL || ring->count >= AGXW_VM_G17_FENCES || slot > 0xffu ||
         (state != AGXW_VM_G17_FENCE_QUEUED && state != AGXW_VM_G17_FENCE_PUBLISHED))
         return -1;
+    if (agxw_vm_g17_fence_admissible(ring, fence) != 0)
+        return -2;
     f = agxw_vm_g17_fence_at(ring, ring->count);
     agxw_vm_zero(f, (uint32_t)sizeof(*f));
     f->fence = fence;
     f->slot = (uint8_t)slot;
     f->state = state;
     ring->count++;
+    ring->newest = fence;
+    ring->pushed = 1u;
     return 0;
+}
+
+uint32_t agxw_vm_g17_fence_report(const struct agxw_vm_g17_fence_ring *ring,
+                                  uint32_t last_completed, struct agxw_vm_g17_fence *head)
+{
+    const struct agxw_vm_g17_fence *f;
+
+    if (head != NULL)
+        agxw_vm_zero(head, (uint32_t)sizeof(*head));
+    if (ring == NULL || ring->count == 0u)
+        return AGXW_VM_G17_REPORT_WAIT;
+    f = &ring->entries[ring->head];
+    if (head != NULL)
+        *head = *f;
+    if (f->state == AGXW_VM_G17_FENCE_DROPPED)
+        return AGXW_VM_G17_REPORT_DROP;
+    if (f->state != AGXW_VM_G17_FENCE_RETIRED && f->state != AGXW_VM_G17_FENCE_FAULTED)
+        return AGXW_VM_G17_REPORT_WAIT;
+    return agxw_vm_g17_fence_newer(f->fence, last_completed) ? AGXW_VM_G17_REPORT_SEND
+                                                             : AGXW_VM_G17_REPORT_STALE;
+}
+
+uint64_t agxw_vm_g17_fence_snapshot(const struct agxw_vm_g17_fence_ring *ring)
+{
+    if (ring == NULL || ring->count == 0u)
+        return 0;
+    return ((uint64_t)ring->count << 32) | ring->entries[ring->head].fence;
+}
+
+int agxw_vm_g17_fence_holds(uint64_t snapshot, uint32_t fence)
+{
+    return (snapshot >> 32) != 0u && agxw_vm_g17_fence_newer(fence, (uint32_t)snapshot);
 }
 
 struct agxw_vm_g17_fence *agxw_vm_g17_fence_find(struct agxw_vm_g17_fence_ring *ring,

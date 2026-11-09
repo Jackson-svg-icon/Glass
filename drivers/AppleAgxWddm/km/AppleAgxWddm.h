@@ -4381,6 +4381,27 @@ BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops
 PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical);
 VOID AgxwG17SessionTlbiAll(VOID);
 VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result);
+/* Job memory pool (FAILURE-MODEL.md A7, AppleAgxWddmG17.c): contiguous
+ * write-combined blocks for agxw_g17_job_memory_plan, made by a system work
+ * item outside every DDI and DeviceLock; job allocations take an exact match
+ * or allocate live, never waiting. Blocks are never freed. */
+typedef struct _AGXW_G17_POOL_COUNTERS {
+    ULONG Hits;         /* job allocations served from the pool */
+    ULONG Live;         /* job allocations made live (pool misses) */
+    ULONG64 LiveUs;     /* time spent in those live allocations */
+    LONG PrewarmStatus; /* last finished pass; STATUS_PENDING before the first */
+} AGXW_G17_POOL_COUNTERS;
+/* End of a successful G17 render start, PASSIVE: queue the first pass. */
+VOID AgxwG17SessionStartPrewarm(PAGXW_ADAPTER Adapter);
+/* Any IRQL <= DISPATCH: queue a pass that refills taken slots. */
+VOID AgxwG17SessionPoolRefill(PAGXW_ADAPTER Adapter);
+VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *Counters);
+/* RemoveDevice, PASSIVE, no lock: stop for good and wait for the work item
+ * to stop touching the adapter. FALSE if it did not within the bound. */
+BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
+/* The driver object from DriverEntry: the prewarm work item's I/O object, so
+ * the image stays loaded until the work routine has returned. */
+extern PDRIVER_OBJECT AgxwDriverObject;
 /* StartDevice, after AgxwG17BootSession reached RUNNING; PASSIVE. Installs the
  * G17 VM and context backends, the 42-bit root geometry, the allocation
  * transaction pool, and writes the first journal entry. */
@@ -4408,6 +4429,12 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
 /* The 2 ms completion worker (PASSIVE, no lock held). */
 VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter);
+/* Any IRQL: a G17 fence is queued or running (not yet reported). The preempt
+ * acknowledgement waits on it (FAILURE-MODEL.md A8). */
+BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
+/* Any IRQL: a CPU-completed fence `Fence` must wait because an older G17
+ * fence is still queued or running (journaled once per held fence). */
+BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence);
 /* DxgkDdiResetFromTimeout / RestartFromTimeout: no G17 recovery. */
 NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart);
 /* Shadow pages (DeviceLock held): a 16 KiB contiguous cached lease that is
@@ -5667,6 +5694,12 @@ NTSTATUS AgxwQueryCurrentFence(
 NTSTATUS AgxwCompletionNotifyScheduler(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_completion_notification *Notification);
+/* As above; *Subsumed is TRUE when the terminal was not newer than
+ * LastCompletedFence at the synchronized boundary and nothing was sent. */
+NTSTATUS AgxwCompletionNotifySchedulerEx(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_completion_notification *Notification,
+    _Out_opt_ PBOOLEAN Subsumed);
 NTSTATUS AgxwSynchronizeDxgkInterrupt(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,

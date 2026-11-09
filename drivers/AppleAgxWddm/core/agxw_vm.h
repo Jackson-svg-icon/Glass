@@ -151,9 +151,34 @@ struct agxw_vm_g17_fence_ring {
     struct agxw_vm_g17_fence entries[AGXW_VM_G17_FENCES];
     uint32_t head;
     uint32_t count;
+    uint32_t newest; /* the last fence pushed, valid once pushed != 0 */
+    uint32_t pushed;
 };
+/* FAILURE-MODEL.md A8: fences are scheduler fence IDs (wrapping, compared
+ * modulo 2^32). The ring only ever grows in strictly increasing order, so its
+ * head is the oldest G17 fence not yet reported. */
+int agxw_vm_g17_fence_newer(uint32_t candidate, uint32_t reference);
+/* 0 when `fence` is newer than every fence ever pushed; -1 otherwise (a
+ * repeat, e.g. a resubmission, or an older ID): it must not be accepted. */
+int agxw_vm_g17_fence_admissible(const struct agxw_vm_g17_fence_ring *ring, uint32_t fence);
+/* 0 = pushed; -1 = argument/full; -2 = not admissible (nothing changed). */
 int agxw_vm_g17_fence_push(struct agxw_vm_g17_fence_ring *ring, uint32_t fence, uint32_t slot,
                            uint8_t state);
+/* What the notify path may do with the head, given the newest fence the
+ * scheduler was told completed (`last_completed`). *head is its copy. */
+enum agxw_vm_g17_report {
+    AGXW_VM_G17_REPORT_WAIT = 0,  /* empty, or the head is still queued/running */
+    AGXW_VM_G17_REPORT_SEND = 1,  /* retired/faulted and newer than last_completed */
+    AGXW_VM_G17_REPORT_DROP = 2,  /* dropped (adapter lost): pop, never report */
+    AGXW_VM_G17_REPORT_STALE = 3  /* retired/faulted but not newer: pop, never report */
+};
+uint32_t agxw_vm_g17_fence_report(const struct agxw_vm_g17_fence_ring *ring,
+                                  uint32_t last_completed, struct agxw_vm_g17_fence *head);
+/* count << 32 | head fence: one word lock-free readers can trust. */
+uint64_t agxw_vm_g17_fence_snapshot(const struct agxw_vm_g17_fence_ring *ring);
+/* 1 when a CPU-completed fence must wait: `snapshot` holds a G17 fence older
+ * than `fence` (reporting `fence` first would complete that one in VidSch). */
+int agxw_vm_g17_fence_holds(uint64_t snapshot, uint32_t fence);
 /* The live (QUEUED or PUBLISHED) entry for `fence` on `slot`, or NULL. */
 struct agxw_vm_g17_fence *agxw_vm_g17_fence_find(struct agxw_vm_g17_fence_ring *ring,
                                                  uint32_t fence, uint32_t slot);

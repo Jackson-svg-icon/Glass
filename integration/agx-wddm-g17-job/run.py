@@ -179,8 +179,19 @@ def main():
                            "control_installed": [f"{w:#x}" for w in snap[2]["control"]],
                            "oracle": t["oracle"], "output_sha256": t["output_sha256"],
                            "bundle_sha256": t["bundle_sha256"]}
+        # Item 86: the device-VM open's allocation sequence, as the WDDM prewarm makes it.
+        plan = (out / "memory-plan.txt").read_text().splitlines()
+        rows = [line.split() for line in plan[:-1]]
+        _, count, total = plan[-1].split()
+        assert int(count) == len(rows) and [int(r[0]) for r in rows] == list(range(len(rows))), \
+            "memory plan rows"
+        assert sum(int(r[2], 16) for r in rows) == int(total, 16), "memory plan total"
+        report["memory_plan"] = {"requests": len(rows), "bytes": int(total, 16),
+                                 "by_purpose": {p: sum(1 for r in rows if r[1] == p)
+                                                for p in sorted({r[1] for r in rows})}}
         report["artifacts"] = {name: sha(out / name) for name in
-                               ("job-trace.bin", "job-trace.json", "output.rgba", "transcript.txt")}
+                               ("job-trace.bin", "job-trace.json", "output.rgba", "transcript.txt",
+                                "memory-plan.txt")}
         report["transcript"] = {"messages": len(transcript), "job_doorbells": 2}
         report["result"] = "passed"
     except Exception as error:

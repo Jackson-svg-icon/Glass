@@ -118,6 +118,8 @@ typedef struct _AGXW_G17R_STATE {
     ULONG TableCount;
     /* interlocked */
     volatile LONG Outstanding;
+    volatile LONG64 FenceSnapshot; /* agxw_vm_g17_fence_snapshot, with Outstanding (A8) */
+    volatile LONG LastHeldFence;   /* the CPU-completed fence last journaled as HELD */
     volatile LONG Lost;
     volatile LONG TimeoutPending;
     volatile LONG ShadowLive;
@@ -964,6 +966,8 @@ NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContex
 
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St)
 {
+    (VOID)InterlockedExchange64(&St->FenceSnapshot,
+                                (LONG64)agxw_vm_g17_fence_snapshot(&St->Fences));
     (VOID)InterlockedExchange(&St->Outstanding, (LONG)St->Fences.count);
 }
 
@@ -1065,9 +1069,26 @@ static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, const struct agxw_
     return count;
 }
 
+/* A7: the second JOB_OPEN entry, this open's use of the prewarmed pool
+ * (hits, live allocations, their time; status = the prewarm's), then a pass
+ * that backs the slots it took, for the next device's job. */
+static VOID AgxwG17rRecordPool(AGXW_G17R_STATE *St, ULONG Where,
+                               const AGXW_G17_POOL_COUNTERS *Before)
+{
+    AGXW_G17_POOL_COUNTERS after;
+
+    AgxwG17SessionPoolCounters(St->Adapter, &after);
+    AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_JOB_POOL, after.PrewarmStatus, Where,
+                   agxw_g17_ddi_pool_detail(after.Hits - Before->Hits, after.Live - Before->Live,
+                                            after.LiveUs - Before->LiveUs));
+    if (after.Hits != Before->Hits)
+        AgxwG17SessionPoolRefill(St->Adapter);
+}
+
 static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
                                 PAGXW_CONTEXT Context, const uint8_t *Payload, uint32_t Bytes)
 {
+    AGXW_G17_POOL_COUNTERS pool;
     static const struct ntasi_agx_uat_params geometry = {42, 42};
     struct agxw_kernel_uat_ops ops = {NULL,           AgxwG17rUatAllocate, AgxwG17rUatFree,
                                       AgxwG17rUatRead, AgxwG17rUatWrite,    AgxwG17rUatTlbi,
@@ -1168,6 +1189,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     jvm.context = Vm->Context;
     jvm.ttb0 = Vm->Ttb[0];
     jvm.ttb1 = Vm->Ttb[1];
+    AgxwG17SessionPoolCounters(St->Adapter, &pool);
     start = KeQueryInterruptTime();
     result = agxw_g17_job_open(job, St->Boot, &St->JobOps, St->GfxData, &jvm, Payload, Bytes);
     elapsedUs = (KeQueryInterruptTime() - start) / 10u;
@@ -1180,6 +1202,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
                        ((ULONGLONG)job->trace.failed_stage << 56) |
                            ((ULONGLONG)(job->trace.detail & 0xffffffu) << 32) |
                            (elapsedUs & 0xffffffffu));
+        AgxwG17rRecordPool(St, where, &pool);
         if (job->published || job->faulted || St->Boot->faulted)
         {
             AgxwG17rLose(St, job, result);
@@ -1196,6 +1219,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
                    ((ULONGLONG)Vm->ObjectCount << 48) |
                        ((ULONGLONG)(job->trace.allocations & 0xffffu) << 32) |
                        (elapsedUs & 0xffffffffu));
+    AgxwG17rRecordPool(St, where, &pool);
     /* The job core verified every leaf it wrote; this proves the km object
      * list matches what it mapped before anything depends on it. */
     if (!AgxwG17rObjectsIntactLocked(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, 0u))
@@ -1326,6 +1350,18 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        STATUS_DEVICE_BUSY, where,
                        st->Fences.count | ((ULONGLONG)vm->PendingCount << 32));
         return STATUS_DEVICE_BUSY;
+    }
+    /* A8: every accepted fence is newer than all earlier ones, so the ring's
+     * head is always the oldest outstanding fence. A repeat (a resubmission
+     * of work this path already owns or reported) or an older ID is refused
+     * before anything is opened or published: running it again would report
+     * one fence twice. */
+    if (agxw_vm_g17_fence_admissible(&st->Fences, SubmissionFenceId) != 0)
+    {
+        AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_FENCE_REFUSED,
+                       AGXW_G17_FENCE_REPEATED, where,
+                       ((ULONGLONG)st->Fences.newest << 32) | SubmissionFenceId);
+        return STATUS_INVALID_PARAMETER;
     }
     if (vm->Job == NULL)
     {
@@ -1460,6 +1496,32 @@ BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter)
                            st->Boot->running && !st->Boot->faulted));
 }
 
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    return st != NULL && InterlockedCompareExchange(&st->Outstanding, 0, 0) > 0;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    uint64_t snapshot;
+
+    if (st == NULL)
+        return FALSE;
+    snapshot = (uint64_t)InterlockedCompareExchange64(&st->FenceSnapshot, 0, 0);
+    if (!agxw_vm_g17_fence_holds(snapshot, (uint32_t)Fence))
+        return FALSE;
+    if (InterlockedExchange(&st->LastHeldFence, (LONG)Fence) != (LONG)Fence)
+        AgxwG17rRecord(st, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_FENCE_REFUSED,
+                       AGXW_G17_FENCE_HELD, 0,
+                       ((ULONGLONG)(uint32_t)snapshot << 32) | (uint32_t)Fence);
+    return TRUE;
+}
+
 /* DeviceLock held. One bounded service step for one slot (live or retained).
  * Returns 0, or a negative job result after which the adapter is lost. */
 static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
@@ -1578,52 +1640,62 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
     }
 }
 
-/* No lock held. Reports fences strictly in submission order. */
-static VOID AgxwG17rNotify(AGXW_G17R_STATE *St)
+/* No lock held. Reports fences strictly in submission order, and only the
+ * ring's head (the oldest outstanding G17 fence) when it is newer than every
+ * fence dxgkrnl was already told completed (A8). Anything else is journaled
+ * and popped without calling DxgkCbNotifyInterrupt. Returns TRUE when an
+ * entry left the ring. */
+static BOOLEAN AgxwG17rNotifyHeads(AGXW_G17R_STATE *St)
 {
     PAGXW_ADAPTER adapter = St->Adapter;
+    BOOLEAN popped = FALSE;
 
     for (;;)
     {
         struct agxw_completion_notification n;
         struct agxw_vm_g17_fence head;
-        BOOLEAN dpc = FALSE, dpcCalled = FALSE;
+        BOOLEAN dpc = FALSE, dpcCalled = FALSE, subsumed = FALSE;
         NTSTATUS status;
+        uint32_t report;
+        UINT completed;
 
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
-        if (St->Fences.count == 0u)
-        {
-            ExReleasePushLockExclusive(&adapter->DeviceLock);
-            KeLeaveCriticalRegion();
-            return;
-        }
-        head = St->Fences.entries[St->Fences.head];
-        if (head.state == AGXW_VM_G17_FENCE_DROPPED)
+        completed = (UINT)InterlockedCompareExchange(&adapter->LastCompletedFence, 0, 0);
+        report = agxw_vm_g17_fence_report(&St->Fences, completed, &head);
+        if (report == AGXW_VM_G17_REPORT_DROP || report == AGXW_VM_G17_REPORT_STALE)
         {
             (VOID)agxw_vm_g17_fence_pop(&St->Fences, head.fence);
             AgxwG17rSyncOutstanding(St);
             ExReleasePushLockExclusive(&adapter->DeviceLock);
             KeLeaveCriticalRegion();
+            popped = TRUE;
+            if (report == AGXW_VM_G17_REPORT_STALE)
+                AgxwG17rRecord(St, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_FENCE_REFUSED,
+                               AGXW_G17_FENCE_STALE, head.slot,
+                               ((ULONGLONG)completed << 32) | head.fence);
             continue;
         }
         ExReleasePushLockExclusive(&adapter->DeviceLock);
         KeLeaveCriticalRegion();
-        if (head.state != AGXW_VM_G17_FENCE_RETIRED && head.state != AGXW_VM_G17_FENCE_FAULTED)
-            return;
+        if (report != AGXW_VM_G17_REPORT_SEND)
+            return popped;
 
         RtlZeroMemory(&n, sizeof(n));
         n.token = 1u; /* no G14 completion-store owner: the fence is the identity */
         n.submission_fence_id = head.fence;
         n.succeeded = head.state == AGXW_VM_G17_FENCE_RETIRED;
         n.fault = n.succeeded ? NTASI_AGX_QUEUE_FAULT_NONE : NTASI_AGX_QUEUE_FAULT_FIRMWARE;
-        status = AgxwCompletionNotifyScheduler(adapter, &n);
-        if (NT_SUCCESS(status))
+        /* The same check again where it is atomic with LastCompletedFence:
+         * a legacy terminal may have landed since the snapshot above. */
+        status = AgxwCompletionNotifySchedulerEx(adapter, &n, &subsumed);
+        if (NT_SUCCESS(status) && !subsumed)
         {
             dpcCalled = TRUE;
             dpc = AgxwCompletionQueueDpc(adapter);
         }
-        AgxwG17rNoteNotify(St, status, dpcCalled, dpc, !n.succeeded);
+        if (!subsumed)
+            AgxwG17rNoteNotify(St, status, dpcCalled, dpc, !n.succeeded);
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
         if (St->Fences.count != 0u && St->Fences.entries[St->Fences.head].fence == head.fence)
@@ -1632,6 +1704,7 @@ static VOID AgxwG17rNotify(AGXW_G17R_STATE *St)
             {
                 (VOID)agxw_vm_g17_fence_pop(&St->Fences, head.fence);
                 AgxwG17rSyncOutstanding(St);
+                popped = TRUE;
                 if (St->Fences.count == 0u)
                     (VOID)InterlockedExchange(&St->JournalUrgent, 1); /* quiescent: write */
             }
@@ -1648,7 +1721,16 @@ static VOID AgxwG17rNotify(AGXW_G17R_STATE *St)
             if (!head.notify_failed)
                 AgxwG17rRecord(St, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_NOTIFY_FAILED, status,
                                head.slot, head.fence);
-            return;
+            return popped;
+        }
+        if (subsumed)
+        {
+            AgxwG17rRecord(St, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_FENCE_REFUSED,
+                           AGXW_G17_FENCE_SUBSUMED, head.slot,
+                           ((ULONGLONG)(UINT)InterlockedCompareExchange(
+                                &adapter->LastCompletedFence, 0, 0) << 32) |
+                               head.fence);
+            continue;
         }
         if (!n.succeeded ||
             InterlockedCompareExchange(&St->FirstNotifyJournaled, 1, 0) == 0)
@@ -1656,6 +1738,13 @@ static VOID AgxwG17rNotify(AGXW_G17R_STATE *St)
                            n.succeeded ? AGXW_G17_REASON_OK : AGXW_G17_REASON_JOB_FAULTED,
                            status, head.slot, ((ULONGLONG)dpc << 32) | head.fence);
     }
+}
+
+static VOID AgxwG17rNotify(AGXW_G17R_STATE *St)
+{
+    /* CPU-completed fences held behind the fences just reported (A8) may go. */
+    if (AgxwG17rNotifyHeads(St))
+        (VOID)AgxwCompletionRetryLegacyNotification(St->Adapter);
 }
 
 _Use_decl_annotations_

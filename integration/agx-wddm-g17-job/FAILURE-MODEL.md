@@ -421,6 +421,27 @@ then an ordinary submit.
     translator checks must lie outside [0x10_0040_0000, 0x18_0000_0000) for
     any access; the command is refused (TRANSLATE) before any write.
 
+## Job memory made ahead of the open (0.19.9.0, after boots 90-91)
+
+The device-VM open asked for ~46 MiB of contiguous write-combined memory in
+41 allocations inside SubmitCommandVirtual, under DeviceLock, and took 9.2 s
+(render-start FAILURE-MODEL.md A7). The WDDM driver now makes those blocks
+ahead of time from `agxw_g17_job_memory_plan`.
+
+86. Prewarm something other than what the open asks for. The plan is the
+    exact (purpose, bytes) sequence of a successful device-VM open for a
+    first command's geometry (only the target and TPC sizes depend on it;
+    256x256, one layer, 32x32 utiles: 41 requests, 46,809,088 bytes). It
+    shares its size tables with the builders, and the replay checks that
+    the recorded `ops.allocate` sequence of a real open equals it.
+87. Hand a prewarmed block out twice, hand out one of another size or
+    purpose, wait for the prewarm, or zero memory twice inside the DDI.
+    `agxw_g17_job_pool_take` returns only a READY block of exactly
+    (purpose, bytes) and marks it TAKEN; anything else is a miss that the
+    platform allocates live. A taken slot can be claimed once for a refill.
+    `AGXW_G17_JOB_ZEROED` tells the open that every block is already zero and
+    unwritten, so it is not zeroed again.
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -484,5 +505,7 @@ firmware model and injects one fault per case. Item -> case:
 | 84 | device vm: a second session on slot 5 refused with BUSY before any allocation |
 | 85 | wddm: a command whose scissor array points at the TA status page (a driver object, mapped RW) is refused before any write; the same command at its own scissor array runs |
 | 78-83 | device vm: open + generation 1 + generation 2 from a submitted command draw the Linux J813 image into the client's pages; every own-VM case unchanged |
+| 86 | device vm: the open's recorded `ops.allocate` sequence equals `agxw_g17_job_memory_plan` for the prewarm geometry, count and bytes equal the trace's (a wrong purpose in the plan is caught: mutation run); the plan is written to `memory-plan.txt` |
+| 87 | pooled open: a pool from the plan with one USC block and the job list unmade serves 39 blocks, 2 go live, none is left ready or handed out twice; with `AGXW_G17_JOB_ZEROED` generation 1 still draws the Linux J813 image |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

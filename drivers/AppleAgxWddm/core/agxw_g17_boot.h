@@ -531,7 +531,21 @@ enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_RESERVATION = 28,       /* per-process VA reservation result */
     AGXW_G17_REASON_REDIRECTED = 29,        /* a destroyed VM's slot now names its empty root */
     AGXW_G17_REASON_DESTROY_BUSY = 30,      /* DestroyDevice found work that did not go idle */
-    AGXW_G17_REASON_PARTIAL_LEAF = 31       /* 4 KiB leaf update not whole 16 KiB groups: invalidated */
+    AGXW_G17_REASON_PARTIAL_LEAF = 31,      /* 4 KiB leaf update not whole 16 KiB groups: invalidated */
+    /* Job memory pool (FAILURE-MODEL.md A7). JOB_OPEN: this open's pool use
+     * (agxw_g17_ddi_pool_detail), status = the prewarm's. START: one prewarm
+     * pass ended (agxw_g17_ddi_prewarm_detail), status = its NTSTATUS. */
+    AGXW_G17_REASON_JOB_POOL = 32,
+    /* FAILURE-MODEL.md A8: a fence report or submit that would break the
+     * node's fence order was refused and nothing was sent to dxgkrnl.
+     * status = enum agxw_g17_fence_refusal, detail = reference << 32 | fence. */
+    AGXW_G17_REASON_FENCE_REFUSED = 33
+};
+enum agxw_g17_fence_refusal {
+    AGXW_G17_FENCE_STALE = 1,    /* NOTIFY: not newer than the last completed fence */
+    AGXW_G17_FENCE_REPEATED = 2, /* SUBMIT: not newer than the last G17 fence accepted */
+    AGXW_G17_FENCE_HELD = 3,     /* NOTIFY: a CPU-completed fence waits for this older G17 fence */
+    AGXW_G17_FENCE_SUBSUMED = 4  /* NOTIFY: completed past it at the synchronized boundary */
 };
 struct agxw_g17_ddi_entry {
     uint32_t seq;
@@ -568,6 +582,12 @@ void agxw_g17_ddi_journal_init(struct agxw_g17_ddi_journal *journal);
 void agxw_g17_ddi_journal_record(struct agxw_g17_ddi_journal *journal, uint16_t ddi,
                                  uint16_t reason, int32_t status, uint32_t where,
                                  uint64_t detail);
+/* AGXW_G17_REASON_JOB_POOL details; every field saturates at its width.
+ * JOB_OPEN: hits [63:56], misses (live allocations) [55:48], live_us [47:0].
+ * START: pass [63:56], blocks [55:48], 16 KiB pages [47:32], elapsed_us [31:0]. */
+uint64_t agxw_g17_ddi_pool_detail(uint32_t hits, uint32_t misses, uint64_t live_us);
+uint64_t agxw_g17_ddi_prewarm_detail(uint32_t pass, uint32_t blocks, uint64_t bytes,
+                                     uint64_t elapsed_us);
 /* Failure after publication: stop GFX then GFX1, retain everything, refuse
  * all later work. Records `status`/`detail` if no failure was recorded. */
 void agxw_g17_boot_fault(struct agxw_g17_boot *boot, int status, uint64_t detail);

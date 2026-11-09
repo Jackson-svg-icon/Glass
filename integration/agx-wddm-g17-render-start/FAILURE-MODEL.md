@@ -226,7 +226,7 @@ Journal reason names below are in `SMALL_CAPS`.
 **C7. Fence order against CPU-completed packets.**
 - Cause: paging packets on the same node complete through the G14 legacy notification queue, independently of G17 render fences. A newer paging fence reported while a G17 render is still running tells dxgkrnl the render finished.
 - Effect: the G17 notify of the older fence is then suppressed as stale (LastCompletedFence). It is not fatal, but the client could read its target before the GPU wrote it.
-- Not enforced by this path. The client should wait on the render's own monitored fence and read back after `NOTIFY` for that fence.
+- Since 0.19.9.0 (A8) a CPU-completed fence newer than an outstanding G17 fence is held until that fence is reported, so the stale-suppression case no longer arises from this order. The client should still wait on the render's own monitored fence and read back after `NOTIFY` for that fence.
 - Evidence: a `NOTIFY` entry succeeds while `sync_ok` does not grow. Compare with `CompletionNotify*` counters.
 
 ## D. Diagnostics
@@ -338,6 +338,81 @@ returning success. dxgkrnl then abandoned the adapter.
   asked for; journal reason PARTIAL_LEAF 31 with start, count, valid count
   and VA), and every refused update's shape is captured even with
   diagnostics off.
+
+- **A7. JOB_OPEN inside the first submit takes 9.2 s, and dxgkrnl's
+  watchdog kills Windows.** Boots 90 and 91: the first SubmitCommandVirtual
+  runs `agxw_g17_job_open` under DeviceLock, which made 41 contiguous
+  write-combined allocations (~46 MiB, `MmAllocateContiguousNodeMemory`)
+  and zeroed them twice. The open took 9.2 s and the TDR/watchdog crashed
+  Windows (0x7E inside a Windows module).
+  - Fix (0.19.9.0): `agxw_g17_job_memory_plan` lists the exact
+    (purpose, bytes) sequence the device-VM open asks for: 41 requests,
+    46,809,088 bytes for the triangle client's geometry (256x256, one layer,
+    32x32 utiles); only the target and TPC sizes depend on the geometry.
+    The job suite checks that the recorded `ops.allocate` sequence equals it
+    (item 86). At the end of a successful start an IO work item on the
+    driver object makes those blocks at PASSIVE, outside every DDI and
+    DeviceLock. The open takes an exact (purpose, bytes) match and allocates
+    live only on a miss (prewarm not finished, a block that failed, another
+    geometry). It never waits. After an open that used the pool, a pass
+    refills the taken slots for the next device's job. Blocks are never
+    freed. RemoveDevice stops the prewarm and waits for it (bounded at 10 s)
+    before freeing the adapter it journals through.
+  - Zeroing: every block is zeroed once, when it is made (prewarm or live).
+    Nothing writes it before the job has it, so the WDDM ops set
+    `AGXW_G17_JOB_ZEROED` and the open no longer zeroes it a second time.
+    The probe path keeps the core's own zeroing.
+  - False pass: a geometry other than the client's misses only the target
+    and TPC blocks; a prewarm that has not finished still leaves live
+    allocations inside the DDI.
+  - Evidence: `START` / `JOB_POOL` once per prewarm pass (`detail`: pass,
+    blocks, bytes, elapsed_us; `status` its NTSTATUS, STATUS_CANCELLED when
+    RemoveDevice stopped it). A second `JOB_OPEN` entry, `JOB_POOL`, after
+    the open's own entry: pool hits, live allocations and their
+    microseconds, `status` the prewarm's (0x103 = still running). The
+    `JOB_OPEN` / `OK` entry's elapsed_us is the open's total.
+- **A8. A fence reported that VidSch no longer expects (boot 93,
+  0x119/1 on fence 2).** With the TDR off (TdrLevel 0), the 9.2 s open
+  completed and the triangle ran; the report of its fence 2 then bugchecked
+  VIDEO_SCHEDULER_INTERNAL_ERROR (1, 2, 2, ...): the driver reported an
+  invalid fence ID.
+  - Cause found in the code: `AgxwPreemptCanAcknowledge` waits only for
+    G14 work (`AcceptedSubmissionCount`), which G17 mode never raises. A
+    preempt request that arrived while the open held DeviceLock was
+    acknowledged as soon as the submit returned, with LastCompletedFenceId
+    below 2, while fence 2 was still running. VidSch then treats fence 2 as
+    preempted (to be resubmitted), and the job's own DMA_COMPLETED for it is
+    invalid. Not proven on hardware: the boot-93 journal is the check.
+  - Fix: in G17 mode a preempt is never acknowledged while a G17 fence is
+    queued or running (`AgxwG17RenderFencesOutstanding`); admission is
+    closed meanwhile, so none can be added. The acknowledgement then
+    carries LastCompletedFenceId at or above every G17 fence, and nothing of
+    G17 is ever preempted. G14 behaviour is unchanged.
+  - Fence order is enforced on the whole G17 path (the core functions are
+    exercised by `run.py`, with a mutant per guard):
+    - submit: a fence that is not newer than every fence the G17 path
+      accepted (a resubmission, or an older ID) is refused before anything
+      is opened or published (`SUBMIT` / `FENCE_REFUSED` / `REPEATED`);
+    - notify: only the ring's head, the oldest outstanding G17 fence, is
+      reported, and only when it is newer than LastCompletedFence; a stale
+      head is journaled and popped without calling DxgkCbNotifyInterrupt
+      (`NOTIFY` / `FENCE_REFUSED` / `STALE`), and so is one that a legacy
+      terminal overtook inside the synchronized boundary (`SUBSUMED`);
+    - CPU-completed paging and present fences (the legacy queue) newer than
+      an outstanding G17 fence wait for it (`HELD`, journaled once per
+      fence), since reporting them first tells VidSch the render finished
+      (this closes C7's ordering half).
+  - Checked and unchanged: DMA_COMPLETED carries the SubmissionFenceId from
+    DXGKARG_SUBMITCOMMANDVIRTUAL with NodeOrdinal 0 / EngineOrdinal 0, the
+    only node (AGXW_NODE_3D = 0, AGXW_NODE_COUNT = 1, G17 contexts are
+    created on it); the client's monitored fence is signalled by dxgkrnl on
+    that DMA completion (no GPU-written monitored fence, so no
+    MONITORED_FENCE_SIGNALED). QueryCurrentFence answers LastCompletedFence,
+    the last terminal actually reported, which only ever moves through the
+    one synchronized notify, so it never runs ahead of a report.
+  - Residual risk: CPU-completed paging work itself still runs at
+    BuildPagingBuffer time, not after older G17 work; only its completion
+    report waits.
 
 How to read a start failure: Microsoft-Windows-DxgKrnl-Admin event 549
 gives the stage and NTSTATUS. A DxgKrnl ETW session around the restart

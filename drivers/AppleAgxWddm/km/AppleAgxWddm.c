@@ -1446,6 +1446,10 @@ static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
     /* No interrupt: the 2 ms completion poll is the only pump, and it also
      * services the idle firmware (AgxwG17RenderService). */
     (VOID)AgxwCompletionArmPoll(adapter);
+    /* A7: the job's ~46 MiB of contiguous memory is made by a system work
+     * item from here on, outside every DDI and DeviceLock, so the first
+     * submit's JOB_OPEN takes it instead of allocating under the lock. */
+    AgxwG17SessionStartPrewarm(adapter);
     /* Render-only: Basic Display keeps scanout. */
     *NumberOfVideoPresentSources = 0;
     *NumberOfChildren = 0;
@@ -2587,7 +2591,9 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
         return STATUS_INVALID_DEVICE_STATE;
     if (!NT_SUCCESS(allocationStatus))
         return allocationStatus;
-    if (!AgxwCompletionCancelDeferred(adapter))
+    /* G17 render (A7): the job-memory prewarm journals through this adapter;
+     * it must be done with it before the adapter is freed below. */
+    if (!AgxwG17SessionPrewarmQuiesce(adapter) || !AgxwCompletionCancelDeferred(adapter))
     {
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
@@ -4851,6 +4857,8 @@ static VOID AgxwDriverEntryBreadcrumb(
     (VOID)ZwClose(key);
 }
 
+PDRIVER_OBJECT AgxwDriverObject = NULL;
+
 _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
@@ -4859,6 +4867,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (DriverObject == NULL || RegistryPath == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    AgxwDriverObject = DriverObject;
     AgxwDriverEntryBreadcrumb(RegistryPath, 1u, STATUS_SUCCESS);
 
     /*

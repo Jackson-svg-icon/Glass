@@ -58,6 +58,24 @@ struct agxw_g17_resource_record
     uint64_t size[AGXW_G17_RESOURCES];
 };
 
+/* Job memory pool (FAILURE-MODEL.md A7): the prewarm work item fills it, job
+ * allocations take from it. Nothing in it is ever freed. */
+struct agxw_g17_prewarm
+{
+    KSPIN_LOCK lock;
+    struct agxw_g17_job_pool pool; /* lock; pool.count is fixed once ready */
+    PIO_WORKITEM work;
+    PAGXW_ADAPTER adapter; /* journal only; RemoveDevice quiesces before freeing it */
+    volatile LONG ready;   /* lock and pool initialized */
+    volatile LONG busy;    /* the work item is queued or running */
+    volatile LONG again;   /* another pass asked for */
+    volatile LONG stop;    /* RemoveDevice: no new pass; the current one ends */
+    volatile LONG status;  /* last finished pass; STATUS_PENDING before the first */
+    volatile LONG passes;
+    volatile LONG live;    /* job allocations made live */
+    volatile LONG64 live_us;
+};
+
 struct agxw_g17_platform
 {
     PUCHAR windows[AGXW_G17_WINDOWS];
@@ -93,6 +111,7 @@ struct agxw_g17_platform
     PVOID render;
     ULONG render_split_us;
     ULONG render_gpc_perf;
+    struct agxw_g17_prewarm prewarm;
     struct agxw_g17_boot boot;
 };
 
@@ -477,20 +496,55 @@ static void AgxwG17PmcWrite32(void *Context, uint32_t Region, uint32_t Offset, u
 
 /* ---- Job memory ------------------------------------------------------------------- */
 
-/* Zeroed, physically contiguous, write-combined, never freed (agxw_g17_job.h). */
+/* An exact (purpose, bytes) block the prewarm made, or FALSE (a miss).
+ * Never waits for the prewarm: a block still being made is not ready. */
+static BOOLEAN AgxwG17PoolTake(struct agxw_g17_platform *P, uint32_t Purpose, uint64_t Bytes,
+                               struct agxw_g17_job_memory *Out)
+{
+    KIRQL irql;
+    int result;
+
+    if (InterlockedCompareExchange(&P->prewarm.ready, 0, 0) == 0)
+        return FALSE;
+    KeAcquireSpinLock(&P->prewarm.lock, &irql);
+    result = agxw_g17_job_pool_take(&P->prewarm.pool, Purpose, Bytes, Out);
+    KeReleaseSpinLock(&P->prewarm.lock, irql);
+    return result == 0;
+}
+
+/* Zeroed, physically contiguous, write-combined, never freed (agxw_g17_job.h):
+ * a prewarmed block when one matches exactly, else allocated here and now.
+ * Both are zeroed by AgxwG17AllocateContiguous and written by nobody until
+ * the job has them (AGXW_G17_JOB_ZEROED, item 87). */
 static int AgxwG17JobAllocate(void *Context, uint32_t Purpose, uint64_t Bytes,
                               struct agxw_g17_job_memory *Out)
 {
     struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    struct agxw_g17_job_memory pooled;
     uint64_t pa;
     PUCHAR cpu;
 
     if (Out == NULL || Bytes == 0u || (Bytes & (AGXW_G17_ALIGN - 1u)) != 0u ||
         Bytes > (64u << 20))
         return -1;
-    cpu = AgxwG17AllocateContiguous((SIZE_T)Bytes, TRUE, &pa);
-    if (cpu == NULL)
-        return -1;
+    /* Roots are never planned (device-VM opens own none): always live. */
+    if (Purpose != AGXW_G17_JOB_MEM_ROOT && AgxwG17PoolTake(p, Purpose, Bytes, &pooled) &&
+        pooled.cpu != NULL && pooled.bytes == Bytes)
+    {
+        cpu = pooled.cpu;
+        pa = pooled.physical;
+    }
+    else
+    {
+        ULONGLONG start = KeQueryInterruptTime();
+
+        cpu = AgxwG17AllocateContiguous((SIZE_T)Bytes, TRUE, &pa);
+        (VOID)InterlockedIncrement(&p->prewarm.live);
+        (VOID)InterlockedExchangeAdd64(&p->prewarm.live_us,
+                                       (LONG64)((KeQueryInterruptTime() - start) / 10u));
+        if (cpu == NULL)
+            return -1;
+    }
     /* Roots must be resolvable like every other page-table page. */
     if (Purpose == AGXW_G17_JOB_MEM_ROOT)
     {
@@ -504,6 +558,107 @@ static int AgxwG17JobAllocate(void *Context, uint32_t Purpose, uint64_t Bytes,
     Out->physical = pa;
     Out->bytes = Bytes;
     return 0;
+}
+
+/* ---- Job memory prewarm (FAILURE-MODEL.md A7) ---------------------------------------- */
+
+/* RemoveDevice waits this long for a pass to notice `stop` (one block). */
+#define AGXW_G17_PREWARM_QUIESCE_MS 10000u
+
+/* One pass over the plan, PASSIVE, no driver lock: back every slot that is
+ * empty or was taken. The allocation runs outside the spin lock. */
+static VOID AgxwG17PrewarmPass(struct agxw_g17_platform *P)
+{
+    struct agxw_g17_prewarm *w = &P->prewarm;
+    ULONGLONG start = KeQueryInterruptTime();
+    NTSTATUS status = STATUS_SUCCESS;
+    uint64_t bytes = 0;
+    ULONG blocks = 0;
+    ULONG pass;
+
+    for (uint32_t i = 0; i < w->pool.count; i++)
+    {
+        struct agxw_g17_job_request request;
+        struct agxw_g17_job_memory memory;
+        KIRQL irql;
+        int claimed;
+
+        if (InterlockedCompareExchange(&w->stop, 0, 0) != 0)
+        {
+            status = STATUS_CANCELLED;
+            break;
+        }
+        KeAcquireSpinLock(&w->lock, &irql);
+        claimed = agxw_g17_job_pool_claim(&w->pool, i, &request);
+        KeReleaseSpinLock(&w->lock, irql);
+        if (!claimed)
+            continue;
+        RtlZeroMemory(&memory, sizeof(memory));
+        memory.cpu = AgxwG17AllocateContiguous((SIZE_T)request.bytes, TRUE, &memory.physical);
+        memory.bytes = request.bytes;
+        KeAcquireSpinLock(&w->lock, &irql);
+        agxw_g17_job_pool_publish(&w->pool, i, memory.cpu != NULL ? &memory : NULL);
+        KeReleaseSpinLock(&w->lock, irql);
+        if (memory.cpu == NULL)
+        {
+            status = STATUS_INSUFFICIENT_RESOURCES; /* that slot stays empty; go on */
+            continue;
+        }
+        blocks++;
+        bytes += request.bytes;
+    }
+    pass = (ULONG)InterlockedIncrement(&w->passes);
+    (VOID)InterlockedExchange(&w->status, (LONG)status);
+    AgxwG17RenderJournal(w->adapter, AGXW_G17_DDI_START, AGXW_G17_REASON_JOB_POOL, status, 0,
+                         agxw_g17_ddi_prewarm_detail(pass, blocks, bytes,
+                                                     (KeQueryInterruptTime() - start) / 10u));
+}
+
+/* IO_WORKITEM on the driver object: the image stays loaded until this
+ * returns. The adapter is touched only before `busy` drops (the journal). */
+static VOID AgxwG17PrewarmWorker(PDEVICE_OBJECT IoObject, PVOID Context)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    struct agxw_g17_prewarm *w;
+
+    UNREFERENCED_PARAMETER(IoObject);
+    if (p == NULL)
+        return;
+    w = &p->prewarm;
+    for (;;)
+    {
+        (VOID)InterlockedExchange(&w->again, 0);
+        AgxwG17PrewarmPass(p);
+        if (InterlockedCompareExchange(&w->stop, 0, 0) == 0 &&
+            InterlockedCompareExchange(&w->again, 0, 0) != 0)
+            continue;
+        (VOID)InterlockedExchange(&w->busy, 0);
+        /* A refill asked for after the check above found `busy` still set and
+         * queued nothing: take it back and run it here. */
+        if (InterlockedCompareExchange(&w->again, 0, 0) == 0 ||
+            InterlockedCompareExchange(&w->stop, 0, 0) != 0 ||
+            InterlockedCompareExchange(&w->busy, 1, 0) != 0)
+            return;
+    }
+}
+
+/* Any IRQL <= DISPATCH. At most one pass runs at a time. */
+static VOID AgxwG17PrewarmQueue(struct agxw_g17_platform *P)
+{
+    struct agxw_g17_prewarm *w = &P->prewarm;
+
+    if (InterlockedCompareExchange(&w->ready, 0, 0) == 0 || w->work == NULL)
+        return;
+    (VOID)InterlockedExchange(&w->again, 1);
+    if (InterlockedCompareExchange(&w->stop, 0, 0) != 0 ||
+        InterlockedCompareExchange(&w->busy, 1, 0) != 0)
+        return; /* a running pass sees `again` */
+    if (InterlockedCompareExchange(&w->stop, 0, 0) != 0)
+    {
+        (VOID)InterlockedExchange(&w->busy, 0);
+        return;
+    }
+    IoQueueWorkItem(w->work, AgxwG17PrewarmWorker, DelayedWorkQueue, P);
 }
 
 /* ---- Evidence --------------------------------------------------------------------- */
@@ -1185,9 +1340,97 @@ BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops
     RtlZeroMemory(Ops, sizeof(*Ops));
     Ops->context = p;
     Ops->allocate = AgxwG17JobAllocate;
-    Ops->flags = p->render_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u;
+    /* Item 87: AgxwG17JobAllocate returns only memory zeroed by
+     * AgxwG17AllocateContiguous and unwritten since, so the open does not
+     * zero ~46 MiB of write-combined memory a second time inside the DDI. */
+    Ops->flags = (p->render_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u) | AGXW_G17_JOB_ZEROED;
     Ops->split_delay_us = p->render_split_us;
     return TRUE;
+}
+
+VOID AgxwG17SessionStartPrewarm(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    struct agxw_g17_prewarm *w;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (p == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    w = &p->prewarm;
+    if (InterlockedCompareExchange(&w->ready, 0, 0) != 0)
+        return;
+    KeInitializeSpinLock(&w->lock);
+    w->adapter = Adapter;
+    w->status = STATUS_PENDING;
+    if (agxw_g17_job_pool_init(&w->pool, AGXW_G17_JOB_PREWARM_WIDTH, AGXW_G17_JOB_PREWARM_HEIGHT,
+                               AGXW_G17_JOB_PREWARM_LAYERS, AGXW_G17_JOB_PREWARM_UTILE,
+                               AGXW_G17_JOB_PREWARM_UTILE) == 0u)
+        status = STATUS_INVALID_PARAMETER;
+    else if (AgxwDriverObject == NULL ||
+             (w->work = IoAllocateWorkItem((PDEVICE_OBJECT)AgxwDriverObject)) == NULL)
+        status = STATUS_INSUFFICIENT_RESOURCES;
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&w->ready, 1); /* an empty pool: every take misses */
+    if (!NT_SUCCESS(status))
+    {
+        (VOID)InterlockedExchange(&w->status, (LONG)status);
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_START, AGXW_G17_REASON_JOB_POOL, status, 0,
+                             agxw_g17_ddi_prewarm_detail(0, 0, 0, 0));
+        return;
+    }
+    AgxwG17PrewarmQueue(p);
+}
+
+VOID AgxwG17SessionPoolRefill(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+
+    if (p != NULL)
+        AgxwG17PrewarmQueue(p);
+}
+
+VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *Counters)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    KIRQL irql;
+
+    if (Counters == NULL)
+        return;
+    RtlZeroMemory(Counters, sizeof(*Counters));
+    Counters->PrewarmStatus = STATUS_DEVICE_NOT_READY;
+    if (p == NULL)
+        return;
+    Counters->Live = (ULONG)InterlockedCompareExchange(&p->prewarm.live, 0, 0);
+    Counters->LiveUs = (ULONG64)InterlockedCompareExchange64(&p->prewarm.live_us, 0, 0);
+    if (InterlockedCompareExchange(&p->prewarm.ready, 0, 0) == 0)
+        return;
+    Counters->PrewarmStatus = InterlockedCompareExchange(&p->prewarm.status, 0, 0);
+    KeAcquireSpinLock(&p->prewarm.lock, &irql);
+    Counters->Hits = p->prewarm.pool.hits;
+    KeReleaseSpinLock(&p->prewarm.lock, irql);
+}
+
+BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    struct agxw_g17_prewarm *w;
+
+    if (p == NULL)
+        return TRUE;
+    w = &p->prewarm;
+    (VOID)InterlockedExchange(&w->stop, 1);
+    for (ULONG ms = 0; ms < AGXW_G17_PREWARM_QUIESCE_MS; ms++)
+    {
+        LARGE_INTEGER delay;
+
+        if (InterlockedCompareExchange(&w->busy, 0, 0) == 0)
+            return TRUE;
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+            break;
+        delay.QuadPart = -10000ll; /* 1 ms */
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    return InterlockedCompareExchange(&w->busy, 0, 0) == 0;
 }
 
 /* Physically contiguous, 16 KiB aligned, zeroed, never freed. */

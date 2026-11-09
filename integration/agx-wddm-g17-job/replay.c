@@ -102,6 +102,10 @@ static struct
     uint8_t *gfx, *gfx_shadow;
     const uint8_t *pixels, *captured_deflake;
     const struct agxw_g17_bundle *bundle;
+    /* Item 86: every ops->allocate request while `record` is set, in order. */
+    int record;
+    uint32_t recorded;
+    struct agxw_g17_job_request log[AGXW_G17_JOB_PLAN_MAX + 16];
 } jm;
 
 static void expect(int ok, const char *fmt, ...)
@@ -1089,12 +1093,28 @@ static int job_allocate(void *c, uint32_t purpose, uint64_t bytes, struct agxw_g
     uint8_t *cpu;
     (void)c;
     jm.allocations++;
+    if (jm.record)
+    {
+        if (jm.recorded < sizeof(jm.log) / sizeof(jm.log[0]))
+            jm.log[jm.recorded] = (struct agxw_g17_job_request){purpose, 0, bytes};
+        jm.recorded++;
+    }
     if (jm.k.alloc_fail_at && jm.allocations == jm.k.alloc_fail_at)
         return -1;
     out->physical = phys_alloc(bytes, 100 + (int)purpose, &cpu);
     out->cpu = cpu;
     out->bytes = bytes;
     return 0;
+}
+/* Item 87: the WDDM allocator's shape -- a prewarmed block of exactly
+ * (purpose, bytes) when one is ready, else a live allocation. */
+static uint32_t pool_live;
+static int pool_allocate(void *c, uint32_t purpose, uint64_t bytes, struct agxw_g17_job_memory *out)
+{
+    if (agxw_g17_job_pool_take((struct agxw_g17_job_pool *)c, purpose, bytes, out) == 0)
+        return 0;
+    pool_live++;
+    return job_allocate(&jm, purpose, bytes, out);
 }
 static int32_t failing_table_allocate(void *c, uint32_t level, struct agxw_kernel_uat_page *out)
 {
@@ -2075,10 +2095,43 @@ int main(int argc, char **argv)
         check(start(&none4, NULL) == 0 && boot->running && device_vm(&ttb0, &ttb1, 0, 0) == 0,
               "device vm: startup reached RUNNING, client pages mapped in a 42/42 VM");
         vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
+        jm.record = 1, jm.recorded = 0;
         r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
+        jm.record = 0;
         check(r == 0 && job->published && job->external_vm && jm.doorbells == 1 &&
                   ld64(m.ttbs, X_CTX * 16) == 0 && job->trace.allocations > 0,
               "device vm: open translated against the client pages, built and installed; TTBAT untouched (items 80, 81; got %d)", r);
+        {
+            /* Item 86: what the WDDM prewarm makes is exactly what this open asked for. */
+            static struct agxw_g17_job_request plan[AGXW_G17_JOB_PLAN_MAX];
+            uint32_t n = agxw_g17_job_memory_plan(cmd.base.width_px, cmd.base.height_px, cmd.base.layers,
+                                                  cmd.base.utile_width_px, cmd.base.utile_height_px,
+                                                  plan, AGXW_G17_JOB_PLAN_MAX);
+            uint64_t total = 0;
+            int same = n != 0u && n == jm.recorded && n == job->trace.allocations &&
+                       cmd.base.width_px == AGXW_G17_JOB_PREWARM_WIDTH &&
+                       cmd.base.height_px == AGXW_G17_JOB_PREWARM_HEIGHT &&
+                       cmd.base.layers == AGXW_G17_JOB_PREWARM_LAYERS &&
+                       cmd.base.utile_width_px == AGXW_G17_JOB_PREWARM_UTILE &&
+                       cmd.base.utile_height_px == AGXW_G17_JOB_PREWARM_UTILE;
+            FILE *pf;
+            for (uint32_t i = 0; i < n && i < jm.recorded; i++)
+            {
+                same = same && plan[i].purpose == jm.log[i].purpose && plan[i].bytes == jm.log[i].bytes;
+                total += plan[i].bytes;
+            }
+            check(same && total == job->trace.allocated_bytes,
+                  "device vm: the open's ops->allocate sequence equals agxw_g17_job_memory_plan for the prewarm geometry, %u requests, %llu bytes (item 86)",
+                  n, (unsigned long long)total);
+            snprintf(path, sizeof(path), "%s/memory-plan.txt", argv[1]);
+            if ((pf = fopen(path, "w")) != NULL)
+            {
+                for (uint32_t i = 0; i < n; i++)
+                    fprintf(pf, "%u %u 0x%llx\n", i, plan[i].purpose, (unsigned long long)plan[i].bytes);
+                fprintf(pf, "total %u 0x%llx\n", n, (unsigned long long)total);
+                fclose(pf);
+            }
+        }
         d0 = jm.doorbells;
         check(agxw_g17_job_submit(job, NULL, 0, 0x99, NULL) == AGXW_G17_JOB_ERR_STATE && jm.doorbells == d0,
               "device vm: generation 1 refused until the owner publishes TTBAT (item 79)");
@@ -2107,6 +2160,77 @@ int main(int argc, char **argv)
             check(r2 == AGXW_G17_JOB_ERR_BUSY && job2->trace.allocations == 0 && !job2->published,
                   "device vm: a second session on slot 5 refused (BUSY) before any allocation (item 84; got %d)", r2);
         }
+        free(img);
+        jm.running = 0;
+    }
+    {
+        /* Item 87: the WDDM prewarm's pool serves the open. One USC block and
+         * the job list were never made (a prewarm still running, or a failed
+         * block): those two are allocated live, every made block is taken
+         * exactly once, nothing is zeroed a second time (ZEROED), and
+         * generation 1 still draws the Linux J813 image. */
+        struct jknobs none7 = {.split = 1};
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_vm vm;
+        struct agxw_g17_job_ops pool_ops;
+        struct agxw_g17_job_request q;
+        struct agxw_g17_job_memory spare;
+        static struct agxw_g17_job_pool pool;
+        uint64_t ttb0 = 0, ttb1 = 0, tag = 0;
+        uint8_t *img = malloc(AGXW_G17_TRIANGLE_BYTES);
+        uint32_t n, made = 0, skip_usc = 0, skip_list = 0;
+        int r;
+        triangle_uapi(&cmd);
+        job_ops.split_delay_us = 100;
+        check(start(&none7, NULL) == 0 && boot->running && device_vm(&ttb0, &ttb1, 0, 0) == 0,
+              "pooled open: startup reached RUNNING, client pages mapped");
+        n = agxw_g17_job_pool_init(&pool, AGXW_G17_JOB_PREWARM_WIDTH, AGXW_G17_JOB_PREWARM_HEIGHT,
+                                   AGXW_G17_JOB_PREWARM_LAYERS, AGXW_G17_JOB_PREWARM_UTILE,
+                                   AGXW_G17_JOB_PREWARM_UTILE);
+        for (uint32_t i = 0; i < n; i++)
+        {
+            struct agxw_g17_job_memory block;
+            if (!agxw_g17_job_pool_claim(&pool, i, &q))
+                continue;
+            if ((q.purpose == AGXW_G17_JOB_MEM_USC && q.bytes == 0x200000u && skip_usc++ == 0u) ||
+                (q.purpose == AGXW_G17_JOB_MEM_KERNEL && q.bytes == 0x4000u && skip_list++ == 0u) ||
+                job_allocate(&jm, q.purpose, q.bytes, &block) != 0)
+            {
+                agxw_g17_job_pool_publish(&pool, i, NULL);
+                continue;
+            }
+            agxw_g17_job_pool_publish(&pool, i, &block);
+            made++;
+        }
+        pool_ops = job_ops;
+        pool_ops.context = &pool;
+        pool_ops.allocate = pool_allocate;
+        pool_ops.flags |= AGXW_G17_JOB_ZEROED;
+        pool_live = 0;
+        vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
+        r = agxw_g17_job_open(job, boot, &pool_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
+        check(r == 0 && job->published && n != 0u && made == n - 2u && pool.hits == made &&
+                  pool.misses == 2u && pool_live == 2u && pool.ready == 0u &&
+                  job->trace.allocations == n,
+              "pooled open: %u of %u blocks from the pool, 2 live, none left ready (item 87; got %d)",
+              pool.hits, n, r);
+        check(agxw_g17_job_pool_take(&pool, AGXW_G17_JOB_MEM_USC, 0x200000u, &spare) != 0 &&
+                  pool.state[3] == AGXW_G17_POOL_TAKEN && agxw_g17_job_pool_claim(&pool, 3, &q) == 1 &&
+                  q.purpose == AGXW_G17_JOB_MEM_USC && q.bytes == 0x200000u &&
+                  agxw_g17_job_pool_claim(&pool, 3, &q) == 0,
+              "pooled open: a taken block is never handed out again; its slot can be refilled once");
+        agxw_g17_job_pool_publish(&pool, 3, NULL);
+        r = agxw_g17_boot_publish_context(boot, X_CTX, ttb0, ttb1);
+        if (r == 0)
+            r = agxw_g17_job_submit(job, NULL, 0, 0x77, NULL);
+        check(r == 0, "pooled open: the owner publishes TTBAT[5]; generation 1 submitted (got %d)", r);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x77 && m.violations == 0 && img &&
+                  xread(X_CTX, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
+                  !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES),
+              "pooled open: generation 1 retires and the client's pages hold the Linux J813 image (item 87)");
         free(img);
         jm.running = 0;
     }
