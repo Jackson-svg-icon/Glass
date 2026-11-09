@@ -662,6 +662,9 @@ if [[ -n $glslang ]]; then
     export PATH=${glslang:h}:$PATH
 fi
 export PKG_CONFIG_LIBDIR=$spirv_prefix/lib/pkgconfig
+# Wrap sources (zlib) come only from the pre-fetched, hash-pinned package cache;
+# with --wrap-mode=nodownload Meson verifies the wrap hash and never downloads.
+export MESON_PACKAGE_CACHE_DIR=${MESON_PACKAGE_CACHE_DIR:-$toolchains/meson-packagecache}
 
 args="-mno-ms-bitfields -DAGX_GPU_DIAG=$gpu_diag -iquote $port/overlay -include $port/overlay/ntagx_drm_compat.h -I$kmd/cores/kmd-uapi-core -I$kmd/cores/kmd-syncobj-core"
 # src/asahi/vulkan sources include the miniport contract too, and they are not
