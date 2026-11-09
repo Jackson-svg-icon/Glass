@@ -88,12 +88,14 @@ case $target in
         triple=aarch64-w64-mingw32
         cross_file=$port/cross-aarch64-windows.txt
         spirv_prefix=$toolchains/spirv-tools-aarch64-windows
+        dxheaders_prefix=$toolchains/directx-headers-aarch64-windows
         pe_machine=ARM64
         ;;
     x64)
         triple=x86_64-w64-mingw32
         cross_file=$port/cross-x86_64-windows.txt
         spirv_prefix=$toolchains/spirv-tools-x86_64-windows
+        dxheaders_prefix=$toolchains/directx-headers-x86_64-windows
         pe_machine=AMD64
         ;;
     *)
@@ -211,8 +213,14 @@ else
     native_tools=("$clc_native/bin/mesa_clc")
 fi
 
+# DirectX-Headers: src/vulkan/wsi/wsi_common_win32.cpp includes
+# <directx/d3d12.h> and <dxguids/dxguids.h> in every Windows build. With
+# --wrap-mode=nodownload Meson cannot fall back to the wrap, so the headers
+# come from a cross-installed prefix (toolchain MANIFEST.json item
+# directx-headers) found through pkg-config.
 for required in "$meson" "$ninja" "$readobj" "$objdump" "$strip" "$strings" \
     "$winpthread" "$spirv_prefix/lib/pkgconfig/SPIRV-Tools.pc" \
+    "$dxheaders_prefix/lib/pkgconfig/DirectX-Headers.pc" \
     "${native_tools[@]}"; do
     [[ -e $required ]] || { print -u2 "missing dependency: $required"; exit 2; }
 done
@@ -701,7 +709,7 @@ fi
 if [[ -n $glslang ]]; then
     export PATH=${glslang:h}:$PATH
 fi
-export PKG_CONFIG_LIBDIR=$spirv_prefix/lib/pkgconfig
+export PKG_CONFIG_LIBDIR=$spirv_prefix/lib/pkgconfig:$dxheaders_prefix/lib/pkgconfig
 # Wrap sources (zlib) come only from the pre-fetched, hash-pinned package cache;
 # with --wrap-mode=nodownload Meson verifies the wrap hash and never downloads.
 export MESON_PACKAGE_CACHE_DIR=${MESON_PACKAGE_CACHE_DIR:-$toolchains/meson-packagecache}
@@ -767,7 +775,13 @@ fi
 sed -e "s|[$]TOOLCHAINS|$toolchains|g" \
     -e "s|[$]NTAGX_KMD_UAPI_CORE|$kmd/cores/kmd-uapi-core|g" \
     -e "s|[$]NTAGX_WDDM_CONTRACT_CORE|$wddm_core|g" \
+    -e "s|^pkg_config_libdir = \\['\\([^']*\\)'\\]\$|pkg_config_libdir = ['\\1', '$dxheaders_prefix/lib/pkgconfig']|" \
     "$cross_file" > "$resolved_cross_file"
+rg -Fqx "pkg_config_libdir = ['$spirv_prefix/lib/pkgconfig', '$dxheaders_prefix/lib/pkgconfig']" \
+    "$resolved_cross_file" || {
+    print -u2 "cross file pkg_config_libdir does not name the DirectX-Headers prefix: $resolved_cross_file"
+    exit 3
+}
 
 configure_mesa() {
     # Mesa's asserts must be COMPILED OUT.  meson's default buildtype is
