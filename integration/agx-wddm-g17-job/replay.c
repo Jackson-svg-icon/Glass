@@ -612,6 +612,41 @@ static void fw_install_complete(void)
 
 /* ---- Firmware: draw ---------------------------------------------------------------------- */
 
+/* The driver objects at the J813-logged placements (USC blocks: X_USC_BLOCK0..). */
+static const struct
+{
+    uint64_t va, bytes;
+    int guards;
+} x_objects[] = {{X_USC_DIR, 0x400000, 2}, {X_FREELIST, 0x4000, 1}, {UINT64_C(0x1000400000), 0x80000, 2},
+                 {UINT64_C(0x1000488000), 0x80000, 2}, {UINT64_C(0x1000510000), 0x80000, 2},
+                 {X_PAGE_LIST, 0x1c000, 2}, {X_METRICS, 0x4000, 2}, {X_SCENE, 0x4000, 2},
+                 {X_DISCARD, 0x8000, 2}, {X_TARGET, 0x4000, 2}, {X_TPC, 0x4000, 2},
+                 {X_DEFLAKE, 0x4000, 2}, {X_TA_STATUS, 0x4000, 2}, {X_FRAGMENT_STATUS, 0x4000, 2},
+                 {X_AUX, 0x8000, 2}, {X_COMPUTE, 0x28000, 2}};
+#define X_OBJECTS (sizeof(x_objects) / sizeof(x_objects[0]))
+/* Item 90: what the GPU reads through TTBAT[5] at every doorbell: each driver
+ * object (and USC block) RW non-global with its guards unmapped, and the PB
+ * page-list/metrics firmware aliases on the same backing. */
+static int objects_reachable(void)
+{
+    int ok = 1;
+    for (size_t i = 0; i < X_OBJECTS; i++)
+    {
+        ok &= (x_objects[i].va & 0x7fff) == 0 &&
+              leaves(X_CTX, x_objects[i].va, (uint32_t)(x_objects[i].bytes / PAGE), X_LEAF_RW);
+        for (int g = 0; g < x_objects[i].guards; g++)
+            ok &= unmapped(X_CTX, x_objects[i].va + x_objects[i].bytes + (uint64_t)g * PAGE);
+    }
+    for (int k = 0; k < 19; k++)
+    {
+        uint64_t block = X_USC_BLOCK0 + (uint64_t)k * X_USC_BLOCK_STRIDE;
+        ok &= leaves(X_CTX, block, 128, X_LEAF_RW) && unmapped(X_CTX, block + 0x200000) &&
+              unmapped(X_CTX, block + 0x204000);
+    }
+    return ok && same_pa(0, X_PAGE_LIST_HIGH, X_CTX, X_PAGE_LIST, 7) &&
+           same_pa(0, X_METRICS_HIGH, X_CTX, X_METRICS, 1);
+}
+
 static void fw_check_user_vm(void)
 {
     uint64_t t0 = ld64(m.ttbs, X_CTX * 16), t1 = ld64(m.ttbs, X_CTX * 16 + 8);
@@ -656,24 +691,17 @@ static void fw_check_user_vm(void)
                !unmapped(X_CTX, UINT64_C(0x10000180000)) && !unmapped(X_CTX, UINT64_C(0x100002d8000)),
            "VDM stream, four programs, scissor and depth-bias arrays reachable via TTBAT[5]");
     {
-        struct
-        {
-            uint64_t va, bytes;
-            int guards;
-        } o[] = {{X_USC_DIR, 0x400000, 2}, {X_FREELIST, 0x4000, 1}, {x_pb_blocks[0], 0x80000, 2},
-                 {x_pb_blocks[1], 0x80000, 2}, {x_pb_blocks[2], 0x80000, 2}, {X_PAGE_LIST, 0x1c000, 2},
-                 {X_METRICS, 0x4000, 2}, {X_SCENE, 0x4000, 2}, {X_DISCARD, 0x8000, 2},
-                 {X_TARGET, 0x4000, 2}, {X_TPC, 0x4000, 2}, {X_DEFLAKE, 0x4000, 2},
-                 {X_TA_STATUS, 0x4000, 2}, {X_FRAGMENT_STATUS, 0x4000, 2}, {X_AUX, 0x8000, 2},
-                 {X_COMPUTE, 0x28000, 2}};
         ok = 1;
-        for (size_t i = 0; i < sizeof(o) / sizeof(o[0]); i++)
+        for (size_t i = 0; i < X_OBJECTS; i++)
         {
-            ok &= (o[i].va & 0x7fff) == 0 && leaves(X_CTX, o[i].va, (uint32_t)(o[i].bytes / PAGE), X_LEAF_RW);
-            for (int g = 0; g < o[i].guards; g++)
-                ok &= unmapped(X_CTX, o[i].va + o[i].bytes + (uint64_t)g * PAGE);
+            ok &= (x_objects[i].va & 0x7fff) == 0 &&
+                  leaves(X_CTX, x_objects[i].va, (uint32_t)(x_objects[i].bytes / PAGE), X_LEAF_RW);
+            for (int g = 0; g < x_objects[i].guards; g++)
+                ok &= unmapped(X_CTX, x_objects[i].va + x_objects[i].bytes + (uint64_t)g * PAGE);
         }
-        expect(ok, "driver objects at the J813-logged placements: RW non-global, 0x8000-aligned, guards unmapped");
+        expect(ok && x_objects[2].va == x_pb_blocks[0] && x_objects[3].va == x_pb_blocks[1] &&
+                   x_objects[4].va == x_pb_blocks[2],
+               "driver objects at the J813-logged placements: RW non-global, 0x8000-aligned, guards unmapped");
     }
     {
         uint64_t blocks[19];
@@ -897,6 +925,9 @@ static void fw_check_next(uint32_t gen)
     }
     expect(k32(X_SIGNALS + 0x4000 + 40) == stamp - 0x100 && k32(X_SIGNALS + 0x4000 + 44) == stamp - 0x100,
            "generation %u: stamps only from firmware, both still the previous generation's (item 89)", gen);
+    expect(objects_reachable(),
+           "generation %u: every driver object (and USC block) at its placement through TTBAT[5], RW with "
+           "guards unmapped; PB page-list/metrics aliases on the same backing (item 90)", gen);
     for (int i = 0; i < 16; i++)
         a5 &= region_is(X_CTX, X_PIXELS + (uint64_t)i * PAGE, PAGE, 0xa5);
     if (jm.no_refill)
@@ -1506,7 +1537,7 @@ static int arrays_equal32(const uint32_t *a, const uint32_t *b, int n)
 }
 
 /* ---- Items 78-83: a device VM owned by the harness (as VidMm + the WDDM device would) ---- */
-static struct agxw_kernel_uat_mapper dev_mapper;
+static struct agxw_kernel_uat_mapper dev_mapper, dev_mapper_b;
 static struct ntasi_agx_uat_path_snapshot dev_journal[64];
 static void triangle_uapi(struct agxw_g17_uapi_cmd_render *c)
 {
@@ -1526,9 +1557,10 @@ static void triangle_uapi(struct agxw_g17_uapi_cmd_render *c)
     c->base.isp_bgobjdepth = 0x3f800000u;
     c->bg_rsrc_spec_hi = c->bg_partial_rsrc_spec_hi = 0xffff8000u;
 }
-/* Build a 42/42 VM and map the bundle's pages into it as a client would
- * (skipping `skip_va`, adding one extra RW page at `extra_va`). */
-static int device_vm(uint64_t *ttb0, uint64_t *ttb1, uint64_t skip_va, uint64_t extra_va)
+/* Build a 42/42 VM in `mapper` and map the bundle's pages into it as a client
+ * would (skipping `skip_va`, adding one extra RW page at `extra_va`). */
+static int device_vm_on(struct agxw_kernel_uat_mapper *mapper, uint64_t *ttb0, uint64_t *ttb1,
+                        uint64_t skip_va, uint64_t extra_va)
 {
     static const struct ntasi_agx_uat_prot ro = {1, 2, 0, 0, 2, 0, 1}, rw = {1, 2, 1, 0, 2, 0, 1};
     struct ntasi_agx_uat_params geometry = {42, 42};
@@ -1539,9 +1571,9 @@ static int device_vm(uint64_t *ttb0, uint64_t *ttb1, uint64_t skip_va, uint64_t 
         return -1;
     root.physical_address = r.physical, root.cpu_cookie = (uint64_t)(uintptr_t)r.cpu, root.platform_cookie = r.physical;
     empty.physical_address = e.physical, empty.cpu_cookie = (uint64_t)(uintptr_t)e.cpu, empty.platform_cookie = e.physical;
-    memset(&dev_mapper, 0, sizeof(dev_mapper));
-    agxw_kernel_uat_init(&dev_mapper, &boot->config.uat_ops);
-    if (agxw_kernel_uat_configure_geometry(&dev_mapper, &root, &empty, UINT64_C(0x4000),
+    memset(mapper, 0, sizeof(*mapper));
+    agxw_kernel_uat_init(mapper, &boot->config.uat_ops);
+    if (agxw_kernel_uat_configure_geometry(mapper, &root, &empty, UINT64_C(0x4000),
                                            (UINT64_C(1) << 42) - UINT64_C(0x8000), &geometry) != 0)
         return -2;
     for (uint32_t i = 0; i < bundle.page_count;)
@@ -1571,7 +1603,7 @@ static int device_vm(uint64_t *ttb0, uint64_t *ttb1, uint64_t skip_va, uint64_t 
             memcpy(page.cpu + (size_t)k * PAGE, data, PAGE);
             pages[k] = page.physical + (uint64_t)k * PAGE;
         }
-        if (agxw_kernel_uat_map_pages(&dev_mapper, va, pages, n, flags == AGXW_G17_BUNDLE_RO ? &ro : &rw,
+        if (agxw_kernel_uat_map_pages(mapper, va, pages, n, flags == AGXW_G17_BUNDLE_RO ? &ro : &rw,
                                       dev_journal, 64) != 0)
             return -5;
         i += n;
@@ -1579,12 +1611,59 @@ static int device_vm(uint64_t *ttb0, uint64_t *ttb1, uint64_t skip_va, uint64_t 
     if (extra_va != 0)
     {
         if (job_allocate(&jm, AGXW_G17_JOB_MEM_BUNDLE, PAGE, &page) != 0 ||
-            agxw_kernel_uat_map_pages(&dev_mapper, extra_va, &page.physical, 1, &rw, dev_journal, 64) != 0)
+            agxw_kernel_uat_map_pages(mapper, extra_va, &page.physical, 1, &rw, dev_journal, 64) != 0)
             return -6;
     }
     *ttb0 = r.physical | 1u | ((uint64_t)X_CTX << 48);
     *ttb1 = e.physical | 1u | ((uint64_t)X_CTX << 48);
     return 0;
+}
+static int device_vm(uint64_t *ttb0, uint64_t *ttb1, uint64_t skip_va, uint64_t extra_va)
+{
+    return device_vm_on(&dev_mapper, ttb0, ttb1, skip_va, extra_va);
+}
+/* Item 90: read `n` bytes at `va` through a VM's own root (not TTBAT). */
+static int vm_read(uint64_t ttb0, uint64_t va, uint8_t *out, size_t n)
+{
+    for (size_t done = 0; done < n; done += PAGE)
+    {
+        uint64_t pa, pte;
+        uint8_t *cpu;
+        if (walk(ttb0 & PA_MASK, va + done, &pa, &pte) || !(cpu = pa_cpu(pa)))
+            return -1;
+        memcpy(out + done, cpu, n - done < PAGE ? n - done : PAGE);
+    }
+    return 0;
+}
+/* Item 90: every driver object page of the model's list translates to the same
+ * physical page through both roots, with the same RW leaf. */
+static int same_objects(uint64_t ttb_a, uint64_t ttb_b)
+{
+    int ok = 1;
+    for (size_t i = 0; i <= X_OBJECTS; i++)
+    {
+        uint64_t va = i < X_OBJECTS ? x_objects[i].va : X_USC_BLOCK0;
+        uint64_t bytes = i < X_OBJECTS ? x_objects[i].bytes : 19u * X_USC_BLOCK_STRIDE;
+        for (uint64_t off = 0; off < bytes; off += PAGE)
+        {
+            uint64_t pa, pb, ta, tb;
+            int ra = walk(ttb_a & PA_MASK, va + off, &pa, &ta), rb = walk(ttb_b & PA_MASK, va + off, &pb, &tb);
+            if (i == X_OBJECTS && (off % X_USC_BLOCK_STRIDE) >= 0x200000)
+                ok &= ra != 0 && rb != 0; /* USC block guards */
+            else
+                ok &= ra == 0 && rb == 0 && pa == pb && (ta & ~PA_MASK) == X_LEAF_RW && ta == tb;
+        }
+    }
+    return ok;
+}
+static uint64_t retag(uint64_t ttb, uint32_t ctx)
+{
+    return (ttb & ~(UINT64_C(0xffff) << 48)) | ((uint64_t)ctx << 48);
+}
+static int unmapped_in(struct agxw_kernel_uat_mapper *mapper, uint64_t va)
+{
+    uint64_t pa = 0, pte = 0;
+    return agxw_kernel_uat_translate(mapper, va, &pa, &pte) == NTASI_AGX_UAT_ERR_UNMAPPED;
 }
 
 int main(int argc, char **argv)
@@ -2325,6 +2404,103 @@ int main(int argc, char **argv)
         check(r == AGXW_G17_JOB_SERVICE_RETIRED && job->generation == 2 && !job->faulted && !boot->faulted &&
                   boot->running && m.violations == 0,
               "stamps: both submits retired on the device VM, no fault, no model violation (item 89)");
+        jm.running = 0;
+        job_ops.split_delay_us = 0;
+    }
+    {
+        /* Item 90 (render-start A11, boot 98): successive devices in one boot,
+         * as the WDDM path drives them. Device A (slot 5) opens, submits and
+         * retires; DestroyDevice redirects TTBAT[5] to A's empty root and
+         * retains the job. A device on another slot may not open a second
+         * graph (boot 98: MAPPING at JOB_GRAPH after 37 pool blocks). Device B
+         * takes the retired session over on slot 5: its owner publishes B's
+         * roots, the job aliases its objects into B, and B's own command draws
+         * into B's pages, twice. Split with the WDDM 1000 us settle. */
+        struct jknobs k90 = {.split = 1};
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_vm vma, vmb, vm6;
+        uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0, tag = 0;
+        uint8_t *img = malloc(AGXW_G17_TRIANGLE_BYTES), *was_a = malloc(AGXW_G17_TRIANGLE_BYTES);
+        int r, d0, a0k, ready;
+        triangle_uapi(&cmd);
+        job_ops.split_delay_us = 1000;
+        check(start(&k90, NULL) == 0 && boot->running && device_vm(&a0, &a1, 0, 0) == 0 &&
+                  device_vm_on(&dev_mapper_b, &b0, &b1, 0, 0) == 0 && img && was_a,
+              "handoff: startup reached RUNNING; client pages mapped in VM A and in VM B");
+        vma.mapper = &dev_mapper, vma.context = X_CTX, vma.ttb0 = a0, vma.ttb1 = a1;
+        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vma, &cmd, sizeof(cmd));
+        if (r == 0)
+            r = agxw_g17_boot_publish_context(boot, X_CTX, a0, a1);
+        if (r == 0)
+            r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xa1, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0xa1 && job->generation == 1 &&
+                  vm_read(a0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
+                  !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES) && m.violations == 0,
+              "handoff: VM A opens, submits and retires generation 1; A's pages hold the Linux J813 image (got %d)", r);
+        memcpy(was_a, img, AGXW_G17_TRIANGLE_BYTES);
+        /* DestroyDevice A (render-start F3): the job's slot names A's empty root. */
+        r = agxw_g17_boot_redirect_context(boot, X_CTX, a1, a1);
+        ready = agxw_g17_job_handoff_ready(job);
+        check(r == 0 && ready == 1 && ld64(m.ttbs, X_CTX * 16) == a1,
+              "handoff: device A destroyed: TTBAT[5] redirected to A's empty root, the retired session is ready to hand over");
+        /* Boot 98's second device: a fresh slot (6) and a second open. */
+        vm6.mapper = &dev_mapper_b, vm6.context = 6, vm6.ttb0 = retag(b0, 6), vm6.ttb1 = retag(b1, 6);
+        a0k = jm.allocations, d0 = jm.doorbells;
+        r = agxw_g17_job_open(job2, boot, &job_ops, jm.gfx, &vm6, &cmd, sizeof(cmd));
+        check(r == AGXW_G17_JOB_ERR_BUSY && job2->trace.failed_stage == AGXW_G17_JOB_STAGE_JOB_GRAPH &&
+                  job2->trace.detail == (AGXW_G17_JOB_GRAPH_OWNED | 1u) && job2->trace.allocations == 0 &&
+                  jm.allocations == a0k && jm.doorbells == d0 && !job2->published &&
+                  unmapped_in(&dev_mapper_b, X_USC_DIR) && unmapped_in(&dev_mapper_b, x_pb_blocks[0]) &&
+                  m.violations == 0,
+              "handoff: a second open (slot 6) refused BUSY at JOB_GRAPH, detail 0x900001 (slot 5 holds the graph), "
+              "before any allocation; nothing mapped into its VM (boot 98: MAPPING at JOB_GRAPH after 37 blocks; "
+              "got %d, stage %u, detail 0x%llx, %u allocations)",
+              r, job2->trace.failed_stage, (unsigned long long)job2->trace.detail, job2->trace.allocations);
+        r = agxw_g17_job_rebind(job, &vm6);
+        check(r == AGXW_G17_JOB_ERR_ARGUMENT && job->vm == &dev_mapper && job->handoffs == 0 &&
+                  unmapped_in(&dev_mapper_b, X_USC_DIR),
+              "handoff: B on slot 6 refused (the queues and descriptors name slot 5), nothing mapped (got %d)", r);
+        /* B's owner publishes B in the job's slot (SetRootPageTable replaces the redirect). */
+        vmb.mapper = &dev_mapper_b, vmb.context = X_CTX, vmb.ttb0 = b0, vmb.ttb1 = b1;
+        r = agxw_g17_boot_replace_context(boot, X_CTX, b0, b1);
+        if (r == 0)
+            r = agxw_g17_job_rebind(job, &vmb);
+        check(r == 0 && job->vm == &dev_mapper_b && job->handoffs == 1 && job->needs_command &&
+                  job->trace.ttbat[0] == b0 && job->trace.ttbat[1] == b1 && same_objects(a0, b0) &&
+                  objects_reachable() && jm.doorbells == d0 && m.violations == 0,
+              "handoff: B on slot 5: every driver object aliased at its VA, backing and RW leaf, guards unmapped, "
+              "PB aliases on the same backing; no doorbell, nothing firmware-visible written (got %d)", r);
+        r = agxw_g17_job_rebind(job, &vmb);
+        check(r == AGXW_G17_JOB_ERR_ARGUMENT && job->handoffs == 1, "handoff: rebinding the bound VM is refused (got %d)", r);
+        check(agxw_g17_job_submit(job, NULL, 0, 0xb0, NULL) == AGXW_G17_JOB_ERR_STATE && jm.doorbells == d0,
+              "handoff: B's first generation needs B's command (A's addresses would be read in B's VM)");
+        check(vm_read(b0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 && img[0] == 0xa5 &&
+                  img[AGXW_G17_TRIANGLE_BYTES - 1] == 0xa5,
+              "handoff: B's output pages hold the bundle's 0xa5 before its draw");
+        for (uint32_t gen = 2; gen <= 3u; gen++)
+        {
+            jm.no_refill = gen == 3u; /* generation 2: B's pages are still 0xa5 */
+            r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xb0u + gen, NULL);
+            if (r == 0)
+                while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                    agxw_g17_boot_sleep(boot, 1000);
+            check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0xb0u + gen && job->generation == gen &&
+                      !job->needs_command && ld64(m.ttbs, X_CTX * 16) == b0 &&
+                      ld64(m.ttbs, X_CTX * 16 + 8) == b1 && !job->faulted && !boot->faulted &&
+                      m.violations == 0,
+                  "handoff: VM B generation %u (B's command) retired on slot 5, TTBAT[5] still B's (got %d)", gen, r);
+            check(vm_read(b0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
+                      !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES) &&
+                      vm_read(a0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
+                      !memcmp(img, was_a, AGXW_G17_TRIANGLE_BYTES),
+                  "handoff: generation %u drew the Linux J813 image into B's pages; A's pages untouched", gen);
+        }
+        jm.no_refill = 0;
+        free(img);
+        free(was_a);
         jm.running = 0;
         job_ops.split_delay_us = 0;
     }

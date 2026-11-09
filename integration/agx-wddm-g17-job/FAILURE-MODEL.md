@@ -494,6 +494,53 @@ expected.
     0x100, +0x8ba/+0x2154 the queue. TA +0x8fe/+0x906 and fragment
     +0x2198/+0x21a0 must point at graph TIMESTAMPS and TIMESTAMPS + 8.
 
+## Successive devices in one boot (0.19.12.0, after boot 98)
+
+Boot 98 ran the D3DKMT client twice (render-start A11). The first device
+(slot 5) drew a Linux-matching image; DestroyDevice redirected TTBAT[5] to
+its empty root and retained the job. The second device got slot 6, and its
+first submit opened a second session. That open took 37 pool blocks and
+mapped its user objects, then `map_kernel` in `build_job_graph` found
+JOB_HIGH already mapped: MAPPING at JOB_GRAPH (the journal keeps 24 bits of
+the detail, and 0xfffffc20c1000000 ends in zeros). The graph, signals,
+queues, job list and SKSM rings sit at fixed kernel VAs; queues 10/11, PB
+slot 0 and UMA slot 1 are fixed; install expects the CL_2 ring at 0 and
+queues 10/11 unregistered. All of it stays with the first session until
+reboot. Moving the VAs alone would have failed at attach (PB/UMA slot busy)
+or, past publication, at install, which faults the session.
+
+90. Open a second job graph in a boot, or hand the retired one to another
+    VM in a way the firmware can see. `agxw_g17_job_open` refuses BUSY at
+    JOB_GRAPH (detail 0x900000 | claimed contexts >> 5) before allocating
+    anything when JOB_HIGH, QUEUE_HIGH or ENTRY_HIGH has a leaf. The next
+    device takes the retired session over instead, as Linux e50ba38 does
+    (resources.rs `hand_off_application`, graphics_job.rs `rebind_vm`,
+    m5_context.rs `rebind`: "keeping the context number").
+    `agxw_g17_job_rebind`:
+    - runs only when `agxw_g17_job_handoff_ready`: published, the last
+      generation retired with every retirement condition, nothing in
+      flight, not faulted, the boot running;
+    - keeps the job's context. The installed channel configs, the
+      descriptors and the SKSM entries name it, so another slot is
+      ARGUMENT;
+    - checks that every page and guard page of every driver object is free
+      in the new VM before mapping any (MAPPING otherwise, nothing mapped).
+      Then it maps each object at its VA, with its backing and RW leaf, and
+      verifies the leaves. Nothing firmware-visible is written, freed or
+      remapped;
+    - makes the next generation carry the new VM's command. NULL is STATE:
+      the old command names the old VM's client memory. Every generation
+      also checks that TTBAT[context] names the bound VM (STATE otherwise;
+      item 79, now for every generation).
+
+    The firmware then sees what a same-VM generation N+1 sees, except
+    TTBAT[context]'s root. Residual: the new VM inherits the old one's
+    driver scratch (PB, USC pool, target memory) without zeroing, as Linux
+    aliases its PB/USC pools. The driver range is not client-mappable
+    (render-start F1a), but a client's shaders run in that VM. The target
+    memory keeps the first command's size; another size is refused (item
+    75).
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -561,5 +608,6 @@ firmware model and injects one fault per case. Item -> case:
 | 87 | pooled open: a pool from the plan with one USC block and the job list unmade serves 39 blocks, 2 go live, none is left ready or handed out twice; with `AGXW_G17_JOB_ZEROED` generation 1 still draws the Linux J813 image |
 | 88 | device vm, split: at submit the probe sees only the TA record out (producer 3, consumers 2), nothing stamped, and leaves the job byte-identical; once the fragment record is out, the TA timed and not yet stamped; at retirement every retirement condition, the render-start A9 "done" detail 0x040404444444a8f3, and the FINAL snapshot refreshed |
 | 89 | stamps (device VM, the translated M5 payload, split with a 1000 us settle, first two submits): at each submit the published descriptors name signals STAMPS_A + 10/11 * 4 with generation x 0x100 (0x100, then 0x200 after re-translating) and the TA end at TIMESTAMPS + 8, and the probe expects that value; the model then retires the TA as boot 97 showed (outer at the head, TA pointers moved, TA end landed, scheduler 1/1, stamps still the previous generation's; for generation 1 the probe packs to boot 97's detail 0x030303444111922c); the very next service call publishes the fragment record; completion reads the stamps the model wrote through the descriptors' own targets and values. `run.py` mutation runs, each failing this case: the stamp wait restored (stalls at 200000 polls with the TA retired, boot 97's shape), the first submit encoding generation 0's stamp (caught by the core check, and with it disabled by completion), the TA end timestamp moved (with the core check disabled: the split rule never holds) |
+| 90 | handoff (device VMs A then B, split with a 1000 us settle): A opens on slot 5, submits and retires; TTBAT[5] is redirected to A's empty root (A destroyed); a second open on slot 6 is refused BUSY at JOB_GRAPH (detail 0x900001) with nothing allocated or mapped; B on slot 6 is refused; B's owner replaces TTBAT[5] and the job rebinds to B (every object at the same VA, PA and RW leaf through both roots, PB aliases on the same backing, no doorbell); a NULL command is refused; B's command draws generations 2 and 3 into B's pages (0xa5 before, the Linux J813 image after) and A's pages stay untouched. The model checks every driver object through TTBAT[5] at every generation-N doorbell. `run.py` mutation runs, each failing this case: the second open not refused (boot 98: MAPPING at JOB_GRAPH after the objects were allocated and mapped), a rebind that aliases nothing, a rebind onto another slot |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

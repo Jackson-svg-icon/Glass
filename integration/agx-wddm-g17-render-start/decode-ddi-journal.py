@@ -41,7 +41,8 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           19: "PLAN_REFUSED", 20: "SHADOW_LEASE", 21: "RETAINED", 22: "QUEUE_FULL",
           23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT", 26: "DRIVER_RANGE_SKIP",
           27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY",
-          31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED", 34: "STALL"}
+          31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED", 34: "STALL",
+          35: "HANDOFF"}
 # FENCE_REFUSED status (enum agxw_g17_fence_refusal) and what detail's high word is.
 FENCE_REFUSAL = {1: ("STALE", "last_completed"), 2: ("REPEATED", "newest_accepted"),
                  3: ("HELD", "behind_g17_fence"), 4: ("SUBSUMED", "last_completed")}
@@ -163,6 +164,13 @@ def detail_text(ddi, reason, detail, status=0, where=0):
         return f"reserved_base=0x{detail:x}"
     if reason == 30:  # F3
         return f"pending={detail >> 32} inflight_fence={detail & 0xFFFFFFFF}"
+    if reason == 35 and ddi == 3:  # A11: a retained job taken over with its slot
+        return f"retained_record={detail >> 32} generation={detail & 0xFFFFFFFF}"
+    if reason == 35 and status == 0:  # A11: the rebind at the first submit
+        return (f"driver_objects={detail >> 48} handoffs={(detail >> 32) & 0xFFFF} "
+                f"elapsed_us={detail & 0xFFFFFFFF}")
+    if reason == 35:  # A11: refused; job->handoff_detail (VA, or check)
+        return f"handoff_detail=0x{detail:x}"
     if ddi == 4 and reason == 21:
         return f"destroy_action=0x{detail >> 32:x} retained_slot={detail & 0xFFFFFFFF}"
     if ddi == 5 and (detail >> 56) in (1, 2):  # F4: context private detail

@@ -384,6 +384,11 @@ struct agxw_g17_job {
     struct agxw_g17_render_parameters next_profile; /* the reference profile, per translation */
     struct agxw_g17_render_controls next_profile_controls;
     uint64_t next_usc_required[2];
+    /* Item 90: hand-offs to later device VMs (agxw_g17_job_rebind). */
+    uint32_t handoffs;
+    uint8_t needs_command; /* the next generation must bring its own command */
+    uint8_t reserved_handoff[3];
+    uint64_t handoff_detail; /* why the last rebind was refused (VA or check), else 0 */
 };
 
 enum agxw_g17_job_phase {
@@ -492,6 +497,33 @@ int agxw_g17_job_pool_take(struct agxw_g17_job_pool *pool, uint32_t purpose, uin
 int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
                       const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes);
+
+/* Item 90 (render-start FAILURE-MODEL.md A11, boot 98): one job graph per
+ * boot. Its kernel VAs (graph, signals, queues, job list, SKSM rings and
+ * their lower aliases), queues 10/11 and PB/UMA descriptor slots are fixed
+ * and stay with the firmware until reboot. A second agxw_g17_job_open while
+ * they are taken is refused (ERR_BUSY, stage JOB_GRAPH, detail
+ * AGXW_G17_JOB_GRAPH_OWNED | the claimed contexts >> 5) before anything is
+ * allocated; a later device takes the retired session over instead
+ * (Linux resources.rs hand_off_application, graphics_job.rs rebind_vm). */
+#define AGXW_G17_JOB_GRAPH_OWNED UINT64_C(0x900000)
+/* 1 when a device-VM session can be handed to another VM now: published,
+ * its last generation retired with every retirement condition, nothing in
+ * flight, not faulted, the boot running. Reads shared words only. */
+int agxw_g17_job_handoff_ready(struct agxw_g17_job *job);
+/* Hand the retired session to `vm`: same context (the queues, channel
+ * configs and descriptors name it), so vm->context must be the job's and
+ * its owner publishes TTBAT[context] = (vm->ttb0, vm->ttb1) itself. Every
+ * driver object is aliased into `vm` at its own VA, backing and protection
+ * (with its guard pages left unmapped): the firmware sees the same job, only
+ * TTBAT[context]'s root changed. Nothing firmware-visible is written, freed
+ * or remapped. Refusals: ERR_ARGUMENT (another context, a bad mapper or
+ * ttb), ERR_STATE (not handoff-ready), ERR_MAPPING (the VM already maps a
+ * page or guard page an object needs: nothing mapped; or a mapping failed:
+ * what was mapped stays, the caller breaks that VM). job->handoff_detail says
+ * where. On success the next generation must carry a command (submit with
+ * NULL is ERR_STATE) and submit checks TTBAT[context] names the new VM. */
+int agxw_g17_job_rebind(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm);
 
 /* Items 71-77, the WDDM path. Publish the next generation and return
  * without waiting: `command` (NULL repeats the previous one) is translated

@@ -75,6 +75,10 @@ typedef struct _AGXW_G17R_VM {
     BOOLEAN Inflight;
     BOOLEAN Retained;   /* a destroyed device's job (slot >= AGXW_VM_CONTEXT_COUNT) */
     BOOLEAN Redirected; /* TTBAT names the empty root: VidMm's root may be freed */
+    /* A11: this device took a retained job over at CreateDevice (with its
+     * TTBAT slot); the job is rebound to this VM at the first submit. */
+    BOOLEAN HandOff;
+    ULONG HandOffFrom; /* the retained record it came from, reused at destroy */
     UINT InflightFence;
     HANDLE Process;     /* the device's KMD process (VidMm root owner) */
     uint64_t EmptyRoot;
@@ -446,6 +450,26 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
 
+/* A11: a retained job session the next device can take over: idle, healthy,
+ * its last generation retired (agxw_g17_job_handoff_ready), no fence left. One
+ * graph exists per boot (job item 90), so at most one record qualifies.
+ * JobBroken / Stale describe the old VM (its mappings or root), not the job:
+ * the next device gets fresh aliases under its own root. */
+static ULONG AgxwG17rFindHandOffLocked(AGXW_G17R_STATE *St)
+{
+    for (ULONG v = AGXW_VM_CONTEXT_COUNT; v < AGXW_VM_CONTEXT_COUNT + St->NextRetained; v++)
+    {
+        AGXW_G17R_VM *r = &St->Vm[v];
+
+        if (r->Retained && r->Job != NULL && r->Context != 0u && !r->Inflight &&
+            r->PendingCount == 0u &&
+            (St->ContextsRetained & (UINT64_C(1) << r->Context)) != 0u &&
+            agxw_vm_g17_fence_live(&St->Fences, v) == 0u && agxw_g17_job_handoff_ready(r->Job))
+            return v;
+    }
+    return 0;
+}
+
 static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
                                 const struct agxw_vm_description *Description)
 {
@@ -455,6 +479,7 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
     PUCHAR emptyCpu;
     uint64_t emptyRoot, busy;
     uint32_t ctx;
+    ULONG from;
 
     if (st == NULL || VmId == 0u || VmId >= AGXW_VM_CONTEXT_COUNT || Description == NULL)
         return -1;
@@ -471,13 +496,25 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
                        STATUS_DEVICE_HARDWARE_ERROR, AGXW_G17R_WHERE(VmId, 0, 0), 0);
         return -3;
     }
-    busy = st->ContextsBusy | st->ContextsRetained | st->Boot->job_contexts;
-    ctx = agxw_vm_g17_pick_context(busy);
-    if (ctx == 0u)
+    /* A11 (boot 98): the job graph, queues 10/11 and PB/UMA slots are fixed
+     * and retained, so a second job cannot be opened. A retired one moves to
+     * this device with its TTBAT slot: its queues, channel configs and
+     * descriptors name that context. */
+    from = AgxwG17rFindHandOffLocked(st);
+    if (from != 0u)
     {
-        AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_CONTEXT_RANGE,
-                       STATUS_INSUFFICIENT_RESOURCES, AGXW_G17R_WHERE(VmId, 0, 0), busy);
-        return -4;
+        ctx = st->Vm[from].Context;
+    }
+    else
+    {
+        busy = st->ContextsBusy | st->ContextsRetained | st->Boot->job_contexts;
+        ctx = agxw_vm_g17_pick_context(busy);
+        if (ctx == 0u)
+        {
+            AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_CONTEXT_RANGE,
+                           STATUS_INSUFFICIENT_RESOURCES, AGXW_G17R_WHERE(VmId, 0, 0), busy);
+            return -4;
+        }
     }
     emptyRoot = vm->EmptyRoot;
     emptyCpu = vm->EmptyRootCpu;
@@ -497,6 +534,31 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
     vm->Context = ctx;
     vm->Process = (HANDLE)(ULONG_PTR)Description->process_cookie;
     vm->Assigned = TRUE;
+    if (from != 0u)
+    {
+        /* The job and its per-job buffers move here; the record keeps its
+         * empty root and mapper (TTBAT[ctx] still names that root until this
+         * device's SetRootPageTable) and is reused when this device goes. */
+        AGXW_G17R_VM *r = &st->Vm[from];
+
+        vm->Job = r->Job;
+        vm->Pending = r->Pending;
+        vm->Objects = r->Objects;
+        vm->CheckPages = r->CheckPages;
+        vm->CheckJournal = r->CheckJournal;
+        vm->HandOff = TRUE;
+        vm->HandOffFrom = from;
+        r->Job = NULL;
+        r->Pending = NULL;
+        r->Objects = NULL;
+        r->CheckPages = NULL;
+        r->CheckJournal = NULL;
+        r->ObjectCount = 0;
+        st->ContextsRetained &= ~(UINT64_C(1) << ctx);
+        AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_HANDOFF, STATUS_SUCCESS,
+                       AGXW_G17R_WHERE(VmId, ctx, 0),
+                       ((ULONGLONG)from << 32) | vm->Job->generation);
+    }
     st->ContextsBusy |= UINT64_C(1) << ctx;
     AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS,
                    AGXW_G17R_WHERE(VmId, ctx, 0), Description->pasid);
@@ -597,15 +659,20 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
         /* Fix 2: the job, its tables, its empty root and its fences move to a
          * retained slot the poll keeps servicing. The TTBAT slot is never
          * handed out again. Nothing is freed. */
-        ULONG slot = AGXW_VM_CONTEXT_COUNT + st->NextRetained;
+        /* A11: a job this device took over goes back to the record it came
+         * from, so successive devices do not use up the 64 records. */
+        ULONG slot = vm->HandOffFrom != 0u ? vm->HandOffFrom : AGXW_VM_CONTEXT_COUNT + st->NextRetained;
 
         st->ContextsRetained |= UINT64_C(1) << ctx;
-        if (st->NextRetained < AGXW_G17R_RETAINED)
+        if (vm->HandOffFrom != 0u || st->NextRetained < AGXW_G17R_RETAINED)
         {
-            st->NextRetained++;
+            if (vm->HandOffFrom == 0u)
+                st->NextRetained++;
             st->Vm[slot] = *vm;
             st->Vm[slot].Retained = TRUE;
             st->Vm[slot].Assigned = FALSE;
+            st->Vm[slot].HandOff = FALSE;
+            st->Vm[slot].HandOffFrom = 0;
             (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, slot);
             AgxwG17rSyncOutstanding(st); /* A9: a relocated head keeps its clock */
         }
@@ -803,16 +870,20 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
     /* First publication must find the slot empty; this VM's own later root
-     * moves replace it (VidMm owns the root, TTBAT must follow it). */
-    result = vm->Published ? agxw_g17_boot_replace_context(st->Boot, vm->Context, ttb0, ttb1)
-                           : agxw_g17_boot_publish_context(st->Boot, vm->Context, ttb0, ttb1);
+     * moves replace it (VidMm owns the root, TTBAT must follow it). A11: a
+     * slot taken over with a retained job names the previous device's empty
+     * root (F3) and is replaced from the start. */
+    result = (vm->Published || vm->HandOff)
+                 ? agxw_g17_boot_replace_context(st->Boot, vm->Context, ttb0, ttb1)
+                 : agxw_g17_boot_publish_context(st->Boot, vm->Context, ttb0, ttb1);
     if (result != 0)
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PUBLISH_FAILED, result,
                        where, ttb0);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    if (vm->Published && vm->Job != NULL && !vm->Stale)
+    /* A job not yet rebound to this VM has nothing under its tables. */
+    if (vm->Published && vm->Job != NULL && !vm->Stale && !vm->HandOff)
     {
         /* The job's driver objects live under the previous root's tables. */
         vm->Stale = TRUE;
@@ -1103,20 +1174,17 @@ static VOID AgxwG17rRecordPool(AGXW_G17R_STATE *St, ULONG Where,
         AgxwG17SessionPoolRefill(St->Adapter);
 }
 
-static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
-                                PAGXW_CONTEXT Context, const uint8_t *Payload, uint32_t Bytes)
+/* Fix 1a, then a 42/42 mapper over the VM's published root (once per VM; it
+ * is retained). Shared by the open and the A11 hand-off. */
+static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Where)
 {
-    AGXW_G17_POOL_COUNTERS pool;
     static const struct ntasi_agx_uat_params geometry = {42, 42};
     struct agxw_kernel_uat_ops ops = {NULL,           AgxwG17rUatAllocate, AgxwG17rUatFree,
                                       AgxwG17rUatRead, AgxwG17rUatWrite,    AgxwG17rUatTlbi,
                                       AgxwG17rUatResolve};
     struct agxw_kernel_uat_page root0, root1;
-    struct agxw_g17_job_vm jvm;
-    struct agxw_g17_job *job;
-    ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, Context->ContextId);
-    ULONGLONG start;
-    uint64_t rootCpu = 0, elapsedUs;
+    struct agxw_kernel_uat_mapper *mapper;
+    uint64_t rootCpu = 0;
     LONG reservation;
     int result;
 
@@ -1126,48 +1194,108 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     if (St->RequireReservation && reservation != AGXW_G17_RESERVATION_OK)
     {
         AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_RESERVATION,
-                       STATUS_INVALID_DEVICE_STATE, where, (ULONGLONG)(ULONG)reservation);
+                       STATUS_INVALID_DEVICE_STATE, Where, (ULONGLONG)(ULONG)reservation);
         return STATUS_INVALID_PARAMETER;
     }
-    if (Vm->Mapper == NULL)
+    if (Vm->Mapper != NULL)
+        return STATUS_SUCCESS;
+    if (!AgxwResolveGpuCpuPageLocked(St->Adapter, Vm->Root, &rootCpu) || rootCpu == 0u)
     {
-        struct agxw_kernel_uat_mapper *mapper;
-
-        if (!AgxwResolveGpuCpuPageLocked(St->Adapter, Vm->Root, &rootCpu) || rootCpu == 0u)
-        {
-            AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_VM_NOT_PUBLISHED,
-                           STATUS_INVALID_ADDRESS, where, Vm->Root);
-            return STATUS_INVALID_PARAMETER;
-        }
-        mapper = (struct agxw_kernel_uat_mapper *)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, sizeof(*mapper), AGXW_G17R_TAG);
-        if (mapper == NULL)
-        {
-            AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_ALLOCATION,
-                           STATUS_INSUFFICIENT_RESOURCES, where, sizeof(*mapper));
-            return STATUS_INVALID_PARAMETER;
-        }
-        ops.context = St;
-        agxw_kernel_uat_init(mapper, &ops);
-        root0.physical_address = Vm->Root;
-        root0.cpu_cookie = rootCpu;
-        root0.platform_cookie = Vm->Root;
-        root1.physical_address = Vm->EmptyRoot;
-        root1.cpu_cookie = (uint64_t)(ULONG_PTR)Vm->EmptyRootCpu;
-        root1.platform_cookie = Vm->EmptyRoot;
-        /* Same window as the job core's own VM and the replay's device VM. */
-        result = agxw_kernel_uat_configure_geometry(mapper, &root0, &root1, AGXW_G17R_PAGE,
-                                                    (UINT64_C(1) << 42) - UINT64_C(0x8000),
-                                                    &geometry);
-        Vm->Mapper = mapper; /* retained either way */
-        if (result != AGXW_KERNEL_UAT_OK)
-        {
-            Vm->JobBroken = TRUE;
-            AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_JOB_OPEN_FAILED, result,
-                           where, Vm->Root);
-            return STATUS_INVALID_PARAMETER;
-        }
+        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_VM_NOT_PUBLISHED,
+                       STATUS_INVALID_ADDRESS, Where, Vm->Root);
+        return STATUS_INVALID_PARAMETER;
     }
+    mapper = (struct agxw_kernel_uat_mapper *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                              sizeof(*mapper), AGXW_G17R_TAG);
+    if (mapper == NULL)
+    {
+        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_ALLOCATION,
+                       STATUS_INSUFFICIENT_RESOURCES, Where, sizeof(*mapper));
+        return STATUS_INVALID_PARAMETER;
+    }
+    ops.context = St;
+    agxw_kernel_uat_init(mapper, &ops);
+    root0.physical_address = Vm->Root;
+    root0.cpu_cookie = rootCpu;
+    root0.platform_cookie = Vm->Root;
+    root1.physical_address = Vm->EmptyRoot;
+    root1.cpu_cookie = (uint64_t)(ULONG_PTR)Vm->EmptyRootCpu;
+    root1.platform_cookie = Vm->EmptyRoot;
+    /* Same window as the job core's own VM and the replay's device VM. */
+    result = agxw_kernel_uat_configure_geometry(mapper, &root0, &root1, AGXW_G17R_PAGE,
+                                                (UINT64_C(1) << 42) - UINT64_C(0x8000),
+                                                &geometry);
+    Vm->Mapper = mapper; /* retained either way */
+    if (result != AGXW_KERNEL_UAT_OK)
+    {
+        Vm->JobBroken = TRUE;
+        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_JOB_OPEN_FAILED, result, Where,
+                       Vm->Root);
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* A11: the first submit of a device that took a retained job over. The job
+ * aliases its driver objects into this VM (same VA, backing and leaf) and
+ * runs on in the same TTBAT slot; nothing firmware-visible is written. */
+static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
+                                  PAGXW_CONTEXT Context)
+{
+    struct agxw_g17_job_vm jvm;
+    ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, Context->ContextId);
+    ULONGLONG start;
+    uint64_t elapsedUs;
+    NTSTATUS status;
+    int result;
+
+    status = AgxwG17rVmMapperLocked(St, Vm, where);
+    if (!NT_SUCCESS(status))
+        return status;
+    jvm.mapper = Vm->Mapper;
+    jvm.context = Vm->Context;
+    jvm.ttb0 = Vm->Ttb[0];
+    jvm.ttb1 = Vm->Ttb[1];
+    start = KeQueryInterruptTime();
+    result = agxw_g17_job_rebind(Vm->Job, &jvm);
+    elapsedUs = (KeQueryInterruptTime() - start) / 10u;
+    if (result != 0)
+    {
+        /* Nothing firmware-visible changed; aliases already made in this VM
+         * stay (never unmapped). This VM never submits; the job stays retained
+         * with the device and may be taken over again. */
+        Vm->JobBroken = TRUE;
+        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_HANDOFF, result, where,
+                       Vm->Job->handoff_detail);
+        return STATUS_INVALID_PARAMETER;
+    }
+    Vm->HandOff = FALSE;
+    Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, Vm->Objects, AGXW_G17R_OBJECTS);
+    AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_HANDOFF, STATUS_SUCCESS, where,
+                   ((ULONGLONG)Vm->ObjectCount << 48) |
+                       ((ULONGLONG)(Vm->Job->handoffs & 0xffffu) << 32) |
+                       (elapsedUs & 0xffffffffu));
+    /* The core verified every leaf it wrote; this proves the km list agrees. */
+    if (!AgxwG17rObjectsIntactLocked(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, 0u))
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
+                                PAGXW_CONTEXT Context, const uint8_t *Payload, uint32_t Bytes)
+{
+    AGXW_G17_POOL_COUNTERS pool;
+    struct agxw_g17_job_vm jvm;
+    struct agxw_g17_job *job;
+    ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, Context->ContextId);
+    ULONGLONG start;
+    uint64_t elapsedUs;
+    NTSTATUS status;
+    int result;
+
+    status = AgxwG17rVmMapperLocked(St, Vm, where);
+    if (!NT_SUCCESS(status))
+        return status;
     job = (struct agxw_g17_job *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*job),
                                                  AGXW_G17R_TAG);
     Vm->Pending = (AGXW_G17R_PENDING_SUBMIT *)ExAllocatePool2(
@@ -1391,6 +1519,13 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             return status;
         first = TRUE;
     }
+    else if (vm->HandOff)
+    {
+        /* A11: the next generation then carries this device's command. */
+        status = AgxwG17rRebindJob(st, vm, VmId, Context);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     if (vm->Inflight || vm->PendingCount != 0u)
     {
         /* The scheduler may run ahead of the GPU; one generation is in flight
@@ -1443,8 +1578,9 @@ VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, 
     {
         AGXW_G17R_VM *vm = &st->Vm[v];
 
+        /* A11: a job not yet rebound to this VM has no objects under it. */
         if (!vm->Assigned || vm->Process != Process || vm->Job == NULL || vm->JobBroken ||
-            vm->Stale || vm->Redirected)
+            vm->Stale || vm->Redirected || vm->HandOff)
             continue;
         if (AgxwG17rObjectsIntactLocked(st, vm, v, AGXW_G17_DDI_BUILD_PAGING,
                                         AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))

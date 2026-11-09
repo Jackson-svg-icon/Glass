@@ -544,7 +544,13 @@ enum agxw_g17_ddi_reason {
      * not reported AGXW_G17_STALL_FIRST_MS / _SECOND_MS after it became the
      * oldest. status = agxw_g17_ddi_stall_status, detail =
      * agxw_g17_ddi_stall_detail, where = slot | ctx << 8 | fence[15:0] << 16. */
-    AGXW_G17_REASON_STALL = 34
+    AGXW_G17_REASON_STALL = 34,
+    /* FAILURE-MODEL.md A11: a retained job moves to the next device.
+     * CREATE_DEVICE: taken over with its slot, detail = record << 32 |
+     * generation. JOB_OPEN: the rebind at its first submit, status = job
+     * result; detail = objects << 48 | hand-offs << 32 | elapsed_us, or
+     * job->handoff_detail when refused. */
+    AGXW_G17_REASON_HANDOFF = 35
 };
 enum agxw_g17_fence_refusal {
     AGXW_G17_FENCE_STALE = 1,    /* NOTIFY: not newer than the last completed fence */

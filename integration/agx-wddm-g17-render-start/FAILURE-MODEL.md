@@ -577,6 +577,55 @@ returning success. dxgkrnl then abandoned the adapter.
   - Next boot: `SERVICE` / `OK` and no `STALL` for fence 2; a `NOTIFY` for
     it. If it still stalls, check the TA end bit and the fragment pointers.
 
+- **A11. A second device in the same boot cannot open its job (boot 98,
+  0.19.11.0).** The first D3DKMT client run passed end to end on slot 5:
+  `JOB_OPEN`, `JOB_SUBMIT`, `NOTIFY`, a Linux-matching image. Its teardown
+  journaled `DESTROY_DEVICE` / `REDIRECTED` (ttb 0x5010034424001, its empty
+  root) and `RETAINED` (action 0xa, record 64), then prewarm pass 2 (41
+  blocks). A second run in the same boot got a new device on slot 6:
+  `CREATE_PROCESS`, `CREATE_DEVICE`, `SET_ROOT` ok. Its first submit's
+  `JOB_OPEN` failed ERR_MAPPING at JOB_GRAPH, job_detail 0x0, 2 ms, after
+  37 pool hits, and the submit failed closed.
+  - Cause: each device's first submit opens a new session
+    (`AgxwG17rOpenJob`). The job places its graph at fixed kernel VAs.
+    `map_kernel` (core/agxw_g17_job.c, 0.19.11.0 lines 371-373, called
+    from `build_job_graph` line 960) refuses a leaf that is already there,
+    and the retained first session owns JOB_HIGH until reboot. The
+    journal's 24 bits of detail for 0xfffffc20c1000000 read 0. Past the VAs
+    the second session would also have met PB slot 0 / UMA slot 1 in use
+    (`attach`, refused) and, after publication, queues 10/11 registered
+    and the CL_2 ring past 0 (`install`, a fault).
+  - Not done: a second graph elsewhere, or releasing the first one. Both
+    need firmware behaviour that neither the code nor Linux e50ba38
+    establishes: a second graphics queue pair or descriptor slot, or a
+    queue uninstall.
+  - Fix (0.19.12.0, job item 90): the retired session moves to the next
+    device, as Linux e50ba38 hands it to another VM (same context slot,
+    graph, queues and PB/USC pools; the pools aliased into the new VM):
+    - CreateDevice: a retained job that is handoff-ready gives the new
+      device its slot (`CREATE_DEVICE` / `HANDOFF`, detail record << 32 |
+      generation). That record is reused when the device goes, so
+      successive devices do not use up the 64 records.
+    - SetRootPageTable replaces the slot (it names the previous device's
+      empty root). A root move before the first submit does not mark the
+      job stale, and the VidMm PDE re-check skips a job not yet rebound.
+    - First submit: fix 1a, a mapper on the device's root, then
+      `agxw_g17_job_rebind`, then the km object check (`JOB_OPEN` /
+      `HANDOFF`). The device's command is then generation N+1. A refusal
+      breaks only that VM; the job stays retained.
+    - A second open while one session holds the graph (two concurrent
+      clients) is refused BUSY at JOB_GRAPH, detail 0x900001, before any
+      allocation or pool use.
+  - Limits: concurrent clients; the first command's target size (others
+    get `JOB_SUBMIT_REFUSED` ERR_TRANSLATE); 64 generations per session, as
+    before.
+  - Offline: the job replay's "handoff" case and its three mutants (job
+    FAILURE-MODEL.md item 90). The km glue is only build-verified.
+  - Next boot: the second run journals `CREATE_DEVICE` / `HANDOFF` (ctx 5,
+    record 64), `SET_ROOT` ok on ctx 5, `JOB_OPEN` / `HANDOFF` OK with the
+    first open's object count, `JOB_SUBMIT` generation 1 (the last retired)
+    and a `NOTIFY`, with the client's image.
+
 How to read a start failure: Microsoft-Windows-DxgKrnl-Admin event 549
 gives the stage and NTSTATUS. A DxgKrnl ETW session around the restart
 (`etw-start.ps1` / `etw-stop.ps1` / `etw-window.ps1` in the hardware package)
@@ -596,3 +645,4 @@ gives the dxgkrnl triage text (AzureTriage events) and the DDI order.
 9. Whether `DxgkCbReserveGpuVirtualAddressRange` succeeds from CreateProcess, and at which address (F1a). Also any `DRIVER_RANGE_SKIP` with `valid_skipped` > 0, and any `REASSERTED` entry (F1b/F1c).
 10. On client exit: `DESTROY_DEVICE` with `REDIRECTED` (the job's slot) and no `DESTROY_BUSY` (F3).
 11. After `JOB_SUBMIT`: the first-pass `SERVICE` / `OK` record, and any `SERVICE` / `STALL` with its last service result and progress (A9).
+12. A second client run: `CREATE_DEVICE` / `HANDOFF` on the first device's slot, `JOB_OPEN` / `HANDOFF` OK, and its `NOTIFY` (A11).

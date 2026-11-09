@@ -57,19 +57,35 @@ GUARD_OFF = ("            return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0x89000000u | 
              "            continue;\n")
 FIRST_STAMP_0 = ("    put32(ta, 0x8b6, 0x100u);\n", "    put32(ta, 0x8b6, 0u);\n")
 MUTANTS = [
-    ("split_waits_for_ta_stamp",  # 1cfc4c3's rule, the boot 97 stall
+    ("split_waits_for_ta_stamp", "stamps",  # 1cfc4c3's rule, the boot 97 stall
      [("    if (!same3(outer, j->outer_head) || end == 0u)\n",
        "    if (!same3(outer, j->outer_head) || end == 0u ||\n"
        "        get32(j->signals.cpu, STAMPS_A + queue_ids[0] * 4u) != j->inflight_generation * 0x100u)\n")]),
-    ("first_submit_stamps_generation_0", [FIRST_STAMP_0]),
-    ("first_submit_stamps_generation_0_unguarded", [FIRST_STAMP_0, GUARD_OFF]),
-    ("ta_end_elsewhere_unguarded",
+    ("first_submit_stamps_generation_0", "stamps", [FIRST_STAMP_0]),
+    ("first_submit_stamps_generation_0_unguarded", "stamps", [FIRST_STAMP_0, GUARD_OFF]),
+    ("ta_end_elsewhere_unguarded", "stamps",
      [("    p->ta_timestamp_end = p->ta_timestamp_start + 8u;\n"
        "    p->fragment_timestamp_start = p->ta_timestamp_start;\n"
        "    p->fragment_timestamp_end = p->ta_timestamp_end;\n    return 0;\n",
        "    p->ta_timestamp_end = p->ta_timestamp_start + 16u;\n"
        "    p->fragment_timestamp_start = p->ta_timestamp_start;\n"
        "    p->fragment_timestamp_end = p->ta_timestamp_end;\n    return 0;\n"), GUARD_OFF]),
+    # Item 90 (render-start A11, boot 98): the "handoff" case must fail on each.
+    # The collision itself: a second device opens its own graph (boot 98's
+    # MAPPING at JOB_GRAPH, after the user objects were allocated and mapped).
+    ("second_device_opens_second_graph", "handoff",
+     [("    if (graph_owned(job))\n        return fail(job, AGXW_G17_JOB_ERR_BUSY,\n"
+       "                    AGXW_G17_JOB_GRAPH_OWNED | ((boot->job_contexts >> 5) & 0xffffu));\n", "")]),
+    # A hand-off that aliases nothing into the new VM.
+    ("handoff_without_aliases", "handoff",
+     [("    /* The same pages at the same addresses: nothing the firmware reads moves. */\n"
+       "    for (uint32_t i = 0; i < count; i++)\n",
+       "    /* The same pages at the same addresses: nothing the firmware reads moves. */\n"
+       "    for (uint32_t i = count; i < count; i++)\n")]),
+    # A hand-off onto the new device's own slot (the queues name slot 5).
+    ("handoff_to_another_context", "handoff",
+     [("        vm->mapper->geometry_id != 1u || vm->context != j->context ||\n",
+       "        vm->mapper->geometry_id != 1u ||\n")]),
 ]
 DOORBELL = "ap  -> fw0 ep 21 008300000000000a"
 UNSOLICITED = "fw0 -> ep 20 0042000000000000"
@@ -216,13 +232,13 @@ def main():
                                 "memory-plan.txt")}
         report["transcript"] = {"messages": len(transcript), "job_doorbells": 2}
 
-        # Item 89 mutation runs (MUTANTS): the "stamps" case itself must fail.
+        # Items 89, 90 mutation runs (MUTANTS): the named case itself must fail.
         job_c = core / "agxw_g17_job.c"
         mutant_flags = [cc, "-std=c11", "-w", "-g", "-fsanitize=address,undefined",
                         "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
                         "-I", core, "-I", uat, "-I", kmd]
         mutants = []
-        for name, edits in MUTANTS:
+        for name, case, edits in MUTANTS:
             text = job_c.read_text()
             for old, new_text in edits:
                 assert text.count(old) == 1, f"mutant {name}: anchor not unique"
@@ -236,15 +252,15 @@ def main():
             rc = run([work / "replay", work] + ([bundle] if bundle else []) +
                      ([rgba] if bundle and rgba else []), f"mutant-{name}.log") if built else None
             lines = (out / f"mutant-{name}.log").read_text().splitlines() if built else []
-            caught = [line for line in lines if line.startswith("FAIL stamps")]
-            mutants.append({"name": name, "built": built, "exit": rc,
-                            "stamps_failures": len(caught), "first": caught[0] if caught else None,
+            caught = [line for line in lines if line.startswith(f"FAIL {case}")]
+            mutants.append({"name": name, "case": case, "built": built, "exit": rc,
+                            "case_failures": len(caught), "first": caught[0] if caught else None,
                             "killed": bool(built and rc != 0 and caught)})
         report["mutants"] = {"total": len(mutants), "killed": sum(m["killed"] for m in mutants),
                              "runs": mutants}
         assert all(m["built"] for m in mutants), "a mutant did not build"
         assert all(m["killed"] for m in mutants), \
-            "mutant survived the stamps case: " + ", ".join(m["name"] for m in mutants if not m["killed"])
+            "mutant survived its case: " + ", ".join(m["name"] for m in mutants if not m["killed"])
         report["result"] = "passed"
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"

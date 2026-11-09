@@ -325,10 +325,11 @@ static uint64_t map_detail(int status, uint64_t va)
     return ((uint64_t)(uint8_t)(-status) << 56) | (va & UINT64_C(0x00ffffffffffffff));
 }
 
-/* Every page translates to its own backing with exactly the expected leaf. */
-static int verify_leaves(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
-                         uint64_t va, uint64_t physical, uint32_t pages,
-                         const struct ntasi_agx_uat_prot *prot)
+/* Every page translates to its own backing with exactly the expected leaf.
+ * Returns the first page that does not, or UINT32_MAX. */
+static uint32_t first_bad_leaf(struct agxw_kernel_uat_mapper *mapper, uint64_t va,
+                               uint64_t physical, uint32_t pages,
+                               const struct ntasi_agx_uat_prot *prot)
 {
     struct ntasi_agx_uat_params geometry = {42, 42};
     for (uint32_t n = 0; n < pages; n++)
@@ -337,8 +338,18 @@ static int verify_leaves(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *
         if (agxw_kernel_uat_translate(mapper, va + (uint64_t)n * PAGE, &pa, &pte) != 0 ||
             ntasi_agx_uat_pte_encode(&geometry, page, prot, &expected) != 0 || pa != page ||
             pte != expected)
-            return fail(j, AGXW_G17_JOB_ERR_MAPPING, va + (uint64_t)n * PAGE);
+            return n;
     }
+    return UINT32_MAX;
+}
+
+static int verify_leaves(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
+                         uint64_t va, uint64_t physical, uint32_t pages,
+                         const struct ntasi_agx_uat_prot *prot)
+{
+    uint32_t n = first_bad_leaf(mapper, va, physical, pages, prot);
+    if (n != UINT32_MAX)
+        return fail(j, AGXW_G17_JOB_ERR_MAPPING, va + (uint64_t)n * PAGE);
     return 0;
 }
 
@@ -1839,6 +1850,14 @@ static int inflight_failed(struct agxw_g17_job *j, int status)
     return status;
 }
 
+/* Item 79: TTBAT[context] holds the VM the job is bound to (its owner published it). */
+static int ttbat_names_vm(const struct agxw_g17_job *j)
+{
+    const uint8_t *ttbs = j->boot->config.regions[AGXW_G17_REGION_TTBS].cpu;
+    return get64(ttbs, (size_t)j->context * 16u) == j->vm_ttb[0] &&
+           get64(ttbs, (size_t)j->context * 16u + 8u) == j->vm_ttb[1];
+}
+
 int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect)
 {
@@ -1858,13 +1877,8 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         if (!j->published || j->faulted || j->boot == NULL || !j->boot->running ||
             j->boot->faulted || j->inflight_generation != 0u || !installed(j))
             return AGXW_G17_JOB_ERR_STATE;
-        if (j->external_vm)
-        {
-            const uint8_t *ttbs = j->boot->config.regions[AGXW_G17_REGION_TTBS].cpu;
-            if (get64(ttbs, (size_t)j->context * 16u) != j->vm_ttb[0] ||
-                get64(ttbs, (size_t)j->context * 16u + 8u) != j->vm_ttb[1])
-                return AGXW_G17_JOB_ERR_STATE; /* item 79: not yet published by the owner */
-        }
+        if (j->external_vm && !ttbat_names_vm(j))
+            return AGXW_G17_JOB_ERR_STATE; /* item 79: not yet published by the owner */
         g = j->generation_count == 1u && j->generations[0].generation == 1u ? &j->generations[0]
                                                                              : begin_generation(j, 1);
         j->succeeded = 0;
@@ -1885,6 +1899,11 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     if (!j->published || !j->succeeded || j->faulted || j->boot == NULL || !j->boot->running ||
         j->boot->faulted || j->generation >= GENERATION_MAX ||
         j->generation_count >= AGXW_G17_JOB_GENERATIONS || j->inflight_generation != 0u)
+        return AGXW_G17_JOB_ERR_STATE;
+    /* Item 90: every generation runs in the VM TTBAT[context] names (after a
+     * hand-off, the new owner's); and the first one after a hand-off needs
+     * its own command: the previous one names the old VM's client memory. */
+    if ((j->external_vm && !ttbat_names_vm(j)) || (command == NULL && j->needs_command))
         return AGXW_G17_JOB_ERR_STATE;
     generation = j->generation + 1u;
     if (!retired(j, j->generation))
@@ -1921,6 +1940,7 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         j->controls = j->next_controls;
         j->usc_required[0] = j->next_usc_required[0];
         j->usc_required[1] = j->next_usc_required[1];
+        j->needs_command = 0;
         /* The driver objects' addresses, as build() applied them to generation 1. */
         if ((status = apply_owned_state(j)) != 0)
             goto failed;
@@ -2376,6 +2396,135 @@ int agxw_g17_job_pool_take(struct agxw_g17_job_pool *pool, uint32_t purpose, uin
     return -1;
 }
 
+/* ---- One job graph per boot; hand-off to the next device VM (item 90) ---------------------- */
+
+/* Item 90: the fixed kernel VAs build_job_graph and build_queues map first. A
+ * leaf at any of them means a session already holds the graph and queues 10/11
+ * (and with them the PB/UMA slots and the outer ring's position). */
+static int graph_owned(struct agxw_g17_job *j)
+{
+    static const uint64_t fixed[3] = {JOB_HIGH, QUEUE_HIGH, ENTRY_HIGH};
+    for (unsigned i = 0; i < 3u; i++)
+    {
+        uint64_t pa = 0, pte = 0;
+        if (agxw_kernel_uat_translate(&j->boot->mapper, fixed[i], &pa, &pte) !=
+            NTASI_AGX_UAT_ERR_UNMAPPED)
+            return 1;
+    }
+    return 0;
+}
+
+#define USER_OBJECTS (2u + USC_BLOCKS + 7u + 6u + 1u)
+/* Every driver object the job placed in its VM (user_object), in build order. */
+static uint32_t user_objects(struct agxw_g17_job *j, struct agxw_g17_job_object *out[USER_OBJECTS])
+{
+    struct agxw_g17_job_object *rest[] = {&j->pb_blocks[0], &j->pb_blocks[1], &j->pb_blocks[2],
+                                          &j->page_list,    &j->metrics,      &j->scene,
+                                          &j->discard,      &j->target,       &j->tpc,
+                                          &j->deflake,      &j->ta_status,    &j->fragment_status,
+                                          &j->auxiliary,    &j->compute};
+    uint32_t n = 0;
+    out[n++] = &j->usc_directory;
+    out[n++] = &j->usc_freelist;
+    for (uint32_t b = 0; b < USC_BLOCKS; b++)
+        out[n++] = &j->usc_blocks[b];
+    for (uint32_t i = 0; i < sizeof(rest) / sizeof(rest[0]); i++)
+        out[n++] = rest[i];
+    return n;
+}
+
+int agxw_g17_job_handoff_ready(struct agxw_g17_job *j)
+{
+    if (j == NULL || j->boot == NULL || !j->published || !j->external_vm || !j->succeeded ||
+        j->faulted || j->inflight_generation != 0u || j->generation == 0u ||
+        j->generation >= GENERATION_MAX || j->generation_count >= AGXW_G17_JOB_GENERATIONS ||
+        !j->boot->running || j->boot->faulted || j->boot->roles[0].crashed ||
+        j->boot->roles[1].crashed)
+        return 0;
+    /* graphics_job.rs rebind_vm: scheduler [2, 0], submitted 2, both stamps
+     * at generation x 0x100 (with the queues and outer ring at their heads). */
+    return retired(j, j->generation);
+}
+
+/* graphics_job.rs rebind_vm + m5_context.rs rebind (keep the context number)
+ * + parameter_buffer.rs / graphics_usc.rs alias_into (same IOVA, backing,
+ * PROT_GPU_SHARED_RW, guards). No firmware-visible byte is written. */
+int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm)
+{
+    struct agxw_g17_job_object *objects[USER_OBJECTS];
+    uint32_t count;
+
+    if (j == NULL || vm == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    j->handoff_detail = 0;
+    if (!agxw_g17_job_handoff_ready(j))
+    {
+        j->handoff_detail = ((uint64_t)j->inflight_generation << 32) | j->generation;
+        return AGXW_G17_JOB_ERR_STATE;
+    }
+    /* The installed channel configs, the descriptors and the SKSM entries name
+     * j->context: the new VM takes that slot over, never another one. */
+    if (vm->mapper == NULL || vm->mapper == j->vm || !vm->mapper->configured ||
+        vm->mapper->geometry_id != 1u || vm->context != j->context ||
+        (vm->ttb0 & TTB_VALID) == 0u || (vm->ttb1 & TTB_VALID) == 0u ||
+        (vm->ttb0 >> 48) != vm->context || (vm->ttb1 >> 48) != vm->context)
+    {
+        j->handoff_detail = ((uint64_t)vm->context << 32) | 0x5e00u;
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    }
+    count = user_objects(j, objects);
+    /* Item 78 in the new VM: every page and guard page an object needs must be
+     * free there; checked for all of them before anything is mapped. */
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const struct agxw_g17_job_object *o = objects[i];
+        const uint64_t span = o->bytes + (uint64_t)o->guards * PAGE;
+        if (!o->mapped || o->bytes == 0u || (o->bytes & (PAGE - 1u)) != 0u ||
+            o->bytes / PAGE > AGXW_G17_JOB_JOURNAL || o->va < KERNEL_START || o->va + span > KERNEL_END)
+        {
+            j->handoff_detail = o->va;
+            return AGXW_G17_JOB_ERR_STATE;
+        }
+        for (uint64_t off = 0; off < span; off += PAGE)
+        {
+            uint64_t pa = 0, pte = 0;
+            if (agxw_kernel_uat_translate(vm->mapper, o->va + off, &pa, &pte) !=
+                NTASI_AGX_UAT_ERR_UNMAPPED)
+            {
+                j->handoff_detail = o->va + off;
+                return AGXW_G17_JOB_ERR_MAPPING;
+            }
+        }
+    }
+    /* The same pages at the same addresses: nothing the firmware reads moves. */
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const struct agxw_g17_job_object *o = objects[i];
+        const uint32_t pages = (uint32_t)(o->bytes / PAGE);
+        int status = agxw_kernel_uat_map_pages(vm->mapper, o->va,
+                                               page_list(j, o->memory.physical, pages), pages,
+                                               &prot_user_rw, j->journal, AGXW_G17_JOB_JOURNAL);
+        uint32_t bad = status == 0 ? first_bad_leaf(vm->mapper, o->va, o->memory.physical, pages,
+                                                    &prot_user_rw)
+                                   : 0u;
+        if (status != 0 || bad != UINT32_MAX)
+        {
+            j->handoff_detail = map_detail(status, o->va + (uint64_t)bad * PAGE);
+            return AGXW_G17_JOB_ERR_MAPPING;
+        }
+    }
+    j->vm = vm->mapper;
+    j->vm_ttb[0] = vm->ttb0;
+    j->vm_ttb[1] = vm->ttb1;
+    j->trace.user_root = vm->ttb0 & ~(TTB_VALID | (UINT64_C(0xffff) << 48));
+    j->trace.empty_root = vm->ttb1 & ~(TTB_VALID | (UINT64_C(0xffff) << 48));
+    j->trace.ttbat[0] = vm->ttb0;
+    j->trace.ttbat[1] = vm->ttb1;
+    j->needs_command = 1;
+    j->handoffs++;
+    return 0;
+}
+
 int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
                       const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes)
@@ -2411,6 +2560,14 @@ int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
     job->vm_ttb[1] = vm->ttb1;
     job->trace.user_root = vm->ttb0 & ~(TTB_VALID | (UINT64_C(0xffff) << 48));
     job->trace.empty_root = vm->ttb1 & ~(TTB_VALID | (UINT64_C(0xffff) << 48));
+    /* Item 90 (boot 98): a second graph would collide with the first one's
+     * fixed kernel VAs (map_kernel at JOB_HIGH, MAPPING after every user
+     * object was allocated and mapped), and past them with its PB/UMA slots
+     * and queues 10/11. Refused before anything is allocated. */
+    enter(job, AGXW_G17_JOB_STAGE_JOB_GRAPH);
+    if (graph_owned(job))
+        return fail(job, AGXW_G17_JOB_ERR_BUSY,
+                    AGXW_G17_JOB_GRAPH_OWNED | ((boot->job_contexts >> 5) & 0xffffu));
     /* Item 81: the first command translates against the client's mappings
      * before anything is allocated. */
     if ((status = build_rest(job, first, first_bytes)) != 0)
