@@ -10,8 +10,11 @@
  * copies, prior-command pointers and two ray-query stages. Offsets below were
  * printed from that header (sizeof 448).
  *
- * Payloads follow asahi_drm.h: a shorter payload reads its missing tail as
- * zero, a longer one has its unknown tail ignored.
+ * Mesa cd05d39 names the 320-byte prefix drm_asahi_cmd_render, the 336-byte
+ * one drm_asahi_cmd_render_with_prior and this whole struct
+ * drm_asahi_cmd_render_with_ray_query; on M5 it sends 320 bytes. The
+ * translator (agxw_g17_parse_render_command) parses exactly this layout and
+ * admits it; the loader below only copies and must not stand in for it.
  */
 #include <stddef.h>
 #include <stdint.h>

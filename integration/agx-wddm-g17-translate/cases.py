@@ -7,8 +7,16 @@ command), lists are `a:b:c,d:e:f`. Both engines must consume every key.
 
 Ops: parse (UapiRenderCommand::parse), attachments (UapiAttachmentList::parse),
 window (QueueUscWindow::validate), translate (translate_render_command), depth
-(validate_m5_reference_depth), admit (drm.rs admit_reference_render) and
-submit (the drm.rs M5Queue::submit render path).
+(validate_m5_reference_depth), admit (drm.rs admit_reference_render), submit
+(the drm.rs M5Queue::submit render path) and barrier (UapiCommandParser's rule
+for the only command of a submit).
+
+Two render layouts meet here. Linux m5 reads prior_vdm/prior_cdm at
+0x100/0x108 and a G18 suffix at 272 behind flag bit 21; asahi_drm.h (Mesa
+cd05d39; Linux e50ba38 g18/uapi/command.rs), which the KMD parses, has
+ts_frag_end_copies at 0x100..0x140, prior_vdm/prior_cdm at 0x140/0x148, ray
+queries to 448 and the G18 suffix at 448 behind bit 25. Families exercise both
+(run.py classifies every difference).
 
 The address space is a list of regions `base:size:perm` (perm bit 0 read,
 bit 1 write); covers() is true when one region holds the whole range with
@@ -21,7 +29,10 @@ here transcribes them.
 
 M8, M16, M32, M64 = 0xFF, 0xFFFF, 0xFFFFFFFF, (1 << 64) - 1
 SEED = 0x4731_3754_524E_0001
+# Linux m5's view, and asahi_drm.h's (what the KMD parses).
 RENDER_SIZE, G18_SIZE = 272, 352
+UAPI_RENDER_SIZE, UAPI_G18_SIZE = 448, 528
+MESA_RENDER_SIZE, PRIOR_RENDER_SIZE = 320, 336  # drm_asahi_cmd_render, ..._with_prior
 G18_FLAG, G18_HEADER_FLAG = 1 << 21, 1 << 25
 SCRATCH, PET, NO_CLUSTER, RSRC_HI, DBIAS_INT = 1 << 0, 1 << 1, 1 << 2, 1 << 4, 1 << 18
 RENDER_FLAGS = 0x40017
@@ -34,8 +45,8 @@ UTILES = [(32, 32), (32, 16), (16, 16)]
 # drm.rs admit_reference_render sample layouts: samples -> (uw, uh, sample_size, msctl)
 LAYOUTS = {1: (32, 32, None, None), 2: (32, 32, 8, 0x44CC), 4: (32, 16, 8, 0xEAA26E26)}
 
-# command.rs UapiRenderCommand::parse offsets (name, offset, width).
-LAYOUT = [
+# UapiRenderCommand::parse offsets shared by both layouts (name, offset, width).
+BASE_LAYOUT = [
     ("flags", 0x00, 4), ("depth_dimensions", 0x04, 4), ("vdm", 0x08, 8),
     ("vh_binary", 0x10, 4), ("vh_config", 0x14, 4), ("vh_data", 0x18, 8),
     ("fh_binary", 0x20, 4), ("fh_config", 0x24, 4), ("fh_data", 0x28, 8),
@@ -52,8 +63,17 @@ LAYOUT = [
     ("vts0", 0xD0, 4), ("vts1", 0xD4, 4), ("vts2", 0xD8, 4), ("vts3", 0xDC, 4),
     ("fts0", 0xE0, 4), ("fts1", 0xE4, 4), ("fts2", 0xE8, 4), ("fts3", 0xEC, 4),
     ("eot_hi", 0xF0, 4), ("peot_hi", 0xF4, 4), ("bg_hi", 0xF8, 4), ("pbg_hi", 0xFC, 4),
-    ("prior_vdm", 0x100, 8), ("prior_cdm", 0x108, 8),
-] + [(f"g18_{i}", RENDER_SIZE + 4 * i, 4) for i in range(20)]
+]
+BASE_NAMES = {name for name, _, _ in BASE_LAYOUT}
+# Past 0x100 the layouts differ: tsc_lo/tsc_hi are ts_frag_end_copies[0..1]
+# (m5's prior_vdm/prior_cdm), prior_vdm/prior_cdm are asahi_drm.h's, g18_* the
+# asahi_drm.h suffix words (bit 25) and m5g18_* m5's (bit 21). Fields that
+# overlap another layout's are never set in the same command.
+EXT_LAYOUT = [("tsc_lo", 0x100, 8), ("tsc_hi", 0x108, 8), ("prior_vdm", 0x140, 8),
+              ("prior_cdm", 0x148, 8)]
+LAYOUT = BASE_LAYOUT + EXT_LAYOUT + \
+    [(f"g18_{i}", UAPI_RENDER_SIZE + 4 * i, 4) for i in range(20)] + \
+    [(f"m5g18_{i}", RENDER_SIZE + 4 * i, 4) for i in range(20)]
 FIELD = {name: (offset, width) for name, offset, width in LAYOUT}
 TIMESTAMP_FIELDS = [f"vts{i}" for i in range(4)] + [f"fts{i}" for i in range(4)]
 
@@ -207,7 +227,7 @@ class Cmd:
         return c
 
     def payload(self):
-        raw = bytearray(max(self.length, G18_SIZE, max(self.extra, default=0) + 1))
+        raw = bytearray(max(self.length, UAPI_G18_SIZE, max(self.extra, default=0) + 1))
         for name, value in self.f.items():
             offset, width = FIELD[name]
             raw[offset:offset + width] = (value & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
@@ -282,11 +302,11 @@ class CaseFile:
 def triangle_cmd(tri):
     fields = {}
     raw = tri["command"]
-    for name, offset, width in LAYOUT:
+    for name, offset, width in BASE_LAYOUT:
         if offset + width <= len(raw):
             fields[name] = int.from_bytes(raw[offset:offset + width], "little")
     cmd = Cmd(fields, len(raw), [], tri["profile"], tri["controls"])
-    for offset in range(G18_SIZE, len(raw)):
+    for offset in range(0x100, len(raw)):
         if raw[offset]:
             cmd.extra[offset] = raw[offset]
     cmd.regions = triangle_regions(fields)
@@ -303,7 +323,7 @@ def triangle_regions(f):
 def rich_cmd(tri, rng):
     """Every optional translate feature on: layers, MSAA, Z/S with compression
     and array strides, samplers, occlusion query, attachments, high words."""
-    f = {name: 0 for name, _, _ in LAYOUT if not name.startswith("g18_")}
+    f = {name: 0 for name in BASE_NAMES}
     f.update(flags=PET | RSRC_HI | DBIAS_INT, width=1920, height=1080, layers=4, uw=32, uh=16,
              samples=4, ss=8, vdm=0x18_0000_0004, scissor=0x18_0001_0008,
              dbias=0x18_0002_0010, oq=0x18_0003_0018,
@@ -315,8 +335,7 @@ def rich_cmd(tri, rng):
              bg_spec=0x40, eot_spec=0x8, pbg_spec=0x41, peot_spec=0x9,
              bg_hi=0xFFFF8000, eot_hi=0x12345678, pbg_hi=0xFFFF8001, peot_hi=0x9ABCDEF0,
              dclear=0x3F800000, sclear=0x3AB, depth_dimensions=0x0437077F,
-             vts0=1, vts1=0x40, vts2=1, vts3=0x48, fts0=2, fts1=0x80, fts2=2, fts3=0x88,
-             prior_vdm=0x1122334455667788, prior_cdm=0x99AABBCCDDEEFF00)
+             vts0=1, vts1=0x40, vts2=1, vts3=0x48, fts0=2, fts1=0x80, fts2=2, fts3=0x88)
     regions = [
         (0x18_0000_0000, 0x4000, R), (0x18_0001_0000, 0x4000, R), (0x18_0002_0000, 0x4000, R),
         (0x18_0003_0000, 0x4000, W),
@@ -326,7 +345,7 @@ def rich_cmd(tri, rng):
     ]
     va = [(0x30_0000_0000 + i * 0x1000, 0x1000) for i in range(3)]
     fa = [(0x30_0000_8000 + i * 0x800, 0x800) for i in range(2)]
-    return Cmd(f, RENDER_SIZE, regions, tri["profile"], tri["controls"], va=va, fa=fa)
+    return Cmd(f, MESA_RENDER_SIZE, regions, tri["profile"], tri["controls"], va=va, fa=fa)
 
 
 def admission_cmd(tri, samples=1, width=256, height=256, depth=None, stencil=None,
@@ -378,8 +397,10 @@ def add_triangle(cases, tri):
     t = triangle_cmd(tri)
     for op in ("parse", "admit", "depth", "translate", "submit"):
         cases.command(f"triangle.{op}", op, "triangle", t, expect="OK")
-    # The same command at every payload length a userspace might send.
-    for length in (240, 256, 272, 352, 448, 1000):
+    # The same command at every payload length a userspace might send
+    # (320: Mesa cd05d39 on M5; 336: with exact-prior words; 448: the triangle
+    # client and ..._with_ray_query; 528: with the G18 suffix).
+    for length in (240, 256, 272, 320, 336, 352, 448, 528, 1000):
         c = t.copy()
         c.length = length
         for op in ("parse", "translate", "submit"):
@@ -438,6 +459,49 @@ def add_admission(cases, tri):
     return n
 
 
+def add_mesa(cases, tri):
+    """FAILURE-MODEL 34: the admission envelope as Mesa cd05d39 sends it on M5
+    (the 320-byte drm_asahi_cmd_render, bytes 256..319 zero, no prior words).
+    add_admission already sends the same commands at 448 bytes."""
+    sizes = [(1, 1), (16, 16), (64, 64), (127, 129), (256, 256), (1920, 1080), (16384, 16384)]
+    planes = [(None, None), ("z32", None), ("z32c", None), ("z16", None), (None, "s8"),
+              (None, "s8c"), ("z32", "s8"), ("z32c", "s8c"), ("z16", "s8c")]
+    for samples in (1, 2, 4):
+        for width, height in sizes:
+            sw = width * (2 if samples == 4 else 1)
+            sh = height * (2 if samples > 1 else 1)
+            for depth, stencil in planes:
+                compressed = (depth or "").endswith("c") or (stencil or "").endswith("c")
+                expect = "ERR:Depth(ZlsFields)" if compressed and (sw < 16 or sh < 16) else "OK"
+                c = admission_cmd(tri, samples, width, height, depth, stencil)
+                c.length = MESA_RENDER_SIZE
+                cid = f"mesa320.{samples}x.{width}x{height}.{depth}.{stencil}"
+                cases.command(cid + ".submit", "submit", "mesa", c, expect=expect)
+                cases.command(cid + ".parse", "parse", "mesa", c, expect="OK")
+
+
+def add_prior(cases, tri):
+    """FAILURE-MODEL 32: the 336-byte drm_asahi_cmd_render_with_prior. Zero
+    ordinals are admitted; any nonzero one is refused on the submit path."""
+    t = triangle_cmd(tri)
+    for vdm, cdm in [(0, 0), (1, 0), (0, 1), (5, 7), (M64, 0), (0, M64), (M64, M64),
+                     (1 << 32, 0), (0, 1 << 63)]:
+        for length in (PRIOR_RENDER_SIZE, UAPI_RENDER_SIZE):
+            c = t.copy()
+            c.f.update(prior_vdm=vdm, prior_cdm=cdm)
+            c.length = length
+            for op in ("parse", "translate", "submit"):
+                cases.command(f"prior.{length}.{vdm:x}.{cdm:x}.{op}", op, "prior", c)
+
+
+def add_barriers(cases, rng):
+    """FAILURE-MODEL 35: the barrier rule for a submit's only hardware command."""
+    values = [0, 1, 2, 3, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF] + [rng.bits(16) for _ in range(4)]
+    for vdm in values:
+        for cdm in values:
+            cases.add(f"barrier.{vdm:x}.{cdm:x}", "barrier", "barrier", {"vdm": vdm, "cdm": cdm})
+
+
 def sweep_values(width, base, rng):
     top = (1 << (8 * width)) - 1
     vals = {0, 1, 2, 3, 4, 7, 8, 0x10, 0x20, 0x7F, 0x80, 0xFF, top, top - 1, top >> 1,
@@ -460,22 +524,21 @@ def add_sweeps(cases, tri, rng):
              ("triangle", triangle_cmd(tri), "submit"),
              ("zs", admission_cmd(tri, 2, 300, 200, "z32c", "s8c"), "submit")]
     for label, base, op in bases:
-        for name, offset, width in LAYOUT:
-            if name.startswith("g18_"):
-                continue
+        for name, offset, width in BASE_LAYOUT + EXT_LAYOUT:
             current = base.f.get(name, 0)
             for v in sweep_values(width, current, rng):
                 if v == current:
                     continue
                 c = base.copy()
                 c.f[name] = v
-                c.length = max(c.length, RENDER_SIZE)
+                c.length = max(c.length, UAPI_RENDER_SIZE if name in ("prior_vdm", "prior_cdm")
+                               else MESA_RENDER_SIZE)
                 cases.command(f"sweep.{label}.{name}.{v:x}", op, "mutation", c)
         for bit in range(32):
             for mode in ("or", "only"):
                 c = base.copy()
                 c.f["flags"] = (c.f["flags"] | (1 << bit)) if mode == "or" else (1 << bit)
-                c.length = max(c.length, G18_SIZE)
+                c.length = max(c.length, UAPI_G18_SIZE)
                 cases.command(f"sweep.{label}.flagbit{bit}.{mode}", op, "mutation", c)
                 if label == "rich":
                     cases.command(f"sweep.{label}.flagbit{bit}.{mode}.submit", "submit",
@@ -487,38 +550,50 @@ def add_parse(cases, tri, rng):
     t = triangle_cmd(tri)
     for flags in (0, PET, G18_FLAG, G18_HEADER_FLAG, G18_FLAG | G18_HEADER_FLAG, M32):
         for length in list(range(0, 9)) + [239, 240, 241, 255, 256, 257, 271, 272, 273, 300,
-                                            351, 352, 353, 447, 448, 449, 1000]:
+                                            319, 320, 321, 335, 336, 337, 351, 352, 353, 447,
+                                            448, 449, 527, 528, 529, 1000]:
             c = t.copy()
             c.f["flags"] = flags
             c.length = length
             cases.command(f"parse.len.{flags:x}.{length}", "parse", "boundary", c)
-            if length in (4, 272, 352, 448):
+            if length in (4, 272, 320, 336, 352, 448, 528):
                 cases.command(f"parse.len.{flags:x}.{length}.translate", "translate", "boundary", c)
     # A 1..3-byte payload whose zero-extended flags carry bit 21 is not G18.
     for raw in (b"\x00\x00\x20", b"\x00\x00", b"\x02", b"\x12\x00\x20\x00"):
         cases.add(f"parse.short.{raw.hex()}", "parse", "boundary", {"payload": raw.hex()})
-    # A nonzero byte at each offset past the m5 struct, both flag states.
-    for flags in (PET | RSRC_HI, G18_FLAG):
-        for offset in range(256, 450):
+    # A nonzero byte at each offset past the shared prefix, three flag states:
+    # ts copies, prior words, ray queries, the G18 suffix and the tail of both
+    # layouts. The submit op on the plain flags shows which of them the KMD admits.
+    for flags in (PET | RSRC_HI, G18_FLAG, G18_HEADER_FLAG):
+        for offset in range(256, 560):
             c = t.copy()
             c.f["flags"] = flags
-            c.length = 450
+            c.length = 560
             c.extra[offset] = 0x5A
             cases.command(f"parse.tail.{flags:x}.{offset}", "parse", "boundary", c)
-    # G18 resource words are read only with the flag.
+            if flags == PET | RSRC_HI and offset % 4 == 0:
+                c.f["flags"] = t.f["flags"]
+                cases.command(f"parse.tail.submit.{offset}", "submit", "boundary", c)
+    # G18 resource words are read only with the flag (m5: bit 21 at 272;
+    # asahi_drm.h: bit 25 at 448).
     for i in range(20):
         c = t.copy()
         c.f["flags"] = G18_FLAG | PET
-        c.f[f"g18_{i}"] = 0x1000 + i
+        c.f[f"m5g18_{i}"] = 0x1000 + i
         c.length = G18_SIZE
-        cases.command(f"parse.g18word.{i}", "parse", "boundary", c)
+        cases.command(f"parse.g18word.m5.{i}", "parse", "boundary", c)
+        c = t.copy()
+        c.f["flags"] = G18_HEADER_FLAG | PET
+        c.f[f"g18_{i}"] = 0x1000 + i
+        c.length = UAPI_G18_SIZE
+        cases.command(f"parse.g18word.uapi.{i}", "parse", "boundary", c)
     for i in range(150):
         c = t.copy()
-        for name, offset, width in LAYOUT:
-            if not name.startswith("g18_") and name != "flags":
+        for name, offset, width in BASE_LAYOUT:
+            if name != "flags":
                 c.f[name] = rng.bits(8 * width)
-        c.f["flags"] = rng.bits(32) & ~G18_FLAG
-        c.length = rng.pick([272, 272, 352, 448, 600])
+        c.f["flags"] = rng.bits(32) & ~(G18_FLAG | G18_HEADER_FLAG)
+        c.length = rng.pick([272, 320, 336, 352, 448, 600])
         cases.command(f"parse.random.{i}", "parse", "random", c, expect="OK")
 
 
@@ -734,6 +809,9 @@ FAULTS = [
     ("tail", lambda c: (setattr(c, "length", 400), c.extra.__setitem__(300, 1))),
     ("g18_short", lambda c: (c.f.update(flags=c.f["flags"] | G18_FLAG),
                              setattr(c, "length", RENDER_SIZE))),
+    ("g18u_short", lambda c: (c.f.update(flags=c.f["flags"] | G18_HEADER_FLAG),
+                              setattr(c, "length", UAPI_RENDER_SIZE))),
+    ("prior", lambda c: (c.f.update(prior_vdm=1), setattr(c, "length", PRIOR_RENDER_SIZE))),
     ("timestamp", lambda c: c.f.update(vts1=8)),
     ("oq_set", lambda c: c.f.update(oq=0x18_0003_0018)),
 ]
@@ -768,7 +846,7 @@ def random_space_address(rng, align, used):
 def random_translate(rng, tri):
     """A random command translate_render_command accepts."""
     used = set()
-    f = {name: rng.bits(8 * width) for name, _, width in LAYOUT if not name.startswith("g18_")}
+    f = {name: rng.bits(8 * width) for name, _, width in BASE_LAYOUT}
     regions = []
     f["flags"] = rng.pick([0, PET, RSRC_HI, DBIAS_INT, PET | RSRC_HI, PET | RSRC_HI | DBIAS_INT])
     f["width"] = rng.pick([1, 16384, rng.between(1, 16384), rng.between(1, 4096)])
@@ -840,8 +918,9 @@ def random_translate(rng, tri):
         lists.append(entries)
     profile = tri["profile"] if rng.chance(40) else random_profile(rng, tri["profile"])
     c = Cmd(f, RENDER_SIZE, regions, profile, tri["controls"], win, lists[0], lists[1])
-    last = max((o + w for n, o, w in LAYOUT if not n.startswith("g18_") and f.get(n)), default=0)
-    c.length = rng.pick([RENDER_SIZE, 352, 448, 1000, max(last, rng.between(last, RENDER_SIZE))])
+    last = max((o + w for n, o, w in BASE_LAYOUT if f.get(n)), default=0)
+    c.length = rng.pick([RENDER_SIZE, MESA_RENDER_SIZE, PRIOR_RENDER_SIZE, 352, 448, 1000,
+                         max(last, rng.between(last, RENDER_SIZE))])
     return c
 
 
@@ -861,7 +940,7 @@ def random_submit(rng, tri):
                       ss=rng.between(0, 32), clear=clear, transfers=rng.chance(70),
                       stride=rng.pick([0, 1, (rng.bits(18) << 14) | 1]))
     for k in ("ppp", "mx", "my", "sclear", "bg_spec", "eot_spec", "pbg_spec", "peot_spec",
-              "bg_hi", "eot_hi", "pbg_hi", "peot_hi", "prior_vdm", "prior_cdm"):
+              "bg_hi", "eot_hi", "pbg_hi", "peot_hi"):
         c.f[k] = rng.bits(8 * FIELD[k][1])
     if samples == 1:
         c.f["msctl"] = rng.bits(64)
@@ -874,7 +953,7 @@ def random_submit(rng, tri):
         c.profile = random_profile(rng, tri["profile"])
     if rng.chance(50):
         c.controls = random_controls(rng, tri["controls"])
-    c.length = rng.pick([RENDER_SIZE, 352, 448])
+    c.length = rng.pick([RENDER_SIZE, MESA_RENDER_SIZE, 352, 448])
     return c
 
 
@@ -893,8 +972,8 @@ def add_fuzz(cases, tri, rng):
     t = triangle_cmd(tri)
     ops = ["parse", "translate", "submit", "depth", "admit"]
     for i in range(400):
-        length = rng.pick([rng.below(8), rng.between(230, 280), rng.between(340, 460),
-                           rng.below(600), 272, 352, 448])
+        length = rng.pick([rng.below(8), rng.between(230, 280), rng.between(300, 460),
+                           rng.below(600), 272, 320, 336, 352, 448, 528])
         raw = bytes(rng.bits(8) if rng.chance(60) else 0 for _ in range(length))
         c = t.copy()
         c.f, c.extra, c.length = {}, {k: v for k, v in enumerate(raw) if v}, length
@@ -941,6 +1020,9 @@ def generate(triangle):
     cases = CaseFile()
     add_triangle(cases, tri)
     add_admission(cases, tri)
+    add_mesa(cases, tri)
+    add_prior(cases, tri)
+    add_barriers(cases, rng)
     add_parse(cases, tri, rng)
     add_attachments(cases, rng)
     add_window(cases, rng)

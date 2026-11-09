@@ -115,6 +115,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agx_bo_backing.h"
 #include "agx_recovery.h"
 #include "agxkmd_t6020_params.h"
+#include "agxw_g17_params.h"
 #include "AppleDisplayLibrary.h"
 
 /*
@@ -3724,6 +3725,13 @@ typedef struct _AGXW_ADAPTER {
      * agxw_g17_platform, km/AppleAgxWddmG17.c), retained until reboot.
      * Appended so every pinned crash-snapshot offset stays put. */
     PVOID G17Session;
+    /* v144: G17 render GET_PARAMS, the 616-byte record built from the
+     * identity the G17 boot measured (core/agxw_g17_params.c), published
+     * before Started and immutable afterwards; G17ParamsStatus is the
+     * builder's result. Appended for the same reason. */
+    struct agxw_g17_params_global G17Params;
+    LONG G17ParamsStatus;
+    BOOLEAN G17ParamsValid;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
@@ -4009,8 +4017,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5b0a8 for the v140 submit-to-completion latency ring and counters;
  * -> 0x5b158 for the v141 stage-1104 executable discriminator;
  * -> 0x5b380 for the v142 stage-1003 executable discriminator;
- * -> 0x5b390 for the v143 G17 render session pointer. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b390u,
+ * -> 0x5b390 for the v143 G17 render session pointer;
+ * -> 0x5b600 for the v144 G17 GET_PARAMS record. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b600u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4358,6 +4367,10 @@ BOOLEAN AgxwClaimStartDeviceMarker(VOID);
 /* AGXW_START_MODE_G17_RENDER: admit, map and boot the G17 firmware and keep
  * the session in Adapter->G17Session. PASSIVE_LEVEL. */
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface);
+/* After a successful AgxwG17BootSession: build GET_PARAMS from the measured
+ * identity and publish the matching adapter identity. A refusal leaves
+ * GET_PARAMS answering ENODEV (the winsys then enumerates no device). */
+VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter);
 /* Consume the one-shot AgxwG17RenderArm; anything but STATUS_SUCCESS means
  * the start must fail closed before touching hardware. */
 NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter);

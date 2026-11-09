@@ -4,8 +4,15 @@
  * m5/drm.rs M5Queue::submit at e50ba38b24140fc0751b811ea093c8f843bcec76
  * (GPL-2.0-only OR MIT; this port uses the MIT option). Pure: no allocation,
  * no I/O, no hardware access; the GPU address space is a caller callback.
- * Equality with the unchanged Rust is proven by
- * integration/agx-wddm-g17-translate/run.py. */
+ *
+ * One deliberate difference: the render payload is parsed in the drm_asahi
+ * layout of Mesa cd05d39's asahi_drm.h, which Linux e50ba38 itself parses in
+ * g18/uapi/command.rs, not at the m5 offsets (m5 reads prior_vdm/prior_cdm at
+ * 0x100/0x108, inside ts_frag_end_copies, and the G18 suffix at 272 behind
+ * bit 21). G17 implements no exact-prior ordinals, so the submit path refuses
+ * nonzero ones. integration/agx-wddm-g17-translate/run.py proves equality with
+ * the Rust carrying that parser and classifies every difference from the
+ * unchanged m5 code. */
 #ifndef AGXW_G17_TRANSLATE_H
 #define AGXW_G17_TRANSLATE_H
 
@@ -18,17 +25,23 @@
 extern "C" {
 #endif
 
-/* command.rs constants (G17/M5 values). */
-#define AGXW_G17_UAPI_RENDER_SIZE 272u     /* UAPI_RENDER_SIZE: bytes m5 reads */
-#define AGXW_G17_UAPI_G18_RENDER_SIZE 352u /* UAPI_G18_RENDER_SIZE */
+/* The render payload layout (asahi_drm.h, Mesa cd05d39; Linux e50ba38
+ * g18/uapi/command.rs): drm_asahi_cmd_render is 320 bytes, ..._with_prior 336,
+ * ..._with_ray_query 448; the G18 suffix follows at 448. */
+#define AGXW_G17_UAPI_RENDER_SIZE 448u     /* UAPI_RENDER_SIZE: zero-extended to this */
+#define AGXW_G17_UAPI_G18_RENDER_SIZE 528u /* UAPI_G18_RENDER_SIZE: + 80-byte suffix */
+#define AGXW_G17_UAPI_RENDER_TIMESTAMP_COPIES 0x100u /* ts_frag_end_copies[8]: must be zero */
+#define AGXW_G17_UAPI_RENDER_PRIOR_VDM 0x140u
+#define AGXW_G17_UAPI_RENDER_PRIOR_CDM 0x148u
+#define AGXW_G17_UAPI_RENDER_RAY_QUERY 0x150u /* ray_query[2] to 448: must be zero */
 #define AGXW_G17_UAPI_ATTACHMENT_SIZE 24u
 #define AGXW_G17_UAPI_MAX_ATTACHMENTS 16u
 #define AGXW_G17_M5_MAX_RENDER_DIMENSION 16384u
 #define AGXW_G17_UAPI_BARRIER_NONE 0xffffu
 #define AGXW_G17_USC_WINDOW_SIZE (UINT64_C(1) << 32)
 #define AGXW_G17_TRANSLATE_TILE_CAPACITY 32768u
-/* m5/command.rs RENDER_G18_RESOURCES is bit 21 (asahi_drm.h says bit 25). */
-#define AGXW_G17_TRANSLATE_RENDER_G18_RESOURCES (1u << 21)
+/* DRM_ASAHI_RENDER_G18_RESOURCES (asahi_drm.h; m5/command.rs says bit 21). */
+#define AGXW_G17_TRANSLATE_RENDER_G18_RESOURCES (1u << 25)
 /* RENDER_FLAGS without the two private probe cfgs: VERTEX_SCRATCH,
  * PROCESS_EMPTY_TILES, NO_VERTEX_CLUSTERING, RSRC_SPEC_HI, DBIAS_IS_INT. */
 #define AGXW_G17_TRANSLATE_RENDER_FLAGS 0x40017u
@@ -41,7 +54,7 @@ extern "C" {
  * RENDER_BUILD + enum agxw_g17_render_status is RenderBuild(..), which
  * translate_render_command never returns. The drm.rs render path maps
  * REFERENCE_REFUSED and DEPTH_REFUSED | variant to ENOTSUPP and every other
- * error to EINVAL. */
+ * error to EINVAL; PRIOR_REFUSED (G17 only) is ENOTSUPP too. */
 enum agxw_g17_translate_status
 {
     AGXW_G17_TRANSLATE_OK = 0,
@@ -77,7 +90,10 @@ enum agxw_g17_translate_status
     AGXW_G17_TRANSLATE_REFERENCE_REFUSED = 0x200,
     /* drm.rs validate_m5_reference_depth refused (ENOTSUPP); OR'ed with the
      * variant it returned (ZLS_FIELDS or ADDRESS_RANGE). */
-    AGXW_G17_TRANSLATE_DEPTH_REFUSED = 0x400
+    AGXW_G17_TRANSLATE_DEPTH_REFUSED = 0x400,
+    /* A nonzero prior_vdm/prior_cdm: G17 advertises no EXACT_PRIOR_BARRIERS
+     * (ENOTSUPP, checked before admit_reference_render). */
+    AGXW_G17_TRANSLATE_PRIOR_REFUSED = 0x800
 };
 
 /* GpuAccess */
@@ -206,15 +222,23 @@ struct agxw_g17_translated_render
     struct agxw_g17_uapi_stamps fragment_timestamps;
 };
 
-/* UapiRenderCommand::parse over the raw render payload (bytes may be 0;
- * payload may then be NULL). Short payloads read as zero; see the README for
- * the tail rules. On refusal `out` is unchanged. */
+/* UapiRenderCommand::parse in the asahi_drm.h layout (Linux e50ba38
+ * g18/uapi/command.rs) over the raw render payload (bytes may be 0; payload
+ * may then be NULL). Short payloads read as zero; timestamp copies, ray-query
+ * words and any tail must be zero (see the README). On refusal `out` is
+ * unchanged. */
 int agxw_g17_parse_render_command(const uint8_t *payload, size_t bytes,
                                   struct agxw_g17_render_command *out);
 
 /* UapiAttachmentList::parse over a SET_*_ATTACHMENTS payload. */
 int agxw_g17_parse_attachments(const uint8_t *raw, size_t bytes,
                                struct agxw_g17_attachment_list *out);
+
+/* UapiCommandParser::next_hardware's barrier rule for the only hardware
+ * command of a submit (max_commands_per_submission = 1): each barrier is NONE
+ * or 0, there being no earlier render or compute command in the submit.
+ * Returns 0 or BARRIER_FUTURE. */
+int agxw_g17_single_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier);
 
 /* QueueUscWindow::validate on space->usc_base/user_start/user_end. */
 int agxw_g17_queue_usc_window_validate(const struct agxw_g17_translate_space *space);
@@ -237,7 +261,7 @@ int agxw_g17_translate_render_command(const struct agxw_g17_render_command *comm
                                       struct agxw_g17_translated_render *out);
 
 /* The drm.rs M5Queue::submit render path for one render payload: parse,
- * admit_reference_render, validate_m5_reference_depth, translate with the
+ * the G17 exact-prior refusal, admit_reference_render, validate_m5_reference_depth, translate with the
  * reference profile (`profile`, `profile_controls`: graphics_job.rs
  * triangle_parameters()), then the drm.rs:329-362 adjustments. Writes the
  * parameters, controls and USC sizes passed to submit_application. Outputs

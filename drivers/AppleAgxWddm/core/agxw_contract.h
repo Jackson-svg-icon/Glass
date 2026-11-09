@@ -128,7 +128,8 @@ struct agxw_adapter_identity {
     uint32_t gpu_revision;     /* BCD; 0x10 == "B1" */
     uint32_t contract_version; /* AGXW_CONTRACT_VERSION */
     uint64_t features;         /* enum ntasi_kmd_uapi_feature bits, mirrored */
-    uint32_t params_blob_size; /* == AGXW_PARAMS_GLOBAL_SIZE */
+    uint32_t params_blob_size; /* AGXW_PARAMS_GLOBAL_SIZE (G13/G14) or
+                                * AGXW_PARAMS_GLOBAL_G17_SIZE (G17 render) */
     uint32_t submit_private_max_version; /* Highest accepted submit version */
 };
 
@@ -3862,7 +3863,9 @@ _Static_assert(sizeof(struct agxw_submit_private_v4) == 40,
 #define AGXW_ESCAPE_VERSION 1u
 
 enum agxw_escape_op {
-    AGXW_ESC_GET_PARAMS = 0, /* payload: struct ntasi_kmd_uapi_params_global */
+    AGXW_ESC_GET_PARAMS = 0, /* payload: struct ntasi_kmd_uapi_params_global, or on
+                              * G17 struct agxw_g17_params_global; the size is
+                              * the identity's params_blob_size */
     AGXW_ESC_GET_TIME = 1,   /* payload: struct ntasi_kmd_uapi_get_time */
     /* Backing-pool availability. A pure device-property read like the other
      * two -- it allocates nothing, binds nothing and synchronises nothing --
@@ -3916,6 +3919,13 @@ _Static_assert(sizeof(struct agxw_escape_header) == 24, "sizeof escape_header");
  * MEASURED kmd_uapi.h:215 and :585. */
 #define AGXW_PARAMS_GLOBAL_SIZE 592u
 #define AGXW_GET_TIME_SIZE 16u
+/* sizeof(drm_asahi_params_global) in Mesa cd05d39 / Linux e50ba38
+ * asahi_drm.h: the 592-byte block plus usc_generation, gpu_hal_generation,
+ * memory_limit and client_memory_limit (core/agxw_g17_params.h). A tail
+ * extension of the 592-byte layout, so the contract version is unchanged:
+ * the G17 render adapter announces it in params_blob_size and answers only
+ * that size. */
+#define AGXW_PARAMS_GLOBAL_G17_SIZE 616u
 
 /* -------------------------------------------------------------------------
  * Pure validation helpers. Host-testable, no allocation, no OS dependency.

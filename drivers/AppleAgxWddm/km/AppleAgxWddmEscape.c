@@ -23,8 +23,10 @@
 /*
  * AppleAgxWddm -- DxgkDdiEscape.
  *
- * Exactly two operations, both pure device-property reads with no WDDM
- * equivalent: GET_PARAMS and GET_TIME (CONTRACT.md SS8).
+ * Pure device-property reads with no WDDM equivalent: GET_PARAMS, GET_TIME
+ * and GET_POOL (CONTRACT.md SS8). On the G17 render adapter GET_PARAMS is the
+ * 616-byte record of core/agxw_g17_params.c and GET_POOL is refused (no
+ * backing pool on the aperture-only path; the D3DKMT winsys never asks).
  *
  * The rule this file exists to enforce is that nothing which allocates, binds,
  * submits or synchronises may pass through here. Those all have real WDDM
@@ -40,6 +42,7 @@
 #define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
 #define AGXW_ESCAPE_ERR_IO (-5)
 #define AGXW_ESCAPE_ERR_NODEV (-19)
+#define AGXW_ESCAPE_ERR_INVAL (-22)
 
 static NTSTATUS AgxwEscapeWriteReply(
     struct agxw_escape_header *Header,
@@ -124,8 +127,25 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
          * The escape buffer IS the destination: unlike the ioctl there is no
          * drm_asahi_get_params indirection and no user pointer to marshal.
          */
-        NT_ASSERT(required == AGXW_PARAMS_GLOBAL_SIZE);
-        if (!Adapter->MeasuredParamsValid) {
+        /* The shared validator admits either published layout; this adapter
+         * answers only the one its identity announced. */
+        if (required != Adapter->Identity.params_blob_size) {
+            AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (AgxwIsG17Render(Adapter)) {
+            if (!Adapter->G17ParamsValid ||
+                required != (uint32_t)sizeof(Adapter->G17Params)) {
+                AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_NODEV);
+                return STATUS_DEVICE_NOT_READY;
+            }
+            KeMemoryBarrier();
+            return AgxwEscapeWriteReply(
+                header, payload, &Adapter->G17Params,
+                sizeof(Adapter->G17Params));
+        }
+        if (!Adapter->MeasuredParamsValid ||
+            required != (uint32_t)sizeof(Adapter->MeasuredParams)) {
             AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_NODEV);
             return STATUS_DEVICE_NOT_READY;
         }

@@ -152,7 +152,8 @@ Journal reason names below are in `SMALL_CAPS`.
 - Evidence: `SUBMIT` / `DMA_FETCH`, `detail` = failure VA, `status` = core result.
 
 **U3. Malformed or unsupported command.**
-- Failure: compute or attachment commands, more than one command, or barriers. All are refused cleanly with INVALID_PARAMETER, which puts the context in error.
+- Failure: compute or attachment commands, more than one command, or a barrier other than NONE or 0. All are refused cleanly with INVALID_PARAMETER, which puts the context in error.
+- Barriers: with one command per submit (GET_PARAMS max_commands_per_submission = 1) Linux admits NONE or 0 for each of vdm/cdm (nothing earlier in the submit to wait on); Mesa turns NONE into 0 on the last slice of a split batch. The KMD admits the same pair (`agxw_g17_single_command_barriers`, checked against the Rust parser in integration/agx-wddm-g17-translate). Failure if 0 is refused (every split batch dies on its last slice) or 1 is accepted (a wait on a command that is not in the submit).
 - Evidence: `SUBMIT` / `CMD_TYPE` or `CMD_HEADER`, `detail` = type/size.
 
 **U4. Job open fails.**
@@ -188,6 +189,11 @@ Journal reason names below are in `SMALL_CAPS`.
 **U9. The scheduler runs ahead of the GPU.**
 - Behaviour: one generation is in flight per job. Later packets are queued per VM, at most 8, payloads copied, and published at retirement in submission order. A full queue is refused `QUEUE_FULL`.
 - Evidence: `QUEUE_FULL` entries.
+
+**U10. The winsys's submit record is refused.**
+- Failure: the D3DKMT winsys (Mesa 6688bd96dc5) tags its record v3 (base + read ranges); the G17 validator admitted only v1 and v5, so every Honeykrisp submit would fail with `PRIVATE_DATA`.
+- Behaviour: v3 is admitted with the generic v3 rules (struct size 32, reserved 0, READ_SET_COMPLETE set, CLEAN_SET_COMPLETE clear, at most 256 sorted, non-overlapping ranges) and the J813 user window in place of the G14 one. v2 and v4 (fence dependencies) stay refused; syncs and a result allocation stay refused for every version.
+- False pass: a v3 record whose ranges overlap the driver range, are unsorted, or run past the blob. Check: replay test_submit_private.
 
 ## C. Completion
 

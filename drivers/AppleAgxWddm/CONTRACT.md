@@ -1335,6 +1335,13 @@ ntasi_kmd_uapi_params_global`, **byte-identical to
 (MEASURED `kmd_uapi.h:180-215`). `payload_size` must be `592`. The KMD fills it
 from the same `agxkmd_t6020_params` core that serves the ioctl today.
 
+On a J813 G17 render adapter the payload is the 616-byte
+`drm_asahi_params_global` of Mesa cd05d39 / Linux e50ba38 (the 592-byte block
+plus `usc_generation`, `gpu_hal_generation`, `memory_limit`,
+`client_memory_limit`; `core/agxw_g17_params.h`), the identity announces
+`params_blob_size = 616`, and `payload_size` must equal it. Values and the
+Windows-vs-Linux differences: `integration/agx-wddm-g17-params`.
+
 Note there is no `drm_asahi_get_params` indirection struct — no `pointer`, no
 `size`. The escape buffer *is* the destination, so the user-pointer marshalling
 disappears. That is a small, deliberate simplification.

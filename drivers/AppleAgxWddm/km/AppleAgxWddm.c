@@ -1412,6 +1412,10 @@ static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
         AgxwLifecycleRecordStartFailure(adapter, status);
         return status;
     }
+    /* GET_PARAMS and the identity's device fields, from the identity the boot
+     * just measured; before Started, so the first UMDRIVERPRIVATE query after
+     * the start already names the G17G (integration/agx-wddm-g17-params). */
+    AgxwG17PublishParams(adapter);
     /* The dxgkrnl-facing half: VM/context backends, 42-bit root geometry,
      * allocation transaction pool, DDI journal. Nothing is rolled back. */
     status = AgxwG17RenderInitialize(adapter);

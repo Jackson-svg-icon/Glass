@@ -886,7 +886,13 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
 
     switch (escape->op) {
     case AGXW_ESC_GET_PARAMS:
-        required = AGXW_PARAMS_GLOBAL_SIZE;
+        /* Either published layout; the KMD then requires the one its adapter
+         * identity announced (params_blob_size). */
+        if (escape->payload_size != AGXW_PARAMS_GLOBAL_SIZE &&
+            escape->payload_size != AGXW_PARAMS_GLOBAL_G17_SIZE) {
+            return -1;
+        }
+        required = escape->payload_size;
         break;
     case AGXW_ESC_GET_TIME:
         required = AGXW_GET_TIME_SIZE;

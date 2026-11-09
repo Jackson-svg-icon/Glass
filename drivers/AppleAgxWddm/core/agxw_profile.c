@@ -116,11 +116,27 @@ int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *pro
         return -1;
     if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V1)
         return submit->struct_size == sizeof(*submit) && submit->flags == 0u ? 0 : -1;
-    if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 ||
-        submit->struct_size != sizeof(struct agxw_submit_private_v5))
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V3)
+    {
+        /* The D3DKMT winsys's record: base + read ranges, no clean set. The
+         * generic v3 rules (agxw_submit_private_validate), with this
+         * profile's user window in place of the 39-bit G14 one. */
+        const struct agxw_submit_private_v3 *v3 = (const struct agxw_submit_private_v3 *)submit;
+        if (submit->struct_size != sizeof(*v3) || v3->reserved != 0u ||
+            (submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) != 0u ||
+            (submit->flags & AGXW_SUBMIT_READ_SET_COMPLETE) == 0u ||
+            (submit->flags & AGXW_SUBMIT_CLEAN_SET_COMPLETE) != 0u)
+            return -1;
+        reads = v3->read_range_count;
+    }
+    else if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 ||
+             submit->struct_size != sizeof(struct agxw_submit_private_v5))
         return -1;
-    reads = ((const struct agxw_submit_private_v5 *)submit)->read_range_count;
-    cleans = ((const struct agxw_submit_private_v5 *)submit)->clean_range_count;
+    else
+    {
+        reads = ((const struct agxw_submit_private_v5 *)submit)->read_range_count;
+        cleans = ((const struct agxw_submit_private_v5 *)submit)->clean_range_count;
+    }
     if (reads > AGXW_MAX_READ_RANGES_PER_SUBMIT || cleans > AGXW_MAX_READ_RANGES_PER_SUBMIT)
         return -1;
     bytes = (uint64_t)submit->struct_size +
