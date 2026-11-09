@@ -280,8 +280,13 @@ struct agxw_g17_boot {
     struct agxw_g17_role roles[AGXW_G17_ROLES];
     struct agxw_g17_boot_trace trace;
     uint64_t snapshot[3];
+    /* Graphics/compute stamp flags (resources.rs drain_reports): role 0,
+     * report channel 0, type-1 records OR qword@4 into [0] and qword@12
+     * into [1]. Render completion needs 0xc00, compute bit 12. */
+    uint64_t signalled[2];
     uint8_t attempted;
     uint8_t running;
+    uint8_t faulted;
 };
 
 /* `boot` must be zero-initialized by the caller before the first call.
@@ -291,6 +296,24 @@ struct agxw_g17_boot {
  * every graph/table/DMA allocation and every mapping until reboot. */
 int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
+
+/* ---- Services for the job runtime (valid only while `running`). ---- */
+
+/* Send `payload` on the control endpoint (0x21) of `role`. */
+int agxw_g17_boot_send_control(struct agxw_g17_boot *boot, uint32_t role, uint64_t payload);
+/* One bounded polling step: service both mailboxes, drain report rings
+ * (accumulating `signalled`), fail on a recovery report or crash. */
+int agxw_g17_boot_poll(struct agxw_g17_boot *boot);
+void agxw_g17_boot_sleep(struct agxw_g17_boot *boot, uint32_t us);
+/* Publish TTBAT[ctx] = (ttb0, ttb1), each already tagged `| 1 | ctx << 48`,
+ * under the handoff lock; refuses a non-empty slot; then invalidates. */
+int agxw_g17_boot_publish_context(struct agxw_g17_boot *boot, uint32_t ctx, uint64_t ttb0,
+                                  uint64_t ttb1);
+/* Invalidate GPU translations (dsb sy; tlbi; dsb sy) after a mapping change. */
+void agxw_g17_boot_invalidate(struct agxw_g17_boot *boot);
+/* Failure after publication: stop GFX then GFX1, retain everything, refuse
+ * all later work. Records `status`/`detail` if no failure was recorded. */
+void agxw_g17_boot_fault(struct agxw_g17_boot *boot, int status, uint64_t detail);
 
 /* Encodings (exported for the replay and trace decoders). */
 uint64_t agxw_g17_initdata_doorbell(uint64_t root_va, int *valid);

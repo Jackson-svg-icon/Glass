@@ -910,11 +910,20 @@ static int drain_reports(struct agxw_g17_boot *b, int *recovery)
                 type = ld32(p, records + (size_t)consumer * REPORT_RECORD);
                 if (c == 0u)
                 {
+                    size_t record = records + (size_t)consumer * REPORT_RECORD;
                     b->trace.reports_drained++;
                     if (type == 4u)
                     {
                         *recovery = 1;
                         b->trace.recovery_events++;
+                    }
+                    else if (type == 1u && role == AGXW_G17_ROLE_GFX)
+                    {
+                        /* Unaligned qwords at +4 and +12 (resources.rs:326-329). */
+                        b->signalled[0] |= (uint64_t)ld32(p, record + 4) |
+                                           (uint64_t)ld32(p, record + 8) << 32;
+                        b->signalled[1] |= (uint64_t)ld32(p, record + 12) |
+                                           (uint64_t)ld32(p, record + 16) << 32;
                     }
                 }
                 else
@@ -1141,6 +1150,75 @@ static int run(struct agxw_g17_boot *b)
         return status;
     enter(b, AGXW_G17_STAGE_RUNNING);
     return 0;
+}
+
+/* ---- Services for the job runtime -------------------------------------------------------- */
+
+static int usable(const struct agxw_g17_boot *b)
+{
+    return b && b->running && !b->faulted && !any_crashed(b);
+}
+
+int agxw_g17_boot_send_control(struct agxw_g17_boot *b, uint32_t role, uint64_t payload)
+{
+    if (!usable(b) || role >= AGXW_G17_ROLES)
+        return AGXW_G17_BOOT_ERR_STATE;
+    return send(b, role, EP_CONTROL, payload);
+}
+
+int agxw_g17_boot_poll(struct agxw_g17_boot *b)
+{
+    if (!usable(b))
+        return AGXW_G17_BOOT_ERR_STATE;
+    return poll_step(b);
+}
+
+void agxw_g17_boot_sleep(struct agxw_g17_boot *b, uint32_t us)
+{
+    if (b)
+        b->ops.sleep_us(b->ops.context, us);
+}
+
+void agxw_g17_boot_invalidate(struct agxw_g17_boot *b)
+{
+    if (b)
+        b->ops.tlbi_all(b->ops.context);
+}
+
+int agxw_g17_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
+                                  uint64_t ttb1)
+{
+    uint8_t *handoff, *ttbs;
+    int status;
+    if (!usable(b) || ctx < 5u || ctx >= TTBAT_SLOTS - 1u ||
+        ((ttb0 | ttb1) & TTB_VALID) == 0u || (ttb0 >> 48) != ctx || (ttb1 >> 48) != ctx)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    handoff = b->config.regions[AGXW_G17_REGION_HANDOFF].cpu;
+    ttbs = b->config.regions[AGXW_G17_REGION_TTBS].cpu;
+    if ((status = handoff_lock(b, handoff)) != 0)
+        return status;
+    if (ld64(ttbs, (size_t)ctx * 16u) != 0u || ld64(ttbs, (size_t)ctx * 16u + 8u) != 0u)
+    {
+        handoff_unlock(b, handoff);
+        return AGXW_G17_BOOT_ERR_BUSY;
+    }
+    st64(ttbs, (size_t)ctx * 16u, ttb0);
+    barrier(b);
+    st64(ttbs, (size_t)ctx * 16u + 8u, ttb1);
+    barrier(b);
+    handoff_unlock(b, handoff);
+    b->ops.tlbi_all(b->ops.context);
+    return 0;
+}
+
+void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
+{
+    if (b == NULL)
+        return;
+    (void)fail(b, status, detail);
+    b->faulted = 1;
+    cpu_stop_all(b);
+    b->trace.retained = 1;
 }
 
 int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
