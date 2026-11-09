@@ -1974,6 +1974,137 @@ static void test_submit_compute_exec_failure_boundary(void)
           "unknown stage-1003 boundary has no guessed failing range");
 }
 
+/* The layout-free validators are the G14 layout; the J813 layout comes from
+ * GET_PARAMS and admits the 2^40 USC window the G14 window cannot. */
+static void test_va_layouts(void)
+{
+    struct agxw_va_layout g14, j813, bad;
+    static const uint64_t probes[] = {
+        0, AGXW_PAGE_SIZE, AGXW_VM_USER_START, AGXW_VM_KERNEL_CARVEOUT_BASE,
+        AGXW_VM_KERNEL_CARVEOUT_BASE - AGXW_PAGE_SIZE,
+        AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_PAGE_SIZE,
+        AGXW_VM_USER_END - AGXW_PAGE_SIZE, AGXW_VM_USER_END,
+        UINT64_C(0x100000000), UINT64_C(0x10000000000), UINT64_C(0x123),
+        UINT64_MAX - AGXW_PAGE_MASK};
+    static const uint64_t sizes[] = {0, AGXW_PAGE_SIZE, 2 * AGXW_PAGE_SIZE,
+                                     UINT64_C(0x100000000), UINT64_C(0x4001)};
+    unsigned i, j;
+
+    agxw_va_layout_g14(&g14);
+    for (i = 0; i < sizeof(probes) / sizeof(probes[0]); i++)
+        for (j = 0; j < sizeof(sizes) / sizeof(sizes[0]); j++)
+            check(agxw_va_layout_range_is_user(&g14, probes[i], sizes[j]) ==
+                      agxw_va_range_is_user(probes[i], sizes[j]),
+                  "G14 layout equals the layout-free predicate");
+
+    /* Generations before 17 keep the fixed G14 layout whatever params say. */
+    check(agxw_va_layout_from_params(14u, 0, 0, 0, &bad) == 0 &&
+              memcmp(&bad, &g14, sizeof(g14)) == 0,
+          "G14 params give the G14 layout");
+
+    /* The J813 GET_PARAMS reply (agxw_g17_params.c). */
+    check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
+                                     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+                                     UINT64_C(0x7ffc00000), &j813) == 0,
+          "J813 params give a layout");
+    check(j813.internal_start == UINT64_C(0x1000400000) &&
+              j813.internal_end == UINT64_C(0x1800000000),
+          "J813 internal range is the fixed driver range");
+    check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x10000000000),
+                                       UINT64_C(0x100000000)) == 1,
+          "J813 USC window is user VA");
+    check(agxw_va_range_is_user(UINT64_C(0x10000000000), AGXW_PAGE_SIZE) == 0,
+          "the G14 window refuses the J813 USC window");
+    check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x4000000000),
+                                       UINT64_C(0x4000000000)) == 1,
+          "J813 data window is user VA");
+    check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x1000000000),
+                                       UINT64_C(0x400000)) == 1,
+          "J813 user pages below the driver range");
+    check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x17fffc000),
+                                       AGXW_PAGE_SIZE) == 0 &&
+              agxw_va_layout_range_is_user(&j813, UINT64_C(0x1000400000),
+                                           AGXW_PAGE_SIZE) == 0 &&
+              agxw_va_layout_range_is_user(&j813, UINT64_C(0x17ffffc000),
+                                           AGXW_PAGE_SIZE) == 0 &&
+              agxw_va_layout_range_is_user(&j813, UINT64_C(0x1000000000),
+                                           UINT64_C(0x404000)) == 0,
+          "J813 driver range and anything straddling it refused");
+    check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x100000000),
+                                       AGXW_PAGE_SIZE) == 0,
+          "J813 refuses VA below vm_start");
+    check(agxw_va_layout_range_is_user(&j813,
+                                       (UINT64_C(1) << 42) - UINT64_C(0x8000),
+                                       AGXW_PAGE_SIZE) == 0,
+          "J813 refuses VA at vm_end");
+
+    /* Malformed G17 replies are refused and zero the layout. */
+    check(agxw_va_layout_from_params(17u, 0, UINT64_C(0x100000000), 0x4000,
+                                     &bad) == -1 && bad.user_end == 0,
+          "G17 vm_start 0 refused");
+    check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
+                                     UINT64_C(0x1700000000), 0x4000, &bad) == -1,
+          "G17 window ending inside the driver range refused");
+    check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
+                                     (UINT64_C(1) << 43), 0x4000, &bad) == -1,
+          "G17 window past 2^42 refused");
+    check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
+                                     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+                                     UINT64_C(0x900000000), &bad) == -1,
+          "G17 driver range below vm_start refused");
+    check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
+                                     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+                                     0x1234, &bad) == -1,
+          "G17 unaligned driver range refused");
+
+    /* Context and submit validation through the layout. */
+    {
+        struct agxw_context_private ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.version = AGXW_CONTEXT_PRIVATE_VERSION;
+        ctx.struct_size = (uint32_t)sizeof(ctx);
+        ctx.usc_exec_base = UINT64_C(0x10000000000);
+        check(agxw_context_private_validate_layout(
+                  &ctx, sizeof(ctx), UINT64_C(0x10000000000),
+                  UINT64_C(0x100000000), &j813) == 0,
+              "J813 context with the USC window at 2^40 admitted");
+        check(agxw_context_private_validate(&ctx, sizeof(ctx),
+                                            UINT64_C(0x10000000000),
+                                            UINT64_C(0x100000000)) == -1,
+              "G14 context validator refuses it");
+        check(agxw_context_private_validate_layout(
+                  &ctx, sizeof(ctx), UINT64_C(0x10000000000),
+                  UINT64_C(0x100000000), &g14) == -1,
+              "G14 layout refuses it");
+    }
+    {
+        struct {
+            struct agxw_submit_private_v3 header;
+            struct agxw_submit_read_range ranges[3];
+        } v3;
+        memset(&v3, 0, sizeof(v3));
+        v3.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V3;
+        v3.header.base.struct_size = (uint32_t)sizeof(v3.header);
+        v3.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE;
+        v3.header.read_range_count = 3;
+        v3.ranges[0].gpu_va = UINT64_C(0x4000000000);
+        v3.ranges[0].length = UINT64_C(0x10000);
+        v3.ranges[1].gpu_va = UINT64_C(0x7ffff00000);
+        v3.ranges[1].length = UINT64_C(0x8000);
+        v3.ranges[2].gpu_va = UINT64_C(0x10000000000);
+        v3.ranges[2].length = UINT64_C(0x4000);
+        check(agxw_submit_private_validate_layout(&v3.header.base, sizeof(v3),
+                                                  &j813) == 0,
+              "J813 submit reading the USC window admitted");
+        check(agxw_submit_private_validate(&v3.header.base, sizeof(v3)) == -1,
+              "G14 submit validator refuses the USC window");
+        v3.ranges[2].gpu_va = UINT64_C(0x1000400000);
+        check(agxw_submit_private_validate_layout(&v3.header.base, sizeof(v3),
+                                                  &j813) == -1,
+              "J813 submit reading the driver range refused");
+    }
+}
+
 int main(void)
 {
     test_layout();
@@ -1997,6 +2128,7 @@ int main(void)
     test_direct_page_census();
     test_submit_exec_failure_boundary();
     test_submit_compute_exec_failure_boundary();
+    test_va_layouts();
 
     printf("agxw-contract: OK (%d checks)\n", g_checks);
     return 0;
