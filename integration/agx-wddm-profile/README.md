@@ -39,10 +39,12 @@ J813 does not claim unverified NX or cache-coherent support and requires an idle
 address space for page-table updates in the diagnostic
 [MMU capabilities](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgk_gpummucaps).
 
-The J813 command reader uses the public M5 command-address lower bound
-`0x1000000000` and exclusive upper bound `(1 << 42) - 0x8000`. This is narrower
-than the Linux UAPI VM range, which begins at `0x4000`; it is not a claim that
-all lower GPU addresses are invalid. The entire fixed private range is excluded.
+The J813 user window is Linux's M5 UAPI VM range, `0x4000` to the exclusive
+upper bound `(1 << 42) - 0x8000`; the command reader, read ranges and binds
+accept it minus the fixed private range. Command pointers inside a render
+command and the USC window start at the public M5 `DRIVER_BASE`
+(`0x1000000000`, the profile's `driver_base`), as Linux's
+`user_range_contains` and `QueueUscWindow::validate` (integration/agx-wddm-g17-va).
 Only its first 4 GiB is the compact aperture. Although Linux supports variable
 private reservations, this first slice rejects every J813 reservation other
 than the exact fixed default before calling a backend. Supporting variable

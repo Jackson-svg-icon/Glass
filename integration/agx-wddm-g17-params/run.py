@@ -84,12 +84,6 @@ DIFFERENCES = {
     "features": ("Linux sets VM_STATUS | VM_STATUS_MIRROR (supports_vm_status); the KMD "
                  "has no VM_STATUS parameter group in its escape. SOFT_FAULTS kept as Linux.",
                  lambda p: 0x1),
-    "vm_start": ("Linux: UAT_PGSZ. The KMD admits client pages, read ranges and the USC "
-                 "window only from the J813 profile's user start (DRIVER_BASE).",
-                 lambda p: p["user_start"]),
-    "vm_kernel_min_size": ("Linux: VM_KERNEL_MIN_SIZE (512 MiB, placed by the client). The "
-                           "KMD's driver range is fixed at [private_start, private_end); its "
-                           "size.", lambda p: p["private_end"] - p["private_start"]),
     "memory_limit": ("Linux: memacct ledger, 67 % of RAM. The KMD keeps no committed-memory "
                      "ledger on G17 (VidMm owns residency): no driver limit.", lambda p: 0),
     "client_memory_limit": ("Linux: memacct ledger, 50 % of RAM. As memory_limit.",
@@ -133,9 +127,10 @@ MUTANTS = [
     (PARAMS_C, "timestamp_hz", "#define TIMESTAMP_HZ UINT64_C(1000000000)",
      "#define TIMESTAMP_HZ UINT64_C(24000000)"),
     (PARAMS_C, "vm_end", "out->vm_end = profile->user_end;", "out->vm_end = profile->user_end + 0x4000u;"),
-    (PARAMS_C, "vm_start_linux", "out->vm_start = profile->user_start;", "out->vm_start = 0x4000u;"),
-    (PARAMS_C, "kernel_min_linux", "out->vm_kernel_min_size = profile->private_end - profile->private_start;",
-     "out->vm_kernel_min_size = 0x20000000u;"),
+    (PARAMS_C, "vm_start_driver_base", "out->vm_start = profile->user_start;",
+     "out->vm_start = profile->driver_base;"),
+    (PARAMS_C, "kernel_min_driver_range", "out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;",
+     "out->vm_kernel_min_size = profile->private_end - profile->private_start;"),
     (PARAMS_C, "features_vm_status", "out->features = AGXW_G17_FEATURE_SOFT_FAULTS;",
      "out->features = AGXW_G17_FEATURE_SOFT_FAULTS | AGXW_G17_FEATURE_VM_STATUS;"),
     (PARAMS_C, "max_frequency", "#define MAX_FREQUENCY_KHZ 0u", "#define MAX_FREQUENCY_KHZ 1u"),

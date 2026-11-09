@@ -673,6 +673,31 @@ The AGX **kernel** VA (`0xFFFF_FFA0_0000_0000 … 0xFFFF_FFAE_1000_0000`, five
 protection classes, MEASURED `uat.c:667-745`) lives in TTBR1 and is entirely
 invisible to you. It is not part of the WDDM VA space at all.
 
+**J813 (M5, G17G).** The 42-bit layout of Linux e50ba38's M5 backend
+(`m5/drm.rs` `user_range`, `file.rs`), published by the G17 GET_PARAMS
+(`core/agxw_g17_params.c`):
+
+```
+0x0000_0000_0000_0000 .. 0x0000_0000_0000_3FFF   RESERVED, never mapped
+0x0000_0000_0000_4000 .. 0x0000_0010_003F_FFFF   USER (zero/scratch pages at 4 GiB)
+0x0000_0010_0040_0000 .. 0x0000_0017_FFFF_FFFF   ** KMD driver range (fixed) **
+0x0000_0018_0000_0000 .. 0x0000_03FF_FFFF_7FFF   USER (data from 0x40_0000_0000,
+                                                   USC window at 0x100_0000_0000)
+0x0000_03FF_FFFF_8000 .. 0x0000_03FF_FFFF_FFFF   do not use
+```
+
+- `vm_start = 0x4000`, `vm_end = 2^42 - 0x8000`, `vm_kernel_min_size =
+  0x2000_0000`: Linux's values. On Linux the client places its kernel range
+  with VM_CREATE; here the KMD's is fixed and `vm_kernel_min_size` does not
+  describe it. The contract core names it (`AGXW_J813_DRIVER_START/END`) and
+  `agxw_va_layout_from_params()` returns it as the internal range for every
+  G17 reply, so the winsys's validators and the KMD agree.
+- Binds, read ranges and DMA buffers: the user window minus the driver range.
+  Command pointers inside a render command: from `0x10_0000_0000`
+  (`DRIVER_BASE`), as Linux's `user_range_contains`. The USC window: 4 GiB
+  aligned, from `DRIVER_BASE`, never over the driver range.
+- Proof against Linux, and of every refusal: `integration/agx-wddm-g17-va`.
+
 ### 4.3 The USC window — `ReserveGpuVirtualAddress`
 
 `D3DDDI_RESERVEGPUVIRTUALADDRESS` (MEASURED `d3dukmdt.h`, quoted in full):

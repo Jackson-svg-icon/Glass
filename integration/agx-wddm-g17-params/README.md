@@ -51,9 +51,9 @@ record from both engines) with its decoded fields in `result.json`.
 | num_dies / clusters / cores | ID_COUNTS_1 | measured by the G17 boot |
 | core_masks[] | CORE_MASKS_G14X x3, split per cluster | measured by the G17 boot |
 | max_frequency_khz | 0 | as Linux (no clock policy) |
-| vm_start | 0x10_0000_0000 | J813 profile user start (Linux: 0x4000) |
-| vm_end | 0x3ff_ffff_8000 | J813 profile user end (= Linux USER_END) |
-| vm_kernel_min_size | 0x7_ffc0_0000 | size of the fixed driver range (Linux: 0x2000_0000) |
+| vm_start | 0x4000 | as Linux (m5/drm.rs user_range: UAT_PGSZ) |
+| vm_end | 0x3ff_ffff_8000 | as Linux (USER_END) |
+| vm_kernel_min_size | 0x2000_0000 | as Linux (file.rs VM_KERNEL_MIN_SIZE); the KMD's fixed driver range [0x10_0040_0000, 0x18_0000_0000) is named by the contract core, see integration/agx-wddm-g17-va |
 | max_commands_per_submission | 1 | as Linux m5 |
 | max_attachments | 16 | as Linux |
 | command_timestamp_frequency_hz | 1e9 | as Linux (timestamps in ns; GET_TIME is ns) |
@@ -63,5 +63,7 @@ record from both engines) with its decoded fields in `result.json`.
 Last run (rustc 1.99.1, Apple clang 21.0.0, arm64 macOS): PASS, 7696 cases
 (1086 accepted by Linux and the KMD, 6610 refused by both with the same errno),
 90138 fields compared, 19/19 excerpts verbatim, the Linux and Mesa struct bodies
-identical, 19/19 replay checks, 28/28 mutants killed. The 10-core T8142 record
-(ID_VERSION 0x0b001000): KMD bytes SHA-256 a6493883..., Linux bytes 54cf69f0...
+identical, 19/19 replay checks, 28/28 mutants killed; three documented
+differences (features, memory_limit, client_memory_limit). The 10-core T8142
+record (ID_VERSION 0x0b001000): KMD bytes SHA-256 c0e3f670..., Linux bytes
+54cf69f0...

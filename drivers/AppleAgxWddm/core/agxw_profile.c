@@ -12,19 +12,23 @@ static const struct agxw_hardware_profile profiles[] = {
      AGXW_VM_KERNEL_START,
      AGXW_VM_ADDRESS_END,
      0,
-     0},
-    /* Driver objects (agxw_g17_job.h) live in [0x10_0040_0000,
-     * 0x18_0000_0000) inside each device VM; the client's own pages may sit
-     * below that (the M5 VDM stream at 0x10_0001_8000) and above it (the USC
-     * window at 0x100_0000_0000). */
+     0,
+     AGXW_VM_USER_START},
+    /* The client's window is Linux's (m5/drm.rs user_range: UAT_PGSZ to
+     * 2^42 - 2 pages). Driver objects (agxw_g17_job.h) live in
+     * [0x10_0040_0000, 0x18_0000_0000) inside each device VM, the contract's
+     * fixed J813 driver range; the client's own pages may sit below that (the
+     * zero and scratch pages at 4 GiB, the M5 VDM stream at 0x10_0001_8000)
+     * and above it (the USC window at 0x100_0000_0000). */
     {AGXW_PROFILE_J813,
      {42, 42},
-     UINT64_C(0x1000000000),
+     UINT64_C(0x4000),
      (UINT64_C(1) << 42) - UINT64_C(0x8000),
-     UINT64_C(0x1000400000),
-     UINT64_C(0x1800000000),
+     AGXW_J813_DRIVER_START,
+     AGXW_J813_DRIVER_END,
      UINT64_C(0x1100000000),
-     UINT64_C(0x4000000000)},
+     UINT64_C(0x4000000000),
+     UINT64_C(0x1000000000)},
 };
 
 const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id)
@@ -73,16 +77,21 @@ int agxw_profile_context_private_validate(const struct agxw_hardware_profile *pr
 {
     /* agxw_context_private_validate with the profile's VA limits in place of
      * the 39-bit G14 user window: the whole 32-bit USC window must be user
-     * address space of this profile (J813: 0x100_0000_0000 + 4 GiB). */
+     * address space of this profile (J813: 0x100_0000_0000 + 4 GiB). On J813
+     * it is QueueUscWindow::validate (base 4 GiB aligned, from DRIVER_BASE to
+     * USER_END), and never the driver range. */
+    const uint64_t usc_window = UINT64_C(1) << 32;
     if (!agxw_profile_valid(profile) || ctx == NULL ||
         blob_size < sizeof(struct agxw_context_private) ||
         ctx->version != AGXW_CONTEXT_PRIVATE_VERSION ||
         ctx->struct_size < sizeof(struct agxw_context_private) ||
         ctx->struct_size > blob_size || ctx->priority > (uint32_t)AGXW_PRIORITY_REALTIME ||
         (ctx->flags & ~AGXW_CONTEXT_PRIVATE_FLAGS_KNOWN) != 0u ||
-        (ctx->usc_exec_base & AGXW_PAGE_MASK) != 0u)
+        (ctx->usc_exec_base & AGXW_PAGE_MASK) != 0u ||
+        ctx->usc_exec_base < profile->driver_base ||
+        (profile->id == AGXW_PROFILE_J813 && (ctx->usc_exec_base & (usc_window - 1u)) != 0u))
         return -1;
-    return agxw_profile_user_range(profile, ctx->usc_exec_base, UINT64_C(1) << 32) ? 0 : -1;
+    return agxw_profile_user_range(profile, ctx->usc_exec_base, usc_window) ? 0 : -1;
 }
 
 static int agxw_profile_ranges_valid(const struct agxw_hardware_profile *profile,

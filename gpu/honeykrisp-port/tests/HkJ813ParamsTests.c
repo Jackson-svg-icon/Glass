@@ -9,13 +9,17 @@
  * back at the offsets of Mesa cd05d39's drm_asahi_params_global, as the winsys
  * reads the escape payload, and then drive the Mesa winsys core
  * (src/asahi/lib/agx_d3dkmt_core.c) through what the first real run does:
- * adapter recognition, the user VA layout, VM_CREATE's reservations, queue
- * creation, a USC-window bind and a submit whose read set names a USC-window
- * buffer.
+ * adapter recognition, the user VA layout, VM_CREATE's reservations, the
+ * device-open binds of the zero and scratch pages at 4 GiB (agx_open_device),
+ * queue creation, a USC-window bind and a submit whose read set names the
+ * zero page and a USC-window buffer. The KMD publishes Linux e50ba38's M5
+ * window (vm_start 0x4000, vm_kernel_min_size 512 MiB), so every address here
+ * is the one Mesa binds on Linux.
  *
  * Built and run by run-host-tests.sh against MESA_SOURCE and this tree's
  * contract core.
  */
+#include "agx_abi.h"
 #include "agx_d3dkmt_core.h"
 #include "agx_m5_va.h"
 #include "agxw_g17_params.h"
@@ -99,6 +103,10 @@ main(void)
    CHECK(u32_at(bytes, P_HAL_GENERATION) == 300);
    CHECK(u32_at(bytes, P_MAX_COMMANDS) == 1);
    CHECK((features & ~AGX_D3DKMT_SUPPORTED_FEATURES) == 0);
+   /* Linux e50ba38 m5/drm.rs user_range and file.rs VM_KERNEL_MIN_SIZE. */
+   CHECK(vm_start == UINT64_C(0x4000) &&
+         vm_end == (UINT64_C(1) << 42) - UINT64_C(0x8000) &&
+         vm_kernel_min == UINT64_C(0x20000000));
 
    /* 2. Adapter recognition: identity and GET_PARAMS agree. */
    struct agxw_adapter_identity blob, id;
@@ -132,11 +140,15 @@ main(void)
    CHECK(agx_d3dkmt_plan_m5_vm(&policy.layout, vm_start, vm_end,
                                vm_kernel_min, shader_base, m5.driver_start,
                                m5.driver_end, &plan) == AGX_D3DKMT_OK);
-   CHECK(plan.count == 2);
-   CHECK(plan.ranges[0].base == AGX_M5_DATA_START &&
-         plan.ranges[0].size == AGX_M5_DATA_END - AGX_M5_DATA_START);
-   CHECK(plan.ranges[1].base == shader_base &&
-         plan.ranges[1].size == AGX_M5_SHADER_SIZE);
+   /* All three windows Honeykrisp binds are reserved, none reported outside:
+    * the zero and scratch pages at 4 GiB (64 KiB granular), data, USC. */
+   CHECK(plan.count == 3 && plan.outside_count == 0);
+   CHECK(plan.ranges[0].base == AGX_ZERO_PAGE_ADDRESS &&
+         plan.ranges[0].size == UINT64_C(0x20000));
+   CHECK(plan.ranges[1].base == AGX_M5_DATA_START &&
+         plan.ranges[1].size == AGX_M5_DATA_END - AGX_M5_DATA_START);
+   CHECK(plan.ranges[2].base == shader_base &&
+         plan.ranges[2].size == AGX_M5_SHADER_SIZE);
    for (uint32_t i = 0; i < plan.count; ++i) {
       const uint64_t b = plan.ranges[i].base, e = b + plan.ranges[i].size;
       CHECK(!(b < UINT64_C(0x1800000000) && UINT64_C(0x1000400000) < e));
@@ -144,30 +156,10 @@ main(void)
       CHECK(b % AGX_D3DKMT_RESERVATION_GRANULARITY == 0 &&
             plan.ranges[i].size % AGX_D3DKMT_RESERVATION_GRANULARITY == 0);
    }
-   /* The KMD publishes vm_start 0x10_0000_0000 (Linux: 0x4000), so the
-    * fixed zero and scratch pages Honeykrisp binds at 4 GiB are not user VA
-    * here: they are reported, not reserved. */
-   CHECK(plan.outside_count == 1 &&
-         plan.outside[0].base == UINT64_C(0x100000000) &&
-         plan.outside[0].size == UINT64_C(0x20000));
-   if (plan.outside_count != 0)
-      printf("NOTE: zero/scratch pages [0x%" PRIx64 ", 0x%" PRIx64
-             ") lie below vm_start 0x%" PRIx64 "; their binds will fail\n",
-             plan.outside[0].base,
-             plan.outside[0].base + plan.outside[0].size, vm_start);
-
-   /* With Linux's vm_start the same reply reserves all three windows. */
-   {
-      struct agxw_va_layout linux_like;
-      struct agx_d3dkmt_vm_plan p2;
-      CHECK(agxw_va_layout_from_params(generation, UINT64_C(0x4000), vm_end,
-                                       vm_kernel_min, &linux_like) == 0);
-      CHECK(agx_d3dkmt_plan_m5_vm(&linux_like, UINT64_C(0x4000), vm_end,
-                                  vm_kernel_min, shader_base,
-                                  m5.driver_start, m5.driver_end,
-                                  &p2) == AGX_D3DKMT_OK &&
-            p2.count == 3 && p2.outside_count == 0);
-   }
+   /* Mesa's driver window is the same 32 GiB as on Linux and holds the
+    * KMD's fixed driver range. */
+   CHECK(m5.driver_start == UINT64_C(0x1000000000) &&
+         m5.driver_end == UINT64_C(0x1800000000));
 
    /* 5. Queue creation: the context record names the USC window at 2^40. */
    policy.usc_base = shader_base;
@@ -183,11 +175,47 @@ main(void)
                                               AGX_D3DKMT_USC_SIZE,
                                               &policy.layout) == 0);
 
-   /* 6. Binds: a shader BO in the USC window and a buffer in the data
-    * window, through the production bind policy. */
+   /* 6. Binds: the device-open zero page (64 KiB, READ) and scratch page
+    * (16 KiB, READ|WRITE) at 4 GiB as agx_open_device() creates them, then a
+    * shader BO in the USC window and a buffer in the data window, through the
+    * production bind policy. */
    struct agx_d3dkmt_policy bind_policy;
    CHECK(agx_d3dkmt_bind_policy(shader_base, &policy, &bind_policy) ==
          AGX_D3DKMT_OK);
+   {
+      const struct agx_d3dkmt_bind open_binds[2] = {
+         {.flags = AGX_D3DKMT_BIND_READ, .kmt_handle = 0x40000001u,
+          .range = AGX_ZERO_PAGE_SIZE, .addr = AGX_ZERO_PAGE_ADDRESS},
+         {.flags = AGX_D3DKMT_BIND_READ | AGX_D3DKMT_BIND_WRITE,
+          .kmt_handle = 0x40000002u, .range = UINT64_C(0x4000),
+          .addr = AGX_SCRATCH_PAGE_ADDRESS},
+      };
+      struct agx_kmt_updategpuva_op open_ops[4];
+      uint32_t n = 0;
+      CHECK(AGX_SCRATCH_PAGE_ADDRESS == UINT64_C(0x100010000));
+      CHECK(agx_d3dkmt_translate_binds(open_binds, 2, &bind_policy, open_ops,
+                                       4, &n) == AGX_D3DKMT_OK && n == 2);
+      CHECK(agx_d3dkmt_validate_translated_binds(open_binds, 2, &bind_policy,
+                                                 open_ops, n) ==
+            AGX_D3DKMT_OK);
+      for (uint32_t i = 0; i < n; ++i) {
+         const uint64_t b = open_ops[i].MapProtect.BaseAddress;
+         const uint64_t e = b + open_ops[i].MapProtect.SizeInBytes;
+         CHECK(b >= plan.ranges[0].base &&
+               e <= plan.ranges[0].base + plan.ranges[0].size);
+      }
+      /* A bind into the KMD's driver range is refused, at either end. */
+      const struct agx_d3dkmt_bind driver_binds[2] = {
+         {.flags = AGX_D3DKMT_BIND_READ, .kmt_handle = 0x40000003u,
+          .range = UINT64_C(0x4000), .addr = UINT64_C(0x1000400000)},
+         {.flags = AGX_D3DKMT_BIND_READ, .kmt_handle = 0x40000004u,
+          .range = UINT64_C(0x4000), .addr = UINT64_C(0x17ffffc000)},
+      };
+      for (uint32_t i = 0; i < 2; ++i)
+         CHECK(agx_d3dkmt_translate_binds(&driver_binds[i], 1, &bind_policy,
+                                          open_ops, 4, &n) ==
+               AGX_D3DKMT_ERR_INVAL);
+   }
    const uint64_t shader_bo = shader_base + UINT64_C(0x10000);
    const uint64_t buffer_bo = AGX_M5_DATA_START + UINT64_C(0x200000);
    const struct agx_d3dkmt_bind binds[2] = {
@@ -214,6 +242,9 @@ main(void)
    memset(&submit, 0, sizeof(submit));
    uint32_t count = 0;
    CHECK(agx_d3dkmt_read_range_add_layout(&policy.layout, submit.ranges,
+                                          &count, 4, AGX_ZERO_PAGE_ADDRESS,
+                                          AGX_ZERO_PAGE_SIZE) == AGX_D3DKMT_OK);
+   CHECK(agx_d3dkmt_read_range_add_layout(&policy.layout, submit.ranges,
                                           &count, 4,
                                           AGX_M5_DATA_START + UINT64_C(0x10000),
                                           UINT64_C(0x10000)) == AGX_D3DKMT_OK);
@@ -223,7 +254,7 @@ main(void)
    CHECK(agx_d3dkmt_read_range_add_layout(&policy.layout, submit.ranges,
                                           &count, 4, shader_bo,
                                           UINT64_C(0x10000)) == AGX_D3DKMT_OK);
-   CHECK(count == 3);
+   CHECK(count == 4);
    submit.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V3;
    submit.header.base.struct_size = sizeof(submit.header);
    submit.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE;

@@ -60,12 +60,13 @@ Each item names how the KMD's bytes could be wrong and the check that catches it
    SOFT_FAULTS is kept as Linux m5 reports it. A KMD that sets EXACT_PRIOR,
    PER_COMMAND_INPUT_SYNCS or any other bit lies to Mesa. Check: the features
    word is a documented difference with one exact expected value.
-10. VA fields that describe Linux instead of this KMD: `vm_start` must be the
-   J813 profile's user start (client pages, read ranges and the USC window are
-   admitted only from 0x10_0000_0000), `vm_kernel_min_size` the size of the
-   driver range the KMD refuses ([0x10_0040_0000, 0x18_0000_0000)), `vm_end` the
-   profile's user end. Check: expected values are read from the profile
-   (`agxw_profile_lookup(AGXW_PROFILE_J813)`), not transcribed; Mesa cd05d39's
+10. VA fields that differ from Linux's: `vm_start`, `vm_end` and
+   `vm_kernel_min_size` must equal Linux's (0x4000, 2^42 - 0x8000, 512 MiB),
+   so Mesa reserves and binds the same addresses on both (the zero and scratch
+   pages at 4 GiB). The KMD's fixed driver range is not a params field: the
+   contract core names it (integration/agx-wddm-g17-va proves the KMD and the
+   winsys refuse it). Check: field-by-field equality with the Rust, and the
+   profile's user window is the published one; Mesa cd05d39's
    own `agx_m5_va_layout()` (agx_m5_va.h) must accept the KMD's values with the
    M5 shader base, and its driver window must contain the KMD's driver range
    and sit below the data window (0x40_0000_0000).

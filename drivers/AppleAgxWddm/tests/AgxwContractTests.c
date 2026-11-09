@@ -2002,14 +2002,23 @@ static void test_va_layouts(void)
               memcmp(&bad, &g14, sizeof(g14)) == 0,
           "G14 params give the G14 layout");
 
-    /* The J813 GET_PARAMS reply (agxw_g17_params.c). */
-    check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
+    /* The J813 GET_PARAMS reply (agxw_g17_params.c): Linux's window. */
+    check(agxw_va_layout_from_params(17u, UINT64_C(0x4000),
                                      (UINT64_C(1) << 42) - UINT64_C(0x8000),
-                                     UINT64_C(0x7ffc00000), &j813) == 0,
+                                     UINT64_C(0x20000000), &j813) == 0,
           "J813 params give a layout");
     check(j813.internal_start == UINT64_C(0x1000400000) &&
-              j813.internal_end == UINT64_C(0x1800000000),
+              j813.internal_end == UINT64_C(0x1800000000) &&
+              j813.user_start == UINT64_C(0x4000),
           "J813 internal range is the fixed driver range");
+    /* The earlier KMD's reply (vm_start 0x10_0000_0000, the driver range's
+     * size as vm_kernel_min_size) names the same driver range. */
+    check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
+                                     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+                                     UINT64_C(0x7ffc00000), &bad) == 0 &&
+              bad.internal_start == j813.internal_start &&
+              bad.internal_end == j813.internal_end,
+          "the earlier J813 reply names the same driver range");
     check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x10000000000),
                                        UINT64_C(0x100000000)) == 1,
           "J813 USC window is user VA");
@@ -2021,8 +2030,8 @@ static void test_va_layouts(void)
     check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x1000000000),
                                        UINT64_C(0x400000)) == 1,
           "J813 user pages below the driver range");
-    check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x17fffc000),
-                                       AGXW_PAGE_SIZE) == 0 &&
+    check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x17ffffc000),
+                                       2 * AGXW_PAGE_SIZE) == 0 &&
               agxw_va_layout_range_is_user(&j813, UINT64_C(0x1000400000),
                                            AGXW_PAGE_SIZE) == 0 &&
               agxw_va_layout_range_is_user(&j813, UINT64_C(0x17ffffc000),
@@ -2031,7 +2040,12 @@ static void test_va_layouts(void)
                                            UINT64_C(0x404000)) == 0,
           "J813 driver range and anything straddling it refused");
     check(agxw_va_layout_range_is_user(&j813, UINT64_C(0x100000000),
-                                       AGXW_PAGE_SIZE) == 0,
+                                       UINT64_C(0x20000)) == 1 &&
+              agxw_va_layout_range_is_user(&j813, UINT64_C(0x4000),
+                                           AGXW_PAGE_SIZE) == 1,
+          "J813 admits the zero and scratch pages at 4 GiB and vm_start");
+    check(agxw_va_layout_range_is_user(&j813, 0, AGXW_PAGE_SIZE) == 0 &&
+              agxw_va_layout_range_is_user(&j813, 0, 2 * AGXW_PAGE_SIZE) == 0,
           "J813 refuses VA below vm_start");
     check(agxw_va_layout_range_is_user(&j813,
                                        (UINT64_C(1) << 42) - UINT64_C(0x8000),
@@ -2048,10 +2062,14 @@ static void test_va_layouts(void)
     check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
                                      (UINT64_C(1) << 43), 0x4000, &bad) == -1,
           "G17 window past 2^42 refused");
-    check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
+    check(agxw_va_layout_from_params(17u, UINT64_C(0x4000),
                                      (UINT64_C(1) << 42) - UINT64_C(0x8000),
-                                     UINT64_C(0x900000000), &bad) == -1,
-          "G17 driver range below vm_start refused");
+                                     UINT64_C(0x7ffc04000), &bad) == -1,
+          "G17 vm_kernel_min_size beyond the driver range refused");
+    check(agxw_va_layout_from_params(17u, UINT64_C(0x1000404000),
+                                     (UINT64_C(1) << 42) - UINT64_C(0x8000),
+                                     UINT64_C(0x20000000), &bad) == -1,
+          "G17 window starting inside the driver range refused");
     check(agxw_va_layout_from_params(17u, UINT64_C(0x1000000000),
                                      (UINT64_C(1) << 42) - UINT64_C(0x8000),
                                      0x1234, &bad) == -1,

@@ -3948,8 +3948,12 @@ int agxw_va_range_is_user(uint64_t base, uint64_t size);
  * firmware page at AGXW_VM_KERNEL_CARVEOUT_BASE inside the fixed 39-bit
  * window above; every validator without a layout argument uses that layout,
  * unchanged. On J813 (G17) the window is the GET_PARAMS vm_start..vm_end of
- * the 42-bit VM and the range is the KMD's fixed driver range, which ends at
- * AGXW_J813_DRIVER_END and is vm_kernel_min_size long (agxw_g17_params.c).
+ * the 42-bit VM (Linux e50ba38 m5/drm.rs user_range: 0x4000 to 2^42 - 0x8000)
+ * and the range is the KMD's fixed driver range
+ * [AGXW_J813_DRIVER_START, AGXW_J813_DRIVER_END): every page the KMD maps into
+ * a client device VM lies there (core/agxw_g17_job.c, core/agxw_profile.c).
+ * GET_PARAMS cannot describe it: vm_kernel_min_size is Linux's least client
+ * reservation, which on M5 the client places (VM_CREATE kernel_start/end).
  */
 struct agxw_va_layout {
     uint64_t user_start;
@@ -3959,13 +3963,16 @@ struct agxw_va_layout {
 };
 
 #define AGXW_J813_VA_LIMIT    (UINT64_C(1) << 42)
+#define AGXW_J813_DRIVER_START UINT64_C(0x1000400000)
 #define AGXW_J813_DRIVER_END  UINT64_C(0x1800000000)
 
 /* The G13/G14 layout every layout-free validator applies. */
 void agxw_va_layout_g14(struct agxw_va_layout *out);
 
 /* The layout a GET_PARAMS reply describes. gpu_generation 17 and later take
- * vm_start/vm_end/vm_kernel_min_size; earlier generations take the fixed
+ * vm_start/vm_end as the user window and the fixed J813 driver range as the
+ * internal range; the reply must contain that range and name a nonzero
+ * vm_kernel_min_size no larger than it. Earlier generations take the fixed
  * G14 layout whatever the reply says, as before. Returns 0, or -1 (and a
  * zeroed `out`) for a G17 reply that is not a well-formed J813 window. */
 int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,

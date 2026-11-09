@@ -195,6 +195,12 @@ Journal reason names below are in `SMALL_CAPS`.
 - Behaviour: v3 is admitted with the generic v3 rules (struct size 32, reserved 0, READ_SET_COMPLETE set, CLEAN_SET_COMPLETE clear, at most 256 sorted, non-overlapping ranges) and the J813 user window in place of the G14 one. v2 and v4 (fence dependencies) stay refused; syncs and a result allocation stay refused for every version.
 - False pass: a v3 record whose ranges overlap the driver range, are unsorted, or run past the blob. Check: replay test_submit_private.
 
+### VA1. Linux's client window (integration/agx-wddm-g17-va has the differential)
+
+- Failure: the profile keeps `user_start` at `0x10_0000_0000`, so Honeykrisp's zero and scratch pages at 4 GiB are refused as read ranges and DMA buffers. Check: the profile's window is `[0x4000, 2^42 - 0x8000)`, the 4 GiB pages are user, page 0 and the top pages are not.
+- Failure: the USC window widens with the user window (a base at 4 GiB, or off 4 GiB alignment). Check: both refused, as `QueueUscWindow::validate`; the first aligned window above the driver range admitted.
+- Failure: the paging guard keeps the 4 GiB pages from the hardware twin. Check: a leaf write at 4 GiB skips nothing and passes the 42-bit VA check.
+
 ## C. Completion
 
 **C1. The poll timer never arms.** No interrupt object, and the G17 work is not counted as outstanding.

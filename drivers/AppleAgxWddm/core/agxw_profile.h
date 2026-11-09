@@ -15,9 +15,14 @@ struct agxw_hardware_profile
 {
     uint32_t id;
     struct ntasi_agx_uat_params uat;
+    /* The client's GPU VA: [user_start, user_end) minus [private_start,
+     * private_end), the KMD's own. J813: Linux m5/drm.rs user_range. */
     uint64_t user_start, user_end;
     uint64_t private_start, private_end;
     uint64_t compact_end, data_start;
+    /* The lowest USC window base and command address (J813: m5/vm_layout.rs
+     * DRIVER_BASE, as QueueUscWindow::validate and user_range_contains). */
+    uint64_t driver_base;
 };
 const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id);
 int agxw_profile_valid(const struct agxw_hardware_profile *profile);
@@ -28,7 +33,8 @@ int agxw_profile_user_range(const struct agxw_hardware_profile *profile,
 uint32_t agxw_profile_root_index_bits(const struct agxw_hardware_profile *profile);
 /* G17 render path. agxw_context_private_validate with the profile's VA
  * limits: the whole 4 GiB USC window starting at usc_exec_base must be user
- * address space. Returns 0 or -1. */
+ * address space from driver_base up; on J813 the base is also 4 GiB aligned
+ * (m5/command.rs QueueUscWindow::validate). Returns 0 or -1. */
 struct agxw_context_private;
 struct agxw_submit_private;
 int agxw_profile_context_private_validate(const struct agxw_hardware_profile *profile,
