@@ -22,6 +22,7 @@
  */
 #include "agxw_g17_job.h"
 #include "agxw_g17_sksm.h"
+#include "agxw_g17_uapi.h"
 #include <string.h>
 
 #define PAGE UINT64_C(0x4000)
@@ -124,8 +125,8 @@ static const uint8_t queue_ids[2] = {10u, 11u};
 #define NEXT_POLLS 10000u
 
 /* command.rs */
-#define RENDER_PROCESS_EMPTY_TILES (1u << 1)
-#define RENDER_RSRC_SPEC_HI (1u << 4)
+#define RENDER_PROCESS_EMPTY_TILES AGXW_G17_RENDER_PROCESS_EMPTY_TILES
+#define RENDER_RSRC_SPEC_HI AGXW_G17_RENDER_RSRC_SPEC_HI
 
 #define TTB_VALID UINT64_C(1)
 
@@ -539,28 +540,32 @@ struct program
 };
 
 /* The UAPI render command the J813 Linux first job submitted
- * (tools/aurora/j813/m5-drm-render.c:280-311). */
-static const struct
-{
-    uint32_t flags;
-    uint64_t vdm_base, scissor_base, depth_bias_base, occlusion_query_base;
-    uint64_t multisample_control;
-    uint32_t ppp_control;
-    uint16_t width, height, layers;
-    uint8_t utile_width, utile_height, samples, sample_size;
-    uint32_t merge_upper_x, merge_upper_y, depth_clear, stencil_clear, zls_control;
-    uint64_t depth_base, stencil_base, sampler_heap;
-    uint32_t sampler_count;
-    struct program background, end_of_tile, partial_background, partial_end_of_tile;
-} triangle_command = {
-    RENDER_PROCESS_EMPTY_TILES | RENDER_RSRC_SPEC_HI,
-    UINT64_C(0x1000018000), UINT64_C(0x10000180000), UINT64_C(0x100002d8000), 0,
-    0x88u, 0x202u, 256u, 256u, 1u, 32u, 32u, 1u, 0u,
-    0x3bddb3d9u, 0x3bddb3d9u, 0x3f800000u, 0u, 0u, 0, 0, 0, 0u,
-    {0x170200u, UINT64_C(0x40) | (UINT64_C(0xffff8000) << 32)},
-    {0x170400u, 0},
-    {0x170000u, UINT64_C(0x40) | (UINT64_C(0xffff8000) << 32)},
-    {0x170400u, 0},
+ * (tools/aurora/j813/m5-drm-render.c:280-311), as the M5 drm_asahi payload
+ * (agxw_g17_uapi.h). */
+static const struct agxw_g17_uapi_cmd_render triangle_command = {
+    .base = {
+        .flags = AGXW_G17_RENDER_PROCESS_EMPTY_TILES | AGXW_G17_RENDER_RSRC_SPEC_HI,
+        .vdm_ctrl_stream_base = UINT64_C(0x1000018000),
+        .isp_scissor_base = UINT64_C(0x10000180000),
+        .isp_dbias_base = UINT64_C(0x100002d8000),
+        .ppp_multisamplectl = 0x88u,
+        .ppp_ctrl = 0x202u,
+        .width_px = 256u,
+        .height_px = 256u,
+        .layers = 1u,
+        .utile_width_px = 32u,
+        .utile_height_px = 32u,
+        .samples = 1u,
+        .isp_merge_upper_x = 0x3bddb3d9u,
+        .isp_merge_upper_y = 0x3bddb3d9u,
+        .bg = {0x170200u, 0x40u},
+        .eot = {0x170400u, 0u},
+        .partial_bg = {0x170000u, 0x40u},
+        .partial_eot = {0x170400u, 0u},
+        .isp_bgobjdepth = 0x3f800000u,
+    },
+    .bg_rsrc_spec_hi = 0xffff8000u,
+    .bg_partial_rsrc_spec_hi = 0xffff8000u,
 };
 
 /* QueueUscWindow::full_program: strip the low three tag bits. */
@@ -663,99 +668,111 @@ static void triangle_parameters(struct agxw_g17_render_parameters *p,
     c->partial_tile_flags = 0x200000u;
 }
 
-static int translate(struct agxw_g17_job *j)
+/* command.rs translate_render_command for the admitted subset, from an M5
+ * drm_asahi render payload (agxw_g17_uapi.h). */
+static int translate(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *u)
 {
+    const struct ntasi_kmd_uapi_cmd_render *c = &u->base;
+    const uint64_t spec_bg = c->bg.rsrc_spec | ((uint64_t)u->bg_rsrc_spec_hi << 32);
+    const uint64_t spec_eot = c->eot.rsrc_spec | ((uint64_t)u->bg_eot_rsrc_spec_hi << 32);
+    const uint64_t spec_pbg = c->partial_bg.rsrc_spec | ((uint64_t)u->bg_partial_rsrc_spec_hi << 32);
+    const uint64_t spec_peot =
+        c->partial_eot.rsrc_spec | ((uint64_t)u->bg_eot_partial_rsrc_spec_hi << 32);
     struct agxw_g17_render_parameters *p = &j->parameters;
-    struct agxw_g17_render_controls *c = &j->controls;
+    struct agxw_g17_render_controls *ctl = &j->controls;
     uint64_t mask, utile_bytes, background, end_of_tile, partial_background, partial_end_of_tile;
     uint32_t samples_log2;
     int status;
 
     /* drm.rs admit_reference_render */
-    if (triangle_command.width < 1u || triangle_command.width > MAX_DIMENSION ||
-        triangle_command.height < 1u || triangle_command.height > MAX_DIMENSION ||
-        triangle_command.layers != 1u || triangle_command.samples != 1u ||
-        triangle_command.utile_width != 32u || triangle_command.utile_height != 32u ||
-        triangle_command.sampler_heap != 0u || triangle_command.sampler_count != 0u ||
-        triangle_command.occlusion_query_base != 0u)
+    if (c->width_px < 1u || c->width_px > MAX_DIMENSION ||
+        c->height_px < 1u || c->height_px > MAX_DIMENSION ||
+        c->layers != 1u || c->samples != 1u ||
+        c->utile_width_px != 32u || c->utile_height_px != 32u ||
+        c->sampler_heap != 0u || c->sampler_count != 0u ||
+        c->isp_oclqry_base != 0u)
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 1);
+    /* command.rs: helper programs are refused. */
+    if (c->vertex_helper.binary || c->vertex_helper.cfg || c->vertex_helper.data ||
+        c->fragment_helper.binary || c->fragment_helper.cfg || c->fragment_helper.data)
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 6);
     /* drm.rs validate_m5_reference_depth: the triangle has no Z/S. */
-    if (triangle_command.depth_base != 0u || triangle_command.stencil_base != 0u ||
-        triangle_command.zls_control != 0u)
+    if (c->depth.base != 0u || c->stencil.base != 0u ||
+        c->zls_ctrl != 0u)
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 2);
     /* command.rs translate_render_command_with_capacity(.., 32768, false) */
-    if (triangle_command.flags & ~(RENDER_PROCESS_EMPTY_TILES | RENDER_RSRC_SPEC_HI))
+    if (c->flags & ~(RENDER_PROCESS_EMPTY_TILES | RENDER_RSRC_SPEC_HI))
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 3);
-    mask = (triangle_command.flags & RENDER_RSRC_SPEC_HI) ? UINT64_MAX : UINT64_C(0xffffffff);
+    mask = (c->flags & RENDER_RSRC_SPEC_HI) ? UINT64_MAX : UINT64_C(0xffffffff);
     samples_log2 = 0; /* samples == 1 */
-    utile_bytes = (uint64_t)triangle_command.sample_size * triangle_command.utile_width *
-                  triangle_command.utile_height * triangle_command.samples;
+    utile_bytes = (uint64_t)c->sample_size_B * c->utile_width_px *
+                  c->utile_height_px * c->samples;
     if (utile_bytes > TILE_CAPACITY)
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 4);
-    if (triangle_command.vdm_base == 0u || (triangle_command.vdm_base & 3u) != 0u ||
-        !covers(j, triangle_command.vdm_base, 4, 0))
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, triangle_command.vdm_base);
-    if (triangle_command.scissor_base == 0u || (triangle_command.scissor_base & 7u) != 0u ||
-        !covers(j, triangle_command.scissor_base, 8, 0))
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, triangle_command.scissor_base);
-    if (triangle_command.depth_bias_base != 0u &&
-        ((triangle_command.depth_bias_base & 7u) != 0u ||
-         !covers(j, triangle_command.depth_bias_base, 8, 0)))
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, triangle_command.depth_bias_base);
-    if ((status = full_program(j, triangle_command.background.usc, &background)) != 0 ||
-        (status = full_program(j, triangle_command.end_of_tile.usc, &end_of_tile)) != 0 ||
-        (status = full_program(j, triangle_command.partial_background.usc,
+    if (c->vdm_ctrl_stream_base == 0u || (c->vdm_ctrl_stream_base & 3u) != 0u ||
+        !covers(j, c->vdm_ctrl_stream_base, 4, 0))
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, c->vdm_ctrl_stream_base);
+    if (c->isp_scissor_base == 0u || (c->isp_scissor_base & 7u) != 0u ||
+        !covers(j, c->isp_scissor_base, 8, 0))
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, c->isp_scissor_base);
+    if (c->isp_dbias_base != 0u &&
+        ((c->isp_dbias_base & 7u) != 0u ||
+         !covers(j, c->isp_dbias_base, 8, 0)))
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, c->isp_dbias_base);
+    if ((status = full_program(j, c->bg.usc, &background)) != 0 ||
+        (status = full_program(j, c->eot.usc, &end_of_tile)) != 0 ||
+        (status = full_program(j, c->partial_bg.usc,
                                &partial_background)) != 0 ||
-        (status = full_program(j, triangle_command.partial_end_of_tile.usc,
+        (status = full_program(j, c->partial_eot.usc,
                                &partial_end_of_tile)) != 0)
         return status;
 
     /* M5FirmwareMemory::reference_render_profile() */
-    triangle_parameters(p, c);
-    p->width = triangle_command.width;
-    p->height = triangle_command.height;
-    p->encoder = triangle_command.vdm_base;
-    p->layers = triangle_command.layers;
-    p->utile_width = triangle_command.utile_width;
-    p->utile_height = triangle_command.utile_height;
-    p->utile_config = ((uint64_t)(triangle_command.utile_width / 16u) << 12) |
-                      ((uint64_t)(triangle_command.utile_height / 16u) << 14) | samples_log2;
-    p->multisample_control = triangle_command.multisample_control;
-    p->ppp_control = triangle_command.ppp_control;
+    triangle_parameters(p, ctl);
+    p->width = c->width_px;
+    p->height = c->height_px;
+    p->encoder = c->vdm_ctrl_stream_base;
+    p->layers = c->layers;
+    p->utile_width = c->utile_width_px;
+    p->utile_height = c->utile_height_px;
+    p->utile_config = ((uint64_t)(c->utile_width_px / 16u) << 12) |
+                      ((uint64_t)(c->utile_height_px / 16u) << 14) | samples_log2;
+    p->multisample_control = c->ppp_multisamplectl;
+    p->ppp_control = c->ppp_ctrl;
     p->tib_blocks = (utile_bytes + 2047u) / 2048u;
-    p->tile_config = 0x280u | (triangle_command.layers > 1u ? 1u : 0u) |
-                     ((triangle_command.flags & RENDER_PROCESS_EMPTY_TILES) ? 0x10000u : 0u);
+    p->tile_config = 0x280u | (c->layers > 1u ? 1u : 0u) |
+                     ((c->flags & RENDER_PROCESS_EMPTY_TILES) ? 0x10000u : 0u);
     p->depth_dimensions = 0;
-    p->depth_buffer = triangle_command.depth_base;
+    p->depth_buffer = c->depth.base;
     p->depth_aux_buffer = 0;
     p->depth_stride = 0;
     p->depth_aux_stride = 0;
-    p->stencil_buffer = triangle_command.stencil_base;
+    p->stencil_buffer = c->stencil.base;
     p->stencil_aux_buffer = 0;
     p->stencil_stride = 0;
     p->stencil_aux_stride = 0;
-    p->depth_flags = triangle_command.zls_control;
-    p->partial_depth_flags = triangle_command.zls_control |
-                             (triangle_command.depth_base ? (1u << 15) | (1u << 19) : 0u) |
-                             (triangle_command.stencil_base ? (1u << 14) | (1u << 18) : 0u);
-    p->occlusion_query_base = triangle_command.occlusion_query_base;
-    p->scissor_array = triangle_command.scissor_base;
-    p->depth_bias_array = triangle_command.depth_bias_base;
-    p->sampler_array = triangle_command.sampler_heap;
-    p->sampler_count = triangle_command.sampler_count;
-    p->process_empty_tiles = (triangle_command.flags & RENDER_PROCESS_EMPTY_TILES) ? 1u : 0u;
-    p->merge_upper_x_bits = triangle_command.merge_upper_x;
-    p->merge_upper_y_bits = triangle_command.merge_upper_y;
-    p->depth_clear_value_bits = triangle_command.depth_clear;
-    p->stencil_clear_value = triangle_command.stencil_clear;
-    p->load_pipeline_bind = p->bg_resource_prefix | (triangle_command.background.resource_spec & mask);
+    p->depth_flags = c->zls_ctrl;
+    p->partial_depth_flags = c->zls_ctrl |
+                             (c->depth.base ? (1u << 15) | (1u << 19) : 0u) |
+                             (c->stencil.base ? (1u << 14) | (1u << 18) : 0u);
+    p->occlusion_query_base = c->isp_oclqry_base;
+    p->scissor_array = c->isp_scissor_base;
+    p->depth_bias_array = c->isp_dbias_base;
+    p->sampler_array = c->sampler_heap;
+    p->sampler_count = c->sampler_count;
+    p->process_empty_tiles = (c->flags & RENDER_PROCESS_EMPTY_TILES) ? 1u : 0u;
+    p->merge_upper_x_bits = c->isp_merge_upper_x;
+    p->merge_upper_y_bits = c->isp_merge_upper_y;
+    p->depth_clear_value_bits = c->isp_bgobjdepth;
+    p->stencil_clear_value = c->isp_bgobjvals;
+    p->load_pipeline_bind = p->bg_resource_prefix | (spec_bg & mask);
     p->load_pipeline = background;
-    p->store_pipeline_bind = triangle_command.end_of_tile.resource_spec & mask;
+    p->store_pipeline_bind = spec_eot & mask;
     p->store_pipeline = end_of_tile;
     p->partial_load_pipeline_bind =
-        p->bg_resource_prefix | (triangle_command.partial_background.resource_spec & mask);
+        p->bg_resource_prefix | (spec_pbg & mask);
     p->partial_load_pipeline = partial_background;
-    p->partial_store_pipeline_bind = triangle_command.partial_end_of_tile.resource_spec & mask;
+    p->partial_store_pipeline_bind = spec_peot & mask;
     p->partial_store_pipeline = partial_end_of_tile;
 
     /* drm.rs:331-359 */
@@ -763,12 +780,12 @@ static int translate(struct agxw_g17_job *j)
     p->depth_aux_stride = 0;
     p->stencil_stride = 0;
     p->stencil_aux_stride = 0;
-    p->aux_fb_flags = (triangle_command.zls_control & (3u << 25)) == (2u << 25) ? 0x14c000u
+    p->aux_fb_flags = (c->zls_ctrl & (3u << 25)) == (2u << 25) ? 0x14c000u
                                                                                  : 0x10c000u;
-    c->store_pipeline_2 = p->store_pipeline;
-    c->store_pipeline_2_bind = p->store_pipeline_bind;
-    c->partial_store_pipeline_2 = p->partial_store_pipeline;
-    c->partial_store_pipeline_2_bind = p->partial_store_pipeline_bind;
+    ctl->store_pipeline_2 = p->store_pipeline;
+    ctl->store_pipeline_2_bind = p->store_pipeline_bind;
+    ctl->partial_store_pipeline_2 = p->partial_store_pipeline;
+    ctl->partial_store_pipeline_2_bind = p->partial_store_pipeline_bind;
     /* drm.rs:361-362, render.rs:110-121 */
     j->usc_required[0] = 0x7d4000u;
     j->usc_required[1] = 0x934000u;
@@ -2105,7 +2122,7 @@ static int build(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle)
     if ((status = load_bundle(j, bundle)) != 0)
         return status;
     enter(j, AGXW_G17_JOB_STAGE_TRANSLATE);
-    if ((status = translate(j)) != 0)
+    if ((status = translate(j, &triangle_command)) != 0)
         return status;
     if ((status = claim_context(j)) != 0)
         return status;

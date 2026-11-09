@@ -70,6 +70,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     core = ROOT / "drivers/AppleAgxWddm/core"
     uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
+    kmd = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
     boot_model = ROOT / "integration/agx-wddm-g17-boot/replay.c"
     c_sources = [core / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm", "bundle")]
     c_sources += [core / "agxw_kernel_uat.c", uat / "agx_uat.c"]
@@ -117,7 +118,7 @@ def main():
         cc = os.environ.get("CC", "clang")
         flags = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-                 "-fno-omit-frame-pointer", "-I", core, "-I", uat]
+                 "-fno-omit-frame-pointer", "-I", core, "-I", uat, "-I", kmd]
         assert run(flags + [HERE / "bundle-check.c", core / "agxw_g17_bundle.c", "-o",
                             out / "bundle-check"], "build-bundle-check.log") == 0, "build bundle-check"
         assert run(flags + [HERE / "replay.c"] + c_sources + ["-o", out / "replay"],
