@@ -76,6 +76,7 @@ struct agxw_g17_platform
     ULONG job_delay_ms; /* serviced pause between RUNNING and the job (default 2000) */
     WCHAR output_path[260];
     struct agxw_g17_job *job;
+    struct agxw_g17_stopped_regs stopped;
     struct agxw_g17_boot boot;
 };
 
@@ -716,6 +717,11 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         RtlInitUnicodeString(&name, L"AgxwG17Clocks");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, clocks, sizeof(clocks));
     }
+    if (P->stopped.magic == AGXW_G17_STOPPED_MAGIC)
+    {
+        RtlInitUnicodeString(&name, L"AgxwG17StoppedRegs");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->stopped, sizeof(P->stopped));
+    }
     RtlInitUnicodeString(&name, L"AgxwG17ReportLog");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.report_log,
                         sizeof(P->boot.report_log));
@@ -866,6 +872,9 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                 p->job->postmortem.clock_physical = AgxwG17CounterPhysical(NULL);
             }
         }
+        /* Items 48-50: after any stop, the read-only register snapshot. */
+        if (p->boot.faulted)
+            agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
         AgxwG17PersistJob(Adapter, p, jobResult);
         /* The image is evidence either way: on a failure past publication it is
          * the post-mortem copy of the retained output pages. */
