@@ -328,13 +328,16 @@ then publishes the fragment record. It is a diagnostic, not a fix.
 
 64. Publish anything for queue 11 (its inner head or its outer record)
     before the TA record has been consumed (outer consumers equal the
-    producer), the TA end timestamp is nonzero, and the configured delay has
-    elapsed after that; or let queue 11's head move in the first step.
-65. Wait without a bound or without servicing the firmware. The TA wait polls
-    through the boot poll (recovery or crash fails closed) at no less than
-    1 ms per step, and gives up after 1000 polls with TIMEOUT and detail
-    tag 0x5354 ('ST'). The fault path takes the full evidence (live
-    registers, stop, post-mortem) exactly as a draw fault does.
+    producer), the TA end timestamp is nonzero, the firmware wrote the TA's
+    stamp (generation x 0x100, trace 0x10a), and the settle has been stalled
+    after that; or let queue 11's head move in the first step.
+65. Wait without a bound or without servicing the firmware, or wait with
+    Windows sleeps (their granularity cost 4.6-43 ms a frame on boot 72).
+    The TA wait spins in 10 us stalls, runs the boot poll every 1 ms of
+    spinning (recovery or crash fails closed), and gives up after 1 s
+    (100000 steps) with TIMEOUT and detail tag 0x5354 ('ST'). The fault
+    path takes the full evidence (live registers, stop, post-mortem)
+    exactly as a draw fault does.
 66. Ring other than one doorbell per record: split rings TA then fragment
     (two per generation); off rings one, as before.
 67. Change anything else. Off: records, items, descriptors, doorbells and
@@ -344,8 +347,9 @@ then publishes the fragment record. It is a diagnostic, not a fix.
 68. Lose the timing evidence: the trace keeps the delay, the polls to TA
     done, the TA end timestamp seen, and the counter at both doorbells; each
     generation record keeps the same for its draw.
-69. Turn it on by default. AgxwG17JobSplitUs defaults to 0 (off) and is
-    capped at 100 ms.
+69. Turn it on by default for the replayed triangle: AgxwG17JobSplitUs
+    defaults to 0 (off); its value is the settle stall, capped at 2 ms.
+    (The WDDM submit path, checkpoint 2, splits by default.)
 70. Split generation N differently. Each generation follows 64-68, after its
     TA timestamps are re-zeroed and against its own outer index.
 
@@ -396,8 +400,8 @@ firmware model and injects one fault per case. Item -> case:
 | 62, 63 | every fault: the live snapshot holds the listed registers read while both CPUs ran (RUN set), once; happy path and refusals: no live read |
 | 48 | after a job fault: registers read with the guard passed; CPU still busy after the stop: nothing past the ASC status read |
 | 64, 66, 67 | split: model checks at the TA doorbell queue 11's head unmoved, producer +1 and the TA record equal to the paired one; at the fragment doorbell the TA retired and the delay serviced, then the full paired checks (head moved early, no wait, no settle: mutation runs caught) |
-| 65 | split: TA never retires: bounded at 1000 polls, tag 'ST', post-mortem, no fragment doorbell; recovery while waiting fails closed before the fragment record; every wait step sleeps 1 ms |
+| 65 | split: TA never retires: bounded at 100000 10-us spin steps, tag 'ST', post-mortem, no fragment doorbell; recovery while waiting fails closed before the fragment record; the wait stalls, never sleeps short; TA retired but never stamped: no fragment record |
 | 68, 70 | split: trace version 2 and every generation record keep delay, polls, TA end and both counters; generations 2..4 split the same way |
-| 69 | split delay 1 us runs as 1 ms, 1 s is capped at 100 ms; off by default (every paired case unchanged) |
+| 69 | split settle 1 us runs as 1 us, 1 s is capped at 2 ms; off by default (every paired case unchanged) |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

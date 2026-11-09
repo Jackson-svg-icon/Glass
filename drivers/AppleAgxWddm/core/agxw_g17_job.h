@@ -44,7 +44,7 @@ extern "C" {
 #define AGXW_G17_JOB_SNAPSHOTS 5u
 #define AGXW_G17_JOB_TRACE_MAGIC UINT32_C(0x4a373147) /* 'G17J' */
 #define AGXW_G17_JOB_TRACE_VERSION 2u
-#define AGXW_G17_JOB_SPLIT_MAX_US 100000u
+#define AGXW_G17_JOB_SPLIT_MAX_US 2000u
 
 /* What each allocation is for (diagnostics only; every one is retained). */
 enum agxw_g17_job_purpose {
@@ -74,10 +74,10 @@ struct agxw_g17_job_ops {
      * fragment descriptor at each draw (items 59-61). */
     uint32_t flags;
     /* Items 64-70: 0 publishes the TA and fragment records together (as
-     * before). Nonzero publishes the TA record alone, waits until it was
-     * consumed and its end timestamp landed, services the firmware for this
-     * long (raised to 1 ms, at most AGXW_G17_JOB_SPLIT_MAX_US), then
-     * publishes the fragment record. A diagnostic, off by default. */
+     * before). Nonzero publishes the TA record alone, spins until it was
+     * consumed, its end timestamp landed and the firmware wrote its stamp,
+     * stalls this long (at most AGXW_G17_JOB_SPLIT_MAX_US) for the firmware's
+     * TA bookkeeping, then publishes the fragment record. */
     uint32_t split_delay_us;
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u

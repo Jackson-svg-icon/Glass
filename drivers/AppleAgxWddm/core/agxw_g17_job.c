@@ -113,8 +113,11 @@ static const uint8_t queue_ids[2] = {10u, 11u};
 #define INSTALL_POLLS 1000u
 #define DRAW_POLLS (10000u * 20u)
 #define POLL_US 1000u
-/* Items 64-65: the split TA wait. */
-#define SPLIT_POLLS 1000u
+/* Items 64-65: the split TA wait spins in 10 us steps for at most 1 s and
+ * services the firmware (boot poll) every 1 ms of spinning. */
+#define SPLIT_SPIN_US 10u
+#define SPLIT_SPIN_STEPS 100000u
+#define SPLIT_SERVICE_STEPS 100u
 #define SPLIT_TAG UINT64_C(0x5354)
 /* completion.rs MAX_GRAPHICS_GENERATION; generation N polls at most 10 s. */
 #define GENERATION_MAX UINT32_C(0x00ffffff)
@@ -1379,45 +1382,46 @@ static int publish_records(struct agxw_g17_job *j, uint32_t outer_index, uint16_
     return publish_record_range(j, outer_index, inner_head, 0, 2);
 }
 
-/* Item 69: 0 = paired; otherwise at least one poll step, at most the cap. */
+/* Item 69: 0 = paired; otherwise the settle after the TA retired, capped. */
 static uint32_t split_delay(const struct agxw_g17_job *j)
 {
     uint32_t us = j->ops.split_delay_us;
-    if (us == 0u)
-        return 0;
-    if (us < POLL_US)
-        return POLL_US;
     return us > AGXW_G17_JOB_SPLIT_MAX_US ? AGXW_G17_JOB_SPLIT_MAX_US : us;
 }
 
-/* Items 64, 65: after the TA record's doorbell, wait (bounded, servicing the
- * firmware every step) until that record was consumed and the TA end
- * timestamp landed, then keep servicing for the split delay. */
-static int split_wait(struct agxw_g17_job *j, uint32_t *polls, uint64_t *ta_end)
+/* Items 64, 65: after the TA record's doorbell, spin (bounded, servicing the
+ * firmware every 1 ms) until that record was consumed, the TA end timestamp
+ * landed and the firmware wrote the TA's stamp (trace 0x10a), then stall
+ * for the settle so its remaining TA bookkeeping (pause 0x10, about 35 us
+ * at Linux clocks) is over before the fragment can run. Returns the spin
+ * steps in `polls`. */
+static int split_wait(struct agxw_g17_job *j, uint32_t generation, uint32_t *polls,
+                      uint64_t *ta_end)
 {
+    const uint32_t want = generation * 0x100u;
     uint32_t outer[3];
     int status;
-    for (uint32_t poll = 0; poll < SPLIT_POLLS; poll++)
+    for (uint32_t step = 0; step < SPLIT_SPIN_STEPS; step++)
     {
         uint64_t end;
-        *polls = poll + 1u;
-        if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+        *polls = step + 1u;
+        if (step % SPLIT_SERVICE_STEPS == 0u && (status = agxw_g17_boot_poll(j->boot)) != 0)
             return fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status);
         read_outer(j, outer);
         barrier(j);
         end = get64(j->graph.cpu, TIMESTAMPS + 8u);
-        if (same3(outer, j->outer_head) && end != 0u)
+        if (same3(outer, j->outer_head) && end != 0u &&
+            get32(j->signals.cpu, STAMPS_A + queue_ids[0] * 4u) == want)
         {
             *ta_end = end;
-            for (uint32_t waited = 0; waited < split_delay(j); waited += POLL_US)
-            {
-                agxw_g17_boot_sleep(j->boot, POLL_US);
-                if ((status = agxw_g17_boot_poll(j->boot)) != 0)
-                    return fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status);
-            }
+            if (j->boot->ops.stall_us)
+                j->boot->ops.stall_us(j->boot->ops.context, split_delay(j));
+            if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+                return fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status);
             return 0;
         }
-        agxw_g17_boot_sleep(j->boot, POLL_US);
+        if (j->boot->ops.stall_us)
+            j->boot->ops.stall_us(j->boot->ops.context, SPLIT_SPIN_US);
     }
     read_outer(j, outer);
     return fail(j, AGXW_G17_JOB_ERR_TIMEOUT,
@@ -1535,7 +1539,7 @@ static int publish(struct agxw_g17_job *j)
         return status;
     j->postmortem.draw_counter = t->split_counters[0] = now(j);
     if ((status = doorbell(j)) != 0 ||
-        (status = split_wait(j, &t->split_polls, &t->split_ta_end)) != 0)
+        (status = split_wait(j, 1, &t->split_polls, &t->split_ta_end)) != 0)
         return status;
     put32(j->queues.cpu, pointers_at[1] + 0x40u, agxw_g17_graphics_pointer_head(1));
     if ((status = publish_record_range(j, j->outer_head,
@@ -1998,7 +2002,7 @@ int agxw_g17_job_run_next(struct agxw_g17_job *j, const struct agxw_g17_job_expe
         if ((status = publish_record_range(j, j->outer_head, head, 0, 1)) != 0)
             goto failed;
         g->draw_counter = now(j);
-        if ((status = doorbell(j)) != 0 || (status = split_wait(j, &g->split_polls, &g->split_ta_end)) != 0)
+        if ((status = doorbell(j)) != 0 || (status = split_wait(j, generation, &g->split_polls, &g->split_ta_end)) != 0)
             goto failed;
         put32(j->queues.cpu, pointers_at[1] + 0x40u, head);
         if ((status = publish_record_range(j, j->outer_head, head, 1, 1)) != 0)

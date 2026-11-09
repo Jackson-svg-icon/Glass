@@ -165,6 +165,8 @@ static struct
     int (*control)(int role, uint64_t message);
     void (*tick)(void);
     void (*sleep)(uint32_t us);
+    /* Busy-wait steps (stall_us), counted apart from sleeps; NULL = treat as a sleep. */
+    void (*stall)(uint32_t us);
     void (*tlbi)(void);
     /* Nonzero: role's outbound FIFO reports full. */
     int (*a2i_full)(int role);
@@ -759,6 +761,15 @@ static void sleep_us(void *c, uint32_t us)
         ext.sleep(us);
     tick();
 }
+static void stall_us(void *c, uint32_t us)
+{
+    (void)c;
+    if (ext.stall)
+        ext.stall(us);
+    else if (ext.sleep)
+        ext.sleep(us);
+    tick();
+}
 static uint64_t counter(void *c)
 {
     (void)c;
@@ -877,7 +888,7 @@ static struct agxw_g17_boot *boot;
 static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
 {
     struct agxw_g17_boot_ops ops = {NULL,     mmio_read32, mmio_write32, mmio_read64,
-                                    mmio_write64, sleep_us, sleep_us,     counter,
+                                    mmio_write64, sleep_us, stall_us,     counter,
                                     barrier,  tlbi_all,    alloc_dma};
     struct agxw_g17_boot_config cfg;
     struct agxw_kernel_uat_page lower;
