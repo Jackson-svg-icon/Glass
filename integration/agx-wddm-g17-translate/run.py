@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Differential E2E: the C G17 render-command translator vs the unchanged public Linux Rust."""
+"""Differential E2E: the C G17 render-command translator vs the public Linux Rust.
+
+The C must equal, byte for byte, the Linux e50ba38 m5 Rust with its render
+payload parsed in the asahi_drm.h layout (the verbatim e50ba38
+g18/uapi/command.rs parser) plus the G17 exact-prior refusal; every case where
+that reference differs from the unchanged m5 Rust must fall in a documented
+class (FAILURE-MODEL.md 30-35)."""
 import argparse
 import collections
 import gzip
@@ -36,11 +42,35 @@ REFERENCE_SHA = {
     "resources/graphics_usc.rs": "4e05a11f837a4f5ef67baf84e5212f5eddd370c620a47f11e74fe489e7a36560",
 }
 COMPILED = ["command.rs", "render_desc.rs", "render.rs", "submission.rs"]
+# The asahi_drm.h render layout as Linux e50ba38 parses it for G18.
+G18_UAPI = "drivers/gpu/drm/asahi/g18/uapi/command.rs"
+G18_UAPI_SHA = "9655c0eec6b40e1b998ebf8250ff137f2516f2f372dcd699c85a64922faa5fca"
+# (m5/command.rs lines, replacement lines of g18/uapi/command.rs or None),
+# applied bottom-up: the render constants and UapiRenderCommand::parse.
+UAPI_PATCH = [((11, 11), (34, 47)), ((19, 20), None), ((22, 24), (65, 67)),
+              ((324, 380), (398, 457))]
+UAPI_PATCH_ANCHORS = {11: "pub(crate) const UAPI_RENDER_SIZE: usize = 272;",
+                      20: "pub(crate) const UAPI_G18_RENDER_SIZE: usize = UAPI_RENDER_SIZE + 80;",
+                      24: "pub(crate) const RENDER_G18_RESOURCES: u32 = 1 << 21;",
+                      324: "    fn parse(raw: &[u8]) -> Result<Self, UapiTranslateError> {",
+                      376: "            prior_vdm: get_u64(&raw, 0x100),",
+                      380: "    }"}
+# Payload classes where the asahi_drm.h reference may differ from unchanged m5.
+DIVERGENCE = {
+    "ts_copy_words_0_1": "nonzero byte in 0x100..0x110: m5 reads it as prior_vdm/prior_cdm "
+                         "(unused); asahi_drm.h ts_frag_end_copies[0..1], must be zero",
+    "prior_ordinals": "nonzero byte in 0x140..0x150: m5 refuses it as PayloadTail; asahi_drm.h "
+                      "prior_vdm/prior_cdm, parsed, refused on the submit path (no EXACT_PRIOR)",
+    "flag_bit21": "m5 RENDER_G18_RESOURCES (suffix at 272); asahi_drm.h RENDER_SHADER_WRITES, "
+                  "an unknown flag here",
+    "flag_bit25": "asahi_drm.h RENDER_G18_RESOURCES (suffix at 448); an unknown flag to m5",
+}
 TRANSLATOR = CORE / "agxw_g17_translate.c"
 HEADERS = [CORE / "agxw_g17_translate.h", CORE / "agxw_g17_render.h", CORE / "agxw_g17_uapi.h"]
 JOB_C = CORE / "agxw_g17_job.c"
 INCLUDES = ["-I", CORE, "-I", KMD]
 MIN_CASES = 9000
+MESA_LENGTH, PRIOR_LENGTH, TRIANGLE_LENGTH = 320, 336, 448
 MIN_RANDOM = {"translate": 600, "submit": 400}
 FRAME_LIMIT = 4096
 SANITIZED = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-fsanitize=address,undefined",
@@ -63,15 +93,18 @@ EXPECTED = {  # op -> statuses that must each be produced at least once
         "ProgramOffset"],
     "depth": ["OK", "ZlsFields", "AddressRange"] + PARSE,
     "admit": ["OK", "Reference"],
-    "submit": ["OK", "Reference", "Depth(ZlsFields)", "Depth(AddressRange)"] + PARSE + ATTACH + [
+    "barrier": ["OK", "BarrierFuture"],
+    "submit": ["OK", "Prior", "Reference", "Depth(ZlsFields)", "Depth(AddressRange)"] + PARSE +
+    ATTACH + [
         "FlagsUnknownBits", "FlagsUnsupported", "TilebufferSize", "AddressAlignment",
         "AddressRange", "ZlsFields", "HelperProgram", "QueueUscAlignment", "QueueUscRange",
         "ProgramOffset"],
 }
 UNREACHABLE = {
-    "HeaderTruncated, CommandType, AttachmentBarrier, HardwareCommandCount, BarrierFuture":
+    "HeaderTruncated, CommandType, AttachmentBarrier, HardwareCommandCount":
         "UapiCommandParser only (command headers); this port takes the render payload and the "
-        "attachment payloads, so they cannot occur (named in the status enum).",
+        "attachment payloads, so they cannot occur (named in the status enum). Its first-command "
+        "barrier rule (BarrierFuture) is the barrier op.",
     "Add3ProofAttachments": "translate_compute_command only.",
     "RenderBuild(..)": "never returned by translate_render_command.",
     "ProgramOffset from base + offset overflow":
@@ -86,15 +119,46 @@ UNREACHABLE = {
 # Each mutant is a plausible porting mistake in agxw_g17_translate.c; every one
 # must change at least one case.
 MUTANTS = [
-    ("g18_flag_bit25", "(get32(payload, 0) & AGXW_G17_TRANSLATE_RENDER_G18_RESOURCES) != 0u",
-     "(get32(payload, 0) & (1u << 25)) != 0u"),
-    ("tail_ignored", "if (!has_resources && bytes > RENDER_SIZE", "if (0 && bytes > RENDER_SIZE"),
+    ("g18_flag_m5_bit21", "(get32(payload, 0) & AGXW_G17_TRANSLATE_RENDER_G18_RESOURCES) != 0u",
+     "(get32(payload, 0) & (1u << 21)) != 0u"),
+    ("tail_ignored",
+     "if (bytes > G18_RENDER_SIZE && !all_zero(payload + G18_RENDER_SIZE, bytes - G18_RENDER_SIZE))",
+     "if (0)"),
+    ("ts_copies_unchecked", "!all_zero(raw + TIMESTAMP_COPIES, PRIOR_VDM - TIMESTAMP_COPIES) ||",
+     "0 ||"),
+    ("ts_copies_short", "!all_zero(raw + TIMESTAMP_COPIES, PRIOR_VDM - TIMESTAMP_COPIES) ||",
+     "!all_zero(raw + TIMESTAMP_COPIES + 16u, PRIOR_VDM - TIMESTAMP_COPIES - 16u) ||"),
+    ("ray_query_unchecked", "!all_zero(raw + RAY_QUERY, RENDER_SIZE - RAY_QUERY) ||", "0 ||"),
+    ("g18_suffix_unchecked", "!all_zero(raw + unused_tail, G18_RENDER_SIZE - unused_tail))",
+     "0)"),
+    ("prior_admitted",
+     "    if (command.prior_vdm != 0u || command.prior_cdm != 0u)\n"
+     "        return AGXW_G17_TRANSLATE_PRIOR_REFUSED;\n", ""),
+    ("prior_cdm_admitted", "if (command.prior_vdm != 0u || command.prior_cdm != 0u)",
+     "if (command.prior_vdm != 0u)"),
+    ("prior_after_admission",
+     "    if (command.prior_vdm != 0u || command.prior_cdm != 0u)\n"
+     "        return AGXW_G17_TRANSLATE_PRIOR_REFUSED;\n"
+     "    if ((e = agxw_g17_admit_reference_render(&command)) != 0)\n        return e;",
+     "    if ((e = agxw_g17_admit_reference_render(&command)) != 0)\n        return e;\n"
+     "    if (command.prior_vdm != 0u || command.prior_cdm != 0u)\n"
+     "        return AGXW_G17_TRANSLATE_PRIOR_REFUSED;"),
+    ("barrier_zero_refused", "vdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && vdm_barrier > 0u",
+     "vdm_barrier != AGXW_G17_UAPI_BARRIER_NONE"),
+    ("barrier_one_admitted", "cdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && cdm_barrier > 0u",
+     "cdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && cdm_barrier > 1u"),
+    ("barrier_cdm_unchecked",
+     " ||\n        (cdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && cdm_barrier > 0u))", ")"),
+    ("barrier_fffe_none", "(vdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && vdm_barrier > 0u)",
+     "(vdm_barrier < 0xfffeu && vdm_barrier > 0u)"),
     ("g18_short_accepted", "has_resources && bytes < G18_RENDER_SIZE",
      "has_resources && bytes < RENDER_SIZE"),
     ("high_words_uncrossed", "program(raw, 0xa8, 0xf8, &out->background);\n    program(raw, 0xb0, 0xf0,",
      "program(raw, 0xa8, 0xf0, &out->background);\n    program(raw, 0xb0, 0xf8,"),
-    ("prior_at_header_offset", "out->prior_vdm = get64(raw, 0x100);",
-     "out->prior_vdm = get64(raw, 0x140);"),
+    ("prior_at_m5_offset", "out->prior_vdm = get64(raw, PRIOR_VDM);",
+     "out->prior_vdm = get64(raw, 0x100);"),
+    ("prior_cdm_at_m5_offset", "out->prior_cdm = get64(raw, PRIOR_CDM);",
+     "out->prior_cdm = get64(raw, 0x108);"),
     ("probe_flag_accepted", "if ((c->flags & ~RENDER_FLAGS) != 0u)",
      "if ((c->flags & ~(RENDER_FLAGS | (1u << 31))) != 0u)"),
     ("flag_check_order",
@@ -279,6 +343,38 @@ def unhex(s):
     return b"" if s == "-" else bytes.fromhex(s)
 
 
+def uapi_command(m5_text, g18_text):
+    """m5/command.rs with its render constants and UapiRenderCommand::parse
+    replaced by the verbatim g18/uapi/command.rs ones (UAPI_PATCH)."""
+    lines, g18 = m5_text.splitlines(), g18_text.splitlines()
+    for number, anchor in UAPI_PATCH_ANCHORS.items():
+        assert lines[number - 1] == anchor, f"m5/command.rs:{number} is not {anchor!r}"
+    for (first, last), source in sorted(UAPI_PATCH, reverse=True):
+        lines[first - 1:last] = g18[source[0] - 1:source[1]] if source else []
+    return "\n".join(lines) + "\n"
+
+
+def payload_classes(line):
+    """The DIVERGENCE classes of a case's render payload (empty: none)."""
+    raw = b""
+    for kv in line.split(" ")[2:]:
+        key, value = kv.split("=", 1)
+        if key == "payload":
+            raw = unhex(value)
+    out = set()
+    if any(raw[0x100:0x110]):
+        out.add("ts_copy_words_0_1")
+    if any(raw[0x140:0x150]):
+        out.add("prior_ordinals")
+    if len(raw) >= 4:
+        flags = int.from_bytes(raw[:4], "little")
+        if flags & (1 << 21):
+            out.add("flag_bit21")
+        if flags & (1 << 25):
+            out.add("flag_bit25")
+    return out, len(raw) if raw else None
+
+
 def next_output():
     build = ROOT / "build"
     n = 1
@@ -349,19 +445,41 @@ def main():
             if name in COMPILED:
                 (ref / "m5" / name).write_bytes(data)
         shutil.copyfile(HERE / "reference.rs", ref / "reference.rs")
+        # The asahi_drm.h-layout reference: same files, patched command.rs.
+        g18_data = subprocess.run(["git", "-C", str(args.linux), "show", f"{REVISION}:{G18_UAPI}"],
+                                  capture_output=True, check=True).stdout
+        g18_sha = hashlib.sha256(g18_data).hexdigest()
+        report["linux_reference"]["files"][G18_UAPI] = {
+            "sha256": g18_sha, "pinned": G18_UAPI_SHA,
+            "use": "lines %s replace m5/command.rs lines %s in the uapi build" % (
+                [s for _, s in UAPI_PATCH if s], [m for m, _ in UAPI_PATCH])}
+        assert g18_sha == G18_UAPI_SHA, f"{G18_UAPI}: SHA-256 {g18_sha} != pinned"
+        ref_uapi = out / "reference-uapi"
+        (ref_uapi / "m5").mkdir(parents=True)
+        for name in COMPILED:
+            (ref_uapi / "m5" / name).write_bytes(sources[name])
+        patched = uapi_command(sources["command.rs"].decode(), g18_data.decode())
+        (ref_uapi / "m5" / "command.rs").write_text(patched)
+        shutil.copyfile(HERE / "reference.rs", ref_uapi / "reference.rs")
+        report["linux_reference"]["uapi_command_rs_sha256"] = hashlib.sha256(
+            patched.encode()).hexdigest()
         checked, failed = excerpts((HERE / "reference.rs").read_text(), sources)
         report["excerpts"] = checked
         failures += [{"reason": f"reference.rs excerpt differs from pinned {f}"} for f in failed]
-        if len(checked) < 8:
+        if len(checked) < 9:
             failures.append({"reason": f"only {len(checked)} excerpts found"})
         report["toolchain"] = {"rustc": capture([rustc, "-vV"]),
                                "clang": capture([cc, "--version"]).splitlines()[0],
                                "python": sys.version.split()[0], "host": platform.platform()}
 
-        # 2. Builds: Rust with and without overflow checks; C sanitized and strict.
+        # 2. Builds: both Rust references with and without overflow checks; C
+        # sanitized and strict.
         for mode, checks in (("checked", "on"), ("wrapping", "off")):
             run([rustc, "--edition=2021", "-O", "-C", f"overflow-checks={checks}",
-                 ref / "reference.rs", "-o", out / f"reference-{mode}"], f"rust-{mode}-build.log")
+                 "--cfg", "uapi_layout", ref_uapi / "reference.rs", "-o",
+                 out / f"reference-{mode}"], f"rust-{mode}-build.log")
+            run([rustc, "--edition=2021", "-O", "-C", f"overflow-checks={checks}",
+                 ref / "reference.rs", "-o", out / f"linux-{mode}"], f"linux-{mode}-build.log")
         run([cc] + SANITIZED + INCLUDES + [HERE / "replay.c", TRANSLATOR, "-o", out / "replay"],
             "c-build.log")
         obj = out / "agxw_g17_translate.o"
@@ -445,7 +563,9 @@ def main():
 
         # 6. Engines.
         engines = {"rust_checked": out / "reference-checked",
-                   "rust_wrapping": out / "reference-wrapping", "c": out / "replay"}
+                   "rust_wrapping": out / "reference-wrapping",
+                   "linux_checked": out / "linux-checked",
+                   "linux_wrapping": out / "linux-wrapping", "c": out / "replay"}
         results = {}
         for name, binary in engines.items():
             run([binary, case_file, out / f"results-{name}.txt"], f"{name}.log")
@@ -453,6 +573,8 @@ def main():
             assert list(results[name]) == list(meta), f"{name}: case set or order differs"
         expected, checked_build, actual = (results["rust_wrapping"], results["rust_checked"],
                                            results["c"])
+        linux, linux_checked = results["linux_wrapping"], results["linux_checked"]
+        case_lines = {line.split(" ", 1)[0]: line for line in generated.text().splitlines()}
 
         # 7. Comparison.
         per_case, statuses = {}, collections.defaultdict(collections.Counter)
@@ -467,6 +589,8 @@ def main():
                                  "first_byte": offset})
             if strict != want:
                 failures.append({"case": cid, "reason": "checked and wrapping Rust differ"})
+            if linux_checked[cid] != linux[cid]:
+                failures.append({"case": cid, "reason": "checked and wrapping linux Rust differ"})
             for s in (want[0], got[0]):
                 if s.split(":")[0] in ("BADCASE", "PANIC", "CVIOLATION", "INCONSISTENT") or \
                    s.startswith(("BADCASE", "PANIC", "CVIOLATION", "INCONSISTENT")):
@@ -477,6 +601,38 @@ def main():
             compared_bytes += len(payload)
             per_case[cid] = {"op": info["op"], "class": info["class"], "status": got[0],
                              "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        # 7b. The asahi_drm.h reference against unchanged m5: every difference
+        # in a documented class; the submit op never admits what m5 refuses
+        # and refuses what m5 admits only for nonzero ts-copy words 0-1.
+        divergence = {"equal": 0, "differing": 0, "by_class": collections.Counter(),
+                      "by_op": collections.Counter(), "submit_linux_ok_kmd_refused": 0,
+                      "submit_kmd_ok_linux_refused": 0, "by_length": {}}
+        for cid, info in meta.items():
+            classes, length = payload_classes(case_lines[cid])
+            ours, theirs = expected[cid], linux[cid]
+            if length in (MESA_LENGTH, PRIOR_LENGTH, TRIANGLE_LENGTH):
+                row = divergence["by_length"].setdefault(length, collections.Counter())
+                row["cases"] += 1
+                row["equal_to_linux" if ours == theirs else "differs_from_linux"] += 1
+                row["kmd_ok" if ours[0] == "OK" else "kmd_refused"] += 1
+            if ours == theirs:
+                divergence["equal"] += 1
+                continue
+            divergence["differing"] += 1
+            divergence["by_op"][info["op"]] += 1
+            for name in sorted(classes) or ["none"]:
+                divergence["by_class"][name] += 1
+            if not classes:
+                failures.append({"case": cid, "op": info["op"], "linux": theirs[0],
+                                 "kmd": ours[0], "reason": "undocumented divergence from m5"})
+            if info["op"] == "submit" and ours[0] == "OK" and theirs[0] != "OK":
+                divergence["submit_kmd_ok_linux_refused"] += 1
+                failures.append({"case": cid, "reason": f"KMD admits what m5 refuses ({theirs[0]})"})
+            if info["op"] == "submit" and theirs[0] == "OK" and ours[0] != "OK":
+                divergence["submit_linux_ok_kmd_refused"] += 1
+                if "ts_copy_words_0_1" not in classes:
+                    failures.append({"case": cid, "reason": "KMD refuses an m5 admission outside "
+                                                            "the ts-copy class"})
         if len(meta) < MIN_CASES:
             failures.append({"reason": f"only {len(meta)} cases (minimum {MIN_CASES})"})
         random_ok = collections.Counter(m["op"] for c, m in meta.items()
@@ -577,6 +733,14 @@ def main():
             "files": compressed,
             "coverage": {"required": sum(len(v) for v in EXPECTED.values()), "missing": missing,
                          "unreachable": UNREACHABLE},
+            "uapi_vs_linux_m5": {
+                "classes": DIVERGENCE, "equal": divergence["equal"],
+                "differing": divergence["differing"],
+                "by_class": dict(divergence["by_class"]), "by_op": dict(divergence["by_op"]),
+                "submit_linux_ok_kmd_refused": divergence["submit_linux_ok_kmd_refused"],
+                "submit_kmd_ok_linux_refused": divergence["submit_kmd_ok_linux_refused"],
+                "by_payload_length": {str(k): dict(v) for k, v in
+                                      sorted(divergence["by_length"].items())}},
             "mutants": {"total": len(mutants), "killed": sum(m["killed"] for m in mutants),
                         "detail": mutants},
             "per_case": per_case,
@@ -593,6 +757,9 @@ def main():
         (out / "result.json").write_text(json.dumps(report, indent=1) + "\n")
         summary = {"result": report["result"], "cases": report.get("cases", {}).get("total"),
                    "failures": len(report["failures"]),
+                   "uapi_vs_linux_m5": {k: report.get("uapi_vs_linux_m5", {}).get(k) for k in
+                                        ("differing", "by_class", "submit_linux_ok_kmd_refused",
+                                         "by_payload_length")},
                    "mutants_killed": report.get("mutants", {}).get("killed"),
                    "receipt": str(out / "result.json")}
         print(("PASS " if report["result"] == "passed" else "FAIL ") + json.dumps(summary))

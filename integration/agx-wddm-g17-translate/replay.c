@@ -431,6 +431,8 @@ static void set_status(int e)
         snprintf(status, sizeof(status), "OK");
     else if (e == AGXW_G17_TRANSLATE_REFERENCE_REFUSED)
         snprintf(status, sizeof(status), "ERR:Reference");
+    else if (e == AGXW_G17_TRANSLATE_PRIOR_REFUSED)
+        snprintf(status, sizeof(status), "ERR:Prior");
     else if ((e & AGXW_G17_TRANSLATE_DEPTH_REFUSED) != 0)
         snprintf(status, sizeof(status), "ERR:Depth(%s)", variant(e & ~AGXW_G17_TRANSLATE_DEPTH_REFUSED));
     else
@@ -599,6 +601,14 @@ static void run(const char *op, struct tc *c)
             put_command(&command);
         else if (!untouched(&command, sizeof(command)))
             violation("parse_output_written");
+    }
+    else if (strcmp(op, "barrier") == 0)
+    {
+        const char *v = raw(c, "vdm"), *d = raw(c, "cdm");
+        uint64_t vdm = hex_span(c, "vdm", v, strlen(v)), cdm = hex_span(c, "cdm", d, strlen(d));
+        if (vdm > 0xffffu || cdm > 0xffffu)
+            bad(c, "barrier");
+        set_status(agxw_g17_single_command_barriers((uint16_t)vdm, (uint16_t)cdm));
     }
     else if (strcmp(op, "attachments") == 0)
     {

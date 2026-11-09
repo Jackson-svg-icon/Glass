@@ -148,7 +148,59 @@ Rust refuses) and the check that catches it.
    status produced, in-range random cases must be accepted), and blind spots
    (mutation testing of plausible porting mistakes).
 
+## UAPI render layout (E1, written before the change)
+
+The m5 parser reads `prior_vdm/prior_cdm` at 0x100/0x108 and the G18 suffix
+(flag bit 21) at 272. Mesa cd05d39's `asahi_drm.h` (and Linux e50ba38's own
+`g18/uapi/command.rs`) define `struct drm_asahi_cmd_render` as 320 bytes with
+`ts_frag_end_copies[8]` at 0x100..0x140, `drm_asahi_cmd_render_with_prior`
+(336) with `prior_vdm/prior_cdm` at 0x140/0x148, the ray-query stages at
+0x150..0x1c0 (448), and `DRM_ASAHI_RENDER_G18_RESOURCES` = bit 25 with its
+80-byte suffix at 448. The KMD now parses that layout; the m5 bug is not
+copied. Ways the change could be wrong:
+
+30. Offsets: prior fields still read at 0x100/0x108, or at 0x140 for one and
+   0x108 for the other; the ray-query or timestamp-copy span off by 8 or 16.
+   Check: the parse op serializes `prior_vdm/prior_cdm` and is compared with a
+   reference whose parse is the verbatim e50ba38 `g18/uapi/command.rs`
+   `UapiRenderCommand::parse` (layout constants and body, SHA-pinned excerpt);
+   a nonzero byte at every offset 0..560 for three flag states.
+31. Rules: timestamp copies or ray-query words not required to be zero
+   (G17 implements neither), a tail beyond 448 (or 528 with the G18 flag)
+   accepted, the G18 flag left at bit 21, or a flagged payload shorter than
+   528 accepted. Check: the same tail sweeps; flag-bit sweeps with lengths 320,
+   336, 448, 527, 528.
+32. Exact-prior admission: G17 advertises no `EXACT_PRIOR_BARRIERS`, so a
+   nonzero `prior_vdm` or `prior_cdm` must be refused on the submit path
+   (`AGXW_G17_TRANSLATE_PRIOR_REFUSED`, ENOTSUPP, staged before
+   `admit_reference_render`); zero ordinals in a 336-byte packet are accepted
+   as Linux accepts them. Check: the 336-byte family (zero, vdm-only, cdm-only,
+   both), and a mutant that drops the check.
+33. Divergence from Linux leaks beyond the documented classes. The fixed
+   reference must equal unchanged e50ba38 on every case except those with a
+   nonzero byte in 0x100..0x110 (Linux reads them as the unused prior words),
+   a nonzero byte in 0x140..0x150 (Linux: PayloadTail; KMD: parsed, refused at
+   submit), or flag bit 21 or 25 set. On the submit op the KMD may never accept
+   what Linux refuses, and may refuse what Linux accepts only in the first
+   class (nonzero timestamp-copy words 0-1, which Mesa never writes). Check:
+   run.py classifies every differing case from its payload bytes and fails on
+   any other difference; it reports the counts.
+34. Mesa's packets: the 320-byte render command Mesa cd05d39 sends on M5 (bytes
+   256..319 zero, no prior) and the 448-byte packet of the triangle client must
+   keep Linux's verdict and bytes. Check: the admission set re-encoded at 320
+   and 448 bytes; run.py reports counts per payload length.
+
+## Single-command barriers (step 3)
+
+35. Linux `UapiCommandParser::next_hardware` admits a render barrier NONE or
+   <= the renders before it in the submit, and likewise for compute; with one
+   hardware command per submit that is NONE or 0 for each. The KMD could keep
+   refusing 0, accept 1, accept 0 only on one of the two fields, or treat
+   0xfffe as NONE. Check: a `barrier` op compares every pair from a value set
+   (0, 1, 2, 0x7fff, 0x8000, 0xfffe, 0xffff, random) with the Rust parser on a
+   one-command buffer.
+
 Out of scope (named so nobody assumes otherwise): `UapiCommandParser` (headers,
-barriers, command counts), compute translation, the G18 adapter, the drm.rs
+command counts; only its first-command barrier rule is checked), compute translation, the G18 adapter, the drm.rs
 `GpuAddressSpace` implementation (the space is a callback here), queue
 publication and any hardware behaviour.

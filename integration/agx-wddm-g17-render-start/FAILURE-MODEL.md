@@ -152,7 +152,8 @@ Journal reason names below are in `SMALL_CAPS`.
 - Evidence: `SUBMIT` / `DMA_FETCH`, `detail` = failure VA, `status` = core result.
 
 **U3. Malformed or unsupported command.**
-- Failure: compute or attachment commands, more than one command, or barriers. All are refused cleanly with INVALID_PARAMETER, which puts the context in error.
+- Failure: compute or attachment commands, more than one command, or a barrier other than NONE or 0. All are refused cleanly with INVALID_PARAMETER, which puts the context in error.
+- Barriers: with one command per submit (GET_PARAMS max_commands_per_submission = 1) Linux admits NONE or 0 for each of vdm/cdm (nothing earlier in the submit to wait on); Mesa turns NONE into 0 on the last slice of a split batch. The KMD admits the same pair (`agxw_g17_single_command_barriers`, checked against the Rust parser in integration/agx-wddm-g17-translate). Failure if 0 is refused (every split batch dies on its last slice) or 1 is accepted (a wait on a command that is not in the submit).
 - Evidence: `SUBMIT` / `CMD_TYPE` or `CMD_HEADER`, `detail` = type/size.
 
 **U4. Job open fails.**

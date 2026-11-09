@@ -11,6 +11,14 @@
 //! the excerpts between `BEGIN EXCERPT` / `END EXCERPT` are copied verbatim
 //! and run.py compares them line-for-line with the pinned files; the code
 //! around them is the shim (queue, VM, runtime, address space, errno).
+//!
+//! run.py builds this file twice. The `linux` build includes m5/command.rs
+//! exactly as pinned. The `uapi` build (`--cfg uapi_layout`) includes a copy
+//! whose render-payload constants and `UapiRenderCommand::parse` are replaced
+//! by the verbatim e50ba38 `g18/uapi/command.rs` ones (the asahi_drm.h layout)
+//! and adds the one G17 rule the KMD keeps on top: a nonzero exact-prior
+//! ordinal is refused (ENOTSUPP) before `admit_reference_render`. The C must
+//! equal the `uapi` build; run.py classifies every `uapi`/`linux` difference.
 #![allow(dead_code, unused_imports, unused_variables, unused_mut, unused_parens, unexpected_cfgs,
          non_upper_case_globals, non_snake_case)]
 
@@ -511,13 +519,20 @@ mod drm_excerpt {
             }
             parser.finish().map_err(|_| EINVAL)?;
             // END EXCERPT
-            // BEGIN EXCERPT drm.rs 304-363
+            // BEGIN EXCERPT drm.rs 304-309
             let command::ParsedHardwareCommand::Render {
                 payload, vertex_attachments, fragment_attachments, ..
             } = command else {
                 pr_err!("M5 submit admission rejected: neither a render nor a compute command\n");
                 return Err(ENOTSUPP);
             };
+            // END EXCERPT
+            // G17 KMD (uapi build only): no EXACT_PRIOR_BARRIERS feature.
+            #[cfg(uapi_layout)]
+            if payload.prior_vdm != 0 || payload.prior_cdm != 0 {
+                return Err(ENOTSUPP);
+            }
+            // BEGIN EXCERPT drm.rs 310-363
             admit_reference_render(&payload).map_err(|error| {
                 pr_err!("M5 render admission rejected size={}x{} layers={} utiles={}x{} samples={} sample_bytes={} positions={:#x}\n",
                     payload.width, payload.height, payload.layers,
@@ -735,9 +750,11 @@ fn attachments(raw: &Option<Vec<u8>>) -> Result<UapiAttachmentList, UapiTranslat
     }
 }
 
-/// Staged class of a drm.rs refusal: Reference and Depth(..) are ENOTSUPP.
+/// Staged class of a drm.rs refusal: Prior (uapi build), Reference and
+/// Depth(..) are ENOTSUPP.
 enum Staged {
     Translate(UapiTranslateError),
+    Prior,
     Reference,
     Depth(UapiTranslateError),
 }
@@ -745,6 +762,7 @@ enum Staged {
 fn staged_name(s: &Staged) -> String {
     match s {
         Staged::Translate(e) => err_name(*e),
+        Staged::Prior => "ERR:Prior".into(),
         Staged::Reference => "ERR:Reference".into(),
         Staged::Depth(e) => format!("ERR:Depth({e:?})"),
     }
@@ -770,6 +788,21 @@ fn run(op: &str, c: &Case) -> Out {
             Ok(cmd) => ("OK".into(), ser_command(&cmd)),
             Err(e) => (err_name(e), Vec::new()),
         },
+        "barrier" => {
+            // UapiCommandParser on a one-command buffer: a RENDER header with
+            // the case's barriers and an empty (zero-extended) payload.
+            let mut cmdbuf = Vec::new();
+            let barrier = |key: &str| u16::try_from(c.get(key)).unwrap_or_else(|_| bad(key));
+            for v in [0u16, 0, barrier("vdm"), barrier("cdm")] {
+                cmdbuf.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut parser = command::UapiCommandParser::new(&cmdbuf);
+            match parser.next_hardware() {
+                Ok(Some(_)) => ("OK".into(), Vec::new()),
+                Ok(None) => ("ERR:NoCommand".into(), Vec::new()),
+                Err(e) => (err_name(e), Vec::new()),
+            }
+        }
         "attachments" => match command::harness_parse_attachments(&c.bytes("raw")) {
             Ok(l) => {
                 let mut o = Vec::new();
@@ -835,6 +868,10 @@ fn run(op: &str, c: &Case) -> Out {
                 let v = attachments(&va).map_err(Staged::Translate)?;
                 let f = attachments(&fa).map_err(Staged::Translate)?;
                 let cmd = command::harness_parse_render(&payload).map_err(Staged::Translate)?;
+                #[cfg(uapi_layout)]
+                if cmd.prior_vdm != 0 || cmd.prior_cdm != 0 {
+                    return Err(Staged::Prior);
+                }
                 drm_excerpt::admit(&cmd).map_err(|_| Staged::Reference)?;
                 command::validate_m5_reference_depth(&cmd, &Model).map_err(Staged::Depth)?;
                 command::translate_render_command(cmd, v, f, win, &Model,

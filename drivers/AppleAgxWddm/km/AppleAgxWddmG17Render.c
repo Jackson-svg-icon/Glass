@@ -36,6 +36,7 @@
 #include "AppleAgxWddm.h"
 #include "agxw_g17_boot.h"
 #include "agxw_g17_job.h"
+#include "agxw_g17_translate.h"
 
 #define AGXW_G17R_TAG 'R71G'
 #define AGXW_G17R_MAGIC 0x52373147u /* 'G17R' */
@@ -1527,8 +1528,11 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        STATUS_DEVICE_HARDWARE_ERROR, where, SubmissionFenceId);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    /* Exactly one drm_asahi RENDER command, no barriers (first scope). The
-     * header is read only after CmdbufSize covers it (fix 4). */
+    /* Exactly one drm_asahi RENDER command (GET_PARAMS publishes
+     * max_commands_per_submission = 1), whose barriers are NONE or 0 as Linux
+     * admits for a submit's first command: nothing earlier in the submit to
+     * wait on (Mesa turns NONE into 0 on the last slice of a split batch).
+     * The header is read only after CmdbufSize covers it (fix 4). */
     if (CmdbufSize < sizeof(header))
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_HEADER,
@@ -1542,8 +1546,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        where, header.cmd_type | ((ULONGLONG)header.size << 16));
         return STATUS_NOT_SUPPORTED;
     }
-    if (header.vdm_barrier != NTASI_KMD_UAPI_BARRIER_NONE ||
-        header.cdm_barrier != NTASI_KMD_UAPI_BARRIER_NONE || header.size == 0u ||
+    if (agxw_g17_single_command_barriers(header.vdm_barrier, header.cdm_barrier) != 0 ||
+        header.size == 0u ||
         header.size > AGXW_G17R_PAYLOAD_MAX ||
         (uint32_t)sizeof(header) + header.size != CmdbufSize)
     {

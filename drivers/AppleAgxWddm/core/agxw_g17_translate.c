@@ -2,7 +2,9 @@
 /* WDK-free C11 port of public Linux drivers/gpu/drm/asahi/m5/command.rs
  * (render translation) and the render half of m5/drm.rs M5Queue::submit at
  * e50ba38b24140fc0751b811ea093c8f843bcec76, MIT option. Every check keeps the
- * Rust order; see integration/agx-wddm-g17-translate/FAILURE-MODEL.md. */
+ * Rust order; see integration/agx-wddm-g17-translate/FAILURE-MODEL.md. The
+ * render payload is parsed in the asahi_drm.h layout, as e50ba38's
+ * g18/uapi/command.rs parses it, not at m5's offsets (FAILURE-MODEL 30-34). */
 #include "agxw_g17_translate.h"
 #include "agxw_g17_uapi.h"
 #include <string.h>
@@ -20,14 +22,19 @@
 #define PAGE_SIZE UINT64_C(0x4000)
 #define RENDER_SIZE AGXW_G17_UAPI_RENDER_SIZE
 #define G18_RENDER_SIZE AGXW_G17_UAPI_G18_RENDER_SIZE
+#define TIMESTAMP_COPIES AGXW_G17_UAPI_RENDER_TIMESTAMP_COPIES
+#define PRIOR_VDM AGXW_G17_UAPI_RENDER_PRIOR_VDM
+#define PRIOR_CDM AGXW_G17_UAPI_RENDER_PRIOR_CDM
+#define RAY_QUERY AGXW_G17_UAPI_RENDER_RAY_QUERY
 #define WINDOW AGXW_G17_USC_WINDOW_SIZE
 
 _Static_assert(RENDER_FLAGS == AGXW_G17_TRANSLATE_RENDER_FLAGS, "RENDER_FLAGS");
 _Static_assert(RENDER_PROCESS_EMPTY_TILES == AGXW_G17_RENDER_PROCESS_EMPTY_TILES, "flag");
 _Static_assert(RENDER_RSRC_SPEC_HI == AGXW_G17_RENDER_RSRC_SPEC_HI, "flag");
-/* The offsets UapiRenderCommand::parse reads, against the shared header. The
- * m5 parser reads prior_vdm/prior_cdm at 0x100/0x108, where asahi_drm.h (and
- * agxw_g17_uapi.h) place ts_frag_end_copies; it consumes nothing beyond 272. */
+/* The offsets UapiRenderCommand::parse reads, against the shared header
+ * (asahi_drm.h). Linux m5 reads prior_vdm/prior_cdm at 0x100/0x108, inside
+ * ts_frag_end_copies; this parser follows the header, as e50ba38's
+ * g18/uapi/command.rs does. */
 _Static_assert(offsetof(struct ntasi_kmd_uapi_cmd_render, isp_zls_pixels) == 0x04, "dims");
 _Static_assert(offsetof(struct ntasi_kmd_uapi_cmd_render, vdm_ctrl_stream_base) == 0x08, "vdm");
 _Static_assert(offsetof(struct ntasi_kmd_uapi_cmd_render, vertex_helper) == 0x10, "vhelper");
@@ -58,6 +65,12 @@ _Static_assert(offsetof(struct agxw_g17_uapi_cmd_render, bg_eot_partial_rsrc_spe
                "peot hi");
 _Static_assert(offsetof(struct agxw_g17_uapi_cmd_render, bg_rsrc_spec_hi) == 0xf8, "bg hi");
 _Static_assert(offsetof(struct agxw_g17_uapi_cmd_render, bg_partial_rsrc_spec_hi) == 0xfc, "pbg hi");
+_Static_assert(offsetof(struct agxw_g17_uapi_cmd_render, ts_frag_end_copies) == TIMESTAMP_COPIES,
+               "timestamp copies");
+_Static_assert(offsetof(struct agxw_g17_uapi_cmd_render, prior_vdm) == PRIOR_VDM, "prior vdm");
+_Static_assert(offsetof(struct agxw_g17_uapi_cmd_render, prior_cdm) == PRIOR_CDM, "prior cdm");
+_Static_assert(offsetof(struct agxw_g17_uapi_cmd_render, ray_query) == RAY_QUERY, "ray query");
+_Static_assert(sizeof(struct agxw_g17_uapi_cmd_render) == RENDER_SIZE, "render size");
 
 static uint16_t get16(const uint8_t *p, size_t o)
 {
@@ -112,12 +125,15 @@ static void stamps(const uint8_t *raw, size_t o, struct agxw_g17_uapi_stamps *t)
     t->end.offset = get32(raw, o + 12u);
 }
 
-/* UapiRenderCommand::parse (and padded_payload::<UAPI_G18_RENDER_SIZE>). */
+/* UapiRenderCommand::parse of e50ba38 g18/uapi/command.rs (with
+ * padded_payload::<UAPI_G18_RENDER_SIZE>): a flagged G18 suffix must be
+ * complete; timestamp copies, ray-query words and anything after the
+ * structure (or, when flagged, its suffix) must be zero. */
 int agxw_g17_parse_render_command(const uint8_t *payload, size_t bytes,
                                   struct agxw_g17_render_command *out)
 {
     uint8_t raw[G18_RENDER_SIZE];
-    size_t count;
+    size_t count, unused_tail;
     int has_resources;
 
     if (payload == NULL && bytes != 0u)
@@ -125,14 +141,17 @@ int agxw_g17_parse_render_command(const uint8_t *payload, size_t bytes,
     has_resources = bytes >= 4u && (get32(payload, 0) & AGXW_G17_TRANSLATE_RENDER_G18_RESOURCES) != 0u;
     if (has_resources && bytes < G18_RENDER_SIZE)
         return AGXW_G17_TRANSLATE_PAYLOAD_TRUNCATED;
-    if (!has_resources && bytes > RENDER_SIZE && !all_zero(payload + RENDER_SIZE, bytes - RENDER_SIZE))
-        return AGXW_G17_TRANSLATE_PAYLOAD_TAIL;
     if (bytes > G18_RENDER_SIZE && !all_zero(payload + G18_RENDER_SIZE, bytes - G18_RENDER_SIZE))
         return AGXW_G17_TRANSLATE_PAYLOAD_TAIL;
     memset(raw, 0, sizeof(raw));
     count = bytes < G18_RENDER_SIZE ? bytes : G18_RENDER_SIZE;
     if (count != 0u)
         memcpy(raw, payload, count);
+    unused_tail = has_resources ? G18_RENDER_SIZE : RENDER_SIZE;
+    if (!all_zero(raw + TIMESTAMP_COPIES, PRIOR_VDM - TIMESTAMP_COPIES) ||
+        !all_zero(raw + RAY_QUERY, RENDER_SIZE - RAY_QUERY) ||
+        !all_zero(raw + unused_tail, G18_RENDER_SIZE - unused_tail))
+        return AGXW_G17_TRANSLATE_PAYLOAD_TAIL;
 
     memset(out, 0, sizeof(*out));
     if (has_resources)
@@ -170,8 +189,19 @@ int agxw_g17_parse_render_command(const uint8_t *payload, size_t bytes,
     out->stencil_clear = get32(raw, 0xcc);
     stamps(raw, 0xd0, &out->vertex_timestamps);
     stamps(raw, 0xe0, &out->fragment_timestamps);
-    out->prior_vdm = get64(raw, 0x100);
-    out->prior_cdm = get64(raw, 0x108);
+    out->prior_vdm = get64(raw, PRIOR_VDM);
+    out->prior_cdm = get64(raw, PRIOR_CDM);
+    return 0;
+}
+
+/* UapiCommandParser::next_hardware for the first hardware command: a barrier
+ * is NONE or at most the commands of its kind before it, of which there are
+ * none. */
+int agxw_g17_single_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier)
+{
+    if ((vdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && vdm_barrier > 0u) ||
+        (cdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && cdm_barrier > 0u))
+        return AGXW_G17_TRANSLATE_BARRIER_FUTURE;
     return 0;
 }
 
@@ -671,6 +701,10 @@ int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
 
     if ((e = agxw_g17_parse_render_command(payload, bytes, &command)) != 0)
         return e;
+    /* G17 advertises no EXACT_PRIOR_BARRIERS (agxw_g17_params.c): an exact
+     * prior ordinal could only name a dependency this queue does not track. */
+    if (command.prior_vdm != 0u || command.prior_cdm != 0u)
+        return AGXW_G17_TRANSLATE_PRIOR_REFUSED;
     if ((e = agxw_g17_admit_reference_render(&command)) != 0)
         return e;
     if ((e = agxw_g17_validate_m5_reference_depth(&command, space)) != 0)
