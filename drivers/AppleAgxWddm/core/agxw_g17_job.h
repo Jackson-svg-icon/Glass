@@ -225,7 +225,7 @@ struct agxw_g17_job_trace {
  * CPUs were asked to stop (items 39-42). The image's oracle counts and hash
  * live here, never in the trace, so a failed run cannot look like success. */
 #define AGXW_G17_JOB_POSTMORTEM_MAGIC UINT32_C(0x50373147) /* 'G17P' */
-#define AGXW_G17_JOB_POSTMORTEM_VERSION 3u
+#define AGXW_G17_JOB_POSTMORTEM_VERSION 4u
 /* Firmware views read in the post-mortem (Linux capture-m5-linux-compute-state.py). */
 enum agxw_g17_job_view {
     AGXW_G17_JOB_VIEW_EVENT_STATE = 0, /* 0xfffffc20c0788000 + 0x2614, 0x80 */
@@ -274,6 +274,8 @@ struct agxw_g17_job_postmortem {
     /* v3: job-graph PM and USC state (Linux graphics-pm-state / -usc-state) */
     uint8_t pm_state[0x400];
     uint8_t usc_state[0x400];
+    /* v4: the registers read live at the failure, before the stop (62-63). */
+    struct agxw_g17_stopped_regs live;
 };
 
 /* One generation of the repeated job (items 51-58). */

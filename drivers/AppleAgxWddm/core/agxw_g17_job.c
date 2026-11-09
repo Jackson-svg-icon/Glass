@@ -1701,6 +1701,9 @@ static void postmortem(struct agxw_g17_job *j)
  * quarantine, stop both CPUs, retain everything. */
 static void fault(struct agxw_g17_job *j)
 {
+    /* Items 62-63: first, while both CPUs still run; once; reads only. */
+    if (j->published && j->postmortem.live.magic == 0u)
+        agxw_g17_boot_read_live(j->boot, &j->postmortem.live);
     for (unsigned i = 0; i < 4u; i++)
         (void)agxw_g17_boot_poll(j->boot);
     snapshot(j, AGXW_G17_JOB_SNAP_FINAL);

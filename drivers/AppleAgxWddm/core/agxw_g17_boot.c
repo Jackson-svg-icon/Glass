@@ -1339,11 +1339,10 @@ int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
 
 /* ---- Stopped-register read (items 48-50) ------------------------------------------------ */
 
+static void read_list(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out);
+
 void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out)
 {
-    static const uint32_t slot_offsets[AGXW_G17_STOPPED_SLOT_REGS] = {
-        0xc0b0u, 0xc0c8u, 0xc0d8u, 0xc128u, 0xc160u, 0xc168u,
-        0xc170u, 0xc0f0u, 0xc0f8u, 0xc020u, 0xc028u, 0xc078u};
     const struct agxw_g17_boot_ops *o;
     if (out == NULL)
         return;
@@ -1376,6 +1375,16 @@ void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
     }
     if (out->flags)
         return;
+    read_list(b, out);
+}
+
+/* Items 48-50, 62: power check, then exactly Linux's list; reads only. */
+static void read_list(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out)
+{
+    static const uint32_t slot_offsets[AGXW_G17_STOPPED_SLOT_REGS] = {
+        0xc0b0u, 0xc0c8u, 0xc0d8u, 0xc128u, 0xc160u, 0xc168u,
+        0xc170u, 0xc0f0u, 0xc0f8u, 0xc020u, 0xc028u, 0xc078u};
+    const struct agxw_g17_boot_ops *o = &b->ops;
     out->power[0] = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe80000u);
     out->power[1] = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe80110u);
     if ((out->power[0] & 0xffu) != 0xffu || (out->power[1] & 0xffu) != 0xffu)
@@ -1401,4 +1410,29 @@ void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
     }
     out->gmmu_bank = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0xd800u);
     out->gmmu_fault_info = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0xd8c0u);
+}
+
+void agxw_g17_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out)
+{
+    const struct agxw_g17_boot_ops *o;
+    if (out == NULL)
+        return;
+    memset(out, 0, sizeof(*out));
+    out->magic = AGXW_G17_STOPPED_MAGIC;
+    out->version = AGXW_G17_STOPPED_VERSION;
+    out->size = (uint32_t)sizeof(*out);
+    out->flags = AGXW_G17_STOPPED_LIVE;
+    if (b == NULL || !b->running || b->faulted || b->ops.read32 == NULL || b->ops.read64 == NULL)
+    {
+        out->flags |= AGXW_G17_STOPPED_NOT_RUNNING;
+        return;
+    }
+    o = &b->ops;
+    for (uint32_t r = 0; r < AGXW_G17_ROLES; r++)
+    {
+        uint32_t w = r == 0 ? AGXW_G17_WINDOW_GFX : AGXW_G17_WINDOW_GFX1;
+        out->cpu_control[r] = o->read32(o->context, w, 0x44u);
+        out->cpu_status[r] = o->read32(o->context, w, 0x48u);
+    }
+    read_list(b, out);
 }

@@ -1124,6 +1124,12 @@ static void after_fault(const char *name, const struct agxw_g17_job *j)
               "%s: post-mortem objects copied from the retained memory", name);
         check(!j->succeeded && j->trace.status != 0, "%s: post-mortem never turns into success (item 40)",
               name);
+        check(pm->live.magic == AGXW_G17_STOPPED_MAGIC && (pm->live.flags & AGXW_G17_STOPPED_LIVE) &&
+                  !(pm->live.flags & (AGXW_G17_STOPPED_NOT_RUNNING | AGXW_G17_STOPPED_POWER_OFF)) &&
+                  (pm->live.cpu_control[0] & 0x10) && (pm->live.cpu_control[1] & 0x10) &&
+                  pm->live.gmmu_fault_info == ((UINT64_C(0xd8c0) << 8) | 64) &&
+                  pm->live.slot[AGXW_G17_STOPPED_SLOT_PROGRESS] == ((UINT64_C(0xc078) << 8) | 64),
+              "%s: live registers read once at the failure, both CPUs still running (items 62-63)", name);
     }
     {
         /* Items 48-50: guarded, read-only, Linux's list only. */
@@ -1146,9 +1152,13 @@ static void after_fault(const char *name, const struct agxw_g17_job *j)
         m.k.cpu_busy_after_stop = 1;
         r0 = stopped_reads;
         agxw_g17_boot_read_stopped(boot, &regs);
-        check(regs.flags == AGXW_G17_STOPPED_NOT_QUIESCED && stopped_reads == r0 && regs.power[0] == 0 &&
-                  mmio_writes == w0,
-              "%s: CPU not quiescent: nothing past the ASC status read (item 48)", name);
+        {
+            unsigned long l0 = live_reads;
+            agxw_g17_boot_read_stopped(boot, &regs);
+            check(regs.flags == AGXW_G17_STOPPED_NOT_QUIESCED && stopped_reads == r0 &&
+                      live_reads == l0 && regs.power[0] == 0 && mmio_writes == w0,
+                  "%s: CPU not quiescent: nothing past the ASC status read (item 48)", name);
+        }
         m.k.cpu_busy_after_stop = 0;
     }
 }
@@ -1160,8 +1170,8 @@ static void after_refusal(const char *name, const struct agxw_g17_job *j, uint64
           "%s: refused before publication: no doorbell, no stop, TTBAT[5] untouched", name);
     check(j->trace.retained == (j->trace.allocations != 0), "%s: allocations retained (%u)", name,
           j->trace.allocations);
-    check(j->postmortem.taken == 0 && j->postmortem.magic == 0,
-          "%s: no post-mortem for a refusal before publication (item 41)", name);
+    check(j->postmortem.taken == 0 && j->postmortem.magic == 0 && j->postmortem.live.magic == 0,
+          "%s: no post-mortem or live read for a refusal before publication (items 41, 63)", name);
     {
         struct agxw_g17_stopped_regs regs;
         unsigned long r0 = stopped_reads, w0 = mmio_writes;
@@ -1522,6 +1532,8 @@ int main(int argc, char **argv)
         fclose(f);
     }
     check(run_job(job) == AGXW_G17_JOB_ERR_STATE, "happy: the same job cannot run twice");
+    check(live_reads == 0 && job->postmortem.live.magic == 0,
+          "happy: no live register read without a failure (item 63)");
     check(job->postmortem.taken == 0 && boot->report_log.first_recovery == AGXW_G17_REPORT_NONE &&
               boot->report_log.channel0_seen == boot->trace.reports_drained &&
               boot->report_log.channel0_seen >= 1 && ld32(boot->report_log.channel0[0].raw, 0) == 1,

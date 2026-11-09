@@ -536,7 +536,7 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
 /* ---- Platform callbacks --------------------------------------------------------------- */
 
 /* Stopped-register list (items 48-50): legal only once both CPUs stopped. */
-static unsigned long mmio_writes, stopped_reads;
+static unsigned long mmio_writes, stopped_reads, live_reads;
 static int both_stopped(void)
 {
     return !(m.cpu[0] & 0x30) && !(m.cpu[1] & 0x30) && !m.k.cpu_busy_after_stop;
@@ -556,8 +556,17 @@ static int stopped_offset(uint32_t off, int width)
 }
 static uint64_t stopped_value(uint32_t off, int width)
 {
+    /* Items 48, 62: after the stop these are stopped reads; before it, live
+     * reads, which the job replay allows only in the failure path. */
     if (!both_stopped())
-        violation("SGX read %x before both CPUs stopped", off);
+    {
+        live_reads++;
+        if (off == 0x103a8)
+            return m.k.other_queue_selected ? 3u : 11u;
+        if (off == 0x10398)
+            return 1u;
+        return ((uint64_t)off << 8) | (uint64_t)width;
+    }
     if ((off == 0x21008 || off == 0x21020 || off == 0x21028) && m.k.other_queue_selected)
         violation("queue register %x read with another queue selected", off);
     stopped_reads++;

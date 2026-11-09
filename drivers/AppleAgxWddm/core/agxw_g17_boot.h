@@ -348,6 +348,8 @@ struct agxw_g17_boot {
 #define AGXW_G17_STOPPED_NOT_QUIESCED 0x2u  /* a CPU still runs: no GPU register read */
 #define AGXW_G17_STOPPED_POWER_OFF 0x4u     /* GPU power not fully on: stopped there */
 #define AGXW_G17_STOPPED_QUEUE_SKIPPED 0x8u /* queue 11 not selected: queue registers skipped */
+#define AGXW_G17_STOPPED_LIVE 0x10u          /* read live at a failure, before the stop (62-63) */
+#define AGXW_G17_STOPPED_NOT_RUNNING 0x20u   /* live read refused: no running session */
 enum agxw_g17_stopped_slot {
     AGXW_G17_STOPPED_FAULT_MASK0 = 0, /* +0xc0b0 */
     AGXW_G17_STOPPED_FAULT_MASK1,     /* +0xc0c8 */
@@ -386,6 +388,9 @@ struct agxw_g17_stopped_regs {
 /* Read-only; valid only after agxw_g17_boot_fault() (or a failed startup)
  * asked both CPUs to stop. Never writes a register. */
 void agxw_g17_boot_read_stopped(struct agxw_g17_boot *boot, struct agxw_g17_stopped_regs *out);
+/* The same list, read live while both CPUs still run (items 62-63): only for
+ * a failure past publication, before agxw_g17_boot_fault(). Never writes. */
+void agxw_g17_boot_read_live(struct agxw_g17_boot *boot, struct agxw_g17_stopped_regs *out);
 
 /* `boot` must be zero-initialized by the caller before the first call.
  * Run the complete startup once. Returns 0 when both roles run and the idle

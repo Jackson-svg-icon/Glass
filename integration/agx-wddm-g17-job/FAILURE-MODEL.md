@@ -296,6 +296,24 @@ leaves both 0, which only matters once the limiter engages.
 61. Change the descriptors when both read 0: they must stay byte-identical
     to Linux's (the zero case is today's behaviour).
 
+## Live register capture at the stall (2026-11-09, after boot 66)
+
+Boot 66's 0x203 trace matches Linux's first correct triangle up to the TA
+return; Linux then raises event 0x200000 again and dispatches the fragment
+stage, J813 under Windows never does, and the watchdog fires 42 ms later,
+although the fragment pixels are correct. The post-stop register read was
+skipped in every run (ASC status 0x6c/0x6e fails Linux's quiescence guard).
+The same registers are therefore read live, at the failure, before the stop.
+
+62. Read anything but Linux's list (event producers, selected slot and its
+    fault/active/DM masks, command/queue pointers, state/time/progress, the
+    selected queue and its enable/stamp/completed only when queue 11 is
+    already selected, the selected GMMU bank's fault info), write any
+    selector, or read while the GPU power domains are not fully on.
+63. Take the live capture anywhere but a failure past publication, after
+    the stop request, or twice; or let it change what follows (the stop,
+    post-mortem and results are as before).
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -340,6 +358,7 @@ firmware model and injects one fault per case. Item -> case:
 | 56, 58 | recovery in generation 2: fails closed with the full fault evidence and a generation-2 record; every generation records polls, oracle, hash and counters |
 | 59, 60 | nonzero GPC words: raw values recorded per generation, bits copied to +0x2104/+0x210c at every doorbell (a wrong offset is caught: mutation run), copy off leaves zero; the model refuses the reads while off or stopped |
 | 61 | happy path: both words read 0, descriptors byte-identical to the independent encoding |
+| 62, 63 | every fault: the live snapshot holds the listed registers read while both CPUs ran (RUN set), once; happy path and refusals: no live read |
 | 48 | after a job fault: registers read with the guard passed; CPU still busy after the stop: nothing past the ASC status read |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |
