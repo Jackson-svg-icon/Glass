@@ -56,6 +56,10 @@ extern "C" {
 
 /* Only the recovery classifier trace bit may be requested (live_boot.rs). */
 #define AGXW_G17_TRACE_RECOVERY UINT32_C(0x200)
+/* Power (0x1) and submission (0x2) classes: armed job probe only (T1). */
+#define AGXW_G17_TRACE_POWER UINT32_C(0x1)
+#define AGXW_G17_TRACE_SUBMISSION UINT32_C(0x2)
+#define AGXW_G17_TRACE_ALLOWED (AGXW_G17_TRACE_RECOVERY | AGXW_G17_TRACE_POWER | AGXW_G17_TRACE_SUBMISSION)
 /* GFX1 utilization controller (shared +0x5d68 / +0x5dcc perf_tgt_utilization,
  * +0x5d70 perf_boost_min_util): native 74/90/74, no-boost 100/100/100. */
 #define AGXW_G17_PERF_NATIVE 0u
@@ -163,7 +167,7 @@ struct agxw_g17_boot_config {
     struct agxw_kernel_uat_ops uat_ops;
     /* Callbacks for the G17 graph's 15 allocations. */
     struct agxw_g17_ops graph_ops;
-    uint32_t trace_flags; /* 0 or AGXW_G17_TRACE_RECOVERY */
+    uint32_t trace_flags; /* subset of AGXW_G17_TRACE_ALLOWED */
     uint32_t perf_policy; /* AGXW_G17_PERF_NATIVE or AGXW_G17_PERF_NO_BOOST (items P1-P3) */
 };
 
@@ -280,9 +284,9 @@ struct agxw_g17_role {
  * protocol). Channel 0 keeps the first records, channel 1 a ring of the
  * last ones; the counts keep counting past capacity. */
 #define AGXW_G17_REPORT_LOG_MAGIC UINT32_C(0x4c373147) /* 'G17L' */
-#define AGXW_G17_REPORT_LOG_VERSION 1u
+#define AGXW_G17_REPORT_LOG_VERSION 2u
 #define AGXW_G17_REPORT_LOG_CHANNEL0 24u
-#define AGXW_G17_REPORT_LOG_CHANNEL1 64u
+#define AGXW_G17_REPORT_LOG_CHANNEL1 256u
 #define AGXW_G17_REPORT_BYTES 0x48u
 #define AGXW_G17_REPORT_NONE UINT32_C(0xffffffff)
 
@@ -303,6 +307,8 @@ struct agxw_g17_report_log {
     uint32_t channel1_seen;
     uint32_t first_recovery; /* index into channel0, or AGXW_G17_REPORT_NONE */
     uint32_t ordinals[2][2]; /* [role][channel] */
+    uint32_t channel1_kept;  /* records in the ring (periodic ones are only counted) */
+    uint32_t periodic;       /* 0x105, 0x106, 0x3000247 records counted, not kept (T2) */
     struct agxw_g17_report_entry channel0[AGXW_G17_REPORT_LOG_CHANNEL0];
     struct agxw_g17_report_entry channel1[AGXW_G17_REPORT_LOG_CHANNEL1];
 };

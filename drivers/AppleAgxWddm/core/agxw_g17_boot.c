@@ -624,7 +624,7 @@ static int admit(struct agxw_g17_boot *b)
             if (ld64(root, (size_t)i * 8u) != 0u)
                 return fail(b, AGXW_G17_BOOT_ERR_REGION, 0x11u);
     }
-    if (b->config.trace_flags & ~AGXW_G17_TRACE_RECOVERY)
+    if (b->config.trace_flags & ~AGXW_G17_TRACE_ALLOWED)
         return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT, b->config.trace_flags);
     if (b->config.perf_policy > AGXW_G17_PERF_NO_BOOST)
         return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT, 0x9e70000u | b->config.perf_policy);
@@ -912,8 +912,12 @@ static void log_report(struct agxw_g17_boot *b, uint32_t role, uint32_t channel,
     }
     else
     {
-        e = &log->channel1[log->channel1_seen % AGXW_G17_REPORT_LOG_CHANNEL1];
+        uint32_t point = ld32(record, 44);
         log->channel1_seen++;
+        if (point == 0x105u || point == 0x106u || point == UINT32_C(0x3000247))
+            log->periodic++; /* T2: counted, not kept */
+        else
+            e = &log->channel1[log->channel1_kept++ % AGXW_G17_REPORT_LOG_CHANNEL1];
     }
     if (e != NULL)
     {

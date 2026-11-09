@@ -582,8 +582,12 @@ static void fw_install_complete(void)
     jm.installed = 1;
     push(0, 0x20, X_UNSOLICITED);
     if (jm.k.many_traces)
-        for (uint32_t i = 0; i < 70; i++)
+        for (uint32_t i = 0; i < 300; i++)
+        {
             trace_record(0x1000 + i);
+            if (i % 10 == 0)
+                trace_record(0x105); /* periodic: counted, not kept (T2) */
+        }
     if (jm.k.recovery_install)
         report(0, 0, 4);
     if (jm.k.crash_install)
@@ -1718,18 +1722,19 @@ int main(int argc, char **argv)
         s3 = run_job(job);
         {
             const struct agxw_g17_report_log *log = &boot->report_log;
-            uint32_t last = (log->channel1_seen - 1u) % AGXW_G17_REPORT_LOG_CHANNEL1;
-            uint32_t oldest = log->channel1_seen % AGXW_G17_REPORT_LOG_CHANNEL1;
+            uint32_t last = (log->channel1_kept - 1u) % AGXW_G17_REPORT_LOG_CHANNEL1;
+            uint32_t oldest = log->channel1_kept % AGXW_G17_REPORT_LOG_CHANNEL1;
             check(s3 == 0 && job->succeeded && log->channel1_seen == boot->trace.trace_records &&
-                      log->channel1_seen >= 70u,
-                  "many trace records: the job still succeeds and every record is counted (%u)",
-                  log->channel1_seen);
-            check(ld32(log->channel1[last].raw, 44) == 0x1000u + 69u &&
+                      log->channel1_seen == log->channel1_kept + log->periodic &&
+                      log->periodic >= 30u && log->channel1_kept >= 300u,
+                  "many trace records: the job still succeeds; every record counted, periodic ones not kept (%u/%u/%u, T2)",
+                  log->channel1_seen, log->channel1_kept, log->periodic);
+            check(ld32(log->channel1[last].raw, 44) == 0x1000u + 299u &&
                       ld32(log->channel1[oldest].raw, 44) ==
-                          0x1000u + 70u - AGXW_G17_REPORT_LOG_CHANNEL1 &&
+                          0x1000u + 300u - AGXW_G17_REPORT_LOG_CHANNEL1 &&
                       log->channel1[last].role == 0 &&
                       log->channel1[last].ordinal == log->ordinals[0][1] - 1u,
-                  "many trace records: the ring keeps the last 64 in order (item 37)");
+                  "many trace records: the ring keeps the last 256 kept records in order (item 37)");
         }
         common("many trace records", job);
         jm.running = 0;

@@ -97,3 +97,20 @@ P2. Patch after the firmware may have read them: only between the graph
     build and the first initdata doorbell, as the trace flags are.
 P3. Accept a policy value other than native (0) or no-boost (1), or lose
     which one was applied.
+
+## Submission trace classes (2026-11-09, after boot 65)
+
+Boot 65 held the CLPC DCS 7 / fabric 4 floor (honoured by the PMC; before
+it, no agent was enabled on any rail), and GFX1 did not boost, yet the
+fragment stage again drew every pixel and never reached end-of-render. The
+boost was a consequence of the stall. Linux traced its first correct
+triangle with m5_fw_trace=515 (0x203): queue setup 0x40, per stage 0x47
+start, 0x43 dispatch, 0x2a/0x2b hardware event, 0x10a, 0x48 return. The
+same classes on J813 show where the fragment stops.
+
+T1. Accept trace bits other than power (0x1), submission (0x2) and
+    recovery (0x200), or the power/submission classes outside an armed job
+    probe (they need continuous draining, which only the probe does).
+T2. Lose the sequence to the periodic records: 0x105 / 0x106 (processing
+    loop) and 0x3000247 (GFX1 tick) are counted, not kept, so the channel-1
+    ring (now 256) holds one job's flow; every record is still counted.

@@ -914,7 +914,8 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
     cfg.uat_ops = (struct agxw_kernel_uat_ops){&m,        uat_allocate, uat_free,   uat_read,
                                                uat_write, uat_sync,     uat_resolve};
     cfg.graph_ops = (struct agxw_g17_ops){&m, graph_allocate, graph_release, graph_sync};
-    cfg.trace_flags = k->trace_flags_bad ? 1u : AGXW_G17_TRACE_RECOVERY;
+    /* T1: 0x4 is neither power, submission nor recovery. */
+    cfg.trace_flags = k->trace_flags_bad ? 0x4u : AGXW_G17_TRACE_ALLOWED;
     cfg.perf_policy = k->perf_policy_bad ? 2u : k->perf_no_boost ? AGXW_G17_PERF_NO_BOOST
                                                                  : AGXW_G17_PERF_NATIVE;
     ops.context = &m;
