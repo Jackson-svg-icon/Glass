@@ -44,6 +44,20 @@
 #
 # Both branch forms build only the d3dkmt winsys with HONEYKRISP_RENDER_AB
 # unset.
+#
+# Pinned generated set (OFF unless both variables are set; J813 base only):
+#
+#   HONEYKRISP_PINNED_GENERATED=<dir> HONEYKRISP_PINNED_GENERATED_SHA256=<hex>
+#
+# replaces mesa_clc, vtn_bindgen2 and asahi_clc with pinned-generated-replay.py
+# through a Meson native file. None of the three tools runs; their outputs
+# (libagx/libpoly SPIR-V, bindgen headers and sources, libagx_shaders.{c,h})
+# are copied from <dir>/files after <dir>/SHA256SUMS is checked against <hex>
+# and every copied file against SHA256SUMS. Any mismatch, or an output the pin
+# does not list, fails the build. The set is meant to come from the Linux build
+# of the same Mesa (see the pin's tools.txt), so the DLL carries the same
+# precompiled shaders as the Linux driver. After the build, the script checks
+# build.ninja and a no-op `ninja -n` that only the replay produced them.
 set -euo pipefail
 
 port=${0:A:h}
@@ -164,7 +178,29 @@ fi
 # Native generators. libagx is precompiled by asahi_clc for every chip the
 # driver supports, so it must come from the same Mesa as the driver: the
 # G14-era tools do not know G17.
-if [[ $mesa_base == $mesa_j813_base ]]; then
+pinned_generated=${HONEYKRISP_PINNED_GENERATED:-}
+pinned_generated_sha256=${HONEYKRISP_PINNED_GENERATED_SHA256:-}
+if [[ -n $pinned_generated || -n $pinned_generated_sha256 ]]; then
+    [[ -n $pinned_generated && $pinned_generated_sha256 =~ '^[0-9a-f]{64}$' ]] || {
+        print -u2 "HONEYKRISP_PINNED_GENERATED needs HONEYKRISP_PINNED_GENERATED_SHA256 (64 lowercase hex digits of its SHA256SUMS)"
+        exit 2
+    }
+    [[ $mesa_base == $mesa_j813_base ]] || {
+        print -u2 "HONEYKRISP_PINNED_GENERATED is supported only on the J813 base"
+        exit 2
+    }
+    pinned_generated=${pinned_generated:A}
+fi
+
+if [[ $mesa_base == $mesa_j813_base && -n $pinned_generated ]]; then
+    # The replay stands in for all three generators; nothing native from
+    # mesa-clc-native-j813 is required or put on PATH.
+    clc_native=
+    glslang=${GLSLANG_VALIDATOR:-$toolchains/glslang-native/bin/glslangValidator}
+    native_tools=("$port/pinned-generated-replay.py" "$glslang")
+    python3 -I "$port/pinned-generated-replay.py" --verify \
+        "$pinned_generated" "$pinned_generated_sha256" || exit 2
+elif [[ $mesa_base == $mesa_j813_base ]]; then
     clc_native=${MESA_CLC_NATIVE:-$toolchains/mesa-clc-native-j813}
     glslang=${GLSLANG_VALIDATOR:-$toolchains/glslang-native/bin/glslangValidator}
     native_tools=("$clc_native/bin/mesa_clc" "$clc_native/bin/vtn_bindgen2"
@@ -657,7 +693,11 @@ else
 fi
 
 export TOOLCHAINS=$toolchains
-export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:$clc_native/bin:$PATH
+if [[ -n $clc_native ]]; then
+    export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:$clc_native/bin:$PATH
+else
+    export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:$PATH
+fi
 if [[ -n $glslang ]]; then
     export PATH=${glslang:h}:$PATH
 fi
@@ -673,7 +713,33 @@ args="-mno-ms-bitfields -DAGX_GPU_DIAG=$gpu_diag -iquote $port/overlay -include 
 if [[ $winsys == d3dkmt ]]; then
     args="$args -I$wddm_core"
 fi
-if [[ $source_mode == mesa-branch ]]; then
+pinned_args=()
+if [[ -n $pinned_generated ]]; then
+    # Separate build and output directories: a Meson directory keeps the
+    # native file it was configured with, and the two kinds of DLL must not
+    # overwrite each other.
+    build_dir=$build_root/honeykrisp-mesa-$winsys-$target-pinned
+    resolved_cross_file=$build_root/honeykrisp-cross-$winsys-$target.txt
+    out_component=$out_component-pinned-generated
+    pinned_native_file=$build_root/honeykrisp-pinned-generated-$target.ini
+    python3 - "$pinned_native_file" "${commands[python3]:A}" \
+        "$port/pinned-generated-replay.py" "$pinned_generated" \
+        "$pinned_generated_sha256" <<'PY'
+import sys
+
+out, python, replay, pin, sums = sys.argv[1:6]
+def quote(s):
+    if "'" in s or "\\" in s or "\n" in s:
+        raise SystemExit(f"cannot quote {s!r} in a Meson native file")
+    return f"'{s}'"
+with open(out, "w", encoding="utf-8") as f:
+    f.write("[binaries]\n")
+    for tool in ("mesa_clc", "vtn_bindgen2", "asahi_clc"):
+        argv = [python, "-I", replay, pin, sums, tool]
+        f.write(f"{tool} = [{', '.join(quote(a) for a in argv)}]\n")
+PY
+    pinned_args=(--native-file="$pinned_native_file")
+elif [[ $source_mode == mesa-branch ]]; then
     build_dir=$build_root/honeykrisp-mesa-$winsys-$target
     resolved_cross_file=$build_root/honeykrisp-cross-$winsys-$target.txt
 else
@@ -722,6 +788,7 @@ configure_mesa() {
     # and DirectX-Headers on its own. Every dependency comes pre-provided from
     # $TOOLCHAINS (see the toolchain manifest); a missing one fails configure.
     "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
+        "${pinned_args[@]}" \
         --wrap-mode=nodownload \
         -Dzlib:default_library=static \
         -Db_ndebug=true \
@@ -782,6 +849,92 @@ dll=$build_dir/src/asahi/vulkan/vulkan_asahi.dll
 
 out=$build_root/$out_component/$target
 mkdir -p "$out/bin" "$out/icd" "$out/symbols"
+
+if [[ -n $pinned_generated ]]; then
+    # Proof that none of the three generators ran. Every command in the build
+    # graph is checked: the tool names may appear only as the replay's tool
+    # argument. A no-op `ninja -n` then shows that what .ninja_log recorded for
+    # each output is the command build.ninja holds now, and every pinned path
+    # in the build directory must equal its SHA256SUMS entry.
+    "$ninja" -C "$build_dir" -t commands > "$out/ninja-commands.txt"
+    "$ninja" -C "$build_dir" -n -d explain > "$out/ninja-noop.txt" 2>&1
+    python3 -I - "$build_dir" "$out" "$port/pinned-generated-replay.py" \
+        "$pinned_generated" "$pinned_generated_sha256" <<'PY' || exit 3
+import hashlib
+import os
+import shlex
+import sys
+
+build, out, replay, pin, sums_sha = sys.argv[1:6]
+tools = {"mesa_clc", "vtn_bindgen2", "asahi_clc"}
+lines = []
+def fail(msg):
+    raise SystemExit(f"pinned generated proof failed: {msg}")
+def sha(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+if sha(os.path.join(pin, "SHA256SUMS")) != sums_sha:
+    fail("SHA256SUMS changed during the build")
+sums = {}
+for line in open(os.path.join(pin, "SHA256SUMS"), encoding="utf-8"):
+    if line.strip():
+        digest, rel = line.split(None, 1)
+        sums[os.path.normpath(rel.strip().lstrip("*"))] = digest
+
+replays = []
+for cmd in open(os.path.join(out, "ninja-commands.txt"), encoding="utf-8"):
+    cmd = cmd.rstrip("\n")
+    if "mesa-clc-native" in cmd:
+        fail(f"command references the native generators: {cmd}")
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        argv = cmd.split()
+    for i, tok in enumerate(argv):
+        if os.path.basename(tok) not in tools:
+            continue
+        if not (tok in tools and i >= 3 and argv[i - 1] == sums_sha and
+                argv[i - 2] == pin and argv[i - 3] == replay):
+            fail(f"generator invoked outside the replay: {cmd}")
+        replays.append((tok, argv[i + 1:]))
+
+if sorted(t for t, _ in replays) != sorted(
+        ["mesa_clc", "mesa_clc", "vtn_bindgen2", "vtn_bindgen2", "asahi_clc"]):
+    fail(f"unexpected replay steps: {[t for t, _ in replays]}")
+lines.append(f"build.ninja: {len(replays)} generator steps, all through "
+             f"{os.path.basename(replay)}; no command runs mesa_clc, "
+             "vtn_bindgen2 or asahi_clc")
+for tool, args in sorted(replays):
+    lines.append(f"  {tool} {' '.join(args)}")
+
+noop = open(os.path.join(out, "ninja-noop.txt"), encoding="utf-8").read()
+if "no work to do" not in noop:
+    fail(f"ninja -n after the build still has work:\n{noop}")
+lines.append("ninja -n -d explain after the build: no work to do (each "
+             "output's .ninja_log command hash matches build.ninja)")
+
+logged = {}
+with open(os.path.join(build, ".ninja_log"), encoding="utf-8") as f:
+    header = f.readline().strip()
+    for line in f:
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) == 5:
+            logged[os.path.normpath(fields[3])] = fields
+lines.append(f".ninja_log ({header}) entries for the pinned outputs:")
+for rel in sorted(sums):
+    if rel not in logged:
+        fail(f"{rel} has no .ninja_log entry")
+    if sha(os.path.join(build, rel)) != sums[rel]:
+        fail(f"{rel} in the build directory differs from the pin")
+    lines.append(f"  {rel}  log-hash {logged[rel][4]}  sha256 {sums[rel]} (= pin)")
+
+with open(os.path.join(out, "PINNED-GENERATED-PROOF.txt"), "w",
+          encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+print("\n".join(lines))
+PY
+fi
 cp "$dll" "$out/symbols/vulkan_asahi.unstripped.dll"
 cp "$dll" "$out/bin/vulkan_asahi.dll"
 "$strip" "$out/bin/vulkan_asahi.dll"
@@ -891,6 +1044,9 @@ fi
     print "GPU diagnostics: $gpu_diag"
     print "MSAA attachment sample counts: 1,2,4"
     print "Patches: $patch_summary"
+    if [[ -n $pinned_generated ]]; then
+        print "Generated libagx/libpoly: pinned set $pinned_generated (SHA256SUMS $pinned_generated_sha256); mesa_clc, vtn_bindgen2 and asahi_clc not run (PINNED-GENERATED-PROOF.txt)"
+    fi
     print "KMD UAPI source: drivers/AppleAgxGpu/cores/kmd-uapi-core"
     if [[ $winsys == d3dkmt ]]; then
         print "WDDM contract source: drivers/AppleAgxWddm/core"
