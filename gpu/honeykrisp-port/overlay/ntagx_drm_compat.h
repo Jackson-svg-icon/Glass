@@ -102,6 +102,19 @@ typedef unsigned long drm_handle_t;
 
 #define _IOC(dir, type, nr, size) NTASI_KMD_UAPI_IOC((dir), (type), (nr), (size))
 
+/* Field extractors, as <asm-generic/ioctl.h>. Mesa's agx_device.c re-encodes
+ * QUEUE_CREATE at an older struct size with them (J813 base). */
+#define _IOC_FIELD(nr, shift, bits) \
+   (((unsigned int)(nr) >> (shift)) & ((1u << (bits)) - 1u))
+#define _IOC_DIR(nr) \
+   _IOC_FIELD((nr), NTASI_KMD_UAPI_IOC_DIRSHIFT, NTASI_KMD_UAPI_IOC_DIRBITS)
+#define _IOC_TYPE(nr) \
+   _IOC_FIELD((nr), NTASI_KMD_UAPI_IOC_TYPESHIFT, NTASI_KMD_UAPI_IOC_TYPEBITS)
+#define _IOC_NR(nr) \
+   _IOC_FIELD((nr), NTASI_KMD_UAPI_IOC_NRSHIFT, NTASI_KMD_UAPI_IOC_NRBITS)
+#define _IOC_SIZE(nr) \
+   _IOC_FIELD((nr), NTASI_KMD_UAPI_IOC_SIZESHIFT, NTASI_KMD_UAPI_IOC_SIZEBITS)
+
 #define _IO(type, nr)       _IOC(_IOC_NONE, (type), (nr), 0)
 #define _IOR(type, nr, sz)  _IOC(_IOC_READ, (type), (nr), (uint32_t)sizeof(sz))
 #define _IOW(type, nr, sz)  _IOC(_IOC_WRITE, (type), (nr), (uint32_t)sizeof(sz))

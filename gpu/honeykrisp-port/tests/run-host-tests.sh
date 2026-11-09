@@ -38,7 +38,6 @@ for source in \
     "$lib_src/agx_d3dkmt_core_tests.c" \
     "$lib_src/agx_d3dkmt.h" \
     "$lib_src/agx_d3dkmt_conformance.cpp" \
-    "$scanout_src/hk_aurora_scanout.h" \
     "$wddm_core/agxw_contract.c" \
     "$wddm_core/agxw_contract.h"; do
     if [ ! -f "$source" ]; then
@@ -46,6 +45,13 @@ for source in \
         exit 2
     fi
 done
+
+# Aurora's scanout-stride policy (patch 0059) is a DXVK present feature. The
+# J813 G17 branch defers it, so its test runs only where the header exists.
+have_scanout=0
+if [ -f "$scanout_src/hk_aurora_scanout.h" ]; then
+    have_scanout=1
+fi
 
 mesa_revision=$(git -C "$mesa_source" rev-parse --short=12 HEAD 2>/dev/null || true)
 if [ -n "$mesa_revision" ]; then
@@ -85,9 +91,13 @@ suites() {
         "$lib_src/agx_d3dkmt_core.c" \
         "$wddm_core/agxw_contract.c" \
         "$lib_src/agx_d3dkmt_core_tests.c"
-    "$runner" aurora-scanout-stride \
-        -I"$scanout_src" \
-        "$here/HkAuroraScanoutTests.c"
+    if [ "$have_scanout" = 1 ]; then
+        "$runner" aurora-scanout-stride \
+            -I"$scanout_src" \
+            "$here/HkAuroraScanoutTests.c"
+    else
+        echo "==> SKIPPED: aurora-scanout-stride (no hk_aurora_scanout.h in this Mesa)"
+    fi
 }
 
 echo "==> Native behavioral tests"

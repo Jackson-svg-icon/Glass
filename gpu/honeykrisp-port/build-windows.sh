@@ -28,12 +28,29 @@
 # (NTAGX_DEVICE_PATH becomes the opt-in for the legacy node), which is why it
 # is a separate build rather than an always-applied patch: applying it
 # unconditionally would turn today's working Vulkan into non-working Vulkan.
+#
+# Mesa source (MESA_SOURCE), one of:
+#
+#   - exactly the upstream pin below: the patch stack is applied to a scratch
+#     copy (G13/G14 only);
+#   - a D3DKMT Mesa branch containing the pin and agx_device_d3dkmt.c;
+#   - a D3DKMT Mesa branch containing the J813 G17 base (mesa_j813_base,
+#     the M5 Linux Mesa) and agx_device_d3dkmt.c, e.g. j813-g17-windows.
+#     That base needs native tools built from the same branch:
+#     $TOOLCHAINS/mesa-clc-native-j813/bin/{mesa_clc,vtn_bindgen2,asahi_clc}
+#     (MESA_CLC_NATIVE overrides; the G14-era asahi_clc cannot precompile
+#     libagx for G17) and a native glslangValidator for the BVH shaders
+#     ($TOOLCHAINS/glslang-native/bin, or GLSLANG_VALIDATOR).
+#
+# Both branch forms build only the d3dkmt winsys with HONEYKRISP_RENDER_AB
+# unset.
 set -euo pipefail
 
 port=${0:A:h}
 project_dir=${port:h:h}
 mesa_source=${MESA_SOURCE:?set MESA_SOURCE}
 mesa_pin=47c7d2f27d3718c43a4c8acee63d6883ecb0fe01
+mesa_j813_base=cd05d39fcacc8d93259e60b5bac3ec418a77aee3
 toolchains=${TOOLCHAINS:?set TOOLCHAINS}
 build_root=${BUILD_ROOT:-$project_dir/build}
 target=${1:-arm64}
@@ -116,20 +133,24 @@ strings=${LLVM_STRINGS:-/usr/bin/strings}
 winpthread=$toolchains/llvm-mingw/$triple/lib/libwinpthread.a
 kmd=$project_dir/drivers/AppleAgxGpu
 
-for required in "$meson" "$ninja" "$readobj" "$objdump" "$strip" "$strings" \
-    "$winpthread" "$spirv_prefix/lib/pkgconfig/SPIRV-Tools.pc" \
-    "$toolchains/mesa-clc-native/bin/mesa_clc"; do
-    [[ -e $required ]] || { print -u2 "missing dependency: $required"; exit 2; }
-done
-
 actual_pin=$(git -C "$mesa_source" rev-parse HEAD)
 source_mode=patch-stack
+mesa_base=$mesa_pin
+mesa_base_name="upstream pin (G13/G14)"
 if [[ $actual_pin != $mesa_pin ]]; then
     if [[ $winsys != d3dkmt || $render_ab != current ]] ||
-       ! git -C "$mesa_source" merge-base --is-ancestor "$mesa_pin" HEAD ||
        ! git -C "$mesa_source" ls-files --error-unmatch \
            src/asahi/lib/agx_device_d3dkmt.c >/dev/null 2>&1; then
-        print -u2 "Mesa source is $actual_pin; required upstream pin is $mesa_pin or an Aurora D3DKMT branch based on it"
+        print -u2 "Mesa source is $actual_pin; required upstream pin is $mesa_pin or an Aurora D3DKMT branch based on it or on the J813 base $mesa_j813_base"
+        exit 2
+    fi
+    if git -C "$mesa_source" merge-base --is-ancestor "$mesa_pin" HEAD; then
+        mesa_base=$mesa_pin
+    elif git -C "$mesa_source" merge-base --is-ancestor "$mesa_j813_base" HEAD; then
+        mesa_base=$mesa_j813_base
+        mesa_base_name="J813 G17 Linux Mesa"
+    else
+        print -u2 "Mesa source is $actual_pin; required upstream pin is $mesa_pin or an Aurora D3DKMT branch based on it or on the J813 base $mesa_j813_base"
         exit 2
     fi
     source_mode=mesa-branch
@@ -139,6 +160,26 @@ if [[ $actual_pin != $mesa_pin ]]; then
     [[ -z $(git -C "$mesa_source" status --short) ]] || dirty_suffix=" + working tree"
     patch_summary="Mesa branch $branch_name @ ${actual_pin[1,12]}$dirty_suffix"
 fi
+
+# Native generators. libagx is precompiled by asahi_clc for every chip the
+# driver supports, so it must come from the same Mesa as the driver: the
+# G14-era tools do not know G17.
+if [[ $mesa_base == $mesa_j813_base ]]; then
+    clc_native=${MESA_CLC_NATIVE:-$toolchains/mesa-clc-native-j813}
+    glslang=${GLSLANG_VALIDATOR:-$toolchains/glslang-native/bin/glslangValidator}
+    native_tools=("$clc_native/bin/mesa_clc" "$clc_native/bin/vtn_bindgen2"
+                  "$clc_native/bin/asahi_clc" "$glslang")
+else
+    clc_native=${MESA_CLC_NATIVE:-$toolchains/mesa-clc-native}
+    glslang=
+    native_tools=("$clc_native/bin/mesa_clc")
+fi
+
+for required in "$meson" "$ninja" "$readobj" "$objdump" "$strip" "$strings" \
+    "$winpthread" "$spirv_prefix/lib/pkgconfig/SPIRV-Tools.pc" \
+    "${native_tools[@]}"; do
+    [[ -e $required ]] || { print -u2 "missing dependency: $required"; exit 2; }
+done
 
 mkdir -p "$build_root"
 if [[ $source_mode == mesa-branch ]]; then
@@ -561,7 +602,9 @@ for source in \
         exit 3
     }
 done
-rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
+# The J813 base carries the same fix upstream, spelled relative to libagx/.
+rg -Fq -e "join_paths(meson.project_source_root(), 'src/asahi')" \
+    -e "join_paths(meson.current_source_dir(), '../')" \
     "$scratch/src/asahi/libagx/meson.build" || {
     print -u2 "libagx src/asahi include fix was not applied"
     sed -n '32,48p' "$scratch/src/asahi/libagx/meson.build" >&2
@@ -614,7 +657,10 @@ else
 fi
 
 export TOOLCHAINS=$toolchains
-export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:$toolchains/mesa-clc-native/bin:$PATH
+export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:$clc_native/bin:$PATH
+if [[ -n $glslang ]]; then
+    export PATH=${glslang:h}:$PATH
+fi
 export PKG_CONFIG_LIBDIR=$spirv_prefix/lib/pkgconfig
 
 args="-mno-ms-bitfields -DAGX_GPU_DIAG=$gpu_diag -iquote $port/overlay -include $port/overlay/ntagx_drm_compat.h -I$kmd/cores/kmd-uapi-core -I$kmd/cores/kmd-syncobj-core"
@@ -827,7 +873,8 @@ if [[ -n $unexpected_imports ]]; then
 fi
 
 {
-    print "Mesa upstream base: $mesa_pin"
+    print "Mesa base: $mesa_base ($mesa_base_name)"
+    print "Mesa upstream pin: $mesa_pin"
     print "Mesa source HEAD: $actual_pin"
     print "Architecture: $target ($triple)"
     print "Winsys backend: $winsys"
