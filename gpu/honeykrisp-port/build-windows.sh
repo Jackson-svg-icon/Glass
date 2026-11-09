@@ -57,7 +57,8 @@
 # does not list, fails the build. The set is meant to come from the Linux build
 # of the same Mesa (see the pin's tools.txt), so the DLL carries the same
 # precompiled shaders as the Linux driver. After the build, the script checks
-# build.ninja and a no-op `ninja -n` that only the replay produced them.
+# build.ninja and a no-op `ninja -n` of those outputs that only the replay
+# produced them.
 set -euo pipefail
 
 port=${0:A:h}
@@ -867,11 +868,16 @@ mkdir -p "$out/bin" "$out/icd" "$out/symbols"
 if [[ -n $pinned_generated ]]; then
     # Proof that none of the three generators ran. Every command in the build
     # graph is checked: the tool names may appear only as the replay's tool
-    # argument. A no-op `ninja -n` then shows that what .ninja_log recorded for
-    # each output is the command build.ninja holds now, and every pinned path
-    # in the build directory must equal its SHA256SUMS entry.
+    # argument. A no-op `ninja -n` of the pinned outputs then shows that what
+    # .ninja_log recorded for each of them is the command build.ninja holds
+    # now, and every pinned path in the build directory must equal its
+    # SHA256SUMS entry. The dry run names the pinned outputs because a
+    # whole-graph one is never empty: Mesa's src/git_sha1.h depends on PHONY,
+    # and a dry run cannot restat it, so everything above it shows as dirty.
+    pinned_outputs=(${(f)"$(awk 'NF { sub(/^\*/, "", $2); print $2 }' "$pinned_generated/SHA256SUMS")"})
     "$ninja" -C "$build_dir" -t commands > "$out/ninja-commands.txt"
-    "$ninja" -C "$build_dir" -n -d explain > "$out/ninja-noop.txt" 2>&1
+    "$ninja" -C "$build_dir" -n -d explain "${pinned_outputs[@]}" \
+        > "$out/ninja-noop.txt" 2>&1
     python3 -I - "$build_dir" "$out" "$port/pinned-generated-replay.py" \
         "$pinned_generated" "$pinned_generated_sha256" <<'PY' || exit 3
 import hashlib
@@ -924,9 +930,10 @@ for tool, args in sorted(replays):
 
 noop = open(os.path.join(out, "ninja-noop.txt"), encoding="utf-8").read()
 if "no work to do" not in noop:
-    fail(f"ninja -n after the build still has work:\n{noop}")
-lines.append("ninja -n -d explain after the build: no work to do (each "
-             "output's .ninja_log command hash matches build.ninja)")
+    fail(f"ninja -n of the pinned outputs still has work:\n{noop}")
+lines.append(f"ninja -n -d explain <the {len(sums)} pinned outputs> after the "
+             "build: no work to do (each one's .ninja_log command hash "
+             "matches build.ninja)")
 
 logged = {}
 with open(os.path.join(build, ".ninja_log"), encoding="utf-8") as f:
