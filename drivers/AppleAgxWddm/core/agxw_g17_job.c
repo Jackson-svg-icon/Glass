@@ -23,6 +23,7 @@
 #include "agxw_g17_job.h"
 #include "agxw_g17_sksm.h"
 #include "agxw_g17_uapi.h"
+#include "agxw_g17_translate.h"
 #include <string.h>
 
 #define PAGE UINT64_C(0x4000)
@@ -564,21 +565,6 @@ static const struct agxw_g17_uapi_cmd_render triangle_command = {
     .bg_partial_rsrc_spec_hi = 0xffff8000u,
 };
 
-/* QueueUscWindow::full_program: strip the low three tag bits. */
-static int full_program(struct agxw_g17_job *j, uint32_t tagged, uint64_t *out)
-{
-    uint64_t allocation;
-    if ((USC_EXEC_BASE & (USC_WINDOW_SIZE - 1u)) != 0u || USC_EXEC_BASE < USER_START ||
-        USC_EXEC_BASE + USC_WINDOW_SIZE > USER_END)
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, USC_EXEC_BASE);
-    if (tagged == 0u)
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 0x9000u);
-    allocation = USC_EXEC_BASE + (tagged & ~7u);
-    if (!covers(j, allocation, 4, 0))
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, allocation);
-    *out = allocation;
-    return 0;
-}
 
 /* graphics_job.rs triangle_parameters() */
 static void triangle_parameters(struct agxw_g17_render_parameters *p,
@@ -666,134 +652,38 @@ static void triangle_parameters(struct agxw_g17_render_parameters *p,
 
 /* command.rs translate_render_command for the admitted subset, from an M5
  * drm_asahi render payload (agxw_g17_uapi.h). */
-static int translate_to(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *u,
+/* The translator's view of the job's VM (command.rs GpuAddressSpace). */
+static int translate_covers(void *context, uint64_t address, uint64_t size,
+                            enum agxw_g17_gpu_access access)
+{
+    return covers((struct agxw_g17_job *)context, address, size, access != AGXW_G17_GPU_READ);
+}
+
+/* drm.rs M5Queue::submit's render path (core/agxw_g17_translate.c, checked
+ * against the Rust): the raw M5 payload against the VM, from the reference
+ * profile (graphics_job.rs triangle_parameters). Writes nothing on refusal. */
+static int translate_to(struct agxw_g17_job *j, const void *payload, size_t bytes,
                         struct agxw_g17_render_parameters *p, struct agxw_g17_render_controls *ctl,
                         uint64_t usc_required[2])
 {
-    const struct ntasi_kmd_uapi_cmd_render *c = &u->base;
-    const uint64_t spec_bg = c->bg.rsrc_spec | ((uint64_t)u->bg_rsrc_spec_hi << 32);
-    const uint64_t spec_eot = c->eot.rsrc_spec | ((uint64_t)u->bg_eot_rsrc_spec_hi << 32);
-    const uint64_t spec_pbg = c->partial_bg.rsrc_spec | ((uint64_t)u->bg_partial_rsrc_spec_hi << 32);
-    const uint64_t spec_peot =
-        c->partial_eot.rsrc_spec | ((uint64_t)u->bg_eot_partial_rsrc_spec_hi << 32);
-    uint64_t mask, utile_bytes, background, end_of_tile, partial_background, partial_end_of_tile;
-    uint32_t samples_log2;
+    const struct agxw_g17_translate_space space = {j, translate_covers, USC_EXEC_BASE, DRIVER_BASE,
+                                                   USER_END};
     int status;
-
-    /* drm.rs admit_reference_render */
-    if (c->width_px < 1u || c->width_px > MAX_DIMENSION ||
-        c->height_px < 1u || c->height_px > MAX_DIMENSION ||
-        c->layers != 1u || c->samples != 1u ||
-        c->utile_width_px != 32u || c->utile_height_px != 32u ||
-        c->sampler_heap != 0u || c->sampler_count != 0u ||
-        c->isp_oclqry_base != 0u)
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 1);
-    /* command.rs: helper programs are refused. */
-    if (c->vertex_helper.binary || c->vertex_helper.cfg || c->vertex_helper.data ||
-        c->fragment_helper.binary || c->fragment_helper.cfg || c->fragment_helper.data)
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 6);
-    /* drm.rs validate_m5_reference_depth: the triangle has no Z/S. */
-    if (c->depth.base != 0u || c->stencil.base != 0u ||
-        c->zls_ctrl != 0u)
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 2);
-    /* command.rs translate_render_command_with_capacity(.., 32768, false) */
-    if (c->flags & ~(RENDER_PROCESS_EMPTY_TILES | RENDER_RSRC_SPEC_HI))
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 3);
-    mask = (c->flags & RENDER_RSRC_SPEC_HI) ? UINT64_MAX : UINT64_C(0xffffffff);
-    samples_log2 = 0; /* samples == 1 */
-    utile_bytes = (uint64_t)c->sample_size_B * c->utile_width_px *
-                  c->utile_height_px * c->samples;
-    if (utile_bytes > TILE_CAPACITY)
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 4);
-    if (c->vdm_ctrl_stream_base == 0u || (c->vdm_ctrl_stream_base & 3u) != 0u ||
-        !covers(j, c->vdm_ctrl_stream_base, 4, 0))
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, c->vdm_ctrl_stream_base);
-    if (c->isp_scissor_base == 0u || (c->isp_scissor_base & 7u) != 0u ||
-        !covers(j, c->isp_scissor_base, 8, 0))
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, c->isp_scissor_base);
-    if (c->isp_dbias_base != 0u &&
-        ((c->isp_dbias_base & 7u) != 0u ||
-         !covers(j, c->isp_dbias_base, 8, 0)))
-        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, c->isp_dbias_base);
-    if ((status = full_program(j, c->bg.usc, &background)) != 0 ||
-        (status = full_program(j, c->eot.usc, &end_of_tile)) != 0 ||
-        (status = full_program(j, c->partial_bg.usc,
-                               &partial_background)) != 0 ||
-        (status = full_program(j, c->partial_eot.usc,
-                               &partial_end_of_tile)) != 0)
-        return status;
-
-    /* M5FirmwareMemory::reference_render_profile() */
-    triangle_parameters(p, ctl);
-    p->width = c->width_px;
-    p->height = c->height_px;
-    p->encoder = c->vdm_ctrl_stream_base;
-    p->layers = c->layers;
-    p->utile_width = c->utile_width_px;
-    p->utile_height = c->utile_height_px;
-    p->utile_config = ((uint64_t)(c->utile_width_px / 16u) << 12) |
-                      ((uint64_t)(c->utile_height_px / 16u) << 14) | samples_log2;
-    p->multisample_control = c->ppp_multisamplectl;
-    p->ppp_control = c->ppp_ctrl;
-    p->tib_blocks = (utile_bytes + 2047u) / 2048u;
-    p->tile_config = 0x280u | (c->layers > 1u ? 1u : 0u) |
-                     ((c->flags & RENDER_PROCESS_EMPTY_TILES) ? 0x10000u : 0u);
-    p->depth_dimensions = 0;
-    p->depth_buffer = c->depth.base;
-    p->depth_aux_buffer = 0;
-    p->depth_stride = 0;
-    p->depth_aux_stride = 0;
-    p->stencil_buffer = c->stencil.base;
-    p->stencil_aux_buffer = 0;
-    p->stencil_stride = 0;
-    p->stencil_aux_stride = 0;
-    p->depth_flags = c->zls_ctrl;
-    p->partial_depth_flags = c->zls_ctrl |
-                             (c->depth.base ? (1u << 15) | (1u << 19) : 0u) |
-                             (c->stencil.base ? (1u << 14) | (1u << 18) : 0u);
-    p->occlusion_query_base = c->isp_oclqry_base;
-    p->scissor_array = c->isp_scissor_base;
-    p->depth_bias_array = c->isp_dbias_base;
-    p->sampler_array = c->sampler_heap;
-    p->sampler_count = c->sampler_count;
-    p->process_empty_tiles = (c->flags & RENDER_PROCESS_EMPTY_TILES) ? 1u : 0u;
-    p->merge_upper_x_bits = c->isp_merge_upper_x;
-    p->merge_upper_y_bits = c->isp_merge_upper_y;
-    p->depth_clear_value_bits = c->isp_bgobjdepth;
-    p->stencil_clear_value = c->isp_bgobjvals;
-    p->load_pipeline_bind = p->bg_resource_prefix | (spec_bg & mask);
-    p->load_pipeline = background;
-    p->store_pipeline_bind = spec_eot & mask;
-    p->store_pipeline = end_of_tile;
-    p->partial_load_pipeline_bind =
-        p->bg_resource_prefix | (spec_pbg & mask);
-    p->partial_load_pipeline = partial_background;
-    p->partial_store_pipeline_bind = spec_peot & mask;
-    p->partial_store_pipeline = partial_end_of_tile;
-
-    /* drm.rs:331-359 */
-    p->depth_stride = 0;
-    p->depth_aux_stride = 0;
-    p->stencil_stride = 0;
-    p->stencil_aux_stride = 0;
-    p->aux_fb_flags = (c->zls_ctrl & (3u << 25)) == (2u << 25) ? 0x14c000u
-                                                                                 : 0x10c000u;
-    ctl->store_pipeline_2 = p->store_pipeline;
-    ctl->store_pipeline_2_bind = p->store_pipeline_bind;
-    ctl->partial_store_pipeline_2 = p->partial_store_pipeline;
-    ctl->partial_store_pipeline_2_bind = p->partial_store_pipeline_bind;
-    /* drm.rs:361-362, render.rs:110-121 */
-    usc_required[0] = 0x7d4000u;
-    usc_required[1] = 0x934000u;
+    triangle_parameters(&j->next_profile, &j->next_profile_controls);
+    status = agxw_g17_translate_render((const uint8_t *)payload, bytes, NULL, NULL, &space,
+                                       &j->next_profile, &j->next_profile_controls, p, ctl,
+                                       usc_required);
+    if (status != 0)
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, (uint64_t)(uint32_t)status);
     if (usc_required[0] == 0u || usc_required[0] > USC_CAPACITY || usc_required[1] == 0u ||
         usc_required[1] > USC_CAPACITY)
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
     return 0;
 }
 
-static int translate(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *u)
+static int translate(struct agxw_g17_job *j, const void *payload, size_t bytes)
 {
-    return translate_to(j, u, &j->parameters, &j->controls, j->usc_required);
+    return translate_to(j, payload, bytes, &j->parameters, &j->controls, j->usc_required);
 }
 
 /* ---- Driver objects in the user VM ------------------------------------------------------- */
@@ -1899,7 +1789,7 @@ static int inflight_failed(struct agxw_g17_job *j, int status)
     return status;
 }
 
-int agxw_g17_job_submit(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *command,
+int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect)
 {
     struct agxw_g17_job_generation *g;
@@ -1956,7 +1846,7 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_r
         const int32_t saved_status = j->trace.status;
         const uint64_t saved_detail = j->trace.detail;
         const struct agxw_g17_render_parameters *was = &j->parameters, *now_p = &j->next_parameters;
-        status = translate_to(j, command, &j->next_parameters, &j->next_controls,
+        status = translate_to(j, command, command_bytes, &j->next_parameters, &j->next_controls,
                               j->next_usc_required);
         if (status == 0 &&
             (now_p->width != was->width || now_p->height != was->height ||
@@ -2131,7 +2021,7 @@ int agxw_g17_job_run_next(struct agxw_g17_job *j, const struct agxw_g17_job_expe
     int status;
     if (j == NULL || expect == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
-    if ((status = agxw_g17_job_submit(j, NULL, j->generation + 1u, expect)) != 0)
+    if ((status = agxw_g17_job_submit(j, NULL, 0, j->generation + 1u, expect)) != 0)
         return status;
     for (;;)
     {
@@ -2237,7 +2127,7 @@ static int claim_context(struct agxw_g17_job *j)
     return 0;
 }
 
-static int build_rest(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *first);
+static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_bytes);
 
 static int build(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle)
 {
@@ -2247,16 +2137,16 @@ static int build(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle)
     enter(j, AGXW_G17_JOB_STAGE_USER_PAGES);
     if ((status = load_bundle(j, bundle)) != 0)
         return status;
-    return build_rest(j, &triangle_command);
+    return build_rest(j, &triangle_command, sizeof(triangle_command));
 }
 
 /* Everything after the client pages: translate the first command, then the
  * driver objects, job graph and queues. */
-static int build_rest(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *first)
+static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_bytes)
 {
     int status;
     enter(j, AGXW_G17_JOB_STAGE_TRANSLATE);
-    if ((status = translate(j, first)) != 0)
+    if ((status = translate(j, first, first_bytes)) != 0)
         return status;
     if ((status = claim_context(j)) != 0)
         return status;
@@ -2292,13 +2182,13 @@ static int build_rest(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_ren
 
 int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
-                      const struct agxw_g17_job_vm *vm, const struct agxw_g17_uapi_cmd_render *first)
+                      const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes)
 {
     struct agxw_g17_job_generation *g;
     int status;
 
     if (job == NULL || boot == NULL || ops == NULL || ops->allocate == NULL || gfx_data_view == NULL ||
-        vm == NULL || first == NULL)
+        vm == NULL || first == NULL || first_bytes == 0u)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (job->attempted)
         return AGXW_G17_JOB_ERR_STATE; /* one session per job */
@@ -2327,7 +2217,7 @@ int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
     job->trace.empty_root = vm->ttb1 & ~(TTB_VALID | (UINT64_C(0xffff) << 48));
     /* Item 81: the first command translates against the client's mappings
      * before anything is allocated. */
-    if ((status = build_rest(job, first)) != 0)
+    if ((status = build_rest(job, first, first_bytes)) != 0)
     {
         job->trace.retained = job->trace.allocations != 0u;
         return status;
@@ -2381,7 +2271,7 @@ int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *bo
     job->trace.retained = 1;
     first = begin_generation(job, 1);
     status = install(job);
-    if (status == 0 && (status = agxw_g17_job_submit(job, NULL, 1u, expect)) == 0)
+    if (status == 0 && (status = agxw_g17_job_submit(job, NULL, 0, 1u, expect)) == 0)
     {
         uint64_t tag = 0;
         while ((status = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)

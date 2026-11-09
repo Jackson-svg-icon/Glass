@@ -292,8 +292,11 @@ def main():
     parser.add_argument("--output", type=Path, help="default: build/g17-translate-e2e-NN (next free)")
     parser.add_argument("--linux", type=Path, default=Path(DEFAULT_LINUX),
                         help="any git clone containing commit " + REVISION)
-    parser.add_argument("--job-rev", help="read agxw_g17_job.c from this git revision instead of "
-                                          "the working tree")
+    # dd968aa is the last agxw_g17_job.c with its own triangle-subset translate()
+    # (the one boots 71/72 ran); later revisions call this translator instead.
+    parser.add_argument("--job-rev", default="dd968aa",
+                        help="read agxw_g17_job.c from this git revision (default dd968aa: the last "
+                             "revision with its own triangle translate(); '' = the working tree)")
     parser.add_argument("--no-mutants", action="store_true", help="skip mutation testing")
     args = parser.parse_args()
     out = (args.output or next_output()).resolve()

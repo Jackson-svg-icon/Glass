@@ -376,6 +376,8 @@ struct agxw_g17_job {
     /* Item 75: a submitted command's translation, checked before any write. */
     struct agxw_g17_render_parameters next_parameters;
     struct agxw_g17_render_controls next_controls;
+    struct agxw_g17_render_parameters next_profile; /* the reference profile, per translation */
+    struct agxw_g17_render_controls next_profile_controls;
     uint64_t next_usc_required[2];
 };
 
@@ -423,7 +425,7 @@ struct agxw_g17_job_vm {
  * is allocated or published keep the session; a failure after that faults. */
 int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
-                      const struct agxw_g17_job_vm *vm, const struct agxw_g17_uapi_cmd_render *first);
+                      const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes);
 
 /* Items 71-77, the WDDM path. Publish the next generation and return
  * without waiting: `command` (NULL repeats the previous one) is translated
@@ -432,7 +434,7 @@ int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
  * and has service read it back at retirement. Refusals write nothing
  * (ERR_STATE, ERR_BUSY, ERR_TRANSLATE: the session continues); a failure
  * after the first write faults the session. */
-int agxw_g17_job_submit(struct agxw_g17_job *job, const struct agxw_g17_uapi_cmd_render *command,
+int agxw_g17_job_submit(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect);
 /* One bounded step for the generation in flight: services the firmware,
  * publishes a split generation's fragment record once its TA retired, and

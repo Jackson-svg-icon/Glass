@@ -163,6 +163,7 @@ sources=(
     "$driver_dir/core/agxw_g17_sksm.c"
     "$driver_dir/core/agxw_g17_bundle.c"
     "$driver_dir/core/agxw_g17_job.c"
+    "$driver_dir/core/agxw_g17_translate.c"
     "$driver_dir/core/agxw_g17_pmc.c"
     "$driver_dir/core/agxw_kernel_policy.c"
     "$driver_dir/core/agxw_memory.c"

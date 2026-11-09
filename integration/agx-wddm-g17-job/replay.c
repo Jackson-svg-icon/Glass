@@ -1982,11 +1982,11 @@ int main(int argc, char **argv)
         check(start(&k, NULL) == 0 && boot->running && run_job(job) == 0, "wddm: generation 1 completed");
         /* Item 71: submit returns with only the TA record out. */
         d0 = jm.doorbells, sleeps0 = jm.sleeps;
-        r = agxw_g17_job_submit(job, &cmd, 0x1234, &expectation);
+        r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0x1234, &expectation);
         check(r == 0 && jm.doorbells == d0 + 1 && job->inflight_phase == AGXW_G17_JOB_PHASE_TA &&
                   !jm.completed && jm.sleeps == sleeps0,
               "wddm: submit returns at once with only the TA record published (items 71, 72)");
-        check(agxw_g17_job_submit(job, NULL, 0x9999, &expectation) == AGXW_G17_JOB_ERR_STATE &&
+        check(agxw_g17_job_submit(job, NULL, 0, 0x9999, &expectation) == AGXW_G17_JOB_ERR_STATE &&
                   jm.doorbells == d0 + 1,
               "wddm: a second submit while one is in flight is refused, nothing written (item 71)");
         while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING && pend < 1000)
@@ -1998,14 +1998,14 @@ int main(int argc, char **argv)
               "wddm: nothing in flight after retirement: idle (item 73)");
         /* Item 75: refusals before any write; the session continues. */
         d0 = jm.doorbells;
-        check(agxw_g17_job_submit(job, &wide, 1, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
-                  agxw_g17_job_submit(job, &bad, 2, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
+        check(agxw_g17_job_submit(job, &wide, sizeof(wide), 1, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
+                  agxw_g17_job_submit(job, &bad, sizeof(bad), 2, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
                   jm.doorbells == d0 && job->trace.failed_stage == 0 && job->succeeded &&
                   job->generation_count == 2 && boot->running && !boot->faulted,
               "wddm: a changed size and a bad VDM base are refused before any write (item 75)");
         /* Item 77: without an expectation the output is not refilled. */
         jm.no_refill = 1;
-        r = agxw_g17_job_submit(job, NULL, 0x55, NULL);
+        r = agxw_g17_job_submit(job, NULL, 0, 0x55, NULL);
         if (r == 0)
             while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
                 agxw_g17_boot_sleep(boot, 1000);
@@ -2025,7 +2025,7 @@ int main(int argc, char **argv)
         check(start(&none3, NULL) == 0 && boot->running && run_job(job) == 0,
               "wddm paired: generation 1 completed");
         d0 = jm.doorbells;
-        r = agxw_g17_job_submit(job, NULL, 7, &expectation);
+        r = agxw_g17_job_submit(job, NULL, 0, 7, &expectation);
         check(r == 0 && jm.doorbells == d0 + 1 && job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW,
               "wddm paired: one doorbell publishes both records (item 76)");
         while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
@@ -2042,12 +2042,12 @@ int main(int argc, char **argv)
         job_ops.split_delay_us = 100;
         check(start(&k, NULL) == 0 && boot->running, "wddm recovery: startup reached RUNNING");
         s1 = run_job(job);
-        if (s1 == 0 && (r = agxw_g17_job_submit(job, NULL, 3, &expectation)) == 0)
+        if (s1 == 0 && (r = agxw_g17_job_submit(job, NULL, 0, 3, &expectation)) == 0)
             while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
                 agxw_g17_boot_sleep(boot, 1000);
         check(s1 == 0 && r == AGXW_G17_JOB_ERR_FIRMWARE && job->generations[1].status == AGXW_G17_JOB_ERR_FIRMWARE &&
                   agxw_g17_job_service(job, &tag) == AGXW_G17_JOB_ERR_STATE &&
-                  agxw_g17_job_submit(job, NULL, 4, &expectation) == AGXW_G17_JOB_ERR_STATE,
+                  agxw_g17_job_submit(job, NULL, 0, 4, &expectation) == AGXW_G17_JOB_ERR_STATE,
               "wddm recovery: service fails closed, later calls refused (item 74)");
         after_fault("wddm recovery", job);
         jm.running = 0;
@@ -2066,15 +2066,15 @@ int main(int argc, char **argv)
         check(start(&none4, NULL) == 0 && boot->running && device_vm(&ttb0, &ttb1, 0, 0) == 0,
               "device vm: startup reached RUNNING, client pages mapped in a 42/42 VM");
         vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
-        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd);
+        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
         check(r == 0 && job->published && job->external_vm && jm.doorbells == 1 &&
                   ld64(m.ttbs, X_CTX * 16) == 0 && job->trace.allocations > 0,
               "device vm: open translated against the client pages, built and installed; TTBAT untouched (items 80, 81; got %d)", r);
         d0 = jm.doorbells;
-        check(agxw_g17_job_submit(job, NULL, 0x99, NULL) == AGXW_G17_JOB_ERR_STATE && jm.doorbells == d0,
+        check(agxw_g17_job_submit(job, NULL, 0, 0x99, NULL) == AGXW_G17_JOB_ERR_STATE && jm.doorbells == d0,
               "device vm: generation 1 refused until the owner publishes TTBAT (item 79)");
         check(agxw_g17_boot_publish_context(boot, X_CTX, ttb0, ttb1) == 0, "device vm: the owner publishes TTBAT[5]");
-        r = agxw_g17_job_submit(job, NULL, 0x99, NULL);
+        r = agxw_g17_job_submit(job, NULL, 0, 0x99, NULL);
         if (r == 0)
             while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
                 agxw_g17_boot_sleep(boot, 1000);
@@ -2085,7 +2085,7 @@ int main(int argc, char **argv)
                   !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES),
               "device vm: the client's output pages hold the Linux J813 image");
         jm.no_refill = 1; /* item 77: no expectation in the WDDM path */
-        r = agxw_g17_job_submit(job, &cmd, 0x9a, NULL);
+        r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0x9a, NULL);
         if (r == 0)
             while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
                 agxw_g17_boot_sleep(boot, 1000);
@@ -2094,7 +2094,7 @@ int main(int argc, char **argv)
               "device vm: generation 2 from a submitted command retires");
         {
             /* Item 84: a second session on the same slot is refused. */
-            int r2 = agxw_g17_job_open(job2, boot, &job_ops, jm.gfx, &vm, &cmd);
+            int r2 = agxw_g17_job_open(job2, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
             check(r2 == AGXW_G17_JOB_ERR_BUSY && job2->trace.allocations == 0 && !job2->published,
                   "device vm: a second session on slot 5 refused (BUSY) before any allocation (item 84; got %d)", r2);
         }
@@ -2112,7 +2112,7 @@ int main(int argc, char **argv)
         check(start(&none5, NULL) == 0 && device_vm(&ttb0, &ttb1, 0, UINT64_C(0x1000400000)) == 0,
               "device vm conflict: a client page at the first driver object VA");
         vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
-        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd);
+        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
         check(r == AGXW_G17_JOB_ERR_MAPPING && !job->published && jm.doorbells == 0 && m.violations == 0,
               "device vm conflict: refused with MAPPING before install (item 78; got %d)", r);
         jm.running = 0;
@@ -2128,10 +2128,10 @@ int main(int argc, char **argv)
         check(start(&none6, NULL) == 0 && device_vm(&ttb0, &ttb1, UINT64_C(0x1000018000), 0) == 0,
               "device vm refusals: client pages mapped without the VDM page");
         vm.mapper = &dev_mapper, vm.context = 4, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
-        r1 = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd);
+        r1 = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
         memset(job, 0, sizeof(*job));
         vm.context = X_CTX;
-        r2 = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd);
+        r2 = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
         check(r1 == AGXW_G17_JOB_ERR_ARGUMENT && r2 == AGXW_G17_JOB_ERR_TRANSLATE &&
                   job->trace.allocations == 0 && jm.doorbells == 0 && !job->published,
               "device vm refusals: slot 4 refused; an unmapped VDM stream refused before any allocation (items 81, 82)");
