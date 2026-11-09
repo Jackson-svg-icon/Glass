@@ -1286,6 +1286,74 @@ int agxw_g17_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
     return 0;
 }
 
+int agxw_g17_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
+                                  uint64_t ttb1)
+{
+    uint8_t *handoff, *ttbs;
+    int status;
+    int clear = ttb0 == 0u && ttb1 == 0u;
+
+    if (!usable(b) || ctx < 5u || ctx >= TTBAT_SLOTS - 1u)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    if (!clear && ((ttb0 & ttb1 & TTB_VALID) == 0u || (ttb0 >> 48) != ctx || (ttb1 >> 48) != ctx))
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    if (clear && (b->job_contexts & (UINT64_C(1) << ctx)) != 0u)
+        return AGXW_G17_BOOT_ERR_BUSY; /* a job session's slot outlives its device */
+    handoff = b->config.regions[AGXW_G17_REGION_HANDOFF].cpu;
+    ttbs = b->config.regions[AGXW_G17_REGION_TTBS].cpu;
+    if ((status = handoff_lock(b, handoff)) != 0)
+        return status;
+    st64(ttbs, (size_t)ctx * 16u, ttb0);
+    barrier(b);
+    st64(ttbs, (size_t)ctx * 16u + 8u, ttb1);
+    barrier(b);
+    handoff_unlock(b, handoff);
+    b->ops.tlbi_all(b->ops.context);
+    return 0;
+}
+
+int agxw_g17_boot_read_context(const struct agxw_g17_boot *b, uint32_t ctx, uint64_t out[2])
+{
+    const uint8_t *ttbs;
+
+    if (b == NULL || out == NULL || ctx >= TTBAT_SLOTS ||
+        (ttbs = b->config.regions[AGXW_G17_REGION_TTBS].cpu) == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    out[0] = ld64(ttbs, (size_t)ctx * 16u);
+    out[1] = ld64(ttbs, (size_t)ctx * 16u + 8u);
+    return 0;
+}
+
+void agxw_g17_ddi_journal_init(struct agxw_g17_ddi_journal *j)
+{
+    if (j == NULL)
+        return;
+    memset(j, 0, sizeof(*j));
+    j->magic = AGXW_G17_DDI_JOURNAL_MAGIC;
+    j->version = AGXW_G17_DDI_JOURNAL_VERSION;
+    j->size = (uint32_t)sizeof(*j);
+    j->capacity = AGXW_G17_DDI_JOURNAL_ENTRIES;
+    j->sync_first = AGXW_G17_DDI_STATUS_NONE;
+    j->sync_last = AGXW_G17_DDI_STATUS_NONE;
+}
+
+void agxw_g17_ddi_journal_record(struct agxw_g17_ddi_journal *j, uint16_t ddi, uint16_t reason,
+                                 int32_t status, uint32_t where, uint64_t detail)
+{
+    struct agxw_g17_ddi_entry *e;
+
+    if (j == NULL || j->magic != AGXW_G17_DDI_JOURNAL_MAGIC)
+        return;
+    e = &j->entries[j->total % AGXW_G17_DDI_JOURNAL_ENTRIES];
+    e->seq = j->total;
+    e->ddi = ddi;
+    e->reason = reason;
+    e->status = status;
+    e->where = where;
+    e->detail = detail;
+    j->total++;
+}
+
 void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
 {
     if (b == NULL)

@@ -11,6 +11,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "agxw_g17_boot.h"
 #include "agxw_scheduler_notification.h"
 
 static uint32_t AgxwDiagRead32(_In_ volatile LONG *Value)
@@ -453,6 +454,7 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     DXGK_SEGMENTDESCRIPTOR4 *local;
     BYTE *suppliedDescriptors;
     UINT suppliedCount;
+    UINT segmentCount;
     SIZE_T suppliedStride;
 
     if (Query->pInputData == NULL ||
@@ -471,8 +473,11 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     /* The count query is identified by NbSegment==0.  The WDDM contract says
      * every other output member is undefined on that call, so do not even read
      * them before returning the count. */
+    /* G17 render-only: the aperture alone. There is no AGBP, so no local
+     * segment (AgxwG17RenderInitialize; failure model S1/M2). */
+    segmentCount = AgxwIsG17Render(Adapter) ? 1u : AGXW_SEGMENT_COUNT;
     if (out->NbSegment == 0u) {
-        out->NbSegment = AGXW_SEGMENT_COUNT;
+        out->NbSegment = segmentCount;
         return STATUS_SUCCESS;
     }
 
@@ -480,13 +485,13 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     suppliedStride = out->SegmentDescriptorStride;
     suppliedDescriptors = out->pSegmentDescriptor;
 
-    out->NbSegment = AGXW_SEGMENT_COUNT;
+    out->NbSegment = segmentCount;
     out->PagingBufferSegmentId = 0u;
     out->PagingBufferSize = (UINT)AGXW_PAGE_SIZE;
     out->PagingBufferPrivateDataSize = 0u;
     out->SegmentDescriptorStride = suppliedStride;
 
-    if (suppliedCount < AGXW_SEGMENT_COUNT) {
+    if (suppliedCount < segmentCount) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (suppliedDescriptors == NULL ||
@@ -526,6 +531,14 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     seg->Flags.NonLocalBudgetGroup = 1;
     seg->Size = Adapter->ApertureSegmentSize;
     seg->CommitLimit = Adapter->ApertureSegmentSize;
+    if (segmentCount == 1u) {
+        /* No scanout on the render-only adapter (Basic Display keeps it). */
+        seg->Flags.DirectFlip = 0;
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_SEGMENT,
+                             AGXW_G17_REASON_OK, STATUS_SUCCESS, 0u,
+                             segmentCount | ((ULONGLONG)seg->Size << 8));
+        return STATUS_SUCCESS;
+    }
 
     if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) == 0 ||
         Adapter->BackingPoolPartition.vidmm_local_size !=

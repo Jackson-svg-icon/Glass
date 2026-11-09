@@ -1406,6 +1406,13 @@ static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
         AgxwLifecycleRecordStartFailure(adapter, status);
         return status;
     }
+    /* The dxgkrnl-facing half: VM/context backends, 42-bit root geometry,
+     * allocation transaction pool, DDI journal. Nothing is rolled back. */
+    status = AgxwG17RenderInitialize(adapter);
+    if (!NT_SUCCESS(status)) {
+        AgxwLifecycleRecordStartFailure(adapter, status);
+        return status;
+    }
     adapter->HardwarePrepared = TRUE;
     adapter->FirmwareBooted = TRUE;
     (VOID)InterlockedExchange(&adapter->TdrDeferredAbandon, 0);
@@ -1430,6 +1437,9 @@ static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
         adapter->Started = FALSE;
         return STATUS_DRIVER_INTERNAL_ERROR;
     }
+    /* No interrupt: the 2 ms completion poll is the only pump, and it also
+     * services the idle firmware (AgxwG17RenderService). */
+    (VOID)AgxwCompletionArmPoll(adapter);
     /* Render-only: Basic Display keeps scanout. */
     *NumberOfVideoPresentSources = 0;
     *NumberOfChildren = 0;
@@ -4478,6 +4488,10 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
     enum agxw_tdr_reset_disposition disposition =
         AGXW_TDR_RESET_PHYSICAL_STOP;
 
+    /* G17 render: no recovery exists. Wedge (report success, refuse all later
+     * work) instead of a guaranteed 0x116; the session is faulted and kept. */
+    if (AgxwIsG17Render(adapter))
+        return AgxwG17RenderTimeout(adapter, FALSE);
     if (adapter != NULL) {
         /* Persist callback entry before any firmware/MMIO/locking work.  The
          * distinct stage plus PENDING status makes a crash inside recovery
@@ -4629,6 +4643,9 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
     BOOLEAN benignIdle = FALSE;
     enum agxw_tdr_restart_disposition disposition =
         AGXW_TDR_RESTART_RETRY_HALT;
+
+    if (AgxwIsG17Render(adapter))
+        return AgxwG17RenderTimeout(adapter, TRUE);
 
     if (adapter != NULL) {
         benignIdle = InterlockedCompareExchange(

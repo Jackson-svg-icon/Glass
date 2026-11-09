@@ -28,7 +28,7 @@ existing diagnostics so previously pinned crash-field offsets remain stable.
 | Hardware page / levels | 16 KiB / 3 | 16 KiB / 3 |
 | Hardware root entries | 8 | 64 |
 | WDDM logical index bits, leaf to root | 13 / 11 / 3 | 13 / 11 / 6 |
-| Fixed private VM range | Existing top-of-VA reservation | `[0x1000000000, 0x1800000000)` |
+| Fixed private VM range | Existing top-of-VA reservation | `[0x1000400000, 0x1800000000)` (G17 driver objects; client pages may sit below it) |
 | J813 runtime admission | N/A | CAPS_PROBE only |
 
 WDDM counts leaf indices in 4 KiB units. Both page-table segment fields remain

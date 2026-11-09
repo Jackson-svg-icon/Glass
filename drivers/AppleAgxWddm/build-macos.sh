@@ -129,6 +129,7 @@ sources=(
     "$driver_dir/km/AppleAgxWddmEscape.c"
     "$driver_dir/km/AppleAgxWddmFirmware.c"
     "$driver_dir/km/AppleAgxWddmG17.c"
+    "$driver_dir/km/AppleAgxWddmG17Render.c"
     "$driver_dir/km/AppleAgxWddmHardware.c"
     "$driver_dir/km/AppleAgxWddmHwSched.c"
     "$driver_dir/km/AppleAgxWddmMemory.c"

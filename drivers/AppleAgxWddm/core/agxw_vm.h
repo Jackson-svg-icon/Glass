@@ -115,6 +115,14 @@ int agxw_vm_lookup(const struct agxw_vm_table *table,
 int agxw_vm_retain(struct agxw_vm_table *table, uint32_t vm_id);
 int agxw_vm_release(struct agxw_vm_table *table, uint32_t vm_id);
 
+/* J813 G17 render: the firmware accepts user contexts in TTBAT slots 5..62
+ * (agxw_g17_boot_publish_context). A device VM is given the lowest slot whose
+ * bit is clear in `busy` (slots already assigned, or retained by a job
+ * session until reboot). Returns 0 when none is free: the device is refused. */
+#define AGXW_VM_G17_FIRST_CONTEXT 5u
+#define AGXW_VM_G17_LAST_CONTEXT 62u
+uint32_t agxw_vm_g17_pick_context(uint64_t busy);
+
 #if defined(__cplusplus)
 }
 #endif

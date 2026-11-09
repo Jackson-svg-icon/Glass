@@ -12,6 +12,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "agxw_g17_boot.h"
 
 #include "agxw_dma_copy.h"
 
@@ -314,11 +315,14 @@ static BOOLEAN AgxwMemoryAdapterReady(const PAGXW_ADAPTER Adapter)
     /* A successful CreateAllocation invites VidMm to call BuildPagingBuffer.
      * Caps-probe mode intentionally has no UAT or firmware, so succeeding in
      * that mode would turn a diagnostic adapter into a DMA-capable lie. */
+    /* G17 render: aperture only, no AGBP (agxw_allocation_plan_restrict_
+     * aperture, AgxwG17InitializeAllocationState). */
     return Adapter != NULL && !Adapter->Stopping && Adapter->Started &&
            Adapter->HardwarePrepared &&
            Adapter->FirmwareBooted && Adapter->Uat != NULL &&
-           InterlockedCompareExchange(
-               &Adapter->BackingPoolReady, 0, 0) != 0;
+           (InterlockedCompareExchange(
+                &Adapter->BackingPoolReady, 0, 0) != 0 ||
+            AgxwIsG17Render(Adapter));
 }
 
 static BOOLEAN AgxwAllocationValid(const AGXW_ALLOCATION *Allocation,
@@ -2365,8 +2369,11 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
         *RecordsOut != NULL ||
         RecordCount > MAXSIZE_T / sizeof(*records) ||
         RecordCount > MAXULONG ||
-        InterlockedCompareExchange(
-            &Adapter->BackingPoolReady, 0, 0) == 0 ||
+        (InterlockedCompareExchange(
+             &Adapter->BackingPoolReady, 0, 0) == 0 &&
+         /* G17 render: metadata-only records need no pool; their pages are
+          * leased lazily (AgxwG17RenderLeaseShadowPage). */
+         !(AgxwIsG17Render(Adapter) && !EagerBacking)) ||
         TransactionReserve == (Owner != NULL) ||
         (TransactionReserve && EagerBacking)) {
         return STATUS_INVALID_PARAMETER;
@@ -2618,6 +2625,43 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
     if (*physical_slot != 0u)
         return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(mdl, block->AliasMdlStride);
+    if (AgxwIsG17Render(Adapter)) {
+        /* No AGBP: one contiguous, cached, never-freed 16 KiB page. The G17
+         * submit path refuses to render while any such shadow is live
+         * (failure model M3). */
+        status = AgxwG17RenderLeaseShadowPage(
+            Adapter, &physical, &cpu_address);
+        if (!NT_SUCCESS(status)) {
+            *physical_slot = 0u;
+            RtlZeroMemory(mdl, block->AliasMdlStride);
+            return status;
+        }
+        *physical_slot = physical;
+        MmInitializeMdl(mdl, NULL, NTASI_AGX_BO_UAT_PAGE_SIZE);
+        pfns = MmGetMdlPfnArray(mdl);
+        for (subpage = 0u;
+             subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
+            pfns[subpage] = (PFN_NUMBER)(
+                (physical + subpage * PAGE_SIZE) >> PAGE_SHIFT);
+        }
+        mdl->MdlFlags |= MDL_PAGES_LOCKED;
+        Record->Backing.Mdl = mdl;
+        Record->Backing.CpuAddress = cpu_address;
+        Record->Backing.PhysicalPages = physical_slot;
+        Record->Backing.PageCount = 1u;
+        Record->Backing.Size = NTASI_AGX_BO_UAT_PAGE_SIZE;
+        Record->Backing.CacheType = MmCached;
+        if (agxw_shadow_backing_transition(
+                &Record->BackingOwnership,
+                AGXW_SHADOW_BACKING_PREPARE) != AGXW_MEMORY_OK) {
+            AgxwG17RenderShadowReleased(Adapter); /* page retained */
+            *physical_slot = 0u;
+            RtlZeroMemory(mdl, block->AliasMdlStride);
+            RtlZeroMemory(&Record->Backing, sizeof(Record->Backing));
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        return STATUS_SUCCESS;
+    }
     status = AgxwBackingPoolLeaseLocked(
         Adapter, 1u, Record->Allocation->Plan.shadow_cached != 0u
                          ? MmCached : MmNonCached,
@@ -2758,6 +2802,9 @@ static VOID AgxwMemoryFallbackReleaseSparseBackingLocked(
     if (pool_backed) {
         AgxwBackingPoolReleaseLocked(
             Adapter, first_page, 1u, Record->Backing.CacheType);
+    } else if (AgxwIsG17Render(Adapter)) {
+        /* A G17 lease was GPU-visible: never freed, only uncounted. */
+        AgxwG17RenderShadowReleased(Adapter);
     } else if (!AgxwBackingPoolElasticReleaseLocked(
                    Adapter, Record->Backing.CpuAddress, 1u)) {
         KeBugCheckEx(
@@ -4428,6 +4475,61 @@ NTSTATUS AgxwDestroyBackingPool(PAGXW_ADAPTER Adapter)
         sizeof(Adapter->BackingPoolResource));
     (VOID)InterlockedExchange(&Adapter->BackingPoolReady, 0);
     return STATUS_SUCCESS;
+}
+
+/* G17 render (no AGBP): the parts of AgxwAcquireBackingPool that do not
+ * depend on the pool -- the source-alias scratch windows the shadow copies
+ * map through, and the transaction record pool UPDATE_PAGE_TABLE stages leaf
+ * groups in. StartDevice only (the windows reserve system PTEs). The G14
+ * function is untouched; this is its pool-free subset. */
+_Use_decl_annotations_
+NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter)
+{
+    ULONG scratch_index;
+
+    if (!AgxwIsG17Render(Adapter) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Adapter->AllocationFallbackRecords != NULL)
+        return STATUS_SUCCESS;
+    for (scratch_index = 0u;
+         scratch_index < AGXW_SOURCE_ALIAS_SCRATCH_COUNT + 2u;
+         scratch_index++) {
+        BOOLEAN batch_window =
+            scratch_index >= AGXW_SOURCE_ALIAS_SCRATCH_COUNT;
+        SIZE_T window_pages =
+            batch_window ? (SIZE_T)AGXW_SOURCE_ALIAS_BATCH_PAGES : 1u;
+        PVOID reservation;
+
+        if ((scratch_index < AGXW_SOURCE_ALIAS_SCRATCH_COUNT &&
+             Adapter->AllocationSourceAliasScratch[scratch_index] != NULL) ||
+            (scratch_index == AGXW_SOURCE_ALIAS_SCRATCH_COUNT &&
+             Adapter->AllocationSourceAliasBatchScratch != NULL) ||
+            (scratch_index == AGXW_SOURCE_ALIAS_SCRATCH_COUNT + 1u &&
+             Adapter->AllocationCddDestinationBatchScratch != NULL))
+            continue;
+        reservation = MmAllocateMappingAddress(
+            window_pages * NTASI_AGX_BO_UAT_PAGE_SIZE + PAGE_SIZE,
+            AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
+        if (scratch_index == AGXW_SOURCE_ALIAS_SCRATCH_COUNT) {
+            Adapter->AllocationSourceAliasBatchScratch = reservation;
+            if (!AgxwMemorySourceAliasBatchProvision(Adapter))
+                (VOID)InterlockedIncrement(
+                    &Adapter->AllocationSourceAliasBatchProvisionFailures);
+            continue;
+        }
+        if (scratch_index == AGXW_SOURCE_ALIAS_SCRATCH_COUNT + 1u) {
+            Adapter->AllocationCddDestinationBatchScratch = reservation;
+            continue;
+        }
+        /* Retained on failure: reservations are released only at teardown,
+         * and a G17 adapter is never torn down before reboot. */
+        Adapter->AllocationSourceAliasScratch[scratch_index] = reservation;
+        if (reservation == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    Adapter->AllocationSourceAliasScratchMask = 0u;
+    return AgxwInitializeAllocationFallbackPool(Adapter);
 }
 
 _Use_decl_annotations_
@@ -9684,6 +9786,10 @@ static int AgxwMemoryPagingVirtualRead64(
     return 0;
 }
 
+static NTSTATUS AgxwMemoryPagingVirtualWalkRootLocked(
+    PAGXW_ADAPTER Adapter, uint64_t RootPhysical, uint64_t VirtualAddress,
+    uint8_t RequiredPermissions, uint64_t *PhysicalAddress);
+
 static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
     PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t VirtualAddress,
     uint8_t RequiredPermissions,
@@ -9701,6 +9807,19 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
         VmId >= AGXW_VM_CONTEXT_COUNT || VirtualAddress == 0u ||
         PhysicalAddress == NULL)
         return STATUS_INVALID_PARAMETER;
+    if (AgxwIsG17Render(Adapter)) {
+        /* G17 TTBAT lives in the boot session's region, indexed by the G17
+         * context, not in the G14 _CRS aperture: walk the VM's published
+         * root directly (the same tables, the same reader). */
+        uint64_t root = 0u;
+
+        AGXW_UNUSED(WalkCache);
+        if (!AgxwG17RenderVmRootLocked(Adapter, VmId, &root))
+            return STATUS_INVALID_DEVICE_STATE;
+        return AgxwMemoryPagingVirtualWalkRootLocked(
+            Adapter, root, VirtualAddress, RequiredPermissions,
+            PhysicalAddress);
+    }
     ttbs = &Adapter->ResourceInventory.ranges[
         NTASI_AGX_RESOURCE_TTBS];
     if (ttbs->start == 0u ||
@@ -9709,7 +9828,7 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
     context.Adapter = Adapter;
     context.VmId = VmId;
     result = ntasi_agx_uat_walk_cached(
-        &ntasi_agx_uat_params_g13g14,
+        &AgxwHardwareProfile(Adapter)->uat,
         AgxwMemoryPagingVirtualRead64, &context,
         ttbs->start, VmId, VirtualAddress, WalkCache,
         PhysicalAddress, &leaf);
@@ -9744,7 +9863,7 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkRootLocked(
     context.Adapter = Adapter;
     context.VmId = 0u;
     result = ntasi_agx_uat_walk_root(
-        &ntasi_agx_uat_params_g13g14,
+        &AgxwHardwareProfile(Adapter)->uat,
         AgxwMemoryPagingVirtualRead64, &context,
         RootPhysical, VirtualAddress, PhysicalAddress, &leaf);
     if (result != NTASI_AGX_UAT_OK || *PhysicalAddress == 0u ||
@@ -13807,6 +13926,15 @@ static NTSTATUS AgxwCreateAllocationImpl(
     }
     if (result != AGXW_MEMORY_OK) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (AgxwIsG17Render(adapter) &&
+        agxw_allocation_plan_restrict_aperture(&plan) != AGXW_MEMORY_OK) {
+        /* Render-only: no shareable, primary or scanout shapes (S6/M2). */
+        AgxwG17RenderJournal(
+            adapter, AGXW_G17_DDI_CREATE_ALLOCATION,
+            AGXW_G17_REASON_PLAN_REFUSED, STATUS_GRAPHICS_DRIVER_MISMATCH,
+            0u, (ULONGLONG)plan.flags | (plan.allocation_size << 32));
+        return STATUS_GRAPHICS_DRIVER_MISMATCH;
     }
     Diagnostic->RequestedSize = plan.requested_size;
     Diagnostic->CacheClass = plan.cached

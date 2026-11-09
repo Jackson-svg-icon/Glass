@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Decode AgxwG17DdiJournal, the J813 G17 render adapter's DDI journal.
+
+Input (one argument, or stdin):
+  - the raw REG_BINARY bytes (1616 bytes);
+  - a .reg export containing "AgxwG17DdiJournal"=hex:...;
+  - `reg query ... /v AgxwG17DdiJournal` output, or a bare hex string.
+
+Layout: struct agxw_g17_ddi_journal in drivers/AppleAgxWddm/core/agxw_g17_boot.h.
+Entry meanings: integration/agx-wddm-g17-render-start/FAILURE-MODEL.md.
+Exit status: 0 decoded, 2 unreadable or not a journal.
+"""
+import argparse
+import json
+import re
+import struct
+import sys
+
+MAGIC = 0x44373147  # 'G17D'
+VERSION = 1
+HEADER = "<6I2i12I"
+ENTRY = "<IHHiIQ"
+CAPACITY = 64
+SIZE = struct.calcsize(HEADER) + CAPACITY * struct.calcsize(ENTRY)
+STATUS_NONE = 0x7FFFFFFF
+
+HEADER_FIELDS = ("magic", "version", "size", "capacity", "total", "lost", "sync_first",
+                 "sync_last", "sync_ok", "sync_fail", "dpc_true", "dpc_false", "notified",
+                 "faults", "inflight", "shadow_live", "shadow_leases", "flush_tlb", "root_bits",
+                 "persisted")
+DDI = {1: "START", 2: "QUERY_SEGMENT", 3: "CREATE_DEVICE", 4: "DESTROY_DEVICE",
+       5: "CREATE_CONTEXT", 6: "DESTROY_CONTEXT", 7: "CREATE_ALLOCATION", 8: "BUILD_PAGING",
+       9: "SET_ROOT", 10: "SUBMIT", 11: "JOB_OPEN", 12: "JOB_SUBMIT", 13: "SERVICE",
+       14: "NOTIFY", 15: "RESET", 16: "RESTART"}
+REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCATION",
+          5: "PUBLISH_FAILED", 6: "VM_NOT_PUBLISHED", 7: "DMA_FETCH", 8: "CMD_HEADER",
+          9: "CMD_TYPE", 10: "SHADOW_PRESENT", 11: "JOB_OPEN_FAILED",
+          12: "JOB_SUBMIT_REFUSED", 13: "JOB_FAULTED", 14: "NOTIFY_FAILED", 15: "LOST",
+          16: "SECOND_CONTEXT", 17: "PRIVATE_MAPPING_LOST", 18: "ROOT_STALE",
+          19: "PLAN_REFUSED", 20: "SHADOW_LEASE", 21: "RETAINED", 22: "QUEUE_FULL",
+          23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT"}
+# Job core results (agxw_g17_job.h) and boot core results (agxw_g17_boot.h).
+JOB = {0: "OK", -1: "ERR_ARGUMENT", -2: "ERR_STATE", -3: "ERR_BUNDLE", -4: "ERR_ALLOCATION",
+       -5: "ERR_MAPPING", -6: "ERR_TRANSLATE", -7: "ERR_ENCODE", -8: "ERR_BUSY",
+       -9: "ERR_TIMEOUT", -10: "ERR_FIRMWARE", -11: "ERR_ORACLE", -12: "ERR_OUTPUT_HASH"}
+BOOT = {0: "OK", -1: "ERR_ARGUMENT", -2: "ERR_STATE", -6: "ERR_UAT", -11: "ERR_CRASHED",
+        -14: "ERR_REPORT", -15: "ERR_BUSY"}
+STAGES = ["NONE", "ADMIT", "BUNDLE", "USER_VM", "USER_PAGES", "TRANSLATE", "CONTEXT", "USC",
+          "PARAMETER_BUFFER", "TARGET", "COMPUTE_STORAGE", "VALIDATE", "JOB_GRAPH", "QUEUES",
+          "ATTACH", "INSTALL", "INSTALL_POLL", "PUBLISH", "DRAW_POLL", "READBACK", "ORACLE",
+          "DONE"]
+
+
+def read_input(arg):
+    raw = open(arg, "rb").read() if arg and arg != "-" else sys.stdin.buffer.read()
+    if len(raw) == SIZE and raw[:4] == struct.pack("<I", MAGIC):
+        return raw
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else \
+        raw.decode("latin-1")
+    match = re.search(r'"?AgxwG17DdiJournal"?\s*=\s*hex:([0-9a-fA-F,\\\s]+)', text)
+    if match:
+        hexdigits = re.sub(r"[^0-9a-fA-F]", "", match.group(1))
+    else:
+        match = re.search(r"REG_BINARY\s+([0-9a-fA-F]+)", text)
+        hexdigits = match.group(1) if match else re.sub(r"\s", "", text)
+    try:
+        return bytes.fromhex(hexdigits)
+    except ValueError:
+        return b""
+
+
+def status_name(ddi, reason, status):
+    if ddi in (11, 12, 13) and reason != 0:
+        return JOB.get(status, str(status))
+    if ddi in (3, 4, 9) and -32 < status < 0:
+        return "boot " + BOOT.get(status, str(status))
+    if ddi == 10 and reason == 7:
+        return f"dma_copy {status}"
+    return f"0x{status & 0xFFFFFFFF:08x}"
+
+
+def detail_text(ddi, reason, detail):
+    if ddi == 1:
+        return (f"root_bits={detail & 0xFFFF} idle_service_ms={(detail >> 16) & 0xFFFF} "
+                f"split_us={detail >> 32}")
+    if ddi == 2:
+        return f"segments={detail & 0xFF} aperture_bytes=0x{detail >> 8:x}"
+    if ddi in (4, 9) and detail:
+        return (f"ttb=0x{detail:x} root=0x{detail & 0xFFFFFFFFFFFC:x} "
+                f"ctx={detail >> 48} valid={detail & 1}")
+    if ddi == 11 and reason == 0:
+        return f"allocations={detail >> 32} elapsed_us={detail & 0xFFFFFFFF}"
+    if ddi == 11:
+        stage = detail >> 56
+        return (f"failed_stage={STAGES[stage] if stage < len(STAGES) else stage} "
+                f"job_detail=0x{(detail >> 32) & 0xFFFFFF:x} elapsed_us={detail & 0xFFFFFFFF}")
+    if ddi in (12, 13) and reason == 13:
+        stage = detail >> 32
+        tag = "IDLE" if stage == 0x49444C45 else (STAGES[stage] if stage < len(STAGES)
+                                                  else stage)
+        return f"failed_stage={tag} fence/polls={detail & 0xFFFFFFFF}"
+    if ddi in (12, 13):
+        return f"generation={detail >> 32} fence={detail & 0xFFFFFFFF}"
+    if ddi == 14:
+        return f"dpc_queued={detail >> 32} fence={detail & 0xFFFFFFFF}"
+    if ddi in (15, 16):
+        return f"outstanding={detail & 0xFFFFFFFF} lost={detail >> 32}"
+    if ddi == 7:
+        return f"alloc_flags=0x{detail & 0xFFFFFFFF:x} bytes=0x{detail >> 32:x}"
+    return f"0x{detail:x}"
+
+
+def decode(blob):
+    if len(blob) < struct.calcsize(HEADER):
+        raise ValueError(f"{len(blob)} bytes: too short for a journal")
+    header = dict(zip(HEADER_FIELDS, struct.unpack_from(HEADER, blob)))
+    if header["magic"] != MAGIC or header["version"] != VERSION or header["size"] != SIZE or \
+            header["capacity"] != CAPACITY or len(blob) != SIZE:
+        raise ValueError(f"not a v{VERSION} AgxwG17DdiJournal: magic=0x{header['magic']:08x} "
+                         f"version={header['version']} size={header['size']} "
+                         f"bytes={len(blob)}")
+    entries = []
+    total = header["total"]
+    for seq in range(max(0, total - CAPACITY), total):
+        off = struct.calcsize(HEADER) + (seq % CAPACITY) * struct.calcsize(ENTRY)
+        e_seq, ddi, reason, status, where, detail = struct.unpack_from(ENTRY, blob, off)
+        if e_seq != seq:
+            raise ValueError(f"ring slot {seq % CAPACITY} holds seq {e_seq}, expected {seq}")
+        entries.append({
+            "seq": seq, "ddi": DDI.get(ddi, str(ddi)), "reason": REASON.get(reason, str(reason)),
+            "status": status, "status_text": status_name(ddi, reason, status),
+            "vm": where & 0xFF, "ctx": (where >> 8) & 0xFF, "context": where >> 16,
+            "detail": detail, "detail_text": detail_text(ddi, reason, detail)})
+    for key in ("sync_first", "sync_last"):
+        header[key + "_text"] = "none" if header[key] == STATUS_NONE else \
+            f"0x{header[key] & 0xFFFFFFFF:08x}"
+    return {"header": header, "entries": entries}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("input", nargs="?", default="-")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    args = parser.parse_args()
+    try:
+        result = decode(read_input(args.input))
+    except (OSError, ValueError) as error:
+        print(f"decode-ddi-journal: {error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    h = result["header"]
+    print(f"journal: {h['total']} entries recorded ({len(result['entries'])} kept), "
+          f"persisted {h['persisted']}x before this copy, lost={h['lost']}")
+    print(f"scheduler callbacks (S5): SynchronizeExecution first={h['sync_first_text']} "
+          f"last={h['sync_last_text']} ok={h['sync_ok']} fail={h['sync_fail']}; "
+          f"QueueDpc true={h['dpc_true']} false={h['dpc_false']}")
+    print(f"fences: notified={h['notified']} faults={h['faults']} inflight={h['inflight']}; "
+          f"shadows live={h['shadow_live']} leased={h['shadow_leases']}; "
+          f"flush_tlb={h['flush_tlb']} root_bits={h['root_bits']}")
+    for e in result["entries"]:
+        print(f"{e['seq']:6d} {e['ddi']:<17} {e['reason']:<20} {e['status_text']:<18} "
+              f"vm={e['vm']} ctx={e['ctx']} context={e['context']} {e['detail_text']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

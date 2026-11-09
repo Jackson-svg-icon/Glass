@@ -235,3 +235,14 @@ int agxw_vm_create(struct agxw_vm_table *table,
     return agxw_vm_create_profile(agxw_profile_lookup(AGXW_PROFILE_G14), table,
         backend, description, out_vm_id, out_backend_status);
 }
+
+uint32_t agxw_vm_g17_pick_context(uint64_t busy)
+{
+    uint32_t ctx;
+
+    for (ctx = AGXW_VM_G17_FIRST_CONTEXT; ctx <= AGXW_VM_G17_LAST_CONTEXT; ctx++) {
+        if ((busy & (UINT64_C(1) << ctx)) == 0u)
+            return ctx;
+    }
+    return 0u;
+}

@@ -140,6 +140,14 @@ int agxw_create_allocation_plan(
     uint32_t allocation_blob_size,
     struct agxw_allocation_plan *out_plan);
 
+/*
+ * J813 G17 render-only adapter: one aperture segment, no AGBP local segment
+ * and no eager backing. Refuses (AGXW_MEMORY_UNSUPPORTED, plan untouched)
+ * shareable, primary, direct-scanout, donor and adopt shapes; otherwise forces
+ * APERTURE-only placement and sparse (lazily leased) fallback records.
+ */
+int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan);
+
 #if defined(__cplusplus)
 }
 #endif

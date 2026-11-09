@@ -9,6 +9,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "agxw_g17_boot.h"
 
 #define AGXW_CONTEXT_POOL_TAG 'CXGA'
 /* Linux Asahi gives a DeviceControl command one second to retire.  Keep the
@@ -128,7 +129,8 @@ static BOOLEAN AgxwContextDeviceReady(_In_ PAGXW_DEVICE Device)
          * latched; its system context must have the same recovery property. */
         return !adapter->Stopping && adapter->Started &&
                adapter->HardwarePrepared && adapter->FirmwareBooted &&
-               adapter->HardwareState.started != 0u &&
+               (adapter->HardwareState.started != 0u ||
+                AgxwIsG17Render(adapter)) &&
                adapter->StartPolicy.create_devices != 0u &&
                adapter->Uat != NULL;
     }
@@ -136,7 +138,8 @@ static BOOLEAN AgxwContextDeviceReady(_In_ PAGXW_DEVICE Device)
            adapter->HardwarePrepared && adapter->FirmwareBooted &&
            InterlockedCompareExchange(
                &adapter->PagingPoisoned, 0, 0) == 0 &&
-           adapter->HardwareState.started != 0u &&
+           (adapter->HardwareState.started != 0u ||
+            AgxwIsG17Render(adapter)) &&
            adapter->StartPolicy.create_devices != 0u &&
            adapter->Uat != NULL;
 }
@@ -496,9 +499,21 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
     }
     private_data = (const struct agxw_context_private *)
         pCreateContext->pPrivateDriverData;
-    if (agxw_context_private_validate(
-            private_data, pCreateContext->PrivateDriverDataSize, 0u, 0u) !=
-        0) {
+    /* G17 render: the J813 USC window (0x100_0000_0000 + 4 GiB) lies above
+     * the 39-bit G14 user window; validate against the profile instead. */
+    if ((AgxwIsG17Render(adapter)
+             ? agxw_profile_context_private_validate(
+                   AgxwHardwareProfile(adapter), private_data,
+                   pCreateContext->PrivateDriverDataSize)
+             : agxw_context_private_validate(
+                   private_data, pCreateContext->PrivateDriverDataSize,
+                   0u, 0u)) != 0) {
+        if (AgxwIsG17Render(adapter))
+            AgxwG17RenderJournal(
+                adapter, AGXW_G17_DDI_CREATE_CONTEXT,
+                AGXW_G17_REASON_PRIVATE_DATA,
+                STATUS_GRAPHICS_DRIVER_MISMATCH, device->VmId,
+                private_data != NULL ? private_data->usc_exec_base : 0u);
         AgxwTraceCreateContext(adapter, 11u,
                                STATUS_GRAPHICS_DRIVER_MISMATCH,
                                pCreateContext);
@@ -521,6 +536,16 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
     description.runtime_context_cookie =
         (uint64_t)(ULONG_PTR)runtime_handle;
     description.usc_exec_base = private_data->usc_exec_base;
+    if (AgxwIsG17Render(adapter)) {
+        /* agxw_context_description_valid (core/agxw_context.c) admits only a
+         * 39-bit user page. The G17 path never reads this field (the job takes
+         * USC addresses from each command); keep the validated J813 base in
+         * the journal and a legal placeholder in the context table. */
+        AgxwG17RenderJournal(
+            adapter, AGXW_G17_DDI_CREATE_CONTEXT, AGXW_G17_REASON_OK,
+            STATUS_SUCCESS, device->VmId, private_data->usc_exec_base);
+        description.usc_exec_base = AGXW_VM_USER_START;
+    }
     description.vm_id = device->VmId;
     description.node_ordinal = pCreateContext->NodeOrdinal;
     description.engine_affinity = pCreateContext->EngineAffinity;

@@ -88,6 +88,11 @@ struct agxw_g17_platform
     WCHAR output_path[260];
     struct agxw_g17_job *job;
     struct agxw_g17_stopped_regs stopped;
+    /* AGXW_START_MODE_G17_RENDER: the WDDM glue's state
+     * (AppleAgxWddmG17Render.c) and the job options it uses. */
+    PVOID render;
+    ULONG render_split_us;
+    ULONG render_gpc_perf;
     struct agxw_g17_boot boot;
 };
 
@@ -897,6 +902,15 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->config.perf_policy = AGXW_G17_PERF_NATIVE;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
         p->config.perf_policy = value;
+    /* Job options for the WDDM submit path: split TA/fragment publication on
+     * by default (the core raises it to its floor and caps it), GPC perf-state
+     * copy on, both overridable without a rebuild. */
+    p->render_split_us = 1000u;
+    p->render_gpc_perf = 1u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitUs", &value))
+        p->render_split_us = value;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobGpcPerf", &value))
+        p->render_gpc_perf = value != 0u;
     bound = ops;
     bound.context = p;
     bound.counter = AgxwG17CounterPhysical;
@@ -1100,4 +1114,73 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     (VOID)ExSetTimerResolution(0, FALSE);
     /* `p` and everything the firmware can reach are retained until reboot. */
     return status;
+}
+
+/* ---- Session accessors for the WDDM render glue (AppleAgxWddmG17Render.c) ---------- */
+
+static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->StartMode != AGXW_START_MODE_G17_RENDER)
+        return NULL;
+    return (struct agxw_g17_platform *)Adapter->G17Session;
+}
+
+struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    return p != NULL ? &p->boot : NULL;
+}
+
+const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    return p != NULL ? p->gfx_data_view : NULL;
+}
+
+PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    return p != NULL ? &p->render : NULL;
+}
+
+BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    if (p == NULL || Ops == NULL)
+        return FALSE;
+    RtlZeroMemory(Ops, sizeof(*Ops));
+    Ops->context = p;
+    Ops->allocate = AgxwG17JobAllocate;
+    Ops->flags = p->render_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u;
+    Ops->split_delay_us = p->render_split_us;
+    return TRUE;
+}
+
+/* Physically contiguous, 16 KiB aligned, zeroed, never freed. */
+PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical)
+{
+    if (Physical == NULL || Size == 0u || (Size & (AGXW_G17_ALIGN - 1u)) != 0u)
+        return NULL;
+    return AgxwG17AllocateContiguous(Size, WriteCombined, Physical);
+}
+
+VOID AgxwG17SessionTlbiAll(VOID)
+{
+    AgxwG17TlbiAll(NULL);
+}
+
+/* PASSIVE_LEVEL, no lock held. The same values the probe writes
+ * (AgxwG17BootTrace, AgxwG17JobTrace, AgxwG17StoppedRegs, ...) for `Job`. */
+VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    if (p == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (Job != NULL)
+        p->job = Job;
+    if (p->boot.faulted && p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+        agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
+    AgxwG17Persist(Adapter, p, p->boot.running && !p->boot.faulted ? AGXW_G17_STATUS_RUNNING
+                                                                    : AGXW_G17_STATUS_FAILED);
+    AgxwG17PersistJob(Adapter, p, Result);
 }

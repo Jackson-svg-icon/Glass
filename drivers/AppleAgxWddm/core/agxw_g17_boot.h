@@ -415,8 +415,109 @@ void agxw_g17_boot_sleep(struct agxw_g17_boot *boot, uint32_t us);
  * under the handoff lock; refuses a non-empty slot; then invalidates. */
 int agxw_g17_boot_publish_context(struct agxw_g17_boot *boot, uint32_t ctx, uint64_t ttb0,
                                   uint64_t ttb1);
+/* WDDM device VMs (checkpoint 2): set TTBAT[ctx] = (ttb0, ttb1) whatever the
+ * slot holds, under the handoff lock, then invalidate. ttb0 == ttb1 == 0
+ * clears the slot; a slot owned by a job session (job_contexts) is never
+ * cleared (ERR_BUSY: the session is retained until reboot). Non-zero values
+ * must be tagged `| 1 | ctx << 48` like publish_context; ctx is 5..62. */
+int agxw_g17_boot_replace_context(struct agxw_g17_boot *boot, uint32_t ctx, uint64_t ttb0,
+                                  uint64_t ttb1);
+/* Read TTBAT[ctx] (diagnostics; no lock, no write). Returns 0 or ERR_ARGUMENT. */
+int agxw_g17_boot_read_context(const struct agxw_g17_boot *boot, uint32_t ctx, uint64_t out[2]);
 /* Invalidate GPU translations (dsb sy; tlbi; dsb sy) after a mapping change. */
 void agxw_g17_boot_invalidate(struct agxw_g17_boot *boot);
+
+/* ---- WDDM DDI journal (checkpoint 2, persisted as AgxwG17DdiJournal) ---- */
+/* A fixed-size ring of the last DDI refusals, failures and milestones of the
+ * G17 render adapter, plus the scheduler-callback probe (whether
+ * DxgkCbSynchronizeExecution and DxgkCbQueueDpc work without an interrupt
+ * resource). Little-endian, no pointers: decoded by
+ * integration/agx-wddm-g17-render-start/decode-ddi-journal.py. */
+#define AGXW_G17_DDI_JOURNAL_MAGIC UINT32_C(0x44373147) /* 'G17D' */
+#define AGXW_G17_DDI_JOURNAL_VERSION 1u
+#define AGXW_G17_DDI_JOURNAL_ENTRIES 64u
+#define AGXW_G17_DDI_STATUS_NONE INT32_C(0x7fffffff)
+enum agxw_g17_ddi {
+    AGXW_G17_DDI_START = 1,
+    AGXW_G17_DDI_QUERY_SEGMENT = 2,
+    AGXW_G17_DDI_CREATE_DEVICE = 3,
+    AGXW_G17_DDI_DESTROY_DEVICE = 4,
+    AGXW_G17_DDI_CREATE_CONTEXT = 5,
+    AGXW_G17_DDI_DESTROY_CONTEXT = 6,
+    AGXW_G17_DDI_CREATE_ALLOCATION = 7,
+    AGXW_G17_DDI_BUILD_PAGING = 8,
+    AGXW_G17_DDI_SET_ROOT = 9,
+    AGXW_G17_DDI_SUBMIT = 10,
+    AGXW_G17_DDI_JOB_OPEN = 11,
+    AGXW_G17_DDI_JOB_SUBMIT = 12,
+    AGXW_G17_DDI_SERVICE = 13,
+    AGXW_G17_DDI_NOTIFY = 14,
+    AGXW_G17_DDI_RESET = 15,
+    AGXW_G17_DDI_RESTART = 16
+};
+enum agxw_g17_ddi_reason {
+    AGXW_G17_REASON_OK = 0,            /* milestone */
+    AGXW_G17_REASON_NOT_READY = 1,
+    AGXW_G17_REASON_ARGUMENT = 2,
+    AGXW_G17_REASON_CONTEXT_RANGE = 3, /* no free TTBAT slot 5..62 */
+    AGXW_G17_REASON_ALLOCATION = 4,
+    AGXW_G17_REASON_PUBLISH_FAILED = 5,
+    AGXW_G17_REASON_VM_NOT_PUBLISHED = 6,
+    AGXW_G17_REASON_DMA_FETCH = 7,
+    AGXW_G17_REASON_CMD_HEADER = 8,
+    AGXW_G17_REASON_CMD_TYPE = 9,     /* compute / attachments refused */
+    AGXW_G17_REASON_SHADOW_PRESENT = 10,
+    AGXW_G17_REASON_JOB_OPEN_FAILED = 11,
+    AGXW_G17_REASON_JOB_SUBMIT_REFUSED = 12,
+    AGXW_G17_REASON_JOB_FAULTED = 13,
+    AGXW_G17_REASON_NOTIFY_FAILED = 14,
+    AGXW_G17_REASON_LOST = 15,
+    AGXW_G17_REASON_SECOND_CONTEXT = 16,
+    AGXW_G17_REASON_PRIVATE_MAPPING_LOST = 17,
+    AGXW_G17_REASON_ROOT_STALE = 18,
+    AGXW_G17_REASON_PLAN_REFUSED = 19,
+    AGXW_G17_REASON_SHADOW_LEASE = 20,
+    AGXW_G17_REASON_RETAINED = 21,    /* slot kept for a retained job session */
+    AGXW_G17_REASON_QUEUE_FULL = 22,
+    AGXW_G17_REASON_PRIVATE_DATA = 23,
+    AGXW_G17_REASON_CONTEXT = 24,
+    AGXW_G17_REASON_TIMEOUT = 25
+};
+struct agxw_g17_ddi_entry {
+    uint32_t seq;
+    uint16_t ddi;    /* enum agxw_g17_ddi */
+    uint16_t reason; /* enum agxw_g17_ddi_reason */
+    int32_t status;  /* NTSTATUS or core result */
+    uint32_t where;  /* vm_id | ctx << 8 | context id << 16 */
+    uint64_t detail;
+};
+struct agxw_g17_ddi_journal {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t capacity;
+    uint32_t total; /* entries ever recorded; the ring keeps the last `capacity` */
+    uint32_t lost;  /* a G17 failure made the adapter lost */
+    int32_t sync_first; /* DxgkCbSynchronizeExecution: first and last status */
+    int32_t sync_last;
+    uint32_t sync_ok;
+    uint32_t sync_fail;
+    uint32_t dpc_true; /* DxgkCbQueueDpc results */
+    uint32_t dpc_false;
+    uint32_t notified; /* DMA_COMPLETED reported */
+    uint32_t faults;   /* DMA_PAGE_FAULTED reported */
+    uint32_t inflight;
+    uint32_t shadow_live;
+    uint32_t shadow_leases;
+    uint32_t flush_tlb;
+    uint32_t root_bits;
+    uint32_t persisted; /* successful registry writes before this one */
+    struct agxw_g17_ddi_entry entries[AGXW_G17_DDI_JOURNAL_ENTRIES];
+};
+void agxw_g17_ddi_journal_init(struct agxw_g17_ddi_journal *journal);
+void agxw_g17_ddi_journal_record(struct agxw_g17_ddi_journal *journal, uint16_t ddi,
+                                 uint16_t reason, int32_t status, uint32_t where,
+                                 uint64_t detail);
 /* Failure after publication: stop GFX then GFX1, retain everything, refuse
  * all later work. Records `status`/`detail` if no failure was recorded. */
 void agxw_g17_boot_fault(struct agxw_g17_boot *boot, int status, uint64_t detail);

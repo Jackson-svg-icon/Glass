@@ -12,11 +12,15 @@ static const struct agxw_hardware_profile profiles[] = {
      AGXW_VM_ADDRESS_END,
      0,
      0},
+    /* Driver objects (agxw_g17_job.h) live in [0x10_0040_0000,
+     * 0x18_0000_0000) inside each device VM; the client's own pages may sit
+     * below that (the M5 VDM stream at 0x10_0001_8000) and above it (the USC
+     * window at 0x100_0000_0000). */
     {AGXW_PROFILE_J813,
      {42, 42},
      UINT64_C(0x1000000000),
      (UINT64_C(1) << 42) - UINT64_C(0x8000),
-     UINT64_C(0x1000000000),
+     UINT64_C(0x1000400000),
      UINT64_C(0x1800000000),
      UINT64_C(0x1100000000),
      UINT64_C(0x4000000000)},
@@ -51,4 +55,91 @@ int agxw_profile_user_range(const struct agxw_hardware_profile *profile,
                  AGXW_VM_KERNEL_CARVEOUT_BASE < end);
     }
     return end <= profile->private_start || address >= profile->private_end;
+}
+
+uint32_t agxw_profile_root_index_bits(const struct agxw_hardware_profile *profile)
+{
+    /* 16 KiB pages, two 11-bit table levels below the root. */
+    if (!agxw_profile_valid(profile) || profile->uat.l0_bit <= 36u ||
+        profile->uat.l0_bit - 36u > AGXW_PT_INDEX_BITS)
+        return 0;
+    return (uint32_t)profile->uat.l0_bit - 36u;
+}
+
+int agxw_profile_context_private_validate(const struct agxw_hardware_profile *profile,
+                                          const struct agxw_context_private *ctx,
+                                          uint32_t blob_size)
+{
+    /* agxw_context_private_validate with the profile's VA limits in place of
+     * the 39-bit G14 user window: the whole 32-bit USC window must be user
+     * address space of this profile (J813: 0x100_0000_0000 + 4 GiB). */
+    if (!agxw_profile_valid(profile) || ctx == NULL ||
+        blob_size < sizeof(struct agxw_context_private) ||
+        ctx->version != AGXW_CONTEXT_PRIVATE_VERSION ||
+        ctx->struct_size < sizeof(struct agxw_context_private) ||
+        ctx->struct_size > blob_size || ctx->priority > (uint32_t)AGXW_PRIORITY_REALTIME ||
+        (ctx->flags & ~AGXW_CONTEXT_PRIVATE_FLAGS_KNOWN) != 0u ||
+        (ctx->usc_exec_base & AGXW_PAGE_MASK) != 0u)
+        return -1;
+    return agxw_profile_user_range(profile, ctx->usc_exec_base, UINT64_C(1) << 32) ? 0 : -1;
+}
+
+static int agxw_profile_ranges_valid(const struct agxw_hardware_profile *profile,
+                                     const struct agxw_submit_read_range *ranges,
+                                     uint32_t count)
+{
+    uint64_t previous_end = 0;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        if (ranges[i].length == 0u || ranges[i].gpu_va > UINT64_MAX - ranges[i].length ||
+            !agxw_profile_user_range(profile, ranges[i].gpu_va, ranges[i].length) ||
+            (i != 0u && ranges[i].gpu_va < previous_end))
+            return 0;
+        previous_end = ranges[i].gpu_va + ranges[i].length;
+    }
+    return 1;
+}
+
+int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *profile,
+                                         const struct agxw_submit_private *submit,
+                                         uint32_t blob_size)
+{
+    const struct agxw_submit_read_range *read, *clean;
+    uint32_t reads = 0, cleans = 0;
+    uint64_t bytes;
+
+    if (!agxw_profile_valid(profile) || submit == NULL ||
+        blob_size < sizeof(struct agxw_submit_private) || submit->struct_size > blob_size ||
+        submit->in_sync_count != 0u || submit->out_sync_count != 0u ||
+        submit->result_allocation != 0u || (submit->flags & ~AGXW_SUBMIT_V5_FLAGS_ALL) != 0u)
+        return -1;
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V1)
+        return submit->struct_size == sizeof(*submit) && submit->flags == 0u ? 0 : -1;
+    if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 ||
+        submit->struct_size != sizeof(struct agxw_submit_private_v5))
+        return -1;
+    reads = ((const struct agxw_submit_private_v5 *)submit)->read_range_count;
+    cleans = ((const struct agxw_submit_private_v5 *)submit)->clean_range_count;
+    if (reads > AGXW_MAX_READ_RANGES_PER_SUBMIT || cleans > AGXW_MAX_READ_RANGES_PER_SUBMIT)
+        return -1;
+    bytes = (uint64_t)submit->struct_size +
+            ((uint64_t)reads + cleans) * sizeof(struct agxw_submit_read_range);
+    if (bytes > blob_size)
+        return -1;
+    read = agxw_submit_private_read_ranges(submit);
+    clean = agxw_submit_private_clean_ranges(submit);
+    if ((reads != 0u && read == NULL) || (cleans != 0u && clean == NULL) ||
+        !agxw_profile_ranges_valid(profile, read, reads) ||
+        !agxw_profile_ranges_valid(profile, clean, cleans))
+        return -1;
+    /* Every clean byte must also be in the read set (as the G14 validator). */
+    for (uint32_t i = 0, r = 0; i < cleans; i++)
+    {
+        while (r < reads && read[r].gpu_va + read[r].length <= clean[i].gpu_va)
+            r++;
+        if (r == reads || clean[i].gpu_va < read[r].gpu_va ||
+            clean[i].gpu_va + clean[i].length > read[r].gpu_va + read[r].length)
+            return -1;
+    }
+    return 0;
 }

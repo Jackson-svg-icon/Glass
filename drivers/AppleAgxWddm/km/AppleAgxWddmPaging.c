@@ -1965,10 +1965,13 @@ static BOOLEAN AgxwPagingAdapterReady(const PAGXW_ADAPTER Adapter)
      * INSUFFICIENT_DMA_BUFFER retry storm and prevents ResetFromTimeout from
      * ever reaching its physical-stop boundary.  Stopping is the sole point
      * at which these retained paging resources cease to be usable. */
+    /* G17 render: no G14 hardware graph or kernel UAT root exists; the G17
+     * firmware session owns TTBAT (AgxwG17RenderSetRootLocked). */
     return Adapter != NULL && !Adapter->Stopping && Adapter->Started &&
            Adapter->HardwarePrepared &&
-           Adapter->HardwareState.started != 0u && Adapter->Uat != NULL &&
-           Adapter->UserUat.kernel_root_configured != 0u;
+           ((Adapter->HardwareState.started != 0u && Adapter->Uat != NULL &&
+             Adapter->UserUat.kernel_root_configured != 0u) ||
+            (AgxwIsG17Render(Adapter) && Adapter->Uat != NULL));
 }
 
 static BOOLEAN AgxwPagingRootAddressValid(
@@ -3759,6 +3762,12 @@ static NTSTATUS AgxwFlushTlb(
 
     if (Flush == NULL) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (AgxwIsG17Render(Adapter)) {
+        /* G17 ASIDs are TTBAT slots, not VmIds, and no per-ASID invalidate
+         * is proven on G17: invalidate everything (failure model P6). */
+        AgxwG17RenderNoteFlushTlb(Adapter);
+        return STATUS_SUCCESS;
     }
     if (Adapter->UserUat.live_count == 0u) {
         BOOLEAN tables_empty =

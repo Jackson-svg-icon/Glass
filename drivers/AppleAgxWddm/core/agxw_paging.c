@@ -45,6 +45,26 @@ int agxw_root_page_table_address_validate(uint32_t segment_id,
     return 0;
 }
 
+/* Root index bits decoded at WDDM level 2. G14 (39-bit IAS) decodes 3; the
+ * J813 render start sets 6 (42-bit) from its profile before dxgkrnl reads the
+ * level descriptor. Process-wide: one adapter per boot, and only the G17
+ * render start ever changes it. */
+static uint32_t agxw_root_index_bits = AGXW_PT_ROOT_INDEX_BITS;
+
+int agxw_paging_set_root_index_bits(uint32_t bits)
+{
+    if (bits == 0u || bits > AGXW_PT_INDEX_BITS) {
+        return -1;
+    }
+    agxw_root_index_bits = bits;
+    return 0;
+}
+
+uint32_t agxw_paging_root_index_bits(void)
+{
+    return agxw_root_index_bits;
+}
+
 uint32_t agxw_page_table_entry_count(uint32_t level)
 {
     /* Must agree with the DXGK_PAGE_TABLE_LEVEL_DESC reported from
@@ -53,8 +73,8 @@ uint32_t agxw_page_table_entry_count(uint32_t level)
     case 0: /* UAT L3, 11 hardware index bits */
     case 1: /* UAT L2, 11 index bits */
         return 1u << AGXW_PT_INDEX_BITS;
-    case 2: /* UAT L1, only 3 index bits are decoded at a 39-bit IAS */
-        return 1u << AGXW_PT_ROOT_INDEX_BITS;
+    case 2: /* UAT L1: 3 index bits at a 39-bit IAS (default), 6 at 42 */
+        return 1u << agxw_root_index_bits;
     default:
         return 0;
     }

@@ -238,8 +238,8 @@ void AgxwReplayMain(void)
     check(!NT_SUCCESS(AgxwProfileLevelDesc(&adapter, 3, &desc)),
           "unknown page-table level refused");
     check(!agxw_vm_description_init_profile(&vm, adapter.HardwareProfile) &&
-              vm.kernel_start == 0x1000000000ull && vm.kernel_end == 0x1800000000ull,
-          "M5 compact private reservation");
+              vm.kernel_start == 0x1000400000ull && vm.kernel_end == 0x1800000000ull,
+          "M5 compact private reservation (driver objects from 0x10_0040_0000)");
     memset(expected_version, 0, sizeof(expected_version));
     memcpy(expected_version, L"Unverified", sizeof(L"Unverified"));
     memcpy(expected_version + 32, L"Requested J813 G17 (unverified)",
@@ -303,7 +303,7 @@ void AgxwReplayMain(void)
           "legacy rejects same high VA");
     unsigned before = reads;
     check(agxw_dma_copy_from_gpu_profile(adapter.HardwareProfile, &source,
-                                         0x1000000000ull, result, 8, &fail) != 0 &&
+                                         0x1000400000ull, result, 8, &fail) != 0 &&
               reads == before,
           "private arena refused before walk");
     check(agxw_dma_copy_from_gpu_profile(adapter.HardwareProfile, &source,

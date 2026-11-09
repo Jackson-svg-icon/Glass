@@ -16,6 +16,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "agxw_g17_boot.h"
 
 #include "agx_buffer_backing.h"
 #include "agx_notifier_threshold.h"
@@ -857,6 +858,99 @@ static NTSTATUS AgxwSubmitDmaStatus(int Result)
     default:
         return STATUS_DEVICE_DATA_ERROR;
     }
+}
+
+/* G17 render: TTBAT[ctx] lives in the boot session's TTBS region; every table
+ * below it is a retained VidMm twin (or a G17 device table), read through the
+ * same retained-alias reader the G14 path uses. */
+static int AgxwSubmitG17Read64(
+    void *Context, uint64_t PhysicalAddress, uint64_t *Value)
+{
+    PAGXW_SUBMIT_READ_CONTEXT context = (PAGXW_SUBMIT_READ_CONTEXT)Context;
+
+    if (context == NULL || context->Adapter == NULL || Value == NULL)
+        return -1;
+    if (AgxwG17RenderTtbsRead64(context->Adapter, PhysicalAddress, Value) == 0)
+        return 0;
+    return AgxwSubmitResolveRetainedPhysical(
+        Context, PhysicalAddress, Value, sizeof(*Value));
+}
+
+/* DeviceLock held, PASSIVE. Resolve the G17 context, fetch the ADM1 DMA
+ * buffer through the VM's published TTBAT slot with the J813 geometry, and
+ * hand the drm_asahi command to the VM's job (AppleAgxWddmG17Render.c). This
+ * runs before every G14 stage of SubmitCommandVirtual, in particular before
+ * the incomplete-write-set short-circuit. */
+static NTSTATUS AgxwSubmitG17Locked(
+    PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    uint8_t *Cmdbuf, SIZE_T CmdbufCapacity, uint32_t *DiagVmId,
+    BOOLEAN *ArmPoll)
+{
+    AGXW_SUBMIT_READ_CONTEXT read_context;
+    struct agxw_dma_copy_source source;
+    struct agxw_dma_header header;
+    PAGXW_CONTEXT context = NULL;
+    uint64_t failure_va = 0u;
+    uint64_t ttbat = 0u;
+    uint32_t vm_id = 0u;
+    uint32_t g17_context = 0u;
+    NTSTATUS status;
+    int result;
+
+    *ArmPoll = FALSE;
+    status = AgxwG17RenderResolveContextLocked(
+        Adapter, Submit->hContext, &context, &vm_id);
+    if (!NT_SUCCESS(status)) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT,
+                             AGXW_G17_REASON_CONTEXT, status, 0u,
+                             Submit->SubmissionFenceId);
+        return status;
+    }
+    *DiagVmId = vm_id;
+    if (agxw_profile_submit_private_validate(
+            AgxwHardwareProfile(Adapter),
+            (const struct agxw_submit_private *)Submit->pDmaBufferPrivateData,
+            Submit->DmaBufferUmdPrivateDataSize) != 0) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT,
+                             AGXW_G17_REASON_PRIVATE_DATA,
+                             STATUS_INVALID_PARAMETER, vm_id,
+                             Submit->DmaBufferUmdPrivateDataSize);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!AgxwG17RenderVmWalkLocked(Adapter, vm_id, &g17_context, &ttbat)) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT,
+                             AGXW_G17_REASON_VM_NOT_PUBLISHED,
+                             STATUS_INVALID_DEVICE_STATE, vm_id,
+                             Submit->SubmissionFenceId);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    RtlZeroMemory(&read_context, sizeof(read_context));
+    RtlZeroMemory(&source, sizeof(source));
+    RtlZeroMemory(&header, sizeof(header));
+    read_context.Adapter = Adapter;
+    read_context.VmId = vm_id;
+    source.read64 = AgxwSubmitG17Read64;
+    source.read = AgxwSubmitReadPhysical;
+    source.context = &read_context;
+    source.ttbat_physical = ttbat;
+    source.vm_id = g17_context;
+    result = agxw_dma_fetch_command_profile(
+        AgxwHardwareProfile(Adapter), &source,
+        (uint64_t)Submit->DmaBufferVirtualAddress, Submit->DmaBufferSize,
+        Cmdbuf, CmdbufCapacity, &header, &failure_va);
+    status = AgxwSubmitDmaStatus(result);
+    if (!NT_SUCCESS(status)) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT,
+                             AGXW_G17_REASON_DMA_FETCH, result,
+                             vm_id | (g17_context << 8),
+                             failure_va != 0u
+                                 ? failure_va
+                                 : (uint64_t)Submit->DmaBufferVirtualAddress);
+        return status;
+    }
+    return AgxwG17RenderSubmitLocked(
+        Adapter, context, vm_id, Cmdbuf, header.cmdbuf_size,
+        Submit->SubmissionFenceId, ArmPoll);
 }
 
 static NTSTATUS AgxwSubmitArgumentsValidate(
@@ -8190,8 +8284,24 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     }
     if (adapter->Stopping || !adapter->Started ||
         !adapter->HardwarePrepared || !adapter->FirmwareBooted ||
-        !adapter->ResourceContractValid || !adapter->ContextBackendInstalled) {
+        (!adapter->ResourceContractValid && !AgxwIsG17Render(adapter)) ||
+        !adapter->ContextBackendInstalled) {
         status = STATUS_DEVICE_NOT_READY;
+        goto unlock;
+    }
+    if (AgxwIsG17Render(adapter)) {
+        /* J813 G17 render-only adapter: none of the G14 stages below apply. */
+        BOOLEAN arm_poll = FALSE;
+
+        diag_stage = 50;
+        status = AgxwSubmitG17Locked(
+            adapter, pSubmitCommand, cmdbuf, cmdbuf_capacity,
+            &diag_vm_id, &arm_poll);
+        if (NT_SUCCESS(status)) {
+            ddi_success = TRUE;
+            if (arm_poll)
+                (void)AgxwCompletionArmPoll(adapter);
+        }
         goto unlock;
     }
     status = AgxwResolveSubmitContextLocked(
@@ -9150,6 +9260,8 @@ unlock:
             perf_lock_hold_start, perf_lock_hold_end);
     }
 out:
+    if (AgxwIsG17Render(adapter))
+        AgxwG17RenderFlushJournal(adapter);
     if (perf_scope.active != 0u &&
         perf_scope.active_phase != AGXW_SUBMIT_PERF_PHASE_CLEANUP) {
         (void)AgxwSubmitPerfTransition(
@@ -9277,7 +9389,9 @@ static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
     PAGXW_CONTEXT context = NULL;
     NTSTATUS status;
 
-    if (AgxwSubmitIsOrderedPacket(pSubmitCommand) &&
+    /* G17 render: no G14 queue, so no placement-fence dependency ordering. */
+    if (!AgxwIsG17Render(adapter) &&
+        AgxwSubmitIsOrderedPacket(pSubmitCommand) &&
         NT_SUCCESS(AgxwSubmitFenceDependencyResolveContext(
             adapter, pSubmitCommand, &context))) {
         if (!AgxwSubmitFenceDependencyClaimFast(adapter, context)) {

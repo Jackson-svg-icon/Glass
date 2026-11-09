@@ -104,9 +104,12 @@ static BOOLEAN AgxwProcessAdapterReady(const PAGXW_ADAPTER Adapter)
      * identity and its private paging-DMA twin; it cannot submit work.  A
      * failing StartDevice retracts HardwarePrepared/FirmwareBooted under the
      * Stopping gate before rollback, so this remains closed during teardown. */
+    /* G17 render: the G17 firmware session stands in for the G14 hardware
+     * graph (AgxwG17RenderStart); everything else is unchanged. */
     return Adapter != NULL && !Adapter->Stopping &&
            Adapter->HardwarePrepared && Adapter->FirmwareBooted &&
-           Adapter->HardwareState.started != 0u &&
+           (Adapter->HardwareState.started != 0u ||
+            AgxwIsG17Render(Adapter)) &&
            Adapter->StartPolicy.create_devices != 0u && Adapter->Uat != NULL;
 }
 
@@ -658,6 +661,7 @@ VOID AgxwSetRootPageTable(
     BOOLEAN historical = FALSE;
     NTSTATUS mapper_status = STATUS_SUCCESS;
     UINT root_entries = agxw_page_table_entry_count(2u);
+    const BOOLEAN g17 = AgxwIsG17Render(adapter);
     int32_t platform_status = 0;
     int32_t rollback_platform_status = 0;
     int rollback_result = AGXW_UAT_BACKEND_OK;
@@ -795,7 +799,11 @@ VOID AgxwSetRootPageTable(
             AGXW_SET_ROOT_DETAIL_PROCESS_IDENTITY);
         return;
     }
-    if (agxw_uat_backend_context_lookup(
+    /* G17 render has no G14 UAT backend context: TTBAT is published through
+     * the G17 boot session below. */
+    RtlZeroMemory(&context, sizeof(context));
+    if (!g17 &&
+        agxw_uat_backend_context_lookup(
             &adapter->UserUat, vm_id, &context) !=
             AGXW_UAT_BACKEND_OK) {
         AgxwProcessUnlock(adapter);
@@ -861,6 +869,27 @@ VOID AgxwSetRootPageTable(
         AgxwSetRootFail(
             adapter, AGXW_SET_ROOT_STAGE_DESIRED_MATCH,
             AGXW_SET_ROOT_DETAIL_RESOLVED_MISMATCH);
+        return;
+    }
+    if (g17) {
+        NTSTATUS g17_status =
+            AgxwG17RenderSetRootLocked(adapter, vm_id, desired_root);
+
+        (VOID)InterlockedExchange(
+            &adapter->SetRootPlatformStatus, (LONG)g17_status);
+        AgxwProcessUnlock(adapter);
+        AgxwG17RenderFlushJournal(adapter);
+        if (!NT_SUCCESS(g17_status)) {
+            AgxwSetRootFail(
+                adapter, AGXW_SET_ROOT_STAGE_BACKEND,
+                AGXW_SET_ROOT_DETAIL_BACKEND_SET);
+            return;
+        }
+        AgxwSetRootTraceTerminal(
+            adapter, AGXW_SET_ROOT_STAGE_SUCCESS,
+            historical ? AGXW_SET_ROOT_DETAIL_SUCCESS_HISTORY
+                       : AGXW_SET_ROOT_DETAIL_SUCCESS_LIVE,
+            TRUE, FALSE);
         return;
     }
 

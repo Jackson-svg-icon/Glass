@@ -282,3 +282,20 @@ int agxw_create_allocation_plan(
     *out_plan = plan;
     return AGXW_MEMORY_OK;
 }
+
+int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan)
+{
+    if (plan == NULL) {
+        return AGXW_MEMORY_INVALID;
+    }
+    if (plan->shareable != 0u || plan->primary != 0u ||
+        plan->direct_scanout != 0u || plan->scanout_donor != 0u ||
+        plan->adopt_content != 0u) {
+        return AGXW_MEMORY_UNSUPPORTED;
+    }
+    plan->preferred_segment = AGXW_SEGMENT_APERTURE;
+    plan->supported_segment_set = AGXW_APERTURE_SEGMENT_SET;
+    plan->native_local = 0u;
+    plan->sparse_shadow = 1u;
+    return AGXW_MEMORY_OK;
+}

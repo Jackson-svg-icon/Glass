@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Offline E2E for the J813 G17 render start's WDK-free pieces (FAILURE-MODEL.md).
+
+Builds replay.c with the production cores under ASan/UBSan and runs it. The
+replay covers:
+- the root-index setter;
+- the J813 private range and the profile validators;
+- the TTBAT context picker;
+- the aperture-only plan;
+- the boot core's replace/clear primitive;
+- the DDI journal ring.
+
+The run then decodes the journal the replay wrote with decode-ddi-journal.py,
+and proves the decoder rejects a corrupted copy. It writes result.json: the
+receipt with source hashes. It never touches hardware. The km glue is
+verified only by the WDK build.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+MIN_CHECKS = 60
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    core = ROOT / "drivers/AppleAgxWddm/core"
+    uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
+    cores = [core / n for n in ("agxw_g17_boot.c", "agxw_g17_graph.c", "agxw_kernel_uat.c",
+                                "agxw_paging.c", "agxw_profile.c", "agxw_contract.c",
+                                "agxw_vm.c", "agxw_memory.c")] + [uat / "agx_uat.c"]
+    sources = [HERE / n for n in ("replay.c", "run.py", "decode-ddi-journal.py",
+                                  "FAILURE-MODEL.md")] + cores + [
+        core / n for n in ("agxw_g17_boot.h", "agxw_paging.h", "agxw_profile.h", "agxw_vm.h",
+                           "agxw_memory.h")] + [
+        ROOT / "drivers/AppleAgxWddm/km" / n for n in ("AppleAgxWddmG17Render.c",
+                                                         "AppleAgxWddmG17.c")]
+    report = {"result": "incomplete",
+              "scope": "offline WDK-free cores and journal decoder for the G17 render start; "
+                       "the km glue is only build-verified; not hardware qualification",
+              "sources": {str(p.relative_to(ROOT)): sha(p) for p in sources},
+              "commands": []}
+
+    def run(command, name, timeout=600, stdin=None):
+        command = list(map(str, command))
+        report["commands"].append(command)
+        with (out / name).open("wb") as log:
+            return subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                  timeout=timeout, stdin=stdin).returncode
+
+    try:
+        cc = os.environ.get("CC", "clang")
+        build = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
+                 "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                 "-fno-omit-frame-pointer", "-I", core, "-I", uat, HERE / "replay.c",
+                 *cores, "-o", out / "replay"]
+        assert run(build, "build.log") == 0, "build failed"
+        rc = run([out / "replay", out], "replay.log")
+        log = (out / "replay.log").read_text()
+        report["replay_returncode"] = rc
+        report["failures"] = [line for line in log.splitlines() if line.startswith("FAIL")]
+        result = [line for line in log.splitlines() if line.startswith("RESULT ")]
+        assert rc == 0 and result and result[-1].startswith("RESULT PASS "), "replay failed"
+        report["checks"] = int(result[-1].split()[-1])
+        assert report["checks"] >= MIN_CHECKS, "too few checks"
+
+        # The decoder against the replay's journal: header, ring order, names.
+        decoder = [sys.executable, "-I", HERE / "decode-ddi-journal.py"]
+        assert run(decoder + ["--json", out / "journal.bin"], "journal.json") == 0, "decode"
+        decoded = json.loads((out / "journal.json").read_text())
+        h, entries = decoded["header"], decoded["entries"]
+        assert (h["total"], h["lost"], h["sync_ok"], h["sync_fail"], h["root_bits"]) == \
+            (76, 1, 3, 1, 6), f"header {h}"
+        assert h["sync_first_text"] == "0x00000000" and h["sync_last_text"] == "0xc0000184"
+        assert len(entries) == 64 and [e["seq"] for e in entries] == list(range(12, 76))
+        last = entries[-1]
+        assert (last["ddi"], last["reason"], last["status_text"], last["vm"], last["ctx"]) == \
+            ("SERVICE", "JOB_FAULTED", "ERR_TIMEOUT", 1, 5), f"last {last}"
+        assert "failed_stage=DRAW_POLL" in last["detail_text"], last["detail_text"]
+        assert run(decoder + [out / "journal.bin"], "journal.txt") == 0, "decode text"
+
+        # The same bytes as a .reg export and as `reg query` output.
+        blob = (out / "journal.bin").read_bytes()
+        (out / "journal.reg").write_text(
+            '"AgxwG17DdiJournal"=hex:' + ",".join(f"{b:02x}" for b in blob) + "\n")
+        (out / "journal.query").write_text(
+            "    AgxwG17DdiJournal    REG_BINARY    " + blob.hex().upper() + "\n")
+        for name in ("journal.reg", "journal.query"):
+            assert run(decoder + ["--json", out / name], name + ".json") == 0, name
+            assert json.loads((out / (name + ".json")).read_text()) == decoded, name
+
+        # Falsifiers: the decoder must refuse a corrupted or truncated journal.
+        bad = bytearray(blob)
+        bad[0] ^= 1
+        (out / "journal-bad-magic.bin").write_bytes(bytes(bad))
+        (out / "journal-short.bin").write_bytes(blob[:-24])
+        bad = bytearray(blob)
+        bad[80 + 13 * 24] ^= 1  # a ring slot's seq no longer matches its position
+        (out / "journal-bad-ring.bin").write_bytes(bytes(bad))
+        refused = {}
+        for name in ("journal-bad-magic.bin", "journal-short.bin", "journal-bad-ring.bin"):
+            refused[name] = run(decoder + [out / name], name + ".log")
+        assert all(code == 2 for code in refused.values()), f"decoder accepted {refused}"
+        report["decoder_refusals"] = refused
+        report["journal"] = {"bytes": len(blob), "sha256": sha(out / "journal.bin"),
+                             "entries_kept": len(entries)}
+        report["result"] = "passed"
+    except Exception as error:
+        report["error"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        (out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps({"result": report["result"], "receipt": str(out / "result.json")}))
+
+
+if __name__ == "__main__":
+    main()

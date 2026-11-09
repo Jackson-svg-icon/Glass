@@ -17,7 +17,9 @@ static BOOLEAN AgxwDeviceAdapterReady(const PAGXW_ADAPTER Adapter)
 {
     return Adapter != NULL && !Adapter->Stopping && Adapter->Started &&
            Adapter->HardwarePrepared &&
-           Adapter->FirmwareBooted && Adapter->HardwareState.started != 0u &&
+           Adapter->FirmwareBooted &&
+           (Adapter->HardwareState.started != 0u ||
+            AgxwIsG17Render(Adapter)) &&
            Adapter->StartPolicy.create_devices != 0u && Adapter->Uat != NULL;
 }
 
@@ -214,6 +216,9 @@ NTSTATUS AgxwCreateDevice(HANDLE hAdapter,
         adapter->UserDevices[vm_id] = device;
     }
     AgxwDeviceUnlock(adapter);
+    /* G17 render: the VM backend journals under DeviceLock; persist now. */
+    if (AgxwIsG17Render(adapter))
+        AgxwG17RenderFlushJournal(adapter);
     if (result != AGXW_VM_OK) {
         AGXW_UNUSED(backend_status);
         AgxwWriteAdmissionTrace(

@@ -4354,6 +4354,62 @@ BOOLEAN AgxwClaimStartDeviceMarker(VOID);
  * the session in Adapter->G17Session. PASSIVE_LEVEL. */
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface);
 
+/* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmG17Render.c) ------------ */
+/* Every G17 branch in the shared DDIs is keyed on this predicate, so a G14
+ * adapter (StartMode != G17_RENDER, G17Session == NULL) never takes one. */
+static __forceinline BOOLEAN AgxwIsG17Render(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_G17_RENDER &&
+           Adapter->G17Session != NULL;
+}
+struct agxw_g17_boot;
+struct agxw_g17_job;
+struct agxw_g17_job_ops;
+/* Session accessors (AppleAgxWddmG17.c). NULL outside G17_RENDER. */
+struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
+const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
+PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops);
+PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical);
+VOID AgxwG17SessionTlbiAll(VOID);
+VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result);
+/* StartDevice, after AgxwG17BootSession reached RUNNING; PASSIVE. Installs the
+ * G17 VM and context backends, the 42-bit root geometry, the allocation
+ * transaction pool, and writes the first journal entry. */
+NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter);
+/* DDI journal: any IRQL <= DISPATCH; persisted at PASSIVE (directly when
+ * APCs are enabled, otherwise through a work item). */
+VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG Status,
+                          ULONG Where, ULONGLONG Detail);
+VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
+/* DeviceLock held. */
+NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root);
+BOOLEAN AgxwG17RenderVmRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t *Root);
+BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t *Context,
+                                  uint64_t *TtbatPhysical);
+/* 0 and *Value when Physical lies in the G17 TTBS region, else -1. */
+int AgxwG17RenderTtbsRead64(PAGXW_ADAPTER Adapter, uint64_t Physical, uint64_t *Value);
+NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContext,
+                                           PAGXW_CONTEXT *Context, uint32_t *VmId);
+NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
+                                   uint32_t VmId, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll);
+/* The 2 ms completion worker (PASSIVE, no lock held). */
+VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter);
+/* DxgkDdiResetFromTimeout / RestartFromTimeout: no G17 recovery. */
+NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart);
+/* Shadow pages (DeviceLock held): a 16 KiB contiguous cached lease that is
+ * never freed, and the live-binding count the submit path refuses on. */
+NTSTATUS AgxwG17RenderLeaseShadowPage(PAGXW_ADAPTER Adapter, uint64_t *Physical,
+                                      PVOID *CpuAddress);
+VOID AgxwG17RenderShadowReleased(PAGXW_ADAPTER Adapter);
+/* AppleAgxWddmMemory.c: the allocation transaction pool without AGBP. */
+NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
+/* AppleAgxWddmCompletion.c: arm the 2 ms poll for G17 work. */
+BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter);
+
 NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKRNL_INTERFACE *DxgkInterface);

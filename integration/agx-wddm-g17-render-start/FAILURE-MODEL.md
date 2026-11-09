@@ -1,0 +1,257 @@
+# G17 render start through dxgkrnl: failure model
+
+Written before the km glue (checkpoint 2b/2c). Scope: `AgxwStartMode = 'G17R'` on J813
+(`AGXW_START_MODE_G17_RENDER`). Every G14 path must keep its behaviour. Nothing here
+has run on hardware.
+
+How to read each item:
+- **Failure**: what breaks.
+- **False pass**: how it could look as if it worked.
+- **Evidence**: what the persisted state shows on the first boot.
+
+Unless an item says otherwise, the evidence lives in the driver key:
+- `AgxwG17DdiJournal`. Decode it with `decode-ddi-journal.py`.
+- The existing `AgxwG17Boot*` and `AgxwG17Job*` values.
+
+Journal reason names below are in `SMALL_CAPS`.
+
+## S. Render-only start (dxgkrnl finishing StartAdapter)
+
+**S1. QueryAdapterInfo answers the wrong segment model.**
+- Failure: SEGMENT4 still counts two segments, or still requires a backing pool, so StartAdapter fails (Code 43).
+- False pass: none. A start failure is visible.
+- Evidence:
+  - No `START` entry, and `AgxwG17BootOutcome` = RUNNING. The firmware came up but dxgkrnl rejected the adapter.
+  - `QUERY_SEGMENT` entry shows `detail` = segment count (must be 1).
+
+**S2. System process, device or paging context refused by a G14 readiness gate.**
+- Failure: the gate still reads `HardwareState.started`, `UserUat.kernel_root_configured` or `BackingPoolReady`.
+- False pass: none. StartAdapter fails, or the first paging operation does.
+- Evidence:
+  - G14 traces (`AgxwAdmission*`, CreateContext trace) report `DEVICE_NOT_READY`.
+  - The journal has `START` but no `QUERY_SEGMENT`.
+
+**S3. Root entry count disagrees with the level descriptor.**
+- Failure: VidMm sizes the root for 64 entries (6 index bits, from the profile) while UPDATE_PAGE_TABLE / SetRootPageTable still validate 8. Every root update is refused.
+- False pass: if the setter fires on a G14 boot, a G14 root would accept 64 entries. A G14 trace would still look normal until a high VA is mapped.
+- Evidence:
+  - `START` entry `detail` = root index bits. Must be 6 on J813; G14 never writes the journal.
+  - SetRoot trace stage `ARGUMENT` / `ENTRY_COUNT`.
+
+**S4. Walkers still use the 39-bit G14 geometry.**
+- Failure: a 42-bit VA (USC window `0x100_0000_0000`) translates through the wrong root index, so VIRTUAL_FILL/TRANSFER resolve the wrong page or fail.
+- False pass: low VAs below 2^39 walk identically in both geometries, so a test that only touches `0x10_0001_8000` passes.
+- Evidence:
+  - `AgxwPagingSide*` refusals with STEP_WALK.
+  - The client's read-back of a USC-window allocation (helper's client).
+
+**S5. Callback plumbing without an interrupt resource.**
+- Failure: `DxgkCbSynchronizeExecution` fails (no interrupt object), so no DMA_COMPLETED ever reaches the scheduler. The fence never signals and dxgkrnl TDRs after 2 s.
+- False pass: the job retires in the firmware, so the job trace says success, while Windows never sees it.
+- Evidence: journal header `sync_first` / `sync_last` / `sync_ok` / `sync_fail` and `dpc_true` / `dpc_false`, persisted at every notify. **This is unverified on this platform; the first run measures it.**
+
+**S6. dxgkrnl tries to use the render-only adapter for display, or DWM creates devices on it.**
+- Failure: allocation shapes this path refuses (primary, shareable).
+- False pass: none.
+- Evidence: `CREATE_ALLOCATION` / `PLAN_REFUSED` entries with the plan flags in `detail`.
+
+**S7. The firmware goes unserviced between StartDevice and the first submit.**
+- Failure: with no generation in flight, nothing drains the mailboxes or the report rings. The firmware's periodic reports keep arriving, so the rings could fill or a recovery report could go unseen.
+- Behaviour: the 2 ms poll stays armed for the life of the G17 adapter. With nothing in flight it calls `agxw_g17_boot_poll` every `AgxwG17IdleServiceMs` (default 16, 0 = off; the value is in the `START` entry).
+- A poll failure is terminal: `SERVICE` / `JOB_FAULTED`, `detail` high word `'IDLE'`.
+- Cost: one work item every 2 ms, forever, on this adapter.
+
+**S8. The scheduler DPC routine runs G14 display or mailbox bookkeeping on an adapter that has neither.**
+- Failure: a fault inside AgxwDpcRoutine after the first notify.
+- Evidence: a bugcheck right after the first `NOTIFY` entry. Unverified.
+
+## M. Memory path (aperture only, no AGBP)
+
+**M1. CreateAllocation still requires the backing pool.**
+- Failure: every allocation fails INVALID_PARAMETER with CreateAllocation entry reason NO_POOL.
+- Evidence:
+  - `CreateAllocationEntryReason` NO_POOL (G14 counter).
+  - No `CREATE_ALLOCATION` refusal in the journal.
+
+**M2. An allocation lands in a local segment that does not exist.**
+- Failure: the plan still prefers LOCAL (segment 2), and VidMm rejects the segment set.
+- False pass: none.
+- Evidence: CreateAllocation fails at plan time. The G17 plan restriction forces APERTURE only and journals `PLAN_REFUSED` for shapes it does not admit.
+
+**M3. VidMm hands 4 KiB PFNs that cannot form a 16 KiB UAT page.**
+- Failure: the G14 path then leases a shadow page from AGBP. The pool is absent, so UPDATE_PAGE_TABLE fails and VidMm may bugcheck (0x10e).
+- Mitigation: G17 leases come from a contiguous 16 KiB source (`MmAllocateContiguousNodeMemory`, cached, never freed). Each lease is journaled as `SHADOW_LEASE`.
+- False pass (the dangerous one): a shadowed page means the GPU sees the shadow while the client writes and reads its own PFNs. The G17 submit path does no shadow sync, so the render would read stale input and write output the client never sees, or sees as zeros.
+- Mitigation: SubmitCommandVirtual refuses while any G17 shadow binding is live (`SHADOW_PRESENT`, `detail` = live count). It never renders through a shadow.
+- Evidence: `SHADOW_LEASE` and `SHADOW_PRESENT` entries. Zero of both on a good run.
+
+**M4. User VA cannot reach the bundle's addresses.**
+- Failure: the J813 private range starting at `0x10_0000_0000` makes `0x10_0001_8000` (VDM) a driver address. The DMA fetch and the job's admission refuse it.
+- Evidence: `SUBMIT` / `DMA_FETCH` with `detail` = failing VA.
+- Fix: the private range now starts at `0x10_0040_0000`; `[0x10_0040_0000, 0x18_0000_0000)` stays driver-only.
+
+**M5. A client maps into the driver range anyway.**
+- Failure: VidMm, not the KMD, picks VAs from the client's reservation. A client page at `0x10_0040_0000+` collides with a driver object.
+- False pass: none.
+- Evidence: the job core refuses MAPPING before install (item 78). Journal `JOB_OPEN` with the job status (-5) and `detail` = VA.
+
+**M6. VidMm rewrites a page table that also holds driver PTEs.**
+- Why it can happen: the private range shares root entry 1, its L1 table and the first 32 MiB leaf with the client's VDM page. A VidMm InitialUpdate of that leaf, or a table relocation, would erase driver PTEs.
+- False pass: the job keeps submitting while the firmware walks a missing PTE, and faults later. That looks like a firmware problem.
+- Evidence: before every submit the driver re-translates the job's first private object. A mismatch is refused as `PRIVATE_MAPPING_LOST`, `detail` = VA.
+
+**M7. G17 memory freed or rolled back.**
+- Failure: a root, empty upper root, job object or shadow lease returned to Windows while TTBAT or a firmware queue can still reach it gives silent corruption.
+- Evidence: none at run time. This is a code-review property:
+  - G17 allocations go through the never-free allocator.
+  - `AgxwG17VmDestroy` keeps a slot that a job owns.
+
+## P. Publish (SetRootPageTable → TTBAT)
+
+**P1. A VmId does not fit TTBAT 5..62.**
+- The context is chosen per VM from the free pool, skipping slots a retained job owns. CreateDevice fails NO_MEMORY when none is free.
+- Evidence: `CREATE_DEVICE` / `CONTEXT_RANGE`, `detail` = busy mask.
+
+**P2. Publish refused because the slot is non-empty (stale from an earlier device).**
+- Failure: the boot publish refuses a non-empty slot.
+- Behaviour: a slot this VM owns is replaced under the handoff lock. A slot owned by a retained job is never handed out (P1).
+- Evidence: `SET_ROOT` / `PUBLISH_FAILED` with the boot status.
+
+**P3. Handoff lock timeout.**
+- Failure: the firmware holds the lock, publish fails ERR_UAT, and the boot session records a failure.
+- Evidence:
+  - `SET_ROOT` / `PUBLISH_FAILED`.
+  - `AgxwG17BootTrace` failure detail `0x10CC` / `0x10CD`.
+
+**P4. Wrong ttb encoding.**
+- Failure: the ttb lacks the valid bit or carries the VmId instead of the G17 context in bits 48+. The GPU walks the wrong ASID, or the TTBAT entry is invalid, and the first job faults with a translation fault.
+- False pass: none.
+- Evidence:
+  - `SET_ROOT` entry `detail` = ttb0.
+  - Job trace `ttbat[]` against the published value.
+  - Job open item 82 refuses a mismatched tag before allocating.
+
+**P5. Root replaced while a job session is bound to the old root.**
+- Failure: the job's driver objects live under the old root's tables.
+- Behaviour: the replace is allowed, because TTBAT must follow VidMm. The job is marked stale and every later submit is refused (`ROOT_STALE`).
+- False pass: none.
+
+**P6. TLB not invalidated after publish, replace or FLUSH_TLB.**
+- Failure: a stale translation.
+- False pass: this is the most likely silent failure. A renamed root may keep working until a VA is reused.
+- Evidence: there is no direct evidence. Every G17 publish, replace and FLUSH_TLB issues the boot's TLBI-all (`vmalle1os`), and the journal counts FLUSH_TLB calls in the `BUILD_PAGING` entries' `detail`.
+
+## U. Submit
+
+**U1. Context resolution.**
+- Failure: the G14 resolver needs the queue backend. G17 contexts have their own backend cookie.
+- Evidence: `SUBMIT` / `NOT_READY` or `CONTEXT`.
+
+**U2. DMA fetch.**
+- Failure: the walk misreads TTBAT[ctx] (TTBS is the G17 region, not the G14 aperture) or the J813 geometry.
+- Evidence: `SUBMIT` / `DMA_FETCH`, `detail` = failure VA, `status` = core result.
+
+**U3. Malformed or unsupported command.**
+- Failure: compute or attachment commands, more than one command, or barriers. All are refused cleanly with INVALID_PARAMETER, which puts the context in error.
+- Evidence: `SUBMIT` / `CMD_TYPE` or `CMD_HEADER`, `detail` = type/size.
+
+**U4. Job open fails.**
+- Failure: before any allocation (ERR_ARGUMENT/BUSY/TRANSLATE/MAPPING), or after publication (the session faults).
+- Evidence:
+  - `JOB_OPEN`, `status` = job result, `detail` = job trace stage.
+  - On a fault: `AgxwG17JobTrace` / `AgxwG17StoppedRegs`.
+
+**U5. Open takes too long under DeviceLock.**
+- Failure: it is bounded at 1 s by the core, but dxgkrnl's paging thread waits on the lock meanwhile.
+- Evidence: the `JOB_OPEN` entry `detail` carries the elapsed microseconds.
+
+**U6. A second context on the same VM.**
+- Failure: one job session per slot per boot.
+- Behaviour: refused `SECOND_CONTEXT`.
+
+**U7. Submit accepted but nothing published (doorbell not rung).**
+- False pass: the DDI returns success, the fence never completes, and a TDR follows.
+- Evidence:
+  - `JOB_SUBMIT` entry with the generation.
+  - The job trace's doorbell count.
+  - A `RESET` entry ~2 s later with `inflight` = 1.
+
+**U8. The context table cannot hold the J813 USC base.**
+- Cause: `agxw_context_description_valid` (core/agxw_context.c, not owned here) admits only a 39-bit user page.
+- Behaviour:
+  - G17 validates the real base against the profile (whole 4 GiB window in user VA).
+  - The context table stores `AGXW_VM_USER_START` as a placeholder.
+  - The real base goes to the `CREATE_CONTEXT` entry's `detail`.
+  - The job takes USC addresses from each command, so nothing reads the table value.
+- False pass: a client whose `usc_exec_base` differs from the window the command assumes is not caught at context creation.
+
+**U9. The scheduler runs ahead of the GPU.**
+- Behaviour: one generation is in flight per job. Later packets are queued per VM, at most 8, payloads copied, and published at retirement in submission order. A full queue is refused `QUEUE_FULL`.
+- Evidence: `QUEUE_FULL` entries.
+
+## C. Completion
+
+**C1. The poll timer never arms.** No interrupt object, and the G17 work is not counted as outstanding.
+- Evidence:
+  - `inflight` stays 1 in the journal header.
+  - HardwareCompletionPollArmCount unchanged.
+  - TDR `RESET` entry.
+
+**C2. RETIRED reported for the wrong fence, or twice.**
+- Failure: dxgmms2 bugchecks 0x119/1.
+- Behaviour: a fence is notified once, and only the fence recorded at submit.
+- Evidence: `NOTIFY` entries carry the fence.
+
+**C3. The job fails in service.**
+- The failure is terminal: the firmware is stopped and everything is retained. It is reported as a DMA page fault with ADAPTER_RESET_REQUIRED. Reset and Restart do no G17 recovery (they wedge and report success). Every later submit is refused `LOST`.
+- False pass: a page-fault report could be mistaken for an ordinary TDR.
+- Evidence:
+  - `SERVICE` / `SERVICE_FAILED` with the job status.
+  - `AgxwG17JobTrace` and the postmortem.
+  - Journal `lost` = 1.
+
+**C4. Notify fails transiently (SynchronizeExecution try-lock busy).**
+- Behaviour: the fence stays pending and is retried on the next poll. It must not be dropped.
+- Evidence: `NOTIFY` / `NOTIFY_FAILED` followed by a later success for the same fence.
+
+**C5. Reset is called synchronously from inside DxgkCbNotifyInterrupt.**
+- Failure: a deadlock if DeviceLock is held.
+- Behaviour: notifications are sent with no driver lock held.
+- Evidence: the machine hangs (no evidence) versus a `RESET` entry.
+
+**C6. A Reset/Restart that wedges.**
+- False pass: dxgkrnl may consider the adapter usable after a no-op reset and resubmit. Every G17 submit after `lost` is refused, so the context errors instead of hanging.
+- Evidence: `RESET` / `RESTART` entries and `lost`.
+
+**C7. Fence order against CPU-completed packets.**
+- Cause: paging packets on the same node complete through the G14 legacy notification queue, independently of G17 render fences. A newer paging fence reported while a G17 render is still running tells dxgkrnl the render finished.
+- Effect: the G17 notify of the older fence is then suppressed as stale (LastCompletedFence). It is not fatal, but the client could read its target before the GPU wrote it.
+- Not enforced by this path. The client should wait on the render's own monitored fence and read back after `NOTIFY` for that fence.
+- Evidence: a `NOTIFY` entry succeeds while `sync_ok` does not grow. Compare with `CompletionNotify*` counters.
+
+## D. Diagnostics
+
+**D1. The journal is lost because it was written at the wrong IRQL or under a lock.**
+- Behaviour: entries are recorded under a spin lock at any IRQL. They are persisted:
+  - directly at PASSIVE with APCs enabled;
+  - otherwise through a work item.
+- False pass: an empty journal could mean "no refusal" or "never persisted".
+- Evidence: the header `total` and the `START` entry, written at StartDevice, prove persistence worked at least once.
+
+**D2. The journal ring wraps.** Only the last 64 entries are kept; `total` counts all of them.
+
+## E. Offline coverage
+
+`run.py` covers the WDK-free pieces: S3, M2, M4, P1-P6 on the boot primitive, the client's validators, and D1/D2 with the decoder. The km glue (AppleAgxWddmG17Render.c and the DDI hooks) has passed the WDK build and its stack gates, and nothing else. No item above has been observed on hardware.
+
+## First hardware run must measure
+
+1. The `START` entry, then `QUERY_SEGMENT` with `detail` = 1 (S1, S3).
+2. Whether CreateProcess, CreateDevice, the paging context and BuildPagingBuffer pass. Check G14 admission traces plus `CREATE_DEVICE` with the assigned context (S2, P1).
+3. `SET_ROOT` with ttb0/ttb1 and the context, and TTBAT read back in the job trace (P4).
+4. `SHADOW_LEASE` / `SHADOW_PRESENT` counts. Both must be 0 for a valid render (M3).
+5. Job open elapsed time, and the job trace stage on failure (U4, U5).
+6. The header fields `sync_*` and `dpc_*`: whether DxgkCbSynchronizeExecution and DxgkCbQueueDpc succeed with no interrupt resource (S5). The first result is persisted at once.
+6a. The idle service (S7): no `SERVICE` / `IDLE` fault while the adapter waits for the client; the boot trace's report counters still advance.
+7. The `NOTIFY` fence equals the client's monitored-fence value; the client reads back the image (C2).
+8. On any failure: `lost`, the stopped registers, and the postmortem (C3).

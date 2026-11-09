@@ -269,6 +269,11 @@ int agxw_initial_table_leaf_span(uint32_t page_table_level,
  * for an invalid level.
  */
 uint32_t agxw_page_table_entry_count(uint32_t level);
+/* Root (level 2) index bits used by agxw_page_table_entry_count(2). Default
+ * AGXW_PT_ROOT_INDEX_BITS (3, G14); the J813 G17 render start sets 6 from its
+ * profile. Accepts 1..AGXW_PT_INDEX_BITS; returns 0, or -1 unchanged. */
+int agxw_paging_set_root_index_bits(uint32_t bits);
+uint32_t agxw_paging_root_index_bits(void);
 
 /* Classify one four-page hardware-table shadow against an aperture unmap.
  * PARTIAL must be refused before any mapping/shadow state changes; CONTAINED

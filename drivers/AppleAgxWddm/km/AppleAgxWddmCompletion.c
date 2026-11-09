@@ -95,7 +95,10 @@ static BOOLEAN AgxwCompletionHasHardwareOrFenceWork(
              InterlockedCompareExchange(
                  &Adapter->ApplicationRingHead, 0, 0) !=
              InterlockedCompareExchange(
-                 &Adapter->ApplicationRingTail, 0, 0)));
+                 &Adapter->ApplicationRingTail, 0, 0)) ||
+            /* G17 render: no interrupt; this poll is the only pump. */
+            (AgxwIsG17Render(Adapter) &&
+             AgxwG17RenderWorkOutstanding(Adapter)));
 }
 
 static VOID AgxwCompletionUpdateActivePeak(
@@ -829,6 +832,13 @@ BOOLEAN AgxwCompletionArmMailboxRetry(PAGXW_ADAPTER Adapter)
     return AgxwCompletionArmHardwarePoll(Adapter);
 }
 
+/* G17 render: arm the 2 ms poll after a submit or a timeout. */
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter)
+{
+    return AgxwCompletionArmHardwarePoll(Adapter);
+}
+
 static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
 {
     KIRQL old_irql;
@@ -871,7 +881,9 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
                 &Adapter->AcceptedSubmissionCount, 0, 0) > 0 ||
             Adapter->ApplicationRingHead != Adapter->ApplicationRingTail ||
             InterlockedCompareExchange(
-                &Adapter->FenceDependencyPendingCount, 0, 0) > 0);
+                &Adapter->FenceDependencyPendingCount, 0, 0) > 0 ||
+            (AgxwIsG17Render(Adapter) &&
+             AgxwG17RenderWorkOutstanding(Adapter)));
 }
 
 static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
@@ -1032,6 +1044,10 @@ static void AgxwSchedulerWorkerService(void *Context)
         return;
     (void)AgxwSubmitPreemptHeldPump(context->Adapter);
     (void)AgxwSubmitFenceDependencyPump(context->Adapter);
+    /* G17 render: one bounded job-service step per VM in flight, then the
+     * retired fences in order (AppleAgxWddmG17Render.c). */
+    if (AgxwIsG17Render(context->Adapter))
+        AgxwG17RenderService(context->Adapter);
     if (AgxwCompletionPollWorkOutstanding(context->Adapter) &&
         InterlockedCompareExchange(
             &context->Adapter->CompletionPoisoned, 0, 0) == 0) {
