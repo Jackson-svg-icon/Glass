@@ -793,8 +793,12 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
     }
     if (P->pmc.magic == AGXW_G17_PMC_BLOB_MAGIC)
     {
+        /* Persist the data only: the ops' context and callbacks are kernel
+         * addresses and must not reach the registry. */
+        struct agxw_g17_pmc copy = P->pmc;
+        RtlZeroMemory(&copy.ops, sizeof(copy.ops));
         RtlInitUnicodeString(&name, L"AgxwG17Pmc");
-        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->pmc, sizeof(P->pmc));
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &copy, sizeof(copy));
     }
     RtlInitUnicodeString(&name, L"AgxwG17ReportLog");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.report_log,
