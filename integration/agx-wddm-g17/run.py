@@ -32,7 +32,10 @@ def expected_mappings(directory):
         attr = 0 if protection == 2 else (1 if protection >= 4 else 2)
         ap = 2 if protection == 3 else 1
         bits = (1 << 55) | (int(protection in (1, 2, 3, 5)) << 54)
-        bits |= (1 << 11) | (1 << 10) | (ap << 6) | (attr << 2) | 3
+        # pgtable.rs pte_bits(): NG only in driver-owned tables. Upper-half
+        # objects/MMIO live under the borrowed `pagetables` root (global);
+        # the low aliases live in the driver-owned kernel_lower_vm root.
+        bits |= (int(va < (1 << 42)) << 11) | (1 << 10) | (ap << 6) | (attr << 2) | 3
         for offset in range(0, size, 0x4000):
             assert va + offset not in result, "reference mapping overlaps"
             result[va + offset] = (pa + offset, (pa + offset) | bits)

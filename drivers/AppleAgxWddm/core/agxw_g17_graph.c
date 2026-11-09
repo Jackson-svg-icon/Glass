@@ -134,9 +134,12 @@ int agxw_g17_graph_build(struct agxw_g17_graph *g, const struct agxw_g17_ops *op
     put32(g->buffers[3].cpu, 0xb760, (uint32_t)(timestamp >> 32));
     return AGXW_G17_OK;
 }
-static struct ntasi_agx_uat_prot protection(uint32_t id)
+/* Linux pgtable.rs pte_bits(): leaves in the borrowed kernel root (the
+ * firmware-published `pagetables` root, upper half) are GLOBAL; leaves in the
+ * driver-owned lower root (the low aliases) are non-global. */
+static struct ntasi_agx_uat_prot protection(uint32_t id, uint64_t va)
 {
-    struct ntasi_agx_uat_prot p = {1, 1, 0, 0, 2, 0, 1};
+    struct ntasi_agx_uat_prot p = {1, 1, 0, 0, 2, 0, va < PHYSICAL_END ? 1 : 0};
     if (id == 1 || id == 2 || id == 3 || id == 5)
         p.uxn = 1;
     if (id == 2)
@@ -226,7 +229,7 @@ int agxw_g17_graph_bind(struct agxw_g17_graph *g, struct agxw_kernel_uat_mapper 
     {
         const struct g17_mapping *m = &g17_mappings[i];
         const uint64_t *pages = mapping_pages(g, m, scratch);
-        struct ntasi_agx_uat_prot p = protection(m->protection);
+        struct ntasi_agx_uat_prot p = protection(m->protection, m->va);
         int status = agxw_kernel_uat_map_pages(mapper, m->va, pages, m->pages, &p,
                                                journal, count);
         if (status)
@@ -249,7 +252,7 @@ int agxw_g17_graph_bind(struct agxw_g17_graph *g, struct agxw_kernel_uat_mapper 
     {
         const struct g17_mapping *m = &g17_mappings[i];
         const uint64_t *pages = mapping_pages(g, m, scratch);
-        struct ntasi_agx_uat_prot p = protection(m->protection);
+        struct ntasi_agx_uat_prot p = protection(m->protection, m->va);
         for (uint32_t n = 0; n < m->pages; n++)
         {
             uint64_t actual = 0, pte = 0, expected = 0;
