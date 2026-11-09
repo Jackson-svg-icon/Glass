@@ -128,6 +128,10 @@ int main(int argc, char **argv)
     x64s("job_list", t.job_list, 1, 2);
     x64s("signalled", t.signalled, 1, 2);
     X64(unsolicited_message);
+    U32(split_delay_us);
+    U32(split_polls);
+    X64(split_ta_end);
+    x64s("split_counters", t.split_counters, 1, 2);
     hex("bundle_sha256", t.bundle_sha256, sizeof(t.bundle_sha256), ",");
     hex("output_sha256", t.output_sha256, sizeof(t.output_sha256), "");
     printf("}\n");

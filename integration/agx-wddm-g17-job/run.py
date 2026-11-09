@@ -134,7 +134,7 @@ def main():
         # Independent second layer: the trace blob and the receipt values.
         blob = (out / "job-trace.bin").read_bytes()
         magic, version, size, stage, failed = struct.unpack_from("<5I", blob)
-        assert (magic, version, size, failed) == (TRACE_MAGIC, 1, len(blob), 0), "trace header"
+        assert (magic, version, size, failed) == (TRACE_MAGIC, 2, len(blob), 0), "trace header"
         assert stage == STAGE_DONE, f"trace stage {stage} is not DONE"
         t = json.loads((out / "job-trace.json").read_text())
         assert (t["magic"], t["size"], t["stage"]) == (TRACE_MAGIC, len(blob), STAGE_DONE)

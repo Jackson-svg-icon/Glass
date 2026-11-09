@@ -78,7 +78,9 @@ struct jknobs
         crash_install, fifo_full_install, ttbat_busy_before, ttbat_busy_after_install,
         recovery_draw, crash_draw, corrupt_cursor_draw, no_c00, no_report, stale_c00,
         wrong_stamps, linked_stuck, list_not_empty, fragment_stuck, wrong_pixels, off_by_one,
-        table_fail, pb_slot_busy, alloc_fail_at, many_traces, recovery_next;
+        table_fail, pb_slot_busy, alloc_fail_at, many_traces, recovery_next,
+        /* Items 64-70: split publication; the TA never retires; recovery while waiting. */
+        split, split_ta_never, split_recovery_wait;
 };
 static struct
 {
@@ -88,6 +90,8 @@ static struct
     int lower_tlbi_seen, ttbat_tlbi_seen, ttbat_tlbi_installed;
     uint32_t ttbat_tlbi_ptr[2], ttbat_tlbi_producer;
     int a5_at_draw;
+    /* Split publication: 1 between a TA doorbell and its fragment doorbell. */
+    int split_phase, ta_countdown, ta_done, ta_done_sleeps, split_ta_doorbells;
     /* Generation N: the draw generation in flight, generation 1's graph at its doorbell. */
     uint32_t generation;
     int gen1_saved;
@@ -778,6 +782,57 @@ static void mask_stamps(uint8_t *g)
     memset(g + 0x4000 + 0x2150, 0, 4);
     memset(g + 0x4000 + 0x2160, 0, 8);
 }
+/* Items 64, 67, 70: a split TA doorbell. Queue 11's head and record are untouched. */
+#define X_TA_START UINT64_C(0x34570a9fa)
+#define X_TA_END UINT64_C(0x34570aacb)
+static void fw_split_ta(uint32_t gen)
+{
+    const uint32_t head = 1u + 3u * gen, prev = 1u + 3u * (gen - 1u), producer = (2u * gen + 1u) % 256u;
+    uint8_t r[24], w[24] = {0};
+    expect(pointer_word(0, 0x40) == head && pointer_word(1, 0x40) == prev && outer_word(2) == producer,
+           "split generation %u TA doorbell: queue 10 head %u, queue 11 head still %u, producer %u (item 64)",
+           gen, head, prev, producer);
+    st64(w, 8, X_QUEUE_HIGH + (uint64_t)10 * 0xc0), st32(w, 16, 2);
+    w[20] = (uint8_t)head, w[21] = (uint8_t)(head >> 8), w[22] = 10, w[23] = 1;
+    expect(xread(0, X_RING + (uint64_t)((2u * gen) % 256u) * 24, r, 24) == 0 && !memcmp(r, w, 24),
+           "split generation %u: the TA record equals the paired one (item 67)", gen);
+    expect(k64(X_JOB_HIGH + 0x38000) == 0 && k64(X_JOB_HIGH + 0x38008) == 0,
+           "split generation %u: TA timestamps zero at its doorbell (item 70)", gen);
+    if (gen == 1u)
+        fw_check_user_vm();
+    jm.split_ta_doorbells++;
+    jm.split_phase = 1;
+    jm.ta_done = 0;
+    jm.ta_countdown = jm.k.split_ta_never ? 0 : 5;
+}
+static void fw_split_ta_done(void)
+{
+    const uint32_t gen = jm.generation, producer = (2u * gen + 1u) % 256u;
+    if (jm.k.split_recovery_wait)
+    {
+        report(0, 0, 4);
+        return;
+    }
+    kput64(X_JOB_HIGH + 0x38000, X_TA_START + gen);
+    kput64(X_JOB_HIGH + 0x38008, X_TA_END + gen);
+    kput32(PRIVATE_VA + 0x240, producer);
+    kput32(PRIVATE_VA + 0x250, producer);
+    jm.ta_done = 1;
+    jm.ta_done_sleeps = jm.sleeps;
+}
+static void fw_split_fragment(uint32_t gen)
+{
+    const int need = (int)((job_ops.split_delay_us < 1000u ? 1000u
+                            : job_ops.split_delay_us > AGXW_G17_JOB_SPLIT_MAX_US ? AGXW_G17_JOB_SPLIT_MAX_US
+                                                                                 : job_ops.split_delay_us) / 1000u);
+    expect(jm.split_phase == 1 && jm.ta_done,
+           "split generation %u: the fragment record only after the TA record retired (item 64)", gen);
+    expect(jm.sleeps - jm.ta_done_sleeps >= need,
+           "split generation %u: %d ms serviced after the TA retired (item 64, got %d)", gen, need,
+           jm.sleeps - jm.ta_done_sleeps);
+    jm.split_phase = 0;
+}
+
 static void fw_check_next(uint32_t gen)
 {
     static const uint32_t items[2] = {0x8000, 0x10000}, cfg[2] = {0xa800, 0x12800};
@@ -814,9 +869,11 @@ static void fw_check_next(uint32_t gen)
                k64(X_JOB_HIGH + 0x4000 + 0x2160) == ((UINT64_C(1) << 40) | gen),
            "generation %u: per-generation TA/fragment stamp fields as Linux", gen);
     expect(k64(X_JOB_HIGH + 0x8000) == X_SIGNALS && k32(X_JOB_HIGH + 0x8010) == 0x50 &&
-               k32(X_JOB_HIGH + 0x800c) == 0 && k64(X_JOB_HIGH + 0x38000) == 0 &&
-               k64(X_JOB_HIGH + 0x38008) == 0,
-           "generation %u: scheduler cleared and re-armed, timestamps zero", gen);
+               k32(X_JOB_HIGH + 0x800c) == 0 &&
+               (jm.k.split ? k64(X_JOB_HIGH + 0x38008) == X_TA_END + gen
+                           : k64(X_JOB_HIGH + 0x38000) == 0 && k64(X_JOB_HIGH + 0x38008) == 0),
+           "generation %u: scheduler cleared and re-armed, timestamps %s", gen,
+           jm.k.split ? "the TA's (split)" : "zero");
     if (jm.gen1_saved && xread(0, X_JOB_HIGH, g, sizeof(g)) == 0)
     {
         static uint8_t first[0x8000];
@@ -920,6 +977,31 @@ static int job_control(int role, uint64_t msg)
         if (!jm.k.install_never)
             jm.install_countdown = 3;
     }
+    else if (jm.k.split && jm.split_phase == 0)
+    {
+        /* Item 66: the TA doorbell of a split generation. */
+        if (jm.generation != 0u && !jm.completed)
+            violation("split generation %u TA doorbell before the previous one completed", jm.generation + 1u);
+        jm.completed = 0;
+        jm.generation++;
+        fw_split_ta(jm.generation);
+    }
+    else if (jm.k.split)
+    {
+        fw_split_fragment(jm.generation);
+        if (jm.generation == 1u)
+        {
+            jm.draw_doorbell = 1;
+            jm.gen1_saved = xread(0, X_JOB_HIGH, jm.gen1_graph, sizeof(jm.gen1_graph)) == 0;
+            fw_check_draw();
+        }
+        else
+            fw_check_next(jm.generation);
+        expect_gpc_words(jm.generation);
+        kput32(X_JOB_HIGH + 0x8000 + 0x94, 1);
+        kput64(X_JOB_LIST, X_JOB_HIGH + 0x8000);
+        jm.draw_countdown = 20;
+    }
     else if (jm.doorbells == 2)
     {
         jm.draw_doorbell = 1;
@@ -950,6 +1032,8 @@ static void job_tick(void)
 {
     if (jm.install_countdown > 0 && --jm.install_countdown == 0)
         fw_install_complete();
+    if (jm.ta_countdown > 0 && --jm.ta_countdown == 0)
+        fw_split_ta_done();
     if (jm.draw_countdown > 0 && --jm.draw_countdown == 0)
         fw_draw_complete();
 }
@@ -1009,7 +1093,7 @@ static int32_t failing_table_allocate(void *c, uint32_t level, struct agxw_kerne
 static struct agxw_g17_job *job, *job2;
 static struct agxw_g17_bundle bundle;
 static struct agxw_g17_job_expect expectation;
-static struct agxw_g17_job_ops job_ops = {&jm, job_allocate, AGXW_G17_JOB_GPC_PERF};
+static struct agxw_g17_job_ops job_ops = {&jm, job_allocate, AGXW_G17_JOB_GPC_PERF, 0};
 /* (declared above for the model's doorbell checks) */
 static int happy_allocations;
 
@@ -1709,6 +1793,65 @@ int main(int argc, char **argv)
         common("recovery in generation 2", job);
         jm.running = 0;
     }
+    {
+        /* Items 64-68, 70: split publication, generation 1 and three repeats. */
+        struct jknobs k = K(split);
+        int sp, oks = 1;
+        job_ops.split_delay_us = 2000;
+        check(start(&k, NULL) == 0 && boot->running, "split: startup reached RUNNING");
+        sp = run_job(job);
+        check(sp == 0 && job->trace.output_matches && jm.doorbells == 3 && jm.split_ta_doorbells == 1 &&
+                  m.violations == 0,
+              "split: generation 1 completes with TA and fragment doorbells (items 64, 66; got %d, %d doorbells)",
+              sp, jm.doorbells);
+        check(job->trace.version == 2 && job->trace.split_delay_us == 2000 && job->trace.split_polls >= 1 &&
+                  job->trace.split_ta_end == X_TA_END + 1 && job->trace.split_counters[0] != 0 &&
+                  job->trace.split_counters[1] >= job->trace.split_counters[0] &&
+                  job->generations[0].split_polls == job->trace.split_polls &&
+                  job->generations[0].split_ta_end == X_TA_END + 1 &&
+                  job->generations[0].fragment_counter == job->trace.split_counters[1],
+              "split: trace and generation 1 keep delay, polls, TA end and both counters (item 68)");
+        for (uint32_t n = 2; n <= 4; n++)
+        {
+            const struct agxw_g17_job_generation *g;
+            oks &= agxw_g17_job_run_next(job, &expectation) == 0;
+            g = &job->generations[n - 1];
+            oks &= g->status == 0 && g->output_matches && g->split_polls >= 1 &&
+                   g->split_ta_end == X_TA_END + n && g->fragment_counter >= g->draw_counter;
+        }
+        check(oks && job->generation == 4 && jm.doorbells == 9 && jm.split_ta_doorbells == 4 &&
+                  m.violations == 0 && k32(X_SIGNALS + 0x4000 + 40) == 4 * 0x100,
+              "split: generations 2..4 split the same way, each recorded (item 70)");
+        check(jm.short_sleeps == 0, "split: every wait step sleeps at least 1 ms (item 65)");
+        common("split", job);
+        jm.running = 0;
+        job_ops.split_delay_us = 0;
+    }
+    {
+        /* Item 69: the delay is raised to one poll step and capped. */
+        static const uint32_t asked[2] = {1, 1000000}, got[2] = {1000, AGXW_G17_JOB_SPLIT_MAX_US};
+        for (int c = 0; c < 2; c++)
+        {
+            struct jknobs k = K(split);
+            job_ops.split_delay_us = asked[c];
+            check(start(&k, NULL) == 0 && boot->running, "split delay %u: startup reached RUNNING", asked[c]);
+            check(run_job(job) == 0 && job->trace.split_delay_us == got[c] && m.violations == 0,
+                  "split delay %u us runs as %u us (item 69)", asked[c], got[c]);
+            jm.running = 0;
+        }
+        job_ops.split_delay_us = 0;
+    }
+    job_ops.split_delay_us = 2000;
+    fault_case("split: TA never retires", ((struct jknobs){.split = 1, .split_ta_never = 1}), AGXW_G17_JOB_ERR_TIMEOUT,
+               AGXW_G17_JOB_STAGE_PUBLISH);
+    check(job->trace.split_polls == 1000 && (job->trace.detail >> 48) == 0x5354 && jm.doorbells == 2 &&
+              jm.split_ta_doorbells == 1 && job->generations[0].split_polls == 1000,
+          "split: TA never retires: bounded at 1000 polls, tag 'ST', no fragment doorbell (item 65)");
+    fault_case("split: recovery while waiting for the TA", ((struct jknobs){.split = 1, .split_recovery_wait = 1}), AGXW_G17_JOB_ERR_FIRMWARE,
+               AGXW_G17_JOB_STAGE_PUBLISH);
+    check(jm.doorbells == 2 && boot->report_log.first_recovery != AGXW_G17_REPORT_NONE,
+          "split: recovery while waiting: fails closed before the fragment record, recovery logged (item 65)");
+    job_ops.split_delay_us = 0;
     fault_case("crash during draw", K(crash_draw), AGXW_G17_JOB_ERR_FIRMWARE,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
     fault_case("corrupt report cursor during draw", K(corrupt_cursor_draw), AGXW_G17_JOB_ERR_FIRMWARE,

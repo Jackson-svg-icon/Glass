@@ -43,7 +43,8 @@ extern "C" {
 #define AGXW_G17_JOB_JOURNAL 256u
 #define AGXW_G17_JOB_SNAPSHOTS 5u
 #define AGXW_G17_JOB_TRACE_MAGIC UINT32_C(0x4a373147) /* 'G17J' */
-#define AGXW_G17_JOB_TRACE_VERSION 1u
+#define AGXW_G17_JOB_TRACE_VERSION 2u
+#define AGXW_G17_JOB_SPLIT_MAX_US 100000u
 
 /* What each allocation is for (diagnostics only; every one is retained). */
 enum agxw_g17_job_purpose {
@@ -72,6 +73,12 @@ struct agxw_g17_job_ops {
     /* AGXW_G17_JOB_GPC_PERF: copy the sampled GPC perf-state bits into the
      * fragment descriptor at each draw (items 59-61). */
     uint32_t flags;
+    /* Items 64-70: 0 publishes the TA and fragment records together (as
+     * before). Nonzero publishes the TA record alone, waits until it was
+     * consumed and its end timestamp landed, services the firmware for this
+     * long (raised to 1 ms, at most AGXW_G17_JOB_SPLIT_MAX_US), then
+     * publishes the fragment record. A diagnostic, off by default. */
+    uint32_t split_delay_us;
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u
 
@@ -219,6 +226,11 @@ struct agxw_g17_job_trace {
     uint64_t unsolicited_message; /* last application-endpoint message */
     uint8_t bundle_sha256[32];
     uint8_t output_sha256[32];
+    /* Item 68 (version 2): split publication of generation 1, 0 when paired. */
+    uint32_t split_delay_us;
+    uint32_t split_polls;       /* polls until the TA record was consumed and timed */
+    uint64_t split_ta_end;      /* TA end timestamp seen by the wait */
+    uint64_t split_counters[2]; /* counter at the TA and at the fragment doorbell */
 };
 
 /* Diagnosis copy taken once, after a failure past publication and after both
@@ -293,6 +305,11 @@ struct agxw_g17_job_generation {
     uint64_t done_counter;
     uint32_t gpc_control; /* raw SGX 0xe0141c sampled before this draw */
     uint32_t gpc_map;     /* raw SGX 0xe01480 */
+    /* Item 68: split publication of this draw (zero when paired). */
+    uint32_t split_polls;
+    uint32_t reserved;
+    uint64_t split_ta_end;
+    uint64_t fragment_counter; /* counter at the fragment doorbell */
 };
 
 /* A user-VM driver object: VA, size, trailing unmapped guard pages. */

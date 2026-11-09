@@ -314,6 +314,41 @@ The same registers are therefore read live, at the failure, before the stop.
     the stop request, or twice; or let it change what follows (the stop,
     post-mortem and results are as before).
 
+## Split TA/fragment publication (2026-11-09, after boot 69)
+
+Boots 66 and 69 traced the same collision. The firmware's TA bookkeeping
+(pause bit 0x10, event 0x46) starts about 990 ticks after the TA ends, and
+the fragment stage, started 10 ticks after the TA, needs about 970 ticks
+at those clocks. It drew every pixel but never posted completion. In
+Linux's trace the fragment ends about 900 ticks before that bookkeeping.
+Our PMC floor makes the firmware about 2.3x faster than Linux; the GPU is
+only about 1.36x faster. An opt-in split publishes the TA record alone,
+waits until the TA has finished and the firmware has had time to settle,
+then publishes the fragment record. It is a diagnostic, not a fix.
+
+64. Publish anything for queue 11 (its inner head or its outer record)
+    before the TA record has been consumed (outer consumers equal the
+    producer), the TA end timestamp is nonzero, and the configured delay has
+    elapsed after that; or let queue 11's head move in the first step.
+65. Wait without a bound or without servicing the firmware. The TA wait polls
+    through the boot poll (recovery or crash fails closed) at no less than
+    1 ms per step, and gives up after 1000 polls with TIMEOUT and detail
+    tag 0x5354 ('ST'). The fault path takes the full evidence (live
+    registers, stop, post-mortem) exactly as a draw fault does.
+66. Ring other than one doorbell per record: split rings TA then fragment
+    (two per generation); off rings one, as before.
+67. Change anything else. Off: records, items, descriptors, doorbells and
+    trace are identical to today (every existing case passes unchanged). On:
+    each record's bytes equal the paired publication's; only the producer
+    steps and the timing differ.
+68. Lose the timing evidence: the trace keeps the delay, the polls to TA
+    done, the TA end timestamp seen, and the counter at both doorbells; each
+    generation record keeps the same for its draw.
+69. Turn it on by default. AgxwG17JobSplitUs defaults to 0 (off) and is
+    capped at 100 ms.
+70. Split generation N differently. Each generation follows 64-68, after its
+    TA timestamps are re-zeroed and against its own outer index.
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -360,5 +395,9 @@ firmware model and injects one fault per case. Item -> case:
 | 61 | happy path: both words read 0, descriptors byte-identical to the independent encoding |
 | 62, 63 | every fault: the live snapshot holds the listed registers read while both CPUs ran (RUN set), once; happy path and refusals: no live read |
 | 48 | after a job fault: registers read with the guard passed; CPU still busy after the stop: nothing past the ASC status read |
+| 64, 66, 67 | split: model checks at the TA doorbell queue 11's head unmoved, producer +1 and the TA record equal to the paired one; at the fragment doorbell the TA retired and the delay serviced, then the full paired checks (head moved early, no wait, no settle: mutation runs caught) |
+| 65 | split: TA never retires: bounded at 1000 polls, tag 'ST', post-mortem, no fragment doorbell; recovery while waiting fails closed before the fragment record; every wait step sleeps 1 ms |
+| 68, 70 | split: trace version 2 and every generation record keep delay, polls, TA end and both counters; generations 2..4 split the same way |
+| 69 | split delay 1 us runs as 1 ms, 1 s is capped at 100 ms; off by default (every paired case unchanged) |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |
