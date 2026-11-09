@@ -2003,6 +2003,15 @@ int main(int argc, char **argv)
                   jm.doorbells == d0 && job->trace.failed_stage == 0 && job->succeeded &&
                   job->generation_count == 2 && boot->running && !boot->faulted,
               "wddm: a changed size and a bad VDM base are refused before any write (item 75)");
+        {
+            /* Item 85: driver memory is never a valid command address. */
+            struct agxw_g17_uapi_cmd_render evil = cmd;
+            int d1 = jm.doorbells;
+            evil.base.isp_scissor_base = UINT64_C(0x1000620000); /* TA status page */
+            check(agxw_g17_job_submit(job, &evil, sizeof(evil), 3, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
+                      jm.doorbells == d1 && job->succeeded && job->trace.failed_stage == 0,
+                  "wddm: a scissor array aimed at a driver object is refused before any write (item 85)");
+        }
         /* Item 77: without an expectation the output is not refilled. */
         jm.no_refill = 1;
         r = agxw_g17_job_submit(job, NULL, 0, 0x55, NULL);

@@ -414,6 +414,12 @@ then an ordinary submit.
     reserves its context in the boot session and a second open on the
     same slot is refused (BUSY) before anything is allocated; reservations
     last until reboot, as the jobs do.
+85. Let a submitted command name driver memory. The driver's objects (USC
+    pool, parameter buffer, target memory, statuses, auxiliary) are mapped
+    in the same VM, so a range check that only asks "is it mapped" would let
+    a depth/stencil store, query or array point at them. Every address the
+    translator checks must lie outside [0x10_0040_0000, 0x18_0000_0000) for
+    any access; the command is refused (TRANSLATE) before any write.
 
 ## Replay coverage
 
@@ -476,6 +482,7 @@ firmware model and injects one fault per case. Item -> case:
 | 81 | device vm: open translates the first command against the client's pages; a VDM stream left unmapped is refused before any allocation |
 | 82 | device vm: slot 4 refused |
 | 84 | device vm: a second session on slot 5 refused with BUSY before any allocation |
+| 85 | wddm: a command whose scissor array points at the TA status page (a driver object, mapped RW) is refused before any write; the same command at its own scissor array runs |
 | 78-83 | device vm: open + generation 1 + generation 2 from a submitted command draw the Linux J813 image into the client's pages; every own-VM case unchanged |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

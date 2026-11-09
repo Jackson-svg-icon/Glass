@@ -652,10 +652,17 @@ static void triangle_parameters(struct agxw_g17_render_parameters *p,
 
 /* command.rs translate_render_command for the admitted subset, from an M5
  * drm_asahi render payload (agxw_g17_uapi.h). */
-/* The translator's view of the job's VM (command.rs GpuAddressSpace). */
+/* The translator's view of the job's VM (command.rs GpuAddressSpace): only
+ * client memory. Item 85: the driver's own objects share the VM, so a
+ * command may not name any byte of [KERNEL_START, KERNEL_END), whatever the
+ * access (a ZLS store or query aimed there would let the GPU write driver
+ * state; a read would leak it). */
 static int translate_covers(void *context, uint64_t address, uint64_t size,
                             enum agxw_g17_gpu_access access)
 {
+    if (size == 0u || address + size <= address ||
+        (address < KERNEL_END && address + size > KERNEL_START))
+        return 0;
     return covers((struct agxw_g17_job *)context, address, size, access != AGXW_G17_GPU_READ);
 }
 
