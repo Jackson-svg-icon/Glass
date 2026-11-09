@@ -75,6 +75,7 @@ struct agxw_g17_platform
     ULONG job_clock;    /* 1 = physical counter for the boot timestamp (default) */
     ULONG job_delay_ms; /* serviced pause between RUNNING and the job (default 2000) */
     ULONG job_repeat;   /* extra generations after a completed first one (0..63) */
+    ULONG job_gpc_perf; /* 1 = copy the sampled GPC perf-state bits at each draw (default) */
     ULONG job_repeat_delay_ms; /* serviced pause between generations (0..10000) */
     WCHAR output_path[260];
     struct agxw_g17_job *job;
@@ -671,6 +672,9 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
         P->job_delay_ms = value > 30000u ? 30000u : value;
     P->job_repeat = 0u;
     P->job_repeat_delay_ms = 0u;
+    P->job_gpc_perf = 1u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobGpcPerf", &value))
+        P->job_gpc_perf = value != 0u;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobRepeat", &value))
         P->job_repeat = value > AGXW_G17_JOB_GENERATIONS - 1u ? AGXW_G17_JOB_GENERATIONS - 1u : value;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobRepeatDelayMs", &value))
@@ -877,7 +881,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         }
         if (result == AGXW_G17_BOOT_OK)
         {
-            struct agxw_g17_job_ops jobOps = {p, AgxwG17JobAllocate};
+            struct agxw_g17_job_ops jobOps = {p, AgxwG17JobAllocate,
+                                              p->job_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u};
             p->job = (struct agxw_g17_job *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p->job),
                                                             AGXW_G17_TAG);
             jobResult = p->job == NULL
