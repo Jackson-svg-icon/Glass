@@ -153,7 +153,12 @@ enum g17tc_exit {
     G17TC_EXIT_OUTPUT = 9,
     G17TC_EXIT_WRITE = 10,
     G17TC_EXIT_SELFTEST = 11,
-    G17TC_EXIT_NOT_BIT_EXACT = 12
+    G17TC_EXIT_NOT_BIT_EXACT = 12,
+    /* --get-params only (g17tc_params.h) */
+    G17TC_EXIT_GP_IDENTITY = 13, /* identity query failed or refused by the winsys's checks */
+    G17TC_EXIT_GP_ESCAPE = 14,   /* GET_PARAMS escape call or reply status failed */
+    G17TC_EXIT_GP_MISMATCH = 15, /* GET_PARAMS does not describe the identity's adapter */
+    G17TC_EXIT_GP_VM_LAYOUT = 16 /* GET_PARAMS VM window is not a well-formed layout */
 };
 
 /* ---- command-line numbers, UTF-16 as CommandLineToArgvW returns them:

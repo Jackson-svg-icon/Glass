@@ -37,6 +37,14 @@ SAME_OFF(kmt_queryadapterinfo, pPrivateDriverData, agx_kmt_queryadapterinfo, pPr
 SAME_OFF(kmt_queryadapterinfo, PrivateDriverDataSize, agx_kmt_queryadapterinfo, PrivateDriverDataSize);
 SAME_VAL(KMT_QAITYPE_UMDRIVERPRIVATE, AGX_KMT_QAITYPE_UMDRIVERPRIVATE);
 SAME_VAL(KMT_QAITYPE_ADAPTERTYPE, AGX_KMT_QAITYPE_ADAPTERTYPE);
+SAME_SIZE(kmt_escape, agx_kmt_escape);
+SAME_OFF(kmt_escape, hAdapter, agx_kmt_escape, hAdapter);
+SAME_OFF(kmt_escape, hDevice, agx_kmt_escape, hDevice);
+SAME_OFF(kmt_escape, Type, agx_kmt_escape, Type);
+SAME_OFF(kmt_escape, Flags, agx_kmt_escape, Flags);
+SAME_OFF(kmt_escape, pPrivateDriverData, agx_kmt_escape, pPrivateDriverData);
+SAME_OFF(kmt_escape, PrivateDriverDataSize, agx_kmt_escape, PrivateDriverDataSize);
+SAME_OFF(kmt_escape, hContext, agx_kmt_escape, hContext);
 
 SAME_SIZE(kmt_createdevice, agx_kmt_createdevice);
 SAME_OFF(kmt_createdevice, u.hAdapter, agx_kmt_createdevice, hAdapter);

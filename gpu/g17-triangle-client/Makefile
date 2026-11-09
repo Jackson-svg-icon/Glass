@@ -3,7 +3,10 @@
 #   make            arm64 client (build/g17-triangle-client-arm64.exe)
 #   make check      arm64 build + machine/import-table audit (system DLLs only)
 #   make host-test  offline checks on the macOS host -> build/result.json
-#   make all-checks check + host-test
+#   make get-params-test
+#                   --get-params against a mock KMD built from the KMD's code
+#                   -> build/get-params-e2e/result.json (no private inputs)
+#   make all-checks check + host-test + get-params-test
 #
 # Toolchain: llvm-mingw at $(TOOLCHAINS)/llvm-mingw like gpu/vkprobe. When it
 # is absent the same CRT-free program is built with Homebrew LLVM (clang, lld,
@@ -49,10 +52,11 @@ STRIP       := $(LLVM)/llvm-strip
 endif
 
 INCLUDES    := -Isrc -I$(WDDM_CORE) -I$(KMD_UAPI) -I$(UAT_CORE)
-CORE_SRC    := src/g17tc_core.c src/g17tc_sha256.c $(WDDM_CORE)/agxw_g17_bundle.c \
-               $(WDDM_CORE)/agxw_contract.c $(WDDM_CORE)/agxw_profile.c
+CORE_SRC    := src/g17tc_core.c src/g17tc_sha256.c src/g17tc_params.c $(WDDM_CORE)/agxw_g17_bundle.c \
+               $(WDDM_CORE)/agxw_contract.c $(WDDM_CORE)/agxw_profile.c $(WDDM_CORE)/agxw_g17_params.c
 HEADERS     := $(wildcard src/*.h) $(WDDM_CORE)/agxw_contract.h $(WDDM_CORE)/agxw_g17_uapi.h \
-               $(WDDM_CORE)/agxw_g17_bundle.h $(KMD_UAPI)/kmd_uapi.h
+               $(WDDM_CORE)/agxw_g17_bundle.h $(KMD_UAPI)/kmd_uapi.h \
+               $(WDDM_CORE)/agxw_g17_params.h $(WDDM_CORE)/agxw_profile.h
 
 # -std=c99 like gpu/vkprobe; no CRT: own entry point, own mem* (src/g17tc_rt.c).
 ARM64_CFLAGS := -std=c99 -O2 -Wall -Wextra -ffreestanding -ffunction-sections -fdata-sections \
@@ -138,9 +142,28 @@ host-test: $(HOST_DIR)/host_test
 	@test -r "$(LINUX_RGBA)" || { echo "FAIL: Linux RGBA not readable: $(LINUX_RGBA)"; exit 1; }
 	$(HOST_DIR)/host_test --bundle "$(BUNDLE)" --rgba "$(LINUX_RGBA)" --out $(BUILD)/result.json
 
-all-checks: check host-test
+# --get-params end to end against a mock KMD: the identity and the 616 bytes
+# come from the KMD's own code (agxw_g17_params_build on the J813 record that
+# integration/agx-wddm-g17-params/run.py selects), the escape is answered like
+# AgxwEscape. BOOT_TRACE (optional, read in place) adds the params expected for
+# the identity words a J813 boot measured.
+PARAMS_SUITE ?= $(REPO)/integration/agx-wddm-g17-params
+BOOT_TRACE  ?= $(HOME)/.codex/worktrees/aura-windows-boot/aura-internal/build/windows-hardware/gpu-g17-render-01/run-37-boot103-scrub-attempt/run-01/boot-trace.json
+PYTHON      ?= python3
+GP_OUT      := $(BUILD)/get-params-e2e
+
+$(HOST_DIR)/get_params_mock: test/get_params_mock.c test/kmt_layout.c $(CORE_SRC) $(HEADERS) test/uapi_e50ba38.h \
+                             $(HOST_DIR)/hk/agx_d3dkmt.h
+	$(HOST_CC) $(HOST_CFLAGS) -I$(HOST_DIR)/hk -o $@ test/get_params_mock.c test/kmt_layout.c $(CORE_SRC)
+
+get-params-test: $(HOST_DIR)/get_params_mock
+	$(PYTHON) test/get_params_e2e.py --mock $(HOST_DIR)/get_params_mock --suite "$(PARAMS_SUITE)" \
+	  --expected test/get_params_expected.json --out $(GP_OUT) \
+	  $(if $(wildcard $(BOOT_TRACE)),--boot-trace "$(BOOT_TRACE)",)
+
+all-checks: check host-test get-params-test
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all check host-test all-checks clean
+.PHONY: all check host-test get-params-test all-checks clean

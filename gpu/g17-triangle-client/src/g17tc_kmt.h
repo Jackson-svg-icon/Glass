@@ -78,6 +78,19 @@ struct kmt_driver_description { /* D3DKMT_DRIVER_DESCRIPTION */
     kmt_wchar DriverDescription[4096];
 };
 
+/* D3DKMT_ESCAPETYPE value used here (--get-params). */
+#define KMT_ESCAPE_DRIVERPRIVATE 0
+
+struct kmt_escape { /* D3DKMT_ESCAPE */
+    kmt_handle hAdapter;
+    kmt_handle hDevice;
+    int32_t Type;   /* D3DKMT_ESCAPETYPE */
+    uint32_t Flags; /* D3DDDI_ESCAPEFLAGS */
+    void *pPrivateDriverData;
+    uint32_t PrivateDriverDataSize;
+    kmt_handle hContext;
+};
+
 /* ---- device ---- */
 struct kmt_createdevice { /* D3DKMT_CREATEDEVICE */
     union {
@@ -324,5 +337,7 @@ _Static_assert(offsetof(struct kmt_submitcommand, pPrivateDriverData) == 288, "s
 _Static_assert(sizeof(struct kmt_mapgpuva) == 104, "MAPGPUVIRTUALADDRESS");
 _Static_assert(sizeof(struct kmt_reservegpuva) == 72, "RESERVEGPUVIRTUALADDRESS");
 _Static_assert(sizeof(struct kmt_createsyncobj2) == 96, "CREATESYNCHRONIZATIONOBJECT2");
+_Static_assert(sizeof(struct kmt_escape) == 32, "ESCAPE");
+_Static_assert(offsetof(struct kmt_escape, pPrivateDriverData) == 16, "escape.priv");
 
 #endif

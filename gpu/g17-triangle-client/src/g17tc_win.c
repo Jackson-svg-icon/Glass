@@ -17,6 +17,7 @@
 
 #include "g17tc_core.h"
 #include "g17tc_kmt.h"
+#include "g17tc_params.h"
 #include "g17tc_sha256.h"
 
 #define G17TC_VERSION "1"
@@ -71,6 +72,9 @@ KMT_FN(CreateSynchronizationObject2, struct kmt_createsyncobj2 *)
 KMT_FN(DestroySynchronizationObject, const struct kmt_destroysyncobj *)
 KMT_FN(SignalSynchronizationObjectFromGpu, const struct kmt_signalsyncfromgpu *)
 KMT_FN(WaitForSynchronizationObjectFromCpu, const struct kmt_waitsyncfromcpu *)
+/* --get-params only; resolved on its own so the K table (and the other modes'
+ * load_d3dkmt step) stay as they were. */
+KMT_FN(Escape, const struct kmt_escape *)
 
 static struct {
     pfn_EnumAdapters2 EnumAdapters2;
@@ -133,6 +137,9 @@ static struct {
     uint32_t repeat; /* 1 = the single-job run, byte-identical receipt */
     uint64_t dma_va;
     int ro_as_rw, no_exec, dry_run, list_only;
+    int get_params;    /* --get-params: identity + GET_PARAMS only */
+    int triangle_opts; /* an option only the triangle run uses was given */
+    int out_given;
     /* inputs */
     uint8_t *bundle_data;
     size_t bundle_size;
@@ -402,9 +409,19 @@ static void usage(void)
         "       [--map exact|block64] [--submit-version 5|1] [--dma-va HEX]\n"
         "       [--pnp ID] [--description TEXT] [--ro-as-rw] [--no-exec]\n"
         "       [--repeat N (1..64)] [--dry-run] [--list-adapters]\n"
+        "       g17-triangle-client --get-params --out DIR [--pnp ID] [--description TEXT]\n"
         "exit: 0 pass, 1 usage, 2 input, 3 adapter, 4 setup, 5 memory/VA, 6 submit,\n"
         "      7 timeout, 8 wait error, 9 output wrong, 10 write, 11 selftest,\n"
-        "      12 oracle pass but not bit-exact\n";
+        "      12 oracle pass but not bit-exact\n"
+        "--get-params (read-only: adapter identity + one GET_PARAMS escape, no device;\n"
+        "      writes DIR\\identity.bin, DIR\\params.bin, DIR\\receipt.json) exit:\n"
+        "      0 both read and every winsys check passed, 1 usage, 3 adapter,\n"
+        "      4 setup (gdi32 thunks, open adapter), 10 write, 11 selftest,\n"
+        "      13 identity query failed or refused (magic, version, struct size,\n"
+        "         contract version, params size), GET_PARAMS not issued,\n"
+        "      14 GET_PARAMS escape call or reply status failed,\n"
+        "      15 GET_PARAMS chip/generation/variant/revision != identity,\n"
+        "      16 GET_PARAMS VM window not a well-formed layout\n";
     write_stdout(text, sizeof(text) - 1);
 }
 
@@ -433,11 +450,13 @@ static int parse_args(void)
         } else if (wcs_eq(a, L"--out") && next) {
             if (wcs_copy(G.out_dir, 1024, next))
                 return -1;
+            G.out_given = 1;
             i++;
         } else if (wcs_eq(a, L"--timeout-ms") && next) {
             if (parse_u64(next, &v) || v == 0 || v > 120000)
                 return -1;
             G.timeout_ms = (uint32_t)v;
+            G.triangle_opts = 1;
             i++;
         } else if (wcs_eq(a, L"--map") && next) {
             if (wcs_eq(next, L"exact"))
@@ -446,19 +465,23 @@ static int parse_args(void)
                 G.map_mode = G17TC_MAP_BLOCK64;
             else
                 return -1;
+            G.triangle_opts = 1;
             i++;
         } else if (wcs_eq(a, L"--submit-version") && next) {
             if (parse_u64(next, &v) || (v != 1 && v != 5))
                 return -1;
             G.submit_version = (uint32_t)v;
+            G.triangle_opts = 1;
             i++;
         } else if (wcs_eq(a, L"--dma-va") && next) {
             if (parse_u64(next, &G.dma_va))
                 return -1;
+            G.triangle_opts = 1;
             i++;
         } else if (wcs_eq(a, L"--repeat") && next) {
             if (g17tc_parse_repeat((const uint16_t *)next, &G.repeat))
                 return -1;
+            G.triangle_opts = 1;
             i++;
         } else if (wcs_eq(a, L"--pnp") && next) {
             if (wcs_copy(G.pnp_id, 256, next))
@@ -469,17 +492,24 @@ static int parse_args(void)
             i++;
         } else if (wcs_eq(a, L"--ro-as-rw")) {
             G.ro_as_rw = 1;
+            G.triangle_opts = 1;
         } else if (wcs_eq(a, L"--no-exec")) {
             G.no_exec = 1;
+            G.triangle_opts = 1;
         } else if (wcs_eq(a, L"--dry-run")) {
             G.dry_run = 1;
         } else if (wcs_eq(a, L"--list-adapters")) {
             G.list_only = 1;
+        } else if (wcs_eq(a, L"--get-params")) {
+            G.get_params = 1;
         } else {
             return -1;
         }
     }
     LocalFree(argv);
+    /* --get-params: an explicit --out, adapter selection options only. */
+    if (G.get_params)
+        return G.out_given && !G.list_only && !G.dry_run && !G.triangle_opts && G.bundle_path[0] == 0 ? 0 : -1;
     if (!G.list_only && G.bundle_path[0] == 0)
         return -1;
     return 0;
@@ -553,12 +583,9 @@ static int write_file_atomic(const WCHAR *name, const void *data, size_t size, D
     return 0;
 }
 
-static void remove_stale_outputs(void)
+static void remove_outputs(const WCHAR *const *names, int count)
 {
-    static const WCHAR *const names[3] = {L"receipt.json", L"triangle.rgba", L"triangle-fail.rgba"};
-    /* triangle-fail.rgba only exists in repeat mode; --repeat 1 keeps the
-     * single-run step byte-identical. */
-    int i, count = G.repeat > 1 ? 3 : 2;
+    int i;
     step_begin("remove_stale_outputs");
     g17tc_json_arr_begin(&L, "files");
     for (i = 0; i < count; i++) {
@@ -580,6 +607,14 @@ static void remove_stale_outputs(void)
     }
     g17tc_json_arr_end(&L);
     step_end();
+}
+
+static void remove_stale_outputs(void)
+{
+    static const WCHAR *const names[3] = {L"receipt.json", L"triangle.rgba", L"triangle-fail.rgba"};
+    /* triangle-fail.rgba only exists in repeat mode; --repeat 1 keeps the
+     * single-run step byte-identical. */
+    remove_outputs(names, G.repeat > 1 ? 3 : 2);
 }
 
 /* --------------------------------------------------------- D3DKMT loading */
@@ -827,7 +862,8 @@ static int discover_adapter(void)
     if (candidates != 1)
         return fail(EXIT_ADAPTER, candidates == 0 ? "no AGXW adapter matched the PnP instance or description"
                                                   : "more than one AGXW adapter matched; refusing to guess");
-    if (G.identity.submit_private_max_version < G.submit_version)
+    /* --get-params submits nothing. */
+    if (!G.get_params && G.identity.submit_private_max_version < G.submit_version)
         return fail(EXIT_ADAPTER, "adapter does not accept the requested submit private version");
     return 0;
 }
@@ -1722,6 +1758,193 @@ static void teardown(void)
         CloseHandle(G.event);
 }
 
+/* ------------------------------------------------------------ --get-params */
+
+/* After the usual adapter selection (discover_adapter, open_adapter) only the
+ * reads the Honeykrisp D3DKMT winsys makes before CreateDevice: the identity
+ * query and one GET_PARAMS escape on the adapter (g17tc_params.c), then
+ * CloseAdapter. No device, allocation or submit. FAILURE-MODEL.md section 22. */
+
+static pfn_Escape K_Escape;
+static struct g17tc_gp g_gp;
+static struct {
+    uint32_t selected, identity_written, params_written, closed;
+    kmt_status close_status;
+} GP;
+
+/* Forwarders: g17tc_get_params fills every argument field (the host test's
+ * mock KMD checks them); these only call gdi32 and log the step. */
+static kmt_status gp_query_adapter_info(void *ctx, struct kmt_queryadapterinfo *q)
+{
+    kmt_status st;
+    (void)ctx;
+    st = K.QueryAdapterInfo(q);
+    step_begin("query_identity");
+    step_call("D3DKMTQueryAdapterInfo", st);
+    g17tc_json_str(&L, "type", "KMTQAITYPE_UMDRIVERPRIVATE");
+    g17tc_json_hex32(&L, "hAdapter", q->hAdapter);
+    g17tc_json_u64(&L, "bytes", q->PrivateDriverDataSize);
+    step_end();
+    return st;
+}
+
+static kmt_status gp_escape(void *ctx, const struct kmt_escape *e)
+{
+    kmt_status st;
+    (void)ctx;
+    st = K_Escape(e);
+    step_begin("get_params_escape");
+    step_call("D3DKMTEscape", st);
+    g17tc_json_str(&L, "op", "AGXW_ESC_GET_PARAMS");
+    g17tc_json_hex32(&L, "hAdapter", e->hAdapter);
+    g17tc_json_hex32(&L, "hDevice", e->hDevice);
+    g17tc_json_u64(&L, "bytes", e->PrivateDriverDataSize);
+    step_end();
+    return st;
+}
+
+static int run_get_params(void)
+{
+    struct g17tc_gp_ops ops = {NULL, 0, gp_query_adapter_info, gp_escape};
+    uint32_t i, not_reached = 0;
+    int st = g17tc_sha256_selftest();
+
+    step_begin("sha256_selftest");
+    g17tc_json_bool(&L, "ok", st == 0);
+    g17tc_json_u64(&L, "failed_vector", (uint64_t)st);
+    step_end();
+    if (st != 0)
+        return fail(EXIT_SELFTEST, "SHA-256 known-answer self test failed");
+    if (load_d3dkmt())
+        return G.exit_code;
+    K_Escape = (pfn_Escape)(void *)GetProcAddress(G.gdi32, "D3DKMTEscape");
+    step_begin("load_d3dkmt_escape");
+    g17tc_json_bool(&L, "D3DKMTEscape", K_Escape != NULL);
+    step_end();
+    if (K_Escape == NULL)
+        return fail(EXIT_SETUP, "gdi32.dll D3DKMTEscape unavailable");
+    if (discover_adapter())
+        return G.exit_code;
+    GP.selected = 1;
+    if (open_adapter())
+        return G.exit_code;
+
+    ops.adapter = G.adapter;
+    g17tc_get_params(&ops, &g_gp);
+
+    step_begin("get_params_checks");
+    g17tc_json_arr_begin(&L, "failed");
+    for (i = 0; i < G17TC_GP_CHECKS; i++) {
+        if (g_gp.check[i] == G17TC_GP_FAIL)
+            g17tc_json_str(&L, NULL, g17tc_gp_check_name(i));
+        not_reached += g_gp.check[i] == G17TC_GP_NOT_REACHED;
+    }
+    g17tc_json_arr_end(&L);
+    g17tc_json_u64(&L, "not_reached", not_reached);
+    if (g_gp.identity_valid)
+        g17tc_json_digest(&L, "identity_sha256", g_gp.identity_sha256);
+    if (g_gp.params_valid) {
+        g17tc_json_digest(&L, "params_sha256", g_gp.params_sha256);
+        g17tc_json_bool(&L, "kmd_params_rebuild_matches", (int)g_gp.rebuild.matches);
+    }
+    g17tc_json_u64(&L, "exit_code", (uint64_t)g_gp.exit_code);
+    step_end();
+    if (g_gp.exit_code != EXIT_PASS)
+        return fail(g_gp.exit_code, g_gp.failure);
+    return EXIT_PASS;
+}
+
+static void gp_write(const WCHAR *name, const char *uname, const void *data, size_t size, uint32_t *written)
+{
+    DWORD err = 0;
+    int ok = write_file_atomic(name, data, size, &err) == 0;
+    step_begin("write_file");
+    g17tc_json_str(&L, "file", uname);
+    g17tc_json_u64(&L, "bytes", size);
+    g17tc_json_bool(&L, "ok", ok);
+    if (!ok)
+        g17tc_json_u64(&L, "win32_error", err);
+    step_end();
+    *written = (uint32_t)ok;
+    if (!ok)
+        fail(EXIT_WRITE, "cannot write an output file");
+}
+
+static int gp_write_receipt(void)
+{
+    struct g17tc_json R;
+    struct g17tc_gp_env env;
+    char pnp[512];
+    DWORD err;
+
+    memset(&env, 0, sizeof(env));
+    w2u(G.pnp_id, pnp, sizeof(pnp));
+    env.tool_version = G17TC_VERSION;
+    env.run_id = G.run_id;
+    env.pnp_instance = pnp;
+    env.description_match = G.description;
+    env.adapter_description = G.adapter_description;
+    env.luid_low = G.luid.LowPart;
+    env.luid_high = G.luid.HighPart;
+    env.adapter_selected = GP.selected;
+    env.pnp_matched = (uint32_t)G.pnp_matched;
+    env.description_matched = (uint32_t)G.description_matched;
+    env.hadapter = G.adapter;
+    env.exit_code = G.exit_code;
+    env.failure = G.failure;
+    env.identity_written = GP.identity_written;
+    env.params_written = GP.params_written;
+    env.closed = GP.closed;
+    env.close_ntstatus = GP.close_status;
+    env.steps = g_steps_buf;
+    env.steps_len = STEPS.len;
+    if (g17tc_gp_receipt(&R, g_receipt_buf, sizeof(g_receipt_buf), &g_gp, &env) != 0) {
+        step_begin("write_receipt");
+        g17tc_json_str(&L, "result", "overflow");
+        step_end();
+        return -1;
+    }
+    if (write_file_atomic(L"receipt.json", g_receipt_buf, R.len, &err)) {
+        step_begin("write_receipt");
+        g17tc_json_str(&L, "result", "error");
+        g17tc_json_u64(&L, "win32_error", err);
+        step_end();
+        return -1;
+    }
+    return 0;
+}
+
+static void gp_main(void)
+{
+    static const WCHAR *const names[3] = {L"receipt.json", L"identity.bin", L"params.bin"};
+    int code;
+
+    remove_outputs(names, 3);
+    code = run_get_params();
+    if (code != EXIT_PASS && G.exit_code == EXIT_PASS)
+        G.exit_code = code;
+    if (g_gp.identity_valid)
+        gp_write(L"identity.bin", "identity.bin", g_gp.identity_bytes, sizeof(g_gp.identity_bytes),
+                 &GP.identity_written);
+    if (g_gp.params_valid)
+        gp_write(L"params.bin", "params.bin", g_gp.params_bytes, sizeof(g_gp.params_bytes), &GP.params_written);
+    if (G.adapter != 0) {
+        struct kmt_closeadapter c = {G.adapter};
+        GP.close_status = K.CloseAdapter(&c);
+        GP.closed = 1;
+        step_begin("close_adapter");
+        step_call("D3DKMTCloseAdapter", GP.close_status);
+        step_end();
+    }
+    if (gp_write_receipt() != 0 && G.exit_code == EXIT_PASS)
+        G.exit_code = EXIT_WRITE;
+    step_begin("exit");
+    g17tc_json_u64(&L, "exit_code", (uint64_t)G.exit_code);
+    g17tc_json_str(&L, "result", G.exit_code == EXIT_PASS ? "pass" : "fail");
+    step_end();
+    ExitProcess((UINT)G.exit_code);
+}
+
 /* ------------------------------------------------------------------- main */
 
 static int prepare_inputs(void)
@@ -1880,8 +2103,12 @@ void g17tc_entry(void)
     g17tc_json_bool(&L, "list_adapters", G.list_only);
     if (G.repeat > 1)
         g17tc_json_u64(&L, "repeat", G.repeat);
+    if (G.get_params)
+        g17tc_json_bool(&L, "get_params", 1);
     step_end();
 
+    if (G.get_params)
+        gp_main(); /* does not return */
     if (G.list_only) {
         code = load_d3dkmt() ? G.exit_code : discover_adapter() ? G.exit_code : EXIT_PASS;
         ExitProcess((UINT)code);

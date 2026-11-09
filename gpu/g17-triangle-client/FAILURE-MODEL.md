@@ -25,9 +25,11 @@ output `ce4e527e…0a13`.
   description containing `Apple M5 GPU`. Zero or more than one candidate is
   exit 3, before any device exists. The identity's `submit_private_max_version`
   must cover the submit version the client will send.
-- *Residual*: on J813 the identity's chip id / generation are deliberately 0
+- *Residual*: on J813 the identity's chip id / generation were deliberately 0
   ("must not impersonate measured GET_PARAMS"), so identity alone cannot tell
   J813 from another AGXW adapter; the PnP/description match carries that.
+  (Since 73917be the G17 render adapter's identity carries the chip,
+  generation, variant and revision of its GET_PARAMS record; §22 reads both.)
 
 ## 2. Driver not in a render-capable start mode
 
@@ -291,3 +293,111 @@ run of §1-20, byte-identical receipt included.
 - *Not covered*: a second device in the same boot (a known driver failure,
   fixed separately). The single run (`--repeat 1`) keeps its §13 fence check
   (value ≥ 1) and does not add the all-ones or above-value checks.
+
+## 22. Read-only GET_PARAMS (`--get-params`)
+
+`--get-params --out DIR` selects the adapter exactly as §1, opens it, and then
+issues only what the Honeykrisp D3DKMT winsys issues before it creates a
+device (`agx_d3dkmt_open_device`, `mesa-wt/j813-g17-windows`
+`src/asahi/lib/agx_device_d3dkmt.c`): `D3DKMTQueryAdapterInfo
+(UMDRIVERPRIVATE)` into a 48-byte `agxw_adapter_identity`, the winsys's
+identity checks (`agx_d3dkmt_parse_identity`), then one `D3DKMTEscape`
+`GET_PARAMS` of `params_blob_size` bytes on the adapter (no device), then
+`agx_d3dkmt_params_match_identity` and (winsys `ab5e5ac02dc`)
+`agxw_va_layout_from_params` on the reply's VM window. Output:
+`identity.bin`, `params.bin`, `receipt.json`. Written before the code; each
+item names what catches it.
+
+- **Calls the winsys does not make** (a device, an allocation, a second
+  escape op) would turn a read into a state change and make the reply depend
+  on this client. *Prevented*: the mode never reaches `create_device`; the
+  only calls after discovery are `OpenAdapterFromLuid`, the identity query,
+  one escape and `CloseAdapter`. *Detected*: every call is a stdout step and
+  is listed in `receipt.calls`; the host test's mock KMD counts calls and
+  fails on any other op, size or a second escape. *Residual*: discovery's
+  read-only `ADAPTERTYPE`/`DRIVER_DESCRIPTION` queries are this client's
+  adapter selection (§1), not the winsys's; they are not escapes.
+- **Escape ABI drift** (`D3DKMT_ESCAPE` layout, `Type`, header magic). The
+  struct is asserted field for field against Honeykrisp's SDK-pinned
+  `agx_kmt_escape` (test/kmt_layout.c); `Type = 0` (DRIVERPRIVATE),
+  `Flags = 0`, `hDevice = 0`, `hContext = 0` as the winsys's zero-initialised
+  struct. Both thunk argument structs are filled in `g17tc_params.c` (the
+  Windows glue only forwards them to gdi32), so the mock KMD checks every
+  field of the very structs the exe passes. The request header (`'AGXE'`,
+  version 1, op 0, `payload_size`, `reserved = 0`) is run through the KMD's
+  own `agxw_escape_validate` before it is sent; a refusal is recorded
+  (`request_admitted_by_shared_validator`) and means the KMD would refuse it
+  too.
+- **Identity refused by the winsys** (not 'AGXW', version ≠ 1,
+  `struct_size` ≠ 48, `contract_version` ≠ 3, `params_blob_size` ≠ 616): the
+  winsys enumerates zero devices. *Detected*: each check has its own entry in
+  `receipt.checks`, all five are evaluated and recorded; any failure is
+  exit 13 and **no** escape is issued (the winsys would not issue one).
+  `identity.bin` is still written when the query succeeded. Discovery (§1)
+  already skips an adapter with a bad magic/version/size, so on hardware
+  those three show up as exit 3; the contract version and params size reach
+  this step.
+- **Escape failed** (NTSTATUS failure, or `status` ≠ 0 in the reply header):
+  exit 14 with the NTSTATUS, the reply header and `errno = -status` as the
+  winsys computes it. `params.bin` is written only for a successful reply.
+  The KMD answers `STATUS_DEVICE_NOT_READY` (-19) when the G17 boot did not
+  publish params and `STATUS_INVALID_PARAMETER` (-22) for a size other than
+  the one its identity announced.
+- **A reply that never wrote the payload.** Like the winsys, the payload is
+  zero-filled before the call, so an unwritten payload reads as chip 0,
+  generation 0 and fails the identity match below (exit 15). *Residual*: a
+  KMD that wrote zeros on purpose and announced a zero identity would pass
+  the winsys's checks too; `kmd_params_rebuild` below would not match.
+- **Identity and params answered from different state** (chip, generation,
+  variant or revision differ): the winsys refuses the adapter. Exit 15; one
+  check per field so the receipt names the field.
+- **A VM window the winsys cannot use** (`vm_start`/`vm_end`/
+  `vm_kernel_min_size` not page aligned, past the 42-bit J813 limit, or a
+  driver range that does not end at `0x18_0000_0000`): the winsys refuses
+  the adapter. Exit 16, judged by the contract's own
+  `agxw_va_layout_from_params`; the accepted layout is in the receipt. Added
+  when the winsys gained the check (`ab5e5ac02dc`) while this mode was being
+  written: the mode follows the winsys revision it names, and a later winsys
+  check is not covered until it is added here.
+- **Decoder errors in the receipt** (a field read at the wrong offset or
+  width). The decoder reads little-endian bytes at the offsets of the KMD's
+  `struct agxw_g17_params_global`, whose offsets are `_Static_assert`ed to
+  Mesa's 616-byte layout; the host test decodes `params.bin` again in Python
+  with `integration/agx-wddm-g17-params/run.py`'s `FIELDS` table and compares
+  every field, and compares both with a committed expectation
+  (`test/get_params_expected.json`) and its SHA-256. The J813 record leaves
+  the top bytes of most fields zero, so a second reply whose 616 bytes are
+  all non-zero (`decode_pattern`) catches a dropped or shifted byte.
+- **A winsys check the client skips or misorders.** One negative host case
+  per check (13): each must fail exactly that check, with the recorded
+  value, the right exit code, the checks after its group `not_reached`, and
+  exactly the calls and files the winsys order implies. A mutation run of
+  twelve plausible client mistakes (a skipped check, a device handle on the
+  escape, an escape despite a refused identity, a short decode, payload read
+  from the header, the wrong field into the layout check, …) was caught in
+  full before commit.
+- **A mock that agrees with the client by construction** (false pass of the
+  host test). The mock KMD is built from the KMD's code, not from the client:
+  the identity is initialised as `AppleAgxWddm.c` does and filled with
+  `agxw_g17_params_identity_fill`; the params are `agxw_g17_params_build` of
+  the J813 record that `run.py` selects from its own case generator (the
+  identity words are read from `run.py`, not retyped); the escape is answered
+  by a copy of `AgxwEscape`'s dispatch (shared validator, size equal to the
+  identity's `params_blob_size`, params published). The expected SHA-256 is
+  committed in the test and its prefix is checked against the one committed
+  in `integration/agx-wddm-g17-params/README.md`.
+- **Hardware-dependent bytes taken for a regression.** `gpu_revision`,
+  `num_dies`, `num_clusters_total`, `num_cores_per_cluster` and `core_masks`
+  are measured by the G17 boot (`agxw_g17_boot_trace` words) and need not
+  equal the committed 10-core rev 0x10 record. The receipt lists those byte
+  ranges and also runs `agxw_g17_params_build` (the KMD code compiled into the
+  client) on identity words reconstructed from the reported measured fields:
+  `kmd_params_rebuild.matches` says whether the live bytes are exactly what
+  that KMD code produces for this hardware, and `differing_fields` names any
+  field that is not. It is advisory: it never changes the exit code.
+- **Stale files.** `identity.bin`, `params.bin` and `receipt.json` are
+  deleted at start-up and written through `.tmp` + rename; the receipt
+  carries the run id and the step list.
+- *What the host test cannot prove*: that dxgkrnl marshals the escape buffer
+  back, and what the live KMD actually answers on J813. That is this mode's
+  job on hardware.

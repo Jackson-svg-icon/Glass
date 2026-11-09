@@ -57,6 +57,7 @@ fail confusingly, and what each step does about it.
     make            # build/g17-triangle-client-arm64.exe
     make check      # + PE machine/subsystem and import audit
     make host-test  # offline checks -> build/result.json
+    make get-params-test  # --get-params vs a mock KMD -> build/get-params-e2e/result.json
     make all-checks
 
 The client has no C runtime: own entry point (`g17tc_entry`), own
@@ -87,6 +88,7 @@ guest, then from an elevated or normal console:
     g17-triangle-client-arm64.exe --list-adapters
     g17-triangle-client-arm64.exe --bundle C:\aurora\m5-graphics.bin --out C:\aurora\g17 > C:\aurora\g17\log.jsonl
     g17-triangle-client-arm64.exe --bundle C:\aurora\m5-graphics.bin --repeat 32 --out C:\aurora\g17 > C:\aurora\g17\log.jsonl
+    g17-triangle-client-arm64.exe --get-params --out C:\aurora\g17-params > C:\aurora\g17-params\log.jsonl
 
 `--dry-run` touches no GPU object (bundle, plan, submit bytes, advisory
 validator verdicts; receipt `result: "dry_run"`). `--list-adapters` performs
@@ -109,6 +111,78 @@ Options:
 - `--no-exec`: no `Execute`/`AGXW_VAPROT_USC` on USC-window runs
 - `--repeat N` (1..64, default 1): run the job N times on the same device;
   1 is the single run with an unchanged receipt (see below)
+
+## Read-only GET_PARAMS (`--get-params`)
+
+    g17-triangle-client-arm64.exe --get-params --out DIR [--pnp ID] [--description TEXT]
+
+Reads back what the live KMD tells the Honeykrisp D3DKMT winsys before it
+creates a device, and nothing else (`agx_d3dkmt_open_device` in
+`mesa-wt/j813-g17-windows` `src/asahi/lib/agx_device_d3dkmt.c`). Adapter
+selection is step 2 above (the submit-version check is skipped: nothing is
+submitted); then `D3DKMTOpenAdapterFromLuid`, and:
+
+1. `D3DKMTQueryAdapterInfo(KMTQAITYPE_UMDRIVERPRIVATE)` into the 48-byte
+   `agxw_adapter_identity`; the winsys's checks: magic `'AGXW'`, version 1,
+   `struct_size` 48, `contract_version` 3, `params_blob_size` 616. Any
+   failure: exit 13, no escape.
+2. One `D3DKMTEscape` on the adapter (no device; `Type` DRIVERPRIVATE,
+   `Flags` 0): `agxw_escape_header` (`'AGXE'`, version 1, op `GET_PARAMS`,
+   `payload_size` 616, `status`/`reserved` 0) + 616 zero bytes, 640 in all.
+   NTSTATUS failure or reply `status` ≠ 0: exit 14.
+3. `params.chip_id/gpu_generation/gpu_variant/gpu_revision` must equal the
+   identity's: else exit 15.
+4. `agxw_va_layout_from_params` (the winsys at `ab5e5ac02dc`) must accept
+   the reply's `vm_start`/`vm_end`/`vm_kernel_min_size`: else exit 16. The
+   resulting user and driver ranges are in `receipt.vm_layout`.
+5. `D3DKMTCloseAdapter`.
+
+`DIR` must exist. Writes `identity.bin` (48 bytes, whenever the query
+succeeded), `params.bin` (616 bytes, whenever the reply succeeded) and
+`receipt.json`: `calls`, `identity` (decoded, SHA-256), `get_params` (request
+and reply headers, NTSTATUS, errno, SHA-256), `params` (every
+`drm_asahi_params_global` field: features, chip/generation/variant/revision,
+dies/clusters/cores and the per-cluster `core_masks`, max frequency,
+`vm_start`/`vm_end`/`vm_kernel_min_size`, `max_commands_per_submission`,
+`max_attachments`, `command_timestamp_frequency_hz`, USC/HAL generations,
+`memory_limit`/`client_memory_limit`), `checks` (13, winsys order, each
+`pass`/`fail`/`not_reached` with expected and actual), `hardware_dependent`
+and `kmd_params_rebuild`. The same code (`src/g17tc_params.c`) runs in the
+host test.
+
+**Comparing with the committed bytes.** `gpu_revision` (bytes 16-19),
+`num_dies`, `num_clusters_total`, `num_cores_per_cluster` (24-35) and
+`core_masks` (40-551) come from the identity registers the G17 boot measured;
+every other byte is fixed by the KMD code and the J813 profile.
+`kmd_params_rebuild` (advisory, never changes the exit code) runs the KMD's
+`agxw_g17_params_build`, compiled into the client, on identity words rebuilt
+from those measured fields: `matches: true` means the live bytes are exactly
+what this KMD code produces for this hardware; `differing_fields` names any
+field that is not. For the KMD at 73917be:
+
+- the suite's committed record (ID_VERSION `0x0b001000`, one die, one cluster
+  of 10 cores, mask `0x3ff`): `a6493883…0661ba`
+  (`test/get_params_expected.json`);
+- the J813 words boot 103 measured (`run-37-boot103-scrub-attempt` boot
+  trace: ID_VERSION `0x0b022000`, ID_COUNTS_1 `0x0011010a`, masks
+  `0x3ff/0/0`, so revision `0x20`): `8b6101af…f8468f`, differing from the
+  committed record only in `gpu_revision`. `make get-params-test` recomputes
+  it when that trace is present (`BOOT_TRACE=`).
+
+**Host test** (`make get-params-test`, no private inputs): a mock KMD built
+from the KMD's own code (identity as `AppleAgxWddm.c` initialises it,
+`agxw_g17_params_build` + `agxw_g17_params_identity_fill` as
+`AgxwG17PublishParams`, escape dispatch as `AgxwEscape`, dxgkrnl-style copy
+back on success) answers the client's calls. The identity words are the
+record `integration/agx-wddm-g17-params/run.py` selects from its own case
+generator. Checked: the two calls and every argument field, both files, every
+decoded field against the committed expectation and against a Python decode
+with `run.py`'s `FIELDS` table, the SHA-256 against the expectation and the
+suite README's prefix; one negative case per winsys check (identity query,
+magic, version, struct size, contract version, params size, escape call,
+reply status, chip/generation/variant/revision mismatch, VM layout); an
+all-non-zero reply for the decoder; and, with the boot trace, the expected
+bytes above.
 
 ## Repeat (`--repeat N`)
 
@@ -189,6 +263,16 @@ With `--repeat`, a failing generation maps to: 5 refill not read back as
 `0xa5`; 6 submit or GPU signal refused; 7 timeout; 8 wait error, fence value
 reused/low/ahead, or all ones (device error); 9 untouched, partial, oracle
 failure; 12 oracle pass but not bit-exact.
+
+With `--get-params`: 0 identity and GET_PARAMS read and every winsys check
+passed; 1 usage (no `--out`, or a triangle-only option, `--bundle`,
+`--dry-run` or `--list-adapters` given); 3 adapter; 4 setup (gdi32 thunks
+including `D3DKMTEscape`, `OpenAdapterFromLuid`); 10 a file could not be
+written; 11 SHA-256 self-test; 13 identity query failed or refused (magic,
+version, struct size, contract version, params size), GET_PARAMS not issued;
+14 GET_PARAMS escape call or reply status failed; 15 GET_PARAMS chip,
+generation, variant or revision differs from the identity; 16 GET_PARAMS VM
+window is not a well-formed layout (`agxw_va_layout_from_params`).
 
 ## What the driver side must accept (as of this commit)
 
