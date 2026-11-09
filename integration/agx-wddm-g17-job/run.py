@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Offline E2E replay of the production J813 G17 first render job against a firmware model.
+
+The private bundle and the Linux J813 output are local test inputs: they are
+read by path and hashed, never copied into the output directory.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
+PRIVATE = Path("/Volumes/Untitled/aurora-silicon/j813/j813-linux/artifacts/gpu")
+DEFAULT_BUNDLE = PRIVATE / "m5-25g76-graphics.bin"
+DEFAULT_RGBA = PRIVATE / "m5-drm-application-triangle-20260912.rgba"
+BUNDLE_SHA256 = "915c3c1e1bf7c679bd95f552a1a6a41d4eba86048a3a746a2d3a2ecbb1aa708c"
+RGBA_SHA256 = "ce4e527e102b5e2f3f0585a6c045bc3eca14e5d225da0a8f3dc24b53f8c60a13"
+MIN_REPLAY_CHECKS = 330
+MIN_BUNDLE_CHECKS = 17
+STAGE_DONE = 21
+TRACE_MAGIC = 0x4A373147
+
+# J813 2026-09-12 hardware log (m5-drm-all-reference-qualified-render-20260912.log).
+LOGGED = {
+    "placements": {
+        0: 0x1100000000, 1: 0x1100408000, 4: 0x1000400000, 5: 0x1000488000,
+        6: 0x1000510000, 7: 0x1000598000, 8: 0x10005C0000, 9: 0x10005D0000,
+        10: 0x10005E0000, 11: 0x10005F0000, 12: 0x10005F1000, 13: 0x1000600000,
+        14: 0x1000610000, 15: 0x1000620000, 16: 0x1000630000, 17: 0x1000640000,
+    },
+    "before_install": {"outer": [0, 0, 0], "inner": [0, 0, 1, 0, 0, 1],
+                       "progress": [2, 0, 0, 0, 0],
+                       "registration": [[0] * 5, [0] * 5],
+                       "scheduler_pointer": [0, 0], "control": [0xFFFF, 0]},
+    "first_install_poll_outer": [0, 0, 2],
+    "installed": {"registration": [[1, 0xFFFFFC2000390000, 0x70005F0000, 0x400000000, 0],
+                                   [1, 0xFFFFFC20003B0000, 0x7000610000, 0x400000000, 1]],
+                  "scheduler_pointer": [0xFFFFFC20C0018000] * 2,
+                  "control": [0x2040000, 0xC00]},
+    "unsolicited": 0x0042000000000000,
+    "oracle": [18432, 47104, 0, 0],
+}
+# M5_COMPLETION_HANDOFF_20260911.md and spec 2.5 F.
+RETIRED = {"outer": [4, 4, 4], "inner": [4] * 6, "progress": [2, 0x100, 0, 0x100, 0],
+           "scheduler": [2, 0], "job_list": [0, 0xFFFFFC20C0020000]}
+DOORBELL = "ap  -> fw0 ep 21 008300000000000a"
+UNSOLICITED = "fw0 -> ep 20 0042000000000000"
+STARTUP_DOORBELLS = ["ap  -> fw1 ep 20 00810c20001b0000", "ap  -> fw0 ep 20 00810c20001a8000"]
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE)
+    parser.add_argument("--rgba", type=Path, default=DEFAULT_RGBA)
+    parser.add_argument("--synthetic", action="store_true",
+                        help="ignore the private inputs even when present")
+    args = parser.parse_args()
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    core = ROOT / "drivers/AppleAgxWddm/core"
+    uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
+    boot_model = ROOT / "integration/agx-wddm-g17-boot/replay.c"
+    c_sources = [core / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm", "bundle")]
+    c_sources += [core / "agxw_kernel_uat.c", uat / "agx_uat.c"]
+    hashed = [HERE / "replay.c", HERE / "bundle-check.c", HERE / "run.py", HERE / "README.md",
+              HERE / "FAILURE-MODEL.md", boot_model] + c_sources
+    hashed += [core / f"agxw_g17_{n}.h" for n in ("job", "boot", "graph", "generated", "render",
+                                                   "sksm", "bundle")]
+    hashed += [core / "agxw_kernel_uat.h", uat / "agx_uat.h"]
+    bundle = None if args.synthetic or not args.bundle.is_file() else args.bundle
+    rgba = None if args.synthetic or not args.rgba.is_file() else args.rgba
+    report = {"result": "incomplete",
+              "scope": "offline production C first-job runtime (on the production startup core) "
+                       "against a modelled J813 25G76 firmware; not hardware qualification",
+              "linux_reference": REVISION,
+              "sources": {str(p.relative_to(ROOT)): sha(p) for p in hashed},
+              "inputs": {
+                  "bundle": {"kind": "private" if bundle else "synthetic",
+                             "path": str(bundle) if bundle else "synthetic-bundle.bin (generated)",
+                             "sha256": sha(bundle) if bundle else None,
+                             "copied": False},
+                  "linux_output": {"kind": "linux-j813" if rgba else "synthetic",
+                                   "path": str(rgba) if rgba else None,
+                                   "sha256": sha(rgba) if rgba else None,
+                                   "copied": False}},
+              "commands": [], "checks": {}, "failures": []}
+
+    def run(command, name, timeout=1200):
+        command = list(map(str, command))
+        report["commands"].append(command)
+        with (out / name).open("wb") as log:
+            return subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                  timeout=timeout).returncode
+
+    def result_of(name, rc, minimum):
+        lines = (out / name).read_text().splitlines()
+        report["failures"] += [f"{name}: {line}" for line in lines
+                               if line.startswith(("FAIL", "VIOLATION"))]
+        result = [line for line in lines if line.startswith("RESULT ")]
+        assert rc == 0 and result and result[-1].startswith("RESULT PASS "), f"{name} failed"
+        count = int(result[-1].split()[-1])
+        assert count >= minimum, f"{name}: {count} checks < {minimum}"
+        return count
+
+    try:
+        cc = os.environ.get("CC", "clang")
+        flags = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
+                 "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                 "-fno-omit-frame-pointer", "-I", core, "-I", uat]
+        assert run(flags + [HERE / "bundle-check.c", core / "agxw_g17_bundle.c", "-o",
+                            out / "bundle-check"], "build-bundle-check.log") == 0, "build bundle-check"
+        assert run(flags + [HERE / "replay.c"] + c_sources + ["-o", out / "replay"],
+                   "build-replay.log") == 0, "build replay"
+        rc = run([out / "bundle-check"] + ([bundle, rgba] if bundle and rgba else []),
+                 "bundle-check.log")
+        report["checks"]["bundle-check"] = result_of("bundle-check.log", rc, MIN_BUNDLE_CHECKS)
+        rc = run([out / "replay", out] + ([bundle] if bundle else []) + ([rgba] if bundle and rgba else []),
+                 "replay.log")
+        report["replay_returncode"] = rc
+        report["checks"]["replay"] = result_of("replay.log", rc, MIN_REPLAY_CHECKS)
+        report["checks"]["total"] = report["checks"]["replay"] + report["checks"]["bundle-check"]
+
+        # Independent second layer: the trace blob and the receipt values.
+        blob = (out / "job-trace.bin").read_bytes()
+        magic, version, size, stage, failed = struct.unpack_from("<5I", blob)
+        assert (magic, version, size, failed) == (TRACE_MAGIC, 1, len(blob), 0), "trace header"
+        assert stage == STAGE_DONE, f"trace stage {stage} is not DONE"
+        t = json.loads((out / "job-trace.json").read_text())
+        assert (t["magic"], t["size"], t["stage"]) == (TRACE_MAGIC, len(blob), STAGE_DONE)
+        for index, va in LOGGED["placements"].items():
+            assert t["placements"][index] == va, f"placement {index}: {t['placements'][index]:#x}"
+        snap = t["snapshots"]
+        before = LOGGED["before_install"]
+        for key in ("outer", "inner", "progress", "registration", "scheduler_pointer", "control"):
+            assert snap[0][key] == before[key], f"before-install {key}"
+        assert snap[1]["outer"] == LOGGED["first_install_poll_outer"], "first install poll"
+        for key, value in LOGGED["installed"].items():
+            assert snap[2][key] == value, f"installed {key}"
+        for key in ("outer", "inner", "progress"):
+            assert snap[4][key] == RETIRED[key], f"retired {key}"
+        assert t["scheduler"] == RETIRED["scheduler"] and t["job_list"] == RETIRED["job_list"]
+        assert t["signalled"][0] & 0xC00 == 0xC00, "signalled 0xc00"
+        assert t["unsolicited"] == 1 and t["unsolicited_message"] == LOGGED["unsolicited"]
+        assert t["oracle"] == LOGGED["oracle"] and t["oracle_passed"] and t["output_matches"]
+        assert t["context_id"] == 5 and t["ttbat"][0] == (t["user_root"] | 1 | 5 << 48) \
+            and t["ttbat"][1] == (t["empty_root"] | 1 | 5 << 48), "TTBAT[5]"
+        output_sha = sha(out / "output.rgba")
+        assert output_sha == t["output_sha256"], "trace output hash vs read-back file"
+        if rgba:
+            assert output_sha == RGBA_SHA256 == sha(rgba), "read-back RGBA != Linux J813 output"
+        bundle_file = bundle if bundle else out / "synthetic-bundle.bin"
+        assert t["bundle_sha256"] == sha(bundle_file), "trace bundle hash"
+        if bundle:
+            assert t["bundle_sha256"] == BUNDLE_SHA256, "private bundle is not the spec 5.1 one"
+            assert t["bundle_pages"] == 334, "bundle pages"
+        transcript = (out / "transcript.txt").read_text().splitlines()
+        assert [l for l in transcript if " ep 20 0081" in l] == STARTUP_DOORBELLS, "startup doorbells"
+        assert [l for l in transcript if l == DOORBELL] == [DOORBELL] * 2, "job doorbells"
+        assert transcript.count(UNSOLICITED) == 1, "unsolicited EP 0x20 message"
+        report["trace"] = {"bytes": len(blob), "sha256": sha(out / "job-trace.bin"), "stage": stage,
+                           "context": t["context_id"],
+                           "ttbat": [f"{w:#018x}" for w in t["ttbat"]],
+                           "placements": [f"{w:#x}" for w in t["placements"]],
+                           "install_polls": t["install_polls"], "draw_polls": t["draw_polls"],
+                           "registration_installed": [[f"{w:#x}" for w in s]
+                                                      for s in snap[2]["registration"]],
+                           "control_installed": [f"{w:#x}" for w in snap[2]["control"]],
+                           "oracle": t["oracle"], "output_sha256": t["output_sha256"],
+                           "bundle_sha256": t["bundle_sha256"]}
+        report["artifacts"] = {name: sha(out / name) for name in
+                               ("job-trace.bin", "job-trace.json", "output.rgba", "transcript.txt")}
+        report["transcript"] = {"messages": len(transcript), "job_doorbells": 2}
+        report["result"] = "passed"
+    except Exception as error:
+        report["error"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        (out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps({"result": report["result"], "checks": report["checks"].get("total"),
+                          "inputs": report["inputs"]["bundle"]["kind"],
+                          "receipt": str(out / "result.json")}))
+
+
+if __name__ == "__main__":
+    main()

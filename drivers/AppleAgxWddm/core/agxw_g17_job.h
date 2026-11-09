@@ -1,0 +1,284 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef AGXW_G17_JOB_H
+#define AGXW_G17_JOB_H
+/*
+ * J813 (T8142, G17G, firmware 25G76) first render job: the 256x256 native
+ * triangle, run once, synchronously, after agxw_g17_boot_run reached RUNNING.
+ * WDK-free and polled.
+ *
+ * Original C written from the public Linux M5 backend at
+ * e50ba38b24140fc0751b811ea093c8f843bcec76 (drivers/gpu/drm/asahi/
+ * m5/resources/graphics_job.rs, graphics_queues.rs, graphics_usc.rs,
+ * graphics_memory.rs, parameter_buffer.rs, target_memory.rs,
+ * firmware_view.rs; m5/resources.rs; mmu/m5_context.rs; m5/live_boot.rs
+ * submit_application and install_graphics_queues; m5/command.rs
+ * translate_render_command; m5/drm.rs), dual-licensed, MIT option used.
+ * Record encodings come from agxw_g17_render.h and agxw_g17_sksm.h.
+ * See integration/agx-wddm-g17-job/README.md and FAILURE-MODEL.md.
+ *
+ * Sequence (Linux generation 1): user VM (owned 42/42 root, private empty
+ * upper root, non-global leaves) with the bundle's pages; translate the
+ * triangle UAPI values; claim context 5; USC pool, parameter buffer, target
+ * memory and compute storage at the J813-logged placements; job graph,
+ * signals, queue graph, job list, SKSM rings and their lower aliases; PB and
+ * UMA descriptor slots. Then (never unwound) install -> TTBAT[5] -> draw
+ * producer -> doorbell -> poll, read back and check the pixels.
+ *
+ * Every allocation is retained forever: nothing here frees or unmaps. Any
+ * failure after the descriptor tables are attached calls agxw_g17_boot_fault
+ * (both CPUs stopped, GFX then GFX1) and leaves every page in place.
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include "agxw_g17_boot.h"
+#include "agxw_g17_bundle.h"
+#include "agxw_g17_render.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#define AGXW_G17_JOB_CONTEXT 5u
+#define AGXW_G17_JOB_MAX_RUNS 64u
+#define AGXW_G17_JOB_JOURNAL 256u
+#define AGXW_G17_JOB_SNAPSHOTS 5u
+#define AGXW_G17_JOB_TRACE_MAGIC UINT32_C(0x4a373147) /* 'G17J' */
+#define AGXW_G17_JOB_TRACE_VERSION 1u
+
+/* What each allocation is for (diagnostics only; every one is retained). */
+enum agxw_g17_job_purpose {
+    AGXW_G17_JOB_MEM_ROOT = 0,      /* user root, private empty upper root */
+    AGXW_G17_JOB_MEM_BUNDLE = 1,    /* one contiguous run of bundle pages */
+    AGXW_G17_JOB_MEM_USC = 2,       /* USC directory, free list, blocks */
+    AGXW_G17_JOB_MEM_PARAMETER = 3, /* parameter buffer */
+    AGXW_G17_JOB_MEM_TARGET = 4,    /* target memory */
+    AGXW_G17_JOB_MEM_COMPUTE = 5,   /* compute storage (reserved) */
+    AGXW_G17_JOB_MEM_KERNEL = 6     /* job graph, signals, queues, SKSM rings */
+};
+
+/* Zeroed, physically contiguous, write-combined, never freed. */
+struct agxw_g17_job_memory {
+    uint8_t *cpu;
+    uint64_t physical; /* first 16 KiB page; the rest follow contiguously */
+    uint64_t bytes;
+};
+
+struct agxw_g17_job_ops {
+    void *context;
+    /* Return 0 and fill `out` with exactly `bytes` (a multiple of 16 KiB).
+     * Nonzero = refused; anything returned in `out` is kept, not freed. */
+    int (*allocate)(void *context, uint32_t purpose, uint64_t bytes,
+                    struct agxw_g17_job_memory *out);
+};
+
+/* The operator-armed digests. bundle_sha256 is checked before anything is
+ * allocated; success requires the read-back RGBA to hash to output_sha256
+ * (the J813 Linux hardware output: agxw_g17_triangle_rgba_sha256). */
+struct agxw_g17_job_expect {
+    uint8_t bundle_sha256[32];
+    uint8_t output_sha256[32];
+};
+
+enum agxw_g17_job_stage {
+    AGXW_G17_JOB_STAGE_NONE = 0,
+    AGXW_G17_JOB_STAGE_ADMIT,
+    AGXW_G17_JOB_STAGE_BUNDLE,
+    AGXW_G17_JOB_STAGE_USER_VM,
+    AGXW_G17_JOB_STAGE_USER_PAGES,
+    AGXW_G17_JOB_STAGE_TRANSLATE,
+    AGXW_G17_JOB_STAGE_CONTEXT,
+    AGXW_G17_JOB_STAGE_USC,
+    AGXW_G17_JOB_STAGE_PARAMETER_BUFFER,
+    AGXW_G17_JOB_STAGE_TARGET,
+    AGXW_G17_JOB_STAGE_COMPUTE_STORAGE,
+    AGXW_G17_JOB_STAGE_VALIDATE,
+    AGXW_G17_JOB_STAGE_JOB_GRAPH,
+    AGXW_G17_JOB_STAGE_QUEUES,
+    AGXW_G17_JOB_STAGE_ATTACH,
+    /* ---- published: failures from here fault the session ---- */
+    AGXW_G17_JOB_STAGE_INSTALL,
+    AGXW_G17_JOB_STAGE_INSTALL_POLL,
+    AGXW_G17_JOB_STAGE_PUBLISH,
+    AGXW_G17_JOB_STAGE_DRAW_POLL,
+    AGXW_G17_JOB_STAGE_READBACK,
+    AGXW_G17_JOB_STAGE_ORACLE,
+    AGXW_G17_JOB_STAGE_DONE
+};
+
+enum agxw_g17_job_result {
+    AGXW_G17_JOB_OK = 0,
+    AGXW_G17_JOB_ERR_ARGUMENT = -1,
+    AGXW_G17_JOB_ERR_STATE = -2,
+    AGXW_G17_JOB_ERR_BUNDLE = -3,
+    AGXW_G17_JOB_ERR_ALLOCATION = -4,
+    AGXW_G17_JOB_ERR_MAPPING = -5,
+    AGXW_G17_JOB_ERR_TRANSLATE = -6,
+    AGXW_G17_JOB_ERR_ENCODE = -7,
+    AGXW_G17_JOB_ERR_BUSY = -8,
+    AGXW_G17_JOB_ERR_TIMEOUT = -9,
+    AGXW_G17_JOB_ERR_FIRMWARE = -10, /* poll/send error; detail = boot status */
+    AGXW_G17_JOB_ERR_ORACLE = -11,
+    AGXW_G17_JOB_ERR_OUTPUT_HASH = -12
+};
+
+/* User-VM placements, in this order in agxw_g17_job_trace.placements. */
+enum agxw_g17_job_placement {
+    AGXW_G17_JOB_AT_USC_DIRECTORY = 0,
+    AGXW_G17_JOB_AT_USC_FREELIST,
+    AGXW_G17_JOB_AT_USC_BLOCK_FIRST,
+    AGXW_G17_JOB_AT_USC_BLOCK_LAST,
+    AGXW_G17_JOB_AT_PB_BLOCK0,
+    AGXW_G17_JOB_AT_PB_BLOCK1,
+    AGXW_G17_JOB_AT_PB_BLOCK2,
+    AGXW_G17_JOB_AT_PAGE_LIST,
+    AGXW_G17_JOB_AT_METRICS,
+    AGXW_G17_JOB_AT_SCENE,
+    AGXW_G17_JOB_AT_DISCARD,
+    AGXW_G17_JOB_AT_TARGET,
+    AGXW_G17_JOB_AT_HEAPMETA,
+    AGXW_G17_JOB_AT_TPC,
+    AGXW_G17_JOB_AT_DEFLAKE,
+    AGXW_G17_JOB_AT_TA_STATUS,
+    AGXW_G17_JOB_AT_FRAGMENT_STATUS,
+    AGXW_G17_JOB_AT_AUXILIARY,
+    AGXW_G17_JOB_AT_COMPUTE,
+    AGXW_G17_JOB_PLACEMENTS
+};
+
+/* Kernel object physical bases, in this order in kernel_physical. */
+enum agxw_g17_job_kernel_object {
+    AGXW_G17_JOB_K_GRAPH = 0,
+    AGXW_G17_JOB_K_SIGNALS,
+    AGXW_G17_JOB_K_QUEUES,
+    AGXW_G17_JOB_K_JOB_LIST,
+    AGXW_G17_JOB_K_ENTRIES_TA,
+    AGXW_G17_JOB_K_ENTRIES_FRAGMENT,
+    AGXW_G17_JOB_KERNEL_OBJECTS
+};
+
+/* Snapshot slots for the counter/registration arrays below. */
+enum agxw_g17_job_snapshot {
+    AGXW_G17_JOB_SNAP_BEFORE_INSTALL = 0,
+    AGXW_G17_JOB_SNAP_FIRST_INSTALL_POLL,
+    AGXW_G17_JOB_SNAP_INSTALLED,
+    AGXW_G17_JOB_SNAP_BEFORE_DRAW,
+    AGXW_G17_JOB_SNAP_FINAL
+};
+
+/* Fixed-width record for a registry blob. Counters: outer = CL_2 consumers
+ * A, B and host producer; inner = per stage (TA, fragment) pointers +0,
+ * +0x30, +0x40; progress = signals submitted, A10, B10, A11, B11. */
+struct agxw_g17_job_trace {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t stage;
+    uint32_t failed_stage; /* 0 when no failure */
+    int32_t status;        /* first failure (agxw_g17_job_result) */
+    uint64_t detail;
+    uint32_t published;
+    uint32_t faulted;
+    uint32_t retained;
+    uint32_t quarantined;
+    uint32_t context_id;
+    uint32_t bundle_pages;
+    uint32_t bundle_runs;
+    uint32_t user_mappings;
+    uint32_t kernel_mappings;
+    uint32_t doorbells;
+    uint32_t install_polls;
+    uint32_t draw_polls;
+    uint32_t outer_head;
+    uint32_t unsolicited; /* application-endpoint messages seen by role 0 */
+    uint32_t oracle_passed;
+    uint32_t output_matches;
+    uint32_t oracle[4]; /* foreground, background, unexpected, wrong */
+    uint32_t allocations;
+    uint32_t reserved0;
+    uint32_t outer[AGXW_G17_JOB_SNAPSHOTS][3];
+    uint32_t inner[AGXW_G17_JOB_SNAPSHOTS][6];
+    uint32_t progress[AGXW_G17_JOB_SNAPSHOTS][5];
+    uint32_t scheduler[2]; /* completed (+0xc), linked (+0x94), final */
+    uint32_t pb_descriptor[4];
+    uint64_t ttbat[2]; /* TTBAT[5] as published (ttb0, ttb1) */
+    uint64_t user_root;
+    uint64_t empty_root;
+    uint64_t allocated_bytes;
+    uint64_t placements[AGXW_G17_JOB_PLACEMENTS];
+    uint64_t kernel_physical[AGXW_G17_JOB_KERNEL_OBJECTS];
+    uint64_t registration[AGXW_G17_JOB_SNAPSHOTS][2][5];
+    uint64_t scheduler_pointer[AGXW_G17_JOB_SNAPSHOTS][2];
+    uint64_t control[AGXW_G17_JOB_SNAPSHOTS][2];
+    uint64_t uma_descriptor[4];
+    uint64_t job_list[2]; /* final */
+    uint64_t signalled[2]; /* final */
+    uint64_t unsolicited_message; /* last application-endpoint message */
+    uint8_t bundle_sha256[32];
+    uint8_t output_sha256[32];
+};
+
+/* A user-VM driver object: VA, size, trailing unmapped guard pages. */
+struct agxw_g17_job_object {
+    uint64_t va;
+    uint64_t bytes;
+    uint32_t guards;
+    uint32_t flags;  /* AGXW_G17_BUNDLE_RO / _RW for bundle runs, else RW */
+    uint32_t mapped; /* 1 once its leaves are in the user VM (never removed) */
+    uint32_t reserved;
+    struct agxw_g17_job_memory memory;
+};
+
+struct agxw_g17_job {
+    struct agxw_g17_job_ops ops;
+    struct agxw_g17_boot *boot;
+    const uint8_t *gfx_data;
+    struct agxw_kernel_uat_mapper user_mapper;
+    struct agxw_g17_job_memory user_root;
+    struct agxw_g17_job_memory empty_root;
+    struct ntasi_agx_uat_path_snapshot journal[AGXW_G17_JOB_JOURNAL];
+    uint64_t pages[AGXW_G17_JOB_JOURNAL];
+    struct agxw_g17_job_object runs[AGXW_G17_JOB_MAX_RUNS];
+    uint32_t run_count;
+    uint32_t context;
+    struct agxw_g17_job_object usc_directory, usc_freelist, usc_blocks[19];
+    struct agxw_g17_job_object pb_blocks[3], page_list, metrics, scene, discard;
+    struct agxw_g17_job_object target, tpc, deflake, ta_status, fragment_status, auxiliary;
+    struct agxw_g17_job_object compute;
+    uint64_t heapmeta_offset;
+    uint64_t compact_next, auxiliary_next;
+    struct agxw_g17_job_memory graph, signals, queues, job_list, entries[2];
+    struct agxw_g17_render_parameters parameters;
+    struct agxw_g17_render_controls controls;
+    uint64_t usc_required[2];
+    uint32_t outer_head;
+    uint8_t attempted;
+    uint8_t published;
+    uint8_t faulted;
+    uint8_t succeeded;
+    struct agxw_g17_job_trace trace;
+    uint8_t rgba[AGXW_G17_TRIANGLE_BYTES];
+};
+
+/* Linux J813 known answers (spec 5.1). */
+extern const uint8_t agxw_g17_triangle_bundle_sha256[32];
+extern const uint8_t agxw_g17_triangle_rgba_sha256[32];
+
+void agxw_g17_sha256(const uint8_t *data, size_t size, uint8_t out[32]);
+
+/* `job` must be zero-initialized by the caller and outlive the session.
+ * Requires boot->running (not faulted, not crashed). `gfx_data_view` is a
+ * read-only, uncached CPU view of the GFX firmware DATA region (0x134000
+ * bytes); it is only read. Returns 0 only when the job retired (outer
+ * [4,4,4], inner [[4,4,4],[4,4,4]], pair complete with 0xc00) and the
+ * read-back pixels in job->rgba pass the oracle and hash to
+ * expect->output_sha256. Returns an agxw_g17_job_result otherwise; after
+ * publication the session is faulted. Nothing is ever freed. */
+int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
+                              const struct agxw_g17_bundle *bundle,
+                              const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
+                              const struct agxw_g17_job_expect *expect);
+
+#if defined(__cplusplus)
+}
+#endif
+#endif

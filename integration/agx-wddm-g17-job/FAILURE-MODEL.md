@@ -61,3 +61,113 @@ inside the armed probe after the startup reached RUNNING.
 18. Report success without the pixel oracle (18,432 foreground, 47,104
     background, 0 unexpected, 0 wrong) and the RGBA SHA-256 matching the
     Linux hardware output.
+
+## Added while porting the runtime (2026-11-09)
+
+Written before `core/agxw_g17_job.c`, from a second reading of the same
+Linux sources. None of these relaxes an item above.
+
+Input and translation
+
+19. Check the bundle SHA-256 after allocating or mapping anything, or not at
+    all. The digest is checked first; a mismatch allocates nothing.
+20. Translate the triangle UAPI values differently from Linux
+    `translate_render_command` + drm.rs:331-359: keep the low three bits of a
+    program offset, drop `RSRC_SPEC_HI` high dwords while the flag is set,
+    keep the profile's `aux_fb_flags` 0x10c001 instead of 0x10c000, forget
+    `store_pipeline_2 = store_pipeline` (and the partial pair), leave a
+    non-zero Z/S stride, or accept a VDM stream, scissor, depth-bias array or
+    program that is not mapped in the user VM (`require_range`).
+
+User VM and context 5
+
+21. Let the driver-object placements drift from the J813 hardware log
+    (USC directory 0x11_0000_0000 and free list 0x11_0040_8000; PB blocks
+    0x10_0040_0000, 0x10_0048_8000, 0x10_0051_0000; page list 0x10_0059_8000;
+    metrics 0x10_005c_0000; scene 0x10_005d_0000; discard 0x10_005e_0000;
+    target 0x10_005f_0000; tpc 0x10_0060_0000; deflake 0x10_0061_0000;
+    status 0x10_0062_0000/0x10_0063_0000; aux 0x10_0064_0000). The compute
+    storage that e50ba38 reserves between the parameter buffer and the target
+    (absent in the logged kernel) must not move them: it goes after the
+    auxiliary page.
+22. Map anything into the application context's private upper root, or let
+    a kernel VA translate through context 5.
+23. Claim context 5 while TTBAT[5] is not empty (refuse before publication),
+    or overwrite a slot that became non-empty after install (publish must
+    refuse with BUSY, and that is after publication, so it faults).
+
+Kernel objects
+
+24. Map a new kernel object over an existing leaf instead of only absent
+    leaves, or keep a lower alias that does not translate to the same
+    physical page as its HIGH object; let the PB page-list/metrics firmware
+    aliases differ from the user-VM backing.
+25. Write the PB (slot 0) or UMA (slot 1) descriptor slot over non-zero
+    contents.
+
+Sequence
+
+26. Unwind instead of faulting when a precondition fails after the
+    descriptor tables are attached: Linux runs install inside its
+    never-unwind closure, so a pre-install outer/inner/progress/registration
+    mismatch, or a progress word that changed before the draw, stops both
+    CPUs.
+27. Publish the draw without clearing the accumulated `signalled` flags, so a
+    stale 0xc00 satisfies completion.
+28. Treat a doorbell send that cannot enter a full outbound FIFO as
+    retryable: it is after publication and faults.
+29. Write to the gfx-data view, or read it through a cached mapping without
+    invalidation.
+30. Poll generation 1 faster than once per millisecond (Linux met a
+    fragment-queue recovery doing so).
+
+Completion and output
+
+31. Accept completion while only the TA queue retired (fragment inner
+    counters behind), while the scheduler is still linked, or while the job
+    list still names the scheduler.
+32. Report success, or skip the fault, when a retired job's pixels fail the
+    oracle or the SHA-256: every failure after publication faults.
+33. Read the output before completion, or submit without first checking that
+    every GPU-visible output page still holds 0xa5.
+
+Lifetime
+
+34. Free or unmap any job memory (user roots and tables, bundle copies,
+    driver objects, kernel objects and aliases) after a refusal before
+    publication. The job is single-shot; its memory stays retained because
+    kernel mappings may already be visible to the running firmware.
+35. Accept a run on a faulted or crashed boot, or a second job on the same
+    boot (TTBAT[5] and the fixed kernel VAs are already taken).
+
+## Replay coverage
+
+`replay.c` drives the production job core against the startup model plus a
+firmware model and injects one fault per case. Item -> case:
+
+| Items | Cases |
+|---|---|
+| 1, 19 | bundle SHA-256 mismatch (nothing allocated) |
+| 2 | bundle-check (synthetic refusals), bundle page walk vs data |
+| 4, 22 | happy path: ctx 5, empty private upper root, kernel VA absent via ctx 5 |
+| 5 | happy path: every user leaf checked through TTBAT[5] |
+| 6, 21 | happy path: logged placements, guards unmapped, no overlap |
+| 7, 23 | ordering monitor; TTBAT[5] busy before claim; busy after install |
+| 8 | ordering monitor: TLBI after the last lower alias, before install |
+| 9, 20 | happy path: descriptors, SKSM entries, configs, kicks, queue state, tables compared byte for byte with an independent encoding from the logged values |
+| 10 | happy path: both queue states name one job list |
+| 11 | happy path: SKSM slots and items zero beyond the published ones |
+| 12, 26 | install never/no registration/bad control/wrong pointer; pre-existing registration; outer not zero; progress changed |
+| 13, 31 | no 0xc00, no report, wrong stamps, linked stuck, list not empty, fragment stuck |
+| 14 | recovery during install and draw, crash during install and draw, corrupt cursor |
+| 15 | happy path: unsolicited EP 0x20 message ignored |
+| 16, 34 | every case: nothing freed, mappings intact, stop order GFX then GFX1 |
+| 17, 35 | second run, run on a stopped boot |
+| 18, 32 | wrong pixels (oracle), off-by-one pixels (hash) |
+| 24 | second job on the same boot (fixed VAs taken) |
+| 27 | stale 0xc00 drained before the draw does not complete it |
+| 28 | outbound FIFO full at the install doorbell |
+| 29 | the job takes `const` gfx-data; the model checks its bytes are unchanged |
+| 30 | happy path: every job poll sleep is at least 1 ms |
+| 33 | happy path: model reads 0xa5 in every output page at the draw doorbell |
+| 34 | allocation failure, page-table allocation failure |

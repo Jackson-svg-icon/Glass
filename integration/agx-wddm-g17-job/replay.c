@@ -1,0 +1,1464 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Offline E2E replay of the production J813 G17 first-job runtime
+ * (drivers/AppleAgxWddm/core/agxw_g17_job.c) on top of the production startup
+ * core, against the startup model (integration/agx-wddm-g17-boot/replay.c,
+ * reused) extended with a 25G76 job firmware model.
+ *
+ * The firmware model knows only the spec and the J813 2026-09-12 hardware log.
+ * It walks TTBAT[0], TTBAT[1] and TTBAT[5] itself to read what the firmware
+ * would read (descriptors, queue states, SKSM entries, kicks, user pages),
+ * checks it against independently derived values, enforces the Linux
+ * ordering (FAILURE-MODEL.md), simulates install and draw completion the way
+ * the log shows, writes the output pixels through the user-VM walk, and
+ * injects one fault per case.
+ *
+ * usage: replay <output-directory> [bundle.bin [linux-output.rgba]]
+ * The private bundle is read from its path and never copied. Without it a
+ * synthetic bundle (no captured data) is generated and written to the output
+ * directory for hashing.
+ */
+#define AGXW_G17_BOOT_MODEL_ONLY 1
+#include "../agx-wddm-g17-boot/replay.c"
+#include "agxw_g17_job.h"
+#include "agxw_g17_sksm.h"
+
+/* ---- Expected values (spec sections 2.2-2.6, 5.1; J813 log 2026-09-12) --------------- */
+#define X_CTX 5
+#define X_JOB_HIGH UINT64_C(0xfffffc20c1000000)
+#define X_JOB_LOW UINT64_C(0x7000300000)
+#define X_SIGNALS UINT64_C(0xfffffc20c1080000)
+#define X_PAGE_LIST_HIGH UINT64_C(0xfffffc20c1040000)
+#define X_METRICS_HIGH UINT64_C(0xfffffc20c1060000)
+#define X_QUEUE_HIGH UINT64_C(0xfffffc20c0000000)
+#define X_JOB_LIST UINT64_C(0xfffffc20c0020000)
+#define X_CONTROL (X_QUEUE_HIGH + 0x18000)
+#define X_ENTRY_HIGH UINT64_C(0xfffffc2000390000)
+#define X_ENTRY_LOW UINT64_C(0x70005f0000)
+#define X_PB_TABLE UINT64_C(0xfffffc20015e0000)
+#define X_UMA_TABLE UINT64_C(0xfffffc20015e8000)
+#define X_RING (SHARED_VA + 0x19dc0)
+#define X_DOORBELL UINT64_C(0x008300000000000a)
+#define X_UNSOLICITED UINT64_C(0x0042000000000000)
+#define X_PIXELS UINT64_C(0x10000058000)
+#define X_LEAF_RW UINT64_C(0x00C0000000000C8B)
+#define X_LEAF_RO UINT64_C(0x0080000000000C8B)
+#define X_LEAF_PRIV UINT64_C(0x00C0000000000443)
+#define X_LEAF_SHARED UINT64_C(0x00C000000000044B)
+#define X_USC_DIR UINT64_C(0x1100000000)
+#define X_FREELIST UINT64_C(0x1100408000)
+#define X_PAGE_LIST UINT64_C(0x1000598000)
+#define X_METRICS UINT64_C(0x10005c0000)
+#define X_SCENE UINT64_C(0x10005d0000)
+#define X_DISCARD UINT64_C(0x10005e0000)
+#define X_TARGET UINT64_C(0x10005f0000)
+#define X_TPC UINT64_C(0x1000600000)
+#define X_DEFLAKE UINT64_C(0x1000610000)
+#define X_TA_STATUS UINT64_C(0x1000620000)
+#define X_FRAGMENT_STATUS UINT64_C(0x1000630000)
+#define X_AUX UINT64_C(0x1000640000)
+static const uint64_t x_pb_blocks[3] = {UINT64_C(0x1000400000), UINT64_C(0x1000488000),
+                                        UINT64_C(0x1000510000)};
+/* Allocator rule [COMPUTED], not logged: first USC block, compute storage. */
+#define X_USC_BLOCK0 UINT64_C(0x1100410000)
+#define X_USC_BLOCK_STRIDE UINT64_C(0x208000)
+#define X_COMPUTE UINT64_C(0x1000650000)
+static const uint64_t x_logged_slots[2][5] = {
+    {1, UINT64_C(0xfffffc2000390000), UINT64_C(0x70005f0000), UINT64_C(0x400000000), 0},
+    {1, UINT64_C(0xfffffc20003b0000), UINT64_C(0x7000610000), UINT64_C(0x400000000), 1}};
+static const uint64_t x_event_payload[5] = {0xc00, 0, UINT64_C(0x534b54524b430000),
+                                            UINT64_C(0x534b54524b434154),
+                                            UINT64_C(0x534b54524b434154)};
+
+/* ---- Job firmware model state ------------------------------------------------------------ */
+struct jknobs
+{
+    int install_never, install_no_registration, install_bad_control, install_wrong_pointer,
+        registration_preexisting, outer_nonzero, progress_changed, recovery_install,
+        crash_install, fifo_full_install, ttbat_busy_before, ttbat_busy_after_install,
+        recovery_draw, crash_draw, corrupt_cursor_draw, no_c00, no_report, stale_c00,
+        wrong_stamps, linked_stuck, list_not_empty, fragment_stuck, wrong_pixels, off_by_one,
+        table_fail, pb_slot_busy, alloc_fail_at;
+};
+static struct
+{
+    struct jknobs k;
+    int verbose, running, doorbells, installed, draw_doorbell, completed;
+    int install_countdown, draw_countdown, short_sleeps, sleeps, allocations, table_allocs;
+    int lower_tlbi_seen, ttbat_tlbi_seen, ttbat_tlbi_installed;
+    uint32_t ttbat_tlbi_ptr[2], ttbat_tlbi_producer;
+    int a5_at_draw;
+    uint8_t *gfx, *gfx_shadow;
+    const uint8_t *pixels, *captured_deflake;
+    const struct agxw_g17_bundle *bundle;
+} jm;
+
+static void expect(int ok, const char *fmt, ...)
+{
+    char text[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    if (jm.verbose)
+        check(ok, "model: %s", text);
+    else if (!ok)
+        violation("%s", text);
+}
+
+/* The firmware's own translation: TTBAT[ctx] half chosen by the VA. */
+static int xwalk(int ctx, uint64_t va, uint64_t *pa, uint64_t *pte)
+{
+    uint64_t t = ld64(m.ttbs, (size_t)ctx * 16 + (va >= VA_UPPER ? 8 : 0));
+    if ((t & 1) == 0)
+        return -9;
+    return walk(t & PA_MASK, va, pa, pte);
+}
+static int xread(int ctx, uint64_t va, void *buf, size_t n)
+{
+    uint8_t *out = buf;
+    while (n)
+    {
+        uint64_t pa, pte;
+        size_t chunk = (size_t)(PAGE - (va & (PAGE - 1)));
+        uint8_t *cpu;
+        if (chunk > n)
+            chunk = n;
+        if (xwalk(ctx, va, &pa, &pte) || !(cpu = pa_cpu(pa)))
+            return -1;
+        memcpy(out, cpu, chunk);
+        out += chunk, va += chunk, n -= chunk;
+    }
+    return 0;
+}
+static int xwrite(int ctx, uint64_t va, const void *buf, size_t n)
+{
+    const uint8_t *in = buf;
+    while (n)
+    {
+        uint64_t pa, pte;
+        size_t chunk = (size_t)(PAGE - (va & (PAGE - 1)));
+        uint8_t *cpu;
+        if (chunk > n)
+            chunk = n;
+        if (xwalk(ctx, va, &pa, &pte) || !(cpu = pa_cpu(pa)))
+            return -1;
+        memcpy(cpu, in, chunk);
+        in += chunk, va += chunk, n -= chunk;
+    }
+    return 0;
+}
+static uint32_t k32(uint64_t va)
+{
+    uint32_t v = 0xdeadbeef;
+    xread(0, va, &v, 4);
+    return v;
+}
+static uint64_t k64(uint64_t va)
+{
+    uint64_t v = UINT64_C(0xdeadbeefdeadbeef);
+    xread(0, va, &v, 8);
+    return v;
+}
+static void kput32(uint64_t va, uint32_t v)
+{
+    if (xwrite(0, va, &v, 4))
+        violation("firmware write %llx unmapped", (unsigned long long)va);
+}
+static void kput64(uint64_t va, uint64_t v)
+{
+    if (xwrite(0, va, &v, 8))
+        violation("firmware write %llx unmapped", (unsigned long long)va);
+}
+static int leaves(int ctx, uint64_t va, uint32_t pages, uint64_t flags)
+{
+    for (uint32_t i = 0; i < pages; i++)
+    {
+        uint64_t pa, pte;
+        if (xwalk(ctx, va + (uint64_t)i * PAGE, &pa, &pte) || (pte & ~PA_MASK) != flags)
+            return 0;
+    }
+    return 1;
+}
+static int same_pa(int ca, uint64_t a, int cb, uint64_t b, uint32_t pages)
+{
+    for (uint32_t i = 0; i < pages; i++)
+    {
+        uint64_t pa, pb, pte;
+        if (xwalk(ca, a + (uint64_t)i * PAGE, &pa, &pte) ||
+            xwalk(cb, b + (uint64_t)i * PAGE, &pb, &pte) || pa != pb)
+            return 0;
+    }
+    return 1;
+}
+static int unmapped(int ctx, uint64_t va)
+{
+    uint64_t pa, pte;
+    return xwalk(ctx, va, &pa, &pte) != 0;
+}
+static int region_equals(int ctx, uint64_t va, const uint8_t *want, size_t n)
+{
+    uint8_t *got = malloc(n);
+    int ok = got && xread(ctx, va, got, n) == 0 && memcmp(got, want, n) == 0;
+    free(got);
+    return ok;
+}
+static int region_is(int ctx, uint64_t va, size_t n, uint8_t value)
+{
+    uint8_t *got = malloc(n);
+    int ok = got && xread(ctx, va, got, n) == 0;
+    for (size_t i = 0; ok && i < n; i++)
+        ok = got[i] == value;
+    free(got);
+    return ok;
+}
+
+static uint32_t outer_word(int i)
+{
+    return k32(PRIVATE_VA + 0x240 + (uint64_t)i * 0x10);
+}
+static uint32_t pointer_word(int s, uint32_t off)
+{
+    return k32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000) + off);
+}
+
+/* ---- Independent expected encodings ------------------------------------------------------ */
+
+/* triangle_parameters + translate (5.1 UAPI) + drm.rs adjustments + from_memory
+ * overrides, written as final values with the LOGGED placements. */
+static void x_parameters(struct agxw_g17_render_parameters *p, struct agxw_g17_render_controls *c)
+{
+    agxw_g17_source_rsrc8(p);
+    p->width = 256, p->height = 256, p->layers = 1, p->utile_width = 32, p->utile_height = 32;
+    p->context_base = UINT64_C(0x1000000000);
+    p->encoder = UINT64_C(0x1000018000);
+    p->utile_config = 0xa000, p->multisample_control = 0x88, p->ppp_control = 0x202;
+    p->tib_blocks = 0, p->tile_config = 0x10280, p->process_empty_tiles = 1;
+    p->depth_dimensions = p->depth_buffer = p->depth_aux_buffer = p->depth_stride = 0;
+    p->depth_aux_stride = p->stencil_buffer = p->stencil_aux_buffer = 0;
+    p->stencil_stride = p->stencil_aux_stride = p->depth_flags = p->partial_depth_flags = 0;
+    p->occlusion_query_base = 0, p->sampler_array = 0, p->sampler_count = 0;
+    p->scissor_array = UINT64_C(0x10000180000), p->depth_bias_array = UINT64_C(0x100002d8000);
+    p->merge_upper_x_bits = p->merge_upper_y_bits = 0x3bddb3d9;
+    p->depth_clear_value_bits = 0x3f800000, p->stencil_clear_value = 0;
+    p->load_pipeline_bind = UINT64_C(0xffff800000000040), p->load_pipeline = UINT64_C(0x10000170200);
+    p->store_pipeline_bind = 0, p->store_pipeline = UINT64_C(0x10000170400);
+    p->partial_load_pipeline_bind = UINT64_C(0xffff800000000040);
+    p->partial_load_pipeline = UINT64_C(0x10000170000);
+    p->partial_store_pipeline_bind = 0, p->partial_store_pipeline = UINT64_C(0x10000170400);
+    p->aux_fb_flags = 0x10c000, p->aux_fb_page_count = 0x100000;
+    p->lifecycle = UINT64_C(0x4089f4c0508e74d), p->fragment_lifecycle = UINT64_C(0x4089f4c0508e74c);
+    p->absolute_pointers = 0;
+    p->tilemap = X_TARGET, p->heapmeta = X_TARGET + 0x1000, p->tpc = X_TPC;
+    p->deflake_3 = X_DEFLAKE, p->deflake_2 = X_DEFLAKE + 0x40, p->deflake_1 = X_DEFLAKE + 0x340;
+    p->ta_status = X_TA_STATUS, p->fragment_status = X_FRAGMENT_STATUS, p->aux_fb = X_AUX;
+    p->cycle = X_SCENE - UINT64_C(0x1000000000) + 0x40;
+    p->record_index = (X_METRICS + 0x40 - UINT64_C(0x1000000000)) | 1;
+    p->ta_hardware_buffer_id = 0, p->usc_flist_hardware_buffer_id = 1;
+    p->ta_timestamp_start = p->fragment_timestamp_start = X_JOB_HIGH + 0x38000;
+    p->ta_timestamp_end = p->fragment_timestamp_end = X_JOB_HIGH + 0x38008;
+    memset(c, 0, sizeof(*c));
+    c->ta = (struct agxw_g17_stage_controls){0x4054b, UINT64_C(0x200000001), 0xc6, 0x300};
+    c->fragment = (struct agxw_g17_stage_controls){0x104054b, UINT64_C(0x200000001), 0xce, 0x300};
+    c->ta_tile_control = 0x10c08860, c->ta_dispatch_control = 0x700;
+    c->fragment_raster_control = UINT64_C(0x200000ff0200);
+    c->fragment_tile_flags = UINT64_C(0x200003717f), c->partial_tile_flags = 0x200000;
+    c->store_pipeline_2 = c->partial_store_pipeline_2 = UINT64_C(0x10000170400);
+}
+
+/* TA (0x9c0) at +0 and fragment (0x2240) at +0x4000 of an 0x8000 buffer. */
+static int x_descriptors(uint8_t *d)
+{
+    struct agxw_g17_render_parameters p;
+    struct agxw_g17_render_controls c;
+    struct agxw_g17_descriptor_objects o = {X_JOB_HIGH + 0x8000, X_JOB_HIGH + 0xc000,
+                                            X_JOB_HIGH + 0x30080, X_JOB_HIGH + 0x32800};
+    struct agxw_g17_descriptor_metadata md = {X_CTX, 0, 0, 0, 1};
+    struct agxw_g17_usc_state ta = {X_JOB_HIGH + 0x1c000, 0x7d4000, 0x2600000, X_JOB_HIGH + 0x24000};
+    struct agxw_g17_usc_state fr = {X_JOB_HIGH + 0x1c000, 0x934000, 0x2600000, X_JOB_HIGH + 0x24040};
+    uint8_t *f = d + 0x4000;
+    x_parameters(&p, &c);
+    memset(d, 0, 0x8000);
+    if (agxw_g17_build_ta_descriptor_base(&p, &c, &o, &md, X_JOB_LOW, d, 0x9c0) ||
+        (md.submit_sequence = 0,
+         agxw_g17_build_fragment_descriptor_base(&p, &c, &o, &md, X_JOB_LOW + 0x4000, f, 0x2240)) ||
+        agxw_g17_apply_usc_submission_state(d, 0x4000, f, 0x4000, &ta, &fr))
+        return -1;
+    /* graphics_job.rs encode_descriptors overrides (spec 2.4). */
+    st32(d, 0x79c, 11), st64(d, 0x7a0, 0x100), st64(d, 0x7a8, 1), d[0x7b0] = d[0x7b1] = 1;
+    st64(d, 0x8a6, X_SIGNALS + 0x4000 + 40), st64(d, 0x8ae, X_SIGNALS + 0x8000 + 40);
+    st32(d, 0x8b6, 0x100), st32(d, 0x8ba, 10), st64(d, 0x8c6, (UINT64_C(1) << 40) | 1);
+    d[0x789] = 8, d[0x85f] = 7, st32(d, 0x892, 0), d[0x932] = 0;
+    st64(f, 0x2140, X_SIGNALS + 0x4000 + 44), st64(f, 0x2148, X_SIGNALS + 0x8000 + 44);
+    st32(f, 0x2150, 0x100), st32(f, 0x2154, 11), st32(f, 0x215c, 0);
+    st64(f, 0x2160, (UINT64_C(1) << 40) | 1), st32(f, 0x1fb0, 8), f[0x21cc] = 0, f[0x222d] = 0;
+    return 0;
+}
+
+static int x_entry(int s, struct agxw_g17_sksm_prepared *out)
+{
+    struct agxw_g17_sksm_queue q = {(uint8_t)(10 + s), 2, 1, 0, 0, 0};
+    struct agxw_g17_sksm_dependency dep = {10, 1, 1};
+    struct agxw_g17_sksm_operands o;
+    uint64_t low = X_JOB_LOW + (s ? 0x4000 : 0);
+    memset(&o, 0, sizeof(o));
+    o.barriers = s ? &dep : NULL, o.barrier_count = s ? 1 : 0, o.implicit_dependency_type = 1;
+    o.payload[0] = X_JOB_HIGH + (s ? 0x4000 : 0), o.payload[1] = X_QUEUE_HIGH + (10 + s) * 0xc0;
+    o.qos_byte_32 = 3, o.qos_class_40 = s ? 24 : 12, o.qos_word_48 = 0xffff;
+    if (!s)
+        o.rce[0] = (struct agxw_g17_sksm_rce){low + 0x60, 79};
+    else
+    {
+        o.rce[0] = (struct agxw_g17_sksm_rce){low + 0xa0, 87};
+        o.rce[1] = (struct agxw_g17_sksm_rce){low + 0x7c0, 18};
+        o.rce[2] = (struct agxw_g17_sksm_rce){low + 0xee0, 25};
+        o.rce[3] = (struct agxw_g17_sksm_rce){low + 0x1600, 12};
+    }
+    o.auxiliary = UINT64_C(0x3fffffffffffff);
+    return agxw_g17_prepare_sksm_entry(&q, &o, out);
+}
+
+static int x_configs(int s, uint8_t install[0x86], uint8_t runtime[0x86], uint8_t kick[21])
+{
+    struct agxw_g17_channel_config c = {0};
+    struct agxw_g17_parameter_buffer_event pb = {X_JOB_HIGH + 0xc000, 1, 0, 0};
+    uint64_t zero = 0;
+    c.ring_low = X_ENTRY_LOW + (uint64_t)s * 0x20000, c.ring_high = X_ENTRY_HIGH + (uint64_t)s * 0x20000;
+    c.queue_id = (uint8_t)(10 + s), c.priority = 2, c.install_queue = 1, c.gpu_context = X_CTX;
+    c.channel_control = X_CONTROL, c.update_scheduler = 1, c.channel_stamp_index = (uint32_t)s;
+    if (agxw_g17_encode_channel_config_for(&c, (uint32_t)s, 2, NULL, NULL, install))
+        return -1;
+    c.install_queue = 0, c.has_event = 1;
+    c.event = (struct agxw_g17_channel_event){X_JOB_HIGH + 0x1c000, 1, 1};
+    c.update_scheduler = 0, c.update_context = 1, c.owner_context = 1;
+    if (agxw_g17_encode_channel_config_for(&c, (uint32_t)s, 2, &zero, s ? NULL : &pb, runtime))
+        return -1;
+    return agxw_g17_encode_sksm_add_kicks_for(s ? AGXW_G17_DATA_MASTER_FRAGMENT
+                                                : AGXW_G17_DATA_MASTER_TILING,
+                                              (uint8_t)(10 + s), 2, 1, 1, kick);
+}
+
+/* ---- Firmware: install ------------------------------------------------------------------- */
+
+static int lower_aliases_mapped(void)
+{
+    return leaves(0, X_JOB_LOW, 16, X_LEAF_RW) && leaves(0, X_ENTRY_LOW, 16, X_LEAF_RW);
+}
+
+static void fw_check_install(void)
+{
+    static const uint32_t ptr[2] = {0x4000, 0xc000}, items[2] = {0x8000, 0x10000},
+                          cfg[2] = {0xa800, 0x12800};
+    uint8_t want[0x8000], got[0x2240];
+    expect(ld64(m.ttbs, X_CTX * 16) == 0 && ld64(m.ttbs, X_CTX * 16 + 8) == 0,
+           "install doorbell: TTBAT[5] still empty (published only after install)");
+    expect(pointer_word(0, 0x40) == 1 && pointer_word(1, 0x40) == 1,
+           "install doorbell: both host producers +0x40 == 1 (draw not yet published)");
+    expect(outer_word(2) == 2 && outer_word(0) == 0 && outer_word(1) == 0,
+           "install doorbell: CL_2 producer 2, consumers 0");
+    for (int s = 0; s < 2; s++)
+    {
+        uint8_t r[24], w[24] = {0};
+        st64(w, 8, X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0), st32(w, 16, 2);
+        w[20] = 1, w[22] = (uint8_t)(10 + s), w[23] = 1;
+        expect(xread(0, X_RING + (uint64_t)s * 24, r, 24) == 0 && !memcmp(r, w, 24),
+               "install record %d: queue state %llx, 2, inner head 1, qid %d, 1", s,
+               (unsigned long long)(X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0), 10 + s);
+    }
+    expect(lower_aliases_mapped() && m.tlbi && jm.lower_tlbi_seen,
+           "lower aliases (job graph, both SKSM rings) GPU_SHARED_RW non-global, TLBI after mapping");
+    expect(same_pa(0, X_JOB_HIGH, 0, X_JOB_LOW, 16) && same_pa(0, X_JOB_HIGH, 1, X_JOB_LOW, 16) &&
+               same_pa(0, X_ENTRY_HIGH, 0, X_ENTRY_LOW, 16) &&
+               same_pa(0, X_ENTRY_HIGH, 1, X_ENTRY_LOW, 16),
+           "HIGH and LOW (contexts 0 and 1) translate to the same pages");
+    expect(leaves(0, X_JOB_HIGH, 16, X_LEAF_PRIV) && leaves(0, X_SIGNALS, 3, X_LEAF_SHARED) &&
+               leaves(0, X_QUEUE_HIGH, 8, X_LEAF_PRIV) && leaves(0, X_JOB_LIST, 1, X_LEAF_SHARED) &&
+               leaves(0, X_ENTRY_HIGH, 16, X_LEAF_PRIV) &&
+               leaves(0, X_PAGE_LIST_HIGH, 7, X_LEAF_SHARED) &&
+               leaves(0, X_METRICS_HIGH, 1, X_LEAF_SHARED),
+           "kernel objects global: FW_PRIV_RW ...0443 (graph, queues, rings), FW_SHARED_RW ...044B");
+    for (int s = 0; s < 2; s++)
+    {
+        uint8_t qs[0xc0], inst[0x86], run[0x86], kick[21], b[0xc0];
+        struct agxw_g17_channel_state_reset_values v = {
+            X_QUEUE_HIGH + ptr[s], X_QUEUE_HIGH + items[s], X_JOB_LIST, 0, X_CONTROL};
+        uint64_t item[4] = {X_QUEUE_HIGH + cfg[s], X_JOB_HIGH + (s ? 0x4000 : 0),
+                            X_QUEUE_HIGH + cfg[s] + 0x100, X_QUEUE_HIGH + cfg[s] + 0x200};
+        int zero_items = 1;
+        agxw_g17_encode_channel_state_reset(&v, qs);
+        st32(qs, 0x28, 2), st32(qs, 0x2c, 2), st32(qs, 0x40, 2), qs[0x36] = qs[0x37] = 0xff;
+        expect(region_equals(0, X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0, qs, 0xc0),
+               "queue %d state: 25G76 reset + 0x28/0x2c/0x40 = 2, 0x36..0x38 = 0xff", 10 + s);
+        expect(k64(X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0 + 0x10) == X_JOB_LIST,
+               "queue %d state +0x10 names the one shared job list", 10 + s);
+        expect(pointer_word(s, 0) == 0 && pointer_word(s, 0x30) == 0 &&
+                   pointer_word(s, 0x50) == 0xffffffffu && pointer_word(s, 0x60) == 0x500,
+               "queue %d pointers: consumers 0, +0x50 0xffffffff, +0x60 0x500", 10 + s);
+        for (int i = 0; i < 4; i++)
+            zero_items &= k64(X_QUEUE_HIGH + items[s] + (uint64_t)i * 8) == item[i];
+        for (int i = 4; i < 0x500 && zero_items; i++)
+            zero_items &= k64(X_QUEUE_HIGH + items[s] + (uint64_t)i * 8) == 0;
+        expect(zero_items, "queue %d items [CONFIG, descriptor, CONFIG+0x100, CONFIG+0x200], rest zero",
+               10 + s);
+        expect(x_configs(s, inst, run, kick) == 0 &&
+                   region_equals(0, X_QUEUE_HIGH + cfg[s], inst, 0x86) &&
+                   region_equals(0, X_QUEUE_HIGH + cfg[s] + 0x100, run, 0x86) &&
+                   region_equals(0, X_QUEUE_HIGH + cfg[s] + 0x200, kick, 21),
+               "queue %d install config, runtime config and tag-14 kick byte-exact", 10 + s);
+        xread(0, X_QUEUE_HIGH + cfg[s], b, 0x86);
+        expect(ld32(b, 0) == 15 && (b[0x18] | b[0x19] << 8) == 10 + s && ld32(b, 0x32) == X_CTX &&
+                   ld32(b, 0x1a) == 1,
+               "queue %d install config: tag 15, queue id, gpu context 5, install 1", 10 + s);
+        xread(0, X_QUEUE_HIGH + cfg[s] + 0x200, b, 21);
+        expect(ld32(b, 0) == 14 && (b[4] | b[5] << 8) == 10 + s && (b[6] | b[7] << 8) == 1 &&
+                   b[8] == 2 && ld64(b, 9) == 1 && ld32(b, 17) == (uint32_t)s,
+               "queue %d kick: tag 14, count 1, priority 2, first stamp 1, data master %d", 10 + s, s);
+    }
+    {
+        uint8_t c[0x40];
+        xread(0, X_CONTROL, c, sizeof(c));
+        expect(c[0] == 0xff && c[1] == 0xff && c[5] == 1 && c[0x26] == 2 && c[0x33] == 0xff &&
+                   ld32(c, 0) == 0xffff && ld64(c, 0x12) == 0,
+               "shared control bytes 0xff,0xff,+5 1,+0x26 2,+0x33 0xff");
+        expect(k64(X_JOB_LIST) == 0 && k64(X_JOB_LIST + 8) == X_JOB_LIST,
+               "job list [0, self]");
+    }
+    for (int s = 0; s < 2; s++)
+    {
+        struct agxw_g17_sksm_prepared e;
+        uint64_t high = X_ENTRY_HIGH + (uint64_t)s * 0x20000, low = X_ENTRY_LOW + (uint64_t)s * 0x20000;
+        expect(x_entry(s, &e) == 0 && e.offset == 0x200 && region_equals(0, high + 0x200, e.bytes, 0x200) &&
+                   region_equals(1, low + 0x200, e.bytes, 0x200),
+               "SKSM ring %d entry for stamp 1 at +0x200 byte-exact via HIGH and LOW", 10 + s);
+        expect(k64(high + 0x200) == (s ? UINT64_C(0x10002c0000000004) : UINT64_C(0x1000280000000004)) &&
+                   k64(high + 0x210) == X_JOB_HIGH + (s ? 0x4000 : 0) &&
+                   k64(high + 0x218) == X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0,
+               "SKSM ring %d header %s, descriptor and queue-state pointers", 10 + s,
+               s ? "0x10002c0000000004" : "0x1000280000000004");
+        expect(region_is(0, high, 0x200, 0) && region_is(0, high + 0x400, 0x20000 - 0x400, 0),
+               "SKSM ring %d: every other slot zero (first use)", 10 + s);
+    }
+    {
+        uint8_t t[0x20];
+        static const uint32_t pb[4] = {0x00059800, 0x30, 0, 0};
+        xread(0, X_PB_TABLE, t, 16);
+        expect(!memcmp(t, pb, 16), "PB descriptor slot 0 = [0x59800, 0x30, 0, 0]");
+        xread(0, X_UMA_TABLE + 0x20, t, 32);
+        expect(ld64(t, 0) == (X_USC_DIR >> 7) && ld64(t, 8) == (UINT64_C(0x2600) << 32) &&
+                   ld64(t, 16) == ((UINT64_C(0x80000) << 32) | 0x2600) && ld64(t, 24) == 0,
+               "UMA descriptor slot 1 = [dir>>7, 0x2600<<32, 0x80000<<32|0x2600, 0]");
+    }
+    expect(x_descriptors(want) == 0 && xread(0, X_JOB_HIGH, got, 0x9c0) == 0 &&
+               !memcmp(got, want, 0x9c0),
+           "TA descriptor (0x9c0) byte-exact against the logged-placement encoding");
+    expect(xread(0, X_JOB_HIGH + 0x4000, got, 0x2240) == 0 && !memcmp(got, want + 0x4000, 0x2240),
+           "fragment descriptor (0x2240) byte-exact against the logged-placement encoding");
+    expect(k32(X_JOB_HIGH + 0xc) == X_CTX && k64(X_JOB_HIGH + 0x10) == X_JOB_HIGH + 0x8000 &&
+               k64(X_JOB_HIGH + 0x760) == X_JOB_LOW + 0x60 &&
+               k32(X_JOB_HIGH + 0x768) == ((82u * 12u) << 16 | 82u) &&
+               k64(X_JOB_HIGH + 0x7a0) == 0x100 && k32(X_JOB_HIGH + 0x8b6) == 0x100 &&
+               k32(X_JOB_HIGH + 0x8ba) == 10 && k64(X_JOB_HIGH + 0x93d) == 0x7d4000 &&
+               k64(X_JOB_HIGH + 0x788) == 0x800,
+           "TA fields: context 5, scheduler, LOW+0x60, 82 registers, stamp 0x100, queue 10, USC 0x7d4000");
+    expect(k32(X_JOB_HIGH + 0x4000 + 0xc) == X_CTX && k64(X_JOB_HIGH + 0x4000 + 0x7a0) == X_JOB_LOW + 0x40a0 &&
+               k64(X_JOB_HIGH + 0x4000 + 0xec0) == X_JOB_LOW + 0x47c0 &&
+               k64(X_JOB_HIGH + 0x4000 + 0x15e0) == X_JOB_LOW + 0x4ee0 &&
+               k64(X_JOB_HIGH + 0x4000 + 0x1d00) == X_JOB_LOW + 0x5600 &&
+               k32(X_JOB_HIGH + 0x4000 + 0x2150) == 0x100 && k32(X_JOB_HIGH + 0x4000 + 0x2154) == 11 &&
+               k64(X_JOB_HIGH + 0x4000 + 0x21d7) == 0x934000,
+           "fragment fields: context 5, four LOW program pointers, stamp 0x100, queue 11, USC 0x934000");
+    {
+        int found = 0;
+        for (int i = 0; i < 82; i++)
+            if (k32(X_JOB_HIGH + 0x60 + (uint64_t)i * 12) == 0x1c880 &&
+                k64(X_JOB_HIGH + 0x64 + (uint64_t)i * 12) == 0x18000)
+                found = 1;
+        expect(found, "TA register 0x1c880 = vdm_base - 0x10_0000_0000 = 0x18000");
+    }
+    expect(k64(X_JOB_HIGH + 0x8000) == X_SIGNALS && k32(X_JOB_HIGH + 0x8010) == 0x50 &&
+               k32(X_SIGNALS) == 2 && k32(X_JOB_HIGH + 0x8000 + 0xc) == 0 &&
+               k32(X_JOB_HIGH + 0x8000 + 0x94) == 0,
+           "scheduler [signals, +0x10 0x50], submitted total 2");
+    {
+        static const uint32_t pm32[9][2] = {{0xc, 0},     {0x30, 0x1c000}, {0x34, 48},
+                                            {0x38, 1650}, {0x3c, 3},       {0x54, 47},
+                                            {0x58, 0x80000}, {0x7c, 26400}, {0x80, 8800}};
+        int ok = 1;
+        for (int i = 0; i < 9; i++)
+            ok &= k32(X_JOB_HIGH + 0xc000 + pm32[i][0]) == pm32[i][1];
+        ok &= k64(X_JOB_HIGH + 0xc020) == X_PAGE_LIST_HIGH && k64(X_JOB_HIGH + 0xc028) == X_PAGE_LIST &&
+              k64(X_JOB_HIGH + 0xc044) == X_JOB_HIGH + 0x18000 &&
+              k64(X_JOB_HIGH + 0xc04c) == X_JOB_HIGH + 0x10000 &&
+              k64(X_JOB_HIGH + 0xc064) == X_JOB_HIGH + 0x14000 &&
+              k64(X_JOB_HIGH + 0xc084) == X_DISCARD - UINT64_C(0x1000000000);
+        for (int b = 0; b < 3; b++)
+            ok &= k32(X_JOB_HIGH + 0x18000 + (uint64_t)b * 8) ==
+                  (uint32_t)((x_pb_blocks[b] - UINT64_C(0x1000000000)) >> 15);
+        ok &= k32(X_JOB_HIGH + 0x10000) == 3 && k32(X_JOB_HIGH + 0x10004) == 3 &&
+              k32(X_JOB_HIGH + 0x10060) == 1 && k32(X_JOB_HIGH + 0x14000) == 1;
+        expect(ok, "PM state, PM blocks, PM shared/counter as spec 2.3 for the logged placements");
+    }
+    expect(k64(X_JOB_HIGH + 0x30080) == X_METRICS + 0x40 && k64(X_JOB_HIGH + 0x30088) == X_METRICS_HIGH + 0x40 &&
+               k64(X_JOB_HIGH + 0x300a8) == X_SCENE - UINT64_C(0x1000000000) + 0x40 &&
+               k64(X_JOB_HIGH + 0x300c0) == X_JOB_HIGH + 0x10040 && k64(X_JOB_HIGH + 0x300cc) == 1,
+           "scene 1: metrics, metrics alias, cycle, PM shared+0x40, +0x4c = 1");
+    {
+        static const uint32_t owner[10][2] = {{0, 1},       {8, 1},          {0x10, 2},
+                                              {0x1c, 0x80000}, {0x24, 0x2600}, {0x2c, 0x2600},
+                                              {0x40, 4},    {0x48, 152},     {0x5c, 1},
+                                              {0x60, 2}};
+        int ok = k32(X_JOB_HIGH + 0x20000) == 1 && k64(X_JOB_HIGH + 0x1c014) == X_USC_DIR &&
+                 k64(X_JOB_HIGH + 0x1c030) == X_FREELIST &&
+                 k64(X_JOB_HIGH + 0x1c04c) == X_JOB_HIGH + 0x20000;
+        for (int i = 0; i < 10; i++)
+            ok &= k32(X_JOB_HIGH + 0x1c000 + owner[i][0]) == owner[i][1];
+        expect(ok, "USC owner (encode_initial_owner) and inner = 1");
+    }
+    expect(region_is(0, X_JOB_HIGH + 0x38000, 16, 0) && jm.gfx && !memcmp(jm.gfx, jm.gfx_shadow, 0x134000),
+           "timestamps zero; gfx-data untouched before install");
+}
+
+static void report_payload(uint32_t type, const uint64_t q[5])
+{
+    uint8_t *p = fw_va(PRIVATE_VA);
+    uint32_t prod;
+    size_t rec;
+    if (!p)
+        return;
+    prod = ld32(p, 0xee40 + 0x40 + 0x20);
+    rec = 0xee40 + 0x2c0 + (size_t)prod * 0x48;
+    memset(p + rec, 0, 0x48);
+    st32(p, rec, type);
+    for (int i = 0; i < 5; i++)
+        st64(p, rec + 4 + (size_t)i * 8, q[i]);
+    st32(p, 0xee40 + 0x40 + 0x20, (prod + 1) % 256);
+}
+
+static void gfx_put64(size_t off, uint64_t v)
+{
+    st64(jm.gfx, off, v);
+    st64(jm.gfx_shadow, off, v);
+}
+
+static void fw_install_complete(void)
+{
+    /* As logged: consumers reach the producer, inner consumers 1, both queue
+     * registrations, scheduler pointers, control [0x2040000, 0xc00], then an
+     * unsolicited EP 0x20 message. */
+    kput32(PRIVATE_VA + 0x240, 2);
+    kput32(PRIVATE_VA + 0x250, 2);
+    for (int s = 0; s < 2; s++)
+    {
+        kput32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000), 1);
+        kput32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000) + 0x30, 1);
+        if (!jm.k.install_no_registration)
+            for (int i = 0; i < 5; i++)
+                gfx_put64(0xdb430 + (size_t)(10 + s) * 0x28 + (size_t)i * 8, x_logged_slots[s][i]);
+        gfx_put64(0xd97e0 + (size_t)(10 + s) * 8,
+                  jm.k.install_wrong_pointer ? X_QUEUE_HIGH + 0x18008 : X_CONTROL);
+    }
+    kput32(X_CONTROL, jm.k.install_bad_control ? 0x2030000 : 0x2040000);
+    kput64(X_CONTROL + 0x12, 0xc00);
+    jm.installed = 1;
+    push(0, 0x20, X_UNSOLICITED);
+    if (jm.k.recovery_install)
+        report(0, 0, 4);
+    if (jm.k.crash_install)
+        push(0, 1, m.fw[0].crash_req);
+    if (jm.k.ttbat_busy_after_install)
+        st64(m.ttbs, X_CTX * 16, UINT64_C(0x0005000101230001));
+    if (jm.k.progress_changed)
+        kput32(X_SIGNALS, 3);
+    if (jm.k.stale_c00)
+        report_payload(1, x_event_payload);
+}
+
+/* ---- Firmware: draw ---------------------------------------------------------------------- */
+
+static void fw_check_user_vm(void)
+{
+    uint64_t t0 = ld64(m.ttbs, X_CTX * 16), t1 = ld64(m.ttbs, X_CTX * 16 + 8);
+    const struct agxw_g17_bundle *b = jm.bundle;
+    int ok = 1, a5 = 1;
+    uint8_t *page = malloc(PAGE);
+
+    expect((t0 & 1) && (t1 & 1) && (t0 >> 48) == X_CTX && (t1 >> 48) == X_CTX &&
+               (t1 & PA_MASK) != PA_PAGETABLES && (t1 & PA_MASK) != (ld64(m.ttbs, 0) & PA_MASK) &&
+               (t0 & PA_MASK) != (ld64(m.ttbs, 0) & PA_MASK),
+           "TTBAT[5] = (user root, private root) tagged ASID 5, not the kernel roots");
+    {
+        uint8_t *root = pa_cpu(t1 & PA_MASK);
+        int empty = root != NULL;
+        for (int i = 0; empty && i < 2048; i++)
+            empty = ld64(root, (size_t)i * 8) == 0;
+        expect(empty && unmapped(X_CTX, PRIVATE_VA) && unmapped(X_CTX, X_JOB_HIGH),
+               "context 5 upper root is an empty page: no kernel VA translates through it");
+    }
+    expect(jm.ttbat_tlbi_seen && jm.ttbat_tlbi_installed && jm.ttbat_tlbi_ptr[0] == 1 &&
+               jm.ttbat_tlbi_ptr[1] == 1 && jm.ttbat_tlbi_producer == 2,
+           "TTBAT[5] published after install and invalidated before the draw producer moved");
+    for (uint32_t i = 0; i < b->page_count; i++)
+    {
+        uint64_t va, pa, pte;
+        uint32_t flags;
+        const uint8_t *data;
+        agxw_g17_bundle_page(b, i, &va, &flags, &data);
+        if (xwalk(X_CTX, va, &pa, &pte) ||
+            (pte & ~PA_MASK) != (flags == AGXW_G17_BUNDLE_RO ? X_LEAF_RO : X_LEAF_RW) ||
+            xread(X_CTX, va, page, PAGE) || memcmp(page, data, PAGE))
+            ok = 0;
+    }
+    expect(ok, "all %u bundle pages via TTBAT[5]: RO ...0080..0C8B / RW ...00C0..0C8B, data identical",
+           b->page_count);
+    for (int i = 0; i < 16; i++)
+        a5 &= region_is(X_CTX, X_PIXELS + (uint64_t)i * PAGE, PAGE, 0xa5);
+    jm.a5_at_draw = a5;
+    expect(a5, "every output page still 0xa5 at the draw doorbell");
+    expect(!unmapped(X_CTX, UINT64_C(0x1000018000)) && !unmapped(X_CTX, UINT64_C(0x10000170200)) &&
+               !unmapped(X_CTX, UINT64_C(0x10000170400)) && !unmapped(X_CTX, UINT64_C(0x10000170000)) &&
+               !unmapped(X_CTX, UINT64_C(0x10000180000)) && !unmapped(X_CTX, UINT64_C(0x100002d8000)),
+           "VDM stream, four programs, scissor and depth-bias arrays reachable via TTBAT[5]");
+    {
+        struct
+        {
+            uint64_t va, bytes;
+            int guards;
+        } o[] = {{X_USC_DIR, 0x400000, 2}, {X_FREELIST, 0x4000, 1}, {x_pb_blocks[0], 0x80000, 2},
+                 {x_pb_blocks[1], 0x80000, 2}, {x_pb_blocks[2], 0x80000, 2}, {X_PAGE_LIST, 0x1c000, 2},
+                 {X_METRICS, 0x4000, 2}, {X_SCENE, 0x4000, 2}, {X_DISCARD, 0x8000, 2},
+                 {X_TARGET, 0x4000, 2}, {X_TPC, 0x4000, 2}, {X_DEFLAKE, 0x4000, 2},
+                 {X_TA_STATUS, 0x4000, 2}, {X_FRAGMENT_STATUS, 0x4000, 2}, {X_AUX, 0x8000, 2},
+                 {X_COMPUTE, 0x28000, 2}};
+        ok = 1;
+        for (size_t i = 0; i < sizeof(o) / sizeof(o[0]); i++)
+        {
+            ok &= (o[i].va & 0x7fff) == 0 && leaves(X_CTX, o[i].va, (uint32_t)(o[i].bytes / PAGE), X_LEAF_RW);
+            for (int g = 0; g < o[i].guards; g++)
+                ok &= unmapped(X_CTX, o[i].va + o[i].bytes + (uint64_t)g * PAGE);
+        }
+        expect(ok, "driver objects at the J813-logged placements: RW non-global, 0x8000-aligned, guards unmapped");
+    }
+    {
+        uint64_t blocks[19];
+        ok = 1;
+        for (int k = 0; k < 19; k++)
+        {
+            uint64_t e = 0;
+            xread(X_CTX, X_FREELIST + (uint64_t)k * 0x40, &e, 8);
+            blocks[k] = e & ~(UINT64_C(1) << 61);
+            ok &= (e >> 61) == 1 && blocks[k] == X_USC_BLOCK0 + (uint64_t)k * X_USC_BLOCK_STRIDE &&
+                  leaves(X_CTX, blocks[k], 128, X_LEAF_RW) && unmapped(X_CTX, blocks[k] + 0x200000) &&
+                  unmapped(X_CTX, blocks[k] + 0x204000);
+        }
+        expect(ok, "USC free list: 19 free blocks | 1<<61, each 2 MiB RW with two guards");
+        ok = 1;
+        for (uint32_t pg = 0; pg < 256 && ok; pg++)
+        {
+            ok &= xread(X_CTX, X_USC_DIR + (uint64_t)pg * PAGE, page, PAGE) == 0;
+            for (uint32_t i = 0; i < 2048 && ok; i++)
+            {
+                uint32_t u = pg * 2048 + i;
+                uint64_t want = u < 0x2600 ? blocks[u / 512] + (uint64_t)(u % 512) * 0x1000 : 0;
+                ok &= ld64(page, (size_t)i * 8) == want;
+            }
+        }
+        expect(ok, "USC directory: 0x2600 4-KiB units in block order, entries beyond zero");
+    }
+    ok = 1;
+    for (int blk = 0; blk < 3; blk++)
+        for (int p = 0; p < 16; p++)
+        {
+            uint32_t v = 0;
+            xread(X_CTX, X_PAGE_LIST + (uint64_t)(blk * 16 + p) * 4, &v, 4);
+            ok &= v == (uint32_t)((x_pb_blocks[blk] - UINT64_C(0x1000000000)) >> 15) + (uint32_t)p;
+        }
+    {
+        uint8_t *pl = malloc(0x1c000);
+        ok &= pl && xread(X_CTX, X_PAGE_LIST, pl, 0x1c000) == 0;
+        for (size_t i = 48 * 4; ok && i < 0x1c000; i++)
+            ok &= pl[i] == 0;
+        free(pl);
+    }
+    expect(ok, "PB page list: 48 entries ((block - DRIVER_BASE) >> 15) + page, rest zero");
+    expect(same_pa(0, X_PAGE_LIST_HIGH, X_CTX, X_PAGE_LIST, 7) && same_pa(0, X_METRICS_HIGH, X_CTX, X_METRICS, 1),
+           "PB page-list and metrics firmware aliases share the user-VM backing");
+    {
+        uint8_t d[0x4000];
+        /* The eight words of the captured 25G76 deflake page (bundle page
+         * 0x10_0006_8000): +0x9d0..+0x9dc carry binary32 of HALF the size. */
+        static const uint32_t words[8][2] = {{0x9c0, 0x3000},     {0x9c4, 0x80000007},
+                                             {0x9c8, 7},          {0x9d0, 0x43000000},
+                                             {0x9d4, 0x43000000}, {0x9d8, 0x43000000},
+                                             {0x9dc, 0xc3000000}, {0x9e4, 0x3f800000}};
+        ok = xread(X_CTX, X_DEFLAKE, d, sizeof(d)) == 0;
+        if (jm.captured_deflake)
+            expect(ok && !memcmp(d, jm.captured_deflake, sizeof(d)),
+                   "deflake page byte-exact with the captured native deflake page");
+        for (int i = 0; i < 8; i++)
+        {
+            ok &= ld32(d, words[i][0]) == words[i][1];
+            st32(d, words[i][0], 0);
+        }
+        for (size_t i = 0; ok && i < sizeof(d); i++)
+            ok &= d[i] == 0;
+        expect(ok, "deflake page: the eight 256x256 words, the rest zero");
+    }
+    expect(region_is(X_CTX, X_METRICS, 0x4000, 0) && region_is(X_CTX, X_SCENE, 0x4000, 0) &&
+               region_is(X_CTX, X_DISCARD, 0x8000, 0) && region_is(X_CTX, X_TARGET, 0x4000, 0) &&
+               region_is(X_CTX, X_TPC, 0x4000, 0) && region_is(X_CTX, X_TA_STATUS, 0x4000, 0) &&
+               region_is(X_CTX, X_FRAGMENT_STATUS, 0x4000, 0) && region_is(X_CTX, X_AUX, 0x8000, 0) &&
+               region_is(X_CTX, X_COMPUTE, 0x28000, 0) && region_is(X_CTX, x_pb_blocks[0], 0x80000, 0),
+           "metrics, scene, discard, target, tpc, status, aux, compute and PB blocks zero-filled");
+    free(page);
+}
+
+static void fw_check_draw(void)
+{
+    static const uint32_t items[2] = {0x8000, 0x10000}, cfg[2] = {0xa800, 0x12800};
+    expect(jm.installed, "draw doorbell only after the firmware installed both queues");
+    expect(pointer_word(0, 0x40) == 4 && pointer_word(1, 0x40) == 4 && outer_word(2) == 4,
+           "draw doorbell: host producers 4 (items 1..3), CL_2 producer 4");
+    for (int s = 0; s < 2; s++)
+    {
+        uint8_t r[24], w[24] = {0};
+        st64(w, 8, X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0), st32(w, 16, 2);
+        w[20] = 4, w[22] = (uint8_t)(10 + s), w[23] = 1;
+        expect(xread(0, X_RING + (uint64_t)(2 + s) * 24, r, 24) == 0 && !memcmp(r, w, 24) &&
+                   k64(X_QUEUE_HIGH + items[s] + 8) == X_JOB_HIGH + (s ? 0x4000 : 0) &&
+                   k64(X_QUEUE_HIGH + items[s] + 16) == X_QUEUE_HIGH + cfg[s] + 0x100 &&
+                   k64(X_QUEUE_HIGH + items[s] + 24) == X_QUEUE_HIGH + cfg[s] + 0x200,
+               "draw record %d: inner head 4; items 1..3 unchanged", 2 + s);
+    }
+    fw_check_user_vm();
+}
+
+static void write_pixels(void)
+{
+    uint8_t *img = malloc(AGXW_G17_TRIANGLE_BYTES);
+    memcpy(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES);
+    if (jm.k.wrong_pixels)
+        for (size_t i = 0; i < AGXW_G17_TRIANGLE_BYTES; i += 4)
+            img[i] = img[i + 1] = img[i + 2] = 16, img[i + 3] = 255;
+    if (jm.k.off_by_one)
+        for (size_t i = 0; i < AGXW_G17_TRIANGLE_BYTES; i += 4)
+            if (img[i] == 64)
+            {
+                img[i] = 65; /* still inside the +-1 oracle tolerance */
+                break;
+            }
+    for (int pg = 0; pg < 16; pg++)
+    {
+        uint64_t pa, pte, va = X_PIXELS + (uint64_t)pg * PAGE;
+        if (xwalk(X_CTX, va, &pa, &pte) || (pte & ~PA_MASK) != X_LEAF_RW ||
+            xwrite(X_CTX, va, img + (size_t)pg * PAGE, PAGE))
+            violation("output page %llx not writable through TTBAT[5]", (unsigned long long)va);
+    }
+    free(img);
+}
+
+static void fw_draw_complete(void)
+{
+    if (jm.k.recovery_draw)
+    {
+        report(0, 0, 4);
+        return;
+    }
+    if (jm.k.crash_draw)
+    {
+        push(0, 1, m.fw[0].crash_req);
+        return;
+    }
+    if (jm.k.corrupt_cursor_draw)
+    {
+        uint8_t *p = fw_va(PRIVATE_VA);
+        if (p)
+            st32(p, 0xee40 + 0x40 + 0x20, 999);
+        return;
+    }
+    write_pixels();
+    for (int s = 0; s < 2; s++)
+        if (!(jm.k.fragment_stuck && s == 1))
+        {
+            kput32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000), 4);
+            kput32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000) + 0x30, 4);
+        }
+    kput32(PRIVATE_VA + 0x240, 4);
+    kput32(PRIVATE_VA + 0x250, 4);
+    kput32(X_SIGNALS + 0x4000 + 40, jm.k.wrong_stamps ? 0x200 : 0x100);
+    kput32(X_SIGNALS + 0x4000 + 44, jm.k.wrong_stamps ? 0x200 : 0x100);
+    kput32(X_JOB_HIGH + 0x8000 + 0xc, 2);
+    if (!jm.k.linked_stuck)
+        kput32(X_JOB_HIGH + 0x8000 + 0x94, 0);
+    if (!jm.k.list_not_empty)
+        kput64(X_JOB_LIST, 0);
+    if (!jm.k.no_report && !jm.k.stale_c00)
+    {
+        uint64_t q[5];
+        memcpy(q, x_event_payload, sizeof(q));
+        if (jm.k.no_c00)
+            q[0] = 0x400;
+        report_payload(1, q);
+    }
+    jm.completed = 1;
+}
+
+/* ---- Model hooks --------------------------------------------------------------------------- */
+
+static int job_control(int role, uint64_t msg)
+{
+    if (msg != X_DOORBELL)
+        return 0;
+    if (role != 0)
+        violation("job doorbell on role %d", role);
+    jm.doorbells++;
+    if (jm.doorbells == 1)
+    {
+        fw_check_install();
+        if (!jm.k.install_never)
+            jm.install_countdown = 3;
+    }
+    else if (jm.doorbells == 2)
+    {
+        jm.draw_doorbell = 1;
+        fw_check_draw();
+        /* The firmware links the scheduler into the job list while it runs. */
+        kput32(X_JOB_HIGH + 0x8000 + 0x94, 1);
+        kput64(X_JOB_LIST, X_JOB_HIGH + 0x8000);
+        jm.draw_countdown = 20;
+    }
+    else
+        violation("third job doorbell");
+    return 1;
+}
+static void job_tick(void)
+{
+    if (jm.install_countdown > 0 && --jm.install_countdown == 0)
+        fw_install_complete();
+    if (jm.draw_countdown > 0 && --jm.draw_countdown == 0)
+        fw_draw_complete();
+}
+static void job_sleep(uint32_t us)
+{
+    if (!jm.running)
+        return;
+    jm.sleeps++;
+    if (us < 1000)
+        jm.short_sleeps++;
+}
+static void job_tlbi(void)
+{
+    uint64_t t0, t1;
+    if (!jm.running)
+        return;
+    if (lower_aliases_mapped())
+        jm.lower_tlbi_seen = 1;
+    t0 = ld64(m.ttbs, X_CTX * 16), t1 = ld64(m.ttbs, X_CTX * 16 + 8);
+    if ((t0 || t1) && !jm.ttbat_tlbi_seen && !jm.k.ttbat_busy_before && !jm.k.ttbat_busy_after_install)
+    {
+        jm.ttbat_tlbi_seen = 1;
+        jm.ttbat_tlbi_installed = jm.installed;
+        jm.ttbat_tlbi_ptr[0] = pointer_word(0, 0x40);
+        jm.ttbat_tlbi_ptr[1] = pointer_word(1, 0x40);
+        jm.ttbat_tlbi_producer = outer_word(2);
+    }
+}
+static int job_fifo_full(int role)
+{
+    return jm.running && jm.k.fifo_full_install && role == 0;
+}
+
+/* ---- Platform callbacks for the job --------------------------------------------------------- */
+
+static int job_allocate(void *c, uint32_t purpose, uint64_t bytes, struct agxw_g17_job_memory *out)
+{
+    uint8_t *cpu;
+    (void)c;
+    jm.allocations++;
+    if (jm.k.alloc_fail_at && jm.allocations == jm.k.alloc_fail_at)
+        return -1;
+    out->physical = phys_alloc(bytes, 100 + (int)purpose, &cpu);
+    out->cpu = cpu;
+    out->bytes = bytes;
+    return 0;
+}
+static int32_t failing_table_allocate(void *c, uint32_t level, struct agxw_kernel_uat_page *out)
+{
+    (void)c, (void)level, (void)out;
+    jm.table_allocs++;
+    return -1;
+}
+
+/* ---- Cases ------------------------------------------------------------------------------------ */
+
+static struct agxw_g17_job *job, *job2;
+static struct agxw_g17_bundle bundle;
+static struct agxw_g17_job_expect expectation;
+static const struct agxw_g17_job_ops job_ops = {&jm, job_allocate};
+static int happy_allocations;
+
+static int start(const struct jknobs *k, FILE *transcript)
+{
+    struct knobs ok = {0};
+    int s;
+    memset(&ext, 0, sizeof(ext));
+    run_case(&ok, &s, transcript);
+    {
+        uint8_t *gfx = jm.gfx, *shadow = jm.gfx_shadow;
+        const uint8_t *pixels = jm.pixels, *deflake = jm.captured_deflake;
+        const struct agxw_g17_bundle *b = jm.bundle;
+        memset(&jm, 0, sizeof(jm));
+        jm.gfx = gfx, jm.gfx_shadow = shadow, jm.pixels = pixels, jm.bundle = b;
+        jm.captured_deflake = deflake;
+    }
+    memset(jm.gfx, 0, 0x134000);
+    memset(jm.gfx_shadow, 0, 0x134000);
+    jm.k = *k;
+    ext.control = job_control;
+    ext.tick = job_tick;
+    ext.sleep = job_sleep;
+    ext.tlbi = job_tlbi;
+    ext.a2i_full = job_fifo_full;
+    memset(job, 0, sizeof(*job));
+    memset(job2, 0, sizeof(*job2));
+    if (k->table_fail)
+        boot->config.uat_ops.allocate_page = failing_table_allocate;
+    if (k->registration_preexisting)
+        gfx_put64(0xdb430 + 10 * 0x28, 1);
+    if (k->outer_nonzero)
+        kput32(PRIVATE_VA + 0x240, 1);
+    if (k->ttbat_busy_before)
+        st64(m.ttbs, X_CTX * 16, UINT64_C(0x0005000101230001));
+    if (k->pb_slot_busy)
+        kput32(X_PB_TABLE, 0x1234);
+    jm.running = 1;
+    return s;
+}
+
+static int run_job(struct agxw_g17_job *j)
+{
+    return agxw_g17_job_run_triangle(j, boot, &bundle, &job_ops, jm.gfx, &expectation);
+}
+
+/* Everything the job made stays mapped: user VM through the job's own root,
+ * kernel objects through context 0. */
+static int still_mapped(const struct agxw_g17_job *j)
+{
+    uint64_t pa, pte;
+    const struct agxw_g17_job_object *o[] = {&j->usc_directory, &j->usc_freelist, &j->pb_blocks[0],
+                                             &j->page_list,     &j->target,       &j->auxiliary,
+                                             &j->compute};
+    if (!j->trace.user_root)
+        return 1;
+    for (uint32_t i = 0; i < j->run_count; i++)
+        if (j->runs[i].mapped && (walk(j->trace.user_root, j->runs[i].va, &pa, &pte) ||
+                                  walk(j->trace.user_root, j->runs[i].va + j->runs[i].bytes - PAGE,
+                                       &pa, &pte)))
+            return 0;
+    for (size_t i = 0; i < sizeof(o) / sizeof(o[0]); i++)
+        if (o[i]->mapped && walk(j->trace.user_root, o[i]->va, &pa, &pte))
+            return 0;
+    if (j->graph.cpu && (unmapped(0, X_JOB_HIGH) || unmapped(0, X_JOB_LOW)))
+        return 0;
+    if (j->entries[1].cpu && (unmapped(0, X_ENTRY_HIGH + 0x20000) || unmapped(0, X_ENTRY_LOW + 0x20000)))
+        return 0;
+    return j->user_mapper.mapping_count == j->trace.user_mappings;
+}
+
+static void after_fault(const char *name, const struct agxw_g17_job *j)
+{
+    check(boot->faulted && j->faulted && j->trace.faulted && j->trace.retained && j->trace.quarantined,
+          "%s: session faulted, job retained and quarantined", name);
+    check(m.nstop == 2 && m.stop_order[0] == 0 && m.stop_order[1] == 1 && !(m.cpu[0] & 0x30) &&
+              !(m.cpu[1] & 0x30) && boot->trace.retained,
+          "%s: CPUs stopped GFX then GFX1, RUN and bit 5 clear, startup retained", name);
+    check(agxw_g17_boot_poll(boot) == AGXW_G17_BOOT_ERR_STATE &&
+              agxw_g17_boot_send_control(boot, 0, X_DOORBELL) == AGXW_G17_BOOT_ERR_STATE,
+          "%s: the faulted session refuses polls and sends", name);
+}
+
+static void after_refusal(const char *name, const struct agxw_g17_job *j, uint64_t ttbat0)
+{
+    check(!j->published && !j->faulted && boot->running && !boot->faulted && m.nstop == 0 &&
+              jm.doorbells == 0 && ld64(m.ttbs, X_CTX * 16) == ttbat0,
+          "%s: refused before publication: no doorbell, no stop, TTBAT[5] untouched", name);
+    check(j->trace.retained == (j->trace.allocations != 0), "%s: allocations retained (%u)", name,
+          j->trace.allocations);
+}
+
+static void common(const char *name, const struct agxw_g17_job *j)
+{
+    check(m.graph_frees == 0 && m.table_frees == 0 && still_mapped(j),
+          "%s: nothing freed or unmapped", name);
+    check(m.violations == 0 && !memcmp(jm.gfx, jm.gfx_shadow, 0x134000),
+          "%s: no model violation; gfx-data only written by the firmware", name);
+    check(run_job((struct agxw_g17_job *)j) == AGXW_G17_JOB_ERR_STATE, "%s: second run refused", name);
+}
+
+static void fault_case(const char *name, struct jknobs k, int status, uint32_t stage)
+{
+    int s;
+    check(start(&k, NULL) == 0 && boot->running, "%s: startup reached RUNNING", name);
+    s = run_job(job);
+    check(s == status && job->trace.status == status && job->trace.failed_stage == stage &&
+              job->trace.published,
+          "%s: fails closed after publication at stage %u with %d (got stage %u, %d, detail %llx)",
+          name, stage, status, job->trace.failed_stage, s, (unsigned long long)job->trace.detail);
+    after_fault(name, job);
+    common(name, job);
+    jm.running = 0;
+}
+
+static void refusal_case(const char *name, struct jknobs k, int status, uint32_t stage)
+{
+    int s;
+    uint64_t ttbat0;
+    check(start(&k, NULL) == 0 && boot->running, "%s: startup reached RUNNING", name);
+    ttbat0 = ld64(m.ttbs, X_CTX * 16);
+    s = run_job(job);
+    check(s == status && job->trace.failed_stage == stage,
+          "%s: refused at stage %u with %d (got stage %u, %d, detail %llx)", name, stage, status,
+          job->trace.failed_stage, s, (unsigned long long)job->trace.detail);
+    after_refusal(name, job, ttbat0);
+    common(name, job);
+    jm.running = 0;
+}
+
+/* ---- Inputs ------------------------------------------------------------------------------------ */
+
+static uint8_t *slurp(const char *path, size_t *size)
+{
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    uint8_t *data;
+    long n;
+    if (!f)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    rewind(f);
+    data = malloc((size_t)n);
+    if (!data || fread(data, 1, (size_t)n, f) != (size_t)n)
+    {
+        fclose(f);
+        free(data);
+        return NULL;
+    }
+    fclose(f);
+    *size = (size_t)n;
+    return data;
+}
+
+/* Synthetic bundle: no captured data. VDM, programs, scissor, depth bias and
+ * the 16 0xa5 output pages at the native VAs. */
+static uint8_t *synthetic_bundle(size_t *size)
+{
+    static const struct
+    {
+        uint64_t va;
+        uint32_t flags, pages;
+    } runs[] = {{UINT64_C(0x1000018000), 1, 2},  {X_PIXELS, 3, 16},
+                {UINT64_C(0x10000170000), 3, 2}, {UINT64_C(0x10000180000), 3, 1},
+                {UINT64_C(0x100002d8000), 1, 1}};
+    uint32_t count = 0, at = 0;
+    uint8_t *b;
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++)
+        count += runs[i].pages;
+    *size = 64 + (size_t)count * (16 + PAGE);
+    b = calloc(1, *size);
+    memcpy(b, "M5GFXR01", 8);
+    st32(b, 8, 1), st32(b, 12, 64), st32(b, 16, 0x4000), st32(b, 20, count), st32(b, 24, 256);
+    st32(b, 28, 256), st32(b, 32, 1024), st32(b, 36, 3), st64(b, 40, X_PIXELS);
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++)
+        for (uint32_t p = 0; p < runs[i].pages; p++, at++)
+        {
+            uint8_t *r = b + 64 + (size_t)at * (16 + PAGE);
+            st64(r, 0, runs[i].va + (uint64_t)p * PAGE), st32(r, 8, runs[i].flags), st32(r, 12, 0x4000);
+            if (runs[i].va == X_PIXELS)
+                memset(r + 16, 0xa5, PAGE);
+            else
+                for (uint32_t w = 0; w < PAGE; w += 4)
+                    st32(r + 16, w, 0x53594e00u ^ (at << 16) ^ w);
+        }
+    st64(b, 48, agxw_g17_fnv1a64(b + 64, *size - 64));
+    return b;
+}
+
+static uint8_t *synthetic_pixels(void)
+{
+    uint8_t *img = malloc(AGXW_G17_TRIANGLE_BYTES);
+    for (int i = 0; i < 65536; i++)
+    {
+        int x = 2 * (i % 256) + 1, y = 2 * (i / 256) + 1;
+        int inside = y > 64 && y < 448 && 2 * x + y > 576 && 2 * x - y < 448;
+        img[4 * i] = inside ? 64 : 16, img[4 * i + 1] = inside ? 128 : 16;
+        img[4 * i + 2] = inside ? 191 : 16, img[4 * i + 3] = 255;
+    }
+    return img;
+}
+
+static void hex(FILE *f, const uint8_t *d, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        fprintf(f, "%02x", d[i]);
+}
+static void write_trace_json(const char *path, const struct agxw_g17_job_trace *t)
+{
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fprintf(f, "{\n  \"magic\": %u, \"version\": %u, \"size\": %u, \"stage\": %u,\n", t->magic,
+            t->version, t->size, t->stage);
+    fprintf(f, "  \"failed_stage\": %u, \"status\": %d, \"detail\": %llu,\n", t->failed_stage,
+            t->status, (unsigned long long)t->detail);
+    fprintf(f, "  \"published\": %u, \"faulted\": %u, \"retained\": %u, \"context_id\": %u,\n",
+            t->published, t->faulted, t->retained, t->context_id);
+    fprintf(f, "  \"bundle_pages\": %u, \"bundle_runs\": %u, \"user_mappings\": %u, "
+               "\"kernel_mappings\": %u, \"allocations\": %u, \"allocated_bytes\": %llu,\n",
+            t->bundle_pages, t->bundle_runs, t->user_mappings, t->kernel_mappings, t->allocations,
+            (unsigned long long)t->allocated_bytes);
+    fprintf(f, "  \"doorbells\": %u, \"install_polls\": %u, \"draw_polls\": %u, \"outer_head\": %u,\n",
+            t->doorbells, t->install_polls, t->draw_polls, t->outer_head);
+    fprintf(f, "  \"unsolicited\": %u, \"unsolicited_message\": %llu,\n", t->unsolicited,
+            (unsigned long long)t->unsolicited_message);
+    fprintf(f, "  \"oracle\": [%u, %u, %u, %u], \"oracle_passed\": %u, \"output_matches\": %u,\n",
+            t->oracle[0], t->oracle[1], t->oracle[2], t->oracle[3], t->oracle_passed,
+            t->output_matches);
+    fprintf(f, "  \"ttbat\": [%llu, %llu], \"user_root\": %llu, \"empty_root\": %llu,\n",
+            (unsigned long long)t->ttbat[0], (unsigned long long)t->ttbat[1],
+            (unsigned long long)t->user_root, (unsigned long long)t->empty_root);
+    fprintf(f, "  \"placements\": [");
+    for (int i = 0; i < AGXW_G17_JOB_PLACEMENTS; i++)
+        fprintf(f, "%s%llu", i ? ", " : "", (unsigned long long)t->placements[i]);
+    fprintf(f, "],\n  \"snapshots\": [\n");
+    for (int s = 0; s < (int)AGXW_G17_JOB_SNAPSHOTS; s++)
+    {
+        fprintf(f, "    {\"outer\": [%u, %u, %u], \"inner\": [", t->outer[s][0], t->outer[s][1],
+                t->outer[s][2]);
+        for (int i = 0; i < 6; i++)
+            fprintf(f, "%s%u", i ? ", " : "", t->inner[s][i]);
+        fprintf(f, "], \"progress\": [");
+        for (int i = 0; i < 5; i++)
+            fprintf(f, "%s%u", i ? ", " : "", t->progress[s][i]);
+        fprintf(f, "], \"registration\": [");
+        for (int q = 0; q < 2; q++)
+        {
+            fprintf(f, "%s[", q ? ", " : "");
+            for (int i = 0; i < 5; i++)
+                fprintf(f, "%s%llu", i ? ", " : "", (unsigned long long)t->registration[s][q][i]);
+            fprintf(f, "]");
+        }
+        fprintf(f, "], \"scheduler_pointer\": [%llu, %llu], \"control\": [%llu, %llu]}%s\n",
+                (unsigned long long)t->scheduler_pointer[s][0],
+                (unsigned long long)t->scheduler_pointer[s][1], (unsigned long long)t->control[s][0],
+                (unsigned long long)t->control[s][1], s + 1 < (int)AGXW_G17_JOB_SNAPSHOTS ? "," : "");
+    }
+    fprintf(f, "  ],\n  \"scheduler\": [%u, %u], \"job_list\": [%llu, %llu], \"signalled\": [%llu, %llu],\n",
+            t->scheduler[0], t->scheduler[1], (unsigned long long)t->job_list[0],
+            (unsigned long long)t->job_list[1], (unsigned long long)t->signalled[0],
+            (unsigned long long)t->signalled[1]);
+    fprintf(f, "  \"pb_descriptor\": [%u, %u, %u, %u], \"uma_descriptor\": [%llu, %llu, %llu, %llu],\n",
+            t->pb_descriptor[0], t->pb_descriptor[1], t->pb_descriptor[2], t->pb_descriptor[3],
+            (unsigned long long)t->uma_descriptor[0], (unsigned long long)t->uma_descriptor[1],
+            (unsigned long long)t->uma_descriptor[2], (unsigned long long)t->uma_descriptor[3]);
+    fprintf(f, "  \"bundle_sha256\": \"");
+    hex(f, t->bundle_sha256, 32);
+    fprintf(f, "\", \"output_sha256\": \"");
+    hex(f, t->output_sha256, 32);
+    fprintf(f, "\"\n}\n");
+    fclose(f);
+}
+
+/* ---- Main ------------------------------------------------------------------------------------- */
+
+static int arrays_equal32(const uint32_t *a, const uint32_t *b, int n)
+{
+    return !memcmp(a, b, (size_t)n * 4);
+}
+
+int main(int argc, char **argv)
+{
+    char path[1024];
+    size_t bundle_size = 0, rgba_size = 0;
+    uint8_t *bundle_data, *rgba, digest[32];
+    int real_bundle, real_rgba, s;
+    struct jknobs none = {0};
+    FILE *f;
+
+    if (argc < 2)
+        return 2;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    job = calloc(1, sizeof(*job));
+    job2 = calloc(1, sizeof(*job2));
+    boot = calloc(1, sizeof(*boot));
+    jm.gfx = calloc(1, 0x134000);
+    jm.gfx_shadow = calloc(1, 0x134000);
+
+    /* Inputs. */
+    bundle_data = argc > 2 ? slurp(argv[2], &bundle_size) : NULL;
+    real_bundle = bundle_data != NULL;
+    if (!real_bundle)
+    {
+        bundle_data = synthetic_bundle(&bundle_size);
+        snprintf(path, sizeof(path), "%s/synthetic-bundle.bin", argv[1]);
+        f = fopen(path, "wb");
+        fwrite(bundle_data, 1, bundle_size, f);
+        fclose(f);
+    }
+    rgba = argc > 3 ? slurp(argv[3], &rgba_size) : NULL;
+    real_rgba = rgba != NULL && rgba_size == AGXW_G17_TRIANGLE_BYTES;
+    if (!real_rgba)
+        rgba = synthetic_pixels();
+    printf("INPUT bundle=%s rgba=%s\n", real_bundle ? "private" : "synthetic",
+           real_rgba ? "linux-j813" : "synthetic");
+    check(agxw_g17_bundle_parse(bundle_data, bundle_size, &bundle) == 0 && bundle.output_pages == 16,
+          "bundle accepted (%u pages, %u RO, %u RW)", bundle.page_count, bundle.read_only,
+          bundle.read_write);
+    agxw_g17_sha256((const uint8_t *)"abc", 3, digest);
+    check(digest[0] == 0xba && digest[1] == 0x78 && digest[30] == 0x15 && digest[31] == 0xad,
+          "SHA-256 known-answer vector (\"abc\")");
+    agxw_g17_sha256(bundle_data, bundle_size, expectation.bundle_sha256);
+    if (real_bundle)
+        check(!memcmp(expectation.bundle_sha256, agxw_g17_triangle_bundle_sha256, 32),
+              "private bundle SHA-256 = 915c3c1e...708c (spec 5.1)");
+    agxw_g17_sha256(rgba, AGXW_G17_TRIANGLE_BYTES, expectation.output_sha256);
+    if (real_rgba)
+        check(!memcmp(expectation.output_sha256, agxw_g17_triangle_rgba_sha256, 32),
+              "Linux J813 output SHA-256 = ce4e527e...0a13 (spec 5.1)");
+    {
+        struct agxw_g17_triangle_check c;
+        agxw_g17_triangle_check(rgba, &c);
+        check(c.passed, "model pixels pass the oracle (%u/%u/%u/%u)", c.foreground, c.background,
+              c.unexpected, c.wrong);
+    }
+    jm.pixels = rgba;
+    jm.bundle = &bundle;
+    for (uint32_t i = 0; real_bundle && i < bundle.page_count; i++)
+    {
+        uint64_t va;
+        const uint8_t *data;
+        if (agxw_g17_bundle_page(&bundle, i, &va, NULL, &data) == 0 && va == UINT64_C(0x1000068000))
+            jm.captured_deflake = data;
+    }
+
+    /* ---- Happy path with transcript and artifacts. ---- */
+    snprintf(path, sizeof(path), "%s/transcript.txt", argv[1]);
+    f = fopen(path, "w");
+    check(start(&none, f) == 0 && boot->running, "happy: startup reached RUNNING");
+    jm.verbose = 1;
+    s = run_job(job);
+    jm.verbose = 0;
+    jm.running = 0;
+    fclose(f);
+    m.transcript = NULL;
+    happy_allocations = jm.allocations;
+    {
+        const struct agxw_g17_job_trace *t = &job->trace;
+        static const uint32_t z3[3] = {0, 0, 0}, first[3] = {0, 0, 2}, two[3] = {2, 2, 2},
+                              four[3] = {4, 4, 4};
+        static const uint32_t in0[6] = {0, 0, 1, 0, 0, 1}, in1[6] = {1, 1, 1, 1, 1, 1},
+                              in4[6] = {4, 4, 4, 4, 4, 4};
+        static const uint32_t pr0[5] = {2, 0, 0, 0, 0}, pr4[5] = {2, 0x100, 0, 0x100, 0};
+        uint64_t logged[AGXW_G17_JOB_PLACEMENTS] = {
+            X_USC_DIR, X_FREELIST, X_USC_BLOCK0, X_USC_BLOCK0 + 18 * X_USC_BLOCK_STRIDE,
+            x_pb_blocks[0], x_pb_blocks[1], x_pb_blocks[2], X_PAGE_LIST, X_METRICS, X_SCENE,
+            X_DISCARD, X_TARGET, X_TARGET + 0x1000, X_TPC, X_DEFLAKE, X_TA_STATUS,
+            X_FRAGMENT_STATUS, X_AUX, X_COMPUTE};
+        check(s == 0 && job->succeeded && t->stage == AGXW_G17_JOB_STAGE_DONE && t->failed_stage == 0,
+              "happy: job retired and verified (status %d, failed stage %u, detail %llx)", s,
+              t->failed_stage, (unsigned long long)t->detail);
+        check(m.violations == 0 && jm.doorbells == 2 && t->doorbells == 2 && jm.completed,
+              "happy: no model violation; two doorbells (install, draw)");
+        check(!memcmp(t->placements, logged, sizeof(logged)),
+              "happy: placements equal the J813 log (USC 0x11_0000_0000/0x11_0040_8000, PB 0x10_0040_0000.., "
+              "target 0x10_005f_0000 .. aux 0x10_0064_0000); compute after aux");
+        check(t->context_id == 5 &&
+                  t->ttbat[0] == (t->user_root | 1 | (UINT64_C(5) << 48)) &&
+                  t->ttbat[1] == (t->empty_root | 1 | (UINT64_C(5) << 48)) &&
+                  ld64(m.ttbs, 5 * 16) == t->ttbat[0] && ld64(m.ttbs, 5 * 16 + 8) == t->ttbat[1],
+              "happy: TTBAT[5] = (user root | 1 | 5<<48, empty root | 1 | 5<<48) = %llx %llx",
+              (unsigned long long)t->ttbat[0], (unsigned long long)t->ttbat[1]);
+        check(arrays_equal32(t->outer[0], z3, 3) && arrays_equal32(t->inner[0], in0, 6) &&
+                  arrays_equal32(t->progress[0], pr0, 5),
+              "happy: before install outer [0,0,0], inner [[0,0,1],[0,0,1]], progress [2,0,0,0,0] (log)");
+        {
+            int zero = 1;
+            for (int q = 0; q < 2; q++)
+                for (int i = 0; i < 5; i++)
+                    zero &= t->registration[0][q][i] == 0;
+            check(zero && t->scheduler_pointer[0][0] == 0 && t->scheduler_pointer[0][1] == 0 &&
+                      t->control[0][0] == 0xffff && t->control[0][1] == 0,
+                  "happy: before install registration ([[0;5];2], [0,0], [0xffff,0]) (log)");
+        }
+        check(arrays_equal32(t->outer[1], first, 3), "happy: first install poll outer [0,0,2] (log)");
+        check(!memcmp(t->registration[2], x_logged_slots, sizeof(x_logged_slots)) &&
+                  t->scheduler_pointer[2][0] == X_CONTROL && t->scheduler_pointer[2][1] == X_CONTROL &&
+                  t->control[2][0] == 0x2040000 && t->control[2][1] == 0xc00 &&
+                  arrays_equal32(t->outer[2], two, 3) && arrays_equal32(t->inner[2], in1, 6),
+              "happy: installed registration, scheduler pointers 0xfffffc20c0018000, control "
+              "[0x2040000, 0xc00], outer [2,2,2], inner [[1;3];2] (log)");
+        check(arrays_equal32(t->outer[4], four, 3) && arrays_equal32(t->inner[4], in4, 6) &&
+                  arrays_equal32(t->progress[4], pr4, 5) && t->outer_head == 4,
+              "happy: retired outer [4,4,4], inner [[4;3];2], progress [2,0x100,0,0x100,0]");
+        check(t->scheduler[0] == 2 && t->scheduler[1] == 0 && t->job_list[0] == 0 &&
+                  t->job_list[1] == X_JOB_LIST && (t->signalled[0] & 0xc00) == 0xc00,
+              "happy: submitted/completed 2/2, linked 0, job list [0, 0xfffffc20c0020000], signalled 0xc00");
+        check(t->unsolicited == 1 && t->unsolicited_message == X_UNSOLICITED,
+              "happy: unsolicited EP 0x20 0x0042000000000000 seen and ignored");
+        check(t->oracle[0] == 18432 && t->oracle[1] == 47104 && t->oracle[2] == 0 && t->oracle[3] == 0 &&
+                  t->oracle_passed && t->output_matches &&
+                  !memcmp(job->rgba, rgba, AGXW_G17_TRIANGLE_BYTES),
+              "happy: read-back RGBA 18432/47104/0/0 and SHA-256 equal to the %s output",
+              real_rgba ? "Linux J813" : "model");
+        check(t->pb_descriptor[0] == 0x59800 && t->pb_descriptor[1] == 0x30 &&
+                  t->uma_descriptor[0] == (X_USC_DIR >> 7),
+              "happy: trace PB/UMA descriptor words");
+        check(jm.short_sleeps == 0 && jm.sleeps > 0 && t->install_polls >= 2 && t->draw_polls >= 2,
+              "happy: every job poll sleeps 1 ms (%d sleeps; install %u, draw %u polls)", jm.sleeps,
+              t->install_polls, t->draw_polls);
+        check(!memcmp(jm.gfx, jm.gfx_shadow, 0x134000) && m.graph_frees == 0 && m.table_frees == 0,
+              "happy: gfx-data only written by the firmware; nothing freed");
+        check(boot->running && !boot->faulted && m.nstop == 0, "happy: session still running");
+        check(t->magic == AGXW_G17_JOB_TRACE_MAGIC && t->size == sizeof(*t) && t->bundle_pages == bundle.page_count,
+              "happy: trace header (%u bytes)", t->size);
+        snprintf(path, sizeof(path), "%s/job-trace.bin", argv[1]);
+        f = fopen(path, "wb");
+        fwrite(t, sizeof(*t), 1, f);
+        fclose(f);
+        snprintf(path, sizeof(path), "%s/job-trace.json", argv[1]);
+        write_trace_json(path, t);
+        snprintf(path, sizeof(path), "%s/output.rgba", argv[1]);
+        f = fopen(path, "wb");
+        fwrite(job->rgba, 1, AGXW_G17_TRIANGLE_BYTES, f);
+        fclose(f);
+    }
+    check(run_job(job) == AGXW_G17_JOB_ERR_STATE, "happy: the same job cannot run twice");
+    {
+        int s2 = run_job(job2);
+        check(s2 == AGXW_G17_JOB_ERR_BUSY && job2->trace.failed_stage == AGXW_G17_JOB_STAGE_CONTEXT &&
+                  !boot->faulted && jm.doorbells == 2,
+              "happy: a second job on the same boot is refused at the context claim (TTBAT[5] taken)");
+    }
+
+    /* ---- Faults after publication. ---- */
+#define K(field) ((struct jknobs){.field = 1})
+    fault_case("install never completes", K(install_never), AGXW_G17_JOB_ERR_TIMEOUT,
+               AGXW_G17_JOB_STAGE_INSTALL_POLL);
+    check(job->trace.install_polls == 1000, "install never completes: bounded at 1000 polls");
+    fault_case("no queue registration", K(install_no_registration), AGXW_G17_JOB_ERR_TIMEOUT,
+               AGXW_G17_JOB_STAGE_INSTALL_POLL);
+    fault_case("wrong control byte 2", K(install_bad_control), AGXW_G17_JOB_ERR_TIMEOUT,
+               AGXW_G17_JOB_STAGE_INSTALL_POLL);
+    fault_case("wrong scheduler pointer", K(install_wrong_pointer), AGXW_G17_JOB_ERR_TIMEOUT,
+               AGXW_G17_JOB_STAGE_INSTALL_POLL);
+    fault_case("registration present before install", K(registration_preexisting),
+               AGXW_G17_JOB_ERR_BUSY, AGXW_G17_JOB_STAGE_INSTALL);
+    fault_case("outer consumer not zero", K(outer_nonzero), AGXW_G17_JOB_ERR_BUSY,
+               AGXW_G17_JOB_STAGE_INSTALL);
+    fault_case("progress changed before draw", K(progress_changed), AGXW_G17_JOB_ERR_BUSY,
+               AGXW_G17_JOB_STAGE_PUBLISH);
+    fault_case("TTBAT[5] taken after install", K(ttbat_busy_after_install), AGXW_G17_JOB_ERR_BUSY,
+               AGXW_G17_JOB_STAGE_PUBLISH);
+    check(ld64(m.ttbs, 5 * 16) == UINT64_C(0x0005000101230001) && pointer_word(0, 0x40) == 1,
+          "TTBAT[5] taken after install: foreign slot kept, draw producer never moved");
+    fault_case("recovery report during install", K(recovery_install), AGXW_G17_JOB_ERR_FIRMWARE,
+               AGXW_G17_JOB_STAGE_INSTALL_POLL);
+    check(job->trace.detail == (uint64_t)(int64_t)AGXW_G17_BOOT_ERR_REPORT,
+          "recovery report during install: boot reports type 4 (REPORT)");
+    fault_case("crash during install", K(crash_install), AGXW_G17_JOB_ERR_FIRMWARE,
+               AGXW_G17_JOB_STAGE_INSTALL_POLL);
+    check(job->trace.detail == (uint64_t)(int64_t)AGXW_G17_BOOT_ERR_CRASHED,
+          "crash during install: boot reports CRASHED");
+    fault_case("outbound FIFO full at the install doorbell", K(fifo_full_install),
+               AGXW_G17_JOB_ERR_FIRMWARE, AGXW_G17_JOB_STAGE_INSTALL);
+    check(job->trace.detail == (uint64_t)(int64_t)AGXW_G17_BOOT_ERR_TRANSPORT && jm.doorbells == 0,
+          "outbound FIFO full: TRANSPORT, the firmware never saw a doorbell");
+    fault_case("recovery report during draw", K(recovery_draw), AGXW_G17_JOB_ERR_FIRMWARE,
+               AGXW_G17_JOB_STAGE_DRAW_POLL);
+    fault_case("crash during draw", K(crash_draw), AGXW_G17_JOB_ERR_FIRMWARE,
+               AGXW_G17_JOB_STAGE_DRAW_POLL);
+    fault_case("corrupt report cursor during draw", K(corrupt_cursor_draw), AGXW_G17_JOB_ERR_FIRMWARE,
+               AGXW_G17_JOB_STAGE_DRAW_POLL);
+    fault_case("event without 0xc00", K(no_c00), AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_STAGE_DRAW_POLL);
+    check(job->trace.draw_polls == 200000 && (job->trace.signalled[0] & 0xc00) == 0x400,
+          "event without 0xc00: bounded at 200000 polls, signalled 0x400 only");
+    fault_case("no type-1 report", K(no_report), AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_STAGE_DRAW_POLL);
+    fault_case("stale 0xc00 before the draw", K(stale_c00), AGXW_G17_JOB_ERR_TIMEOUT,
+               AGXW_G17_JOB_STAGE_DRAW_POLL);
+    check(job->trace.signalled[0] == 0, "stale 0xc00: flags were cleared before publishing the draw");
+    fault_case("wrong stamps", K(wrong_stamps), AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_STAGE_DRAW_POLL);
+    fault_case("scheduler stays linked", K(linked_stuck), AGXW_G17_JOB_ERR_TIMEOUT,
+               AGXW_G17_JOB_STAGE_DRAW_POLL);
+    fault_case("job list not empty", K(list_not_empty), AGXW_G17_JOB_ERR_TIMEOUT,
+               AGXW_G17_JOB_STAGE_DRAW_POLL);
+    fault_case("fragment queue never retires", K(fragment_stuck), AGXW_G17_JOB_ERR_TIMEOUT,
+               AGXW_G17_JOB_STAGE_DRAW_POLL);
+    fault_case("wrong pixels", K(wrong_pixels), AGXW_G17_JOB_ERR_ORACLE, AGXW_G17_JOB_STAGE_ORACLE);
+    check(!job->trace.oracle_passed && job->trace.oracle[1] == 65536,
+          "wrong pixels: oracle refuses an all-background image");
+    fault_case("one pixel off by one", K(off_by_one), AGXW_G17_JOB_ERR_OUTPUT_HASH,
+               AGXW_G17_JOB_STAGE_ORACLE);
+    check(job->trace.oracle_passed && !job->trace.output_matches,
+          "one pixel off by one: oracle passes, SHA-256 refuses");
+    /* A faulted session refuses a new job. */
+    check(run_job(job2) == AGXW_G17_JOB_ERR_STATE && job2->trace.failed_stage == AGXW_G17_JOB_STAGE_ADMIT &&
+              job2->trace.allocations == 0,
+          "a job on a stopped session is refused at admission, nothing allocated");
+
+    /* ---- Refusals before publication. ---- */
+    {
+        struct jknobs k = {0};
+        uint8_t saved = expectation.bundle_sha256[7];
+        expectation.bundle_sha256[7] ^= 1;
+        refusal_case("bundle SHA-256 mismatch", k, AGXW_G17_JOB_ERR_BUNDLE, AGXW_G17_JOB_STAGE_BUNDLE);
+        expectation.bundle_sha256[7] = saved;
+        check(job->trace.allocations == 0, "bundle SHA-256 mismatch: nothing allocated");
+    }
+    refusal_case("TTBAT[5] busy before the claim", K(ttbat_busy_before), AGXW_G17_JOB_ERR_BUSY,
+                 AGXW_G17_JOB_STAGE_CONTEXT);
+    {
+        struct jknobs k = {0};
+        k.alloc_fail_at = 1;
+        refusal_case("first allocation refused", k, AGXW_G17_JOB_ERR_ALLOCATION,
+                     AGXW_G17_JOB_STAGE_USER_VM);
+        k.alloc_fail_at = 5;
+        refusal_case("bundle-run allocation refused", k, AGXW_G17_JOB_ERR_ALLOCATION,
+                     AGXW_G17_JOB_STAGE_USER_PAGES);
+        k.alloc_fail_at = happy_allocations;
+        refusal_case("last allocation refused", k, AGXW_G17_JOB_ERR_ALLOCATION,
+                     AGXW_G17_JOB_STAGE_QUEUES);
+    }
+    refusal_case("page-table allocation refused", K(table_fail), AGXW_G17_JOB_ERR_MAPPING,
+                 AGXW_G17_JOB_STAGE_USER_PAGES);
+    check(jm.table_allocs > 0, "page-table allocation refused: the user mapper asked the platform");
+    refusal_case("PB descriptor slot not empty", K(pb_slot_busy), AGXW_G17_JOB_ERR_BUSY,
+                 AGXW_G17_JOB_STAGE_ATTACH);
+    {
+        /* Same boot: clear the slot; a fresh job still finds the fixed kernel VAs taken. */
+        uint64_t ttbat0 = ld64(m.ttbs, X_CTX * 16);
+        int s2;
+        jm.running = 1;
+        kput32(X_PB_TABLE, 0);
+        s2 = run_job(job2);
+        check(s2 == AGXW_G17_JOB_ERR_MAPPING && job2->trace.failed_stage == AGXW_G17_JOB_STAGE_JOB_GRAPH,
+              "second job after a refusal: fixed kernel VAs already mapped, refused (stage %u, %d)",
+              job2->trace.failed_stage, s2);
+        after_refusal("second job after a refusal", job2, ttbat0);
+        check(m.violations == 0 && m.graph_frees == 0 && m.table_frees == 0 && still_mapped(job),
+              "second job after a refusal: first job's mappings intact, nothing freed");
+        jm.running = 0;
+    }
+    {
+        struct agxw_g17_bundle empty = {0};
+        check(agxw_g17_job_run_triangle(NULL, boot, &bundle, &job_ops, jm.gfx, &expectation) ==
+                      AGXW_G17_JOB_ERR_ARGUMENT &&
+                  agxw_g17_job_run_triangle(job2, boot, &bundle, &job_ops, NULL, &expectation) ==
+                      AGXW_G17_JOB_ERR_ARGUMENT,
+              "missing job or gfx-data view refused");
+        memset(job2, 0, sizeof(*job2));
+        check(agxw_g17_job_run_triangle(job2, boot, &empty, &job_ops, jm.gfx, &expectation) ==
+                  AGXW_G17_JOB_ERR_BUNDLE,
+              "unparsed bundle refused");
+    }
+
+    printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
+    return failures ? 1 : 0;
+}

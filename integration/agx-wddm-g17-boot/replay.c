@@ -8,6 +8,10 @@
  * page tables the driver wrote with its own, independent walker.
  *
  * usage: replay <output-directory>
+ *
+ * The model is reusable: a replay that defines AGXW_G17_BOOT_MODEL_ONLY and
+ * includes this file gets the model and run_case() without the startup cases
+ * and main(), plus the `ext` hooks below (all NULL here).
  */
 #include "agxw_g17_boot.h"
 #include <stdarg.h>
@@ -41,7 +45,7 @@ struct phys
     uint8_t *cpu;
     int object; /* graph object id, or -1 */
 };
-static struct phys mem[1024];
+static struct phys mem[2048];
 static int nmem;
 static uint64_t next_pa;
 static void *page_arrays[64];
@@ -64,6 +68,8 @@ static int pa_object(uint64_t pa)
 static uint8_t *add_region(uint64_t pa, uint64_t size, int with_cpu)
 {
     uint8_t *cpu = NULL;
+    if (nmem >= (int)(sizeof(mem) / sizeof(mem[0])))
+        abort();
     if (with_cpu)
     {
         if (posix_memalign((void **)&cpu, PAGE, size))
@@ -151,6 +157,18 @@ static int walk(uint64_t root, uint64_t va, uint64_t *pa, uint64_t *pte)
 #define PA_DATA_GFX1 UINT64_C(0x100025c0000)
 
 /* ---- Hardware and firmware model --------------------------------------------------- */
+
+/* Extension points for replays built on this model. Not reset by run_case. */
+static struct
+{
+    /* An EP 0x21 message the startup model does not know; return 1 if handled. */
+    int (*control)(int role, uint64_t message);
+    void (*tick)(void);
+    void (*sleep)(uint32_t us);
+    void (*tlbi)(void);
+    /* Nonzero: role's outbound FIFO reports full. */
+    int (*a2i_full)(int role);
+} ext;
 
 struct knobs
 {
@@ -289,6 +307,8 @@ static void tick(void)
                 report(1, 1, 8);
             }
         }
+    if (ext.tick)
+        ext.tick();
 }
 
 static void fw_boot_writes(int role)
@@ -491,6 +511,8 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
                 set_counters(0, 2, 2, 2);
             return;
         }
+        if (ext.control && ext.control(r, msg))
+            return;
         violation("unexpected control %llx", (unsigned long long)msg);
         return;
     }
@@ -536,7 +558,7 @@ static uint32_t mmio_read32(void *c, uint32_t w, uint32_t off)
         if (off == 0x44)
             return m.cpu[r];
         if (off == 0x8110)
-            return m.k.a2i_stuck ? (1u << 16) : (1u << 17);
+            return m.k.a2i_stuck || (ext.a2i_full && ext.a2i_full(r)) ? (1u << 16) : (1u << 17);
         if (off == 0x8114)
         {
             int n = m.i2a[r].count < QCAP ? m.i2a[r].count : QCAP;
@@ -643,7 +665,7 @@ static void mmio_write64(void *c, uint32_t w, uint32_t off, uint64_t v)
         violation("bad 64-bit write %x", off);
         return;
     }
-    if (m.k.a2i_stuck)
+    if (m.k.a2i_stuck || (ext.a2i_full && ext.a2i_full(r)))
         violation("write to a full FIFO");
     if (off == 0x8800)
     {
@@ -658,7 +680,8 @@ static void mmio_write64(void *c, uint32_t w, uint32_t off, uint64_t v)
 static void sleep_us(void *c, uint32_t us)
 {
     (void)c;
-    (void)us;
+    if (ext.sleep)
+        ext.sleep(us);
     tick();
 }
 static uint64_t counter(void *c)
@@ -682,6 +705,8 @@ static void tlbi_all(void *c)
         if (m.k.root_change)
             st64(m.pagetables, 8, (PA_DATA_GFX + 0xc000) | 3);
     }
+    if (ext.tlbi)
+        ext.tlbi();
 }
 static int alloc_dma(void *c, uint32_t role, uint8_t ep, uint64_t size, uint64_t *pa)
 {
@@ -830,6 +855,7 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
     return *status_out;
 }
 
+#ifndef AGXW_G17_BOOT_MODEL_ONLY
 static int order_index(const char *e)
 {
     for (int i = 0; i < m.norder; i++)
@@ -996,3 +1022,4 @@ int main(int argc, char **argv)
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
     return failures ? 1 : 0;
 }
+#endif /* AGXW_G17_BOOT_MODEL_ONLY */
