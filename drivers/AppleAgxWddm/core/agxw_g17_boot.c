@@ -626,6 +626,8 @@ static int admit(struct agxw_g17_boot *b)
     }
     if (b->config.trace_flags & ~AGXW_G17_TRACE_RECOVERY)
         return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT, b->config.trace_flags);
+    if (b->config.perf_policy > AGXW_G17_PERF_NO_BOOST)
+        return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT, 0x9e70000u | b->config.perf_policy);
     return 0;
 }
 
@@ -1165,6 +1167,19 @@ static int run(struct agxw_g17_boot *b)
         uint8_t *p = private_cpu(b);
         st32(p, STATUS_A_GFX, ld32(p, STATUS_A_GFX) | b->config.trace_flags);
     }
+    if (b->config.perf_policy == AGXW_G17_PERF_NO_BOOST)
+    {
+        /* Items P1-P2: exactly the three controller words, only if they hold
+         * the generated values, before any initdata doorbell. */
+        uint8_t *sh = (uint8_t *)b->graph.buffers[AGXW_G17_SHARED_CLUSTER].cpu;
+        if (sh == NULL || ld32(sh, 0x5d68) != 74u || ld32(sh, 0x5d70) != 90u ||
+            ld32(sh, 0x5dcc) != 74u)
+            return fail(b, AGXW_G17_BOOT_ERR_GRAPH, 0x9e7f0000u);
+        st32(sh, 0x5d68, 100u);
+        st32(sh, 0x5d70, 100u);
+        st32(sh, 0x5dcc, 100u);
+    }
+    b->perf_policy_applied = b->config.perf_policy;
     if ((status = service(b)) != 0)
         return status;
 

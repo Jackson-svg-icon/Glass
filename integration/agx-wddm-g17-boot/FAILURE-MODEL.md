@@ -79,3 +79,21 @@ show that each one fails closed, or that it cannot happen by construction.
 Interrupt routing, scheduling, job submission, completion, display, UMD,
 dxgkrnl device creation and TDR recovery. The adapter stays inert toward
 dxgkrnl apart from the startup result.
+
+## No-boost performance policy (2026-11-09, after boot 63)
+
+On J813 under Windows, GFX1's utilization controller boosts around the job
+(0x3000209 state 4-25, 0x300021d logging its 74 % target) and the fragment
+pass then never reaches end-of-render; Linux never boosted. Laid against
+Asahi's named G13 HwDataA fields, shared +0x5d68 is perf_tgt_utilization
+(74), +0x5d70 perf_boost_min_util (90), +0x5dcc perf_tgt_utilization_2
+(74). An opt-in policy raises all three to 100 so the controller has no
+reason to leave the base state. Written before the code.
+
+P1. Patch any other word (performance tables, thermal or power limits), or
+    these words unless they hold exactly the generated 74, 90 and 74
+    (refuse the startup otherwise).
+P2. Patch after the firmware may have read them: only between the graph
+    build and the first initdata doorbell, as the trace flags are.
+P3. Accept a policy value other than native (0) or no-boost (1), or lose
+    which one was applied.

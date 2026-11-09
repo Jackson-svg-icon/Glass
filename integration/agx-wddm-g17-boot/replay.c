@@ -176,7 +176,8 @@ struct knobs
     int gfx_off, power_stuck, bad_family, bad_cores, bad_boot_control, hello_bad,
         hello_silent, ap_bad, ack_bad, crash_initdata, recovery, corrupt_cursor,
         root_change, root2_absent, a2i_stuck, openings_stuck, idle_stuck, dma_fail,
-        lock_fw_stuck, data_size_bad, lower_dirty, trace_flags_bad, noise;
+        lock_fw_stuck, data_size_bad, lower_dirty, trace_flags_bad, noise, perf_no_boost,
+        perf_policy_bad;
 };
 
 #define QCAP 32
@@ -197,6 +198,8 @@ static struct
 {
     struct knobs k;
     uint32_t pwr[2];
+    /* Items P1-P2: the controller words as each role's initdata doorbell saw them. */
+    uint32_t perf_seen[2][4];
     int pwr_countdown[2];
     uint32_t boot_control, gating, cpu[2];
     struct queue i2a[2];
@@ -474,6 +477,16 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
             pa_object(pa) != (r ? AGXW_G17_SECONDARY_INITDATA : AGXW_G17_PRIMARY_INITDATA) ||
             (pte & (1u << 11)))
             violation("initdata root not reachable as a global leaf by role %d", r);
+        {
+            uint8_t *sh = fw_va(SHARED_VA);
+            if (sh)
+            {
+                m.perf_seen[r][0] = ld32(sh, 0x5d68);
+                m.perf_seen[r][1] = ld32(sh, 0x5d70);
+                m.perf_seen[r][2] = ld32(sh, 0x5dcc);
+                m.perf_seen[r][3] = ld32(sh, 0x5d74);
+            }
+        }
         f->doorbell = 1;
         f->ack_countdown = 3;
         return;
@@ -902,6 +915,8 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
                                                uat_write, uat_sync,     uat_resolve};
     cfg.graph_ops = (struct agxw_g17_ops){&m, graph_allocate, graph_release, graph_sync};
     cfg.trace_flags = k->trace_flags_bad ? 1u : AGXW_G17_TRACE_RECOVERY;
+    cfg.perf_policy = k->perf_policy_bad ? 2u : k->perf_no_boost ? AGXW_G17_PERF_NO_BOOST
+                                                                 : AGXW_G17_PERF_NATIVE;
     ops.context = &m;
     memset(boot, 0, sizeof(*boot));
     *status_out = agxw_g17_boot_run(boot, &ops, &cfg);
@@ -1040,6 +1055,24 @@ int main(int argc, char **argv)
     FAILCASE(data_size_bad, "DATA size", AGXW_G17_STAGE_ADMIT, AGXW_G17_BOOT_ERR_REGION, 0);
     FAILCASE(lower_dirty, "dirty lower root", AGXW_G17_STAGE_ADMIT, AGXW_G17_BOOT_ERR_REGION, 0);
     FAILCASE(trace_flags_bad, "trace flags", AGXW_G17_STAGE_ADMIT, AGXW_G17_BOOT_ERR_ARGUMENT, 0);
+    FAILCASE(perf_policy_bad, "performance policy 2", AGXW_G17_STAGE_ADMIT, AGXW_G17_BOOT_ERR_ARGUMENT, 0);
+    {
+        /* Items P1-P3: no-boost changes exactly the three controller words, before
+         * either initdata doorbell; native leaves 74/90/74. */
+        struct knobs k = {0};
+        run_case(&k, &s, NULL);
+        check(s == 0 && boot->perf_policy_applied == AGXW_G17_PERF_NATIVE &&
+                  m.perf_seen[0][0] == 74 && m.perf_seen[0][1] == 90 && m.perf_seen[0][2] == 74 &&
+                  m.perf_seen[1][0] == 74 && m.perf_seen[1][3] == 50,
+              "native policy: both roles start with the generated 74/90/74");
+        k.perf_no_boost = 1;
+        run_case(&k, &s, NULL);
+        check(s == 0 && boot->perf_policy_applied == AGXW_G17_PERF_NO_BOOST && m.violations == 0 &&
+                  m.perf_seen[0][0] == 100 && m.perf_seen[0][1] == 100 && m.perf_seen[0][2] == 100 &&
+                  m.perf_seen[1][0] == 100 && m.perf_seen[1][1] == 100 && m.perf_seen[1][2] == 100 &&
+                  m.perf_seen[0][3] == 50 && m.perf_seen[1][3] == 50,
+              "no-boost policy: 100/100/100 before both initdata doorbells, neighbours unchanged, RUNNING");
+    }
     {
         struct knobs k = {0};
         k.gfx_off = k.power_stuck = 1;

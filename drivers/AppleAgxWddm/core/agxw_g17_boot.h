@@ -56,6 +56,10 @@ extern "C" {
 
 /* Only the recovery classifier trace bit may be requested (live_boot.rs). */
 #define AGXW_G17_TRACE_RECOVERY UINT32_C(0x200)
+/* GFX1 utilization controller (shared +0x5d68 / +0x5dcc perf_tgt_utilization,
+ * +0x5d70 perf_boost_min_util): native 74/90/74, no-boost 100/100/100. */
+#define AGXW_G17_PERF_NATIVE 0u
+#define AGXW_G17_PERF_NO_BOOST 1u
 
 enum agxw_g17_window {
     AGXW_G17_WINDOW_SGX = 0,
@@ -160,6 +164,7 @@ struct agxw_g17_boot_config {
     /* Callbacks for the G17 graph's 15 allocations. */
     struct agxw_g17_ops graph_ops;
     uint32_t trace_flags; /* 0 or AGXW_G17_TRACE_RECOVERY */
+    uint32_t perf_policy; /* AGXW_G17_PERF_NATIVE or AGXW_G17_PERF_NO_BOOST (items P1-P3) */
 };
 
 #define AGXW_G17_TRACE_MAGIC UINT32_C(0x42373147) /* 'G17B' */
@@ -316,6 +321,7 @@ struct agxw_g17_boot {
      * into [1]. Render completion needs 0xc00, compute bit 12. */
     uint64_t signalled[2];
     struct agxw_g17_report_log report_log;
+    uint32_t perf_policy_applied; /* the policy in force (P3) */
     /* GFX1 power-controller decisions seen in drained trace records. */
     struct {
         uint32_t updates;    /* 0x3000209 */
