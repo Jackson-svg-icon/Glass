@@ -94,6 +94,7 @@ static struct
     /* Split publication: 1 between a TA doorbell and its fragment doorbell. */
     int split_phase, ta_countdown, ta_done, split_ta_doorbells;
     uint64_t stalled_us, ta_done_stalled_us; /* busy-wait time, and its value when the TA retired */
+    int no_refill; /* item 77: a WDDM submit (no expectation) must not refill the output */
     /* Generation N: the draw generation in flight, generation 1's graph at its doorbell. */
     uint32_t generation;
     int gen1_saved;
@@ -892,7 +893,10 @@ static void fw_check_next(uint32_t gen)
            jm.k.split ? "already stamped by the split wait" : "previous");
     for (int i = 0; i < 16; i++)
         a5 &= region_is(X_CTX, X_PIXELS + (uint64_t)i * PAGE, PAGE, 0xa5);
-    expect(a5, "generation %u: output refilled with 0xa5 before its doorbell", gen);
+    if (jm.no_refill)
+        expect(!a5, "generation %u: output not refilled without an expectation (item 77)", gen);
+    else
+        expect(a5, "generation %u: output refilled with 0xa5 before its doorbell", gen);
     expect_gpc_words(gen);
 }
 
@@ -1869,6 +1873,104 @@ int main(int argc, char **argv)
     check(jm.doorbells == 2 && boot->report_log.first_recovery != AGXW_G17_REPORT_NONE,
           "split: recovery while waiting: fails closed before the fragment record, recovery logged (item 65)");
     job_ops.split_delay_us = 0;
+    {
+        /* Items 71-77: the non-blocking WDDM path, split on (the submit-path default). */
+        struct jknobs k = K(split);
+        struct agxw_g17_uapi_cmd_render cmd, wide, bad;
+        uint64_t tag = 0;
+        int r, d0, pend = 0, sleeps0, okw = 1;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.base.flags = AGXW_G17_RENDER_PROCESS_EMPTY_TILES | AGXW_G17_RENDER_RSRC_SPEC_HI;
+        cmd.base.vdm_ctrl_stream_base = UINT64_C(0x1000018000);
+        cmd.base.isp_scissor_base = UINT64_C(0x10000180000);
+        cmd.base.isp_dbias_base = UINT64_C(0x100002d8000);
+        cmd.base.ppp_multisamplectl = 0x88u, cmd.base.ppp_ctrl = 0x202u;
+        cmd.base.width_px = 256u, cmd.base.height_px = 256u, cmd.base.layers = 1u;
+        cmd.base.utile_width_px = 32u, cmd.base.utile_height_px = 32u, cmd.base.samples = 1u;
+        cmd.base.isp_merge_upper_x = cmd.base.isp_merge_upper_y = 0x3bddb3d9u;
+        cmd.base.bg.usc = 0x170200u, cmd.base.bg.rsrc_spec = 0x40u;
+        cmd.base.eot.usc = 0x170400u;
+        cmd.base.partial_bg.usc = 0x170000u, cmd.base.partial_bg.rsrc_spec = 0x40u;
+        cmd.base.partial_eot.usc = 0x170400u;
+        cmd.base.isp_bgobjdepth = 0x3f800000u;
+        cmd.bg_rsrc_spec_hi = cmd.bg_partial_rsrc_spec_hi = 0xffff8000u;
+        wide = cmd, wide.base.width_px = 128u;
+        bad = cmd, bad.base.vdm_ctrl_stream_base = 0;
+        job_ops.split_delay_us = 100;
+        check(start(&k, NULL) == 0 && boot->running && run_job(job) == 0, "wddm: generation 1 completed");
+        /* Item 71: submit returns with only the TA record out. */
+        d0 = jm.doorbells, sleeps0 = jm.sleeps;
+        r = agxw_g17_job_submit(job, &cmd, 0x1234, &expectation);
+        check(r == 0 && jm.doorbells == d0 + 1 && job->inflight_phase == AGXW_G17_JOB_PHASE_TA &&
+                  !jm.completed && jm.sleeps == sleeps0,
+              "wddm: submit returns at once with only the TA record published (items 71, 72)");
+        check(agxw_g17_job_submit(job, NULL, 0x9999, &expectation) == AGXW_G17_JOB_ERR_STATE &&
+                  jm.doorbells == d0 + 1,
+              "wddm: a second submit while one is in flight is refused, nothing written (item 71)");
+        while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING && pend < 1000)
+            pend++, agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x1234 && jm.doorbells == d0 + 2 && jm.completed &&
+                  job->generation == 2 && job->trace.output_matches && m.violations == 0,
+              "wddm: service publishes the fragment after the TA, then retires tag 0x1234 once (items 72, 73)");
+        check(agxw_g17_job_service(job, &tag) == AGXW_G17_JOB_SERVICE_IDLE,
+              "wddm: nothing in flight after retirement: idle (item 73)");
+        /* Item 75: refusals before any write; the session continues. */
+        d0 = jm.doorbells;
+        check(agxw_g17_job_submit(job, &wide, 1, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
+                  agxw_g17_job_submit(job, &bad, 2, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
+                  jm.doorbells == d0 && job->trace.failed_stage == 0 && job->succeeded &&
+                  job->generation_count == 2 && boot->running && !boot->faulted,
+              "wddm: a changed size and a bad VDM base are refused before any write (item 75)");
+        /* Item 77: without an expectation the output is not refilled. */
+        jm.no_refill = 1;
+        r = agxw_g17_job_submit(job, NULL, 0x55, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        okw &= r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x55 && job->generation == 3;
+        check(okw && m.violations == 0 && !job->trace.output_matches,
+              "wddm: a submit without expectation retires, output neither refilled nor read back (item 77)");
+        jm.no_refill = 0;
+        common("wddm", job);
+        jm.running = 0;
+    }
+    {
+        /* Item 76: paired publication through the same API. */
+        struct jknobs none3 = {0};
+        uint64_t tag = 0;
+        int r, d0;
+        job_ops.split_delay_us = 0;
+        check(start(&none3, NULL) == 0 && boot->running && run_job(job) == 0,
+              "wddm paired: generation 1 completed");
+        d0 = jm.doorbells;
+        r = agxw_g17_job_submit(job, NULL, 7, &expectation);
+        check(r == 0 && jm.doorbells == d0 + 1 && job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW,
+              "wddm paired: one doorbell publishes both records (item 76)");
+        while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+            agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 7 && jm.doorbells == d0 + 1 && m.violations == 0,
+              "wddm paired: service only waits, retires tag 7 (item 76)");
+        jm.running = 0;
+    }
+    {
+        /* Item 74: a recovery seen by service faults with evidence; terminal after. */
+        struct jknobs k = {.split = 1, .recovery_next = 1};
+        uint64_t tag = 0;
+        int r = 0, s1;
+        job_ops.split_delay_us = 100;
+        check(start(&k, NULL) == 0 && boot->running, "wddm recovery: startup reached RUNNING");
+        s1 = run_job(job);
+        if (s1 == 0 && (r = agxw_g17_job_submit(job, NULL, 3, &expectation)) == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(s1 == 0 && r == AGXW_G17_JOB_ERR_FIRMWARE && job->generations[1].status == AGXW_G17_JOB_ERR_FIRMWARE &&
+                  agxw_g17_job_service(job, &tag) == AGXW_G17_JOB_ERR_STATE &&
+                  agxw_g17_job_submit(job, NULL, 4, &expectation) == AGXW_G17_JOB_ERR_STATE,
+              "wddm recovery: service fails closed, later calls refused (item 74)");
+        after_fault("wddm recovery", job);
+        jm.running = 0;
+        job_ops.split_delay_us = 0;
+    }
     fault_case("crash during draw", K(crash_draw), AGXW_G17_JOB_ERR_FIRMWARE,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
     fault_case("corrupt report cursor during draw", K(corrupt_cursor_draw), AGXW_G17_JOB_ERR_FIRMWARE,

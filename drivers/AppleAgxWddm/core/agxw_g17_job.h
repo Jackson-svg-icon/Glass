@@ -33,6 +33,7 @@
 #include "agxw_g17_boot.h"
 #include "agxw_g17_bundle.h"
 #include "agxw_g17_render.h"
+#include "agxw_g17_uapi.h"
 
 #if defined(__cplusplus)
 extern "C" {
@@ -360,6 +361,30 @@ struct agxw_g17_job {
     struct agxw_g17_job_generation generations[AGXW_G17_JOB_GENERATIONS];
     struct agxw_g17_job_postmortem postmortem;
     uint8_t rgba[AGXW_G17_TRIANGLE_BYTES];
+    /* Items 71-77: the generation in flight between submit and retirement. */
+    uint32_t inflight_generation; /* 0 = none */
+    uint32_t inflight_phase;      /* AGXW_G17_JOB_PHASE_* */
+    uint32_t inflight_polls;      /* service calls so far */
+    uint32_t inflight_checked;    /* an expectation was given (test path) */
+    uint64_t inflight_tag;
+    struct agxw_g17_job_expect inflight_expect;
+    /* Item 75: a submitted command's translation, checked before any write. */
+    struct agxw_g17_render_parameters next_parameters;
+    struct agxw_g17_render_controls next_controls;
+    uint64_t next_usc_required[2];
+};
+
+enum agxw_g17_job_phase {
+    AGXW_G17_JOB_PHASE_NONE = 0,
+    AGXW_G17_JOB_PHASE_TA = 1,  /* split: only the TA record is published */
+    AGXW_G17_JOB_PHASE_DRAW = 2 /* both records published */
+};
+
+/* agxw_g17_job_service results (negative = agxw_g17_job_result failure). */
+enum agxw_g17_job_service_result {
+    AGXW_G17_JOB_SERVICE_IDLE = 0,    /* nothing in flight */
+    AGXW_G17_JOB_SERVICE_PENDING = 1, /* still running */
+    AGXW_G17_JOB_SERVICE_RETIRED = 2  /* the in-flight generation retired; *tag set */
 };
 
 /* Linux J813 known answers (spec 5.1). */
@@ -376,6 +401,20 @@ void agxw_g17_sha256(const uint8_t *data, size_t size, uint8_t out[32]);
  * (ERR_STATE / ERR_BUSY: the session continues), or a failure after
  * publication (the session faults, both CPUs stop, everything is kept). */
 int agxw_g17_job_run_next(struct agxw_g17_job *job, const struct agxw_g17_job_expect *expect);
+
+/* Items 71-77, the WDDM path. Publish the next generation and return
+ * without waiting: `command` (NULL repeats the previous one) is translated
+ * and must keep generation 1's dimensions; with the split on only the TA
+ * record goes out. `expect` (NULL in WDDM) refills the output with 0xa5
+ * and has service read it back at retirement. Refusals write nothing
+ * (ERR_STATE, ERR_BUSY, ERR_TRANSLATE: the session continues); a failure
+ * after the first write faults the session. */
+int agxw_g17_job_submit(struct agxw_g17_job *job, const struct agxw_g17_uapi_cmd_render *command,
+                        uint64_t tag, const struct agxw_g17_job_expect *expect);
+/* One bounded step for the generation in flight: services the firmware,
+ * publishes a split generation's fragment record once its TA retired, and
+ * reports retirement (*tag) or a failure (faulted, terminal). */
+int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag);
 
 /* `job` must be zero-initialized by the caller and outlive the session.
  * Requires boot->running (not faulted, not crashed). `gfx_data_view` is a

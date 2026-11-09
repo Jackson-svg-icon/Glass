@@ -353,6 +353,36 @@ then publishes the fragment record. It is a diagnostic, not a fix.
 70. Split generation N differently. Each generation follows 64-68, after its
     TA timestamps are re-zeroed and against its own outer index.
 
+## Non-blocking submission for the WDDM path (checkpoint 2, 2026-11-09)
+
+WDDM's SubmitCommand must return at once, and the existing 2 ms completion
+poll worker drives progress. `agxw_g17_job_submit` publishes a generation
+and returns. `agxw_g17_job_service` advances it: it publishes the fragment
+record once the TA has retired, then reports retirement. `run_next` becomes
+submit plus a service loop.
+
+71. Block in submit on GPU progress, or accept a submit while another
+    generation is in flight, after a fault, or before generation 1
+    retired. A refused submit writes nothing and the session continues.
+72. Publish the fragment record from service before the TA rule of item 64
+    holds, twice, or after a fault. A service call may stall only the
+    settle (at most 2 ms); otherwise it returns at once.
+73. Report a tag before its generation's pair completes (both stamps
+    generation x 0x100, scheduler retired, outer and inner heads), report
+    it twice, or lose it. With an expectation, the read-back, oracle and
+    hash run once, at retirement.
+74. Let a recovery, crash or bounded timeout seen by service pass as
+    progress. It faults with the full evidence (live registers, stop,
+    post-mortem, generation record) and every later call is refused.
+    The bound is 10 s per generation, as before.
+75. Accept a command that does not translate, or that changes the target
+    dimensions, layers or samples set at generation 1. It is refused before
+    any write. A NULL command repeats the previous one.
+76. Change paired behaviour: with the split off, submit publishes both
+    records and service only waits for completion.
+77. Refill the output with the 0xa5 sentinel without an expectation. Only
+    the test path (an expectation given) refills and reads back.
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -403,5 +433,11 @@ firmware model and injects one fault per case. Item -> case:
 | 65 | split: TA never retires: bounded at 100000 10-us spin steps, tag 'ST', post-mortem, no fragment doorbell; recovery while waiting fails closed before the fragment record; the wait stalls, never sleeps short; TA retired but never stamped: no fragment record |
 | 68, 70 | split: trace version 2 and every generation record keep delay, polls, TA end and both counters; generations 2..4 split the same way |
 | 69 | split settle 1 us runs as 1 us, 1 s is capped at 2 ms; off by default (every paired case unchanged) |
+| 71, 72 | wddm: submit returns with only the TA record out and no sleep; a second submit in flight is refused with nothing written; service publishes the fragment after the TA rule (both records at submit despite split: mutation run caught) |
+| 73 | wddm: tag 0x1234 retires once, only after the model completed the pair; idle afterwards (retire without the pair check: mutation run caught); generations 2..6 now run through submit + service |
+| 74 | wddm recovery: a recovery seen by service fails closed with the fault evidence; later service and submit refused |
+| 75 | wddm: a changed width and a zero VDM base are refused before any write, trace untouched, session continues (size check removed: mutation run caught); re-encoding the same command reproduces generation 1's descriptors |
+| 76 | wddm paired: one doorbell, service only waits |
+| 77 | wddm: a submit without expectation retires without refilling or reading back the output |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

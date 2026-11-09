@@ -670,7 +670,9 @@ static void triangle_parameters(struct agxw_g17_render_parameters *p,
 
 /* command.rs translate_render_command for the admitted subset, from an M5
  * drm_asahi render payload (agxw_g17_uapi.h). */
-static int translate(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *u)
+static int translate_to(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *u,
+                        struct agxw_g17_render_parameters *p, struct agxw_g17_render_controls *ctl,
+                        uint64_t usc_required[2])
 {
     const struct ntasi_kmd_uapi_cmd_render *c = &u->base;
     const uint64_t spec_bg = c->bg.rsrc_spec | ((uint64_t)u->bg_rsrc_spec_hi << 32);
@@ -678,8 +680,6 @@ static int translate(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_rend
     const uint64_t spec_pbg = c->partial_bg.rsrc_spec | ((uint64_t)u->bg_partial_rsrc_spec_hi << 32);
     const uint64_t spec_peot =
         c->partial_eot.rsrc_spec | ((uint64_t)u->bg_eot_partial_rsrc_spec_hi << 32);
-    struct agxw_g17_render_parameters *p = &j->parameters;
-    struct agxw_g17_render_controls *ctl = &j->controls;
     uint64_t mask, utile_bytes, background, end_of_tile, partial_background, partial_end_of_tile;
     uint32_t samples_log2;
     int status;
@@ -787,12 +787,17 @@ static int translate(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_rend
     ctl->partial_store_pipeline_2 = p->partial_store_pipeline;
     ctl->partial_store_pipeline_2_bind = p->partial_store_pipeline_bind;
     /* drm.rs:361-362, render.rs:110-121 */
-    j->usc_required[0] = 0x7d4000u;
-    j->usc_required[1] = 0x934000u;
-    if (j->usc_required[0] == 0u || j->usc_required[0] > USC_CAPACITY ||
-        j->usc_required[1] == 0u || j->usc_required[1] > USC_CAPACITY)
+    usc_required[0] = 0x7d4000u;
+    usc_required[1] = 0x934000u;
+    if (usc_required[0] == 0u || usc_required[0] > USC_CAPACITY || usc_required[1] == 0u ||
+        usc_required[1] > USC_CAPACITY)
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
     return 0;
+}
+
+static int translate(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *u)
+{
+    return translate_to(j, u, &j->parameters, &j->controls, j->usc_required);
 }
 
 /* ---- Driver objects in the user VM ------------------------------------------------------- */
@@ -1937,112 +1942,230 @@ static int publish_next_draw(struct agxw_g17_job *j, uint32_t generation)
     return 0;
 }
 
-/* Item 56: poll generation N to retirement, bounded, draining every step. */
-static int next_poll(struct agxw_g17_job *j, uint32_t generation, struct agxw_g17_job_generation *g)
+
+/* Item 64 as one non-blocking check: TA record consumed, TA end timestamp
+ * landed, the firmware wrote the TA's stamp. */
+static int split_ready(struct agxw_g17_job *j, uint32_t generation, uint64_t *ta_end)
 {
-    const uint32_t head = agxw_g17_graphics_pointer_head(generation);
-    const uint32_t heads[3] = {head, head, head};
-    uint32_t outer[3], inner[6];
-    int status;
-    enter(j, AGXW_G17_JOB_STAGE_DRAW_POLL);
-    for (uint32_t poll = 0; poll < NEXT_POLLS; poll++)
-    {
-        struct agxw_g17_graphics_completion c;
-        g->polls = poll + 1u;
-        if ((status = agxw_g17_boot_poll(j->boot)) != 0)
-            return fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status);
-        read_outer(j, outer);
-        read_inner(j, inner);
-        completion(j, &c);
-        if (same3(outer, j->outer_head) && inner_are(inner, heads) &&
-            agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, generation * 0x100u))
-            return 0;
-        agxw_g17_boot_sleep(j->boot, POLL_US);
-    }
-    return fail(j, AGXW_G17_JOB_ERR_TIMEOUT, pack(outer, inner));
+    uint32_t outer[3];
+    uint64_t end;
+    read_outer(j, outer);
+    barrier(j);
+    end = get64(j->graph.cpu, TIMESTAMPS + 8u);
+    if (!same3(outer, j->outer_head) || end == 0u ||
+        get32(j->signals.cpu, STAMPS_A + queue_ids[0] * 4u) != generation * 0x100u)
+        return 0;
+    *ta_end = end;
+    return 1;
 }
 
-int agxw_g17_job_run_next(struct agxw_g17_job *j, const struct agxw_g17_job_expect *expect)
+static struct agxw_g17_job_generation *inflight(struct agxw_g17_job *j)
+{
+    return &j->generations[j->generation_count - 1u];
+}
+
+/* Items 72-74: fail closed with the full evidence; the session is terminal. */
+static int inflight_failed(struct agxw_g17_job *j, int status)
+{
+    struct agxw_g17_job_generation *g = inflight(j);
+    fault(j);
+    end_generation(j, g, status);
+    j->inflight_generation = 0;
+    j->inflight_phase = AGXW_G17_JOB_PHASE_NONE;
+    return status;
+}
+
+int agxw_g17_job_submit(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *command,
+                        uint64_t tag, const struct agxw_g17_job_expect *expect)
 {
     struct agxw_g17_job_generation *g;
     uint32_t generation;
+    uint16_t head;
+    uint8_t *graph;
     int status;
 
-    if (j == NULL || expect == NULL)
+    if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
-    /* Item 51: only after a completed generation on a live session. */
+    /* Items 51, 71: only after a retired generation, one in flight, live session. */
     if (!j->published || !j->succeeded || j->faulted || j->boot == NULL || !j->boot->running ||
         j->boot->faulted || j->generation == 0u || j->generation >= GENERATION_MAX ||
-        j->generation_count >= AGXW_G17_JOB_GENERATIONS)
+        j->generation_count >= AGXW_G17_JOB_GENERATIONS || j->inflight_generation != 0u)
         return AGXW_G17_JOB_ERR_STATE;
     generation = j->generation + 1u;
     if (!retired(j, j->generation))
         return AGXW_G17_JOB_ERR_BUSY; /* nothing written: the session continues */
+    if (command != NULL)
+    {
+        /* Item 75: translate and compare before any write; a refusal leaves no trace. */
+        const uint32_t saved_stage = j->trace.failed_stage;
+        const int32_t saved_status = j->trace.status;
+        const uint64_t saved_detail = j->trace.detail;
+        const struct agxw_g17_render_parameters *was = &j->parameters, *now_p = &j->next_parameters;
+        status = translate_to(j, command, &j->next_parameters, &j->next_controls,
+                              j->next_usc_required);
+        if (status == 0 &&
+            (now_p->width != was->width || now_p->height != was->height ||
+             now_p->layers != was->layers || now_p->utile_config != was->utile_config ||
+             now_p->tib_blocks != was->tib_blocks))
+            status = AGXW_G17_JOB_ERR_TRANSLATE;
+        j->trace.failed_stage = saved_stage;
+        j->trace.status = saved_status;
+        j->trace.detail = saved_detail;
+        if (status != 0)
+            return status;
+    }
 
-    /* From the first write on, failures fault (items 52-56). */
+    /* From the first write on, failures fault (items 52-56, 71). */
     g = begin_generation(j, generation);
     j->succeeded = 0;
     enter(j, AGXW_G17_JOB_STAGE_PUBLISH);
-    rebuild_frame(j, generation);
-    /* Item 57: the retired output gets the sentinel before this draw. */
-    for (uint64_t off = 0; off < AGXW_G17_TRIANGLE_BYTES; off += PAGE)
+    graph = j->graph.cpu;
+    if (command != NULL)
     {
-        uint8_t *cpu = run_cpu(j, AGXW_G17_TRIANGLE_PIXELS + off);
-        if (cpu == NULL)
-        {
-            status = fail(j, AGXW_G17_JOB_ERR_STATE, AGXW_G17_TRIANGLE_PIXELS + off);
+        j->parameters = j->next_parameters;
+        j->controls = j->next_controls;
+        j->usc_required[0] = j->next_usc_required[0];
+        j->usc_required[1] = j->next_usc_required[1];
+        /* The driver objects' addresses, as build() applied them to generation 1. */
+        if ((status = apply_owned_state(j)) != 0)
             goto failed;
-        }
-        memset(cpu, 0xa5, PAGE);
+        memset(graph, 0, SCHEDULER);
+        if ((status = encode_descriptors(j, graph)) != 0)
+            goto failed;
+        memcpy(j->descriptor_template, graph, SCHEDULER);
     }
+    rebuild_frame(j, generation);
     memset(j->rgba, 0, sizeof(j->rgba));
     j->trace.oracle_passed = j->trace.output_matches = 0;
+    if (expect != NULL)
+    {
+        /* Items 57, 77: only the test path refills the output with the sentinel. */
+        for (uint64_t off = 0; off < AGXW_G17_TRIANGLE_BYTES; off += PAGE)
+        {
+            uint8_t *cpu = run_cpu(j, AGXW_G17_TRIANGLE_PIXELS + off);
+            if (cpu == NULL)
+            {
+                status = fail(j, AGXW_G17_JOB_ERR_STATE, AGXW_G17_TRIANGLE_PIXELS + off);
+                goto failed;
+            }
+            memset(cpu, 0xa5, PAGE);
+        }
+        j->inflight_expect = *expect;
+    }
     barrier(j);
     if ((status = publish_next_draw(j, generation)) != 0)
         goto failed;
     apply_gpc_perf(j, g);
-    /* Item 55: fresh flags, then both records at the application head. */
+    /* Item 55: fresh flags, then the records at the application head. */
     j->boot->signalled[0] = j->boot->signalled[1] = 0;
-    if (split_delay(j) == 0u)
-    {
-        if ((status = publish_records(j, j->outer_head,
-                                      (uint16_t)agxw_g17_graphics_pointer_head(generation))) != 0)
-            goto failed;
-        g->draw_counter = now(j);
-        if ((status = doorbell(j)) != 0)
-            goto failed;
-    }
-    else
-    {
-        /* Item 70: the same split as generation 1, against this outer index. */
-        const uint16_t head = (uint16_t)agxw_g17_graphics_pointer_head(generation);
-        if ((status = publish_record_range(j, j->outer_head, head, 0, 1)) != 0)
-            goto failed;
-        g->draw_counter = now(j);
-        if ((status = doorbell(j)) != 0 || (status = split_wait(j, generation, &g->split_polls, &g->split_ta_end)) != 0)
-            goto failed;
-        put32(j->queues.cpu, pointers_at[1] + 0x40u, head);
-        if ((status = publish_record_range(j, j->outer_head, head, 1, 1)) != 0)
-            goto failed;
-        g->fragment_counter = now(j);
-        if ((status = doorbell(j)) != 0)
-            goto failed;
-    }
-    if ((status = next_poll(j, generation, g)) != 0)
+    head = (uint16_t)agxw_g17_graphics_pointer_head(generation);
+    if ((status = publish_record_range(j, j->outer_head, head, 0, split_delay(j) ? 1u : 2u)) != 0)
         goto failed;
-    record_completion(j);
-    if ((status = readback(j, expect)) != 0)
+    g->draw_counter = now(j);
+    if ((status = doorbell(j)) != 0)
         goto failed;
-    enter(j, AGXW_G17_JOB_STAGE_DONE);
-    j->generation = generation;
-    j->succeeded = 1;
-    end_generation(j, g, 0);
+    j->inflight_generation = generation;
+    j->inflight_phase = split_delay(j) ? AGXW_G17_JOB_PHASE_TA : AGXW_G17_JOB_PHASE_DRAW;
+    j->inflight_polls = 0;
+    j->inflight_checked = expect != NULL;
+    j->inflight_tag = tag;
+    enter(j, AGXW_G17_JOB_STAGE_DRAW_POLL);
     return 0;
 
 failed:
     fault(j);
     end_generation(j, g, status);
     return status;
+}
+
+int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
+{
+    const uint32_t generation = j ? j->inflight_generation : 0u;
+    struct agxw_g17_job_generation *g;
+    int status;
+
+    if (j == NULL || tag == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    if (j->faulted)
+        return AGXW_G17_JOB_ERR_STATE;
+    if (generation == 0u)
+        return AGXW_G17_JOB_SERVICE_IDLE;
+    g = inflight(j);
+    /* Item 74: bounded, servicing the firmware on every call. */
+    if (++j->inflight_polls > NEXT_POLLS)
+    {
+        uint32_t outer[3], inner[6];
+        read_outer(j, outer);
+        read_inner(j, inner);
+        return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_TIMEOUT, pack(outer, inner)));
+    }
+    g->polls = j->inflight_polls;
+    if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+        return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status));
+    if (j->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+    {
+        /* Item 72: the fragment record once the TA retired, then the settle. */
+        const uint16_t head = (uint16_t)agxw_g17_graphics_pointer_head(generation);
+        if (!split_ready(j, generation, &g->split_ta_end))
+            return AGXW_G17_JOB_SERVICE_PENDING;
+        g->split_polls = j->inflight_polls;
+        if (j->boot->ops.stall_us)
+            j->boot->ops.stall_us(j->boot->ops.context, split_delay(j));
+        if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+            return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status));
+        put32(j->queues.cpu, pointers_at[1] + 0x40u, head);
+        if ((status = publish_record_range(j, j->outer_head, head, 1, 1)) != 0)
+            return inflight_failed(j, status);
+        g->fragment_counter = now(j);
+        if ((status = doorbell(j)) != 0)
+            return inflight_failed(j, status);
+        j->inflight_phase = AGXW_G17_JOB_PHASE_DRAW;
+        return AGXW_G17_JOB_SERVICE_PENDING;
+    }
+    {
+        const uint32_t h = agxw_g17_graphics_pointer_head(generation);
+        const uint32_t heads[3] = {h, h, h};
+        struct agxw_g17_graphics_completion c;
+        uint32_t outer[3], inner[6];
+        read_outer(j, outer);
+        read_inner(j, inner);
+        completion(j, &c);
+        /* Item 73: only a complete pair retires its tag. */
+        if (!same3(outer, j->outer_head) || !inner_are(inner, heads) ||
+            !agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, generation * 0x100u))
+            return AGXW_G17_JOB_SERVICE_PENDING;
+    }
+    record_completion(j);
+    if (j->inflight_checked && (status = readback(j, &j->inflight_expect)) != 0)
+        return inflight_failed(j, status);
+    enter(j, AGXW_G17_JOB_STAGE_DONE);
+    j->generation = generation;
+    j->succeeded = 1;
+    end_generation(j, g, 0);
+    *tag = j->inflight_tag;
+    j->inflight_generation = 0;
+    j->inflight_phase = AGXW_G17_JOB_PHASE_NONE;
+    return AGXW_G17_JOB_SERVICE_RETIRED;
+}
+
+/* Items 51-58 on top of 71-77: submit, then service at 1 ms until retired. */
+int agxw_g17_job_run_next(struct agxw_g17_job *j, const struct agxw_g17_job_expect *expect)
+{
+    uint64_t tag = 0;
+    int status;
+    if (j == NULL || expect == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    if ((status = agxw_g17_job_submit(j, NULL, j->generation + 1u, expect)) != 0)
+        return status;
+    for (;;)
+    {
+        status = agxw_g17_job_service(j, &tag);
+        if (status < 0)
+            return status;
+        if (status == AGXW_G17_JOB_SERVICE_RETIRED)
+            return 0;
+        agxw_g17_boot_sleep(j->boot, POLL_US);
+    }
 }
 
 /* ---- Top level ------------------------------------------------------------------------------ */
