@@ -1,0 +1,538 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * J813 G17 boot probe: Windows platform for core/agxw_g17_boot.c.
+ *
+ * Selected only by AgxwStartMode = 'G17B' with the J813 diagnostic profile.
+ * Runs once per boot inside DxgkDdiStartDevice at PASSIVE_LEVEL:
+ *
+ *   1. admit exactly nine translated memory resources from the device's
+ *      _CRS (three fixed register windows, six bootloader-reserved regions;
+ *      no interrupt),
+ *   2. map them (registers uncached, UAT control regions cacheable, the two
+ *      firmware DATA regions never mapped),
+ *   3. run the polled startup,
+ *   4. persist the trace and the admitted resources to the driver key,
+ *   5. fail the start on purpose. No adapter is published.
+ *
+ * Every allocation and mapping made here is deliberately leaked: after the
+ * first CPU start the firmware may DMA into any of it, and a stop request is
+ * not proof that it has stopped. Nothing registered here calls back into the
+ * driver later (no ISR, DPC, timer or work item), so the image may unload.
+ */
+#include "AppleAgxWddm.h"
+#include "agxw_g17_boot.h"
+
+#define AGXW_G17_TAG 'B71G'
+#define AGXW_G17_RESOURCES 9u
+#define AGXW_G17_ALIGN 0x4000u
+#define AGXW_G17_TABLES (AGXW_KERNEL_UAT_MAX_TABLES + 8u)
+#define AGXW_ARM64_TLBI_VMALLE1OS ARM64_SYSINSTR(1, 0, 8, 1, 0)
+#define AGXW_ARM64_CNTVCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 2)
+/* Probe outcome as seen by PnP; the registry trace is the real evidence. */
+#define AGXW_G17_STATUS_RUNNING STATUS_NOT_SUPPORTED
+#define AGXW_G17_STATUS_FAILED STATUS_DEVICE_HARDWARE_ERROR
+
+struct agxw_g17_table_ref
+{
+    uint64_t physical;
+    PUCHAR cpu;
+};
+
+struct agxw_g17_resource_record
+{
+    uint32_t magic; /* 'G17R' */
+    uint32_t count;
+    int32_t admission_status;
+    uint32_t reserved;
+    uint64_t base[AGXW_G17_RESOURCES];
+    uint64_t size[AGXW_G17_RESOURCES];
+};
+
+struct agxw_g17_platform
+{
+    PUCHAR windows[AGXW_G17_WINDOWS];
+    SIZE_T window_lengths[AGXW_G17_WINDOWS];
+    struct agxw_g17_resource_record resources;
+    struct agxw_g17_table_ref tables[AGXW_G17_TABLES];
+    ULONG table_count;
+    struct agxw_g17_boot_config config;
+    struct agxw_g17_boot boot;
+};
+
+/* Fixed register windows, in _CRS order (public t8142-j813-gpu.dtsi). */
+static const uint64_t AgxwG17WindowBase[AGXW_G17_WINDOWS] = {
+    AGXW_G17_SGX_BASE, AGXW_G17_GFX_WRAPPER_BASE, AGXW_G17_GFX1_WRAPPER_BASE};
+static const uint64_t AgxwG17WindowSize[AGXW_G17_WINDOWS] = {
+    AGXW_G17_SGX_SIZE, AGXW_G17_WRAPPER_SIZE, AGXW_G17_WRAPPER_SIZE};
+
+/* ---- Memory ------------------------------------------------------------------ */
+
+/* Physically contiguous, 16 KiB aligned, zeroed, never freed. */
+static PUCHAR AgxwG17AllocateContiguous(SIZE_T Size, BOOLEAN WriteCombined,
+                                        uint64_t *Physical)
+{
+    PHYSICAL_ADDRESS low, high, boundary;
+    PUCHAR base;
+    uint64_t pa, aligned;
+
+    *Physical = 0;
+    low.QuadPart = 0;
+    high.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
+    boundary.QuadPart = 0;
+    base = (PUCHAR)MmAllocateContiguousNodeMemory(
+        Size + AGXW_G17_ALIGN, low, high, boundary,
+        PAGE_READWRITE | (WriteCombined ? PAGE_WRITECOMBINE : 0u), MM_ANY_NODE_OK);
+    if (base == NULL)
+        return NULL;
+    pa = (uint64_t)MmGetPhysicalAddress(base).QuadPart;
+    aligned = (pa + AGXW_G17_ALIGN - 1u) & ~(uint64_t)(AGXW_G17_ALIGN - 1u);
+    base += (SIZE_T)(aligned - pa);
+    RtlZeroMemory(base, Size);
+    KeMemoryBarrier();
+    *Physical = aligned;
+    return base;
+}
+
+/* ---- Register windows ------------------------------------------------------------ */
+
+static PUCHAR AgxwG17Reg(struct agxw_g17_platform *P, uint32_t Window, uint32_t Offset,
+                         SIZE_T Width)
+{
+    if (Window >= AGXW_G17_WINDOWS || P->windows[Window] == NULL ||
+        (SIZE_T)Offset > P->window_lengths[Window] ||
+        Width > P->window_lengths[Window] - (SIZE_T)Offset)
+        return NULL;
+    return P->windows[Window] + Offset;
+}
+
+static uint32_t AgxwG17Read32(void *Context, uint32_t Window, uint32_t Offset)
+{
+    PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 4);
+    return reg ? READ_REGISTER_ULONG((volatile ULONG *)reg) : 0xffffffffu;
+}
+
+static void AgxwG17Write32(void *Context, uint32_t Window, uint32_t Offset, uint32_t Value)
+{
+    PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 4);
+    if (reg)
+        WRITE_REGISTER_ULONG((volatile ULONG *)reg, Value);
+}
+
+static uint64_t AgxwG17Read64(void *Context, uint32_t Window, uint32_t Offset)
+{
+    PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 8);
+    return reg ? READ_REGISTER_ULONG64((volatile ULONG64 *)reg) : UINT64_MAX;
+}
+
+static void AgxwG17Write64(void *Context, uint32_t Window, uint32_t Offset, uint64_t Value)
+{
+    PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 8);
+    if (reg)
+        WRITE_REGISTER_ULONG64((volatile ULONG64 *)reg, Value);
+}
+
+/* ---- Timing and barriers ------------------------------------------------------------ */
+
+static void AgxwG17Sleep(void *Context, uint32_t Us)
+{
+    LARGE_INTEGER interval;
+    AGXW_UNUSED(Context);
+    interval.QuadPart = -(LONGLONG)Us * 10;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+
+static void AgxwG17Stall(void *Context, uint32_t Us)
+{
+    AGXW_UNUSED(Context);
+    KeStallExecutionProcessor(Us);
+}
+
+static uint64_t AgxwG17Counter(void *Context)
+{
+    AGXW_UNUSED(Context);
+    return (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTVCT_EL0);
+}
+
+static void AgxwG17Barrier(void *Context)
+{
+    AGXW_UNUSED(Context);
+    __dsb(_ARM64_BARRIER_SY);
+}
+
+/* Linux mem::sync(); mem::tlbi_all(); mem::sync(). The AGX UAT is invalidated
+ * by the CPU's outer-shareable broadcast. Whether it honours a guest VMID is
+ * a hardware question this probe exists to answer. */
+static void AgxwG17TlbiAll(void *Context)
+{
+    AGXW_UNUSED(Context);
+    __dsb(_ARM64_BARRIER_SY);
+    __sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+    __dsb(_ARM64_BARRIER_SY);
+    __isb(_ARM64_BARRIER_SY);
+}
+
+static int AgxwG17AllocDma(void *Context, uint32_t Role, uint8_t Endpoint, uint64_t Size,
+                           uint64_t *Physical)
+{
+    AGXW_UNUSED(Context);
+    AGXW_UNUSED(Role);
+    AGXW_UNUSED(Endpoint);
+    if (Size == 0u || Size > (64u << 20))
+        return -1;
+    return AgxwG17AllocateContiguous((SIZE_T)Size, FALSE, Physical) ? 0 : -1;
+}
+
+/* ---- Kernel UAT callbacks ----------------------------------------------------------- */
+
+static int32_t AgxwG17UatAllocate(void *Context, uint32_t Level,
+                                  struct agxw_kernel_uat_page *Out)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    uint64_t pa;
+    PUCHAR cpu;
+    AGXW_UNUSED(Level);
+    if (p->table_count >= AGXW_G17_TABLES)
+        return -1;
+    cpu = AgxwG17AllocateContiguous(AGXW_G17_ALIGN, FALSE, &pa);
+    if (cpu == NULL)
+        return -1;
+    p->tables[p->table_count].physical = pa;
+    p->tables[p->table_count].cpu = cpu;
+    p->table_count++;
+    Out->physical_address = pa;
+    Out->cpu_cookie = (uint64_t)(ULONG_PTR)cpu;
+    Out->platform_cookie = pa;
+    return 0;
+}
+
+/* Never free a table: the firmware may have walked it. */
+static void AgxwG17UatFree(void *Context, const struct agxw_kernel_uat_page *Page)
+{
+    AGXW_UNUSED(Context);
+    AGXW_UNUSED(Page);
+}
+
+static int32_t AgxwG17UatRead(void *Context, const struct agxw_kernel_uat_page *Page,
+                              uint32_t Offset, uint64_t *Value)
+{
+    AGXW_UNUSED(Context);
+    if (Page == NULL || Page->cpu_cookie == 0u || Offset > AGXW_G17_ALIGN - 8u)
+        return -1;
+    *Value = *(volatile uint64_t *)((PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset);
+    return 0;
+}
+
+static int32_t AgxwG17UatWrite(void *Context, const struct agxw_kernel_uat_page *Page,
+                               uint32_t Offset, uint64_t Value)
+{
+    AGXW_UNUSED(Context);
+    if (Page == NULL || Page->cpu_cookie == 0u || Offset > AGXW_G17_ALIGN - 8u)
+        return -1;
+    *(volatile uint64_t *)((PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset) = Value;
+    return 0;
+}
+
+static int32_t AgxwG17UatResolve(void *Context, uint64_t Physical,
+                                 struct agxw_kernel_uat_page *Out)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    static const uint32_t borrowed[] = {AGXW_G17_REGION_PAGETABLES, AGXW_G17_REGION_SHARED_L2};
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(borrowed); i++)
+    {
+        const struct agxw_g17_memory_region *r = &p->config.regions[borrowed[i]];
+        if (r->cpu != NULL && Physical >= r->physical &&
+            Physical - r->physical <= r->size - AGXW_G17_ALIGN)
+        {
+            Out->physical_address = Physical;
+            Out->cpu_cookie = (uint64_t)(ULONG_PTR)(r->cpu + (Physical - r->physical));
+            Out->platform_cookie = Physical;
+            return 0;
+        }
+    }
+    for (ULONG i = 0; i < p->table_count; i++)
+    {
+        if (p->tables[i].physical == Physical)
+        {
+            Out->physical_address = Physical;
+            Out->cpu_cookie = (uint64_t)(ULONG_PTR)p->tables[i].cpu;
+            Out->platform_cookie = Physical;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* ---- Graph callbacks --------------------------------------------------------------- */
+
+static int AgxwG17GraphAllocate(void *Context, uint32_t Object, uint32_t Pages,
+                                struct agxw_g17_buffer *Buffer)
+{
+    uint64_t pa;
+    PUCHAR cpu;
+    uint64_t *pages;
+    AGXW_UNUSED(Context);
+    AGXW_UNUSED(Object);
+    if (Pages == 0u || Pages > AGXW_G17_MAX_OBJECT_PAGES)
+        return -1;
+    pages = (uint64_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, Pages * sizeof(uint64_t),
+                                        AGXW_G17_TAG);
+    if (pages == NULL)
+        return -1;
+    /* Linux maps these as write-combined GEM objects on the CPU side. */
+    cpu = AgxwG17AllocateContiguous((SIZE_T)Pages * AGXW_G17_ALIGN, TRUE, &pa);
+    if (cpu == NULL)
+        return -1; /* `pages` is leaked with the rest of the attempt */
+    for (uint32_t i = 0; i < Pages; i++)
+        pages[i] = pa + (uint64_t)i * AGXW_G17_ALIGN;
+    Buffer->cpu = cpu;
+    Buffer->pages = pages;
+    Buffer->cookie = pa;
+    Buffer->page_count = Pages;
+    return 0;
+}
+
+static int AgxwG17GraphRelease(void *Context, struct agxw_g17_buffer *Buffer)
+{
+    AGXW_UNUSED(Context);
+    AGXW_UNUSED(Buffer);
+    return -1; /* refuse: retained until reboot */
+}
+
+static int AgxwG17GraphSync(void *Context, const struct agxw_g17_buffer *Buffer)
+{
+    AGXW_UNUSED(Context);
+    AGXW_UNUSED(Buffer);
+    __dsb(_ARM64_BARRIER_SY);
+    return 0;
+}
+
+/* ---- Admission ------------------------------------------------------------------- */
+
+static NTSTATUS AgxwG17AdmitResources(struct agxw_g17_platform *P,
+                                      const DXGKRNL_INTERFACE *Dxgk, ULONG DxgkSize)
+{
+    DXGK_DEVICE_INFO info;
+    PCM_RESOURCE_LIST list;
+    uint32_t count = 0;
+    NTSTATUS status;
+
+    if (DxgkSize < RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DxgkCbGetDeviceInformation) ||
+        Dxgk->DxgkCbGetDeviceInformation == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    RtlZeroMemory(&info, sizeof(info));
+    status = Dxgk->DxgkCbGetDeviceInformation(Dxgk->DeviceHandle, &info);
+    if (!NT_SUCCESS(status))
+        return status;
+    list = info.TranslatedResourceList;
+    if (list == NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG f = 0; f < list->Count; f++)
+    {
+        PCM_PARTIAL_RESOURCE_LIST partial = &list->List[f].PartialResourceList;
+        for (ULONG i = 0; i < partial->Count; i++)
+        {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &partial->PartialDescriptors[i];
+            if (d->Type == CmResourceTypeDevicePrivate)
+                continue;
+            /* Memory only: this probe owns no interrupt and no port. */
+            if (d->Type != CmResourceTypeMemory || count >= AGXW_G17_RESOURCES ||
+                d->u.Memory.Start.QuadPart <= 0 || d->u.Memory.Length == 0u)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            P->resources.base[count] = (uint64_t)d->u.Memory.Start.QuadPart;
+            P->resources.size[count] = d->u.Memory.Length;
+            count++;
+        }
+    }
+    P->resources.count = count;
+    if (count != AGXW_G17_RESOURCES)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
+        if (P->resources.base[w] != AgxwG17WindowBase[w] ||
+            P->resources.size[w] != AgxwG17WindowSize[w])
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* _CRS order after the windows: handoff, ttbs, pagetables, shared L2,
+     * GFX DATA, GFX1 DATA (core validates sizes, alignment and overlap). */
+    for (uint32_t r = 0; r < AGXW_G17_REGIONS; r++)
+    {
+        P->config.regions[r].physical = P->resources.base[AGXW_G17_WINDOWS + r];
+        P->config.regions[r].size = P->resources.size[AGXW_G17_WINDOWS + r];
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
+{
+    PHYSICAL_ADDRESS pa;
+
+    for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
+    {
+        pa.QuadPart = (LONGLONG)AgxwG17WindowBase[w];
+        P->windows[w] = (PUCHAR)MmMapIoSpaceEx(pa, (SIZE_T)AgxwG17WindowSize[w],
+                                               PAGE_READWRITE | PAGE_NOCACHE);
+        if (P->windows[w] == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        P->window_lengths[w] = (SIZE_T)AgxwG17WindowSize[w];
+    }
+    /* Linux maps handoff/ttbs/pagetables write-back cacheable and does no
+     * cache maintenance: the UAT walker is coherent. DATA is never mapped. */
+    for (uint32_t r = AGXW_G17_REGION_HANDOFF; r <= AGXW_G17_REGION_SHARED_L2; r++)
+    {
+        struct agxw_g17_memory_region *g = &P->config.regions[r];
+        if (g->size == 0u || g->size > (16u << 20))
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        pa.QuadPart = (LONGLONG)g->physical;
+        g->cpu = (uint8_t *)MmMapIoSpaceEx(pa, (SIZE_T)g->size, PAGE_READWRITE);
+        if (g->cpu == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ---- Evidence --------------------------------------------------------------------- */
+
+static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform *P,
+                           NTSTATUS Outcome)
+{
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+    ULONG outcome = (ULONG)Outcome;
+
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+                                            PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
+        return;
+    RtlInitUnicodeString(&name, L"AgxwG17BootTrace");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.trace,
+                        sizeof(P->boot.trace));
+    RtlInitUnicodeString(&name, L"AgxwG17BootResources");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->resources,
+                        sizeof(P->resources));
+    RtlInitUnicodeString(&name, L"AgxwG17BootOutcome");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &outcome, sizeof(outcome));
+    (VOID)ZwFlushKey(key);
+    ZwClose(key);
+}
+
+/* ---- Arm --------------------------------------------------------------------------- */
+
+#define AGXW_G17_ARM_VALUE_NAME L"AgxwG17BootArm"
+#define AGXW_G17_MARKER \
+    L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\AppleAgxWddmG17Probe"
+/* Probe outcomes that never touched hardware. */
+#define AGXW_G17_STATUS_NOT_ARMED STATUS_DEVICE_NOT_READY
+#define AGXW_G17_STATUS_ARM_STUCK STATUS_ACCESS_DENIED
+
+/* One-shot: the arm must be gone (and flushed) before any register access,
+ * so a probe that takes the machine down can never repeat on the next boot. */
+static NTSTATUS AgxwG17ConsumeArm(PAGXW_ADAPTER Adapter)
+{
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+    ULONG value = 0, bytes = 0;
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    NTSTATUS status;
+
+    if (!AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, AGXW_G17_ARM_VALUE_NAME, &value) ||
+        value != AGXW_START_MODE_G17_BOOT_PROBE_REGISTRY)
+        return AGXW_G17_STATUS_NOT_ARMED;
+    status = IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+                                     KEY_ALL_ACCESS, &key);
+    if (!NT_SUCCESS(status))
+        return AGXW_G17_STATUS_ARM_STUCK;
+    RtlInitUnicodeString(&name, AGXW_G17_ARM_VALUE_NAME);
+    status = ZwDeleteValueKey(key, &name);
+    if (NT_SUCCESS(status))
+        status = ZwFlushKey(key);
+    if (NT_SUCCESS(status) &&
+        ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer),
+                        &bytes) != STATUS_OBJECT_NAME_NOT_FOUND)
+        status = AGXW_G17_STATUS_ARM_STUCK;
+    ZwClose(key);
+    return NT_SUCCESS(status) ? STATUS_SUCCESS : AGXW_G17_STATUS_ARM_STUCK;
+}
+
+/* ---- Entry ------------------------------------------------------------------------- */
+
+NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface)
+{
+    static const struct agxw_g17_boot_ops ops = {
+        NULL,           AgxwG17Read32, AgxwG17Write32, AgxwG17Read64,
+        AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
+        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma};
+    struct agxw_g17_platform *p;
+    struct agxw_g17_boot_ops bound;
+    NTSTATUS status;
+    ULONG interfaceSize;
+    int result;
+
+    if (Adapter == NULL || DxgkInterface == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    interfaceSize = DxgkInterface->Size;
+    Adapter->StartMode = AGXW_START_MODE_G17_BOOT_PROBE;
+    if (agxw_start_policy_for_mode(Adapter->StartMode, &Adapter->StartPolicy) != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    status = AgxwSelectHardwareProfile(Adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813)
+        return STATUS_NOT_SUPPORTED;
+
+    p = (struct agxw_g17_platform *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p),
+                                                    AGXW_G17_TAG);
+    if (p == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    p->resources.magic = 0x52373147u; /* 'G17R' */
+    p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
+    p->boot.trace.version = AGXW_G17_TRACE_VERSION;
+    p->boot.trace.size = (uint32_t)sizeof(p->boot.trace);
+
+    /* Admission reads only dxgkrnl's translated resources: always safe, and it
+     * records what the firmware published even when the probe is not armed. */
+    status = AgxwG17AdmitResources(p, DxgkInterface, interfaceSize);
+    p->resources.admission_status = (int32_t)status;
+    if (NT_SUCCESS(status))
+        status = AgxwG17ConsumeArm(Adapter);
+    if (NT_SUCCESS(status) && AgxwClaimUptimeMarkerNamed(AGXW_G17_MARKER))
+        status = STATUS_PNP_REBOOT_REQUIRED; /* already probed in this boot */
+    if (!NT_SUCCESS(status))
+    {
+        /* Nothing firmware-visible exists: nothing to retain. */
+        AgxwG17Persist(Adapter, p, status);
+        ExFreePoolWithTag(p, AGXW_G17_TAG);
+        return status;
+    }
+
+    status = AgxwG17Map(p);
+    if (!NT_SUCCESS(status))
+    {
+        AgxwG17Persist(Adapter, p, status);
+        return status; /* mappings are leaked with `p`: harmless */
+    }
+    p->config.lower_root.cpu_cookie = (uint64_t)(ULONG_PTR)AgxwG17AllocateContiguous(
+        AGXW_G17_ALIGN, FALSE, &p->config.lower_root.physical_address);
+    p->config.lower_root.platform_cookie = p->config.lower_root.physical_address;
+    if (p->config.lower_root.cpu_cookie == 0u)
+    {
+        AgxwG17Persist(Adapter, p, STATUS_INSUFFICIENT_RESOURCES);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    p->config.uat_ops = (struct agxw_kernel_uat_ops){
+        p, AgxwG17UatAllocate, AgxwG17UatFree, AgxwG17UatRead,
+        AgxwG17UatWrite, AgxwG17TlbiAll, AgxwG17UatResolve};
+    p->config.graph_ops = (struct agxw_g17_ops){p, AgxwG17GraphAllocate, AgxwG17GraphRelease,
+                                                AgxwG17GraphSync};
+    p->config.trace_flags = 0;
+    bound = ops;
+    bound.context = p;
+
+    /* 1 ms waits must mean 1 ms: the default 15.6 ms tick would stretch every
+     * bounded wait sixteen-fold. Restored before returning. */
+    (VOID)ExSetTimerResolution(10000u, TRUE);
+    result = agxw_g17_boot_run(&p->boot, &bound, &p->config);
+    (VOID)ExSetTimerResolution(0, FALSE);
+
+    status = result == AGXW_G17_BOOT_OK ? AGXW_G17_STATUS_RUNNING : AGXW_G17_STATUS_FAILED;
+    AgxwG17Persist(Adapter, p, status);
+    /* `p` and everything it reaches are retained until reboot. */
+    return status;
+}

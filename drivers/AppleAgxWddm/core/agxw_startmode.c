@@ -20,6 +20,8 @@ enum agxw_start_mode agxw_start_mode_from_registry(uint32_t raw_value,
          * fail-closed gate. FULL may resolve, but cannot publish an adapter
          * until every required hardware stage succeeds. */
         return AGXW_START_MODE_FULL;
+    case AGXW_START_MODE_G17_BOOT_PROBE_REGISTRY:
+        return AGXW_START_MODE_G17_BOOT_PROBE;
     default:
         return AGXW_START_MODE_DISABLED;
     }
@@ -56,6 +58,11 @@ int agxw_start_policy_for_mode(enum agxw_start_mode mode,
          */
         out_policy->publish_adapter = 1;
         out_policy->answer_capability_queries = 1;
+        return 0;
+
+    case AGXW_START_MODE_G17_BOOT_PROBE:
+        /* Grants nothing to dxgkrnl-facing DDIs: StartDevice runs the G17
+         * startup on its own path and never publishes this adapter. */
         return 0;
 
     case AGXW_START_MODE_FULL:

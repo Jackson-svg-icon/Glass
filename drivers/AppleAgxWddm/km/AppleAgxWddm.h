@@ -4344,6 +4344,10 @@ BOOLEAN AgxwDisplayScanoutIsLiveForAllocation(
 BOOLEAN AgxwClaimUptimeMarkerNamed(_In_ PCWSTR KeyPath);
 BOOLEAN AgxwClaimUptimeStartMarker(VOID);
 BOOLEAN AgxwClaimStartDeviceMarker(VOID);
+/* J813: polled G17 two-processor firmware startup (AppleAgxWddmG17.c). */
+NTSTATUS AgxwG17StartDevice(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const DXGKRNL_INTERFACE *DxgkInterface);
 VOID AgxwLoadTunables(_Inout_ PAGXW_ADAPTER Adapter);
 /* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
 NTSTATUS AgxwMemoryPagingTransferLocked(

@@ -53,8 +53,18 @@ enum agxw_start_mode {
      * policy, but StartDevice still preflights every backend callback and
      * fails before touching hardware while that backend is incomplete. */
     AGXW_START_MODE_FULL = 2,
+    /* J813 only. StartDevice runs the polled two-processor G17 firmware
+     * startup (core/agxw_g17_boot.c), persists its trace to the driver key,
+     * then fails the start on purpose: no adapter is published, so the
+     * existing display driver keeps the screen. Firmware-visible memory is
+     * retained until reboot whatever the outcome. */
+    AGXW_START_MODE_G17_BOOT_PROBE = 3,
     AGXW_START_MODE_COUNT
 };
+
+/* Registry DWORD that selects G17_BOOT_PROBE ('G17B'). Deliberately not the
+ * enum value, so no small or stale integer can select a hardware start. */
+#define AGXW_START_MODE_G17_BOOT_PROBE_REGISTRY 0x47313742u
 
 /*
  * What a given mode permits. Everything defaults to forbidden; a mode must

@@ -1,0 +1,72 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleAgxWddm, J813 (Mac17,3, M5 / G17) G17 boot-probe package.
+;
+; Binds only ACPI\AURA8170, which Mu publishes only from an image built with
+; PcdAppleG17GpuProbe and only when the iBoot GPU regions validate. The device
+; key selects the G17 boot probe (AgxwStartMode 'G17B') and the J813 profile.
+; Every start fails on purpose (no adapter is published; the existing display
+; driver keeps the screen). The firmware startup runs only when an operator
+; sets AgxwG17BootArm = 0x47313742 in the driver key; the driver deletes that
+; value before its first register access, so it never repeats by itself.
+; No user-mode driver is installed.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 11/08/2026,0.17.1.0
+CatalogFile = AppleAgxWddmJ813.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAgxWddm.sys = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NTarm64.10.0...26100
+
+[Standard.NTarm64.10.0...26100]
+%AppleAgxWddmJ813.DeviceDesc% = AppleAgxWddmJ813_Device, ACPI\AURA8170
+
+[AppleAgxWddmJ813_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddmJ813_Driver
+AddReg       = AppleAgxWddmJ813_Probe
+
+[AppleAgxWddmJ813_Driver]
+AppleAgxWddm.sys
+
+[AppleAgxWddmJ813_Probe]
+HKR,,AgxwStartMode,%REG_DWORD%,0x47313742
+HKR,,AgxwDiagnosticHardwareProfile,%REG_DWORD%,1
+
+[AppleAgxWddmJ813_Device.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddmJ813_Service_Inst
+
+[AppleAgxWddmJ813_Service_Inst]
+DisplayName   = %AppleAgxWddmJ813.SVCDESC%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleAgxWddm.sys
+
+[AppleAgxWddmJ813_Device.NT.HW]
+AddReg = AppleAgxWddmJ813_Security
+
+[AppleAgxWddmJ813_Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[Strings]
+ProviderString               = "Aurora Silicon"
+StdMfg                       = "Aurora Silicon"
+DiskName                     = "Aurora Silicon AGX WDDM J813 Probe Disk"
+AppleAgxWddmJ813.DeviceDesc  = "Apple M5 GPU (G17 boot probe)"
+AppleAgxWddmJ813.SVCDESC     = "Apple AGX WDDM Miniport (J813 G17 boot probe)"
+REG_DWORD                    = 0x00010001

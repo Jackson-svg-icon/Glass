@@ -1,0 +1,302 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef AGXW_G17_BOOT_H
+#define AGXW_G17_BOOT_H
+/*
+ * J813 (T8142, G17, firmware 25G76 / RTKit-3255.160.4) two-processor GPU
+ * firmware startup, polled and WDK-free.
+ *
+ * Original C written from the public Linux M5 backend at
+ * e50ba38b24140fc0751b811ea093c8f843bcec76 (drivers/gpu/drm/asahi/m5/
+ * live_boot.rs, provider.rs, fw_msg.rs, resources.rs; mmu.rs; regs.rs;
+ * drivers/soc/apple/mailbox.c and rtkit.c), dual-licensed, MIT option used.
+ * See integration/agx-wddm-g17-boot/README.md and FAILURE-MODEL.md.
+ *
+ * The sequence is Linux's: power, identity, UAT prepare (handoff, TTBAT,
+ * driver-owned lower root, crash-log views), PMGR boot control, GFX1 then GFX
+ * CPU start + RTKit boot, root adoption, graph build/bind, root confirmation,
+ * secondary-root mirror, G17 gating, initdata doorbells GFX1 then GFX,
+ * power-transition-end GFX then GFX1, idle-policy retirement.
+ *
+ * There is no interrupt. Every mailbox is polled and every wait is bounded.
+ * Once either CPU has been started, failure stops the CPUs (GFX then GFX1)
+ * and RETAINS every allocation and mapping: a stop request is not proof of
+ * DMA quiescence. Nothing here ever frees firmware-visible memory.
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include "agxw_g17_graph.h"
+#include "agxw_kernel_uat.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#define AGXW_G17_ROLE_GFX 0u
+#define AGXW_G17_ROLE_GFX1 1u
+#define AGXW_G17_ROLES 2u
+
+/* Fixed J813 windows (public t8142-j813-gpu.dtsi and mailbox.c). */
+#define AGXW_G17_SGX_BASE UINT64_C(0x580000000)
+#define AGXW_G17_SGX_SIZE UINT64_C(0x1000000)
+#define AGXW_G17_GFX_WRAPPER_BASE UINT64_C(0x582600000)
+#define AGXW_G17_GFX1_WRAPPER_BASE UINT64_C(0x582e00000)
+#define AGXW_G17_WRAPPER_SIZE UINT64_C(0x88000)
+
+/* Firmware DATA sizes the 25G76 firmware runs with (live_boot.rs). */
+#define AGXW_G17_DATA_SIZE_GFX UINT64_C(0x134000)
+#define AGXW_G17_DATA_SIZE_GFX1 UINT64_C(0x130000)
+#define AGXW_G17_CRASH_LOG_OFFSET UINT64_C(0xa0000)
+#define AGXW_G17_CRASH_LOG_SIZE UINT64_C(0x8000)
+
+/* Minimum region sizes (mmu.rs). */
+#define AGXW_G17_HANDOFF_MIN UINT64_C(0x648)
+#define AGXW_G17_TTBS_MIN UINT64_C(0x400)
+#define AGXW_G17_PAGETABLES_MIN UINT64_C(0x44000)
+#define AGXW_G17_SECONDARY_ROOT_OFFSET UINT64_C(0x40000)
+
+/* Only the recovery classifier trace bit may be requested (live_boot.rs). */
+#define AGXW_G17_TRACE_RECOVERY UINT32_C(0x200)
+
+enum agxw_g17_window {
+    AGXW_G17_WINDOW_SGX = 0,
+    AGXW_G17_WINDOW_GFX = 1,
+    AGXW_G17_WINDOW_GFX1 = 2,
+    AGXW_G17_WINDOWS = 3
+};
+
+enum agxw_g17_region {
+    AGXW_G17_REGION_HANDOFF = 0,
+    AGXW_G17_REGION_TTBS = 1,
+    AGXW_G17_REGION_PAGETABLES = 2,
+    AGXW_G17_REGION_SHARED_L2 = 3,
+    AGXW_G17_REGION_DATA_GFX = 4,
+    AGXW_G17_REGION_DATA_GFX1 = 5,
+    AGXW_G17_REGIONS = 6
+};
+
+/* A bootloader-reserved region: host physical address, size and a cacheable
+ * CPU view (NULL for the DATA regions, which this code never dereferences). */
+struct agxw_g17_memory_region {
+    uint64_t physical;
+    uint64_t size;
+    uint8_t *cpu;
+};
+
+enum agxw_g17_stage {
+    AGXW_G17_STAGE_NONE = 0,
+    AGXW_G17_STAGE_ADMIT,
+    AGXW_G17_STAGE_POWER,
+    AGXW_G17_STAGE_IDENTITY,
+    AGXW_G17_STAGE_UAT_PREPARE,
+    AGXW_G17_STAGE_PMGR_BOOT_CONTROL,
+    AGXW_G17_STAGE_CPU_START_GFX1,
+    AGXW_G17_STAGE_RTKIT_GFX1,
+    AGXW_G17_STAGE_CPU_START_GFX,
+    AGXW_G17_STAGE_RTKIT_GFX,
+    AGXW_G17_STAGE_ADOPT_ROOTS,
+    AGXW_G17_STAGE_GRAPH_BUILD,
+    AGXW_G17_STAGE_GRAPH_BIND,
+    AGXW_G17_STAGE_CONFIRM_ROOTS,
+    AGXW_G17_STAGE_MIRROR_ROOT,
+    AGXW_G17_STAGE_GATING,
+    AGXW_G17_STAGE_INITDATA_GFX1,
+    AGXW_G17_STAGE_INITDATA_GFX,
+    AGXW_G17_STAGE_OPENINGS,
+    AGXW_G17_STAGE_IDLE_POLICY,
+    AGXW_G17_STAGE_RUNNING
+};
+
+enum agxw_g17_boot_result {
+    AGXW_G17_BOOT_OK = 0,
+    AGXW_G17_BOOT_ERR_ARGUMENT = -1,
+    AGXW_G17_BOOT_ERR_STATE = -2,
+    AGXW_G17_BOOT_ERR_REGION = -3,
+    AGXW_G17_BOOT_ERR_POWER = -4,
+    AGXW_G17_BOOT_ERR_IDENTITY = -5,
+    AGXW_G17_BOOT_ERR_UAT = -6,
+    AGXW_G17_BOOT_ERR_BOOT_CONTROL = -7,
+    AGXW_G17_BOOT_ERR_TRANSPORT = -8,
+    AGXW_G17_BOOT_ERR_PROTOCOL = -9,
+    AGXW_G17_BOOT_ERR_TIMEOUT = -10,
+    AGXW_G17_BOOT_ERR_CRASHED = -11,
+    AGXW_G17_BOOT_ERR_ROOTS = -12,
+    AGXW_G17_BOOT_ERR_GRAPH = -13,
+    AGXW_G17_BOOT_ERR_REPORT = -14,
+    AGXW_G17_BOOT_ERR_BUSY = -15,
+    AGXW_G17_BOOT_ERR_DMA = -16
+};
+
+/* Platform callbacks. All run at PASSIVE level in the driver. */
+struct agxw_g17_boot_ops {
+    void *context;
+    uint32_t (*read32)(void *context, uint32_t window, uint32_t offset);
+    void (*write32)(void *context, uint32_t window, uint32_t offset, uint32_t value);
+    uint64_t (*read64)(void *context, uint32_t window, uint32_t offset);
+    void (*write64)(void *context, uint32_t window, uint32_t offset, uint64_t value);
+    /* Sleep at least `us` microseconds (may yield). */
+    void (*sleep_us)(void *context, uint32_t us);
+    /* Busy-wait `us` microseconds (PMGR transitions are 1 us steps). */
+    void (*stall_us)(void *context, uint32_t us);
+    /* cntvct_el0 (24 MHz on Apple silicon). */
+    uint64_t (*counter)(void *context);
+    /* Full system barrier (dsb sy) around shared-memory publication. */
+    void (*barrier)(void *context);
+    /* dsb sy; tlbi vmalle1os; dsb sy */
+    void (*tlbi_all)(void *context);
+    /* Coherent DMA for an RTKit system-endpoint request that names no address:
+     * Linux answers with the physical address of dma_alloc_coherent(). Must
+     * return zeroed, physically contiguous, never-freed memory. */
+    int (*alloc_dma)(void *context, uint32_t role, uint8_t endpoint, uint64_t size,
+                     uint64_t *physical);
+};
+
+struct agxw_g17_boot_config {
+    struct agxw_g17_memory_region regions[AGXW_G17_REGIONS];
+    /* Zeroed, driver-owned 16 KiB page for the lower kernel VM (TTBAT ttb0). */
+    struct agxw_kernel_uat_page lower_root;
+    /* Callbacks for the kernel UAT mapper. resolve_page must resolve the
+     * PAGETABLES and SHARED_L2 regions and every table it allocated. */
+    struct agxw_kernel_uat_ops uat_ops;
+    /* Callbacks for the G17 graph's 15 allocations. */
+    struct agxw_g17_ops graph_ops;
+    uint32_t trace_flags; /* 0 or AGXW_G17_TRACE_RECOVERY */
+};
+
+#define AGXW_G17_TRACE_MAGIC UINT32_C(0x42373147) /* 'G17B' */
+#define AGXW_G17_TRACE_VERSION 1u
+#define AGXW_G17_TRACE_APP_MESSAGES 8u
+
+struct agxw_g17_role_trace {
+    uint64_t hello;
+    uint32_t version;
+    uint32_t endpoint_bitmap[8];
+    uint32_t epmap_messages;
+    uint32_t started_system_endpoints; /* bitmap of EPs 0..31 */
+    uint32_t iop_power;
+    uint32_t ap_power;
+    uint64_t crashlog_request;
+    uint32_t crashlog_matches_view; /* request VA == (DATA + 0xa0000) & 2^40-1 */
+    uint32_t crashed;
+    uint32_t initdata_acked;
+    uint32_t ack_polls;
+    uint32_t received;
+    uint32_t sent;
+    uint32_t dma_requests;
+    uint64_t last_dma_request;
+    uint64_t last_dma_physical;
+    uint32_t refused_requests;
+    uint32_t unexpected;
+    uint64_t last_unexpected;
+    uint32_t last_unexpected_endpoint;
+    uint32_t syslog_logs;
+    uint32_t oslog_logs;
+    uint32_t app_count;
+    uint64_t app[AGXW_G17_TRACE_APP_MESSAGES];
+    uint8_t app_endpoint[AGXW_G17_TRACE_APP_MESSAGES];
+};
+
+struct agxw_g17_boot_trace {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t stage;        /* last stage entered */
+    uint32_t failed_stage; /* 0 when no failure */
+    int32_t status;        /* first failure */
+    uint64_t detail;       /* first failure detail (register value etc.) */
+    uint32_t cpu_started_mask;
+    uint32_t cpu_stop_requested_mask;
+    uint32_t retained;
+    uint32_t power_before[2]; /* gpx, gfx pwrstate */
+    uint32_t power_after[2];
+    uint32_t id_version;
+    uint32_t id_counts_1;
+    uint32_t core_masks[3];
+    uint32_t total_cores;
+    uint32_t boot_control_before;
+    uint32_t boot_control_after;
+    uint32_t gating_before;
+    uint32_t gating_after;
+    uint64_t root_before_start[3];
+    uint64_t root_adopted[3];
+    uint64_t secondary_before_mirror[3];
+    uint32_t secondary_mirrored;
+    uint64_t lower_root;
+    uint64_t upper_root;
+    uint64_t crash_view_va[2];
+    uint64_t timestamp;
+    uint64_t initdata_root[2];
+    uint32_t counters_before_openings[6];
+    uint32_t counters_after_openings[6];
+    uint32_t counters_after_idle[6];
+    uint32_t reports_drained;
+    uint32_t trace_records;
+    uint32_t recovery_events;
+    uint32_t graph_state;
+    int32_t graph_error;
+    int32_t uat_status;
+    struct agxw_g17_role_trace role[AGXW_G17_ROLES];
+};
+
+struct agxw_g17_buffer_state {
+    uint64_t request; /* first accepted request payload */
+    uint64_t physical;
+    uint64_t size;
+    uint8_t set;
+};
+
+#define AGXW_G17_RX_RING 64u
+/* Messages drained from the hardware FIFO but not yet handled (for example
+ * while a send waits for a full outbound FIFO). */
+struct agxw_g17_rx_ring {
+    uint64_t payload[AGXW_G17_RX_RING];
+    uint8_t endpoint[AGXW_G17_RX_RING];
+    uint32_t head;
+    uint32_t count;
+};
+
+struct agxw_g17_role {
+    struct agxw_g17_rx_ring rx;
+    uint32_t window;
+    uint8_t cpu_started;
+    uint8_t hello_done;
+    uint8_t epmap_done;
+    uint8_t iop_ack;
+    uint8_t ap_ack;
+    uint8_t crashlog_set;
+    uint8_t crashed;
+    uint8_t acked;
+    uint8_t failed;
+    int32_t failure;
+    uint32_t endpoints[8];
+    struct agxw_g17_buffer_state syslog, ioreport, oslog;
+};
+
+struct agxw_g17_boot {
+    struct agxw_g17_boot_ops ops;
+    struct agxw_g17_boot_config config;
+    struct agxw_kernel_uat_mapper mapper;
+    struct agxw_g17_graph graph;
+    struct ntasi_agx_uat_path_snapshot journal[AGXW_G17_MAX_OBJECT_PAGES];
+    struct agxw_g17_role roles[AGXW_G17_ROLES];
+    struct agxw_g17_boot_trace trace;
+    uint64_t snapshot[3];
+    uint8_t attempted;
+    uint8_t running;
+};
+
+/* `boot` must be zero-initialized by the caller before the first call.
+ * Run the complete startup once. Returns 0 when both roles run and the idle
+ * policy retired. On failure after the first CPU start, both CPUs have been
+ * asked to stop and boot->trace.retained == 1: the caller must keep `boot`,
+ * every graph/table/DMA allocation and every mapping until reboot. */
+int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
+                      const struct agxw_g17_boot_config *config);
+
+/* Encodings (exported for the replay and trace decoders). */
+uint64_t agxw_g17_initdata_doorbell(uint64_t root_va, int *valid);
+uint32_t agxw_g17_counters(const struct agxw_g17_boot *boot, uint32_t out[6]);
+
+#if defined(__cplusplus)
+}
+#endif
+#endif

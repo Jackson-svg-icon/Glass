@@ -1386,6 +1386,14 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
      * hatch: a field override that re-enters the unproven path turns a safe
      * driver update back into a machine hang.
      */
+    /* J813 G17 boot probe: entirely its own path, with its own one-shot arm
+     * and once-per-boot marker, before any lifecycle or dxgkrnl state is
+     * committed. It always fails the start (no adapter is published). */
+    if (AgxwReadStartMode(adapter->PhysicalDeviceObject) ==
+        AGXW_START_MODE_G17_BOOT_PROBE) {
+        return AgxwG17StartDevice(adapter, DxgkInterface);
+    }
+
     if (AgxwClaimStartDeviceMarker()) {
         (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
         return STATUS_PNP_REBOOT_REQUIRED;

@@ -43,7 +43,11 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
     profile = agxw_profile_lookup(id);
     if (profile == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (id == AGXW_PROFILE_J813 && Adapter->StartMode != AGXW_START_MODE_CAPS_PROBE)
+    if (id == AGXW_PROFILE_J813 && Adapter->StartMode != AGXW_START_MODE_CAPS_PROBE &&
+        Adapter->StartMode != AGXW_START_MODE_G17_BOOT_PROBE)
+        return STATUS_NOT_SUPPORTED;
+    /* The G17 startup is meaningless on any other profile. */
+    if (id != AGXW_PROFILE_J813 && Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE)
         return STATUS_NOT_SUPPORTED;
     if (Adapter->HardwareProfile != NULL && Adapter->HardwareProfile != profile)
         return STATUS_INVALID_DEVICE_STATE;
