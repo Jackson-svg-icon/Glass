@@ -172,6 +172,7 @@ static struct
 
 struct knobs
 {
+    int cpu_busy_after_stop, other_queue_selected;
     int gfx_off, power_stuck, bad_family, bad_cores, bad_boot_control, hello_bad,
         hello_silent, ap_bad, ack_bad, crash_initdata, recovery, corrupt_cursor,
         root_change, root2_absent, a2i_stuck, openings_stuck, idle_stuck, dma_fail,
@@ -521,9 +522,44 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
 
 /* ---- Platform callbacks --------------------------------------------------------------- */
 
+/* Stopped-register list (items 48-50): legal only once both CPUs stopped. */
+static unsigned long mmio_writes, stopped_reads;
+static int both_stopped(void)
+{
+    return !(m.cpu[0] & 0x30) && !(m.cpu[1] & 0x30) && !m.k.cpu_busy_after_stop;
+}
+static int stopped_offset(uint32_t off, int width)
+{
+    static const uint32_t list64[] = {0x21168, 0x21170, 0x21178, 0x21180, 0xc0b0, 0xc0c8, 0xc0d8,
+                                      0xc128, 0xc160, 0xc168, 0xc170, 0xc0f0, 0xc0f8, 0xc020,
+                                      0xc028, 0xc078, 0x103a8, 0x21008, 0x21020, 0x21028,
+                                      0xd800, 0xd8c0};
+    if (width == 32)
+        return off == 0x10398;
+    for (unsigned i = 0; i < sizeof(list64) / sizeof(list64[0]); i++)
+        if (list64[i] == off)
+            return 1;
+    return 0;
+}
+static uint64_t stopped_value(uint32_t off, int width)
+{
+    if (!both_stopped())
+        violation("SGX read %x before both CPUs stopped", off);
+    if ((off == 0x21008 || off == 0x21020 || off == 0x21028) && m.k.other_queue_selected)
+        violation("queue register %x read with another queue selected", off);
+    stopped_reads++;
+    if (off == 0x103a8)
+        return m.k.other_queue_selected ? 3u : 11u;
+    if (off == 0x10398)
+        return 1u;
+    return ((uint64_t)off << 8) | (uint64_t)width;
+}
+
 static uint32_t mmio_read32(void *c, uint32_t w, uint32_t off)
 {
     (void)c;
+    if (w == AGXW_G17_WINDOW_SGX && stopped_offset(off, 32))
+        return (uint32_t)stopped_value(off, 32);
     if (w == AGXW_G17_WINDOW_SGX)
     {
         if (off != 0xe80000 && off != 0xe80110 && !powered())
@@ -557,6 +593,8 @@ static uint32_t mmio_read32(void *c, uint32_t w, uint32_t off)
         int r = w == AGXW_G17_WINDOW_GFX ? 0 : 1;
         if (off == 0x44)
             return m.cpu[r];
+        if (off == 0x48) /* status: bits 1 and 5 once quiescent */
+            return !(m.cpu[r] & 0x30) && !m.k.cpu_busy_after_stop ? 0x22u : 0x01u;
         if (off == 0x8110)
             return m.k.a2i_stuck || (ext.a2i_full && ext.a2i_full(r)) ? (1u << 16) : (1u << 17);
         if (off == 0x8114)
@@ -572,6 +610,7 @@ static uint32_t mmio_read32(void *c, uint32_t w, uint32_t off)
 static void mmio_write32(void *c, uint32_t w, uint32_t off, uint32_t v)
 {
     (void)c;
+    mmio_writes++;
     if (w == AGXW_G17_WINDOW_SGX)
     {
         if (off == 0xe80000 || off == 0xe80110)
@@ -641,6 +680,8 @@ static uint64_t mmio_read64(void *c, uint32_t w, uint32_t off)
     int r = w == AGXW_G17_WINDOW_GFX ? 0 : 1;
     struct queue *q = &m.i2a[r];
     (void)c;
+    if (w == AGXW_G17_WINDOW_SGX && stopped_offset(off, 64))
+        return stopped_value(off, 64);
     if (w == AGXW_G17_WINDOW_SGX || q->count == 0 || (off != 0x8830 && off != 0x8838))
     {
         violation("bad 64-bit read %x", off);
@@ -660,6 +701,7 @@ static void mmio_write64(void *c, uint32_t w, uint32_t off, uint64_t v)
 {
     int r = w == AGXW_G17_WINDOW_GFX ? 0 : 1;
     (void)c;
+    mmio_writes++;
     if (w == AGXW_G17_WINDOW_SGX || (off != 0x8800 && off != 0x8808))
     {
         violation("bad 64-bit write %x", off);

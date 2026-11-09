@@ -204,6 +204,31 @@ Post-mortem v2 (job core)
 47. Lose the timing: the counter at the draw doorbell and at the failure,
     and one adjacent (virtual, physical) counter pair, are recorded.
 
+## Added after the third J813 hardware run (2026-11-09, boot 59)
+
+Boot 59 (physical-counter timestamp, 2 s pause) failed the same way: the
+image is exact, hardware event ring 0 holds only the TA record 0x1413
+(Linux's success holds 0x1413 and the fragment's 0x1623), the fragment
+descriptor never got its end timestamps, and the firmware's last-progress
+stamp (DATA 0x125bf0) is just after TA end. The fragment stage drew every
+pixel but never reached end-of-render. The guest's counter lags the
+physical one by only 84 ms, so the timestamp change was not the cause.
+The next run reads, after the stop, the GPU registers Linux's
+read-m5-stopped-ksm.py reads, to see a fragment MMU fault or a stuck slot.
+
+Stopped-register read (boot core)
+
+48. Read any GPU register before both CPUs are confirmed stopped and
+    quiescent (ASC +0x44 RUN and bit 5 clear, +0x48 & 0x23 == 0x22) and
+    both GPU power domains read fully on; a failed guard reads nothing
+    further and says which guard failed.
+49. Write anything while reading: no queue selector (0x103a8), no GMMU
+    bank selector (0xd800), no event acknowledgement (+0x20); the queue
+    registers are read only when queue 11 is already the selected queue.
+50. Read outside the list Linux verified on M5 hardware (SGX +0x21168..
+    +0x21180, +0x10398, +0xc020..+0xc170 slot/fault/active/DM masks,
+    +0x103a8, +0x21008/+0x21020/+0x21028, +0xd800, +0xd8c0).
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -243,3 +268,6 @@ firmware model and injects one fault per case. Item -> case:
 | 46 | recovery report during draw: every firmware view resolves and equals the model's memory at its VA (an unresolved view is reported by page index; not modelled) |
 | 47 | recovery report during draw: doorbell and failure counters recorded, failure after doorbell |
 | 44, 45 | Windows glue only (hardware run); not modelled |
+| 48 | after a job fault: registers read with the guard passed; CPU still busy after the stop: nothing past the ASC status read |
+| 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
+| 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

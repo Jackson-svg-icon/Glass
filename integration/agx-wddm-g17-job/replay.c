@@ -1020,10 +1020,38 @@ static void after_fault(const char *name, const struct agxw_g17_job *j)
         check(!memcmp(pm->scheduler, j->graph.cpu + 0x8000, sizeof(pm->scheduler)) &&
                   !memcmp(pm->control, j->queues.cpu + 0x18000, sizeof(pm->control)) &&
                   !memcmp(pm->fragment_descriptor, j->graph.cpu + 0x4000,
-                          sizeof(pm->fragment_descriptor)),
+                          sizeof(pm->fragment_descriptor)) &&
+                  !memcmp(pm->pm_state, j->graph.cpu + 0xc000, sizeof(pm->pm_state)) &&
+                  !memcmp(pm->usc_state, j->graph.cpu + 0x1c000, sizeof(pm->usc_state)),
               "%s: post-mortem objects copied from the retained memory", name);
         check(!j->succeeded && j->trace.status != 0, "%s: post-mortem never turns into success (item 40)",
               name);
+    }
+    {
+        /* Items 48-50: guarded, read-only, Linux's list only. */
+        struct agxw_g17_stopped_regs regs;
+        unsigned long w0 = mmio_writes, r0 = stopped_reads;
+        agxw_g17_boot_read_stopped(boot, &regs);
+        check(regs.magic == AGXW_G17_STOPPED_MAGIC && regs.size == sizeof(regs) && regs.flags == 0 &&
+                  regs.selected_queue == 11 && regs.queue_completed == ((UINT64_C(0x21028) << 8) | 64) &&
+                  regs.gmmu_fault_info == ((UINT64_C(0xd8c0) << 8) | 64) &&
+                  regs.slot[AGXW_G17_STOPPED_SLOT_PROGRESS] == ((UINT64_C(0xc078) << 8) | 64) &&
+                  stopped_reads - r0 == 23 && mmio_writes == w0,
+              "%s: stopped registers read after the stop, 23 listed reads, no write (items 48-50)", name);
+        m.k.other_queue_selected = 1;
+        r0 = stopped_reads;
+        agxw_g17_boot_read_stopped(boot, &regs);
+        check(regs.flags == AGXW_G17_STOPPED_QUEUE_SKIPPED && regs.queue_completed == 0 &&
+                  stopped_reads - r0 == 20 && mmio_writes == w0,
+              "%s: another queue selected: queue registers skipped, selector untouched (item 49)", name);
+        m.k.other_queue_selected = 0;
+        m.k.cpu_busy_after_stop = 1;
+        r0 = stopped_reads;
+        agxw_g17_boot_read_stopped(boot, &regs);
+        check(regs.flags == AGXW_G17_STOPPED_NOT_QUIESCED && stopped_reads == r0 && regs.power[0] == 0 &&
+                  mmio_writes == w0,
+              "%s: CPU not quiescent: nothing past the ASC status read (item 48)", name);
+        m.k.cpu_busy_after_stop = 0;
     }
 }
 
@@ -1036,6 +1064,13 @@ static void after_refusal(const char *name, const struct agxw_g17_job *j, uint64
           j->trace.allocations);
     check(j->postmortem.taken == 0 && j->postmortem.magic == 0,
           "%s: no post-mortem for a refusal before publication (item 41)", name);
+    {
+        struct agxw_g17_stopped_regs regs;
+        unsigned long r0 = stopped_reads, w0 = mmio_writes;
+        agxw_g17_boot_read_stopped(boot, &regs);
+        check(regs.flags == AGXW_G17_STOPPED_NOT_FAULTED && stopped_reads == r0 && mmio_writes == w0,
+              "%s: running session: stopped-register read refuses (item 48)", name);
+    }
 }
 
 static void common(const char *name, const struct agxw_g17_job *j)

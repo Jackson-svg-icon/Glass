@@ -1678,6 +1678,8 @@ static void postmortem(struct agxw_g17_job *j)
         j, UINT64_C(0xfffffc20c0793c80), pm->classifier, sizeof(pm->classifier));
     pm->view_status[AGXW_G17_JOB_VIEW_STATUS_B] = copy_kernel_view(
         j, UINT64_C(0xfffffc2000020340), pm->status_b, sizeof(pm->status_b));
+    copy_object(pm->pm_state, sizeof(pm->pm_state), &j->graph, PM);
+    copy_object(pm->usc_state, sizeof(pm->usc_state), &j->graph, USC);
     copy_data_view(j, 0x124000u, pm->data_124000, sizeof(pm->data_124000));
     copy_data_view(j, 0x177000u, pm->data_177000, sizeof(pm->data_177000));
 }

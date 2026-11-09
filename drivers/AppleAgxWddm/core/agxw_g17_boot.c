@@ -1304,3 +1304,69 @@ int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
     b->trace.graph_state = (uint32_t)b->graph.state;
     return status;
 }
+
+/* ---- Stopped-register read (items 48-50) ------------------------------------------------ */
+
+void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out)
+{
+    static const uint32_t slot_offsets[AGXW_G17_STOPPED_SLOT_REGS] = {
+        0xc0b0u, 0xc0c8u, 0xc0d8u, 0xc128u, 0xc160u, 0xc168u,
+        0xc170u, 0xc0f0u, 0xc0f8u, 0xc020u, 0xc028u, 0xc078u};
+    const struct agxw_g17_boot_ops *o;
+    if (out == NULL)
+        return;
+    memset(out, 0, sizeof(*out));
+    out->magic = AGXW_G17_STOPPED_MAGIC;
+    out->version = AGXW_G17_STOPPED_VERSION;
+    out->size = (uint32_t)sizeof(*out);
+    if (b == NULL || !b->faulted || b->ops.read32 == NULL || b->ops.read64 == NULL)
+    {
+        out->flags = AGXW_G17_STOPPED_NOT_FAULTED;
+        return;
+    }
+    o = &b->ops;
+    /* A stop request settles quickly; poll only the two ASC status words,
+     * bounded at about 100 ms, before deciding. */
+    for (uint32_t attempt = 0; attempt < 100u; attempt++)
+    {
+        out->flags = 0;
+        for (uint32_t r = 0; r < AGXW_G17_ROLES; r++)
+        {
+            uint32_t w = r == 0 ? AGXW_G17_WINDOW_GFX : AGXW_G17_WINDOW_GFX1;
+            out->cpu_control[r] = o->read32(o->context, w, 0x44u);
+            out->cpu_status[r] = o->read32(o->context, w, 0x48u);
+            if ((out->cpu_control[r] & 0x30u) != 0u || (out->cpu_status[r] & 0x23u) != 0x22u)
+                out->flags |= AGXW_G17_STOPPED_NOT_QUIESCED;
+        }
+        if (out->flags == 0u || o->sleep_us == NULL)
+            break;
+        o->sleep_us(o->context, 1000u);
+    }
+    if (out->flags)
+        return;
+    out->power[0] = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe80000u);
+    out->power[1] = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe80110u);
+    if ((out->power[0] & 0xffu) != 0xffu || (out->power[1] & 0xffu) != 0xffu)
+    {
+        out->flags |= AGXW_G17_STOPPED_POWER_OFF;
+        return;
+    }
+    for (uint32_t n = 0; n < 4u; n++)
+        out->event_producer[n] = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x21168u + n * 8u);
+    out->selected_slot = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0x10398u);
+    for (uint32_t n = 0; n < AGXW_G17_STOPPED_SLOT_REGS; n++)
+        out->slot[n] = o->read64(o->context, AGXW_G17_WINDOW_SGX, slot_offsets[n]);
+    out->selected_queue = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x103a8u);
+    if (out->selected_queue == 11u)
+    {
+        out->queue_enable = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x21008u);
+        out->queue_stamp = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x21020u);
+        out->queue_completed = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x21028u);
+    }
+    else
+    {
+        out->flags |= AGXW_G17_STOPPED_QUEUE_SKIPPED;
+    }
+    out->gmmu_bank = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0xd800u);
+    out->gmmu_fault_info = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0xd8c0u);
+}

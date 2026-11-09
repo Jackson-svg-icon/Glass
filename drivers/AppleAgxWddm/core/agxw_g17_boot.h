@@ -321,6 +321,53 @@ struct agxw_g17_boot {
     uint8_t faulted;
 };
 
+/* GPU registers read after a failure, once both CPUs are stopped (items
+ * 48-50; the list is Linux read-m5-stopped-ksm.py's, verified on M5). */
+#define AGXW_G17_STOPPED_MAGIC UINT32_C(0x53373147) /* 'G17S' */
+#define AGXW_G17_STOPPED_VERSION 1u
+#define AGXW_G17_STOPPED_NOT_FAULTED 0x1u   /* no stop was requested: nothing read */
+#define AGXW_G17_STOPPED_NOT_QUIESCED 0x2u  /* a CPU still runs: no GPU register read */
+#define AGXW_G17_STOPPED_POWER_OFF 0x4u     /* GPU power not fully on: stopped there */
+#define AGXW_G17_STOPPED_QUEUE_SKIPPED 0x8u /* queue 11 not selected: queue registers skipped */
+enum agxw_g17_stopped_slot {
+    AGXW_G17_STOPPED_FAULT_MASK0 = 0, /* +0xc0b0 */
+    AGXW_G17_STOPPED_FAULT_MASK1,     /* +0xc0c8 */
+    AGXW_G17_STOPPED_FAULT_MASK2,     /* +0xc0d8 */
+    AGXW_G17_STOPPED_ACTIVE_STATE,    /* +0xc128 */
+    AGXW_G17_STOPPED_DM0_MASK,        /* +0xc160 */
+    AGXW_G17_STOPPED_DM1_MASK,        /* +0xc168 */
+    AGXW_G17_STOPPED_DM2_MASK,        /* +0xc170 */
+    AGXW_G17_STOPPED_COMMAND,         /* +0xc0f0 */
+    AGXW_G17_STOPPED_QUEUE,           /* +0xc0f8 */
+    AGXW_G17_STOPPED_SLOT_STATE,      /* +0xc020 */
+    AGXW_G17_STOPPED_SLOT_TIME,       /* +0xc028 */
+    AGXW_G17_STOPPED_SLOT_PROGRESS,   /* +0xc078 */
+    AGXW_G17_STOPPED_SLOT_REGS
+};
+struct agxw_g17_stopped_regs {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t flags;
+    uint32_t cpu_control[2]; /* ASC +0x44 */
+    uint32_t cpu_status[2];  /* ASC +0x48 */
+    uint32_t power[2];       /* SGX +0xe80000, +0xe80110 */
+    uint32_t selected_slot;  /* SGX +0x10398 */
+    uint32_t reserved;
+    uint64_t event_producer[4]; /* SGX +0x21168 + 8n */
+    uint64_t slot[AGXW_G17_STOPPED_SLOT_REGS];
+    uint64_t selected_queue;  /* SGX +0x103a8 */
+    uint64_t queue_enable;    /* SGX +0x21008 (queue 11 selected only) */
+    uint64_t queue_stamp;     /* SGX +0x21020 */
+    uint64_t queue_completed; /* SGX +0x21028 */
+    uint64_t gmmu_bank;       /* SGX +0xd800 */
+    uint64_t gmmu_fault_info; /* SGX +0xd8c0, selected bank */
+};
+
+/* Read-only; valid only after agxw_g17_boot_fault() (or a failed startup)
+ * asked both CPUs to stop. Never writes a register. */
+void agxw_g17_boot_read_stopped(struct agxw_g17_boot *boot, struct agxw_g17_stopped_regs *out);
+
 /* `boot` must be zero-initialized by the caller before the first call.
  * Run the complete startup once. Returns 0 when both roles run and the idle
  * policy retired. On failure after the first CPU start, both CPUs have been
