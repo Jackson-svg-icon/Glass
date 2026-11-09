@@ -265,6 +265,12 @@ def generate_cases():
             regs[rng.bits(2) % 3] ^= 1 << rng.bits(5)
         add("near", 0x0B000000 | (rng.pick([0, 1, 0x10, 0x11, 0x20, 0x21, rng.bits(8)]) << 8),
             counts(rng.pick([1, 1, 1, rng.bits(4)]), clusters, cores), regs)
+    # The J813 record: the identity words the real J813 reports (Windows boots
+    # 103-104 boot traces; Linux e50ba38 GET_PARAMS gpu_revision 0x20 on the
+    # same machine): ID_VERSION 0x0b022000 (revision 0x20, C0), ID_COUNTS_1
+    # 0x0011010a, masks 0x3ff/0/0. Added last so no other case moves; 16 GiB
+    # of RAM as the earlier record.
+    add("j813", 0x0B022000, 0x0011010A, [0x3FF, 0, 0], 16 * GIB)
     return rows
 
 
@@ -461,7 +467,7 @@ def main():
             failures.append({"reason": f"too few accepted/refused cases {dict(stats)}"})
 
         # 7. The artifact: the J813 10-core record from both engines.
-        j813 = next(i for i, r in enumerate(rows) if r[1] == "revision" and r[2] == 0x0B001000)
+        j813 = next(i for i, r in enumerate(rows) if r[1] == "j813" and r[2] == 0x0B022000)
         kmd_blob = bytes.fromhex(results["replay"][j813][2])
         lin_blob = bytes.fromhex(results["reference-checked"][j813][2])
         (out / "j813-g17g-params-kmd.bin").write_bytes(kmd_blob)

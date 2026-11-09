@@ -125,7 +125,7 @@ struct agxw_adapter_identity {
     uint32_t chip_id;          /* BCD; 0x6020 for T6020 (M2 Pro) */
     uint32_t gpu_generation;   /* 14 for G14 */
     uint32_t gpu_variant;      /* character; 'S' (0x53) for G14S */
-    uint32_t gpu_revision;     /* BCD; 0x10 == "B1" */
+    uint32_t gpu_revision;     /* BCD; 0x10 == "B0", 0x20 == "C0" */
     uint32_t contract_version; /* AGXW_CONTRACT_VERSION */
     uint64_t features;         /* enum ntasi_kmd_uapi_feature bits, mirrored */
     uint32_t params_blob_size; /* AGXW_PARAMS_GLOBAL_SIZE (G13/G14) or
@@ -3175,7 +3175,7 @@ enum agxw_adopt_failure_reason {
 #define AGXW_J414S_CHIP_ID        0x6020u
 #define AGXW_J414S_GPU_GENERATION 14u
 #define AGXW_J414S_GPU_VARIANT    0x53u /* 'S' */
-#define AGXW_J414S_GPU_REVISION   0x10u /* "B1" */
+#define AGXW_J414S_GPU_REVISION   0x10u /* "B0" (Linux); J414s letter unverified */
 #define AGXW_J414S_MAX_FREQUENCY_KHZ 1398000u
 
 /* Synthetic PCI-style identity reported through DxgkDdiGetVendorAndDevice, if

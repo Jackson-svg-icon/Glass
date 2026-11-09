@@ -37,8 +37,9 @@ fetched); `--no-mutants` skips the mutation runs.
 4. Mutation testing: one plausible mistake per field family and two in the
    escape validator must each be caught.
 
-The artifact is `j813-g17g-params-kmd.bin` / `-linux.bin` (the 10-core T8142
-record from both engines) with its decoded fields in `result.json`.
+The artifact is `j813-g17g-params-kmd.bin` / `-linux.bin` (the J813 record,
+the identity words the real J813 reports, from both engines) with its decoded
+fields in `result.json`.
 
 ## Values (J813, one die, one cluster of 10 cores)
 
@@ -60,10 +61,12 @@ record from both engines) with its decoded fields in `result.json`.
 | usc_generation / gpu_hal_generation | 3 / 300 | as Linux m5 |
 | memory_limit / client_memory_limit | 0 / 0 | no KMD ledger on G17 (Linux: 67 % / 50 % of RAM) |
 
-Last run (rustc 1.99.1, Apple clang 21.0.0, arm64 macOS): PASS, 7696 cases
-(1086 accepted by Linux and the KMD, 6610 refused by both with the same errno),
-90138 fields compared, 19/19 excerpts verbatim, the Linux and Mesa struct bodies
+Last run (rustc 1.99.1, Apple clang 21.0.0, arm64 macOS): PASS, 7697 cases
+(1087 accepted by Linux and the KMD, 6610 refused by both with the same errno),
+90221 fields compared, 19/19 excerpts verbatim, the Linux and Mesa struct bodies
 identical, 19/19 replay checks, 28/28 mutants killed; three documented
-differences (features, memory_limit, client_memory_limit). The 10-core T8142
-record (ID_VERSION 0x0b001000): KMD bytes SHA-256 c0e3f670..., Linux bytes
-54cf69f0...
+differences (features, memory_limit, client_memory_limit). The J813 record
+(ID_VERSION 0x0b022000, revision 0x20 = C0; ID_COUNTS_1 0x0011010a; masks
+0x3ff/0/0; as measured by Windows boots 103-104, and Linux e50ba38's
+GET_PARAMS on the J813 reports gpu_revision 0x20):
+KMD bytes SHA-256 6540dd68..., Linux bytes (16 GiB of RAM) 6ea1acef...
