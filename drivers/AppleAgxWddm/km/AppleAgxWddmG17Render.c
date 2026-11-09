@@ -210,6 +210,18 @@ VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG
         AgxwG17rRecord(st, Ddi, Reason, Status, Where, Detail);
 }
 
+_Use_decl_annotations_
+VOID AgxwG17RenderJournalUrgent(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st != NULL)
+    {
+        (VOID)InterlockedExchange(&st->JournalDirty, 1);
+        (VOID)InterlockedExchange(&st->JournalUrgent, 1);
+    }
+}
+
 static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
 {
     St->PersistJob = Job;

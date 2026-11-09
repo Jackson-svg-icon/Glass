@@ -291,6 +291,43 @@ The driver range `[0x10_0040_0000, 0x18_0000_0000)` hangs off root entry 1. Its 
   - allocation private data: only the validated plan is journaled;
   - everything else journals driver-owned values.
 
+## Adapter start under dxgkrnl (learned on hardware, boots 78-86)
+
+Each item failed on hardware with the G17 firmware RUNNING and StartDevice
+returning success. dxgkrnl then abandoned the adapter.
+
+- **A1. No UMD registration.** AddAdapter reads InstalledDisplayDrivers and
+  UserModeDriverName from the driver key and fails with
+  STATUS_OBJECT_NAME_NOT_FOUND (StartAdapter_AddAdapterFailed, boot 78).
+  The INF names a placeholder UMD that is not shipped.
+- **A2. Display-class ACPI adapter taken as POST.** dxgkrnl marks an ACPI
+  Display-class adapter PostDevice (AppleDisplay's adapter reads 0x10a), and
+  a POST device may not be render-only: StartAdapter_PostDeviceIsRenderOnly,
+  STATUS_GRAPHICS_INVALID_DRIVER_MODEL (boots 79-80, also with AppleDisplay
+  holding POST). The J813 INF uses class System, as BasicRender does (boot 84).
+- **A3. FlipCaps without FlipOnVSyncMmIo.** For a WDDM >= 2.0 render core,
+  ADAPTER_RENDER creation fails with STATUS_INVALID_PARAMETER
+  (StartAdapter_AddAdapterFailed). ETW triage text: "Driver reports WDDM
+  version 2.0 or higher but does not support FlipOnVSyncMmIo cap" (boots
+  84/86, 0.19.3.0-0.19.4.0 zeroed the caps in G17 mode). G17 mode reports
+  the G14 caps.
+- **A4. Journal throttle hides the start queries.** The once-a-second
+  flush window swallowed every adapter-info query made within a millisecond
+  of START (boot 86: journal total 1 while ETW showed the caps queried).
+  Query entries now flush at once.
+- **A5. A failed start removes and unloads the driver while the firmware
+  runs.** DdiStopDevice, DdiRemoveDevice and DdiUnload follow within 20 ms.
+  The session object (firmware-visible memory) is deliberately never freed,
+  and RemoveDevice cancels the completion poll first. Boots 84 and 86
+  survived. Never re-create the devnode after an armed start on the same
+  boot (devnode-reset.ps1 refuses after 1500 s of uptime and when the arm is
+  present).
+
+How to read a start failure: Microsoft-Windows-DxgKrnl-Admin event 549
+gives the stage and NTSTATUS. A DxgKrnl ETW session around the restart
+(`etw-start.ps1` / `etw-stop.ps1` / `etw-window.ps1` in the hardware package)
+gives the dxgkrnl triage text (AzureTriage events) and the DDI order.
+
 ## First hardware run must measure
 
 1. The `START` entry, then `QUERY_SEGMENT` with `detail` = 1 (S1, S3).

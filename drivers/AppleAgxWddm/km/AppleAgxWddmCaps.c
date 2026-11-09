@@ -344,26 +344,13 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * software-aperture commit budget, not a claim of dedicated VRAM. */
     caps->ApertureSegmentCommitLimit = (SIZE_T)Adapter->ApertureSegmentSize;
 
-    /* G17 render-only (checkpoint 2): boot 80 showed dxgkrnl refusing the
-     * started render-only adapter (StartAdapter_PostDeviceIsRenderOnly,
-     * STATUS_GRAPHICS_INVALID_DRIVER_MODEL) while AppleDisplay held POST.
-     * A render-only adapter has no scanout, so it claims no pointer, overlay,
-     * flip, DirectFlip, MPO or CDD/DWM presentation capability. */
-    if (AgxwIsG17Render(Adapter)) {
-        caps->MaxPointerWidth = 0;
-        caps->MaxPointerHeight = 0;
-        RtlZeroMemory(&caps->PointerCaps, sizeof(caps->PointerCaps));
-        caps->MaxOverlays = 0;
-        caps->MaxOverlayPlanes = 0;
-        caps->SupportDirectFlip = FALSE;
-        caps->SupportMultiPlaneOverlay = FALSE;
-        caps->SupportMultiPlaneOverlayImmediateFlip = FALSE;
-        caps->MaxQueuedMultiPlaneOverlayFlipVSync = 0;
-        RtlZeroMemory(&caps->FlipCaps, sizeof(caps->FlipCaps));
-        caps->MaxQueuedFlipOnVSync = 0;
-        caps->PresentationCaps.DriverSupportsCddDwmInterop = 0;
-        caps->SupportSmoothRotation = FALSE;
-    }
+    /* G17 render-only (checkpoint 2) reports the same caps as G14. 0.19.3.0
+     * zeroed the scanout caps in G17 mode, guessing at boot 80's
+     * StartAdapter_PostDeviceIsRenderOnly; that refusal was the Display class
+     * (fixed by class System, 0.19.4.0), and the zeroed FlipCaps then failed
+     * ADAPTER_RENDER creation (boots 84/86, ETW: "WDDM version 2.0 or higher
+     * but does not support FlipOnVSyncMmIo cap", STATUS_INVALID_PARAMETER at
+     * StartAdapter_AddAdapterFailed). FlipOnVSyncMmIo is required above. */
     return STATUS_SUCCESS;
 }
 
@@ -4425,6 +4412,9 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
                              (LONG)status, 0u,
                              (ULONGLONG)(ULONG)Query->Type |
                                  ((ULONGLONG)Query->OutputDataSize << 32));
+        /* Unthrottled: the start-time queries land within a millisecond of
+         * START, inside the once-a-second flush window (boot 86 lost them). */
+        AgxwG17RenderJournalUrgent(Adapter);
         AgxwG17RenderFlushJournal(Adapter);
     }
 
