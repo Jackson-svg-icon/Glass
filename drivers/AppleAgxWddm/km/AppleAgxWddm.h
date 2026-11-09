@@ -3720,6 +3720,10 @@ typedef struct _AGXW_ADAPTER {
 
     /* Append-only diagnostic selection; preceding crash offsets stay stable. */
     const struct agxw_hardware_profile *HardwareProfile;
+    /* v143: AGXW_START_MODE_G17_RENDER's G17 firmware session (struct
+     * agxw_g17_platform, km/AppleAgxWddmG17.c), retained until reboot.
+     * Appended so every pinned crash-snapshot offset stays put. */
+    PVOID G17Session;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
@@ -4004,8 +4008,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5a488 for the v139 present round-trip stage and wake counters;
  * -> 0x5b0a8 for the v140 submit-to-completion latency ring and counters;
  * -> 0x5b158 for the v141 stage-1104 executable discriminator;
- * -> 0x5b380 for the v142 stage-1003 executable discriminator. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b388u,
+ * -> 0x5b380 for the v142 stage-1003 executable discriminator;
+ * -> 0x5b390 for the v143 G17 render session pointer. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b390u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4345,6 +4350,10 @@ BOOLEAN AgxwClaimUptimeMarkerNamed(_In_ PCWSTR KeyPath);
 BOOLEAN AgxwClaimUptimeStartMarker(VOID);
 BOOLEAN AgxwClaimStartDeviceMarker(VOID);
 /* J813: polled G17 two-processor firmware startup (AppleAgxWddmG17.c). */
+/* AGXW_START_MODE_G17_RENDER: admit, map and boot the G17 firmware and keep
+ * the session in Adapter->G17Session. PASSIVE_LEVEL. */
+NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface);
+
 NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKRNL_INTERFACE *DxgkInterface);

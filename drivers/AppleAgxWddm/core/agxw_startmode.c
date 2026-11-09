@@ -22,6 +22,8 @@ enum agxw_start_mode agxw_start_mode_from_registry(uint32_t raw_value,
         return AGXW_START_MODE_FULL;
     case AGXW_START_MODE_G17_BOOT_PROBE_REGISTRY:
         return AGXW_START_MODE_G17_BOOT_PROBE;
+    case AGXW_START_MODE_G17_RENDER_REGISTRY:
+        return AGXW_START_MODE_G17_RENDER;
     default:
         return AGXW_START_MODE_DISABLED;
     }
@@ -63,6 +65,19 @@ int agxw_start_policy_for_mode(enum agxw_start_mode mode,
     case AGXW_START_MODE_G17_BOOT_PROBE:
         /* Grants nothing to dxgkrnl-facing DDIs: StartDevice runs the G17
          * startup on its own path and never publishes this adapter. */
+        return 0;
+
+    case AGXW_START_MODE_G17_RENDER:
+        /* Everything FULL grants except the interrupt: the G17 path is
+         * polled (the hypervisor drops GPU IRQs) and StartDevice publishes
+         * only after the firmware reached RUNNING. */
+        out_policy->publish_adapter = 1;
+        out_policy->answer_capability_queries = 1;
+        out_policy->touch_hardware = 1;
+        out_policy->create_devices = 1;
+        out_policy->create_allocations = 1;
+        out_policy->submit_work = 1;
+        out_policy->answer_escapes = 1;
         return 0;
 
     case AGXW_START_MODE_FULL:

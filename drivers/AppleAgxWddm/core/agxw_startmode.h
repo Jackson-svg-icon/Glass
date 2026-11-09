@@ -59,12 +59,18 @@ enum agxw_start_mode {
      * existing display driver keeps the screen. Firmware-visible memory is
      * retained until reboot whatever the outcome. */
     AGXW_START_MODE_G17_BOOT_PROBE = 3,
+    /* J813 only (checkpoint 2). A render-only adapter: StartDevice runs the
+     * G17 firmware startup and keeps the session on the adapter; no
+     * interrupt, no display (Basic Display keeps scanout). A G17 fault makes
+     * the adapter lost; nothing is ever torn down before reboot. */
+    AGXW_START_MODE_G17_RENDER = 4,
     AGXW_START_MODE_COUNT
 };
 
 /* Registry DWORD that selects G17_BOOT_PROBE ('G17B'). Deliberately not the
  * enum value, so no small or stale integer can select a hardware start. */
 #define AGXW_START_MODE_G17_BOOT_PROBE_REGISTRY 0x47313742u
+#define AGXW_START_MODE_G17_RENDER_REGISTRY 0x47313752u /* 'G17R' */
 
 /*
  * What a given mode permits. Everything defaults to forbidden; a mode must

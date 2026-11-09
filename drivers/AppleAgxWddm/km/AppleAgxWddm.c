@@ -1350,6 +1350,92 @@ static NTSTATUS AgxwFinalizePnpRetainedStop(PAGXW_ADAPTER Adapter)
 }
 
 _Use_decl_annotations_
+/* AGXW_START_MODE_G17_RENDER. The prologue mirrors FULL (once-per-boot
+ * marker, tunables, size-limited interface copy, lifecycle) and then boots
+ * the G17 firmware instead of the G14 stages. A failure keeps everything:
+ * firmware-visible memory is retained until reboot. */
+static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
+                                   DXGK_START_INFO *DxgkStartInfo,
+                                   DXGKRNL_INTERFACE *DxgkInterface,
+                                   PULONG NumberOfVideoPresentSources,
+                                   PULONG NumberOfChildren)
+{
+    ULONG interfaceCopy;
+    NTSTATUS status;
+    int lifecycleResult;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (AgxwClaimStartDeviceMarker()) {
+        (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
+        return STATUS_PNP_REBOOT_REQUIRED;
+    }
+    AgxwLoadTunables(adapter);
+    (VOID)InterlockedExchange(&adapter->SubmitStopping, 0);
+    (VOID)InterlockedExchange(&adapter->SubmitInFlight, 0);
+    interfaceCopy = DxgkInterface->Size;
+    if (interfaceCopy > sizeof(adapter->DxgkInterface))
+        interfaceCopy = sizeof(adapter->DxgkInterface);
+    if (interfaceCopy < RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DeviceHandle))
+        return STATUS_REVISION_MISMATCH;
+    adapter->StartMode = AGXW_START_MODE_G17_RENDER;
+    if (agxw_start_policy_for_mode(adapter->StartMode, &adapter->StartPolicy) != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    status = AgxwSelectHardwareProfile(adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+    agxw_probe_init(&adapter->Probe, adapter->StartMode);
+    adapter->Probe.reported_va_bits = AgxwHardwareProfile(adapter)->uat.l0_bit;
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    lifecycleResult = agxw_lifecycle_begin_start(&adapter->Lifecycle);
+    if (lifecycleResult == AGXW_LIFECYCLE_OK) {
+        adapter->DxgkStartInfo = *DxgkStartInfo;
+        RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
+        RtlCopyMemory(&adapter->DxgkInterface, DxgkInterface, interfaceCopy);
+        adapter->DxgkInterfaceSize = interfaceCopy;
+    }
+    ExReleasePushLockExclusive(&adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (lifecycleResult != AGXW_LIFECYCLE_OK)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    status = AgxwG17BootSession(adapter, DxgkInterface);
+    if (!NT_SUCCESS(status)) {
+        AgxwLifecycleRecordStartFailure(adapter, status);
+        return status;
+    }
+    adapter->HardwarePrepared = TRUE;
+    adapter->FirmwareBooted = TRUE;
+    (VOID)InterlockedExchange(&adapter->TdrDeferredAbandon, 0);
+    (VOID)InterlockedExchange(&adapter->TdrDmaQuiesced, 0);
+    (VOID)InterlockedExchange(&adapter->CompletionPoisoned, 0);
+    (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 0);
+    (VOID)InterlockedExchange(&adapter->PagingPoisoned, 0);
+    KeMemoryBarrier();
+    AgxwMailboxOpen(adapter);
+    adapter->Started = TRUE;
+    (VOID)InterlockedExchange(&adapter->LifecycleRestartStage,
+                              AGXW_LIFECYCLE_RESTART_LIVE);
+    (VOID)InterlockedExchange(&adapter->LifecycleRestartStatus,
+                              (LONG)STATUS_SUCCESS);
+    KeMemoryBarrier();
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    lifecycleResult = agxw_lifecycle_start_succeeded(&adapter->Lifecycle);
+    ExReleasePushLockExclusive(&adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (lifecycleResult != AGXW_LIFECYCLE_OK) {
+        adapter->Started = FALSE;
+        return STATUS_DRIVER_INTERNAL_ERROR;
+    }
+    /* Render-only: Basic Display keeps scanout. */
+    *NumberOfVideoPresentSources = 0;
+    *NumberOfChildren = 0;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                                 DXGK_START_INFO *DxgkStartInfo,
                                 DXGKRNL_INTERFACE *DxgkInterface,
@@ -1392,6 +1478,14 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
     if (AgxwReadStartMode(adapter->PhysicalDeviceObject) ==
         AGXW_START_MODE_G17_BOOT_PROBE) {
         return AgxwG17StartDevice(adapter, DxgkInterface);
+    }
+    /* J813 render-only adapter (checkpoint 2): its own compact path, no G14
+     * stage, no rollback (G17 memory is firmware-visible until reboot). */
+    if (AgxwReadStartMode(adapter->PhysicalDeviceObject) ==
+        AGXW_START_MODE_G17_RENDER) {
+        return AgxwG17RenderStart(adapter, DxgkStartInfo, DxgkInterface,
+                                  NumberOfVideoPresentSources,
+                                  NumberOfChildren);
     }
 
     if (AgxwClaimStartDeviceMarker()) {
@@ -4664,6 +4758,10 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
     status = AgxwCloseAndDrainSubmissions(adapter);
     if (!NT_SUCCESS(status))
         return status;
+    /* G17 render: nothing is torn down before reboot (the firmware keeps
+     * the memory it was given); submissions are closed above. */
+    if (adapter != NULL && adapter->G17Session != NULL)
+        return STATUS_SUCCESS;
     status = AgxwStopGpuDevice(adapter);
     if (!NT_SUCCESS(status)) {
         AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);

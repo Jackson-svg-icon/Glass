@@ -833,6 +833,85 @@ static int AgxwG17ServicedPause(struct agxw_g17_platform *P, ULONG Ms)
 
 /* ---- Entry ------------------------------------------------------------------------- */
 
+/* AGXW_START_MODE_G17_RENDER (checkpoint 2): the probe's admission, mapping
+ * and startup, but the session is kept on the adapter for the WDDM paths.
+ * Nothing is freed after the first firmware-visible allocation. */
+NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface)
+{
+    static const struct agxw_g17_boot_ops ops = {
+        NULL,           AgxwG17Read32, AgxwG17Write32, AgxwG17Read64,
+        AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
+        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma};
+    struct agxw_g17_platform *p;
+    struct agxw_g17_boot_ops bound;
+    NTSTATUS status;
+    ULONG value = 0;
+    int result;
+
+    if (Adapter == NULL || DxgkInterface == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    if (Adapter->G17Session != NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813)
+        return STATUS_NOT_SUPPORTED;
+    p = (struct agxw_g17_platform *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p),
+                                                    AGXW_G17_TAG);
+    if (p == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    p->resources.magic = 0x52373147u; /* 'G17R' */
+    p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
+    p->boot.trace.version = AGXW_G17_TRACE_VERSION;
+    p->boot.trace.size = (uint32_t)sizeof(p->boot.trace);
+    status = AgxwG17AdmitResources(p, DxgkInterface, DxgkInterface->Size);
+    p->resources.admission_status = (int32_t)status;
+    if (!NT_SUCCESS(status))
+    {
+        AgxwG17Persist(Adapter, p, status);
+        ExFreePoolWithTag(p, AGXW_G17_TAG); /* nothing firmware-visible yet */
+        return status;
+    }
+    status = AgxwG17Map(p);
+    if (!NT_SUCCESS(status))
+    {
+        AgxwG17Persist(Adapter, p, status);
+        return status;
+    }
+    p->config.lower_root.cpu_cookie = (uint64_t)(ULONG_PTR)AgxwG17AllocateContiguous(
+        AGXW_G17_ALIGN, FALSE, &p->config.lower_root.physical_address);
+    p->config.lower_root.platform_cookie = p->config.lower_root.physical_address;
+    if (p->config.lower_root.cpu_cookie == 0u)
+    {
+        AgxwG17Persist(Adapter, p, STATUS_INSUFFICIENT_RESOURCES);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    p->config.uat_ops = (struct agxw_kernel_uat_ops){
+        p, AgxwG17UatAllocate, AgxwG17UatFree, AgxwG17UatRead,
+        AgxwG17UatWrite, AgxwG17TlbiAll, AgxwG17UatResolve};
+    p->config.graph_ops = (struct agxw_g17_ops){p, AgxwG17GraphAllocate, AgxwG17GraphRelease,
+                                                AgxwG17GraphSync};
+    /* Recovery class by default (Linux m5_fw_trace=512); the boot core
+     * refuses anything outside 0x203. Native utilization policy. */
+    p->config.trace_flags = AGXW_G17_TRACE_RECOVERY;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TraceFlags", &value))
+        p->config.trace_flags = value;
+    p->config.perf_policy = AGXW_G17_PERF_NATIVE;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
+        p->config.perf_policy = value;
+    bound = ops;
+    bound.context = p;
+    bound.counter = AgxwG17CounterPhysical;
+    /* 1 ms waits must mean 1 ms for the life of the adapter (the completion
+     * poll runs every 2 ms); never restored before reboot. */
+    (VOID)ExSetTimerResolution(10000u, TRUE);
+    result = agxw_g17_boot_run(&p->boot, &bound, &p->config);
+    status = result == AGXW_G17_BOOT_OK ? AGXW_G17_STATUS_RUNNING : AGXW_G17_STATUS_FAILED;
+    AgxwG17Persist(Adapter, p, status);
+    if (result != AGXW_G17_BOOT_OK)
+        return STATUS_DEVICE_HARDWARE_ERROR; /* `p` retained: firmware-visible */
+    Adapter->G17Session = p;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface)
 {
     static const struct agxw_g17_boot_ops ops = {
