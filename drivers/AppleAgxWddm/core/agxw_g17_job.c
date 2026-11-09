@@ -728,9 +728,21 @@ static int target_object_bytes(uint32_t width, uint32_t height, uint16_t layers,
     return 0;
 }
 
+/* graphics_usc.rs new_in_range: the directory's units in block order and an
+ * all-free free list. The open and the hand-off scrub (item 91) both run it
+ * on zeroed objects. */
+static void encode_usc_pool(struct agxw_g17_job *j)
+{
+    uint8_t *dir = j->usc_directory.memory.cpu, *fl = j->usc_freelist.memory.cpu;
+    for (uint32_t unit = 0; unit < UNIT_COUNT; unit++)
+        put64(dir, (size_t)unit * 8u,
+              j->usc_blocks[unit / UNITS_PER_BLOCK].va + (uint64_t)(unit % UNITS_PER_BLOCK) * UNIT_BYTES);
+    for (uint32_t b = 0; b < USC_BLOCKS; b++)
+        put64(fl, (size_t)b * 0x40u, j->usc_blocks[b].va | (UINT64_C(1) << 61));
+}
+
 static int build_usc(struct agxw_g17_job *j)
 {
-    uint8_t *dir, *fl;
     int status;
     j->auxiliary_next = COMPACT_END; /* vm_layout::auxiliary_range */
     if ((status = user_object(j, &j->auxiliary_next, KERNEL_END, USC_DIRECTORY_BYTES,
@@ -742,13 +754,7 @@ static int build_usc(struct agxw_g17_job *j)
         if ((status = user_object(j, &j->auxiliary_next, KERNEL_END, USC_BLOCK_BYTES, 2,
                                   AGXW_G17_JOB_MEM_USC, &j->usc_blocks[b])) != 0)
             return status;
-    dir = j->usc_directory.memory.cpu;
-    fl = j->usc_freelist.memory.cpu;
-    for (uint32_t unit = 0; unit < UNIT_COUNT; unit++)
-        put64(dir, (size_t)unit * 8u,
-              j->usc_blocks[unit / UNITS_PER_BLOCK].va + (uint64_t)(unit % UNITS_PER_BLOCK) * UNIT_BYTES);
-    for (uint32_t b = 0; b < USC_BLOCKS; b++)
-        put64(fl, (size_t)b * 0x40u, j->usc_blocks[b].va | (UINT64_C(1) << 61));
+    encode_usc_pool(j);
     return 0;
 }
 
@@ -758,6 +764,22 @@ static int block_base(struct agxw_g17_job *j, uint64_t va, uint32_t *base)
     if (va < DRIVER_BASE || (offset & 0x7fffu) != 0u || (offset >> 15) > UINT32_MAX)
         return fail(j, AGXW_G17_JOB_ERR_MAPPING, va);
     *base = (uint32_t)(offset >> 15);
+    return 0;
+}
+
+/* parameter_buffer.rs new_reference: 16 pages per block, in block order (the
+ * open and the hand-off scrub, on a zeroed page list). */
+static int encode_page_list(struct agxw_g17_job *j)
+{
+    int status;
+    for (uint32_t b = 0; b < 3u; b++)
+    {
+        uint32_t first;
+        if ((status = block_base(j, j->pb_blocks[b].va, &first)) != 0)
+            return status;
+        for (uint32_t page = 0; page < 16u; page++)
+            put32(j->page_list.memory.cpu, (size_t)(b * 16u + page) * 4u, first + page);
+    }
     return 0;
 }
 
@@ -771,14 +793,15 @@ static int build_parameter_buffer(struct agxw_g17_job *j)
         if ((status = user_object(j, &j->compact_next, COMPACT_END, pb_object_bytes[i], 2,
                                   AGXW_G17_JOB_MEM_PARAMETER, objects[i])) != 0)
             return status;
-    for (uint32_t b = 0; b < 3u; b++)
-    {
-        uint32_t first;
-        if ((status = block_base(j, j->pb_blocks[b].va, &first)) != 0)
-            return status;
-        for (uint32_t page = 0; page < 16u; page++)
-            put32(j->page_list.memory.cpu, (size_t)(b * 16u + page) * 4u, first + page);
-    }
+    return encode_page_list(j);
+}
+
+/* target_memory.rs new: the deflake page for the render size. */
+static int encode_deflake(struct agxw_g17_job *j)
+{
+    if (agxw_g17_initialize_deflake(j->deflake.memory.cpu, AGXW_G17_TARGET_PAGE_BYTES,
+                                    j->parameters.width, j->parameters.height) != 0)
+        return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0xdf);
     return 0;
 }
 
@@ -803,10 +826,7 @@ static int build_target(struct agxw_g17_job *j)
             return status;
     }
     j->heapmeta_offset = layout.heapmeta_offset;
-    if (agxw_g17_initialize_deflake(j->deflake.memory.cpu, AGXW_G17_TARGET_PAGE_BYTES, p->width,
-                                    p->height) != 0)
-        return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0xdf);
-    return 0;
+    return encode_deflake(j);
 }
 
 /* target_memory.rs apply + graphics_job.rs from_memory overrides. */
@@ -956,6 +976,26 @@ static int owned_stamps(struct agxw_g17_job *j, uint32_t generation)
     return 0;
 }
 
+/* graphics_usc.rs encode_initial_owner(HIGH + USC_INNER, ..): the owner of an
+ * all-free pool, and inner = 1 (the open and the hand-off scrub). */
+#define USC_OWNER_BYTES 0x70u
+static void encode_usc_owner(struct agxw_g17_job *j, uint8_t *g)
+{
+    uint8_t *o = g + USC;
+    static const uint32_t words[10][2] = {{0, 1},        {8, USC_HARDWARE_ID},
+                                          {0x10, 2},     {0x1c, DIRECTORY_ENTRIES},
+                                          {0x24, UNIT_COUNT}, {0x2c, UNIT_COUNT},
+                                          {0x40, 4},     {0x48, USC_BLOCKS * 8u},
+                                          {0x5c, 1},     {0x60, 2}};
+    put32(g, USC_INNER, 1u);
+    memset(o, 0, USC_OWNER_BYTES);
+    for (unsigned i = 0; i < 10u; i++)
+        put32(o, words[i][0], words[i][1]);
+    put64(o, 0x14, j->usc_directory.va);
+    put64(o, 0x30, j->usc_freelist.va);
+    put64(o, 0x4c, JOB_HIGH + USC_INNER);
+}
+
 static int build_job_graph(struct agxw_g17_job *j)
 {
     struct agxw_kernel_uat_mapper *kernel = &j->boot->mapper;
@@ -1018,22 +1058,7 @@ static int build_job_graph(struct agxw_g17_job *j)
     put64(g, SCENES + 0x80u + 0x28u, j->scene.va - DRIVER_BASE + 0x40u);
     put64(g, SCENES + 0x80u + 0x40u, JOB_HIGH + PM_SHARED + 0x40u);
     put64(g, SCENES + 0x80u + 0x4cu, 1u);
-    put32(g, USC_INNER, 1u);
-    /* graphics_usc.rs encode_initial_owner(HIGH + USC_INNER, ..) */
-    {
-        uint8_t *o = g + USC;
-        static const uint32_t words[10][2] = {{0, 1},        {8, USC_HARDWARE_ID},
-                                              {0x10, 2},     {0x1c, DIRECTORY_ENTRIES},
-                                              {0x24, UNIT_COUNT}, {0x2c, UNIT_COUNT},
-                                              {0x40, 4},     {0x48, USC_BLOCKS * 8u},
-                                              {0x5c, 1},     {0x60, 2}};
-        memset(o, 0, 0x70);
-        for (unsigned i = 0; i < 10u; i++)
-            put32(o, words[i][0], words[i][1]);
-        put64(o, 0x14, j->usc_directory.va);
-        put64(o, 0x30, j->usc_freelist.va);
-        put64(o, 0x4c, JOB_HIGH + USC_INNER);
-    }
+    encode_usc_owner(j, g);
     if ((status = encode_descriptors(j, g)) != 0)
         return status;
     /* Item 52: generation N restores exactly these bytes. */
@@ -2446,9 +2471,138 @@ int agxw_g17_job_handoff_ready(struct agxw_g17_job *j)
     return retired(j, j->generation);
 }
 
+/* An object the job placed in its VM, with its backing as allocated. */
+static int user_object_intact(const struct agxw_g17_job_object *o)
+{
+    const uint64_t span = o->bytes + (uint64_t)o->guards * PAGE;
+    return o->mapped && o->bytes != 0u && (o->bytes & (PAGE - 1u)) == 0u &&
+           o->bytes / PAGE <= AGXW_G17_JOB_JOURNAL && o->va >= KERNEL_START &&
+           o->va + span <= KERNEL_END && o->memory.cpu != NULL && o->memory.bytes == o->bytes;
+}
+
+/*
+ * Item 91 (render-start A12): the hand-off scrub. Every object the job maps
+ * into a client VM is mapped RW there, so the previous client's shaders could
+ * read and write all of it, and the next client's shaders can read all of it
+ * once the rebind aliases it. Before any of it is aliased into another VM, the
+ * job goes back to what a fresh agxw_g17_job_open builds. The firmware-held
+ * kernel structures stay as they are, except the parts that hold the previous
+ * client's data or must agree with an object that is reset.
+ *
+ * Object (256x256 bytes)            Mapped in   Scrub        Why
+ * usc_directory (4 MiB)             client VM   zero + open  units in block order (encode_usc_pool);
+ *                                                            client-writable allocator state
+ * usc_freelist (16 KiB)             client VM   zero + open  19 free blocks (encode_usc_pool)
+ * usc_blocks[19] (38 MiB)           client VM   zero         shader private/scratch memory
+ * pb_blocks[3] (1.5 MiB)            client VM   zero         TA output (tiled vertex data)
+ * page_list (112 KiB, +fw alias)    client VM   zero + open  48 block pages (encode_page_list)
+ * metrics (16 KiB, +fw alias)       client VM   zero         scene metrics of the last render
+ * scene, discard (16+32 KiB)        client VM   zero         PB scene cycle / discard scratch
+ * target (tilemap + heapmeta), tpc  client VM   zero         tile lists of the last render
+ * deflake (16 KiB)                  client VM   zero + open  size words (encode_deflake)
+ * ta/fragment status (16 KiB each)  client VM   zero         per-render status
+ * auxiliary (32 KiB)                client VM   zero         aux framebuffer
+ * compute (160 KiB)                 client VM   zero         compute operand/preemption storage
+ * graph descriptors [0, 0x8000)     kernel      zero         the previous command's values; the
+ *   and descriptor_template                                  next generation must bring its own
+ *                                                            command, which encodes them anew
+ *                                                            (agxw_g17_job_submit, needs_command)
+ * graph USC owner + inner           kernel      open         must agree with the reset directory
+ *                                                            and free list (encode_usc_owner;
+ *                                                            graphics_usc.rs: the firmware
+ *                                                            advances them together)
+ * graph USC statistics (0x80)       kernel      zero         the previous renders' USC usage
+ * graph timestamps (16)             kernel      zero         the previous render's times
+ * host rgba copy                    kernel      zero         the previous output, if read back
+ * graph scheduler                   kernel      kept         completion counters: the retirement
+ *                                                            proof; restored every generation
+ * graph PM, PM shared/counter,      kernel      kept         PB manager config and counts: block
+ *   PM blocks                                                bases, sizes, addresses; no client
+ *                                                            data (Linux keeps them on hand-off)
+ * graph scene records               kernel      kept         scene 1 is restored from its
+ *                                                            address-only template every generation
+ * signals (submitted, stamps)       kernel      kept         generation stamps the next one is
+ *                                                            checked against
+ * queues, job list, SKSM rings,     kernel      kept         addresses, cursors and generation
+ *   outer ring records                                       numbers the installed queues hold
+ * PB slot 0, UMA slot 1             kernel      kept         page_list / directory addresses and
+ *                                                            constants, the same in every VM
+ *
+ * Runs only on a handoff-ready job whose VM is no longer published
+ * (TTBAT[context] names another root), writes nothing on a refusal, and
+ * ends with the platform barrier (the DSB used for every write-combined
+ * object) so it is complete before the next VM's TTBAT and leaves exist.
+ * The rebind refuses a job that is not scrubbed and consumes the scrub.
+ */
+#define USC_STATISTICS_BYTES 0x80u
+#define TIMESTAMPS_BYTES 16u
+int agxw_g17_job_scrub(struct agxw_g17_job *j)
+{
+    struct agxw_g17_job_object *objects[USER_OBJECTS];
+    uint64_t bytes = 0;
+    uint32_t count;
+    uint8_t *g;
+    int status;
+
+    if (j == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    j->scrub_detail = 0;
+    if (!agxw_g17_job_handoff_ready(j))
+    {
+        j->scrub_detail = ((uint64_t)j->inflight_generation << 32) | j->generation;
+        return AGXW_G17_JOB_ERR_STATE;
+    }
+    /* The bound VM's owner must have unpublished it first. */
+    if (ttbat_names_vm(j))
+    {
+        j->scrub_detail = AGXW_G17_JOB_SCRUB_PUBLISHED | j->context;
+        return AGXW_G17_JOB_ERR_STATE;
+    }
+    count = user_objects(j, objects);
+    for (uint32_t i = 0; i < count; i++)
+        if (!user_object_intact(objects[i]))
+        {
+            j->scrub_detail = objects[i]->va;
+            return AGXW_G17_JOB_ERR_STATE;
+        }
+    if (j->graph.cpu == NULL || j->graph.bytes != JOB_BYTES)
+    {
+        j->scrub_detail = JOB_HIGH;
+        return AGXW_G17_JOB_ERR_STATE;
+    }
+    j->scrubbed = 0;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);
+        bytes += objects[i]->bytes;
+    }
+    /* What agxw_g17_job_open encodes into them. */
+    encode_usc_pool(j);
+    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0)
+    {
+        j->scrub_detail = j->trace.detail;
+        barrier(j);
+        return status; /* not scrubbed: the rebind stays refused */
+    }
+    g = j->graph.cpu;
+    memset(g, 0, SCHEDULER);
+    memset(j->descriptor_template, 0, sizeof(j->descriptor_template));
+    encode_usc_owner(j, g);
+    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);
+    memset(g + TIMESTAMPS, 0, TIMESTAMPS_BYTES);
+    memset(j->rgba, 0, sizeof(j->rgba));
+    barrier(j);
+    j->needs_command = 1;
+    j->scrub_bytes = bytes;
+    j->scrubs++;
+    j->scrubbed = 1;
+    return 0;
+}
+
 /* graphics_job.rs rebind_vm + m5_context.rs rebind (keep the context number)
  * + parameter_buffer.rs / graphics_usc.rs alias_into (same IOVA, backing,
- * PROT_GPU_SHARED_RW, guards). No firmware-visible byte is written. */
+ * PROT_GPU_SHARED_RW, guards). Item 91: only after agxw_g17_job_scrub. No
+ * firmware-visible byte is written here. */
 int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm)
 {
     struct agxw_g17_job_object *objects[USER_OBJECTS];
@@ -2471,6 +2625,12 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
     {
         j->handoff_detail = ((uint64_t)vm->context << 32) | 0x5e00u;
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    }
+    /* Item 91: the previous VM's data never reaches this one. */
+    if (!j->scrubbed)
+    {
+        j->handoff_detail = AGXW_G17_JOB_NOT_SCRUBBED | j->scrubs;
+        return AGXW_G17_JOB_ERR_STATE;
     }
     count = user_objects(j, objects);
     /* Item 78 in the new VM: every page and guard page an object needs must be
@@ -2496,6 +2656,9 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
             }
         }
     }
+    /* Item 91: a scrub serves one VM. From the first alias on, another
+     * hand-off needs a new one (a failed rebind leaves aliases behind). */
+    j->scrubbed = 0;
     /* The same pages at the same addresses: nothing the firmware reads moves. */
     for (uint32_t i = 0; i < count; i++)
     {

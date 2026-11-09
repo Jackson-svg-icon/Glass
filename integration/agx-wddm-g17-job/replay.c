@@ -105,6 +105,12 @@ static struct
     int record;
     uint32_t recorded;
     struct agxw_g17_job_request log[AGXW_G17_JOB_PLAN_MAX + 16];
+    /* Item 91: the driver state a generation-N doorbell found unusable (the
+     * draw then faults); platform barriers, and what the objects held through
+     * `barrier_root` at the last one while `barrier_scan` is set. */
+    int state_broken;
+    int barriers, barrier_scan, barrier_owner_open;
+    uint64_t barrier_root, barrier_mismatch;
 } jm;
 
 static void expect(int ok, const char *fmt, ...)
@@ -647,6 +653,100 @@ static int objects_reachable(void)
            same_pa(0, X_METRICS_HIGH, X_CTX, X_METRICS, 1);
 }
 
+/* Item 91: all 35 driver objects a client VM maps (the 16 above, then the 19
+ * USC blocks), and what agxw_g17_job_open leaves in each, encoded here from
+ * the logged placements: the directory's units in block order, 19 free
+ * blocks, 48 PB pages, the 256x256 deflake page; everything else zero. */
+#define X_ALL_OBJECTS ((int)X_OBJECTS + 19)
+#define X_SENTINEL 0x5a
+static void x_all_object(int i, uint64_t *va, uint64_t *bytes)
+{
+    *va = i < (int)X_OBJECTS ? x_objects[i].va : X_USC_BLOCK0 + (uint64_t)(i - (int)X_OBJECTS) * X_USC_BLOCK_STRIDE;
+    *bytes = i < (int)X_OBJECTS ? x_objects[i].bytes : 0x200000;
+}
+static int x_metadata(uint64_t va)
+{
+    return va == X_USC_DIR || va == X_FREELIST || va == X_PAGE_LIST || va == X_DEFLAKE;
+}
+static void x_open_content(uint64_t va, uint8_t *out, uint64_t bytes)
+{
+    memset(out, 0, bytes);
+    if (va == X_USC_DIR)
+        for (uint32_t u = 0; u < 0x2600; u++)
+            st64(out, (size_t)u * 8, X_USC_BLOCK0 + (uint64_t)(u / 512) * X_USC_BLOCK_STRIDE + (uint64_t)(u % 512) * 0x1000);
+    else if (va == X_FREELIST)
+        for (int k = 0; k < 19; k++)
+            st64(out, (size_t)k * 0x40, (X_USC_BLOCK0 + (uint64_t)k * X_USC_BLOCK_STRIDE) | (UINT64_C(1) << 61));
+    else if (va == X_PAGE_LIST)
+        for (int blk = 0; blk < 3; blk++)
+            for (int p = 0; p < 16; p++)
+                st32(out, (size_t)(blk * 16 + p) * 4, (uint32_t)((x_pb_blocks[blk] - UINT64_C(0x1000000000)) >> 15) + (uint32_t)p);
+    else if (va == X_DEFLAKE && jm.captured_deflake)
+        memcpy(out, jm.captured_deflake, 0x4000);
+    else if (va == X_DEFLAKE)
+    {
+        static const uint32_t words[8][2] = {{0x9c0, 0x3000},     {0x9c4, 0x80000007},
+                                             {0x9c8, 7},          {0x9d0, 0x43000000},
+                                             {0x9d4, 0x43000000}, {0x9d8, 0x43000000},
+                                             {0x9dc, 0xc3000000}, {0x9e4, 0x3f800000}};
+        for (int i = 0; i < 8; i++)
+            st32(out, words[i][0], words[i][1]);
+    }
+}
+static int vm_read(uint64_t ttb0, uint64_t va, uint8_t *out, size_t n);
+struct xscan
+{
+    uint64_t bytes, sentinel, residue, mismatch;
+    int unread;
+};
+/* Every object (or only those the firmware reads as allocator/PB/size input)
+ * through a VM root: sentinel bytes, sentinel bytes the open would not put
+ * there (residue), and bytes that differ from the open's content. */
+static void x_scan(uint64_t ttb0, int metadata_only, struct xscan *s)
+{
+    memset(s, 0, sizeof(*s));
+    for (int i = 0; i < X_ALL_OBJECTS; i++)
+    {
+        uint64_t va, bytes;
+        uint8_t *have, *want;
+        x_all_object(i, &va, &bytes);
+        if (metadata_only && !x_metadata(va))
+            continue;
+        have = malloc(bytes), want = malloc(bytes);
+        if (have == NULL || want == NULL || vm_read(ttb0, va, have, bytes) != 0)
+            s->unread++;
+        else
+        {
+            x_open_content(va, want, bytes);
+            for (uint64_t k = 0; k < bytes; k++)
+            {
+                s->sentinel += have[k] == X_SENTINEL;
+                s->residue += have[k] == X_SENTINEL && want[k] != X_SENTINEL;
+                s->mismatch += have[k] != want[k];
+            }
+        }
+        s->bytes += bytes;
+        free(have);
+        free(want);
+    }
+}
+/* graphics_usc.rs encode_initial_owner, encoded here: 0x70 bytes and inner 1. */
+static int x_owner_open(void)
+{
+    static const uint32_t words[10][2] = {{0, 1},          {8, 1},          {0x10, 2},
+                                          {0x1c, 0x80000}, {0x24, 0x2600}, {0x2c, 0x2600},
+                                          {0x40, 4},       {0x48, 152},     {0x5c, 1},
+                                          {0x60, 2}};
+    uint8_t want[0x70] = {0}, have[0x70];
+    for (int i = 0; i < 10; i++)
+        st32(want, words[i][0], words[i][1]);
+    st64(want, 0x14, X_USC_DIR);
+    st64(want, 0x30, X_FREELIST);
+    st64(want, 0x4c, X_JOB_HIGH + 0x20000);
+    return xread(0, X_JOB_HIGH + 0x1c000, have, sizeof(have)) == 0 && !memcmp(have, want, sizeof(want)) &&
+           k32(X_JOB_HIGH + 0x20000) == 1;
+}
+
 static void fw_check_user_vm(void)
 {
     uint64_t t0 = ld64(m.ttbs, X_CTX * 16), t1 = ld64(m.ttbs, X_CTX * 16 + 8);
@@ -928,6 +1028,19 @@ static void fw_check_next(uint32_t gen)
     expect(objects_reachable(),
            "generation %u: every driver object (and USC block) at its placement through TTBAT[5], RW with "
            "guards unmapped; PB page-list/metrics aliases on the same backing (item 90)", gen);
+    {
+        /* Item 91: what this firmware takes from the driver objects for a
+         * render. It never moves the allocator itself, so it expects the
+         * open's state; anything else (an emptied or foreign free list,
+         * directory, page list, owner or deflake page) faults the render. */
+        struct xscan sc;
+        x_scan(ld64(m.ttbs, X_CTX * 16), 1, &sc);
+        if (sc.unread || sc.mismatch || !x_owner_open())
+            jm.state_broken = 1;
+        expect(!jm.state_broken,
+               "generation %u: USC directory, free list and owner, PB page list and deflake page as the "
+               "open made them (item 91; %llu bytes differ)", gen, (unsigned long long)sc.mismatch);
+    }
     for (int i = 0; i < 16; i++)
         a5 &= region_is(X_CTX, X_PIXELS + (uint64_t)i * PAGE, PAGE, 0xa5);
     if (jm.no_refill)
@@ -974,7 +1087,7 @@ static void fw_draw_complete(void)
 {
     const uint32_t gen = jm.generation ? jm.generation : 1u;
     const uint32_t head = 1u + 3u * gen, outer = (2u + 2u * gen) % 256u;
-    if (jm.k.recovery_draw || (jm.k.recovery_next && gen >= 2u))
+    if (jm.k.recovery_draw || (jm.k.recovery_next && gen >= 2u) || jm.state_broken)
     {
         report(0, 0, 4);
         return;
@@ -1664,6 +1777,64 @@ static int unmapped_in(struct agxw_kernel_uat_mapper *mapper, uint64_t va)
 {
     uint64_t pa = 0, pte = 0;
     return agxw_kernel_uat_translate(mapper, va, &pa, &pte) == NTASI_AGX_UAT_ERR_UNMAPPED;
+}
+/* Item 91: client A's shaders write every byte of every driver object its VM
+ * maps, through TTBAT[5]. Returns the bytes written. */
+static uint64_t fill_objects_via_ttbat(uint8_t value)
+{
+    uint8_t page[PAGE];
+    uint64_t total = 0;
+    memset(page, value, sizeof(page));
+    for (int i = 0; i < X_ALL_OBJECTS; i++)
+    {
+        uint64_t va, bytes;
+        x_all_object(i, &va, &bytes);
+        for (uint64_t off = 0; off < bytes; off += PAGE)
+            if (xwrite(X_CTX, va + off, page, PAGE) == 0)
+                total += PAGE;
+    }
+    return total;
+}
+/* Item 91: the kernel-only state the firmware holds across generations, read
+ * through context 0: the graph outside the scrubbed ranges (descriptors, USC
+ * owner and inner, USC statistics, timestamps), signals, queues, job list,
+ * both SKSM rings, PB slot 0, UMA slot 1, the outer ring and its state. */
+#define X_HELD_BYTES (0x40000 + 0xc000 + 0x20000 + 0x4000 + 0x40000 + 16 + 64 + 256 * 24 + 0x30)
+static int held_snapshot(uint8_t *out)
+{
+    static const struct
+    {
+        uint64_t va, bytes;
+    } held[] = {{X_JOB_HIGH, 0x40000}, {X_SIGNALS, 0xc000}, {X_QUEUE_HIGH, 0x20000}, {X_JOB_LIST, 0x4000},
+                {X_ENTRY_HIGH, 0x40000}, {X_PB_TABLE, 16}, {X_UMA_TABLE, 64}, {X_RING, 256 * 24},
+                {PRIVATE_VA + 0x240, 0x30}};
+    size_t at = 0;
+    for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++)
+    {
+        if (xread(0, held[i].va, out + at, (size_t)held[i].bytes) != 0)
+            return -1;
+        at += (size_t)held[i].bytes;
+    }
+    memset(out, 0, 0x8000);              /* descriptors (the previous command) */
+    memset(out + 0x1c000, 0, 0x70);      /* USC owner */
+    memset(out + 0x20000, 0, 4);         /* USC inner */
+    memset(out + 0x24000, 0, 0x80);      /* USC statistics */
+    memset(out + 0x38000, 0, 16);        /* timestamps */
+    return at == X_HELD_BYTES ? 0 : -1;
+}
+/* Item 91: the platform barrier (the WDDM ops' DSB SY), counted; while
+ * barrier_scan is set it also records what every object held at that moment. */
+static void job_barrier(void *c)
+{
+    (void)c;
+    jm.barriers++;
+    if (jm.barrier_scan)
+    {
+        struct xscan sc;
+        x_scan(jm.barrier_root, 0, &sc);
+        jm.barrier_mismatch = sc.mismatch + (uint64_t)sc.unread;
+        jm.barrier_owner_open = x_owner_open();
+    }
 }
 
 int main(int argc, char **argv)
@@ -2441,11 +2612,81 @@ int main(int argc, char **argv)
                   !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES) && m.violations == 0,
               "handoff: VM A opens, submits and retires generation 1; A's pages hold the Linux J813 image (got %d)", r);
         memcpy(was_a, img, AGXW_G17_TRIANGLE_BYTES);
+        /* Item 91: before A goes, A's shaders write the sentinel over every
+         * driver object A's VM maps (through TTBAT[5]); the firmware leaves
+         * the USC owner, inner word, statistics and timestamps changed too.
+         * A's command is in the descriptors. */
+        {
+            uint8_t junk[0x80];
+            struct xscan sc;
+            uint64_t filled = fill_objects_via_ttbat(X_SENTINEL);
+            memset(junk, X_SENTINEL, sizeof(junk));
+            xwrite(0, X_JOB_HIGH + 0x1c000, junk, 0x70);
+            xwrite(0, X_JOB_HIGH + 0x20000, junk, 4);
+            xwrite(0, X_JOB_HIGH + 0x24000, junk, 0x80);
+            xwrite(0, X_JOB_HIGH + 0x38000, junk, 16);
+            x_scan(a0, 0, &sc);
+            check(filled == sc.bytes && filled == UINT64_C(46088192) && sc.sentinel == sc.bytes && sc.unread == 0 &&
+                      !x_owner_open() && !region_is(0, X_JOB_HIGH, 0x8000, 0),
+                  "handoff: A's shaders filled all %d driver objects (%llu bytes) with 0x%02x through TTBAT[5]; "
+                  "the USC owner, statistics and timestamps changed; A's descriptors in the graph",
+                  X_ALL_OBJECTS, (unsigned long long)filled, X_SENTINEL);
+            /* The scrub needs A unpublished first: refused, nothing written. */
+            r = agxw_g17_job_scrub(job);
+            x_scan(a0, 0, &sc);
+            check(r == AGXW_G17_JOB_ERR_STATE &&
+                      job->scrub_detail == (AGXW_G17_JOB_SCRUB_PUBLISHED | X_CTX) && !job->scrubbed &&
+                      job->scrubs == 0 && sc.sentinel == sc.bytes,
+                  "handoff: a scrub while TTBAT[5] still names A is refused STATE (detail 0x%llx), every sentinel "
+                  "byte still there (got %d)", (unsigned long long)job->scrub_detail, r);
+        }
         /* DestroyDevice A (render-start F3): the job's slot names A's empty root. */
         r = agxw_g17_boot_redirect_context(boot, X_CTX, a1, a1);
         ready = agxw_g17_job_handoff_ready(job);
         check(r == 0 && ready == 1 && ld64(m.ttbs, X_CTX * 16) == a1,
               "handoff: device A destroyed: TTBAT[5] redirected to A's empty root, the retired session is ready to hand over");
+        /* Item 91: no rebind before the scrub. */
+        vmb.mapper = &dev_mapper_b, vmb.context = X_CTX, vmb.ttb0 = b0, vmb.ttb1 = b1;
+        r = agxw_g17_job_rebind(job, &vmb);
+        check(r == AGXW_G17_JOB_ERR_STATE && job->handoff_detail == AGXW_G17_JOB_NOT_SCRUBBED &&
+                  job->handoffs == 0 && job->vm == &dev_mapper && unmapped_in(&dev_mapper_b, X_USC_DIR) &&
+                  unmapped_in(&dev_mapper_b, X_USC_BLOCK0) && unmapped_in(&dev_mapper_b, x_pb_blocks[0]),
+              "handoff: a rebind before the scrub is refused STATE (detail 0x%llx), nothing mapped into B (got %d)",
+              (unsigned long long)job->handoff_detail, r);
+        /* Item 91: DestroyDevice A scrubs the retained session (render-start A12). */
+        {
+            static uint8_t held_before[X_HELD_BYTES], held_after[X_HELD_BYTES];
+            const int barriers = jm.barriers, doorbells = jm.doorbells;
+            int during;
+            struct xscan sc;
+            int held = held_snapshot(held_before) == 0;
+            boot->ops.barrier = job_barrier;
+            jm.barrier_scan = 1, jm.barrier_root = a0;
+            r = agxw_g17_job_scrub(job);
+            jm.barrier_scan = 0;
+            during = jm.barriers - barriers;
+            held = held && held_snapshot(held_after) == 0 && !memcmp(held_before, held_after, X_HELD_BYTES);
+            x_scan(a0, 0, &sc);
+            check(r == 0 && job->scrubbed && job->scrubs == 1 && job->scrub_bytes == sc.bytes &&
+                      job->scrub_bytes == UINT64_C(46088192) && job->needs_command && sc.unread == 0 &&
+                      sc.residue == 0 && sc.mismatch == 0,
+                  "handoff: scrub: %llu bytes in %d objects zeroed, then the open's directory, free list, page list "
+                  "and deflake page; no sentinel byte left (%llu bytes read 0x%02x, %llu of them where the open "
+                  "does not put that value)",
+                  (unsigned long long)job->scrub_bytes, X_ALL_OBJECTS, (unsigned long long)sc.sentinel, X_SENTINEL,
+                  (unsigned long long)sc.residue);
+            check(x_owner_open() && region_is(0, X_JOB_HIGH, 0x8000, 0) && region_is(0, X_JOB_HIGH + 0x24000, 0x80, 0) &&
+                      region_is(0, X_JOB_HIGH + 0x38000, 16, 0),
+                  "handoff: scrub: USC owner and inner as the open encodes them; A's descriptors, the USC "
+                  "statistics and the timestamps zero");
+            check(held && agxw_g17_job_handoff_ready(job) && jm.doorbells == doorbells,
+                  "handoff: scrub: scheduler, PM and scene records, signals, queues, job list, SKSM rings, PB/UMA "
+                  "slots and the outer ring byte-identical; still handoff-ready; no doorbell");
+            check(during > 0 && jm.barrier_mismatch == 0 && jm.barrier_owner_open,
+                  "handoff: scrub: the platform barrier issued after the last object write, before B's TTBAT "
+                  "(at its last barrier every object and the USC owner held their final bytes; %d barriers)",
+                  during);
+        }
         /* Boot 98's second device: a fresh slot (6) and a second open. */
         vm6.mapper = &dev_mapper_b, vm6.context = 6, vm6.ttb0 = retag(b0, 6), vm6.ttb1 = retag(b1, 6);
         a0k = jm.allocations, d0 = jm.doorbells;
@@ -2473,6 +2714,17 @@ int main(int argc, char **argv)
                   objects_reachable() && jm.doorbells == d0 && m.violations == 0,
               "handoff: B on slot 5: every driver object aliased at its VA, backing and RW leaf, guards unmapped, "
               "PB aliases on the same backing; no doorbell, nothing firmware-visible written (got %d)", r);
+        {
+            /* Item 91: what B's shaders can read: no byte A left. */
+            struct xscan sc;
+            x_scan(b0, 0, &sc);
+            check(!job->scrubbed && sc.unread == 0 && sc.bytes == UINT64_C(46088192) && sc.residue == 0 &&
+                      sc.mismatch == 0,
+                  "handoff: through B's root all %d driver objects (%llu bytes) hold exactly what a fresh open "
+                  "makes: no sentinel byte from A (residue %llu, %llu bytes differ); the rebind consumed the scrub",
+                  X_ALL_OBJECTS, (unsigned long long)sc.bytes, (unsigned long long)sc.residue,
+                  (unsigned long long)sc.mismatch);
+        }
         r = agxw_g17_job_rebind(job, &vmb);
         check(r == AGXW_G17_JOB_ERR_ARGUMENT && job->handoffs == 1, "handoff: rebinding the bound VM is refused (got %d)", r);
         check(agxw_g17_job_submit(job, NULL, 0, 0xb0, NULL) == AGXW_G17_JOB_ERR_STATE && jm.doorbells == d0,

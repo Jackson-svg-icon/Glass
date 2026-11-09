@@ -626,6 +626,52 @@ returning success. dxgkrnl then abandoned the adapter.
     first open's object count, `JOB_SUBMIT` generation 1 (the last retired)
     and a `NOTIFY`, with the client's image.
 
+- **A12. The next device's process can read the previous one's driver
+  scratch (security review of 0.19.12.0, HIGH).** A11's hand-off maps every
+  driver object into the new device's VM at the same VA and backing, RW,
+  unzeroed. A different process's shaders can then read whatever the first
+  client's renders left: tiled vertex data in the PB blocks, tile maps,
+  statuses, metrics, 38 MiB of USC private memory, the compute storage.
+  The first client could also have left its own bytes in the allocator
+  state (USC directory and free list, PB page list), which is mapped RW in
+  its VM as well.
+  - Fix (0.19.13.0, job item 91): `agxw_g17_job_scrub` returns the retained
+    session to a fresh open's contents. It zeroes all 35 objects (46,088,192
+    bytes for the 256x256 geometry) and re-runs the open's encoders
+    (directory, free list, page list, deflake page, USC owner). It zeroes
+    the previous command's descriptors, the USC statistics and the
+    timestamps, keeps everything else the firmware holds, and ends with the
+    DSB barrier. `agxw_g17_job_rebind` refuses an unscrubbed session
+    (`JOB_OPEN` / `HANDOFF`, handoff_detail 0x910000 | scrubs), and every
+    rebind consumes the scrub.
+  - Where it runs: `DestroyDevice`, when the job moves to its retained
+    record (after the slot is redirected, so the old VM can no longer
+    reach the objects), at PASSIVE under DeviceLock. If that scrub was
+    refused, `CreateDevice` scrubs before handing the job over; a job it
+    cannot scrub is not handed over. Both run before the next device's
+    `SetRootPageTable`, so the bytes are final before its TTBAT exists. The
+    submit only maps (wait-free; A7's 9.2 s open killed Windows).
+  - Not outside DeviceLock: a work item racing the next device's
+    CreateDevice, SetRootPageTable and first submit would need either a
+    wait in those DDIs or a submit that cannot rebind (the device then
+    breaks, as in boot 98). DestroyDevice already holds the lock for up to
+    1 s waiting for idle (F3).
+  - Cost: one memset of 46,088,192 bytes of write-combined memory.
+    Estimated 5-12 ms at 4-10 GB/s of streaming stores, at most ~50 ms at
+    1 GB/s. Not measured on hardware yet.
+  - Residual: the scrub resets the USC owner record with the pool,
+    assuming the firmware takes the owner from memory at each generation
+    (job item 91). Linux aliases without a reset, so no hardware run has
+    shown it either way.
+  - Evidence: `DESTROY_DEVICE` / `SCRUB` (or `CREATE_DEVICE` / `SCRUB`),
+    status the job result, detail pages << 32 | elapsed_us, or
+    job->scrub_detail when refused (decode-ddi-journal.py reason 36).
+  - Offline: the job replay's "handoff" case and its three new mutants
+    (job FAILURE-MODEL.md item 91). The km glue is only build-verified.
+  - Next boot: the first client's teardown journals `DESTROY_DEVICE` /
+    `SCRUB` OK, pages 2813, and its elapsed_us. The second run then journals
+    A11's sequence and draws its image.
+
 How to read a start failure: Microsoft-Windows-DxgKrnl-Admin event 549
 gives the stage and NTSTATUS. A DxgKrnl ETW session around the restart
 (`etw-start.ps1` / `etw-stop.ps1` / `etw-window.ps1` in the hardware package)
@@ -646,3 +692,4 @@ gives the dxgkrnl triage text (AzureTriage events) and the DDI order.
 10. On client exit: `DESTROY_DEVICE` with `REDIRECTED` (the job's slot) and no `DESTROY_BUSY` (F3).
 11. After `JOB_SUBMIT`: the first-pass `SERVICE` / `OK` record, and any `SERVICE` / `STALL` with its last service result and progress (A9).
 12. A second client run: `CREATE_DEVICE` / `HANDOFF` on the first device's slot, `JOB_OPEN` / `HANDOFF` OK, and its `NOTIFY` (A11).
+13. The first client's teardown: `DESTROY_DEVICE` / `SCRUB` OK with 2813 pages and its elapsed_us, before the second client's `CREATE_DEVICE` (A12).

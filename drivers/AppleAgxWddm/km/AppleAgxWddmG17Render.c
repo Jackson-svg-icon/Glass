@@ -450,6 +450,38 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
 
+/* A12 (job item 91): return a retained job's driver objects to a fresh open's
+ * contents before any later device's VM can map them; the rebind refuses a
+ * job that is not scrubbed. ~46 MB of write-combined memset (the 256x256
+ * geometry), so never in a submit: DestroyDevice (retain) and, if that one
+ * was refused, CreateDevice, both at PASSIVE under DeviceLock and before the
+ * next device's SetRootPageTable. Journals Ddi / SCRUB. Returns TRUE when the
+ * job may be handed over (scrubbed now, or since its last alias). */
+static BOOLEAN AgxwG17rScrubLocked(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, USHORT Ddi,
+                                   ULONG Where)
+{
+    LARGE_INTEGER frequency, start, end;
+    uint64_t elapsedUs = 0;
+    int result;
+
+    if (Job == NULL || !agxw_g17_job_handoff_ready(Job))
+        return FALSE;
+    if (Job->scrubbed)
+        return TRUE;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    start = KeQueryPerformanceCounter(&frequency);
+    result = agxw_g17_job_scrub(Job);
+    end = KeQueryPerformanceCounter(NULL);
+    if (frequency.QuadPart > 0 && end.QuadPart > start.QuadPart)
+        elapsedUs = (uint64_t)(end.QuadPart - start.QuadPart) * 1000000u / (uint64_t)frequency.QuadPart;
+    AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_SCRUB, result, Where,
+                   result == 0 ? ((ULONGLONG)(Job->scrub_bytes / AGXW_G17R_PAGE) << 32) |
+                                     (elapsedUs > 0xffffffffu ? 0xffffffffu : elapsedUs)
+                               : Job->scrub_detail);
+    return result == 0;
+}
+
 /* A11: a retained job session the next device can take over: idle, healthy,
  * its last generation retired (agxw_g17_job_handoff_ready), no fence left. One
  * graph exists per boot (job item 90), so at most one record qualifies.
@@ -501,6 +533,12 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
      * this device with its TTBAT slot: its queues, channel configs and
      * descriptors name that context. */
     from = AgxwG17rFindHandOffLocked(st);
+    /* A12: normally scrubbed when its device went; if not, here, before this
+     * device publishes a root. A job that cannot be scrubbed is not handed
+     * over (the first submit's open is then refused BUSY, job item 90). */
+    if (from != 0u && !AgxwG17rScrubLocked(st, st->Vm[from].Job, AGXW_G17_DDI_CREATE_DEVICE,
+                                           AGXW_G17R_WHERE(VmId, st->Vm[from].Context, 0)))
+        from = 0;
     if (from != 0u)
     {
         ctx = st->Vm[from].Context;
@@ -675,6 +713,9 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
             st->Vm[slot].HandOffFrom = 0;
             (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, slot);
             AgxwG17rSyncOutstanding(st); /* A9: a relocated head keeps its clock */
+            /* A12: the slot no longer names this VM; nothing it left in the
+             * driver objects may reach the next device. */
+            (VOID)AgxwG17rScrubLocked(st, st->Vm[slot].Job, AGXW_G17_DDI_DESTROY_DEVICE, where);
         }
         else if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
         {
@@ -1238,7 +1279,9 @@ static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UL
 
 /* A11: the first submit of a device that took a retained job over. The job
  * aliases its driver objects into this VM (same VA, backing and leaf) and
- * runs on in the same TTBAT slot; nothing firmware-visible is written. */
+ * runs on in the same TTBAT slot; nothing firmware-visible is written. A12:
+ * the objects were scrubbed before this device got the job (the core refuses
+ * otherwise), so the submit only maps. */
 static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
                                   PAGXW_CONTEXT Context)
 {

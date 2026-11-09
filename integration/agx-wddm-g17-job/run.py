@@ -86,6 +86,24 @@ MUTANTS = [
     ("handoff_to_another_context", "handoff",
      [("        vm->mapper->geometry_id != 1u || vm->context != j->context ||\n",
        "        vm->mapper->geometry_id != 1u ||\n")]),
+    # Item 91 (render-start A12): B would read A's driver scratch. The scrub
+    # claims success without writing anything.
+    ("handoff_without_scrub", "handoff",
+     [("    j->scrubbed = 0;\n    for (uint32_t i = 0; i < count; i++)\n",
+       "    j->scrubbed = 1;\n    j->scrubs++;\n    j->needs_command = 1;\n    return 0;\n"
+       "    for (uint32_t i = 0; i < count; i++)\n")]),
+    # The scrub zeroes but does not re-run the open's encoding (directory, free
+    # list, page list, deflake page, USC owner): the firmware's allocators break.
+    ("scrub_without_reinit", "handoff",
+     [("    /* What agxw_g17_job_open encodes into them. */\n    encode_usc_pool(j);\n"
+       "    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0)\n",
+       "    /* What agxw_g17_job_open encodes into them. */\n    if (0)\n"),
+      ("    encode_usc_owner(j, g);\n    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);\n",
+       "    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);\n")]),
+    # The pool is reset but its owner record keeps what the firmware left.
+    ("scrub_without_usc_owner", "handoff",
+     [("    encode_usc_owner(j, g);\n    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);\n",
+       "    memset(g + USC_STATISTICS, 0, USC_STATISTICS_BYTES);\n")]),
 ]
 DOORBELL = "ap  -> fw0 ep 21 008300000000000a"
 UNSOLICITED = "fw0 -> ep 20 0042000000000000"

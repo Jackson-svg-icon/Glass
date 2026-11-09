@@ -550,7 +550,13 @@ enum agxw_g17_ddi_reason {
      * generation. JOB_OPEN: the rebind at its first submit, status = job
      * result; detail = objects << 48 | hand-offs << 32 | elapsed_us, or
      * job->handoff_detail when refused. */
-    AGXW_G17_REASON_HANDOFF = 35
+    AGXW_G17_REASON_HANDOFF = 35,
+    /* FAILURE-MODEL.md A12 (job item 91): a retained job's driver objects
+     * scrubbed before another device can map them. DESTROY_DEVICE (when the
+     * job is retained) or CREATE_DEVICE (if that one was refused); status =
+     * job result; detail = scrubbed 16 KiB pages << 32 | elapsed_us, or
+     * job->scrub_detail when refused. */
+    AGXW_G17_REASON_SCRUB = 36
 };
 enum agxw_g17_fence_refusal {
     AGXW_G17_FENCE_STALE = 1,    /* NOTIFY: not newer than the last completed fence */

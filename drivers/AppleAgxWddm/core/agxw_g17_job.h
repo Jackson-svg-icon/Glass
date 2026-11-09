@@ -387,8 +387,14 @@ struct agxw_g17_job {
     /* Item 90: hand-offs to later device VMs (agxw_g17_job_rebind). */
     uint32_t handoffs;
     uint8_t needs_command; /* the next generation must bring its own command */
-    uint8_t reserved_handoff[3];
+    uint8_t scrubbed;      /* item 91: scrubbed since the last alias into a VM */
+    uint8_t reserved_handoff[2];
     uint64_t handoff_detail; /* why the last rebind was refused (VA or check), else 0 */
+    /* Item 91: hand-off scrubs (agxw_g17_job_scrub). */
+    uint32_t scrubs;
+    uint32_t reserved_scrub;
+    uint64_t scrub_bytes;  /* driver-object bytes the last scrub zeroed */
+    uint64_t scrub_detail; /* why the last scrub was refused, else 0 */
 };
 
 enum agxw_g17_job_phase {
@@ -518,12 +524,33 @@ int agxw_g17_job_handoff_ready(struct agxw_g17_job *job);
  * (with its guard pages left unmapped): the firmware sees the same job, only
  * TTBAT[context]'s root changed. Nothing firmware-visible is written, freed
  * or remapped. Refusals: ERR_ARGUMENT (another context, a bad mapper or
- * ttb), ERR_STATE (not handoff-ready), ERR_MAPPING (the VM already maps a
- * page or guard page an object needs: nothing mapped; or a mapping failed:
- * what was mapped stays, the caller breaks that VM). job->handoff_detail says
- * where. On success the next generation must carry a command (submit with
+ * ttb), ERR_STATE (not handoff-ready, or not scrubbed since the job was last
+ * aliased into a VM: detail AGXW_G17_JOB_NOT_SCRUBBED | scrubs), ERR_MAPPING
+ * (the VM already maps a page or guard page an object needs: nothing mapped;
+ * or a mapping failed: what was mapped stays, the caller breaks that VM).
+ * job->handoff_detail says where. A rebind that maps anything consumes the
+ * scrub. On success the next generation must carry a command (submit with
  * NULL is ERR_STATE) and submit checks TTBAT[context] names the new VM. */
+#define AGXW_G17_JOB_NOT_SCRUBBED UINT64_C(0x910000)
 int agxw_g17_job_rebind(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm);
+
+/* Item 91 (render-start A12): return the retired session to what a fresh
+ * agxw_g17_job_open builds before another VM can see it. Every driver object
+ * mapped into a client VM is zeroed and gets the open's encoding again
+ * (USC directory and free list, PB page list, deflake); in the kernel-only
+ * graph the previous command's descriptors, the USC statistics and the
+ * timestamps are zeroed and the USC owner is re-encoded to agree with the
+ * reset pool. The scheduler, signals, queues, job list, rings, PM records and
+ * PB/UMA slots the firmware holds are left as they are (classification in
+ * agxw_g17_job.c). Ends with the platform barrier. Needs a handoff-ready job
+ * whose VM is no longer published: ERR_STATE otherwise, nothing written,
+ * job->scrub_detail = inflight << 32 | generation, AGXW_G17_JOB_SCRUB_PUBLISHED
+ * | context, or the VA of an object that is not intact. Sets job->scrubbed,
+ * job->scrub_bytes (46,088,192 for the 256x256 geometry) and job->scrubs.
+ * Bounded memset of that many write-combined bytes: call it at PASSIVE
+ * outside any submit path (the WDDM driver does it in DestroyDevice). */
+#define AGXW_G17_JOB_SCRUB_PUBLISHED UINT64_C(0x5c2b00)
+int agxw_g17_job_scrub(struct agxw_g17_job *job);
 
 /* Items 71-77, the WDDM path. Publish the next generation and return
  * without waiting: `command` (NULL repeats the previous one) is translated

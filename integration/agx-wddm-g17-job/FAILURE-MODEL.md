@@ -534,12 +534,76 @@ or, past publication, at install, which faults the session.
       item 79, now for every generation).
 
     The firmware then sees what a same-VM generation N+1 sees, except
-    TTBAT[context]'s root. Residual: the new VM inherits the old one's
-    driver scratch (PB, USC pool, target memory) without zeroing, as Linux
-    aliases its PB/USC pools. The driver range is not client-mappable
-    (render-start F1a), but a client's shaders run in that VM. The target
-    memory keeps the first command's size; another size is refused (item
-    75).
+    TTBAT[context]'s root. In 0.19.12.0 the new VM also inherited the old
+    one's driver scratch (PB, USC pool, target memory) unzeroed; item 91
+    scrubs it. The target memory keeps the first command's size; another
+    size is refused (item 75).
+
+## Hand-off scrub (0.19.13.0, security review of 0.19.12.0)
+
+An automated review of 2f9658e (HIGH, cross-tenant disclosure): the rebind
+maps every driver object into the next device's VM at the same VA and
+backing, RW. If that device belongs to another process, its shaders can
+read whatever the previous client's work left there: PB blocks (tiled
+vertex data), tile maps, statuses, metrics, the 38 MiB of USC blocks
+(shader private memory), the compute storage. The driver range is not
+client-addressable by commands (item 85, render-start F1a), but a shader
+computes its own addresses. The previous client could also have written
+the allocator state there (USC directory and free list, PB page list),
+since all of it is mapped RW in its VM too.
+
+91. Let the next VM see anything the previous one's work left, or let
+    the reset break the firmware. `agxw_g17_job_scrub` returns the session
+    to what a fresh `agxw_g17_job_open` builds before any other VM can map
+    it, and the rebind refuses a session that is not scrubbed. The table in
+    `agxw_g17_job.c` classifies every object. Ways it could fail, and the
+    guard for each:
+    - An object a client VM maps is missed. The scrub walks the same
+      `user_objects` list the rebind maps (35 objects, 46,088,192 bytes for
+      the 256x256 geometry) and zeroes all of it.
+    - Zeroed but not re-initialized: the USC directory and free list, the
+      PB page list and the deflake page would be empty, and the firmware's
+      allocators would fault. The scrub re-runs the open's own encoders
+      (`encode_usc_pool`, `encode_page_list`, `encode_deflake`), the same
+      functions the open calls.
+    - The pool reset without its owner. Linux graphics_usc.rs notes that the
+      firmware advances the free-ring cursors and returns directory units
+      while the pool is in use, and that the owner record must agree with
+      the free list. So the kernel-only USC owner and inner word are
+      re-encoded (`encode_usc_owner`) with the directory and free list.
+    - Kernel-only bytes holding the previous client's data flow on: its
+      command's values in the graph descriptors (and the host template),
+      the USC statistics, the timestamps and the host RGBA copy are zeroed.
+      The next generation must carry the new VM's command, which encodes the
+      descriptors anew before its doorbell (item 90).
+    - The scrub disturbs what the firmware holds across generations. The
+      scheduler block (the retirement proof), PM records, scene records,
+      signals, queues, job list, SKSM rings, PB slot 0 and UMA slot 1 are
+      not written: they hold addresses, counts, cursors and generation
+      numbers, the same for every VM. The session stays handoff-ready.
+    - The scrub runs while work may still use the objects: refused (STATE,
+      nothing written) unless `agxw_g17_job_handoff_ready`.
+    - The scrub runs while the previous VM can still reach them: refused
+      (STATE, detail 0x5c2b00 | context) while TTBAT[context] names the
+      bound VM.
+    - A rebind without a scrub: STATE, detail 0x910000 | scrubs, nothing
+      mapped. A rebind that maps anything consumes the scrub, so every
+      hand-off needs its own (a failed rebind leaves aliases behind).
+    - The writes are not complete when the next VM's TTBAT and leaves
+      appear: the scrub ends with the platform barrier (the DSB SY the WDDM
+      ops use for write-combined memory), and the WDDM driver scrubs before
+      the next device exists (render-start A12).
+    - The cost lands in a submit (render-start A7's watchdog). A bounded
+      memset of 46,088,192 bytes; the core leaves the timing to the caller
+      and the WDDM driver never calls it from a submit.
+
+    Not proven: that the firmware takes the USC owner from memory at each
+    generation (the runtime config names it with update/owner context set)
+    rather than caching cursors privately. Linux aliases the pool without
+    resetting it. If B's first generation faults in the USC allocator on
+    hardware, this is the first suspect. The PM records are kept: Linux
+    keeps them across a hand-off and nothing shows the firmware moving the
+    page list.
 
 ## Replay coverage
 
@@ -609,5 +673,6 @@ firmware model and injects one fault per case. Item -> case:
 | 88 | device vm, split: at submit the probe sees only the TA record out (producer 3, consumers 2), nothing stamped, and leaves the job byte-identical; once the fragment record is out, the TA timed and not yet stamped; at retirement every retirement condition, the render-start A9 "done" detail 0x040404444444a8f3, and the FINAL snapshot refreshed |
 | 89 | stamps (device VM, the translated M5 payload, split with a 1000 us settle, first two submits): at each submit the published descriptors name signals STAMPS_A + 10/11 * 4 with generation x 0x100 (0x100, then 0x200 after re-translating) and the TA end at TIMESTAMPS + 8, and the probe expects that value; the model then retires the TA as boot 97 showed (outer at the head, TA pointers moved, TA end landed, scheduler 1/1, stamps still the previous generation's; for generation 1 the probe packs to boot 97's detail 0x030303444111922c); the very next service call publishes the fragment record; completion reads the stamps the model wrote through the descriptors' own targets and values. `run.py` mutation runs, each failing this case: the stamp wait restored (stalls at 200000 polls with the TA retired, boot 97's shape), the first submit encoding generation 0's stamp (caught by the core check, and with it disabled by completion), the TA end timestamp moved (with the core check disabled: the split rule never holds) |
 | 90 | handoff (device VMs A then B, split with a 1000 us settle): A opens on slot 5, submits and retires; TTBAT[5] is redirected to A's empty root (A destroyed); a second open on slot 6 is refused BUSY at JOB_GRAPH (detail 0x900001) with nothing allocated or mapped; B on slot 6 is refused; B's owner replaces TTBAT[5] and the job rebinds to B (every object at the same VA, PA and RW leaf through both roots, PB aliases on the same backing, no doorbell); a NULL command is refused; B's command draws generations 2 and 3 into B's pages (0xa5 before, the Linux J813 image after) and A's pages stay untouched. The model checks every driver object through TTBAT[5] at every generation-N doorbell. `run.py` mutation runs, each failing this case: the second open not refused (boot 98: MAPPING at JOB_GRAPH after the objects were allocated and mapped), a rebind that aliases nothing, a rebind onto another slot |
+| 91 | handoff, before A goes: A's shaders write 0x5a over all 35 driver objects (46,088,192 bytes) through TTBAT[5], and the USC owner, inner word, statistics and timestamps are overwritten; a scrub while TTBAT[5] names A is refused (detail 0x5c2b05) with every byte intact; after the redirect a rebind before the scrub is refused (detail 0x910000) with nothing mapped; the scrub zeroes 46,088,192 bytes and re-encodes the directory, free list, page list, deflake page and USC owner (every object equal to an independent encoding of the open's contents, no 0x5a byte where the open puts none), zeroes A's descriptors, the statistics and the timestamps, leaves the scheduler, PM and scene records, signals, queues, job list, SKSM rings, PB/UMA slots and outer ring byte-identical, and ends with a barrier at which every object already held its final bytes; through B's root after the rebind every object equals the open's contents; B's two draws give the Linux J813 image. At every generation-N doorbell the model checks the directory, free list, owner, page list and deflake page against the open's encoding and faults the draw otherwise. `run.py` mutation runs, each failing this case: a scrub that writes nothing (A's bytes reach B; the draw faults), a scrub without the re-initialization (the draw faults), a scrub that keeps the old USC owner (the draw faults) |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

@@ -42,7 +42,7 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT", 26: "DRIVER_RANGE_SKIP",
           27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY",
           31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED", 34: "STALL",
-          35: "HANDOFF"}
+          35: "HANDOFF", 36: "SCRUB"}
 # FENCE_REFUSED status (enum agxw_g17_fence_refusal) and what detail's high word is.
 FENCE_REFUSAL = {1: ("STALE", "last_completed"), 2: ("REPEATED", "newest_accepted"),
                  3: ("HELD", "behind_g17_fence"), 4: ("SUBSUMED", "last_completed")}
@@ -171,6 +171,11 @@ def detail_text(ddi, reason, detail, status=0, where=0):
                 f"elapsed_us={detail & 0xFFFFFFFF}")
     if reason == 35:  # A11: refused; job->handoff_detail (VA, or check)
         return f"handoff_detail=0x{detail:x}"
+    if reason == 36 and status == 0:  # A12: the retained job's objects scrubbed
+        pages = detail >> 32
+        return f"pages={pages} bytes={pages * 0x4000} elapsed_us={detail & 0xFFFFFFFF}"
+    if reason == 36:  # A12: refused; job->scrub_detail
+        return f"scrub_detail=0x{detail:x}"
     if ddi == 4 and reason == 21:
         return f"destroy_action=0x{detail >> 32:x} retained_slot={detail & 0xFFFFFFFF}"
     if ddi == 5 and (detail >> 56) in (1, 2):  # F4: context private detail
