@@ -1,0 +1,168 @@
+# g17-triangle-client
+
+A Windows ARM64 console program that drives **one J813 (Apple M5, G17) render
+job through the real WDDM path of AppleAgxWddm** and judges the result against
+the Linux hardware output. It uses only the D3DKMT thunks a user-mode driver
+would use: adapter, device, paging queue, GPU-VA reservations, allocations
+mapped at fixed VAs, one virtual-addressing context, one ADM1 DMA buffer and
+one monitored fence. Until the Honeykrisp port runs on Windows, the GPU memory
+content is the user-side pages of the triangle captured on Linux (the private
+`m5-graphics.bin` bundle).
+
+Read `FAILURE-MODEL.md` first: it lists how this client could pass falsely or
+fail confusingly, and what each step does about it.
+
+## What it does
+
+1. Self-tests SHA-256, reads and validates the bundle (`agxw_g17_bundle_parse`,
+   then SHA-256 must be `915c3c1e…708c`), builds the allocation plan and the
+   submit bytes.
+2. Finds the adapter: every `D3DKMTEnumAdapters2` adapter is printed; the one
+   used must carry the AGXW identity (`KMTQAITYPE_UMDRIVERPRIVATE`) **and** be
+   the adapter `ACPI\AURA8170\0` opens to (cfgmgr32 interface path →
+   `D3DKMTOpenAdapterFromDeviceName`) or have a driver description containing
+   `Apple M5 GPU`. Not exactly one: exit 3.
+3. `D3DKMTCreateDevice`, `D3DKMTCreatePagingQueue`.
+4. For the bundle's 35 contiguous same-permission runs (334 × 16 KiB pages):
+   reserve the merged 64 KiB envelopes (30 reservations) at their exact base,
+   create one allocation per run (64 KiB-rounded, `agxw_alloc_private` v1,
+   flags 0 = write-combined and CPU-visible, `align_log2 = 16`), make every
+   allocation resident, fill through `D3DKMTLock2`, verify every byte back
+   through the mappings, check the 16 output pages read `0xa5`, then
+   `D3DKMTMapGpuVirtualAddress` each run at its bundle VA (RO runs with
+   `Write = 0`; runs inside the USC window `[0x100_0000_0000, +4 GiB)` with
+   `Execute` and `AGXW_VAPROT_USC`). The returned VA must equal the request.
+5. A 64 KiB DMA-buffer allocation at `0x40_0000_0000` (GPU read-only) holds
+   the 472 submit bytes: `agxw_dma_header` (ADM1, 16, 456, 0), then
+   `ntasi_kmd_uapi_cmd_header` (RENDER, 448, 0xffff, 0xffff), then the
+   448-byte `agxw_g17_uapi_cmd_render` filled exactly like `replay.c`
+   `triangle_uapi()`.
+6. `D3DKMTCreateContextVirtual` (node 0, affinity 1, `agxw_context_private`
+   v1: priority MEDIUM, flags 0, `usc_exec_base = 0x100_0000_0000`) and a
+   monitored fence.
+7. `D3DKMTSubmitCommand` (Commands = DMA VA, CommandLength = 472, private data
+   `agxw_submit_private_v5`: READ_SET | CLEAN_SET | HOST_WRITES_RELEASED, the
+   mapped runs as read ranges and again as clean ranges, no syncs, no result
+   allocation), then `D3DKMTSignalSynchronizationObjectFromGpu(fence, 1)`.
+8. Bounded wait (default 10 s) via `D3DKMTWaitForSynchronizationObjectFromCpu`
+   with an event, read back the 16 output pages, classify them
+   (untouched/partial/written), run `agxw_g17_triangle_check` (expected
+   18432/47104/0/0) and SHA-256 (Linux: `ce4e527e…0a13`).
+9. Writes `triangle.rgba` and `receipt.json`, **then** tears down, then
+   rewrites the receipt with the teardown statuses. After a timeout there is
+   no explicit teardown.
+
+## Build (macOS host)
+
+    make            # build/g17-triangle-client-arm64.exe
+    make check      # + PE machine/subsystem and import audit
+    make host-test  # offline checks -> build/result.json
+    make all-checks
+
+The client has no C runtime: own entry point (`g17tc_entry`), own
+`memcpy`/`memset`/`memcmp`/`memmove` (`src/g17tc_rt.c`), import libraries
+generated from `src/kernel32.def` and `src/shell32.def`. `make check` fails if
+anything but `kernel32.dll` and `shell32.dll` is imported; `gdi32.dll`
+(D3DKMT) and `cfgmgr32.dll` (PnP) are loaded with `LoadLibraryW`.
+
+Toolchain: llvm-mingw at `$(TOOLCHAINS)/llvm-mingw/bin` (default
+`~/toolchains`, as `gpu/vkprobe`) when present; otherwise Homebrew LLVM
+(`/opt/homebrew/opt/llvm/bin`: clang, lld, llvm-dlltool) with the Homebrew
+mingw-w64 headers. The build prints which one it used.
+
+Host-test inputs (read in place, never copied into the repo): `BUNDLE=`,
+`LINUX_RGBA=` (defaults under `/Volumes/Untitled/aurora-silicon/j813/
+j813-linux/artifacts/gpu/`), and `LINUX_TREE=` for `asahi_drm.h` at
+`e50ba38` (skipped, not failed, when absent). `make host-test TRANSLATE=1`
+also parses the payload with the helper-owned `agxw_g17_translate.c`
+(opt-in because that file is being edited elsewhere).
+
+## Run on the J813 guest
+
+Copy `build/g17-triangle-client-arm64.exe` and the bundle
+(`m5-25g76-graphics.bin`, private: keep it out of shared locations) to the
+guest, then from an elevated or normal console:
+
+    g17-triangle-client-arm64.exe --bundle C:\aurora\m5-graphics.bin --dry-run --out C:\aurora\g17
+    g17-triangle-client-arm64.exe --list-adapters
+    g17-triangle-client-arm64.exe --bundle C:\aurora\m5-graphics.bin --out C:\aurora\g17 > C:\aurora\g17\log.jsonl
+
+`--dry-run` touches no GPU object (bundle, plan, submit bytes, advisory
+validator verdicts; receipt `result: "dry_run"`). `--list-adapters` performs
+discovery only (no receipt). The `--out` directory must exist.
+
+Options:
+
+- `--bundle PATH` (required except for `--list-adapters`)
+- `--out DIR` (default `.`): `receipt.json`, `triangle.rgba`
+- `--timeout-ms N` (default 10000, max 120000): every wait is bounded by it
+- `--map exact|block64` (default `exact`): `block64` maps whole 64 KiB blocks
+  (30 allocations, 0xf8000 extra zero bytes mapped, no RO/RW mixing) for a
+  driver/VidMm that refuses 16 KiB-aligned map bases
+- `--submit-version 5|1` (default 5): 1 sends the 24-byte header only
+- `--dma-va HEX` (default `0x4000000000`, 64 KiB aligned)
+- `--pnp ID` (default `ACPI\AURA8170\0`), `--description TEXT` (default
+  `Apple M5 GPU`)
+- `--ro-as-rw`: map RO runs writable (recorded fidelity downgrade)
+- `--no-exec`: no `Execute`/`AGXW_VAPROT_USC` on USC-window runs
+
+## Outputs
+
+- stdout: one JSON object per step (`seq`, `t_ms`, `step`, and for every
+  D3DKMT call `call`, `ntstatus`, `ok`). The last line is `{"step":"exit",…}`.
+- `receipt.json`: run id, options, inputs (bundle SHA-256/FNV, page counts),
+  adapter (LUID, description, identity, how it matched), plan
+  (reservations), every allocation (VA, sizes, RO/RW, protection, handle,
+  create/lock/map NTSTATUS, returned VA, `va_honoured`, `upload_verified`),
+  `kmd_validators_today` (advisory), submit (DMA VA and SHA-256, private
+  version/bytes/ranges, NTSTATUS), fence, wait (result, elapsed, timeout),
+  upload (verified, `uploaded_pages_sha256`), output classification, oracle,
+  `sha256`, `linux_sha256`, `matches_linux`, `teardown`, and every step.
+- `triangle.rgba`: 256×256 RGBA8 read back from GPU VA `0x100_0005_8000`
+  (written whenever a read-back happened, including after a timeout).
+
+The receipt's `submit.dma_sha256` and `upload.uploaded_pages_sha256` must
+equal `artifacts` in `build/result.json` from the host test
+(`f6628bc7…a59d` and `0d978c8c…b525` today).
+
+## Exit codes
+
+- 0: fence signalled, output pre-checked, oracle pass, SHA-256 equals Linux
+- 1: usage
+- 2: input (bundle unreadable/invalid/not the triangle bundle, plan refused)
+- 3: adapter (none, more than one, or submit version not accepted)
+- 4: setup (gdi32 thunks, device, paging queue, event, context, fence)
+- 5: memory/VA (reserve, allocation, residency, lock, map, VA not honoured,
+  upload verification, output pre-check)
+- 6: submit (SubmitCommand, or the GPU signal could not be queued)
+- 7: timeout (paging or completion fence)
+- 8: wait error (wait call failed, event error, fence value below 1)
+- 9: output wrong (untouched, partial, oracle failure)
+- 10: receipt/image write failed
+- 11: SHA-256 self-test failed
+- 12: oracle passed but SHA-256 differs from Linux (not bit-exact)
+
+## What the driver side must accept (as of this commit)
+
+The advisory block (`kmd_validators_today`) shows that the shared validators
+compiled today refuse this request; the G17 kernel glue has to change them,
+not the client:
+
+- `agxw_context_private_validate` (called with a zero window at
+  `km/AppleAgxWddmContext.c:499`) checks `usc_exec_base` with the 39-bit
+  `agxw_va_range_is_user` (`core/agxw_contract.c:113`, `AGXW_VM_USER_END`
+  `core/agxw_contract.h:3440`): `0x100_0000_0000` is refused.
+- `agxw_submit_private_validate` (`core/agxw_contract.c:539,567`, reached via
+  `core/agxw_submit.c:52`) refuses the 17 read/clean ranges in the USC window
+  for the same reason.
+- The J813 profile (`core/agxw_profile.c:15-22`) makes
+  `[0x10_0000_0000, 0x18_0000_0000)` driver-private, while Linux
+  (`m5-drm-render.c:281`, native VA) and `core/agxw_g17_job.c:36` start the
+  kernel range at `0x10_0040_0000`; 18 of the 35 runs are in the first 4 MiB.
+- The existing submit path completes a packet without executing it when
+  `WRITE_SET_COMPLETE` is absent and fallback pages exist
+  (`km/AppleAgxWddmSubmit.c:8335-8360`). The client does not claim a complete
+  write set (it has no attachment records); this would read as `untouched`.
+- The J813 INF still starts the G17 boot probe (`AgxwStartMode 0x47313742`),
+  whose `StartDevice` returns before any WDDM render backend exists
+  (`km/AppleAgxWddm.c:1389-1394`).

@@ -1,0 +1,235 @@
+# g17-triangle-client: failure model
+
+Written before the code. Each entry says how the client could produce a
+**false pass** (claims the GPU drew the triangle when it did not, or claims
+fidelity it does not have) or a **confusing failure** (fails, but the log does
+not say where or why), and what the client does about it. "Detected" means a
+specific step, exit code and receipt field; "residual" is what stays unproven.
+
+The pass condition is deliberately narrow: exit 0 only when the completion
+fence was observed signalled within the bound, the 16 output pages were
+verified to hold 0xa5 *before* submission, the read-back image passes
+`agxw_g17_triangle_check` (18432/47104/0/0) and its SHA-256 equals the Linux
+output `ce4e527e…0a13`.
+
+## 1. Wrong adapter
+
+- *False pass*: impossible by itself (a different adapter cannot draw this
+  bundle), but a wrong adapter produces misleading NTSTATUS values that look
+  like driver bugs (a J414s AppleAgxWddm, Microsoft Basic Display, WARP).
+- *Detected*: every adapter from `D3DKMTEnumAdapters2` is printed (LUID,
+  adapter type, driver description, `KMTQAITYPE_UMDRIVERPRIVATE` identity).
+  A candidate must carry the AGXW identity magic **and** either be the adapter
+  that `ACPI\AURA8170\0`'s display-adapter interface opens to (PnP instance →
+  interface path → `D3DKMTOpenAdapterFromDeviceName` → LUID) or have a driver
+  description containing `Apple M5 GPU`. Zero or more than one candidate is
+  exit 3, before any device exists. The identity's `submit_private_max_version`
+  must cover the submit version the client will send.
+- *Residual*: on J813 the identity's chip id / generation are deliberately 0
+  ("must not impersonate measured GET_PARAMS"), so identity alone cannot tell
+  J813 from another AGXW adapter; the PnP/description match carries that.
+
+## 2. Driver not in a render-capable start mode
+
+- The J813 INF today starts the adapter as the one-shot G17 boot probe. In
+  that mode `CreateDevice`/`CreateContextVirtual` are expected to fail.
+- *Detected*: the failing call and its NTSTATUS are the last JSON line;
+  exit 4. Nothing later runs, so no later step can be blamed.
+
+## 3. Mismatched struct layouts between client and driver
+
+Four separate ABIs, each checked independently:
+
+1. **D3DKMT thunk structs** (client ↔ dxgkrnl). llvm-mingw ships no
+   `d3dkmthk.h`, so the client mirrors the ~25 structs it uses. The host test
+   compiles them against Honeykrisp's vendored header (patch 0014,
+   `agx_d3dkmt.h`, itself pinned to the Windows SDK by a pairwise
+   `static_assert` conformance TU) and asserts every `sizeof`/`offsetof`
+   pair. A drift is a host-test build failure.
+2. **Contract blobs** (alloc/context/submit private data, ADM1 header). The
+   client includes `drivers/AppleAgxWddm/core/agxw_contract.h`, the header the
+   KMD compiles, and the host test re-encodes the same bytes from literal
+   offsets without those structs.
+3. **The 448-byte render payload**. The client fills
+   `struct agxw_g17_uapi_cmd_render` (the header the driver uses) exactly as
+   `integration/agx-wddm-g17-job/replay.c` `triangle_uapi()` does. The host
+   test compares the bytes against (a) a literal-offset encoding of the Linux
+   `m5-drm-render.c` initializer and (b) the real Linux
+   `asahi_drm.h` at `e50ba38` when that tree is present.
+   **Known divergence:** at `e50ba38` `asahi_drm.h` puts `prior_vdm` at 320,
+   while `m5/command.rs` (and the WDK-free port `agxw_g17_translate.c`) read it
+   at 0x100 and read only 272 bytes. The triangle has every byte from 256 to
+   447 zero, so both readings agree; the host test asserts that tail is zero
+   so this cannot silently start to matter.
+4. **The command header** `size`. Linux HEAD of the j813 tree (`78828af`)
+   has a 256-byte `drm_asahi_cmd_render`; `e50ba38` has 448. The client sends
+   448 (`sizeof(struct agxw_g17_uapi_cmd_render)`), with a zero tail. A
+   driver that insisted on 256 or 272 would refuse with an NTSTATUS at submit
+   (confusing failure, but located: exit 6, step `submit`).
+
+## 4. VA not honoured
+
+- *False pass risk*: low (wrong VAs break the draw), but a silent relocation
+  would make every later failure look like a GPU problem.
+- *Detected*: each `D3DKMTReserveGpuVirtualAddress` and
+  `D3DKMTMapGpuVirtualAddress` passes an explicit `BaseAddress` and the
+  returned `VirtualAddress` must equal it; mismatch is exit 5 with both values.
+- *Residual*: user mode cannot read the GPU page tables. That the KMD wrote
+  UAT entries for exactly these VAs is proven only by the draw itself.
+
+## 5. VA outside what the driver admits
+
+The bundle uses two 4 MiB windows, `0x10_0000_0000` and `0x100_0000_0000`
+(the USC window base). Several shared validators the KMD uses today assume the
+J414s 39-bit layout (`AGXW_VM_USER_END = 0x7f_ffff_8000`), and the J813 profile
+classifies `[0x10_0000_0000, 0x18_0000_0000)` as driver-private while Linux
+(`m5-drm-render.c --native-va`) and `agxw_g17_job.c` put the kernel range at
+`[0x10_0040_0000, 0x18_0000_0000)`.
+
+- *Confusing failure*: a submit or context refusal that looks like a client
+  bug.
+- *Detected*: before calling the kernel the client runs the in-tree
+  validators (`agxw_context_private_validate`, `agxw_submit_private_validate`,
+  `agxw_va_protection_validate`, `agxw_profile_user_range(J813)`) in
+  **advisory** mode and records each verdict in the receipt
+  (`kmd_validators_today`). They never block the run (they would block a
+  correct G17 run today); they explain a refusal when one comes.
+
+## 6. Partial upload / wrong CPU mapping
+
+- *False pass risk*: none directly, but a short `Lock2` mapping or lost
+  write-combined stores look like GPU faults.
+- *Detected*: every allocation is zero-filled, the run's pages copied, then
+  the whole allocation is read back through the same mapping and compared
+  (zero gaps included). The uploaded pages are hashed in bundle order
+  (VA, flags, 16 KiB data) into `uploaded_pages_sha256`, which the host test
+  reproduces from the bundle file. Mismatch is exit 5.
+
+## 7. RO mapped RW
+
+- *False fidelity*: the WDDM path could map read-only pages writable (client
+  request ignored, or a 64 KiB block shared by RO and RW pages).
+- *Prevented*: RO runs are mapped with `Protection.Write = 0`. The `block64`
+  plan refuses any 64 KiB block that mixes RO and RW pages (none do in this
+  bundle; the host test proves it). `--ro-as-rw` exists only as an explicit,
+  recorded fidelity downgrade (`ro_as_rw: true` in the receipt).
+- *Residual*: user mode cannot prove the KMD honoured `Write = 0`. The
+  triangle never writes RO pages, so a pass does not prove RO enforcement and
+  the receipt does not claim it.
+
+## 8. Mappings that Linux did not have
+
+- `block64` maps whole 64 KiB blocks, so 0xf8000 bytes of zero pages around
+  the bundle's runs become GPU-visible. A stray GPU read there returns zero
+  instead of faulting. The receipt records `map_mode` and `gap_bytes`; the
+  default `exact` mode maps exactly the bundle's pages (gap_bytes 0).
+
+## 9. Stale output from a previous run
+
+- *False pass*: an old `triangle.rgba`/`receipt.json`, or old pixels in
+  reused memory, read as this run's result.
+- *Prevented*: every run creates fresh allocations; the output pages are
+  filled from the bundle (all 0xa5) and **read back as 0xa5 before
+  submission** (`output_precheck`). `triangle.rgba` and `receipt.json` are
+  deleted at start-up and written through a temporary file and rename. Each
+  receipt carries a `run_id` (PID + QPC) that also appears in the first
+  stdout line, and the full step list with sequence numbers.
+
+## 10. Completion reported but pixels not written
+
+- The KMD can legitimately complete a DMA buffer without running it (the
+  J414s path completes with an immediate fence when the write set is
+  incomplete and fallback shadow pages exist), a G17 job can be refused after
+  the fence, or a shadow copy-back can be missing.
+- *Detected*: output classification after a signalled wait:
+  `untouched` (all 262144 bytes still 0xa5), `partial` (some pixels still
+  `a5a5a5a5`), or `written`. Untouched/partial are exit 9 with the
+  classification in the receipt. The oracle alone would also fail, but the
+  classification says *why*.
+
+## 11. Pixels written but wrong / not bit-exact
+
+- Oracle failure is exit 9 with foreground/background/unexpected/wrong.
+- Oracle pass with a different SHA-256 is exit 12 (`oracle_pass_not_bit_exact`),
+  never exit 0: it means a ±1 colour difference against the Linux image.
+
+## 12. Timeout masking a hang
+
+- *Confusing failure*: an unbounded wait turns a GPU hang into a hung client
+  with no record; or a bounded wait whose timeout is reported as success.
+- *Prevented*: every wait (paging fences, completion fence) uses
+  `D3DKMTWaitForSynchronizationObjectFromCpu` with an event plus a bounded
+  `WaitForSingleObject`. Timeout is exit 7 (`wait.result = "timeout"`), the
+  fence's CPU-visible value is recorded, and pixels read after a timeout are
+  recorded as diagnostic only (`output_after_timeout`), never as a pass.
+- After a timeout the client writes the receipt and exits **without** the
+  explicit teardown (`DestroyContext` would wait on the hung context);
+  process exit may still block in dxgkrnl until TDR, but the evidence is
+  already on disk and on stdout.
+
+## 13. Fence signalled by something other than this job
+
+- The completion fence is created for this run with initial value 0; value 1
+  is queued with `D3DKMTSignalSynchronizationObjectFromGpu` on the same
+  context only after `D3DKMTSubmitCommand` succeeded. If that signal call
+  fails, the client does not wait (exit 6). After the event fires the
+  CPU-visible fence value must be ≥ 1, otherwise exit 8.
+
+## 14. Submit refused (located failure)
+
+- Exit 6 with the NTSTATUS. The KMD checks, in order: node 0 / engine 0 /
+  flags 0; `DmaBufferSize` in (16, 16 MiB + 16]; private-data size within the
+  context template; the ADM1 header (`magic`, `header_size == 16`,
+  `reserved == 0`, `16 + cmdbuf_size == CommandLength`), read through the
+  device's UAT with read permission; the private-data validator
+  (`in_sync_count == 0`, `out_sync_count == 0`, `result_allocation == 0`,
+  version rules, canonical read/clean ranges).
+
+## 15. Wrong bundle
+
+- `agxw_g17_bundle_parse` checks header, FNV-1a-64 body checksum, page
+  records, the two address windows, ascending VAs and the 16 untouched output
+  pages; then SHA-256 must equal `agxw_g17_triangle_bundle_sha256`
+  (`915c3c1e…708c`). Otherwise exit 2 before any D3DKMT call.
+
+## 16. Broken SHA-256 or oracle
+
+- The client carries its own SHA-256 (pulling `agxw_g17_job.c` in would drag
+  the whole job core). It self-tests three FIPS 180-4 vectors at start-up on
+  the target (exit 11 on failure). The host test checks the vectors, the
+  million-`a` vector, split-update equivalence and, on macOS, CommonCrypto on
+  random buffers; it also hashes the Linux RGBA and bundle to their known
+  answers.
+- The oracle is `agxw_g17_triangle_check` from `core/agxw_g17_bundle.c`,
+  compiled unchanged; the host test runs it on the Linux RGBA (18432/47104/0/0).
+
+## 17. Packaging
+
+- A green build that needs a DLL the J813 guest lacks fails at launch with no
+  output. The client is built without any C runtime (own entry point, own
+  `memcpy`/`memset`), imports only `kernel32.dll` and `shell32.dll`, and loads
+  `gdi32.dll` (D3DKMT) and `cfgmgr32.dll` (PnP lookup) with `LoadLibrary`, so
+  a missing thunk is a logged failure, not a loader error. `make check`
+  asserts the machine type and the import table.
+
+## 18. Cached CPU view of GPU output
+
+- Allocations are created write-combined (no `AGXW_ALLOC_WRITEBACK`), mapped
+  once with `Lock2` and kept mapped; a `dsb sy` precedes the read-back.
+  Host writes are released with `FlushProcessWriteBuffers` plus `dsb sy`
+  before submit, which is what `AGXW_SUBMIT_HOST_WRITES_RELEASED` (v5)
+  promises.
+
+## 19. Residency
+
+- WDDM 2 GPU-VA allocations must be resident before the GPU touches them.
+  The client calls `D3DKMTMakeResident` on every allocation (DMA buffer
+  included) and waits for the returned paging-fence value (bounded).
+
+## 20. What the offline host test cannot prove
+
+It proves the plan (runs, VAs, flags, segments, reservations), the exact
+submit bytes, the private-data bytes, the D3DKMT struct layouts, SHA-256 and
+the oracle. It cannot prove anything about dxgkrnl's or the KMD's behaviour:
+those are exactly the J813 run's job, and the receipt is laid out so that run
+can be judged without re-running it.
