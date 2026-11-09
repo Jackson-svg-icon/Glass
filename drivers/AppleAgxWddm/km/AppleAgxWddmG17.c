@@ -71,6 +71,7 @@ struct agxw_g17_platform
     /* T8142 PMC voter interface (integration/agx-wddm-g17-pmc), job probe only. */
     PUCHAR pmc_windows[2];
     ULONG pmc_floor;    /* 0 capture only (default), 1 CLPC-style DCS/fabric floor for the jobs */
+    ULONG trace_flags;  /* firmware trace classes for an armed job (default recovery 0x200) */
     struct agxw_g17_pmc pmc;
     uint8_t *bundle_data;
     SIZE_T bundle_size;
@@ -714,6 +715,9 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
     P->job_repeat_delay_ms = 0u;
     P->job_gpc_perf = 1u;
     P->pmc_floor = 0u;
+    P->trace_flags = AGXW_G17_TRACE_RECOVERY;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TraceFlags", &value))
+        P->trace_flags = value; /* the boot core refuses bits outside 0x203 (T1) */
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PmcFloor", &value))
         P->pmc_floor = value != 0u;
     P->perf_policy = AGXW_G17_PERF_NATIVE;
@@ -909,7 +913,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                                                 AgxwG17GraphSync};
     /* Recovery classifier only (Linux m5_fw_trace=512): emitted on a fault,
      * so it needs no idle drainer. */
-    p->config.trace_flags = p->job_armed ? AGXW_G17_TRACE_RECOVERY : 0u;
+    p->config.trace_flags = p->job_armed ? p->trace_flags : 0u;
     p->config.perf_policy = p->job_armed ? p->perf_policy : AGXW_G17_PERF_NATIVE;
     bound = ops;
     bound.context = p;
