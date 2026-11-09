@@ -20,6 +20,7 @@
 /* file.rs constants. */
 #define MAX_ATTACHMENTS 16u   /* microseq::MAX_ATTACHMENTS */
 #define TIMESTAMP_HZ UINT64_C(1000000000) /* "User timestamps always in nanoseconds" */
+#define VM_KERNEL_MIN_SIZE UINT64_C(0x20000000) /* "Minimum reserved AS for kernel mappings" */
 
 static uint32_t popcount32(uint32_t v)
 {
@@ -118,17 +119,17 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
     /* file.rs get_params, with this KMD's own address space and policy. */
     out->max_attachments = MAX_ATTACHMENTS;
     out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
-    /* WINDOWS: Linux reports gpu.user_range() = UAT_PGSZ..USER_END. This KMD
-     * admits client pages, read ranges and the USC window only inside the J813
-     * profile's user window, which starts at DRIVER_BASE (0x10_0000_0000). */
+    /* gpu.user_range() = UAT_PGSZ..USER_END (m5/drm.rs): the J813 profile's
+     * user window is Linux's. The KMD admits client pages and read ranges
+     * there outside its fixed driver range [private_start, private_end), and
+     * the USC window from DRIVER_BASE, as Linux does. */
     out->vm_start = profile->user_start;
     out->vm_end = profile->user_end;
-    /* WINDOWS: Linux reports VM_KERNEL_MIN_SIZE (512 MiB), the least the client
-     * must carve out for the kernel wherever it likes. This KMD's driver range
-     * is fixed at [private_start, private_end) and refused to the client; its
-     * size is reported (Mesa's M5 layout reserves [DRIVER_BASE, +32 GiB),
-     * which contains it). */
-    out->vm_kernel_min_size = profile->private_end - profile->private_start;
+    /* VM_KERNEL_MIN_SIZE (512 MiB), the least a client reserves for the kernel.
+     * This KMD's driver range is fixed, not client-placed; Mesa's M5 layout
+     * reserves max(this, 32 GiB) at DRIVER_BASE, [0x10_0000_0000,
+     * 0x18_0000_0000), which contains it, whichever of the two is reported. */
+    out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
     /* WINDOWS: Linux reports its memacct ledger limits (67 % / 50 % of RAM by
      * default). This KMD keeps no committed-memory ledger on G17 (VidMm owns
      * residency budgets): zero, "no driver limit". */

@@ -157,15 +157,14 @@ int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
     out->internal_start = out->internal_end = 0u;
     if ((vm_start & AGXW_PAGE_MASK) != 0u || (vm_end & AGXW_PAGE_MASK) != 0u ||
         (vm_kernel_min_size & AGXW_PAGE_MASK) != 0u || vm_start == 0u ||
-        vm_start >= vm_end || vm_end > AGXW_J813_VA_LIMIT ||
-        vm_kernel_min_size == 0u ||
-        vm_kernel_min_size > AGXW_J813_DRIVER_END - vm_start ||
-        AGXW_J813_DRIVER_END > vm_end)
+        vm_start > AGXW_J813_DRIVER_START || AGXW_J813_DRIVER_END > vm_end ||
+        vm_end > AGXW_J813_VA_LIMIT || vm_kernel_min_size == 0u ||
+        vm_kernel_min_size > AGXW_J813_DRIVER_END - AGXW_J813_DRIVER_START)
         return -1;
 
     out->user_start = vm_start;
     out->user_end = vm_end;
-    out->internal_start = AGXW_J813_DRIVER_END - vm_kernel_min_size;
+    out->internal_start = AGXW_J813_DRIVER_START;
     out->internal_end = AGXW_J813_DRIVER_END;
     return 0;
 }

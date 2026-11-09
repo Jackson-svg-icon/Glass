@@ -3112,6 +3112,89 @@ int main(int argc, char **argv)
         jm.running = 0;
     }
     {
+        /* VA1: Honeykrisp binds its zero and scratch pages at 4 GiB (Linux's
+         * user range starts at 0x4000). The open takes the VM as it is, and
+         * afterwards every leaf in it is a client page or lies in the driver
+         * range [0x10_0040_0000, 0x18_0000_0000): nothing else is the KMD's. */
+        static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1};
+        struct jknobs none8 = {0};
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_vm vm;
+        struct agxw_g17_job_memory scratch;
+        uint64_t ttb0 = 0, ttb1 = 0, pa = 0, pte = 0, client = 0, driver = 0, other = 0;
+        int r;
+        triangle_uapi(&cmd);
+        check(start(&none8, NULL) == 0 && device_vm(&ttb0, &ttb1, 0, UINT64_C(0x100000000)) == 0 &&
+                  job_allocate(&jm, AGXW_G17_JOB_MEM_BUNDLE, PAGE, &scratch) == 0 &&
+                  agxw_kernel_uat_map_pages(&dev_mapper, UINT64_C(0x100010000), &scratch.physical, 1,
+                                            &rw, dev_journal, 64) == 0,
+              "device vm 4 GiB: client zero and scratch pages at 0x1_0000_0000 and 0x1_0001_0000");
+        vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
+        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
+        check(r == 0 && job->published && jm.doorbells == 1 && m.violations == 0 &&
+                  walk(ttb0 & PA_MASK, UINT64_C(0x100010000), &pa, &pte) == 0 &&
+                  (pa & PA_MASK) == scratch.physical,
+              "device vm 4 GiB: open accepted, the scratch page still the client's (VA1; got %d)", r);
+        for (uint64_t i = 0; i < 64; i++)
+        {
+            uint8_t *root = pa_cpu(ttb0 & PA_MASK), *l1, *l2;
+            uint64_t e1 = root ? ld64(root, i * 8) : 0;
+            if ((e1 & 3) != 3 || !(l1 = pa_cpu(e1 & PA_MASK)))
+                continue;
+            for (uint64_t j = 0; j < 2048; j++)
+            {
+                uint64_t e2 = ld64(l1, j * 8);
+                if ((e2 & 3) != 3 || !(l2 = pa_cpu(e2 & PA_MASK)))
+                    continue;
+                for (uint64_t k = 0; k < 2048; k++)
+                {
+                    uint64_t va = (i << 36) | (j << 25) | (k << 14), bva = 0;
+                    uint32_t flags = 0;
+                    int is_client = va == UINT64_C(0x100000000) || va == UINT64_C(0x100010000);
+                    if ((ld64(l2, k * 8) & 1) == 0)
+                        continue;
+                    for (uint32_t b = 0; !is_client && b < bundle.page_count; b++)
+                        is_client = agxw_g17_bundle_page(&bundle, b, &bva, &flags, NULL) == 0 && bva == va;
+                    if (is_client)
+                        client++;
+                    else if (va >= UINT64_C(0x1000400000) && va < UINT64_C(0x1800000000))
+                        driver++;
+                    else
+                        other++;
+                }
+            }
+        }
+        check(client == (uint64_t)bundle.page_count + 2u && driver > 0 && other == 0,
+              "device vm 4 GiB: %llu client leaves, %llu KMD leaves all in the driver range, %llu elsewhere",
+              (unsigned long long)client, (unsigned long long)driver, (unsigned long long)other);
+        jm.running = 0;
+    }
+    {
+        /* VA1: a client page in a driver object's guard page, or on the last
+         * page of the last USC block, is refused like one on its first page. */
+        static const uint64_t at[2] = {X_COMPUTE + UINT64_C(0x28000),
+                                       X_USC_BLOCK0 + 18u * X_USC_BLOCK_STRIDE + UINT64_C(0x1fc000)};
+        for (int n = 0; n < 2; n++)
+        {
+            struct jknobs none9 = {0};
+            struct agxw_g17_uapi_cmd_render cmd;
+            struct agxw_g17_job_vm vm;
+            uint64_t ttb0 = 0, ttb1 = 0;
+            int r;
+            triangle_uapi(&cmd);
+            memset(job, 0, sizeof(*job));
+            check(start(&none9, NULL) == 0 && device_vm(&ttb0, &ttb1, 0, at[n]) == 0,
+                  "device vm conflict: a client page at %llx", (unsigned long long)at[n]);
+            vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
+            r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
+            check(r == AGXW_G17_JOB_ERR_MAPPING && !job->published && jm.doorbells == 0 &&
+                      m.violations == 0,
+                  "device vm conflict: %s refused with MAPPING before install (VA1; got %d)",
+                  n == 0 ? "the compute object's guard page" : "the last USC block's last page", r);
+            jm.running = 0;
+        }
+    }
+    {
         /* Items 81, 82: a bad slot, and a first command whose stream is not mapped. */
         struct jknobs none6 = {0};
         struct agxw_g17_uapi_cmd_render cmd;

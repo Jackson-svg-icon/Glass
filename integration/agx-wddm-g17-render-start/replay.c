@@ -147,7 +147,14 @@ static void test_profile(void)
     check(agxw_profile_user_range(j, UINT64_C(0x1800000000), page) &&
               agxw_profile_user_range(j, UINT64_C(0x10000000000), UINT64_C(1) << 32),
           "M4: above the driver range, and the whole USC window, is user");
-    check(!agxw_profile_user_range(j, UINT64_C(0xffc000), page) &&
+    check(j->user_start == UINT64_C(0x4000) && j->user_end == (UINT64_C(1) << 42) - 0x8000 &&
+              j->driver_base == UINT64_C(0x1000000000),
+          "VA1: the J813 user window is Linux's [0x4000, 2^42 - 0x8000); DRIVER_BASE 0x10_0000_0000");
+    check(agxw_profile_user_range(j, UINT64_C(0x100000000), UINT64_C(0x20000)) &&
+              agxw_profile_user_range(j, UINT64_C(0x4000), page) &&
+              agxw_profile_user_range(j, UINT64_C(0xffc000), page),
+          "VA1: Honeykrisp's zero/scratch pages at 4 GiB, and vm_start's page, are user");
+    check(!agxw_profile_user_range(j, 0, page) && !agxw_profile_user_range(j, 0, 2 * page) &&
               !agxw_profile_user_range(j, (UINT64_C(1) << 42) - 0x8000, page),
           "M4: below user_start, and the final reserved pages, are refused");
     check(agxw_profile_user_range(g14, 0x4000, page) &&
@@ -193,6 +200,16 @@ static void test_context_private(void)
     c.usc_exec_base = UINT64_C(0x10000000000) + 0x1000;
     check(agxw_profile_context_private_validate(j, &c, sizeof(c)) != 0,
           "client 1: an unaligned USC base is refused");
+    c.usc_exec_base = UINT64_C(0x10000000000) + 0x4000;
+    check(agxw_profile_context_private_validate(j, &c, sizeof(c)) != 0,
+          "VA1: a USC base off 4 GiB alignment is refused (QueueUscWindow::validate)");
+    c.usc_exec_base = UINT64_C(0x100000000);
+    check(agxw_profile_context_private_validate(j, &c, sizeof(c)) != 0 &&
+              agxw_profile_user_range(j, c.usc_exec_base, UINT64_C(1) << 32),
+          "VA1: a USC window at 4 GiB is user VA but below DRIVER_BASE: refused, as Linux");
+    c.usc_exec_base = UINT64_C(0x1800000000);
+    check(agxw_profile_context_private_validate(j, &c, sizeof(c)) == 0,
+          "VA1: the first 4 GiB-aligned USC window above the driver range is admitted");
     c.usc_exec_base = UINT64_C(0x10000000000);
     c.priority = AGXW_PRIORITY_REALTIME + 1;
     check(agxw_profile_context_private_validate(j, &c, sizeof(c)) != 0,
@@ -547,6 +564,10 @@ static void test_f1b_leaf_guard(void)
               agxw_leaf_update_driver_span(UINT64_C(0x10000000000), 0, k4, 0, 2048, lo, hi,
                                            &first, &count) == 0 && count == 0,
           "F1b: above the range and the USC window are untouched");
+    check(agxw_leaf_update_driver_span(UINT64_C(0x100000000), 0, k4, 0, 8, lo, hi, &first,
+                                       &count) == 0 && count == 0 &&
+              agxw_leaf_update_va_validate_bits(UINT64_C(0x100000000), 32, k4, 0, 42) == 0,
+          "VA1: the zero/scratch pages' leaf write at 4 GiB reaches the hardware twin");
     check(agxw_leaf_update_driver_span(0x4000, 8, k4, 2, 1, lo, hi, &first, &count) != 0 &&
               agxw_leaf_update_driver_span(UINT64_C(0x1000014000), 1, k4, 0, 1, lo, hi, &first,
                                            &count) != 0 &&
