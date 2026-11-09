@@ -645,6 +645,77 @@ typedef void (__stdcall *PFN_vkDestroyRenderPass)(VkDevice, VkRenderPass, const 
 typedef VkResult (__stdcall *PFN_vkCreateFramebuffer)(VkDevice, const VkFramebufferCreateInfo *, const void *, VkFramebuffer *);
 typedef void (__stdcall *PFN_vkDestroyFramebuffer)(VkDevice, VkFramebuffer, const void *);
 
+/* ---- linear targets, raw dumps, sampled-draw probes, copy ladder --------
+ * Used by vkcube --linear/--dump-raw/--scene and by vkladder. Sizes are the
+ * same on LLP64 (Windows) and LP64 (Linux): no member is a C `long`. */
+#define VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO       31
+#define VK_IMAGE_LAYOUT_GENERAL                     1
+#define VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL    5
+#define VK_IMAGE_LAYOUT_PREINITIALIZED              8
+#define VK_IMAGE_USAGE_SAMPLED_BIT                  0x04
+#define VK_IMAGE_USAGE_STORAGE_BIT                  0x08
+#define VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT       0x00080
+#define VK_PIPELINE_STAGE_HOST_BIT                  0x04000
+#define VK_ACCESS_HOST_WRITE_BIT                    0x4000
+#define VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT         0x0001
+#define VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT         0x0002
+#define VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT      0x0080
+#define VK_FORMAT_FEATURE_BLIT_SRC_BIT              0x0400
+#define VK_FORMAT_FEATURE_BLIT_DST_BIT              0x0800
+#define VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER   1
+#define VK_FILTER_NEAREST                           0
+#define VK_FILTER_LINEAR                            1
+#define VK_SAMPLER_MIPMAP_MODE_NEAREST              0
+#define VK_SAMPLER_ADDRESS_MODE_REPEAT              0
+#define VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE       2
+#define VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT 0x1000
+#define VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR 0x1
+#define VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK     0
+#define VK_COMPARE_OP_NEVER                         0
+
+typedef struct { VkFlags aspectMask; uint32_t mipLevel, arrayLayer; } VkImageSubresource;
+VKMINI_ASSERT_SIZE(VkImageSubresource, 12);
+
+typedef struct { VkDeviceSize offset, size, rowPitch, arrayPitch, depthPitch; } VkSubresourceLayout;
+VKMINI_ASSERT_SIZE(VkSubresourceLayout, 40);
+
+typedef struct { VkFlags linearTilingFeatures, optimalTilingFeatures, bufferFeatures; } VkFormatProperties;
+VKMINI_ASSERT_SIZE(VkFormatProperties, 12);
+
+typedef struct { VkExtent3D maxExtent; uint32_t maxMipLevels, maxArrayLayers;
+    VkFlags sampleCounts; VkDeviceSize maxResourceSize; } VkImageFormatProperties;
+VKMINI_ASSERT_SIZE(VkImageFormatProperties, 32);
+
+typedef struct { uint32_t sType; const void *pNext; VkFlags flags;
+    uint32_t magFilter, minFilter, mipmapMode;
+    uint32_t addressModeU, addressModeV, addressModeW;
+    float mipLodBias; VkBool32 anisotropyEnable; float maxAnisotropy;
+    VkBool32 compareEnable; uint32_t compareOp; float minLod, maxLod;
+    uint32_t borderColor; VkBool32 unnormalizedCoordinates; } VkSamplerCreateInfo;
+VKMINI_ASSERT_SIZE(VkSamplerCreateInfo, 80);
+
+typedef struct { VkSampler sampler; VkImageView imageView; uint32_t imageLayout; } VkDescriptorImageInfo;
+VKMINI_ASSERT_SIZE(VkDescriptorImageInfo, 24);
+
+typedef struct { VkImageSubresourceLayers srcSubresource; VkOffset3D srcOffsets[2];
+    VkImageSubresourceLayers dstSubresource; VkOffset3D dstOffsets[2]; } VkImageBlit;
+VKMINI_ASSERT_SIZE(VkImageBlit, 80);
+
+typedef struct { VkImageSubresourceLayers srcSubresource; VkOffset3D srcOffset;
+    VkImageSubresourceLayers dstSubresource; VkOffset3D dstOffset;
+    VkExtent3D extent; } VkImageCopy;
+VKMINI_ASSERT_SIZE(VkImageCopy, 68);
+
+typedef void (__stdcall *PFN_vkGetImageSubresourceLayout)(VkDevice, VkImage, const VkImageSubresource *, VkSubresourceLayout *);
+typedef void (__stdcall *PFN_vkGetPhysicalDeviceFormatProperties)(VkPhysicalDevice, uint32_t, VkFormatProperties *);
+typedef VkResult (__stdcall *PFN_vkGetPhysicalDeviceImageFormatProperties)(VkPhysicalDevice, uint32_t, uint32_t, uint32_t, VkFlags, VkFlags, VkImageFormatProperties *);
+typedef VkResult (__stdcall *PFN_vkCreateSampler)(VkDevice, const VkSamplerCreateInfo *, const void *, VkSampler *);
+typedef void (__stdcall *PFN_vkDestroySampler)(VkDevice, VkSampler, const void *);
+typedef void (__stdcall *PFN_vkCmdBlitImage)(VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageBlit *, uint32_t);
+typedef void (__stdcall *PFN_vkCmdCopyImage)(VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageCopy *);
+typedef void (__stdcall *PFN_vkDestroyPipelineLayout)(VkDevice, VkPipelineLayout, const void *);
+typedef void (__stdcall *PFN_vkCmdPushDescriptorSetKHR)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkWriteDescriptorSet *);
+
 /* Human-readable VkResult for the values a bringup probe actually meets. */
 static const char *vkres(VkResult r)
 {

@@ -7,11 +7,31 @@ answer *"does it compute, and does it rasterise?"*
 | --- | --- |
 | `vkcompute-{arm64,x64}.exe` | Headless: runs a SPIR-V compute shader and verifies the results numerically. This is the compute answer. |
 | `vkcube-{arm64,x64}.exe` | Windowed Win32 surface + swapchain + spinning cube. `--offscreen` renders without a swapchain and prints an ASCII picture of the cube; `--probe-surface` reports what WSI advertises. |
+| `vkladder-{arm64,x64}.exe` | Compute readback ladder, one rung per run (`--step const|copybuf|copyimg|img2buf`), one dispatch per submit; PASS / WRONG / REFUSED / TIMEOUT per rung. |
 
 `--offscreen` is the one to reach for first after compute: it answers "does the
 Apple GPU rasterise correctly?" over SSH, which the windowed path cannot,
 because a windowed swapchain needs an interactive session — see task #8's
 report for why a headless swapchain smoke test is not meaningful.
+
+## Offscreen oracle and the Linux build
+
+The same `vkcube.c` and `vkladder.c` build for Linux AArch64 (`make linux` on an
+AArch64 glibc host such as the j873-builder VM; `vkplat_posix.h` supplies the
+few Win32 names, Vulkan comes from `dlopen("libvulkan.so.1")`, offscreen only).
+The oracle options avoid `vkCmdCopyImageToBuffer`, which Honeykrisp runs as a
+sampled compute job on G17G:
+
+- `--dump-raw PATH`: the colour target's raw bytes from its own mapping. Run with
+  `ASAHI_MESA_DEBUG=nocompress`; byte equality between Linux and Windows on one
+  Mesa commit is the oracle.
+- `--linear --dump-rgba PATH`: render into a LINEAR host-visible target, read it
+  with the row pitch; fails cleanly (exit 15) when the format/tiling is unsupported.
+- `--dump-via-copy --dump-rgba PATH`: the image-to-buffer copy, as a named variant.
+- `--scene texquad|blit|texlinear`: sampled-draw probes checked against a CPU
+  image (texquad: vkd3d's push-descriptor + immutable NEAREST sampler shape;
+  blit: equal-size `vkCmdBlitImage`, LINEAR; texlinear: LINEAR+REPEAT at a 2.7
+  tile factor, 1 LSB tolerance).
 
 ## House rules (same as `gpu/vkprobe`)
 

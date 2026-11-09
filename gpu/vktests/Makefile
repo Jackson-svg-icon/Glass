@@ -10,6 +10,11 @@
 #                               verifies the results numerically
 #   vkcube-{x64,arm64}.exe      windowed: Win32 surface + swapchain + spinning
 #                               cube; --frames N for a non-interactive smoke test
+#   vkladder-{x64,arm64}.exe    compute readback ladder, one rung per run
+#
+#   vkcube-linux-aarch64, vkladder-linux-aarch64 (`make linux`, run on an
+#   AArch64 glibc builder such as the j873-builder Lima VM): the same sources,
+#   offscreen only, Vulkan via dlopen("libvulkan.so.1"); see vkplat_posix.h.
 #
 # `make check` asserts machine type and that the import table contains only
 # system DLLs. That audit is not ceremony -- the equivalent one in gpu/vkprobe
@@ -27,7 +32,10 @@ GLSLANG    ?= /opt/homebrew/bin/glslangValidator
 
 CFLAGS := -std=c99 -O2 -Wall -Wextra -mconsole
 
-BINS := vkcompute-x64.exe vkcompute-arm64.exe vkcube-x64.exe vkcube-arm64.exe
+BINS := vkcompute-x64.exe vkcompute-arm64.exe vkcube-x64.exe vkcube-arm64.exe \
+        vkladder-x64.exe vkladder-arm64.exe
+LINUX_BINS := vkcube-linux-aarch64 vkladder-linux-aarch64
+CC_LINUX ?= cc
 
 # System DLLs these binaries are allowed to import. Anything else is a
 # packaging bug: a non-system runtime DLL (libwinpthread, libunwind, ...) means
@@ -42,7 +50,7 @@ all: $(BINS)
 # they are always regenerable from the .comp/.vert/.frag sources next to them.
 # `--vn` emits `const uint32_t NAME[]`; the sed makes it `static const` so the
 # array has internal linkage and the compiler can drop it if unused.
-shaders: vkcompute_comp.h vkcube_vert.h vkcube_frag.h
+shaders: vkcompute_comp.h vkcube_vert.h vkcube_frag.h vktex_vert.h vktex_frag.h
 
 vkcompute_comp.h: vkcompute.comp
 	$(GLSLANG) -V --vn vkcompute_spv -o $@ $<
@@ -56,6 +64,14 @@ vkcube_frag.h: vkcube.frag
 	$(GLSLANG) -V --vn vkcube_frag_spv -o $@ $<
 	sed -i '' 's/^const uint32_t/static const uint32_t/' $@
 
+vktex_vert.h: vktex.vert
+	$(GLSLANG) -V --vn vktex_vert_spv -o $@ $<
+	sed -i '' 's/^const uint32_t/static const uint32_t/' $@
+
+vktex_frag.h: vktex.frag
+	$(GLSLANG) -V --vn vktex_frag_spv -o $@ $<
+	sed -i '' 's/^const uint32_t/static const uint32_t/' $@
+
 # --- binaries ------------------------------------------------------------
 vkcompute-x64.exe: vkcompute.c vkmini.h vkfault.h vkcompute_comp.h
 	$(CC_X64) $(CFLAGS) -o $@ $< -lkernel32
@@ -67,15 +83,36 @@ vkcompute-arm64.exe: vkcompute.c vkmini.h vkfault.h vkcompute_comp.h
 	cp $@ $(@:.exe=.unstripped.exe)
 	$(STRIP) $@
 
-vkcube-x64.exe: vkcube.c vkmini.h vkfault.h vkcube_vert.h vkcube_frag.h
+vkcube-x64.exe: vkcube.c vkmini.h vkfault.h vksha256.h vkcube_vert.h vkcube_frag.h vktex_vert.h vktex_frag.h
 	$(CC_X64) $(CFLAGS) -o $@ $< -lkernel32 -luser32 -lgdi32
 	cp $@ $(@:.exe=.unstripped.exe)
 	$(STRIP) $@
 
-vkcube-arm64.exe: vkcube.c vkmini.h vkfault.h vkcube_vert.h vkcube_frag.h
+vkcube-arm64.exe: vkcube.c vkmini.h vkfault.h vksha256.h vkcube_vert.h vkcube_frag.h vktex_vert.h vktex_frag.h
 	$(CC_ARM64) $(CFLAGS) -o $@ $< -lkernel32 -luser32 -lgdi32
 	cp $@ $(@:.exe=.unstripped.exe)
 	$(STRIP) $@
+
+vkladder-x64.exe: vkladder.c vkmini.h vkfault.h vksha256.h vkcompute_const_comp.h
+	$(CC_X64) $(CFLAGS) -o $@ $< -lkernel32
+	cp $@ $(@:.exe=.unstripped.exe)
+	$(STRIP) $@
+
+vkladder-arm64.exe: vkladder.c vkmini.h vkfault.h vksha256.h vkcompute_const_comp.h
+	$(CC_ARM64) $(CFLAGS) -o $@ $< -lkernel32
+	cp $@ $(@:.exe=.unstripped.exe)
+	$(STRIP) $@
+
+# --- Linux AArch64 (offscreen only) ---------------------------------------
+LINUX_CFLAGS := -std=c99 -O2 -Wall -Wextra
+
+linux: $(LINUX_BINS)
+
+vkcube-linux-aarch64: vkcube.c vkmini.h vkplat_posix.h vksha256.h vkcube_vert.h vkcube_frag.h vktex_vert.h vktex_frag.h
+	$(CC_LINUX) $(LINUX_CFLAGS) -o $@ $< -ldl -lpthread -lm
+
+vkladder-linux-aarch64: vkladder.c vkmini.h vkplat_posix.h vksha256.h vkcompute_const_comp.h
+	$(CC_LINUX) $(LINUX_CFLAGS) -o $@ $< -ldl -lpthread -lm
 
 # --- audit ---------------------------------------------------------------
 check: all
@@ -90,9 +127,9 @@ check: all
 	    echo "   FAIL: static vulkan-1.dll import (must be LoadLibrary-only)"; exit 1; fi; \
 	done
 	@echo "== machine types"
-	@file vkcompute-arm64.exe vkcube-arm64.exe | grep -q 'Aarch64' || \
+	@file vkcompute-arm64.exe vkcube-arm64.exe vkladder-arm64.exe | grep -q 'Aarch64' || \
 	  { echo "FAIL: arm64 binaries are not Aarch64"; exit 1; }
-	@file vkcompute-x64.exe vkcube-x64.exe | grep -q 'x86-64' || \
+	@file vkcompute-x64.exe vkcube-x64.exe vkladder-x64.exe | grep -q 'x86-64' || \
 	  { echo "FAIL: x64 binaries are not x86-64"; exit 1; }
 	@echo "vktests: audit passed"
 
@@ -100,6 +137,6 @@ sha:
 	@shasum -a 256 $(BINS)
 
 clean:
-	rm -f $(BINS) $(BINS:.exe=.unstripped.exe)
+	rm -f $(BINS) $(BINS:.exe=.unstripped.exe) $(LINUX_BINS)
 
-.PHONY: all shaders check sha clean
+.PHONY: all shaders check sha clean linux

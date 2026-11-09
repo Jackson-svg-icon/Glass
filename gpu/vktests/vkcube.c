@@ -46,6 +46,29 @@
  *   --linger-ms N                        keep offscreen BOs live for diagnostics
  *   --log PATH                           override the log file location
  *
+ * Offscreen oracle options (Windows and Linux; see "offscreen oracle" below):
+ *   --linear                             render into a LINEAR host-visible
+ *                                         colour target and read it through its
+ *                                         mapping (row pitch honoured), no copy
+ *   --dump-rgba PATH                     write w*h*4 bytes of R,G,B,A; from the
+ *                                         linear target (implies --linear) or,
+ *                                         with --dump-via-copy, from the
+ *                                         vkCmdCopyImageToBuffer readback
+ *   --dump-raw PATH                      write the colour target's raw memory
+ *                                         (tiled unless --linear) as mapped;
+ *                                         skips the image-to-buffer copy
+ *   --scene cube|texquad|blit|texlinear  cube (default); texquad = vkd3d's
+ *                                         fallback-present shape (push
+ *                                         descriptor, immutable NEAREST
+ *                                         sampler, draw 3) over a 16x16
+ *                                         texture; blit = vkCmdBlitImage,
+ *                                         equal sizes, LINEAR; texlinear =
+ *                                         texquad with LINEAR+REPEAT at a 2.7
+ *                                         tile factor, uv outside 0..1
+ *
+ * Linux: the same source builds for AArch64 glibc (vkplat_posix.h). Only the
+ * offscreen modes exist there; Vulkan comes from dlopen("libvulkan.so.1").
+ *
  * Exit codes:
  *    0 ok
  *    2 vulkan-1.dll would not load
@@ -61,10 +84,16 @@
  *   12 vkAcquireNextImageKHR or vkQueuePresentKHR failed
  *   13 --frames requested but the loop ended early (window closed / lost)
  *   14 offscreen pixel validation failed
+ *   15 --linear/--scene target or source unsupported (format, tiling, memory)
+ *   16 a --dump-* file could not be written
  *   20 watchdog fired -- the frame loop hung
  */
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include "vkplat_posix.h"  /* first: defines _GNU_SOURCE and the Win32 names used */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -72,9 +101,14 @@
 #include <math.h>
 
 #include "vkmini.h"
+#ifdef _WIN32
 #include "vkfault.h"
+#endif
+#include "vksha256.h"
 #include "vkcube_vert.h"   /* static const uint32_t vkcube_vert_spv[] */
 #include "vkcube_frag.h"   /* static const uint32_t vkcube_frag_spv[] */
+#include "vktex_vert.h"    /* static const uint32_t vktex_vert_spv[] -- --scene texquad */
+#include "vktex_frag.h"    /* static const uint32_t vktex_frag_spv[] */
 
 #define MAX_SWAP_IMAGES 8
 
@@ -93,6 +127,15 @@ static void lg(const char *fmt, ...)
     if (g_log) { fputs(buf, g_log); fflush(g_log); }
 }
 
+#ifndef _WIN32
+static void open_log(const char *override_path)
+{
+    const char *path = override_path ? override_path : "/tmp/vkcube.log";
+    g_log = fopen(path, "w");
+    printf("log: %s%s\n", path, g_log ? "" : "  (COULD NOT OPEN)");
+    if (g_log) fprintf(g_log, "log: %s\n", path);
+}
+#else
 static void open_log(const char *override_path)
 {
     char path[MAX_PATH * 2];
@@ -118,8 +161,10 @@ static void open_log(const char *override_path)
     printf("log: %s%s\n", path, g_log ? "" : "  (COULD NOT OPEN)");
     if (g_log) fprintf(g_log, "log: %s\n", path);
 }
+#endif
 
 /* ---- timing / watchdog ------------------------------------------------- */
+#ifdef _WIN32
 static LARGE_INTEGER g_freq;
 static double now_ms(void)
 {
@@ -127,6 +172,9 @@ static double now_ms(void)
     QueryPerformanceCounter(&c);
     return (double)c.QuadPart * 1000.0 / (double)g_freq.QuadPart;
 }
+#else
+static double now_ms(void) { return vkplat_now_ms(); }
+#endif
 
 static DWORD g_watchdog_ms;
 enum watchdog_stage {
@@ -242,7 +290,9 @@ DECL(vkGetPhysicalDeviceQueueFamilyProperties);
 DECL(vkEnumerateDeviceExtensionProperties);
 DECL(vkCreateDevice); DECL(vkDestroyDevice); DECL(vkGetDeviceQueue);
 DECL(vkDeviceWaitIdle); DECL(vkQueueWaitIdle);
+#ifdef _WIN32
 DECL(vkCreateWin32SurfaceKHR); DECL(vkDestroySurfaceKHR);
+#endif
 DECL(vkGetPhysicalDeviceSurfaceSupportKHR);
 DECL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
 DECL(vkGetPhysicalDeviceSurfaceFormatsKHR);
@@ -272,9 +322,15 @@ DECL(vkBindBufferMemory); DECL(vkMapMemory); DECL(vkUnmapMemory);
 DECL(vkInvalidateMappedMemoryRanges);
 DECL(vkCmdCopyImageToBuffer); DECL(vkCmdClearColorImage);
 DECL(vkCmdPipelineBarrier);
+/* --linear / --dump-raw / --scene only (fetched only when one is asked for) */
+DECL(vkGetImageSubresourceLayout); DECL(vkGetPhysicalDeviceFormatProperties);
+DECL(vkGetPhysicalDeviceImageFormatProperties);
+DECL(vkCreateSampler); DECL(vkCmdBlitImage);
+DECL(vkCreateDescriptorSetLayout); DECL(vkCmdPushDescriptorSetKHR);
 #undef DECL
 
 /* ---- window ------------------------------------------------------------ */
+#ifdef _WIN32
 
 /* Report which window station and desktop this process is attached to.
  *
@@ -307,8 +363,10 @@ static void report_window_station(void)
 static HWND g_hwnd;
 static volatile int g_quit;
 static volatile int g_resized;
+#endif
 static volatile uint32_t g_win_w = 800, g_win_h = 600;
 
+#ifdef _WIN32
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     switch (msg) {
@@ -334,6 +392,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
     }
     return DefWindowProcA(h, msg, w, l);
 }
+#endif
 
 /* ---- swapchain --------------------------------------------------------- */
 struct swap {
@@ -597,6 +656,310 @@ static char classify(float r, float g, float b, float br, float bg, float bb)
     return ch[best];
 }
 
+/* ---- offscreen oracle --------------------------------------------------- *
+ *
+ * The Windows KMD and the stock M5 Linux kernel both refuse the compute job
+ * that vkCmdCopyImageToBuffer becomes on Honeykrisp (G17G runs it as a texel
+ * fetch, which needs the sampler heap). So the oracle paths avoid it:
+ *
+ *   --dump-raw   the tiled colour target's bytes, read through its own memory
+ *                mapping after the fence. Byte equality of this file between
+ *                Linux and Windows on one Mesa commit is the oracle. Run with
+ *                ASAHI_MESA_DEBUG=nocompress so the layout is plain tiling; the
+ *                variable is echoed into the log.
+ *   --linear     render straight into a LINEAR host-visible target and read it
+ *                row by row (rowPitch from vkGetImageSubresourceLayout). This
+ *                also answers whether Honeykrisp can render linear on M5.
+ *   --dump-via-copy  the original image-to-buffer copy, kept as a named variant
+ *                so a slot shows what that copy does.
+ *
+ * --scene texquad and --scene blit are sampled draws (a texture through a
+ * sampler; vk_meta's blit), each checked against a CPU-computed image. Their
+ * sources are LINEAR host-written images, so no GPU copy is needed to fill them.
+ */
+enum { SCENE_CUBE = 0, SCENE_TEXQUAD = 1, SCENE_BLIT = 2, SCENE_TEXLINEAR = 3 };
+static const char *const g_scene_names[] = { "cube", "texquad", "blit", "texlinear" };
+#define SCENE_SAMPLES(s) ((s) == SCENE_TEXQUAD || (s) == SCENE_TEXLINEAR)
+/* texlinear: a non-integer tile factor with uv running outside 0..1. */
+#define TEXLINEAR_SCALE  2.7f
+#define TEXLINEAR_OFFSET (-0.35f)
+static struct {
+    int linear;            /* LINEAR host-visible colour target, CPU readback */
+    int via_copy;          /* --dump-via-copy: readback through the copy */
+    int scene;
+    const char *dump_rgba;
+    const char *dump_raw;
+} g_off;
+
+#define TEX_DIM 16u
+
+/* 16x16 RGBA8 texture for --scene texquad: every texel distinct per channel. */
+static void tex_texel(uint32_t i, uint32_t j, uint8_t rgba[4])
+{
+    rgba[0] = (uint8_t)(i * 17u);
+    rgba[1] = (uint8_t)(j * 17u);
+    rgba[2] = ((i ^ j) & 1u) ? 0xF0 : 0x30;
+    rgba[3] = 0xFF;
+}
+
+/* --scene blit source, in R,G,B,A order before any BGRA swizzle. */
+static void blit_texel(uint32_t x, uint32_t y, uint8_t rgba[4])
+{
+    rgba[0] = (uint8_t)x;
+    rgba[1] = (uint8_t)y;
+    rgba[2] = (uint8_t)(x ^ y ^ 0x5A);
+    rgba[3] = 0xFF;
+}
+
+static int format_is_bgra(uint32_t f)
+{
+    return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+static int write_dump(const char *what, const char *path, const void *data, size_t n)
+{
+    char hex[65];
+    vksha256_hex(data, n, hex);
+    FILE *f = fopen(path, "wb");
+    size_t wrote = f ? fwrite(data, 1, n, f) : 0;
+    int ok = f && wrote == n;
+    if (f && fclose(f) != 0) ok = 0;
+    lg("DUMP_%s path=%s bytes=%llu sha256=%s status=%s\n", what, path,
+       (unsigned long long)n, hex, ok ? "written" : "WRITE_FAILED");
+    return ok ? 0 : 16;
+}
+
+/* A LINEAR, host-visible, host-written image (PREINITIALIZED). The caller
+ * fills it through *mapped (row pitch *pitch) before submitting. */
+static int make_host_image(VkPhysicalDevice pd, uint32_t format, uint32_t w, uint32_t h,
+                           uint32_t usage, uint32_t need_feature, const char *what,
+                           VkImage *img, VkDeviceMemory *mem, uint8_t **mapped,
+                           VkDeviceSize *pitch)
+{
+    VkFormatProperties fp;
+    VkImageFormatProperties ifp;
+    memset(&fp, 0, sizeof fp);
+    memset(&ifp, 0, sizeof ifp);
+    pfn_vkGetPhysicalDeviceFormatProperties(pd, format, &fp);
+    if ((fp.linearTilingFeatures & need_feature) != need_feature) {
+        lg("UNSUPPORTED: %s format=%u LINEAR lacks feature 0x%x (linearTilingFeatures=0x%x)\n",
+           what, format, need_feature, fp.linearTilingFeatures);
+        return 15;
+    }
+    VkResult r = pfn_vkGetPhysicalDeviceImageFormatProperties(pd, format, VK_IMAGE_TYPE_2D,
+                                                              VK_IMAGE_TILING_LINEAR, usage, 0, &ifp);
+    if (r != VK_SUCCESS || ifp.maxExtent.width < w || ifp.maxExtent.height < h) {
+        lg("UNSUPPORTED: %s format=%u LINEAR usage=0x%x -> %s (max %ux%u)\n",
+           what, format, usage, vkres(r), ifp.maxExtent.width, ifp.maxExtent.height);
+        return 15;
+    }
+    VkImageCreateInfo ici;
+    memset(&ici, 0, sizeof ici);
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent.width = w; ici.extent.height = h; ici.extent.depth = 1;
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_LINEAR;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    r = pfn_vkCreateImage(g_dev, &ici, NULL, img);
+    if (r != VK_SUCCESS) { lg("FAIL: %s vkCreateImage -> %s\n", what, vkres(r)); return 15; }
+    VkMemoryRequirements mr;
+    memset(&mr, 0, sizeof mr);
+    pfn_vkGetImageMemoryRequirements(g_dev, *img, &mr);
+    uint32_t mt = find_memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mt == 0xFFFFFFFFu) {
+        lg("UNSUPPORTED: %s has no HOST_VISIBLE|HOST_COHERENT memory type (bits 0x%x)\n",
+           what, mr.memoryTypeBits);
+        return 15;
+    }
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof mai);
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mt;
+    r = pfn_vkAllocateMemory(g_dev, &mai, NULL, mem);
+    if (r != VK_SUCCESS) { lg("FAIL: %s vkAllocateMemory -> %s\n", what, vkres(r)); return 15; }
+    r = pfn_vkBindImageMemory(g_dev, *img, *mem, 0);
+    if (r != VK_SUCCESS) { lg("FAIL: %s vkBindImageMemory -> %s\n", what, vkres(r)); return 15; }
+    VkImageSubresource isr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+    VkSubresourceLayout sl;
+    memset(&sl, 0, sizeof sl);
+    pfn_vkGetImageSubresourceLayout(g_dev, *img, &isr, &sl);
+    uint8_t *base = NULL;
+    r = pfn_vkMapMemory(g_dev, *mem, 0, VK_WHOLE_SIZE, 0, (void **)&base);
+    if (r != VK_SUCCESS) { lg("FAIL: %s vkMapMemory -> %s\n", what, vkres(r)); return 15; }
+    *mapped = base + sl.offset;
+    *pitch = sl.rowPitch;
+    lg("%s: LINEAR %ux%u format=%u offset=%llu rowPitch=%llu size=%llu memtype=%u\n",
+       what, w, h, format, (unsigned long long)sl.offset, (unsigned long long)sl.rowPitch,
+       (unsigned long long)sl.size, mt);
+    return 0;
+}
+
+/* The --scene texquad|texlinear pipeline, in vkd3d-proton's fallback-present
+ * descriptor shape: set 0 binding 0 is a COMBINED_IMAGE_SAMPLER in a
+ * PUSH_DESCRIPTOR set layout whose sampler is IMMUTABLE; the image is written
+ * with vkCmdPushDescriptorSetKHR (sampler = VK_NULL_HANDLE). Fullscreen
+ * triangle, vkCmdDraw(3), uv scale/offset as a vertex push constant. */
+static int make_texquad_pipeline(VkRenderPass rp, VkSampler immutable_sampler,
+                                 VkDescriptorSetLayout *dsl_out,
+                                 VkPipelineLayout *pl_out, VkPipeline *pipe_out)
+{
+    VkResult r;
+    VkShaderModule vs = 0, fs = 0;
+    VkShaderModuleCreateInfo smci;
+    memset(&smci, 0, sizeof smci);
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = sizeof vktex_vert_spv;
+    smci.pCode = vktex_vert_spv;
+    r = pfn_vkCreateShaderModule(g_dev, &smci, NULL, &vs);
+    if (r != VK_SUCCESS) { lg("FAIL: texquad vert module -> %s\n", vkres(r)); return 10; }
+    smci.codeSize = sizeof vktex_frag_spv;
+    smci.pCode = vktex_frag_spv;
+    r = pfn_vkCreateShaderModule(g_dev, &smci, NULL, &fs);
+    if (r != VK_SUCCESS) { lg("FAIL: texquad frag module -> %s\n", vkres(r)); return 10; }
+
+    VkDescriptorSetLayoutBinding b;
+    memset(&b, 0, sizeof b);
+    b.binding = 0;
+    b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    b.descriptorCount = 1;
+    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    b.pImmutableSamplers = &immutable_sampler;
+    VkDescriptorSetLayoutCreateInfo dslci;
+    memset(&dslci, 0, sizeof dslci);
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    dslci.bindingCount = 1;
+    dslci.pBindings = &b;
+    r = pfn_vkCreateDescriptorSetLayout(g_dev, &dslci, NULL, dsl_out);
+    if (r != VK_SUCCESS) { lg("FAIL: texquad descriptor set layout -> %s\n", vkres(r)); return 10; }
+
+    VkPushConstantRange pcr;
+    pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pcr.offset = 0;
+    pcr.size = 4 * sizeof(float);
+    VkPipelineLayoutCreateInfo plci;
+    memset(&plci, 0, sizeof plci);
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = dsl_out;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    r = pfn_vkCreatePipelineLayout(g_dev, &plci, NULL, pl_out);
+    if (r != VK_SUCCESS) { lg("FAIL: texquad pipeline layout -> %s\n", vkres(r)); return 10; }
+
+    VkPipelineShaderStageCreateInfo stages[2];
+    memset(stages, 0, sizeof stages);
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vi;
+    memset(&vi, 0, sizeof vi);
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia;
+    memset(&ia, 0, sizeof ia);
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp;
+    memset(&vp, 0, sizeof vp);
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs;
+    memset(&rs, 0, sizeof rs);
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms;
+    memset(&ms, 0, sizeof ms);
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.minSampleShading = 1.0f;
+    VkPipelineColorBlendAttachmentState cba;
+    memset(&cba, 0, sizeof cba);
+    cba.colorWriteMask = VK_COLOR_COMPONENT_RGBA_BITS;
+    VkPipelineColorBlendStateCreateInfo cb;
+    memset(&cb, 0, sizeof cb);
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.logicOp = VK_LOGIC_OP_COPY;
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    uint32_t dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo ds;
+    memset(&ds, 0, sizeof ds);
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    ds.dynamicStateCount = 2;
+    ds.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo gpci;
+    memset(&gpci, 0, sizeof gpci);
+    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &ia;
+    gpci.pViewportState = &vp;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pColorBlendState = &cb;
+    gpci.pDynamicState = &ds;
+    gpci.layout = *pl_out;
+    gpci.renderPass = rp;
+    gpci.basePipelineIndex = -1;
+    r = pfn_vkCreateGraphicsPipelines(g_dev, 0, 1, &gpci, NULL, pipe_out);
+    if (r != VK_SUCCESS) { lg("FAIL: texquad pipeline -> %s\n", vkres(r)); return 10; }
+    lg("texquad pipeline: created (push-descriptor set, immutable sampler, draw 3)\n");
+    return 0;
+}
+
+/* CPU reference for --scene texlinear: Vulkan bilinear filtering with REPEAT
+ * on the 16x16 texture, at uv = ((x+0.5)/w, (y+0.5)/h) * scale + offset,
+ * computed in double and rounded to nearest for the UNORM8 target. The GPU
+ * may quantise the filter weights; the pass bar is 1 LSB per channel. */
+static void texlinear_reference(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                int bilinear, uint8_t out[4])
+{
+    double u = ((x + 0.5) / w * TEXLINEAR_SCALE + TEXLINEAR_OFFSET) * TEX_DIM - 0.5;
+    double v = ((y + 0.5) / h * TEXLINEAR_SCALE + TEXLINEAR_OFFSET) * TEX_DIM - 0.5;
+    if (!bilinear) {
+        /* NEAREST of the same coordinates: what a filter-less sampler gives. */
+        long i = (long)floor(u + 0.5), j = (long)floor(v + 0.5);
+        uint8_t t[4];
+        tex_texel((uint32_t)(((i % (long)TEX_DIM) + TEX_DIM) % TEX_DIM),
+                  (uint32_t)(((j % (long)TEX_DIM) + TEX_DIM) % TEX_DIM), t);
+        memcpy(out, t, 4);
+        return;
+    }
+    long i0 = (long)floor(u), j0 = (long)floor(v);
+    double a = u - (double)i0, b = v - (double)j0;
+    uint8_t t00[4], t10[4], t01[4], t11[4];
+    uint32_t ia = (uint32_t)(((i0 % (long)TEX_DIM) + TEX_DIM) % TEX_DIM);
+    uint32_t ib = (ia + 1) % TEX_DIM;
+    uint32_t ja = (uint32_t)(((j0 % (long)TEX_DIM) + TEX_DIM) % TEX_DIM);
+    uint32_t jb = (ja + 1) % TEX_DIM;
+    tex_texel(ia, ja, t00); tex_texel(ib, ja, t10);
+    tex_texel(ia, jb, t01); tex_texel(ib, jb, t11);
+    for (int c = 0; c < 4; c++) {
+        double val = (1 - a) * (1 - b) * t00[c] + a * (1 - b) * t10[c] +
+                     (1 - a) * b * t01[c] + a * b * t11[c];
+        long q = (long)floor(val + 0.5);
+        out[c] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
+    }
+}
+
 static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
                             VkPipeline pipe, VkPipelineLayout pl,
                             uint32_t format, uint32_t w, uint32_t h,
@@ -610,6 +973,42 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
 
     pfn_vkGetPhysicalDeviceMemoryProperties(pd, &g_memprops);
 
+    const int linear = g_off.linear;
+    const int scene = g_off.scene;
+    if (linear || g_off.dump_raw || scene != SCENE_CUBE) {
+        const char *env = getenv("ASAHI_MESA_DEBUG");
+        lg("offscreen oracle: scene=%s target=%s dump_rgba=%s dump_raw=%s via_copy=%d "
+           "ASAHI_MESA_DEBUG=%s\n", g_scene_names[scene], linear ? "LINEAR" : "OPTIMAL",
+           g_off.dump_rgba ? g_off.dump_rgba : "-", g_off.dump_raw ? g_off.dump_raw : "-",
+           g_off.via_copy, env ? env : "(unset: Honeykrisp may compress the target)");
+    }
+    if (linear) {
+        /* Fail cleanly, with the reason, when the target cannot exist. */
+        VkFormatProperties fp;
+        VkImageFormatProperties ifp;
+        uint32_t need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                        (scene == SCENE_BLIT ? VK_FORMAT_FEATURE_BLIT_DST_BIT : 0);
+        uint32_t usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         (scene == SCENE_BLIT ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
+        memset(&fp, 0, sizeof fp);
+        memset(&ifp, 0, sizeof ifp);
+        pfn_vkGetPhysicalDeviceFormatProperties(pd, format, &fp);
+        VkResult fr = pfn_vkGetPhysicalDeviceImageFormatProperties(
+            pd, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, usage, 0, &ifp);
+        lg("linear target query: format=%u linearTilingFeatures=0x%x need=0x%x "
+           "imageFormatProperties(usage=0x%x)=%s max=%ux%u\n", format,
+           fp.linearTilingFeatures, need, usage, vkres(fr),
+           ifp.maxExtent.width, ifp.maxExtent.height);
+        if ((fp.linearTilingFeatures & need) != need || fr != VK_SUCCESS ||
+            ifp.maxExtent.width < w || ifp.maxExtent.height < h) {
+            lg("LINEAR_TARGET=UNSUPPORTED format=%u reason=%s\n", format,
+               (fp.linearTilingFeatures & need) != need ? "format-features" :
+               fr != VK_SUCCESS ? "image-format-properties" : "extent");
+            lg("OFFSCREEN_RESULT=UNSUPPORTED exit=15\n");
+            return 15;
+        }
+    }
+
     /* render pass: identical to the presentation one except finalLayout */
     VkAttachmentDescription att;
     memset(&att, 0, sizeof att);
@@ -620,7 +1019,8 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    /* Host access to a linear image is defined only in GENERAL. */
+    att.finalLayout = linear ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     VkSubpassDescription sub;
     memset(&sub, 0, sizeof sub);
@@ -648,10 +1048,13 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     ici2.mipLevels = 1;
     ici2.arrayLayers = 1;
     ici2.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici2.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici2.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+    ici2.tiling = linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+    ici2.usage = linear ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT :
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                  (meta_clear ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
+    if (scene == SCENE_BLIT)
+        ici2.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ici2.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici2.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage img = 0;
@@ -661,8 +1064,23 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     VkMemoryRequirements mr;
     memset(&mr, 0, sizeof mr);
     pfn_vkGetImageMemoryRequirements(g_dev, img, &mr);
-    uint32_t mt = find_memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    uint32_t mt;
+    if (linear || g_off.dump_raw) {
+        /* The CPU reads this image through its own mapping. */
+        mt = find_memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        if (mt == 0xFFFFFFFFu)
+            mt = find_memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        if (mt == 0xFFFFFFFFu) {
+            lg("UNSUPPORTED: no HOST_VISIBLE memory type for the colour target (bits 0x%x)\n",
+               mr.memoryTypeBits);
+            lg("OFFSCREEN_RESULT=UNSUPPORTED exit=15\n");
+            return 15;
+        }
+    } else {
+    mt = find_memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt == 0xFFFFFFFFu) mt = find_memtype(mr.memoryTypeBits, 0);
+    }
     if (mt == 0xFFFFFFFFu) { lg("FAIL: no memory type for the offscreen image\n"); return 9; }
     VkMemoryAllocateInfo mai;
     memset(&mai, 0, sizeof mai);
@@ -726,6 +1144,79 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     r = pfn_vkBindBufferMemory(g_dev, rb, rmem, 0);
     if (r != VK_SUCCESS) { lg("FAIL: vkBindBufferMemory -> %s\n", vkres(r)); return 9; }
 
+    /* --scene sources: LINEAR host-written images, so no GPU copy fills them */
+    VkImage src_img = 0;
+    VkDeviceMemory src_mem = 0;
+    VkPipeline tex_pipe = 0;
+    VkPipelineLayout tex_pl = 0;
+    VkImageView tex_view = 0;
+    if (SCENE_SAMPLES(scene)) {
+        uint8_t *texels = NULL;
+        VkDeviceSize pitch = 0;
+        VkDescriptorSetLayout dsl = 0;
+        const int bilinear = scene == SCENE_TEXLINEAR;
+        int rc = make_host_image(pd, VK_FORMAT_R8G8B8A8_UNORM, TEX_DIM, TEX_DIM,
+                                 VK_IMAGE_USAGE_SAMPLED_BIT,
+                                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                 (bilinear ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0),
+                                 "probe texture", &src_img, &src_mem, &texels, &pitch);
+        if (rc) { lg("PROBE_RESULT scene=%s status=UNSUPPORTED\n", g_scene_names[scene]); return rc; }
+        for (uint32_t j = 0; j < TEX_DIM; j++)
+            for (uint32_t i = 0; i < TEX_DIM; i++)
+                tex_texel(i, j, texels + j * pitch + i * 4);
+        pfn_vkUnmapMemory(g_dev, src_mem);
+
+        VkImageViewCreateInfo tvci;
+        memset(&tvci, 0, sizeof tvci);
+        tvci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        tvci.image = src_img;
+        tvci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        tvci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        tvci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        tvci.subresourceRange.levelCount = 1;
+        tvci.subresourceRange.layerCount = 1;
+        r = pfn_vkCreateImageView(g_dev, &tvci, NULL, &tex_view);
+        if (r != VK_SUCCESS) { lg("FAIL: texture view -> %s\n", vkres(r)); return 10; }
+
+        /* texquad: NEAREST/CLAMP at an integer 16x magnification.
+         * texlinear: LINEAR/REPEAT at a 2.7 tile factor, uv outside 0..1. */
+        VkSamplerCreateInfo sci;
+        memset(&sci, 0, sizeof sci);
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = bilinear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sci.minFilter = bilinear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = bilinear ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = sci.addressModeU;
+        sci.addressModeW = sci.addressModeU;
+        sci.compareOp = VK_COMPARE_OP_NEVER;
+        sci.maxLod = 0.0f;
+        sci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        VkSampler sampler = 0;
+        r = pfn_vkCreateSampler(g_dev, &sci, NULL, &sampler);
+        if (r != VK_SUCCESS) { lg("FAIL: vkCreateSampler -> %s\n", vkres(r)); return 10; }
+        lg("probe sampler: immutable, %s, %s\n", bilinear ? "LINEAR" : "NEAREST",
+           bilinear ? "REPEAT" : "CLAMP_TO_EDGE");
+
+        rc = make_texquad_pipeline(rp, sampler, &dsl, &tex_pl, &tex_pipe);
+        if (rc) return rc;
+    } else if (scene == SCENE_BLIT) {
+        uint8_t *texels = NULL;
+        VkDeviceSize pitch = 0;
+        int rc = make_host_image(pd, format, w, h, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                 VK_FORMAT_FEATURE_BLIT_SRC_BIT, "blit source",
+                                 &src_img, &src_mem, &texels, &pitch);
+        if (rc) { lg("PROBE_RESULT scene=blit status=UNSUPPORTED\n"); return rc; }
+        int bgr0 = format_is_bgra(format);
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                uint8_t c[4], *p = texels + y * pitch + (size_t)x * 4;
+                blit_texel(x, y, c);
+                p[0] = c[bgr0 ? 2 : 0]; p[1] = c[1]; p[2] = c[bgr0 ? 0 : 2]; p[3] = c[3];
+            }
+        pfn_vkUnmapMemory(g_dev, src_mem);
+    }
+
     /* command buffer */
     VkCommandPoolCreateInfo cpci;
     memset(&cpci, 0, sizeof cpci);
@@ -751,7 +1242,64 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     r = pfn_vkBeginCommandBuffer(cb, &cbbi);
     if (r != VK_SUCCESS) { lg("FAIL: offscreen vkBeginCommandBuffer -> %s\n", vkres(r)); return 11; }
 
-    if (meta_clear) {
+    if (scene != SCENE_CUBE) {
+        /* Host-written source -> sampled (texquad) or blit source. */
+        VkImageMemoryBarrier sb;
+        memset(&sb, 0, sizeof sb);
+        sb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        sb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        sb.dstAccessMask = SCENE_SAMPLES(scene) ? VK_ACCESS_SHADER_READ_BIT
+                                                  : VK_ACCESS_TRANSFER_READ_BIT;
+        sb.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+        sb.newLayout = SCENE_SAMPLES(scene) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        sb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        sb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        sb.image = src_img;
+        sb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        sb.subresourceRange.levelCount = 1;
+        sb.subresourceRange.layerCount = 1;
+        pfn_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT,
+                                 SCENE_SAMPLES(scene) ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                                                        : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 0, NULL, 1, &sb);
+    }
+
+    if (scene == SCENE_BLIT && !meta_clear) {
+        VkImageMemoryBarrier db;
+        memset(&db, 0, sizeof db);
+        db.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        db.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        db.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        db.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        db.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        db.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        db.image = img;
+        db.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        db.subresourceRange.levelCount = 1;
+        db.subresourceRange.layerCount = 1;
+        pfn_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &db);
+
+        /* Equal extents, same format, NEAREST: what vkd3d's present issues. */
+        VkImageBlit blit;
+        memset(&blit, 0, sizeof blit);
+        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.srcSubresource.layerCount = 1;
+        blit.srcOffsets[1].x = (int32_t)w; blit.srcOffsets[1].y = (int32_t)h; blit.srcOffsets[1].z = 1;
+        blit.dstSubresource = blit.srcSubresource;
+        blit.dstOffsets[1] = blit.srcOffsets[1];
+        pfn_vkCmdBlitImage(cb, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+        db.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        db.dstAccessMask = linear ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+        db.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        db.newLayout = linear ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        pfn_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 linear ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 0, NULL, 1, &db);
+    } else if (meta_clear) {
         VkImageMemoryBarrier barrier;
         VkClearColorValue clear;
 
@@ -811,6 +1359,29 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
         pfn_vkCmdSetViewport(cb, 0, 1, &vpt);
         pfn_vkCmdSetScissor(cb, 0, 1, &sc);
 
+        if (SCENE_SAMPLES(scene)) {
+            /* vkd3d's fallback present: push the image, sampler immutable. */
+            VkDescriptorImageInfo dii;
+            dii.sampler = 0;   /* VK_NULL_HANDLE: the layout's immutable sampler */
+            dii.imageView = tex_view;
+            dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            VkWriteDescriptorSet wds;
+            memset(&wds, 0, sizeof wds);
+            wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wds.dstBinding = 0;
+            wds.descriptorCount = 1;
+            wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wds.pImageInfo = &dii;
+            float uvx[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
+            if (scene == SCENE_TEXLINEAR) {
+                uvx[0] = uvx[1] = TEXLINEAR_SCALE;
+                uvx[2] = uvx[3] = TEXLINEAR_OFFSET;
+            }
+            pfn_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tex_pipe);
+            pfn_vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tex_pl, 0, 1, &wds);
+            pfn_vkCmdPushConstants(cb, tex_pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof uvx, uvx);
+            pfn_vkCmdDraw(cb, 3, 1, 0, 0);
+        } else {
         /* A fixed, deliberately off-axis orientation so three faces are visible;
          * a face-on cube would prove far less. */
         float proj[16], viewm[16], ry[16], rx[16], m1[16], m2[16], mvp[16];
@@ -828,10 +1399,30 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
         pfn_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         pfn_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof mvp, mvp);
         pfn_vkCmdDraw(cb, 36, 1, 0, 0);
+        }
         pfn_vkCmdEndRenderPass(cb);
+
+        if (linear) {
+            /* Colour writes -> host reads of the linear target. */
+            VkImageMemoryBarrier hb;
+            memset(&hb, 0, sizeof hb);
+            hb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            hb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            hb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            hb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            hb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            hb.image = img;
+            hb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            hb.subresourceRange.levelCount = 1;
+            hb.subresourceRange.layerCount = 1;
+            pfn_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 0, NULL, 1, &hb);
+        }
     }
 
-    if (!no_readback && !split_readback) {
+    if (!no_readback && !split_readback && !linear) {
         VkBufferImageCopy bic;
         memset(&bic, 0, sizeof bic);
         bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -858,12 +1449,23 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
+    const int oracle = linear || g_off.dump_raw || g_off.dump_rgba || scene != SCENE_CUBE;
     double t_sub = now_ms();
     r = pfn_vkQueueSubmit(queue, 1, &si, fence);
-    if (r != VK_SUCCESS) { lg("FAIL: offscreen vkQueueSubmit -> %s\n", vkres(r)); return 11; }
+    if (r != VK_SUCCESS) {
+        lg("FAIL: offscreen vkQueueSubmit -> %s\n", vkres(r));
+        if (oracle)
+            lg("PROBE_RESULT scene=%s target=%s status=REFUSED stage=submit vkresult=%s\n",
+               g_scene_names[scene], linear ? "linear" : "tiled", vkres(r));
+        return 11;
+    }
     r = pfn_vkWaitForFences(g_dev, 1, &fence, 1, 10000000000ULL);
     if (r != VK_SUCCESS) {
         lg("FAIL: offscreen fence -> %s (GPU hang or lost submission)\n", vkres(r));
+        if (oracle)
+            lg("PROBE_RESULT scene=%s target=%s status=%s stage=fence vkresult=%s\n",
+               g_scene_names[scene], linear ? "linear" : "tiled",
+               r == VK_TIMEOUT ? "TIMEOUT" : "REFUSED", vkres(r));
         return 11;
     }
     lg("offscreen %s%s: submitted and completed in %.2f ms\n",
@@ -872,7 +1474,7 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
        (split_readback ? " (before split copy)" : "/copy"),
        now_ms() - t_sub);
 
-    if (!no_readback && split_readback) {
+    if (!no_readback && split_readback && !linear) {
         VkCommandBuffer copy_cb = NULL;
         VkBufferImageCopy bic;
 
@@ -989,15 +1591,91 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     }
 
     int fail = 0;
-    if (no_readback) {
+    int dump_rc = 0;
+    if (g_off.dump_raw) {
+        /* The oracle: the colour target exactly as it sits in memory. */
+        uint32_t flags = g_memprops.memoryTypes[image_memory_type].propertyFlags;
+        VkImageSubresource isr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+        VkSubresourceLayout sl;
+        uint8_t *raw = NULL;
+        memset(&sl, 0, sizeof sl);
+        pfn_vkGetImageSubresourceLayout(g_dev, img, &isr, &sl);
+        lg("raw target: tiling=%s format=%u extent=%ux%u usage=0x%x memory_type=%u flags=0x%x "
+           "allocation=%llu layout(offset=%llu size=%llu rowPitch=%llu arrayPitch=%llu)%s\n",
+           linear ? "LINEAR" : "OPTIMAL", format, w, h, ici2.usage, image_memory_type, flags,
+           (unsigned long long)image_memory_size, (unsigned long long)sl.offset,
+           (unsigned long long)sl.size, (unsigned long long)sl.rowPitch,
+           (unsigned long long)sl.arrayPitch,
+           linear ? "" : " [OPTIMAL: values as Mesa reports them; Vulkan leaves them undefined]");
+        r = pfn_vkMapMemory(g_dev, imem, 0, image_memory_size, 0, (void **)&raw);
+        if (r != VK_SUCCESS) {
+            lg("FAIL: --dump-raw vkMapMemory -> %s\n", vkres(r));
+            dump_rc = 16;
+        } else {
+            if ((flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+                VkMappedMemoryRange mapped;
+                memset(&mapped, 0, sizeof mapped);
+                mapped.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                mapped.memory = imem;
+                mapped.size = VK_WHOLE_SIZE;
+                pfn_vkInvalidateMappedMemoryRanges(g_dev, 1, &mapped);
+            }
+            dump_rc = write_dump(linear ? "RAW_LINEAR" : "RAW_TILED", g_off.dump_raw,
+                                 raw, (size_t)image_memory_size);
+            pfn_vkUnmapMemory(g_dev, imem);
+        }
+    }
+
+    /* --linear: the pixels come straight from the target's mapping. */
+    uint8_t *linear_px = NULL;
+    if (linear) {
+        uint32_t flags = g_memprops.memoryTypes[image_memory_type].propertyFlags;
+        VkImageSubresource isr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+        VkSubresourceLayout sl;
+        uint8_t *base = NULL;
+        memset(&sl, 0, sizeof sl);
+        pfn_vkGetImageSubresourceLayout(g_dev, img, &isr, &sl);
+        lg("linear target: offset=%llu rowPitch=%llu size=%llu (tight row %u bytes)\n",
+           (unsigned long long)sl.offset, (unsigned long long)sl.rowPitch,
+           (unsigned long long)sl.size, w * 4u);
+        if (sl.rowPitch < (VkDeviceSize)w * 4u ||
+            sl.offset + sl.rowPitch * (h - 1) + (VkDeviceSize)w * 4u > image_memory_size) {
+            lg("FAIL: linear layout does not fit the allocation (%llu bytes)\n",
+               (unsigned long long)image_memory_size);
+            return 11;
+        }
+        r = pfn_vkMapMemory(g_dev, imem, 0, VK_WHOLE_SIZE, 0, (void **)&base);
+        if (r != VK_SUCCESS) { lg("FAIL: linear target vkMapMemory -> %s\n", vkres(r)); return 11; }
+        if ((flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+            VkMappedMemoryRange mapped;
+            memset(&mapped, 0, sizeof mapped);
+            mapped.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            mapped.memory = imem;
+            mapped.size = VK_WHOLE_SIZE;
+            pfn_vkInvalidateMappedMemoryRanges(g_dev, 1, &mapped);
+        }
+        linear_px = (uint8_t *)malloc((size_t)w * h * 4);
+        if (!linear_px) { lg("FAIL: out of memory\n"); return 11; }
+        for (uint32_t y = 0; y < h; y++)
+            memcpy(linear_px + (size_t)y * w * 4, base + sl.offset + sl.rowPitch * y,
+                   (size_t)w * 4);
+        pfn_vkUnmapMemory(g_dev, imem);
+    }
+
+    if (no_readback && !linear) {
         lg("PASS: image work completed without an image-to-buffer copy.\n");
+        if (scene != SCENE_CUBE)
+            lg("PROBE_RESULT scene=%s target=tiled status=ADMITTED (no CPU readback; "
+               "detile the raw dump on the host)\n", g_scene_names[scene]);
         goto offscreen_cleanup;
     }
 
     /* --- inspect the pixels --- */
-    uint8_t *px = NULL;
+    uint8_t *px = linear_px;
+    if (!linear) {
     r = pfn_vkMapMemory(g_dev, rmem, 0, VK_WHOLE_SIZE, 0, (void **)&px);
     if (r != VK_SUCCESS) { lg("FAIL: vkMapMemory(readback) -> %s\n", vkres(r)); return 11; }
+    }
 
     /* BGRA vs RGBA byte order depends on the format we rendered to. */
     int bgr = (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB);
@@ -1006,7 +1684,88 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     #define PG(x, y) (PX(x, y, 1) / 255.0f)
     #define PB(x, y) (PX(x, y, bgr ? 0 : 2) / 255.0f)
 
-    if (meta_clear) {
+    if (g_off.dump_rgba) {
+        size_t n = (size_t)w * h * 4;
+        uint8_t *rgba = (uint8_t *)malloc(n);
+        if (!rgba) { lg("FAIL: out of memory\n"); return 11; }
+        for (size_t i = 0; i < n; i += 4) {
+            rgba[i + 0] = px[i + (bgr ? 2 : 0)];
+            rgba[i + 1] = px[i + 1];
+            rgba[i + 2] = px[i + (bgr ? 0 : 2)];
+            rgba[i + 3] = px[i + 3];
+        }
+        int rc = write_dump(linear ? "RGBA_LINEAR" : "RGBA_COPY", g_off.dump_rgba, rgba, n);
+        if (rc) dump_rc = rc;
+        free(rgba);
+    }
+
+    if (scene != SCENE_CUBE && !meta_clear) {
+        /* CPU-computed oracle for the sampled-draw probes. texquad and blit
+         * must match exactly; texlinear within 1 LSB of the bilinear+repeat
+         * reference, and it must NOT simply equal its NEAREST counterpart. */
+        const int tol = scene == SCENE_TEXLINEAR ? 1 : 0;
+        size_t correct = 0, wrong = 0, exact = 0, equal_nearest = 0;
+        size_t hist[4] = {0, 0, 0, 0};   /* max |d| per pixel: 0, 1, 2..4, >4 */
+        long first_x = -1, first_y = -1;
+        uint8_t got0[4] = {0, 0, 0, 0}, want0[4] = {0, 0, 0, 0};
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                uint8_t want[4], got[4], nearest[4];
+                if (scene == SCENE_TEXQUAD)
+                    tex_texel((uint32_t)floor((x + 0.5) * TEX_DIM / w),
+                              (uint32_t)floor((y + 0.5) * TEX_DIM / h), want);
+                else if (scene == SCENE_TEXLINEAR)
+                    texlinear_reference(x, y, w, h, 1, want);
+                else
+                    blit_texel(x, y, want);
+                got[0] = PX(x, y, bgr ? 2 : 0);
+                got[1] = PX(x, y, 1);
+                got[2] = PX(x, y, bgr ? 0 : 2);
+                got[3] = PX(x, y, 3);
+                int maxd = 0;
+                for (int c = 0; c < 4; c++) {
+                    int d = abs((int)got[c] - (int)want[c]);
+                    if (d > maxd) maxd = d;
+                }
+                hist[maxd == 0 ? 0 : maxd == 1 ? 1 : maxd <= 4 ? 2 : 3]++;
+                if (maxd == 0) exact++;
+                if (scene == SCENE_TEXLINEAR) {
+                    texlinear_reference(x, y, w, h, 0, nearest);
+                    if (memcmp(got, nearest, 4) == 0) equal_nearest++;
+                }
+                if (maxd <= tol) {
+                    correct++;
+                } else {
+                    if (wrong == 0) {
+                        first_x = x; first_y = y;
+                        memcpy(got0, got, 4); memcpy(want0, want, 4);
+                    }
+                    wrong++;
+                }
+            }
+        if (wrong)
+            lg("first wrong pixel (%ld,%ld): got %02x%02x%02x%02x want %02x%02x%02x%02x (RGBA)\n",
+               first_x, first_y, got0[0], got0[1], got0[2], got0[3],
+               want0[0], want0[1], want0[2], want0[3]);
+        lg("probe error histogram (max |d| per pixel): 0=%llu 1=%llu 2..4=%llu >4=%llu\n",
+           (unsigned long long)hist[0], (unsigned long long)hist[1],
+           (unsigned long long)hist[2], (unsigned long long)hist[3]);
+        int ok = wrong == 0;
+        if (scene == SCENE_TEXLINEAR) {
+            /* A sampler that ignored LINEAR/REPEAT would land on NEAREST. */
+            int filtered = equal_nearest < (size_t)w * h / 2;
+            lg("texlinear: equal_to_nearest=%llu/%llu filter_active=%s (scale %.2f offset %.2f)\n",
+               (unsigned long long)equal_nearest, (unsigned long long)((size_t)w * h),
+               filtered ? "yes" : "NO", (double)TEXLINEAR_SCALE, (double)TEXLINEAR_OFFSET);
+            ok = ok && filtered;
+        }
+        lg("PROBE_RESULT scene=%s target=%s status=%s correct=%llu wrong=%llu exact=%llu tol=%d\n",
+           g_scene_names[scene], linear ? "linear" : "copy", ok ? "PASS" : "WRONG",
+           (unsigned long long)correct, (unsigned long long)wrong,
+           (unsigned long long)exact, tol);
+        if (!linear) pfn_vkUnmapMemory(g_dev, rmem);
+        fail = !ok;
+    } else if (meta_clear) {
         size_t mismatches = 0;
         for (uint32_t y = 0; y < h; y++)
             for (uint32_t x = 0; x < w; x++) {
@@ -1067,7 +1826,7 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
         if (seen[i] > (int)(total / 200)) { lg(" %c=%d", order[i], seen[i]); nfaces++; }
     lg("  (%d distinct)\n", nfaces);
 
-    pfn_vkUnmapMemory(g_dev, rmem);
+    if (!linear) pfn_vkUnmapMemory(g_dev, rmem);
 
     if (frac < 0.05 || frac > 0.90) {
         lg("FAIL: the cube covers %.1f%% of the frame; expected roughly 10-40%%.\n"
@@ -1106,9 +1865,14 @@ offscreen_cleanup:
     pfn_vkDestroyCommandPool(g_dev, cpool, NULL);
     pfn_vkDestroyFence(g_dev, fence, NULL);
     pfn_vkDestroyRenderPass(g_dev, rp, NULL);
+    free(linear_px);
     if (fail) {
         lg("OFFSCREEN_RESULT=FAIL exit=14\n");
         return 14;
+    }
+    if (dump_rc) {
+        lg("OFFSCREEN_RESULT=DUMP_FAILED exit=%d\n", dump_rc);
+        return dump_rc;
     }
     lg("OFFSCREEN_RESULT=PASS exit=0\n");
     return 0;
@@ -1147,6 +1911,19 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--raw-image-scan")) { offscreen = 1; raw_image_scan = 1; }
         else if (!strcmp(argv[i], "--split-readback")) { offscreen = 1; split_readback = 1; }
         else if (!strcmp(argv[i], "--topmost")) topmost = 1;
+        else if (!strcmp(argv[i], "--linear")) { offscreen = 1; g_off.linear = 1; }
+        else if (!strcmp(argv[i], "--dump-via-copy")) { offscreen = 1; g_off.via_copy = 1; }
+        else if (!strcmp(argv[i], "--dump-rgba") && i + 1 < argc) { offscreen = 1; g_off.dump_rgba = argv[++i]; }
+        else if (!strcmp(argv[i], "--dump-raw") && i + 1 < argc) { offscreen = 1; g_off.dump_raw = argv[++i]; }
+        else if (!strcmp(argv[i], "--scene") && i + 1 < argc) {
+            const char *s = argv[++i];
+            offscreen = 1;
+            if (!strcmp(s, "cube")) g_off.scene = SCENE_CUBE;
+            else if (!strcmp(s, "texquad")) g_off.scene = SCENE_TEXQUAD;
+            else if (!strcmp(s, "blit")) g_off.scene = SCENE_BLIT;
+            else if (!strcmp(s, "texlinear")) g_off.scene = SCENE_TEXLINEAR;
+            else { printf("unknown --scene %s (cube|texquad|blit|texlinear)\n", s); return 1; }
+        }
         else if (!strcmp(argv[i], "--format") && i + 1 < argc) g_force_format = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--cull") && i + 1 < argc) {
             const char *c = argv[++i];
@@ -1178,17 +1955,56 @@ int main(int argc, char **argv)
                    "                    image-to-buffer copy in a second command buffer.\n"
                    "  --linger-ms N     keep offscreen resources live after readback so a\n"
                    "                    second process can query their GPU mappings.\n"
-                   "  --probe-surface   print surface caps/formats/present modes and exit\n");
+                   "  --probe-surface   print surface caps/formats/present modes and exit\n"
+                   "\n"
+                   "  offscreen oracle (no image-to-buffer copy unless --dump-via-copy):\n"
+                   "  --linear          render into a LINEAR host-visible target, read it\n"
+                   "                    through its mapping (row pitch honoured)\n"
+                   "  --dump-rgba PATH  w*h*4 bytes R,G,B,A; linear target by default,\n"
+                   "                    or the copy readback with --dump-via-copy\n"
+                   "  --dump-raw PATH   the colour target's raw (tiled) bytes from its mapping;\n"
+                   "                    run with ASAHI_MESA_DEBUG=nocompress for the oracle\n"
+                   "  --dump-via-copy   keep the vkCmdCopyImageToBuffer readback (named variant)\n"
+                   "  --scene S         cube (default) | texquad (16x16 texture, NEAREST,\n"
+                   "                    immutable sampler, push descriptor, draw 3)\n"
+                   "                    | blit (vkCmdBlitImage, equal size and format, LINEAR)\n"
+                   "                    | texlinear (texquad with LINEAR+REPEAT at a 2.7 tile)\n");
             return 0;
         }
     }
 
+    /* Oracle option rules. --dump-rgba reads the linear target unless the copy
+     * variant is named; --dump-raw skips the copy unless it is named. */
+    if (g_off.dump_rgba && !g_off.via_copy)
+        g_off.linear = 1;
+    if (g_off.dump_raw && !g_off.via_copy && !g_off.linear)
+        no_readback = 1;
+    if (g_off.linear && (g_off.via_copy || meta_clear || split_readback || no_readback)) {
+        printf("--linear excludes --dump-via-copy, --meta-clear, --split-readback and --no-readback\n");
+        return 1;
+    }
+    if (g_off.scene != SCENE_CUBE && meta_clear) {
+        printf("--scene texquad|blit excludes --meta-clear\n");
+        return 1;
+    }
+
+#ifdef _WIN32
     QueryPerformanceFrequency(&g_freq);
+#endif
     setvbuf(stdout, NULL, _IONBF, 0);
     open_log(log_path);
 
+#ifdef _WIN32
     lg("vkcube -- Win32 surface + swapchain + spinning cube\n");
     report_window_station();
+#else
+    lg("vkcube -- Linux build: offscreen modes only (no surface, no swapchain)\n");
+    (void)topmost; (void)want_pm;
+    if (!offscreen || probe_only) {
+        lg("FAIL: this build has no window system; use --offscreen (and the oracle options)\n");
+        return 6;
+    }
+#endif
 
     /* Arm the watchdog for every NON-INTERACTIVE mode, and arm it here rather
      * than just before the frame loop: over SSH there is no interactive
@@ -1201,6 +2017,7 @@ int main(int argc, char **argv)
         CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
     }
 
+#ifdef _WIN32
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
     if (!vk) { lg("FAIL: LoadLibraryA(vulkan-1.dll) err=%lu\n", GetLastError()); return 2; }
     char path[MAX_PATH] = {0};
@@ -1209,9 +2026,20 @@ int main(int argc, char **argv)
 
     gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr");
     if (!gipa) { lg("FAIL: no vkGetInstanceProcAddr\n"); return 3; }
+#else
+    char path[MAX_PATH] = {0};
+    void *vk = vkplat_open_loader(path, sizeof path);
+    if (!vk) { lg("FAIL: dlopen(libvulkan.so.1): %s\n", dlerror()); return 2; }
+    lg("loader: %s\n", path);
+
+    gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk, "vkGetInstanceProcAddr");
+    if (!gipa) { lg("FAIL: no vkGetInstanceProcAddr\n"); return 3; }
+#endif
 
     GET(vkCreateInstance);
     GET(vkEnumerateInstanceExtensionProperties);
+
+#ifdef _WIN32
 
     /* The two WSI instance extensions must be present before we ask for them;
      * vkCreateInstance would otherwise fail with EXTENSION_NOT_PRESENT and say
@@ -1254,6 +2082,23 @@ int main(int argc, char **argv)
     VkResult r = pfn_vkCreateInstance(&ici, NULL, &g_inst);
     if (r != VK_SUCCESS) { lg("FAIL: vkCreateInstance -> %s\n", vkres(r)); return 4; }
     lg("instance: created with WSI extensions\n");
+#else
+    /* Offscreen only: no instance extension is needed or requested. */
+    VkApplicationInfo app;
+    memset(&app, 0, sizeof app);
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "vkcube";
+    app.apiVersion = VK_API_VERSION_1_0;
+
+    VkInstanceCreateInfo ici;
+    memset(&ici, 0, sizeof ici);
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+
+    VkResult r = pfn_vkCreateInstance(&ici, NULL, &g_inst);
+    if (r != VK_SUCCESS) { lg("FAIL: vkCreateInstance -> %s\n", vkres(r)); return 4; }
+    lg("instance: created (no WSI extensions)\n");
+#endif
 
     GET(vkDestroyInstance);
     GET(vkEnumeratePhysicalDevices);
@@ -1261,12 +2106,14 @@ int main(int argc, char **argv)
     GET(vkGetPhysicalDeviceQueueFamilyProperties);
     GET(vkEnumerateDeviceExtensionProperties);
     GET(vkCreateDevice);
+#ifdef _WIN32
     GET(vkCreateWin32SurfaceKHR);
     GET(vkDestroySurfaceKHR);
     GET(vkGetPhysicalDeviceSurfaceSupportKHR);
     GET(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
     GET(vkGetPhysicalDeviceSurfaceFormatsKHR);
     GET(vkGetPhysicalDeviceSurfacePresentModesKHR);
+#endif
 
     uint32_t n = 0;
     r = pfn_vkEnumeratePhysicalDevices(g_inst, &n, NULL);
@@ -1292,6 +2139,7 @@ int main(int argc, char **argv)
      * a verdict on rasterisation when the WSI path is the very thing that is
      * broken. */
     VkSurfaceKHR surf = 0;
+#ifdef _WIN32
     HINSTANCE hinst = GetModuleHandleA(NULL);
     if (!offscreen) {
     WNDCLASSEXA wc = {0};
@@ -1335,6 +2183,7 @@ int main(int argc, char **argv)
     if (r != VK_SUCCESS) { lg("FAIL: vkCreateWin32SurfaceKHR -> %s\n", vkres(r)); return 7; }
     lg("surface: created\n");
     }   /* !offscreen */
+#endif
 
     /* --- queue family: graphics, plus present unless we are offscreen --- */
     uint32_t qn = 0;
@@ -1368,10 +2217,21 @@ int main(int argc, char **argv)
     if (nde > 512) nde = 512;
     VkExtensionProperties *de = calloc(nde ? nde : 1, sizeof *de);
     if (nde) pfn_vkEnumerateDeviceExtensionProperties(pd, NULL, &nde, de);
-    int have_swapchain = 0;
-    for (uint32_t i = 0; i < nde; i++)
+    int have_swapchain = 0, have_push = 0;
+    for (uint32_t i = 0; i < nde; i++) {
         if (!strcmp(de[i].extensionName, "VK_KHR_swapchain")) have_swapchain = 1;
+        if (!strcmp(de[i].extensionName, "VK_KHR_push_descriptor")) have_push = 1;
+    }
     free(de);
+    if (SCENE_SAMPLES(g_off.scene)) {
+        /* The probe uses vkd3d's push-descriptor present shape. */
+        lg("device extensions: VK_KHR_push_descriptor=%s\n", have_push ? "yes" : "NO");
+        if (!have_push) {
+            lg("PROBE_RESULT scene=%s status=UNSUPPORTED reason=no-VK_KHR_push_descriptor\n",
+               g_scene_names[g_off.scene]);
+            return 15;
+        }
+    }
     lg("device extensions: %u advertised, VK_KHR_swapchain=%s\n",
        nde, have_swapchain ? "yes" : "NO");
     if (!have_swapchain && !offscreen) {
@@ -1395,6 +2255,11 @@ int main(int argc, char **argv)
     dci.pQueueCreateInfos = &dqci;
     dci.enabledExtensionCount = offscreen ? 0 : 1;
     dci.ppEnabledExtensionNames = offscreen ? NULL : dev_exts;
+    const char *probe_exts[1] = { "VK_KHR_push_descriptor" };
+    if (offscreen && SCENE_SAMPLES(g_off.scene)) {
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = probe_exts;
+    }
 
     r = pfn_vkCreateDevice(pd, &dci, NULL, &g_dev);
     if (r != VK_SUCCESS) { lg("FAIL: vkCreateDevice -> %s\n", vkres(r)); return 8; }
@@ -1426,6 +2291,15 @@ int main(int argc, char **argv)
     GET(vkInvalidateMappedMemoryRanges);
     GET(vkCmdCopyImageToBuffer); GET(vkCmdClearColorImage);
     GET(vkCmdPipelineBarrier);
+    if (g_off.linear || g_off.dump_raw || g_off.scene != SCENE_CUBE) {
+        GET(vkGetImageSubresourceLayout); GET(vkGetPhysicalDeviceFormatProperties);
+        GET(vkGetPhysicalDeviceImageFormatProperties);
+        GET(vkCreateSampler); GET(vkCmdBlitImage);
+        GET(vkCreateDescriptorSetLayout);
+    }
+    if (SCENE_SAMPLES(g_off.scene)) {
+        GET(vkCmdPushDescriptorSetKHR);
+    }
 
     VkQueue queue = NULL;
     pfn_vkGetDeviceQueue(g_dev, qfi, 0, &queue);
@@ -1624,6 +2498,10 @@ int main(int argc, char **argv)
         return oc;
     }
 
+#ifndef _WIN32
+    /* Unreachable: main() returned before device creation without --offscreen. */
+    return 6;
+#else
     /* --- swapchain --- */
     struct swap sw;
     int rc2 = create_swap(pd, surf, &sw, want_pm, 0);
@@ -1865,4 +2743,5 @@ int main(int argc, char **argv)
     pfn_vkDestroyInstance(g_inst, NULL);
     if (g_log) fclose(g_log);
     return exit_code;
+#endif
 }
