@@ -386,6 +386,31 @@ submit plus a service loop.
 77. Refill the output with the 0xa5 sentinel without an expectation. Only
     the test path (an expectation given) refills and reads back.
 
+## Opening on a device VM the job does not own (checkpoint 2, 2b)
+
+In WDDM the device's VM belongs to VidMm and the WDDM device. VidMm owns
+its page tables; SetRootPageTable publishes TTBAT[context]; the client's
+allocations are already mapped. `agxw_g17_job_open` adopts that VM through
+the device's mapper. It translates the first submitted command against the
+client's mappings, builds the driver objects in the private range
+[0x10_0040_0000, 0x18_0000_0000), and installs the queues. Generation 1 is
+then an ordinary submit.
+
+78. Map a driver object over a page the VM already maps (a client
+    allocation) or outside the private range. That is refused (MAPPING),
+    and no client mapping is ever overwritten.
+79. Start generation 1 before the owner published the VM: submit refuses
+    (ERR_STATE, nothing written) until TTBAT[context] holds the VM's
+    ttb0/ttb1.
+80. Write TTBAT, or take the handoff lock, for a VM the job does not own.
+81. Build objects for a first command that does not translate against the
+    client's current mappings. It is refused (TRANSLATE) before anything is
+    allocated.
+82. Accept a context outside 5..62, an unconfigured mapper, or a geometry
+    other than 42/42.
+83. Change the own-VM path (run_triangle, the probe): every earlier case is
+    unchanged.
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -442,5 +467,10 @@ firmware model and injects one fault per case. Item -> case:
 | 75 | wddm: a changed width and a zero VDM base are refused before any write, trace untouched, session continues (size check removed: mutation run caught); re-encoding the same command reproduces generation 1's descriptors |
 | 76 | wddm paired: one doorbell, service only waits |
 | 77 | wddm: a submit without expectation retires without refilling or reading back the output |
+| 78 | device vm conflict: a client page at the first driver object VA makes open fail with MAPPING before install; nothing overwritten |
+| 79, 80 | device vm: generation 1 refused until the owner publishes TTBAT[5]; after it draws, TTBAT still holds the owner's values (job publishing anyway / no published check: mutation runs caught) |
+| 81 | device vm: open translates the first command against the client's pages; a VDM stream left unmapped is refused before any allocation |
+| 82 | device vm: slot 4 refused |
+| 78-83 | device vm: open + generation 1 + generation 2 from a submitted command draw the Linux J813 image into the client's pages; every own-VM case unchanged |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

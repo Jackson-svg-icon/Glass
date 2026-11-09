@@ -1475,6 +1475,88 @@ static int arrays_equal32(const uint32_t *a, const uint32_t *b, int n)
     return !memcmp(a, b, (size_t)n * 4);
 }
 
+/* ---- Items 78-83: a device VM owned by the harness (as VidMm + the WDDM device would) ---- */
+static struct agxw_kernel_uat_mapper dev_mapper;
+static struct ntasi_agx_uat_path_snapshot dev_journal[64];
+static void triangle_uapi(struct agxw_g17_uapi_cmd_render *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->base.flags = AGXW_G17_RENDER_PROCESS_EMPTY_TILES | AGXW_G17_RENDER_RSRC_SPEC_HI;
+    c->base.vdm_ctrl_stream_base = UINT64_C(0x1000018000);
+    c->base.isp_scissor_base = UINT64_C(0x10000180000);
+    c->base.isp_dbias_base = UINT64_C(0x100002d8000);
+    c->base.ppp_multisamplectl = 0x88u, c->base.ppp_ctrl = 0x202u;
+    c->base.width_px = 256u, c->base.height_px = 256u, c->base.layers = 1u;
+    c->base.utile_width_px = 32u, c->base.utile_height_px = 32u, c->base.samples = 1u;
+    c->base.isp_merge_upper_x = c->base.isp_merge_upper_y = 0x3bddb3d9u;
+    c->base.bg.usc = 0x170200u, c->base.bg.rsrc_spec = 0x40u;
+    c->base.eot.usc = 0x170400u;
+    c->base.partial_bg.usc = 0x170000u, c->base.partial_bg.rsrc_spec = 0x40u;
+    c->base.partial_eot.usc = 0x170400u;
+    c->base.isp_bgobjdepth = 0x3f800000u;
+    c->bg_rsrc_spec_hi = c->bg_partial_rsrc_spec_hi = 0xffff8000u;
+}
+/* Build a 42/42 VM and map the bundle's pages into it as a client would
+ * (skipping `skip_va`, adding one extra RW page at `extra_va`). */
+static int device_vm(uint64_t *ttb0, uint64_t *ttb1, uint64_t skip_va, uint64_t extra_va)
+{
+    static const struct ntasi_agx_uat_prot ro = {1, 2, 0, 0, 2, 0, 1}, rw = {1, 2, 1, 0, 2, 0, 1};
+    struct ntasi_agx_uat_params geometry = {42, 42};
+    struct agxw_g17_job_memory r, e, page;
+    struct agxw_kernel_uat_page root, empty;
+    if (job_allocate(&jm, AGXW_G17_JOB_MEM_ROOT, PAGE, &r) != 0 ||
+        job_allocate(&jm, AGXW_G17_JOB_MEM_ROOT, PAGE, &e) != 0)
+        return -1;
+    root.physical_address = r.physical, root.cpu_cookie = (uint64_t)(uintptr_t)r.cpu, root.platform_cookie = r.physical;
+    empty.physical_address = e.physical, empty.cpu_cookie = (uint64_t)(uintptr_t)e.cpu, empty.platform_cookie = e.physical;
+    memset(&dev_mapper, 0, sizeof(dev_mapper));
+    agxw_kernel_uat_init(&dev_mapper, &boot->config.uat_ops);
+    if (agxw_kernel_uat_configure_geometry(&dev_mapper, &root, &empty, UINT64_C(0x4000),
+                                           (UINT64_C(1) << 42) - UINT64_C(0x8000), &geometry) != 0)
+        return -2;
+    for (uint32_t i = 0; i < bundle.page_count;)
+    {
+        static uint64_t pages[64];
+        uint64_t va, next;
+        uint32_t flags, next_flags, n = 1;
+        const uint8_t *data;
+        if (agxw_g17_bundle_page(&bundle, i, &va, &flags, &data) != 0)
+            return -3;
+        if (va == skip_va)
+        {
+            i++;
+            continue;
+        }
+        /* Contiguous same-permission runs, as a client's allocations would be. */
+        while (i + n < bundle.page_count && n < 64u &&
+               agxw_g17_bundle_page(&bundle, i + n, &next, &next_flags, NULL) == 0 &&
+               next == va + (uint64_t)n * PAGE && next_flags == flags && next != skip_va)
+            n++;
+        if (job_allocate(&jm, AGXW_G17_JOB_MEM_BUNDLE, (uint64_t)n * PAGE, &page) != 0)
+            return -4;
+        for (uint32_t k = 0; k < n; k++)
+        {
+            if (agxw_g17_bundle_page(&bundle, i + k, NULL, NULL, &data) != 0)
+                return -3;
+            memcpy(page.cpu + (size_t)k * PAGE, data, PAGE);
+            pages[k] = page.physical + (uint64_t)k * PAGE;
+        }
+        if (agxw_kernel_uat_map_pages(&dev_mapper, va, pages, n, flags == AGXW_G17_BUNDLE_RO ? &ro : &rw,
+                                      dev_journal, 64) != 0)
+            return -5;
+        i += n;
+    }
+    if (extra_va != 0)
+    {
+        if (job_allocate(&jm, AGXW_G17_JOB_MEM_BUNDLE, PAGE, &page) != 0 ||
+            agxw_kernel_uat_map_pages(&dev_mapper, extra_va, &page.physical, 1, &rw, dev_journal, 64) != 0)
+            return -6;
+    }
+    *ttb0 = r.physical | 1u | ((uint64_t)X_CTX << 48);
+    *ttb1 = e.physical | 1u | ((uint64_t)X_CTX << 48);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     char path[1024];
@@ -1968,6 +2050,85 @@ int main(int argc, char **argv)
                   agxw_g17_job_submit(job, NULL, 4, &expectation) == AGXW_G17_JOB_ERR_STATE,
               "wddm recovery: service fails closed, later calls refused (item 74)");
         after_fault("wddm recovery", job);
+        jm.running = 0;
+        job_ops.split_delay_us = 0;
+    }
+    {
+        /* Items 78-83: open on a device VM the job does not own; the owner publishes. */
+        struct jknobs none4 = {.split = 1}; /* the submit path splits (item 69) */
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_vm vm;
+        uint64_t ttb0 = 0, ttb1 = 0, tag = 0;
+        uint8_t *img = malloc(AGXW_G17_TRIANGLE_BYTES);
+        int r, d0;
+        triangle_uapi(&cmd);
+        job_ops.split_delay_us = 100;
+        check(start(&none4, NULL) == 0 && boot->running && device_vm(&ttb0, &ttb1, 0, 0) == 0,
+              "device vm: startup reached RUNNING, client pages mapped in a 42/42 VM");
+        vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
+        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd);
+        check(r == 0 && job->published && job->external_vm && jm.doorbells == 1 &&
+                  ld64(m.ttbs, X_CTX * 16) == 0 && job->trace.allocations > 0,
+              "device vm: open translated against the client pages, built and installed; TTBAT untouched (items 80, 81; got %d)", r);
+        d0 = jm.doorbells;
+        check(agxw_g17_job_submit(job, NULL, 0x99, NULL) == AGXW_G17_JOB_ERR_STATE && jm.doorbells == d0,
+              "device vm: generation 1 refused until the owner publishes TTBAT (item 79)");
+        check(agxw_g17_boot_publish_context(boot, X_CTX, ttb0, ttb1) == 0, "device vm: the owner publishes TTBAT[5]");
+        r = agxw_g17_job_submit(job, NULL, 0x99, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x99 && job->generation == 1 && m.violations == 0 &&
+                  ld64(m.ttbs, X_CTX * 16) == ttb0 && ld64(m.ttbs, X_CTX * 16 + 8) == ttb1,
+              "device vm: generation 1 drawn and retired, TTBAT still the owner's (items 79, 80)");
+        check(img && xread(X_CTX, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
+                  !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES),
+              "device vm: the client's output pages hold the Linux J813 image");
+        jm.no_refill = 1; /* item 77: no expectation in the WDDM path */
+        r = agxw_g17_job_submit(job, &cmd, 0x9a, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        jm.no_refill = 0;
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9a && job->generation == 2 && m.violations == 0,
+              "device vm: generation 2 from a submitted command retires");
+        free(img);
+        jm.running = 0;
+    }
+    {
+        /* Item 78: a client page where a driver object goes is never overwritten. */
+        struct jknobs none5 = {0};
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_vm vm;
+        uint64_t ttb0 = 0, ttb1 = 0;
+        int r;
+        triangle_uapi(&cmd);
+        check(start(&none5, NULL) == 0 && device_vm(&ttb0, &ttb1, 0, UINT64_C(0x1000400000)) == 0,
+              "device vm conflict: a client page at the first driver object VA");
+        vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
+        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd);
+        check(r == AGXW_G17_JOB_ERR_MAPPING && !job->published && jm.doorbells == 0 && m.violations == 0,
+              "device vm conflict: refused with MAPPING before install (item 78; got %d)", r);
+        jm.running = 0;
+    }
+    {
+        /* Items 81, 82: a bad slot, and a first command whose stream is not mapped. */
+        struct jknobs none6 = {0};
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_vm vm;
+        uint64_t ttb0 = 0, ttb1 = 0;
+        int r1, r2;
+        triangle_uapi(&cmd);
+        check(start(&none6, NULL) == 0 && device_vm(&ttb0, &ttb1, UINT64_C(0x1000018000), 0) == 0,
+              "device vm refusals: client pages mapped without the VDM page");
+        vm.mapper = &dev_mapper, vm.context = 4, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
+        r1 = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd);
+        memset(job, 0, sizeof(*job));
+        vm.context = X_CTX;
+        r2 = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd);
+        check(r1 == AGXW_G17_JOB_ERR_ARGUMENT && r2 == AGXW_G17_JOB_ERR_TRANSLATE &&
+                  job->trace.allocations == 0 && jm.doorbells == 0 && !job->published,
+              "device vm refusals: slot 4 refused; an unmapped VDM stream refused before any allocation (items 81, 82)");
         jm.running = 0;
         job_ops.split_delay_us = 0;
     }

@@ -361,6 +361,11 @@ struct agxw_g17_job {
     struct agxw_g17_job_generation generations[AGXW_G17_JOB_GENERATIONS];
     struct agxw_g17_job_postmortem postmortem;
     uint8_t rgba[AGXW_G17_TRIANGLE_BYTES];
+    /* Items 78-83: the VM the job maps into (its own user_mapper, or a
+     * device VM owned by the caller, whose owner publishes TTBAT). */
+    struct agxw_kernel_uat_mapper *vm;
+    uint8_t external_vm;
+    uint64_t vm_ttb[2];
     /* Items 71-77: the generation in flight between submit and retirement. */
     uint32_t inflight_generation; /* 0 = none */
     uint32_t inflight_phase;      /* AGXW_G17_JOB_PHASE_* */
@@ -401,6 +406,24 @@ void agxw_g17_sha256(const uint8_t *data, size_t size, uint8_t out[32]);
  * (ERR_STATE / ERR_BUSY: the session continues), or a failure after
  * publication (the session faults, both CPUs stop, everything is kept). */
 int agxw_g17_job_run_next(struct agxw_g17_job *job, const struct agxw_g17_job_expect *expect);
+
+/* Items 78-83: a device VM owned by the caller (WDDM). `mapper` is
+ * configured over the device's root (42/42), `context` is its TTBAT slot
+ * (5..62) and ttb0/ttb1 what its owner publishes there. */
+struct agxw_g17_job_vm {
+    struct agxw_kernel_uat_mapper *mapper;
+    uint32_t context;
+    uint64_t ttb0, ttb1;
+};
+
+/* Open a session on `vm`, whose client pages are already mapped: translate
+ * `first` against them (it sizes the target memory), build the driver
+ * objects in the private range, the job graph and the queues, and install
+ * them. Generation 1 is then agxw_g17_job_submit. Refusals before anything
+ * is allocated or published keep the session; a failure after that faults. */
+int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
+                      const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
+                      const struct agxw_g17_job_vm *vm, const struct agxw_g17_uapi_cmd_render *first);
 
 /* Items 71-77, the WDDM path. Publish the next generation and return
  * without waiting: `command` (NULL repeats the previous one) is translated

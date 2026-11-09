@@ -344,12 +344,12 @@ static int map_user(struct agxw_g17_job *j, uint64_t va, const struct agxw_g17_j
     int status;
     if (pages == 0u || pages > AGXW_G17_JOB_JOURNAL)
         return fail(j, AGXW_G17_JOB_ERR_ARGUMENT, pages);
-    status = agxw_kernel_uat_map_pages(&j->user_mapper, va, page_list(j, m->physical, pages), pages,
+    status = agxw_kernel_uat_map_pages(j->vm, va, page_list(j, m->physical, pages), pages,
                                        prot, j->journal, AGXW_G17_JOB_JOURNAL);
     if (status != 0)
         return fail(j, AGXW_G17_JOB_ERR_MAPPING, map_detail(status, va));
     j->trace.user_mappings++;
-    return verify_leaves(j, &j->user_mapper, va, m->physical, pages, prot);
+    return verify_leaves(j, j->vm, va, m->physical, pages, prot);
 }
 
 /* Kernel objects create only absent leaves (agxw_g17_graph_bind's rule). */
@@ -434,11 +434,11 @@ static int validate_object(struct agxw_g17_job *j, const struct agxw_g17_job_obj
     for (uint32_t g = 0; g < o->guards; g++)
     {
         uint64_t pa = 0, pte = 0;
-        if (agxw_kernel_uat_translate(&j->user_mapper, end + (uint64_t)g * PAGE, &pa, &pte) !=
+        if (agxw_kernel_uat_translate(j->vm, end + (uint64_t)g * PAGE, &pa, &pte) !=
             NTASI_AGX_UAT_ERR_UNMAPPED)
             return fail(j, AGXW_G17_JOB_ERR_MAPPING, end + (uint64_t)g * PAGE);
     }
-    return verify_leaves(j, &j->user_mapper, o->va, o->memory.physical,
+    return verify_leaves(j, j->vm, o->va, o->memory.physical,
                          (uint32_t)(o->bytes / PAGE), &prot_user_rw);
 }
 
@@ -450,7 +450,7 @@ static int covers(struct agxw_g17_job *j, uint64_t va, uint64_t size, int write)
     for (uint64_t page = va & ~(PAGE - 1u); page < va + size; page += PAGE)
     {
         uint64_t pa = 0, pte = 0;
-        if (agxw_kernel_uat_translate(&j->user_mapper, page, &pa, &pte) != 0 ||
+        if (agxw_kernel_uat_translate(j->vm, page, &pa, &pte) != 0 ||
             ((pte >> 6) & 3u) != 2u || ((pte >> 55) & 1u) == 0u || ((pte >> 11) & 1u) == 0u)
             return 0;
         if (write && ((pte >> 54) & 1u) == 0u && ((pte >> 53) & 1u) == 0u)
@@ -1032,10 +1032,10 @@ static int build_job_graph(struct agxw_g17_job *j)
         return status;
     /* PB firmware aliases share the user backing. */
     if ((status = map_kernel(j, PAGE_LIST_HIGH, &j->page_list.memory, &prot_fw_shared_rw)) != 0 ||
-        (status = same_backing(j, kernel, PAGE_LIST_HIGH, &j->user_mapper, j->page_list.va,
+        (status = same_backing(j, kernel, PAGE_LIST_HIGH, j->vm, j->page_list.va,
                                PB_PAGE_LIST_BYTES)) != 0 ||
         (status = map_kernel(j, METRICS_HIGH, &j->metrics.memory, &prot_fw_shared_rw)) != 0 ||
-        (status = same_backing(j, kernel, METRICS_HIGH, &j->user_mapper, j->metrics.va,
+        (status = same_backing(j, kernel, METRICS_HIGH, j->vm, j->metrics.va,
                                0x4000u)) != 0)
         return status;
     for (uint32_t b = 0; b < 3u; b++)
@@ -1491,7 +1491,9 @@ static int publish(struct agxw_g17_job *j)
         return fail(j, AGXW_G17_JOB_ERR_BUSY, 0x1257u);
     j->boot->signalled[0] = j->boot->signalled[1] = 0;
     /* M5ExecutionContext::publish: TTBAT[5] under the handoff lock, then TLBI. */
-    status = agxw_g17_boot_publish_context(j->boot, j->context, t->ttbat[0], t->ttbat[1]);
+    status = j->external_vm ? 0 /* item 80: the owner published it */
+                            : agxw_g17_boot_publish_context(j->boot, j->context, t->ttbat[0],
+                                                            t->ttbat[1]);
     if (status != 0)
         return fail(j, status == AGXW_G17_BOOT_ERR_BUSY ? AGXW_G17_JOB_ERR_BUSY
                                                          : AGXW_G17_JOB_ERR_FIRMWARE,
@@ -1916,6 +1918,13 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_r
         if (!j->published || j->faulted || j->boot == NULL || !j->boot->running ||
             j->boot->faulted || j->inflight_generation != 0u || !installed(j))
             return AGXW_G17_JOB_ERR_STATE;
+        if (j->external_vm)
+        {
+            const uint8_t *ttbs = j->boot->config.regions[AGXW_G17_REGION_TTBS].cpu;
+            if (get64(ttbs, (size_t)j->context * 16u) != j->vm_ttb[0] ||
+                get64(ttbs, (size_t)j->context * 16u + 8u) != j->vm_ttb[1])
+                return AGXW_G17_JOB_ERR_STATE; /* item 79: not yet published by the owner */
+        }
         g = j->generation_count == 1u && j->generations[0].generation == 1u ? &j->generations[0]
                                                                              : begin_generation(j, 1);
         j->succeeded = 0;
@@ -2137,11 +2146,10 @@ int agxw_g17_job_run_next(struct agxw_g17_job *j, const struct agxw_g17_job_expe
 
 /* ---- Top level ------------------------------------------------------------------------------ */
 
-static int admit(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle,
-                 const struct agxw_g17_job_expect *expect)
+/* The running session and the firmware views the job needs. */
+static int admit_session(struct agxw_g17_job *j)
 {
     struct agxw_g17_boot *b = j->boot;
-    struct agxw_g17_bundle check;
     enter(j, AGXW_G17_JOB_STAGE_ADMIT);
     if (!b->running || b->faulted || b->roles[0].crashed || b->roles[1].crashed ||
         b->trace.stage != AGXW_G17_STAGE_RUNNING || b->trace.failed_stage != 0u)
@@ -2152,6 +2160,16 @@ static int admit(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle,
         cluster(j, AGXW_G17_PB_DESCRIPTOR) == NULL || cluster(j, AGXW_G17_UMA_DESCRIPTOR) == NULL ||
         !b->mapper.configured || b->mapper.geometry_id != 1u)
         return fail(j, AGXW_G17_JOB_ERR_ARGUMENT, 0xb007u);
+    return 0;
+}
+
+static int admit(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle,
+                 const struct agxw_g17_job_expect *expect)
+{
+    struct agxw_g17_bundle check;
+    int status;
+    if ((status = admit_session(j)) != 0)
+        return status;
     enter(j, AGXW_G17_JOB_STAGE_BUNDLE);
     /* Re-validate (header, FNV, every page, 0xa5 output) and check the armed digest
      * before anything is allocated. */
@@ -2184,6 +2202,7 @@ static int build_user_vm(struct agxw_g17_job *j)
     agxw_kernel_uat_init(&j->user_mapper, &j->boot->config.uat_ops);
     status = agxw_kernel_uat_configure_geometry(&j->user_mapper, &root, &empty, USER_START,
                                                 USER_END, &geometry);
+    j->vm = &j->user_mapper;
     if (status != 0)
         return fail(j, AGXW_G17_JOB_ERR_MAPPING, map_detail(status, 0));
     return 0;
@@ -2193,6 +2212,14 @@ static int claim_context(struct agxw_g17_job *j)
 {
     const uint8_t *ttbs = j->boot->config.regions[AGXW_G17_REGION_TTBS].cpu;
     enter(j, AGXW_G17_JOB_STAGE_CONTEXT);
+    if (j->external_vm)
+    {
+        /* Items 79, 80: the owner's slot, published by the owner. */
+        j->trace.context_id = j->context;
+        j->trace.ttbat[0] = j->vm_ttb[0];
+        j->trace.ttbat[1] = j->vm_ttb[1];
+        return 0;
+    }
     /* new_m5_execution_context: lowest free of bits 5..62 is 5 on a fresh session. */
     j->context = AGXW_G17_JOB_CONTEXT;
     j->trace.context_id = j->context;
@@ -2203,6 +2230,8 @@ static int claim_context(struct agxw_g17_job *j)
     return 0;
 }
 
+static int build_rest(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *first);
+
 static int build(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle)
 {
     int status;
@@ -2211,8 +2240,16 @@ static int build(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle)
     enter(j, AGXW_G17_JOB_STAGE_USER_PAGES);
     if ((status = load_bundle(j, bundle)) != 0)
         return status;
+    return build_rest(j, &triangle_command);
+}
+
+/* Everything after the client pages: translate the first command, then the
+ * driver objects, job graph and queues. */
+static int build_rest(struct agxw_g17_job *j, const struct agxw_g17_uapi_cmd_render *first)
+{
+    int status;
     enter(j, AGXW_G17_JOB_STAGE_TRANSLATE);
-    if ((status = translate(j, &triangle_command)) != 0)
+    if ((status = translate(j, first)) != 0)
         return status;
     if ((status = claim_context(j)) != 0)
         return status;
@@ -2244,6 +2281,61 @@ static int build(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle)
         return status;
     enter(j, AGXW_G17_JOB_STAGE_ATTACH);
     return attach(j);
+}
+
+int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
+                      const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
+                      const struct agxw_g17_job_vm *vm, const struct agxw_g17_uapi_cmd_render *first)
+{
+    struct agxw_g17_job_generation *g;
+    int status;
+
+    if (job == NULL || boot == NULL || ops == NULL || ops->allocate == NULL || gfx_data_view == NULL ||
+        vm == NULL || first == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    if (job->attempted)
+        return AGXW_G17_JOB_ERR_STATE; /* one session per job */
+    memset(job, 0, sizeof(*job));
+    job->attempted = 1;
+    job->ops = *ops;
+    job->boot = boot;
+    job->gfx_data = gfx_data_view;
+    job->trace.magic = AGXW_G17_JOB_TRACE_MAGIC;
+    job->trace.version = AGXW_G17_JOB_TRACE_VERSION;
+    job->trace.size = (uint32_t)sizeof(job->trace);
+    if ((status = admit_session(job)) != 0)
+        return status;
+    /* Item 82: a configured 42/42 mapper and a slot the firmware accepts. */
+    enter(job, AGXW_G17_JOB_STAGE_USER_VM);
+    if (vm->mapper == NULL || !vm->mapper->configured || vm->mapper->geometry_id != 1u ||
+        vm->context < 5u || vm->context > 62u || (vm->ttb0 & TTB_VALID) == 0u ||
+        (vm->ttb1 & TTB_VALID) == 0u || (vm->ttb0 >> 48) != vm->context || (vm->ttb1 >> 48) != vm->context)
+        return fail(job, AGXW_G17_JOB_ERR_ARGUMENT, ((uint64_t)vm->context << 32) | 0x5e00u);
+    job->vm = vm->mapper;
+    job->external_vm = 1;
+    job->context = vm->context;
+    job->vm_ttb[0] = vm->ttb0;
+    job->vm_ttb[1] = vm->ttb1;
+    job->trace.user_root = vm->ttb0 & ~(TTB_VALID | (UINT64_C(0xffff) << 48));
+    job->trace.empty_root = vm->ttb1 & ~(TTB_VALID | (UINT64_C(0xffff) << 48));
+    /* Item 81: the first command translates against the client's mappings
+     * before anything is allocated. */
+    if ((status = build_rest(job, first)) != 0)
+    {
+        job->trace.retained = job->trace.allocations != 0u;
+        return status;
+    }
+    job->published = 1;
+    job->trace.published = 1;
+    job->trace.retained = 1;
+    g = begin_generation(job, 1);
+    if ((status = install(job)) != 0)
+    {
+        fault(job);
+        end_generation(job, g, status);
+        return status;
+    }
+    return 0;
 }
 
 int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
