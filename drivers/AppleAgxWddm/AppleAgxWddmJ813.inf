@@ -4,7 +4,8 @@
 ;
 ; Binds only ACPI\AURA8170, which Mu publishes only from an image built with
 ; PcdAppleG17GpuProbe and only when the iBoot GPU regions validate. The device
-; key selects the G17 boot probe (AgxwStartMode 'G17B') and the J813 profile.
+; key selects the G17 render-only adapter (AgxwStartMode 'G17R', one-shot armed by
+; AgxwG17RenderArm) and the J813 profile.
 ; Every start fails on purpose (no adapter is published; the existing display
 ; driver keeps the screen). The firmware startup runs only when an operator
 ; sets AgxwG17BootArm = 0x47313742 in the driver key; the driver deletes that
@@ -16,7 +17,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 11/09/2026,0.18.6.0
+DriverVer   = 11/09/2026,0.19.0.0
 CatalogFile = AppleAgxWddmJ813.cat
 PnpLockdown = 1
 
@@ -44,7 +45,7 @@ AddReg       = AppleAgxWddmJ813_Probe
 AppleAgxWddm.sys
 
 [AppleAgxWddmJ813_Probe]
-HKR,,AgxwStartMode,%REG_DWORD%,0x47313742
+HKR,,AgxwStartMode,%REG_DWORD%,0x47313752
 HKR,,AgxwDiagnosticHardwareProfile,%REG_DWORD%,1
 
 [AppleAgxWddmJ813_Device.NT.Services]

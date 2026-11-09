@@ -1366,6 +1366,12 @@ static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
+    /* One-shot arm first: an unarmed start (every boot-time start) fails
+     * closed without claiming the once-per-boot marker, so an armed
+     * restart later in the same boot can still run. */
+    status = AgxwG17ConsumeRenderArm(adapter);
+    if (!NT_SUCCESS(status))
+        return status;
     if (AgxwClaimStartDeviceMarker()) {
         (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
         return STATUS_PNP_REBOOT_REQUIRED;

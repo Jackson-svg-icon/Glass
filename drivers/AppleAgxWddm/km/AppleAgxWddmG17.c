@@ -568,6 +568,40 @@ static NTSTATUS AgxwG17ConsumeArm(PAGXW_ADAPTER Adapter)
     return NT_SUCCESS(status) ? STATUS_SUCCESS : AGXW_G17_STATUS_ARM_STUCK;
 }
 
+/* AGXW_START_MODE_G17_RENDER is one-shot per arm: the start consumes
+ * AgxwG17RenderArm ('G17R') before touching hardware, so a boot-time start
+ * without it fails closed and Basic Display keeps the screen. */
+#define AGXW_G17_RENDER_ARM_VALUE_NAME L"AgxwG17RenderArm"
+NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter)
+{
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+    ULONG value = 0, bytes = 0;
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    NTSTATUS status;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, AGXW_G17_RENDER_ARM_VALUE_NAME,
+                                &value) ||
+        value != AGXW_START_MODE_G17_RENDER_REGISTRY)
+        return AGXW_G17_STATUS_NOT_ARMED;
+    status = IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+                                     KEY_ALL_ACCESS, &key);
+    if (!NT_SUCCESS(status))
+        return AGXW_G17_STATUS_ARM_STUCK;
+    RtlInitUnicodeString(&name, AGXW_G17_RENDER_ARM_VALUE_NAME);
+    status = ZwDeleteValueKey(key, &name);
+    if (NT_SUCCESS(status))
+        status = ZwFlushKey(key);
+    if (NT_SUCCESS(status) &&
+        ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer),
+                        &bytes) != STATUS_OBJECT_NAME_NOT_FOUND)
+        status = AGXW_G17_STATUS_ARM_STUCK;
+    ZwClose(key);
+    return NT_SUCCESS(status) ? STATUS_SUCCESS : AGXW_G17_STATUS_ARM_STUCK;
+}
+
 /* ---- First render job: arming and input -------------------------------------------- */
 
 #define AGXW_G17_JOB_ARM_VALUE_NAME L"AgxwG17JobArm"

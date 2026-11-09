@@ -4353,6 +4353,9 @@ BOOLEAN AgxwClaimStartDeviceMarker(VOID);
 /* AGXW_START_MODE_G17_RENDER: admit, map and boot the G17 firmware and keep
  * the session in Adapter->G17Session. PASSIVE_LEVEL. */
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *DxgkInterface);
+/* Consume the one-shot AgxwG17RenderArm; anything but STATUS_SUCCESS means
+ * the start must fail closed before touching hardware. */
+NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter);
 
 /* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmG17Render.c) ------------ */
 /* Every G17 branch in the shared DDIs is keyed on this predicate, so a G14
