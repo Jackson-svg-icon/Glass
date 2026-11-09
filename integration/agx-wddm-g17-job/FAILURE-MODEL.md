@@ -174,6 +174,36 @@ Recovery tracing
 43. Set any firmware trace bit except recovery (0x200); the power and
     submission classes need an idle drainer the probe does not have.
 
+## Added after the second J813 hardware run (2026-11-09, boot 58)
+
+Boot 58's post-mortem showed the triangle rendered exactly (18,432 / 47,104
+/ 0 / 0, SHA-256 equal to the Linux J813 output). The firmware then raised
+a type-4 recovery for queue 11 (record qword 12 = 0xb) with classifier
+traces 0x900, 0x902, 0x903 [1,1,2,0], 0x4000909 [1,0,1,0]: Linux's notes
+read 0x902 as "no active work, progress interval past its threshold". The
+fragment stage's completion was never accounted (completed 1, linked 1).
+Two behavioural differences from native Linux are removed next, and the
+post-mortem reads the firmware views Linux's capture tooling reads.
+
+Timebase and pacing (Windows glue)
+
+44. Hand the firmware a boot timestamp in a timebase other than the live
+    platform counter: under Aura the guest CNTVCT lags the physical
+    counter by the hypervisor's stolen time; the physical (trapped
+    CNTPCT) count is what native Linux's CNTVCT reads.
+45. Run the job within milliseconds of startup (Linux's first job always
+    came seconds later), or let the pause stop servicing both mailboxes
+    and report rings, or exceed its bound; a poll failure during the
+    pause means no job.
+
+Post-mortem v2 (job core)
+
+46. Read a firmware view through an address the kernel mapper does not
+    translate to a page of a boot-graph buffer, or write any of it; a view
+    that does not resolve is reported, not guessed.
+47. Lose the timing: the counter at the draw doorbell and at the failure,
+    and one adjacent (virtual, physical) counter pair, are recorded.
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -210,3 +240,6 @@ firmware model and injects one fault per case. Item -> case:
 | 39, 41, 42 | every fault: post-mortem taken once after the stop, objects equal retained memory; every refusal: none taken |
 | 40 | every fault: never success; recovery during draw: 0xa5 image counted only in the post-mortem |
 | 43 | boot core refuses any trace bit but 0x200 (agxw_g17_boot.c argument check) |
+| 46 | recovery report during draw: every firmware view resolves and equals the model's memory at its VA (an unresolved view is reported by page index; not modelled) |
+| 47 | recovery report during draw: doorbell and failure counters recorded, failure after doorbell |
+| 44, 45 | Windows glue only (hardware run); not modelled |

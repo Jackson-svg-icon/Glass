@@ -1447,6 +1447,31 @@ int main(int argc, char **argv)
                   job->trace.oracle[1] == 0 && job->trace.oracle[2] == 0,
               "recovery report during draw: untouched 0xa5 image recorded only in the post-mortem");
         {
+            const struct agxw_g17_job_postmortem *pm = &job->postmortem;
+            static uint8_t expect[0x5000];
+            int views = 1;
+            for (unsigned v = 0; v < AGXW_G17_JOB_VIEWS; v++)
+                views &= pm->view_status[v] == 0;
+            views &= xread(0, UINT64_C(0xfffffc20c0788000) + 0x2614, expect, 0x80) == 0 &&
+                     !memcmp(expect, pm->event_state, 0x80);
+            for (unsigned r = 0; r < 4; r++)
+                views &= xread(0, UINT64_C(0xfffffc20c07e8000) + r * UINT64_C(0x28000), expect,
+                               0x400) == 0 &&
+                         !memcmp(expect, pm->event_ring[r], 0x400);
+            views &= xread(0, UINT64_C(0xfffffc20001c0000), expect, 0x80) == 0 &&
+                     !memcmp(expect, pm->recovery, 0x80);
+            views &= xread(0, UINT64_C(0xfffffc20c0793c80), expect, 0x80) == 0 &&
+                     !memcmp(expect, pm->classifier, 0x80);
+            views &= xread(0, UINT64_C(0xfffffc2000020340), expect, 0x5000) == 0 &&
+                     !memcmp(expect, pm->status_b, 0x5000);
+            views &= !memcmp(jm.gfx + (0x124000 - 0x4c000), pm->data_124000, 0xc000) &&
+                     !memcmp(jm.gfx + (0x177000 - 0x4c000), pm->data_177000, 0x2000);
+            check(views, "recovery report during draw: every firmware view resolves and equals the "
+                         "model's memory at its VA (item 46)");
+            check(pm->draw_counter != 0 && pm->failure_counter >= pm->draw_counter,
+                  "recovery report during draw: doorbell and failure counters recorded (item 47)");
+        }
+        {
             /* Artifacts for the host decoder (same layout the driver persists). */
             char out[1024];
             FILE *a;

@@ -221,7 +221,19 @@ struct agxw_g17_job_trace {
  * CPUs were asked to stop (items 39-42). The image's oracle counts and hash
  * live here, never in the trace, so a failed run cannot look like success. */
 #define AGXW_G17_JOB_POSTMORTEM_MAGIC UINT32_C(0x50373147) /* 'G17P' */
-#define AGXW_G17_JOB_POSTMORTEM_VERSION 1u
+#define AGXW_G17_JOB_POSTMORTEM_VERSION 2u
+/* Firmware views read in the post-mortem (Linux capture-m5-linux-compute-state.py). */
+enum agxw_g17_job_view {
+    AGXW_G17_JOB_VIEW_EVENT_STATE = 0, /* 0xfffffc20c0788000 + 0x2614, 0x80 */
+    AGXW_G17_JOB_VIEW_EVENT_RING0,     /* 0xfffffc20c07e8000 + n * 0x28000, 0x400 */
+    AGXW_G17_JOB_VIEW_EVENT_RING1,
+    AGXW_G17_JOB_VIEW_EVENT_RING2,
+    AGXW_G17_JOB_VIEW_EVENT_RING3,
+    AGXW_G17_JOB_VIEW_RECOVERY,        /* 0xfffffc20001c0000, 0x80 */
+    AGXW_G17_JOB_VIEW_CLASSIFIER,      /* 0xfffffc20c0793c80, 0x80 */
+    AGXW_G17_JOB_VIEW_STATUS_B,        /* 0xfffffc2000020340, 0x5000 */
+    AGXW_G17_JOB_VIEWS
+};
 struct agxw_g17_job_postmortem {
     uint32_t magic;
     uint32_t version;
@@ -241,6 +253,20 @@ struct agxw_g17_job_postmortem {
     uint8_t entries[2][0x200];
     uint8_t ta_status[0x400];
     uint8_t fragment_status[0x400];
+    /* v2 */
+    uint64_t draw_counter;    /* ops->counter at the draw doorbell */
+    uint64_t failure_counter; /* ops->counter when the failure was taken */
+    uint64_t clock_virtual;   /* adjacent reads, filled by the platform */
+    uint64_t clock_physical;
+    int32_t view_status[AGXW_G17_JOB_VIEWS]; /* 0 copied, else the failing page index + 1 */
+    uint32_t reserved;
+    uint8_t event_state[0x80];
+    uint8_t event_ring[4][0x400];
+    uint8_t recovery[0x80];
+    uint8_t classifier[0x80];
+    uint8_t status_b[0x5000];
+    uint8_t data_124000[0xc000]; /* firmware DATA 0x124000..0x130000 (view - 0x4c000) */
+    uint8_t data_177000[0x2000]; /* firmware DATA 0x177000..0x179000 */
 };
 
 /* A user-VM driver object: VA, size, trailing unmapped guard pages. */

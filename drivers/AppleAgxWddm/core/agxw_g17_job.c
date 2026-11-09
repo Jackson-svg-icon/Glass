@@ -1452,6 +1452,8 @@ static int publish(struct agxw_g17_job *j)
         put32(j->queues.cpu, pointers_at[s] + 0x40u, agxw_g17_graphics_pointer_head(1));
     if ((status = publish_records(j, 2, (uint16_t)agxw_g17_graphics_pointer_head(1))) != 0)
         return status;
+    if (j->boot->ops.counter)
+        j->postmortem.draw_counter = j->boot->ops.counter(j->boot->ops.context);
     return doorbell(j);
 }
 
@@ -1572,6 +1574,54 @@ static void copy_object(uint8_t *out, size_t bytes, const struct agxw_g17_job_me
     }
 }
 
+/* Item 46: a kernel VA read through the kernel mapper, page by page, into the
+ * boot-graph buffer that owns the translated page. Returns 0, or the failing
+ * page index + 1 (nothing guessed; the rest stays zero). Reads only. */
+static int32_t copy_kernel_view(struct agxw_g17_job *j, uint64_t va, uint8_t *out, size_t bytes)
+{
+    const struct agxw_g17_graph *g = &j->boot->graph;
+    memset(out, 0, bytes);
+    for (size_t done = 0; done < bytes;)
+    {
+        uint64_t page_va = (va + done) & ~(uint64_t)(PAGE - 1u), pa = 0, pte = 0;
+        size_t in_page = (size_t)((va + done) - page_va);
+        size_t n = PAGE - in_page < bytes - done ? PAGE - in_page : bytes - done;
+        const uint8_t *cpu = NULL;
+        if (agxw_kernel_uat_translate(&j->boot->mapper, page_va, &pa, &pte) != 0)
+            return (int32_t)(done / PAGE) + 1;
+        for (uint32_t o = 0; o < AGXW_G17_OBJECT_COUNT && cpu == NULL; o++)
+            for (uint32_t k = 0; g->buffers[o].cpu && g->buffers[o].pages && k < g->buffers[o].page_count; k++)
+                if (g->buffers[o].pages[k] == (pa & ~(uint64_t)(PAGE - 1u)))
+                {
+                    cpu = (const uint8_t *)g->buffers[o].cpu + (size_t)k * PAGE;
+                    break;
+                }
+        if (cpu == NULL)
+            return (int32_t)(done / PAGE) + 1;
+        for (size_t i = 0; i + 4u <= n; i += 4u)
+        {
+            uint32_t v = get32(cpu + in_page, i);
+            memcpy(out + done + i, &v, 4);
+        }
+        done += n;
+    }
+    return 0;
+}
+
+static void copy_data_view(const struct agxw_g17_job *j, uint32_t data_offset, uint8_t *out,
+                           size_t bytes)
+{
+    size_t view = (size_t)data_offset - 0x4c000u;
+    memset(out, 0, bytes);
+    if (j->gfx_data == NULL || view + bytes > GFX_DATA_BYTES)
+        return;
+    for (size_t i = 0; i + 4u <= bytes; i += 4u)
+    {
+        uint32_t v = get32(j->gfx_data + view, i);
+        memcpy(out + i, &v, 4);
+    }
+}
+
 /* Items 39-42: only after publication, only after the stop request, once,
  * reads only. The retained image goes to j->rgba for the caller to keep. */
 static void postmortem(struct agxw_g17_job *j)
@@ -1615,6 +1665,21 @@ static void postmortem(struct agxw_g17_job *j)
     }
     copy_object(pm->ta_status, sizeof(pm->ta_status), &j->ta_status.memory, 0);
     copy_object(pm->fragment_status, sizeof(pm->fragment_status), &j->fragment_status.memory, 0);
+    pm->view_status[AGXW_G17_JOB_VIEW_EVENT_STATE] =
+        copy_kernel_view(j, UINT64_C(0xfffffc20c0788000) + 0x2614u, pm->event_state,
+                         sizeof(pm->event_state));
+    for (unsigned r = 0; r < 4u; r++)
+        pm->view_status[AGXW_G17_JOB_VIEW_EVENT_RING0 + r] =
+            copy_kernel_view(j, UINT64_C(0xfffffc20c07e8000) + (uint64_t)r * 0x28000u,
+                             pm->event_ring[r], sizeof(pm->event_ring[r]));
+    pm->view_status[AGXW_G17_JOB_VIEW_RECOVERY] = copy_kernel_view(
+        j, UINT64_C(0xfffffc20001c0000), pm->recovery, sizeof(pm->recovery));
+    pm->view_status[AGXW_G17_JOB_VIEW_CLASSIFIER] = copy_kernel_view(
+        j, UINT64_C(0xfffffc20c0793c80), pm->classifier, sizeof(pm->classifier));
+    pm->view_status[AGXW_G17_JOB_VIEW_STATUS_B] = copy_kernel_view(
+        j, UINT64_C(0xfffffc2000020340), pm->status_b, sizeof(pm->status_b));
+    copy_data_view(j, 0x124000u, pm->data_124000, sizeof(pm->data_124000));
+    copy_data_view(j, 0x177000u, pm->data_177000, sizeof(pm->data_177000));
 }
 
 /* live_boot.rs submit_application failure path: drain 4 times, record,
@@ -1630,6 +1695,8 @@ static void fault(struct agxw_g17_job *j)
                         ((uint64_t)j->trace.failed_stage << 32) | (uint32_t)j->trace.status);
     j->faulted = 1;
     j->trace.faulted = 1;
+    if (j->boot->ops.counter)
+        j->postmortem.failure_counter = j->boot->ops.counter(j->boot->ops.context);
     postmortem(j);
 }
 
