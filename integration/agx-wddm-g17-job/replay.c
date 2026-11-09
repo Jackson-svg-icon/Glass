@@ -2092,6 +2092,12 @@ int main(int argc, char **argv)
         jm.no_refill = 0;
         check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x9a && job->generation == 2 && m.violations == 0,
               "device vm: generation 2 from a submitted command retires");
+        {
+            /* Item 84: a second session on the same slot is refused. */
+            int r2 = agxw_g17_job_open(job2, boot, &job_ops, jm.gfx, &vm, &cmd);
+            check(r2 == AGXW_G17_JOB_ERR_BUSY && job2->trace.allocations == 0 && !job2->published,
+                  "device vm: a second session on slot 5 refused (BUSY) before any allocation (item 84; got %d)", r2);
+        }
         free(img);
         jm.running = 0;
     }
@@ -2215,14 +2221,16 @@ int main(int argc, char **argv)
     refusal_case("PB descriptor slot not empty", K(pb_slot_busy), AGXW_G17_JOB_ERR_BUSY,
                  AGXW_G17_JOB_STAGE_ATTACH);
     {
-        /* Same boot: clear the slot; a fresh job still finds the fixed kernel VAs taken. */
+        /* Same boot: clear the slot; a fresh job finds slot 5 still reserved by the
+         * refused job (item 84), before reaching the fixed kernel VAs it also holds. */
         uint64_t ttbat0 = ld64(m.ttbs, X_CTX * 16);
         int s2;
         jm.running = 1;
         kput32(X_PB_TABLE, 0);
         s2 = run_job(job2);
-        check(s2 == AGXW_G17_JOB_ERR_MAPPING && job2->trace.failed_stage == AGXW_G17_JOB_STAGE_JOB_GRAPH,
-              "second job after a refusal: fixed kernel VAs already mapped, refused (stage %u, %d)",
+        check(s2 == AGXW_G17_JOB_ERR_BUSY && job2->trace.failed_stage == AGXW_G17_JOB_STAGE_CONTEXT &&
+                  job2->trace.detail == (0x5107u | ((uint64_t)X_CTX << 16)),
+              "second job after a refusal: slot 5 still reserved, refused (stage %u, %d) (item 84)",
               job2->trace.failed_stage, s2);
         after_refusal("second job after a refusal", job2, ttbat0);
         check(m.violations == 0 && m.graph_frees == 0 && m.table_frees == 0 && still_mapped(job),

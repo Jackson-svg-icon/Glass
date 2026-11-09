@@ -410,6 +410,10 @@ then an ordinary submit.
     other than 42/42.
 83. Change the own-VM path (run_triangle, the probe): every earlier case is
     unchanged.
+84. Let two sessions share a TTBAT slot. Each open (own VM or device VM)
+    reserves its context in the boot session and a second open on the
+    same slot is refused (BUSY) before anything is allocated; reservations
+    last until reboot, as the jobs do.
 
 ## Replay coverage
 
@@ -471,6 +475,7 @@ firmware model and injects one fault per case. Item -> case:
 | 79, 80 | device vm: generation 1 refused until the owner publishes TTBAT[5]; after it draws, TTBAT still holds the owner's values (job publishing anyway / no published check: mutation runs caught) |
 | 81 | device vm: open translates the first command against the client's pages; a VDM stream left unmapped is refused before any allocation |
 | 82 | device vm: slot 4 refused |
+| 84 | device vm: a second session on slot 5 refused with BUSY before any allocation |
 | 78-83 | device vm: open + generation 1 + generation 2 from a submitted command draw the Linux J813 image into the client's pages; every own-VM case unchanged |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

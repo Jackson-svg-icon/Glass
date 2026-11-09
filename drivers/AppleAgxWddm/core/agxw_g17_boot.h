@@ -328,6 +328,9 @@ struct agxw_g17_boot {
     uint64_t signalled[2];
     struct agxw_g17_report_log report_log;
     uint32_t perf_policy_applied; /* the policy in force (P3) */
+    /* Job item 84: TTBAT slots owned by a job session (never released: jobs
+     * are retained until reboot). */
+    uint64_t job_contexts;
     /* GFX1 power-controller decisions seen in drained trace records. */
     struct {
         uint32_t updates;    /* 0x3000209 */

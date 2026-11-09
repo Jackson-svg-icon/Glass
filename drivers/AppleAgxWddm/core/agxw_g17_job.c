@@ -2214,7 +2214,11 @@ static int claim_context(struct agxw_g17_job *j)
     enter(j, AGXW_G17_JOB_STAGE_CONTEXT);
     if (j->external_vm)
     {
-        /* Items 79, 80: the owner's slot, published by the owner. */
+        /* Items 79, 80: the owner's slot, published by the owner. Item 84:
+         * one session per slot per boot. */
+        if (j->boot->job_contexts & (UINT64_C(1) << j->context))
+            return fail(j, AGXW_G17_JOB_ERR_BUSY, 0x5107u | ((uint64_t)j->context << 16));
+        j->boot->job_contexts |= UINT64_C(1) << j->context;
         j->trace.context_id = j->context;
         j->trace.ttbat[0] = j->vm_ttb[0];
         j->trace.ttbat[1] = j->vm_ttb[1];
@@ -2225,6 +2229,9 @@ static int claim_context(struct agxw_g17_job *j)
     j->trace.context_id = j->context;
     if (get64(ttbs, (size_t)j->context * 16u) != 0u || get64(ttbs, (size_t)j->context * 16u + 8u) != 0u)
         return fail(j, AGXW_G17_JOB_ERR_BUSY, get64(ttbs, (size_t)j->context * 16u));
+    if (j->boot->job_contexts & (UINT64_C(1) << j->context))
+        return fail(j, AGXW_G17_JOB_ERR_BUSY, 0x5107u | ((uint64_t)j->context << 16));
+    j->boot->job_contexts |= UINT64_C(1) << j->context;
     j->trace.ttbat[0] = j->user_root.physical | TTB_VALID | ((uint64_t)j->context << 48);
     j->trace.ttbat[1] = j->empty_root.physical | TTB_VALID | ((uint64_t)j->context << 48);
     return 0;
