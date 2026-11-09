@@ -97,6 +97,15 @@ def words_json(w):
             "core_masks": [f"0x{m:08x}" for m in w["core_masks"]]}
 
 
+def read_bits(w):
+    """The bits agxw_g17_params_build (and Linux get_g17_id) reads: ID_VERSION
+    family and revision, ID_COUNTS_1 dies/clusters/cores. The client's rebuild
+    can only give these back (the J813's variant byte 0x02 and ID_COUNTS_1[23:20]
+    are not in the reply)."""
+    return {"id_version": w["id_version"] & 0xFF00FF00, "id_counts_1": w["id_counts_1"] & 0x000FFFFF,
+            "core_masks": list(w["core_masks"])}
+
+
 def run_case(mock, case, words, out, directory=None):
     d = out / (directory or case)
     shutil.rmtree(d, ignore_errors=True)
@@ -220,7 +229,7 @@ def run_ok(mock, out, words, expected, prefix, fields):
           json.dumps(receipt["vm_layout"]))
     rb = receipt["kmd_params_rebuild"]
     check("ok.kmd_params_rebuild_matches", rb["matches"] is True and rb["sha256"] == psha and
-          rb["differing_fields"] == [] and rb["identity_words"] == words_json(words),
+          rb["differing_fields"] == [] and rb["identity_words"] == words_json(read_bits(words)),
           f"rebuilt from the reply's measured fields: {rb['identity_words']}")
     check("ok.hardware_dependent_ranges", receipt["hardware_dependent"]["fields"] == expected["hardware_dependent"],
           ", ".join(f"{f['name']}@{f['offset']}+{f['bytes']}" for f in expected["hardware_dependent"]))
@@ -244,7 +253,7 @@ NEGATIVE = [
     ("chip_mismatch", 15, "params_chip_id_matches_identity", "0x6020"),
     ("generation_mismatch", 15, "params_gpu_generation_matches_identity", "0xe"),
     ("variant_mismatch", 15, "params_gpu_variant_matches_identity", "0x53"),
-    ("revision_mismatch", 15, "params_gpu_revision_matches_identity", "0x11"),
+    ("revision_mismatch", 15, "params_gpu_revision_matches_identity", "0x21"),
     ("vm_layout", 16, "params_vm_layout_well_formed", -1),            # vm_end past 1 << 42
 ]
 

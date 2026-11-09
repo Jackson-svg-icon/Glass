@@ -204,7 +204,7 @@ typedef struct _AGXW_ADAPTER_IDENTITY {
     uint32_t chip_id;           /* BCD, 0x6020 for T6020 */
     uint32_t gpu_generation;    /* 14 for G14 */
     uint32_t gpu_variant;       /* 'S' (0x53) for G14S */
-    uint32_t gpu_revision;      /* BCD; 0x10 == "B1" */
+    uint32_t gpu_revision;      /* BCD; 0x10 == "B0", 0x20 == "C0" */
     uint32_t contract_version;  /* AGXW_CONTRACT_VERSION, see §9 */
     uint64_t features;          /* drm_asahi_feature bits, mirrored */
     uint32_t params_blob_size;  /* == sizeof(drm_asahi_params_global) == 592 */

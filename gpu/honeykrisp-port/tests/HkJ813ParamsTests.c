@@ -5,9 +5,10 @@
  * The 616 parameter bytes come from the KMD's own builder
  * (drivers/AppleAgxWddm/core/agxw_g17_params.c) for the measured J813 identity
  * the agx-wddm-g17-params suite publishes as its artifact (ID_VERSION
- * 0x0B001000, one die, one cluster of 10 cores, mask 0x3ff). They are read
- * back at the offsets of Mesa cd05d39's drm_asahi_params_global, as the winsys
- * reads the escape payload, and then drive the Mesa winsys core
+ * 0x0B022000, revision 0x20 = C0; one die, one cluster of 10 cores, mask
+ * 0x3ff). They are read back at the offsets of Mesa cd05d39's
+ * drm_asahi_params_global, as the winsys reads the escape payload, and then
+ * drive the Mesa winsys core
  * (src/asahi/lib/agx_d3dkmt_core.c) through what the first real run does:
  * adapter recognition, the user VA layout, VM_CREATE's reservations, the
  * device-open binds of the zero and scratch pages at 4 GiB (agx_open_device),
@@ -78,8 +79,8 @@ main(void)
 {
    /* 1. The bytes, as the KMD produces them. */
    const struct agxw_g17_params_identity measured = {
-      .id_version = 0x0B001000u,
-      .id_counts_1 = 0x0001010Au,
+      .id_version = 0x0B022000u,
+      .id_counts_1 = 0x0011010Au,
       .core_masks = {0x3FFu, 0u, 0u},
    };
    struct agxw_g17_params_global kmd;

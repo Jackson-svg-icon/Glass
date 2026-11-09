@@ -158,16 +158,16 @@ every other byte is fixed by the KMD code and the J813 profile.
 `agxw_g17_params_build`, compiled into the client, on identity words rebuilt
 from those measured fields: `matches: true` means the live bytes are exactly
 what this KMD code produces for this hardware; `differing_fields` names any
-field that is not. For the KMD at 73917be:
+field that is not. For the KMD at 1b03380 (vm_start `0x4000`):
 
-- the suite's committed record (ID_VERSION `0x0b001000`, one die, one cluster
-  of 10 cores, mask `0x3ff`): `a6493883…0661ba`
-  (`test/get_params_expected.json`);
-- the J813 words boot 103 measured (`run-37-boot103-scrub-attempt` boot
-  trace: ID_VERSION `0x0b022000`, ID_COUNTS_1 `0x0011010a`, masks
-  `0x3ff/0/0`, so revision `0x20`): `8b6101af…f8468f`, differing from the
-  committed record only in `gpu_revision`. `make get-params-test` recomputes
-  it when that trace is present (`BOOT_TRACE=`).
+- the suite's committed J813 record, the words the J813 measured (boot 103
+  and 104 boot traces: ID_VERSION `0x0b022000`, ID_COUNTS_1 `0x0011010a`,
+  masks `0x3ff/0/0`, so revision `0x20` = C0): `6540dd68…7328e1`
+  (`test/get_params_expected.json`), Linux e50ba38's GET_PARAMS on the J813
+  but for features `0x1` and memory limits 0. `make get-params-test`
+  recomputes it from the boot 103 trace when present (`BOOT_TRACE=`);
+- boot 104's live reply, from the KMD at e628c6c (vm_start
+  `0x10_0000_0000`, before the VA change): `8b6101af…f8468f`.
 
 **Host test** (`make get-params-test`, no private inputs): a mock KMD built
 from the KMD's own code (identity as `AppleAgxWddm.c` initialises it,
