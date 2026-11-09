@@ -57,8 +57,10 @@ HEADERS     := $(wildcard src/*.h) $(WDDM_CORE)/agxw_contract.h $(WDDM_CORE)/agx
 # -std=c99 like gpu/vkprobe; no CRT: own entry point, own mem* (src/g17tc_rt.c).
 ARM64_CFLAGS := -std=c99 -O2 -Wall -Wextra -ffreestanding -ffunction-sections -fdata-sections \
                 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 $(ARM64_SYS) $(INCLUDES)
+# --no-insert-timestamp: reproducible exe, so the hash a hardware package pins
+# can be rebuilt from the same sources.
 ARM64_LDFLAGS := -nostdlib -Wl,-e,g17tc_entry -Wl,--subsystem,console -Wl,--gc-sections \
-                 -L$(BUILD)/arm64 -lkernel32 -lshell32
+                 -Wl,--no-insert-timestamp -L$(BUILD)/arm64 -lkernel32 -lshell32
 
 EXE := $(BUILD)/g17-triangle-client-arm64.exe
 

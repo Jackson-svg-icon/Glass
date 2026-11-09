@@ -230,6 +230,64 @@ classifies `[0x10_0000_0000, 0x18_0000_0000)` as driver-private while Linux
 
 It proves the plan (runs, VAs, flags, segments, reservations), the exact
 submit bytes, the private-data bytes, the D3DKMT struct layouts, SHA-256 and
-the oracle. It cannot prove anything about dxgkrnl's or the KMD's behaviour:
-those are exactly the J813 run's job, and the receipt is laid out so that run
-can be judged without re-running it.
+the oracle, and for `--repeat` the argument bounds, the stop-at-first-failure
+judgement (on the Linux image and its partial/untouched/±1 variants) and the
+receipt encoding. It cannot prove anything about dxgkrnl's or the KMD's
+behaviour: those are exactly the J813 run's job, and the receipt is laid out
+so that run can be judged without re-running it.
+
+## 21. Repeat: many generations on one device (`--repeat N`)
+
+`--repeat N` (2..64) runs the same job N times on one adapter, device,
+context, set of allocations and maps: refill the output pages with 0xa5,
+submit, wait, read back, judge. Pass = every requested generation matched
+Linux. The loop stops at the first failing generation; its number, verdict
+and evidence are in `repeat.generations[]`, in a `repeat_gen` stdout step,
+and its pixels in `triangle-fail.rgba`. `--repeat 1` (default) is the single
+run of §1-20, byte-identical receipt included.
+
+- **Stale output if the refill never reached GPU-visible memory.** If the
+  0xa5 refill is lost (sits in a write buffer, lands in a different view than
+  the one read back), generation N would read generation N-1's correct pixels
+  without drawing. *Detected*: each refill goes through the Lock2 pointers the
+  upload used (allocations stay locked, mapped and resident for the whole
+  run), then `FlushProcessWriteBuffers` + `dsb sy`, then all 262144 bytes are
+  read back through the read-back mapping and must be 0xa5, else verdict
+  `refill_not_a5`, exit 5, and the generation is **not submitted**.
+  `submit_and_wait` releases host writes again before `D3DKMTSubmitCommand`,
+  and every submit resends the v5 private data naming every mapped run,
+  output pages included, as clean ranges with `HOST_WRITES_RELEASED`, so the
+  KMD's CPU-to-GPU handoff runs per generation. *Residual*: the payload is
+  identical every time, so a KMD that put generation N-1's pixels back after
+  the refill (a stale shadow copy-back) would read as a pass; the per-generation
+  fence values and `wait_ms` are the evidence then. With `--submit-version 1`
+  there are no clean ranges: only write-combining plus the barrier.
+- **Fence value reuse.** Signalling value 1 every time would let generation 2's
+  wait return on generation 1's value and read a half-drawn or untouched
+  image (or, worse, the previous one). *Prevented*: the fence starts at 0 and
+  generation g signals and waits for exactly g (strictly increasing; host
+  test). Before each submit the CPU-visible value must be below g (else
+  `fence_value_reused`, not submitted); after the wait it must equal g:
+  below is `fence_value_low`, above any value this client signalled is
+  `fence_value_ahead`. All exit 8.
+- **Partial images from an early completion race.** A fence reported before
+  the GPU's writes land is the race the KMD completion design closes. The
+  per-generation refill turns a premature read into `partial` (pixels still
+  `a5a5a5a5`, counted in `pixels_a5`) or `untouched`, exit 9, with the
+  image kept as `triangle-fail.rgba`. *Residual*: a late write from
+  generation N that lands after N+1's refill check carries the same pixels
+  and can hide a partial N+1; the refill check only catches late writes that
+  land between the refill and its read-back.
+- **Device error.** dxgkrnl sets monitored fences to all ones on device
+  removal/reset, which satisfies every wait. A fence of all ones before the
+  submit or after the wait is `device_error` (exit 8), judged before the wait
+  result and the pixels, so stale Linux-identical memory cannot pass.
+- **Timeout in generation g**: exit 7, pixels recorded as
+  `output_after_timeout`, no explicit teardown (§12).
+- **Counting.** `requested`, `completed` (generations judged, the failing one
+  included) and `passed`; `result` is `pass` only when all three are equal.
+  The top-level `output`/`oracle`/`sha256`/`wait`/`fence` fields describe the
+  last generation, which after a failure is the failing one.
+- *Not covered*: a second device in the same boot (a known driver failure,
+  fixed separately). The single run (`--repeat 1`) keeps its §13 fence check
+  (value ≥ 1) and does not add the all-ones or above-value checks.

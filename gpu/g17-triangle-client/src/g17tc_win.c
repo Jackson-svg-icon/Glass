@@ -22,19 +22,19 @@
 #define G17TC_VERSION "1"
 
 enum {
-    EXIT_PASS = 0,
-    EXIT_USAGE = 1,
-    EXIT_INPUT = 2,
-    EXIT_ADAPTER = 3,
-    EXIT_SETUP = 4,
-    EXIT_MEMORY = 5,
-    EXIT_SUBMIT = 6,
-    EXIT_TIMEOUT = 7,
-    EXIT_WAIT = 8,
-    EXIT_OUTPUT = 9,
-    EXIT_WRITE = 10,
-    EXIT_SELFTEST = 11,
-    EXIT_NOT_BIT_EXACT = 12
+    EXIT_PASS = G17TC_EXIT_PASS,
+    EXIT_USAGE = G17TC_EXIT_USAGE,
+    EXIT_INPUT = G17TC_EXIT_INPUT,
+    EXIT_ADAPTER = G17TC_EXIT_ADAPTER,
+    EXIT_SETUP = G17TC_EXIT_SETUP,
+    EXIT_MEMORY = G17TC_EXIT_MEMORY,
+    EXIT_SUBMIT = G17TC_EXIT_SUBMIT,
+    EXIT_TIMEOUT = G17TC_EXIT_TIMEOUT,
+    EXIT_WAIT = G17TC_EXIT_WAIT,
+    EXIT_OUTPUT = G17TC_EXIT_OUTPUT,
+    EXIT_WRITE = G17TC_EXIT_WRITE,
+    EXIT_SELFTEST = G17TC_EXIT_SELFTEST,
+    EXIT_NOT_BIT_EXACT = G17TC_EXIT_NOT_BIT_EXACT
 };
 
 static const uint8_t k_bundle_sha256[32] = { /* agxw_g17_triangle_bundle_sha256 */
@@ -130,6 +130,7 @@ static struct {
     uint32_t timeout_ms;
     uint32_t map_mode;
     uint32_t submit_version;
+    uint32_t repeat; /* 1 = the single-job run, byte-identical receipt */
     uint64_t dma_va;
     int ro_as_rw, no_exec, dry_run, list_only;
     /* inputs */
@@ -161,6 +162,7 @@ static struct {
     kmt_status submit_status, signal_status, wait_status;
     const char *wait_result;
     uint64_t wait_ms;
+    uint64_t signal_value;
     uint64_t fence_value_after;
     uint8_t *rgba;
     int have_rgba;
@@ -172,10 +174,12 @@ static struct {
     int exit_code;
     const char *failure;
     const char *teardown;
+    const char *fail_image; /* "triangle-fail.rgba" once written */
 } G;
 
 static struct alloc_state g_seg[G17TC_MAX_SEGMENTS];
 static struct g17tc_plan g_plan;
+static struct g17tc_repeat g_repeat;
 static uint64_t g_private_storage[(sizeof(struct agxw_submit_private_v5) +
                                    2u * AGXW_MAX_READ_RANGES_PER_SUBMIT *
                                        sizeof(struct agxw_submit_read_range)) /
@@ -280,31 +284,12 @@ static int str_contains(const char *hay, const char *needle)
     return 0;
 }
 
+_Static_assert(sizeof(WCHAR) == sizeof(uint16_t), "CommandLineToArgvW strings are UTF-16");
+
+/* The parser lives in g17tc_core.c so the host test runs the same code. */
 static int parse_u64(const WCHAR *s, uint64_t *out)
 {
-    uint64_t v = 0;
-    int base = 10, digits = 0;
-    if (s[0] == L'0' && (s[1] == L'x' || s[1] == L'X'))
-        base = 16, s += 2;
-    for (; *s; s++) {
-        unsigned d;
-        if (*s >= L'0' && *s <= L'9')
-            d = (unsigned)(*s - L'0');
-        else if (base == 16 && *s >= L'a' && *s <= L'f')
-            d = (unsigned)(*s - L'a' + 10);
-        else if (base == 16 && *s >= L'A' && *s <= L'F')
-            d = (unsigned)(*s - L'A' + 10);
-        else
-            return -1;
-        if (v > (UINT64_MAX - d) / (uint64_t)base)
-            return -1;
-        v = v * (uint64_t)base + d;
-        digits++;
-    }
-    if (digits == 0)
-        return -1;
-    *out = v;
-    return 0;
+    return g17tc_parse_u64_w((const uint16_t *)s, out);
 }
 
 static void u64_to_dec(uint64_t v, char *out)
@@ -416,7 +401,7 @@ static void usage(void)
         "usage: g17-triangle-client --bundle PATH [--out DIR] [--timeout-ms N]\n"
         "       [--map exact|block64] [--submit-version 5|1] [--dma-va HEX]\n"
         "       [--pnp ID] [--description TEXT] [--ro-as-rw] [--no-exec]\n"
-        "       [--dry-run] [--list-adapters]\n"
+        "       [--repeat N (1..64)] [--dry-run] [--list-adapters]\n"
         "exit: 0 pass, 1 usage, 2 input, 3 adapter, 4 setup, 5 memory/VA, 6 submit,\n"
         "      7 timeout, 8 wait error, 9 output wrong, 10 write, 11 selftest,\n"
         "      12 oracle pass but not bit-exact\n";
@@ -432,6 +417,7 @@ static int parse_args(void)
     G.timeout_ms = 10000;
     G.map_mode = G17TC_MAP_EXACT;
     G.submit_version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
+    G.repeat = 1;
     G.dma_va = G17TC_DEFAULT_DMA_VA;
     wcs_copy(G.out_dir, 1024, L".");
     wcs_copy(G.pnp_id, 256, L"ACPI\\AURA8170\\0");
@@ -468,6 +454,10 @@ static int parse_args(void)
             i++;
         } else if (wcs_eq(a, L"--dma-va") && next) {
             if (parse_u64(next, &G.dma_va))
+                return -1;
+            i++;
+        } else if (wcs_eq(a, L"--repeat") && next) {
+            if (g17tc_parse_repeat((const uint16_t *)next, &G.repeat))
                 return -1;
             i++;
         } else if (wcs_eq(a, L"--pnp") && next) {
@@ -565,11 +555,13 @@ static int write_file_atomic(const WCHAR *name, const void *data, size_t size, D
 
 static void remove_stale_outputs(void)
 {
-    static const WCHAR *const names[2] = {L"receipt.json", L"triangle.rgba"};
-    int i;
+    static const WCHAR *const names[3] = {L"receipt.json", L"triangle.rgba", L"triangle-fail.rgba"};
+    /* triangle-fail.rgba only exists in repeat mode; --repeat 1 keeps the
+     * single-run step byte-identical. */
+    int i, count = G.repeat > 1 ? 3 : 2;
     step_begin("remove_stale_outputs");
     g17tc_json_arr_begin(&L, "files");
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < count; i++) {
         static WCHAR path[1100];
         static char u[1200];
         DWORD err = 0;
@@ -1217,15 +1209,21 @@ static int create_context_and_fence(void)
     return 0;
 }
 
-static int submit_and_wait(void)
+/* Submit the one DMA buffer, queue the GPU signal of `value` on the fence and
+ * wait for it (bounded). The SubmitCommand arguments and the private data are
+ * the same bytes every time; only the fence value changes.
+ * g == NULL: the single-job run (value 1), steps and failures exactly as
+ * before --repeat. g != NULL: one repeat generation (value = generation);
+ * the outcome goes to *g for g17tc_gen_judge and nothing here calls fail(). */
+static int submit_and_wait(uint64_t value, struct g17tc_gen *g)
 {
     struct kmt_submitcommand sc;
     struct kmt_signalsyncfromgpu sg;
     struct kmt_waitsyncfromcpu w;
-    static const uint64_t one = 1;
     DWORD r;
     uint64_t t0;
 
+    G.signal_value = value;
     FlushProcessWriteBuffers();
     barrier_full();
     memset(&sc, 0, sizeof(sc));
@@ -1239,6 +1237,8 @@ static int submit_and_wait(void)
     G.submit_status = K.SubmitCommand(&sc);
     step_begin("submit");
     step_call("D3DKMTSubmitCommand", G.submit_status);
+    if (g)
+        g17tc_json_u64(&L, "gen", g->gen);
     g17tc_json_hex(&L, "commands", sc.Commands);
     g17tc_json_u64(&L, "command_length", sc.CommandLength);
     g17tc_json_u64(&L, "private_version", G.submit_version);
@@ -1246,26 +1246,30 @@ static int submit_and_wait(void)
     g17tc_json_digest(&L, "dma_sha256", G.dma_sha);
     step_end();
     if (!KMT_SUCCESS(G.submit_status))
-        return fail(EXIT_SUBMIT, "D3DKMTSubmitCommand failed");
+        return g ? -1 : fail(EXIT_SUBMIT, "D3DKMTSubmitCommand failed");
 
     memset(&sg, 0, sizeof(sg));
     sg.hContext = G.context;
     sg.ObjectCount = 1;
     sg.ObjectHandleArray = &G.fence;
-    sg.u.MonitoredFenceValueArray = &one;
+    sg.u.MonitoredFenceValueArray = &value;
     G.signal_status = K.SignalSynchronizationObjectFromGpu(&sg);
     step_begin("signal_fence_from_gpu");
     step_call("D3DKMTSignalSynchronizationObjectFromGpu", G.signal_status);
-    g17tc_json_u64(&L, "value", one);
+    if (g)
+        g17tc_json_u64(&L, "gen", g->gen);
+    g17tc_json_u64(&L, "value", value);
     step_end();
     if (!KMT_SUCCESS(G.signal_status))
-        return fail(EXIT_SUBMIT, "D3DKMTSignalSynchronizationObjectFromGpu failed; not waiting");
+        return g ? -1 : fail(EXIT_SUBMIT, "D3DKMTSignalSynchronizationObjectFromGpu failed; not waiting");
+    if (g)
+        g->submitted = 1;
 
     memset(&w, 0, sizeof(w));
     w.hDevice = G.device;
     w.ObjectCount = 1;
     w.ObjectHandleArray = &G.fence;
-    w.FenceValueArray = &one;
+    w.FenceValueArray = &value;
     w.hAsyncEvent = G.event;
     ResetEvent(G.event);
     t0 = elapsed_ms();
@@ -1274,44 +1278,63 @@ static int submit_and_wait(void)
         G.wait_result = "error";
         step_begin("wait_fence");
         step_call("D3DKMTWaitForSynchronizationObjectFromCpu", G.wait_status);
+        if (g) {
+            g->wait = G17TC_WAIT_ERROR;
+            g->fence_after = G.fence_value_after = G.fence_cpu != NULL ? *G.fence_cpu : 0;
+            g17tc_json_u64(&L, "gen", g->gen);
+            g17tc_json_u64(&L, "fence_cpu_value", g->fence_after);
+        }
         step_end();
-        return fail(EXIT_WAIT, "D3DKMTWaitForSynchronizationObjectFromCpu failed");
+        return g ? -1 : fail(EXIT_WAIT, "D3DKMTWaitForSynchronizationObjectFromCpu failed");
     }
     r = WaitForSingleObject(G.event, G.timeout_ms);
     G.wait_ms = elapsed_ms() - t0;
     G.fence_value_after = G.fence_cpu != NULL ? *G.fence_cpu : 0;
-    G.wait_result = r == WAIT_OBJECT_0 ? (G.fence_cpu == NULL || G.fence_value_after >= one ? "signalled"
-                                                                                          : "signalled_value_low")
+    G.wait_result = r == WAIT_OBJECT_0 ? (G.fence_cpu == NULL || G.fence_value_after >= value ? "signalled"
+                                                                                            : "signalled_value_low")
                     : r == WAIT_TIMEOUT ? "timeout"
                                         : "error";
     step_begin("wait_fence");
     step_call("D3DKMTWaitForSynchronizationObjectFromCpu", G.wait_status);
+    if (g) {
+        g17tc_json_u64(&L, "gen", g->gen);
+        g17tc_json_u64(&L, "value", value);
+    }
     g17tc_json_u64(&L, "timeout_ms", G.timeout_ms);
     g17tc_json_u64(&L, "elapsed_ms", G.wait_ms);
     g17tc_json_u64(&L, "fence_cpu_value", G.fence_value_after);
     g17tc_json_str(&L, "result", G.wait_result);
     step_end();
+    if (g) {
+        G.timed_out = r == WAIT_TIMEOUT;
+        g->wait = r == WAIT_OBJECT_0 ? G17TC_WAIT_SIGNALLED : r == WAIT_TIMEOUT ? G17TC_WAIT_TIMEOUT : G17TC_WAIT_ERROR;
+        g->wait_ms = G.wait_ms;
+        g->fence_after = G.fence_value_after;
+        return 0;
+    }
     if (r == WAIT_TIMEOUT) {
         G.timed_out = 1;
         return fail(EXIT_TIMEOUT, "completion fence did not signal within the bound");
     }
-    if (r != WAIT_OBJECT_0 || (G.fence_cpu != NULL && G.fence_value_after < one))
+    if (r != WAIT_OBJECT_0 || (G.fence_cpu != NULL && G.fence_value_after < value))
         return fail(EXIT_WAIT, "completion wait failed or fence value below the signalled value");
     return 0;
 }
 
-static void read_back(int after_timeout)
+/* Copy the 16 output pages out and judge them into G (no step). */
+static int capture_output(void)
 {
     uint32_t i;
+    G.have_rgba = 0;
     if (G.rgba == NULL)
         G.rgba = (uint8_t *)xalloc(AGXW_G17_TRIANGLE_BYTES);
     if (G.rgba == NULL)
-        return;
+        return 0;
     barrier_full();
     for (i = 0; i < G17TC_OUTPUT_PAGES; i++) {
         const struct g17tc_output_page *o = &g_plan.output[i];
         if (g_seg[o->segment].cpu == NULL)
-            return;
+            return 0;
         memcpy(G.rgba + (size_t)i * G17TC_PAGE, g_seg[o->segment].cpu + o->offset, (size_t)G17TC_PAGE);
     }
     G.have_rgba = 1;
@@ -1319,6 +1342,13 @@ static void read_back(int after_timeout)
     agxw_g17_triangle_check(G.rgba, &G.oracle);
     g17tc_sha256(G.rgba, AGXW_G17_TRIANGLE_BYTES, G.rgba_sha);
     G.matches_linux = memcmp(G.rgba_sha, k_linux_rgba_sha256, 32) == 0;
+    return 1;
+}
+
+static void read_back(int after_timeout)
+{
+    if (!capture_output())
+        return;
     step_begin(after_timeout ? "output_after_timeout" : "read_back");
     g17tc_json_str(&L, "classification", G.output.name);
     g17tc_json_u64(&L, "bytes_a5", G.output.bytes_a5);
@@ -1331,6 +1361,80 @@ static void read_back(int after_timeout)
     g17tc_json_digest(&L, "sha256", G.rgba_sha);
     g17tc_json_bool(&L, "matches_linux", G.matches_linux);
     step_end();
+}
+
+/* ----------------------------------------------------------------- repeat */
+
+/* Generation steps 1-2: 0xa5 over the 16 output pages through the Lock2
+ * pointers held since setup_memory() -- the upload's own write path; every
+ * allocation stays locked, mapped and resident (one MakeResident, never
+ * evicted) for the whole run -- then the host release the first submit also
+ * gets (FlushProcessWriteBuffers + dsb sy), then the 0xa5 bytes counted back
+ * through the same mapping the read-back uses. The v5 private data, sent
+ * unchanged with every submit, names every mapped run (output pages
+ * included) as a clean range with HOST_WRITES_RELEASED, so the KMD's
+ * CPU-to-GPU handoff covers the refill on each generation; submit_and_wait()
+ * releases host writes once more right before D3DKMTSubmitCommand. */
+static uint32_t refill_output(void)
+{
+    uint32_t i, k, a5 = 0;
+    for (i = 0; i < G17TC_OUTPUT_PAGES; i++) {
+        const struct g17tc_output_page *o = &g_plan.output[i];
+        if (g_seg[o->segment].cpu == NULL)
+            return 0;
+        memset(g_seg[o->segment].cpu + o->offset, 0xa5, (size_t)G17TC_PAGE);
+    }
+    FlushProcessWriteBuffers();
+    barrier_full();
+    for (i = 0; i < G17TC_OUTPUT_PAGES; i++) {
+        const volatile uint8_t *src = g_seg[g_plan.output[i].segment].cpu + g_plan.output[i].offset;
+        for (k = 0; k < G17TC_PAGE; k++)
+            a5 += (uint32_t)(src[k] == 0xa5u);
+    }
+    return a5;
+}
+
+/* N generations of the same job on this device, context, allocations and
+ * maps. Generation g signals and waits for fence value g (the fence was
+ * created at 0), so no wait can be satisfied by an earlier generation. The
+ * top-level receipt fields describe the last generation; the loop stops at
+ * the first failing one (g17tc_repeat_next). */
+static int run_repeat(void)
+{
+    struct g17tc_gen *g;
+    while ((g = g17tc_repeat_next(&g_repeat)) != NULL) {
+        uint32_t v;
+        G.have_rgba = 0;
+        G.submit_status = G.signal_status = G.wait_status = 0;
+        G.wait_result = "not_reached";
+        G.wait_ms = 0;
+        G.fence_value_after = 0;
+        G.signal_value = g->signal_value;
+
+        g->refill_bytes_a5 = refill_output();
+        g->fence_visible = G.fence_cpu != NULL;
+        g->fence_before = g->fence_visible ? *G.fence_cpu : 0;
+        if (g17tc_gen_presubmit_verdict(g) == G17TC_GEN_PASS) {
+            submit_and_wait(g->signal_value, g);
+            /* after a timeout the pixels are diagnostic only, as in the single run */
+            if ((g->wait == G17TC_WAIT_SIGNALLED || g->wait == G17TC_WAIT_TIMEOUT) && capture_output()) {
+                g->have_image = 1;
+                g->output = G.output;
+                g->oracle = G.oracle;
+                memcpy(g->sha256, G.rgba_sha, 32);
+                g->matches_linux = (uint32_t)G.matches_linux;
+            }
+        }
+        v = g17tc_repeat_commit(&g_repeat);
+        step_begin("repeat_gen");
+        g17tc_gen_json(&L, g);
+        step_end();
+        if (v != G17TC_GEN_PASS)
+            return fail(g17tc_gen_exit_code(v), g17tc_gen_reason(v));
+    }
+    if (!g17tc_repeat_passed(&g_repeat))
+        return fail(EXIT_OUTPUT, "repeat: fewer generations passed than requested");
+    return EXIT_PASS;
 }
 
 /* ---------------------------------------------------------------- receipt */
@@ -1467,7 +1571,7 @@ static void receipt_build(struct g17tc_json *R)
 
     g17tc_json_obj_begin(R, "fence");
     g17tc_json_hex32(R, "hSyncObject", G.fence);
-    g17tc_json_u64(R, "signal_value", 1);
+    g17tc_json_u64(R, "signal_value", G.signal_value);
     g17tc_json_u64(R, "cpu_value_after_wait", G.fence_value_after);
     g17tc_json_obj_end(R);
 
@@ -1507,6 +1611,8 @@ static void receipt_build(struct g17tc_json *R)
     }
     g17tc_json_digest(R, "linux_sha256", k_linux_rgba_sha256);
     g17tc_json_bool(R, "matches_linux", G.have_rgba && !G.timed_out && G.matches_linux);
+    if (G.repeat > 1)
+        g17tc_repeat_json(R, "repeat", &g_repeat, G.fail_image);
 
     g17tc_json_raw(R, "steps", g_steps_buf, STEPS.len);
     {
@@ -1719,7 +1825,11 @@ static int run(void)
     if (G.dry_run)
         return EXIT_PASS;
     if (load_d3dkmt() || discover_adapter() || open_adapter() || create_device() || setup_memory() ||
-        create_context_and_fence() || submit_and_wait())
+        create_context_and_fence())
+        return G.exit_code;
+    if (G.repeat > 1)
+        return run_repeat();
+    if (submit_and_wait(1, NULL))
         return G.exit_code;
     read_back(0);
     if (!G.have_rgba)
@@ -1754,6 +1864,7 @@ void g17tc_entry(void)
     memcpy(G.run_id + n, dec, g17tc_strlen(dec) + 1);
     G.wait_result = "not_reached";
     G.teardown = "not_started";
+    G.signal_value = 1;
     g17tc_json_init(&STEPS, g_steps_buf, sizeof(g_steps_buf));
     g17tc_json_arr_begin(&STEPS, NULL);
 
@@ -1761,11 +1872,14 @@ void g17tc_entry(void)
         usage();
         ExitProcess(EXIT_USAGE);
     }
+    g17tc_repeat_init(&g_repeat, G.repeat);
     step_begin("start");
     g17tc_json_str(&L, "tool", "g17-triangle-client");
     g17tc_json_str(&L, "run_id", G.run_id);
     g17tc_json_bool(&L, "dry_run", G.dry_run);
     g17tc_json_bool(&L, "list_adapters", G.list_only);
+    if (G.repeat > 1)
+        g17tc_json_u64(&L, "repeat", G.repeat);
     step_end();
 
     if (G.list_only) {
@@ -1784,6 +1898,19 @@ void g17tc_entry(void)
         g17tc_json_str(&L, "file", "triangle.rgba");
         g17tc_json_bool(&L, "ok", write_file_atomic(L"triangle.rgba", G.rgba, AGXW_G17_TRIANGLE_BYTES, &err) == 0);
         step_end();
+        /* The loop stops at the first failure, so the first failing
+         * generation is the last one and G.rgba holds its pixels. */
+        if (G.repeat > 1 && g_repeat.first_failed != 0 && g_repeat.first_failed == g_repeat.completed &&
+            g_repeat.gen[g_repeat.first_failed - 1].have_image) {
+            int ok = write_file_atomic(L"triangle-fail.rgba", G.rgba, AGXW_G17_TRIANGLE_BYTES, &err) == 0;
+            step_begin("write_image");
+            g17tc_json_str(&L, "file", "triangle-fail.rgba");
+            g17tc_json_u64(&L, "gen", g_repeat.first_failed);
+            g17tc_json_bool(&L, "ok", ok);
+            step_end();
+            if (ok)
+                G.fail_image = "triangle-fail.rgba";
+        }
     }
     /* The receipt is on disk before any teardown call that could block. */
     G.teardown = G.timed_out ? "skipped_after_timeout" : G.dry_run ? "not_needed" : "pending";

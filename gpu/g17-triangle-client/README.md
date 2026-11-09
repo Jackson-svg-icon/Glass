@@ -86,6 +86,7 @@ guest, then from an elevated or normal console:
     g17-triangle-client-arm64.exe --bundle C:\aurora\m5-graphics.bin --dry-run --out C:\aurora\g17
     g17-triangle-client-arm64.exe --list-adapters
     g17-triangle-client-arm64.exe --bundle C:\aurora\m5-graphics.bin --out C:\aurora\g17 > C:\aurora\g17\log.jsonl
+    g17-triangle-client-arm64.exe --bundle C:\aurora\m5-graphics.bin --repeat 32 --out C:\aurora\g17 > C:\aurora\g17\log.jsonl
 
 `--dry-run` touches no GPU object (bundle, plan, submit bytes, advisory
 validator verdicts; receipt `result: "dry_run"`). `--list-adapters` performs
@@ -94,7 +95,8 @@ discovery only (no receipt). The `--out` directory must exist.
 Options:
 
 - `--bundle PATH` (required except for `--list-adapters`)
-- `--out DIR` (default `.`): `receipt.json`, `triangle.rgba`
+- `--out DIR` (default `.`): `receipt.json`, `triangle.rgba` (and
+  `triangle-fail.rgba` with `--repeat`)
 - `--timeout-ms N` (default 10000, max 120000): every wait is bounded by it
 - `--map exact|block64` (default `exact`): `block64` maps whole 64 KiB blocks
   (30 allocations, 0xf8000 extra zero bytes mapped, no RO/RW mixing) for a
@@ -105,6 +107,47 @@ Options:
   `Apple M5 GPU`)
 - `--ro-as-rw`: map RO runs writable (recorded fidelity downgrade)
 - `--no-exec`: no `Execute`/`AGXW_VAPROT_USC` on USC-window runs
+- `--repeat N` (1..64, default 1): run the job N times on the same device;
+  1 is the single run with an unchanged receipt (see below)
+
+## Repeat (`--repeat N`)
+
+One adapter, device, context, set of allocations and maps; steps 1-6 run
+once, then for generation g = 1..N:
+
+1. refill the 16 output pages with `0xa5` through the `Lock2` pointers kept
+   since the upload, `FlushProcessWriteBuffers` + `dsb sy`, read all 262144
+   bytes back as `0xa5` (otherwise the generation is not submitted);
+2. `D3DKMTSubmitCommand` with the same DMA buffer and v5 private data (every
+   mapped run, output pages included, as read and clean ranges with
+   `HOST_WRITES_RELEASED`, so the KMD's host-to-GPU handoff covers each
+   refill), then `D3DKMTSignalSynchronizationObjectFromGpu(fence, g)`: the
+   fence starts at 0, so values are 1, 2, … N and the CPU-visible value must
+   be below g before the submit;
+3. the same bounded wait; the fence must read exactly g afterwards (all ones
+   = device error);
+4. read back, classify, oracle, SHA-256, one `repeat_gen` stdout step.
+
+It stops at the first failing generation (`g17tc_gen_judge`: refill, fence
+reuse, submit, device error, timeout, wait error, fence low/ahead, untouched,
+partial, oracle, not bit-exact). The receipt gains
+
+    "repeat": {"requested": N, "completed": c, "passed": p,
+               "first_failed_gen": g|null, "fail_image": "triangle-fail.rgba"|null,
+               "generations": [{"gen", "verdict", "signal_value",
+                 "fence_value_before_submit", "wait", "wait_ms",
+                 "fence_value_after_wait", "refill_bytes_a5", "classification",
+                 "bytes_a5", "pixels_a5", "foreground", "background",
+                 "unexpected", "wrong", "oracle_passed", "sha256" (first 16 hex),
+                 "matches_linux"}, …]}
+
+`completed` counts the failing generation; `result` is `pass` only when every
+requested generation matched Linux. The existing top-level fields
+(`submit`, `fence`, `wait`, `output`, `oracle`, `sha256`, `matches_linux`)
+describe the last generation, `triangle.rgba` holds its pixels, and the first
+failing generation's pixels are also written as `triangle-fail.rgba` (with
+the stop at the first failure they are the same generation). A failing
+generation exits with the single run's code for the same condition (below).
 
 ## Outputs
 
@@ -141,6 +184,11 @@ equal `artifacts` in `build/result.json` from the host test
 - 10: receipt/image write failed
 - 11: SHA-256 self-test failed
 - 12: oracle passed but SHA-256 differs from Linux (not bit-exact)
+
+With `--repeat`, a failing generation maps to: 5 refill not read back as
+`0xa5`; 6 submit or GPU signal refused; 7 timeout; 8 wait error, fence value
+reused/low/ahead, or all ones (device error); 9 untouched, partial, oracle
+failure; 12 oracle pass but not bit-exact.
 
 ## What the driver side must accept (as of this commit)
 

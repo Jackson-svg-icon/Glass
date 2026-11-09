@@ -12,7 +12,9 @@
  * bundle; a simulated upload through each plan; the exact 472 submit bytes
  * against a literal-offset encoding and the Linux e50ba38 uapi encoding;
  * the private-data blobs against literal encodings; the oracle on the Linux
- * RGBA plus negative controls; the D3DKMT ABI check count.
+ * RGBA plus negative controls; --repeat argument bounds, receipt encoding
+ * against literal JSON and stop-at-first-failure judgement on the Linux RGBA
+ * and its faulted variants; the D3DKMT ABI check count.
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -658,6 +660,226 @@ static void test_oracle(const uint8_t *rgba, size_t size)
     check_end(ok);
 }
 
+/* ---------------------------------------------------------------- repeat */
+
+/* --repeat goes through the client's own parser (g17tc_parse_u64_w, also
+ * used for every other number option); the bounds are on the 64-bit value. */
+static void test_repeat_args(void)
+{
+    static const struct {
+        const char *arg;
+        int ok;
+        uint32_t value;
+    } cases[] = {
+        {"1", 1, 1},       {"64", 1, 64},      {"0x40", 1, 64}, {"0", 0, 0},
+        {"65", 0, 0},      {"0x41", 0, 0},     {"", 0, 0},      {"2x", 0, 0},
+        {"-1", 0, 0},      {"4294967297", 0, 0} /* 2^32 + 1: must not truncate to 1 */,
+        {"18446744073709551617", 0, 0} /* past UINT64_MAX */};
+    struct g17tc_repeat r;
+    uint32_t bad = 0;
+
+    check_begin("repeat_argument_bounds");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint16_t w[32];
+        uint32_t v = 0xdeadbeefu;
+        size_t k;
+        int rc, good;
+        for (k = 0; cases[i].arg[k]; k++)
+            w[k] = (uint8_t)cases[i].arg[k];
+        w[k] = 0;
+        rc = g17tc_parse_repeat(w, &v);
+        good = cases[i].ok ? rc == 0 && v == cases[i].value : rc != 0 && v == 0xdeadbeefu;
+        if (!good) {
+            bad++;
+            detail("'%s'->rc=%d,v=%u ", cases[i].arg, rc, v);
+        }
+    }
+    /* an out-of-range count that reached the loop would run nothing */
+    g17tc_repeat_init(&r, 0);
+    if (g17tc_repeat_next(&r) != NULL || g17tc_repeat_passed(&r))
+        bad++, detail("init(0) runs ");
+    g17tc_repeat_init(&r, G17TC_REPEAT_MAX + 1u);
+    if (g17tc_repeat_next(&r) != NULL || g17tc_repeat_passed(&r))
+        bad++, detail("init(65) runs ");
+    detail("cases=%zu bad=%u", sizeof(cases) / sizeof(cases[0]), bad);
+    check_end(bad == 0);
+}
+
+/* The receipt's repeat object and each repeat_gen step, against literal JSON. */
+static void test_repeat_receipt(void)
+{
+    static const char want_a[] =
+        "{\"repeat\":{\"requested\":3,\"completed\":2,\"passed\":1,\"first_failed_gen\":2,"
+        "\"fail_image\":\"triangle-fail.rgba\",\"generations\":["
+        "{\"gen\":1,\"verdict\":\"pass\",\"signal_value\":1,\"fence_value_before_submit\":0,"
+        "\"wait\":\"signalled\",\"wait_ms\":3,\"fence_value_after_wait\":1,\"refill_bytes_a5\":262144,"
+        "\"classification\":\"written\",\"bytes_a5\":0,\"pixels_a5\":0,\"foreground\":18432,"
+        "\"background\":47104,\"unexpected\":0,\"wrong\":0,\"oracle_passed\":true,"
+        "\"sha256\":\"ce4e527e102b5e2f\",\"matches_linux\":true},"
+        "{\"gen\":2,\"verdict\":\"partial\",\"signal_value\":2,\"fence_value_before_submit\":1,"
+        "\"wait\":\"signalled\",\"wait_ms\":2,\"fence_value_after_wait\":2,\"refill_bytes_a5\":262144,"
+        "\"classification\":\"partial\",\"bytes_a5\":4,\"pixels_a5\":1,\"foreground\":18431,"
+        "\"background\":47104,\"unexpected\":1,\"wrong\":0,\"oracle_passed\":false,"
+        "\"sha256\":\"0001020304050607\",\"matches_linux\":false}]}}";
+    static const char want_b[] =
+        "{\"requested\":2,\"completed\":1,\"passed\":0,\"first_failed_gen\":1,\"fail_image\":null,"
+        "\"generations\":[{\"gen\":1,\"verdict\":\"submit_failed\",\"signal_value\":1,"
+        "\"fence_value_before_submit\":null,\"wait\":\"not_reached\",\"wait_ms\":0,"
+        "\"fence_value_after_wait\":null,\"refill_bytes_a5\":262144,\"classification\":null,"
+        "\"bytes_a5\":null,\"pixels_a5\":null,\"foreground\":null,\"background\":null,"
+        "\"unexpected\":null,\"wrong\":null,\"oracle_passed\":null,\"sha256\":null,"
+        "\"matches_linux\":false}]}";
+    static struct g17tc_repeat r;
+    static char buf[8192];
+    struct g17tc_json j;
+    struct g17tc_gen *g;
+    int ok_a, ok_b;
+
+    check_begin("repeat_receipt_encoding");
+    /* A: generation 1 matched Linux, generation 2 came back partial. */
+    g17tc_repeat_init(&r, 3);
+    g = g17tc_repeat_next(&r);
+    g->refill_bytes_a5 = AGXW_G17_TRIANGLE_BYTES, g->fence_visible = 1, g->fence_before = 0;
+    g->submitted = 1, g->wait = G17TC_WAIT_SIGNALLED, g->wait_ms = 3, g->fence_after = 1, g->have_image = 1;
+    g->output = (struct g17tc_output_class){0, 0, "written"};
+    g->oracle = (struct agxw_g17_triangle_check){18432, 47104, 0, 0, 1};
+    memcpy(g->sha256, k_linux_rgba_sha256, 32), g->matches_linux = 1;
+    g17tc_repeat_commit(&r);
+    g = g17tc_repeat_next(&r);
+    g->refill_bytes_a5 = AGXW_G17_TRIANGLE_BYTES, g->fence_visible = 1, g->fence_before = 1;
+    g->submitted = 1, g->wait = G17TC_WAIT_SIGNALLED, g->wait_ms = 2, g->fence_after = 2, g->have_image = 1;
+    g->output = (struct g17tc_output_class){4, 1, "partial"};
+    g->oracle = (struct agxw_g17_triangle_check){18431, 47104, 1, 0, 0};
+    for (int i = 0; i < 32; i++)
+        g->sha256[i] = (uint8_t)i;
+    g17tc_repeat_commit(&r);
+    g17tc_json_init(&j, buf, sizeof(buf));
+    g17tc_json_obj_begin(&j, NULL);
+    g17tc_repeat_json(&j, "repeat", &r, "triangle-fail.rgba");
+    g17tc_json_obj_end(&j);
+    ok_a = g17tc_json_finish(&j) == 0 && j.len == sizeof(want_a) - 1 && !memcmp(buf, want_a, j.len);
+    detail("pass_then_partial=%s(len %zu/%zu,first_diff %d) ", ok_a ? "ok" : "bad", j.len, sizeof(want_a) - 1,
+           first_diff((const uint8_t *)buf, (const uint8_t *)want_a,
+                      j.len < sizeof(want_a) - 1 ? j.len : sizeof(want_a) - 1));
+
+    /* B: submit refused on generation 1, fence without a CPU-visible value. */
+    g17tc_repeat_init(&r, 2);
+    g = g17tc_repeat_next(&r);
+    g->refill_bytes_a5 = AGXW_G17_TRIANGLE_BYTES;
+    g17tc_repeat_commit(&r);
+    g17tc_json_init(&j, buf, sizeof(buf));
+    g17tc_repeat_json(&j, NULL, &r, NULL);
+    ok_b = g17tc_json_finish(&j) == 0 && j.len == sizeof(want_b) - 1 && !memcmp(buf, want_b, j.len);
+    detail("submit_failed_no_fence=%s(len %zu/%zu)", ok_b ? "ok" : "bad", j.len, sizeof(want_b) - 1);
+    check_end(ok_a && ok_b);
+}
+
+enum sim_fault {
+    SIM_NONE,
+    SIM_REFILL,       /* the refill did not read back as 0xa5 */
+    SIM_FENCE_REUSE,  /* fence already at this generation's value before submit */
+    SIM_TIMEOUT,
+    SIM_DEVICE_ERROR, /* fence all ones, Linux-identical pixels (stale memory) */
+    SIM_FENCE_LOW,    /* event fired on an earlier value, Linux-identical pixels */
+    SIM_UNTOUCHED,    /* signalled, nothing drawn */
+    SIM_PARTIAL,      /* early completion: one pixel still a5a5a5a5 */
+    SIM_LSB           /* oracle pass, not bit-exact */
+};
+
+/* One generation the way the client's run_repeat() fills it. */
+static void sim_generation(struct g17tc_gen *g, enum sim_fault f, const uint8_t *rgba, uint8_t *img,
+                           uint64_t *fence)
+{
+    g->refill_bytes_a5 = f == SIM_REFILL ? AGXW_G17_TRIANGLE_BYTES - 4u : AGXW_G17_TRIANGLE_BYTES;
+    g->fence_visible = 1;
+    g->fence_before = f == SIM_FENCE_REUSE ? g->signal_value : *fence;
+    if (g17tc_gen_presubmit_verdict(g) != G17TC_GEN_PASS)
+        return; /* not submitted */
+    g->submitted = 1;
+    g->wait = f == SIM_TIMEOUT ? G17TC_WAIT_TIMEOUT : G17TC_WAIT_SIGNALLED;
+    g->wait_ms = 3;
+    if (f == SIM_DEVICE_ERROR)
+        *fence = UINT64_MAX;
+    else if (f == SIM_FENCE_LOW)
+        *fence = g->signal_value - 1u;
+    else if (f != SIM_TIMEOUT)
+        *fence = g->signal_value;
+    g->fence_after = *fence;
+    memcpy(img, rgba, AGXW_G17_TRIANGLE_BYTES);
+    if (f == SIM_TIMEOUT || f == SIM_UNTOUCHED)
+        memset(img, 0xa5, AGXW_G17_TRIANGLE_BYTES);
+    else if (f == SIM_PARTIAL)
+        memset(img + 4 * (200 * 256 + 17), 0xa5, 4);
+    else if (f == SIM_LSB)
+        img[4 * (128 * 256 + 128)] ^= 0x01;
+    g->have_image = 1;
+    g17tc_classify_output(img, &g->output);
+    agxw_g17_triangle_check(img, &g->oracle);
+    g17tc_sha256(img, AGXW_G17_TRIANGLE_BYTES, g->sha256);
+    g->matches_linux = memcmp(g->sha256, k_linux_rgba_sha256, 32) == 0;
+}
+
+/* Stop at the first failing generation; counts, verdict, exit code, fence
+ * values 1..N, and no fence or pixel outcome can turn a bad generation into a
+ * pass (device error and early wake-up with Linux-identical stale pixels). */
+static void test_repeat_stop(const uint8_t *rgba, size_t size)
+{
+    static const struct {
+        const char *name;
+        enum sim_fault fault;
+        uint32_t at; /* 1-based generation; 0 = none */
+        uint32_t verdict;
+        int exit_code;
+    } cases[] = {
+        {"all_pass", SIM_NONE, 0, G17TC_GEN_PASS, G17TC_EXIT_PASS},
+        {"refill", SIM_REFILL, 4, G17TC_GEN_REFILL, G17TC_EXIT_MEMORY},
+        {"fence_reuse", SIM_FENCE_REUSE, 2, G17TC_GEN_FENCE_REUSED, G17TC_EXIT_WAIT},
+        {"timeout", SIM_TIMEOUT, 1, G17TC_GEN_TIMEOUT, G17TC_EXIT_TIMEOUT},
+        {"device_error", SIM_DEVICE_ERROR, 2, G17TC_GEN_DEVICE_ERROR, G17TC_EXIT_WAIT},
+        {"fence_low", SIM_FENCE_LOW, 3, G17TC_GEN_FENCE_LOW, G17TC_EXIT_WAIT},
+        {"untouched", SIM_UNTOUCHED, 2, G17TC_GEN_UNTOUCHED, G17TC_EXIT_OUTPUT},
+        {"partial", SIM_PARTIAL, 3, G17TC_GEN_PARTIAL, G17TC_EXIT_OUTPUT},
+        {"not_bit_exact", SIM_LSB, 2, G17TC_GEN_NOT_BIT_EXACT, G17TC_EXIT_NOT_BIT_EXACT}};
+    static struct g17tc_repeat r;
+    const uint32_t n = 4;
+    uint8_t *img;
+    uint32_t bad = 0;
+
+    check_begin("repeat_stop_at_first_failure");
+    if (size != AGXW_G17_TRIANGLE_BYTES || (img = malloc(size)) == NULL) {
+        detail("size=%zu", size);
+        check_end(0);
+        return;
+    }
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        struct g17tc_gen *g;
+        uint64_t fence = 0;
+        uint32_t last = G17TC_GEN_VERDICTS, ran = 0, want_ran = cases[c].at ? cases[c].at : n;
+        int exit_code, ok = 1;
+        g17tc_repeat_init(&r, n);
+        while ((g = g17tc_repeat_next(&r)) != NULL && ran < n + 1u) {
+            ok &= g->gen == ran + 1u && g->signal_value == (uint64_t)ran + 1u;
+            sim_generation(g, g->gen == cases[c].at ? cases[c].fault : SIM_NONE, rgba, img, &fence);
+            last = g17tc_repeat_commit(&r);
+            ran++;
+        }
+        exit_code = g17tc_gen_exit_code(last);
+        ok &= ran == want_ran && r.completed == want_ran && r.passed == want_ran - (cases[c].at != 0);
+        ok &= r.first_failed == cases[c].at && last == cases[c].verdict && exit_code == cases[c].exit_code;
+        ok &= g17tc_repeat_passed(&r) == (cases[c].at == 0) && g17tc_repeat_next(&r) == NULL;
+        for (uint32_t i = 0; i + 1u < r.completed; i++)
+            ok &= r.gen[i].verdict == G17TC_GEN_PASS;
+        if (!ok) {
+            bad++;
+            detail("%s:ran=%u,passed=%u,first=%u,verdict=%s,exit=%d ", cases[c].name, ran, r.passed,
+                   r.first_failed, g17tc_gen_verdict_name(last), exit_code);
+        }
+    }
+    free(img);
+    detail("cases=%zu bad=%u", sizeof(cases) / sizeof(cases[0]), bad);
+    check_end(bad == 0);
+}
+
 /* ------------------------------------------------------------------- main */
 
 int main(int argc, char **argv)
@@ -710,6 +932,9 @@ int main(int argc, char **argv)
         test_private(&bundle, &exact, &block, &adv);
     }
     test_oracle(rgba, rgba_size);
+    test_repeat_args();
+    test_repeat_receipt();
+    test_repeat_stop(rgba, rgba_size);
     check_begin("d3dkmt_layout_vs_honeykrisp");
     layout = g17tc_kmt_layout_checks();
     if (layout < 0) {

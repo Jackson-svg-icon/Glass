@@ -337,6 +337,194 @@ void g17tc_classify_output(const uint8_t *rgba, struct g17tc_output_class *o)
                                                      : "written";
 }
 
+/* ------------------------------------------------------------ arguments */
+
+int g17tc_parse_u64_w(const uint16_t *s, uint64_t *out)
+{
+    uint64_t v = 0;
+    int base = 10, digits = 0;
+    if (s == NULL)
+        return -1;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+        base = 16, s += 2;
+    for (; *s; s++) {
+        unsigned d;
+        if (*s >= '0' && *s <= '9')
+            d = (unsigned)(*s - '0');
+        else if (base == 16 && *s >= 'a' && *s <= 'f')
+            d = (unsigned)(*s - 'a' + 10);
+        else if (base == 16 && *s >= 'A' && *s <= 'F')
+            d = (unsigned)(*s - 'A' + 10);
+        else
+            return -1;
+        if (v > (UINT64_MAX - d) / (uint64_t)base)
+            return -1;
+        v = v * (uint64_t)base + d;
+        digits++;
+    }
+    if (digits == 0)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+int g17tc_parse_repeat(const uint16_t *s, uint32_t *out)
+{
+    uint64_t v;
+    /* bounds on the 64-bit value: 2^32 + 1 must not truncate to 1 */
+    if (g17tc_parse_u64_w(s, &v) != 0 || v < G17TC_REPEAT_MIN || v > G17TC_REPEAT_MAX)
+        return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+
+/* --------------------------------------------------------------- repeat */
+
+static const char *const k_wait_name[4] = {"not_reached", "signalled", "timeout", "error"};
+
+static const char *const k_verdict_name[G17TC_GEN_VERDICTS] = {
+    "pass",         "refill_not_a5", "fence_value_reused", "submit_failed",     "device_error",
+    "timeout",      "wait_error",    "fence_value_low",    "fence_value_ahead", "no_image",
+    "untouched",    "partial",       "oracle_fail",        "not_bit_exact"};
+
+static const char *const k_verdict_reason[G17TC_GEN_VERDICTS] = {
+    "pass",
+    "repeat: output pages do not hold 0xa5 after the refill; generation not submitted",
+    "repeat: fence already at or past this generation's value before submit (value reuse)",
+    "repeat: D3DKMTSubmitCommand or the GPU signal failed",
+    "repeat: fence value is all ones (device error)",
+    "repeat: completion fence did not signal within the bound",
+    "repeat: completion wait failed",
+    "repeat: event fired but the fence is below this generation's value",
+    "repeat: fence is above any value this client signalled",
+    "repeat: read-back failed",
+    "repeat: completion signalled but output untouched (all 0xa5)",
+    "repeat: output partially written (some pixels still a5a5a5a5)",
+    "repeat: output fails the triangle oracle",
+    "repeat: oracle passed but SHA-256 differs from the Linux output"};
+
+const char *g17tc_wait_result_name(uint32_t w)
+{
+    return w < 4u ? k_wait_name[w] : "invalid";
+}
+
+const char *g17tc_gen_verdict_name(uint32_t v)
+{
+    return v < G17TC_GEN_VERDICTS ? k_verdict_name[v] : "invalid";
+}
+
+const char *g17tc_gen_reason(uint32_t v)
+{
+    return v < G17TC_GEN_VERDICTS ? k_verdict_reason[v] : "repeat: invalid verdict";
+}
+
+int g17tc_gen_exit_code(uint32_t v)
+{
+    switch (v) {
+    case G17TC_GEN_PASS:
+        return G17TC_EXIT_PASS;
+    case G17TC_GEN_REFILL:
+        return G17TC_EXIT_MEMORY; /* as the first run's output pre-check */
+    case G17TC_GEN_SUBMIT:
+        return G17TC_EXIT_SUBMIT;
+    case G17TC_GEN_TIMEOUT:
+        return G17TC_EXIT_TIMEOUT;
+    case G17TC_GEN_FENCE_REUSED:
+    case G17TC_GEN_DEVICE_ERROR:
+    case G17TC_GEN_WAIT_ERROR:
+    case G17TC_GEN_FENCE_LOW:
+    case G17TC_GEN_FENCE_AHEAD:
+        return G17TC_EXIT_WAIT;
+    case G17TC_GEN_NOT_BIT_EXACT:
+        return G17TC_EXIT_NOT_BIT_EXACT;
+    default: /* no image, untouched, partial, oracle */
+        return G17TC_EXIT_OUTPUT;
+    }
+}
+
+uint32_t g17tc_gen_presubmit_verdict(const struct g17tc_gen *g)
+{
+    if (g->refill_bytes_a5 != AGXW_G17_TRIANGLE_BYTES)
+        return G17TC_GEN_REFILL;
+    if (g->fence_visible && g->fence_before == UINT64_MAX)
+        return G17TC_GEN_DEVICE_ERROR;
+    if (g->fence_visible && g->fence_before >= g->signal_value)
+        return G17TC_GEN_FENCE_REUSED;
+    return G17TC_GEN_PASS;
+}
+
+uint32_t g17tc_gen_judge(const struct g17tc_gen *g)
+{
+    uint32_t v = g17tc_gen_presubmit_verdict(g);
+    if (v != G17TC_GEN_PASS)
+        return v;
+    if (!g->submitted)
+        return G17TC_GEN_SUBMIT;
+    /* before the wait result: a removed device satisfies every wait */
+    if (g->fence_visible && g->fence_after == UINT64_MAX)
+        return G17TC_GEN_DEVICE_ERROR;
+    if (g->wait == G17TC_WAIT_TIMEOUT)
+        return G17TC_GEN_TIMEOUT;
+    if (g->wait != G17TC_WAIT_SIGNALLED)
+        return G17TC_GEN_WAIT_ERROR;
+    if (g->fence_visible && g->fence_after < g->signal_value)
+        return G17TC_GEN_FENCE_LOW;
+    if (g->fence_visible && g->fence_after > g->signal_value)
+        return G17TC_GEN_FENCE_AHEAD;
+    if (!g->have_image)
+        return G17TC_GEN_NO_IMAGE;
+    if (g->output.bytes_a5 == AGXW_G17_TRIANGLE_BYTES)
+        return G17TC_GEN_UNTOUCHED;
+    if (g->output.pixels_a5 != 0u)
+        return G17TC_GEN_PARTIAL;
+    if (!g->oracle.passed)
+        return G17TC_GEN_ORACLE;
+    if (!g->matches_linux)
+        return G17TC_GEN_NOT_BIT_EXACT;
+    return G17TC_GEN_PASS;
+}
+
+void g17tc_repeat_init(struct g17tc_repeat *r, uint32_t requested)
+{
+    memset(r, 0, sizeof(*r));
+    if (requested >= G17TC_REPEAT_MIN && requested <= G17TC_REPEAT_MAX)
+        r->requested = requested;
+}
+
+struct g17tc_gen *g17tc_repeat_next(struct g17tc_repeat *r)
+{
+    struct g17tc_gen *g;
+    if (r->first_failed != 0u || r->completed >= r->requested)
+        return NULL;
+    g = &r->gen[r->completed];
+    g->gen = r->completed + 1u;
+    g->signal_value = (uint64_t)r->completed + 1u;
+    return g;
+}
+
+uint32_t g17tc_repeat_commit(struct g17tc_repeat *r)
+{
+    struct g17tc_gen *g;
+    if (r->first_failed != 0u || r->completed >= r->requested)
+        return G17TC_GEN_VERDICTS;
+    g = &r->gen[r->completed];
+    if (g->gen != r->completed + 1u)
+        return G17TC_GEN_VERDICTS; /* g17tc_repeat_next was not called */
+    g->verdict = g17tc_gen_judge(g);
+    r->completed++;
+    if (g->verdict == G17TC_GEN_PASS)
+        r->passed++;
+    else
+        r->first_failed = g->gen;
+    return g->verdict;
+}
+
+int g17tc_repeat_passed(const struct g17tc_repeat *r)
+{
+    return r->requested != 0u && r->first_failed == 0u && r->completed == r->requested &&
+           r->passed == r->requested;
+}
+
 void g17tc_advisory_eval(const struct g17tc_plan *p, const uint8_t *private_data,
                          uint32_t private_size, int ro_as_rw, int no_exec,
                          struct g17tc_advisory *out)
@@ -570,4 +758,67 @@ int g17tc_json_finish(struct g17tc_json *j)
     if (j->len < j->cap)
         j->buf[j->len] = 0;
     return j->overflow ? -1 : 0;
+}
+
+void g17tc_gen_json(struct g17tc_json *j, const struct g17tc_gen *g)
+{
+    static const char *const image_keys[] = {"classification", "bytes_a5", "pixels_a5", "foreground",
+                                             "background", "unexpected", "wrong", "oracle_passed",
+                                             "sha256"};
+    char sha[65];
+    unsigned i;
+
+    g17tc_json_u64(j, "gen", g->gen);
+    g17tc_json_str(j, "verdict", g17tc_gen_verdict_name(g->verdict));
+    g17tc_json_u64(j, "signal_value", g->signal_value);
+    if (g->fence_visible)
+        g17tc_json_u64(j, "fence_value_before_submit", g->fence_before);
+    else
+        g17tc_json_null(j, "fence_value_before_submit");
+    g17tc_json_str(j, "wait", g17tc_wait_result_name(g->wait));
+    g17tc_json_u64(j, "wait_ms", g->wait_ms);
+    if (g->fence_visible && g->submitted)
+        g17tc_json_u64(j, "fence_value_after_wait", g->fence_after);
+    else
+        g17tc_json_null(j, "fence_value_after_wait");
+    g17tc_json_u64(j, "refill_bytes_a5", g->refill_bytes_a5);
+    if (g->have_image) {
+        g17tc_json_str(j, "classification", g->output.name);
+        g17tc_json_u64(j, "bytes_a5", g->output.bytes_a5);
+        g17tc_json_u64(j, "pixels_a5", g->output.pixels_a5);
+        g17tc_json_u64(j, "foreground", g->oracle.foreground);
+        g17tc_json_u64(j, "background", g->oracle.background);
+        g17tc_json_u64(j, "unexpected", g->oracle.unexpected);
+        g17tc_json_u64(j, "wrong", g->oracle.wrong);
+        g17tc_json_bool(j, "oracle_passed", (int)g->oracle.passed);
+        g17tc_hex_digest(g->sha256, sha);
+        g17tc_json_strn(j, "sha256", sha, 16);
+    } else {
+        for (i = 0; i < sizeof(image_keys) / sizeof(image_keys[0]); i++)
+            g17tc_json_null(j, image_keys[i]);
+    }
+    g17tc_json_bool(j, "matches_linux", g->have_image && g->matches_linux);
+}
+
+void g17tc_repeat_json(struct g17tc_json *j, const char *key, const struct g17tc_repeat *r,
+                       const char *fail_image)
+{
+    uint32_t i;
+    g17tc_json_obj_begin(j, key);
+    g17tc_json_u64(j, "requested", r->requested);
+    g17tc_json_u64(j, "completed", r->completed);
+    g17tc_json_u64(j, "passed", r->passed);
+    if (r->first_failed != 0u)
+        g17tc_json_u64(j, "first_failed_gen", r->first_failed);
+    else
+        g17tc_json_null(j, "first_failed_gen");
+    g17tc_json_str(j, "fail_image", fail_image);
+    g17tc_json_arr_begin(j, "generations");
+    for (i = 0; i < r->completed && i < G17TC_REPEAT_MAX; i++) {
+        g17tc_json_obj_begin(j, NULL);
+        g17tc_gen_json(j, &r->gen[i]);
+        g17tc_json_obj_end(j);
+    }
+    g17tc_json_arr_end(j);
+    g17tc_json_obj_end(j);
 }

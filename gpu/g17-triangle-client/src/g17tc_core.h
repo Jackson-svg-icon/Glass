@@ -139,6 +139,104 @@ struct g17tc_output_class {
 };
 void g17tc_classify_output(const uint8_t *rgba, struct g17tc_output_class *out);
 
+/* ---- exit codes (README "Exit codes"; shared with the host test) ---- */
+enum g17tc_exit {
+    G17TC_EXIT_PASS = 0,
+    G17TC_EXIT_USAGE = 1,
+    G17TC_EXIT_INPUT = 2,
+    G17TC_EXIT_ADAPTER = 3,
+    G17TC_EXIT_SETUP = 4,
+    G17TC_EXIT_MEMORY = 5,
+    G17TC_EXIT_SUBMIT = 6,
+    G17TC_EXIT_TIMEOUT = 7,
+    G17TC_EXIT_WAIT = 8,
+    G17TC_EXIT_OUTPUT = 9,
+    G17TC_EXIT_WRITE = 10,
+    G17TC_EXIT_SELFTEST = 11,
+    G17TC_EXIT_NOT_BIT_EXACT = 12
+};
+
+/* ---- command-line numbers, UTF-16 as CommandLineToArgvW returns them:
+ * decimal or 0x-hex, no sign, no overflow. 0 or -1. ---- */
+int g17tc_parse_u64_w(const uint16_t *s, uint64_t *out);
+
+/* ---- --repeat N: N generations of the same job on one device ---- */
+#define G17TC_REPEAT_MIN 1u
+#define G17TC_REPEAT_MAX 64u
+int g17tc_parse_repeat(const uint16_t *s, uint32_t *out); /* 1..64, else -1 */
+
+enum g17tc_wait_result {
+    G17TC_WAIT_NOT_REACHED = 0,
+    G17TC_WAIT_SIGNALLED = 1,
+    G17TC_WAIT_TIMEOUT = 2,
+    G17TC_WAIT_ERROR = 3 /* the wait call or the event wait failed */
+};
+
+/* First failing condition wins, in this order (g17tc_gen_judge). */
+enum g17tc_gen_verdict {
+    G17TC_GEN_PASS = 0,
+    G17TC_GEN_REFILL,        /* output pages not all 0xa5 after the refill: not submitted */
+    G17TC_GEN_FENCE_REUSED,  /* fence already >= this generation's value: not submitted */
+    G17TC_GEN_SUBMIT,        /* SubmitCommand or the GPU signal refused */
+    G17TC_GEN_DEVICE_ERROR,  /* fence reads all ones (device removed / reset) */
+    G17TC_GEN_TIMEOUT,
+    G17TC_GEN_WAIT_ERROR,
+    G17TC_GEN_FENCE_LOW,     /* event fired, fence below this generation's value */
+    G17TC_GEN_FENCE_AHEAD,   /* fence above any value this client has signalled */
+    G17TC_GEN_NO_IMAGE,
+    G17TC_GEN_UNTOUCHED,
+    G17TC_GEN_PARTIAL,
+    G17TC_GEN_ORACLE,
+    G17TC_GEN_NOT_BIT_EXACT,
+    G17TC_GEN_VERDICTS
+};
+
+struct g17tc_gen {
+    /* filled by the client */
+    uint32_t gen;             /* 1-based */
+    uint32_t refill_bytes_a5; /* 0xa5 bytes read back after the refill, before submit */
+    uint64_t signal_value;    /* == gen: the fence starts at 0, +1 per generation */
+    uint64_t fence_before;    /* CPU-visible fence value just before the submit */
+    uint64_t fence_after;     /* CPU-visible fence value after the wait */
+    uint64_t wait_ms;
+    uint32_t fence_visible;   /* the monitored fence has a CPU-visible value */
+    uint32_t submitted;       /* SubmitCommand and the GPU signal both succeeded */
+    uint32_t wait;            /* enum g17tc_wait_result */
+    uint32_t have_image;
+    uint32_t matches_linux;
+    uint32_t verdict;         /* set by g17tc_repeat_commit */
+    struct g17tc_output_class output;
+    struct agxw_g17_triangle_check oracle;
+    uint8_t sha256[32];
+};
+
+struct g17tc_repeat {
+    uint32_t requested;
+    uint32_t completed;    /* generations judged, a failing one included */
+    uint32_t passed;
+    uint32_t first_failed; /* 1-based generation; 0 = none */
+    struct g17tc_gen gen[G17TC_REPEAT_MAX];
+};
+
+const char *g17tc_wait_result_name(uint32_t wait);
+const char *g17tc_gen_verdict_name(uint32_t verdict);
+const char *g17tc_gen_reason(uint32_t verdict);
+int g17tc_gen_exit_code(uint32_t verdict);
+/* The checks that decide whether the generation may be submitted at all. */
+uint32_t g17tc_gen_presubmit_verdict(const struct g17tc_gen *g);
+uint32_t g17tc_gen_judge(const struct g17tc_gen *g);
+
+/* requested outside 1..64 makes g17tc_repeat_next return NULL at once. */
+void g17tc_repeat_init(struct g17tc_repeat *r, uint32_t requested);
+/* The next generation's slot (gen and signal_value set), or NULL once every
+ * requested generation ran or one failed: the loop stops at the first
+ * failure. Idempotent until g17tc_repeat_commit. */
+struct g17tc_gen *g17tc_repeat_next(struct g17tc_repeat *r);
+/* Judge the slot g17tc_repeat_next returned, count it; returns the verdict. */
+uint32_t g17tc_repeat_commit(struct g17tc_repeat *r);
+/* 1 only if every requested generation ran and matched Linux. */
+int g17tc_repeat_passed(const struct g17tc_repeat *r);
+
 /* ---- advisory: what the in-tree KMD validators say today ---- */
 struct g17tc_advisory {
     int context_private;          /* agxw_context_private_validate(.., 0, 0) */
@@ -182,5 +280,13 @@ int g17tc_json_finish(struct g17tc_json *j);
 
 size_t g17tc_strlen(const char *s);
 void g17tc_hex_digest(const uint8_t digest[32], char out[65]);
+
+/* One generation's fields (no enclosing braces): the "repeat_gen" step and
+ * each receipt repeat.generations[] entry. sha256 is the first 16 hex. */
+void g17tc_gen_json(struct g17tc_json *j, const struct g17tc_gen *g);
+/* {"requested","completed","passed","first_failed_gen","fail_image",
+ *  "generations":[...]}; fail_image NULL encodes null. */
+void g17tc_repeat_json(struct g17tc_json *j, const char *key, const struct g17tc_repeat *r,
+                       const char *fail_image);
 
 #endif
