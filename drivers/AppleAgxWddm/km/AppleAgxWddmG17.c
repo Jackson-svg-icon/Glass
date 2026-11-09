@@ -20,6 +20,7 @@
  * driver later (no ISR, DPC, timer or work item), so the image may unload.
  */
 #include "AppleAgxWddm.h"
+#include <ntstrsafe.h>
 #include "agxw_g17_boot.h"
 #include "agxw_g17_bundle.h"
 #include "agxw_g17_job.h"
@@ -688,6 +689,9 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
     }
     RtlInitUnicodeString(&name, L"AgxwG17JobResult");
     (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &Result, sizeof(Result));
+    RtlInitUnicodeString(&name, L"AgxwG17ReportLog");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.report_log,
+                        sizeof(P->boot.report_log));
     (VOID)ZwFlushKey(key);
     ZwClose(key);
 }
@@ -776,7 +780,9 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         AgxwG17UatWrite, AgxwG17TlbiAll, AgxwG17UatResolve};
     p->config.graph_ops = (struct agxw_g17_ops){p, AgxwG17GraphAllocate, AgxwG17GraphRelease,
                                                 AgxwG17GraphSync};
-    p->config.trace_flags = 0;
+    /* Recovery classifier only (Linux m5_fw_trace=512): emitted on a fault,
+     * so it needs no idle drainer. */
+    p->config.trace_flags = p->job_armed ? AGXW_G17_TRACE_RECOVERY : 0u;
     bound = ops;
     bound.context = p;
 
@@ -804,9 +810,18 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
             AgxwG17Persist(Adapter, p, status);
         }
         AgxwG17PersistJob(Adapter, p, jobResult);
-        /* The image is evidence either way (a mismatch is still worth seeing). */
+        /* The image is evidence either way: on a failure past publication it is
+         * the post-mortem copy of the retained output pages. */
         if (p->job != NULL && p->output_path[0] != 0)
+        {
+            WCHAR postmortem[sizeof(p->output_path) / sizeof(WCHAR) + 16];
             AgxwG17WriteFile(p->output_path, p->job->rgba, (ULONG)sizeof(p->job->rgba));
+            if (p->job->postmortem.taken &&
+                NT_SUCCESS(RtlStringCchPrintfW(postmortem, RTL_NUMBER_OF(postmortem),
+                                               L"%ws.postmortem", p->output_path)))
+                AgxwG17WriteFile(postmortem, (const uint8_t *)&p->job->postmortem,
+                                 (ULONG)sizeof(p->job->postmortem));
+        }
         /* The bundle source is CPU-only: the job copied it into retained pages. */
         ExFreePoolWithTag(p->bundle_data, AGXW_G17_TAG);
         p->bundle_data = NULL;
