@@ -556,7 +556,17 @@ enum agxw_g17_ddi_reason {
      * job is retained) or CREATE_DEVICE (if that one was refused); status =
      * job result; detail = scrubbed 16 KiB pages << 32 | elapsed_us, or
      * job->scrub_detail when refused. */
-    AGXW_G17_REASON_SCRUB = 36
+    AGXW_G17_REASON_SCRUB = 36,
+    /* FAILURE-MODEL.md A12: which device holds the boot's job. JOB_OPEN when
+     * a device opens it or takes it over, DESTROY_DEVICE when it goes;
+     * detail = ordinal << 48 (1 = the device that opened it, + 1 per
+     * hand-off) | mode << 40 (AGXW_G17_BINDING_*) | generations this device
+     * retired << 20 | the job's last retired generation (20 bits each). */
+    AGXW_G17_REASON_BINDING = 37
+};
+enum agxw_g17_binding_mode {
+    AGXW_G17_BINDING_SCRUB_ENFORCED = 1, /* hand-offs need the scrub (job item 91) */
+    AGXW_G17_BINDING_UNSAFE_NO_SCRUB = 2 /* bring-up opt-out: 0.19.12.0's hand-off */
 };
 enum agxw_g17_fence_refusal {
     AGXW_G17_FENCE_STALE = 1,    /* NOTIFY: not newer than the last completed fence */

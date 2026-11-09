@@ -79,6 +79,11 @@ typedef struct _AGXW_G17R_VM {
      * TTBAT slot); the job is rebound to this VM at the first submit. */
     BOOLEAN HandOff;
     ULONG HandOffFrom; /* the retained record it came from, reused at destroy */
+    /* A12: this device's ordinal among those that bound the boot's job (1 =
+     * the one that opened it) and the job's generation when it bound; 0 / 0
+     * until it opens the job or takes it over. */
+    ULONG Ordinal;
+    uint32_t FirstGeneration;
     UINT InflightFence;
     HANDLE Process;     /* the device's KMD process (VidMm root owner) */
     uint64_t EmptyRoot;
@@ -456,7 +461,8 @@ static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Res
  * geometry), so never in a submit: DestroyDevice (retain) and, if that one
  * was refused, CreateDevice, both at PASSIVE under DeviceLock and before the
  * next device's SetRootPageTable. Journals Ddi / SCRUB. Returns TRUE when the
- * job may be handed over (scrubbed now, or since its last alias). */
+ * job may be handed over (scrubbed now, or since its last alias, or not
+ * required: the bring-up opt-out, agxw_g17_job_scrub_enforced). */
 static BOOLEAN AgxwG17rScrubLocked(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, USHORT Ddi,
                                    ULONG Where)
 {
@@ -466,8 +472,8 @@ static BOOLEAN AgxwG17rScrubLocked(AGXW_G17R_STATE *St, struct agxw_g17_job *Job
 
     if (Job == NULL || !agxw_g17_job_handoff_ready(Job))
         return FALSE;
-    if (Job->scrubbed)
-        return TRUE;
+    if (Job->scrubbed || !agxw_g17_job_scrub_enforced(Job))
+        return TRUE; /* scrubbed since its last alias, or the bring-up opt-out */
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return FALSE;
     start = KeQueryPerformanceCounter(&frequency);
@@ -480,6 +486,25 @@ static BOOLEAN AgxwG17rScrubLocked(AGXW_G17R_STATE *St, struct agxw_g17_job *Job
                                      (elapsedUs > 0xffffffffu ? 0xffffffffu : elapsedUs)
                                : Job->scrub_detail);
     return result == 0;
+}
+
+/* A12: which device holds the job, in which hand-off mode, and the
+ * generations it retired (BINDING; decode-ddi-journal.py reason 37). */
+static VOID AgxwG17rRecordBinding(AGXW_G17R_STATE *St, USHORT Ddi, const AGXW_G17R_VM *Vm, ULONG Where)
+{
+    uint32_t generation, used;
+
+    if (Vm->Job == NULL || Vm->Ordinal == 0u)
+        return;
+    generation = Vm->Job->generation;
+    used = generation >= Vm->FirstGeneration ? generation - Vm->FirstGeneration : 0u;
+    AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_BINDING, STATUS_SUCCESS, Where,
+                   ((ULONGLONG)(Vm->Ordinal & 0xffffu) << 48) |
+                       ((ULONGLONG)(agxw_g17_job_scrub_enforced(Vm->Job)
+                                        ? AGXW_G17_BINDING_SCRUB_ENFORCED
+                                        : AGXW_G17_BINDING_UNSAFE_NO_SCRUB)
+                        << 40) |
+                       ((ULONGLONG)(used & 0xfffffu) << 20) | (generation & 0xfffffu));
 }
 
 /* A11: a retained job session the next device can take over: idle, healthy,
@@ -650,6 +675,7 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
     where = AGXW_G17R_WHERE(VmId, ctx, 0);
     /* Fix 3: never return while the GPU may still use VidMm's root. */
     idle = AgxwG17rWaitIdleLocked(st, VmId, AGXW_G17R_DESTROY_WAIT_MS);
+    AgxwG17rRecordBinding(st, AGXW_G17_DDI_DESTROY_DEVICE, vm, where);
     action = agxw_vm_g17_destroy_action(vm->Published, vm->Job != NULL, idle);
     if ((action & AGXW_VM_G17_DESTROY_CLEAR) != 0u)
     {
@@ -823,6 +849,14 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
          * object check are the sole protection of the driver range. */
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17ReserveVa", &value))
             st->RequireReservation = value != 0u;
+#ifdef AGXW_G17_BRINGUP_UNSAFE_HANDOFF
+        /* A12, bring-up builds only: 0.19.12.0's hand-off (no scrub). Any
+         * other build never reads it, and the job core ignores the flag. */
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17HandoffUnsafeNoScrub",
+                                   &value) &&
+            value != 0u)
+            st->JobOps.flags |= AGXW_G17_JOB_UNSAFE_NO_SCRUB;
+#endif
     }
     KeInitializeSpinLock(&st->JournalLock);
     agxw_g17_ddi_journal_init(&st->Journal);
@@ -1313,11 +1347,14 @@ static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_
         return STATUS_INVALID_PARAMETER;
     }
     Vm->HandOff = FALSE;
+    Vm->Ordinal = Vm->Job->handoffs + 1u;
+    Vm->FirstGeneration = Vm->Job->generation;
     Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, Vm->Objects, AGXW_G17R_OBJECTS);
     AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_HANDOFF, STATUS_SUCCESS, where,
                    ((ULONGLONG)Vm->ObjectCount << 48) |
                        ((ULONGLONG)(Vm->Job->handoffs & 0xffffu) << 32) |
                        (elapsedUs & 0xffffffffu));
+    AgxwG17rRecordBinding(St, AGXW_G17_DDI_JOB_OPEN, Vm, where);
     /* The core verified every leaf it wrote; this proves the km list agrees. */
     if (!AgxwG17rObjectsIntactLocked(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, 0u))
         return STATUS_INVALID_PARAMETER;
@@ -1404,10 +1441,13 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
         return STATUS_INVALID_PARAMETER;
     }
     Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, job, Vm->Objects, AGXW_G17R_OBJECTS);
+    Vm->Ordinal = 1u;
+    Vm->FirstGeneration = 0u;
     AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_OK, STATUS_SUCCESS, where,
                    ((ULONGLONG)Vm->ObjectCount << 48) |
                        ((ULONGLONG)(job->trace.allocations & 0xffffu) << 32) |
                        (elapsedUs & 0xffffffffu));
+    AgxwG17rRecordBinding(St, AGXW_G17_DDI_JOB_OPEN, Vm, where);
     AgxwG17rRecordPool(St, where, &pool);
     /* The job core verified every leaf it wrote; this proves the km object
      * list matches what it mapped before anything depends on it. */

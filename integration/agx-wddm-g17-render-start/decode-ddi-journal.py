@@ -42,7 +42,9 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT", 26: "DRIVER_RANGE_SKIP",
           27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY",
           31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED", 34: "STALL",
-          35: "HANDOFF", 36: "SCRUB"}
+          35: "HANDOFF", 36: "SCRUB", 37: "BINDING"}
+# BINDING mode (enum agxw_g17_binding_mode).
+BINDING_MODE = {1: "scrub_enforced", 2: "unsafe_no_scrub"}
 # FENCE_REFUSED status (enum agxw_g17_fence_refusal) and what detail's high word is.
 FENCE_REFUSAL = {1: ("STALE", "last_completed"), 2: ("REPEATED", "newest_accepted"),
                  3: ("HELD", "behind_g17_fence"), 4: ("SUBSUMED", "last_completed")}
@@ -176,6 +178,10 @@ def detail_text(ddi, reason, detail, status=0, where=0):
         return f"pages={pages} bytes={pages * 0x4000} elapsed_us={detail & 0xFFFFFFFF}"
     if reason == 36:  # A12: refused; job->scrub_detail
         return f"scrub_detail=0x{detail:x}"
+    if reason == 37:  # A12: the device holding the boot's job
+        mode = (detail >> 40) & 0xFF
+        return (f"ordinal={detail >> 48} mode={BINDING_MODE.get(mode, mode)} "
+                f"generations_used={(detail >> 20) & 0xFFFFF} job_generation={detail & 0xFFFFF}")
     if ddi == 4 and reason == 21:
         return f"destroy_action=0x{detail >> 32:x} retained_slot={detail & 0xFFFFFFFF}"
     if ddi == 5 and (detail >> 56) in (1, 2):  # F4: context private detail

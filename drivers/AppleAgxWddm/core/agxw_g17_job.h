@@ -87,6 +87,13 @@ struct agxw_g17_job_ops {
  * neither mapped nor written since it was zeroed; the job does not zero it
  * again. Without the flag every allocation is zeroed here (mapped.rs). */
 #define AGXW_G17_JOB_ZEROED 0x2u
+/* Item 91 (render-start A12), bring-up only: with this flag, and only in a
+ * build compiled with AGXW_G17_BRINGUP_UNSAFE_HANDOFF, agxw_g17_job_rebind
+ * does not require agxw_g17_job_scrub. That is 0.19.12.0's hand-off: the
+ * next VM inherits the previous one's driver objects as they are. Any other
+ * build ignores the flag and always requires the scrub. The WDDM driver sets
+ * it from the admin-only driver-key DWORD AgxwG17HandoffUnsafeNoScrub. */
+#define AGXW_G17_JOB_UNSAFE_NO_SCRUB 0x4u
 
 /* The operator-armed digests. bundle_sha256 is checked before anything is
  * allocated; success requires the read-back RGBA to hash to output_sha256
@@ -524,8 +531,9 @@ int agxw_g17_job_handoff_ready(struct agxw_g17_job *job);
  * (with its guard pages left unmapped): the firmware sees the same job, only
  * TTBAT[context]'s root changed. Nothing firmware-visible is written, freed
  * or remapped. Refusals: ERR_ARGUMENT (another context, a bad mapper or
- * ttb), ERR_STATE (not handoff-ready, or not scrubbed since the job was last
- * aliased into a VM: detail AGXW_G17_JOB_NOT_SCRUBBED | scrubs), ERR_MAPPING
+ * ttb), ERR_STATE (not handoff-ready, or, while agxw_g17_job_scrub_enforced,
+ * not scrubbed since the job was last aliased into a VM: detail
+ * AGXW_G17_JOB_NOT_SCRUBBED | scrubs), ERR_MAPPING
  * (the VM already maps a page or guard page an object needs: nothing mapped;
  * or a mapping failed: what was mapped stays, the caller breaks that VM).
  * job->handoff_detail says where. A rebind that maps anything consumes the
@@ -551,6 +559,10 @@ int agxw_g17_job_rebind(struct agxw_g17_job *job, const struct agxw_g17_job_vm *
  * outside any submit path (the WDDM driver does it in DestroyDevice). */
 #define AGXW_G17_JOB_SCRUB_PUBLISHED UINT64_C(0x5c2b00)
 int agxw_g17_job_scrub(struct agxw_g17_job *job);
+/* 1 when agxw_g17_job_rebind requires the scrub for `job` (every build
+ * without AGXW_G17_BRINGUP_UNSAFE_HANDOFF, and a bring-up build without
+ * AGXW_G17_JOB_UNSAFE_NO_SCRUB); 0 in the bring-up opt-out. */
+int agxw_g17_job_scrub_enforced(const struct agxw_g17_job *job);
 
 /* Items 71-77, the WDDM path. Publish the next generation and return
  * without waiting: `command` (NULL repeats the previous one) is translated

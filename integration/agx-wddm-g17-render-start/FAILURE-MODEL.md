@@ -663,6 +663,20 @@ returning success. dxgkrnl then abandoned the adapter.
     assuming the firmware takes the owner from memory at each generation
     (job item 91). Linux aliases without a reset, so no hardware run has
     shown it either way.
+  - Bring-up opt-out (fail-closed): a build compiled with
+    AGXW_G17_BRINGUP_UNSAFE_HANDOFF (AGXW_EXTRA_DEFINES in build-macos.sh)
+    reads the admin-only driver-key DWORD AgxwG17HandoffUnsafeNoScrub; 1
+    gives 0.19.12.0's hand-off (no scrub, the rebind does not require one).
+    Any other build never reads it and the job core ignores the flag. Absent
+    or 0: the scrub is enforced.
+  - `JOB_OPEN` / `BINDING` when a device opens the job or takes it over, and
+    `DESTROY_DEVICE` / `BINDING` when it goes: the device's ordinal (1 = the
+    one that opened the job, + 1 per hand-off), the effective mode
+    (scrub_enforced or unsafe_no_scrub), the generations it retired and the
+    job's last retired generation (decode-ddi-journal.py reason 37). The
+    per-device generation count is in the journal only:
+    AgxwG17JobGenerations is written when job evidence is persisted (a
+    failure), not after a successful run.
   - Evidence: `DESTROY_DEVICE` / `SCRUB` (or `CREATE_DEVICE` / `SCRUB`),
     status the job result, detail pages << 32 | elapsed_us, or
     job->scrub_detail when refused (decode-ddi-journal.py reason 36).

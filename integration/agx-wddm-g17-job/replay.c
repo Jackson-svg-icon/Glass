@@ -2757,6 +2757,72 @@ int main(int argc, char **argv)
         job_ops.split_delay_us = 0;
     }
     {
+        /* Item 91 (render-start A12): the bring-up opt-out. The job asks for
+         * AGXW_G17_JOB_UNSAFE_NO_SCRUB (the WDDM driver's
+         * AgxwG17HandoffUnsafeNoScrub = 1). run.py builds this replay without
+         * and with AGXW_G17_BRINGUP_UNSAFE_HANDOFF. Without it the request is
+         * ignored and the scrub stays enforced; with it the hand-off is
+         * 0.19.12.0's: no scrub, and B draws. */
+        struct jknobs ku = {.split = 1};
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_ops unsafe_ops = job_ops;
+        struct agxw_g17_job_vm vma, vmb;
+        uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0, tag = 0;
+        uint8_t *img = malloc(AGXW_G17_TRIANGLE_BYTES);
+        int r;
+        triangle_uapi(&cmd);
+        unsafe_ops.flags |= AGXW_G17_JOB_UNSAFE_NO_SCRUB;
+        unsafe_ops.split_delay_us = 1000;
+        check(start(&ku, NULL) == 0 && boot->running && device_vm(&a0, &a1, 0, 0) == 0 &&
+                  device_vm_on(&dev_mapper_b, &b0, &b1, 0, 0) == 0 && img,
+              "handoff-unsafe: startup reached RUNNING; client pages mapped in VM A and in VM B");
+        vma.mapper = &dev_mapper, vma.context = X_CTX, vma.ttb0 = a0, vma.ttb1 = a1;
+        r = agxw_g17_job_open(job, boot, &unsafe_ops, jm.gfx, &vma, &cmd, sizeof(cmd));
+        if (r == 0)
+            r = agxw_g17_boot_publish_context(boot, X_CTX, a0, a1);
+        if (r == 0)
+            r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xc1, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && job->generation == 1 && m.violations == 0,
+              "handoff-unsafe: VM A (asking for the unsafe hand-off) retires generation 1 (got %d)", r);
+        r = agxw_g17_boot_redirect_context(boot, X_CTX, a1, a1);
+        if (r == 0)
+            r = agxw_g17_boot_replace_context(boot, X_CTX, b0, b1);
+        vmb.mapper = &dev_mapper_b, vmb.context = X_CTX, vmb.ttb0 = b0, vmb.ttb1 = b1;
+        if (r == 0)
+            r = agxw_g17_job_rebind(job, &vmb);
+#ifdef AGXW_G17_BRINGUP_UNSAFE_HANDOFF
+        check(agxw_g17_job_scrub_enforced(job) == 0 && r == 0 && job->handoffs == 1 && job->scrubs == 0 &&
+                  job->vm == &dev_mapper_b && same_objects(a0, b0),
+              "handoff-unsafe: bring-up build: the opt-out is honoured; B rebinds with no scrub, every driver "
+              "object aliased as A left it (0.19.12.0's hand-off; got %d)", r);
+#else
+        check(agxw_g17_job_scrub_enforced(job) == 1 && r == AGXW_G17_JOB_ERR_STATE &&
+                  job->handoff_detail == AGXW_G17_JOB_NOT_SCRUBBED && job->handoffs == 0 &&
+                  unmapped_in(&dev_mapper_b, X_USC_DIR),
+              "handoff-unsafe: a build without AGXW_G17_BRINGUP_UNSAFE_HANDOFF ignores the opt-out: a rebind "
+              "without the scrub is refused (detail 0x%llx), nothing mapped (got %d)",
+              (unsigned long long)job->handoff_detail, r);
+        r = agxw_g17_job_scrub(job);
+        if (r == 0)
+            r = agxw_g17_job_rebind(job, &vmb);
+        check(r == 0 && job->scrubs == 1 && job->handoffs == 1,
+              "handoff-unsafe: scrubbed, B rebinds (got %d)", r);
+#endif
+        r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xc2, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && job->generation == 2 && !job->faulted && m.violations == 0 &&
+                  vm_read(b0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
+                  !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES),
+              "handoff-unsafe: B's generation 2 drew the Linux J813 image (got %d)", r);
+        free(img);
+        jm.running = 0;
+    }
+    {
         /* Item 87: the WDDM prewarm's pool serves the open. One USC block and
          * the job list were never made (a prewarm still running, or a failed
          * block): those two are allocated live, every made block is taken

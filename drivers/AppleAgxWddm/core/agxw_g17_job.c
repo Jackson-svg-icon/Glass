@@ -2599,6 +2599,17 @@ int agxw_g17_job_scrub(struct agxw_g17_job *j)
     return 0;
 }
 
+/* Item 91: fail-closed. Only a bring-up build honours the opt-out. */
+int agxw_g17_job_scrub_enforced(const struct agxw_g17_job *j)
+{
+#ifdef AGXW_G17_BRINGUP_UNSAFE_HANDOFF
+    return j == NULL || (j->ops.flags & AGXW_G17_JOB_UNSAFE_NO_SCRUB) == 0u;
+#else
+    (void)j;
+    return 1;
+#endif
+}
+
 /* graphics_job.rs rebind_vm + m5_context.rs rebind (keep the context number)
  * + parameter_buffer.rs / graphics_usc.rs alias_into (same IOVA, backing,
  * PROT_GPU_SHARED_RW, guards). Item 91: only after agxw_g17_job_scrub. No
@@ -2627,7 +2638,7 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
         return AGXW_G17_JOB_ERR_ARGUMENT;
     }
     /* Item 91: the previous VM's data never reaches this one. */
-    if (!j->scrubbed)
+    if (agxw_g17_job_scrub_enforced(j) && !j->scrubbed)
     {
         j->handoff_detail = AGXW_G17_JOB_NOT_SCRUBBED | j->scrubs;
         return AGXW_G17_JOB_ERR_STATE;

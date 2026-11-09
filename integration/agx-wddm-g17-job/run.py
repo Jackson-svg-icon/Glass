@@ -88,6 +88,11 @@ MUTANTS = [
        "        vm->mapper->geometry_id != 1u ||\n")]),
     # Item 91 (render-start A12): B would read A's driver scratch. The scrub
     # claims success without writing anything.
+    # Item 91 (render-start A12): the bring-up opt-out honoured in a build
+    # without AGXW_G17_BRINGUP_UNSAFE_HANDOFF (fail-open).
+    ("unsafe_opt_out_without_define", "handoff-unsafe",
+     [("#else\n    (void)j;\n    return 1;\n#endif\n",
+       "#else\n    return j == NULL || (j->ops.flags & AGXW_G17_JOB_UNSAFE_NO_SCRUB) == 0u;\n#endif\n")]),
     ("handoff_without_scrub", "handoff",
      [("    j->scrubbed = 0;\n    for (uint32_t i = 0; i < count; i++)\n",
        "    j->scrubbed = 1;\n    j->scrubs++;\n    j->needs_command = 1;\n    return 0;\n"
@@ -187,6 +192,18 @@ def main():
         report["replay_returncode"] = rc
         report["checks"]["replay"] = result_of("replay.log", rc, MIN_REPLAY_CHECKS)
         report["checks"]["total"] = report["checks"]["replay"] + report["checks"]["bundle-check"]
+        # Item 91 (render-start A12): the same replay built with the bring-up
+        # define, the only build that honours the unsafe hand-off.
+        assert run(flags + ["-DAGXW_G17_BRINGUP_UNSAFE_HANDOFF", HERE / "replay.c"] + c_sources +
+                   ["-o", out / "replay-bringup"], "build-replay-bringup.log") == 0, "build replay-bringup"
+        (out / "bringup").mkdir()
+        rc = run([out / "replay-bringup", out / "bringup"] + ([bundle] if bundle else []) +
+                 ([rgba] if bundle and rgba else []), "replay-bringup.log")
+        report["checks"]["replay-bringup"] = result_of("replay-bringup.log", rc, MIN_REPLAY_CHECKS)
+        assert "PASS handoff-unsafe: a build without AGXW_G17_BRINGUP_UNSAFE_HANDOFF ignores the opt-out" in \
+            (out / "replay.log").read_text(), "default build: opt-out not ignored"
+        assert "PASS handoff-unsafe: bring-up build: the opt-out is honoured" in \
+            (out / "replay-bringup.log").read_text(), "bring-up build: opt-out not honoured"
 
         # Independent second layer: the trace blob and the receipt values.
         blob = (out / "job-trace.bin").read_bytes()
