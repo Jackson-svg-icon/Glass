@@ -84,6 +84,7 @@ struct agxw_g17_platform
     ULONG job_gpc_perf; /* 1 = copy the sampled GPC perf-state bits at each draw (default) */
     ULONG perf_policy;  /* AGXW_G17_PERF_NATIVE (default) or AGXW_G17_PERF_NO_BOOST */
     ULONG job_repeat_delay_ms; /* serviced pause between generations (0..10000) */
+    ULONG job_split_us; /* items 64-70: 0 = paired records (default), else split TA/fragment */
     WCHAR output_path[260];
     struct agxw_g17_job *job;
     struct agxw_g17_stopped_regs stopped;
@@ -714,6 +715,7 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
     P->job_repeat = 0u;
     P->job_repeat_delay_ms = 0u;
     P->job_gpc_perf = 1u;
+    P->job_split_us = 0u;
     P->pmc_floor = 0u;
     P->trace_flags = AGXW_G17_TRACE_RECOVERY;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TraceFlags", &value))
@@ -729,6 +731,8 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
         P->job_repeat = value > AGXW_G17_JOB_GENERATIONS - 1u ? AGXW_G17_JOB_GENERATIONS - 1u : value;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobRepeatDelayMs", &value))
         P->job_repeat_delay_ms = value > 10000u ? 10000u : value;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitUs", &value))
+        P->job_split_us = value; /* the job core raises it to 1 ms and caps it (item 69) */
     P->job_armed = TRUE;
     return STATUS_SUCCESS;
 }
@@ -947,7 +951,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         if (result == AGXW_G17_BOOT_OK)
         {
             struct agxw_g17_job_ops jobOps = {p, AgxwG17JobAllocate,
-                                              p->job_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u};
+                                              p->job_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u,
+                                              p->job_split_us};
             struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
             /* PMC items 1-7: capture always; raise only when asked, for the jobs. */
             agxw_g17_pmc_init(&p->pmc, (p->pmc_windows[0] && p->pmc_windows[1]) ? &pmcOps : NULL);
