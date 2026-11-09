@@ -86,7 +86,9 @@ sed "s|[$]TOOLCHAINS|$toolchains|g" "$cross_file" > "$resolved_cross_file"
 export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH
 export SOURCE_DATE_EPOCH=$(git -C "$vkd3d_source" show -s --format=%ct "$vkd3d_pin")
 build_dir=$scratch/build-win-$target
-"$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file"
+# --wrap-mode=nodownload: builds never fetch; dependencies come from $TOOLCHAINS.
+"$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
+    --wrap-mode=nodownload
 "$ninja" -C "$build_dir"
 
 d3d12=$build_dir/libs/d3d12/d3d12.dll

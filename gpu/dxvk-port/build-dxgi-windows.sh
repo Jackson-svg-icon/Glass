@@ -82,8 +82,9 @@ build_dir=$scratch/build-win-$target
 # Release + asserts-off for the same reason as build-d3d11-windows.sh: meson
 # defaults to a debug, unoptimized, assert-enabled build, and an assert in a
 # UMD abort()s its host process (dwm.exe).
+# --wrap-mode=nodownload: builds never fetch; dependencies come from $TOOLCHAINS.
 "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
-    --buildtype=release -Db_ndebug=true
+    --wrap-mode=nodownload --buildtype=release -Db_ndebug=true
 "$ninja" -C "$build_dir" src/dxgi/dxgi.dll
 
 dll=$build_dir/src/dxgi/dxgi.dll

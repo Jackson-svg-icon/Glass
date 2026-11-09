@@ -195,7 +195,9 @@ sed -e "s|[$]TOOLCHAINS|$toolchains|g" \
     "$cross_file" > "$resolved_cross_file"
 
 configure_mesa() {
+    # --wrap-mode=nodownload: builds never fetch; dependencies come from $TOOLCHAINS.
     "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
+        --wrap-mode=nodownload \
         -Dgallium-d3d10umd=true \
         "-Dgallium-drivers=$gallium_drivers" \
         "-Dgallium-d3d10-dll-name=$dll_name" \

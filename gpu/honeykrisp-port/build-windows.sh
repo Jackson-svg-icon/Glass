@@ -713,7 +713,13 @@ configure_mesa() {
     # syncobj destroy is non-fatal EXCEPT in an assert-enabled build like ours.
     # b_ndebug=true restores upstream release semantics for the whole runtime,
     # not just this one site.
+    #
+    # --wrap-mode=nodownload: the build must never fetch anything. On
+    # 2026-11-09 a configure without it let Meson's wrap system download zlib
+    # and DirectX-Headers on its own. Every dependency comes pre-provided from
+    # $TOOLCHAINS (see the toolchain manifest); a missing one fails configure.
     "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
+        --wrap-mode=nodownload \
         -Db_ndebug=true \
         -Dvulkan-drivers=asahi -Dgallium-drivers= -Dplatforms=windows \
         -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \

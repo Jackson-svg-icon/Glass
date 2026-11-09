@@ -144,8 +144,9 @@ build_dir=$scratch/build-win-$target
 # The honeykrisp ICD already carried this fix (build-windows.sh -Db_ndebug);
 # DXVK never did, so it shipped unoptimized with asserts live.
 if [[ ! -f $build_dir/build.ninja ]]; then
+    # --wrap-mode=nodownload: builds never fetch; dependencies come from $TOOLCHAINS.
     "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
-        --buildtype=release -Db_ndebug=true \
+        --wrap-mode=nodownload --buildtype=release -Db_ndebug=true \
         -Denable_d3d8=false -Denable_d3d9=false
 else
     # An existing build dir keeps whatever it was configured with, so a stale
