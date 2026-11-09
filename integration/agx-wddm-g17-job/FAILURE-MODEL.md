@@ -332,12 +332,15 @@ then publishes the fragment record. It is a diagnostic, not a fix.
     stamp (generation x 0x100, trace 0x10a), and the settle has been stalled
     after that; or let queue 11's head move in the first step.
 65. Wait without a bound or without servicing the firmware, or wait with
-    Windows sleeps (their granularity cost 4.6-43 ms a frame on boot 72).
-    The TA wait spins in 10 us stalls, runs the boot poll every 1 ms of
-    spinning (recovery or crash fails closed), and gives up after 1 s
-    (100000 steps) with TIMEOUT and detail tag 0x5354 ('ST'). The fault
-    path takes the full evidence (live registers, stop, post-mortem)
-    exactly as a draw fault does.
+    Windows sleeps inside the driver (their granularity cost 4.6-43 ms a
+    frame on boot 72). The TA wait is part of agxw_g17_job_service (items
+    71-74): each call runs the boot poll (recovery or crash fails closed)
+    and checks the rule once; only the settle is stalled. The caller's
+    cadence sets the latency (the WDDM poll worker, or 1 ms in run_next
+    and run_triangle). A generation that times out before its TA retired
+    (200000 service calls for generation 1, 10000 after) fails with
+    TIMEOUT and detail tag 0x5354 ('ST'), with the full evidence (live
+    registers, stop, post-mortem), as a draw fault does.
 66. Ring other than one doorbell per record: split rings TA then fragment
     (two per generation); off rings one, as before.
 67. Change anything else. Off: records, items, descriptors, doorbells and
@@ -430,7 +433,7 @@ firmware model and injects one fault per case. Item -> case:
 | 62, 63 | every fault: the live snapshot holds the listed registers read while both CPUs ran (RUN set), once; happy path and refusals: no live read |
 | 48 | after a job fault: registers read with the guard passed; CPU still busy after the stop: nothing past the ASC status read |
 | 64, 66, 67 | split: model checks at the TA doorbell queue 11's head unmoved, producer +1 and the TA record equal to the paired one; at the fragment doorbell the TA retired and the delay serviced, then the full paired checks (head moved early, no wait, no settle: mutation runs caught) |
-| 65 | split: TA never retires: bounded at 100000 10-us spin steps, tag 'ST', post-mortem, no fragment doorbell; recovery while waiting fails closed before the fragment record; the wait stalls, never sleeps short; TA retired but never stamped: no fragment record |
+| 65 | split: TA never retires: bounded at generation 1's 200000 service calls, tag 'ST', post-mortem, no fragment doorbell; recovery while waiting fails closed before the fragment record; no short sleeps, settle stalled; TA retired but never stamped: no fragment record |
 | 68, 70 | split: trace version 2 and every generation record keep delay, polls, TA end and both counters; generations 2..4 split the same way |
 | 69 | split settle 1 us runs as 1 us, 1 s is capped at 2 ms; off by default (every paired case unchanged) |
 | 71, 72 | wddm: submit returns with only the TA record out and no sleep; a second submit in flight is refused with nothing written; service publishes the fragment after the TA rule (both records at submit despite split: mutation run caught) |

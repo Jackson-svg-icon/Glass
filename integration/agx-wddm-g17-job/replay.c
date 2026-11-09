@@ -1860,16 +1860,16 @@ int main(int argc, char **argv)
     }
     job_ops.split_delay_us = 100;
     fault_case("split: TA never retires", ((struct jknobs){.split = 1, .split_ta_never = 1}), AGXW_G17_JOB_ERR_TIMEOUT,
-               AGXW_G17_JOB_STAGE_PUBLISH);
-    check(job->trace.split_polls == 100000 && (job->trace.detail >> 48) == 0x5354 && jm.doorbells == 2 &&
-              jm.split_ta_doorbells == 1 && job->generations[0].split_polls == 100000,
-          "split: TA never retires: bounded at 100000 spin steps (1 s), tag 'ST', no fragment doorbell (item 65)");
+               AGXW_G17_JOB_STAGE_DRAW_POLL);
+    check(job->trace.split_polls == 200000 && (job->trace.detail >> 48) == 0x5354 && jm.doorbells == 2 &&
+              jm.split_ta_doorbells == 1 && job->generations[0].split_polls == 200000,
+          "split: TA never retires: bounded at generation 1's 200000 service steps, tag 'ST', no fragment doorbell (item 65)");
     fault_case("split: TA retires but is never stamped", ((struct jknobs){.split = 1, .split_no_ta_stamp = 1}),
-               AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_STAGE_PUBLISH);
+               AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_STAGE_DRAW_POLL);
     check((job->trace.detail >> 48) == 0x5354 && jm.doorbells == 2 && job->trace.split_ta_end == 0,
           "split: no TA stamp: the fragment record is never published (item 64)");
     fault_case("split: recovery while waiting for the TA", ((struct jknobs){.split = 1, .split_recovery_wait = 1}), AGXW_G17_JOB_ERR_FIRMWARE,
-               AGXW_G17_JOB_STAGE_PUBLISH);
+               AGXW_G17_JOB_STAGE_DRAW_POLL);
     check(jm.doorbells == 2 && boot->report_log.first_recovery != AGXW_G17_REPORT_NONE,
           "split: recovery while waiting: fails closed before the fragment record, recovery logged (item 65)");
     job_ops.split_delay_us = 0;
