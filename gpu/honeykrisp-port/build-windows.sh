@@ -1056,6 +1056,16 @@ if [[ -n $unexpected_imports ]]; then
     exit 3
 fi
 
+# Libraries opened by name at run time never reach the import table. List every
+# *.dll string outside the import/export directories and fail on one that is
+# not in the script's approved list (each entry records its source line).
+python3 -I "$port/verify-dll-name-strings.py" "$out/bin/vulkan_asahi.dll" \
+    --json "$out/DLL-NAME-STRINGS.json" > "$out/DLL-NAME-STRINGS.txt" || {
+    cat "$out/DLL-NAME-STRINGS.txt" >&2
+    print -u2 "vulkan_asahi.dll names a DLL outside the import table that is not approved"
+    exit 3
+}
+
 {
     print "Mesa base: $mesa_base ($mesa_base_name)"
     print "Mesa upstream pin: $mesa_pin"
