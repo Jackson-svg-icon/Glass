@@ -84,6 +84,15 @@ MUTANTS = [
      "if (p == NULL || !p->armed)\n        return;\n    p->last_result = result;"),
     ("a9_threshold_late", "agxw_g17_boot.c",
      "if (ms >= AGXW_G17_STALL_FIRST_MS)", "if (ms > AGXW_G17_STALL_FIRST_MS)"),
+    # U10: the winsys's v3 submit record.
+    ("u10_v3_refused", "agxw_profile.c",
+     "if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V3)\n    {",
+     "if (0)\n    {"),
+    ("u10_v3_read_set_unchecked", "agxw_profile.c",
+     "(submit->flags & AGXW_SUBMIT_READ_SET_COMPLETE) == 0u ||", "0 ||"),
+    ("u10_v3_reserved_unchecked", "agxw_profile.c",
+     "if (submit->struct_size != sizeof(*v3) || v3->reserved != 0u ||",
+     "if (submit->struct_size != sizeof(*v3) ||"),
 ]
 # journal-a9.bin (replay.c test_a9_stall): (kind, fence, elapsed_ms, last
 # service, passes, stage, phase, ta_stamp, fragment_stamp, signalled bits).

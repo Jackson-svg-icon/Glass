@@ -271,10 +271,90 @@ static void test_submit_private(void)
     check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
                                                bytes) != 0,
           "client 2: a clean range outside the read set is refused");
-    ((struct agxw_submit_private *)blob)->version = AGXW_SUBMIT_PRIVATE_VERSION_V3;
+    ((struct agxw_submit_private *)blob)->version = AGXW_SUBMIT_PRIVATE_VERSION_V4;
     check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
                                                bytes) != 0,
-          "client 2: v3/v4 (fence dependencies) are refused on G17");
+          "client 2: v4 (fence dependencies) is refused on G17");
+
+    /* U10: the D3DKMT winsys's v3 record (Mesa 6688bd96dc5 d3dkmt_submit):
+     * base + read ranges, READ_SET_COMPLETE, optionally WRITE_SET_COMPLETE. */
+    {
+        struct agxw_submit_private_v3 v3;
+        struct agxw_submit_private_v3 *b = (struct agxw_submit_private_v3 *)blob;
+        uint32_t v3_bytes;
+
+        for (int i = 1; i < 17; i++)
+            r[i].gpu_va = UINT64_C(0x10000000000) + (uint64_t)i * 0x100000, r[i].length = 0x8000;
+        r[0].gpu_va = UINT64_C(0x1000018000), r[0].length = 0x10000;
+        memset(&v3, 0, sizeof(v3));
+        v3.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V3;
+        v3.base.struct_size = sizeof(v3);
+        v3.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE | AGXW_SUBMIT_WRITE_SET_COMPLETE;
+        v3.read_range_count = 17;
+        memset(blob, 0, sizeof(blob));
+        memcpy(blob, &v3, sizeof(v3));
+        memcpy(blob + sizeof(v3), r, sizeof(r));
+        v3_bytes = (uint32_t)(sizeof(v3) + sizeof(r));
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes) == 0,
+              "U10: the winsys's v3 record (17 ranges, USC window) is admitted on G17");
+        check(agxw_submit_private_validate((const struct agxw_submit_private *)blob, v3_bytes) != 0,
+              "U10: the G14 validator refuses the same v3 record (USC window above 39 bits)");
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes - 1) != 0,
+              "U10: a truncated v3 range vector is refused");
+        b->reserved = 1;
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes) != 0,
+              "U10: a nonzero v3 reserved word is refused");
+        b->reserved = 0;
+        b->base.flags = AGXW_SUBMIT_WRITE_SET_COMPLETE;
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes) != 0,
+              "U10: v3 without READ_SET_COMPLETE is refused");
+        b->base.flags = AGXW_SUBMIT_READ_SET_COMPLETE | AGXW_SUBMIT_CLEAN_SET_COMPLETE;
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes) != 0,
+              "U10: v3 claiming a clean set is refused");
+        b->base.flags = AGXW_SUBMIT_READ_SET_COMPLETE | AGXW_SUBMIT_HOST_WRITES_RELEASED;
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes) != 0,
+              "U10: the v5-only HOST_WRITES_RELEASED flag is refused on v3");
+        b->base.flags = AGXW_SUBMIT_READ_SET_COMPLETE;
+        b->base.struct_size = sizeof(struct agxw_submit_private);
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes) != 0,
+              "U10: a v3 tag with the base struct size is refused");
+        b->base.struct_size = sizeof(v3);
+        b->base.out_sync_count = 1;
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes + 16u) != 0,
+              "U10: a v3 out sync is refused");
+        b->base.out_sync_count = 0;
+        r[7].gpu_va = UINT64_C(0x1000400000); /* driver range, unsorted too */
+        memcpy(blob + sizeof(v3), r, sizeof(r));
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes) != 0,
+              "U10: a v3 range in the driver range is refused");
+        r[7].gpu_va = UINT64_C(0x10000000000) + 7 * 0x100000;
+        r[8].gpu_va = r[7].gpu_va + 0x4000; /* overlaps r[7] */
+        memcpy(blob + sizeof(v3), r, sizeof(r));
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   v3_bytes) != 0,
+              "U10: overlapping v3 ranges are refused");
+        b->read_range_count = AGXW_MAX_READ_RANGES_PER_SUBMIT + 1u;
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   sizeof(blob)) != 0,
+              "U10: more than 256 v3 ranges are refused");
+        b->read_range_count = 0;
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   sizeof(v3)) == 0,
+              "U10: a v3 record with no ranges is admitted");
+        ((struct agxw_submit_private *)blob)->version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
+        check(agxw_profile_submit_private_validate(j, (const struct agxw_submit_private *)blob,
+                                                   sizeof(v3)) != 0,
+              "U10: v2 stays refused on G17");
+    }
 }
 
 static void test_pick_context(void)

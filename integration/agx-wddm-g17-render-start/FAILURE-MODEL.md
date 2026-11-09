@@ -190,6 +190,11 @@ Journal reason names below are in `SMALL_CAPS`.
 - Behaviour: one generation is in flight per job. Later packets are queued per VM, at most 8, payloads copied, and published at retirement in submission order. A full queue is refused `QUEUE_FULL`.
 - Evidence: `QUEUE_FULL` entries.
 
+**U10. The winsys's submit record is refused.**
+- Failure: the D3DKMT winsys (Mesa 6688bd96dc5) tags its record v3 (base + read ranges); the G17 validator admitted only v1 and v5, so every Honeykrisp submit would fail with `PRIVATE_DATA`.
+- Behaviour: v3 is admitted with the generic v3 rules (struct size 32, reserved 0, READ_SET_COMPLETE set, CLEAN_SET_COMPLETE clear, at most 256 sorted, non-overlapping ranges) and the J813 user window in place of the G14 one. v2 and v4 (fence dependencies) stay refused; syncs and a result allocation stay refused for every version.
+- False pass: a v3 record whose ranges overlap the driver range, are unsorted, or run past the blob. Check: replay test_submit_private.
+
 ## C. Completion
 
 **C1. The poll timer never arms.** No interrupt object, and the G17 work is not counted as outstanding.
