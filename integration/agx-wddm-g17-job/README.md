@@ -154,3 +154,15 @@ job faulted at DRAW_POLL with the boot's REPORT error; both CPUs were asked
 to stop and Windows stayed up. That run kept no record bytes and no image
 (the file it wrote was the untouched job buffer), so the next run keeps the
 report log, a post-mortem and the recovery classifier trace (0x200).
+
+Boot 58 (02:39 EST, driver 0.17.3.0, recovery trace on): same course, but
+the post-mortem copy of the retained output pages, taken after both CPUs
+were asked to stop, is the triangle: 18,432 / 47,104 / 0 / 0 and SHA-256
+`ce4e527e…0a13`, byte for byte the Linux J813 output. The GPU rendered it.
+The only channel-0 record was the type-4 recovery with qword 12 = 0xb
+(queue 11, fragment); role 0 traced the classifier 0x900, 0x902, 0x903
+`[1,1,2,0]`, 0x4000909 `[1,0,1,0]`. Linux's notes read 0x902 as no active
+work with the progress interval past its threshold. Completion was never
+accounted (completed 1, linked 1, stamps 0, no 0xc00). Run 3 takes the boot
+timestamp from the physical counter, pauses 2 s before the job, and reads
+the firmware's event rings and progress state in the post-mortem.
