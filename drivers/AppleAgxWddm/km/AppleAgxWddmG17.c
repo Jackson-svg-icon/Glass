@@ -1314,6 +1314,36 @@ static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER Adapter)
     return (struct agxw_g17_platform *)Adapter->G17Session;
 }
 
+VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    struct agxw_g17_params_identity id;
+    int result;
+
+    if (Adapter == NULL)
+        return;
+    Adapter->G17ParamsValid = FALSE;
+    if (p == NULL)
+    {
+        Adapter->G17ParamsStatus = (LONG)STATUS_INVALID_DEVICE_STATE;
+        return;
+    }
+    /* The words the boot read before core power gating (identity()); the
+     * registers are never re-read, as on Linux (regs.rs get_g17_id). */
+    id.id_version = p->boot.trace.id_version;
+    id.id_counts_1 = p->boot.trace.id_counts_1;
+    id.core_masks[0] = p->boot.trace.core_masks[0];
+    id.core_masks[1] = p->boot.trace.core_masks[1];
+    id.core_masks[2] = p->boot.trace.core_masks[2];
+    result = agxw_g17_params_build(&id, AgxwHardwareProfile(Adapter), &Adapter->G17Params);
+    Adapter->G17ParamsStatus = result;
+    if (result != AGXW_G17_PARAMS_OK)
+        return;
+    agxw_g17_params_identity_fill(&Adapter->G17Params, &Adapter->Identity);
+    KeMemoryBarrier();
+    Adapter->G17ParamsValid = TRUE;
+}
+
 struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
