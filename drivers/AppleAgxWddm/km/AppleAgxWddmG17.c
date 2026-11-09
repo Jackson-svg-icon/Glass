@@ -33,6 +33,10 @@
 #define AGXW_G17_BUNDLE_MAX (8u << 20)
 #define AGXW_ARM64_TLBI_VMALLE1OS ARM64_SYSINSTR(1, 0, 8, 1, 0)
 #define AGXW_ARM64_CNTVCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 2)
+/* Trapped by Aura on T8142 and answered with the live host counter: the
+ * physical count native Linux reads as CNTVCT, without the guest's stolen
+ * time (CNTVOFF_EL2). */
+#define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
 /* Probe outcome as seen by PnP; the registry trace is the real evidence. */
 #define AGXW_G17_STATUS_RUNNING STATUS_NOT_SUPPORTED
 #define AGXW_G17_STATUS_FAILED STATUS_DEVICE_HARDWARE_ERROR
@@ -68,6 +72,8 @@ struct agxw_g17_platform
     struct agxw_g17_bundle bundle;
     struct agxw_g17_job_expect expect;
     BOOLEAN job_armed;
+    ULONG job_clock;    /* 1 = physical counter for the boot timestamp (default) */
+    ULONG job_delay_ms; /* serviced pause between RUNNING and the job (default 2000) */
     WCHAR output_path[260];
     struct agxw_g17_job *job;
     struct agxw_g17_boot boot;
@@ -165,6 +171,12 @@ static uint64_t AgxwG17Counter(void *Context)
 {
     AGXW_UNUSED(Context);
     return (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTVCT_EL0);
+}
+
+static uint64_t AgxwG17CounterPhysical(void *Context)
+{
+    AGXW_UNUSED(Context);
+    return (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0);
 }
 
 static void AgxwG17Barrier(void *Context)
@@ -509,6 +521,7 @@ static NTSTATUS AgxwG17ConsumeArm(PAGXW_ADAPTER Adapter)
 
 #define AGXW_G17_JOB_ARM_VALUE_NAME L"AgxwG17JobArm"
 #define AGXW_G17_STATUS_BOOT_FAILED (-1000)
+#define AGXW_G17_STATUS_PAUSE_FAILED (-1001)
 
 static NTSTATUS AgxwG17ReadValue(PAGXW_ADAPTER Adapter, PCWSTR Name, ULONG Type, PVOID Out,
                                  ULONG OutSize, ULONG *Length)
@@ -646,6 +659,13 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
         return status;
     RtlCopyMemory(P->expect.output_sha256, agxw_g17_triangle_rgba_sha256,
                   sizeof(P->expect.output_sha256));
+    /* Items 44-45, both overridable for bisection without a rebuild. */
+    P->job_clock = 1u;
+    P->job_delay_ms = 2000u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobClock", &value))
+        P->job_clock = value != 0u ? 1u : 0u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobDelayMs", &value))
+        P->job_delay_ms = value > 30000u ? 30000u : value;
     P->job_armed = TRUE;
     return STATUS_SUCCESS;
 }
@@ -689,6 +709,13 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
     }
     RtlInitUnicodeString(&name, L"AgxwG17JobResult");
     (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &Result, sizeof(Result));
+    {
+        uint64_t clocks[2];
+        clocks[0] = AgxwG17Counter(NULL);
+        clocks[1] = AgxwG17CounterPhysical(NULL);
+        RtlInitUnicodeString(&name, L"AgxwG17Clocks");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, clocks, sizeof(clocks));
+    }
     RtlInitUnicodeString(&name, L"AgxwG17ReportLog");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.report_log,
                         sizeof(P->boot.report_log));
@@ -785,6 +812,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->config.trace_flags = p->job_armed ? AGXW_G17_TRACE_RECOVERY : 0u;
     bound = ops;
     bound.context = p;
+    if (p->job_armed && p->job_clock)
+        bound.counter = AgxwG17CounterPhysical;
 
     /* 1 ms waits must mean 1 ms: the default 15.6 ms tick would stretch every
      * bounded wait sixteen-fold. Restored before returning. */
@@ -796,6 +825,28 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     if (p->job_armed)
     {
         LONG jobResult = AGXW_G17_STATUS_BOOT_FAILED;
+        LONG pauseStatus = 0;
+        if (result == AGXW_G17_BOOT_OK && p->job_delay_ms != 0u)
+        {
+            /* Item 45: Linux's first job always came seconds after startup.
+             * Keep servicing both mailboxes and report rings meanwhile. */
+            ULONGLONG start = KeQueryInterruptTime();
+            while (KeQueryInterruptTime() - start < (ULONGLONG)p->job_delay_ms * 10000u)
+            {
+                pauseStatus = agxw_g17_boot_poll(&p->boot);
+                if (pauseStatus != 0)
+                    break;
+                agxw_g17_boot_sleep(&p->boot, 1000u);
+            }
+            if (pauseStatus != 0)
+            {
+                /* A recovery or crash before the job: stop both CPUs, retain all. */
+                agxw_g17_boot_fault(&p->boot, pauseStatus, 0x5041u /* 'PA' */);
+                result = pauseStatus;
+                jobResult = AGXW_G17_STATUS_PAUSE_FAILED;
+                AgxwG17Persist(Adapter, p, AGXW_G17_STATUS_FAILED);
+            }
+        }
         if (result == AGXW_G17_BOOT_OK)
         {
             struct agxw_g17_job_ops jobOps = {p, AgxwG17JobAllocate};
@@ -808,6 +859,12 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                                                               &p->expect);
             /* The boot trace may have gained a fault from the job. */
             AgxwG17Persist(Adapter, p, status);
+            if (p->job != NULL)
+            {
+                /* Item 47: one adjacent pair measures the guest's CNTVOFF. */
+                p->job->postmortem.clock_virtual = AgxwG17Counter(NULL);
+                p->job->postmortem.clock_physical = AgxwG17CounterPhysical(NULL);
+            }
         }
         AgxwG17PersistJob(Adapter, p, jobResult);
         /* The image is evidence either way: on a failure past publication it is
