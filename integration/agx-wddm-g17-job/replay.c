@@ -1446,6 +1446,23 @@ int main(int argc, char **argv)
                   job->trace.output_matches == 0 && job->trace.oracle[0] == 0 &&
                   job->trace.oracle[1] == 0 && job->trace.oracle[2] == 0,
               "recovery report during draw: untouched 0xa5 image recorded only in the post-mortem");
+        {
+            /* Artifacts for the host decoder (same layout the driver persists). */
+            char out[1024];
+            FILE *a;
+            snprintf(out, sizeof(out), "%s/recovery-report-log.bin", argv[1]);
+            if ((a = fopen(out, "wb")) != NULL)
+                fwrite(log, sizeof(*log), 1, a), fclose(a);
+            snprintf(out, sizeof(out), "%s/recovery-postmortem.bin", argv[1]);
+            if ((a = fopen(out, "wb")) != NULL)
+                fwrite(&job->postmortem, sizeof(job->postmortem), 1, a), fclose(a);
+            snprintf(out, sizeof(out), "%s/recovery-job-trace.bin", argv[1]);
+            if ((a = fopen(out, "wb")) != NULL)
+                fwrite(&job->trace, sizeof(job->trace), 1, a), fclose(a);
+            snprintf(out, sizeof(out), "%s/recovery-image.rgba", argv[1]);
+            if ((a = fopen(out, "wb")) != NULL)
+                fwrite(job->rgba, AGXW_G17_TRIANGLE_BYTES, 1, a), fclose(a);
+        }
     }
     fault_case("crash during draw", K(crash_draw), AGXW_G17_JOB_ERR_FIRMWARE,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
