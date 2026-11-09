@@ -76,6 +76,7 @@ struct agxw_g17_platform
     ULONG job_delay_ms; /* serviced pause between RUNNING and the job (default 2000) */
     ULONG job_repeat;   /* extra generations after a completed first one (0..63) */
     ULONG job_gpc_perf; /* 1 = copy the sampled GPC perf-state bits at each draw (default) */
+    ULONG perf_policy;  /* AGXW_G17_PERF_NATIVE (default) or AGXW_G17_PERF_NO_BOOST */
     ULONG job_repeat_delay_ms; /* serviced pause between generations (0..10000) */
     WCHAR output_path[260];
     struct agxw_g17_job *job;
@@ -673,6 +674,9 @@ static NTSTATUS AgxwG17PrepareJob(PAGXW_ADAPTER Adapter, struct agxw_g17_platfor
     P->job_repeat = 0u;
     P->job_repeat_delay_ms = 0u;
     P->job_gpc_perf = 1u;
+    P->perf_policy = AGXW_G17_PERF_NATIVE;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
+        P->perf_policy = value; /* the boot core refuses anything but 0 or 1 (P3) */
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobGpcPerf", &value))
         P->job_gpc_perf = value != 0u;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobRepeat", &value))
@@ -728,6 +732,11 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         clocks[1] = AgxwG17CounterPhysical(NULL);
         RtlInitUnicodeString(&name, L"AgxwG17Clocks");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, clocks, sizeof(clocks));
+    }
+    {
+        ULONG applied = P->boot.perf_policy_applied;
+        RtlInitUnicodeString(&name, L"AgxwG17PerfPolicyApplied");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &applied, sizeof(applied));
     }
     if (P->stopped.magic == AGXW_G17_STOPPED_MAGIC)
     {
@@ -850,6 +859,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     /* Recovery classifier only (Linux m5_fw_trace=512): emitted on a fault,
      * so it needs no idle drainer. */
     p->config.trace_flags = p->job_armed ? AGXW_G17_TRACE_RECOVERY : 0u;
+    p->config.perf_policy = p->job_armed ? p->perf_policy : AGXW_G17_PERF_NATIVE;
     bound = ops;
     bound.context = p;
     if (p->job_armed && p->job_clock)
