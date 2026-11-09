@@ -442,6 +442,29 @@ ahead of time from `agxw_g17_job_memory_plan`.
     `AGXW_G17_JOB_ZEROED` tells the open that every block is already zero and
     unwritten, so it is not zeroed again.
 
+## How far a stalled generation got (0.19.10.0, after boot 95)
+
+Boot 95 crashed in dxgkrnl's TDR handling after `JOB_SUBMIT` with nothing
+journaled (render-start FAILURE-MODEL.md A9). The WDDM poll now journals a
+STALL record at 700 ms and 1500 ms with the job's progress.
+
+88. Probe progress in a way that changes the job, reads the wrong words,
+    or hides a stall in the trace. `agxw_g17_job_stall_progress` reads only
+    what service reads anyway. It makes no firmware call and no
+    firmware-visible write. It reads:
+    - the outer consumers and producer, and the inner pointers;
+    - the TA and fragment stamps (signals STAMPS_A + 10/11 * 4) against
+      generation * 0x100;
+    - the TA end timestamp;
+    - the scheduler's submitted, completed and linked words;
+    - the session's signalled bits;
+    - stage, phase, polls and the faulted flags.
+
+    With `snapshot_trace` it also refreshes the trace's FINAL snapshot and
+    completion words, so a persisted AgxwG17JobTrace shows the stall. stage
+    stays DRAW_POLL and failed_stage stays 0, so it reads as unfinished.
+    Retirement or a fault overwrites the FINAL slot again.
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -507,5 +530,6 @@ firmware model and injects one fault per case. Item -> case:
 | 78-83 | device vm: open + generation 1 + generation 2 from a submitted command draw the Linux J813 image into the client's pages; every own-VM case unchanged |
 | 86 | device vm: the open's recorded `ops.allocate` sequence equals `agxw_g17_job_memory_plan` for the prewarm geometry, count and bytes equal the trace's (a wrong purpose in the plan is caught: mutation run); the plan is written to `memory-plan.txt` |
 | 87 | pooled open: a pool from the plan with one USC block and the job list unmade serves 39 blocks, 2 go live, none is left ready or handed out twice; with `AGXW_G17_JOB_ZEROED` generation 1 still draws the Linux J813 image |
+| 88 | device vm, split: at submit the probe sees only the TA record out (producer 3, consumers 2), nothing stamped, and leaves the job byte-identical; once the fragment record is out, the TA stamped and timed; at retirement every retirement condition, the render-start A9 "done" detail 0x040404444444a8f3, and the FINAL snapshot refreshed |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

@@ -1468,6 +1468,93 @@ uint64_t agxw_g17_ddi_prewarm_detail(uint32_t pass, uint32_t blocks, uint64_t by
            (saturate(bytes >> 14, 16) << 32) | saturate(elapsed_us, 32);
 }
 
+/* ---- A9 stall probe ---- */
+
+void agxw_g17_stall_follow(struct agxw_g17_stall_probe *p, int has_head, uint32_t fence,
+                           uint32_t slot, uint64_t now)
+{
+    if (p == NULL)
+        return;
+    if (has_head && p->armed && p->fence == fence)
+    {
+        p->slot = slot;
+        return;
+    }
+    memset(p, 0, sizeof(*p));
+    p->last_result = AGXW_G17_STALL_UNSERVICED;
+    if (!has_head)
+        return;
+    p->armed = 1;
+    p->fence = fence;
+    p->slot = slot;
+    p->since = now;
+}
+
+void agxw_g17_stall_serviced(struct agxw_g17_stall_probe *p, uint32_t slot, uint32_t fence,
+                             int32_t result)
+{
+    if (p == NULL || !p->armed || p->slot != slot || p->fence != fence)
+        return;
+    p->last_result = result;
+    p->serviced++;
+}
+
+uint32_t agxw_g17_stall_pass(struct agxw_g17_stall_probe *p, uint64_t now, uint32_t *elapsed_ms)
+{
+    uint64_t ms;
+    uint32_t reached = 0, crossed;
+
+    if (elapsed_ms != NULL)
+        *elapsed_ms = 0;
+    if (p == NULL || !p->armed)
+        return 0;
+    if (p->passes != UINT32_MAX)
+        p->passes++;
+    ms = now > p->since ? (now - p->since) / 10000u : 0u;
+    if (elapsed_ms != NULL)
+        *elapsed_ms = (uint32_t)saturate(ms, 32);
+    if (ms >= AGXW_G17_STALL_FIRST_MS)
+        reached |= AGXW_G17_STALL_FIRST;
+    if (ms >= AGXW_G17_STALL_SECOND_MS)
+        reached |= AGXW_G17_STALL_SECOND;
+    crossed = reached & ~p->marks;
+    p->marks |= reached;
+    return crossed;
+}
+
+int32_t agxw_g17_ddi_stall_status(const struct agxw_g17_stall_probe *p, uint32_t elapsed_ms)
+{
+    uint32_t result;
+
+    if (p == NULL)
+        return 0;
+    result = p->last_result >= 0 && p->last_result <= 2 ? (uint32_t)p->last_result : 0xfu;
+    return (int32_t)(uint32_t)((saturate(elapsed_ms, 16) << 16) | (result << 12) |
+                               saturate(p->passes, 12));
+}
+
+uint64_t agxw_g17_ddi_stall_detail(const struct agxw_g17_stall_progress *s)
+{
+    uint64_t d = 0;
+
+    if (s == NULL)
+        return 0;
+    for (unsigned i = 0; i < 3u; i++)
+        d |= (uint64_t)(s->outer[i] & 0xffu) << (56u - 8u * i);
+    for (unsigned i = 0; i < 6u; i++)
+        d |= (uint64_t)(s->inner[i] & 0xfu) << (36u - 4u * i);
+    d |= saturate(s->stage, 5) << 11;
+    d |= saturate(s->phase, 2) << 9;
+    d |= (uint64_t)(s->faulted != 0u) << 8;
+    d |= (uint64_t)(s->expected_stamp != 0u && s->ta_stamp == s->expected_stamp) << 7;
+    d |= (uint64_t)(s->expected_stamp != 0u && s->fragment_stamp == s->expected_stamp) << 6;
+    d |= (uint64_t)(s->ta_end != 0u) << 5;
+    d |= saturate(s->completed, 2) << 3;
+    d |= (uint64_t)(s->linked != 0u) << 2;
+    d |= (s->signalled >> 10) & 3u;
+    return d;
+}
+
 void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
 {
     if (b == NULL)

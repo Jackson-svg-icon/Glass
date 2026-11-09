@@ -413,6 +413,122 @@ returning success. dxgkrnl then abandoned the adapter.
   - Residual risk: CPU-completed paging work itself still runs at
     BuildPagingBuffer time, not after older G17 work; only its completion
     report waits.
+- **A9. The job is not retired, or not reported, within TdrDelay (boot 95,
+  0x7E).** Boot 95 ran 0.19.9.0 with the default TDR. The journal shows:
+  - `START` / `JOB_POOL`: 41 blocks, 46.8 MB, 7.36 s.
+  - `JOB_OPEN`: 27.4 ms, pool_hits=41, live=0.
+  - `JOB_SUBMIT` / `OK`, fence 2.
+
+  Windows then bugchecked 0x7E inside a Windows module, at the same
+  instruction as boots 90 and 91. With TdrLevel 0 (boot 93) it was 0x119
+  instead. Nothing follows `JOB_SUBMIT`: no `NOTIFY`, no fault, no `RESET`
+  (dxgkrnl never reached ResetFromTimeout). In the header, `notified`,
+  `sync_*` and `dpc_*` are 0: the G17 notify never called
+  DxgkCbSynchronizeExecution or DxgkCbQueueDpc. Non-urgent records reach the
+  registry at most once a second, so the last state could be stale.
+  - Theory: generation 1 does not retire within the 2 s TdrDelay, or the
+    2 ms poll never retires it, and dxgkrnl's TDR handling faults on this
+    platform.
+  - The required G17 completion path (the hypervisor drops the GPU IRQs, so
+    the poll is the only source), traced in 0.19.10.0 (km/):
+    1. SubmitCommandVirtual pushes the fence and sets `*ArmPoll`
+       (AppleAgxWddmG17Render.c:1407/1424, after AgxwG17rSyncOutstanding
+       raised `Outstanding`). The DDI arms the poll under DeviceLock
+       (AppleAgxWddmSubmit.c:8303). The arm's only G17 condition is
+       `AgxwG17RenderWorkOutstanding` (AppleAgxWddmCompletion.c:101, 829).
+       The idle service already keeps the poll armed from the end of
+       StartDevice (AppleAgxWddm.c:1448).
+    2. The 2 ms timer DPC (AppleAgxWddmCompletion.c:1306) queues the
+       CriticalWorkQueue item (1330, 949) and re-arms itself (1340). Its
+       gates are Stopping, retained stop, !Started, mailbox quiescing or
+       closed: set only by Stop and the G14 TDR boundary.
+    3. The worker (1139) runs at PASSIVE: agxw_scheduler_worker_dispatch
+       (1167) drains the legacy FIFO, then AgxwSchedulerWorkerService calls
+       AgxwG17RenderService (1068) unconditionally in G17 mode.
+    4. AgxwG17RenderService (AppleAgxWddmG17Render.c:1821) takes DeviceLock
+       blocking (not a try-acquire). AgxwG17rServiceLocked (1657) stops only
+       on TimeoutPending (set by ResetFromTimeout) or Lost. Otherwise
+       agxw_g17_job_service (1557) runs on every slot in flight.
+    5. RETIRED marks the ring entry. AgxwG17rNotifyHeads (1718) reports the
+       head when agxw_vm_g17_fence_report says SEND (1735): retired and
+       newer than LastCompletedFence. Through AgxwCompletionNotifySchedulerEx
+       (1761), the try-acquired DxgkInterruptSynchronizeMutex
+       (AppleAgxWddmCompletion.c:473; busy = NOTIFY_FAILED and a retry) and
+       DxgkCbSynchronizeExecution (481), the callback calls
+       DxgkCbNotifyInterrupt (327) with DMA_COMPLETED for the
+       SubmissionFenceId, node 0 and engine 0. DxgkCbQueueDpc follows
+       (AppleAgxWddmG17Render.c:1765, AppleAgxWddmCompletion.c:669).
+
+    No step tests an interrupt object or `connect_interrupt`, no G14-only
+    counter, and nothing holds the report except the A8 rules. Each A8 rule
+    journals urgently (`FENCE_REFUSED`), and boot 95 has none. Every refusal
+    on this path is journaled urgently. A clean journal with zero `sync_*`
+    therefore means the head never became RETIRED, or the poll never got
+    that far.
+  - Probe (0.19.10.0). The node is serial, so the packet dxgkrnl times is
+    the oldest G17 fence not yet reported: the fence ring's head.
+    - Timing: `agxw_g17_stall_follow` runs after every push and pop of the
+      ring (AgxwG17rSyncOutstanding). It times the head from the moment it
+      became the head. A submit queued behind it does not restart the
+      clock.
+    - Each service pass hands the probe the job's service result for that
+      fence (`agxw_g17_stall_serviced`). After the pass, with or without a
+      generation running, `agxw_g17_stall_pass` counts the pass. It reports
+      700 ms and 1500 ms once each per head, or both at once when a pass
+      came late.
+    - Records:
+      - `SERVICE` / `OK` with a nonzero status: the first pass after a
+        job's journaled `JOB_SUBMIT`. It proves the poll ran after the
+        submit and is written at once.
+      - `SERVICE` / `STALL` (34): one per threshold. It is urgent: the poll
+        is at PASSIVE with no lock when AgxwG17RenderService flushes the
+        journal (registry write and ZwFlushKey). Under DeviceLock the
+        record queues the journal work item instead. Both happen within
+        milliseconds, before a TDR about 0.5 s after the 1500 ms record.
+      - A stall also refreshes the job trace's FINAL snapshot and
+        completion words (`agxw_g17_job_stall_progress`, job item 88).
+        AgxwG17JobTrace, the boot trace and AgxwG17JobResult are persisted
+        in the same flush; AgxwG17JobResult holds the last service result,
+        1 PENDING or 2 RETIRED. Decode the trace with decode-job-trace:
+        stage DRAW_POLL and failed_stage 0 mean it is still running.
+      - Encoding (`agxw_g17_ddi_stall_status` and `_detail`):
+        - `where` = slot | ctx << 8 | fence[15:0] << 16;
+        - status: elapsed_ms [31:16], last service result [15:12]
+          (0 IDLE, 1 PENDING, 2 RETIRED, 0xf UNSERVICED), service passes
+          since the head [11:0];
+        - detail: outer consumers A, B and the producer (low bytes
+          [63:40]); inner TA and fragment pointers (nibbles [39:16]);
+          stage; phase; faulted; TA stamp (signals STAMPS_A + 10 * 4) ==
+          generation * 0x100; fragment stamp (+ 11 * 4) == expected; TA
+          end timestamp landed; scheduler completed; linked; signalled
+          bits 10/11.
+  - Reading the next boot:
+    - No first-pass record after `JOB_SUBMIT`: the poll never ran the
+      service after the submit.
+    - `STALL` with PENDING: the GPU has not retired it. The detail shows
+      how far it got:
+      - consumers behind the producer: the records were not taken;
+      - TA stamp 0: the TA pass did not finish;
+      - TA stamped, fragment not: the fragment pass is stuck;
+      - completed < 2 or a signalled bit missing: the firmware scheduler
+        did not finish or signal.
+    - `STALL` with RETIRED: the GPU retired it and Windows was not told.
+      Look for `NOTIFY` / `NOTIFY_FAILED`, `FENCE_REFUSED` and `sync_fail`.
+    - `STALL` with UNSERVICED: the head was never serviced.
+    - passes well below elapsed_ms / 2: the poll worker is starved.
+  - Offline: `run.py` replays the km pass timing against the real fence
+    ring and probe and decodes journal-a9.bin:
+    - boot 95's shape: STALL at 700 ms (pass 350) and 1500 ms (pass 750),
+      never again, unmoved by a queued fence or another fence's result;
+    - a pass 1.6 s late: both thresholds in one record;
+    - an empty ring: nothing;
+    - a retired head whose notify never runs: STALL with RETIRED.
+    Four mutants (repeat, restart on the same head, any fence's result,
+    `>` for `>=`) must fail it. The job replay checks the progress
+    accessor on the device-VM path (item 88).
+  - Residual: the poll writes the STALL records itself, so a poll that
+    never runs leaves only the missing first-pass record. A TDR before
+    700 ms leaves only the first-pass record.
 
 How to read a start failure: Microsoft-Windows-DxgKrnl-Admin event 549
 gives the stage and NTSTATUS. A DxgKrnl ETW session around the restart
@@ -432,3 +548,4 @@ gives the dxgkrnl triage text (AzureTriage events) and the DDI order.
 8. On any failure: `lost`, the stopped registers, and the postmortem (C3).
 9. Whether `DxgkCbReserveGpuVirtualAddressRange` succeeds from CreateProcess, and at which address (F1a). Also any `DRIVER_RANGE_SKIP` with `valid_skipped` > 0, and any `REASSERTED` entry (F1b/F1c).
 10. On client exit: `DESTROY_DEVICE` with `REDIRECTED` (the job's slot) and no `DESTROY_BUSY` (F3).
+11. After `JOB_SUBMIT`: the first-pass `SERVICE` / `OK` record, and any `SERVICE` / `STALL` with its last service result and progress (A9).

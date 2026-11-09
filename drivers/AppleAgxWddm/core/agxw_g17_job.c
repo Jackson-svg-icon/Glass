@@ -2037,6 +2037,45 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
     return AGXW_G17_JOB_SERVICE_RETIRED;
 }
 
+void agxw_g17_job_stall_progress(struct agxw_g17_job *j, int snapshot_trace,
+                                 struct agxw_g17_stall_progress *out)
+{
+    uint32_t progress[5];
+    uint32_t generation;
+
+    if (out == NULL)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (j == NULL || j->boot == NULL || !j->published || j->graph.cpu == NULL ||
+        j->signals.cpu == NULL || j->queues.cpu == NULL)
+        return;
+    generation = j->inflight_generation != 0u ? j->inflight_generation : j->generation;
+    out->stage = j->trace.stage;
+    out->phase = j->inflight_phase;
+    out->generation = generation;
+    out->faulted = j->faulted || j->boot->faulted;
+    out->polls = j->inflight_polls;
+    read_outer(j, out->outer);
+    out->outer_head = j->outer_head;
+    read_inner(j, out->inner);
+    out->inner_head = agxw_g17_graphics_pointer_head(generation);
+    read_progress(j, progress);
+    out->submitted = progress[0];
+    out->ta_stamp = progress[1];
+    out->fragment_stamp = progress[3];
+    out->expected_stamp = generation * 0x100u;
+    out->completed = get32(j->graph.cpu, SCHEDULER + 0xcu);
+    out->linked = get32(j->graph.cpu, SCHEDULER + 0x94u);
+    out->ta_end = get64(j->graph.cpu, TIMESTAMPS + 8u);
+    out->signalled = j->boot->signalled[0];
+    barrier(j);
+    if (snapshot_trace)
+    {
+        snapshot(j, AGXW_G17_JOB_SNAP_FINAL);
+        record_completion(j);
+    }
+}
+
 /* Items 51-58 on top of 71-77: submit, then service at 1 ms until retired. */
 int agxw_g17_job_run_next(struct agxw_g17_job *j, const struct agxw_g17_job_expect *expect)
 {

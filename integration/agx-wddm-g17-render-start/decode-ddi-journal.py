@@ -41,7 +41,7 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           19: "PLAN_REFUSED", 20: "SHADOW_LEASE", 21: "RETAINED", 22: "QUEUE_FULL",
           23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT", 26: "DRIVER_RANGE_SKIP",
           27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY",
-          31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED"}
+          31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED", 34: "STALL"}
 # FENCE_REFUSED status (enum agxw_g17_fence_refusal) and what detail's high word is.
 FENCE_REFUSAL = {1: ("STALE", "last_completed"), 2: ("REPEATED", "newest_accepted"),
                  3: ("HELD", "behind_g17_fence"), 4: ("SUBSUMED", "last_completed")}
@@ -55,6 +55,50 @@ STAGES = ["NONE", "ADMIT", "BUNDLE", "USER_VM", "USER_PAGES", "TRANSLATE", "CONT
           "PARAMETER_BUFFER", "TARGET", "COMPUTE_STORAGE", "VALIDATE", "JOB_GRAPH", "QUEUES",
           "ATTACH", "INSTALL", "INSTALL_POLL", "PUBLISH", "DRAW_POLL", "READBACK", "ORACLE",
           "DONE"]
+# A9 (agxw_g17_ddi_stall_status / _detail): SERVICE / STALL, and the first
+# service pass after a job's JOB_SUBMIT (SERVICE / OK with a nonzero status;
+# a retirement's SERVICE / OK status is 0).
+SERVICE_RESULT = {0: "IDLE", 1: "PENDING", 2: "RETIRED", 15: "UNSERVICED"}
+PHASES = {0: "NONE", 1: "TA", 2: "DRAW"}
+
+
+def is_stall(ddi, reason, status):
+    return ddi == 13 and (reason == 34 or (reason == 0 and status != 0))
+
+
+def stall_fields(reason, status, where, detail):
+    s = status & 0xFFFFFFFF
+    stage = (detail >> 11) & 0x1F
+    return {
+        "kind": "STALL" if reason == 34 else "FIRST_PASS",
+        "fence_lo16": where >> 16,
+        "elapsed_ms": s >> 16,
+        "last_service": SERVICE_RESULT.get((s >> 12) & 0xF, str((s >> 12) & 0xF)),
+        "passes": s & 0xFFF,
+        "outer": [(detail >> (56 - 8 * i)) & 0xFF for i in range(3)],
+        "inner": [(detail >> (36 - 4 * i)) & 0xF for i in range(6)],
+        "stage": STAGES[stage] if stage < len(STAGES) else str(stage),
+        "phase": PHASES.get((detail >> 9) & 3, str((detail >> 9) & 3)),
+        "faulted": (detail >> 8) & 1,
+        "ta_stamp": (detail >> 7) & 1,
+        "fragment_stamp": (detail >> 6) & 1,
+        "ta_end": (detail >> 5) & 1,
+        "completed": (detail >> 3) & 3,
+        "linked": (detail >> 2) & 1,
+        "signalled": detail & 3,
+    }
+
+
+def stall_text(fields):
+    f = fields
+    return (("first_pass " if f["kind"] == "FIRST_PASS" else "") +
+            f"fence_lo16={f['fence_lo16']} elapsed_ms={f['elapsed_ms']} "
+            f"last_service={f['last_service']} passes={f['passes']} stage={f['stage']} "
+            f"phase={f['phase']} outer={','.join(map(str, f['outer']))} "
+            f"inner={','.join(map(str, f['inner'][:3]))}/{','.join(map(str, f['inner'][3:]))} "
+            f"ta_stamp={f['ta_stamp']} fragment_stamp={f['fragment_stamp']} "
+            f"ta_end={f['ta_end']} completed={f['completed']} linked={f['linked']} "
+            f"signalled_q10_q11={f['signalled'] & 1}{f['signalled'] >> 1} faulted={f['faulted']}")
 
 
 def read_input(arg):
@@ -76,6 +120,8 @@ def read_input(arg):
 
 
 def status_name(ddi, reason, status):
+    if is_stall(ddi, reason, status):  # A9: the last service result for the head
+        return SERVICE_RESULT.get((status >> 12) & 0xF, str((status >> 12) & 0xF))
     if reason == 33:
         return FENCE_REFUSAL.get(status, (str(status),))[0]
     if reason == 32:  # an NTSTATUS (the prewarm's), 0x00000103 = still pending
@@ -89,8 +135,10 @@ def status_name(ddi, reason, status):
     return f"0x{status & 0xFFFFFFFF:08x}"
 
 
-def detail_text(ddi, reason, detail, status=0):
+def detail_text(ddi, reason, detail, status=0, where=0):
     va42 = detail & 0x3FFFFFFFFFF
+    if is_stall(ddi, reason, status):  # A9: how far the oldest unreported fence got
+        return stall_text(stall_fields(reason, status, where, detail))
     if reason == 33:  # A8: nothing was sent to dxgkrnl
         label = FENCE_REFUSAL.get(status, (None, "reference"))[1]
         return f"fence={detail & 0xFFFFFFFF} {label}={detail >> 32}"
@@ -167,11 +215,14 @@ def decode(blob):
         e_seq, ddi, reason, status, where, detail = struct.unpack_from(ENTRY, blob, off)
         if e_seq != seq:
             raise ValueError(f"ring slot {seq % CAPACITY} holds seq {e_seq}, expected {seq}")
-        entries.append({
+        entry = {
             "seq": seq, "ddi": DDI.get(ddi, str(ddi)), "reason": REASON.get(reason, str(reason)),
             "status": status, "status_text": status_name(ddi, reason, status),
             "vm": where & 0xFF, "ctx": (where >> 8) & 0xFF, "context": where >> 16,
-            "detail": detail, "detail_text": detail_text(ddi, reason, detail, status)})
+            "detail": detail, "detail_text": detail_text(ddi, reason, detail, status, where)}
+        if is_stall(ddi, reason, status):
+            entry["stall"] = stall_fields(reason, status, where, detail)
+        entries.append(entry)
     for key in ("sync_first", "sync_last"):
         header[key + "_text"] = "none" if header[key] == STATUS_NONE else \
             f"0x{header[key] & 0xFFFFFFFF:08x}"

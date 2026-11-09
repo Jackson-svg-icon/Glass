@@ -9,9 +9,10 @@ replay covers:
 - the TTBAT context picker;
 - the aperture-only plan;
 - the boot core's replace/clear primitive;
-- the DDI journal ring.
+- the DDI journal ring;
+- the A9 stall probe's timing (a host replay of the service pass).
 
-The run then decodes the journal the replay wrote with decode-ddi-journal.py,
+The run then decodes the journals the replay wrote with decode-ddi-journal.py,
 and proves the decoder rejects a corrupted copy. It writes result.json: the
 receipt with source hashes. It never touches hardware. The km glue is
 verified only by the WDK build.
@@ -26,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-MIN_CHECKS = 110
+MIN_CHECKS = 130
 
 # One plausible mistake per security fix (FAILURE-MODEL.md F1-F4), applied to
 # a copy of the core; the replay must fail on every one.
@@ -71,6 +72,27 @@ MUTANTS = [
     ("a8_cpu_fence_overtakes", "agxw_vm.c",
      "return (snapshot >> 32) != 0u && agxw_vm_g17_fence_newer(fence, (uint32_t)snapshot);",
      "return 0;"),
+    # A9 (boot 95, a TDR after JOB_SUBMIT with nothing journaled): one per
+    # rule of the stall probe's timing.
+    ("a9_stall_every_pass", "agxw_g17_boot.c",
+     "crossed = reached & ~p->marks;", "crossed = reached;"),
+    ("a9_same_head_restarts", "agxw_g17_boot.c",
+     "if (has_head && p->armed && p->fence == fence)", "if (0)"),
+    ("a9_result_of_any_fence", "agxw_g17_boot.c",
+     "if (p == NULL || !p->armed || p->slot != slot || p->fence != fence)\n        return;\n"
+     "    p->last_result = result;",
+     "if (p == NULL || !p->armed)\n        return;\n    p->last_result = result;"),
+    ("a9_threshold_late", "agxw_g17_boot.c",
+     "if (ms >= AGXW_G17_STALL_FIRST_MS)", "if (ms > AGXW_G17_STALL_FIRST_MS)"),
+]
+# journal-a9.bin (replay.c test_a9_stall): (kind, fence, elapsed_ms, last
+# service, passes, stage, phase, ta_stamp, fragment_stamp, signalled bits).
+A9_RECORDS = [
+    ("FIRST_PASS", 2, 2, "PENDING", 1, "DRAW_POLL", "DRAW", 1, 0, 1),
+    ("STALL", 2, 700, "PENDING", 350, "DRAW_POLL", "DRAW", 1, 0, 1),
+    ("STALL", 2, 1500, "PENDING", 750, "DRAW_POLL", "DRAW", 1, 0, 1),
+    ("STALL", 3, 1600, "UNSERVICED", 1, "DRAW_POLL", "DRAW", 1, 0, 1),
+    ("STALL", 4, 700, "RETIRED", 350, "DONE", "NONE", 1, 1, 3),
 ]
 
 
@@ -158,6 +180,27 @@ def main():
             ("SERVICE", "JOB_FAULTED", "ERR_TIMEOUT", 1, 5), f"last {last}"
         assert "failed_stage=DRAW_POLL" in last["detail_text"], last["detail_text"]
         assert run(decoder + [out / "journal.bin"], "journal.txt") == 0, "decode text"
+
+        # A9: the stall probe's records, through the decoder.
+        assert run(decoder + ["--json", out / "journal-a9.bin"], "journal-a9.json") == 0, "a9"
+        assert run(decoder + [out / "journal-a9.bin"], "journal-a9.txt") == 0, "a9 text"
+        a9 = json.loads((out / "journal-a9.json").read_text())["entries"]
+        got = [(e["stall"]["kind"], e["stall"]["fence_lo16"], e["stall"]["elapsed_ms"],
+                e["stall"]["last_service"], e["stall"]["passes"], e["stall"]["stage"],
+                e["stall"]["phase"], e["stall"]["ta_stamp"], e["stall"]["fragment_stamp"],
+                e["stall"]["signalled"]) for e in a9 if "stall" in e]
+        assert got == A9_RECORDS, f"a9 records {got}"
+        assert [(e["ddi"], e["reason"], e["vm"], e["ctx"]) for e in a9] == \
+            [("SERVICE", "OK", 1, 5)] + [("SERVICE", "STALL", 1, 5)] * 4, "a9 entries"
+        stuck = a9[1]["stall"]
+        assert (stuck["outer"], stuck["inner"], stuck["completed"], stuck["linked"],
+                stuck["ta_end"], stuck["faulted"]) == \
+            ([3, 3, 4], [4, 4, 4, 1, 1, 4], 1, 1, 1, 0), f"a9 progress {stuck}"
+        assert a9[1]["status_text"] == "PENDING" and \
+            "elapsed_ms=700 last_service=PENDING passes=350" in a9[1]["detail_text"], a9[1]
+        assert entries[-1]["reason"] == "JOB_FAULTED" and "stall" not in entries[-1], \
+            "a fault is not decoded as a stall"
+        report["journal_a9"] = {"sha256": sha(out / "journal-a9.bin"), "records": got}
 
         # The same bytes as a .reg export and as `reg query` output.
         blob = (out / "journal.bin").read_bytes()

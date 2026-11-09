@@ -16,6 +16,8 @@
  *   2 ms poll       -> AgxwG17RenderService: agxw_g17_job_service per VM in
  *                      flight; fences are reported in submission order, with
  *                      no driver lock held, through AgxwCompletionNotifyScheduler.
+ *                      The oldest unreported fence is timed (A9): SERVICE /
+ *                      STALL at 700 ms and 1500 ms, written before a TDR.
  *   any failure     -> terminal: the session is faulted (firmware stopped,
  *                      everything retained), the fence is reported as a page
  *                      fault and every later submit is refused (adapter lost).
@@ -91,6 +93,10 @@ typedef struct _AGXW_G17R_VM {
     uint32_t PendingCount;
     uint32_t Submits;
     uint32_t Retired;
+    /* A9: the fence of the journaled JOB_SUBMIT entry (the job's first), and
+     * whether the first service pass after it was journaled. */
+    UINT JournaledFence;
+    BOOLEAN FirstPassJournaled;
 } AGXW_G17R_VM;
 
 typedef struct _AGXW_G17R_TABLE {
@@ -133,6 +139,9 @@ typedef struct _AGXW_G17R_STATE {
     ULONG IdleServiceMs;
     ULONGLONG LastIdlePoll; /* DeviceLock */
     ULONG IdlePolls;        /* DeviceLock */
+    /* A9 (DeviceLock): follows the fence ring's head, the packet dxgkrnl
+     * times; journals SERVICE / STALL at 700 ms and 1500 ms. */
+    struct agxw_g17_stall_probe Stall;
     /* journal */
     KSPIN_LOCK JournalLock;
     struct agxw_g17_ddi_journal Journal;
@@ -434,6 +443,7 @@ static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_
 
 static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot);
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
+static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
 
 static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
@@ -597,6 +607,7 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
             st->Vm[slot].Retained = TRUE;
             st->Vm[slot].Assigned = FALSE;
             (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, slot);
+            AgxwG17rSyncOutstanding(st); /* A9: a relocated head keeps its clock */
         }
         else if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
         {
@@ -964,11 +975,18 @@ NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContex
     return STATUS_SUCCESS;
 }
 
+/* DeviceLock held, after every push and pop of the fence ring. */
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St)
 {
+    const struct agxw_vm_g17_fence *head =
+        St->Fences.count != 0u ? &St->Fences.entries[St->Fences.head] : NULL;
+
     (VOID)InterlockedExchange64(&St->FenceSnapshot,
                                 (LONG64)agxw_vm_g17_fence_snapshot(&St->Fences));
     (VOID)InterlockedExchange(&St->Outstanding, (LONG)St->Fences.count);
+    /* A9: the stall clock of a head starts when it becomes the head. */
+    agxw_g17_stall_follow(&St->Stall, head != NULL, head != NULL ? head->fence : 0u,
+                          head != NULL ? head->slot : 0u, KeQueryInterruptTime());
 }
 
 /* After a loss: nothing still queued or running is ever reported, except the
@@ -1253,8 +1271,11 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
         Vm->Inflight = TRUE;
         Vm->InflightFence = Fence;
         if (Vm->Submits++ == 0u)
+        {
+            Vm->JournaledFence = Fence; /* A9: its first service pass is journaled */
             AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_OK, STATUS_SUCCESS,
                            where, ((ULONGLONG)Vm->Job->generation << 32) | Fence);
+        }
         return STATUS_SUCCESS;
     }
     if (Vm->Job->faulted || St->Boot->faulted)
@@ -1534,6 +1555,7 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     if (!vm->Inflight || vm->Job == NULL)
         return 0;
     result = agxw_g17_job_service(vm->Job, &tag);
+    agxw_g17_stall_serviced(&St->Stall, Slot, vm->InflightFence, result);
     if (result == AGXW_G17_JOB_SERVICE_PENDING)
         return 0;
     f = agxw_vm_g17_fence_find(&St->Fences, vm->InflightFence, Slot);
@@ -1589,6 +1611,48 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     return 0;
 }
 
+/* A9, DeviceLock held, after a service pass that did not lose the adapter.
+ * The head is the oldest G17 fence not yet reported, queued, running, or
+ * retired and waiting for its notify. One SERVICE / OK record for the first
+ * pass after a job's journaled JOB_SUBMIT (proof that the poll runs after
+ * the submit; written at once), and one SERVICE / STALL per threshold:
+ * urgent, with the job trace refreshed and persisted, so both reach the
+ * registry before a TDR at TdrDelay (2 s). Both records carry the same
+ * status and detail encoding (agxw_g17_boot.h). */
+static VOID AgxwG17rStallLocked(AGXW_G17R_STATE *St)
+{
+    struct agxw_g17_stall_probe *p = &St->Stall;
+    struct agxw_g17_stall_progress progress;
+    AGXW_G17R_VM *vm;
+    uint32_t crossed, elapsedMs = 0;
+    ULONG where;
+
+    if (!p->armed || p->slot == 0u || p->slot >= AGXW_G17R_SLOTS)
+        return;
+    crossed = agxw_g17_stall_pass(p, KeQueryInterruptTime(), &elapsedMs);
+    vm = &St->Vm[p->slot];
+    where = AGXW_G17R_WHERE(p->slot, vm->Context, p->fence);
+    if (!vm->FirstPassJournaled && vm->Submits != 0u && vm->JournaledFence == p->fence)
+    {
+        vm->FirstPassJournaled = TRUE;
+        agxw_g17_job_stall_progress(vm->Job, 0, &progress);
+        AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_OK,
+                       agxw_g17_ddi_stall_status(p, elapsedMs), where,
+                       agxw_g17_ddi_stall_detail(&progress));
+        (VOID)InterlockedExchange(&St->JournalUrgent, 1);
+    }
+    if (crossed == 0u)
+        return;
+    agxw_g17_job_stall_progress(vm->Job, 1, &progress);
+    AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_STALL,
+                   agxw_g17_ddi_stall_status(p, elapsedMs), where,
+                   agxw_g17_ddi_stall_detail(&progress));
+    /* AgxwG17JobTrace (FINAL snapshot = the state at the stall), the boot
+     * trace and AgxwG17JobResult = the last service result. */
+    if (vm->Job != NULL)
+        AgxwG17rSchedulePersist(St, vm->Job, p->last_result);
+}
+
 /* DeviceLock held. */
 static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
 {
@@ -1628,16 +1692,22 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
                                0, ((ULONGLONG)0x49444c45u << 32) | St->IdlePolls);
                 AgxwG17rDropOutstanding(St);
                 AgxwG17rLose(St, NULL, result);
+                return;
             }
         }
-        return;
     }
-    /* Live VMs and the retained jobs of destroyed devices alike (fix 2). */
-    for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
+    else
     {
-        if (AgxwG17rServiceSlotLocked(St, v) < 0)
-            return;
+        /* Live VMs and the retained jobs of destroyed devices alike (fix 2). */
+        for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
+        {
+            if (AgxwG17rServiceSlotLocked(St, v) < 0)
+                return;
+        }
     }
+    /* Also with nothing running: a retired head still waiting for its
+     * notify is the stall dxgkrnl sees. */
+    AgxwG17rStallLocked(St);
 }
 
 /* No lock held. Reports fences strictly in submission order, and only the

@@ -9,8 +9,9 @@
  * - the aperture-only plan (M2/S6);
  * - the boot core's replace/clear primitive under the handoff lock
  *   (P2/P3/P5/P6);
- * - the DDI journal ring (D1/D2).
- * It writes journal.bin for decode-ddi-journal.py.
+ * - the DDI journal ring (D1/D2);
+ * - the A9 stall probe's timing, as the km service pass drives it.
+ * It writes journal.bin and journal-a9.bin for decode-ddi-journal.py.
  *
  * The km glue (AppleAgxWddmG17Render.c and the DDI hooks) is only verified
  * by the WDK build; nothing here runs it.
@@ -964,6 +965,165 @@ static void test_a8_fences(void)
           "A8: fence order is modular: 0 follows 0xffffffff, 0xfffffffe is refused after them");
 }
 
+/* A9 (boot 95: JOB_SUBMIT fence 2, then a TDR with nothing journaled): a
+ * host replay of the km service pass's timing. As AgxwG17rSyncOutstanding,
+ * the probe follows the fence ring's head after every push and pop; as
+ * AgxwG17rServiceSlotLocked, each pass hands it the job's service result;
+ * as AgxwG17rStallLocked, it journals the first pass after the job's
+ * journaled JOB_SUBMIT and a STALL at each threshold. Times are 100 ns
+ * ticks; the poll runs every 2 ms. journal-a9.bin goes to the decoder. */
+#define A9_MS UINT64_C(10000)
+/* agxw_g17_job_service results (agxw_g17_job.h) */
+#define A9_PENDING 1
+#define A9_RETIRED 2
+#define A9_WHERE(fence) (1u | (5u << 8) | (((fence) & 0xffffu) << 16))
+static struct agxw_g17_ddi_journal a9_journal;
+static struct agxw_vm_g17_fence_ring a9_ring;
+static struct agxw_g17_stall_probe a9_probe;
+static int a9_first_pass_due;
+static unsigned a9_stalls;
+
+static void a9_sync(uint64_t now)
+{
+    const struct agxw_vm_g17_fence *h = a9_ring.count ? &a9_ring.entries[a9_ring.head] : NULL;
+    agxw_g17_stall_follow(&a9_probe, h != NULL, h ? h->fence : 0u, h ? h->slot : 0u, now);
+}
+
+/* One service pass at `now`; `serviced_fence` 0 when the job was not
+ * serviced (nothing in flight). Returns the thresholds crossed. */
+static uint32_t a9_pass(uint64_t now, uint32_t serviced_fence, int32_t result,
+                        const struct agxw_g17_stall_progress *progress)
+{
+    uint32_t elapsed = 0, crossed;
+
+    if (serviced_fence != 0u)
+        agxw_g17_stall_serviced(&a9_probe, 1, serviced_fence, result);
+    if (!a9_probe.armed)
+        return 0;
+    crossed = agxw_g17_stall_pass(&a9_probe, now, &elapsed);
+    if (a9_first_pass_due && a9_probe.fence == 2u)
+    {
+        a9_first_pass_due = 0;
+        agxw_g17_ddi_journal_record(&a9_journal, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_OK,
+                                    agxw_g17_ddi_stall_status(&a9_probe, elapsed),
+                                    A9_WHERE(a9_probe.fence), agxw_g17_ddi_stall_detail(progress));
+    }
+    if (crossed != 0u)
+    {
+        a9_stalls++;
+        agxw_g17_ddi_journal_record(&a9_journal, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_STALL,
+                                    agxw_g17_ddi_stall_status(&a9_probe, elapsed),
+                                    A9_WHERE(a9_probe.fence), agxw_g17_ddi_stall_detail(progress));
+    }
+    return crossed;
+}
+
+static void test_a9_stall(const char *dir)
+{
+    /* TA consumed and stamped, the fragment not: the shape of a draw stuck
+     * in its fragment pass. And a retired generation whose notify never ran. */
+    static const struct agxw_g17_stall_progress stuck = {
+        .stage = 18 /* DRAW_POLL */, .phase = 2, .generation = 1, .polls = 350,
+        .outer = {3, 3, 4}, .outer_head = 4, .inner = {4, 4, 4, 1, 1, 4}, .inner_head = 4,
+        .ta_stamp = 0x100, .fragment_stamp = 0, .expected_stamp = 0x100, .submitted = 2,
+        .completed = 1, .linked = 1, .ta_end = 0x123456789, .signalled = 0x400};
+    static const struct agxw_g17_stall_progress done = {
+        .stage = 21 /* DONE */, .phase = 0, .generation = 1, .polls = 9,
+        .outer = {4, 4, 4}, .outer_head = 4, .inner = {4, 4, 4, 4, 4, 4}, .inner_head = 4,
+        .ta_stamp = 0x100, .fragment_stamp = 0x100, .expected_stamp = 0x100, .submitted = 2,
+        .completed = 2, .linked = 0, .ta_end = 0x123456789, .signalled = 0xc00};
+    const uint64_t t0 = 1000u * A9_MS;
+    uint32_t at[8] = {0}, passes_at[8] = {0}, crossed, elapsed = 0, n = 0;
+    int32_t result_at[8] = {0};
+    char path[1024];
+    FILE *f;
+
+    check(agxw_g17_ddi_stall_detail(&stuck) == UINT64_C(0x03030444411494ad) &&
+              agxw_g17_ddi_stall_detail(&done) == UINT64_C(0x040404444444a8f3) &&
+              agxw_g17_ddi_stall_detail(NULL) == 0,
+          "A9: the stall detail packs outer bytes, inner nibbles, stage, phase, stamps, TA end, "
+          "scheduler and signalled bits");
+    memset(&a9_probe, 0, sizeof(a9_probe));
+    a9_probe.armed = 1, a9_probe.last_result = AGXW_G17_STALL_UNSERVICED;
+    a9_probe.passes = 5000;
+    check(agxw_g17_ddi_stall_status(&a9_probe, 70000) == (int32_t)UINT32_C(0xffffffff) &&
+              agxw_g17_stall_pass(NULL, 0, &elapsed) == 0 && elapsed == 0,
+          "A9: status saturates elapsed_ms, passes, and an unserviced result reads 0xf");
+
+    agxw_g17_ddi_journal_init(&a9_journal);
+    memset(&a9_ring, 0, sizeof(a9_ring));
+    memset(&a9_probe, 0, sizeof(a9_probe));
+    a9_first_pass_due = 1, a9_stalls = 0;
+    /* Boot 95: fence 2 published at t0; the 2 ms poll runs. A submit of fence
+     * 3 queues behind it at +1000 ms; the job never retires before +2000 ms. */
+    agxw_vm_g17_fence_push(&a9_ring, 2, 1, AGXW_VM_G17_FENCE_PUBLISHED);
+    a9_sync(t0);
+    for (uint32_t ms = 2; ms < 2000u; ms += 2u)
+    {
+        if (ms == 1000u)
+        {
+            agxw_vm_g17_fence_push(&a9_ring, 3, 1, AGXW_VM_G17_FENCE_QUEUED);
+            a9_sync(t0 + 1000u * A9_MS + 1u);
+        }
+        if (ms == 1200u)
+            agxw_g17_stall_serviced(&a9_probe, 1, 99, A9_RETIRED);
+        crossed = a9_pass(t0 + ms * A9_MS, 2, A9_PENDING, &stuck);
+        if (crossed != 0u && n < 8u)
+            at[n] = ms, passes_at[n] = a9_probe.passes, result_at[n++] = a9_probe.last_result;
+    }
+    check(n == 2 && at[0] == 700u && passes_at[0] == 350u && at[1] == 1500u &&
+              passes_at[1] == 750u && result_at[0] == A9_PENDING && result_at[1] == A9_PENDING &&
+              a9_probe.marks == (AGXW_G17_STALL_FIRST | AGXW_G17_STALL_SECOND) &&
+              a9_probe.serviced == 999u,
+          "A9: fence 2 stuck: STALL once at 700 ms (pass 350) and once at 1500 ms (pass 750), "
+          "PENDING, never again; a fence queued behind it or another fence's result changes "
+          "nothing (got %u: %u ms, %u ms)", n, at[0], at[1]);
+    /* +2100: the job retires; its notify pops fence 2. Fence 3 becomes the
+     * head; the poll stalls 1.6 s before its next pass. */
+    a9_pass(t0 + 2100u * A9_MS, 2, A9_RETIRED, &done);
+    agxw_vm_g17_fence_find(&a9_ring, 2, 1)->state = AGXW_VM_G17_FENCE_RETIRED;
+    agxw_vm_g17_fence_pop(&a9_ring, 2);
+    a9_sync(t0 + 2100u * A9_MS);
+    check(a9_probe.armed && a9_probe.fence == 3u && a9_probe.marks == 0u &&
+              a9_probe.passes == 0u && a9_probe.last_result == AGXW_G17_STALL_UNSERVICED,
+          "A9: the next head re-arms the probe from the pop");
+    crossed = a9_pass(t0 + 3700u * A9_MS, 0, 0, &stuck);
+    check(crossed == (AGXW_G17_STALL_FIRST | AGXW_G17_STALL_SECOND) && a9_stalls == 3u &&
+              a9_pass(t0 + 3702u * A9_MS, 0, 0, &stuck) == 0u && a9_stalls == 3u,
+          "A9: a pass 1.6 s late reports both thresholds in one STALL record, then nothing");
+    agxw_vm_g17_fence_find(&a9_ring, 3, 1)->state = AGXW_VM_G17_FENCE_RETIRED;
+    agxw_vm_g17_fence_pop(&a9_ring, 3);
+    a9_sync(t0 + 3710u * A9_MS);
+    check(!a9_probe.armed && a9_pass(t0 + 3712u * A9_MS, 0, 0, &stuck) == 0u &&
+              a9_probe.passes == 0u && a9_stalls == 3u,
+          "A9: an empty ring disarms the probe: passes are not counted, nothing is journaled");
+    /* Fence 4 retires on the first pass but its notify never runs. */
+    agxw_vm_g17_fence_push(&a9_ring, 4, 1, AGXW_VM_G17_FENCE_PUBLISHED);
+    a9_sync(t0 + 4000u * A9_MS);
+    n = 0;
+    for (uint32_t ms = 4002; ms <= 4800u; ms += 2u)
+    {
+        crossed = a9_pass(t0 + ms * A9_MS, ms == 4002u ? 4u : 0u, A9_RETIRED, &done);
+        if (crossed != 0u && n < 8u)
+            at[n] = ms, passes_at[n] = a9_probe.passes, result_at[n++] = a9_probe.last_result;
+    }
+    check(n == 1 && at[0] == 4700u && passes_at[0] == 350u &&
+              result_at[0] == A9_RETIRED && a9_probe.serviced == 1u,
+          "A9: a retired head whose notify never runs still stalls at 700 ms, last service RETIRED");
+    /* A relocated head (DestroyDevice moved its job to a retained slot)
+     * keeps its clock and marks. */
+    agxw_g17_stall_follow(&a9_probe, 1, 4, 64, t0 + 4900u * A9_MS);
+    check(a9_probe.armed && a9_probe.slot == 64u && a9_probe.marks == AGXW_G17_STALL_FIRST &&
+              a9_probe.since == t0 + 4000u * A9_MS,
+          "A9: the same head on another slot keeps its time and marks");
+    snprintf(path, sizeof(path), "%s/journal-a9.bin", dir);
+    f = fopen(path, "wb");
+    check(f != NULL && fwrite(&a9_journal, sizeof(a9_journal), 1, f) == 1 && a9_journal.total == 5,
+          "journal-a9.bin written: one first-pass record and four STALL records");
+    if (f)
+        fclose(f);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2)
@@ -981,6 +1141,7 @@ int main(int argc, char **argv)
     test_f1cd_objects();
     test_f2_fences();
     test_a8_fences();
+    test_a9_stall(argv[1]);
     test_f3_destroy();
     test_f4_detail();
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);

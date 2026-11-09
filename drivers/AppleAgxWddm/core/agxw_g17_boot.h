@@ -539,7 +539,12 @@ enum agxw_g17_ddi_reason {
     /* FAILURE-MODEL.md A8: a fence report or submit that would break the
      * node's fence order was refused and nothing was sent to dxgkrnl.
      * status = enum agxw_g17_fence_refusal, detail = reference << 32 | fence. */
-    AGXW_G17_REASON_FENCE_REFUSED = 33
+    AGXW_G17_REASON_FENCE_REFUSED = 33,
+    /* FAILURE-MODEL.md A9: SERVICE, the oldest outstanding G17 fence is still
+     * not reported AGXW_G17_STALL_FIRST_MS / _SECOND_MS after it became the
+     * oldest. status = agxw_g17_ddi_stall_status, detail =
+     * agxw_g17_ddi_stall_detail, where = slot | ctx << 8 | fence[15:0] << 16. */
+    AGXW_G17_REASON_STALL = 34
 };
 enum agxw_g17_fence_refusal {
     AGXW_G17_FENCE_STALE = 1,    /* NOTIFY: not newer than the last completed fence */
@@ -588,6 +593,77 @@ void agxw_g17_ddi_journal_record(struct agxw_g17_ddi_journal *journal, uint16_t 
 uint64_t agxw_g17_ddi_pool_detail(uint32_t hits, uint32_t misses, uint64_t live_us);
 uint64_t agxw_g17_ddi_prewarm_detail(uint32_t pass, uint32_t blocks, uint64_t bytes,
                                      uint64_t elapsed_us);
+
+/* ---- FAILURE-MODEL.md A9: a G17 fence not reported within TdrDelay ---- */
+/* The node is serial, so the packet dxgkrnl times is the oldest G17 fence not
+ * yet reported: the fence ring's head. The probe follows that head from the
+ * moment it became the head, counts the poll's service passes, keeps the last
+ * agxw_g17_job_service result for it, and reports each threshold once per
+ * head. Times are 100 ns ticks (KeQueryInterruptTime). Pure; the miniport
+ * serializes it under DeviceLock. */
+#define AGXW_G17_STALL_FIRST_MS 700u
+#define AGXW_G17_STALL_SECOND_MS 1500u
+#define AGXW_G17_STALL_FIRST 0x1u  /* threshold masks (agxw_g17_stall_pass) */
+#define AGXW_G17_STALL_SECOND 0x2u
+#define AGXW_G17_STALL_UNSERVICED INT32_C(-128) /* last_result before any service call */
+struct agxw_g17_stall_probe {
+    uint64_t since;      /* when `fence` became the head */
+    uint32_t armed;      /* 0: the ring is empty */
+    uint32_t fence;
+    uint32_t slot;       /* the VM slot that owns it (follows a relocation) */
+    uint32_t marks;      /* thresholds already reported for this head */
+    uint32_t passes;     /* service passes since it became the head */
+    int32_t last_result; /* last agxw_g17_job_service result for (slot, fence) */
+    uint32_t serviced;   /* agxw_g17_job_service calls for (slot, fence) */
+    uint32_t reserved;
+};
+/* After every fence-ring change. A different head (or none) re-arms the probe;
+ * the same head keeps its time and marks (a submit queued behind a stuck
+ * head must not restart its clock) and only takes the new slot. */
+void agxw_g17_stall_follow(struct agxw_g17_stall_probe *probe, int has_head, uint32_t fence,
+                           uint32_t slot, uint64_t now);
+/* agxw_g17_job_service returned `result` for the generation tagged `fence` on
+ * `slot`; recorded only when that is the head. */
+void agxw_g17_stall_serviced(struct agxw_g17_stall_probe *probe, uint32_t slot, uint32_t fence,
+                             int32_t result);
+/* One service pass at `now` while armed: counts it, sets *elapsed_ms (time
+ * since the head, saturating) and returns the thresholds crossed for the
+ * first time (both at once when the pass came late); 0 when disarmed. */
+uint32_t agxw_g17_stall_pass(struct agxw_g17_stall_probe *probe, uint64_t now,
+                             uint32_t *elapsed_ms);
+/* What the job core exposes cheaply about the generation in flight
+ * (agxw_g17_job_stall_progress; all zero without a published job). */
+struct agxw_g17_stall_progress {
+    uint32_t stage;          /* enum agxw_g17_job_stage */
+    uint32_t phase;          /* enum agxw_g17_job_phase: 1 only the TA record out, 2 both */
+    uint32_t generation;     /* in flight, else the last retired */
+    uint32_t faulted;        /* the job or the session */
+    uint32_t polls;          /* agxw_g17_job_service calls for that generation */
+    uint32_t outer[3];       /* CL_2 consumers A, B and the host producer */
+    uint32_t outer_head;     /* where all three stand once the records are consumed */
+    uint32_t inner[6];       /* TA +0, +0x30, +0x40; fragment +0, +0x30, +0x40 */
+    uint32_t inner_head;     /* where all six stand once the generation retired */
+    uint32_t ta_stamp;       /* signals STAMPS_A + 10 * 4 */
+    uint32_t fragment_stamp; /* signals STAMPS_A + 11 * 4 */
+    uint32_t expected_stamp; /* generation * 0x100 */
+    uint32_t submitted;      /* signals +0 */
+    uint32_t completed;      /* firmware scheduler: job graph SCHEDULER + 0xc */
+    uint32_t linked;         /* SCHEDULER + 0x94 */
+    uint32_t reserved;
+    uint64_t ta_end;         /* job graph TIMESTAMPS + 8: the TA end timestamp */
+    uint64_t signalled;      /* boot signalled[0]: bit 10 queue 10 (TA), bit 11 queue 11 */
+};
+/* SERVICE / STALL and the first-pass SERVICE / OK record (whose status is
+ * never 0; a retirement's is). Saturating fields:
+ *   status: elapsed_ms [31:16], last service result [15:12] (0 IDLE,
+ *           1 PENDING, 2 RETIRED, 0xf none yet), service passes [11:0].
+ *   detail: outer[0..2] low bytes [63:40]; inner[0..5] low nibbles [39:16];
+ *           stage [15:11]; phase [10:9]; faulted [8]; TA stamp == expected
+ *           [7]; fragment stamp == expected [6]; TA end timestamp landed [5];
+ *           scheduler completed [4:3]; linked != 0 [2]; signalled bits
+ *           11:10 [1:0]. */
+int32_t agxw_g17_ddi_stall_status(const struct agxw_g17_stall_probe *probe, uint32_t elapsed_ms);
+uint64_t agxw_g17_ddi_stall_detail(const struct agxw_g17_stall_progress *progress);
 /* Failure after publication: stop GFX then GFX1, retain everything, refuse
  * all later work. Records `status`/`detail` if no failure was recorded. */
 void agxw_g17_boot_fault(struct agxw_g17_boot *boot, int status, uint64_t detail);

@@ -505,6 +505,14 @@ int agxw_g17_job_submit(struct agxw_g17_job *job, const void *command, size_t co
  * publishes a split generation's fragment record once its TA retired, and
  * reports retirement (*tag) or a failure (faulted, terminal). */
 int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag);
+/* Item 88 (render-start FAILURE-MODEL.md A9): how far the generation in
+ * flight (else the last retired one) got, from the shared words service
+ * reads anyway: no firmware call, no write to firmware-visible memory. With
+ * `snapshot_trace` the trace's FINAL snapshot and completion words are
+ * refreshed too, so a persisted trace shows the stall (retirement or a
+ * fault overwrites them again). All zero for NULL or an unpublished job. */
+void agxw_g17_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
+                                 struct agxw_g17_stall_progress *out);
 
 /* `job` must be zero-initialized by the caller and outlive the session.
  * Requires boot->running (not faulted, not crashed). `gfx_data_view` is a

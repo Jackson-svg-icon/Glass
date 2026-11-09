@@ -2136,10 +2136,66 @@ int main(int argc, char **argv)
         check(agxw_g17_job_submit(job, NULL, 0, 0x99, NULL) == AGXW_G17_JOB_ERR_STATE && jm.doorbells == d0,
               "device vm: generation 1 refused until the owner publishes TTBAT (item 79)");
         check(agxw_g17_boot_publish_context(boot, X_CTX, ttb0, ttb1) == 0, "device vm: the owner publishes TTBAT[5]");
-        r = agxw_g17_job_submit(job, NULL, 0, 0x99, NULL);
-        if (r == 0)
-            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
-                agxw_g17_boot_sleep(boot, 1000);
+        {
+            /* Item 88 (render-start A9): the stall probe's view of generation 1
+             * at submit, when the fragment record goes out, and at retirement. */
+            struct agxw_g17_stall_progress at_submit, at_fragment, retired;
+            static uint8_t before[sizeof(struct agxw_g17_job)];
+            uint64_t d;
+            int fragment_seen = 0, writes0;
+            r = agxw_g17_job_submit(job, NULL, 0, 0x99, NULL);
+            memcpy(before, job, sizeof(*job));
+            writes0 = jm.doorbells;
+            agxw_g17_job_stall_progress(job, 0, &at_submit);
+            check(r == 0 && !memcmp(before, job, sizeof(*job)) && jm.doorbells == writes0 &&
+                      at_submit.stage == AGXW_G17_JOB_STAGE_DRAW_POLL &&
+                      at_submit.phase == AGXW_G17_JOB_PHASE_TA && at_submit.generation == 1 &&
+                      at_submit.outer_head == 3 && at_submit.outer[2] == 3 &&
+                      at_submit.outer[0] == 2 && at_submit.outer[1] == 2 &&
+                      at_submit.expected_stamp == 0x100 && at_submit.ta_stamp != 0x100 &&
+                      at_submit.fragment_stamp != 0x100 && at_submit.submitted == 2 &&
+                      at_submit.completed == 0 && at_submit.polls == 0 && !at_submit.faulted &&
+                      (at_submit.signalled & 0xc00) == 0,
+                  "device vm: the stall probe at submit sees only the TA record out, nothing consumed or stamped, "
+                  "and writes nothing (item 88)");
+            if (r == 0)
+                while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                {
+                    if (!fragment_seen && job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW)
+                    {
+                        fragment_seen = 1;
+                        agxw_g17_job_stall_progress(job, 0, &at_fragment);
+                    }
+                    agxw_g17_boot_sleep(boot, 1000);
+                }
+            check(fragment_seen && at_fragment.phase == AGXW_G17_JOB_PHASE_DRAW &&
+                      at_fragment.outer_head == 4 && at_fragment.outer[2] == 4 &&
+                      at_fragment.ta_stamp == 0x100 && at_fragment.ta_end != 0 &&
+                      at_fragment.polls >= 1 &&
+                      ((agxw_g17_ddi_stall_detail(&at_fragment) >> 5) & 0x5u) == 0x5u,
+                  "device vm: once the fragment record is out the probe sees the TA stamped and timed (item 88)");
+            /* Retirement wrote the FINAL snapshot; clear it so the refresh shows. */
+            memset(job->trace.outer[AGXW_G17_JOB_SNAP_FINAL], 0, sizeof(job->trace.outer[0]));
+            job->trace.scheduler[0] = 0;
+            agxw_g17_job_stall_progress(job, 1, &retired);
+            d = agxw_g17_ddi_stall_detail(&retired);
+            check(r == AGXW_G17_JOB_SERVICE_RETIRED && retired.stage == AGXW_G17_JOB_STAGE_DONE &&
+                      retired.phase == AGXW_G17_JOB_PHASE_NONE && retired.generation == 1 &&
+                      retired.outer[0] == 4 && retired.outer[1] == 4 && retired.outer[2] == 4 &&
+                      retired.inner_head == 4 && retired.inner[0] == 4 && retired.inner[5] == 4 &&
+                      retired.ta_stamp == 0x100 && retired.fragment_stamp == 0x100 &&
+                      retired.completed == 2 && retired.linked == 0 &&
+                      (retired.signalled & 0xc00) == 0xc00 &&
+                      d == UINT64_C(0x040404444444a8f3) &&
+                      job->trace.outer[AGXW_G17_JOB_SNAP_FINAL][0] == 4 &&
+                      job->trace.scheduler[0] == 2,
+                  "device vm: the probe at retirement matches every retirement condition, packs to the render-start "
+                  "A9 'done' detail, and refreshes the trace's FINAL snapshot (item 88; detail 0x%016llx)",
+                  (unsigned long long)d);
+            agxw_g17_job_stall_progress(NULL, 1, &retired);
+            check(retired.stage == 0 && retired.outer[2] == 0 && agxw_g17_ddi_stall_detail(&retired) == 0,
+                  "device vm: no job, no progress (item 88)");
+        }
         check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x99 && job->generation == 1 && m.violations == 0 &&
                   ld64(m.ttbs, X_CTX * 16) == ttb0 && ld64(m.ttbs, X_CTX * 16 + 8) == ttb1,
               "device vm: generation 1 drawn and retired, TTBAT still the owner's (items 79, 80)");
