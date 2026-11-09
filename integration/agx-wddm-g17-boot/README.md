@@ -72,7 +72,30 @@ stage, request a stop of exactly the started CPUs (GFX then GFX1), free
 nothing and leave the graph unreleasable. `result.json` records source hashes,
 the check count, the mailbox transcript and the trace blob.
 
-This is offline evidence, not hardware qualification. Open hardware
-questions: whether a guest-EL1 `tlbi vmalle1os` reaches the GPU's UAT under
-the Aura hypervisor, the real `gfx` power state Windows inherits, and whether
-25G76 ever asks for syslog/ioreport/oslog buffers.
+## First hardware run (J813, boot windows-n1-55, 2026-11-08)
+
+Under the Aura hypervisor (image bugstack-freeze-01) with the Mu
+internal-storage-windows-n1-gpu image (AURA8170), driver commit ee31736 ran
+the armed probe once from a booted Windows (`pnputil /restart-device`). Both
+roles reached RUNNING with no failure: GPU identity 0x0b022000 (C0), one die,
+10 cores; counters `[0,0,1|0,0,1]` then `[1,1,1|1,1,1]` then
+`[2,2,2|1,1,1]`; both initdata ACKs within two polls; no crash, recovery or
+unexpected message; 13 firmware trace records drained. Windows stayed healthy.
+The receipt is `windows-hardware/gpu-g17-probe-01/hardware-result.json` in
+the aura-windows-boot tree.
+
+What the hardware answered:
+
+- Windows inherits `gfx` powered off (`0x0f002300`); the Linux PMGR sequence
+  powers it (`0x1f0023ff`).
+- All three primary root entries are zero before start. The firmware writes
+  entries 0, 1 and the kernel-window entry 2 (to gfx-shared-l2-region)
+  itself, and publishes an identical entry 2 in the secondary root, so the
+  mirror is a no-op.
+- 25G76 exposes only system endpoint 1 (crash log) and 0x20/0x21. It asks for
+  no syslog, ioreport or oslog buffer.
+- The crash-log request names the full `DATA + 0xa0000` address; the view is
+  that address truncated to 40 bits, as in Linux.
+
+Still open: whether a guest-EL1 `tlbi vmalle1os` reaches the GPU's UAT under
+the hypervisor. The startup does not depend on it; job submission will.

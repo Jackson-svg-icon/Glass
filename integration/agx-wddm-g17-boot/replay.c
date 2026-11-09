@@ -293,11 +293,14 @@ static void tick(void)
 
 static void fw_boot_writes(int role)
 {
-    /* The firmware publishes its private root entries while it boots. */
+    /* Measured on J813 (boot 55): all three root entries are zero before
+     * start; each role publishes entries 0 and 1 and the kernel-window entry
+     * 2 (-> gfx-shared-l2-region, with attribute bits) while it boots. */
     uint8_t *root = m.pagetables + (role ? 0x40000 : 0);
-    uint64_t base = role ? PA_DATA_GFX1 : PA_DATA_GFX;
-    st64(root, 0, (base + 0x4000) | 3);
-    st64(root, 8, (base + 0x8000) | 3);
+    st64(root, 0, (PA_PAGETABLES + (role ? 0x44000 : 0x4000)) | 0x403);
+    st64(root, 8, (PA_PAGETABLES + (role ? 0x50000 : 0x10000)) | UINT64_C(0x04200000000004cb));
+    if (!m.k.root2_absent)
+        st64(root, 16, PA_SHARED_L2 | UINT64_C(0x00200000000004cb));
 }
 
 static void fw_receive(int r, uint8_t ep, uint64_t msg)
@@ -359,7 +362,9 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
                 if (walk(ttb(1, 0), view + 0x4000, &pa, &pte) ||
                     ld64(m.ttbs, 16) != (ld64(m.ttbs, 0) | (UINT64_C(1) << 48)))
                     violation("alias context missing");
-                f->crash_req = (UINT64_C(1) << 52) | (UINT64_C(8) << 44) | view;
+                /* As measured: the full DATA + 0xa0000 address, not the view. */
+                f->crash_req = (UINT64_C(1) << 52) | (UINT64_C(8) << 44) |
+                               ((r ? PA_DATA_GFX1 : PA_DATA_GFX) + 0xa0000);
                 f->crash_req_sent = 1;
                 push(r, 1, f->crash_req);
             }
@@ -792,10 +797,7 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
     m.ttbs = add_region(PA_TTBS, PAGE, 1);
     add_region(PA_DATA_GFX, 0x134000, 0);
     add_region(PA_DATA_GFX1, 0x130000, 0);
-    /* iBoot: the kernel window entry points at the shared L2 region. Leftover
-     * entries above it must be cleared by adoption. */
-    if (!k->root2_absent)
-        st64(m.pagetables, 16, PA_SHARED_L2 | 3);
+    /* Entries above the kernel window may hold junk; adoption clears them. */
     for (int i = 3; i < 12; i++)
         st64(m.pagetables, (size_t)i * 8, UINT64_C(0x10000123456) & ~UINT64_C(0x3fff));
     if (k->lock_fw_stuck)
@@ -915,10 +917,11 @@ int main(int argc, char **argv)
           "oslog LOG not acked; syslog LOG echoed");
     check(boot->trace.role[0].unexpected >= 1 && boot->trace.role[0].version == 12,
           "unknown management message tolerated; RTKit v12");
-    check(boot->trace.root_adopted[2] == (PA_SHARED_L2 | 3) &&
-              ld64(m.pagetables + 0x40000, 16) == (PA_SHARED_L2 | 3) &&
-              boot->trace.secondary_mirrored >= 1,
-          "kernel window adopted and mirrored into the secondary root");
+    check(boot->trace.root_before_start[2] == 0 &&
+              boot->trace.root_adopted[2] == (PA_SHARED_L2 | UINT64_C(0x00200000000004cb)) &&
+              ld64(m.pagetables + 0x40000, 16) == boot->trace.root_adopted[2] &&
+              boot->trace.secondary_mirrored == 0,
+          "firmware-published kernel window adopted; secondary already identical (as on J813)");
     check(boot->trace.power_after[0] == (0xffu | (1u << 28)) &&
               boot->trace.power_after[1] == (0xffu | (1u << 28)),
           "active domains get AUTO_ENABLE (Linux pmgr probe)");

@@ -437,8 +437,10 @@ static int handle(struct agxw_g17_boot *b, uint32_t role, uint8_t ep, uint64_t m
         /* Firmware-owned crash log: echo the request unchanged. */
         r->crashlog_set = 1;
         t->crashlog_request = m;
+        /* 25G76 names DATA + 0xa0000 in full (measured on J813: 0x1000252c000);
+         * the view Linux maps is that address truncated to 40 bits. */
         t->crashlog_matches_view =
-            (m & IOVA44) == (b->trace.crash_view_va[role] & IOVA44) ? 1u : 0u;
+            ((m & IOVA44) & VA40) == b->trace.crash_view_va[role] ? 1u : 0u;
         return send(b, role, ep, m);
     case EP_SYSLOG:
         if (MGMT_TYPE(m) == BUFFER_REQUEST)
