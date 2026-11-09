@@ -4860,29 +4860,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return STATUS_INVALID_PARAMETER;
     }
     AgxwDriverEntryBreadcrumb(RegistryPath, 1u, STATUS_SUCCESS);
-    /* Image base and size of this load (KASLR differs per boot), flushed:
-     * the hypervisor reports a crash's exception address with no module
-     * list, and a later boot can only map it against this record (boot 90's
-     * 0x7E). */
-    {
-        OBJECT_ATTRIBUTES attributes;
-        UNICODE_STRING name;
-        HANDLE key = NULL;
-        ULONGLONG image[2];
-
-        image[0] = (ULONGLONG)(ULONG_PTR)DriverObject->DriverStart;
-        image[1] = (ULONGLONG)DriverObject->DriverSize;
-        InitializeObjectAttributes(&attributes, RegistryPath,
-                                   OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
-                                   NULL, NULL);
-        if (NT_SUCCESS(ZwOpenKey(&key, KEY_SET_VALUE, &attributes))) {
-            RtlInitUnicodeString(&name, L"AgxwImageBase");
-            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, image,
-                                sizeof(image));
-            (VOID)ZwFlushKey(key);
-            (VOID)ZwClose(key);
-        }
-    }
 
     /*
      * NX POOL -- this call is what makes /DPOOL_NX_OPTIN mean anything.
@@ -4906,6 +4883,63 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      */
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     AgxwDriverEntryBreadcrumb(RegistryPath, 2u, STATUS_SUCCESS);
+
+    /* Image base and size of this load (KASLR differs per boot), flushed:
+     * the hypervisor reports a crash's exception address with no module
+     * list, and a later boot can only map it against this record (boot 90's
+     * 0x7E). A raw kernel address must not be readable by non-admins (the
+     * service key is): it goes to the Forensics subkey, recreated each load
+     * with a protected DACL for SYSTEM and Administrators only, who can load
+     * kernel code anyway. Kept across unload on purpose: it exists for
+     * crashes. */
+    {
+        /* Self-relative "D:P(A;;KA;;;SY)(A;;KA;;;BA)" (72 bytes): protected
+         * DACL, KEY_ALL_ACCESS for S-1-5-18 and S-1-5-32-544, no owner/group
+         * (the creator's defaults apply). */
+        static const ULONG forensics_sd[18] = {
+            0x90040001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000014u,
+            0x00340002u, 0x00000002u, 0x00140000u, 0x000f003fu, 0x00000101u,
+            0x05000000u, 0x00000012u, 0x00180000u, 0x000f003fu, 0x00000201u,
+            0x05000000u, 0x00000020u, 0x00000220u};
+        OBJECT_ATTRIBUTES attributes;
+        UNICODE_STRING name;
+        HANDLE service = NULL;
+        HANDLE key = NULL;
+        ULONGLONG image[2];
+
+        image[0] = (ULONGLONG)(ULONG_PTR)DriverObject->DriverStart;
+        image[1] = (ULONGLONG)DriverObject->DriverSize;
+        InitializeObjectAttributes(&attributes, RegistryPath,
+                                   OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                                   NULL, NULL);
+        if (NT_SUCCESS(ZwOpenKey(&service, KEY_CREATE_SUB_KEY,
+                                 &attributes))) {
+            RtlInitUnicodeString(&name, L"Forensics");
+            /* An existing key keeps the DACL it was created with: delete it
+             * so the one below is always the one in force. */
+            InitializeObjectAttributes(
+                &attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                service, NULL);
+            if (NT_SUCCESS(ZwOpenKey(&key, DELETE, &attributes))) {
+                (VOID)ZwDeleteKey(key);
+                (VOID)ZwClose(key);
+                key = NULL;
+            }
+            InitializeObjectAttributes(
+                &attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                service, (PSECURITY_DESCRIPTOR)(ULONG_PTR)forensics_sd);
+            if (NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &attributes, 0,
+                                       NULL, REG_OPTION_NON_VOLATILE,
+                                       NULL))) {
+                RtlInitUnicodeString(&name, L"AgxwImageBase");
+                (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, image,
+                                    sizeof(image));
+                (VOID)ZwFlushKey(key);
+                (VOID)ZwClose(key);
+            }
+            (VOID)ZwClose(service);
+        }
+    }
 
     RtlZeroMemory(&init, sizeof(init));
 
