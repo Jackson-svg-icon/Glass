@@ -138,3 +138,19 @@ empty list, stamps 0x100, 0xc00; 18,432/47,104 pixels and the RGBA hash.
 - The km wiring (registry arming, the gfx-data view, allocation callbacks,
   room in the platform's page-table pool for about seven more tables) is not
   part of this change.
+
+## Hardware runs
+
+Boot 57 (J813, 2026-11-09 02:15 EST, driver 0.17.2.0): the startup reached
+RUNNING again and install matched the Linux log exactly: outer `[2,2,2]`,
+inner `[[1,1,1],[1,1,1]]`, both registrations, scheduler pointers
+`0xfffffc20c0018000`, control `[0x2040000, 0xc00]`, the unsolicited EP 0x20
+`0x0042000000000000`. Two polls after the draw doorbell, role 0 report
+channel 0 delivered a type-4 recovery record (the only channel-0 record).
+Final outer `[4,4,4]` and inner `[[4,4,4],[4,4,4]]`, but scheduler completed
+1 / linked 1, the job list still held the scheduler
+(`[0xfffffc20c1008000, 0xfffffc20c1008098]`), stamps 0 and no 0xc00. The
+job faulted at DRAW_POLL with the boot's REPORT error; both CPUs were asked
+to stop and Windows stayed up. That run kept no record bytes and no image
+(the file it wrote was the untouched job buffer), so the next run keeps the
+report log, a post-mortem and the recovery classifier trace (0x200).

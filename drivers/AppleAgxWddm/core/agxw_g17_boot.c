@@ -884,6 +884,47 @@ static int counters_are(struct agxw_g17_boot *b, const uint32_t expected[6], uin
     return memcmp(out, expected, 6u * sizeof(uint32_t)) == 0;
 }
 
+/* Copy one drained record into the diagnosis log (items 36-38). */
+static void log_report(struct agxw_g17_boot *b, uint32_t role, uint32_t channel, uint32_t slot,
+                       const uint8_t *record, uint32_t type)
+{
+    struct agxw_g17_report_log *log = &b->report_log;
+    struct agxw_g17_report_entry *e = NULL;
+    if (log->magic != AGXW_G17_REPORT_LOG_MAGIC)
+    {
+        memset(log, 0, sizeof(*log));
+        log->magic = AGXW_G17_REPORT_LOG_MAGIC;
+        log->version = AGXW_G17_REPORT_LOG_VERSION;
+        log->size = (uint32_t)sizeof(*log);
+        log->first_recovery = AGXW_G17_REPORT_NONE;
+    }
+    if (channel == 0u)
+    {
+        if (log->channel0_seen < AGXW_G17_REPORT_LOG_CHANNEL0)
+        {
+            if (type == 4u && log->first_recovery == AGXW_G17_REPORT_NONE)
+                log->first_recovery = log->channel0_seen;
+            e = &log->channel0[log->channel0_seen];
+        }
+        log->channel0_seen++;
+    }
+    else
+    {
+        e = &log->channel1[log->channel1_seen % AGXW_G17_REPORT_LOG_CHANNEL1];
+        log->channel1_seen++;
+    }
+    if (e != NULL)
+    {
+        e->role = role;
+        e->channel = channel;
+        e->ordinal = log->ordinals[role & 1u][channel & 1u];
+        e->slot = slot;
+        e->counter = b->ops.counter ? b->ops.counter(b->ops.context) : 0u;
+        memcpy(e->raw, record, AGXW_G17_REPORT_BYTES);
+    }
+    log->ordinals[role & 1u][channel & 1u]++;
+}
+
 /* Returns 1 when a recovery (type 4) report was drained, 0 otherwise. */
 static int drain_reports(struct agxw_g17_boot *b, int *recovery)
 {
@@ -908,6 +949,8 @@ static int drain_reports(struct agxw_g17_boot *b, int *recovery)
                     break;
                 barrier(b); /* acquire */
                 type = ld32(p, records + (size_t)consumer * REPORT_RECORD);
+                log_report(b, role, c, consumer, p + records + (size_t)consumer * REPORT_RECORD,
+                           type);
                 if (c == 0u)
                 {
                     size_t record = records + (size_t)consumer * REPORT_RECORD;

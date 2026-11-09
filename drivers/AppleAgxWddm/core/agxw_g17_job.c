@@ -1557,6 +1557,66 @@ static int boot_status_for(const struct agxw_g17_job *j)
     }
 }
 
+/* Bounded copy from a retained object (item 42); zero when absent or short. */
+static void copy_object(uint8_t *out, size_t bytes, const struct agxw_g17_job_memory *m,
+                        uint64_t offset)
+{
+    size_t n = 0;
+    memset(out, 0, bytes);
+    if (m->cpu != NULL && offset < m->bytes)
+        n = (size_t)(m->bytes - offset) < bytes ? (size_t)(m->bytes - offset) : bytes;
+    for (size_t i = 0; i + 4u <= n; i += 4u)
+    {
+        uint32_t v = get32(m->cpu + offset, i);
+        memcpy(out + i, &v, 4);
+    }
+}
+
+/* Items 39-42: only after publication, only after the stop request, once,
+ * reads only. The retained image goes to j->rgba for the caller to keep. */
+static void postmortem(struct agxw_g17_job *j)
+{
+    struct agxw_g17_job_postmortem *pm = &j->postmortem;
+    struct agxw_g17_triangle_check check;
+    if (!j->published || pm->taken)
+        return;
+    pm->magic = AGXW_G17_JOB_POSTMORTEM_MAGIC;
+    pm->version = AGXW_G17_JOB_POSTMORTEM_VERSION;
+    pm->size = (uint32_t)sizeof(*pm);
+    pm->taken = 1;
+    barrier(j);
+    for (uint64_t off = 0; off < AGXW_G17_TRIANGLE_BYTES; off += PAGE)
+    {
+        uint8_t *cpu = run_cpu(j, AGXW_G17_TRIANGLE_PIXELS + off);
+        for (uint32_t k = 0; k < PAGE; k += 4u)
+            memcpy(j->rgba + off + k, &(uint32_t){cpu != NULL ? get32(cpu, k) : 0u}, 4);
+    }
+    agxw_g17_triangle_check(j->rgba, &check);
+    pm->oracle[0] = check.foreground;
+    pm->oracle[1] = check.background;
+    pm->oracle[2] = check.unexpected;
+    pm->oracle[3] = check.wrong;
+    agxw_g17_sha256(j->rgba, AGXW_G17_TRIANGLE_BYTES, pm->image_sha256);
+    copy_object(pm->scheduler, sizeof(pm->scheduler), &j->graph, SCHEDULER);
+    copy_object(pm->ta_descriptor, sizeof(pm->ta_descriptor), &j->graph, TA);
+    copy_object(pm->fragment_descriptor, sizeof(pm->fragment_descriptor), &j->graph, FRAGMENT);
+    copy_object(pm->timestamps, sizeof(pm->timestamps), &j->graph, TIMESTAMPS);
+    copy_object(pm->signals[0], sizeof(pm->signals[0]), &j->signals, SUBMITTED);
+    copy_object(pm->signals[1], sizeof(pm->signals[1]), &j->signals, STAMPS_A);
+    copy_object(pm->signals[2], sizeof(pm->signals[2]), &j->signals, STAMPS_B);
+    copy_object(pm->job_list, sizeof(pm->job_list), &j->job_list, 0);
+    copy_object(pm->control, sizeof(pm->control), &j->queues, CONTROL);
+    for (unsigned s = 0; s < 2u; s++)
+    {
+        copy_object(pm->queue_pointers[s], sizeof(pm->queue_pointers[s]), &j->queues,
+                    pointers_at[s]);
+        copy_object(pm->queue_items[s], sizeof(pm->queue_items[s]), &j->queues, items_at[s]);
+        copy_object(pm->entries[s], sizeof(pm->entries[s]), &j->entries[s], 0);
+    }
+    copy_object(pm->ta_status, sizeof(pm->ta_status), &j->ta_status.memory, 0);
+    copy_object(pm->fragment_status, sizeof(pm->fragment_status), &j->fragment_status.memory, 0);
+}
+
 /* live_boot.rs submit_application failure path: drain 4 times, record,
  * quarantine, stop both CPUs, retain everything. */
 static void fault(struct agxw_g17_job *j)
@@ -1570,6 +1630,7 @@ static void fault(struct agxw_g17_job *j)
                         ((uint64_t)j->trace.failed_stage << 32) | (uint32_t)j->trace.status);
     j->faulted = 1;
     j->trace.faulted = 1;
+    postmortem(j);
 }
 
 /* ---- Top level ------------------------------------------------------------------------------ */

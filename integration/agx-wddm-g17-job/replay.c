@@ -78,7 +78,7 @@ struct jknobs
         crash_install, fifo_full_install, ttbat_busy_before, ttbat_busy_after_install,
         recovery_draw, crash_draw, corrupt_cursor_draw, no_c00, no_report, stale_c00,
         wrong_stamps, linked_stuck, list_not_empty, fragment_stuck, wrong_pixels, off_by_one,
-        table_fail, pb_slot_busy, alloc_fail_at;
+        table_fail, pb_slot_busy, alloc_fail_at, many_traces;
 };
 static struct
 {
@@ -534,6 +534,22 @@ static void report_payload(uint32_t type, const uint64_t q[5])
     st32(p, 0xee40 + 0x40 + 0x20, (prod + 1) % 256);
 }
 
+/* Role-0 trace record (report channel 1): type 5, trace point at word 44. */
+static void trace_record(uint32_t point)
+{
+    uint8_t *p = fw_va(PRIVATE_VA);
+    uint32_t prod;
+    size_t rec;
+    if (!p)
+        return;
+    prod = ld32(p, 0xee40 + 0x240 + 0x20);
+    rec = 0xee40 + 0xa6ac0 + (size_t)prod * 0x48;
+    memset(p + rec, 0, 0x48);
+    st32(p, rec, 5);
+    st32(p, rec + 44, point);
+    st32(p, 0xee40 + 0x240 + 0x20, (prod + 1) % 512);
+}
+
 static void gfx_put64(size_t off, uint64_t v)
 {
     st64(jm.gfx, off, v);
@@ -561,6 +577,9 @@ static void fw_install_complete(void)
     kput64(X_CONTROL + 0x12, 0xc00);
     jm.installed = 1;
     push(0, 0x20, X_UNSOLICITED);
+    if (jm.k.many_traces)
+        for (uint32_t i = 0; i < 70; i++)
+            trace_record(0x1000 + i);
     if (jm.k.recovery_install)
         report(0, 0, 4);
     if (jm.k.crash_install)
@@ -974,6 +993,38 @@ static void after_fault(const char *name, const struct agxw_g17_job *j)
     check(agxw_g17_boot_poll(boot) == AGXW_G17_BOOT_ERR_STATE &&
               agxw_g17_boot_send_control(boot, 0, X_DOORBELL) == AGXW_G17_BOOT_ERR_STATE,
           "%s: the faulted session refuses polls and sends", name);
+    {
+        const struct agxw_g17_job_postmortem *pm = &j->postmortem;
+        uint8_t *image = malloc(AGXW_G17_TRIANGLE_BYTES), digest[32];
+        struct agxw_g17_triangle_check c;
+        int same;
+        /* Before TTBAT[5] is published the model cannot walk context 5; nothing
+         * drew, so the retained pages must still hold the bundle's 0xa5. */
+        if (image && xread(X_CTX, X_PIXELS, image, AGXW_G17_TRIANGLE_BYTES) != 0)
+            memset(image, 0xa5, AGXW_G17_TRIANGLE_BYTES);
+        same = image && !memcmp(image, j->rgba, AGXW_G17_TRIANGLE_BYTES);
+        check(pm->taken == 1 && pm->magic == AGXW_G17_JOB_POSTMORTEM_MAGIC &&
+                  pm->version == AGXW_G17_JOB_POSTMORTEM_VERSION && pm->size == sizeof(*pm),
+              "%s: post-mortem taken once after the stop (items 39, 41)", name);
+        check(same, "%s: post-mortem image equals the retained output pages", name);
+        if (image)
+        {
+            agxw_g17_triangle_check(image, &c);
+            agxw_g17_sha256(image, AGXW_G17_TRIANGLE_BYTES, digest);
+            check(pm->oracle[0] == c.foreground && pm->oracle[1] == c.background &&
+                      pm->oracle[2] == c.unexpected && pm->oracle[3] == c.wrong &&
+                      !memcmp(pm->image_sha256, digest, 32),
+                  "%s: post-mortem oracle counts and hash describe that image", name);
+        }
+        free(image);
+        check(!memcmp(pm->scheduler, j->graph.cpu + 0x8000, sizeof(pm->scheduler)) &&
+                  !memcmp(pm->control, j->queues.cpu + 0x18000, sizeof(pm->control)) &&
+                  !memcmp(pm->fragment_descriptor, j->graph.cpu + 0x4000,
+                          sizeof(pm->fragment_descriptor)),
+              "%s: post-mortem objects copied from the retained memory", name);
+        check(!j->succeeded && j->trace.status != 0, "%s: post-mortem never turns into success (item 40)",
+              name);
+    }
 }
 
 static void after_refusal(const char *name, const struct agxw_g17_job *j, uint64_t ttbat0)
@@ -983,6 +1034,8 @@ static void after_refusal(const char *name, const struct agxw_g17_job *j, uint64
           "%s: refused before publication: no doorbell, no stop, TTBAT[5] untouched", name);
     check(j->trace.retained == (j->trace.allocations != 0), "%s: allocations retained (%u)", name,
           j->trace.allocations);
+    check(j->postmortem.taken == 0 && j->postmortem.magic == 0,
+          "%s: no post-mortem for a refusal before publication (item 41)", name);
 }
 
 static void common(const char *name, const struct agxw_g17_job *j)
@@ -992,6 +1045,11 @@ static void common(const char *name, const struct agxw_g17_job *j)
     check(m.violations == 0 && !memcmp(jm.gfx, jm.gfx_shadow, 0x134000),
           "%s: no model violation; gfx-data only written by the firmware", name);
     check(run_job((struct agxw_g17_job *)j) == AGXW_G17_JOB_ERR_STATE, "%s: second run refused", name);
+    check(boot->report_log.magic == AGXW_G17_REPORT_LOG_MAGIC &&
+              boot->report_log.size == sizeof(boot->report_log) &&
+              boot->report_log.channel0_seen == boot->trace.reports_drained &&
+              boot->report_log.channel1_seen == boot->trace.trace_records,
+          "%s: report log counts every drained record (items 36, 37)", name);
 }
 
 static void fault_case(const char *name, struct jknobs k, int status, uint32_t stage)
@@ -1331,6 +1389,10 @@ int main(int argc, char **argv)
         fclose(f);
     }
     check(run_job(job) == AGXW_G17_JOB_ERR_STATE, "happy: the same job cannot run twice");
+    check(job->postmortem.taken == 0 && boot->report_log.first_recovery == AGXW_G17_REPORT_NONE &&
+              boot->report_log.channel0_seen == boot->trace.reports_drained &&
+              boot->report_log.channel0_seen >= 1 && ld32(boot->report_log.channel0[0].raw, 0) == 1,
+          "happy: no post-mortem, no recovery logged, the type-1 record kept byte for byte");
     {
         int s2 = run_job(job2);
         check(s2 == AGXW_G17_JOB_ERR_BUSY && job2->trace.failed_stage == AGXW_G17_JOB_STAGE_CONTEXT &&
@@ -1373,6 +1435,18 @@ int main(int argc, char **argv)
           "outbound FIFO full: TRANSPORT, the firmware never saw a doorbell");
     fault_case("recovery report during draw", K(recovery_draw), AGXW_G17_JOB_ERR_FIRMWARE,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
+    {
+        const struct agxw_g17_report_log *log = &boot->report_log;
+        uint32_t r = log->first_recovery;
+        check(r < AGXW_G17_REPORT_LOG_CHANNEL0 && r < log->channel0_seen &&
+                  ld32(log->channel0[r].raw, 0) == 4 && log->channel0[r].role == 0 &&
+                  log->channel0[r].channel == 0 && log->channel0[r].counter != 0,
+              "recovery report during draw: the type-4 record is logged and indexed (item 38)");
+        check(job->postmortem.oracle[2] == 65536 && job->trace.oracle_passed == 0 &&
+                  job->trace.output_matches == 0 && job->trace.oracle[0] == 0 &&
+                  job->trace.oracle[1] == 0 && job->trace.oracle[2] == 0,
+              "recovery report during draw: untouched 0xa5 image recorded only in the post-mortem");
+    }
     fault_case("crash during draw", K(crash_draw), AGXW_G17_JOB_ERR_FIRMWARE,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
     fault_case("corrupt report cursor during draw", K(corrupt_cursor_draw), AGXW_G17_JOB_ERR_FIRMWARE,
@@ -1391,6 +1465,29 @@ int main(int argc, char **argv)
                AGXW_G17_JOB_STAGE_DRAW_POLL);
     fault_case("fragment queue never retires", K(fragment_stuck), AGXW_G17_JOB_ERR_TIMEOUT,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
+    {
+        struct jknobs k = K(many_traces);
+        int s3;
+        check(start(&k, NULL) == 0 && boot->running, "many trace records: startup reached RUNNING");
+        s3 = run_job(job);
+        {
+            const struct agxw_g17_report_log *log = &boot->report_log;
+            uint32_t last = (log->channel1_seen - 1u) % AGXW_G17_REPORT_LOG_CHANNEL1;
+            uint32_t oldest = log->channel1_seen % AGXW_G17_REPORT_LOG_CHANNEL1;
+            check(s3 == 0 && job->succeeded && log->channel1_seen == boot->trace.trace_records &&
+                      log->channel1_seen >= 70u,
+                  "many trace records: the job still succeeds and every record is counted (%u)",
+                  log->channel1_seen);
+            check(ld32(log->channel1[last].raw, 44) == 0x1000u + 69u &&
+                      ld32(log->channel1[oldest].raw, 44) ==
+                          0x1000u + 70u - AGXW_G17_REPORT_LOG_CHANNEL1 &&
+                      log->channel1[last].role == 0 &&
+                      log->channel1[last].ordinal == log->ordinals[0][1] - 1u,
+                  "many trace records: the ring keeps the last 64 in order (item 37)");
+        }
+        common("many trace records", job);
+        jm.running = 0;
+    }
     fault_case("wrong pixels", K(wrong_pixels), AGXW_G17_JOB_ERR_ORACLE, AGXW_G17_JOB_STAGE_ORACLE);
     check(!job->trace.oracle_passed && job->trace.oracle[1] == 65536,
           "wrong pixels: oracle refuses an all-background image");

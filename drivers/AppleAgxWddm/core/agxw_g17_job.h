@@ -217,6 +217,32 @@ struct agxw_g17_job_trace {
     uint8_t output_sha256[32];
 };
 
+/* Diagnosis copy taken once, after a failure past publication and after both
+ * CPUs were asked to stop (items 39-42). The image's oracle counts and hash
+ * live here, never in the trace, so a failed run cannot look like success. */
+#define AGXW_G17_JOB_POSTMORTEM_MAGIC UINT32_C(0x50373147) /* 'G17P' */
+#define AGXW_G17_JOB_POSTMORTEM_VERSION 1u
+struct agxw_g17_job_postmortem {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t taken;
+    uint32_t oracle[4]; /* retained image: foreground, background, unexpected, wrong */
+    uint8_t image_sha256[32];
+    uint8_t scheduler[0x200];
+    uint8_t ta_descriptor[0x9c0];
+    uint8_t fragment_descriptor[0x2240];
+    uint8_t timestamps[0x400];
+    uint8_t signals[3][0x40]; /* submitted, stamps A, stamps B */
+    uint8_t job_list[0x40];
+    uint8_t control[0x100];
+    uint8_t queue_pointers[2][0x80];
+    uint8_t queue_items[2][0x100];
+    uint8_t entries[2][0x200];
+    uint8_t ta_status[0x400];
+    uint8_t fragment_status[0x400];
+};
+
 /* A user-VM driver object: VA, size, trailing unmapped guard pages. */
 struct agxw_g17_job_object {
     uint64_t va;
@@ -256,6 +282,7 @@ struct agxw_g17_job {
     uint8_t faulted;
     uint8_t succeeded;
     struct agxw_g17_job_trace trace;
+    struct agxw_g17_job_postmortem postmortem;
     uint8_t rgba[AGXW_G17_TRIANGLE_BYTES];
 };
 

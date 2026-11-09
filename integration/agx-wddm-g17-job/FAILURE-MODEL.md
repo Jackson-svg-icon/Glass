@@ -140,6 +140,40 @@ Lifetime
 35. Accept a run on a faulted or crashed boot, or a second job on the same
     boot (TTBAT[5] and the fixed kernel VAs are already taken).
 
+## Added after the first J813 hardware run (2026-11-09, boot 57)
+
+Boot 57 installed exactly as Linux logged, then the draw met a type-4
+recovery record within two polls (scheduler completed 1, linked 1, list
+still holding the scheduler, no 0xc00). The run kept too little evidence
+to say why. These items cover the diagnostics added for the next run;
+none relaxes an item above.
+
+Report log (boot core)
+
+36. Let capturing a report record change what is drained, the cursor
+    written, or the error returned: the log is a copy taken after the
+    record is read and before the cursor moves.
+37. Overrun the log: channel 0 keeps the first 24 records, channel 1 a
+    ring of the last 64; both counts keep counting past the capacity.
+38. Lose which record was the recovery: the first type-4 record's index
+    is kept separately.
+
+Post-mortem (job core)
+
+39. Read any job memory for diagnosis before both CPUs are stopped, or
+    write any firmware-visible byte while taking it.
+40. Let a post-mortem image look like success: the oracle counts and the
+    output hash of the retained image are recorded, but oracle_passed and
+    output_matches stay 0 and the result stays the first failure.
+41. Take a post-mortem on a refusal before publication (nothing ran), or
+    take it twice.
+42. Read past an object: every copy is bounded by the object's own size.
+
+Recovery tracing
+
+43. Set any firmware trace bit except recovery (0x200); the power and
+    submission classes need an idle drainer the probe does not have.
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -171,3 +205,8 @@ firmware model and injects one fault per case. Item -> case:
 | 30 | happy path: every job poll sleep is at least 1 ms |
 | 33 | happy path: model reads 0xa5 in every output page at the draw doorbell |
 | 34 | allocation failure, page-table allocation failure |
+| 36, 37 | every case: log counts equal the drained totals; many trace records: ring keeps the last 64 in order, job still succeeds |
+| 38 | recovery report during draw: the type-4 record is logged and indexed |
+| 39, 41, 42 | every fault: post-mortem taken once after the stop, objects equal retained memory; every refusal: none taken |
+| 40 | every fault: never success; recovery during draw: 0xa5 image counted only in the post-mortem |
+| 43 | boot core refuses any trace bit but 0x200 (agxw_g17_boot.c argument check) |

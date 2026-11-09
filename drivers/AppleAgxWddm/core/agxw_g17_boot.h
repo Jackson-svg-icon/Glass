@@ -271,6 +271,37 @@ struct agxw_g17_role {
     struct agxw_g17_buffer_state syslog, ioreport, oslog;
 };
 
+/* Copies of drained report records (diagnosis only; never read back by the
+ * protocol). Channel 0 keeps the first records, channel 1 a ring of the
+ * last ones; the counts keep counting past capacity. */
+#define AGXW_G17_REPORT_LOG_MAGIC UINT32_C(0x4c373147) /* 'G17L' */
+#define AGXW_G17_REPORT_LOG_VERSION 1u
+#define AGXW_G17_REPORT_LOG_CHANNEL0 24u
+#define AGXW_G17_REPORT_LOG_CHANNEL1 64u
+#define AGXW_G17_REPORT_BYTES 0x48u
+#define AGXW_G17_REPORT_NONE UINT32_C(0xffffffff)
+
+struct agxw_g17_report_entry {
+    uint32_t role;
+    uint32_t channel;
+    uint32_t ordinal; /* per role and channel */
+    uint32_t slot;    /* ring index the firmware wrote */
+    uint64_t counter; /* cntvct when drained */
+    uint8_t raw[AGXW_G17_REPORT_BYTES];
+};
+
+struct agxw_g17_report_log {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t channel0_seen;
+    uint32_t channel1_seen;
+    uint32_t first_recovery; /* index into channel0, or AGXW_G17_REPORT_NONE */
+    uint32_t ordinals[2][2]; /* [role][channel] */
+    struct agxw_g17_report_entry channel0[AGXW_G17_REPORT_LOG_CHANNEL0];
+    struct agxw_g17_report_entry channel1[AGXW_G17_REPORT_LOG_CHANNEL1];
+};
+
 struct agxw_g17_boot {
     struct agxw_g17_boot_ops ops;
     struct agxw_g17_boot_config config;
@@ -284,6 +315,7 @@ struct agxw_g17_boot {
      * report channel 0, type-1 records OR qword@4 into [0] and qword@12
      * into [1]. Render completion needs 0xc00, compute bit 12. */
     uint64_t signalled[2];
+    struct agxw_g17_report_log report_log;
     uint8_t attempted;
     uint8_t running;
     uint8_t faulted;
