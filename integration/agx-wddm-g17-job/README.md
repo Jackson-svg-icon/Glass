@@ -166,3 +166,19 @@ work with the progress interval past its threshold. Completion was never
 accounted (completed 1, linked 1, stamps 0, no 0xc00). Run 3 takes the boot
 timestamp from the physical counter, pauses 2 s before the job, and reads
 the firmware's event rings and progress state in the post-mortem.
+
+Boot 59 (03:01 EST, 0.17.4.0: physical-counter timestamp, 2 s pause) failed
+the same way; the guest counter lagged the physical one by only 84 ms.
+Hardware event ring 0 held only the TA record 0x1413; Linux's success also
+has the fragment's 0x1623. The fragment descriptor never got its end
+timestamps.
+
+Boot 60 (03:20 EST, 0.17.5.0, identical on the success path) COMPLETED:
+stage DONE, outer `[4,4,4]`, inner `[[4,4,4],[4,4,4]]`, scheduler 2/0, job
+list `[0, 0xfffffc20c0020000]`, signalled 0xc00, a type-1 record and no
+recovery, oracle 18,432 / 47,104 / 0 / 0, RGBA SHA-256 equal to the Linux
+J813 output. Completion is therefore intermittent (1 of 4). The visible
+difference is in GFX1's power traces: every failure moved the GPU to
+performance state 6 at job start (0x3000209 / 0x3000217 argument 6, then
+0x300021d); the success ran in state 0 and changed state only after
+completion. Receipts: windows-hardware/gpu-g17-job-0{1..4}/hardware-result.json.
