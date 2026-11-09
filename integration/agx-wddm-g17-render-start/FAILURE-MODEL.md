@@ -706,6 +706,12 @@ returning success. dxgkrnl then abandoned the adapter.
     with the 0.19.13.0 core only because its USC rate per render is fitted
     to boot 101. If the M5 firmware keeps the counters in a private cache
     instead of the slots, 0.19.14.0 fails the same way.
+  - Baseline (boot 102, 278017c with the bring-up opt-out): 3 processes x 8
+    passed 24/24; `BINDING` ordinals 1-3, unsafe_no_scrub, job generations
+    8/16/24, two hand-offs, lost 0. Its `JOB_OPEN` / `HANDOFF` elapsed_us read
+    16856 and 0: the interrupt-time clock moves in timer ticks. `JOB_OPEN`
+    OK, `HANDOFF` and `SCRUB` now time on KeQueryPerformanceCounter, scaled
+    by its frequency.
   - Next boot: the second client's 8 generations all match the Linux SHA;
     teardowns journal `SCRUB` OK with 2813 pages.
 

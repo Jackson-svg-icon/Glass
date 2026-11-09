@@ -464,11 +464,22 @@ static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Res
  * next device's SetRootPageTable. Journals Ddi / SCRUB. Returns TRUE when the
  * job may be handed over (scrubbed now, or since its last alias, or not
  * required: the bring-up opt-out, agxw_g17_job_scrub_enforced). */
+/* Microseconds since `Start` on the performance counter. The interrupt-time
+ * clock moves in timer ticks (boot 102's hand-offs read 16856 and 0 us). */
+static uint64_t AgxwG17rElapsedUs(LARGE_INTEGER Start, LARGE_INTEGER Frequency)
+{
+    LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
+
+    if (Frequency.QuadPart <= 0 || end.QuadPart <= Start.QuadPart)
+        return 0;
+    return (uint64_t)(end.QuadPart - Start.QuadPart) * 1000000u / (uint64_t)Frequency.QuadPart;
+}
+
 static BOOLEAN AgxwG17rScrubLocked(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, USHORT Ddi,
                                    ULONG Where)
 {
-    LARGE_INTEGER frequency, start, end;
-    uint64_t elapsedUs = 0;
+    LARGE_INTEGER frequency, start;
+    uint64_t elapsedUs;
     int result;
 
     if (Job == NULL || !agxw_g17_job_handoff_ready(Job))
@@ -479,9 +490,7 @@ static BOOLEAN AgxwG17rScrubLocked(AGXW_G17R_STATE *St, struct agxw_g17_job *Job
         return FALSE;
     start = KeQueryPerformanceCounter(&frequency);
     result = agxw_g17_job_scrub(Job);
-    end = KeQueryPerformanceCounter(NULL);
-    if (frequency.QuadPart > 0 && end.QuadPart > start.QuadPart)
-        elapsedUs = (uint64_t)(end.QuadPart - start.QuadPart) * 1000000u / (uint64_t)frequency.QuadPart;
+    elapsedUs = AgxwG17rElapsedUs(start, frequency);
     AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_SCRUB, result, Where,
                    result == 0 ? ((ULONGLONG)(Job->scrub_bytes / AGXW_G17R_PAGE) << 32) |
                                      (elapsedUs > 0xffffffffu ? 0xffffffffu : elapsedUs)
@@ -1322,7 +1331,7 @@ static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_
 {
     struct agxw_g17_job_vm jvm;
     ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, Context->ContextId);
-    ULONGLONG start;
+    LARGE_INTEGER frequency, start;
     uint64_t elapsedUs;
     NTSTATUS status;
     int result;
@@ -1334,9 +1343,9 @@ static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_
     jvm.context = Vm->Context;
     jvm.ttb0 = Vm->Ttb[0];
     jvm.ttb1 = Vm->Ttb[1];
-    start = KeQueryInterruptTime();
+    start = KeQueryPerformanceCounter(&frequency);
     result = agxw_g17_job_rebind(Vm->Job, &jvm);
-    elapsedUs = (KeQueryInterruptTime() - start) / 10u;
+    elapsedUs = AgxwG17rElapsedUs(start, frequency);
     if (result != 0)
     {
         /* Nothing firmware-visible changed; aliases already made in this VM
@@ -1369,7 +1378,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     struct agxw_g17_job_vm jvm;
     struct agxw_g17_job *job;
     ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, Context->ContextId);
-    ULONGLONG start;
+    LARGE_INTEGER frequency, start;
     uint64_t elapsedUs;
     NTSTATUS status;
     int result;
@@ -1417,9 +1426,9 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     jvm.ttb0 = Vm->Ttb[0];
     jvm.ttb1 = Vm->Ttb[1];
     AgxwG17SessionPoolCounters(St->Adapter, &pool);
-    start = KeQueryInterruptTime();
+    start = KeQueryPerformanceCounter(&frequency);
     result = agxw_g17_job_open(job, St->Boot, &St->JobOps, St->GfxData, &jvm, Payload, Bytes);
-    elapsedUs = (KeQueryInterruptTime() - start) / 10u;
+    elapsedUs = AgxwG17rElapsedUs(start, frequency);
     Vm->Job = job; /* one session per job and per slot: retained whatever happened */
     if (result != 0)
     {
