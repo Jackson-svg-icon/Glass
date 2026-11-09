@@ -1,23 +1,25 @@
 ; SPDX-License-Identifier: MIT
 ;
-; AppleAgxWddm, J813 (Mac17,3, M5 / G17) G17 boot-probe package.
+; AppleAgxWddm, J813 (Mac17,3, M5 / G17) render-only package.
 ;
 ; Binds only ACPI\AURA8170, which Mu publishes only from an image built with
 ; PcdAppleG17GpuProbe and only when the iBoot GPU regions validate. The device
-; key selects the G17 render-only adapter (AgxwStartMode 'G17R', one-shot armed by
-; AgxwG17RenderArm) and the J813 profile.
-; Every start fails on purpose (no adapter is published; the existing display
-; driver keeps the screen). The firmware startup runs only when an operator
-; sets AgxwG17BootArm = 0x47313742 in the driver key; the driver deletes that
-; value before its first register access, so it never repeats by itself.
+; key selects the G17 render-only adapter (AgxwStartMode 'G17R') and the J813
+; profile. A start without the one-shot AgxwG17RenderArm value fails closed;
+; the driver deletes the arm before touching hardware, so it never repeats by
+; itself. The display stays with the display driver.
+;
+; Class System, like Microsoft's BasicRender: dxgkrnl refuses a render-only
+; Display-class ACPI adapter as a POST device (StartAdapter_PostDeviceIsRenderOnly,
+; boots 79-80, also with AppleDisplay holding POST).
 ; No user-mode driver is installed.
 
 [Version]
 Signature   = "$WINDOWS NT$"
-Class       = Display
-ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 11/09/2026,0.19.3.0
+DriverVer   = 11/09/2026,0.19.4.0
 CatalogFile = AppleAgxWddmJ813.cat
 PnpLockdown = 1
 
