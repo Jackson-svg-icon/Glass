@@ -17,7 +17,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 11/09/2026,0.19.1.0
+DriverVer   = 11/09/2026,0.19.2.0
 CatalogFile = AppleAgxWddmJ813.cat
 PnpLockdown = 1
 
@@ -47,6 +47,14 @@ AppleAgxWddm.sys
 [AppleAgxWddmJ813_Probe]
 HKR,,AgxwStartMode,%REG_DWORD%,0x47313752
 HKR,,AgxwDiagnosticHardwareProfile,%REG_DWORD%,1
+; dxgkrnl's AddAdapter reads the UMD registration of a render adapter and
+; fails with STATUS_OBJECT_NAME_NOT_FOUND without it (boot 78). No G17 UMD
+; exists yet (Honeykrisp is checkpoint 3): the placeholder is deliberately
+; not shipped, so a D3D runtime that picks this adapter fails to load it,
+; while D3DKMT clients (gpu/g17-triangle-client) never load a UMD. The
+; render start is one-shot, so the adapter exists only until reboot.
+HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,AgxwG17NoUmd,AgxwG17NoUmd,AgxwG17NoUmd
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,AgxwG17NoUmd.dll,AgxwG17NoUmd.dll,AgxwG17NoUmd.dll
 
 [AppleAgxWddmJ813_Device.NT.Services]
 AddService = AppleAgxWddm, 0x00000002, AppleAgxWddmJ813_Service_Inst
@@ -71,3 +79,4 @@ DiskName                     = "Aurora Silicon AGX WDDM J813 Probe Disk"
 AppleAgxWddmJ813.DeviceDesc  = "Apple M5 GPU (G17 boot probe)"
 AppleAgxWddmJ813.SVCDESC     = "Apple AGX WDDM Miniport (J813 G17 boot probe)"
 REG_DWORD                    = 0x00010001
+REG_MULTI_SZ                 = 0x00010000
