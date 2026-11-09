@@ -530,7 +530,8 @@ enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_REASSERTED = 27,        /* driver mappings re-asserted */
     AGXW_G17_REASON_RESERVATION = 28,       /* per-process VA reservation result */
     AGXW_G17_REASON_REDIRECTED = 29,        /* a destroyed VM's slot now names its empty root */
-    AGXW_G17_REASON_DESTROY_BUSY = 30       /* DestroyDevice found work that did not go idle */
+    AGXW_G17_REASON_DESTROY_BUSY = 30,      /* DestroyDevice found work that did not go idle */
+    AGXW_G17_REASON_PARTIAL_LEAF = 31       /* 4 KiB leaf update not whole 16 KiB groups: invalidated */
 };
 struct agxw_g17_ddi_entry {
     uint32_t seq;

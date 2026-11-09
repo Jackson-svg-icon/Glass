@@ -300,11 +300,17 @@ returning success. dxgkrnl then abandoned the adapter.
   UserModeDriverName from the driver key and fails with
   STATUS_OBJECT_NAME_NOT_FOUND (StartAdapter_AddAdapterFailed, boot 78).
   The INF names a placeholder UMD that is not shipped.
-- **A2. Display-class ACPI adapter taken as POST.** dxgkrnl marks an ACPI
-  Display-class adapter PostDevice (AppleDisplay's adapter reads 0x10a), and
-  a POST device may not be render-only: StartAdapter_PostDeviceIsRenderOnly,
-  STATUS_GRAPHICS_INVALID_DRIVER_MODEL (boots 79-80, also with AppleDisplay
-  holding POST). The J813 INF uses class System, as BasicRender does (boot 84).
+- **A2. ACPI display adapter taken as POST.** When no device's resources
+  contain the boot framebuffer (J813: the GOP is on a vendor device path and
+  Aura's BGRA shadow sits in no device's resources), dxgkrnl's automatic
+  ACPI-POST fallback designates ACPI display adapters as POST, in class
+  Display or System. A POST device may not be render-only:
+  StartAdapter_PostDeviceIsRenderOnly, STATUS_GRAPHICS_INVALID_DRIVER_MODEL,
+  after the whole adapter is built (boots 79-88; also with AppleDisplay
+  holding POST, and with AURA8170 disabled through boot). dxgkrnl then calls
+  DdiStopDeviceAndReleasePostDisplayOwnership on the render adapter. Fix (as
+  J414s 0.1.29.0): GraphicsDrivers\DisableAutoAcpiPostDeivce = 1
+  (Microsoft's spelling); BasicDisplay keeps its root fallback (boot 89).
 - **A3. FlipCaps without FlipOnVSyncMmIo.** For a WDDM >= 2.0 render core,
   ADAPTER_RENDER creation fails with STATUS_INVALID_PARAMETER
   (StartAdapter_AddAdapterFailed). ETW triage text: "Driver reports WDDM
@@ -322,6 +328,16 @@ returning success. dxgkrnl then abandoned the adapter.
   survived. Never re-create the devnode after an armed start on the same
   boot (devnode-reset.ps1 refuses after 1500 s of uptime and when the arm is
   present).
+
+- **A6. BuildPagingBuffer may not fail.** Any failure status, including
+  STATUS_GRAPHICS_ALLOCATION_BUSY, is bugcheck 0x10E arg1 0xB ("a driver
+  returned an invalid error code from BuildPagingBuffer"). Boot 89: the first
+  client run under WDDM hit a leaf UPDATE_PAGE_TABLE that was not whole
+  16 KiB groups (AGXW_UPDATE_DETAIL_SPAN, op 11). In G17 mode such an update
+  now invalidates every group it touches (never more access than VidMm
+  asked for; journal reason PARTIAL_LEAF 31 with start, count, valid count
+  and VA), and every refused update's shape is captured even with
+  diagnostics off.
 
 How to read a start failure: Microsoft-Windows-DxgKrnl-Admin event 549
 gives the stage and NTSTATUS. A DxgKrnl ETW session around the restart

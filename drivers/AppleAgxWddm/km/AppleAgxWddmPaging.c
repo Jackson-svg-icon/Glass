@@ -2938,7 +2938,8 @@ static NTSTATUS AgxwUpdateRefuse(
 
 static VOID AgxwCaptureUpdate(
     PAGXW_ADAPTER Adapter,
-    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
+    BOOLEAN Refused)
 {
     struct agxw_allocation_plan plan;
     struct agxw_dxgk_pte pte;
@@ -2964,11 +2965,14 @@ static VOID AgxwCaptureUpdate(
      * whatsoever, down to the individual InterlockedIncrement"; this site
      * predates that rule. Under a MakeResident burst it is thousands of
      * uncontended-but-serializing RMWs per second inside DeviceLock. */
-    if (!AgxwDiagnosticsCountersEnabled(Adapter))
+    /* A refusal is always captured (boot 89: diagnostics off left the
+     * refused shape all zero); it keeps the detail the refusal just set. */
+    if (!Refused && !AgxwDiagnosticsCountersEnabled(Adapter))
         return;
 
-    (VOID)InterlockedExchange(
-        &Adapter->PagingFailureDetail, AGXW_UPDATE_DETAIL_NONE);
+    if (!Refused)
+        (VOID)InterlockedExchange(
+            &Adapter->PagingFailureDetail, AGXW_UPDATE_DETAIL_NONE);
     (VOID)InterlockedExchange(&Adapter->PagingUpdateLevel, 0);
     (VOID)InterlockedExchange(&Adapter->PagingUpdateStartIndex, 0);
     (VOID)InterlockedExchange(&Adapter->PagingUpdateEntryCount, 0);
@@ -3301,6 +3305,8 @@ static NTSTATUS AgxwUpdatePageTable(
     BOOLEAN use_paging_dma_twin = FALSE;
     uint64_t paging_dma_twin_address = 0u;
     BOOLEAN partial_initial_clear = FALSE;
+    BOOLEAN g17_partial_leaf = FALSE;
+    uint32_t g17_partial_valid = 0u;
     BOOLEAN initial_table_leaf = FALSE;
     BOOLEAN entries_prepared = FALSE;
     BOOLEAN repeat;
@@ -3318,7 +3324,7 @@ static NTSTATUS AgxwUpdatePageTable(
     uint32_t g17_skip_count = 0u;
     uint32_t g17_skip_valid = 0u;
 
-    AgxwCaptureUpdate(Adapter, Update);
+    AgxwCaptureUpdate(Adapter, Update, FALSE);
 
     if (Update == NULL || Update->PageTableAddress.CpuVirtual == NULL ||
         Update->pPageTableEntries == NULL ||
@@ -3440,6 +3446,33 @@ static NTSTATUS AgxwUpdatePageTable(
             initial_table_leaf = TRUE;
         }
     }
+    /* G17 render: a 4 KiB leaf update that is not whole 16 KiB groups
+     * (VidMm's own 4 KiB mappings; boot 89 refused one as SPAN and VidMm
+     * bugchecked 0x10E/0xB, because BuildPagingBuffer may not fail) cannot
+     * be represented on the 16 KiB AGX leaf without granting the neighbouring
+     * 4 KiB pages. Invalidate every group it touches instead: the AGX side
+     * never gets more access than VidMm asked for, and a GPU access to those
+     * pages faults (G17 fault = adapter lost) rather than crashing Windows.
+     * Client memory is 16 KiB-granular by contract, so it never lands here. */
+    if (AgxwIsG17Render(Adapter) && !initial_table_leaf && !use64k &&
+        !partial_initial_clear && Update->PageTableLevel == 0u &&
+        ((Update->StartIndex % group_size) != 0u ||
+         (Update->NumPageTableEntries % group_size) != 0u)) {
+        struct agxw_dxgk_pte partial_pte;
+        uint32_t partial_index;
+
+        g17_partial_leaf = TRUE;
+        for (partial_index = 0u;
+             partial_index < Update->NumPageTableEntries;
+             partial_index++) {
+            RtlZeroMemory(&partial_pte, sizeof(partial_pte));
+            if (AgxwDxgkPteConvert(
+                    &Update->pPageTableEntries[repeat ? 0u : partial_index],
+                    &partial_pte) &&
+                partial_pte.valid)
+                g17_partial_valid++;
+        }
+    }
     if (!initial_table_leaf) {
         int span_status = use64k
                               ? agxw_update_page_table_span_64k(
@@ -3450,7 +3483,8 @@ static NTSTATUS AgxwUpdatePageTable(
                                     Update->PageTableLevel,
                                     Update->StartIndex,
                                     Update->NumPageTableEntries, group_size,
-                                    partial_initial_clear ? 1u : 0u,
+                                    (partial_initial_clear ||
+                                     g17_partial_leaf) ? 1u : 0u,
                                     &destination_index, &output_count);
         if (span_status != 0) {
             return AgxwUpdateRefuse(
@@ -3465,7 +3499,7 @@ static NTSTATUS AgxwUpdatePageTable(
                  ? agxw_leaf_update_va_validate_bits(
                        Update->FirstPteVirtualAddress,
                        Update->NumPageTableEntries, logical_page_size,
-                       partial_initial_clear ? 1u : 0u,
+                       (partial_initial_clear || g17_partial_leaf) ? 1u : 0u,
                        AgxwHardwareProfile(Adapter)->uat.l0_bit)
                  : agxw_leaf_update_va_validate(
                        Update->FirstPteVirtualAddress,
@@ -3479,7 +3513,7 @@ static NTSTATUS AgxwUpdatePageTable(
     }
 
     RtlZeroMemory(&plan, sizeof(plan));
-    if (Update->hAllocation != NULL) {
+    if (Update->hAllocation != NULL && !g17_partial_leaf) {
         has_plan = AgxwGetAllocationPagingPlan(
             Adapter, Update->hAllocation, &plan);
         if (!has_plan) {
@@ -3488,8 +3522,10 @@ static NTSTATUS AgxwUpdatePageTable(
                 STATUS_INVALID_HANDLE);
         }
     }
-    status = AgxwValidateAllocationRange(
-        Update, &plan, has_plan, logical_page_size);
+    status = g17_partial_leaf
+                 ? STATUS_SUCCESS
+                 : AgxwValidateAllocationRange(
+                       Update, &plan, has_plan, logical_page_size);
     if (!NT_SUCCESS(status)) {
         return AgxwUpdateRefuse(
             Adapter, AGXW_UPDATE_DETAIL_ALLOCATION_RANGE, status);
@@ -3529,7 +3565,12 @@ static NTSTATUS AgxwUpdatePageTable(
      * behind.  The transaction remains private until the final no-fail
      * commit below. */
     if (!initial_table_leaf && Update->PageTableLevel == 0u) {
-        if (use64k) {
+        if (g17_partial_leaf) {
+            /* Invalid hardware PTEs for every touched group; no source is
+             * gathered and no allocation leaf transaction is opened. */
+            RtlZeroMemory(staged, (SIZE_T)output_count * sizeof(staged[0]));
+            status = STATUS_SUCCESS;
+        } else if (use64k) {
             status = AgxwPrepareLeafEntries64K(
                 Adapter, Update, has_plan, allow_allocationless_dma,
                 repeat, effective_driver_protection, staged, output_count,
@@ -3752,6 +3793,10 @@ static NTSTATUS AgxwUpdatePageTable(
         AgxwG17RenderNoteLeafSkip(
             Adapter, Update->hProcess, g17_skip_count, g17_skip_valid,
             (uint64_t)Update->FirstPteVirtualAddress);
+    if (g17_partial_leaf)
+        AgxwG17RenderNotePartialLeaf(
+            Adapter, Update->StartIndex, Update->NumPageTableEntries,
+            g17_partial_valid, (uint64_t)Update->FirstPteVirtualAddress);
     if (Update->PageTableLevel == 0u && Update->hProcess != NULL &&
         output_count != 0u) {
         uint64_t first_binding_va =
@@ -4312,6 +4357,9 @@ NTSTATUS AgxwBuildPagingBuffer(
                 }
             }
         }
+        if (!NT_SUCCESS(status))
+            AgxwCaptureUpdate(
+                adapter, &pBuildPagingBuffer->UpdatePageTable, TRUE);
         break;
     case DXGK_OPERATION_FLUSH_TLB:
         status = AgxwFlushTlb(adapter, &pBuildPagingBuffer->FlushTlb);

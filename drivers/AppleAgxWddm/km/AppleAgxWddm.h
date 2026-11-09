@@ -4421,6 +4421,10 @@ VOID AgxwG17RenderShadowReleased(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, UINT Level);
 VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skipped,
                                ULONG ValidSkipped, ULONGLONG FirstVa);
+/* A 4 KiB leaf update that is not whole 16 KiB groups, invalidated instead
+ * of mapped (G17 render, AgxwUpdatePageTable). */
+VOID AgxwG17RenderNotePartialLeaf(PAGXW_ADAPTER Adapter, ULONG StartIndex, ULONG Count,
+                                  ULONG Valid, ULONGLONG FirstVa);
 /* AppleAgxWddmProcess.c: the per-process DxgkCbReserveGpuVirtualAddressRange
  * of the driver range (fix 1a), and whether a process's page tables are
  * guarded (a non-system process on a G17 adapter). DeviceLock held. */

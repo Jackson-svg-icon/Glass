@@ -40,7 +40,8 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           16: "SECOND_CONTEXT", 17: "PRIVATE_MAPPING_LOST", 18: "ROOT_STALE",
           19: "PLAN_REFUSED", 20: "SHADOW_LEASE", 21: "RETAINED", 22: "QUEUE_FULL",
           23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT", 26: "DRIVER_RANGE_SKIP",
-          27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY"}
+          27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY",
+          31: "PARTIAL_LEAF"}
 # Job core results (agxw_g17_job.h) and boot core results (agxw_g17_boot.h).
 JOB = {0: "OK", -1: "ERR_ARGUMENT", -2: "ERR_STATE", -3: "ERR_BUNDLE", -4: "ERR_ALLOCATION",
        -5: "ERR_MAPPING", -6: "ERR_TRANSLATE", -7: "ERR_ENCODE", -8: "ERR_BUSY",
@@ -83,6 +84,9 @@ def status_name(ddi, reason, status):
 
 def detail_text(ddi, reason, detail):
     va42 = detail & 0x3FFFFFFFFFF
+    if reason == 31:  # a 4 KiB leaf update not whole 16 KiB groups, invalidated (where = StartIndex)
+        return (f"first_va=0x{va42:x} entries={(detail >> 42) & 0x7FF} "
+                f"valid={(detail >> 53) & 0x7FF}")
     if reason == 26:  # F1b: VidMm leaf writes kept out of the driver range
         return (f"first_va=0x{va42:x} skipped={(detail >> 42) & 0x7FF} "
                 f"valid_skipped={(detail >> 53) & 0x7FF}")

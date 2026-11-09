@@ -1430,6 +1430,22 @@ VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skip
                    ValidSkipped != 0u ? STATUS_CONFLICTING_ADDRESSES : STATUS_SUCCESS, 0, detail);
 }
 
+_Use_decl_annotations_
+VOID AgxwG17RenderNotePartialLeaf(PAGXW_ADAPTER Adapter, ULONG StartIndex, ULONG Count,
+                                  ULONG Valid, ULONGLONG FirstVa)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONGLONG detail;
+
+    if (st == NULL || Count == 0u)
+        return;
+    detail = (FirstVa & UINT64_C(0x3ffffffffff)) |
+             ((ULONGLONG)(Count > 0x7ffu ? 0x7ffu : Count) << 42) |
+             ((ULONGLONG)(Valid > 0x7ffu ? 0x7ffu : Valid) << 53);
+    AgxwG17rRecord(st, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PARTIAL_LEAF,
+                   STATUS_SUCCESS, StartIndex, detail);
+}
+
 /* ---- Completion (the 2 ms poll worker) ---------------------------------------------- */
 
 _Use_decl_annotations_
