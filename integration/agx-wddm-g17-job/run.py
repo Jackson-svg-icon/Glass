@@ -49,6 +49,28 @@ LOGGED = {
 # M5_COMPLETION_HANDOFF_20260911.md and spec 2.5 F.
 RETIRED = {"outer": [4, 4, 4], "inner": [4] * 6, "progress": [2, 0x100, 0, 0x100, 0],
            "scheduler": [2, 0], "job_list": [0, 0xFFFFFC20C0020000]}
+# Item 89 (boot 97): each way the split rule, the descriptors and completion
+# can disagree about the TA's stamp or end timestamp, applied to a copy of the
+# job core. The device-VM "stamps" case must fail on every one. "unguarded"
+# also disables the core's own check (owned_stamps), so the model must catch it.
+GUARD_OFF = ("            return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0x89000000u | (s << 16) | (generation & 0xffffu));\n",
+             "            continue;\n")
+FIRST_STAMP_0 = ("    put32(ta, 0x8b6, 0x100u);\n", "    put32(ta, 0x8b6, 0u);\n")
+MUTANTS = [
+    ("split_waits_for_ta_stamp",  # 1cfc4c3's rule, the boot 97 stall
+     [("    if (!same3(outer, j->outer_head) || end == 0u)\n",
+       "    if (!same3(outer, j->outer_head) || end == 0u ||\n"
+       "        get32(j->signals.cpu, STAMPS_A + queue_ids[0] * 4u) != j->inflight_generation * 0x100u)\n")]),
+    ("first_submit_stamps_generation_0", [FIRST_STAMP_0]),
+    ("first_submit_stamps_generation_0_unguarded", [FIRST_STAMP_0, GUARD_OFF]),
+    ("ta_end_elsewhere_unguarded",
+     [("    p->ta_timestamp_end = p->ta_timestamp_start + 8u;\n"
+       "    p->fragment_timestamp_start = p->ta_timestamp_start;\n"
+       "    p->fragment_timestamp_end = p->ta_timestamp_end;\n    return 0;\n",
+       "    p->ta_timestamp_end = p->ta_timestamp_start + 16u;\n"
+       "    p->fragment_timestamp_start = p->ta_timestamp_start;\n"
+       "    p->fragment_timestamp_end = p->ta_timestamp_end;\n    return 0;\n"), GUARD_OFF]),
+]
 DOORBELL = "ap  -> fw0 ep 21 008300000000000a"
 UNSOLICITED = "fw0 -> ep 20 0042000000000000"
 STARTUP_DOORBELLS = ["ap  -> fw1 ep 20 00810c20001b0000", "ap  -> fw0 ep 20 00810c20001a8000"]
@@ -193,6 +215,36 @@ def main():
                                ("job-trace.bin", "job-trace.json", "output.rgba", "transcript.txt",
                                 "memory-plan.txt")}
         report["transcript"] = {"messages": len(transcript), "job_doorbells": 2}
+
+        # Item 89 mutation runs (MUTANTS): the "stamps" case itself must fail.
+        job_c = core / "agxw_g17_job.c"
+        mutant_flags = [cc, "-std=c11", "-w", "-g", "-fsanitize=address,undefined",
+                        "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                        "-I", core, "-I", uat, "-I", kmd]
+        mutants = []
+        for name, edits in MUTANTS:
+            text = job_c.read_text()
+            for old, new_text in edits:
+                assert text.count(old) == 1, f"mutant {name}: anchor not unique"
+                text = text.replace(old, new_text)
+            work = out / "mutants" / name
+            work.mkdir(parents=True)
+            (work / "agxw_g17_job.c").write_text(text)
+            sources = [work / "agxw_g17_job.c" if p == job_c else p for p in c_sources]
+            built = run(mutant_flags + [HERE / "replay.c"] + sources + ["-o", work / "replay"],
+                        f"mutant-{name}-build.log") == 0
+            rc = run([work / "replay", work] + ([bundle] if bundle else []) +
+                     ([rgba] if bundle and rgba else []), f"mutant-{name}.log") if built else None
+            lines = (out / f"mutant-{name}.log").read_text().splitlines() if built else []
+            caught = [line for line in lines if line.startswith("FAIL stamps")]
+            mutants.append({"name": name, "built": built, "exit": rc,
+                            "stamps_failures": len(caught), "first": caught[0] if caught else None,
+                            "killed": bool(built and rc != 0 and caught)})
+        report["mutants"] = {"total": len(mutants), "killed": sum(m["killed"] for m in mutants),
+                             "runs": mutants}
+        assert all(m["built"] for m in mutants), "a mutant did not build"
+        assert all(m["killed"] for m in mutants), \
+            "mutant survived the stamps case: " + ", ".join(m["name"] for m in mutants if not m["killed"])
         report["result"] = "passed"
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"
@@ -200,6 +252,7 @@ def main():
     finally:
         (out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps({"result": report["result"], "checks": report["checks"].get("total"),
+                          "mutants_killed": report.get("mutants", {}).get("killed"),
                           "inputs": report["inputs"]["bundle"]["kind"],
                           "receipt": str(out / "result.json")}))
 

@@ -75,10 +75,11 @@ struct agxw_g17_job_ops {
      * fragment descriptor at each draw (items 59-61). */
     uint32_t flags;
     /* Items 64-70: 0 publishes the TA and fragment records together (as
-     * before). Nonzero publishes the TA record alone, spins until it was
-     * consumed, its end timestamp landed and the firmware wrote its stamp,
-     * stalls this long (at most AGXW_G17_JOB_SPLIT_MAX_US) for the firmware's
-     * TA bookkeeping, then publishes the fragment record. */
+     * before). Nonzero publishes the TA record alone, waits until it was
+     * consumed and its end timestamp landed (not for its stamp: the firmware
+     * writes both stamps only when the pair completes, item 89), stalls this
+     * long (at most AGXW_G17_JOB_SPLIT_MAX_US) for the firmware's TA
+     * bookkeeping, then publishes the fragment record. */
     uint32_t split_delay_us;
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u

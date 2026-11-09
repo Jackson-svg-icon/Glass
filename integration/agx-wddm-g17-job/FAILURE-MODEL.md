@@ -328,9 +328,9 @@ then publishes the fragment record. It is a diagnostic, not a fix.
 
 64. Publish anything for queue 11 (its inner head or its outer record)
     before the TA record has been consumed (outer consumers equal the
-    producer), the TA end timestamp is nonzero, the firmware wrote the TA's
-    stamp (generation x 0x100, trace 0x10a), and the settle has been stalled
-    after that; or let queue 11's head move in the first step.
+    producer), the TA end timestamp is nonzero, and the settle has been
+    stalled after that; or let queue 11's head move in the first step. The
+    TA's stamp is not part of this rule (item 89).
 65. Wait without a bound or without servicing the firmware, or wait with
     Windows sleeps inside the driver (their granularity cost 4.6-43 ms a
     frame on boot 72). The TA wait is part of agxw_g17_job_service (items
@@ -465,6 +465,35 @@ STALL record at 700 ms and 1500 ms with the job's progress.
     stays DRAW_POLL and failed_stage stays 0, so it reads as unfinished.
     Retirement or a fault overwrites the FINAL slot again.
 
+## The split rule waited for a stamp the firmware writes later (0.19.11.0, after boot 97)
+
+Boot 97 (0.19.10.0, render-start A10) submitted generation 1 on the device
+VM with the split on. At 710 ms and 1509 ms the probe showed the TA record
+consumed (outer 3,3,3), the TA pointers at 4, the TA end timestamp landed
+and the scheduler at completed 1, linked 1. The TA's stamp (signals
+STAMPS_A + 10 * 4) was still 0, so the fragment record was never published
+and TDR fired. Commit 1cfc4c3 had added "the firmware wrote the TA's stamp"
+to item 64 after boot 72. Boot 72's 32/32 ran the rule without it. The
+firmware writes both stamps only when the pair completes. Boots 71 and 72
+show [2,0x100,0,0x100,0] only in the final snapshot. Boots 66 and 69 (TA
+retired, fragment stuck) and boot 97 kept them 0. The descriptors and the
+translator were not at fault: the job core writes the stamp targets and
+values after translation (the translator refuses client timestamps), and the
+first submit encodes 0x100 for generation 1, which is what the rule
+expected.
+
+89. Make the fragment record wait for anything the firmware writes only
+    after the fragment ran. The split rule (item 64) is the TA record
+    consumed and the TA end timestamp landed. The stamps are checked only
+    by completion (item 73). Also: let a generation's descriptors name stamp
+    or timestamp words, or a stamp value, other than the ones those checks
+    read, whatever the client's command held. Before each TA record goes
+    out, the core checks this itself and fails closed (ENCODE, detail
+    0x89000000 | stage << 16 | generation, stage 0 TA, 1 fragment). TA +0x8a6/+0x8ae and fragment +0x2140/+0x2148 must point at
+    signals STAMPS_A/B + queue * 4. +0x8b6/+0x2150 must hold generation x
+    0x100, +0x8ba/+0x2154 the queue. TA +0x8fe/+0x906 and fragment
+    +0x2198/+0x21a0 must point at graph TIMESTAMPS and TIMESTAMPS + 8.
+
 ## Replay coverage
 
 `replay.c` drives the production job core against the startup model plus a
@@ -511,8 +540,8 @@ firmware model and injects one fault per case. Item -> case:
 | 61 | happy path: both words read 0, descriptors byte-identical to the independent encoding |
 | 62, 63 | every fault: the live snapshot holds the listed registers read while both CPUs ran (RUN set), once; happy path and refusals: no live read |
 | 48 | after a job fault: registers read with the guard passed; CPU still busy after the stop: nothing past the ASC status read |
-| 64, 66, 67 | split: model checks at the TA doorbell queue 11's head unmoved, producer +1 and the TA record equal to the paired one; at the fragment doorbell the TA retired and the delay serviced, then the full paired checks (head moved early, no wait, no settle: mutation runs caught) |
-| 65 | split: TA never retires: bounded at generation 1's 200000 service calls, tag 'ST', post-mortem, no fragment doorbell; recovery while waiting fails closed before the fragment record; no short sleeps, settle stalled; TA retired but never stamped: no fragment record |
+| 64, 66, 67 | split: model checks at the TA doorbell queue 11's head unmoved, producer +1 and the TA record equal to the paired one; at the fragment doorbell the TA retired (not stamped: the model stamps with the pair, item 89) and the delay serviced, then the full paired checks (head moved early, no wait, no settle: mutation runs caught) |
+| 65 | split: TA never retires: bounded at generation 1's 200000 service calls, tag 'ST', post-mortem, no fragment doorbell; recovery while waiting fails closed before the fragment record; no short sleeps, settle stalled |
 | 68, 70 | split: trace version 2 and every generation record keep delay, polls, TA end and both counters; generations 2..4 split the same way |
 | 69 | split settle 1 us runs as 1 us, 1 s is capped at 2 ms; off by default (every paired case unchanged) |
 | 71, 72 | wddm: submit returns with only the TA record out and no sleep; a second submit in flight is refused with nothing written; service publishes the fragment after the TA rule (both records at submit despite split: mutation run caught) |
@@ -530,6 +559,7 @@ firmware model and injects one fault per case. Item -> case:
 | 78-83 | device vm: open + generation 1 + generation 2 from a submitted command draw the Linux J813 image into the client's pages; every own-VM case unchanged |
 | 86 | device vm: the open's recorded `ops.allocate` sequence equals `agxw_g17_job_memory_plan` for the prewarm geometry, count and bytes equal the trace's (a wrong purpose in the plan is caught: mutation run); the plan is written to `memory-plan.txt` |
 | 87 | pooled open: a pool from the plan with one USC block and the job list unmade serves 39 blocks, 2 go live, none is left ready or handed out twice; with `AGXW_G17_JOB_ZEROED` generation 1 still draws the Linux J813 image |
-| 88 | device vm, split: at submit the probe sees only the TA record out (producer 3, consumers 2), nothing stamped, and leaves the job byte-identical; once the fragment record is out, the TA stamped and timed; at retirement every retirement condition, the render-start A9 "done" detail 0x040404444444a8f3, and the FINAL snapshot refreshed |
+| 88 | device vm, split: at submit the probe sees only the TA record out (producer 3, consumers 2), nothing stamped, and leaves the job byte-identical; once the fragment record is out, the TA timed and not yet stamped; at retirement every retirement condition, the render-start A9 "done" detail 0x040404444444a8f3, and the FINAL snapshot refreshed |
+| 89 | stamps (device VM, the translated M5 payload, split with a 1000 us settle, first two submits): at each submit the published descriptors name signals STAMPS_A + 10/11 * 4 with generation x 0x100 (0x100, then 0x200 after re-translating) and the TA end at TIMESTAMPS + 8, and the probe expects that value; the model then retires the TA as boot 97 showed (outer at the head, TA pointers moved, TA end landed, scheduler 1/1, stamps still the previous generation's; for generation 1 the probe packs to boot 97's detail 0x030303444111922c); the very next service call publishes the fragment record; completion reads the stamps the model wrote through the descriptors' own targets and values. `run.py` mutation runs, each failing this case: the stamp wait restored (stalls at 200000 polls with the TA retired, boot 97's shape), the first submit encoding generation 0's stamp (caught by the core check, and with it disabled by completion), the TA end timestamp moved (with the core check disabled: the split rule never holds) |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |

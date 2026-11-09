@@ -508,8 +508,10 @@ returning success. dxgkrnl then abandoned the adapter.
     - `STALL` with PENDING: the GPU has not retired it. The detail shows
       how far it got:
       - consumers behind the producer: the records were not taken;
-      - TA stamp 0: the TA pass did not finish;
-      - TA stamped, fragment not: the fragment pass is stuck;
+      - TA end timestamp 0: the TA pass did not finish (not the TA stamp:
+        the firmware writes both stamps only with the pair, A10);
+      - TA timed, phase 2, fragment pointers not at the head: the fragment
+        pass is stuck;
       - completed < 2 or a signalled bit missing: the firmware scheduler
         did not finish or signal.
     - `STALL` with RETIRED: the GPU retired it and Windows was not told.
@@ -529,6 +531,51 @@ returning success. dxgkrnl then abandoned the adapter.
   - Residual: the poll writes the STALL records itself, so a poll that
     never runs leaves only the missing first-pass record. A TDR before
     700 ms leaves only the first-pass record.
+- **A10. The split publish waits for a TA stamp that only comes with the
+  pair (boot 97, 0.19.10.0).** The submit went fine: `JOB_OPEN` 4.7 ms with
+  41 pool hits, then `JOB_SUBMIT` generation 0 (the last retired), fence 2,
+  which publishes generation 1.
+  - The A9 probe answered:
+    - first pass: phase TA, outer 2,2,3, nothing landed;
+    - 710 ms and 1509 ms (66 and 161 polls): outer 3,3,3, TA pointers
+      4,4,4, fragment pointers 1,1,1, TA end landed, scheduler completed 1
+      and linked 1, both stamps 0, signalled 0. The job trace agrees:
+      split_polls 161, split_ta_end 0, progress [2,0,0,0,0] in every
+      snapshot.
+  - The TA ran; the fragment record was never published. So no fence
+    retired, TDR fired at 2 s, and Windows then bugchecked.
+  - Cause: `split_ready` (core/agxw_g17_job.c) also required signals
+    STAMPS_A + 10 * 4 == generation * 0x100. Commit 1cfc4c3 added that
+    after boot 72, which had proven the split 32/32 without it. The firmware
+    writes both stamps only when the pair completes:
+    - boots 71 and 72 show [2,0x100,0,0x100,0] only in the final snapshot;
+    - boots 66 and 69 (TA retired, fragment stuck) kept them 0;
+    - boot 97 kept them 0 for 1.5 s.
+    The wait was a deadlock. The WDDM path splits by default (1000 us), so
+    the earlier TDRs after `JOB_SUBMIT` (boots 90-95, no probe) fit the same
+    cause.
+  - Not the cause:
+    - The client's payload. The translator refuses client timestamps; the
+      job core writes the stamp and timestamp targets and values after
+      translation.
+    - The first submit's value. It encodes 0x100 for generation 1, which
+      is what the rule expected.
+    - The prior_vdm/prior_cdm offsets. They are parsed at 0x100/0x108 and
+      never used.
+    - `split_ta_end`. It is written only when the rule holds, so 0 means
+      "never held", from the same word the probe reads (graph TIMESTAMPS +
+      8).
+  - Fix (0.19.11.0, job item 89): the rule is boot 72's again (TA record
+    consumed, TA end landed); completion still requires both stamps. Before
+    each TA record goes out the core verifies that the descriptors name
+    exactly the stamp words, value and timestamps the checks read (ENCODE
+    otherwise).
+  - Offline: the job replay's firmware model now stamps only with the pair.
+    A device-VM case submits the translated payload twice, and run.py
+    mutants (the stamp wait restored, a generation-0 stamp, a moved TA end)
+    must fail it.
+  - Next boot: `SERVICE` / `OK` and no `STALL` for fence 2; a `NOTIFY` for
+    it. If it still stalls, check the TA end bit and the fragment pointers.
 
 How to read a start failure: Microsoft-Windows-DxgKrnl-Admin event 549
 gives the stage and NTSTATUS. A DxgKrnl ETW session around the restart

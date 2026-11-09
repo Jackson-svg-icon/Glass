@@ -79,9 +79,8 @@ struct jknobs
         recovery_draw, crash_draw, corrupt_cursor_draw, no_c00, no_report, stale_c00,
         wrong_stamps, linked_stuck, list_not_empty, fragment_stuck, wrong_pixels, off_by_one,
         table_fail, pb_slot_busy, alloc_fail_at, many_traces, recovery_next,
-        /* Items 64-70: split publication; the TA never retires; recovery while waiting;
-         * the TA retires but the firmware never stamps it. */
-        split, split_ta_never, split_recovery_wait, split_no_ta_stamp;
+        /* Items 64-70: split publication; the TA never retires; recovery while waiting. */
+        split, split_ta_never, split_recovery_wait;
 };
 static struct
 {
@@ -812,21 +811,26 @@ static void fw_split_ta(uint32_t gen)
     jm.ta_done = 0;
     jm.ta_countdown = jm.k.split_ta_never ? 0 : 5;
 }
+/* Item 89: a retired TA as boots 66, 69 and 97 left it. The record is consumed,
+ * the TA pointers reach the head, both timestamps land where the TA descriptor
+ * says (+0x8fe/+0x906), and the scheduler reads completed 1, linked 1. No stamp:
+ * the firmware writes both stamps only with the pair (fw_stamp_pair). */
 static void fw_split_ta_done(void)
 {
-    const uint32_t gen = jm.generation, producer = (2u * gen + 1u) % 256u;
+    const uint32_t gen = jm.generation, producer = (2u * gen + 1u) % 256u, head = 1u + 3u * gen;
     if (jm.k.split_recovery_wait)
     {
         report(0, 0, 4);
         return;
     }
-    kput64(X_JOB_HIGH + 0x38000, X_TA_START + gen);
-    kput64(X_JOB_HIGH + 0x38008, X_TA_END + gen);
+    kput64(k64(X_JOB_HIGH + 0x8fe), X_TA_START + gen);
+    kput64(k64(X_JOB_HIGH + 0x906), X_TA_END + gen);
     kput32(PRIVATE_VA + 0x240, producer);
     kput32(PRIVATE_VA + 0x250, producer);
-    /* Trace 0x10a: the firmware writes the TA's stamp once it processed the TA. */
-    if (!jm.k.split_no_ta_stamp)
-        kput32(X_SIGNALS + 0x4000 + 40, jm.k.wrong_stamps ? gen * 0x100u + 0x100u : gen * 0x100u);
+    kput32(X_QUEUE_HIGH + 0x4000, head);
+    kput32(X_QUEUE_HIGH + 0x4000 + 0x30, head);
+    kput32(X_JOB_HIGH + 0x8000 + 0xc, 1);
+    kput32(X_JOB_HIGH + 0x8000 + 0x94, 1);
     jm.ta_done = 1;
     jm.ta_done_stalled_us = jm.stalled_us;
 }
@@ -834,8 +838,8 @@ static void fw_split_fragment(uint32_t gen)
 {
     const uint64_t need = job_ops.split_delay_us > AGXW_G17_JOB_SPLIT_MAX_US ? AGXW_G17_JOB_SPLIT_MAX_US
                                                                             : job_ops.split_delay_us;
-    expect(jm.split_phase == 1 && jm.ta_done && k32(X_SIGNALS + 0x4000 + 40) == gen * 0x100u,
-           "split generation %u: the fragment record only after the TA retired and was stamped (item 64)", gen);
+    expect(jm.split_phase == 1 && jm.ta_done,
+           "split generation %u: the fragment record only after the TA retired (item 64)", gen);
     expect(jm.stalled_us - jm.ta_done_stalled_us >= need,
            "split generation %u: %llu us settle after the TA retired (item 64, got %llu)", gen,
            (unsigned long long)need, (unsigned long long)(jm.stalled_us - jm.ta_done_stalled_us));
@@ -878,11 +882,11 @@ static void fw_check_next(uint32_t gen)
                k64(X_JOB_HIGH + 0x4000 + 0x2160) == ((UINT64_C(1) << 40) | gen),
            "generation %u: per-generation TA/fragment stamp fields as Linux", gen);
     expect(k64(X_JOB_HIGH + 0x8000) == X_SIGNALS && k32(X_JOB_HIGH + 0x8010) == 0x50 &&
-               k32(X_JOB_HIGH + 0x800c) == 0 &&
+               k32(X_JOB_HIGH + 0x800c) == (jm.k.split ? 1u : 0u) &&
                (jm.k.split ? k64(X_JOB_HIGH + 0x38008) == X_TA_END + gen
                            : k64(X_JOB_HIGH + 0x38000) == 0 && k64(X_JOB_HIGH + 0x38008) == 0),
            "generation %u: scheduler cleared and re-armed, timestamps %s", gen,
-           jm.k.split ? "the TA's (split)" : "zero");
+           jm.k.split ? "the TA's, completed 1 (split)" : "zero");
     if (jm.gen1_saved && xread(0, X_JOB_HIGH, g, sizeof(g)) == 0)
     {
         static uint8_t first[0x8000];
@@ -891,10 +895,8 @@ static void fw_check_next(uint32_t gen)
         mask_stamps(g);
         expect(!memcmp(first, g, sizeof(g)), "generation %u: descriptors restored from generation 1", gen);
     }
-    expect(k32(X_SIGNALS + 0x4000 + 40) == (jm.k.split ? stamp : stamp - 0x100) &&
-               k32(X_SIGNALS + 0x4000 + 44) == stamp - 0x100,
-           "generation %u: stamps only from firmware (TA %s, fragment previous)", gen,
-           jm.k.split ? "already stamped by the split wait" : "previous");
+    expect(k32(X_SIGNALS + 0x4000 + 40) == stamp - 0x100 && k32(X_SIGNALS + 0x4000 + 44) == stamp - 0x100,
+           "generation %u: stamps only from firmware, both still the previous generation's (item 89)", gen);
     for (int i = 0; i < 16; i++)
         a5 &= region_is(X_CTX, X_PIXELS + (uint64_t)i * PAGE, PAGE, 0xa5);
     if (jm.no_refill)
@@ -928,10 +930,19 @@ static void write_pixels(void)
     free(img);
 }
 
+/* Both stamps land with the pair, through the descriptors' own words: TA
+ * +0x8a6 (where) / +0x8b6 (value), fragment +0x2140 / +0x2150 (item 89). */
+static void fw_stamp_pair(void)
+{
+    const uint32_t ta = k32(X_JOB_HIGH + 0x8b6), fragment = k32(X_JOB_HIGH + 0x4000 + 0x2150);
+    kput32(k64(X_JOB_HIGH + 0x8a6), jm.k.wrong_stamps ? ta + 0x100u : ta);
+    kput32(k64(X_JOB_HIGH + 0x4000 + 0x2140), jm.k.wrong_stamps ? fragment + 0x100u : fragment);
+}
+
 static void fw_draw_complete(void)
 {
     const uint32_t gen = jm.generation ? jm.generation : 1u;
-    const uint32_t head = 1u + 3u * gen, outer = (2u + 2u * gen) % 256u, stamp = gen * 0x100u;
+    const uint32_t head = 1u + 3u * gen, outer = (2u + 2u * gen) % 256u;
     if (jm.k.recovery_draw || (jm.k.recovery_next && gen >= 2u))
     {
         report(0, 0, 4);
@@ -958,8 +969,7 @@ static void fw_draw_complete(void)
         }
     kput32(PRIVATE_VA + 0x240, outer);
     kput32(PRIVATE_VA + 0x250, outer);
-    kput32(X_SIGNALS + 0x4000 + 40, jm.k.wrong_stamps ? stamp + 0x100 : stamp);
-    kput32(X_SIGNALS + 0x4000 + 44, jm.k.wrong_stamps ? stamp + 0x100 : stamp);
+    fw_stamp_pair();
     kput32(X_JOB_HIGH + 0x8000 + 0xc, 2);
     if (!jm.k.linked_stuck)
         kput32(X_JOB_HIGH + 0x8000 + 0x94, 0);
@@ -1966,10 +1976,6 @@ int main(int argc, char **argv)
     check(job->trace.split_polls == 200000 && (job->trace.detail >> 48) == 0x5354 && jm.doorbells == 2 &&
               jm.split_ta_doorbells == 1 && job->generations[0].split_polls == 200000,
           "split: TA never retires: bounded at generation 1's 200000 service steps, tag 'ST', no fragment doorbell (item 65)");
-    fault_case("split: TA retires but is never stamped", ((struct jknobs){.split = 1, .split_no_ta_stamp = 1}),
-               AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_STAGE_DRAW_POLL);
-    check((job->trace.detail >> 48) == 0x5354 && jm.doorbells == 2 && job->trace.split_ta_end == 0,
-          "split: no TA stamp: the fragment record is never published (item 64)");
     fault_case("split: recovery while waiting for the TA", ((struct jknobs){.split = 1, .split_recovery_wait = 1}), AGXW_G17_JOB_ERR_FIRMWARE,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
     check(jm.doorbells == 2 && boot->report_log.first_recovery != AGXW_G17_REPORT_NONE,
@@ -2170,10 +2176,11 @@ int main(int argc, char **argv)
                 }
             check(fragment_seen && at_fragment.phase == AGXW_G17_JOB_PHASE_DRAW &&
                       at_fragment.outer_head == 4 && at_fragment.outer[2] == 4 &&
-                      at_fragment.ta_stamp == 0x100 && at_fragment.ta_end != 0 &&
-                      at_fragment.polls >= 1 &&
-                      ((agxw_g17_ddi_stall_detail(&at_fragment) >> 5) & 0x5u) == 0x5u,
-                  "device vm: once the fragment record is out the probe sees the TA stamped and timed (item 88)");
+                      at_fragment.ta_stamp == 0 && at_fragment.ta_end != 0 &&
+                      at_fragment.completed == 1 && at_fragment.polls >= 1 &&
+                      ((agxw_g17_ddi_stall_detail(&at_fragment) >> 5) & 0x5u) == 0x1u,
+                  "device vm: once the fragment record is out the probe sees the TA timed, not yet stamped "
+                  "(the stamps come with the pair, items 88, 89)");
             /* Retirement wrote the FINAL snapshot; clear it so the refresh shows. */
             memset(job->trace.outer[AGXW_G17_JOB_SNAP_FINAL], 0, sizeof(job->trace.outer[0]));
             job->trace.scheduler[0] = 0;
@@ -2218,6 +2225,108 @@ int main(int argc, char **argv)
         }
         free(img);
         jm.running = 0;
+    }
+    {
+        /* Item 89 (render-start A10, boot 97): the WDDM device-VM submit of the
+         * translated M5 render payload, split with the submit path's 1000 us
+         * settle, for the first two submits (job generation 0 -> 1, then
+         * 1 -> 2 re-translating the command). The model stamps as the hardware
+         * did: the TA end timestamp when the TA retires, both stamps only with
+         * the pair, each through the descriptor's own target and value. The
+         * split rule must hold for a retired TA that is not stamped yet, and
+         * completion must read exactly what the descriptors had written. */
+        struct jknobs k89 = {.split = 1};
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_vm vm;
+        uint64_t ttb0 = 0, ttb1 = 0, tag = 0;
+        int r;
+        triangle_uapi(&cmd);
+        job_ops.split_delay_us = 1000;
+        check(start(&k89, NULL) == 0 && boot->running && device_vm(&ttb0, &ttb1, 0, 0) == 0,
+              "stamps: startup reached RUNNING, client pages mapped in a 42/42 VM");
+        vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
+        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
+        if (r == 0)
+            r = agxw_g17_boot_publish_context(boot, X_CTX, ttb0, ttb1);
+        check(r == 0 && job->published && job->external_vm,
+              "stamps: device-VM open from the translated M5 payload, TTBAT[5] published by the owner (got %d)", r);
+        for (uint32_t submit = 0, go = r == 0; go && submit < 2u; submit++)
+        {
+            const uint32_t gen = submit + 1u, want = gen * 0x100u, prev = want - 0x100u;
+            const uint32_t outer_head = 2u * gen + 1u, head = 1u + 3u * gen;
+            struct agxw_g17_stall_progress at_submit, at_ta, done;
+            uint64_t ta_at, ta_end_at, fragment_at, written_end = 0;
+            uint32_t ta_value, fragment_value, ta_polls = 0;
+            int seen = 0, d0 = jm.doorbells;
+            memset(&at_ta, 0, sizeof(at_ta));
+            jm.no_refill = submit != 0u; /* item 77: no expectation in the WDDM path */
+            r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0x890u + submit, NULL);
+            agxw_g17_job_stall_progress(job, 0, &at_submit);
+            /* What the published TA record tells the firmware. */
+            ta_at = k64(X_JOB_HIGH + 0x8a6), ta_value = k32(X_JOB_HIGH + 0x8b6);
+            ta_end_at = k64(X_JOB_HIGH + 0x906);
+            fragment_at = k64(X_JOB_HIGH + 0x4000 + 0x2140);
+            fragment_value = k32(X_JOB_HIGH + 0x4000 + 0x2150);
+            check(r == 0 && job->generation == submit && at_submit.generation == gen &&
+                      at_submit.phase == AGXW_G17_JOB_PHASE_TA && jm.doorbells == d0 + 1 &&
+                      ta_at == X_SIGNALS + 0x4000 + 40 && fragment_at == X_SIGNALS + 0x4000 + 44 &&
+                      ta_end_at == X_JOB_HIGH + 0x38008 && ta_value == want && fragment_value == want &&
+                      at_submit.expected_stamp == want,
+                  "stamps, submit %u (job generation %u -> %u): the descriptors stamp 0x%x/0x%x into signals "
+                  "STAMPS_A + 10/11 * 4 and time the TA end at graph TIMESTAMPS + 8, the words the split rule "
+                  "and completion read, and the value they expect (0x%x)",
+                  submit + 1u, submit, gen, ta_value, fragment_value, at_submit.expected_stamp);
+            for (;;)
+            {
+                /* After each 1 ms tick, before the service call that would act on it. */
+                if (!seen && jm.ta_done && job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+                {
+                    seen = 1;
+                    ta_polls = job->inflight_polls;
+                    written_end = k64(ta_end_at);
+                    agxw_g17_job_stall_progress(job, 0, &at_ta);
+                }
+                r = agxw_g17_job_service(job, &tag);
+                if (r != AGXW_G17_JOB_SERVICE_PENDING)
+                    break;
+                agxw_g17_boot_sleep(boot, 1000);
+            }
+            check(seen && at_ta.phase == AGXW_G17_JOB_PHASE_TA && at_ta.generation == gen &&
+                      at_ta.outer[0] == outer_head && at_ta.outer[1] == outer_head &&
+                      at_ta.outer[2] == outer_head && at_ta.inner[0] == head && at_ta.inner[1] == head &&
+                      at_ta.inner[2] == head && at_ta.inner[3] == head - 3u && at_ta.inner[4] == head - 3u &&
+                      at_ta.inner[5] == head - 3u && written_end == X_TA_END + gen &&
+                      at_ta.ta_end == written_end && at_ta.completed == 1 && at_ta.linked == 1 &&
+                      at_ta.ta_stamp == prev && at_ta.fragment_stamp == prev && (at_ta.signalled & 0xc00) == 0,
+                  "stamps, submit %u: the TA retired as boot 97 saw it (outer %u, TA pointers %u, fragment %u, "
+                  "TA end landed, scheduler 1/1, TA stamp still 0x%x, not 0x%x)",
+                  submit + 1u, outer_head, head, head - 3u, prev, want);
+            if (gen == 1u)
+                check(seen && agxw_g17_ddi_stall_detail(&at_ta) == UINT64_C(0x030303444111922c),
+                      "stamps: that probe packs to boot 97's 710/1509 ms STALL detail 0x030303444111922c "
+                      "(got 0x%016llx)", (unsigned long long)agxw_g17_ddi_stall_detail(&at_ta));
+            check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x890u + submit && job->generation == gen &&
+                      jm.doorbells == d0 + 2 && job->generations[submit].generation == gen &&
+                      job->generations[submit].split_polls == ta_polls + 1u &&
+                      job->generations[submit].split_ta_end == written_end && m.violations == 0,
+                  "stamps, submit %u: the next service call met the split rule without the TA stamp and "
+                  "published the fragment record; the pair retired (got %d, split polls %u after %u)",
+                  submit + 1u, r, job->generations[submit].split_polls, ta_polls);
+            agxw_g17_job_stall_progress(job, 0, &done);
+            check(done.generation == gen && done.expected_stamp == want && done.ta_stamp == ta_value &&
+                      done.fragment_stamp == fragment_value && k32(ta_at) == ta_value &&
+                      k32(fragment_at) == fragment_value && done.completed == 2 && done.linked == 0 &&
+                      (done.signalled & 0xc00) == 0xc00,
+                  "stamps, submit %u: completion read 0x%x/0x%x, the value the descriptors made the firmware "
+                  "write at their own targets", submit + 1u, done.ta_stamp, done.fragment_stamp);
+            go = r == AGXW_G17_JOB_SERVICE_RETIRED;
+        }
+        jm.no_refill = 0;
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && job->generation == 2 && !job->faulted && !boot->faulted &&
+                  boot->running && m.violations == 0,
+              "stamps: both submits retired on the device VM, no fault, no model violation (item 89)");
+        jm.running = 0;
+        job_ops.split_delay_us = 0;
     }
     {
         /* Item 87: the WDDM prewarm's pool serves the open. One USC block and

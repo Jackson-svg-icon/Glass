@@ -923,6 +923,28 @@ static int encode_descriptors(struct agxw_g17_job *j, uint8_t *out)
     return 0;
 }
 
+/* Item 89: before a generation's TA record goes out, the descriptors make
+ * the firmware stamp generation x 0x100 into this job's STAMPS_A/B slots for
+ * queues 10 and 11 (what completion reads, item 73) and time both stages
+ * into this job's TIMESTAMPS (what the split rule reads, item 64), whatever
+ * the client's command held. */
+static int owned_stamps(struct agxw_g17_job *j, uint32_t generation)
+{
+    const uint8_t *g = j->graph.cpu;
+    const uint32_t stamp = generation * 0x100u;
+    for (unsigned s = 0; s < 2u; s++)
+    {
+        const size_t at = s ? FRAGMENT + 0x2140u : TA + 0x8a6u;
+        const size_t times = s ? FRAGMENT + 0x2198u : TA + 0x8feu;
+        if (get64(g, at) != SIGNALS_HIGH + STAMPS_A + (uint64_t)queue_ids[s] * 4u ||
+            get64(g, at + 8u) != SIGNALS_HIGH + STAMPS_B + (uint64_t)queue_ids[s] * 4u ||
+            get32(g, at + 0x10u) != stamp || get32(g, at + 0x14u) != queue_ids[s] ||
+            get64(g, times) != JOB_HIGH + TIMESTAMPS || get64(g, times + 8u) != JOB_HIGH + TIMESTAMPS + 8u)
+            return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0x89000000u | (s << 16) | (generation & 0xffffu));
+    }
+    return 0;
+}
+
 static int build_job_graph(struct agxw_g17_job *j)
 {
     struct agxw_kernel_uat_mapper *kernel = &j->boot->mapper;
@@ -1402,6 +1424,8 @@ static int publish(struct agxw_g17_job *j)
                          t->inner[AGXW_G17_JOB_SNAP_BEFORE_DRAW]) | 2u);
     if (!installed(j))
         return fail(j, AGXW_G17_JOB_ERR_BUSY, 0x1257u);
+    if ((status = owned_stamps(j, 1)) != 0)
+        return status;
     j->boot->signalled[0] = j->boot->signalled[1] = 0;
     /* M5ExecutionContext::publish: TTBAT[5] under the handoff lock, then TLBI. */
     status = j->external_vm ? 0 /* item 80: the owner published it */
@@ -1780,17 +1804,20 @@ static int publish_next_draw(struct agxw_g17_job *j, uint32_t generation)
 }
 
 
-/* Item 64 as one non-blocking check: TA record consumed, TA end timestamp
- * landed, the firmware wrote the TA's stamp. */
-static int split_ready(struct agxw_g17_job *j, uint32_t generation, uint64_t *ta_end)
+/* Item 64 as one non-blocking check: TA record consumed and TA end timestamp
+ * landed, the rule boot 72 ran 32/32. Item 89: never the TA's stamp. The
+ * firmware writes STAMPS_A[10] only with the pair's completion (boots 71/72:
+ * [2,0x100,0,0x100,0] at the end; boots 66/69, and 97 for 1.5 s, kept it 0
+ * with the TA retired and the scheduler at 1/1), so waiting for it before
+ * the fragment record deadlocks. Completion checks it (item 73). */
+static int split_ready(struct agxw_g17_job *j, uint64_t *ta_end)
 {
     uint32_t outer[3];
     uint64_t end;
     read_outer(j, outer);
     barrier(j);
     end = get64(j->graph.cpu, TIMESTAMPS + 8u);
-    if (!same3(outer, j->outer_head) || end == 0u ||
-        get32(j->signals.cpu, STAMPS_A + queue_ids[0] * 4u) != generation * 0x100u)
+    if (!same3(outer, j->outer_head) || end == 0u)
         return 0;
     *ta_end = end;
     return 1;
@@ -1903,6 +1930,8 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         memcpy(j->descriptor_template, graph, SCHEDULER);
     }
     rebuild_frame(j, generation);
+    if ((status = owned_stamps(j, generation)) != 0)
+        goto failed;
     memset(j->rgba, 0, sizeof(j->rgba));
     j->trace.oracle_passed = j->trace.output_matches = 0;
     if (expect != NULL)
@@ -1981,7 +2010,7 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
     {
         /* Item 72: the fragment record once the TA retired, then the settle. */
         const uint16_t head = (uint16_t)agxw_g17_graphics_pointer_head(generation);
-        if (!split_ready(j, generation, &g->split_ta_end))
+        if (!split_ready(j, &g->split_ta_end))
         {
             g->split_polls = j->inflight_polls;
             if (generation == 1u)
