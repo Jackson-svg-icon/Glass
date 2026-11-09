@@ -4162,6 +4162,11 @@ typedef struct _AGXW_PROCESS {
      * epoch. UINT64_MAX retires certification for the process instead of
      * wrapping to an old certificate value. */
     ULONG64 DirectBindingMutationGeneration;
+    /* G17 render (security fix 1a): the driver range's per-process VA
+     * reservation (AGXW_G17_RESERVATION_*) and what dxgkrnl returned. */
+    LONG G17Reservation;
+    NTSTATUS G17ReservationStatus;
+    uint64_t G17ReservedBase;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
 struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
@@ -4408,6 +4413,21 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart);
 NTSTATUS AgxwG17RenderLeaseShadowPage(PAGXW_ADAPTER Adapter, uint64_t *Physical,
                                       PVOID *CpuAddress);
 VOID AgxwG17RenderShadowReleased(PAGXW_ADAPTER Adapter);
+/* Security fix 1 (FAILURE-MODEL.md F1). Paging path, DeviceLock held:
+ * re-assert driver mappings after VidMm changed a non-leaf table of Process,
+ * and journal VidMm leaf writes that were kept out of the driver range. */
+VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, UINT Level);
+VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skipped,
+                               ULONG ValidSkipped, ULONGLONG FirstVa);
+/* AppleAgxWddmProcess.c: the per-process DxgkCbReserveGpuVirtualAddressRange
+ * of the driver range (fix 1a), and whether a process's page tables are
+ * guarded (a non-system process on a G17 adapter). DeviceLock held. */
+#define AGXW_G17_RESERVATION_NONE 0
+#define AGXW_G17_RESERVATION_OK 1
+#define AGXW_G17_RESERVATION_FAILED 2
+#define AGXW_G17_RESERVATION_UNAVAILABLE 3
+LONG AgxwG17RenderProcessReservationLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
+BOOLEAN AgxwG17RenderGuardedProcessLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
 /* AppleAgxWddmMemory.c: the allocation transaction pool without AGBP. */
 NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
 /* AppleAgxWddmCompletion.c: arm the 2 ms poll for G17 work. */

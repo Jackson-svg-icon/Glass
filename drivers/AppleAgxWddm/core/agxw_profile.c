@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include <stddef.h>
 #include "agxw_profile.h"
 #include "agxw_contract.h"
 #include "agxw_vm.h"
@@ -142,4 +143,37 @@ int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *pro
             return -1;
     }
     return 0;
+}
+
+int agxw_profile_driver_reservation(const struct agxw_hardware_profile *profile,
+                                    uint64_t leaf_coverage, uint64_t *base,
+                                    uint64_t *size)
+{
+    uint64_t first, end;
+
+    if (base != NULL)
+        *base = 0;
+    if (size != NULL)
+        *size = 0;
+    if (!agxw_profile_valid(profile) || profile->id != AGXW_PROFILE_J813 || base == NULL ||
+        size == NULL || leaf_coverage == 0u || (leaf_coverage & (leaf_coverage - 1u)) != 0u ||
+        profile->private_start > UINT64_MAX - (leaf_coverage - 1u))
+        return -1;
+    first = (profile->private_start + leaf_coverage - 1u) & ~(leaf_coverage - 1u);
+    end = profile->private_end & ~(leaf_coverage - 1u);
+    if (first >= end)
+        return -1;
+    *base = first;
+    *size = end - first;
+    return 0;
+}
+
+uint64_t agxw_profile_context_private_detail(const struct agxw_context_private *ctx,
+                                             uint32_t blob_size)
+{
+    if (ctx == NULL ||
+        blob_size < offsetof(struct agxw_context_private, usc_exec_base) + sizeof(uint64_t))
+        return ((uint64_t)AGXW_PROFILE_DETAIL_SHORT_BLOB << 56) | blob_size;
+    return ((uint64_t)AGXW_PROFILE_DETAIL_USC_BASE << 56) |
+           (ctx->usc_exec_base & UINT64_C(0x00ffffffffffffff));
 }

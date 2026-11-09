@@ -682,10 +682,39 @@ int agxw_update_page_table_span_64k(uint32_t start_index, uint32_t count,
     return 0;
 }
 
+static int agxw_leaf_update_va_validate_width(uint64_t first_pte_virtual_address,
+                                              uint32_t count,
+                                              uint64_t logical_page_size,
+                                              uint8_t partial_initial_clear,
+                                              uint32_t va_bits);
+
 int agxw_leaf_update_va_validate(uint64_t first_pte_virtual_address,
                                  uint32_t count,
                                  uint64_t logical_page_size,
                                  uint8_t partial_initial_clear)
+{
+    return agxw_leaf_update_va_validate_width(
+        first_pte_virtual_address, count, logical_page_size,
+        partial_initial_clear, AGXW_VA_BITS);
+}
+
+int agxw_leaf_update_va_validate_bits(uint64_t first_pte_virtual_address,
+                                      uint32_t count, uint64_t logical_page_size,
+                                      uint8_t partial_initial_clear, uint32_t va_bits)
+{
+    if (va_bits < AGXW_VA_BITS || va_bits > 48u) {
+        return -1;
+    }
+    return agxw_leaf_update_va_validate_width(
+        first_pte_virtual_address, count, logical_page_size,
+        partial_initial_clear, va_bits);
+}
+
+static int agxw_leaf_update_va_validate_width(uint64_t first_pte_virtual_address,
+                                              uint32_t count,
+                                              uint64_t logical_page_size,
+                                              uint8_t partial_initial_clear,
+                                              uint32_t va_bits)
 {
     uint64_t alignment;
     uint64_t length;
@@ -717,8 +746,8 @@ int agxw_leaf_update_va_validate(uint64_t first_pte_virtual_address,
      * paging-process scratch range is therefore intentionally not constrained
      * by the user GPU VA width in this one case. */
     if (!partial_initial_clear &&
-        (first_pte_virtual_address >= (UINT64_C(1) << AGXW_VA_BITS) ||
-         length > (UINT64_C(1) << AGXW_VA_BITS) -
+        (first_pte_virtual_address >= (UINT64_C(1) << va_bits) ||
+         length > (UINT64_C(1) << va_bits) -
                       first_pte_virtual_address)) {
         return -1;
     }
@@ -761,5 +790,54 @@ int agxw_initial_table_leaf_span(uint32_t page_table_level,
     if (output_count_out != NULL) {
         *output_count_out = 1u;
     }
+    return 0;
+}
+
+int agxw_leaf_update_driver_span(uint64_t first_pte_va, uint32_t start_index,
+                                 uint64_t logical_page_size, uint32_t destination_index,
+                                 uint32_t output_count, uint64_t range_start,
+                                 uint64_t range_end, uint32_t *skip_first,
+                                 uint32_t *skip_count)
+{
+    const uint64_t native = AGXW_PAGE_SIZE;
+    const uint32_t entries = 1u << AGXW_PT_INDEX_BITS;
+    uint64_t back, base, va0, va_end, lo, hi;
+
+    if (skip_first != NULL) {
+        *skip_first = 0u;
+    }
+    if (skip_count != NULL) {
+        *skip_count = 0u;
+    }
+    if (skip_first == NULL || skip_count == NULL ||
+        (logical_page_size != AGXW_WDDM_PAGE_SIZE &&
+         logical_page_size != AGXW_WDDM_LARGE_PAGE_SIZE) ||
+        range_start >= range_end || output_count == 0u ||
+        output_count > entries || destination_index > entries - output_count ||
+        start_index >= (entries * (uint32_t)(native / AGXW_WDDM_PAGE_SIZE))) {
+        return -1;
+    }
+    back = (uint64_t)start_index * logical_page_size;
+    if (back > first_pte_va) {
+        return -1;
+    }
+    base = first_pte_va - back;
+    /* A leaf table covers 2048 native pages: its base is that aligned. */
+    if ((base & ((uint64_t)entries * native - 1u)) != 0u) {
+        return -1;
+    }
+    va0 = base + (uint64_t)destination_index * native;
+    va_end = va0 + (uint64_t)output_count * native;
+    if (va0 < base || va_end < va0) {
+        return -1;
+    }
+    lo = va0 > range_start ? va0 : range_start;
+    hi = va_end < range_end ? va_end : range_end;
+    if (lo >= hi) {
+        return 0;
+    }
+    /* Any native entry that overlaps the range is skipped. */
+    *skip_first = (uint32_t)((lo - va0) / native);
+    *skip_count = (uint32_t)((hi - va0 + native - 1u) / native) - *skip_first;
     return 0;
 }

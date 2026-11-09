@@ -20,9 +20,63 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "agxw_g17_boot.h"
 
 #define AGXW_PROCESS_POOL_TAG 'PXGA'
 #define AGXW_PROCESS_SUPPORTED_FLAGS 0x3u
+#define AGXW_PROCESS_FLAG_SYSTEM 0x1u /* DXGK_CREATEPROCESSFLAGS.SystemProcess */
+
+/* Security fix 1a (FAILURE-MODEL.md F1). The G14 backend reserves nothing
+ * with dxgkrnl (DRIVERCAPS internal VA range 0/0, AppleAgxWddmCaps.c); its
+ * carve-out is enforced by its own VA validator. G17 additionally reserves
+ * the leaf-aligned part of the driver range per process with
+ * DxgkCbReserveGpuVirtualAddressRange (AllowUserModeMapping = 0), so VidMm
+ * never places a client mapping there. The 28 MiB head that shares the first
+ * leaf with client pages is guarded by the paging path. PASSIVE, no lock. */
+static VOID AgxwG17ReserveDriverRange(PAGXW_ADAPTER Adapter, PAGXW_PROCESS Process)
+{
+    DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE args;
+    uint64_t base = 0, size = 0;
+    NTSTATUS status;
+
+    /* VidMm's leaf covers 2^13 logical 4 KiB entries (AgxwProfileLevelDesc). */
+    if (agxw_profile_driver_reservation(AgxwHardwareProfile(Adapter),
+                                        (UINT64_C(1) << 13) * AGXW_WDDM_PAGE_SIZE,
+                                        &base, &size) != 0 ||
+        Adapter->DxgkInterfaceSize <
+            RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE,
+                                     DxgkCbReserveGpuVirtualAddressRange) ||
+        Adapter->DxgkInterface.DxgkCbReserveGpuVirtualAddressRange == NULL) {
+        Process->G17Reservation = AGXW_G17_RESERVATION_UNAVAILABLE;
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_CREATE_PROCESS,
+                             AGXW_G17_REASON_RESERVATION, STATUS_NOT_SUPPORTED,
+                             0u, base);
+        return;
+    }
+    /* Written before the call: a hang inside dxgkrnl leaves this entry. */
+    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_CREATE_PROCESS,
+                         AGXW_G17_REASON_RESERVATION, STATUS_PENDING, 0u, base);
+    RtlZeroMemory(&args, sizeof(args));
+    args.hDxgkProcess = Process->DxgkProcess;
+    args.SizeInBytes = size;
+    args.Alignment = (UINT)((UINT64_C(1) << 13) * AGXW_WDDM_PAGE_SIZE);
+    args.BaseAddress = base;
+    args.Flags = 0u; /* AllowUserModeMapping = 0 */
+    status = Adapter->DxgkInterface.DxgkCbReserveGpuVirtualAddressRange(
+        Adapter->DxgkInterface.DeviceHandle, &args);
+    Process->G17ReservationStatus = status;
+    Process->G17ReservedBase = args.StartVirtualAddress;
+    Process->G17Reservation =
+        NT_SUCCESS(status) && args.StartVirtualAddress == base
+            ? AGXW_G17_RESERVATION_OK
+            : AGXW_G17_RESERVATION_FAILED;
+    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_CREATE_PROCESS,
+                         Process->G17Reservation == AGXW_G17_RESERVATION_OK
+                             ? AGXW_G17_REASON_OK
+                             : AGXW_G17_REASON_RESERVATION,
+                         status, 0u, args.StartVirtualAddress);
+    AgxwG17RenderFlushJournal(Adapter);
+}
 
 _Static_assert(sizeof(D3DGPU_PHYSICAL_ADDRESS) == 16u,
                "D3DGPU_PHYSICAL_ADDRESS ABI drift");
@@ -444,9 +498,45 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
     adapter->ProcessList = process;
     AgxwProcessUnlock(adapter);
 
+    /* G17 render: tell dxgkrnl the driver range is not this process's. */
+    if (AgxwIsG17Render(adapter) &&
+        (pArgs->Flags.Value & AGXW_PROCESS_FLAG_SYSTEM) == 0u)
+        AgxwG17ReserveDriverRange(adapter, process);
+
     pArgs->hKmdProcess = process;
     AgxwTraceCreateProcess(adapter, 0x80000000u, STATUS_SUCCESS, pArgs);
     return STATUS_SUCCESS;
+}
+
+/* DeviceLock held. */
+_Use_decl_annotations_
+LONG AgxwG17RenderProcessReservationLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    PAGXW_PROCESS process;
+
+    if (!AgxwIsG17Render(Adapter) || Process == NULL)
+        return AGXW_G17_RESERVATION_NONE;
+    process = AgxwProcessFindLocked(Adapter, Process);
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter)
+        return AGXW_G17_RESERVATION_NONE;
+    return process->G17Reservation;
+}
+
+/* DeviceLock held. Page tables of every non-system process are guarded on a
+ * G17 adapter: the system (paging) process maps VidMm's scratch VAs, which
+ * may fall anywhere, and never hosts a driver object. */
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderGuardedProcessLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    PAGXW_PROCESS process;
+
+    if (!AgxwIsG17Render(Adapter) || Process == NULL)
+        return FALSE;
+    process = AgxwProcessFindLocked(Adapter, Process);
+    return process != NULL && process->Magic == AGXW_PROCESS_MAGIC &&
+           process->Adapter == Adapter &&
+           (process->Flags & AGXW_PROCESS_FLAG_SYSTEM) == 0u;
 }
 
 _Use_decl_annotations_

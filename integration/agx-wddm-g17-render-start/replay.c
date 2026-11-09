@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 
 #include "agxw_contract.h"
 #include "agxw_g17_boot.h"
@@ -404,6 +405,425 @@ static void test_ttbat(void)
           "the read-back still works after a fault; slot 64 does not exist");
 }
 
+
+/* ---- Security fixes (FAILURE-MODEL.md F1-F4) ------------------------------------- */
+
+static void test_f1a_reservation(void)
+{
+    const struct agxw_hardware_profile *g14 = agxw_profile_lookup(AGXW_PROFILE_G14);
+    const struct agxw_hardware_profile *j = agxw_profile_lookup(AGXW_PROFILE_J813);
+    const uint64_t leaf = UINT64_C(1) << 25; /* VidMm leaf: 2^13 logical 4 KiB entries */
+    uint64_t base = 1, size = 1;
+
+    check(agxw_profile_driver_reservation(j, leaf, &base, &size) == 0 &&
+              base == UINT64_C(0x1002000000) && size == UINT64_C(0x1800000000) - base,
+          "F1a: the reservable driver range is [0x10_0200_0000, 0x18_0000_0000)");
+    check(base >= j->private_start && base + size <= j->private_end && (base % leaf) == 0 &&
+              (size % leaf) == 0,
+          "F1a: it lies inside the driver range on leaf-coverage boundaries");
+    check(!agxw_profile_user_range(j, base, size) &&
+              agxw_profile_user_range(j, UINT64_C(0x1000018000), 0x4000),
+          "F1a: the reservation covers no client address; the VDM page stays client VA");
+    check(agxw_profile_driver_reservation(g14, leaf, &base, &size) != 0 && base == 0 &&
+              size == 0,
+          "F1a: G14 reserves nothing (its carve-out is the driver's own validator)");
+    check(agxw_profile_driver_reservation(j, leaf + 1, &base, &size) != 0 &&
+              agxw_profile_driver_reservation(j, 0, &base, &size) != 0 &&
+              agxw_profile_driver_reservation(j, UINT64_C(1) << 40, &base, &size) != 0,
+          "F1a: a non-power-of-two, zero or oversized coverage is refused");
+}
+
+static void test_f1b_leaf_guard(void)
+{
+    const uint64_t lo = UINT64_C(0x1000400000), hi = UINT64_C(0x1800000000);
+    const uint64_t k4 = 0x1000, k64 = 0x10000;
+    uint32_t first = 99, count = 99;
+
+    check(agxw_leaf_update_driver_span(UINT64_C(0x1000018000), 24, k4, 6, 1, lo, hi, &first,
+                                       &count) == 0 && count == 0,
+          "F1b: the client's VDM page write in the shared leaf is untouched");
+    check(agxw_leaf_update_driver_span(UINT64_C(0x1000001000), 1, k4, 0, 2048, lo, hi, &first,
+                                       &count) == 0 && first == 256 && count == 1792,
+          "F1b: a re-initialisation of the shared leaf skips exactly entries 256..2047");
+    check(agxw_leaf_update_driver_span(UINT64_C(0x1004000000), 0, k4, 0, 4, lo, hi, &first,
+                                       &count) == 0 && first == 0 && count == 4,
+          "F1b: a write wholly inside the driver range is skipped");
+    check(agxw_leaf_update_driver_span(UINT64_C(0x10003f0000), 63, k64, 252, 8, lo, hi, &first,
+                                       &count) == 0 && first == 4 && count == 4,
+          "F1b: a 64 KiB update straddling 0x10_0040_0000 skips only its upper half");
+    check(agxw_leaf_update_driver_span(UINT64_C(0x17ffffc000), 2047 * 4, k4, 2047, 1, lo, hi,
+                                       &first, &count) == 0 && first == 0 && count == 1,
+          "F1b: the last native page below 0x18_0000_0000 is skipped");
+    check(agxw_leaf_update_driver_span(UINT64_C(0x1004000000), 0, k4, 0, 4, lo,
+                                       UINT64_C(0x1004002000), &first, &count) == 0 &&
+              first == 0 && count == 1 &&
+              agxw_leaf_update_driver_span(UINT64_C(0x1004000000), 0, k4, 0, 4,
+                                           UINT64_C(0x1004006000), hi, &first, &count) == 0 &&
+              first == 1 && count == 3,
+          "F1b: a native page that only partly overlaps the range is still skipped");
+    check(agxw_leaf_update_driver_span(UINT64_C(0x1800000000), 0, k4, 0, 4, lo, hi, &first,
+                                       &count) == 0 && count == 0 &&
+              agxw_leaf_update_driver_span(UINT64_C(0x10000000000), 0, k4, 0, 2048, lo, hi,
+                                           &first, &count) == 0 && count == 0,
+          "F1b: above the range and the USC window are untouched");
+    check(agxw_leaf_update_driver_span(0x4000, 8, k4, 2, 1, lo, hi, &first, &count) != 0 &&
+              agxw_leaf_update_driver_span(UINT64_C(0x1000014000), 1, k4, 0, 1, lo, hi, &first,
+                                           &count) != 0 &&
+              agxw_leaf_update_driver_span(UINT64_C(0x1000000000), 0, k4, 2048, 1, lo, hi,
+                                           &first, &count) != 0,
+          "F1b: an unplaceable update (VA underflow, misaligned table, past the table) is -1");
+    check(agxw_leaf_update_va_validate(UINT64_C(0x10000000000), 4, k4, 0) != 0 &&
+              agxw_leaf_update_va_validate_bits(UINT64_C(0x10000000000), 4, k4, 0, 42) == 0 &&
+              agxw_leaf_update_va_validate_bits((UINT64_C(1) << 42) - 0x4000, 4, k4, 0, 42) ==
+                  0 &&
+              agxw_leaf_update_va_validate_bits(UINT64_C(1) << 42, 4, k4, 0, 42) != 0 &&
+              agxw_leaf_update_va_validate_bits(0x4000, 4, k4, 0, 38) != 0,
+          "F1b: J813 leaf updates reach 2^42 (USC window); G14 stays 39-bit");
+}
+
+/* A host model of VidMm's tables and the device-VM mapper (fake physical
+ * pages; VidMm's are resolved as borrowed, the mapper's are its own). */
+#define POOL_PAGES 64
+static uint8_t *pool;
+static unsigned pool_used, tlbi_count;
+static const uint64_t POOL_PA = UINT64_C(0x800000000);
+static uint64_t pa_of(unsigned i)
+{
+    return POOL_PA + (uint64_t)i * 0x4000;
+}
+static uint64_t *page_cpu(uint64_t pa)
+{
+    return (uint64_t *)(pool + (pa - POOL_PA));
+}
+static unsigned take_page(void)
+{
+    memset(pool + (size_t)pool_used * 0x4000, 0, 0x4000);
+    return pool_used++;
+}
+static int32_t m_alloc(void *c, uint32_t level, struct agxw_kernel_uat_page *out)
+{
+    unsigned i;
+    (void)c;
+    (void)level;
+    if (pool_used >= POOL_PAGES)
+        return -1;
+    i = take_page();
+    out->physical_address = pa_of(i);
+    out->cpu_cookie = (uint64_t)(uintptr_t)page_cpu(pa_of(i));
+    out->platform_cookie = pa_of(i);
+    return 0;
+}
+static void m_free(void *c, const struct agxw_kernel_uat_page *p)
+{
+    (void)c;
+    (void)p; /* never freed, as in the driver */
+}
+static int32_t m_read(void *c, const struct agxw_kernel_uat_page *p, uint32_t off, uint64_t *v)
+{
+    (void)c;
+    memcpy(v, (uint8_t *)(uintptr_t)p->cpu_cookie + off, 8);
+    return 0;
+}
+static int32_t m_write(void *c, const struct agxw_kernel_uat_page *p, uint32_t off, uint64_t v)
+{
+    (void)c;
+    memcpy((uint8_t *)(uintptr_t)p->cpu_cookie + off, &v, 8);
+    return 0;
+}
+static void m_tlbi(void *c)
+{
+    (void)c;
+    tlbi_count++;
+}
+static int32_t m_resolve(void *c, uint64_t pa, struct agxw_kernel_uat_page *out)
+{
+    (void)c;
+    if (pa < POOL_PA || pa >= pa_of(pool_used) || (pa & 0x3fff) != 0)
+        return -1;
+    out->physical_address = pa;
+    out->cpu_cookie = (uint64_t)(uintptr_t)page_cpu(pa);
+    out->platform_cookie = pa;
+    return 0;
+}
+static struct agxw_kernel_uat_mapper mapper;
+static uint64_t scratch_pages[256];
+static struct ntasi_agx_uat_path_snapshot scratch_journal[256];
+static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1}, ro = {1, 2, 0, 0, 2, 0, 1};
+static uint64_t leaf_pte(uint64_t pa, const struct ntasi_agx_uat_prot *prot)
+{
+    static const struct ntasi_agx_uat_params g = {42, 42};
+    uint64_t pte = 0;
+    (void)ntasi_agx_uat_pte_encode(&g, pa, prot, &pte);
+    return pte;
+}
+static uint64_t *slot_of(uint64_t table_pa, uint64_t va, int level)
+{
+    /* 42/42: root bits 41..36, L1 35..25, leaf 24..14 */
+    unsigned idx = level == 0 ? (unsigned)((va >> 36) & 63) :
+                   level == 1 ? (unsigned)((va >> 25) & 2047) : (unsigned)((va >> 14) & 2047);
+    return page_cpu(table_pa) + idx;
+}
+
+static void test_f1cd_objects(void)
+{
+    struct agxw_kernel_uat_ops ops = {&tlbi_count, m_alloc, m_free, m_read, m_write, m_tlbi, m_resolve};
+    static const struct ntasi_agx_uat_params g = {42, 42};
+    struct agxw_kernel_uat_page root, empty;
+    struct agxw_g17_vm_object obj[3];
+    struct agxw_g17_vm_check c;
+    unsigned r, e, l1, vl, l1b, vdm, a, b, cc;
+    uint64_t pages[3];
+    const uint64_t vdm_va = UINT64_C(0x1000018000);
+    int status;
+
+    pool = aligned_alloc(0x4000, (size_t)POOL_PAGES * 0x4000);
+    pool_used = 0;
+    /* VidMm: root -> L1 -> the shared leaf holding the client's VDM page. */
+    r = take_page(), e = take_page(), l1 = take_page(), vl = take_page(), vdm = take_page();
+    *slot_of(pa_of(r), vdm_va, 0) = pa_of(l1) | 3;
+    *slot_of(pa_of(l1), vdm_va, 1) = pa_of(vl) | 3;
+    *slot_of(pa_of(vl), vdm_va, 2) = leaf_pte(pa_of(vdm), &rw);
+    a = take_page(), take_page();
+    b = take_page(), take_page(), take_page();
+    cc = take_page();
+    obj[0] = (struct agxw_g17_vm_object){UINT64_C(0x1000400000), pa_of(a), 2, 0};
+    obj[1] = (struct agxw_g17_vm_object){UINT64_C(0x1004000000), pa_of(b), 3, 0};
+    obj[2] = (struct agxw_g17_vm_object){UINT64_C(0x1008000000), pa_of(cc), 1, 0};
+    root = (struct agxw_kernel_uat_page){pa_of(r), (uint64_t)(uintptr_t)page_cpu(pa_of(r)),
+                                         pa_of(r)};
+    empty = (struct agxw_kernel_uat_page){pa_of(e), (uint64_t)(uintptr_t)page_cpu(pa_of(e)),
+                                          pa_of(e)};
+    agxw_kernel_uat_init(&mapper, &ops);
+    status = agxw_kernel_uat_configure_geometry(&mapper, &root, &empty, 0x4000,
+                                                (UINT64_C(1) << 42) - 0x8000, &g);
+    for (int i = 0; i < 3 && status == 0; i++)
+    {
+        for (uint32_t n = 0; n < obj[i].pages; n++)
+            pages[n] = obj[i].physical + (uint64_t)n * 0x4000;
+        status = agxw_kernel_uat_map_pages(&mapper, obj[i].va, pages, obj[i].pages, &rw,
+                                           scratch_journal, 256);
+    }
+    check(status == 0, "F1: the job's three objects are mapped over VidMm's tree (one shares the VDM leaf) [%d]", status);
+    check(agxw_g17_vm_objects_check(&mapper, obj, 3, &rw, scratch_pages, scratch_journal, 256, 0,
+                                    &c) == 0 &&
+              c.objects == 3 && c.pages_checked == 6 && c.mismatched == 0 && c.reasserted == 0,
+          "F1d: every page of every object verifies (PA and permission)");
+
+    /* VidMm re-initialises the shared leaf (its own entry survives). */
+    memset(page_cpu(pa_of(vl)), 0, 0x4000);
+    *slot_of(pa_of(vl), vdm_va, 2) = leaf_pte(pa_of(vdm), &rw);
+    check(agxw_g17_vm_objects_check(&mapper, obj, 3, &rw, scratch_pages, scratch_journal, 256, 0,
+                                    &c) == 1 &&
+              c.mismatched == 2 && c.first_bad_va == obj[0].va,
+          "F1d: a cleared shared leaf is caught on both of object A's pages, not on one probe");
+    check(agxw_g17_vm_objects_check(&mapper, obj, 3, &rw, scratch_pages, scratch_journal, 256,
+                                    AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH, &c) == 0 &&
+              c.reasserted == 1 && c.reassert_status == 0 &&
+              *slot_of(pa_of(vl), vdm_va, 2) == leaf_pte(pa_of(vdm), &rw),
+          "F1d: re-asserted once into VidMm's leaf; the client's VDM entry is untouched");
+
+    /* VidMm replaces the root's PDE with a new L1 that knows only its leaf. */
+    l1b = take_page();
+    *slot_of(pa_of(l1b), vdm_va, 1) = pa_of(vl) | 3;
+    *slot_of(pa_of(r), vdm_va, 0) = pa_of(l1b) | 3;
+    tlbi_count = 0;
+    check(agxw_g17_vm_objects_check(&mapper, obj, 3, &rw, scratch_pages, scratch_journal, 256,
+                                    AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH, &c) == 0 &&
+              c.reasserted == 2 && (*slot_of(pa_of(l1b), obj[1].va, 1) & 3) == 3 &&
+              (*slot_of(pa_of(l1b), obj[2].va, 1) & 3) == 3 && tlbi_count != 0,
+          "F1c: after a PDE replacement B and C are rebuilt under the new L1, then invalidated");
+    check(agxw_g17_vm_objects_check(&mapper, obj, 3, &rw, scratch_pages, scratch_journal, 256,
+                                    AGXW_G17_VM_CHECK_REASSERT_ALWAYS, &c) == 0 &&
+              c.reasserted == 3 && c.mismatched == 0,
+          "F1c: REASSERT_ALWAYS re-asserts every object and they all verify");
+
+    /* A live leaf with the right PA but the wrong permission. */
+    {
+        uint64_t *pte = slot_of(pa_of(vl), obj[0].va + 0x4000, 2);
+        uint64_t good = *pte;
+        *pte = leaf_pte(obj[0].physical + 0x4000, &ro);
+        check(agxw_g17_vm_objects_check(&mapper, obj, 3, &rw, scratch_pages, scratch_journal,
+                                        256, AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH, &c) == 1 &&
+                  c.reassert_status == AGXW_KERNEL_UAT_ERR_CONFLICT &&
+                  c.first_bad_va == obj[0].va + 0x4000,
+              "F1d: a read-only leaf over a driver page is refused (re-assert conflicts)");
+        *pte = good;
+    }
+    /* A live leaf pointing at the wrong physical page. */
+    {
+        uint64_t *pte;
+        uint64_t va = obj[2].va, l1e = *slot_of(pa_of(l1b), va, 1);
+        uint64_t leaf_pa = l1e & UINT64_C(0x000003ffffffc000);
+        uint64_t good;
+        pte = slot_of(leaf_pa, va, 2);
+        good = *pte;
+        *pte = leaf_pte(obj[0].physical, &rw);
+        check(agxw_g17_vm_objects_check(&mapper, obj, 3, &rw, scratch_pages, scratch_journal,
+                                        256, 0, &c) == 1 &&
+                  c.mismatched == 1 && c.first_bad_va == va,
+              "F1d: a driver VA redirected to another page is caught");
+        *pte = good;
+    }
+    check(agxw_g17_vm_objects_check(&mapper, obj, 3, &rw, scratch_pages, scratch_journal, 256, 0,
+                                    &c) == 0,
+          "F1d: restored, every object verifies again");
+    obj[1].pages = 300;
+    check(agxw_g17_vm_objects_check(&mapper, obj, 3, &rw, scratch_pages, scratch_journal, 256, 0,
+                                    &c) == AGXW_KERNEL_UAT_ERR_ARGUMENT,
+          "F1d: an object larger than the scratch is refused, not truncated");
+    free(pool);
+    pool = NULL;
+}
+
+static void test_f2_fences(void)
+{
+    static struct agxw_vm_g17_fence_ring ring;
+    struct agxw_vm_g17_fence *f;
+    uint32_t popped = 0, spins = 0;
+
+    memset(&ring, 0, sizeof(ring));
+    check(agxw_vm_g17_fence_push(&ring, 10, 1, AGXW_VM_G17_FENCE_PUBLISHED) == 0 &&
+              agxw_vm_g17_fence_push(&ring, 11, 1, AGXW_VM_G17_FENCE_QUEUED) == 0 &&
+              agxw_vm_g17_fence_push(&ring, 12, 2, AGXW_VM_G17_FENCE_PUBLISHED) == 0 &&
+              agxw_vm_g17_fence_live(&ring, 1) == 2 && agxw_vm_g17_fence_live(&ring, 2) == 1,
+          "F2: VM 1 has a generation in flight and one queued; VM 2 one in flight");
+    check(agxw_vm_g17_fence_push(&ring, 13, 1, AGXW_VM_G17_FENCE_RETIRED) != 0 &&
+              agxw_vm_g17_fence_push(&ring, 13, 300, AGXW_VM_G17_FENCE_QUEUED) != 0,
+          "F2: only QUEUED/PUBLISHED entries for a valid slot are accepted");
+    /* DestroyDevice of VM 1: its job and fences move to retained slot 64. */
+    check(agxw_vm_g17_fence_relocate(&ring, 1, 64) == 2 && agxw_vm_g17_fence_live(&ring, 1) == 0 &&
+              agxw_vm_g17_fence_live(&ring, 64) == 2,
+          "F2: the destroyed VM's live fences now belong to the retained slot");
+    /* The poll services every slot that still has a job: 64 and 2. */
+    while (ring.count != 0 && spins++ < 16)
+    {
+        if ((f = agxw_vm_g17_fence_find(&ring, 10, 64)) != NULL)
+            f->state = AGXW_VM_G17_FENCE_RETIRED;
+        else if ((f = agxw_vm_g17_fence_find(&ring, 11, 64)) != NULL)
+            f->state = f->state == AGXW_VM_G17_FENCE_QUEUED ? AGXW_VM_G17_FENCE_PUBLISHED
+                                                            : AGXW_VM_G17_FENCE_RETIRED;
+        if ((f = agxw_vm_g17_fence_find(&ring, 12, 2)) != NULL)
+            f->state = AGXW_VM_G17_FENCE_RETIRED;
+        while (ring.count != 0 &&
+               agxw_vm_g17_fence_pop(&ring, ring.entries[ring.head].fence) == 0)
+            popped++;
+    }
+    check(ring.count == 0 && popped == 3,
+          "F2: no fence starves behind a destroyed device: 10, 11, 12 all retire in order");
+    memset(&ring, 0, sizeof(ring));
+    (void)agxw_vm_g17_fence_push(&ring, 20, 3, AGXW_VM_G17_FENCE_PUBLISHED);
+    (void)agxw_vm_g17_fence_push(&ring, 21, 4, AGXW_VM_G17_FENCE_QUEUED);
+    check(agxw_vm_g17_fence_pop(&ring, 20) != 0 && agxw_vm_g17_fence_pop(&ring, 99) != 0,
+          "F2: a head that has not retired is never popped");
+    f = agxw_vm_g17_fence_find(&ring, 20, 3);
+    f->state = AGXW_VM_G17_FENCE_FAULTED;
+    check(agxw_vm_g17_fence_drop(&ring, AGXW_VM_G17_ALL_SLOTS) == 1 &&
+              ring.entries[ring.head].state == AGXW_VM_G17_FENCE_FAULTED &&
+              agxw_vm_g17_fence_pop(&ring, 20) == 0 &&
+              ring.entries[ring.head].state == AGXW_VM_G17_FENCE_DROPPED &&
+              agxw_vm_g17_fence_pop(&ring, 0) == 0 && ring.count == 0,
+          "F2: on a loss the faulted fence is still reported; the rest drop and pop silently");
+    memset(&ring, 0, sizeof(ring));
+    for (uint32_t i = 0; i < AGXW_VM_G17_FENCES; i++)
+        (void)agxw_vm_g17_fence_push(&ring, i, 1, AGXW_VM_G17_FENCE_QUEUED);
+    check(agxw_vm_g17_fence_push(&ring, 99, 1, AGXW_VM_G17_FENCE_QUEUED) != 0 &&
+              agxw_vm_g17_fence_drop(&ring, 1) == AGXW_VM_G17_FENCES,
+          "F2: a full ring refuses (QUEUE_FULL) and a per-slot drop clears it");
+}
+
+static void test_f3_destroy(void)
+{
+    const uint64_t root = UINT64_C(0x8000cc000), empty = UINT64_C(0x8000d0000);
+
+    check(agxw_vm_g17_destroy_action(0, 0, 1) == 0,
+          "F3: an idle, never-published VM needs nothing");
+    check(agxw_vm_g17_destroy_action(1, 0, 1) == AGXW_VM_G17_DESTROY_CLEAR,
+          "F3: an idle published VM without a job clears its slot");
+    check(agxw_vm_g17_destroy_action(1, 1, 1) ==
+              (AGXW_VM_G17_DESTROY_REDIRECT | AGXW_VM_G17_DESTROY_RETAIN),
+          "F3: a job-owned slot is redirected to the empty root, the job retained");
+    check(agxw_vm_g17_destroy_action(1, 1, 0) ==
+              (AGXW_VM_G17_DESTROY_REDIRECT | AGXW_VM_G17_DESTROY_RETAIN |
+               AGXW_VM_G17_DESTROY_LOSE),
+          "F3: work that did not go idle: redirect, retain, adapter lost");
+    check(agxw_vm_g17_destroy_action(1, 0, 0) ==
+              (AGXW_VM_G17_DESTROY_REDIRECT | AGXW_VM_G17_DESTROY_RETAIN |
+               AGXW_VM_G17_DESTROY_LOSE),
+          "F3: busy without a job is never just cleared");
+    for (int pub = 0; pub < 2; pub++)
+        for (int job = 0; job < 2; job++)
+            for (int idle = 0; idle < 2; idle++)
+            {
+                uint32_t a = agxw_vm_g17_destroy_action(pub, job, idle);
+                if (pub && !((a & AGXW_VM_G17_DESTROY_CLEAR) || (a & AGXW_VM_G17_DESTROY_REDIRECT)))
+                    failures++, printf("FAIL F3: published slot left as is (%d%d%d)\n", pub, job, idle);
+                if ((a & AGXW_VM_G17_DESTROY_CLEAR) && (job || !idle))
+                    failures++, printf("FAIL F3: clear of a live slot (%d%d%d)\n", pub, job, idle);
+            }
+    checks++;
+    printf("ok   F3: every published slot is cleared or redirected; never cleared under a job\n");
+
+    boot_reset();
+    boot.attempted = 1;
+    boot.job_contexts = UINT64_C(1) << 5;
+    check(agxw_g17_boot_publish_context(&boot, 5, ttb(root, 5), ttb(empty, 5)) == 0 &&
+              agxw_g17_boot_redirect_context(&boot, 5, 0, 0) == AGXW_G17_BOOT_ERR_BUSY &&
+              agxw_g17_boot_redirect_context(&boot, 5, ttb(empty, 5), ttb(empty, 5)) == 0 &&
+              ld(ttbs, 5 * 16) == ttb(empty, 5) && ld(ttbs, 5 * 16 + 8) == ttb(empty, 5),
+          "F3: a running session redirects a job slot to the empty root under the lock");
+    (void)agxw_g17_boot_publish_context(&boot, 6, ttb(root, 6), ttb(empty, 6));
+    boot.faulted = 1;
+    boot.trace.retained = 1;
+    handoff[0x11] = 1; /* the stopped firmware still holds the lock */
+    tlbis = 0;
+    check(agxw_g17_boot_replace_context(&boot, 6, 0, 0) == AGXW_G17_BOOT_ERR_ARGUMENT &&
+              agxw_g17_boot_redirect_context(&boot, 6, ttb(empty, 6), ttb(empty, 6)) == 0 &&
+              ld(ttbs, 6 * 16) == ttb(empty, 6) && tlbis == 1,
+          "F3: after a fault the slot is still redirected (no lock) and invalidated");
+    check(agxw_g17_boot_redirect_context(&boot, 5, 0, 0) == AGXW_G17_BOOT_ERR_BUSY &&
+              agxw_g17_boot_redirect_context(&boot, 6, 0, 0) == 0 && ld(ttbs, 6 * 16) == 0 &&
+              agxw_g17_boot_redirect_context(&boot, 6, ttb(empty, 7), ttb(empty, 6)) ==
+                  AGXW_G17_BOOT_ERR_ARGUMENT,
+          "F3: a faulted session still refuses clearing a job slot and a mis-tagged root");
+    handoff[0x11] = 0;
+    boot_reset();
+    check(agxw_g17_boot_redirect_context(&boot, 5, ttb(empty, 5), ttb(empty, 5)) == 0 &&
+              (boot.running = 0, boot.attempted = 0,
+               agxw_g17_boot_redirect_context(&boot, 5, 0, 0) == AGXW_G17_BOOT_ERR_STATE),
+          "F3: a session that never ran refuses the unlocked path");
+}
+
+static void test_f4_detail(void)
+{
+    const size_t full = sizeof(struct agxw_context_private);
+    const size_t field = offsetof(struct agxw_context_private, usc_exec_base);
+    struct agxw_context_private *c = malloc(full);
+    uint8_t *shortblob = malloc(field); /* the bytes before usc_exec_base only */
+
+    memset(c, 0, full);
+    c->usc_exec_base = UINT64_C(0xff00010000000000);
+    memset(shortblob, 0xaa, field);
+    check(agxw_profile_context_private_detail(c, (uint32_t)full) ==
+              ((UINT64_C(1) << 56) | UINT64_C(0x10000000000)),
+          "F4: a full blob journals its USC base (tag 1, 56 bits)");
+    check(agxw_profile_context_private_detail((const struct agxw_context_private *)shortblob,
+                                              (uint32_t)field) ==
+              ((UINT64_C(2) << 56) | field),
+          "F4: a blob that stops before usc_exec_base journals its size, read stays in bounds");
+    check(agxw_profile_context_private_detail((const struct agxw_context_private *)shortblob,
+                                              (uint32_t)field + 7) ==
+              ((UINT64_C(2) << 56) | (field + 7)),
+          "F4: a blob one byte short of the field journals its size");
+    check(agxw_profile_context_private_detail(NULL, 64) == (UINT64_C(2) << 56 | 64),
+          "F4: no blob journals the declared size");
+    check(agxw_profile_context_private_validate(agxw_profile_lookup(AGXW_PROFILE_J813),
+                                                (const struct agxw_context_private *)shortblob,
+                                                (uint32_t)field) != 0,
+          "F4: the validator refuses the short blob before reading it");
+    free(shortblob);
+    free(c);
+}
+
 static struct agxw_g17_ddi_journal journal;
 static void test_journal(const char *dir)
 {
@@ -446,6 +866,15 @@ static void test_journal(const char *dir)
     journal.notified = 3;
     journal.root_bits = 6;
     journal.persisted = 9;
+    /* The security-fix entries (F1b, F1c, F3), decoded by run.py. */
+    agxw_g17_ddi_journal_record(&journal, AGXW_G17_DDI_BUILD_PAGING,
+                                AGXW_G17_REASON_DRIVER_RANGE_SKIP, 0, 0,
+                                UINT64_C(0x1000400000) | ((uint64_t)1792 << 42));
+    agxw_g17_ddi_journal_record(&journal, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_REASSERTED,
+                                0, 1u | (5u << 8), ((uint64_t)2 << 32) | 6);
+    agxw_g17_ddi_journal_record(&journal, AGXW_G17_DDI_DESTROY_DEVICE,
+                                AGXW_G17_REASON_REDIRECTED, 0, 1u | (5u << 8),
+                                UINT64_C(0x50008000d0001));
     agxw_g17_ddi_journal_record(&journal, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_JOB_FAULTED, -9,
                                 1u | (5u << 8), ((uint64_t)18 << 32) | 0x77u);
     snprintf(path, sizeof(path), "%s/journal.bin", dir);
@@ -456,7 +885,7 @@ static void test_journal(const char *dir)
     agxw_g17_ddi_journal_record(NULL, 1, 0, 0, 0, 0);
     journal.magic = 0;
     agxw_g17_ddi_journal_record(&journal, 1, 0, 0, 0, 0);
-    check(journal.total == 76, "D1: recording into a NULL or uninitialised journal does nothing");
+    check(journal.total == 79, "D1: recording into a NULL or uninitialised journal does nothing");
 }
 
 int main(int argc, char **argv)
@@ -471,6 +900,12 @@ int main(int argc, char **argv)
     test_plan();
     test_ttbat();
     test_journal(argv[1]);
+    test_f1a_reservation();
+    test_f1b_leaf_guard();
+    test_f1cd_objects();
+    test_f2_fences();
+    test_f3_destroy();
+    test_f4_detail();
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
     return failures ? 1 : 0;
 }

@@ -422,10 +422,51 @@ int agxw_g17_boot_publish_context(struct agxw_g17_boot *boot, uint32_t ctx, uint
  * must be tagged `| 1 | ctx << 48` like publish_context; ctx is 5..62. */
 int agxw_g17_boot_replace_context(struct agxw_g17_boot *boot, uint32_t ctx, uint64_t ttb0,
                                   uint64_t ttb1);
+/* DestroyDevice (security fix 3): like replace_context, and also when the
+ * session is no longer usable (faulted, or a failed startup asked both CPUs to
+ * stop): then the slot is written without the handoff lock, since no firmware
+ * CPU may take it, and invalidated. Clearing a job-owned slot is still
+ * refused; redirect it to a driver-owned root instead. ERR_STATE when the
+ * session never had its UAT regions. */
+int agxw_g17_boot_redirect_context(struct agxw_g17_boot *boot, uint32_t ctx, uint64_t ttb0,
+                                   uint64_t ttb1);
 /* Read TTBAT[ctx] (diagnostics; no lock, no write). Returns 0 or ERR_ARGUMENT. */
 int agxw_g17_boot_read_context(const struct agxw_g17_boot *boot, uint32_t ctx, uint64_t out[2]);
 /* Invalidate GPU translations (dsb sy; tlbi; dsb sy) after a mapping change. */
 void agxw_g17_boot_invalidate(struct agxw_g17_boot *boot);
+
+/* ---- WDDM device-VM driver objects (security fix 1c/1d) ---- */
+/* One driver object a job mapped into a WDDM device VM: `pages` 16 KiB pages
+ * at `va`, physically contiguous from `physical`, all with one protection. */
+struct agxw_g17_vm_object {
+    uint64_t va;
+    uint64_t physical;
+    uint32_t pages;
+    uint32_t reserved;
+};
+struct agxw_g17_vm_check {
+    uint32_t objects;
+    uint32_t pages_checked;
+    uint32_t mismatched;  /* pages still wrong after any re-assert */
+    uint32_t reasserted;  /* objects re-asserted */
+    int32_t reassert_status; /* first non-OK agxw_kernel_uat result, else 0 */
+    uint32_t reserved;
+    uint64_t first_bad_va;
+};
+#define AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH 0x1u /* once per object */
+#define AGXW_G17_VM_CHECK_REASSERT_ALWAYS 0x2u      /* after a VidMm PDE change */
+/* Every page of every object must translate through `mapper` to its own
+ * backing with exactly the 42/42 leaf ntasi_agx_uat_pte_encode gives for
+ * `prot` (physical address and permission). Re-assertion goes through
+ * agxw_kernel_uat_reconcile_pages (the mapping must be one map_pages made).
+ * `pages`/`journal` are caller scratch of `scratch` entries (>= the largest
+ * object). Returns 0 when every page is intact, 1 when one is still wrong,
+ * or AGXW_KERNEL_UAT_ERR_ARGUMENT. */
+int agxw_g17_vm_objects_check(struct agxw_kernel_uat_mapper *mapper,
+                              const struct agxw_g17_vm_object *objects, uint32_t count,
+                              const struct ntasi_agx_uat_prot *prot, uint64_t *pages,
+                              struct ntasi_agx_uat_path_snapshot *journal, uint32_t scratch,
+                              uint32_t flags, struct agxw_g17_vm_check *out);
 
 /* ---- WDDM DDI journal (checkpoint 2, persisted as AgxwG17DdiJournal) ---- */
 /* A fixed-size ring of the last DDI refusals, failures and milestones of the
@@ -453,7 +494,8 @@ enum agxw_g17_ddi {
     AGXW_G17_DDI_SERVICE = 13,
     AGXW_G17_DDI_NOTIFY = 14,
     AGXW_G17_DDI_RESET = 15,
-    AGXW_G17_DDI_RESTART = 16
+    AGXW_G17_DDI_RESTART = 16,
+    AGXW_G17_DDI_CREATE_PROCESS = 17
 };
 enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_OK = 0,            /* milestone */
@@ -481,7 +523,13 @@ enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_QUEUE_FULL = 22,
     AGXW_G17_REASON_PRIVATE_DATA = 23,
     AGXW_G17_REASON_CONTEXT = 24,
-    AGXW_G17_REASON_TIMEOUT = 25
+    AGXW_G17_REASON_TIMEOUT = 25,
+    /* security fixes (FAILURE-MODEL.md F1-F4) */
+    AGXW_G17_REASON_DRIVER_RANGE_SKIP = 26, /* a VidMm leaf write into the driver range */
+    AGXW_G17_REASON_REASSERTED = 27,        /* driver mappings re-asserted */
+    AGXW_G17_REASON_RESERVATION = 28,       /* per-process VA reservation result */
+    AGXW_G17_REASON_REDIRECTED = 29,        /* a destroyed VM's slot now names its empty root */
+    AGXW_G17_REASON_DESTROY_BUSY = 30       /* DestroyDevice found work that did not go idle */
 };
 struct agxw_g17_ddi_entry {
     uint32_t seq;

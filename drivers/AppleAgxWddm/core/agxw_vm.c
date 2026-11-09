@@ -246,3 +246,123 @@ uint32_t agxw_vm_g17_pick_context(uint64_t busy)
     }
     return 0u;
 }
+
+static struct agxw_vm_g17_fence *agxw_vm_g17_fence_at(struct agxw_vm_g17_fence_ring *ring,
+                                                      uint32_t i)
+{
+    return &ring->entries[(ring->head + i) % AGXW_VM_G17_FENCES];
+}
+
+int agxw_vm_g17_fence_push(struct agxw_vm_g17_fence_ring *ring, uint32_t fence, uint32_t slot,
+                           uint8_t state)
+{
+    struct agxw_vm_g17_fence *f;
+
+    if (ring == NULL || ring->count >= AGXW_VM_G17_FENCES || slot > 0xffu ||
+        (state != AGXW_VM_G17_FENCE_QUEUED && state != AGXW_VM_G17_FENCE_PUBLISHED))
+        return -1;
+    f = agxw_vm_g17_fence_at(ring, ring->count);
+    agxw_vm_zero(f, (uint32_t)sizeof(*f));
+    f->fence = fence;
+    f->slot = (uint8_t)slot;
+    f->state = state;
+    ring->count++;
+    return 0;
+}
+
+struct agxw_vm_g17_fence *agxw_vm_g17_fence_find(struct agxw_vm_g17_fence_ring *ring,
+                                                 uint32_t fence, uint32_t slot)
+{
+    uint32_t i;
+
+    if (ring == NULL)
+        return NULL;
+    for (i = 0; i < ring->count; i++) {
+        struct agxw_vm_g17_fence *f = agxw_vm_g17_fence_at(ring, i);
+        if (f->fence == fence && f->slot == slot &&
+            (f->state == AGXW_VM_G17_FENCE_QUEUED || f->state == AGXW_VM_G17_FENCE_PUBLISHED))
+            return f;
+    }
+    return NULL;
+}
+
+uint32_t agxw_vm_g17_fence_relocate(struct agxw_vm_g17_fence_ring *ring, uint32_t from,
+                                    uint32_t to)
+{
+    uint32_t i, moved = 0;
+
+    if (ring == NULL || to > 0xffu)
+        return 0;
+    for (i = 0; i < ring->count; i++) {
+        struct agxw_vm_g17_fence *f = agxw_vm_g17_fence_at(ring, i);
+        if (f->slot == from && f->state != AGXW_VM_G17_FENCE_DROPPED) {
+            f->slot = (uint8_t)to;
+            moved++;
+        }
+    }
+    return moved;
+}
+
+uint32_t agxw_vm_g17_fence_drop(struct agxw_vm_g17_fence_ring *ring, uint32_t slot)
+{
+    uint32_t i, dropped = 0;
+
+    if (ring == NULL)
+        return 0;
+    for (i = 0; i < ring->count; i++) {
+        struct agxw_vm_g17_fence *f = agxw_vm_g17_fence_at(ring, i);
+        if ((slot == AGXW_VM_G17_ALL_SLOTS || f->slot == slot) &&
+            (f->state == AGXW_VM_G17_FENCE_QUEUED || f->state == AGXW_VM_G17_FENCE_PUBLISHED)) {
+            f->state = AGXW_VM_G17_FENCE_DROPPED;
+            dropped++;
+        }
+    }
+    return dropped;
+}
+
+uint32_t agxw_vm_g17_fence_live(const struct agxw_vm_g17_fence_ring *ring, uint32_t slot)
+{
+    uint32_t i, live = 0;
+
+    if (ring == NULL)
+        return 0;
+    for (i = 0; i < ring->count; i++) {
+        const struct agxw_vm_g17_fence *f =
+            &ring->entries[(ring->head + i) % AGXW_VM_G17_FENCES];
+        if (f->slot == slot &&
+            (f->state == AGXW_VM_G17_FENCE_QUEUED || f->state == AGXW_VM_G17_FENCE_PUBLISHED))
+            live++;
+    }
+    return live;
+}
+
+int agxw_vm_g17_fence_pop(struct agxw_vm_g17_fence_ring *ring, uint32_t fence)
+{
+    struct agxw_vm_g17_fence *f;
+
+    if (ring == NULL || ring->count == 0u)
+        return -1;
+    f = &ring->entries[ring->head];
+    if (f->state != AGXW_VM_G17_FENCE_DROPPED &&
+        !(f->fence == fence &&
+          (f->state == AGXW_VM_G17_FENCE_RETIRED || f->state == AGXW_VM_G17_FENCE_FAULTED)))
+        return -1;
+    agxw_vm_zero(f, (uint32_t)sizeof(*f));
+    ring->head = (ring->head + 1u) % AGXW_VM_G17_FENCES;
+    ring->count--;
+    return 0;
+}
+
+uint32_t agxw_vm_g17_destroy_action(int published, int job_owned, int idle)
+{
+    uint32_t action = 0;
+
+    if (!idle)
+        action |= AGXW_VM_G17_DESTROY_LOSE | AGXW_VM_G17_DESTROY_RETAIN;
+    if (job_owned)
+        action |= AGXW_VM_G17_DESTROY_RETAIN;
+    if (published)
+        action |= (job_owned || !idle) ? AGXW_VM_G17_DESTROY_REDIRECT
+                                       : AGXW_VM_G17_DESTROY_CLEAR;
+    return action;
+}

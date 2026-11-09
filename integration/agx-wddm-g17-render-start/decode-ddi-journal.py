@@ -32,14 +32,15 @@ HEADER_FIELDS = ("magic", "version", "size", "capacity", "total", "lost", "sync_
 DDI = {1: "START", 2: "QUERY_SEGMENT", 3: "CREATE_DEVICE", 4: "DESTROY_DEVICE",
        5: "CREATE_CONTEXT", 6: "DESTROY_CONTEXT", 7: "CREATE_ALLOCATION", 8: "BUILD_PAGING",
        9: "SET_ROOT", 10: "SUBMIT", 11: "JOB_OPEN", 12: "JOB_SUBMIT", 13: "SERVICE",
-       14: "NOTIFY", 15: "RESET", 16: "RESTART"}
+       14: "NOTIFY", 15: "RESET", 16: "RESTART", 17: "CREATE_PROCESS"}
 REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCATION",
           5: "PUBLISH_FAILED", 6: "VM_NOT_PUBLISHED", 7: "DMA_FETCH", 8: "CMD_HEADER",
           9: "CMD_TYPE", 10: "SHADOW_PRESENT", 11: "JOB_OPEN_FAILED",
           12: "JOB_SUBMIT_REFUSED", 13: "JOB_FAULTED", 14: "NOTIFY_FAILED", 15: "LOST",
           16: "SECOND_CONTEXT", 17: "PRIVATE_MAPPING_LOST", 18: "ROOT_STALE",
           19: "PLAN_REFUSED", 20: "SHADOW_LEASE", 21: "RETAINED", 22: "QUEUE_FULL",
-          23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT"}
+          23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT", 26: "DRIVER_RANGE_SKIP",
+          27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY"}
 # Job core results (agxw_g17_job.h) and boot core results (agxw_g17_boot.h).
 JOB = {0: "OK", -1: "ERR_ARGUMENT", -2: "ERR_STATE", -3: "ERR_BUNDLE", -4: "ERR_ALLOCATION",
        -5: "ERR_MAPPING", -6: "ERR_TRANSLATE", -7: "ERR_ENCODE", -8: "ERR_BUSY",
@@ -81,6 +82,23 @@ def status_name(ddi, reason, status):
 
 
 def detail_text(ddi, reason, detail):
+    va42 = detail & 0x3FFFFFFFFFF
+    if reason == 26:  # F1b: VidMm leaf writes kept out of the driver range
+        return (f"first_va=0x{va42:x} skipped={(detail >> 42) & 0x7FF} "
+                f"valid_skipped={(detail >> 53) & 0x7FF}")
+    if reason == 27:  # F1c/F1d
+        return f"objects_reasserted={detail >> 32} pages_checked={detail & 0xFFFFFFFF}"
+    if reason == 17:  # F1d: driver mapping still wrong after one re-assert
+        return f"first_bad_va=0x{va42:x} mismatched_pages={detail >> 42}"
+    if reason == 28 or ddi == 17:  # F1a
+        return f"reserved_base=0x{detail:x}"
+    if reason == 30:  # F3
+        return f"pending={detail >> 32} inflight_fence={detail & 0xFFFFFFFF}"
+    if ddi == 4 and reason == 21:
+        return f"destroy_action=0x{detail >> 32:x} retained_slot={detail & 0xFFFFFFFF}"
+    if ddi == 5 and (detail >> 56) in (1, 2):  # F4: context private detail
+        return (f"usc_exec_base=0x{detail & 0xFFFFFFFFFFFFFF:x}" if detail >> 56 == 1
+                else f"short_blob_bytes={detail & 0xFFFFFFFF}")
     if ddi == 1:
         return (f"root_bits={detail & 0xFFFF} idle_service_ms={(detail >> 16) & 0xFFFF} "
                 f"split_us={detail >> 32}")
@@ -90,7 +108,8 @@ def detail_text(ddi, reason, detail):
         return (f"ttb=0x{detail:x} root=0x{detail & 0xFFFFFFFFFFFC:x} "
                 f"ctx={detail >> 48} valid={detail & 1}")
     if ddi == 11 and reason == 0:
-        return f"allocations={detail >> 32} elapsed_us={detail & 0xFFFFFFFF}"
+        return (f"driver_objects={detail >> 48} allocations={(detail >> 32) & 0xFFFF} "
+                f"elapsed_us={detail & 0xFFFFFFFF}")
     if ddi == 11:
         stage = detail >> 56
         return (f"failed_stage={STAGES[stage] if stage < len(STAGES) else stage} "

@@ -244,6 +244,53 @@ Journal reason names below are in `SMALL_CAPS`.
 
 `run.py` covers the WDK-free pieces: S3, M2, M4, P1-P6 on the boot primitive, the client's validators, and D1/D2 with the decoder. The km glue (AppleAgxWddmG17Render.c and the DDI hooks) has passed the WDK build and its stack gates, and nothing else. No item above has been observed on hardware.
 
+## F. Security review of 7d9d212 (fixes in the following pass)
+
+**F1. Driver objects share VidMm's page-table tree with client pages.**
+The driver range `[0x10_0040_0000, 0x18_0000_0000)` hangs off root entry 1. Its first 28 MiB share a leaf with the client's VDM page at `0x10_0001_8000`. VidMm can re-initialise, move or re-parent those tables, and before this fix only one probe VA was checked.
+- **F1a. dxgkrnl could hand the range to a client mapping.**
+  - Fix: on a G17 adapter, every non-system process reserves `[0x10_0200_0000, 0x18_0000_0000)` (leaf-aligned) with `DxgkCbReserveGpuVirtualAddressRange`, `AllowUserModeMapping = 0`. This happens in CreateProcess.
+  - The G14 backend has no such reservation; its carve-out is its own VA validator.
+  - Job open requires the reservation unless `AgxwG17ReserveVa = 0`.
+  - Evidence: `CREATE_PROCESS` / `RESERVATION` entries. A PENDING entry with no result after it means the call hung inside dxgkrnl.
+- **F1b. A VidMm leaf write lands in the driver range.**
+  - Fix: in a guarded (non-system) process, the hardware twin never receives those entries; VidMm's canonical copy still does.
+  - Why this is safe: VidMm maps nothing of the client's there, so what it writes is only the invalid entry of a table (re)initialisation. A valid entry would mean VidMm placed a client page there: that access then faults instead of overwriting driver memory.
+  - Evidence: `BUILD_PAGING` / `DRIVER_RANGE_SKIP` entries, with a `valid_skipped` count. The first 8 benign ones are journaled, and every valid one.
+- **F1c. VidMm replaces a PDE above driver leaves.**
+  - Fix: after every non-leaf UPDATE_PAGE_TABLE of a guarded process, every object of that process's jobs is re-checked and re-asserted with `agxw_kernel_uat_reconcile_pages` while the address space is idle.
+  - If a mapping cannot be restored, the job breaks. If work is pending, the adapter is lost.
+  - Evidence: `REASSERTED` and `PRIVATE_MAPPING_LOST` entries.
+- **F1d. Only one probe VA was verified.**
+  - Fix: before every publication, every page of every driver object is checked: physical address and exact 42/42 leaf, i.e. permission.
+  - Any object that fails is re-asserted once. If it still fails, the submit is refused and the job breaks.
+- Residual risk: twin content rebuilt from VidMm's canonical copy with no PDE change. That is caught only at the next submit, not before the firmware's own accesses in between.
+
+**F2. Fence starvation on DestroyDevice.**
+- Failure: the VM was zeroed while its fences were queued or in flight. The poll never retired them, and every later fence waited behind them in order.
+- Fix:
+  - A destroyed VM with a job, or with work, moves to a retained slot (64..127) that the poll keeps servicing. Its fences move with it (`agxw_vm_g17_fence_relocate`).
+  - On a loss, every pending queue is emptied and its fences dropped. The faulted fence is still reported.
+- Evidence: `DESTROY_DEVICE` / `RETAINED` with the destroy action and the slot.
+
+**F3. Stale TTBAT after destroy.**
+- Failure: a kept slot still named VidMm's root, which VidMm frees after DestroyDevice.
+- Fix: DestroyDevice waits up to 1 s, at PASSIVE and servicing, for the VM to go idle. Then:
+  - an idle slot with no job is cleared;
+  - a job's slot is redirected to the VM's retained empty root;
+  - when work did not go idle, the slot is redirected and the adapter is lost (in-flight fence reported as a fault, firmware stopped).
+- Redirection works after a fault too: the slot is written without the handoff lock once both CPUs were asked to stop.
+- Evidence: `REDIRECTED`, `DESTROY_BUSY` and `PUBLISH_FAILED` entries.
+
+**F4. Out-of-bounds read into the journal.**
+- Failure: the CreateContext refusal read `usc_exec_base` from a blob shorter than the struct, and persisted it.
+- Fix: `agxw_profile_context_private_detail` reads the field only when the size covers it, and otherwise journals the size.
+- Audit of the other G17 journal and diagnostic sites:
+  - submit private data: only its size is journaled, and the validator bounds every range read by the blob size;
+  - DMA buffer: the command header is read after `CmdbufSize >= 8`, and the payload copy is bounded by the validated size;
+  - allocation private data: only the validated plan is journaled;
+  - everything else journals driver-owned values.
+
 ## First hardware run must measure
 
 1. The `START` entry, then `QUERY_SEGMENT` with `detail` = 1 (S1, S3).
@@ -255,3 +302,5 @@ Journal reason names below are in `SMALL_CAPS`.
 6a. The idle service (S7): no `SERVICE` / `IDLE` fault while the adapter waits for the client; the boot trace's report counters still advance.
 7. The `NOTIFY` fence equals the client's monitored-fence value; the client reads back the image (C2).
 8. On any failure: `lost`, the stopped registers, and the postmortem (C3).
+9. Whether `DxgkCbReserveGpuVirtualAddressRange` succeeds from CreateProcess, and at which address (F1a). Also any `DRIVER_RANGE_SKIP` with `valid_skipped` > 0, and any `REASSERTED` entry (F1b/F1c).
+10. On client exit: `DESTROY_DEVICE` with `REDIRECTED` (the job's slot) and no `DESTROY_BUSY` (F3).

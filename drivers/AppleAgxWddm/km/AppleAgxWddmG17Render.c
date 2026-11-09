@@ -38,29 +38,25 @@
 #define AGXW_G17R_TAG 'R71G'
 #define AGXW_G17R_MAGIC 0x52373147u /* 'G17R' */
 #define AGXW_G17R_PAGE 0x4000u
-#define AGXW_G17R_FENCES 64u
 #define AGXW_G17R_PENDING 8u
 #define AGXW_G17R_PAYLOAD_MAX 1024u
 #define AGXW_G17R_TABLES 1024u
+/* Slots 1..63 are live device VMs (indexed by VmId); 64..127 hold the jobs of
+ * destroyed devices, still serviced by the poll until reboot (fix 2). */
 #define AGXW_G17R_RETAINED 64u
+#define AGXW_G17R_SLOTS (AGXW_VM_CONTEXT_COUNT + AGXW_G17R_RETAINED)
+/* Driver objects per job (agxw_g17_job.h user objects) and the largest one. */
+#define AGXW_G17R_OBJECTS 48u
+#define AGXW_G17R_OBJECT_PAGES 256u
+/* DestroyDevice waits this long, servicing, for a VM's work to go idle (fix 3). */
+#define AGXW_G17R_DESTROY_WAIT_MS 1000u
+/* Expected-and-benign VidMm writes into the driver range journaled per boot. */
+#define AGXW_G17R_SKIP_JOURNAL 8
 #define AGXW_G17R_WHERE(vm, ctx, cid) \
     ((ULONG)((vm) & 0xffu) | ((ULONG)((ctx) & 0xffu) << 8) | ((ULONG)((cid) & 0xffffu) << 16))
-
-enum agxw_g17r_fence_state {
-    AGXW_G17R_FENCE_QUEUED = 1,    /* accepted, waiting behind the VM's in-flight generation */
-    AGXW_G17R_FENCE_PUBLISHED = 2, /* agxw_g17_job_submit accepted it */
-    AGXW_G17R_FENCE_RETIRED = 3,
-    AGXW_G17R_FENCE_FAULTED = 4,
-    AGXW_G17R_FENCE_DROPPED = 5    /* after the adapter was lost: never reported */
-};
-
-typedef struct _AGXW_G17R_FENCE {
-    UINT Fence;
-    uint8_t VmId;
-    uint8_t State;
-    uint8_t NotifyFailed;
-    uint8_t Reserved;
-} AGXW_G17R_FENCE;
+/* Must equal prot_user_rw in core/agxw_g17_job.c: every driver object of a
+ * device VM is mapped through user_object() with that protection. */
+static const struct ntasi_agx_uat_prot AgxwG17rObjectProt = {1, 2, 1, 0, 2, 0, 1};
 
 typedef struct _AGXW_G17R_PENDING_SUBMIT {
     UINT Fence;
@@ -72,18 +68,24 @@ typedef struct _AGXW_G17R_VM {
     uint32_t Context; /* TTBAT slot 5..62, 0 = none */
     BOOLEAN Assigned;
     BOOLEAN Published;
-    BOOLEAN Stale;     /* root replaced under a live job session */
-    BOOLEAN JobBroken; /* open failed or the private mapping vanished */
+    BOOLEAN Stale;      /* root replaced under a live job session */
+    BOOLEAN JobBroken;  /* open failed or the driver mappings could not be restored */
     BOOLEAN Inflight;
+    BOOLEAN Retained;   /* a destroyed device's job (slot >= AGXW_VM_CONTEXT_COUNT) */
+    BOOLEAN Redirected; /* TTBAT names the empty root: VidMm's root may be freed */
     UINT InflightFence;
+    HANDLE Process;     /* the device's KMD process (VidMm root owner) */
     uint64_t EmptyRoot;
     PUCHAR EmptyRootCpu;
     uint64_t Root;
     uint64_t Ttb[2];
     struct agxw_kernel_uat_mapper *Mapper;
     struct agxw_g17_job *Job;
-    uint64_t ProbeVa; /* a driver object the M6 check re-translates before each submit */
-    uint64_t ProbePa;
+    /* Fix 1c/1d: every driver object the job mapped, and check scratch. */
+    struct agxw_g17_vm_object *Objects;
+    uint32_t ObjectCount;
+    uint64_t *CheckPages;
+    struct ntasi_agx_uat_path_snapshot *CheckJournal;
     AGXW_G17R_PENDING_SUBMIT *Pending; /* AGXW_G17R_PENDING slots, allocated with the job */
     uint32_t PendingHead;
     uint32_t PendingCount;
@@ -105,13 +107,14 @@ typedef struct _AGXW_G17R_STATE {
     /* DeviceLock */
     uint64_t ContextsBusy;     /* assigned to a live VM, or retained */
     uint64_t ContextsRetained; /* kept for a retained job session until reboot */
-    AGXW_G17R_VM Vm[AGXW_VM_CONTEXT_COUNT];
-    AGXW_G17R_FENCE Fences[AGXW_G17R_FENCES];
-    uint32_t FenceHead;
-    uint32_t FenceCount;
-    struct agxw_g17_job *Retained[AGXW_G17R_RETAINED];
-    ULONG RetainedCount;
+    AGXW_G17R_VM Vm[AGXW_G17R_SLOTS];
+    ULONG NextRetained; /* retained slots used (never reused) */
+    struct agxw_vm_g17_fence_ring Fences;
     AGXW_G17R_TABLE Tables[AGXW_G17R_TABLES];
+    /* Fix 1a: AgxwG17ReserveVa (default 1) -- job open requires the process's
+     * DxgkCbReserveGpuVirtualAddressRange of the driver range to have succeeded. */
+    BOOLEAN RequireReservation;
+    volatile LONG LeafSkipsJournaled;
     ULONG TableCount;
     /* interlocked */
     volatile LONG Outstanding;
@@ -399,7 +402,7 @@ static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_
                 break;
             }
         }
-        for (ULONG v = 1; cpu == 0u && v < AGXW_VM_CONTEXT_COUNT; v++)
+        for (ULONG v = 1; cpu == 0u && v < AGXW_G17R_SLOTS; v++)
         {
             if (st->Vm[v].EmptyRootCpu != NULL && st->Vm[v].EmptyRoot == Physical)
                 cpu = (uint64_t)(ULONG_PTR)st->Vm[v].EmptyRootCpu;
@@ -414,6 +417,10 @@ static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_
 }
 
 /* ---- VM backend (CreateDevice / DestroyDevice, DeviceLock held) --------------------- */
+
+static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot);
+static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
+static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
 
 static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
                                 const struct agxw_vm_description *Description)
@@ -464,11 +471,38 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
     vm->EmptyRoot = emptyRoot;
     vm->EmptyRootCpu = emptyCpu;
     vm->Context = ctx;
+    vm->Process = (HANDLE)(ULONG_PTR)Description->process_cookie;
     vm->Assigned = TRUE;
     st->ContextsBusy |= UINT64_C(1) << ctx;
     AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS,
                    AGXW_G17R_WHERE(VmId, ctx, 0), Description->pasid);
     return 0;
+}
+
+/* Fix 3: service this slot (and only it) until it is idle or the bound runs
+ * out. DeviceLock is held: the poll worker cannot race; retired fences stay
+ * RETIRED in the ring and are reported by the next poll, with no lock held. */
+static BOOLEAN AgxwG17rWaitIdleLocked(AGXW_G17R_STATE *St, ULONG Slot, ULONG Ms)
+{
+    AGXW_G17R_VM *vm = &St->Vm[Slot];
+    ULONGLONG start = KeQueryInterruptTime();
+    LARGE_INTEGER step;
+
+    step.QuadPart = -10000; /* 1 ms */
+    for (;;)
+    {
+        if (!vm->Inflight && vm->PendingCount == 0u)
+            return TRUE;
+        if (InterlockedCompareExchange(&St->Lost, 0, 0) != 0 || vm->Job == NULL ||
+            AgxwG17rServiceSlotLocked(St, Slot) < 0)
+            return FALSE;
+        if (!vm->Inflight && vm->PendingCount == 0u)
+            return TRUE;
+        if (KeQueryInterruptTime() - start >= (ULONGLONG)Ms * 10000u ||
+            KeGetCurrentIrql() != PASSIVE_LEVEL)
+            return FALSE;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &step);
+    }
 }
 
 static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
@@ -477,8 +511,9 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     AGXW_G17R_STATE *st = AgxwG17rState(adapter);
     AGXW_G17R_VM *vm;
-    BOOLEAN retain;
-    uint32_t ctx;
+    BOOLEAN idle;
+    uint32_t ctx, action;
+    ULONG where;
     int result = 0;
 
     AGXW_UNUSED(Description);
@@ -488,30 +523,81 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
     if (!vm->Assigned)
         return 0;
     ctx = vm->Context;
-    /* A job session owns its slot for the life of the boot (job item 84), and
-     * its driver objects hang off the root this slot names: keep both. */
-    retain = vm->Job != NULL || vm->Inflight || vm->PendingCount != 0u;
-    if (vm->Published && !retain)
+    where = AGXW_G17R_WHERE(VmId, ctx, 0);
+    /* Fix 3: never return while the GPU may still use VidMm's root. */
+    idle = AgxwG17rWaitIdleLocked(st, VmId, AGXW_G17R_DESTROY_WAIT_MS);
+    action = agxw_vm_g17_destroy_action(vm->Published, vm->Job != NULL, idle);
+    if ((action & AGXW_VM_G17_DESTROY_CLEAR) != 0u)
     {
-        result = agxw_g17_boot_replace_context(st->Boot, ctx, 0, 0);
-        if (result != 0)
-            retain = TRUE;
+        result = agxw_g17_boot_redirect_context(st->Boot, ctx, 0, 0);
+        if (result != 0) /* could not clear: name the empty root instead */
+            action |= AGXW_VM_G17_DESTROY_REDIRECT | AGXW_VM_G17_DESTROY_RETAIN;
     }
-    if (retain)
+    if ((action & AGXW_VM_G17_DESTROY_REDIRECT) != 0u)
     {
+        uint64_t empty = vm->EmptyRoot | 1u | ((uint64_t)ctx << 48);
+
+        result = agxw_g17_boot_redirect_context(st->Boot, ctx, empty, empty);
+        if (result == 0)
+        {
+            vm->Redirected = TRUE;
+            vm->Ttb[0] = vm->Ttb[1] = empty;
+            AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_REDIRECTED,
+                           STATUS_SUCCESS, where, empty);
+        }
+        else
+        {
+            /* The slot may still name a root VidMm is about to free: stop. */
+            action |= AGXW_VM_G17_DESTROY_LOSE | AGXW_VM_G17_DESTROY_RETAIN;
+            AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_PUBLISH_FAILED,
+                           result, where, vm->Ttb[0]);
+        }
+    }
+    if ((action & AGXW_VM_G17_DESTROY_LOSE) != 0u)
+    {
+        struct agxw_vm_g17_fence *f =
+            vm->Inflight ? agxw_vm_g17_fence_find(&st->Fences, vm->InflightFence, VmId) : NULL;
+
+        AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_DESTROY_BUSY,
+                       STATUS_DEVICE_BUSY, where,
+                       ((ULONGLONG)vm->PendingCount << 32) | vm->InflightFence);
+        if (f != NULL)
+            f->state = AGXW_VM_G17_FENCE_FAULTED; /* reported: the adapter is lost */
+        AgxwG17rDropOutstanding(st);
+        if (st->Boot->running && !st->Boot->faulted)
+            agxw_g17_boot_fault(st->Boot, AGXW_G17_JOB_ERR_TIMEOUT, 0x44535452u /* 'DSTR' */);
+        AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_TIMEOUT);
+    }
+    if ((action & AGXW_VM_G17_DESTROY_RETAIN) != 0u)
+    {
+        /* Fix 2: the job, its tables, its empty root and its fences move to a
+         * retained slot the poll keeps servicing. The TTBAT slot is never
+         * handed out again. Nothing is freed. */
+        ULONG slot = AGXW_VM_CONTEXT_COUNT + st->NextRetained;
+
         st->ContextsRetained |= UINT64_C(1) << ctx;
-        if (vm->Job != NULL && st->RetainedCount < AGXW_G17R_RETAINED)
-            st->Retained[st->RetainedCount++] = vm->Job;
-        AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_RETAINED, result,
-                       AGXW_G17R_WHERE(VmId, ctx, 0), vm->Ttb[0]);
-        /* The retained slot still names this empty root: the next device on
-         * this VmId allocates its own. Nothing is freed. */
-        RtlZeroMemory(vm, sizeof(*vm));
+        if (st->NextRetained < AGXW_G17R_RETAINED)
+        {
+            st->NextRetained++;
+            st->Vm[slot] = *vm;
+            st->Vm[slot].Retained = TRUE;
+            st->Vm[slot].Assigned = FALSE;
+            (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, slot);
+        }
+        else if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
+        {
+            /* No record left to service them: fail them rather than starve. */
+            (VOID)agxw_vm_g17_fence_drop(&st->Fences, VmId);
+            AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_STATE);
+        }
+        AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_RETAINED, result, where,
+                       ((ULONGLONG)action << 32) | slot);
+        RtlZeroMemory(vm, sizeof(*vm)); /* the retained record keeps the empty root */
         return 0;
     }
     st->ContextsBusy &= ~(UINT64_C(1) << ctx);
-    AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS,
-                   AGXW_G17R_WHERE(VmId, ctx, 0), vm->Ttb[0]);
+    AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS, where,
+                   action);
     {
         uint64_t emptyRoot = vm->EmptyRoot;
         PUCHAR emptyCpu = vm->EmptyRootCpu;
@@ -594,11 +680,16 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
         return STATUS_INVALID_DEVICE_STATE;
     }
     st->IdleServiceMs = 16u;
+    st->RequireReservation = TRUE;
     {
         ULONG value = 0;
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleServiceMs",
                                    &value))
             st->IdleServiceMs = value > 1000u ? 1000u : value;
+        /* Operator opt-out only: then the paging guard and the per-submit
+         * object check are the sole protection of the driver range. */
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17ReserveVa", &value))
+            st->RequireReservation = value != 0u;
     }
     KeInitializeSpinLock(&st->JournalLock);
     agxw_g17_ddi_journal_init(&st->Journal);
@@ -859,48 +950,22 @@ NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContex
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN AgxwG17rFencePush(AGXW_G17R_STATE *St, UINT Fence, uint32_t VmId, uint8_t State)
+static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St)
 {
-    AGXW_G17R_FENCE *f;
-
-    if (St->FenceCount >= AGXW_G17R_FENCES)
-        return FALSE;
-    f = &St->Fences[(St->FenceHead + St->FenceCount) % AGXW_G17R_FENCES];
-    RtlZeroMemory(f, sizeof(*f));
-    f->Fence = Fence;
-    f->VmId = (uint8_t)VmId;
-    f->State = State;
-    St->FenceCount++;
-    (VOID)InterlockedExchange(&St->Outstanding, (LONG)St->FenceCount);
-    return TRUE;
-}
-
-static AGXW_G17R_FENCE *AgxwG17rFenceFind(AGXW_G17R_STATE *St, UINT Fence, uint32_t VmId)
-{
-    for (uint32_t i = 0; i < St->FenceCount; i++)
-    {
-        AGXW_G17R_FENCE *f = &St->Fences[(St->FenceHead + i) % AGXW_G17R_FENCES];
-        if (f->Fence == Fence && f->VmId == VmId &&
-            (f->State == AGXW_G17R_FENCE_QUEUED || f->State == AGXW_G17R_FENCE_PUBLISHED))
-            return f;
-    }
-    return NULL;
+    (VOID)InterlockedExchange(&St->Outstanding, (LONG)St->Fences.count);
 }
 
 /* After a loss: nothing still queued or running is ever reported, except the
- * fence the failure belongs to (FAULTED). */
+ * fence the failure belongs to (already FAULTED). Every pending queue is
+ * emptied the same way, live and retained. */
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
 {
-    for (uint32_t i = 0; i < St->FenceCount; i++)
-    {
-        AGXW_G17R_FENCE *f = &St->Fences[(St->FenceHead + i) % AGXW_G17R_FENCES];
-        if (f->State == AGXW_G17R_FENCE_QUEUED || f->State == AGXW_G17R_FENCE_PUBLISHED)
-            f->State = AGXW_G17R_FENCE_DROPPED;
-    }
-    for (ULONG v = 1; v < AGXW_VM_CONTEXT_COUNT; v++)
+    (VOID)agxw_vm_g17_fence_drop(&St->Fences, AGXW_VM_G17_ALL_SLOTS);
+    for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
         St->Vm[v].Inflight = FALSE;
         St->Vm[v].PendingCount = 0;
+        St->Vm[v].PendingHead = 0;
     }
 }
 
@@ -909,6 +974,83 @@ static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Res
     (VOID)InterlockedExchange(&St->Lost, 1);
     (VOID)InterlockedExchange(&St->JournalDirty, 1);
     AgxwG17rSchedulePersist(St, Job, Result);
+}
+
+/* Fix 1c/1d: check every driver object of a slot's job; re-assert once on a
+ * mismatch (or always, after a VidMm PDE change). A mapping still wrong after
+ * that breaks the job: no later submit may reach the firmware. */
+static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
+                                          USHORT Ddi, uint32_t Flags)
+{
+    struct agxw_g17_vm_check check;
+    int result;
+
+    if (Vm->Mapper == NULL || Vm->Objects == NULL || Vm->ObjectCount == 0u)
+    {
+        Vm->JobBroken = TRUE;
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PRIVATE_MAPPING_LOST,
+                       STATUS_INVALID_DEVICE_STATE, AGXW_G17R_WHERE(Slot, Vm->Context, 0), 0);
+        return FALSE;
+    }
+    result = agxw_g17_vm_objects_check(Vm->Mapper, Vm->Objects, Vm->ObjectCount,
+                                       &AgxwG17rObjectProt, Vm->CheckPages, Vm->CheckJournal,
+                                       AGXW_G17R_OBJECT_PAGES, Flags, &check);
+    if (check.reasserted != 0u && (Flags & AGXW_G17_VM_CHECK_REASSERT_ALWAYS) == 0u)
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_REASSERTED, check.reassert_status,
+                       AGXW_G17R_WHERE(Slot, Vm->Context, 0),
+                       ((ULONGLONG)check.reasserted << 32) | check.pages_checked);
+    if (result == 0)
+        return TRUE;
+    Vm->JobBroken = TRUE;
+    AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PRIVATE_MAPPING_LOST, result != 1 ? result : check.reassert_status,
+                   AGXW_G17R_WHERE(Slot, Vm->Context, 0),
+                   (check.first_bad_va & UINT64_C(0x3ffffffffff)) |
+                       ((ULONGLONG)(check.mismatched > 0x3fffffu ? 0x3fffffu : check.mismatched)
+                        << 42));
+    return FALSE;
+}
+
+/* The user objects agxw_g17_job.c placed in the driver range, one per
+ * map_pages call (user_object). */
+static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, const struct agxw_g17_job *Job,
+                                       struct agxw_g17_vm_object *Out, uint32_t Capacity)
+{
+    const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
+    const struct agxw_g17_job_object *list[AGXW_G17R_OBJECTS];
+    uint32_t n = 0, count = 0;
+
+    list[n++] = &Job->usc_directory;
+    list[n++] = &Job->usc_freelist;
+    for (uint32_t i = 0; i < RTL_NUMBER_OF(Job->usc_blocks); i++)
+        list[n++] = &Job->usc_blocks[i];
+    for (uint32_t i = 0; i < RTL_NUMBER_OF(Job->pb_blocks); i++)
+        list[n++] = &Job->pb_blocks[i];
+    list[n++] = &Job->page_list;
+    list[n++] = &Job->metrics;
+    list[n++] = &Job->scene;
+    list[n++] = &Job->discard;
+    list[n++] = &Job->target;
+    list[n++] = &Job->tpc;
+    list[n++] = &Job->deflake;
+    list[n++] = &Job->ta_status;
+    list[n++] = &Job->fragment_status;
+    list[n++] = &Job->auxiliary;
+    list[n++] = &Job->compute;
+    for (uint32_t i = 0; i < n && count < Capacity; i++)
+    {
+        const struct agxw_g17_job_object *o = list[i];
+        uint64_t pages = o->bytes / AGXW_G17R_PAGE;
+
+        if (!o->mapped || pages == 0u || pages > AGXW_G17R_OBJECT_PAGES ||
+            o->va < profile->private_start || o->va + o->bytes > profile->private_end)
+            continue;
+        Out[count].va = o->va;
+        Out[count].physical = o->memory.physical;
+        Out[count].pages = (uint32_t)pages;
+        Out[count].reserved = 0;
+        count++;
+    }
+    return count;
 }
 
 static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
@@ -921,12 +1063,21 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     struct agxw_kernel_uat_page root0, root1;
     struct agxw_g17_job_vm jvm;
     struct agxw_g17_job *job;
-    const struct agxw_g17_job_object *probe;
     ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, Context->ContextId);
     ULONGLONG start;
     uint64_t rootCpu = 0, elapsedUs;
+    LONG reservation;
     int result;
 
+    /* Fix 1a: driver objects go only into a VA space where dxgkrnl was told
+     * the range is not the client's. */
+    reservation = AgxwG17RenderProcessReservationLocked(St->Adapter, Vm->Process);
+    if (St->RequireReservation && reservation != AGXW_G17_RESERVATION_OK)
+    {
+        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_RESERVATION,
+                       STATUS_INVALID_DEVICE_STATE, where, (ULONGLONG)(ULONG)reservation);
+        return STATUS_INVALID_PARAMETER;
+    }
     if (Vm->Mapper == NULL)
     {
         struct agxw_kernel_uat_mapper *mapper;
@@ -971,14 +1122,32 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     Vm->Pending = (AGXW_G17R_PENDING_SUBMIT *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, AGXW_G17R_PENDING * sizeof(AGXW_G17R_PENDING_SUBMIT),
         AGXW_G17R_TAG);
-    if (job == NULL || Vm->Pending == NULL)
+    Vm->Objects = (struct agxw_g17_vm_object *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECTS * sizeof(struct agxw_g17_vm_object),
+        AGXW_G17R_TAG);
+    Vm->CheckPages = (uint64_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECT_PAGES * sizeof(uint64_t), AGXW_G17R_TAG);
+    Vm->CheckJournal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECT_PAGES * sizeof(struct ntasi_agx_uat_path_snapshot),
+        AGXW_G17R_TAG);
+    if (job == NULL || Vm->Pending == NULL || Vm->Objects == NULL || Vm->CheckPages == NULL ||
+        Vm->CheckJournal == NULL)
     {
-        /* Nothing firmware-visible yet: these two may still go back. */
+        /* Nothing firmware-visible yet: these may still go back. */
         if (job != NULL)
             ExFreePoolWithTag(job, AGXW_G17R_TAG);
         if (Vm->Pending != NULL)
             ExFreePoolWithTag(Vm->Pending, AGXW_G17R_TAG);
+        if (Vm->Objects != NULL)
+            ExFreePoolWithTag(Vm->Objects, AGXW_G17R_TAG);
+        if (Vm->CheckPages != NULL)
+            ExFreePoolWithTag(Vm->CheckPages, AGXW_G17R_TAG);
+        if (Vm->CheckJournal != NULL)
+            ExFreePoolWithTag(Vm->CheckJournal, AGXW_G17R_TAG);
         Vm->Pending = NULL;
+        Vm->Objects = NULL;
+        Vm->CheckPages = NULL;
+        Vm->CheckJournal = NULL;
         AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_ALLOCATION,
                        STATUS_INSUFFICIENT_RESOURCES, where, sizeof(*job));
         return STATUS_INVALID_PARAMETER;
@@ -1010,46 +1179,38 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
         }
         return STATUS_INVALID_PARAMETER;
     }
-    /* M6: one driver object re-translated before every later submit. */
-    probe = job->usc_directory.mapped ? &job->usc_directory
-            : job->target.mapped      ? &job->target
-                                      : NULL;
-    if (probe != NULL)
-    {
-        Vm->ProbeVa = probe->va;
-        Vm->ProbePa = probe->memory.physical;
-    }
+    Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, job, Vm->Objects, AGXW_G17R_OBJECTS);
     AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_OK, STATUS_SUCCESS, where,
-                   ((ULONGLONG)job->trace.allocations << 32) | (elapsedUs & 0xffffffffu));
+                   ((ULONGLONG)Vm->ObjectCount << 48) |
+                       ((ULONGLONG)(job->trace.allocations & 0xffffu) << 32) |
+                       (elapsedUs & 0xffffffffu));
+    /* The job core verified every leaf it wrote; this proves the km object
+     * list matches what it mapped before anything depends on it. */
+    if (!AgxwG17rObjectsIntactLocked(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, 0u))
+        return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
-}
-
-static BOOLEAN AgxwG17rProbeIntact(AGXW_G17R_VM *Vm)
-{
-    uint64_t pa = 0, pte = 0;
-
-    if (Vm->ProbeVa == 0u)
-        return TRUE; /* nothing to check */
-    return agxw_kernel_uat_translate(Vm->Mapper, Vm->ProbeVa, &pa, &pte) == 0 &&
-           pa == Vm->ProbePa;
 }
 
 /* Publish one generation. Returns STATUS_SUCCESS, a refusal (nothing written),
  * or a terminal failure (the session faulted; *Lost set). */
-static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
+static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
                                 const void *Payload, uint32_t Bytes, UINT Fence, BOOLEAN *Lost)
 {
-    ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, 0);
+    ULONG where = AGXW_G17R_WHERE(Slot, Vm->Context, 0);
     int result;
 
     *Lost = FALSE;
-    if (!AgxwG17rProbeIntact(Vm))
+    if (Vm->Redirected || Vm->Stale || Vm->JobBroken)
     {
-        Vm->JobBroken = TRUE;
-        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_PRIVATE_MAPPING_LOST,
-                       STATUS_INVALID_ADDRESS, where, Vm->ProbeVa);
+        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT,
+                       Vm->Stale ? AGXW_G17_REASON_ROOT_STALE : AGXW_G17_REASON_JOB_OPEN_FAILED,
+                       STATUS_INVALID_DEVICE_STATE, where, Fence);
         return STATUS_INVALID_PARAMETER;
     }
+    /* Fix 1d: every driver object, every page, PA and permission. */
+    if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT,
+                                     AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))
+        return STATUS_INVALID_PARAMETER;
     result = agxw_g17_job_submit(Vm->Job, Payload, Bytes, Fence, NULL);
     if (result == 0)
     {
@@ -1098,7 +1259,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        STATUS_DEVICE_HARDWARE_ERROR, where, SubmissionFenceId);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    /* Exactly one drm_asahi RENDER command, no barriers (first scope). */
+    /* Exactly one drm_asahi RENDER command, no barriers (first scope). The
+     * header is read only after CmdbufSize covers it (fix 4). */
     if (CmdbufSize < sizeof(header))
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_HEADER,
@@ -1146,12 +1308,11 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        (ULONGLONG)InterlockedCompareExchange(&st->ShadowLive, 0, 0));
         return STATUS_NOT_SUPPORTED;
     }
-    if (st->FenceCount >= AGXW_G17R_FENCES ||
-        (vm->Job != NULL && (vm->Inflight || vm->PendingCount != 0u) &&
-         vm->PendingCount >= AGXW_G17R_PENDING))
+    if (st->Fences.count >= AGXW_VM_G17_FENCES || vm->PendingCount >= AGXW_G17R_PENDING)
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_QUEUE_FULL,
-                       STATUS_DEVICE_BUSY, where, st->FenceCount | ((ULONGLONG)vm->PendingCount << 32));
+                       STATUS_DEVICE_BUSY, where,
+                       st->Fences.count | ((ULONGLONG)vm->PendingCount << 32));
         return STATUS_DEVICE_BUSY;
     }
     if (vm->Job == NULL)
@@ -1171,7 +1332,9 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         p->Bytes = header.size;
         RtlCopyMemory(p->Payload, payload, header.size);
         vm->PendingCount++;
-        (VOID)AgxwG17rFencePush(st, SubmissionFenceId, VmId, AGXW_G17R_FENCE_QUEUED);
+        (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
+                                     AGXW_VM_G17_FENCE_QUEUED);
+        AgxwG17rSyncOutstanding(st);
         *ArmPoll = TRUE;
         return STATUS_SUCCESS;
     }
@@ -1186,9 +1349,73 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     }
     if (!NT_SUCCESS(status))
         return status;
-    (VOID)AgxwG17rFencePush(st, SubmissionFenceId, VmId, AGXW_G17R_FENCE_PUBLISHED);
+    (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
+                                 AGXW_VM_G17_FENCE_PUBLISHED);
+    AgxwG17rSyncOutstanding(st);
     *ArmPoll = TRUE;
     return STATUS_SUCCESS;
+}
+
+/* ---- VidMm page-table changes (BuildPagingBuffer, DeviceLock held) ------------------- */
+
+/* Fix 1c: VidMm rewrote a non-leaf table of `Process`. Any PDE above a table
+ * holding driver leaves may now name a different (or no) child: re-assert
+ * every driver mapping of every job in that process before anything else
+ * runs. The address space is idle (PageTableUpdateRequireAddressSpaceIdle). */
+_Use_decl_annotations_
+VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, UINT Level)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL || Process == NULL || Level == 0u ||
+        InterlockedCompareExchange(&st->Lost, 0, 0) != 0)
+        return;
+    for (ULONG v = 1; v < AGXW_VM_CONTEXT_COUNT; v++)
+    {
+        AGXW_G17R_VM *vm = &st->Vm[v];
+
+        if (!vm->Assigned || vm->Process != Process || vm->Job == NULL || vm->JobBroken ||
+            vm->Stale || vm->Redirected)
+            continue;
+        if (AgxwG17rObjectsIntactLocked(st, vm, v, AGXW_G17_DDI_BUILD_PAGING,
+                                        AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))
+            continue;
+        if (vm->Inflight || vm->PendingCount != 0u)
+        {
+            /* Work the firmware may still run through a hole: terminal. The
+             * running generation is reported as a fault, never left to time out. */
+            struct agxw_vm_g17_fence *f =
+                vm->Inflight ? agxw_vm_g17_fence_find(&st->Fences, vm->InflightFence, v) : NULL;
+
+            if (f != NULL)
+                f->state = AGXW_VM_G17_FENCE_FAULTED;
+            AgxwG17rDropOutstanding(st);
+            AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_MAPPING);
+            return;
+        }
+    }
+}
+
+/* Fix 1b: the paging path skipped VidMm leaf writes that landed in the driver
+ * range. Valid ones would mean VidMm placed a client page there. */
+_Use_decl_annotations_
+VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skipped,
+                               ULONG ValidSkipped, ULONGLONG FirstVa)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONGLONG detail;
+
+    AGXW_UNUSED(Process);
+    if (st == NULL || Skipped == 0u)
+        return;
+    if (ValidSkipped == 0u &&
+        InterlockedIncrement(&st->LeafSkipsJournaled) > AGXW_G17R_SKIP_JOURNAL)
+        return;
+    detail = (FirstVa & UINT64_C(0x3ffffffffff)) |
+             ((ULONGLONG)(Skipped > 0x7ffu ? 0x7ffu : Skipped) << 42) |
+             ((ULONGLONG)(ValidSkipped > 0x7ffu ? 0x7ffu : ValidSkipped) << 53);
+    AgxwG17rRecord(st, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_DRIVER_RANGE_SKIP,
+                   ValidSkipped != 0u ? STATUS_CONFLICTING_ADDRESSES : STATUS_SUCCESS, 0, detail);
 }
 
 /* ---- Completion (the 2 ms poll worker) ---------------------------------------------- */
@@ -1205,9 +1432,78 @@ BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter)
                            st->Boot->running && !st->Boot->faulted));
 }
 
-/* DeviceLock held. One bounded service step for every VM with work. */
+/* DeviceLock held. One bounded service step for one slot (live or retained).
+ * Returns 0, or a negative job result after which the adapter is lost. */
+static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
+{
+    AGXW_G17R_VM *vm = &St->Vm[Slot];
+    struct agxw_vm_g17_fence *f;
+    uint64_t tag = 0;
+    int result;
+
+    if (!vm->Inflight || vm->Job == NULL)
+        return 0;
+    result = agxw_g17_job_service(vm->Job, &tag);
+    if (result == AGXW_G17_JOB_SERVICE_PENDING)
+        return 0;
+    f = agxw_vm_g17_fence_find(&St->Fences, vm->InflightFence, Slot);
+    if (result < 0)
+    {
+        vm->Inflight = FALSE;
+        vm->JobBroken = TRUE;
+        AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_JOB_FAULTED, result,
+                       AGXW_G17R_WHERE(Slot, vm->Context, 0),
+                       ((ULONGLONG)vm->Job->trace.failed_stage << 32) | vm->InflightFence);
+        if (f != NULL)
+            f->state = AGXW_VM_G17_FENCE_FAULTED; /* reported; everything else dropped */
+        AgxwG17rDropOutstanding(St);
+        AgxwG17rLose(St, vm->Job, result);
+        return result;
+    }
+    /* RETIRED, or IDLE (nothing in flight after all): the generation is done. */
+    if (result != AGXW_G17_JOB_SERVICE_RETIRED || tag != vm->InflightFence)
+        AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_ARGUMENT, result,
+                       AGXW_G17R_WHERE(Slot, vm->Context, 0), (tag << 32) | vm->InflightFence);
+    if (f != NULL)
+        f->state = AGXW_VM_G17_FENCE_RETIRED;
+    vm->Inflight = FALSE;
+    if (vm->Retired++ == 0u)
+        AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS,
+                       AGXW_G17R_WHERE(Slot, vm->Context, 0),
+                       ((ULONGLONG)vm->Job->generation << 32) | vm->InflightFence);
+    while (vm->PendingCount != 0u && !vm->Inflight)
+    {
+        AGXW_G17R_PENDING_SUBMIT *p = &vm->Pending[vm->PendingHead];
+        BOOLEAN lost = FALSE;
+        NTSTATUS status;
+
+        vm->PendingHead = (vm->PendingHead + 1u) % AGXW_G17R_PENDING;
+        vm->PendingCount--;
+        f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, Slot);
+        status = AgxwG17rPublish(St, vm, Slot, p->Payload, p->Bytes, p->Fence, &lost);
+        if (NT_SUCCESS(status))
+        {
+            if (f != NULL)
+                f->state = AGXW_VM_G17_FENCE_PUBLISHED;
+            continue;
+        }
+        /* An accepted packet the job could not run: report it as a fault (TDR)
+         * rather than as work that ran. Terminal either way. */
+        vm->JobBroken = TRUE;
+        if (f != NULL)
+            f->state = AGXW_VM_G17_FENCE_FAULTED;
+        AgxwG17rDropOutstanding(St);
+        AgxwG17rLose(St, vm->Job, (LONG)status);
+        return lost ? AGXW_G17_JOB_ERR_FIRMWARE : AGXW_G17_JOB_ERR_STATE;
+    }
+    return 0;
+}
+
+/* DeviceLock held. */
 static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
 {
+    BOOLEAN busy = FALSE;
+
     if (InterlockedCompareExchange(&St->TimeoutPending, 0, 0) != 0)
     {
         /* A TDR with G17 work outstanding: there is no G17 recovery. Stop both
@@ -1221,13 +1517,13 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
     }
     if (InterlockedCompareExchange(&St->Lost, 0, 0) != 0)
         return;
+    for (ULONG v = 1; v < AGXW_G17R_SLOTS && !busy; v++)
+        busy = St->Vm[v].Inflight && St->Vm[v].Job != NULL;
+    if (!busy)
     {
-        BOOLEAN busy = FALSE;
         ULONGLONG now = KeQueryInterruptTime();
 
-        for (ULONG v = 1; v < AGXW_VM_CONTEXT_COUNT && !busy; v++)
-            busy = St->Vm[v].Inflight && St->Vm[v].Job != NULL;
-        if (!busy && St->IdleServiceMs != 0u && St->Boot->running && !St->Boot->faulted &&
+        if (St->IdleServiceMs != 0u && St->Boot->running && !St->Boot->faulted &&
             now - St->LastIdlePoll >= (ULONGLONG)St->IdleServiceMs * 10000u)
         {
             int result = agxw_g17_boot_poll(St->Boot);
@@ -1242,86 +1538,15 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
                                0, ((ULONGLONG)0x49444c45u << 32) | St->IdlePolls);
                 AgxwG17rDropOutstanding(St);
                 AgxwG17rLose(St, NULL, result);
-                return;
             }
         }
-        if (!busy)
-            return;
+        return;
     }
-    for (ULONG v = 1; v < AGXW_VM_CONTEXT_COUNT; v++)
+    /* Live VMs and the retained jobs of destroyed devices alike (fix 2). */
+    for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
-        AGXW_G17R_VM *vm = &St->Vm[v];
-        AGXW_G17R_FENCE *f;
-        uint64_t tag = 0;
-        int result;
-
-        if (!vm->Inflight || vm->Job == NULL)
-            continue;
-        result = agxw_g17_job_service(vm->Job, &tag);
-        if (result == AGXW_G17_JOB_SERVICE_PENDING)
-            continue;
-        f = AgxwG17rFenceFind(St, vm->InflightFence, v);
-        if (result < 0)
-        {
-            if (f != NULL)
-                f->State = AGXW_G17R_FENCE_FAULTED;
-            vm->Inflight = FALSE;
-            vm->JobBroken = TRUE;
-            AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_JOB_FAULTED, result,
-                           AGXW_G17R_WHERE(v, vm->Context, 0),
-                           ((ULONGLONG)vm->Job->trace.failed_stage << 32) | vm->InflightFence);
-            AgxwG17rDropOutstanding(St);
-            if (f != NULL)
-                f->State = AGXW_G17R_FENCE_FAULTED; /* DropOutstanding spared it */
-            AgxwG17rLose(St, vm->Job, result);
+        if (AgxwG17rServiceSlotLocked(St, v) < 0)
             return;
-        }
-        /* RETIRED, or IDLE (nothing in flight after all): the generation is done. */
-        if (result != AGXW_G17_JOB_SERVICE_RETIRED || tag != vm->InflightFence)
-            AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_ARGUMENT, result,
-                           AGXW_G17R_WHERE(v, vm->Context, 0),
-                           (tag << 32) | vm->InflightFence);
-        if (f != NULL)
-            f->State = AGXW_G17R_FENCE_RETIRED;
-        vm->Inflight = FALSE;
-        if (vm->Retired++ == 0u)
-            AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS,
-                           AGXW_G17R_WHERE(v, vm->Context, 0),
-                           ((ULONGLONG)vm->Job->generation << 32) | vm->InflightFence);
-        while (vm->PendingCount != 0u && !vm->Inflight)
-        {
-            AGXW_G17R_PENDING_SUBMIT *p = &vm->Pending[vm->PendingHead];
-            BOOLEAN lost = FALSE;
-            NTSTATUS status;
-
-            vm->PendingHead = (vm->PendingHead + 1u) % AGXW_G17R_PENDING;
-            vm->PendingCount--;
-            f = AgxwG17rFenceFind(St, p->Fence, v);
-            status = vm->Stale || vm->JobBroken
-                         ? STATUS_INVALID_DEVICE_STATE
-                         : AgxwG17rPublish(St, vm, v, p->Payload, p->Bytes, p->Fence, &lost);
-            if (lost)
-            {
-                AgxwG17rDropOutstanding(St);
-                if (f != NULL)
-                    f->State = AGXW_G17R_FENCE_FAULTED;
-                AgxwG17rLose(St, vm->Job, (LONG)status);
-                return;
-            }
-            if (f != NULL)
-                f->State = NT_SUCCESS(status) ? AGXW_G17R_FENCE_PUBLISHED : AGXW_G17R_FENCE_FAULTED;
-            if (!NT_SUCCESS(status))
-            {
-                /* An accepted packet the job refused: report it as a fault
-                 * (TDR) rather than as work that ran. */
-                vm->JobBroken = TRUE;
-                AgxwG17rDropOutstanding(St);
-                if (f != NULL)
-                    f->State = AGXW_G17R_FENCE_FAULTED;
-                AgxwG17rLose(St, vm->Job, (LONG)status);
-                return;
-            }
-        }
     }
 }
 
@@ -1333,37 +1558,36 @@ static VOID AgxwG17rNotify(AGXW_G17R_STATE *St)
     for (;;)
     {
         struct agxw_completion_notification n;
-        AGXW_G17R_FENCE head;
+        struct agxw_vm_g17_fence head;
         BOOLEAN dpc = FALSE, dpcCalled = FALSE;
         NTSTATUS status;
 
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
-        if (St->FenceCount == 0u)
+        if (St->Fences.count == 0u)
         {
             ExReleasePushLockExclusive(&adapter->DeviceLock);
             KeLeaveCriticalRegion();
             return;
         }
-        head = St->Fences[St->FenceHead];
-        if (head.State == AGXW_G17R_FENCE_DROPPED)
+        head = St->Fences.entries[St->Fences.head];
+        if (head.state == AGXW_VM_G17_FENCE_DROPPED)
         {
-            St->FenceHead = (St->FenceHead + 1u) % AGXW_G17R_FENCES;
-            St->FenceCount--;
-            (VOID)InterlockedExchange(&St->Outstanding, (LONG)St->FenceCount);
+            (VOID)agxw_vm_g17_fence_pop(&St->Fences, head.fence);
+            AgxwG17rSyncOutstanding(St);
             ExReleasePushLockExclusive(&adapter->DeviceLock);
             KeLeaveCriticalRegion();
             continue;
         }
         ExReleasePushLockExclusive(&adapter->DeviceLock);
         KeLeaveCriticalRegion();
-        if (head.State != AGXW_G17R_FENCE_RETIRED && head.State != AGXW_G17R_FENCE_FAULTED)
+        if (head.state != AGXW_VM_G17_FENCE_RETIRED && head.state != AGXW_VM_G17_FENCE_FAULTED)
             return;
 
         RtlZeroMemory(&n, sizeof(n));
         n.token = 1u; /* no G14 completion-store owner: the fence is the identity */
-        n.submission_fence_id = head.Fence;
-        n.succeeded = head.State == AGXW_G17R_FENCE_RETIRED;
+        n.submission_fence_id = head.fence;
+        n.succeeded = head.state == AGXW_VM_G17_FENCE_RETIRED;
         n.fault = n.succeeded ? NTASI_AGX_QUEUE_FAULT_NONE : NTASI_AGX_QUEUE_FAULT_FIRMWARE;
         status = AgxwCompletionNotifyScheduler(adapter, &n);
         if (NT_SUCCESS(status))
@@ -1374,19 +1598,18 @@ static VOID AgxwG17rNotify(AGXW_G17R_STATE *St)
         AgxwG17rNoteNotify(St, status, dpcCalled, dpc, !n.succeeded);
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&adapter->DeviceLock);
-        if (St->FenceCount != 0u && St->Fences[St->FenceHead].Fence == head.Fence)
+        if (St->Fences.count != 0u && St->Fences.entries[St->Fences.head].fence == head.fence)
         {
             if (NT_SUCCESS(status))
             {
-                St->FenceHead = (St->FenceHead + 1u) % AGXW_G17R_FENCES;
-                St->FenceCount--;
-                (VOID)InterlockedExchange(&St->Outstanding, (LONG)St->FenceCount);
-                if (St->FenceCount == 0u)
+                (VOID)agxw_vm_g17_fence_pop(&St->Fences, head.fence);
+                AgxwG17rSyncOutstanding(St);
+                if (St->Fences.count == 0u)
                     (VOID)InterlockedExchange(&St->JournalUrgent, 1); /* quiescent: write */
             }
             else
             {
-                St->Fences[St->FenceHead].NotifyFailed = 1;
+                St->Fences.entries[St->Fences.head].notify_failed = 1;
             }
         }
         ExReleasePushLockExclusive(&adapter->DeviceLock);
@@ -1394,16 +1617,16 @@ static VOID AgxwG17rNotify(AGXW_G17R_STATE *St)
         if (!NT_SUCCESS(status))
         {
             /* C4: retried at the next poll, never dropped. Journal once per fence. */
-            if (!head.NotifyFailed)
+            if (!head.notify_failed)
                 AgxwG17rRecord(St, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_NOTIFY_FAILED, status,
-                               head.VmId, head.Fence);
+                               head.slot, head.fence);
             return;
         }
         if (!n.succeeded ||
             InterlockedCompareExchange(&St->FirstNotifyJournaled, 1, 0) == 0)
             AgxwG17rRecord(St, AGXW_G17_DDI_NOTIFY,
                            n.succeeded ? AGXW_G17_REASON_OK : AGXW_G17_REASON_JOB_FAULTED,
-                           status, head.VmId, ((ULONGLONG)dpc << 32) | head.Fence);
+                           status, head.slot, ((ULONGLONG)dpc << 32) | head.fence);
     }
 }
 

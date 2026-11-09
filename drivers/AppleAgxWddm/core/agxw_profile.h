@@ -40,4 +40,20 @@ int agxw_profile_context_private_validate(const struct agxw_hardware_profile *pr
 int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *profile,
                                          const struct agxw_submit_private *submit,
                                          uint32_t blob_size);
+/* G17 render (security fix 1a): the part of the driver range that can be
+ * reserved per process with DxgkCbReserveGpuVirtualAddressRange, whose base
+ * and size must be multiples of VidMm's leaf coverage. For J813 and a 32 MiB
+ * coverage that is [0x10_0200_0000, 0x18_0000_0000); the 28 MiB head
+ * [0x10_0040_0000, 0x10_0200_0000) shares the first leaf with client pages and
+ * is guarded by the paging path instead. Returns 0, or -1 (no such range). */
+int agxw_profile_driver_reservation(const struct agxw_hardware_profile *profile,
+                                    uint64_t leaf_coverage, uint64_t *base,
+                                    uint64_t *size);
+/* Security fix 4: a journal detail for a context private blob that never
+ * reads past blob_size. Tag (bits 56..63) 1: bits 0..55 are usc_exec_base;
+ * tag 2: the blob was too short (or NULL) and bits 0..31 are its size. */
+#define AGXW_PROFILE_DETAIL_USC_BASE 1u
+#define AGXW_PROFILE_DETAIL_SHORT_BLOB 2u
+uint64_t agxw_profile_context_private_detail(const struct agxw_context_private *ctx,
+                                             uint32_t blob_size);
 #endif

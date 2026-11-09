@@ -1312,6 +1312,102 @@ int agxw_g17_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
     return 0;
 }
 
+int agxw_g17_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
+                                   uint64_t ttb1)
+{
+    uint8_t *ttbs;
+    int clear = ttb0 == 0u && ttb1 == 0u;
+
+    if (b == NULL || ctx < 5u || ctx >= TTBAT_SLOTS - 1u)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    if (usable(b))
+        return agxw_g17_boot_replace_context(b, ctx, ttb0, ttb1);
+    if (!clear && ((ttb0 & ttb1 & TTB_VALID) == 0u || (ttb0 >> 48) != ctx || (ttb1 >> 48) != ctx))
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    if (clear && (b->job_contexts & (UINT64_C(1) << ctx)) != 0u)
+        return AGXW_G17_BOOT_ERR_BUSY;
+    ttbs = b->config.regions[AGXW_G17_REGION_TTBS].cpu;
+    /* Only after a stop request: no firmware CPU may take the handoff lock. */
+    if (!b->attempted || ttbs == NULL || b->ops.barrier == NULL || b->ops.tlbi_all == NULL ||
+        !(b->faulted || b->trace.retained))
+        return AGXW_G17_BOOT_ERR_STATE;
+    st64(ttbs, (size_t)ctx * 16u, ttb0);
+    b->ops.barrier(b->ops.context);
+    st64(ttbs, (size_t)ctx * 16u + 8u, ttb1);
+    b->ops.barrier(b->ops.context);
+    b->ops.tlbi_all(b->ops.context);
+    return 0;
+}
+
+int agxw_g17_vm_objects_check(struct agxw_kernel_uat_mapper *mapper,
+                              const struct agxw_g17_vm_object *objects, uint32_t count,
+                              const struct ntasi_agx_uat_prot *prot, uint64_t *pages,
+                              struct ntasi_agx_uat_path_snapshot *journal, uint32_t scratch,
+                              uint32_t flags, struct agxw_g17_vm_check *out)
+{
+    static const struct ntasi_agx_uat_params geometry = {42, 42};
+
+    if (out != NULL)
+        memset(out, 0, sizeof(*out));
+    if (mapper == NULL || (objects == NULL && count != 0u) || prot == NULL || pages == NULL ||
+        journal == NULL || out == NULL)
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const struct agxw_g17_vm_object *o = &objects[i];
+        int reasserted = 0;
+
+        if (o->pages == 0u || o->pages > scratch || (o->va & (PAGE - 1u)) != 0u ||
+            (o->physical & (PAGE - 1u)) != 0u)
+            return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+        out->objects++;
+        for (;;)
+        {
+            uint32_t bad = 0;
+            uint64_t first_bad = 0;
+
+            if ((flags & AGXW_G17_VM_CHECK_REASSERT_ALWAYS) != 0u && !reasserted)
+                goto reassert;
+            for (uint32_t n = 0; n < o->pages; n++)
+            {
+                uint64_t va = o->va + (uint64_t)n * PAGE, page = o->physical + (uint64_t)n * PAGE;
+                uint64_t pa = 0, pte = 0, expected = 0;
+
+                out->pages_checked++;
+                if (agxw_kernel_uat_translate(mapper, va, &pa, &pte) != 0 ||
+                    ntasi_agx_uat_pte_encode(&geometry, page, prot, &expected) != 0 ||
+                    pa != page || pte != expected)
+                {
+                    if (bad++ == 0u)
+                        first_bad = va;
+                }
+            }
+            if (bad == 0u)
+                break;
+            if (reasserted || (flags & AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH) == 0u)
+            {
+                out->mismatched += bad;
+                if (out->first_bad_va == 0u)
+                    out->first_bad_va = first_bad;
+                break;
+            }
+        reassert:
+            {
+                int status;
+                for (uint32_t n = 0; n < o->pages; n++)
+                    pages[n] = o->physical + (uint64_t)n * PAGE;
+                status = agxw_kernel_uat_reconcile_pages(mapper, o->va, pages, o->pages, prot,
+                                                         journal, scratch);
+                reasserted = 1;
+                out->reasserted++;
+                if (status != AGXW_KERNEL_UAT_OK && out->reassert_status == 0)
+                    out->reassert_status = status;
+            }
+        }
+    }
+    return out->mismatched != 0u ? 1 : 0;
+}
+
 int agxw_g17_boot_read_context(const struct agxw_g17_boot *b, uint32_t ctx, uint64_t out[2])
 {
     const uint8_t *ttbs;

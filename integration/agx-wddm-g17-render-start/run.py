@@ -26,7 +26,41 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-MIN_CHECKS = 60
+MIN_CHECKS = 110
+
+# One plausible mistake per security fix (FAILURE-MODEL.md F1-F4), applied to
+# a copy of the core; the replay must fail on every one.
+MUTANTS = [
+    ("f1a_reservation_unaligned", "agxw_profile.c",
+     "first = (profile->private_start + leaf_coverage - 1u) & ~(leaf_coverage - 1u);",
+     "first = profile->private_start;"),
+    ("f1b_span_ignores_start_index", "agxw_paging.c",
+     "back = (uint64_t)start_index * logical_page_size;", "back = 0u;"),
+    ("f1b_span_drops_last_entry", "agxw_paging.c",
+     "*skip_count = (uint32_t)((hi - va0 + native - 1u) / native) - *skip_first;",
+     "*skip_count = (uint32_t)((hi - va0) / native) - *skip_first;"),
+    ("f1b_va_width_ignored", "agxw_paging.c",
+     "(first_pte_virtual_address >= (UINT64_C(1) << va_bits) ||",
+     "(first_pte_virtual_address >= (UINT64_C(1) << AGXW_VA_BITS) ||"),
+    ("f1d_physical_only", "agxw_g17_boot.c",
+     "pa != page || pte != expected)", "pa != page)"),
+    ("f1d_first_page_only", "agxw_g17_boot.c",
+     "for (uint32_t n = 0; n < o->pages; n++)\n            {\n                uint64_t va = o->va",
+     "for (uint32_t n = 0; n < 1u; n++)\n            {\n                uint64_t va = o->va"),
+    ("f1c_no_reassert", "agxw_g17_boot.c",
+     "status = agxw_kernel_uat_reconcile_pages(mapper, o->va, pages, o->pages, prot,",
+     "status = 0 * agxw_kernel_uat_reconcile_pages(mapper, o->va, pages, 0u, prot,"),
+    ("f2_relocate_noop", "agxw_vm.c",
+     "f->slot = (uint8_t)to;", "(void)to;"),
+    ("f3_clear_job_slot", "agxw_vm.c",
+     "action |= (job_owned || !idle) ? AGXW_VM_G17_DESTROY_REDIRECT",
+     "action |= (!idle) ? AGXW_VM_G17_DESTROY_REDIRECT"),
+    ("f3_no_unlocked_redirect", "agxw_g17_boot.c",
+     "!(b->faulted || b->trace.retained))", "1)"),
+    ("f4_detail_unchecked", "agxw_profile.c",
+     "blob_size < offsetof(struct agxw_context_private, usc_exec_base) + sizeof(uint64_t))",
+     "0)"),
+]
 
 
 def sha(path):
@@ -50,7 +84,10 @@ def main():
         core / n for n in ("agxw_g17_boot.h", "agxw_paging.h", "agxw_profile.h", "agxw_vm.h",
                            "agxw_memory.h")] + [
         ROOT / "drivers/AppleAgxWddm/km" / n for n in ("AppleAgxWddmG17Render.c",
-                                                         "AppleAgxWddmG17.c")]
+                                                         "AppleAgxWddmG17.c",
+                                                         "AppleAgxWddmPaging.c",
+                                                         "AppleAgxWddmProcess.c",
+                                                         "AppleAgxWddmContext.c")]
     report = {"result": "incomplete",
               "scope": "offline WDK-free cores and journal decoder for the G17 render start; "
                        "the km glue is only build-verified; not hardware qualification",
@@ -86,9 +123,15 @@ def main():
         decoded = json.loads((out / "journal.json").read_text())
         h, entries = decoded["header"], decoded["entries"]
         assert (h["total"], h["lost"], h["sync_ok"], h["sync_fail"], h["root_bits"]) == \
-            (76, 1, 3, 1, 6), f"header {h}"
+            (79, 1, 3, 1, 6), f"header {h}"
         assert h["sync_first_text"] == "0x00000000" and h["sync_last_text"] == "0xc0000184"
-        assert len(entries) == 64 and [e["seq"] for e in entries] == list(range(12, 76))
+        assert len(entries) == 64 and [e["seq"] for e in entries] == list(range(15, 79))
+        skip, reassert, redirect = entries[-4], entries[-3], entries[-2]
+        assert (skip["reason"], skip["detail_text"]) == \
+            ("DRIVER_RANGE_SKIP", "first_va=0x1000400000 skipped=1792 valid_skipped=0"), skip
+        assert (reassert["reason"], reassert["detail_text"]) == \
+            ("REASSERTED", "objects_reasserted=2 pages_checked=6"), reassert
+        assert redirect["reason"] == "REDIRECTED" and "ctx=5 valid=1" in redirect["detail_text"]
         last = entries[-1]
         assert (last["ddi"], last["reason"], last["status_text"], last["vm"], last["ctx"]) == \
             ("SERVICE", "JOB_FAULTED", "ERR_TIMEOUT", 1, 5), f"last {last}"
@@ -111,7 +154,7 @@ def main():
         (out / "journal-bad-magic.bin").write_bytes(bytes(bad))
         (out / "journal-short.bin").write_bytes(blob[:-24])
         bad = bytearray(blob)
-        bad[80 + 13 * 24] ^= 1  # a ring slot's seq no longer matches its position
+        bad[80 + 16 * 24] ^= 1  # a ring slot's seq no longer matches its position
         (out / "journal-bad-ring.bin").write_bytes(bytes(bad))
         refused = {}
         for name in ("journal-bad-magic.bin", "journal-short.bin", "journal-bad-ring.bin"):
@@ -120,6 +163,29 @@ def main():
         report["decoder_refusals"] = refused
         report["journal"] = {"bytes": len(blob), "sha256": sha(out / "journal.bin"),
                              "entries_kept": len(entries)}
+
+        # Mutation runs: every security fix has a mutant the replay must kill.
+        mutants = []
+        for name, filename, old, new_text in MUTANTS:
+            source = core / filename
+            text = source.read_text()
+            work = out / "mutants" / name
+            work.mkdir(parents=True)
+            assert text.count(old) == 1, f"mutant {name}: anchor not unique"
+            (work / filename).write_text(text.replace(old, new_text))
+            mutated = [work / filename if p == source else p for p in cores]
+            built = run([cc, "-std=c11", "-w", "-g", "-fsanitize=address,undefined",
+                         "-fno-sanitize-recover=undefined", "-I", core, "-I", uat,
+                         HERE / "replay.c", *mutated, "-o", work / "replay"],
+                        f"mutant-{name}-build.log") == 0
+            rc = run([work / "replay", work], f"mutant-{name}.log") if built else None
+            mutants.append({"name": name, "file": filename, "built": built, "exit": rc,
+                            "killed": bool(built and rc != 0)})
+        report["mutants"] = {"total": len(mutants),
+                             "killed": sum(m["killed"] for m in mutants), "runs": mutants}
+        assert all(m["built"] for m in mutants), "a mutant did not build"
+        assert all(m["killed"] for m in mutants), \
+            "mutant survived: " + ", ".join(m["name"] for m in mutants if not m["killed"])
         report["result"] = "passed"
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"

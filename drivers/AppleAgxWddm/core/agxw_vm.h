@@ -123,6 +123,65 @@ int agxw_vm_release(struct agxw_vm_table *table, uint32_t vm_id);
 #define AGXW_VM_G17_LAST_CONTEXT 62u
 uint32_t agxw_vm_g17_pick_context(uint64_t busy);
 
+/*
+ * G17 render: scheduler fences in submission order (security fix 2). Each
+ * entry names the VM slot whose job owns it; a destroyed device's job moves to
+ * a retained slot and its fences move with it, so the poll keeps servicing
+ * them until they retire (or the adapter is lost and they are dropped). The
+ * head is reported only once it is RETIRED or FAULTED; DROPPED entries are
+ * popped silently. Pure; the miniport serializes it under DeviceLock.
+ */
+#define AGXW_VM_G17_FENCES 64u
+enum agxw_vm_g17_fence_state {
+    AGXW_VM_G17_FENCE_FREE = 0,
+    AGXW_VM_G17_FENCE_QUEUED = 1,    /* accepted, behind the slot's in-flight generation */
+    AGXW_VM_G17_FENCE_PUBLISHED = 2, /* agxw_g17_job_submit accepted it */
+    AGXW_VM_G17_FENCE_RETIRED = 3,
+    AGXW_VM_G17_FENCE_FAULTED = 4,
+    AGXW_VM_G17_FENCE_DROPPED = 5    /* the adapter was lost: never reported */
+};
+struct agxw_vm_g17_fence {
+    uint32_t fence;
+    uint8_t slot;
+    uint8_t state;
+    uint8_t notify_failed;
+    uint8_t reserved;
+};
+struct agxw_vm_g17_fence_ring {
+    struct agxw_vm_g17_fence entries[AGXW_VM_G17_FENCES];
+    uint32_t head;
+    uint32_t count;
+};
+int agxw_vm_g17_fence_push(struct agxw_vm_g17_fence_ring *ring, uint32_t fence, uint32_t slot,
+                           uint8_t state);
+/* The live (QUEUED or PUBLISHED) entry for `fence` on `slot`, or NULL. */
+struct agxw_vm_g17_fence *agxw_vm_g17_fence_find(struct agxw_vm_g17_fence_ring *ring,
+                                                 uint32_t fence, uint32_t slot);
+/* Move every entry of `from` that is not yet reported to `to`. */
+uint32_t agxw_vm_g17_fence_relocate(struct agxw_vm_g17_fence_ring *ring, uint32_t from,
+                                    uint32_t to);
+/* QUEUED/PUBLISHED entries of `slot` (or of every slot when slot is
+ * AGXW_VM_G17_ALL_SLOTS) become DROPPED. Returns how many. */
+#define AGXW_VM_G17_ALL_SLOTS UINT32_C(0xffffffff)
+uint32_t agxw_vm_g17_fence_drop(struct agxw_vm_g17_fence_ring *ring, uint32_t slot);
+uint32_t agxw_vm_g17_fence_live(const struct agxw_vm_g17_fence_ring *ring, uint32_t slot);
+/* Pop the head if it is `fence` (after its report) or DROPPED. 0 = popped. */
+int agxw_vm_g17_fence_pop(struct agxw_vm_g17_fence_ring *ring, uint32_t fence);
+
+/*
+ * G17 render: what DestroyDevice must do with the VM's TTBAT slot (security
+ * fix 3). VidMm frees the root after DestroyDevice, so a published slot is
+ * never left naming it: CLEAR when no job owns the slot and the VM is idle,
+ * otherwise REDIRECT to the VM's driver-owned empty root (job slots outlive
+ * their device), plus LOSE when work did not go idle within the bounded wait.
+ * RETAIN keeps the job, its root pages and its fences on a serviced record.
+ */
+#define AGXW_VM_G17_DESTROY_CLEAR 0x1u
+#define AGXW_VM_G17_DESTROY_REDIRECT 0x2u
+#define AGXW_VM_G17_DESTROY_LOSE 0x4u
+#define AGXW_VM_G17_DESTROY_RETAIN 0x8u
+uint32_t agxw_vm_g17_destroy_action(int published, int job_owned, int idle);
+
 #if defined(__cplusplus)
 }
 #endif

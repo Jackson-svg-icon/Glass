@@ -274,6 +274,27 @@ uint32_t agxw_page_table_entry_count(uint32_t level);
  * profile. Accepts 1..AGXW_PT_INDEX_BITS; returns 0, or -1 unchanged. */
 int agxw_paging_set_root_index_bits(uint32_t bits);
 uint32_t agxw_paging_root_index_bits(void);
+/*
+ * G17 render (security fix 1b): which native 16 KiB entries of one leaf
+ * UPDATE_PAGE_TABLE map VAs that overlap [range_start, range_end), the
+ * driver-object range of a G17 device VM. The leaf's base VA is reconstructed
+ * as first_pte_va - start_index * logical_page_size (also correct for the
+ * rounded InitialUpdate clear), and output entry k maps
+ * base + (destination_index + k) * 16 KiB. Returns 0 with the contiguous span
+ * to skip (*skip_count == 0: none), or -1 when the update cannot be placed;
+ * the caller must then skip the whole update's hardware write.
+ */
+int agxw_leaf_update_driver_span(uint64_t first_pte_va, uint32_t start_index,
+                                 uint64_t logical_page_size, uint32_t destination_index,
+                                 uint32_t output_count, uint64_t range_start,
+                                 uint64_t range_end, uint32_t *skip_first,
+                                 uint32_t *skip_count);
+/* agxw_leaf_update_va_validate with an explicit input-address width: the
+ * J813 profile maps user pages up to 2^42 (the USC window is at 2^40), which
+ * the 39-bit G14 check refuses. va_bits must be 39..48. */
+int agxw_leaf_update_va_validate_bits(uint64_t first_pte_virtual_address,
+                                      uint32_t count, uint64_t logical_page_size,
+                                      uint8_t partial_initial_clear, uint32_t va_bits);
 
 /* Classify one four-page hardware-table shadow against an aperture unmap.
  * PARTIAL must be refused before any mapping/shadow state changes; CONTAINED

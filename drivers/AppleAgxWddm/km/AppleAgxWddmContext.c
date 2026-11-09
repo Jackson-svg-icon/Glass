@@ -508,12 +508,15 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
              : agxw_context_private_validate(
                    private_data, pCreateContext->PrivateDriverDataSize,
                    0u, 0u)) != 0) {
+        /* Security fix 4: never read past PrivateDriverDataSize; a short
+         * blob journals its size instead of a field it does not contain. */
         if (AgxwIsG17Render(adapter))
             AgxwG17RenderJournal(
                 adapter, AGXW_G17_DDI_CREATE_CONTEXT,
                 AGXW_G17_REASON_PRIVATE_DATA,
                 STATUS_GRAPHICS_DRIVER_MISMATCH, device->VmId,
-                private_data != NULL ? private_data->usc_exec_base : 0u);
+                agxw_profile_context_private_detail(
+                    private_data, pCreateContext->PrivateDriverDataSize));
         AgxwTraceCreateContext(adapter, 11u,
                                STATUS_GRAPHICS_DRIVER_MISMATCH,
                                pCreateContext);
@@ -543,7 +546,9 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
          * the journal and a legal placeholder in the context table. */
         AgxwG17RenderJournal(
             adapter, AGXW_G17_DDI_CREATE_CONTEXT, AGXW_G17_REASON_OK,
-            STATUS_SUCCESS, device->VmId, private_data->usc_exec_base);
+            STATUS_SUCCESS, device->VmId,
+            agxw_profile_context_private_detail(
+                private_data, pCreateContext->PrivateDriverDataSize));
         description.usc_exec_base = AGXW_VM_USER_START;
     }
     description.vm_id = device->VmId;

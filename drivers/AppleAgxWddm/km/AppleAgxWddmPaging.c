@@ -3314,6 +3314,9 @@ static NTSTATUS AgxwUpdatePageTable(
     uint32_t protection_reason =
         AGXW_UPDATE_PROTECTION_CANONICAL_NONE;
     uint32_t index;
+    uint32_t g17_skip_first = 0u;
+    uint32_t g17_skip_count = 0u;
+    uint32_t g17_skip_valid = 0u;
 
     AgxwCaptureUpdate(Adapter, Update);
 
@@ -3457,11 +3460,18 @@ static NTSTATUS AgxwUpdatePageTable(
     }
 
     if (Update->PageTableLevel == 0u) {
-        if (agxw_leaf_update_va_validate(
-                Update->FirstPteVirtualAddress,
-                Update->NumPageTableEntries,
-                logical_page_size,
-                partial_initial_clear ? 1u : 0u) != 0) {
+        /* G17 render: J813 user pages reach 2^42 (USC window at 2^40). */
+        if ((AgxwIsG17Render(Adapter)
+                 ? agxw_leaf_update_va_validate_bits(
+                       Update->FirstPteVirtualAddress,
+                       Update->NumPageTableEntries, logical_page_size,
+                       partial_initial_clear ? 1u : 0u,
+                       AgxwHardwareProfile(Adapter)->uat.l0_bit)
+                 : agxw_leaf_update_va_validate(
+                       Update->FirstPteVirtualAddress,
+                       Update->NumPageTableEntries,
+                       logical_page_size,
+                       partial_initial_clear ? 1u : 0u)) != 0) {
             return AgxwUpdateRefuse(
                 Adapter, AGXW_UPDATE_DETAIL_VA,
                 STATUS_INVALID_PARAMETER);
@@ -3651,6 +3661,34 @@ static NTSTATUS AgxwUpdatePageTable(
         }
     }
 
+    /* G17 render (security fix 1b): in a guarded process, VidMm's leaf
+     * writes never reach the hardware twin inside the driver range. VidMm
+     * maps no client page there (the range is reserved per process and the
+     * client contract excludes it), so what VidMm writes there is only the
+     * invalid entry of a table (re)initialisation; skipping it keeps the
+     * driver objects' PTEs instead of erasing them. VidMm's canonical copy is
+     * still written exactly as asked, so VidMm's own view is unchanged. A
+     * valid entry skipped means VidMm did place a page there: that client
+     * access faults instead of overwriting driver memory, and is journaled.
+     * Computed here, before the no-fail commit. */
+    if (AgxwIsG17Render(Adapter) && Update->PageTableLevel == 0u &&
+        output_count != 0u && !initial_table_leaf &&
+        AgxwG17RenderGuardedProcessLocked(Adapter, Update->hProcess)) {
+        const struct agxw_hardware_profile *profile =
+            AgxwHardwareProfile(Adapter);
+
+        if (agxw_leaf_update_driver_span(
+                (uint64_t)Update->FirstPteVirtualAddress, Update->StartIndex,
+                logical_page_size, destination_index, output_count,
+                profile->private_start, profile->private_end,
+                &g17_skip_first, &g17_skip_count) != 0) {
+            /* Unplaceable leaf in a guarded process: write nothing to the
+             * hardware twin rather than risk the driver range. */
+            g17_skip_first = 0u;
+            g17_skip_count = output_count;
+        }
+    }
+
     canonical_destination =
         (volatile LONG64 *)Update->PageTableAddress.CpuVirtual +
         destination_index;
@@ -3702,9 +3740,18 @@ static NTSTATUS AgxwUpdatePageTable(
      * the live hardware table. */
     for (index = 0; index < output_count; index++) {
         canonical_destination[index] = (LONG64)staged[index];
+        if (index - g17_skip_first < g17_skip_count) {
+            if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+                g17_skip_valid++;
+            continue;
+        }
         hardware_destination[index] = (LONG64)staged[index];
     }
     KeMemoryBarrier();
+    if (g17_skip_count != 0u)
+        AgxwG17RenderNoteLeafSkip(
+            Adapter, Update->hProcess, g17_skip_count, g17_skip_valid,
+            (uint64_t)Update->FirstPteVirtualAddress);
     if (Update->PageTableLevel == 0u && Update->hProcess != NULL &&
         output_count != 0u) {
         uint64_t first_binding_va =
@@ -3746,6 +3793,12 @@ static NTSTATUS AgxwUpdatePageTable(
         AgxwNoteUserUatProcessPageTableMutationLocked(
             Adapter, Update->hProcess, mutation_va, mutation_length);
     }
+    /* G17 render (security fix 1c): a non-leaf write may have replaced a PDE
+     * above driver leaves; re-assert them now, while the space is idle. */
+    if (AgxwIsG17Render(Adapter) && Update->PageTableLevel != 0u &&
+        Update->hProcess != NULL)
+        AgxwG17RenderPageTableChangedLocked(
+            Adapter, Update->hProcess, Update->PageTableLevel);
     return STATUS_SUCCESS;
 }
 
