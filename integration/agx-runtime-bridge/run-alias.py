@@ -13,7 +13,6 @@ def main():
   consumer=(lib/'agx_d3dkmt_bridge.c').read_text()
   code+='static _Thread_local unsigned g_local_depth[AGXW_BRIDGE_MAX_DEVICES];\nstatic volatile LONG g_local_closing[AGXW_BRIDGE_MAX_DEVICES];\n'
   code+='static void\n'+x.function(consumer,'consumer_preserve_reentrant')+'\nvoid\n'+x.function(consumer,'agx_d3dkmt_bridge_wait_teardown')+'\n'
-  code+='static struct agx_d3dkmt_winsys *agx_d3dkmt_ws(struct agx_device *d){return d->hdev;}\n'
   code+=struct(source,'agx_bridge_arena')+struct(source,'agx_bridge_reg')+'static SRWLOCK g_lock=SRWLOCK_INIT;\nstatic struct agx_bridge_arena g_arena[AGX_BRIDGE_ARENA_MAX];\nstatic struct agx_bridge_reg g_reg[AGX_BRIDGE_REG_MAX];\n'
   code+='static uint64_t agx_d3dkmt_bridge_vm_key(const struct agx_d3dkmt_winsys *w){return w->key;}\nstatic const void *agx_d3dkmt_bridge_rtdevice(const struct agx_d3dkmt_winsys *w){return w->rt;}\nstatic int agx_bo_bind(struct agx_device*,struct agx_bo*,uint64_t,uint64_t,uint64_t,unsigned);\n'
   types={'arena_find':'static int','reg_find':'static int','arena_of':'static struct agx_bridge_arena *','bootstrap_begin':'static bool','bootstrap_end':'static void','bootstrap_bind_unlocked':'static int','agx_bridge_vma_wait_teardown':'void','agx_bridge_vma_winsys_healthy':'bool','agx_bridge_vma_bootstrap_bind':'int','agx_bridge_vma_bootstrap_unbind_all':'void'}
