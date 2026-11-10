@@ -15,7 +15,8 @@ KMD exactly as the public Linux M5 backend does at aurora-silicon/linux
 
 The portable port is `core/agxw_g17_compute.{h,c}`. The differential harness
 is `integration/agx-wddm-g17-compute`. Kernel-mode wiring (`km/`, `job.c`) is
-not part of it; the rows marked **KM** say what that wiring must do. Each row
+not part of it; the rows marked **KM** say what that wiring must do, and
+section N (0.19.20.0) lists how the wiring can fail. Each row
 gives what goes wrong, the consequence, what Linux does, and the check.
 "Harness" means the differential E2E proves it byte-for-byte against the
 unchanged Linux Rust. "Hardware" means only a boot can prove it.
@@ -200,3 +201,114 @@ Then:
 - That the queue-12 objects at those kernel VAs coexist with the KMD's render job: kernel mapper, protections, aliases (F50).
 - Fault handling and timing budgets on hardware (F35, F49).
 - Whether Honeykrisp's multi-dispatch streams can ever be admitted. That needs native evidence or a Mesa-side split (seal the stream after each dispatch on M5, as hk already does for G18G with `g18_dispatch_sealed`).
+
+## N. Kernel-mode wiring (0.19.20.0)
+
+Written before the code (repo AGENTS.md), for the rows above marked **KM**:
+`km/AppleAgxWddmG17Render.c` (`AgxwG17RenderSubmitLocked`, `AgxwG17rPublish`,
+the pending queue, the refusal evidence) and `core/agxw_g17_job.c`
+(`agxw_g17_job_check_compute`, `agxw_g17_job_submit_compute`, the compute
+phases of `agxw_g17_job_service`). "E2E" names the case in
+`integration/agx-wddm-g17-compute-km` that proves the row through the
+production job core against the job suite's firmware model, extended with
+queue 12. "Hardware" means only a boot can prove it.
+
+Status classes. ENOTSUPP (Mesa drops the batch, the session survives) becomes
+job result `AGXW_G17_JOB_ERR_UNSUPPORTED` and `STATUS_NOT_SUPPORTED`. EINVAL
+(and EBUSY) become `AGXW_G17_JOB_ERR_TRANSLATE` / `ERR_BUSY` and
+`STATUS_INVALID_PARAMETER`. Evidence: every compute refusal fills
+`struct agxw_g17_job_refusal` with `job_check = AGXW_G17_JOB_CHECK_COMPUTE`
+(6) and a compute step in `detail.step` (8 parse, 9 prior, 10 admission,
+11 translate, 12 stream words, 13 session, 14 framing, 15 no render). The
+REFUSAL line shows the step in `where[3:0]` and the status the check
+returned; the persisted record keeps the covers() range, `command[0..4]` =
+stream base, stream end, flags | sampler count << 32, the refused word's
+offset (or the header's barriers), the refused word, and `retained[0..3]` =
+the last retired render generation, the last retired compute generation, the
+outer head and whether queue 12 has an owner.
+
+### N1. Framing and routing (miniport)
+
+| # | Failure | Consequence | Check | E2E |
+|---|---|---|---|---|
+| F68 | COMPUTE (type 1) still refused as in 0.19.19.0. | Every copy, fill, clear and the WSI present copy fails; no GPU desktop. | Type 0 routes to render, type 1 to compute; every other type keeps `AGXW_G17_REASON_CMD_TYPE` (F1, F2). | `render_then_compute_*`, `type_attachments_refused` |
+| F69 | Compute framing looser than render's: `size` 0, above 1024, or not `CmdbufSize - 8`. | A second command or a truncated payload is parsed. | The render framing, unchanged; refused with `CMD_HEADER` plus compute evidence (step 14, status 0x6001). | `framing_size_refused` |
+| F70 | Header barriers: 0 refused (Mesa's split streams wait on the previous one with 0) or NONE refused; or 1..0xfffe admitted. | Mesa's split batches fail, or a wait on a command that is not in the submit (Linux `BarrierFuture`). | `agxw_g17_single_command_barriers` (m5/command.rs:514-522: refuse only a barrier above the count so far, which is 0 for a submit's only command). A refusal is `CMD_HEADER` plus evidence (step 14, status `BARRIER_FUTURE`). | `barrier_zero`, `barrier_none`, `barrier_vdm_1_refused`, `barrier_cdm_1_refused`, `barrier_cdm_fffe_refused` |
+| F71 | Compute before any render job (`Vm->Job == NULL`) opens a job, or is dropped silently. | The job sizes its objects from the first render command; a compute has none. Linux needs a retired render (`live_boot.rs:449`, ENOTSUPP). | Refused before anything is opened: its own reason `AGXW_G17_REASON_COMPUTE_NO_RENDER`, `STATUS_NOT_SUPPORTED`, and evidence (step 15, status 0x7000) through the refusal ledger. | `compute_before_render` |
+| F72 | A compute behind a render that is still in flight (job open, generation 1 not retired) is refused as "no render". | Spurious refusals during the first frame. | Only `Job == NULL` is "no render"; otherwise the compute queues and publishes after the render retired. The job core's session gate refuses one published too early (step 13). | `compute_queued_behind_render` |
+| F73 | The pending queue keeps only the payload; a queued compute is published as a render. | The compute bytes go through the render translator: refused at publication, which is terminal. | The pending slot keeps the header (`cmd_type`); `AgxwG17rPublish` routes on it. | `compute_render_compute_order` |
+| F74 | Render and compute run concurrently, or fences retire out of order. | Linux serializes (one ioctl, wait for retirement). Overlap would race the shared outer ring. | One generation in flight per job across both types (`inflight_generation`); the queue publishes in fence order. | `compute_render_compute_order` |
+| F75 | Compute check only at publication. A 92-byte stream queued behind a render is then refused from the service path. | A refusal there is terminal (adapter lost): every multi-dispatch copy would lose the GPU. | The full compute check (`agxw_g17_job_check_compute`) runs at `SubmitCommandVirtual`, before the queue; ENOTSUPP/EINVAL go straight back to dxgkrnl. Publication repeats it (the client may rewrite the stream); a refusal there stays terminal, as for render. | `stream_92_refused`, `stream_92_refused_while_render_inflight` |
+| F76 | ENOTSUPP and EINVAL collapsed (F62). | Mesa cannot tell "drop the batch" from "bug". | PRIOR, PROFILE, STREAM, stream words, session, no-render: `STATUS_NOT_SUPPORTED`. Parse, translate, unreadable stream, framing: `STATUS_INVALID_PARAMETER`. | every refusal case checks the status |
+| F77 | A compute refusal leaves no evidence, or only a render-shaped one. | Hardware refusals cannot be diagnosed. | Every compute refusal journals `COMPUTE_REFUSED` (or `COMPUTE_NO_RENDER`, `CMD_HEADER`) then a REFUSAL line, and the boot's first refusal is the persisted record (0.19.18.0 path, ledger shared with render). | `every_refusal_journaled` |
+| F78 | Compute evidence read with render labels (`retained[]` as width/height). | Misleading receipts. | `job_check` 6 marks compute; the decoder (`decode-ddi-journal.py`) labels the compute steps, statuses and words. | decoder check |
+| F79 | Caps: COMPUTE_RESOURCES, NO_QUERY_ACCESS, COMPUTE_MATRIX, BOUNDED_AS_BUILD or EXACT_PRIOR_BARRIERS advertised. | Mesa sets flags or prepends type 6, and every compute is refused (F11). | `agxw_g17_params.c` unchanged: SOFT_FAULTS only. | params suite |
+
+### N2. Stream words (a deliberate tightening over Linux)
+
+Linux reads no word inside the stream (F32-F34). A 48-byte window can still
+hold a STREAM_LINK (block type 1) that jumps to an unbounded stream, an
+indirect launch (24 bytes) followed by records the CDM parses after it
+(a link included), garbage, or no terminator. Firmware then runs past the
+window: the F12 hang (about 40 s, session faulted until reboot). The KMD
+reads the words through the job's VM and admits exactly two shapes:
+
+- 48 bytes, one direct launch plus its barrier and the terminator (Mesa's
+  `agx3_g17p_native_compute_launch_pack` + `agx3_cdm_barrier_pack` on M5):
+  word 0 bits 31:27 zero (block type Launch, mode Direct; the indirect forms
+  set bit 27 or 28); word 3 bit 30 set and bits 31, 29:8 clear (the program
+  pointer's control word); words 7-9 (local size) in 1..0x7ff; word 10 a
+  G17G barrier, `(w & ~0x1c1e) == 0x60000160` (flags 0..15, optional memory
+  flush); word 11 `0x40000000`.
+- 8 bytes, flush only: a G17G barrier or the SSTT flush-invalidate
+  `0x60024102`, then `0x40000000`. Linux admits it by length.
+
+| # | Failure | Consequence | Check | E2E |
+|---|---|---|---|---|
+| F80 | A link word anywhere in the window. | Escape to an unbounded stream: hang, session faulted. | Not one of the two shapes: ENOTSUPP (step 12, status 0x4100 + the word index), nothing published. | `stream_link_word_refused`, `stream_indirect_then_link_refused` |
+| F81 | Unknown opcodes (block types 4-7), a barrier with `Returns` (bit 27) or other bits, a missing terminator. | Unknown firmware behaviour. | Same. | `stream_unknown_opcode_refused`, `stream_no_terminator_refused` |
+| F82 | Indirect launches (32- and 44-byte streams) admitted because Linux admits them by length. | A 24-byte record leaves 16 bytes the CDM parses as more records. | Refused: neither shape (step 12, status 0x4000). Deliberate: `vkCmdDispatchIndirect` is not admitted until a native capture shows the firmware's view. | `stream_indirect_refused` |
+| F83 | The words cannot be read (translation gone between translate and read; no `read_physical` op). | Admitting unchecked words. | EINVAL class (step 12, status 0x4200); nothing published. | `stream_unreadable_refused` |
+| F84 | The words read through a mismatched cache alias, so stale. | A false refusal (or, with stale bytes that happen to form a valid record, a false admission). | Miniport: a bounded cached MDL alias of the VM-translated PFNs, `KeFlushIoBuffers` first, as the DMA-buffer fetch (`AgxwSubmitReadPhysical`) does. | Hardware |
+| F85 | TOCTOU: the client rewrites the stream after the check. | The check is bypassed. | Not closable without copying the stream into KMD memory (the descriptor would then name a KMD page in the client VM). The check stops Mesa bugs, not a hostile client; the 10 s budget and device lost stay the backstop, as on Linux. | none (documented) |
+
+### N3. Job core (`agxw_g17_job.c`)
+
+| # | Failure | Consequence | Check | E2E |
+|---|---|---|---|---|
+| F86 | Coverage checked against the whole VM. | A stream in the driver arena (F28). | `translate_covers` (static in job.c, used directly; the miniport reaches it through `agxw_g17_job_check_compute`): [DRIVER_BASE, USER_END) minus [KERNEL_START, KERNEL_END), then the VM walk. The refused range lands in the evidence. | `stream_in_driver_range_refused` |
+| F87 | The session gate skipped or fed render-only state. | Compute before a retired render, a second owner, the outer ring wrapping during install (F48). | `agxw_g17_compute_session_admit(published, crashed, last retired render generation, compute generation, owner, outer_head)`: ENOTSUPP / EBUSY with evidence (step 13, 0x5000 \| errno). | `session_gate_*` (generation 0 refused) |
+| F88 | The retired-graphics test skipped. | A compute overlaps a render whose records the firmware has not consumed. | `retired(j, j->generation)` (the render submit's own test): ERR_BUSY, nothing written. | `compute_busy_while_render_unretired` |
+| F89 | `install_check` after allocating, or skipped. | Objects allocated for a queue the firmware already owns. | Before any allocation: ENOTSUPP / EBUSY (step 13, 0x5100 \| errno). | `install_registration_busy` |
+| F90 | An allocation failure faults, or a mapping failure is retried. | A lost device for a transient allocation, or a second map over leaves the firmware may have seen. | Allocate all five objects first; an allocation failure is ERR_ALLOCATION with nothing mapped (what was allocated is kept and reused). From the first kernel mapping on, any failure faults. | `install_allocation_refused_then_ok` |
+| F91 | Wrong VA, size or protection; alias not on the same pages; no TLB invalidate after the lower aliases. | Firmware fault at install (F50). | `map_kernel` (absent leaves only, every leaf verified): DESC FW_PRIV_RW + DESC_LOW GPU_SHARED_RW, ENTRY FW_PRIV_RW + ENTRY_LOW, SIGNALS FW_SHARED_RW, GRAPH FW_PRIV_RW, LIST FW_SHARED_RW; `same_backing` for both aliases; `agxw_g17_boot_invalidate` after. | model checks every leaf at the install doorbell; Hardware |
+| F92 | Queue 12's registration read from 10/11's slots or a stale view. | Install never seen as complete, or a busy queue taken. | REGISTRATION + 12 * 0x28 and SCHEDULER_POINTERS + 12 * 8 through the read-only gfx-data view. | model writes them at install completion |
+| F93 | Owner wrong. | Descriptor names the wrong storage, context or USC control. | `{j->compute.va, j->context, JOB_HIGH + 0x1c000}`. | model compares all five objects with the port's encoding for that owner |
+| F94 | Install record while counters are not [0, 0, 1]. | Firmware sees a half-built queue. | `agxw_g17_compute_install_record_ready` (EBUSY): fault. | install doorbell check |
+| F95 | The compute outer record does not advance `j->outer_head`. | Render's completion compares the consumers with a stale head: the next render never retires (timeout) or retires early. | `publish_compute_record`: one record at `outer_head` (all three consumers there first), producer `outer_head + 1`, `j->outer_head` and `trace.outer_head` advanced. | `compute_render_compute_order` (model consumes the cursor and checks every record) |
+| F96 | Outer record bytes wrong. | Firmware kicks the wrong queue. | `agxw_g17_compute_outer_record` (install: head 1; dispatch g: head 1 + 3g). | model compares each record |
+| F97 | Bit 12 of the stamp flags not cleared before a dispatch. | A stale queue-12 notification completes the next generation early (F55). | `boot->signalled[0] &= ~(1 << 12)` before the dispatch publish; bits 10/11 (render) kept. | `stale_bit12_does_not_retire` |
+| F98 | Install retired on the counters alone. | Dispatch published to a queue the firmware has not registered. | Outer consumers at `outer_head`, counters [1, 1, 1] and `agxw_g17_compute_installed`. | install completion |
+| F99 | Dispatch retired on the counters alone, or on render's 0xc00. | Fence signalled before the GPU wrote (F56). | Outer consumers at `outer_head` and `agxw_g17_compute_complete(g)`. | `render_then_compute_fill` checks the written bytes after retirement |
+| F100 | No time budget, or render's. | A hang never faults; or a slow dispatch faults at 1 s. | Install 1 s, dispatch 10 s from its publication, on the 24 MHz counter (1 ms per service call without one). Timeout, a poll error (recovery report, crash) or any fault: `fault()` (both CPUs stopped, everything kept), ERR_TIMEOUT / ERR_FIRMWARE, the fence faulted, adapter lost. TdrDelay (2 s) normally fires first; either way the device is lost. | `compute_timeout_device_lost`, `compute_install_timeout_device_lost`, `compute_recovery_device_lost` |
+| F101 | Generation g staged before g - 1 retired. | Live descriptor overwritten (F51). | Read-only pre-check (counters at head(g - 1), installed): ERR_BUSY with nothing written; then `agxw_g17_compute_stage_next`, whose failure after that faults. | `compute_render_compute_order` (generation 2) |
+| F102 | Compute generations numbered with render's, or stored in the render generation records. | Wrong stamps (g * 0x100); render's 64 records consumed. | `j->compute_generation`, separate; compute never touches `generations[]` (the generation-ring change stays render-only). | `compute_render_compute_order` |
+| F103 | Render after compute broken. | Render's `retired()` needs the outer consumers at `outer_head`, its inner heads and 0xc00. | Compute moves only `outer_head` (and bit 12). | `compute_render_compute_order` |
+| F104 | Hand-off or scrub while a compute is in flight. | Compute storage scrubbed under the GPU. | `inflight_generation` is set for compute too, so `agxw_g17_job_handoff_ready` is 0. Queue-12 objects are boot-lifetime and not user objects; the compute storage is already scrubbed and aliased. | covered by the existing hand-off cases |
+| F105 | Stall diagnostics read compute as render. | A compute stall journals render counters. | `agxw_g17_job_stall_progress`: phase 3 (the 2-bit field) and the compute generation while a compute is in flight. | `compute_timeout_device_lost` checks the progress |
+| F106 | A compute failure's evidence is lost. | No diagnosis on hardware. | `trace.failed_stage` (compute stages 22-26) and `trace.detail` (outer, counters, completion words) are persisted with the job trace; the render post-mortem is unchanged. Only hardware shows what queue 12 really left. | `compute_timeout_device_lost`; Hardware |
+
+### N4. Per-generation tib journal line (coordinator, 0.19.20.0)
+
+| # | Failure | Consequence | Check | E2E |
+|---|---|---|---|---|
+| F107 | The WDDM path persists no generation record, so the tib each generation encoded is invisible on hardware. | Stage 1 regressions cannot be tied to a generation. | After each published render generation whose tib differs from the job's previous one (generation 1 always): one `AGXW_G17_REASON_TIB` line, detail = generation << 32 \| old tib << 16 (0xffff: none) \| new tib. | `tib_journal_lines` |
+
+### N5. Not provable offline
+
+- Queue 12 on firmware 25G76 beside the KMD's render job: the kernel VAs, the
+  protections, the aliases, the registration words (F91, F92).
+- That the install and dispatch complete within 1 s and 10 s, and what a
+  dispatch fault looks like (F100, F106).
+- That the cached alias reads what Mesa wrote (F84).
+- That the 8-byte flush-only stream runs (F33, F82 indirect stays refused).
