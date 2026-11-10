@@ -7,13 +7,16 @@ Input (one argument, or stdin):
   - a .reg export containing "AgxwG17DdiJournal"=hex:...;
   - `reg query ... /v AgxwG17DdiJournal` output, or a bare hex string.
 
---registry FILE (or the DWORDs of a .reg export / `reg query` given as the
+--registry FILE (or the values of a .reg export / `reg query` given as the
 input) adds the paging record set Probe.c persists beside the journal
 (0.19.17.0, drivers/AppleAgxWddm/FAILURE-MODES-singlepage.md): the
 first-failure record, the dropped-update counter, the single-page summary
 that survives ring overflow, shadow telemetry and the 16 KiB group counters.
-FILE may be a .reg export, `reg query` output, or the paging replay's
-registry.txt (Name=d:little-endian-hex).
+It also adds the boot's first refused G17 command, AgxwG17RefusalRecord
+(REG_BINARY), and AgxwG17RefusalCount (0.19.18.0,
+drivers/AppleAgxWddm/FAILURE-MODES-refusal-evidence.md). FILE may be a .reg
+export, `reg query` output, or the replays' registry.txt (Name=d:hex for a
+little-endian DWORD, Name=b:hex for REG_BINARY).
 
 Layout: struct agxw_g17_ddi_journal in drivers/AppleAgxWddm/core/agxw_g17_boot.h.
 Entry meanings: integration/agx-wddm-g17-render-start/FAILURE-MODEL.md.
@@ -51,7 +54,7 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY",
           31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED", 34: "STALL",
           35: "HANDOFF", 36: "SCRUB", 37: "BINDING", 38: "SINGLE_PAGE", 39: "PAGING_DROPPED",
-          40: "BINDS_DROPPED"}
+          40: "BINDS_DROPPED", 41: "REFUSAL"}
 # Paging refusal details (PagingFailureDetail; Paging.c enum agxw_paging_update_detail
 # and the leaf/table details of AppleAgxWddmMemory.c / Paging.c).
 UPDATE_DETAIL = {0: "NONE", 1: "HEADER", 2: "PROCESS", 3: "FLAGS", 4: "64K_LEVEL",
@@ -90,6 +93,53 @@ STAGES = ["NONE", "ADMIT", "BUNDLE", "USER_VM", "USER_PAGES", "TRANSLATE", "CONT
 # a retirement's SERVICE / OK status is 0).
 SERVICE_RESULT = {0: "IDLE", 1: "PENDING", 2: "RETIRED", 15: "UNSERVICED"}
 PHASES = {0: "NONE", 1: "TA", 2: "DRAW"}
+# 0.19.18.0 refusal evidence (core/agxw_g17_refusal.h, agxw_g17_translate.h).
+TRANSLATE = {0: "OK", 1: "HEADER_TRUNCATED", 2: "PAYLOAD_TRUNCATED", 3: "PAYLOAD_TAIL",
+             4: "COMMAND_TYPE", 5: "ATTACHMENT_PAYLOAD_SIZE", 6: "ATTACHMENT_COUNT",
+             7: "ATTACHMENT_FIELDS", 8: "ATTACHMENT_BARRIER", 9: "HARDWARE_COMMAND_COUNT",
+             10: "BARRIER_FUTURE", 11: "QUEUE_USC_ALIGNMENT", 12: "QUEUE_USC_RANGE",
+             13: "ADDRESS_RANGE", 14: "ADDRESS_ALIGNMENT", 15: "FLAGS_UNKNOWN_BITS",
+             16: "FLAGS_UNSUPPORTED", 17: "DIMENSIONS", 18: "LAYERS", 19: "UTILE_DIMENSIONS",
+             20: "SAMPLES", 21: "TILEBUFFER_SIZE", 22: "SAMPLER_COUNT", 23: "SAMPLER_PAIR",
+             24: "HELPER_PROGRAM", 25: "ADD3_PROOF_ATTACHMENTS", 26: "PROGRAM_OFFSET",
+             27: "ZLS_FIELDS", 0x100: "RENDER_BUILD", 0x200: "REFERENCE_REFUSED",
+             0x800: "PRIOR_REFUSED"}
+TRANSLATE_STEP = {0: "none", 1: "parse", 2: "prior", 3: "admit", 4: "depth", 5: "command",
+                  6: "accepted"}
+MISMATCH = {0: None, 1: "width", 2: "height", 3: "layers", 4: "utile_config", 5: "tib_blocks"}
+ACCESS = {0: "read", 1: "write", 2: "read_write", 3: "3"}
+REFUSAL_SITE = {1: "JOB_SUBMIT", 2: "JOB_OPEN"}
+# drm_asahi_cmd_render payload offsets (asahi_drm.h, Mesa cd05d39; the
+# translator's parser, core/agxw_g17_translate.c).
+RENDER_FIELDS = [
+    (0x00, 4, "flags"), (0x04, 4, "isp_zls_pixels"), (0x08, 8, "vdm_ctrl_stream_base"),
+    (0x10, 16, "vertex_helper"), (0x20, 16, "fragment_helper"), (0x30, 8, "isp_scissor_base"),
+    (0x38, 8, "isp_dbias_base"), (0x40, 8, "isp_oclqry_base"), (0x48, 8, "depth.base"),
+    (0x50, 8, "depth.comp_base"), (0x58, 4, "depth.stride"), (0x5c, 4, "depth.comp_stride"),
+    (0x60, 8, "stencil.base"), (0x68, 8, "stencil.comp_base"), (0x70, 4, "stencil.stride"),
+    (0x74, 4, "stencil.comp_stride"), (0x78, 8, "zls_ctrl"), (0x80, 8, "ppp_multisamplectl"),
+    (0x88, 8, "sampler_heap"), (0x90, 4, "ppp_ctrl"), (0x94, 2, "width_px"),
+    (0x96, 2, "height_px"), (0x98, 2, "layers"), (0x9a, 2, "sampler_count"),
+    (0x9c, 2, "utile_width_px/utile_height_px"), (0x9e, 1, "samples"),
+    (0x9f, 1, "sample_size_B"), (0xa0, 8, "isp_merge_upper"), (0xa8, 8, "bg"), (0xb0, 8, "eot"),
+    (0xb8, 8, "partial_bg"), (0xc0, 8, "partial_eot"), (0xc8, 4, "isp_bgobjdepth"),
+    (0xcc, 4, "isp_bgobjvals"), (0xd0, 16, "ts_vtx"), (0xe0, 16, "ts_frag"),
+    (0xf0, 16, "rsrc_spec_hi"), (0x100, 64, "ts_frag_end_copies"), (0x140, 8, "prior_vdm"),
+    (0x148, 8, "prior_cdm"), (0x150, 112, "ray_query"), (0x1c0, 80, "g18_resources")]
+REFUSAL_MAGIC = 0x46373147  # 'G17F'
+REFUSAL_HEAD = "<8I32s2i6I3Q2I5Q5Q8I3Q2I"
+REFUSAL_HEAD_FIELDS = (
+    "magic", "version", "size", "site", "command_bytes", "captured_bytes", "flags",
+    "persist_attempts", "sha256", "job_status", "translate_status", "step", "job_check",
+    "field", "covers_calls", "range_refused", "range_access", "value", "range_address",
+    "range_size", "mismatch", "mismatch_mask") + tuple(f"retained{i}" for i in range(5)) + \
+    tuple(f"command{i}" for i in range(5)) + (
+    "generation", "fence", "vm_slot", "ttbat_context", "context_id", "ordinal",
+    "first_generation", "handoff", "process", "owner_pid", "interrupt_time", "compared",
+    "reserved")
+REFUSAL_BYTES = 4096
+REFUSAL_SIZE = struct.calcsize(REFUSAL_HEAD) + REFUSAL_BYTES
+COMPARED = ("width", "height", "layers", "utile_config", "tib_blocks")
 
 
 def is_stall(ddi, reason, status):
@@ -166,8 +216,123 @@ def binds_dropped_fields(status, detail):
             "first_level": (detail >> 60) & 3}
 
 
+def render_field_name(offset):
+    if offset is None or offset < 0:
+        return None
+    for start, size, name in RENDER_FIELDS:
+        if start <= offset < start + size:
+            return name if offset == start else f"{name}+0x{offset - start:x}"
+    return "g18_tail" if offset >= 0x210 else f"0x{offset:x}"
+
+
+def translate_name(status):
+    if status & 0x400:
+        return "DEPTH_REFUSED|" + TRANSLATE.get(status & ~0x400, str(status & ~0x400))
+    return TRANSLATE.get(status, str(status))
+
+
+def refusal_line_fields(status, where, detail):
+    """AGXW_G17_REASON_REFUSAL (agxw_g17_boot.h)."""
+    mismatch = (where >> 4) & 7
+    field = (where >> 16) & 0xFFF
+    out = {"translate_status": status, "translate": translate_name(status),
+           "step": TRANSLATE_STEP.get(where & 0xF, str(where & 0xF)),
+           "mismatch": MISMATCH.get(mismatch, str(mismatch)),
+           "mismatch_mask": [MISMATCH[i + 1] for i in range(5) if (where >> (7 + i)) & 1],
+           "usc_check": (where >> 12) & 1, "range": (where >> 13) & 1,
+           "persisted": (where >> 14) & 1, "truncated": (where >> 15) & 1,
+           "field": None if field == 0xFFF else field,
+           "field_saturated": field == 0xFFE,
+           "field_name": None if field == 0xFFF else render_field_name(field),
+           "boot_count": where >> 28}
+    if mismatch:
+        out["retained"] = detail & 0xFFFFFFFF
+        out["command"] = detail >> 32
+    elif out["range"]:
+        out["range_address"] = detail & 0xFFFFFFFFFFFF
+        out["range_size"] = (detail >> 48) & 0x3FFF
+        out["range_access"] = ACCESS[detail >> 62]
+    else:
+        out["value"] = detail
+    return out
+
+
+def refusal_line_text(f):
+    s = f"step={f['step']} translate={f['translate']}"
+    if f["mismatch"]:
+        s += (f" mismatch={f['mismatch']} retained={f['retained']} command={f['command']}"
+              f" mask={','.join(f['mismatch_mask'])}")
+    if f["usc_check"]:
+        s += " usc_check"
+    if f["field"] is not None:
+        s += f" field=0x{f['field']:x}({f['field_name']}{'+' if f['field_saturated'] else ''})"
+    if f["range"]:
+        s += (f" range=0x{f['range_address']:x}+0x{f['range_size']:x}"
+              f"({f['range_access']})")
+    elif not f["mismatch"]:
+        s += f" value=0x{f['value']:x}"
+    return s + (f" persisted={f['persisted']} truncated={f['truncated']} "
+                f"boot_count={f['boot_count']}{'+' if f['boot_count'] == 15 else ''}")
+
+
+def decode_refusal_record(blob):
+    """struct agxw_g17_refusal_record (core/agxw_g17_refusal.h)."""
+    import hashlib
+    if len(blob) != REFUSAL_SIZE:
+        raise ValueError(f"AgxwG17RefusalRecord: {len(blob)} bytes, expected {REFUSAL_SIZE}")
+    r = dict(zip(REFUSAL_HEAD_FIELDS, struct.unpack_from(REFUSAL_HEAD, blob)))
+    if r["magic"] != REFUSAL_MAGIC or r["version"] != 1 or r["size"] != REFUSAL_SIZE or \
+            r["captured_bytes"] > REFUSAL_BYTES:
+        raise ValueError(f"AgxwG17RefusalRecord: magic=0x{r['magic']:08x} "
+                         f"version={r['version']} size={r['size']}")
+    data = blob[struct.calcsize(REFUSAL_HEAD):][:r["captured_bytes"]]
+    truncated = bool(r["flags"] & 1)
+    out = {k: r[k] for k in ("site", "command_bytes", "captured_bytes", "persist_attempts",
+                             "job_status", "translate_status", "step", "job_check",
+                             "covers_calls", "range_refused", "mismatch", "mismatch_mask",
+                             "generation", "fence", "vm_slot", "ttbat_context", "context_id",
+                             "ordinal", "first_generation", "handoff", "process", "owner_pid",
+                             "interrupt_time", "compared")}
+    out.update({
+        "site_name": REFUSAL_SITE.get(r["site"], str(r["site"])),
+        "truncated": truncated, "sha256": r["sha256"].hex(),
+        "sha256_verified": None if truncated else
+        hashlib.sha256(data).digest() == r["sha256"],
+        "job_status_name": JOB.get(r["job_status"], str(r["job_status"])),
+        "translate": translate_name(r["translate_status"]),
+        "step_name": TRANSLATE_STEP.get(r["step"], str(r["step"])),
+        "field": None if r["field"] == 0xFFFFFFFF else r["field"],
+        "field_name": None if r["field"] == 0xFFFFFFFF else render_field_name(r["field"]),
+        "value": r["value"], "range_address": r["range_address"],
+        "range_size": r["range_size"], "range_access": ACCESS.get(r["range_access"] & 3),
+        "mismatch_name": MISMATCH.get(r["mismatch"], str(r["mismatch"])),
+        "retained": {n: r[f"retained{i}"] for i, n in enumerate(COMPARED)},
+        "command": {n: r[f"command{i}"] for i, n in enumerate(COMPARED)},
+        "bytes_hex": data.hex()})
+    if len(data) >= 8:
+        cmd_type, size, vdm, cdm = struct.unpack_from("<4H", data)
+        out["header"] = {"cmd_type": cmd_type, "size": size, "vdm_barrier": vdm,
+                         "cdm_barrier": cdm}
+    return out
+
+
+def registry_binary(text, name):
+    """One REG_BINARY value from a .reg export, `reg query` output or registry.txt."""
+    m = re.search(rf'"?{name}"?\s*=\s*hex:([0-9a-fA-F,\\\s]+)', text)
+    if m:
+        return bytes.fromhex(re.sub(r"[^0-9a-fA-F]", "", m.group(1)))
+    m = re.search(rf"{name}\s+REG_BINARY\s+([0-9a-fA-F]+)", text)
+    if m:
+        return bytes.fromhex(m.group(1))
+    m = re.search(rf"^{name}=b:([0-9a-fA-F]*)$", text, re.M)
+    if m:
+        return bytes.fromhex(m.group(1))
+    return None
+
+
 def read_registry(text):
-    """DWORDs from a .reg export, `reg query` output or the replay's registry.txt."""
+    """DWORDs (and the refusal record) from a .reg export, `reg query` output or a
+    replay's registry.txt."""
     values = {}
     for m in re.finditer(r'"?(Agxw\w+)"?\s*=\s*dword:([0-9a-fA-F]{8})', text):
         values[m.group(1)] = int(m.group(2), 16)
@@ -175,6 +340,9 @@ def read_registry(text):
         values[m.group(1)] = int(m.group(2), 16)
     for m in re.finditer(r"^(Agxw\w+)=d:([0-9a-fA-F]{8})$", text, re.M):
         values[m.group(1)] = int.from_bytes(bytes.fromhex(m.group(2)), "little")
+    record = registry_binary(text, "AgxwG17RefusalRecord")
+    if record is not None:
+        values["AgxwG17RefusalRecord"] = record
     return values
 
 
@@ -225,6 +393,17 @@ def registry_sections(values):
                                       "AgxwShadowFirstAllocationHigh"),
             "first_process": qword(values, "AgxwShadowFirstProcessLow",
                                    "AgxwShadowFirstProcessHigh")}
+    if "AgxwG17RefusalCount" in values or "AgxwG17RefusalRecord" in values:
+        count = values.get("AgxwG17RefusalCount")
+        refusals = {"count": count}
+        if "AgxwG17RefusalRecord" in values:
+            try:
+                refusals["record"] = decode_refusal_record(values["AgxwG17RefusalRecord"])
+                # P5: the count is reset to 0 at every G17 render start.
+                refusals["stale"] = count == 0
+            except ValueError as error:
+                refusals["record_error"] = str(error)
+        out["refusals"] = refusals
     if any(k.startswith("AgxwGroups") for k in values):
         out["groups"] = {"direct_writeback": values.get("AgxwGroupsDirectWb", 0),
                          "direct_write_combined": values.get("AgxwGroupsDirectWc", 0),
@@ -274,6 +453,8 @@ def status_name(ddi, reason, status):
         return FENCE_REFUSAL.get(status, (str(status),))[0]
     if reason == 32:  # an NTSTATUS (the prewarm's), 0x00000103 = still pending
         return f"0x{status & 0xFFFFFFFF:08x}"
+    if reason == 41:
+        return translate_name(status)
     if ddi in (11, 12, 13) and reason != 0:
         return JOB.get(status, str(status))
     if ddi in (3, 4, 9) and -32 < status < 0:
@@ -285,6 +466,8 @@ def status_name(ddi, reason, status):
 
 def detail_text(ddi, reason, detail, status=0, where=0):
     va42 = detail & 0x3FFFFFFFFFF
+    if reason == 41:  # 0.19.18.0: the command check's evidence
+        return refusal_line_text(refusal_line_fields(status, where, detail))
     if reason == 38:  # a SINGLE_PAGE fill applied (one RO PTE everywhere, or invalid)
         f = single_page_fields(status, where, detail)
         return (f"va=0x{f['va']:x} start={f['start_index']} count={f['count']} "
@@ -412,6 +595,8 @@ def decode(blob):
             entry["dropped"] = dropped_fields(status, where, detail)
         elif reason == 40:
             entry["binds_dropped"] = binds_dropped_fields(status, detail)
+        elif reason == 41:
+            entry["refusal"] = refusal_line_fields(status, where, detail)
         entries.append(entry)
     for key in ("sync_first", "sync_last"):
         header[key + "_text"] = "none" if header[key] == STATUS_NONE else \
@@ -451,7 +636,7 @@ def main():
           f"shadows live={h['shadow_live']} leased={h['shadow_leases']}; "
           f"flush_tlb={h['flush_tlb']} root_bits={h['root_bits']}")
     for e in result["entries"]:
-        where = "" if e["reason"] in ("SINGLE_PAGE", "PAGING_DROPPED") else \
+        where = "" if e["reason"] in ("SINGLE_PAGE", "PAGING_DROPPED", "REFUSAL") else \
             f"vm={e['vm']} ctx={e['ctx']} context={e['context']} "
         print(f"{e['seq']:6d} {e['ddi']:<17} {e['reason']:<20} {e['status_text']:<18} "
               f"{where}{e['detail_text']}")
@@ -483,6 +668,43 @@ def main():
               f"first_va=0x{sh['first_va'] or 0:x} "
               f"first_allocation=0x{sh['first_allocation'] or 0:x} "
               f"first_process=0x{sh['first_process'] or 0:x}")
+    rf = result.get("refusals")
+    if rf:
+        print(f"G17 command-check refusals this boot: {rf['count']}")
+        if "record_error" in rf:
+            print(f"refusal record: unreadable: {rf['record_error']}")
+        r = rf.get("record")
+        if r:
+            if rf.get("stale"):
+                print("refusal record: STALE (count 0: written by an earlier boot)")
+            mismatch = ""
+            if r["mismatch"]:
+                m = r["mismatch_name"]
+                mismatch = (f" mismatch={m} retained={r['retained'][m]} "
+                            f"command={r['command'][m]}")
+            field = (f" field=0x{r['field']:x}({r['field_name']}) value=0x{r['value']:x}"
+                     if r["field"] is not None else "")
+            rng = (f" range=0x{r['range_address']:x}+0x{r['range_size']:x}({r['range_access']})"
+                   if r["range_refused"] else "")
+            print(f"refusal record: site={r['site_name']} {r['job_status_name']} "
+                  f"translate={r['translate']} step={r['step_name']}"
+                  f"{' usc_check' if r['job_check'] else ''}{field}{rng}{mismatch} "
+                  f"covers_calls={r['covers_calls']}")
+            print(f"  retained={r['retained']} command={r['command'] if r['compared'] else '-'}")
+            print(f"  generation={r['generation']} fence={r['fence']} vm={r['vm_slot']} "
+                  f"ttbat={r['ttbat_context']} context={r['context_id']} ordinal={r['ordinal']} "
+                  f"handoff={r['handoff']} process=0x{r['process']:x} pid={r['owner_pid']} "
+                  f"interrupt_time={r['interrupt_time']} persist_attempts={r['persist_attempts']}")
+            print(f"  command: {r['command_bytes']} bytes received, {r['captured_bytes']} kept"
+                  f"{' (TRUNCATED)' if r['truncated'] else ''}, sha256={r['sha256']} "
+                  f"verified={r['sha256_verified']}")
+            if "header" in r:
+                h = r["header"]
+                print(f"  header: cmd_type={h['cmd_type']} size={h['size']} "
+                      f"vdm_barrier=0x{h['vdm_barrier']:x} cdm_barrier=0x{h['cdm_barrier']:x}")
+            data = bytes.fromhex(r["bytes_hex"])
+            for off in range(0, len(data), 32):
+                print(f"  {off:04x}: {data[off:off + 32].hex()}")
     g = result.get("groups")
     if g:
         print(f"16 KiB groups encoded: direct wb={g['direct_writeback']} "
