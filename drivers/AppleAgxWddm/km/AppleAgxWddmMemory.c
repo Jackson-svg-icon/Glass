@@ -5015,6 +5015,31 @@ uint32_t AgxwAllocationLeafTransactionDirectValidCount(
 }
 
 _Use_decl_annotations_
+VOID AgxwAllocationLeafTransactionShadowCounts(
+    PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction,
+    uint32_t *Direct, uint32_t *Shadowed, uint32_t *FirstShadowIndex)
+{
+    uint32_t index;
+
+    *Direct = 0u;
+    *Shadowed = 0u;
+    *FirstShadowIndex = UINT32_MAX;
+    if (Transaction == NULL)
+        return;
+    for (index = 0u; index < Transaction->PageCount; index++) {
+        if (!Transaction->Page[index].Valid)
+            continue;
+        if (Transaction->Page[index].Action == AGXW_LEAF_TRANSACTION_DIRECT) {
+            (*Direct)++;
+        } else {
+            if (*Shadowed == 0u)
+                *FirstShadowIndex = index;
+            (*Shadowed)++;
+        }
+    }
+}
+
+_Use_decl_annotations_
 VOID AgxwAllocationLeafTransactionRangeDisposition(
     PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction,
     const struct agxw_dxgk_pte *SourceGroups,

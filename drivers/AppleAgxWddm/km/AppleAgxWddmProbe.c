@@ -893,6 +893,85 @@ static VOID AgxwVaDiagWriteDword(
                         (ULONG)sizeof(Value));
 }
 
+static VOID AgxwVaDiagWriteQword(
+    _In_ HANDLE Key, _In_ PCWSTR LowName, _In_ PCWSTR HighName, _In_ ULONG64 Value)
+{
+    AgxwVaDiagWriteDword(Key, LowName, (ULONG)Value);
+    AgxwVaDiagWriteDword(Key, HighName, (ULONG)(Value >> 32));
+}
+
+/* 0.19.17.0 (FAILURE-MODES-singlepage.md): the paging evidence parts. Read
+ * with decode-ddi-journal.py --registry. */
+static VOID AgxwWritePagingEvidenceKey(
+    _In_ HANDLE Key, _In_ PAGXW_ADAPTER Adapter, _In_ ULONG What)
+{
+#define AGXW_EVIDENCE_DWORD(name, field)                                    \
+    AgxwVaDiagWriteDword(                                                   \
+        Key, name,                                                          \
+        (ULONG)InterlockedCompareExchange(&Adapter->field, 0, 0))
+    if ((What & AGXW_PAGING_EVIDENCE_DROP_COUNTER) != 0u)
+        AGXW_EVIDENCE_DWORD(L"AgxwPagingDroppedUpdates", PagingDroppedUpdates);
+    if ((What & AGXW_PAGING_EVIDENCE_SINGLE_PAGE) != 0u) {
+        AGXW_EVIDENCE_DWORD(L"AgxwSinglePageApplies", PagingSinglePageApplies);
+        AGXW_EVIDENCE_DWORD(L"AgxwSinglePageInvalidApplies",
+                            PagingSinglePageInvalidApplies);
+        AGXW_EVIDENCE_DWORD(L"AgxwSinglePageEntries", PagingSinglePageEntries);
+        AGXW_EVIDENCE_DWORD(L"AgxwSinglePageVerdict", PagingSinglePageVerdict);
+        AgxwVaDiagWriteDword(Key, L"AgxwSinglePageFirstStart",
+                             (ULONG)Adapter->PagingSinglePageFirstStart);
+        AgxwVaDiagWriteDword(Key, L"AgxwSinglePageFirstCount",
+                             (ULONG)Adapter->PagingSinglePageFirstCount);
+        AgxwVaDiagWriteQword(Key, L"AgxwSinglePageLowVaLow", L"AgxwSinglePageLowVaHigh",
+                             (ULONG64)Adapter->PagingSinglePageLowVa);
+        AgxwVaDiagWriteQword(Key, L"AgxwSinglePageHighVaLow", L"AgxwSinglePageHighVaHigh",
+                             (ULONG64)Adapter->PagingSinglePageHighVa);
+        AgxwVaDiagWriteQword(Key, L"AgxwSinglePageFirstPfnLow",
+                             L"AgxwSinglePageFirstPfnHigh",
+                             (ULONG64)Adapter->PagingSinglePageFirstPfn);
+    }
+    if ((What & AGXW_PAGING_EVIDENCE_SHADOW) != 0u) {
+        LONG leases = 0;
+        LONG live = 0;
+
+        AgxwG17RenderShadowCounters(Adapter, &leases, &live);
+        AgxwVaDiagWriteDword(Key, L"AgxwShadowLeases", (ULONG)leases);
+        AgxwVaDiagWriteDword(Key, L"AgxwShadowLive", (ULONG)live);
+        AGXW_EVIDENCE_DWORD(L"AgxwShadowGroups", PagingShadowGroups);
+        AgxwVaDiagWriteQword(Key, L"AgxwShadowFirstVaLow", L"AgxwShadowFirstVaHigh",
+                             (ULONG64)Adapter->PagingShadowFirstVa);
+        AgxwVaDiagWriteQword(Key, L"AgxwShadowFirstAllocationLow",
+                             L"AgxwShadowFirstAllocationHigh",
+                             (ULONG64)Adapter->PagingShadowFirstAllocation);
+        AgxwVaDiagWriteQword(Key, L"AgxwShadowFirstProcessLow",
+                             L"AgxwShadowFirstProcessHigh",
+                             (ULONG64)Adapter->PagingShadowFirstProcess);
+    }
+    if ((What & AGXW_PAGING_EVIDENCE_GROUPS) != 0u) {
+        AGXW_EVIDENCE_DWORD(L"AgxwGroupsDirectWb", PagingGroupsDirectWb);
+        AGXW_EVIDENCE_DWORD(L"AgxwGroupsDirectWc", PagingGroupsDirectWc);
+        AGXW_EVIDENCE_DWORD(L"AgxwGroupsShadowWb", PagingGroupsShadowWb);
+        AGXW_EVIDENCE_DWORD(L"AgxwGroupsShadowWc", PagingGroupsShadowWc);
+        AGXW_EVIDENCE_DWORD(L"AgxwGroupsUnknownClass", PagingGroupsUnknownClass);
+    }
+#undef AGXW_EVIDENCE_DWORD
+}
+
+_Use_decl_annotations_
+VOID AgxwWritePagingEvidence(PAGXW_ADAPTER Adapter, ULONG What, BOOLEAN Flush)
+{
+    HANDLE key = NULL;
+
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL || What == 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+                                            PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &key)))
+        return;
+    AgxwWritePagingEvidenceKey(key, Adapter, What);
+    if (Flush)
+        (VOID)ZwFlushKey(key);
+    ZwClose(key);
+}
+
 _Use_decl_annotations_
 VOID AgxwWriteVaInterlockDiagnostics(
     DEVICE_OBJECT *PhysicalDeviceObject, PAGXW_ADAPTER Adapter)
@@ -966,7 +1045,13 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureCount", PagingFailureCount);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureStatus", PagingFailureStatus);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureOperation", PagingFailureOperation);
-    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureDetail", PagingFailureDetail);
+    /* A dropped update or a kept failure latched the first record; its
+     * detail is the latched one, not whatever a later callback left. */
+    AgxwVaDiagWriteDword(
+        key, L"AgxwPagingFailureDetail",
+        (ULONG)(InterlockedCompareExchange(&Adapter->PagingFailureLatched, 0, 0) != 0
+                    ? InterlockedCompareExchange(&Adapter->PagingFailureLatchedDetail, 0, 0)
+                    : InterlockedCompareExchange(&Adapter->PagingFailureDetail, 0, 0)));
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFlags", PagingUpdateFlags);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateLevel", PagingUpdateLevel);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateStartIndex", PagingUpdateStartIndex);
@@ -976,11 +1061,34 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateMode", PagingUpdateMode);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstVaLow", PagingUpdateFirstVaLow);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstVaHigh", PagingUpdateFirstVaHigh);
+    /* 0.19.17.0: the rest of the captured shape (cause note SS4), so a
+     * refused or dropped SINGLE_PAGE piece is readable from the record. */
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateDriverProtection",
+                       PagingUpdateDriverProtectionLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateAllocationOffsetLow",
+                       PagingUpdateAllocationOffsetLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateAllocationOffsetHigh",
+                       PagingUpdateAllocationOffsetHigh);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateAllocationSizeLow",
+                       PagingUpdateAllocationSizeLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateAllocationSizeHigh",
+                       PagingUpdateAllocationSizeHigh);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdatePteAddressLow", PagingUpdatePteAddressLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdatePteAddressHigh", PagingUpdatePteAddressHigh);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstPteFlagsLow", PagingUpdateFirstPteFlagsLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstPteFlagsHigh",
+                       PagingUpdateFirstPteFlagsHigh);
 #undef AGXW_VA_DIAG_DWORD
+    AgxwWritePagingEvidenceKey(
+        key, Adapter,
+        AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_SINGLE_PAGE |
+            AGXW_PAGING_EVIDENCE_SHADOW | AGXW_PAGING_EVIDENCE_GROUPS);
     /* Failure-only paging evidence must survive an immediate dxgmms2
      * bugcheck. ZwSetValueKey alone can remain only in the lazy hive cache. */
     if (InterlockedCompareExchange(
-            &Adapter->PagingFailureCount, 0, 0) != 0) {
+            &Adapter->PagingFailureCount, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &Adapter->PagingDroppedUpdates, 0, 0) != 0) {
         (VOID)ZwFlushKey(key);
     }
     ZwClose(key);

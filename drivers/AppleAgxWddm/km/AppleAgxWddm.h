@@ -3732,6 +3732,42 @@ typedef struct _AGXW_ADAPTER {
     struct agxw_g17_params_global G17Params;
     LONG G17ParamsStatus;
     BOOLEAN G17ParamsValid;
+    /* v145 (0.19.17.0, FAILURE-MODES-singlepage.md): never-fail client
+     * paging, SINGLE_PAGE fills and paging telemetry. Appended so every
+     * pinned crash-snapshot offset stays put. Written under DeviceLock,
+     * persisted at PASSIVE by AgxwPagingPersistEvidence (Paging.c) through
+     * AgxwWriteVaInterlockDiagnostics / AgxwWritePagingEvidence (Probe.c). */
+    volatile LONG PagingDroppedUpdates;       /* adapter-wide drops */
+    volatile LONG PagingFailureLatched;       /* first record frozen */
+    volatile LONG PagingFailureLatchedDetail; /* that record's detail */
+    volatile LONG PagingRecordPersistPending; /* first drop: whole record */
+    volatile LONG PagingEvidencePending;      /* AGXW_PAGING_EVIDENCE_* */
+    volatile LONG PagingEvidenceFlush;        /* ZwFlushKey on the next write */
+    volatile LONG PagingSinglePageApplies;    /* valid fills applied */
+    volatile LONG PagingSinglePageInvalidApplies;
+    volatile LONG PagingSinglePageEntries;    /* 4 KiB entries, valid fills */
+    /* bit0 a repeated 4-PFN cycle, bit1 a one-group fill, bit2 an invalid
+     * (unmap/eviction) apply, bit3 a fill dropped as not one repeated page */
+    volatile LONG PagingSinglePageVerdict;
+    LONG PagingSinglePageFirstStart;
+    LONG PagingSinglePageFirstCount;
+    LONG64 PagingSinglePageLowVa;
+    LONG64 PagingSinglePageHighVa;            /* exclusive */
+    LONG64 PagingSinglePageFirstPfn;
+    /* 16 KiB groups encoded, by mapping and by the allocation's cache class
+     * (AgxwGetAllocationBindingIdentityLocked: Plan.cached). */
+    volatile LONG PagingGroupsDirectWb;
+    volatile LONG PagingGroupsDirectWc;
+    volatile LONG PagingGroupsShadowWb;
+    volatile LONG PagingGroupsShadowWc;
+    volatile LONG PagingGroupsUnknownClass;   /* allocationless */
+    volatile LONG PagingShadowGroups;
+    volatile LONG PagingShadowFirstRecorded;
+    LONG PagingEvidenceReserved;
+    LONG64 PagingShadowFirstVa;
+    LONG64 PagingShadowFirstAllocation;       /* hAllocation */
+    LONG64 PagingShadowFirstProcess;          /* hProcess */
+    LONG64 PagingEvidenceLastPersist;         /* KeQueryInterruptTime */
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
@@ -4018,8 +4054,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5b158 for the v141 stage-1104 executable discriminator;
  * -> 0x5b380 for the v142 stage-1003 executable discriminator;
  * -> 0x5b390 for the v143 G17 render session pointer;
- * -> 0x5b600 for the v144 G17 GET_PARAMS record. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b600u,
+ * -> 0x5b600 for the v144 G17 GET_PARAMS record;
+ * -> 0x5b688 for the v145 never-fail paging, SINGLE_PAGE and paging
+ *    telemetry fields (0.19.17.0). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b688u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4176,6 +4214,15 @@ typedef struct _AGXW_PROCESS {
     LONG G17Reservation;
     NTSTATUS G17ReservationStatus;
     uint64_t G17ReservedBase;
+    /* 0.19.17.0 never-fail paging (DeviceLock): level-0 updates dropped in
+     * this process, which refuse every G17 submit of its devices while
+     * nonzero, and the first one's VA, detail, operation, level and flags. */
+    LONG G17DroppedUpdates;
+    ULONG G17FirstDropDetail;
+    uint64_t G17FirstDropVa;
+    ULONG G17FirstDropOperation;
+    ULONG G17FirstDropLevel;
+    ULONG G17FirstDropFlags;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
 struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
@@ -4292,6 +4339,15 @@ VOID AgxwWriteVaInterlockDiagnostics(
 VOID AgxwVaDiagFlushIfDirty(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ enum agxw_diagnostics_persistence_reason Reason);
+/* 0.19.17.0 paging evidence (FAILURE-MODES-singlepage.md), PASSIVE with no
+ * lock held: the named parts of the persisted record set, cheaper than the
+ * whole AgxwWriteVaInterlockDiagnostics set. */
+#define AGXW_PAGING_EVIDENCE_DROP_COUNTER 0x1
+#define AGXW_PAGING_EVIDENCE_SINGLE_PAGE 0x2
+#define AGXW_PAGING_EVIDENCE_SHADOW 0x4
+#define AGXW_PAGING_EVIDENCE_GROUPS 0x8
+VOID AgxwWritePagingEvidence(
+    _In_ PAGXW_ADAPTER Adapter, _In_ ULONG What, _In_ BOOLEAN Flush);
 /* Always-overwritten companion to AgxwWriteFirstFullStartResult(): records the
  * MOST RECENT full start, which is the only way a PnP restart failure leaves
  * any AGX-side evidence at all. */
@@ -4474,6 +4530,24 @@ VOID AgxwG17RenderNotePartialLeaf(PAGXW_ADAPTER Adapter, ULONG StartIndex, ULONG
 #define AGXW_G17_RESERVATION_UNAVAILABLE 3
 LONG AgxwG17RenderProcessReservationLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
 BOOLEAN AgxwG17RenderGuardedProcessLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
+/* 0.19.17.0 never-fail paging, DeviceLock held (AppleAgxWddmProcess.c): mark
+ * a dropped update on Process (returns its new count, 0 if unknown), and read
+ * the mark back. */
+LONG AgxwProcessNoteDroppedUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint64_t Va,
+                                        ULONG Detail, ULONG Operation, ULONG Level,
+                                        ULONG Flags);
+BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count,
+                                        uint64_t *FirstVa, ULONG *Detail, ULONG *Operation,
+                                        ULONG *Level, ULONG *Flags);
+/* AppleAgxWddmG17Render.c, DeviceLock held: journal a dropped update (rate
+ * limited by the adapter count) and stop any work of that process already on
+ * the GPU; refuse a submit whose process has drops (journaled). */
+VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Where,
+                                    LONG Status, ULONGLONG Detail, LONG AdapterCount);
+NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
+                                         uint32_t VmId, UINT SubmissionFenceId);
+/* Cumulative shadow-page leases and live shadow bindings (0 outside G17). */
+VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live);
 /* AppleAgxWddmMemory.c: the allocation transaction pool without AGBP. */
 NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
 /* AppleAgxWddmCompletion.c: arm the 2 ms poll for G17 work. */
@@ -4591,6 +4665,12 @@ VOID AgxwAbortAllocationLeafTransactionLocked(
     _Inout_opt_ PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction);
 uint32_t AgxwAllocationLeafTransactionDirectValidCount(
     _In_opt_ PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction);
+/* Telemetry: valid groups mapped directly, valid groups mapped through a
+ * fallback shadow, and the first shadowed group's index (UINT32_MAX: none). */
+VOID AgxwAllocationLeafTransactionShadowCounts(
+    _In_opt_ PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction,
+    _Out_ uint32_t *Direct, _Out_ uint32_t *Shadowed,
+    _Out_ uint32_t *FirstShadowIndex);
 VOID AgxwAllocationLeafTransactionRangeDisposition(
     _In_opt_ PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction,
     _In_reads_(GroupCount * NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)

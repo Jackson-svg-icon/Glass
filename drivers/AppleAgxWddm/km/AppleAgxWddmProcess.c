@@ -539,6 +539,60 @@ BOOLEAN AgxwG17RenderGuardedProcessLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
            (process->Flags & AGXW_PROCESS_FLAG_SYSTEM) == 0u;
 }
 
+/* DeviceLock held. 0.19.17.0 never-fail paging: the process's VA space now
+ * has a hole VidMm does not know about, so every G17 submit of its devices is
+ * refused from here on (AgxwG17RenderBindsDroppedLocked). Never cleared. */
+_Use_decl_annotations_
+LONG AgxwProcessNoteDroppedUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint64_t Va,
+                                        ULONG Detail, ULONG Operation, ULONG Level,
+                                        ULONG Flags)
+{
+    PAGXW_PROCESS process = AgxwProcessFindLocked(Adapter, Process);
+
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter)
+        return 0;
+    if (process->G17DroppedUpdates == 0) {
+        process->G17FirstDropVa = Va;
+        process->G17FirstDropDetail = Detail;
+        process->G17FirstDropOperation = Operation;
+        process->G17FirstDropLevel = Level;
+        process->G17FirstDropFlags = Flags;
+    }
+    if (process->G17DroppedUpdates != MAXLONG)
+        process->G17DroppedUpdates++;
+    return process->G17DroppedUpdates;
+}
+
+/* DeviceLock held. FALSE when Process is unknown or has no drops. */
+_Use_decl_annotations_
+BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count,
+                                        uint64_t *FirstVa, ULONG *Detail, ULONG *Operation,
+                                        ULONG *Level, ULONG *Flags)
+{
+    PAGXW_PROCESS process;
+
+    *Count = 0;
+    *FirstVa = 0u;
+    *Detail = 0u;
+    *Operation = 0u;
+    *Level = 0u;
+    *Flags = 0u;
+    if (Process == NULL)
+        return FALSE;
+    process = AgxwProcessFindLocked(Adapter, Process);
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter || process->G17DroppedUpdates == 0)
+        return FALSE;
+    *Count = process->G17DroppedUpdates;
+    *FirstVa = process->G17FirstDropVa;
+    *Detail = process->G17FirstDropDetail;
+    *Operation = process->G17FirstDropOperation;
+    *Level = process->G17FirstDropLevel;
+    *Flags = process->G17FirstDropFlags;
+    return TRUE;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwDestroyProcess(CONST HANDLE hAdapter, CONST HANDLE hKmdProcess)
 {

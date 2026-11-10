@@ -907,6 +907,12 @@ static NTSTATUS AgxwSubmitG17Locked(
         return status;
     }
     *DiagVmId = vm_id;
+    /* 0.19.17.0: a process whose paging updates were dropped never reaches
+     * the GPU again (FAILURE-MODES-singlepage.md D4); journaled there. */
+    status = AgxwG17RenderBindsDroppedLocked(
+        Adapter, context, vm_id, Submit->SubmissionFenceId);
+    if (!NT_SUCCESS(status))
+        return status;
     if (agxw_profile_submit_private_validate(
             AgxwHardwareProfile(Adapter),
             (const struct agxw_submit_private *)Submit->pDmaBufferPrivateData,

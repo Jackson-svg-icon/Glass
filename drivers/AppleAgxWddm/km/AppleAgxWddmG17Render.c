@@ -1736,6 +1736,93 @@ VOID AgxwG17RenderNotePartialLeaf(PAGXW_ADAPTER Adapter, ULONG StartIndex, ULONG
                    STATUS_SUCCESS, StartIndex, detail);
 }
 
+/* ---- Never-fail paging (0.19.17.0, FAILURE-MODES-singlepage.md B) -------------------- */
+
+/* Dropped updates journaled per boot before only powers of two of the adapter
+ * count are (FAILURE-MODES D8). */
+#define AGXW_G17R_DROP_JOURNAL 16
+
+/* BuildPagingBuffer dropped a level-0 update of `Process`: journal it and, if
+ * any of the process's VMs still has a generation running or queued (VidMm
+ * should have idled the address space first), treat it like fix 1c's lost
+ * mapping: fault the running fence, drop the outstanding work, adapter lost
+ * (FAILURE-MODES D6). A VM with dropped binds never reaches the GPU. */
+_Use_decl_annotations_
+VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Where,
+                                    LONG Status, ULONGLONG Detail, LONG AdapterCount)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL || Process == NULL)
+        return;
+    /* Every process's first drop (the one its submit refusals name), the
+     * first AGXW_G17R_DROP_JOURNAL of the boot, then powers of two. */
+    if (((Where >> 22) & 0x3ffu) == 1u || AdapterCount <= AGXW_G17R_DROP_JOURNAL ||
+        (AdapterCount & (AdapterCount - 1)) == 0)
+        AgxwG17rRecord(st, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, Status,
+                       Where, Detail);
+    if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0)
+        return;
+    for (ULONG v = 1; v < AGXW_VM_CONTEXT_COUNT; v++)
+    {
+        AGXW_G17R_VM *vm = &st->Vm[v];
+        struct agxw_vm_g17_fence *f;
+
+        if (!vm->Assigned || vm->Process != Process || vm->Job == NULL ||
+            (!vm->Inflight && vm->PendingCount == 0u))
+            continue;
+        f = vm->Inflight ? agxw_vm_g17_fence_find(&st->Fences, vm->InflightFence, v) : NULL;
+        if (f != NULL)
+            f->state = AGXW_VM_G17_FENCE_FAULTED;
+        AgxwG17rDropOutstanding(st);
+        AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_MAPPING);
+        return;
+    }
+}
+
+/* SubmitCommandVirtual, DeviceLock held, after the context resolved: refuse
+ * every G17 submit of a process whose binds were dropped (FAILURE-MODES D4).
+ * The line names the drop: status = the process's count, detail = its first
+ * drop (agxw_g17_ddi_binds_dropped_detail). */
+_Use_decl_annotations_
+NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
+                                         uint32_t VmId, UINT SubmissionFenceId)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    HANDLE process = NULL;
+    uint64_t va = 0u;
+    ULONG detail = 0u, operation = 0u, level = 0u, flags = 0u;
+    LONG count = 0;
+    BOOLEAN dropped;
+
+    AGXW_UNUSED(SubmissionFenceId);
+    if (st == NULL || VmId == 0u || VmId >= AGXW_VM_CONTEXT_COUNT)
+        return STATUS_SUCCESS;
+    if (Context != NULL && Context->Device != NULL)
+        process = Context->Device->KmdProcess;
+    dropped = AgxwProcessDroppedUpdatesLocked(Adapter, process, &count, &va, &detail,
+                                              &operation, &level, &flags);
+    if (!dropped && st->Vm[VmId].Assigned && st->Vm[VmId].Process != process)
+        dropped = AgxwProcessDroppedUpdatesLocked(Adapter, st->Vm[VmId].Process, &count, &va,
+                                                  &detail, &operation, &level, &flags);
+    if (!dropped)
+        return STATUS_SUCCESS;
+    AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_BINDS_DROPPED, count,
+                   AGXW_G17R_WHERE(VmId, st->Vm[VmId].Context,
+                                   Context != NULL ? Context->ContextId : 0u),
+                   agxw_g17_ddi_binds_dropped_detail(va, detail, operation, flags, level));
+    return STATUS_INVALID_DEVICE_STATE;
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    *Leases = st != NULL ? InterlockedCompareExchange(&st->ShadowLeases, 0, 0) : 0;
+    *Live = st != NULL ? InterlockedCompareExchange(&st->ShadowLive, 0, 0) : 0;
+}
+
 /* ---- Completion (the 2 ms poll worker) ---------------------------------------------- */
 
 _Use_decl_annotations_
