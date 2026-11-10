@@ -10,19 +10,23 @@ try:
  prefix=f'SHARED_ICD file_sha256={o.ICD}\nSHARED_ICD module_sha256={o.ICD} loader_present=0\n'
  suffix='SHARED_EXIT code=0 cleanup_complete=1 hardware_qualified=0\n'
  (d/'client.log').write_text(prefix+text+suffix)
- for phase in (1,2):shutil.copy2(a.model/f'shared-phase{phase}.bin',d)
+ for phase in (2,):shutil.copy2(a.model/f'shared-phase{phase}.bin',d)
  def verdict(p):v=o.check_capture(p,'01234567:12345678');(p/'oracle-result.json').write_text(json.dumps(v,indent=2)+'\n');return v
  check(verdict(d)['passed'],'complete modeled producer consumer artifacts')
  def negative(name,mutate):
   x=O/name;shutil.copytree(d,x);mutate(x);check(not verdict(x)['passed'],name)
  def edit(p,fn):q=p/'client.log';q.write_text(fn(q.read_text()))
- for phase in (1,2):
+ for phase in (2,):
   negative(f'missing-bytes-{phase}',lambda p:(p/f'shared-phase{phase}.bin').unlink())
   negative(f'changed-word-{phase}',lambda p:(p/f'shared-phase{phase}.bin').write_bytes(b'\0\0\0\0'+o.EXPECTED[4:]))
   negative(f'truncated-{phase}',lambda p:(p/f'shared-phase{phase}.bin').write_bytes(o.EXPECTED[:-4]))
   negative(f'extra-word-{phase}',lambda p:(p/f'shared-phase{phase}.bin').write_bytes(o.EXPECTED+b'\0'*4))
  for name,needle in [('release','SHARED_BARRIER phase=1 release_external=1\n'),('acquire','SHARED_BARRIER phase=2 acquire_external=1 source_cpu_write=0\n'),('creator-destroy','SHARED_DEVICE_DESTROY< phase=1 complete=1\n'),('consumer-destroy','SHARED_DEVICE_DESTROY< phase=2 complete=1\n'),('nt-close','SHARED_NT_CLOSE complete=1\n'),('instance-destroy','SHARED_INSTANCE_DESTROY< phase=1 complete=1\n')]:
   negative('missing-'+name,lambda p:edit(p,lambda t:t.replace(needle,'')))
+ negative('forbidden-producer-artifact',lambda p:(p/'shared-phase1.bin').write_bytes(o.EXPECTED))
+ negative('forbidden-producer-output-claim',lambda p:edit(p,lambda t:t.replace('SHARED_RELEASE_RETIRED phase=1 source_wrong=0 output_not_host_read=1',f'SHARED_OUTPUT phase=1 words=65536 wrong=0 poison=0 source_wrong=0 sha256={o.DIGEST}')))
+ negative('missing-private-source-proof',lambda p:edit(p,lambda t:t.replace('SHARED_RELEASE_RETIRED phase=1 source_wrong=0 output_not_host_read=1\n','')))
+ negative('missing-initial-poison-proof',lambda p:edit(p,lambda t:t.replace('poison_sha256='+o.POISON,'poison_sha256='+'0'*64,1)))
  negative('missing-fence',lambda p:edit(p,lambda t:re.sub(r'^SHARED_CALL.*vkWaitForFences.*\n','',t,flags=re.M)))
  negative('consumer-cpu-map',lambda p:edit(p,lambda t:t.replace('source=imported_gpu_source_never_cpu_mapped','source='+o.DIGEST)))
  negative('wrong-luid',lambda p:edit(p,lambda t:t.replace('luid=01234567:12345678','luid=01234567:12345679')))

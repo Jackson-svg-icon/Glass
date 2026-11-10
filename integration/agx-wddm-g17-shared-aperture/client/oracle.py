@@ -27,9 +27,8 @@ def check_capture(artifact_dir,expected_luid):
    if phase==1:want+=['vkGetMemoryWin32HandleKHR']
    want+=['vkCreateCommandPool','vkAllocateCommandBuffers','vkBeginCommandBuffer','vkEndCommandBuffer','vkCreateFence','vkQueueSubmit','vkWaitForFences','vkDeviceWaitIdle']
    assert calls[phase]==want,'exact creation/mapping/submit/retire calls'
-   raw=(d/f'shared-phase{phase}.bin').read_bytes();assert raw==EXPECTED,'every shared copy word phase%d'%phase
-   assert lines.count(f'SHARED_OUTPUT phase={phase} words=65536 wrong=0 poison=0 source_wrong=0 sha256={DIGEST}')==1,'numerical output claim'
-   assert lines.count(f'SHARED_DUMP phase={phase} bytes=262144 sha256={DIGEST} complete=1')==1,'complete output artifact'
+  assert {p.name for p in d.glob('shared-phase*.bin')}=={'shared-phase2.bin'},'consumer-only artifact set; producer output is undefined after release'
+  raw=(d/'shared-phase2.bin').read_bytes();assert raw==EXPECTED,'every end-to-end consumer word'
   want=lines[:2]
   def api(phase,name):want.extend([f'SHARED_CALL> phase={phase} {name}',f'SHARED_CALL< phase={phase} {name} result=0'])
   for phase in (1,2):
@@ -47,12 +46,13 @@ def check_capture(artifact_dir,expected_luid):
    want += [f'SHARED_BARRIER phase={phase} acquire_external={int(phase==2)} source_cpu_write={int(phase==1)}',f'SHARED_COPY phase={phase} bytes=262144 gpu=1']
    if phase==1:want+=['SHARED_BARRIER phase=1 release_external=1']
    for name in ('vkEndCommandBuffer','vkCreateFence','vkQueueSubmit','vkWaitForFences'):api(phase,name)
-   want += [f'SHARED_OUTPUT phase={phase} words=65536 wrong=0 poison=0 source_wrong=0 sha256={DIGEST}',f'SHARED_DUMP phase={phase} bytes=262144 sha256={DIGEST} complete=1']
+   if phase==1:want += ['SHARED_RELEASE_RETIRED phase=1 source_wrong=0 output_not_host_read=1']
+   else:want += [f'SHARED_OUTPUT phase=2 words=65536 wrong=0 poison=0 source_wrong=0 sha256={DIGEST}',f'SHARED_DUMP phase=2 bytes=262144 sha256={DIGEST} complete=1']
    api(phase,'vkDeviceWaitIdle')
    want += [f'SHARED_DEVICE_DESTROY> phase={phase} nt_owner=1',f'SHARED_DEVICE_DESTROY< phase={phase} complete=1',f'SHARED_INSTANCE_DESTROY> phase={phase}',f'SHARED_INSTANCE_DESTROY< phase={phase} complete=1']
   want+=['SHARED_NT_CLOSE complete=1','SHARED_RESULT=PASS phase=3 stage=vkDeviceWaitIdle result=0 cleanup_complete=1 gpu_copies=2','SHARED_EXIT code=0 cleanup_complete=1 hardware_qualified=0']
   assert lines==want,'exact interleaved API/control/barrier/cleanup order'
-  r.update(passed=True,words_checked=WORDS*2,bytes_each=len(EXPECTED),sha256_each=DIGEST)
+  r.update(passed=True,words_checked=WORDS,bytes_each=len(EXPECTED),sha256_each=DIGEST,producer_output_read=False,gpu_copies=2)
  except (AssertionError,OSError,ValueError,UnicodeError,struct.error) as e:r['errors'].append(str(e))
  return r
 if __name__=='__main__':

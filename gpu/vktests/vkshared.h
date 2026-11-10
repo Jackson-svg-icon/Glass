@@ -157,7 +157,7 @@ static int shared_run(const struct shared_api *a)
   VkBufferCopy copy={.size=SHARED_BYTES};a->vkCmdCopyBuffer(cmd,buf[0],buf[1],1,&copy);
   a->log("SHARED_COPY phase=%u bytes=%u gpu=1\n",phase,SHARED_BYTES);
   barriers[1].srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barriers[1].dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-  a->vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,NULL,1,&barriers[1],0,NULL);
+  if(phase==2)a->vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,NULL,1,&barriers[1],0,NULL);
   if(phase==1) {
    barriers[1].dstAccessMask=0;barriers[1].srcQueueFamilyIndex=family;barriers[1].dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;
    a->vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,NULL,1,&barriers[1],0,NULL);
@@ -168,14 +168,22 @@ static int shared_run(const struct shared_api *a)
   VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd};
   submitted=1;CALL(vkQueueSubmit,(queue,1,&si,fence));
   CALL(vkWaitForFences,(dev,1,&fence,VK_TRUE,10000000000ULL));retired=1;
-  uint32_t wrong=0,source_wrong=0,poison_words=0;
-  for(uint32_t i=0;i<SHARED_WORDS;i++){wrong+=map[1][i]!=shared_word(i);poison_words+=map[1][i]==SHARED_POISON;
-    if(phase==1)source_wrong+=map[0][i]!=shared_word(i);}
-  char digest[65];vksha256_hex(map[1],SHARED_BYTES,digest);
-  a->log("SHARED_OUTPUT phase=%u words=%u wrong=%u poison=%u source_wrong=%u sha256=%s\n",
-         phase,SHARED_WORDS,wrong,poison_words,source_wrong,digest);
-  stage="output_dump";if(!a->dump(phase,map[1],SHARED_BYTES))goto out;
-  stage="byte_oracle";if(wrong||source_wrong)goto out;
+  if(phase==1) {
+   /* Shared output belongs to EXTERNAL after release. Only the private source
+    * is host-readable here; full end-to-end bytes are checked after acquire. */
+   uint32_t source_wrong=0;
+   for(uint32_t i=0;i<SHARED_WORDS;i++)source_wrong+=map[0][i]!=shared_word(i);
+   a->log("SHARED_RELEASE_RETIRED phase=1 source_wrong=%u output_not_host_read=1\n",source_wrong);
+   stage="private_source_oracle";if(source_wrong)goto out;
+  }else {
+   uint32_t wrong=0,poison_words=0;
+   for(uint32_t i=0;i<SHARED_WORDS;i++){wrong+=map[1][i]!=shared_word(i);poison_words+=map[1][i]==SHARED_POISON;}
+   char digest[65];vksha256_hex(map[1],SHARED_BYTES,digest);
+   a->log("SHARED_OUTPUT phase=2 words=%u wrong=%u poison=%u source_wrong=0 sha256=%s\n",
+          SHARED_WORDS,wrong,poison_words,digest);
+   stage="output_dump";if(!a->dump(phase,map[1],SHARED_BYTES))goto out;
+   stage="byte_oracle";if(wrong)goto out;
+  }
   CALL(vkDeviceWaitIdle,(dev));
   a->vkDestroyFence(dev,fence,NULL);fence=0;a->vkDestroyCommandPool(dev,pool,NULL);pool=0;cmd=NULL;
   for(int b=1;b>=0;b--){if(map[b]){a->vkUnmapMemory(dev,mem[b]);map[b]=NULL;}a->vkDestroyBuffer(dev,buf[b],NULL);buf[b]=0;
