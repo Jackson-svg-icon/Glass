@@ -58,11 +58,52 @@ struct sim_boot
     struct agxw_g17_refusal_record persisted;
     uint32_t persisted_count;
     uint32_t record_writes, count_writes, flushes;
+    int keep_payload; /* AgxwG17PersistRefusedPayload read at render start */
     FILE *expect;
 };
 
 static struct sim_boot sb;
 static uint64_t sim_time = 1000000u;
+
+/* ---- K1: no kernel pointer persisted or journaled ------------------------------------- */
+/* The harness's pointer space: every object the "kernel" side owns. The
+ * miniport's Vm->Process stand-in is a real object here, so a glue or core
+ * that copied it would be caught. */
+static const uint8_t sim_process_object[64];
+#define SIM_PROCESS_ORDINAL UINT64_C(3)
+static const void *known_pointers[32];
+static unsigned known_count;
+static uint32_t pointer_hits;
+
+static void know(const void *p)
+{
+    if (p != NULL && known_count < sizeof(known_pointers) / sizeof(known_pointers[0]))
+        known_pointers[known_count++] = p;
+}
+
+/* Any 8-byte little-endian word equal to a known pointer, and (outside
+ * client payload bytes) any 4-byte word equal to one's low half, at every
+ * 4-byte aligned offset (every field of the record and the journal is). */
+static uint32_t pointer_scan(const uint8_t *p, size_t n, size_t payload_from, size_t payload_to,
+                             const char *what)
+{
+    uint32_t hits = 0;
+    for (size_t o = 0; o + 4u <= n; o += 4u) /* every field is 4-byte aligned */
+        for (unsigned k = 0; k < known_count; k++)
+        {
+            const uint64_t v = (uint64_t)(uintptr_t)known_pointers[k];
+            const uint32_t lo = (uint32_t)v;
+            const int in_payload = o >= payload_from && o < payload_to;
+            if ((o + 8u <= n && !memcmp(p + o, &v, 8)) ||
+                (!in_payload && lo >= 0x10000u && !memcmp(p + o, &lo, 4)))
+            {
+                printf("POINTER %s: offset 0x%zx holds known pointer %u (0x%llx)\n", what, o, k,
+                       (unsigned long long)v);
+                hits++;
+            }
+        }
+    return hits;
+}
 
 /* AgxwG17rPersistRefusal + AgxwWriteG17RefusalEvidence (the registry always
  * succeeds offline, X3). */
@@ -85,14 +126,19 @@ static void km_flush(struct sim_boot *b)
     b->count_writes++;
 }
 
-static void boot_begin(const char *name)
+static void boot_begin(const char *name, int keep_payload)
 {
     char path[1200];
     memset(&sb, 0, sizeof(sb));
     snprintf(sb.name, sizeof(sb.name), "%s", name);
     agxw_g17_ddi_journal_init(&sb.journal);
     agxw_g17_refusal_ledger_init(&sb.ledger);
+    sb.keep_payload = keep_payload;
     sb.count_pending = 1; /* P5: AgxwG17RenderInitialize */
+    /* AgxwG17RenderInitialize's START line: bit 63 is the payload switch. */
+    agxw_g17_ddi_journal_record(&sb.journal, AGXW_G17_DDI_START, AGXW_G17_REASON_OK, 0, 0,
+                                14u | (UINT64_C(16) << 16) | (UINT64_C(1000) << 32) |
+                                    (keep_payload ? AGXW_G17_DDI_START_REFUSED_PAYLOAD : 0u));
     km_flush(&sb);
     snprintf(path, sizeof(path), "%s/%s", out_dir, name);
     mkdir(path, 0755);
@@ -134,8 +180,18 @@ static void boot_end(void)
         fwrite(&sb.persisted, 1, sizeof(sb.persisted), f);
         fclose(f);
     }
-    fprintf(sb.expect, "count=%u\nrecord=%d\nrecord_writes=%u\n", sb.persisted_count, sb.have_record,
-            sb.record_writes);
+    {
+        uint32_t hits = pointer_scan((const uint8_t *)&sb.journal, sizeof(sb.journal), 0, 0, "journal");
+        if (sb.have_record)
+            hits += pointer_scan((const uint8_t *)&sb.persisted, sizeof(sb.persisted),
+                                 offsetof(struct agxw_g17_refusal_record, bytes) + CMD_HEADER,
+                                 sizeof(sb.persisted), "record");
+        pointer_hits += hits;
+        check(hits == 0u, "%s: no kernel pointer in the persisted record or the journal (K1, %u "
+              "known pointers)", sb.name, known_count);
+    }
+    fprintf(sb.expect, "count=%u\nrecord=%d\nrecord_writes=%u\nkeep_payload=%d\n", sb.persisted_count,
+            sb.have_record, sb.record_writes, sb.keep_payload);
     fclose(sb.expect);
 }
 
@@ -157,7 +213,9 @@ static void km_note(struct sim_boot *b, struct agxw_g17_job *j, uint16_t ddi, ui
     o.ordinal = ordinal;
     o.first_generation = 0;
     o.handoff = ordinal > 1u;
-    o.process = UINT64_C(0xffffa001deadb000);
+    /* AgxwProcessOrdinalLocked(Vm->Process): the ordinal, never the handle. */
+    o.process_ordinal = SIM_PROCESS_ORDINAL;
+    o.keep_payload = b->keep_payload ? 1u : 0u;
     o.owner_pid = 0x1234;
     o.interrupt_time = sim_time += 16667u;
     agxw_g17_refusal_account(&b->ledger, cmd, n, &j->refusal, &o, &note);
@@ -349,7 +407,7 @@ static void boot_a(void)
     uint32_t n;
     const struct agxw_g17_ddi_entry *e;
 
-    boot_begin("boot-a");
+    boot_begin("boot-a", 1);
     begin("refused_translator");
     triangle_uapi(&c);
     c.base.isp_scissor_base = UINT64_C(0x2000000000); /* 8-aligned, user range, not mapped */
@@ -365,7 +423,8 @@ static void boot_a(void)
           job->refusal.detail.covers_calls);
     check(sb.have_record && sb.persisted.field == 0x30u && sb.persisted.value == UINT64_C(0x2000000000) &&
               sb.persisted.site == AGXW_G17_REFUSAL_SITE_SUBMIT && sb.persisted.command_bytes == n &&
-              sb.persisted.captured_bytes == n && sb.persisted.flags == 0u &&
+              sb.persisted.captured_bytes == n && sb.persisted.flags == AGXW_G17_REFUSAL_PAYLOAD &&
+              sb.persisted.process_ordinal == SIM_PROCESS_ORDINAL &&
               !memcmp(sb.persisted.bytes, cmd, n) && sb.persisted.retained[0] == 256u &&
               sb.persisted.compared == 0u && sb.persisted.generation == 1u &&
               sb.persisted.fence == fence && sb.persisted_count == 1u,
@@ -416,7 +475,7 @@ static void boot_b(void)
     uint32_t n, lines;
     const struct agxw_g17_ddi_entry *e;
 
-    boot_begin("boot-b");
+    boot_begin("boot-b", 1);
     begin("refused_mismatch");
     triangle_uapi(&c);
     c.base.width_px = 128u;
@@ -498,7 +557,7 @@ static void boot_b(void)
 
 static void boot_c(void)
 {
-    boot_begin("boot-c");
+    boot_begin("boot-c", 1);
     begin("accepted");
     accepted("accepted");
     check(!sb.have_record && sb.have_count && sb.persisted_count == 0u && sb.ledger.count == 0u &&
@@ -516,7 +575,7 @@ static void boot_d(void)
     uint8_t digest[32];
     uint32_t n;
 
-    boot_begin("boot-d");
+    boot_begin("boot-d", 1);
     begin("over_cap");
     triangle_uapi(&c);
     memset(payload, 0, sizeof(payload));
@@ -550,7 +609,7 @@ static void boot_e(void)
     uint32_t n;
     int r;
 
-    boot_begin("boot-e");
+    boot_begin("boot-e", 1);
     begin("open_refused");
     triangle_uapi(&c);
     c.prior_vdm = 3u; /* G17 implements no exact-prior ordinals */
@@ -581,6 +640,40 @@ static void boot_e(void)
           "open_refused: JOB_OPEN / REFUSAL line after JOB_OPEN_FAILED");
     jm.running = 0;
     end("open-time refusal (prior_vdm) | persisted as site JOB_OPEN");
+    boot_end();
+}
+
+/* L2: without AgxwG17PersistRefusedPayload the record keeps no command bytes. */
+static void boot_f(void)
+{
+    struct agxw_g17_uapi_cmd_render c;
+    const struct agxw_g17_ddi_entry *e;
+    uint8_t digest[32];
+    uint32_t n;
+    int zero = 1;
+
+    boot_begin("boot-f", 0);
+    begin("payload_off");
+    triangle_uapi(&c);
+    c.base.isp_scissor_base = UINT64_C(0x2000000000);
+    n = make_cmd(cmd, &c, sizeof(c));
+    refused("payload_off", cmd, n, ++fence, AGXW_G17_TRANSLATE_ADDRESS_RANGE,
+            AGXW_G17_TRANSLATE_STEP_COMMAND);
+    agxw_g17_sha256(cmd, n, digest);
+    for (size_t i = 0; i < sizeof(sb.persisted.bytes); i++)
+        zero &= sb.persisted.bytes[i] == 0u;
+    check(sb.have_record && sb.persisted.flags == 0u && sb.persisted.captured_bytes == 0u &&
+              sb.persisted.command_bytes == n && zero && !memcmp(digest, sb.persisted.sha256, 32),
+          "payload_off: switch absent: no command bytes kept (captured 0, bytes zero), the length "
+          "and SHA-256 of the %u bytes received are", n);
+    check(sb.persisted.translate_status == AGXW_G17_TRANSLATE_ADDRESS_RANGE && sb.persisted.field == 0x30u &&
+              sb.persisted.value == UINT64_C(0x2000000000) && sb.persisted.range_refused == 1u &&
+              sb.persisted.retained[0] == 256u,
+          "payload_off: status, detail and the retained parameters are kept");
+    e = &sb.journal.entries[0];
+    check(e->ddi == AGXW_G17_DDI_START && (e->detail & AGXW_G17_DDI_START_REFUSED_PAYLOAD) == 0u,
+          "payload_off: the START line says the switch was off");
+    end("payload switch absent (AgxwG17PersistRefusedPayload) | no payload bytes; status, detail, sizes, hash");
     boot_end();
 }
 
@@ -623,12 +716,20 @@ int main(int argc, char **argv)
             jm.captured_deflake = data;
     }
 
+    know(job), know(job2), know(boot), know(jm.gfx), know(jm.gfx_shadow), know(&sb);
+    know(&sb.ledger), know(cmd), know(sim_process_object), know(bundle_data), know(rgba);
+    know(&dev_mapper), know(&bundle), know(out_dir), know(&bundle_size);
     open_device_job();
     boot_a();
     boot_b();
     boot_c();
     boot_d();
+    boot_f(); /* before boot_e: that one starts a fresh boot model */
     boot_e();
+    begin("no_kernel_pointer");
+    check(pointer_hits == 0u, "no_kernel_pointer: %u known harness pointers, none in any persisted "
+          "record or journal of the six boots", known_count);
+    end("every persisted record and journal scanned for the harness's pointers | none (K1)");
     check(m.violations == 0, "the firmware model saw no ordering violation (%d)", m.violations);
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
     return failures ? 1 : 0;

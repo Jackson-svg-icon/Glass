@@ -207,6 +207,16 @@ static void bring_up(void)
 
 static ULONG next_dxgk_process = 0x100;
 
+/* 0.19.18.0 K1: every driver object the DDIs hand out, for
+ * no_kernel_pointer_persisted. */
+static uint64_t replay_pointers[512];
+static ULONG replay_pointer_count;
+static void replay_remember_pointer(const void *p)
+{
+    if (p != NULL && replay_pointer_count < sizeof(replay_pointers) / sizeof(replay_pointers[0]))
+        replay_pointers[replay_pointer_count++] = (uint64_t)(ULONG_PTR)p;
+}
+
 static HANDLE create_process(BOOLEAN system)
 {
     DXGKARG_CREATEPROCESS a;
@@ -221,6 +231,7 @@ static HANDLE create_process(BOOLEAN system)
     if (!NT_SUCCESS(s))
         note_hex("CreateProcess status", (uint32_t)s);
     check(NT_SUCCESS(s) && a.hKmdProcess != NULL, "CreateProcess");
+    replay_remember_pointer(a.hKmdProcess);
     return a.hKmdProcess;
 }
 
@@ -233,6 +244,7 @@ static HANDLE create_device(HANDLE process)
     NTSTATUS s = AgxwCreateDevice(adapter, &a);
     kx_pump();
     check(NT_SUCCESS(s) && a.hDevice != NULL, "CreateDevice");
+    replay_remember_pointer(a.hDevice);
     return a.hDevice;
 }
 
@@ -253,6 +265,7 @@ static HANDLE create_context(HANDLE device)
     NTSTATUS s = AgxwCreateContext(device, &a);
     kx_pump();
     check(NT_SUCCESS(s) && a.hContext != NULL, "CreateContext");
+    replay_remember_pointer(a.hContext);
     return a.hContext;
 }
 
@@ -277,6 +290,7 @@ static HANDLE create_allocation_flags(HANDLE device, uint64_t size, uint32_t fla
     NTSTATUS s = AgxwCreateAllocation(adapter, &a);
     kx_pump();
     check(NT_SUCCESS(s) && info.hAllocation != NULL, "CreateAllocation");
+    replay_remember_pointer(info.hAllocation);
     return info.hAllocation;
 }
 

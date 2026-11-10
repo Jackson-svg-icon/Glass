@@ -18,8 +18,14 @@ and tib_blocks. The client VM's covers() is answered from the record (every
 query mapped except the recorded refused one). The record is rebuilt with the
 production filler and compared byte for byte (replay-refusal.c).
 
+The command bytes are persisted only when the boot had the driver-key
+REG_DWORD AgxwG17PersistRefusedPayload = 1 (the arm / diagnostic scripts set
+it on bring-up boots). Without it the record has the status, detail,
+mismatch, sizes and SHA-256 only, and there is nothing to replay.
+
 Exit: 0 reproduced; 1 not reproduced; 2 unreadable, not a record, or the bytes
-do not match the recorded SHA-256; 3 truncated record (not replayable).
+do not match the recorded SHA-256; 3 truncated record (not replayable); 4 no
+command bytes (the payload switch was off).
 """
 import argparse
 import base64

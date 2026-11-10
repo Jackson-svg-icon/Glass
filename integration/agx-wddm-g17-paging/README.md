@@ -58,6 +58,13 @@ expects, and checks it against:
 The harness also checks:
 - no registry write happens while DeviceLock is held;
 - no DDI returns with a lock held.
+- no kernel pointer is persisted or journaled (0.19.18.0,
+  `drivers/AppleAgxWddm/FAILURE-MODES-refusal-evidence.md` K1).
+  `no_kernel_pointer_persisted` runs last. It scans every registry value the
+  driver wrote, and the DDI journal, for any process, device, context or
+  allocation handle the DDIs returned, for the adapter, and for the paging
+  DMA buffer. It matches a 64-bit word at an aligned offset, a Low/High
+  DWORD pair, or a lone DWORD equal to a pointer's low word.
 
 ## Baseline
 

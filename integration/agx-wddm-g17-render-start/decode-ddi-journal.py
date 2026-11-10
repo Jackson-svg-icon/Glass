@@ -135,7 +135,7 @@ REFUSAL_HEAD_FIELDS = (
     "range_size", "mismatch", "mismatch_mask") + tuple(f"retained{i}" for i in range(5)) + \
     tuple(f"command{i}" for i in range(5)) + (
     "generation", "fence", "vm_slot", "ttbat_context", "context_id", "ordinal",
-    "first_generation", "handoff", "process", "owner_pid", "interrupt_time", "compared",
+    "first_generation", "handoff", "process_ordinal", "owner_pid", "interrupt_time", "compared",
     "reserved")
 REFUSAL_BYTES = 4096
 REFUSAL_SIZE = struct.calcsize(REFUSAL_HEAD) + REFUSAL_BYTES
@@ -281,22 +281,23 @@ def decode_refusal_record(blob):
     if len(blob) != REFUSAL_SIZE:
         raise ValueError(f"AgxwG17RefusalRecord: {len(blob)} bytes, expected {REFUSAL_SIZE}")
     r = dict(zip(REFUSAL_HEAD_FIELDS, struct.unpack_from(REFUSAL_HEAD, blob)))
-    if r["magic"] != REFUSAL_MAGIC or r["version"] != 1 or r["size"] != REFUSAL_SIZE or \
+    if r["magic"] != REFUSAL_MAGIC or r["version"] != 2 or r["size"] != REFUSAL_SIZE or \
             r["captured_bytes"] > REFUSAL_BYTES:
         raise ValueError(f"AgxwG17RefusalRecord: magic=0x{r['magic']:08x} "
                          f"version={r['version']} size={r['size']}")
     data = blob[struct.calcsize(REFUSAL_HEAD):][:r["captured_bytes"]]
     truncated = bool(r["flags"] & 1)
+    payload = bool(r["flags"] & 2)
     out = {k: r[k] for k in ("site", "command_bytes", "captured_bytes", "persist_attempts",
                              "job_status", "translate_status", "step", "job_check",
                              "covers_calls", "range_refused", "mismatch", "mismatch_mask",
                              "generation", "fence", "vm_slot", "ttbat_context", "context_id",
-                             "ordinal", "first_generation", "handoff", "process", "owner_pid",
+                             "ordinal", "first_generation", "handoff", "process_ordinal", "owner_pid",
                              "interrupt_time", "compared")}
     out.update({
         "site_name": REFUSAL_SITE.get(r["site"], str(r["site"])),
-        "truncated": truncated, "sha256": r["sha256"].hex(),
-        "sha256_verified": None if truncated else
+        "payload_persisted": payload, "truncated": truncated, "sha256": r["sha256"].hex(),
+        "sha256_verified": None if truncated or not payload else
         hashlib.sha256(data).digest() == r["sha256"],
         "job_status_name": JOB.get(r["job_status"], str(r["job_status"])),
         "translate": translate_name(r["translate_status"]),
@@ -389,10 +390,11 @@ def registry_sections(values):
             "leases": values.get("AgxwShadowLeases"), "live": values.get("AgxwShadowLive"),
             "groups": values.get("AgxwShadowGroups"),
             "first_va": qword(values, "AgxwShadowFirstVaLow", "AgxwShadowFirstVaHigh"),
-            "first_allocation": qword(values, "AgxwShadowFirstAllocationLow",
-                                      "AgxwShadowFirstAllocationHigh"),
-            "first_process": qword(values, "AgxwShadowFirstProcessLow",
-                                   "AgxwShadowFirstProcessHigh")}
+            # 0.19.18.0: identities, never the handles (FAILURE-MODES-refusal-evidence K1).
+            "first_allocation_generation": qword(values, "AgxwShadowFirstAllocationGenerationLow",
+                                                 "AgxwShadowFirstAllocationGenerationHigh"),
+            "first_process_ordinal": qword(values, "AgxwShadowFirstProcessOrdinalLow",
+                                           "AgxwShadowFirstProcessOrdinalHigh")}
     if "AgxwG17RefusalCount" in values or "AgxwG17RefusalRecord" in values:
         count = values.get("AgxwG17RefusalCount")
         refusals = {"count": count}
@@ -535,9 +537,10 @@ def detail_text(ddi, reason, detail, status=0, where=0):
     if ddi == 5 and (detail >> 56) in (1, 2):  # F4: context private detail
         return (f"usc_exec_base=0x{detail & 0xFFFFFFFFFFFFFF:x}" if detail >> 56 == 1
                 else f"short_blob_bytes={detail & 0xFFFFFFFF}")
-    if ddi == 1:
+    if ddi == 1:  # 0.19.18.0: bit 63 = AgxwG17PersistRefusedPayload was set
         return (f"root_bits={detail & 0xFFFF} idle_service_ms={(detail >> 16) & 0xFFFF} "
-                f"split_us={detail >> 32}")
+                f"split_us={(detail >> 32) & 0x7FFFFFFF}"
+                f"{' refused_payload=on' if detail >> 63 else ''}")
     if ddi == 2:
         return f"segments={detail & 0xFF} aperture_bytes=0x{detail >> 8:x}"
     if ddi in (4, 9) and detail:
@@ -666,8 +669,8 @@ def main():
     if sh:
         print(f"shadows: leases={sh['leases']} live={sh['live']} groups={sh['groups']} "
               f"first_va=0x{sh['first_va'] or 0:x} "
-              f"first_allocation=0x{sh['first_allocation'] or 0:x} "
-              f"first_process=0x{sh['first_process'] or 0:x}")
+              f"first_allocation_generation={sh['first_allocation_generation'] or 0} "
+              f"first_process_ordinal={sh['first_process_ordinal'] or 0}")
     rf = result.get("refusals")
     if rf:
         print(f"G17 command-check refusals this boot: {rf['count']}")
@@ -693,11 +696,12 @@ def main():
             print(f"  retained={r['retained']} command={r['command'] if r['compared'] else '-'}")
             print(f"  generation={r['generation']} fence={r['fence']} vm={r['vm_slot']} "
                   f"ttbat={r['ttbat_context']} context={r['context_id']} ordinal={r['ordinal']} "
-                  f"handoff={r['handoff']} process=0x{r['process']:x} pid={r['owner_pid']} "
+                  f"handoff={r['handoff']} process_ordinal={r['process_ordinal']} pid={r['owner_pid']} "
                   f"interrupt_time={r['interrupt_time']} persist_attempts={r['persist_attempts']}")
             print(f"  command: {r['command_bytes']} bytes received, {r['captured_bytes']} kept"
-                  f"{' (TRUNCATED)' if r['truncated'] else ''}, sha256={r['sha256']} "
-                  f"verified={r['sha256_verified']}")
+                  f"{' (TRUNCATED)' if r['truncated'] else ''}"
+                  f"{'' if r['payload_persisted'] else ' (payload not persisted: AgxwG17PersistRefusedPayload was not set)'}"
+                  f", sha256={r['sha256']} verified={r['sha256_verified']}")
             if "header" in r:
                 h = r["header"]
                 print(f"  header: cmd_type={h['cmd_type']} size={h['size']} "

@@ -927,12 +927,26 @@ static void clean_and_telemetry(void)
         check(((uint64_t)reg_or(L"AgxwShadowFirstVaHigh", 0) << 32 |
                reg_or(L"AgxwShadowFirstVaLow", 0)) == base + 32u * 0x1000u,
               "first shadowed group's VA");
-        check(((uint64_t)reg_or(L"AgxwShadowFirstAllocationHigh", 0) << 32 |
-               reg_or(L"AgxwShadowFirstAllocationLow", 0)) == (uint64_t)(ULONG_PTR)a,
-              "its hAllocation");
-        check(((uint64_t)reg_or(L"AgxwShadowFirstProcessHigh", 0) << 32 |
-               reg_or(L"AgxwShadowFirstProcessLow", 0)) == (uint64_t)(ULONG_PTR)c.process,
-              "its process");
+        {
+            /* 0.19.18.0 K1: the allocation's CreateGeneration and the
+             * process's ordinal, never their handles. */
+            uintptr_t cookie = 0;
+            uint64_t generation = 0;
+            enum agxw_direct_cache_class cls;
+            (void)AgxwGetAllocationBindingIdentityLocked(adapter, a, &cookie, &generation, &cls);
+            check(generation != 0u &&
+                      ((uint64_t)reg_or(L"AgxwShadowFirstAllocationGenerationHigh", 0) << 32 |
+                       reg_or(L"AgxwShadowFirstAllocationGenerationLow", 0)) == generation,
+                  "its allocation's CreateGeneration");
+            check(AgxwProcessOrdinalLocked(adapter, c.process) != 0u &&
+                      ((uint64_t)reg_or(L"AgxwShadowFirstProcessOrdinalHigh", 0) << 32 |
+                       reg_or(L"AgxwShadowFirstProcessOrdinalLow", 0)) ==
+                          AgxwProcessOrdinalLocked(adapter, c.process),
+                  "its process's ordinal");
+            check(reg_dword(L"AgxwShadowFirstAllocationLow", &(ULONG){0}) == 0 &&
+                      reg_dword(L"AgxwShadowFirstProcessLow", &(ULONG){0}) == 0,
+                  "the 0.19.17.0 handle values are no longer written");
+        }
         check((LONG)kx_registry_flushes > flushes, "first lease flushed urgently");
         check((ULONG)adapter->PagingGroupsShadowWb >= 4u, "shadowed WB groups counted");
         check(process_drops(c.process) == 0, "telemetry only: not a drop");
@@ -997,6 +1011,93 @@ static void decoder_lines(void)
              "decoded by run.py");
 }
 
+/* 0.19.18.0 K1 (FAILURE-MODES-refusal-evidence.md): no kernel pointer is
+ * persisted or journaled. Every driver object the DDIs handed out (processes,
+ * devices, contexts, allocations), the adapter and the paging DMA buffer are
+ * in kernel pool here. None may appear as:
+ * - a 64-bit word at any 4-byte aligned offset of a REG_BINARY value (the DDI
+ *   journal among them) -- a Low/High field pair included;
+ * - a REG_DWORD Low/High pair read as one 64-bit value;
+ * - a lone REG_DWORD equal to its low 32 bits (a truncated pointer).
+ * Lone 32-bit windows inside binaries are not compared: the replay's GPU VAs
+ * (0x20xx000000) share low words with its round pool addresses. Last, so
+ * every writer has run. */
+static int replay_is_pointer(uint64_t v, int low_only)
+{
+    for (ULONG k = 0; k < replay_pointer_count; k++)
+        if (low_only ? (uint32_t)replay_pointers[k] == (uint32_t)v && v >= 0x10000u
+                     : replay_pointers[k] == v)
+            return 1;
+    return 0;
+}
+
+static ULONG name_len(const WCHAR *n)
+{
+    ULONG i = 0;
+    while (n[i])
+        i++;
+    return i;
+}
+
+static void say_name(const WCHAR *n)
+{
+    for (ULONG i = 0; n[i]; i++) {
+        char ch[2] = {(char)n[i], 0};
+        kx_say(ch);
+    }
+}
+
+static void no_kernel_pointer_persisted(void)
+{
+    uint32_t hits = 0, values = 0;
+    begin_case("no_kernel_pointer_persisted");
+    replay_remember_pointer(adapter);
+    replay_remember_pointer(dma);
+    for (ULONG i = 0; i < kx_value_count; i++) {
+        const struct kx_value *v = &kx_values[i];
+        ULONG len = name_len(v->name);
+        if (v->preset)
+            continue;
+        values++;
+        if (v->type != REG_DWORD) {
+            for (ULONG o = 0; o + 8u <= v->size; o += 4u) {
+                uint64_t w;
+                memcpy(&w, v->data + o, 8);
+                if (replay_is_pointer(w, 0)) {
+                    kx_say("  pointer in "), say_name(v->name), note_hex(" at offset", o);
+                    hits++;
+                }
+            }
+        } else if (len > 3u && v->name[len - 3] == 'L' && v->name[len - 2] == 'o' &&
+                   v->name[len - 1] == 'w') {
+            WCHAR high[96];
+            ULONG h, lo32 = 0;
+            if (len + 2u >= sizeof(high) / sizeof(high[0]))
+                continue;
+            for (h = 0; h < len - 3u; h++)
+                high[h] = v->name[h];
+            high[h++] = L'H', high[h++] = L'i', high[h++] = L'g', high[h++] = L'h', high[h] = 0;
+            memcpy(&lo32, v->data, 4);
+            if (replay_is_pointer(((uint64_t)reg_or(high, 0) << 32) | lo32, 0)) {
+                kx_say("  pointer in "), say_name(v->name), kx_say("/High\n");
+                hits++;
+            }
+        } else if (!(len > 4u && v->name[len - 4] == 'H' && v->name[len - 3] == 'i')) {
+            ULONG d = 0;
+            memcpy(&d, v->data, 4);
+            if (replay_is_pointer(d, 1)) {
+                kx_say("  truncated pointer in "), say_name(v->name), kx_say("\n");
+                hits++;
+            }
+        }
+    }
+    note_hex("registry values scanned", values);
+    note_hex("driver pointers known", replay_pointer_count);
+    check(replay_pointer_count >= 8u, "the replay collected the driver's object pointers");
+    check(hits == 0u, "no driver pointer in any persisted value or the journal");
+    end_case("every persisted value and the DDI journal", "no kernel pointer (K1)");
+}
+
 static void run_cases(void)
 {
     ULONG first_start;
@@ -1010,4 +1111,5 @@ static void run_cases(void)
     clean_and_telemetry();
     kept_failures();
     decoder_lines();
+    no_kernel_pointer_persisted();
 }

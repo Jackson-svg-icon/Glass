@@ -8,15 +8,18 @@ production code built on the host (clang, ASan/UBSan):
 1. e2e.c: the production job core on the production startup core against the
    job suite's firmware model (a real device-VM job whose generation 1
    retired), the production refusal core, and the miniport's refusal glue
-   mirrored call for call. Five "boots" write what the miniport persists:
-   journal.bin, registry.txt, record.bin.
+   mirrored call for call. Six "boots" write what the miniport persists:
+   journal.bin, registry.txt, record.bin. Five have the payload switch
+   (AgxwG17PersistRefusedPayload) on, boot-f has it off. Every record and
+   journal is scanned for the harness's pointers (no kernel pointer, K1).
 2. decode-ddi-journal.py --registry on every boot: the REFUSAL lines and the
    persisted record must decode to what the cases asserted.
 3. replay-refusal.py on every persisted record, from each input form (the
    replay's registry.txt, `reg query` text, a .reg export, bare hex, base64,
    the raw file): it must reproduce the record byte for byte through the
-   production check, refuse a truncated one (exit 3), and fail on a corrupted
-   (exit 2) or tampered (exit 1) one.
+   production check, refuse a truncated one (exit 3) and one without command
+   bytes (exit 4, switch off), and fail on a corrupted (exit 2) or tampered
+   (exit 1) one.
 
 Writes --output/result.json: the sha256 of every source, binary and artifact,
 every command, the case table and the verdicts.
@@ -47,7 +50,7 @@ CORE_SOURCES = [CORE / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "rend
     [CORE / "agxw_kernel_uat.c", UAT / "agx_uat.c"]
 EXPECTED_CASES = ["refused_translator", "state_refusal_no_evidence", "refused_mismatch",
                   "second_refusal", "storm", "accepted_after_refusals", "accepted", "over_cap",
-                  "open_refused"]
+                  "payload_off", "open_refused", "no_kernel_pointer"]
 MIN_CHECKS = 50
 
 
@@ -176,7 +179,19 @@ def main():
                          lines(d)[0]["refusal"]["field_saturated"])
         d = decode("boot-e")
         r = d["refusals"]["record"]
-        dec["boot-e"] = (r["site_name"] == "JOB_OPEN" and r["field_name"] == "prior_vdm" and
+        d = decode("boot-f")
+        r = d["refusals"]["record"]
+        dec["boot-f"] = (not r["payload_persisted"] and r["captured_bytes"] == 0 and
+                         r["command_bytes"] == 456 and r["bytes_hex"] == "" and
+                         r["sha256_verified"] is None and r["field_name"] == "isp_scissor_base" and
+                         "refused_payload=on" not in d["entries"][0]["detail_text"] and
+                         d["entries"][0]["ddi"] == "START")
+        dec["start_line_switch_on"] = all(
+            "refused_payload=on" in decode(b)["entries"][0]["detail_text"]
+            for b in ("boot-a", "boot-b", "boot-c", "boot-d"))
+        d = decode("boot-e")
+        r = d["refusals"]["record"]
+        dec["boot-e"] = (r["payload_persisted"] and r["site_name"] == "JOB_OPEN" and r["field_name"] == "prior_vdm" and
                          r["value"] == 3 and r["translate"] == "PRIOR_REFUSED" and
                          lines(d)[0]["ddi"] == "JOB_OPEN" and
                          lines(d, "JOB_OPEN_FAILED")[0]["seq"] + 1 == lines(d)[0]["seq"])
@@ -192,7 +207,7 @@ def main():
         corrupt_reg = out / "corrupt-registry.txt"
         corrupt_reg.write_text("AgxwG17RefusalRecord=b:" + bad.hex() + "\n")
         d = decode("boot-a", corrupt_reg)
-        dec["corrupt_record"] = "record_error" in d["refusals"] and len(d["entries"]) == 3
+        dec["corrupt_record"] = "record_error" in d["refusals"] and len(d["entries"]) == 4
         report["decoder"] = dec
         for name, ok in dec.items():
             if not ok:
@@ -229,6 +244,7 @@ def main():
                 ("boot-d", boots / "boot-d/record.bin", [], 3),
                 ("boot-e", forms / "boot-e.b64", ["--base64"], 0),
                 ("boot-e", boots / "boot-e/registry.txt", [], 0),
+                ("boot-f", boots / "boot-f/registry.txt", [], 4),
                 ("corrupt", forms / "boot-a.corrupt.bin", [], 2),
                 ("tamper_field", forms / "boot-b.tamper-field.bin", [], 1),
                 ("tamper_status", forms / "boot-a.tamper-status.bin", [], 1)]

@@ -14,9 +14,14 @@
  * the production filler (agxw_g17_refusal_record_fill) from the bytes, the
  * replayed evidence and the recorded origin, and must equal the input.
  *
+ * The command bytes are in the record only when the boot had the driver-key
+ * REG_DWORD AgxwG17PersistRefusedPayload = 1 (FAILURE-MODES-refusal-evidence.md
+ * L2); without them there is nothing to replay (exit 4).
+ *
  * usage: replay-refusal <record.bin>
  * exit: 0 reproduced; 1 not reproduced; 2 not a record, or its bytes do not
- *       hash to its SHA-256; 3 truncated (not replayable).
+ *       hash to its SHA-256; 3 truncated (not replayable); 4 no command bytes
+ *       (the payload switch was off on that boot).
  * stdout: one JSON object.
  */
 #include <stdio.h>
@@ -83,6 +88,13 @@ int main(int argc, char **argv)
         return 2;
     }
     fclose(f);
+    if ((in.flags & AGXW_G17_REFUSAL_PAYLOAD) == 0u)
+    {
+        printf("{\"result\": \"payload_not_persisted\", \"command_bytes\": %u, \"hint\": "
+               "\"set REG_DWORD AgxwG17PersistRefusedPayload=1 in the driver key and reproduce\"}\n",
+               in.command_bytes);
+        return 4;
+    }
     if ((in.flags & AGXW_G17_REFUSAL_TRUNCATED) != 0u || in.captured_bytes != in.command_bytes)
     {
         printf("{\"result\": \"truncated\", \"command_bytes\": %u, \"captured_bytes\": %u}\n",
@@ -129,7 +141,8 @@ int main(int argc, char **argv)
     origin.vm_slot = in.vm_slot, origin.ttbat_context = in.ttbat_context;
     origin.context_id = in.context_id, origin.ordinal = in.ordinal;
     origin.first_generation = in.first_generation, origin.handoff = in.handoff;
-    origin.process = in.process, origin.owner_pid = in.owner_pid;
+    origin.process_ordinal = in.process_ordinal, origin.owner_pid = in.owner_pid;
+    origin.keep_payload = 1u;
     origin.interrupt_time = in.interrupt_time;
     agxw_g17_refusal_record_fill(&out, in.bytes, in.captured_bytes, &evidence, &origin);
     out.persist_attempts = in.persist_attempts; /* the flush's, not the check's */
