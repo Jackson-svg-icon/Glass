@@ -57,3 +57,22 @@ readback mismatch/missing/truncation and overlength input. Produce a repeatable
 source-bound receipt. Build the ARM64 probe with the exact prior compiler/link
 recipe and compare repeated outputs; bind compiler inputs and all unchanged
 installed members. No mirrored GPU workload or extra broad suite is needed.
+
+## Separate pre-existing bridge transcript cardinality defect
+
+Recorded before changing any supplemental oracle. The frozen oracle expects
+one installed consumer. Selected Honeykrisp instead opens a winsys for its
+physical device (hk_physical_device.c:2425) and another for its logical device
+(hk_device.c:949). The provider-slot allocator does not deduplicate these.
+Triton publishes the current-thread handoff before private DXVK enumeration and
+device creation (tritonDDI.c:1068–1082), and explicitly waits for both logical
+and private physical winsyses before revoking it (858–871). Thus the exact
+successful path should log two consumers, live=1 then live=2, on distinct
+slots, both bound to the one reported native provider and callback table.
+
+The supplemental oracle may require exactly that pair. It must reject zero,
+one or three events, repeated slots, wrong owner/callback in either event,
+reversed/other live counts, out-of-range slots, refusal and retained teardown.
+Every other original oracle condition and numerical byte remains unchanged.
+Run170's zero events still fail. Positive pair transcripts are offline modeled
+fixtures, not evidence of Windows bridge operation. The old oracle is retained.

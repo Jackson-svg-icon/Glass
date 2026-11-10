@@ -4,6 +4,7 @@ import argparse, hashlib, json, pathlib, subprocess
 H=pathlib.Path(__file__).resolve().parent
 OLD=pathlib.Path('/Users/mcruz/.codex/worktrees/j813-native-triton/AuroraSilicon/integration/j813-native-triton')
 MESA=pathlib.Path('/Users/mcruz/.codex/worktrees/j813-g17-constant-interpolation/j813-g17-windows/src/asahi/lib/agx_d3dkmt_bridge.c')
+UMD=OLD.parents[1]/'umd/vendor/triton/tritonDDI.c'
 CC=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve()
 def pin(p):
  b=pathlib.Path(p).read_bytes();return {'sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b)}
@@ -17,17 +18,20 @@ def setup(s,needle):
  return 'static int setup(void) {\n'+s[a:b]+'\nreturn 1;\n}\n'
 def main():
  ap=argparse.ArgumentParser();ap.add_argument('--out',type=pathlib.Path,required=True);a=ap.parse_args();a.out.mkdir(parents=True,exist_ok=False)
- before={str(p):pin(p) for p in [H/'native_bound.h',H/'crt-environment-e2e.py',OLD/'native_bound.h',MESA,CC]}
+ before={str(p):pin(p) for p in [H/'native_bound.h',H/'crt-environment-e2e.py',OLD/'native_bound.h',MESA,UMD,CC]}
  helper=function((H/'native_bound.h').read_text(),'j813_set_owned_environment')
  consumer='bool '+function(MESA.read_text(),'agx_d3dkmt_bridge_enabled')
  old=setup((OLD/'native_bound.h').read_text(),'SetEnvironmentVariableA').replace('setup(void)','old_setup(void)')
  new=setup((H/'native_bound.h').read_text(),'j813_set_owned_environment')
+ umd=UMD.read_text();left=umd.index('    char runtime_mode[2] = {0};');right=umd.index('        return DXGI_ERROR_UNSUPPORTED;',left)+len('        return DXGI_ERROR_UNSUPPORTED;')
+ umd='static long umd_prefix(void){\n'+umd[left:right]+'\nreturn 0x1234;\n}\nstatic int umd_enabled(void){return umd_prefix()==0x1234;}\n'
  pre=r'''
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #define MAX_PATH 260
+#define DXGI_ERROR_UNSUPPORTED 0x887a0004L
 typedef unsigned long DWORD;
 static const char *names[]={"HONEYKRISP_RT_DEVICE","DXVK_CONFIG_FILE","DXVK_SHADER_CACHE","DXVK_NO_VR","DXVK_LOG_PATH"};
 static char os_env[5][520],crt_env[5][520];
@@ -46,7 +50,6 @@ static DWORD GetEnvironmentVariableA(const char *n,char *v,DWORD cap){
 static struct {const char *path;} j813_modules[6]={{0},{0},{0},{0},{0},{"C:\\owned\\dxvk.conf"}};
 static const char *j813_output="C:\\owned\\capture\\output";
 static void reset(int f){memset(os_env,0,sizeof os_env);memset(crt_env,0,sizeof crt_env);fault=f;calls=0;}
-static int umd_enabled(void){char runtime_mode[2]={0};return GetEnvironmentVariableA("HONEYKRISP_RT_DEVICE",runtime_mode,sizeof runtime_mode)==1&&runtime_mode[0]=='1';}
 static int checks;
 #define CHECK(x) do{checks++;if(!(x)){fprintf(stderr,"FAIL line=%d check=%d\n",__LINE__,checks);return 1;}}while(0)
 '''
@@ -61,7 +64,7 @@ int main(void){
  printf("PASS checks=%d old_split_reproduced=1 windows_effects=modeled\n",checks);return 0;
 }
 '''
- source=pre+'\nstatic int '+helper+'\n'+consumer+'\n'+old+new+tail
+ source=pre+'\nstatic int '+helper+'\n'+consumer+'\n'+umd+old+new+tail
  # The helper extractor starts at the declaration's function name.
  (a.out/'actual-source.c').write_text(source)
  commands=[]
