@@ -321,7 +321,7 @@ struct agxw_g17_job_generation {
     uint32_t gpc_map;     /* raw SGX 0xe01480 */
     /* Item 68: split publication of this draw (zero when paired). */
     uint32_t split_polls;
-    uint32_t reserved;
+    uint32_t tib_blocks; /* 0.19.19.0: the tib_blocks its descriptors encode */
     uint64_t split_ta_end;
     uint64_t fragment_counter; /* counter at the fragment doorbell */
 };
@@ -352,13 +352,19 @@ enum agxw_g17_job_mismatch {
 };
 #define AGXW_G17_JOB_COMPARED 5u
 #define AGXW_G17_JOB_CHECK_USC 5u /* translate_to's own check: the USC sizes */
+/* 0.19.19.0 (FAILURE-MODES-stage1-tib.md): tib_blocks is no longer compared
+ * (it sizes nothing and every generation with a command re-encodes it), and
+ * translate_to refuses one above this, at open and at submit: fragment
+ * +0x1fb0 is forced to 8 bytes per sample, tib 4's value. The refusal's
+ * evidence is mismatch TIB_BLOCKS with both values and compared 0. */
+#define AGXW_G17_JOB_TIB_BLOCKS_MAX 4u
 struct agxw_g17_job_refusal {
     int32_t status;           /* 0, or AGXW_G17_JOB_ERR_TRANSLATE: the check refused */
     int32_t translate_status; /* agxw_g17_translate_render's (0: it accepted) */
     uint32_t job_check;       /* AGXW_G17_JOB_CHECK_USC, else 0 */
     uint32_t mismatch;        /* the first enum agxw_g17_job_mismatch */
     uint32_t mismatch_mask;   /* bit (id - 1) per mismatching parameter */
-    uint32_t compared;        /* 1: the five comparisons ran (submit, translator accepted) */
+    uint32_t compared;        /* 1: the comparisons ran (submit, translator accepted) */
     /* width, height, layers, utile_config, tib_blocks: retained, and the
      * command's when the translator accepted it. */
     uint64_t retained[AGXW_G17_JOB_COMPARED];

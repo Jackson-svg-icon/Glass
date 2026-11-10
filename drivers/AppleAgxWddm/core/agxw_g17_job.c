@@ -711,6 +711,17 @@ static int translate_to(struct agxw_g17_job *j, const void *payload, size_t byte
             refusal->job_check = AGXW_G17_JOB_CHECK_USC;
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
     }
+    /* 0.19.19.0: tib_blocks above the forced +0x1fb0 (FAILURE-MODES-stage1-tib.md). */
+    if (p->tib_blocks > AGXW_G17_JOB_TIB_BLOCKS_MAX)
+    {
+        if (refusal != NULL)
+        {
+            refusal->mismatch = AGXW_G17_JOB_MISMATCH_TIB_BLOCKS;
+            refusal->mismatch_mask = 1u << (AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u);
+            refusal->command[AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u] = p->tib_blocks;
+        }
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 6);
+    }
     return 0;
 }
 
@@ -723,8 +734,9 @@ static int translate(struct agxw_g17_job *j, const void *payload, size_t bytes)
     return j->refusal.status;
 }
 
-/* Item 75's check: translate into next_*, then the five parameters the
- * descriptors were built for must be the retained ones. */
+/* Item 75's check: translate into next_*, then the parameters the objects
+ * were sized for (width, height, layers, utile_config) must be the retained
+ * ones. tib_blocks is recorded, not compared (0.19.19.0): translate_to caps it. */
 static int check_command(struct agxw_g17_job *j, const void *command, size_t command_bytes,
                          int compare, struct agxw_g17_job_refusal *r)
 {
@@ -741,7 +753,7 @@ static int check_command(struct agxw_g17_job *j, const void *command, size_t com
         r->compared = 1;
         r->command[0] = now_p->width, r->command[1] = now_p->height, r->command[2] = now_p->layers;
         r->command[3] = now_p->utile_config, r->command[4] = now_p->tib_blocks;
-        for (uint32_t i = 0; i < AGXW_G17_JOB_COMPARED; i++)
+        for (uint32_t i = 0; i < AGXW_G17_JOB_MISMATCH_UTILE_CONFIG; i++)
             if (r->command[i] != r->retained[i])
             {
                 r->mismatch_mask |= 1u << i;
@@ -1826,6 +1838,7 @@ static struct agxw_g17_job_generation *begin_generation(struct agxw_g17_job *j, 
     struct agxw_g17_job_generation *g = &j->generations[j->generation_count++];
     memset(g, 0, sizeof(*g));
     g->generation = generation;
+    g->tib_blocks = (uint32_t)j->parameters.tib_blocks; /* a command's is set once applied */
     g->perf_state = UINT32_MAX;
     g->perf_updates = j->boot->perf.updates;     /* turned into deltas at the end */
     g->perf_events_21d = j->boot->perf.events_21d;
@@ -2068,6 +2081,7 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
             goto failed;
         memcpy(j->descriptor_template, graph, SCHEDULER);
     }
+    g->tib_blocks = (uint32_t)j->parameters.tib_blocks;
     rebuild_frame(j, generation);
     if ((status = owned_stamps(j, generation)) != 0)
         goto failed;
