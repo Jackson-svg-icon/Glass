@@ -72,19 +72,24 @@ accepts, and it leaves the trace's "no trace" behaviour as it is.
      - for a range: address [47:0] | size [61:48] (saturating) | access [63:62];
      - otherwise: the field's value.
 4. **The first refused command of the boot, persisted.** `AgxwG17RefusalRecord`
-   is a REG_BINARY, `struct agxw_g17_refusal_record` (magic 'G17F', v1, 4368
+   is a REG_BINARY, `struct agxw_g17_refusal_record` (magic 'G17F', v2, 4368
    bytes). It holds:
-   - the raw command bytes the KMD received (8-byte `cmd_header` + payload),
-     capped at 4096;
-   - their full length and the SHA-256 of all of them (`agxw_g17_sha256`,
-     the in-kernel implementation the bundle check already uses);
+   - only on opt-in, the raw command bytes the KMD received (8-byte
+     `cmd_header` + payload), capped at 4096 (L2: the driver-key REG_DWORD
+     `AgxwG17PersistRefusedPayload` nonzero; `flags` bit 1 says they are
+     there);
+   - always, their full length and the SHA-256 of all of them
+     (`agxw_g17_sha256`, the in-kernel implementation the bundle check
+     already uses);
    - the evidence above;
    - the job generation, fence, VM slot, TTBAT context, context id, the
-     device's A12 ordinal and hand-off state, the KMD process handle, its
-     owner PID, and the interrupt time (100 ns since boot).
+     device's A12 ordinal and hand-off state, the process's per-boot ordinal
+     (never its handle, K1), its owner PID, and the interrupt time (100 ns
+     since boot).
 
    `AgxwG17RefusalCount` (REG_DWORD) counts every command-check refusal of
-   the boot. It is written as 0 at G17 render start.
+   the boot. It is written as 0 at G17 render start. The START journal
+   line's detail bit 63 records whether the payload switch was on.
 5. **Decoder.** `decode-ddi-journal.py` gains the line and, with
    `--registry`, the record.
 6. **Replay tool.** `integration/agx-wddm-g17-refusal/replay-refusal.py` (C
@@ -137,7 +142,7 @@ production refusal core. Cases prefixed `paging:` are in
 | # | Failure | Prevention | Case |
 |---|---|---|---|
 | L1 | **Uninitialised kernel memory** in the record: padding, or the tail past the captured bytes. | The filler zeroes the whole record first. It copies exactly `command_bytes` (≤ cap) from the buffer the KMD validated: Cmdbuf with `8 + header.size == CmdbufSize`, or the pending slot's `Bytes`. Never the 64 KiB scratch or a slot's stale tail. Every struct field is explicitly sized, and `C_ASSERT`s fix the layout. | `e2e: over_cap`, `e2e: refused_mismatch` (tail bytes zero) |
-| L2 | **Another process's data.** | The bytes are the submitting client's own drm_asahi render command: flags, GPU VAs, dimensions, clear values, program offsets. The KMD reads no client memory to build it. **Acceptable for bring-up, with one caveat:** the driver key is readable by local users, so the record exposes one process's GPU VA layout and render state to them. It holds no buffer contents, and the journal already persists VAs (paging drops). Only the first refusal per boot is kept. | review |
+| L2 | **Another process's data.** The driver key is readable by local users, so a persisted command would expose one process's render state and GPU VA layout. | The bytes are the submitting client's own drm_asahi render command (flags, GPU VAs, dimensions, clear values, program offsets); the KMD reads no client memory to build it. They are kept **only on opt-in**: the driver-key REG_DWORD `AgxwG17PersistRefusedPayload` nonzero, read at G17 render start, which bring-up arm scripts set. Without it the record holds the status, detail, mismatch, sizes and SHA-256, and no command bytes. The START journal line (detail bit 63) says which it was. The replay tool exits 4 on a record without bytes. | `e2e: payload_off`, the other `e2e` boots (on) |
 
 ### D. Decoder and replay
 
@@ -175,6 +180,12 @@ dxgkrnl has already retired N, so that report is itself an invalid fence
 
 The design for the proper fix, a silent entry in the ordered CPU-completion
 queue, is in the side note `j813-g17-refused-fence-completion-design.md`.
+
+### K. Kernel pointers (security review, 0.19.18.0)
+
+| # | Failure | Prevention | Case |
+|---|---|---|---|
+| K1 | **A kernel pointer persisted or journaled.** The driver key is readable beyond SYSTEM; a pointer or handle there leaks KASLR and pool layout. | The refusal record keeps the process's per-boot ordinal (`AgxwProcessOrdinalLocked`: its CreateProcess order) and its owner PID, never the handle. The same sweep covers every persisted and journaled value (the report lists each field changed or kept): the 0.19.17.0 shadow telemetry now keeps the allocation's CreateGeneration and the process ordinal, under new value names; the paging-diagnostics `AgxwVaLastDmaPtr`, `AgxwVaLastCompanionCtx` and `AgxwVaLastGlobalCtx` are no longer written; diagnostic fields that held a context, device, process or allocation pointer (`AgxwPagingDiagnostics`, which QueryAdapterInfo also returns to user mode, and `AgxwSetAddressTrace`) keep their layout and are written as 0 (`AGXW_DIAG_NO_POINTER`). GPU VAs, physical addresses and PFNs, sizes, offsets, statuses, fence ids, ids and PIDs stay. | `paging: no_kernel_pointer_persisted` scans every registry value and the journal the production miniport wrote for every process, device, context and allocation it handed out, the adapter and the paging DMA buffer (a 64-bit word at any aligned offset, a Low/High pair, a lone DWORD equal to a low word). Run against a mutant that restores the shadow process handle and the DMA pointer, it fails on both. `e2e: no_kernel_pointer` scans every record and journal of the six boots for the harness's pointers. |
 
 ## Not provable offline
 
