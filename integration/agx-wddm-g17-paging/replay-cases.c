@@ -1,0 +1,1013 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * The E2E coverage rows (FAILURE-MODES-singlepage.md), included by replay.c
+ * after the recorded-update replay. Every case goes through
+ * AgxwBuildPagingBuffer (and AgxwSubmitCommandVirtual for the submit gate)
+ * and states the hardware-table result it expects.
+ */
+
+#define VA_MASK UINT64_C(0x3ffffffffff)
+#define ENTRY_VALID(v) (((v) & NTASI_AGX_UAT_PTE_VALID) != 0u)
+
+static uint64_t next_leaf_base = UINT64_C(0x2000000000);
+static uint64_t new_leaf_va(void)
+{
+    uint64_t v = next_leaf_base;
+    next_leaf_base += UINT64_C(0x2000000);
+    return v;
+}
+static uint64_t next_pa = UINT64_C(0x800000000);
+static uint64_t new_pa(uint64_t size)
+{
+    uint64_t v = next_pa;
+    next_pa += (size + UINT64_C(0xffffff)) & ~UINT64_C(0xffffff);
+    return v;
+}
+
+static ULONG drops_persisted(void) { return reg_or(L"AgxwPagingDroppedUpdates", 0); }
+
+static void upd_init(struct upd *u, HANDLE process, HANDLE allocation, UINT64 *table,
+                     uint64_t leaf_va, UINT start, UINT count, UINT flags)
+{
+    RtlZeroMemory(u, sizeof(*u));
+    u->process = process;
+    u->allocation = allocation;
+    u->table = table;
+    u->start = start;
+    u->count = count;
+    u->flags = flags;
+    u->va = leaf_va + (uint64_t)start * ((flags & 8u) ? 0x10000u : 0x1000u);
+}
+
+/* An ordinary map of `count` 4 KiB entries of a fresh allocation. */
+static HANDLE map_linear(struct client *c, UINT64 *leaf, uint64_t leaf_va, UINT start,
+                         UINT count, uint64_t pa, int ro, uint32_t alloc_flags)
+{
+    struct upd u;
+    HANDLE a = create_allocation_flags(c->device, (uint64_t)count * 0x1000u, alloc_flags);
+    ptes_linear(count, pa, ro);
+    upd_init(&u, c->process, a, leaf, leaf_va, start, count, 0);
+    check(upt(&u) == STATUS_SUCCESS, "ordinary map applied");
+    return a;
+}
+
+static void unmap_allocationless(struct client *c, UINT64 *leaf, uint64_t leaf_va, UINT start,
+                                 UINT count, UINT flags)
+{
+    struct upd u;
+    ptes_clear();
+    upd_init(&u, c->process, NULL, leaf, leaf_va, start, count, flags);
+    check(upt(&u) == STATUS_SUCCESS, "allocationless invalidation applied");
+}
+
+/* Direct-binding provenance of one 16 KiB group: the registry's own lookup. */
+static int provenance(HANDLE process, uint64_t va, uint64_t *pa, uintptr_t *owner)
+{
+    struct agxw_direct_binding_registry *r =
+        (struct agxw_direct_binding_registry *)adapter->DirectBindingRegistry;
+    struct agxw_direct_binding_key key;
+    enum agxw_direct_cache_class cls;
+    uint64_t gen = 0, agen = 0;
+    if (r == NULL)
+        return 0;
+    RtlZeroMemory(&key, sizeof(key));
+    key.process_cookie = (uintptr_t)process;
+    key.process_generation = ((PAGXW_PROCESS)process)->DirectBindingGeneration;
+    key.gpu_va = va & ~UINT64_C(0x3fff);
+    return agxw_direct_binding_registry_lookup_key(r, &key, pa, &cls, &gen, owner, &agen) ==
+           AGXW_DIRECT_BINDING_OK;
+}
+
+static int no_provenance(HANDLE process, uint64_t va, UINT groups)
+{
+    uint64_t pa;
+    uintptr_t owner;
+    for (UINT i = 0; i < groups; i++)
+        if (provenance(process, va + (uint64_t)i * 0x4000u, &pa, &owner))
+            return 0;
+    return 1;
+}
+
+static int has_provenance(HANDLE process, uint64_t va, UINT groups, uint64_t pa0,
+                          HANDLE allocation)
+{
+    uint64_t pa;
+    uintptr_t owner;
+    for (UINT i = 0; i < groups; i++) {
+        if (!provenance(process, va + (uint64_t)i * 0x4000u, &pa, &owner) ||
+            pa != pa0 + (uint64_t)i * 0x4000u || owner != (uintptr_t)allocation)
+            return 0;
+    }
+    return 1;
+}
+
+static LONG process_drops(HANDLE process)
+{
+    LONG n;
+    uint64_t va;
+    ULONG d, o, l, f;
+    return AgxwProcessDroppedUpdatesLocked(adapter, process, &n, &va, &d, &o, &l, &f) ? n : 0;
+}
+
+/* The next G17 submit of a clean process must pass the dropped-binds gate:
+ * its journal line is the next stage's (PRIVATE_DATA: the replay's submit
+ * record is deliberately empty), never BINDS_DROPPED. */
+static void expect_submit_passes_gate(struct client *c)
+{
+    uint32_t since = journal_total();
+    (void)submit(c->context);
+    check(journal_find(AGXW_G17_DDI_SUBMIT, REASON_BINDS_DROPPED, since) == NULL,
+          "submit not refused for dropped binds");
+    check(journal_find(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PRIVATE_DATA, since) != NULL,
+          "submit reached the next stage (PRIVATE_DATA)");
+}
+
+static void expect_submit_refused(struct client *c, LONG count, uint64_t first_va,
+                                  uint32_t first_detail)
+{
+    uint32_t since = journal_total();
+    NTSTATUS s = submit(c->context);
+    const struct agxw_g17_ddi_entry *e =
+        journal_find(AGXW_G17_DDI_SUBMIT, REASON_BINDS_DROPPED, since);
+    check(!NT_SUCCESS(s), "submit failed");
+    check(e != NULL, "SUBMIT/BINDS_DROPPED journaled");
+    if (e != NULL) {
+        check(e->status == count, "refusal carries the process's dropped count");
+        check((e->detail & VA_MASK) == (first_va & VA_MASK), "refusal names the first drop's VA");
+        check(((e->detail >> 42) & 0xffu) == first_detail, "refusal names the first drop's detail");
+        check(((e->detail >> 50) & 0x3fu) == DXGK_OPERATION_UPDATE_PAGE_TABLE,
+              "refusal names the operation");
+        check((e->where & 0xffu) == c->vm, "refusal names the VM");
+    }
+    check(journal_find(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PRIVATE_DATA, since) == NULL,
+          "refused before any later stage");
+}
+
+/* ---- drops ------------------------------------------------------------------------------- */
+
+struct drop_ctx {
+    struct client c;
+    UINT64 *leaf;
+    uint64_t leaf_va;
+    HANDLE pre;      /* the live mapping the bad update lands on */
+    uint64_t pre_pa;
+    HANDLE zero;     /* a 64 KiB zero BO of this process */
+    uint64_t zero_pa;
+};
+
+static void drop_setup(struct drop_ctx *d, UINT pre_start, UINT pre_count)
+{
+    d->c = new_client();
+    d->leaf = new_leaf();
+    d->leaf_va = new_leaf_va();
+    d->pre_pa = new_pa((uint64_t)pre_count * 0x1000u);
+    d->pre = map_linear(&d->c, d->leaf, d->leaf_va, pre_start, pre_count, d->pre_pa, 0, 0);
+    d->zero = create_allocation(d->c.device, 0x10000);
+    d->zero_pa = new_pa(0x10000);
+    UINT64 *tw = twin_of(d->leaf);
+    check(tw != NULL && range_linear(tw, pre_start / 4, pre_count / 4, d->pre_pa, 0),
+          "the live mapping is in the hardware table first");
+}
+
+/* Run the bad update and prove: SUCCESS returned, invalid entries written in
+ * every touched group (canonical and hardware), the PAGING_DROPPED line,
+ * the persisted counter bumped, and the process's next submit refused. */
+static void drop_verify(struct drop_ctx *d, struct upd *u, uint32_t expect_detail,
+                        UINT first_group, UINT groups, int hardware_kept)
+{
+    ULONG before = drops_persisted();
+    LONG pbefore = process_drops(d->c.process);
+    uint32_t since = journal_total();
+    UINT64 *tw;
+    NTSTATUS s = upt(u);
+    const struct agxw_g17_ddi_entry *e;
+    char detail[64];
+    uint32_t got_detail;
+
+    tw = twin_of(d->leaf);
+    check(s == STATUS_SUCCESS, "SUCCESS returned to VidMm");
+    check(range_eq(d->leaf, first_group, groups, 0), "canonical entries invalid");
+    if (hardware_kept)
+        check(tw != NULL && range_linear(tw, first_group, groups, d->pre_pa, 0),
+              "unplaceable VA: hardware twin left as it was");
+    else
+        check(range_eq(tw, first_group, groups, 0), "hardware entries invalid");
+    e = journal_find(AGXW_G17_DDI_BUILD_PAGING, REASON_PAGING_DROPPED, since);
+    check(e != NULL, "PAGING_DROPPED journaled");
+    got_detail = e != NULL ? (e->where >> 14) & 0xffu : 0u;
+    if (e != NULL) {
+        check((e->where & 0xffu) == DXGK_OPERATION_UPDATE_PAGE_TABLE, "line: operation 11");
+        check(((e->where >> 8) & 3u) == u->level, "line: level");
+        check(((e->where >> 10) & 0xfu) == (u->flags & 0xfu), "line: flags");
+        check(got_detail == expect_detail, "line: refusal detail");
+        check((e->detail & VA_MASK) == (u->va & VA_MASK), "line: VA");
+        check(((e->detail >> 42) & 0x3fffu) == (u->count > 0x3fff ? 0x3fff : u->count),
+              "line: count");
+        check(((e->detail >> 61) & 1u) == (uint64_t)(hardware_kept != 0), "line: hardware-skip bit");
+        check(((e->where >> 22) & 0x3ffu) == (uint32_t)(pbefore + 1), "line: process count");
+    }
+    check(drops_persisted() == before + 1, "persisted AgxwPagingDroppedUpdates bumped");
+    check(process_drops(d->c.process) == pbefore + 1, "process marked");
+    expect_submit_refused(&d->c, pbefore + 1,
+                          pbefore == 0 ? u->va : ((PAGXW_PROCESS)d->c.process)->G17FirstDropVa,
+                          pbefore == 0 ? expect_detail
+                                       : ((PAGXW_PROCESS)d->c.process)->G17FirstDropDetail);
+    kx_say("  detail=");
+    kx_dec(got_detail);
+    kx_say("\n");
+    {
+        char *p = detail;
+        const char *t = "DROPPED detail ";
+        while (*t)
+            *p++ = *t++;
+        if (got_detail >= 100)
+            *p++ = (char)('0' + got_detail / 100);
+        if (got_detail >= 10)
+            *p++ = (char)('0' + got_detail / 10 % 10);
+        *p++ = (char)('0' + got_detail % 10);
+        t = hardware_kept ? "; canonical invalid, twin kept; line; counter; SUCCESS; submit refused"
+                          : "; invalid written; line; counter; SUCCESS; submit refused";
+        while (*t)
+            *p++ = *t++;
+        *p = 0;
+    }
+    end_case(current_case, detail);
+}
+
+/* drop_verify for a process whose context is created only after the drop. */
+static void drop_verify_late_context(struct drop_ctx *d, struct upd *u, uint32_t expect_detail,
+                                     UINT first_group, UINT groups)
+{
+    ULONG before = drops_persisted();
+    uint32_t since = journal_total();
+    NTSTATUS s = upt(u);
+    const struct agxw_g17_ddi_entry *e =
+        journal_find(AGXW_G17_DDI_BUILD_PAGING, REASON_PAGING_DROPPED, since);
+    check(s == STATUS_SUCCESS, "SUCCESS returned to VidMm");
+    check(range_eq(d->leaf, first_group, groups, 0), "canonical entries invalid");
+    check(range_eq(twin_of(d->leaf), first_group, groups, 0), "hardware entries invalid");
+    check(e != NULL && ((e->where >> 14) & 0xffu) == expect_detail, "PAGING_DROPPED, detail");
+    check(drops_persisted() == before + 1, "persisted counter bumped");
+    d->c.context = create_context(d->c.device);
+    expect_submit_refused(&d->c, 1, u->va, expect_detail);
+    end_case(current_case, "DROPPED detail 167; invalid written; line; counter; SUCCESS; "
+                           "submit refused (context made after the drop)");
+}
+
+/* A SINGLE_PAGE update over groups 0..3 (16 entries at index 0). */
+static void sp_upd(struct drop_ctx *d, struct upd *u, UINT start, UINT count, UINT flags)
+{
+    upd_init(u, d->c.process, d->zero, d->leaf, d->leaf_va, start, count, flags);
+    u->protection = AGXW_VAPROT_SINGLE_PAGE;
+}
+
+static void drop_cases(void)
+{
+    struct drop_ctx d;
+    struct upd u;
+
+    begin_case("drop_sp_nonrepeating");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.zero_pa, 1); /* four different 16 KiB pages */
+    sp_upd(&d, &u, 0, 16, 2);
+    drop_verify(&d, &u, 22, 0, 4, 0);
+
+    begin_case("drop_sp_discontiguous");
+    drop_setup(&d, 0, 16);
+    ptes_clear();
+    for (UINT i = 0; i < 16; i++)
+        pte_set(i, d.zero_pa + (uint64_t)((i % 4u) ^ 1u) * 0x1000u, 1);
+    sp_upd(&d, &u, 0, 16, 2);
+    drop_verify(&d, &u, 23, 0, 4, 0);
+
+    begin_case("drop_sp_repeat_flag");
+    drop_setup(&d, 0, 16);
+    ptes_clear();
+    pte_set(0, d.zero_pa, 1);
+    sp_upd(&d, &u, 0, 16, 1); /* Repeat: one 4 KiB PTE for every entry */
+    drop_verify(&d, &u, 23, 0, 4, 0);
+
+    begin_case("drop_sp_writable");
+    drop_setup(&d, 0, 16);
+    ptes_cycle(16, d.zero_pa, 0); /* the client asked for a writable fill */
+    sp_upd(&d, &u, 0, 16, 2);
+    drop_verify(&d, &u, 24, 0, 4, 0);
+
+    begin_case("drop_sp_write_only");
+    drop_setup(&d, 0, 16);
+    ptes_cycle(16, d.zero_pa, 0);
+    sp_upd(&d, &u, 0, 16, 2);
+    u.protection |= AGXW_VAPROT_WRITE_ONLY;
+    drop_verify(&d, &u, 24, 0, 4, 0);
+
+    begin_case("drop_sp_use64k");
+    drop_setup(&d, 0, 32);
+    ptes_clear();
+    pte_set(0, d.zero_pa, 1);
+    pte_set(1, d.zero_pa, 1);
+    sp_upd(&d, &u, 0, 2, 0x8);
+    drop_verify(&d, &u, 20, 0, 8, 0);
+
+    begin_case("drop_sp_partial_group");
+    drop_setup(&d, 0, 16);
+    ptes_cycle(6, d.zero_pa, 1);
+    sp_upd(&d, &u, 2, 6, 2); /* entries 2..7: groups 0 and 1, both partial */
+    drop_verify(&d, &u, 8, 0, 2, 0);
+
+    begin_case("drop_sp_mixed");
+    drop_setup(&d, 0, 16);
+    ptes_cycle(16, d.zero_pa, 1);
+    for (UINT i = 4; i < 8; i++)
+        ptes[i].Flags = 0, ptes[i].PageAddress = 0;
+    sp_upd(&d, &u, 0, 16, 2);
+    drop_verify(&d, &u, 21, 0, 4, 0);
+
+    /* Each level-0 detail of the cause note's list, as a semantic refusal. */
+    begin_case("drop_flags_3");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0x10);
+    drop_verify(&d, &u, 3, 0, 4, 0);
+
+    begin_case("drop_protection_5");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    u.protection = 0x10;
+    drop_verify(&d, &u, 5, 0, 4, 0);
+
+    begin_case("drop_partial_clear_6");
+    drop_setup(&d, 0, 16);
+    ptes_clear();
+    pte_set(0, d.pre_pa, 0); /* Repeat|Initial over a partial group, valid */
+    upd_init(&u, d.c.process, NULL, d.leaf, d.leaf_va, 2, 6, 3);
+    drop_verify(&d, &u, 6, 0, 2, 0);
+
+    begin_case("drop_span_8");
+    drop_setup(&d, 0, 16);
+    ptes_linear(4, d.pre_pa, 0);
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 2, 4, 0);
+    drop_verify(&d, &u, 8, 0, 2, 0);
+
+    begin_case("drop_va_9");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    u.va = d.leaf_va | (UINT64_C(1) << 42); /* past the J813 42-bit VA */
+    drop_verify(&d, &u, 9, 0, 4, 0);
+
+    begin_case("drop_va_unplaceable");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    u.va = d.leaf_va + 0x1000u; /* not 16 KiB aligned: no leaf base to place */
+    drop_verify(&d, &u, 9, 0, 4, 1);
+
+    begin_case("drop_allocation_10");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    upd_init(&u, d.c.process, (HANDLE)kx_alloc_pages(0x1000), d.leaf, d.leaf_va, 0, 16, 0);
+    drop_verify(&d, &u, 10, 0, 4, 0);
+
+    begin_case("drop_allocation_range_11");
+    drop_setup(&d, 0, 32);
+    ptes_linear(32, d.pre_pa, 0);
+    upd_init(&u, d.c.process, d.zero, d.leaf, d.leaf_va, 0, 32, 0); /* 128 KiB of 64 */
+    drop_verify(&d, &u, 11, 0, 8, 0);
+
+    begin_case("drop_leaf_64k_16");
+    drop_setup(&d, 0, 32);
+    ptes_clear();
+    pte_set(0, d.pre_pa, 0);
+    pte_set(1, d.pre_pa + 0x10000u, 0);
+    ptes[1].Flags |= UINT64_C(1) << 19; /* SystemReserved0: not a DXGK_PTE VidMm writes */
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 2, 0x8);
+    drop_verify(&d, &u, 16, 0, 8, 0);
+
+    begin_case("drop_leaf_4k_17");
+    drop_setup(&d, 0, 16);
+    ptes_linear(8, d.pre_pa, 0); /* allocationless valid entries: no owner */
+    upd_init(&u, d.c.process, NULL, d.leaf, d.leaf_va, 0, 8, 0);
+    drop_verify(&d, &u, 17, 0, 2, 0);
+
+    begin_case("drop_leaf_zero_161");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    for (UINT i = 0; i < 16; i++)
+        ptes[i].Zero = 1;
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    drop_verify(&d, &u, 161, 0, 4, 0);
+
+    begin_case("drop_leaf_adapter_162");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    for (UINT i = 0; i < 16; i++)
+        ptes[i].PhysicalAdapterIndex = 1;
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    drop_verify(&d, &u, 162, 0, 4, 0);
+
+    begin_case("drop_leaf_large_164");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    for (UINT i = 0; i < 16; i++)
+        ptes[i].LargePage = 1;
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    drop_verify(&d, &u, 164, 0, 4, 0);
+
+    begin_case("drop_leaf_write_only_166");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 1);
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    u.protection = AGXW_VAPROT_WRITE_ONLY;
+    drop_verify(&d, &u, 166, 0, 4, 0);
+
+    begin_case("drop_leaf_usc_nx_167");
+    {
+        /* No live context yet, so USC is not canonicalized away (a G17
+         * context's window is the placeholder USER_START) and contradicts
+         * NoExecute. The context is created after the drop: the mark is the
+         * process's, so it refuses that context's submit too. */
+        d.c.process = create_process(FALSE);
+        d.c.device = create_device(d.c.process);
+        d.c.vm = ((PAGXW_DEVICE)d.c.device)->VmId;
+        d.leaf = new_leaf();
+        d.leaf_va = new_leaf_va();
+        d.pre_pa = new_pa(0x10000);
+        d.pre = map_linear(&d.c, d.leaf, d.leaf_va, 0, 16, d.pre_pa, 0, 0);
+        ptes_linear(16, d.pre_pa, 0);
+        upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+        u.protection = AGXW_VAPROT_USC;
+        d.c.context = NULL;
+        drop_verify_late_context(&d, &u, 167, 0, 4);
+    }
+
+    begin_case("drop_leaf_mixed_173");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    ptes[2].Flags = 0, ptes[3].Flags = 0;
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    drop_verify(&d, &u, 173, 0, 4, 0);
+
+    begin_case("drop_leaf_invalid_zero_177");
+    drop_setup(&d, 0, 16);
+    ptes_clear();
+    for (UINT i = 0; i < 16; i++)
+        ptes[i].Zero = 1; /* invalid but not a clean unmap */
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    drop_verify(&d, &u, 177, 0, 4, 0);
+
+    begin_case("drop_leaf_attributes_179");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, d.pre_pa, 0);
+    ptes[1].ReadOnly = 1; /* one subpage read-only inside a RW group */
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    drop_verify(&d, &u, 179, 0, 4, 0);
+
+    /* Detail 183 (PFN >= 2^48) is unreachable for leaf entries: the address
+     * normalization refuses the PFN first (CONFLICTING_ADDRESSES, detail 17). */
+    begin_case("drop_leaf_pfn_range_17");
+    drop_setup(&d, 0, 16);
+    ptes_linear(16, UINT64_C(1) << 48, 0);
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0);
+    drop_verify(&d, &u, 17, 0, 4, 0);
+
+    begin_case("drop_partial_live_19");
+    drop_setup(&d, 0, 16);
+    ptes_clear(); /* VidMm's allocationless 4 KiB write into a live group */
+    upd_init(&u, d.c.process, NULL, d.leaf, d.leaf_va, 2, 1, 0);
+    drop_verify(&d, &u, 19, 0, 1, 0);
+}
+
+/* ---- the remaining drop rows -------------------------------------------------------------- */
+
+static void drop_driver_range_skip(void)
+{
+    struct client c;
+    struct upd u;
+    UINT64 *leaf, *tw;
+    uint64_t base = UINT64_C(0x1000000000); /* the leaf holding the driver range's head */
+    HANDLE a;
+    uint32_t since;
+
+    begin_case("drop_driver_range_skip");
+    c = new_client();
+    leaf = new_leaf();
+    a = map_linear(&c, leaf, base, 1008, 16, new_pa(0x10000), 0, 0); /* groups 252..255 */
+    tw = twin_of(leaf);
+    check(tw != NULL, "twin");
+    /* Stand-ins for the G17 job's driver objects at 0x10_0040_0000 (group 256). */
+    for (UINT i = 256; i < 260 && tw != NULL; i++)
+        tw[i] = UINT64_C(0xD00D000000000003) | ((uint64_t)i << 14);
+    since = journal_total();
+    ptes_linear(32, UINT64_C(0x8f0000000), 0);
+    upd_init(&u, c.process, a, leaf, base, 1008, 32, 0); /* 128 KiB of a 64 KiB BO: detail 11 */
+    check(upt(&u) == STATUS_SUCCESS, "SUCCESS");
+    check(range_eq(leaf, 252, 8, 0), "canonical 252..259 invalid");
+    check(tw != NULL && range_eq(tw, 252, 4, 0), "client groups 252..255 invalid");
+    check(tw != NULL && tw[256] == (UINT64_C(0xD00D000000000003) | (256ull << 14)) &&
+              tw[259] == (UINT64_C(0xD00D000000000003) | (259ull << 14)),
+          "driver-range groups 256..259 kept");
+    check(journal_find(AGXW_G17_DDI_BUILD_PAGING, REASON_PAGING_DROPPED, since) != NULL,
+          "PAGING_DROPPED");
+    check(journal_find(AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_DRIVER_RANGE_SKIP, since) !=
+              NULL,
+          "DRIVER_RANGE_SKIP");
+    end_case("drop never zeroes the driver range (S4)", "client groups invalid, driver groups kept");
+}
+
+static void drop_record_first_kept(ULONG first_start, ULONG first_detail)
+{
+    begin_case("drop_record_first_kept");
+    check(reg_or(L"AgxwPagingUpdateStartIndex", 0xffffffffu) == first_start,
+          "persisted StartIndex is the first drop's");
+    check(reg_or(L"AgxwPagingFailureDetail", 0) == first_detail,
+          "persisted detail is the first drop's");
+    check(reg_or(L"AgxwPagingFailureOperation", 0) == DXGK_OPERATION_UPDATE_PAGE_TABLE,
+          "persisted operation 11");
+    check(reg_or(L"AgxwPagingFailureStatus", 0) == (ULONG)STATUS_INVALID_PARAMETER,
+          "persisted internal status");
+    check(reg_or(L"AgxwPagingUpdateDriverProtection", 0xffffffffu) == AGXW_VAPROT_SINGLE_PAGE,
+          "C: DriverProtection persisted");
+    check(reg_or(L"AgxwPagingUpdateAllocationSizeLow", 0) == 0x10000u,
+          "C: AllocationSize persisted");
+    check(reg_or(L"AgxwPagingUpdateAllocationOffsetLow", 0xffffffffu) == 0u,
+          "C: AllocationOffset persisted");
+    check(reg_or(L"AgxwPagingUpdatePteAddressLow", 0) != 0u, "C: PteAddress persisted");
+    check(reg_or(L"AgxwPagingUpdateFirstPteFlagsLow", 0) != 0u, "C: FirstPteFlags persisted");
+    check(reg_or(L"AgxwPagingDroppedUpdates", 0) == (ULONG)adapter->PagingDroppedUpdates,
+          "persisted counter is exact");
+    end_case("first-failure record survives later drops (D7, C)", "record = first drop");
+}
+
+static void drop_storm(void)
+{
+    struct drop_ctx d;
+    struct upd u;
+    LONG adapter_before = adapter->PagingDroppedUpdates;
+    uint32_t since;
+    uint32_t expect = 0;
+
+    begin_case("drop_storm_rate_limit");
+    drop_setup(&d, 0, 16);
+    since = journal_total();
+    for (UINT n = 0; n < 40; n++) {
+        ptes_linear(16, d.pre_pa, 0);
+        upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 16, 0x10);
+        check(upt(&u) == STATUS_SUCCESS, "SUCCESS");
+        LONG count = adapter_before + 1 + (LONG)n;
+        if (n == 0 || count <= 16 || (count & (count - 1)) == 0)
+            expect++;
+    }
+    check(journal_count(AGXW_G17_DDI_BUILD_PAGING, REASON_PAGING_DROPPED, since) == expect,
+          "drop lines rate limited");
+    check(drops_persisted() == (ULONG)(adapter_before + 40), "persisted counter exact");
+    check(process_drops(d.c.process) == 40, "process count 40");
+    expect_submit_refused(&d.c, 40, d.leaf_va, 3);
+    end_case("drop storm: journal and registry bounded (D8)", "40 drops, counter exact");
+}
+
+/* ---- coverage: maps and unmaps through the real entry ------------------------------------- */
+
+static struct client cov;
+
+static void coverage_maps(void)
+{
+    UINT64 *l1a = new_leaf(), *l1b = new_leaf();
+    UINT64 *l2a = new_leaf(), *l2b = new_leaf(), *l2c = new_leaf();
+    UINT64 *l3 = new_leaf(), *l3b = new_leaf();
+    uint64_t v1 = new_leaf_va(), v1b = v1 + UINT64_C(0x2000000);
+    uint64_t v2;
+    struct upd u;
+    HANDLE a1, a2, a3, a3b;
+    uint64_t p1 = new_pa(0x20000), p2 = new_pa(0x3000000), p3 = new_pa(0x10000),
+             p3b = new_pa(0x20000);
+    ULONG drops0 = drops_persisted();
+
+    next_leaf_base += UINT64_C(0x2000000);
+    cov = new_client();
+
+    begin_case("map_leaf_crossing");
+    a1 = create_allocation(cov.device, 0x20000);
+    ptes_linear(16, p1, 0);
+    upd_init(&u, cov.process, a1, l1a, v1, 8176, 16, 0);
+    check(upt(&u) == STATUS_SUCCESS, "lower piece applied");
+    ptes_linear(16, p1 + 0x10000u, 0);
+    upd_init(&u, cov.process, a1, l1b, v1b, 0, 16, 0);
+    u.offset = 0x10000;
+    check(upt(&u) == STATUS_SUCCESS, "upper piece applied");
+    check(range_linear(twin_of(l1a), 2044, 4, p1, 0), "lower groups 2044..2047 = A1 + 0..48K");
+    check(range_linear(twin_of(l1b), 0, 4, p1 + 0x10000u, 0), "upper groups 0..3 = A1 + 64K..");
+    check(range_eq(twin_of(l1a), 0, 2044, 0) && range_eq(twin_of(l1b), 4, 2044, 0),
+          "nothing else written");
+    check(has_provenance(cov.process, v1 + 8176u * 0x1000u, 4, p1, a1) &&
+              has_provenance(cov.process, v1b, 4, p1 + 0x10000u, a1),
+          "direct provenance = A1");
+    end_case("a leaf-crossing allocation", "APPLIED both pieces");
+
+    begin_case("map_larger_than_leaf");
+    v2 = new_leaf_va();
+    next_leaf_base += UINT64_C(0x4000000);
+    a2 = create_allocation(cov.device, 0x3000000); /* 48 MiB over three leaves */
+    ptes_linear(2048, p2, 0);
+    upd_init(&u, cov.process, a2, l2a, v2, 6144, 2048, 0);
+    check(upt(&u) == STATUS_SUCCESS, "first piece");
+    ptes_linear(8192, p2 + 0x800000u, 0);
+    upd_init(&u, cov.process, a2, l2b, v2 + 0x2000000u, 0, 8192, 0);
+    u.offset = 0x800000;
+    check(upt(&u) == STATUS_SUCCESS, "whole middle leaf");
+    ptes_linear(2048, p2 + 0x2800000u, 0);
+    upd_init(&u, cov.process, a2, l2c, v2 + 0x4000000u, 0, 2048, 0);
+    u.offset = 0x2800000;
+    check(upt(&u) == STATUS_SUCCESS, "last piece");
+    check(range_linear(twin_of(l2a), 1536, 512, p2, 0), "first leaf groups 1536..2047");
+    check(range_linear(twin_of(l2b), 0, 2048, p2 + 0x800000u, 0), "middle leaf, all 2048");
+    check(range_linear(twin_of(l2c), 0, 512, p2 + 0x2800000u, 0), "last leaf groups 0..511");
+    end_case("an allocation larger than a leaf", "APPLIED 3 pieces, 3072 groups");
+
+    begin_case("map_mid_leaf");
+    a3 = create_allocation(cov.device, 0x10000);
+    ptes_linear(16, p3, 0);
+    upd_init(&u, cov.process, a3, l3, new_leaf_va(), 400, 16, 0);
+    uint64_t v3 = u.va - 400u * 0x1000u;
+    check(upt(&u) == STATUS_SUCCESS, "applied");
+    check(range_linear(twin_of(l3), 100, 4, p3, 0) && twin_of(l3)[99] == 0 &&
+              twin_of(l3)[104] == 0,
+          "groups 100..103 only");
+    end_case("starts and ends mid-leaf (4 KiB entries)", "APPLIED groups 100-103");
+
+    begin_case("map_mid_leaf_64k");
+    a3b = create_allocation(cov.device, 0x20000);
+    ptes_clear();
+    pte_set(0, p3b, 0);
+    pte_set(1, p3b + 0x10000u, 0);
+    uint64_t v3b = new_leaf_va();
+    upd_init(&u, cov.process, a3b, l3b, v3b, 10, 2, 0x8);
+    check(upt(&u) == STATUS_SUCCESS, "applied");
+    check(range_linear(twin_of(l3b), 40, 8, p3b, 0) && twin_of(l3b)[39] == 0 &&
+              twin_of(l3b)[48] == 0,
+          "groups 40..47 only");
+    end_case("starts and ends mid-leaf (64 KiB entries)", "APPLIED groups 40-47");
+
+    begin_case("unmap_leaf_crossing");
+    unmap_allocationless(&cov, l1a, v1, 8176, 16, 0);
+    unmap_allocationless(&cov, l1b, v1b, 0, 16, 0);
+    check(range_eq(twin_of(l1a), 2044, 4, 0) && range_eq(twin_of(l1b), 0, 4, 0), "invalid");
+    check(no_provenance(cov.process, v1 + 8176u * 0x1000u, 4) &&
+              no_provenance(cov.process, v1b, 4),
+          "provenance removed");
+    end_case("unmap of the leaf-crossing allocation", "APPLIED invalid");
+
+    begin_case("unmap_larger_than_leaf");
+    unmap_allocationless(&cov, l2a, v2, 6144, 2048, 0);
+    unmap_allocationless(&cov, l2b, v2 + 0x2000000u, 0, 8192, 0);
+    unmap_allocationless(&cov, l2c, v2 + 0x4000000u, 0, 2048, 0);
+    check(range_eq(twin_of(l2a), 0, 2048, 0) && range_eq(twin_of(l2b), 0, 2048, 0) &&
+              range_eq(twin_of(l2c), 0, 2048, 0),
+          "all invalid");
+    end_case("unmap of the larger-than-leaf allocation", "APPLIED invalid");
+
+    begin_case("unmap_mid_leaf");
+    /* An eviction that carries hAllocation and stays in bounds. */
+    ptes_clear();
+    upd_init(&u, cov.process, a3, l3, v3, 400, 16, 4);
+    check(upt(&u) == STATUS_SUCCESS, "eviction applied");
+    check(range_eq(twin_of(l3), 100, 4, 0), "groups 100..103 invalid");
+    unmap_allocationless(&cov, l3b, v3b, 10, 2, 0x8);
+    check(range_eq(twin_of(l3b), 40, 8, 0), "64 KiB groups 40..47 invalid");
+    check(no_provenance(cov.process, v3 + 400u * 0x1000u, 4), "provenance removed");
+    end_case("unmap of the mid-leaf allocations (eviction with hAllocation, 64 KiB)",
+             "APPLIED invalid");
+
+    begin_case("coverage_no_drops");
+    check(drops_persisted() == drops0, "no update in the coverage rows was dropped");
+    end_case("maps/unmaps never drop", "counter unchanged");
+}
+
+/* ---- sparse / zero-page binds and Mesa's create/destroy overlap --------------------------- */
+
+static void single_page_rows(void)
+{
+    struct upd u;
+    uint64_t ro = expect_pte(ZERO_BO_PA, 1);
+    HANDLE chunk;
+    uint64_t chunk_pa = new_pa(0x40000);
+    ULONG drops0 = drops_persisted();
+    uint32_t since;
+
+    begin_case("evidence_summary_persisted");
+    check(reg_or(L"AgxwSinglePageApplies", 0) == 2u, "applies 2");
+    check(reg_or(L"AgxwSinglePageEntries", 0) == 8192u, "8192 4 KiB entries");
+    check(reg_or(L"AgxwSinglePageFirstStart", 0) == 8016u &&
+              reg_or(L"AgxwSinglePageFirstCount", 0) == 176u,
+          "first StartIndex 8016, count 176");
+    check(((uint64_t)reg_or(L"AgxwSinglePageLowVaHigh", 0) << 32 |
+           reg_or(L"AgxwSinglePageLowVaLow", 0)) == FILL_VA,
+          "lowest VA 0x5B_FDF5_0000");
+    check(((uint64_t)reg_or(L"AgxwSinglePageHighVaHigh", 0) << 32 |
+           reg_or(L"AgxwSinglePageHighVaLow", 0)) == FILL_VA + UINT64_C(0x2000000),
+          "highest VA 0x5B_FFF5_0000");
+    check((reg_or(L"AgxwSinglePageVerdict", 0) & 1u) != 0u, "verdict: repeated 4-PFN cycle");
+    check(((uint64_t)reg_or(L"AgxwSinglePageFirstPfnHigh", 0) << 32 |
+           reg_or(L"AgxwSinglePageFirstPfnLow", 0)) == (ZERO_BO_PA >> 12),
+          "first PFN");
+    end_case("single-page summary survives ring overflow (E1)", "persisted summary = the fill");
+
+    /* Mesa's create path: the fill (replayed above), then an ordinary RW
+     * 256 KiB chunk map at the table base (hk_descriptor_table.c:79-121). */
+    begin_case("overlap_chunk_over_fill");
+    since = journal_total();
+    chunk = create_allocation(hk.device, 0x40000);
+    ptes_linear(64, chunk_pa, 0);
+    upd_init(&u, hk.process, chunk, hk_lower, FILL_LEAF_LOWER, 8016, 64, 0);
+    check(upt(&u) == STATUS_SUCCESS, "chunk map applied");
+    check(range_linear(twin_of(hk_lower), 2004, 16, chunk_pa, 0),
+          "entries 8016-8079 (groups 2004-2019) = chunk RW PTEs");
+    check(range_eq(twin_of(hk_lower), 2020, 28, ro), "8080-8191 keep the RO fill PTE");
+    check(range_eq(twin_of(hk_upper), 0, 2004, ro), "upper piece keeps the RO fill PTE");
+    check(has_provenance(hk.process, FILL_VA, 16, chunk_pa, chunk),
+          "provenance 8016-8079 is the chunk's");
+    check(no_provenance(hk.process, FILL_VA + 0x40000u, 28), "fill entries: no provenance");
+    check(journal_find(AGXW_G17_DDI_BUILD_PAGING, REASON_SINGLE_PAGE, since) == NULL,
+          "the chunk map is not single-page");
+    check(drops_persisted() == drops0 && process_drops(hk.process) == 0, "no drop, counter 0");
+    check(reg_or(L"AgxwSinglePageApplies", 0) == 2u, "summary still the fill's two pieces");
+    expect_submit_passes_gate(&hk);
+    end_case("Mesa create: chunk map replacing part of the fill", "APPLIED, no drop");
+
+    /* Mesa's destroy path with the chunk still inside: one UNBIND of the
+     * whole 32 MiB becomes VidMm's allocationless invalidation per leaf
+     * piece (hk_descriptor_table.c:195-215). */
+    begin_case("overlap_destroy_unmap");
+    unmap_allocationless(&hk, hk_lower, FILL_LEAF_LOWER, 8016, 176, 0);
+    unmap_allocationless(&hk, hk_upper, FILL_LEAF_UPPER, 0, 8016, 0);
+    check(range_eq(twin_of(hk_lower), 2004, 44, 0) && range_eq(twin_of(hk_upper), 0, 2004, 0),
+          "every entry of both pieces invalid");
+    check(no_provenance(hk.process, FILL_VA, 44) && no_provenance(hk.process, FILL_LEAF_UPPER, 16),
+          "fill and chunk provenance cleared");
+    check(drops_persisted() == drops0 && process_drops(hk.process) == 0, "counter 0");
+    end_case("Mesa destroy: whole-fill unmap with the chunk inside", "APPLIED invalid, no drop");
+
+    /* Not Mesa's path: unmap the chunk alone, keep the rest of the fill. */
+    begin_case("overlap_chunk_unmap");
+    {
+        struct client c = new_client();
+        HANDLE z = create_allocation(c.device, 0x10000), ch = create_allocation(c.device, 0x40000);
+        UINT64 *lo = new_leaf();
+        uint64_t base = new_leaf_va(), zpa = new_pa(0x10000), cpa = new_pa(0x40000);
+        uint64_t zro = expect_pte(zpa, 1);
+        ptes_cycle(176, zpa, 1);
+        upd_init(&u, c.process, z, lo, base, 8016, 176, 2);
+        u.protection = AGXW_VAPROT_SINGLE_PAGE;
+        check(upt(&u) == STATUS_SUCCESS, "fill");
+        ptes_linear(64, cpa, 0);
+        upd_init(&u, c.process, ch, lo, base, 8016, 64, 0);
+        check(upt(&u) == STATUS_SUCCESS, "chunk");
+        unmap_allocationless(&c, lo, base, 8016, 64, 0);
+        check(range_eq(twin_of(lo), 2004, 16, 0), "8016-8079 invalid");
+        check(range_eq(twin_of(lo), 2020, 28, zro), "rest of the fill unchanged");
+        check(no_provenance(c.process, base + 8016u * 0x1000u, 16), "no stale chunk provenance");
+        check(process_drops(c.process) == 0, "no drop");
+    }
+    end_case("unmap of the chunk alone", "APPLIED invalid, fill kept");
+
+    begin_case("overlap_fill_over_map");
+    {
+        struct client c = new_client();
+        UINT64 *lo = new_leaf();
+        uint64_t base = new_leaf_va(), mpa = new_pa(0x10000), zpa = new_pa(0x10000);
+        HANDLE m = map_linear(&c, lo, base, 0, 16, mpa, 0, 0);
+        HANDLE z = create_allocation(c.device, 0x10000);
+        check(has_provenance(c.process, base, 4, mpa, m), "the ordinary map is direct first");
+        ptes_cycle(64, zpa, 1);
+        upd_init(&u, c.process, z, lo, base, 0, 64, 2);
+        u.protection = AGXW_VAPROT_SINGLE_PAGE;
+        check(upt(&u) == STATUS_SUCCESS, "fill applied");
+        check(range_eq(twin_of(lo), 0, 16, expect_pte(zpa, 1)),
+              "every covered entry is the RO fill PTE");
+        check(range_eq(lo, 0, 16, expect_pte(zpa, 1)), "canonical too");
+        check(no_provenance(c.process, base, 16), "the old map's provenance released");
+        check(process_drops(c.process) == 0, "no drop");
+    }
+    end_case("a fill landing on an ordinary map", "APPLIED, old provenance gone");
+
+    begin_case("sp_single_group");
+    {
+        struct client c = new_client();
+        UINT64 *lo = new_leaf();
+        uint64_t base = new_leaf_va(), zpa = new_pa(0x10000);
+        HANDLE z = create_allocation(c.device, 0x10000);
+        since = journal_total();
+        ptes_cycle(4, zpa, 1);
+        upd_init(&u, c.process, z, lo, base, 4, 4, 0);
+        u.protection = AGXW_VAPROT_SINGLE_PAGE;
+        check(upt(&u) == STATUS_SUCCESS, "applied");
+        check(twin_of(lo)[1] == expect_pte(zpa, 1), "group 1 = RO PTE");
+        const struct agxw_g17_ddi_entry *e =
+            journal_find(AGXW_G17_DDI_BUILD_PAGING, REASON_SINGLE_PAGE, since);
+        check(e != NULL && ((e->where >> 27) & 3u) == 2u, "verdict: one group, not 'repeated'");
+        check((reg_or(L"AgxwSinglePageVerdict", 0) & 2u) != 0u, "summary verdict bit1");
+    }
+    end_case("a one-group fill is not counted as proof of the cycle (E3)", "APPLIED, verdict one-group");
+
+    begin_case("sp_use64k_invalid");
+    {
+        struct client c = new_client();
+        UINT64 *lo = new_leaf();
+        uint64_t base = new_leaf_va();
+        HANDLE z = create_allocation(c.device, 0x10000);
+        map_linear(&c, lo, base, 0, 32, new_pa(0x20000), 0, 0);
+        ptes_clear();
+        upd_init(&u, c.process, z, lo, base, 0, 2, 0x8 | 0x4);
+        u.protection = AGXW_VAPROT_SINGLE_PAGE;
+        check(upt(&u) == STATUS_SUCCESS, "applied");
+        check(range_eq(twin_of(lo), 0, 8, 0), "64 KiB eviction of a fill: invalid");
+        check(process_drops(c.process) == 0, "no drop");
+    }
+    end_case("Use64KB single-page eviction applies invalid (U1)", "APPLIED invalid");
+
+    begin_case("sp_eviction_with_allocation");
+    {
+        struct client c = new_client();
+        UINT64 *lo = new_leaf();
+        uint64_t base = new_leaf_va(), zpa = new_pa(0x10000);
+        HANDLE z = create_allocation(c.device, 0x10000);
+        ptes_cycle(64, zpa, 1);
+        upd_init(&u, c.process, z, lo, base, 0, 64, 2);
+        u.protection = AGXW_VAPROT_SINGLE_PAGE;
+        check(upt(&u) == STATUS_SUCCESS, "fill");
+        ptes_clear();
+        upd_init(&u, c.process, z, lo, base, 0, 64, 4);
+        u.protection = AGXW_VAPROT_SINGLE_PAGE;
+        check(upt(&u) == STATUS_SUCCESS, "eviction applied");
+        check(range_eq(twin_of(lo), 0, 16, 0), "invalid");
+        check(process_drops(c.process) == 0, "no drop");
+        check(reg_or(L"AgxwSinglePageInvalidApplies", 0) >= 1u, "summary: invalid applies");
+    }
+    end_case("eviction of a fill carrying hAllocation (4 KiB)", "APPLIED invalid");
+}
+
+/* ---- clean process, telemetry, directory levels, kept failures ---------------------------- */
+
+static void clean_and_telemetry(void)
+{
+    struct upd u;
+
+    begin_case("clean_process");
+    {
+        struct client c = new_client();
+        UINT64 *lo = new_leaf();
+        uint64_t base = new_leaf_va(), zpa = new_pa(0x10000);
+        HANDLE z = create_allocation(c.device, 0x10000);
+        map_linear(&c, lo, base, 64, 16, new_pa(0x10000), 0, 0);
+        ptes_cycle(64, zpa, 1);
+        upd_init(&u, c.process, z, lo, base, 0, 64, 2);
+        u.protection = AGXW_VAPROT_SINGLE_PAGE;
+        check(upt(&u) == STATUS_SUCCESS, "fill");
+        unmap_allocationless(&c, lo, base, 64, 16, 0);
+        check(process_drops(c.process) == 0, "its counter stays 0");
+        expect_submit_passes_gate(&c);
+        expect_submit_passes_gate(&c);
+    }
+    end_case("a clean process", "counter 0, submits pass the gate");
+
+    begin_case("telemetry_groups_split");
+    {
+        struct client c = new_client();
+        UINT64 *lo = new_leaf();
+        uint64_t base = new_leaf_va();
+        ULONG wb0 = (ULONG)adapter->PagingGroupsDirectWb, wc0 = (ULONG)adapter->PagingGroupsDirectWc;
+        map_linear(&c, lo, base, 0, 16, new_pa(0x10000), 0, AGXW_ALLOC_WRITEBACK);
+        map_linear(&c, lo, base, 64, 32, new_pa(0x20000), 0, 0);
+        check((ULONG)adapter->PagingGroupsDirectWb == wb0 + 4, "WRITEBACK: +4 direct groups");
+        check((ULONG)adapter->PagingGroupsDirectWc == wc0 + 8, "write-combined: +8 direct groups");
+        /* Persisted at most once a second; put the last write far behind. */
+        adapter->PagingEvidenceLastPersist = -(LONG64)20000000;
+        map_linear(&c, lo, base, 256, 16, new_pa(0x10000), 0, 0);
+        check(reg_or(L"AgxwGroupsDirectWb", 0) == (ULONG)adapter->PagingGroupsDirectWb &&
+                  reg_or(L"AgxwGroupsDirectWc", 0) == (ULONG)adapter->PagingGroupsDirectWc,
+              "group counters persisted");
+    }
+    end_case("16 KiB groups by cache class (Plan.cached)", "direct WB/WC counted and persisted");
+
+    begin_case("level1_unknown_protection_applies");
+    {
+        struct client c = new_client();
+        UINT64 *l1 = new_leaf(), *child = new_leaf();
+        ptes_clear();
+        ptes[0].Valid = 1;
+        ptes[0].PageTableAddress = (uint64_t)(ULONG_PTR)child >> 12;
+        RtlZeroMemory(&u, sizeof(u));
+        u.level = 1, u.start = 5, u.count = 1, u.process = c.process, u.table = l1;
+        u.va = UINT64_C(0x3000000000);
+        u.protection = 0x10; /* a client bit VidMm propagates; unused for directories */
+        check(upt(&u) == STATUS_SUCCESS, "level-1 write applied");
+        check(twin_of(l1) != NULL && ENTRY_VALID(twin_of(l1)[5]), "PDE written");
+        check(process_drops(c.process) == 0, "not a drop");
+    }
+    end_case("DriverProtection is leaf-only (D15)", "APPLIED level 1");
+
+    begin_case("telemetry_shadow_first");
+    {
+        struct client c = new_client();
+        UINT64 *lo = new_leaf();
+        uint64_t base = new_leaf_va();
+        /* Real RAM (the shadow gathers the source bytes): contiguous 4 KiB
+         * pages that are not 16 KiB aligned, so no direct AGX page exists. */
+        uint64_t pa = (uint64_t)(ULONG_PTR)kx_alloc_pages(0x20000) + 0x1000u;
+        LONG flushes = (LONG)kx_registry_flushes;
+        HANDLE a = create_allocation_flags(c.device, 0x10000, AGXW_ALLOC_WRITEBACK);
+        ptes_linear(16, pa, 0);
+        upd_init(&u, c.process, a, lo, base, 32, 16, 0);
+        NTSTATUS s = upt(&u);
+        note_hex("shadow map status", (uint32_t)s);
+        check(s == STATUS_SUCCESS, "shadowed map applied");
+        check(reg_or(L"AgxwShadowGroups", 0) == 4u, "4 shadowed groups");
+        check(reg_or(L"AgxwShadowLeases", 0) >= 1u && reg_or(L"AgxwShadowLive", 0) >= 1u,
+              "leases and live persisted");
+        check(((uint64_t)reg_or(L"AgxwShadowFirstVaHigh", 0) << 32 |
+               reg_or(L"AgxwShadowFirstVaLow", 0)) == base + 32u * 0x1000u,
+              "first shadowed group's VA");
+        check(((uint64_t)reg_or(L"AgxwShadowFirstAllocationHigh", 0) << 32 |
+               reg_or(L"AgxwShadowFirstAllocationLow", 0)) == (uint64_t)(ULONG_PTR)a,
+              "its hAllocation");
+        check(((uint64_t)reg_or(L"AgxwShadowFirstProcessHigh", 0) << 32 |
+               reg_or(L"AgxwShadowFirstProcessLow", 0)) == (uint64_t)(ULONG_PTR)c.process,
+              "its process");
+        check((LONG)kx_registry_flushes > flushes, "first lease flushed urgently");
+        check((ULONG)adapter->PagingGroupsShadowWb >= 4u, "shadowed WB groups counted");
+        check(process_drops(c.process) == 0, "telemetry only: not a drop");
+    }
+    end_case("shadow telemetry (first lease urgent)", "persisted leases/live/first VA");
+}
+
+static void kept_failures(void)
+{
+    struct upd u;
+
+    begin_case("kept_system_process");
+    {
+        HANDLE sys = create_process(TRUE);
+        UINT64 *lo = new_leaf();
+        HANDLE a = create_allocation(cov.device, 0x10000);
+        ULONG d0 = drops_persisted();
+        ptes_linear(32, new_pa(0x20000), 0);
+        upd_init(&u, sys, a, lo, new_leaf_va(), 0, 32, 0);
+        NTSTATUS s = upt(&u);
+        check(s == STATUS_ALLOCATION_BUSY, "system process keeps the failure");
+        check(adapter->PagingFailureDetail == 11, "detail 11");
+        check(drops_persisted() == d0, "not counted as a drop");
+    }
+    end_case("system/paging process is not a client (D9)", "KEPT failure (ALLOCATION_BUSY)");
+
+    begin_case("kept_twin_unavailable");
+    {
+        struct client c = new_client();
+        UINT64 *lo = new_leaf();
+        HANDLE a = create_allocation(c.device, 0x10000);
+        ULONG d0 = drops_persisted();
+        ptes_linear(32, new_pa(0x20000), 0);
+        upd_init(&u, c.process, a, lo, new_leaf_va(), 0, 32, 0); /* detail 11, new leaf */
+        InterlockedExchange(&adapter->PageTableTransactionFaultAfter, 1);
+        NTSTATUS s = upt(&u);
+        InterlockedExchange(&adapter->PageTableTransactionFaultAfter, 0);
+        check(s == STATUS_ALLOCATION_BUSY, "no twin for the invalidation: failure kept");
+        check(drops_persisted() == d0 && process_drops(c.process) == 0, "not counted");
+    }
+    end_case("drop cannot write its invalidation (D11)", "KEPT failure (ALLOCATION_BUSY)");
+}
+
+/* Last, so the persisted ring (the last 64 lines) holds one of each new line
+ * for decode-ddi-journal.py (run.py checks the decoded fields). */
+static void decoder_lines(void)
+{
+    struct drop_ctx d;
+    struct upd u;
+
+    begin_case("decoder_lines");
+    drop_setup(&d, 0, 16);
+    ptes_cycle(64, d.zero_pa, 1);
+    upd_init(&u, d.c.process, d.zero, d.leaf, d.leaf_va, 64, 64, 2);
+    u.protection = AGXW_VAPROT_SINGLE_PAGE;
+    check(upt(&u) == STATUS_SUCCESS, "fill applied");
+    ptes_linear(32, d.pre_pa, 0);
+    upd_init(&u, d.c.process, d.pre, d.leaf, d.leaf_va, 0, 32, 0);
+    check(upt(&u) == STATUS_SUCCESS, "drop");
+    expect_submit_refused(&d.c, 1, d.leaf_va, 11);
+    end_case("journal holds SINGLE_PAGE, PAGING_DROPPED, BINDS_DROPPED for the decoder",
+             "decoded by run.py");
+}
+
+static void run_cases(void)
+{
+    ULONG first_start;
+    single_page_rows();
+    coverage_maps();
+    drop_cases();
+    first_start = 0; /* the first drop: drop_sp_nonrepeating, StartIndex 0, detail 22 */
+    drop_driver_range_skip();
+    drop_record_first_kept(first_start, 22);
+    drop_storm();
+    clean_and_telemetry();
+    kept_failures();
+    decoder_lines();
+}
