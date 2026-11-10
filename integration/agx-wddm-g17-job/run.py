@@ -93,11 +93,11 @@ MUTANTS = [
        "        vm->mapper->geometry_id != 1u ||\n")]),
     # Item 91 (render-start A12): B would read A's driver scratch. The scrub
     # claims success without writing anything.
-    # Items 51, 71: no cap on the boot's 64 generation records (generation 65
-    # writes past generations[]).
-    ("generation_cap_removed", "cap",
-     [("        j->generation_count >= AGXW_G17_JOB_GENERATIONS || j->inflight_generation != 0u)\n",
-       "        j->inflight_generation != 0u)\n")]),
+    # Items 51, 71; 0.19.21.0 (FAILURE-MODES-g17-compute.md F128): the 64
+    # records are a ring; an unwrapped slot index writes generation 65 past
+    # generations[] (into the post-mortem).
+    ("ring_slot_unwrapped", "ring",
+     [("    return (generation - 1u) % AGXW_G17_JOB_GENERATIONS;\n", "    return generation - 1u;\n")]),
     # Item 91 (render-start A12): the bring-up opt-out honoured in a build
     # without AGXW_G17_BRINGUP_UNSAFE_HANDOFF (fail-open).
     ("unsafe_opt_out_without_define", "handoff-unsafe",
@@ -373,6 +373,17 @@ def main():
                 # the replay (handoff-unsafe calls it) links.
                 text += ("\nint agxw_g17_job_scrub_enforced(const struct agxw_g17_job *j)\n"
                          "{\n    (void)j;\n    return 1;\n}\n")
+            appended_reader = "agxw_g17_job_generation_record" not in text
+            if appended_reader:
+                # Before 0.19.21.0 there was no ring reader: the "ring" case
+                # calls it, so the replay links (lookup only; that core's cap
+                # still fails the ring case, which this regression does not read).
+                text += ("\nconst struct agxw_g17_job_generation *agxw_g17_job_generation_record(\n"
+                         "    const struct agxw_g17_job *j, uint32_t generation)\n{\n"
+                         "    const struct agxw_g17_job_generation *g;\n"
+                         "    if (j == NULL || generation == 0u)\n        return NULL;\n"
+                         "    g = &j->generations[(generation - 1u) % AGXW_G17_JOB_GENERATIONS];\n"
+                         "    return g->generation == generation ? g : NULL;\n}\n")
             (work / "agxw_g17_job.c").write_text(text)
             sources = [work / "agxw_g17_job.c" if p == job_c else p for p in c_sources]
             built = run(mutant_flags + [HERE / "replay.c"] + sources + ["-o", work / "replay"],
@@ -392,6 +403,7 @@ def main():
             first_wrong = min((n for n, ok in drew.items() if not ok), default=None)
             regressions.append({
                 "name": name, "revision": revision, "appended_gate": appended_gate,
+                "appended_reader": appended_reader,
                 "source_sha256": hashlib.sha256(text.encode()).hexdigest(),
                 "built": built, "exit": rc, "device_b_drawn": sorted(n for n, ok in drew.items() if ok),
                 "first_wrong_device_b_generation": first_wrong,

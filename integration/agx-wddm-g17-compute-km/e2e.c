@@ -110,6 +110,9 @@ static struct
      * probe (AgxwG17rSyncOutstanding / AgxwG17rStallLocked), journaled only
      * in the boots that set stall_on. */
     int timeout_pending, stall_on, first_pass_journaled;
+    /* 0.19.21.0 (O, F118): registry.txt also gets AgxwG17JobGenerations, the
+     * bytes AgxwG17PersistJob writes (generation_count records from slot 0). */
+    int persist_generations;
     uint32_t journaled_fence, stalls;
     struct agxw_g17_stall_probe stall;
     struct agxw_g17_stall_progress stall_progress[4];
@@ -646,7 +649,16 @@ static void boot_end(void)
         if (kb.have_record)
             hexline(f, "AgxwG17RefusalRecord", 'b', (const uint8_t *)&kb.persisted, sizeof(kb.persisted));
         hexline(f, "AgxwG17RefusalCount", 'd', le4, 4);
+        if (kb.persist_generations && job->generation_count != 0u)
+            hexline(f, "AgxwG17JobGenerations", 'b', (const uint8_t *)job->generations,
+                    job->generation_count * sizeof(job->generations[0]));
         fclose(f);
+    }
+    if (kb.persist_generations && job->generation_count != 0u)
+    {
+        snprintf(path, sizeof(path), "%s/%s/generations.bin", out_dir, kb.name);
+        if ((f = fopen(path, "wb")) != NULL)
+            fwrite(job->generations, sizeof(job->generations[0]), job->generation_count, f), fclose(f);
     }
     if (kb.have_record)
     {
@@ -1393,6 +1405,7 @@ static void sequence_tdr(const char *name, int kind)
     boot_end();
 }
 
+#ifndef AGXW_G17_COMPUTE_KM_NO_MAIN /* integration/agx-wddm-g17-ring includes this file */
 int main(int argc, char **argv)
 {
     char path[1200];
@@ -1480,3 +1493,4 @@ int main(int argc, char **argv)
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
     return failures ? 1 : 0;
 }
+#endif

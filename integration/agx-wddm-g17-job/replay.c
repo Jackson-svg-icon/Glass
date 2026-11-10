@@ -1085,12 +1085,22 @@ static void tib_at_doorbell(uint32_t gen, const uint8_t *g)
         memcpy(jm.fragment_at[gen], g + 0x4000, sizeof(jm.fragment_at[gen]));
     }
 }
+/* 0.19.21.0 (FAILURE-MODES-g17-compute.md F114, F115): the inner head
+ * generation g's three pointers reach. The KMD gives the firmware a pointer
+ * ring of 0x500 entries (POINTERS +0x60, render and queue 12 alike) and the
+ * consumers wrap with it, as Linux's graphics_pointer_head assumes; the first
+ * wrap is at generation 427. Stated here independently of the job core. */
+#define X_POINTER_RING 0x500u
+static uint32_t x_head(uint32_t gen)
+{
+    return (1u + 3u * gen) % X_POINTER_RING;
+}
 /* Items 64, 67, 70: a split TA doorbell. Queue 11's head and record are untouched. */
 #define X_TA_START UINT64_C(0x34570a9fa)
 #define X_TA_END UINT64_C(0x34570aacb)
 static void fw_split_ta(uint32_t gen)
 {
-    const uint32_t head = 1u + 3u * gen, prev = 1u + 3u * (gen - 1u),
+    const uint32_t head = x_head(gen), prev = x_head(gen - 1u),
                    producer = (2u * gen + 1u + jm.outer_shift) % 256u;
     uint8_t r[24], w[24] = {0};
     expect(pointer_word(0, 0x40) == head && pointer_word(1, 0x40) == prev && outer_word(2) == producer,
@@ -1115,7 +1125,7 @@ static void fw_split_ta(uint32_t gen)
  * the firmware writes both stamps only with the pair (fw_stamp_pair). */
 static void fw_split_ta_done(void)
 {
-    const uint32_t gen = jm.generation, producer = (2u * gen + 1u + jm.outer_shift) % 256u, head = 1u + 3u * gen;
+    const uint32_t gen = jm.generation, producer = (2u * gen + 1u + jm.outer_shift) % 256u, head = x_head(gen);
     if (jm.k.split_recovery_wait)
     {
         report(0, 0, 4);
@@ -1147,7 +1157,7 @@ static void fw_split_fragment(uint32_t gen)
 static void fw_check_next(uint32_t gen)
 {
     static const uint32_t items[2] = {0x8000, 0x10000}, cfg[2] = {0xa800, 0x12800};
-    const uint32_t head = 1u + 3u * gen, stamp = gen * 0x100u;
+    const uint32_t head = x_head(gen), stamp = gen * 0x100u;
     static uint8_t g[0x8000];
     int ok = 1, a5 = 1;
     expect(pointer_word(0, 0x40) == head && pointer_word(1, 0x40) == head &&
@@ -1278,7 +1288,7 @@ static void fw_draw_complete(void)
 {
     const uint32_t gen = jm.generation ? jm.generation : 1u;
     /* 0.19.20.0: compute records consumed in between shift render's ring position. */
-    const uint32_t head = 1u + 3u * gen, outer = (2u + 2u * gen + jm.outer_shift) % 256u;
+    const uint32_t head = x_head(gen), outer = (2u + 2u * gen + jm.outer_shift) % 256u;
     if (jm.k.recovery_draw || (jm.k.recovery_next && gen >= 2u) || jm.state_broken)
     {
         report(0, 0, 4);
@@ -1467,7 +1477,7 @@ static void fw_compute_doorbell(void)
     }
     gen = jm.compute_generation + 1u;
     expect(agxw_g17_compute_outer_record(1, gen, w) == 0 && !memcmp(r, w, 24),
-           "compute dispatch %u: the outer record names queue 12, inner head %u (F96)", gen, 1u + 3u * gen);
+           "compute dispatch %u: the outer record names queue 12, inner head %u (F96)", gen, x_head(gen));
     /* What the model accepted last (with its own writes), then the generation's staging. */
     memcpy(xc_want, xc_have, sizeof(xc_want));
     xc_objects(xc_want, &want);
@@ -1530,7 +1540,7 @@ static void fw_compute_effect(void)
 
 static void fw_compute_complete(void)
 {
-    const uint32_t gen = jm.compute_generation, head = 1u + 3u * gen, producer = outer_word(2);
+    const uint32_t gen = jm.compute_generation, head = x_head(gen), producer = outer_word(2);
     if (jm.k.compute_recovery)
     {
         report(0, 0, 4);
@@ -3334,22 +3344,24 @@ int main(int argc, char **argv)
         jm.running = 0;
     }
     {
-        /* Items 51, 71 (the 64-generation cap, shared by every device that
-         * holds the boot's job): generation 64 retires, then the next submit
-         * is a clean refusal. ERR_STATE before anything is written: no record,
-         * no doorbell, no generation record past generations[63], nothing in
-         * flight for a fence to wait on, the session not faulted. The retired
-         * session can no longer be handed over either. */
+        /* Items 51, 71; 0.19.21.0 (FAILURE-MODES-g17-compute.md O, F128): the
+         * 64 records are a ring shared by every device that holds the boot's
+         * job. Generation 64 fills slot 63; generation 65 is accepted and
+         * retires into slot 0 (generation 1's), slot 1 still holds generation
+         * 2, nothing is written past generations[63] (the post-mortem after it
+         * is byte-identical), generation_count stays 64, and the retired
+         * session can still be handed over. */
         struct jknobs kc = {0};
         struct agxw_g17_uapi_cmd_render cmd;
         struct agxw_g17_job_vm vm;
         static uint8_t after_before[sizeof(struct agxw_g17_job_postmortem)];
+        struct agxw_g17_job_generation second;
         uint64_t ttb0 = 0, ttb1 = 0, tag = 0;
         uint32_t drawn = 0;
-        int r, doorbells, refused, idle;
+        int r, doorbells, next, idle;
         triangle_uapi(&cmd);
         check(start(&kc, NULL) == 0 && boot->running && device_vm(&ttb0, &ttb1, 0, 0) == 0,
-              "cap: startup reached RUNNING; client pages mapped in the device VM");
+              "ring: startup reached RUNNING; client pages mapped in the device VM");
         vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
         r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
         if (r == 0)
@@ -3368,22 +3380,32 @@ int main(int argc, char **argv)
                   job->generations[AGXW_G17_JOB_GENERATIONS - 1u].generation == AGXW_G17_JOB_GENERATIONS &&
                   job->generations[AGXW_G17_JOB_GENERATIONS - 1u].status == 0 && !job->faulted &&
                   m.violations == 0,
-              "cap: %u generations retired on one job, every record filled, no fault (got %d)", drawn, r);
+              "ring: %u generations retired on one job, every slot filled, no fault (got %d)", drawn, r);
         memcpy(after_before, &job->postmortem, sizeof(after_before));
+        second = job->generations[1];
         doorbells = jm.doorbells;
-        refused = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xd041u, NULL);
+        next = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0xd041u, NULL);
+        r = next;
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
         idle = agxw_g17_job_service(job, &tag);
-        check(refused == AGXW_G17_JOB_ERR_STATE && jm.doorbells == doorbells &&
+        check(next == 0 && r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0xd041u && jm.doorbells == doorbells + 1 &&
+                  job->generation == AGXW_G17_JOB_GENERATIONS + 1u &&
                   job->generation_count == AGXW_G17_JOB_GENERATIONS &&
-                  job->generation == AGXW_G17_JOB_GENERATIONS && job->inflight_generation == 0u &&
-                  !job->faulted && !boot->faulted &&
+                  job->generations[0].generation == AGXW_G17_JOB_GENERATIONS + 1u &&
+                  job->generations[0].status == 0 && job->generations[0].polls != 0u &&
+                  agxw_g17_job_generation_record(job, AGXW_G17_JOB_GENERATIONS + 1u) == &job->generations[0] &&
+                  agxw_g17_job_generation_record(job, 1u) == NULL &&
+                  !memcmp(&second, &job->generations[1], sizeof(second)) &&
                   !memcmp(after_before, &job->postmortem, sizeof(after_before)) &&
-                  idle == AGXW_G17_JOB_SERVICE_IDLE && m.violations == 0,
-              "cap: submit 65 refused ERR_STATE (got %d): no doorbell, no record past generations[63] (the "
-              "next field unchanged), nothing in flight (service %d: idle), session and boot not faulted",
-              refused, idle);
-        check(agxw_g17_job_handoff_ready(job) == 0,
-              "cap: a session at the cap is not handed over (the next device's open is refused BUSY, item 90)");
+                  idle == AGXW_G17_JOB_SERVICE_IDLE && !job->faulted && !boot->faulted && m.violations == 0,
+              "ring: generation 65 accepted (got %d) and retired (%d) with one doorbell into slot 0, generation 1's "
+              "record gone, slot 1 still generation 2's, generation_count 64, nothing written past generations[63] "
+              "(the next field unchanged), nothing in flight (service %d: idle), no fault",
+              next, r, idle);
+        check(agxw_g17_job_handoff_ready(job) == 1,
+              "ring: a session past 64 generations can still be handed over (item 90, F127)");
         jm.no_refill = 0;
         jm.running = 0;
     }

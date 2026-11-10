@@ -14,7 +14,11 @@ first-failure record, the dropped-update counter, the single-page summary
 that survives ring overflow, shadow telemetry and the 16 KiB group counters.
 It also adds the boot's first refused G17 command, AgxwG17RefusalRecord
 (REG_BINARY), and AgxwG17RefusalCount (0.19.18.0,
-drivers/AppleAgxWddm/FAILURE-MODES-refusal-evidence.md). FILE may be a .reg
+drivers/AppleAgxWddm/FAILURE-MODES-refusal-evidence.md), and the job's
+per-generation records, AgxwG17JobGenerations (REG_BINARY): since 0.19.21.0 a
+ring of the last 64 render generations, generation g in slot (g - 1) % 64,
+read by generation (drivers/AppleAgxWddm/FAILURE-MODES-g17-compute.md O,
+F118). FILE may be a .reg
 export, `reg query` output, or the replays' registry.txt (Name=d:hex for a
 little-endian DWORD, Name=b:hex for REG_BINARY).
 
@@ -159,6 +163,12 @@ REFUSAL_HEAD_FIELDS = (
 REFUSAL_BYTES = 4096
 REFUSAL_SIZE = struct.calcsize(REFUSAL_HEAD) + REFUSAL_BYTES
 COMPARED = ("width", "height", "layers", "utile_config", "tib_blocks")
+# struct agxw_g17_job_generation (core/agxw_g17_job.h), AGXW_G17_JOB_GENERATIONS slots.
+GENERATION_RECORD = "<Ii6IQQ4IQQ"
+GENERATION_FIELDS = ("generation", "status", "polls", "oracle_passed", "output_matches", "perf_updates",
+                     "perf_state", "perf_events_21d", "draw_counter", "done_counter", "gpc_control",
+                     "gpc_map", "split_polls", "tib_blocks", "split_ta_end", "fragment_counter")
+GENERATION_SLOTS = 64
 
 
 def is_stall(ddi, reason, status):
@@ -346,6 +356,53 @@ def decode_refusal_record(blob):
     return out
 
 
+def decode_generations(blob):
+    """AgxwG17JobGenerations: generation_count records from slot 0. Before the
+    first wrap slot i holds generation i + 1; after it slot (g - 1) % 64 holds
+    generation g, so the window is ordered by generation, never by slot. A
+    record with status 0 and no done counter was in flight when it was
+    persisted (the platform counter is never 0 at a retirement)."""
+    size = struct.calcsize(GENERATION_RECORD)
+    if len(blob) == 0 or len(blob) % size or len(blob) // size > GENERATION_SLOTS:
+        raise ValueError(f"AgxwG17JobGenerations: {len(blob)} bytes, not 1..{GENERATION_SLOTS} "
+                         f"records of {size}")
+    records = []
+    for slot in range(len(blob) // size):
+        r = dict(zip(GENERATION_FIELDS, struct.unpack_from(GENERATION_RECORD, blob, slot * size)))
+        r["slot"] = slot
+        r["status_name"] = JOB.get(r["status"], str(r["status"]))
+        r["slot_ok"] = r["generation"] != 0 and (r["generation"] - 1) % GENERATION_SLOTS == slot
+        r["unfinished"] = r["status"] == 0 and r["done_counter"] == 0
+        records.append(r)
+    ordered = sorted(records, key=lambda r: r["generation"])
+    gens = [r["generation"] for r in ordered]
+    return {"slots": len(records), "oldest": gens[0], "newest": gens[-1],
+            "wrapped": gens[-1] > GENERATION_SLOTS,
+            "consistent": all(r["slot_ok"] for r in records) and
+            gens == list(range(gens[0], gens[0] + len(gens))),
+            "unfinished": [r["generation"] for r in ordered if r["unfinished"]],
+            "failed": [{"generation": r["generation"], "status": r["status_name"]}
+                       for r in ordered if r["status"] != 0],
+            "records": ordered}
+
+
+def tib_cross_check(result):
+    """F119: each TIB line whose generation is still in the window against that
+    generation's record."""
+    g = result.get("generations")
+    if not g or "records" not in g:
+        return
+    by_generation = {r["generation"]: r for r in g["records"]}
+    lines = []
+    for e in result["entries"]:
+        if e["reason"] == "TIB":
+            r = by_generation.get(e["tib"]["generation"])
+            lines.append({"seq": e["seq"], "generation": e["tib"]["generation"], "tib": e["tib"]["tib"],
+                          "record_tib": r["tib_blocks"] if r else None,
+                          "match": None if r is None else r["tib_blocks"] == e["tib"]["tib"]})
+    g["tib_lines"] = lines
+
+
 def registry_binary(text, name):
     """One REG_BINARY value from a .reg export, `reg query` output or registry.txt."""
     m = re.search(rf'"?{name}"?\s*=\s*hex:([0-9a-fA-F,\\\s]+)', text)
@@ -370,9 +427,10 @@ def read_registry(text):
         values[m.group(1)] = int(m.group(2), 16)
     for m in re.finditer(r"^(Agxw\w+)=d:([0-9a-fA-F]{8})$", text, re.M):
         values[m.group(1)] = int.from_bytes(bytes.fromhex(m.group(2)), "little")
-    record = registry_binary(text, "AgxwG17RefusalRecord")
-    if record is not None:
-        values["AgxwG17RefusalRecord"] = record
+    for name in ("AgxwG17RefusalRecord", "AgxwG17JobGenerations"):
+        blob = registry_binary(text, name)
+        if blob is not None:
+            values[name] = blob
     return values
 
 
@@ -435,6 +493,11 @@ def registry_sections(values):
             except ValueError as error:
                 refusals["record_error"] = str(error)
         out["refusals"] = refusals
+    if "AgxwG17JobGenerations" in values:
+        try:
+            out["generations"] = decode_generations(values["AgxwG17JobGenerations"])
+        except ValueError as error:
+            out["generations"] = {"error": str(error)}
     if any(k.startswith("AgxwGroups") for k in values):
         out["groups"] = {"direct_writeback": values.get("AgxwGroupsDirectWb", 0),
                          "direct_write_combined": values.get("AgxwGroupsDirectWc", 0),
@@ -671,6 +734,7 @@ def main():
         print(f"decode-ddi-journal: {error}", file=sys.stderr)
         return 2
     result.update(registry_sections(values))
+    tib_cross_check(result)
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
@@ -755,6 +819,21 @@ def main():
             data = bytes.fromhex(r["bytes_hex"])
             for off in range(0, len(data), 32):
                 print(f"  {off:04x}: {data[off:off + 32].hex()}")
+    gw = result.get("generations")
+    if gw and "error" in gw:
+        print(f"generation records: unreadable: {gw['error']}")
+    elif gw:
+        print(f"generation records: {gw['slots']} slots, generations {gw['oldest']}..{gw['newest']}"
+              f"{' (wrapped)' if gw['wrapped'] else ''}, consistent={gw['consistent']}, "
+              f"unfinished={gw['unfinished'] or 'none'}, failed={gw['failed'] or 'none'}")
+        for r in gw["records"]:
+            print(f"  generation {r['generation']:8d} slot {r['slot']:2d} {r['status_name']:<14} "
+                  f"polls={r['polls']} tib={r['tib_blocks']} draw={r['draw_counter']} done={r['done_counter']}"
+                  f"{'' if r['slot_ok'] else ' SLOT MISMATCH'}{' (unfinished)' if r['unfinished'] else ''}")
+        bad = [x for x in gw.get("tib_lines", []) if x["match"] is False]
+        if gw.get("tib_lines"):
+            print(f"  TIB lines in the window: {sum(1 for x in gw['tib_lines'] if x['match'])} match, "
+                  f"{len(bad)} differ{': ' + str(bad) if bad else ''}")
     g = result.get("groups")
     if g:
         print(f"16 KiB groups encoded: direct wb={g['direct_writeback']} "
