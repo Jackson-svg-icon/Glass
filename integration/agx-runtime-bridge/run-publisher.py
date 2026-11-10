@@ -9,6 +9,9 @@ def main():
  try:
   publisher=(U/'tritonBridge.c').read_text();publisher=publisher.replace('#include "triton.h"','#include "host-windows.h"').replace('#include "triton_log.h"','')
   consumer=(B/'agx_d3dkmt_bridge.c').read_text();guards='\n'.join(('static void\n' if n=='bridge_leave' else 'static bool\n')+x.function(consumer,n) for n in ['provider_revoked','bridge_enter','bridge_leave']);start=consumer.index('#define BRIDGE_INVOKE');end=consumer.index('#define PROVIDER',start);guards+=consumer[start:end]
+  guards+='\nstatic struct agxw_bridge_registry g_registry;\nstatic volatile LONG g_local_calls[AGXW_BRIDGE_MAX_DEVICES],g_local_closing[AGXW_BRIDGE_MAX_DEVICES];\n'
+  for name in ['consumer_enter','consumer_leave','consumer_close']:guards+=('static bool\n' if name=='consumer_enter' else 'static void\n')+x.function(consumer,name)+'\n'
+  start=consumer.index('#define CONSUMER_INVOKE');end=consumer.index('static SRWLOCK g_ctx_lock',start);guards+=consumer[start:end]
   generated='#include "host-windows.h"\n#include "agxw_bridge_core.h"\n#define AGXW_STATUS_DEVICE_REMOVED ((agx_kmt_status)0xC00002B6)\n'+publisher+'\n'+guards+'\n#include "publisher.c"\n';(out/'production-publisher.c').write_text(generated)
   cmd=['clang','-std=c11','-g','-fsanitize=address,undefined','-Wno-incompatible-pointer-types','-I',str(HERE),'-I',str(U),'-I',str(B),'-I',str(lib),str(out/'production-publisher.c'),'-pthread','-o',str(out/'replay')]
   receipt['source_sha256']={str(p):sha(p) for p in [U/'tritonBridge.c',U/'tritonBridge.h',U/'aurora_gpu_bridge.h',B/'agx_d3dkmt_bridge.c',B/'agxw_bridge_core.h',B/'agxw_bridge_ddi.h',lib/'agx_d3dkmt.h',HERE/'publisher.c',HERE/'host-windows.h',HERE/'run-publisher.py']}

@@ -95,3 +95,11 @@ Failure status has no documented partial-output ownership and leaves count
 undefined; do not close unproven values or call this clean retirement. An
 impossible oversized successful count likewise refuses without treating the
 buffer as a proven output list. Any such failure prevents bridge installation.
+
+Consumer teardown has a separate lifetime: publisher leases cover runtime
+callbacks, but a thunk still updates its consumer context/resource bookkeeping
+after a callback returns. Before freeing a consumer slot or module reference,
+close admission and drain stable per-slot whole-thunk counts outside the registry
+lock. Never reset shared counters during reuse. The lifecycle replay must hold
+a callback, begin both publisher revocation and consumer close, verify neither
+returns early, and reject subsequent consumer entry after close.
