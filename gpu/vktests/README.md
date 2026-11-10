@@ -8,6 +8,7 @@ answer *"does it compute, and does it rasterise?"*
 | `vkcompute-{arm64,x64}.exe` | Headless: runs a SPIR-V compute shader and verifies the results numerically. This is the compute answer. |
 | `vkcube-{arm64,x64}.exe` | Windowed Win32 surface + swapchain + spinning cube. `--offscreen` renders without a swapchain and prints an ASCII picture of the cube; `--probe-surface` reports what WSI advertises. |
 | `vkladder-{arm64,x64}.exe` | Compute readback ladder, one rung per run (`--step const|copybuf|copyimg|img2buf`), one dispatch per submit; PASS / WRONG / REFUSED / TIMEOUT per rung. |
+| `wtrun-{arm64,x64}.exe` | Runs one program with its stdout/stderr on write-through files and reports its exit code as one JSON line; `--kill-after-ms` for the hard-kill test. |
 
 `--offscreen` is the one to reach for first after compute: it answers "does the
 Apple GPU rasterise correctly?" over SSH, which the windowed path cannot,
@@ -53,6 +54,31 @@ device and the instance. There is no command buffer, no submit and no memory
 allocation. Each step is logged as `CREATE_ONLY step=<call> result=<VkResult>`
 (`void` for calls without one), and the run ends with `CREATE_ONLY_RESULT`;
 it exits 0 only if every step succeeded. Both options combine.
+
+## Logs that survive a bugcheck: `wtrun` and vkcube's log
+
+A bugcheck loses whatever is still in a pipe or in the file cache. Two pieces
+keep the evidence on the disk:
+
+- `wtrun-arm64.exe --stdout FILE --stderr FILE [--kill-after-ms N] -- PROGRAM [ARGS...]`
+  opens both files itself with `FILE_FLAG_WRITE_THROUGH`, passes them to the
+  child as its stdout/stderr (stdin is NUL) with a plain `CreateProcessW`,
+  waits, and prints one JSON line with the child's exit code. With
+  `--kill-after-ms` it `TerminateProcess`es the child after N ms. It starts
+  the child in its own session, on its own token and the default desktop,
+  with no token, desktop, session or window-station options.
+- vkcube sets stderr unbuffered as its first statement (the ICD shares the
+  process's UCRT and writes its fence/guard lines with plain
+  `fprintf(stderr)`); stdout is unbuffered too. Its `--log` file is opened
+  write-through and `FlushFileBuffers`ed after every line, and stdout/stderr
+  get the same flush when they are disk files. Every call that can reach the
+  kernel driver (instance, physical-device queries, device, queue, memory
+  allocation, bind, image/buffer creation, map, submit, fence wait) is
+  bracketed by `VKCALL> #n name` and `VKCALL< #n name result` lines, so the
+  last line on the disk names the call in flight.
+- `vkcube --log FILE --log-test N` writes N numbered lines to the log, stdout
+  and stderr, then sleeps 60 s: under `wtrun --kill-after-ms 3000` all N lines
+  must be in all three files afterwards.
 
 ## House rules (same as `gpu/vkprobe`)
 

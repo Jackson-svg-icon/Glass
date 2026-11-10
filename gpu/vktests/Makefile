@@ -11,6 +11,8 @@
 #   vkcube-{x64,arm64}.exe      windowed: Win32 surface + swapchain + spinning
 #                               cube; --frames N for a non-interactive smoke test
 #   vkladder-{x64,arm64}.exe    compute readback ladder, one rung per run
+#   wtrun-{x64,arm64}.exe       runs one program with stdout/stderr on
+#                               write-through files (crash-proof capture)
 #
 #   vkcube-linux-aarch64, vkladder-linux-aarch64 (`make linux`, run on an
 #   AArch64 glibc builder such as the j873-builder Lima VM): the same sources,
@@ -33,7 +35,7 @@ GLSLANG    ?= /opt/homebrew/bin/glslangValidator
 CFLAGS := -std=c99 -O2 -Wall -Wextra -mconsole
 
 BINS := vkcompute-x64.exe vkcompute-arm64.exe vkcube-x64.exe vkcube-arm64.exe \
-        vkladder-x64.exe vkladder-arm64.exe
+        vkladder-x64.exe vkladder-arm64.exe wtrun-x64.exe wtrun-arm64.exe
 LINUX_BINS := vkcube-linux-aarch64 vkladder-linux-aarch64
 CC_LINUX ?= cc
 
@@ -103,6 +105,16 @@ vkladder-arm64.exe: vkladder.c vkmini.h vkfault.h vksha256.h vkcompute_const_com
 	cp $@ $(@:.exe=.unstripped.exe)
 	$(STRIP) $@
 
+wtrun-x64.exe: wtrun.c
+	$(CC_X64) $(CFLAGS) -o $@ $< -lkernel32
+	cp $@ $(@:.exe=.unstripped.exe)
+	$(STRIP) $@
+
+wtrun-arm64.exe: wtrun.c
+	$(CC_ARM64) $(CFLAGS) -o $@ $< -lkernel32
+	cp $@ $(@:.exe=.unstripped.exe)
+	$(STRIP) $@
+
 # --- Linux AArch64 (offscreen only) ---------------------------------------
 LINUX_CFLAGS := -std=c99 -O2 -Wall -Wextra
 
@@ -127,9 +139,9 @@ check: all
 	    echo "   FAIL: static vulkan-1.dll import (must be LoadLibrary-only)"; exit 1; fi; \
 	done
 	@echo "== machine types"
-	@file vkcompute-arm64.exe vkcube-arm64.exe vkladder-arm64.exe | grep -q 'Aarch64' || \
+	@file vkcompute-arm64.exe vkcube-arm64.exe vkladder-arm64.exe wtrun-arm64.exe | grep -q 'Aarch64' || \
 	  { echo "FAIL: arm64 binaries are not Aarch64"; exit 1; }
-	@file vkcompute-x64.exe vkcube-x64.exe vkladder-x64.exe | grep -q 'x86-64' || \
+	@file vkcompute-x64.exe vkcube-x64.exe vkladder-x64.exe wtrun-x64.exe | grep -q 'x86-64' || \
 	  { echo "FAIL: x64 binaries are not x86-64"; exit 1; }
 	@echo "vktests: audit passed"
 

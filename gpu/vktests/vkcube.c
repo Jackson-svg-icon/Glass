@@ -49,6 +49,14 @@
  *                                         directly (no vulkan-1.dll); the file's
  *                                         SHA-256 must match before it is loaded
  *   --create-only                        instance, device, queue; destroy; exit
+ *   --log-test N                         N numbered lines to the log, stdout
+ *                                         and stderr, then sleep 60 s (for a
+ *                                         hard-kill/bugcheck survival test)
+ *
+ * Logging survives a bugcheck: the --log file is opened write-through and
+ * flushed after every line, stdout/stderr are unbuffered and flushed to disk
+ * when they are files (run under wtrun.exe for that), and every call that can
+ * reach the kernel driver is bracketed by VKCALL> / VKCALL< lines.
  *
  * Offscreen oracle options (Windows and Linux; see "offscreen oracle" below):
  *   --linear                             render into a LINEAR host-visible
@@ -102,6 +110,8 @@
 #else
 #include "vkplat_posix.h"  /* first: defines _GNU_SOURCE and the Win32 names used */
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,8 +131,87 @@
 
 #define MAX_SWAP_IMAGES 8
 
-/* ---- logging ----------------------------------------------------------- */
-static FILE *g_log;
+/* ---- logging -----------------------------------------------------------
+ * Crash-proof: every line is on the disk before lg() returns, so the last line
+ * of the log names the call in flight even if the machine bugchecks there.
+ *  - The --log file is opened write-through (FILE_FLAG_WRITE_THROUGH; O_SYNC
+ *    on Linux), written with one WriteFile per line and FlushFileBuffers'd
+ *    after it, which also commits the file size.
+ *  - stdout (and stderr, where we write it) are fflush()ed after each line
+ *    and, when they are disk files (e.g. wtrun's write-through handles), get
+ *    FlushFileBuffers too. Pipes and consoles are never flushed that way:
+ *    FlushFileBuffers on a pipe waits for the reader. */
+#ifdef _WIN32
+static HANDLE g_log = INVALID_HANDLE_VALUE;
+static int g_std_disk[3];          /* [1] stdout, [2] stderr are disk files */
+
+static void std_probe(void)
+{
+    g_std_disk[1] = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_DISK;
+    g_std_disk[2] = GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_DISK;
+}
+
+static void std_sync(int fd)
+{
+    fflush(fd == 2 ? stderr : stdout);
+    if (g_std_disk[fd])
+        FlushFileBuffers(GetStdHandle(fd == 2 ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE));
+}
+
+/* One WriteFile per line, LF -> CRLF as the text-mode log always had. */
+static void log_write(const char *s)
+{
+    char crlf[4200];
+    size_t n = 0;
+    DWORD put;
+    if (g_log == INVALID_HANDLE_VALUE) return;
+    for (; *s && n + 2 < sizeof crlf; s++) {
+        if (*s == '\n') crlf[n++] = '\r';
+        crlf[n++] = *s;
+    }
+    WriteFile(g_log, crlf, (DWORD)n, &put, NULL);
+    FlushFileBuffers(g_log);
+}
+
+static void log_close(void)
+{
+    if (g_log != INVALID_HANDLE_VALUE) { FlushFileBuffers(g_log); CloseHandle(g_log); }
+    g_log = INVALID_HANDLE_VALUE;
+}
+#else
+static int g_log = -1;
+static int g_std_disk[3];
+
+static void std_probe(void)
+{
+    struct stat st;
+    g_std_disk[1] = fstat(1, &st) == 0 && S_ISREG(st.st_mode);
+    g_std_disk[2] = fstat(2, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void std_sync(int fd)
+{
+    fflush(fd == 2 ? stderr : stdout);
+    if (g_std_disk[fd]) fsync(fd);
+}
+
+static void log_write(const char *s)
+{
+    size_t n = strlen(s);
+    if (g_log < 0) return;
+    while (n) {
+        ssize_t w = write(g_log, s, n);
+        if (w <= 0) return;
+        s += w; n -= (size_t)w;
+    }
+}
+
+static void log_close(void)
+{
+    if (g_log >= 0) close(g_log);
+    g_log = -1;
+}
+#endif
 
 static void lg(const char *fmt, ...)
 {
@@ -132,22 +221,25 @@ static void lg(const char *fmt, ...)
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     fputs(buf, stdout);
-    fflush(stdout);
-    if (g_log) { fputs(buf, g_log); fflush(g_log); }
+    std_sync(1);
+    log_write(buf);
 }
 
+/* quiet: no "log: PATH" line (--log-test wants exactly its own lines). */
 #ifndef _WIN32
-static void open_log(const char *override_path)
+static void open_log(const char *override_path, int quiet)
 {
     const char *path = override_path ? override_path : "/tmp/vkcube.log";
-    g_log = fopen(path, "w");
-    printf("log: %s%s\n", path, g_log ? "" : "  (COULD NOT OPEN)");
-    if (g_log) fprintf(g_log, "log: %s\n", path);
+    std_probe();
+    g_log = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_SYNC | O_CLOEXEC, 0644);
+    if (!quiet)
+        lg("log: %s%s\n", path, g_log >= 0 ? "" : "  (COULD NOT OPEN)");
 }
 #else
-static void open_log(const char *override_path)
+static void open_log(const char *override_path, int quiet)
 {
     char path[MAX_PATH * 2];
+    std_probe();
     if (override_path) {
         snprintf(path, sizeof path, "%s", override_path);
     } else {
@@ -166,11 +258,33 @@ static void open_log(const char *override_path)
             snprintf(path, sizeof path, "%svkcube.log", exe);
         }
     }
-    g_log = fopen(path, "w");
-    printf("log: %s%s\n", path, g_log ? "" : "  (COULD NOT OPEN)");
-    if (g_log) fprintf(g_log, "log: %s\n", path);
+    g_log = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+    if (!quiet)
+        lg("log: %s%s\n", path, g_log != INVALID_HANDLE_VALUE ? "" : "  (COULD NOT OPEN)");
 }
 #endif
+
+/* --log-test N: N numbered lines to the --log file, stdout and stderr, each
+ * on the disk before the next, then 60 s asleep -- the window in which a
+ * hard kill (wtrun --kill-after-ms) or a bugcheck must not lose them. */
+static int log_test(long n)
+{
+    char line[96];
+    for (long i = 1; i <= n; i++) {
+        snprintf(line, sizeof line, "LOG_TEST %ld/%ld log\n", i, n);
+        log_write(line);
+        snprintf(line, sizeof line, "LOG_TEST %ld/%ld stdout\n", i, n);
+        fputs(line, stdout);
+        std_sync(1);
+        snprintf(line, sizeof line, "LOG_TEST %ld/%ld stderr\n", i, n);
+        fputs(line, stderr);
+        std_sync(2);
+    }
+    Sleep(60000);
+    log_close();
+    return 0;
+}
 
 /* ---- timing / watchdog ------------------------------------------------- */
 #ifdef _WIN32
@@ -337,6 +451,70 @@ DECL(vkGetPhysicalDeviceImageFormatProperties);
 DECL(vkCreateSampler); DECL(vkCmdBlitImage);
 DECL(vkCreateDescriptorSetLayout); DECL(vkCmdPushDescriptorSetKHR);
 #undef DECL
+
+/* ---- call markers --------------------------------------------------------
+ * Every call that can reach the kernel driver on the create path and the
+ * offscreen/cube path is bracketed by two log lines, each on the disk before
+ * the call starts or the next line is written:
+ *     VKCALL> #12 vkCreateDevice
+ *     VKCALL< #12 vkCreateDevice VK_SUCCESS        (or "void")
+ * so after a bugcheck the last line names the call in flight. TGET() resolves
+ * the entry point as GET() does, keeps it in real_<name>, and points
+ * pfn_<name> at a trace_<name> wrapper; call sites are unchanged. */
+static LONG g_call_seq;   /* Vulkan is only called from the main thread */
+static LONG call_pre(const char *name)
+{
+    LONG s = ++g_call_seq;
+    lg("VKCALL> #%ld %s\n", (long)s, name);
+    return s;
+}
+static void call_post(LONG s, const char *name, const char *res)
+{
+    lg("VKCALL< #%ld %s %s\n", (long)s, name, res);
+}
+#define TRACE_R(name, params, args) \
+    static PFN_##name real_##name; \
+    static VkResult __stdcall trace_##name params \
+    { LONG s_ = call_pre(#name); VkResult r_ = real_##name args; call_post(s_, #name, vkres(r_)); return r_; }
+#define TRACE_V(name, params, args) \
+    static PFN_##name real_##name; \
+    static void __stdcall trace_##name params \
+    { LONG s_ = call_pre(#name); real_##name args; call_post(s_, #name, "void"); }
+
+TRACE_R(vkCreateInstance, (const VkInstanceCreateInfo *a, const void *b, VkInstance *c), (a, b, c))
+TRACE_V(vkDestroyInstance, (VkInstance a, const void *b), (a, b))
+TRACE_R(vkEnumerateInstanceExtensionProperties, (const char *a, uint32_t *b, VkExtensionProperties *c), (a, b, c))
+TRACE_R(vkEnumeratePhysicalDevices, (VkInstance a, uint32_t *b, VkPhysicalDevice *c), (a, b, c))
+TRACE_V(vkGetPhysicalDeviceProperties, (VkPhysicalDevice a, VkPhysicalDeviceProperties_local *b), (a, b))
+TRACE_V(vkGetPhysicalDeviceMemoryProperties, (VkPhysicalDevice a, VkPhysicalDeviceMemoryProperties *b), (a, b))
+TRACE_V(vkGetPhysicalDeviceQueueFamilyProperties, (VkPhysicalDevice a, uint32_t *b, VkQueueFamilyProperties *c), (a, b, c))
+TRACE_V(vkGetPhysicalDeviceFormatProperties, (VkPhysicalDevice a, uint32_t b, VkFormatProperties *c), (a, b, c))
+TRACE_R(vkGetPhysicalDeviceImageFormatProperties,
+        (VkPhysicalDevice a, uint32_t b, uint32_t c, uint32_t d, VkFlags e, VkFlags f, VkImageFormatProperties *g),
+        (a, b, c, d, e, f, g))
+TRACE_R(vkEnumerateDeviceExtensionProperties, (VkPhysicalDevice a, const char *b, uint32_t *c, VkExtensionProperties *d), (a, b, c, d))
+TRACE_R(vkCreateDevice, (VkPhysicalDevice a, const VkDeviceCreateInfo *b, const void *c, VkDevice *d), (a, b, c, d))
+TRACE_V(vkDestroyDevice, (VkDevice a, const void *b), (a, b))
+TRACE_V(vkGetDeviceQueue, (VkDevice a, uint32_t b, uint32_t c, VkQueue *d), (a, b, c, d))
+TRACE_R(vkAllocateMemory, (VkDevice a, const VkMemoryAllocateInfo *b, const void *c, VkDeviceMemory *d), (a, b, c, d))
+TRACE_R(vkBindImageMemory, (VkDevice a, VkImage b, VkDeviceMemory c, VkDeviceSize d), (a, b, c, d))
+TRACE_R(vkBindBufferMemory, (VkDevice a, VkBuffer b, VkDeviceMemory c, VkDeviceSize d), (a, b, c, d))
+TRACE_R(vkCreateImage, (VkDevice a, const VkImageCreateInfo *b, const void *c, VkImage *d), (a, b, c, d))
+TRACE_R(vkCreateBuffer, (VkDevice a, const VkBufferCreateInfo *b, const void *c, VkBuffer *d), (a, b, c, d))
+TRACE_R(vkMapMemory, (VkDevice a, VkDeviceMemory b, VkDeviceSize c, VkDeviceSize d, VkFlags e, void **f), (a, b, c, d, e, f))
+TRACE_R(vkQueueSubmit, (VkQueue a, uint32_t b, const VkSubmitInfo *c, VkFence d), (a, b, c, d))
+TRACE_R(vkWaitForFences, (VkDevice a, uint32_t b, const VkFence *c, VkBool32 d, uint64_t e), (a, b, c, d, e))
+#ifdef _WIN32
+TRACE_R(vkGetPhysicalDeviceSurfaceSupportKHR, (VkPhysicalDevice a, uint32_t b, VkSurfaceKHR c, VkBool32 *d), (a, b, c, d))
+TRACE_R(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, (VkPhysicalDevice a, VkSurfaceKHR b, VkSurfaceCapabilitiesKHR *c), (a, b, c))
+TRACE_R(vkGetPhysicalDeviceSurfaceFormatsKHR, (VkPhysicalDevice a, VkSurfaceKHR b, uint32_t *c, VkSurfaceFormatKHR *d), (a, b, c, d))
+TRACE_R(vkGetPhysicalDeviceSurfacePresentModesKHR, (VkPhysicalDevice a, VkSurfaceKHR b, uint32_t *c, uint32_t *d), (a, b, c, d))
+#endif
+#undef TRACE_R
+#undef TRACE_V
+
+#define TGET(name) \
+    GET(name); real_##name = pfn_##name; pfn_##name = trace_##name;
 
 /* ---- window ------------------------------------------------------------ */
 #ifdef _WIN32
@@ -2057,7 +2235,8 @@ static int create_only_run(void)
 
 #define CO_GET(name) \
     pfn_##name = (PFN_##name)(void *)gipa(g_inst, #name); \
-    if (!pfn_##name) { lg("FAIL: entry point missing: %s\n", #name); failed = #name; rc = 3; goto out; }
+    if (!pfn_##name) { lg("FAIL: entry point missing: %s\n", #name); failed = #name; rc = 3; goto out; } \
+    real_##name = pfn_##name; pfn_##name = trace_##name;
 
     VkApplicationInfo app;
     memset(&app, 0, sizeof app);
@@ -2165,6 +2344,15 @@ int main(int argc, char **argv)
     const char *icd_path = NULL, *icd_sha_arg = NULL;
     char icd_sha[65] = {0};
     int create_only = 0;
+    long log_test_n = 0;
+
+    /* First statement, before anything can write to stderr and before any
+     * ICD is loaded. The ICD (vulkan_asahi.dll) shares this process's UCRT,
+     * hence this stderr stream: Mesa's winsys writes its fence/guard lines
+     * with plain fprintf(stderr), and with stderr on a file the CRT would hold
+     * them in a buffer. Unbuffered, each line is one write to the handle. */
+    setvbuf(stderr, NULL, _IONBF, 0);
+
     g_watchdog_ms = 30000;
     g_force_format = 0;   /* 0 = choose automatically */
 
@@ -2187,6 +2375,10 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--icd") && i + 1 < argc) icd_path = argv[++i];
         else if (!strcmp(argv[i], "--icd-sha256") && i + 1 < argc) icd_sha_arg = argv[++i];
         else if (!strcmp(argv[i], "--create-only")) create_only = 1;
+        else if (!strcmp(argv[i], "--log-test") && i + 1 < argc) {
+            log_test_n = strtol(argv[++i], NULL, 10);
+            if (log_test_n < 1 || log_test_n > 100000) { printf("--log-test needs N in 1..100000\n"); return 1; }
+        }
         else if (!strcmp(argv[i], "--linear")) { offscreen = 1; g_off.linear = 1; }
         else if (!strcmp(argv[i], "--dump-via-copy")) { offscreen = 1; g_off.via_copy = 1; }
         else if (!strcmp(argv[i], "--dump-rgba") && i + 1 < argc) { offscreen = 1; g_off.dump_rgba = argv[++i]; }
@@ -2217,7 +2409,7 @@ int main(int argc, char **argv)
                    "              [--raw-image-scan] [--split-readback]\n"
                    "              [--format VKFORMAT] [--topmost]\n"
                    "              [--timeout-ms N] [--linger-ms N] [--log PATH]\n"
-                   "              [--icd PATH --icd-sha256 HEX] [--create-only]\n"
+                   "              [--icd PATH --icd-sha256 HEX] [--create-only] [--log-test N]\n"
                    "\n"
                    "  --icd PATH        load this Vulkan ICD by full path and call it directly\n"
                    "                    (vk_icdNegotiateLoaderICDInterfaceVersion, then\n"
@@ -2227,6 +2419,12 @@ int main(int argc, char **argv)
                    "  --icd-sha256 HEX  the expected SHA-256 of the --icd file (64 hex digits)\n"
                    "  --create-only     create instance, device and queue, destroy them in\n"
                    "                    reverse order, exit; no command buffer, no submit\n"
+                   "  --log-test N      write N numbered lines to the --log file, stdout and\n"
+                   "                    stderr (each on the disk before the next), sleep 60 s\n"
+                   "\n"
+                   "  Logging: the --log file is write-through and flushed after every line;\n"
+                   "  stdout/stderr are flushed to disk when they are files. Calls that reach\n"
+                   "  the driver are bracketed by VKCALL> / VKCALL< lines.\n"
                    "\n"
                    "  --offscreen       render one frame into a private image, read the\n"
                    "                    pixels back and verify them. Works over SSH, where\n"
@@ -2299,7 +2497,10 @@ int main(int argc, char **argv)
     QueryPerformanceFrequency(&g_freq);
 #endif
     setvbuf(stdout, NULL, _IONBF, 0);
-    open_log(log_path);
+    open_log(log_path, log_test_n > 0);
+    if (log_test_n > 0)
+        return log_test(log_test_n);
+    lg("stderr: unbuffered (setvbuf _IONBF) before ICD load\n");
 
 #ifdef _WIN32
     lg("vkcube -- Win32 surface + swapchain + spinning cube\n");
@@ -2348,8 +2549,8 @@ int main(int argc, char **argv)
 #endif
     }
 
-    GET(vkCreateInstance);
-    GET(vkEnumerateInstanceExtensionProperties);
+    TGET(vkCreateInstance);
+    TGET(vkEnumerateInstanceExtensionProperties);
 
     if (create_only)
         return create_only_run();
@@ -2415,19 +2616,19 @@ int main(int argc, char **argv)
     lg("instance: created (no WSI extensions)\n");
 #endif
 
-    GET(vkDestroyInstance);
-    GET(vkEnumeratePhysicalDevices);
-    GET(vkGetPhysicalDeviceProperties);
-    GET(vkGetPhysicalDeviceQueueFamilyProperties);
-    GET(vkEnumerateDeviceExtensionProperties);
-    GET(vkCreateDevice);
+    TGET(vkDestroyInstance);
+    TGET(vkEnumeratePhysicalDevices);
+    TGET(vkGetPhysicalDeviceProperties);
+    TGET(vkGetPhysicalDeviceQueueFamilyProperties);
+    TGET(vkEnumerateDeviceExtensionProperties);
+    TGET(vkCreateDevice);
 #ifdef _WIN32
     GET(vkCreateWin32SurfaceKHR);
     GET(vkDestroySurfaceKHR);
-    GET(vkGetPhysicalDeviceSurfaceSupportKHR);
-    GET(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
-    GET(vkGetPhysicalDeviceSurfaceFormatsKHR);
-    GET(vkGetPhysicalDeviceSurfacePresentModesKHR);
+    TGET(vkGetPhysicalDeviceSurfaceSupportKHR);
+    TGET(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+    TGET(vkGetPhysicalDeviceSurfaceFormatsKHR);
+    TGET(vkGetPhysicalDeviceSurfacePresentModesKHR);
 #endif
 
     uint32_t n = 0;
@@ -2580,7 +2781,7 @@ int main(int argc, char **argv)
     if (r != VK_SUCCESS) { lg("FAIL: vkCreateDevice -> %s\n", vkres(r)); return 8; }
     lg("logical device: created\n");
 
-    GET(vkDestroyDevice); GET(vkGetDeviceQueue); GET(vkDeviceWaitIdle); GET(vkQueueWaitIdle);
+    TGET(vkDestroyDevice); TGET(vkGetDeviceQueue); GET(vkDeviceWaitIdle); GET(vkQueueWaitIdle);
     if (!offscreen) {
         GET(vkCreateSwapchainKHR); GET(vkDestroySwapchainKHR);
         GET(vkGetSwapchainImagesKHR); GET(vkAcquireNextImageKHR); GET(vkQueuePresentKHR);
@@ -2595,20 +2796,20 @@ int main(int argc, char **argv)
     GET(vkCmdBeginRenderPass); GET(vkCmdEndRenderPass);
     GET(vkCmdBindPipeline); GET(vkCmdPushConstants);
     GET(vkCmdSetViewport); GET(vkCmdSetScissor); GET(vkCmdDraw);
-    GET(vkCreateFence); GET(vkDestroyFence); GET(vkWaitForFences); GET(vkResetFences);
+    GET(vkCreateFence); GET(vkDestroyFence); TGET(vkWaitForFences); GET(vkResetFences);
     GET(vkCreateSemaphore); GET(vkDestroySemaphore);
-    GET(vkQueueSubmit);
-    GET(vkGetPhysicalDeviceMemoryProperties);
-    GET(vkCreateImage); GET(vkDestroyImage); GET(vkGetImageMemoryRequirements);
-    GET(vkBindImageMemory); GET(vkAllocateMemory); GET(vkFreeMemory);
-    GET(vkCreateBuffer); GET(vkDestroyBuffer); GET(vkGetBufferMemoryRequirements);
-    GET(vkBindBufferMemory); GET(vkMapMemory); GET(vkUnmapMemory);
+    TGET(vkQueueSubmit);
+    TGET(vkGetPhysicalDeviceMemoryProperties);
+    TGET(vkCreateImage); GET(vkDestroyImage); GET(vkGetImageMemoryRequirements);
+    TGET(vkBindImageMemory); TGET(vkAllocateMemory); GET(vkFreeMemory);
+    TGET(vkCreateBuffer); GET(vkDestroyBuffer); GET(vkGetBufferMemoryRequirements);
+    TGET(vkBindBufferMemory); TGET(vkMapMemory); GET(vkUnmapMemory);
     GET(vkInvalidateMappedMemoryRanges);
     GET(vkCmdCopyImageToBuffer); GET(vkCmdClearColorImage);
     GET(vkCmdPipelineBarrier);
     if (g_off.linear || g_off.dump_raw || g_off.scene != SCENE_CUBE) {
-        GET(vkGetImageSubresourceLayout); GET(vkGetPhysicalDeviceFormatProperties);
-        GET(vkGetPhysicalDeviceImageFormatProperties);
+        GET(vkGetImageSubresourceLayout); TGET(vkGetPhysicalDeviceFormatProperties);
+        TGET(vkGetPhysicalDeviceImageFormatProperties);
         GET(vkCreateSampler); GET(vkCmdBlitImage);
         GET(vkCreateDescriptorSetLayout);
     }
@@ -2809,7 +3010,7 @@ int main(int argc, char **argv)
                                   g_win_w, g_win_h, meta_clear, no_readback,
                                   raw_image_scan, split_readback);
         lg("\n--offscreen: exit code %d\n", oc);
-        if (g_log) fclose(g_log);
+        log_close();
         return oc;
     }
 
@@ -3056,7 +3257,7 @@ int main(int argc, char **argv)
     pfn_vkDestroyDevice(g_dev, NULL);
     pfn_vkDestroySurfaceKHR(g_inst, surf, NULL);
     pfn_vkDestroyInstance(g_inst, NULL);
-    if (g_log) fclose(g_log);
+    log_close();
     return exit_code;
 #endif
 }
