@@ -312,3 +312,38 @@ reads the words through the job's VM and admits exactly two shapes:
   dispatch fault looks like (F100, F106).
 - That the cached alias reads what Mesa wrote (F84).
 - That the 8-byte flush-only stream runs (F33, F82 indirect stays refused).
+
+### N6. A TDR while a compute is outstanding (0.19.21.0, written before the case)
+
+dxgkrnl declares a timeout at TdrDelay (2 s by default), counted from when it
+handed the packet to the driver. The job core's own compute budgets are 1 s
+for the install and 10 s for a dispatch, each from that phase's doorbell
+(F100). So a dispatch that runs longer than about 2 s ends in
+`DxgkDdiResetFromTimeout`, never in the job core's 10 s timeout. An install
+can be reset too, when its packet's TDR clock started while a long render ran
+ahead of it in the pending queue.
+
+The G17 reset path is `AgxwG17RenderTimeout`. It takes no lock, because it
+may run synchronously inside `DxgkCbNotifyInterrupt`. It sets
+`TimeoutPending` and journals RESET (and, for the restart, RESTART) /
+TIMEOUT with the outstanding fence count. The next service pass
+(`AgxwG17rServiceLocked`) stops both firmware CPUs (`agxw_g17_boot_fault`,
+detail 'TDR'), drops every outstanding fence and loses the adapter.
+
+Until 0.19.21.0 no host case drove that path with a compute in flight.
+F100's cases end in the job core's own budgets. render-start's A9 case
+(`replay.c` `a9_*`) stops at the stall lines of a render. The compute-km
+mirror had no reset at all.
+
+| # | Failure | Consequence | Check | E2E |
+|---|---|---|---|---|
+| F108 | A TDR during a queue-12 dispatch is handled only partly: the pass faults the boot but still services the slot, or the compute's fence and the work queued behind it (a render, a second compute) are reported or published. | dxgkrnl is told about a fence it already reset. The queued work runs on firmware that the pass then stops. | The pass checks `TimeoutPending` before any slot. It calls `agxw_g17_boot_fault` (detail 'TDR'), then `AgxwG17rDropOutstanding` (QUEUED and PUBLISHED fences become DROPPED: popped, never reported), then `AgxwG17rLose`. No doorbell follows the reset, and every later submit is `LOST`. The job core is not called again: its `inflight_generation` still names the compute and `faulted` stays 0. | `tdr_during_compute_dispatch` |
+| F109 | The dispatch was only slow, and the firmware completes it after the reset (stamp, counters, bit 12). | The same late report. | Nothing services the job after the pass. The job core cannot retire it on a faulted boot either: `service_compute` fails on `agxw_g17_boot_poll` (the boot is no longer usable) before it reads the completion, and render and compute submits return ERR_STATE. | `tdr_during_compute_dispatch`: the model completes the dispatch after the reset, and a stray `agxw_g17_job_service` must fault, not retire |
+| F110 | A path other than the poll services the slot between `ResetFromTimeout` and the next pass: DestroyDevice's `AgxwG17rWaitIdleLocked`. | The compute retires and its fence is reported after the reset. The render queued behind it is published to firmware that the pass then stops. | Every path that services a slot first consumes a pending TDR: the same fault, drop and loss as the pass, so it does not service. | `tdr_then_destroy_before_poll` |
+| F111 | A TDR during the queue-12 install. | As F108, with queue 12 half installed. | As F108: the adapter is lost through the reset, not through the 1 s install budget. Queue 12 is never used again (its boot-lifetime objects stay mapped and the firmware is stopped). | `tdr_during_compute_install` |
+| F112 | A compute hang leaves no compute-shaped evidence before the TDR. | A TDR during compute on hardware cannot be told from a render hang. | The A9 probe's STALL lines at 700 and 1500 ms, both before TdrDelay, carry phase 3 and the compute stage (`agxw_g17_job_stall_progress`, F105). RESET carries the outstanding count. | `tdr_during_compute_dispatch` decodes both STALL lines |
+
+Not provable offline: dxgkrnl's real ordering. Can DestroyDevice run between
+the restart and the next poll (F110)? Does a DMA_COMPLETED for a fence older
+than the reset get ignored or bugcheck? The km parts are mirrored in
+`integration/agx-wddm-g17-compute-km/e2e.c`, not built.
