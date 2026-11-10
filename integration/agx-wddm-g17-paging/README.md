@@ -59,6 +59,22 @@ The harness also checks:
 - no registry write happens while DeviceLock is held;
 - no DDI returns with a lock held.
 
+### Refused fences (0.19.18.0)
+
+`drivers/AppleAgxWddm/FAILURE-MODES-refusal-evidence.md` R1-R4. A G17 submit
+refused with `STATUS_INVALID_PARAMETER` (here at PRIVATE_DATA) raises
+`LastCompletedFence` to its fence when nothing older is outstanding. The
+replay's own `DxgkCbSynchronizeExecution` and `DxgkCbNotifyInterrupt` record
+what the driver reports.
+
+- `refused_fence_advances`: a completion below N is subsumed, and N+1 is
+  reported.
+- `refused_fence_monotonic`: never backwards, and modular across the wrap.
+- `refused_fence_held`: with an older CPU-completed fence queued, no advance,
+  and that fence is reported.
+- `refused_fence_preempt`: a later `DxgkDdiPreemptCommand` acknowledgement
+  reports `LastCompletedFenceId` = N.
+
 ## Baseline
 
 The recorded boot-105 update can be replayed against the tree before the fix:

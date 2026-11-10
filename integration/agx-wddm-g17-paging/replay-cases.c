@@ -997,8 +997,161 @@ static void decoder_lines(void)
              "decoded by run.py");
 }
 
+/* ---- 0.19.18.0: a refused submit's fence (FAILURE-MODES-refusal-evidence.md R1-R4) ----
+ * Every refusal below returns STATUS_INVALID_PARAMETER through
+ * AgxwSubmitCommandVirtualInner's shared return (the replay's submit record is
+ * deliberately empty: PRIVATE_DATA). dxgkrnl's callbacks are the replay's:
+ * SynchronizeExecution runs the routine, NotifyInterrupt records what the
+ * driver reported. */
+static ULONG rf_notifies;
+static UINT rf_type, rf_fence, rf_preempt_last;
+static VOID APIENTRY rf_notify(IN_CONST_HANDLE h, IN_CONST_PDXGKARGCB_NOTIFY_INTERRUPT_DATA d)
+{
+    (void)h;
+    rf_notifies++;
+    rf_type = (UINT)d->InterruptType;
+    if (d->InterruptType == DXGK_INTERRUPT_DMA_COMPLETED)
+        rf_fence = d->DmaCompleted.SubmissionFenceId;
+    else if (d->InterruptType == DXGK_INTERRUPT_DMA_PREEMPTED) {
+        rf_fence = d->DmaPreempted.PreemptionFenceId;
+        rf_preempt_last = d->DmaPreempted.LastCompletedFenceId;
+    }
+}
+static NTSTATUS APIENTRY rf_sync(HANDLE h, PKSYNCHRONIZE_ROUTINE r, PVOID c, ULONG m, PBOOLEAN ret)
+{
+    (void)h, (void)m;
+    *ret = r(c);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS submit_fence(HANDLE context, UINT fence)
+{
+    UINT saved = next_fence;
+    NTSTATUS s;
+    next_fence = fence;
+    s = submit(context);
+    next_fence = saved > fence + 1u ? saved : fence + 1u;
+    return s;
+}
+
+static UINT last_completed(void)
+{
+    return (UINT)InterlockedCompareExchange(&adapter->LastCompletedFence, 0, 0);
+}
+
+/* DMA_COMPLETED through the G17 notify path's own call. */
+static NTSTATUS rf_complete(UINT fence, BOOLEAN *subsumed)
+{
+    struct agxw_completion_notification n;
+    RtlZeroMemory(&n, sizeof(n));
+    n.token = 1u;
+    n.submission_fence_id = fence;
+    n.succeeded = true;
+    n.fault = NTASI_AGX_QUEUE_FAULT_NONE;
+    return AgxwCompletionNotifySchedulerEx(adapter, &n, subsumed);
+}
+
+static void refused_fence_cases(void)
+{
+    DXGKCB_SYNCHRONIZE_EXECUTION saved_sync = adapter->DxgkInterface.DxgkCbSynchronizeExecution;
+    DXGKCB_NOTIFY_INTERRUPT saved_notify = adapter->DxgkInterface.DxgkCbNotifyInterrupt;
+    struct client c = new_client();
+    BOOLEAN subsumed = FALSE;
+    UINT n;
+    NTSTATUS s;
+
+    adapter->DxgkInterface.DxgkCbSynchronizeExecution = rf_sync;
+    adapter->DxgkInterface.DxgkCbNotifyInterrupt = rf_notify;
+
+    begin_case("refused_fence_advances");
+    check(!AgxwG17RenderFencesOutstanding(adapter) && adapter->LegacySchedulerCount == 0u,
+          "nothing outstanding: no G17 fence, no CPU-completed fence queued");
+    n = 0x400u;
+    check((LONG)(n - last_completed()) > 0, "N is newer than the last completed fence");
+    s = submit_fence(c.context, n);
+    check(s == STATUS_INVALID_PARAMETER, "the submit is refused (INVALID_PARAMETER)");
+    check(last_completed() == n, "LastCompletedFence = N (dxgkrnl retires a refused fence)");
+    note_hex("last_completed", last_completed());
+    rf_notifies = 0;
+    s = rf_complete(n - 1u, &subsumed);
+    check(NT_SUCCESS(s) && subsumed && rf_notifies == 0u && last_completed() == n,
+          "a completion below N is subsumed: nothing reported below N");
+    s = rf_complete(n + 1u, &subsumed);
+    check(NT_SUCCESS(s) && !subsumed && rf_notifies == 1u && rf_type == DXGK_INTERRUPT_DMA_COMPLETED &&
+              rf_fence == n + 1u && last_completed() == n + 1u,
+          "a later completion (N+1) is reported and advances LastCompletedFence (R4)");
+    end_case("refuse fence N with nothing outstanding", "LastCompletedFence = N; later completion reported");
+
+    begin_case("refused_fence_monotonic");
+    s = submit_fence(c.context, n - 5u);
+    check(s == STATUS_INVALID_PARAMETER && last_completed() == n + 1u,
+          "an older refused fence leaves LastCompletedFence unchanged (never backwards)");
+    (void)InterlockedExchange(&adapter->LastCompletedFence, (LONG)0xfffffff0u);
+    s = submit_fence(c.context, 5u);
+    check(s == STATUS_INVALID_PARAMETER && last_completed() == 5u,
+          "a refused fence past the wrap (0xfffffff0 -> 5) is newer and advances");
+    (void)InterlockedExchange(&adapter->LastCompletedFence, (LONG)(n + 1u));
+    end_case("refuse an older fence; refuse across the wrap", "never backwards; modular order");
+
+    begin_case("refused_fence_held");
+    {
+        const UINT m = n + 10u, refused_n = n + 11u;
+        check(AgxwCompletionEnqueueImmediateFence(adapter, m, FALSE) || adapter->LegacySchedulerCount != 0u,
+              "an older CPU-completed fence M is queued");
+        check(adapter->LegacySchedulerCount == 1u, "the legacy FIFO holds M");
+        s = submit_fence(c.context, refused_n);
+        check(s == STATUS_INVALID_PARAMETER && last_completed() == n + 1u,
+              "refusing N while M is queued leaves LastCompletedFence alone (M must not be subsumed)");
+        rf_notifies = 0;
+        (void)AgxwCompletionRetryLegacyNotification(adapter);
+        kx_pump();
+        check(rf_notifies == 1u && rf_type == DXGK_INTERRUPT_DMA_COMPLETED && rf_fence == m &&
+                  last_completed() == m && adapter->LegacySchedulerCount == 0u,
+              "M is then reported on its own (not swallowed); LastCompletedFence = M");
+        note_hex("notified", rf_fence);
+    }
+    end_case("refuse N while an older fence M is queued", "no advance; M reported");
+
+    adapter->DxgkInterface.DxgkCbSynchronizeExecution = saved_sync;
+    adapter->DxgkInterface.DxgkCbNotifyInterrupt = saved_notify;
+}
+
+/* R1's other reader: a preemption acknowledgement after refused fence N. Last,
+ * because the preempt closes the submit admission epoch. */
+static void refused_fence_preempt(void)
+{
+    DXGKCB_SYNCHRONIZE_EXECUTION saved_sync = adapter->DxgkInterface.DxgkCbSynchronizeExecution;
+    DXGKCB_NOTIFY_INTERRUPT saved_notify = adapter->DxgkInterface.DxgkCbNotifyInterrupt;
+    struct client c = new_client();
+    DXGKARG_PREEMPTCOMMAND pc;
+    const UINT n = 0x600u;
+    NTSTATUS s;
+
+    adapter->DxgkInterface.DxgkCbSynchronizeExecution = rf_sync;
+    adapter->DxgkInterface.DxgkCbNotifyInterrupt = rf_notify;
+    begin_case("refused_fence_preempt");
+    s = submit_fence(c.context, n);
+    check(s == STATUS_INVALID_PARAMETER && last_completed() == n, "fence N refused; LastCompletedFence = N");
+    rf_notifies = 0, rf_type = 0, rf_preempt_last = 0;
+    RtlZeroMemory(&pc, sizeof(pc));
+    pc.PreemptionFenceId = n + 1u;
+    check(NT_SUCCESS(AgxwPreemptCommand(adapter, &pc)), "PreemptCommand answered SUCCESS");
+    for (int i = 0; i < 8 && rf_type != DXGK_INTERRUPT_DMA_PREEMPTED; i++) {
+        kx_pump();
+        (void)AgxwCompletionRetryPreemptNotification(adapter);
+    }
+    note_hex("preempt notifies", rf_notifies);
+    note_hex("preempt last completed", rf_preempt_last);
+    check(rf_type == DXGK_INTERRUPT_DMA_PREEMPTED && rf_fence == n + 1u && rf_preempt_last == n,
+          "DMA_PREEMPTED reports LastCompletedFenceId = N, never below the refused fence");
+    end_case("refuse N, then a preemption", "the acknowledgement reports N");
+    adapter->DxgkInterface.DxgkCbSynchronizeExecution = saved_sync;
+    adapter->DxgkInterface.DxgkCbNotifyInterrupt = saved_notify;
+}
+
 static void run_cases(void)
 {
+    refused_fence_cases();
     ULONG first_start;
     single_page_rows();
     coverage_maps();
@@ -1010,4 +1163,5 @@ static void run_cases(void)
     clean_and_telemetry();
     kept_failures();
     decoder_lines();
+    refused_fence_preempt();
 }
