@@ -11,6 +11,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "agxw_g17_refusal.h"
 
 #include <ntstrsafe.h>
 
@@ -970,6 +971,48 @@ VOID AgxwWritePagingEvidence(PAGXW_ADAPTER Adapter, ULONG What, BOOLEAN Flush)
     if (Flush)
         (VOID)ZwFlushKey(key);
     ZwClose(key);
+}
+
+/* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md P1-P4): the boot's first
+ * refused G17 command (REG_BINARY, written once) and the refusal count.
+ * Called by AgxwG17RenderFlushJournal at PASSIVE with no driver lock. Read
+ * with decode-ddi-journal.py --registry. */
+_Use_decl_annotations_
+NTSTATUS AgxwWriteG17RefusalEvidence(
+    PAGXW_ADAPTER Adapter, const struct agxw_g17_refusal_record *Record,
+    ULONG Count, BOOLEAN Flush)
+{
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS status;
+    NTSTATUS count_status;
+
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    status = IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+                                     PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &key);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (Record != NULL) {
+        RtlInitUnicodeString(&name, L"AgxwG17RefusalRecord");
+        status = ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)Record,
+                               (ULONG)sizeof(*Record));
+    }
+    RtlInitUnicodeString(&name, L"AgxwG17RefusalCount");
+    count_status = ZwSetValueKey(key, &name, 0, REG_DWORD, &Count,
+                                 (ULONG)sizeof(Count));
+    if (Record == NULL)
+        status = count_status;
+    /* P4: a first record must survive an immediate bugcheck. */
+    if (Flush && NT_SUCCESS(status))
+        status = ZwFlushKey(key);
+    ZwClose(key);
+    if (!NT_SUCCESS(status))
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxWddm: G17 refusal evidence write failed: "
+                   "0x%08lx\n", (ULONG)status);
+    return status;
 }
 
 _Use_decl_annotations_

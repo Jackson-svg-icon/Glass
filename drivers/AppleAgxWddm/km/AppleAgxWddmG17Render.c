@@ -36,6 +36,7 @@
 #include "AppleAgxWddm.h"
 #include "agxw_g17_boot.h"
 #include "agxw_g17_job.h"
+#include "agxw_g17_refusal.h"
 #include "agxw_g17_translate.h"
 
 #define AGXW_G17R_TAG 'R71G'
@@ -64,8 +65,19 @@ static const struct ntasi_agx_uat_prot AgxwG17rObjectProt = {1, 2, 1, 0, 2, 0, 1
 typedef struct _AGXW_G17R_PENDING_SUBMIT {
     UINT Fence;
     uint32_t Bytes;
+    /* 0.19.18.0: the header and context, so a refusal at publication keeps
+     * the bytes the KMD received (FAILURE-MODES-refusal-evidence.md C6). */
+    struct ntasi_kmd_uapi_cmd_header Header;
+    ULONG ContextId;
     uint8_t Payload[AGXW_G17R_PAYLOAD_MAX];
 } AGXW_G17R_PENDING_SUBMIT;
+
+/* C1: every command that reaches a job (header.size <= AGXW_G17R_PAYLOAD_MAX,
+ * refused at CMD_HEADER otherwise) fits the persisted record whole. */
+_Static_assert(sizeof(struct ntasi_kmd_uapi_cmd_header) == AGXW_G17_REFUSAL_HEADER_BYTES,
+               "cmd_header");
+_Static_assert(AGXW_G17_REFUSAL_HEADER_BYTES + AGXW_G17R_PAYLOAD_MAX <= AGXW_G17_REFUSAL_BYTES,
+               "a command that reaches a job fits the refusal record");
 
 typedef struct _AGXW_G17R_VM {
     uint32_t Context; /* TTBAT slot 5..62, 0 = none */
@@ -166,6 +178,15 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG PersistPending;
     struct agxw_g17_job *PersistJob;
     LONG PersistResult;
+    /* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md): the boot's command-check
+     * refusals. Ledger and scratch: DeviceLock; the record is written once,
+     * then only read by the flush (FlushOwner). */
+    struct agxw_g17_refusal_ledger Refusals;
+    uint8_t RefusalCommand[AGXW_G17_REFUSAL_HEADER_BYTES + AGXW_G17R_PAYLOAD_MAX];
+    volatile LONG RefusalRecordPending; /* Refusals.record to write (flushed) */
+    volatile LONG RefusalCountPending;  /* RefusalCountValue to write */
+    volatile LONG RefusalCountValue;
+    LONG RefusalAttempts;               /* FlushOwner: record writes tried */
 } AGXW_G17R_STATE;
 
 static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER Adapter)
@@ -254,6 +275,85 @@ static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Jo
     AgxwG17rRequestFlush(St);
 }
 
+/* ---- Refusal evidence (0.19.18.0, FAILURE-MODES-refusal-evidence.md) ----------------- */
+
+#define AGXW_G17R_REFUSAL_ATTEMPTS 4
+
+/* DeviceLock held: the job's command check refused (`Vm->Job->refusal`).
+ * Account it in the ledger (the boot's first is kept whole, the rest are
+ * counted), journal the REFUSAL line after the caller's own, and arm the
+ * flush. No registry access here (P1). */
+static VOID AgxwG17rNoteRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
+                                USHORT Ddi, uint32_t Site,
+                                const struct ntasi_kmd_uapi_cmd_header *Header,
+                                const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId)
+{
+    struct agxw_g17_refusal_origin origin;
+    struct agxw_g17_refusal_note note;
+    uint32_t n = 0u;
+
+    if (Vm->Job == NULL || Vm->Job->refusal.status == 0)
+        return; /* C3: not the command check */
+    /* C1, L1: exactly the bytes received, header first. */
+    if (Header != NULL && Bytes <= AGXW_G17R_PAYLOAD_MAX && (Bytes == 0u || Payload != NULL))
+    {
+        RtlCopyMemory(St->RefusalCommand, Header, sizeof(*Header));
+        if (Bytes != 0u)
+            RtlCopyMemory(St->RefusalCommand + sizeof(*Header), Payload, Bytes);
+        n = (uint32_t)sizeof(*Header) + Bytes;
+    }
+    RtlZeroMemory(&origin, sizeof(origin));
+    origin.site = Site;
+    origin.generation = Vm->Job->generation;
+    origin.fence = Fence;
+    origin.vm_slot = Slot;
+    origin.ttbat_context = Vm->Context;
+    origin.context_id = ContextId;
+    origin.ordinal = Vm->Ordinal;
+    origin.first_generation = Vm->FirstGeneration;
+    origin.handoff = Vm->Ordinal > 1u ? 1u : 0u;
+    origin.process = (uint64_t)(ULONG_PTR)Vm->Process;
+    origin.owner_pid = (uint64_t)(ULONG_PTR)AgxwProcessOwnerPidLocked(St->Adapter, Vm->Process);
+    origin.interrupt_time = KeQueryInterruptTime();
+    agxw_g17_refusal_account(&St->Refusals, n != 0u ? St->RefusalCommand : NULL, n,
+                             &Vm->Job->refusal, &origin, &note);
+    if (note.journal)
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_REFUSAL, note.status, note.where, note.detail);
+    (VOID)InterlockedExchange(&St->RefusalCountValue, (LONG)note.count);
+    if (note.captured)
+    {
+        KeMemoryBarrier(); /* P2: the record before its flag */
+        (VOID)InterlockedExchange(&St->RefusalRecordPending, 1);
+    }
+    (VOID)InterlockedExchange(&St->RefusalCountPending, 1);
+    (VOID)InterlockedExchange(&St->JournalUrgent, 1);
+    AgxwG17rRequestFlush(St);
+}
+
+/* PASSIVE, FlushOwner, no driver lock (P1): the boot's first refused command,
+ * written and flushed at once (P4); the count, before the journal block so
+ * the journal's urgent flush covers it. A failed write is retried at the
+ * next flush (P3). */
+static VOID AgxwG17rPersistRefusal(AGXW_G17R_STATE *St)
+{
+    const LONG record = InterlockedExchange(&St->RefusalRecordPending, 0);
+    const LONG count = InterlockedExchange(&St->RefusalCountPending, 0);
+    NTSTATUS status;
+
+    if (record == 0 && count == 0)
+        return;
+    if (record != 0)
+        St->Refusals.record.persist_attempts = (uint32_t)St->RefusalAttempts++;
+    status = AgxwWriteG17RefusalEvidence(
+        St->Adapter, record != 0 ? &St->Refusals.record : NULL,
+        (ULONG)InterlockedCompareExchange(&St->RefusalCountValue, 0, 0), record != 0);
+    if (NT_SUCCESS(status))
+        return;
+    if (record != 0 && St->RefusalAttempts < AGXW_G17R_REFUSAL_ATTEMPTS)
+        (VOID)InterlockedExchange(&St->RefusalRecordPending, 1);
+    (VOID)InterlockedExchange(&St->RefusalCountPending, 1);
+}
+
 _Use_decl_annotations_
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
 {
@@ -274,6 +374,9 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
      * never sit in the registry. */
     urgent = InterlockedExchange(&st->JournalUrgent, 0);
     now = KeQueryInterruptTime();
+    /* 0.19.18.0: the refusal record first, so a bugcheck that follows the
+     * journal write still finds it (FAILURE-MODES-refusal-evidence.md P4). */
+    AgxwG17rPersistRefusal(st);
     if (urgent == 0 &&
         now - (ULONGLONG)InterlockedCompareExchange64(&st->JournalLastWrite, 0, 0) <
             10000000u)
@@ -872,6 +975,10 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     KeInitializeSpinLock(&st->JournalLock);
     agxw_g17_ddi_journal_init(&st->Journal);
     st->Journal.root_bits = bits;
+    /* P5: AgxwG17RefusalCount = 0 at the start's flush; a record beside a
+     * zero count is an earlier boot's. */
+    agxw_g17_refusal_ledger_init(&st->Refusals);
+    st->RefusalCountPending = 1;
     ExInitializeWorkItem(&st->JournalWork, AgxwG17rJournalWorker, st);
     KeMemoryBarrier();
     *slot = st; /* retained until reboot, like the session */
@@ -1373,7 +1480,9 @@ static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_
 }
 
 static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
-                                PAGXW_CONTEXT Context, const uint8_t *Payload, uint32_t Bytes)
+                                PAGXW_CONTEXT Context,
+                                const struct ntasi_kmd_uapi_cmd_header *Header,
+                                const uint8_t *Payload, uint32_t Bytes, UINT Fence)
 {
     AGXW_G17_POOL_COUNTERS pool;
     struct agxw_g17_job_vm jvm;
@@ -1439,6 +1548,9 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
                        ((ULONGLONG)job->trace.failed_stage << 56) |
                            ((ULONGLONG)(job->trace.detail & 0xffffffu) << 32) |
                            (elapsedUs & 0xffffffffu));
+        /* 0.19.18.0 C7: a first command the check refused is evidence too. */
+        AgxwG17rNoteRefusal(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REFUSAL_SITE_OPEN, Header,
+                            Payload, Bytes, Fence, Context->ContextId);
         AgxwG17rRecordPool(St, where, &pool);
         if (job->published || job->faulted || St->Boot->faulted)
         {
@@ -1468,9 +1580,12 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
 }
 
 /* Publish one generation. Returns STATUS_SUCCESS, a refusal (nothing written),
- * or a terminal failure (the session faulted; *Lost set). */
+ * or a terminal failure (the session faulted; *Lost set). `Header` and
+ * `ContextId` are the command's, for refusal evidence only. */
 static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
-                                const void *Payload, uint32_t Bytes, UINT Fence, BOOLEAN *Lost)
+                                const struct ntasi_kmd_uapi_cmd_header *Header,
+                                const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId,
+                                BOOLEAN *Lost)
 {
     ULONG where = AGXW_G17R_WHERE(Slot, Vm->Context, 0);
     int result;
@@ -1509,6 +1624,9 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     }
     AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_JOB_SUBMIT_REFUSED, result,
                    where, ((ULONGLONG)Vm->Job->generation << 32) | Fence);
+    /* 0.19.18.0: what the command check found, and the command itself. */
+    AgxwG17rNoteRefusal(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REFUSAL_SITE_SUBMIT, Header,
+                        Payload, Bytes, Fence, ContextId);
     return STATUS_INVALID_PARAMETER;
 }
 
@@ -1611,7 +1729,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     }
     if (vm->Job == NULL)
     {
-        status = AgxwG17rOpenJob(st, vm, VmId, Context, payload, header.size);
+        status = AgxwG17rOpenJob(st, vm, VmId, Context, &header, payload, header.size,
+                                 SubmissionFenceId);
         if (!NT_SUCCESS(status))
             return status;
         first = TRUE;
@@ -1631,6 +1750,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             &vm->Pending[(vm->PendingHead + vm->PendingCount) % AGXW_G17R_PENDING];
         p->Fence = SubmissionFenceId;
         p->Bytes = header.size;
+        p->Header = header;
+        p->ContextId = Context->ContextId;
         RtlCopyMemory(p->Payload, payload, header.size);
         vm->PendingCount++;
         (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
@@ -1640,8 +1761,9 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         return STATUS_SUCCESS;
     }
     /* Generation 1 repeats the command open translated (the replayed path). */
-    status = AgxwG17rPublish(st, vm, VmId, first ? NULL : payload, first ? 0u : header.size,
-                             SubmissionFenceId, &lost);
+    status = AgxwG17rPublish(st, vm, VmId, &header, first ? NULL : payload,
+                             first ? 0u : header.size, SubmissionFenceId, Context->ContextId,
+                             &lost);
     if (lost)
     {
         AgxwG17rLose(st, vm->Job, (LONG)status);
@@ -1912,7 +2034,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
         vm->PendingHead = (vm->PendingHead + 1u) % AGXW_G17R_PENDING;
         vm->PendingCount--;
         f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, Slot);
-        status = AgxwG17rPublish(St, vm, Slot, p->Payload, p->Bytes, p->Fence, &lost);
+        status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes, p->Fence,
+                                 p->ContextId, &lost);
         if (NT_SUCCESS(status))
         {
             if (f != NULL)

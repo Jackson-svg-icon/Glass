@@ -4348,6 +4348,15 @@ VOID AgxwVaDiagFlushIfDirty(
 #define AGXW_PAGING_EVIDENCE_GROUPS 0x8
 VOID AgxwWritePagingEvidence(
     _In_ PAGXW_ADAPTER Adapter, _In_ ULONG What, _In_ BOOLEAN Flush);
+/* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md P1-P4): AgxwG17RefusalRecord
+ * (when Record != NULL) and AgxwG17RefusalCount; PASSIVE, no driver lock.
+ * Returns the record write's status (the count's without a record). */
+struct agxw_g17_refusal_record;
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AgxwWriteG17RefusalEvidence(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_opt_ const struct agxw_g17_refusal_record *Record,
+    _In_ ULONG Count, _In_ BOOLEAN Flush);
 /* Always-overwritten companion to AgxwWriteFirstFullStartResult(): records the
  * MOST RECENT full start, which is the only way a PnP restart failure leaves
  * any AGX-side evidence at all. */
