@@ -13,7 +13,14 @@ static void *call_worker(void *unused){(void)unused;agx_kmt_status st=CONSUMER_I
 static void *close_worker(void *unused){(void)unused;consumer_close(0);atomic_store(&consumer_close_done,true);return NULL;}
 static void *revoke_worker(void *unused){(void)unused;tritonBridgeUnpublish(retiring_device);atomic_store(&revoke_done,true);return NULL;}
 static void wait_flag(atomic_bool *p){for(unsigned i=0;i<5000 && !atomic_load(p);i++)Sleep(1);assert(atomic_load(p));}
-int main(void){
+static agx_kmt_status reentrant_teardown_callback(void) {
+ struct agx_d3dkmt_winsys ws={.device=agxw_bridge_sentinel_for_slot(0)};
+ agx_d3dkmt_bridge_wait_teardown(&ws);
+ fprintf(stderr,"UNSAFE_FREE_REACHED\n");
+ exit(99);
+}
+int main(int argc,char **argv){
+
  setenv("HONEYKRISP_RT_DEVICE","1",1);
  struct TRITON_ADAPTER a={.hRTAdapter={(void*)0x10101010},.query_adapter_info=adapter_query};
  struct TRITON_DEVICE d={.hRTDevice={(void*)0x20202020},.pAdapter=&a};
@@ -25,6 +32,11 @@ int main(void){
  tritonBridgeCommit(&d);check(AuroraGpuBridgeCount()==1,"commit publishes one live provider");
  AuroraGpuBridge b=acquire_bridge();
  consumer=(struct agxw_bridge_provider_core){.in_use=true,.hRTDevice=b.hRTDevice,.hRTAdapter=b.hRTAdapter,.alive=(void*)b.alive,.alive_value=b.alive_value,.in_flight=(void*)b.in_flight};retiring_device=&d;g_registry.prov[0]=consumer;
+ if(argc==2 && strcmp(argv[1],"reentrant-teardown")==0) {
+  (void)CONSUMER_INVOKE(0,BRIDGE_INVOKE(0,&consumer,reentrant_teardown_callback()));
+  return 99;
+ }
+
  pthread_t caller,revoker,closer;assert(pthread_create(&caller,NULL,call_worker,NULL)==0);wait_flag(&callback_started);
  assert(pthread_create(&revoker,NULL,revoke_worker,NULL)==0);
  assert(pthread_create(&closer,NULL,close_worker,NULL)==0);

@@ -22,6 +22,8 @@ static void *retire(void *unused){(void)unused;agx_bridge_vma_bootstrap_unbind_a
 static void *waiter(void *unused){(void)unused;agx_bridge_vma_wait_teardown(&devices[0]);atomic_store(&waiter_done,true);return NULL;}
 int main(int argc,char **argv){
  assert(argc==2);init();
+ struct agx_device foreign={.hdev=(void*)1};agx_bridge_vma_wait_teardown(&foreign);check(true,"foreign backend handle is never cast as D3DKMT winsys");
+ for(unsigned i=0;i<3;i++)devices[i].ops=agx_device_d3dkmt_ops;
  if(strncmp(argv[1],"reentrant-",10)==0){bool sibling=strcmp(argv[1],"reentrant-last")!=0;create(sibling);reenter=strcmp(argv[1],"reentrant-successor")==0?&devices[1]:&devices[0];mode=3;agx_bridge_vma_bootstrap_unbind_all(&devices[0]);return 90;}
  if(strcmp(argv[1],"normal")==0){create(true);agx_bridge_vma_bootstrap_unbind_all(&devices[0]);check(binds==2,"departing owner hands fixed alias to retained successor");agx_bridge_vma_bootstrap_unbind_all(&devices[1]);check(binds==3 && !g_arena[0].bootstrap.map[0].in_use,"last owner unbinds before backing can be destroyed");check(agx_bridge_vma_winsys_healthy(&winsyses[0]),"successful handover leaves root healthy");}
  else if(strcmp(argv[1],"foreign-thread")==0){create(true);mode=1;pthread_t t,w;pthread_create(&t,NULL,retire,NULL);for(unsigned i=0;i<5000 && !atomic_load(&entered);i++)Sleep(1);assert(atomic_load(&entered));pthread_create(&w,NULL,waiter,NULL);Sleep(20);check(!atomic_load(&waiter_done),"foreign-thread teardown waits for pending departing-owner callback");atomic_store(&released,true);pthread_join(t,NULL);pthread_join(w,NULL);check(atomic_load(&waiter_done),"teardown proceeds only after transaction actually ends");}

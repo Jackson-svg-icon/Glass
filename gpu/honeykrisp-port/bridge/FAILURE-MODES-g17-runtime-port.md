@@ -103,3 +103,20 @@ close admission and drain stable per-slot whole-thunk counts outside the registr
 lock. Never reset shared counters during reuse. The lifecycle replay must hold
 a callback, begin both publisher revocation and consumer close, verify neither
 returns early, and reject subsequent consumer entry after close.
+
+Reentrant consumer teardown: a runtime callback may synchronously reach device
+destruction while its own whole-thunk lease is active. Waiting only on the global
+call count silently self-deadlocks; returning instead lets enclosing HK/common
+cleanup free active state. Track per-thread admitted depth in stable slot cells.
+At each HK/common/winsys teardown entry, before any cleanup (including construction
+failure), detect participation in that slot and close further admission, diagnose,
+and preserve the active stack/object/module indefinitely. Repeat this check in
+consumer_close as defense in depth. This is explicit fail-closed containment,
+not successful or worker-deferred destruction. Foreign-thread close still drains
+normally. E2E replay must enter a real guarded callback, reach actual teardown
+preflight, observe the preservation marker/liveness, and prove a following free
+marker is never reached. Child termination is host-only test cleanup.
+This retention is an interim safety measure. Reentrant destruction remains
+unqualified; implementing and validating a properly owned deferred-destruction
+path remains required for full lifecycle completion. The normal teardown path
+can be qualified independently; retaining a process is never a cleanup PASS.

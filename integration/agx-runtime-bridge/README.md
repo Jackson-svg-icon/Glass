@@ -63,3 +63,10 @@ provenance helpers are carried from the already reviewed app-local build work.
 tree with the same pinned generated libagx/poly set as the earlier G17 ICD.
 Build logs and exact environment/source/tool receipts are retained under the
 new isolated build/runtime-bridge directory. Frozen earlier builds are intact.
+
+The publisher replay also enters a real guarded callback and invokes the
+consumer teardown preflight. Its separate `reentrant_teardown` evidence records
+an explicit preservation diagnostic, continuing process liveness, and no reached
+free marker before host-only child termination. This proves containment only:
+reentrant destruction is deliberately retained, not completed, and a properly
+owned deferred-destruction design remains unimplemented/unqualified.
