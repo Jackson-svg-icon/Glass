@@ -37,7 +37,14 @@ npt_d3d11_create_device_internal(IDXGIAdapter *pAdapter,
                                  UINT SDKVersion,
                                  ID3D11Device **ppDevice,
                                  D3D_FEATURE_LEVEL *pFeatureLevel,
-                                 ID3D11DeviceContext **ppImmediateContext);
+                                 ID3D11DeviceContext **ppImmediateContext,
+                                 HANDLE *completion);
+extern void npt_d3d11_wait_backend_completion(HANDLE *completion);
+_Static_assert(offsetof(D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS,
+                       pfnPerformAmortizedProcessingCb) ==
+               offsetof(D3D11DDI_CORELAYER_DEVICECALLBACKS,
+                       pfnPerformAmortizedProcessingCb),
+               "accepted DDI versions must share the housekeeping callback ABI");
 
 /* Forward declarations of handlers implemented in other translation
  * units. APIENTRY signatures keep the function-table installs free of
@@ -330,6 +337,7 @@ static void APIENTRY tritonRelocateWDDM2_1(
 
 static void APIENTRY tritonStubVoid(D3D10DDI_HDEVICE hDevice)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     (void)hDevice;
     TR_STUB("Triton<void> stub");
 }
@@ -343,6 +351,8 @@ static void APIENTRY tritonStubVoid(D3D10DDI_HDEVICE hDevice)
 static void APIENTRY tritonSetTextFilterSizeDiagnostic(
     D3D10DDI_HDEVICE hDevice, UINT Width, UINT Height)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     TR_LOG("DDI UNIMPLEMENTED: SetTextFilterSize width=%u height=%u",
            Width, Height);
@@ -352,6 +362,8 @@ static void APIENTRY tritonResourceConvertDiagnostic(
     D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
     D3D10DDI_HRESOURCE hSrc)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
 
     TR_LOG("DDI UNIMPLEMENTED: ResourceConvert dst=%p src=%p",
@@ -365,6 +377,8 @@ static void APIENTRY tritonResourceConvertRegionDiagnostic(
     D3D10DDI_HRESOURCE hSrc, UINT SrcSubresource,
     const D3D10_DDI_BOX *pSrcBox)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
 
     TR_LOG("DDI UNIMPLEMENTED: ResourceConvertRegion dst=%p/%u "
@@ -385,6 +399,8 @@ static void APIENTRY triton ## stage ## SetShaderWithIfaces(                \
     UINT NumClassInstances, const UINT *pInterfaceIds,                      \
     const D3D11DDIARG_POINTERDATA *pPointerData)                            \
 {                                                                           \
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return); \
+    TRITON_DDI_PROGRESS(); \
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;                \
     (void)pInterfaceIds;                                                     \
     (void)pPointerData;                                                      \
@@ -708,6 +724,7 @@ static void tritonFillWDDM2_1DeviceFuncs(D3DWDDM2_1DDI_DEVICEFUNCS *p)
 static void APIENTRY tritonRelocateD3D11(
     D3D10DDI_HDEVICE hDevice, D3D11DDI_DEVICEFUNCS *pFuncs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TR_LOG("DDI: RelocateDeviceFuncs D3D11 table=%p", (void *)pFuncs);
     (void)hDevice;
     (void)pFuncs;
@@ -716,6 +733,7 @@ static void APIENTRY tritonRelocateD3D11(
 static void APIENTRY tritonRelocateD3D11_1(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_DEVICEFUNCS *pFuncs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TR_LOG("DDI: RelocateDeviceFuncs D3D11.1 table=%p", (void *)pFuncs);
     (void)hDevice;
     (void)pFuncs;
@@ -724,6 +742,7 @@ static void APIENTRY tritonRelocateD3D11_1(
 static void APIENTRY tritonRelocateWDDM1_3(
     D3D10DDI_HDEVICE hDevice, D3DWDDM1_3DDI_DEVICEFUNCS *pFuncs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TR_LOG("DDI: RelocateDeviceFuncs WDDM1.3 table=%p", (void *)pFuncs);
     (void)hDevice;
     (void)pFuncs;
@@ -732,6 +751,7 @@ static void APIENTRY tritonRelocateWDDM1_3(
 static void APIENTRY tritonRelocateWDDM2_0(
     D3D10DDI_HDEVICE hDevice, D3DWDDM2_0DDI_DEVICEFUNCS *pFuncs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TR_LOG("DDI: RelocateDeviceFuncs WDDM2.0 table=%p", (void *)pFuncs);
     (void)hDevice;
     (void)pFuncs;
@@ -740,6 +760,7 @@ static void APIENTRY tritonRelocateWDDM2_0(
 static void APIENTRY tritonRelocateWDDM2_1(
     D3D10DDI_HDEVICE hDevice, D3DWDDM2_1DDI_DEVICEFUNCS *pFuncs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TR_LOG("DDI: RelocateDeviceFuncs WDDM2.1 table=%p", (void *)pFuncs);
     (void)hDevice;
     (void)pFuncs;
@@ -755,6 +776,8 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
         return;
     }
 
+    TRITON_DDI_DESTROY_SCOPE(p, return);
+
     /* NOTE: the bridge is retired at the END of this function, not here.
      * Retiring it first looks safer but is what stopped DWM from ever getting
      * a device.  Honeykrisp's teardown runs inside the ID3D11Device/Context
@@ -767,87 +790,20 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
      * cannot be re-taken, so the NEXT device's d3dkmt_reserve fails with
      * E_FAIL.  Exactly three devices succeeded per boot and every one after
      * that failed, which is why the compositor could never start. */
-    /* Wait out any present still in flight (see presentInFlight in triton.h)
-     * BEFORE touching anything it uses.  The DDI gives no guarantee that a
-     * present has retired by DestroyDevice, and everything below -- the
-     * context flush, the kernel-context destroy, the object releases and the
-     * critical-section deletes -- tears out state a running present holds.
-     *
-     * The present gate's own wait is bounded, so this normally terminates
-     * quickly.  The deadline exceeds that bound and is a canary for what the
-     * bound does not cover -- a stuck pfnPresentCb or an unbalanced counter --
-     * which would otherwise spin here forever with no diagnostic.
-     *
-     * On expiry there is no safe action left.  The runtime frees this private
-     * device block as soon as DestroyDevice returns, and presentLock,
-     * kmCtxLock and presentInFlight all live inside it, so skipping the
-     * teardown does not keep a stuck present's state valid -- it only avoids
-     * compounding the fault with a release the present is actively using.
-     * Return without tearing down and report it. */
-    {
-        const ULONGLONG drain_deadline =
-            GetTickCount64() + TRITON_PRESENT_DRAIN_MS;
-        BOOL drained = TRUE;
-        while (InterlockedCompareExchange(&p->presentInFlight, 0, 0) != 0) {
-            if (GetTickCount64() >= drain_deadline) { drained = FALSE; break; }
-            Sleep(1);
-        }
-        if (!drained) {
-            npt_log("triton: DestroyDevice: presentInFlight still %ld after "
-                    "%u ms -- skipping teardown. A present is genuinely stuck, "
-                    "or the counter is unbalanced; the runtime frees this "
-                    "device block on return either way.",
-                    (long)InterlockedCompareExchange(&p->presentInFlight, 0, 0),
-                    (unsigned)TRITON_PRESENT_DRAIN_MS);
-            /* This path deliberately skips teardown, so Honeykrisp will not
-             * run its release path at all -- retire the bridge here so it can
-             * never retrieve a dead runtime device.  (The normal path retires
-             * it at the very end instead, AFTER honeykrisp has torn down.) */
-            tritonBridgeUnpublish(p);
-            p->pAdapter = NULL;
-            return;
-        }
+    /* Foreground close already drained every admitted present. A nonzero
+     * counter here is an invariant failure, never permission to return and
+     * let the runtime reclaim memory that an unknown owner may still use. */
+    if (InterlockedCompareExchange(&p->presentInFlight, 0, 0) != 0) {
+        npt_log("triton: DestroyDevice: present counter remains after foreground "
+                "drain; preserving invalid state, process cleanup required");
+        for (;;) Sleep(1000);
     }
-
-    if (p->pCtx1)
+    if (p->pCtx1) {
+        ID3D11DeviceContext1_ClearState(p->pCtx1);
         ID3D11DeviceContext1_Flush(p->pCtx1);
-    /* Flush alone is not enough: DXVK destroys resources on its own worker
-     * thread, and DxvkImage holds its DxvkMemoryAllocator as a RAW pointer.
-     * If the device is released while a deferred DxvkImage destruction is
-     * still queued, that destructor dereferences a dangling allocator and the
-     * host process dies -- measured 0.1.378/0.1.379: dwm.exe 0xC0000005 in
-     * dxvk_d3d11.dll+0x213e3c, and the crashing thread carried ONLY DXVK
-     * frames (DxvkImage::~DxvkImage -> unregisterResource -> hash erase), with
-     * no D3D11/dwmcore frame above it.  Wait for the device to go idle so that
-     * queue is drained before anything is released. */
-    if (p->pDev1 != NULL && p->pCtx1 != NULL) {
-        D3D11_QUERY_DESC qd;
-        ID3D11Query *idle = NULL;
-
-        memset(&qd, 0, sizeof(qd));
-        qd.Query = D3D11_QUERY_EVENT;
-        if (SUCCEEDED(ID3D11Device1_CreateQuery(p->pDev1, &qd, &idle)) &&
-            idle != NULL) {
-            ULONGLONG deadline = GetTickCount64() + 1000ull;
-            BOOL done = FALSE;
-
-            ID3D11DeviceContext1_End(p->pCtx1, (ID3D11Asynchronous *)idle);
-            ID3D11DeviceContext1_Flush(p->pCtx1);
-            while (GetTickCount64() < deadline) {
-                if (ID3D11DeviceContext1_GetData(
-                        p->pCtx1, (ID3D11Asynchronous *)idle, NULL, 0, 0) ==
-                    S_OK) {
-                    done = TRUE;
-                    break;
-                }
-                Sleep(1);
-            }
-            if (!done)
-                TR_LOG("DestroyDevice: device did not go idle in 1000 ms; "
-                       "releasing anyway");
-            ID3D11Query_Release(idle);
-        }
     }
+    /* Backend instance completion, after releasing all interfaces below,
+     * replaces the old one-second EVENT-query heuristic. */
     /* Tear down the present kernel context before the device goes away, under
      * the HCONTEXT-domain lock (see kmCtxLock in triton.h) so it cannot run
      * against a pfnPresentCb on the same handle. */
@@ -877,14 +833,7 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
         if (p->pBlitPS)      { ID3D11PixelShader_Release(p->pBlitPS);       p->pBlitPS = NULL; }
         if (p->pBlitSampler) { ID3D11SamplerState_Release(p->pBlitSampler); p->pBlitSampler = NULL; }
         if (p->pBlitCB)      { ID3D11Buffer_Release(p->pBlitCB);            p->pBlitCB = NULL; }
-        /* Drop the pooled events without closing them.  A pooled event can
-         * still carry an outstanding arm: SetEventOnCompletion is serviced by
-         * npt_event's waiter thread, which belongs to the process-wide device
-         * singleton and outlives this Triton device, and releasing the fence
-         * does not reach it.  Closing the handle would let that waiter signal
-         * whatever object later inherits the handle value.  The leak is
-         * bounded to TRITON_PRESENT_EVENT_POOL handles per device teardown. */
-        p->presentEventPoolCount = 0;
+        /* Armed events stay owned until the private backend completion below. */
         LeaveCriticalSection(&p->presentLock);
         DeleteCriticalSection(&p->presentLock);
         DeleteCriticalSection(&p->kmCtxLock);
@@ -896,29 +845,55 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
     if (p->pDev3) { ID3D11Device3_Release(p->pDev3);        p->pDev3 = NULL; }
     if (p->pDev2) { ID3D11Device2_Release(p->pDev2);        p->pDev2 = NULL; }
     if (p->pDev1) {
-        /* Log the refcount this release returns.  If it is not zero the DXVK
-         * device SURVIVES this teardown -- its worker threads keep running
-         * while the bridge is unpublished below and the runtime frees
-         * hRTDevice, which is precisely the shape of the use-after-free that
-         * page heap caught in the bridge's destroy path.  Every DestroyDevice
-         * so far reported "device did not go idle", so this is the fact worth
-         * knowing. */
+        /* Public count is diagnostic only; private references may survive.
+         * The completion event below is the authoritative lifetime boundary. */
         ULONG remaining = ID3D11Device1_Release(p->pDev1);
         if (remaining != 0)
             TR_LOG("DestroyDevice: DXVK device SURVIVED release, refs=%lu "
-                   "(worker threads still live)", (unsigned long)remaining);
+                   "(waiting for full instance completion)", (unsigned long)remaining);
         else
-            TR_LOG("DestroyDevice: DXVK device destroyed (refs=0)");
+            TR_LOG("DestroyDevice: DXVK public refs=0; awaiting completion");
         p->pDev1 = NULL;
     }
-    /* Honeykrisp has now finished tearing down through a LIVE provider, so its
-     * BOs, syncobjs and -- critically -- its GPU VA reservation are actually
-     * released.  Only now retire the bridge. */
+    /* Includes both logical-device and private physical-device winsyses,
+     * worker joins, vkDestroyDevice and vkDestroyInstance member teardown. */
+    npt_d3d11_wait_backend_completion(&p->backendCompletion);
+    if (p->presentEventCount != p->presentEventPoolCount) {
+        TR_LOG("DestroyDevice: present event ownership imbalance; preserving owner");
+        for (;;) Sleep(1000);
+    }
+    for (UINT i = 0; i < p->presentEventPoolCount; ++i) {
+        CloseHandle(p->presentEventPool[i]);
+        p->presentEventPool[i] = NULL;
+    }
+    p->presentEventPoolCount = p->presentEventCount = 0;
+
     tritonBridgeUnpublish(p);
     /* The runtime owns the TRITON_DEVICE memory (allocated via
      * pfnCalcPrivateDeviceSize); just clear the back-pointer. */
     p->pAdapter = NULL;
     TR_LOG("DestroyDevice");
+}
+
+static void tritonAbortDeviceCreation(const void *owner)
+{
+    PTRITON_DEVICE p = (PTRITON_DEVICE)owner;
+    /* Failure branches release their nested interfaces first. Completion also
+     * covers factory/instance exceptions before a logical device was returned. */
+    npt_d3d11_wait_backend_completion(&p->backendCompletion);
+    tritonBridgeUnpublish(p);
+    if (p->presentLockInit) {
+        DeleteCriticalSection(&p->presentLock);
+        DeleteCriticalSection(&p->kmCtxLock);
+        p->presentLockInit = FALSE;
+    }
+}
+
+static void tritonProcessRuntime(const void *owner)
+{
+    PTRITON_DEVICE p = (PTRITON_DEVICE)owner;
+    if (p->pUMCallbacks && p->pUMCallbacks->pfnPerformAmortizedProcessingCb)
+        p->pUMCallbacks->pfnPerformAmortizedProcessingCb(p->hRTCoreLayer);
 }
 
 /* ---------- pfnCreateDevice ---------- */
@@ -942,6 +917,10 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
      * true by construction instead of by keeping that list in sync with the
      * struct, and is safe because this is opaque driver-owned storage that
      * nothing reads a pre-existing value out of. */
+    TRITON_DDI_CREATE_SCOPE(p, tritonAbortDeviceCreation, tritonProcessRuntime,
+                            return E_OUTOFMEMORY);
+    /* Reservation rejects duplicate live owners before touching their memory.
+     * There is no failure/callback point between reservation and initialization. */
     memset(p, 0, sizeof(*p));
 
     TR_LOG("CreateDevice: Interface=0x%08x Version=0x%08x Flags=0x%08x",
@@ -981,6 +960,7 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     p->hRTDevice    = pArgs->hRTDevice;
     p->uIfVersion   = pArgs->Interface;
     p->pAdapter     = pAdapter;
+    if (!pArgs->pKTCallbacks) return E_INVALIDARG;
     p->KTCallbacks  = *pArgs->pKTCallbacks;
     p->pDev1          = NULL;
     p->pDev2          = NULL;
@@ -999,6 +979,10 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
      * the same offsets in each, so reading through the 11.0-typed member is
      * correct for every tier tritonCreateDevice accepts. */
     p->pUMCallbacks   = pArgs->p11UMCallbacks;
+    if (!p->pUMCallbacks || !p->pUMCallbacks->pfnPerformAmortizedProcessingCb) {
+        TR_LOG("CreateDevice: required D3D11 housekeeping callback missing");
+        return E_INVALIDARG;
+    }
     p->hKMContext     = NULL;
     p->pfnPresentCb   = NULL;
     p->pfnPresentMpoCb = NULL;
@@ -1086,12 +1070,11 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
         NULL /* pAdapter */, D3D_DRIVER_TYPE_HARDWARE, NULL,
         0 /* Flags */, requestedLevels, requestedLevelCount,
         D3D11_SDK_VERSION,
-        &raw_dev, &p->FeatureLevel, &raw_ctx);
+        &raw_dev, &p->FeatureLevel, &raw_ctx, &p->backendCompletion);
     if (FAILED(hr) || !raw_dev || !raw_ctx) {
         TR_LOG("CreateDevice: npt_d3d11_create_device_internal failed 0x%08lx", hr);
         if (raw_ctx) ID3D11DeviceContext_Release(raw_ctx);
         if (raw_dev) ID3D11Device_Release(raw_dev);
-        tritonBridgeUnpublish(p);
         return FAILED(hr) ? hr : E_FAIL;
     }
     hr = ID3D11Device_QueryInterface(raw_dev, &IID_ID3D11Device1,
@@ -1100,7 +1083,6 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     if (FAILED(hr) || !p->pDev1) {
         TR_LOG("CreateDevice: QI ID3D11Device1 failed 0x%08lx", hr);
         ID3D11DeviceContext_Release(raw_ctx);
-        tritonBridgeUnpublish(p);
         return FAILED(hr) ? hr : E_NOINTERFACE;
     }
     hr = ID3D11DeviceContext_QueryInterface(raw_ctx, &IID_ID3D11DeviceContext1,
@@ -1109,7 +1091,6 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     if (FAILED(hr) || !p->pCtx1) {
         TR_LOG("CreateDevice: QI ID3D11DeviceContext1 failed 0x%08lx", hr);
         ID3D11Device1_Release(p->pDev1); p->pDev1 = NULL;
-        tritonBridgeUnpublish(p);
         return FAILED(hr) ? hr : E_NOINTERFACE;
     }
     TR_LOG("CreateDevice: got Neptune device, feature level 0x%x", p->FeatureLevel);
@@ -1154,6 +1135,7 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
      * the handoff.  Registering only here keeps a failed create leak-free --
      * a partial device is freed with no DestroyDevice. */
     tritonBridgeCommit(p);
+    TRITON_DDI_CREATE_COMMIT();
     return S_OK;
 }
 
@@ -1248,7 +1230,9 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
     switch (pArgs->Type) {
     case D3D11DDICAPS_THREADING: {
         D3D11DDI_THREADING_CAPS *pCaps = (D3D11DDI_THREADING_CAPS *)pArgs->pData;
-        pCaps->Caps = 0; /* no driver-concurrent creates, no commandlists */
+        /* Published DDI bodies serialize mutable metadata; backend callbacks
+         * have independent lifetime and HCONTEXT gates. No command lists. */
+        pCaps->Caps = D3D11DDICAPS_FREETHREADED;
         break;
     }
     case D3D11DDICAPS_SHADER: {

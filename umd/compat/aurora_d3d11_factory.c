@@ -4,9 +4,9 @@
  *
  * The vendored Triton DDI bridge converts D3D11 DDI calls back into D3D11 API
  * calls, so everything beneath it is an ordinary ID3D11Device.  It reaches that
- * device through exactly one extern -- npt_d3d11_create_device_internal, whose
- * signature is D3D11CreateDevice's -- which is why this file is the whole of
- * the backend attachment.
+ * device through npt_d3d11_create_device_internal. The private backend ABI V1
+ * adds an owned completion event to the D3D11CreateDevice arguments so teardown
+ * can wait for actual Vulkan ownership to end before the runtime device dies.
  *
  * TWO TRAPS, both specific to being a UMD rather than an application.
  *
@@ -64,7 +64,7 @@
 typedef HRESULT(WINAPI *PFN_AURORA_D3D11_CREATE_DEVICE)(
     IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
     const D3D_FEATURE_LEVEL *, UINT, UINT,
-    ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+    ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **, HANDLE);
 
 static INIT_ONCE                     g_backendOnce = INIT_ONCE_STATIC_INIT;
 static PFN_AURORA_D3D11_CREATE_DEVICE g_pfnCreateDevice;
@@ -119,9 +119,9 @@ AuroraLoadBackendOnce(PINIT_ONCE once, PVOID param, PVOID *ctx)
     }
 
     g_pfnCreateDevice = (PFN_AURORA_D3D11_CREATE_DEVICE)(void *)
-        GetProcAddress(backend, "D3D11CreateDevice");
+        GetProcAddress(backend, "AuroraD3D11CreateDeviceV1");
     if (g_pfnCreateDevice == NULL) {
-        TR_LOG("backend: %s exports no D3D11CreateDevice", AURORA_DXVK_D3D11_DLL);
+        TR_LOG("backend: %s lacks private completion ABI V1", AURORA_DXVK_D3D11_DLL);
         FreeLibrary(backend);
         return TRUE;
     }
@@ -142,14 +142,42 @@ npt_d3d11_create_device_internal(IDXGIAdapter *pAdapter,
                                  UINT SDKVersion,
                                  ID3D11Device **ppDevice,
                                  D3D_FEATURE_LEVEL *pFeatureLevel,
-                                 ID3D11DeviceContext **ppImmediateContext)
+                                 ID3D11DeviceContext **ppImmediateContext,
+                                 HANDLE *completion)
 {
+    if (!completion) return E_INVALIDARG;
+    *completion = NULL;
     InitOnceExecuteOnce(&g_backendOnce, AuroraLoadBackendOnce, NULL, NULL);
 
     if (g_pfnCreateDevice == NULL)
         return DXGI_ERROR_UNSUPPORTED;
 
+    HANDLE event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!event) return HRESULT_FROM_WIN32(GetLastError());
+    *completion = event;
     return g_pfnCreateDevice(pAdapter, DriverType, Software, Flags,
                              pFeatureLevels, FeatureLevels, SDKVersion,
-                             ppDevice, pFeatureLevel, ppImmediateContext);
+                             ppDevice, pFeatureLevel, ppImmediateContext, event);
+}
+
+/* Synchronous completion of every callback-capable backend member. A diagnostic
+ * timeout never permits returning into runtime-owned memory reclamation. */
+void npt_d3d11_wait_backend_completion(HANDLE *completion)
+{
+    if (!completion || !*completion) return;
+    BOOL diagnosed = FALSE;
+    for (;;) {
+        DWORD wait = WaitForSingleObject(*completion, 1000);
+        if (wait == WAIT_OBJECT_0) break;
+        if (!diagnosed) {
+            TR_LOG("backend completion pending/failed: wait=%lu error=%lu; "
+                   "runtime device retained until real completion", wait,
+                   wait == WAIT_FAILED ? GetLastError() : 0);
+            diagnosed = TRUE;
+        }
+        if (wait == WAIT_FAILED) Sleep(1000);
+    }
+    if (!CloseHandle(*completion))
+        TR_LOG("backend completion handle close failed: %lu", GetLastError());
+    *completion = NULL;
 }

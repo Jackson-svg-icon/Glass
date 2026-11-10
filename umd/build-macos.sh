@@ -255,6 +255,7 @@ triton_sources=(
     "$port/compat/tritonPresent.c"
     "$port/compat/tritonKif.c"
     "$port/compat/tritonBridge.c"
+    "$port/compat/tritonDdiGuard.c"
     "$port/compat/aurora_d3d11_factory.c"
     "$port/compat/npt_log.c"
 )
@@ -307,6 +308,10 @@ grep -Fq '0004-windows-lost-wake-fallback.patch' "$dxvk_umd_manifest" || {
 grep -Fq '0011-wait-for-d3d11-signal-submission.patch' "$dxvk_umd_manifest" || {
     print -u2 'renamed DXVK UMD backend lacks the D3D11 Signal submission gate'
     exit 3
+}
+grep -Fq '0017-umd-private-instance-completion.patch' "$dxvk_umd_manifest" || {
+    print -u2 "DXVK backend lacks private per-device instance/completion ABI"
+    exit 2
 }
 for backend in dxvk_d3d11.dll dxvk_dxgi.dll; do
     [[ -f $dxvk_umd_dir/$backend ]] || {
@@ -436,6 +441,10 @@ for backend in dxvk_d3d11.dll dxvk_dxgi.dll; do
     }
 done
 backend_d3d11=$("$readobj" --coff-exports --coff-imports "$out/dxvk_d3d11.dll")
+print -r -- "$backend_d3d11" | grep -q 'Name: AuroraD3D11CreateDeviceV1$' || {
+    print -u2 "DXVK backend lacks private creation/completion export V1"
+    exit 3
+}
 print -r -- "$backend_d3d11" | grep -q 'Name: D3D11CreateDevice$' || {
     print -u2 "dxvk_d3d11.dll exports no D3D11CreateDevice"
     exit 3
@@ -449,6 +458,10 @@ if print -r -- "$backend_d3d11" | grep -qi 'Name: DXGI[.]DLL$'; then
     exit 3
 fi
 backend_dxgi=$("$readobj" --coff-exports "$out/dxvk_dxgi.dll")
+print -r -- "$backend_dxgi" | grep -q 'Name: AuroraCreateDXGIFactoryForDeviceV1$' || {
+    print -u2 "DXVK backend lacks private factory/completion export V1"
+    exit 3
+}
 print -r -- "$backend_dxgi" | grep -q 'Name: CreateDXGIFactory1$' || {
     print -u2 "dxvk_dxgi.dll exports no CreateDXGIFactory1"
     exit 3

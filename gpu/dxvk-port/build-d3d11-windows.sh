@@ -207,6 +207,12 @@ check_machine_and_exports "$out/bin/${dll_prefix}dxgi.dll" \
 check_machine_and_exports "$out/bin/${dll_prefix}d3d11.dll" \
     D3D11CreateDevice D3D11CreateDeviceAndSwapChain \
     D3D11CoreCreateDevice D3D11On12CreateDevice
+if [[ $variant == umd ]]; then
+    check_machine_and_exports "$out/bin/${dll_prefix}dxgi.dll" \
+        AuroraCreateDXGIFactoryForDeviceV1
+    check_machine_and_exports "$out/bin/${dll_prefix}d3d11.dll" \
+        AuroraD3D11CreateDeviceV1
+fi
 
 for dll in "$out/bin/${dll_prefix}dxgi.dll" "$out/bin/${dll_prefix}d3d11.dll"; do
     imports=$($objdump -p "$dll")

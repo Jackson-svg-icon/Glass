@@ -107,7 +107,15 @@ tritonPresentTakeEventLocked(PTRITON_DEVICE pD)
             return event;
         }
     }
-    return CreateEventW(NULL, FALSE, FALSE, NULL);
+    /* Count checked-out events too: nested calls must not exceed retained
+     * ownership capacity and strand an armed handle on return. */
+    if (pD->presentEventCount >= TRITON_PRESENT_EVENT_POOL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (event) ++pD->presentEventCount;
+    return event;
 }
 
 static void
@@ -121,9 +129,11 @@ tritonPresentReturnEventLocked(PTRITON_DEVICE pD, HANDLE event, BOOL armed)
         pD->presentEventPoolArmed[index] = armed;
     } else if (!armed) {
         CloseHandle(event);
+        --pD->presentEventCount;
     } else {
-        /* A late SetEventOnCompletion must never target a recycled handle. */
-        TR_LOG("present-fence: retaining armed overflow event=%p", event);
+        /* Unreachable when total ownership is bounded before checkout. */
+        TR_LOG("present-fence: invalid armed overflow; preserving owner");
+        for (;;) Sleep(1000);
     }
 }
 
@@ -557,6 +567,8 @@ tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
 static HRESULT APIENTRY
 tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: tritonDxgiPresent entry");
     if (args == NULL)
         return E_INVALIDARG;
@@ -570,6 +582,8 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *args)
 static HRESULT APIENTRY
 tritonDxgiGetGammaCaps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiGetGammaCaps");
     DXGI_GAMMA_CONTROL_CAPABILITIES *caps;
     if (args == NULL || args->pGammaCapabilities == NULL)
@@ -584,6 +598,8 @@ tritonDxgiGetGammaCaps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *args)
 static HRESULT APIENTRY
 tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiSetDisplayMode resource=%p subresource=%u",
            args != NULL ? (void *)(uintptr_t)args->hResource : NULL,
            args != NULL ? (unsigned)args->SubResourceIndex : 0u);
@@ -613,6 +629,8 @@ tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
 static HRESULT APIENTRY
 tritonDxgiSetResourcePriority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiSetResourcePriority");
     (void)args;
     return S_OK;
@@ -621,6 +639,8 @@ tritonDxgiSetResourcePriority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *args)
 static HRESULT APIENTRY
 tritonDxgiQueryResourceResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiQueryResourceResidency");
     if (args == NULL || args->pStatus == NULL)
         return E_INVALIDARG;
@@ -633,6 +653,8 @@ static HRESULT APIENTRY
 tritonDxgiRotateResourceIdentities(
     DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiRotateResourceIdentities count=%u",
            args != NULL ? (unsigned)args->Resources : 0u);
     PTRITON_DEVICE pD;
@@ -781,6 +803,8 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
 static HRESULT APIENTRY
 tritonDxgiBlt(DXGI_DDI_ARG_BLT *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: tritonDxgiBlt entry");
     PTRITON_RESOURCE src;
     if (args == NULL)
@@ -797,6 +821,8 @@ tritonDxgiBlt(DXGI_DDI_ARG_BLT *args)
 static HRESULT APIENTRY
 tritonDxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD;
     PTRITON_RESOURCE resource;
 
@@ -828,6 +854,8 @@ tritonDxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
 static HRESULT APIENTRY
 tritonDxgiBlt1(DXGI_DDI_ARG_BLT1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: tritonDxgiBlt1 entry");
     if (args == NULL)
         return E_INVALIDARG;
@@ -841,6 +869,8 @@ tritonDxgiBlt1(DXGI_DDI_ARG_BLT1 *args)
 static HRESULT APIENTRY
 tritonDxgiOfferResources(DXGI_DDI_ARG_OFFERRESOURCES *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiOfferResources");
     (void)args;
     return S_OK;
@@ -849,6 +879,8 @@ tritonDxgiOfferResources(DXGI_DDI_ARG_OFFERRESOURCES *args)
 static HRESULT APIENTRY
 tritonDxgiReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiReclaimResources");
     if (args == NULL)
         return E_INVALIDARG;
@@ -861,6 +893,8 @@ tritonDxgiReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *args)
 static HRESULT APIENTRY
 tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: tritonDxgiPresent1 entry");
     if (args == NULL || args->SurfacesToPresent == 0 ||
         args->phSurfacesToPresent == NULL)
@@ -876,6 +910,8 @@ static HRESULT APIENTRY
 tritonDxgiCheckPresentDurationSupport(
     DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiCheckPresentDurationSupport requested=%u",
            args != NULL ? (unsigned)args->DesiredPresentDuration : 0u);
     if (args == NULL)
@@ -949,6 +985,8 @@ tritonFillDxgi13(DXGI1_3_DDI_BASE_FUNCTIONS *p)
 static HRESULT APIENTRY
 tritonDxgiOfferResources1(DXGI_DDI_ARG_OFFERRESOURCES1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiOfferResources1");
     /* Offer/reclaim is advisory: this driver never discards offered content,
      * so accepting is both legal and the cheapest correct answer. */
@@ -959,6 +997,8 @@ tritonDxgiOfferResources1(DXGI_DDI_ARG_OFFERRESOURCES1 *args)
 static HRESULT APIENTRY
 tritonDxgiReclaimResources1(DXGI_DDI_ARG_RECLAIMRESOURCES1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiReclaimResources1");
     /* Nothing was discarded, so nothing needs re-creating.  When the runtime
      * supplies a results array it wants per-resource "was it discarded"; all
@@ -974,6 +1014,8 @@ tritonDxgiReclaimResources1(DXGI_DDI_ARG_RECLAIMRESOURCES1 *args)
 static HRESULT APIENTRY
 tritonDxgiTrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiTrimResidencySet");
     /* Residency trimming is a hint; this driver keeps its working set resident
      * through the bridge and has nothing to release on demand. */
@@ -984,6 +1026,8 @@ tritonDxgiTrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
 static HRESULT APIENTRY
 tritonDxgiGetMultiplaneOverlayCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiGetMultiplaneOverlayCaps");
     if (args == NULL || args->VidPnSourceId != 0u)
         return E_INVALIDARG;
@@ -1000,6 +1044,8 @@ static HRESULT APIENTRY
 tritonDxgiGetMultiplaneOverlayGroupCaps(
     DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiGetMultiplaneOverlayGroupCaps");
     if (args == NULL || args->VidPnSourceId != 0u ||
         args->GroupIndex != 0u)
@@ -1020,6 +1066,8 @@ static HRESULT APIENTRY
 tritonDxgiCheckMultiplaneOverlayColorSpaceSupport(
     DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_LOG("DXGI DDI: DxgiCheckMultiplaneOverlayColorSpaceSupport");
     if (args == NULL || args->VidPnSourceId != 0u)
         return E_INVALIDARG;
@@ -1103,6 +1151,8 @@ Done:
 static HRESULT APIENTRY
 tritonDxgiPresentMultiplaneOverlay(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY *plane;
     PTRITON_RESOURCE resource;
 
@@ -1148,6 +1198,8 @@ static HRESULT APIENTRY
 tritonDxgiPresentMultiplaneOverlay1(
     DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
     DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY1 *plane;
     PTRITON_RESOURCE resource;
 

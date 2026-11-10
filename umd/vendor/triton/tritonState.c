@@ -27,6 +27,7 @@ static D3D11_BLEND_OP tritonBlendOp(D3D10_DDI_BLEND_OP o){ return (D3D11_BLEND_O
 SIZE_T APIENTRY
 tritonCalcPrivateBlendStateSize(D3D10DDI_HDEVICE hDev, const D3D11_1_DDI_BLEND_DESC *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_BLENDSTATE);
 }
 
@@ -36,6 +37,7 @@ tritonCreateBlendState(D3D10DDI_HDEVICE hDevice,
                        D3D10DDI_HBLENDSTATE hState,
                        D3D10DDI_HRTBLENDSTATE hRTState)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE     pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_BLENDSTATE s  = (PTRITON_BLENDSTATE)(hState.pDrvPrivate);
     if (!pD || !s) return;
@@ -69,6 +71,7 @@ tritonCreateBlendState(D3D10DDI_HDEVICE hDevice,
 void APIENTRY
 tritonDestroyBlendState(D3D10DDI_HDEVICE hDev, D3D10DDI_HBLENDSTATE hState)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
     PTRITON_BLENDSTATE s = (PTRITON_BLENDSTATE)(hState.pDrvPrivate);
     if (s && s->pState) { ID3D11BlendState1_Release(s->pState); s->pState = NULL; }
 }
@@ -82,6 +85,7 @@ tritonDestroyBlendState(D3D10DDI_HDEVICE hDev, D3D10DDI_HBLENDSTATE hState)
 SIZE_T APIENTRY
 tritonCalcPrivateBlendStateSize_10(D3D10DDI_HDEVICE hDev, const D3D10_1_DDI_BLEND_DESC *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_BLENDSTATE);
 }
 
@@ -91,6 +95,7 @@ tritonCreateBlendState_10(D3D10DDI_HDEVICE hDevice,
                           D3D10DDI_HBLENDSTATE hState,
                           D3D10DDI_HRTBLENDSTATE hRTState)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     D3D11_1_DDI_BLEND_DESC up = {};
     up.AlphaToCoverageEnable  = pArgs->AlphaToCoverageEnable;
     up.IndependentBlendEnable = pArgs->IndependentBlendEnable;
@@ -117,6 +122,8 @@ tritonSetBlendState(D3D10DDI_HDEVICE hDevice,
                     const FLOAT BlendFactor[4],
                     UINT SampleMask)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     PTRITON_BLENDSTATE s = (PTRITON_BLENDSTATE)(hState.pDrvPrivate);
@@ -129,6 +136,7 @@ tritonSetBlendState(D3D10DDI_HDEVICE hDevice,
 SIZE_T APIENTRY
 tritonCalcPrivateDepthStencilStateSize(D3D10DDI_HDEVICE hDev, const D3D10_DDI_DEPTH_STENCIL_DESC *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_DEPTHSTENCILSTATE);
 }
 
@@ -138,6 +146,7 @@ tritonCreateDepthStencilState(D3D10DDI_HDEVICE hDevice,
                               D3D10DDI_HDEPTHSTENCILSTATE hState,
                               D3D10DDI_HRTDEPTHSTENCILSTATE hRTState)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE             pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_DEPTHSTENCILSTATE  s  = (PTRITON_DEPTHSTENCILSTATE)(hState.pDrvPrivate);
     if (!pD || !s) return;
@@ -183,6 +192,7 @@ tritonCreateDepthStencilState(D3D10DDI_HDEVICE hDevice,
 void APIENTRY
 tritonDestroyDepthStencilState(D3D10DDI_HDEVICE hDev, D3D10DDI_HDEPTHSTENCILSTATE hState)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
     PTRITON_DEPTHSTENCILSTATE s = (PTRITON_DEPTHSTENCILSTATE)(hState.pDrvPrivate);
     if (s && s->pState) { ID3D11DepthStencilState_Release(s->pState); s->pState = NULL; }
 }
@@ -192,6 +202,8 @@ tritonSetDepthStencilState(D3D10DDI_HDEVICE hDevice,
                            D3D10DDI_HDEPTHSTENCILSTATE hState,
                            UINT StencilRef)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     PTRITON_DEPTHSTENCILSTATE s = (PTRITON_DEPTHSTENCILSTATE)(hState.pDrvPrivate);
@@ -204,6 +216,7 @@ tritonSetDepthStencilState(D3D10DDI_HDEVICE hDevice,
 SIZE_T APIENTRY
 tritonCalcPrivateRasterizerStateSize(D3D10DDI_HDEVICE hDev, const D3D11_1_DDI_RASTERIZER_DESC *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_RASTERIZERSTATE);
 }
 
@@ -213,6 +226,7 @@ tritonCreateRasterizerState(D3D10DDI_HDEVICE hDevice,
                             D3D10DDI_HRASTERIZERSTATE hState,
                             D3D10DDI_HRTRASTERIZERSTATE hRTState)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE          pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RASTERIZERSTATE s  = (PTRITON_RASTERIZERSTATE)(hState.pDrvPrivate);
     if (!pD || !s) return;
@@ -241,6 +255,7 @@ tritonCreateRasterizerState(D3D10DDI_HDEVICE hDevice,
 void APIENTRY
 tritonDestroyRasterizerState(D3D10DDI_HDEVICE hDev, D3D10DDI_HRASTERIZERSTATE hState)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
     PTRITON_RASTERIZERSTATE s = (PTRITON_RASTERIZERSTATE)(hState.pDrvPrivate);
     if (s && s->pState) { ID3D11RasterizerState1_Release(s->pState); s->pState = NULL; }
 }
@@ -251,6 +266,7 @@ tritonDestroyRasterizerState(D3D10DDI_HDEVICE hDev, D3D10DDI_HRASTERIZERSTATE hS
 SIZE_T APIENTRY
 tritonCalcPrivateRasterizerStateSize_10(D3D10DDI_HDEVICE hDev, const D3D10_DDI_RASTERIZER_DESC *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_RASTERIZERSTATE);
 }
 
@@ -260,6 +276,7 @@ tritonCreateRasterizerState_10(D3D10DDI_HDEVICE hDevice,
                                D3D10DDI_HRASTERIZERSTATE hState,
                                D3D10DDI_HRTRASTERIZERSTATE hRTState)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     D3D11_1_DDI_RASTERIZER_DESC up = {};
     up.FillMode              = pArgs->FillMode;
     up.CullMode              = pArgs->CullMode;
@@ -278,6 +295,8 @@ tritonCreateRasterizerState_10(D3D10DDI_HDEVICE hDevice,
 void APIENTRY
 tritonSetRasterizerState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRASTERIZERSTATE hState)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     PTRITON_RASTERIZERSTATE s = (PTRITON_RASTERIZERSTATE)(hState.pDrvPrivate);
@@ -295,6 +314,7 @@ SIZE_T APIENTRY
 tritonCalcPrivateRasterizerStateSize_WDDM2_0(D3D10DDI_HDEVICE hDev,
                                              const D3DWDDM2_0DDI_RASTERIZER_DESC *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_RASTERIZERSTATE);
 }
 
@@ -304,6 +324,7 @@ tritonCreateRasterizerState_WDDM2_0(D3D10DDI_HDEVICE hDevice,
                                     D3D10DDI_HRASTERIZERSTATE hState,
                                     D3D10DDI_HRTRASTERIZERSTATE hRTState)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE          pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RASTERIZERSTATE s  = (PTRITON_RASTERIZERSTATE)(hState.pDrvPrivate);
     if (!pD || !s) return;
@@ -360,6 +381,7 @@ tritonCreateRasterizerState_WDDM2_0(D3D10DDI_HDEVICE hDevice,
 SIZE_T APIENTRY
 tritonCalcPrivateSamplerSize(D3D10DDI_HDEVICE hDev, const D3D10_DDI_SAMPLER_DESC *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_SAMPLER);
 }
 
@@ -369,6 +391,7 @@ tritonCreateSampler(D3D10DDI_HDEVICE hDevice,
                     D3D10DDI_HSAMPLER hState,
                     D3D10DDI_HRTSAMPLER hRTState)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE  pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SAMPLER s  = (PTRITON_SAMPLER)(hState.pDrvPrivate);
     if (!pD || !s) return;
@@ -399,6 +422,7 @@ tritonCreateSampler(D3D10DDI_HDEVICE hDevice,
 void APIENTRY
 tritonDestroySampler(D3D10DDI_HDEVICE hDev, D3D10DDI_HSAMPLER hState)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
     PTRITON_SAMPLER s = (PTRITON_SAMPLER)(hState.pDrvPrivate);
     if (s && s->pState) { ID3D11SamplerState_Release(s->pState); s->pState = NULL; }
 }
@@ -407,6 +431,8 @@ void APIENTRY
 tritonPsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT Start, UINT NumSamplers,
                     const D3D10DDI_HSAMPLER *phSamplers)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11SamplerState *aS[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
@@ -424,6 +450,8 @@ void APIENTRY
 tritonVsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT Start, UINT NumSamplers,
                     const D3D10DDI_HSAMPLER *phSamplers)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11SamplerState *aS[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
@@ -442,6 +470,8 @@ void APIENTRY                                                                  \
 triton ## stage ## SetSamplers(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,              \
                                const D3D10DDI_HSAMPLER *ph)                               \
 {                                                                                         \
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return); \
+    TRITON_DDI_PROGRESS(); \
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);            \
     if (!pD) return;                                                                      \
     ID3D11SamplerState *a[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};                    \
@@ -463,6 +493,7 @@ TR_SAMPLER_SETTER(Cs, CSSetSamplers)
 SIZE_T APIENTRY
 tritonCalcPrivateElementLayoutSize(D3D10DDI_HDEVICE hDev, const D3D10DDIARG_CREATEELEMENTLAYOUT *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_ELEMENTLAYOUT);
 }
 
@@ -472,6 +503,7 @@ tritonCreateElementLayout(D3D10DDI_HDEVICE hDevice,
                           D3D10DDI_HELEMENTLAYOUT hLayout,
                           D3D10DDI_HRTELEMENTLAYOUT hRTLayout)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE        pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_ELEMENTLAYOUT e  = (PTRITON_ELEMENTLAYOUT)(hLayout.pDrvPrivate);
     if (!e) return;
@@ -497,10 +529,17 @@ void tritonUnbindReconVs(PTRITON_DEVICE pD);
 void APIENTRY
 tritonDestroyElementLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMENTLAYOUT hLayout)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE        pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_ELEMENTLAYOUT e  = (PTRITON_ELEMENTLAYOUT)(hLayout.pDrvPrivate);
     if (!e) return;
-    if (pD && pD->pCurrentLayout == e) pD->pCurrentLayout = NULL;
+    if (pD && pD->pCurrentLayout == e) {
+        pD->pCurrentLayout = NULL;
+        tritonUnbindReconVs(pD);
+        ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, NULL);
+    } else if (pD && e->pReconVS && pD->pBoundReconVS == e->pReconVS) {
+        tritonUnbindReconVs(pD);
+    }
     if (e->pLayout)   { ID3D11InputLayout_Release(e->pLayout); e->pLayout = NULL; }
     if (e->pReconVS)  { ID3D11VertexShader_Release(e->pReconVS); e->pReconVS = NULL; }
     if (e->pElements) { HeapFree(GetProcessHeap(), 0, e->pElements); e->pElements = NULL; }
@@ -511,6 +550,8 @@ tritonDestroyElementLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMENTLAYOUT hLa
 void APIENTRY
 tritonIaSetInputLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMENTLAYOUT hLayout)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE        pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_ELEMENTLAYOUT e  = (PTRITON_ELEMENTLAYOUT)(hLayout.pDrvPrivate);
     if (!pD) return;
@@ -538,6 +579,8 @@ void APIENTRY
 tritonSetViewports(D3D10DDI_HDEVICE hDevice, UINT NumViewports, UINT ClearViewports,
                    const D3D10_DDI_VIEWPORT *pViewports)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     (void)ClearViewports;
@@ -558,6 +601,8 @@ void APIENTRY
 tritonSetScissorRects(D3D10DDI_HDEVICE hDevice, UINT NumRects, UINT ClearRects,
                       const D3D10_DDI_RECT *pRects)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     (void)ClearRects;
@@ -575,6 +620,8 @@ tritonSetScissorRects(D3D10DDI_HDEVICE hDevice, UINT NumRects, UINT ClearRects,
 void APIENTRY
 tritonIaSetTopology(D3D10DDI_HDEVICE hDevice, D3D10_DDI_PRIMITIVE_TOPOLOGY Topology)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     /* The runtime may pass UNDEFINED during teardown; D3D11 rejects it. */
@@ -589,6 +636,8 @@ tritonIaSetVertexBuffers(D3D10DDI_HDEVICE hDevice, UINT StartSlot, UINT NumBuffe
                          const D3D10DDI_HRESOURCE *phBuffers,
                          const UINT *pStrides, const UINT *pOffsets)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11Buffer *aBuf[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
@@ -607,6 +656,8 @@ void APIENTRY
 tritonIaSetIndexBuffer(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuffer,
                        DXGI_FORMAT Format, UINT Offset)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuffer.pDrvPrivate);
     if (!pD) return;
@@ -619,6 +670,8 @@ tritonIaSetIndexBuffer(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuffer,
 void APIENTRY
 tritonDraw(D3D10DDI_HDEVICE hDevice, UINT VertexCount, UINT StartVertexLocation)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_Draw(pD->pCtx1, VertexCount, StartVertexLocation);
@@ -628,6 +681,8 @@ void APIENTRY
 tritonDrawIndexed(D3D10DDI_HDEVICE hDevice, UINT IndexCount,
                   UINT StartIndexLocation, INT BaseVertexLocation)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_DrawIndexed(pD->pCtx1, IndexCount, StartIndexLocation, BaseVertexLocation);
@@ -638,6 +693,8 @@ tritonDrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
                     UINT InstanceCount, UINT StartVertexLocation,
                     UINT StartInstanceLocation)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_DrawInstanced(pD->pCtx1, VertexCountPerInstance, InstanceCount,
@@ -649,6 +706,8 @@ tritonDrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance,
                            UINT InstanceCount, UINT StartIndexLocation,
                            INT BaseVertexLocation, UINT StartInstanceLocation)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_DrawIndexedInstanced(pD->pCtx1, IndexCountPerInstance, InstanceCount,
@@ -659,6 +718,8 @@ tritonDrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance,
 void APIENTRY
 tritonDrawAuto(D3D10DDI_HDEVICE hDevice)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_DrawAuto(pD->pCtx1);
@@ -668,6 +729,8 @@ void APIENTRY
 tritonDrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
                             D3D10DDI_HRESOURCE hBuf, UINT Offset)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
     if (!pD || !r || !r->pResource) return;
@@ -679,6 +742,8 @@ void APIENTRY
 tritonDrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
                                    D3D10DDI_HRESOURCE hBuf, UINT Offset)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
     if (!pD || !r || !r->pResource) return;
@@ -689,6 +754,8 @@ tritonDrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
 void APIENTRY
 tritonDispatch(D3D10DDI_HDEVICE hDevice, UINT X, UINT Y, UINT Z)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_Dispatch(pD->pCtx1, X, Y, Z);
@@ -698,6 +765,8 @@ void APIENTRY
 tritonDispatchIndirect(D3D10DDI_HDEVICE hDevice,
                        D3D10DDI_HRESOURCE hBuf, UINT Offset)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
     if (!pD || !r || !r->pResource) return;
@@ -711,6 +780,8 @@ void APIENTRY
 tritonSoSetTargets(D3D10DDI_HDEVICE hDevice, UINT NumBuffers, UINT ClearTargets,
                    const D3D10DDI_HRESOURCE *phBuffers, const UINT *pOffsets)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     /* ClearTargets is a hint: how many trailing slots beyond NumBuffers
@@ -735,6 +806,8 @@ tritonSoSetTargets(D3D10DDI_HDEVICE hDevice, UINT NumBuffers, UINT ClearTargets,
 void APIENTRY
 tritonSetResourceMinLOD(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes, FLOAT MinLOD)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hRes.pDrvPrivate);
     if (!pD || !r || !r->pResource) return;

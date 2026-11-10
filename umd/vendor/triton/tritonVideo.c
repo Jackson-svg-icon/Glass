@@ -24,6 +24,8 @@ typedef struct TRITON_VIDEO_PROCESSOR_ENUM {
 static void APIENTRY tritonVideoGetDecoderProfileCount(
     D3D10DDI_HDEVICE hDevice, UINT *count)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     if (count)
         *count = 0;
@@ -32,6 +34,8 @@ static void APIENTRY tritonVideoGetDecoderProfileCount(
 static void APIENTRY tritonVideoGetDecoderProfile(
     D3D10DDI_HDEVICE hDevice, UINT index, GUID *profile)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)index;
     if (profile)
@@ -42,6 +46,8 @@ static void APIENTRY tritonVideoCheckDecoderFormat(
     D3D10DDI_HDEVICE hDevice, const GUID *profile, DXGI_FORMAT format,
     BOOL *supported)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)profile;
     (void)format;
@@ -53,6 +59,8 @@ static void APIENTRY tritonVideoGetDecoderConfigCount(
     D3D10DDI_HDEVICE hDevice,
     const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT *count)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)desc;
     if (count)
@@ -64,6 +72,8 @@ static void APIENTRY tritonVideoGetDecoderConfig(
     const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT index,
     D3D11_1DDI_VIDEO_DECODER_CONFIG *config)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)desc;
     (void)index;
@@ -75,6 +85,8 @@ static void APIENTRY tritonVideoGetDecoderBufferTypeCount(
     D3D10DDI_HDEVICE hDevice,
     const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT *count)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)desc;
     if (count)
@@ -86,6 +98,8 @@ static void APIENTRY tritonVideoGetDecoderBufferInfo(
     const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT index,
     D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO *info)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)desc;
     (void)index;
@@ -97,6 +111,8 @@ static SIZE_T APIENTRY tritonVideoCalcDecoderSize(
     D3D10DDI_HDEVICE hDevice,
     const D3D11_1DDIARG_CREATEVIDEODECODER *args)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return 0);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)args;
     return 0;
@@ -107,6 +123,8 @@ static HRESULT APIENTRY tritonVideoCreateDecoder(
     const D3D11_1DDIARG_CREATEVIDEODECODER *args,
     D3D11_1DDI_HDECODE hDecoder, D3D11_1DDI_HRTDECODE hRuntimeDecoder)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)args;
     (void)hDecoder;
@@ -117,6 +135,8 @@ static HRESULT APIENTRY tritonVideoCreateDecoder(
 static void APIENTRY tritonVideoDestroyDecoder(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hDecoder;
 }
@@ -125,6 +145,8 @@ static HRESULT APIENTRY tritonVideoDecoderExtension(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder,
     const D3D11_1DDIARG_VIDEODECODEREXTENSION *args)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hDecoder;
     (void)args;
@@ -135,6 +157,8 @@ static HRESULT APIENTRY tritonVideoDecoderBeginFrame(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder,
     const D3D11_1DDIARG_VIDEODECODERBEGINFRAME *args)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hDecoder;
     (void)args;
@@ -144,6 +168,8 @@ static HRESULT APIENTRY tritonVideoDecoderBeginFrame(
 static void APIENTRY tritonVideoDecoderEndFrame(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hDecoder;
 }
@@ -152,6 +178,8 @@ static HRESULT APIENTRY tritonVideoDecoderSubmitBuffers(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder,
     UINT bufferCount, const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *buffers)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hDecoder;
     (void)bufferCount;
@@ -163,6 +191,8 @@ static SIZE_T APIENTRY tritonVideoCalcProcessorEnumSize(
     D3D10DDI_HDEVICE hDevice,
     const D3D11_1DDIARG_CREATEVIDEOPROCESSORENUM *args)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return 0);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)args;
     return sizeof(TRITON_VIDEO_PROCESSOR_ENUM);
@@ -174,6 +204,8 @@ static HRESULT APIENTRY tritonVideoCreateProcessorEnum(
     D3D11_1DDI_HVIDEOPROCESSORENUM hEnum,
     D3D11_1DDI_HRTVIDEOPROCESSORENUM hRuntimeEnum)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hRuntimeEnum;
     if (!args || !hEnum.pDrvPrivate)
@@ -185,6 +217,8 @@ static HRESULT APIENTRY tritonVideoCreateProcessorEnum(
 static void APIENTRY tritonVideoDestroyProcessorEnum(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSORENUM hEnum)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     if (hEnum.pDrvPrivate)
         ((TRITON_VIDEO_PROCESSOR_ENUM *)hEnum.pDrvPrivate)->marker = 0;
@@ -194,6 +228,8 @@ static void APIENTRY tritonVideoCheckProcessorFormat(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSORENUM hEnum,
     DXGI_FORMAT format, UINT *flags)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hEnum;
     (void)format;
@@ -205,6 +241,8 @@ static void APIENTRY tritonVideoGetProcessorCaps(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSORENUM hEnum,
     D3D11_1DDI_VIDEO_PROCESSOR_CAPS *caps)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hEnum;
     if (caps)
@@ -215,6 +253,8 @@ static void APIENTRY tritonVideoGetRateConversionCaps(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSORENUM hEnum,
     UINT index, D3D11_1DDI_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS *caps)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hEnum;
     (void)index;
@@ -227,6 +267,8 @@ static void APIENTRY tritonVideoGetCustomRate(
     UINT rateIndex, UINT customRateIndex,
     D3D11_1DDI_VIDEO_PROCESSOR_CUSTOM_RATE *rate)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hEnum;
     (void)rateIndex;
@@ -240,6 +282,8 @@ static void APIENTRY tritonVideoGetFilterRange(
     D3D11_1DDI_VIDEO_PROCESSOR_FILTER filter,
     D3D11_1DDI_VIDEO_PROCESSOR_FILTER_RANGE *range)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hEnum;
     (void)filter;
@@ -251,6 +295,8 @@ static SIZE_T APIENTRY tritonVideoCalcProcessorSize(
     D3D10DDI_HDEVICE hDevice,
     const D3D11_1DDIARG_CREATEVIDEOPROCESSOR *args)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return 0);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)args;
     return 0;
@@ -262,6 +308,8 @@ static HRESULT APIENTRY tritonVideoCreateProcessor(
     D3D11_1DDI_HVIDEOPROCESSOR hProcessor,
     D3D11_1DDI_HRTVIDEOPROCESSOR hRuntimeProcessor)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)args;
     (void)hProcessor;
@@ -272,6 +320,8 @@ static HRESULT APIENTRY tritonVideoCreateProcessor(
 static void APIENTRY tritonVideoDestroyProcessor(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcessor)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hProcessor;
 }
@@ -311,6 +361,8 @@ static void APIENTRY tritonVideoCheckProcessorFormatConversion(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSORENUM hEnum,
     D3DWDDM2_0DDI_CHECK_VIDEO_PROCESSOR_FORMAT_CONVERSION *conversion)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     (void)hEnum;
     if (conversion)
@@ -322,6 +374,8 @@ static void APIENTRY tritonVideoQueryCapabilities(
     D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY query,
     UINT dataSize, void *data)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice;
     if (!data)
         return;
@@ -366,6 +420,7 @@ HRESULT APIENTRY tritonRetrieveSubObject(
     D3D10DDI_HDEVICE hDevice, UINT32 subDeviceId, SIZE_T paramSize,
     void *params, SIZE_T outputParamSize, void *outputParams)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return E_FAIL);
     (void)hDevice;
 
     TR_LOG("VIDEO_SUBOBJECT id=%u param_size=%zu output_size=%zu",

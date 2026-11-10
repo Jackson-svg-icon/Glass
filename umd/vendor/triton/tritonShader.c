@@ -75,6 +75,7 @@ static HRESULT tritonShaderCreateNative(PTRITON_DEVICE pD, TRITON_SHADER_KIND k,
 SIZE_T APIENTRY
 tritonCalcPrivateShaderSize(D3D10DDI_HDEVICE hDev, const UINT *pTokens, const VOID *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_SHADER);
 }
 
@@ -85,6 +86,7 @@ tritonCalcPrivateShaderSize(D3D10DDI_HDEVICE hDev, const UINT *pTokens, const VO
 SIZE_T APIENTRY
 tritonCalcPrivateTessellationShaderSize(D3D10DDI_HDEVICE hDev, const UINT *pTokens, const VOID *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_SHADER);
 }
 
@@ -186,12 +188,14 @@ void APIENTRY
 tritonCreateVertexShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode,
                          D3D10DDI_HSHADER h, D3D10DDI_HRTSHADER hRT, const VOID *pSigs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     tritonCreateShaderCommon(hDevice, TRITON_SHADER_VS, pCode, h, hRT, pSigs);
 }
 void APIENTRY
 tritonCreatePixelShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode,
                         D3D10DDI_HSHADER h, D3D10DDI_HRTSHADER hRT, const VOID *pSigs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     tritonCreateShaderCommon(hDevice, TRITON_SHADER_PS, pCode, h, hRT, pSigs);
 }
 
@@ -199,6 +203,7 @@ void APIENTRY
 tritonCreateGeometryShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode,
                            D3D10DDI_HSHADER h, D3D10DDI_HRTSHADER hRT, const VOID *pSigs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     tritonCreateShaderCommon(hDevice, TRITON_SHADER_GS, pCode, h, hRT, pSigs);
 }
 
@@ -206,6 +211,7 @@ void APIENTRY
 tritonCreateHullShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode,
                       D3D10DDI_HSHADER h, D3D10DDI_HRTSHADER hRT, const VOID *pSigs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     tritonCreateShaderCommon(hDevice, TRITON_SHADER_HS, pCode, h, hRT, pSigs);
 }
 
@@ -213,6 +219,7 @@ void APIENTRY
 tritonCreateDomainShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode,
                          D3D10DDI_HSHADER h, D3D10DDI_HRTSHADER hRT, const VOID *pSigs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     tritonCreateShaderCommon(hDevice, TRITON_SHADER_DS, pCode, h, hRT, pSigs);
 }
 
@@ -220,16 +227,23 @@ void APIENTRY
 tritonCreateComputeShader(D3D10DDI_HDEVICE hDevice, const UINT *pCode,
                           D3D10DDI_HSHADER h, D3D10DDI_HRTSHADER hRT)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     tritonCreateShaderCommon(hDevice, TRITON_SHADER_CS, pCode, h, hRT, NULL);
 }
 
 void APIENTRY
 tritonDestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!s) return;
-    if (pD && pD->pCurrentVS == s) pD->pCurrentVS = NULL;
+    if (pD && pD->pCurrentVS == s) {
+        pD->pCurrentVS = NULL;
+        pD->pBoundReconVS = NULL;
+        /* Metadata must not remain bound after the runtime frees this block. */
+        ID3D11DeviceContext1_VSSetShader(pD->pCtx1, NULL, NULL, 0);
+    }
     if (s->u.pDeviceChild) { ID3D11DeviceChild_Release(s->u.pDeviceChild); s->u.pDeviceChild = NULL; }
     if (s->pBytecode)      { HeapFree(GetProcessHeap(), 0, s->pBytecode);  s->pBytecode = NULL; }
     s->cbBytecode = 0;
@@ -238,6 +252,8 @@ tritonDestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 void APIENTRY
 tritonVsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!pD) return;
@@ -251,6 +267,8 @@ tritonVsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 void APIENTRY
 tritonPsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!pD) return;
@@ -261,6 +279,8 @@ tritonPsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 void APIENTRY
 tritonGsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!pD) return;
@@ -271,6 +291,8 @@ tritonGsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 void APIENTRY
 tritonHsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!pD) return;
@@ -281,6 +303,8 @@ tritonHsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 void APIENTRY
 tritonDsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!pD) return;
@@ -291,6 +315,8 @@ tritonDsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 void APIENTRY
 tritonCsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!pD) return;
@@ -457,6 +483,7 @@ static const TritonDxbcSig *tritonDxbcFindSig(const TritonDxbcSig *p, UINT cnt,
 SIZE_T APIENTRY
 tritonCalcPrivateGSWithSOSize(D3D10DDI_HDEVICE hDev, const VOID *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_SHADER);
 }
 
@@ -467,6 +494,7 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
                         D3D10DDI_HRTSHADER hRTShader,
                         const VOID *pSigsRaw)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
     if (!pD || !s) return;
@@ -810,6 +838,8 @@ HRESULT APIENTRY
 tritonRetrieveShaderComment(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADER hShader,
                             WCHAR *pBuffer, SIZE_T *pCharacterCount)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return E_FAIL);
+    TRITON_DDI_PROGRESS();
     TR_STUB("RetrieveShaderComment (DXBC passthrough; no driver commentary)");
     if (pCharacterCount && *pCharacterCount > 0 && pBuffer)
         pBuffer[0] = L'\0';
