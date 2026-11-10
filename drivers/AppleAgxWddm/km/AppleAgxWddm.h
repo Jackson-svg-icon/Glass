@@ -4649,6 +4649,12 @@ NTSTATUS AgxwDescribeAllocation(
 NTSTATUS AgxwOpenAllocation(
     _In_ HANDLE hDevice,
     _In_ CONST DXGKARG_OPENALLOCATION *pOpenAllocation);
+
+NTSTATUS AgxwQueryAllocationInfo(
+    PAGXW_ADAPTER Adapter,
+    HANDLE DeviceHandle,
+    const struct agxw_allocation_info *Query,
+    struct agxw_allocation_info *Info);
 NTSTATUS AgxwCloseAllocation(
     _In_ HANDLE hDevice,
     _In_ CONST DXGKARG_CLOSEALLOCATION *pCloseAllocation);

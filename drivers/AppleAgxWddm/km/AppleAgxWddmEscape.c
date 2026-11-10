@@ -24,15 +24,17 @@
  * AppleAgxWddm -- DxgkDdiEscape.
  *
  * Pure device-property reads with no WDDM equivalent: GET_PARAMS, GET_TIME
- * and GET_POOL (CONTRACT.md SS8). On the G17 render adapter GET_PARAMS is the
+ * and GET_POOL, plus device-scoped QUERY_ALLOCATION metadata (CONTRACT.md
+ * SS8). On the G17 render adapter GET_PARAMS is the
  * 616-byte record of core/agxw_g17_params.c and GET_POOL is refused (no
  * backing pool on the aperture-only path; the D3DKMT winsys never asks).
  *
  * The rule this file exists to enforce is that nothing which allocates, binds,
  * submits or synchronises may pass through here. Those all have real WDDM
  * entry points, and routing them through an escape would rebuild the
- * two-allocator split this whole driver exists to remove. If a third op ever
- * looks necessary, that is evidence the WDDM mapping is wrong somewhere else.
+ * two-allocator split this whole driver exists to remove. QUERY_ALLOCATION
+ * holds a Dxgkrnl handle reference only long enough to copy immutable plan
+ * metadata; it creates no object and exposes no address or kernel handle.
  *
  * PROOF LEVEL: compiles against the pinned WDK; never executed.
  */
@@ -114,6 +116,30 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
     payload = (void *)(header + 1);
 
     switch (local.op) {
+    case AGXW_ESC_QUERY_ALLOCATION:
+    {
+        struct agxw_allocation_info query;
+        struct agxw_allocation_info info = {0};
+        PAGXW_DEVICE device = (PAGXW_DEVICE)Escape->hDevice;
+        NTSTATUS status;
+        RtlCopyMemory(&query, payload, sizeof(query));
+        /* Clear output fields even for a malformed input. Keep identity
+         * fields available to diagnose a refused request, without leaking
+         * any metadata from a failed lookup. */
+        ((struct agxw_allocation_info *)payload)->flags = 0u;
+        ((struct agxw_allocation_info *)payload)->requested_size = 0u;
+        ((struct agxw_allocation_info *)payload)->allocation_size = 0u;
+        AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
+        if (device == NULL || Escape->Flags.Value != 0u ||
+            Escape->hContext != NULL || device->Magic != AGXW_DEVICE_MAGIC ||
+            device->Adapter != Adapter) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        status = AgxwQueryAllocationInfo(Adapter, Escape->hDevice, &query, &info);
+        if (!NT_SUCCESS(status))
+            return status;
+        return AgxwEscapeWriteReply(header, payload, &info, sizeof(info));
+    }
     case AGXW_ESC_GET_PARAMS:
         /*
          * SEAM: fill `payload` from agxkmd_t6020_params, the same portable core

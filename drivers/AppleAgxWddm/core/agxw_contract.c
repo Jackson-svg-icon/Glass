@@ -976,6 +976,9 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
     case AGXW_ESC_GET_POOL:
         required = (uint32_t)sizeof(struct agxw_escape_pool);
         break;
+    case AGXW_ESC_QUERY_ALLOCATION:
+        required = (uint32_t)sizeof(struct agxw_allocation_info);
+        break;
     default:
         return -1;
     }

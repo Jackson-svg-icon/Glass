@@ -65,7 +65,7 @@ I am guessing, you know it.
 | 4 | Context/queue | One `D3DKMTCreateDevice` per AGX VM. `CreateContextVirtual` per AGX queue. 1 node (index 0), 3D+compute. `usc_exec_base` in context `pPrivateDriverData`. §5. |
 | 5 | **Sync** | Monitored fences. `WaitForSynchronizationObjectFromCpu` takes the fence+value array you need. **`FenceValueCPUVirtualAddress` is available** — you get lock-free reads. `D3DKMTShareObjects` works. §6. |
 | 6 | Submission | `SubmitCommand` with `Commands` = a GPU VA you wrote yourself. AGX cmdbuf blob passed **verbatim** in `pPrivateDriverData`. **No allocation list, no patch locations.** Not `SubmitCommandToHwQueue` in v0.1. §7. |
-| 7 | Escapes | Two only: `GET_PARAMS`, `GET_TIME`. Header struct in §8. Everything else goes through real WDDM. |
+| 7 | Escapes | Read-only `GET_PARAMS`, `GET_TIME`, `GET_POOL`, and device-scoped `QUERY_ALLOCATION`. Header struct in §8. Object creation, binding and submission go through real WDDM. |
 
 **Answer 3 and 5 are the ones you asked for first, and they are DECIDED, not provisional.**
 
@@ -1340,7 +1340,9 @@ AGX Event channel (MEASURED `completion.c:289-415`).
 
 ## 8. Escapes
 
-Two. Both are pure device-property reads with no WDDM equivalent.
+Read-only queries with no corresponding WDDM metadata interface. The first
+three are adapter properties; allocation metadata additionally requires the
+caller's device and an allocation opened on it.
 
 ```c
 #define AGXW_ESCAPE_MAGIC   0x45584741u  /* 'AGXE' LE */
@@ -1349,7 +1351,10 @@ Two. Both are pure device-property reads with no WDDM equivalent.
 enum agxw_escape_op {
     AGXW_ESC_GET_PARAMS = 0,  /* == DRM_IOCTL_ASAHI_GET_PARAMS */
     AGXW_ESC_GET_TIME   = 1,  /* == DRM_IOCTL_ASAHI_GET_TIME */
-    AGXW_ESC_OP_COUNT
+    AGXW_ESC_GET_POOL   = 2,  /* advisory backing-pool budget */
+    /* 3 is reserved for VM_STATUS and remains unsupported. */
+    AGXW_ESC_QUERY_ALLOCATION = 4,
+    AGXW_ESC_OP_COUNT = 5
 };
 
 /* Header of D3DKMT_ESCAPE::pPrivateDriverData. The payload follows inline;
@@ -1389,9 +1394,34 @@ Call with `D3DKMT_ESCAPE{ hAdapter, hDevice = 0, Type = D3DKMT_ESCAPE_DRIVERPRIV
 pPrivateDriverData, PrivateDriverDataSize }` (MEASURED `d3dkmthk.h`
 `_D3DKMT_ESCAPE`). `hDevice` and `hContext` are optional and unused.
 
-**Nothing else will ever be added to this enum without a contract-version bump
-and a written justification.** If you find yourself wanting a third escape,
-that is a signal I got the mapping wrong somewhere — tell me.
+**`AGXW_ESC_GET_POOL`** — `struct agxw_escape_pool`, 32 bytes. Reports
+advisory free/total backing-pool pages; G17's aperture-only path has no AGBP
+and refuses this query. This is not an allocation or residency guarantee.
+
+**`AGXW_ESC_QUERY_ALLOCATION`** — added by J813 candidate 0.19.22.0.
+`struct agxw_allocation_info`, 32 bytes: version 1, struct_size 32, a 32-bit
+process-local allocation handle, output flags, requested_size and
+allocation_size (the latter two 64-bit). Output fields must be zero on input.
+Issue on the importing/borrowing device with zero escape flags and no
+context. The KMD uses `DxgkCbAcquireHandleData` with `DeviceSpecific=1`,
+requires the returned OpenAllocation record to match the caller's device,
+adapter and exact runtime handle, and copies its immutable allocation plan
+while referenced and under the memory lock. A null/stale/foreign open,
+destroy-pending allocation, or malformed geometry fails closed. Every
+acquired reference is released before return; no addresses are exposed.
+
+This fills a metadata trust gap: a shared resource's user-mode private blob
+is a claim by its creator, while the importing process needs authoritative
+KMD geometry before sizing its CPU/GPU mappings. It creates no object and
+does not change the allocation's rights, residency or G17 sharing guards.
+Current G17 still refuses creating shared/primary allocation plans. The
+runtime-device Mesa bridge must also route device escapes through
+`pfnEscapeCb`; forwarding its sentinel through raw gdi32 is invalid.
+
+The additive op preserves escape header version 1 and the established op 4
+wire contract in G17 Mesa; an older KMD continues to reject the unknown op.
+Changing an existing payload or its meaning requires an ABI-version change.
+Future escapes require a written justification and exact payload validation.
 
 ---
 

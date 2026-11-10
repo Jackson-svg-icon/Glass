@@ -3877,8 +3877,33 @@ enum agxw_escape_op {
      * cannot be backed (measured: leased 59839/65536, DWM's 2nd 3024x1964
      * create fails E_INVALIDARG and it tears down its device). */
     AGXW_ESC_GET_POOL = 2,   /* payload: struct agxw_escape_pool */
-    AGXW_ESC_OP_COUNT = 3
+    /* Op 3 is reserved for VM_STATUS; it is not implemented or admitted. */
+    AGXW_ESC_QUERY_ALLOCATION = 4, /* payload: struct agxw_allocation_info */
+    AGXW_ESC_OP_COUNT = 5
 };
+
+/* Device-scoped, read-only metadata for an allocation opened by the caller.
+ * This is the wire contract consumed by G17 Mesa's allocation-info v1.
+ * The handle is a process-local D3DKMT_HANDLE, never a kernel pointer.
+ * Output geometry and flags come from the KMD's immutable allocation plan,
+ * not the sharer's untrusted private allocation blob. Output fields are MBZ
+ * on input. No mapping, residency or permission is granted by this query. */
+#define AGXW_ALLOCATION_INFO_VERSION 1u
+struct agxw_allocation_info {
+    uint32_t version;
+    uint32_t struct_size;
+    uint32_t allocation;
+    uint32_t flags;
+    uint64_t requested_size;
+    uint64_t allocation_size;
+};
+_Static_assert(sizeof(struct agxw_allocation_info) == 32, "allocation_info.size");
+_Static_assert(offsetof(struct agxw_allocation_info, version) == 0, "allocation_info.version");
+_Static_assert(offsetof(struct agxw_allocation_info, struct_size) == 4, "allocation_info.struct_size");
+_Static_assert(offsetof(struct agxw_allocation_info, allocation) == 8, "allocation_info.allocation");
+_Static_assert(offsetof(struct agxw_allocation_info, flags) == 12, "allocation_info.flags");
+_Static_assert(offsetof(struct agxw_allocation_info, requested_size) == 16, "allocation_info.requested_size");
+_Static_assert(offsetof(struct agxw_allocation_info, allocation_size) == 24, "allocation_info.allocation_size");
 
 /* Free/total are in pool pages of page_size bytes. cached/noncached are the
  * two zones; a scanout donor must come from the noncached zone, so the client

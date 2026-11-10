@@ -13632,6 +13632,83 @@ NTSTATUS AgxwOpenAllocation(
     return status;
 }
 
+/* Resolve the caller's runtime handle through Dxgkrnl, including its
+ * device-specific OpenAllocation data. AcquireHandleData pins that data
+ * until ReleaseHandleData; do not substitute a raw handle cast, an allocation
+ * list scan, or GetHandleData without the lifetime reference. Both callbacks
+ * remain on the invoking Escape DDI thread (also required for GPU-PV).
+ * The memory lock serializes identity/plan reads with our close/destroy path;
+ * the callback reference is acquired and released outside that lock. */
+NTSTATUS AgxwQueryAllocationInfo(
+    PAGXW_ADAPTER Adapter,
+    HANDLE DeviceHandle,
+    const struct agxw_allocation_info *Query,
+    struct agxw_allocation_info *Info)
+{
+    PAGXW_DEVICE device = (PAGXW_DEVICE)DeviceHandle;
+    AGXW_OPEN_ALLOCATION *open;
+    AGXW_ALLOCATION *allocation;
+    DXGKARGCB_GETHANDLEDATA get = {0};
+    DXGKARG_RELEASE_HANDLE release_handle = NULL;
+    DXGKARGCB_RELEASEHANDLEDATA release = {0};
+    NTSTATUS status = STATUS_INVALID_HANDLE;
+
+    if (Info == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Info, sizeof(*Info));
+    if (Adapter == NULL || device == NULL || Query == NULL ||
+        device->Magic != AGXW_DEVICE_MAGIC || device->Adapter != Adapter ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        Query->version != AGXW_ALLOCATION_INFO_VERSION ||
+        Query->struct_size != sizeof(*Query) || Query->allocation == 0u ||
+        Query->flags != 0u || Query->requested_size != 0u ||
+        Query->allocation_size != 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!AgxwMemoryAdapterReady(Adapter) ||
+        Adapter->DxgkInterfaceSize < RTL_SIZEOF_THROUGH_FIELD(
+            DXGKRNL_INTERFACE, DxgkCbReleaseHandleData) ||
+        Adapter->DxgkInterface.DxgkCbAcquireHandleData == NULL ||
+        Adapter->DxgkInterface.DxgkCbReleaseHandleData == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    get.hObject = Query->allocation;
+    get.Type = DXGK_HANDLE_ALLOCATION;
+    get.Flags.DeviceSpecific = 1;
+    open = (AGXW_OPEN_ALLOCATION *)
+        Adapter->DxgkInterface.DxgkCbAcquireHandleData(&get, &release_handle);
+    if (release_handle != NULL) {
+        AgxwMemoryLock(Adapter);
+        if (open != NULL && open->Magic == AGXW_OPEN_ALLOCATION_MAGIC &&
+            open->Adapter == Adapter && open->Device == device &&
+            open->RuntimeAllocation == Query->allocation &&
+            device->Magic == AGXW_DEVICE_MAGIC && device->Adapter == Adapter &&
+            device->OpenAllocationCount != 0u && AgxwMemoryAdapterReady(Adapter)) {
+            allocation = open->Allocation;
+            if (AgxwAllocationValid(allocation, Adapter) &&
+                allocation->OpenCount != 0u && !allocation->DestroyPending &&
+                allocation->Plan.requested_size != 0u &&
+                allocation->Plan.allocation_size >= allocation->Plan.requested_size &&
+                (allocation->Plan.allocation_size & AGXW_WDDM_LARGE_PAGE_MASK) == 0u &&
+                (allocation->Plan.flags & ~AGXW_ALLOC_FLAGS_ALL) == 0u) {
+                Info->version = AGXW_ALLOCATION_INFO_VERSION;
+                Info->struct_size = sizeof(*Info);
+                Info->allocation = Query->allocation;
+                Info->flags = allocation->Plan.flags;
+                Info->requested_size = allocation->Plan.requested_size;
+                Info->allocation_size = allocation->Plan.allocation_size;
+                status = STATUS_SUCCESS;
+            }
+        }
+        AgxwMemoryUnlock(Adapter);
+        release.ReleaseHandle = release_handle;
+        release.Type = DXGK_HANDLE_ALLOCATION;
+        Adapter->DxgkInterface.DxgkCbReleaseHandleData(release);
+    }
+    return status;
+}
+
 _Use_decl_annotations_
 static NTSTATUS AgxwCloseAllocationSingle(
     HANDLE hDevice, const DXGKARG_CLOSEALLOCATION *pCloseAllocation)
