@@ -321,7 +321,11 @@ struct agxw_g17_job_postmortem {
     struct agxw_g17_stopped_regs live;
 };
 
-/* One generation of the repeated job (items 51-58). */
+/* One generation of the repeated job (items 51-58). 0.19.21.0
+ * (FAILURE-MODES-g17-compute.md O): a ring of the last 64 render
+ * generations. Generation g's record is slot (g - 1) % 64, taken when g is
+ * begun (g - 64 retired long before: one generation is in flight at a time);
+ * compute keeps none. Generations run to 0xffffff, as Linux. */
 #define AGXW_G17_JOB_GENERATIONS 64u
 struct agxw_g17_job_generation {
     uint32_t generation;
@@ -452,7 +456,7 @@ struct agxw_g17_job {
     uint8_t descriptor_template[0x8000];
     uint8_t scene_template[0x80];
     uint32_t generation;
-    uint32_t generation_count;
+    uint32_t generation_count; /* valid slots of the ring: min(newest begun, 64) */
     struct agxw_g17_job_generation generations[AGXW_G17_JOB_GENERATIONS];
     struct agxw_g17_job_postmortem postmortem;
     uint8_t rgba[AGXW_G17_TRIANGLE_BYTES];
@@ -528,6 +532,13 @@ enum agxw_g17_job_service_result {
     AGXW_G17_JOB_SERVICE_PENDING = 1, /* still running */
     AGXW_G17_JOB_SERVICE_RETIRED = 2  /* the in-flight generation retired; *tag set */
 };
+
+/* 0.19.21.0 (FAILURE-MODES-g17-compute.md F118): render generation
+ * `generation`'s record while it is in the ring (slot (generation - 1) % 64
+ * still holds it), else NULL (0, not yet begun, or overwritten 64 later).
+ * Reads only. */
+const struct agxw_g17_job_generation *agxw_g17_job_generation_record(const struct agxw_g17_job *job,
+                                                                     uint32_t generation);
 
 /* Linux J813 known answers (spec 5.1). */
 extern const uint8_t agxw_g17_triangle_bundle_sha256[32];

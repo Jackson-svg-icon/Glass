@@ -1833,9 +1833,31 @@ static uint64_t now(const struct agxw_g17_job *j)
     return j->boot->ops.counter ? j->boot->ops.counter(j->boot->ops.context) : 0u;
 }
 
+/* 0.19.21.0 (FAILURE-MODES-g17-compute.md O): generation g's record is slot
+ * (g - 1) % 64, a pure function of g. Generations are begun in order (1 at
+ * open, then each one after the previous retired), so the slot's previous
+ * occupant, g - 64, retired long before (F113); the slot is zeroed first so
+ * nothing of it survives (F117). */
+static uint32_t generation_slot(uint32_t generation)
+{
+    return (generation - 1u) % AGXW_G17_JOB_GENERATIONS;
+}
+
+const struct agxw_g17_job_generation *agxw_g17_job_generation_record(const struct agxw_g17_job *j,
+                                                                     uint32_t generation)
+{
+    const struct agxw_g17_job_generation *g;
+    if (j == NULL || generation == 0u)
+        return NULL;
+    g = &j->generations[generation_slot(generation)];
+    return g->generation == generation ? g : NULL;
+}
+
 static struct agxw_g17_job_generation *begin_generation(struct agxw_g17_job *j, uint32_t generation)
 {
-    struct agxw_g17_job_generation *g = &j->generations[j->generation_count++];
+    struct agxw_g17_job_generation *g = &j->generations[generation_slot(generation)];
+    if (j->generation_count < AGXW_G17_JOB_GENERATIONS)
+        j->generation_count++;
     memset(g, 0, sizeof(*g));
     g->generation = generation;
     g->tib_blocks = (uint32_t)j->parameters.tib_blocks; /* a command's is set once applied */
@@ -1970,9 +1992,10 @@ static int split_ready(struct agxw_g17_job *j, uint64_t *ta_end)
     return 1;
 }
 
+/* The render generation in flight's record: the slot begin chose (F116). */
 static struct agxw_g17_job_generation *inflight(struct agxw_g17_job *j)
 {
-    return &j->generations[j->generation_count - 1u];
+    return &j->generations[generation_slot(j->inflight_generation)];
 }
 
 /* Items 72-74: fail closed with the full evidence; the session is terminal. */
@@ -2034,9 +2057,9 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         enter(j, AGXW_G17_JOB_STAGE_DRAW_POLL);
         return 0;
     }
+    /* 0.19.21.0: no record cap (the ring, F113); the 24-bit cap stays (F123). */
     if (!j->published || !j->succeeded || j->faulted || j->boot == NULL || !j->boot->running ||
-        j->boot->faulted || j->generation >= GENERATION_MAX ||
-        j->generation_count >= AGXW_G17_JOB_GENERATIONS || j->inflight_generation != 0u)
+        j->boot->faulted || j->generation >= GENERATION_MAX || j->inflight_generation != 0u)
         return AGXW_G17_JOB_ERR_STATE;
     /* Item 90: every generation runs in the VM TTBAT[context] names (after a
      * hand-off, the new owner's); and the first one after a hand-off needs
@@ -3148,7 +3171,7 @@ int agxw_g17_job_handoff_ready(struct agxw_g17_job *j)
 {
     if (j == NULL || j->boot == NULL || !j->published || !j->external_vm || !j->succeeded ||
         j->faulted || j->inflight_generation != 0u || j->generation == 0u ||
-        j->generation >= GENERATION_MAX || j->generation_count >= AGXW_G17_JOB_GENERATIONS ||
+        j->generation >= GENERATION_MAX || /* 0.19.21.0: no record cap (F127) */
         !j->boot->running || j->boot->faulted || j->boot->roles[0].crashed ||
         j->boot->roles[1].crashed)
         return 0;
