@@ -347,3 +347,88 @@ Not provable offline: dxgkrnl's real ordering. Can DestroyDevice run between
 the restart and the next poll (F110)? Does a DMA_COMPLETED for a fence older
 than the reset get ignored or bugcheck? The km parts are mirrored in
 `integration/agx-wddm-g17-compute-km/e2e.c`, not built.
+
+## O. The generation ring (0.19.21.0, written before the code)
+
+Step 5's ring (design note j813-g17-step5-frame-params-design.md section 4,
+"E4"; checkpoint-3 plan KMD gap 3, "port Linux ring reuse up to 0xffffff").
+Until 0.19.20.0 a job keeps one record per render generation in
+`generations[AGXW_G17_JOB_GENERATIONS]` (64) and refuses the 65th submit
+(`agxw_g17_job_submit`, and `agxw_g17_job_handoff_ready` refuses a hand-off
+at the cap). One graph exists per boot (item 90), so every device and process
+of a boot shares those 64 generations. A compositor that draws every frame
+would be refused after about a second.
+
+The records are KMD memory only. The firmware never reads them. What the
+firmware does see is already a set of rings, ported from Linux but never run
+past generation 64 on the host or on hardware, because the cap stopped every
+run first:
+
+- the SKSM entry slot `generation & 255` (render queues 10/11 and queue 12),
+  checked for zero only while `generation < 256`;
+- the pointer items `1 + 3(g - 1) + i` modulo 0x500, checked for zero only
+  while the index is below 0x500. The inner head `(1 + 3g) % 0x500` first
+  wraps at generation 427;
+- the shared outer ring of 256 records. A render takes 2 records and a
+  compute 1 (2 for the install), so the outer ring wraps at a generation that
+  depends on the mix.
+
+Linux numbers render and compute generations 1..0xffffff
+(`MAX_GRAPHICS_GENERATION`) and stops there. It has no per-generation record
+cap.
+
+The change: render generation g's record lives in slot `(g - 1) % 64`.
+`generation_count` becomes the number of valid slots, `min(newest begun, 64)`.
+The 64 cap goes from submit and from `handoff_ready`. The 0xffffff cap stays.
+Compute keeps no records (F102). The persisted `AgxwG17JobGenerations` keeps
+its layout and length (`generation_count` records from slot 0). It becomes a
+ring, read by generation.
+
+"E2E" names a case in `integration/agx-wddm-g17-ring`. That suite runs the
+production job core against the job suite's firmware model, with the
+miniport mirrored as in compute-km. The cases go past generation 64 several
+times, with render and compute mixed. "Hardware" means only a boot can
+prove it.
+
+### O1. Reuse against the firmware
+
+| # | Failure | Consequence | Check | E2E |
+|---|---|---|---|---|
+| F113 | A slot is reused while its generation is still outstanding on the firmware. | Its record is overwritten while service still writes into it, so polls, counters and status of two generations mix. | Generation g begins only after `retired(j, g - 1)` with nothing in flight (the existing submit gate), so g - 64 retired 63 generations earlier. The slot is chosen from g itself, never from a counter. | `ring_long_mixed`: the model faults any doorbell before the previous generation completed, and each record is checked when its generation retires |
+| F114 | The firmware rings that were never run past 64 break when they wrap: an SKSM slot reused at g >= 256 refused as busy (or a pre-dirtied slot admitted below 256); the pointer ring at absolute index 0x500; the inner head compared without the modulo; the outer ring at 256. | Busy refusals (terminal from the pending queue), a timeout, or the firmware reading a stale record. | As Linux: zero checks only below 256 / 0x500, heads modulo 0x500, outer index modulo 256, for queues 10/11 and 12. The model computes the heads with `agxw_g17_graphics_pointer_head` (until now it used `1 + 3g` and so could not see a wrap). | `ring_long_mixed` (render past generations 256, 427 and 512; compute past 427; several outer wraps); Hardware |
+| F115 | The model wraps where the firmware does not, or the reverse (POINTERS +0x60 = 0x500 is the ring length the KMD gives the firmware; the consumer words are assumed to wrap with it, as Linux's completion check assumes). | Offline pass, hardware hang at generation 427. | Linux's `graphics_pointer_head` is the reference. No boot on either OS has passed generation 64. The first boot that does records the generations used. | Hardware |
+
+### O2. Records, readers and evidence
+
+| # | Failure | Consequence | Check | E2E |
+|---|---|---|---|---|
+| F116 | Service, failure or retirement writes the record of the wrong generation: `inflight(j)` from `generation_count - 1`, which stays at 63 after the first wrap. | Generation 65's polls, counters and status land in generation 64's slot. Generation 65's own record is never finished. | `inflight(j)` is slot `(inflight_generation - 1) % 64`, the same slot begin chose. Every record carries its generation, and a record whose generation differs from the one being serviced is never written. | `ring_long_mixed` (each record at retirement: generation, status 0, polls, draw < done counter, tib) |
+| F117 | A reused slot keeps fields of its previous occupant (done_counter, polls, split fields, GPC words, tib). | A reader takes an unfinished generation for a finished one, or reads a field from 64 generations earlier. | `begin_generation` zeroes the slot before filling it (as today). | `ring_tdr_across_wrap`: the in-flight generation in a reused slot shows done_counter 0 and nothing of g - 64 |
+| F118 | A reader of the persisted window assumes index i holds generation i + 1, or orders by index. | Generation 65's fault is reported as generation 1's, and the window looks out of order. | The value keeps its layout. Each record names its generation, and slot `(g - 1) % 64` is a pure function of it. The decoder (`decode-ddi-journal.py --registry`) decodes `AgxwG17JobGenerations`, orders by generation, checks the slot rule for every record, reports the window [oldest, newest], and marks a record with status 0 and no done counter as unfinished. | `ring_long_mixed`, `ring_fault_after_wrap`, `ring_tdr_across_wrap` (decoder verdicts) |
+| F119 | The per-generation TIB line (F107) names a slot, or disagrees with the record after a wrap. | Stage 1 regressions are tied to the wrong generation. | The line carries the generation number (detail bits 63:32). While a generation is in the window, its record's tib_blocks equals the line's. | `ring_long_mixed` (tib 0 and 4 alternate across wraps; every TIB line is matched against the decoded window) |
+| F120 | The compute evidence (F78, `retained[]`) or a render refusal's record is wrong past 64 generations or across an outer-ring wrap. A refusal consumes a slot. | Misleading receipts, or a refused submit that eats a record. | The evidence carries generation numbers (the last retired render generation, the compute generation) and the outer head modulo 256, never a slot. A refusal writes no record: `generation_count`, the window and every slot are byte-identical across it. | `ring_long_mixed`: a tib-8 render refusal and a 92-byte compute refusal after several wraps; the persisted record names render generation > 64 |
+| F121 | Compute generations take render slots (F102), or a compute retirement ends the render's newest record. | Render records lost, and the window has fewer render generations than it should. | Compute never calls begin, inflight or end. The slots move only with render generations. | `ring_long_mixed` (the window holds only render generations; a render record is unchanged by the computes after it) |
+| F122 | The BINDING line (A12) packs the job generation and the generations used in 20 bits each. | Past 1,048,575 generations (about 4.9 h at 60 frames/s) both wrap modulo 2^20, and a reader mis-attributes the device's binding. | Not changed here (it is a journal format change). SERVICE/OK, JOB_SUBMIT, TIB and the refusal record carry 32 bits. Open. | none (documented) |
+
+### O3. Counters
+
+| # | Failure | Consequence | Check | E2E |
+|---|---|---|---|---|
+| F123 | The 24-bit generation runs out (0xffffff, Linux's limit): a 0x1000000th generation is encoded, its stamp `g * 0x100` overflows u32, or the refusal is not clean. | Stamp collision with generation 0, or a fault. | Render: submit refuses at `generation >= 0xffffff` with ERR_STATE before any write (the session stays). Compute: session admit EBUSY. At 60 single-generation frames per second this takes 77.7 h, and a compositor with several generations per frame gets there sooner. The only way on is a reboot (one graph per boot). Open: how the firmware handles a stamp that wraps is unknown, so no wrap is attempted. | `ring_generation_cap` (white-box fast-forward of the job and the model to generation 0xfffffd, then three generations and the refusal) |
+| F124 | `generation_count` or a record index overflows, or `generation_count` stops being the number of valid slots. | Persisting reads past the array, or persists stale slots. | `generation_count = min(g, 64)`, set at begin. The record count is bounded by the generation. The persisted size stays `generation_count * sizeof(record)`, at most 64 records. | `ring_long_mixed`, `ring_generation_cap` |
+
+### O4. Faults, TDR and hand-off across a wrap
+
+| # | Failure | Consequence | Check | E2E |
+|---|---|---|---|---|
+| F125 | A GPU fault in a generation past 64 is recorded in the wrong slot, or not at all. | The persisted window names the wrong generation as faulted. | `inflight_failed` ends `inflight(j)`, slot `(g - 1) % 64`, with the job result. | `ring_fault_after_wrap` (a recovery report at generation 131: slot 2 holds 131, ERR_FIRMWARE; slots 3..63 hold 67..127; device lost) |
+| F126 | A TDR during the first generation that reuses a slot (N6 with a render): the in-flight record is left half-written or looks finished. | A hardware TDR receipt shows generation 129 as completed. | The in-flight record stays as begun (status 0, done counter 0). N6 applies: the TDR pass loses the adapter, and nothing is reported or published after the reset. | `ring_tdr_across_wrap` (generation 129 hangs; TDR at 2 s) |
+| F127 | A hand-off after the cap generation: `handoff_ready` still refuses at 64 records, or the rebind and scrub touch the records. | The next device's open is refused (BUSY, item 90) once a boot has drawn 64 generations: a second app, or a DWM restart, never draws. | The cap goes from `handoff_ready` too. The scrub and rebind leave the records, and the next device's first generation continues both the numbering and the slots. | `ring_handoff_after_wrap` (device A draws 70 generations, scrub, rebind, device B draws 70 more) |
+| F128 | The job suite's "cap" case and its mutant still expect the refusal at 65. | A suite red for the intended change. | The case becomes "ring": generation 65 retires into slot 0, slot 1 still holds generation 2, the post-mortem field after the array is untouched, and the session is hand-off ready. Its mutant becomes an unwrapped slot index. | job suite `ring` |
+
+### O5. Not provable offline
+
+- The firmware 25G76 rings past generation 64: SKSM slot reuse at 256, the
+  pointer ring at 427, outer records after many wraps (F114, F115).
+- Behaviour at the 24-bit limit beyond the clean refusal (F123).
+- That a WDDM client survives the reboot that F123 eventually needs.
