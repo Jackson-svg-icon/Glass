@@ -9,10 +9,14 @@
  *   SetRootPageTable-> AgxwG17RenderSetRootLocked: TTBAT[ctx] = (VidMm's root
  *                      twin, empty root) through the boot session's handoff
  *                      lock (publish, or replace for a slot this VM owns).
- *   SubmitCommand-  -> AgxwG17RenderSubmitLocked: one drm_asahi RENDER command
- *   Virtual            per DMA buffer; the VM's first submit opens a job
- *                      session over a 42/42 mapper configured on that root,
- *                      then every submit is agxw_g17_job_submit(tag = fence).
+ *   SubmitCommand-  -> AgxwG17RenderSubmitLocked: one drm_asahi RENDER or
+ *   Virtual            COMPUTE command per DMA buffer; the VM's first render
+ *                      opens a job session over a 42/42 mapper configured on
+ *                      that root, then every render is agxw_g17_job_submit and
+ *                      every compute agxw_g17_job_submit_compute (tag = fence),
+ *                      one generation in flight per job, in fence order. A
+ *                      compute is checked before it queues and refused before
+ *                      the VM has a render job (FAILURE-MODES-g17-compute.md N).
  *   2 ms poll       -> AgxwG17RenderService: agxw_g17_job_service per VM in
  *                      flight; fences are reported in submission order, with
  *                      no driver lock held, through AgxwCompletionNotifyScheduler.
@@ -66,7 +70,9 @@ typedef struct _AGXW_G17R_PENDING_SUBMIT {
     UINT Fence;
     uint32_t Bytes;
     /* 0.19.18.0: the header and context, so a refusal at publication keeps
-     * the bytes the KMD received (FAILURE-MODES-refusal-evidence.md C6). */
+     * the bytes the KMD received (FAILURE-MODES-refusal-evidence.md C6).
+     * 0.19.20.0: Header.cmd_type routes the publication to render or compute
+     * (FAILURE-MODES-g17-compute.md F73). */
     struct ntasi_kmd_uapi_cmd_header Header;
     ULONG ContextId;
     uint8_t Payload[AGXW_G17R_PAYLOAD_MAX];
@@ -189,7 +195,13 @@ typedef struct _AGXW_G17R_STATE {
     LONG RefusalAttempts;               /* FlushOwner: record writes tried */
     /* L2: AgxwG17PersistRefusedPayload (driver key) at start: keep the bytes. */
     BOOLEAN PersistRefusedPayload;
+    /* 0.19.20.0 (FAILURE-MODES-g17-compute.md F107, DeviceLock): the job whose
+     * render generations the TIB lines follow, and the tib its last one
+     * encoded (AGXW_G17R_TIB_NONE before its first). */
+    const struct agxw_g17_job *TibJob;
+    uint32_t LastTib;
 } AGXW_G17R_STATE;
+#define AGXW_G17R_TIB_NONE 0xffffu
 
 static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER Adapter)
 {
@@ -281,21 +293,23 @@ static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Jo
 
 #define AGXW_G17R_REFUSAL_ATTEMPTS 4
 
-/* DeviceLock held: the job's command check refused (`Vm->Job->refusal`).
- * Account it in the ledger (the boot's first is kept whole, the rest are
- * counted), journal the REFUSAL line after the caller's own, and arm the
- * flush. No registry access here (P1). */
-static VOID AgxwG17rNoteRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
-                                USHORT Ddi, uint32_t Site,
-                                const struct ntasi_kmd_uapi_cmd_header *Header,
-                                const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId)
+/* DeviceLock held: a command check refused, with `Evidence` (the job's
+ * `refusal`, or a compute refusal the miniport made itself: framing, or no
+ * render job yet). Account it in the ledger (the boot's first is kept whole,
+ * the rest are counted), journal the REFUSAL line after the caller's own,
+ * and arm the flush. No registry access here (P1). */
+static VOID AgxwG17rNoteEvidence(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
+                                 USHORT Ddi, uint32_t Site,
+                                 const struct ntasi_kmd_uapi_cmd_header *Header,
+                                 const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId,
+                                 const struct agxw_g17_job_refusal *Evidence)
 {
     struct agxw_g17_refusal_origin origin;
     struct agxw_g17_refusal_note note;
     uint32_t n = 0u;
 
-    if (Vm->Job == NULL || Vm->Job->refusal.status == 0)
-        return; /* C3: not the command check */
+    if (Evidence == NULL || Evidence->status == 0)
+        return; /* C3: not a command check */
     /* C1, L1: exactly the bytes received, header first. */
     if (Header != NULL && Bytes <= AGXW_G17R_PAYLOAD_MAX && (Bytes == 0u || Payload != NULL))
     {
@@ -306,7 +320,7 @@ static VOID AgxwG17rNoteRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULO
     }
     RtlZeroMemory(&origin, sizeof(origin));
     origin.site = Site;
-    origin.generation = Vm->Job->generation;
+    origin.generation = Vm->Job != NULL ? Vm->Job->generation : 0u;
     origin.fence = Fence;
     origin.vm_slot = Slot;
     origin.ttbat_context = Vm->Context;
@@ -318,8 +332,8 @@ static VOID AgxwG17rNoteRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULO
     origin.process_ordinal = AgxwProcessOrdinalLocked(St->Adapter, Vm->Process); /* K1 */
     origin.owner_pid = (uint64_t)(ULONG_PTR)AgxwProcessOwnerPidLocked(St->Adapter, Vm->Process);
     origin.interrupt_time = KeQueryInterruptTime();
-    agxw_g17_refusal_account(&St->Refusals, n != 0u ? St->RefusalCommand : NULL, n,
-                             &Vm->Job->refusal, &origin, &note);
+    agxw_g17_refusal_account(&St->Refusals, n != 0u ? St->RefusalCommand : NULL, n, Evidence,
+                             &origin, &note);
     if (note.journal)
         AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_REFUSAL, note.status, note.where, note.detail);
     (VOID)InterlockedExchange(&St->RefusalCountValue, (LONG)note.count);
@@ -331,6 +345,113 @@ static VOID AgxwG17rNoteRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULO
     (VOID)InterlockedExchange(&St->RefusalCountPending, 1);
     (VOID)InterlockedExchange(&St->JournalUrgent, 1);
     AgxwG17rRequestFlush(St);
+}
+
+/* The job's own command check refused (`Vm->Job->refusal`). */
+static VOID AgxwG17rNoteRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
+                                USHORT Ddi, uint32_t Site,
+                                const struct ntasi_kmd_uapi_cmd_header *Header,
+                                const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId)
+{
+    if (Vm->Job == NULL)
+        return;
+    AgxwG17rNoteEvidence(St, Vm, Slot, Ddi, Site, Header, Payload, Bytes, Fence, ContextId,
+                         &Vm->Job->refusal);
+}
+
+/* 0.19.20.0 (FAILURE-MODES-g17-compute.md F69-F71): a COMPUTE the miniport
+ * refused itself (framing, or no render job yet), with the compute evidence
+ * the job core would have made. `Words` = the header's barriers and size
+ * (framing), else 0. */
+static VOID AgxwG17rNoteComputeRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
+                                       const struct ntasi_kmd_uapi_cmd_header *Header,
+                                       const void *Payload, uint32_t Bytes, UINT Fence,
+                                       ULONG ContextId, uint32_t Step, int32_t Result,
+                                       int32_t Status)
+{
+    struct agxw_g17_job_refusal evidence;
+
+    RtlZeroMemory(&evidence, sizeof(evidence));
+    agxw_g17_job_compute_evidence(Vm->Job, Payload, Bytes, Step, Result, Status, &evidence);
+    if (Step == AGXW_G17_JOB_COMPUTE_STEP_FRAMING && Header != NULL)
+        evidence.command[3] = (uint64_t)Header->vdm_barrier | ((uint64_t)Header->cdm_barrier << 16) |
+                              ((uint64_t)Header->size << 32);
+    AgxwG17rNoteEvidence(St, Vm, Slot, AGXW_G17_DDI_SUBMIT, AGXW_G17_REFUSAL_SITE_SUBMIT, Header,
+                         Payload, Bytes, Fence, ContextId, &evidence);
+}
+
+/* F107, DeviceLock held, after a render generation was published: one TIB
+ * line when its tib_blocks differs from the job's previous generation (and
+ * for the job's first), so a hardware journal names the tib per generation. */
+static VOID AgxwG17rNoteTib(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot)
+{
+    const struct agxw_g17_job *job = Vm->Job;
+    uint32_t tib, previous;
+
+    if (job == NULL || job->inflight_generation == 0u)
+        return;
+    tib = (uint32_t)job->parameters.tib_blocks;
+    previous = St->TibJob == job ? St->LastTib : AGXW_G17R_TIB_NONE;
+    if (previous == tib)
+        return;
+    St->TibJob = job;
+    St->LastTib = tib;
+    AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_TIB, STATUS_SUCCESS,
+                   AGXW_G17R_WHERE(Slot, Vm->Context, 0),
+                   ((ULONGLONG)job->inflight_generation << 32) | ((ULONGLONG)(previous & 0xffffu) << 16) |
+                       (tib & 0xffffu));
+}
+
+/* 0.19.20.0 (FAILURE-MODES-g17-compute.md N2, F84), the job's read_physical:
+ * the compute stream words at `Physical`, which the job translated through
+ * the client VM after the translator proved the range readable. The same
+ * bounded cached alias as the DMA-buffer fetch (AppleAgxWddmSubmit.c
+ * AgxwSubmitReadPhysical): the UMD writes the stream through its cached Lock2
+ * mapping, so a physical MmCopyMemory alias could miss dirty lines. Called
+ * under DeviceLock at PASSIVE (submit, service). */
+static int AgxwG17rReadPhysical(void *Context, uint64_t Physical, void *Out, uint32_t Bytes)
+{
+    typedef struct _AGXW_G17R_READ_MDL {
+        MDL Mdl;
+        PFN_NUMBER Pfn[AGXW_G17R_PAGE / PAGE_SIZE];
+    } AGXW_G17R_READ_MDL;
+    AGXW_G17R_READ_MDL read;
+    PMDL mdl = &read.Mdl;
+    PPFN_NUMBER pfns;
+    const uint64_t mask = PAGE_SIZE - 1u;
+    uint64_t base;
+    SIZE_T offset;
+    ULONG pages;
+    PVOID mapped;
+
+    AGXW_UNUSED(Context);
+    if (Out == NULL || Bytes == 0u || Bytes > AGXW_G17_JOB_COMPUTE_STREAM_DISPATCH ||
+        KeGetCurrentIrql() > APC_LEVEL || Physical == 0u || Physical >= (UINT64_C(1) << 48) ||
+        (Physical & (AGXW_G17R_PAGE - 1u)) + Bytes > AGXW_G17R_PAGE)
+        return -1;
+    offset = (SIZE_T)(Physical & mask);
+    pages = (ULONG)((offset + Bytes + PAGE_SIZE - 1u) >> PAGE_SHIFT);
+    if (pages == 0u || pages > AGXW_G17R_PAGE / PAGE_SIZE)
+        return -1;
+    base = Physical & ~mask;
+    RtlZeroMemory(&read, sizeof(read));
+    MmInitializeMdl(mdl, NULL, (SIZE_T)pages * PAGE_SIZE);
+    pfns = MmGetMdlPfnArray(mdl);
+    if (pfns == NULL)
+        return -1;
+    for (ULONG page = 0u; page < pages; page++)
+        pfns[page] = (PFN_NUMBER)((base + (uint64_t)page * PAGE_SIZE) >> PAGE_SHIFT);
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    mapped = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE,
+                                          NormalPagePriority | MdlMappingNoExecute);
+    if (mapped == NULL)
+        return -1;
+    KeFlushIoBuffers(mdl, FALSE, TRUE);
+    KeMemoryBarrier();
+    RtlCopyMemory(Out, (const uint8_t *)mapped + offset, Bytes);
+    KeMemoryBarrier();
+    MmUnmapLockedPages(mapped, mdl);
+    return 0;
 }
 
 /* PASSIVE, FlushOwner, no driver lock (P1): the boot's first refused command,
@@ -955,6 +1076,9 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
         ExFreePoolWithTag(st, AGXW_G17R_TAG); /* not yet reachable */
         return STATUS_INVALID_DEVICE_STATE;
     }
+    /* 0.19.20.0: the compute stream-word check reads client memory (N2). */
+    st->JobOps.read_physical = AgxwG17rReadPhysical;
+    st->LastTib = AGXW_G17R_TIB_NONE;
     st->IdleServiceMs = 16u;
     st->RequireReservation = TRUE;
     {
@@ -1588,15 +1712,18 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     return STATUS_SUCCESS;
 }
 
-/* Publish one generation. Returns STATUS_SUCCESS, a refusal (nothing written),
- * or a terminal failure (the session faulted; *Lost set). `Header` and
- * `ContextId` are the command's, for refusal evidence only. */
+/* Publish one generation, render or compute by the header's type (F73: the
+ * pending queue keeps the header). Returns STATUS_SUCCESS, a refusal
+ * (nothing written; a compute's ENOTSUPP class is STATUS_NOT_SUPPORTED), or
+ * a terminal failure (the session faulted; *Lost set). `Header` and
+ * `ContextId` are the command's, for routing and refusal evidence. */
 static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
                                 const struct ntasi_kmd_uapi_cmd_header *Header,
                                 const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId,
                                 BOOLEAN *Lost)
 {
     ULONG where = AGXW_G17R_WHERE(Slot, Vm->Context, 0);
+    const BOOLEAN compute = Header != NULL && Header->cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE;
     int result;
 
     *Lost = FALSE;
@@ -1611,7 +1738,8 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT,
                                      AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))
         return STATUS_INVALID_PARAMETER;
-    result = agxw_g17_job_submit(Vm->Job, Payload, Bytes, Fence, NULL);
+    result = compute ? agxw_g17_job_submit_compute(Vm->Job, Payload, Bytes, Fence)
+                     : agxw_g17_job_submit(Vm->Job, Payload, Bytes, Fence, NULL);
     if (result == 0)
     {
         Vm->Inflight = TRUE;
@@ -1622,6 +1750,8 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
             AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_OK, STATUS_SUCCESS,
                            where, ((ULONGLONG)Vm->Job->generation << 32) | Fence);
         }
+        if (!compute)
+            AgxwG17rNoteTib(St, Vm, Slot);
         return STATUS_SUCCESS;
     }
     if (Vm->Job->faulted || St->Boot->faulted)
@@ -1631,12 +1761,15 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                        ((ULONGLONG)Vm->Job->trace.failed_stage << 32) | Fence);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_JOB_SUBMIT_REFUSED, result,
-                   where, ((ULONGLONG)Vm->Job->generation << 32) | Fence);
+    AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT,
+                   compute ? AGXW_G17_REASON_COMPUTE_REFUSED : AGXW_G17_REASON_JOB_SUBMIT_REFUSED,
+                   result, where, ((ULONGLONG)Vm->Job->generation << 32) | Fence);
     /* 0.19.18.0: what the command check found, and the command itself. */
     AgxwG17rNoteRefusal(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REFUSAL_SITE_SUBMIT, Header,
                         Payload, Bytes, Fence, ContextId);
-    return STATUS_INVALID_PARAMETER;
+    /* F76: ENOTSUPP (Mesa drops the batch) apart from everything else. */
+    return compute && result == AGXW_G17_JOB_ERR_UNSUPPORTED ? STATUS_NOT_SUPPORTED
+                                                             : STATUS_INVALID_PARAMETER;
 }
 
 _Use_decl_annotations_
@@ -1649,7 +1782,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     AGXW_G17R_VM *vm;
     const uint8_t *payload;
     ULONG where;
-    BOOLEAN first = FALSE, lost = FALSE;
+    BOOLEAN first = FALSE, lost = FALSE, compute;
     NTSTATUS status;
 
     if (ArmPoll != NULL)
@@ -1665,11 +1798,14 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        STATUS_DEVICE_HARDWARE_ERROR, where, SubmissionFenceId);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    /* Exactly one drm_asahi RENDER command (GET_PARAMS publishes
+    /* Exactly one drm_asahi RENDER or COMPUTE command (GET_PARAMS publishes
      * max_commands_per_submission = 1), whose barriers are NONE or 0 as Linux
      * admits for a submit's first command: nothing earlier in the submit to
-     * wait on (Mesa turns NONE into 0 on the last slice of a split batch).
-     * The header is read only after CmdbufSize covers it (fix 4). */
+     * wait on (Mesa turns NONE into 0 on the last slice of a split batch, and
+     * its split compute streams wait on the previous one with 0). The header
+     * is read only after CmdbufSize covers it (fix 4). On M5 a compute is one
+     * header and the 128-byte drm_asahi_cmd_compute: no SET_COMPUTE_
+     * ATTACHMENTS (FAILURE-MODES-g17-compute.md F2, F68-F70). */
     if (CmdbufSize < sizeof(header))
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_HEADER,
@@ -1677,12 +1813,13 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         return STATUS_INVALID_PARAMETER;
     }
     RtlCopyMemory(&header, Cmdbuf, sizeof(header));
-    if (header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER)
+    if (header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER && header.cmd_type != NTASI_KMD_UAPI_CMD_COMPUTE)
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_TYPE, STATUS_NOT_SUPPORTED,
                        where, header.cmd_type | ((ULONGLONG)header.size << 16));
         return STATUS_NOT_SUPPORTED;
     }
+    compute = header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE;
     if (agxw_g17_single_command_barriers(header.vdm_barrier, header.cdm_barrier) != 0 ||
         header.size == 0u ||
         header.size > AGXW_G17R_PAYLOAD_MAX ||
@@ -1693,6 +1830,19 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        header.size | ((ULONGLONG)header.vdm_barrier << 16) |
                            ((ULONGLONG)header.cdm_barrier << 32) |
                            ((ULONGLONG)CmdbufSize << 48));
+        /* F69, F70: a compute's framing refusal is evidence too. */
+        if (compute)
+        {
+            const uint32_t received = CmdbufSize - (uint32_t)sizeof(header);
+            AgxwG17rNoteComputeRefusal(
+                st, vm, VmId, &header, Cmdbuf + sizeof(header),
+                received > AGXW_G17R_PAYLOAD_MAX ? AGXW_G17R_PAYLOAD_MAX : received,
+                SubmissionFenceId, Context->ContextId, AGXW_G17_JOB_COMPUTE_STEP_FRAMING,
+                AGXW_G17_JOB_ERR_TRANSLATE,
+                agxw_g17_single_command_barriers(header.vdm_barrier, header.cdm_barrier) != 0
+                    ? AGXW_G17_TRANSLATE_BARRIER_FUTURE
+                    : AGXW_G17_JOB_COMPUTE_FRAMING_SIZE);
+        }
         return STATUS_INVALID_PARAMETER;
     }
     payload = Cmdbuf + sizeof(header);
@@ -1736,6 +1886,17 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        ((ULONGLONG)st->Fences.newest << 32) | SubmissionFenceId);
         return STATUS_INVALID_PARAMETER;
     }
+    if (compute && vm->Job == NULL)
+    {
+        /* F71: Linux needs a retired render first (live_boot.rs:449); a
+         * compute sizes no job, so it never opens one. */
+        AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_NO_RENDER,
+                       STATUS_NOT_SUPPORTED, where, SubmissionFenceId);
+        AgxwG17rNoteComputeRefusal(st, vm, VmId, &header, payload, header.size, SubmissionFenceId,
+                                   Context->ContextId, AGXW_G17_JOB_COMPUTE_STEP_NO_RENDER,
+                                   AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_JOB_COMPUTE_NO_RENDER);
+        return STATUS_NOT_SUPPORTED;
+    }
     if (vm->Job == NULL)
     {
         status = AgxwG17rOpenJob(st, vm, VmId, Context, &header, payload, header.size,
@@ -1750,6 +1911,23 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         status = AgxwG17rRebindJob(st, vm, VmId, Context);
         if (!NT_SUCCESS(status))
             return status;
+    }
+    if (compute)
+    {
+        /* F75: the whole compute check (drm.rs and the stream words) before
+         * the submit queues, so its refusals go straight back to dxgkrnl and
+         * never reach the service path, where a refusal is terminal. */
+        int result = agxw_g17_job_check_compute(vm->Job, payload, header.size);
+        if (result != 0)
+        {
+            AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_REFUSED, result, where,
+                           ((ULONGLONG)vm->Job->generation << 32) | SubmissionFenceId);
+            AgxwG17rNoteRefusal(st, vm, VmId, AGXW_G17_DDI_SUBMIT, AGXW_G17_REFUSAL_SITE_SUBMIT,
+                                &header, payload, header.size, SubmissionFenceId,
+                                Context->ContextId);
+            return result == AGXW_G17_JOB_ERR_UNSUPPORTED ? STATUS_NOT_SUPPORTED
+                                                          : STATUS_INVALID_PARAMETER;
+        }
     }
     if (vm->Inflight || vm->PendingCount != 0u)
     {

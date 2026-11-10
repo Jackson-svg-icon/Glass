@@ -512,7 +512,7 @@ enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_VM_NOT_PUBLISHED = 6,
     AGXW_G17_REASON_DMA_FETCH = 7,
     AGXW_G17_REASON_CMD_HEADER = 8,
-    AGXW_G17_REASON_CMD_TYPE = 9,     /* compute / attachments refused */
+    AGXW_G17_REASON_CMD_TYPE = 9,     /* attachments / other types refused (compute until 0.19.20.0) */
     AGXW_G17_REASON_SHADOW_PRESENT = 10,
     AGXW_G17_REASON_JOB_OPEN_FAILED = 11,
     AGXW_G17_REASON_JOB_SUBMIT_REFUSED = 12,
@@ -595,7 +595,23 @@ enum agxw_g17_ddi_reason {
      * [63:32] (saturating); range: address [47:0] | size [61:48]
      * (saturating) | access [63:62]; else the field's value. The first 8 per
      * boot, then powers of two of the count. */
-    AGXW_G17_REASON_REFUSAL = 41
+    AGXW_G17_REASON_REFUSAL = 41,
+    /* FAILURE-MODES-g17-compute.md N (0.19.20.0). SUBMIT: a COMPUTE on a VM
+     * with no render job yet (Linux needs a retired render, live_boot.rs:449):
+     * status STATUS_NOT_SUPPORTED, where = vm | ctx << 8 | context id << 16,
+     * detail = fence. A REFUSAL line follows (step 15). */
+    AGXW_G17_REASON_COMPUTE_NO_RENDER = 42,
+    /* SUBMIT (the check at SubmitCommandVirtual) or JOB_SUBMIT (publication):
+     * a COMPUTE the job refused. status = the job result (-13 ENOTSUPP class,
+     * -6 EINVAL class, -8 busy), detail = the job's last retired render
+     * generation << 32 | fence. A REFUSAL line follows when the check named
+     * it (steps 8-14). */
+    AGXW_G17_REASON_COMPUTE_REFUSED = 43,
+    /* F107, JOB_SUBMIT: a published render generation whose tib_blocks
+     * differs from the job's previous generation (generation 1 always).
+     * status 0, detail = generation << 32 | previous tib << 16 (0xffff: none)
+     * | tib. */
+    AGXW_G17_REASON_TIB = 44
 };
 /* AGXW_G17_REASON_SINGLE_PAGE verdicts (where[28:27]). */
 enum agxw_g17_single_page_verdict {
