@@ -134,6 +134,19 @@ of the working tree, `--no-mutants` skips step 7. It prints `PASS` or `FAIL`.
 6. The triangle through `agxw_g17_translate_render` must equal job.c
    `translate()`'s parameters, controls and USC sizes; they are kept in
    `triangle/*.bin`.
+6b. Stage 1 (`drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md`, failure mode
+   12): op `job` runs the `submit` path, then what the retained job does with
+   its output: `apply_owned_state` / graphics_job.rs `from_memory` at the job
+   E2E's placements, the TA and fragment records and USC state (C:
+   `agxw_g17_render.c`; Rust: render.rs unchanged), and the graphics_job.rs
+   overrides for the generation (the encoders harness's transcription,
+   imported from its `cases.py`). Cases: the triangle and the cube shape
+   (`sample_size_B` 8) at generations 1-5, whose bytes must hash to
+   `../agx-wddm-g17-job/stage1-linux-descriptors.json` (the job E2E's
+   production descriptors are checked against the same file), and
+   Honeykrisp's 320-byte cube payload at `sample_size_B` 8, 16 and 32 (tib 4,
+   8, 16). Register 0x10051 and +0x1f38 must hold the tib, +0x1fac
+   `0x800000300`. The bytes are kept in `stage1/*.bin`.
 7. Mutation testing: 52 plausible porting mistakes (flag bit, tail and
    timestamp-copy/ray-query rules, prior offsets and refusal order, barrier
    rule, crossed high words, check order, `>=` for `>`, access kinds, stride

@@ -575,6 +575,110 @@ static int parse_list(const struct raw_list *r, struct agxw_g17_attachment_list 
     return agxw_g17_parse_attachments(r->n ? r->b : NULL, r->n, l);
 }
 
+/* Stage 1 (drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md, failure mode
+ * 12): what agxw_g17_job.c does with a command, from the translator's output
+ * to the graph: apply_owned_state's placements (`own`), the C encoders'
+ * TA and fragment records and USC state, and encode_descriptors' /
+ * rebuild_frame's overrides for the generation (`ov`), as reference.rs's
+ * "job" op does in the unchanged Linux Rust. Output: TA (0x9c0) || fragment
+ * (0x2240). */
+static void run_job(struct tc *c)
+{
+    static uint8_t payload[MAX_BYTES], graph[0x8000];
+    static struct agxw_g17_attachment_list vl, fl;
+    static struct agxw_g17_render_parameters profile, p;
+    static struct agxw_g17_render_controls controls, out_controls;
+    static struct raw_list va, fa;
+    static uint64_t ov[64 * 3];
+    const struct agxw_g17_attachment_list *vp = NULL, *fp = NULL;
+    struct agxw_g17_translate_space space;
+    struct agxw_g17_descriptor_objects objects;
+    struct agxw_g17_descriptor_metadata mta, mfa;
+    struct agxw_g17_usc_state uta, ufr;
+    uint64_t usc[2], own[18], obj[4], mt[5], mf[5], low[2], uk[3];
+    size_t n, nov;
+    int e;
+
+    /* Every key first: the Rust reads them all before translating. */
+    if (list(c, "own", 18, own, 1) != 1 || list(c, "obj", 4, obj, 1) != 1 || list(c, "mt", 5, mt, 1) != 1 ||
+        list(c, "mf", 5, mf, 1) != 1 || list(c, "low", 2, low, 1) != 1 || list(c, "usc", 3, uk, 1) != 1)
+    {
+        bad(c, "job");
+        return;
+    }
+    nov = list(c, "ov", 3, ov, 64);
+    n = bytes(c, "payload", payload, sizeof(payload));
+    read_raw_list(c, "va", &va);
+    read_raw_list(c, "fa", &fa);
+    read_params(c, &profile);
+    read_controls(c, &controls);
+    read_space(c, &space, 1);
+    if ((e = parse_list(&va, &vl, &vp)) == 0 && (e = parse_list(&fa, &fl, &fp)) == 0)
+        e = agxw_g17_translate_render(n ? payload : NULL, n, vp, fp, &space, &profile, &controls, &p,
+                                      &out_controls, usc);
+    h_log_count = 0;
+    h_logging = 0;
+    set_status(e);
+    if (e != 0)
+        return;
+    p.context_base = own[0];
+    p.tilemap = own[1];
+    p.heapmeta = own[2];
+    p.tpc = own[3];
+    p.deflake_3 = own[4];
+    p.deflake_2 = own[5];
+    p.deflake_1 = own[6];
+    p.ta_status = own[7];
+    p.fragment_status = own[8];
+    p.aux_fb = own[9];
+    p.cycle = own[10];
+    p.record_index = own[11];
+    p.ta_hardware_buffer_id = (uint32_t)own[12];
+    p.usc_flist_hardware_buffer_id = (uint32_t)own[13];
+    p.ta_timestamp_start = own[14];
+    p.ta_timestamp_end = own[15];
+    p.fragment_timestamp_start = own[16];
+    p.fragment_timestamp_end = own[17];
+    objects.record_a = obj[0], objects.shared = obj[1], objects.record_b = obj[2], objects.zero = obj[3];
+    mta.context_id = (uint32_t)mt[0], mta.submission_ordinal = mt[1];
+    mta.command_buffer_state_word = (uint32_t)mt[2], mta.ta_hardware_buffer_id = (uint32_t)mt[3];
+    mta.submit_sequence = mt[4];
+    mfa.context_id = (uint32_t)mf[0], mfa.submission_ordinal = mf[1];
+    mfa.command_buffer_state_word = (uint32_t)mf[2], mfa.ta_hardware_buffer_id = (uint32_t)mf[3];
+    mfa.submit_sequence = mf[4];
+    uta.control = uk[0], uta.required_bytes = usc[0], uta.allocated_bytes = uk[1], uta.statistics = uk[2];
+    ufr = uta;
+    ufr.required_bytes = usc[1], ufr.statistics = uk[2] + 0x40u;
+    memset(graph, 0, sizeof(graph));
+    e = agxw_g17_build_ta_descriptor_base(&p, &out_controls, &objects, &mta, low[0], graph,
+                                          AGXW_G17_TA_DESCRIPTOR_SIZE);
+    if (e == 0)
+        e = agxw_g17_build_fragment_descriptor_base(&p, &out_controls, &objects, &mfa, low[1], graph + 0x4000,
+                                                    AGXW_G17_FRAGMENT_DESCRIPTOR_SIZE);
+    if (e == 0)
+        e = agxw_g17_apply_usc_submission_state(graph, 0x4000, graph + 0x4000, 0x4000, &uta, &ufr);
+    if (e != 0)
+    {
+        snprintf(status, sizeof(status), "ERR:Render");
+        return;
+    }
+    for (size_t i = 0; i < nov; i++)
+    {
+        const uint64_t offset = ov[3 * i], width = ov[3 * i + 1], value = ov[3 * i + 2];
+        if (width > 8u || offset + width > sizeof(graph))
+        {
+            bad(c, "ov");
+            return;
+        }
+        for (uint64_t b = 0; b < width; b++)
+            graph[offset + b] = (uint8_t)(value >> (8u * b));
+    }
+    for (size_t i = 0; i < AGXW_G17_TA_DESCRIPTOR_SIZE; i++)
+        h_put(graph[i], 1);
+    for (size_t i = 0; i < AGXW_G17_FRAGMENT_DESCRIPTOR_SIZE; i++)
+        h_put(graph[0x4000 + i], 1);
+}
+
 static void run(const char *op, struct tc *c)
 {
     static uint8_t payload[MAX_BYTES];
@@ -689,6 +793,8 @@ static void run(const char *op, struct tc *c)
             violation("submit_output_written");
         h_put_log();
     }
+    else if (strcmp(op, "job") == 0)
+        run_job(c);
     else
         bad(c, op);
     if (h_log_overflow)

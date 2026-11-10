@@ -119,6 +119,33 @@ registration `[[1, 0xfffffc2000390000, 0x70005f0000, 0x400000000, 0],
 `0x0042000000000000`; the type-1 event payload; completion 2/2, linked 0,
 empty list, stamps 0x100, 0xc00; 18,432/47,104 pixels and the RGBA hash.
 
+### Stage 1: tib_blocks per submit (0.19.19.0)
+
+`stage1.c` (built and run by `run.py`, with `agxw_g17_refusal.c`) reuses the
+model through `AGXW_G17_JOB_MODEL_ONLY` for
+`drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md`. At every draw doorbell
+the model requires fragment register 0x10051 and +0x1f38 to hold that
+generation's `tib_blocks` (`jm.tib`), +0x1fac to be `0x300` under the forced
++0x1fb0 = 8, and every other TA and fragment byte to equal generation 1's;
+it keeps the bytes. Sequences, on device VMs with split publication:
+
+- cube-first: open with the cube shape (`sample_size_B` 8, tib 4), then
+  triangle (0), cube (4), a generation without a command (4); tib 5, tib 8
+  and a width change are refused before any write, with the evidence and the
+  REFUSAL line (`agxw_g17_refusal_account`); then a triangle (0).
+- handoff: triangle (0), cube (4), triangle (0) on VM A; scrub and rebind;
+  cube (4), triangle (0) on VM B.
+- open-refusal: an open at tib 8 is refused before any allocation.
+
+The TA || fragment bytes of each generation (`stage1/*.bin`, `manifest.txt`)
+must hash to `stage1-linux-descriptors.json`, the unchanged Linux Rust's
+encoding of the same payloads, placements and generations (pinned by
+`../agx-wddm-g17-translate`, op `job`). Nine job-core mutants (tib still
+compared, width not compared, no cap, cap at `>= 4` and `> 8`, cap without
+evidence, tib kept across a command, template not refreshed, stale
+generation record) must each fail a `stage1` check, and the 0.19.18.0 core
+(14c71e2) must fail with the triangle after the cube refused `-6` (boot 4b).
+
 ## Not ported or assumed
 
 - Only generation 1: no `publish_next_application_job`, VM handoff

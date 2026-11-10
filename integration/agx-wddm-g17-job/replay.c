@@ -82,6 +82,7 @@ struct jknobs
         /* Items 64-70: split publication; the TA never retires; recovery while waiting. */
         split, split_ta_never, split_recovery_wait;
 };
+#define X_TIB_GENERATIONS 8u /* stage 1: draw doorbells whose descriptors are kept */
 static struct
 {
     struct jknobs k;
@@ -117,6 +118,15 @@ static struct
     uint32_t renders;
     uint64_t render_bad, bad_units, bad_pages;
     uint32_t first_bad_generation;
+    /* Stage 1 (drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md): the
+     * tib_blocks the next generation's descriptors must encode (the open's
+     * expected encoding uses it too), what each draw doorbell found at the
+     * tib sites and elsewhere, and the TA and fragment bytes it read. */
+    uint64_t tib;
+    uint64_t tib_seen[X_TIB_GENERATIONS + 1][2]; /* 0x10051, +0x1f38 */
+    int tib_ok[X_TIB_GENERATIONS + 1], rest_ok[X_TIB_GENERATIONS + 1];
+    uint8_t ta_at[X_TIB_GENERATIONS + 1][0x9c0];
+    uint8_t fragment_at[X_TIB_GENERATIONS + 1][0x2240];
 } jm;
 
 static void expect(int ok, const char *fmt, ...)
@@ -259,7 +269,7 @@ static void x_parameters(struct agxw_g17_render_parameters *p, struct agxw_g17_r
     p->context_base = UINT64_C(0x1000000000);
     p->encoder = UINT64_C(0x1000018000);
     p->utile_config = 0xa000, p->multisample_control = 0x88, p->ppp_control = 0x202;
-    p->tib_blocks = 0, p->tile_config = 0x10280, p->process_empty_tiles = 1;
+    p->tib_blocks = jm.tib, p->tile_config = 0x10280, p->process_empty_tiles = 1;
     p->depth_dimensions = p->depth_buffer = p->depth_aux_buffer = p->depth_stride = 0;
     p->depth_aux_stride = p->stencil_buffer = p->stencil_aux_buffer = 0;
     p->stencil_stride = p->stencil_aux_stride = p->depth_flags = p->partial_depth_flags = 0;
@@ -1005,6 +1015,50 @@ static void mask_stamps(uint8_t *g)
     memset(g + 0x4000 + 0x2150, 0, 4);
     memset(g + 0x4000 + 0x2160, 0, 8);
 }
+
+/* Stage 1: tib_blocks in a graph (TA at +0, fragment at +0x4000). It is
+ * register 0x10051 in the fragment's main list (90 entries of 12 bytes at
+ * +0xa0) and +0x1f38. +0x1fac's tib bits sit in the high word that
+ * graphics_job.rs forces to 8 (+0x1fb0), so those bytes are 0x300, 8 for
+ * every tib. */
+static size_t tib_register_at(const uint8_t *g)
+{
+    for (size_t i = 0; i < 90u; i++)
+        if (ld32(g, 0x4000 + 0xa0 + i * 12u) == 0x10051u)
+            return 0x4000 + 0xa0 + i * 12u + 4u;
+    return 0;
+}
+static int tib_sites(const uint8_t *g, uint64_t tib, uint64_t seen[2])
+{
+    const size_t at = tib_register_at(g);
+    seen[0] = at ? ld64(g, at) : UINT64_MAX;
+    seen[1] = ld64(g, 0x4000 + 0x1f38);
+    return at != 0 && seen[0] == tib && seen[1] == tib &&
+           ld64(g, 0x4000 + 0x1fac) == ((UINT64_C(8) << 32) | 0x300u);
+}
+static void set_tib_sites(uint8_t *g, uint64_t tib)
+{
+    const size_t at = tib_register_at(g);
+    if (at != 0)
+        st64(g, at, tib);
+    st64(g, 0x4000 + 0x1f38, tib);
+}
+/* What a draw doorbell found: the tib sites, and the descriptors kept. */
+static void tib_at_doorbell(uint32_t gen, const uint8_t *g)
+{
+    uint64_t seen[2];
+    const int ok = tib_sites(g, jm.tib, seen);
+    expect(ok, "generation %u: fragment 0x10051 and +0x1f38 hold tib_blocks %llu (got %llu, %llu), +0x1fac "
+               "0x300 under +0x1fb0 8 (stage 1)", gen, (unsigned long long)jm.tib,
+           (unsigned long long)seen[0], (unsigned long long)seen[1]);
+    if (gen <= X_TIB_GENERATIONS)
+    {
+        jm.tib_ok[gen] = ok;
+        jm.tib_seen[gen][0] = seen[0], jm.tib_seen[gen][1] = seen[1];
+        memcpy(jm.ta_at[gen], g, sizeof(jm.ta_at[gen]));
+        memcpy(jm.fragment_at[gen], g + 0x4000, sizeof(jm.fragment_at[gen]));
+    }
+}
 /* Items 64, 67, 70: a split TA doorbell. Queue 11's head and record are untouched. */
 #define X_TA_START UINT64_C(0x34570a9fa)
 #define X_TA_END UINT64_C(0x34570aacb)
@@ -1107,10 +1161,17 @@ static void fw_check_next(uint32_t gen)
     if (jm.gen1_saved && xread(0, X_JOB_HIGH, g, sizeof(g)) == 0)
     {
         static uint8_t first[0x8000];
+        int same;
+        tib_at_doorbell(gen, g);
         memcpy(first, jm.gen1_graph, sizeof(first));
         mask_stamps(first);
         mask_stamps(g);
-        expect(!memcmp(first, g, sizeof(g)), "generation %u: descriptors restored from generation 1", gen);
+        /* Stage 1: generation 1's bytes with this generation's tib at the sites. */
+        set_tib_sites(first, jm.tib);
+        same = !memcmp(first, g, sizeof(g));
+        if (gen <= X_TIB_GENERATIONS)
+            jm.rest_ok[gen] = same;
+        expect(same, "generation %u: descriptors restored from generation 1", gen);
     }
     expect(k32(X_SIGNALS + 0x4000 + 40) == stamp - 0x100 && k32(X_SIGNALS + 0x4000 + 44) == stamp - 0x100,
            "generation %u: stamps only from firmware, both still the previous generation's (item 89)", gen);
@@ -1264,6 +1325,8 @@ static int job_control(int role, uint64_t msg)
         {
             jm.draw_doorbell = 1;
             jm.gen1_saved = xread(0, X_JOB_HIGH, jm.gen1_graph, sizeof(jm.gen1_graph)) == 0;
+            tib_at_doorbell(1, jm.gen1_graph);
+            jm.rest_ok[1] = jm.gen1_saved;
             fw_check_draw();
         }
         else
@@ -1278,6 +1341,8 @@ static int job_control(int role, uint64_t msg)
         jm.draw_doorbell = 1;
         jm.generation = 1;
         jm.gen1_saved = xread(0, X_JOB_HIGH, jm.gen1_graph, sizeof(jm.gen1_graph)) == 0;
+        tib_at_doorbell(1, jm.gen1_graph);
+        jm.rest_ok[1] = jm.gen1_saved;
         fw_check_draw();
         expect_gpc_words(1);
         /* The firmware links the scheduler into the job list while it runs. */

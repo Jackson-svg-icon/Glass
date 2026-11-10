@@ -68,6 +68,13 @@ DIVERGENCE = {
 TRANSLATOR = CORE / "agxw_g17_translate.c"
 HEADERS = [CORE / "agxw_g17_translate.h", CORE / "agxw_g17_render.h", CORE / "agxw_g17_uapi.h"]
 JOB_C = CORE / "agxw_g17_job.c"
+RENDER = CORE / "agxw_g17_render.c"  # the "job" op's C encoders
+# Stage 1 (drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md, failure mode 12):
+# the Rust TA || fragment bytes of the job E2E's own (shape, generation)
+# cases, pinned; integration/agx-wddm-g17-job checks its production
+# descriptors against the same file.
+STAGE1_PINS = ROOT / "integration/agx-wddm-g17-job/stage1-linux-descriptors.json"
+ENCODERS_CASES = ROOT / "integration/agx-wddm-g17-encoders/cases.py"
 INCLUDES = ["-I", CORE, "-I", KMD]
 MIN_CASES = 9000
 MESA_LENGTH, PRIOR_LENGTH, TRIANGLE_LENGTH = 320, 336, 448
@@ -406,7 +413,8 @@ def main():
         "scope": "offline byte equality of the C G17 render-command translator with the "
                  "unchanged public Linux Rust; not hardware qualification",
         "linux_reference": {"repository": str(args.linux), "revision": REVISION, "files": {}},
-        "sources": {str(p.relative_to(ROOT)): sha(p) for p in harness + [TRANSLATOR] + HEADERS
+        "sources": {str(p.relative_to(ROOT)): sha(p) for p in
+                    harness + [TRANSLATOR, RENDER, STAGE1_PINS, ENCODERS_CASES] + HEADERS
                     if p.is_file()},
         "commands": [], "failures": [],
     }
@@ -480,7 +488,7 @@ def main():
                  out / f"reference-{mode}"], f"rust-{mode}-build.log")
             run([rustc, "--edition=2021", "-O", "-C", f"overflow-checks={checks}",
                  ref / "reference.rs", "-o", out / f"linux-{mode}"], f"linux-{mode}-build.log")
-        run([cc] + SANITIZED + INCLUDES + [HERE / "replay.c", TRANSLATOR, "-o", out / "replay"],
+        run([cc] + SANITIZED + INCLUDES + [HERE / "replay.c", TRANSLATOR, RENDER, "-o", out / "replay"],
             "c-build.log")
         obj = out / "agxw_g17_translate.o"
         run([cc] + STRICT + INCLUDES + ["-c", TRANSLATOR, "-o", obj], "strict-translate.log")
@@ -671,6 +679,57 @@ def main():
                                    "sha256": hashlib.sha256(triangle["command"]).hexdigest()}
         report["triangle"] = {"directory": str(artifacts), "files": manifest}
 
+        # 8b. Stage 1: the job E2E's payloads, and Honeykrisp's cube, from payload
+        # to TA and fragment bytes (C == Rust is checked above for every case).
+        stage1_dir = out / "stage1"
+        stage1_dir.mkdir()
+        pins = json.loads(STAGE1_PINS.read_text())["descriptors"]
+        stage1 = {"cases": {}, "pinned": len(pins)}
+        names = [name for name, _ in cases.PARAMS]
+        tib_at = sum(cases.width_of(w) for _, w in cases.PARAMS[:names.index("tib_blocks")])
+        for cid, info in meta.items():
+            if not cid.startswith("stage1."):
+                continue
+            status, blob = expected[cid][0], unhex(expected[cid][1])
+            row = {"op": info["op"], "status": status, "c_equals_rust": actual[cid] == expected[cid],
+                   "c_equals_linux_m5": linux[cid] == expected[cid]}
+            if info["op"] == "submit" and status == "OK":
+                row["tib_blocks"] = int.from_bytes(blob[tib_at:tib_at + 8], "little")
+            if info["op"] == "job" and status == "OK":
+                fragment = blob[0x9C0:]
+                at = next((0xA0 + 12 * i + 4 for i in range(90)
+                           if int.from_bytes(fragment[0xA0 + 12 * i:0xA4 + 12 * i], "little") == 0x10051),
+                          None)
+                row.update(sha256=hashlib.sha256(blob).hexdigest(), bytes=len(blob),
+                           register_10051=int.from_bytes(fragment[at:at + 8], "little") if at else None,
+                           fragment_1f38=int.from_bytes(fragment[0x1F38:0x1F40], "little"),
+                           fragment_1fac=int.from_bytes(fragment[0x1FAC:0x1FB4], "little"))
+                (stage1_dir / f"{cid}.bin").write_bytes(blob)
+                key = cid[len("stage1.job."):] if cid.startswith("stage1.job.") else None
+                if key is not None:
+                    row["pinned"] = pins.get(key)
+                    row["equal_to_pin"] = pins.get(key) == row["sha256"]
+                    if not row["equal_to_pin"]:
+                        failures.append({"case": cid, "reason": "stage1: Rust bytes differ from "
+                                                                f"{STAGE1_PINS.name}"})
+            if status != "OK":
+                failures.append({"case": cid, "reason": f"stage1: {status}"})
+            stage1["cases"][cid] = row
+        want_tib = {f"stage1.triangle.ss{ss}.submit": tib
+                    for ss, tib in cases.STAGE1_SAMPLE_SIZES.items()}
+        want_tib.update({f"stage1.hkcube.ss{ss}.submit": ss // 2 for ss in (8, 16, 32)})
+        for cid, tib in want_tib.items():
+            if stage1["cases"].get(cid, {}).get("tib_blocks") != tib:
+                failures.append({"case": cid, "reason": f"stage1: tib_blocks is not {tib}"})
+        for cid, row in stage1["cases"].items():
+            if row["op"] == "job" and row["status"] == "OK":
+                tib = 4 if ".cube." in cid else 0 if ".triangle." in cid else int(cid.split(".ss")[1].split(".")[0]) // 2
+                if (row["register_10051"], row["fragment_1f38"], row["fragment_1fac"]) != (tib, tib, (8 << 32) | 0x300):
+                    failures.append({"case": cid, "reason": f"stage1: tib sites are not {tib}, {tib}, 0x800000300"})
+        if sum(1 for r in stage1["cases"].values() if r.get("equal_to_pin")) != len(pins):
+            failures.append({"reason": "stage1: not every pinned (shape, generation) was produced"})
+        report["stage1"] = stage1
+
         # 9. Mutation testing: every plausible porting mistake must be caught.
         mutants = []
         if not args.no_mutants:
@@ -685,7 +744,7 @@ def main():
                     continue
                 (work / TRANSLATOR.name).write_text(text.replace(old, new_text))
                 built = run([cc, "-std=c11", "-O1", "-w", "-I", work, "-I", KMD, HERE / "replay.c",
-                             work / TRANSLATOR.name, "-o", work / "replay"],
+                             work / TRANSLATOR.name, RENDER, "-o", work / "replay"],
                             f"mutant-{name}-build.log", check=False) == 0
                 rc = run([work / "replay", case_file, work / "results.txt"],
                          f"mutant-{name}.log", check=False) if built else None

@@ -8,8 +8,10 @@ command), lists are `a:b:c,d:e:f`. Both engines must consume every key.
 Ops: parse (UapiRenderCommand::parse), attachments (UapiAttachmentList::parse),
 window (QueueUscWindow::validate), translate (translate_render_command), depth
 (validate_m5_reference_depth), admit (drm.rs admit_reference_render), submit
-(the drm.rs M5Queue::submit render path) and barrier (UapiCommandParser's rule
-for the only command of a submit).
+(the drm.rs M5Queue::submit render path), barrier (UapiCommandParser's rule
+for the only command of a submit) and job (submit, then the retained job's
+placements, TA and fragment records and graphics_job.rs overrides: stage 1,
+drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md).
 
 Two render layouts meet here. Linux m5 reads prior_vdm/prior_cdm at
 0x100/0x108 and a G18 suffix at 272 behind flag bit 21; asahi_drm.h (Mesa
@@ -26,6 +28,8 @@ The triangle inputs (command bytes, `triangle_parameters()` profile and
 controls) come from core/agxw_g17_job.c through run.py's job shim; nothing
 here transcribes them.
 """
+import importlib.util
+from pathlib import Path
 
 M8, M16, M32, M64 = 0xFF, 0xFFFF, 0xFFFFFFFF, (1 << 64) - 1
 SEED = 0x4731_3754_524E_0001
@@ -277,6 +281,37 @@ class CaseFile:
 
     def text(self):
         return "\n".join(self.lines) + "\n"
+
+    def job(self, cid, cls, cmd, enc, generation, expect=None):
+        """The "job" op: the submit fields, then what agxw_g17_job.c /
+        graphics_job.rs do with the result at the job E2E's placements
+        (integration/agx-wddm-g17-job X_*, the 2026-09-12 J813 log's) for
+        `generation`. `enc` is the encoders harness's cases module: its
+        graphics_job.rs transcription (PLACEMENT, from_memory, the
+        encode_descriptors / rebuild_retired_frame overrides) is reused, not
+        copied."""
+        pl, user, high = enc.PLACEMENT, enc.USER, enc.JOB_HIGH
+        # graphics_job.rs:102-114 from_memory, target_memory.rs:46-57 apply().
+        own = [user, pl["target"], pl["target"] + 0x1000, pl["tpc"], pl["deflake"],
+               pl["deflake"] + 0x40, pl["deflake"] + 0x340, pl["ta_status"], pl["fragment_status"],
+               pl["auxiliary"], pl["scene"] - user + 0x40, (pl["metrics"] + 0x40 - user) | 1, 0, 1,
+               high + 0x38000, high + 0x38008, high + 0x38000, high + 0x38008]
+        f = {"payload": hexb(cmd.payload())}
+        va, fa = attachment_bytes(cmd.va), attachment_bytes(cmd.fa)
+        f["va"] = "-" if va is None else va.hex()
+        f["fa"] = "-" if fa is None else fa.hex()
+        f["win"] = "%x:%x:%x" % cmd.win
+        f["profile"] = encode(cmd.profile, PARAMS).hex()
+        f["controls"] = encode(cmd.controls, CONTROLS).hex()
+        f["regions"] = ",".join("%x:%x:%x" % r for r in cmd.regions) or "-"
+        f["own"] = ":".join(format(v, "x") for v in own)
+        f["obj"] = "%x:%x:%x:%x" % (high + 0x8000, high + 0xC000, high + 0x30080, high + 0x32800)
+        f["mt"] = "%x:0:0:0:1" % enc.CONTEXT_ID
+        f["mf"] = "%x:0:0:0:0" % enc.CONTEXT_ID
+        f["low"] = "%x:%x" % (enc.JOB_LOW, enc.JOB_LOW + 0x4000)
+        f["usc"] = "%x:%x:%x" % (high + 0x1C000, enc.USC_CAPACITY, high + 0x24000)
+        f["ov"] = enc.job_overrides(generation)
+        self.add(cid, "job", cls, f, expect)
 
     def command(self, cid, op, cls, cmd, expect=None):
         f = {"payload": hexb(cmd.payload())}
@@ -1012,6 +1047,65 @@ class Generated:
         return self.cases.meta
 
 
+# ---- Stage 1 (0.19.19.0): tib_blocks per submit ----------------------------------------------
+
+def encoders_cases():
+    path = Path(__file__).resolve().parents[1] / "agx-wddm-g17-encoders" / "cases.py"
+    spec = importlib.util.spec_from_file_location("g17_encoders_cases", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def hk_cube_cmd(tri, ss):
+    """Honeykrisp's offscreen cube pass on G17G as Mesa d1556edd9b0 fills it
+    (hk_queue.c asahi_fill_vdm_command; side note j813-g17-4b-translate-gap.md):
+    256x256 BGRA8 (sample_size_B 8), one sample, no depth, the 320-byte
+    drm_asahi_cmd_render. Addresses, USC offsets and resource specs are
+    placeholders in Mesa's M5 layout (data heap 0x40_0000_0000, USC 2^40)."""
+    f = {name: 0 for name in BASE_NAMES}
+    f.update(flags=PET | RSRC_HI, vdm=0x40_0000_8000, scissor=0x40_0001_0000,
+             dbias=0x40_0001_0040, msctl=0x88, ppp=0x202, width=256, height=256, layers=1,
+             uw=32, uh=32, samples=1, ss=ss, mx=0x3BDDB3D9, my=0x3BDDB3D9,
+             bg=0x18_0004, bg_spec=0x40, eot=0x18_0404, pbg=0x18_0804, pbg_spec=0x40,
+             peot=0x18_0C04, dclear=0x3F80_0000, sclear=0x300, bg_hi=0xFFFF_8000,
+             pbg_hi=0xFFFF_8000)
+    regions = [(0x40_0000_8000 & ~0x3FFF, 0x4000, R), (0x40_0001_0000 & ~0x3FFF, 0x4000, R),
+               (USC_BASE + 0x18_0000, 0x1000, R)]
+    return Cmd(f, MESA_RENDER_SIZE, regions, tri["profile"], tri["controls"])
+
+
+STAGE1_GENERATIONS = range(1, 6)
+# sample_size_B -> tib_blocks at 1x 32x32: ceil(ss * 1024 / 2048).
+STAGE1_SAMPLE_SIZES = {0: 0, 8: 4, 10: 5, 16: 8, 32: 16}
+
+
+def add_stage1(cases, tri):
+    """FAILURE-MODES-stage1-tib.md failure mode 12: payload to TA and fragment
+    bytes, C against the unchanged Linux Rust. The job E2E's own payloads (the
+    triangle, and the cube shape: the triangle with sample_size_B 8) for every
+    generation it runs, whose Rust bytes are pinned in
+    integration/agx-wddm-g17-job/stage1-linux-descriptors.json; and
+    Honeykrisp's cube payload at sample_size_B 8, 16 and 32 (tib 4, 8, 16),
+    the last two of which the job refuses, though the encoding must still match."""
+    enc = encoders_cases()
+    triangle = triangle_cmd(tri)
+    for ss in sorted(STAGE1_SAMPLE_SIZES):
+        c = triangle.copy()
+        c.f["ss"] = ss
+        cases.command(f"stage1.triangle.ss{ss}.submit", "submit", "stage1", c, expect="OK")
+    cube = triangle.copy()
+    cube.f["ss"] = 8
+    for shape, cmd in (("triangle", triangle), ("cube", cube)):
+        for generation in STAGE1_GENERATIONS:
+            cases.job(f"stage1.job.{shape}.g{generation}", "stage1", cmd, enc, generation, expect="OK")
+    for ss in (8, 16, 32):
+        c = hk_cube_cmd(tri, ss)
+        for op in ("parse", "translate", "submit"):
+            cases.command(f"stage1.hkcube.ss{ss}.{op}", op, "stage1", c, expect="OK")
+        cases.job(f"stage1.hkcube.ss{ss}.job", "stage1", c, enc, 1, expect="OK")
+
+
 def generate(triangle):
     """triangle: {"command": bytes, "profile": bytes, "controls": bytes} from the job shim."""
     tri = {"command": triangle["command"], "profile": decode(triangle["profile"], PARAMS),
@@ -1031,4 +1125,5 @@ def generate(triangle):
     add_pairs(cases, tri, rng)
     add_random(cases, tri, rng)
     add_fuzz(cases, tri, rng)
+    add_stage1(cases, tri)
     return Generated(cases)

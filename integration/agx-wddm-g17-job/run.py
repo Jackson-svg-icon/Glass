@@ -128,6 +128,48 @@ MUTANTS = [
       ("    encode_usc_pool(j);\n    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||\n",
        "    if ((status = encode_deflake(j)) != 0 ||\n")]),
 ]
+# Stage 1, tib_blocks per submit (0.19.19.0,
+# drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md): stage1.c's E2E. Each
+# mutant of the job core must fail one of its "stage1" checks.
+MIN_STAGE1_CHECKS = 67
+CAP = "    if (p->tib_blocks > AGXW_G17_JOB_TIB_BLOCKS_MAX)\n"
+COMPARE = "        for (uint32_t i = 0; i < AGXW_G17_JOB_MISMATCH_UTILE_CONFIG; i++)\n"
+STAGE1_MUTANTS = [
+    # Failure mode 2: the 0.19.18.0 five-parameter comparison kept.
+    ("tib_still_compared", [(COMPARE, "        for (uint32_t i = 0; i < AGXW_G17_JOB_COMPARED; i++)\n")]),
+    # Failure mode 1: the edit lets width through.
+    ("width_not_compared", [(COMPARE, "        for (uint32_t i = 1; i < AGXW_G17_JOB_MISMATCH_UTILE_CONFIG; i++)\n")]),
+    # Failure mode 3: no cap, the cap refusing the cube, a cap admitting tib 5 and 8.
+    ("tib_cap_removed", [(CAP, "    if (0)\n")]),
+    ("tib_cap_refuses_4", [(CAP, "    if (p->tib_blocks >= AGXW_G17_JOB_TIB_BLOCKS_MAX)\n")]),
+    ("tib_cap_at_8", [(CAP, "    if (p->tib_blocks > 8u)\n")]),
+    # Failure mode 4: refused, but the evidence does not name tib_blocks.
+    ("tib_cap_without_evidence",
+     [("            refusal->mismatch = AGXW_G17_JOB_MISMATCH_TIB_BLOCKS;\n"
+       "            refusal->mismatch_mask = 1u << (AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u);\n"
+       "            refusal->command[AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u] = p->tib_blocks;\n", "")]),
+    # Failure mode 7: a generation encodes a stale tib.
+    ("tib_kept_across_command",
+     [("        j->parameters = j->next_parameters;\n",
+       "        {\n            const uint64_t kept = j->parameters.tib_blocks;\n"
+       "            j->parameters = j->next_parameters;\n            j->parameters.tib_blocks = kept;\n        }\n")]),
+    ("template_not_refreshed",
+     [("        memcpy(j->descriptor_template, graph, SCHEDULER);\n    }\n    g->tib_blocks",
+       "    }\n    g->tib_blocks")]),
+    # The generation record keeps the tib from before the command was applied.
+    ("generation_record_tib_stale",
+     [("    g->tib_blocks = (uint32_t)j->parameters.tib_blocks;\n    rebuild_frame(j, generation);\n",
+       "    rebuild_frame(j, generation);\n")]),
+]
+# The 0.19.18.0 job core (the refusal-evidence tip): boot 4b's refusal, the
+# triangle after the cube refused ERR_TRANSLATE (-6) on the tib comparison.
+STAGE1_REGRESSION = ("0.19.18.0", "14c71e2",
+                     "FAIL stage1 cube-first: generation 2 (triangle, tib 0) retired, its image in the client's "
+                     "pages (got -6)")
+# The Linux encoding of the stage-1 E2E's descriptors: SHA-256 of TA (0x9c0)
+# || fragment (0x2240) per (shape, generation), from the unchanged e50ba38 Rust
+# (integration/agx-wddm-g17-translate "job" cases, which pin the same file).
+LINUX_DESCRIPTORS = HERE / "stage1-linux-descriptors.json"
 # Item 92 (boot 101): a shipped job core run against this replay. Its "handoff"
 # case must fail the way the hardware did: device B's first `good` generations
 # draw the Linux image, the next one retires with no fault and a wrong image.
@@ -158,7 +200,9 @@ def main():
     c_sources = [core / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm", "bundle", "translate")]
     c_sources += [core / "agxw_kernel_uat.c", uat / "agx_uat.c"]
     hashed = [HERE / "replay.c", HERE / "bundle-check.c", HERE / "run.py", HERE / "README.md",
-              HERE / "FAILURE-MODEL.md", boot_model] + c_sources
+              HERE / "FAILURE-MODEL.md", HERE / "stage1.c", LINUX_DESCRIPTORS, boot_model,
+              core / "agxw_g17_refusal.c", core / "agxw_g17_refusal.h",
+              ROOT / "drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md"] + c_sources
     hashed += [core / f"agxw_g17_{n}.h" for n in ("job", "boot", "graph", "generated", "render",
                                                    "sksm", "bundle")]
     hashed += [core / "agxw_kernel_uat.h", uat / "agx_uat.h"]
@@ -354,6 +398,76 @@ def main():
                 "reproduced": bool(built and rc != 0 and first_wrong == good + 1 and
                                    all(drew.get(n) for n in range(1, good + 1)) and retired.get(first_wrong))})
         report["regressions"] = regressions
+
+        # Stage 1 (0.19.19.0): tib_blocks per submit through the real job core.
+        stage1_sources = [HERE / "stage1.c"] + c_sources + [core / "agxw_g17_refusal.c"]
+        stage1_flags = flags + ["-Wno-unused-function"]
+        stage1_inputs = ([bundle] if bundle else []) + ([rgba] if bundle and rgba else [])
+        assert run(stage1_flags + stage1_sources + ["-o", out / "stage1-e2e"], "build-stage1.log") == 0, \
+            "build stage1"
+        rc = run([out / "stage1-e2e", out] + stage1_inputs, "stage1.log")
+        report["checks"]["stage1"] = result_of("stage1.log", rc, MIN_STAGE1_CHECKS)
+        report["checks"]["total"] += report["checks"]["stage1"]
+        pinned = json.loads(LINUX_DESCRIPTORS.read_text())["descriptors"]
+        rows = []
+        for line in (out / "stage1" / "manifest.txt").read_text().splitlines():
+            seq, gen, shape, tib, digest = line.split()
+            stem = out / "stage1" / f"{seq}-g{gen}-{shape}"
+            ta, fragment = Path(f"{stem}.ta.bin").read_bytes(), Path(f"{stem}.fragment.bin").read_bytes()
+            assert (len(ta), len(fragment)) == (0x9C0, 0x2240), f"{stem}: descriptor sizes"
+            assert hashlib.sha256(ta + fragment).hexdigest() == digest, f"{stem}: manifest hash"
+            linux = pinned.get(f"{shape}.g{gen}")
+            rows.append({"sequence": seq, "generation": int(gen), "shape": shape, "tib_blocks": int(tib),
+                         "sha256": digest, "ta_sha256": hashlib.sha256(ta).hexdigest(),
+                         "fragment_sha256": hashlib.sha256(fragment).hexdigest(),
+                         "linux_sha256": linux, "equal_to_linux": digest == linux})
+        assert len(rows) == 10, f"stage1: {len(rows)} generations in the manifest"
+        assert all(r["equal_to_linux"] for r in rows), \
+            "stage1: KMD descriptors differ from the Linux encoding: " + ", ".join(
+                f"{r['sequence']} g{r['generation']}" for r in rows if not r["equal_to_linux"])
+        stage1_mutants = []
+        for name, edits in STAGE1_MUTANTS:
+            text = job_c.read_text()
+            for old, new_text in edits:
+                assert text.count(old) == 1, f"stage1 mutant {name}: anchor not unique"
+                text = text.replace(old, new_text)
+            work = out / "stage1-mutants" / name
+            work.mkdir(parents=True)
+            (work / "agxw_g17_job.c").write_text(text)
+            sources = [work / "agxw_g17_job.c" if p == job_c else p for p in stage1_sources]
+            built = run(mutant_flags + sources + ["-o", work / "stage1-e2e"], f"stage1-mutant-{name}-build.log") == 0
+            rc = run([work / "stage1-e2e", work] + stage1_inputs, f"stage1-mutant-{name}.log") if built else None
+            lines = (out / f"stage1-mutant-{name}.log").read_text().splitlines() if built else []
+            caught = [line for line in lines if line.startswith("FAIL stage1")]
+            stage1_mutants.append({"name": name, "built": built, "exit": rc, "failures": len(caught),
+                                   "first": caught[0] if caught else None,
+                                   "killed": bool(built and rc != 0 and caught)})
+        name, revision, expected_line = STAGE1_REGRESSION
+        work = out / "stage1-regression" / name
+        work.mkdir(parents=True)
+        text = subprocess.run(["git", "show", f"{revision}:drivers/AppleAgxWddm/core/agxw_g17_job.c"],
+                              cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        (work / "agxw_g17_job.c").write_text(text)
+        sources = [work / "agxw_g17_job.c" if p == job_c else p for p in stage1_sources]
+        built = run(mutant_flags + sources + ["-o", work / "stage1-e2e"], "stage1-regression-build.log") == 0
+        rc = run([work / "stage1-e2e", work] + stage1_inputs, "stage1-regression.log") if built else None
+        lines = (out / "stage1-regression.log").read_text().splitlines() if built else []
+        stage1_regression = {"name": name, "revision": revision, "built": built, "exit": rc,
+                             "source_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                             "expected": expected_line, "reproduced": bool(built and rc != 0 and expected_line in lines)}
+        report["stage1"] = {
+            "e2e": "stage1.c: cube-first (cube 4 -> triangle 0 -> cube 4 -> repeat 4; tib 5, tib 8 and "
+                   "width refused; triangle 0), handoff (triangle 0 -> cube 4 -> triangle 0 on VM A, scrub "
+                   "and rebind, cube 4 -> triangle 0 on VM B), open-refusal (tib 8)",
+            "generations": rows, "linux_descriptors": str(LINUX_DESCRIPTORS.relative_to(ROOT)),
+            "mutants": {"total": len(stage1_mutants), "killed": sum(m["killed"] for m in stage1_mutants),
+                        "runs": stage1_mutants},
+            "regression": stage1_regression,
+            "artifacts": {f.name: sha(f) for f in sorted((out / "stage1").iterdir())}}
+        assert all(m["built"] for m in stage1_mutants), "a stage1 mutant did not build"
+        assert all(m["killed"] for m in stage1_mutants), \
+            "stage1 mutant survived: " + ", ".join(m["name"] for m in stage1_mutants if not m["killed"])
+        assert stage1_regression["reproduced"], "stage1: 0.19.18.0 regression not reproduced"
         assert all(r["reproduced"] for r in regressions), \
             "regression not reproduced: " + ", ".join(r["name"] for r in regressions if not r["reproduced"])
         assert all(m["built"] for m in mutants), "a mutant did not build"
@@ -367,6 +481,10 @@ def main():
         (out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps({"result": report["result"], "checks": report["checks"].get("total"),
                           "mutants_killed": report.get("mutants", {}).get("killed"),
+                          "stage1": {"checks": report["checks"].get("stage1"),
+                                     "equal_to_linux": sum(r["equal_to_linux"] for r in
+                                                           report.get("stage1", {}).get("generations", [])),
+                                     "mutants_killed": report.get("stage1", {}).get("mutants", {}).get("killed")},
                           "inputs": report["inputs"]["bundle"]["kind"],
                           "receipt": str(out / "result.json")}))
 

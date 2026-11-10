@@ -913,6 +913,88 @@ fn run(op: &str, c: &Case) -> Out {
             o.extend_from_slice(&log);
             (status, o)
         }
+        "job" => {
+            // Stage 1 (drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md, failure
+            // mode 12): the "submit" op's verbatim drm.rs path, then what the
+            // retained job does with submit_application's output:
+            // graphics_job.rs from_memory / target_memory.rs apply (`own`),
+            // render.rs's TA and fragment records and USC state, and
+            // graphics_job.rs's encode_descriptors / rebuild_retired_frame
+            // overrides for the generation (`ov`). `own` and `ov` are test
+            // input (graphics_job.rs cannot be built on a host; the encoders
+            // harness's transcription). Output: TA (0x9c0) || fragment (0x2240).
+            let one = |key: &str, n: usize| -> Vec<u64> {
+                let v = c.list(key, n);
+                if v.len() != 1 {
+                    bad(key)
+                }
+                v[0].clone()
+            };
+            let (own, obj, mt, mf) = (one("own", 18), one("obj", 4), one("mt", 5), one("mf", 5));
+            let (low, uk, overrides) = (one("low", 2), one("usc", 3), c.list("ov", 3));
+            let (status, _) = run("submit", c);
+            if status != "OK" {
+                return (status, Vec::new());
+            }
+            let (mut p, ctl, _count, usc) = SUBMITTED.with(|s| s.borrow().unwrap());
+            let w32 = |key: &str, v: u64| u32::try_from(v).unwrap_or_else(|_| bad(key));
+            p.context_base = own[0];
+            p.tilemap = own[1];
+            p.heapmeta = own[2];
+            p.tpc = own[3];
+            p.deflake_3 = own[4];
+            p.deflake_2 = own[5];
+            p.deflake_1 = own[6];
+            p.ta_status = own[7];
+            p.fragment_status = own[8];
+            p.aux_fb = own[9];
+            p.cycle = own[10];
+            p.record_index = own[11];
+            p.ta_hardware_buffer_id = w32("own", own[12]);
+            p.usc_flist_hardware_buffer_id = w32("own", own[13]);
+            p.ta_timestamp_start = own[14];
+            p.ta_timestamp_end = own[15];
+            p.fragment_timestamp_start = own[16];
+            p.fragment_timestamp_end = own[17];
+            let objects = render_desc::RenderDescriptorObjects {
+                record_a: obj[0], shared: obj[1], record_b: obj[2], zero: obj[3],
+            };
+            let meta = |key: &str, m: &[u64]| render_desc::RenderDescriptorMetadata {
+                context_id: w32(key, m[0]), submission_ordinal: m[1],
+                command_buffer_state_word: w32(key, m[2]), ta_hardware_buffer_id: w32(key, m[3]),
+                submit_sequence: m[4],
+            };
+            let uta = render::M5RenderUscState {
+                control: uk[0], required_bytes: usc[0], allocated_bytes: uk[1], statistics: uk[2],
+            };
+            let ufr = render::M5RenderUscState {
+                control: uk[0], required_bytes: usc[1], allocated_bytes: uk[1], statistics: uk[2] + 0x40,
+            };
+            let mut graph = vec![0u8; 0x8000];
+            let (ta, fragment) = graph.split_at_mut(0x4000);
+            let mut r = render::build_ta_descriptor_base(&p, &ctl, objects, meta("mt", &mt), low[0],
+                &mut ta[..render_desc::TA_DESCRIPTOR_SIZE]);
+            if r.is_ok() {
+                r = render::build_fragment_descriptor_base(&p, &ctl, objects, meta("mf", &mf), low[1],
+                    &mut fragment[..render_desc::FRAGMENT_DESCRIPTOR_SIZE]);
+            }
+            if r.is_ok() {
+                r = render::apply_usc_submission_state(ta, fragment, uta, ufr);
+            }
+            if r.is_err() {
+                return ("ERR:Render".into(), Vec::new());
+            }
+            for v in overrides {
+                let (offset, width) = (v[0] as usize, v[1] as usize);
+                if width > 8 || offset + width > graph.len() {
+                    bad("ov")
+                }
+                graph[offset..offset + width].copy_from_slice(&v[2].to_le_bytes()[..width]);
+            }
+            let mut o = graph[..render_desc::TA_DESCRIPTOR_SIZE].to_vec();
+            o.extend_from_slice(&graph[0x4000..0x4000 + render_desc::FRAGMENT_DESCRIPTOR_SIZE]);
+            ("OK".into(), o)
+        }
         _ => bad(op),
     }
 }
