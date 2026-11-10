@@ -454,8 +454,9 @@ static void km_timeout(int restart)
             (uint64_t)kb.ring_count | ((uint64_t)kb.lost << 32));
 }
 
-/* AgxwG17rServiceLocked's TDR branch: no G17 recovery. Stop both firmware
- * CPUs, keep everything, report nothing further. Returns 1 when it ran. */
+/* AgxwG17rTakeTimeoutLocked (the TDR branch of AgxwG17rServiceLocked): no G17
+ * recovery. Stop both firmware CPUs, keep everything, report nothing further.
+ * Returns 1 when it consumed a pending TDR. */
 static int km_take_timeout(void)
 {
     if (!kb.timeout_pending)
@@ -491,7 +492,8 @@ static int km_poll(void)
 }
 
 /* AgxwG17rWaitIdleLocked (DestroyDevice, fix 3): service this slot until it
- * is idle or the bound runs out, 1 ms per step. */
+ * is idle or the bound runs out, 1 ms per step. A pending TDR is consumed
+ * first (AgxwG17rTakeTimeoutLocked, N6 F110). */
 static int km_wait_idle(uint32_t ms)
 {
     const uint64_t start = e2e_clock;
@@ -499,7 +501,7 @@ static int km_wait_idle(uint32_t ms)
     {
         if (!kb.inflight && kb.pcount == 0u)
             return 1;
-        if (kb.lost || !kb.has_job || km_service() < 0)
+        if (km_take_timeout() || kb.lost || !kb.has_job || km_service() < 0)
             return 0;
         if (!kb.inflight && kb.pcount == 0u)
             return 1;

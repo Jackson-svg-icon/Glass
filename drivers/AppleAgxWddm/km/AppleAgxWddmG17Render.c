@@ -682,6 +682,7 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot);
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
+static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St);
 
 /* A12, A13 (job items 91, 92): return a retained job to a first open's state,
  * its allocators' firmware ring counters included, before any later device's
@@ -880,8 +881,11 @@ static BOOLEAN AgxwG17rWaitIdleLocked(AGXW_G17R_STATE *St, ULONG Slot, ULONG Ms)
     {
         if (!vm->Inflight && vm->PendingCount == 0u)
             return TRUE;
-        if (InterlockedCompareExchange(&St->Lost, 0, 0) != 0 || vm->Job == NULL ||
-            AgxwG17rServiceSlotLocked(St, Slot) < 0)
+        /* N6 F110: a reset since the last poll owns the slot. Consume it
+         * here, as the poll would, rather than retire or publish anything
+         * after dxgkrnl's ResetFromTimeout. */
+        if (AgxwG17rTakeTimeoutLocked(St) || InterlockedCompareExchange(&St->Lost, 0, 0) != 0 ||
+            vm->Job == NULL || AgxwG17rServiceSlotLocked(St, Slot) < 0)
             return FALSE;
         if (!vm->Inflight && vm->PendingCount == 0u)
             return TRUE;
@@ -2283,22 +2287,31 @@ static VOID AgxwG17rStallLocked(AGXW_G17R_STATE *St)
         AgxwG17rSchedulePersist(St, vm->Job, p->last_result);
 }
 
+/* DeviceLock held. A TDR with G17 work outstanding (AgxwG17RenderTimeout set
+ * TimeoutPending): there is no G17 recovery. Stop both firmware CPUs, keep
+ * everything, report nothing further. Every path that services a slot calls
+ * this first (FAILURE-MODES-g17-compute.md N6 F110: the poll, and
+ * DestroyDevice's wait), so nothing retires or is published between the
+ * reset and the loss. TRUE when it consumed a pending TDR. */
+static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St)
+{
+    if (InterlockedCompareExchange(&St->TimeoutPending, 0, 0) == 0)
+        return FALSE;
+    (VOID)InterlockedExchange(&St->TimeoutPending, 0);
+    if (St->Boot->running && !St->Boot->faulted)
+        agxw_g17_boot_fault(St->Boot, AGXW_G17_JOB_ERR_TIMEOUT, 0x544452u /* 'TDR' */);
+    AgxwG17rDropOutstanding(St);
+    AgxwG17rLose(St, NULL, AGXW_G17_JOB_ERR_TIMEOUT);
+    return TRUE;
+}
+
 /* DeviceLock held. */
 static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
 {
     BOOLEAN busy = FALSE;
 
-    if (InterlockedCompareExchange(&St->TimeoutPending, 0, 0) != 0)
-    {
-        /* A TDR with G17 work outstanding: there is no G17 recovery. Stop both
-         * firmware CPUs, keep everything, report nothing further. */
-        (VOID)InterlockedExchange(&St->TimeoutPending, 0);
-        if (St->Boot->running && !St->Boot->faulted)
-            agxw_g17_boot_fault(St->Boot, AGXW_G17_JOB_ERR_TIMEOUT, 0x544452u /* 'TDR' */);
-        AgxwG17rDropOutstanding(St);
-        AgxwG17rLose(St, NULL, AGXW_G17_JOB_ERR_TIMEOUT);
+    if (AgxwG17rTakeTimeoutLocked(St))
         return;
-    }
     if (InterlockedCompareExchange(&St->Lost, 0, 0) != 0)
         return;
     for (ULONG v = 1; v < AGXW_G17R_SLOTS && !busy; v++)
