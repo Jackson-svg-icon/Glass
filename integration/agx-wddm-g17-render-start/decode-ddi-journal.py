@@ -7,6 +7,14 @@ Input (one argument, or stdin):
   - a .reg export containing "AgxwG17DdiJournal"=hex:...;
   - `reg query ... /v AgxwG17DdiJournal` output, or a bare hex string.
 
+--registry FILE (or the DWORDs of a .reg export / `reg query` given as the
+input) adds the paging record set Probe.c persists beside the journal
+(0.19.17.0, drivers/AppleAgxWddm/FAILURE-MODES-singlepage.md): the
+first-failure record, the dropped-update counter, the single-page summary
+that survives ring overflow, shadow telemetry and the 16 KiB group counters.
+FILE may be a .reg export, `reg query` output, or the paging replay's
+registry.txt (Name=d:little-endian-hex).
+
 Layout: struct agxw_g17_ddi_journal in drivers/AppleAgxWddm/core/agxw_g17_boot.h.
 Entry meanings: integration/agx-wddm-g17-render-start/FAILURE-MODEL.md.
 Exit status: 0 decoded, 2 unreadable or not a journal.
@@ -42,7 +50,26 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           23: "PRIVATE_DATA", 24: "CONTEXT", 25: "TIMEOUT", 26: "DRIVER_RANGE_SKIP",
           27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY",
           31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED", 34: "STALL",
-          35: "HANDOFF", 36: "SCRUB", 37: "BINDING"}
+          35: "HANDOFF", 36: "SCRUB", 37: "BINDING", 38: "SINGLE_PAGE", 39: "PAGING_DROPPED",
+          40: "BINDS_DROPPED"}
+# Paging refusal details (PagingFailureDetail; Paging.c enum agxw_paging_update_detail
+# and the leaf/table details of AppleAgxWddmMemory.c / Paging.c).
+UPDATE_DETAIL = {0: "NONE", 1: "HEADER", 2: "PROCESS", 3: "FLAGS", 4: "64K_LEVEL",
+                 5: "PROTECTION", 6: "PARTIAL_CLEAR", 7: "INITIAL_PTE", 8: "SPAN", 9: "VA",
+                 10: "ALLOCATION", 11: "ALLOCATION_RANGE", 12: "SHADOW", 13: "STAGING",
+                 14: "CHILD_SHADOW", 15: "INITIAL_ENCODE", 16: "LEAF_64K", 17: "LEAF_4K",
+                 18: "TABLE", 19: "PARTIAL_LIVE", 20: "SP_USE64K", 21: "SP_MIXED",
+                 22: "SP_NOT_REPEATING", 23: "SP_NOT_CONTIGUOUS", 24: "SP_WRITABLE",
+                 161: "LEAF_ZERO", 162: "LEAF_ADAPTER_INDEX", 163: "LEAF_SEGMENT",
+                 164: "LEAF_LARGE_PAGE", 165: "LEAF_PROTECTION_BITS", 166: "LEAF_WRITE_ONLY_RO",
+                 167: "LEAF_USC_NX", 168: "LEAF_PROT_DERIVE", 171: "LEAF_OFFSET",
+                 172: "LEAF_PAGE_INDEX", 173: "LEAF_MIXED_VALID", 177: "LEAF_COALESCE",
+                 178: "LEAF_PROT_DERIVE_SUBPAGE", 179: "LEAF_ATTRIBUTES_DIFFER",
+                 183: "LEAF_PFN_ALIGNMENT"}
+SINGLE_PAGE_VERDICT = {0: "invalid", 1: "repeated_4pfn_cycle", 2: "one_group", 3: "3"}
+# AgxwSinglePageVerdict bits (the persisted summary).
+SUMMARY_VERDICT = {1: "repeated_4pfn_cycle", 2: "one_group", 4: "invalid_apply",
+                   8: "dropped_not_one_repeated_page"}
 # BINDING mode (enum agxw_g17_binding_mode).
 BINDING_MODE = {1: "scrub_enforced", 2: "unsafe_no_scrub"}
 # FENCE_REFUSED status (enum agxw_g17_fence_refusal) and what detail's high word is.
@@ -104,8 +131,115 @@ def stall_text(fields):
             f"signalled_q10_q11={f['signalled'] & 1}{f['signalled'] >> 1} faulted={f['faulted']}")
 
 
+def detail_name(value):
+    return UPDATE_DETAIL.get(value, str(value))
+
+
+def single_page_fields(status, where, detail):
+    use64k = (where >> 29) & 1
+    start, count = where & 0x1FFF, (where >> 13) & 0x3FFF
+    leaf = ((detail >> 36) & 0x1FFFF) << 25
+    offset = (detail >> 53) << 12
+    return {"start_index": start, "count": count,
+            "verdict": SINGLE_PAGE_VERDICT[(where >> 27) & 3], "use64k": use64k,
+            "repeat_flag": (where >> 30) & 1, "initial_update": (where >> 31) & 1,
+            "allocation_size": status & 0xFFFFFFFF, "first_pfn": detail & 0xFFFFFFFFF,
+            "first_pa": (detail & 0xFFFFFFFFF) << 12, "leaf_base": leaf,
+            "va": leaf + start * (0x10000 if use64k else 0x1000),
+            "allocation_offset": offset, "offset_saturated": offset == 0x7FF000}
+
+
+def dropped_fields(status, where, detail):
+    return {"operation": where & 0xFF, "level": (where >> 8) & 3, "flags": (where >> 10) & 0xF,
+            "detail": (where >> 14) & 0xFF, "detail_name": detail_name((where >> 14) & 0xFF),
+            "process_drops": where >> 22, "internal_status": f"0x{status & 0xFFFFFFFF:08x}",
+            "va": detail & 0x3FFFFFFFFFF, "count": (detail >> 42) & 0x3FFF,
+            "driver_protection": (detail >> 56) & 0xF, "has_allocation": (detail >> 60) & 1,
+            "hardware_skipped": (detail >> 61) & 1, "single_page": (detail >> 62) & 1}
+
+
+def binds_dropped_fields(status, detail):
+    return {"dropped_updates": status, "first_va": detail & 0x3FFFFFFFFFF,
+            "first_detail": (detail >> 42) & 0xFF,
+            "first_detail_name": detail_name((detail >> 42) & 0xFF),
+            "first_operation": (detail >> 50) & 0x3F, "first_flags": (detail >> 56) & 0xF,
+            "first_level": (detail >> 60) & 3}
+
+
+def read_registry(text):
+    """DWORDs from a .reg export, `reg query` output or the replay's registry.txt."""
+    values = {}
+    for m in re.finditer(r'"?(Agxw\w+)"?\s*=\s*dword:([0-9a-fA-F]{8})', text):
+        values[m.group(1)] = int(m.group(2), 16)
+    for m in re.finditer(r"(Agxw\w+)\s+REG_DWORD\s+0x([0-9a-fA-F]+)", text):
+        values[m.group(1)] = int(m.group(2), 16)
+    for m in re.finditer(r"^(Agxw\w+)=d:([0-9a-fA-F]{8})$", text, re.M):
+        values[m.group(1)] = int.from_bytes(bytes.fromhex(m.group(2)), "little")
+    return values
+
+
+def qword(values, low, high):
+    if low not in values and high not in values:
+        return None
+    return values.get(low, 0) | (values.get(high, 0) << 32)
+
+
+def registry_sections(values):
+    """The 0.19.17.0 paging record set, grouped; absent fields stay absent."""
+    out = {}
+    if not values:
+        return out
+    record = {k[len("AgxwPaging"):]: v for k, v in values.items()
+              if k.startswith(("AgxwPagingFailure", "AgxwPagingUpdate"))}
+    if record:
+        if "FailureDetail" in record:
+            record["FailureDetailName"] = detail_name(record["FailureDetail"])
+        for name in ("UpdateAllocationOffset", "UpdateAllocationSize", "UpdatePteAddress",
+                     "UpdateFirstPteFlags", "UpdateFirstVa"):
+            q = qword(values, f"AgxwPaging{name}Low", f"AgxwPaging{name}High")
+            if q is not None:
+                record[name] = q
+        out["paging_record"] = record
+    if "AgxwPagingDroppedUpdates" in values:
+        out["dropped_updates"] = values["AgxwPagingDroppedUpdates"]
+    if "AgxwSinglePageApplies" in values:
+        bits = values.get("AgxwSinglePageVerdict", 0)
+        out["single_page_summary"] = {
+            "applies": values["AgxwSinglePageApplies"],
+            "invalid_applies": values.get("AgxwSinglePageInvalidApplies", 0),
+            "entries_4k": values.get("AgxwSinglePageEntries", 0),
+            "low_va": qword(values, "AgxwSinglePageLowVaLow", "AgxwSinglePageLowVaHigh"),
+            "high_va_end": qword(values, "AgxwSinglePageHighVaLow", "AgxwSinglePageHighVaHigh"),
+            "first_start_index": values.get("AgxwSinglePageFirstStart"),
+            "first_count": values.get("AgxwSinglePageFirstCount"),
+            "first_pfn": qword(values, "AgxwSinglePageFirstPfnLow", "AgxwSinglePageFirstPfnHigh"),
+            "verdict_bits": bits,
+            "verdict": [n for b, n in SUMMARY_VERDICT.items() if bits & b],
+            "repeated_4pfn_cycle": bool(bits & 1)}
+    if "AgxwShadowLeases" in values or "AgxwShadowGroups" in values:
+        out["shadow"] = {
+            "leases": values.get("AgxwShadowLeases"), "live": values.get("AgxwShadowLive"),
+            "groups": values.get("AgxwShadowGroups"),
+            "first_va": qword(values, "AgxwShadowFirstVaLow", "AgxwShadowFirstVaHigh"),
+            "first_allocation": qword(values, "AgxwShadowFirstAllocationLow",
+                                      "AgxwShadowFirstAllocationHigh"),
+            "first_process": qword(values, "AgxwShadowFirstProcessLow",
+                                   "AgxwShadowFirstProcessHigh")}
+    if any(k.startswith("AgxwGroups") for k in values):
+        out["groups"] = {"direct_writeback": values.get("AgxwGroupsDirectWb", 0),
+                         "direct_write_combined": values.get("AgxwGroupsDirectWc", 0),
+                         "shadow_writeback": values.get("AgxwGroupsShadowWb", 0),
+                         "shadow_write_combined": values.get("AgxwGroupsShadowWc", 0),
+                         "unknown_class": values.get("AgxwGroupsUnknownClass", 0)}
+    return out
+
+
 def read_input(arg):
     raw = open(arg, "rb").read() if arg and arg != "-" else sys.stdin.buffer.read()
+    return raw
+
+
+def journal_bytes(raw):
     if len(raw) == SIZE and raw[:4] == struct.pack("<I", MAGIC):
         return raw
     text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else \
@@ -122,7 +256,18 @@ def read_input(arg):
         return b""
 
 
+def input_text(raw):
+    if len(raw) == SIZE and raw[:4] == struct.pack("<I", MAGIC):
+        return ""
+    return raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else \
+        raw.decode("latin-1")
+
+
 def status_name(ddi, reason, status):
+    if reason == 38:
+        return f"alloc_size=0x{status & 0xFFFFFFFF:x}"
+    if reason == 40:
+        return f"dropped={status}"
     if is_stall(ddi, reason, status):  # A9: the last service result for the head
         return SERVICE_RESULT.get((status >> 12) & 0xF, str((status >> 12) & 0xF))
     if reason == 33:
@@ -140,6 +285,26 @@ def status_name(ddi, reason, status):
 
 def detail_text(ddi, reason, detail, status=0, where=0):
     va42 = detail & 0x3FFFFFFFFFF
+    if reason == 38:  # a SINGLE_PAGE fill applied (one RO PTE everywhere, or invalid)
+        f = single_page_fields(status, where, detail)
+        return (f"va=0x{f['va']:x} start={f['start_index']} count={f['count']} "
+                f"verdict={f['verdict']} first_pfn=0x{f['first_pfn']:x} "
+                f"alloc_offset=0x{f['allocation_offset']:x}"
+                f"{'+' if f['offset_saturated'] else ''} use64k={f['use64k']} "
+                f"repeat={f['repeat_flag']} initial={f['initial_update']}")
+    if reason == 39:  # never-fail paging: an update dropped, process marked
+        f = dropped_fields(status, where, detail)
+        return (f"op={f['operation']} level={f['level']} flags=0x{f['flags']:x} "
+                f"detail={f['detail']}({f['detail_name']}) va=0x{f['va']:x} count={f['count']} "
+                f"driver_protection=0x{f['driver_protection']:x} "
+                f"has_allocation={f['has_allocation']} hw_skipped={f['hardware_skipped']} "
+                f"single_page={f['single_page']} process_drops={f['process_drops']}")
+    if reason == 40:  # a submit refused for dropped binds; names the first drop
+        f = binds_dropped_fields(status, detail)
+        return (f"dropped_updates={f['dropped_updates']} first_va=0x{f['first_va']:x} "
+                f"first_detail={f['first_detail']}({f['first_detail_name']}) "
+                f"first_op={f['first_operation']} first_flags=0x{f['first_flags']:x} "
+                f"first_level={f['first_level']}")
     if is_stall(ddi, reason, status):  # A9: how far the oldest unreported fence got
         return stall_text(stall_fields(reason, status, where, detail))
     if reason == 33:  # A8: nothing was sent to dxgkrnl
@@ -241,6 +406,12 @@ def decode(blob):
             "detail": detail, "detail_text": detail_text(ddi, reason, detail, status, where)}
         if is_stall(ddi, reason, status):
             entry["stall"] = stall_fields(reason, status, where, detail)
+        if reason == 38:
+            entry["single_page"] = single_page_fields(status, where, detail)
+        elif reason == 39:
+            entry["dropped"] = dropped_fields(status, where, detail)
+        elif reason == 40:
+            entry["binds_dropped"] = binds_dropped_fields(status, detail)
         entries.append(entry)
     for key in ("sync_first", "sync_last"):
         header[key + "_text"] = "none" if header[key] == STATUS_NONE else \
@@ -253,12 +424,20 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("input", nargs="?", default="-")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--registry", help="the driver key's DWORDs (.reg, reg query, "
+                                           "or the paging replay's registry.txt)")
     args = parser.parse_args()
     try:
-        result = decode(read_input(args.input))
+        raw = read_input(args.input)
+        result = decode(journal_bytes(raw))
+        values = read_registry(input_text(raw))
+        if args.registry:
+            with open(args.registry, "rb") as f:
+                values.update(read_registry(input_text(f.read())))
     except (OSError, ValueError) as error:
         print(f"decode-ddi-journal: {error}", file=sys.stderr)
         return 2
+    result.update(registry_sections(values))
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
@@ -272,8 +451,43 @@ def main():
           f"shadows live={h['shadow_live']} leased={h['shadow_leases']}; "
           f"flush_tlb={h['flush_tlb']} root_bits={h['root_bits']}")
     for e in result["entries"]:
+        where = "" if e["reason"] in ("SINGLE_PAGE", "PAGING_DROPPED") else \
+            f"vm={e['vm']} ctx={e['ctx']} context={e['context']} "
         print(f"{e['seq']:6d} {e['ddi']:<17} {e['reason']:<20} {e['status_text']:<18} "
-              f"vm={e['vm']} ctx={e['ctx']} context={e['context']} {e['detail_text']}")
+              f"{where}{e['detail_text']}")
+    rec = result.get("paging_record")
+    if rec:
+        print(f"paging record: status=0x{rec.get('FailureStatus', 0) & 0xFFFFFFFF:08x} "
+              f"op={rec.get('FailureOperation')} detail={rec.get('FailureDetail')}"
+              f"({rec.get('FailureDetailName')}) count={rec.get('FailureCount')} "
+              f"level={rec.get('UpdateLevel')} start={rec.get('UpdateStartIndex')} "
+              f"entries={rec.get('UpdateEntryCount')} flags=0x{rec.get('UpdateFlags', 0):x} "
+              f"va=0x{rec.get('UpdateFirstVa', 0):x} "
+              f"driver_protection=0x{rec.get('UpdateDriverProtection', 0):x} "
+              f"alloc_offset=0x{rec.get('UpdateAllocationOffset', 0):x} "
+              f"alloc_size=0x{rec.get('UpdateAllocationSize', 0):x} "
+              f"pte_address=0x{rec.get('UpdatePteAddress', 0):x} "
+              f"first_pte_flags=0x{rec.get('UpdateFirstPteFlags', 0):x}")
+    if "dropped_updates" in result:
+        print(f"dropped updates: {result['dropped_updates']}")
+    sp = result.get("single_page_summary")
+    if sp:
+        print(f"single-page summary: applies={sp['applies']} invalid={sp['invalid_applies']} "
+              f"entries_4k={sp['entries_4k']} va=[0x{sp['low_va'] or 0:x}, "
+              f"0x{sp['high_va_end'] or 0:x}) first start={sp['first_start_index']} "
+              f"count={sp['first_count']} first_pfn=0x{sp['first_pfn'] or 0:x} "
+              f"verdict={','.join(sp['verdict']) or 'none'}")
+    sh = result.get("shadow")
+    if sh:
+        print(f"shadows: leases={sh['leases']} live={sh['live']} groups={sh['groups']} "
+              f"first_va=0x{sh['first_va'] or 0:x} "
+              f"first_allocation=0x{sh['first_allocation'] or 0:x} "
+              f"first_process=0x{sh['first_process'] or 0:x}")
+    g = result.get("groups")
+    if g:
+        print(f"16 KiB groups encoded: direct wb={g['direct_writeback']} "
+              f"wc={g['direct_write_combined']}; shadow wb={g['shadow_writeback']} "
+              f"wc={g['shadow_write_combined']}; no class={g['unknown_class']}")
     return 0
 
 
