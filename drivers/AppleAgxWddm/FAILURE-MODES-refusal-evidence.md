@@ -100,10 +100,7 @@ accepts, and it leaves the trace's "no trace" behaviour as it is.
    `translate_to` and five comparisons the submit runs) against the
    recorded retained parameters. It rebuilds the record with the production
    filler and compares byte for byte.
-7. **Refused fence (R rows, coordinator addition).** Every DDI-level
-   `STATUS_INVALID_PARAMETER` return of `AgxwSubmitCommandVirtualInner` on a
-   G17 adapter raises `LastCompletedFence` to the refused SubmissionFenceId.
-   This happens only when nothing older is outstanding, and never backwards.
+7. **Refused fence.** Not in 0.19.18.0 (section R).
 
 ## Failure modes
 
@@ -111,7 +108,7 @@ Each row gives what goes wrong, what prevents it, and the case that proves it.
 Cases prefixed `e2e:` are in `integration/agx-wddm-g17-refusal`: the
 production job core against the job suite's firmware model, plus the
 production refusal core. Cases prefixed `paging:` are in
-`integration/agx-wddm-g17-paging`, the production miniport under QEMU TCG.
+`integration/agx-wddm-g17-paging`, the production miniport under QEMU TCG (none in this build).
 
 ### C. Capture
 
@@ -150,20 +147,34 @@ production refusal core. Cases prefixed `paging:` are in
 | D2 | **The replay disagrees with the hardware** because the VM's mappings are not in the record. | The translator's only non-payload input is `covers()`. The record keeps every query the check made (`covers_calls`) and the refused one. The replay's oracle answers 1 to every query except the recorded refused one, and the rebuilt record must match byte for byte, including the call count. DeviceLock keeps the VM fixed during one check, so the same query cannot have answered 1 earlier in it. | `e2e: refused_translator` (range refusal), `e2e: replay_tamper` |
 | D3 | **A replay that cannot fail.** | A record with one payload byte flipped fails the SHA-256 (exit 2). A record with one evidence field changed fails the byte comparison (exit 1). | `e2e: replay_corrupt`, `e2e: replay_tamper` |
 
-### R. Refused fence (coordinator addition, fence note §1.3)
+### R. Refused fence: removed from 0.19.18.0
 
 Microsoft's DxgkDdiSubmitCommandVirtual page: on `STATUS_INVALID_PARAMETER`,
 dxgkrnl treats SubmissionFenceId as completed after all earlier packets
-finish, and the driver should advance its last-completed fence to it. Before
-0.19.18.0 `LastCompletedFence` changed only at `Completion.c` (the terminal
-report).
+finish, and the driver should advance its last-completed fence to it. The
+KMD still never does: `LastCompletedFence` changes only at the terminal
+report in `Completion.c`. A later DMA_PREEMPTED acknowledgement can
+therefore report a value below a refused fence (inferred 0x119 risk).
 
-| # | Failure | Prevention | Case |
-|---|---|---|---|
-| R1 | **A preemption acknowledgement below a retired fence.** After refused fence N, a DMA_PREEMPTED reports `LastCompletedFenceId` below N, which dxgkrnl has already retired (inferred 0x119). | At the shared refusal return of `AgxwSubmitCommandVirtualInner` (G17 adapters only), `AgxwCompletionNoteRefusedFence` raises `LastCompletedFence` to N by compare-exchange, only if N is newer. The preempt acknowledgement reads `LastCompletedFence` inside the synchronized callback, so it reports ≥ N. | `paging: refused_fence_advances`, `paging: refused_fence_preempt` |
-| R2 | **An older fence swallowed.** Advancing to N while an older fence M is still queued or running makes M's own report "subsumed" (`Completion.c` terminal check, the A8 ring's STALE). dxgkrnl then never learns M finished, and N is retired only after M: a hang, then a TDR. | The advance happens only when the G17 ring is empty (`AgxwG17RenderFencesOutstanding`, the interlocked A8 count; an entry leaves the ring only after its notify) and the CPU-completed FIFO is empty (its spin lock; an entry is popped only after its notify). Otherwise `LastCompletedFence` is left for M's report. **Residual:** until a newer fence completes, a preempt in that window still reports M < N. Closing it would need the advance deferred into the completion path, which is the ring semantics and out of scope. | `paging: refused_fence_held` |
-| R3 | **Backwards or wrapped.** A refused repeat or an older ID (A8 `FENCE_REFUSED`) lowers the value. | Modular "newer" test (`AgxwFenceIdIsNewer`, the terminal path's own) inside a CAS loop. A non-newer N changes nothing. | `paging: refused_fence_monotonic` |
-| R4 | **The ring or HELD invariants change.** | The ring, its admission (A8: every accepted fence newer than all earlier ones) and the HELD guard (`AgxwG17RenderHoldsFence`) are untouched. A refused N never enters the ring. Later accepted fences are newer than N, so they are neither STALE nor subsumed. | `paging: refused_fence_advances` (a later completion is reported), all paging cases |
+A direct advance at the shared refusal return (commit 95d6f80) was reverted.
+Its gate (no G17 fence outstanding, CPU-completed FIFO empty) was weaker
+than `AgxwPreemptCanAcknowledge`'s quiescence:
+
+- It did not cover accepted-but-unpublished submissions
+  (`AcceptedSubmissionCount`, the fence-dependency pump that enqueues
+  immediate fences later), `SubmissionPublicationInFlight`, or the
+  preempt-admission references.
+- It ran after DeviceLock was released, so the check and the
+  compare-exchange were not atomic with any producer.
+
+`LastCompletedFence` could then pass a fence still in flight. A preemption
+acknowledgement would then retire it early, and dxgkrnl could free memory
+the GPU still uses. Reporting N through DMA_COMPLETED instead is no fix:
+dxgkrnl has already retired N, so that report is itself an invalid fence
+(A8).
+
+The design for the proper fix, a silent entry in the ordered CPU-completion
+queue, is in the side note `j813-g17-refused-fence-completion-design.md`.
 
 ## Not provable offline
 
@@ -178,5 +189,3 @@ report).
   (with and without the bring-up define) and by review.
 - **X3.** Registry failure injection (P3). The paging harness's registry
   always succeeds.
-- **X4.** That dxgkrnl's behaviour after INVALID_PARAMETER matches the
-  documentation (R1-R2 rely on it). R2's residual window.
