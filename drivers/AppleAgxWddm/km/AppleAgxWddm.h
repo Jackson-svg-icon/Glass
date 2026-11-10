@@ -5830,6 +5830,10 @@ BOOLEAN AgxwCompletionRetryLegacyNotification(
     _Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionRetryPreemptNotification(
     _Inout_ PAGXW_ADAPTER Adapter);
+/* PASSIVE, no driver lock: SubmitCommandVirtual refused Fence (G17 only;
+ * FAILURE-MODES-refusal-evidence.md R1-R4). */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AgxwCompletionNoteRefusedFence(_In_ PAGXW_ADAPTER Adapter, _In_ UINT Fence);
 BOOLEAN AgxwCompletionEnqueueImmediateFence(
     _Inout_ PAGXW_ADAPTER Adapter,
     UINT SubmissionFenceId,

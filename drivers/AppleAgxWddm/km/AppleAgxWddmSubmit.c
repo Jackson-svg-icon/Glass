@@ -9357,6 +9357,8 @@ out:
     AgxwSubmitDiagDdiFinish(
         adapter, pSubmitCommand, diag_vm_id, diag_owner_pid,
         diag_plan_failure_va, diag_stage, status);
+    /* dxgkrnl retires a refused fence (FAILURE-MODES-refusal-evidence.md R1). */
+    AgxwCompletionNoteRefusedFence(adapter, pSubmitCommand->SubmissionFenceId);
     return STATUS_INVALID_PARAMETER;
 }
 

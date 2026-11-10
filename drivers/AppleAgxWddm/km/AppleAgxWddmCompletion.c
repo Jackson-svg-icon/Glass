@@ -3369,6 +3369,28 @@ static ULONG AgxwImmediateFenceQueueDepth(PAGXW_ADAPTER Adapter)
     return depth;
 }
 
+/* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md R1-R4): SubmitCommandVirtual
+ * refused Fence with STATUS_INVALID_PARAMETER, which dxgkrnl retires once
+ * every earlier packet finished. With none outstanding (no G17 fence, no
+ * CPU-completed fence queued) that is now: raise LastCompletedFence to it,
+ * never backwards. Otherwise an older fence's own report must not be
+ * subsumed, so the value is left to it. */
+_Use_decl_annotations_
+VOID AgxwCompletionNoteRefusedFence(PAGXW_ADAPTER Adapter, UINT Fence)
+{
+    LONG completed;
+
+    if (!AgxwIsG17Render(Adapter) || AgxwG17RenderFencesOutstanding(Adapter) ||
+        AgxwImmediateFenceQueueDepth(Adapter) != 0u)
+        return;
+    do {
+        completed = InterlockedCompareExchange(&Adapter->LastCompletedFence, 0, 0);
+        if (!AgxwFenceIdIsNewer(Fence, (UINT)completed))
+            return;
+    } while (InterlockedCompareExchange(&Adapter->LastCompletedFence, (LONG)Fence,
+                                        completed) != completed);
+}
+
 /* G17 render (FAILURE-MODEL.md A8): G17 work never raises
  * AcceptedSubmissionCount. Acknowledging while a G17 fence is queued or
  * running reports LastCompletedFenceId below it: VidSch then treats that
