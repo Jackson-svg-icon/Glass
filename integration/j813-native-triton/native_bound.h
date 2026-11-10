@@ -106,6 +106,21 @@ static int j813_no_foreign_environment(void)
     return 1;
 }
 
+/* The UMD reads the Win32 environment; Honeykrisp reads shared-UCRT getenv.
+ * CRT startup precedes main, so Win32-only changes leave its copy stale. */
+static int
+j813_set_owned_environment(const char *name, const char *value)
+{
+    char actual[MAX_PATH * 2];
+    size_t length = strlen(value);
+    if (length >= sizeof actual || !SetEnvironmentVariableA(name, value) ||
+        _putenv_s(name, value) != 0) return 0;
+    const char *crt = getenv(name);
+    DWORD n = GetEnvironmentVariableA(name, actual, (DWORD)sizeof actual);
+    return n == length && n < sizeof actual && !strcmp(actual, value) &&
+           crt && !strcmp(crt, value);
+}
+
 static int j813_hold_modules(const char *directory)
 {
     char system[MAX_PATH * 2], hash[65];
@@ -133,11 +148,11 @@ static int j813_hold_modules(const char *directory)
                ((unsigned long long)info.nFileSizeHigh << 32) | info.nFileSizeLow, m->path);
     }
     if (!CreateDirectoryA(j813_output, NULL)) return 0;
-    if (!SetEnvironmentVariableA("HONEYKRISP_RT_DEVICE", "1") ||
-        !SetEnvironmentVariableA("DXVK_CONFIG_FILE", j813_modules[5].path) ||
-        !SetEnvironmentVariableA("DXVK_SHADER_CACHE", "0") ||
-        !SetEnvironmentVariableA("DXVK_NO_VR", "1") ||
-        !SetEnvironmentVariableA("DXVK_LOG_PATH", j813_output)) return 0;
+    if (!j813_set_owned_environment("HONEYKRISP_RT_DEVICE", "1") ||
+        !j813_set_owned_environment("DXVK_CONFIG_FILE", j813_modules[5].path) ||
+        !j813_set_owned_environment("DXVK_SHADER_CACHE", "0") ||
+        !j813_set_owned_environment("DXVK_NO_VR", "1") ||
+        !j813_set_owned_environment("DXVK_LOG_PATH", j813_output)) return 0;
     printf("J813_CONFIG defaults=1 shader_cache=0 no_vr=1 runtime_bridge=1 log_path=%s\n", j813_output);
     return 1;
 }
