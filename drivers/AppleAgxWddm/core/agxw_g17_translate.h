@@ -276,6 +276,44 @@ int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
                               struct agxw_g17_render_controls *out_controls,
                               uint64_t usc_required[2]);
 
+/* What agxw_g17_translate_render_detail can say about its run (0.19.18.0,
+ * FAILURE-MODES-refusal-evidence.md): the step whose check refused (DONE when
+ * none; from the status, the steps' statuses being disjoint), every
+ * space->covers() call it made, and the last one when that call refused. It
+ * runs agxw_g17_translate_render unchanged; with a NULL detail it is that
+ * function. */
+enum agxw_g17_translate_step
+{
+    AGXW_G17_TRANSLATE_STEP_NONE = 0,
+    AGXW_G17_TRANSLATE_STEP_PARSE = 1,   /* agxw_g17_parse_render_command */
+    AGXW_G17_TRANSLATE_STEP_PRIOR = 2,   /* the G17 exact-prior refusal */
+    AGXW_G17_TRANSLATE_STEP_ADMIT = 3,   /* agxw_g17_admit_reference_render */
+    AGXW_G17_TRANSLATE_STEP_DEPTH = 4,   /* agxw_g17_validate_m5_reference_depth */
+    AGXW_G17_TRANSLATE_STEP_COMMAND = 5, /* agxw_g17_translate_render_command */
+    AGXW_G17_TRANSLATE_STEP_DONE = 6     /* accepted */
+};
+
+struct agxw_g17_translate_detail
+{
+    uint32_t step;          /* enum agxw_g17_translate_step */
+    uint32_t covers_calls;  /* space->covers() calls, refused one included */
+    uint32_t range_refused; /* 1: the last call returned 0 (the range below) */
+    uint32_t range_access;  /* its enum agxw_g17_gpu_access */
+    uint64_t range_address;
+    uint64_t range_size;
+};
+
+int agxw_g17_translate_render_detail(const uint8_t *payload, size_t bytes,
+                                     const struct agxw_g17_attachment_list *vertex_attachments,
+                                     const struct agxw_g17_attachment_list *fragment_attachments,
+                                     const struct agxw_g17_translate_space *space,
+                                     const struct agxw_g17_render_parameters *profile,
+                                     const struct agxw_g17_render_controls *profile_controls,
+                                     struct agxw_g17_render_parameters *out_parameters,
+                                     struct agxw_g17_render_controls *out_controls,
+                                     uint64_t usc_required[2],
+                                     struct agxw_g17_translate_detail *detail);
+
 #if defined(__cplusplus)
 }
 #endif

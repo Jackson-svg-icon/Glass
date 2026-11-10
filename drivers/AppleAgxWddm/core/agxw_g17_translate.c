@@ -736,3 +736,84 @@ int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
     usc_required[1] = AGXW_G17_TRANSLATE_USC_FRAGMENT_BYTES;
     return 0;
 }
+
+/* ---- 0.19.18.0 detail (FAILURE-MODES-refusal-evidence.md): plumbing only ---- */
+
+/* Forwards every covers() query unchanged and notes it. */
+struct detail_space
+{
+    const struct agxw_g17_translate_space *space;
+    struct agxw_g17_translate_detail *detail;
+};
+
+static int detail_covers(void *context, uint64_t address, uint64_t size,
+                         enum agxw_g17_gpu_access access)
+{
+    struct detail_space *d = (struct detail_space *)context;
+    int ok = d->space->covers(d->space->context, address, size, access);
+
+    d->detail->covers_calls++;
+    if (!ok)
+    {
+        d->detail->range_refused = 1;
+        d->detail->range_access = (uint32_t)access;
+        d->detail->range_address = address;
+        d->detail->range_size = size;
+    }
+    return ok;
+}
+
+/* The step agxw_g17_translate_render's status comes from: the steps'
+ * statuses are disjoint (parse: PAYLOAD_TRUNCATED, PAYLOAD_TAIL; PRIOR_REFUSED;
+ * REFERENCE_REFUSED; DEPTH_REFUSED | variant; everything else is
+ * agxw_g17_translate_render_command's). */
+static uint32_t step_of(int e)
+{
+    if (e == 0)
+        return AGXW_G17_TRANSLATE_STEP_DONE;
+    if (e == AGXW_G17_TRANSLATE_PAYLOAD_TRUNCATED || e == AGXW_G17_TRANSLATE_PAYLOAD_TAIL)
+        return AGXW_G17_TRANSLATE_STEP_PARSE;
+    if (e == AGXW_G17_TRANSLATE_PRIOR_REFUSED)
+        return AGXW_G17_TRANSLATE_STEP_PRIOR;
+    if (e == AGXW_G17_TRANSLATE_REFERENCE_REFUSED)
+        return AGXW_G17_TRANSLATE_STEP_ADMIT;
+    if ((e & AGXW_G17_TRANSLATE_DEPTH_REFUSED) != 0)
+        return AGXW_G17_TRANSLATE_STEP_DEPTH;
+    return AGXW_G17_TRANSLATE_STEP_COMMAND;
+}
+
+int agxw_g17_translate_render_detail(const uint8_t *payload, size_t bytes,
+                                     const struct agxw_g17_attachment_list *vertex_attachments,
+                                     const struct agxw_g17_attachment_list *fragment_attachments,
+                                     const struct agxw_g17_translate_space *space,
+                                     const struct agxw_g17_render_parameters *profile,
+                                     const struct agxw_g17_render_controls *profile_controls,
+                                     struct agxw_g17_render_parameters *out_parameters,
+                                     struct agxw_g17_render_controls *out_controls,
+                                     uint64_t usc_required[2],
+                                     struct agxw_g17_translate_detail *detail)
+{
+    struct agxw_g17_translate_space noted;
+    struct detail_space ds;
+    int e;
+
+    if (detail == NULL)
+        return agxw_g17_translate_render(payload, bytes, vertex_attachments, fragment_attachments,
+                                         space, profile, profile_controls, out_parameters,
+                                         out_controls, usc_required);
+    memset(detail, 0, sizeof(*detail));
+    if (space->covers != NULL)
+    {
+        ds.space = space;
+        ds.detail = detail;
+        noted = *space;
+        noted.context = &ds;
+        noted.covers = detail_covers;
+        space = &noted;
+    }
+    e = agxw_g17_translate_render(payload, bytes, vertex_attachments, fragment_attachments, space,
+                                  profile, profile_controls, out_parameters, out_controls,
+                                  usc_required);
+    detail->step = step_of(e);
+    return e;
+}

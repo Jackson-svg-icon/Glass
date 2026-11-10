@@ -462,6 +462,8 @@ static int covers(struct agxw_g17_job *j, uint64_t va, uint64_t size, int write)
 {
     if (size == 0u || va + size <= va)
         return 0;
+    if (j->vm_covers != NULL) /* 0.19.18.0: the refusal replay's client VM */
+        return j->vm_covers(j->vm_covers_context, va, size, write);
     for (uint64_t page = va & ~(PAGE - 1u); page < va + size; page += PAGE)
     {
         uint64_t pa = 0, pte = 0;
@@ -684,29 +686,89 @@ static int translate_covers(void *context, uint64_t address, uint64_t size,
 
 /* drm.rs M5Queue::submit's render path (core/agxw_g17_translate.c, checked
  * against the Rust): the raw M5 payload against the VM, from the reference
- * profile (graphics_job.rs triangle_parameters). Writes nothing on refusal. */
+ * profile (graphics_job.rs triangle_parameters). Writes nothing on refusal.
+ * `refusal` (optional, 0.19.18.0) gets the translator's status and detail
+ * and the USC check. */
 static int translate_to(struct agxw_g17_job *j, const void *payload, size_t bytes,
                         struct agxw_g17_render_parameters *p, struct agxw_g17_render_controls *ctl,
-                        uint64_t usc_required[2])
+                        uint64_t usc_required[2], struct agxw_g17_job_refusal *refusal)
 {
     const struct agxw_g17_translate_space space = {j, translate_covers, USC_EXEC_BASE, DRIVER_BASE,
                                                    USER_END};
     int status;
     triangle_parameters(&j->next_profile, &j->next_profile_controls);
-    status = agxw_g17_translate_render((const uint8_t *)payload, bytes, NULL, NULL, &space,
-                                       &j->next_profile, &j->next_profile_controls, p, ctl,
-                                       usc_required);
+    status = agxw_g17_translate_render_detail((const uint8_t *)payload, bytes, NULL, NULL, &space,
+                                              &j->next_profile, &j->next_profile_controls, p, ctl,
+                                              usc_required, refusal != NULL ? &refusal->detail : NULL);
+    if (refusal != NULL)
+        refusal->translate_status = status;
     if (status != 0)
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, (uint64_t)(uint32_t)status);
     if (usc_required[0] == 0u || usc_required[0] > USC_CAPACITY || usc_required[1] == 0u ||
         usc_required[1] > USC_CAPACITY)
+    {
+        if (refusal != NULL)
+            refusal->job_check = AGXW_G17_JOB_CHECK_USC;
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
+    }
     return 0;
 }
 
+/* Item 81 (open): the first command, with the evidence (0.19.18.0). */
 static int translate(struct agxw_g17_job *j, const void *payload, size_t bytes)
 {
-    return translate_to(j, payload, bytes, &j->parameters, &j->controls, j->usc_required);
+    memset(&j->refusal, 0, sizeof(j->refusal));
+    j->refusal.status = translate_to(j, payload, bytes, &j->parameters, &j->controls,
+                                     j->usc_required, &j->refusal);
+    return j->refusal.status;
+}
+
+/* Item 75's check: translate into next_*, then the five parameters the
+ * descriptors were built for must be the retained ones. */
+static int check_command(struct agxw_g17_job *j, const void *command, size_t command_bytes,
+                         int compare, struct agxw_g17_job_refusal *r)
+{
+    const struct agxw_g17_render_parameters *was = &j->parameters, *now_p = &j->next_parameters;
+    int status;
+
+    memset(r, 0, sizeof(*r));
+    r->retained[0] = was->width, r->retained[1] = was->height, r->retained[2] = was->layers;
+    r->retained[3] = was->utile_config, r->retained[4] = was->tib_blocks;
+    status = translate_to(j, command, command_bytes, &j->next_parameters, &j->next_controls,
+                          j->next_usc_required, r);
+    if (status == 0 && compare)
+    {
+        r->compared = 1;
+        r->command[0] = now_p->width, r->command[1] = now_p->height, r->command[2] = now_p->layers;
+        r->command[3] = now_p->utile_config, r->command[4] = now_p->tib_blocks;
+        for (uint32_t i = 0; i < AGXW_G17_JOB_COMPARED; i++)
+            if (r->command[i] != r->retained[i])
+            {
+                r->mismatch_mask |= 1u << i;
+                if (r->mismatch == AGXW_G17_JOB_MISMATCH_NONE)
+                    r->mismatch = i + 1u;
+            }
+        if (r->mismatch_mask != 0u)
+            status = AGXW_G17_JOB_ERR_TRANSLATE;
+    }
+    r->status = status;
+    return status;
+}
+
+int agxw_g17_job_check_command(struct agxw_g17_job *job, const void *command, size_t command_bytes,
+                               int compare,
+                               int (*vm_covers)(void *context, uint64_t va, uint64_t size, int write),
+                               void *vm_context, struct agxw_g17_job_refusal *refusal)
+{
+    int status;
+    if (job == NULL || refusal == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    job->vm_covers = vm_covers;
+    job->vm_covers_context = vm_context;
+    status = check_command(job, command, command_bytes, compare, refusal);
+    job->vm_covers = NULL;
+    job->vm_covers_context = NULL;
+    return status;
 }
 
 /* ---- Driver objects in the user VM ------------------------------------------------------- */
@@ -1930,6 +1992,8 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
 
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    /* 0.19.18.0: only this submit's command check may leave evidence. */
+    memset(&j->refusal, 0, sizeof(j->refusal));
     /* Items 51, 71: only after a retired generation, one in flight, live session. */
     if (j->generation == 0u)
     {
@@ -1971,18 +2035,12 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         return AGXW_G17_JOB_ERR_BUSY; /* nothing written: the session continues */
     if (command != NULL)
     {
-        /* Item 75: translate and compare before any write; a refusal leaves no trace. */
+        /* Item 75: translate and compare before any write; a refusal leaves no
+         * trace. Its evidence is a separate copy, j->refusal (0.19.18.0). */
         const uint32_t saved_stage = j->trace.failed_stage;
         const int32_t saved_status = j->trace.status;
         const uint64_t saved_detail = j->trace.detail;
-        const struct agxw_g17_render_parameters *was = &j->parameters, *now_p = &j->next_parameters;
-        status = translate_to(j, command, command_bytes, &j->next_parameters, &j->next_controls,
-                              j->next_usc_required);
-        if (status == 0 &&
-            (now_p->width != was->width || now_p->height != was->height ||
-             now_p->layers != was->layers || now_p->utile_config != was->utile_config ||
-             now_p->tib_blocks != was->tib_blocks))
-            status = AGXW_G17_JOB_ERR_TRANSLATE;
+        status = check_command(j, command, command_bytes, 1, &j->refusal);
         j->trace.failed_stage = saved_stage;
         j->trace.status = saved_status;
         j->trace.detail = saved_detail;

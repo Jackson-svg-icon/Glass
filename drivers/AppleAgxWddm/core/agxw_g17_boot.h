@@ -578,7 +578,19 @@ enum agxw_g17_ddi_reason {
      * where = vm | ctx << 8 | context id << 16, status = the process's
      * dropped-update count, detail = agxw_g17_ddi_binds_dropped_detail (its
      * first drop). */
-    AGXW_G17_REASON_BINDS_DROPPED = 40
+    AGXW_G17_REASON_BINDS_DROPPED = 40,
+    /* FAILURE-MODES-refusal-evidence.md (0.19.18.0). JOB_SUBMIT after a
+     * JOB_SUBMIT_REFUSED, or JOB_OPEN after a JOB_OPEN_FAILED, whose cause is
+     * the command check (agxw_g17_refusal_account). status = the translator's
+     * status (0: it accepted). where: step [3:0], first mismatching parameter
+     * [6:4] (1 width .. 5 tib_blocks), mismatch mask [11:7], USC check [12],
+     * detail is the refused covers() range [13], persisted record [14],
+     * truncated [15], payload field offset [27:16] (0xfff none), boot count
+     * [31:28] (saturating). detail: mismatch: retained [31:0] | command
+     * [63:32] (saturating); range: address [47:0] | size [61:48]
+     * (saturating) | access [63:62]; else the field's value. The first 8 per
+     * boot, then powers of two of the count. */
+    AGXW_G17_REASON_REFUSAL = 41
 };
 /* AGXW_G17_REASON_SINGLE_PAGE verdicts (where[28:27]). */
 enum agxw_g17_single_page_verdict {

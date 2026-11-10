@@ -33,6 +33,7 @@
 #include "agxw_g17_boot.h"
 #include "agxw_g17_bundle.h"
 #include "agxw_g17_render.h"
+#include "agxw_g17_translate.h"
 #include "agxw_g17_uapi.h"
 
 #if defined(__cplusplus)
@@ -336,6 +337,35 @@ struct agxw_g17_job_object {
     struct agxw_g17_job_memory memory;
 };
 
+/* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md): what the last command check
+ * found, kept apart from the trace (item 75: a refusal leaves no trace).
+ * agxw_g17_job_submit clears it on entry; only the check (translate and the
+ * five comparisons, or open's translate) fills it. The job core never reads
+ * it. */
+enum agxw_g17_job_mismatch {
+    AGXW_G17_JOB_MISMATCH_NONE = 0,
+    AGXW_G17_JOB_MISMATCH_WIDTH = 1,
+    AGXW_G17_JOB_MISMATCH_HEIGHT = 2,
+    AGXW_G17_JOB_MISMATCH_LAYERS = 3,
+    AGXW_G17_JOB_MISMATCH_UTILE_CONFIG = 4,
+    AGXW_G17_JOB_MISMATCH_TIB_BLOCKS = 5
+};
+#define AGXW_G17_JOB_COMPARED 5u
+#define AGXW_G17_JOB_CHECK_USC 5u /* translate_to's own check: the USC sizes */
+struct agxw_g17_job_refusal {
+    int32_t status;           /* 0, or AGXW_G17_JOB_ERR_TRANSLATE: the check refused */
+    int32_t translate_status; /* agxw_g17_translate_render's (0: it accepted) */
+    uint32_t job_check;       /* AGXW_G17_JOB_CHECK_USC, else 0 */
+    uint32_t mismatch;        /* the first enum agxw_g17_job_mismatch */
+    uint32_t mismatch_mask;   /* bit (id - 1) per mismatching parameter */
+    uint32_t compared;        /* 1: the five comparisons ran (submit, translator accepted) */
+    /* width, height, layers, utile_config, tib_blocks: retained, and the
+     * command's when the translator accepted it. */
+    uint64_t retained[AGXW_G17_JOB_COMPARED];
+    uint64_t command[AGXW_G17_JOB_COMPARED];
+    struct agxw_g17_translate_detail detail;
+};
+
 struct agxw_g17_job {
     struct agxw_g17_job_ops ops;
     struct agxw_g17_boot *boot;
@@ -402,6 +432,12 @@ struct agxw_g17_job {
     uint32_t reserved_scrub;
     uint64_t scrub_bytes;  /* driver-object bytes the last scrub zeroed */
     uint64_t scrub_detail; /* why the last scrub was refused, else 0 */
+    /* 0.19.18.0: the last command check's evidence (see above), and the
+     * client VM's covers() for the refusal replay (agxw_g17_job_check_command
+     * sets it for its call only; NULL: the job's own VM walk). */
+    struct agxw_g17_job_refusal refusal;
+    int (*vm_covers)(void *context, uint64_t va, uint64_t size, int write);
+    void *vm_covers_context;
 };
 
 enum agxw_g17_job_phase {
@@ -576,6 +612,16 @@ int agxw_g17_job_scrub_enforced(const struct agxw_g17_job *job);
  * after the first write faults the session. */
 int agxw_g17_job_submit(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect);
+/* 0.19.18.0: the check agxw_g17_job_submit (compare = 1, against
+ * job->parameters) or agxw_g17_job_open (compare = 0) runs on a command,
+ * with the client VM's covers() supplied by the caller (NULL: the job's own
+ * VM walk). For the refusal replay (integration/agx-wddm-g17-refusal), on a
+ * zeroed job whose parameters hold the retained values. Writes job->next_*,
+ * job->trace (as the check does) and *refusal; returns 0 or ERR_TRANSLATE. */
+int agxw_g17_job_check_command(struct agxw_g17_job *job, const void *command, size_t command_bytes,
+                               int compare,
+                               int (*vm_covers)(void *context, uint64_t va, uint64_t size, int write),
+                               void *vm_context, struct agxw_g17_job_refusal *refusal);
 /* One bounded step for the generation in flight: services the firmware,
  * publishes a split generation's fragment record once its TA retired, and
  * reports retirement (*tag) or a failure (faulted, terminal). */
