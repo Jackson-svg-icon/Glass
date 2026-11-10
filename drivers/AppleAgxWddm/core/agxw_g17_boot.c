@@ -1468,6 +1468,47 @@ uint64_t agxw_g17_ddi_prewarm_detail(uint32_t pass, uint32_t blocks, uint64_t by
            (saturate(bytes >> 14, 16) << 32) | saturate(elapsed_us, 32);
 }
 
+/* ---- FAILURE-MODES-singlepage.md: paging journal lines ---- */
+
+uint32_t agxw_g17_ddi_single_page_where(uint32_t start_index, uint32_t count,
+                                        uint32_t verdict, uint32_t flags)
+{
+    return (uint32_t)(saturate(start_index, 13) | (saturate(count, 14) << 13) |
+                      ((uint64_t)(verdict & 3u) << 27) | ((uint64_t)((flags >> 3) & 1u) << 29) |
+                      ((uint64_t)(flags & 1u) << 30) | ((uint64_t)((flags >> 1) & 1u) << 31));
+}
+
+uint64_t agxw_g17_ddi_single_page_detail(uint64_t first_pa, uint64_t leaf_base_va,
+                                         uint64_t allocation_offset)
+{
+    return saturate(first_pa >> 12, 36) | (saturate(leaf_base_va >> 25, 17) << 36) |
+           (saturate(allocation_offset >> 12, 11) << 53);
+}
+
+uint32_t agxw_g17_ddi_drop_where(uint32_t operation, uint32_t level, uint32_t flags,
+                                 uint32_t detail, uint32_t process_count)
+{
+    return (uint32_t)(saturate(operation, 8) | (saturate(level, 2) << 8) |
+                      ((uint64_t)(flags & 0xfu) << 10) | (saturate(detail, 8) << 14) |
+                      (saturate(process_count, 10) << 22));
+}
+
+uint64_t agxw_g17_ddi_drop_detail(uint64_t va, uint32_t count, uint64_t driver_protection,
+                                  int has_allocation, int hardware_skipped, int single_page)
+{
+    return (va & UINT64_C(0x3ffffffffff)) | (saturate(count, 14) << 42) |
+           ((driver_protection & 0xfu) << 56) | ((uint64_t)(has_allocation != 0) << 60) |
+           ((uint64_t)(hardware_skipped != 0) << 61) | ((uint64_t)(single_page != 0) << 62);
+}
+
+uint64_t agxw_g17_ddi_binds_dropped_detail(uint64_t va, uint32_t detail, uint32_t operation,
+                                           uint32_t flags, uint32_t level)
+{
+    return (va & UINT64_C(0x3ffffffffff)) | (saturate(detail, 8) << 42) |
+           (saturate(operation, 6) << 50) | ((uint64_t)(flags & 0xfu) << 56) |
+           (saturate(level, 2) << 60);
+}
+
 /* ---- A9 stall probe ---- */
 
 void agxw_g17_stall_follow(struct agxw_g17_stall_probe *p, int has_head, uint32_t fence,

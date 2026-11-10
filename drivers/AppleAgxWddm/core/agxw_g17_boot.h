@@ -562,7 +562,29 @@ enum agxw_g17_ddi_reason {
      * detail = ordinal << 48 (1 = the device that opened it, + 1 per
      * hand-off) | mode << 40 (AGXW_G17_BINDING_*) | generations this device
      * retired << 20 | the job's last retired generation (20 bits each). */
-    AGXW_G17_REASON_BINDING = 37
+    AGXW_G17_REASON_BINDING = 37,
+    /* FAILURE-MODES-singlepage.md (0.19.17.0). BUILD_PAGING: a level-0
+     * DriverProtection SINGLE_PAGE update was applied (one read-only AGX PTE
+     * in every touched entry, or all invalid). where =
+     * agxw_g17_ddi_single_page_where, status = AllocationSizeInBytes
+     * (saturating u32), detail = agxw_g17_ddi_single_page_detail. */
+    AGXW_G17_REASON_SINGLE_PAGE = 38,
+    /* BUILD_PAGING: a client-process level-0 update the KMD would not apply
+     * was dropped: invalid entries written, process marked, SUCCESS returned.
+     * where = agxw_g17_ddi_drop_where, status = the internal refusal status,
+     * detail = agxw_g17_ddi_drop_detail. */
+    AGXW_G17_REASON_PAGING_DROPPED = 39,
+    /* SUBMIT: refused because the context's process has dropped binds.
+     * where = vm | ctx << 8 | context id << 16, status = the process's
+     * dropped-update count, detail = agxw_g17_ddi_binds_dropped_detail (its
+     * first drop). */
+    AGXW_G17_REASON_BINDS_DROPPED = 40
+};
+/* AGXW_G17_REASON_SINGLE_PAGE verdicts (where[28:27]). */
+enum agxw_g17_single_page_verdict {
+    AGXW_G17_SINGLE_PAGE_INVALID = 0,  /* every entry invalid (unmap/eviction) */
+    AGXW_G17_SINGLE_PAGE_REPEATED = 1, /* >= 2 identical 4-PFN groups: the cycle repeats */
+    AGXW_G17_SINGLE_PAGE_ONE_GROUP = 2 /* one group: no repetition to observe */
 };
 enum agxw_g17_binding_mode {
     AGXW_G17_BINDING_SCRUB_ENFORCED = 1, /* hand-offs need the scrub (job item 91) */
@@ -615,6 +637,30 @@ void agxw_g17_ddi_journal_record(struct agxw_g17_ddi_journal *journal, uint16_t 
 uint64_t agxw_g17_ddi_pool_detail(uint32_t hits, uint32_t misses, uint64_t live_us);
 uint64_t agxw_g17_ddi_prewarm_detail(uint32_t pass, uint32_t blocks, uint64_t bytes,
                                      uint64_t elapsed_us);
+/* AGXW_G17_REASON_SINGLE_PAGE. where: StartIndex [12:0], count [26:13]
+ * (saturating), verdict [28:27], Use64KBPages [29], Repeat [30],
+ * InitialUpdate [31]; StartIndex/count are in the update's own entry units.
+ * detail: first PFN (PA >> 12) [35:0], the leaf's base VA >> 25 [52:36]
+ * (VA = base + StartIndex * entry size), AllocationOffsetInBytes >> 12
+ * [63:53] (saturating at 0x7ff). */
+uint32_t agxw_g17_ddi_single_page_where(uint32_t start_index, uint32_t count,
+                                        uint32_t verdict, uint32_t flags);
+uint64_t agxw_g17_ddi_single_page_detail(uint64_t first_pa, uint64_t leaf_base_va,
+                                         uint64_t allocation_offset);
+/* AGXW_G17_REASON_PAGING_DROPPED. where: operation [7:0], level [9:8],
+ * flags [13:10], refusal detail [21:14], the process's dropped count [31:22]
+ * (saturating). detail: first VA [41:0], count [55:42] (saturating),
+ * DriverProtection [59:56], hAllocation present [60], hardware twin left
+ * unwritten because the VA could not be placed [61], SINGLE_PAGE [62]. */
+uint32_t agxw_g17_ddi_drop_where(uint32_t operation, uint32_t level, uint32_t flags,
+                                 uint32_t detail, uint32_t process_count);
+uint64_t agxw_g17_ddi_drop_detail(uint64_t va, uint32_t count, uint64_t driver_protection,
+                                  int has_allocation, int hardware_skipped, int single_page);
+/* AGXW_G17_REASON_BINDS_DROPPED detail, from the process's first drop:
+ * VA [41:0], refusal detail [49:42], operation [55:50], flags [59:56],
+ * level [61:60]. */
+uint64_t agxw_g17_ddi_binds_dropped_detail(uint64_t va, uint32_t detail, uint32_t operation,
+                                           uint32_t flags, uint32_t level);
 
 /* ---- FAILURE-MODEL.md A9: a G17 fence not reported within TdrDelay ---- */
 /* The node is serial, so the packet dxgkrnl times is the oldest G17 fence not

@@ -377,6 +377,45 @@ uint64_t agxw_update_protection_canonicalize(
     uint8_t overlaps_live_usc_window,
     uint32_t *reason_out);
 
+/*
+ * CONTRACT.md SS3.5/SS4.7 AGXW_VAPROT_SINGLE_PAGE for one level-0 leaf update
+ * whose 4 KiB source entries the wrapper has converted and normalized into
+ * `group_count` consecutive four-entry groups (FAILURE-MODES-singlepage.md).
+ *
+ * VidMm's AllocationOffset and repeat encoding are inferred, not proven, so
+ * this validates PFNs, never offsets: every group must equal group 0 field by
+ * field, and group 0 must be four contiguous 16 KiB-aligned PFNs. The result
+ * is ONE AGX PTE for every output entry. It is read-only whatever the request
+ * said: every source entry must already be ReadOnly, DriverProtection must
+ * carry neither WRITE_ONLY nor TIMESTAMP, the encoder input is forced
+ * read-only, and the encoded PTE must decode to exactly the UAT core's
+ * read-only user protection. An all-invalid request (unmap, eviction) yields
+ * 0. Anything else is refused; there is no partial or "safe enough" encode.
+ *
+ * Returns AGXW_SINGLE_PAGE_OK with *pte_out and *verdict_out
+ * (AGXW_G17_SINGLE_PAGE_* values: 0 invalid, 1 repeated cycle, 2 one group),
+ * or a negative AGXW_SINGLE_PAGE_ERR_*.
+ */
+#define AGXW_SINGLE_PAGE_OK 0
+#define AGXW_SINGLE_PAGE_ERR_ARGUMENT (-1)
+#define AGXW_SINGLE_PAGE_ERR_MIXED (-2)          /* valid and invalid entries */
+#define AGXW_SINGLE_PAGE_ERR_NOT_REPEATING (-3)  /* a group differs from group 0 */
+#define AGXW_SINGLE_PAGE_ERR_NOT_CONTIGUOUS (-4) /* group 0 not one encodable 16 KiB page */
+#define AGXW_SINGLE_PAGE_ERR_WRITABLE (-5)       /* write asked for, or not provably RO */
+int agxw_single_page_leaf_encode(const struct agxw_dxgk_pte *groups, uint32_t group_count,
+                                 uint64_t driver_protection, uint64_t *pte_out,
+                                 uint32_t *verdict_out);
+
+/*
+ * The native entries a dropped level-0 update touches (never-fail paging):
+ * its logical range rounded out to whole 16 KiB entries and clamped to the
+ * leaf. `use64k` selects 64 KiB logical entries (four native entries each).
+ * Returns 0 with a non-empty span, or -1 with *count_out = 0 when no entry of
+ * the leaf is touched (count 0, or StartIndex past the leaf).
+ */
+int agxw_leaf_drop_span(uint32_t start_index, uint32_t count, uint8_t use64k,
+                        uint32_t *destination_index_out, uint32_t *count_out);
+
 #if defined(__cplusplus)
 }
 #endif

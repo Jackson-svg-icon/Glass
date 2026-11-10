@@ -841,3 +841,111 @@ int agxw_leaf_update_driver_span(uint64_t first_pte_va, uint32_t start_index,
     *skip_count = (uint32_t)((hi - va0 + native - 1u) / native) - *skip_first;
     return 0;
 }
+
+static int agxw_dxgk_pte_same(const struct agxw_dxgk_pte *a, const struct agxw_dxgk_pte *b)
+{
+    return a->page_address == b->page_address && a->valid == b->valid &&
+           a->zero == b->zero && a->cache_coherent == b->cache_coherent &&
+           a->read_only == b->read_only && a->no_execute == b->no_execute &&
+           a->large_page == b->large_page && a->segment == b->segment &&
+           a->physical_adapter_index == b->physical_adapter_index &&
+           a->page_table_page_size == b->page_table_page_size;
+}
+
+int agxw_single_page_leaf_encode(const struct agxw_dxgk_pte *groups, uint32_t group_count,
+                                 uint64_t driver_protection, uint64_t *pte_out,
+                                 uint32_t *verdict_out)
+{
+    struct agxw_dxgk_pte page[AGXW_PTE_GROUP_COALESCE_4K];
+    struct ntasi_agx_uat_prot got, read_only;
+    uint64_t entries, i, pa = 0, pte = 0;
+    uint32_t g;
+
+    if (pte_out != NULL)
+        *pte_out = 0;
+    if (verdict_out != NULL)
+        *verdict_out = 0;
+    if (groups == NULL || pte_out == NULL || verdict_out == NULL || group_count == 0u ||
+        group_count > AGXW_PAGING_MAX_STAGED_ENTRIES)
+        return AGXW_SINGLE_PAGE_ERR_ARGUMENT;
+    entries = (uint64_t)group_count * AGXW_PTE_GROUP_COALESCE_4K;
+    for (i = 1; i < entries; i++) {
+        if ((groups[i].valid != 0u) != (groups[0].valid != 0u))
+            return AGXW_SINGLE_PAGE_ERR_MIXED;
+    }
+    if (!groups[0].valid) {
+        /* An unmap or eviction of a fill: every group must be a clean
+         * invalid group, exactly what the ordinary path would accept. */
+        for (g = 0; g < group_count; g++) {
+            if (agxw_pte_group_coalesce(&groups[(uint64_t)g * AGXW_PTE_GROUP_COALESCE_4K],
+                                        AGXW_PTE_GROUP_COALESCE_4K, 0u, &pte) != 0 ||
+                pte != 0u)
+                return AGXW_SINGLE_PAGE_ERR_NOT_CONTIGUOUS;
+        }
+        *verdict_out = 0u; /* AGXW_G17_SINGLE_PAGE_INVALID */
+        return AGXW_SINGLE_PAGE_OK;
+    }
+    /* Read-only is the KMD's, not the client's: refuse any write request. */
+    if ((driver_protection & (AGXW_VAPROT_WRITE_ONLY | AGXW_VAPROT_TIMESTAMP)) != 0u)
+        return AGXW_SINGLE_PAGE_ERR_WRITABLE;
+    for (i = 0; i < entries; i++) {
+        if (!groups[i].read_only)
+            return AGXW_SINGLE_PAGE_ERR_WRITABLE;
+    }
+    /* One physical page repeated: every group equals group 0 exactly. */
+    for (g = 1; g < group_count; g++) {
+        for (i = 0; i < AGXW_PTE_GROUP_COALESCE_4K; i++) {
+            if (!agxw_dxgk_pte_same(&groups[(uint64_t)g * AGXW_PTE_GROUP_COALESCE_4K + i],
+                                    &groups[i]))
+                return AGXW_SINGLE_PAGE_ERR_NOT_REPEATING;
+        }
+    }
+    for (i = 0; i < AGXW_PTE_GROUP_COALESCE_4K; i++) {
+        page[i] = groups[i];
+        page[i].read_only = 1u;
+    }
+    if (agxw_pte_group_coalesce(page, AGXW_PTE_GROUP_COALESCE_4K, driver_protection, &pte) != 0 ||
+        pte == 0u)
+        return AGXW_SINGLE_PAGE_ERR_NOT_CONTIGUOUS;
+    /* Prove the encoded word read-only against the UAT core's own matrix. */
+    if (ntasi_agx_uat_pte_decode(&ntasi_agx_uat_params_g13g14, pte, &pa, &got) !=
+            NTASI_AGX_UAT_OK ||
+        ntasi_agx_uat_user_protection(true, false, &read_only) != NTASI_AGX_UAT_OK ||
+        got.os != read_only.os || got.ap != read_only.ap || got.uxn != read_only.uxn ||
+        got.pxn != read_only.pxn || got.attridx != read_only.attridx ||
+        got.sh != read_only.sh || got.ng != read_only.ng || pa != groups[0].page_address)
+        return AGXW_SINGLE_PAGE_ERR_WRITABLE;
+    *pte_out = pte;
+    *verdict_out = group_count >= 2u ? 1u /* REPEATED */ : 2u /* ONE_GROUP */;
+    return AGXW_SINGLE_PAGE_OK;
+}
+
+int agxw_leaf_drop_span(uint32_t start_index, uint32_t count, uint8_t use64k,
+                        uint32_t *destination_index_out, uint32_t *count_out)
+{
+    const uint64_t native = UINT64_C(1) << AGXW_PT_INDEX_BITS;
+    const uint64_t per = use64k ? (uint64_t)AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE : 1u;
+    const uint64_t logical = use64k ? native / per : native * AGXW_PTE_GROUP_COALESCE_4K;
+    uint64_t end, first, last;
+
+    if (destination_index_out != NULL)
+        *destination_index_out = 0u;
+    if (count_out != NULL)
+        *count_out = 0u;
+    if (destination_index_out == NULL || count_out == NULL || count == 0u ||
+        (uint64_t)start_index >= logical)
+        return -1;
+    end = (uint64_t)start_index + count;
+    if (end > logical)
+        end = logical;
+    if (use64k) {
+        first = (uint64_t)start_index * per;
+        last = end * per;
+    } else {
+        first = (uint64_t)start_index / AGXW_PTE_GROUP_COALESCE_4K;
+        last = (end + AGXW_PTE_GROUP_COALESCE_4K - 1u) / AGXW_PTE_GROUP_COALESCE_4K;
+    }
+    *destination_index_out = (uint32_t)first;
+    *count_out = (uint32_t)(last - first);
+    return 0;
+}
