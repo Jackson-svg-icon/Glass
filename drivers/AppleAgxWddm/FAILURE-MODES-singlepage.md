@@ -53,7 +53,7 @@ only be read.
 | P3 | Offsets misread. VidMm's per-piece `AllocationOffsetInBytes` (0, or linear 0xB0000 for the upper piece) and its repeat encoding are inferred, not proven. | Offsets are never used to index anything. PFNs are validated, not offsets. The leaf transaction, which indexes allocation pages by offset + i × 16 KiB and would run past the 64 KiB BO, is never opened. Offset and size are only journaled and recorded. | `replay_lower_piece`, `replay_upper_piece` (offset 0 and 0xB0000) |
 | W1 | The fill is writable. A single page aliased writable across 32 MiB lets one GPU write show up everywhere. | The KMD forces read-only: the encoder input has `read_only=1` whatever the client asked. The request is dropped unless every source PTE is ReadOnly, DriverProtection has neither WRITE_ONLY nor TIMESTAMP, and the encoded AGX PTE's permission decodes exactly to the UAT core's own read-only user protection (`ntasi_agx_uat_user_protection(read, !write)`). There is no "proven safe" escape. | `drop_sp_writable`, `drop_sp_write_only` |
 | W2 | USC + SINGLE_PAGE gives an executable alias. | Allowed only if read-only (W1). `effective_driver_protection` canonicalisation still applies, and `USC` contradicting `NoExecute` drops. Mesa never sends it. | covered by W1 encode check |
-| U1 | Use64KBPages piece (one 64 KiB entry per logical index). A valid 64 KiB entry repeated would repeat 64 KiB, not the 16 KiB unit the UMD asked for. | A valid Use64KB SINGLE_PAGE update is dropped (detail 197). An all-invalid one (eviction/unmap) applies as invalid entries. | `drop_sp_use64k`, `sp_use64k_invalid` |
+| U1 | Use64KBPages piece (one 64 KiB entry per logical index). A valid 64 KiB entry repeated would repeat 64 KiB, not the 16 KiB unit the UMD asked for. | A valid Use64KB SINGLE_PAGE update is dropped (detail 20, SP_USE64K). An all-invalid one (eviction/unmap) applies as invalid entries. | `drop_sp_use64k`, `sp_use64k_invalid` |
 | G1 | Partial 16 KiB groups (StartIndex or count not a multiple of 4) with hAllocation. Writing a whole AGX entry would map a neighbouring 4 KiB range the update does not cover. | The span test (detail 8) refuses, and the update drops to invalid entries for every touched group. This is not the G17 partial-leaf branch, which is only for allocationless updates. | `drop_sp_partial_group` |
 | G2 | Interaction with the G17 partial-leaf branch (`hAllocation == NULL`). | SINGLE_PAGE apply needs `hAllocation`, so the branches are disjoint. An allocationless invalidation that carries the SINGLE_PAGE bit (an unmap) takes the ordinary path, where SINGLE_PAGE is irrelevant for invalid PTEs. | `overlap_destroy_unmap` |
 | S1 | Shadows. A non-contiguous fill must never create a fallback shadow (2048 shadows; each also makes every G17 submit refuse SHADOW_PRESENT). | The single-page path never calls `AgxwPrepareAllocationLeafTransactionLocked`. A non-contiguous group drops (P2). `ShadowLive` is unchanged by every SINGLE_PAGE case. | all `sp_*` cases check `shadow_live == 0` |
@@ -77,7 +77,7 @@ only be read.
 | D5 | The refusal line does not say why. | `SUBMIT/BINDS_DROPPED`: status = the process's dropped count; detail = first dropped VA [41:0], its detail [49:42], op [55:50], flags [59:56]. | `drop_*`: decoded refusal names the first drop |
 | D6 | Work already queued or running when the drop happens. VidMm needs the address space idle for page-table updates (`PageTableUpdateRequireAddressSpaceIdle`, `AppleAgxWddmProfile.c:90`), so this should not happen. | If a VM of the marked process is in flight or has pending generations, the drop treats it like fix 1c's PDE re-assert failure (`G17Render.c:1688-1699`): fault the running fence, drop outstanding work, adapter lost. | not reachable offline without a running job; by construction |
 | D7 | The first-failure record is overwritten by later updates (diagnostics on: every `AgxwCaptureUpdate(FALSE)` rewrites the shape) or by later drops. | `PagingFailureLatched` freezes the shape at the first drop or failure. Only a fatal kept failure may replace it. The persisted detail comes from `PagingFailureLatchedDetail`. | `drop_record_first_kept` |
-| D8 | Journal overflow from a drop storm, or a registry write per drop. | Drop lines: the first 16 per boot, then powers of two of the adapter count. Persist: the first 16, then powers of two. The counter itself is exact in memory and at every persist. | `drop_storm_rate_limit` |
+| D8 | Journal overflow from a drop storm, or a registry write per drop. | Drop lines: every process's first drop (the one its refusals name), the first 16 per boot, then powers of two of the adapter count. Registry: the whole record once (first drop, flushed); after that one DWORD (`AgxwPagingDroppedUpdates`) per drop, flushed for the first 16 and at powers of two. The persisted counter is exact after every drop. | `drop_storm_rate_limit` |
 | D9 | A drop is applied to the system/paging process or an allocationless VidMm-internal update, hiding a real KMD bug. | Drop needs a G17 adapter, level 0, hProcess valid and non-system (`AgxwG17RenderGuardedProcessLocked`), and a droppable detail/status (list below). Everything else keeps today's behaviour. | `kept_system_process` |
 | D10 | Dropping where KMD state is not trustworthy. | Statuses that poison (INVALID_DEVICE_STATE, DEVICE_NOT_READY, DEVICE_REMOVED, IO_TIMEOUT, INTERNAL_ERROR) and DEVICE_BUSY (the shadow-writer retry) are never dropped. | `kept_device_busy` (by inspection), see kept list |
 | D11 | The drop's own write fails (no hardware twin can be prepared: reserve exhausted, or the twin preflight refuses ≥191). | Then nothing was written and the original failure is returned (kept). This is the only resource-exhaustion case that stays a failure. | `kept_twin_unavailable` |
@@ -91,7 +91,10 @@ only be read.
 
 Details 3 FLAGS, 5 PROTECTION, 6 PARTIAL_CLEAR, 8 SPAN, 9 VA, 10 ALLOCATION,
 11 ALLOCATION_RANGE, 16 LEAF_64K, 17 LEAF_4K, 19 PARTIAL_LIVE, the leaf
-semantics 161-179 and 183, and the new single-page details 197-199. Statuses:
+semantics 161-179 and 183, and the new single-page details 20 SP_USE64K,
+21 SP_MIXED, 22 SP_NOT_REPEATING, 23 SP_NOT_CONTIGUOUS and 24 SP_WRITABLE.
+Detail 183 cannot be reached for a leaf entry, because the address
+normalization refuses a PFN at or above 2^48 first (detail 17). Statuses:
 INVALID_PARAMETER, INVALID_HANDLE, NOT_SUPPORTED, DATATYPE_MISALIGNMENT,
 CONFLICTING_ADDRESSES, DATA_ERROR, INSUFFICIENT_RESOURCES and
 OBJECT_NAME_COLLISION. Each is a refusal of the input or a failure to obtain
@@ -100,8 +103,32 @@ anything was published.
 
 ### Kept (failure returned to VidMm)
 
-Listed with the reason and whether a client can reach it, in the report and
-below once implemented (§ "Kept failures").
+No status VidMm tolerates exists for these. Each still returns
+`STATUS_GRAPHICS_ALLOCATION_BUSY`, which bugchecks.
+
+| Kept failure | Why dropping is unsafe | Client-reachable? |
+|---|---|---|
+| Page-table twin reserve exhausted (4096 adapter-wide, `AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY`) at level 1 (new leaf) or level 0 (detail 12) | No twin exists to write an invalidation into. Level 1 would also need a subtree drop. | **Yes** (pre-existing). Twins are freed only at DestroyProcess, so mapping a small BO every 32 MiB about 4100 times exhausts them. |
+| Drop write cannot get its twin (D11) | Same reason. | Yes, through the same exhaustion. |
+| Level 1/2 refusals: FLAGS, 64K_LEVEL, SPAN, STAGING, TABLE 181-190, SHADOW | An invalid PDE drops a whole subtree, driver leaves included. Fix 1c's re-assert covers only VMs with an open job. | No. These are VidMm-formed. The one client-controlled input, DriverProtection, is now ignored above level 0 (D15). |
+| Level-2 root preflight (poisons the adapter) | The process's root identity, which the TTBAT publish relies on, is inconsistent. A per-process version would also need SetRootPageTable to honour the mark, so it is not a local change. Left as is. | No. It needs KMD root state to disagree with VidMm. |
+| HEADER (1) and PROCESS (2) | There is no table to write, or no process to mark. | No (VidMm-formed). |
+| INITIAL_PTE (7), CHILD_SHADOW (14), INITIAL_ENCODE (15) | The paging process's own table mapping. | No (system process). |
+| Poison statuses (INVALID_DEVICE_STATE, DEVICE_NOT_READY, DEVICE_REMOVED, IO_TIMEOUT, INTERNAL_ERROR) | KMD state is not trustworthy. | No. |
+| DEVICE_BUSY (shadow writer or display active) | This is the retry contract, not a refusal. | No on G17: every submit is refused while a shadow is live, and there is no display. |
+| Any refusal for the system process, or with hProcess NULL | This is not a client, and a drop would hide a KMD bug. | No. |
+| Any refusal on a non-G17 (G14) adapter | Unchanged by this fix: there is no G17 submit gate there. | Yes, on G14 (pre-existing, out of scope). |
+| Entry-level checks: NULL arguments, IRQL, pDmaBuffer NULL for a non-CPU update, adapter not ready | dxgkrnl or VidMm contract violations. | No. |
+| MAP/UNMAP_APERTURE_SEGMENT, FLUSH_TLB(NULL), unknown operations | VidMm-formed. Unused on G17. | No. |
+| TRANSFER, VIRTUAL_TRANSFER, VIRTUAL_FILL internal failures | Residency operations. Their internals were not analysed here. | **Unknown.** They follow residency the client drives (memory pressure, allocation lifetime). |
+
+## Telemetry (0.19.17.0; persisted with the record, decoded by decode-ddi-journal.py)
+
+| # | Failure | Prevention | Case |
+|---|---|---|---|
+| T1 | A shadow made just before a crash is lost: the counters only live in memory. | The first shadowed group's VA, hAllocation and process, plus the cumulative leases, live shadows and shadowed groups, are persisted after unlock with ZwFlushKey. Later shadows persist for the first 64 groups, then at powers of two. | `telemetry_shadow_first` |
+| T2 | The group counters misattribute cache class. | The class is the one the direct-binding registry resolves per update: `AgxwGetAllocationBindingIdentityLocked`, from `AGXW_ALLOCATION.Plan.cached`. Allocationless updates count as "no class". | `telemetry_groups_split` |
+| T3 | Telemetry changes behaviour. | Counters and writes only. No shadow decision reads them. | every case |
 
 ## Overlap cases (Mesa create and destroy, hk_descriptor_table.c:79-121, 195-215)
 
