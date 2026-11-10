@@ -1937,6 +1937,9 @@ static void job_barrier(void *c)
     }
 }
 
+/* integration/agx-wddm-g17-refusal reuses everything above (the firmware
+ * model, start(), device_vm()) with its own main. */
+#ifndef AGXW_G17_JOB_MODEL_ONLY
 int main(int argc, char **argv)
 {
     char path[1024];
@@ -3330,3 +3333,4 @@ int main(int argc, char **argv)
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
     return failures ? 1 : 0;
 }
+#endif /* AGXW_G17_JOB_MODEL_ONLY */
