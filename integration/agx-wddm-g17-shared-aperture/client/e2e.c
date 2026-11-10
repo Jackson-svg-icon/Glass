@@ -15,14 +15,15 @@ struct backing {unsigned char *data;unsigned refs;};
 static struct {
  unsigned calls,fail_at,creates,destroys,submits,waits,violation,buf_index,mem_index;
  unsigned buffer_live[2],memory_live[2],mapped[2],pool,fence,command,copy,acquire,release,host_read,submitted,retired;
- VkDevice device;struct backing backing[4],*memory[2],*shared;unsigned next_backing,nt,closed;
- int effect,dump_fail,caps,import_size_fault,close_fail;
+ VkDevice device;struct backing backing[4],*memory[2],*shared;unsigned next_backing,nt,closed,instance,instance_creates,instance_destroys;
+ uint8_t device_uuid[VK_UUID_SIZE],driver_uuid[VK_UUID_SIZE];
+ int effect,dump_fail,caps,import_size_fault,close_fail,identity_fault,begin_unknown;
 } m;
 static unsigned checks,failures;static const char *output;static int quiet;
 static void check(int ok,const char *s){checks++;failures+=!ok;printf("%s %s\n",ok?"PASS":"FAIL",s);}
 static void lg(const char *fmt,...){if(quiet)return;va_list a;va_start(a,fmt);vprintf(fmt,a);va_end(a);}
 static int fail(void){return ++m.calls==m.fail_at;}
-static void valid(VkDevice d){if(!d||d!=m.device)m.violation++;}
+static void valid(VkDevice d){if(!m.instance||!d||d!=m.device)m.violation++;}
 static unsigned ix(uint64_t h){if(h<1||h>2){m.violation++;return 0;}return (unsigned)h-1;}
 static void release_backing(struct backing *b){if(!b||!b->refs){m.violation++;return;}if(!--b->refs){free(b->data);b->data=NULL;}}
 static void reset(unsigned n){for(unsigned i=0;i<4;i++)free(m.backing[i].data);memset(&m,0,sizeof(m));m.fail_at=n;m.caps=6;}
@@ -30,7 +31,7 @@ static void VKAPI_CALL props(VkPhysicalDevice p,VkPhysicalDeviceMemoryProperties
 static void VKAPI_CALL external(VkPhysicalDevice p,const VkPhysicalDeviceExternalBufferInfo*i,VkExternalBufferProperties*out){(void)p;if(i->handleType!=2||i->usage!=3)m.violation++;out->externalMemoryProperties.externalMemoryFeatures=m.caps;out->externalMemoryProperties.compatibleHandleTypes=2;}
 static VkResult VKAPI_CALL create_device(VkPhysicalDevice p,const VkDeviceCreateInfo*i,const VkAllocationCallbacks*a,VkDevice*out){(void)p;(void)a;if(fail()){*out=(void*)999;return VK_ERROR_INITIALIZATION_FAILED;}
  if(m.device||m.creates!=m.destroys||i->enabledExtensionCount!=1||strcmp(i->ppEnabledExtensionNames[0],VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME))m.violation++;
- if(m.creates && (!m.nt||m.closed||m.destroys!=1))m.violation++;
+ if(m.creates && (!m.nt||m.closed||m.destroys!=1||m.instance_destroys!=1))m.violation++;
  m.creates++;m.device=(void*)(uintptr_t)(0x100+m.creates);*out=m.device;m.buf_index=m.mem_index=m.copy=m.acquire=m.release=m.host_read=m.submitted=m.retired=0;return 0;}
 static void VKAPI_CALL destroy_device(VkDevice d,const VkAllocationCallbacks*a){(void)a;valid(d);if(m.pool||m.fence||m.command||m.buffer_live[0]||m.buffer_live[1]||m.memory_live[0]||m.memory_live[1]||(m.submitted&&!m.retired))m.violation++;m.device=NULL;m.destroys++;}
 static VkResult VKAPI_CALL idle(VkDevice d){valid(d);if(!m.retired)m.violation++;return fail()?VK_ERROR_DEVICE_LOST:0;}
@@ -75,16 +76,38 @@ static void VKAPI_CALL fence_destroy(VkDevice d,VkFence f,const VkAllocationCall
 static void VKAPI_CALL pool_destroy(VkDevice d,VkCommandPool p,const VkAllocationCallbacks*a){valid(d);(void)a;if(p!=10||!m.pool||(m.submitted&&!m.retired))m.violation++;m.pool=m.command=0;}
 static int dump(unsigned phase,const void *data,size_t n){if(m.dump_fail)return 0;if(!m.retired||n!=SHARED_BYTES)m.violation++;
  if(!quiet){char path[2048];snprintf(path,sizeof(path),"%s/shared-phase%u.bin",output,phase);FILE*f=fopen(path,"wb");if(!f)return 0;int ok=fwrite(data,1,n,f)==n;ok&=fclose(f)==0;char hash[65];vksha256_hex(data,n,hash);lg("SHARED_DUMP phase=%u bytes=%zu sha256=%s complete=%u\n",phase,n,hash,ok);return ok;}return 1;}
+static int begin_instance(unsigned phase,VkPhysicalDevice *pd,uint32_t *family){
+ if(fail())return 23;
+ if(m.instance||m.device||m.instance_creates!=m.instance_destroys||(phase==2&&!m.nt))m.violation++;
+ m.instance=phase;m.instance_creates++;
+ if(m.begin_unknown==(int)phase)return 24;
+ lg("SHARED_INSTANCE_CREATE> phase=%u\n",phase);
+ VkPhysicalDeviceProperties2 p={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+ VkPhysicalDeviceIDProperties id={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,.deviceLUIDValid=1,.deviceNodeMask=1};
+ p.properties.vendorID=0x10005;p.properties.deviceID=0x8142;strcpy(p.properties.deviceName,"Apple M5 (G17G C0)");
+ uint32_t expected[2]={0x12345678,0x01234567};memcpy(id.deviceLUID,expected,sizeof(expected));memset(id.deviceUUID,0x11,16);memset(id.driverUUID,0x22,16);
+ if(phase==2)switch(m.identity_fault){case 1:id.deviceUUID[0]^=1;break;case 2:id.driverUUID[0]^=1;break;case 3:id.deviceLUID[0]^=1;break;case 4:id.deviceLUIDValid=0;break;case 5:id.deviceNodeMask=3;break;case 6:p.properties.vendorID++;break;case 7:p.properties.deviceID++;break;case 8:p.properties.deviceName[0]='X';break;case 9:memset(id.deviceUUID,0,16);break;case 10:memset(id.driverUUID,0,16);break;case 11:id.deviceLUIDValid=2;break;}
+ if(!shared_identity(&p,&id,expected,phase,m.device_uuid,m.driver_uuid)){m.instance=0;m.instance_destroys++;return 23;}
+ lg("SHARED_IDENTITY phase=%u valid=1 node_mask=1 luid=01234567:12345678 expected=01234567:12345678 device_uuid=11111111111111111111111111111111 driver_uuid=22222222222222222222222222222222 result=PASS\n",phase);
+ *pd=(void*)(uintptr_t)(0x20+phase);*family=0;lg("SHARED_INSTANCE_CREATE< phase=%u complete=1\n",phase);return 0;
+}
+static void end_instance(unsigned phase){
+ if(m.device||m.instance!=phase||m.instance_creates!=m.instance_destroys+1)m.violation++;
+ lg("SHARED_INSTANCE_DESTROY> phase=%u\n",phase);m.instance=0;m.instance_destroys++;
+ lg("SHARED_INSTANCE_DESTROY< phase=%u complete=1\n",phase);
+}
 #define BIND(n,f) .n=f
 static struct shared_api api={
- BIND(vkGetPhysicalDeviceMemoryProperties,props),BIND(vkGetPhysicalDeviceExternalBufferProperties,external),BIND(vkCreateDevice,create_device),BIND(vkDestroyDevice,destroy_device),BIND(vkDeviceWaitIdle,idle),BIND(vkGetDeviceQueue,queue),BIND(vkCreateBuffer,create_buffer),BIND(vkDestroyBuffer,destroy_buffer),BIND(vkGetBufferMemoryRequirements,requirements),BIND(vkAllocateMemory,alloc),BIND(vkFreeMemory,free_mem),BIND(vkBindBufferMemory,bind),BIND(vkMapMemory,map),BIND(vkUnmapMemory,unmap),BIND(vkGetMemoryWin32HandleKHR,export_mem),BIND(vkCreateCommandPool,pool_create),BIND(vkDestroyCommandPool,pool_destroy),BIND(vkAllocateCommandBuffers,cmd_alloc),BIND(vkBeginCommandBuffer,begin),BIND(vkEndCommandBuffer,end),BIND(vkCmdPipelineBarrier,barrier),BIND(vkCmdCopyBuffer,copy),BIND(vkCreateFence,fence_create),BIND(vkDestroyFence,fence_destroy),BIND(vkQueueSubmit,submit),BIND(vkWaitForFences,wait_fence),.log=lg,.dump=dump,.close_handle=close_nt};
-int main(int argc,char**argv){if(argc!=2)return 2;output=argv[1];reset(0);int rc=shared_run(&api,(void*)3,0);unsigned calls=m.calls;
- check(rc==0&&!m.violation&&m.creates==2&&m.destroys==2&&m.submits==2&&m.waits==2&&m.closed==1&&!m.nt&&m.shared->data==NULL,"actual producer export destroy consumer import GPU-copy lifecycle");quiet=1;
- for(unsigned i=1;i<=calls;i++){reset(i);rc=shared_run(&api,(void*)3,0);check(rc!=0&&!m.violation,"each actual fallible API refuses without ownership violation");if(rc==24)check(m.device&&m.submitted&&!m.retired,"unknown completion visibly retains active device");else check(!m.device&&!m.nt,"known pre-submit or retired failure cleans all ownership");}
- for(unsigned caps=0;caps<6;caps++){reset(0);m.caps=caps;rc=shared_run(&api,(void*)3,0);check(rc!=0&&!m.creates,"non bidirectional external support refused before device");}
- reset(0);m.caps=7;rc=shared_run(&api,(void*)3,0);check(rc==0&&!m.violation&&!m.nt,"dedicated-only export import requires exact matching buffer allocation chain");
- reset(0);m.import_size_fault=1;rc=shared_run(&api,(void*)3,0);check(rc!=0&&!m.violation&&!m.nt&&!m.device,"import requirements cannot exceed original payload");
- for(unsigned effect=1;effect<=2;effect++){reset(0);m.effect=effect;rc=shared_run(&api,(void*)3,0);check(rc!=0&&!m.violation&&!m.nt&&!m.device,"poison or corrupt GPU copy cannot pass");}
- reset(0);m.dump_fail=1;rc=shared_run(&api,(void*)3,0);check(rc!=0&&!m.violation&&!m.nt&&!m.device,"missing artifact cannot pass");
- reset(0);m.close_fail=1;rc=shared_run(&api,(void*)3,0);check(rc==24 && !m.violation && m.nt && !m.device,"failed NT close retains uncertain ownership and never claims cleanup");
+ BIND(vkGetPhysicalDeviceMemoryProperties,props),BIND(vkGetPhysicalDeviceExternalBufferProperties,external),BIND(vkCreateDevice,create_device),BIND(vkDestroyDevice,destroy_device),BIND(vkDeviceWaitIdle,idle),BIND(vkGetDeviceQueue,queue),BIND(vkCreateBuffer,create_buffer),BIND(vkDestroyBuffer,destroy_buffer),BIND(vkGetBufferMemoryRequirements,requirements),BIND(vkAllocateMemory,alloc),BIND(vkFreeMemory,free_mem),BIND(vkBindBufferMemory,bind),BIND(vkMapMemory,map),BIND(vkUnmapMemory,unmap),BIND(vkGetMemoryWin32HandleKHR,export_mem),BIND(vkCreateCommandPool,pool_create),BIND(vkDestroyCommandPool,pool_destroy),BIND(vkAllocateCommandBuffers,cmd_alloc),BIND(vkBeginCommandBuffer,begin),BIND(vkEndCommandBuffer,end),BIND(vkCmdPipelineBarrier,barrier),BIND(vkCmdCopyBuffer,copy),BIND(vkCreateFence,fence_create),BIND(vkDestroyFence,fence_destroy),BIND(vkQueueSubmit,submit),BIND(vkWaitForFences,wait_fence),.log=lg,.dump=dump,.close_handle=close_nt,.begin_instance=begin_instance,.end_instance=end_instance};
+int main(int argc,char**argv){if(argc!=2)return 2;output=argv[1];reset(0);int rc=shared_run(&api);unsigned calls=m.calls;
+ check(rc==0&&!m.violation&&m.creates==2&&m.destroys==2&&m.submits==2&&m.waits==2&&m.closed==1&&!m.nt&&m.shared->data==NULL&&m.instance_creates==2&&m.instance_destroys==2&&!m.instance,"actual producer export destroy consumer import GPU-copy lifecycle");quiet=1;
+ for(unsigned i=1;i<=calls;i++){reset(i);rc=shared_run(&api);check(rc!=0&&!m.violation,"each actual fallible API refuses without ownership violation");if(rc==24)check(m.device&&m.submitted&&!m.retired,"unknown completion visibly retains active device");else check(!m.device&&!m.nt&&!m.instance&&m.instance_creates==m.instance_destroys,"known pre-submit or retired failure cleans all ownership");}
+ for(unsigned caps=0;caps<6;caps++){reset(0);m.caps=caps;rc=shared_run(&api);check(rc!=0&&!m.creates,"non bidirectional external support refused before device");}
+ reset(0);m.caps=7;rc=shared_run(&api);check(rc==0&&!m.violation&&!m.nt,"dedicated-only export import requires exact matching buffer allocation chain");
+ reset(0);m.import_size_fault=1;rc=shared_run(&api);check(rc!=0&&!m.violation&&!m.nt&&!m.device,"import requirements cannot exceed original payload");
+ for(unsigned effect=1;effect<=2;effect++){reset(0);m.effect=effect;rc=shared_run(&api);check(rc!=0&&!m.violation&&!m.nt&&!m.device,"poison or corrupt GPU copy cannot pass");}
+ reset(0);m.dump_fail=1;rc=shared_run(&api);check(rc!=0&&!m.violation&&!m.nt&&!m.device,"missing artifact cannot pass");
+ for(unsigned f=1;f<=11;f++){reset(0);m.identity_fault=f;rc=shared_run(&api);check(rc!=0&&!m.violation&&!m.instance&&!m.device&&!m.nt&&m.creates==1,"second-instance UUID/LUID/adapter refusal closes retained NT owner without consumer work");}
+ reset(0);m.begin_unknown=2;rc=shared_run(&api);check(rc==24&&!m.violation&&m.instance==2&&!m.device&&m.nt,"unknown consumer instance cleanup preserves its module and retained NT owner");
+ reset(0);m.close_fail=1;rc=shared_run(&api);check(rc==24 && !m.violation && m.nt && !m.device,"failed NT close retains uncertain ownership and never claims cleanup");
  reset(0);printf("RESULT %s %u checks %u failures\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;}

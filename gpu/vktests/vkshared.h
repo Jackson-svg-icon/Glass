@@ -23,13 +23,27 @@ struct shared_api {
 #define FIELD(n) PFN_##n n;
  SHARED_API(FIELD)
 #undef FIELD
+ int (*begin_instance)(unsigned,VkPhysicalDevice*,uint32_t*);
+ void (*end_instance)(unsigned);
  void (*log)(const char*,...);
  int (*dump)(unsigned phase,const void *data,size_t bytes);
  int (*close_handle)(HANDLE);
 };
 static uint32_t shared_word(uint32_t i){return 0x89100000u|i;}
-/*0 success,23 clean failure,24 unknown GPU ownership retained.*/
-static int shared_run(const struct shared_api *a,VkPhysicalDevice pd,uint32_t family)
+/* Standard Vulkan identity proof for each independently created instance. */
+static int shared_identity(const VkPhysicalDeviceProperties2 *p,const VkPhysicalDeviceIDProperties *id,
+                           const uint32_t expected[2],unsigned phase,uint8_t device_uuid[VK_UUID_SIZE],uint8_t driver_uuid[VK_UUID_SIZE])
+{
+ uint32_t got[2]={0};unsigned any_device=0,any_driver=0;memcpy(got,id->deviceLUID,sizeof(got));
+ for(unsigned i=0;i<VK_UUID_SIZE;i++){any_device|=id->deviceUUID[i];any_driver|=id->driverUUID[i];}
+ if((phase!=1&&phase!=2)||id->deviceLUIDValid!=VK_TRUE||id->deviceNodeMask!=1||got[0]!=expected[0]||got[1]!=expected[1]||
+    p->properties.vendorID!=0x10005||p->properties.deviceID!=0x8142||
+    memcmp(p->properties.deviceName,"Apple M5 (G17G C0)",sizeof "Apple M5 (G17G C0)")||!any_device||!any_driver)return 0;
+ if(phase==2)return !memcmp(id->deviceUUID,device_uuid,VK_UUID_SIZE)&&!memcmp(id->driverUUID,driver_uuid,VK_UUID_SIZE);
+ memcpy(device_uuid,id->deviceUUID,VK_UUID_SIZE);memcpy(driver_uuid,id->driverUUID,VK_UUID_SIZE);return 1;
+}
+/*0 success,23 clean failure,24 unknown GPU/instance/NT ownership retained.*/
+static int shared_run(const struct shared_api *a)
 {
  VkPhysicalDeviceMemoryProperties props={0}; HANDLE exported=NULL;
  VkDeviceSize exported_size=0;uint32_t exported_type=UINT32_MAX;
@@ -37,13 +51,21 @@ static int shared_run(const struct shared_api *a,VkPhysicalDevice pd,uint32_t fa
  VkBuffer buf[2]={0};VkDeviceMemory mem[2]={0};uint32_t *map[2]={0};
  VkCommandPool pool=VK_NULL_HANDLE;VkCommandBuffer cmd=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;
  VkResult result=VK_SUCCESS;unsigned phase=0;int submitted=0,retired=0,rc=23;
- const char *stage="arguments";
- if(!a || !pd || !a->log || !a->dump || !a->close_handle)return 23;
-#define REQUIRE(n) if(!a->n){a->log("SHARED_FAIL stage=missing_%s cleanup_complete=1\n",#n);return 23;}
- SHARED_API(REQUIRE)
-#undef REQUIRE
+ const char *stage="arguments";int instance_started=0;
+ VkPhysicalDevice pd=VK_NULL_HANDLE;uint32_t family=UINT32_MAX;
+ if(!a || !a->begin_instance || !a->end_instance || !a->log || !a->dump || !a->close_handle)return 23;
 #define CALL(n,args) do{stage=#n;a->log("SHARED_CALL> phase=%u %s\n",phase,#n);result=a->n args;a->log("SHARED_CALL< phase=%u %s result=%d\n",phase,#n,result);if(result!=VK_SUCCESS)goto out;}while(0)
 #define CREATE(n,args,owner) do{stage=#n;a->log("SHARED_CALL> phase=%u %s\n",phase,#n);result=a->n args;a->log("SHARED_CALL< phase=%u %s result=%d\n",phase,#n,result);if(result!=VK_SUCCESS){owner=0;goto out;}if(!(owner)){stage="null_success_handle";goto out;}}while(0)
+ for(phase=1;phase<=2;phase++) {
+  submitted=retired=0;stage="instance_begin";
+  int instance_result=a->begin_instance(phase,&pd,&family);
+  if(instance_result==24){a->log("SHARED_FAIL phase=%u stage=instance_begin retained=1 cleanup_complete=0\n",phase);return 24;}
+  if(instance_result!=0)goto out;
+  instance_started=1;
+  if(!pd || family==UINT32_MAX)goto out;
+#define REQUIRE(n) if(!a->n){stage="missing_" #n;goto out;}
+  SHARED_API(REQUIRE)
+#undef REQUIRE
  a->vkGetPhysicalDeviceMemoryProperties(pd,&props);
  if(!props.memoryTypeCount || props.memoryTypeCount>32)goto out;
  VkPhysicalDeviceExternalBufferInfo ei={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
@@ -52,14 +74,13 @@ static int shared_run(const struct shared_api *a,VkPhysicalDevice pd,uint32_t fa
  VkExternalBufferProperties ep={.sType=VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
  a->vkGetPhysicalDeviceExternalBufferProperties(pd,&ei,&ep);
  uint32_t features=ep.externalMemoryProperties.externalMemoryFeatures;
- a->log("SHARED_CAPS features=0x%x compatible=0x%x handle_type=2 bytes=%u\n",features,
+ a->log("SHARED_CAPS phase=%u features=0x%x compatible=0x%x handle_type=2 bytes=%u\n",phase,features,
         ep.externalMemoryProperties.compatibleHandleTypes,SHARED_BYTES);
  stage="external_memory_capabilities";
  if((features&(VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT|VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT))!=
      (VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT|VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
     !(ep.externalMemoryProperties.compatibleHandleTypes&VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT))goto out;
- for(phase=1;phase<=2;phase++) {
-  submitted=retired=0;
+
   float priority=1;const char *extensions[]={VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME};
   VkDeviceQueueCreateInfo qi={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=family,
     .queueCount=1,.pQueuePriorities=&priority};
@@ -162,6 +183,7 @@ static int shared_run(const struct shared_api *a,VkPhysicalDevice pd,uint32_t fa
   a->log("SHARED_DEVICE_DESTROY> phase=%u nt_owner=1\n",phase);
   a->vkDestroyDevice(dev,NULL);dev=NULL;queue=NULL;
   a->log("SHARED_DEVICE_DESTROY< phase=%u complete=1\n",phase);
+  a->end_instance(phase);instance_started=0;pd=VK_NULL_HANDLE;
  }
  rc=0;
 out:
@@ -171,6 +193,7 @@ out:
   for(int b=1;b>=0;b--){if(map[b])a->vkUnmapMemory(dev,mem[b]);if(buf[b])a->vkDestroyBuffer(dev,buf[b],NULL);if(mem[b])a->vkFreeMemory(dev,mem[b],NULL);}
   a->vkDestroyDevice(dev,NULL);
  }
+ if(instance_started){a->end_instance(phase);instance_started=0;}
  if(exported){if(!a->close_handle(exported)){a->log("SHARED_FAIL stage=close_nt_handle cleanup_complete=0\n");return 24;}
   a->log("SHARED_NT_CLOSE complete=1\n");}
  a->log("SHARED_RESULT=%s phase=%u stage=%s result=%d cleanup_complete=1 gpu_copies=%u\n",rc?"FAIL":"PASS",phase,stage,result,rc?0:2);

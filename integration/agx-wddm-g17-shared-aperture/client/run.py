@@ -16,7 +16,7 @@ try:
  assert execute([O/'e2e',O],O/'run.log')==0,'run'
  text=(O/'run.log').read_text();r['checks']=sum(x.startswith(('PASS ','FAIL ')) for x in text.splitlines());assert 'RESULT PASS' in text
  original=(V/'vkshared.h').read_text()
- mutants=[('missing-copy','a->vkCmdCopyBuffer(cmd,buf[0],buf[1],1,&copy);','(void)copy;'),('missing-acquire','barriers[0].srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;','barriers[0].srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;'),('missing-release','barriers[1].dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;','barriers[1].dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;'),('missing-producer-destroy','a->vkDestroyDevice(dev,NULL);dev=NULL;queue=NULL;','dev=NULL;queue=NULL;')]
+ mutants=[('missing-copy','a->vkCmdCopyBuffer(cmd,buf[0],buf[1],1,&copy);','(void)copy;'),('missing-acquire','barriers[0].srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;','barriers[0].srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;'),('missing-release','barriers[1].dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;','barriers[1].dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;'),('missing-producer-destroy','a->vkDestroyDevice(dev,NULL);dev=NULL;queue=NULL;','dev=NULL;queue=NULL;'),('missing-instance-destroy','a->end_instance(phase);instance_started=0;pd=VK_NULL_HANDLE;','instance_started=0;pd=VK_NULL_HANDLE;')]
  for name,before,after in mutants:
   assert original.count(before)==1,name
   d=O/name;d.mkdir();shutil.copy2(H/'e2e.c',d/'e2e.c');(d/'vkshared.h').write_text(original.replace(before,after))
