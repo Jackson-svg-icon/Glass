@@ -8,19 +8,24 @@
  *                           with reference.rs (Linux e50ba38).
  *
  * Every verdict comes from production code: the params builder, the J813
- * profile (agxw_profile.c: read ranges in v3/v5 submit records, the DMA
- * buffer range, the USC window), the contract core the winsys compiles
- * (agxw_contract.c: bind and read-range validators over the layout the
- * published params describe), the paging guard (agxw_paging.c), and the job's
- * command-pointer admission (translate_covers, extracted from agxw_g17_job.c
- * by run.py into job_covers.inc with covers() stubbed to "mapped").
+ * profile (agxw_profile.c: read ranges in v3/v5 submit records, the USC
+ * window), the DMA fetch the KMD calls (agxw_dma_copy.c
+ * agxw_dma_fetch_command_profile, over a UAT image built by the UAT core), the
+ * contract core the winsys compiles (agxw_contract.c: bind, read-range and
+ * USC-base validators over the layout the published params describe), the
+ * paging guard (agxw_paging.c), and the job's command-pointer admission
+ * (translate_covers, extracted from agxw_g17_job.c by run.py into
+ * job_covers.inc with covers() stubbed to "mapped").
  */
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "agx_uat.h"
 #include "agxw_contract.h"
+#include "agxw_dma_copy.h"
 #include "agxw_g17_params.h"
 #include "agxw_g17_translate.h"
 #include "agxw_paging.h"
@@ -145,6 +150,167 @@ static int64_t guard_skipped(uint64_t va, uint64_t size, uint64_t logical)
     return total;
 }
 
+/* ---- DMA buffers through the KMD's entry point ---------------------------------------------
+ * AgxwSubmitG17Locked hands DmaBufferVirtualAddress and DmaBufferSize to
+ * agxw_dma_fetch_command_profile with the adapter's profile and a source that walks the VM's
+ * TTBAT slot. Here that slot's TTBR0 is a UAT image built by the UAT core's map_page, which
+ * maps every page the probe's buffer touches (the driver range included: the job maps its
+ * objects GPU read-write into the client VM) GPU-readable at PA == VA. A refusal can then only
+ * be the range check's, and a missing check shows as a copy of driver-range bytes. The byte
+ * reader synthesizes memory: a valid header at the buffer's VA, a per-page pattern elsewhere,
+ * and it counts every byte it hands out from a driver-range page. */
+#define DMA_CTX 5u /* the TTBAT slot (AGXW_G17 contexts start at 5) */
+#define DMA_TTBAT UINT64_C(0x3e000000000)
+#define DMA_POOL UINT64_C(0x3f000000000)
+#define DMA_POOL_PAGES 16u
+#define DMA_HEADER ((uint64_t)sizeof(struct agxw_dma_header))
+#define VA_TOP (UINT64_C(1) << 42)
+/* Harness errors, outside the core's status range. */
+#define DMA_PROBE_SETUP 96
+#define DMA_PROBE_SIZE 98
+#define DMA_PROBE_PAYLOAD 99
+
+static struct
+{
+    uint64_t ttbat[2u * NTASI_AGX_UAT_NUM_CONTEXTS];
+    uint64_t pool[DMA_POOL_PAGES][P / 8u];
+    unsigned used;
+    uint64_t va;
+    uint8_t header[sizeof(struct agxw_dma_header)];
+    uint64_t kread; /* bytes handed out from driver-range pages */
+} dm;
+static uint8_t dma_cmdbuf[AGXW_MAX_CMDBUF_BYTES];
+
+static uint64_t *dma_word(uint64_t pa)
+{
+    if ((pa & 7u) != 0u)
+        return NULL;
+    if (pa >= DMA_TTBAT && pa - DMA_TTBAT < sizeof(dm.ttbat))
+        return &dm.ttbat[(pa - DMA_TTBAT) / 8u];
+    if (pa >= DMA_POOL && pa - DMA_POOL < (uint64_t)dm.used * P)
+        return &dm.pool[(pa - DMA_POOL) / P][((pa - DMA_POOL) % P) / 8u];
+    return NULL;
+}
+
+static int dma_read64(void *context, uint64_t pa, uint64_t *value)
+{
+    const uint64_t *word = dma_word(pa);
+    (void)context;
+    if (word == NULL)
+        return -1;
+    *value = *word;
+    return 0;
+}
+
+static int dma_write64(void *context, uint64_t pa, uint64_t value)
+{
+    uint64_t *word = dma_word(pa);
+    (void)context;
+    if (word == NULL)
+        return -1;
+    *word = value;
+    return 0;
+}
+
+static int dma_alloc(void *context, unsigned level, uint64_t *pa)
+{
+    (void)context, (void)level;
+    if (dm.used == DMA_POOL_PAGES)
+        return -1;
+    memset(dm.pool[dm.used], 0, sizeof(dm.pool[0]));
+    *pa = DMA_POOL + (uint64_t)dm.used++ * P;
+    return 0;
+}
+
+static void dma_free(void *context, uint64_t pa)
+{
+    (void)context, (void)pa; /* the pool is reset per probe */
+}
+
+static uint8_t dma_page_byte(uint64_t va)
+{
+    return (uint8_t)(((va / P) * 0x9du) + 1u);
+}
+
+static uint8_t dma_byte(uint64_t va)
+{
+    return va - dm.va < DMA_HEADER ? dm.header[va - dm.va] : dma_page_byte(va);
+}
+
+static int dma_read_physical(void *context, uint64_t pa, void *destination, size_t size)
+{
+    uint8_t *out = destination;
+    (void)context;
+    if (size > UINT64_MAX - pa)
+        return -1;
+    for (size_t done = 0; done < size;)
+    {
+        const uint64_t at = pa + done;
+        size_t chunk = (size_t)(P - (at & (P - 1u)));
+        if (chunk > size - done)
+            chunk = size - done;
+        memset(out + done, dma_page_byte(at), chunk);
+        if (at < KERNEL_END && at + chunk > KERNEL_START)
+            dm.kread += (at + chunk < KERNEL_END ? at + chunk : KERNEL_END) -
+                        (at > KERNEL_START ? at : KERNEL_START);
+        done += chunk;
+    }
+    for (uint64_t k = 0; k < DMA_HEADER; k++)
+        if (dm.va + k >= pa && dm.va + k - pa < size)
+            out[dm.va + k - pa] = dm.header[k];
+    return 0;
+}
+
+/* One SubmitCommandVirtual DMA buffer [va, va + size): the core's status, or a harness error. */
+static int dma_fetch(uint64_t va, uint64_t size, uint64_t *kread)
+{
+    const struct ntasi_agx_uat_pt_ops ops = {dma_read64, dma_write64, dma_alloc, dma_free, NULL};
+    const struct agxw_dma_copy_source source = {dma_read64, dma_read_physical, NULL, DMA_TTBAT,
+                                                DMA_CTX};
+    const struct agxw_dma_header want = {AGXW_DMA_MAGIC, (uint32_t)DMA_HEADER,
+                                         (uint32_t)(size - DMA_HEADER), 0u};
+    struct agxw_dma_header got;
+    struct ntasi_agx_uat_prot prot;
+    uint64_t root[2], ttbr[2], failure = 0, end;
+    int rc;
+
+    *kread = 0;
+    memset(dm.ttbat, 0, sizeof(dm.ttbat));
+    memset(dm.header, 0, sizeof(dm.header));
+    dm.used = 0;
+    dm.kread = 0;
+    dm.va = va;
+    /* AgxwSubmitArgumentsValidate's DmaBufferSize bounds; run.py never sends others. */
+    if (size <= DMA_HEADER || size > AGXW_MAX_CMDBUF_BYTES + DMA_HEADER)
+        return DMA_PROBE_SIZE;
+    memcpy(dm.header, &want, sizeof(want));
+    if (dma_alloc(NULL, 1u, &root[0]) != 0 || dma_alloc(NULL, 1u, &root[1]) != 0 ||
+        ntasi_agx_uat_user_protection(true, true, &prot) != NTASI_AGX_UAT_OK)
+        return DMA_PROBE_SETUP;
+    ttbr[0] = dm.ttbat[2u * DMA_CTX] = ntasi_agx_uat_ttbr_encode(root[0], DMA_CTX);
+    ttbr[1] = dm.ttbat[2u * DMA_CTX + 1u] = ntasi_agx_uat_ttbr_encode(root[1], DMA_CTX);
+    end = size > VA_TOP || va > VA_TOP - size ? VA_TOP : va + size;
+    for (uint64_t page = va & ~(P - 1u); va < VA_TOP && page < end; page += P)
+        if (ntasi_agx_uat_map_page(&j813->uat, &ops, NULL, ttbr, page, page, &prot) !=
+            NTASI_AGX_UAT_OK)
+            return DMA_PROBE_SETUP;
+    rc = agxw_dma_fetch_command_profile(j813, &source, va, (uint32_t)size, dma_cmdbuf,
+                                        sizeof(dma_cmdbuf), &got, &failure);
+    *kread = dm.kread;
+    if (rc == AGXW_DMA_COPY_OK)
+    {
+        /* The payload is the mapped pages' bytes: the first byte of every page and the last. */
+        const uint64_t n = size - DMA_HEADER;
+        if (memcmp(&got, &want, sizeof(want)) != 0 ||
+            dma_cmdbuf[n - 1u] != dma_byte(va + DMA_HEADER + n - 1u))
+            return DMA_PROBE_PAYLOAD;
+        for (uint64_t i = 0; i < n; i = ((va + DMA_HEADER + i) | (P - 1u)) + 1u - va - DMA_HEADER)
+            if (dma_cmdbuf[i] != dma_byte(va + DMA_HEADER + i))
+                return DMA_PROBE_PAYLOAD;
+    }
+    return rc;
+}
+
 static uint64_t hex(const char *s)
 {
     return strtoull(s, NULL, 16);
@@ -161,9 +327,10 @@ static int run_cases(const char *in_path, const char *out_path)
         const uint64_t va = hex(a), size = hex(s);
         if (strcmp(kind, "bind") == 0)
         {
-            /* The winsys refuses a bind its layout does not admit; VidMm only
-             * writes what the winsys mapped, and the guard keeps the driver
-             * range's entries from the hardware twin whatever VidMm writes. */
+            /* The winsys refuses a bind its layout does not admit. The KMD does
+             * not: a raw D3DKMTMapGpuVirtualAddress reaches VidMm, and the
+             * guard keeps the driver range's entries from the hardware twin
+             * whatever VidMm writes (dropped, not refused). */
             int winsys = agxw_va_layout_range_is_user(&layout, va, size);
             int64_t g4 = -2, g64 = -2;
             if (size != 0u && ((va | size) & (P - 1u)) == 0u && size <= (UINT64_C(1) << 36) &&
@@ -177,9 +344,14 @@ static int run_cases(const char *in_path, const char *out_path)
                     g64);
         }
         else if (strcmp(kind, "pages") == 0)
-            fprintf(out, "%s read3=%d read5=%d winsys_read=%d dma=%d\n", id, read_v3(va, size, 1),
-                    read_v5(va, size), read_v3(va, size, 0),
-                    agxw_profile_user_range(j813, va, size));
+            fprintf(out, "%s read3=%d read5=%d winsys_read=%d\n", id, read_v3(va, size, 1),
+                    read_v5(va, size), read_v3(va, size, 0));
+        else if (strcmp(kind, "dma") == 0)
+        {
+            uint64_t kread = 0;
+            const int rc = dma_fetch(va, size, &kread);
+            fprintf(out, "%s dma=%d kread=%" PRIu64 "\n", id, rc, kread);
+        }
         else if (strcmp(kind, "cmd") == 0)
             fprintf(out, "%s cmd=%d\n", id,
                     translate_covers(NULL, va, size, AGXW_G17_GPU_READ) &&
@@ -236,6 +408,17 @@ static int run_checks(const char *path)
               read_v3(UINT64_C(0x100000000), UINT64_C(0x20000), 0) &&
               guard_skipped(UINT64_C(0x100000000), UINT64_C(0x20000), 0x1000u) == 0,
           "F2: the zero and scratch pages at 4 GiB bind, read and reach the hardware twin");
+    /* F14: the DMA harness is live: the triangle client's buffer (0x40_0000_0000) is fetched
+     * through the KMD's entry point with its payload, and one at pb_block0 is refused by the
+     * range check before a byte of it is read. */
+    {
+        uint64_t kread_client = 1, kread_kmd = 1;
+        check(dma_fetch(UINT64_C(0x4000000000), 0x1000u, &kread_client) == AGXW_DMA_COPY_OK &&
+                  kread_client == 0u &&
+                  dma_fetch(KERNEL_START, 0x1000u, &kread_kmd) == AGXW_DMA_COPY_ERR_RANGE &&
+                  kread_kmd == 0u,
+              "F14: DMA fetch admits a client buffer and refuses pb_block0 by its range check");
+    }
     fprintf(report, "RESULT %s %u/%u\n", failures ? "FAIL" : "PASS", checks - failures, checks);
     fclose(report);
     return failures ? 1 : 0;

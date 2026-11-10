@@ -6,7 +6,10 @@
 //! line by line); everything else is the minimal shim that lets them run on
 //! the host. The kernel reservation is the J813 first job's VM_CREATE range
 //! (agxw_g17_job.c KERNEL_START/KERNEL_END), which `vmcreate` cases prove
-//! Linux accepts.
+//! Linux accepts. That makes Linux's refusal of the KMD-owned ranges hold by
+//! construction: the shim gives it the KMD's own range, an empty driver-mapping
+//! list and a `covers_range` that always passes. What is independent of the
+//! KMD is the user window, DRIVER_BASE, USER_END, alignment and the USC rules.
 #![allow(dead_code, non_camel_case_types, unused_imports, clippy::all)]
 
 use core::ops::{Range, Sub};
@@ -327,8 +330,9 @@ fn main() {
             // A bind op as Mesa sends it (offset 0).
             "bind" => verdict(vm_bind_op(&drm_asahi_gem_bind_op { addr, range: size, offset: 0 },
                                          &user_range, &KERNEL_RANGE, &vm)),
-            // Every page a byte range touches must be a page the client may bind.
-            "pages" => {
+            // Every page a byte range touches must be a page the client may bind. A DMA
+            // buffer is a byte range: Linux has no equivalent, so its verdict is this one.
+            "pages" | "dma" => {
                 let first = addr & !(mmu::UAT_PGMSK as u64);
                 match addr.checked_add(size).and_then(|e| e.checked_add(mmu::UAT_PGMSK as u64)) {
                     Some(e) if size != 0 => {

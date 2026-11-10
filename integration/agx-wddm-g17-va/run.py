@@ -3,16 +3,27 @@
 """Differential E2E: the J813 KMD's client VA rules vs Linux e50ba38's on M5.
 
 The Rust reference (reference.rs: verbatim e50ba38 excerpts, SHA-pinned) gives
-Linux's verdict for VM_BIND, the pages a byte range touches, command pointers
-(user_range_contains), the USC window (QueueUscWindow::validate), VM_CREATE and
-GET_PARAMS. The C replay (replay.c) gives the production verdicts: the winsys
-bind/read validators over the layout the published params describe, the J813
-profile's v3/v5 submit-record and DMA-range checks, the paging guard, the
-job's translate_covers and the USC context validator. Every verdict must
-equal Linux's except the one documented USC difference, and every KMD-owned
-range in a client device VM (the driver range, its parts, every job object and
-guard span) must be refused at its first byte, its last byte, straddling
-either edge and whole. Mutants that each weaken one check must be caught.
+Linux's verdict for VM_BIND, the pages a byte range or DMA buffer touches,
+command pointers (user_range_contains), the USC window
+(QueueUscWindow::validate), VM_CREATE and GET_PARAMS. The C replay (replay.c)
+gives the production verdicts: the J813 profile's v3/v5 submit-record checks,
+the DMA fetch through agxw_dma_fetch_command_profile (the KMD's entry point,
+over a UAT image that maps every page the buffer touches), the job's
+translate_covers, the USC context validator, the paging guard, and the
+winsys's bind, read-range and USC-base validators over the layout the
+published params describe. Every verdict must equal Linux's except the
+documented differences.
+
+Linux's verdicts are independent of the KMD only for the user-window bounds,
+DRIVER_BASE, USER_END, alignment and the USC rules. For the KMD-owned ranges
+reference.rs is given the KMD's own driver range, so there "equal to Linux"
+holds by construction, and the evidence is the C verdicts: every KMD-owned
+range in a client device VM is probed at its first byte, its last byte,
+straddling either edge and whole. The KMD refuses it as a read or clean range,
+a DMA buffer, a command pointer and a USC window. A bind into it is refused
+only by the winsys's user-mode validator; the KMD drops the bind's entries
+with the paging guard (and, from 0x10_0200_0000, reserves the range in
+VidMm). Mutants that each weaken one check must make a comparison fail.
 See FAILURE-MODEL.md. Offline: no hardware, nothing fetched."""
 import argparse
 import collections
@@ -36,9 +47,11 @@ CONTRACT_C = CORE / "agxw_contract.c"
 PAGING_C = CORE / "agxw_paging.c"
 PARAMS_C = CORE / "agxw_g17_params.c"
 JOB_C = CORE / "agxw_g17_job.c"
-C_SOURCES = [PROFILE_C, CONTRACT_C, PAGING_C, PARAMS_C, UAT / "agx_uat.c"]
+DMA_C = CORE / "agxw_dma_copy.c"
+C_SOURCES = [PROFILE_C, CONTRACT_C, PAGING_C, PARAMS_C, DMA_C, UAT / "agx_uat.c"]
 HEADERS = [CORE / n for n in ("agxw_profile.h", "agxw_contract.h", "agxw_paging.h",
-                              "agxw_g17_params.h", "agxw_g17_translate.h")]
+                              "agxw_g17_params.h", "agxw_g17_translate.h",
+                              "agxw_dma_copy.h")] + [UAT / "agx_uat.h"]
 JOB_REPLAY = ROOT / "integration/agx-wddm-g17-job/replay.c"
 
 LINUX_REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
@@ -67,11 +80,15 @@ DATA_START, DATA_END = 0x40_0000_0000, 0x80_0000_0000
 USC = 0x100_0000_0000
 USER_START, USER_END = 0x4000, (1 << 42) - 0x8000
 ZERO_PAGES = (0x1_0000_0000, 0x1_0002_0000)       # Honeykrisp's zero + scratch pages
+DMA_HEADER = 16                                   # sizeof(struct agxw_dma_header)
+DMA_MAX = (16 << 20) + DMA_HEADER                 # AgxwSubmitArgumentsValidate's DmaBufferSize bound
+DMA_COPY_OK, DMA_COPY_ERR_RANGE = 0, -2           # agxw_dma_copy.h
 
-# The job core's objects in the client VM (va, bytes, guard pages), as the job
-# suite proves the core places them for the J813 first job (its x_objects and
-# the J813 2026-09-12 hardware log). Parsed from the job replay and held here:
-# a placement change is a failure (FAILURE-MODEL 11).
+# The job core's objects in the client VM (va, bytes, guard pages). Hand-written
+# here and compared with the job replay's hand-written x_objects, which the job
+# suite checks against the core's real leaves for one 256x256 job (and the J813
+# 2026-09-12 hardware log). Nothing is enumerated at runtime: a placement
+# change is a failure (FAILURE-MODEL 11).
 OBJECTS = [
     ("usc_directory", 0x11_0000_0000, 0x400000, 2), ("usc_freelist", 0x11_0040_8000, 0x4000, 1),
     ("pb_block0", 0x10_0040_0000, 0x80000, 2), ("pb_block1", 0x10_0048_8000, 0x80000, 2),
@@ -135,6 +152,14 @@ MUTANTS = [
      "out->vm_start = profile->driver_base;"),
     (PARAMS_C, "params_kernel_min_driver_range", "out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;",
      "out->vm_kernel_min_size = profile->private_end - profile->private_start;"),
+    # FAILURE-MODEL 14(a): the DMA fetch walks and copies whatever VA it is given.
+    (DMA_C, "dma_range_unchecked",
+     "    if (!agxw_profile_user_range(profile, gpu_va, size))\n"
+     "        return AGXW_DMA_COPY_ERR_RANGE;\n", ""),
+    # FAILURE-MODEL 15: the winsys admits any page-aligned USC base.
+    (CONTRACT_C, "winsys_usc_base_page_unchecked",
+     "    if (!agxw_va_layout_range_is_user(layout, ctx->usc_exec_base,\n"
+     "                                      AGXW_PAGE_SIZE)) {\n        return -1;\n    }\n", ""),
 ]
 SANITIZED = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-fsanitize=address,undefined",
              "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"]
@@ -273,7 +298,157 @@ def generate_cases():
         if r & 8:
             size = (size + P - 1) & ~(P - 1)
         add("random", ["bind", "pages", "cmd"][rng.next() % 3], va & M64, size)
+
+    # DMA buffers, DmaBufferSize in (16, 16 MiB + 16] (FAILURE-MODEL 14). Appended so the rows
+    # above keep their ids. The walk's byte probes use the smallest buffer the KMD receives:
+    # one byte past the 16-byte header.
+    h, s = DMA_HEADER, DMA_HEADER + 1
+    for name, a, b in kmd_ranges():
+        for probe, (va, size) in {
+                "first_byte": (a, s), "last_byte": (b - s, s), "straddle_low_byte": (a - h, s),
+                "straddle_high_byte": (b - 1, s), "header_inside_high": (b - h, s),
+                "first_page": (a, P), "last_page": (b - P, P), "straddle_low": (a - P, 2 * P),
+                "straddle_high": (b - P, 2 * P), "whole": (a, min(b - a, DMA_MAX))}.items():
+            add(f"walk:{name}:{probe}", "dma", va, size)
+    for boundary in boundaries:
+        for offset in (-P, -1, 0, 1, P):
+            for size in (s, 0x40, P, P + h, 2 * P, 0x10000, 0x400000, DMA_MAX):
+                add("grid", "dma", boundary + offset, size)          # starting there
+                add("grid", "dma", boundary + offset - size, size)   # ending there
+    rng = Rng(0x4731_3756_4100_0002)
+    for _ in range(1500):
+        r = rng.next()
+        if r & 3 == 0:
+            va = rng.next() & ((1 << 43) - 1)
+        else:
+            va = points[rng.next() % len(points)] + ((rng.next() % (1 << 26)) - (1 << 25))
+        if r & 4:
+            va &= ~(P - 1)
+        size = [s, P, 2 * P + h, 0x10000, s + rng.next() % (DMA_MAX - h)][rng.next() % 5]
+        add("random", "dma", va & M64, size)
     return rows
+
+
+def usc_base_page_rule(base):
+    """The winsys's USC check (agxw_context_private_validate_layout without a window
+    reservation): the base page is page aligned, inside the published window and outside the
+    driver range."""
+    return base % P == 0 and USER_START <= base and base + P <= USER_END and \
+        not (base < KE and base + P > KS)
+
+
+def judge(rows, lin_rows, lin2_rows, kmd_rows):
+    """Every comparison of one replay's case verdicts with Linux's and with the walk's
+    requirements. Returns (failures, stats, walk, usc_differences, winsys_only_usc)."""
+    failures, stats = [], collections.Counter()
+    walk = collections.defaultdict(collections.Counter)
+    usc_differences, winsys_only = set(), set()
+    if len(kmd_rows) != len(rows):
+        return ([{"reason": f"replay gave {len(kmd_rows)} verdicts for {len(rows)} cases"}],
+                stats, walk, usc_differences, winsys_only)
+    for (cid, kind, va, size, cls), lin, lin2, kmd in zip(rows, lin_rows, lin2_rows, kmd_rows):
+        lin_v, lin2_v = lin.split()[1], lin2.split()[1]
+        kv = dict(p.split("=") for p in kmd.split()[1:] if "=" in p)
+        if lin.split()[0] != cid or kmd.split()[0] != cid:
+            failures.append({"case": cid, "reason": "case order"})
+            continue
+        if lin_v != lin2_v:
+            failures.append({"case": cid, "reason": "checked and wrapping Rust differ"})
+        ok = lin_v == "OK"
+        stats[f"{kind}_{'accepted' if ok else 'refused'}"] += 1
+        bad = []
+        kmd_refused = winsys_refused = guard_dropped = None
+        if kind == "bind":
+            if int(kv["winsys"]) != ok:
+                bad.append(f"winsys bind {kv['winsys']}")
+            for g in ("guard4", "guard64"):
+                if int(kv[g]) == -1 or (int(kv[g]) >= 0 and int(kv[g]) != overlap_pages(va, size)):
+                    bad.append(f"{g} {kv[g]} != {overlap_pages(va, size)} driver-range pages")
+            winsys_refused = kv["winsys"] == "0"
+            guard_dropped = int(kv["guard4"]) == overlap_pages(va, size) > 0
+        elif kind == "pages":
+            aligned = size != 0 and (va | size) & (P - 1) == 0
+            for key in ("read3", "read5"):
+                if int(kv[key]) != ok:
+                    bad.append(f"{key} {kv[key]}")
+            if int(kv["winsys_read"]) != (ok and aligned):
+                bad.append(f"winsys_read {kv['winsys_read']}")
+            kmd_refused = kv["read3"] == "0" and kv["read5"] == "0"
+            winsys_refused = kv["winsys_read"] == "0"
+        elif kind == "dma":
+            want = DMA_COPY_OK if ok else DMA_COPY_ERR_RANGE
+            if int(kv["dma"]) != want:
+                bad.append(f"dma {kv['dma']} != {want}")
+            if int(kv["kread"]) != 0:
+                bad.append(f"dma fetch read {kv['kread']} driver-range bytes")
+            kmd_refused = int(kv["dma"]) == DMA_COPY_ERR_RANGE and kv["kread"] == "0"
+        elif kind == "cmd":
+            if int(kv["cmd"]) != ok:
+                bad.append(f"cmd {kv['cmd']}")
+            kmd_refused = kv["cmd"] == "0"
+        elif kind == "usc":
+            want = ok and not window_overlaps_driver(va)
+            if ok and window_overlaps_driver(va):
+                usc_differences.add(va)
+            if int(kv["usc"]) != want:
+                bad.append(f"usc {kv['usc']}")
+            want_winsys = usc_base_page_rule(va)
+            if int(kv["winsys_usc"]) != want_winsys:
+                bad.append(f"winsys_usc {kv['winsys_usc']} != base-page rule {int(want_winsys)}")
+            if kv["usc"] == "1" and kv["winsys_usc"] != "1":
+                bad.append("the winsys refuses a USC base the KMD admits")
+            if want_winsys and not want:
+                winsys_only.add(va)
+            kmd_refused = kv["usc"] == "0"
+        else:
+            stats[f"vmcreate_{hex(va)}_{hex(va + size)}"] = lin_v
+        if cls.startswith("walk:"):
+            w = walk[cls.split(":")[1]]
+            w["probes"] += 1
+            if kmd_refused is not None:
+                w["kmd_probes"] += 1
+                w["kmd_refused"] += kmd_refused
+                if not kmd_refused:
+                    bad.append("the KMD admits a KMD-owned range")
+            if winsys_refused is not None:
+                w["winsys_probes"] += 1
+                w["winsys_refused"] += winsys_refused
+                if not winsys_refused:
+                    bad.append("the winsys admits a KMD-owned range")
+            if guard_dropped is not None:
+                w["guard_probes"] += 1
+                w["guard_dropped"] += guard_dropped
+                if not guard_dropped:
+                    bad.append("the guard let a driver-range page reach the hardware twin")
+            if kind in ("bind", "pages", "dma", "cmd") and ok:
+                bad.append("Linux admits a KMD-owned range")
+        if bad:
+            failures.append({"case": cid, "kind": kind, "va": hex(va), "size": hex(size),
+                             "class": cls, "linux": lin_v, "kmd": kmd, "why": bad})
+    if usc_differences != set(range(DRIVER_BASE, KE, G4)):
+        failures.append({"reason": "USC differences beyond the documented set: "
+                                   f"{sorted(hex(b) for b in usc_differences)}"})
+    for name, _, _ in kmd_ranges():
+        w = walk[name]
+        if w["kmd_probes"] == 0 or w["kmd_refused"] != w["kmd_probes"] or \
+                w["winsys_refused"] != w["winsys_probes"] or w["guard_dropped"] != w["guard_probes"]:
+            failures.append({"reason": f"walk {name}: {dict(w)}"})
+    return failures, stats, walk, usc_differences, winsys_only
+
+
+def judge_checks(check_lines, linux_params, rc):
+    """The structural checks and GET_PARAMS against Linux. Returns (failures, kmd_params)."""
+    failures, kmd_params = [], {}
+    if check_lines and check_lines[0].startswith("params "):
+        kmd_params = dict(kv.split("=") for kv in check_lines[0].split()[1:])
+    for field in ("vm_start", "vm_end", "vm_kernel_min_size"):
+        if field not in kmd_params or int(linux_params[field], 16) != int(kmd_params[field], 16):
+            failures.append({"reason": f"GET_PARAMS {field}: KMD {kmd_params.get(field)} "
+                                       f"Linux {linux_params[field]}"})
+    if rc != 0 or not check_lines or not check_lines[-1].startswith("RESULT PASS"):
+        failures.append({"reason": "replay --checks failed: " +
+                                   "; ".join(l for l in check_lines if l.startswith("FAIL"))})
+    return failures, kmd_params
 
 
 def main():
@@ -287,8 +462,29 @@ def main():
     cc = os.environ.get("CC", "clang")
     rustc = os.environ.get("RUSTC", "rustc")
     report = {"result": "incomplete",
-              "scope": "offline verdict equality of the J813 KMD's client VA rules with Linux "
-                       "e50ba38 on M5, and refusal of every KMD-owned range; not hardware",
+              "scope": "offline: the J813 KMD's and winsys's client VA verdicts against Linux "
+                       "e50ba38's M5 rules, and how each KMD-owned range is refused (KMD read, "
+                       "clean, DMA, command-pointer and USC checks; winsys bind and read "
+                       "validators) or dropped (paging guard); not hardware",
+              "independence": "Linux's verdicts are independent of the KMD for the user-window "
+                              "bounds, DRIVER_BASE, USER_END, alignment and the USC rules. For "
+                              "the KMD-owned ranges reference.rs is given the KMD's own driver "
+                              "range, an empty driver-mapping list and a covers_range that "
+                              "always passes, so Linux refuses them by construction; the "
+                              "evidence there is the C verdicts.",
+              "protection": {
+                  "kmd_refuses": "read and clean ranges (v3/v5 submit records), DMA buffers "
+                                 "(agxw_dma_fetch_command_profile), command pointers "
+                                 "(translate_covers, first bytes only) and the USC window "
+                                 "(CreateContext; on J813 the checked base never reaches "
+                                 "hardware, the job uses USC_EXEC_BASE)",
+                  "binds": "refused only by the winsys's user-mode validator; a raw "
+                           "D3DKMTMapGpuVirtualAddress bypasses it. The KMD reserves "
+                           "[0x10_0200_0000, 0x18_0000_0000) per process (arithmetic tested, "
+                           "call not run) and the paging guard drops driver-range entries "
+                           "(span arithmetic tested, enabling conditions not). In the head "
+                           "[0x10_0040_0000, 0x10_0200_0000) a raw bind is dropped, not "
+                           "refused."},
               "sources": {str(p.relative_to(ROOT)): sha(p.read_bytes()) for p in
                           [HERE / n for n in ("FAILURE-MODEL.md", "README.md", "run.py",
                                               "reference.rs", "replay.c")] + C_SOURCES +
@@ -362,15 +558,10 @@ def main():
         linux_params = dict(kv.split("=") for kv in (out / "linux-params.txt").read_text().split())
         rc = run([out / "replay", "--checks", out / "checks.txt"], "checks.log", check=False)
         check_lines = (out / "checks.txt").read_text().splitlines()
-        kmd_params = dict(kv.split("=") for kv in check_lines[0].split()[1:])
+        check_failures, kmd_params = judge_checks(check_lines, linux_params, rc)
+        failures.extend(check_failures)
         report["params"] = {"linux": linux_params, "kmd": kmd_params}
-        for field in ("vm_start", "vm_end", "vm_kernel_min_size"):
-            if int(linux_params[field], 16) != int(kmd_params[field], 16):
-                failures.append({"reason": f"GET_PARAMS {field}: KMD {kmd_params[field]} "
-                                           f"Linux {linux_params[field]}"})
         report["checks"] = check_lines[1:]
-        if rc != 0 or not check_lines[-1].startswith("RESULT PASS"):
-            failures.append({"reason": "replay --checks failed"})
 
         # 5. Cases through both engines.
         rows = generate_cases()
@@ -381,87 +572,33 @@ def main():
             run([out / name, out / "cases.txt", out / f"results-{name}.txt"], f"{name}-run.log")
             results[name] = (out / f"results-{name}.txt").read_text().splitlines()
             assert len(results[name]) == len(rows), f"{name}: {len(results[name])} results"
-        stats = collections.Counter()
-        walk = collections.defaultdict(lambda: {"cases": 0, "refused": 0})
-        usc_differences = set()
-        for (cid, kind, va, size, cls), lin, lin2, kmd in zip(rows, results["reference-checked"],
-                                                               results["reference-wrapping"],
-                                                               results["replay"]):
-            lin_v, lin2_v = lin.split()[1], lin2.split()[1]
-            kv = dict(p.split("=") for p in kmd.split()[1:] if "=" in p)
-            assert lin.split()[0] == cid and kmd.split()[0] == cid, "case order"
-            if lin_v != lin2_v:
-                failures.append({"case": cid, "reason": "checked and wrapping Rust differ"})
-            ok = lin_v == "OK"
-            stats[f"{kind}_{'accepted' if ok else 'refused'}"] += 1
-            bad = []
-            if kind == "bind":
-                if int(kv["winsys"]) != ok:
-                    bad.append(f"winsys bind {kv['winsys']}")
-                for g in ("guard4", "guard64"):
-                    if int(kv[g]) == -1 or (int(kv[g]) >= 0 and int(kv[g]) != overlap_pages(va, size)):
-                        bad.append(f"{g} {kv[g]} != {overlap_pages(va, size)} driver-range pages")
-                kmd_refused = kv["winsys"] == "0"
-            elif kind == "pages":
-                aligned = size != 0 and (va | size) & (P - 1) == 0
-                for key in ("read3", "read5", "dma"):
-                    if int(kv[key]) != ok:
-                        bad.append(f"{key} {kv[key]}")
-                if int(kv["winsys_read"]) != (ok and aligned):
-                    bad.append(f"winsys_read {kv['winsys_read']}")
-                kmd_refused = all(kv[k] == "0" for k in ("read3", "read5", "dma", "winsys_read"))
-            elif kind == "cmd":
-                if int(kv["cmd"]) != ok:
-                    bad.append(f"cmd {kv['cmd']}")
-                kmd_refused = kv["cmd"] == "0"
-            elif kind == "usc":
-                want = ok and not window_overlaps_driver(va)
-                if ok and window_overlaps_driver(va):
-                    usc_differences.add(va)
-                if int(kv["usc"]) != want:
-                    bad.append(f"usc {kv['usc']}")
-                kmd_refused = kv["usc"] == "0"
-            else:
-                kmd_refused = True
-                stats[f"vmcreate_{hex(va)}_{hex(va + size)}"] = lin_v
-            if cls.startswith("walk:"):
-                rng_name = cls.split(":")[1]
-                walk[rng_name]["cases"] += 1
-                walk[rng_name]["refused"] += kmd_refused
-                if not kmd_refused:
-                    bad.append("KMD-owned range admitted")
-                if kind in ("bind", "pages", "cmd") and ok:
-                    bad.append("Linux admits a KMD-owned range")
-                if kind == "bind" and int(kv["guard4"]) == 0:
-                    bad.append("guard wrote a driver-range page")
-            if bad:
-                failures.append({"case": cid, "kind": kind, "va": hex(va), "size": hex(size),
-                                 "class": cls, "linux": lin_v, "kmd": kmd, "why": bad})
+        linux_rows = (results["reference-checked"], results["reference-wrapping"])
+        case_failures, stats, walk, usc_differences, winsys_only_usc = judge(
+            rows, *linux_rows, results["replay"])
+        failures.extend(case_failures)
         if stats["vmcreate_0x1000400000_0x1800000000"] != "OK":
             failures.append({"reason": "Linux refuses the KMD's driver range as a VM_CREATE range"})
-        if len(rows) < 15000 or stats["bind_accepted"] < 500 or stats["bind_refused"] < 500:
+        if len(rows) < 20000 or stats["bind_accepted"] < 500 or stats["bind_refused"] < 500 or \
+                stats["dma_accepted"] < 500 or stats["dma_refused"] < 500:
             failures.append({"reason": f"too few cases {len(rows)} {dict(stats)}"})
-        if usc_differences != set(range(DRIVER_BASE, KE, G4)):
-            failures.append({"reason": "USC differences beyond the documented set: "
-                                       f"{sorted(hex(b) for b in usc_differences)}"})
 
-        # 6. The artifact: every KMD-owned range and how it is refused.
-        lines = ["# range start end probes refused"]
+        # 6. The artifact: every KMD-owned range and how each probe was refused or dropped.
+        lines = ["# range start end probes kmd_probes kmd_refused winsys_probes winsys_refused "
+                 "guard_probes guard_dropped",
+                 "# kmd: read3+read5, dma (agxw_dma_fetch_command_profile), cmd, usc probes; "
+                 "winsys: bind and read probes; guard: bind probes whose driver-range pages the "
+                 "paging guard keeps from the hardware twin"]
+        columns = ("probes", "kmd_probes", "kmd_refused", "winsys_probes", "winsys_refused",
+                   "guard_probes", "guard_dropped")
         for name, a, b in kmd_ranges():
-            w = walk[name]
-            lines.append(f"{name} {a:#x} {b:#x} {w['cases']} {w['refused']}")
-            if w["cases"] == 0 or w["refused"] != w["cases"]:
-                failures.append({"reason": f"walk {name}: {w['refused']}/{w['cases']} refused"})
+            lines.append(f"{name} {a:#x} {b:#x} " + " ".join(str(walk[name][c]) for c in columns))
         (out / "kmd-owned-ranges.txt").write_text("\n".join(lines) + "\n")
         report["walk"] = {"ranges": len(kmd_ranges()),
-                          "probes": sum(w["cases"] for w in walk.values()),
-                          "refused": sum(w["refused"] for w in walk.values()),
+                          **{c: sum(w[c] for w in walk.values()) for c in columns},
                           "artifact_sha256": sha((out / "kmd-owned-ranges.txt").read_bytes())}
 
-        # 7. Mutants.
+        # 7. Mutants. One is caught only when the comparisons above fail on its output.
         mutants = []
-        baseline_checks = (out / "checks.txt").read_text()
-        baseline_results = results["replay"]
         if not args.no_mutants:
             for source, name, old, new in MUTANTS:
                 work = out / "mutants" / name
@@ -475,40 +612,57 @@ def main():
                 (work / source.name).write_text(text.replace(old, new))
                 built = build_replay(work, [work / s.name for s in C_SOURCES],
                                      ["-std=c11", "-w", "-O1"], f"mutant-{name}-build.log")
-                killed, how = not built, "did not build" if not built else ""
+                caught, changed = [{"reason": "did not build"}] if not built else [], None
                 if built:
                     rc1 = run([work / "replay", "--checks", work / "checks.txt"],
                               f"mutant-{name}-checks.log", check=False)
                     rc2 = run([work / "replay", out / "cases.txt", work / "results.txt"],
                               f"mutant-{name}-run.log", check=False)
                     got = (work / "results.txt").read_text().splitlines() if rc2 == 0 else []
-                    differing = sum(1 for x, y in zip(got, baseline_results) if x != y) + \
-                        abs(len(got) - len(baseline_results))
-                    checks_changed = not (work / "checks.txt").exists() or \
-                        (work / "checks.txt").read_text() != baseline_checks
-                    killed = rc1 != 0 or rc2 != 0 or differing > 0 or checks_changed
-                    how = f"checks rc {rc1}, {differing} verdicts changed"
-                mutants.append({"name": name, "file": source.name, "built": built, "killed": killed,
-                                "how": how})
-                if not killed:
+                    got_checks = (work / "checks.txt").read_text().splitlines() \
+                        if (work / "checks.txt").exists() else []
+                    changed = sum(1 for x, y in zip(got, results["replay"]) if x != y) + \
+                        abs(len(got) - len(results["replay"]))
+                    caught = judge_checks(got_checks, linux_params, rc1)[0] + \
+                        (judge(rows, *linux_rows, got)[0] if rc2 == 0 else
+                         [{"reason": f"replay exited {rc2}"}])
+                mutants.append({"name": name, "file": source.name, "built": built,
+                                "killed": bool(caught), "comparison_failures": len(caught),
+                                "verdicts_changed": changed,
+                                "first": [c.get("reason") or f"{c['case']} {c['kind']}: "
+                                          f"{'; '.join(c['why'])}" for c in caught[:2]]})
+                if not caught:
                     failures.append({"reason": f"mutant survived: {name}"})
+        vmcreate = {k[9:]: v for k, v in stats.items() if k.startswith("vmcreate")}
+        not_compared = sum(1 for _, kind, _, _, _ in rows if kind == "vmcreate")
         report.update({
-            "cases": {"total": len(rows), **{k: v for k, v in stats.items()
-                                             if not k.startswith("vmcreate")},
-                      "vmcreate": {k[9:]: v for k, v in stats.items() if k.startswith("vmcreate")}},
+            "cases": {"total": len(rows), "compared": len(rows) - not_compared,
+                      "vmcreate_not_compared": not_compared,
+                      **{k: v for k, v in stats.items() if not k.startswith("vmcreate")},
+                      "vmcreate": vmcreate},
             "documented_differences": {
                 "usc_window_over_driver_range": {
                     "bases": [hex(b) for b in sorted(usc_differences)],
                     "why": "Linux admits these USC bases at queue creation (QueueUscWindow::validate) "
                            "and refuses every command pointer into the overlap; the KMD refuses the "
                            "window at CreateContext."},
-                "paging_outside_user_window": "the paging guard does not refuse VidMm PTEs in "
-                                              "[0, 0x4000) or [2^42 - 0x8000, 2^42); nothing the KMD "
-                                              "owns is there; every validator refuses them.",
+                "paging_outside_user_window": "no paging path refuses VidMm PTEs in [0, 0x4000) "
+                    "or [2^42 - 0x8000, 2^42): a bind there is refused only by the winsys's "
+                    "user-mode validator. The KMD's read-range, DMA, command-pointer and USC "
+                    "checks refuse those pages, and nothing the KMD owns is there.",
                 "command_pointers_in_client_compact_prefix": "Linux refuses command pointers in the "
                     "client's whole VM_CREATE range (Mesa: from 0x10_0000_0000); the KMD's is fixed "
                     "from 0x10_0040_0000, so [0x10_0000_0000, 0x10_0040_0000) stays the client's "
-                    "(the J813 reference reserves exactly the KMD's range)."},
+                    "(the J813 reference reserves exactly the KMD's range). The driver range starts "
+                    "4 MiB above DRIVER_BASE, inside the same 32 MiB leaf, which is why its head "
+                    "[0x10_0040_0000, 0x10_0200_0000) cannot be reserved and has only the guard.",
+                "winsys_usc_base_page_only": {
+                    "count": len(winsys_only_usc),
+                    "sample": [hex(b) for b in sorted(winsys_only_usc)[:8]],
+                    "why": "the winsys checks only the USC base page, so it admits these bases "
+                           "(below DRIVER_BASE, off 4 GiB alignment, a window over the driver "
+                           "range or past USER_END); the KMD refuses them at CreateContext. "
+                           "Error reporting only. Every base the KMD admits, the winsys admits."}},
             "mutants": {"total": len(mutants), "killed": sum(m["killed"] for m in mutants),
                         "detail": mutants},
             "toolchain": {"rustc": subprocess.run([rustc, "--version"], capture_output=True,
@@ -528,8 +682,15 @@ def main():
     finally:
         (out / "result.json").write_text(json.dumps(report, indent=1) + "\n")
         print(("PASS " if report["result"] == "passed" else "FAIL ") + json.dumps({
-            "cases": report.get("cases", {}).get("total"),
+            "cases_compared": report.get("cases", {}).get("compared"),
+            "vmcreate_not_compared": report.get("cases", {}).get("vmcreate_not_compared"),
             "walk_probes": report.get("walk", {}).get("probes"),
+            "kmd_refused": f"{report.get('walk', {}).get('kmd_refused')}/"
+                           f"{report.get('walk', {}).get('kmd_probes')}",
+            "winsys_refused": f"{report.get('walk', {}).get('winsys_refused')}/"
+                              f"{report.get('walk', {}).get('winsys_probes')}",
+            "guard_dropped": f"{report.get('walk', {}).get('guard_dropped')}/"
+                             f"{report.get('walk', {}).get('guard_probes')}",
             "failures": len(failures),
             "mutants_killed": f"{report.get('mutants', {}).get('killed')}/"
                               f"{report.get('mutants', {}).get('total')}",
