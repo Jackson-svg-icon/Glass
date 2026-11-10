@@ -340,7 +340,7 @@ int agxw_g17_compute_complete(const struct agxw_g17_compute_objects *objects,
  * generation. The retired-graphics test (EBUSY) and the VM handoff are the
  * job's. */
 int agxw_g17_compute_session_admit(uint8_t application, uint8_t crashed,
-                                   uint32_t graphics_generation, uint32_t compute_generation,
+                                   uint32_t common_owner_ready, uint32_t compute_generation,
                                    uint8_t owner_exists, uint32_t outer_head,
                                    uint32_t *generation);
 /* publish_application_compute's precondition on the owner for the install

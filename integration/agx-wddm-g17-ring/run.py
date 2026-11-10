@@ -300,7 +300,7 @@ def main():
             work.mkdir(parents=True)
             (work / "agxw_g17_job.c").write_text(text)
             sources = [work / "agxw_g17_job.c" if p == JOB_C else p for p in CORE_SOURCES]
-            built = run(mutant_flags + [HERE / "e2e.c"] + sources + ["-o", work / "e2e"],
+            built = run(mutant_flags + ["-DAGXW_G17_LEGACY_RENDER_FIRST=1", HERE / "e2e.c"] + sources + ["-o", work / "e2e"],
                         "regression-build.log") == 0
             rrc = run([work / "e2e", work] + inputs, "regression.log", timeout=900) if built else None
             rlines = (out / "regression.log").read_text().splitlines() if built else []

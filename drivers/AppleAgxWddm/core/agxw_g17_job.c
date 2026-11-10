@@ -864,7 +864,8 @@ static int build_parameter_buffer(struct agxw_g17_job *j)
     struct agxw_g17_job_object *objects[7] = {&j->pb_blocks[0], &j->pb_blocks[1], &j->pb_blocks[2],
                                               &j->page_list, &j->metrics, &j->scene, &j->discard};
     int status;
-    j->compact_next = KERNEL_START; /* vm_layout::compact_range */
+    if (j->compact_next == 0u)
+        j->compact_next = KERNEL_START; /* append after cold compute storage */
     for (unsigned i = 0; i < 7u; i++)
         if ((status = user_object(j, &j->compact_next, COMPACT_END, pb_object_bytes[i], 2,
                                   AGXW_G17_JOB_MEM_PARAMETER, objects[i])) != 0)
@@ -1110,7 +1111,8 @@ static int encode_allocator_records(struct agxw_g17_job *j, uint8_t *g)
     put64(g, SCENES + 0x80u + 0x28u, j->scene.va - DRIVER_BASE + 0x40u);
     put64(g, SCENES + 0x80u + 0x40u, JOB_HIGH + PM_SHARED + 0x40u);
     put64(g, SCENES + 0x80u + 0x4cu, 1u);
-    encode_usc_owner(j, g);
+    if (!j->common_ready)
+        encode_usc_owner(j, g);
     return 0;
 }
 
@@ -1120,17 +1122,20 @@ static int build_job_graph(struct agxw_g17_job *j)
     uint8_t *g;
     int status;
 
-    if ((status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, JOB_BYTES, &j->graph)) != 0 ||
+    if ((!j->common_ready &&
+         (status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, JOB_BYTES, &j->graph)) != 0) ||
         (status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, SIGNALS_BYTES, &j->signals)) != 0)
         return status;
     j->trace.kernel_physical[AGXW_G17_JOB_K_GRAPH] = j->graph.physical;
     j->trace.kernel_physical[AGXW_G17_JOB_K_SIGNALS] = j->signals.physical;
-    if ((status = map_kernel(j, JOB_HIGH, &j->graph, &prot_fw_priv_rw)) != 0 ||
+    if ((!j->common_ready &&
+         (status = map_kernel(j, JOB_HIGH, &j->graph, &prot_fw_priv_rw)) != 0) ||
         (status = map_kernel(j, SIGNALS_HIGH, &j->signals, &prot_fw_shared_rw)) != 0)
         return status;
     /* Host-owned submitted total; firmware never decrements it. */
     put32(j->signals.cpu, SUBMITTED, 2u);
-    if ((status = map_kernel(j, JOB_LOW, &j->graph, &prot_lower_rw)) != 0 ||
+    if ((!j->common_ready &&
+         (status = map_kernel(j, JOB_LOW, &j->graph, &prot_lower_rw)) != 0) ||
         (status = same_backing(j, kernel, JOB_HIGH, kernel, JOB_LOW, JOB_BYTES)) != 0)
         return status;
     /* PB firmware aliases share the user backing. */
@@ -1351,9 +1356,10 @@ static int attach(struct agxw_g17_job *j)
     int status;
     if ((status = encode_slots(j, pb, umad)) != 0)
         return status;
-    if (!all_zero(pbt + PB_HARDWARE_ID * 16u, 16) || !all_zero(uma + USC_HARDWARE_ID * 32u, 32))
+    if (!all_zero(pbt + PB_HARDWARE_ID * 16u, 16) ||
+        (!j->common_ready && !all_zero(uma + USC_HARDWARE_ID * 32u, 32)))
         return fail(j, AGXW_G17_JOB_ERR_BUSY, 0xde5c);
-    write_slots(j, pb, umad);
+    write_slots(j, pb, j->common_ready ? NULL : umad);
     /* Lower aliases changed: invalidate every context naming the lower root
      * (0 and 1). The platform TLBI is vmalle1os, which covers both. */
     agxw_g17_boot_invalidate(j->boot);
@@ -1372,12 +1378,14 @@ static void read_outer(struct agxw_g17_job *j, uint32_t outer[3])
 static void read_inner(struct agxw_g17_job *j, uint32_t inner[6])
 {
     static const uint32_t at[3] = {0, 0x30, 0x40};
+    if (j->queues.cpu == NULL) { memset(inner, 0, 6u * sizeof(*inner)); return; }
     for (unsigned s = 0; s < 2u; s++)
         for (unsigned i = 0; i < 3u; i++)
             inner[s * 3u + i] = get32(j->queues.cpu, pointers_at[s] + at[i]);
 }
 static void read_progress(struct agxw_g17_job *j, uint32_t progress[5])
 {
+    if (j->signals.cpu == NULL) { memset(progress, 0, 5u * sizeof(*progress)); return; }
     progress[0] = get32(j->signals.cpu, SUBMITTED);
     progress[1] = get32(j->signals.cpu, STAMPS_A + queue_ids[0] * 4u);
     progress[2] = get32(j->signals.cpu, STAMPS_B + queue_ids[0] * 4u);
@@ -1394,6 +1402,7 @@ static void read_registration(struct agxw_g17_job *j, uint64_t slots[2][5], uint
             slots[s][i] = get64(j->gfx_data, REGISTRATION + queue_ids[s] * 0x28u + i * 8u);
         pointers[s] = get64(j->gfx_data, SCHEDULER_POINTERS + queue_ids[s] * 8u);
     }
+    if (j->queues.cpu == NULL) { control[0] = control[1] = 0; return; }
     control[0] = get32(j->queues.cpu, CONTROL);
     control[1] = get64(j->queues.cpu, CONTROL + 0x12u);
 }
@@ -1503,6 +1512,7 @@ static int install(struct agxw_g17_job *j)
     static const uint32_t before[3] = {0, 0, 1}, after[3] = {1, 1, 1};
     struct agxw_g17_job_trace *t = &j->trace;
     uint32_t outer[3], inner[6];
+    const uint32_t start = j->outer_head;
     int status;
 
     enter(j, AGXW_G17_JOB_STAGE_INSTALL);
@@ -1512,7 +1522,7 @@ static int install(struct agxw_g17_job *j)
         const uint64_t(*slot)[5] = t->registration[AGXW_G17_JOB_SNAP_BEFORE_INSTALL];
         const uint64_t *ptr = t->scheduler_pointer[AGXW_G17_JOB_SNAP_BEFORE_INSTALL];
         const uint64_t *ctl = t->control[AGXW_G17_JOB_SNAP_BEFORE_INSTALL];
-        if (!same3(t->outer[AGXW_G17_JOB_SNAP_BEFORE_INSTALL], 0) ||
+        if (!same3(t->outer[AGXW_G17_JOB_SNAP_BEFORE_INSTALL], start) ||
             !inner_are(t->inner[AGXW_G17_JOB_SNAP_BEFORE_INSTALL], before) || pr[0] != 2u ||
             pr[1] || pr[2] || pr[3] || pr[4])
             return fail(j, AGXW_G17_JOB_ERR_BUSY,
@@ -1525,7 +1535,7 @@ static int install(struct agxw_g17_job *j)
         if (ptr[0] || ptr[1] || ctl[0] != 0xffffu || ctl[1] != 0u)
             return fail(j, AGXW_G17_JOB_ERR_BUSY, ctl[0]);
     }
-    if ((status = publish_records(j, 0, 1)) != 0 || (status = doorbell(j)) != 0)
+    if ((status = publish_records(j, start, 1)) != 0 || (status = doorbell(j)) != 0)
         return status;
     enter(j, AGXW_G17_JOB_STAGE_INSTALL_POLL);
     for (uint32_t poll = 0; poll < INSTALL_POLLS; poll++)
@@ -1538,9 +1548,10 @@ static int install(struct agxw_g17_job *j)
         barrier(j);
         if (poll == 0u)
             snapshot(j, AGXW_G17_JOB_SNAP_FIRST_INSTALL_POLL);
-        if (same3(outer, 2) && inner_are(inner, after) && installed(j))
+        if (same3(outer, j->outer_head) && inner_are(inner, after) && installed(j))
         {
             snapshot(j, AGXW_G17_JOB_SNAP_INSTALLED);
+            j->graphics_ready = 1;
             return 0;
         }
         agxw_g17_boot_sleep(j->boot, POLL_US);
@@ -1562,7 +1573,7 @@ static int publish(struct agxw_g17_job *j)
     enter(j, AGXW_G17_JOB_STAGE_PUBLISH);
     /* publish_graphics_job preconditions */
     snapshot(j, AGXW_G17_JOB_SNAP_BEFORE_DRAW);
-    if (!same3(t->outer[AGXW_G17_JOB_SNAP_BEFORE_DRAW], 2) ||
+    if (!same3(t->outer[AGXW_G17_JOB_SNAP_BEFORE_DRAW], j->outer_head) ||
         !inner_are(t->inner[AGXW_G17_JOB_SNAP_BEFORE_DRAW], one) || pr[0] != 2u || pr[1] ||
         pr[2] || pr[3] || pr[4])
         return fail(j, AGXW_G17_JOB_ERR_BUSY,
@@ -1572,7 +1583,7 @@ static int publish(struct agxw_g17_job *j)
         return fail(j, AGXW_G17_JOB_ERR_BUSY, 0x1257u);
     if ((status = owned_stamps(j, 1)) != 0)
         return status;
-    j->boot->signalled[0] = j->boot->signalled[1] = 0;
+    j->boot->signalled[0] &= ~((UINT64_C(1) << 10) | (UINT64_C(1) << 11));
     /* M5ExecutionContext::publish: TTBAT[5] under the handoff lock, then TLBI. */
     status = j->external_vm ? 0 /* item 80: the owner published it */
                             : agxw_g17_boot_publish_context(j->boot, j->context, t->ttbat[0],
@@ -1591,7 +1602,7 @@ static int publish(struct agxw_g17_job *j)
     {
         for (unsigned s = 0; s < 2u; s++)
             put32(j->queues.cpu, pointers_at[s] + 0x40u, agxw_g17_graphics_pointer_head(1));
-        if ((status = publish_records(j, 2, (uint16_t)agxw_g17_graphics_pointer_head(1))) != 0)
+        if ((status = publish_records(j, j->outer_head, (uint16_t)agxw_g17_graphics_pointer_head(1))) != 0)
             return status;
         if (j->boot->ops.counter)
             j->postmortem.draw_counter = j->boot->ops.counter(j->boot->ops.context);
@@ -1600,7 +1611,7 @@ static int publish(struct agxw_g17_job *j)
     /* Items 64-68: TA record alone, then the fragment record. */
     t->split_delay_us = split_delay(j);
     put32(j->queues.cpu, pointers_at[0] + 0x40u, agxw_g17_graphics_pointer_head(1));
-    if ((status = publish_record_range(j, 2, (uint16_t)agxw_g17_graphics_pointer_head(1), 0, 1)) != 0)
+    if ((status = publish_record_range(j, j->outer_head, (uint16_t)agxw_g17_graphics_pointer_head(1), 0, 1)) != 0)
         return status;
     j->postmortem.draw_counter = t->split_counters[0] = now(j);
     return doorbell(j); /* service publishes the fragment record (item 72) */
@@ -1608,6 +1619,9 @@ static int publish(struct agxw_g17_job *j)
 
 static void completion(struct agxw_g17_job *j, struct agxw_g17_graphics_completion *c)
 {
+    memset(c, 0, sizeof(*c));
+    if (j->signals.cpu == NULL || j->job_list.cpu == NULL || j->graph.cpu == NULL)
+        return;
     uint32_t progress[5];
     read_progress(j, progress);
     c->submitted = progress[0];
@@ -1898,6 +1912,8 @@ static void apply_gpc_perf(struct agxw_g17_job *j, struct agxw_g17_job_generatio
 }
 
 /* Item 51: every retirement condition of generation `previous`, reads only. */
+static int owner_retired(struct agxw_g17_job *j);
+
 static int retired(struct agxw_g17_job *j, uint32_t previous)
 {
     const uint32_t head = agxw_g17_graphics_pointer_head(previous);
@@ -1905,6 +1921,8 @@ static int retired(struct agxw_g17_job *j, uint32_t previous)
     struct agxw_g17_graphics_completion c;
     uint32_t outer[3], inner[6];
     read_outer(j, outer);
+    if (!j->graphics_ready)
+        return previous == 0u && j->common_ready && same3(outer, j->outer_head);
     read_inner(j, inner);
     completion(j, &c);
     return same3(outer, j->outer_head) && inner_are(inner, heads) &&
@@ -2030,6 +2048,12 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         return AGXW_G17_JOB_ERR_ARGUMENT;
     /* 0.19.18.0: only this submit's command check may leave evidence. */
     memset(&j->refusal, 0, sizeof(j->refusal));
+    if (!j->graphics_ready)
+    {
+        status = agxw_g17_job_prepare_graphics(j, command, command_bytes);
+        if (status != 0)
+            return status;
+    }
     /* Items 51, 71: only after a retired generation, one in flight, live session. */
     if (j->generation == 0u)
     {
@@ -2067,8 +2091,8 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     if ((j->external_vm && !ttbat_names_vm(j)) || (command == NULL && j->needs_command))
         return AGXW_G17_JOB_ERR_STATE;
     generation = j->generation + 1u;
-    if (!retired(j, j->generation))
-        return AGXW_G17_JOB_ERR_BUSY; /* nothing written: the session continues */
+    if (!owner_retired(j))
+        return AGXW_G17_JOB_ERR_BUSY; /* all installed queues, not just graphics */
     if (command != NULL)
     {
         /* Item 75: translate and compare before any write; a refusal leaves no
@@ -2130,7 +2154,7 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         goto failed;
     apply_gpc_perf(j, g);
     /* Item 55: fresh flags, then the records at the application head. */
-    j->boot->signalled[0] = j->boot->signalled[1] = 0;
+    j->boot->signalled[0] &= ~((UINT64_C(1) << 10) | (UINT64_C(1) << 11));
     head = (uint16_t)agxw_g17_graphics_pointer_head(generation);
     if ((status = publish_record_range(j, j->outer_head, head, 0, split_delay(j) ? 1u : 2u)) != 0)
         goto failed;
@@ -2575,15 +2599,15 @@ int agxw_g17_job_submit_compute(struct agxw_g17_job *j, const void *payload, siz
     /* live_boot.rs:449-455, resources.rs:501-503 (F87). */
     e = agxw_g17_compute_session_admit(
         1u, (uint8_t)(j->boot->roles[0].crashed || j->boot->roles[1].crashed),
-        j->succeeded ? j->generation : 0u, j->compute_generation, (uint8_t)j->compute_owner,
+        j->common_ready, j->compute_generation, (uint8_t)j->compute_owner,
         j->outer_head, &generation);
     if (e != 0)
         return compute_refused(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_SESSION,
                                AGXW_G17_JOB_COMPUTE_SESSION | e,
                                e == AGXW_G17_COMPUTE_EBUSY ? AGXW_G17_JOB_ERR_BUSY
                                                            : AGXW_G17_JOB_ERR_UNSUPPORTED);
-    /* The retired-graphics gate (F88): the render's every retirement condition. */
-    if (!retired(j, j->generation))
+    /* Every installed queue must have genuinely retired. */
+    if (!owner_retired(j))
         return AGXW_G17_JOB_ERR_BUSY;
     compute_registration(j, &reg);
     if (generation == 1u)
@@ -2645,6 +2669,24 @@ int agxw_g17_job_submit_compute(struct agxw_g17_job *j, const void *payload, siz
     j->inflight_polls = 0;
     j->inflight_checked = 0;
     return 0;
+}
+
+/* A zero graphics generation means absent graphics, never synthetic completion. */
+static int owner_retired(struct agxw_g17_job *j)
+{
+    struct agxw_g17_compute_objects o;
+    struct agxw_g17_compute_registration reg;
+    int done = 0;
+    if (!retired(j, j->generation))
+        return 0;
+    if (!j->compute_owner)
+        return j->compute_generation == 0u;
+    if (!j->compute_installed || j->compute_generation == 0u)
+        return 0;
+    compute_objects(j, &o);
+    compute_registration(j, &reg);
+    return agxw_g17_compute_installed(o.graph, &reg) &&
+           agxw_g17_compute_complete(&o, j->boot->signalled, j->compute_generation, &done) == 0 && done;
 }
 
 /* The phase's budget from its doorbell: the 24 MHz counter, else 1 ms per call. */
@@ -2809,8 +2851,7 @@ void agxw_g17_job_stall_progress(struct agxw_g17_job *j, int snapshot_trace,
     if (out == NULL)
         return;
     memset(out, 0, sizeof(*out));
-    if (j == NULL || j->boot == NULL || !j->published || j->graph.cpu == NULL ||
-        j->signals.cpu == NULL || j->queues.cpu == NULL)
+    if (j == NULL || j->boot == NULL || !j->published || j->graph.cpu == NULL)
         return;
     generation = j->inflight_generation != 0u ? j->inflight_generation : j->generation;
     out->stage = j->trace.stage;
@@ -2820,9 +2861,12 @@ void agxw_g17_job_stall_progress(struct agxw_g17_job *j, int snapshot_trace,
     out->polls = j->inflight_polls;
     read_outer(j, out->outer);
     out->outer_head = j->outer_head;
-    read_inner(j, out->inner);
+    if (j->graphics_ready)
+        read_inner(j, out->inner);
     out->inner_head = agxw_g17_graphics_pointer_head(generation);
-    read_progress(j, progress);
+    memset(progress, 0, sizeof(progress));
+    if (j->graphics_ready)
+        read_progress(j, progress);
     out->submitted = progress[0];
     out->ta_stamp = progress[1];
     out->fragment_stamp = progress[3];
@@ -2852,7 +2896,7 @@ void agxw_g17_job_stall_progress(struct agxw_g17_job *j, int snapshot_trace,
         out->ta_end = 0;
     }
     barrier(j);
-    if (snapshot_trace)
+    if (snapshot_trace && j->graphics_ready)
     {
         snapshot(j, AGXW_G17_JOB_SNAP_FINAL);
         record_completion(j);
@@ -3022,7 +3066,10 @@ static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_by
     if ((status = build_queues(j)) != 0)
         return status;
     enter(j, AGXW_G17_JOB_STAGE_ATTACH);
-    return attach(j);
+    status = attach(j);
+    if (status == 0)
+        j->common_ready = j->graphics_prepared = 1;
+    return status;
 }
 
 /* ---- Memory plan and pool (items 86, 87) ---------------------------------------------------- */
@@ -3162,22 +3209,29 @@ static uint32_t user_objects(struct agxw_g17_job *j, struct agxw_g17_job_object 
     out[n++] = &j->usc_freelist;
     for (uint32_t b = 0; b < USC_BLOCKS; b++)
         out[n++] = &j->usc_blocks[b];
-    for (uint32_t i = 0; i < sizeof(rest) / sizeof(rest[0]); i++)
-        out[n++] = rest[i];
+    if (j->graphics_prepared)
+        for (uint32_t i = 0; i + 1u < sizeof(rest) / sizeof(rest[0]); i++)
+            out[n++] = rest[i];
+    else
+        for (uint32_t i = 0; i + 1u < sizeof(rest) / sizeof(rest[0]); i++)
+            if (rest[i]->mapped || rest[i]->memory.cpu != NULL || rest[i]->bytes || rest[i]->va)
+                return 0; /* an undeclared/partial graphics mapping is not absent */
+    out[n++] = &j->compute;
     return n;
 }
 
 int agxw_g17_job_handoff_ready(struct agxw_g17_job *j)
 {
-    if (j == NULL || j->boot == NULL || !j->published || !j->external_vm || !j->succeeded ||
-        j->faulted || j->inflight_generation != 0u || j->generation == 0u ||
+    if (j == NULL || j->boot == NULL || !j->published || !j->external_vm || !j->common_ready ||
+        (j->graphics_ready && !j->succeeded) || (!j->graphics_ready && j->compute_generation == 0u) ||
+        j->faulted || j->inflight_generation != 0u ||
         j->generation >= GENERATION_MAX || /* 0.19.21.0: no record cap (F127) */
         !j->boot->running || j->boot->faulted || j->boot->roles[0].crashed ||
         j->boot->roles[1].crashed)
         return 0;
     /* graphics_job.rs rebind_vm: scheduler [2, 0], submitted 2, both stamps
      * at generation x 0x100 (with the queues and outer ring at their heads). */
-    return retired(j, j->generation);
+    return owner_retired(j);
 }
 
 /* An object the job placed in its VM, with its backing as allocated. */
@@ -3187,6 +3241,24 @@ static int user_object_intact(const struct agxw_g17_job_object *o)
     return o->mapped && o->bytes != 0u && (o->bytes & (PAGE - 1u)) == 0u &&
            o->bytes / PAGE <= AGXW_G17_JOB_JOURNAL && o->va >= KERNEL_START &&
            o->va + span <= KERNEL_END && o->memory.cpu != NULL && o->memory.bytes == o->bytes;
+}
+
+uint32_t agxw_g17_job_collect_objects(struct agxw_g17_job *j,
+                                     const struct agxw_g17_job_object **out, uint32_t capacity)
+{
+    struct agxw_g17_job_object *list[USER_OBJECTS];
+    uint32_t n;
+    if (j == NULL || out == NULL || !j->common_ready || j->faulted)
+        return 0;
+    n = user_objects(j, list);
+    if (n == 0u || capacity < n)
+        return 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (!user_object_intact(list[i]))
+            return 0;
+    for (uint32_t i = 0; i < n; i++)
+        out[i] = list[i];
+    return n;
 }
 
 /*
@@ -3271,8 +3343,11 @@ int agxw_g17_job_scrub(struct agxw_g17_job *j)
         return AGXW_G17_JOB_ERR_STATE;
     }
     count = user_objects(j, objects);
+    if (count == 0u)
+        return AGXW_G17_JOB_ERR_STATE;
     for (uint32_t i = 0; i < count; i++)
-        if (!user_object_intact(objects[i]))
+        if (!user_object_intact(objects[i]) ||
+            validate_object(j, objects[i], KERNEL_START, KERNEL_END) != 0)
         {
             j->scrub_detail = objects[i]->va;
             return AGXW_G17_JOB_ERR_STATE;
@@ -3295,15 +3370,24 @@ int agxw_g17_job_scrub(struct agxw_g17_job *j)
     memset(j->rgba, 0, sizeof(j->rgba));
     /* What agxw_g17_job_open encodes into them, by its own encoders. */
     encode_usc_pool(j);
-    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||
-        (status = encode_allocator_records(j, g)) != 0 || (status = encode_slots(j, pb, umad)) != 0)
+    encode_usc_owner(j, g);
+    if (j->graphics_prepared &&
+        ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||
+         (status = encode_allocator_records(j, g)) != 0))
     {
         j->scrub_detail = j->trace.detail;
         barrier(j);
         return status; /* not scrubbed: the rebind stays refused */
     }
     /* Item 92: the firmware's ring counters, in step with the lists. */
-    write_slots(j, pb, umad);
+    umad[0] = j->usc_directory.va >> 7;
+    umad[1] = (uint64_t)UNIT_COUNT << 32;
+    umad[2] = ((uint64_t)DIRECTORY_ENTRIES << 32) | UNIT_COUNT;
+    umad[3] = 0;
+    if (j->graphics_prepared && encode_slots(j, pb, umad) != 0)
+        return AGXW_G17_JOB_ERR_ENCODE;
+    write_slots(j, j->graphics_prepared ? pb : NULL, umad);
+    memset(&j->compute_command, 0, sizeof(j->compute_command));
     barrier(j);
     j->needs_command = 1;
     j->scrub_bytes = bytes;
@@ -3357,6 +3441,8 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
         return AGXW_G17_JOB_ERR_STATE;
     }
     count = user_objects(j, objects);
+    if (count == 0u)
+        return AGXW_G17_JOB_ERR_STATE;
     /* Item 78 in the new VM: every page and guard page an object needs must be
      * free there; checked for all of them before anything is mapped. */
     for (uint32_t i = 0; i < count; i++)
@@ -3412,9 +3498,103 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
     return 0;
 }
 
-int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
+/* Cold ownership uses real compute input, no graphics descriptor or generation. */
+static int build_cold(struct agxw_g17_job *j, const void *payload, size_t bytes)
+{
+    struct agxw_g17_translated_compute t;
+    struct agxw_g17_compute_registration reg;
+    uint64_t umad[4];
+    uint32_t outer[3];
+    int status;
+    if (!ttbat_names_vm(j))
+        return AGXW_G17_JOB_ERR_STATE;
+    if ((status = check_compute(j, payload, bytes, &j->refusal, &t)) != 0)
+        return status;
+    compute_registration(j, &reg);
+    if (agxw_g17_compute_install_check(&t, &reg) != 0)
+        return AGXW_G17_JOB_ERR_BUSY;
+    read_outer(j, outer);
+    if (!same3(outer, 0u) ||
+        !all_zero(cluster(j, AGXW_G17_UMA_DESCRIPTOR) + USC_HARDWARE_ID * 32u, 32))
+        return AGXW_G17_JOB_ERR_BUSY;
+    if ((status = claim_context(j)) != 0)
+        return status;
+    enter(j, AGXW_G17_JOB_STAGE_USC);
+    if ((status = build_usc(j)) != 0)
+        return status;
+    j->compact_next = KERNEL_START;
+    enter(j, AGXW_G17_JOB_STAGE_COMPUTE_STORAGE);
+    if ((status = user_object(j, &j->compact_next, COMPACT_END, COMPUTE_STORAGE_BYTES, 2,
+                             AGXW_G17_JOB_MEM_COMPUTE, &j->compute)) != 0 ||
+        (status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, JOB_BYTES, &j->graph)) != 0 ||
+        (status = map_kernel(j, JOB_HIGH, &j->graph, &prot_fw_priv_rw)) != 0 ||
+        (status = map_kernel(j, JOB_LOW, &j->graph, &prot_lower_rw)) != 0 ||
+        (status = same_backing(j, &j->boot->mapper, JOB_HIGH, &j->boot->mapper, JOB_LOW, JOB_BYTES)) != 0)
+        return status;
+    j->trace.kernel_physical[AGXW_G17_JOB_K_GRAPH] = j->graph.physical;
+    if ((status = validate_object(j, &j->usc_directory, COMPACT_END, KERNEL_END)) != 0 ||
+        (status = validate_object(j, &j->usc_freelist, COMPACT_END, KERNEL_END)) != 0 ||
+        (status = validate_object(j, &j->compute, KERNEL_START, COMPACT_END)) != 0)
+        return status;
+    for (uint32_t i = 0; i < USC_BLOCKS; i++)
+        if ((status = validate_object(j, &j->usc_blocks[i], COMPACT_END, KERNEL_END)) != 0)
+            return status;
+    encode_usc_owner(j, j->graph.cpu);
+    umad[0] = j->usc_directory.va >> 7;
+    umad[1] = (uint64_t)UNIT_COUNT << 32;
+    umad[2] = ((uint64_t)DIRECTORY_ENTRIES << 32) | UNIT_COUNT;
+    umad[3] = 0;
+    j->published = j->trace.published = j->trace.retained = 1;
+    write_slots(j, NULL, umad);
+    agxw_g17_boot_invalidate(j->boot);
+    barrier(j);
+    j->compute_command = t;
+    j->common_ready = 1;
+    record_placements(j);
+    return 0;
+}
+
+int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, size_t bytes)
+{
+    int status;
+    if (j == NULL || !j->common_ready || !j->published || j->faulted ||
+        j->boot == NULL || !j->boot->running || j->boot->faulted ||
+        j->inflight_generation || !ttbat_names_vm(j))
+        return AGXW_G17_JOB_ERR_STATE;
+    if (j->graphics_ready)
+        return 0;
+    if (!owner_retired(j))
+        return AGXW_G17_JOB_ERR_BUSY;
+    /* Translate before touching the retained owner. No shape exists yet. */
+    if ((status = check_command(j, command, bytes, 0, &j->refusal)) != 0)
+        return status;
+    j->parameters = j->next_parameters;
+    j->controls = j->next_controls;
+    memcpy(j->usc_required, j->next_usc_required, sizeof(j->usc_required));
+    /* No unmap API: a failed extension is explicitly terminal and retained. */
+    if ((status = build_parameter_buffer(j)) != 0 || (status = build_target(j)) != 0 ||
+        (status = validate_user_objects(j)) != 0 || (status = apply_owned_state(j)) != 0 ||
+        (status = build_job_graph(j)) != 0 || (status = build_queues(j)) != 0 ||
+        (status = attach(j)) != 0)
+    {
+        fault(j);
+        return status;
+    }
+    j->graphics_prepared = 1;
+    record_placements(j);
+    begin_generation(j, 1);
+    if ((status = install(j)) != 0)
+    {
+        fault(j);
+        return status;
+    }
+    j->needs_command = 0;
+    return 0;
+}
+
+static int job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
-                      const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes)
+                      const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes, int cold)
 {
     struct agxw_g17_job_generation *g;
     int status;
@@ -3455,6 +3635,12 @@ int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
     if (graph_owned(job))
         return fail(job, AGXW_G17_JOB_ERR_BUSY,
                     AGXW_G17_JOB_GRAPH_OWNED | ((boot->job_contexts >> 5) & 0xffffu));
+    if (cold)
+    {
+        status = build_cold(job, first, first_bytes);
+        job->trace.retained = job->trace.allocations != 0u;
+        return status;
+    }
     /* Item 81: the first command translates against the client's mappings
      * before anything is allocated. */
     if ((status = build_rest(job, first, first_bytes)) != 0)
@@ -3473,6 +3659,20 @@ int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
         return status;
     }
     return 0;
+}
+
+int agxw_g17_job_open(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                       const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
+{
+    return job_open(j, boot, ops, gfx, vm, first, bytes, 0);
+}
+
+int agxw_g17_job_open_compute(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                               const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                               const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
+{
+    return job_open(j, boot, ops, gfx, vm, first, bytes, 1);
 }
 
 int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *boot,

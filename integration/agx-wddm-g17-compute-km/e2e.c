@@ -320,18 +320,22 @@ static int32_t km_submit(const uint8_t *cmd, uint32_t n, uint32_t fence)
                 ((uint64_t)kb.newest_fence << 32) | fence);
         return KM_INVALID_PARAMETER;
     }
-    if (compute && !kb.has_job)
-    {
-        journal(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_NO_RENDER, KM_NOT_SUPPORTED, WHERE, fence);
-        km_compute_evidence(cmd, n, fence, AGXW_G17_JOB_COMPUTE_STEP_NO_RENDER, AGXW_G17_JOB_ERR_UNSUPPORTED,
-                            AGXW_G17_JOB_COMPUTE_NO_RENDER);
-        return KM_NOT_SUPPORTED;
-    }
     if (!kb.has_job)
     {
         struct agxw_g17_job_vm vm = {&dev_mapper, X_CTX, kb.ttb0, kb.ttb1};
+#ifdef AGXW_G17_LEGACY_RENDER_FIRST
+        /* Only the historical 0.19.20.0 ring-cap replay: that source has no
+         * cold-compute API and required render-first ownership. */
+        if (compute)
+            return KM_DEVICE_BUSY;
         r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, cmd + CMD_HEADER, size);
-        if (r == 0)
+#else
+        if (compute)
+            (void)agxw_g17_boot_publish_context(boot, X_CTX, kb.ttb0, kb.ttb1);
+        r = compute ? agxw_g17_job_open_compute(job, boot, &job_ops, jm.gfx, &vm, cmd + CMD_HEADER, size)
+                    : agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, cmd + CMD_HEADER, size);
+#endif
+        if (r == 0 && !compute)
             r = agxw_g17_boot_publish_context(boot, X_CTX, kb.ttb0, kb.ttb1); /* the VM's owner */
         if (r != 0)
         {
@@ -818,21 +822,6 @@ static void sequence_render_compute(void)
     effect(P_FILL2, 0, FILL_VA, 0, PAGE, 0x55667788u);
     effect(P_COPY, 1, PRESENT_VA, X_PIXELS, AGXW_G17_TRIANGLE_BYTES, 0);
 
-    begin("compute_before_render");
-    n = compute_cmd(cmd, fill, fill + 48u, 128u, 0xffffu, 0xffffu);
-    s = km_submit(cmd, n, ++fence);
-    check(s == KM_NOT_SUPPORTED && !kb.has_job && job->published == 0u && jm.doorbells == 0 &&
-              jm.compute_doorbells == 0 && kb.count == 1u && kb.have_record &&
-              kb.persisted.step == AGXW_G17_JOB_COMPUTE_STEP_NO_RENDER &&
-              kb.persisted.translate_status == AGXW_G17_JOB_COMPUTE_NO_RENDER &&
-              kb.persisted.job_status == AGXW_G17_JOB_ERR_UNSUPPORTED &&
-              kb.persisted.job_check == AGXW_G17_JOB_CHECK_COMPUTE && kb.persisted.command[0] == fill &&
-              kb.persisted.command[1] == fill + 48u && kb.persisted.retained[0] == 0u,
-          "compute before any render: STATUS_NOT_SUPPORTED, no job opened, no doorbell; COMPUTE_NO_RENDER and "
-          "the persisted record (step 15, status 0x7000, stream base/end) (F71; got 0x%08x)",
-          (uint32_t)s);
-    end("F71: compute before render refused, named, journaled, persisted");
-
     begin("render_generation_1");
     render_ok("render gen 1 (triangle)", 0, ++fence);
     end("the job opens from the first render; generation 1 retires");
@@ -1139,12 +1128,10 @@ static void sequence_gates(void)
             r = agxw_g17_boot_publish_context(boot, X_CTX, kb.ttb0, kb.ttb1);
         kb.has_job = r == 0;
         r = agxw_g17_job_submit_compute(job, cmd + CMD_HEADER, 128u, 0x700u);
-        check(r == AGXW_G17_JOB_ERR_UNSUPPORTED && jm.compute_doorbells == 0 && !job->compute_owner &&
+        check(r == AGXW_G17_JOB_ERR_BUSY && jm.compute_doorbells == 0 && !job->compute_owner &&
                   job->inflight_generation == 0u && !job->faulted,
-              "a compute on an open job before its first render retired: ERR_UNSUPPORTED (live_boot.rs:449), "
+              "a compute on installed graphics queues before the first render retired: ERR_BUSY, "
               "nothing built (got %d)", r);
-        expect_evidence("generation 0", AGXW_G17_JOB_COMPUTE_STEP_SESSION,
-                        AGXW_G17_JOB_COMPUTE_SESSION | AGXW_G17_COMPUTE_ENOTSUPP, AGXW_G17_JOB_ERR_UNSUPPORTED);
         /* The miniport's first submit publishes generation 1 from the open's command. */
         r = agxw_g17_job_submit(job, NULL, 0, ++fence, NULL);
         kb.inflight = r == 0, kb.inflight_fence = fence;

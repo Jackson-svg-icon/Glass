@@ -1447,43 +1447,29 @@ static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm
 
 /* The user objects agxw_g17_job.c placed in the driver range, one per
  * map_pages call (user_object). */
-static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, const struct agxw_g17_job *Job,
-                                       struct agxw_g17_vm_object *Out, uint32_t Capacity)
+static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job,
+                                        struct agxw_g17_vm_object *Out, uint32_t Capacity)
 {
     const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
     const struct agxw_g17_job_object *list[AGXW_G17R_OBJECTS];
-    uint32_t n = 0, count = 0;
-
-    list[n++] = &Job->usc_directory;
-    list[n++] = &Job->usc_freelist;
-    for (uint32_t i = 0; i < RTL_NUMBER_OF(Job->usc_blocks); i++)
-        list[n++] = &Job->usc_blocks[i];
-    for (uint32_t i = 0; i < RTL_NUMBER_OF(Job->pb_blocks); i++)
-        list[n++] = &Job->pb_blocks[i];
-    list[n++] = &Job->page_list;
-    list[n++] = &Job->metrics;
-    list[n++] = &Job->scene;
-    list[n++] = &Job->discard;
-    list[n++] = &Job->target;
-    list[n++] = &Job->tpc;
-    list[n++] = &Job->deflake;
-    list[n++] = &Job->ta_status;
-    list[n++] = &Job->fragment_status;
-    list[n++] = &Job->auxiliary;
-    list[n++] = &Job->compute;
-    for (uint32_t i = 0; i < n && count < Capacity; i++)
+    const uint32_t count = agxw_g17_job_collect_objects(Job, list, RTL_NUMBER_OF(list));
+    if (count == 0u || Capacity < count)
+        return 0;
+    /* Validate the complete census before copying any entry. */
+    for (uint32_t i = 0; i < count; i++)
     {
         const struct agxw_g17_job_object *o = list[i];
-        uint64_t pages = o->bytes / AGXW_G17R_PAGE;
-
-        if (!o->mapped || pages == 0u || pages > AGXW_G17R_OBJECT_PAGES ||
-            o->va < profile->private_start || o->va + o->bytes > profile->private_end)
-            continue;
-        Out[count].va = o->va;
-        Out[count].physical = o->memory.physical;
-        Out[count].pages = (uint32_t)pages;
-        Out[count].reserved = 0;
-        count++;
+        if (o->bytes / AGXW_G17R_PAGE > AGXW_G17R_OBJECT_PAGES ||
+            o->va < profile->private_start || o->va > profile->private_end ||
+            o->bytes > profile->private_end - o->va)
+            return 0;
+    }
+    for (uint32_t i = 0; i < count; i++)
+    {
+        Out[i].va = list[i]->va;
+        Out[i].physical = list[i]->memory.physical;
+        Out[i].pages = (uint32_t)(list[i]->bytes / AGXW_G17R_PAGE);
+        Out[i].reserved = 0;
     }
     return count;
 }
@@ -1674,7 +1660,9 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     jvm.ttb1 = Vm->Ttb[1];
     AgxwG17SessionPoolCounters(St->Adapter, &pool);
     start = KeQueryPerformanceCounter(&frequency);
-    result = agxw_g17_job_open(job, St->Boot, &St->JobOps, St->GfxData, &jvm, Payload, Bytes);
+    result = Header->cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE
+                 ? agxw_g17_job_open_compute(job, St->Boot, &St->JobOps, St->GfxData, &jvm, Payload, Bytes)
+                 : agxw_g17_job_open(job, St->Boot, &St->JobOps, St->GfxData, &jvm, Payload, Bytes);
     elapsedUs = AgxwG17rElapsedUs(start, frequency);
     Vm->Job = job; /* one session per job and per slot: retained whatever happened */
     if (result != 0)
@@ -1742,8 +1730,21 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT,
                                      AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))
         return STATUS_INVALID_PARAMETER;
+    if (!compute && !Vm->Job->graphics_ready)
+    {
+        result = agxw_g17_job_prepare_graphics(Vm->Job, Payload, Bytes);
+        if (result != 0)
+            goto completed;
+        Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, Vm->Objects, AGXW_G17R_OBJECTS);
+        if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u))
+        {
+            *Lost = TRUE;
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
+    }
     result = compute ? agxw_g17_job_submit_compute(Vm->Job, Payload, Bytes, Fence)
                      : agxw_g17_job_submit(Vm->Job, Payload, Bytes, Fence, NULL);
+completed:
     if (result == 0)
     {
         Vm->Inflight = TRUE;
@@ -1890,17 +1891,6 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        ((ULONGLONG)st->Fences.newest << 32) | SubmissionFenceId);
         return STATUS_INVALID_PARAMETER;
     }
-    if (compute && vm->Job == NULL)
-    {
-        /* F71: Linux needs a retired render first (live_boot.rs:449); a
-         * compute sizes no job, so it never opens one. */
-        AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_NO_RENDER,
-                       STATUS_NOT_SUPPORTED, where, SubmissionFenceId);
-        AgxwG17rNoteComputeRefusal(st, vm, VmId, &header, payload, header.size, SubmissionFenceId,
-                                   Context->ContextId, AGXW_G17_JOB_COMPUTE_STEP_NO_RENDER,
-                                   AGXW_G17_JOB_ERR_UNSUPPORTED, AGXW_G17_JOB_COMPUTE_NO_RENDER);
-        return STATUS_NOT_SUPPORTED;
-    }
     if (vm->Job == NULL)
     {
         status = AgxwG17rOpenJob(st, vm, VmId, Context, &header, payload, header.size,
@@ -1952,8 +1942,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         return STATUS_SUCCESS;
     }
     /* Generation 1 repeats the command open translated (the replayed path). */
-    status = AgxwG17rPublish(st, vm, VmId, &header, first ? NULL : payload,
-                             first ? 0u : header.size, SubmissionFenceId, Context->ContextId,
+    status = AgxwG17rPublish(st, vm, VmId, &header, first && !compute ? NULL : payload,
+                             first && !compute ? 0u : header.size, SubmissionFenceId, Context->ContextId,
                              &lost);
     if (lost)
     {

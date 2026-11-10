@@ -511,6 +511,9 @@ struct agxw_g17_job {
     uint64_t compute_since;      /* ops counter at that phase's doorbell */
     uint32_t compute_submits;    /* computes published */
     uint32_t compute_retired;    /* computes retired */
+    uint32_t common_ready;      /* real context/USC/storage/control owner */
+    uint32_t graphics_prepared; /* PB/target/descriptors exist */
+    uint32_t graphics_ready;    /* both graphics installs acknowledged */
 };
 
 enum agxw_g17_job_phase {
@@ -760,6 +763,15 @@ void agxw_g17_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
  * read-back pixels in job->rgba pass the oracle and hash to
  * expect->output_sha256. Returns an agxw_g17_job_result otherwise; after
  * publication the session is faulted. Nothing is ever freed. */
+/* Cold compute never fabricates a graphics generation. */
+int agxw_g17_job_open_compute(struct agxw_g17_job *, struct agxw_g17_boot *,
+                               const struct agxw_g17_job_ops *, const uint8_t *,
+                               const struct agxw_g17_job_vm *, const void *, size_t);
+int agxw_g17_job_prepare_graphics(struct agxw_g17_job *, const void *, size_t);
+/* Complete census or zero; never a truncated/partially valid list. */
+uint32_t agxw_g17_job_collect_objects(struct agxw_g17_job *,
+                                     const struct agxw_g17_job_object **, uint32_t);
+
 int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                               const struct agxw_g17_bundle *bundle,
                               const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,

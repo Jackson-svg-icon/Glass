@@ -58,9 +58,10 @@ GUARD_OFF = ("            return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0x89000000u | 
              "            continue;\n")
 FIRST_STAMP_0 = ("    put32(ta, 0x8b6, 0x100u);\n", "    put32(ta, 0x8b6, 0u);\n")
 # Item 92: the scrub's open encoders, and its rewrite of the descriptor slots.
-REINIT = ("    encode_usc_pool(j);\n    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||\n"
-          "        (status = encode_allocator_records(j, g)) != 0 || (status = encode_slots(j, pb, umad)) != 0)\n")
-SLOTS = "    /* Item 92: the firmware's ring counters, in step with the lists. */\n    write_slots(j, pb, umad);\n"
+REINIT = ("    encode_usc_pool(j);\n    encode_usc_owner(j, g);\n    if (j->graphics_prepared &&\n"
+          "        ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||\n"
+          "         (status = encode_allocator_records(j, g)) != 0))\n")
+SLOTS = "    write_slots(j, j->graphics_prepared ? pb : NULL, umad);\n"
 MUTANTS = [
     ("split_waits_for_ta_stamp", "stamps",  # 1cfc4c3's rule, the boot 97 stall
      [("    if (!same3(outer, j->outer_head) || end == 0u)\n",
@@ -125,8 +126,10 @@ MUTANTS = [
        "        if (objects[i] != &j->usc_directory && objects[i] != &j->usc_freelist &&\n"
        "            objects[i] != &j->page_list)\n"
        "            memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);\n"),
-      ("    encode_usc_pool(j);\n    if ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||\n",
-       "    if ((status = encode_deflake(j)) != 0 ||\n")]),
+      ("    encode_usc_pool(j);\n    encode_usc_owner(j, g);\n    if (j->graphics_prepared &&\n"
+       "        ((status = encode_page_list(j)) != 0 || (status = encode_deflake(j)) != 0 ||\n",
+       "    encode_usc_owner(j, g);\n    if (j->graphics_prepared &&\n"
+       "        ((status = encode_deflake(j)) != 0 ||\n")]),
 ]
 # Stage 1, tib_blocks per submit (0.19.19.0,
 # drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md): stage1.c's E2E. Each

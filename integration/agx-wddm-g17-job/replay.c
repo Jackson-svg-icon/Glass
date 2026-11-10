@@ -47,22 +47,26 @@
 #define X_LEAF_SHARED UINT64_C(0x00C000000000044B)
 #define X_USC_DIR UINT64_C(0x1100000000)
 #define X_FREELIST UINT64_C(0x1100408000)
-#define X_PAGE_LIST UINT64_C(0x1000598000)
-#define X_METRICS UINT64_C(0x10005c0000)
-#define X_SCENE UINT64_C(0x10005d0000)
-#define X_DISCARD UINT64_C(0x10005e0000)
-#define X_TARGET UINT64_C(0x10005f0000)
-#define X_TPC UINT64_C(0x1000600000)
-#define X_DEFLAKE UINT64_C(0x1000610000)
-#define X_TA_STATUS UINT64_C(0x1000620000)
-#define X_FRAGMENT_STATUS UINT64_C(0x1000630000)
-#define X_AUX UINT64_C(0x1000640000)
-static const uint64_t x_pb_blocks[3] = {UINT64_C(0x1000400000), UINT64_C(0x1000488000),
-                                        UINT64_C(0x1000510000)};
+#ifndef AGXW_G17_COLD_MODEL
+#define AGXW_G17_COLD_MODEL 0
+#endif
+#define X_COLD_SHIFT (AGXW_G17_COLD_MODEL ? UINT64_C(0x30000) : 0)
+#define X_PAGE_LIST (UINT64_C(0x1000598000) + X_COLD_SHIFT)
+#define X_METRICS (UINT64_C(0x10005c0000) + X_COLD_SHIFT)
+#define X_SCENE (UINT64_C(0x10005d0000) + X_COLD_SHIFT)
+#define X_DISCARD (UINT64_C(0x10005e0000) + X_COLD_SHIFT)
+#define X_TARGET (UINT64_C(0x10005f0000) + X_COLD_SHIFT)
+#define X_TPC (UINT64_C(0x1000600000) + X_COLD_SHIFT)
+#define X_DEFLAKE (UINT64_C(0x1000610000) + X_COLD_SHIFT)
+#define X_TA_STATUS (UINT64_C(0x1000620000) + X_COLD_SHIFT)
+#define X_FRAGMENT_STATUS (UINT64_C(0x1000630000) + X_COLD_SHIFT)
+#define X_AUX (UINT64_C(0x1000640000) + X_COLD_SHIFT)
+static const uint64_t x_pb_blocks[3] = {(UINT64_C(0x1000400000) + X_COLD_SHIFT), (UINT64_C(0x1000488000) + X_COLD_SHIFT),
+                                        (UINT64_C(0x1000510000) + X_COLD_SHIFT)};
 /* Allocator rule [COMPUTED], not logged: first USC block, compute storage. */
 #define X_USC_BLOCK0 UINT64_C(0x1100410000)
 #define X_USC_BLOCK_STRIDE UINT64_C(0x208000)
-#define X_COMPUTE UINT64_C(0x1000650000)
+#define X_COMPUTE (AGXW_G17_COLD_MODEL ? UINT64_C(0x1000400000) : UINT64_C(0x1000650000))
 static const uint64_t x_logged_slots[2][5] = {
     {1, UINT64_C(0xfffffc2000390000), UINT64_C(0x70005f0000), UINT64_C(0x400000000), 0},
     {1, UINT64_C(0xfffffc20003b0000), UINT64_C(0x7000610000), UINT64_C(0x400000000), 1}};
@@ -149,6 +153,7 @@ static struct
     int compute_doorbells, compute_installed, compute_install_countdown, compute_countdown;
     int compute_ran, compute_shape_ok, compute_objects_ok, compute_reads;
     uint32_t compute_generation, outer_shift;
+    uint32_t model_dimension, cold_usc_units, cold_uma_cursor; /* cold-model expectations, not hardware evidence */
     uint64_t compute_base, compute_end, compute_pipeline;
     uint64_t stream_base[64], stream_end[64]; /* per compute generation (% 64); 0: compute_base/end */
     struct xeffect effects[X_EFFECTS];
@@ -291,7 +296,7 @@ static uint32_t pointer_word(int s, uint32_t off)
 static void x_parameters(struct agxw_g17_render_parameters *p, struct agxw_g17_render_controls *c)
 {
     agxw_g17_source_rsrc8(p);
-    p->width = 256, p->height = 256, p->layers = 1, p->utile_width = 32, p->utile_height = 32;
+    p->width = jm.model_dimension ? jm.model_dimension : 256, p->height = p->width, p->layers = 1, p->utile_width = 32, p->utile_height = 32;
     p->context_base = UINT64_C(0x1000000000);
     p->encoder = UINT64_C(0x1000018000);
     p->utile_config = 0xa000, p->multisample_control = 0x88, p->ppp_control = 0x202;
@@ -412,18 +417,18 @@ static void fw_check_install(void)
     static const uint32_t ptr[2] = {0x4000, 0xc000}, items[2] = {0x8000, 0x10000},
                           cfg[2] = {0xa800, 0x12800};
     uint8_t want[0x8000], got[0x2240];
-    expect(ld64(m.ttbs, X_CTX * 16) == 0 && ld64(m.ttbs, X_CTX * 16 + 8) == 0,
+    expect(AGXW_G17_COLD_MODEL || (ld64(m.ttbs, X_CTX * 16) == 0 && ld64(m.ttbs, X_CTX * 16 + 8) == 0),
            "install doorbell: TTBAT[5] still empty (published only after install)");
     expect(pointer_word(0, 0x40) == 1 && pointer_word(1, 0x40) == 1,
            "install doorbell: both host producers +0x40 == 1 (draw not yet published)");
-    expect(outer_word(2) == 2 && outer_word(0) == 0 && outer_word(1) == 0,
+    expect(outer_word(2) == (jm.outer_shift + 2u) % 256u && outer_word(0) == jm.outer_shift % 256u && outer_word(1) == jm.outer_shift % 256u,
            "install doorbell: CL_2 producer 2, consumers 0");
     for (int s = 0; s < 2; s++)
     {
         uint8_t r[24], w[24] = {0};
         st64(w, 8, X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0), st32(w, 16, 2);
         w[20] = 1, w[22] = (uint8_t)(10 + s), w[23] = 1;
-        expect(xread(0, X_RING + (uint64_t)s * 24, r, 24) == 0 && !memcmp(r, w, 24),
+        expect(xread(0, X_RING + (uint64_t)((jm.outer_shift + (uint32_t)s) % 256u) * 24, r, 24) == 0 && !memcmp(r, w, 24),
                "install record %d: queue state %llx, 2, inner head 1, qid %d, 1", s,
                (unsigned long long)(X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0), 10 + s);
     }
@@ -502,11 +507,11 @@ static void fw_check_install(void)
     }
     {
         uint8_t t[0x20];
-        static const uint32_t pb[4] = {0x00059800, 0x30, 0, 0};
+        static const uint32_t pb[4] = {0x00059800 + (uint32_t)(X_COLD_SHIFT >> 4), 0x30, 0, 0};
         xread(0, X_PB_TABLE, t, 16);
         expect(!memcmp(t, pb, 16), "PB descriptor slot 0 = [0x59800, 0x30, 0, 0]");
         xread(0, X_UMA_TABLE + 0x20, t, 32);
-        expect(ld64(t, 0) == (X_USC_DIR >> 7) && ld64(t, 8) == (UINT64_C(0x2600) << 32) &&
+        expect(ld64(t, 0) == (X_USC_DIR >> 7) && ld64(t, 8) == ((UINT64_C(0x2600) << 32) | jm.cold_uma_cursor) &&
                    ld64(t, 16) == ((UINT64_C(0x80000) << 32) | 0x2600) && ld64(t, 24) == 0,
                "UMA descriptor slot 1 = [dir>>7, 0x2600<<32, 0x80000<<32|0x2600, 0]");
     }
@@ -573,7 +578,8 @@ static void fw_check_install(void)
                  k64(X_JOB_HIGH + 0x1c030) == X_FREELIST &&
                  k64(X_JOB_HIGH + 0x1c04c) == X_JOB_HIGH + 0x20000;
         for (int i = 0; i < 10; i++)
-            ok &= k32(X_JOB_HIGH + 0x1c000 + owner[i][0]) == owner[i][1];
+            ok &= k32(X_JOB_HIGH + 0x1c000 + owner[i][0]) ==
+                  (owner[i][0] == 0x24u && jm.cold_usc_units ? jm.cold_usc_units : owner[i][1]);
         expect(ok, "USC owner (encode_initial_owner) and inner = 1");
     }
     expect(region_is(0, X_JOB_HIGH + 0x38000, 16, 0) && jm.gfx && !memcmp(jm.gfx, jm.gfx_shadow, 0x134000),
@@ -623,8 +629,8 @@ static void fw_install_complete(void)
     /* As logged: consumers reach the producer, inner consumers 1, both queue
      * registrations, scheduler pointers, control [0x2040000, 0xc00], then an
      * unsolicited EP 0x20 message. */
-    kput32(PRIVATE_VA + 0x240, 2);
-    kput32(PRIVATE_VA + 0x250, 2);
+    kput32(PRIVATE_VA + 0x240, (jm.outer_shift + 2u) % 256u);
+    kput32(PRIVATE_VA + 0x250, (jm.outer_shift + 2u) % 256u);
     for (int s = 0; s < 2; s++)
     {
         kput32(X_QUEUE_HIGH + (s ? 0xc000 : 0x4000), 1);
@@ -665,8 +671,8 @@ static const struct
 {
     uint64_t va, bytes;
     int guards;
-} x_objects[] = {{X_USC_DIR, 0x400000, 2}, {X_FREELIST, 0x4000, 1}, {UINT64_C(0x1000400000), 0x80000, 2},
-                 {UINT64_C(0x1000488000), 0x80000, 2}, {UINT64_C(0x1000510000), 0x80000, 2},
+} x_objects[] = {{X_USC_DIR, 0x400000, 2}, {X_FREELIST, 0x4000, 1}, {(UINT64_C(0x1000400000) + X_COLD_SHIFT), 0x80000, 2},
+                 {(UINT64_C(0x1000488000) + X_COLD_SHIFT), 0x80000, 2}, {(UINT64_C(0x1000510000) + X_COLD_SHIFT), 0x80000, 2},
                  {X_PAGE_LIST, 0x1c000, 2}, {X_METRICS, 0x4000, 2}, {X_SCENE, 0x4000, 2},
                  {X_DISCARD, 0x8000, 2}, {X_TARGET, 0x4000, 2}, {X_TPC, 0x4000, 2},
                  {X_DEFLAKE, 0x4000, 2}, {X_TA_STATUS, 0x4000, 2}, {X_FRAGMENT_STATUS, 0x4000, 2},
@@ -891,8 +897,10 @@ static void fw_check_user_vm(void)
         expect(empty && unmapped(X_CTX, PRIVATE_VA) && unmapped(X_CTX, X_JOB_HIGH),
                "context 5 upper root is an empty page: no kernel VA translates through it");
     }
-    expect(jm.ttbat_tlbi_seen && jm.ttbat_tlbi_installed && jm.ttbat_tlbi_ptr[0] == 1 &&
-               jm.ttbat_tlbi_ptr[1] == 1 && jm.ttbat_tlbi_producer == 2,
+    expect(jm.ttbat_tlbi_seen && ((AGXW_G17_COLD_MODEL &&
+               (ld64(m.ttbs, X_CTX * 16) >> 48) == X_CTX) ||
+               (jm.ttbat_tlbi_installed && jm.ttbat_tlbi_ptr[0] == 1 &&
+                jm.ttbat_tlbi_ptr[1] == 1 && jm.ttbat_tlbi_producer == 2)),
            "TTBAT[5] published after install and invalidated before the draw producer moved");
     for (uint32_t i = 0; i < b->page_count; i++)
     {
@@ -981,12 +989,17 @@ static void fw_check_user_vm(void)
                                              {0x9d4, 0x43000000}, {0x9d8, 0x43000000},
                                              {0x9dc, 0xc3000000}, {0x9e4, 0x3f800000}};
         ok = xread(X_CTX, X_DEFLAKE, d, sizeof(d)) == 0;
-        if (jm.captured_deflake)
+        if (jm.captured_deflake && (!jm.model_dimension || jm.model_dimension == 256u))
             expect(ok && !memcmp(d, jm.captured_deflake, sizeof(d)),
                    "deflake page byte-exact with the captured native deflake page");
         for (int i = 0; i < 8; i++)
         {
-            ok &= ld32(d, words[i][0]) == words[i][1];
+            uint32_t want_word = words[i][1];
+            if (jm.model_dimension == 64u && words[i][0] == 0x9c4) want_word = 0x80000001u;
+            if (jm.model_dimension == 64u && words[i][0] == 0x9c8) want_word = 1u;
+            if (jm.model_dimension == 64u && words[i][0] >= 0x9d0 && words[i][0] <= 0x9dc)
+                want_word = words[i][0] == 0x9dc ? 0xc2000000u : 0x42000000u;
+            ok &= ld32(d, words[i][0]) == want_word;
             st32(d, words[i][0], 0);
         }
         for (size_t i = 0; ok && i < sizeof(d); i++)
@@ -1006,14 +1019,14 @@ static void fw_check_draw(void)
 {
     static const uint32_t items[2] = {0x8000, 0x10000}, cfg[2] = {0xa800, 0x12800};
     expect(jm.installed, "draw doorbell only after the firmware installed both queues");
-    expect(pointer_word(0, 0x40) == 4 && pointer_word(1, 0x40) == 4 && outer_word(2) == 4,
+    expect(pointer_word(0, 0x40) == 4 && pointer_word(1, 0x40) == 4 && outer_word(2) == (4u + jm.outer_shift) % 256u,
            "draw doorbell: host producers 4 (items 1..3), CL_2 producer 4");
     for (int s = 0; s < 2; s++)
     {
         uint8_t r[24], w[24] = {0};
         st64(w, 8, X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0), st32(w, 16, 2);
         w[20] = 4, w[22] = (uint8_t)(10 + s), w[23] = 1;
-        expect(xread(0, X_RING + (uint64_t)(2 + s) * 24, r, 24) == 0 && !memcmp(r, w, 24) &&
+        expect(xread(0, X_RING + (uint64_t)((2u + jm.outer_shift + (uint32_t)s) % 256u) * 24, r, 24) == 0 && !memcmp(r, w, 24) &&
                    k64(X_QUEUE_HIGH + items[s] + 8) == X_JOB_HIGH + (s ? 0x4000 : 0) &&
                    k64(X_QUEUE_HIGH + items[s] + 16) == X_QUEUE_HIGH + cfg[s] + 0x100 &&
                    k64(X_QUEUE_HIGH + items[s] + 24) == X_QUEUE_HIGH + cfg[s] + 0x200,
@@ -1464,7 +1477,7 @@ static void fw_compute_doorbell(void)
     expect(xread(0, X_RING + (uint64_t)index * 24, r, 24) == 0 && outer_word(0) == index && outer_word(1) == index,
            "compute doorbell %d: the consumers stand at its record %u, nothing earlier outstanding (F74, F95)",
            jm.compute_doorbells, index);
-    expect(jm.completed && jm.draw_countdown == 0 && jm.compute_countdown == 0 && jm.compute_install_countdown == 0,
+    expect((jm.completed || (AGXW_G17_COLD_MODEL && jm.generation == 0u)) && jm.draw_countdown == 0 && jm.compute_countdown == 0 && jm.compute_install_countdown == 0,
            "compute doorbell %d: no render or compute in flight (F74)", jm.compute_doorbells);
     if (!jm.compute_installed)
     {
@@ -1571,7 +1584,7 @@ static int compute_record_newest(void)
 {
     uint8_t r[24];
     const uint32_t index = (outer_word(2) + 255u) % 256u;
-    return jm.doorbells >= 2 && xread(0, X_RING + (uint64_t)index * 24, r, 24) == 0 &&
+    return (jm.doorbells >= 2 || AGXW_G17_COLD_MODEL) && xread(0, X_RING + (uint64_t)index * 24, r, 24) == 0 &&
            r[22] == AGXW_G17_COMPUTE_QUEUE_ID;
 }
 
@@ -3488,7 +3501,7 @@ int main(int argc, char **argv)
         uint64_t ttb0 = 0, ttb1 = 0;
         int r;
         triangle_uapi(&cmd);
-        check(start(&none5, NULL) == 0 && device_vm(&ttb0, &ttb1, 0, UINT64_C(0x1000400000)) == 0,
+        check(start(&none5, NULL) == 0 && device_vm(&ttb0, &ttb1, 0, (UINT64_C(0x1000400000) + X_COLD_SHIFT)) == 0,
               "device vm conflict: a client page at the first driver object VA");
         vm.mapper = &dev_mapper, vm.context = X_CTX, vm.ttb0 = ttb0, vm.ttb1 = ttb1;
         r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vm, &cmd, sizeof(cmd));
@@ -3542,7 +3555,7 @@ int main(int argc, char **argv)
                         is_client = agxw_g17_bundle_page(&bundle, b, &bva, &flags, NULL) == 0 && bva == va;
                     if (is_client)
                         client++;
-                    else if (va >= UINT64_C(0x1000400000) && va < UINT64_C(0x1800000000))
+                    else if (va >= (UINT64_C(0x1000400000) + X_COLD_SHIFT) && va < UINT64_C(0x1800000000))
                         driver++;
                     else
                         other++;

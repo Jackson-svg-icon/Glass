@@ -53,7 +53,7 @@ BOOTS = ["boot-a-render-compute", "boot-b-refusals", "boot-c-gates", "boot-d-dis
          "boot-i-tdr-dispatch", "boot-j-tdr-install", "boot-k-tdr-window"]
 TDR_BOOTS = {"boot-i-tdr-dispatch": 2, "boot-j-tdr-install": 0, "boot-k-tdr-window": 2}
 EXPECTED_CASES = [
-    "compute_before_render", "render_generation_1", "render_then_compute_fill", "render_then_compute_wsi_copy",
+    "render_generation_1", "render_then_compute_fill", "render_then_compute_wsi_copy",
     "compute_render_compute_order", "tib_journal_lines", "barrier_zero", "barrier_none", "stream_flush_only_ok",
     "refusals_after_install", "stream_92_refused", "stream_92_refused_while_render_inflight",
     "stream_link_word_refused", "stream_indirect_then_link_refused", "stream_unknown_opcode_refused",
@@ -94,7 +94,7 @@ MUTANTS = [
     ("indirect_mode_admitted", "stream_indirect_then_link_refused",
      [("    if ((w[0] >> 27) != 0u)\n        return 0;", "    if ((w[0] >> 29) != 0u)\n        return 0;")]),
     ("graphics_gate_skipped", "compute_busy_while_render_unretired",
-     [("    if (!retired(j, j->generation))\n        return AGXW_G17_JOB_ERR_BUSY;\n    compute_registration(j, &reg);",
+     [("    if (!owner_retired(j))\n        return AGXW_G17_JOB_ERR_BUSY;\n    compute_registration(j, &reg);",
        "    compute_registration(j, &reg);")]),
     ("install_budget_10s", "compute_install_timeout_device_lost",
      [("install ? AGXW_G17_JOB_COMPUTE_INSTALL_MS : AGXW_G17_JOB_COMPUTE_DISPATCH_MS",
