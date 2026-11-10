@@ -33,14 +33,35 @@ sampled compute job on G17G:
   blit: equal-size `vkCmdBlitImage`, LINEAR; texlinear: LINEAR+REPEAT at a 2.7
   tile factor, 1 LSB tolerance).
 
+## A pinned ICD without the loader, and create-only
+
+`vkcube --icd PATH --icd-sha256 HEX` runs without `vulkan-1.dll`. The ICD file
+is hashed first; if it differs from `--icd-sha256` the program exits 17 before
+loading it. Otherwise it is loaded by full path (`LoadLibraryExW` with
+`LOAD_WITH_ALTERED_SEARCH_PATH`; `dlopen` of the real path on Linux), the
+mapped module is hashed again, and the program calls
+`vk_icdNegotiateLoaderICDInterfaceVersion` (offering 7, accepting 3..7, else
+exit 18) and then takes every entry point from `vk_icdGetInstanceProcAddr`. No
+registry, ICD manifest, System32 lookup or `VK_ICD_FILENAMES`/`VK_DRIVER_FILES`
+is consulted. The log names the module path, its SHA-256, the negotiated
+interface version and whether the loader is present in the process.
+
+`vkcube --create-only` creates the instance (no layers, no extensions),
+enumerates the physical devices, creates a device with one queue of the first
+graphics family (no extensions, no features), gets the queue, then destroys the
+device and the instance. There is no command buffer, no submit and no memory
+allocation. Each step is logged as `CREATE_ONLY step=<call> result=<VkResult>`
+(`void` for calls without one), and the run ends with `CREATE_ONLY_RESULT`;
+it exits 0 only if every step succeeded. Both options combine.
+
 ## House rules (same as `gpu/vkprobe`)
 
 - Pure C99, **no Vulkan SDK headers**. `vkmini.h` is the hand-declared ABI
   subset, with a compile-time `sizeof` assertion on every structure, so a wrong
   layout fails the build instead of corrupting a driver call at runtime.
-- Every Vulkan entry point is resolved dynamically from `vulkan-1.dll`, so the
-  programs start where no Vulkan runtime exists and can *report* that fact
-  rather than failing to load.
+- Every Vulkan entry point is resolved dynamically from `vulkan-1.dll` (or, for
+  `vkcube --icd`, from the pinned ICD), so the programs start where no Vulkan
+  runtime exists and can *report* that fact rather than failing to load.
 - `-mconsole`, **not** `-municode`: these define `main()`, and `-municode`
   selects the GUI CRT startup object, which then fails to link with
   `undefined symbol: wWinMain`.

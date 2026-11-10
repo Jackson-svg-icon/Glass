@@ -45,6 +45,10 @@
  *   --timeout-ms N                       watchdog for --frames (default 30000)
  *   --linger-ms N                        keep offscreen BOs live for diagnostics
  *   --log PATH                           override the log file location
+ *   --icd PATH --icd-sha256 HEX          load that ICD by full path and call it
+ *                                         directly (no vulkan-1.dll); the file's
+ *                                         SHA-256 must match before it is loaded
+ *   --create-only                        instance, device, queue; destroy; exit
  *
  * Offscreen oracle options (Windows and Linux; see "offscreen oracle" below):
  *   --linear                             render into a LINEAR host-visible
@@ -67,12 +71,14 @@
  *                                         tile factor, uv outside 0..1
  *
  * Linux: the same source builds for AArch64 glibc (vkplat_posix.h). Only the
- * offscreen modes exist there; Vulkan comes from dlopen("libvulkan.so.1").
+ * offscreen modes and --create-only exist there; Vulkan comes from
+ * dlopen("libvulkan.so.1"), or from the --icd library dlopen()ed by real path.
  *
  * Exit codes:
  *    0 ok
- *    2 vulkan-1.dll would not load
- *    3 a required entry point was missing
+ *    1 bad arguments
+ *    2 vulkan-1.dll (or the --icd file) would not load
+ *    3 a required entry point (or ICD export) was missing
  *    4 vkCreateInstance failed, or the WSI instance extensions are absent
  *    5 physical-device enumeration failed, or zero devices
  *    6 window creation failed
@@ -86,6 +92,8 @@
  *   14 offscreen pixel validation failed
  *   15 --linear/--scene target or source unsupported (format, tiling, memory)
  *   16 a --dump-* file could not be written
+ *   17 --icd file (or the module actually loaded) differs from --icd-sha256
+ *   18 --icd interface negotiation failed (result, or version outside 3..7)
  *   20 watchdog fired -- the frame loop hung
  */
 #ifdef _WIN32
@@ -93,6 +101,7 @@
 #include <windows.h>
 #else
 #include "vkplat_posix.h"  /* first: defines _GNU_SOURCE and the Win32 names used */
+#include <errno.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -1878,6 +1887,267 @@ offscreen_cleanup:
     return 0;
 }
 
+/* ---- --icd: one pinned ICD, no loader ------------------------------------
+ * The ICD is loaded by full path and spoken to through the loader<->ICD
+ * interface directly: vk_icdNegotiateLoaderICDInterfaceVersion first, then
+ * vk_icdGetInstanceProcAddr for every global, instance and device entry point.
+ * vulkan-1.dll (libvulkan.so.1) is never loaded; no registry key, ICD
+ * manifest, System32 lookup or VK_ICD_FILENAMES/VK_DRIVER_FILES is consulted.
+ *
+ * Pinning: the file's SHA-256 is computed and compared with --icd-sha256
+ * BEFORE the library is loaded (a mismatch exits 17 without running any of
+ * its code), and the module the OS actually mapped is hashed again from its
+ * own path (GetModuleFileNameW / the link map) before vkCreateInstance.
+ *
+ * Interface version: we offer 7, what a current Vulkan loader offers. Anything
+ * from 3 up is accepted: from v3 the ICD owns VkSurfaceKHR, which is what
+ * calling its vkCreateWin32SurfaceKHR directly requires. */
+#define ICD_PATH_MAX 4096   /* >= PATH_MAX: glibc's fortified realpath() requires it */
+#define ICD_INTERFACE_OFFERED 7u
+#define ICD_INTERFACE_MIN 3u
+typedef VkResult (__stdcall *PFN_vk_icdNegotiateLoaderICDInterfaceVersion)(uint32_t *);
+
+#ifdef _WIN32
+typedef wchar_t icd_char;
+#define VK_LOADER_NAME "vulkan-1.dll"
+static int sha256_file(const icd_char *path, char hex[65])
+{
+    static unsigned char buf[1 << 16];
+    struct vksha256 s;
+    DWORD got;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    vksha256_init(&s);
+    for (;;) {
+        if (!ReadFile(f, buf, sizeof buf, &got, NULL)) { CloseHandle(f); return -1; }
+        if (got == 0) break;
+        vksha256_update(&s, buf, got);
+    }
+    CloseHandle(f);
+    vksha256_final_hex(&s, hex);
+    return 0;
+}
+#else
+typedef char icd_char;
+#define VK_LOADER_NAME "libvulkan.so.1"
+static int sha256_file(const icd_char *path, char hex[65])
+{
+    static unsigned char buf[1 << 16];
+    struct vksha256 s;
+    size_t got;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    vksha256_init(&s);
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0)
+        vksha256_update(&s, buf, got);
+    if (ferror(f)) { fclose(f); return -1; }
+    fclose(f);
+    vksha256_final_hex(&s, hex);
+    return 0;
+}
+#endif
+
+/* Returns 0 with gipa set, or the exit code: 2 cannot resolve/read/load,
+ * 3 an ICD export is missing, 17 sha256 mismatch, 18 negotiation failed. */
+static int icd_load(const char *arg, const char *want)
+{
+    char shown[ICD_PATH_MAX * 3], hex[65];
+    icd_char full[ICD_PATH_MAX], mod[ICD_PATH_MAX];
+    PFN_vk_icdNegotiateLoaderICDInterfaceVersion neg;
+    PFN_vkGetInstanceProcAddr icd_gipa;
+    int loader_present;
+#ifdef _WIN32
+    wchar_t warg[ICD_PATH_MAX];
+    DWORD n;
+    if (!MultiByteToWideChar(CP_ACP, 0, arg, -1, warg, ICD_PATH_MAX) ||
+        (n = GetFullPathNameW(warg, ICD_PATH_MAX, full, NULL)) == 0 || n >= ICD_PATH_MAX) {
+        lg("FAIL: --icd %s: cannot form a full path (err=%lu)\n", arg, GetLastError());
+        return 2;
+    }
+    WideCharToMultiByte(CP_UTF8, 0, full, -1, shown, sizeof shown, NULL, NULL);
+#else
+    if (!realpath(arg, full)) {
+        lg("FAIL: --icd %s: cannot form a full path (%s)\n", arg, strerror(errno));
+        return 2;
+    }
+    snprintf(shown, sizeof shown, "%s", full);
+#endif
+    lg("icd: file %s\n", shown);
+    if (sha256_file(full, hex)) { lg("FAIL: --icd %s could not be read\n", shown); return 2; }
+    lg("icd: file sha256 %s (expected %s)\n", hex, want);
+    if (strcmp(hex, want)) {
+        lg("FAIL: ICD_SHA256_MISMATCH file=%s sha256=%s expected=%s -- not loaded, no instance created\n",
+           shown, hex, want);
+        return 17;
+    }
+
+#ifdef _WIN32
+    HMODULE h = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!h) {
+        lg("FAIL: LoadLibraryExW(%s, LOAD_WITH_ALTERED_SEARCH_PATH) err=%lu\n", shown, GetLastError());
+        return 2;
+    }
+    n = GetModuleFileNameW(h, mod, ICD_PATH_MAX);
+    if (n == 0 || n >= ICD_PATH_MAX) { lg("FAIL: GetModuleFileNameW(icd) err=%lu\n", GetLastError()); return 2; }
+    WideCharToMultiByte(CP_UTF8, 0, mod, -1, shown, sizeof shown, NULL, NULL);
+    neg = (PFN_vk_icdNegotiateLoaderICDInterfaceVersion)(void *)GetProcAddress(h, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    icd_gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(h, "vk_icdGetInstanceProcAddr");
+    loader_present = GetModuleHandleA(VK_LOADER_NAME) != NULL;
+#else
+    void *h = dlopen(full, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { lg("FAIL: dlopen(%s): %s\n", shown, dlerror()); return 2; }
+    struct link_map *lm = NULL;
+    if (dlinfo(h, RTLD_DI_LINKMAP, &lm) != 0 || !lm || !lm->l_name || !lm->l_name[0]) {
+        lg("FAIL: dlinfo(icd): no module path\n");
+        return 2;
+    }
+    snprintf(mod, sizeof mod, "%s", lm->l_name);
+    snprintf(shown, sizeof shown, "%s", mod);
+    neg = (PFN_vk_icdNegotiateLoaderICDInterfaceVersion)dlsym(h, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    icd_gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vk_icdGetInstanceProcAddr");
+    void *ldr = dlopen(VK_LOADER_NAME, RTLD_LAZY | RTLD_NOLOAD);
+    loader_present = ldr != NULL;
+    if (ldr) dlclose(ldr);
+#endif
+    if (sha256_file(mod, hex)) { lg("FAIL: loaded ICD module %s could not be read\n", shown); return 2; }
+    lg("icd: module %s\n", shown);
+    lg("icd: module sha256 %s\n", hex);
+    if (strcmp(hex, want)) {
+        lg("FAIL: ICD_SHA256_MISMATCH module=%s sha256=%s expected=%s -- no instance created\n",
+           shown, hex, want);
+        return 17;
+    }
+    if (!neg || !icd_gipa) {
+        lg("FAIL: ICD export missing:%s%s\n", neg ? "" : " vk_icdNegotiateLoaderICDInterfaceVersion",
+           icd_gipa ? "" : " vk_icdGetInstanceProcAddr");
+        return 3;
+    }
+    uint32_t ver = ICD_INTERFACE_OFFERED;
+    VkResult r = neg(&ver);
+    lg("icd: vk_icdNegotiateLoaderICDInterfaceVersion(offered %u) -> %s, interface version %u\n",
+       ICD_INTERFACE_OFFERED, vkres(r), ver);
+    if (r != VK_SUCCESS || ver < ICD_INTERFACE_MIN || ver > ICD_INTERFACE_OFFERED) {
+        lg("FAIL: ICD interface negotiation (need %u..%u)\n", ICD_INTERFACE_MIN, ICD_INTERFACE_OFFERED);
+        return 18;
+    }
+    lg("icd: entry points from vk_icdGetInstanceProcAddr; %s loaded in this process: %s\n",
+       VK_LOADER_NAME, loader_present ? "YES" : "no");
+    gipa = icd_gipa;
+    return 0;
+}
+
+/* ---- --create-only -------------------------------------------------------
+ * Instance, physical device, device, queue -- then destroyed in reverse. No
+ * command buffer, no submit, no memory, no extension. Every step is logged
+ * with its VkResult (void calls say so); 0 only if every step succeeded. */
+static int create_only_run(void)
+{
+    VkResult r;
+    int rc = 0;
+    const char *failed = NULL;
+    VkDevice dev = NULL;
+    VkQueue queue = NULL;
+    VkPhysicalDevice pds[8];
+    VkPhysicalDevice pd;
+    VkPhysicalDeviceProperties_local props;
+    VkQueueFamilyProperties qf[16];
+    uint32_t n = 0, want = 0, qn = 0, qfi = 0xFFFFFFFFu;
+    float prio = 1.0f;
+
+#define CO_GET(name) \
+    pfn_##name = (PFN_##name)(void *)gipa(g_inst, #name); \
+    if (!pfn_##name) { lg("FAIL: entry point missing: %s\n", #name); failed = #name; rc = 3; goto out; }
+
+    VkApplicationInfo app;
+    memset(&app, 0, sizeof app);
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "vkcube";
+    app.apiVersion = VK_API_VERSION_1_0;
+    VkInstanceCreateInfo ici;
+    memset(&ici, 0, sizeof ici);
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+
+    r = pfn_vkCreateInstance(&ici, NULL, &g_inst);
+    lg("CREATE_ONLY step=vkCreateInstance result=%s (no layers, no extensions)\n", vkres(r));
+    if (r != VK_SUCCESS) { g_inst = NULL; failed = "vkCreateInstance"; rc = 4; goto out; }
+    CO_GET(vkDestroyInstance);
+    CO_GET(vkEnumeratePhysicalDevices);
+    CO_GET(vkGetPhysicalDeviceProperties);
+    CO_GET(vkGetPhysicalDeviceQueueFamilyProperties);
+    CO_GET(vkCreateDevice);
+    CO_GET(vkDestroyDevice);
+    CO_GET(vkGetDeviceQueue);
+
+    r = pfn_vkEnumeratePhysicalDevices(g_inst, &n, NULL);
+    lg("CREATE_ONLY step=vkEnumeratePhysicalDevices(count) result=%s count=%u\n", vkres(r), n);
+    if (r != VK_SUCCESS || n == 0) { failed = "vkEnumeratePhysicalDevices(count)"; rc = 5; goto out; }
+    want = n > 8 ? 8 : n;
+    n = want;
+    r = pfn_vkEnumeratePhysicalDevices(g_inst, &n, pds);
+    lg("CREATE_ONLY step=vkEnumeratePhysicalDevices(list) result=%s count=%u\n", vkres(r), n);
+    if (n == 0 || !(r == VK_SUCCESS || (r == VK_INCOMPLETE && want == 8))) {
+        failed = "vkEnumeratePhysicalDevices(list)"; rc = 5; goto out;
+    }
+    pd = pds[0];
+
+    memset(&props, 0, sizeof props);
+    pfn_vkGetPhysicalDeviceProperties(pd, &props);
+    lg("CREATE_ONLY step=vkGetPhysicalDeviceProperties result=void device=\"%s\" vendor=0x%04x "
+       "id=0x%04x type=%u apiVersion=%u.%u.%u driverVersion=0x%08x\n",
+       props.deviceName, props.vendorID, props.deviceID, props.deviceType,
+       (props.apiVersion >> 22) & 0x7f, (props.apiVersion >> 12) & 0x3ff, props.apiVersion & 0xfff,
+       props.driverVersion);
+
+    pfn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, NULL);
+    if (qn > 16) qn = 16;
+    memset(qf, 0, sizeof qf);
+    pfn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, qf);
+    for (uint32_t i = 0; i < qn; i++)
+        if ((qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && qf[i].queueCount && qfi == 0xFFFFFFFFu)
+            qfi = i;
+    lg("CREATE_ONLY step=vkGetPhysicalDeviceQueueFamilyProperties result=void families=%u "
+       "graphics_family=%d flags=0x%x\n", qn, qfi == 0xFFFFFFFFu ? -1 : (int)qfi,
+       qfi == 0xFFFFFFFFu ? 0u : qf[qfi].queueFlags);
+    if (qfi == 0xFFFFFFFFu) { failed = "no GRAPHICS queue family"; rc = 8; goto out; }
+
+    VkDeviceQueueCreateInfo dqci;
+    memset(&dqci, 0, sizeof dqci);
+    dqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    dqci.queueFamilyIndex = qfi;
+    dqci.queueCount = 1;
+    dqci.pQueuePriorities = &prio;
+    VkDeviceCreateInfo dci;
+    memset(&dci, 0, sizeof dci);
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &dqci;
+    r = pfn_vkCreateDevice(pd, &dci, NULL, &dev);
+    lg("CREATE_ONLY step=vkCreateDevice result=%s (1 queue, no extensions, no features)\n", vkres(r));
+    if (r != VK_SUCCESS) { dev = NULL; failed = "vkCreateDevice"; rc = 8; goto out; }
+
+    pfn_vkGetDeviceQueue(dev, qfi, 0, &queue);
+    lg("CREATE_ONLY step=vkGetDeviceQueue result=void family=%u index=0 queue=%s\n",
+       qfi, queue ? "non-NULL" : "NULL");
+    if (!queue) { failed = "vkGetDeviceQueue"; rc = 8; goto out; }
+#undef CO_GET
+
+out:
+    if (dev) {
+        pfn_vkDestroyDevice(dev, NULL);
+        lg("CREATE_ONLY step=vkDestroyDevice result=void\n");
+    }
+    if (g_inst && pfn_vkDestroyInstance) {
+        pfn_vkDestroyInstance(g_inst, NULL);
+        g_inst = NULL;
+        lg("CREATE_ONLY step=vkDestroyInstance result=void\n");
+    }
+    if (rc) lg("CREATE_ONLY_RESULT=FAIL step=%s exit=%d\n", failed, rc);
+    else lg("CREATE_ONLY_RESULT=PASS exit=0\n");
+    return rc;
+}
+
 /* ---- main -------------------------------------------------------------- */
 int main(int argc, char **argv)
 {
@@ -1892,6 +2162,9 @@ int main(int argc, char **argv)
     uint32_t cull = VK_CULL_MODE_BACK_BIT;
     uint32_t want_pm = VK_PRESENT_MODE_FIFO_KHR;
     const char *log_path = NULL;
+    const char *icd_path = NULL, *icd_sha_arg = NULL;
+    char icd_sha[65] = {0};
+    int create_only = 0;
     g_watchdog_ms = 30000;
     g_force_format = 0;   /* 0 = choose automatically */
 
@@ -1911,6 +2184,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--raw-image-scan")) { offscreen = 1; raw_image_scan = 1; }
         else if (!strcmp(argv[i], "--split-readback")) { offscreen = 1; split_readback = 1; }
         else if (!strcmp(argv[i], "--topmost")) topmost = 1;
+        else if (!strcmp(argv[i], "--icd") && i + 1 < argc) icd_path = argv[++i];
+        else if (!strcmp(argv[i], "--icd-sha256") && i + 1 < argc) icd_sha_arg = argv[++i];
+        else if (!strcmp(argv[i], "--create-only")) create_only = 1;
         else if (!strcmp(argv[i], "--linear")) { offscreen = 1; g_off.linear = 1; }
         else if (!strcmp(argv[i], "--dump-via-copy")) { offscreen = 1; g_off.via_copy = 1; }
         else if (!strcmp(argv[i], "--dump-rgba") && i + 1 < argc) { offscreen = 1; g_off.dump_rgba = argv[++i]; }
@@ -1941,6 +2217,16 @@ int main(int argc, char **argv)
                    "              [--raw-image-scan] [--split-readback]\n"
                    "              [--format VKFORMAT] [--topmost]\n"
                    "              [--timeout-ms N] [--linger-ms N] [--log PATH]\n"
+                   "              [--icd PATH --icd-sha256 HEX] [--create-only]\n"
+                   "\n"
+                   "  --icd PATH        load this Vulkan ICD by full path and call it directly\n"
+                   "                    (vk_icdNegotiateLoaderICDInterfaceVersion, then\n"
+                   "                    vk_icdGetInstanceProcAddr); the Vulkan loader is not\n"
+                   "                    used. Needs --icd-sha256: the file is hashed before\n"
+                   "                    it is loaded, and a mismatch exits 17.\n"
+                   "  --icd-sha256 HEX  the expected SHA-256 of the --icd file (64 hex digits)\n"
+                   "  --create-only     create instance, device and queue, destroy them in\n"
+                   "                    reverse order, exit; no command buffer, no submit\n"
                    "\n"
                    "  --offscreen       render one frame into a private image, read the\n"
                    "                    pixels back and verify them. Works over SSH, where\n"
@@ -1987,6 +2273,27 @@ int main(int argc, char **argv)
         printf("--scene texquad|blit excludes --meta-clear\n");
         return 1;
     }
+    if (icd_path || icd_sha_arg) {
+        size_t k = 0;
+        if (!icd_path || !icd_sha_arg) {
+            printf("--icd and --icd-sha256 must be given together\n");
+            return 1;
+        }
+        for (; icd_sha_arg[k] && k < 64; k++) {
+            char c = icd_sha_arg[k];
+            if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) break;
+            icd_sha[k] = c;
+        }
+        if (k != 64 || icd_sha_arg[k]) {
+            printf("--icd-sha256 must be 64 hex digits\n");
+            return 1;
+        }
+    }
+    if (create_only && (offscreen || probe_only || want_frames >= 0)) {
+        printf("--create-only excludes --offscreen, the oracle options, --probe-surface and --frames\n");
+        return 1;
+    }
 
 #ifdef _WIN32
     QueryPerformanceFrequency(&g_freq);
@@ -2000,8 +2307,8 @@ int main(int argc, char **argv)
 #else
     lg("vkcube -- Linux build: offscreen modes only (no surface, no swapchain)\n");
     (void)topmost; (void)want_pm;
-    if (!offscreen || probe_only) {
-        lg("FAIL: this build has no window system; use --offscreen (and the oracle options)\n");
+    if ((!offscreen && !create_only) || probe_only) {
+        lg("FAIL: this build has no window system; use --offscreen (and the oracle options) or --create-only\n");
         return 6;
     }
 #endif
@@ -2011,12 +2318,16 @@ int main(int argc, char **argv)
      * desktop, so CreateWindowEx / vkCreateWin32SurfaceKHR / swapchain
      * creation are themselves plausible places to block forever. A hang there
      * would wedge the calling ssh instead of reporting a diagnosis. */
-    if (want_frames >= 0 || probe_only || offscreen) {
+    if (want_frames >= 0 || probe_only || offscreen || create_only) {
         lg("watchdog: armed at %lu ms (non-interactive run)\n",
            (unsigned long)g_watchdog_ms);
         CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
     }
 
+    if (icd_path) {
+        int icd_rc = icd_load(icd_path, icd_sha);
+        if (icd_rc) return icd_rc;
+    } else {
 #ifdef _WIN32
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
     if (!vk) { lg("FAIL: LoadLibraryA(vulkan-1.dll) err=%lu\n", GetLastError()); return 2; }
@@ -2035,9 +2346,13 @@ int main(int argc, char **argv)
     gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk, "vkGetInstanceProcAddr");
     if (!gipa) { lg("FAIL: no vkGetInstanceProcAddr\n"); return 3; }
 #endif
+    }
 
     GET(vkCreateInstance);
     GET(vkEnumerateInstanceExtensionProperties);
+
+    if (create_only)
+        return create_only_run();
 
 #ifdef _WIN32
 
