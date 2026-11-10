@@ -6971,7 +6971,7 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
             }
         }
         if (allocation != NULL) {
-            allocation_value = (uint64_t)(ULONG_PTR)allocation;
+            allocation_value = AGXW_DIAG_NO_POINTER(allocation); /* K1 */
             for (index = 0u; index < backing->WritebackCapacity; index++) {
                 PAGXW_SUBMISSION_SHADOW_REFERENCE reference =
                     &backing->WritebackReferences[index];

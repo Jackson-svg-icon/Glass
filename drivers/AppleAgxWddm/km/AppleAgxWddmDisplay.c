@@ -123,7 +123,7 @@ static VOID AgxwDisplayRecordScanoutEvent(
 {
     LONG serial;
     struct agxw_scanout_event *event;
-    uint64_t allocation = (uint64_t)(ULONG_PTR)Allocation;
+    uint64_t allocation = AGXW_DIAG_NO_POINTER(Allocation); /* K1 */
 
     serial = InterlockedIncrement(&Adapter->ScanoutEventCount);
     if (serial <= 0) {
@@ -3408,7 +3408,7 @@ static VOID AgxwTraceSetAddressEntry(
     if (Adapter == NULL)
         return;
     if (Args != NULL) {
-        allocation = (ULONG64)(ULONG_PTR)Args->hAllocation;
+        allocation = AGXW_DIAG_NO_POINTER(Args->hAllocation); /* K1 */
         primary_address = (ULONG64)Args->PrimaryAddress.QuadPart;
     }
     (VOID)InterlockedIncrement(&Adapter->SetAddressTrace.SetAddressCalls);

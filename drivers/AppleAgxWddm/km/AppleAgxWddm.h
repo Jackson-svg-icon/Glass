@@ -1861,7 +1861,7 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG VaDiagFlushTlbCount;
     volatile LONG VaDiagTokenCount;
     volatile LONG VaDiagByteFreeCount;
-    volatile LONG VaDiagLastDmaPtrLow;
+    volatile LONG VaDiagReservedDmaPtr;   /* 0.19.18.0 K1: never written (was a kernel VA) */
     volatile LONG VaDiagLastDmaSize;
     volatile LONG VaDiagPagingVirtCount;
     volatile LONG VaDiagPagingVirtLastFence;
@@ -1903,8 +1903,8 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG VaDiagClsCompanionCount;
     volatile LONG VaDiagClsGlobalCount;
     volatile LONG VaDiagClsUnknownCount;
-    volatile LONG VaDiagLastCompanionCtxLow;
-    volatile LONG VaDiagLastGlobalCtxLow;
+    volatile LONG VaDiagReservedCompanionCtx; /* 0.19.18.0 K1: never written (was a handle) */
+    volatile LONG VaDiagReservedGlobalCtx;    /* 0.19.18.0 K1: never written (was a handle) */
     volatile LONG VaDiagCompanionTokCount;
     volatile LONG VaDiagCompanionBfCount;
 
@@ -3765,8 +3765,8 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingShadowFirstRecorded;
     LONG PagingEvidenceReserved;
     LONG64 PagingShadowFirstVa;
-    LONG64 PagingShadowFirstAllocation;       /* hAllocation */
-    LONG64 PagingShadowFirstProcess;          /* hProcess */
+    LONG64 PagingShadowFirstAllocationGeneration; /* its CreateGeneration (K1) */
+    LONG64 PagingShadowFirstProcessOrdinal;       /* AgxwProcessOrdinalLocked (K1) */
     LONG64 PagingEvidenceLastPersist;         /* KeQueryInterruptTime */
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
@@ -4182,6 +4182,12 @@ struct agxw_admission_trace {
 
 _Static_assert(sizeof(struct agxw_admission_trace) == 40u,
                "admission telemetry ABI drift");
+
+/* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md K1): no kernel pointer or
+ * handle is persisted, journaled or returned in a diagnostic record. A field
+ * that recorded one keeps its layout and is written as 0; its companion
+ * (null flag, kind, ordinal, id) says what is known. */
+#define AGXW_DIAG_NO_POINTER(p) ((void)(p), (uint64_t)0u)
 
 typedef struct _AGXW_PROCESS {
     ULONG Magic;
@@ -5312,6 +5318,10 @@ NTSTATUS AgxwAllocatePagingDmaTwin(
 VOID AgxwFreePagingDmaTwin(
     _Inout_ PVOID *Hardware,
     _Inout_ PHYSICAL_ADDRESS *PhysicalAddress);
+/* DeviceLock: the process's per-boot ordinal (its CreateProcess order,
+ * DirectBindingGeneration), 0 when unknown. Persisted and journaled in place
+ * of the handle (FAILURE-MODES-refusal-evidence.md K1). */
+ULONG64 AgxwProcessOrdinalLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle);
 HANDLE AgxwProcessOwnerPidLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle);

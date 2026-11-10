@@ -4251,7 +4251,7 @@ NTSTATUS AgxwSubmitCommand(
         (VOID)InterlockedDecrement(&adapter->SubmitInFlight);
         return STATUS_SUCCESS;
     }
-    context = (uint64_t)(ULONG_PTR)pSubmitCommand->hContext;
+    context = AGXW_DIAG_NO_POINTER(pSubmitCommand->hContext); /* K1 */
     dma_va = (uint64_t)pSubmitCommand->DmaBufferVirtualAddress;
     physical = (uint64_t)pSubmitCommand->DmaBufferPhysicalAddress.QuadPart;
     (void)InterlockedIncrement(&adapter->LegacySubmitDiagEntryCount);

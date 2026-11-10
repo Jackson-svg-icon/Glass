@@ -313,6 +313,17 @@ BOOLEAN AgxwProcessPagingDmaTwinLocked(
  * system-worker PID, this value is captured when dxgkrnl creates the owning
  * DXGPROCESS and remains stable for the process object's lifetime. */
 _Use_decl_annotations_
+ULONG64 AgxwProcessOrdinalLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter)
+        return 0u;
+    return process->DirectBindingGeneration;
+}
+
 HANDLE AgxwProcessOwnerPidLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
 {
     PAGXW_PROCESS process =
@@ -713,7 +724,7 @@ static VOID AgxwSetRootTraceEntry(
     const DXGKARG_SETROOTPAGETABLE *Args)
 {
     uint64_t context = Args != NULL
-                           ? (uint64_t)(ULONG_PTR)Args->hContext : 0u;
+                           ? AGXW_DIAG_NO_POINTER(Args->hContext) : 0u;
     uint64_t offset = Args != NULL
                           ? Args->Address.SegmentOffset : 0u;
 
@@ -873,7 +884,7 @@ VOID AgxwSetRootPageTable(
         &adapter->SetRootContextKind, (LONG)context_kind);
     AgxwSetRootTrace64(
         &adapter->SetRootDeviceLow, &adapter->SetRootDeviceHigh,
-        (uint64_t)(ULONG_PTR)device);
+        AGXW_DIAG_NO_POINTER(device));
     (VOID)InterlockedExchange(
         &adapter->SetRootDeviceFlags, (LONG)device_flags);
     if (!context_valid) {
@@ -933,7 +944,7 @@ VOID AgxwSetRootPageTable(
     }
     AgxwSetRootTrace64(
         &adapter->SetRootProcessLow, &adapter->SetRootProcessHigh,
-        (uint64_t)(ULONG_PTR)process);
+        AGXW_DIAG_NO_POINTER(process));
     if (process->Magic != AGXW_PROCESS_MAGIC ||
         process->Adapter != adapter || process->NumPasid != 1u ||
         process->Pasid != slot.description.pasid) {

@@ -3456,8 +3456,10 @@ static VOID AgxwNoteEncodedGroupsLocked(
                           NTASI_AGX_UAT_PAGE_SIZE;
 
         Adapter->PagingShadowFirstVa = (LONG64)va;
-        Adapter->PagingShadowFirstAllocation = (LONG64)(ULONG_PTR)Update->hAllocation;
-        Adapter->PagingShadowFirstProcess = (LONG64)(ULONG_PTR)Update->hProcess;
+        /* K1: identities, never the handles. */
+        Adapter->PagingShadowFirstAllocationGeneration = (LONG64)generation;
+        Adapter->PagingShadowFirstProcessOrdinal =
+            (LONG64)AgxwProcessOrdinalLocked(Adapter, Update->hProcess);
         (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_SHADOW);
         (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
     } else if (total <= 64 || (total & (total - 1)) == 0) {
@@ -4861,15 +4863,10 @@ NTSTATUS AgxwBuildPagingBuffer(
         pctx = AgxwPagingClassifySystemContextLocked(
             adapter, pBuildPagingBuffer->hSystemContext);
         if (pctx == AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION) {
+            /* 0.19.18.0 K1: no longer records the handle's low word. */
             (VOID)InterlockedIncrement(&adapter->VaDiagClsCompanionCount);
-            (VOID)InterlockedExchange(
-                &adapter->VaDiagLastCompanionCtxLow,
-                (LONG)(uint32_t)(ULONG_PTR)pBuildPagingBuffer->hSystemContext);
         } else if (pctx == AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL) {
             (VOID)InterlockedIncrement(&adapter->VaDiagClsGlobalCount);
-            (VOID)InterlockedExchange(
-                &adapter->VaDiagLastGlobalCtxLow,
-                (LONG)(uint32_t)(ULONG_PTR)pBuildPagingBuffer->hSystemContext);
         } else {
             (VOID)InterlockedIncrement(&adapter->VaDiagClsUnknownCount);
         }
@@ -5045,9 +5042,6 @@ NTSTATUS AgxwBuildPagingBuffer(
      * parked upstream.  Token-vs-byte-free counts expose the "zero emitted
      * bytes lets dxgmms2 skip SubmitCommand and strand the monitored
      * fence" hazard documented above. */
-    (VOID)InterlockedExchange(
-        &adapter->VaDiagLastDmaPtrLow,
-        (LONG)(uint32_t)(ULONG_PTR)pBuildPagingBuffer->pDmaBuffer);
     (VOID)InterlockedExchange(
         &adapter->VaDiagLastDmaSize, (LONG)pBuildPagingBuffer->DmaSize);
     if (pBuildPagingBuffer->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE) {

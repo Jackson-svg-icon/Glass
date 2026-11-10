@@ -187,6 +187,8 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG RefusalCountPending;  /* RefusalCountValue to write */
     volatile LONG RefusalCountValue;
     LONG RefusalAttempts;               /* FlushOwner: record writes tried */
+    /* L2: AgxwG17PersistRefusedPayload (driver key) at start: keep the bytes. */
+    BOOLEAN PersistRefusedPayload;
 } AGXW_G17R_STATE;
 
 static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER Adapter)
@@ -312,7 +314,8 @@ static VOID AgxwG17rNoteRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULO
     origin.ordinal = Vm->Ordinal;
     origin.first_generation = Vm->FirstGeneration;
     origin.handoff = Vm->Ordinal > 1u ? 1u : 0u;
-    origin.process = (uint64_t)(ULONG_PTR)Vm->Process;
+    origin.keep_payload = St->PersistRefusedPayload ? 1u : 0u; /* L2 */
+    origin.process_ordinal = AgxwProcessOrdinalLocked(St->Adapter, Vm->Process); /* K1 */
     origin.owner_pid = (uint64_t)(ULONG_PTR)AgxwProcessOwnerPidLocked(St->Adapter, Vm->Process);
     origin.interrupt_time = KeQueryInterruptTime();
     agxw_g17_refusal_account(&St->Refusals, n != 0u ? St->RefusalCommand : NULL, n,
@@ -963,6 +966,10 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
          * object check are the sole protection of the driver range. */
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17ReserveVa", &value))
             st->RequireReservation = value != 0u;
+        /* 0.19.18.0 L2: refused command bytes are persisted only on opt-in. */
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                   AGXW_G17_REFUSAL_PAYLOAD_VALUE_NAME, &value))
+            st->PersistRefusedPayload = value != 0u;
 #ifdef AGXW_G17_BRINGUP_UNSAFE_HANDOFF
         /* A12, bring-up builds only: 0.19.12.0's hand-off (no scrub). Any
          * other build never reads it, and the job core ignores the flag. */
@@ -1016,10 +1023,12 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     Adapter->ContextBackendInstalled = TRUE;
     ExReleasePushLockExclusive(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
-    /* Proof that persistence works at all (D1): written synchronously. */
+    /* Proof that persistence works at all (D1): written synchronously.
+     * 0.19.18.0: bit 63 = AgxwG17PersistRefusedPayload was set (L2). */
     AgxwG17rRecord(st, AGXW_G17_DDI_START, AGXW_G17_REASON_OK, STATUS_SUCCESS, 0,
                    bits | ((ULONGLONG)st->IdleServiceMs << 16) |
-                       ((ULONGLONG)st->JobOps.split_delay_us << 32));
+                       ((ULONGLONG)st->JobOps.split_delay_us << 32) |
+                       (st->PersistRefusedPayload ? AGXW_G17_DDI_START_REFUSED_PAYLOAD : 0u));
     (VOID)InterlockedExchange(&st->JournalUrgent, 1);
     AgxwG17RenderFlushJournal(Adapter);
     return STATUS_SUCCESS;

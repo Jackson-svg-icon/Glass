@@ -940,12 +940,13 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwShadowGroups", PagingShadowGroups);
         AgxwVaDiagWriteQword(Key, L"AgxwShadowFirstVaLow", L"AgxwShadowFirstVaHigh",
                              (ULONG64)Adapter->PagingShadowFirstVa);
-        AgxwVaDiagWriteQword(Key, L"AgxwShadowFirstAllocationLow",
-                             L"AgxwShadowFirstAllocationHigh",
-                             (ULONG64)Adapter->PagingShadowFirstAllocation);
-        AgxwVaDiagWriteQword(Key, L"AgxwShadowFirstProcessLow",
-                             L"AgxwShadowFirstProcessHigh",
-                             (ULONG64)Adapter->PagingShadowFirstProcess);
+        /* 0.19.18.0 K1: renamed; identities, never the handles. */
+        AgxwVaDiagWriteQword(Key, L"AgxwShadowFirstAllocationGenerationLow",
+                             L"AgxwShadowFirstAllocationGenerationHigh",
+                             (ULONG64)Adapter->PagingShadowFirstAllocationGeneration);
+        AgxwVaDiagWriteQword(Key, L"AgxwShadowFirstProcessOrdinalLow",
+                             L"AgxwShadowFirstProcessOrdinalHigh",
+                             (ULONG64)Adapter->PagingShadowFirstProcessOrdinal);
     }
     if ((What & AGXW_PAGING_EVIDENCE_GROUPS) != 0u) {
         AGXW_EVIDENCE_DWORD(L"AgxwGroupsDirectWb", PagingGroupsDirectWb);
@@ -1051,7 +1052,6 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwVaFlushTlb", VaDiagFlushTlbCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaTokens", VaDiagTokenCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaByteFree", VaDiagByteFreeCount);
-    AGXW_VA_DIAG_DWORD(L"AgxwVaLastDmaPtr", VaDiagLastDmaPtrLow);
     AGXW_VA_DIAG_DWORD(L"AgxwVaLastDmaSize", VaDiagLastDmaSize);
     AGXW_VA_DIAG_DWORD(L"AgxwVaPkVirtCount", VaDiagPagingVirtCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaPkVirtLastFence", VaDiagPagingVirtLastFence);
@@ -1075,8 +1075,9 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwVaClsCompanion", VaDiagClsCompanionCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaClsGlobal", VaDiagClsGlobalCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaClsUnknown", VaDiagClsUnknownCount);
-    AGXW_VA_DIAG_DWORD(L"AgxwVaLastCompanionCtx", VaDiagLastCompanionCtxLow);
-    AGXW_VA_DIAG_DWORD(L"AgxwVaLastGlobalCtx", VaDiagLastGlobalCtxLow);
+    /* 0.19.18.0 K1: AgxwVaLastCompanionCtx, AgxwVaLastGlobalCtx and
+     * AgxwVaLastDmaPtr (kernel handle / DMA buffer low words) are no longer
+     * written. */
     AGXW_VA_DIAG_DWORD(L"AgxwVaCompanionTok", VaDiagCompanionTokCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaCompanionBf", VaDiagCompanionBfCount);
     AGXW_VA_DIAG_DWORD(L"AgxwShadowFullSyncPages", AllocationShadowFullSyncPages);

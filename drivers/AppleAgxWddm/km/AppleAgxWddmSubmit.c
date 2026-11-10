@@ -1352,7 +1352,7 @@ static VOID AgxwSubmitDiagDdiEnter(
     (void)InterlockedExchange(
         &Adapter->SubmitDiagDdiStatus, (LONG)STATUS_PENDING);
     if (Submit != NULL) {
-        context = (uint64_t)(ULONG_PTR)Submit->hContext;
+        context = AGXW_DIAG_NO_POINTER(Submit->hContext); /* K1 */
         dma_va = (uint64_t)Submit->DmaBufferVirtualAddress;
         (void)InterlockedExchange(
             &Adapter->SubmitDiagDdiFlags, (LONG)Submit->Flags.Value);
@@ -1405,7 +1405,7 @@ static VOID AgxwSubmitDiagDdiFinish(
      * only the last one is kept, and the two have opposite diagnoses. */
     if (InterlockedIncrement(&Adapter->SubmitDiagDdiFailureCount) == 1) {
         uint64_t context = Submit != NULL ?
-            (uint64_t)(ULONG_PTR)Submit->hContext : 0u;
+            AGXW_DIAG_NO_POINTER(Submit->hContext) : 0u; /* K1 */
         uint64_t fence = Submit != NULL ?
             (uint64_t)Submit->SubmissionFenceId : 0u;
 

@@ -26,7 +26,7 @@ extern "C" {
 #endif
 
 #define AGXW_G17_REFUSAL_MAGIC UINT32_C(0x46373147) /* 'G17F' */
-#define AGXW_G17_REFUSAL_VERSION 1u
+#define AGXW_G17_REFUSAL_VERSION 2u /* 2: process ordinal, opt-in payload (0.19.18.0) */
 /* The command bytes kept: an 8-byte drm_asahi cmd_header plus the payload. */
 #define AGXW_G17_REFUSAL_BYTES 4096u
 #define AGXW_G17_REFUSAL_HEADER_BYTES 8u
@@ -38,7 +38,12 @@ enum agxw_g17_refusal_site {
     AGXW_G17_REFUSAL_SITE_SUBMIT = 1, /* agxw_g17_job_submit: translate + compare */
     AGXW_G17_REFUSAL_SITE_OPEN = 2    /* agxw_g17_job_open's first command: translate */
 };
-#define AGXW_G17_REFUSAL_TRUNCATED 0x1u /* flags: command_bytes > AGXW_G17_REFUSAL_BYTES */
+#define AGXW_G17_REFUSAL_TRUNCATED 0x1u /* flags: payload kept, command_bytes > AGXW_G17_REFUSAL_BYTES */
+#define AGXW_G17_REFUSAL_PAYLOAD 0x2u   /* flags: bytes[] holds the command (opt-in) */
+/* The driver-key REG_DWORD that opts in to keeping the command bytes
+ * (FAILURE-MODES-refusal-evidence.md L2); absent or 0: status, detail,
+ * mismatch, sizes and SHA-256 only. */
+#define AGXW_G17_REFUSAL_PAYLOAD_VALUE_NAME L"AgxwG17PersistRefusedPayload"
 
 /* The REFUSAL line's where (FAILURE-MODES-refusal-evidence.md, "What is added" 3). */
 #define AGXW_G17_REFUSAL_WHERE_JOB_CHECK (1u << 12)
@@ -58,8 +63,8 @@ struct agxw_g17_refusal_origin {
     uint32_t ordinal;          /* A12: the device's ordinal on the boot's job */
     uint32_t first_generation; /* A12: the job's generation when this device bound */
     uint32_t handoff;          /* 1: this device took a retained job over (A11) */
-    uint32_t reserved;
-    uint64_t process;          /* the device's KMD process handle */
+    uint32_t keep_payload;     /* 1: keep the command bytes (AgxwG17PersistRefusedPayload) */
+    uint64_t process_ordinal;  /* the process's per-boot CreateProcess ordinal (never its handle) */
     uint64_t owner_pid;        /* its owner process id */
     uint64_t interrupt_time;   /* KeQueryInterruptTime at the refusal (100 ns since boot) */
 };
@@ -71,8 +76,8 @@ struct agxw_g17_refusal_record {
     uint32_t size;
     uint32_t site;
     uint32_t command_bytes;    /* received: header + payload */
-    uint32_t captured_bytes;   /* kept in bytes[]: min(command_bytes, AGXW_G17_REFUSAL_BYTES) */
-    uint32_t flags;            /* AGXW_G17_REFUSAL_TRUNCATED */
+    uint32_t captured_bytes;   /* kept in bytes[]: 0 without the opt-in, else min(command_bytes, 4096) */
+    uint32_t flags;            /* AGXW_G17_REFUSAL_PAYLOAD, AGXW_G17_REFUSAL_TRUNCATED */
     uint32_t persist_attempts; /* registry writes tried before the one that stored this */
     uint8_t sha256[32];        /* SHA-256 of all command_bytes */
     /* struct agxw_g17_job_refusal, flattened */
@@ -100,7 +105,7 @@ struct agxw_g17_refusal_record {
     uint32_t ordinal;
     uint32_t first_generation;
     uint32_t handoff;
-    uint64_t process;
+    uint64_t process_ordinal;
     uint64_t owner_pid;
     uint64_t interrupt_time;
     uint32_t compared;         /* the five comparisons ran */

@@ -16,7 +16,7 @@ _Static_assert(offsetof(struct agxw_g17_refusal_record, mismatch) == 0x78, "reco
 _Static_assert(offsetof(struct agxw_g17_refusal_record, retained) == 0x80, "record retained");
 _Static_assert(offsetof(struct agxw_g17_refusal_record, command) == 0xa8, "record command");
 _Static_assert(offsetof(struct agxw_g17_refusal_record, generation) == 0xd0, "record origin");
-_Static_assert(offsetof(struct agxw_g17_refusal_record, process) == 0xf0, "record process");
+_Static_assert(offsetof(struct agxw_g17_refusal_record, process_ordinal) == 0xf0, "record process");
 _Static_assert(offsetof(struct agxw_g17_refusal_record, compared) == 0x108, "record compared");
 _Static_assert(offsetof(struct agxw_g17_refusal_record, bytes) == 0x110, "record bytes");
 _Static_assert(sizeof(struct agxw_g17_refusal_record) == 0x110 + AGXW_G17_REFUSAL_BYTES,
@@ -359,10 +359,16 @@ void agxw_g17_refusal_record_fill(struct agxw_g17_refusal_record *r, const uint8
     r->version = AGXW_G17_REFUSAL_VERSION;
     r->size = (uint32_t)sizeof(*r);
     r->site = o->site;
-    kept = command_bytes < AGXW_G17_REFUSAL_BYTES ? command_bytes : AGXW_G17_REFUSAL_BYTES;
+    /* L2: the bytes only with the opt-in; the SHA-256 and the field naming
+     * always come from all of them. */
+    kept = !o->keep_payload ? 0u
+           : command_bytes < AGXW_G17_REFUSAL_BYTES ? command_bytes
+                                                     : AGXW_G17_REFUSAL_BYTES;
     r->command_bytes = (uint32_t)saturate(command_bytes, 32);
     r->captured_bytes = (uint32_t)kept;
-    r->flags = command_bytes > AGXW_G17_REFUSAL_BYTES ? AGXW_G17_REFUSAL_TRUNCATED : 0u;
+    r->flags = o->keep_payload ? AGXW_G17_REFUSAL_PAYLOAD : 0u;
+    if (o->keep_payload && command_bytes > AGXW_G17_REFUSAL_BYTES)
+        r->flags |= AGXW_G17_REFUSAL_TRUNCATED;
     agxw_g17_sha256(command_bytes != 0u ? command : r->bytes, command_bytes, r->sha256);
     r->job_status = e->status;
     r->translate_status = e->translate_status;
@@ -393,7 +399,7 @@ void agxw_g17_refusal_record_fill(struct agxw_g17_refusal_record *r, const uint8
     r->ordinal = o->ordinal;
     r->first_generation = o->first_generation;
     r->handoff = o->handoff;
-    r->process = o->process;
+    r->process_ordinal = o->process_ordinal;
     r->owner_pid = o->owner_pid;
     r->interrupt_time = o->interrupt_time;
     if (kept != 0u)
@@ -448,7 +454,8 @@ void agxw_g17_refusal_account(struct agxw_g17_refusal_ledger *l, const uint8_t *
     memset(&in, 0, sizeof(in));
     in.step = e->detail.step, in.mismatch = m, in.mask = e->mismatch_mask;
     in.job_check = e->job_check, in.range_refused = e->detail.range_refused;
-    in.range_access = e->detail.range_access, in.truncated = command_bytes > AGXW_G17_REFUSAL_BYTES;
+    in.range_access = e->detail.range_access;
+    in.truncated = o->keep_payload && command_bytes > AGXW_G17_REFUSAL_BYTES;
     in.field = n.field, in.translate_status = e->translate_status;
     in.range_address = e->detail.range_address, in.range_size = e->detail.range_size;
     in.value = n.value;

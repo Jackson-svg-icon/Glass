@@ -498,6 +498,10 @@ enum agxw_g17_ddi {
     AGXW_G17_DDI_CREATE_PROCESS = 17,
     AGXW_G17_DDI_QUERY_ADAPTER_INFO = 18 /* detail = DXGK_QUERYADAPTERINFOTYPE */
 };
+/* START / OK detail: root index bits [15:0], idle service ms [31:16], split
+ * delay us [62:32], and (0.19.18.0) refused command bytes persisted
+ * (AgxwG17PersistRefusedPayload) [63]. */
+#define AGXW_G17_DDI_START_REFUSED_PAYLOAD (UINT64_C(1) << 63)
 enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_OK = 0,            /* milestone */
     AGXW_G17_REASON_NOT_READY = 1,
