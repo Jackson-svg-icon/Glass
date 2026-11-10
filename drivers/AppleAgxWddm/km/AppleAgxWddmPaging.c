@@ -4241,6 +4241,7 @@ static BOOLEAN AgxwUpdateDroppableLocked(
     case AGXW_UPDATE_DETAIL_SP_NOT_REPEATING:
     case AGXW_UPDATE_DETAIL_SP_NOT_CONTIGUOUS:
     case AGXW_UPDATE_DETAIL_SP_WRITABLE:
+    case AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT: /* pure shared PFN refusal */
     case 183: /* PFN alignment */
         return TRUE;
     default:

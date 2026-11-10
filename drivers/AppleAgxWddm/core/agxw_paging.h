@@ -2,6 +2,9 @@
 #ifndef AGXW_PAGING_H
 #define AGXW_PAGING_H
 
+/* Pure G17 shared aperture refusal; public guarded paging quarantines it. */
+#define AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT 197u
+
 /*
  * DxgkDdiBuildPagingBuffer(DXGK_OPERATION_UPDATE_PAGE_TABLE) translation:
  * VidMm's DXGK_PTE array -> AGX UAT page-table entries.

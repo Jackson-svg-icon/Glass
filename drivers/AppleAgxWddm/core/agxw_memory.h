@@ -59,11 +59,17 @@ struct agxw_allocation_plan {
      * not consume a physical native-page shadow until a fragmented mapping
      * actually needs one.  Shared, display, direct-scanout and standard WDDM
      * allocations keep eager backing because other devices or DDIs may need a
-     * stable physical identity before the first GPU page-table update. */
+     * stable physical identity before the first GPU page-table update. G17
+     * shared non-primary overrides this only with require_direct_aperture: its
+     * authoritative storage remains the actual VidMm pages, never a shadow. */
     uint8_t sparse_shadow;
     /* Private, non-shared BOs prefer native local backing. Aperture residency
      * and sparse shadows remain available for eviction and fail-closed repair. */
     uint8_t native_local;
+    /* G17 shared non-primary aperture storage must remain the actual VidMm
+     * pages. Until G17 has a complete shadow write/retirement contract, an
+     * unrepresentable leaf must fail during pure paging preflight. */
+    uint8_t require_direct_aperture;
 };
 
 /* Resolve an allocation wholly contained in one backing block to the exact

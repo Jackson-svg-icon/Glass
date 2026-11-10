@@ -3474,6 +3474,18 @@ static NTSTATUS AgxwValidateOneAllocationShadowPageLocked(
         return STATUS_SUCCESS;
     }
 
+    if (Allocation->Plan.require_direct_aperture != 0u) {
+        /* G17 sharing is currently direct VidMm backing only. This is part
+         * of the all-leaf pure preflight: no earlier leaf can consume a
+         * shadow lease or publish PTEs before a later refusal is known. */
+        *Valid = FALSE;
+        *EncodedPte = 0u;
+        (VOID)InterlockedExchange(
+            &Adapter->PagingFailureDetail,
+            AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT);
+        return STATUS_NOT_SUPPORTED;
+    }
+
     /* All semantic and attribute checks succeeded.  Either physical
      * contiguity failed, or this is a primary whose full driver-owned page
      * ledger is required by the direct-scanout lifetime contract.  Commit may
@@ -14031,7 +14043,8 @@ static NTSTATUS AgxwCreateAllocationImpl(
     }
     if (AgxwIsG17Render(adapter) &&
         agxw_allocation_plan_restrict_aperture(&plan) != AGXW_MEMORY_OK) {
-        /* Render-only: no shareable, primary or scanout shapes (S6/M2). */
+        /* Render-only: shared direct aperture is allowed; primary, scanout
+         * and adopted-storage shapes remain outside this contract. */
         AgxwG17RenderJournal(
             adapter, AGXW_G17_DDI_CREATE_ALLOCATION,
             AGXW_G17_REASON_PLAN_REFUSED, STATUS_GRAPHICS_DRIVER_MISMATCH,

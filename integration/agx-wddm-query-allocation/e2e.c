@@ -58,7 +58,9 @@ int main(void) {
     allocation.Magic=AGXW_ALLOCATION_MAGIC; allocation.Adapter=&a;
     check(agxw_create_allocation_plan(NULL,0,1,1,&blob,sizeof(blob),&allocation.Plan)==0,"production create planner establishes geometry");
     struct agxw_allocation_plan g17=allocation.Plan;
-    check(agxw_allocation_plan_restrict_aperture(&g17)==AGXW_MEMORY_UNSUPPORTED,"G17 shared-create guard retained");
+    check(agxw_allocation_plan_restrict_aperture(&g17)==AGXW_MEMORY_OK &&
+          g17.require_direct_aperture && g17.sparse_shadow && !g17.native_local,
+          "G17 .24 shared non-primary requires direct aperture mapping");
     table[0].handle=0x1234; table[0].process=1;
     table[1].handle=0x5678; table[1].process=1;
     table[2].handle=0x9abc; table[2].process=2;

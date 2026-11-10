@@ -288,7 +288,8 @@ int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan)
     if (plan == NULL) {
         return AGXW_MEMORY_INVALID;
     }
-    if (plan->shareable != 0u || plan->primary != 0u ||
+    if (plan->primary != 0u ||
+        (plan->shareable != 0u && plan->vm_private != 0u) ||
         plan->direct_scanout != 0u || plan->scanout_donor != 0u ||
         plan->adopt_content != 0u) {
         return AGXW_MEMORY_UNSUPPORTED;
@@ -297,5 +298,9 @@ int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan)
     plan->supported_segment_set = AGXW_APERTURE_SEGMENT_SET;
     plan->native_local = 0u;
     plan->sparse_shadow = 1u;
+    /* Shared data must alias the same VidMm PFNs in every opener. Sparse
+     * metadata avoids the unavailable G14 backing pool, but is not permission
+     * to create unsynchronized G17 shadow storage. */
+    plan->require_direct_aperture = plan->shareable != 0u ? 1u : 0u;
     return AGXW_MEMORY_OK;
 }

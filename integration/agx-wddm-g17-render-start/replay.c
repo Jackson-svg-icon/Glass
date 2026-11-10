@@ -427,10 +427,15 @@ static void test_plan(void)
     check(agxw_allocation_plan_restrict_aperture(&plan) == AGXW_MEMORY_UNSUPPORTED &&
               !memcmp(&plan, &before, sizeof(plan)),
           "S6: a primary is refused on the render-only adapter, plan untouched");
-    plan.primary = 0, plan.shareable = 1, before = plan;
+    plan.primary = 0, plan.shareable = 1;
+    check(agxw_allocation_plan_restrict_aperture(&plan) == AGXW_MEMORY_OK &&
+              plan.require_direct_aperture == 1 && plan.native_local == 0 &&
+              plan.supported_segment_set == AGXW_APERTURE_SEGMENT_SET,
+          "0.19.24 shared non-primary uses direct-only aperture policy");
+    plan.vm_private = 1, before = plan;
     check(agxw_allocation_plan_restrict_aperture(&plan) == AGXW_MEMORY_UNSUPPORTED &&
               !memcmp(&plan, &before, sizeof(plan)),
-          "S6: a shareable allocation is refused, plan untouched");
+          "S6: a VM-private shared allocation is refused, plan untouched");
     check(agxw_allocation_plan_restrict_aperture(NULL) == AGXW_MEMORY_INVALID,
           "a NULL plan is invalid");
 }
