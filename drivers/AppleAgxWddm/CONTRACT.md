@@ -678,7 +678,7 @@ invisible to you. It is not part of the WDDM VA space at all.
 (`core/agxw_g17_params.c`):
 
 ```
-0x0000_0000_0000_0000 .. 0x0000_0000_0000_3FFF   RESERVED, never mapped
+0x0000_0000_0000_0000 .. 0x0000_0000_0000_3FFF   RESERVED, do not use (see below)
 0x0000_0000_0000_4000 .. 0x0000_0010_003F_FFFF   USER (zero/scratch pages at 4 GiB)
 0x0000_0010_0040_0000 .. 0x0000_0017_FFFF_FFFF   ** KMD driver range (fixed) **
 0x0000_0018_0000_0000 .. 0x0000_03FF_FFFF_7FFF   USER (data from 0x40_0000_0000,
@@ -696,7 +696,17 @@ invisible to you. It is not part of the WDDM VA space at all.
   Command pointers inside a render command: from `0x10_0000_0000`
   (`DRIVER_BASE`), as Linux's `user_range_contains`. The USC window: 4 GiB
   aligned, from `DRIVER_BASE`, never over the driver range.
-- Proof against Linux, and of every refusal: `integration/agx-wddm-g17-va`.
+- The bind rule is the winsys's (`agxw_va_layout_range_is_user`). The KMD
+  refuses read ranges, DMA buffers, command pointers and USC windows itself,
+  but not binds. For a bind it relies on the per-process VidMm reservation
+  of `[0x10_0200_0000, 0x18_0000_0000)` and on the paging guard, which keeps
+  driver-range entries out of the hardware tables. The driver range starts
+  4 MiB above `DRIVER_BASE`, inside that 32 MiB leaf, so the head
+  `[0x10_0040_0000, 0x10_0200_0000)` has only the guard: a raw bind there is
+  dropped, not refused. No paging path refuses `[0, 0x4000)` or the top two
+  pages; only the winsys refuses binds there.
+- Proof against Linux, and of how each KMD-owned range is refused or
+  dropped: `integration/agx-wddm-g17-va`.
 
 ### 4.3 The USC window — `ReserveGpuVirtualAddress`
 
