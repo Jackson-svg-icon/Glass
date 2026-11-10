@@ -2128,6 +2128,561 @@ failed:
     return status;
 }
 
+/* ---- Queue 12: compute (0.19.20.0, FAILURE-MODES-g17-compute.md N) ------------------------ */
+/* m5/drm.rs compute admission, m5/live_boot.rs:447-513 (install, then
+ * dispatch), m5/resources.rs:496-588 (outer record, retired-graphics gate),
+ * through the WDK-free port core/agxw_g17_compute.c. One compute generation
+ * at a time, in the render's slot (inflight_generation): render and compute
+ * never overlap and share the outer ring. */
+
+#define CDM_TERMINATE UINT32_C(0x40000000)
+#define CDM_SSTT_FLUSH UINT32_C(0x60024102)
+#define COUNTER_PER_MS UINT64_C(24000) /* cntvct_el0 at 24 MHz */
+
+static const uint64_t compute_object_bytes[5] = {
+    AGXW_G17_COMPUTE_DESCRIPTOR_OBJECT_BYTES, AGXW_G17_COMPUTE_ENTRY_OBJECT_BYTES,
+    AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES, AGXW_G17_COMPUTE_GRAPH_OBJECT_BYTES,
+    AGXW_G17_COMPUTE_LIST_OBJECT_BYTES};
+_Static_assert(AGXW_G17_COMPUTE_STORAGE_BYTES == COMPUTE_STORAGE_BYTES, "compute storage (F60)");
+_Static_assert(AGXW_G17_COMPUTE_DOORBELL == DOORBELL, "compute rings the graphics doorbell");
+_Static_assert(AGXW_G17_COMPUTE_OUTER_RECORD_BYTES == OUTER_RECORD, "outer record");
+_Static_assert(AGXW_G17_COMPUTE_ENTRY == ENTRY_HIGH + 2u * ENTRY_BYTES &&
+                   AGXW_G17_COMPUTE_ENTRY_LOW == ENTRY_LOW + 2u * ENTRY_BYTES,
+               "queue 12's ring follows queues 10/11's (F50)");
+_Static_assert(AGXW_G17_COMPUTE_GRAPH >= JOB_LIST + JOB_LIST_BYTES &&
+                   AGXW_G17_COMPUTE_SIGNALS + AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES <= JOB_HIGH &&
+                   AGXW_G17_COMPUTE_DESC_LOW >= JOB_LOW + JOB_BYTES,
+               "queue-12 objects clear of the render job's (F50)");
+
+static struct agxw_g17_job_memory *compute_memory(struct agxw_g17_job *j, unsigned i)
+{
+    struct agxw_g17_job_memory *m[5] = {&j->compute_descriptor, &j->compute_entry,
+                                        &j->compute_signals, &j->compute_graph, &j->compute_list};
+    return m[i];
+}
+
+static void compute_objects(struct agxw_g17_job *j, struct agxw_g17_compute_objects *o)
+{
+    o->descriptor = j->compute_descriptor.cpu;
+    o->entry = j->compute_entry.cpu;
+    o->signals = j->compute_signals.cpu;
+    o->graph = j->compute_graph.cpu;
+    o->list = j->compute_list.cpu;
+}
+
+/* What M5GraphicsJob lends the compute owner (F93). */
+static void compute_owner(const struct agxw_g17_job *j, struct agxw_g17_compute_owner *o)
+{
+    o->storage = j->compute.va;
+    o->context_id = (uint8_t)j->context;
+    o->usc_control = JOB_HIGH + USC;
+}
+
+/* FirmwareDataView::queue_registration(12), as read_registration for 10/11 (F92). */
+static void compute_registration(struct agxw_g17_job *j, struct agxw_g17_compute_registration *r)
+{
+    for (unsigned i = 0; i < 5u; i++)
+        r->slot[i] = get64(j->gfx_data, REGISTRATION + AGXW_G17_COMPUTE_QUEUE_ID * 0x28u + i * 8u);
+    r->scheduler = get64(j->gfx_data, SCHEDULER_POINTERS + AGXW_G17_COMPUTE_QUEUE_ID * 8u);
+    barrier(j);
+}
+
+static uint64_t payload_le(const void *payload, size_t bytes, size_t at, unsigned width)
+{
+    const uint8_t *p = (const uint8_t *)payload;
+    uint64_t v = 0;
+    for (unsigned i = 0; p != NULL && i < width; i++)
+        if (at + i < bytes)
+            v |= (uint64_t)p[at + i] << (8u * i);
+    return v;
+}
+
+void agxw_g17_job_compute_evidence(const struct agxw_g17_job *job, const void *payload,
+                                   size_t bytes, uint32_t step, int32_t result, int32_t status,
+                                   struct agxw_g17_job_refusal *out)
+{
+    if (out == NULL)
+        return;
+    out->status = result;
+    out->translate_status = status;
+    out->job_check = AGXW_G17_JOB_CHECK_COMPUTE;
+    out->detail.step = step;
+    out->mismatch = AGXW_G17_JOB_MISMATCH_NONE;
+    out->mismatch_mask = 0;
+    out->compared = 0;
+    out->command[0] = payload_le(payload, bytes, 0x08u, 8u);
+    out->command[1] = payload_le(payload, bytes, 0x10u, 8u);
+    out->command[2] = payload_le(payload, bytes, 0x00u, 4u) | (payload_le(payload, bytes, 0x04u, 4u) << 32);
+    out->retained[0] = job != NULL ? job->generation : 0u;
+    out->retained[1] = job != NULL ? job->compute_generation : 0u;
+    out->retained[2] = job != NULL ? job->outer_head : 0u;
+    out->retained[3] = job != NULL ? job->compute_owner : 0u;
+    out->retained[4] = 0;
+}
+
+/* The translator's view (translate_covers: client memory only, F86), with
+ * the refused range kept in the evidence as the render translator keeps it. */
+struct compute_space
+{
+    struct agxw_g17_job *job;
+    struct agxw_g17_job_refusal *refusal;
+};
+static int compute_covers(void *context, uint64_t address, uint64_t size,
+                          enum agxw_g17_gpu_access access)
+{
+    struct compute_space *s = (struct compute_space *)context;
+    struct agxw_g17_translate_detail *d = &s->refusal->detail;
+    const int ok = translate_covers(s->job, address, size, access);
+    d->covers_calls++;
+    if (!ok)
+    {
+        d->range_refused = 1;
+        d->range_access = (uint32_t)access;
+        d->range_address = address;
+        d->range_size = size;
+    }
+    return ok;
+}
+
+/* `bytes` (4-aligned, at most one dispatch) of client memory at `va`,
+ * translated page by page through the job's VM and read by the platform. */
+static int read_client(struct agxw_g17_job *j, uint64_t va, uint32_t *words, uint32_t bytes)
+{
+    uint8_t raw[AGXW_G17_JOB_COMPUTE_STREAM_DISPATCH];
+    uint32_t done = 0;
+    if (j->ops.read_physical == NULL || j->vm == NULL || bytes > sizeof(raw) || (bytes & 3u) != 0u)
+        return -1;
+    while (done < bytes)
+    {
+        const uint64_t at = va + done, page = at & ~(PAGE - 1u);
+        const uint32_t offset = (uint32_t)(at - page);
+        const uint32_t n = (uint32_t)PAGE - offset < bytes - done ? (uint32_t)PAGE - offset : bytes - done;
+        uint64_t pa = 0, pte = 0;
+        if (agxw_kernel_uat_translate(j->vm, page, &pa, &pte) != 0 ||
+            j->ops.read_physical(j->ops.context, (pa & ~(PAGE - 1u)) + offset, raw + done, n) != 0)
+            return -1;
+        done += n;
+    }
+    for (uint32_t i = 0; i < bytes / 4u; i++)
+        words[i] = get32(raw, (size_t)i * 4u);
+    return 0;
+}
+
+/* N2: a G17G CDM barrier (agx3_cdm_barrier_word: 0x60000160 with flag bits
+ * 12, 11, 10, 1 and the optional memory flush, bits 4:2). */
+static int cdm_barrier(uint32_t w)
+{
+    return (w & ~UINT32_C(0x00001c1e)) == UINT32_C(0x60000160);
+}
+
+/* N2: Mesa's M5 direct launch (40 bytes). Word 0: block type Launch and mode
+ * Direct (bits 31:27 zero; the indirect forms set bit 27 or 28). Word 3: the
+ * program pointer's control word, 0x40000000 | VA[47:40]. Words 7-9: local
+ * sizes 1..0x7ff. The index of the first word that is not, else -1. */
+static int cdm_direct_launch_bad(const uint32_t w[10])
+{
+    if ((w[0] >> 27) != 0u)
+        return 0;
+    if ((w[3] & UINT32_C(0xbfffff00)) != 0u || (w[3] & UINT32_C(0x40000000)) == 0u)
+        return 3;
+    for (int i = 7; i < 10; i++)
+        if (w[i] == 0u || w[i] > 0x7ffu)
+            return i;
+    return -1;
+}
+
+/* N2, the KMD's tightening over Linux (which reads no stream word): exactly
+ * one direct launch, its barrier and the terminator (48 bytes), or a flush
+ * and the terminator (8 bytes). Links, indirect launches, unknown opcodes and
+ * missing terminators are refused before anything is published. */
+static int stream_words(struct agxw_g17_job *j, uint64_t base, uint64_t end, uint32_t *index,
+                        uint32_t *word)
+{
+    uint32_t w[AGXW_G17_JOB_COMPUTE_STREAM_DISPATCH / 4u];
+    const uint64_t bytes = end - base;
+    int bad = -1;
+
+    *index = 0;
+    *word = 0;
+    if (bytes != AGXW_G17_JOB_COMPUTE_STREAM_DISPATCH && bytes != AGXW_G17_JOB_COMPUTE_STREAM_FLUSH)
+        return AGXW_G17_JOB_COMPUTE_WORDS_SHAPE;
+    if (read_client(j, base, w, (uint32_t)bytes) != 0)
+        return AGXW_G17_JOB_COMPUTE_WORDS_UNREADABLE;
+    if (bytes == AGXW_G17_JOB_COMPUTE_STREAM_DISPATCH)
+    {
+        bad = cdm_direct_launch_bad(w);
+        if (bad < 0 && !cdm_barrier(w[10]))
+            bad = 10;
+        else if (bad < 0 && w[11] != CDM_TERMINATE)
+            bad = 11;
+    }
+    else if (!cdm_barrier(w[0]) && w[0] != CDM_SSTT_FLUSH)
+        bad = 0;
+    else if (w[1] != CDM_TERMINATE)
+        bad = 1;
+    if (bad < 0)
+        return 0;
+    *index = (uint32_t)bad;
+    *word = w[bad];
+    return AGXW_G17_JOB_COMPUTE_WORDS_BAD | bad;
+}
+
+/* drm.rs's compute path (agxw_g17_translate_compute: parse, prior,
+ * admission, translate) then the stream words. Reads only; `r` is the
+ * evidence (cleared first), `out` written only on success. */
+static int check_compute(struct agxw_g17_job *j, const void *payload, size_t bytes,
+                         struct agxw_g17_job_refusal *r, struct agxw_g17_translated_compute *out)
+{
+    struct compute_space s = {j, r};
+    const struct agxw_g17_translate_space space = {&s, compute_covers, USC_EXEC_BASE, DRIVER_BASE,
+                                                   USER_END};
+    struct agxw_g17_translated_compute t;
+    uint32_t step, index = 0, word = 0;
+    int status, result;
+
+    memset(r, 0, sizeof(*r));
+    status = agxw_g17_translate_compute((const uint8_t *)payload, bytes, NULL, &space, &t);
+    if (status == AGXW_G17_TRANSLATE_PAYLOAD_TRUNCATED || status == AGXW_G17_TRANSLATE_PAYLOAD_TAIL)
+        step = AGXW_G17_JOB_COMPUTE_STEP_PARSE, result = AGXW_G17_JOB_ERR_TRANSLATE;
+    else if (status == AGXW_G17_TRANSLATE_PRIOR_REFUSED)
+        step = AGXW_G17_JOB_COMPUTE_STEP_PRIOR, result = AGXW_G17_JOB_ERR_UNSUPPORTED;
+    else if (status == AGXW_G17_COMPUTE_PROFILE_REFUSED || status == AGXW_G17_COMPUTE_STREAM_REFUSED)
+        step = AGXW_G17_JOB_COMPUTE_STEP_ADMIT, result = AGXW_G17_JOB_ERR_UNSUPPORTED;
+    else if (status != 0)
+        step = AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE, result = AGXW_G17_JOB_ERR_TRANSLATE;
+    else if ((status = stream_words(j, t.control_stream_base, t.control_stream_end, &index,
+                                    &word)) != 0)
+    {
+        step = AGXW_G17_JOB_COMPUTE_STEP_WORDS;
+        result = status == AGXW_G17_JOB_COMPUTE_WORDS_UNREADABLE ? AGXW_G17_JOB_ERR_TRANSLATE
+                                                                 : AGXW_G17_JOB_ERR_UNSUPPORTED;
+    }
+    else
+    {
+        *out = t;
+        return 0;
+    }
+    agxw_g17_job_compute_evidence(j, payload, bytes, step, result, status, r);
+    if (step == AGXW_G17_JOB_COMPUTE_STEP_WORDS)
+    {
+        r->command[3] = (uint64_t)index * 4u;
+        r->command[4] = word;
+    }
+    return result;
+}
+
+int agxw_g17_job_check_compute(struct agxw_g17_job *j, const void *payload, size_t bytes)
+{
+    struct agxw_g17_translated_compute t;
+    int status;
+    if (j == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    memset(&j->refusal, 0, sizeof(j->refusal));
+    if (!j->published || j->faulted || j->vm == NULL)
+        return AGXW_G17_JOB_ERR_STATE;
+    status = check_compute(j, payload, bytes, &j->refusal, &t);
+    if (status == 0)
+        j->compute_command = t;
+    return status;
+}
+
+/* Outer consumers and producer [63:40], queue-12 counters [39:16] (low
+ * bytes), completion: submitted [15:12], completed [11:8], linked [7], stamp
+ * of the generation in flight [6], stamp bit 12 [5], installed [4], phase
+ * [3:0]. The failure detail of every compute fault (F106). */
+static uint64_t compute_progress(struct agxw_g17_job *j)
+{
+    struct agxw_g17_compute_registration reg;
+    struct agxw_g17_compute_completion c;
+    struct agxw_g17_compute_objects o;
+    uint32_t outer[3], counters[3];
+    uint64_t d = 0;
+    read_outer(j, outer);
+    for (unsigned i = 0; i < 3u; i++)
+        d |= (uint64_t)(outer[i] & 0xffu) << (56u - 8u * i);
+    compute_objects(j, &o);
+    if (o.descriptor == NULL || o.entry == NULL || o.signals == NULL || o.graph == NULL ||
+        o.list == NULL)
+        return d | (j->inflight_phase & 0xfu);
+    compute_registration(j, &reg);
+    agxw_g17_compute_counters(o.graph, counters);
+    agxw_g17_compute_read_completion(&o, j->boot->signalled, &c);
+    for (unsigned i = 0; i < 3u; i++)
+        d |= (uint64_t)(counters[i] & 0xffu) << (32u - 8u * i);
+    d |= (uint64_t)(c.submitted & 0xfu) << 12;
+    d |= (uint64_t)(c.completed & 0xfu) << 8;
+    d |= (uint64_t)(c.linked != 0u) << 7;
+    d |= (uint64_t)(c.stamp != 0u && c.stamp == j->inflight_generation * 0x100u) << 6;
+    d |= (uint64_t)((c.signalled[0] >> AGXW_G17_COMPUTE_QUEUE_ID) & 1u) << 5;
+    d |= (uint64_t)(agxw_g17_compute_installed(o.graph, &reg) != 0) << 4;
+    return d | (j->inflight_phase & 0xfu);
+}
+
+/* A refusal before any queue-12 write, with its evidence. */
+static int compute_refused(struct agxw_g17_job *j, const void *payload, size_t bytes, uint32_t step,
+                           int32_t status, int result)
+{
+    agxw_g17_job_compute_evidence(j, payload, bytes, step, result, status, &j->refusal);
+    return result;
+}
+
+/* Items 72-74 for a compute: fault (both CPUs stopped, everything kept), terminal. */
+static int compute_failed(struct agxw_g17_job *j, int status)
+{
+    fault(j);
+    j->inflight_generation = 0;
+    j->inflight_phase = AGXW_G17_JOB_PHASE_NONE;
+    return status;
+}
+
+/* F90: the five objects, before anything is mapped. A refusal keeps what was
+ * allocated (never freed) and the next attempt allocates only the rest; it
+ * leaves no failure in the trace (the session continues). */
+static int compute_allocate(struct agxw_g17_job *j)
+{
+    const uint32_t saved_stage = j->trace.failed_stage;
+    const int32_t saved_status = j->trace.status;
+    const uint64_t saved_detail = j->trace.detail;
+    int status = 0;
+    for (unsigned i = 0; i < 5u && status == 0; i++)
+    {
+        struct agxw_g17_job_memory *m = compute_memory(j, i);
+        if (m->cpu != NULL)
+            continue;
+        if ((status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, compute_object_bytes[i], m)) != 0)
+            memset(m, 0, sizeof(*m)); /* whatever came back is kept by the platform, unused */
+    }
+    j->trace.failed_stage = saved_stage;
+    j->trace.status = saved_status;
+    j->trace.detail = saved_detail;
+    return status;
+}
+
+/* F91: MappedObject::new_wc_at / map_alias_at for the five objects, every
+ * leaf verified, both aliases on the same pages, then the lower-root TLBI. */
+static int compute_map(struct agxw_g17_job *j)
+{
+    struct agxw_kernel_uat_mapper *kernel = &j->boot->mapper;
+    int status;
+    j->compute_owner = 1; /* from the first leaf on: one owner per boot */
+    if ((status = map_kernel(j, AGXW_G17_COMPUTE_DESC, &j->compute_descriptor, &prot_fw_priv_rw)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_DESC_LOW, &j->compute_descriptor, &prot_lower_rw)) != 0 ||
+        (status = same_backing(j, kernel, AGXW_G17_COMPUTE_DESC, kernel, AGXW_G17_COMPUTE_DESC_LOW,
+                               AGXW_G17_COMPUTE_DESCRIPTOR_OBJECT_BYTES)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_ENTRY, &j->compute_entry, &prot_fw_priv_rw)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_ENTRY_LOW, &j->compute_entry, &prot_lower_rw)) != 0 ||
+        (status = same_backing(j, kernel, AGXW_G17_COMPUTE_ENTRY, kernel, AGXW_G17_COMPUTE_ENTRY_LOW,
+                               AGXW_G17_COMPUTE_ENTRY_OBJECT_BYTES)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_SIGNALS, &j->compute_signals, &prot_fw_shared_rw)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_GRAPH, &j->compute_graph, &prot_fw_priv_rw)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_LIST, &j->compute_list, &prot_fw_shared_rw)) != 0)
+        return status;
+    agxw_g17_boot_invalidate(j->boot);
+    barrier(j);
+    return 0;
+}
+
+/* publish_record_range for queue 12 (F95, F96): one record at the shared
+ * outer head (every consumer there first), then the producer. It advances
+ * j->outer_head, which render's completion compares the consumers with. */
+static int publish_compute_record(struct agxw_g17_job *j, uint8_t dispatch, uint32_t generation)
+{
+    uint8_t *shared = cluster(j, AGXW_G17_SHARED_CLUSTER), *p = cluster(j, AGXW_G17_PRIVATE_CLUSTER);
+    uint8_t record[AGXW_G17_COMPUTE_OUTER_RECORD_BYTES];
+    const uint32_t index = j->outer_head;
+    uint32_t outer[3];
+    read_outer(j, outer);
+    if (index >= OUTER_RECORDS || !same3(outer, index))
+        return fail(j, AGXW_G17_JOB_ERR_BUSY, ((uint64_t)index << 32) | outer[0]);
+    if (agxw_g17_compute_outer_record(dispatch, generation, record) != 0)
+        return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0xc0e00000u | (generation & 0xffffu));
+    for (unsigned i = 0; i < OUTER_RECORD; i++)
+        put8(shared, OUTER_RING + (size_t)index * OUTER_RECORD + i, record[i]);
+    barrier(j);
+    put32(p, OUTER_STATE + 2u * OUTER_SPACING, (index + 1u) % OUTER_RECORDS);
+    j->outer_head = (index + 1u) % OUTER_RECORDS;
+    j->trace.outer_head = j->outer_head;
+    barrier(j);
+    return 0;
+}
+
+/* publish_dispatch (F97): the stale queue-12 notification cleared (render's
+ * bits 10/11 kept), the pointer head, the record, the graphics doorbell. */
+static int compute_dispatch(struct agxw_g17_job *j, uint32_t generation)
+{
+    struct agxw_g17_compute_registration reg;
+    int status;
+    enter(j, AGXW_G17_JOB_STAGE_COMPUTE_DISPATCH);
+    compute_registration(j, &reg);
+    j->boot->signalled[AGXW_G17_COMPUTE_QUEUE_ID / 64u] &=
+        ~(UINT64_C(1) << (AGXW_G17_COMPUTE_QUEUE_ID % 64u));
+    if (agxw_g17_compute_publish_dispatch(j->compute_graph.cpu, generation, &reg) != 0)
+        return fail(j, AGXW_G17_JOB_ERR_BUSY, compute_progress(j));
+    barrier(j);
+    if ((status = publish_compute_record(j, 1, generation)) != 0 || (status = doorbell(j)) != 0)
+        return status;
+    j->inflight_phase = AGXW_G17_JOB_PHASE_COMPUTE;
+    j->compute_polls = 0;
+    j->compute_since = now(j);
+    enter(j, AGXW_G17_JOB_STAGE_COMPUTE_POLL);
+    return 0;
+}
+
+int agxw_g17_job_submit_compute(struct agxw_g17_job *j, const void *payload, size_t bytes,
+                                uint64_t tag)
+{
+    struct agxw_g17_translated_compute t;
+    struct agxw_g17_compute_registration reg;
+    struct agxw_g17_compute_owner owner;
+    struct agxw_g17_compute_objects objects;
+    uint32_t generation = 0, counters[3];
+    int status, e;
+
+    if (j == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    memset(&j->refusal, 0, sizeof(j->refusal));
+    /* A live, published job with nothing in flight, in the VM TTBAT names (items 71, 79). */
+    if (!j->published || j->faulted || j->boot == NULL || !j->boot->running || j->boot->faulted ||
+        j->inflight_generation != 0u || (j->external_vm && !ttbat_names_vm(j)))
+        return AGXW_G17_JOB_ERR_STATE;
+    /* drm.rs, then the stream words: nothing written on refusal. */
+    if ((status = check_compute(j, payload, bytes, &j->refusal, &t)) != 0)
+        return status;
+    j->compute_command = t;
+    /* live_boot.rs:449-455, resources.rs:501-503 (F87). */
+    e = agxw_g17_compute_session_admit(
+        1u, (uint8_t)(j->boot->roles[0].crashed || j->boot->roles[1].crashed),
+        j->succeeded ? j->generation : 0u, j->compute_generation, (uint8_t)j->compute_owner,
+        j->outer_head, &generation);
+    if (e != 0)
+        return compute_refused(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_SESSION,
+                               AGXW_G17_JOB_COMPUTE_SESSION | e,
+                               e == AGXW_G17_COMPUTE_EBUSY ? AGXW_G17_JOB_ERR_BUSY
+                                                           : AGXW_G17_JOB_ERR_UNSUPPORTED);
+    /* The retired-graphics gate (F88): the render's every retirement condition. */
+    if (!retired(j, j->generation))
+        return AGXW_G17_JOB_ERR_BUSY;
+    compute_registration(j, &reg);
+    if (generation == 1u)
+    {
+        /* M5ApplicationCompute::new before its allocations (F89). */
+        if ((e = agxw_g17_compute_install_check(&t, &reg)) != 0)
+            return compute_refused(j, payload, bytes, AGXW_G17_JOB_COMPUTE_STEP_SESSION,
+                                   AGXW_G17_JOB_COMPUTE_INSTALL | e,
+                                   e == AGXW_G17_COMPUTE_EBUSY ? AGXW_G17_JOB_ERR_BUSY
+                                                               : AGXW_G17_JOB_ERR_UNSUPPORTED);
+        if ((status = compute_allocate(j)) != 0)
+            return status;
+    }
+    else
+    {
+        /* prepare_next_dispatch's own gate, read-only (F101). */
+        agxw_g17_compute_counters(j->compute_graph.cpu, counters);
+        if (!same3(counters, agxw_g17_compute_pointer_head(generation - 1u)) ||
+            !agxw_g17_compute_installed(j->compute_graph.cpu, &reg))
+            return AGXW_G17_JOB_ERR_BUSY;
+    }
+
+    /* From the first queue-12 write on, failures fault (device lost). */
+    compute_owner(j, &owner);
+    j->compute_submits++;
+    if (generation == 1u)
+    {
+        enter(j, AGXW_G17_JOB_STAGE_COMPUTE_INSTALL);
+        if ((status = compute_map(j)) != 0)
+            return compute_failed(j, status);
+        compute_objects(j, &objects);
+        if ((e = agxw_g17_compute_install_encode(&objects, &owner, &t)) != 0)
+            return compute_failed(j, fail(j, AGXW_G17_JOB_ERR_ENCODE, 0xc12e0000u | (uint32_t)e));
+        barrier(j);
+        /* publish_application_compute's owner gate (F94), then the install record. */
+        if (agxw_g17_compute_install_record_ready(objects.graph) != 0)
+            return compute_failed(j, fail(j, AGXW_G17_JOB_ERR_BUSY, compute_progress(j)));
+        if ((status = publish_compute_record(j, 0, 0)) != 0 || (status = doorbell(j)) != 0)
+            return compute_failed(j, status);
+        j->inflight_phase = AGXW_G17_JOB_PHASE_COMPUTE_INSTALL;
+        j->compute_polls = 0;
+        j->compute_since = now(j);
+        enter(j, AGXW_G17_JOB_STAGE_COMPUTE_INSTALL_POLL);
+    }
+    else
+    {
+        enter(j, AGXW_G17_JOB_STAGE_COMPUTE_DISPATCH);
+        compute_objects(j, &objects);
+        if ((e = agxw_g17_compute_stage_next(&objects, &owner, &t, generation, &reg)) != 0)
+            return compute_failed(
+                j, fail(j, e == AGXW_G17_COMPUTE_EBUSY ? AGXW_G17_JOB_ERR_BUSY : AGXW_G17_JOB_ERR_ENCODE,
+                        ((uint64_t)generation << 32) | 0xc5700000u | (uint32_t)e));
+        barrier(j);
+        if ((status = compute_dispatch(j, generation)) != 0)
+            return compute_failed(j, status);
+    }
+    j->inflight_generation = generation;
+    j->inflight_tag = tag;
+    j->inflight_polls = 0;
+    j->inflight_checked = 0;
+    return 0;
+}
+
+/* The phase's budget from its doorbell: the 24 MHz counter, else 1 ms per call. */
+static int compute_expired(const struct agxw_g17_job *j, uint32_t budget_ms)
+{
+    if (j->boot->ops.counter != NULL)
+        return now(j) - j->compute_since > (uint64_t)budget_ms * COUNTER_PER_MS;
+    return j->compute_polls > budget_ms;
+}
+
+/* live_boot.rs: the install retires on the outer consumers, counters [1, 1, 1]
+ * and installed() (F98), then the dispatch is published; the dispatch
+ * retires on the outer consumers and complete(g) (F99). */
+static int service_compute(struct agxw_g17_job *j, uint64_t *tag)
+{
+    const uint32_t generation = j->inflight_generation;
+    const int install = j->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL;
+    struct agxw_g17_compute_registration reg;
+    struct agxw_g17_compute_objects objects;
+    uint32_t outer[3], counters[3];
+    int status, done = 0;
+
+    j->inflight_polls++;
+    j->compute_polls++;
+    if ((status = agxw_g17_boot_poll(j->boot)) != 0)
+        return compute_failed(j, fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status));
+    read_outer(j, outer);
+    compute_registration(j, &reg);
+    compute_objects(j, &objects);
+    if (install)
+    {
+        agxw_g17_compute_counters(objects.graph, counters);
+        if (same3(outer, j->outer_head) && same3(counters, 1u) &&
+            agxw_g17_compute_installed(objects.graph, &reg))
+        {
+            j->compute_installed = 1;
+            if ((status = compute_dispatch(j, generation)) != 0)
+                return compute_failed(j, status);
+            return AGXW_G17_JOB_SERVICE_PENDING;
+        }
+    }
+    else
+    {
+        if (agxw_g17_compute_complete(&objects, j->boot->signalled, generation, &done) != 0)
+            return compute_failed(j, fail(j, AGXW_G17_JOB_ERR_STATE, generation));
+        if (same3(outer, j->outer_head) && done)
+        {
+            j->compute_generation = generation;
+            j->compute_retired++;
+            enter(j, AGXW_G17_JOB_STAGE_COMPUTE_DONE);
+            *tag = j->inflight_tag;
+            j->inflight_generation = 0;
+            j->inflight_phase = AGXW_G17_JOB_PHASE_NONE;
+            return AGXW_G17_JOB_SERVICE_RETIRED;
+        }
+    }
+    if (compute_expired(j, install ? AGXW_G17_JOB_COMPUTE_INSTALL_MS : AGXW_G17_JOB_COMPUTE_DISPATCH_MS))
+        return compute_failed(j, fail(j, AGXW_G17_JOB_ERR_TIMEOUT, compute_progress(j)));
+    return AGXW_G17_JOB_SERVICE_PENDING;
+}
+
 int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
 {
     const uint32_t generation = j ? j->inflight_generation : 0u;
@@ -2140,6 +2695,9 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
         return AGXW_G17_JOB_ERR_STATE;
     if (generation == 0u)
         return AGXW_G17_JOB_SERVICE_IDLE;
+    if (j->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
+        j->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE)
+        return service_compute(j, tag);
     g = inflight(j);
     /* Item 74: bounded (generation 1 as draw_poll did), servicing the firmware every call. */
     if (++j->inflight_polls > (generation == 1u ? DRAW_POLLS : NEXT_POLLS))
@@ -2250,6 +2808,26 @@ void agxw_g17_job_stall_progress(struct agxw_g17_job *j, int snapshot_trace,
     out->linked = get32(j->graph.cpu, SCHEDULER + 0x94u);
     out->ta_end = get64(j->graph.cpu, TIMESTAMPS + 8u);
     out->signalled = j->boot->signalled[0];
+    if ((j->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
+         j->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE) &&
+        j->compute_descriptor.cpu != NULL && j->compute_signals.cpu != NULL &&
+        j->compute_list.cpu != NULL && j->compute_graph.cpu != NULL && j->compute_entry.cpu != NULL)
+    {
+        /* F105: a compute in flight (phase 3 in the 2-bit stall field): the
+         * render heads stay those of its last retired generation; the stamp
+         * and scheduler words are queue 12's. */
+        struct agxw_g17_compute_objects o;
+        struct agxw_g17_compute_completion c;
+        compute_objects(j, &o);
+        agxw_g17_compute_read_completion(&o, j->boot->signalled, &c);
+        out->inner_head = agxw_g17_graphics_pointer_head(j->generation);
+        out->submitted = c.submitted;
+        out->ta_stamp = c.stamp;
+        out->fragment_stamp = 0;
+        out->completed = c.completed;
+        out->linked = c.linked;
+        out->ta_end = 0;
+    }
     barrier(j);
     if (snapshot_trace)
     {

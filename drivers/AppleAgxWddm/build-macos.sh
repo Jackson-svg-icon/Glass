@@ -165,6 +165,7 @@ sources=(
     "$driver_dir/core/agxw_g17_bundle.c"
     "$driver_dir/core/agxw_g17_job.c"
     "$driver_dir/core/agxw_g17_translate.c"
+    "$driver_dir/core/agxw_g17_compute.c"
     "$driver_dir/core/agxw_g17_refusal.c"
     "$driver_dir/core/agxw_g17_params.c"
     "$driver_dir/core/agxw_g17_pmc.c"

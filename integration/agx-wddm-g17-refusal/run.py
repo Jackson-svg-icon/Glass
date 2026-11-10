@@ -46,7 +46,7 @@ BOOT_REPLAY = ROOT / "integration/agx-wddm-g17-boot/replay.c"
 PRIVATE_BUNDLE = Path("/Volumes/Untitled/aurora-silicon/j813/j813-linux/artifacts/gpu/"
                       "m5-25g76-graphics.bin")
 CORE_SOURCES = [CORE / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm",
-                                                    "bundle", "translate", "refusal")] + \
+                                                    "bundle", "translate", "refusal", "compute")] + \
     [CORE / "agxw_kernel_uat.c", UAT / "agx_uat.c"]
 EXPECTED_CASES = ["refused_translator", "state_refusal_no_evidence", "refused_mismatch",
                   "second_refusal", "storm", "accepted_after_refusals", "accepted", "over_cap",

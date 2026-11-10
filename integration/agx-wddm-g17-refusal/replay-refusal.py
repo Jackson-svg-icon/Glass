@@ -47,7 +47,7 @@ MAGIC = (0x46373147).to_bytes(4, "little")
 SIZE = 0x110 + 4096
 SOURCES = [HERE / "replay-refusal.c"] + \
     [CORE / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm", "bundle",
-                                         "translate", "refusal")] + \
+                                         "translate", "refusal", "compute")] + \
     [CORE / "agxw_kernel_uat.c", UAT / "agx_uat.c"]
 
 

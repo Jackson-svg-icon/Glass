@@ -197,7 +197,8 @@ def main():
     uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
     kmd = ROOT / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
     boot_model = ROOT / "integration/agx-wddm-g17-boot/replay.c"
-    c_sources = [core / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm", "bundle", "translate")]
+    c_sources = [core / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "render", "sksm", "bundle", "translate",
+                                                          "compute")]
     c_sources += [core / "agxw_kernel_uat.c", uat / "agx_uat.c"]
     hashed = [HERE / "replay.c", HERE / "bundle-check.c", HERE / "run.py", HERE / "README.md",
               HERE / "FAILURE-MODEL.md", HERE / "stage1.c", LINUX_DESCRIPTORS, boot_model,

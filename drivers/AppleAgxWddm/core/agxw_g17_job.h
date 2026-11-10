@@ -32,6 +32,7 @@
 #include <stdint.h>
 #include "agxw_g17_boot.h"
 #include "agxw_g17_bundle.h"
+#include "agxw_g17_compute.h"
 #include "agxw_g17_render.h"
 #include "agxw_g17_translate.h"
 #include "agxw_g17_uapi.h"
@@ -82,6 +83,12 @@ struct agxw_g17_job_ops {
      * long (at most AGXW_G17_JOB_SPLIT_MAX_US) for the firmware's TA
      * bookkeeping, then publishes the fragment record. */
     uint32_t split_delay_us;
+    /* 0.19.20.0 (FAILURE-MODES-g17-compute.md N2): copy `bytes` (1..48) of
+     * client memory at `physical`, all inside one 16 KiB page, into `out`;
+     * 0 on success. The compute check reads the stream words through it, at
+     * the PAs the job's VM translates them to. NULL: every compute is
+     * refused (step WORDS, AGXW_G17_JOB_COMPUTE_WORDS_UNREADABLE). */
+    int (*read_physical)(void *context, uint64_t physical, void *out, uint32_t bytes);
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u
 /* Item 87: allocate only ever returns memory that is already zero and was
@@ -127,7 +134,13 @@ enum agxw_g17_job_stage {
     AGXW_G17_JOB_STAGE_DRAW_POLL,
     AGXW_G17_JOB_STAGE_READBACK,
     AGXW_G17_JOB_STAGE_ORACLE,
-    AGXW_G17_JOB_STAGE_DONE
+    AGXW_G17_JOB_STAGE_DONE,
+    /* 0.19.20.0: a compute (queue 12) on the retained job, after a render. */
+    AGXW_G17_JOB_STAGE_COMPUTE_INSTALL,      /* 22: queue-12 objects, install record, doorbell */
+    AGXW_G17_JOB_STAGE_COMPUTE_INSTALL_POLL, /* 23: up to 1 s */
+    AGXW_G17_JOB_STAGE_COMPUTE_DISPATCH,     /* 24: stage, dispatch record, doorbell */
+    AGXW_G17_JOB_STAGE_COMPUTE_POLL,         /* 25: up to 10 s */
+    AGXW_G17_JOB_STAGE_COMPUTE_DONE          /* 26 */
 };
 
 enum agxw_g17_job_result {
@@ -143,7 +156,11 @@ enum agxw_g17_job_result {
     AGXW_G17_JOB_ERR_TIMEOUT = -9,
     AGXW_G17_JOB_ERR_FIRMWARE = -10, /* poll/send error; detail = boot status */
     AGXW_G17_JOB_ERR_ORACLE = -11,
-    AGXW_G17_JOB_ERR_OUTPUT_HASH = -12
+    AGXW_G17_JOB_ERR_OUTPUT_HASH = -12,
+    /* 0.19.20.0: a compute refused in the ENOTSUPP class (prior, profile,
+     * stream length or words, session): Mesa drops the batch, the session
+     * continues. Nothing written. */
+    AGXW_G17_JOB_ERR_UNSUPPORTED = -13
 };
 
 /* User-VM placements, in this order in agxw_g17_job_trace.placements. */
@@ -358,6 +375,36 @@ enum agxw_g17_job_mismatch {
  * +0x1fb0 is forced to 8 bytes per sample, tib 4's value. The refusal's
  * evidence is mismatch TIB_BLOCKS with both values and compared 0. */
 #define AGXW_G17_JOB_TIB_BLOCKS_MAX 4u
+/* 0.19.20.0 (FAILURE-MODES-g17-compute.md N): a compute refusal's evidence has
+ * job_check AGXW_G17_JOB_CHECK_COMPUTE and one of these in detail.step (the
+ * render translator's steps are 0..6). command[] = stream base, stream end,
+ * flags | sampler_count << 32, the refused word's byte offset (framing: vdm |
+ * cdm << 16 | size << 32), the refused word; retained[] = last retired render
+ * generation, last retired compute generation, outer head, queue-12 owner, 0;
+ * compared 0; the covers() fields as for render. */
+#define AGXW_G17_JOB_CHECK_COMPUTE 6u
+enum agxw_g17_job_compute_step {
+    AGXW_G17_JOB_COMPUTE_STEP_PARSE = 8,      /* agxw_g17_parse_compute_command: EINVAL */
+    AGXW_G17_JOB_COMPUTE_STEP_PRIOR = 9,      /* nonzero prior_vdm / prior_cdm: ENOTSUPP */
+    AGXW_G17_JOB_COMPUTE_STEP_ADMIT = 10,     /* drm.rs: profile, stream > 48: ENOTSUPP */
+    AGXW_G17_JOB_COMPUTE_STEP_TRANSLATE = 11, /* translate_compute_command: EINVAL */
+    AGXW_G17_JOB_COMPUTE_STEP_WORDS = 12,     /* the KMD's stream-word check: ENOTSUPP */
+    AGXW_G17_JOB_COMPUTE_STEP_SESSION = 13,   /* session gate, queue-12 install check */
+    AGXW_G17_JOB_COMPUTE_STEP_FRAMING = 14,   /* miniport: header size or barriers: EINVAL */
+    AGXW_G17_JOB_COMPUTE_STEP_NO_RENDER = 15  /* miniport: no render job yet: ENOTSUPP */
+};
+/* translate_status of the KMD's own compute checks (otherwise the port's). */
+#define AGXW_G17_JOB_COMPUTE_WORDS_SHAPE 0x4000      /* stream neither 48 nor 8 bytes */
+#define AGXW_G17_JOB_COMPUTE_WORDS_BAD 0x4100        /* | index of the first word not the shape's */
+#define AGXW_G17_JOB_COMPUTE_WORDS_UNREADABLE 0x4200 /* EINVAL class */
+#define AGXW_G17_JOB_COMPUTE_SESSION 0x5000          /* | agxw_g17_compute_session_admit's errno */
+#define AGXW_G17_JOB_COMPUTE_INSTALL 0x5100          /* | agxw_g17_compute_install_check's errno */
+#define AGXW_G17_JOB_COMPUTE_FRAMING_SIZE 0x6001     /* miniport; barriers: BARRIER_FUTURE */
+#define AGXW_G17_JOB_COMPUTE_NO_RENDER 0x7000        /* miniport */
+/* The admitted stream shapes (N2): one direct launch, its barrier and the
+ * terminator; or a flush and the terminator. */
+#define AGXW_G17_JOB_COMPUTE_STREAM_DISPATCH 48u
+#define AGXW_G17_JOB_COMPUTE_STREAM_FLUSH 8u
 struct agxw_g17_job_refusal {
     int32_t status;           /* 0, or AGXW_G17_JOB_ERR_TRANSLATE: the check refused */
     int32_t translate_status; /* agxw_g17_translate_render's (0: it accepted) */
@@ -444,13 +491,36 @@ struct agxw_g17_job {
     struct agxw_g17_job_refusal refusal;
     int (*vm_covers)(void *context, uint64_t va, uint64_t size, int write);
     void *vm_covers_context;
+    /* 0.19.20.0 (FAILURE-MODES-g17-compute.md N3): queue 12, built at the
+     * first compute after a retired render and kept until reboot: descriptor
+     * (with the DESC_LOW alias), entry ring (ENTRY_LOW alias), signals, graph
+     * and list at the agxw_g17_compute.h VAs. A compute in flight uses
+     * inflight_generation (its compute generation), inflight_tag and the
+     * COMPUTE phases, so nothing else publishes or hands the job off. */
+    struct agxw_g17_job_memory compute_descriptor, compute_entry, compute_signals, compute_graph,
+        compute_list;
+    struct agxw_g17_translated_compute compute_command; /* the last command the check admitted */
+    uint32_t compute_generation; /* last retired compute generation (0 = none) */
+    uint32_t compute_owner;      /* 1 from the first queue-12 mapping on (one owner per boot) */
+    uint32_t compute_installed;  /* 1 once the install retired */
+    uint32_t compute_polls;      /* service calls in the compute phase in flight */
+    uint64_t compute_since;      /* ops counter at that phase's doorbell */
+    uint32_t compute_submits;    /* computes published */
+    uint32_t compute_retired;    /* computes retired */
 };
 
 enum agxw_g17_job_phase {
     AGXW_G17_JOB_PHASE_NONE = 0,
     AGXW_G17_JOB_PHASE_TA = 1,  /* split: only the TA record is published */
-    AGXW_G17_JOB_PHASE_DRAW = 2 /* both records published */
+    AGXW_G17_JOB_PHASE_DRAW = 2, /* both records published */
+    /* 0.19.20.0: a compute (inflight_generation is then the compute generation). */
+    AGXW_G17_JOB_PHASE_COMPUTE_INSTALL = 3, /* queue 12's install record published */
+    AGXW_G17_JOB_PHASE_COMPUTE = 4          /* a dispatch record published */
 };
+/* live_boot.rs budgets, from the phase's doorbell (24 MHz counter; 1 ms per
+ * service call when the platform has none). */
+#define AGXW_G17_JOB_COMPUTE_INSTALL_MS AGXW_G17_COMPUTE_INSTALL_BUDGET_MS
+#define AGXW_G17_JOB_COMPUTE_DISPATCH_MS AGXW_G17_COMPUTE_DISPATCH_BUDGET_MS
 
 /* agxw_g17_job_service results (negative = agxw_g17_job_result failure). */
 enum agxw_g17_job_service_result {
@@ -628,9 +698,39 @@ int agxw_g17_job_check_command(struct agxw_g17_job *job, const void *command, si
                                int compare,
                                int (*vm_covers)(void *context, uint64_t va, uint64_t size, int write),
                                void *vm_context, struct agxw_g17_job_refusal *refusal);
+/* 0.19.20.0 (FAILURE-MODES-g17-compute.md N2, N3): the compute check alone,
+ * as agxw_g17_job_submit_compute runs it first: agxw_g17_translate_compute
+ * (parse, prior, admission, translate) against the job's VM through
+ * translate_covers, then the stream words. Reads the VM and the stream only;
+ * fills job->refusal (cleared first) and, on success, job->compute_command.
+ * The miniport runs it at SubmitCommandVirtual, before the submit queues.
+ * Returns 0, ERR_UNSUPPORTED, ERR_TRANSLATE, or ERR_STATE (no live job). */
+int agxw_g17_job_check_compute(struct agxw_g17_job *job, const void *payload, size_t bytes);
+/* The compute evidence's common fields (job may be NULL: compute before any
+ * render job): status, translate_status, job_check, step, the payload's
+ * command[0..2] and retained[0..3] (see AGXW_G17_JOB_CHECK_COMPUTE). The
+ * covers() fields and command[3..4] are left to the caller. Pure. */
+void agxw_g17_job_compute_evidence(const struct agxw_g17_job *job, const void *payload,
+                                   size_t bytes, uint32_t step, int32_t result, int32_t status,
+                                   struct agxw_g17_job_refusal *out);
+/* 0.19.20.0: publish one compute (one drm_asahi_cmd_compute payload) on the
+ * retained job, after a retired render, and return without waiting;
+ * agxw_g17_job_service retires it (*tag) or faults. The first one builds
+ * queue 12 (five objects mapped once, the install record); service then
+ * publishes generation 1's dispatch when the install retired. Refusals write
+ * nothing firmware-visible: ERR_STATE (no live job, something in flight, the
+ * VM not published), the check's (job->refusal filled), ERR_BUSY (the last
+ * render or queue 12 not retired, queue 12 owned by someone else),
+ * ERR_UNSUPPORTED (the session gate), ERR_ALLOCATION (queue-12 memory: what
+ * was allocated is kept for the next attempt). Any failure from the first
+ * queue-12 mapping or write on faults the session (device lost). */
+int agxw_g17_job_submit_compute(struct agxw_g17_job *job, const void *payload, size_t bytes,
+                                uint64_t tag);
 /* One bounded step for the generation in flight: services the firmware,
  * publishes a split generation's fragment record once its TA retired, and
- * reports retirement (*tag) or a failure (faulted, terminal). */
+ * reports retirement (*tag) or a failure (faulted, terminal). A compute: the
+ * install (1 s) then the dispatch (10 s), each from its doorbell; a timeout
+ * or a firmware error faults (device lost). */
 int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag);
 /* Item 88 (render-start FAILURE-MODEL.md A9): how far the generation in
  * flight (else the last retired one) got, from the shared words service

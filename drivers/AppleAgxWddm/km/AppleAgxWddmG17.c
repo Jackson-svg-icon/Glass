@@ -1234,7 +1234,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         {
             struct agxw_g17_job_ops jobOps = {p, AgxwG17JobAllocate,
                                               p->job_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u,
-                                              p->job_split_us};
+                                              p->job_split_us,
+                                              NULL /* the boot's triangle runs no compute */};
             struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
             /* PMC items 1-7: capture always; raise only when asked, for the jobs. */
             agxw_g17_pmc_init(&p->pmc, (p->pmc_windows[0] && p->pmc_windows[1]) ? &pmcOps : NULL);
