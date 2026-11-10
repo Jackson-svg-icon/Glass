@@ -80,8 +80,23 @@ struct jknobs
         wrong_stamps, linked_stuck, list_not_empty, fragment_stuck, wrong_pixels, off_by_one,
         table_fail, pb_slot_busy, alloc_fail_at, many_traces, recovery_next,
         /* Items 64-70: split publication; the TA never retires; recovery while waiting. */
-        split, split_ta_never, split_recovery_wait;
+        split, split_ta_never, split_recovery_wait,
+        /* 0.19.20.0 (queue 12): the install never completes; a dispatch never
+         * completes; one completes without its type-1 report (no bit 12); a
+         * recovery report at a dispatch; the platform cannot read client
+         * memory (the job's read_physical fails). */
+        compute_install_never, compute_never, compute_no_report, compute_recovery, read_fail;
 };
+/* 0.19.20.0: what a dispatch does to client memory, keyed by its program VA
+ * (the model runs no shader): fill `bytes` at `dst` with `value`, or copy
+ * `bytes` from `src` to `dst`, through TTBAT[ctx]. */
+struct xeffect
+{
+    uint64_t pipeline, dst, src, bytes;
+    uint32_t value;
+    int copy;
+};
+#define X_EFFECTS 8
 #define X_TIB_GENERATIONS 8u /* stage 1: draw doorbells whose descriptors are kept */
 static struct
 {
@@ -127,6 +142,17 @@ static struct
     int tib_ok[X_TIB_GENERATIONS + 1], rest_ok[X_TIB_GENERATIONS + 1];
     uint8_t ta_at[X_TIB_GENERATIONS + 1][0x9c0];
     uint8_t fragment_at[X_TIB_GENERATIONS + 1][0x2240];
+    /* 0.19.20.0 (FAILURE-MODES-g17-compute.md N): queue 12. Doorbells naming
+     * queue 12, outer records it consumed (render's record arithmetic shifts
+     * by them), the dispatch in flight, the stream the test says the next one
+     * names, and the dispatch effects. */
+    int compute_doorbells, compute_installed, compute_install_countdown, compute_countdown;
+    int compute_ran, compute_shape_ok, compute_objects_ok, compute_reads;
+    uint32_t compute_generation, outer_shift;
+    uint64_t compute_base, compute_end, compute_pipeline;
+    uint64_t stream_base[64], stream_end[64]; /* per compute generation (% 64); 0: compute_base/end */
+    struct xeffect effects[X_EFFECTS];
+    int effect_count, effects_run;
 } jm;
 
 static void expect(int ok, const char *fmt, ...)
@@ -1064,14 +1090,15 @@ static void tib_at_doorbell(uint32_t gen, const uint8_t *g)
 #define X_TA_END UINT64_C(0x34570aacb)
 static void fw_split_ta(uint32_t gen)
 {
-    const uint32_t head = 1u + 3u * gen, prev = 1u + 3u * (gen - 1u), producer = (2u * gen + 1u) % 256u;
+    const uint32_t head = 1u + 3u * gen, prev = 1u + 3u * (gen - 1u),
+                   producer = (2u * gen + 1u + jm.outer_shift) % 256u;
     uint8_t r[24], w[24] = {0};
     expect(pointer_word(0, 0x40) == head && pointer_word(1, 0x40) == prev && outer_word(2) == producer,
            "split generation %u TA doorbell: queue 10 head %u, queue 11 head still %u, producer %u (item 64)",
            gen, head, prev, producer);
     st64(w, 8, X_QUEUE_HIGH + (uint64_t)10 * 0xc0), st32(w, 16, 2);
     w[20] = (uint8_t)head, w[21] = (uint8_t)(head >> 8), w[22] = 10, w[23] = 1;
-    expect(xread(0, X_RING + (uint64_t)((2u * gen) % 256u) * 24, r, 24) == 0 && !memcmp(r, w, 24),
+    expect(xread(0, X_RING + (uint64_t)((2u * gen + jm.outer_shift) % 256u) * 24, r, 24) == 0 && !memcmp(r, w, 24),
            "split generation %u: the TA record equals the paired one (item 67)", gen);
     expect(k64(X_JOB_HIGH + 0x38000) == 0 && k64(X_JOB_HIGH + 0x38008) == 0,
            "split generation %u: TA timestamps zero at its doorbell (item 70)", gen);
@@ -1088,7 +1115,7 @@ static void fw_split_ta(uint32_t gen)
  * the firmware writes both stamps only with the pair (fw_stamp_pair). */
 static void fw_split_ta_done(void)
 {
-    const uint32_t gen = jm.generation, producer = (2u * gen + 1u) % 256u, head = 1u + 3u * gen;
+    const uint32_t gen = jm.generation, producer = (2u * gen + 1u + jm.outer_shift) % 256u, head = 1u + 3u * gen;
     if (jm.k.split_recovery_wait)
     {
         report(0, 0, 4);
@@ -1124,8 +1151,9 @@ static void fw_check_next(uint32_t gen)
     static uint8_t g[0x8000];
     int ok = 1, a5 = 1;
     expect(pointer_word(0, 0x40) == head && pointer_word(1, 0x40) == head &&
-               outer_word(2) == (2u + 2u * gen) % 256u,
-           "generation %u doorbell: pointer heads %u, CL_2 producer %u", gen, head, (2u + 2u * gen) % 256u);
+               outer_word(2) == (2u + 2u * gen + jm.outer_shift) % 256u,
+           "generation %u doorbell: pointer heads %u, CL_2 producer %u", gen, head,
+           (2u + 2u * gen + jm.outer_shift) % 256u);
     for (int s = 0; s < 2; s++)
     {
         uint8_t r[24], w[24] = {0}, kick[AGXW_G17_SKSM_ADD_KICKS_BYTES], have[AGXW_G17_SKSM_ADD_KICKS_BYTES];
@@ -1133,7 +1161,7 @@ static void fw_check_next(uint32_t gen)
                             X_QUEUE_HIGH + cfg[s] + 0x200};
         st64(w, 8, X_QUEUE_HIGH + (uint64_t)(10 + s) * 0xc0), st32(w, 16, 2);
         w[20] = (uint8_t)head, w[21] = (uint8_t)(head >> 8), w[22] = (uint8_t)(10 + s), w[23] = 1;
-        ok &= xread(0, X_RING + (uint64_t)((2u * gen + (uint32_t)s) % 256u) * 24, r, 24) == 0 &&
+        ok &= xread(0, X_RING + (uint64_t)((2u * gen + (uint32_t)s + jm.outer_shift) % 256u) * 24, r, 24) == 0 &&
               !memcmp(r, w, 24);
         for (uint32_t i = 0; i < 3; i++)
         {
@@ -1249,7 +1277,8 @@ static void fw_stamp_pair(void)
 static void fw_draw_complete(void)
 {
     const uint32_t gen = jm.generation ? jm.generation : 1u;
-    const uint32_t head = 1u + 3u * gen, outer = (2u + 2u * gen) % 256u;
+    /* 0.19.20.0: compute records consumed in between shift render's ring position. */
+    const uint32_t head = 1u + 3u * gen, outer = (2u + 2u * gen + jm.outer_shift) % 256u;
     if (jm.k.recovery_draw || (jm.k.recovery_next && gen >= 2u) || jm.state_broken)
     {
         report(0, 0, 4);
@@ -1294,6 +1323,248 @@ static void fw_draw_complete(void)
     jm.completed = 1;
 }
 
+/* ---- Firmware: queue 12 (0.19.20.0, FAILURE-MODES-g17-compute.md N) ---------------------- */
+/* Install and dispatch as m5/live_boot.rs drives them. At each doorbell the
+ * model reads the five queue-12 objects through TTBAT[0] and requires them to
+ * equal its own expectation, byte for byte: zero objects plus the port's
+ * install encoding for the job's owner and the stream the test named, then
+ * at every later doorbell its copy of what it last accepted (with its own
+ * firmware writes) plus prepare_next_dispatch and publish_dispatch for that
+ * generation. So the job core wrote exactly those bytes, nothing else. */
+#define XC_OBJECTS 5
+#define XC_MAX 0x20000u
+static const uint64_t xc_va[XC_OBJECTS] = {AGXW_G17_COMPUTE_DESC, AGXW_G17_COMPUTE_ENTRY,
+                                           AGXW_G17_COMPUTE_SIGNALS, AGXW_G17_COMPUTE_GRAPH,
+                                           AGXW_G17_COMPUTE_LIST};
+static const uint32_t xc_bytes[XC_OBJECTS] = {0x10000u, 0x20000u, 0x4000u, 0x10000u, 0x4000u};
+static uint8_t xc_have[XC_OBJECTS][XC_MAX], xc_want[XC_OBJECTS][XC_MAX];
+
+static void xc_objects(uint8_t (*b)[XC_MAX], struct agxw_g17_compute_objects *o)
+{
+    o->descriptor = b[0], o->entry = b[1], o->signals = b[2], o->graph = b[3], o->list = b[4];
+}
+static int xc_read(uint8_t (*b)[XC_MAX])
+{
+    for (int i = 0; i < XC_OBJECTS; i++)
+        if (xread(0, xc_va[i], b[i], xc_bytes[i]) != 0)
+            return -1;
+    return 0;
+}
+static int xc_matches_want(void)
+{
+    if (xc_read(xc_have) != 0)
+        return 0;
+    for (int i = 0; i < XC_OBJECTS; i++)
+        if (memcmp(xc_have[i], xc_want[i], xc_bytes[i]) != 0)
+            return 0;
+    return 1;
+}
+static void xc_owner(struct agxw_g17_compute_owner *o)
+{
+    o->storage = X_COMPUTE, o->context_id = X_CTX, o->usc_control = X_JOB_HIGH + 0x1c000;
+}
+/* The stream the test says compute generation `gen` names. */
+static uint64_t xc_base(uint32_t gen)
+{
+    return jm.stream_base[gen % 64u] != 0u ? jm.stream_base[gen % 64u] : jm.compute_base;
+}
+static uint64_t xc_end(uint32_t gen)
+{
+    return jm.stream_base[gen % 64u] != 0u ? jm.stream_end[gen % 64u] : jm.compute_end;
+}
+static void xc_command(struct agxw_g17_translated_compute *t, uint32_t gen)
+{
+    memset(t, 0, sizeof(*t));
+    t->usc_exec_base = UINT64_C(0x10000000000);
+    t->control_stream_base = xc_base(gen);
+    t->control_stream_end = xc_end(gen);
+    t->control_stream_terminator = xc_end(gen) - 4u;
+}
+static const uint64_t xc_slots[5] = {1, AGXW_G17_COMPUTE_ENTRY, AGXW_G17_COMPUTE_ENTRY_LOW,
+                                     UINT64_C(4) << 32, 2};
+static void xc_registration(struct agxw_g17_compute_registration *r)
+{
+    memcpy(r->slot, xc_slots, sizeof(r->slot));
+    r->scheduler = AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_CONTROL;
+}
+
+static void fw_compute_install_check(void)
+{
+    struct agxw_g17_compute_objects want;
+    struct agxw_g17_compute_owner owner;
+    struct agxw_g17_translated_compute t;
+    memset(xc_want, 0, sizeof(xc_want));
+    xc_objects(xc_want, &want);
+    xc_owner(&owner);
+    xc_command(&t, 1);
+    expect(agxw_g17_compute_install_encode(&want, &owner, &t) == 0 && xc_matches_want(),
+           "compute install doorbell: the five queue-12 objects equal the port's install encoding for owner "
+           "{0x1000650000, context 5, JOB_HIGH + 0x1c000} and stream [%llx, %llx) (F93, F94)",
+           (unsigned long long)xc_base(1), (unsigned long long)xc_end(1));
+    expect(leaves(0, AGXW_G17_COMPUTE_DESC, 4, X_LEAF_PRIV) && leaves(0, AGXW_G17_COMPUTE_ENTRY, 8, X_LEAF_PRIV) &&
+               leaves(0, AGXW_G17_COMPUTE_GRAPH, 4, X_LEAF_PRIV) &&
+               leaves(0, AGXW_G17_COMPUTE_SIGNALS, 1, X_LEAF_SHARED) &&
+               leaves(0, AGXW_G17_COMPUTE_LIST, 1, X_LEAF_SHARED) &&
+               leaves(0, AGXW_G17_COMPUTE_DESC_LOW, 4, X_LEAF_RW) &&
+               leaves(0, AGXW_G17_COMPUTE_ENTRY_LOW, 8, X_LEAF_RW) &&
+               same_pa(0, AGXW_G17_COMPUTE_DESC, 0, AGXW_G17_COMPUTE_DESC_LOW, 4) &&
+               same_pa(0, AGXW_G17_COMPUTE_ENTRY, 0, AGXW_G17_COMPUTE_ENTRY_LOW, 8) &&
+               unmapped(0, AGXW_G17_COMPUTE_DESC + 0x10000u + 0x4000u),
+           "compute install doorbell: DESC/ENTRY/GRAPH FW_PRIV_RW, SIGNALS/LIST FW_SHARED_RW, DESC_LOW/ENTRY_LOW "
+           "GPU_SHARED_RW on the same pages (F91)");
+}
+
+/* The stream the descriptor names, read the way the firmware would: the CDM
+ * base register (0x1a420) and terminator (+0xee0) of the descriptor, the
+ * words through TTBAT[context]. Only the KMD's two admitted shapes may
+ * arrive (N2); a launch's program VA selects the dispatch's effect. */
+static void fw_compute_stream(uint32_t gen)
+{
+    const uint32_t number = k32(AGXW_G17_COMPUTE_DESC + 0x4cu), ctx = k32(AGXW_G17_COMPUTE_DESC + 0x0cu);
+    const uint64_t base = k64(AGXW_G17_COMPUTE_DESC + 0x50u), term = k64(AGXW_G17_COMPUTE_DESC + 0xee0u);
+    uint32_t w[12] = {0};
+    int ok = number == 0x1a420u && ctx == X_CTX && base == xc_base(gen) && term == xc_end(gen) - 4u &&
+             (term - base == 44u || term - base == 4u) &&
+             xread((int)ctx, base, w, (size_t)(term - base) + 4u) == 0;
+    jm.compute_pipeline = 0;
+    if (ok && term - base == 44u)
+    {
+        ok = (w[0] >> 27) == 0u && (w[3] & 0xbfffff00u) == 0u && (w[3] & 0x40000000u) != 0u &&
+             (w[10] & ~0x1c1eu) == 0x60000160u && w[11] == 0x40000000u;
+        jm.compute_pipeline = ((uint64_t)(w[1] >> 22) << 38) | ((uint64_t)w[2] << 6);
+    }
+    else if (ok)
+        ok = ((w[0] & ~0x1c1eu) == 0x60000160u || w[0] == 0x60024102u) && w[1] == 0x40000000u;
+    jm.compute_shape_ok += ok;
+    expect(ok, "compute dispatch %u: the descriptor names the stream through context 5 and it is one of the two "
+               "admitted shapes (N2): CDM base %llx, terminator %llx", gen, (unsigned long long)base,
+           (unsigned long long)term);
+}
+
+static void fw_compute_doorbell(void)
+{
+    const uint32_t producer = outer_word(2), index = (producer + 255u) % 256u;
+    struct agxw_g17_compute_registration reg;
+    struct agxw_g17_compute_owner owner;
+    struct agxw_g17_compute_objects want;
+    struct agxw_g17_translated_compute t;
+    uint8_t r[24], w[24];
+    uint32_t gen;
+    jm.compute_doorbells++;
+    expect(xread(0, X_RING + (uint64_t)index * 24, r, 24) == 0 && outer_word(0) == index && outer_word(1) == index,
+           "compute doorbell %d: the consumers stand at its record %u, nothing earlier outstanding (F74, F95)",
+           jm.compute_doorbells, index);
+    expect(jm.completed && jm.draw_countdown == 0 && jm.compute_countdown == 0 && jm.compute_install_countdown == 0,
+           "compute doorbell %d: no render or compute in flight (F74)", jm.compute_doorbells);
+    if (!jm.compute_installed)
+    {
+        expect(agxw_g17_compute_outer_record(0, 0, w) == 0 && !memcmp(r, w, 24),
+               "compute install doorbell: the outer record names queue 12, inner head 1 (F96)");
+        fw_compute_install_check();
+        if (!jm.k.compute_install_never)
+            jm.compute_install_countdown = 3;
+        return;
+    }
+    gen = jm.compute_generation + 1u;
+    expect(agxw_g17_compute_outer_record(1, gen, w) == 0 && !memcmp(r, w, 24),
+           "compute dispatch %u: the outer record names queue 12, inner head %u (F96)", gen, 1u + 3u * gen);
+    /* What the model accepted last (with its own writes), then the generation's staging. */
+    memcpy(xc_want, xc_have, sizeof(xc_want));
+    xc_objects(xc_want, &want);
+    xc_owner(&owner);
+    xc_command(&t, gen);
+    xc_registration(&reg);
+    {
+        const int staged = gen == 1u || agxw_g17_compute_stage_next(&want, &owner, &t, gen, &reg) == 0;
+        const int ok = staged && agxw_g17_compute_publish_dispatch(want.graph, gen, &reg) == 0 && xc_matches_want();
+        jm.compute_objects_ok += ok;
+        expect(ok, "compute dispatch %u: the queue-12 objects equal what the model accepted plus %s and "
+                   "publish_dispatch, nothing else (F95, F101)",
+               gen, gen == 1u ? "nothing (generation 1 was staged at install)" : "prepare_next_dispatch");
+    }
+    fw_compute_stream(gen);
+    jm.compute_generation = gen;
+    /* The firmware links the scheduler record while it runs. */
+    kput64(AGXW_G17_COMPUTE_LIST, AGXW_G17_COMPUTE_SCHEDULER);
+    kput32(AGXW_G17_COMPUTE_SCHEDULER + 0x94u, 1);
+    if (!jm.k.compute_never)
+        jm.compute_countdown = 5;
+}
+
+static void fw_compute_install_complete(void)
+{
+    const uint32_t producer = outer_word(2);
+    kput32(AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_POINTERS, 1);
+    kput32(AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_POINTERS + 0x30u, 1);
+    for (int i = 0; i < 5; i++)
+        gfx_put64(0xdb430 + 12u * 0x28u + (size_t)i * 8u, xc_slots[i]);
+    gfx_put64(0xd97e0 + 12u * 8u, AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_CONTROL);
+    kput32(AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_CONTROL, 0x2040000);
+    kput64(AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_CONTROL + 0x12u, UINT64_C(1) << 12);
+    kput32(PRIVATE_VA + 0x240, producer);
+    kput32(PRIVATE_VA + 0x250, producer);
+    jm.outer_shift++;
+    jm.compute_installed = 1;
+    xc_read(xc_have);
+}
+
+static void fw_compute_effect(void)
+{
+    for (int i = 0; i < jm.effect_count; i++)
+    {
+        const struct xeffect *e = &jm.effects[i];
+        uint8_t *buf;
+        if (e->pipeline != jm.compute_pipeline || jm.compute_pipeline == 0u || (buf = malloc(e->bytes)) == NULL)
+            continue;
+        if (e->copy)
+            expect(xread(X_CTX, e->src, buf, e->bytes) == 0, "compute effect: copy source readable");
+        else
+            for (uint64_t o = 0; o + 4u <= e->bytes; o += 4u)
+                memcpy(buf + o, &e->value, 4);
+        expect(xwrite(X_CTX, e->dst, buf, e->bytes) == 0, "compute effect: destination writable through context 5");
+        free(buf);
+        jm.effects_run++;
+        return;
+    }
+}
+
+static void fw_compute_complete(void)
+{
+    const uint32_t gen = jm.compute_generation, head = 1u + 3u * gen, producer = outer_word(2);
+    if (jm.k.compute_recovery)
+    {
+        report(0, 0, 4);
+        return;
+    }
+    fw_compute_effect();
+    kput32(AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_POINTERS, head);
+    kput32(AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_POINTERS + 0x30u, head);
+    kput32(AGXW_G17_COMPUTE_SCHEDULER + 0xcu, 1);
+    kput32(AGXW_G17_COMPUTE_SCHEDULER + 0x94u, 0);
+    /* The stamp lands where the descriptor says (+0xf40), with its value (+0xf50). */
+    kput32(k64(AGXW_G17_COMPUTE_DESC + 0xf40u), k32(AGXW_G17_COMPUTE_DESC + 0xf50u));
+    kput64(AGXW_G17_COMPUTE_LIST, 0);
+    kput32(PRIVATE_VA + 0x240, producer);
+    kput32(PRIVATE_VA + 0x250, producer);
+    jm.outer_shift++;
+    jm.compute_ran++;
+    if (!jm.k.compute_no_report)
+    {
+        const uint64_t q[5] = {UINT64_C(1) << 12, 0, 0, 0, 0};
+        report_payload(1, q);
+    }
+    xc_read(xc_have);
+}
+
+/* Is the newest outer record queue 12's? (Render's name queues 10 and 11.) */
+static int compute_record_newest(void)
+{
+    uint8_t r[24];
+    const uint32_t index = (outer_word(2) + 255u) % 256u;
+    return jm.doorbells >= 2 && xread(0, X_RING + (uint64_t)index * 24, r, 24) == 0 &&
+           r[22] == AGXW_G17_COMPUTE_QUEUE_ID;
+}
+
 /* ---- Model hooks --------------------------------------------------------------------------- */
 
 static int job_control(int role, uint64_t msg)
@@ -1302,6 +1573,13 @@ static int job_control(int role, uint64_t msg)
         return 0;
     if (role != 0)
         violation("job doorbell on role %d", role);
+    if (compute_record_newest())
+    {
+        fw_compute_doorbell();
+        return 1;
+    }
+    expect(jm.compute_countdown == 0 && jm.compute_install_countdown == 0,
+           "render doorbell: no compute in flight (F74)");
     jm.doorbells++;
     if (jm.doorbells == 1)
     {
@@ -1372,6 +1650,10 @@ static void job_tick(void)
         fw_split_ta_done();
     if (jm.draw_countdown > 0 && --jm.draw_countdown == 0)
         fw_draw_complete();
+    if (jm.compute_install_countdown > 0 && --jm.compute_install_countdown == 0)
+        fw_compute_install_complete();
+    if (jm.compute_countdown > 0 && --jm.compute_countdown == 0)
+        fw_compute_complete();
 }
 static void job_sleep(uint32_t us)
 {
@@ -1428,6 +1710,19 @@ static int job_allocate(void *c, uint32_t purpose, uint64_t bytes, struct agxw_g
     out->bytes = bytes;
     return 0;
 }
+/* 0.19.20.0: the WDDM read_physical (a cached alias of the translated PFNs):
+ * at most one page, the PA inside one model allocation. */
+static int job_read_physical(void *c, uint64_t pa, void *out, uint32_t n)
+{
+    uint8_t *first, *last;
+    (void)c;
+    jm.compute_reads++;
+    if (jm.k.read_fail || n == 0u || (pa & (PAGE - 1u)) + n > PAGE || (first = pa_cpu(pa)) == NULL ||
+        (last = pa_cpu(pa + n - 1u)) == NULL || last != first + n - 1u)
+        return -1;
+    memcpy(out, first, n);
+    return 0;
+}
 /* Item 87: the WDDM allocator's shape -- a prewarmed block of exactly
  * (purpose, bytes) when one is ready, else a live allocation. */
 static uint32_t pool_live;
@@ -1450,7 +1745,7 @@ static int32_t failing_table_allocate(void *c, uint32_t level, struct agxw_kerne
 static struct agxw_g17_job *job, *job2;
 static struct agxw_g17_bundle bundle;
 static struct agxw_g17_job_expect expectation;
-static struct agxw_g17_job_ops job_ops = {&jm, job_allocate, AGXW_G17_JOB_GPC_PERF, 0};
+static struct agxw_g17_job_ops job_ops = {&jm, job_allocate, AGXW_G17_JOB_GPC_PERF, 0, job_read_physical};
 /* (declared above for the model's doorbell checks) */
 static int happy_allocations;
 

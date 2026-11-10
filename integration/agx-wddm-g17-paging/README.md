@@ -4,7 +4,15 @@ Offline E2E for the J813 G17 render adapter's paging path:
 - SINGLE_PAGE fills;
 - never-fail client paging (drops);
 - the dropped-binds submit gate;
-- the persisted paging record set.
+- the persisted paging record set;
+- (0.19.20.0) a COMPUTE command through the production
+  `AgxwG17RenderSubmitLocked` on a device whose root is published
+  (`AgxwG17RenderSetRootLocked`) and which has no render job: refused
+  `COMPUTE_NO_RENDER` with its persisted refusal record, a barrier refused
+  with compute evidence, type 2 and render framing as before
+  (`drivers/AppleAgxWddm/FAILURE-MODES-g17-compute.md` F68-F71, F77). The
+  replay session now carries a TTBS and a hand-off page for that publication,
+  and the replay registry holds values up to 8 KiB (the refusal record).
 
 See `drivers/AppleAgxWddm/FAILURE-MODES-singlepage.md`.
 

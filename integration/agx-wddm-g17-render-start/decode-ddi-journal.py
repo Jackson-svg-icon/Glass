@@ -54,7 +54,9 @@ REASON = {0: "OK", 1: "NOT_READY", 2: "ARGUMENT", 3: "CONTEXT_RANGE", 4: "ALLOCA
           27: "REASSERTED", 28: "RESERVATION", 29: "REDIRECTED", 30: "DESTROY_BUSY",
           31: "PARTIAL_LEAF", 32: "JOB_POOL", 33: "FENCE_REFUSED", 34: "STALL",
           35: "HANDOFF", 36: "SCRUB", 37: "BINDING", 38: "SINGLE_PAGE", 39: "PAGING_DROPPED",
-          40: "BINDS_DROPPED", 41: "REFUSAL"}
+          40: "BINDS_DROPPED", 41: "REFUSAL",
+          # 0.19.20.0 (FAILURE-MODES-g17-compute.md N)
+          42: "COMPUTE_NO_RENDER", 43: "COMPUTE_REFUSED", 44: "TIB"}
 # Paging refusal details (PagingFailureDetail; Paging.c enum agxw_paging_update_detail
 # and the leaf/table details of AppleAgxWddmMemory.c / Paging.c).
 UPDATE_DETAIL = {0: "NONE", 1: "HEADER", 2: "PROCESS", 3: "FLAGS", 4: "64K_LEVEL",
@@ -81,18 +83,20 @@ FENCE_REFUSAL = {1: ("STALE", "last_completed"), 2: ("REPEATED", "newest_accepte
 # Job core results (agxw_g17_job.h) and boot core results (agxw_g17_boot.h).
 JOB = {0: "OK", -1: "ERR_ARGUMENT", -2: "ERR_STATE", -3: "ERR_BUNDLE", -4: "ERR_ALLOCATION",
        -5: "ERR_MAPPING", -6: "ERR_TRANSLATE", -7: "ERR_ENCODE", -8: "ERR_BUSY",
-       -9: "ERR_TIMEOUT", -10: "ERR_FIRMWARE", -11: "ERR_ORACLE", -12: "ERR_OUTPUT_HASH"}
+       -9: "ERR_TIMEOUT", -10: "ERR_FIRMWARE", -11: "ERR_ORACLE", -12: "ERR_OUTPUT_HASH",
+       -13: "ERR_UNSUPPORTED"}
 BOOT = {0: "OK", -1: "ERR_ARGUMENT", -2: "ERR_STATE", -6: "ERR_UAT", -11: "ERR_CRASHED",
         -14: "ERR_REPORT", -15: "ERR_BUSY"}
 STAGES = ["NONE", "ADMIT", "BUNDLE", "USER_VM", "USER_PAGES", "TRANSLATE", "CONTEXT", "USC",
           "PARAMETER_BUFFER", "TARGET", "COMPUTE_STORAGE", "VALIDATE", "JOB_GRAPH", "QUEUES",
           "ATTACH", "INSTALL", "INSTALL_POLL", "PUBLISH", "DRAW_POLL", "READBACK", "ORACLE",
-          "DONE"]
+          "DONE", "COMPUTE_INSTALL", "COMPUTE_INSTALL_POLL", "COMPUTE_DISPATCH", "COMPUTE_POLL",
+          "COMPUTE_DONE"]
 # A9 (agxw_g17_ddi_stall_status / _detail): SERVICE / STALL, and the first
 # service pass after a job's JOB_SUBMIT (SERVICE / OK with a nonzero status;
 # a retirement's SERVICE / OK status is 0).
 SERVICE_RESULT = {0: "IDLE", 1: "PENDING", 2: "RETIRED", 15: "UNSERVICED"}
-PHASES = {0: "NONE", 1: "TA", 2: "DRAW"}
+PHASES = {0: "NONE", 1: "TA", 2: "DRAW", 3: "COMPUTE"}  # 3: the 2-bit field saturates
 # 0.19.18.0 refusal evidence (core/agxw_g17_refusal.h, agxw_g17_translate.h).
 TRANSLATE = {0: "OK", 1: "HEADER_TRUNCATED", 2: "PAYLOAD_TRUNCATED", 3: "PAYLOAD_TAIL",
              4: "COMMAND_TYPE", 5: "ATTACHMENT_PAYLOAD_SIZE", 6: "ATTACHMENT_COUNT",
@@ -103,9 +107,24 @@ TRANSLATE = {0: "OK", 1: "HEADER_TRUNCATED", 2: "PAYLOAD_TRUNCATED", 3: "PAYLOAD
              20: "SAMPLES", 21: "TILEBUFFER_SIZE", 22: "SAMPLER_COUNT", 23: "SAMPLER_PAIR",
              24: "HELPER_PROGRAM", 25: "ADD3_PROOF_ATTACHMENTS", 26: "PROGRAM_OFFSET",
              27: "ZLS_FIELDS", 0x100: "RENDER_BUILD", 0x200: "REFERENCE_REFUSED",
-             0x800: "PRIOR_REFUSED"}
+             0x800: "PRIOR_REFUSED",
+             # 0.19.20.0: the compute port's admission and the KMD's own compute checks
+             0x1000: "COMPUTE_PROFILE_REFUSED", 0x2000: "COMPUTE_STREAM_REFUSED",
+             0x4000: "COMPUTE_WORDS_SHAPE", 0x4200: "COMPUTE_WORDS_UNREADABLE",
+             0x6001: "COMPUTE_FRAMING_SIZE", 0x7000: "COMPUTE_NO_RENDER"}
+COMPUTE_ERRNO = {1: "EINVAL", 2: "EBUSY", 3: "ENOTSUPP", 4: "EFAULT"}
 TRANSLATE_STEP = {0: "none", 1: "parse", 2: "prior", 3: "admit", 4: "depth", 5: "command",
-                  6: "accepted"}
+                  6: "accepted",
+                  # 0.19.20.0: a compute's (job_check 6)
+                  8: "compute_parse", 9: "compute_prior", 10: "compute_admit",
+                  11: "compute_translate", 12: "compute_words", 13: "compute_session",
+                  14: "compute_framing", 15: "compute_no_render"}
+JOB_CHECK = {0: None, 5: "usc", 6: "compute"}
+# A compute record's retained[] / command[] (agxw_g17_job.h AGXW_G17_JOB_CHECK_COMPUTE).
+COMPUTE_RETAINED = ("render_generation", "compute_generation", "outer_head", "queue12_owner",
+                    "reserved")
+COMPUTE_COMMAND = ("stream_base", "stream_end", "flags_sampler_count",
+                   "refused_word_offset_or_header", "refused_word")
 MISMATCH = {0: None, 1: "width", 2: "height", 3: "layers", 4: "utile_config", 5: "tib_blocks"}
 ACCESS = {0: "read", 1: "write", 2: "read_write", 3: "3"}
 REFUSAL_SITE = {1: "JOB_SUBMIT", 2: "JOB_OPEN"}
@@ -226,6 +245,12 @@ def render_field_name(offset):
 
 
 def translate_name(status):
+    if 0x4100 <= status <= 0x41FF:
+        return f"COMPUTE_WORDS_BAD(word {status & 0xFF})"
+    if 0x5000 <= status <= 0x50FF:
+        return "COMPUTE_SESSION|" + COMPUTE_ERRNO.get(status & 0xFF, str(status & 0xFF))
+    if 0x5100 <= status <= 0x51FF:
+        return "COMPUTE_INSTALL|" + COMPUTE_ERRNO.get(status & 0xFF, str(status & 0xFF))
     if status & 0x400:
         return "DEPTH_REFUSED|" + TRANSLATE.get(status & ~0x400, str(status & ~0x400))
     return TRANSLATE.get(status, str(status))
@@ -263,7 +288,8 @@ def refusal_line_text(f):
         s += (f" mismatch={f['mismatch']} retained={f['retained']} command={f['command']}"
               f" mask={','.join(f['mismatch_mask'])}")
     if f["usc_check"]:
-        s += " usc_check"
+        # where[12] is "a job check refused"; the steps 8..15 are a compute's (job_check 6).
+        s += " compute" if f["step"].startswith("compute_") else " usc_check"
     if f["field"] is not None:
         s += f" field=0x{f['field']:x}({f['field_name']}{'+' if f['field_saturated'] else ''})"
     if f["range"]:
@@ -307,8 +333,11 @@ def decode_refusal_record(blob):
         "value": r["value"], "range_address": r["range_address"],
         "range_size": r["range_size"], "range_access": ACCESS.get(r["range_access"] & 3),
         "mismatch_name": MISMATCH.get(r["mismatch"], str(r["mismatch"])),
-        "retained": {n: r[f"retained{i}"] for i, n in enumerate(COMPARED)},
-        "command": {n: r[f"command{i}"] for i, n in enumerate(COMPARED)},
+        "job_check_name": JOB_CHECK.get(r["job_check"], str(r["job_check"])),
+        "retained": {n: r[f"retained{i}"] for i, n in enumerate(
+            COMPUTE_RETAINED if r["job_check"] == 6 else COMPARED)},
+        "command": {n: r[f"command{i}"] for i, n in enumerate(
+            COMPUTE_COMMAND if r["job_check"] == 6 else COMPARED)},
         "bytes_hex": data.hex()})
     if len(data) >= 8:
         cmd_type, size, vdm, cdm = struct.unpack_from("<4H", data)
@@ -457,7 +486,7 @@ def status_name(ddi, reason, status):
         return f"0x{status & 0xFFFFFFFF:08x}"
     if reason == 41:
         return translate_name(status)
-    if ddi in (11, 12, 13) and reason != 0:
+    if reason == 43 or (ddi in (11, 12, 13) and reason != 0 and reason != 44):
         return JOB.get(status, str(status))
     if ddi in (3, 4, 9) and -32 < status < 0:
         return "boot " + BOOT.get(status, str(status))
@@ -470,6 +499,14 @@ def detail_text(ddi, reason, detail, status=0, where=0):
     va42 = detail & 0x3FFFFFFFFFF
     if reason == 41:  # 0.19.18.0: the command check's evidence
         return refusal_line_text(refusal_line_fields(status, where, detail))
+    if reason == 42:  # 0.19.20.0: a compute before the VM has a render job
+        return f"fence={detail & 0xFFFFFFFF}"
+    if reason == 43:  # 0.19.20.0: a compute the job refused
+        return f"render_generation={detail >> 32} fence={detail & 0xFFFFFFFF}"
+    if reason == 44:  # 0.19.20.0 (F107): a render generation's tib_blocks changed
+        previous = (detail >> 16) & 0xFFFF
+        return (f"generation={detail >> 32} tib={previous if previous != 0xFFFF else 'none'}"
+                f"->{detail & 0xFFFF}")
     if reason == 38:  # a SINGLE_PAGE fill applied (one RO PTE everywhere, or invalid)
         f = single_page_fields(status, where, detail)
         return (f"va=0x{f['va']:x} start={f['start_index']} count={f['count']} "
@@ -600,6 +637,14 @@ def decode(blob):
             entry["binds_dropped"] = binds_dropped_fields(status, detail)
         elif reason == 41:
             entry["refusal"] = refusal_line_fields(status, where, detail)
+        elif reason == 44:
+            previous = (detail >> 16) & 0xFFFF
+            entry["tib"] = {"generation": detail >> 32,
+                            "previous": None if previous == 0xFFFF else previous,
+                            "tib": detail & 0xFFFF}
+        elif reason in (42, 43):
+            entry["compute"] = {"fence": detail & 0xFFFFFFFF, "render_generation": detail >> 32,
+                                "result": JOB.get(status, str(status)) if reason == 43 else None}
         entries.append(entry)
     for key in ("sync_first", "sync_last"):
         header[key + "_text"] = "none" if header[key] == STATUS_NONE else \
@@ -691,9 +736,10 @@ def main():
                    if r["range_refused"] else "")
             print(f"refusal record: site={r['site_name']} {r['job_status_name']} "
                   f"translate={r['translate']} step={r['step_name']}"
-                  f"{' usc_check' if r['job_check'] else ''}{field}{rng}{mismatch} "
+                  f"{(' ' + r['job_check_name']) if r['job_check'] else ''}{field}{rng}{mismatch} "
                   f"covers_calls={r['covers_calls']}")
-            print(f"  retained={r['retained']} command={r['command'] if r['compared'] else '-'}")
+            print(f"  retained={r['retained']} command="
+                  f"{r['command'] if r['compared'] or r['job_check'] == 6 else '-'}")
             print(f"  generation={r['generation']} fence={r['fence']} vm={r['vm_slot']} "
                   f"ttbat={r['ttbat_context']} context={r['context_id']} ordinal={r['ordinal']} "
                   f"handoff={r['handoff']} process_ordinal={r['process_ordinal']} pid={r['owner_pid']} "

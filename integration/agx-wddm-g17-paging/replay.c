@@ -20,6 +20,7 @@
 #include "AppleAgxWddm.h"
 #include "agxw_g17_boot.h"
 #include "agxw_g17_job.h"
+#include "agxw_g17_refusal.h"
 #include "agxw_paging.h"
 #include "agxw_direct_binding.h"
 #include "agx_uat.h"
@@ -83,7 +84,14 @@ static struct {
     struct agxw_g17_boot boot;
     PVOID render;
     uint8_t gfx[256];
+    /* 0.19.20.0: TTBAT and the hand-off lock, so a device's root can be
+     * published (AgxwG17RenderSetRootLocked) for the compute routing case. */
+    uint8_t ttbs[0x4000] __attribute__((aligned(0x1000)));
+    uint8_t handoff[0x4000] __attribute__((aligned(0x1000)));
 } session;
+
+static void session_barrier(void *c) { (void)c; }
+static void session_tlbi(void *c) { (void)c; }
 
 struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter)
 {
@@ -193,6 +201,14 @@ static void bring_up(void)
     adapter->DxgkInterfaceSize = sizeof(adapter->DxgkInterface);
 
     session.boot.running = 1;
+    session.boot.config.regions[AGXW_G17_REGION_TTBS].cpu = session.ttbs;
+    session.boot.config.regions[AGXW_G17_REGION_TTBS].physical = (uint64_t)(ULONG_PTR)session.ttbs;
+    session.boot.config.regions[AGXW_G17_REGION_TTBS].size = sizeof(session.ttbs);
+    session.boot.config.regions[AGXW_G17_REGION_HANDOFF].cpu = session.handoff;
+    session.boot.config.regions[AGXW_G17_REGION_HANDOFF].physical = (uint64_t)(ULONG_PTR)session.handoff;
+    session.boot.config.regions[AGXW_G17_REGION_HANDOFF].size = sizeof(session.handoff);
+    session.boot.ops.barrier = session_barrier;
+    session.boot.ops.tlbi_all = session_tlbi;
     adapter->G17Session = &session;
     status = AgxwG17RenderInitialize(adapter);
     check(NT_SUCCESS(status), "AgxwG17RenderInitialize");

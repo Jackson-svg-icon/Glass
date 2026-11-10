@@ -149,7 +149,9 @@ generation record) must each fail a `stage1` check, and the 0.19.18.0 core
 ## Not ported or assumed
 
 - Only generation 1: no `publish_next_application_job`, VM handoff
-  (`rebind_vm`), target cache, or compute (queue 12).
+  (`rebind_vm`), target cache, or compute (queue 12). (Later drivers added
+  generations, hand-off and, in 0.19.20.0, queue 12: the model runs it for
+  `integration/agx-wddm-g17-compute-km`.)
 - The UAPI command is the fixed triangle; the general Mesa command parser is
   not ported. Program-offset tag stripping is not exercised (the triangle's
   offsets are 8-aligned).

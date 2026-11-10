@@ -15,7 +15,7 @@ void *kx_alloc_pages(SIZE_T size);
 void kx_preset_dword(const WCHAR *name, ULONG value);
 
 #define KX_VALUES 256
-#define KX_VALUE_BYTES 4096
+#define KX_VALUE_BYTES 8192 /* AgxwG17RefusalRecord is 0x110 + 4096 bytes */
 #define KX_NAME_CHARS 64
 struct kx_value {
     WCHAR name[KX_NAME_CHARS];

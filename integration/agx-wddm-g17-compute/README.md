@@ -122,10 +122,15 @@ answer:
 | 152-byte exact-prior form, prior set | | Prior (ENOTSUPP) |
 | native ray query (200 bytes, aux/intersection words set) | | Parse(PayloadTail) (EINVAL) |
 
-## Kernel-mode wiring (not in this change)
+## Kernel-mode wiring
 
-The port is complete without these, but nothing calls it yet. The hooks, in
-the order a compute submit needs them:
+Wired in driver 0.19.20.0: `agxw_g17_job_check_compute`,
+`agxw_g17_job_submit_compute` and the compute phases of
+`agxw_g17_job_service` in `core/agxw_g17_job.c`, the routing in
+`km/AppleAgxWddmG17Render.c`. Its failure modes are section N of
+`FAILURE-MODES-g17-compute.md`; its E2E is `integration/agx-wddm-g17-compute-km`.
+The hooks as planned (line numbers from before the wiring), in the order a
+compute submit needs them:
 
 1. **`km/AppleAgxWddmG17Render.c` `AgxwG17RenderSubmitLocked` (~1553).**
    - Route by type instead of refusing every `cmd_type != RENDER`.

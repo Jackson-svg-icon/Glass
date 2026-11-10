@@ -1098,9 +1098,112 @@ static void no_kernel_pointer_persisted(void)
     end_case("every persisted value and the DDI journal", "no kernel pointer (K1)");
 }
 
+/* 0.19.20.0 (FAILURE-MODES-g17-compute.md F68-F71, F77): the production
+ * routing of a COMPUTE command through AgxwG17RenderSubmitLocked, called as
+ * AgxwSubmitG17Locked calls it once the DMA buffer is fetched (DeviceLock
+ * held), on a device whose root is published and which has no render job: a
+ * compute (refused, COMPUTE_NO_RENDER, its evidence persisted), a compute
+ * with vdm barrier 1 (CMD_HEADER, evidence step 14), type 2 (CMD_TYPE, no
+ * evidence) and a render with that barrier (CMD_HEADER, no evidence: render
+ * framing unchanged). */
+static const struct agxw_g17_ddi_entry *entry_after(uint16_t ddi, uint16_t reason, uint32_t since)
+{
+    const struct agxw_g17_ddi_journal *j = journal();
+    const struct agxw_g17_ddi_entry *first = NULL;
+    if (j == NULL)
+        return NULL;
+    for (uint32_t i = 0; i < AGXW_G17_DDI_JOURNAL_ENTRIES; i++) {
+        const struct agxw_g17_ddi_entry *e = &j->entries[i];
+        if (e->seq >= since && e->seq < j->total && e->ddi == ddi && e->reason == reason &&
+            (first == NULL || e->seq < first->seq))
+            first = e;
+    }
+    return first;
+}
+
+static uint32_t compute_command(UCHAR *cmd, uint16_t type, uint16_t vdm, uint16_t cdm)
+{
+    const uint64_t base = UINT64_C(0x2000000040), end = base + 48u;
+    RtlZeroMemory(cmd, 8u + 128u);
+    cmd[0] = (UCHAR)type;
+    cmd[2] = 128u;
+    cmd[4] = (UCHAR)vdm, cmd[5] = (UCHAR)(vdm >> 8), cmd[6] = (UCHAR)cdm, cmd[7] = (UCHAR)(cdm >> 8);
+    RtlCopyMemory(cmd + 8u + 0x08u, &base, 8);
+    RtlCopyMemory(cmd + 8u + 0x10u, &end, 8);
+    return 8u + 128u;
+}
+
+static void compute_routing(void)
+{
+    static UCHAR cmd[8u + 128u];
+    struct client c;
+    UINT64 *root;
+    BOOLEAN arm = TRUE;
+    NTSTATUS sr, s1, s2, s3, s4;
+    uint32_t since, n;
+    ULONG count = 0;
+    const struct agxw_g17_ddi_entry *e;
+    struct kx_value *rec;
+
+    begin_case("compute_routing_through_the_miniport");
+    c = new_client();
+    root = (UINT64 *)kx_alloc_pages(0x4000);
+    since = journal_total();
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    sr = AgxwG17RenderSetRootLocked(adapter, c.vm, (uint64_t)(ULONG_PTR)root);
+    n = compute_command(cmd, NTASI_KMD_UAPI_CMD_COMPUTE, 0xffffu, 0xffffu);
+    s1 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, 0x7001u, &arm);
+    n = compute_command(cmd, NTASI_KMD_UAPI_CMD_COMPUTE, 1u, 0xffffu);
+    s2 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, 0x7002u, &arm);
+    n = compute_command(cmd, 2u, 0xffffu, 0xffffu);
+    s3 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, 0x7003u, &arm);
+    n = compute_command(cmd, NTASI_KMD_UAPI_CMD_RENDER, 1u, 0xffffu);
+    s4 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, 0x7004u, &arm);
+    ExReleasePushLockExclusive(&adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    kx_pump();
+    check(sr == STATUS_SUCCESS, "the device's root published (SetRootPageTable)");
+    check(s1 == STATUS_NOT_SUPPORTED, "a compute before any render: STATUS_NOT_SUPPORTED (F71)");
+    e = entry_after(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_NO_RENDER, since);
+    check(e != NULL && e->detail == 0x7001u, "journal: SUBMIT / COMPUTE_NO_RENDER naming the fence");
+    e = entry_after(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_REFUSAL, since);
+    check(e != NULL && (e->where & 0xfu) == AGXW_G17_JOB_COMPUTE_STEP_NO_RENDER &&
+              (e->where & AGXW_G17_REFUSAL_WHERE_JOB_CHECK) != 0u &&
+              (e->where & AGXW_G17_REFUSAL_WHERE_PERSISTED) != 0u &&
+              e->status == AGXW_G17_JOB_COMPUTE_NO_RENDER,
+          "journal: its REFUSAL line (step 15, job check, persisted, status 0x7000) (F77)");
+    check(s2 == STATUS_INVALID_PARAMETER, "a compute with vdm barrier 1: STATUS_INVALID_PARAMETER (F70)");
+    e = entry_after(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_HEADER, since);
+    check(e != NULL && ((e->detail >> 16) & 0xffffu) == 1u, "journal: CMD_HEADER with vdm barrier 1");
+    check(s3 == STATUS_NOT_SUPPORTED &&
+              entry_after(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_TYPE, since) != NULL,
+          "type 2: STATUS_NOT_SUPPORTED, CMD_TYPE (F1)");
+    check(s4 == STATUS_INVALID_PARAMETER, "a render with vdm barrier 1: STATUS_INVALID_PARAMETER");
+    check(!arm, "nothing queued or published: no poll armed");
+    check(reg_dword(L"AgxwG17RefusalCount", &count) && count == 2u,
+          "AgxwG17RefusalCount = 2: the two compute refusals, not the type or render framing ones");
+    rec = kx_find_value(L"AgxwG17RefusalRecord");
+    check(rec != NULL && rec->size == sizeof(struct agxw_g17_refusal_record) &&
+              ((const struct agxw_g17_refusal_record *)rec->data)->job_check == AGXW_G17_JOB_CHECK_COMPUTE &&
+              ((const struct agxw_g17_refusal_record *)rec->data)->step == AGXW_G17_JOB_COMPUTE_STEP_NO_RENDER &&
+              ((const struct agxw_g17_refusal_record *)rec->data)->translate_status ==
+                  AGXW_G17_JOB_COMPUTE_NO_RENDER &&
+              ((const struct agxw_g17_refusal_record *)rec->data)->fence == 0x7001u &&
+              ((const struct agxw_g17_refusal_record *)rec->data)->command[0] == UINT64_C(0x2000000040) &&
+              ((const struct agxw_g17_refusal_record *)rec->data)->command_bytes == 8u + 128u,
+          "AgxwG17RefusalRecord: the compute before render (job_check 6, step 15, status 0x7000, fence, stream "
+          "base, 136 bytes received)");
+    end_case("COMPUTE through the production AgxwG17RenderSubmitLocked: no render job, framing, type, render",
+             "NOT_SUPPORTED / INVALID_PARAMETER / NOT_SUPPORTED / INVALID_PARAMETER");
+}
+
 static void run_cases(void)
 {
     ULONG first_start;
+    /* First: before any case leaves a shadow live (SHADOW_PRESENT would
+     * refuse every submit ahead of the routing under test). */
+    compute_routing();
     single_page_rows();
     coverage_maps();
     drop_cases();
