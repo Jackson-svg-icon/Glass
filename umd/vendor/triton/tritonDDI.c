@@ -1072,7 +1072,10 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
      * until a bridge-consuming Honeykrisp asks for it: it only stores two
      * pointers and never invokes a callback.  See compat/aurora_gpu_bridge.h.
      */
-    tritonBridgeBeginHandoff(p);
+    if (!tritonBridgeBeginHandoff(p) && tritonBridgeRuntimeDeviceRequested()) {
+        TR_LOG("CreateDevice: runtime bridge reservation refused");
+        return E_FAIL;
+    }
 
     /* Statically-linked internal factory.  Returns the base
      * ID3D11Device + ID3D11DeviceContext; QI down to the Tier 1 forms
@@ -1086,9 +1089,9 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
         &raw_dev, &p->FeatureLevel, &raw_ctx);
     if (FAILED(hr) || !raw_dev || !raw_ctx) {
         TR_LOG("CreateDevice: npt_d3d11_create_device_internal failed 0x%08lx", hr);
-        tritonBridgeUnpublish(p);
-        if (raw_dev) ID3D11Device_Release(raw_dev);
         if (raw_ctx) ID3D11DeviceContext_Release(raw_ctx);
+        if (raw_dev) ID3D11Device_Release(raw_dev);
+        tritonBridgeUnpublish(p);
         return FAILED(hr) ? hr : E_FAIL;
     }
     hr = ID3D11Device_QueryInterface(raw_dev, &IID_ID3D11Device1,
@@ -1096,8 +1099,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     ID3D11Device_Release(raw_dev);
     if (FAILED(hr) || !p->pDev1) {
         TR_LOG("CreateDevice: QI ID3D11Device1 failed 0x%08lx", hr);
-        tritonBridgeUnpublish(p);
         ID3D11DeviceContext_Release(raw_ctx);
+        tritonBridgeUnpublish(p);
         return FAILED(hr) ? hr : E_NOINTERFACE;
     }
     hr = ID3D11DeviceContext_QueryInterface(raw_ctx, &IID_ID3D11DeviceContext1,
@@ -1105,8 +1108,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     ID3D11DeviceContext_Release(raw_ctx);
     if (FAILED(hr) || !p->pCtx1) {
         TR_LOG("CreateDevice: QI ID3D11DeviceContext1 failed 0x%08lx", hr);
-        tritonBridgeUnpublish(p);
         ID3D11Device1_Release(p->pDev1); p->pDev1 = NULL;
+        tritonBridgeUnpublish(p);
         return FAILED(hr) ? hr : E_NOINTERFACE;
     }
     TR_LOG("CreateDevice: got Neptune device, feature level 0x%x", p->FeatureLevel);
@@ -1367,6 +1370,8 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
     if (!pAdapter) return E_OUTOFMEMORY;
 
     pAdapter->hRTAdapter  = pOpenData->hRTAdapter;
+    pAdapter->query_adapter_info = pOpenData->pAdapterCallbacks
+        ? pOpenData->pAdapterCallbacks->pfnQueryAdapterInfoCb : NULL;
 
     pOpenData->hAdapter.pDrvPrivate = pAdapter;
 

@@ -68,8 +68,7 @@ ninja=${NINJA:-/opt/homebrew/bin/ninja}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 objdump=${LLVM_OBJDUMP:-/opt/homebrew/opt/llvm/bin/llvm-objdump}
 strip=${LLVM_STRIP:-$toolchains/llvm-mingw/bin/llvm-strip}
-for required in "$meson" "$ninja" "$readobj" "$objdump" "$strip" \
-    /opt/homebrew/bin/glslangValidator; do
+for required in "$meson" "$ninja" "$readobj" "$objdump" "$strip"; do
     [[ -e $required ]] || { print -u2 "missing dependency: $required"; exit 2; }
 done
 
@@ -85,20 +84,35 @@ if print -r -- "$submodule_status" | rg -q '^[+-U]'; then
 fi
 
 mkdir -p "$build_root"
-scratch=${DXVK_SCRATCH:-$(mktemp -d /tmp/dxvk-d3d11.XXXXXX)}
+scratch_owned=0
+if [[ -n ${DXVK_SCRATCH:-} ]]; then
+    scratch=$DXVK_SCRATCH
+else
+    scratch=$(mktemp -d "$build_root/dxvk-d3d11.XXXXXX")
+    scratch_owned=1
+fi
 cleanup() {
-    if [[ ${KEEP_SCRATCH:-0} == 1 ]]; then
+    if [[ ${KEEP_SCRATCH:-0} == 1 || $scratch_owned != 1 ]]; then
         print -u2 "preserving DXVK scratch tree: $scratch"
         return
     fi
     case $scratch in
-        /tmp/dxvk-d3d11.*) rm -rf -- "$scratch" ;;
+        "$build_root"/dxvk-d3d11.*) rm -rf -- "$scratch" ;;
         *) print -u2 "refusing to remove unexpected scratch path: $scratch" ;;
     esac
 }
 trap cleanup EXIT INT TERM
 
-if [[ ! -f $scratch/meson.build ]]; then
+provenance_args=(--source "$dxvk_source" --toolchains "$toolchains" \
+    --cross "$cross_file" --script "${0:A}" --scratch "$scratch" \
+    --variant "$variant" --arch "$target" --tool "meson=$meson" \
+    --tool "ninja=$ninja" --tool "readobj=$readobj" --tool "objdump=$objdump" \
+    --tool "strip=$strip")
+python3 "$port/build-provenance.py" prepare "$provenance_args[@]"
+
+# Always materialize the exact archive and patches into a fresh scratch tree.
+# Reusing meson.build/build.ninja cannot establish which inputs made the DLLs.
+{
     git -C "$dxvk_source" archive "$dxvk_pin" | tar -xf - -C "$scratch"
     while read -r submodule_pin submodule_path description; do
         submodule_pin=${submodule_pin#[-+U]}
@@ -111,6 +125,14 @@ if [[ ! -f $scratch/meson.build ]]; then
             tar -xf - -C "$scratch/$submodule_path"
     done < <(print -r -- "$submodule_status")
 
+    # Archive scratch may live inside Aurora's worktree. Give git apply an
+    # actual root here so it cannot silently filter every hunk as outside the
+    # current subdirectory of an enclosing repository.
+    git -C "$scratch" init --quiet
+    [[ $(git -C "$scratch" rev-parse --show-toplevel) == ${scratch:A} ]] || {
+        print -u2 "DXVK scratch is not its own Git root"
+        exit 2
+    }
     patch_list=()
     if [[ $variant == umd && -d $port/patches ]]; then
         patch_list=($port/patches/*.patch(N))
@@ -125,11 +147,15 @@ if [[ ! -f $scratch/meson.build ]]; then
             print -u2 "failed to apply ${p:t}"
             exit 2
         }
+        git -C "$scratch" apply --reverse --check --ignore-whitespace "$p" || {
+            print -u2 "postimage verification failed for ${p:t}"
+            exit 2
+        }
+        print "verified applied postimage ${p:t}"
     done
-fi
+}
 
 resolved_cross_file=$scratch/cross-$target.txt
-sed "s|[$]TOOLCHAINS|$toolchains|g" "$cross_file" > "$resolved_cross_file"
 export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH
 export SOURCE_DATE_EPOCH=$(git -C "$dxvk_source" show -s --format=%ct "$dxvk_pin")
 build_dir=$scratch/build-win-$target
@@ -143,16 +169,10 @@ build_dir=$scratch/build-win-$target
 # what drives the pool to high_water=65531 and 764 D3DERR_OUTOFVIDEOMEMORY.
 # The honeykrisp ICD already carried this fix (build-windows.sh -Db_ndebug);
 # DXVK never did, so it shipped unoptimized with asserts live.
-if [[ ! -f $build_dir/build.ninja ]]; then
-    # --wrap-mode=nodownload: builds never fetch; dependencies come from $TOOLCHAINS.
-    "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
-        --wrap-mode=nodownload --buildtype=release -Db_ndebug=true \
-        -Denable_d3d8=false -Denable_d3d9=false
-else
-    # An existing build dir keeps whatever it was configured with, so a stale
-    # debug tree would silently outlive this fix.  Reconfigure it in place.
-    "$meson" configure "$build_dir" --buildtype=release -Db_ndebug=true
-fi
+# --wrap-mode=nodownload: builds never fetch; dependencies come from $TOOLCHAINS.
+"$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
+    --wrap-mode=nodownload --buildtype=release -Db_ndebug=true \
+    -Denable_d3d8=false -Denable_d3d9=false
 "$ninja" -C "$build_dir" "src/dxgi/${dll_prefix}dxgi.dll" "src/d3d11/${dll_prefix}d3d11.dll"
 
 out=$build_root/$out_component/$target
@@ -239,7 +259,7 @@ fi
     print "DXVK commit: $dxvk_pin"
     print -r -- "DXVK version: $(rg -o "version : '[^']+'" "$scratch/meson.build" | head -1)"
     print "Architecture: $target ($triple)"
-    if [[ -d $port/patches ]] && [[ -n $(print -l $port/patches/*.patch(N)) ]]; then
+    if [[ $variant == umd && -d $port/patches ]] && [[ -n $(print -l $port/patches/*.patch(N)) ]]; then
         print "Patches:"
         for p in $port/patches/*.patch(N); do print "  ${p:t}"; done
     else
@@ -256,7 +276,9 @@ fi
     print "Submodules:"
     print -r -- "$submodule_status"
 } > "$out/BUILD-MANIFEST.txt"
-(cd "$out" && shasum -a 256 bin/*.dll symbols/*.dll > SHA256SUMS.txt)
+python3 "$port/build-provenance.py" finalize "$provenance_args[@]" --output "$out"
+(cd "$out" && shasum -a 256 bin/*.dll symbols/*.dll BUILD-RECEIPT.json \
+    BUILD-MANIFEST.txt > SHA256SUMS.txt)
 
 print "DXVK D3D11 Windows $target package built at $out"
 cat "$out/SHA256SUMS.txt"

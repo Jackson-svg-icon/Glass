@@ -47,6 +47,23 @@ extern "C" {
 /* Pointer-width handle, as the callbacks name a context/event/device. */
 typedef void *agxw_ddi_handle;
 
+/* Escape differs from a thunk: the callback's first argument is the runtime
+ * adapter; this payload separately names the runtime device and context. */
+struct agxw_ddi_queryadapterinfo {
+   void *pPrivateDriverData;
+   uint32_t PrivateDriverDataSize;
+};
+typedef agx_kmt_status (AGX_KMT_API *pfn_agxw_queryadapterinfo)(
+   agxw_ddi_handle, const struct agxw_ddi_queryadapterinfo *);
+
+struct agxw_ddi_escape {
+   agxw_ddi_handle hDevice;
+   uint32_t Flags;
+   void *pPrivateDriverData;
+   uint32_t PrivateDriverDataSize;
+   agxw_ddi_handle hContext;
+};
+
 /* -------------------------------------------------------------------------
  * Allocation.  agx_kmt_allocationinfo2 (agx_d3dkmt.h) IS D3DDDI_ALLOCATIONINFO2
  * -- same struct on both the thunk and callback paths -- so it is reused
@@ -251,7 +268,7 @@ struct agxw_ddi_waitsyncfromgpu { /* D3DDDICB_WAIT...FROMGPU */
 typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_allocate)(
    agxw_ddi_handle, struct agxw_ddi_allocate *);
 typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_escape)(agxw_ddi_handle,
-                                                      const void *);
+                                                  const struct agxw_ddi_escape *);
 typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_destroycontext)(
    agxw_ddi_handle, struct agxw_ddi_destroycontext *);
 typedef agx_kmt_status(AGXW_DDI_API *pfn_agxw_destroysyncobj)(

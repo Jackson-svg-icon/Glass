@@ -38,6 +38,12 @@
 #include <cstddef>
 #include <cstdbool>
 #include <cstdint>
+#include <type_traits>
+#define AURORA_GPU_BRIDGE_API
+#include "aurora_gpu_bridge.h"
+static_assert(AURORA_GPU_BRIDGE_ABI_VERSION == 4, "publisher ABI");
+static_assert(sizeof(AuroraGpuBridge) == 64, "Win64 bridge v4 size");
+static_assert(offsetof(AuroraGpuBridge, hRTAdapter) == 48, "ABI4 appends adapter");
 
 namespace vend {
 #include "agxw_bridge_ddi.h"
@@ -54,6 +60,23 @@ namespace vend {
 /* Pointer-width context handle must be a real HANDLE, not the 32-bit
  * D3DKMT_HANDLE the thunk path uses. */
 static_assert(sizeof(vend::agxw_ddi_handle) == sizeof(HANDLE), "ctx handle");
+
+static_assert(std::is_same<PFND3DDDI_QUERYADAPTERINFOCB,
+              HRESULT (APIENTRY *)(HANDLE, const D3DDDICB_QUERYADAPTERINFO *)>::value,
+              "QueryAdapterInfo callback uses runtime adapter");
+CHECK_SIZE(D3DDDICB_QUERYADAPTERINFO, agxw_ddi_queryadapterinfo);
+CHECK_OFF(D3DDDICB_QUERYADAPTERINFO, agxw_ddi_queryadapterinfo, pPrivateDriverData, pPrivateDriverData);
+CHECK_OFF(D3DDDICB_QUERYADAPTERINFO, agxw_ddi_queryadapterinfo, PrivateDriverDataSize, PrivateDriverDataSize);
+
+CHECK_SIZE(D3DDDICB_ESCAPE, agxw_ddi_escape);
+CHECK_OFF(D3DDDICB_ESCAPE, agxw_ddi_escape, hDevice, hDevice);
+CHECK_OFF(D3DDDICB_ESCAPE, agxw_ddi_escape, Flags, Flags);
+CHECK_OFF(D3DDDICB_ESCAPE, agxw_ddi_escape, pPrivateDriverData, pPrivateDriverData);
+CHECK_OFF(D3DDDICB_ESCAPE, agxw_ddi_escape, PrivateDriverDataSize, PrivateDriverDataSize);
+CHECK_OFF(D3DDDICB_ESCAPE, agxw_ddi_escape, hContext, hContext);
+static_assert(std::is_same<PFND3DDDI_ESCAPECB,
+              HRESULT (APIENTRY *)(HANDLE, const D3DDDICB_ESCAPE *)>::value,
+              "Escape callback requires runtime adapter and const typed payload");
 static_assert(sizeof(vend::agxw_ddi_handle) != sizeof(D3DKMT_HANDLE) ||
                  sizeof(HANDLE) == sizeof(D3DKMT_HANDLE),
               "ctx handle is pointer-width");

@@ -1,0 +1,43 @@
+/* SPDX-License-Identifier: MIT */
+static unsigned checks, callback_count;
+static void check(bool ok,const char *name){checks++;printf("%s %s\n",ok?"PASS":"FAIL",name);fflush(stdout);if(!ok)exit(1);}
+static agx_kmt_status adapter_query(agxw_ddi_handle h,const struct agxw_ddi_queryadapterinfo *q){(void)h;(void)q;return 0;}
+static AuroraGpuBridge acquire_bridge(void){AuroraGpuBridge b={.struct_size=sizeof(b),.abi_version=AURORA_GPU_BRIDGE_ABI_VERSION};check(AuroraGpuBridgeAcquireSingleActive(&b)==1,"unique provider acquired");return b;}
+static atomic_bool callback_started, callback_release, revoke_done;
+static struct agxw_bridge_provider_core consumer;
+static struct TRITON_DEVICE *retiring_device;
+static agx_kmt_status blocking_callback(void *h){assert(host_lock_depth==0 && h==retiring_device->hRTDevice.handle);callback_count++;atomic_store(&callback_started,true);while(!atomic_load(&callback_release))Sleep(1);return 0;}
+static void *call_worker(void *unused){(void)unused;agx_kmt_status st=BRIDGE_INVOKE(0,&consumer,blocking_callback(consumer.hRTDevice));assert(st==0);return NULL;}
+static void *revoke_worker(void *unused){(void)unused;tritonBridgeUnpublish(retiring_device);atomic_store(&revoke_done,true);return NULL;}
+static void wait_flag(atomic_bool *p){for(unsigned i=0;i<5000 && !atomic_load(p);i++)Sleep(1);assert(atomic_load(p));}
+int main(void){
+ setenv("HONEYKRISP_RT_DEVICE","1",1);
+ struct TRITON_ADAPTER a={.hRTAdapter={(void*)0x10101010},.query_adapter_info=adapter_query};
+ struct TRITON_DEVICE d={.hRTDevice={(void*)0x20202020},.pAdapter=&a};
+ check(tritonBridgeBeginHandoff(&d)==1,"reserve provider before nested backend factory");
+ check(tritonBridgeBeginHandoff(&d)==0,"duplicate begin preserves original tenancy");
+ AuroraGpuBridge current={.struct_size=sizeof(current),.abi_version=4};
+ check(AuroraGpuBridgeAcquireCurrentThread(&current)==1 && current.hRTAdapter==a.hRTAdapter.handle && current.hRTDevice==d.hRTDevice.handle,"ABI4 handoff preserves distinct runtime adapter/device");
+ AuroraGpuBridge bad=current;bad.abi_version=3;check(AuroraGpuBridgeAcquireCurrentThread(&bad)==0,"ABI3 refused");bad=current;bad.struct_size--;check(AuroraGpuBridgeAcquireCurrentThread(&bad)==0,"wrong ABI size refused");
+ tritonBridgeCommit(&d);check(AuroraGpuBridgeCount()==1,"commit publishes one live provider");
+ AuroraGpuBridge b=acquire_bridge();
+ consumer=(struct agxw_bridge_provider_core){.in_use=true,.hRTDevice=b.hRTDevice,.hRTAdapter=b.hRTAdapter,.alive=(void*)b.alive,.alive_value=b.alive_value,.in_flight=(void*)b.in_flight};retiring_device=&d;
+ pthread_t caller,revoker;assert(pthread_create(&caller,NULL,call_worker,NULL)==0);wait_flag(&callback_started);
+ assert(pthread_create(&revoker,NULL,revoke_worker,NULL)==0);
+ for(unsigned i=0;i<5000 && InterlockedCompareExchange((volatile LONG*)b.alive,0,0)==(LONG)b.alive_value;i++)Sleep(1);
+ Sleep(10);check(!atomic_load(&revoke_done),"unpublish cannot return while actual production callback lease is held");
+ current=(AuroraGpuBridge){.struct_size=sizeof(current),.abi_version=4};check(AuroraGpuBridgeAcquireSingleActive(&current)==0,"retiring provider cannot be acquired while drain waits outside registry lock");
+ atomic_store(&callback_release,true);pthread_join(caller,NULL);pthread_join(revoker,NULL);check(atomic_load(&revoke_done) && AuroraGpuBridgeCount()==0,"drained provider is revoked and removed");
+ unsigned before=callback_count;check(BRIDGE_INVOKE(0,&consumer,blocking_callback(consumer.hRTDevice))==AGXW_STATUS_DEVICE_REMOVED && callback_count==before,"stale consumer refuses callback after generation revoke");
+ check(tritonBridgeBeginHandoff(&d)==1,"retired slot can be reused");tritonBridgeCommit(&d);AuroraGpuBridge next=acquire_bridge();check(next.alive_value!=b.alive_value,"reuse does not reset generation cell");check(BRIDGE_INVOKE(0,&consumer,blocking_callback(consumer.hRTDevice))==AGXW_STATUS_DEVICE_REMOVED,"old consumer cannot enter reused tenancy");tritonBridgeUnpublish(&d);
+ host_tls_fail=true;check(tritonBridgeBeginHandoff(&d)==0 && AuroraGpuBridgeCount()==0,"TLS publication failure rolls reserved provider back");
+ struct TRITON_DEVICE devices[33];memset(devices,0,sizeof(devices));for(unsigned i=0;i<33;i++){devices[i].pAdapter=&a;devices[i].hRTDevice.handle=(void*)(uintptr_t)(0x30000000+i);int ok=tritonBridgeBeginHandoff(&devices[i]);if(i<32){check(ok==1,"bounded publisher reservation succeeds");tritonBridgeCommit(&devices[i]);}else check(ok==0,"publisher exhaustion refuses owner overwrite");}
+ current=(AuroraGpuBridge){.struct_size=sizeof(current),.abi_version=4};check(AuroraGpuBridgeAcquireSingleActive(&current)==0,"multiple live providers never guess an owner");for(unsigned i=0;i<32;i++)tritonBridgeUnpublish(&devices[i]);check(AuroraGpuBridgeCount()==0,"all publisher tenancies drained independently");
+ check(tritonBridgeBeginHandoff(&d)==1,"resource lifecycle provider reserved");tritonBridgeCommit(&d);
+ struct triton_bridge_resource_scope scope;
+ check(tritonBridgeBeginResource(&scope,&d,(void*)0x40404040,0,0,0,0,0,0,0,0,0,0)==1,"runtime resource scope opens");
+ AuroraGpuResourceBridge resource={.struct_size=sizeof(resource),.abi_version=2,.hRTDevice=d.hRTDevice.handle};check(AuroraGpuResourceBridgeAcquireCurrentThread(&resource)==1 && resource.hRTResource==(void*)0x40404040,"resource ownership handoff reaches same runtime device");
+ AuroraGpuResourceBridgeResult result={.struct_size=sizeof(result),.abi_version=2,.hRTDevice=d.hRTDevice.handle,.hRTResource=resource.hRTResource,.hKMResource=12,.hAllocation=13,.allocation_size=65536};AuroraGpuResourceBridgeCompleteCurrentThread(&result);
+ unsigned km=0,alloc=0,secondary=0;unsigned long long size=0;check(tritonBridgeEndResource(&scope,&km,&alloc,&secondary,&size)==1 && km==12 && alloc==13 && size==65536,"resource completion returns actual owned handles before scope ends");tritonBridgeUnpublish(&d);
+ printf("publisher lifecycle checks=%u callbacks=%u hardware=false\n",checks,callback_count);return 0;
+}

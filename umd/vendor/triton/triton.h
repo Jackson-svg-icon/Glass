@@ -46,6 +46,7 @@ extern "C" {
 
 typedef struct TRITON_ADAPTER {
     D3D10DDI_HRTADAPTER          hRTAdapter;
+    PFND3DDDI_QUERYADAPTERINFOCB query_adapter_info;
 } TRITON_ADAPTER, *PTRITON_ADAPTER;
 
 struct TRITON_SHADER;
