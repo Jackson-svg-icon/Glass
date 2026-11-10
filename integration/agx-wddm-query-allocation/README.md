@@ -26,8 +26,12 @@ initial model and that failed receipt is preserved.
 No bridge is enabled in this candidate. Current G17 Mesa must first receive
 the existing runtime bridge port. Its device-scoped Escape thunk must hold
 the provider lease, reject revoked/mismatched providers, use
-`pfnEscapeCb(hRTDevice, D3DDDICB_ESCAPE)` for device queries, and retain the
-raw adapter-scoped thunk for property queries. Context tokens must be
-translated or refused; sentinel devices must never reach gdi32. Actual
+`pfnEscapeCb(hRTAdapter, &escape)` with `escape.hDevice = hRTDevice` for
+device queries, and retain the raw adapter-scoped thunk for property queries.
+The existing provider v3 does not publish hRTAdapter; the port must add an
+explicit adapter identity handoff and version that ABI. Add the typed
+D3DDDICB_ESCAPE payload and verify its layout against the pinned WDK.
+Context tokens must be translated or refused; sentinel devices must never
+reach gdi32. Actual
 Windows create/open/query/import/close (raw and callback paths), sharing,
 full GPU workload and display tests remain necessary before qualification.

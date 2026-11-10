@@ -73,12 +73,18 @@ invent a process pointer field or cast a process-local allocation handle.
 
 Current G17 Mesa has no runtime-device bridge installed. The older overlay
 has per-device provider leases/revocation and pfnEscapeCb in its ABI but
-does not replace fns.Escape. Its future port must route device escapes
-through that provider's pfnEscapeCb(hRTDevice, D3DDDICB_ESCAPE), under the
-same in-flight lifetime guard, while adapter-only GET_PARAMS/GET_POOL keep
-the original raw thunk. It must translate or refuse context tokens and
-never forward the bridge's sentinel device to gdi32. This is a separate
-bridge port, not silently enabled by this KMD addition.
+does not replace fns.Escape. The pinned WDK callback's first argument is
+the runtime adapter handle, while D3DDDICB_ESCAPE.hDevice carries the
+runtime device. A future port must explicitly publish hRTAdapter alongside
+hRTDevice (v3 currently publishes only the latter), version that provider
+ABI, and call pfnEscapeCb(hRTAdapter, &escape) with escape.hDevice set to
+hRTDevice under the same in-flight lifetime guard. The UMD already stores
+the adapter in pD->pAdapter->hRTAdapter. Add a typed D3DDDICB_ESCAPE mirror
+and real-WDK layout assertions: the old callback slot has only a void-pointer
+argument. Adapter-only GET_PARAMS/GET_POOL may keep the original raw thunk.
+Translate or refuse context tokens and never forward the bridge sentinel
+to gdi32. This is a separate bridge port, not silently enabled by this KMD
+addition. Passing hRTDevice as the callback's first argument is incorrect.
 
 Physical tests must prove actual Dxgkrnl handle scope/reference lifetime,
 create/open/import/query/close on both raw D3DKMT and runtime callback paths,
