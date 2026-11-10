@@ -36,11 +36,13 @@ accepts, and it leaves the trace's "no trace" behaviour as it is.
    saved and restored exactly as before. Nothing in the job core reads
    `refusal`.
 2. **The translator's detail out-parameter.** `agxw_g17_translate_render_detail`
-   wraps `space->covers` to count calls and keep the refused query, and notes
-   the step at the five calls `agxw_g17_translate_render` already makes.
-   - No check is added, removed or reordered.
-   - `agxw_g17_translate_render` stays as a wrapper that passes NULL, so
-     existing callers run the same code with no shim.
+   runs `agxw_g17_translate_render` unchanged, with `space->covers` wrapped
+   to count calls and keep the refused query. It derives the step from the
+   status, because each step's statuses are disjoint.
+   - `core/agxw_g17_translate.c` only gains lines: no existing line, check or
+     order changes, and the translate suite's mutants still find their
+     anchors.
+   - With a NULL detail it is `agxw_g17_translate_render` itself.
    - "Which field" is named outside the translator, by
      `core/agxw_g17_refusal.c`, from the status, the step, the refused range
      and the payload. The persisted bytes and the replay tool are the ground
@@ -79,7 +81,7 @@ accepts, and it leaves the trace's "no trace" behaviour as it is.
    - the evidence above;
    - the job generation, fence, VM slot, TTBAT context, context id, the
      device's A12 ordinal and hand-off state, the KMD process handle, its
-     owner PID, and the system time.
+     owner PID, and the interrupt time (100 ns since boot).
 
    `AgxwG17RefusalCount` (REG_DWORD) counts every command-check refusal of
    the boot. It is written as 0 at G17 render start.
@@ -115,11 +117,11 @@ production refusal core. Cases prefixed `paging:` are in
 
 | # | Failure | Prevention | Case |
 |---|---|---|---|
-| C1 | **Payload larger than the cap.** A command above 4096 bytes would overrun the record or the registry value. | The filler copies `min(bytes, 4096)`, sets `flags.truncated`, and keeps the full length and the SHA-256 of all bytes. The replay tool refuses to claim a reproduction of a truncated record and exits 3. In km the case cannot happen: `AgxwG17RenderSubmitLocked` refuses `header.size > AGXW_G17R_PAYLOAD_MAX` (1024) at `CMD_HEADER` before any job runs. A `C_ASSERT(8 + AGXW_G17R_PAYLOAD_MAX <= AGXW_G17_REFUSAL_BYTES)` makes raising the payload limit past the cap a build error. | `e2e: over_cap` (core), WDK build (assert) |
+| C1 | **Payload larger than the cap.** A command above 4096 bytes would overrun the record or the registry value. | The filler copies `min(bytes, 4096)`, sets `flags.truncated`, and keeps the full length and the SHA-256 of all bytes. The replay tool refuses to claim a reproduction of a truncated record and exits 3. In km the case cannot happen: `AgxwG17RenderSubmitLocked` refuses `header.size > AGXW_G17R_PAYLOAD_MAX` (1024) at `CMD_HEADER` before any job runs. A `_Static_assert(8 + AGXW_G17R_PAYLOAD_MAX <= AGXW_G17_REFUSAL_BYTES)` in `AppleAgxWddmG17Render.c` makes raising the payload limit past the cap a build error. | `e2e: over_cap` (core), WDK build (assert) |
 | C2 | **Refusal storm.** Every refusal rewrites the record, so the first cause is lost, or the journal ring fills with REFUSAL lines. | The ledger (`agxw_g17_refusal_account`, under DeviceLock) fills the record once per boot. Later refusals only count. The REFUSAL line is journaled for the first 8 refusals, then only at powers of two. The existing `JOB_SUBMIT_REFUSED` line is unchanged: one per refusal, urgent, as before 0.19.18.0. | `e2e: second_refusal`, `e2e: storm` |
 | C3 | **Evidence from another submit.** A refusal for state (ERR_STATE, ERR_BUSY) would be reported with an older check's evidence. | `agxw_g17_job_submit` clears `refusal` on entry. Only the command check sets `refusal.status`, and km records evidence only when it is set. | `e2e: state_refusal_no_evidence` |
 | C4 | **"No trace" changed.** The evidence path writes `trace.*` or job state. | The trace is saved and restored around the check exactly as before. `refusal` is a separate member that only the check writes. The cases compare the trace and every generation counter before and after. | `e2e: refused_translator`, `e2e: refused_mismatch` |
-| C5 | **Acceptance changed.** The detail plumbing changes what the translator or the job accepts. | No check is edited. The shim only forwards `covers()`. With a NULL detail the old code runs with no shim. The translate suite (equality with the Rust) and the job suite with its mutants must still pass. | `translate`, `job` suites; `e2e: accepted` |
+| C5 | **Acceptance changed.** The detail plumbing changes what the translator or the job accepts. | No check is edited: `agxw_g17_translate.c` only gains lines, and `translate_covers` (which the VA suite extracts verbatim) is unchanged. The shim only forwards `covers()`. The replay's oracle is a job field that only `agxw_g17_job_check_command` sets, for its own call; production never sets it. The translate suite (equality with the Rust, mutants), the VA suite and the job suite with its mutants must still pass. | `translate`, `job` suites; `e2e: accepted` |
 | C6 | **Header lost on the queued path.** Submits queued behind a running generation keep only the payload, so the record could not hold the bytes received. | `AGXW_G17R_PENDING_SUBMIT` keeps the 8-byte header and the context id. `AgxwG17rPublish` takes the header for both the direct and the queued path. | review; WDK build (not reachable offline, X2) |
 | C7 | **Open-time refusal lost.** If the boot's first client is the one refused, its first command is translated at `agxw_g17_job_open`, so a JOB_SUBMIT-only record would miss it. | Open's translate fills `refusal` too. km records site 2 (JOB_OPEN) after a `JOB_OPEN_FAILED` whose job `refusal.status` is set. Replay of a site-2 record runs the check with no retained comparison, as open does. | `e2e: open_refused` |
 
@@ -131,7 +133,7 @@ production refusal core. Cases prefixed `paging:` are in
 | P2 | **Torn record.** The writer reads the record while a later refusal changes it. | The record is written once, under DeviceLock, before `KeMemoryBarrier` and the interlocked `RefusalRecordPending`. It is never written again in that boot. The count is a separate interlocked value. | `e2e: second_refusal` (record bytes unchanged) |
 | P3 | **Registry write fails.** Key open or `ZwSetValueKey` fails. | The record write's status is returned. On failure, `RefusalRecordPending` is re-armed for the next flush, up to 4 attempts. The attempt number is stored in the record (`persist_attempts`). Driver behaviour never depends on the write. The count is rewritten whenever it changed. | review; Probe.c returns the status (not injectable offline, X3) |
 | P4 | **Bugcheck right after.** The refusal leads to a 0x119, and `ZwSetValueKey` alone stays in the lazy hive cache. | The record write is followed by `ZwFlushKey`. It runs before the journal block in the same `FlushJournal` pass, synchronously, before SubmitCommandVirtual returns to dxgkrnl. The count is written before the journal and covered by the journal's urgent flush, because REFUSAL and `JOB_SUBMIT_REFUSED` are non-OK reasons. This is the same discipline as the first-failure paging record. | review (X1) |
-| P5 | **Stale record from an earlier boot.** Registry values outlive the boot. | `AgxwG17RefusalCount` is written as 0 by G17 render start's first flush. A record with count 0 is from an earlier boot, and the decoder says so. The record also carries its system time. | `e2e: accepted` (fresh boot: count 0, no record); decoder `stale` flag |
+| P5 | **Stale record from an earlier boot.** Registry values outlive the boot. | `AgxwG17RefusalCount` is written as 0 by G17 render start's first flush. A record with count 0 is from an earlier boot, and the decoder says so. The record also carries its interrupt time (since boot). | `e2e: accepted` (fresh boot: count 0, no record); decoder `stale` flag |
 
 ### L. Leaks
 
@@ -158,9 +160,9 @@ report).
 
 | # | Failure | Prevention | Case |
 |---|---|---|---|
-| R1 | **A preemption acknowledgement below a retired fence.** After refused fence N, a DMA_PREEMPTED reports `LastCompletedFenceId` below N, which dxgkrnl has already retired (inferred 0x119). | At the shared refusal return of `AgxwSubmitCommandVirtualInner` (G17 adapters only), `AgxwG17RenderNoteRefusedFence` raises `LastCompletedFence` to N by compare-exchange, only if N is newer. The preempt acknowledgement reads `LastCompletedFence` inside the synchronized callback, so it reports ≥ N. | `paging: refused_fence_advances` |
-| R2 | **An older fence swallowed.** Advancing to N while an older fence M is still queued or running makes M's own report "subsumed" (`Completion.c` terminal check, the A8 ring's STALE). dxgkrnl then never learns M finished, and N is retired only after M: a hang, then a TDR. | The advance happens only when the G17 ring is empty (the interlocked A8 snapshot is 0; an entry leaves the ring only after its notify) and the CPU-completed FIFO is empty (its spin lock; an entry is popped only after its notify). Otherwise `LastCompletedFence` is left for M's report. **Residual:** until a newer fence completes, a preempt in that window still reports M < N. Closing it would need the advance deferred into the completion path, which is the ring semantics and out of scope. | `paging: refused_fence_held` |
-| R3 | **Backwards or wrapped.** A refused repeat or an older ID (A8 `FENCE_REFUSED`) lowers the value. | Modular "newer" test (`agxw_vm_g17_fence_newer`) inside a CAS loop. A non-newer N changes nothing. | `paging: refused_fence_monotonic` |
+| R1 | **A preemption acknowledgement below a retired fence.** After refused fence N, a DMA_PREEMPTED reports `LastCompletedFenceId` below N, which dxgkrnl has already retired (inferred 0x119). | At the shared refusal return of `AgxwSubmitCommandVirtualInner` (G17 adapters only), `AgxwCompletionNoteRefusedFence` raises `LastCompletedFence` to N by compare-exchange, only if N is newer. The preempt acknowledgement reads `LastCompletedFence` inside the synchronized callback, so it reports ≥ N. | `paging: refused_fence_advances`, `paging: refused_fence_preempt` |
+| R2 | **An older fence swallowed.** Advancing to N while an older fence M is still queued or running makes M's own report "subsumed" (`Completion.c` terminal check, the A8 ring's STALE). dxgkrnl then never learns M finished, and N is retired only after M: a hang, then a TDR. | The advance happens only when the G17 ring is empty (`AgxwG17RenderFencesOutstanding`, the interlocked A8 count; an entry leaves the ring only after its notify) and the CPU-completed FIFO is empty (its spin lock; an entry is popped only after its notify). Otherwise `LastCompletedFence` is left for M's report. **Residual:** until a newer fence completes, a preempt in that window still reports M < N. Closing it would need the advance deferred into the completion path, which is the ring semantics and out of scope. | `paging: refused_fence_held` |
+| R3 | **Backwards or wrapped.** A refused repeat or an older ID (A8 `FENCE_REFUSED`) lowers the value. | Modular "newer" test (`AgxwFenceIdIsNewer`, the terminal path's own) inside a CAS loop. A non-newer N changes nothing. | `paging: refused_fence_monotonic` |
 | R4 | **The ring or HELD invariants change.** | The ring, its admission (A8: every accepted fence newer than all earlier ones) and the HELD guard (`AgxwG17RenderHoldsFence`) are untouched. A refused N never enters the ring. Later accepted fences are newer than N, so they are neither STALE nor subsumed. | `paging: refused_fence_advances` (a later completion is reported), all paging cases |
 
 ## Not provable offline
