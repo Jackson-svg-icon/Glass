@@ -901,6 +901,15 @@ static void tritonProcessRuntime(const void *owner)
 static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
                                            D3D10DDIARG_CREATEDEVICE *pArgs)
 {
+    /* Qualification registration is process-opt-in. Without this exact mode,
+     * Honeykrisp defaults to a separate raw KMT device. Refuse before touching
+     * runtime/private state or entering the nested backend. */
+    char runtime_mode[2] = {0};
+    if (GetEnvironmentVariableA("HONEYKRISP_RT_DEVICE", runtime_mode,
+                               (DWORD)sizeof(runtime_mode)) != 1 ||
+        runtime_mode[0] != '1')
+        return DXGI_ERROR_UNSUPPORTED;
+
     PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(hAdapter.pDrvPrivate);
     PTRITON_DEVICE  p        = (PTRITON_DEVICE)(pArgs->hDrvDevice.pDrvPrivate);
     if (!pAdapter || !p) {
