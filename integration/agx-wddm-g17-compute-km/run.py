@@ -9,7 +9,7 @@ built on the host (clang, ASan/UBSan):
    production startup core against the job suite's firmware model, extended
    with queue 12 (integration/agx-wddm-g17-job/replay.c), the production
    refusal core and DDI journal, and the miniport's routing mirrored call for
-   call. Eight "boots" write what the miniport persists (journal.bin,
+   call. Eleven "boots" write what the miniport persists (journal.bin,
    registry.txt, record.bin) and the WSI-copy-like output (present.rgba).
 2. decode-ddi-journal.py --json --registry on every boot: the compute reasons,
    REFUSAL lines, TIB lines and the persisted compute record must decode to
@@ -48,7 +48,10 @@ CORE_SOURCES = [CORE / f"agxw_g17_{n}.c" for n in ("job", "boot", "graph", "rend
     [CORE / "agxw_kernel_uat.c", UAT / "agx_uat.c"]
 HEADERS = [CORE / f"agxw_g17_{n}.h" for n in ("job", "boot", "compute", "refusal", "sksm", "translate")]
 BOOTS = ["boot-a-render-compute", "boot-b-refusals", "boot-c-gates", "boot-d-dispatch-timeout",
-         "boot-e-install-timeout", "boot-f-install-timeout-polls", "boot-g-recovery", "boot-h-stale-bit12"]
+         "boot-e-install-timeout", "boot-f-install-timeout-polls", "boot-g-recovery", "boot-h-stale-bit12",
+         # 0.19.21.0 (N6): a TDR while a compute is outstanding.
+         "boot-i-tdr-dispatch", "boot-j-tdr-install", "boot-k-tdr-window"]
+TDR_BOOTS = {"boot-i-tdr-dispatch": 2, "boot-j-tdr-install": 0, "boot-k-tdr-window": 2}
 EXPECTED_CASES = [
     "compute_before_render", "render_generation_1", "render_then_compute_fill", "render_then_compute_wsi_copy",
     "compute_render_compute_order", "tib_journal_lines", "barrier_zero", "barrier_none", "stream_flush_only_ok",
@@ -60,7 +63,8 @@ EXPECTED_CASES = [
     "session_gate_generation_0", "install_registration_busy", "install_allocation_refused_then_ok",
     "compute_busy_while_render_unretired", "compute_inflight_blocks_render", "compute_timeout_device_lost",
     "compute_install_timeout_device_lost", "compute_install_timeout_without_counter",
-    "compute_recovery_device_lost", "stale_bit12_does_not_retire"]
+    "compute_recovery_device_lost", "stale_bit12_does_not_retire", "tdr_during_compute_dispatch",
+    "tdr_during_compute_install", "tdr_then_destroy_before_poll"]
 MIN_CHECKS = 100
 
 
@@ -107,6 +111,11 @@ MUTANTS = [
        "        if ((e = 0 * agxw_g17_compute_install_check(&t, &reg)) != 0)")]),
     ("owner_wrong_usc_control", "render_then_compute_fill",
      [("    o->usc_control = JOB_HIGH + USC;", "    o->usc_control = JOB_HIGH + USC_INNER;")]),
+    # N6 (F109): the compute service reads the completion on a boot the TDR
+    # faulted, so a dispatch the firmware finished after the reset retires.
+    ("service_compute_ignores_boot_poll", "tdr_during_compute_dispatch",
+     [("    j->compute_polls++;\n    if ((status = agxw_g17_boot_poll(j->boot)) != 0)\n",
+       "    j->compute_polls++;\n    if ((status = agxw_g17_boot_poll(j->boot)) != 0 && 0)\n")]),
 ]
 
 
@@ -235,6 +244,21 @@ def main():
                     verdict.setdefault("tib", []).append(e["tib"])
                 if e["reason"] in ("COMPUTE_REFUSED", "COMPUTE_NO_RENDER"):
                     assert "compute" in e, f"{boot}: compute fields"
+            if boot in TDR_BOOTS:
+                # N6: the STALL lines before the reset decode as a compute's; the
+                # RESET/RESTART lines name 3 outstanding fences; nothing after.
+                stalls = [e for e in entries if e["reason"] == "STALL"]
+                assert len(stalls) == TDR_BOOTS[boot] and all(
+                    e["stall"]["phase"] == "COMPUTE" and e["stall"]["stage"] == "COMPUTE_POLL" for e in stalls), \
+                    f"{boot}: STALL lines {[e.get('stall') for e in stalls]}"
+                resets = [e for e in entries if e["ddi"] in ("RESET", "RESTART")]
+                assert [(e["ddi"], e["reason"], e["detail_text"]) for e in resets] == \
+                    [("RESET", "TIMEOUT", "outstanding=3 lost=0"), ("RESTART", "TIMEOUT", "outstanding=3 lost=0")], \
+                    f"{boot}: reset lines {resets}"
+                after = [e for e in entries if e["seq"] > resets[-1]["seq"]]
+                assert all(e["reason"] == "LOST" for e in after), f"{boot}: lines after the reset {after}"
+                verdict["stalls"] = [e["detail_text"] for e in stalls]
+                verdict["reset"] = [e["detail_text"] for e in resets]
             verdict["reported"] = expect.get("reported", "")
             report["decoder"][boot] = verdict
             for name in ("journal.bin", "registry.txt", "record.bin", "present.rgba", "fill.bin", "journal.json",

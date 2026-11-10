@@ -58,12 +58,21 @@ The E2E clock is the 24 MHz counter advanced by the miniport's 2 ms poll.
 | b, refusals | 92-byte streams (also with a render in flight); a link word; an indirect launch hiding a link; block type 4; a barrier with Returns; no terminator; an indirect launch; a stream in the driver range; unreadable words; profile, prior and payload-tail refusals; barriers 1 and 0xfffe; framing size; type 2; then a compute that runs |
 | c, gates | session gate before the first render retired; queue 12's registration taken; an allocation refused then retried; the retired-graphics gate; one generation in flight across both types |
 | d-h, lost | dispatch timeout (10 s); install timeout (1 s); install timeout without a counter (1000 calls); a recovery report; a dispatch that completes without its report after bit 12 was set (must not retire) |
+| i-k, TDR (0.19.21.0, section N6) | dxgkrnl's reset at TdrDelay (2 s) with a dispatch outstanding and a render and a compute queued behind it, then the firmware finishing the dispatch after the reset; the reset 500 ms into the queue-12 install; the dispatch finishing right after the reset with DestroyDevice's wait (`AgxwG17rWaitIdleLocked`) running before the next poll |
 
 The receipt keeps, per boot, `journal.bin`, `registry.txt`, `record.bin`,
 the decoder's `journal.json`/`journal.txt` and `expect.txt`, plus
 `present.rgba` (equal to the rendered image; with the private bundle, the
-Linux J813 triangle `ce4e527e...0a13`). Twelve mutants of the job core's
+Linux J813 triangle `ce4e527e...0a13`). Thirteen mutants of the job core's
 wiring must each fail their case.
+
+The TDR boots (section N6) mirror `AgxwG17RenderTimeout`, the TDR branch of
+`AgxwG17rServiceLocked`, `AgxwG17rDropOutstanding` (dropped fences are popped
+without a report), `AgxwG17rWaitIdleLocked` and the A9 stall probe
+(`AgxwG17rSyncOutstanding`, `AgxwG17rStallLocked`, over the production
+`agxw_g17_stall_*` and `agxw_g17_job_stall_progress`). The decoder must find
+both STALL lines compute-shaped, RESET and RESTART naming three outstanding
+fences, and nothing after them but LOST.
 
 ## Not proven here
 

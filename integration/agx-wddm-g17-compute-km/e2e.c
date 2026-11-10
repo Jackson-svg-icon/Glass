@@ -79,7 +79,9 @@ static uint64_t e2e_counter(void *c)
 
 /* ---- One boot of the miniport's state ------------------------------------------------- */
 
-enum { F_QUEUED = 1, F_PUBLISHED = 2, F_RETIRED = 3, F_FAULTED = 4 };
+/* F_DROPPED (AGXW_VM_G17_FENCE_DROPPED): popped without a report (A8). */
+enum { F_QUEUED = 1, F_PUBLISHED = 2, F_RETIRED = 3, F_FAULTED = 4, F_DROPPED = 5 };
+#define KM_REPORTED 8192u
 struct km_pending
 {
     uint32_t fence, n;
@@ -99,21 +101,40 @@ static struct
     struct km_pending pending[8];
     uint32_t head, pcount;
     uint32_t ring[64], state[64], ring_head, ring_count;
-    uint32_t reported[128], reported_state[128], nreported;
+    uint32_t reported[KM_REPORTED], reported_state[KM_REPORTED], nreported;
     const struct agxw_g17_job *tib_job;
     uint32_t last_tib;
     uint32_t submits, retired;
     uint64_t ttb0, ttb1;
+    /* 0.19.21.0 (N6): TimeoutPending (AgxwG17RenderTimeout), and the A9 stall
+     * probe (AgxwG17rSyncOutstanding / AgxwG17rStallLocked), journaled only
+     * in the boots that set stall_on. */
+    int timeout_pending, stall_on, first_pass_journaled;
+    uint32_t journaled_fence, stalls;
+    struct agxw_g17_stall_probe stall;
+    struct agxw_g17_stall_progress stall_progress[4];
+    uint64_t stall_detail[4];
     /* what the cases expect the decoder to find; the last evidence accounted */
     uint32_t want_refusals, want_reason[64];
     struct agxw_g17_job_refusal last_evidence;
     FILE *expect;
 } kb;
 
+/* KeQueryInterruptTime (100 ns) from the 24 MHz E2E clock. */
+static uint64_t km_now(void)
+{
+    return e2e_clock * 10u / 24u;
+}
+/* AgxwG17rSyncOutstanding: the probe follows the ring's head. */
+static void km_sync(void)
+{
+    agxw_g17_stall_follow(&kb.stall, kb.ring_count != 0u, kb.ring_count ? kb.ring[kb.ring_head] : 0u, 1u, km_now());
+}
 static void ring_push(uint32_t fence, uint32_t state)
 {
     const uint32_t at = (kb.ring_head + kb.ring_count++) % 64u;
     kb.ring[at] = fence, kb.state[at] = state;
+    km_sync();
 }
 static void ring_set(uint32_t fence, uint32_t state)
 {
@@ -121,17 +142,35 @@ static void ring_set(uint32_t fence, uint32_t state)
         if (kb.ring[(kb.ring_head + i) % 64u] == fence)
             kb.state[(kb.ring_head + i) % 64u] = state;
 }
-/* AgxwG17rNotifyHeads: only the ring's head, in submission order. */
+/* AgxwG17rNotifyHeads: only the ring's head, in submission order; a dropped
+ * head is popped without a report. */
 static void km_notify(void)
 {
     while (kb.ring_count != 0u &&
-           (kb.state[kb.ring_head] == F_RETIRED || kb.state[kb.ring_head] == F_FAULTED))
+           (kb.state[kb.ring_head] == F_RETIRED || kb.state[kb.ring_head] == F_FAULTED ||
+            kb.state[kb.ring_head] == F_DROPPED))
     {
-        kb.reported[kb.nreported] = kb.ring[kb.ring_head];
-        kb.reported_state[kb.nreported++] = kb.state[kb.ring_head];
+        if (kb.state[kb.ring_head] != F_DROPPED && kb.nreported < KM_REPORTED)
+        {
+            kb.reported[kb.nreported] = kb.ring[kb.ring_head];
+            kb.reported_state[kb.nreported++] = kb.state[kb.ring_head];
+        }
         kb.ring_head = (kb.ring_head + 1u) % 64u;
         kb.ring_count--;
+        km_sync();
     }
+}
+/* AgxwG17rDropOutstanding: every QUEUED or PUBLISHED fence DROPPED (never
+ * reported), every pending queue emptied. */
+static void km_drop_outstanding(void)
+{
+    for (uint32_t i = 0; i < kb.ring_count; i++)
+    {
+        const uint32_t at = (kb.ring_head + i) % 64u;
+        if (kb.state[at] == F_QUEUED || kb.state[at] == F_PUBLISHED)
+            kb.state[at] = F_DROPPED;
+    }
+    kb.inflight = 0, kb.pcount = 0, kb.head = 0;
 }
 
 static void journal(uint16_t ddi, uint16_t reason, int32_t status, uint32_t where, uint64_t detail)
@@ -210,7 +249,10 @@ static int32_t km_publish(const uint8_t *cmd, uint32_t n, uint32_t fence, int fi
     {
         kb.inflight = 1, kb.inflight_fence = fence;
         if (kb.submits++ == 0u)
+        {
+            kb.journaled_fence = fence; /* A9: its first service pass is journaled */
             journal(AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_OK, 0, where, ((uint64_t)job->generation << 32) | fence);
+        }
         if (!compute)
             km_tib();
         return KM_SUCCESS;
@@ -332,6 +374,7 @@ static int km_service(void)
     if (!kb.inflight)
         return 0;
     r = agxw_g17_job_service(job, &tag);
+    agxw_g17_stall_serviced(&kb.stall, 1u, kb.inflight_fence, r);
     if (r == AGXW_G17_JOB_SERVICE_PENDING)
         return 0;
     kb.inflight = 0;
@@ -339,10 +382,9 @@ static int km_service(void)
     {
         journal(AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_JOB_FAULTED, r, 1u | ((uint32_t)X_CTX << 8),
                 ((uint64_t)job->trace.failed_stage << 32) | kb.inflight_fence);
-        ring_set(kb.inflight_fence, F_FAULTED);
-        for (uint32_t i = 0; i < kb.pcount; i++) /* AgxwG17rDropOutstanding */
-            ring_set(kb.pending[(kb.head + i) % 8u].fence, F_FAULTED);
-        kb.pcount = 0, kb.lost = 1;
+        ring_set(kb.inflight_fence, F_FAULTED); /* reported; everything else dropped */
+        km_drop_outstanding();
+        kb.lost = 1;
         return r;
     }
     if (tag != kb.inflight_fence)
@@ -365,12 +407,107 @@ static int km_service(void)
             continue;
         }
         ring_set(p->fence, F_FAULTED); /* terminal, as in the miniport */
-        for (uint32_t i = 0; i < kb.pcount; i++)
-            ring_set(kb.pending[(kb.head + i) % 8u].fence, F_FAULTED);
-        kb.pcount = 0, kb.lost = 1;
+        km_drop_outstanding();
+        kb.lost = 1;
         return AGXW_G17_JOB_ERR_STATE;
     }
     return 0;
+}
+
+/* AgxwG17rStallLocked (A9), after a service pass that did not lose the
+ * adapter: the first pass after the journaled JOB_SUBMIT, then one STALL per
+ * threshold with the job's progress. Journaled only where stall_on is set. */
+static void km_stall(void)
+{
+    struct agxw_g17_stall_progress progress;
+    uint32_t crossed, elapsed = 0, where;
+    if (!kb.stall.armed || kb.stall.slot == 0u)
+        return;
+    crossed = agxw_g17_stall_pass(&kb.stall, km_now(), &elapsed);
+    if (!kb.stall_on)
+        return;
+    where = 1u | ((uint32_t)X_CTX << 8) | ((kb.stall.fence & 0xffffu) << 16);
+    if (!kb.first_pass_journaled && kb.submits != 0u && kb.journaled_fence == kb.stall.fence)
+    {
+        kb.first_pass_journaled = 1;
+        agxw_g17_job_stall_progress(job, 0, &progress);
+        journal(AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_OK, agxw_g17_ddi_stall_status(&kb.stall, elapsed), where,
+                agxw_g17_ddi_stall_detail(&progress));
+    }
+    if (crossed == 0u)
+        return;
+    agxw_g17_job_stall_progress(job, 1, &progress);
+    journal(AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_STALL, agxw_g17_ddi_stall_status(&kb.stall, elapsed), where,
+            agxw_g17_ddi_stall_detail(&progress));
+    if (kb.stalls < 4u)
+        kb.stall_progress[kb.stalls] = progress, kb.stall_detail[kb.stalls] = agxw_g17_ddi_stall_detail(&progress);
+    kb.stalls++;
+}
+
+/* AgxwG17RenderTimeout: ResetFromTimeout (restart 0) or RestartFromTimeout
+ * (1). No lock; only the flag and the line; the next service pass acts. */
+static void km_timeout(int restart)
+{
+    if (!restart && !kb.lost)
+        kb.timeout_pending = 1;
+    journal(restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT, 0, 0,
+            (uint64_t)kb.ring_count | ((uint64_t)kb.lost << 32));
+}
+
+/* AgxwG17rServiceLocked's TDR branch: no G17 recovery. Stop both firmware
+ * CPUs, keep everything, report nothing further. Returns 1 when it ran. */
+static int km_take_timeout(void)
+{
+    if (!kb.timeout_pending)
+        return 0;
+    kb.timeout_pending = 0;
+    if (boot->running && !boot->faulted)
+        agxw_g17_boot_fault(boot, AGXW_G17_JOB_ERR_TIMEOUT, 0x544452u /* 'TDR' */);
+    km_drop_outstanding();
+    kb.lost = 1; /* AgxwG17rLose(St, NULL, ERR_TIMEOUT) */
+    return 1;
+}
+
+/* AgxwG17rServiceLocked: the TDR first, then the slot, then the A9 probe. */
+static int km_service_locked(void)
+{
+    int r = 0;
+    if (km_take_timeout())
+        return AGXW_G17_JOB_ERR_TIMEOUT;
+    if (kb.lost)
+        return 0;
+    if (kb.inflight && (r = km_service()) < 0)
+        return r;
+    km_stall();
+    return r;
+}
+
+/* AgxwG17RenderService: the locked pass, then the reports. */
+static int km_poll(void)
+{
+    const int r = km_service_locked();
+    km_notify();
+    return r;
+}
+
+/* AgxwG17rWaitIdleLocked (DestroyDevice, fix 3): service this slot until it
+ * is idle or the bound runs out, 1 ms per step. */
+static int km_wait_idle(uint32_t ms)
+{
+    const uint64_t start = e2e_clock;
+    for (;;)
+    {
+        if (!kb.inflight && kb.pcount == 0u)
+            return 1;
+        if (kb.lost || !kb.has_job || km_service() < 0)
+            return 0;
+        if (!kb.inflight && kb.pcount == 0u)
+            return 1;
+        if (e2e_clock - start >= (uint64_t)ms * 24000u)
+            return 0;
+        e2e_clock += 24000u;
+        agxw_g17_boot_sleep(boot, 1000);
+    }
 }
 
 /* The 2 ms poll until nothing is in flight or queued (bounded). */
@@ -379,8 +516,7 @@ static int km_run(uint32_t max_polls)
     int r = 0;
     for (uint32_t i = 0; i < max_polls; i++)
     {
-        r = km_service();
-        km_notify();
+        r = km_poll();
         if (r < 0 || (!kb.inflight && kb.pcount == 0u))
             return r;
         e2e_clock += POLL_TICKS;
@@ -1129,6 +1265,132 @@ static void sequence_lost(const char *name, struct jknobs k, int compute_before,
     boot_end();
 }
 
+/* I-K (N6, F108-F112): dxgkrnl's TDR (TdrDelay 2 s, inside the 10 s dispatch
+ * budget) while a compute is outstanding, with a render and a second compute
+ * queued behind it. TDR_DISPATCH: the dispatch hangs past 2 s, then the
+ * firmware finishes it after the reset. TDR_INSTALL: the install never
+ * completes and the reset comes 500 ms after its doorbell (its packet's TDR
+ * clock started behind a long render). TDR_WINDOW: the dispatch finishes
+ * right after the reset and DestroyDevice's wait runs before the next poll. */
+enum { TDR_DISPATCH, TDR_INSTALL, TDR_WINDOW };
+#define TDR_DELAY_MS 2000u
+static void sequence_tdr(const char *name, int kind)
+{
+    static uint8_t cmd[CMD_MAX], rcmd[CMD_MAX];
+    uint64_t fill, t0;
+    uint32_t n, rn, fa, fr, fb, reported, cgen, rgen, ring_at_reset, until_ms;
+    int32_t sa, sr, sb;
+    int r = 0, idle = -1, lost_before_reset, doorbells, cdoorbells;
+
+    boot_begin(name, (struct jknobs){0});
+    kb.stall_on = 1;
+    fill = one_dispatch(0, P_FILL, BARRIER_STRONG);
+    effect(P_FILL, 0, FILL_VA, 0, PAGE, 0x0f1e2d3cu);
+    render_ok("render gen 1", 0, ++fence);
+    n = compute_cmd(cmd, fill, fill + 48u, 128u, 0xffffu, 0xffffu);
+    if (kind != TDR_INSTALL)
+        compute_ok("compute generation 1 (installs queue 12)", cmd, n, ++fence, fill, fill + 48u);
+    jm.k.compute_never = kind != TDR_INSTALL;
+    jm.k.compute_install_never = kind == TDR_INSTALL;
+    jm.compute_base = fill, jm.compute_end = fill + 48u;
+    rn = render_cmd(rcmd, 0);
+    jm.tib = 0u, jm.no_refill = 1;
+    fa = ++fence, fr = ++fence, fb = ++fence;
+    cgen = job->compute_generation, rgen = job->generation;
+    sa = km_submit(cmd, n, fa);
+    sr = km_submit(rcmd, rn, fr);
+    sb = km_submit(cmd, n, fb);
+    check(sa == KM_SUCCESS && sr == KM_SUCCESS && sb == KM_SUCCESS && kb.inflight && kb.inflight_fence == fa &&
+              kb.pcount == 2u,
+          "%s: compute %u published, render %u and compute %u queued behind it", name, fa, fr, fb);
+    t0 = e2e_clock;
+    until_ms = kind == TDR_INSTALL ? 500u : TDR_DELAY_MS;
+    while (r >= 0 && e2e_clock - t0 < (uint64_t)until_ms * 24000u)
+    {
+        r = km_poll();
+        e2e_clock += POLL_TICKS;
+        agxw_g17_boot_sleep(boot, 1000);
+    }
+    lost_before_reset = kb.lost;
+    check(r == 0 && !kb.lost && !job->faulted && !boot->faulted && kb.inflight && kb.inflight_fence == fa &&
+              kb.pcount == 2u && job->inflight_generation == cgen + 1u &&
+              job->inflight_phase == (kind == TDR_INSTALL ? AGXW_G17_JOB_PHASE_COMPUTE_INSTALL
+                                                          : AGXW_G17_JOB_PHASE_COMPUTE),
+          "%s: %u ms after its doorbell the compute is still running (phase %u), inside the job core's %u ms "
+          "budget: nothing faulted or lost yet (got r %d, lost %d, phase %u)",
+          name, until_ms, kind == TDR_INSTALL ? 3u : 4u,
+          kind == TDR_INSTALL ? AGXW_G17_JOB_COMPUTE_INSTALL_MS : AGXW_G17_JOB_COMPUTE_DISPATCH_MS, r, kb.lost,
+          job->inflight_phase);
+    if (kind != TDR_INSTALL)
+    {
+        /* F112: both A9 lines before TdrDelay, compute-shaped. */
+        const uint64_t d0 = kb.stall_detail[0], d1 = kb.stall_detail[1];
+        check(kb.stalls == 2u && ((d0 >> 11) & 0x1fu) == AGXW_G17_JOB_STAGE_COMPUTE_POLL &&
+                  ((d0 >> 9) & 3u) == 3u && ((d1 >> 11) & 0x1fu) == AGXW_G17_JOB_STAGE_COMPUTE_POLL &&
+                  ((d1 >> 9) & 3u) == 3u && ((d0 >> 8) & 1u) == 0u &&
+                  kb.stall_progress[0].generation == cgen + 1u &&
+                  kb.stall_progress[0].phase == AGXW_G17_JOB_PHASE_COMPUTE &&
+                  kb.stall_progress[1].expected_stamp == (cgen + 1u) * 0x100u &&
+                  kb.stall_progress[0].inner_head == agxw_g17_graphics_pointer_head(rgen),
+              "%s: two STALL lines (700, 1500 ms) before the TDR name the compute: stage COMPUTE_POLL, phase 3, "
+              "compute generation %u, render heads of generation %u (F112; got %u lines)",
+              name, cgen + 1u, rgen, kb.stalls);
+    }
+    reported = kb.nreported, doorbells = jm.doorbells, cdoorbells = jm.compute_doorbells;
+    ring_at_reset = kb.ring_count;
+    km_timeout(0); /* DxgkDdiResetFromTimeout */
+    km_timeout(1); /* DxgkDdiRestartFromTimeout */
+    if (kind != TDR_INSTALL)
+        fw_compute_complete(); /* the firmware finishes the slow dispatch after the reset */
+    if (kind == TDR_WINDOW)
+        idle = km_wait_idle(1000u); /* DestroyDevice before the next poll (AGXW_G17R_DESTROY_WAIT_MS) */
+    for (int i = 0; i < 50; i++)
+    {
+        (void)km_poll();
+        e2e_clock += POLL_TICKS;
+        agxw_g17_boot_sleep(boot, 1000);
+    }
+    check(!lost_before_reset && ring_at_reset == 3u && kb.lost && boot->faulted && !kb.timeout_pending &&
+              boot->trace.detail == 0x544452u && boot->trace.status == AGXW_G17_JOB_ERR_TIMEOUT &&
+              boot->trace.cpu_stop_requested_mask == 3u,
+          "%s: the reset loses the adapter: the boot faulted with detail 'TDR', both CPUs asked to stop, "
+          "RESET named 3 outstanding fences (F108; got lost %d, detail 0x%llx, stop mask %u)",
+          name, kb.lost, (unsigned long long)boot->trace.detail, boot->trace.cpu_stop_requested_mask);
+    check(kb.nreported == reported && jm.doorbells == doorbells && jm.compute_doorbells == cdoorbells &&
+              kb.ring_count == 0u && !kb.inflight && kb.pcount == 0u,
+          "%s: after the reset no fence is reported (%u before, %u now: the compute's, render %u's and compute "
+          "%u's are dropped) and nothing is published: render doorbells %d -> %d, compute %d -> %d (F108-F110)",
+          name, reported, kb.nreported, fr, fb, doorbells, jm.doorbells, cdoorbells, jm.compute_doorbells);
+    if (kind == TDR_WINDOW)
+        check(idle == 0, "%s: DestroyDevice's wait between the reset and the next poll consumes the TDR: not idle, "
+                         "nothing serviced (F110; got idle %d)", name, idle);
+    check(!job->faulted && job->inflight_generation == cgen + 1u && job->compute_generation == cgen &&
+              job->generation == rgen,
+          "%s: the job core was not called after the reset: compute generation %u still in flight, render "
+          "generation %u the last retired, the job not faulted (F108)", name, cgen + 1u, rgen);
+    {
+        static uint8_t again[CMD_MAX];
+        const uint32_t again_n = render_cmd(again, 0);
+        check(km_submit(again, again_n, ++fence) == KM_HARDWARE_ERROR &&
+                  km_submit(cmd, n, ++fence) == KM_HARDWARE_ERROR && jm.doorbells == doorbells,
+              "%s: every later render and compute submit is refused LOST", name);
+    }
+    {
+        /* F109: the job core alone, on a faulted boot: nothing is admitted,
+         * and a stray service of the finished dispatch faults, never retires. */
+        uint64_t tag = 0;
+        const int sc = agxw_g17_job_submit_compute(job, cmd + CMD_HEADER, 128u, 0x7ff0u);
+        const int sv = agxw_g17_job_service(job, &tag);
+        check(sc == AGXW_G17_JOB_ERR_STATE && sv < 0 && sv != AGXW_G17_JOB_SERVICE_RETIRED &&
+                  job->compute_generation == cgen && tag == 0u && jm.compute_doorbells == cdoorbells,
+              "%s: on the faulted boot the job core refuses a compute (ERR_STATE) and a stray service %s "
+              "faults instead of retiring compute generation %u (F109; got submit %d, service %d)",
+              name, kind == TDR_INSTALL ? "of the install" : "of the dispatch the firmware finished", cgen + 1u, sc,
+              sv);
+    }
+    boot_end();
+}
+
 int main(int argc, char **argv)
 {
     char path[1200];
@@ -1201,6 +1463,15 @@ int main(int argc, char **argv)
           "stale bit 12: the second dispatch completed in the objects (counters, stamp, scheduler) but sent no "
           "report; bit 12 from the first was cleared before it, so it never retired (F97)");
     end("F97: bit 12 cleared before every dispatch");
+    begin("tdr_during_compute_dispatch");
+    sequence_tdr("boot-i-tdr-dispatch", TDR_DISPATCH);
+    end("F108, F109, F112: a TDR at 2 s during a dispatch, which the firmware finishes after the reset");
+    begin("tdr_during_compute_install");
+    sequence_tdr("boot-j-tdr-install", TDR_INSTALL);
+    end("F111: a TDR during the queue-12 install");
+    begin("tdr_then_destroy_before_poll");
+    sequence_tdr("boot-k-tdr-window", TDR_WINDOW);
+    end("F110: DestroyDevice's wait runs between the reset and the next poll");
 
     if (cases_file != NULL)
         fclose(cases_file);
