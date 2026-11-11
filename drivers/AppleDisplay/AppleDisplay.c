@@ -32,10 +32,64 @@
 /* J813 gate 7: brightness goes through the panel owner, not the J414s DAC. */
 #define APPLE_DISPLAY_J813_BRIGHTNESS() AppleDisplayJ813OwnerBrightnessEnabled()
 static VOID AppleDisplayJ813Attach(_In_ PAPPLE_DISPLAY_DEVICE Device);
-/* One embedded owner for the boot; separate from the frozen device/crash ABI. */
+/* A normalized inventory is reversible until the first platform entry. Once
+ * the probe/session can have touched firmware, this owner is retained for the
+ * boot; a stopped service thread is not a DMA-retirement proof. Separate from
+ * the frozen device/crash ABI and the shared embedded structure layout. */
 static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;
 static volatile LONG AppleDisplayJ813EmbeddedClaimed;
 static struct asi_j813_range AppleDisplayJ813EmbeddedMemory[ASI_J813_RESOURCE_COUNT];
+enum {
+    AppleDisplayJ813ClaimFree = 0,
+    AppleDisplayJ813ClaimInventory = 1,
+    AppleDisplayJ813ClaimPlatformEntered = 2,
+    AppleDisplayJ813ClaimRemoving = 3
+};
+
+static NTSTATUS AppleDisplayJ813EmbeddedEnter(PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device != AppleDisplayJ813EmbeddedDevice ||
+        InterlockedCompareExchange(&AppleDisplayJ813EmbeddedClaimed,
+            AppleDisplayJ813ClaimPlatformEntered,
+            AppleDisplayJ813ClaimInventory) != AppleDisplayJ813ClaimInventory)
+        return STATUS_DEVICE_BUSY;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleDisplayJ813EmbeddedRemoveBegin(PAPPLE_DISPLAY_DEVICE Device)
+{
+    LONG Previous;
+    if (Device != AppleDisplayJ813EmbeddedDevice)
+        return STATUS_SUCCESS;
+    Previous = InterlockedCompareExchange(&AppleDisplayJ813EmbeddedClaimed,
+        AppleDisplayJ813ClaimRemoving, AppleDisplayJ813ClaimInventory);
+    /* Cleanup failures retry while admission remains closed. The miniport
+     * serializes Remove callbacks; this CAS also excludes a racing Start. */
+    if (Previous != AppleDisplayJ813ClaimInventory &&
+        Previous != AppleDisplayJ813ClaimRemoving)
+        return STATUS_DEVICE_BUSY;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AppleDisplayJ813EmbeddedRemoveComplete(PAPPLE_DISPLAY_DEVICE Device)
+{
+    if (Device != AppleDisplayJ813EmbeddedDevice)
+        return STATUS_SUCCESS;
+    if (InterlockedCompareExchange(&AppleDisplayJ813EmbeddedClaimed,
+            AppleDisplayJ813ClaimRemoving, AppleDisplayJ813ClaimRemoving) !=
+        AppleDisplayJ813ClaimRemoving)
+        return STATUS_DEVICE_BUSY;
+    /* Only called after every ordinary cleanup boundary succeeded. Clear the
+     * pointer/ranges before publishing free, and before caller storage dies. */
+    AppleDisplayJ813EmbeddedDevice = NULL;
+    RtlZeroMemory(AppleDisplayJ813EmbeddedMemory,
+                  sizeof(AppleDisplayJ813EmbeddedMemory));
+    Device->EmbeddedResourceInventoryReady = FALSE;
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&AppleDisplayJ813EmbeddedClaimed,
+                             AppleDisplayJ813ClaimFree);
+    return STATUS_SUCCESS;
+}
 
 #else
 #define APPLE_DISPLAY_J813_BRIGHTNESS() FALSE
@@ -1908,6 +1962,10 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
 #if APPLE_DISPLAY_J813_SESSION
     if (Device == AppleDisplayJ813EmbeddedDevice) {
         BOOLEAN J813Handled = TRUE;
+        /* Mark before entering any probe/session code, including failure
+         * paths. OwnerActive()==FALSE does not prove that no MMIO occurred. */
+        Status = AppleDisplayJ813EmbeddedEnter(Device);
+        if (!NT_SUCCESS(Status)) return Status;
         Status = AppleDisplayJ813PlatformProbeInventoryStart(
             Device->PhysicalDeviceObject, AppleDisplayJ813EmbeddedMemory,
             ASI_J813_RESOURCE_COUNT, &J813Handled);
@@ -2856,6 +2914,9 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
         if (KeGetCurrentIrql() != PASSIVE_LEVEL)
             return STATUS_INVALID_DEVICE_STATE;
 #if APPLE_DISPLAY_J813_SESSION
+        Status = AppleDisplayJ813EmbeddedRemoveBegin(Device);
+        if (!NT_SUCCESS(Status))
+            return Status;
         AppleDisplayJ813OwnerStop(); /* item 27, also after a failed start */
 #endif
 
@@ -2908,6 +2969,11 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
         AppleDisplayUnmapFrameBuffer(Device);
         if (!AppleDisplayReleaseAsyncOwner(Device))
             return STATUS_DEVICE_BUSY;
+#if APPLE_DISPLAY_J813_SESSION
+        Status = AppleDisplayJ813EmbeddedRemoveComplete(Device);
+        if (!NT_SUCCESS(Status))
+            return Status;
+#endif
         if (FreeStorage) {
             ExFreePoolWithTag(Device, APPLE_DISPLAY_POOL_TAG);
         } else {
@@ -10119,7 +10185,9 @@ NTSTATUS AppleDisplayLibrarySetJ813ResourceInventory(
         AppleDisplayJ813OwnerActive()) return STATUS_INVALID_DEVICE_STATE;
     if (asi_j813_resources_validate(Memory, Count, 0, Normalized) != ASI_J813_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    if (InterlockedCompareExchange(&AppleDisplayJ813EmbeddedClaimed, 1, 0) != 0)
+    if (InterlockedCompareExchange(&AppleDisplayJ813EmbeddedClaimed,
+            AppleDisplayJ813ClaimInventory, AppleDisplayJ813ClaimFree) !=
+        AppleDisplayJ813ClaimFree)
         return STATUS_DEVICE_BUSY;
     RtlCopyMemory(AppleDisplayJ813EmbeddedMemory, Normalized, sizeof(Normalized));
     AppleDisplayJ813EmbeddedDevice = Device;
