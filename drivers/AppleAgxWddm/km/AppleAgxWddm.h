@@ -3773,9 +3773,11 @@ typedef struct _AGXW_ADAPTER {
     BOOLEAN G17PrimaryWriteContract;
     PVOID G17PrimaryWriteQuarantine; /* retained through loss until reboot */
     ULONG G17PrimaryWriteQuarantineCount;
+    PVOID G17PrimaryPool; /* bounded pre-publication NC backing; session-owned */
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
+NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     const struct agxw_submit_private *Private, uint32_t Bytes,
     AGXW_PRIMARY_WRITE_SET **Set);
@@ -4076,7 +4078,7 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5b600 for the v144 G17 GET_PARAMS record;
  * -> 0x5b688 for the v145 never-fail paging, SINGLE_PAGE and paging
  *    telemetry fields (0.19.17.0). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b6a0u,
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b6a8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4532,6 +4534,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                    UINT SubmissionFenceId, BOOLEAN *ArmPoll);
 /* The 2 ms completion worker (PASSIVE, no lock held). */
 VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter);
 /* Any IRQL: a G17 fence is queued or running (not yet reported). The preempt
  * acknowledgement waits on it (FAILURE-MODEL.md A8). */

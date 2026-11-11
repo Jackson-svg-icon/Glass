@@ -5,7 +5,7 @@ from pathlib import Path
 H=Path(__file__).resolve().parent; S=H.parents[1]; D=S/'drivers/AppleAgxWddm'
 def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 def function(text,name):
-    hit=list(re.finditer(r'(?m)^(?:static\s+)?(?:inline\s+)?[^\n;{}]+\b'+name+r'\s*\(',text))
+    hit=list(re.finditer(r'(?m)^(?![ \t])(?:static\s+)?(?:inline\s+)?[^\n;{}]+\b'+name+r'\s*\(',text))
     # Also include split return type / function-name style in Mesa; call-site
     # matches above must not hide the actual definition.
     hit+=list(re.finditer(r'(?m)^'+name+r'\s*\(',text))

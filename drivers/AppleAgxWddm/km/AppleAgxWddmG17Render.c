@@ -2161,6 +2161,25 @@ VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live
 
 /* ---- Completion (the 2 ms poll worker) ---------------------------------------------- */
 
+/* DeviceLock held: CPU access requires real retirement, including retained
+ * owner slots, not only a zero software fence counter. */
+BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    if (st == NULL || st->Boot == NULL || !st->Boot->running || st->Boot->faulted ||
+        InterlockedCompareExchange(&st->Lost, 0, 0) != 0 ||
+        InterlockedCompareExchange(&st->TimeoutPending, 0, 0) != 0 ||
+        Adapter->G17PrimaryWriteQuarantineCount != 0)
+        return FALSE;
+    for (ULONG i = 0; i < AGXW_G17R_SLOTS; i++) {
+        AGXW_G17R_VM *vm = &st->Vm[i];
+        if (vm->Inflight || vm->PendingCount != 0 || vm->PrimaryWrites != NULL ||
+            vm->JobBroken || (vm->Job != NULL && !agxw_g17_job_retirement_proven(vm->Job)))
+            return FALSE;
+    }
+    return TRUE;
+}
+
 _Use_decl_annotations_
 BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter)
 {

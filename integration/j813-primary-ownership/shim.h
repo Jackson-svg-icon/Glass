@@ -58,6 +58,7 @@ typedef struct _RECORD {
  KERNEL Backing;struct ntasi_agx_bo_shadow_page Page;LONG DisplayReferenceCount;
 } RECORD,*PAGXW_ALLOCATION_FALLBACK_RECORD;
 struct _ALLOCATION {
+ bool PrimaryCpuWriteActive,PrimaryCpuWriteFailed,PrimaryCpuWriteCompleted;
  bool valid,DirectScanout;struct {bool primary,direct_scanout,shareable,cpu_visible,cached;}Plan;
  PAGXW_ALLOCATION ContentDonor;LONG SubmissionReferenceCount,PrimaryWriteReferenceCount,DisplayReferenceCount,GpuWriteCompletedCount;
  SIZE_T ShadowPageCount;RECORD *records;
