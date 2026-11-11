@@ -8,6 +8,14 @@
 typedef void VOID;
 typedef void *PVOID;
 typedef int NTSTATUS;
+typedef int BOOLEAN;
+#define RtlZeroMemory(p,n) memset(p,0,n)
+#define MAXULONG UINT32_MAX
+#define J813S_PAGE 16384u
+#define AGXW_DISPLAY_NATIVE_PAGE_SIZE 16384u
+#define AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS 1u
+#define STATUS_INVALID_PARAMETER -3
+#define STATUS_DEVICE_NOT_READY -4
 typedef unsigned long ULONG;
 typedef struct {
     struct asi_j813_external External;
@@ -40,6 +48,7 @@ static void AppleDisplayJ813OwnerStop(void)
     J813sOwner->stops++;J813sOwner->Stopped=1;
 }
 #include "quiesce-platform.inc"
+#include "scanout-consumer.inc"
 
 static int quiesce(struct asi_j813_external *b, struct asi_j813_owner *o)
 {
@@ -67,6 +76,29 @@ static void run_quiesce(const char *dir, unsigned fault)
     CHECK(asi_j813_owner_init(&o,&session,&gate,&boot_scanout)==0);
     CHECK(asi_j813_owner_attach_surfaces(&o,&session,&gate,SHADOW_PA,BACK_PA,
               (uint64_t)FB_STRIDE*FB_H,FB_W,FB_H,FB_STRIDE)==0);
+    /* Actual provider -> actual KMD capability admission before any map or
+     * callback publication. The period remains deliberately unknown. */
+    struct apple_display_scanout_caps_v3 caps, changed;
+    CHECK(AppleDisplayJ813ScanoutCaps(&caps)==0);
+    CHECK(AgxwDisplayCapsMatchBackend(&caps,TRUE,16666700));
+    CHECK(!AgxwDisplayCapsMatchBackend(&caps,FALSE,16666700));
+    changed=caps;changed.supports_vsync=1;
+    CHECK(!AgxwDisplayCapsMatchBackend(&changed,TRUE,16666700));
+    changed=caps;changed.frame_period_ns=16666667;
+    CHECK(!AgxwDisplayCapsMatchBackend(&changed,TRUE,16666700));
+    changed=caps;changed.completion_source=APPLE_DISPLAY_COMPLETION_DCPEP_D589;
+    CHECK(!AgxwDisplayCapsMatchBackend(&changed,TRUE,16666700));
+    changed=caps;changed.retirement_model=APPLE_DISPLAY_RETIREMENT_QUIESCE_BARRIER;
+    CHECK(!AgxwDisplayCapsMatchBackend(&changed,TRUE,16666700));
+    changed=caps;changed.width=0x40000000u;
+    CHECK(!AgxwDisplayCapsMatchBackend(&changed,TRUE,16666700));
+    changed=caps;changed.max_outstanding_presents=2;
+    CHECK(!AgxwDisplayCapsMatchBackend(&changed,TRUE,16666700));
+    changed=caps;changed.completion_source=APPLE_DISPLAY_COMPLETION_DCPEP_D589;
+    changed.frame_period_ns=16666667;
+    CHECK(AgxwDisplayCapsMatchBackend(&changed,FALSE,16666700));
+    changed.frame_period_ns=8333333;
+    CHECK(!AgxwDisplayCapsMatchBackend(&changed,FALSE,16666700));
     /* Complete an actual DOD flip onto back1 before external acquisition. */
     struct asi_j813_rect damage={0,0,FB_W,FB_H},copy;
     uint32_t index=0;int valid=0;

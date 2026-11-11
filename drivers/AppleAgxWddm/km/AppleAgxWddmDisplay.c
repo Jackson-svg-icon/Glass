@@ -462,13 +462,44 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
                               AGXW_DISPLAY_MAP_SCANOUT_STAGE_NONE);
 }
 
+static BOOLEAN AgxwDisplayCapsMatchBackend(
+    const struct apple_display_scanout_caps_v3 *Caps,
+    BOOLEAN J813, uint64_t ActivePeriodNs)
+{
+    uint64_t delta;
+    if (Caps == NULL || Caps->version != APPLE_DISPLAY_GPU_INTERFACE_VERSION_3 ||
+        Caps->width == 0u || Caps->width > MAXULONG / 4u || Caps->height == 0u ||
+        Caps->stride != Caps->width * 4u ||
+        Caps->format != APPLE_DISPLAY_FMT_BGRA8888 ||
+        Caps->dart_page_size != AGXW_DISPLAY_NATIVE_PAGE_SIZE ||
+        Caps->max_outstanding_presents < AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS)
+        return FALSE;
+    if (J813) {
+        return Caps->completion_source == APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED &&
+            Caps->retirement_model == APPLE_DISPLAY_RETIREMENT_EXACT_SWAP &&
+            Caps->supports_surface_switch == 1u && Caps->supports_vsync == 0u &&
+            Caps->frame_period_ns == 0u && Caps->completion_max_irql == PASSIVE_LEVEL &&
+            Caps->max_outstanding_presents == 1u;
+    }
+    delta = Caps->frame_period_ns > ActivePeriodNs
+        ? Caps->frame_period_ns - ActivePeriodNs : ActivePeriodNs - Caps->frame_period_ns;
+    if (Caps->frame_period_ns == 0u || delta > UINT64_C(50)) return FALSE;
+    if (Caps->completion_source == APPLE_DISPLAY_COMPLETION_NONE &&
+        Caps->retirement_model == APPLE_DISPLAY_RETIREMENT_QUIESCE_BARRIER)
+        return TRUE;
+    return (Caps->completion_source == APPLE_DISPLAY_COMPLETION_DCPEP_D589 ||
+            Caps->completion_source == APPLE_DISPLAY_COMPLETION_DCPEP_POLLED ||
+            Caps->completion_source == APPLE_DISPLAY_COMPLETION_IBOOT_SYNC) &&
+        Caps->retirement_model == APPLE_DISPLAY_RETIREMENT_EXACT_SWAP;
+}
+
 NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 {
     QUERY_INTERFACE query;
     struct apple_display_scanout_caps_v3 observed_caps;
     NTSTATUS status = STATUS_SUCCESS;
     uint64_t active_frame_period_ns;
-    uint64_t frame_period_delta_ns;
+    BOOLEAN j813;
     uint64_t surface_bytes;
     SIZE_T reference_capacity;
     ULONG index;
@@ -482,6 +513,7 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             &Adapter->DisplayVsyncRundownCompleted, 0, 0) != 0) {
         return STATUS_DEVICE_NOT_READY;
     }
+    j813 = AgxwIsJ813UnifiedOwner(Adapter);
     if (Adapter->Display.ActiveVsyncPeriod100ns == 0u ||
         Adapter->Display.ActiveRefreshMilliHz == 0u ||
         Adapter->Display.ActiveRefreshHz == 0u) {
@@ -492,6 +524,9 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
      * DCPEP retains the more precise integer-nanosecond 1/rate period. */
     active_frame_period_ns =
         (uint64_t)Adapter->Display.ActiveVsyncPeriod100ns * UINT64_C(100);
+    /* J813 uses this nominal/emulated cadence too. Its D590 completion
+     * controls buffer retirement independently; no timer tick proves a
+     * physical raster phase or permits a scanout page to be reused. */
     if (Adapter->DisplayVsyncTimer == NULL) {
         Adapter->DisplayVsyncTimer = ExAllocateTimer(
             AgxwDisplayVsyncTimerCallback, Adapter,
@@ -506,7 +541,7 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(
         &Adapter->DisplayVsyncRefreshMilliHz,
         (LONG)Adapter->Display.ActiveRefreshMilliHz);
-    if (!Adapter->Display.DcpTakeoverActive) {
+    if (!j813 && !Adapter->Display.DcpTakeoverActive) {
         /* Explicit POST-only diagnostic mode. Once DCP takeover is active,
          * failure to negotiate exact v3 retirement is fatal. */
         (VOID)InterlockedExchange(
@@ -547,31 +582,11 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     if (!NT_SUCCESS(status)) {
         goto DirectFailure;
     }
-    if (Adapter->DisplayScanoutCaps.version !=
-            APPLE_DISPLAY_GPU_INTERFACE_VERSION_3 ||
-        Adapter->DisplayScanoutCaps.width == 0u ||
-        Adapter->DisplayScanoutCaps.height == 0u ||
-        Adapter->DisplayScanoutCaps.stride !=
-            Adapter->DisplayScanoutCaps.width * 4u ||
-        Adapter->DisplayScanoutCaps.format != APPLE_DISPLAY_FMT_BGRA8888 ||
-        Adapter->DisplayScanoutCaps.dart_page_size !=
-            AGXW_DISPLAY_NATIVE_PAGE_SIZE ||
-        Adapter->DisplayScanoutCaps.max_outstanding_presents <
-            AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS) {
-        status = STATUS_GRAPHICS_DRIVER_MISMATCH;
-        goto DirectFailure;
-    }
-    frame_period_delta_ns =
-        Adapter->DisplayScanoutCaps.frame_period_ns > active_frame_period_ns
-            ? Adapter->DisplayScanoutCaps.frame_period_ns -
-                  active_frame_period_ns
-            : active_frame_period_ns -
-                  Adapter->DisplayScanoutCaps.frame_period_ns;
-    /* A 100 ns timer interval can represent an exact nanosecond period only
-     * to the nearest 100 ns. Require both drivers to describe the same
-     * rounded period; 60 Hz and 120 Hz are each 33 ns from that boundary. */
-    if (Adapter->DisplayScanoutCaps.frame_period_ns == 0u ||
-        frame_period_delta_ns > UINT64_C(50)) {
+    if (!AgxwDisplayCapsMatchBackend(&Adapter->DisplayScanoutCaps, j813,
+                                     active_frame_period_ns) ||
+        (j813 && (Adapter->DisplayScanoutCaps.width != Adapter->Display.FrameBuffer.width ||
+                  Adapter->DisplayScanoutCaps.height != Adapter->Display.FrameBuffer.height ||
+                  Adapter->DisplayScanoutCaps.stride != Adapter->Display.FrameBuffer.stride))) {
         status = STATUS_GRAPHICS_DRIVER_MISMATCH;
         goto DirectFailure;
     }
@@ -593,21 +608,6 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             &Adapter->DisplayScanoutMode,
             AGXW_DISPLAY_SCANOUT_UNAVAILABLE);
         goto OpenPublication;
-    }
-    if ((Adapter->DisplayScanoutCaps.completion_source !=
-             APPLE_DISPLAY_COMPLETION_DCPEP_D589 &&
-         Adapter->DisplayScanoutCaps.completion_source !=
-             APPLE_DISPLAY_COMPLETION_DCPEP_POLLED &&
-         Adapter->DisplayScanoutCaps.completion_source !=
-             APPLE_DISPLAY_COMPLETION_IBOOT_SYNC) ||
-        Adapter->DisplayScanoutCaps.retirement_model !=
-            APPLE_DISPLAY_RETIREMENT_EXACT_SWAP) {
-        /* Never accept a capability pair that promises retirement without a
-         * completion source (or vice versa).  Either D589 carrier is a valid
-         * source: the message and the retirement it proves are identical, and
-         * the display side only reports POLLED after observing one. */
-        status = STATUS_GRAPHICS_DRIVER_MISMATCH;
-        goto DirectFailure;
     }
     surface_bytes = (uint64_t)Adapter->DisplayScanoutCaps.stride *
                     Adapter->DisplayScanoutCaps.height;
@@ -1669,6 +1669,9 @@ NTSTATUS AgxwGetScanLine(
         Args->VidPnTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
         return STATUS_INVALID_PARAMETER;
     }
+
+    if (AgxwIsJ813UnifiedOwner(adapter))
+        return STATUS_NOT_SUPPORTED;
 
     /*
      * DCP exposes completed swaps but no raster scan counter or periodic
