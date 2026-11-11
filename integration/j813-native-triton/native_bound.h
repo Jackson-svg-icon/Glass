@@ -15,7 +15,7 @@ struct j813_module {
 static struct j813_module j813_modules[] = {
     {"dxvk_dxgi.dll", "884b87ef71fbff085e9920565f3a57906f4643f1fc64cfe3929db15221f428aa", {0}, NULL},
     {"dxvk_d3d11.dll", "c36b1639bc88c56ee571d7b2dcdd59728e7ec85d352881967ee3dcf0e724dd0e", {0}, NULL},
-    {"vulkan_asahi.dll", "6ed7380a57db59def52ab4603909b9c7f298649ed9584844f083905739494213", {0}, NULL},
+    {"vulkan_asahi.dll", "6a039e7fd089f1e9455af1ed92208490c746c430d6b0c879814158d1d881a1de", {0}, NULL},
     {"vulkan-1.dll", "0429254808e7c7800df2571a4aea692bf285329e888c9aca31ae584305e1df43", {0}, NULL},
     {"d3dcompiler_47.dll", NULL, {0}, NULL},
     {"dxvk.conf", "731be0c56181ed215e084b334360fdfba53fda08963f74759153e01e23598039", {0}, NULL},
