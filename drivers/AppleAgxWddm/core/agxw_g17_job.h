@@ -44,6 +44,10 @@ extern "C" {
 #define AGXW_G17_JOB_CONTEXT 5u
 #define AGXW_G17_JOB_MAX_RUNS 64u
 #define AGXW_G17_JOB_JOURNAL 256u
+/* Each of target/TPC can grow eight times: 16 KiB through 4 MiB.
+ * Prior backing remains owned and participates in scrub/rebind. */
+#define AGXW_G17_JOB_RETIRED_TARGETS 16u
+#define AGXW_G17_JOB_MAX_USER_OBJECTS (35u + AGXW_G17_JOB_RETIRED_TARGETS)
 #define AGXW_G17_JOB_SNAPSHOTS 5u
 #define AGXW_G17_JOB_TRACE_MAGIC UINT32_C(0x4a373147) /* 'G17J' */
 #define AGXW_G17_JOB_TRACE_VERSION 2u
@@ -439,6 +443,8 @@ struct agxw_g17_job {
     struct agxw_g17_job_object pb_blocks[3], page_list, metrics, scene, discard;
     struct agxw_g17_job_object target, tpc, deflake, ta_status, fragment_status, auxiliary;
     struct agxw_g17_job_object compute;
+    struct agxw_g17_job_object retired_targets[AGXW_G17_JOB_RETIRED_TARGETS];
+    uint32_t retired_target_count;
     uint64_t heapmeta_offset;
     uint64_t compact_next, auxiliary_next;
     struct agxw_g17_job_memory graph, signals, queues, job_list, entries[2];
@@ -695,15 +701,16 @@ int agxw_g17_job_scrub_enforced(const struct agxw_g17_job *job);
 
 /* Items 71-77, the WDDM path. Publish the next generation and return
  * without waiting: `command` (NULL repeats the previous one) is translated
- * and must keep generation 1's dimensions; with the split on only the TA
- * record goes out. `expect` (NULL in WDDM) refills the output with 0xa5
+ * and may rebuild target state after all installed queues retire; with the
+ * split on only the TA record goes out. `expect` (NULL in WDDM) refills the output with 0xa5
  * and has service read it back at retirement. Refusals write nothing
  * (ERR_STATE, ERR_BUSY, ERR_TRANSLATE: the session continues); a failure
  * after the first write faults the session. */
 int agxw_g17_job_submit(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect);
-/* 0.19.18.0: the check agxw_g17_job_submit (compare = 1, against
- * job->parameters) or agxw_g17_job_open (compare = 0) runs on a command,
+/* Translate a command; compare = 1 additionally diagnoses differences from
+ * job->parameters for the historical fixed-shape refusal replay. Production
+ * submit uses compare = 0 plus the owned target-rebuild admission,
  * with the client VM's covers() supplied by the caller (NULL: the job's own
  * VM walk). For the refusal replay (integration/agx-wddm-g17-refusal), on a
  * zeroed job whose parameters hold the retained values. Writes job->next_*,
@@ -767,6 +774,10 @@ void agxw_g17_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
 int agxw_g17_job_open_compute(struct agxw_g17_job *, struct agxw_g17_boot *,
                                const struct agxw_g17_job_ops *, const uint8_t *,
                                const struct agxw_g17_job_vm *, const void *, size_t);
+/* First graphics use installs the graphics owner. Later calls prepare an
+ * admitted size change only after all-queue retirement; no draw is published.
+ * The KMD must refresh its census when retired_target_count changes, before
+ * submit. Partial allocation/mapping errors fault and retain the whole job. */
 int agxw_g17_job_prepare_graphics(struct agxw_g17_job *, const void *, size_t);
 /* Complete census or zero; never a truncated/partially valid list. */
 uint32_t agxw_g17_job_collect_objects(struct agxw_g17_job *,

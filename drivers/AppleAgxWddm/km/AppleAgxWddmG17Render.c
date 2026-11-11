@@ -54,7 +54,7 @@
 #define AGXW_G17R_RETAINED 64u
 #define AGXW_G17R_SLOTS (AGXW_VM_CONTEXT_COUNT + AGXW_G17R_RETAINED)
 /* Driver objects per job (agxw_g17_job.h user objects) and the largest one. */
-#define AGXW_G17R_OBJECTS 48u
+#define AGXW_G17R_OBJECTS AGXW_G17_JOB_MAX_USER_OBJECTS
 #define AGXW_G17R_OBJECT_PAGES 256u
 /* DestroyDevice waits this long, servicing, for a VM's work to go idle (fix 3). */
 #define AGXW_G17R_DESTROY_WAIT_MS 1000u
@@ -1730,16 +1730,24 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT,
                                      AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))
         return STATUS_INVALID_PARAMETER;
-    if (!compute && !Vm->Job->graphics_ready)
+    if (!compute)
     {
+        const BOOLEAN hadGraphics = Vm->Job->graphics_ready;
+        const uint32_t retainedTargets = Vm->Job->retired_target_count;
         result = agxw_g17_job_prepare_graphics(Vm->Job, Payload, Bytes);
         if (result != 0)
             goto completed;
-        Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, Vm->Objects, AGXW_G17R_OBJECTS);
-        if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u))
+        /* New graphics state or target growth adds mappings. Refresh the
+         * entire census before publication; unchanged backing keeps the
+         * census already checked above, avoiding another scan every draw. */
+        if (!hadGraphics || retainedTargets != Vm->Job->retired_target_count)
         {
-            *Lost = TRUE;
-            return STATUS_DEVICE_HARDWARE_ERROR;
+            Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, Vm->Objects, AGXW_G17R_OBJECTS);
+            if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u))
+            {
+                *Lost = TRUE;
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
         }
     }
     result = compute ? agxw_g17_job_submit_compute(Vm->Job, Payload, Bytes, Fence)

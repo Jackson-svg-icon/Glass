@@ -50,6 +50,9 @@
 #ifndef AGXW_G17_COLD_MODEL
 #define AGXW_G17_COLD_MODEL 0
 #endif
+#ifndef AGXW_G17_TARGET_MODEL
+#define AGXW_G17_TARGET_MODEL 0
+#endif
 #define X_COLD_SHIFT (AGXW_G17_COLD_MODEL ? UINT64_C(0x30000) : 0)
 #define X_PAGE_LIST (UINT64_C(0x1000598000) + X_COLD_SHIFT)
 #define X_METRICS (UINT64_C(0x10005c0000) + X_COLD_SHIFT)
@@ -153,7 +156,8 @@ static struct
     int compute_doorbells, compute_installed, compute_install_countdown, compute_countdown;
     int compute_ran, compute_shape_ok, compute_objects_ok, compute_reads;
     uint32_t compute_generation, outer_shift;
-    uint32_t model_dimension, cold_usc_units, cold_uma_cursor; /* cold-model expectations, not hardware evidence */
+    uint32_t model_dimension, model_height, cold_usc_units, cold_uma_cursor;
+    uint64_t model_target_va, model_tpc_va, model_heapmeta_offset; /* cold-model expectations, not hardware evidence */
     uint64_t compute_base, compute_end, compute_pipeline;
     uint64_t stream_base[64], stream_end[64]; /* per compute generation (% 64); 0: compute_base/end */
     struct xeffect effects[X_EFFECTS];
@@ -296,7 +300,7 @@ static uint32_t pointer_word(int s, uint32_t off)
 static void x_parameters(struct agxw_g17_render_parameters *p, struct agxw_g17_render_controls *c)
 {
     agxw_g17_source_rsrc8(p);
-    p->width = jm.model_dimension ? jm.model_dimension : 256, p->height = p->width, p->layers = 1, p->utile_width = 32, p->utile_height = 32;
+    p->width = jm.model_dimension ? jm.model_dimension : 256, p->height = jm.model_height ? jm.model_height : p->width, p->layers = 1, p->utile_width = 32, p->utile_height = 32;
     p->context_base = UINT64_C(0x1000000000);
     p->encoder = UINT64_C(0x1000018000);
     p->utile_config = 0xa000, p->multisample_control = 0x88, p->ppp_control = 0x202;
@@ -316,7 +320,9 @@ static void x_parameters(struct agxw_g17_render_parameters *p, struct agxw_g17_r
     p->aux_fb_flags = 0x10c000, p->aux_fb_page_count = 0x100000;
     p->lifecycle = UINT64_C(0x4089f4c0508e74d), p->fragment_lifecycle = UINT64_C(0x4089f4c0508e74c);
     p->absolute_pointers = 0;
-    p->tilemap = X_TARGET, p->heapmeta = X_TARGET + 0x1000, p->tpc = X_TPC;
+    p->tilemap = jm.model_target_va ? jm.model_target_va : X_TARGET;
+    p->heapmeta = p->tilemap + (jm.model_heapmeta_offset ? jm.model_heapmeta_offset : 0x1000);
+    p->tpc = jm.model_tpc_va ? jm.model_tpc_va : X_TPC;
     p->deflake_3 = X_DEFLAKE, p->deflake_2 = X_DEFLAKE + 0x40, p->deflake_1 = X_DEFLAKE + 0x340;
     p->ta_status = X_TA_STATUS, p->fragment_status = X_FRAGMENT_STATUS, p->aux_fb = X_AUX;
     p->cycle = X_SCENE - UINT64_C(0x1000000000) + 0x40;
@@ -730,6 +736,17 @@ static void x_open_content(uint64_t va, uint8_t *out, uint64_t bytes)
         for (int blk = 0; blk < 3; blk++)
             for (int p = 0; p < 16; p++)
                 st32(out, (size_t)(blk * 16 + p) * 4, (uint32_t)((x_pb_blocks[blk] - UINT64_C(0x1000000000)) >> 15) + (uint32_t)p);
+    else if (va == X_DEFLAKE && AGXW_G17_TARGET_MODEL)
+    {
+        const uint32_t w = jm.model_dimension ? jm.model_dimension : 256u;
+        const uint32_t h = jm.model_height ? jm.model_height : w;
+        float halfw = (float)w / 2.0f, halfh = (float)h / 2.0f, neg = -halfh;
+        uint32_t fw, fh, fn;
+        memcpy(&fw, &halfw, 4); memcpy(&fh, &halfh, 4); memcpy(&fn, &neg, 4);
+        st32(out,0x9c0,0x3000); st32(out,0x9c4,0x80000000u|((w+31u)/32u-1u));
+        st32(out,0x9c8,(h+31u)/32u-1u); st32(out,0x9d0,fw); st32(out,0x9d4,fw);
+        st32(out,0x9d8,fh); st32(out,0x9dc,fn); st32(out,0x9e4,0x3f800000u);
+    }
     else if (va == X_DEFLAKE && jm.captured_deflake)
         memcpy(out, jm.captured_deflake, 0x4000);
     else if (va == X_DEFLAKE)
@@ -1214,7 +1231,13 @@ static void fw_check_next(uint32_t gen)
         static uint8_t first[0x8000];
         int same;
         tib_at_doorbell(gen, g);
-        memcpy(first, jm.gen1_graph, sizeof(first));
+        if (AGXW_G17_TARGET_MODEL)
+        {
+            memset(first, 0, sizeof(first));
+            expect(x_descriptors(first) == 0, "resized descriptors encode explicit fixture geometry/placements");
+        }
+        else
+            memcpy(first, jm.gen1_graph, sizeof(first));
         mask_stamps(first);
         mask_stamps(g);
         /* Stage 1: generation 1's bytes with this generation's tib at the sites. */
@@ -1222,7 +1245,7 @@ static void fw_check_next(uint32_t gen)
         same = !memcmp(first, g, sizeof(g));
         if (gen <= X_TIB_GENERATIONS)
             jm.rest_ok[gen] = same;
-        expect(same, "generation %u: descriptors restored from generation 1", gen);
+        expect(same, "generation %u: descriptors match current independently specified target geometry", gen);
     }
     expect(k32(X_SIGNALS + 0x4000 + 40) == stamp - 0x100 && k32(X_SIGNALS + 0x4000 + 44) == stamp - 0x100,
            "generation %u: stamps only from firmware, both still the previous generation's (item 89)", gen);

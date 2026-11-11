@@ -316,11 +316,11 @@ static void cold_real64(void)
     check(km_submit(render,rn,2)==0 && km_run(20000)==0 && job->parameters.width==64 && job->parameters.height==64 && job->generation==1 && !m.violations,
           "actual64x64 request builds64 descriptors and retires after cold compute (modeled firmware output)");
     compute_ok("compute after64",cmd,n,3,STREAM_VA,STREAM_VA+48);
-    rn=render_cmd(render,0);a=jm.allocations;d=jm.doorbells;
+    rn=render_cmd(render,0);((struct agxw_g17_uapi_cmd_render *)(render+CMD_HEADER))->base.width_px=0; a=jm.allocations;d=jm.doorbells;
     check(agxw_g17_job_submit(job,render+CMD_HEADER,rn-CMD_HEADER,4,NULL)==AGXW_G17_JOB_ERR_TRANSLATE && jm.allocations==a && jm.doorbells==d,
-          "retained64 shape still refuses256 without a replacement-storage transaction");
+          "retained64 owner refuses malformed zero-width command without mutation");
     owner_evidence("real64");artifact("requested64-command.bin",&job->parameters,sizeof(job->parameters));boot_end();
-    end("independent64 and256 workload coverage; resize/profile gates unchanged, no probe narrowed");
+    end("independent64 and256 workload coverage; profile refusal unchanged; resize covered by target-lifecycle E2E");
 }
 static void lazy_mapping_failures(void)
 {
@@ -341,7 +341,10 @@ static void lazy_mapping_failures(void)
     }
     end("every graphics extension mapping transaction, retained common owner never reset");
 }
-int main(int argc,char **argv)
+#ifndef AGXW_G17_COLD_ENTRY
+#define AGXW_G17_COLD_ENTRY main
+#endif
+int AGXW_G17_COLD_ENTRY(int argc,char **argv)
 {
     if(argc<2)return 2;out_dir=argv[1];setvbuf(stdout,NULL,_IOLBF,0);
     job=calloc(1,sizeof(*job));job2=calloc(1,sizeof(*job2));boot=calloc(1,sizeof(*boot));

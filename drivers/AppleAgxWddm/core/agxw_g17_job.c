@@ -797,8 +797,16 @@ static int target_object_bytes(uint32_t width, uint32_t height, uint16_t layers,
 {
     if (agxw_g17_render_target_layout(width, height, layers, utile_width, utile_height, 1, layout) != 0)
         return -1;
-    sizes[0] = layout->target_bytes;
-    sizes[1] = layout->tpc_bytes;
+    const uint64_t requested[2] = {layout->target_bytes, layout->tpc_bytes};
+    for (unsigned i = 0; i < 2u; i++)
+    {
+        uint64_t capacity = PAGE;
+        if (requested[i] == 0u || requested[i] > PAGE * AGXW_G17_JOB_JOURNAL)
+            return -1;
+        while (capacity < requested[i])
+            capacity *= 2u;
+        sizes[i] = capacity;
+    }
     sizes[2] = sizes[3] = sizes[4] = AGXW_G17_TARGET_PAGE_BYTES;
     sizes[5] = AGXW_G17_TARGET_AUX_BYTES;
     return 0;
@@ -971,6 +979,11 @@ static int validate_user_objects(struct agxw_g17_job *j)
             return status;
     for (unsigned i = 0; i < 14u; i++)
         if ((status = validate_object(j, compact[i], KERNEL_START, COMPACT_END)) != 0)
+            return status;
+    if (j->retired_target_count > AGXW_G17_JOB_RETIRED_TARGETS)
+        return fail(j, AGXW_G17_JOB_ERR_MAPPING, j->retired_target_count);
+    for (uint32_t i = 0; i < j->retired_target_count; i++)
+        if ((status = validate_object(j, &j->retired_targets[i], KERNEL_START, COMPACT_END)) != 0)
             return status;
     return 0;
 }
@@ -2035,6 +2048,76 @@ static int ttbat_names_vm(const struct agxw_g17_job *j)
            get64(ttbs, (size_t)j->context * 16u + 8u) == j->vm_ttb[1];
 }
 
+/* Replace only the size-dependent target state of a genuinely retired owner.
+ * Geometric capacity growth bounds retained backing and VA use. No old object
+ * is freed/unmapped or omitted from the cross-owner census. */
+static int prepare_target(struct agxw_g17_job *j)
+{
+    const struct agxw_g17_render_parameters *p = &j->next_parameters;
+    struct agxw_g17_target_layout layout;
+    struct agxw_g17_job_object *objects[6] = {&j->target, &j->tpc, &j->deflake,
+                                             &j->ta_status, &j->fragment_status, &j->auxiliary};
+    uint64_t sizes[6], cursor = j->compact_next;
+    uint32_t growth = 0;
+    int status;
+
+    if (p->width == j->parameters.width && p->height == j->parameters.height &&
+        p->layers == j->parameters.layers && p->utile_config == j->parameters.utile_config)
+        return 0;
+    if (!j->graphics_ready || !j->succeeded || j->faulted || j->inflight_generation ||
+        j->generation == 0u || j->generation >= GENERATION_MAX ||
+        j->boot == NULL || !j->boot->running || j->boot->faulted ||
+        j->boot->roles[0].crashed || j->boot->roles[1].crashed ||
+        (j->external_vm && !ttbat_names_vm(j)))
+        return AGXW_G17_JOB_ERR_STATE;
+    if (!owner_retired(j))
+        return AGXW_G17_JOB_ERR_BUSY;
+    /* All refusal-only arithmetic precedes any allocation or target write. */
+    if (target_object_bytes(p->width, p->height, p->layers, p->utile_width, p->utile_height,
+                            sizes, &layout) != 0)
+        return AGXW_G17_JOB_ERR_TRANSLATE;
+    for (unsigned i = 0; i < 2u; i++)
+        if (sizes[i] > objects[i]->bytes)
+        {
+            const uint64_t va = (cursor + OBJECT_ALIGN - 1u) & ~(OBJECT_ALIGN - 1u);
+            const uint64_t reserve = sizes[i] + 2u * PAGE;
+            if (va < cursor || va > COMPACT_END || reserve > COMPACT_END - va ||
+                overlaps_runs(j, va, reserve))
+                return AGXW_G17_JOB_ERR_TRANSLATE;
+            cursor = va + reserve;
+            growth++;
+        }
+    if (j->retired_target_count > AGXW_G17_JOB_RETIRED_TARGETS ||
+        growth > AGXW_G17_JOB_RETIRED_TARGETS - j->retired_target_count)
+        return AGXW_G17_JOB_ERR_TRANSLATE;
+    /* Validate all current/retained leaves, permissions and guard pages before
+     * changing backing. KMD also validates its census before and after this. */
+    if ((status = validate_user_objects(j)) != 0)
+        goto failed;
+    for (unsigned i = 0; i < 2u; i++)
+        if (sizes[i] > objects[i]->bytes)
+        {
+            j->retired_targets[j->retired_target_count++] = *objects[i];
+            /* user_object writes directly to job-owned storage: even a partial
+             * allocation/map failure remains retained on this faulted owner. */
+            if ((status = user_object(j, &j->compact_next, COMPACT_END, sizes[i], 2u,
+                                      AGXW_G17_JOB_MEM_TARGET, objects[i])) != 0)
+                goto failed;
+        }
+    for (unsigned i = 0; i < 6u; i++)
+        memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);
+    j->parameters = j->next_parameters;
+    j->heapmeta_offset = layout.heapmeta_offset;
+    if ((status = encode_deflake(j)) != 0 || (status = validate_user_objects(j)) != 0 ||
+        (status = apply_owned_state(j)) != 0)
+        goto failed;
+    record_placements(j);
+    return 0;
+failed:
+    fault(j);
+    return status;
+}
+
 int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect)
 {
@@ -2095,17 +2178,22 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         return AGXW_G17_JOB_ERR_BUSY; /* all installed queues, not just graphics */
     if (command != NULL)
     {
-        /* Item 75: translate and compare before any write; a refusal leaves no
+        /* Translate before any target write; a refusal leaves no
          * trace. Its evidence is a separate copy, j->refusal (0.19.18.0). */
         const uint32_t saved_stage = j->trace.failed_stage;
         const int32_t saved_status = j->trace.status;
         const uint64_t saved_detail = j->trace.detail;
-        status = check_command(j, command, command_bytes, 1, &j->refusal);
+        status = check_command(j, command, command_bytes, 0, &j->refusal);
         j->trace.failed_stage = saved_stage;
         j->trace.status = saved_status;
         j->trace.detail = saved_detail;
         if (status != 0)
             return status;
+        if ((status = prepare_target(j)) != 0)
+        {
+            j->refusal.status = status;
+            return status;
+        }
     }
 
     /* From the first write on, failures fault (items 52-56, 71). */
@@ -3195,7 +3283,11 @@ static int graph_owned(struct agxw_g17_job *j)
     return 0;
 }
 
-#define USER_OBJECTS (2u + USC_BLOCKS + 7u + 6u + 1u)
+#define USER_OBJECTS AGXW_G17_JOB_MAX_USER_OBJECTS
+_Static_assert(USER_OBJECTS == 2u + USC_BLOCKS + 7u + 6u + 1u + AGXW_G17_JOB_RETIRED_TARGETS,
+               "complete job-owned mapping census");
+_Static_assert(AGXW_G17_JOB_JOURNAL == (1u << 8) && AGXW_G17_JOB_RETIRED_TARGETS == 2u * 8u,
+               "bounded doubling from one page through the mapping limit");
 /* Every driver object the job placed in its VM (user_object), in build order. */
 static uint32_t user_objects(struct agxw_g17_job *j, struct agxw_g17_job_object *out[USER_OBJECTS])
 {
@@ -3217,6 +3309,11 @@ static uint32_t user_objects(struct agxw_g17_job *j, struct agxw_g17_job_object 
             if (rest[i]->mapped || rest[i]->memory.cpu != NULL || rest[i]->bytes || rest[i]->va)
                 return 0; /* an undeclared/partial graphics mapping is not absent */
     out[n++] = &j->compute;
+    if (j->retired_target_count > AGXW_G17_JOB_RETIRED_TARGETS ||
+        (!j->graphics_prepared && j->retired_target_count != 0u))
+        return 0;
+    for (uint32_t i = 0; i < j->retired_target_count; i++)
+        out[n++] = &j->retired_targets[i];
     return n;
 }
 
@@ -3562,7 +3659,17 @@ int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, s
         j->inflight_generation || !ttbat_names_vm(j))
         return AGXW_G17_JOB_ERR_STATE;
     if (j->graphics_ready)
-        return 0;
+    {
+        /* The initial prepared command is still consumed by generation 1. */
+        if (j->generation == 0u)
+            return 0;
+        if ((status = check_command(j, command, bytes, 0, &j->refusal)) != 0)
+            return status;
+        status = prepare_target(j);
+        if (status != 0)
+            j->refusal.status = status;
+        return status;
+    }
     if (!owner_retired(j))
         return AGXW_G17_JOB_ERR_BUSY;
     /* Translate before touching the retained owner. No shape exists yet. */
@@ -3571,7 +3678,7 @@ int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, s
     j->parameters = j->next_parameters;
     j->controls = j->next_controls;
     memcpy(j->usc_required, j->next_usc_required, sizeof(j->usc_required));
-    /* No unmap API: a failed extension is explicitly terminal and retained. */
+    /* No job backing-release API: a failed extension is terminal and retained. */
     if ((status = build_parameter_buffer(j)) != 0 || (status = build_target(j)) != 0 ||
         (status = validate_user_objects(j)) != 0 || (status = apply_owned_state(j)) != 0 ||
         (status = build_job_graph(j)) != 0 || (status = build_queues(j)) != 0 ||
