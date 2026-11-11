@@ -14,12 +14,22 @@ static void one(int mode){TRITON_DEVICE d;ID3D11Device1 backend;init(&d,&backend
  if(mode==10)opened.align_log2=14;
  if(mode==11){opened.flags=AGXW_ALLOC_SHAREABLE;owner_private.flags=AGXW_ALLOC_SHAREABLE;}
  if(mode==12)assert(agxw_standard_desc_pack(2560,1664,32,&opened.reserved)==0);
+ if(mode>=13){opened.flags=AGXW_ALLOC_PRIMARY|AGXW_ALLOC_SHAREABLE;
+  if(mode==14)opened.flags|=AGXW_ALLOC_PITCH_ALIGN128;
+  if(mode==15)opened.flags|=AGXW_ALLOC_WRITEBACK;
+  if(mode==16)opened.flags|=AGXW_ALLOC_NO_CPU_MAP;
+  if(mode==17)opened.size-=65536;
+  if(mode==18)bridge=false;
+  owner_private=opened;
+  if(mode==19)fault=1;
+ }
  D3DDDI_OPENALLOCATIONINFO2 info={allocation,&opened,sizeof(opened)};D3D10DDIARG_OPENRESOURCE args={1,&info,{km}};TRITON_RESOURCE r={0};tritonOpenResource((D3D10DDI_HDEVICE){&d},&args,(D3D10DDI_HRESOURCE){&r},(D3D10DDI_HRTRESOURCE){(void*)0x33});
- bool healthy=mode==0||mode==11;check(healthy?d.error==0&&r.pResource!=NULL:d.error<0&&r.pResource==NULL,"actual OpenResource admits only complete matching primary layout");check(fallback_calls==0,"no alternate resource/NT donor on primary refusal");
+ bool healthy=mode==0||mode==11||mode==13||mode==14;check(healthy?d.error==0&&r.pResource!=NULL:d.error<0&&r.pResource==NULL,"actual OpenResource admits only complete matching primary layout");check(fallback_calls==0,"no alternate resource/NT donor on primary refusal");
  if(healthy){check(r.hKMAllocation==allocation&&r.hKMResource==km&&!r.OwnsKmResource&&r.HoldsDeviceRef&&backend.refs==2,"opened texture borrows the same runtime allocation and retains its device");struct agx_bo*b=texture.bo;check(b->uapi_handle==allocation&&canonical[0]==0x5a&&canonical[sizeof(canonical)-1]==0x5a,"import retains canonical backing identity and bytes");
   if(mode==0){check((last_misc&TRITON_D3D11_MISC_LINEAR_EXPORT)&&r.IsLinearScanout&&r.ScanoutRowPitch==10240&&r.PresentAllocationSize==sizeof(canonical),"linear role and measured geometry survive real OpenResource entry");d3dkmt_bo_mmap(&dev,b,NULL,b->size);check(!b->_map&&lock_calls==0&&errno==EACCES,"validated NO_CPU_MAP refuses before runtime Lock2");struct agx_bo missing=*b;missing.handle=0;errno=0;d3dkmt_bo_mmap(&dev,&missing,NULL,missing.size);check(!missing._map&&lock_calls==0&&errno==EINVAL,"missing BO pool identity cannot authorize Lock2");struct agx_bo wrong=*b;wrong.uapi_handle++;errno=0;d3dkmt_bo_mmap(&dev,&wrong,NULL,wrong.size);check(!wrong._map&&lock_calls==0&&errno==EINVAL,"mismatched BO allocation cannot authorize Lock2");}
+  else if(mode==13||mode==14){check((last_misc&TRITON_D3D11_MISC_LINEAR_EXPORT)&&r.IsLinearScanout&&r.ScanoutRowPitch==10240&&r.PresentAllocationSize==sizeof(canonical),"standard CPU-visible primary preserves measured linear layout");d3dkmt_bo_mmap(&dev,b,NULL,b->size);check(b->_map==canonical&&lock_calls==1,"standard CPU-visible primary maps its exact authoritative allocation");((unsigned char*)b->_map)[0]=0x34;check(canonical[0]==0x34&&b->uapi_handle==allocation,"CPU-visible map preserves runtime allocation identity and bytes");b->_map=NULL;}
   else {check(!(last_misc&TRITON_D3D11_MISC_LINEAR_EXPORT)&&!r.IsLinearScanout&&measure_calls==0,"non-primary path remains unchanged");d3dkmt_bo_mmap(&dev,b,NULL,b->size);check(b->_map==canonical&&lock_calls==1,"ordinary imported memory preserves CPU map path");b->_map=NULL;}
   tritonDestroyResource((D3D10DDI_HDEVICE){&d},(D3D10DDI_HRESOURCE){&r});check(backend.refs==1&&texture_releases==1&&raw_destroy==0&&allocation_live==1,"destroy releases borrowed texture/device without destroying runtime allocation");
  }else{check(backend.refs==1&&texture.refs==0&&raw_destroy==0&&allocation_live==1,"refusal retains outer allocation and releases every returned texture");if(mode==5)check(texture_releases==1,"failed COM import with nonnull output is released exactly once");}
  D3DDDICB_DEALLOCATE dd={(void*)0x22};deallocate_effect((void*)0x11,&dd);agx_d3dkmt_pool_finish(&ws.pool);check(!allocation_live,"only outer runtime closes its allocation");}
-int main(void){for(int m=0;m<=12;m++)one(m);printf("RESULT PASS checks=%u\n",checks);return 0;}
+int main(void){for(int m=0;m<=19;m++)one(m);printf("RESULT PASS checks=%u\n",checks);return 0;}

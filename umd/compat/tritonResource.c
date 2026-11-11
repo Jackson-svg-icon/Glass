@@ -23,6 +23,9 @@
  * to DXGI and imports it into Honeykrisp as borrowed storage; GPU PTEs and DCP
  * therefore consume the same KMD-owned native pages. There is no donor,
  * adopter, hidden allocation, CPU shadow, or present-time copy.
+ * Standard CPU-visible primaries reopened by the runtime retain their WC
+ * role and exact allocation handle. Their separate GPU mirror and display
+ * snapshots, including bidirectional coherence, are owned by the KMD.
  *
  * The old borrowed-allocation/adoption and bounded CPU-copy paths remain only
  * behind the explicit non-bridge A/B mode. Once HONEYKRISP_RT_DEVICE requests
@@ -717,24 +720,29 @@ tritonIsDirectScanoutCandidate(const D3D11DDIARG_CREATERESOURCE *args,
  * Its storage role must survive the nested texture import just as it does
  * in CreateResource; an optimal image cannot reinterpret these linear pages. */
 static BOOL
-tritonDirectScanoutOpenShape(const struct agxw_alloc_private *private_data,
+tritonLinearPrimaryOpenShape(const struct agxw_alloc_private *private_data,
                              UINT width, UINT height, DXGI_FORMAT format,
                              uint64_t *row_bytes, uint64_t *used_bytes)
 {
-    const uint32_t flags = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |
-                           AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP;
+    const uint32_t standard_flags = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE;
+    const uint32_t direct_flags = standard_flags | AGXW_ALLOC_DIRECT_SCANOUT |
+                                 AGXW_ALLOC_NO_CPU_MAP;
     uint64_t row, used;
 
     if (private_data == NULL || row_bytes == NULL || used_bytes == NULL ||
-        private_data->flags != flags ||
+        (private_data->flags != direct_flags &&
+         (private_data->flags & ~AGXW_ALLOC_PITCH_ALIGN128) != standard_flags) ||
         private_data->align_log2 != AGXW_WDDM_LARGE_PAGE_BITS ||
-        width == 0u || height == 0u ||
+        width == 0u || width > (UINT32_MAX - 127u) / 4u || height == 0u ||
         (format != DXGI_FORMAT_B8G8R8A8_UNORM &&
          format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
          format != DXGI_FORMAT_B8G8R8X8_UNORM &&
          format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB))
         return FALSE;
-    row = (uint64_t)width * 4u;
+    /* Standard primaries retain their CPU-visible WC role. KMD owns their
+     * native GPU mirror/coherence; the same runtime allocation is imported
+     * as a linear GPU image here. Do not add NO_CPU_MAP or invent an alias. */
+    row = agxw_alloc_pitch(width, private_data->flags);
     if (height > UINT64_MAX / row)
         return FALSE;
     used = row * height;
@@ -1991,7 +1999,7 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
     HANDLE shared_handle = NULL;
     uint32_t width, height, d3d_format;
     DXGI_FORMAT format;
-    BOOL direct_primary;
+    BOOL linear_primary;
     uint64_t primary_row = 0u, primary_used = 0u;
     HRESULT hr;
 
@@ -2019,12 +2027,12 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
         tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
         return;
     }
-    direct_primary =
+    linear_primary =
         (private_data->flags & (AGXW_ALLOC_PRIMARY |
                                AGXW_ALLOC_DIRECT_SCANOUT)) != 0u;
-    if (direct_primary &&
+    if (linear_primary &&
         (hRTResource.handle == NULL || !tritonBridgeRuntimeDeviceRequested() ||
-         !tritonDirectScanoutOpenShape(private_data, width, height, format,
+         !tritonLinearPrimaryOpenShape(private_data, width, height, format,
                                        &primary_row, &primary_used))) {
         tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
         return;
@@ -2041,7 +2049,7 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED |
                      D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-    if (direct_primary) {
+    if (linear_primary) {
         TRITON_VK_SUBRESOURCE_LAYOUT layout;
         uint64_t measured_size = 0u;
 
