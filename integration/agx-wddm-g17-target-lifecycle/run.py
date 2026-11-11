@@ -13,10 +13,10 @@ def run(c,f):
 def publish(text):
  start=text.index('static NTSTATUS AgxwG17rPublish(');end=text.index('\n_Use_decl_annotations_',start)
  return text[start:end]+'\n'
-cc=Path(subprocess.check_output(['xcrun','--find','clang'],text=True).strip()).resolve();r['tools']={str(cc):sha(cc)};r['compiler_version']=subprocess.check_output([str(cc),'--version'],text=True);r['toolchain_scope']='Actual host compiler pinned; system SDK/libc/linker runtime is not a hermetic closure. ARM64 WDK build has its separate full input receipt.'
+cc=Path(subprocess.check_output(['xcrun','--find','clang'],text=True).strip()).resolve();sdk=Path(subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()).resolve();ld=Path(subprocess.check_output(['xcrun','--find','ld'],text=True).strip()).resolve();resource=Path(subprocess.check_output([str(cc),'--print-resource-dir'],text=True).strip()).resolve();tool_files=[cc,ld]+list(resource.glob('lib/darwin/libclang_rt.asan_osx_dynamic.dylib'))+[x for x in (sdk/'SDKSettings.json',sdk/'SDKSettings.plist') if x.is_file()];r['tools']={str(x):sha(x) for x in tool_files};r['sdk_path']=str(sdk);r['compiler_version']=subprocess.check_output([str(cc),'--version'],text=True);r['toolchain_scope']='Actual host compiler pinned; system SDK/libc/linker runtime is not a hermetic closure. ARM64 WDK build has its separate full input receipt.'
 body=publish((R/'drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c').read_text());(o/'publish.inc').write_text(body)
 try:
- c=[cc,'-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-unused-variable','-g','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=undefined','-I',o,'-I',km.CORE,'-I',km.UAT,'-I',km.KMD,H/'e2e.c']+km.CORE_SOURCES+['-o',o/'e2e']
+ c=[cc,'-isysroot',sdk,'-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-unused-variable','-g','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=undefined','-I',o,'-I',km.CORE,'-I',km.UAT,'-I',km.KMD,H/'e2e.c']+km.CORE_SOURCES+['-o',o/'e2e']
  assert run(c,'build.log')==0,'compile';r['exit']=run([o/'e2e',o,km.DEFAULT_BUNDLE,km.DEFAULT_RGBA],'e2e.log')
  lines=(o/'e2e.log').read_text().splitlines();r['cases']=[x for x in lines if x.startswith('CASE ')];r['checks']=sum(x.startswith(('PASS ','FAIL ')) for x in lines);r['failures']=[x for x in lines if x.startswith(('FAIL','VIOLATION'))]
  assert r['exit']==0 and len(r['cases'])==4 and not r['failures'],'lifecycle'
