@@ -210,7 +210,7 @@ static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER Adapter)
     PVOID *slot;
     AGXW_G17R_STATE *st;
 
-    if (!AgxwIsG17Render(Adapter))
+    if (!AgxwUsesG17Backend(Adapter))
         return NULL;
     slot = AgxwG17SessionRenderSlot(Adapter);
     st = slot != NULL ? (AGXW_G17R_STATE *)*slot : NULL;

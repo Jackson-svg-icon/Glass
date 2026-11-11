@@ -2529,6 +2529,10 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     NTSTATUS status;
 
+    /* G14 rollback cannot stop the unified G17 firmware or free its leases.
+     * Its all-queue plus DCP release transaction is a separate prerequisite. */
+    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL)
+        return STATUS_NOT_SUPPORTED;
     status = AgxwCloseAndDrainSubmissions(adapter);
     if (!NT_SUCCESS(status))
         return status;
@@ -4511,7 +4515,7 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
 
     /* G17 render: no recovery exists. Wedge (report success, refuse all later
      * work) instead of a guaranteed 0x116; the session is faulted and kept. */
-    if (AgxwIsG17Render(adapter))
+    if (AgxwUsesG17Backend(adapter))
         return AgxwG17RenderTimeout(adapter, FALSE);
     if (adapter != NULL) {
         /* Persist callback entry before any firmware/MMIO/locking work.  The
@@ -4665,7 +4669,7 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
     enum agxw_tdr_restart_disposition disposition =
         AGXW_TDR_RESTART_RETRY_HALT;
 
-    if (AgxwIsG17Render(adapter))
+    if (AgxwUsesG17Backend(adapter))
         return AgxwG17RenderTimeout(adapter, TRUE);
 
     if (adapter != NULL) {
@@ -4793,13 +4797,13 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
         (!adapter->Display.PostDisplayOwned &&
          !adapter->Display.InheritedFallbackActive))
         return STATUS_NOT_SUPPORTED;
+    /* A retained session is not a display release. Never return SUCCESS with
+     * unfilled DisplayInfo or route this firmware through G14 rollback. */
+    if (AgxwUsesG17Backend(adapter))
+        return STATUS_NOT_SUPPORTED;
     status = AgxwCloseAndDrainSubmissions(adapter);
     if (!NT_SUCCESS(status))
         return status;
-    /* G17 render: nothing is torn down before reboot (the firmware keeps
-     * the memory it was given); submissions are closed above. */
-    if (adapter != NULL && adapter->G17Session != NULL)
-        return STATUS_SUCCESS;
     status = AgxwStopGpuDevice(adapter);
     if (!NT_SUCCESS(status)) {
         AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);

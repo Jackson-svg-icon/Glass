@@ -159,7 +159,7 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
             AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_INVAL);
             return STATUS_INVALID_PARAMETER;
         }
-        if (AgxwIsG17Render(Adapter)) {
+        if (AgxwUsesG17Backend(Adapter)) {
             if (!Adapter->G17ParamsValid ||
                 required != (uint32_t)sizeof(Adapter->G17Params)) {
                 AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_NODEV);

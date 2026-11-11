@@ -371,6 +371,40 @@ static int AgxwG17GraphSync(void *Context, const struct agxw_g17_buffer *Buffer)
 
 /* ---- Admission ------------------------------------------------------------------- */
 
+static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
+{
+    if (P->resources.count != AGXW_G17_RESOURCES)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
+        if (P->resources.base[w] != AgxwG17WindowBase[w] ||
+            P->resources.size[w] != AgxwG17WindowSize[w])
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* _CRS order after the windows: handoff, ttbs, pagetables, shared L2,
+     * GFX DATA, GFX1 DATA (core validates sizes, alignment and overlap). */
+    for (uint32_t r = 0; r < AGXW_G17_REGIONS; r++)
+    {
+        P->config.regions[r].physical = P->resources.base[AGXW_G17_WINDOWS + r];
+        P->config.regions[r].size = P->resources.size[AGXW_G17_WINDOWS + r];
+    }
+    return STATUS_SUCCESS;
+}
+
+/* The sole unified PDO already granted the complete GPU+DCP snapshot. No
+ * callback re-query or legacy _CRS fallback may replace that ownership. */
+static NTSTATUS AgxwG17AdmitUnifiedResources(struct agxw_g17_platform *P,
+                                           PAGXW_ADAPTER Adapter)
+{
+    if (P == NULL || !AgxwIsJ813UnifiedOwner(Adapter) || Adapter->Started ||
+        Adapter->G17Session != NULL || !Adapter->Display.EmbeddedResourceInventoryReady)
+        return STATUS_INVALID_DEVICE_STATE;
+    for (ULONG i = 0; i < AGXW_J813_GPU_RESOURCES; i++) {
+        P->resources.base[i] = Adapter->J813UnifiedResources.gpu[i].start;
+        P->resources.size[i] = Adapter->J813UnifiedResources.gpu[i].length;
+    }
+    P->resources.count = AGXW_J813_GPU_RESOURCES;
+    return AgxwG17FinalizeResources(P);
+}
+
 static NTSTATUS AgxwG17AdmitResources(struct agxw_g17_platform *P,
                                       const DXGKRNL_INTERFACE *Dxgk, ULONG DxgkSize)
 {
@@ -407,20 +441,7 @@ static NTSTATUS AgxwG17AdmitResources(struct agxw_g17_platform *P,
         }
     }
     P->resources.count = count;
-    if (count != AGXW_G17_RESOURCES)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    for (uint32_t w = 0; w < AGXW_G17_WINDOWS; w++)
-        if (P->resources.base[w] != AgxwG17WindowBase[w] ||
-            P->resources.size[w] != AgxwG17WindowSize[w])
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
-    /* _CRS order after the windows: handoff, ttbs, pagetables, shared L2,
-     * GFX DATA, GFX1 DATA (core validates sizes, alignment and overlap). */
-    for (uint32_t r = 0; r < AGXW_G17_REGIONS; r++)
-    {
-        P->config.regions[r].physical = P->resources.base[AGXW_G17_WINDOWS + r];
-        P->config.regions[r].size = P->resources.size[AGXW_G17_WINDOWS + r];
-    }
-    return STATUS_SUCCESS;
+    return AgxwG17FinalizeResources(P);
 }
 
 static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
@@ -1056,7 +1077,9 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
     p->boot.trace.version = AGXW_G17_TRACE_VERSION;
     p->boot.trace.size = (uint32_t)sizeof(p->boot.trace);
-    status = AgxwG17AdmitResources(p, DxgkInterface, DxgkInterface->Size);
+    status = Adapter->J813UnifiedResourcesReady
+        ? AgxwG17AdmitUnifiedResources(p, Adapter)
+        : AgxwG17AdmitResources(p, DxgkInterface, DxgkInterface->Size);
     p->resources.admission_status = (int32_t)status;
     if (!NT_SUCCESS(status))
     {
@@ -1310,7 +1333,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
 
 static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER Adapter)
 {
-    if (Adapter == NULL || Adapter->StartMode != AGXW_START_MODE_G17_RENDER)
+    if (!AgxwUsesG17Backend(Adapter))
         return NULL;
     return (struct agxw_g17_platform *)Adapter->G17Session;
 }

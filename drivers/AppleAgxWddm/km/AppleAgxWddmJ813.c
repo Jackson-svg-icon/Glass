@@ -72,6 +72,11 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     if (!NT_SUCCESS(status)) return status;
     if (!match) return STATUS_SUCCESS;
     *Handled = TRUE;
+    /* A retained owner cannot replace either half of its snapshot. */
+    if (Adapter->J813UnifiedResourcesReady || Adapter->Started ||
+        Adapter->HardwarePrepared || Adapter->FirmwareBooted ||
+        Adapter->G17Session != NULL)
+        return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(&inventory, sizeof(inventory));
     RtlZeroMemory(&record, sizeof(record));
     if (AgxwReadStartMode(Adapter->PhysicalDeviceObject) != AGXW_START_MODE_FULL)
@@ -109,6 +114,11 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
      * The future start transaction must reuse this snapshot, never re-query. */
     status = AppleDisplayLibrarySetJ813ResourceInventory(&Adapter->Display,
                          inventory.display, ASI_J813_RESOURCE_COUNT);
+    if (NT_SUCCESS(status)) {
+        Adapter->J813UnifiedResources = inventory;
+        KeMemoryBarrier();
+        Adapter->J813UnifiedResourcesReady = TRUE;
+    }
 Done:
     if (ram != NULL) ExFreePool(ram);
     record.magic = 0x5533314au; /* J13U */

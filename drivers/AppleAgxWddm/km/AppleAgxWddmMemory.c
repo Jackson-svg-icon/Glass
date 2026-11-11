@@ -329,7 +329,7 @@ static BOOLEAN AgxwMemoryAdapterReady(const PAGXW_ADAPTER Adapter)
            Adapter->FirmwareBooted && Adapter->Uat != NULL &&
            (InterlockedCompareExchange(
                 &Adapter->BackingPoolReady, 0, 0) != 0 ||
-            AgxwIsG17Render(Adapter) ||
+            AgxwUsesG17Backend(Adapter) ||
             (Adapter->G17PrimaryWriteContract && Adapter->G17PrimaryPool != NULL));
 }
 
@@ -2501,7 +2501,7 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
              &Adapter->BackingPoolReady, 0, 0) == 0 &&
          /* G17 render: metadata-only records need no pool; their pages are
           * leased lazily (AgxwG17RenderLeaseShadowPage). */
-         !(AgxwIsG17Render(Adapter) && !EagerBacking) &&
+         !(AgxwUsesG17Backend(Adapter) && !EagerBacking) &&
          !(Adapter->G17PrimaryWriteContract && Adapter->G17PrimaryPool != NULL &&
            (!EagerBacking || g17_primary))) ||
         TransactionReserve == (Owner != NULL) ||
@@ -2768,7 +2768,7 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
     if (*physical_slot != 0u)
         return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(mdl, block->AliasMdlStride);
-    if (AgxwIsG17Render(Adapter)) {
+    if (AgxwUsesG17Backend(Adapter)) {
         /* No AGBP: one contiguous, cached, never-freed 16 KiB page. The G17
          * submit path refuses to render while any such shadow is live
          * (failure model M3). */
@@ -2945,7 +2945,7 @@ static VOID AgxwMemoryFallbackReleaseSparseBackingLocked(
     if (pool_backed) {
         AgxwBackingPoolReleaseLocked(
             Adapter, first_page, 1u, Record->Backing.CacheType);
-    } else if (AgxwIsG17Render(Adapter)) {
+    } else if (AgxwUsesG17Backend(Adapter)) {
         /* A G17 lease was GPU-visible: never freed, only uncounted. */
         AgxwG17RenderShadowReleased(Adapter);
     } else if (!AgxwBackingPoolElasticReleaseLocked(
@@ -4666,7 +4666,7 @@ NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter)
 {
     ULONG scratch_index;
 
-    if (!(AgxwIsG17Render(Adapter) ||
+    if (!(AgxwUsesG17Backend(Adapter) ||
           (Adapter->G17PrimaryWriteContract && Adapter->G17PrimaryPool != NULL)) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
         InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) != 0)
@@ -10018,7 +10018,7 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
         VmId >= AGXW_VM_CONTEXT_COUNT || VirtualAddress == 0u ||
         PhysicalAddress == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (AgxwIsG17Render(Adapter) || Adapter->G17PrimaryWriteContract) {
+    if (AgxwUsesG17Backend(Adapter) || Adapter->G17PrimaryWriteContract) {
         /* G17 TTBAT lives in the boot session's region, indexed by the G17
          * context, not in the G14 _CRS aperture: walk the VM's published
          * root directly (the same tables, the same reader). */
@@ -14553,7 +14553,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
     if (result != AGXW_MEMORY_OK) {
         return STATUS_INVALID_PARAMETER;
     }
-    if ((AgxwIsG17Render(adapter) || adapter->G17PrimaryWriteContract) &&
+    if ((AgxwUsesG17Backend(adapter) || adapter->G17PrimaryWriteContract) &&
         !(adapter->G17PrimaryWriteContract && adapter->G17PrimaryPool != NULL &&
           AgxwG17PrimaryPlanValid(&plan)) &&
         agxw_allocation_plan_restrict_aperture(&plan) != AGXW_MEMORY_OK) {

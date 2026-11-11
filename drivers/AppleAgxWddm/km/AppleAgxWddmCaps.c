@@ -482,7 +482,7 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
      * them before returning the count. */
     /* G17 render-only: the aperture alone. There is no AGBP, so no local
      * segment (AgxwG17RenderInitialize; failure model S1/M2). */
-    segmentCount = AgxwIsG17Render(Adapter) ? 1u : AGXW_SEGMENT_COUNT;
+    segmentCount = AgxwUsesG17Backend(Adapter) ? 1u : AGXW_SEGMENT_COUNT;
     if (out->NbSegment == 0u) {
         out->NbSegment = segmentCount;
         return STATUS_SUCCESS;
@@ -4405,7 +4405,7 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
 
     /* G17 render: every adapter-info query is journaled and flushed, so a
      * start that dxgkrnl abandons still shows how far its queries got. */
-    if (AgxwIsG17Render(Adapter)) {
+    if (AgxwUsesG17Backend(Adapter)) {
         AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_ADAPTER_INFO,
                              NT_SUCCESS(status) ? AGXW_G17_REASON_OK
                                                 : AGXW_G17_REASON_NOT_READY,

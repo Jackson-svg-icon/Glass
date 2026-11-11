@@ -97,7 +97,7 @@ static BOOLEAN AgxwCompletionHasHardwareOrFenceWork(
              InterlockedCompareExchange(
                  &Adapter->ApplicationRingTail, 0, 0)) ||
             /* G17 render: no interrupt; this poll is the only pump. */
-            (AgxwIsG17Render(Adapter) &&
+            (AgxwUsesG17Backend(Adapter) &&
              AgxwG17RenderWorkOutstanding(Adapter)));
 }
 
@@ -900,7 +900,7 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
             Adapter->ApplicationRingHead != Adapter->ApplicationRingTail ||
             InterlockedCompareExchange(
                 &Adapter->FenceDependencyPendingCount, 0, 0) > 0 ||
-            (AgxwIsG17Render(Adapter) &&
+            (AgxwUsesG17Backend(Adapter) &&
              AgxwG17RenderWorkOutstanding(Adapter)));
 }
 
@@ -1064,7 +1064,7 @@ static void AgxwSchedulerWorkerService(void *Context)
     (void)AgxwSubmitFenceDependencyPump(context->Adapter);
     /* G17 render: one bounded job-service step per VM in flight, then the
      * retired fences in order (AppleAgxWddmG17Render.c). */
-    if (AgxwIsG17Render(context->Adapter))
+    if (AgxwUsesG17Backend(context->Adapter))
         AgxwG17RenderService(context->Adapter);
     if (AgxwCompletionPollWorkOutstanding(context->Adapter) &&
         InterlockedCompareExchange(
@@ -3116,7 +3116,7 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
          * paging/present fence newer than a G17 fence still queued or running
          * would tell VidSch that render finished; hold it until the G17 fence
          * is reported (the G17 notify kicks this drain again). */
-        if (AgxwIsG17Render(Adapter) &&
+        if (AgxwUsesG17Backend(Adapter) &&
             AgxwG17RenderHoldsFence(Adapter, (UINT)(uint32_t)packed))
             break;
         if (!NT_SUCCESS(AgxwLegacyNotificationTry(Adapter, packed)))
@@ -3379,7 +3379,7 @@ static ULONG AgxwImmediateFenceQueueDepth(PAGXW_ADAPTER Adapter)
 static BOOLEAN AgxwPreemptCanAcknowledge(PAGXW_ADAPTER Adapter)
 {
     return Adapter != NULL &&
-           !(AgxwIsG17Render(Adapter) && AgxwG17RenderFencesOutstanding(Adapter)) &&
+           !(AgxwUsesG17Backend(Adapter) && AgxwG17RenderFencesOutstanding(Adapter)) &&
            AgxwSubmitPreemptAdmissionReferenceCount(Adapter) == 0u &&
            InterlockedCompareExchange(
                &Adapter->PreemptTransactionBoundaryReady, 0, 0) != 0 &&

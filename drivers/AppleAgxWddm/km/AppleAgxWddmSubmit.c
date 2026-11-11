@@ -8307,12 +8307,12 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     }
     if (adapter->Stopping || !adapter->Started ||
         !adapter->HardwarePrepared || !adapter->FirmwareBooted ||
-        (!adapter->ResourceContractValid && !AgxwIsG17Render(adapter)) ||
+        (!adapter->ResourceContractValid && !AgxwUsesG17Backend(adapter)) ||
         !adapter->ContextBackendInstalled) {
         status = STATUS_DEVICE_NOT_READY;
         goto unlock;
     }
-    if (AgxwIsG17Render(adapter)) {
+    if (AgxwUsesG17Backend(adapter)) {
         /* J813 G17 render-only adapter: none of the G14 stages below apply. */
         BOOLEAN arm_poll = FALSE;
 
@@ -9283,7 +9283,7 @@ unlock:
             perf_lock_hold_start, perf_lock_hold_end);
     }
 out:
-    if (AgxwIsG17Render(adapter))
+    if (AgxwUsesG17Backend(adapter))
         AgxwG17RenderFlushJournal(adapter);
     if (perf_scope.active != 0u &&
         perf_scope.active_phase != AGXW_SUBMIT_PERF_PHASE_CLEANUP) {
@@ -9413,7 +9413,7 @@ static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
     NTSTATUS status;
 
     /* G17 render: no G14 queue, so no placement-fence dependency ordering. */
-    if (!AgxwIsG17Render(adapter) &&
+    if (!AgxwUsesG17Backend(adapter) &&
         AgxwSubmitIsOrderedPacket(pSubmitCommand) &&
         NT_SUCCESS(AgxwSubmitFenceDependencyResolveContext(
             adapter, pSubmitCommand, &context))) {

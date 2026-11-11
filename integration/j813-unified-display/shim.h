@@ -10,6 +10,10 @@
 #include <string.h>
 #include <stdatomic.h>
 #include "agxw_j813_resources.h"
+#include "agxw_profile.h"
+#include "agxw_g17_boot.h"
+#define __forceinline inline
+#define AGXW_START_MODE_G17_RENDER 9
 #define STATIC static
 #define IN
 #define OUT
@@ -63,14 +67,19 @@ BOOLEAN AppleJ813DisplayTableAdmitted(const EFI_ACPI_DESCRIPTION_HEADER*,UINTN);
 typedef union {int64_t QuadPart;} PHYSICAL_ADDRESS;
 typedef struct {PHYSICAL_ADDRESS BaseAddress,NumberOfBytes;} PHYSICAL_MEMORY_RANGE,*PPHYSICAL_MEMORY_RANGE;
 typedef struct {USHORT Length,MaximumLength;WCHAR *Buffer;} UNICODE_STRING;
-enum {CmResourceTypeMemory=3};
+enum {CmResourceTypeMemory=3,CmResourceTypeDevicePrivate=5};
 typedef struct {int Type;uint32_t Flags;union {struct {PHYSICAL_ADDRESS Start;uint32_t Length;} Memory;}u;} CM_PARTIAL_RESOURCE_DESCRIPTOR,*PCM_PARTIAL_RESOURCE_DESCRIPTOR;
 typedef struct {ULONG Count;CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[17];} CM_PARTIAL_RESOURCE_LIST,*PCM_PARTIAL_RESOURCE_LIST;
-typedef struct {ULONG Count;struct {CM_PARTIAL_RESOURCE_LIST PartialResourceList;}List[1];} CM_RESOURCE_LIST;
+typedef struct {ULONG Count;struct {CM_PARTIAL_RESOURCE_LIST PartialResourceList;}List[1];} CM_RESOURCE_LIST,*PCM_RESOURCE_LIST;
 typedef struct {CM_RESOURCE_LIST *TranslatedResourceList;} DXGK_DEVICE_INFO;
 typedef struct {ULONG Size;void *DeviceHandle;NTSTATUS(*DxgkCbGetDeviceInformation)(void*,DXGK_DEVICE_INFO*);} DXGKRNL_INTERFACE;
 typedef struct {BOOLEAN Started,EmbeddedResourceInventoryReady;void *PhysicalDeviceObject;} APPLE_DISPLAY_DEVICE,*PAPPLE_DISPLAY_DEVICE;
-typedef struct {void *PhysicalDeviceObject;APPLE_DISPLAY_DEVICE Display;} AGXW_ADAPTER,*PAGXW_ADAPTER;
+typedef struct {
+ void *PhysicalDeviceObject; APPLE_DISPLAY_DEVICE Display;
+ BOOLEAN Started, HardwarePrepared, FirmwareBooted, J813UnifiedResourcesReady;
+ void *G17Session; int StartMode; const struct agxw_hardware_profile *HardwareProfile;
+ struct agxw_j813_inventory J813UnifiedResources;
+} AGXW_ADAPTER,*PAGXW_ADAPTER;
 int KeGetCurrentIrql(void); int AppleDisplayJ813OwnerActive(void);
 void RtlInitUnicodeString(UNICODE_STRING*,const WCHAR*);
 int RtlEqualUnicodeString(const UNICODE_STRING*,const UNICODE_STRING*,BOOLEAN);

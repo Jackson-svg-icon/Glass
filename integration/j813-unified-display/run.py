@@ -35,6 +35,16 @@ def main():
         q=out/f'{name}.c';q.write_text('#include "shim.h"\n'+text);compiled.append(str(q))
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmJ813.c';bind(p)
     q=out/'kmd.c';q.write_text('#include "shim.h"\n'+re.sub(r'^#include[^\n]*\n','',p.read_text(),flags=re.M));compiled.append(str(q))
+    p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmG17.c';bind(p);g=p.read_text()
+    p=R/'drivers/AppleAgxWddm/km/AppleAgxWddm.h';bind(p);h=p.read_text()
+    def declaration(text,start):
+        a=text.index(start);b=text.index('};',a)+2;return text[a:b]
+    selected=['#define AGXW_G17_RESOURCES 9u',declaration(g,'struct agxw_g17_resource_record\n'),
+        'struct agxw_g17_platform { struct agxw_g17_resource_record resources; struct agxw_g17_boot_config config; };',
+        declaration(g,'static const uint64_t AgxwG17WindowBase'),declaration(g,'static const uint64_t AgxwG17WindowSize')]
+    selected += [function(h,n) for n in ['AgxwIsJ813UnifiedOwner','AgxwUsesG17Backend','AgxwIsG17Render']]
+    selected += [function(g,n) for n in ['AgxwG17FinalizeResources','AgxwG17AdmitUnifiedResources','AgxwG17AdmitResources']]
+    (out/'g17.inc').write_text('\n'.join(selected)+'\n')
     p=R/'drivers/AppleDisplay/AppleDisplay.c';bind(p)
     (out/'setter.inc').write_text(function(p.read_text(),'AppleDisplayLibrarySetJ813ResourceInventory'))
     p=R/'drivers/AppleDisplay/AppleDisplayJ813Core.c';bind(p);text=p.read_text();start=text.index('static const struct asi_j813_range j813_windows');end=text.index('\n};',start)+3

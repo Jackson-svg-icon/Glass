@@ -84,3 +84,17 @@ Only then can the J813 full display DDIs consume standard primaries and report
 one source/child. The old J414 timing/sample-shaped DOD signal and periodic
 FULL notification loop do not establish physical J813 VSync. A truthful
 cadence implementation/qualification remains a separate required gate.
+
+## G17 backend routing checkpoint
+
+The admitted adapter retains the exact nine GPU plus seven display resources.
+G17 startup consumes the cached GPU half without re-querying the unified PDO. GPU
+DDIs select a real G17 session independently from FULL's display mode. Historical
+render-only and G14 mode selection is unchanged. The existing workflow compiles
+actual resource consumers and checks cached-versus-live resource divergence,
+foreign profile, absent session, retained/repeated admission, and malformed GPU
+windows. Windows and firmware effects remain modeled.
+
+StartDevice stays closed. Unified G17 stop and POST release explicitly refuse
+rather than using G14 rollback or returning success without DisplayInfo. Actual
+single-owner startup, producer integration and display cadence remain required.

@@ -1972,7 +1972,7 @@ static BOOLEAN AgxwPagingAdapterReady(const PAGXW_ADAPTER Adapter)
            Adapter->HardwarePrepared &&
            ((Adapter->HardwareState.started != 0u && Adapter->Uat != NULL &&
              Adapter->UserUat.kernel_root_configured != 0u) ||
-            (AgxwIsG17Render(Adapter) && Adapter->Uat != NULL));
+            (AgxwUsesG17Backend(Adapter) && Adapter->Uat != NULL));
 }
 
 static BOOLEAN AgxwPagingRootAddressValid(
@@ -3735,7 +3735,7 @@ static NTSTATUS AgxwUpdatePageTable(
      * ordinary refusal. Before the commit every touched group must already be
      * invalid in the AGX twin (PARTIAL_LIVE otherwise), so a live neighbouring
      * mapping is never zeroed. */
-    if (AgxwIsG17Render(Adapter) && !initial_table_leaf && !use64k &&
+    if (AgxwUsesG17Backend(Adapter) && !initial_table_leaf && !use64k &&
         !partial_initial_clear && Update->PageTableLevel == 0u &&
         Update->hAllocation == NULL &&
         ((Update->StartIndex % group_size) != 0u ||
@@ -3777,7 +3777,7 @@ static NTSTATUS AgxwUpdatePageTable(
 
     if (Update->PageTableLevel == 0u) {
         /* G17 render: J813 user pages reach 2^42 (USC window at 2^40). */
-        if ((AgxwIsG17Render(Adapter)
+        if ((AgxwUsesG17Backend(Adapter)
                  ? agxw_leaf_update_va_validate_bits(
                        Update->FirstPteVirtualAddress,
                        Update->NumPageTableEntries, logical_page_size,
@@ -4003,7 +4003,7 @@ static NTSTATUS AgxwUpdatePageTable(
      * valid entry skipped means VidMm did place a page there: that client
      * access faults instead of overwriting driver memory, and is journaled.
      * Computed here, before the no-fail commit. */
-    if (AgxwIsG17Render(Adapter) && Update->PageTableLevel == 0u &&
+    if (AgxwUsesG17Backend(Adapter) && Update->PageTableLevel == 0u &&
         output_count != 0u && !initial_table_leaf &&
         AgxwG17RenderGuardedProcessLocked(Adapter, Update->hProcess)) {
         const struct agxw_hardware_profile *profile =
@@ -4182,7 +4182,7 @@ static NTSTATUS AgxwUpdatePageTable(
     }
     /* G17 render (security fix 1c): a non-leaf write may have replaced a PDE
      * above driver leaves; re-assert them now, while the space is idle. */
-    if (AgxwIsG17Render(Adapter) && Update->PageTableLevel != 0u &&
+    if (AgxwUsesG17Backend(Adapter) && Update->PageTableLevel != 0u &&
         Update->hProcess != NULL)
         AgxwG17RenderPageTableChangedLocked(
             Adapter, Update->hProcess, Update->PageTableLevel);
@@ -4203,7 +4203,7 @@ static BOOLEAN AgxwUpdateDroppableLocked(
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     NTSTATUS Status, LONG Detail)
 {
-    if (!AgxwIsG17Render(Adapter) || Update == NULL ||
+    if (!AgxwUsesG17Backend(Adapter) || Update == NULL ||
         Update->PageTableLevel != 0u || Update->hProcess == NULL ||
         Update->PageTableAddress.CpuVirtual == NULL ||
         (((ULONG_PTR)Update->PageTableAddress.CpuVirtual) &
@@ -4429,7 +4429,7 @@ static NTSTATUS AgxwFlushTlb(
     if (Flush == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (AgxwIsG17Render(Adapter)) {
+    if (AgxwUsesG17Backend(Adapter)) {
         /* G17 ASIDs are TTBAT slots, not VmIds, and no per-ASID invalidate
          * is proven on G17: invalidate everything (failure model P6). */
         AgxwG17RenderNoteFlushTlb(Adapter);

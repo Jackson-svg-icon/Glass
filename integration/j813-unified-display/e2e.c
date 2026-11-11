@@ -35,6 +35,7 @@ static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;
 static volatile LONG AppleDisplayJ813EmbeddedClaimed;
 static struct asi_j813_range AppleDisplayJ813EmbeddedMemory[ASI_J813_RESOURCE_COUNT];
 #include "setter.inc"
+#include "g17.inc"
 static uint8_t *load(const char*p,size_t*n){FILE*f=fopen(p,"rb");assert(f);fseek(f,0,SEEK_END);*n=ftell(f);rewind(f);uint8_t*b=malloc(*n);assert(fread(b,1,*n,f)==*n);fclose(f);return b;}
 static bool admitted(uint8_t*b,size_t n){return AppleG17GpuTableAdmitted((void*)b,n)&&AppleJ813DisplayTableAdmitted((void*)b,n);}
 static void descriptors(uint8_t*b,size_t n){resources.Count=1;resources.List[0].PartialResourceList.Count=0;for(size_t i=36;i+46<=n;i++)if(b[i]==0x8a&&b[i+1]==0x2b&&b[i+2]==0&&b[i+3]==0){unsigned x=resources.List[0].PartialResourceList.Count++;assert(x<17);CM_PARTIAL_RESOURCE_DESCRIPTOR*d=&resources.List[0].PartialResourceList.PartialDescriptors[x];d->Type=CmResourceTypeMemory;memcpy(&d->u.Memory.Start.QuadPart,b+i+14,8);uint64_t len;memcpy(&len,b+i+38,8);assert(len<=UINT32_MAX);d->u.Memory.Length=len;d->Flags=((b[i+5]>>1)&3)==1?0x20:0;i+=45;}}
@@ -61,6 +62,34 @@ int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i
  int r=AgxwJ813UnifiedPreflight(&adapter,&dx,&handled);assert(handled&&get_info==1&&reg_writes==1&&record_size>24);assert(((ULONG*)record)[3]==7);
  if(bad){assert(r==STATUS_DEVICE_CONFIGURATION_ERROR&&!adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==NULL);}
  else {assert(r==STATUS_NOT_SUPPORTED&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
+ assert(adapter.J813UnifiedResourcesReady);
+ if(!strcmp(c,"unified")){
+  static const struct agxw_hardware_profile j813={.id=AGXW_PROFILE_J813},g14={.id=AGXW_PROFILE_G14};
+  struct agxw_g17_platform cached={0};unsigned queries=get_info;
+  adapter.StartMode=AGXW_START_MODE_FULL;adapter.HardwareProfile=&j813;
+  assert(AgxwIsJ813UnifiedOwner(&adapter)&&!AgxwUsesG17Backend(&adapter));
+  /* Corrupt the live callback result after admission: startup must use the
+     immutable snapshot and must not invoke that callback again. */
+  uint64_t live=d[0].u.Memory.Start.QuadPart;d[0].u.Memory.Start.QuadPart=1;
+  assert(AgxwG17AdmitUnifiedResources(&cached,&adapter)==0&&get_info==queries);
+  assert(cached.resources.count==9&&cached.resources.base[0]==live);
+  for(unsigned i=0;i<AGXW_G17_REGIONS;i++)assert(cached.config.regions[i].physical==adapter.J813UnifiedResources.gpu[i+3].start);
+  struct agxw_g17_platform legacy={0};assert(AgxwG17AdmitResources(&legacy,&dx,sizeof(dx))==STATUS_DEVICE_CONFIGURATION_ERROR);
+  d[0].u.Memory.Start.QuadPart=live;resources.List[0].PartialResourceList.Count=9;
+  assert(AgxwG17AdmitResources(&legacy,&dx,sizeof(dx))==0);
+  assert(!memcmp(cached.resources.base,legacy.resources.base,sizeof(cached.resources.base)));
+  resources.List[0].PartialResourceList.Count=16;
+  adapter.G17Session=(void*)1;assert(AgxwUsesG17Backend(&adapter)&&!AgxwIsG17Render(&adapter));
+  assert(AgxwG17AdmitUnifiedResources(&cached,&adapter)==STATUS_INVALID_DEVICE_STATE);
+  adapter.G17Session=NULL;adapter.Started=true;assert(AgxwG17AdmitUnifiedResources(&cached,&adapter)==STATUS_INVALID_DEVICE_STATE);adapter.Started=false;
+  adapter.HardwareProfile=&g14;assert(!AgxwIsJ813UnifiedOwner(&adapter)&&AgxwG17AdmitUnifiedResources(&cached,&adapter)==STATUS_INVALID_DEVICE_STATE);adapter.HardwareProfile=&j813;
+  adapter.J813UnifiedResourcesReady=false;adapter.G17Session=(void*)1;assert(!AgxwUsesG17Backend(&adapter));
+  adapter.StartMode=AGXW_START_MODE_G17_RENDER;assert(AgxwUsesG17Backend(&adapter)&&AgxwIsG17Render(&adapter));
+  adapter.StartMode=AGXW_START_MODE_FULL;adapter.G17Session=NULL;adapter.J813UnifiedResourcesReady=true;
+  adapter.J813UnifiedResources.gpu[0].start=1;assert(AgxwG17AdmitUnifiedResources(&cached,&adapter)==STATUS_DEVICE_CONFIGURATION_ERROR);adapter.J813UnifiedResources.gpu[0].start=live;
+  queries=get_info;assert(AgxwJ813UnifiedPreflight(&adapter,&dx,&handled)==STATUS_INVALID_DEVICE_STATE&&get_info==queries);
+ }
+
  if(!strcmp(c,"duplicate-owner")){AGXW_ADAPTER other={.PhysicalDeviceObject=(void*)2};r=AgxwJ813UnifiedPreflight(&other,&dx,&handled);assert(r==STATUS_INVALID_DEVICE_STATE&&!other.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display);}}
  }
  printf("{\"case\":\"%s\",\"result\":\"PASS\",\"published\":[%d,%d,%d],\"dxgk_queries\":%u,\"adapter_started\":false,\"hardware\":false}\n",c,a[0],a[1],a[2],get_info);

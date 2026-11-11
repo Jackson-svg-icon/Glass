@@ -97,7 +97,7 @@ static BOOLEAN AgxwAllocationValid(const AGXW_ALLOCATION *a, PAGXW_ADAPTER d) {
 }
 static void AgxwMemoryLock(PAGXW_ADAPTER a) { (void)a; assert(lock_depth++==0); }
 static void AgxwMemoryUnlock(PAGXW_ADAPTER a) { (void)a; assert(--lock_depth==0); }
-static BOOLEAN AgxwIsG17Render(PAGXW_ADAPTER a) { return a->g17; }
+static BOOLEAN AgxwUsesG17Backend(PAGXW_ADAPTER a) { return a->g17; }
 static LONG InterlockedCompareExchange(LONG *p, LONG n, LONG old) {
     LONG v=*p; if(v==old)*p=n; return v;
 }

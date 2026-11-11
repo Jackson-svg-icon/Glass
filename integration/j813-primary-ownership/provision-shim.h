@@ -82,7 +82,7 @@ static ADAPTER adapter;
 static void AgxwMemoryLock(PAGXW_ADAPTER a){(void)a;assert(!locked);locked=1;}
 static void AgxwMemoryUnlock(PAGXW_ADAPTER a){(void)a;assert(locked);locked=0;}
 static const struct agxw_hardware_profile*AgxwHardwareProfile(PAGXW_ADAPTER a){(void)a;return agxw_profile_lookup(profile);}
-static bool AgxwIsG17Render(PAGXW_ADAPTER a){(void)a;return true;}
+static bool AgxwUsesG17Backend(PAGXW_ADAPTER a){(void)a;return true;}
 static void AgxwMemorySourceAliasRelease(AGXW_ALLOCATION_SOURCE_ALIAS*a){(void)a;}
 static NTSTATUS AgxwBackingPoolLease(PAGXW_ADAPTER a,ULONG n,int c,bool spill,ULONG*f,void**cpu){(void)a;(void)n;(void)c;(void)spill;(void)f;(void)cpu;abort();}
 static void AgxwBackingPoolRelease(PAGXW_ADAPTER a,ULONG f,ULONG n,int c){(void)a;(void)f;(void)n;(void)c;abort();}

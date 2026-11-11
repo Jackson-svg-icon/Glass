@@ -116,6 +116,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agx_recovery.h"
 #include "agxkmd_t6020_params.h"
 #include "agxw_g17_params.h"
+#include "agxw_j813_resources.h"
 #include "AppleDisplayLibrary.h"
 
 /*
@@ -3774,6 +3775,9 @@ typedef struct _AGXW_ADAPTER {
     PVOID G17PrimaryWriteQuarantine; /* retained through loss until reboot */
     ULONG G17PrimaryWriteQuarantineCount;
     PVOID G17PrimaryPool; /* bounded pre-publication NC backing; session-owned */
+    /* Immutable single-PDO snapshot, published only after both GPU/DCP admission. */
+    struct agxw_j813_inventory J813UnifiedResources;
+    BOOLEAN J813UnifiedResourcesReady;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
@@ -4078,7 +4082,7 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5b600 for the v144 G17 GET_PARAMS record;
  * -> 0x5b688 for the v145 never-fail paging, SINGLE_PAGE and paging
  *    telemetry fields (0.19.17.0). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b6a8u,
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b7f8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4468,8 +4472,21 @@ VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter);
 
 /* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmG17Render.c) ------------ */
-/* Every G17 branch in the shared DDIs is keyed on this predicate, so a G14
- * adapter (StartMode != G17_RENDER, G17Session == NULL) never takes one. */
+/* Backend identity is separate from presentation mode: FULL retains its
+ * display DDIs while using the admitted J813 G17 session for GPU operations. */
+static __forceinline BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
+           Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J813;
+}
+static __forceinline BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && Adapter->G17Session != NULL &&
+           (Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
+            AgxwIsJ813UnifiedOwner(Adapter));
+}
+/* Historical callers that specifically test the render-only public mode. */
 static __forceinline BOOLEAN AgxwIsG17Render(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_G17_RENDER &&
