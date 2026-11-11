@@ -548,6 +548,8 @@ tritonOpenLocalAllocationTexture(PTRITON_DEVICE pD,
     interop->lpVtbl->Release(interop);
     if (SUCCEEDED(hr) && texture != NULL)
         *out_resource = (ID3D11Resource *)texture;
+    else if (texture != NULL)
+        ID3D11Texture2D_Release(texture);
     return FAILED(hr) ? hr :
            (*out_resource != NULL ? S_OK : E_OUTOFMEMORY);
 }
@@ -709,6 +711,41 @@ tritonIsDirectScanoutCandidate(const D3D11DDIARG_CREATERESOURCE *args,
            args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
            args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
            args->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+}
+
+/* An OpenResource already names the runtime's authoritative allocation.
+ * Its storage role must survive the nested texture import just as it does
+ * in CreateResource; an optimal image cannot reinterpret these linear pages. */
+static BOOL
+tritonDirectScanoutOpenShape(const struct agxw_alloc_private *private_data,
+                             UINT width, UINT height, DXGI_FORMAT format,
+                             uint64_t *row_bytes, uint64_t *used_bytes)
+{
+    const uint32_t flags = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |
+                           AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP;
+    uint64_t row, used;
+
+    if (private_data == NULL || row_bytes == NULL || used_bytes == NULL ||
+        private_data->flags != flags ||
+        private_data->align_log2 != AGXW_WDDM_LARGE_PAGE_BITS ||
+        width == 0u || height == 0u ||
+        (format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+         format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+         format != DXGI_FORMAT_B8G8R8X8_UNORM &&
+         format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB))
+        return FALSE;
+    row = (uint64_t)width * 4u;
+    if (height > UINT64_MAX / row)
+        return FALSE;
+    used = row * height;
+    if (used > UINT64_MAX - AGXW_WDDM_LARGE_PAGE_MASK ||
+        private_data->size !=
+            ((used + AGXW_WDDM_LARGE_PAGE_MASK) &
+             ~(uint64_t)AGXW_WDDM_LARGE_PAGE_MASK))
+        return FALSE;
+    *row_bytes = row;
+    *used_bytes = used;
+    return TRUE;
 }
 
 static BOOL
@@ -1954,6 +1991,8 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
     HANDLE shared_handle = NULL;
     uint32_t width, height, d3d_format;
     DXGI_FORMAT format;
+    BOOL direct_primary;
+    uint64_t primary_row = 0u, primary_used = 0u;
     HRESULT hr;
 
     if (pD == NULL || r == NULL || pArgs == NULL || pD->pDev1 == NULL ||
@@ -1980,6 +2019,16 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
         tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
         return;
     }
+    direct_primary =
+        (private_data->flags & (AGXW_ALLOC_PRIMARY |
+                               AGXW_ALLOC_DIRECT_SCANOUT)) != 0u;
+    if (direct_primary &&
+        (hRTResource.handle == NULL || !tritonBridgeRuntimeDeviceRequested() ||
+         !tritonDirectScanoutOpenShape(private_data, width, height, format,
+                                       &primary_row, &primary_used))) {
+        tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
+        return;
+    }
 
     memset(&desc, 0, sizeof(desc));
     desc.Width = width;
@@ -1992,6 +2041,33 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED |
                      D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    if (direct_primary) {
+        TRITON_VK_SUBRESOURCE_LAYOUT layout;
+        uint64_t measured_size = 0u;
+
+        desc.MiscFlags |= TRITON_D3D11_MISC_LINEAR_EXPORT;
+        memset(&layout, 0, sizeof(layout));
+        hr = tritonOpenLocalAllocationTexture(pD, &desc,
+                                              open_info->hAllocation,
+                                              &r->pResource);
+        if (FAILED(hr) || r->pResource == NULL ||
+            !tritonMeasureTextureObject(pD,
+                (ID3D11Texture2D *)r->pResource, &measured_size, &layout) ||
+            layout.offset != 0u || layout.rowPitch != primary_row ||
+            layout.size < primary_used || measured_size < primary_used ||
+            layout.size > measured_size || private_data->size < measured_size) {
+            if (r->pResource != NULL) {
+                ID3D11Resource_Release(r->pResource);
+                r->pResource = NULL;
+            }
+            tritonSetError(pD, FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED);
+            return;
+        }
+        r->PresentAllocationSize = (SIZE_T)private_data->size;
+        r->ScanoutRowPitch = (SIZE_T)primary_row;
+        r->IsLinearScanout = TRUE;
+        r->UsesCpuPresentCopy = FALSE;
+    } else {
     /*
      * In runtime-device mode Honeykrisp submits through this exact D3D
      * runtime device's callbacks. The hAllocation supplied to OpenResource is
@@ -2055,6 +2131,7 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
         r->pResource = NULL;
         tritonSetError(pD, FAILED(hr) ? hr : E_FAIL);
         return;
+    }
     }
 
     r->hRTResource = hRTResource;
