@@ -39,6 +39,7 @@ static int failure, stops, frees, irql, active;
 static int KeGetCurrentIrql(void) { return irql; }
 static int AppleDisplayJ813OwnerActive(void) { return active; }
 static void AppleDisplayJ813OwnerStop(void) { ++stops; }
+static NTSTATUS AppleDisplayJ813OwnerTryStop(void) { AppleDisplayJ813OwnerStop(); return 0; }
 static void ExAcquireFastMutex(int *p) { (void)p; }
 static void ExReleaseFastMutex(int *p) { (void)p; }
 static void AppleDisplayCursorCloseAdmissionLocked(PAPPLE_DISPLAY_DEVICE d) {(void)d;}

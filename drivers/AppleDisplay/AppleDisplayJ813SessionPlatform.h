@@ -126,5 +126,9 @@ NTSTATUS AppleDisplayJ813OwnerFlipBegin(_In_opt_ const LONG *Damage,
 VOID AppleDisplayJ813OwnerFlipCommit(_In_ BOOLEAN Drawn);
 /* PASSIVE_LEVEL. Stops the service thread and writes the final records. */
 VOID AppleDisplayJ813OwnerStop(VOID);
+/* Graceful normal lifecycle: exact POST restore plus all external token
+ * unmaps, while service and completion delivery remain alive on BUSY. */
+NTSTATUS AppleDisplayJ813OwnerQuiesce(VOID);
+NTSTATUS AppleDisplayJ813OwnerTryStop(VOID);
 
 #endif

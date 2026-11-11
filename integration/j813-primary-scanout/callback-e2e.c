@@ -21,7 +21,7 @@ typedef struct _J813S_RUN {
     APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK ExternalCallback;
     PVOID ExternalCallbackContext;
     atomic_int ExternalOwned;
-    int Stopped;
+    int Stopped, Quiescing;
 } J813S_RUN, *PJ813S_RUN;
 static PJ813S_RUN J813sOwner;
 #define Executive 0

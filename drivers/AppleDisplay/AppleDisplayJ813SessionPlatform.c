@@ -575,6 +575,7 @@ typedef struct _J813S_RUN {
     volatile LONG Dirty;
     uint64_t LastServiceUs;
     BOOLEAN Stopped;            /* under Lock: no more session calls */
+    BOOLEAN Quiescing;          /* close mutation, retain service/Unmap */
     /* Item 75: this start's probe (the sid-23 runs), and the crash. */
     struct asi_j813_probe_result *Probe;
     volatile LONG CrashPending;
@@ -1334,7 +1335,7 @@ VOID AppleDisplayJ813OwnerBurst(_Inout_updates_bytes_(Size) PUCHAR Io,
         return;
     }
     J813sLock(Run);
-    if (Run->Stopped || !Run->SessionUsed) {
+    if (Run->Stopped || Run->Quiescing || !Run->SessionUsed) {
         J813sUnlock(Run);
         RtlZeroMemory(Io + 0x10, ASI_J813_BURST_IO_SIZE - 0x10);
         *(UNALIGNED LONG *)(Io + 0x10) = ASI_J813_BURST_ERR_OFF;
@@ -1368,6 +1369,10 @@ NTSTATUS AppleDisplayJ813OwnerSetPanelPower(_In_ BOOLEAN On)
     if (Run == NULL)
         return STATUS_SUCCESS;
     J813sLock(Run);
+    if (Run->Quiescing) {
+        J813sUnlock(Run);
+        return STATUS_DEVICE_BUSY;
+    }
     if (Run->Stopped) {
         J813sUnlock(Run);
         return STATUS_SUCCESS;
@@ -1392,7 +1397,8 @@ BOOLEAN AppleDisplayJ813OwnerBrightnessEnabled(VOID)
 {
     PJ813S_RUN Run = J813sOwner;
 
-    return Run != NULL && !Run->Stopped && J813S_SURFACE_ARM(Run->Arm);
+    return Run != NULL && !Run->Stopped && !Run->Quiescing &&
+           J813S_SURFACE_ARM(Run->Arm);
 }
 
 /* PASSIVE_LEVEL, no AppleDisplay lock held (gate 7 item 37). */
@@ -1408,6 +1414,10 @@ NTSTATUS AppleDisplayJ813OwnerAttachSurface(_In_ PHYSICAL_ADDRESS Physical,
         Physical.QuadPart <= 0 || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_SUCCESS;
     J813sLock(Run);
+    if (Run->Quiescing) {
+        J813sUnlock(Run);
+        return STATUS_DEVICE_BUSY;
+    }
     if (Run->Stopped) {
         J813sUnlock(Run);
         return STATUS_SUCCESS;
@@ -1447,7 +1457,7 @@ NTSTATUS AppleDisplayJ813OwnerAttachSurfaces(_In_ PHYSICAL_ADDRESS Physical,
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_DEVICE_NOT_READY;
     J813sLock(Run);
-    if (Run->Stopped) {
+    if (Run->Stopped || Run->Quiescing) {
         J813sUnlock(Run);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -1478,7 +1488,7 @@ NTSTATUS AppleDisplayJ813OwnerSetBrightness(_In_ ULONG Nits)
     if (Run == NULL || !J813S_SURFACE_ARM(Run->Arm))
         return STATUS_DEVICE_NOT_READY;
     J813sLock(Run);
-    if (Run->Stopped) {
+    if (Run->Stopped || Run->Quiescing) {
         J813sUnlock(Run);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -1496,7 +1506,8 @@ BOOLEAN AppleDisplayJ813OwnerFlipArmed(VOID)
 {
     PJ813S_RUN Run = J813sOwner;
 
-    return Run != NULL && !Run->Stopped && Run->Arm == ASI_J813_GATE_ARM_I;
+    return Run != NULL && !Run->Stopped && !Run->Quiescing &&
+           Run->Arm == ASI_J813_GATE_ARM_I;
 }
 
 /* PASSIVE_LEVEL, no AppleDisplay lock held. Returns with the owner lock
@@ -1520,7 +1531,7 @@ NTSTATUS AppleDisplayJ813OwnerFlipBegin(_In_opt_ const LONG *Damage,
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_DEVICE_NOT_READY;
     J813sLock(Run);
-    if (Run->Stopped || !Run->Owner.flip.enabled) {
+    if (Run->Stopped || Run->Quiescing || !Run->Owner.flip.enabled) {
         J813sUnlock(Run);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -1566,7 +1577,51 @@ VOID AppleDisplayJ813OwnerFlipCommit(_In_ BOOLEAN Drawn)
     J813sUnlock(Run);
 }
 
-/* PASSIVE_LEVEL: StopDevice, StopDeviceAndReleasePostDisplayOwnership,
+/* PASSIVE_LEVEL, no display lock held. Existing holders cannot create new
+ * work after Quiescing; service, callbacks, Retired and Unmap remain alive.
+ * A retry is a poll of one retained restore transaction, not a new present. */
+NTSTATUS AppleDisplayJ813OwnerQuiesce(VOID)
+{
+    PJ813S_RUN Run = J813sOwner;
+    int Core;
+    ULONG Attempt;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Run == NULL) return STATUS_SUCCESS;
+    for (Attempt = 0; Attempt < 2; Attempt++) {
+        J813sLock(Run);
+        Run->Quiescing = TRUE;
+        Core = Run->Stopped
+            ? (Run->External.restore_complete ? 0 : ASI_J813_SESSION_ERR_BUSY)
+            : asi_j813_external_quiesce(&Run->External, Run->Session,
+                                       &Run->Owner);
+        InterlockedExchange(&Run->Dirty, 1);
+        J813sUnlock(Run);
+        /* Callback delivery is outside the owner mutex. Its consumption can
+         * release an otherwise empty external lease; check once afterward. */
+        J813sDeliver(Run);
+        if (Core == 0) return STATUS_SUCCESS;
+    }
+    return STATUS_DEVICE_BUSY;
+}
+
+NTSTATUS AppleDisplayJ813OwnerTryStop(VOID)
+{
+    PJ813S_RUN Run = J813sOwner;
+    int Core;
+    NTSTATUS Status = AppleDisplayJ813OwnerQuiesce();
+    if (!NT_SUCCESS(Status)) return Status;
+    if (Run != NULL) {
+        J813sLock(Run);
+        Core = asi_j813_external_stop_ready(&Run->External, &Run->Owner);
+        J813sUnlock(Run);
+        if (Core != 0) return STATUS_DEVICE_BUSY;
+    }
+    AppleDisplayJ813OwnerStop();
+    return STATUS_SUCCESS;
+}
+
+/* PASSIVE_LEVEL: forced final shutdown/unload, or successful TryStop.
  * RemoveDevice, Unload (item 27). The DCP stays adopted until reboot, and
  * so does the run: it is marked stopped under the lock and never freed or
  * unmapped, so a power call that raced the stop finds it intact and does
@@ -1663,7 +1718,7 @@ NTSTATUS AppleDisplayJ813ScanoutRegister(
     (VOID)KeWaitForSingleObject(&Run->CallbackLock, Executive, KernelMode,
                                 FALSE, NULL);
     J813sLock(Run);
-    if (Callback != NULL && (Run->Stopped ||
+    if (Callback != NULL && (Run->Stopped || Run->Quiescing ||
         (Run->ExternalCallback != NULL &&
          (Callback != Run->ExternalCallback ||
           Context != Run->ExternalCallbackContext)))) {
@@ -1715,7 +1770,7 @@ NTSTATUS AppleDisplayJ813ScanoutMap(const uint64_t *Pages, uint32_t Count,
     for (I = 0; I < Count; I++)
         if (!J813sExternalRam(&Run->C, Copy[I])) goto Done;
     J813sLock(Run);
-    if (Run->Stopped) {
+    if (Run->Stopped || Run->Quiescing) {
         Status = STATUS_DEVICE_NOT_READY;
     } else {
         Core = asi_j813_external_acquire(&Run->External, Run->Session,
@@ -1741,7 +1796,7 @@ NTSTATUS AppleDisplayJ813ScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
         return STATUS_INVALID_PARAMETER;
     *SwapId = 0;
     J813sLock(Run);
-    Status = Run->Stopped
+    Status = (Run->Stopped || Run->Quiescing)
         ? STATUS_DEVICE_NOT_READY
         : J813sExternalStatus(asi_j813_external_present(&Run->External,
             (uint64_t)(ULONG_PTR)Handle, Run->Owner.saved_nits, SwapId));

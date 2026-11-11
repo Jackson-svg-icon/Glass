@@ -26,7 +26,8 @@ static int healthy(const struct asi_j813_external *b)
 static void release_if_empty(struct asi_j813_external *b)
 {
     uint32_t i;
-    if (b->current != 0 || b->pending || b->event_ready || b->closed)
+    if (b->current != 0 || b->pending || b->event_ready || b->closed ||
+        (b->closing && !b->restore_issued))
         return;
     for (i = 0; i < ASI_J813_EXTERNAL_SURFACES; i++)
         if (b->surfaces[i].token != 0)
@@ -100,6 +101,8 @@ int asi_j813_external_acquire(struct asi_j813_external *b,
     int status;
     if (b == NULL || s == NULL || o == NULL)
         return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (b->closing)
+        return ASI_J813_SESSION_ERR_STATE;
     if (b->active)
         return healthy(b) && !b->closed ? 0 : ASI_J813_SESSION_ERR_STATE;
     if (b->closed || !s->started || s->crashed || s->dart_stopped ||
@@ -133,7 +136,7 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
         return ASI_J813_SESSION_ERR_ARGUMENT;
     *token = *dva = 0;
     bytes = (uint64_t)stride * height;
-    if (!b->active || b->closed || !healthy(b))
+    if (!b->active || b->closed || b->closing || !healthy(b))
         return ASI_J813_SESSION_ERR_STATE;
     if (format != APPLE_DISPLAY_FMT_BGRA8888 ||
         width != b->inherited.width || height != b->inherited.height ||
@@ -209,6 +212,8 @@ int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
     *swap_id = 0;
     if (!b->active || b->closed || !healthy(b))
         return ASI_J813_SESSION_ERR_STATE;
+    if (b->closing && token != 0)
+        return ASI_J813_SESSION_ERR_BUSY;
     if (b->pending || b->event_ready)
         return ASI_J813_SESSION_ERR_BUSY;
     f = find(b, token);
@@ -292,4 +297,65 @@ int asi_j813_external_event(struct asi_j813_external *b,
     b->event_ready = 0;
     release_if_empty(b);
     return 1;
+}
+
+int asi_j813_external_quiesce(struct asi_j813_external *b,
+    struct asi_j813_session *s, struct asi_j813_owner *o)
+{
+    int status;
+    if (b == NULL || s == NULL || o == NULL)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (!b->closing) {
+        /* This also settles the final DOD flip before its state is frozen. */
+        status = asi_j813_external_acquire(b, s, o);
+        if (status != 0) return ASI_J813_SESSION_ERR_BUSY;
+        b->closing = 1;
+        /* o->surface may be the DOD back buffer. NULL restore for shutdown
+         * must instead name the permanently mapped POST buffer0. */
+        b->inherited = o->flip.enabled ? o->flip.buffer[0] : o->surface;
+        b->restore_physical = o->flip.enabled ? o->flip.physical[0]
+                                              : o->surface_physical;
+    }
+    if (b->closed || !healthy(b) || !o->panel_on)
+        return ASI_J813_SESSION_ERR_BUSY;
+    if (b->restore_complete) return 0;
+    if (b->pending || b->event_ready)
+        return ASI_J813_SESSION_ERR_BUSY;
+    if (!b->restore_issued) {
+        b->restore_generation = b->generation;
+        b->restore_issued = 1;
+        /* Publish once before A408. Failure never authorizes a blind retry;
+         * only the same exact completion may resolve this transaction. */
+        status = asi_j813_external_present(b, 0, o->saved_nits, &b->restore_id);
+        if (status != 0) return ASI_J813_SESSION_ERR_BUSY;
+    }
+    if (b->pending || b->event_ready || b->restore_id == 0 ||
+        b->last_id != b->restore_id || b->current != 0 ||
+        b->generation != b->restore_generation + 1u)
+        return ASI_J813_SESSION_ERR_BUSY;
+    b->restore_complete = 1;
+    return 0;
+}
+
+int asi_j813_external_stop_ready(struct asi_j813_external *b,
+    struct asi_j813_owner *o)
+{
+    uint32_t i;
+    if (b == NULL || o == NULL)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (!b->closing || !b->restore_complete || b->closed || !healthy(b) ||
+        b->current != 0 || b->pending || b->event_ready)
+        return ASI_J813_SESSION_ERR_BUSY;
+    for (i = 0; i < ASI_J813_EXTERNAL_SURFACES; i++)
+        if (b->surfaces[i].token != 0)
+            return ASI_J813_SESSION_ERR_BUSY;
+    if (b->active || b->session->scanout_opaque != NULL)
+        return ASI_J813_SESSION_ERR_BUSY;
+    /* Exact POST completion already occurred; no second legacy flip_disable
+     * RPC (whose old best-effort wait is not a retirement proof) is needed. */
+    o->flip.front = 0;
+    o->flip.enabled = 0;
+    o->surface = b->inherited;
+    o->surface_physical = b->restore_physical;
+    return 0;
 }

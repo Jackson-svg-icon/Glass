@@ -20,6 +20,9 @@ struct asi_j813_external {
     uint32_t *published_id; /* only during synchronous Present */
     uint8_t active, closed, pending, event_ready;
     struct apple_display_present_completion event;
+    uint64_t restore_generation, restore_physical;
+    uint32_t restore_id;
+    uint8_t closing, restore_issued, restore_complete;
 };
 void asi_j813_external_init(struct asi_j813_external *b);
 int asi_j813_external_acquire(struct asi_j813_external *b,
@@ -34,4 +37,11 @@ int asi_j813_external_retired(struct asi_j813_external *b, uint64_t token,
 int asi_j813_external_unmap(struct asi_j813_external *b, uint64_t token);
 int asi_j813_external_event(struct asi_j813_external *b,
     struct apple_display_present_completion *event);
+/* Owner lock held; success proves exact POST replacement, allowing the GPU
+ * caller to unmap retired tokens. stop_ready separately requires zero tokens.
+ * Neither function releases retained inherited firmware/DART backing. */
+int asi_j813_external_quiesce(struct asi_j813_external *b,
+    struct asi_j813_session *s, struct asi_j813_owner *o);
+int asi_j813_external_stop_ready(struct asi_j813_external *b,
+    struct asi_j813_owner *o);
 #endif

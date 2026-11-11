@@ -2747,10 +2747,6 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
-#if APPLE_DISPLAY_J813_SESSION
-    AppleDisplayJ813OwnerStop(); /* item 27 */
-#endif
-
     /* Close every path that can publish new device-backed ownership before
      * waiting for callbacks or inspecting the scanout list. The gate remains
      * closed after a retryable failure, so the set cannot refill underneath
@@ -2761,6 +2757,11 @@ static NTSTATUS AppleDisplayStopDevice(_In_ const PVOID MiniportDeviceContext)
     (VOID)AppleDisplayInterfaceCloseAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayClosePresentCallback(Device);
+#if APPLE_DISPLAY_J813_SESSION
+    Status = AppleDisplayJ813OwnerTryStop();
+    if (!NT_SUCCESS(Status))
+        return Status;
+#endif
 
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     if (!IsListEmpty(&Device->ScanoutList)) {
@@ -2839,10 +2840,6 @@ static NTSTATUS AppleDisplayStopDeviceAndReleasePostDisplayOwnership(
         TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
         return STATUS_INVALID_PARAMETER;
     }
-#if APPLE_DISPLAY_J813_SESSION
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL)
-        AppleDisplayJ813OwnerStop(); /* item 27 */
-#endif
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
 
@@ -2852,6 +2849,11 @@ static NTSTATUS AppleDisplayStopDeviceAndReleasePostDisplayOwnership(
     (VOID)AppleDisplayInterfaceCloseAdmission(Device);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     AppleDisplayClosePresentCallback(Device);
+#if APPLE_DISPLAY_J813_SESSION
+    Status = AppleDisplayJ813OwnerTryStop();
+    if (!NT_SUCCESS(Status))
+        return Status;
+#endif
 
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
     if (!IsListEmpty(&Device->ScanoutList)) {
@@ -2917,7 +2919,9 @@ static NTSTATUS AppleDisplayRemoveDeviceCommon(
         Status = AppleDisplayJ813EmbeddedRemoveBegin(Device);
         if (!NT_SUCCESS(Status))
             return Status;
-        AppleDisplayJ813OwnerStop(); /* item 27, also after a failed start */
+        Status = AppleDisplayJ813OwnerTryStop();
+        if (!NT_SUCCESS(Status))
+            return Status;
 #endif
 
         ExAcquireFastMutex(&Device->DcpRuntimeLock);
@@ -7802,6 +7806,14 @@ NTSTATUS AppleDisplayBeginScanoutQuiesce(
         AppleDisplayDrainPresentCallbacks(Device);
         return STATUS_SUCCESS;
     }
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813ScanoutSelected()) {
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        QuiesceStatus = AppleDisplayJ813OwnerQuiesce();
+        AppleDisplayDrainPresentCallbacks(Device);
+        return QuiesceStatus;
+    }
+#endif
     QuiesceStatus = AppleDisplayEnsureRetirementBarrierLocked(
         Device, FALSE);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
