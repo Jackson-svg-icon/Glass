@@ -603,9 +603,45 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
  * cannot be diagnosed.
  * ------------------------------------------------------------------------- */
 
+static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
+    struct agxw_unified_runtime_capabilities *Output)
+{
+    RtlZeroMemory(Output, sizeof(*Output));
+    if (!AgxwIsJ813UnifiedOwner(Adapter))
+        return STATUS_NOT_SUPPORTED;
+    if (!Adapter->Started || Adapter->Stopping || Adapter->PnpRetainedStop ||
+        !Adapter->DisplayStarted || !Adapter->G17PrimaryWriteContract ||
+        Adapter->G17Session == NULL || Adapter->G17PrimaryPool == NULL ||
+        InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) !=
+            AGXW_DISPLAY_SCANOUT_DIRECT_V3 ||
+        Adapter->DisplayScanoutCaps.completion_source !=
+            APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+        Adapter->DisplayScanoutCaps.retirement_model !=
+            APPLE_DISPLAY_RETIREMENT_EXACT_SWAP)
+        return STATUS_DEVICE_NOT_READY;
+    if (Adapter->Identity.magic != AGXW_ADAPTER_IDENTITY_MAGIC ||
+        Adapter->Identity.version != AGXW_ADAPTER_IDENTITY_VERSION ||
+        Adapter->Identity.struct_size != sizeof(Adapter->Identity) ||
+        Adapter->Identity.contract_version != AGXW_CONTRACT_VERSION ||
+        Adapter->Identity.chip_id != 0x8142u ||
+        Adapter->Identity.gpu_generation != 17u ||
+        Adapter->Identity.gpu_variant != (uint32_t)'G' ||
+        Adapter->Identity.params_blob_size != AGXW_PARAMS_GLOBAL_G17_SIZE ||
+        Adapter->Identity.submit_private_max_version != AGXW_SUBMIT_PRIVATE_VERSION_V6)
+        return STATUS_GRAPHICS_DRIVER_MISMATCH;
+    Output->magic = AGXW_UNIFIED_RUNTIME_MAGIC;
+    Output->version = AGXW_UNIFIED_RUNTIME_VERSION;
+    Output->struct_size = sizeof(*Output);
+    Output->flags = AGXW_UNIFIED_RUNTIME_BRIDGE_REQUIRED;
+    Output->identity = Adapter->Identity;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
                                     const DXGKARG_QUERYADAPTERINFO *Query)
 {
+    if (Query->OutputDataSize == sizeof(struct agxw_unified_runtime_capabilities))
+        return AgxwQueryUnifiedRuntime(Adapter, Query->pOutputData);
     if (Query->OutputDataSize ==
         sizeof(struct agxw_paging_diagnostics)) {
         struct agxw_paging_diagnostics *diagnosticsOutput =

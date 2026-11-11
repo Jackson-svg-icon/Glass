@@ -148,6 +148,25 @@ _Static_assert(offsetof(struct agxw_adapter_identity,
                "identity.submit_private_max_version");
 _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_identity");
 
+/* Exact-size UMDRIVERPRIVATE query for the running unified J813 adapter.
+ * This is separate from GPU features and does not extend adapter lifetime. */
+#define AGXW_UNIFIED_RUNTIME_MAGIC UINT32_C(0x52554741) /* 'AGUR' */
+#define AGXW_UNIFIED_RUNTIME_VERSION 1u
+#define AGXW_UNIFIED_RUNTIME_BRIDGE_REQUIRED 0x00000001u
+struct agxw_unified_runtime_capabilities {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t struct_size;
+    uint32_t flags; /* exactly AGXW_UNIFIED_RUNTIME_BRIDGE_REQUIRED in v1 */
+    struct agxw_adapter_identity identity;
+};
+_Static_assert(offsetof(struct agxw_unified_runtime_capabilities, flags) == 12,
+               "unified_runtime.flags");
+_Static_assert(offsetof(struct agxw_unified_runtime_capabilities, identity) == 16,
+               "unified_runtime.identity");
+_Static_assert(sizeof(struct agxw_unified_runtime_capabilities) == 64,
+               "sizeof unified_runtime");
+
 /* Read-only bring-up diagnostics returned by UMDRIVERPRIVATE when the caller
  * supplies this exact larger output size.  The ordinary 48-byte adapter
  * identity remains unchanged.  This makes VidMm's deliberately normalized
