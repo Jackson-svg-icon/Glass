@@ -10,7 +10,7 @@
 #include "agxw_memory.h"
 #include "agxw_dma_copy.h"
 typedef void VOID,*PVOID;typedef unsigned char UCHAR,*PUCHAR;typedef bool BOOLEAN;
-typedef uint32_t UINT,UINT32;
+typedef uint32_t UINT,UINT32; typedef void *HANDLE; typedef uint64_t ULONG64; typedef int64_t LONG64;
 typedef uint32_t ULONG;typedef int32_t LONG,NTSTATUS;typedef int64_t LONGLONG;typedef uintptr_t ULONG_PTR,PFN_NUMBER,*PPFN_NUMBER;typedef size_t SIZE_T;
 typedef int MEMORY_CACHING_TYPE;
 #define TRUE true
@@ -31,6 +31,11 @@ typedef int MEMORY_CACHING_TYPE;
 #define STATUS_INTEGER_OVERFLOW (-6)
 #define STATUS_DEVICE_BUSY (-7)
 #define STATUS_DEVICE_DATA_ERROR (-8)
+#define STATUS_NOT_SUPPORTED (-10)
+#define STATUS_INVALID_HANDLE (-11)
+#define AGXW_VM_CONTEXT_COUNT 4
+#define AGXW_G17_REGION_TTBS 1
+#define AGXW_DISPLAY_SCANOUT_DIRECT_V3 3
 #define NT_SUCCESS(x) ((x)>=0)
 #define DRIVER_VERIFIER_DETECTED_VIOLATION 1
 #define AGXW_ALLOCATION_SHADOW_META_TAG 1
@@ -75,9 +80,10 @@ typedef struct {PMDL Mdl;void*CpuAddress;uint64_t*PhysicalPages;size_t PageCount
 typedef struct {PMDL Mdl;} AGXW_ALLOCATION_SOURCE_ALIAS,*PAGXW_ALLOCATION_SOURCE_ALIAS;
 struct ntasi_agx_bo_shadow_page {unsigned bound;uint64_t source_pa[4];};
 struct _RECORD;struct _ADAPTER;
-typedef struct _ALLOC {struct agxw_allocation_plan Plan;LONG SubmissionReferenceCount,DisplayReferenceCount,ReadMappingReferenceCount,DestroyPending,GpuWriteCompletedCount;bool DirectScanout,PrimaryCpuWriteActive,PrimaryCpuWriteFailed,PrimaryCpuWriteCompleted;void*ContentDonor;struct _ADAPTER*Adapter;SIZE_T ShadowPageCount;struct _RECORD*FallbackRecords;} ALLOC,AGXW_ALLOCATION,*PAGXW_ALLOCATION;
+typedef struct _ALLOC {struct agxw_allocation_plan Plan;LONG SubmissionReferenceCount,DisplayReferenceCount,ReadMappingReferenceCount,DestroyPending,GpuWriteCompletedCount,PrimaryWriteReferenceCount;bool DirectScanout,PrimaryCpuWriteActive,PrimaryCpuWriteFailed,PrimaryCpuWriteCompleted;void*ContentDonor;struct _ADAPTER*Adapter;SIZE_T ShadowPageCount;struct _RECORD*FallbackRecords;} ALLOC,AGXW_ALLOCATION,*PAGXW_ALLOCATION;
 typedef struct _RECORD {struct ntasi_agx_bo_shadow_page Page;struct{PAGXW_ALLOCATION Allocation;SIZE_T PageIndex;struct _RECORD*Record;uint64_t Generation,PhysicalAddress;}Lookup;ULONG State;UCHAR BackingOwnership;PAGXW_ALLOCATION Allocation;SIZE_T PageIndex;AGXW_KERNEL_ALLOCATION Backing;AGXW_ALLOCATION_SOURCE_ALIAS Alias;LONG DisplayReferenceCount;BOOLEAN TransactionReserve;} AGXW_ALLOCATION_FALLBACK_RECORD,*PAGXW_ALLOCATION_FALLBACK_RECORD;
-typedef struct _ADAPTER {LONG PagingFailureDetail;ULONG G17PrimaryWriteQuarantineCount;bool G17PrimaryWriteContract,Started,Stopping;void*G17PrimaryPool;LONG BackingPoolReady;ULONG BackingPoolPageCount;struct{ULONG kmd_noncached_first_page;}BackingPoolPartition;struct{uint64_t data_base;}BackingPoolHeader;} ADAPTER,*PAGXW_ADAPTER;
+typedef struct {PAGXW_ALLOCATION Allocation;} AGXW_DISPLAY_ALLOCATION_VIEW,*PAGXW_DISPLAY_ALLOCATION_VIEW;
+typedef struct _ADAPTER {LONG DisplayScanoutMode,DisplayFlipPoisoned,DisplayBltFlipNoSlotCount,DisplayBltFlipRefusedCount,DisplayBltFlipQueuedCount;LONG64 DisplayBltFlipPendingAddress,DisplayFlipGeneration;void*DisplayBltFlipPendingAllocation;LONG PagingFailureDetail;ULONG G17PrimaryWriteQuarantineCount;bool G17PrimaryWriteContract,Started,Stopping;void*G17PrimaryPool;LONG BackingPoolReady;ULONG BackingPoolPageCount;struct{ULONG kmd_noncached_first_page;}BackingPoolPartition;struct{uint64_t data_base;}BackingPoolHeader;} ADAPTER,*PAGXW_ADAPTER;
 static ADAPTER adapter;
 static void AgxwMemoryLock(PAGXW_ADAPTER a){(void)a;assert(!locked);locked=1;}
 static void AgxwMemoryUnlock(PAGXW_ADAPTER a){(void)a;assert(locked);locked=0;}
@@ -90,9 +96,10 @@ static bool AgxwBackingPoolElasticReleaseLocked(PAGXW_ADAPTER a,void*p,size_t n)
 
 #define AGXW_G17R_SLOTS 4
 struct agxw_g17_job {bool retired;};
-typedef struct {bool Inflight,JobBroken;unsigned PendingCount;void*PrimaryWrites;struct agxw_g17_job*Job;} AGXW_G17R_VM;
-typedef struct {struct{bool running,faulted;}*Boot;LONG Lost,TimeoutPending;AGXW_G17R_VM Vm[4];} AGXW_G17R_STATE;
-static AGXW_G17R_STATE cpu_state;static struct{bool running,faulted;}cpu_boot;
+typedef struct {bool Inflight,JobBroken,Published;uint32_t Context;unsigned PendingCount;void*PrimaryWrites;struct agxw_g17_job*Job;} AGXW_G17R_VM;
+struct model_boot {bool running,faulted;struct{struct{void*cpu;uint64_t physical;}regions[6];}config;};
+typedef struct {struct model_boot*Boot;LONG Lost,TimeoutPending;AGXW_G17R_VM Vm[4];} AGXW_G17R_STATE;
+static AGXW_G17R_STATE cpu_state;static struct model_boot cpu_boot;
 static AGXW_G17R_STATE*AgxwG17rState(PAGXW_ADAPTER a){(void)a;return &cpu_state;}
 static bool agxw_g17_job_retirement_proven(struct agxw_g17_job*j){return j->retired;}
 
@@ -103,3 +110,9 @@ static PAGXW_ALLOCATION lookup_owner;
 static NTSTATUS AgxwFindAllocationShadowPhysicalLocked(PAGXW_ADAPTER a,uint64_t pa,PAGXW_ALLOCATION*out,SIZE_T*page){(void)a;if(lookup_owner)for(SIZE_T i=0;i<lookup_owner->ShadowPageCount;i++)if(lookup_owner->FallbackRecords[i].Backing.PhysicalPages[0]==pa){*out=lookup_owner;*page=i;return 0;}return STATUS_NOT_FOUND;}
 static bool AgxwAllocationSourcePagesMapped(PAGXW_ADAPTER a,PAGXW_ALLOCATION b,const uint64_t*p){(void)a;(void)b;(void)p;return true;}
 static bool AgxwMemorySourceAliasMatches(PAGXW_ALLOCATION_SOURCE_ALIAS a,const uint64_t*p){(void)a;(void)p;return true;}
+
+static BOOLEAN AgxwReferenceDisplayAllocation(PAGXW_ADAPTER,HANDLE,PAGXW_DISPLAY_ALLOCATION_VIEW);
+static LONG InterlockedIncrement(LONG*p){return ++*p;}
+static LONG64 InterlockedIncrement64(LONG64*p){return ++*p;}
+static LONG64 InterlockedExchange64(LONG64*p,LONG64 v){LONG64 o=*p;*p=v;return o;}
+static void*InterlockedExchangePointer(void*volatile*p,void*v){void*o=*p;*p=v;return o;}

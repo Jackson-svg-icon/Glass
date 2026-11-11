@@ -3930,6 +3930,9 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
      * the next blt will carry the newer frame anyway. */
     slot = AgxwDisplayReserveFlipSlot(Adapter);
     if (slot == NULL) {
+        /* Canonical ownership cannot enqueue an unreferenced allocation or
+         * claim publication from a successful CPU write alone. */
+        if (Adapter->G17PrimaryWriteContract) return STATUS_DEVICE_BUSY;
         /*
          * "The next blt will carry the newer frame" is true only while blts
          * keep coming.  A desktop goes idle: the LAST blt before it settles is
@@ -3953,7 +3956,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
     if (!AgxwReferenceDisplayAllocation(Adapter, Allocation, &view)) {
         AgxwDisplayReleaseFlipSlot(slot);
         (VOID)InterlockedIncrement(&Adapter->DisplayBltFlipRefusedCount);
-        return STATUS_SUCCESS;
+        return Adapter->G17PrimaryWriteContract ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
     }
     generation = InterlockedIncrement64(&Adapter->DisplayFlipGeneration);
     if (generation <= 0) {

@@ -5076,7 +5076,8 @@ NTSTATUS AgxwExecuteCddPresent(
     _In_ UINT Color,
     _In_ BOOLEAN ColorFill,
     _In_ uint64_t SourceVirtualAddress,
-    _In_opt_ const struct agxw_dma_copy_source *CopySource);
+    _In_opt_ const struct agxw_dma_copy_source *CopySource,
+    _Inout_ PAGXW_DISPLAY_ALLOCATION_VIEW ProducedView);
 NTSTATUS AgxwExecuteCddPresentResident(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_opt_ HANDLE SourceAllocation,

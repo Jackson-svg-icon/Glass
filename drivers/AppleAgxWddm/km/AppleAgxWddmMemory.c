@@ -12584,6 +12584,41 @@ static VOID AgxwPrimaryCpuEndLocked(PAGXW_ALLOCATION Allocation, NTSTATUS Status
     Allocation->PrimaryCpuWriteActive = FALSE;
 }
 
+/* DeviceLock held. The caller supplies retained physical readers and a
+ * logical VM id; only the G17 owner resolves that VM's actual TTBAT context. */
+static NTSTATUS AgxwPrimaryCpuBindSourceLocked(PAGXW_ADAPTER Adapter,
+    const struct agxw_dma_copy_source *Source, struct agxw_dma_copy_source *Bound)
+{
+    uint32_t context = 0;
+    uint64_t ttbat = 0;
+    if (Bound == NULL) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Bound, sizeof(*Bound));
+    if (Adapter == NULL || !Adapter->G17PrimaryWriteContract || Source == NULL ||
+        Source->read64 == NULL || Source->read == NULL || Source->context == NULL ||
+        Source->vm_id == 0 || Source->vm_id >= AGXW_VM_CONTEXT_COUNT)
+        return STATUS_INVALID_PARAMETER;
+    if (!AgxwG17RenderVmWalkLocked(Adapter, Source->vm_id, &context, &ttbat) ||
+        context == 0 || ttbat == 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    *Bound = *Source;
+    Bound->vm_id = context;
+    Bound->ttbat_physical = ttbat;
+    return STATUS_SUCCESS;
+}
+
+/* The CPU-to-display handoff is atomic under DeviceLock. Keep this temporary
+ * read lease until the flip queue owns a second reference or refuses. */
+static NTSTATUS AgxwPrimaryCpuFinishAndReferenceLocked(PAGXW_ADAPTER Adapter,
+    PAGXW_ALLOCATION Allocation, NTSTATUS Status, PAGXW_DISPLAY_ALLOCATION_VIEW View)
+{
+    AgxwPrimaryCpuEndLocked(Allocation, Status);
+    if (!NT_SUCCESS(Status)) return Status;
+    if (View == NULL || View->Allocation != NULL ||
+        !AgxwReferenceDisplayAllocation(Adapter, Allocation, View))
+        return STATUS_INVALID_HANDLE;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwExecuteCddPresentInternal(
     PAGXW_ADAPTER Adapter, HANDLE SourceAllocation,
     uint64_t SourceResidentOffset, HANDLE DestinationAllocation,
@@ -12592,10 +12627,12 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
     UINT RectCount, const RECT *SourceRect,
     const RECT *DestinationRect, UINT Color, BOOLEAN ColorFill,
     uint64_t SourceVirtualAddress,
-    const struct agxw_dma_copy_source *CopySource)
+    const struct agxw_dma_copy_source *CopySource,
+    PAGXW_DISPLAY_ALLOCATION_VIEW ProducedView)
 {
     BOOLEAN source_va_route = FALSE;
     BOOLEAN primary_cpu = FALSE, primary_cpu_started = FALSE;
+    struct agxw_dma_copy_source primary_source;
     uint64_t source_va_failure = 0u;
     AGXW_ALLOCATION *source;
     AGXW_ALLOCATION *destination;
@@ -12638,11 +12675,15 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
         DestinationAllocation, Adapter);
     if (Adapter->G17PrimaryWriteContract && destination != NULL &&
         (destination->Plan.primary || destination->DirectScanout)) {
-        if (UseResidentOffsets || !AgxwPrimaryWriteAllocationValid(destination)) {
+        if (UseResidentOffsets || ProducedView == NULL || ProducedView->Allocation != NULL ||
+            !AgxwPrimaryWriteAllocationValid(destination)) {
             status = STATUS_NOT_SUPPORTED; goto exit;
         }
         primary_cpu = TRUE;
         destination_fallback = TRUE;
+    }
+    if (Adapter->G17PrimaryWriteContract && !primary_cpu) {
+        status = STATUS_NOT_SUPPORTED; goto exit;
     }
     AgxwAdoptNoteCddTouchLocked(Adapter, destination);
     destination_state =
@@ -12726,6 +12767,11 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
         }
         if (primary_cpu && (source->PrimaryCpuWriteActive || source->PrimaryCpuWriteFailed)) {
             status = STATUS_DEVICE_BUSY; goto exit;
+        }
+        if (primary_cpu) {
+            status = AgxwPrimaryCpuBindSourceLocked(Adapter, CopySource, &primary_source);
+            if (!NT_SUCCESS(status)) goto exit;
+            CopySource = &primary_source;
         }
         /* Use the GPU-VA copy engine with the source allocation as its
          * authority overlay.
@@ -13183,7 +13229,8 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
     trace_stage = AGXW_CDD_EXECUTE_STAGE_COMPLETE;
 
 exit:
-    if (primary_cpu_started) AgxwPrimaryCpuEndLocked(destination, status);
+    if (primary_cpu_started)
+        status = AgxwPrimaryCpuFinishAndReferenceLocked(Adapter, destination, status, ProducedView);
     if (source_va_route && Adapter != NULL) {
         (VOID)InterlockedExchange(
             &Adapter->CddVaCopyLastStatus, (LONG)status);
@@ -13208,13 +13255,14 @@ NTSTATUS AgxwExecuteCddPresent(
     UINT RectCount, const RECT *SourceRect,
     const RECT *DestinationRect, UINT Color, BOOLEAN ColorFill,
     uint64_t SourceVirtualAddress,
-    const struct agxw_dma_copy_source *CopySource)
+    const struct agxw_dma_copy_source *CopySource,
+    PAGXW_DISPLAY_ALLOCATION_VIEW ProducedView)
 {
     return AgxwExecuteCddPresentInternal(
         Adapter, SourceAllocation, 0u, DestinationAllocation, 0u,
         FALSE, DestinationRects, RectCount, SourceRect,
         DestinationRect, Color, ColorFill,
-        SourceVirtualAddress, CopySource);
+        SourceVirtualAddress, CopySource, ProducedView);
 }
 
 _Use_decl_annotations_
@@ -13230,7 +13278,7 @@ NTSTATUS AgxwExecuteCddPresentResident(
         Adapter, SourceAllocation, SourceApertureOffset,
         DestinationAllocation, DestinationApertureOffset, TRUE,
         DestinationRects, RectCount, SourceRect, DestinationRect,
-        Color, ColorFill, 0u, NULL);
+        Color, ColorFill, 0u, NULL, NULL);
 }
 
 /* DeviceLock is held at PASSIVE_LEVEL. Build one exact AGX-visible native-page

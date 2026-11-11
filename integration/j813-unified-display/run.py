@@ -46,7 +46,8 @@ def main():
     selected += [function(g,n) for n in ['AgxwG17FinalizeResources','AgxwG17AdmitUnifiedResources','AgxwG17AdmitResources']]
     (out/'g17.inc').write_text('\n'.join(selected)+'\n')
     p=R/'drivers/AppleDisplay/AppleDisplay.c';bind(p)
-    (out/'setter.inc').write_text(function(p.read_text(),'AppleDisplayLibrarySetJ813ResourceInventory'))
+    display=p.read_text();begin=display.index('enum {\n    AppleDisplayJ813ClaimFree');end=display.index('};',begin)+2
+    (out/'setter.inc').write_text(display[begin:end]+'\n'+function(display,'AppleDisplayLibrarySetJ813ResourceInventory'))
     p=R/'drivers/AppleDisplay/AppleDisplayJ813Core.c';bind(p);text=p.read_text();start=text.index('static const struct asi_j813_range j813_windows');end=text.index('\n};',start)+3
     q=out/'display-resources.c';q.write_text('#include "shim.h"\n'+text[start:end]+'\n'+function(text,'asi_j813_resources_validate'));compiled.append(str(q))
     p=R/'drivers/AppleAgxWddm/core/agxw_j813_resources.c';bind(p);compiled.append(str(p))

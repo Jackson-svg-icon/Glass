@@ -6699,9 +6699,12 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
          * export is refused, so it is never tagged AGXW_ALLOC_SCANOUT_DONOR
          * and ADOPT never latches.  See agx_d3dkmt_bo_export_external(); do not
          * try to fix the symptom here. */
-        referenced = AgxwReferenceDisplayAllocation(
-            Adapter, record->DestinationAllocation, &destination_view);
-        if (!referenced) {
+        /* Canonical CPU producers must finish before any DCP read lease.
+         * QueueFlipForBlt acquires the real lease after successful execution. */
+        if (!Adapter->G17PrimaryWriteContract)
+            referenced = AgxwReferenceDisplayAllocation(
+                Adapter, record->DestinationAllocation, &destination_view);
+        if (!referenced && !Adapter->G17PrimaryWriteContract) {
             /* 0xD1A0.... tags a display-reference refusal so it can never be
              * confused with a real NTSTATUS from the copy.  Describing the
              * refusal is itself a walk of the display allocation tables, so it
@@ -6717,7 +6720,7 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
             if (diagnostic)
                 execute_status = STATUS_INVALID_HANDLE;
         }
-        if (!diagnostic || referenced) {
+        if (Adapter->G17PrimaryWriteContract || !diagnostic || referenced) {
             struct agxw_dma_copy_source cdd_source;
             AGXW_SUBMIT_READ_CONTEXT cdd_read_context;
             const struct agxw_dma_copy_source *cdd_copy_source = NULL;
@@ -6729,11 +6732,12 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
             RtlZeroMemory(&cdd_read_context, sizeof(cdd_read_context));
             if (!color_fill && record->SourceVirtualAddress != 0u &&
                 context->Device != NULL &&
-                Adapter->ResourceInventory.ranges[
-                    NTASI_AGX_RESOURCE_TTBS].start != 0u) {
+                (AgxwUsesG17Backend(Adapter) || Adapter->ResourceInventory.ranges[
+                    NTASI_AGX_RESOURCE_TTBS].start != 0u)) {
                 cdd_read_context.Adapter = Adapter;
                 cdd_read_context.VmId = context->Device->VmId;
-                cdd_source.read64 = AgxwSubmitRead64;
+                cdd_source.read64 = AgxwUsesG17Backend(Adapter)
+                    ? AgxwSubmitG17Read64 : AgxwSubmitRead64;
                 cdd_source.read = AgxwSubmitReadPhysical;
                 cdd_source.context = &cdd_read_context;
                 cdd_source.ttbat_physical =
@@ -6756,7 +6760,8 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                  * few blits, and it either names the correct VM or proves the
                  * pixels are in none of them.
                  */
-                if (AgxwDiagnosticsCaptureEnabled(Adapter) &&
+                if (!AgxwUsesG17Backend(Adapter) &&
+                    AgxwDiagnosticsCaptureEnabled(Adapter) &&
                     InterlockedIncrement(&Adapter->CddVmSweepCount) <= 4) {
                     struct agxw_dma_copy_source sweep = cdd_source;
                     AGXW_SUBMIT_READ_CONTEXT sweep_context = cdd_read_context;
@@ -6809,7 +6814,9 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                 record->RectCount, &record->SourceRect,
                 &record->DestinationRect, record->Color, color_fill,
                 color_fill ? 0u : record->SourceVirtualAddress,
-                cdd_copy_source);
+                cdd_copy_source, &destination_view);
+            if (Adapter->G17PrimaryWriteContract)
+                referenced = destination_view.Allocation != NULL;
         }
         if (NT_SUCCESS(execute_status) && referenced) {
             /* Drain again BEFORE reading the destination back.  The drain
@@ -6876,8 +6883,10 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
 
             flip_address.QuadPart =
                 (LONGLONG)record->DestinationApertureOffset;
-            (void)AgxwDisplayQueueFlipForBlt(
+            NTSTATUS flip_status = AgxwDisplayQueueFlipForBlt(
                 Adapter, record->DestinationAllocation, flip_address);
+            if (Adapter->G17PrimaryWriteContract)
+                execute_status = flip_status;
         }
         if (referenced) {
             AgxwDereferenceDisplayAllocation(

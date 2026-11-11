@@ -1,6 +1,7 @@
 #include "provision-actual.h"
 static unsigned checks;
 #define CHECK(c,s) do{if(!(c)){fprintf(stderr,"FAIL %s\n",s);exit(1);}printf("PASS %s\n",s);checks++;}while(0)
+#include "provision-flip.h"
 #include "provision-copy.h"
 static void reset(void){assert(!chunk_live&&!meta_live);memset(&adapter,0,sizeof(adapter));adapter.G17PrimaryWriteContract=true;chunk_calls=meta_calls=fail_chunk=fail_meta=bad_physical=0;irql=0;profile=AGXW_PROFILE_J813;}
 static ALLOC owner(void){ALLOC a={0};a.Plan.primary=a.Plan.direct_scanout=a.Plan.shareable=1;return a;}
