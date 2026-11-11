@@ -656,6 +656,9 @@ int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
  * its last generation retired with every retirement condition, nothing in
  * flight, not faulted, the boot running. Reads shared words only. */
 int agxw_g17_job_handoff_ready(struct agxw_g17_job *job);
+/* Genuine all-queue/stamp/outer-head retirement, without the next-generation
+ * handoff admission limit. Does not synthesize display/VSync retirement. */
+int agxw_g17_job_retirement_proven(struct agxw_g17_job *job);
 /* Hand the retired session to `vm`: same context (the queues, channel
  * configs and descriptors name it), so vm->context must be the job's and
  * its owner publishes TTBAT[context] = (vm->ttb0, vm->ttb1) itself. Every

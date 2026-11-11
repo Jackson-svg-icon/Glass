@@ -930,6 +930,11 @@ static NTSTATUS AgxwSubmitG17Locked(
                              Submit->SubmissionFenceId);
         return STATUS_INVALID_DEVICE_STATE;
     }
+    /* Do not open/modify a job under an unadvertised write-ownership ABI. */
+    if (Adapter->G17PrimaryWriteContract !=
+        (((const struct agxw_submit_private *)Submit->pDmaBufferPrivateData)->version ==
+            AGXW_SUBMIT_PRIVATE_VERSION_V6))
+        return STATUS_NOT_SUPPORTED;
     RtlZeroMemory(&read_context, sizeof(read_context));
     RtlZeroMemory(&source, sizeof(source));
     RtlZeroMemory(&header, sizeof(header));
@@ -956,6 +961,8 @@ static NTSTATUS AgxwSubmitG17Locked(
     }
     return AgxwG17RenderSubmitLocked(
         Adapter, context, vm_id, Cmdbuf, header.cmdbuf_size,
+        (const struct agxw_submit_private *)Submit->pDmaBufferPrivateData,
+        Submit->DmaBufferUmdPrivateDataSize,
         Submit->SubmissionFenceId, ArmPoll);
 }
 
@@ -986,6 +993,16 @@ static NTSTATUS AgxwSubmitArgumentsValidate(
         Submit->DmaBufferPrivateDataSize >
             Adapter->ContextInfoTemplate.DmaBufferPrivateDataSize)
         return STATUS_INVALID_PARAMETER;
+    {
+        const struct agxw_submit_private *p = Submit->pDmaBufferPrivateData;
+        if (p->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+            (!Adapter->G17PrimaryWriteContract ||
+             AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813))
+            return STATUS_NOT_SUPPORTED;
+        if (Adapter->G17PrimaryWriteContract &&
+            p->version != AGXW_SUBMIT_PRIVATE_VERSION_V6)
+            return STATUS_REVISION_MISMATCH;
+    }
     total = (uint64_t)Submit->DmaBufferVirtualAddress +
             (uint64_t)Submit->DmaBufferSize;
     if (total < (uint64_t)Submit->DmaBufferVirtualAddress)

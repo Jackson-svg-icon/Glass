@@ -510,6 +510,47 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
     return agxw_submit_private_validate_layout(submit, blob_size, &g14);
 }
 
+static int agxw_submit_primary_validate(
+    const struct agxw_submit_private *submit, uint32_t blob_size,
+    const struct agxw_va_layout *layout)
+{
+    const struct agxw_submit_private_v6 *v6 = (const void *)submit;
+    const struct agxw_submit_read_range *ranges;
+    uint32_t counts[2], offset = 0u;
+    uint64_t size;
+    if (blob_size < sizeof(*v6) || submit->struct_size != sizeof(*v6) ||
+        submit->in_sync_count != 0u || submit->out_sync_count != 0u ||
+        submit->result_allocation != 0u ||
+        submit->flags != (AGXW_SUBMIT_READ_SET_COMPLETE |
+                          AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE) ||
+        v6->read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        v6->primary_write_range_count > AGXW_MAX_PRIMARY_WRITE_RANGES)
+        return -1;
+    counts[0] = v6->read_range_count;
+    counts[1] = v6->primary_write_range_count;
+    size = sizeof(*v6) + (uint64_t)(counts[0] + counts[1]) *
+                            sizeof(struct agxw_submit_read_range);
+    if (size != blob_size) return -1;
+    ranges = (const void *)(v6 + 1);
+    for (uint32_t vector = 0u; vector < 2u; vector++) {
+        uint64_t previous_end = 0u, pages = 0u;
+        for (uint32_t i = 0u; i < counts[vector]; i++) {
+            const struct agxw_submit_read_range *r = &ranges[offset + i];
+            uint64_t end;
+            if (r->length == 0u || r->gpu_va > UINT64_MAX - r->length ||
+                !agxw_va_layout_range_is_user(layout, r->gpu_va, r->length))
+                return -1;
+            end = r->gpu_va + r->length;
+            if (i != 0u && r->gpu_va < previous_end) return -1;
+            pages += ((end - 1u) >> 14) - (r->gpu_va >> 14) + 1u;
+            if (pages > AGXW_MAX_PRIMARY_WRITE_PAGES) return -1;
+            previous_end = end;
+        }
+        offset += counts[vector];
+    }
+    return 0;
+}
+
 int agxw_submit_private_validate_layout(
     const struct agxw_submit_private *submit, uint32_t blob_size,
     const struct agxw_va_layout *layout)
@@ -530,6 +571,8 @@ int agxw_submit_private_validate_layout(
     if (blob_size < sizeof(struct agxw_submit_private)) {
         return -1;
     }
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V6)
+        return agxw_submit_primary_validate(submit, blob_size, layout);
     if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V1 &&
         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V2 &&
         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&

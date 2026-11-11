@@ -3674,6 +3674,7 @@ _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 #define AGXW_SUBMIT_PRIVATE_VERSION_V3 3u
 #define AGXW_SUBMIT_PRIVATE_VERSION_V4 4u
 #define AGXW_SUBMIT_PRIVATE_VERSION_V5 5u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V6 6u
 /* Version 5 is the Vulkan default.  It keeps version 3's complete lifetime
  * read set and adds a separate, precise CPU-dirty synchronization set. */
 #define AGXW_SUBMIT_PRIVATE_VERSION AGXW_SUBMIT_PRIVATE_VERSION_V5
@@ -3687,6 +3688,9 @@ _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 /* Version 5 producers set this only after a full host barrier orders every
  * legal CPU writer before D3DKMTSubmitCommand. */
 #define AGXW_SUBMIT_HOST_WRITES_RELEASED 0x00000008u
+/* Negotiated v6 only: every possible primary write in this one hardware
+ * command is covered by its write vector. Not a claim about private scratch. */
+#define AGXW_SUBMIT_PRIMARY_WRITE_SET_COMPLETE 0x00000010u
 #define AGXW_SUBMIT_FLAGS_ALL \
     (AGXW_SUBMIT_WRITE_SET_COMPLETE | AGXW_SUBMIT_READ_SET_COMPLETE | \
      AGXW_SUBMIT_CLEAN_SET_COMPLETE)
@@ -3742,6 +3746,21 @@ struct agxw_submit_private_v3 {
     /* struct agxw_submit_read_range read_ranges[read_range_count]; */
     /* struct agxw_sync syncs[base.in_sync_count + base.out_sync_count]; */
 };
+
+#define AGXW_MAX_PRIMARY_WRITE_RANGES 20u
+#define AGXW_MAX_PRIMARY_WRITE_PAGES 16384u /* 256 MiB at native 16 KiB */
+#define AGXW_MAX_PRIMARY_REFERENCE_PAGES (2u * AGXW_MAX_PRIMARY_WRITE_PAGES)
+/* v6 is deliberately independent of v5's clean-set optimization. The complete
+ * read vector precedes the primary-write vector; no sync/clean/fence tail.
+ * Writes are actual user GPU VAs, not runtime handles or physical pages. */
+struct agxw_submit_private_v6 {
+    struct agxw_submit_private base;
+    uint32_t read_range_count;
+    uint32_t primary_write_range_count;
+};
+_Static_assert(sizeof(struct agxw_submit_private_v6) == 32, "sizeof submit v6");
+_Static_assert(offsetof(struct agxw_submit_private_v6, primary_write_range_count) == 28,
+               "submit v6 primary writes");
 
 /* Version 5 separates two properties which version 3 conservatively folded
  * together:
@@ -4198,7 +4217,8 @@ agxw_submit_private_read_ranges(const struct agxw_submit_private *submit)
     if (submit == NULL ||
         (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
          submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
-         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V5) ||
+         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
+         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V6) ||
         submit->struct_size < sizeof(struct agxw_submit_private_v3))
         return NULL;
     return (const struct agxw_submit_read_range *)
@@ -4220,7 +4240,28 @@ agxw_submit_private_read_range_count(
     if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V5 &&
         submit->struct_size == sizeof(struct agxw_submit_private_v5))
         return ((const struct agxw_submit_private_v5 *)submit)->read_range_count;
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V6 &&
+        submit->struct_size == sizeof(struct agxw_submit_private_v6))
+        return ((const struct agxw_submit_private_v6 *)submit)->read_range_count;
     return 0u;
+}
+
+static inline const struct agxw_submit_read_range *
+agxw_submit_private_primary_writes(const struct agxw_submit_private *submit,
+                                  uint32_t *count)
+{
+    const struct agxw_submit_private_v6 *v6;
+    if (count != NULL) *count = 0u;
+    if (submit == NULL || count == NULL ||
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V6 ||
+        submit->struct_size != sizeof(*v6))
+        return NULL;
+    v6 = (const struct agxw_submit_private_v6 *)submit;
+    if (v6->read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        v6->primary_write_range_count > AGXW_MAX_PRIMARY_WRITE_RANGES)
+        return NULL;
+    *count = v6->primary_write_range_count;
+    return (const struct agxw_submit_read_range *)(v6 + 1) + v6->read_range_count;
 }
 
 static inline uint32_t

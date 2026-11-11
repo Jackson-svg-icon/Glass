@@ -118,6 +118,17 @@ int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *pro
     uint32_t reads = 0, cleans = 0;
     uint64_t bytes;
 
+    if (agxw_profile_valid(profile) && submit != NULL &&
+        blob_size >= sizeof(*submit) &&
+        submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V6) {
+        if (profile->id != AGXW_PROFILE_J813) return -1;
+        const struct agxw_va_layout layout = {
+            profile->user_start, profile->user_end,
+            profile->private_start, profile->private_end
+        };
+        return agxw_submit_private_validate_layout(submit, blob_size, &layout);
+    }
+
     if (!agxw_profile_valid(profile) || submit == NULL ||
         blob_size < sizeof(struct agxw_submit_private) || submit->struct_size > blob_size ||
         submit->in_sync_count != 0u || submit->out_sync_count != 0u ||

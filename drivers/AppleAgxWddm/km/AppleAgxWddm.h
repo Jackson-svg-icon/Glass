@@ -3768,7 +3768,26 @@ typedef struct _AGXW_ADAPTER {
     LONG64 PagingShadowFirstAllocationGeneration; /* its CreateGeneration (K1) */
     LONG64 PagingShadowFirstProcessOrdinal;       /* AgxwProcessOrdinalLocked (K1) */
     LONG64 PagingEvidenceLastPersist;         /* KeQueryInterruptTime */
+    /* Closed until the unified primary allocation/start transaction is
+     * implemented. No current start path or registry value enables this. */
+    BOOLEAN G17PrimaryWriteContract;
+    PVOID G17PrimaryWriteQuarantine; /* retained through loss until reboot */
+    ULONG G17PrimaryWriteQuarantineCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
+NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
+    const struct agxw_submit_private *Private, uint32_t Bytes,
+    AGXW_PRIMARY_WRITE_SET **Set);
+NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN CheckMapping);
+VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set);
+NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET **Set);
+VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET **Set);
+VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET **Set);
 
 /* ResetFromTimeout publishes RESET_ENTRY before taking its idle snapshot.
  * That stage is the admission close for every submit DDI, including deferred
@@ -4057,7 +4076,7 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5b600 for the v144 G17 GET_PARAMS record;
  * -> 0x5b688 for the v145 never-fail paging, SINGLE_PAGE and paging
  *    telemetry fields (0.19.17.0). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b688u,
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b6a0u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4509,6 +4528,7 @@ NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContex
                                            PAGXW_CONTEXT *Context, uint32_t *VmId);
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                    uint32_t VmId, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                    UINT SubmissionFenceId, BOOLEAN *ArmPoll);
 /* The 2 ms completion worker (PASSIVE, no lock held). */
 VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter);

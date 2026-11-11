@@ -28,6 +28,12 @@ import sys
 # (encoding, exact string): source, at Mesa ab5e5ac02dc7 (j813-g17-windows)
 # and llvm-mingw 20260616.
 APPROVED = {
+    ("ascii", "AuroraD3D11Triton.dll"):
+        "src/asahi/lib/agx_d3dkmt_bridge.c agx_d3dkmt_bridge_install(): "
+        "GetModuleHandleExA(0) retains an already-loaded runtime provider; "
+        "GetProcAddress acquires exact ABI4 callbacks, no LoadLibrary or "
+        "search-path load; FreeLibrary balances successful teardown/failure",
+
     ("ascii", "DXGI.DLL"):
         "src/vulkan/wsi/wsi_common_win32.cpp:1042 LoadLibraryA in "
         "dxgi_get_factory(), called only from wsi_win32_init_wsi() when the "

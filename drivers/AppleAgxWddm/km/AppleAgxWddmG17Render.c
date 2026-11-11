@@ -69,6 +69,7 @@ static const struct ntasi_agx_uat_prot AgxwG17rObjectProt = {1, 2, 1, 0, 2, 0, 1
 typedef struct _AGXW_G17R_PENDING_SUBMIT {
     UINT Fence;
     uint32_t Bytes;
+    AGXW_PRIMARY_WRITE_SET *PrimaryWrites;
     /* 0.19.18.0: the header and context, so a refusal at publication keeps
      * the bytes the KMD received (FAILURE-MODES-refusal-evidence.md C6).
      * 0.19.20.0: Header.cmd_type routes the publication to render or compute
@@ -104,6 +105,7 @@ typedef struct _AGXW_G17R_VM {
     ULONG Ordinal;
     uint32_t FirstGeneration;
     UINT InflightFence;
+    AGXW_PRIMARY_WRITE_SET *PrimaryWrites;
     HANDLE Process;     /* the device's KMD process (VidMm root owner) */
     uint64_t EmptyRoot;
     PUCHAR EmptyRootCpu;
@@ -989,6 +991,8 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
         {
             /* No record left to service them: fail them rather than starve. */
             (VOID)agxw_vm_g17_fence_drop(&st->Fences, VmId);
+            if (adapter->G17PrimaryWriteContract)
+                AgxwG17rDropOutstanding(st); /* preserve backing before vm is zeroed */
             AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_STATE);
         }
         AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_RETAINED, result, where,
@@ -1398,6 +1402,11 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     (VOID)agxw_vm_g17_fence_drop(&St->Fences, AGXW_VM_G17_ALL_SLOTS);
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
+        AgxwPrimaryWritesQuarantineLocked(St->Adapter, &St->Vm[v].PrimaryWrites);
+        if (St->Vm[v].Pending != NULL)
+            for (ULONG p = 0; p < AGXW_G17R_PENDING; p++)
+                AgxwPrimaryWritesQuarantineLocked(St->Adapter,
+                    &St->Vm[v].Pending[p].PrimaryWrites);
         St->Vm[v].Inflight = FALSE;
         St->Vm[v].PendingCount = 0;
         St->Vm[v].PendingHead = 0;
@@ -1712,6 +1721,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
 static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
                                 const struct ntasi_kmd_uapi_cmd_header *Header,
                                 const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId,
+                                AGXW_PRIMARY_WRITE_SET *PrimaryWrites,
                                 BOOLEAN *Lost)
 {
     ULONG where = AGXW_G17R_WHERE(Slot, Vm->Context, 0);
@@ -1730,6 +1740,10 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT,
                                      AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))
         return STATUS_INVALID_PARAMETER;
+    {
+        NTSTATUS status = AgxwPrimaryWritesValidateLocked(St->Adapter, PrimaryWrites, TRUE);
+        if (!NT_SUCCESS(status)) return status;
+    }
     if (!compute)
     {
         const BOOLEAN hadGraphics = Vm->Job->graphics_ready;
@@ -1755,6 +1769,8 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
 completed:
     if (result == 0)
     {
+        AgxwPrimaryWritesPublishedLocked(PrimaryWrites);
+        Vm->PrimaryWrites = PrimaryWrites;
         Vm->Inflight = TRUE;
         Vm->InflightFence = Fence;
         if (Vm->Submits++ == 0u)
@@ -1788,6 +1804,7 @@ completed:
 _Use_decl_annotations_
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                    uint32_t VmId, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                    UINT SubmissionFenceId, BOOLEAN *ArmPoll)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
@@ -1797,6 +1814,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     ULONG where;
     BOOLEAN first = FALSE, lost = FALSE, compute;
     NTSTATUS status;
+    AGXW_PRIMARY_WRITE_SET *primaryWrites = NULL;
 
     if (ArmPoll != NULL)
         *ArmPoll = FALSE;
@@ -1931,6 +1949,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                                           : STATUS_INVALID_PARAMETER;
         }
     }
+    status = AgxwPrimaryWritesAcquireLocked(Adapter, VmId, Private, PrivateBytes, &primaryWrites);
+    if (!NT_SUCCESS(status)) return status;
     if (vm->Inflight || vm->PendingCount != 0u)
     {
         /* The scheduler may run ahead of the GPU; one generation is in flight
@@ -1941,6 +1961,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         p->Bytes = header.size;
         p->Header = header;
         p->ContextId = Context->ContextId;
+        p->PrimaryWrites = primaryWrites;
         RtlCopyMemory(p->Payload, payload, header.size);
         vm->PendingCount++;
         (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
@@ -1952,15 +1973,19 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     /* Generation 1 repeats the command open translated (the replayed path). */
     status = AgxwG17rPublish(st, vm, VmId, &header, first && !compute ? NULL : payload,
                              first && !compute ? 0u : header.size, SubmissionFenceId, Context->ContextId,
+                             primaryWrites,
                              &lost);
     if (lost)
     {
+        AgxwPrimaryWritesQuarantineLocked(Adapter, &primaryWrites);
         AgxwG17rLose(st, vm->Job, (LONG)status);
         AgxwG17rDropOutstanding(st);
         return status;
     }
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        AgxwPrimaryWritesCancelLocked(Adapter, &primaryWrites);
         return status;
+    }
     (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
                                  AGXW_VM_G17_FENCE_PUBLISHED);
     AgxwG17rSyncOutstanding(st);
@@ -2189,6 +2214,11 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     agxw_g17_stall_serviced(&St->Stall, Slot, vm->InflightFence, result);
     if (result == AGXW_G17_JOB_SERVICE_PENDING)
         return 0;
+    if (vm->PrimaryWrites != NULL && result >= 0 &&
+        (result != AGXW_G17_JOB_SERVICE_RETIRED || tag != vm->InflightFence ||
+         !agxw_g17_job_retirement_proven(vm->Job) ||
+         !NT_SUCCESS(AgxwPrimaryWritesCompleteLocked(St->Adapter, &vm->PrimaryWrites))))
+        result = AGXW_G17_JOB_ERR_STATE;
     f = agxw_vm_g17_fence_find(&St->Fences, vm->InflightFence, Slot);
     if (result < 0)
     {
@@ -2217,14 +2247,16 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     while (vm->PendingCount != 0u && !vm->Inflight)
     {
         AGXW_G17R_PENDING_SUBMIT *p = &vm->Pending[vm->PendingHead];
+        AGXW_PRIMARY_WRITE_SET *primaryWrites = p->PrimaryWrites;
         BOOLEAN lost = FALSE;
         NTSTATUS status;
 
+        p->PrimaryWrites = NULL;
         vm->PendingHead = (vm->PendingHead + 1u) % AGXW_G17R_PENDING;
         vm->PendingCount--;
         f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, Slot);
         status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes, p->Fence,
-                                 p->ContextId, &lost);
+                                 p->ContextId, primaryWrites, &lost);
         if (NT_SUCCESS(status))
         {
             if (f != NULL)
@@ -2234,6 +2266,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
         /* An accepted packet the job could not run: report it as a fault (TDR)
          * rather than as work that ran. Terminal either way. */
         vm->JobBroken = TRUE;
+        if (lost) AgxwPrimaryWritesQuarantineLocked(St->Adapter, &primaryWrites);
+        else AgxwPrimaryWritesCancelLocked(St->Adapter, &primaryWrites);
         if (f != NULL)
             f->state = AGXW_VM_G17_FENCE_FAULTED;
         AgxwG17rDropOutstanding(St);

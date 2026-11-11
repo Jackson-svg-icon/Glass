@@ -112,6 +112,9 @@ struct _AGXW_ALLOCATION {
     ULONG OpenCount;
     volatile LONG DisplayReferenceCount;
     volatile LONG SubmissionReferenceCount;
+    /* Negotiated J813 primary writers, a subset of SubmissionReferenceCount.
+     * Read-only primary leases may coexist with DCP scanout readers. */
+    volatile LONG PrimaryWriteReferenceCount;
     /* Cached VM read snapshots keep allocation identity alive between
      * submissions without blocking VidMm leaf replacement. Active borrowers
      * separately hold SubmissionReferenceCount. */
@@ -9844,7 +9847,7 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
         VmId >= AGXW_VM_CONTEXT_COUNT || VirtualAddress == 0u ||
         PhysicalAddress == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (AgxwIsG17Render(Adapter)) {
+    if (AgxwIsG17Render(Adapter) || Adapter->G17PrimaryWriteContract) {
         /* G17 TTBAT lives in the boot session's region, indexed by the G17
          * context, not in the G14 _CRS aperture: walk the VM's published
          * root directly (the same tables, the same reader). */
@@ -9913,6 +9916,217 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkRootLocked(
         *PhysicalAddress = 0u;
         return STATUS_ACCESS_DENIED;
     }
+    return STATUS_SUCCESS;
+}
+
+/* J813 primary writer leases. DeviceLock serializes admission, DCP acquisition,
+ * paging and completion. A retained reference is to allocation-owned backing,
+ * never a client PFN declaration. Quarantine deliberately keeps every reference
+ * after ambiguous publication/loss; no display/reuse/free success is reported. */
+struct _AGXW_PRIMARY_WRITE_SET {
+    struct _AGXW_PRIMARY_WRITE_SET *Next;
+    uint32_t VmId, Count, Capacity;
+    BOOLEAN Published;
+    struct {
+        uint64_t VirtualAddress, PhysicalAddress;
+        BOOLEAN Write;
+        AGXW_SUBMISSION_SHADOW_REFERENCE Reference;
+    } Pages[1];
+};
+
+static BOOLEAN AgxwPrimaryWriteAllocationValid(PAGXW_ALLOCATION Allocation)
+{
+    return Allocation->DirectScanout && Allocation->Plan.primary &&
+           Allocation->Plan.direct_scanout && Allocation->Plan.shareable &&
+           !Allocation->Plan.cpu_visible && !Allocation->Plan.cached &&
+           Allocation->ContentDonor == NULL;
+}
+
+VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET **Set)
+{
+    if (Adapter == NULL || Set == NULL || *Set == NULL) return;
+    (*Set)->Next = Adapter->G17PrimaryWriteQuarantine;
+    Adapter->G17PrimaryWriteQuarantine = *Set;
+    Adapter->G17PrimaryWriteQuarantineCount++;
+    *Set = NULL;
+}
+
+VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET **Set)
+{
+    AGXW_PRIMARY_WRITE_SET *set;
+    if (Adapter == NULL || Set == NULL || *Set == NULL) return;
+    set = *Set;
+    if (set->Published) {
+        AgxwPrimaryWritesQuarantineLocked(Adapter, Set);
+        return;
+    }
+    for (uint32_t i = 0; i < set->Count; i++) {
+        if (set->Pages[i].Write && set->Pages[i].Reference.Allocation != NULL)
+            (VOID)InterlockedDecrement(&set->Pages[i].Reference.Allocation->PrimaryWriteReferenceCount);
+        AgxwDereferenceAllocationShadowForSubmissionLocked(Adapter,
+            &set->Pages[i].Reference);
+    }
+    ExFreePoolWithTag(set, 'wPGA');
+    *Set = NULL;
+}
+
+NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
+    const struct agxw_submit_private *Private, uint32_t Bytes,
+    AGXW_PRIMARY_WRITE_SET **Set)
+{
+    const struct agxw_submit_read_range *ranges;
+    uint32_t count = 0, read_count;
+    uint64_t capacity = 0;
+    AGXW_PRIMARY_WRITE_SET *set;
+    NTSTATUS status;
+    if (Set == NULL) return STATUS_INVALID_PARAMETER;
+    *Set = NULL;
+    if (Adapter == NULL || Private == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813 ||
+        agxw_profile_submit_private_validate(AgxwHardwareProfile(Adapter),
+            Private, Bytes) != 0) return STATUS_INVALID_PARAMETER;
+    if (!Adapter->G17PrimaryWriteContract)
+        return Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6
+            ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+    if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V6)
+        return STATUS_REVISION_MISMATCH;
+    ranges = agxw_submit_private_primary_writes(Private, &count);
+    read_count = agxw_submit_private_read_range_count(Private);
+    count += read_count;
+    ranges = agxw_submit_private_read_ranges(Private);
+    for (uint32_t i = 0; i < count; i++)
+        capacity += ((ranges[i].gpu_va + ranges[i].length - 1u) >> 14) -
+                    (ranges[i].gpu_va >> 14) + 1u;
+    if (capacity > AGXW_MAX_PRIMARY_REFERENCE_PAGES) return STATUS_INVALID_PARAMETER;
+    set = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        FIELD_OFFSET(AGXW_PRIMARY_WRITE_SET, Pages) +
+            (SIZE_T)capacity * sizeof(set->Pages[0]), 'wPGA');
+    if (set == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    set->VmId = VmId;
+    set->Capacity = (uint32_t)capacity;
+    *Set = set;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t end = ranges[i].gpu_va + ranges[i].length;
+        for (uint64_t va = ranges[i].gpu_va & ~UINT64_C(0x3fff);
+             va < end; va += NTASI_AGX_UAT_PAGE_SIZE) {
+            uint64_t physical;
+            PAGXW_ALLOCATION allocation;
+            PAGXW_ALLOCATION_FALLBACK_RECORD record;
+            SIZE_T page_index;
+            status = AgxwMemoryPagingVirtualWalkLocked(Adapter, VmId, va,
+                i < read_count ? NTASI_AGX_UAT_PERM_R : NTASI_AGX_UAT_PERM_W,
+                NULL, &physical);
+            if (!NT_SUCCESS(status)) goto Fail;
+            if (set->Count >= set->Capacity) {
+                status = STATUS_INVALID_DEVICE_STATE; goto Fail;
+            }
+            set->Pages[set->Count].VirtualAddress = va;
+            set->Pages[set->Count].PhysicalAddress = physical;
+            set->Pages[set->Count].Write = i >= read_count;
+            set->Count++;
+            status = AgxwFindAllocationShadowPhysicalLocked(Adapter, physical,
+                &allocation, &page_index);
+            if (status == STATUS_NOT_FOUND) continue; /* ordinary direct leaf */
+            if (!NT_SUCCESS(status)) goto Fail;
+            if (!allocation->Plan.primary && !allocation->DirectScanout) continue;
+            record = AgxwMemoryFallbackAtLocked(allocation, page_index);
+            if (!AgxwPrimaryWriteAllocationValid(allocation) || record == NULL ||
+                (i >= read_count &&
+                 (InterlockedCompareExchange(&allocation->DisplayReferenceCount, 0, 0) != 0 ||
+                  InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0))) {
+                status = STATUS_DEVICE_BUSY; goto Fail;
+            }
+            status = AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
+                Adapter, physical, &set->Pages[set->Count - 1u].Reference);
+            if (!NT_SUCCESS(status)) goto Fail;
+            if (i >= read_count &&
+                InterlockedIncrement(&allocation->PrimaryWriteReferenceCount) <= 0) {
+                (VOID)InterlockedDecrement(&allocation->PrimaryWriteReferenceCount);
+                set->Pages[set->Count - 1u].Write = FALSE;
+                status = STATUS_INTEGER_OVERFLOW; goto Fail;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+Fail:
+    AgxwPrimaryWritesCancelLocked(Adapter, Set);
+    return status;
+}
+
+NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN CheckMapping)
+{
+    if (Set == NULL) return STATUS_SUCCESS; /* unchanged old contract */
+    if (!Adapter->G17PrimaryWriteContract || Set->Count > Set->Capacity ||
+        Set->Capacity > AGXW_MAX_PRIMARY_REFERENCE_PAGES)
+        return STATUS_INVALID_DEVICE_STATE;
+    for (uint32_t i = 0; i < Set->Count; i++) {
+        AGXW_SUBMISSION_SHADOW_REFERENCE *ref = &Set->Pages[i].Reference;
+        PAGXW_ALLOCATION_FALLBACK_RECORD record;
+        uint64_t physical;
+        NTSTATUS status;
+        if (CheckMapping) {
+            status = AgxwMemoryPagingVirtualWalkLocked(Adapter, Set->VmId,
+                Set->Pages[i].VirtualAddress,
+                Set->Pages[i].Write ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R,
+                NULL, &physical);
+            if (!NT_SUCCESS(status)) return status;
+            if (physical != Set->Pages[i].PhysicalAddress) return STATUS_RETRY;
+        }
+        if (ref->Allocation == NULL) {
+            if (CheckMapping) {
+                PAGXW_ALLOCATION allocation;
+                SIZE_T page_index;
+                status = AgxwFindAllocationShadowPhysicalLocked(Adapter,
+                    Set->Pages[i].PhysicalAddress, &allocation, &page_index);
+                if (status != STATUS_NOT_FOUND && !NT_SUCCESS(status)) return status;
+                if (NT_SUCCESS(status) &&
+                    (allocation->Plan.primary || allocation->DirectScanout))
+                    return STATUS_RETRY; /* cannot acquire an unheld primary later */
+            }
+            continue;
+        }
+        status = AgxwValidateAllocationShadowReferenceForSubmissionLocked(Adapter, ref);
+        if (!NT_SUCCESS(status)) return status;
+        record = AgxwMemoryFallbackAtLocked(ref->Allocation, ref->PageIndex);
+        if (!AgxwPrimaryWriteAllocationValid(ref->Allocation) || record == NULL ||
+            (Set->Pages[i].Write &&
+             (InterlockedCompareExchange(&ref->Allocation->PrimaryWriteReferenceCount, 0, 0) <= 0 ||
+              InterlockedCompareExchange(&ref->Allocation->DisplayReferenceCount, 0, 0) != 0 ||
+              InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0)))
+            return STATUS_DEVICE_BUSY;
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set)
+{
+    if (Set != NULL) Set->Published = TRUE;
+}
+
+NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
+    AGXW_PRIMARY_WRITE_SET **Set)
+{
+    AGXW_PRIMARY_WRITE_SET *set;
+    NTSTATUS status;
+    if (Set == NULL || *Set == NULL) return STATUS_SUCCESS;
+    set = *Set;
+    if (!set->Published) return STATUS_INVALID_DEVICE_STATE;
+    status = AgxwPrimaryWritesValidateLocked(Adapter, set, FALSE);
+    if (!NT_SUCCESS(status)) return status; /* caller quarantines all */
+    KeMemoryBarrier();
+    for (uint32_t i = 0; i < set->Count; i++) {
+        /* A nonzero terminal history is sufficient; saturation avoids signed
+         * wrap after many pages/submissions. Every reference remains held until
+         * the whole vector validated and genuine all-queue completion passed. */
+        if (set->Pages[i].Write && set->Pages[i].Reference.Allocation != NULL)
+            InterlockedExchange(&set->Pages[i].Reference.Allocation->GpuWriteCompletedCount, 1);
+    }
+    set->Published = FALSE;
+    AgxwPrimaryWritesCancelLocked(Adapter, Set);
     return STATUS_SUCCESS;
 }
 
@@ -12911,6 +13125,14 @@ NTSTATUS AgxwMemoryRefreshDisplayedFallback(
     return status;
 }
 
+static BOOLEAN AgxwPrimaryDisplayReadyLocked(PAGXW_ADAPTER Adapter,
+                                            PAGXW_ALLOCATION Allocation)
+{
+    return !Adapter->G17PrimaryWriteContract || !Allocation->DirectScanout ||
+        (InterlockedCompareExchange(&Allocation->PrimaryWriteReferenceCount, 0, 0) == 0 &&
+         InterlockedCompareExchange(&Allocation->GpuWriteCompletedCount, 0, 0) != 0);
+}
+
 NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
     uint64_t ApertureOffset, SIZE_T Length,
@@ -12951,6 +13173,8 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
     }
 #endif
     if (allocation->DirectScanout) {
+        if (!AgxwPrimaryDisplayReadyLocked(Adapter, allocation))
+            return STATUS_DEVICE_BUSY;
         if (allocation->ContentDonor != NULL ||
             allocation->Plan.direct_scanout == 0u ||
             allocation->Plan.primary == 0u ||
@@ -13365,6 +13589,9 @@ BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
      * PBE writes are visible. The display worker uses that ownership as the
      * cross-runtime ordering primitive instead of making Triton CPU-wait on
      * a second device's monitored fence. */
+    if (Adapter->G17PrimaryWriteContract &&
+        InterlockedCompareExchange(&allocation->PrimaryWriteReferenceCount, 0, 0) != 0)
+        return TRUE;
     for (page_index = 0u;
          page_index < allocation->ShadowPageCount; page_index++) {
         PAGXW_ALLOCATION_FALLBACK_RECORD record =

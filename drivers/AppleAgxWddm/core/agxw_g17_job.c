@@ -3317,6 +3317,14 @@ static uint32_t user_objects(struct agxw_g17_job *j, struct agxw_g17_job_object 
     return n;
 }
 
+int agxw_g17_job_retirement_proven(struct agxw_g17_job *j)
+{
+    return j != NULL && j->boot != NULL && j->published && j->common_ready &&
+           !j->faulted && !j->boot->faulted && j->boot->running &&
+           !j->boot->roles[0].crashed && !j->boot->roles[1].crashed &&
+           j->inflight_generation == 0u && owner_retired(j);
+}
+
 int agxw_g17_job_handoff_ready(struct agxw_g17_job *j)
 {
     if (j == NULL || j->boot == NULL || !j->published || !j->external_vm || !j->common_ready ||
