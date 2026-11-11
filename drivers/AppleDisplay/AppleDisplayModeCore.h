@@ -55,6 +55,12 @@
  * (SimpleFbDxe.c:369: SimpleFbBuildEdid(w, h, 302, 196)) and matching the
  * Asahi J414 panel node (t6020-j414s.dts:28-33: 302 x 196 mm).
  * 3024 px / 302 mm = 254 ppi. */
+/* J813 (Mac17,3) internal panel, as iBoot leaves it and Aura's BGRA shadow
+ * presents it to Windows: 2560 x 1664, packed BGRA32. Its Mu firmware EDID
+ * reuses the 302 x 196 mm constants above, so the identity stays the same. */
+#define ASI_DISP_J813_WIDTH  2560u
+#define ASI_DISP_J813_HEIGHT 1664u
+#define ASI_DISP_J813_STRIDE 10240u
 #define ASI_DISP_J414S_WIDTH_MM  302u
 #define ASI_DISP_J414S_HEIGHT_MM 196u
 
@@ -174,6 +180,13 @@ int asi_disp_timing_j414s_native(struct asi_disp_timing *out);
  * claim. */
 int asi_disp_timing_j414s_fixed(uint32_t refresh_hz,
                                  struct asi_disp_timing *out);
+
+/* J813 POST-only: mu_rb(2560, 1664, 60), the timing the firmware EDID's DTD
+ * carries for the same geometry. 60 Hz only. */
+int asi_disp_timing_j813_fixed(uint32_t refresh_hz,
+                                struct asi_disp_timing *out);
+bool asi_disp_fb_is_j813_native(uint32_t width, uint32_t height,
+                                uint32_t stride);
 
 /* Choose the WDDM-visible fixed rate from measured DCP state and the release
  * gate. POST-only is 60 Hz. A takeover must prove the exact selected firmware

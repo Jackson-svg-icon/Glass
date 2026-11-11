@@ -89,4 +89,22 @@ int ntasi_dart_t8110_handoff_invalidate(
     const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid,
     uint32_t poll_attempts, uint32_t *poll_reads);
 
+/*
+ * T8110 v2.2+ range form (Linux e50ba38 drivers/iommu/apple-dart.c,
+ * apple_dart_t8110_hw_tlb_command_range :1336-1384): wait for BUSY clear,
+ * TLB_START = (first >> 14) << 2, TLB_END = (last >> 14) << 2 (`last` is the
+ * last byte, inclusive), barrier, TLB_CMD = FLUSH_SID | sid | V2 | RANGE |
+ * STT, wait for BUSY clear. Only for a DART of version 2.2 or later.
+ * `first` must start a 16-KiB page and `last + 1` end one; first <= last.
+ */
+#define NTASI_DART_T8110_HANDOFF_TLB_START_OFFSET 0x0098u
+#define NTASI_DART_T8110_HANDOFF_TLB_END_OFFSET 0x00a0u
+#define NTASI_DART_T8110_HANDOFF_TLB_V2 0x00008000u
+#define NTASI_DART_T8110_HANDOFF_TLB_RANGE 0x00004000u
+#define NTASI_DART_T8110_HANDOFF_TLB_STT 0x00002000u
+int ntasi_dart_t8110_handoff_invalidate_range(
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid,
+    uint64_t first, uint64_t last, uint32_t poll_attempts,
+    uint32_t *poll_reads);
+
 #endif

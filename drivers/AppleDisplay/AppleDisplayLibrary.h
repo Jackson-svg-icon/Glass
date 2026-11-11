@@ -15,6 +15,7 @@
 
 #include "AppleDisplay.h"
 #include "AppleDisplayCursorCore.h"
+#include "AppleDisplayJ813Core.h"
 
 NTSTATUS AppleDisplayLibraryInitializeEmbedded(
     _Out_ PAPPLE_DISPLAY_DEVICE Device,
@@ -27,6 +28,10 @@ NTSTATUS AppleDisplayLibraryRemoveEmbedded(
 NTSTATUS AppleDisplayLibrarySetResourceInventory(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ const struct asi_disp_dcp_resource_inventory *Inventory);
+/* Exclusive, normalized J813 resource owner; no duplicate DXGK query. */
+NTSTATUS AppleDisplayLibrarySetJ813ResourceInventory(
+    PAPPLE_DISPLAY_DEVICE Device, const struct asi_j813_range *Memory, SIZE_T Count);
+
 /* Phase-one stop: blocks Map/Present and obtains the panel-off + RTKit
  * retirement barrier without releasing paired DART mappings.  The owner then
  * UnmapScanout's every handle and calls AppleDisplayLibraryStopDevice. */

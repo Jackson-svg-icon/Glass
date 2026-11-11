@@ -39,12 +39,55 @@ static bool ranges_overlap(uint32_t a, uint32_t as, uint32_t b, uint32_t bs)
     return (uint64_t)a < (uint64_t)b + bs && (uint64_t)b < (uint64_t)a + as;
 }
 
+static uint32_t ring_stride(const struct ntasi_afk_runtime_ring *ring)
+{
+    return (ring->stride_blocks != 0 ? ring->stride_blocks : 1u) *
+           NTASI_AFK_BLOCK_SIZE;
+}
+
+static uint32_t ring_rptr(const struct ntasi_afk_runtime_ring *ring)
+{
+    return load_u32(ring->header + ring_stride(ring));
+}
+
+static uint32_t ring_wptr(const struct ntasi_afk_runtime_ring *ring)
+{
+    return load_u32(ring->header + 2u * ring_stride(ring));
+}
+
+static void ring_set_rptr(struct ntasi_afk_runtime_ring *ring, uint32_t value)
+{
+    store_u32(ring->header + ring_stride(ring), value);
+}
+
+/* Linux afk_ring_stride() (afk.h:120-133): the three header slots share the
+ * INIT_TX/RX bytes not used by the ring, each a multiple of 0x40, and the
+ * ring holds a whole number of strides. */
+static bool ring_geometry(uint32_t size, uint32_t bufsz, uint32_t *stride)
+{
+    uint32_t header;
+    uint32_t block;
+
+    if (bufsz >= size)
+        return false;
+    header = size - bufsz;
+    block = header / 3u;
+    if (header % 3u != 0 || block < NTASI_AFK_BLOCK_SIZE ||
+        block % NTASI_AFK_BLOCK_SIZE != 0 ||
+        block / NTASI_AFK_BLOCK_SIZE > UINT8_MAX || bufsz < block ||
+        bufsz % block != 0)
+        return false;
+    *stride = block;
+    return true;
+}
+
 static int initialize_ring(struct ntasi_afk_runtime *runtime, uint64_t payload,
                            struct ntasi_afk_runtime_ring *ring)
 {
     uint32_t base;
     uint32_t size;
     uint32_t bufsz;
+    uint32_t stride;
     uint16_t tag;
 
     if (ntasi_afk_initrb_parse(payload, &base, &size, &tag) != NTASI_AFK_OK ||
@@ -56,23 +99,21 @@ static int initialize_ring(struct ntasi_afk_runtime *runtime, uint64_t payload,
     }
     bufsz = load_u32(runtime->buffer.cpu_address + base +
                      NTASI_AFK_RB_HDR_BUFSZ_OFF);
-    if (!ntasi_afk_rb_size_valid(bufsz, size) ||
-        (bufsz & (NTASI_AFK_BLOCK_SIZE - 1u)) != 0) {
+    if (!ring_geometry(size, bufsz, &stride)) {
         return NTASI_AFK_RUNTIME_ERR_BUFFER;
     }
-    if ((load_u32(runtime->buffer.cpu_address + base +
-                  NTASI_AFK_RB_HDR_RPTR_OFF) &
-         (NTASI_AFK_BLOCK_SIZE - 1u)) != 0 ||
-        (load_u32(runtime->buffer.cpu_address + base +
-                  NTASI_AFK_RB_HDR_WPTR_OFF) &
-         (NTASI_AFK_BLOCK_SIZE - 1u)) != 0) {
+    if ((load_u32(runtime->buffer.cpu_address + base + stride) %
+         stride) != 0 ||
+        (load_u32(runtime->buffer.cpu_address + base + 2u * stride) %
+         stride) != 0) {
         return NTASI_AFK_RUNTIME_ERR_BUFFER;
     }
     ring->allocation_offset = base;
     ring->allocation_size = size;
     ring->header = runtime->buffer.cpu_address + base;
-    ring->data = ring->header + NTASI_AFK_RB_HDR_DATA_OFF;
+    ring->data = ring->header + 3u * stride;
     ring->size = bufsz;
+    ring->stride_blocks = (uint8_t)(stride / NTASI_AFK_BLOCK_SIZE);
     ring->ready = true;
     return NTASI_AFK_RUNTIME_OK;
 }
@@ -202,8 +243,7 @@ int ntasi_afk_runtime_handle(struct ntasi_afk_runtime *runtime,
         if (runtime->ops.read_barrier != NULL) {
             runtime->ops.read_barrier(runtime->opaque);
         }
-        return load_u32(runtime->rx.header + NTASI_AFK_RB_HDR_RPTR_OFF) !=
-                       load_u32(runtime->rx.header + NTASI_AFK_RB_HDR_WPTR_OFF)
+        return ring_rptr(&runtime->rx) != ring_wptr(&runtime->rx)
                    ? NTASI_AFK_RUNTIME_DATA_READY
                    : NTASI_AFK_RUNTIME_OK;
     case NTASI_AFK_RBEP_SHUTDOWN_ACK:
@@ -231,6 +271,12 @@ int ntasi_afk_runtime_tx(struct ntasi_afk_runtime *runtime, uint32_t channel,
         return NTASI_AFK_RUNTIME_ERR_ARGUMENT;
     }
     if (runtime->state != NTASI_AFK_STATE_STARTED || !runtime->tx.ready) {
+        return NTASI_AFK_RUNTIME_ERR_STATE;
+    }
+    /* ntasi_afk_tx_plan() places entries on 0x40 boundaries. A wider stride
+     * is refused rather than written at offsets the firmware does not read;
+     * the J813 system endpoint never transmits (Linux sends nothing on it). */
+    if (ring_stride(&runtime->tx) != NTASI_AFK_BLOCK_SIZE) {
         return NTASI_AFK_RUNTIME_ERR_STATE;
     }
     rptr = load_u32(runtime->tx.header + NTASI_AFK_RB_HDR_RPTR_OFF);
@@ -291,10 +337,11 @@ int ntasi_afk_runtime_rx_peek(struct ntasi_afk_runtime *runtime,
     if (runtime->ops.read_barrier != NULL) {
         runtime->ops.read_barrier(runtime->opaque);
     }
-    rptr = load_u32(runtime->rx.header + NTASI_AFK_RB_HDR_RPTR_OFF);
-    wptr = load_u32(runtime->rx.header + NTASI_AFK_RB_HDR_WPTR_OFF);
+    rptr = ring_rptr(&runtime->rx);
+    wptr = ring_wptr(&runtime->rx);
     if (rptr >= runtime->rx.size || wptr >= runtime->rx.size ||
-        ((rptr | wptr) & (NTASI_AFK_BLOCK_SIZE - 1u)) != 0) {
+        rptr % ring_stride(&runtime->rx) != 0 ||
+        wptr % ring_stride(&runtime->rx) != 0) {
         runtime->state = NTASI_AFK_STATE_FAILED;
         return NTASI_AFK_RUNTIME_ERR_BUFFER;
     }
@@ -311,7 +358,7 @@ int ntasi_afk_runtime_rx_peek(struct ntasi_afk_runtime *runtime,
             NTASI_AFK_OK) {
             return NTASI_AFK_RUNTIME_ERR_PROTOCOL;
         }
-        store_u32(runtime->rx.header + NTASI_AFK_RB_HDR_RPTR_OFF, 0);
+        ring_set_rptr(&runtime->rx, 0);
     }
     if ((uint64_t)rptr + NTASI_AFK_QE_SIZE + size > runtime->rx.size) {
         return NTASI_AFK_RUNTIME_ERR_BUFFER;
@@ -335,13 +382,17 @@ int ntasi_afk_runtime_rx_ack(struct ntasi_afk_runtime *runtime)
         return status == NTASI_AFK_RUNTIME_OK ? NTASI_AFK_RUNTIME_ERR_STATE
                                               : status;
     }
-    rptr = load_u32(runtime->rx.header + NTASI_AFK_RB_HDR_RPTR_OFF);
-    next = ntasi_afk_rx_advance(rptr, NTASI_AFK_QE_SIZE + entry.size,
-                                runtime->rx.size);
+    rptr = ring_rptr(&runtime->rx);
+    /* Linux afk_ring_advance(): round up to the stride, wrap at bufsz. */
+    next = rptr + NTASI_AFK_QE_SIZE + entry.size;
+    next += (ring_stride(&runtime->rx) - next % ring_stride(&runtime->rx)) %
+            ring_stride(&runtime->rx);
+    if (next >= runtime->rx.size)
+        next = 0;
     if (runtime->ops.write_barrier != NULL) {
         runtime->ops.write_barrier(runtime->opaque);
     }
-    store_u32(runtime->rx.header + NTASI_AFK_RB_HDR_RPTR_OFF, next);
+    ring_set_rptr(&runtime->rx, next);
     return NTASI_AFK_RUNTIME_OK;
 }
 

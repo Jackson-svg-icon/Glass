@@ -1496,6 +1496,11 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
      * hatch: a field override that re-enters the unproven path turns a safe
      * driver update back into a machine hang.
      */
+    if (AgxwReadStartMode(adapter->PhysicalDeviceObject) == AGXW_START_MODE_FULL) {
+        BOOLEAN unified = FALSE;
+        NTSTATUS unifiedStatus = AgxwJ813UnifiedPreflight(adapter, DxgkInterface, &unified);
+        if (unified || !NT_SUCCESS(unifiedStatus)) return unifiedStatus;
+    }
     /* J813 G17 boot probe: entirely its own path, with its own one-shot arm
      * and once-per-boot marker, before any lifecycle or dxgkrnl state is
      * committed. It always fails the start (no adapter is published). */

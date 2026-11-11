@@ -6080,4 +6080,9 @@ VOID AgxwProfileMmuCaps(PAGXW_ADAPTER Adapter, DXGK_GPUMMUCAPS *Caps);
 NTSTATUS AgxwProfileLevelDesc(PAGXW_ADAPTER Adapter, UINT Level,
                               DXGK_PAGE_TABLE_LEVEL_DESC *Desc);
 NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter, const DXGKARG_QUERYADAPTERINFO *Query);
+
+/* Closed J813 unified owner admission; no FULL publication. */
+NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
+    const DXGKRNL_INTERFACE *Dxgk, PBOOLEAN Handled);
+
 #endif /* APPLE_AGX_WDDM_H */

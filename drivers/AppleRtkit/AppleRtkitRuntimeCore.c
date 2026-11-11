@@ -125,6 +125,14 @@ static int handle_buffer_request(struct ntasi_rtkit_runtime *runtime,
                             OSLOG_SIZE_SHIFT;
 
         requested_address = (message->payload & OSLOG_IOVA_MASK) << 12;
+        if (raw_size != 0 && raw_size <= SIZE_MAX && requested_address != 0 &&
+            (runtime->compat_flags & NTASI_RTKIT_COMPAT_LINUX_BUFFERS)) {
+            /* Firmware-placed OSLog buffer: recorded, not answered. */
+            runtime->inherited_buffers |= UINT32_C(1) << OSLOG_ENDPOINT;
+            buffer->device_address = requested_address;
+            buffer->size = (size_t)raw_size;
+            return NTASI_RTKIT_RUNTIME_OK;
+        }
         if (raw_size == 0 || raw_size > SIZE_MAX || requested_address != 0)
             return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
         size = (size_t)raw_size;
@@ -136,6 +144,28 @@ static int handle_buffer_request(struct ntasi_rtkit_runtime *runtime,
         if (pages == 0 || pages > SIZE_MAX >> 12)
             return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
         size = (size_t)pages << 12;
+        if (requested_address != 0 &&
+            (runtime->compat_flags & NTASI_RTKIT_COMPAT_LINUX_BUFFERS)) {
+            /*
+             * Linux's DCP rtkit_ops (no APPLE_RTKIT_COPROC_PLACES_BUFFERS)
+             * record a firmware-placed buffer and send NO reply
+             * (rtkit.c:444-468). A crashlog request after its buffer is
+             * already known is a crash, exactly as below.
+             */
+            if (message->endpoint == NTASI_RTKIT_EP_CRASHLOG &&
+                (runtime->inherited_buffers &
+                 (UINT32_C(1) << NTASI_RTKIT_EP_CRASHLOG)) != 0) {
+                runtime->crashed = true;
+                if (runtime->ops.crashed != NULL)
+                    runtime->ops.crashed(runtime->opaque, buffer);
+                return NTASI_RTKIT_RUNTIME_ERR_CRASHED;
+            }
+            runtime->inherited_buffers |=
+                UINT32_C(1) << (message->endpoint & 31u);
+            buffer->device_address = requested_address;
+            buffer->size = size;
+            return NTASI_RTKIT_RUNTIME_OK;
+        }
         if (requested_address != 0) {
             /*
              * THE COPROCESSOR ALREADY HAS THIS BUFFER.
@@ -179,6 +209,13 @@ static int handle_buffer_request(struct ntasi_rtkit_runtime *runtime,
         if (status != 0 || buffer->cpu_address == NULL ||
             buffer->size < size || buffer->device_address == 0)
             return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
+    } else if (message->endpoint != NTASI_RTKIT_EP_CRASHLOG &&
+               (runtime->compat_flags & NTASI_RTKIT_COMPAT_LINUX_BUFFERS) &&
+               buffer->size < size) {
+        /* Changed geometry: Linux refuses with -EBUSY and sends nothing
+         * (rtkit.c:404-421); answering with the smaller buffer would let
+         * the firmware overrun it. */
+        return NTASI_RTKIT_RUNTIME_OK;
     } else if (message->endpoint == NTASI_RTKIT_EP_CRASHLOG) {
         runtime->crashed = true;
         if (runtime->ops.crashed != NULL)
@@ -268,6 +305,8 @@ int ntasi_rtkit_runtime_service(struct ntasi_rtkit_runtime *runtime,
             (type == IOREPORT_ACK_A || type == IOREPORT_ACK_B))
             return send_message(runtime, (uint8_t)message.endpoint,
                                 message.payload);
+        if (runtime->compat_flags & NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM)
+            return NTASI_RTKIT_RUNTIME_OK; /* Linux warns only */
         return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
     case NTASI_RTKIT_EP_DEBUG:
         return NTASI_RTKIT_RUNTIME_OK;
@@ -275,6 +314,9 @@ int ntasi_rtkit_runtime_service(struct ntasi_rtkit_runtime *runtime,
         if (((message.payload & OSLOG_TYPE_MASK) >> OSLOG_TYPE_SHIFT) ==
             OSLOG_BUFFER_REQUEST)
             return handle_buffer_request(runtime, &message);
+        /* t8142: no OSLOG_LOG ack, types 3..5 ignored (rtkit.c:944-950). */
+        if (runtime->compat_flags & NTASI_RTKIT_COMPAT_OSLOG_SILENT)
+            return NTASI_RTKIT_RUNTIME_OK;
         return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
     case TRACEKIT_ENDPOINT:
         return NTASI_RTKIT_RUNTIME_OK;
@@ -768,13 +810,26 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
             NTASI_RTKIT_EP_IOREPORT,
             NTASI_RTKIT_EP_OSLOG,
         };
+        static const uint8_t ascending[] = {
+            NTASI_RTKIT_EP_CRASHLOG,
+            NTASI_RTKIT_EP_SYSLOG,
+            NTASI_RTKIT_EP_DEBUG,
+            NTASI_RTKIT_EP_IOREPORT,
+            NTASI_RTKIT_EP_OSLOG,
+        };
         static const uint8_t optional[] = {
             TRACEKIT_ENDPOINT,
         };
+        const uint8_t *order =
+            (runtime->compat_flags & NTASI_RTKIT_COMPAT_ASCENDING_STARTEP)
+                ? ascending
+                : required;
         size_t index;
 
+        _Static_assert(sizeof(ascending) == sizeof(required),
+                       "the same required endpoints in either order");
         for (index = 0; index < sizeof(required); ++index) {
-            uint8_t endpoint = required[index];
+            uint8_t endpoint = order[index];
 
             if ((runtime->system_endpoints &
                  (UINT32_C(1) << endpoint)) == 0)

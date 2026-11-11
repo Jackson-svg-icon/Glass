@@ -21,6 +21,66 @@ compiler=${CC:-cc}
 build_and_run "$compiler" brightness \
     "$root/AppleDisplayBrightnessCore.c" \
     "$root/tests/AppleDisplayBrightnessCoreTests.c"
+build_and_run "$compiler" j813 \
+    "$root/AppleDisplayJ813Core.c" "$root/../AppleDart/AppleDartCore.c" \
+    "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
+    "$root/tests/AppleDisplayJ813CoreTests.c"
+if command -v clang >/dev/null 2>&1; then
+    build_and_run clang j813-sanitize -fsanitize=address,undefined \
+        "$root/AppleDisplayJ813Core.c" "$root/../AppleDart/AppleDartCore.c" \
+        "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
+        "$root/tests/AppleDisplayJ813CoreTests.c"
+fi
+j813_session_sources="$root/AppleDisplayJ813SessionCore.c
+    $root/AppleDisplayJ813ScanoutCore.c
+    $root/AppleDisplayJ813Core.c
+    $root/../AppleDart/AppleDartCore.c
+    $root/../AppleDart/AppleDartHandoffCore.c
+    $root/../AppleDart/AppleDartT8110HandoffMmioCore.c
+    $root/../AppleRtkit/AppleAscCore.c
+    $root/../AppleRtkit/AppleRtkitCore.c
+    $root/../AppleRtkit/AppleRtkitRuntimeCore.c
+    $root/../AppleRtkit/AppleAfkCore.c
+    $root/../AppleRtkit/AppleAfkRuntimeCore.c
+    $root/../AppleDcp/AppleDcpRtkitTransportCore.c
+    $root/../AppleDcp/AppleDcpAfkTransportCore.c
+    $root/../AppleDcp/AppleDcpDcpepCore.c
+    $root/../AppleDcp/AppleDcpDcpepRuntimeCore.c
+    $root/../AppleDcp/AppleDcpIomfbH17gClientCore.c
+    $root/../AppleDcp/AppleDcpIomfbH17gCore.c
+    $root/../AppleDcp/AppleDcpH17gSystemCore.c
+    $root/tests/AppleDisplayJ813SessionCoreTests.c"
+# Simulated-DCP replay of the J813 session. J813_SESSION_REPLAY_DIR, if set,
+# receives one JSONL transcript per run (the repeatable artifact).
+J813_SESSION_REPLAY_DIR=${J813_SESSION_REPLAY_DIR:-$out/j813-replay}
+export J813_SESSION_REPLAY_DIR
+mkdir -p "$J813_SESSION_REPLAY_DIR"
+# shellcheck disable=SC2086
+build_and_run "$compiler" j813-session $j813_session_sources
+if command -v clang >/dev/null 2>&1; then
+    # shellcheck disable=SC2086
+    build_and_run clang j813-session-sanitize -fsanitize=address,undefined \
+        $j813_session_sources
+fi
+# The gate records the replay wrote must decode to what the run did.
+if command -v python3 >/dev/null 2>&1; then
+    for record in "$J813_SESSION_REPLAY_DIR"/*.record.bin; do
+        python3 -I "$root/../../tools/decode-apple-display-j813-session-v7.py" \
+            "$record" --expect "${record%.record.bin}.expect.json"
+    done
+    for record in "$J813_SESSION_REPLAY_DIR"/*.crashlog.bin; do
+        python3 -I "$root/../../tools/decode-apple-display-j813-crashlog.py" \
+            "$record" --expect "${record%.crashlog.bin}.expect.json"
+    done
+    # Items 80-84: boot 109's real crashlog region, decoded raw. Set by
+    # tests/check-j813-crashlog-capture.sh; the harness above already failed
+    # if the file is missing or its SHA-256 differs.
+    if [ -n "${J813_CRASHLOG_CAPTURE:-}" ]; then
+        python3 -I "$root/../../tools/decode-apple-display-j813-crashlog.py" \
+            "$J813_CRASHLOG_CAPTURE" --expect \
+            "$J813_SESSION_REPLAY_DIR/j813-crashlog-b109-raw.expect.json"
+    fi
+fi
 build_and_run "$compiler" cursor \
     "$root/AppleDisplayCursorCore.c" \
     "$root/tests/AppleDisplayCursorCoreTests.c"
@@ -37,6 +97,8 @@ build_and_run "$compiler" mode-set-rebuild \
     "$root/tests/AppleDisplayModeSetRebuildTests.c"
 build_and_run "$compiler" mode-set-census \
     "$root/tests/AppleDisplayModeSetCensusTests.c"
+build_and_run "$compiler" j813-dmm \
+    "$root/AppleDisplayJ813DmmCore.c" "$root/tests/AppleDisplayJ813DmmTests.c"
 build_and_run "$compiler" mode \
     "$root/AppleDisplayModeCore.c" "$root/tests/AppleDisplayModeCoreTests.c"
 build_and_run "$compiler" edid \
@@ -93,6 +155,10 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined
     build_and_run clang mode-set-census-sanitize \
         "$root/tests/AppleDisplayModeSetCensusTests.c" \
+        -fsanitize=address,undefined
+    build_and_run clang j813-dmm-sanitize \
+        "$root/AppleDisplayJ813DmmCore.c" \
+        "$root/tests/AppleDisplayJ813DmmTests.c" \
         -fsanitize=address,undefined
     build_and_run clang mode-sanitize \
         "$root/AppleDisplayModeCore.c" "$root/tests/AppleDisplayModeCoreTests.c" \

@@ -55,6 +55,10 @@ flags=(
     # below -- not this flag -- is what actually holds the property.
     /DPOOL_NX_OPTIN=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
+    # J813 DCP session gates; AppleAgxWddm does not define it.
+    /DAPPLE_DISPLAY_J813_SESSION=1
+    # The 0.8.5.0 fault experiment is complete. No whole-stream burst escape.
+    /DAPPLE_DISPLAY_J813_BURST=0
 )
 # Load-regression bisect switches (see the dcpep runtime header).  Example:
 # AGXW_EXTRA_DEFINES="/DAGXW_ENABLE_IOMFB_CLIENT=0".  Empty by default.
@@ -78,6 +82,9 @@ sources=(
     "$driver/../AppleDcp/AppleDcpDcpepRuntimeCore.c"
     "$driver/../AppleDcp/AppleDcpIomfbCore.c"
     "$driver/../AppleDcp/AppleDcpIomfbV27Core.c"
+    "$driver/../AppleDcp/AppleDcpIomfbH17gCore.c"
+    "$driver/../AppleDcp/AppleDcpIomfbH17gClientCore.c"
+    "$driver/../AppleDcp/AppleDcpH17gSystemCore.c"
     "$driver/../AppleRtkit/AppleAfkCore.c"
     "$driver/../AppleRtkit/AppleAfkRuntimeCore.c"
     "$driver/../AppleRtkit/AppleAscCore.c"
@@ -86,6 +93,12 @@ sources=(
     "$driver/AppleDisplayDartPlatform.c"
     "$driver/AppleDisplayDcpPlatform.c"
     "$driver/AppleDisplayDcpResourceCore.c"
+    "$driver/AppleDisplayJ813Core.c"
+    "$driver/AppleDisplayJ813Platform.c"
+    "$driver/AppleDisplayJ813SessionCore.c"
+    "$driver/AppleDisplayJ813ScanoutCore.c"
+    "$driver/AppleDisplayJ813SessionPlatform.c"
+    "$driver/AppleDisplayJ813DmmCore.c"
     "$driver/AppleDisplayRtkitPlatform.c"
     "$driver/AppleDisplayBrightnessCore.c"
     "$driver/AppleDisplayCursorCore.c"

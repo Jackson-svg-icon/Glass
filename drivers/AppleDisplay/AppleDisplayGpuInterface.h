@@ -189,6 +189,23 @@ struct apple_display_gpu_interface_v2 {
                              APPLE_DISPLAY_SCANOUT_HANDLE handle);
 };
 
+/* J813/H17G v3 implementation (0.8.7):
+ * - The caller owns stable, full-panel BGRA pages and the GPU lease. Finish
+ *   all GPU writers and transfer that lease before Present; do not resume
+ *   GPU access until QuerySurfaceRetired. Release all GPU references before
+ *   Unmap/free. This ABI proves display retirement only; it has no GPU fence
+ *   or cache-policy field and cannot validate those allocation obligations.
+ * - J813 maps DISP0 SID0 only, one 32-MiB L2 window per surface, using exact
+ *   16-KiB physical page snapshots and range invalidation. Its H17G surface
+ *   uses the full DVA directly; the older stream5 pairing is not applicable.
+ * - D590 is one exact transaction event. supports_vsync and physical flip
+ *   timestamp are zero. Unknown/aborted/crashed ownership stays retained.
+ * - One v3 consumer may own this session. It must quiesce competing DOD
+ *   consumers before acquisition; the owner additionally excludes its own
+ *   flip, power and brightness swaps while external maps remain. The current
+ *   separate AURA8180/AURA8170 registration is NOT a unified WDDM adapter.
+ */
+
 /* ---- Version 3: present completion ---- */
 
 /*
@@ -267,6 +284,9 @@ enum apple_display_completion_source {
      * creates, and we never create one.
      */
     APPLE_DISPLAY_COMPLETION_IBOOT_SYNC = 3,
+    /* J813 H17G validated D590, serviced by its sole polling owner.
+     * No periodic VSync and no physical flip timestamp are promised. */
+    APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED = 4,
 };
 
 /* How the display side proves a surface is no longer being scanned out. */

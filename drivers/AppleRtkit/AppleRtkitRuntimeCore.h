@@ -113,6 +113,31 @@ enum ntasi_rtkit_boot_mode {
     NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED = 3,
 };
 
+/*
+ * Linux behaviours that differ from the historical (m1n1/J414s) runtime,
+ * opt-in per caller through ntasi_rtkit_runtime.compat_flags. The J813 DCP
+ * uses NTASI_RTKIT_COMPAT_LINUX_DCP_T8142, which is what Linux's DCP
+ * rtkit_ops do on t8142 (drivers/soc/apple/rtkit.c at aurora-silicon/linux
+ * e50ba38; see AppleDisplay/tests/J813-SESSION-FAILURE-MODEL.md).
+ */
+/* A buffer request that carries an IOVA (the firmware placed the buffer
+ * itself) is recorded and NOT answered, as Linux does without
+ * APPLE_RTKIT_COPROC_PLACES_BUFFERS. Applies to OSLog too. A repeated request
+ * larger than the buffer already handed over is refused without a reply. */
+#define NTASI_RTKIT_COMPAT_LINUX_BUFFERS 0x01u
+/* OSLog messages other than a buffer request are ignored and not acked
+ * (Linux on apple,t8142: no OSLOG_LOG ack, types 3..5 ignored). */
+#define NTASI_RTKIT_COMPAT_OSLOG_SILENT 0x02u
+/* Unknown crashlog/syslog/ioreport types are counted, not fatal (Linux only
+ * warns). A second crashlog buffer request is still a crash. */
+#define NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM 0x04u
+/* Start the advertised system endpoints in ascending order 1, 2, 3, 4, 8,
+ * 0xa (rtkit.c:272-315); 0xa stays optional. */
+#define NTASI_RTKIT_COMPAT_ASCENDING_STARTEP 0x08u
+#define NTASI_RTKIT_COMPAT_LINUX_DCP_T8142                                  \
+    (NTASI_RTKIT_COMPAT_LINUX_BUFFERS | NTASI_RTKIT_COMPAT_OSLOG_SILENT |   \
+     NTASI_RTKIT_COMPAT_TOLERATE_SYSTEM | NTASI_RTKIT_COMPAT_ASCENDING_STARTEP)
+
 enum ntasi_rtkit_runtime_result {
     NTASI_RTKIT_RUNTIME_OK = 0,
     NTASI_RTKIT_RUNTIME_NO_MESSAGE = 1,
@@ -268,6 +293,14 @@ struct ntasi_rtkit_runtime {
      * inherited bit that holds the core back and a plain write does not.
      */
     bool cpu_start_exclusive;
+    /*
+     * NTASI_RTKIT_COMPAT_* flags, set by the caller BEFORE
+     * ntasi_rtkit_runtime_boot(). Zero keeps every historical behaviour.
+     * This byte sits in the padding after cpu_start_exclusive so the struct
+     * size and every following offset are unchanged: the runtime is embedded
+     * (through AppleDisplay) in AGXW_ADAPTER, whose layout is pinned.
+     */
+    uint8_t compat_flags;
     /*
      * enum ntasi_rtkit_boot_mode, set by the caller BEFORE
      * ntasi_rtkit_runtime_boot().  Zero (M1N1) is the historical behaviour, so

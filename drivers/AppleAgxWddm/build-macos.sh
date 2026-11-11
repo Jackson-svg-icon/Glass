@@ -58,6 +58,7 @@ cflags=(
     # thousands of logical PTEs in one VidMm callback; clang-cl's implicit
     # /Od turns the bounded ledger walks into multi-minute kernel stalls.
     /c /std:c11 /O2 /W4 /WX /kernel /GS /guard:cf /Zl
+    /DAPPLE_DISPLAY_J813_SESSION=1 /DAPPLE_DISPLAY_J813_BURST=0
     # Windows may enable strict alignment checking in kernel threads.  The
     # portable AGX serializers intentionally operate on packed firmware ABI
     # records, so prohibit Clang from widening byte/word accesses into an
@@ -129,6 +130,8 @@ sources=(
     "$driver_dir/km/AppleAgxWddmEscape.c"
     "$driver_dir/km/AppleAgxWddmFirmware.c"
     "$driver_dir/km/AppleAgxWddmG17.c"
+    "$driver_dir/km/AppleAgxWddmJ813.c"
+    "$driver_dir/core/agxw_j813_resources.c"
     "$driver_dir/km/AppleAgxWddmG17Render.c"
     "$driver_dir/km/AppleAgxWddmHardware.c"
     "$driver_dir/km/AppleAgxWddmHwSched.c"
@@ -248,12 +251,24 @@ sources=(
     "$project_dir/drivers/AppleDisplay/AppleDisplaySwapCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayTransactionCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayIsrCore.c"
-    "$project_dir/drivers/AppleDisplay/AppleDisplay.c"
+    "$project_dir/drivers/AppleDart/AppleDartX1n1Core.c"
+    "$project_dir/drivers/AppleDart/AppleDartX1n1Platform.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIomfbV27Core.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIomfbH17gCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIomfbH17gClientCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpH17gSystemCore.c"
     "$project_dir/drivers/AppleRtkit/AppleAfkCore.c"
     "$project_dir/drivers/AppleRtkit/AppleAfkRuntimeCore.c"
     "$project_dir/drivers/AppleRtkit/AppleAscCore.c"
     "$project_dir/drivers/AppleRtkit/AppleRtkitCore.c"
     "$project_dir/drivers/AppleRtkit/AppleRtkitRuntimeCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813Core.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813Platform.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813SessionCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813ScanoutCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813SessionPlatform.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayJ813DmmCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplay.c"
 )
 
 objs=()
@@ -463,7 +478,9 @@ python3 "$driver_dir/tests/check-linked-kernel-stack.py" \
     --readobj "$LLVM_READOBJ" \
     --objdump "$LLVM_OBJDUMP" \
     --frame-limit 0x1000 --chain-limit 0x2000 \
-    --bounded-self-recursion skip_value=16
+    --bounded-self-recursion skip_value=17 \
+    --bounded-self-recursion h17g_skip_value=9 \
+    --bounded-self-recursion crashlog_walk_container=4
 
 # Acceptance gates, in the house style: assert the properties that matter
 # rather than trusting the link succeeded.

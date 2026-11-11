@@ -93,6 +93,8 @@ build_and_run "$compiler" dptx AppleDcpDptxCore.c AppleDcpDptxCoreTests.c
 build_and_run "$compiler" iboot AppleDcpIbootCore.c AppleDcpIbootCoreTests.c
 build_and_run "$compiler" iomfb AppleDcpIomfbCore.c AppleDcpIomfbCoreTests.c
 build_and_run "$compiler" iomfb-v27 AppleDcpIomfbV27Core.c AppleDcpIomfbV27CoreTests.c
+build_and_run "$compiler" iomfb-h17g AppleDcpIomfbH17gCore.c AppleDcpIomfbH17gCoreTests.c
+build_and_run "$compiler" iomfb-h17g-client AppleDcpIomfbH17gClientCore.c AppleDcpIomfbH17gClientCoreTests.c
 build_and_run_policy "$compiler" iboot-policy
 build_and_run_iboot_runtime "$compiler" iboot-runtime
 build_and_run_dcpep_runtime "$compiler" dcpep-runtime
@@ -109,6 +111,10 @@ if command -v clang >/dev/null 2>&1; then
         AppleDcpIomfbCoreTests.c -fsanitize=address,undefined
     build_and_run clang iomfb-v27-sanitize AppleDcpIomfbV27Core.c \
         AppleDcpIomfbV27CoreTests.c -fsanitize=address,undefined
+    build_and_run clang iomfb-h17g-sanitize AppleDcpIomfbH17gCore.c \
+        AppleDcpIomfbH17gCoreTests.c -fsanitize=address,undefined
+    build_and_run clang iomfb-h17g-client-sanitize AppleDcpIomfbH17gClientCore.c \
+        AppleDcpIomfbH17gClientCoreTests.c -fsanitize=address,undefined
     build_and_run_dcpep_runtime clang dcpep-runtime-sanitize \
         -fsanitize=address,undefined
     build_and_run_iboot_runtime clang iboot-runtime-sanitize \

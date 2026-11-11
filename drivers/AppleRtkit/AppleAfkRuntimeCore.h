@@ -49,6 +49,15 @@ struct ntasi_afk_runtime_ring {
     uint8_t *data;
     uint32_t size;
     bool ready;
+    /*
+     * Header stride in 64-byte blocks: rptr at +stride, wptr at +2*stride,
+     * data at +3*stride, entries rounded up to the stride. Firmware sets it
+     * through the INIT_TX/RX size, (size - bufsz) / 3 (Linux afk_ring_stride,
+     * afk.h:120-133): 0x40 on the firmware m1n1 knows, 0x80 on some 26.x
+     * endpoints. Lives in the padding after `ready` so the struct, embedded
+     * in AGXW_ADAPTER through AppleDisplay, keeps its size; zero reads as 1.
+     */
+    uint8_t stride_blocks;
 };
 
 struct ntasi_afk_runtime {

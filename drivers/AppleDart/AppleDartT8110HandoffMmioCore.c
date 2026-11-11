@@ -134,3 +134,60 @@ int ntasi_dart_t8110_handoff_invalidate(
     }
     return NTASI_DART_T8110_HANDOFF_MMIO_ERR_TIMEOUT;
 }
+
+static int wait_idle(const struct ntasi_dart_t8110_handoff_mmio_io *io,
+                     uint32_t poll_attempts, uint32_t *poll_reads)
+{
+    uint32_t command;
+
+    for (uint32_t poll = 0; poll < poll_attempts; poll++) {
+        if (read32(io, NTASI_DART_T8110_HANDOFF_TLB_COMMAND_OFFSET,
+                   &command) != NTASI_DART_T8110_HANDOFF_MMIO_OK) {
+            return NTASI_DART_T8110_HANDOFF_MMIO_ERR_IO;
+        }
+        (*poll_reads)++;
+        if ((command & NTASI_DART_T8110_HANDOFF_TLB_BUSY) == 0) {
+            return NTASI_DART_T8110_HANDOFF_MMIO_OK;
+        }
+    }
+    return NTASI_DART_T8110_HANDOFF_MMIO_ERR_TIMEOUT;
+}
+
+int ntasi_dart_t8110_handoff_invalidate_range(
+    const struct ntasi_dart_t8110_handoff_mmio_io *io, uint32_t sid,
+    uint64_t first, uint64_t last, uint32_t poll_attempts,
+    uint32_t *poll_reads)
+{
+    const uint64_t page = UINT64_C(1) << NTASI_DART_T8110_HANDOFF_PAGE_SHIFT;
+    uint32_t start, end;
+    int status;
+
+    if (io == NULL || io->read32 == NULL || io->write32 == NULL ||
+        io->barrier == NULL || poll_reads == NULL ||
+        sid > NTASI_DART_T8110_HANDOFF_MAX_SID || poll_attempts == 0 ||
+        poll_attempts > NTASI_DART_T8110_HANDOFF_MAX_POLLS || first > last ||
+        (first & (page - 1u)) != 0 || ((last + 1u) & (page - 1u)) != 0) {
+        return NTASI_DART_T8110_HANDOFF_MMIO_ERR_ARGUMENT;
+    }
+    *poll_reads = 0;
+    /* Linux writes the 32-bit value of (page number << 2). */
+    start = (uint32_t)((first >> NTASI_DART_T8110_HANDOFF_PAGE_SHIFT) << 2);
+    end = (uint32_t)((last >> NTASI_DART_T8110_HANDOFF_PAGE_SHIFT) << 2);
+    status = wait_idle(io, poll_attempts, poll_reads);
+    if (status != NTASI_DART_T8110_HANDOFF_MMIO_OK) {
+        return status;
+    }
+    if (io->write32(io->context, NTASI_DART_T8110_HANDOFF_TLB_START_OFFSET,
+                    start) != 0 ||
+        io->write32(io->context, NTASI_DART_T8110_HANDOFF_TLB_END_OFFSET,
+                    end) != 0 ||
+        io->barrier(io->context) != 0 ||
+        io->write32(io->context, NTASI_DART_T8110_HANDOFF_TLB_COMMAND_OFFSET,
+                    NTASI_DART_T8110_HANDOFF_TLB_FLUSH_SID | sid |
+                        NTASI_DART_T8110_HANDOFF_TLB_V2 |
+                        NTASI_DART_T8110_HANDOFF_TLB_RANGE |
+                        NTASI_DART_T8110_HANDOFF_TLB_STT) != 0) {
+        return NTASI_DART_T8110_HANDOFF_MMIO_ERR_IO;
+    }
+    return wait_idle(io, poll_attempts, poll_reads);
+}
