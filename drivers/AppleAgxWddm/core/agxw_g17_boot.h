@@ -341,6 +341,7 @@ struct agxw_g17_boot {
     uint8_t attempted;
     uint8_t running;
     uint8_t faulted;
+    uint8_t retained_stop; /* 0=live, 1=requested, 2=ASC readback complete */
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items
@@ -402,6 +403,11 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *boot, struct agxw_g17_stopped
  * every graph/table/DMA allocation and every mapping until reboot. */
 int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config);
+
+/* Caller has closed producers, proved all queue owners retired, and drained
+ * service callbacks. Stops both ASCs with bounded readback; retains every
+ * firmware-visible mapping. This is not permission to free DMA memory. */
+int agxw_g17_boot_stop_retained(struct agxw_g17_boot *boot);
 
 /* ---- Services for the job runtime (valid only while `running`). ---- */
 

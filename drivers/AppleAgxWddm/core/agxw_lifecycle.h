@@ -71,6 +71,9 @@ int agxw_lifecycle_stop_fail_closed(struct agxw_lifecycle_state *state,
 int agxw_lifecycle_stop_succeeded_cold(
     struct agxw_lifecycle_state *state);
 int agxw_lifecycle_stop_retained(struct agxw_lifecycle_state *state);
+/* One-boot owner retained after display/producer quiescence. Unlike the G14
+ * sleep boundary this grants neither DMA reclamation nor warm restart. */
+int agxw_lifecycle_stop_retained_owner(struct agxw_lifecycle_state *state);
 
 int agxw_lifecycle_begin_finalize(struct agxw_lifecycle_state *state);
 int agxw_lifecycle_finalize_failed(struct agxw_lifecycle_state *state,

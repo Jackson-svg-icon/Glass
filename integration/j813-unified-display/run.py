@@ -68,7 +68,8 @@ def main():
     # The shipping ABI stays closed: the actual preflight always fails Start;
     # source inspection guards accidental legacy G17R startup changes.
     current=(R/'drivers/AppleAgxWddm/km/AppleAgxWddm.c').read_text();bind(R/'drivers/AppleAgxWddm/km/AppleAgxWddm.c')
-    assert 'if (unified || !NT_SUCCESS(unifiedStatus)) return unifiedStatus;' in current
+    assert 'if (!NT_SUCCESS(unifiedStatus)) return unifiedStatus;' in current
+    assert 'return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;' in (R/'drivers/AppleAgxWddm/km/AppleAgxWddmJ813.c').read_text()
     manifest={'result':'PASS','hardware_qualified':False,'full_enabled':False,'cases':results,'commands':commands,'sources':sources,'limits':['OS ADT/RAM/registry/CM descriptors modeled; complete owning Mu/KMD/parser/setter bodies compiled.','Actual AML compiled; OS enumeration/resource translation remains hardware gate.','No GPU/DCP MMIO or primary ownership/cadence claim.'],'artifacts':{str(p.relative_to(out)):digest(p) for p in out.rglob('*') if p.is_file()}}
     (out/'result.json').write_text(json.dumps(manifest,indent=2)+'\n');print(json.dumps({'result':'PASS','cases':len(results),'sources':len(sources)}))
 if __name__=='__main__':main()

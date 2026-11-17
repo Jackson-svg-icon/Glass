@@ -2039,6 +2039,9 @@ static BOOLEAN AgxwPagingOwnersValidLocked(
     return AgxwGetAllocationPagingPlan(Adapter, AllocationHandle, &plan);
 }
 
+/* Memory.c owns the standard CPU/GPU source lifetime. */
+NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
+
 static NTSTATUS AgxwMapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
 {
@@ -2047,7 +2050,10 @@ static NTSTATUS AgxwMapApertureSegment(
     PAGXW_APERTURE_MAPPING overlap = NULL;
     ULONG overlap_index = MAXULONG;
     ULONG index;
+    NTSTATUS ownership;
 
+    ownership = AgxwStandardBackingMutationReadyLocked(Adapter, Args->MapApertureSegment.hAllocation);
+    if (!NT_SUCCESS(ownership)) return ownership;
     if (Args->MapApertureSegment.SegmentId != AGXW_SEGMENT_APERTURE ||
         (Args->MapApertureSegment.Flags.Value & ~0x1u) != 0u ||
         Adapter->AperturePagePfns == NULL ||
@@ -2070,6 +2076,8 @@ static NTSTATUS AgxwMapApertureSegment(
                 current->NumberOfPages)) {
             continue;
         }
+        ownership = AgxwStandardBackingMutationReadyLocked(Adapter, current->Allocation);
+        if (!NT_SUCCESS(ownership)) return ownership;
         if (overlap != NULL) {
             return STATUS_INVALID_DEVICE_STATE;
         }
@@ -2238,6 +2246,8 @@ static NTSTATUS AgxwUnmapApertureSegment(
     /* Direct scanout retains this exact durable aperture generation until the
      * display transport retires it. Splitting or replacing the interval would
      * redirect the physical vector while AppleDisplay still consumes it. */
+    status = AgxwStandardBackingMutationReadyLocked(Adapter, mapping->Allocation);
+    if (!NT_SUCCESS(status)) return status;
     if (InterlockedCompareExchange(
             &mapping->DisplayReferenceCount, 0, 0) != 0) {
         (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 187);

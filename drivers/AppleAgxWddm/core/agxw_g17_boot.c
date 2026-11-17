@@ -1606,6 +1606,40 @@ void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
     b->trace.retained = 1;
 }
 
+int agxw_g17_boot_stop_retained(struct agxw_g17_boot *b)
+{
+    if (b == NULL || !b->attempted || b->faulted ||
+        (!b->running && b->retained_stop == 0u) ||
+        b->ops.read32 == NULL || b->ops.write32 == NULL || b->ops.sleep_us == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (b->retained_stop == 2u)
+        return 0;
+    /* Close runtime services before issuing STOP. No fault/queue completion is
+     * manufactured, and a failed readback may only retry this same stop. */
+    b->running = 0;
+    b->trace.retained = 1;
+    if (b->retained_stop == 0u) {
+        b->retained_stop = 1u;
+        cpu_stop_all(b);
+    }
+    for (uint32_t attempt = 0; attempt < 100u; attempt++) {
+        uint32_t stopped = 0;
+        for (uint32_t role = 0; role < AGXW_G17_ROLES; role++) {
+            uint32_t w = b->roles[role].window;
+            uint32_t control = b->ops.read32(b->ops.context, w, 0x44u);
+            uint32_t status = b->ops.read32(b->ops.context, w, 0x48u);
+            if ((control & 0x30u) == 0u && (status & 0x23u) == 0x22u)
+                stopped++;
+        }
+        if (stopped == AGXW_G17_ROLES) {
+            b->retained_stop = 2u;
+            return 0;
+        }
+        b->ops.sleep_us(b->ops.context, 1000u);
+    }
+    return AGXW_G17_BOOT_ERR_STATE;
+}
+
 int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
                       const struct agxw_g17_boot_config *config)
 {

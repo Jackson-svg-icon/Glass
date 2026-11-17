@@ -819,7 +819,8 @@ static BOOLEAN AgxwLifecycleHasRetainedOwnership(
 {
     if (Adapter == NULL)
         return FALSE;
-    return Adapter->HardwareState.acquired_mask != 0u ||
+    return Adapter->G17Session != NULL || Adapter->G17PrimaryPool != NULL ||
+           Adapter->HardwareState.acquired_mask != 0u ||
            Adapter->DisplayStarted || Adapter->Display.Started ||
            Adapter->Display.DcpTakeoverActive ||
            Adapter->Display.PostDisplayOwned ||
@@ -1354,22 +1355,41 @@ _Use_decl_annotations_
  * marker, tunables, size-limited interface copy, lifecycle) and then boots
  * the G17 firmware instead of the G14 stages. A failure keeps everything:
  * firmware-visible memory is retained until reboot. */
-static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
+static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
                                    DXGK_START_INFO *DxgkStartInfo,
                                    DXGKRNL_INTERFACE *DxgkInterface,
                                    PULONG NumberOfVideoPresentSources,
-                                   PULONG NumberOfChildren)
+                                   PULONG NumberOfChildren,
+                                   BOOLEAN Unified)
 {
     ULONG interfaceCopy;
+    ULONG displaySources = 0, displayChildren = 0;
     NTSTATUS status;
     int lifecycleResult;
 
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || adapter == NULL ||
+        DxgkStartInfo == NULL || DxgkInterface == NULL ||
+        NumberOfVideoPresentSources == NULL || NumberOfChildren == NULL)
         return STATUS_INVALID_DEVICE_STATE;
+    *NumberOfVideoPresentSources = *NumberOfChildren = 0;
+    if (Unified && (!adapter->J813UnifiedResourcesReady || !adapter->DisplayInitialized ||
+                    adapter->G17Session != NULL || adapter->G17PrimaryPool != NULL))
+        return STATUS_INVALID_DEVICE_STATE;
+    interfaceCopy = DxgkInterface->Size;
+    if (interfaceCopy > sizeof(adapter->DxgkInterface))
+        interfaceCopy = sizeof(adapter->DxgkInterface);
+    if (interfaceCopy < RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DeviceHandle))
+        return STATUS_REVISION_MISMATCH;
+    adapter->StartMode = Unified ? AGXW_START_MODE_FULL : AGXW_START_MODE_G17_RENDER;
+    if (agxw_start_policy_for_mode(adapter->StartMode, &adapter->StartPolicy) != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    status = AgxwSelectHardwareProfile(adapter);
+    if (!NT_SUCCESS(status))
+        return status;
     /* One-shot arm first: an unarmed start (every boot-time start) fails
      * closed without claiming the once-per-boot marker, so an armed
      * restart later in the same boot can still run. */
-    status = AgxwG17ConsumeRenderArm(adapter);
+    status = Unified ? AgxwG17ConsumeUnifiedArm(adapter) : AgxwG17ConsumeRenderArm(adapter);
     if (!NT_SUCCESS(status))
         return status;
     if (AgxwClaimStartDeviceMarker()) {
@@ -1379,17 +1399,6 @@ static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
     AgxwLoadTunables(adapter);
     (VOID)InterlockedExchange(&adapter->SubmitStopping, 0);
     (VOID)InterlockedExchange(&adapter->SubmitInFlight, 0);
-    interfaceCopy = DxgkInterface->Size;
-    if (interfaceCopy > sizeof(adapter->DxgkInterface))
-        interfaceCopy = sizeof(adapter->DxgkInterface);
-    if (interfaceCopy < RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DeviceHandle))
-        return STATUS_REVISION_MISMATCH;
-    adapter->StartMode = AGXW_START_MODE_G17_RENDER;
-    if (agxw_start_policy_for_mode(adapter->StartMode, &adapter->StartPolicy) != 0)
-        return STATUS_INVALID_DEVICE_STATE;
-    status = AgxwSelectHardwareProfile(adapter);
-    if (!NT_SUCCESS(status))
-        return status;
     agxw_probe_init(&adapter->Probe, adapter->StartMode);
     adapter->Probe.reported_va_bits = AgxwHardwareProfile(adapter)->uat.l0_bit;
 
@@ -1407,6 +1416,15 @@ static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
     if (lifecycleResult != AGXW_LIFECYCLE_OK)
         return STATUS_INVALID_DEVICE_STATE;
 
+    if (Unified) {
+        adapter->G17PrimaryWriteContract = TRUE;
+        status = AgxwG17InitializePrimaryPool(adapter);
+        if (!NT_SUCCESS(status)) {
+            adapter->G17PrimaryWriteContract = FALSE;
+            AgxwLifecycleRecordStartFailure(adapter, status);
+            return status;
+        }
+    }
     status = AgxwG17BootSession(adapter, DxgkInterface);
     if (!NT_SUCCESS(status)) {
         AgxwLifecycleRecordStartFailure(adapter, status);
@@ -1432,6 +1450,32 @@ static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
     (VOID)InterlockedExchange(&adapter->PagingPoisoned, 0);
     KeMemoryBarrier();
     AgxwMailboxOpen(adapter);
+    if (Unified) {
+        /* Use the admitted embedded inventory. The independent DCP platform
+         * consumes its own one-shot session arm; no G14 resource or IRQ path. */
+        status = AppleDisplayLibraryStartDevice(&adapter->Display,
+            &adapter->DxgkStartInfo, &adapter->DxgkInterface,
+            &displaySources, &displayChildren);
+        AgxwWriteAdmissionTrace(adapter, AGXW_ADMISSION_DISPLAY_START,
+            adapter->Display.StartTelemetry.stage, status, displaySources,
+            displayChildren, adapter->Display.Started ? 1u : 0u,
+            AGXW_DIAG_PERSIST_LIFECYCLE);
+        if (NT_SUCCESS(status) &&
+            (displaySources != APPLE_DISPLAY_VIDPN_SOURCE_COUNT ||
+             displayChildren != APPLE_DISPLAY_CHILD_COUNT))
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (NT_SUCCESS(status)) {
+            adapter->DisplayStarted = TRUE;
+            status = AgxwStartDisplayFlip(adapter);
+        }
+        if (!NT_SUCCESS(status)) {
+            /* Firmware and POST may already be visible. Keep all owners and
+             * backing; do not call G14 rollback or publish a partial adapter. */
+            (VOID)InterlockedExchange(&adapter->SubmitStopping, 1);
+            AgxwLifecycleRecordStartFailure(adapter, status);
+            return status;
+        }
+    }
     adapter->Started = TRUE;
     (VOID)InterlockedExchange(&adapter->LifecycleRestartStage,
                               AGXW_LIFECYCLE_RESTART_LIVE);
@@ -1454,9 +1498,8 @@ static NTSTATUS AgxwG17RenderStart(PAGXW_ADAPTER adapter,
      * item from here on, outside every DDI and DeviceLock, so the first
      * submit's JOB_OPEN takes it instead of allocating under the lock. */
     AgxwG17SessionStartPrewarm(adapter);
-    /* Render-only: Basic Display keeps scanout. */
-    *NumberOfVideoPresentSources = 0;
-    *NumberOfChildren = 0;
+    *NumberOfVideoPresentSources = Unified ? displaySources : 0;
+    *NumberOfChildren = Unified ? displayChildren : 0;
     return STATUS_SUCCESS;
 }
 
@@ -1499,7 +1542,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
     if (AgxwReadStartMode(adapter->PhysicalDeviceObject) == AGXW_START_MODE_FULL) {
         BOOLEAN unified = FALSE;
         NTSTATUS unifiedStatus = AgxwJ813UnifiedPreflight(adapter, DxgkInterface, &unified);
-        if (unified || !NT_SUCCESS(unifiedStatus)) return unifiedStatus;
+        if (!NT_SUCCESS(unifiedStatus)) return unifiedStatus;
+        if (unified) return AgxwG17BackendStart(adapter, DxgkStartInfo, DxgkInterface,
+            NumberOfVideoPresentSources, NumberOfChildren, TRUE);
     }
     /* J813 G17 boot probe: entirely its own path, with its own one-shot arm
      * and once-per-boot marker, before any lifecycle or dxgkrnl state is
@@ -1512,9 +1557,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
      * stage, no rollback (G17 memory is firmware-visible until reboot). */
     if (AgxwReadStartMode(adapter->PhysicalDeviceObject) ==
         AGXW_START_MODE_G17_RENDER) {
-        return AgxwG17RenderStart(adapter, DxgkStartInfo, DxgkInterface,
+        return AgxwG17BackendStart(adapter, DxgkStartInfo, DxgkInterface,
                                   NumberOfVideoPresentSources,
-                                  NumberOfChildren);
+                                  NumberOfChildren, FALSE);
     }
 
     if (AgxwClaimStartDeviceMarker()) {
@@ -2523,16 +2568,129 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
     return STATUS_SUCCESS;
 }
 
+/* Unified J813 owns a one-boot retained firmware epoch. This transaction has
+ * no G14 sleep/finalize path and never frees firmware-visible memory. */
+static NTSTATUS AgxwJ813StopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
+    D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId, PDXGK_DISPLAY_INFORMATION DisplayInfo)
+{
+    NTSTATUS status = STATUS_DEVICE_BUSY;
+    int lifecycleResult;
+    if (!AgxwIsJ813UnifiedOwner(Adapter) || Adapter->G17Session == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        (ReleasePost && (DisplayInfo == NULL || TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID)))
+        return STATUS_INVALID_DEVICE_STATE;
+    if (InterlockedCompareExchange(&Adapter->J813UnifiedStopBusy, 1, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+    if (Adapter->J813UnifiedStopStage == 5u) {
+        status = ReleasePost ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+        goto Done;
+    }
+    status = AgxwCloseAndDrainSubmissions(Adapter);
+    if (!NT_SUCCESS(status)) goto Done;
+    if (Adapter->J813UnifiedStopStage == 0u) {
+        /* Keep the normal service pump alive while accepted work retires. */
+        for (ULONG attempt = 0; attempt < AGXW_SUBMIT_DRAIN_POLLS; attempt++) {
+            BOOLEAN ready;
+            LARGE_INTEGER delay;
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            ready = AgxwG17RenderCpuAccessReadyLocked(Adapter);
+            if (ready) {
+                lifecycleResult = agxw_lifecycle_begin_stop(&Adapter->Lifecycle);
+                ready = lifecycleResult == AGXW_LIFECYCLE_OK;
+                if (ready) {
+                    /* Paging/CPU producers also see this under DeviceLock. */
+                    Adapter->Stopping = TRUE;
+                    Adapter->J813UnifiedStopStage = 1u;
+                }
+            }
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+            if (ready) break;
+            delay.QuadPart = -10000LL * AGXW_SUBMIT_DRAIN_POLL_MS;
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+        if (Adapter->J813UnifiedStopStage == 0u) {
+            status = STATUS_DEVICE_BUSY; goto Done;
+        }
+    } else if (Adapter->Lifecycle.phase == AGXW_LIFECYCLE_STOP_FAILED_CLOSED) {
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        lifecycleResult = agxw_lifecycle_begin_stop(&Adapter->Lifecycle);
+        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        if (lifecycleResult != AGXW_LIFECYCLE_OK) {
+            status = STATUS_INVALID_DEVICE_STATE; goto Done;
+        }
+    }
+    if (Adapter->J813UnifiedStopStage == 1u) {
+        status = AgxwQuiesceDisplayFlip(Adapter);
+        if (!NT_SUCCESS(status)) goto Failed;
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        (VOID)agxw_lifecycle_advance_stop(&Adapter->Lifecycle,
+                                         AGXW_LIFECYCLE_BOUNDARY_DISPLAY_QUIESCED);
+        Adapter->J813UnifiedStopStage = 2u;
+        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+    }
+    if (Adapter->J813UnifiedStopStage == 2u) {
+        if (!AgxwG17SessionPrewarmQuiesce(Adapter) ||
+            !AgxwCompletionCloseDeferredForPnpSleep(Adapter)) {
+            status = STATUS_DEVICE_BUSY; goto Failed;
+        }
+        Adapter->J813UnifiedStopStage = 3u;
+    }
+    if (Adapter->J813UnifiedStopStage == 3u) {
+        if (!NT_SUCCESS(AgxwG17SessionStopRetained(Adapter))) {
+            status = STATUS_DEVICE_BUSY; goto Failed;
+        }
+        Adapter->J813UnifiedStopStage = 4u;
+    }
+    status = ReleasePost
+        ? AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
+              &Adapter->Display, TargetId, DisplayInfo)
+        : AppleDisplayLibraryStopDevice(&Adapter->Display);
+    if (!NT_SUCCESS(status)) goto Failed;
+    if (ReleasePost && (DisplayInfo->Width == 0 || DisplayInfo->Height == 0 ||
+                       DisplayInfo->Pitch == 0 || DisplayInfo->PhysicAddress.QuadPart == 0)) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Failed;
+    }
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    lifecycleResult = agxw_lifecycle_stop_retained_owner(&Adapter->Lifecycle);
+    if (lifecycleResult == AGXW_LIFECYCLE_OK) {
+        Adapter->Started = FALSE;
+        Adapter->DisplayStarted = FALSE;
+        Adapter->FirmwareBooted = FALSE;
+        Adapter->PnpRetainedStop = TRUE;
+        Adapter->J813UnifiedStopStage = 5u;
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    status = lifecycleResult == AGXW_LIFECYCLE_OK ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
+    if (!NT_SUCCESS(status)) goto Failed;
+    goto Done;
+Failed:
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    (VOID)agxw_lifecycle_stop_fail_closed(&Adapter->Lifecycle, (int32_t)status);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+Done:
+    (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)status);
+    (VOID)InterlockedExchange(&Adapter->J813UnifiedStopBusy, 0);
+    return status;
+}
+
 _Use_decl_annotations_
 static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     NTSTATUS status;
 
-    /* G14 rollback cannot stop the unified G17 firmware or free its leases.
-     * Its all-queue plus DCP release transaction is a separate prerequisite. */
     if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL)
-        return STATUS_NOT_SUPPORTED;
+        return AgxwJ813StopUnified(adapter, FALSE, 0, NULL);
     status = AgxwCloseAndDrainSubmissions(adapter);
     if (!NT_SUCCESS(status))
         return status;
@@ -2581,6 +2739,10 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
             return status;
         }
     }
+    /* Neither stopped ASC readback nor POST release grants reclamation of
+     * this one-boot G17/DCP epoch. Preserve all storage through reboot. */
+    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL)
+        return STATUS_PNP_REBOOT_REQUIRED;
     {
         NTSTATUS status = AgxwFinalizePnpRetainedStop(adapter);
 
@@ -4799,6 +4961,8 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
         return STATUS_NOT_SUPPORTED;
     /* A retained session is not a display release. Never return SUCCESS with
      * unfilled DisplayInfo or route this firmware through G14 rollback. */
+    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL)
+        return AgxwJ813StopUnified(adapter, TRUE, TargetId, DisplayInfo);
     if (AgxwUsesG17Backend(adapter))
         return STATUS_NOT_SUPPORTED;
     status = AgxwCloseAndDrainSubmissions(adapter);

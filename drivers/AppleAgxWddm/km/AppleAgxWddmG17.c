@@ -748,7 +748,7 @@ static NTSTATUS AgxwG17ConsumeArm(PAGXW_ADAPTER Adapter)
  * AgxwG17RenderArm ('G17R') before touching hardware, so a boot-time start
  * without it fails closed and Basic Display keeps the screen. */
 #define AGXW_G17_RENDER_ARM_VALUE_NAME L"AgxwG17RenderArm"
-NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter)
+static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER Adapter, PCWSTR Name, ULONG Expected)
 {
     HANDLE key = NULL;
     UNICODE_STRING name;
@@ -758,15 +758,15 @@ NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter)
 
     if (Adapter == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (!AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, AGXW_G17_RENDER_ARM_VALUE_NAME,
+    if (!AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, Name,
                                 &value) ||
-        value != AGXW_START_MODE_G17_RENDER_REGISTRY)
+        value != Expected)
         return AGXW_G17_STATUS_NOT_ARMED;
     status = IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
                                      KEY_ALL_ACCESS, &key);
     if (!NT_SUCCESS(status))
         return AGXW_G17_STATUS_ARM_STUCK;
-    RtlInitUnicodeString(&name, AGXW_G17_RENDER_ARM_VALUE_NAME);
+    RtlInitUnicodeString(&name, Name);
     status = ZwDeleteValueKey(key, &name);
     if (NT_SUCCESS(status))
         status = ZwFlushKey(key);
@@ -776,6 +776,19 @@ NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter)
         status = AGXW_G17_STATUS_ARM_STUCK;
     ZwClose(key);
     return NT_SUCCESS(status) ? STATUS_SUCCESS : AGXW_G17_STATUS_ARM_STUCK;
+}
+
+NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter)
+{
+    return AgxwG17ConsumeStartArm(Adapter, AGXW_G17_RENDER_ARM_VALUE_NAME,
+                                   AGXW_START_MODE_G17_RENDER_REGISTRY);
+}
+
+NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
+{
+    if (!AgxwIsJ813UnifiedOwner(Adapter))
+        return STATUS_INVALID_DEVICE_STATE;
+    return AgxwG17ConsumeStartArm(Adapter, L"AgxwJ813UnifiedArm", 0x4a313355u); /* J13U */
 }
 
 /* ---- First render job: arming and input -------------------------------------------- */
@@ -1372,6 +1385,15 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
     return p != NULL ? &p->boot : NULL;
+}
+
+NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
+{
+    if (!AgxwIsJ813UnifiedOwner(Adapter) || !Adapter->Stopping ||
+        Adapter->J813UnifiedStopStage != 3u || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    return agxw_g17_boot_stop_retained(AgxwG17SessionBoot(Adapter)) == 0
+        ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
 }
 
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter)

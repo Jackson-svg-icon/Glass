@@ -170,6 +170,18 @@ int agxw_lifecycle_stop_retained(struct agxw_lifecycle_state *state)
     return AGXW_LIFECYCLE_OK;
 }
 
+int agxw_lifecycle_stop_retained_owner(struct agxw_lifecycle_state *state)
+{
+    if (!agxw_lifecycle_valid(state))
+        return AGXW_LIFECYCLE_ERR_ARGUMENT;
+    if (state->phase != AGXW_LIFECYCLE_STOPPING ||
+        state->stop_boundary != AGXW_LIFECYCLE_BOUNDARY_DISPLAY_QUIESCED)
+        return AGXW_LIFECYCLE_ERR_STATE;
+    state->phase = AGXW_LIFECYCLE_RETAINED;
+    state->last_status = 0;
+    return AGXW_LIFECYCLE_OK;
+}
+
 int agxw_lifecycle_begin_finalize(struct agxw_lifecycle_state *state)
 {
     if (!agxw_lifecycle_valid(state))

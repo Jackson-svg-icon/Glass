@@ -3778,6 +3778,8 @@ typedef struct _AGXW_ADAPTER {
     /* Immutable single-PDO snapshot, published only after both GPU/DCP admission. */
     struct agxw_j813_inventory J813UnifiedResources;
     BOOLEAN J813UnifiedResourcesReady;
+    volatile LONG J813UnifiedStopBusy;
+    ULONG J813UnifiedStopStage; /* monotonic, firmware/pool remain retained */
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
@@ -4082,7 +4084,7 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5b600 for the v144 G17 GET_PARAMS record;
  * -> 0x5b688 for the v145 never-fail paging, SINGLE_PAGE and paging
  *    telemetry fields (0.19.17.0). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b7f8u,
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b800u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4470,6 +4472,7 @@ VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter);
 /* Consume the one-shot AgxwG17RenderArm; anything but STATUS_SUCCESS means
  * the start must fail closed before touching hardware. */
 NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter);
 
 /* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmG17Render.c) ------------ */
 /* Backend identity is separate from presentation mode: FULL retains its
@@ -4497,6 +4500,7 @@ struct agxw_g17_job;
 struct agxw_g17_job_ops;
 /* Session accessors (AppleAgxWddmG17.c). NULL outside G17_RENDER. */
 struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops);
@@ -5092,6 +5096,8 @@ NTSTATUS AgxwExecuteCddPresentResident(
     _In_ BOOLEAN ColorFill);
 ULONG AgxwDescribeDisplayAllocationRefusal(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 
 BOOLEAN AgxwReferenceDisplayAllocation(
     _In_ PAGXW_ADAPTER Adapter,

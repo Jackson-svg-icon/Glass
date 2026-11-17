@@ -6868,8 +6868,10 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                     (LONG)execute_status);
             }
         }
-        if (NT_SUCCESS(execute_status)) {
-            /* The comment above is right that "the real fix is a real flip",
+        if (NT_SUCCESS(execute_status) && (!Adapter->G17PrimaryWriteContract || referenced)) {
+            /* A standard primary-to-shadow copy has no display lease and
+             * must not publish its CPU-readable destination to DCP.
+             * The comment above is right that "the real fix is a real flip",
              * and this is where to ask for one.  A blt present does not change
              * the primary address, so dxgkrnl calls
              * DxgkDdiSetVidPnSourceAddress only at mode set (measured

@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Existing unified integration: actual startup -> queue/POST ownership -> retained stop.
+OS, GPU/DCP startup/retirement effects modeled; production sequencing/lifecycle/ASC
+stop code compiled. No firmware or Windows claim. Create-only artifact directory.
+"""
+import argparse,hashlib,json,pathlib,re,subprocess
+R=pathlib.Path(__file__).resolve().parents[2];H=pathlib.Path(__file__).resolve().parent
+
+def pin(p):
+ b=p.read_bytes();return {'sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b)}
+def fn(t,n):
+ m=re.search(r'(?m)^(?:static )?[^\n]*\b'+n+r'\(',t);assert m,n
+ return t[m.start():t.index('\n}\n',m.start())+3]
+def main():
+ a=argparse.ArgumentParser();a.add_argument('--out',type=pathlib.Path,required=True);x=a.parse_args();o=x.out.resolve();o.mkdir(parents=True,exist_ok=False);(o/'cases').mkdir()
+ c=R/'drivers/AppleAgxWddm/core';k=R/'drivers/AppleAgxWddm/km';inputs=[H/'transaction-e2e.c',H/'transaction-run.py',H/'START-STOP-FAILURES.md',k/'AppleAgxWddm.c',k/'AppleAgxWddmG17.c',c/'agxw_g17_boot.c',c/'agxw_lifecycle.c',c/'agxw_lifecycle.h',c/'agxw_g17_boot.h']
+ before={str(p):pin(p) for p in inputs}
+ (o/'transaction-kmd.inc').write_text('\n'.join(fn((k/'AppleAgxWddm.c').read_text(),n) for n in ['AgxwG17BackendStart','AgxwJ813StopUnified']))
+ (o/'transaction-platform.inc').write_text(fn((k/'AppleAgxWddmG17.c').read_text(),'AgxwG17SessionStopRetained'))
+ (o/'transaction-boot.inc').write_text('\n'.join(fn((c/'agxw_g17_boot.c').read_text(),n) for n in ['cpu_stop_all','agxw_g17_boot_stop_retained']))
+ cc=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve();before[str(cc)]=pin(cc)
+ cmd=[str(cc),'-std=c17','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-g','-I'+str(c),'-I'+str(o),'-I'+str(R/'drivers/AppleAgxGpu/cores/agx-uat-core'),'-MMD','-MF',str(o/'dependencies.d'),'-o',str(o/'workflow'),str(H/'transaction-e2e.c'),str(c/'agxw_lifecycle.c')]
+ for name,argv in [('build',cmd),('workflow',[str(o/'workflow'),str(o/'cases')])]:
+  p=subprocess.run(argv,capture_output=True,text=True);(o/(name+'.log')).write_text(p.stdout+p.stderr);assert p.returncode==0,(name,p.stderr[-2000:])
+ result=json.loads((o/'workflow.log').read_text());assert result['result']=='PASS'
+ # Three concrete omission regressions; each compiles the same actual bodies
+ # and must fail the full startup/POST/retained-stop workflow above.
+ mutants=[]
+ for name,file,old,new,witness in [
+  ('skip-caps','transaction-kmd.inc','status = AgxwStartDisplayFlip(adapter);','status = STATUS_SUCCESS;','partial startup never publishes'),
+  ('skip-queue-proof','transaction-kmd.inc','ready = AgxwG17RenderCpuAccessReadyLocked(Adapter);','ready = TRUE;','pending queue keeps service alive'),
+  ('skip-asc-readback','transaction-boot.inc','if ((control & 0x30u) == 0u && (status & 0x23u) == 0x22u)','if ((control & 0x30u) == 0u && (status & 0u) == 0u)','bad ASC readback retains')]:
+  d=o/name;d.mkdir();(d/'cases').mkdir()
+  for inc in o.glob('transaction-*.inc'):(d/inc.name).write_bytes(inc.read_bytes())
+  text=(d/file).read_text();assert text.count(old)==1; (d/file).write_text(text.replace(old,new,1))
+  argv=[v.replace(str(o/'workflow'),str(d/'workflow')).replace('-I'+str(o),'-I'+str(d)).replace(str(o/'dependencies.d'),str(d/'dependencies.d')) for v in cmd]
+  p=subprocess.run(argv,capture_output=True,text=True);(d/'build.log').write_text(p.stdout+p.stderr);assert p.returncode==0,(name,p.stderr)
+  p=subprocess.run([str(d/'workflow'),str(d/'cases')],capture_output=True,text=True);(d/'workflow.log').write_text(p.stdout+p.stderr);assert p.returncode!=0 and witness in p.stderr,name
+  mutants.append({'name':name,'exit':p.returncode,'witness':witness})
+ for dep in (o/'dependencies.d').read_text().replace(chr(92)+chr(10),' ').split()[1:]:
+  p=pathlib.Path(dep)
+  if p.is_file() and not p.is_relative_to(o):before[str(p.resolve())]=pin(p)
+ result['mutants']=mutants
+ assert all(pin(pathlib.Path(p))==v for p,v in before.items())
+ result.update(command=cmd,inputs=before,cases=len(list((o/'cases').glob('*.json'))),hardware_qualified=False,full_enabled=False,limits=['Windows and firmware startup/queue/DCP effects modeled; actual KMD transaction, lifecycle and ASC stop/readback compiled.','Lower actual queue retirement and DCP/DART workflows are separate existing artifacts; this integration does not replace them.'],artifacts={str(p.relative_to(o)):pin(p) for p in o.rglob('*') if p.is_file()})
+ (o/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({k:result[k] for k in ['result','checks','cases','hardware_qualified','full_enabled']}))
+if __name__=='__main__':main()
