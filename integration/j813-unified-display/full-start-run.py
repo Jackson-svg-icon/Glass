@@ -41,7 +41,7 @@ def main():
     inputs = [H / 'full-start-e2e.c', H / 'full-start-run.py', H / 'decode-admission-v2.py', H / 'FULL-NO-PRODUCER-FAILURES.md',
               k / 'AppleAgxWddm.c', k / 'AppleAgxWddm.h', k / 'AppleAgxWddmG17.c', k / 'AppleAgxWddmJ813.c',
               k / 'AppleAgxWddmG17Render.c', k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmSubmit.c',
-              c / 'agxw_j813_admission.h', c / 'agxw_lifecycle.c', k / '../build-macos.sh',
+              c / 'agxw_j813_admission.h', c / 'agxw_j813_noprod.h', c / 'agxw_lifecycle.c', k / '../build-macos.sh',
               c / 'agxw_lifecycle.h', c / 'agxw_g17_boot.h', d / 'AppleDisplayJ813Platform.c',
               d / 'AppleDisplayJ813SessionCore.h']
     cores = sorted(p for p in c.glob('agxw_j813_*.c') if p.name != 'agxw_j813_resources.c')
@@ -77,6 +77,9 @@ def main():
     preflight = body(j813, 'AgxwJ813UnifiedPreflight')
     start_flip = body(disp, 'AgxwStartDisplayFlip')
     backend = fn(main_c, 'AgxwG17BackendStart')
+    # Q2: every assignment to J813NoGpuProducer in km/*.c, by file (one expected: the preflight).
+    writers = {p.name: len(re.findall(r'J813NoGpuProducer\s*=[^=]', p.read_text())) for p in sorted(k.glob('*.c'))}
+    writers = {n: v for n, v in writers.items() if v}
     checks = {
         'the gate runs before any job open, rebind, compute check, write set or publish':
             all(gate_at < submit.index(n) for n in later) and len(later) >= 3,
@@ -88,9 +91,10 @@ def main():
         'every km job call sits in a function reached only from the submit path':
             all(fnames <= allowed for fnames in job_calls.values()),
         'J813NoGpuProducer has one writer, the preflight, setting it TRUE':
-            sum(len(re.findall(r'J813NoGpuProducer\s*=[^=]', p.read_text())) for p in k.glob('*.c')) == 1 and
+            writers == {'AppleAgxWddmJ813.c': 1} and
             'J813NoGpuProducer = TRUE;' in preflight,
-        'the native build compiles the admission core': 'core/agxw_j813_admission.c' in (k / '../build-macos.sh').read_text(),
+        'the native build compiles the admission core and the gate it links against':
+            all(f'core/agxw_j813_{n}.c' in (k / '../build-macos.sh').read_text() for n in ('admission', 'noprod')),
         'the preflight records V1 (unchanged layout) and V2':
             'AgxwJ813UnifiedAdmissionV1' in preflight and 'AgxwJ813UnifiedAdmissionV2' in preflight and
             'ULONG magic, version, bytes, blocked;' in preflight,
@@ -134,6 +138,7 @@ def main():
     v2 = json.loads(p.stdout)
     assert (v2['mode'], v2['blocked_before'], v2['blocked_after'], v2['refusal']) == ('full-no-producer', 7, 0, 'admitted')
     assert v2['unified_arm_seen'] == '0x4a313355' and v2['resource_count'] == 16
+    assert v2['gpu_gate_version'] == '0x4e503031 (NP01)', v2['gpu_gate_version']
 
     mutants = []
     for name, file, old, new, witness in [
@@ -183,7 +188,7 @@ def main():
     mutants.append({'name': 'core-admit-unarmed', 'exit': p.returncode, 'witness': 'unarmed'})
 
     assert all(pin(pathlib.Path(p)) == v for p, v in before.items()), 'an input changed during the run'
-    result.update(mutants=mutants, source_checks=checks, command=cmd, inputs=before,
+    result.update(mutants=mutants, source_checks=checks, no_gpu_producer_writers=writers, command=cmd, inputs=before,
                   cases=len(list((o / 'cases').glob('*.json'))), hardware_qualified=False,
                   limits=['OS, registry, firmware and display effects modeled; the start, arm consumption, gate and '
                           'admission core are the actual bodies.',

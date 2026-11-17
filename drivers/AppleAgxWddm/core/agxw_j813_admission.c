@@ -2,6 +2,7 @@
 /* Stage E: per-blocker admission of the J813 unified FULL start with no GPU
  * producer. See agxw_j813_admission.h and FULL-NO-PRODUCER-FAILURES.md. */
 #include "agxw_j813_admission.h"
+#include "agxw_j813_noprod.h"
 #include <string.h>
 
 /* The display core's SessionArms[] (AppleDisplayJ813Platform.c), by value:
@@ -39,18 +40,26 @@ uint32_t agxw_j813_admit_primary(uint32_t mode, uint32_t *reason)
 /* Blocker 2 (GPU lease). Admitted only as "no GPU producer for the boot": the
  * caller fixes that state before the start and the submit gate refuses every
  * render submit and GPU-write declaration (FP14-FP17). Fail-closed by
- * construction: the decision must call the gate's own export from
- * core/agxw_j813_noprod.c and record its version, so a build without the gate
- * does not link. Until that gate is in this tree the lease is NOT admitted. */
-uint32_t agxw_j813_admit_gpu_lease(uint32_t mode, uint32_t *reason)
+ * construction: the decision calls the gate's own export from
+ * core/agxw_j813_noprod.c, so a build without the gate does not link, and
+ * admits only that gate's expected version, which it records (V2
+ * gpu_gate_version). */
+uint32_t agxw_j813_admit_gpu_lease(uint32_t mode, uint32_t *reason, uint32_t *gate_version)
 {
+    *gate_version = 0;
     if (mode != AGXW_J813_MODE_FULL_NO_PRODUCER)
     {
         *reason = AGXW_J813_REASON_NOT_IN_MODE;
         return 0;
     }
-    *reason = AGXW_J813_REASON_GPU_GATE_MISSING;
-    return 0;
+    *gate_version = agxw_j813_np_gate_version();
+    if (*gate_version != AGXW_J813_NP_GATE_VERSION)
+    {
+        *reason = AGXW_J813_REASON_GPU_GATE_MISSING;
+        return 0;
+    }
+    *reason = AGXW_J813_REASON_GPU_NO_PRODUCER;
+    return 1;
 }
 
 /* Blocker 4 (cadence). Not closed: admitted as a stated limit, the nominal
@@ -84,7 +93,7 @@ uint32_t agxw_j813_admit(const struct agxw_j813_arms *in, struct agxw_j813_admis
     out->blocked_after = 0;
     if (!agxw_j813_admit_primary(candidate, &out->reason[0]))
         out->blocked_after |= AGXW_J813_BLOCK_PRIMARY;
-    if (!agxw_j813_admit_gpu_lease(candidate, &out->reason[1]))
+    if (!agxw_j813_admit_gpu_lease(candidate, &out->reason[1], &out->gpu_gate_version))
         out->blocked_after |= AGXW_J813_BLOCK_GPU_LEASE;
     if (!agxw_j813_admit_cadence(candidate, &out->reason[2]))
         out->blocked_after |= AGXW_J813_BLOCK_CADENCE;
@@ -112,6 +121,7 @@ void agxw_j813_admission_v2_fill(const struct agxw_j813_admission *a, int32_t st
         out->blocked_after = a->blocked_after;
         out->refusal = a->refusal;
         memcpy(out->reason, a->reason, sizeof(out->reason));
+        out->gpu_gate_version = a->gpu_gate_version;
     }
     else
     {

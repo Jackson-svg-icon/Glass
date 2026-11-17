@@ -43,9 +43,9 @@ enum agxw_j813_refusal {
 enum agxw_j813_reason {
     AGXW_J813_REASON_NOT_IN_MODE = 1,           /* refused: not the full-no-producer mode */
     AGXW_J813_REASON_PRIMARY_STANDARD_CPU = 0x10, /* admitted: standard CPU-visible primary only */
-    AGXW_J813_REASON_GPU_NO_PRODUCER = 0x20,    /* admitted: no GPU producer for the boot;
-                                                 * bits 8-31 carry the linked gate's version */
-    AGXW_J813_REASON_GPU_GATE_MISSING = 0x21,   /* refused: the no-producer gate is not in this build */
+    AGXW_J813_REASON_GPU_NO_PRODUCER = 0x20,    /* admitted: no GPU producer for the boot; the
+                                                 * linked gate's version is in gpu_gate_version */
+    AGXW_J813_REASON_GPU_GATE_MISSING = 0x21,   /* refused: the gate's version is not the expected one */
     AGXW_J813_REASON_CADENCE_NOMINAL_LIMIT = 0x30 /* admitted as a stated limit: nominal timer cadence */
 };
 
@@ -60,6 +60,8 @@ struct agxw_j813_admission {
     uint32_t blocked_after;  /* blockers not admitted */
     uint32_t refusal;        /* enum agxw_j813_refusal, 0 when admitted */
     uint32_t reason[3];      /* primary, GPU lease, cadence */
+    uint32_t gpu_gate_version; /* agxw_j813_np_gate_version() as the GPU-lease decision read it
+                                * (0 when the decision ran outside the mode) */
 };
 
 /* The display core's accepted session-arm values (AppleDisplayJ813Platform.c
@@ -67,7 +69,7 @@ struct agxw_j813_admission {
 int agxw_j813_dcp_session_arm_accepted(uint32_t value);
 
 uint32_t agxw_j813_admit_primary(uint32_t mode, uint32_t *reason);
-uint32_t agxw_j813_admit_gpu_lease(uint32_t mode, uint32_t *reason);
+uint32_t agxw_j813_admit_gpu_lease(uint32_t mode, uint32_t *reason, uint32_t *gate_version);
 uint32_t agxw_j813_admit_cadence(uint32_t mode, uint32_t *reason);
 uint32_t agxw_j813_admit(const struct agxw_j813_arms *in, struct agxw_j813_admission *out);
 
@@ -88,6 +90,7 @@ struct agxw_j813_admission_v2 {
     uint32_t unified_arm_seen;     /* value read, not consumed */
     uint32_t dcp_session_arm_seen; /* value read, not consumed */
     uint32_t resource_count;
+    uint32_t gpu_gate_version; /* the gate version blocker 2's decision recorded ('NP01') */
 };
 void agxw_j813_admission_v2_fill(const struct agxw_j813_admission *a, int32_t status,
                                  uint32_t resource_count, const struct agxw_j813_arms *in,

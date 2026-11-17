@@ -1,6 +1,7 @@
 /* Actual Mu publisher -> AML resources -> actual KMD admission -> embedded
  * backend setter. OS/ADT/registry effects only are modeled; no hardware. */
 #include "shim.h"
+#include "agxw_j813_noprod.h"
 static uint32_t chip=0x8142,board=0x24;
 static bool missing,ram_overlap;
 static uint64_t base[6]={0x20000000000ULL,0x20000100000ULL,0x20000200000ULL,
@@ -94,18 +95,19 @@ int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i
  struct agxw_j813_admission_v2 v2;assert(reg_writes2==1&&record2_size==sizeof(v2)&&reg_deletes==0);memcpy(&v2,record2,sizeof(v2));v2_out=v2;
  assert(v2.magic==AGXW_J813_ADMISSION_V2_MAGIC&&v2.version==2u&&v2.bytes==sizeof(v2)&&v2.blocked_before==7u&&v2.status==((LONG*)record)[4]);
  assert(v2.unified_arm_seen==(bad?0u:arm_unified)&&v2.dcp_session_arm_seen==(bad||!parameters_key?0u:arm_dcp));
- /* Until the no-producer gate is linked, blocker 2 is "gate missing": an
-    armed start is refused with only the GPU lease blocked; nothing sets
-    J813NoGpuProducer. Any other arm state refuses with all three blocked. */
+ /* With the no-producer gate linked, the two arms admit the full start with
+    no GPU producer: success, J813NoGpuProducer set, every blocker admitted
+    with its reason and the gate's version. Any other arm state refuses with
+    all three blocked and leaves J813NoGpuProducer clear. */
  const bool full_arms=armed&&arm_unified==AGXW_J813_UNIFIED_ARM&&parameters_key&&arm_dcp==0x44313342u;
- assert(!adapter.J813NoGpuProducer&&v2.mode==AGXW_J813_MODE_NONE);
+ assert(adapter.J813NoGpuProducer==full_arms&&v2.mode==(full_arms?AGXW_J813_MODE_FULL_NO_PRODUCER:AGXW_J813_MODE_NONE));
  if(bad)assert(v2.refusal==AGXW_J813_REFUSE_RESOURCES&&v2.blocked_after==7u&&((ULONG*)record)[3]==7);
- else if(full_arms)assert(v2.refusal==AGXW_J813_REFUSE_BLOCKER&&v2.blocked_after==AGXW_J813_BLOCK_GPU_LEASE&&((ULONG*)record)[3]==AGXW_J813_BLOCK_GPU_LEASE&&
-  v2.reason[0]==AGXW_J813_REASON_PRIMARY_STANDARD_CPU&&v2.reason[1]==AGXW_J813_REASON_GPU_GATE_MISSING&&v2.reason[2]==AGXW_J813_REASON_CADENCE_NOMINAL_LIMIT);
+ else if(full_arms)assert(v2.refusal==0u&&v2.blocked_after==0u&&((ULONG*)record)[3]==0u&&v2.gpu_gate_version==AGXW_J813_NP_GATE_VERSION&&
+  v2.reason[0]==AGXW_J813_REASON_PRIMARY_STANDARD_CPU&&v2.reason[1]==AGXW_J813_REASON_GPU_NO_PRODUCER&&v2.reason[2]==AGXW_J813_REASON_CADENCE_NOMINAL_LIMIT);
  else assert(v2.blocked_after==7u&&((ULONG*)record)[3]==7&&v2.reason[0]==AGXW_J813_REASON_NOT_IN_MODE&&v2.reason[1]==AGXW_J813_REASON_NOT_IN_MODE&&v2.reason[2]==AGXW_J813_REASON_NOT_IN_MODE&&
-  v2.refusal==(!armed?AGXW_J813_REFUSE_NOT_ARMED:arm_unified!=AGXW_J813_UNIFIED_ARM?AGXW_J813_REFUSE_UNKNOWN_MODE:AGXW_J813_REFUSE_DCP_ARM));
+  v2.gpu_gate_version==0u&&v2.refusal==(!armed?AGXW_J813_REFUSE_NOT_ARMED:arm_unified!=AGXW_J813_UNIFIED_ARM?AGXW_J813_REFUSE_UNKNOWN_MODE:AGXW_J813_REFUSE_DCP_ARM));
  if(bad){assert(r==STATUS_DEVICE_CONFIGURATION_ERROR&&!adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==NULL);}
- else {assert(r==STATUS_NOT_SUPPORTED&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
+ else {assert(r==(full_arms?STATUS_SUCCESS:STATUS_NOT_SUPPORTED)&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
  assert(adapter.J813UnifiedResourcesReady);
  if(!strcmp(c,"unified")){
   static const struct agxw_hardware_profile j813={.id=AGXW_PROFILE_J813},g14={.id=AGXW_PROFILE_G14};
