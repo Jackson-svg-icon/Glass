@@ -6,6 +6,7 @@
  * only read here; the start consumes them. */
 #include "AppleAgxWddm.h"
 #include "agxw_j813_resources.h"
+#include "agxw_g17_boot.h"
 #include "agxw_j813_admission.h"
 
 /* Read-only: a DWORD under the driver key's Parameters subkey (where the
@@ -232,4 +233,38 @@ Done:
     }
     /* Unarmed, unknown mode or a blocker not admitted: refuse as before. */
     return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
+}
+
+/* Stage E, section C (FULL-NO-PRODUCER-FAILURES.md FP15-FP17): the
+ * no-GPU-producer gate. AgxwG17RenderSubmitLocked calls it first, under
+ * DeviceLock, before any job open, hand-off rebind, compute check, write set
+ * or publish, so in the state no job, pending entry or G17 fence exists for a
+ * refused submit. STATUS_NOT_SUPPORTED is internal: AgxwSubmitCommandVirtual-
+ * Inner returns STATUS_INVALID_PARAMETER for every failure, the DDI's only
+ * legal rejection; dxgkrnl then puts the device in error and treats the
+ * SubmissionFenceId as completed after the earlier packets. The byte
+ * offsets agxw_j813_np_classify reads are asserted in AppleAgxWddmG17Render.c. */
+NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                  const struct agxw_submit_private *Private, uint32_t PrivateBytes,
+                                  UINT SubmissionFenceId)
+{
+    uint32_t declares_writes = 0u;
+    uint32_t kind;
+
+    if (!Adapter->J813NoGpuProducer)
+        return STATUS_SUCCESS;
+    kind = agxw_j813_np_classify(Cmdbuf, CmdbufSize, (const uint8_t *)Private, PrivateBytes,
+                                 &declares_writes);
+    /* Range-checked against the array itself: any kind out of range is "other". */
+    if (kind >= sizeof(Adapter->J813NoProducerRefused) / sizeof(Adapter->J813NoProducerRefused[0]))
+        kind = AGXW_J813_NP_OTHER;
+    (VOID)InterlockedIncrement(&Adapter->J813NoProducerRefused[kind]);
+    if (declares_writes != 0u)
+        (VOID)InterlockedIncrement(&Adapter->J813NoProducerRefused[AGXW_J813_NP_GPU_WRITE]);
+    /* status = kind, where = kind | declares-writes flag (agxw_g17_boot.h),
+     * detail = command bytes << 32 | fence. Counts and sizes only. */
+    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_NO_PRODUCER, (LONG)kind,
+                         kind | (declares_writes != 0u ? AGXW_J813_NP_WHERE_DECLARES_WRITES : 0u),
+                         ((ULONGLONG)CmdbufSize << 32) | SubmissionFenceId);
+    return STATUS_NOT_SUPPORTED;
 }

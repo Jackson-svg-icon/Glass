@@ -56,6 +56,7 @@ def main():
     p=R/'drivers/AppleAgxWddm/core/agxw_j813_resources.c';bind(p);compiled.append(str(p))
     # Stage E: the preflight's per-blocker admission.
     p=R/'drivers/AppleAgxWddm/core/agxw_j813_admission.c';bind(p);compiled.append(str(p))
+    p=R/'drivers/AppleAgxWddm/core/agxw_j813_noprod.c';bind(p);compiled.append(str(p))
     includes={str(HERE),str(out)}
     for p in (R/'drivers').rglob('*.h'):
         includes.add(str(p.parent))

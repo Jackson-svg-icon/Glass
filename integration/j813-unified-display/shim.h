@@ -89,12 +89,17 @@ typedef struct {ULONG Count;struct {CM_PARTIAL_RESOURCE_LIST PartialResourceList
 typedef struct {CM_RESOURCE_LIST *TranslatedResourceList;} DXGK_DEVICE_INFO;
 typedef struct {ULONG Size;void *DeviceHandle;NTSTATUS(*DxgkCbGetDeviceInformation)(void*,DXGK_DEVICE_INFO*);} DXGKRNL_INTERFACE;
 typedef struct {BOOLEAN Started,EmbeddedResourceInventoryReady;void *PhysicalDeviceObject;} APPLE_DISPLAY_DEVICE,*PAPPLE_DISPLAY_DEVICE;
+/* Stage E no-producer gate (AppleAgxWddmJ813.c): compiled here, not run. */
+#include "agxw_j813_admission.h"
+typedef uint32_t UINT; typedef uint64_t ULONGLONG;
+struct agxw_submit_private;
+static inline LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 typedef struct {
  void *PhysicalDeviceObject; APPLE_DISPLAY_DEVICE Display;
+ BOOLEAN J813NoGpuProducer; volatile LONG J813NoProducerRefused[AGXW_J813_NP_KINDS];
  BOOLEAN Started, HardwarePrepared, FirmwareBooted, J813UnifiedResourcesReady;
  void *G17Session; int StartMode; const struct agxw_hardware_profile *HardwareProfile;
  struct agxw_j813_inventory J813UnifiedResources;
- BOOLEAN J813NoGpuProducer; /* stage E: set only by an admitted preflight */
 } AGXW_ADAPTER,*PAGXW_ADAPTER;
 int KeGetCurrentIrql(void); int AppleDisplayJ813OwnerActive(void);
 void RtlInitUnicodeString(UNICODE_STRING*,const WCHAR*);
@@ -128,4 +133,5 @@ PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(void);void ExFreePool(void*);
 int AgxwReadStartMode(void*);
 NTSTATUS AppleDisplayLibrarySetJ813ResourceInventory(PAPPLE_DISPLAY_DEVICE,const struct asi_j813_range*,SIZE_T);
 NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER,const DXGKRNL_INTERFACE*,PBOOLEAN);
+static inline void AgxwG17RenderJournal(PAGXW_ADAPTER a,USHORT d,USHORT r,LONG s,ULONG w,ULONGLONG x){(void)a;(void)d;(void)r;(void)s;(void)w;(void)x;}
 #endif

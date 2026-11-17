@@ -1801,6 +1801,18 @@ completed:
                                                              : STATUS_INVALID_PARAMETER;
 }
 
+/* Stage E: the layouts agxw_j813_np_classify (core/agxw_j813_noprod.c)
+ * reads as bytes, tied to the real structs. */
+_Static_assert(sizeof(struct ntasi_kmd_uapi_cmd_header) == 8u &&
+                   offsetof(struct ntasi_kmd_uapi_cmd_header, cmd_type) == 0u,
+               "agxw_j813_np_classify reads cmd_type as the first u16 of 8 bytes");
+_Static_assert(NTASI_KMD_UAPI_CMD_RENDER == 0 && NTASI_KMD_UAPI_CMD_COMPUTE == 1,
+               "agxw_j813_np_classify command types");
+_Static_assert(AGXW_SUBMIT_PRIVATE_VERSION_V6 == 6u &&
+                   sizeof(struct agxw_submit_private_v6) == 32u &&
+                   offsetof(struct agxw_submit_private_v6, primary_write_range_count) == 28u,
+               "agxw_j813_np_classify v6 write declaration layout");
+
 _Use_decl_annotations_
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                    uint32_t VmId, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
@@ -1821,6 +1833,13 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     if (st == NULL || Context == NULL || Cmdbuf == NULL || ArmPoll == NULL || VmId == 0u ||
         VmId >= AGXW_VM_CONTEXT_COUNT)
         return STATUS_INVALID_DEVICE_STATE;
+    /* Stage E (FULL-NO-PRODUCER-FAILURES.md FP15): in the no-GPU-producer
+     * state every submit stops here, before any job open, rebind, compute
+     * check, write set or publish below. */
+    status = AgxwJ813NoProducerRefuse(Adapter, Cmdbuf, CmdbufSize, Private, PrivateBytes,
+                                      SubmissionFenceId);
+    if (!NT_SUCCESS(status))
+        return status;
     vm = &st->Vm[VmId];
     where = AGXW_G17R_WHERE(VmId, vm->Context, Context->ContextId);
     if (InterlockedCompareExchange(&st->Lost, 0, 0) != 0)
