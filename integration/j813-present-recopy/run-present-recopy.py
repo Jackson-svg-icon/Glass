@@ -30,6 +30,26 @@ FILL = ("    status = AgxwStandardSnapshotFillLocked(\n"
 QUEUE_PENDING = ("        (InterlockedCompareExchange(\n"
                  "             &Adapter->DisplayPendingPresent.InUse, 0, 0) == 0 &&\n"
                  "         AgxwDisplayHasReadyFlip(Adapter));\n")
+# Ruling 8 (b): the completion drain's cookie latch back on the CONTENT_PROMISED
+# flag test, whatever condition the driver line puts there. On a tree whose
+# latch already is that test the mutant equals the code and is reported so.
+LATCH_SET = ("                (VOID)InterlockedExchange64(\n"
+             "                    &Adapter->DisplayFlipDisplayedAddress,\n"
+             "                    Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);\n")
+FLAG_TEST = ("            if (((ULONG)InterlockedCompareExchange(\n"
+             "                     &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &\n"
+             "                 AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u) {\n")
+
+
+def latch_on_flag_test(disp):
+    assert disp.count(LATCH_SET) == 1, ('latch site', disp.count(LATCH_SET))
+    i = disp.index(LATCH_SET)
+    j = disp.rindex('\n            if (', 0, i) + 1
+    k = disp.index(') {\n', j) + 4
+    assert k <= i, 'the latch is not directly under an if'
+    return disp[:j] + FLAG_TEST + disp[k:]
+
+
 MUTANTS = [
     # The refill takes a slot that is NOT retired: in steady state that is the one on screen.
     ('copy-into-current', [(RETIRED, "        if (retired != 0u) {\n            continue;\n        }\n"
@@ -43,8 +63,11 @@ MUTANTS = [
                                                                 "            break;\n        }"))]),
     # The slot is presented without the copy (the stale bytes the DCP must catch).
     ('present-without-copy', [(FILL, "    status = STATUS_SUCCESS;\n")]),
+    ('latch-on-flag-test', [(latch_on_flag_test, None)]),
 ]
-CASES = ['cookie-flip', 'cookie-blt', 'fresh-each-present', 'record-counts', 'hold-both-busy', 'first-into-slot0', 'quiesce-race', 'stuck-swap']
+CASES = ['h1-modeset-01', 'h1-modeset-05', 'modeset-missing-01', 'modeset-missing-05', 'null-allocation-set',
+         'cookie-modechange', 'h1-sequence', 'cookie-flip', 'cookie-blt', 'fresh-each-present', 'record-counts', 'hold-both-busy', 'first-into-slot0', 'quiesce-race', 'stuck-swap',
+         'no-dart-per-present', 'three-buffers', 'byte-exact', 'destroyed-allocation', 'partial-copy']
 
 
 def pin(p):
@@ -89,6 +112,9 @@ def main():
     before = {str(p): pin(p) for p in inputs}
     head = subprocess.run(['git', '-C', str(build_kmd.R), 'rev-parse', 'HEAD'], capture_output=True, text=True,
                           env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')).stdout.strip()
+    # A receipt names its commit only when the tree is clean (build/ is ignored).
+    dirty = subprocess.run(['git', '-C', str(build_kmd.R), 'status', '--porcelain'], capture_output=True, text=True,
+                           env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')).stdout.splitlines()
     base = subprocess.run(['git', '-C', str(build_kmd.R), 'rev-parse', a.base], capture_output=True, text=True,
                           env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')).stdout.strip()
     runs = {}
@@ -97,18 +123,24 @@ def main():
         exe, cmds = build_kmd.build(where, rev)
         runs[label] = {'rev': rev or 'worktree', 'commands': cmds, 'cases': run_cases(exe, where)}
     mutants = []
+    disp = build_kmd.source('drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c', None)
     for name, edits in MUTANTS:
+        if build_kmd.apply_mutants(disp, edits) == disp:
+            mutants.append({'name': name, 'identical_to_code': True, 'killed': None, 'killed_by': []})
+            continue
         where = o / 'mutants' / name
         exe, _ = build_kmd.build(where, None, mutate=edits)
         res = run_cases(exe, where)
         killers = sorted(c for c, v in res.items() if v['result'] != 'PASS')
         mutants.append({'name': name, 'killed': bool(killers), 'killed_by': killers})
     runs['mutants'] = mutants
-    code_ok = all(c['result'] == 'PASS' for c in runs['code']['cases'].values()) and all(m['killed'] for m in mutants)
+    code_ok = all(c['result'] == 'PASS' for c in runs['code']['cases'].values()) and \
+        all(m['killed'] for m in mutants if not m.get('identical_to_code'))
     fails_on_base = sorted(c for c, v in runs['base']['cases'].items() if v['result'] != 'PASS')
     assert all(pin(pathlib.Path(p)) == v for p, v in before.items()), 'an input changed during the run'
     result = {
         'result': 'PASS' if code_ok else 'FAIL', 'hardware_qualified': False, 'head': head, 'base': base,
+        'tree_clean': not dirty, 'tree_dirty_paths': dirty,
         'cases_passing_on_code': sorted(c for c, v in runs['code']['cases'].items() if v['result'] == 'PASS'),
         'cases_failing_on_base': fails_on_base, 'runs': runs, 'inputs': before,
         'modelled': ['Windows kernel services, work items (run by a pump), DPC requests, DXGK callbacks',
@@ -117,9 +149,12 @@ def main():
                      'the DCP: AppleDisplay session core + simulated DCP (dcp-model.c), per-word byte check'],
     }
     (o / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
-    print(json.dumps({'result': result['result'], 'code': result['cases_passing_on_code'],
+    print(json.dumps({'result': result['result'], 'head': head, 'tree_clean': not dirty,
+                      'failing_on_code': sorted(c for c, v in runs['code']['cases'].items() if v['result'] != 'PASS'),
+                      'code': result['cases_passing_on_code'],
                       'fails_on_base': fails_on_base,
-                      'mutants': {m['name']: m['killed_by'] for m in mutants}}))
+                      'mutants': {m['name']: ('identical to code' if m.get('identical_to_code') else m['killed_by'])
+                                  for m in mutants}}))
     return 0 if code_ok else 1
 
 

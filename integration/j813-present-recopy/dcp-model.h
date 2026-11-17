@@ -18,6 +18,7 @@ uint64_t dm_current(void);
 int dm_pending(void);
 int dm_retired(uint64_t token, uint32_t *retired);
 int dm_unmap(uint64_t token);
+int dm_quiesce(void);
 void dm_counts(unsigned *maps, unsigned *unmaps, unsigned *range_invalidates, unsigned *violations);
 unsigned dm_finish(void);
 #endif

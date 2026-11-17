@@ -39,6 +39,9 @@ static struct {
     uint32_t present_seed; /* the frame the harness last wrote to the primary */
     uint32_t present_delay_us;
     uint32_t last_presented_seed[2];
+    int fail_next_fill;
+    int worker_depth;
+    unsigned dropped_events;
 } M;
 
 void KeEnterCriticalRegion(void) { M.critical++; }
@@ -71,6 +74,8 @@ void ExQueueWorkItem(PWORK_QUEUE_ITEM item, WORK_QUEUE_TYPE type)
 /* The vsync timer: armed by ExSetTimer, fired by model_tick() once per period
  * of model time, the way the high-resolution timer DPC would. */
 static unsigned model_pump(void);
+static void model_background(void);
+static unsigned model_deliver(void);
 static struct { PEXT_CALLBACK callback; PVOID context; LONGLONG period, next; int armed; unsigned fired; } MT;
 PEX_TIMER ExAllocateTimer(PEXT_CALLBACK callback, PVOID context, ULONG attributes)
 {
@@ -158,9 +163,30 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_
     LONGLONG d = interval != NULL && interval->QuadPart < 0 ? -interval->QuadPart : 10000;
     M.qpc += d;
     dm_serve((uint32_t)(d / 10));
+    /* While this thread sleeps, the system worker threads run (a drain waits
+     * for them); not from inside a work item, which would nest workers. */
+    if (M.worker_depth == 0)
+        model_background();
     return STATUS_SUCCESS;
 }
-NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(PAPPLE_DISPLAY_DEVICE Device) { (void)Device; return STATUS_SUCCESS; }
+static int model_quiesce_status = 1;
+static unsigned model_quiesce_calls;
+/* AppleDisplay.c AppleDisplayBeginScanoutQuiesce on J813 runs
+ * AppleDisplayJ813OwnerQuiesce (SessionPlatform.c): at most two polls of the
+ * scanout core's quiesce with the D590 delivery between them, else BUSY. The
+ * first poll issues the restore present; a later call polls the same one. */
+NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(PAPPLE_DISPLAY_DEVICE Device)
+{
+    (void)Device;
+    model_quiesce_calls++;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        model_quiesce_status = dm_quiesce(); /* the actual scanout core's quiesce */
+        model_deliver();
+        if (model_quiesce_status == 0)
+            return STATUS_SUCCESS;
+    }
+    return STATUS_DEVICE_BUSY;
+}
 BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF r) { (void)r; return TRUE; }
 void ExReleaseRundownProtection(PEX_RUNDOWN_REF r) { (void)r; }
 void ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF r) { (void)r; }
@@ -176,7 +202,9 @@ static unsigned model_pump(void)
         M.queue_n--;
         item->Queued = 0;
         assert(!M.lock_held && M.critical == 0);
+        M.worker_depth++;
         item->WorkerRoutine(item->Parameter);
+        M.worker_depth--;
         ran++;
     }
     return ran;
@@ -302,6 +330,13 @@ NTSTATUS AgxwStandardSnapshotFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation
     MODEL_ALLOC *a = (MODEL_ALLOC *)AllocationHandle;
     if (Slot > 1u || a == NULL || Length > a->size || Length > (SIZE_T)MS.pages * MS.page_bytes)
         return STATUS_INVALID_PARAMETER;
+    if (M.fail_next_fill) {
+        /* SF7: a source span fails mid-copy: half the bytes land, then failure. */
+        M.fail_next_fill = 0;
+        memcpy(MS.page_host[Slot][0], a->bytes, MS.page_bytes);
+        MS.seed[Slot] = 0xdeadbeefu; /* the slot now holds a torn frame */
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     model_copy((int)Slot, a, Length);
     return STATUS_SUCCESS;
 }
@@ -524,9 +559,19 @@ static unsigned model_deliver(void)
         memset(&c, 0, sizeof(c));
         c.swap_id = swap_id;
         c.status = status;
-        assert(M.callback != NULL);
-        M.callback(M.callback_context, &c);
         n++;
+        if (M.callback == NULL) { /* unregistered at the stop: consumed, dropped */
+            M.dropped_events++;
+            continue;
+        }
+        M.callback(M.callback_context, &c);
     }
     return n;
+}
+
+static void model_background(void)
+{
+    model_deliver();
+    model_pump();
+    model_tick();
 }

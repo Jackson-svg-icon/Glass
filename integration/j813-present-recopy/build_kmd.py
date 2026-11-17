@@ -84,12 +84,19 @@ def local_closure(chunks, ids):
     return [pool[i][2] for i in sorted(chosen)]
 
 
-def generate(out, rev=None, mutate=()):
-    out.mkdir(parents=True, exist_ok=True)
-    disp = source('drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c', rev)
+def apply_mutants(disp, mutate):
     for needle, replacement in mutate:
+        if callable(needle):  # a rewrite that locates its own target
+            disp = needle(disp)
+            continue
         assert disp.count(needle) == 1, ('mutant needle', needle[:60], disp.count(needle))
         disp = disp.replace(needle, replacement)
+    return disp
+
+
+def generate(out, rev=None, mutate=()):
+    out.mkdir(parents=True, exist_ok=True)
+    disp = apply_mutants(source('drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c', rev), mutate)
     hdr = source('drivers/AppleAgxWddm/km/AppleAgxWddm.h', rev)
     gpu_if = source('drivers/AppleDisplay/AppleDisplayGpuInterface.h', rev)
     adisp = source('drivers/AppleDisplay/AppleDisplay.h', rev)

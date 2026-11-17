@@ -170,6 +170,20 @@ static void case_first_into_slot0(void)
     CHECK(shown(0x54000001u) && model_current_slot() == 0, "(b) after its D590 slot 0 shows frame 1");
 }
 
+/* The J813 unified stop (AppleAgxWddm.c, J813UnifiedStopStage 1) calls the
+ * quiesce again while it returns BUSY; DCP time passes between the calls. */
+static NTSTATUS stop_flip(unsigned *calls)
+{
+    NTSTATUS st = STATUS_DEVICE_BUSY;
+    for (*calls = 0; *calls < 20u && st == STATUS_DEVICE_BUSY;) {
+        st = AgxwQuiesceDisplayFlip(A);
+        (*calls)++;
+        if (st == STATUS_DEVICE_BUSY)
+            settle(20000);
+    }
+    return st;
+}
+
 /* (c) A queued refill and the scanout quiesce: after quiesce nothing is copied or presented. */
 static void case_quiesce_race(void)
 {
@@ -180,15 +194,18 @@ static void case_quiesce_race(void)
     dm_fill(p->bytes, MS.pages, p->seed);
     M.present_seed = p->seed;
     NTSTATUS q = AgxwDisplayQueueFlipForBlt(A, p, PRIMARY); /* queued, worker not yet run */
-    unsigned before = fills(), presents = M.presents;
-    NTSTATUS st = AgxwQuiesceDisplayFlip(A);
+    unsigned before = fills(), presents = M.presents, calls = 0, maps, unmaps, ranges, violations;
+    NTSTATUS st = stop_flip(&calls);
     model_pump();
     settle(20000);
-    printf("INFO quiesce status %08x, queue status %08x, fills %u -> %u, presents %u -> %u\n",
-           (unsigned)st, (unsigned)q, before, fills(), presents, M.presents);
+    dm_counts(&maps, &unmaps, &ranges, &violations);
+    printf("INFO quiesce status %08x after %u call(s), queue status %08x, fills %u -> %u, presents %u -> %u\n",
+           (unsigned)st, calls, (unsigned)q, before, fills(), presents, M.presents);
     CHECK(fills() == before && M.presents == presents,
           "(c) after BeginScanoutQuiesce the queued refill copies nothing and presents nothing");
     CHECK(no_scanned_slot_written(), "(c) no write into a scanned slot");
+    CHECK(NT_SUCCESS(st) && unmaps == 2u && violations == 0u,
+          "(c) the stop completes with the flip queued: both slots unmapped once, no DCP violation");
 }
 
 /* (d) A swap whose D590 never comes: nothing is rewritten, nothing advances. */
@@ -253,20 +270,28 @@ static void case_cookie_blt(void)
  * promised): the cookie is the flip's PrimaryAddress, latched at the D590 of
  * the swap whose slot holds that flip's copy, never before, never on a late
  * D590 before it arrives, never on a D590 that never comes. */
-static NTSTATUS flip_at(MODEL_ALLOC *a, uint32_t seed, PHYSICAL_ADDRESS address)
+/* DxgkDdiSetVidPnSourceAddress with the given Flags.Value; a == NULL sends
+ * hAllocation NULL. */
+static NTSTATUS set_address(MODEL_ALLOC *a, uint32_t seed, PHYSICAL_ADDRESS address, UINT flags)
 {
     DXGKARG_SETVIDPNSOURCEADDRESS args;
-    dm_fill(a->bytes, MS.pages, seed);
-    a->seed = seed;
-    M.present_seed = seed;
+    if (a != NULL) {
+        dm_fill(a->bytes, MS.pages, seed);
+        a->seed = seed;
+        M.present_seed = seed;
+    }
     memset(&args, 0, sizeof(args));
     args.VidPnSourceId = 0;
     args.PrimaryAddress = address;
     args.hAllocation = a;
-    args.Flags.FlipOnNextVSync = 1; /* DWM's flip-model present */
+    args.Flags.Value = flags;
     NTSTATUS st = AgxwSetVidPnSourceAddress(A, &args);
     model_pump();
     return st;
+}
+static NTSTATUS flip_at(MODEL_ALLOC *a, uint32_t seed, PHYSICAL_ADDRESS address)
+{
+    return set_address(a, seed, address, 0x04u); /* FlipOnNextVSync: DWM's flip-model present */
 }
 static void case_cookie_flip(void)
 {
@@ -305,8 +330,312 @@ static void case_cookie_flip(void)
     CHECK(!slot_named, "no report names a snapshot slot's address");
 }
 
+/* The armed run's real order: two mode-set flips of the one primary P, then
+ * the compositor's blts into P, each re-presented by AgxwDisplayQueueFlipForBlt,
+ * with on-time, late and never-completing D590s. */
+static void case_h1_sequence(void)
+{
+    MODEL_ALLOC *p = new_primary();
+    const PHYSICAL_ADDRESS xp = {.QuadPart = 0x40000};
+    unsigned mark, shown_ok = 0, n = 0;
+    CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
+    settle(50000);
+    M.present_delay_us = 16000;
+    mark = M.reported_n;
+    NTSTATUS f1 = flip_at(p, 0x5e000001u, xp);
+    settle(40000);
+    CHECK(NT_SUCCESS(f1) && shown(0x5e000001u) && reports_since(mark, xp.QuadPart, 0),
+          "mode-set flip 1 of P: after its D590 a vsync names P's address");
+    mark = M.reported_n;
+    NTSTATUS f2 = flip_at(p, 0x5e000002u, xp);
+    settle(40000);
+    CHECK(NT_SUCCESS(f2) && shown(0x5e000002u) && M.reported_n > mark && reports_since(mark, xp.QuadPart, 1),
+          "mode-set flip 2 of P: completes; every vsync names P");
+    mark = M.reported_n;
+    static const uint32_t delays[9] = {16000, 16000, 16000, 300000, 16000, 300000, 16000, 16000, 0x7fffffffu};
+    uint32_t last_completed = 0x5e000002u;
+    for (unsigned i = 0; i < 9; i++) {
+        uint32_t seed = 0x5e000010u + i;
+        M.present_delay_us = delays[i];
+        (void)blt(p, seed);
+        settle(delays[i] > 100000u && delays[i] != 0x7fffffffu ? 350000u : 40000u);
+        if (delays[i] != 0x7fffffffu)
+            last_completed = seed;
+        n++;
+        shown_ok += shown(last_completed);
+    }
+    settle(200000);
+    CHECK(shown_ok == n, "after each blt re-present the panel shows the latest completed frame (on-time, late, never)");
+    CHECK(M.reported_n > mark && reports_since(mark, xp.QuadPart, 1),
+          "across all nine blt re-presents every vsync reports P's address: never 0, never a slot");
+    printf("INFO h1: vsyncs %u after the mode-set flips, all naming %llx\n", M.reported_n - mark,
+           (unsigned long long)xp.QuadPart);
+}
+
+/* Ruling 8: the armed run's real order with the flags dxgkrnl sends after a
+ * commit. A mode-set address set (Flags.Value `flags`: 0x01 ModeChange only,
+ * or 0x05 ModeChange|FlipOnNextVSync) of the one primary P with a real
+ * allocation, then the compositor's blt re-presents of P. Required: until the
+ * address set's D590 the vsync reports what it did before (0 here); from that
+ * D590 on, every vsync reports P, through blt re-presents with on-time, late
+ * and missing D590s and through a second address set whose D590 is late;
+ * never 0 again, never a slot; an address set to Q whose D590 never comes
+ * leaves P. */
+static int settle_until_shown(uint32_t seed, uint32_t max_us)
+{
+    for (uint32_t t = 0; t < max_us; t += 1000u) {
+        if (shown(seed))
+            return 1;
+        settle(1000);
+    }
+    return shown(seed);
+}
+static int no_slot_reported(void)
+{
+    for (unsigned i = 0; i < M.reported_n; i++)
+        for (int k = 0; k < 2; k++)
+            if ((uint64_t)M.reported[i] == MS.pa[k][0])
+                return 0;
+    return 1;
+}
+static void h1_modeset(UINT flags)
+{
+    MODEL_ALLOC *p = new_primary();
+    const PHYSICAL_ADDRESS xp = PRIMARY;
+    char what[200];
+    unsigned mark, latch, shown_ok = 0, n = 0;
+    CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
+    settle(50000);
+    /* Address set 1 of P, D590 late (100 ms): six vsyncs fall before it. */
+    M.present_delay_us = 100000;
+    mark = M.reported_n;
+    NTSTATUS s1 = set_address(p, 0x5f000001u, xp, flags);
+    settle(80000);
+    snprintf(what, sizeof(what), "address set 1 of P (flags %02x) returns SUCCESS; before its late D590 every vsync "
+             "reports 0, not P", flags);
+    CHECK(NT_SUCCESS(s1) && M.reported_n > mark && reports_since(mark, 0, 1), what);
+    int d1 = settle_until_shown(0x5f000001u, 100000);
+    latch = M.reported_n;
+    settle(40000);
+    printf("INFO flags %02x: address set 1 status %08x, D590 seen %d, vsyncs after it %u, last %llx, "
+           "zero-cookie refusals %lld\n", flags, (unsigned)s1, d1, M.reported_n - latch,
+           (unsigned long long)last_report(), (long long)A->DisplayFlipZeroCookieRefusals);
+    snprintf(what, sizeof(what), "address set 1 (flags %02x): after its D590 the panel shows it and every vsync "
+             "reports P", flags);
+    CHECK(d1 && M.reported_n > latch && reports_since(latch, xp.QuadPart, 1), what);
+    /* Address set 2 of P, D590 late (300 ms): P stays reported throughout. */
+    M.present_delay_us = 300000;
+    NTSTATUS s2 = set_address(p, 0x5f000002u, xp, flags);
+    int d2 = settle_until_shown(0x5f000002u, 400000);
+    settle(20000);
+    /* Nine blt re-presents of P: on-time, late and (last) never-completing D590s. */
+    static const uint32_t delays[9] = {16000, 16000, 300000, 16000, 16000, 300000, 16000, 16000, 0x7fffffffu};
+    uint32_t last_completed = 0x5f000002u;
+    for (unsigned i = 0; i < 9; i++) {
+        uint32_t seed = 0x5f000010u + i;
+        M.present_delay_us = delays[i];
+        (void)blt(p, seed);
+        settle(delays[i] > 100000u && delays[i] != 0x7fffffffu ? 350000u : 40000u);
+        if (delays[i] != 0x7fffffffu)
+            last_completed = seed;
+        n++;
+        shown_ok += shown(last_completed);
+    }
+    settle(200000);
+    CHECK(NT_SUCCESS(s2) && d2 && shown_ok == n,
+          "address set 2 (late D590) and nine blt re-presents: the panel shows the latest completed frame each time");
+    snprintf(what, sizeof(what), "flags %02x: from address set 1's D590 on, every vsync (%u) reports P: never 0, "
+             "never a slot", flags, M.reported_n - latch);
+    CHECK(M.reported_n > latch && reports_since(latch, xp.QuadPart, 1) && no_slot_reported(), what);
+    printf("INFO flags %02x: vsyncs after address set 1's D590 %u; reporting P %s\n", flags, M.reported_n - latch,
+           reports_since(latch, xp.QuadPart, 1) ? "all" : "NOT all");
+    if (!reports_since(latch, xp.QuadPart, 1)) {
+        unsigned zeros = 0, ps = 0, other = 0;
+        for (unsigned i = latch; i < M.reported_n; i++)
+            M.reported[i] == 0 ? zeros++ : M.reported[i] == xp.QuadPart ? ps++ : other++;
+        printf("INFO flags %02x: of those, %u report 0, %u report P, %u other\n", flags, zeros, ps, other);
+    }
+}
+static void case_h1_modeset_01(void) { h1_modeset(0x01u); }
+static void case_h1_modeset_05(void) { h1_modeset(0x05u); }
+
+/* Ruling 8: a mode-set address set whose own D590 never comes latches nothing. */
+static void modeset_missing(UINT flags)
+{
+    MODEL_ALLOC *p = new_primary(), *q = new_primary();
+    const PHYSICAL_ADDRESS xq = {.QuadPart = 0x1040000};
+    char what[200];
+    CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
+    settle(50000);
+    /* P is latched first through a flip-model present (latches today). */
+    M.present_delay_us = 16000;
+    (void)set_address(p, 0x60000001u, PRIMARY, 0x04u);
+    int d = settle_until_shown(0x60000001u, 100000);
+    settle(20000);
+    unsigned mark = M.reported_n;
+    M.present_delay_us = 0x7fffffffu;
+    NTSTATUS s = set_address(q, 0x60000002u, xq, flags);
+    settle(400000);
+    snprintf(what, sizeof(what), "address set to Q (flags %02x), D590 never: 400 ms of vsyncs keep reporting P, "
+             "never Q, never 0", flags);
+    CHECK(d && NT_SUCCESS(s) && M.reported_n > mark && reports_since(mark, PRIMARY.QuadPart, 1) && shown(0x60000001u),
+          what);
+}
+static void case_modeset_missing_01(void) { modeset_missing(0x01u); }
+static void case_modeset_missing_05(void) { modeset_missing(0x05u); }
+
+/* Ruling 8 (c): an address set with hAllocation NULL is refused and latches nothing. */
+static void case_null_allocation_set(void)
+{
+    MODEL_ALLOC *p = new_primary();
+    const PHYSICAL_ADDRESS x2 = {.QuadPart = 0x2040000};
+    CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
+    settle(50000);
+    unsigned mark = M.reported_n, presents = M.presents, f = fills();
+    NTSTATUS a1 = set_address(NULL, 0, x2, 0x01u);
+    settle(50000);
+    CHECK(a1 == STATUS_INVALID_PARAMETER && M.presents == presents && fills() == f && reports_since(mark, 0, 1),
+          "before any cookie: a NULL-allocation address set (0x01) is refused INVALID_PARAMETER, nothing presented, "
+          "every vsync still reports 0");
+    M.present_delay_us = 16000;
+    (void)set_address(p, 0x61000001u, PRIMARY, 0x04u);
+    int d = settle_until_shown(0x61000001u, 100000);
+    settle(20000);
+    mark = M.reported_n; presents = M.presents; f = fills();
+    NTSTATUS a2 = set_address(NULL, 0, x2, 0x01u);
+    NTSTATUS a3 = set_address(NULL, 0, x2, 0x05u);
+    settle(100000);
+    printf("INFO NULL-allocation address sets: %08x %08x %08x\n", (unsigned)a1, (unsigned)a2, (unsigned)a3);
+    CHECK(d && a2 == STATUS_INVALID_PARAMETER && a3 == STATUS_INVALID_PARAMETER && M.presents == presents &&
+          fills() == f && M.reported_n > mark && reports_since(mark, PRIMARY.QuadPart, 1),
+          "after P is latched: NULL-allocation address sets (0x01, 0x05) are refused, nothing presented, every vsync "
+          "still reports P");
+}
+
+/* REVIEWER (j813-unified-o1-modechange-case.patch, as sent): one ModeChange-only
+ * address set to PRIMARY with a 30 ms D590, then one blt; some vsync names PRIMARY. */
+static void case_cookie_modechange(void)
+{
+    MODEL_ALLOC *p = new_primary();
+    CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
+    settle(50000);
+    M.present_delay_us = 30000;
+    NTSTATUS st = set_address(p, 0x62000001u, PRIMARY, 0x01u);
+    settle(100000);
+    printf("INFO modechange status %08x shown %d last_report %llx reports %u\n", (unsigned)st, shown(0x62000001u),
+           (unsigned long long)last_report(), M.reported_n);
+    (void)blt(p, 0x62000002u);
+    settle(100000);
+    printf("INFO after blt shown %d last_report %llx any_primary %d\n", shown(0x62000002u),
+           (unsigned long long)last_report(), reports_since(0, PRIMARY.QuadPart, 0));
+    CHECK(reports_since(0, PRIMARY.QuadPart, 0), "REVIEWER: some vsync names the mode-set primary");
+}
+
+/* SF5 and the reviewer's rule 4: two maps, at the flip start, and no DART
+ * work per present; the stop path unmaps each slot once. */
+static void case_no_dart_per_present(void)
+{
+    unsigned maps, unmaps, ranges0, ranges, violations;
+    MODEL_ALLOC *p = new_primary();
+    dm_counts(&maps, &unmaps, &ranges0, &violations);
+    CHECK(maps == 2u && unmaps == 0u, "both slots mapped at the flip start, before any present (2 maps)");
+    for (unsigned i = 1; i <= 100; i++) {
+        (void)blt(p, 0x59000000u + i);
+        settle(20000);
+    }
+    dm_counts(&maps, &unmaps, &ranges, &violations);
+    CHECK(maps == 2u && unmaps == 0u && ranges == ranges0 && shown(0x59000064u),
+          "100 presents: still 2 maps, 0 unmaps, no range invalidate, frame 100 shown");
+    unsigned calls = 0;
+    NTSTATUS q = stop_flip(&calls);
+    dm_counts(&maps, &unmaps, &ranges, &violations);
+    unsigned after_stop = unmaps;
+    NTSTATUS q2 = AgxwQuiesceDisplayFlip(A); /* a repeated stop finds nothing left to unmap */
+    AgxwFinalizeDisplayFlip(A);
+    dm_counts(&maps, &unmaps, &ranges, &violations);
+    printf("INFO stop: quiesce %08x after %u call(s) (the J813 stop stage retries a BUSY quiesce; "
+           "the first call issues the restore present), repeat %08x, dcp current %llx, D590s dropped after "
+           "unregister %u\n", (unsigned)q, calls, (unsigned)q2, (unsigned long long)dm_current(), M.dropped_events);
+    CHECK(NT_SUCCESS(q) && after_stop == 2u && unmaps == 2u && maps == 2u,
+          "the stop path unmaps each slot exactly once (2 unmaps, still 2 maps)");
+    CHECK(dm_current() == 0 && violations == 0u, "after the stop the inherited surface is back on screen, "
+          "no DCP violation");
+}
+
+/* The coordinator's case 6 (as the fix implements it): three primaries in rotation all work. */
+static void case_three_buffers(void)
+{
+    MODEL_ALLOC *b[3] = {new_primary(), new_primary(), new_primary()};
+    const PHYSICAL_ADDRESS x[3] = {{.QuadPart = 0x40000}, {.QuadPart = 0x1040000}, {.QuadPart = 0x2040000}};
+    unsigned ok = 0;
+    for (unsigned i = 0; i < 12; i++) {
+        uint32_t seed = 0x5a000000u + i;
+        NTSTATUS st = blt_at(b[i % 3], seed, x[i % 3]);
+        settle(20000);
+        ok += NT_SUCCESS(st) && shown(seed);
+    }
+    unsigned maps, unmaps, ranges, violations;
+    dm_counts(&maps, &unmaps, &ranges, &violations);
+    CHECK(ok == 12u && maps == 2u && unmaps == 0u,
+          "three primaries presented in rotation (12 presents): each shows its buffer's current bytes, over the same 2 slots");
+}
+
+/* The coordinator's case 7: a full 2560x1664 frame, byte-exact in the slot the DCP scans. */
+static void case_byte_exact(void)
+{
+    MODEL_ALLOC *p = new_primary();
+    (void)blt(p, 0x5b000001u);
+    settle(20000);
+    int k = model_current_slot();
+    size_t length = (size_t)MS.stride * MS.height, bad = 0;
+    for (size_t off = 0; k >= 0 && off < length; off += MS.page_bytes)
+        bad += memcmp(MS.page_host[k][off / MS.page_bytes], p->bytes + off,
+                      length - off < MS.page_bytes ? length - off : MS.page_bytes) != 0;
+    CHECK(k >= 0 && bad == 0 && length == 17039360u,
+          "the scanned slot equals the primary over all 17,039,360 bytes (2560x1664x4)");
+}
+
+/* The coordinator's case 8: an allocation destroyed after its frame was shown is never read. */
+static void case_destroyed_allocation(void)
+{
+    MODEL_ALLOC *p1 = new_primary(), *p2 = new_primary();
+    (void)blt(p1, 0x5c000001u);
+    settle(20000);
+    CHECK(p1->view_refs == 0, "after the D590 the driver holds no view of the presented allocation");
+    p1->destroy_pending = TRUE; /* DxgkDdiDestroyAllocation, then the memory is gone */
+    free(p1->bytes);
+    free(p1);                   /* any later read of it is an ASan error */
+    (void)blt(p2, 0x5c000002u);
+    settle(20000);
+    CHECK(shown(0x5c000002u), "the next present (another allocation) shows its own frame; the freed one is never touched");
+}
+
+/* SF7 / STANDARD-PRIMARY item 13: a copy failing midway never reaches the panel. */
+static void case_partial_copy(void)
+{
+    MODEL_ALLOC *p = new_primary();
+    (void)blt(p, 0x5d000001u);
+    settle(20000);
+    unsigned presents = M.presents;
+    M.fail_next_fill = 1;
+    (void)blt(p, 0x5d000002u);
+    settle(20000);
+    CHECK(M.presents == presents && shown(0x5d000001u),
+          "a refill that fails mid-copy presents nothing: frame 1 stays, the torn slot is never scanned");
+    (void)blt(p, 0x5d000003u);
+    settle(20000);
+    CHECK(shown(0x5d000003u), "the next present copies in full and shows frame 3");
+}
+
 static const struct { const char *name; void (*fn)(void); } cases[] = {
     {"cookie-blt", case_cookie_blt},
+    {"h1-sequence", case_h1_sequence},
+    {"h1-modeset-01", case_h1_modeset_01},
+    {"h1-modeset-05", case_h1_modeset_05},
+    {"modeset-missing-01", case_modeset_missing_01},
+    {"modeset-missing-05", case_modeset_missing_05},
+    {"null-allocation-set", case_null_allocation_set},
+    {"cookie-modechange", case_cookie_modechange},
     {"cookie-flip", case_cookie_flip},
     {"fresh-each-present", case_fresh_each_present},
     {"record-counts", case_record_counts},
@@ -314,6 +643,11 @@ static const struct { const char *name; void (*fn)(void); } cases[] = {
     {"first-into-slot0", case_first_into_slot0},
     {"quiesce-race", case_quiesce_race},
     {"stuck-swap", case_stuck_swap},
+    {"no-dart-per-present", case_no_dart_per_present},
+    {"three-buffers", case_three_buffers},
+    {"byte-exact", case_byte_exact},
+    {"destroyed-allocation", case_destroyed_allocation},
+    {"partial-copy", case_partial_copy},
 };
 
 int main(int argc, char **argv)
@@ -324,9 +658,17 @@ int main(int argc, char **argv)
     printf("%s flip start status %08x\n", NT_SUCCESS(st) ? "PASS" : "FAIL", (unsigned)st);
     if (!NT_SUCCESS(st))
         failures++;
-    for (unsigned i = 0; NT_SUCCESS(st) && i < sizeof(cases) / sizeof(cases[0]); i++)
-        if (!strcmp(argv[1], cases[i].name))
-            cases[i].fn();
+    int known = 0;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        if (!strcmp(argv[1], cases[i].name)) {
+            known = 1;
+            if (NT_SUCCESS(st))
+                cases[i].fn();
+        }
+    if (!known) {
+        printf("FAIL no case named %s\n", argv[1]);
+        failures++;
+    }
     unsigned maps, unmaps, ranges, violations;
     dm_counts(&maps, &unmaps, &ranges, &violations);
     printf("{\"case\":\"%s\",\"result\":\"%s\",\"checks\":%u,\"failures\":%u,\"dcp_maps\":%u,\"dcp_unmaps\":%u,"

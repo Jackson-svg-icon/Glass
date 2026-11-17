@@ -134,6 +134,12 @@ int dm_unmap(uint64_t token)
     return st;
 }
 
+/* The display core's own scanout quiesce (what AppleDisplayLibraryBeginScanoutQuiesce runs). */
+int dm_quiesce(void)
+{
+    return asi_j813_external_quiesce(&dm_b, &session, &dm_owner);
+}
+
 void dm_counts(unsigned *maps, unsigned *unmaps, unsigned *range_invalidates, unsigned *violations)
 {
     *maps = dm_map_calls;

@@ -116,7 +116,8 @@ typedef struct _DXGKRNL_INTERFACE {
 } DXGKRNL_INTERFACE, *PDXGKRNL_INTERFACE;
 typedef struct { union { struct { UINT ModeChange : 1; UINT FlipImmediate : 1; UINT FlipOnNextVSync : 1;
     UINT FlipStereo : 1; UINT FlipStereoTemporaryMono : 1; UINT FlipStereoPreferRight : 1;
-    UINT IndependentFlipExclusive : 1; UINT MoveFlip : 1; UINT Reserved : 24; }; UINT Value; }; }
+    UINT SharedPrimaryTransition : 1; UINT IndependentFlipExclusive : 1; UINT MoveFlip : 1; UINT Reserved : 23; };
+    UINT Value; }; }
     DXGK_SETVIDPNSOURCEADDRESS_FLAGS;
 typedef struct { D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId; UINT PrimarySegment; PHYSICAL_ADDRESS PrimaryAddress;
     HANDLE hAllocation; UINT ContextCount; HANDLE Context[7]; DXGK_SETVIDPNSOURCEADDRESS_FLAGS Flags; UINT Duration;
