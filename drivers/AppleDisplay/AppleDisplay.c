@@ -3266,16 +3266,32 @@ C_ASSERT(ASI_DISP_SIGNAL_NOTSPECIFIED == D3DKMDT_FREQUENCY_NOTSPECIFIED);
 C_ASSERT(ASI_DISP_SIGNAL_NOTSPECIFIED == D3DKMDT_DIMENSION_NOTSPECIFIED);
 C_ASSERT(ASI_DISP_J813_DMM_PUBLISHES_EDID == 1); /* QueryDeviceDescriptor */
 
-/* J813 (failure model items 48-54): while the J813 owner is active this
- * display-only driver publishes Microsoft's KMDOD sample signal, the one
- * BasicDisplay commits with on the J813 with this same EDID. Boot 73: the
- * explicit DTD raster below got STATUS_GRAPHICS_INVALID_FREQUENCY at the
- * target pfnAddMode, so DMM never committed. The full-WDDM2 AppleAgxWddm
- * build never sees this (it does not define APPLE_DISPLAY_J813_SESSION),
- * and the J414s standalone path keeps the explicit signal (no J813 owner). */
+/* J813 (failure model items 48-54): while the J813 owner is active the
+ * standalone display-only driver publishes Microsoft's KMDOD sample signal,
+ * the one BasicDisplay commits with on the J813 with this same EDID. Boot 73:
+ * the explicit DTD raster below got STATUS_GRAPHICS_INVALID_FREQUENCY at the
+ * target pfnAddMode of that display-only driver, so DMM never committed. The
+ * J414s standalone path keeps the explicit signal (no J813 owner).
+ *
+ * The full-WDDM2 AppleAgxWddm build compiles this file too (as the embedded
+ * library, with APPLE_DISPLAY_J813_SESSION defined since 53bee1e). Full
+ * WDDM2 rejects the NOTSPECIFIED target (AppleAgxWddm 0.1.155) and accepts
+ * and commits the explicit one (0.1.221+), so there this predicate is FALSE
+ * and every site that reads it publishes or expects the explicit signal: the
+ * target add, the cofunc and rebuild matches, the pinned-shape diagnostic
+ * and the monitor census (all through AppleDisplayFillDmmSignalInfo), the
+ * target telemetry slot, and RecommendMonitorModes, which takes the 60 Hz
+ * path that adds no driver monitor mode and leaves monitor.sys's EDID mode,
+ * equal to the explicit signal field for field, as the single pair.
+ * AppleDisplayLibraryGetVSyncFrequency (DescribeAllocation) reports the same
+ * explicit raster. */
 static BOOLEAN AppleDisplayJ813DmmDisplayOnly(VOID)
 {
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
+    return FALSE;
+#else
     return AppleDisplayJ813OwnerActive();
+#endif
 }
 
 static VOID AppleDisplayJ813FillDmmSignalInfo(
