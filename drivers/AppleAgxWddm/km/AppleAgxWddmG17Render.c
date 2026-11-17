@@ -86,6 +86,18 @@ _Static_assert(sizeof(struct ntasi_kmd_uapi_cmd_header) == AGXW_G17_REFUSAL_HEAD
 _Static_assert(AGXW_G17_REFUSAL_HEADER_BYTES + AGXW_G17R_PAYLOAD_MAX <= AGXW_G17_REFUSAL_BYTES,
                "a command that reaches a job fits the refusal record");
 
+/* Stage E: the layouts agxw_j813_np_classify (core/agxw_j813_noprod.c)
+ * reads as bytes, tied to the real structs. */
+_Static_assert(sizeof(struct ntasi_kmd_uapi_cmd_header) == 8u &&
+                   offsetof(struct ntasi_kmd_uapi_cmd_header, cmd_type) == 0u,
+               "agxw_j813_np_classify reads cmd_type as the first u16 of 8 bytes");
+_Static_assert(NTASI_KMD_UAPI_CMD_RENDER == 0 && NTASI_KMD_UAPI_CMD_COMPUTE == 1,
+               "agxw_j813_np_classify command types");
+_Static_assert(AGXW_SUBMIT_PRIVATE_VERSION_V6 == 6u &&
+                   sizeof(struct agxw_submit_private_v6) == 32u &&
+                   offsetof(struct agxw_submit_private_v6, primary_write_range_count) == 28u,
+               "agxw_j813_np_classify v6 write declaration layout");
+
 typedef struct _AGXW_G17R_VM {
     uint32_t Context; /* TTBAT slot 5..62, 0 = none */
     BOOLEAN Assigned;
@@ -1800,18 +1812,6 @@ completed:
     return compute && result == AGXW_G17_JOB_ERR_UNSUPPORTED ? STATUS_NOT_SUPPORTED
                                                              : STATUS_INVALID_PARAMETER;
 }
-
-/* Stage E: the layouts agxw_j813_np_classify (core/agxw_j813_noprod.c)
- * reads as bytes, tied to the real structs. */
-_Static_assert(sizeof(struct ntasi_kmd_uapi_cmd_header) == 8u &&
-                   offsetof(struct ntasi_kmd_uapi_cmd_header, cmd_type) == 0u,
-               "agxw_j813_np_classify reads cmd_type as the first u16 of 8 bytes");
-_Static_assert(NTASI_KMD_UAPI_CMD_RENDER == 0 && NTASI_KMD_UAPI_CMD_COMPUTE == 1,
-               "agxw_j813_np_classify command types");
-_Static_assert(AGXW_SUBMIT_PRIVATE_VERSION_V6 == 6u &&
-                   sizeof(struct agxw_submit_private_v6) == 32u &&
-                   offsetof(struct agxw_submit_private_v6, primary_write_range_count) == 28u,
-               "agxw_j813_np_classify v6 write declaration layout");
 
 _Use_decl_annotations_
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
