@@ -1,12 +1,14 @@
 /* Actual blt flip queue; Windows slot/ref/service effects are modeled here.
  * This workflow makes no D590/physical scanout retirement claim. */
-typedef struct {AGXW_DISPLAY_ALLOCATION_VIEW View;PHYSICAL_ADDRESS PrimaryAddress;
+typedef struct model_flip_slot {AGXW_DISPLAY_ALLOCATION_VIEW View;PHYSICAL_ADDRESS PrimaryAddress;
  ULONG64 Generation;LONG Ready;} AGXW_DISPLAY_FLIP_SLOT,*PAGXW_DISPLAY_FLIP_SLOT;
 typedef struct {unsigned unused;} AGXW_DISPLAY_MPO_STATE,*PAGXW_DISPLAY_MPO_STATE;
 static AGXW_DISPLAY_FLIP_SLOT flip_slot;
 static bool flip_busy,flip_ref_allowed=true;
 static unsigned flip_services;
-static PAGXW_DISPLAY_FLIP_SLOT AgxwDisplayReserveFlipSlot(PAGXW_ADAPTER a){(void)a;if(flip_busy)return NULL;flip_busy=true;return &flip_slot;}
+static PAGXW_DISPLAY_FLIP_SLOT AgxwDisplayReserveFlipSlot(PAGXW_ADAPTER a){if(flip_busy)return NULL;flip_busy=true;a->DisplayFlipSlots=&flip_slot;return &flip_slot;}
+/* The modelled adapter is the J813 unified owner exactly when it holds the primary-write contract. */
+static BOOLEAN AgxwIsJ813UnifiedOwner(PAGXW_ADAPTER a){return a->G17PrimaryWriteContract;}
 static void AgxwDisplayReleaseFlipSlot(PAGXW_DISPLAY_FLIP_SLOT s){assert(s==&flip_slot);flip_busy=false;}
 static PAGXW_DISPLAY_MPO_STATE AgxwDisplayMpoStateForSlot(PAGXW_ADAPTER a,PAGXW_DISPLAY_FLIP_SLOT s){(void)a;(void)s;return NULL;}
 static bool AgxwCompletionQueueServiceDpc(PAGXW_ADAPTER a){(void)a;flip_services++;return true;}
