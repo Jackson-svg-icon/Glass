@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include "agxw_g17_graph.h"
 #include "agxw_kernel_uat.h"
+#include "agxw_kmd_wait.h"
 
 #if defined(__cplusplus)
 extern "C" {
@@ -209,10 +210,13 @@ struct agxw_g17_wait_record {
 };
 
 #define AGXW_G17_TRACE_MAGIC UINT32_C(0x42373147) /* 'G17B' */
-/* Version 2 appends `waits` (struct agxw_g17_wait_record); every version 1
- * field keeps its offset. Decoder: integration/agx-wddm-g17-boot/decode-trace-v2.c. */
-#define AGXW_G17_TRACE_VERSION 2u
+/* Version 2 appends `waits` (struct agxw_g17_wait_record); version 3 appends
+ * `kmd_waits` (struct agxw_kmd_wait_record, the KMD's stop/teardown drains,
+ * filled by the driver at unified stop). Every earlier field keeps its offset.
+ * Decoder: integration/agx-wddm-g17-boot/decode-trace-v3.c (reads v1-v3). */
+#define AGXW_G17_TRACE_VERSION 3u
 #define AGXW_G17_TRACE_V1_SIZE 784u
+#define AGXW_G17_TRACE_V2_SIZE 1024u
 #define AGXW_G17_TRACE_APP_MESSAGES 8u
 
 struct agxw_g17_role_trace {
@@ -286,12 +290,16 @@ struct agxw_g17_boot_trace {
     struct agxw_g17_role_trace role[AGXW_G17_ROLES];
     /* version 2 */
     struct agxw_g17_wait_record waits;
+    /* version 3 */
+    struct agxw_kmd_wait_record kmd_waits;
 };
 _Static_assert(offsetof(struct agxw_g17_boot_trace, waits) == AGXW_G17_TRACE_V1_SIZE,
                "trace v1 layout");
+_Static_assert(offsetof(struct agxw_g17_boot_trace, kmd_waits) == AGXW_G17_TRACE_V2_SIZE,
+               "trace v2 layout");
 _Static_assert(sizeof(struct agxw_g17_boot_trace) ==
-                   AGXW_G17_TRACE_V1_SIZE + sizeof(struct agxw_g17_wait_record),
-               "trace v2 size");
+                   AGXW_G17_TRACE_V2_SIZE + sizeof(struct agxw_kmd_wait_record),
+               "trace v3 size");
 
 struct agxw_g17_buffer_state {
     uint64_t request; /* first accepted request payload */

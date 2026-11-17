@@ -71,7 +71,8 @@
  * IndependentFlipExclusive, MoveFlip -- is an ownership or topology
  * transition that promises nothing about content. */
 #define AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED UINT32_C(0x00000006)
-#define AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS 200u
+/* Flip drains: 1 ms steps, bounded by AGXW_KMD_FLIP_DRAIN_MS (5 s) on the
+ * interrupt clock (stage B 3e; AgxwDisplayDrainZero). */
 #define AGXW_DISPLAY_FLIP_DRAIN_MS 1
 #define AGXW_DISPLAY_PUBLICATION_CLOSED ((LONG)0x80000000u)
 #define AGXW_DISPLAY_PUBLICATION_COUNT_MASK ((LONG)0x7fffffffu)
@@ -699,10 +700,30 @@ DirectFailure:
     return status;
 }
 
+/* Stage B 3e: wait until (*Value & Mask) == 0, at most 5 s of interrupt time
+ * in 1 ms steps; the test runs before every expiry check. PASSIVE only.
+ * TRUE when it drained. Shared by the five flip drains; it does not touch
+ * the 40 ms flip wait (ASI_J813_FLIP_WAIT_US). */
+static BOOLEAN AgxwDisplayDrainZero(PAGXW_ADAPTER Adapter, volatile LONG *Value, LONG Mask)
+{
+    struct agxw_kmd_wait wait;
+
+    AgxwKmdWaitBegin(&wait, AGXW_KMD_WAIT_FLIP_DRAIN, AGXW_KMD_FLIP_DRAIN_MS,
+                     AGXW_DISPLAY_FLIP_DRAIN_MS);
+    for (;;) {
+        if ((InterlockedCompareExchange(Value, 0, 0) & Mask) == 0) {
+            AgxwKmdWaitDone(Adapter, &wait);
+            return TRUE;
+        }
+        if (!AgxwKmdWaitStep(Adapter, &wait,
+                             -(LONGLONG)AGXW_DISPLAY_FLIP_DRAIN_MS * 10000))
+            return FALSE;
+    }
+}
+
 NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 {
     NTSTATUS status = STATUS_SUCCESS;
-    ULONG attempt;
     ULONG index;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -727,42 +748,15 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
                               (LONG)AGXW_FLIP_POISON_STOP);
-    for (attempt = 0u; attempt < AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS;
-         attempt++) {
-        if ((InterlockedCompareExchange(
-                 &Adapter->DisplayFlipPublicationGate, 0, 0) &
-             AGXW_DISPLAY_PUBLICATION_COUNT_MASK) == 0) {
-            break;
-        }
-        {
-            LARGE_INTEGER interval;
-
-            interval.QuadPart =
-                -(LONGLONG)AGXW_DISPLAY_FLIP_DRAIN_MS * 10000;
-            (VOID)KeDelayExecutionThread(
-                KernelMode, FALSE, &interval);
-        }
-    }
-    if (attempt == AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS) {
+    if (!AgxwDisplayDrainZero(Adapter, &Adapter->DisplayFlipPublicationGate,
+                              AGXW_DISPLAY_PUBLICATION_COUNT_MASK)) {
         return STATUS_DEVICE_BUSY;
     }
 
     /* A child-D0 transaction may own the immutable slot snapshot while Stop
      * closes publication.  It observes Stopping/Poisoned and leaves the gate
      * closed; wait for that ownership to drain before releasing any slot. */
-    for (attempt = 0u; attempt < AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS;
-         attempt++) {
-        LARGE_INTEGER interval;
-
-        if (InterlockedCompareExchange(
-                &Adapter->DisplayPowerWakeTransition, 0, 0) == 0) {
-            break;
-        }
-        interval.QuadPart =
-            -(LONGLONG)AGXW_DISPLAY_FLIP_DRAIN_MS * 10000;
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
-    }
-    if (attempt == AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS) {
+    if (!AgxwDisplayDrainZero(Adapter, &Adapter->DisplayPowerWakeTransition, -1)) {
         return STATUS_DEVICE_BUSY;
     }
 
@@ -776,22 +770,7 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             return status;
         }
     }
-    for (attempt = 0u; attempt < AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS;
-         attempt++) {
-        if (InterlockedCompareExchange(
-                &Adapter->DisplayFlipWorkQueued, 0, 0) == 0) {
-            break;
-        }
-        {
-            LARGE_INTEGER interval;
-
-            interval.QuadPart =
-                -(LONGLONG)AGXW_DISPLAY_FLIP_DRAIN_MS * 10000;
-            (VOID)KeDelayExecutionThread(
-                KernelMode, FALSE, &interval);
-        }
-    }
-    if (attempt == AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS) {
+    if (!AgxwDisplayDrainZero(Adapter, &Adapter->DisplayFlipWorkQueued, -1)) {
         return STATUS_DEVICE_BUSY;
     }
 
@@ -3228,8 +3207,6 @@ VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
 NTSTATUS AgxwBeginDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter)
 {
-    ULONG attempt;
-
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -3248,23 +3225,14 @@ NTSTATUS AgxwBeginDisplayPowerWakeTransition(
             &Adapter->DisplayPowerWakeTransition, 0);
         return STATUS_DEVICE_NOT_READY;
     }
-    for (attempt = 0u; attempt < AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS;
-         attempt++) {
-        LARGE_INTEGER interval;
-
-        if (InterlockedCompareExchange(
-                &Adapter->DisplayFlipWorkQueued, 0, 0) == 0) {
-            if (Adapter->Stopping || InterlockedCompareExchange(
-                    &Adapter->DisplayFlipPoisoned, 0, 0) != 0) {
-                (VOID)InterlockedExchange(
-                    &Adapter->DisplayPowerWakeTransition, 0);
-                return STATUS_DEVICE_NOT_READY;
-            }
-            return STATUS_SUCCESS;
+    if (AgxwDisplayDrainZero(Adapter, &Adapter->DisplayFlipWorkQueued, -1)) {
+        if (Adapter->Stopping || InterlockedCompareExchange(
+                &Adapter->DisplayFlipPoisoned, 0, 0) != 0) {
+            (VOID)InterlockedExchange(
+                &Adapter->DisplayPowerWakeTransition, 0);
+            return STATUS_DEVICE_NOT_READY;
         }
-        interval.QuadPart =
-            -(LONGLONG)AGXW_DISPLAY_FLIP_DRAIN_MS * 10000;
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        return STATUS_SUCCESS;
     }
     (VOID)InterlockedExchange(&Adapter->DisplayPowerWakeTransition, 0);
     KeMemoryBarrier();
@@ -3276,7 +3244,7 @@ NTSTATUS AgxwEndDisplayPowerWakeTransition(
     _Inout_ PAGXW_ADAPTER Adapter, BOOLEAN PromoteNewest)
 {
     LONG publicationState = 0;
-    ULONG attempt;
+    BOOLEAN drained;
 
     if (Adapter == NULL || InterlockedCompareExchange(
             &Adapter->DisplayPowerWakeTransition, 0, 0) == 0) {
@@ -3302,21 +3270,9 @@ NTSTATUS AgxwEndDisplayPowerWakeTransition(
             KeMemoryBarrier();
             return STATUS_DEVICE_BUSY;
         }
-        for (attempt = 0u;
-             attempt < AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS; attempt++) {
-            LARGE_INTEGER interval;
-
-            if ((InterlockedCompareExchange(
-                     &Adapter->DisplayFlipPublicationGate, 0, 0) &
-                 AGXW_DISPLAY_PUBLICATION_COUNT_MASK) == 0) {
-                break;
-            }
-            interval.QuadPart =
-                -(LONGLONG)AGXW_DISPLAY_FLIP_DRAIN_MS * 10000;
-            (VOID)KeDelayExecutionThread(
-                KernelMode, FALSE, &interval);
-        }
-        if (attempt == AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS ||
+        drained = AgxwDisplayDrainZero(Adapter, &Adapter->DisplayFlipPublicationGate,
+                                       AGXW_DISPLAY_PUBLICATION_COUNT_MASK);
+        if (!drained ||
             InterlockedCompareExchange(
                 &Adapter->DisplayFlipWorkQueued, 0, 0) != 0) {
             /* Keep publication closed if a producer failed to drain: clearing

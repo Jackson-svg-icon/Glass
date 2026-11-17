@@ -2332,7 +2332,7 @@ fail_closed:
 static NTSTATUS AgxwCloseAndDrainSubmissions(PAGXW_ADAPTER Adapter)
 {
     BOOLEAN failClosedRetry;
-    LONG polls;
+    struct agxw_kmd_wait wait;
     LONG remaining;
 
     if (Adapter == NULL)
@@ -2348,15 +2348,16 @@ static NTSTATUS AgxwCloseAndDrainSubmissions(PAGXW_ADAPTER Adapter)
     KeLeaveCriticalRegion();
     (VOID)InterlockedExchange(&Adapter->SubmitStopping, 1);
     KeMemoryBarrier();
-    for (polls = 0;
-         polls < AGXW_SUBMIT_DRAIN_POLLS &&
-             InterlockedCompareExchange(
-                 &Adapter->SubmitInFlight, 0, 0) != 0;
-         polls++) {
-        LARGE_INTEGER interval;
-
-        interval.QuadPart = -10000LL * AGXW_SUBMIT_DRAIN_POLL_MS;
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    /* Stage B 3b: 10 s on the interrupt clock, 5 ms steps. */
+    AgxwKmdWaitBegin(&wait, AGXW_KMD_WAIT_SUBMIT_DRAIN, AGXW_KMD_SUBMIT_DRAIN_MS,
+                     AGXW_SUBMIT_DRAIN_POLL_MS);
+    for (;;) {
+        if (InterlockedCompareExchange(&Adapter->SubmitInFlight, 0, 0) == 0) {
+            AgxwKmdWaitDone(Adapter, &wait);
+            break;
+        }
+        if (!AgxwKmdWaitStep(Adapter, &wait, -10000LL * AGXW_SUBMIT_DRAIN_POLL_MS))
+            break;
     }
     remaining = InterlockedCompareExchange(
         &Adapter->SubmitInFlight, 0, 0);
@@ -2575,6 +2576,7 @@ static NTSTATUS AgxwJ813StopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
 {
     NTSTATUS status = STATUS_DEVICE_BUSY;
     int lifecycleResult;
+    struct agxw_kmd_wait wait;
     if (!AgxwIsJ813UnifiedOwner(Adapter) || Adapter->G17Session == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
         (ReleasePost && (DisplayInfo == NULL || TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID)))
@@ -2588,10 +2590,13 @@ static NTSTATUS AgxwJ813StopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
     status = AgxwCloseAndDrainSubmissions(Adapter);
     if (!NT_SUCCESS(status)) goto Done;
     if (Adapter->J813UnifiedStopStage == 0u) {
-        /* Keep the normal service pump alive while accepted work retires. */
-        for (ULONG attempt = 0; attempt < AGXW_SUBMIT_DRAIN_POLLS; attempt++) {
+        /* Keep the normal service pump alive while accepted work retires.
+         * Stage B 3a: 10 s on the interrupt clock, 5 ms steps, DeviceLock
+         * held only for each test, never across the sleep. */
+        AgxwKmdWaitBegin(&wait, AGXW_KMD_WAIT_STOP_RETIRE, AGXW_KMD_STOP_RETIRE_MS,
+                         AGXW_SUBMIT_DRAIN_POLL_MS);
+        for (;;) {
             BOOLEAN ready;
-            LARGE_INTEGER delay;
             KeEnterCriticalRegion();
             ExAcquirePushLockExclusive(&Adapter->DeviceLock);
             ready = AgxwG17RenderCpuAccessReadyLocked(Adapter);
@@ -2606,9 +2611,12 @@ static NTSTATUS AgxwJ813StopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
             }
             ExReleasePushLockExclusive(&Adapter->DeviceLock);
             KeLeaveCriticalRegion();
-            if (ready) break;
-            delay.QuadPart = -10000LL * AGXW_SUBMIT_DRAIN_POLL_MS;
-            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            if (ready) {
+                AgxwKmdWaitDone(Adapter, &wait);
+                break;
+            }
+            if (!AgxwKmdWaitStep(Adapter, &wait, -10000LL * AGXW_SUBMIT_DRAIN_POLL_MS))
+                break;
         }
         if (Adapter->J813UnifiedStopStage == 0u) {
             status = STATUS_DEVICE_BUSY; goto Done;
@@ -2678,6 +2686,8 @@ Failed:
     ExReleasePushLockExclusive(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
 Done:
+    /* Stage B: every stop attempt leaves its measured drains in the trace. */
+    AgxwG17PersistKmdWaits(Adapter);
     (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)status);
     (VOID)InterlockedExchange(&Adapter->J813UnifiedStopBusy, 0);
     return status;

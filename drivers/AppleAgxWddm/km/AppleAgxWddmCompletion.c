@@ -27,7 +27,7 @@
  * 5ms mean / 10ms worst-case to every GPU completion -- 30% of a 60Hz frame,
  * and more than a whole frame at 120Hz. */
 #define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (2ll * AGXW_100NS_PER_MS)
-#define AGXW_COMPLETION_WORK_QUIESCE_POLL_LIMIT 2000u
+/* Stage B 3d: the bound is AGXW_KMD_COMPLETION_QUIESCE_MS (50 s), measured. */
 #define AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS (-10000ll)
 #define AGXW_COMPLETION_QUIESCE_FIXED_POINT_PASSES 8u
 #define AGXW_LEGACY_DRAIN_ACTIVE 0x1L
@@ -1416,14 +1416,13 @@ static VOID AgxwCompletionCancelTimerProducers(PAGXW_ADAPTER Adapter)
 
 static BOOLEAN AgxwCompletionWaitHardwarePollWorker(PAGXW_ADAPTER Adapter)
 {
-    uint32_t attempt;
+    struct agxw_kmd_wait wait;
 
     if (Adapter == NULL)
         return FALSE;
-    for (attempt = 0u;
-         attempt < AGXW_COMPLETION_WORK_QUIESCE_POLL_LIMIT; attempt++) {
-        LARGE_INTEGER delay;
-
+    /* Stage B 3d: 50 s on the interrupt clock, 1 ms steps. */
+    AgxwKmdWaitBegin(&wait, AGXW_KMD_WAIT_POLL_WORKER, AGXW_KMD_COMPLETION_QUIESCE_MS, 1u);
+    for (;;) {
         if (InterlockedCompareExchange(
                 &Adapter->HardwareCompletionPollWorkQueued, 0, 0) == 0 &&
             InterlockedCompareExchange(
@@ -1431,12 +1430,13 @@ static BOOLEAN AgxwCompletionWaitHardwarePollWorker(PAGXW_ADAPTER Adapter)
         {
             (void)InterlockedExchange(
                 &Adapter->HardwareCompletionPollWorkFollowup, 0);
+            AgxwKmdWaitDone(Adapter, &wait);
             return TRUE;
         }
         if (KeGetCurrentIrql() != PASSIVE_LEVEL)
             break;
-        delay.QuadPart = AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS;
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (!AgxwKmdWaitStep(Adapter, &wait, AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS))
+            break;
     }
     if (InterlockedCompareExchange(
             &Adapter->HardwareCompletionPollWorkQueued, 0, 0) == 0 &&
@@ -1451,13 +1451,13 @@ static BOOLEAN AgxwCompletionWaitHardwarePollWorker(PAGXW_ADAPTER Adapter)
 
 static BOOLEAN AgxwCompletionWaitSchedulerDpc(PAGXW_ADAPTER Adapter)
 {
-    uint32_t attempt;
+    struct agxw_kmd_wait wait;
 
     if (Adapter == NULL)
         return FALSE;
-    for (attempt = 0u;
-         attempt < AGXW_COMPLETION_WORK_QUIESCE_POLL_LIMIT; attempt++) {
-        LARGE_INTEGER delay;
+    /* Stage B 3d: 50 s on the interrupt clock, 1 ms steps. */
+    AgxwKmdWaitBegin(&wait, AGXW_KMD_WAIT_SCHEDULER_DPC, AGXW_KMD_COMPLETION_QUIESCE_MS, 1u);
+    for (;;) {
 
         /* Generation equality detects a QueueDpc request which has been
          * published but whose callback has not entered yet.  The callback's
@@ -1468,12 +1468,14 @@ static BOOLEAN AgxwCompletionWaitSchedulerDpc(PAGXW_ADAPTER Adapter)
             InterlockedCompareExchange(
                 &Adapter->SchedulerDpcRequestGeneration, 0, 0) ==
             InterlockedCompareExchange(
-                &Adapter->SchedulerDpcAckGeneration, 0, 0))
+                &Adapter->SchedulerDpcAckGeneration, 0, 0)) {
+            AgxwKmdWaitDone(Adapter, &wait);
             return TRUE;
+        }
         if (KeGetCurrentIrql() != PASSIVE_LEVEL)
             break;
-        delay.QuadPart = AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS;
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (!AgxwKmdWaitStep(Adapter, &wait, AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS))
+            break;
     }
     return InterlockedCompareExchange(
                &Adapter->SchedulerDpcActive, 0, 0) == 0 &&

@@ -140,3 +140,7 @@ W5. Elapsed time lost or misplaced: trace version 2 appends the wait record
     decode-trace-v2.c, which also reads version 1 traces.
 W6. CNTFRQ other than 24 MHz is admitted: refused at ADMIT before any MMIO
     write, detail 0xC0F0... | frequency.
+W7. (group 3) The KMD's stop/teardown drains lost from the evidence:
+    trace version 3 appends kmd_waits (struct agxw_kmd_wait_record), filled
+    by the driver at every unified stop attempt; decode-trace-v3.c reads
+    versions 1-3 (run.py decodes v3, a v2-shaped and a v1-shaped prefix).

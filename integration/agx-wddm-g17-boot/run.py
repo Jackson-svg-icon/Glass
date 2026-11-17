@@ -20,6 +20,7 @@ PINNED_TRANSCRIPT_SHA256 = "e747849544885efec26d14074cba30594b1b56fe39c2dbd9331a
 PINNED_TRACE_V1_SHA256 = "853749f413947dc4f7ce7c0ae8b9f916e9589e6d07f307f6ad0e2d1f57ba1742"
 TRACE_V1_SIZE = 784
 TRACE_V2_SIZE = 1024
+TRACE_V3_SIZE = 1184  # stage B group 3: + struct agxw_kmd_wait_record
 TIMESTAMP_OFFSET = 216  # offsetof(struct agxw_g17_boot_trace, timestamp), uint64
 
 
@@ -43,7 +44,8 @@ def main():
     core = ROOT / "drivers/AppleAgxWddm/core"
     uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
     sources = [HERE / "replay.c", HERE / "run.py", HERE / "FAILURE-MODEL.md",
-               HERE / "decode-trace-v2.c",
+               HERE / "decode-trace-v2.c", HERE / "decode-trace-v3.c",
+               core / "agxw_kmd_wait.h",
                core / "agxw_g17_boot.c", core / "agxw_g17_boot.h", core / "agxw_g17_graph.c",
                core / "agxw_g17_graph.h", core / "agxw_g17_generated.h", core / "agxw_kernel_uat.c",
                core / "agxw_kernel_uat.h", uat / "agx_uat.c", uat / "agx_uat.h"]
@@ -83,8 +85,8 @@ def main():
         assert doorbells == EXPECTED_DOORBELLS, f"doorbells {doorbells}"
         trace = (out / "trace.bin").read_bytes()
         magic, version, size, stage, failed = struct.unpack_from("<5I", trace)
-        assert (magic, version, size, failed) == (0x42373147, 2, len(trace), 0), "trace header"
-        assert size == TRACE_V2_SIZE, "trace v2 size"
+        assert (magic, version, size, failed) == (0x42373147, 3, len(trace), 0), "trace header"
+        assert size == TRACE_V3_SIZE, "trace v3 size"
         assert stage == 20, "trace stage is not RUNNING"
         report["trace"] = {"bytes": len(trace), "sha256": sha(out / "trace.bin"), "stage": stage}
         report["transcript"] = {"messages": len(transcript),
@@ -107,21 +109,26 @@ def main():
             hashlib.sha256(bytes(timed)).hexdigest() == PINNED_TRACE_V1_SHA256
         report["stage_b_early"] = same
         assert all(same.values()), f"stage B early-arrival comparison {same}"
-        # The version 2 decoder (new file name; decode-trace.c is unchanged)
-        # reads version 1 and version 2 traces.
+        # The version 3 decoder (new file name; decode-trace.c and
+        # decode-trace-v2.c are unchanged) reads version 1, 2 and 3 traces.
         build_decoder = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", core, "-I", uat,
-                         HERE / "decode-trace-v2.c", "-o", out / "decode-trace-v2"]
+                         HERE / "decode-trace-v3.c", "-o", out / "decode-trace-v3"]
         assert run(build_decoder, "build-decoder.log") == 0, "decoder build failed"
         (out / "trace-v1.bin").write_bytes(prefix)
+        v2 = bytearray(trace[:TRACE_V2_SIZE])
+        struct.pack_into("<II", v2, 4, 2, TRACE_V2_SIZE)
+        (out / "trace-v2.bin").write_bytes(bytes(v2))
         decoded = {}
-        for name in ("trace.bin", "trace-count.bin", "trace-v1.bin"):
-            rc = run([out / "decode-trace-v2", out / name], name + ".json.log")
+        for name in ("trace.bin", "trace-count.bin", "trace-v1.bin", "trace-v2.bin"):
+            rc = run([out / "decode-trace-v3", out / name], name + ".json.log")
             text = (out / (name + ".json.log")).read_text()
             assert rc == 0, f"decoder refused {name}"
             (out / (name.replace(".bin", "") + ".json")).write_text(text)
             decoded[name] = json.loads(text)
         assert decoded["trace-v1.bin"]["version"] == 1 and "waits" not in decoded["trace-v1.bin"]
-        assert decoded["trace.bin"]["version"] == 2
+        assert decoded["trace-v2.bin"]["version"] == 2 and "kmd_waits" not in decoded["trace-v2.bin"]
+        assert decoded["trace-v2.bin"]["waits"] == decoded["trace.bin"]["waits"]
+        assert decoded["trace.bin"]["version"] == 3 and "kmd_waits" in decoded["trace.bin"]
         waits = decoded["trace.bin"]["waits"]
         report["waits"] = waits
         assert all(w["timeouts"] == 0 and w["backstops"] == 0 for w in waits.values()), "happy-path expiry"

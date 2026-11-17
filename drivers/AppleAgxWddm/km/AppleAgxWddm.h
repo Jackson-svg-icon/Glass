@@ -93,6 +93,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_lifecycle.h"
 #include "agxw_kernel_uat.h"
 #include "agxw_kernel_policy.h"
+#include "agxw_kmd_wait.h"
 #include "agxw_memory.h"
 #include "agxw_paging.h"
 #include "agxw_queue.h"
@@ -3782,6 +3783,47 @@ typedef struct _AGXW_ADAPTER {
     ULONG J813UnifiedStopStage; /* monotonic, firmware/pool remain retained */
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
+/* Stage B group 3: where the stop and teardown drains' measured times go:
+ * the G17 session's boot trace (version 3 kmd_waits), NULL without a session.
+ * The adapter itself is a fixed-size crash snapshot and gains no field. */
+struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER Adapter);
+
+/* Stage B (waits design group 3): a drain measured on the interrupt clock.
+ * Begin at loop entry; after each failed condition test call
+ * AgxwKmdWaitStep, which records an expiry and returns FALSE, or sleeps one
+ * step (a negative relative 100 ns interval) and returns TRUE; Done when the
+ * condition held. Never called above PASSIVE_LEVEL. */
+FORCEINLINE VOID AgxwKmdWaitBegin(struct agxw_kmd_wait *Wait, ULONG Class, ULONG DeadlineMs,
+                                  ULONG StepMs)
+{
+    agxw_kmd_wait_begin(Wait, Class, DeadlineMs, StepMs, KeQueryInterruptTime());
+}
+
+FORCEINLINE BOOLEAN AgxwKmdWaitExpired(PAGXW_ADAPTER Adapter, struct agxw_kmd_wait *Wait)
+{
+    int why = agxw_kmd_wait_expired(Wait, KeQueryInterruptTime());
+    if (why == 0)
+        return FALSE;
+    agxw_kmd_wait_expire(AgxwKmdWaitRecord(Adapter), Wait, KeQueryInterruptTime(), why);
+    return TRUE;
+}
+
+FORCEINLINE BOOLEAN AgxwKmdWaitStep(PAGXW_ADAPTER Adapter, struct agxw_kmd_wait *Wait,
+                                    LONGLONG Step100ns)
+{
+    LARGE_INTEGER delay;
+    if (AgxwKmdWaitExpired(Adapter, Wait))
+        return FALSE;
+    delay.QuadPart = Step100ns;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    return TRUE;
+}
+
+FORCEINLINE VOID AgxwKmdWaitDone(PAGXW_ADAPTER Adapter, const struct agxw_kmd_wait *Wait)
+{
+    agxw_kmd_wait_done(AgxwKmdWaitRecord(Adapter), Wait, KeQueryInterruptTime());
+}
+
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
@@ -4438,9 +4480,9 @@ extern volatile LONG AgxwFirmwarePlatformStatus;
 extern volatile LONG AgxwStartIsRestart;
 
 /* Submit drain gate: how long stop waits for in-flight submits to finish.
- * 5ms per poll, 400 polls = 2s ceiling, well inside a PnP stop's budget. */
+ * 5 ms steps; stage B: bounded at AGXW_KMD_SUBMIT_DRAIN_MS (10 s) on the
+ * interrupt clock instead of 400 counted sleeps (agxw_kmd_wait.h). */
 #define AGXW_SUBMIT_DRAIN_POLL_MS 5
-#define AGXW_SUBMIT_DRAIN_POLLS 400
 extern volatile LONG AgxwRestartKernelRootCleared;
 extern volatile LONG AgxwPowerAutoSkipped;
 extern volatile LONG AgxwLiveRestartRefusedCount;
@@ -4525,6 +4567,9 @@ VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *C
 /* RemoveDevice, PASSIVE, no lock: stop for good and wait for the work item
  * to stop touching the adapter. FALSE if it did not within the bound. */
 BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
+/* Stage B: write AgxwG17BootTrace again, with the drains' kmd_waits
+ * (no-op without a G17 session). PASSIVE only. */
+VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter);
 /* The driver object from DriverEntry: the prewarm work item's I/O object, so
  * the image stays loaded until the work routine has returned. */
 extern PDRIVER_OBJECT AgxwDriverObject;

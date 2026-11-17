@@ -12,10 +12,11 @@
 #include "agxw_g17_boot.h"
 
 #define AGXW_CONTEXT_POOL_TAG 'CXGA'
-/* Linux Asahi gives a DeviceControl command one second to retire.  Keep the
- * same total budget, but spend it in one-millisecond lock-free slices so a
- * firmware TIMEOUT can enter the completion path and resume the halted GPU. */
-#define AGXW_CONTEXT_DESTROY_RETRY_LIMIT 1000u
+/* Linux Asahi gives a DeviceControl command one second to retire. Spend the
+ * budget in one-millisecond lock-free slices so a firmware TIMEOUT can enter
+ * the completion path and resume the halted GPU. Stage B 3f: bounded by
+ * AGXW_KMD_CONTEXT_DESTROY_MS (4 s, under TdrDdiDelay) on the interrupt clock
+ * instead of 1000 counted slices. */
 #define AGXW_CONTEXT_DESTROY_RETRY_100NS (-10000LL)
 #define AGXW_CONTEXT_GDI_FLAG (1u << 1)
 #define AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG (1u << 2)
@@ -650,7 +651,7 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
     PAGXW_CONTEXT context = (PAGXW_CONTEXT)hContext;
     PAGXW_ADAPTER adapter;
     int32_t backend_status;
-    uint32_t attempt;
+    struct agxw_kmd_wait wait;
     int result;
 
     if (context == NULL || context->Magic != AGXW_CONTEXT_MAGIC ||
@@ -735,19 +736,26 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
      * existing fail-closed result after the bounded PASSIVE deadline. */
     result = AGXW_CONTEXT_ERR_BUSY;
     backend_status = STATUS_DEVICE_BUSY;
-    for (attempt = 0u; attempt < AGXW_CONTEXT_DESTROY_RETRY_LIMIT;
-         attempt++) {
+    AgxwKmdWaitBegin(&wait, AGXW_KMD_WAIT_CONTEXT_DESTROY, AGXW_KMD_CONTEXT_DESTROY_MS, 1u);
+    for (;;) {
         AgxwContextLock(adapter);
         result = agxw_context_destroy(
             &adapter->ContextTable, &adapter->VmTable,
             &adapter->ContextBackend, context->ContextId,
             context->Generation, &backend_status);
         AgxwContextUnlock(adapter);
-        if (!AgxwContextDestroyRetryable(result, backend_status) ||
-            KeGetCurrentIrql() != PASSIVE_LEVEL)
+        if (!AgxwContextDestroyRetryable(result, backend_status)) {
+            if (result == AGXW_CONTEXT_OK)
+                AgxwKmdWaitDone(adapter, &wait);
+            break;
+        }
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL)
             break;
         (VOID)AgxwCompletionDrainApplicationRing(adapter);
-        if (attempt + 1u < AGXW_CONTEXT_DESTROY_RETRY_LIMIT) {
+        /* No sleep after the last attempt: the deadline is checked first. */
+        if (AgxwKmdWaitExpired(adapter, &wait))
+            break;
+        {
             LARGE_INTEGER delay;
 
             delay.QuadPart = AGXW_CONTEXT_DESTROY_RETRY_100NS;

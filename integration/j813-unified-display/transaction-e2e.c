@@ -7,6 +7,7 @@
 #include <string.h>
 #include "agxw_g17_boot.h"
 #include "agxw_lifecycle.h"
+#include "agxw_kmd_wait.h"
 typedef int32_t NTSTATUS; typedef int BOOLEAN; typedef uint32_t ULONG; typedef ULONG *PULONG;
 typedef int32_t LONG; typedef int64_t LONGLONG; typedef void VOID; typedef unsigned char UCHAR;
 typedef ULONG D3DDDI_VIDEO_PRESENT_TARGET_ID;
@@ -32,7 +33,6 @@ typedef ULONG D3DDDI_VIDEO_PRESENT_TARGET_ID;
 #define AGXW_LIFECYCLE_RESTART_LIVE 1
 #define AGXW_DIAG_PERSIST_LIFECYCLE 1
 #define AGXW_ADMISSION_DISPLAY_START 1
-#define AGXW_SUBMIT_DRAIN_POLLS 3
 #define AGXW_SUBMIT_DRAIN_POLL_MS 1
 #define RTL_SIZEOF_THROUGH_FIELD(T,F) (sizeof(T))
 #define RtlZeroMemory(p,n) memset(p,0,n)
@@ -62,6 +62,7 @@ typedef struct adapter {
  LONG SubmitStopping,SubmitInFlight,TdrDeferredAbandon,TdrDmaQuiesced,CompletionPoisoned;
  LONG MailboxPoisoned,PagingPoisoned,LifecycleRestartStage,LifecycleRestartStatus,J813UnifiedStopBusy;
  ULONG J813UnifiedStopStage;
+ struct agxw_kmd_wait_record KmdWaits;
 } AGXW_ADAPTER,*PAGXW_ADAPTER;
 static LONG AgxwLiveRestartRefusedCount;
 static LONG InterlockedExchange(LONG*p,LONG v){LONG o=*p;*p=v;return o;}
@@ -102,8 +103,19 @@ static int AgxwStartDisplayFlip(PAGXW_ADAPTER a){check(!a->Started,"caps precede
 static int AgxwCompletionArmPoll(PAGXW_ADAPTER a){check(a->Started,"poll only published adapter");event("poll");return 1;}
 static void AgxwG17SessionStartPrewarm(PAGXW_ADAPTER a){check(a->Started,"prewarm only published adapter");event("prewarm");}
 static int AgxwCloseAndDrainSubmissions(PAGXW_ADAPTER a){a->SubmitStopping=1;return effect(9,"close-submit");}
-static BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER a){check(a->SubmitStopping,"queue proof after producer close");event("queue-proof");return !queue_busy;}
-static void KeDelayExecutionThread(int mode,int alert,LARGE_INTEGER*d){(void)mode;(void)alert;(void)d;}
+/* Stage B 3a: a busy queue is now polled for 10 s of model time; the event is
+ * logged once per stop attempt, not once per poll. */
+static int queue_proofs;
+static BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER a){if(!queue_busy||queue_proofs++==0){check(a->SubmitStopping,"queue proof after producer close");event("queue-proof");}return !queue_busy;}
+/* Stage B 3a: the stop retirement wait is measured on a modeled interrupt clock
+ * (100 ns); each modeled sleep advances it by its requested interval. */
+static uint64_t clock100,persists;
+typedef uint64_t ULONGLONG;
+#define FORCEINLINE static inline
+static ULONGLONG KeQueryInterruptTime(void){return clock100;}
+static void KeDelayExecutionThread(int mode,int alert,LARGE_INTEGER*d){(void)mode;(void)alert;clock100+=(uint64_t)(-d->QuadPart);}
+static void AgxwG17PersistKmdWaits(PAGXW_ADAPTER a){(void)a;persists++;}
+static struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER a){return &a->KmdWaits;}
 static int AgxwQuiesceDisplayFlip(PAGXW_ADAPTER a){check(a->Stopping,"display closes after GPU admission");quiesces++;return effect(10,"post-barrier-unmap");}
 static int AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER a){(void)a;return effect(11,"prewarm-drain")==0;}
 static int AgxwCompletionCloseDeferredForPnpSleep(PAGXW_ADAPTER a){(void)a;return effect(12,"workers-drain")==0;}
@@ -113,16 +125,16 @@ static struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER a){return a->G17Se
 static int AppleDisplayLibraryStopDevice(struct display*d){display_stops++;check(boot.retained_stop==2,"display stop after ASC readback");int s=effect(13,"display-stop");if(!s)d->Started=0;return s;}
 static int AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(struct display*d,ULONG t,PDXGK_DISPLAY_INFORMATION p){(void)t;int s=AppleDisplayLibraryStopDevice(d);if(!s){p->Width=2560;p->Height=1664;p->Pitch=10240;p->PhysicAddress.QuadPart=0x100000;}return s;}
 #include "transaction-kmd.inc"
-static void reset(AGXW_ADAPTER*a){memset(a,0,sizeof(*a));memset(&boot,0,sizeof(boot));vticks=0;a->J813UnifiedResourcesReady=a->DisplayInitialized=1;agxw_lifecycle_init(&a->Lifecycle);events[0]=0;used=0;fail_stage=marker=queue_busy=readback_busy=cpu_writes=display_stops=quiesces=0;}
+static void reset(AGXW_ADAPTER*a){memset(a,0,sizeof(*a));memset(&boot,0,sizeof(boot));vticks=0;clock100=1000000u;persists=0;queue_proofs=0;a->J813UnifiedResourcesReady=a->DisplayInitialized=1;agxw_lifecycle_init(&a->Lifecycle);events[0]=0;used=0;fail_stage=marker=queue_busy=readback_busy=cpu_writes=display_stops=quiesces=0;}
 static int start(AGXW_ADAPTER*a,int unified){DXGKRNL_INTERFACE i={sizeof(i),a};DXGK_START_INFO s={0};ULONG ns=99,nc=99;int r=AgxwG17BackendStart(a,&s,&i,&ns,&nc,unified);check(r==0?(ns==(unsigned)unified&&nc==(unsigned)unified):(ns==0&&nc==0),"only complete start publishes source counts");return r;}
 static void save(const char*dir,const char*name,int status){char p[1024];snprintf(p,sizeof(p),"%s/%s.json",dir,name);FILE*f=fopen(p,"w");assert(f);fprintf(f,"{\"case\":\"%s\",\"status\":%d,\"trace\":\"%s\",\"checks\":%u,\"failures\":%u}\n",name,status,events,checks,failures);fclose(f);}
 int main(int argc,char**argv){assert(argc==2);AGXW_ADAPTER a;int r;char name[64];
- reset(&a);check(start(&a,1)==0,"complete unified start");check(strstr(events,"pool gpu-boot params queues mailbox dcp-start caps poll prewarm")!=NULL,"owning start order");DXGK_DISPLAY_INFORMATION info={0};r=AgxwJ813StopUnified(&a,1,0,&info);check(r==0&&info.Width==2560&&info.Height==1664&&info.Pitch==10240,"actual POST description on success");check(a.PnpRetainedStop&&!a.Started&&a.Stopping&&a.G17PrimaryPool&&a.G17Session&&boot.retained_stop==2,"retained ownership after successful stop");check(a.Lifecycle.stop_boundary==AGXW_LIFECYCLE_BOUNDARY_DISPLAY_QUIESCED,"no DMA reclamation boundary");check(cpu_writes==4&&quiesces==1,"exact one stop sequence and POST transaction");check(agxw_lifecycle_begin_start(&a.Lifecycle)!=0,"retained one-boot owner refuses restart");int before=cpu_writes;check(AgxwJ813StopUnified(&a,0,0,NULL)==0&&cpu_writes==before,"idempotent retained stop");save(argv[1],"unified-complete",r);
+ reset(&a);check(start(&a,1)==0,"complete unified start");check(strstr(events,"pool gpu-boot params queues mailbox dcp-start caps poll prewarm")!=NULL,"owning start order");DXGK_DISPLAY_INFORMATION info={0};r=AgxwJ813StopUnified(&a,1,0,&info);check(r==0&&info.Width==2560&&info.Height==1664&&info.Pitch==10240,"actual POST description on success");check(a.KmdWaits.waits[AGXW_KMD_WAIT_STOP_RETIRE]==1&&a.KmdWaits.timeouts[AGXW_KMD_WAIT_STOP_RETIRE]==0&&a.KmdWaits.max_us[AGXW_KMD_WAIT_STOP_RETIRE]==0u&&persists==1,"retirement already proven: the wait is counted at 0 us, no expiry, persisted once (stage B 3a)");check(a.PnpRetainedStop&&!a.Started&&a.Stopping&&a.G17PrimaryPool&&a.G17Session&&boot.retained_stop==2,"retained ownership after successful stop");check(a.Lifecycle.stop_boundary==AGXW_LIFECYCLE_BOUNDARY_DISPLAY_QUIESCED,"no DMA reclamation boundary");check(cpu_writes==4&&quiesces==1,"exact one stop sequence and POST transaction");check(agxw_lifecycle_begin_start(&a.Lifecycle)!=0,"retained one-boot owner refuses restart");int before=cpu_writes;check(AgxwJ813StopUnified(&a,0,0,NULL)==0&&cpu_writes==before,"idempotent retained stop");save(argv[1],"unified-complete",r);
  for(int f=1;f<=8;f++){reset(&a);fail_stage=f;r=start(&a,1);check(r!=0&&!a.Started,"partial startup never publishes");if(f>=4)check(a.G17PrimaryPool!=NULL,"firmware-era pool retained");snprintf(name,sizeof(name),"start-failure-%d",f);save(argv[1],name,r);}
  reset(&a);marker=1;check(start(&a,1)!=0&&!a.G17PrimaryPool&&!a.G17Session,"used once-per-boot marker precedes hardware");save(argv[1],"duplicate-marker",-1);
  reset(&a);check(start(&a,0)==0&&!a.G17PrimaryPool&&!a.DisplayStarted&&!strstr(events,"dcp-start"),"legacy G17R remains headless");save(argv[1],"legacy-render-only",0);
  for(int f=9;f<=13;f++){reset(&a);check(start(&a,1)==0,"failure sweep starts live");fail_stage=f;r=AgxwJ813StopUnified(&a,0,0,NULL);check(r!=0&&a.G17Session&&a.G17PrimaryPool&&!a.PnpRetainedStop,"stop failure retains owners without success");check(f==13||cpu_writes==0,"no ASC stop before drain proof");fail_stage=0;check(AgxwJ813StopUnified(&a,0,0,NULL)==0,"same transaction retry completes");snprintf(name,sizeof(name),"stop-failure-%d",f);save(argv[1],name,r);}
- reset(&a);check(start(&a,1)==0,"pending queue starts live");queue_busy=1;r=AgxwJ813StopUnified(&a,0,0,NULL);check(r!=0&&!cpu_writes&&!quiesces&&!a.Stopping&&a.SubmitStopping,"pending queue keeps service alive and display owned");queue_busy=0;check(AgxwJ813StopUnified(&a,0,0,NULL)==0,"retirement permits later stop");save(argv[1],"pending-queue",r);
+ reset(&a);check(start(&a,1)==0,"pending queue starts live");queue_busy=1;r=AgxwJ813StopUnified(&a,0,0,NULL);check(r!=0&&!cpu_writes&&!quiesces&&!a.Stopping&&a.SubmitStopping,"pending queue keeps service alive and display owned");check(a.KmdWaits.timeouts[AGXW_KMD_WAIT_STOP_RETIRE]==1&&a.KmdWaits.backstops[AGXW_KMD_WAIT_STOP_RETIRE]==0&&a.KmdWaits.timeout_us[AGXW_KMD_WAIT_STOP_RETIRE]>=10000000u&&a.KmdWaits.timeout_us[AGXW_KMD_WAIT_STOP_RETIRE]<=10001000u&&persists==1,"pending queue: the retirement wait expires at 10 s of interrupt time, recorded and persisted once (stage B 3a)");queue_busy=0;check(AgxwJ813StopUnified(&a,0,0,NULL)==0,"retirement permits later stop");save(argv[1],"pending-queue",r);
  reset(&a);check(start(&a,1)==0,"readback case starts live");readback_busy=1;r=AgxwJ813StopUnified(&a,0,0,NULL);check(r!=0&&boot.retained_stop==1&&!boot.running&&!boot.faulted&&!display_stops,"bad ASC readback retains without invented fault or display release");check(boot.trace.waits.timeouts[AGXW_G17_WAIT_RETAINED]==1&&boot.trace.waits.backstops[AGXW_G17_WAIT_RETAINED]==0&&boot.trace.waits.timeout_us[AGXW_G17_WAIT_RETAINED]>=2500000u&&boot.trace.waits.timeout_us[AGXW_G17_WAIT_RETAINED]<=2502000u,"ASC readback expires at 2.5 s of counter time, recorded once (stage B 1h)");before=cpu_writes;readback_busy=0;check(AgxwJ813StopUnified(&a,0,0,NULL)==0&&cpu_writes==before&&quiesces==1,"retry reads same stop without new swap or stop writes");check(boot.trace.waits.waits[AGXW_G17_WAIT_RETAINED]==1&&boot.trace.waits.timeouts[AGXW_G17_WAIT_RETAINED]==1,"retry restarts its own deadline and records the completed readback (stage B 1h)");save(argv[1],"asc-readback",r);
  reset(&a);check(start(&a,1)==0,"busy case starts live");a.J813UnifiedStopBusy=1;before=(int)used;check(AgxwJ813StopUnified(&a,0,0,NULL)!=0&&(int)used==before,"concurrent stop cannot mutate transaction");save(argv[1],"concurrent-stop",-1);
  printf("{\"result\":\"%s\",\"checks\":%u,\"failures\":%u}\n",failures?"FAIL":"PASS",checks,failures);return failures!=0;}

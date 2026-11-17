@@ -583,8 +583,8 @@ static int AgxwG17JobAllocate(void *Context, uint32_t Purpose, uint64_t Bytes,
 
 /* ---- Job memory prewarm (FAILURE-MODEL.md A7) ---------------------------------------- */
 
-/* RemoveDevice waits this long for a pass to notice `stop` (one block). */
-#define AGXW_G17_PREWARM_QUIESCE_MS 10000u
+/* RemoveDevice waits for a pass to notice `stop` (one block): stage B 3c,
+ * AGXW_KMD_PREWARM_QUIESCE_MS (120 s) on the interrupt clock, 1 ms steps. */
 
 /* One pass over the plan, PASSIVE, no driver lock: back every slot that is
  * empty or was taken. The allocation runs outside the spin lock. */
@@ -1494,23 +1494,53 @@ BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter)
 {
     struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
     struct agxw_g17_prewarm *w;
+    struct agxw_kmd_wait wait;
 
     if (p == NULL)
         return TRUE;
     w = &p->prewarm;
     (VOID)InterlockedExchange(&w->stop, 1);
-    for (ULONG ms = 0; ms < AGXW_G17_PREWARM_QUIESCE_MS; ms++)
+    AgxwKmdWaitBegin(&wait, AGXW_KMD_WAIT_PREWARM, AGXW_KMD_PREWARM_QUIESCE_MS, 1u);
+    for (;;)
     {
-        LARGE_INTEGER delay;
-
         if (InterlockedCompareExchange(&w->busy, 0, 0) == 0)
+        {
+            AgxwKmdWaitDone(Adapter, &wait);
             return TRUE;
+        }
         if (KeGetCurrentIrql() != PASSIVE_LEVEL)
             break;
-        delay.QuadPart = -10000ll; /* 1 ms */
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        if (!AgxwKmdWaitStep(Adapter, &wait, -10000ll /* 1 ms */))
+            break;
     }
     return InterlockedCompareExchange(&w->busy, 0, 0) == 0;
+}
+
+/* Stage B: the KMD drains record into the session's boot trace (version 3
+ * kmd_waits); no G17 session, no record. */
+struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = Adapter != NULL ? AgxwG17SessionPlatform(Adapter) : NULL;
+    return p != NULL ? &p->boot.trace.kmd_waits : NULL;
+}
+
+/* Stage B: the measured drains of this stop attempt are written with the
+ * boot trace again; no G17 session, nothing. */
+VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+
+    if (p == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+                                            PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
+        return;
+    RtlInitUnicodeString(&name, L"AgxwG17BootTrace");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&p->boot.trace, sizeof(p->boot.trace));
+    (VOID)ZwFlushKey(key);
+    ZwClose(key);
 }
 
 /* Physically contiguous, 16 KiB aligned, zeroed, never freed. */
