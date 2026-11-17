@@ -613,7 +613,14 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
      * accepted limit). Its interval must be the reported mode's refresh
      * within one 100 ns step, checked before the timer, the scanout
      * interface and publication: on a mismatch nothing is queried, mapped,
-     * armed or published, the gate stays closed, and the reason is recorded. */
+     * armed or published, the gate stays closed, and the reason is recorded.
+     * It is a consistency check against ActiveRefreshMilliHz, the figure the
+     * timer is armed from and the caps report; the display core derives both
+     * from one RefreshHz with nearest rounding, so they agree within half a
+     * step. It never compares against the raster: the J813 60 Hz raster
+     * (267.37 MHz, 2640x1688) is 59.997936 Hz, 5.4 steps longer than 166667,
+     * about one extra tick every 8.6 minutes. That is part of the accepted
+     * limit; a tick advances nothing (the displayed cookie moves on D590). */
     if (j813 && !agxw_j813_cadence_matches(
                     Adapter->Display.ActiveVsyncPeriod100ns,
                     Adapter->Display.ActiveRefreshMilliHz)) {
