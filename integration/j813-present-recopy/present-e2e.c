@@ -36,6 +36,8 @@ static int setup(void)
     A->Display.FrameBuffer.width = MS.width;
     A->Display.FrameBuffer.height = MS.height;
     A->Display.FrameBuffer.stride = MS.stride;
+    A->DxgkInterfaceSize = (ULONG)sizeof(A->DxgkInterface);
+    A->Started = TRUE; /* StartDevice has completed when dxgkrnl enables vsync */
     A->DxgkInterface.DxgkCbNotifyInterrupt = ModelNotifyInterrupt;
     A->DxgkInterface.DxgkCbQueueDpc = ModelQueueDpc;
     A->DxgkInterface.DxgkCbSynchronizeExecution = ModelSynchronize;
@@ -44,28 +46,37 @@ static int setup(void)
     A->G17PrimaryPool = calloc(1, 1u << 20);
     M.present_delay_us = 16000;
     AgxwInitializeDisplayFlip(A);
-    return AgxwStartDisplayFlip(A);
+    NTSTATUS st = AgxwStartDisplayFlip(A);
+    A->DisplayStarted = NT_SUCCESS(st); /* the display start publishes this after the flip start */
+    return st;
 }
 
 /* The CPU writes frame `seed` into the primary, then the blt completes and
  * queues the same-allocation flip, exactly as DWM on WARP does. */
-static NTSTATUS blt(MODEL_ALLOC *a, uint32_t seed)
+static NTSTATUS blt_at(MODEL_ALLOC *a, uint32_t seed, PHYSICAL_ADDRESS address)
 {
     dm_fill(a->bytes, MS.pages, seed);
     a->seed = seed;
     M.present_seed = seed;
-    NTSTATUS st = AgxwDisplayQueueFlipForBlt(A, a, PRIMARY);
+    NTSTATUS st = AgxwDisplayQueueFlipForBlt(A, a, address);
     model_pump();
     return st;
 }
+static NTSTATUS blt(MODEL_ALLOC *a, uint32_t seed) { return blt_at(a, seed, PRIMARY); }
 
 /* Let `us` of DCP time pass, deliver the D590s, run the worker they wake. */
 static void settle(uint32_t us)
 {
-    M.qpc += (LONG64)us * 10;
-    dm_serve(us);
-    model_deliver();
-    model_pump();
+    /* In 1 ms steps: DCP time, D590 delivery, workers, and the vsync timer. */
+    for (uint32_t done = 0; done < us;) {
+        uint32_t step = us - done < 1000u ? us - done : 1000u;
+        M.qpc += (LONG64)step * 10;
+        dm_serve(step);
+        model_deliver();
+        model_pump();
+        model_tick();
+        done += step;
+    }
 }
 
 static int shown(uint32_t seed)
@@ -201,7 +212,102 @@ static void case_stuck_swap(void)
     CHECK(no_scanned_slot_written(), "(d) no write into a scanned slot");
 }
 
+/* Rule 3, the cookie: dxgkrnl is told a primary address only after the D590
+ * of the swap whose slot holds that present's copy; never on a late or
+ * missing D590; and it is the present's primary address, not a slot's. */
+static int64_t last_report(void) { return M.reported_n ? M.reported[M.reported_n - 1] : -1; }
+static int reports_since(unsigned mark, int64_t want, int only)
+{
+    unsigned hits = 0;
+    for (unsigned i = mark; i < M.reported_n; i++) {
+        if (M.reported[i] == want) hits++;
+        else if (only) return 0;
+    }
+    return only ? 1 : hits != 0;
+}
+/* Blt-driven re-presents (DWM on WARP) carry no promised content, so the
+ * driver latches no cookie for them (Display.c: CONTENT_PROMISED test at the
+ * completion drain): every vsync reports the cookie that was there before,
+ * here none (0), whatever the D590 does, and never a slot address. */
+static void case_cookie_blt(void)
+{
+    MODEL_ALLOC *p = new_primary();
+    CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
+    settle(50000);
+    CHECK(MT.fired > 0, "the vsync timer runs in model time");
+    M.present_delay_us = 30000;
+    (void)blt(p, 0x57000001u);
+    settle(60000);
+    M.present_delay_us = 500000;
+    (void)blt(p, 0x57000002u);
+    settle(600000);
+    M.present_delay_us = 0x7fffffffu;
+    (void)blt(p, 0x57000003u);
+    settle(400000);
+    CHECK(M.reported_n > 50u && reports_since(0, 0, 1),
+          "blt presents (on-time, late and never-completing D590): every vsync reports no cookie (0)");
+    CHECK(shown(0x57000002u), "the panel shows the last completed blt present (frame 2)");
+}
+
+/* Rule 3 for flips dxgkrnl issues (DxgkDdiSetVidPnSourceAddress, content
+ * promised): the cookie is the flip's PrimaryAddress, latched at the D590 of
+ * the swap whose slot holds that flip's copy, never before, never on a late
+ * D590 before it arrives, never on a D590 that never comes. */
+static NTSTATUS flip_at(MODEL_ALLOC *a, uint32_t seed, PHYSICAL_ADDRESS address)
+{
+    DXGKARG_SETVIDPNSOURCEADDRESS args;
+    dm_fill(a->bytes, MS.pages, seed);
+    a->seed = seed;
+    M.present_seed = seed;
+    memset(&args, 0, sizeof(args));
+    args.VidPnSourceId = 0;
+    args.PrimaryAddress = address;
+    args.hAllocation = a;
+    args.Flags.FlipOnNextVSync = 1; /* DWM's flip-model present */
+    NTSTATUS st = AgxwSetVidPnSourceAddress(A, &args);
+    model_pump();
+    return st;
+}
+static void case_cookie_flip(void)
+{
+    MODEL_ALLOC *p1 = new_primary(), *p2 = new_primary();
+    const PHYSICAL_ADDRESS x1 = {.QuadPart = 0x40000}, x2 = {.QuadPart = 0x1040000};
+    unsigned mark;
+    CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
+    settle(50000);
+    M.present_delay_us = 30000;
+    mark = M.reported_n;
+    NTSTATUS f1 = flip_at(p1, 0x58000001u, x1);
+    settle(15000);
+    printf("INFO flip 1 status %08x\n", (unsigned)f1);
+    CHECK(NT_SUCCESS(f1) && !reports_since(mark, x1.QuadPart, 0), "flip 1 to x1: not reported before its D590");
+    settle(40000);
+    CHECK(shown(0x58000001u) && last_report() == x1.QuadPart,
+          "flip 1: after its D590 the vsync reports x1 (the flip's PrimaryAddress)");
+    M.present_delay_us = 500000;
+    mark = M.reported_n;
+    (void)flip_at(p2, 0x58000002u, x2);
+    settle(300000);
+    CHECK(M.reported_n > mark && reports_since(mark, x1.QuadPart, 1),
+          "flip 2 to x2, D590 late: 300 ms of vsyncs report only x1");
+    settle(300000);
+    CHECK(shown(0x58000002u) && last_report() == x2.QuadPart, "flip 2: its late D590 arrives, the vsync reports x2");
+    M.present_delay_us = 0x7fffffffu;
+    mark = M.reported_n;
+    (void)flip_at(p1, 0x58000003u, x1);
+    settle(400000);
+    CHECK(M.reported_n > mark && reports_since(mark, x2.QuadPart, 1),
+          "flip 3 to x1, D590 never: 400 ms of vsyncs keep reporting x2");
+    int slot_named = 0;
+    for (unsigned i = 0; i < M.reported_n; i++)
+        for (int k = 0; k < 2; k++)
+            if ((uint64_t)M.reported[i] == MS.pa[k][0]) slot_named = 1;
+    CHECK(!slot_named, "no report names a snapshot slot's address");
+}
+
 static const struct { const char *name; void (*fn)(void); } cases[] = {
+    {"cookie-blt", case_cookie_blt},
+    {"cookie-flip", case_cookie_flip},
     {"fresh-each-present", case_fresh_each_present},
     {"record-counts", case_record_counts},
     {"hold-both-busy", case_hold_both_busy},

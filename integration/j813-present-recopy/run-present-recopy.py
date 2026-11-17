@@ -44,7 +44,7 @@ MUTANTS = [
     # The slot is presented without the copy (the stale bytes the DCP must catch).
     ('present-without-copy', [(FILL, "    status = STATUS_SUCCESS;\n")]),
 ]
-CASES = ['fresh-each-present', 'record-counts', 'hold-both-busy', 'first-into-slot0', 'quiesce-race', 'stuck-swap']
+CASES = ['cookie-flip', 'cookie-blt', 'fresh-each-present', 'record-counts', 'hold-both-busy', 'first-into-slot0', 'quiesce-race', 'stuck-swap']
 
 
 def pin(p):

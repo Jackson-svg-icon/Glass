@@ -68,13 +68,19 @@ void ExQueueWorkItem(PWORK_QUEUE_ITEM item, WORK_QUEUE_TYPE type)
     item->Queued = 1;
     M.queue[M.queue_n++] = item;
 }
+/* The vsync timer: armed by ExSetTimer, fired by model_tick() once per period
+ * of model time, the way the high-resolution timer DPC would. */
+static unsigned model_pump(void);
+static struct { PEXT_CALLBACK callback; PVOID context; LONGLONG period, next; int armed; unsigned fired; } MT;
 PEX_TIMER ExAllocateTimer(PEXT_CALLBACK callback, PVOID context, ULONG attributes)
 {
-    (void)callback; (void)context; (void)attributes;
-    return (PEX_TIMER)(void *)&M; /* the vsync timer never fires in this model */
+    (void)attributes;
+    MT.callback = callback;
+    MT.context = context;
+    return (PEX_TIMER)(void *)&MT;
 }
 void ExInitializeRundownProtection(PEX_RUNDOWN_REF r) { (void)r; }
-BOOLEAN ExCancelTimer(PEX_TIMER timer, PVOID parameters) { (void)timer; (void)parameters; return TRUE; }
+BOOLEAN ExCancelTimer(PEX_TIMER timer, PVOID parameters) { (void)timer; (void)parameters; MT.armed = 0; return TRUE; }
 BOOLEAN ExDeleteTimer(PEX_TIMER timer, BOOLEAN cancel, BOOLEAN wait, PVOID parameters)
 {
     (void)timer; (void)cancel; (void)wait; (void)parameters;
@@ -82,8 +88,21 @@ BOOLEAN ExDeleteTimer(PEX_TIMER timer, BOOLEAN cancel, BOOLEAN wait, PVOID param
 }
 BOOLEAN ExSetTimer(PEX_TIMER timer, LONGLONG due, LONGLONG period, PVOID parameters)
 {
-    (void)timer; (void)due; (void)period; (void)parameters;
+    (void)timer; (void)parameters;
+    MT.period = period > 0 ? period : (due < 0 ? -due : 166667);
+    MT.next = M.qpc + (due < 0 ? -due : MT.period);
+    MT.armed = 1;
     return TRUE;
+}
+/* Fire every vsync period that has elapsed in model time; run the workers. */
+static void model_tick(void)
+{
+    while (MT.armed && MT.callback != NULL && MT.next <= M.qpc) {
+        MT.next += MT.period;
+        MT.fired++;
+        MT.callback((PEX_TIMER)(void *)&MT, MT.context);
+        model_pump();
+    }
 }
 ULONG64 _ReadStatusReg(int reg) { (void)reg; return (ULONG64)M.qpc; }
 /* Registry: the driver key holds the values the display bodies write; the
@@ -195,6 +214,10 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(PAGXW_ADAPTER Adapter, PKSYNCHRONIZE_ROUTI
  * (AppleAgxWddmCompletion.c, the AgxwQueueDisplayFlipWorker call). */
 BOOLEAN AgxwCompletionQueueServiceDpc(PAGXW_ADAPTER Adapter) { AgxwQueueDisplayFlipWorker(Adapter); return TRUE; }
 BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter) { AgxwQueueDisplayFlipWorker(Adapter); return TRUE; }
+VOID AgxwWriteSetAddressTrace(PAGXW_ADAPTER Adapter, enum agxw_diagnostics_persistence_reason Reason)
+{
+    (void)Adapter; (void)Reason;
+}
 VOID AgxwWriteAdmissionTrace(PAGXW_ADAPTER Adapter, UINT32 Stage, UINT32 Detail, NTSTATUS Status, UINT32 Arg0,
                              UINT32 Arg1, UINT32 Arg2, enum agxw_diagnostics_persistence_reason Reason)
 {

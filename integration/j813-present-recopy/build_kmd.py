@@ -17,7 +17,7 @@ import slicer  # noqa: E402
 
 ROOTS = ['AgxwInitializeDisplayFlip', 'AgxwQuiesceDisplayFlip', 'AgxwFinalizeDisplayFlip',
          'AgxwDisplayFlipWorker', 'AgxwDisplayQueueFlipForBlt', 'AgxwDisplayPresentCompletion',
-         'AgxwStartDisplayFlip']
+         'AgxwStartDisplayFlip', 'AgxwControlDisplayVsync', 'AgxwSetVidPnSourceAddress']
 HEADER_INLINES = {'AgxwDiagnosticsCountersEnabled', 'AgxwDisplayAccountWait', 'AgxwIsJ813UnifiedOwner',
                   'AgxwDiagnosticsLevel', 'AgxwKmdWaitBegin', 'AgxwKmdWaitExpired', 'AgxwKmdWaitStep',
                   'AgxwKmdWaitDone'}
