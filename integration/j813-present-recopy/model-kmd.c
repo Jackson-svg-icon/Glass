@@ -74,6 +74,10 @@ void ExQueueWorkItem(PWORK_QUEUE_ITEM item, WORK_QUEUE_TYPE type)
 /* The vsync timer: armed by ExSetTimer, fired by model_tick() once per period
  * of model time, the way the high-resolution timer DPC would. */
 static unsigned model_pump(void);
+/* 1 for the non-unified cases: the adapter is not the J813 unified owner and
+ * its primaries take the ordinary surface cache (no snapshot slots), with the
+ * pre-fix reference path below as their pages. */
+static int model_non_unified;
 static void model_background(void);
 static unsigned model_deliver(void);
 static struct { PEXT_CALLBACK callback; PVOID context; LONGLONG period, next; int armed; unsigned fired; } MT;
@@ -310,7 +314,7 @@ static void model_copy(int slot, MODEL_ALLOC *a, SIZE_T length)
 BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE Handle)
 {
     (void)Adapter;
-    return Handle != NULL; /* every primary in H1 is a CPU-written standard primary */
+    return Handle != NULL && !model_non_unified; /* every primary in H1 is a CPU-written standard primary */
 }
 NTSTATUS AgxwStandardSnapshotSlotPages(PAGXW_ADAPTER Adapter, SIZE_T Length, ULONG Slot, uint64_t *Pages,
                                        SIZE_T Capacity, SIZE_T *Count)
@@ -470,6 +474,10 @@ static NTSTATUS ModelQueryCaps(PVOID context, struct apple_display_scanout_caps_
     caps->supports_vsync = 0;
     caps->completion_max_irql = PASSIVE_LEVEL;
     caps->max_outstanding_presents = 1;
+    if (model_non_unified) { /* the DCPEP backend the non-unified flip start requires */
+        caps->completion_source = APPLE_DISPLAY_COMPLETION_DCPEP_POLLED;
+        caps->frame_period_ns = UINT64_C(16666700); /* ActiveVsyncPeriod100ns 166667 x 100 */
+    }
     return STATUS_SUCCESS;
 }
 static NTSTATUS ModelMap(PVOID context, const uint64_t *pages, uint32_t count, uint32_t width, uint32_t height,

@@ -57,8 +57,17 @@ def blt_keeps_stale_flags(disp):
     import re
     start = disp.index('\nNTSTATUS AgxwDisplayQueueFlipForBlt(')
     end = disp.index('\n}\n', start)
-    body = re.sub(r'\n[^\n;]*DisplayFlipSlotSetAddressFlags\s*\[[^;]*;', '\n', disp[start:end])
+    body = re.sub(r'\n[^\n;]*DisplayFlipSlotSetAddressFlags\s*\[[^;]*;', '\n        ; /* mutant */', disp[start:end])
     return disp[:start] + body + disp[end:]
+
+
+def swap(needle, replacement):
+    """An exact-text mutant that is identical to the code where the needle is absent."""
+    def edit(disp):
+        n = disp.count(needle)
+        assert n <= 1, ('mutant needle', needle[:60], n)
+        return disp.replace(needle, replacement)
+    return edit
 
 
 MUTANTS = [
@@ -76,8 +85,23 @@ MUTANTS = [
     ('present-without-copy', [(FILL, "    status = STATUS_SUCCESS;\n")]),
     ('latch-on-flag-test', [(latch_on_flag_test, None)]),
     ('blt-keeps-stale-flags', [(blt_keeps_stale_flags, None)]),
+    # The SetAddress marker accepted for any owner, not only the unified one.
+    ('marker-any-owner', [(swap("                (AgxwIsJ813UnifiedOwner(Adapter) &&\n"
+                                "                 ((ULONG)InterlockedCompareExchange(\n",
+                                "                (TRUE &&\n"
+                                "                 ((ULONG)InterlockedCompareExchange(\n"), None)]),
+    # The blt's store-0 applied to every owner (the reviewer's adjustment (a)).
+    ('blt-clears-any-owner', [(swap("    if (AgxwIsJ813UnifiedOwner(Adapter))\n"
+                                    "        Adapter->DisplayFlipSlotSetAddressFlags[\n"
+                                    "            (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;\n"
+                                    "    {\n",
+                                    "    if (TRUE)\n"
+                                    "        Adapter->DisplayFlipSlotSetAddressFlags[\n"
+                                    "            (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;\n"
+                                    "    {\n"), None)]),
 ]
-CASES = ['h1-modeset-01', 'h1-modeset-05', 'blt-after-01', 'blt-after-04', 'blt-after-05', 'modeset-missing-01', 'modeset-missing-05', 'null-allocation-set',
+CASES = ['h1-modeset-01', 'h1-modeset-05', 'blt-after-01', 'blt-after-04', 'blt-after-05', 'non-unified-cookie',
+         'modeset-missing-01', 'modeset-missing-05', 'null-allocation-set',
          'cookie-modechange', 'h1-sequence', 'cookie-flip', 'cookie-blt', 'fresh-each-present', 'record-counts', 'hold-both-busy', 'first-into-slot0', 'quiesce-race', 'stuck-swap',
          'no-dart-per-present', 'three-buffers', 'byte-exact', 'destroyed-allocation', 'partial-copy']
 
@@ -110,6 +134,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--base', default='96fbc24')
+    # Ruling 8's driver line is checked against the driver as it was before it
+    # (the takeover head the cases were written on): the non-unified case must
+    # pass there too (no behaviour change on any other owner).
+    ap.add_argument('--pre-ruling8', default='c8d4a57')
     a = ap.parse_args()
     o = a.out.resolve()
     o.mkdir(parents=True, exist_ok=False)
@@ -130,7 +158,7 @@ def main():
     base = subprocess.run(['git', '-C', str(build_kmd.R), 'rev-parse', a.base], capture_output=True, text=True,
                           env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')).stdout.strip()
     runs = {}
-    for label, rev in (('code', None), ('base', a.base)):
+    for label, rev in (('code', None), ('base', a.base), ('pre_ruling8', a.pre_ruling8)):
         where = o / label
         exe, cmds = build_kmd.build(where, rev)
         runs[label] = {'rev': rev or 'worktree', 'commands': cmds, 'cases': run_cases(exe, where)}
@@ -146,15 +174,19 @@ def main():
         killers = sorted(c for c, v in res.items() if v['result'] != 'PASS')
         mutants.append({'name': name, 'killed': bool(killers), 'killed_by': killers})
     runs['mutants'] = mutants
+    same_elsewhere = runs['pre_ruling8']['cases']['non-unified-cookie']['result'] == 'PASS'
     code_ok = all(c['result'] == 'PASS' for c in runs['code']['cases'].values()) and \
-        all(m['killed'] for m in mutants if not m.get('identical_to_code'))
+        all(m['killed'] for m in mutants if not m.get('identical_to_code')) and same_elsewhere
     fails_on_base = sorted(c for c, v in runs['base']['cases'].items() if v['result'] != 'PASS')
     assert all(pin(pathlib.Path(p)) == v for p, v in before.items()), 'an input changed during the run'
     result = {
         'result': 'PASS' if code_ok else 'FAIL', 'hardware_qualified': False, 'head': head, 'base': base,
         'tree_clean': not dirty, 'tree_dirty_paths': dirty,
         'cases_passing_on_code': sorted(c for c, v in runs['code']['cases'].items() if v['result'] == 'PASS'),
-        'cases_failing_on_base': fails_on_base, 'runs': runs, 'inputs': before,
+        'cases_failing_on_base': fails_on_base,
+        'cases_failing_before_ruling8': sorted(c for c, v in runs['pre_ruling8']['cases'].items()
+                                               if v['result'] != 'PASS'),
+        'non_unified_unchanged': same_elsewhere, 'runs': runs, 'inputs': before,
         'modelled': ['Windows kernel services, work items (run by a pump), DPC requests, DXGK callbacks',
                      'Memory.c: the byte copy into a snapshot slot (fix: FillLocked/SlotPages; base: the '
                      'acquire on a cache miss), allocation views; exact, counted, lock state recorded',
@@ -165,6 +197,8 @@ def main():
                       'failing_on_code': sorted(c for c, v in runs['code']['cases'].items() if v['result'] != 'PASS'),
                       'code': result['cases_passing_on_code'],
                       'fails_on_base': fails_on_base,
+                      'fails_before_ruling8': result['cases_failing_before_ruling8'],
+                      'non_unified_unchanged': same_elsewhere,
                       'mutants': {m['name']: ('identical to code' if m.get('identical_to_code') else m['killed_by'])
                                   for m in mutants}}))
     return 0 if code_ok else 1

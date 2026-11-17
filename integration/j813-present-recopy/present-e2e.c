@@ -29,7 +29,8 @@ static int setup(void)
     prof.id = AGXW_PROFILE_J813;
     A->HardwareProfile = &prof;
     A->StartMode = AGXW_START_MODE_FULL;
-    A->J813UnifiedResourcesReady = TRUE;
+    A->J813UnifiedResourcesReady = !model_non_unified;
+    A->Display.DcpTakeoverActive = TRUE; /* the J813 path ignores it; the other owners' flip start needs it */
     A->Display.ActiveRefreshMilliHz = 60000u;
     A->Display.ActiveRefreshHz = 60u;
     A->Display.ActiveVsyncPeriod100ns = 166667u;
@@ -490,8 +491,9 @@ static void blt_after(UINT flags)
     settle(30000);
     ULONG history = A->DisplayFlipSlotSetAddressFlags[0];
     snprintf(what, sizeof(what), "history: the address set of P (flags %02x) ran on flip slot 0, which records "
-             "flags %02x; all flip slots free again", flags, (unsigned)history);
-    CHECK(free0 && NT_SUCCESS(s) && d && flip_slots_free() && history == flags, what);
+             "DXGK flags %02x (word %08x); all flip slots free again", flags, (unsigned)(history & 0x1e7u),
+             (unsigned)history);
+    CHECK(free0 && NT_SUCCESS(s) && d && flip_slots_free() && (history & 0x1e7u) == flags, what);
     snprintf(what, sizeof(what), "the address set (flags %02x) latches P after its D590: every vsync reports P",
              flags);
     CHECK(M.reported_n > latch && reports_since(latch, PRIMARY.QuadPart, 1), what);
@@ -519,6 +521,47 @@ static void blt_after(UINT flags)
 static void case_blt_after_01(void) { blt_after(0x01u); }
 static void case_blt_after_04(void) { blt_after(0x04u); }
 static void case_blt_after_05(void) { blt_after(0x05u); }
+
+/* Ruling 8, no change on any other owner: the same J813 adapter without the
+ * unified resources (AgxwIsJ813UnifiedOwner FALSE). Pinned to what the code
+ * did before the ruling: a ModeChange-only address set latches nothing; a
+ * FlipOnNextVSync flip latches its primary; a blt re-present on a flip slot
+ * last used by that flip latches the blt's address through the slot's flags. */
+static void case_non_unified_cookie(void)
+{
+    MODEL_ALLOC *p = new_primary(), *q = new_primary();
+    const PHYSICAL_ADDRESS xq = {.QuadPart = 0x1040000};
+    unsigned maps, unmaps, ranges, violations;
+    CHECK(!AgxwIsJ813UnifiedOwner(A) && A->DisplayScanoutMode == AGXW_DISPLAY_SCANOUT_DIRECT_V3,
+          "non-unified: the flip start runs DIRECT_V3 without the unified owner");
+    dm_counts(&maps, &unmaps, &ranges, &violations);
+    CHECK(maps == 0u, "non-unified: no snapshot slot is mapped at the flip start");
+    CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
+    settle(50000);
+    M.present_delay_us = 16000;
+    unsigned mark = M.reported_n;
+    NTSTATUS s1 = set_address(p, 0x64000001u, PRIMARY, 0x01u);
+    int d1 = settle_until_shown(0x64000001u, 100000);
+    settle(40000);
+    CHECK(NT_SUCCESS(s1) && d1 && M.reported_n > mark && reports_since(mark, 0, 1),
+          "non-unified: a ModeChange-only (0x01) address set is shown and latches nothing: every vsync reports 0");
+    mark = M.reported_n;
+    NTSTATUS s2 = set_address(p, 0x64000001u, PRIMARY, 0x04u); /* same bytes: the cached surface is re-presented */
+    int d2 = settle_until_shown(0x64000001u, 100000);
+    settle(40000);
+    unsigned after = M.reported_n;
+    CHECK(NT_SUCCESS(s2) && d2 && reports_since(mark, PRIMARY.QuadPart, 0) && last_report() == PRIMARY.QuadPart,
+          "non-unified: a FlipOnNextVSync (0x04) flip latches P after its D590");
+    CHECK(flip_slots_free() && (A->DisplayFlipSlotSetAddressFlags[0] & 0x1e7u) == 0x04u,
+          "non-unified: flip slot 0 last recorded the 0x04 flip");
+    (void)blt_at(q, 0x64000002u, xq);
+    int d3 = settle_until_shown(0x64000002u, 100000);
+    settle(40000);
+    printf("INFO non-unified: after the blt of Q on flip slot 0 the last vsync reports %llx\n",
+           (unsigned long long)last_report());
+    CHECK(d3 && M.reported_n > after && last_report() == xq.QuadPart,
+          "non-unified: a blt re-present on that flip slot latches Q's address, as before the ruling");
+}
 
 /* Ruling 8: a mode-set address set whose own D590 never comes latches nothing. */
 static void modeset_missing(UINT flags)
@@ -693,6 +736,7 @@ static const struct { const char *name; void (*fn)(void); } cases[] = {
     {"h1-sequence", case_h1_sequence},
     {"h1-modeset-01", case_h1_modeset_01},
     {"h1-modeset-05", case_h1_modeset_05},
+    {"non-unified-cookie", case_non_unified_cookie},
     {"blt-after-01", case_blt_after_01},
     {"blt-after-04", case_blt_after_04},
     {"blt-after-05", case_blt_after_05},
@@ -718,6 +762,8 @@ int main(int argc, char **argv)
 {
     if (argc != 2)
         return 2;
+    if (!strncmp(argv[1], "non-unified", 11))
+        model_non_unified = 1;
     NTSTATUS st = setup();
     printf("%s flip start status %08x\n", NT_SUCCESS(st) ? "PASS" : "FAIL", (unsigned)st);
     if (!NT_SUCCESS(st))
