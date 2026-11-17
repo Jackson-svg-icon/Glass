@@ -117,6 +117,9 @@ static struct
     int split_phase, ta_countdown, ta_done, split_ta_doorbells;
     uint64_t stalled_us, ta_done_stalled_us; /* busy-wait time, and its value when the TA retired */
     int no_refill; /* item 77: a WDDM submit (no expectation) must not refill the output */
+    /* Stage B (T): the model clock's step cost changes at this sleep (0: never). */
+    int cost_switch_at;
+    uint64_t cost_switch_num, cost_switch_den;
     /* Generation N: the draw generation in flight, generation 1's graph at its doorbell. */
     uint32_t generation;
     int gen1_saved;
@@ -1705,6 +1708,9 @@ static void job_sleep(uint32_t us)
 {
     if (!jm.running)
         return;
+    /* Stage B (T): from this sleep on, every step costs num/den of its length. */
+    if (jm.cost_switch_at != 0 && jm.sleeps + 1 == jm.cost_switch_at)
+        vclock.num = jm.cost_switch_num, vclock.den = jm.cost_switch_den;
     jm.sleeps++;
     if (us < 1000)
         jm.short_sleeps++;
@@ -2101,6 +2107,14 @@ static void write_trace_json(const char *path, const struct agxw_g17_job_trace *
             (unsigned long long)t->allocated_bytes);
     fprintf(f, "  \"doorbells\": %u, \"install_polls\": %u, \"draw_polls\": %u, \"outer_head\": %u,\n",
             t->doorbells, t->install_polls, t->draw_polls, t->outer_head);
+    /* Stage B (trace version 3): the measured waits, microseconds and counts. */
+    fprintf(f, "  \"waits\": {");
+    for (unsigned w = 0; w < 3u; w++)
+        fprintf(f, "%s\"%s\": {\"max_us\": %u, \"timeout_us\": %u, \"waits\": %u, \"timeouts\": %u, "
+                   "\"backstops\": %u}",
+                w ? ", " : "", w == 0 ? "install" : w == 1 ? "first" : "next", t->waits.max_us[w],
+                t->waits.timeout_us[w], t->waits.waits[w], t->waits.timeouts[w], t->waits.backstops[w]);
+    fprintf(f, "},\n");
     fprintf(f, "  \"unsolicited\": %u, \"unsolicited_message\": %llu,\n", t->unsolicited,
             (unsigned long long)t->unsolicited_message);
     fprintf(f, "  \"oracle\": [%u, %u, %u, %u], \"oracle_passed\": %u, \"output_matches\": %u,\n",
@@ -2346,6 +2360,199 @@ static void job_barrier(void *c)
 /* integration/agx-wddm-g17-refusal reuses everything above (the firmware
  * model, start(), device_vm()) with its own main. */
 #ifndef AGXW_G17_JOB_MODEL_ONLY
+/* ---- Stage B: the job waits measured in time (waits design 2a-2c) -------------------------- */
+/* (F) the condition never comes at the nominal 1 ms step: the old status and
+ * detail, at the ruled deadline from the wait's origin; (T) steps fifty times
+ * cheaper and three times dearer: still the deadline in model time, and in
+ * the cheap run more calls than the old count; a frozen counter: only the
+ * backstop ends it, with its own detail; (E) the condition comes: measured,
+ * no expiry; a generation submitted after a long idle gap has a fresh origin.
+ * The details are the ones the counted waits gave (pinned from the run of
+ * these cases against the pre-stage-B code). */
+#define PIN_INSTALL_DETAIL UINT64_C(0x20010010000)
+#define PIN_FIRST_DETAIL UINT64_C(0x404044444440000)
+#define PIN_NEXT_DETAIL UINT64_C(0x404064474470000)
+
+struct jtimed
+{
+    int status;
+    uint32_t stage, elapsed, timeouts, backstops, polls, max_us, waits;
+    uint64_t detail;
+};
+
+static struct jtimed jtimed_read(const struct agxw_g17_job *j, uint32_t w, uint32_t polls, int status)
+{
+    struct jtimed r;
+    r.status = status;
+    r.stage = j->trace.failed_stage;
+    r.detail = j->trace.detail;
+    r.elapsed = j->trace.waits.timeout_us[w];
+    r.timeouts = j->trace.waits.timeouts[w];
+    r.backstops = j->trace.waits.backstops[w];
+    r.max_us = j->trace.waits.max_us[w];
+    r.waits = j->trace.waits.waits[w];
+    r.polls = polls;
+    return r;
+}
+
+static void jclock(uint64_t num, uint64_t den, int frozen)
+{
+    vclock.num = num, vclock.den = den, vclock.frozen = frozen, vclock.read_ps = 0;
+}
+
+/* Generation 2 (2c) after a retired generation 1: never retires when stuck. */
+static struct jtimed next_case(uint64_t num, uint64_t den, int frozen, int stuck)
+{
+    struct jknobs k = {0};
+    uint64_t tag = 0;
+    uint32_t n = 0;
+    int r;
+    jclock(1, 1, 0);
+    job_ops.split_delay_us = 0;
+    if (start(&k, NULL) != 0 || run_job(job) != 0)
+    {
+        struct jtimed bad = {.status = 99};
+        return bad;
+    }
+    jm.no_refill = 1; /* item 77: a submit without expectation is not refilled */
+    jclock(num, den, frozen);
+    r = agxw_g17_job_submit(job, NULL, 0, 0x77, NULL);
+    if (r == 0 && stuck)
+        jm.draw_countdown = 0; /* the firmware never completes generation 2 */
+    if (r == 0)
+        while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING && n < 3000000u)
+            n++, agxw_g17_boot_sleep(boot, 1000);
+    jclock(1, 1, 0);
+    return jtimed_read(job, AGXW_G17_JOB_WAIT_NEXT, job->generations[1].polls, r);
+}
+
+static void stage_b_job_waits(void)
+{
+    static const uint64_t scale[3][2] = {{1, 50}, {1, 1}, {3, 1}};
+    struct jtimed r;
+    int s;
+
+    job_ops.split_delay_us = 0; /* paired publication throughout */
+
+    /* 2a: the graphics queue install never completes: 1.5 s from its doorbell. */
+    for (int i = 0; i < 4; i++)
+    {
+        const int frozen = i == 3;
+        const uint64_t num = frozen ? 1 : scale[i][0], den = frozen ? 1 : scale[i][1];
+        const uint32_t step = (uint32_t)(1000u * num / den);
+        struct jknobs k = {0};
+        k.install_never = 1;
+        jclock(num, den, frozen);
+        check(start(&k, NULL) == 0, "stage B 2a: startup reached RUNNING");
+        s = run_job(job);
+        jclock(1, 1, 0);
+        r = jtimed_read(job, AGXW_G17_JOB_WAIT_INSTALL, job->trace.install_polls, s);
+        if (!frozen)
+            check(s == AGXW_G17_JOB_ERR_TIMEOUT && r.stage == AGXW_G17_JOB_STAGE_INSTALL_POLL &&
+                      r.detail == PIN_INSTALL_DETAIL && r.timeouts == 1 && r.backstops == 0 &&
+                      r.elapsed >= 1500000u && r.elapsed <= 1500000u + 2u * step &&
+                      (den != 50 || r.polls > 1000u),
+                  "stage B 2a (%s x%llu/%llu): install expires at 1.5 s of model time with the old "
+                  "status and detail (got %d, stage %u, detail %llx, %u us, %u polls; old count 1000)",
+                  den == 1 && num == 1 ? "F" : "T", (unsigned long long)num, (unsigned long long)den, s,
+                  r.stage, (unsigned long long)r.detail, r.elapsed, r.polls);
+        else
+            check(s == AGXW_G17_JOB_ERR_TIMEOUT &&
+                      r.detail == AGXW_G17_WAIT_BACKSTOP(AGXW_G17_JOB_WAIT_BACKSTOP_CLASS + AGXW_G17_JOB_WAIT_INSTALL,
+                                                         PIN_INSTALL_DETAIL) &&
+                      r.backstops == 1 && r.polls >= 150000u && r.polls <= 150001u,
+                  "stage B 2a (frozen counter): the backstop ends the install after 150000 polls with "
+                  "its own detail (got %d, detail %llx, %u polls)",
+                  s, (unsigned long long)r.detail, r.polls);
+        jm.running = 0;
+    }
+
+    /* 2b: generation 1 never retires: 200 s from its publication. (T) a
+     * mixed run: 250000 calls at a fiftieth of the step (5 s: a counted wait
+     * gives up at 200000 calls), then one second per call; and x3. */
+    for (int i = 0; i < 2; i++)
+    {
+        struct jknobs k = {0};
+        k.no_c00 = 1;
+        if (i == 0)
+            jclock(1, 50, 0);
+        else
+            jclock(3, 1, 0);
+        check(start(&k, NULL) == 0, "stage B 2b: startup reached RUNNING");
+        if (i == 0)
+            jm.cost_switch_at = 250000, jm.cost_switch_num = 1000, jm.cost_switch_den = 1;
+        s = run_job(job);
+        jclock(1, 1, 0);
+        r = jtimed_read(job, AGXW_G17_JOB_WAIT_FIRST, job->trace.draw_polls, s);
+        check(s == AGXW_G17_JOB_ERR_TIMEOUT && r.stage == AGXW_G17_JOB_STAGE_DRAW_POLL &&
+                  r.detail == PIN_FIRST_DETAIL && r.timeouts == 1 && r.backstops == 0 &&
+                  r.elapsed >= 200000000u && r.elapsed <= 200000000u + (i == 0 ? 2000000u : 6000u) &&
+                  (i != 0 || r.polls > 200000u),
+              "stage B 2b (T %s): generation 1 expires at 200 s of model time, old status and detail "
+              "(got %d, stage %u, detail %llx, %u us, %u calls; old count 200000)",
+              i == 0 ? "x1/50 then 1 s per call" : "x3", s, r.stage, (unsigned long long)r.detail,
+              r.elapsed, r.polls);
+        jm.running = 0;
+    }
+
+    /* 2c: a later generation never retires: 10 s from its publication. */
+    r = next_case(1, 1, 0, 1);
+    check(r.status == AGXW_G17_JOB_ERR_TIMEOUT && r.stage == AGXW_G17_JOB_STAGE_DRAW_POLL &&
+              r.detail == PIN_NEXT_DETAIL && r.timeouts == 1 && r.backstops == 0 && r.elapsed == 10000000u &&
+              r.polls == 10001u,
+          "stage B 2c (F): generation 2 expires at 10 s from its publication, old status and detail "
+          "(got %d, stage %u, detail %llx, %u us, %u calls)",
+          r.status, r.stage, (unsigned long long)r.detail, r.elapsed, r.polls);
+    jm.running = 0;
+    for (int i = 0; i < 3; i += 2)
+    {
+        const uint64_t num = scale[i][0], den = scale[i][1];
+        r = next_case(num, den, 0, 1);
+        check(r.status == AGXW_G17_JOB_ERR_TIMEOUT && r.detail == PIN_NEXT_DETAIL && r.timeouts == 1 &&
+                  r.backstops == 0 && r.elapsed >= 10000000u &&
+                  r.elapsed <= 10000000u + 2u * (uint32_t)(1000u * num / den) && (den != 50 || r.polls > 10000u),
+              "stage B 2c (T x%llu/%llu): generation 2 expires at 10 s of model time (got %u us, %u calls; "
+              "old count 10000)",
+              (unsigned long long)num, (unsigned long long)den, r.elapsed, r.polls);
+        jm.running = 0;
+    }
+    r = next_case(1, 1, 1, 1);
+    check(r.status == AGXW_G17_JOB_ERR_TIMEOUT &&
+              r.detail == AGXW_G17_WAIT_BACKSTOP(AGXW_G17_JOB_WAIT_BACKSTOP_CLASS + AGXW_G17_JOB_WAIT_NEXT,
+                                                 PIN_NEXT_DETAIL) &&
+              r.backstops == 1 && r.polls >= 1000000u && r.polls <= 1000001u,
+          "stage B 2c (frozen counter): the backstop ends generation 2 after 1000000 calls with its own "
+          "detail (got %d, detail %llx, %u calls)",
+          r.status, (unsigned long long)r.detail, r.polls);
+    jm.running = 0;
+
+    /* (E) generation 2 retires: measured from its publication; then, after a
+     * 30 s idle gap, generation 3 has its own origin and retires too. */
+    r = next_case(1, 1, 0, 0);
+    check(r.status == AGXW_G17_JOB_SERVICE_RETIRED && r.waits == 1 && r.timeouts == 0 &&
+              r.max_us == 1000u * (r.polls - 1u),
+          "stage B 2c (E): generation 2 retires after %u us (%u calls, one 1 ms step between calls), no expiry",
+          r.max_us, r.polls);
+    {
+        uint64_t tag = 0;
+        uint32_t n = 0;
+        int x;
+        agxw_g17_boot_sleep(boot, 30000000u); /* 30 s idle, longer than the 10 s deadline */
+        x = agxw_g17_job_submit(job, NULL, 0, 0x78, NULL);
+        if (x == 0)
+            while ((x = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING && n < 100000u)
+                n++, agxw_g17_boot_sleep(boot, 1000);
+        check(x == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x78 &&
+                  job->trace.waits.waits[AGXW_G17_JOB_WAIT_NEXT] == 2 &&
+                  job->trace.waits.timeouts[AGXW_G17_JOB_WAIT_NEXT] == 0 &&
+                  job->trace.waits.max_us[AGXW_G17_JOB_WAIT_NEXT] < 1000000u,
+              "stage B 2c (E): after a 30 s idle gap generation 3 starts a fresh origin and retires "
+              "(got %d, %u waits, longest %u us)",
+              x, job->trace.waits.waits[AGXW_G17_JOB_WAIT_NEXT], job->trace.waits.max_us[AGXW_G17_JOB_WAIT_NEXT]);
+    }
+    jm.running = 0;
+}
+
 int main(int argc, char **argv)
 {
     char path[1024];
@@ -2486,6 +2693,14 @@ int main(int argc, char **argv)
         check(jm.short_sleeps == 0 && jm.sleeps > 0 && t->install_polls >= 2 && t->draw_polls >= 2,
               "happy: every job poll sleeps 1 ms (%d sleeps; install %u, draw %u polls)", jm.sleeps,
               t->install_polls, t->draw_polls);
+        check(t->waits.waits[AGXW_G17_JOB_WAIT_INSTALL] == 1 && t->waits.waits[AGXW_G17_JOB_WAIT_FIRST] == 1 &&
+                  t->waits.max_us[AGXW_G17_JOB_WAIT_INSTALL] == 1000u * (t->install_polls - 1u) &&
+                  t->waits.max_us[AGXW_G17_JOB_WAIT_FIRST] == 1000u * (t->draw_polls - 1u) &&
+                  t->waits.timeouts[0] + t->waits.timeouts[1] + t->waits.timeouts[2] == 0u,
+              "happy (stage B E): install measured %u us (%u polls), generation 1 %u us (%u calls) from "
+              "their doorbells, one 1 ms step between polls, no expiry",
+              t->waits.max_us[AGXW_G17_JOB_WAIT_INSTALL], t->install_polls,
+              t->waits.max_us[AGXW_G17_JOB_WAIT_FIRST], t->draw_polls);
         check(!memcmp(jm.gfx, jm.gfx_shadow, 0x134000) && m.graph_frees == 0 && m.table_frees == 0,
               "happy: gfx-data only written by the firmware; nothing freed");
         check(boot->running && !boot->faulted && m.nstop == 0, "happy: session still running");
@@ -2578,7 +2793,12 @@ int main(int argc, char **argv)
 #define K(field) ((struct jknobs){.field = 1})
     fault_case("install never completes", K(install_never), AGXW_G17_JOB_ERR_TIMEOUT,
                AGXW_G17_JOB_STAGE_INSTALL_POLL);
-    check(job->trace.install_polls == 1000, "install never completes: bounded at 1000 polls");
+    check(job->trace.install_polls == 1501 &&
+              job->trace.waits.timeout_us[AGXW_G17_JOB_WAIT_INSTALL] == 1500000u &&
+              job->trace.waits.timeouts[AGXW_G17_JOB_WAIT_INSTALL] == 1u,
+          "install never completes: expires at 1.5 s of counter time from the doorbell (1501 polls "
+          "at 1 ms, the last one at the deadline; stage B 2a; got %u polls, %u us)",
+          job->trace.install_polls, job->trace.waits.timeout_us[AGXW_G17_JOB_WAIT_INSTALL]);
     fault_case("no queue registration", K(install_no_registration), AGXW_G17_JOB_ERR_TIMEOUT,
                AGXW_G17_JOB_STAGE_INSTALL_POLL);
     fault_case("wrong control byte 2", K(install_bad_control), AGXW_G17_JOB_ERR_TIMEOUT,
@@ -2691,7 +2911,7 @@ int main(int argc, char **argv)
                   m.violations == 0,
               "split: generation 1 completes with TA and fragment doorbells (items 64, 66; got %d, %d doorbells)",
               sp, jm.doorbells);
-        check(job->trace.version == 2 && job->trace.split_delay_us == 100 && job->trace.split_polls >= 1 &&
+        check(job->trace.version == 3 && job->trace.split_delay_us == 100 && job->trace.split_polls >= 1 &&
                   job->trace.split_ta_end == X_TA_END + 1 && job->trace.split_counters[0] != 0 &&
                   job->trace.split_counters[1] >= job->trace.split_counters[0] &&
                   job->generations[0].split_polls == job->trace.split_polls &&
@@ -2732,9 +2952,11 @@ int main(int argc, char **argv)
     job_ops.split_delay_us = 100;
     fault_case("split: TA never retires", ((struct jknobs){.split = 1, .split_ta_never = 1}), AGXW_G17_JOB_ERR_TIMEOUT,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
-    check(job->trace.split_polls == 200000 && (job->trace.detail >> 48) == 0x5354 && jm.doorbells == 2 &&
-              jm.split_ta_doorbells == 1 && job->generations[0].split_polls == 200000,
-          "split: TA never retires: bounded at generation 1's 200000 service steps, tag 'ST', no fragment doorbell (item 65)");
+    check(job->trace.split_polls == 200001 && (job->trace.detail >> 48) == 0x5354 && jm.doorbells == 2 &&
+              jm.split_ta_doorbells == 1 && job->generations[0].split_polls == 200001 &&
+              job->trace.waits.timeout_us[AGXW_G17_JOB_WAIT_FIRST] == 200000000u,
+          "split: TA never retires: expires at generation 1's 200 s from its publication (200001 service "
+          "steps at 1 ms; stage B 2b), tag 'ST', no fragment doorbell (item 65)");
     fault_case("split: recovery while waiting for the TA", ((struct jknobs){.split = 1, .split_recovery_wait = 1}), AGXW_G17_JOB_ERR_FIRMWARE,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
     check(jm.doorbells == 2 && boot->report_log.first_recovery != AGXW_G17_REPORT_NONE,
@@ -3647,8 +3869,10 @@ int main(int argc, char **argv)
     fault_case("corrupt report cursor during draw", K(corrupt_cursor_draw), AGXW_G17_JOB_ERR_FIRMWARE,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
     fault_case("event without 0xc00", K(no_c00), AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_STAGE_DRAW_POLL);
-    check(job->trace.draw_polls == 200000 && (job->trace.signalled[0] & 0xc00) == 0x400,
-          "event without 0xc00: bounded at 200000 polls, signalled 0x400 only");
+    check(job->trace.draw_polls == 200001 && (job->trace.signalled[0] & 0xc00) == 0x400 &&
+              job->trace.waits.timeout_us[AGXW_G17_JOB_WAIT_FIRST] == 200000000u,
+          "event without 0xc00: expires at 200 s from publication (200001 polls at 1 ms; stage B 2b), "
+          "signalled 0x400 only");
     fault_case("no type-1 report", K(no_report), AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_STAGE_DRAW_POLL);
     fault_case("stale 0xc00 before the draw", K(stale_c00), AGXW_G17_JOB_ERR_TIMEOUT,
                AGXW_G17_JOB_STAGE_DRAW_POLL);
@@ -3754,6 +3978,7 @@ int main(int argc, char **argv)
               "unparsed bundle refused");
     }
 
+    stage_b_job_waits();
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
     return failures ? 1 : 0;
 }

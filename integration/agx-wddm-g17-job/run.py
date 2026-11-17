@@ -210,7 +210,8 @@ def main():
     hashed = [HERE / "replay.c", HERE / "bundle-check.c", HERE / "run.py", HERE / "README.md",
               HERE / "FAILURE-MODEL.md", HERE / "stage1.c", LINUX_DESCRIPTORS, boot_model,
               core / "agxw_g17_refusal.c", core / "agxw_g17_refusal.h",
-              ROOT / "drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md"] + c_sources
+              ROOT / "drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md",
+              HERE / "decode-job-trace-v3.c"] + c_sources
     hashed += [core / f"agxw_g17_{n}.h" for n in ("job", "boot", "graph", "generated", "render",
                                                    "sksm", "bundle")]
     hashed += [core / "agxw_kernel_uat.h", uat / "agx_uat.h"]
@@ -282,10 +283,29 @@ def main():
         # Independent second layer: the trace blob and the receipt values.
         blob = (out / "job-trace.bin").read_bytes()
         magic, version, size, stage, failed = struct.unpack_from("<5I", blob)
-        assert (magic, version, size, failed) == (TRACE_MAGIC, 2, len(blob), 0), "trace header"
+        # Stage B: version 3 appends the wait record (80 bytes) to the 1392-byte v2 trace.
+        assert (magic, version, size, failed) == (TRACE_MAGIC, 3, len(blob), 0), "trace header"
+        assert size == 1392 + 80, "trace v3 size"
         assert stage == STAGE_DONE, f"trace stage {stage} is not DONE"
         t = json.loads((out / "job-trace.json").read_text())
         assert (t["magic"], t["size"], t["stage"]) == (TRACE_MAGIC, len(blob), STAGE_DONE)
+        waits = t["waits"]
+        assert waits["install"]["waits"] == 1 and waits["first"]["waits"] == 1, "waits counted"
+        assert all(w["timeouts"] == 0 and w["backstops"] == 0 for w in waits.values()), "happy expiry"
+        report["waits"] = waits
+        # The version 3 decoder (new file name; decode-job-trace.c is unchanged)
+        # reads the v3 blob and a v2-shaped prefix of it.
+        dec_build = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", core, "-I", uat, "-I", kmd,
+                     HERE / "decode-job-trace-v3.c", "-o", out / "decode-job-trace-v3"]
+        assert run(dec_build, "build-decode-job-trace-v3.log") == 0, "v3 decoder build"
+        v2 = bytearray(blob[:1392])
+        struct.pack_into("<II", v2, 4, 2, 1392)
+        (out / "job-trace-v2.bin").write_bytes(bytes(v2))
+        for name in ("job-trace.bin", "job-trace-v2.bin"):
+            assert run([out / "decode-job-trace-v3", out / name], name + ".decoded.json") == 0, name
+        decoded = json.loads((out / "job-trace.bin.decoded.json").read_text())
+        assert decoded["version"] == 3 and decoded["waits"] == waits, "v3 decode equals the replay's JSON"
+        assert "waits" not in json.loads((out / "job-trace-v2.bin.decoded.json").read_text()), "v2 decode"
         for index, va in LOGGED["placements"].items():
             assert t["placements"][index] == va, f"placement {index}: {t['placements'][index]:#x}"
         snap = t["snapshots"]

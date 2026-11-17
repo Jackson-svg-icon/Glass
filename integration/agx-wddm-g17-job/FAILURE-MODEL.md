@@ -736,3 +736,13 @@ firmware model and injects one fault per case. Item -> case:
 | 51, 71 | ring (0.19.21.0, `drivers/AppleAgxWddm/FAILURE-MODES-g17-compute.md` F128; until 0.19.20.0 this was the "cap" case, submit 65 refused ERR_STATE): one device-VM job retires 64 generations (every slot filled, no fault); generation 65 is accepted with one doorbell and retires into slot 0, generation 1's record gone, slot 1 still generation 2's, generation_count still 64, nothing in flight afterwards (service IDLE), no fault, the job's next field (the post-mortem) byte-identical: nothing written past generations[63]; the session is still handoff-ready. `run.py` mutation run failing this case: the slot index not wrapped (generation 65 written past generations[]) |
 | 49 | every stopped read: no MMIO write between start and end; queue registers skipped unless queue 11 is selected |
 | 50 | the model refuses (violation) any SGX read outside the list, and any listed read before both CPUs stop |
+
+## Stage B (2026-11-17): job waits measured in time (waits design 2a-2c, items 32-37)
+
+| Item | Case |
+|---|---|
+| W2a | install never completes: TIMEOUT at INSTALL_POLL with the old detail at 1.5 s of counter time from the doorbell (1501 polls at 1 ms; 75001 at a fiftieth; 501 at three times); a frozen counter: the backstop after 150000 polls, detail AGXW_G17_WAIT_BACKSTOP(0x10, old) |
+| W2b | generation 1 never retires (no 0xc00; the split TA hang keeps 'ST'): TIMEOUT at 200 s from its publication, old detail; a run at a fiftieth for 250000 calls (past the old 200000) then one second per call still expires at 200 s |
+| W2c | generation 2 never retires: TIMEOUT at 10 s from its publication, old detail (10001 calls at 1 ms, 500001 at a fiftieth, 3335 at three times); a frozen counter: the backstop after 1000000 calls with its own detail |
+| W2E | the happy path measures install and generation 1 from their doorbells (one 1 ms step between polls); generation 2 retires measured; generation 3, submitted after a 30 s idle gap, has a fresh origin and retires |
+| W2T | trace version 3 (1472 bytes): the wait record after the 1392-byte v2 layout; decode-job-trace-v3.c reads v3 and v2 blobs |

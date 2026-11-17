@@ -50,7 +50,31 @@ extern "C" {
 #define AGXW_G17_JOB_MAX_USER_OBJECTS (35u + AGXW_G17_JOB_RETIRED_TARGETS)
 #define AGXW_G17_JOB_SNAPSHOTS 5u
 #define AGXW_G17_JOB_TRACE_MAGIC UINT32_C(0x4a373147) /* 'G17J' */
-#define AGXW_G17_JOB_TRACE_VERSION 2u
+/* Version 3 (stage B) appends `waits`; every version 2 field keeps its offset.
+ * Decoder: integration/agx-wddm-g17-job/decode-job-trace-v3.c. */
+#define AGXW_G17_JOB_TRACE_VERSION 3u
+#define AGXW_G17_JOB_TRACE_V2_SIZE 1392u
+/* Waits measured in time (stage B, waits design 2a-2c): the graphics queue
+ * install, 1.5 s from its doorbell; generation 1 in flight, 200 s from its
+ * publication; later generations, 10 s from theirs (the TDR stays the
+ * practical bound for both). Backstop details use AGXW_G17_WAIT_BACKSTOP
+ * with class AGXW_G17_JOB_WAIT_BACKSTOP_CLASS + the wait. */
+enum agxw_g17_job_wait {
+    AGXW_G17_JOB_WAIT_INSTALL = 0,
+    AGXW_G17_JOB_WAIT_FIRST = 1,
+    AGXW_G17_JOB_WAIT_NEXT = 2,
+    AGXW_G17_JOB_WAIT_SLOTS = 4
+};
+#define AGXW_G17_JOB_WAIT_BACKSTOP_CLASS 0x10u
+/* Microseconds and counts only, never an address. Maxima are kept for the
+ * life of the job; a timeout keeps its last elapsed time. */
+struct agxw_g17_job_wait_record {
+    uint32_t max_us[AGXW_G17_JOB_WAIT_SLOTS];     /* longest wait that ended with its condition */
+    uint32_t timeout_us[AGXW_G17_JOB_WAIT_SLOTS]; /* elapsed at the last expiry, 0 = none */
+    uint32_t waits[AGXW_G17_JOB_WAIT_SLOTS];
+    uint32_t timeouts[AGXW_G17_JOB_WAIT_SLOTS];
+    uint32_t backstops[AGXW_G17_JOB_WAIT_SLOTS];
+};
 #define AGXW_G17_JOB_SPLIT_MAX_US 2000u
 
 /* What each allocation is for (diagnostics only; every one is retained). */
@@ -266,6 +290,8 @@ struct agxw_g17_job_trace {
     uint32_t split_polls;       /* polls until the TA record was consumed and timed */
     uint64_t split_ta_end;      /* TA end timestamp seen by the wait */
     uint64_t split_counters[2]; /* counter at the TA and at the fragment doorbell */
+    /* version 3 */
+    struct agxw_g17_job_wait_record waits;
 };
 
 /* Diagnosis copy taken once, after a failure past publication and after both
@@ -477,6 +503,7 @@ struct agxw_g17_job {
     uint32_t inflight_polls;      /* service calls so far */
     uint32_t inflight_checked;    /* an expectation was given (test path) */
     uint64_t inflight_tag;
+    uint64_t inflight_since;      /* ops counter at the generation's publication (stage B) */
     struct agxw_g17_job_expect inflight_expect;
     /* Item 75: a submitted command's translation, checked before any write. */
     struct agxw_g17_render_parameters next_parameters;

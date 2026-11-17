@@ -111,15 +111,19 @@ static const uint8_t queue_ids[2] = {10u, 11u};
 #define REGISTRATION (0x127430u - 0x4c000u)
 #define SCHEDULER_POINTERS (0x1257e0u - 0x4c000u)
 
-/* live_boot.rs: install 1000 x 1 ms; generation 1 draw 10000 x 20 x 1 ms. */
-#define INSTALL_POLLS 1000u
-#define DRAW_POLLS (10000u * 20u)
+/* live_boot.rs: install 1000 x 1 ms; generation 1 draw 10000 x 20 x 1 ms.
+ * Stage B (waits design 2a-2c, rulings of 2026-11-17): measured on the 24 MHz
+ * counter instead of counted: the install 1.5 s from its doorbell; generation
+ * 1 the 200 s and later generations the 10 s the counts stood for, from the
+ * generation's publication, so the TDR stays the practical bound. */
+#define INSTALL_WAIT_US 1500000u
+#define FIRST_WAIT_US 200000000u
+#define NEXT_WAIT_US 10000000u
 #define POLL_US 1000u
 /* Item 65: a generation that times out before its TA retired (split). */
 #define SPLIT_TAG UINT64_C(0x5354)
-/* completion.rs MAX_GRAPHICS_GENERATION; generation N polls at most 10 s. */
+/* completion.rs MAX_GRAPHICS_GENERATION. */
 #define GENERATION_MAX UINT32_C(0x00ffffff)
-#define NEXT_POLLS 10000u
 
 /* command.rs */
 #define RENDER_PROCESS_EMPTY_TILES AGXW_G17_RENDER_PROCESS_EMPTY_TILES
@@ -129,6 +133,10 @@ static const uint8_t queue_ids[2] = {10u, 11u};
 
 _Static_assert(offsetof(struct agxw_g17_job_trace, ttbat) == 424, "trace layout");
 _Static_assert(sizeof(struct agxw_g17_job_trace) % 8 == 0, "trace size");
+_Static_assert(offsetof(struct agxw_g17_job_trace, waits) == AGXW_G17_JOB_TRACE_V2_SIZE, "trace v2 layout");
+_Static_assert(sizeof(struct agxw_g17_job_trace) ==
+                   AGXW_G17_JOB_TRACE_V2_SIZE + sizeof(struct agxw_g17_job_wait_record),
+               "trace v3 size");
 _Static_assert(UNIT_COUNT == 0x2600u, "USC unit count");
 
 const uint8_t agxw_g17_triangle_bundle_sha256[32] = {
@@ -1520,13 +1528,70 @@ static int doorbell(struct agxw_g17_job *j)
     return 0;
 }
 
+/* ---- Measured waits (stage B, waits design 2a-2c) ------------------------------------------ */
+
+static uint64_t now(const struct agxw_g17_job *j);
+
+/* Checked only after the call's poll and condition test. 0: keep waiting,
+ * 1: the budget passed on the counter, 2: the iteration backstop (100 x the
+ * budget's calls at 1 ms; a counter that does not advance). Without a
+ * counter (offline models only: agxw_g17_boot_run requires one), one
+ * millisecond per call, as compute_expired. */
+static int job_wait_expired(const struct agxw_g17_job *j, uint64_t since, uint32_t budget_us,
+                            uint64_t calls)
+{
+    uint64_t t;
+    if (j->boot->ops.counter == NULL)
+        return calls > budget_us / POLL_US ? 1 : 0;
+    t = now(j);
+    if (t > since && t - since >= (uint64_t)budget_us * AGXW_G17_COUNTER_PER_US)
+        return 1;
+    return calls > UINT64_C(100) * (budget_us / POLL_US) ? 2 : 0;
+}
+
+static uint32_t job_wait_elapsed_us(const struct agxw_g17_job *j, uint64_t since)
+{
+    uint64_t t = now(j), us;
+    if (t <= since)
+        return 0;
+    us = (t - since) / AGXW_G17_COUNTER_PER_US;
+    return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+}
+
+static void job_wait_done(struct agxw_g17_job *j, uint32_t w, uint64_t since)
+{
+    struct agxw_g17_job_wait_record *r = &j->trace.waits;
+    uint32_t us = job_wait_elapsed_us(j, since);
+    if (us > r->max_us[w])
+        r->max_us[w] = us;
+    if (r->waits[w] != UINT32_MAX)
+        r->waits[w]++;
+}
+
+/* Records the expiry; returns the detail the counted wait gave, or its
+ * backstop form when the counter did not advance. */
+static uint64_t job_wait_timeout(struct agxw_g17_job *j, uint32_t w, uint64_t since, int why,
+                                 uint64_t detail)
+{
+    struct agxw_g17_job_wait_record *r = &j->trace.waits;
+    r->timeout_us[w] = job_wait_elapsed_us(j, since);
+    if (r->timeouts[w] != UINT32_MAX)
+        r->timeouts[w]++;
+    if (why != 2)
+        return detail;
+    if (r->backstops[w] != UINT32_MAX)
+        r->backstops[w]++;
+    return AGXW_G17_WAIT_BACKSTOP(AGXW_G17_JOB_WAIT_BACKSTOP_CLASS + w, detail);
+}
+
 static int install(struct agxw_g17_job *j)
 {
     static const uint32_t before[3] = {0, 0, 1}, after[3] = {1, 1, 1};
     struct agxw_g17_job_trace *t = &j->trace;
     uint32_t outer[3], inner[6];
     const uint32_t start = j->outer_head;
-    int status;
+    uint64_t since;
+    int status, why;
 
     enter(j, AGXW_G17_JOB_STAGE_INSTALL);
     snapshot(j, AGXW_G17_JOB_SNAP_BEFORE_INSTALL);
@@ -1551,9 +1616,11 @@ static int install(struct agxw_g17_job *j)
     if ((status = publish_records(j, start, 1)) != 0 || (status = doorbell(j)) != 0)
         return status;
     enter(j, AGXW_G17_JOB_STAGE_INSTALL_POLL);
-    for (uint32_t poll = 0; poll < INSTALL_POLLS; poll++)
+    /* 2a: 1.5 s on the counter from the doorbell, 1 ms steps. */
+    since = now(j);
+    for (uint64_t poll = 0;; poll++)
     {
-        t->install_polls = poll + 1u;
+        t->install_polls = poll < UINT32_MAX ? (uint32_t)poll + 1u : UINT32_MAX;
         if ((status = agxw_g17_boot_poll(j->boot)) != 0)
             return fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status);
         read_outer(j, outer);
@@ -1565,11 +1632,14 @@ static int install(struct agxw_g17_job *j)
         {
             snapshot(j, AGXW_G17_JOB_SNAP_INSTALLED);
             j->graphics_ready = 1;
+            job_wait_done(j, AGXW_G17_JOB_WAIT_INSTALL, since);
             return 0;
         }
+        if ((why = job_wait_expired(j, since, INSTALL_WAIT_US, poll + 1u)) != 0)
+            return fail(j, AGXW_G17_JOB_ERR_TIMEOUT,
+                        job_wait_timeout(j, AGXW_G17_JOB_WAIT_INSTALL, since, why, pack(outer, inner)));
         agxw_g17_boot_sleep(j->boot, POLL_US);
     }
-    return fail(j, AGXW_G17_JOB_ERR_TIMEOUT, pack(outer, inner));
 }
 
 static void apply_gpc_perf(struct agxw_g17_job *j, struct agxw_g17_job_generation *g);
@@ -2156,6 +2226,7 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         if ((status = publish(j)) != 0)
             goto failed;
         g->draw_counter = j->postmortem.draw_counter;
+        j->inflight_since = now(j); /* stage B 2b: the deadline runs from publication */
         j->inflight_generation = 1u;
         j->inflight_phase = split_delay(j) ? AGXW_G17_JOB_PHASE_TA : AGXW_G17_JOB_PHASE_DRAW;
         j->inflight_polls = 0;
@@ -2249,6 +2320,7 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     g->draw_counter = now(j);
     if ((status = doorbell(j)) != 0)
         goto failed;
+    j->inflight_since = now(j); /* stage B 2c: the deadline runs from publication */
     j->inflight_generation = generation;
     j->inflight_phase = split_delay(j) ? AGXW_G17_JOB_PHASE_TA : AGXW_G17_JOB_PHASE_DRAW;
     j->inflight_polls = 0;
@@ -2836,6 +2908,30 @@ static int service_compute(struct agxw_g17_job *j, uint64_t *tag)
     return AGXW_G17_JOB_SERVICE_PENDING;
 }
 
+/* Stage B 2b/2c: a generation still in flight after this call's poll and
+ * completion test is pending until its budget from publication passes
+ * (generation 1 200 s, later 10 s); then the timeout, with the details the
+ * counted wait gave (a TA-phase hang keeps the 'ST' tag, item 65). */
+static int inflight_pending(struct agxw_g17_job *j, uint32_t generation)
+{
+    const uint32_t w = generation == 1u ? AGXW_G17_JOB_WAIT_FIRST : AGXW_G17_JOB_WAIT_NEXT;
+    uint32_t outer[3], inner[6];
+    int why = job_wait_expired(j, j->inflight_since, generation == 1u ? FIRST_WAIT_US : NEXT_WAIT_US,
+                               j->inflight_polls);
+    if (why == 0)
+        return AGXW_G17_JOB_SERVICE_PENDING;
+    read_outer(j, outer);
+    read_inner(j, inner);
+    if (j->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+        return inflight_failed(
+            j, fail(j, AGXW_G17_JOB_ERR_TIMEOUT,
+                    job_wait_timeout(j, w, j->inflight_since, why,
+                                     (SPLIT_TAG << 48) | ((uint64_t)(outer[0] & 0xffu) << 8) |
+                                         (outer[2] & 0xffu))));
+    return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_TIMEOUT,
+                                   job_wait_timeout(j, w, j->inflight_since, why, pack(outer, inner))));
+}
+
 int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
 {
     const uint32_t generation = j ? j->inflight_generation : 0u;
@@ -2852,19 +2948,11 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
         j->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE)
         return service_compute(j, tag);
     g = inflight(j);
-    /* Item 74: bounded (generation 1 as draw_poll did), servicing the firmware every call. */
-    if (++j->inflight_polls > (generation == 1u ? DRAW_POLLS : NEXT_POLLS))
-    {
-        uint32_t outer[3], inner[6];
-        read_outer(j, outer);
-        read_inner(j, inner);
-        j->inflight_polls--;
-        if (j->inflight_phase == AGXW_G17_JOB_PHASE_TA)
-            return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_TIMEOUT,
-                                           (SPLIT_TAG << 48) | ((uint64_t)(outer[0] & 0xffu) << 8) |
-                                               (outer[2] & 0xffu)));
-        return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_TIMEOUT, pack(outer, inner)));
-    }
+    /* Item 74: bounded, servicing the firmware every call. Stage B 2b/2c: in
+     * time from the generation's publication (inflight_pending), checked
+     * after this call's poll and completion test, never before. */
+    if (j->inflight_polls != UINT32_MAX)
+        j->inflight_polls++;
     g->polls = j->inflight_polls;
     if (generation == 1u)
         j->trace.draw_polls = j->inflight_polls;
@@ -2879,7 +2967,7 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
             g->split_polls = j->inflight_polls;
             if (generation == 1u)
                 j->trace.split_polls = j->inflight_polls;
-            return AGXW_G17_JOB_SERVICE_PENDING;
+            return inflight_pending(j, generation);
         }
         g->split_polls = j->inflight_polls;
         if (generation == 1u)
@@ -2913,8 +3001,10 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
         /* Item 73: only a complete pair retires its tag. */
         if (!same3(outer, j->outer_head) || !inner_are(inner, heads) ||
             !agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, generation * 0x100u))
-            return AGXW_G17_JOB_SERVICE_PENDING;
+            return inflight_pending(j, generation);
     }
+    job_wait_done(j, generation == 1u ? AGXW_G17_JOB_WAIT_FIRST : AGXW_G17_JOB_WAIT_NEXT,
+                  j->inflight_since);
     if (generation == 1u)
         snapshot(j, AGXW_G17_JOB_SNAP_FINAL);
     record_completion(j);
