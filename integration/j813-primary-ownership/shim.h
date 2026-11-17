@@ -50,20 +50,32 @@ static bool pool_fail;
 static void *ExAllocatePool2(int flags,size_t n,int tag){return pool_fail?NULL:calloc(1,n);}
 static void ExFreePoolWithTag(void *p,int tag){free(p);}
 struct ntasi_agx_bo_shadow_page {uint32_t bound,source_count;uint64_t source_pa[4];};
-typedef struct _KERNEL {uint64_t *PhysicalPages;void *CpuAddress,*Mdl;} KERNEL,*PAGXW_KERNEL_ALLOCATION;
+#define MmNonCached 0
+#define MmWriteCombined 2
+typedef struct _KERNEL {uint64_t *PhysicalPages;void *CpuAddress,*Mdl;int CacheType;} KERNEL,*PAGXW_KERNEL_ALLOCATION;
+typedef struct {void *Mdl;int CacheType;} AGXW_ALLOCATION_SOURCE_ALIAS;
 typedef struct _ALLOCATION AGXW_ALLOCATION,*PAGXW_ALLOCATION;
 typedef struct _RECORD {
  unsigned State;PAGXW_ALLOCATION Allocation;SIZE_T PageIndex;
  struct {PAGXW_ALLOCATION Allocation;SIZE_T PageIndex;uint64_t PhysicalAddress,Generation;} Lookup;
- KERNEL Backing;struct ntasi_agx_bo_shadow_page Page;LONG DisplayReferenceCount;
+ KERNEL Backing;AGXW_ALLOCATION_SOURCE_ALIAS Alias;struct ntasi_agx_bo_shadow_page Page;LONG DisplayReferenceCount;
 } RECORD,*PAGXW_ALLOCATION_FALLBACK_RECORD;
 struct _ALLOCATION {
  bool PrimaryCpuWriteActive,PrimaryCpuWriteFailed,PrimaryCpuWriteCompleted;
  bool valid,DirectScanout;struct {bool primary,direct_scanout,shareable,cpu_visible,cached;}Plan;
  PAGXW_ALLOCATION ContentDonor;LONG SubmissionReferenceCount,PrimaryWriteReferenceCount,DisplayReferenceCount,GpuWriteCompletedCount;
  SIZE_T ShadowPageCount;RECORD *records;
+ /* Standard CPU-visible primaries (snapshot 32ec3e8) are owned by
+  * run-standard.py. Here no allocation is standard, and every standard-only
+  * helper aborts if reached, so this workflow cannot claim that coverage. */
+ bool standard,StandardGpuActive;RECORD *FallbackRecords;
 };
 typedef struct _ADAPTER {bool G17PrimaryWriteContract;void *G17PrimaryWriteQuarantine;ULONG G17PrimaryWriteQuarantineCount;} ADAPTER,*PAGXW_ADAPTER;
+static bool AgxwStandardPrimary(PAGXW_ALLOCATION a){return a!=NULL&&a->standard;}
+static bool AgxwMemorySourceAliasMatches(const AGXW_ALLOCATION_SOURCE_ALIAS*a,const uint64_t*p){(void)a;(void)p;abort();}
+static bool AgxwAllocationSourcePagesMapped(PAGXW_ADAPTER d,PAGXW_ALLOCATION a,const uint64_t*p){(void)d;(void)a;(void)p;abort();}
+static NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(PAGXW_ADAPTER d,PAGXW_ALLOCATION a,SIZE_T i){(void)d;(void)a;(void)i;abort();}
+static NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(PAGXW_ADAPTER d,const AGXW_ALLOCATION_SOURCE_ALIAS*a,const uint64_t*p,PAGXW_KERNEL_ALLOCATION k){(void)d;(void)a;(void)p;(void)k;abort();}
 typedef struct _AGXW_SUBMISSION_SHADOW_REFERENCE {
  PAGXW_ALLOCATION Allocation;SIZE_T PageIndex;uint64_t PhysicalAddress,Generation,SourcePa[4];
  uint8_t GpuWriteOwned,Finalized,DiagnosticSampled,DiagnosticByteOr,GpuDirtyPreexisting;

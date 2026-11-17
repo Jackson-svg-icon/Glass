@@ -80,7 +80,11 @@ typedef struct {PMDL Mdl;void*CpuAddress;uint64_t*PhysicalPages;size_t PageCount
 typedef struct {PMDL Mdl;} AGXW_ALLOCATION_SOURCE_ALIAS,*PAGXW_ALLOCATION_SOURCE_ALIAS;
 struct ntasi_agx_bo_shadow_page {unsigned bound;uint64_t source_pa[4];};
 struct _RECORD;struct _ADAPTER;
-typedef struct _ALLOC {struct agxw_allocation_plan Plan;LONG SubmissionReferenceCount,DisplayReferenceCount,ReadMappingReferenceCount,DestroyPending,GpuWriteCompletedCount,PrimaryWriteReferenceCount;bool DirectScanout,PrimaryCpuWriteActive,PrimaryCpuWriteFailed,PrimaryCpuWriteCompleted;void*ContentDonor;struct _ADAPTER*Adapter;SIZE_T ShadowPageCount;struct _RECORD*FallbackRecords;} ALLOC,AGXW_ALLOCATION,*PAGXW_ALLOCATION;
+typedef struct _ALLOC {struct agxw_allocation_plan Plan;LONG SubmissionReferenceCount,DisplayReferenceCount,ReadMappingReferenceCount,DestroyPending,GpuWriteCompletedCount,PrimaryWriteReferenceCount;bool DirectScanout,PrimaryCpuWriteActive,PrimaryCpuWriteFailed,PrimaryCpuWriteCompleted;void*ContentDonor;struct _ADAPTER*Adapter;SIZE_T ShadowPageCount;struct _RECORD*FallbackRecords;bool StandardGpuActive;} ALLOC,AGXW_ALLOCATION,*PAGXW_ALLOCATION;
+/* Snapshot 32ec3e8: the extracted block now also holds the paging hook
+ * AgxwStandardBackingMutationReadyLocked, which run-standard.py owns. Its
+ * handle lookup must never run in this workflow. */
+static PAGXW_ALLOCATION AgxwAllocationFromDriverHandle(HANDLE h,struct _ADAPTER*a){(void)h;(void)a;abort();}
 typedef struct _RECORD {struct ntasi_agx_bo_shadow_page Page;struct{PAGXW_ALLOCATION Allocation;SIZE_T PageIndex;struct _RECORD*Record;uint64_t Generation,PhysicalAddress;}Lookup;ULONG State;UCHAR BackingOwnership;PAGXW_ALLOCATION Allocation;SIZE_T PageIndex;AGXW_KERNEL_ALLOCATION Backing;AGXW_ALLOCATION_SOURCE_ALIAS Alias;LONG DisplayReferenceCount;BOOLEAN TransactionReserve;} AGXW_ALLOCATION_FALLBACK_RECORD,*PAGXW_ALLOCATION_FALLBACK_RECORD;
 typedef struct {PAGXW_ALLOCATION Allocation;} AGXW_DISPLAY_ALLOCATION_VIEW,*PAGXW_DISPLAY_ALLOCATION_VIEW;
 typedef struct _ADAPTER {LONG DisplayScanoutMode,DisplayFlipPoisoned,DisplayBltFlipNoSlotCount,DisplayBltFlipRefusedCount,DisplayBltFlipQueuedCount;LONG64 DisplayBltFlipPendingAddress,DisplayFlipGeneration;void*DisplayBltFlipPendingAllocation;LONG PagingFailureDetail;ULONG G17PrimaryWriteQuarantineCount;bool G17PrimaryWriteContract,Started,Stopping;void*G17PrimaryPool;LONG BackingPoolReady;ULONG BackingPoolPageCount;struct{ULONG kmd_noncached_first_page;}BackingPoolPartition;struct{uint64_t data_base;}BackingPoolHeader;} ADAPTER,*PAGXW_ADAPTER;
