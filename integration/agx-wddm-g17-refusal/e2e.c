@@ -369,7 +369,8 @@ static void accepted(const char *what)
     uint32_t count0 = sb.persisted_count, writes0 = sb.record_writes;
     int r = km_publish(&sb, job, cmd, n, ++fence);
     check(r == 0 && job->refusal.status == 0 && job->refusal.translate_status == 0 &&
-              job->refusal.detail.step == AGXW_G17_TRANSLATE_STEP_DONE && job->refusal.compared == 1 &&
+              /* 5b271c9: submit no longer compares shapes (job.c:2186). */
+              job->refusal.detail.step == AGXW_G17_TRANSLATE_STEP_DONE && job->refusal.compared == 0 &&
               job->refusal.mismatch_mask == 0,
           "%s: accepted; the check ran (step accepted, compared) and found nothing (got %d)", what, r);
     check(journal_reason_count(AGXW_G17_REASON_REFUSAL) == lines0 && sb.persisted_count == count0 &&
@@ -476,25 +477,39 @@ static void boot_b(void)
     const struct agxw_g17_ddi_entry *e;
 
     boot_begin("boot-b", 1);
+    /* 5b271c9 (FAILURE-MODES-target-rebuild.md:9-15) made a changed width or
+     * height a target rebuild, not a refusal; submit passes compare=0
+     * (agxw_g17_job.c:2186). The one translator-accepted refusal that still
+     * carries a retained/command pair is the tib_blocks cap (job.c:714-723).
+     * The translator accepts the 2-sample layout (translate.c:487-489: utile
+     * 32x32, 8-byte samples, multisample control 0x44cc) and then stores
+     * samples << 16 as tib_blocks (translate.c:716-719), over the cap. */
     begin("refused_mismatch");
     triangle_uapi(&c);
-    c.base.width_px = 128u;
+    c.base.samples = 2u, c.base.sample_size_B = 8u, c.base.ppp_multisamplectl = 0x44ccu;
     n = make_cmd(cmd, &c, sizeof(c));
+    const uint64_t tib_before = job->parameters.tib_blocks;
     refused("refused_mismatch", cmd, n, ++fence, 0, AGXW_G17_TRANSLATE_STEP_DONE);
-    check(job->refusal.compared == 1u && job->refusal.mismatch == AGXW_G17_JOB_MISMATCH_WIDTH &&
-              job->refusal.mismatch_mask == 1u && job->refusal.retained[0] == 256u &&
-              job->refusal.command[0] == 128u && job->refusal.retained[1] == job->refusal.command[1] &&
-              job->refusal.retained[3] == job->refusal.command[3],
-          "refused_mismatch: width 256 retained, 128 in the command; only width differs");
-    check(sb.have_record && sb.persisted.mismatch == 1u && sb.persisted.field == AGXW_G17_REFUSAL_NO_FIELD &&
+    const uint64_t tib_was = job->refusal.retained[AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u];
+    const uint64_t tib_now = job->refusal.command[AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u];
+    check(job->refusal.compared == 0u && job->refusal.mismatch == AGXW_G17_JOB_MISMATCH_TIB_BLOCKS &&
+              job->refusal.mismatch_mask == (1u << (AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u)) &&
+              tib_was <= AGXW_G17_JOB_TIB_BLOCKS_MAX &&
+              tib_was == tib_before && tib_now == (UINT64_C(2) << 16) && tib_now > AGXW_G17_JOB_TIB_BLOCKS_MAX,
+          "refused_mismatch: tib_blocks over the cap; a multisample command carries samples << 16 (retained %llu, command %llu)",
+          (unsigned long long)tib_was, (unsigned long long)tib_now);
+    check(sb.have_record && sb.persisted.mismatch == AGXW_G17_JOB_MISMATCH_TIB_BLOCKS &&
+              sb.persisted.field == AGXW_G17_REFUSAL_NO_FIELD &&
               sb.persisted.translate_status == 0 && sb.persisted.step == AGXW_G17_TRANSLATE_STEP_DONE &&
               sb.persisted_count == 1u,
-          "refused_mismatch: persisted (mismatch width, no field, translator accepted)");
+          "refused_mismatch: persisted (mismatch tib_blocks, no field, translator accepted)");
     e = last_entry();
     check(e != NULL && e->reason == AGXW_G17_REASON_REFUSAL && e->status == 0 &&
-              ((e->where >> 4) & 7u) == 1u && ((e->where >> 7) & 0x1fu) == 1u &&
-              ((e->where >> 16) & 0xfffu) == 0xfffu && e->detail == (256u | (UINT64_C(128) << 32)),
-          "refused_mismatch: REFUSAL line: mismatch width, retained 256, command 128");
+              ((e->where >> 4) & 7u) == AGXW_G17_JOB_MISMATCH_TIB_BLOCKS &&
+              ((e->where >> 7) & 0x1fu) == (1u << (AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u)) &&
+              ((e->where >> 16) & 0xfffu) == 0xfffu && e->detail == (tib_was | (tib_now << 32)),
+          "refused_mismatch: REFUSAL line: mismatch tib_blocks, retained and command (where 0x%x detail 0x%llx)",
+          e ? (unsigned)e->where : 0u, e ? (unsigned long long)e->detail : 0ull);
     {
         /* L1: nothing past the bytes received. */
         int zero = 1;
@@ -503,10 +518,10 @@ static void boot_b(void)
         check(zero, "refused_mismatch: the record past the %u bytes received is zero", n);
     }
     memcpy(first_record, &sb.persisted, sizeof(first_record));
-    expect_line("mismatch", 1);
-    expect_line("retained", 256);
-    expect_line("command", 128);
-    end("parameter mismatch (width 256 -> 128) | persisted, both values");
+    expect_line("mismatch", AGXW_G17_JOB_MISMATCH_TIB_BLOCKS);
+    expect_line("retained", tib_was);
+    expect_line("command", tib_now);
+    end("parameter mismatch (tib_blocks over the cap, 2 samples) | persisted, both values");
 
     begin("second_refusal");
     triangle_uapi(&c);
@@ -531,7 +546,7 @@ static void boot_b(void)
     {
         triangle_uapi(&c);
         if (i & 1u)
-            c.base.height_px = 64u; /* mismatch */
+            c.base.utile_width_px = 64u, c.base.utile_height_px = 64u; /* a translator refusal; a height change is a rebuild since 5b271c9 */
         else
             c.base.vertex_helper.binary = 1u; /* HELPER_PROGRAM, at the command step */
         n = make_cmd(cmd, &c, sizeof(c));
