@@ -4779,6 +4779,23 @@ static NTSTATUS AgxwResetEngine(const PVOID hAdapter,
     return STATUS_NOT_IMPLEMENTED;
 }
 
+/* M4 (FULL-NO-PRODUCER-FAILURES.md): which TDR handler serves this adapter.
+ * The J813 unified owner never falls through to the G14 recovery below
+ * (AgxwTryFullGpuRestart: retained-graph rebuild, AgxwRestartAscCpuRetained,
+ * a second firmware handoff, which hangs this machine; see AgxwStartDevice),
+ * whatever its session or start state: no G17 session, a failed start kept
+ * until reboot, or a poisoned owner after D3. Software only: the G17 handler
+ * touches no ASC and reports STATUS_SUCCESS (without a session it does
+ * nothing else). Any one of the three unified-device facts is enough. */
+static BOOLEAN AgxwTdrUsesG17Handler(const AGXW_ADAPTER *Adapter)
+{
+    if (AgxwUsesG17Backend(Adapter))
+        return TRUE;
+    return Adapter != NULL &&
+           (AgxwIsJ813UnifiedOwner(Adapter) || Adapter->J813UnifiedArmConsumed ||
+            Adapter->J813UnifiedResourcesReady);
+}
+
 _Use_decl_annotations_
 static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
 {
@@ -4788,8 +4805,9 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
         AGXW_TDR_RESET_PHYSICAL_STOP;
 
     /* G17 render: no recovery exists. Wedge (report success, refuse all later
-     * work) instead of a guaranteed 0x116; the session is faulted and kept. */
-    if (AgxwUsesG17Backend(adapter))
+     * work) instead of a guaranteed 0x116; the session is faulted and kept.
+     * M4: the J813 unified owner always takes this path. */
+    if (AgxwTdrUsesG17Handler(adapter))
         return AgxwG17RenderTimeout(adapter, FALSE);
     if (adapter != NULL) {
         /* Persist callback entry before any firmware/MMIO/locking work.  The
@@ -4943,7 +4961,8 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
     enum agxw_tdr_restart_disposition disposition =
         AGXW_TDR_RESTART_RETRY_HALT;
 
-    if (AgxwUsesG17Backend(adapter))
+    /* M4: the J813 unified owner never reaches AgxwTryFullGpuRestart. */
+    if (AgxwTdrUsesG17Handler(adapter))
         return AgxwG17RenderTimeout(adapter, TRUE);
 
     if (adapter != NULL) {

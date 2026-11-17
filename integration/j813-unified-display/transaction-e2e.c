@@ -54,7 +54,7 @@ struct profile {struct {ULONG l0_bit;} uat;};
 struct display {BOOLEAN Started; struct {ULONG stage;} StartTelemetry;};
 typedef struct adapter {
  BOOLEAN J813UnifiedResourcesReady,DisplayInitialized,Started,Stopping,DisplayStarted;
- BOOLEAN HardwarePrepared,FirmwareBooted,G17PrimaryWriteContract,PnpRetainedStop,J813NoGpuProducer;
+ BOOLEAN HardwarePrepared,FirmwareBooted,G17PrimaryWriteContract,PnpRetainedStop,J813NoGpuProducer,J813UnifiedArmConsumed;
  void *G17Session,*G17PrimaryPool; int DeviceLock,StartMode,StartPolicy;
  struct profile profile; struct {ULONG reported_va_bits;} Probe;
  DXGKRNL_INTERFACE DxgkInterface; ULONG DxgkInterfaceSize; DXGK_START_INFO DxgkStartInfo;
@@ -75,7 +75,7 @@ static uint32_t control[2],cpu_status[2];
 static void event(const char*s){size_t n=strlen(s);assert(used+n+2<sizeof(events));memcpy(events+used,s,n);used+=(unsigned)n;events[used++]=' ';events[used]=0;}
 static int effect(int n,const char*s){event(s);return fail_stage==n?STATUS_DEVICE_BUSY:STATUS_SUCCESS;}
 static void check(int v,const char*s){checks++;if(!v){failures++;fprintf(stderr,"FAIL %s trace=%s\n",s,events);}}
-static BOOLEAN AgxwIsJ813UnifiedOwner(PAGXW_ADAPTER a){return a&&a->J813UnifiedResourcesReady&&a->StartMode==2;}
+static BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *a){return a&&a->J813UnifiedResourcesReady&&a->StartMode==2;}
 static int AgxwSelectHardwareProfile(PAGXW_ADAPTER a){a->profile.uat.l0_bit=42;return effect(1,"profile");}
 static struct profile *AgxwHardwareProfile(PAGXW_ADAPTER a){return &a->profile;}
 static int agxw_start_policy_for_mode(int m,int*p){*p=m;return 0;}
@@ -129,6 +129,21 @@ static struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER a){return a->G17Se
 static int AppleDisplayLibraryStopDevice(struct display*d){display_stops++;check(boot.retained_stop==2,"display stop after ASC readback");int s=effect(13,"display-stop");if(!s)d->Started=0;return s;}
 static int AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(struct display*d,ULONG t,PDXGK_DISPLAY_INFORMATION p){(void)t;int s=AppleDisplayLibraryStopDevice(d);if(!s){p->Width=2560;p->Height=1664;p->Pitch=10240;p->PhysicAddress.QuadPart=0x100000;}return s;}
 #include "transaction-kmd.inc"
+/* M4: the route (model of AppleAgxWddm.h's AgxwUsesG17Backend), the G17 timeout handler
+ * (modelled: the real one is source-checked to touch no ASC or firmware), and the sentinel
+ * that stands for the G14 recovery (AgxwTryFullGpuRestart -> AgxwRestartAscCpuRetained). */
+#define AGXW_START_MODE_G17_RENDER 4
+typedef void *HANDLE;
+enum agxw_tdr_reset_disposition {AGXW_TDR_RESET_PHYSICAL_STOP};
+enum agxw_tdr_restart_disposition {AGXW_TDR_RESTART_RETRY_HALT};
+static unsigned g14_reached,g17_timeouts;
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER (-8)
+#endif
+static BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER*a){return a&&a->G17Session&&(a->StartMode==AGXW_START_MODE_G17_RENDER||AgxwIsJ813UnifiedOwner(a));}
+static NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER a,BOOLEAN restart){(void)a;(void)restart;g17_timeouts++;event("g17-timeout");return STATUS_SUCCESS;}
+static NTSTATUS AgxwG14RecoveryReached(PAGXW_ADAPTER a,const char*ddi){(void)a;(void)ddi;g14_reached++;event("G14-ASC-RESTART");return STATUS_DEVICE_BUSY;}
+#include "transaction-tdr.inc"
 static void reset(AGXW_ADAPTER*a){memset(a,0,sizeof(*a));memset(&boot,0,sizeof(boot));vticks=0;clock100=1000000u;persists=0;queue_proofs=0;a->J813UnifiedResourcesReady=a->DisplayInitialized=a->J813NoGpuProducer=1;dcp_arm_deletes=0;agxw_lifecycle_init(&a->Lifecycle);events[0]=0;used=0;fail_stage=marker=unarmed=queue_busy=readback_busy=cpu_writes=display_stops=quiesces=0;}
 static int start(AGXW_ADAPTER*a,int unified){DXGKRNL_INTERFACE i={sizeof(i),a};DXGK_START_INFO s={0};ULONG ns=99,nc=99;int r=AgxwG17BackendStart(a,&s,&i,&ns,&nc,unified);check(r==0?(ns==(unsigned)unified&&nc==(unsigned)unified):(ns==0&&nc==0),"only complete start publishes source counts");return r;}
 static void save(const char*dir,const char*name,int status){char p[1024];snprintf(p,sizeof(p),"%s/%s.json",dir,name);FILE*f=fopen(p,"w");assert(f);fprintf(f,"{\"case\":\"%s\",\"status\":%d,\"trace\":\"%s\",\"checks\":%u,\"failures\":%u}\n",name,status,events,checks,failures);fclose(f);}
@@ -144,6 +159,19 @@ int main(int argc,char**argv){assert(argc==2);AGXW_ADAPTER a;int r;char name[64]
     for that sequence is the power workflow (integration/j813-unified-power). */
  reset(&a);unarmed=1;r=start(&a,1);check(r!=0&&!marker&&!a.G17PrimaryPool&&!a.G17Session&&!a.Started&&dcp_arm_deletes==0&&!strstr(events,"marker"),"arm-absent start at BackendStart: no marker, no pool, no DCP arm deleted");
  unarmed=0;events[0]=0;used=0;r=start(&a,1);check(r==0&&a.Started&&marker==1&&strstr(events,"unified-arm marker pool")!=NULL,"armed start after an arm-absent start (BackendStart level) claims the marker once and starts");save(argv[1],"arm-absent-then-armed-backend",r);
+ /* M4: both TDR DDIs on the unified owner, in every state, take the G17 handler: success,
+    no ASC write, never the G14 recovery. Each state but the first two needs the guard. */
+ {static const struct {const char*name;int session,mode,armed,res,poisoned;} st[]={
+   {"live",1,2,1,1,0},{"poisoned-after-d3",1,2,1,1,1},{"no-session-failed-start-kept",0,2,1,1,0},
+   {"no-session-poisoned",0,2,1,1,1},{"owner-predicate-false-arm-consumed",0,0,1,0,0},{"resources-only",0,0,0,1,0}};
+  for(unsigned i=0;i<sizeof(st)/sizeof(st[0]);i++){char msg[200];reset(&a);a.G17Session=st[i].session?(void*)&boot:NULL;a.StartMode=st[i].mode;
+   a.J813UnifiedArmConsumed=st[i].armed;a.J813UnifiedResourcesReady=st[i].res;a.CompletionPoisoned=a.MailboxPoisoned=a.PagingPoisoned=st[i].poisoned;
+   g14_reached=g17_timeouts=0;r=AgxwResetFromTimeout((HANDLE)&a);int r2=AgxwRestartFromTimeout((HANDLE)&a);
+   snprintf(msg,sizeof(msg),"M4 TDR %s: reset and restart report success through the G17 handler, no ASC write, no G14 recovery",st[i].name);
+   check(r==0&&r2==0&&g17_timeouts==2&&g14_reached==0&&cpu_writes==0&&!strstr(events,"G14"),msg);snprintf(name,sizeof(name),"tdr-%s",st[i].name);save(argv[1],name,r2);}
+  /* Contrast: an adapter with none of the unified facts reaches the sentinel, so the sentinel is live. */
+  reset(&a);a.J813UnifiedResourcesReady=0;a.StartMode=0;g14_reached=0;(void)AgxwResetFromTimeout((HANDLE)&a);
+  check(g14_reached==1,"contrast: an adapter with no unified fact takes the G14 path (the sentinel is reachable)");}
  reset(&a);check(start(&a,0)==0&&!a.G17PrimaryPool&&!a.DisplayStarted&&!strstr(events,"dcp-start"),"legacy G17R remains headless");check(dcp_arm_deletes==0&&strstr(events,"prewarm")!=NULL,"legacy G17R keeps its prewarm and never touches DCP arms");save(argv[1],"legacy-render-only",0);
  for(int f=9;f<=13;f++){reset(&a);check(start(&a,1)==0,"failure sweep starts live");fail_stage=f;r=AgxwJ813StopUnified(&a,0,0,NULL);check(r!=0&&a.G17Session&&a.G17PrimaryPool&&!a.PnpRetainedStop,"stop failure retains owners without success");check(f==13||cpu_writes==0,"no ASC stop before drain proof");fail_stage=0;check(AgxwJ813StopUnified(&a,0,0,NULL)==0,"same transaction retry completes");snprintf(name,sizeof(name),"stop-failure-%d",f);save(argv[1],name,r);}
  reset(&a);check(start(&a,1)==0,"pending queue starts live");queue_busy=1;r=AgxwJ813StopUnified(&a,0,0,NULL);check(r!=0&&!cpu_writes&&!quiesces&&!a.Stopping&&a.SubmitStopping,"pending queue keeps service alive and display owned");check(a.KmdWaits.timeouts[AGXW_KMD_WAIT_STOP_RETIRE]==1&&a.KmdWaits.backstops[AGXW_KMD_WAIT_STOP_RETIRE]==0&&a.KmdWaits.timeout_us[AGXW_KMD_WAIT_STOP_RETIRE]>=10000000u&&a.KmdWaits.timeout_us[AGXW_KMD_WAIT_STOP_RETIRE]<=10001000u&&persists==1,"pending queue: the retirement wait expires at 10 s of interrupt time, recorded and persisted once (stage B 3a)");queue_busy=0;check(AgxwJ813StopUnified(&a,0,0,NULL)==0,"retirement permits later stop");save(argv[1],"pending-queue",r);

@@ -16,7 +16,7 @@ def mac(t,n):
  return m.group(0)
 def main():
  a=argparse.ArgumentParser();a.add_argument('--out',type=pathlib.Path,required=True);x=a.parse_args();o=x.out.resolve();o.mkdir(parents=True,exist_ok=False);(o/'cases').mkdir()
- c=R/'drivers/AppleAgxWddm/core';k=R/'drivers/AppleAgxWddm/km';inputs=[k/'AppleAgxWddm.h',c/'agxw_kmd_wait.h',H/'transaction-e2e.c',H/'transaction-run.py',H/'START-STOP-FAILURES.md',k/'AppleAgxWddm.c',k/'AppleAgxWddmG17.c',c/'agxw_g17_boot.c',c/'agxw_lifecycle.c',c/'agxw_lifecycle.h',c/'agxw_g17_boot.h']
+ c=R/'drivers/AppleAgxWddm/core';k=R/'drivers/AppleAgxWddm/km';inputs=[k/'AppleAgxWddmG17Render.c',k/'AppleAgxWddm.h',c/'agxw_kmd_wait.h',H/'transaction-e2e.c',H/'transaction-run.py',H/'START-STOP-FAILURES.md',k/'AppleAgxWddm.c',k/'AppleAgxWddmG17.c',c/'agxw_g17_boot.c',c/'agxw_lifecycle.c',c/'agxw_lifecycle.h',c/'agxw_g17_boot.h']
  before={str(p):pin(p) for p in inputs}
  # Source fact: in AgxwStartDevice the unified preflight runs, and returns on
  # refusal, before any once-per-boot marker claim. (Boot 157's same-boot
@@ -25,6 +25,24 @@ def main():
  assert pi<ri<sd.index('AgxwClaimStartDeviceMarker('),'preflight refusal must precede the marker claim'
  ht=(k/'AppleAgxWddm.h').read_text();(o/'transaction-kmd.inc').write_text('\n'.join([fn(ht,n) for n in ['AgxwKmdWaitBegin','AgxwKmdWaitExpired','AgxwKmdWaitStep','AgxwKmdWaitDone']]+[fn((k/'AppleAgxWddm.c').read_text(),n) for n in ['AgxwJ813StartFailedAfterArm','AgxwG17BackendStart','AgxwJ813StopUnified']]))
  (o/'transaction-platform.inc').write_text(fn((k/'AppleAgxWddmG17.c').read_text(),'AgxwG17SessionStopRetained'))
+ # M4: the actual TDR handler choice and both TDR DDIs, each cut right after its
+ # handler guard; the G14 remainder (AgxwTryFullGpuRestart, AgxwRestartAscCpuRetained,
+ # the second firmware handoff) is replaced by a sentinel that records it was reached.
+ mt=(k/'AppleAgxWddm.c').read_text();tdr=[fn(mt,'AgxwTdrUsesG17Handler')]
+ dre=r'(?:const\s+)?(?:enum\s+)?\w+\s+\*?\s*(\w+)(?:\s*=\s*[^;]+)?'
+ for ddi,flag in [('AgxwResetFromTimeout','FALSE'),('AgxwRestartFromTimeout','TRUE')]:
+  body=fn(mt,ddi);guard='if (AgxwTdrUsesG17Handler(adapter))\n        return AgxwG17RenderTimeout(adapter, '+flag+');'
+  at=body.index(guard);head=re.sub(r'/\*.*?\*/','',body[body.index('{')+1:at],flags=re.S)
+  decls=[s.strip() for s in head.split(';') if s.strip()]
+  assert all(re.fullmatch(dre,s,re.S) for s in decls),(ddi,'the guard must be the first statement')
+  names=[re.fullmatch(dre,s,re.S).group(1) for s in decls]
+  rest=body[at+len(guard):]
+  if ddi=='AgxwRestartFromTimeout':assert 'AgxwTryFullGpuRestart(' in rest,'the G14 remainder is the ASC restart'
+  tdr.append(body[:at+len(guard)]+'\n    '+' '.join('(void)%s;'%n for n in names if n!='adapter')+'\n    return AgxwG14RecoveryReached(adapter, "%s");\n}\n'%ddi)
+ (o/'transaction-tdr.inc').write_text('\n'.join(tdr)+'\n')
+ kc='\n'.join(q.read_text() for q in sorted(k.glob('*.c')))
+ assert len(re.findall(r'\bAgxwTryFullGpuRestart\(',mt))==2 and len(re.findall(r'\bAgxwRestartAscCpuRetained\(',kc))==2,'ASC restart reachable only through AgxwRestartFromTimeout'
+ rt=fn((k/'AppleAgxWddmG17Render.c').read_text(),'AgxwG17RenderTimeout');assert not re.search(r'\bAgxw\w*(?:Asc|Firmware|Restart)\w*\(',rt),'the G17 timeout handler touches no ASC or firmware'
  bt=(c/'agxw_g17_boot.c').read_text();(o/'transaction-boot.inc').write_text('\n'.join([mac(bt,n) for n in ['BACKSTOP','STOP_WAIT_US','STOP_STEP_US']]+[fn(bt,n) for n in ['ticks','wait_elapsed_us','wait_expired','wait_done','wait_timeout','cpu_stop_all','agxw_g17_boot_stop_retained']]))
  cc=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve();before[str(cc)]=pin(cc)
  cmd=[str(cc),'-std=c17','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-g','-I'+str(c),'-I'+str(o),'-I'+str(R/'drivers/AppleAgxGpu/cores/agx-uat-core'),'-MMD','-MF',str(o/'dependencies.d'),'-o',str(o/'workflow'),str(H/'transaction-e2e.c'),str(c/'agxw_lifecycle.c')]
@@ -37,6 +55,7 @@ def main():
  for name,file,old,new,witness in [
   ('skip-caps','transaction-kmd.inc','status = AgxwStartDisplayFlip(adapter);','status = STATUS_SUCCESS;','partial startup never publishes'),
   ('skip-queue-proof','transaction-kmd.inc','ready = AgxwG17RenderCpuAccessReadyLocked(Adapter);','ready = TRUE;','pending queue keeps service alive'),
+  ('tdr-guard-removed','transaction-tdr.inc','(AgxwIsJ813UnifiedOwner(Adapter) || Adapter->J813UnifiedArmConsumed ||\n            Adapter->J813UnifiedResourcesReady)','FALSE','M4 TDR'),
   ('skip-asc-readback','transaction-boot.inc','if ((control & 0x30u) == 0u && (status & 0x23u) == 0x22u)','if ((control & 0x30u) == 0u && (status & 0u) == 0u)','bad ASC readback retains')]:
   d=o/name;d.mkdir();(d/'cases').mkdir()
   for inc in o.glob('transaction-*.inc'):(d/inc.name).write_bytes(inc.read_bytes())

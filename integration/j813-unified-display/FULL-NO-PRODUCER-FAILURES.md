@@ -167,13 +167,89 @@ FP27. Sources/children not 1/1, or AgxwStartDisplayFlip fails (including
      FP21's cadence refusal): the owner is attached and POST is held by the
      library; the start returns failure with everything retained (no G14
      rollback, SubmitStopping set). No flip has been issued, so the panel
-     still shows the boot framebuffer through the DCP [inferred]; dxgkrnl
-     does not call StopDevice for a failed start, so POST is not handed back
-     and BasicDisplay cannot draw over it until reboot [inferred; hardware
-     answer]. Stated as a known risk of the full start.
+     still shows the boot framebuffer through the DCP [inferred].
+     Corrected 2026-11-17: the earlier text said dxgkrnl does not call
+     StopDevice for a failed start. PnP does remove a device whose start
+     failed, and AgxwRemoveDevice called AgxwStopDevice first, which for the
+     unified owner ran AgxwJ813StopUnified: flip quiesce, the G17 firmware
+     stop, and the display core's never-proven stop path.
+     Now M1 (618962c, 546f371, 70040a1, power branch): once the unified arm
+     was consumed and the lifecycle never published, Remove keeps every
+     owner, runs no stop stage, pins the driver image and the PDO until
+     reboot, and returns STATUS_SUCCESS. POST is not handed back, and
+     BasicDisplay cannot be relied on to draw (M7). Cases: the power
+     workflow (integration/j813-unified-power).
 FP28. Any trap condition (DCP restart, setPowerState(0), whole-stream SID0,
      DART error write) on these paths: model traps in the existing display
      workflows (quiesce-e2e, scanout-verify) stay green.
+
+## F2. Reviewer items M4, M5, M7, M8 (2026-11-17)
+
+M4. A TDR on the unified owner reaches the G14 recovery: ResetFromTimeout
+    and RestartFromTimeout falling through to AgxwTryFullGpuRestart, i.e.
+    AgxwRestartAscCpuRetained and a second firmware handoff, which hangs
+    this machine (AgxwStartDevice comment).
+    Facts:
+    - Presents and paging complete on the CPU: the CDD blt into the
+      standard primary, the snapshot copy, CPU paging.
+    - With no GPU producer, no job reaches the firmware (the gate).
+    - So a TDR needs a stuck packet: a fence that is never signalled, such
+      as a present whose completion is lost.
+    Required: both DDIs take the G17 handler for the unified owner in every
+    state: live, poisoned after D3, no G17 session, a failed start kept
+    until reboot, the owner predicate false with the arm consumed, or only
+    the resource admission set. AgxwTdrUsesG17Handler decides; any one
+    unified fact is enough, and none depends on a session existing.
+    What dxgkrnl gets: STATUS_SUCCESS from both DDIs, software only, no ASC
+    access.
+    - Without a session the handler does nothing else.
+    - With one, it marks the timeout pending; the next service step faults
+      the session and later work is refused (a wedge).
+    - Why success: a failing DxgkDdiResetFromTimeout escalates to bugcheck
+      0x116. The existing route's comment says "instead of a guaranteed
+      0x116"; the WDK contract was not re-read here.
+    - dxgkrnl then treats the adapter as reset, aborts the timed-out packets
+      and resumes; on this owner nothing is on the GPU.
+    Case: the transaction workflow's tdr-* cases (six states, plus a
+    contrast showing the G14 sentinel is reachable for a non-unified
+    adapter). Mutant tdr-guard-removed is killed. Source checks:
+    AgxwRestartAscCpuRetained is reachable only through
+    AgxwTryFullGpuRestart, which only AgxwRestartFromTimeout calls after the
+    guard; the G17 handler calls no ASC or firmware function.
+M5. A late or missing flip completion, or a DCP crash.
+    - The cookie never advances, and the vsync timer keeps reporting the
+      displayed address.
+    - dxgkrnl keeps the flip outstanding, the compositor's presents block,
+      and the desktop freezes until reboot.
+    - Nothing here recovers it; this is a stated risk of the first armed
+      run. The cookie and no-release-by-time behaviour are covered by the
+      cadence workflow's FP22 cases and session item 56.
+    - Fix (b) holds: a late D590 copies nothing (SNAPSHOT-FLIP-FAILURES.md
+      SF4).
+M7. BasicDisplay after a failed unified start. Whether dxgkrnl falls back to
+    BasicDisplay is a hardware question. Nothing in the driver, the sheet or
+    the runner may rely on it.
+M8. A device restart or disable on the armed boot after a successful start
+    runs the full unified stop: flip quiesce, the G17 firmware stop, and the
+    display core's stop path, which has never completed on hardware.
+    - The runner's sheet forbids it.
+    - The power branch's commit B (the Stop DDI guard) is the code side;
+      until it is picked, nothing in this tree prevents it.
+
+Coverage status of items the reviewer listed as without a case:
+- FP10: inferred; no case. A direct-scanout primary needs a UMD request,
+  and the refusing stub makes none.
+- FP16: a source check only. It proves the gate precedes the later calls
+  in AgxwG17RenderSubmitLocked, not that it is the only gate site.
+- FP17: a source check over AppleAgxWddmG17Render.c and AppleAgxWddm.c only
+  (the gate worker extends it).
+- FP19: stated; the hardware evidence is the DDI journal.
+- FP22: covered as listed above.
+- FP26: inferred; hardware answer.
+- FP27: covered by the power workflow for Remove; what the panel shows is
+  inferred.
+- FP29: V2 and AgxwJ813SnapshotCopyV1 carry no pointer by layout, checked
+  through their decoders; no explicit pointer-scan case.
 
 ## G. Evidence and regressions
 
