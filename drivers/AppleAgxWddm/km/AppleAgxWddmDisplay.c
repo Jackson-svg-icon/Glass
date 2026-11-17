@@ -38,6 +38,10 @@
 #define AGXW_FLIP_POISON_INCOMPAT       5u
 #define AGXW_FLIP_POISON_NOT_COMPLETED  6u
 #define AGXW_FLIP_POISON_OTHER          9u
+/* AgxwAdmissionTrace detail (stage AGXW_ADMISSION_DISPLAY_START) when the
+ * unified owner's flip start refuses its nominal interval (FP21): Arg0 the
+ * period in 100 ns, Arg1 the mode refresh in mHz, Arg2 the refresh in Hz. */
+#define AGXW_DISPLAY_START_DETAIL_CADENCE 0xCAD00021u
 
 
 /* DXGK_SETVIDPNSOURCEADDRESS_FLAGS this driver will act on: ModeChange,
@@ -518,6 +522,24 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     if (Adapter->Display.ActiveVsyncPeriod100ns == 0u ||
         Adapter->Display.ActiveRefreshMilliHz == 0u ||
         Adapter->Display.ActiveRefreshHz == 0u) {
+        return STATUS_GRAPHICS_INVALID_FREQUENCY;
+    }
+    /* Stage E FP21: the unified owner's cadence is a nominal timer (an
+     * accepted limit). Its interval must be the reported mode's refresh
+     * within one 100 ns step, checked before the timer, the scanout
+     * interface and publication: on a mismatch nothing is queried, mapped,
+     * armed or published, the gate stays closed, and the reason is recorded. */
+    if (j813 && !agxw_j813_cadence_matches(
+                    Adapter->Display.ActiveVsyncPeriod100ns,
+                    Adapter->Display.ActiveRefreshMilliHz)) {
+        (VOID)InterlockedExchange(&Adapter->DisplayFlipLastStatus,
+                                  (LONG)STATUS_GRAPHICS_INVALID_FREQUENCY);
+        AgxwWriteAdmissionTrace(Adapter, AGXW_ADMISSION_DISPLAY_START,
+            AGXW_DISPLAY_START_DETAIL_CADENCE,
+            STATUS_GRAPHICS_INVALID_FREQUENCY,
+            Adapter->Display.ActiveVsyncPeriod100ns,
+            Adapter->Display.ActiveRefreshMilliHz,
+            Adapter->Display.ActiveRefreshHz, AGXW_DIAG_PERSIST_LIFECYCLE);
         return STATUS_GRAPHICS_INVALID_FREQUENCY;
     }
     /* ActiveVsyncPeriod100ns is a 32-bit WDDM timer interval, so promoting

@@ -134,6 +134,7 @@ sources=(
     "$driver_dir/core/agxw_j813_resources.c"
     "$driver_dir/core/agxw_j813_admission.c"
     "$driver_dir/core/agxw_j813_noprod.c"
+    "$driver_dir/core/agxw_j813_cadence.c"
     "$driver_dir/km/AppleAgxWddmG17Render.c"
     "$driver_dir/km/AppleAgxWddmHardware.c"
     "$driver_dir/km/AppleAgxWddmHwSched.c"
