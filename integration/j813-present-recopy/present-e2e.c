@@ -459,6 +459,67 @@ static void h1_modeset(UINT flags)
 static void case_h1_modeset_01(void) { h1_modeset(0x01u); }
 static void case_h1_modeset_05(void) { h1_modeset(0x05u); }
 
+/* Ruling 8, the flip-slot history (main writer's finding): QueueFlipForBlt
+ * does not write DisplayFlipSlotSetAddressFlags for its flip slot and the
+ * release does not clear it, so a blt re-present carries the flags of the
+ * address set that last used that flip-slot index. Here the history is
+ * explicit: the address set of P (flags `flags`) runs on flip slot 0, every
+ * flip slot is free again, and the blt re-presents (into another primary Q at
+ * its own address, so a latch would be visible) reserve flip slot 0 first.
+ * Ruled: the address set latches P after its D590; blt re-presents latch
+ * nothing, whatever the slot's history, and leave P. */
+static int flip_slots_free(void)
+{
+    for (unsigned i = 0; i < AGXW_DISPLAY_FLIP_SLOT_COUNT; i++)
+        if (A->DisplayFlipSlots[i].Busy != 0)
+            return 0;
+    return 1;
+}
+static void blt_after(UINT flags)
+{
+    MODEL_ALLOC *p = new_primary(), *q = new_primary();
+    const PHYSICAL_ADDRESS xq = {.QuadPart = 0x1040000};
+    char what[220];
+    CHECK(NT_SUCCESS(AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE)), "vsync enabled");
+    settle(50000);
+    M.present_delay_us = 16000;
+    int free0 = flip_slots_free();
+    NTSTATUS s = set_address(p, 0x63000001u, PRIMARY, flags);
+    int d = settle_until_shown(0x63000001u, 100000);
+    unsigned latch = M.reported_n;
+    settle(30000);
+    ULONG history = A->DisplayFlipSlotSetAddressFlags[0];
+    snprintf(what, sizeof(what), "history: the address set of P (flags %02x) ran on flip slot 0, which records "
+             "flags %02x; all flip slots free again", flags, (unsigned)history);
+    CHECK(free0 && NT_SUCCESS(s) && d && flip_slots_free() && history == flags, what);
+    snprintf(what, sizeof(what), "the address set (flags %02x) latches P after its D590: every vsync reports P",
+             flags);
+    CHECK(M.reported_n > latch && reports_since(latch, PRIMARY.QuadPart, 1), what);
+    unsigned mark = M.reported_n;
+    static const uint32_t delays[4] = {16000, 16000, 300000, 16000};
+    unsigned ok = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t seed = 0x63000010u + i;
+        M.present_delay_us = delays[i];
+        (void)blt_at(q, seed, xq);
+        ok += settle_until_shown(seed, delays[i] + 50000u);
+        settle(20000);
+    }
+    unsigned zeros = 0, ps = 0, qs = 0, other = 0;
+    for (unsigned i = mark; i < M.reported_n; i++)
+        M.reported[i] == 0 ? zeros++ : M.reported[i] == PRIMARY.QuadPart ? ps++ :
+        M.reported[i] == xq.QuadPart ? qs++ : other++;
+    printf("INFO flags %02x history: %u vsyncs after the blt re-presents began: %u report P, %u report Q (the blt's "
+           "address), %u report 0, %u other\n", flags, M.reported_n - mark, ps, qs, zeros, other);
+    CHECK(ok == 4u, "four blt re-presents of Q (on-time, on-time, late, on-time) each reach the panel");
+    snprintf(what, sizeof(what), "blt re-presents on flip slot 0 last used by flags %02x latch nothing: every vsync "
+             "still reports P, never Q, never 0, never a slot", flags);
+    CHECK(M.reported_n > mark && ps == M.reported_n - mark && no_slot_reported(), what);
+}
+static void case_blt_after_01(void) { blt_after(0x01u); }
+static void case_blt_after_04(void) { blt_after(0x04u); }
+static void case_blt_after_05(void) { blt_after(0x05u); }
+
 /* Ruling 8: a mode-set address set whose own D590 never comes latches nothing. */
 static void modeset_missing(UINT flags)
 {
@@ -632,6 +693,9 @@ static const struct { const char *name; void (*fn)(void); } cases[] = {
     {"h1-sequence", case_h1_sequence},
     {"h1-modeset-01", case_h1_modeset_01},
     {"h1-modeset-05", case_h1_modeset_05},
+    {"blt-after-01", case_blt_after_01},
+    {"blt-after-04", case_blt_after_04},
+    {"blt-after-05", case_blt_after_05},
     {"modeset-missing-01", case_modeset_missing_01},
     {"modeset-missing-05", case_modeset_missing_05},
     {"null-allocation-set", case_null_allocation_set},

@@ -50,6 +50,17 @@ def latch_on_flag_test(disp):
     return disp[:j] + FLAG_TEST + disp[k:]
 
 
+# Ruling 8, the main writer's planned change: QueueFlipForBlt stores 0 as its
+# flip slot's SetAddress flags. Mutant: any statement in AgxwDisplayQueueFlipForBlt
+# that writes DisplayFlipSlotSetAddressFlags is removed (none today: identical).
+def blt_keeps_stale_flags(disp):
+    import re
+    start = disp.index('\nNTSTATUS AgxwDisplayQueueFlipForBlt(')
+    end = disp.index('\n}\n', start)
+    body = re.sub(r'\n[^\n;]*DisplayFlipSlotSetAddressFlags\s*\[[^;]*;', '\n', disp[start:end])
+    return disp[:start] + body + disp[end:]
+
+
 MUTANTS = [
     # The refill takes a slot that is NOT retired: in steady state that is the one on screen.
     ('copy-into-current', [(RETIRED, "        if (retired != 0u) {\n            continue;\n        }\n"
@@ -64,8 +75,9 @@ MUTANTS = [
     # The slot is presented without the copy (the stale bytes the DCP must catch).
     ('present-without-copy', [(FILL, "    status = STATUS_SUCCESS;\n")]),
     ('latch-on-flag-test', [(latch_on_flag_test, None)]),
+    ('blt-keeps-stale-flags', [(blt_keeps_stale_flags, None)]),
 ]
-CASES = ['h1-modeset-01', 'h1-modeset-05', 'modeset-missing-01', 'modeset-missing-05', 'null-allocation-set',
+CASES = ['h1-modeset-01', 'h1-modeset-05', 'blt-after-01', 'blt-after-04', 'blt-after-05', 'modeset-missing-01', 'modeset-missing-05', 'null-allocation-set',
          'cookie-modechange', 'h1-sequence', 'cookie-flip', 'cookie-blt', 'fresh-each-present', 'record-counts', 'hold-both-busy', 'first-into-slot0', 'quiesce-race', 'stuck-swap',
          'no-dart-per-present', 'three-buffers', 'byte-exact', 'destroyed-allocation', 'partial-copy']
 
