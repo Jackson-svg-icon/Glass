@@ -9,7 +9,13 @@
  * DCP side: scanout-model.c, the actual J813 session and scanout cores on the
  * AppleDisplay simulated DCP, which checks that every external surface page is
  * the registered physical page and holds the registered bytes. The glue
- * between them (the flip worker's map/present/unmap calls) is modeled here. */
+ * between them (the flip worker's map/present/unmap calls) is modeled here.
+ * That glue maps per present, which the driver never does: it does not
+ * exercise the real flip worker or its surface cache (see
+ * SNAPSHOT-FLIP-FAILURES.md, evidence correction). */
+#include <stdint.h>
+static uint64_t interrupt_time; /* KeQueryInterruptTime, 100 ns */
+static uint64_t KeQueryInterruptTime(void) { return interrupt_time; }
 #include "actual.h"
 #include "scanout-model.h"
 static unsigned checks;
@@ -275,6 +281,41 @@ int main(void)
               retired == 0 && sm_unmap(t4) != 0,
           "D590 never (2 s observed): the current frame holds, nothing is retired or unmapped by time");
     CHECK(sm_finish() == 0, "DCP model: every scanned page and byte matched, no whole-stream SID0 flush, iBoot untouched");
+    /* Fix (b) visibility (SF17): the actual AgxwStandardSnapshotAccount, as
+     * AgxwDisplayRefillSnapshotSlot calls it once per present attempt. */
+    {
+        struct agxw_j813_snapshot_copy_v1 rec;
+        AGXW_G17_PRIMARY_POOL *p = adapter.G17PrimaryPool;
+        int held_lock = locked;
+        locked = 0; /* the flip worker calls it with no lock held; it takes DeviceLock */
+        memset(&p->CopyRecord, 0, sizeof(p->CopyRecord));
+        p->CopyFlushedAt100ns = 0;
+        interrupt_time = 1000u;
+        memset(&rec, 0, sizeof(rec));
+        CHECK(AgxwStandardSnapshotAccount(&adapter, FALSE, TRUE, 30u, 4000u, 17039360u, &rec) &&
+                  rec.magic == AGXW_J813_SNAPSHOT_COPY_MAGIC && rec.bytes == 80u && rec.copies == 1u &&
+                  rec.flushes == 1u && rec.copy_total_us == 4000u && rec.lock_wait_total_us == 30u &&
+                  rec.copy_bytes == 17039360u,
+              "copy record: the first refill is counted and flushed at once");
+        interrupt_time += 1000000u; /* 0.1 s */
+        CHECK(!AgxwStandardSnapshotAccount(&adapter, FALSE, TRUE, 10u, 5000u, 17039360u, &rec) &&
+                  p->CopyRecord.copies == 2u && p->CopyRecord.copy_max_us == 5000u &&
+                  p->CopyRecord.lock_wait_max_us == 30u && p->CopyRecord.copy_total_us == 9000u,
+              "copy record: a refill 0.1 s later advances the counts without a flush");
+        interrupt_time += 10000000u; /* 1 s */
+        CHECK(AgxwStandardSnapshotAccount(&adapter, TRUE, FALSE, 0u, 0u, 0u, &rec) && rec.held == 1u &&
+                  rec.copies == 2u && rec.flushes == 2u && rec.lock_waits == 2u,
+              "copy record: a held present a second later is counted as held and flushes both refills");
+        interrupt_time += 10000000u;
+        CHECK(AgxwStandardSnapshotAccount(&adapter, FALSE, FALSE, 7u, 0u, 17039360u, &rec) &&
+                  rec.failures == 1u && rec.copies == 2u && rec.lock_waits == 3u && rec.lock_wait_total_us == 47u,
+              "copy record: a failed refill counts its lock wait and a failure, not a copy");
+        locked = held_lock;
+        printf("RECORD ");
+        for (size_t i = 0; i < sizeof(rec); i++)
+            printf("%02x", ((const unsigned char *)&rec)[i]);
+        printf("\n");
+    }
     printf("WORKFLOW PASS checks=%u hardware=false\n", checks);
     return 0;
 }

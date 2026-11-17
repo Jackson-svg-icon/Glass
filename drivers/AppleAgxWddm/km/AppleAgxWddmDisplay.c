@@ -23,6 +23,7 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "agxw_j813_snapshot_copy.h"
 
 #define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
 
@@ -2130,6 +2131,41 @@ static VOID AgxwDisplayMapScanoutResult(
         &Adapter->DisplayMapScanoutLastStatus, (LONG)Status);
 }
 
+/* Fix (b) visibility, SF17: count, total and maximum of the DeviceLock wait
+ * and of the copy under it, per refill, and the presents held; written to
+ * the driver key as AgxwJ813SnapshotCopyV1 at most once a second (decoder:
+ * integration/j813-unified-display/decode-snapshot-copy-v1.py). The flip
+ * worker is PASSIVE and holds no lock here. */
+static VOID AgxwDisplayAccountSnapshotCopy(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN Held, _In_ BOOLEAN Copied,
+    _In_ LONG64 LockWaitTicks, _In_ LONG64 CopyTicks, _In_ LONG64 Frequency,
+    _In_ SIZE_T Bytes)
+{
+    struct agxw_j813_snapshot_copy_v1 record;
+    uint64_t wait_us = 0u;
+    uint64_t copy_us = 0u;
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+
+    if (Frequency > 0) {
+        if (LockWaitTicks > 0)
+            wait_us = (uint64_t)LockWaitTicks * 1000000u / (uint64_t)Frequency;
+        if (CopyTicks > 0)
+            copy_us = (uint64_t)CopyTicks * 1000000u / (uint64_t)Frequency;
+    }
+    RtlZeroMemory(&record, sizeof(record));
+    if (!AgxwStandardSnapshotAccount(Adapter, Held, Copied, wait_us, copy_us,
+                                     Bytes, &record))
+        return;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(
+            Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+            KEY_SET_VALUE, &key)))
+        return;
+    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotCopyV1");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &record, sizeof(record));
+    ZwClose(key);
+}
+
 /* Fix (b), SF1-SF4, SF7, SF11, SF15, SF16: a standard primary's present.
  * Refill the slot the DCP retired that is not the pending present's, then
  * name that slot. Both slots busy: hold (STATUS_DEVICE_BUSY, nothing copied).
@@ -2146,6 +2182,7 @@ static NTSTATUS AgxwDisplayRefillSnapshotSlot(
     _Outptr_ PAGXW_DISPLAY_SCANOUT_SURFACE *SurfaceOut)
 {
     PAGXW_DISPLAY_SCANOUT_SURFACE target = NULL;
+    LARGE_INTEGER frequency, lock_requested, lock_acquired, copy_done;
     ULONG target_slot = 0u;
     ULONG found = 0u;
     ULONG index;
@@ -2189,17 +2226,25 @@ static NTSTATUS AgxwDisplayRefillSnapshotSlot(
             AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
     }
     if (target == NULL) {
+        AgxwDisplayAccountSnapshotCopy(Adapter, TRUE, FALSE, 0, 0, 0, 0u);
         return AgxwDisplayGetOrMapResult(
             Adapter, STATUS_DEVICE_BUSY, AGXW_DISPLAY_GET_OR_MAP_STAGE_EVICT);
     }
     (VOID)AgxwDisplayGetOrMapResult(
         Adapter, STATUS_PENDING, AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
+    lock_requested = KeQueryPerformanceCounter(&frequency);
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    lock_acquired = KeQueryPerformanceCounter(NULL);
     status = AgxwStandardSnapshotFillLocked(
         Adapter, View->Allocation, Length, target_slot);
+    copy_done = KeQueryPerformanceCounter(NULL);
     ExReleasePushLockExclusive(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
+    AgxwDisplayAccountSnapshotCopy(
+        Adapter, FALSE, NT_SUCCESS(status),
+        lock_acquired.QuadPart - lock_requested.QuadPart,
+        copy_done.QuadPart - lock_acquired.QuadPart, frequency.QuadPart, Length);
     if (!NT_SUCCESS(status)) {
         return AgxwDisplayGetOrMapResult(
             Adapter, status, AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);

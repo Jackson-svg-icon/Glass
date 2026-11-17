@@ -5176,6 +5176,10 @@ NTSTATUS AgxwStandardSnapshotSlotPages(PAGXW_ADAPTER Adapter, SIZE_T Length, ULO
     uint64_t *Pages, SIZE_T Capacity, SIZE_T *Count);
 NTSTATUS AgxwStandardSnapshotFillLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
     SIZE_T Length, ULONG Slot);
+struct agxw_j813_snapshot_copy_v1;
+BOOLEAN AgxwStandardSnapshotAccount(PAGXW_ADAPTER Adapter, BOOLEAN Held, BOOLEAN Copied,
+    uint64_t LockWaitUs, uint64_t CopyUs, SIZE_T Bytes,
+    struct agxw_j813_snapshot_copy_v1 *Record);
 NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 
 BOOLEAN AgxwReferenceDisplayAllocation(

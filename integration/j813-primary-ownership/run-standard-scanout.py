@@ -25,7 +25,7 @@ FUNCS = ['AgxwMemoryFallbackRecordsProvision', 'AgxwMemoryFallbackRecordsDestroy
          'AgxwPrimaryWritesPublishedLocked', 'AgxwPrimaryWritesCompleteLocked', 'AgxwCddRectInside',
          'AgxwCddFormatsByteCompatible', 'AgxwStandardShadow', 'AgxwStandardCpuReadyLocked',
          'AgxwStandardCddLocked', 'AgxwDisplayAllocationNeedsSnapshot', 'AgxwStandardSnapshotCopyLocked', 'AgxwStandardSnapshotAcquireLocked',
-         'AgxwDereferenceDisplayPhysicalPagesLocked']
+         'AgxwDereferenceDisplayPhysicalPagesLocked', 'AgxwStandardSnapshotAccount']
 
 
 def sha(p):
@@ -62,7 +62,10 @@ def main():
              H / 'standard-shim.h', H / 'standard-scanout-e2e.c', H / 'scanout-model.c', H / 'scanout-model.h',
              Path(harness), A / 'tests/run-host-tests.sh',
              R / 'integration/j813-unified-display/STANDARD-PRIMARY-FAILURES.md',
-             R / 'integration/j813-unified-display/FULL-NO-PRODUCER-FAILURES.md'] + [Path(s) for s in display_cores]
+             R / 'integration/j813-unified-display/FULL-NO-PRODUCER-FAILURES.md',
+             R / 'integration/j813-unified-display/SNAPSHOT-FLIP-FAILURES.md',
+             R / 'integration/j813-unified-display/decode-snapshot-copy-v1.py',
+             D / 'core/agxw_j813_snapshot_copy.h', D / 'km/AppleAgxWddmDisplay.c'] + [Path(s) for s in display_cores]
     pins = {str(f): sha(f) for f in files}
     cc = '/usr/bin/clang'
     san = ['-fsanitize=address,undefined']
@@ -101,6 +104,24 @@ def main():
         lines = r.stdout.splitlines()
         j['checks'] = sum(x.startswith(b'PASS ') for x in lines)
         assert lines and lines[-1].startswith(b'WORKFLOW PASS'), 'no final PASS'
+        # The copy record through its decoder, and the driver's call sites.
+        rec = next(x for x in lines if x.startswith(b'RECORD '))[7:].decode()
+        (o / 'snapshot-copy-v1.bin').write_bytes(bytes.fromhex(rec))
+        r = subprocess.run(['python3', str(R / 'integration/j813-unified-display/decode-snapshot-copy-v1.py'),
+                            str(o / 'snapshot-copy-v1.bin')], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (o / 'snapshot-copy-v1.json').write_bytes(r.stdout)
+        assert r.returncode == 0, 'decode copy record'
+        d = json.loads(r.stdout)
+        assert (d['copies'], d['held'], d['failures'], d['lock_waits'], d['copy_max_us'], d['copy_mean_us']) == \
+            (2, 1, 1, 3, 5000, 4500), d
+        disp = (D / 'km/AppleAgxWddmDisplay.c').read_text()
+        refill = function(disp, 'AgxwDisplayRefillSnapshotSlot')
+        account = function(disp, 'AgxwDisplayAccountSnapshotCopy')
+        assert refill.count('AgxwDisplayAccountSnapshotCopy(') == 2, 'held and filled presents both accounted'
+        assert refill.index('AgxwStandardSnapshotFillLocked(') < refill.index('ExReleasePushLockExclusive(') < \
+            refill.rindex('AgxwDisplayAccountSnapshotCopy('), 'accounted after the lock is released'
+        assert 'L"AgxwJ813SnapshotCopyV1"' in account and 'REG_BINARY' in account, 'record value name'
+        j['copy_record'] = d
         # Mutants of the actual KMD snapshot code: each must fail the workflow.
         mutants = []
         for name, old, new in [

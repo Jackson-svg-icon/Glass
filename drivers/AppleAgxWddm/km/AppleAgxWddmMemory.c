@@ -1708,6 +1708,7 @@ VOID AgxwBackingPoolReleaseKernel(
 
 /* A bounded primary-only pool, provisioned before adapter publication. These
  * are Windows allocations, not AGBP/ACPI memory and not per-submit shadows. */
+#include "agxw_j813_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
 #define AGXW_G17_PRIMARY_PAGES 8192u
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
 #define AGXW_G17_PRIMARY_CHUNKS (AGXW_G17_PRIMARY_PAGES / AGXW_G17_PRIMARY_CHUNK_PAGES)
@@ -1732,6 +1733,9 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     ULONG Leased;
     AGXW_STANDARD_SNAPSHOT Snapshots[2];
     uint64_t SnapshotSerial;
+    /* Fix (b) visibility (AgxwJ813SnapshotCopyV1), under DeviceLock. */
+    struct agxw_j813_snapshot_copy_v1 CopyRecord;
+    uint64_t CopyFlushedAt100ns;
 } AGXW_G17_PRIMARY_POOL;
 
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
@@ -12959,6 +12963,35 @@ NTSTATUS AgxwStandardSnapshotFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation
     if (!NT_SUCCESS(status)) return status;
     snapshot->Generation = ++pool->SnapshotSerial;
     return STATUS_SUCCESS;
+}
+
+/* Fix (b) visibility, SF17: account one refill attempt in the pool's copy
+ * record. Returns TRUE with Record filled when the 1 s registry flush is due;
+ * the caller writes it outside DeviceLock. PASSIVE; takes DeviceLock. */
+BOOLEAN AgxwStandardSnapshotAccount(PAGXW_ADAPTER Adapter, BOOLEAN Held, BOOLEAN Copied,
+    uint64_t LockWaitUs, uint64_t CopyUs, SIZE_T Bytes,
+    struct agxw_j813_snapshot_copy_v1 *Record)
+{
+    AGXW_G17_PRIMARY_POOL *pool;
+    uint64_t now = KeQueryInterruptTime();
+    BOOLEAN due = FALSE;
+
+    if (Adapter == NULL || Record == NULL)
+        return FALSE;
+    AgxwMemoryLock(Adapter);
+    pool = Adapter->G17PrimaryPool;
+    if (pool != NULL) {
+        agxw_j813_snapshot_copy_add(&pool->CopyRecord, Held, Copied, LockWaitUs, CopyUs, Bytes);
+        if (pool->CopyFlushedAt100ns == 0 ||
+            now - pool->CopyFlushedAt100ns >= AGXW_J813_SNAPSHOT_COPY_FLUSH_100NS) {
+            pool->CopyFlushedAt100ns = now != 0 ? now : 1;
+            pool->CopyRecord.flushes++;
+            *Record = pool->CopyRecord;
+            due = TRUE;
+        }
+    }
+    AgxwMemoryUnlock(Adapter);
+    return due;
 }
 
 static NTSTATUS AgxwPrimaryCpuBeginLocked(PAGXW_ADAPTER Adapter,
