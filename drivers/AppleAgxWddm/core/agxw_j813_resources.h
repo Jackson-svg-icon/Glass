@@ -18,6 +18,24 @@ struct agxw_j813_inventory {
 /* Return 0 only when the complete range is known not to overlap OS RAM.
  * Unknown/error is negative and refuses admission. No MMIO is touched. */
 typedef int (*agxw_j813_ram_overlap)(void *, uint64_t, uint64_t);
+/* The translated CM_RESOURCE_LIST as Windows keeps it (WDK layout, 4-byte
+ * packing): ULONG Count; INTERFACE_TYPE; ULONG BusNumber; USHORT Version,
+ * Revision; ULONG partial Count (20 bytes), then 20-byte partial descriptors
+ * (UCHAR Type, UCHAR ShareDisposition, USHORT Flags, a 16-byte union whose
+ * Memory form is LARGE_INTEGER Start at +4 and ULONG Length at +12). The km
+ * asserts this layout at compile time (AppleAgxWddmJ813.c). */
+#define AGXW_J813_CM_LIST_HEADER_BYTES 20u
+#define AGXW_J813_CM_DESCRIPTOR_BYTES 20u
+#define AGXW_J813_CM_TYPE_MEMORY 3u
+#define AGXW_J813_CM_TYPE_DEVICE_PRIVATE 129u
+/* RESOURCE-WALK-FAILURES.md: exactly one full list; device-private entries
+ * skipped wherever they are (Windows' ACPI driver follows each memory entry
+ * with one); exactly AGXW_J813_UNIFIED_RESOURCES memory entries, recorded in
+ * their own order (memory[i] is the i-th MEMORY entry, never descriptor i);
+ * any other type refuses. Reads only the `bytes` given. 0 on success, with
+ * *count = AGXW_J813_UNIFIED_RESOURCES; negative otherwise. */
+int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
+    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_RESOURCES], size_t *count);
 int agxw_j813_unified_resources(const struct agxw_j813_resource *memory,
     size_t count, size_t interrupt_count, agxw_j813_ram_overlap overlap,
     void *context, struct agxw_j813_inventory *out);

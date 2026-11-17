@@ -50,10 +50,14 @@ typedef struct { void (*Routine)(PVOID); PVOID Parameter; } WORK_QUEUE_ITEM;
 typedef struct { int unused; } DEVICE_OBJECT, *PDEVICE_OBJECT;
 typedef uint16_t USHORT;
 #define CmResourceTypeMemory 3
+/* The WDK's packed layout (20-byte descriptors after a 20-byte header): the
+ * preflight's resource walk reads the list's bytes (RESOURCE-WALK-FAILURES.md). */
+#pragma pack(push, 4)
 typedef struct {
     UCHAR Type, ShareDisposition;
     USHORT Flags;
-    union { struct { LARGE_INTEGER Start; ULONG Length; } Memory; } u;
+    union { struct { LARGE_INTEGER Start; ULONG Length; } Memory;
+            struct { ULONG Level, Vector; uint64_t Affinity; } Interrupt; } u;
 } CM_PARTIAL_RESOURCE_DESCRIPTOR, *PCM_PARTIAL_RESOURCE_DESCRIPTOR;
 typedef struct {
     USHORT Version, Revision;
@@ -63,6 +67,10 @@ typedef struct {
 typedef struct { int InterfaceType; ULONG BusNumber; CM_PARTIAL_RESOURCE_LIST PartialResourceList; }
     CM_FULL_RESOURCE_DESCRIPTOR;
 typedef struct { ULONG Count; CM_FULL_RESOURCE_DESCRIPTOR List[1]; } CM_RESOURCE_LIST, *PCM_RESOURCE_LIST;
+#pragma pack(pop)
+_Static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR) == 20 &&
+               offsetof(CM_RESOURCE_LIST, List[0].PartialResourceList.PartialDescriptors) == 20,
+               "model CM layout is the WDK's");
 typedef struct { PCM_RESOURCE_LIST TranslatedResourceList; } DXGK_DEVICE_INFO;
 typedef struct {
     ULONG Size;

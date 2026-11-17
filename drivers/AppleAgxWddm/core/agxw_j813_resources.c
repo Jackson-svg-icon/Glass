@@ -3,6 +3,45 @@
 #include "agxw_g17_boot.h"
 #include <string.h>
 
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
+    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_RESOURCES], size_t *count)
+{
+    uint32_t entries;
+    size_t found = 0;
+
+    if (count != NULL) *count = 0;
+    if (list == NULL || memory == NULL || count == NULL ||
+        bytes < AGXW_J813_CM_LIST_HEADER_BYTES || rd32(list) != 1u)
+        return -1; /* one full list */
+    entries = rd32(list + 16);
+    if (entries > (bytes - AGXW_J813_CM_LIST_HEADER_BYTES) / AGXW_J813_CM_DESCRIPTOR_BYTES)
+        return -1;
+    memset(memory, 0, AGXW_J813_UNIFIED_RESOURCES * sizeof(*memory));
+    for (uint32_t i = 0; i < entries; i++) {
+        const uint8_t *d = list + AGXW_J813_CM_LIST_HEADER_BYTES + (size_t)i * AGXW_J813_CM_DESCRIPTOR_BYTES;
+        uint64_t start = (uint64_t)rd32(d + 4) | (uint64_t)rd32(d + 8) << 32;
+
+        if (d[0] == AGXW_J813_CM_TYPE_DEVICE_PRIVATE)
+            continue;
+        if (d[0] != AGXW_J813_CM_TYPE_MEMORY || found >= AGXW_J813_UNIFIED_RESOURCES ||
+            start == 0 || start > (uint64_t)INT64_MAX)
+            return -2;
+        memory[found].start = start;
+        memory[found].length = rd32(d + 12);
+        memory[found].flags = (uint32_t)d[2] | (uint32_t)d[3] << 8;
+        found++;
+    }
+    if (found != AGXW_J813_UNIFIED_RESOURCES)
+        return -2;
+    *count = found;
+    return 0;
+}
+
 int agxw_j813_unified_resources(const struct agxw_j813_resource *memory,
     size_t count, size_t interrupt_count, agxw_j813_ram_overlap overlap,
     void *context, struct agxw_j813_inventory *out)

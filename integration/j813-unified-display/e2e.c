@@ -61,7 +61,26 @@ static struct asi_j813_range AppleDisplayJ813EmbeddedMemory[ASI_J813_RESOURCE_CO
 static uint8_t *load(const char*p,size_t*n){FILE*f=fopen(p,"rb");assert(f);fseek(f,0,SEEK_END);*n=ftell(f);rewind(f);uint8_t*b=malloc(*n);assert(fread(b,1,*n,f)==*n);fclose(f);return b;}
 static bool admitted(uint8_t*b,size_t n){return AppleG17GpuTableAdmitted((void*)b,n)&&AppleJ813DisplayTableAdmitted((void*)b,n);}
 static void descriptors(uint8_t*b,size_t n){resources.Count=1;resources.List[0].PartialResourceList.Count=0;for(size_t i=36;i+46<=n;i++)if(b[i]==0x8a&&b[i+1]==0x2b&&b[i+2]==0&&b[i+3]==0){unsigned x=resources.List[0].PartialResourceList.Count++;assert(x<17);CM_PARTIAL_RESOURCE_DESCRIPTOR*d=&resources.List[0].PartialResourceList.PartialDescriptors[x];d->Type=CmResourceTypeMemory;memcpy(&d->u.Memory.Start.QuadPart,b+i+14,8);uint64_t len;memcpy(&len,b+i+38,8);assert(len<=UINT32_MAX);d->u.Memory.Length=len;d->Flags=((b[i+5]>>1)&3)==1?0x20:0;i+=45;}}
-int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i=0;i<3;i++)t[i]=load(argv[i+1],n+i);const char*c=argv[4];
+/* Boot 158's real lists (fixtures/boot158): raw CM_RESOURCE_LIST bytes, 32 entries,
+ * each memory entry followed by a device-private one. Expected ranges: the
+ * coordinator's reading of the machine, in declared order (start, length, flags). */
+static const uint64_t real_start[16]={0x580000000,0x582600000,0x582e00000,0x103fff30000,0x103fffb8000,0x103fff38000,
+ 0x103fff34000,0x1000249c000,0x100025d0000,0x284000000,0x286240000,0x286300000,0x286340000,0x2863ac000,0x286800000,0x382700000};
+static const uint64_t real_length[16]={0x1000000,0x88000,0x88000,0x4000,0x4000,0x80000,0x4000,0x134000,0x130000,
+ 0xb1c000,0x10000,0xc000,0x20000,0x4000,0x800000,0x114000};
+static void load_list(const char*dir,const char*name){char p[1024];snprintf(p,sizeof(p),"%s/%s",dir,name);size_t n;uint8_t*b=load(p,&n);
+ assert(n<=sizeof(resources));memset(&resources,0,sizeof(resources));memcpy(&resources,b,n);free(b);}
+/* Rebuild the real list from a pattern: M = the next real memory entry, P = a real private entry. */
+static void pattern_list(const char*dir,const char*pattern){load_list(dir,"aura8171-translated.bin");
+ CM_PARTIAL_RESOURCE_LIST*l=&resources.List[0].PartialResourceList;CM_PARTIAL_RESOURCE_DESCRIPTOR mem[16],priv=l->PartialDescriptors[1];unsigned m=0;
+ for(unsigned i=0;i<l->Count;i++)if(l->PartialDescriptors[i].Type==CmResourceTypeMemory){assert(m<16);mem[m++]=l->PartialDescriptors[i];}
+ assert(m==16&&priv.Type==CmResourceTypeDevicePrivate);unsigned k=0;m=0;
+ for(const char*q=pattern;*q;q++){assert(k<40);l->PartialDescriptors[k++]=*q=='M'?mem[m++%16]:priv;}l->Count=k;}
+int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i=0;i<3;i++)t[i]=load(argv[i+1],n+i);const char*c=argv[4];const char*fx=argv[5];
+ /* Boot 158 cases: admitted ones and refused ones. */
+ const bool fixture_good=!strcmp(c,"real-translated")||!strcmp(c,"real-raw")||!strcmp(c,"real-bootconfig")||
+  !strcmp(c,"private-first")||!strcmp(c,"private-pair")||!strcmp(c,"private-last");
+ const bool fixture_bad=!strcmp(c,"memory-15")||!strcmp(c,"memory-17")||!strcmp(c,"non-memory")||!strcmp(c,"memory-large");
  marker_mode=!strcmp(c,"legacy")?0:!strcmp(c,"marker-length")?2:!strcmp(c,"marker-value")?3:1;
  const bool legacy=marker_mode!=1;
  if(!strcmp(c,"missing-dcp"))missing=true;if(!strcmp(c,"wrong-chip"))chip++;
@@ -81,7 +100,19 @@ int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i
  else if(malformed){assert(!a[0]&&!a[1]&&!a[2]);}
  else {assert(!a[0]&&!a[1]&&a[2]);descriptors(t[2],n[2]);assert(resources.List[0].PartialResourceList.Count==16);
  CM_PARTIAL_RESOURCE_DESCRIPTOR*d=resources.List[0].PartialResourceList.PartialDescriptors;
- bool bad=strcmp(c,"unified")&&strcmp(c,"duplicate-owner")&&!armed;
+ bool bad=strcmp(c,"unified")&&strcmp(c,"duplicate-owner")&&!armed&&!fixture_good;
+ if(fixture_good||fixture_bad){
+  if(!strcmp(c,"real-translated"))load_list(fx,"aura8171-translated.bin");
+  else if(!strcmp(c,"real-raw"))load_list(fx,"aura8171-raw.bin");
+  else if(!strcmp(c,"real-bootconfig"))load_list(fx,"aura8171-bootconfig.bin");
+  else if(!strcmp(c,"private-first"))pattern_list(fx,"PMMMMMMMMMMMMMMMM");
+  else if(!strcmp(c,"private-pair"))pattern_list(fx,"MPPMMMMMMMMMMMMMMM");
+  else if(!strcmp(c,"private-last"))pattern_list(fx,"MMMMMMMMMMMMMMMMP");
+  else if(!strcmp(c,"memory-15"))pattern_list(fx,"MPMPMPMPMPMPMPMPMPMPMPMPMPMPMP");
+  else if(!strcmp(c,"memory-17"))pattern_list(fx,"MPMPMPMPMPMPMPMPMPMPMPMPMPMPMPMPMP");
+  else{load_list(fx,"aura8171-translated.bin");CM_PARTIAL_RESOURCE_DESCRIPTOR*x=resources.List[0].PartialResourceList.PartialDescriptors;
+   if(!strcmp(c,"non-memory")){x[1].Type=CmResourceTypeInterrupt;}else{x[2].Type=CmResourceTypeMemoryLarge;}}
+  assert(resources.Count==1);}
  if(!strcmp(c,"driver-extra"))resources.List[0].PartialResourceList.Count++;
  if(!strcmp(c,"driver-irq"))d[10].Type=2;
  if(!strcmp(c,"driver-flags"))d[3].Flags=0;
@@ -106,6 +137,17 @@ int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i
   v2.reason[0]==AGXW_J813_REASON_PRIMARY_STANDARD_CPU&&v2.reason[1]==AGXW_J813_REASON_GPU_NO_PRODUCER&&v2.reason[2]==AGXW_J813_REASON_CADENCE_NOMINAL_LIMIT);
  else assert(v2.blocked_after==7u&&((ULONG*)record)[3]==7&&v2.reason[0]==AGXW_J813_REASON_NOT_IN_MODE&&v2.reason[1]==AGXW_J813_REASON_NOT_IN_MODE&&v2.reason[2]==AGXW_J813_REASON_NOT_IN_MODE&&
   v2.gpu_gate_version==0u&&v2.refusal==(!armed?AGXW_J813_REFUSE_NOT_ARMED:arm_unified!=AGXW_J813_UNIFIED_ARM?AGXW_J813_REFUSE_UNKNOWN_MODE:AGXW_J813_REFUSE_DCP_ARM));
+ /* RW1, RW2, RW10: the real list admits the 16 ranges in declared order, and the unarmed
+    start reaches NOT_ARMED with the no-arm V1 and V2 images. */
+ if(fixture_good){
+  for(unsigned i=0;i<9;i++)assert(adapter.J813UnifiedResources.gpu[i].start==real_start[i]&&adapter.J813UnifiedResources.gpu[i].length==real_length[i]&&
+   adapter.J813UnifiedResources.gpu[i].flags==(i>=3&&i<9?0x20u:0u));
+  for(unsigned i=0;i<7;i++)assert(adapter.J813UnifiedResources.display[i].start==real_start[9+i]&&adapter.J813UnifiedResources.display[i].length==real_length[9+i]);
+  assert(r==STATUS_NOT_SUPPORTED&&v2.bytes==60u&&v2.status==0&&v2.mode==AGXW_J813_MODE_NONE&&v2.blocked_before==7u&&v2.blocked_after==7u&&
+   v2.refusal==AGXW_J813_REFUSE_NOT_ARMED&&v2.reason[0]==1u&&v2.reason[1]==1u&&v2.reason[2]==1u&&v2.resource_count==16u&&v2.gpu_gate_version==0u&&
+   v2.unified_arm_seen==0u&&v2.dcp_session_arm_seen==0u);
+  assert(((ULONG*)record)[3]==7u&&((LONG*)record)[4]==0&&((ULONG*)record)[5]==16u);}
+ if(fixture_bad)assert(bad&&v2.refusal==AGXW_J813_REFUSE_RESOURCES&&v2.resource_count<=16u);
  if(bad){assert(r==STATUS_DEVICE_CONFIGURATION_ERROR&&!adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==NULL);}
  else {assert(r==(full_arms?STATUS_SUCCESS:STATUS_NOT_SUPPORTED)&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
  assert(adapter.J813UnifiedResourcesReady);

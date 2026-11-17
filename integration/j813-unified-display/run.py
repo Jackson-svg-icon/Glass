@@ -71,13 +71,41 @@ def main():
         for name in d.read_text().replace('\\\n',' ').split()[1:]:
             p=pathlib.Path(name)
             if p.is_file():bind(p)
-    cases=['legacy','marker-length','marker-value','unified','missing-dcp','wrong-chip','reserved-ram','reserved-overlap','reserved-wrap','data-size','driver-extra','driver-irq','driver-flags','driver-dcp','driver-reorder','driver-ram','driver-overlap','duplicate-owner','armed','armed-no-dcp','armed-bad-dcp','armed-unknown','armed-no-parameters']
-    results=[json.loads(run([str(out/'e2e'),*amls,c],c)) for c in cases]
+    cases=['legacy','marker-length','marker-value','unified','missing-dcp','wrong-chip','reserved-ram','reserved-overlap','reserved-wrap','data-size','driver-extra','driver-irq','driver-flags','driver-dcp','driver-reorder','driver-ram','driver-overlap','duplicate-owner','armed','armed-no-dcp','armed-bad-dcp','armed-unknown','armed-no-parameters',
+           'real-translated','real-raw','real-bootconfig','private-first','private-pair','private-last',
+           'memory-15','memory-17','non-memory','memory-large']
+    # Boot 158's real lists (RESOURCE-WALK-FAILURES.md), copied unchanged; pinned by sha256.
+    fixtures=HERE/'fixtures/boot158'
+    for f in ('aura8171-translated.bin','aura8171-raw.bin','aura8171-bootconfig.bin','SHA256SUMS.txt'):bind(fixtures/f)
+    want={'aura8171-translated.bin':'285531f94f9cc95b1d438e15d2005b9171ac90fa2d900700733177457d32cdf7',
+          'aura8171-raw.bin':'285531f94f9cc95b1d438e15d2005b9171ac90fa2d900700733177457d32cdf7',
+          'aura8171-bootconfig.bin':'68a19845163184fb7ee7b9d7fca8ad982ffdd0fc6c9a5e82a116a14f35f4a777'}
+    for f,h in want.items():assert hashlib.sha256((fixtures/f).read_bytes()).hexdigest()==h,f
+    results=[json.loads(run([str(out/'e2e'),*amls,c,str(fixtures)],c)) for c in cases]
+    # Mutants of the core walk (RESOURCE-WALK-FAILURES.md): each must make the real list fail.
+    core=R/'drivers/AppleAgxWddm/core/agxw_j813_resources.c';core_text=core.read_text();mutants=[]
+    for name,old_text,new_text in [
+        ('walk-count-16','    entries = rd32(list + 16);\n',
+         '    entries = rd32(list + 16);\n    if (entries != AGXW_J813_UNIFIED_RESOURCES) return -1;\n'),
+        ('walk-raw-index','        memory[found].start = start;\n        memory[found].length = rd32(d + 12);\n'
+                          '        memory[found].flags = (uint32_t)d[2] | (uint32_t)d[3] << 8;\n',
+         '        memory[i % AGXW_J813_UNIFIED_RESOURCES].start = start;\n'
+         '        memory[i % AGXW_J813_UNIFIED_RESOURCES].length = rd32(d + 12);\n'
+         '        memory[i % AGXW_J813_UNIFIED_RESOURCES].flags = (uint32_t)d[2] | (uint32_t)d[3] << 8;\n')]:
+        assert core_text.count(old_text)==1,name
+        m=out/('mutant-'+name);m.mkdir();(m/core.name).write_text(core_text.replace(old_text,new_text))
+        mcmd=[x if x!=str(core) else str(m/core.name) for x in cmd];mcmd[mcmd.index('-o')+1]=str(m/'e2e')
+        assert str(m/core.name) in mcmd
+        r=subprocess.run(mcmd,capture_output=True,text=True);assert r.returncode==0,(name,r.stderr[-800:])
+        r=subprocess.run([str(m/'e2e'),*amls,'real-translated',str(fixtures)],capture_output=True,text=True)
+        (m/'run.log').write_text(r.stdout+r.stderr)
+        assert r.returncode!=0,'mutant survived: '+name
+        mutants.append({'name':name,'killed':True,'exit':r.returncode})
     # The shipping ABI stays closed: the actual preflight always fails Start;
     # source inspection guards accidental legacy G17R startup changes.
     current=(R/'drivers/AppleAgxWddm/km/AppleAgxWddm.c').read_text();bind(R/'drivers/AppleAgxWddm/km/AppleAgxWddm.c')
     assert 'if (!NT_SUCCESS(unifiedStatus)) return unifiedStatus;' in current
     assert 'return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;' in (R/'drivers/AppleAgxWddm/km/AppleAgxWddmJ813.c').read_text()
-    manifest={'result':'PASS','hardware_qualified':False,'full_enabled':False,'cases':results,'commands':commands,'sources':sources,'limits':['OS ADT/RAM/registry/CM descriptors modeled; complete owning Mu/KMD/parser/setter bodies compiled.','Actual AML compiled; OS enumeration/resource translation remains hardware gate.','No GPU/DCP MMIO or primary ownership/cadence claim.'],'artifacts':{str(p.relative_to(out)):digest(p) for p in out.rglob('*') if p.is_file()}}
+    manifest={'result':'PASS','hardware_qualified':False,'full_enabled':False,'cases':results,'mutants':mutants,'commands':commands,'sources':sources,'limits':['OS ADT/RAM/registry/CM descriptors modeled; complete owning Mu/KMD/parser/setter bodies compiled.','Actual AML compiled; OS enumeration/resource translation remains hardware gate.','No GPU/DCP MMIO or primary ownership/cadence claim.'],'artifacts':{str(p.relative_to(out)):digest(p) for p in out.rglob('*') if p.is_file()}}
     (out/'result.json').write_text(json.dumps(manifest,indent=2)+'\n');print(json.dumps({'result':'PASS','cases':len(results),'sources':len(sources)}))
 if __name__=='__main__':main()

@@ -82,10 +82,21 @@ BOOLEAN AppleJ813DisplayTableAdmitted(const EFI_ACPI_DESCRIPTION_HEADER*,UINTN);
 typedef union {int64_t QuadPart;} PHYSICAL_ADDRESS;
 typedef struct {PHYSICAL_ADDRESS BaseAddress,NumberOfBytes;} PHYSICAL_MEMORY_RANGE,*PPHYSICAL_MEMORY_RANGE;
 typedef struct {USHORT Length,MaximumLength;WCHAR *Buffer;} UNICODE_STRING;
-enum {CmResourceTypeMemory=3,CmResourceTypeDevicePrivate=5};
-typedef struct {int Type;uint32_t Flags;union {struct {PHYSICAL_ADDRESS Start;uint32_t Length;} Memory;}u;} CM_PARTIAL_RESOURCE_DESCRIPTOR,*PCM_PARTIAL_RESOURCE_DESCRIPTOR;
-typedef struct {ULONG Count;CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[17];} CM_PARTIAL_RESOURCE_LIST,*PCM_PARTIAL_RESOURCE_LIST;
-typedef struct {ULONG Count;struct {CM_PARTIAL_RESOURCE_LIST PartialResourceList;}List[1];} CM_RESOURCE_LIST,*PCM_RESOURCE_LIST;
+/* The WDK's values and its packed layout (4-byte packing): a 20-byte partial
+ * descriptor after a 20-byte list header, as Windows keeps the list and as the
+ * boot 158 fixtures (fixtures/boot158) hold it. 40 descriptors of room. */
+enum {CmResourceTypeNull=0,CmResourceTypePort=1,CmResourceTypeInterrupt=2,CmResourceTypeMemory=3,
+      CmResourceTypeMemoryLarge=7,CmResourceTypeDevicePrivate=129};
+#pragma pack(push,4)
+typedef struct {uint8_t Type,ShareDisposition;uint16_t Flags;union {struct {PHYSICAL_ADDRESS Start;uint32_t Length;} Memory;
+ struct {uint32_t Data[3];} DevicePrivate;struct {uint32_t Level,Vector;uint64_t Affinity;} Interrupt;}u;} CM_PARTIAL_RESOURCE_DESCRIPTOR,*PCM_PARTIAL_RESOURCE_DESCRIPTOR;
+typedef struct {uint16_t Version,Revision;ULONG Count;CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[40];} CM_PARTIAL_RESOURCE_LIST,*PCM_PARTIAL_RESOURCE_LIST;
+typedef struct {int InterfaceType;ULONG BusNumber;CM_PARTIAL_RESOURCE_LIST PartialResourceList;} CM_FULL_RESOURCE_DESCRIPTOR;
+typedef struct {ULONG Count;CM_FULL_RESOURCE_DESCRIPTOR List[1];} CM_RESOURCE_LIST,*PCM_RESOURCE_LIST;
+#pragma pack(pop)
+#define FIELD_OFFSET(t,f) offsetof(t,f)
+_Static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR)==20&&offsetof(CM_RESOURCE_LIST,List[0].PartialResourceList.PartialDescriptors)==20,
+               "shim CM layout is the WDK's");
 typedef struct {CM_RESOURCE_LIST *TranslatedResourceList;} DXGK_DEVICE_INFO;
 typedef struct {ULONG Size;void *DeviceHandle;NTSTATUS(*DxgkCbGetDeviceInformation)(void*,DXGK_DEVICE_INFO*);} DXGKRNL_INTERFACE;
 typedef struct {BOOLEAN Started,EmbeddedResourceInventoryReady;void *PhysicalDeviceObject;} APPLE_DISPLAY_DEVICE,*PAPPLE_DISPLAY_DEVICE;

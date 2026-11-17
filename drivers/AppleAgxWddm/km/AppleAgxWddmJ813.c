@@ -70,6 +70,18 @@ VOID AgxwJ813DeleteDcpArms(PAGXW_ADAPTER Adapter)
     ZwClose(parameters);
 }
 
+/* RW9: the core walks the list's bytes; this is the layout it reads. */
+_Static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR) == AGXW_J813_CM_DESCRIPTOR_BYTES &&
+               offsetof(CM_RESOURCE_LIST, List[0].PartialResourceList.PartialDescriptors) ==
+                   AGXW_J813_CM_LIST_HEADER_BYTES &&
+               offsetof(CM_RESOURCE_LIST, List[0].PartialResourceList.Count) == 16 &&
+               offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, Flags) == 2 &&
+               offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Memory.Start) == 4 &&
+               offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Memory.Length) == 12 &&
+               CmResourceTypeMemory == AGXW_J813_CM_TYPE_MEMORY &&
+               CmResourceTypeDevicePrivate == AGXW_J813_CM_TYPE_DEVICE_PRIVATE,
+               "CM_RESOURCE_LIST layout the resource walk reads");
+
 static int AgxwJ813RamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
 {
     PPHYSICAL_MEMORY_RANGE p = Context;
@@ -159,20 +171,21 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     if (info.TranslatedResourceList == NULL || info.TranslatedResourceList->Count != 1) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
     }
-    PCM_PARTIAL_RESOURCE_LIST list = &info.TranslatedResourceList->List[0].PartialResourceList;
-    /* Device-private descriptors are not an invisible extra grant in the new
-     * contract. Exactly16 memory entries, no port/IRQ/DMA/unknown resources. */
-    if (list->Count != AGXW_J813_UNIFIED_RESOURCES) {
-        status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
-    }
-    for (ULONG i = 0; i < list->Count; i++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &list->PartialDescriptors[i];
-        if (d->Type != CmResourceTypeMemory || d->u.Memory.Start.QuadPart <= 0) {
+    /* RESOURCE-WALK-FAILURES.md (boot 158): Windows' ACPI driver follows each
+     * of the 16 memory entries with a device-private entry (32 in all). The
+     * core walks the list's own bytes: device-private entries skipped where
+     * they are, exactly 16 memory entries in declared order, any other type
+     * refused. Everything after this point reads the filtered array. */
+    {
+        SIZE_T walked = 0;
+        SIZE_T bytes = AGXW_J813_CM_LIST_HEADER_BYTES +
+            (SIZE_T)info.TranslatedResourceList->List[0].PartialResourceList.Count *
+                AGXW_J813_CM_DESCRIPTOR_BYTES;
+        if (agxw_j813_resource_walk((const uint8_t *)info.TranslatedResourceList, bytes,
+                                    memory, &walked) != 0) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
         }
-        memory[count].start = (uint64_t)d->u.Memory.Start.QuadPart;
-        memory[count].length = d->u.Memory.Length;
-        memory[count++].flags = d->Flags;
+        count = (ULONG)walked;
     }
     ram = MmGetPhysicalMemoryRanges();
     if (agxw_j813_unified_resources(memory, count, 0, AgxwJ813RamOverlap, ram,
