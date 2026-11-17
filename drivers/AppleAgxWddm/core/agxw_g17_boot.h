@@ -672,7 +672,11 @@ enum agxw_g17_ddi_reason {
      * differs from the job's previous generation (generation 1 always).
      * status 0, detail = generation << 32 | previous tib << 16 (0xffff: none)
      * | tib. */
-    AGXW_G17_REASON_TIB = 44
+    AGXW_G17_REASON_TIB = 44,
+    /* Stage E: refused because the adapter admits no GPU producer for this
+     * boot (J813 FULL start, no-producer state); status = kind, where = kind |
+     * AGXW_J813_NP_WHERE_DECLARES_WRITES when a v6 write declaration rode along. */
+    AGXW_G17_REASON_NO_PRODUCER = 45
 };
 /* AGXW_G17_REASON_SINGLE_PAGE verdicts (where[28:27]). */
 enum agxw_g17_single_page_verdict {

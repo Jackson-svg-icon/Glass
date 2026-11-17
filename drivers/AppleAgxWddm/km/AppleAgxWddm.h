@@ -94,6 +94,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_kernel_uat.h"
 #include "agxw_kernel_policy.h"
 #include "agxw_kmd_wait.h"
+#include "agxw_j813_admission.h"
 #include "agxw_memory.h"
 #include "agxw_paging.h"
 #include "agxw_queue.h"
@@ -3781,6 +3782,14 @@ typedef struct _AGXW_ADAPTER {
     BOOLEAN J813UnifiedResourcesReady;
     volatile LONG J813UnifiedStopBusy;
     ULONG J813UnifiedStopStage; /* monotonic, firmware/pool remain retained */
+    /* Stage E (FULL-NO-PRODUCER-FAILURES.md): no GPU producer for this boot,
+     * set once by the unified preflight's admission before the start and
+     * written by nothing else; refused submissions counted per
+     * enum agxw_j813_np_kind. */
+    BOOLEAN J813NoGpuProducer;
+    UCHAR J813NoGpuProducerReserved[3];
+    volatile LONG J813NoProducerRefused[AGXW_J813_NP_KINDS];
+    ULONG J813NoProducerReserved;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4125,8 +4134,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5b390 for the v143 G17 render session pointer;
  * -> 0x5b600 for the v144 G17 GET_PARAMS record;
  * -> 0x5b688 for the v145 never-fail paging, SINGLE_PAGE and paging
- *    telemetry fields (0.19.17.0). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b800u,
+ *    telemetry fields (0.19.17.0);
+ * -> 0x5b800 for the J813 unified resource snapshot and stop transaction;
+ * -> 0x5b818 for the stage E no-GPU-producer state and refusal counters. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b818u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4567,6 +4578,13 @@ VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *C
 /* RemoveDevice, PASSIVE, no lock: stop for good and wait for the work item
  * to stop touching the adapter. FALSE if it did not within the bound. */
 BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
+/* Stage E, section C: the no-GPU-producer gate, called first by
+ * AgxwG17RenderSubmitLocked. STATUS_SUCCESS when the adapter admits GPU work;
+ * otherwise records the refusal (journal reason AGXW_G17_REASON_NO_PRODUCER,
+ * J813NoProducerRefused[kind]) and returns STATUS_NOT_SUPPORTED. */
+NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                  const struct agxw_submit_private *Private, uint32_t PrivateBytes,
+                                  UINT SubmissionFenceId);
 /* Stage B: write AgxwG17BootTrace again, with the drains' kmd_waits
  * (no-op without a G17 session). PASSIVE only. */
 VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter);
