@@ -89,6 +89,11 @@ MUTANTS = {
     "m1_arm_stuck_not_counted": (
         "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)\n",
         "if (NT_SUCCESS(status))\n", ["failed_start_remove_arm_stuck"]),
+    # M1: Remove's record for the runner not written.
+    "m1_record_missing": (
+        "AppleAgxWddm.c", "        AgxwJ813WriteRemoveRecord(adapter);\n", "        (VOID)0;\n",
+        ["boot157_unarmed_then_armed", "boundary_armed_blocker_refused",
+         "before_arm_remove_profile_failure", "before_arm_remove_arm_gone_at_consumption"]),
     # M2: a quiesce whose PMGR consistency test always fails is the deliberate
     # VIDEO_TDR_FAILURE bugcheck.
     "m2_quiesce_bugchecks": (
@@ -159,6 +164,10 @@ def extract(src):
               mac(g, "AGXW_G17_STATUS_ARM_STUCK"), fn(g, "AgxwG17SessionStopRetained"),
               fn(g, "AgxwG17ConsumeUnifiedArm")]
     parts += ["/* AppleAgxWddm.c */"]
+    if re.search(r"(?m)^static VOID AgxwJ813WriteRemoveRecord\(", k):
+        parts += [fn(k, "AgxwJ813WriteRemoveRecord")]
+    else:  # the tree before M1
+        parts += ["static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER a) { (void)a; }"]
     parts += [fn(k, n) for n in ("AgxwAddDevice", "AgxwLifecycleHasRetainedOwnership",
                                  "AgxwLifecycleRecordStartFailure", "AgxwFinalizePnpRetainedStop",
                                  "AgxwJ813StartFailedAfterArm", "AgxwG17BackendStart",

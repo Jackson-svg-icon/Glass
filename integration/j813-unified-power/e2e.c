@@ -361,7 +361,34 @@ static void ExFreePoolWithTag(PVOID p, ULONG tag)
     free(p);
 }
 
-/* ---- the registry: the arms ---------------------------------------------------------- */
+/* ---- the registry: the driver key's values and the arms --------------------------- */
+typedef PVOID HANDLE;
+typedef uint16_t USHORT;
+typedef struct { USHORT Length, MaximumLength; const wchar_t *Buffer; } UNICODE_STRING;
+#define PLUGPLAY_REGKEY_DRIVER 2
+#define KEY_WRITE 0x20006
+#define REG_BINARY 3
+static int driver_key_handle;
+static struct { int writes; wchar_t name[64]; uint8_t data[64]; ULONG bytes; } remove_record;
+static void RtlInitUnicodeString(UNICODE_STRING *u, const wchar_t *s)
+{ u->Buffer = s; u->Length = u->MaximumLength = (USHORT)(wcslen(s) * sizeof(wchar_t)); }
+static NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT p, ULONG which, ULONG access, HANDLE *key)
+{ (void)p, (void)which, (void)access; *key = &driver_key_handle; return STATUS_SUCCESS; }
+static NTSTATUS ZwSetValueKey(HANDLE k, UNICODE_STRING *n, ULONG t, ULONG type, PVOID d, ULONG bytes)
+{
+    (void)k, (void)t;
+    if (type == REG_BINARY && wcscmp(n->Buffer, L"AgxwJ813UnifiedRemoveV1") == 0 &&
+        bytes <= sizeof(remove_record.data)) {
+        remove_record.writes++;
+        wcsncpy(remove_record.name, n->Buffer, 63);
+        memcpy(remove_record.data, d, bytes);
+        remove_record.bytes = bytes;
+        event("REG:AgxwJ813UnifiedRemoveV1");
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS ZwFlushKey(HANDLE k) { (void)k; return STATUS_SUCCESS; }
+static NTSTATUS ZwClose(HANDLE k) { (void)k; return STATUS_SUCCESS; }
 static ULONG reg_unified_arm, reg_dcp_session_arm;
 static int arm_stuck, arm_reads, arm_deletes, dcp_arm_deletes;
 #define J813_UNIFIED_ARM_VALUE 0x4a313355u
@@ -459,7 +486,8 @@ static BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER a) { (void)a; event(
 static BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER a) { (void)a; event("STOP:queue-proof"); return TRUE; }
 static uint64_t clock100;
 static ULONGLONG KeQueryInterruptTime(void) { return clock100; }
-static void KeQuerySystemTime(LARGE_INTEGER *t) { t->QuadPart = (int64_t)(0x01DC5A0000000000ull + clock100); }
+#define MODEL_BOOT_INSTANT 0x01DC5A0000000000ull /* SystemTime at InterruptTime 0 */
+static void KeQuerySystemTime(LARGE_INTEGER *t) { t->QuadPart = (int64_t)(MODEL_BOOT_INSTANT + clock100); }
 static void KeDelayExecutionThread(int mode, int alert, LARGE_INTEGER *d) { (void)mode, (void)alert; clock100 += (uint64_t)(-d->QuadPart); }
 static void AgxwG17PersistKmdWaits(PAGXW_ADAPTER a) { (void)a; }
 static struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER a) { return &a->KmdWaits; }
@@ -596,6 +624,21 @@ static PAGXW_ADAPTER add_device(void)
     check(NT_SUCCESS(s) && ctx != NULL, "AddDevice succeeds");
     return (PAGXW_ADAPTER)ctx;
 }
+/* AgxwJ813UnifiedRemoveV1: written once, 'J13R' v1, 32 bytes, claim released,
+ * SystemTime - InterruptTime = this boot's start; after the display remove
+ * released the claim and before the context is freed. */
+static int remove_record_ok(void)
+{
+    struct { ULONG magic, version, bytes, claim; ULONGLONG st, it; } r;
+    const char *reg = strstr(events, "REG:AgxwJ813UnifiedRemoveV1");
+    const char *fin = strstr(events, "REMOVE:flip-finalize"), *fr = strstr(events, "FREE:adapter");
+    if (remove_record.writes != 1 || remove_record.bytes != sizeof(r) || !reg || !fin || !fr ||
+        !(fin < reg && reg < fr))
+        return 0;
+    memcpy(&r, remove_record.data, sizeof(r));
+    return r.magic == 0x5233314au && r.version == 1u && r.bytes == 32u && r.claim == 1u &&
+           r.st - r.it == MODEL_BOOT_INSTANT && r.it != 0u;
+}
 static int claim_free(void) { return AppleDisplayJ813EmbeddedDevice == NULL && AppleDisplayJ813EmbeddedClaimed == 0; }
 
 static void reset_world(void)
@@ -611,6 +654,7 @@ static void reset_world(void)
     memset(&freed_adapter, 0, sizeof(freed_adapter));
     vticks = 0, clock100 = 1000000u;
     J813sOwner = NULL;
+    memset(&remove_record, 0, sizeof(remove_record));
     /* a fresh boot: the display core's file-statics start free */
     AppleDisplayJ813EmbeddedDevice = NULL;
     AppleDisplayJ813EmbeddedClaimed = 0;
@@ -769,6 +813,9 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
     check(has("REMOVE:flip-finalize") && claim_free(),
           "the inventory claim is released (RemoveEmbedded -> EmbeddedRemoveComplete)");
     check(freed_adapter.freed && has("FREE:adapter"), "the context is freed");
+    check(remove_record_ok(),
+          "the runner's proof: AgxwJ813UnifiedRemoveV1 written once, after the claim release, "
+          "before the free, stamped with this boot's start");
     /* The runner now writes the arm, then restarts the device. */
     reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = 0x4a313344u;
     blockers_admitted = 1;
@@ -783,6 +830,7 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
           "the armed start claims the inventory and starts");
     check(!has("preflight-refused-top") && !has("inventory-busy"),
           "no BUSY: neither the context's flags nor the static claim refuse it");
+    check(remove_record.writes == 1, "the armed start writes no Remove record");
     snprintf(extra, sizeof(extra),
              "\"first_status\":%d,\"remove_status\":%d,\"armed_status\":%d,\"armed_arm_consumed\":%d",
              (int)s1, (int)r, (int)s2, b->J813UnifiedArmConsumed);
@@ -807,6 +855,8 @@ static void same_context_restart(const char *dir)
           "a same-context restart is refused at the top of the preflight");
     check(arm_reads == 0 && reg_unified_arm == J813_UNIFIED_ARM_VALUE && hw_touches == 0,
           "fail-safe: the arm is not consumed; no hardware");
+    check(remove_record.writes == 0,
+          "no AgxwJ813UnifiedRemoveV1 this boot: the runner can tell the context was reused");
     snprintf(extra, sizeof(extra), "\"first_status\":%d,\"restart_status\":%d", (int)s1, (int)s2);
     save(dir, "same_context_restart_refused", extra);
 }
@@ -840,6 +890,7 @@ static void failed_start_remove(const char *dir)
         check(!claim_free() && AppleDisplayJ813EmbeddedDevice == &a->Display,
               "the inventory claim is kept until reboot");
         check(hw_touches == 0 && cpu_writes == 0, "no hardware is touched");
+        check(remove_record.writes == 0, "no Remove record");
         snprintf(name, sizeof(name), "failed_start_remove_%s", st[i].name);
         snprintf(extra, sizeof(extra), "\"start_status\":%d,\"remove_status\":%d,\"lifecycle_phase\":%u",
                  (int)s, (int)r, freed_adapter.freed ? freed_adapter.phase : a->Lifecycle.phase);
@@ -875,6 +926,7 @@ static void before_arm_remove(const char *dir)
         r = AgxwRemoveDevice(a);
         check(r == STATUS_SUCCESS && claim_free() && freed_adapter.freed && hw_touches == 0,
               "Remove as today: the claim released, the context freed, no hardware");
+        check(remove_record_ok(), "the Remove record is written (never-armed context removed)");
         snprintf(extra, sizeof(extra), "\"start_status\":%d,\"remove_status\":%d", (int)s, (int)r);
         snprintf(name, sizeof(name), "before_arm_remove_%s", names[i]);
         save(dir, name, extra);
@@ -894,6 +946,7 @@ static void remove_after_success(const char *dir)
     check(unified_stop_ran() && cpu_writes > 0 && display_stops == 1 && a->PnpRetainedStop,
           "the unified stop ran first, as before (submissions, flip quiesce, firmware stop, display stop)");
     check(hw_touches == 0 && !freed_adapter.freed, "no G14 entry; nothing freed");
+    check(remove_record.writes == 0, "no Remove record");
     save(dir, "remove_after_success_unchanged", NULL);
 }
 

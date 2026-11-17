@@ -2755,6 +2755,43 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
     return STATUS_SUCCESS;
 }
 
+/* M1 (FP27): the runner's proof, before it writes the arm, that RemoveDevice
+ * completed for a J813 context whose preflight claimed the inventory and that
+ * never consumed the arm, so the next start comes with AddDevice (a fresh
+ * context) instead of reusing this one. REG_BINARY AgxwJ813UnifiedRemoveV1
+ * under the driver key, beside AgxwJ813UnifiedAdmissionV1/V2; flushed. Times
+ * only, no pointer: SystemTime - InterruptTime is this boot's start instant,
+ * so a value left by an earlier boot is told apart. */
+static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
+{
+    struct {
+        ULONG magic, version, bytes, claim_released;
+        ULONGLONG system_time;    /* KeQuerySystemTime, 100 ns since 1601 */
+        ULONGLONG interrupt_time; /* KeQueryInterruptTime, 100 ns since boot */
+    } record;
+    LARGE_INTEGER now;
+    UNICODE_STRING value;
+    HANDLE key = NULL;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    RtlZeroMemory(&record, sizeof(record));
+    record.magic = 0x5233314au; /* J13R */
+    record.version = 1;
+    record.bytes = sizeof(record);
+    record.claim_released = 1; /* written only after RemoveEmbedded succeeded */
+    KeQuerySystemTime(&now);
+    record.system_time = (ULONGLONG)now.QuadPart;
+    record.interrupt_time = KeQueryInterruptTime();
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+            PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
+        return;
+    RtlInitUnicodeString(&value, L"AgxwJ813UnifiedRemoveV1");
+    (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &record, sizeof(record));
+    (VOID)ZwFlushKey(key);
+    ZwClose(key);
+}
+
 _Use_decl_annotations_
 static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
 {
@@ -2765,6 +2802,13 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
     if (adapter == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    /* M1 (FP27): a unified start that consumed its arm and then failed (no
+     * lifecycle start ever succeeded) keeps every owner until reboot: no stop
+     * stage, nothing freed, the display inventory claim kept, no register
+     * access. Same status as the retained-owner remove below. A preflight
+     * refusal never sets the flag and is removed as before. */
+    if (adapter->J813UnifiedArmConsumed && adapter->Lifecycle.epoch == 0u)
+        return STATUS_PNP_REBOOT_REQUIRED;
     {
         NTSTATUS status = AgxwStopDevice(adapter);
 
@@ -2853,6 +2897,10 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
     (VOID)agxw_lifecycle_remove_succeeded(&adapter->Lifecycle);
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
+    /* M1: a J813 context that claimed the inventory and never consumed the
+     * arm is gone, claim released: the next start runs on a fresh context. */
+    if (adapter->J813UnifiedResourcesReady && !adapter->J813UnifiedArmConsumed)
+        AgxwJ813WriteRemoveRecord(adapter);
     ExFreePoolWithTag(adapter->ApplicationRing, AGXW_APPLICATION_RING_TAG);
     ExFreePoolWithTag(adapter->MailboxRing, AGXW_MAILBOX_RING_TAG);
     ExFreePoolWithTag(adapter, AGXW_POOL_TAG);

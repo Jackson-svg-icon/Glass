@@ -790,6 +790,11 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
         return STATUS_INVALID_DEVICE_STATE;
     {
         NTSTATUS status = AgxwG17ConsumeStartArm(Adapter, L"AgxwJ813UnifiedArm", 0x4a313355u); /* J13U */
+        /* M1 (FP27): consumed, or attempted and not proven: from here a
+         * failed start keeps every owner until reboot (AgxwRemoveDevice).
+         * NOT_ARMED leaves the flag clear. */
+        if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)
+            Adapter->J813UnifiedArmConsumed = TRUE;
         /* Stage E (FP23): a consumption that was attempted but not proven
          * (ARM_STUCK) counts as consumed: the DCP arms go too. */
         if (status == AGXW_G17_STATUS_ARM_STUCK)

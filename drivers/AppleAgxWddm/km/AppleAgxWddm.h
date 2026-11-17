@@ -3790,7 +3790,13 @@ typedef struct _AGXW_ADAPTER {
      * written by nothing else; refused submissions counted per
      * enum agxw_j813_np_kind. */
     BOOLEAN J813NoGpuProducer;
-    UCHAR J813NoGpuProducerReserved[3];
+    /* M1 (FP27): set only by AgxwG17ConsumeUnifiedArm, when the unified arm
+     * was consumed (SUCCESS) or its consumption was attempted and not proven
+     * (ARM_STUCK). From then on a start that fails keeps every owner until
+     * reboot (AgxwRemoveDevice). Takes a reserved byte: no size or offset
+     * change. */
+    BOOLEAN J813UnifiedArmConsumed;
+    UCHAR J813NoGpuProducerReserved[2];
     volatile LONG J813NoProducerRefused[AGXW_J813_NP_KINDS];
     ULONG J813NoProducerReserved;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
