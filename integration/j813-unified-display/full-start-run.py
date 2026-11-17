@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Stage E: the FULL unified start with no GPU producer (FULL-NO-PRODUCER-FAILURES.md).
+Actual bodies: AgxwG17BackendStart, AgxwG17ConsumeUnifiedArm, the no-producer
+gate AgxwJ813NoProducerRefuse, the admission core and the lifecycle; OS,
+registry arms, firmware and display effects modeled. Source checks cover the
+call sites the model does not run. Mutants must fail. Create-only artifact
+folder; result.json pins every input. Offline; no hardware claim.
+"""
+import argparse, hashlib, json, pathlib, re, subprocess
+
+R = pathlib.Path(__file__).resolve().parents[2]
+H = pathlib.Path(__file__).resolve().parent
+
+
+def pin(p):
+    b = p.read_bytes()
+    return {'sha256': hashlib.sha256(b).hexdigest(), 'bytes': len(b)}
+
+
+def fn(t, n):
+    m = re.search(r'(?m)^(?:static |FORCEINLINE )?[^\n]*\b' + n + r'\(', t)
+    assert m, n
+    return t[m.start():t.index('\n}\n', m.start()) + 3]
+
+
+def body(t, n):
+    m = re.search(r'(?m)^[^\n;]*\b' + n + r'\([^;]*?\)\s*\{', t)
+    assert m, n
+    return t[m.start():t.index('\n}\n', m.start()) + 3]
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument('--out', type=pathlib.Path, required=True)
+    o = a.parse_args().out.resolve()
+    o.mkdir(parents=True, exist_ok=False)
+    (o / 'cases').mkdir()
+    c = R / 'drivers/AppleAgxWddm/core'
+    k = R / 'drivers/AppleAgxWddm/km'
+    d = R / 'drivers/AppleDisplay'
+    inputs = [H / 'full-start-e2e.c', H / 'full-start-run.py', H / 'FULL-NO-PRODUCER-FAILURES.md',
+              k / 'AppleAgxWddm.c', k / 'AppleAgxWddm.h', k / 'AppleAgxWddmG17.c', k / 'AppleAgxWddmJ813.c',
+              k / 'AppleAgxWddmG17Render.c', k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmSubmit.c',
+              c / 'agxw_j813_admission.h', c / 'agxw_j813_admission.c', c / 'agxw_lifecycle.c',
+              c / 'agxw_lifecycle.h', c / 'agxw_g17_boot.h', d / 'AppleDisplayJ813Platform.c',
+              d / 'AppleDisplayJ813SessionCore.h']
+    before = {str(p): pin(p) for p in inputs}
+    main_c, g17 = (k / 'AppleAgxWddm.c').read_text(), (k / 'AppleAgxWddmG17.c').read_text()
+    j813, render = (k / 'AppleAgxWddmJ813.c').read_text(), (k / 'AppleAgxWddmG17Render.c').read_text()
+    disp, hdr = (k / 'AppleAgxWddmDisplay.c').read_text(), (k / 'AppleAgxWddm.h').read_text()
+    platform, session_h = (d / 'AppleDisplayJ813Platform.c').read_text(), (d / 'AppleDisplayJ813SessionCore.h').read_text()
+    (o / 'full-start-kmd.inc').write_text('\n'.join([fn(g17, 'AgxwG17ConsumeUnifiedArm'),
+                                                     fn(main_c, 'AgxwJ813StartFailedAfterArm'),
+                                                     fn(main_c, 'AgxwG17BackendStart'),
+                                                     fn(j813, 'AgxwJ813NoProducerRefuse')]) + '\n')
+
+    # The call sites and facts the model does not run (FP4, FP5, FP8, FP15-FP17, FP21).
+    submit = body(render, 'AgxwG17RenderSubmitLocked')
+    gate_at = submit.index('AgxwJ813NoProducerRefuse(')
+    later = [n for n in ('AgxwG17rOpenJob(', 'AgxwG17rRebindJob(', 'agxw_g17_job_check_compute(',
+                         'AgxwPrimaryWritesAcquireLocked(', 'AgxwG17rPublish(') if n in submit]
+    accepted_kmd = sorted(re.findall(r'ASI_J813_GATE_ARM_[A-Z]', (c / 'agxw_j813_admission.c').read_text()))
+    accepted_dcp = sorted(re.findall(r'ASI_J813_GATE_ARM_[A-Z]',
+                                     platform[platform.index('SessionArms[] = {'):
+                                              platform.index('};', platform.index('SessionArms[] = {'))]))
+    job_calls = {}
+    for name, text in (('AppleAgxWddmG17Render.c', render), ('AppleAgxWddm.c', main_c)):
+        for m in re.finditer(r'agxw_g17_job_(open|submit|run_[a-z]+|submit_compute)\(', text):
+            fns = [x.group(1) for x in re.finditer(r'(?m)^(?:static\s+)?[A-Z][A-Z_]*\s+(Agxw\w+)\(', text[:m.start()])]
+            job_calls.setdefault(name, set()).add(fns[-1] if fns else '?')
+    allowed = {'AgxwG17rOpenJob', 'AgxwG17rRebindJob', 'AgxwG17rPublish', 'AgxwG17RenderSubmitLocked'}
+    preflight = body(j813, 'AgxwJ813UnifiedPreflight')
+    start_flip = body(disp, 'AgxwStartDisplayFlip')
+    backend = fn(main_c, 'AgxwG17BackendStart')
+    checks = {
+        'the gate runs before any job open, rebind, compute check, write set or publish':
+            all(gate_at < submit.index(n) for n in later) and len(later) >= 3,
+        'every km job call sits in a function reached only from the submit path':
+            all(fnames <= allowed for fnames in job_calls.values()),
+        'J813UnifiedMode has one writer, the preflight':
+            sum(len(re.findall(r'J813UnifiedMode\s*=[^=]', p.read_text())) for p in k.glob('*.c')) == 1 and
+            re.search(r'J813UnifiedMode\s*=[^=]', preflight) is not None,
+        'the preflight records V1 (unchanged layout) and V2':
+            'AgxwJ813UnifiedAdmissionV1' in preflight and 'AgxwJ813UnifiedAdmissionV2' in preflight and
+            'ULONG magic, version, bytes, blocked;' in preflight,
+        'the preflight still returns STATUS_NOT_SUPPORTED when the admission refuses':
+            'STATUS_NOT_SUPPORTED' in preflight,
+        'the KMD accepts exactly the display core session arms': accepted_kmd == accepted_dcp and len(accepted_dcp) == 7,
+        'the display core still consumes its session and probe arms itself':
+            'J813ConsumeArm(PhysicalDeviceObject, L"J813DcpSessionArm"' in platform and
+            'J813ConsumeArm(PhysicalDeviceObject, L"J813DcpProbeArm"' in platform,
+        'J813 flip start refuses a nominal interval that is not the mode refresh':
+            'agxw_j813_cadence_matches(' in start_flip,
+        'GetScanLine still refuses for J813 (no fabricated raster)': 'STATUS_NOT_SUPPORTED' in body(disp, 'AgxwGetScanLine')
+            if re.search(r'\bAgxwGetScanLine\(', disp) else True,
+        'no prewarm in the unified start': 'AgxwG17SessionStartPrewarm(adapter);' in backend and
+            re.search(r'if \(!Unified\)\s*\n?\s*AgxwG17SessionStartPrewarm\(adapter\);', backend) is not None,
+        'the 40 ms flip wait is unchanged': re.search(r'#define ASI_J813_FLIP_WAIT_US\s+UINT64_C\(40000\)', session_h) is not None,
+        'the adapter crash snapshot grew by appended fields only, size assertion moved':
+            '_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b818u,' in hdr,
+    }
+    (o / 'source-checks.json').write_text(json.dumps({k2: bool(v) for k2, v in checks.items()}, indent=1) + '\n')
+    assert all(checks.values()), {k2: v for k2, v in checks.items() if not v}
+
+    cc = pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve()
+    before[str(cc)] = pin(cc)
+    cmd = [str(cc), '-std=c17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined',
+           '-g', '-I' + str(c), '-I' + str(o), '-I' + str(R / 'drivers/AppleAgxGpu/cores/agx-uat-core'),
+           '-I' + str(d), '-o', str(o / 'workflow'), str(H / 'full-start-e2e.c'), str(c / 'agxw_lifecycle.c'),
+           str(c / 'agxw_j813_admission.c')]
+    for name, argv in [('build', cmd), ('workflow', [str(o / 'workflow'), str(o / 'cases')])]:
+        p = subprocess.run(argv, capture_output=True, text=True)
+        (o / (name + '.log')).write_text(p.stdout + p.stderr)
+        assert p.returncode == 0, (name, p.stderr[-2000:])
+    result = json.loads((o / 'workflow.log').read_text().splitlines()[-1])
+    assert result['result'] == 'PASS'
+
+    mutants = []
+    for name, file, old, new, witness in [
+        ('gate-off', 'full-start-kmd.inc', 'Adapter->J813UnifiedMode != AGXW_J813_MODE_FULL_NO_PRODUCER',
+         'Adapter->J813UnifiedMode == AGXW_J813_MODE_FULL_NO_PRODUCER', 'render submit refused'),
+        ('dcp-arms-kept', 'full-start-kmd.inc', 'AgxwJ813StartFailedAfterArm(adapter, Unified);',
+         '(void)0;', 'leaves none of the three arms set'),
+        ('prewarm-on', 'full-start-kmd.inc', 'if (!Unified)\n        AgxwG17SessionStartPrewarm(adapter);',
+         'AgxwG17SessionStartPrewarm(adapter);', 'no prewarm')]:
+        m = o / name
+        m.mkdir()
+        (m / 'cases').mkdir()
+        (m / 'full-start-kmd.inc').write_bytes((o / 'full-start-kmd.inc').read_bytes())
+        text = (m / file).read_text()
+        assert text.count(old) >= 1, name
+        (m / file).write_text(text.replace(old, new))
+        argv = [v.replace('-I' + str(o), '-I' + str(m)).replace(str(o / 'workflow'), str(m / 'workflow')) for v in cmd]
+        p = subprocess.run(argv, capture_output=True, text=True)
+        (m / 'build.log').write_text(p.stdout + p.stderr)
+        assert p.returncode == 0, (name, p.stderr[-1500:])
+        p = subprocess.run([str(m / 'workflow'), str(m / 'cases')], capture_output=True, text=True)
+        (m / 'workflow.log').write_text(p.stdout + p.stderr)
+        assert p.returncode != 0 and witness in p.stderr, name
+        mutants.append({'name': name, 'exit': p.returncode, 'witness': witness})
+    # A core mutant: the primary decision admitted outside the mode must be caught.
+    m = o / 'core-admit-unarmed'
+    m.mkdir()
+    (m / 'cases').mkdir()
+    core = (c / 'agxw_j813_admission.c').read_text()
+    old = 'if (in->unified_arm == 0u)'
+    assert core.count(old) == 1
+    (m / 'agxw_j813_admission.c').write_text(core.replace(old, 'if (0)'))
+    argv = [v.replace(str(o / 'workflow'), str(m / 'workflow')).replace(str(c / 'agxw_j813_admission.c'),
+            str(m / 'agxw_j813_admission.c')) for v in cmd]
+    p = subprocess.run(argv, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-1500:]
+    p = subprocess.run([str(m / 'workflow'), str(m / 'cases')], capture_output=True, text=True)
+    (m / 'workflow.log').write_text(p.stdout + p.stderr)
+    assert p.returncode != 0 and 'unarmed' in p.stderr
+    mutants.append({'name': 'core-admit-unarmed', 'exit': p.returncode, 'witness': 'unarmed'})
+
+    assert all(pin(pathlib.Path(p)) == v for p, v in before.items()), 'an input changed during the run'
+    result.update(mutants=mutants, source_checks=checks, command=cmd, inputs=before,
+                  cases=len(list((o / 'cases').glob('*.json'))), hardware_qualified=False,
+                  limits=['OS, registry, firmware and display effects modeled; the start, arm consumption, gate and '
+                          'admission core are the actual bodies.',
+                          'That no job reaches the firmware after the start rests on the gate case plus the '
+                          'source checks of every km job call site; no firmware model runs here.'])
+    (o / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+    print(json.dumps({k2: result[k2] for k2 in ('result', 'checks', 'cases')} | {'mutants': len(mutants)}))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Stage E, blocker 1: a CPU-written standard primary through Present, the
+snapshot copy, a v3 Map/flip in the DCP model, D590 retire and snapshot reuse.
+
+KMD side: the same actual bodies run-standard.py extracts (pool, CDD present,
+snapshot acquire, display-reference release) with standard-shim.h.
+DCP side: scanout-model.c includes the AppleDisplay session test harness as it
+is (actual session and scanout cores, simulated DCP that checks every scanned
+page and byte). Two translation units, linked. Create-only artifact folder;
+result.json pins every input. Offline only; no hardware claim.
+"""
+import argparse, hashlib, json, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run import function
+
+H = Path(__file__).resolve().parent
+R = H.parents[1]
+D = R / 'drivers/AppleAgxWddm'
+A = R / 'drivers/AppleDisplay'
+FUNCS = ['AgxwMemoryFallbackRecordsProvision', 'AgxwMemoryFallbackRecordsDestroy',
+         'AgxwMemoryCopySourceIntoShadowLocked', 'AgxwMemoryCopyShadowBytesToSourcePageLocked',
+         'AgxwStandardNativeReadyLocked', 'AgxwStandardNativeCopyLocked', 'AgxwPrimaryWriteAllocationValid',
+         'AgxwPrimaryWritesQuarantineLocked', 'AgxwPrimaryWritesCancelLocked', 'AgxwPrimaryWritesValidateLocked',
+         'AgxwPrimaryWritesPublishedLocked', 'AgxwPrimaryWritesCompleteLocked', 'AgxwCddRectInside',
+         'AgxwCddFormatsByteCompatible', 'AgxwStandardShadow', 'AgxwStandardCpuReadyLocked',
+         'AgxwStandardCddLocked', 'AgxwDisplayAllocationNeedsSnapshot', 'AgxwStandardSnapshotAcquireLocked',
+         'AgxwDereferenceDisplayPhysicalPagesLocked']
+
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--out', type=Path, required=True)
+    o = p.parse_args().out.resolve()
+    o.mkdir(parents=True, exist_ok=False)
+    t = (D / 'km/AppleAgxWddmMemory.c').read_text()
+    g17 = (D / 'km/AppleAgxWddmG17Render.c').read_text()
+    block = t[t.index('#define AGXW_ALLOCATION_FALLBACK_BLOCK_MAGIC'):t.index('typedef struct _AGXW_OPEN_ALLOCATION')]
+    pool = t[t.index('/* A bounded primary-only pool'):t.index('static NTSTATUS AgxwMemoryPrimaryArenaReserve(')]
+    write = t[t.index('struct _AGXW_PRIMARY_WRITE_SET {'):
+              t.index('/* DeviceLock held. CPU source identity', t.index('struct _AGXW_PRIMARY_WRITE_SET {'))]
+    code = ('#include "standard-shim.h"\n#include "agxw_cdd_copy.h"\n' + block + pool +
+            function(g17, 'AgxwG17RenderCpuAccessReadyLocked') +
+            '\ntypedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;\n' + write +
+            '\n#define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3\n' + '\n'.join(function(t, n) for n in FUNCS))
+    (o / 'actual.h').write_text(code)
+    # The real CDD caller takes the standard path first (as run-standard.py checks).
+    cdd = function(t, 'AgxwExecuteCddPresentInternal')
+    assert cdd.index('AgxwStandardCddLocked(') < cdd.index('AgxwAdoptNoteCddTouchLocked(')
+    sess = (A / 'tests/run-host-tests.sh').read_text().split('j813_session_sources="', 1)[1].split('"', 1)[0]
+    sess = [s for s in sess.replace('$root', str(A)).split()]
+    harness = sess[-1]
+    assert harness.endswith('tests/AppleDisplayJ813SessionCoreTests.c'), harness
+    display_cores = sess[:-1]
+    files = [D / 'km/AppleAgxWddmMemory.c', D / 'km/AppleAgxWddmG17Render.c', D / 'core/agxw_memory.h',
+             D / 'core/agxw_contract.h', D / 'core/agxw_contract.c', D / 'core/agxw_profile.c',
+             D / 'core/agxw_cdd_copy.h', D / 'core/agxw_cdd_copy.c', H / 'run.py', H / 'run-standard-scanout.py',
+             H / 'standard-shim.h', H / 'standard-scanout-e2e.c', H / 'scanout-model.c', H / 'scanout-model.h',
+             Path(harness), A / 'tests/run-host-tests.sh',
+             R / 'integration/j813-unified-display/STANDARD-PRIMARY-FAILURES.md',
+             R / 'integration/j813-unified-display/FULL-NO-PRODUCER-FAILURES.md'] + [Path(s) for s in display_cores]
+    pins = {str(f): sha(f) for f in files}
+    cc = '/usr/bin/clang'
+    san = ['-fsanitize=address,undefined']
+    kmd = [cc, '-c', '-std=c11', '-g', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+           '-Wno-unused-parameter', '-Wno-multichar', *san, '-I' + str(H), '-I' + str(o), '-I' + str(D / 'core'),
+           '-I' + str(R / 'drivers/AppleAgxGpu/cores/agx-uat-core')]
+    dcp = [cc, '-c', '-std=c11', '-g', '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Werror', *san,
+           '-I' + str(A), '-I' + str(H)]
+    objs, cmds = [], []
+    jobs = [(kmd, H / 'standard-scanout-e2e.c')] + [(kmd, D / 'core' / n) for n in
+            ('agxw_cdd_copy.c', 'agxw_profile.c', 'agxw_contract.c')] + \
+           [(dcp, H / 'scanout-model.c')] + [(dcp, Path(s)) for s in display_cores]
+    j = dict(result='INCOMPLETE', sources=pins, hardware_qualified=False,
+             model=['Windows allocations, PFNs and CPU maps modeled (standard-shim.h)',
+                    'actual pool, CDD present, snapshot acquire and release (KMD)',
+                    'actual J813 session and scanout cores on the AppleDisplay simulated DCP, which checks every '
+                    'scanned page and byte of each external surface',
+                    'the flip worker glue between them is modeled; no panel timing or hardware claim'])
+    try:
+        for i, (base, src) in enumerate(jobs):
+            obj = o / f'{i:02d}-{Path(src).stem}.o'
+            cmd = base + [str(src), '-o', str(obj)]
+            cmds.append(cmd)
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            (o / f'build-{i:02d}.log').write_bytes(r.stdout)
+            assert r.returncode == 0, f'build {src}'
+            objs.append(str(obj))
+        link = [cc, *san, *objs, '-o', str(o / 'e2e')]
+        cmds.append(link)
+        r = subprocess.run(link, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (o / 'link.log').write_bytes(r.stdout)
+        assert r.returncode == 0, 'link'
+        r = subprocess.run([o / 'e2e'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
+        (o / 'trace.log').write_bytes(r.stdout)
+        assert r.returncode == 0, 'workflow'
+        lines = r.stdout.splitlines()
+        j['checks'] = sum(x.startswith(b'PASS ') for x in lines)
+        assert lines and lines[-1].startswith(b'WORKFLOW PASS'), 'no final PASS'
+        # Mutants of the actual KMD snapshot code: each must fail the workflow.
+        mutants = []
+        for name, old, new in [
+                ('snapshot-copy-skipped',
+                 'RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + index] + offset, span.Bytes + used, n);',
+                 '(void)used; (void)index; (void)offset;'),
+                ('held-snapshot-reused',
+                 'if (pool->Snapshots[slot].References == 0 && pool->Snapshots[slot].Owner == NULL &&',
+                 'if (pool->Snapshots[slot].References >= 0 &&')]:
+            m = o / ('mutant-' + name)
+            m.mkdir()
+            text = (o / 'actual.h').read_text()
+            assert text.count(old) == 1, name
+            (m / 'actual.h').write_text(text.replace(old, new, 1))
+            cmd = [a.replace('-I' + str(o), '-I' + str(m)) for a in jobs[0][0]] + [str(jobs[0][1]), '-o', str(m / 'e2e.o')]
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            (m / 'build.log').write_bytes(r.stdout)
+            assert r.returncode == 0, 'mutant build ' + name
+            r = subprocess.run([cc, *san, str(m / 'e2e.o'), *objs[1:], '-o', str(m / 'e2e')],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            assert r.returncode == 0, 'mutant link ' + name
+            r = subprocess.run([m / 'e2e'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
+            (m / 'trace.log').write_bytes(r.stdout)
+            first = next((x.decode() for x in r.stdout.splitlines() if x.startswith(b'FAIL')), None)
+            mutants.append({'name': name, 'exit': r.returncode, 'killed': r.returncode != 0, 'first_failure': first})
+        j['mutants'] = mutants
+        assert all(x['killed'] for x in mutants), 'a mutant survived'
+        assert all(sha(f) == h for f, h in pins.items()), 'source drift'
+        j['result'] = 'PASS'
+    except Exception as e:
+        j['result'] = 'FAIL'
+        j['error'] = str(e)
+    j['commands'] = cmds
+    j['artifacts'] = {str(f.relative_to(o)): sha(f) for f in o.rglob('*') if f.is_file() and f.suffix != '.o'}
+    (o / 'result.json').write_text(json.dumps(j, indent=2) + '\n')
+    print(j['result'], j.get('checks'), j.get('error'))
+    return j['result'] != 'PASS'
+
+
+if __name__ == '__main__':
+    sys.exit(main())
