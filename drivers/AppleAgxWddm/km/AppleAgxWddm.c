@@ -2716,14 +2716,77 @@ Done:
     return status;
 }
 
+/* M1 (rulings 4, 5): keep everything when the unified arm was consumed and
+ * the adapter has shown nothing yet (no commit, no accepted present): a
+ * failed start (epoch 0) or dxgkrnl failing the adapter after our successful
+ * start (FAILURE-MODEL A5). Once kept, always kept (ruling 7). */
+static BOOLEAN AgxwJ813KeepContext(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter->J813UnifiedKept ||
+           (Adapter->J813UnifiedArmConsumed && !Adapter->J813UnifiedShown);
+}
+
+/* M1 (rulings 5, 7): every exit that keeps the context. Software only: no
+ * G17 ASC write, no DCP call, no DART or power change, no unmap, no free, no
+ * DxgkCb call. What can call back into dxgkrnl, and how each stops:
+ * - the 2 ms completion poll (armed at the end of the start) and the
+ *   scheduler completion timer: their DPCs and the poll work item reach
+ *   DxgkCbNotifyInterrupt/DxgkCbQueueDpc. Stopping and Started block every
+ *   re-arm; AgxwCompletionCancelDeferred cancels both timers, flushes queued
+ *   DPCs and waits for the poll work item and the scheduler DPC (each wait
+ *   bounded at AGXW_KMD_COMPLETION_QUIESCE_MS on the interrupt clock).
+ * - the synthesized vsync ExTimer (ControlInterrupt): its worker calls
+ *   DxgkCbNotifyInterrupt. Disabled and cancelled; a callback already queued
+ *   finds vsync disabled and DisplayStarted clear (AgxwDisplayVsyncCanNotify).
+ * - the display's child-connect timer (QueryChildStatus): its DPC calls
+ *   DxgkCbIndicateChildStatus. Cancelled and run down.
+ * Left running: the DCP owner's service thread (no DxgkCb; the image and the
+ * PDO are pinned at the arm's consumption) and a queued G17 journal work item
+ * (registry only). PASSIVE. Idempotent. */
+static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter)
+{
+    (VOID)InterlockedExchange(&Adapter->SubmitStopping, 1);
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    Adapter->J813UnifiedKept = TRUE;
+    Adapter->Stopping = TRUE;
+    Adapter->Started = FALSE;
+    Adapter->DisplayStarted = FALSE;
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    AgxwMailboxClose(Adapter);
+    (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayVsyncLegacyEnabled, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayVsyncMpoEnabled, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayVsyncMpo2Enabled, 0);
+    if (Adapter->DisplayVsyncTimer != NULL)
+        (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
+    AppleDisplayLibraryQuiesceChildConnect(&Adapter->Display);
+    if (!AgxwCompletionCancelDeferred(Adapter))
+        (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
+}
+
 _Use_decl_annotations_
 static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     NTSTATUS status;
 
-    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL)
-        return AgxwJ813StopUnified(adapter, FALSE, 0, NULL);
+    /* M1 (ruling 4): a kept context is stopped by software only. */
+    if (adapter != NULL && AgxwJ813KeepContext(adapter)) {
+        AgxwJ813KeepAndCancelCallbacks(adapter);
+        return STATUS_SUCCESS;
+    }
+    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL) {
+        status = AgxwJ813StopUnified(adapter, FALSE, 0, NULL);
+        if (!NT_SUCCESS(status)) {
+            /* M1 (ruling 7): a unified stop that failed at any stage keeps
+             * the context; no failing status from Stop. */
+            AgxwJ813KeepAndCancelCallbacks(adapter);
+            return STATUS_SUCCESS;
+        }
+        return status;
+    }
     status = AgxwCloseAndDrainSubmissions(adapter);
     if (!NT_SUCCESS(status))
         return status;
@@ -2808,16 +2871,19 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
     if (adapter == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    /* M1 (FP27): a unified start that consumed its arm and then failed (no
-     * lifecycle start ever succeeded) keeps every owner until reboot: no stop
-     * stage, nothing freed, the display inventory claim kept, no register
-     * access (the image and the PDO were pinned when the arm was consumed).
-     * STATUS_SUCCESS, as the retained-owner remove below: no failing status
-     * from Remove on this path (what dxgkrnl does with one is not
-     * established). A preflight refusal never sets the flag and is removed as
-     * before. */
-    if (adapter->J813UnifiedArmConsumed && adapter->Lifecycle.epoch == 0u)
+    /* M1 (FP27, rulings 4, 5, 7): a unified owner whose arm was consumed and
+     * that has shown nothing (a failed start, or dxgkrnl failing the adapter
+     * after our start), or a context a Stop already kept, keeps every owner
+     * until reboot: no stop stage, nothing freed, the display inventory claim
+     * kept, no register access (the image and the PDO were pinned when the
+     * arm was consumed). Software-only cancel, then STATUS_SUCCESS: no
+     * failing status from Remove on this path (what dxgkrnl does with one is
+     * not established). A preflight refusal never sets the flag and is
+     * removed as before. */
+    if (AgxwJ813KeepContext(adapter)) {
+        AgxwJ813KeepAndCancelCallbacks(adapter);
         return STATUS_SUCCESS;
+    }
     {
         NTSTATUS status = AgxwStopDevice(adapter);
 
@@ -2827,9 +2893,12 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
     }
     /* Neither stopped ASC readback nor POST release grants reclamation of
      * this one-boot G17/DCP epoch. Preserve all storage through reboot.
-     * STATUS_SUCCESS (M1 ruling): no failing status from Remove. */
-    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL)
+     * STATUS_SUCCESS (M1 rulings 2, 7): no failing status from Remove; the
+     * kept context gets the same software-only cancel. */
+    if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL) {
+        AgxwJ813KeepAndCancelCallbacks(adapter);
         return STATUS_SUCCESS;
+    }
     {
         NTSTATUS status = AgxwFinalizePnpRetainedStop(adapter);
 
@@ -3386,15 +3455,70 @@ static NTSTATUS AgxwSetVidPnSourceVisibility(
         &adapter->Display, Args);
 }
 
+/* M1 (ruling 5): the adapter has shown something; from here a Stop runs the
+ * full unified stop. */
+static VOID AgxwJ813NoteShown(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter != NULL && !Adapter->J813UnifiedShown) {
+        Adapter->J813UnifiedShown = TRUE;
+        KeMemoryBarrier();
+    }
+}
+
 static NTSTATUS AgxwCommitVidPn(
     const HANDLE hAdapter, const DXGKARG_COMMITVIDPN *Args)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    NTSTATUS status;
 
     if (adapter == NULL || !adapter->DisplayStarted) {
         return STATUS_INVALID_PARAMETER;
     }
-    return AppleDisplayLibraryCommitVidPn(&adapter->Display, Args);
+    status = AppleDisplayLibraryCommitVidPn(&adapter->Display, Args);
+    if (NT_SUCCESS(status))
+        AgxwJ813NoteShown(adapter);
+    return status;
+}
+
+/* M1 (ruling 5): the first accepted present or flip marks the adapter shown. */
+static NTSTATUS AgxwPresentDdi(HANDLE hContext, DXGKARG_PRESENT *pPresent)
+{
+    PAGXW_CONTEXT context = (PAGXW_CONTEXT)hContext;
+    NTSTATUS status = AgxwPresent(hContext, pPresent);
+
+    if (NT_SUCCESS(status) && context != NULL && context->Magic == AGXW_CONTEXT_MAGIC)
+        AgxwJ813NoteShown(context->Adapter);
+    return status;
+}
+
+static NTSTATUS AgxwSetVidPnSourceAddressDdi(
+    const HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESS *Args)
+{
+    NTSTATUS status = AgxwSetVidPnSourceAddress(hAdapter, Args);
+
+    if (NT_SUCCESS(status))
+        AgxwJ813NoteShown((PAGXW_ADAPTER)hAdapter);
+    return status;
+}
+
+static NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlayDdi(
+    const HANDLE hAdapter, const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY *Args)
+{
+    NTSTATUS status = AgxwSetVidPnSourceAddressWithMultiPlaneOverlay(hAdapter, Args);
+
+    if (NT_SUCCESS(status))
+        AgxwJ813NoteShown((PAGXW_ADAPTER)hAdapter);
+    return status;
+}
+
+static NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3Ddi(
+    const HANDLE hAdapter, DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args)
+{
+    NTSTATUS status = AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(hAdapter, Args);
+
+    if (NT_SUCCESS(status))
+        AgxwJ813NoteShown((PAGXW_ADAPTER)hAdapter);
+    return status;
 }
 
 static NTSTATUS AgxwUpdateActiveVidPnPresentPath(
@@ -5050,6 +5174,14 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
     return status;
 }
 
+/* M1 (ruling 11): what DxgkDdiStopDeviceAndReleasePostDisplayOwnership returns
+ * for a kept context. A failing status touches nothing and fills no
+ * DisplayInfo; the WDK header (dispmprt.h) states no fallback, and fallback to
+ * DxgkDdiStopDevice after a failing status is from the documentation as
+ * recalled, not verified locally; first measured on hardware. A success status
+ * here would run the software-only cancel and still fill no DisplayInfo. */
+#define AGXW_J813_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED
+
 _Use_decl_annotations_
 static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
     PVOID MiniportDeviceContext, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
@@ -5061,6 +5193,13 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
     if (adapter == NULL || DisplayInfo == NULL ||
         TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
         return STATUS_INVALID_PARAMETER;
+    }
+    /* M1 (ruling 11): a kept context touches nothing here and fills no
+     * DisplayInfo; the plain StopDevice that follows keeps it (ruling 4). */
+    if (AgxwJ813KeepContext(adapter)) {
+        if (NT_SUCCESS(AGXW_J813_KEPT_RELEASE_POST_STATUS))
+            AgxwJ813KeepAndCancelCallbacks(adapter);
+        return AGXW_J813_KEPT_RELEASE_POST_STATUS;
     }
     /* Validate before the first destructive action.  A successful return
      * must describe a real visible target; zeroing DisplayInfo and claiming
@@ -5273,7 +5412,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiIsSupportedVidPn = AgxwIsSupportedVidPn;
     init.DxgkDdiRecommendFunctionalVidPn = AgxwRecommendFunctionalVidPn;
     init.DxgkDdiEnumVidPnCofuncModality = AgxwEnumVidPnCofuncModality;
-    init.DxgkDdiSetVidPnSourceAddress = AgxwSetVidPnSourceAddress;
+    init.DxgkDdiSetVidPnSourceAddress = AgxwSetVidPnSourceAddressDdi;
     /* Multi-plane overlay. DWM refuses a flip-model composition target for an
      * adapter without it and falls back to blt presents, which is what every
      * measurement so far has shown (FLIP_PRESENT entry=0, CDD_PRESENT blt=N).
@@ -5292,14 +5431,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiCheckMultiPlaneOverlaySupport =
         AgxwCheckMultiPlaneOverlaySupport;
     init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay =
-        AgxwSetVidPnSourceAddressWithMultiPlaneOverlay;
+        AgxwSetVidPnSourceAddressWithMultiPlaneOverlayDdi;
     /* MPO3 is the revision modern dxgkrnl actually calls, and it exists only
      * from WDDM 2.1 -- which is the entire reason AGXW_DDI_INTERFACE_VERSION
      * is 0x6003. */
     init.DxgkDdiCheckMultiPlaneOverlaySupport3 =
         AgxwCheckMultiPlaneOverlaySupport3;
     init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 =
-        AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3;
+        AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3Ddi;
     init.DxgkDdiPostMultiPlaneOverlayPresent =
         AgxwPostMultiPlaneOverlayPresent;
     init.DxgkDdiSetVidPnSourceVisibility =
@@ -5351,7 +5490,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiSubmitCommandVirtual = AgxwSubmitCommandVirtual;
     init.DxgkDdiPreemptCommand = AgxwPreemptCommand;
     init.DxgkDdiRender = AgxwRender;
-    init.DxgkDdiPresent = AgxwPresent;
+    init.DxgkDdiPresent = AgxwPresentDdi;
     init.DxgkDdiQueryCurrentFence = AgxwQueryCurrentFence;
 
     /* --- scheduling, nodes, TDR --- */

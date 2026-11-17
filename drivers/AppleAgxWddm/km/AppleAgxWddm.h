@@ -3796,7 +3796,15 @@ typedef struct _AGXW_ADAPTER {
      * reboot (AgxwRemoveDevice). Takes a reserved byte: no size or offset
      * change. */
     BOOLEAN J813UnifiedArmConsumed;
-    UCHAR J813NoGpuProducerReserved[2];
+    /* M1 (ruling 5): set at the first successful CommitVidPn or the first
+     * accepted Present/SetVidPnSourceAddress* (the DDI wrappers in
+     * AppleAgxWddm.c). Until then a Stop or Remove of a unified owner whose
+     * arm was consumed keeps everything (AgxwJ813KeepContext). */
+    BOOLEAN J813UnifiedShown;
+    /* M1 (rulings 4, 7): a Stop or Remove kept this context (software-only
+     * cancel ran); every later Stop or Remove keeps it too. The two bytes
+     * were J813NoGpuProducerReserved: no size or offset change. */
+    BOOLEAN J813UnifiedKept;
     volatile LONG J813NoProducerRefused[AGXW_J813_NP_KINDS];
     ULONG J813NoProducerReserved;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;

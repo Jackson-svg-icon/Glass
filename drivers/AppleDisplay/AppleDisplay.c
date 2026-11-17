@@ -10582,3 +10582,13 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
 }
 
 #endif /* APPLE_DISPLAY_EMBEDDED_LIBRARY */
+
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
+/* At the end of the file so the standalone build's preprocessed source,
+ * line markers included, stays byte-identical. */
+VOID AppleDisplayLibraryQuiesceChildConnect(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    AppleDisplayQuiesceChildConnect(Device);
+}
+#endif

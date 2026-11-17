@@ -63,7 +63,8 @@ FAILED_START = ["failed_start_remove_" + s for s in ("arm_stuck", "marker", "poo
                                                      "flip_start")]
 SHUTDOWN = ["shutdown_d3_shutdown", "shutdown_d3_shutdown_reset", "shutdown_d3_shutdown_off"]
 M1_CASES = set(FAILED_START)
-GUARD = "if (adapter->J813UnifiedArmConsumed && adapter->Lifecycle.epoch == 0u)"
+GUARD = "(Adapter->J813UnifiedArmConsumed && !Adapter->J813UnifiedShown)"
+A5 = ["a5_stop_remove_unload", "a5_release_post_stop_remove_unload"]
 FLAG = "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)\n            Adapter->J813UnifiedArmConsumed = TRUE;"
 
 # name -> (file, old, new, cases that must FAIL)
@@ -72,19 +73,52 @@ MUTANTS = {
     # alone): the armed-boot flow must catch it (the armed start gets BUSY).
     "m1_widened_to_preflight": (
         "AppleAgxWddm.c", GUARD,
-        "if (adapter->J813UnifiedResourcesReady && adapter->Lifecycle.epoch == 0u)",
+        "(Adapter->J813UnifiedResourcesReady && !Adapter->J813UnifiedShown)",
         ["boot157_unarmed_then_armed", "boundary_armed_admission_refused"]),
     # M1: keyed on the owner predicate (set before the arm, :1394).
     "m1_keyed_on_owner_predicate": (
         "AppleAgxWddm.c", GUARD,
-        "if (AgxwIsJ813UnifiedOwner(adapter) && adapter->Lifecycle.epoch == 0u)",
+        "(AgxwIsJ813UnifiedOwner(Adapter) && !Adapter->J813UnifiedShown)",
         ["before_arm_remove_arm_gone_at_consumption"]),
-    # M1: the guard gone: Remove after a failed post-arm start runs Stop.
-    "m1_guard_removed": ("AppleAgxWddm.c", GUARD, "if (0)", FAILED_START),
-    # M1: the success test dropped: Remove after a successful start skips Stop.
+    # M1: Remove's keep guard gone: Remove after a failed post-arm start runs
+    # Stop and, without a G17 session, the ordinary teardown.
+    "m1_guard_removed": (
+        "AppleAgxWddm.c",
+        "    if (AgxwJ813KeepContext(adapter)) {\n        AgxwJ813KeepAndCancelCallbacks(adapter);\n"
+        "        return STATUS_SUCCESS;\n    }\n    {\n        NTSTATUS status = AgxwStopDevice(adapter);",
+        "    {\n        NTSTATUS status = AgxwStopDevice(adapter);",
+        ["failed_start_remove_arm_stuck", "failed_start_remove_marker", "failed_start_remove_pool"]),
+    # M1: the condition ignores commit and present: a shown adapter is kept.
     "m1_epoch_dropped": (
-        "AppleAgxWddm.c", GUARD, "if (adapter->J813UnifiedArmConsumed)",
-        ["remove_after_success_unchanged"]),
+        "AppleAgxWddm.c", GUARD, "Adapter->J813UnifiedArmConsumed",
+        ["remove_after_success_unchanged", "a5_after_commit_runs_unified_stop",
+         "a5_after_present_runs_unified_stop", "a5_after_flip_runs_unified_stop"]),
+    # Ruling 4: the Stop DDI's keep guard missing.
+    "m1_stop_guard_missing": (
+        "AppleAgxWddm.c",
+        "    /* M1 (ruling 4): a kept context is stopped by software only. */\n"
+        "    if (adapter != NULL && AgxwJ813KeepContext(adapter)) {\n"
+        "        AgxwJ813KeepAndCancelCallbacks(adapter);\n        return STATUS_SUCCESS;\n    }\n",
+        "", A5),
+    # Ruling 5: a timer left armed after a kept exit (the vsync ExTimer).
+    "m1_timer_left_armed": (
+        "AppleAgxWddm.c",
+        "    if (Adapter->DisplayVsyncTimer != NULL)\n        (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);\n",
+        "", A5 + ["stop_stage1_busy_keeps_pin"]),
+    # Ruling 5: the condition ignores the commit.
+    "m1_ignores_commit": (
+        "AppleAgxWddm.c", "    if (NT_SUCCESS(status))\n        AgxwJ813NoteShown(adapter);\n", "",
+        ["a5_after_commit_runs_unified_stop", "remove_after_success_unchanged"]),
+    # Ruling 5: the condition ignores the present.
+    "m1_ignores_present": (
+        "AppleAgxWddm.c", "        AgxwJ813NoteShown(context->Adapter);\n", "        (VOID)0;\n",
+        ["a5_after_present_runs_unified_stop"]),
+    # Ruling 7: a kept exit (a unified stop failed at stage 1) returns its failing status.
+    "m1_kept_exit_failing_status": (
+        "AppleAgxWddm.c",
+        "            AgxwJ813KeepAndCancelCallbacks(adapter);\n            return STATUS_SUCCESS;\n        }\n        return status;",
+        "            AgxwJ813KeepAndCancelCallbacks(adapter);\n            return status;\n        }\n        return status;",
+        ["stop_stage1_busy_keeps_pin"]),
     # M1: the flag set on every consumption result, NOT_ARMED included.
     "m1_flag_on_not_armed": (
         "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {\n",
@@ -130,6 +164,15 @@ MUTANTS = {
 }
 
 
+# Ruling 11: the other choice for the POST-ownership DDI's status on a kept
+# context must pass too (its cases check whichever value is compiled in).
+VARIANTS = {
+    "release_post_success_choice": (
+        "AppleAgxWddm.c", "#define AGXW_J813_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED",
+        "#define AGXW_J813_KEPT_RELEASE_POST_STATUS STATUS_SUCCESS"),
+}
+
+
 def pin(p):
     b = pathlib.Path(p).read_bytes()
     return {"sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)}
@@ -154,7 +197,8 @@ def extract(src):
     k, h, g, d = src["AppleAgxWddm.c"], src["AppleAgxWddm.h"], src["AppleAgxWddmG17.c"], \
         src["AppleDisplay.c"]
     parts = ["/* AppleAgxWddm.h */"]
-    parts += [fn(h, n) for n in ("AgxwIsJ813UnifiedOwner", "AgxwNoteFirmwareDownAt")]
+    parts += [fn(h, n) for n in ("AgxwIsJ813UnifiedOwner", "AgxwUsesG17Backend",
+                                 "AgxwNoteFirmwareDownAt")]
     nfd = mac(h, "AgxwNoteFirmwareDown")
     parts += [nfd + "\n" + h.split(nfd, 1)[1].split("\n", 2)[1]]
     parts += [fn(h, n) for n in ("AgxwKmdWaitBegin", "AgxwKmdWaitExpired", "AgxwKmdWaitStep",
@@ -198,13 +242,26 @@ def extract(src):
         parts += [k[i:k.index("\n", k.index("\n", i) + 1) + 1], fn(k, "AgxwJ813WriteRemoveRecord")]
     else:  # the tree before M1
         parts += ["static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER a) { (void)a; }"]
+    if "#define AGXW_J813_KEPT_RELEASE_POST_STATUS" in k:
+        parts += [mac(k, "AGXW_J813_KEPT_RELEASE_POST_STATUS")]
+    else:  # trees before commit B
+        parts += ["#define AGXW_J813_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED"]
+    for n in ("AgxwJ813KeepContext", "AgxwJ813KeepAndCancelCallbacks", "AgxwJ813NoteShown"):
+        if re.search(r"(?m)^static [A-Z]+ " + n + r"\(", k):
+            parts += [fn(k, n)]
     parts += [fn(k, n) for n in ("AgxwAddDevice", "AgxwLifecycleHasRetainedOwnership",
                                  "AgxwLifecycleRecordStartFailure", "AgxwFinalizePnpRetainedStop",
                                  "AgxwJ813StartFailedAfterArm", "AgxwG17BackendStart",
                                  "AgxwCloseAndDrainSubmissions", "AgxwStopGpuDevice",
                                  "AgxwJ813StopUnified", "AgxwStopDevice", "AgxwRemoveDevice",
                                  "AgxwTdrTransientOwnerMask", "AgxwQuiesceGpuDmaFailStop",
-                                 "AgxwSetPowerState")]
+                                 "AgxwSetPowerState", "AgxwStopDeviceAndReleasePostDisplayOwnership",
+                                 "AgxwUnload", "AgxwCommitVidPn")]
+    for n, stub in (("AgxwPresentDdi", "static NTSTATUS AgxwPresentDdi(HANDLE h, DXGKARG_PRESENT *p) "
+                     "{ return AgxwPresent(h, p); }"),
+                    ("AgxwSetVidPnSourceAddressDdi", "static NTSTATUS AgxwSetVidPnSourceAddressDdi(const HANDLE h, "
+                     "const DXGKARG_SETVIDPNSOURCEADDRESS *a) { return AgxwSetVidPnSourceAddress(h, a); }")):
+        parts += [fn(k, n) if re.search(r"(?m)^static NTSTATUS " + n + r"\(", k) else stub]
     return "\n".join(parts) + "\n"
 
 
@@ -337,6 +394,17 @@ def main():
                                 else "survived")
         mutants.append(entry)
     ok = ok and all(e["verdict"] in ("killed", "anchor-absent") for e in mutants)
+    variants = []
+    if not a.before_m1:
+        for name, (f, old, new) in VARIANTS.items():
+            entry = {"name": name, "file": f, "anchor_count": src[f].count(old)}
+            if entry["anchor_count"] == 1:
+                m = dict(src)
+                m[f] = m[f].replace(old, new)
+                r = build_and_run(m, out / ("variant-" + name))
+                entry["result"], entry["failed_cases"] = r.get("result"), r.get("failed_cases")
+            variants.append(entry)
+        ok = ok and all(v.get("result") == "PASS" for v in variants)
     after = {str(p.relative_to(R)): pin(p) for p in inputs}
     report = {
         "result": ("before-m1-as-expected" if a.before_m1 and ok else
@@ -345,6 +413,7 @@ def main():
         "git_head": head, "source_dirty": bool(dirty), "inputs_stable": before == after,
         "checks": result.get("checks"), "failed_cases": result.get("failed_cases"),
         "source_checks": checks, "cases": result.get("cases"), "mutants": mutants,
+        "variants": variants if not a.before_m1 else [],
         "inputs": before, "command": result.get("command"), "hardware_qualified": False,
         "limits": ["OS, firmware, DCP session and G14 hardware entries are modelled; every "
                    "G14 ASC/RTKit/PMGR/DCP-RTKit entry counts as a hardware touch.",
@@ -362,7 +431,8 @@ def main():
     (out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: report[k] for k in ("result", "checks", "failed_cases")} |
                      {"source_checks_ok": all(checks.values())} |
-                     {"mutants": {e["name"]: e["verdict"] for e in mutants}}))
+                     {"mutants": {e["name"]: e["verdict"] for e in mutants}} |
+                     {"variants": {v["name"]: v.get("result") for v in (variants if not a.before_m1 else [])}}))
     print("receipt", out / "result.json", pin(out / "result.json")["sha256"])
     return 0 if report["result"] in ("PASS", "before-m1-as-expected") else 1
 

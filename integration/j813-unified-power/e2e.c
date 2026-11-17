@@ -327,7 +327,10 @@ typedef struct _AGXW_ADAPTER {
     APPLE_DISPLAY_DEVICE Display;
     struct agxw_j813_inventory J813UnifiedResources;
     BOOLEAN DisplayInitialized, DisplayStarted, J813UnifiedResourcesReady, J813NoGpuProducer;
-    BOOLEAN J813UnifiedArmConsumed;
+    BOOLEAN J813UnifiedArmConsumed, J813UnifiedShown, J813UnifiedKept;
+    volatile LONG DisplayVsyncEnabled, DisplayVsyncLegacyEnabled, DisplayVsyncMpoEnabled,
+        DisplayVsyncMpo2Enabled;
+    PVOID DisplayVsyncTimer;
     BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted, G17PrimaryWriteContract;
     BOOLEAN PnpRetainedStop, PowerDomainsAcquired, AscCpuStarted, RtkitInitialized,
         InitdataPublished;
@@ -356,6 +359,17 @@ typedef struct _AGXW_ADAPTER {
     ULONG J813UnifiedStopStage;
     struct agxw_kmd_wait_record KmdWaits;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+#define AGXW_CONTEXT_MAGIC 0x54584347u
+typedef struct { ULONG Magic; PAGXW_ADAPTER Adapter; } AGXW_CONTEXT, *PAGXW_CONTEXT;
+typedef struct { int unused; } DXGKARG_COMMITVIDPN, DXGKARG_PRESENT, DXGKARG_SETVIDPNSOURCEADDRESS,
+    DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY, DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3;
+
+/* What can call back into dxgkrnl after a kept exit, modelled as armed
+ * producers: the 2 ms completion poll (armed by the start), the scheduler
+ * completion timer, the synthesized vsync ExTimer (ControlInterrupt), the
+ * display's child-connect timer (QueryChildStatus). */
+static int poll_armed, sched_armed, vsync_armed, child_armed, dpc_flushes;
+static int vsync_timer_object;
 
 /* ---- pool: the adapter's last state is kept when it is freed ---------------------- */
 static struct {
@@ -592,7 +606,15 @@ static NTSTATUS AgxwStartDisplayFlip(PAGXW_ADAPTER a)
         owner_run.External.active = 1;
     return s;
 }
-static BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER a) { (void)a; event("poll"); return TRUE; }
+static BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER a)
+{   /* AgxwCompletionArmHardwarePollInternal's gate (AppleAgxWddmCompletion.c) */
+    if (a->Stopping || a->PnpRetainedStop || !a->Started || a->MailboxQuiescing ||
+        (a->MailboxWorkQueued & AGXW_MAILBOX_WORK_CLOSED))
+        return FALSE;
+    poll_armed = 1;
+    event("poll");
+    return TRUE;
+}
 static void AgxwG17SessionStartPrewarm(PAGXW_ADAPTER a) { (void)a; event("prewarm"); }
 /* Stop: the unified transaction's and the G14 entry's internals. */
 static BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER a) { (void)a; event("STOP:fence-dependency-abort"); return TRUE; }
@@ -622,7 +644,30 @@ static int agxw_hardware_stop(void *s, int *ops) { (void)s, (void)ops; touch("g1
 static NTSTATUS AgxwHardwareStatusToNtStatus(int r, const void *s) { (void)s; return r == AGXW_HW_OK ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL; }
 /* Remove's tail and AddDevice's services. */
 static NTSTATUS AgxwValidateAllocationRemoveReadyLocked(PAGXW_ADAPTER a) { (void)a; return STATUS_SUCCESS; }
-static BOOLEAN AgxwCompletionCancelDeferred(PAGXW_ADAPTER a) { (void)a; return TRUE; }
+static BOOLEAN AgxwCompletionCancelDeferred(PAGXW_ADAPTER a)
+{   /* cancel both completion timers, KeFlushQueuedDpcs, wait the poll work
+     * item and the scheduler DPC (software only) */
+    (void)a;
+    poll_armed = sched_armed = 0;
+    dpc_flushes++;
+    event("CANCEL:completion");
+    return TRUE;
+}
+static BOOLEAN ExCancelTimer(PVOID t, PVOID p)
+{ (void)p; if (t == &vsync_timer_object) vsync_armed = 0; event("CANCEL:vsync"); return TRUE; }
+static void AppleDisplayLibraryQuiesceChildConnect(PAPPLE_DISPLAY_DEVICE d)
+{ (void)d; child_armed = 0; event("CANCEL:child-connect"); }
+static NTSTATUS AppleDisplayLibraryCommitVidPn(PAPPLE_DISPLAY_DEVICE d, const DXGKARG_COMMITVIDPN *a)
+{ (void)d, (void)a; event("commit"); return STATUS_SUCCESS; }
+static NTSTATUS AgxwPresent(HANDLE h, DXGKARG_PRESENT *p) { (void)h, (void)p; event("present"); return STATUS_SUCCESS; }
+static NTSTATUS AgxwSetVidPnSourceAddress(const HANDLE h, const DXGKARG_SETVIDPNSOURCEADDRESS *a)
+{ (void)h, (void)a; event("flip"); return STATUS_SUCCESS; }
+static NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay(
+    const HANDLE h, const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY *a)
+{ (void)h, (void)a; event("flip-mpo"); return STATUS_SUCCESS; }
+static NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
+    const HANDLE h, DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *a)
+{ (void)h, (void)a; event("flip-mpo3"); return STATUS_SUCCESS; }
 static void AgxwFinalizeDisplayFlip(PAGXW_ADAPTER a) { (void)a; event("REMOVE:flip-finalize"); }
 static void AgxwDestroyAllocationFallbackPool(PAGXW_ADAPTER a) { (void)a; event("REMOVE:fallback-pool"); }
 static NTSTATUS AgxwDestroyBackingPool(PAGXW_ADAPTER a) { (void)a; event("REMOVE:backing-pool"); return STATUS_SUCCESS; }
@@ -795,6 +840,7 @@ static void reset_world(void)
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
     AgxwJ813ImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0; /* a new boot */
+    poll_armed = sched_armed = vsync_armed = child_armed = dpc_flushes = 0;
     remove_key_creates = remove_key_volatile = 0;
     /* a fresh boot: the display core's file-statics start free */
     AppleDisplayJ813EmbeddedDevice = NULL;
@@ -1082,36 +1128,48 @@ static void before_arm_remove(const char *dir)
     }
 }
 
-/* Ruling 6: a unified stop that fails at stage 1 (a stuck swap: the flip
- * quiesce answers BUSY) keeps the context; both references, taken at the
- * arm's consumption, are still held after Stop and Remove. */
+/* Rulings 6 and 7: after a commit, a unified stop that fails at stage 1 (a
+ * stuck swap: the flip quiesce answers BUSY) keeps the context: Stop runs the
+ * software-only cancel and returns SUCCESS, Remove keeps it without a second
+ * stop attempt; both references, taken at the arm's consumption, still held. */
+static int callbacks_left(PAGXW_ADAPTER a);
+static void arm_callbacks(PAGXW_ADAPTER a);
 static void stop_stage1_busy_keeps_pin(const char *dir)
 {
     PAGXW_ADAPTER a;
-    NTSTATUS st, r;
+    NTSTATUS st, r, c;
     char extra[128];
+    DXGKARG_COMMITVIDPN args = { 0 };
+    const char *first;
     reset_world();
     a = started_owner();
     check(driver_object_refs == 1 && pdo_refs == 1, "pinned at the arm's consumption");
+    c = AgxwCommitVidPn(a, &args);
+    arm_callbacks(a);
     fail_stage = 10; /* AgxwQuiesceDisplayFlip: STATUS_DEVICE_BUSY */
     clear_trace();
     st = AgxwStopDevice(a);
     r = AgxwRemoveDevice(a);
-    check(!NT_SUCCESS(st) && has("STOP:flip-quiesce") && !freed_adapter.freed,
-          "the unified stop fails at stage 1 and the context is kept");
+    first = strstr(events, "STOP:flip-quiesce");
+    check(c == STATUS_SUCCESS && st == STATUS_SUCCESS && r == STATUS_SUCCESS && first != NULL &&
+              strstr(first + 1, "STOP:flip-quiesce") == NULL && !freed_adapter.freed,
+          "the failed unified stop is a kept exit: SUCCESS from Stop and Remove, no retry, nothing freed");
+    check(callbacks_left(a) == 0 && a->J813UnifiedKept, "the kept exit ran the software-only cancel");
     check(driver_object_refs == 1 && pdo_refs == 1 && other_refs == 0,
           "both references still held, taken once, never released");
     snprintf(extra, sizeof(extra), "\"stop_status\":%d,\"remove_status\":%d", (int)st, (int)r);
     save(dir, "stop_stage1_busy_keeps_pin", extra);
 }
 
-/* Remove after a successful start: Stop runs as before, then reboot required. */
+/* Remove after a start that committed: the unified stop runs as before. */
 static void remove_after_success(const char *dir)
 {
     PAGXW_ADAPTER a;
     NTSTATUS r;
+    DXGKARG_COMMITVIDPN args = { 0 };
     reset_world();
     a = started_owner();
+    check(AgxwCommitVidPn(a, &args) == STATUS_SUCCESS, "one commit");
     clear_trace();
     r = AgxwRemoveDevice(a);
     check(r == STATUS_SUCCESS, "Remove after success: STATUS_SUCCESS after the unified stop (no failing status)");
@@ -1120,6 +1178,106 @@ static void remove_after_success(const char *dir)
     check(hw_touches == 0 && !freed_adapter.freed, "no G14 entry; nothing freed");
     check(remove_record.writes == 0, "no Remove record");
     save(dir, "remove_after_success_unchanged", NULL);
+}
+
+/* ---- M1 rulings 4, 5, 11: the A5 sequence ------------------------------------------ */
+static void arm_callbacks(PAGXW_ADAPTER a)
+{   /* dxgkrnl before the first commit: QueryChildStatus arms the child-connect
+     * timer, ControlInterrupt enables vsync, a scheduler notification arms the
+     * scheduler completion timer; the start armed the 2 ms poll. */
+    child_armed = 1;
+    a->DisplayVsyncEnabled = 1, a->DisplayVsyncTimer = &vsync_timer_object, vsync_armed = 1;
+    sched_armed = 1;
+}
+static int callbacks_left(PAGXW_ADAPTER a)
+{   /* a late producer tries to re-arm the poll; anything still armed would
+     * call DxgkCbNotifyInterrupt/QueueDpc/IndicateChildStatus later */
+    (void)AgxwCompletionArmPoll(a);
+    return poll_armed + sched_armed + vsync_armed + child_armed;
+}
+
+/* dxgkrnl fails the adapter after our successful StartDevice, before any
+ * commit or present (FAILURE-MODEL A5): [StopDeviceAndReleasePostDisplay-
+ * Ownership,] StopDevice, RemoveDevice, Unload. Then a re-AddDevice in the
+ * same boot. */
+static void a5_sequence(const char *dir, const char *name, int release_post_first)
+{
+    PAGXW_ADAPTER a, b;
+    NTSTATUS rp = STATUS_SUCCESS, st, r, s2;
+    DXGK_DISPLAY_INFORMATION info;
+    unsigned frees_before;
+    char extra[256];
+    int left;
+    reset_world();
+    a = started_owner();
+    check(a->Lifecycle.epoch == 1u && poll_armed, "the start succeeded (epoch 1) and armed the 2 ms poll");
+    arm_callbacks(a);
+    frees_before = frees;
+    clear_trace();
+    if (release_post_first) {
+        memset(&info, 0xA5, sizeof(info));
+        rp = AgxwStopDeviceAndReleasePostDisplayOwnership(a, APPLE_DISPLAY_VIDPN_TARGET_ID, &info);
+        check(rp == AGXW_J813_KEPT_RELEASE_POST_STATUS, "the POST-ownership DDI returns the named status");
+        check(((unsigned char *)&info)[0] == 0xA5 && ((unsigned char *)&info)[sizeof(info) - 1] == 0xA5,
+              "no DisplayInfo is filled");
+        if (!NT_SUCCESS(rp))
+            check(used == 0 && callbacks_left(a) == 4, "a failing status: the DDI touches nothing");
+        else
+            check(has("CANCEL:completion") && !any_stop_ran(), "a success status: the DDI only cancels");
+    }
+    st = AgxwStopDevice(a);
+    check(st == STATUS_SUCCESS, "Stop returns STATUS_SUCCESS");
+    check(cpu_writes == 0 && display_stops == 0 && hw_touches == 0 && !any_stop_ran() && boot.running,
+          "zero G17 ASC writes, zero DCP calls, no stop stage, the G17 firmware untouched");
+    left = callbacks_left(a);
+    check(left == 0 && dpc_flushes > 0 && a->J813UnifiedKept,
+          "Stop cancelled the poll, the scheduler timer, the vsync timer and the child-connect timer; DPCs flushed");
+    check(J813sOwner != NULL && !owner_run.Stopped && !has("owner-trystop"),
+          "the DCP owner's service thread still runs");
+    r = AgxwRemoveDevice(a);
+    AgxwUnload();
+    check(r == STATUS_SUCCESS && !freed_adapter.freed && frees == frees_before && !has("REMOVE:") &&
+              !has("FREE:"),
+          "Remove returns STATUS_SUCCESS: no unmap, no free; Unload does nothing");
+    check(callbacks_left(a) == 0 && hw_touches == 0 && cpu_writes == 0,
+          "after Stop returned: no producer left to call a DxgkCb, no hardware access");
+    check(driver_object_refs == 1 && pdo_refs == 1 && other_refs == 0, "both references held, taken once");
+    check(!claim_free() && remove_record.writes == 0, "the claim is held; no Remove record");
+    clear_trace();
+    b = add_device();
+    s2 = start_device(b);
+    check(!NT_SUCCESS(s2) && !b->J813UnifiedResourcesReady && !b->J813UnifiedArmConsumed &&
+              AppleDisplayJ813EmbeddedDevice == &a->Display && hw_touches == 0 && cpu_writes == 0,
+          "a re-AddDevice in the same boot fails closed on the held claim");
+    snprintf(extra, sizeof(extra),
+             "\"release_post_status\":%d,\"stop_status\":%d,\"remove_status\":%d,\"readd_status\":%d",
+             (int)rp, (int)st, (int)r, (int)s2);
+    save(dir, name, extra);
+}
+
+/* The same after one commit, one present or one flip: the unified stop runs. */
+static void a5_after_shown(const char *dir, const char *name, int how)
+{
+    PAGXW_ADAPTER a;
+    NTSTATUS s = STATUS_UNSUCCESSFUL, st, r;
+    DXGKARG_COMMITVIDPN commit = { 0 };
+    DXGKARG_PRESENT present = { 0 };
+    DXGKARG_SETVIDPNSOURCEADDRESS flip = { 0 };
+    AGXW_CONTEXT context;
+    reset_world();
+    a = started_owner();
+    context.Magic = AGXW_CONTEXT_MAGIC, context.Adapter = a;
+    if (how == 0) s = AgxwCommitVidPn(a, &commit);
+    else if (how == 1) s = AgxwPresentDdi(&context, &present);
+    else s = AgxwSetVidPnSourceAddressDdi(a, &flip);
+    check(s == STATUS_SUCCESS, "one commit, present or flip accepted");
+    clear_trace();
+    st = AgxwStopDevice(a);
+    r = AgxwRemoveDevice(a);
+    check(st == STATUS_SUCCESS && unified_stop_ran() && cpu_writes > 0 && display_stops == 1,
+          "the unified stop runs (flip quiesce, G17 CPU stop, display stop), as before");
+    check(r == STATUS_SUCCESS && !freed_adapter.freed && hw_touches == 0, "Remove keeps the retained owner");
+    save(dir, name, NULL);
 }
 
 int main(int argc, char **argv)
@@ -1135,6 +1293,11 @@ int main(int argc, char **argv)
     before_arm_remove(argv[1]);
     remove_after_success(argv[1]);
     stop_stage1_busy_keeps_pin(argv[1]);
+    a5_sequence(argv[1], "a5_stop_remove_unload", 0);
+    a5_sequence(argv[1], "a5_release_post_stop_remove_unload", 1);
+    a5_after_shown(argv[1], "a5_after_commit_runs_unified_stop", 0);
+    a5_after_shown(argv[1], "a5_after_present_runs_unified_stop", 1);
+    a5_after_shown(argv[1], "a5_after_flip_runs_unified_stop", 2);
     printf("{\"result\":\"%s\",\"checks\":%u,\"failures\":%u}\n", failures ? "FAIL" : "PASS", checks,
            failures);
     return failures != 0;

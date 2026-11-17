@@ -38,6 +38,11 @@ NTSTATUS AppleDisplayLibrarySetJ813ResourceInventory(
 NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 
+/* Software only: cancel the child-connect timer and run down its DPC (the
+ * only caller of DxgkCbIndicateChildStatus). No DCP or panel access. PASSIVE. */
+VOID AppleDisplayLibraryQuiesceChildConnect(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+
 DXGKDDI_START_DEVICE AppleDisplayLibraryStartDevice;
 DXGKDDI_STOP_DEVICE AppleDisplayLibraryStopDevice;
 DXGKDDI_INTERRUPT_ROUTINE AppleDisplayLibraryInterruptRoutine;
