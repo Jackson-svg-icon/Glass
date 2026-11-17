@@ -68,6 +68,7 @@ CONSTS = ['AGXW_FLIP_POISON_RESET', 'AGXW_FLIP_POISON_STOP', 'AGXW_FLIP_POISON_N
           'AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS', 'AGXW_DISPLAY_RESYNC_ENABLED', 'AGXW_DISPLAY_RESYNC_VSYNC_DIVISOR',
           'AGXW_DISPLAY_SCANOUT_SURFACE_COUNT', 'AGXW_DISPLAY_COMPLETION_SLOT_COUNT', 'AGXW_DISPLAY_FLIP_READY',
           'AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT',
+          'AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS',  # ruling 8 (6cfe62c), read by the completion drain
           'AGXW_DISPLAY_SCANOUT_OFFLINE', 'AGXW_DISPLAY_SCANOUT_UNAVAILABLE', 'AGXW_DISPLAY_SCANOUT_DIRECT_V3',
           'AGXW_DISPLAY_SCANOUT_POISONED', 'AGXW_DISPLAY_MPO_NONE', 'AGXW_DISPLAY_MPO_BASE', 'AGXW_DISPLAY_MPO3',
           'AGXW_ADMISSION_DISPLAY_START', 'AGXW_POOL_TAG']
@@ -92,7 +93,9 @@ def generate(o, disp, hdr):
         d = [x for x in stmts if re.search(r'\b' + f + r'\b', x)]
         assert len(d) >= 1, f
         decls.append('    ' + ' '.join(d[0].split()) + ';')
-    parts = [const(texts, n) for n in CONSTS]
+    # Ruling 8's marker is absent from the old-ref flip start's Display.c.
+    parts = [const(texts, n) for n in CONSTS
+             if n != 'AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS' or any('#define ' + n in x for x in texts)]
     parts += [typedef(hdr, n) for n in ('AGXW_DISPLAY_MPO_STATE', 'AGXW_DISPLAY_COMPLETION_SLOT',
                                         'AGXW_DISPLAY_SCANOUT_SURFACE', 'AGXW_DISPLAY_PENDING_PRESENT')]
     parts.append('typedef struct _AGXW_ADAPTER {\n' + '\n'.join(decls) + '\n} AGXW_ADAPTER, *PAGXW_ADAPTER;')
