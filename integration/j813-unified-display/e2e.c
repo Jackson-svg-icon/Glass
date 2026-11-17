@@ -36,7 +36,18 @@ void RtlInitUnicodeString(UNICODE_STRING*u,const WCHAR*s){u->Buffer=(WCHAR*)s;si
 int RtlEqualUnicodeString(const UNICODE_STRING*a,const UNICODE_STRING*b,BOOLEAN ci){(void)ci;return a->Length==b->Length&&!memcmp(a->Buffer,b->Buffer,a->Length);}
 NTSTATUS IoGetDeviceProperty(void*p,int k,ULONG cap,void*out,ULONG*n){(void)p;assert(k==DevicePropertyHardwareID);const WCHAR ids[]=L"ACPI\\AURA8171\0";*n=sizeof(ids);assert(cap>=*n);memcpy(out,ids,*n);return 0;}
 NTSTATUS IoOpenDeviceRegistryKey(void*p,int t,int a,HANDLE*k){(void)p;(void)t;(void)a;*k=(void*)1;return 0;}
-NTSTATUS ZwSetValueKey(HANDLE k,UNICODE_STRING*n,int t,int type,void*v,ULONG bytes){(void)k;(void)n;(void)t;assert(type==REG_BINARY&&bytes<=sizeof(record));memcpy(record,v,bytes);record_size=bytes;reg_writes++;return 0;}
+/* Stage E: V1 and V2 are separate values; the arms are read-only here. */
+static unsigned char record2[256];static size_t record2_size;static unsigned reg_writes2,reg_deletes;
+static uint32_t arm_unified,arm_dcp;static bool parameters_key;static struct agxw_j813_admission_v2 v2_out;
+static bool named(const UNICODE_STRING*u,const WCHAR*s){UNICODE_STRING x;RtlInitUnicodeString(&x,s);return RtlEqualUnicodeString(u,&x,0);}
+NTSTATUS ZwSetValueKey(HANDLE k,UNICODE_STRING*n,int t,int type,void*v,ULONG bytes){(void)k;(void)t;assert(type==REG_BINARY);
+ if(named(n,L"AgxwJ813UnifiedAdmissionV2")){assert(bytes<=sizeof(record2));memcpy(record2,v,bytes);record2_size=bytes;reg_writes2++;return 0;}
+ assert(named(n,L"AgxwJ813UnifiedAdmissionV1")&&bytes<=sizeof(record));memcpy(record,v,bytes);record_size=bytes;reg_writes++;return 0;}
+BOOLEAN AgxwReadDriverKeyDword(void*p,PCWSTR name,ULONG*v){(void)p;UNICODE_STRING u;RtlInitUnicodeString(&u,name);assert(named(&u,L"AgxwJ813UnifiedArm"));if(!arm_unified)return 0;*v=arm_unified;return 1;}
+NTSTATUS ZwOpenKey(HANDLE*k,ULONG access,OBJECT_ATTRIBUTES*o){assert(access==KEY_QUERY_VALUE&&o->RootDirectory==(void*)1&&named(o->ObjectName,L"Parameters"));if(!parameters_key)return STATUS_OBJECT_NAME_NOT_FOUND;*k=(void*)2;return 0;}
+NTSTATUS ZwQueryValueKey(HANDLE k,UNICODE_STRING*n,int c,void*out,ULONG cap,ULONG*bytes){assert(k==(void*)2&&c==KeyValuePartialInformation&&named(n,L"J813DcpSessionArm"));
+ if(!arm_dcp)return STATUS_OBJECT_NAME_NOT_FOUND;PKEY_VALUE_PARTIAL_INFORMATION i=out;*bytes=(ULONG)(offsetof(KEY_VALUE_PARTIAL_INFORMATION,Data)+4);assert(cap>=*bytes);i->Type=REG_DWORD;i->DataLength=4;memcpy(i->Data,&arm_dcp,4);return 0;}
+NTSTATUS ZwDeleteValueKey(HANDLE k,UNICODE_STRING*n){(void)k;(void)n;reg_deletes++;return 0;}
 NTSTATUS ZwFlushKey(HANDLE k){(void)k;return 0;}void ZwClose(HANDLE k){(void)k;}
 PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(void){PPHYSICAL_MEMORY_RANGE p=calloc(2,sizeof(*p));p[0].BaseAddress.QuadPart=ram_overlap?base[0]:0x30000000000ULL;p[0].NumberOfBytes.QuadPart=0x10000;return p;}
 void ExFreePool(void*p){free(p);}int AgxwReadStartMode(void*p){(void)p;return 2;}
@@ -56,6 +67,10 @@ int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i
  if(!strcmp(c,"reserved-ram"))ram_overlap=true;if(!strcmp(c,"reserved-overlap"))base[1]=base[0];
  if(!strcmp(c,"reserved-wrap"))base[0]=UINT64_MAX-0x3fff;
  if(!strcmp(c,"data-size"))size[4]+=0x4000;
+ /* Stage E arms (read, never consumed, by the preflight). */
+ const bool armed=!strncmp(c,"armed",5);
+ if(armed){arm_unified=!strcmp(c,"armed-unknown")?1u:AGXW_J813_UNIFIED_ARM;parameters_key=strcmp(c,"armed-no-parameters")!=0;
+  arm_dcp=!strcmp(c,"armed-no-dcp")?0u:!strcmp(c,"armed-bad-dcp")?0x44313341u:0x44313342u;}
  bool a[3];for(int i=0;i<3;i++)a[i]=admitted(t[i],n[i]);
  bool malformed=!strcmp(c,"missing-dcp")||!strcmp(c,"wrong-chip")||!strcmp(c,"reserved-ram")||!strcmp(c,"reserved-overlap")||!strcmp(c,"reserved-wrap")||!strcmp(c,"data-size");
  /* Selection is latched: every table admission above read the marker once. */
@@ -65,7 +80,7 @@ int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i
  else if(malformed){assert(!a[0]&&!a[1]&&!a[2]);}
  else {assert(!a[0]&&!a[1]&&a[2]);descriptors(t[2],n[2]);assert(resources.List[0].PartialResourceList.Count==16);
  CM_PARTIAL_RESOURCE_DESCRIPTOR*d=resources.List[0].PartialResourceList.PartialDescriptors;
- bool bad=strcmp(c,"unified")&&strcmp(c,"duplicate-owner");
+ bool bad=strcmp(c,"unified")&&strcmp(c,"duplicate-owner")&&!armed;
  if(!strcmp(c,"driver-extra"))resources.List[0].PartialResourceList.Count++;
  if(!strcmp(c,"driver-irq"))d[10].Type=2;
  if(!strcmp(c,"driver-flags"))d[3].Flags=0;
@@ -74,7 +89,21 @@ int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i
  if(!strcmp(c,"driver-ram"))ram_overlap=true;
  if(!strcmp(c,"driver-overlap"))d[4].u.Memory.Start=d[3].u.Memory.Start;
  AGXW_ADAPTER adapter={.PhysicalDeviceObject=(void*)1};DXGKRNL_INTERFACE dx={sizeof(dx),NULL,info};BOOLEAN handled=false;
- int r=AgxwJ813UnifiedPreflight(&adapter,&dx,&handled);assert(handled&&get_info==1&&reg_writes==1&&record_size>24);assert(((ULONG*)record)[3]==7);
+ int r=AgxwJ813UnifiedPreflight(&adapter,&dx,&handled);assert(handled&&get_info==1&&reg_writes==1&&record_size>24);
+ /* V2 beside V1: one write each; the preflight never deletes an arm (FP24). */
+ struct agxw_j813_admission_v2 v2;assert(reg_writes2==1&&record2_size==sizeof(v2)&&reg_deletes==0);memcpy(&v2,record2,sizeof(v2));v2_out=v2;
+ assert(v2.magic==AGXW_J813_ADMISSION_V2_MAGIC&&v2.version==2u&&v2.bytes==sizeof(v2)&&v2.blocked_before==7u&&v2.status==((LONG*)record)[4]);
+ assert(v2.unified_arm_seen==(bad?0u:arm_unified)&&v2.dcp_session_arm_seen==(bad||!parameters_key?0u:arm_dcp));
+ /* Until the no-producer gate is linked, blocker 2 is "gate missing": an
+    armed start is refused with only the GPU lease blocked; nothing sets
+    J813NoGpuProducer. Any other arm state refuses with all three blocked. */
+ const bool full_arms=armed&&arm_unified==AGXW_J813_UNIFIED_ARM&&parameters_key&&arm_dcp==0x44313342u;
+ assert(!adapter.J813NoGpuProducer&&v2.mode==AGXW_J813_MODE_NONE);
+ if(bad)assert(v2.refusal==AGXW_J813_REFUSE_RESOURCES&&v2.blocked_after==7u&&((ULONG*)record)[3]==7);
+ else if(full_arms)assert(v2.refusal==AGXW_J813_REFUSE_BLOCKER&&v2.blocked_after==AGXW_J813_BLOCK_GPU_LEASE&&((ULONG*)record)[3]==AGXW_J813_BLOCK_GPU_LEASE&&
+  v2.reason[0]==AGXW_J813_REASON_PRIMARY_STANDARD_CPU&&v2.reason[1]==AGXW_J813_REASON_GPU_GATE_MISSING&&v2.reason[2]==AGXW_J813_REASON_CADENCE_NOMINAL_LIMIT);
+ else assert(v2.blocked_after==7u&&((ULONG*)record)[3]==7&&v2.reason[0]==AGXW_J813_REASON_NOT_IN_MODE&&v2.reason[1]==AGXW_J813_REASON_NOT_IN_MODE&&v2.reason[2]==AGXW_J813_REASON_NOT_IN_MODE&&
+  v2.refusal==(!armed?AGXW_J813_REFUSE_NOT_ARMED:arm_unified!=AGXW_J813_UNIFIED_ARM?AGXW_J813_REFUSE_UNKNOWN_MODE:AGXW_J813_REFUSE_DCP_ARM));
  if(bad){assert(r==STATUS_DEVICE_CONFIGURATION_ERROR&&!adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==NULL);}
  else {assert(r==STATUS_NOT_SUPPORTED&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
  assert(adapter.J813UnifiedResourcesReady);
@@ -107,5 +136,5 @@ int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i
 
  if(!strcmp(c,"duplicate-owner")){AGXW_ADAPTER other={.PhysicalDeviceObject=(void*)2};r=AgxwJ813UnifiedPreflight(&other,&dx,&handled);assert(r==STATUS_INVALID_DEVICE_STATE&&!other.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display);}}
  }
- printf("{\"case\":\"%s\",\"result\":\"PASS\",\"marker\":%d,\"marker_warnings\":%u,\"published\":[%d,%d,%d],\"dxgk_queries\":%u,\"adapter_started\":false,\"hardware\":false}\n",c,marker_mode,marker_warnings,a[0],a[1],a[2],get_info);
+ printf("{\"case\":\"%s\",\"result\":\"PASS\",\"v2\":{\"refusal\":%u,\"blocked_after\":%u,\"reasons\":[%u,%u,%u]},\"marker\":%d,\"marker_warnings\":%u,\"published\":[%d,%d,%d],\"dxgk_queries\":%u,\"adapter_started\":false,\"hardware\":false}\n",c,v2_out.refusal,v2_out.blocked_after,v2_out.reason[0],v2_out.reason[1],v2_out.reason[2],marker_mode,marker_warnings,a[0],a[1],a[2],get_info);
  for(int i=0;i<3;i++)free(t[i]);return 0;}

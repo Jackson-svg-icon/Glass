@@ -1,8 +1,72 @@
 /* SPDX-License-Identifier: MIT */
-/* Closed unified-owner admission. This deliberately publishes no adapter:
- * primary GPU/display leases and a truthful DWM cadence are not implemented. */
+/* Unified-owner admission (stage E, FULL-NO-PRODUCER-FAILURES.md). The resource
+ * shape is admitted first; then each blocker is admitted on its own
+ * (agxw_j813_admission.c) for the one mode that may start: the FULL start
+ * with no GPU producer. Anything else refuses exactly as before. The arms are
+ * only read here; the start consumes them. */
 #include "AppleAgxWddm.h"
 #include "agxw_j813_resources.h"
+#include "agxw_j813_admission.h"
+
+/* Read-only: a DWORD under the driver key's Parameters subkey (where the
+ * display core keeps J813DcpSessionArm/J813DcpProbeArm). */
+static BOOLEAN AgxwJ813ReadParameter(PDEVICE_OBJECT Pdo, PCWSTR Name, ULONG *Value)
+{
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+    OBJECT_ATTRIBUTES attributes;
+    UNICODE_STRING subkey, value;
+    HANDLE key = NULL, parameters = NULL;
+    ULONG bytes = 0;
+    NTSTATUS status;
+    BOOLEAN found = FALSE;
+
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_READ, &key)))
+        return FALSE;
+    RtlInitUnicodeString(&subkey, L"Parameters");
+    InitializeObjectAttributes(&attributes, &subkey, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, key, NULL);
+    status = ZwOpenKey(&parameters, KEY_QUERY_VALUE, &attributes);
+    ZwClose(key);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+    RtlInitUnicodeString(&value, Name);
+    status = ZwQueryValueKey(parameters, &value, KeyValuePartialInformation, info, sizeof(buffer), &bytes);
+    if (NT_SUCCESS(status) && info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
+        *Value = *(UNALIGNED ULONG *)info->Data;
+        found = TRUE;
+    }
+    ZwClose(parameters);
+    return found;
+}
+
+/* FP23: after the unified arm was consumed, a failed start leaves no DCP arm
+ * set either. The display core consumes them itself when its start runs;
+ * deleting an absent value is harmless. */
+VOID AgxwJ813DeleteDcpArms(PAGXW_ADAPTER Adapter)
+{
+    static const PCWSTR names[] = {L"J813DcpSessionArm", L"J813DcpProbeArm"};
+    OBJECT_ATTRIBUTES attributes;
+    UNICODE_STRING subkey, value;
+    HANDLE key = NULL, parameters = NULL;
+    NTSTATUS status;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+                                            KEY_READ, &key)))
+        return;
+    RtlInitUnicodeString(&subkey, L"Parameters");
+    InitializeObjectAttributes(&attributes, &subkey, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, key, NULL);
+    status = ZwOpenKey(&parameters, KEY_SET_VALUE, &attributes);
+    ZwClose(key);
+    if (!NT_SUCCESS(status))
+        return;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(names); i++) {
+        RtlInitUnicodeString(&value, names[i]);
+        (VOID)ZwDeleteValueKey(parameters, &value);
+    }
+    (VOID)ZwFlushKey(parameters);
+    ZwClose(parameters);
+}
 
 static int AgxwJ813RamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
 {
@@ -55,10 +119,14 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     DXGK_DEVICE_INFO info;
     PPHYSICAL_MEMORY_RANGE ram = NULL;
     BOOLEAN match;
+    BOOLEAN admitted = FALSE;
     ULONG count = 0;
     NTSTATUS status;
     HANDLE key = NULL;
     UNICODE_STRING value;
+    struct agxw_j813_arms arms;
+    struct agxw_j813_admission admission;
+    struct agxw_j813_admission_v2 recordV2;
     struct {
         ULONG magic, version, bytes, blocked;
         LONG status;
@@ -121,11 +189,28 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     }
 Done:
     if (ram != NULL) ExFreePool(ram);
+    /* Per-blocker admission (primary=1, GPU lease=2, cadence=4), only after
+     * the resource shape was admitted. The arms are read, never consumed. */
+    RtlZeroMemory(&arms, sizeof(arms));
+    RtlZeroMemory(&admission, sizeof(admission));
+    if (NT_SUCCESS(status)) {
+        ULONG armValue = 0;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwJ813UnifiedArm", &armValue))
+            arms.unified_arm = armValue;
+        armValue = 0;
+        if (AgxwJ813ReadParameter(Adapter->PhysicalDeviceObject, L"J813DcpSessionArm", &armValue))
+            arms.dcp_session_arm = armValue;
+        admitted = agxw_j813_admit(&arms, &admission) == AGXW_J813_MODE_FULL_NO_PRODUCER;
+        agxw_j813_admission_v2_fill(&admission, status, count, &arms, &recordV2);
+    } else {
+        agxw_j813_admission_v2_fill(NULL, status, count, &arms, &recordV2);
+    }
     record.magic = 0x5533314au; /* J13U */
     record.version = 1;
     record.bytes = sizeof(record);
-    /* Independent missing contracts: primary=1, GPU lease=2, cadence=4. */
-    record.blocked = 7;
+    /* V1 layout unchanged; `blocked` is the mask after admission: 7 for every
+     * refusal (as before), 0 only when the full-no-producer start is admitted. */
+    record.blocked = NT_SUCCESS(status) ? admission.blocked_after : 7;
     record.status = status;
     record.resource_count = count;
     record.inventory = inventory;
@@ -133,9 +218,18 @@ Done:
             PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key))) {
         RtlInitUnicodeString(&value, L"AgxwJ813UnifiedAdmissionV1");
         (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &record, sizeof(record));
+        RtlInitUnicodeString(&value, L"AgxwJ813UnifiedAdmissionV2");
+        (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &recordV2, sizeof(recordV2));
         (VOID)ZwFlushKey(key);
         ZwClose(key);
     }
-    /* Positive resource admission is never successful StartDevice. */
+    if (admitted) {
+        /* FP14: no GPU producer for this boot, fixed before the start; the
+         * preflight is its only writer (FP8). */
+        KeMemoryBarrier();
+        Adapter->J813NoGpuProducer = TRUE;
+        return STATUS_SUCCESS;
+    }
+    /* Unarmed, unknown mode or a blocker not admitted: refuse as before. */
     return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
 }

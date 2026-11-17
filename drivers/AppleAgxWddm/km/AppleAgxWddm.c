@@ -1355,6 +1355,14 @@ _Use_decl_annotations_
  * marker, tunables, size-limited interface copy, lifecycle) and then boots
  * the G17 firmware instead of the G14 stages. A failure keeps everything:
  * firmware-visible memory is retained until reboot. */
+/* Stage E (FP23): once the unified arm has been consumed, a failed start
+ * leaves no DCP arm set either (Parameters\J813DcpSessionArm/ProbeArm). */
+static VOID AgxwJ813StartFailedAfterArm(PAGXW_ADAPTER adapter, BOOLEAN Unified)
+{
+    if (Unified)
+        AgxwJ813DeleteDcpArms(adapter);
+}
+
 static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
                                    DXGK_START_INFO *DxgkStartInfo,
                                    DXGKRNL_INTERFACE *DxgkInterface,
@@ -1372,7 +1380,10 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         NumberOfVideoPresentSources == NULL || NumberOfChildren == NULL)
         return STATUS_INVALID_DEVICE_STATE;
     *NumberOfVideoPresentSources = *NumberOfChildren = 0;
+    /* Stage E: the unified start runs only as the admitted FULL start with
+     * no GPU producer (the preflight set J813NoGpuProducer). */
     if (Unified && (!adapter->J813UnifiedResourcesReady || !adapter->DisplayInitialized ||
+                    !adapter->J813NoGpuProducer ||
                     adapter->G17Session != NULL || adapter->G17PrimaryPool != NULL))
         return STATUS_INVALID_DEVICE_STATE;
     interfaceCopy = DxgkInterface->Size;
@@ -1394,6 +1405,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         return status;
     if (AgxwClaimStartDeviceMarker()) {
         (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
+        AgxwJ813StartFailedAfterArm(adapter, Unified);
         return STATUS_PNP_REBOOT_REQUIRED;
     }
     AgxwLoadTunables(adapter);
@@ -1413,8 +1425,10 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     }
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
-    if (lifecycleResult != AGXW_LIFECYCLE_OK)
+    if (lifecycleResult != AGXW_LIFECYCLE_OK) {
+        AgxwJ813StartFailedAfterArm(adapter, Unified);
         return STATUS_INVALID_DEVICE_STATE;
+    }
 
     if (Unified) {
         adapter->G17PrimaryWriteContract = TRUE;
@@ -1422,12 +1436,14 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         if (!NT_SUCCESS(status)) {
             adapter->G17PrimaryWriteContract = FALSE;
             AgxwLifecycleRecordStartFailure(adapter, status);
+            AgxwJ813StartFailedAfterArm(adapter, Unified);
             return status;
         }
     }
     status = AgxwG17BootSession(adapter, DxgkInterface);
     if (!NT_SUCCESS(status)) {
         AgxwLifecycleRecordStartFailure(adapter, status);
+        AgxwJ813StartFailedAfterArm(adapter, Unified);
         return status;
     }
     /* GET_PARAMS and the identity's device fields, from the identity the boot
@@ -1439,6 +1455,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     status = AgxwG17RenderInitialize(adapter);
     if (!NT_SUCCESS(status)) {
         AgxwLifecycleRecordStartFailure(adapter, status);
+        AgxwJ813StartFailedAfterArm(adapter, Unified);
         return status;
     }
     adapter->HardwarePrepared = TRUE;
@@ -1473,6 +1490,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
              * backing; do not call G14 rollback or publish a partial adapter. */
             (VOID)InterlockedExchange(&adapter->SubmitStopping, 1);
             AgxwLifecycleRecordStartFailure(adapter, status);
+            AgxwJ813StartFailedAfterArm(adapter, Unified);
             return status;
         }
     }
@@ -1489,6 +1507,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     KeLeaveCriticalRegion();
     if (lifecycleResult != AGXW_LIFECYCLE_OK) {
         adapter->Started = FALSE;
+        AgxwJ813StartFailedAfterArm(adapter, Unified);
         return STATUS_DRIVER_INTERNAL_ERROR;
     }
     /* No interrupt: the 2 ms completion poll is the only pump, and it also
@@ -1497,7 +1516,11 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     /* A7: the job's ~46 MiB of contiguous memory is made by a system work
      * item from here on, outside every DDI and DeviceLock, so the first
      * submit's JOB_OPEN takes it instead of allocating under the lock. */
-    AgxwG17SessionStartPrewarm(adapter);
+    /* Stage E (FP18, ruled): no prewarm in the no-GPU-producer state. It
+     * only allocates job memory for a first JOB_OPEN that this state refuses;
+     * nothing later in the start depends on it. */
+    if (!Unified)
+        AgxwG17SessionStartPrewarm(adapter);
     *NumberOfVideoPresentSources = Unified ? displaySources : 0;
     *NumberOfChildren = Unified ? displayChildren : 0;
     return STATUS_SUCCESS;

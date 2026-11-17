@@ -788,7 +788,14 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
 {
     if (!AgxwIsJ813UnifiedOwner(Adapter))
         return STATUS_INVALID_DEVICE_STATE;
-    return AgxwG17ConsumeStartArm(Adapter, L"AgxwJ813UnifiedArm", 0x4a313355u); /* J13U */
+    {
+        NTSTATUS status = AgxwG17ConsumeStartArm(Adapter, L"AgxwJ813UnifiedArm", 0x4a313355u); /* J13U */
+        /* Stage E (FP23): a consumption that was attempted but not proven
+         * (ARM_STUCK) counts as consumed: the DCP arms go too. */
+        if (status == AGXW_G17_STATUS_ARM_STUCK)
+            AgxwJ813DeleteDcpArms(Adapter);
+        return status;
+    }
 }
 
 /* ---- First render job: arming and input -------------------------------------------- */

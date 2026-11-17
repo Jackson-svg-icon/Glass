@@ -54,6 +54,8 @@ def main():
     p=R/'drivers/AppleDisplay/AppleDisplayJ813Core.c';bind(p);text=p.read_text();start=text.index('static const struct asi_j813_range j813_windows');end=text.index('\n};',start)+3
     q=out/'display-resources.c';q.write_text('#include "shim.h"\n'+text[start:end]+'\n'+function(text,'asi_j813_resources_validate'));compiled.append(str(q))
     p=R/'drivers/AppleAgxWddm/core/agxw_j813_resources.c';bind(p);compiled.append(str(p))
+    # Stage E: the preflight's per-blocker admission.
+    p=R/'drivers/AppleAgxWddm/core/agxw_j813_admission.c';bind(p);compiled.append(str(p))
     includes={str(HERE),str(out)}
     for p in (R/'drivers').rglob('*.h'):
         includes.add(str(p.parent))
@@ -66,7 +68,7 @@ def main():
         for name in d.read_text().replace('\\\n',' ').split()[1:]:
             p=pathlib.Path(name)
             if p.is_file():bind(p)
-    cases=['legacy','marker-length','marker-value','unified','missing-dcp','wrong-chip','reserved-ram','reserved-overlap','reserved-wrap','data-size','driver-extra','driver-irq','driver-flags','driver-dcp','driver-reorder','driver-ram','driver-overlap','duplicate-owner']
+    cases=['legacy','marker-length','marker-value','unified','missing-dcp','wrong-chip','reserved-ram','reserved-overlap','reserved-wrap','data-size','driver-extra','driver-irq','driver-flags','driver-dcp','driver-reorder','driver-ram','driver-overlap','duplicate-owner','armed','armed-no-dcp','armed-bad-dcp','armed-unknown','armed-no-parameters']
     results=[json.loads(run([str(out/'e2e'),*amls,c],c)) for c in cases]
     # The shipping ABI stays closed: the actual preflight always fails Start;
     # source inspection guards accidental legacy G17R startup changes.

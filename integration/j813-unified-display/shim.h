@@ -94,6 +94,7 @@ typedef struct {
  BOOLEAN Started, HardwarePrepared, FirmwareBooted, J813UnifiedResourcesReady;
  void *G17Session; int StartMode; const struct agxw_hardware_profile *HardwareProfile;
  struct agxw_j813_inventory J813UnifiedResources;
+ BOOLEAN J813NoGpuProducer; /* stage E: set only by an admitted preflight */
 } AGXW_ADAPTER,*PAGXW_ADAPTER;
 int KeGetCurrentIrql(void); int AppleDisplayJ813OwnerActive(void);
 void RtlInitUnicodeString(UNICODE_STRING*,const WCHAR*);
@@ -102,6 +103,27 @@ NTSTATUS IoGetDeviceProperty(void*,int,ULONG,void*,ULONG*);
 NTSTATUS IoOpenDeviceRegistryKey(void*,int,int,HANDLE*);
 NTSTATUS ZwSetValueKey(HANDLE,UNICODE_STRING*,int,int,void*,ULONG);
 NTSTATUS ZwFlushKey(HANDLE);void ZwClose(HANDLE);
+/* Stage E admission (AppleAgxWddmJ813.c): the arms are read from the driver
+ * key and its Parameters subkey; the DCP arms are deleted only by the start. */
+#include "agxw_j813_admission.h"
+typedef const WCHAR *PCWSTR; typedef uint8_t UCHAR;
+#define UNALIGNED
+#define RTL_NUMBER_OF(a) (sizeof(a)/sizeof((a)[0]))
+#define REG_DWORD 4
+#define KEY_READ 0x20019
+#define KEY_QUERY_VALUE 1
+#define KEY_SET_VALUE 2
+#define OBJ_CASE_INSENSITIVE 0x40
+#define OBJ_KERNEL_HANDLE 0x200
+#define STATUS_OBJECT_NAME_NOT_FOUND -8
+typedef struct {ULONG TitleIndex,Type,DataLength;UCHAR Data[1];} KEY_VALUE_PARTIAL_INFORMATION,*PKEY_VALUE_PARTIAL_INFORMATION;
+enum {KeyValuePartialInformation=2};
+typedef struct {ULONG Length;HANDLE RootDirectory;UNICODE_STRING *ObjectName;ULONG Attributes;void *SecurityDescriptor,*SecurityQualityOfService;} OBJECT_ATTRIBUTES;
+#define InitializeObjectAttributes(p,n,a,r,s) do{(p)->Length=sizeof(OBJECT_ATTRIBUTES);(p)->RootDirectory=(r);(p)->ObjectName=(n);(p)->Attributes=(a);(p)->SecurityDescriptor=(s);(p)->SecurityQualityOfService=NULL;}while(0)
+NTSTATUS ZwOpenKey(HANDLE*,ULONG,OBJECT_ATTRIBUTES*);
+NTSTATUS ZwQueryValueKey(HANDLE,UNICODE_STRING*,int,void*,ULONG,ULONG*);
+NTSTATUS ZwDeleteValueKey(HANDLE,UNICODE_STRING*);
+BOOLEAN AgxwReadDriverKeyDword(void*,PCWSTR,ULONG*);
 PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(void);void ExFreePool(void*);
 int AgxwReadStartMode(void*);
 NTSTATUS AppleDisplayLibrarySetJ813ResourceInventory(PAPPLE_DISPLAY_DEVICE,const struct asi_j813_range*,SIZE_T);

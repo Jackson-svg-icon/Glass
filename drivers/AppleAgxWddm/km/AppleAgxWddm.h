@@ -4582,6 +4582,8 @@ BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);
  * AgxwG17RenderSubmitLocked. STATUS_SUCCESS when the adapter admits GPU work;
  * otherwise records the refusal (journal reason AGXW_G17_REASON_NO_PRODUCER,
  * J813NoProducerRefused[kind]) and returns STATUS_NOT_SUPPORTED. */
+/* Stage E (FP23): delete Parameters\J813DcpSessionArm and \J813DcpProbeArm. */
+VOID AgxwJ813DeleteDcpArms(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId);

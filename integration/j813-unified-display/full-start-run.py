@@ -38,12 +38,14 @@ def main():
     c = R / 'drivers/AppleAgxWddm/core'
     k = R / 'drivers/AppleAgxWddm/km'
     d = R / 'drivers/AppleDisplay'
-    inputs = [H / 'full-start-e2e.c', H / 'full-start-run.py', H / 'FULL-NO-PRODUCER-FAILURES.md',
+    inputs = [H / 'full-start-e2e.c', H / 'full-start-run.py', H / 'decode-admission-v2.py', H / 'FULL-NO-PRODUCER-FAILURES.md',
               k / 'AppleAgxWddm.c', k / 'AppleAgxWddm.h', k / 'AppleAgxWddmG17.c', k / 'AppleAgxWddmJ813.c',
               k / 'AppleAgxWddmG17Render.c', k / 'AppleAgxWddmDisplay.c', k / 'AppleAgxWddmSubmit.c',
-              c / 'agxw_j813_admission.h', c / 'agxw_j813_admission.c', c / 'agxw_lifecycle.c',
+              c / 'agxw_j813_admission.h', c / 'agxw_lifecycle.c', k / '../build-macos.sh',
               c / 'agxw_lifecycle.h', c / 'agxw_g17_boot.h', d / 'AppleDisplayJ813Platform.c',
               d / 'AppleDisplayJ813SessionCore.h']
+    cores = sorted(p for p in c.glob('agxw_j813_*.c') if p.name != 'agxw_j813_resources.c')
+    inputs += cores
     before = {str(p): pin(p) for p in inputs}
     main_c, g17 = (k / 'AppleAgxWddm.c').read_text(), (k / 'AppleAgxWddmG17.c').read_text()
     j813, render = (k / 'AppleAgxWddmJ813.c').read_text(), (k / 'AppleAgxWddmG17Render.c').read_text()
@@ -59,10 +61,13 @@ def main():
     gate_at = submit.index('AgxwJ813NoProducerRefuse(')
     later = [n for n in ('AgxwG17rOpenJob(', 'AgxwG17rRebindJob(', 'agxw_g17_job_check_compute(',
                          'AgxwPrimaryWritesAcquireLocked(', 'AgxwG17rPublish(') if n in submit]
-    accepted_kmd = sorted(re.findall(r'ASI_J813_GATE_ARM_[A-Z]', (c / 'agxw_j813_admission.c').read_text()))
-    accepted_dcp = sorted(re.findall(r'ASI_J813_GATE_ARM_[A-Z]',
-                                     platform[platform.index('SessionArms[] = {'):
-                                              platform.index('};', platform.index('SessionArms[] = {'))]))
+    admission_c = (c / 'agxw_j813_admission.c').read_text()
+    table = admission_c[admission_c.index('dcp_session_arms[] = {'):admission_c.index('};', admission_c.index('dcp_session_arms[] = {'))]
+    accepted_kmd = sorted(int(v, 16) for v in re.findall(r'UINT32_C\((0x[0-9a-fA-F]+)\)', table))
+    names = re.findall(r'ASI_J813_GATE_ARM_[A-Z]', platform[platform.index('SessionArms[] = {'):
+                                                          platform.index('};', platform.index('SessionArms[] = {'))])
+    accepted_dcp = sorted(int(re.search(r'#define ' + n + r' UINT32_C\((0x[0-9a-fA-F]+)\)', session_h).group(1), 16)
+                          for n in names)
     job_calls = {}
     for name, text in (('AppleAgxWddmG17Render.c', render), ('AppleAgxWddm.c', main_c)):
         for m in re.finditer(r'agxw_g17_job_(open|submit|run_[a-z]+|submit_compute)\(', text):
@@ -75,11 +80,17 @@ def main():
     checks = {
         'the gate runs before any job open, rebind, compute check, write set or publish':
             all(gate_at < submit.index(n) for n in later) and len(later) >= 3,
+        'the gate is the first thing AgxwG17RenderSubmitLocked does after its argument checks':
+            re.search(r'return STATUS_INVALID_DEVICE_STATE;\s*(?:/\*.*?\*/\s*)*(?:status\s*=\s*)?AgxwJ813NoProducerRefuse\(',
+                      submit[:gate_at + 40], re.S) is not None and
+            submit.index('return STATUS_INVALID_DEVICE_STATE;') < gate_at and
+            submit.count('return', 0, gate_at) == submit[:gate_at].count('return STATUS_INVALID_DEVICE_STATE;'),
         'every km job call sits in a function reached only from the submit path':
             all(fnames <= allowed for fnames in job_calls.values()),
-        'J813UnifiedMode has one writer, the preflight':
-            sum(len(re.findall(r'J813UnifiedMode\s*=[^=]', p.read_text())) for p in k.glob('*.c')) == 1 and
-            re.search(r'J813UnifiedMode\s*=[^=]', preflight) is not None,
+        'J813NoGpuProducer has one writer, the preflight, setting it TRUE':
+            sum(len(re.findall(r'J813NoGpuProducer\s*=[^=]', p.read_text())) for p in k.glob('*.c')) == 1 and
+            'J813NoGpuProducer = TRUE;' in preflight,
+        'the native build compiles the admission core': 'core/agxw_j813_admission.c' in (k / '../build-macos.sh').read_text(),
         'the preflight records V1 (unchanged layout) and V2':
             'AgxwJ813UnifiedAdmissionV1' in preflight and 'AgxwJ813UnifiedAdmissionV2' in preflight and
             'ULONG magic, version, bytes, blocked;' in preflight,
@@ -104,21 +115,29 @@ def main():
 
     cc = pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve()
     before[str(cc)] = pin(cc)
-    cmd = [str(cc), '-std=c17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined',
+    cmd = [str(cc), '-std=c17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+           '-Wno-unused-but-set-global', '-Wno-unused-variable', '-fsanitize=address,undefined',
            '-g', '-I' + str(c), '-I' + str(o), '-I' + str(R / 'drivers/AppleAgxGpu/cores/agx-uat-core'),
            '-I' + str(d), '-o', str(o / 'workflow'), str(H / 'full-start-e2e.c'), str(c / 'agxw_lifecycle.c'),
-           str(c / 'agxw_j813_admission.c')]
+           *[str(p) for p in cores]]
     for name, argv in [('build', cmd), ('workflow', [str(o / 'workflow'), str(o / 'cases')])]:
         p = subprocess.run(argv, capture_output=True, text=True)
         (o / (name + '.log')).write_text(p.stdout + p.stderr)
         assert p.returncode == 0, (name, p.stderr[-2000:])
     result = json.loads((o / 'workflow.log').read_text().splitlines()[-1])
     assert result['result'] == 'PASS'
+    # The V2 record through its new decoder (decode-admission-v2.py).
+    p = subprocess.run(['python3', str(H / 'decode-admission-v2.py'), str(o / 'cases/admission-v2.bin')],
+                       capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    (o / 'admission-v2.json').write_text(p.stdout)
+    v2 = json.loads(p.stdout)
+    assert (v2['mode'], v2['blocked_before'], v2['blocked_after'], v2['refusal']) == ('full-no-producer', 7, 0, 'admitted')
+    assert v2['unified_arm_seen'] == '0x4a313355' and v2['resource_count'] == 16
 
     mutants = []
     for name, file, old, new, witness in [
-        ('gate-off', 'full-start-kmd.inc', 'Adapter->J813UnifiedMode != AGXW_J813_MODE_FULL_NO_PRODUCER',
-         'Adapter->J813UnifiedMode == AGXW_J813_MODE_FULL_NO_PRODUCER', 'render submit refused'),
+        ('gate-off', 'full-start-kmd.inc', 'GATE', 'GATE', 'render submit refused'),
         ('dcp-arms-kept', 'full-start-kmd.inc', 'AgxwJ813StartFailedAfterArm(adapter, Unified);',
          '(void)0;', 'leaves none of the three arms set'),
         ('prewarm-on', 'full-start-kmd.inc', 'if (!Unified)\n        AgxwG17SessionStartPrewarm(adapter);',
@@ -128,8 +147,15 @@ def main():
         (m / 'cases').mkdir()
         (m / 'full-start-kmd.inc').write_bytes((o / 'full-start-kmd.inc').read_bytes())
         text = (m / file).read_text()
-        assert text.count(old) >= 1, name
-        (m / file).write_text(text.replace(old, new))
+        if name == 'gate-off':
+            # The gate reads the state; make it read a field that is always 0.
+            at = text.index('AgxwJ813NoProducerRefuse(')
+            assert 'J813NoGpuProducer' in text[at:], name
+            text = text[:at] + text[at:].replace('J813NoGpuProducer', 'J813NoGpuProducerReserved[0]', 1)
+        else:
+            assert text.count(old) >= 1, name
+            text = text.replace(old, new)
+        (m / file).write_text(text)
         argv = [v.replace('-I' + str(o), '-I' + str(m)).replace(str(o / 'workflow'), str(m / 'workflow')) for v in cmd]
         p = subprocess.run(argv, capture_output=True, text=True)
         (m / 'build.log').write_text(p.stdout + p.stderr)
@@ -148,6 +174,7 @@ def main():
     (m / 'agxw_j813_admission.c').write_text(core.replace(old, 'if (0)'))
     argv = [v.replace(str(o / 'workflow'), str(m / 'workflow')).replace(str(c / 'agxw_j813_admission.c'),
             str(m / 'agxw_j813_admission.c')) for v in cmd]
+    assert str(m / 'agxw_j813_admission.c') in argv
     p = subprocess.run(argv, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr[-1500:]
     p = subprocess.run([str(m / 'workflow'), str(m / 'cases')], capture_output=True, text=True)

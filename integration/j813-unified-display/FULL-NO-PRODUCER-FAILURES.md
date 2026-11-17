@@ -123,9 +123,16 @@ FP21. Nominal interval differs from the reported mode's refresh. Check at
 FP22. Late or missing D590: a frame released by time, the displayed cookie
      advanced by the timer, or a held frame overwritten. Required case:
      D590 late and never: frames hold, the cookie does not advance, nothing
-     is released by time. Existing coverage to be named or extended:
-     AppleDisplay session tests ("dcp: late", swap never latched) and the
-     KMD vsync path (Display.c:523-530 comment: D590 controls retirement).
+     is released by time. Coverage: AppleDisplay session test item 56
+     (AppleDisplayJ813SessionCoreTests.c, sim.hold_d590: no D590 in time,
+     the owner's flip_begin returns BUSY with the frame still in flight,
+     nothing lost; the D590 then lands and the owed region is flipped) and
+     the standard-scanout workflow's late (5 s) and never (2 s observed)
+     cases (standard-scanout-e2e.c). Corrected 2026-11-17: the "dcp: late"
+     line in the session tests is a syslog echo string and the
+     swap-never-latched line a synthetic crashlog string; neither tests
+     D590. The KMD vsync path (Display.c:523-530 comment: D590 controls
+     retirement) is not modeled.
 
 ## E. Arms
 

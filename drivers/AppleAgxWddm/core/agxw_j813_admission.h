@@ -43,7 +43,9 @@ enum agxw_j813_refusal {
 enum agxw_j813_reason {
     AGXW_J813_REASON_NOT_IN_MODE = 1,           /* refused: not the full-no-producer mode */
     AGXW_J813_REASON_PRIMARY_STANDARD_CPU = 0x10, /* admitted: standard CPU-visible primary only */
-    AGXW_J813_REASON_GPU_NO_PRODUCER = 0x20,    /* admitted: no GPU producer for the boot */
+    AGXW_J813_REASON_GPU_NO_PRODUCER = 0x20,    /* admitted: no GPU producer for the boot;
+                                                 * bits 8-31 carry the linked gate's version */
+    AGXW_J813_REASON_GPU_GATE_MISSING = 0x21,   /* refused: the no-producer gate is not in this build */
     AGXW_J813_REASON_CADENCE_NOMINAL_LIMIT = 0x30 /* admitted as a stated limit: nominal timer cadence */
 };
 
