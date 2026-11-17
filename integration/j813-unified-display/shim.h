@@ -91,6 +91,7 @@ typedef struct {ULONG Size;void *DeviceHandle;NTSTATUS(*DxgkCbGetDeviceInformati
 typedef struct {BOOLEAN Started,EmbeddedResourceInventoryReady;void *PhysicalDeviceObject;} APPLE_DISPLAY_DEVICE,*PAPPLE_DISPLAY_DEVICE;
 /* Stage E no-producer gate (AppleAgxWddmJ813.c): compiled here, not run. */
 #include "agxw_j813_admission.h"
+#include "agxw_j813_noprod.h"
 typedef uint32_t UINT; typedef uint64_t ULONGLONG;
 struct agxw_submit_private;
 static inline LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }

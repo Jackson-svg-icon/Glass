@@ -37,7 +37,9 @@ def main():
     h=mu/'Silicon/Apple/AppleSiliconPkg/Drivers/AcpiPlatformDxe/AuraJ813UnifiedDisplay.h';bind(h)
     assert '#define AURA_J813_UNIFIED_DISPLAY_MARKER  "aura,windows-unified-display-v1"' in h.read_text(),'marker name drift'
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmJ813.c';bind(p)
-    q=out/'kmd.c';q.write_text('#include "shim.h"\n'+re.sub(r'^#include[^\n]*\n','',p.read_text(),flags=re.M));compiled.append(str(q))
+    # The no-producer gate in AppleAgxWddmJ813.c uses the driver's own owner predicate.
+    owner=function((R/'drivers/AppleAgxWddm/km/AppleAgxWddm.h').read_text(),'AgxwIsJ813UnifiedOwner')
+    q=out/'kmd.c';q.write_text('#include "shim.h"\n'+owner+re.sub(r'^#include[^\n]*\n','',p.read_text(),flags=re.M));compiled.append(str(q))
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmG17.c';bind(p);g=p.read_text()
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddm.h';bind(p);h=p.read_text()
     def declaration(text,start):

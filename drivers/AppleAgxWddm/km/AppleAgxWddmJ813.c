@@ -7,6 +7,7 @@
 #include "AppleAgxWddm.h"
 #include "agxw_j813_resources.h"
 #include "agxw_g17_boot.h"
+#include "agxw_j813_noprod.h"
 #include "agxw_j813_admission.h"
 
 /* Read-only: a DWORD under the driver key's Parameters subkey (where the
@@ -251,7 +252,14 @@ NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, 
     uint32_t declares_writes = 0u;
     uint32_t kind;
 
-    if (!Adapter->J813NoGpuProducer)
+    /* Fail safe, one condition: no GPU-producer mode exists for the J813
+     * unified owner (AgxwIsJ813UnifiedOwner: StartMode FULL, set by
+     * AgxwG17BackendStart; J813UnifiedResourcesReady, set by
+     * AgxwJ813UnifiedPreflight; the J813 profile), so its every submit is
+     * refused whatever J813NoGpuProducer says. That field is only recorded
+     * (journal where bit AGXW_J813_NP_WHERE_STATE_SET); a zeroed FALSE can
+     * never open the gate. Every other adapter is unchanged. */
+    if (!AgxwIsJ813UnifiedOwner(Adapter))
         return STATUS_SUCCESS;
     kind = agxw_j813_np_classify(Cmdbuf, CmdbufSize, (const uint8_t *)Private, PrivateBytes,
                                  &declares_writes);
@@ -261,10 +269,12 @@ NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, 
     (VOID)InterlockedIncrement(&Adapter->J813NoProducerRefused[kind]);
     if (declares_writes != 0u)
         (VOID)InterlockedIncrement(&Adapter->J813NoProducerRefused[AGXW_J813_NP_GPU_WRITE]);
-    /* status = kind, where = kind | declares-writes flag (agxw_g17_boot.h),
-     * detail = command bytes << 32 | fence. Counts and sizes only. */
+    /* status = kind, where = kind | declares-writes flag (agxw_g17_boot.h) |
+     * state-recorded flag (agxw_j813_noprod.h), detail = command bytes << 32 |
+     * fence. Counts and sizes only. */
     AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_NO_PRODUCER, (LONG)kind,
-                         kind | (declares_writes != 0u ? AGXW_J813_NP_WHERE_DECLARES_WRITES : 0u),
+                         kind | (declares_writes != 0u ? AGXW_J813_NP_WHERE_DECLARES_WRITES : 0u) |
+                             (Adapter->J813NoGpuProducer ? AGXW_J813_NP_WHERE_STATE_SET : 0u),
                          ((ULONGLONG)CmdbufSize << 32) | SubmissionFenceId);
     return STATUS_NOT_SUPPORTED;
 }
