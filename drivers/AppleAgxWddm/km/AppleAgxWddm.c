@@ -2798,26 +2798,6 @@ static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
     ZwClose(key);
 }
 
-/* M1: a kept failed start can leave driver code running: the DCP owner's
- * service thread (AppleDisplayJ813OwnerStart, from the display start on) and
- * a queued G17 journal work item. One extra reference on the driver object
- * keeps the image mapped, and one on the PDO keeps the device object the
- * service thread opens its registry key through every 10 s (Run->Pdo, the PDO
- * AppleDisplay was initialized with, unreferenced by the session platform).
- * Never released: until reboot, whatever dxgkrnl does after Remove. Once per
- * boot. */
-static VOID AgxwJ813PinImageUntilReboot(PAGXW_ADAPTER Adapter)
-{
-    static volatile LONG pinned;
-
-    if (InterlockedCompareExchange(&pinned, 1, 0) != 0)
-        return;
-    if (AgxwDriverObject != NULL)
-        ObReferenceObject(AgxwDriverObject);
-    if (Adapter->PhysicalDeviceObject != NULL)
-        ObReferenceObject(Adapter->PhysicalDeviceObject);
-}
-
 _Use_decl_annotations_
 static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
 {
@@ -2831,14 +2811,13 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
     /* M1 (FP27): a unified start that consumed its arm and then failed (no
      * lifecycle start ever succeeded) keeps every owner until reboot: no stop
      * stage, nothing freed, the display inventory claim kept, no register
-     * access; the image and the PDO are pinned. STATUS_SUCCESS, as the
-     * retained-owner remove below: no failing status from Remove on this path
-     * (what dxgkrnl does with one is not established). A preflight refusal
-     * never sets the flag and is removed as before. */
-    if (adapter->J813UnifiedArmConsumed && adapter->Lifecycle.epoch == 0u) {
-        AgxwJ813PinImageUntilReboot(adapter);
+     * access (the image and the PDO were pinned when the arm was consumed).
+     * STATUS_SUCCESS, as the retained-owner remove below: no failing status
+     * from Remove on this path (what dxgkrnl does with one is not
+     * established). A preflight refusal never sets the flag and is removed as
+     * before. */
+    if (adapter->J813UnifiedArmConsumed && adapter->Lifecycle.epoch == 0u)
         return STATUS_SUCCESS;
-    }
     {
         NTSTATUS status = AgxwStopDevice(adapter);
 

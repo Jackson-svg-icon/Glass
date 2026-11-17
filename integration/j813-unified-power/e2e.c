@@ -794,6 +794,7 @@ static void reset_world(void)
     vticks = 0, clock100 = 1000000u;
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
+    AgxwJ813ImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0; /* a new boot */
     remove_key_creates = remove_key_volatile = 0;
     /* a fresh boot: the display core's file-statics start free */
     AppleDisplayJ813EmbeddedDevice = NULL;
@@ -955,6 +956,7 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
     check(has("REMOVE:flip-finalize") && claim_free(),
           "the inventory claim is released (RemoveEmbedded -> EmbeddedRemoveComplete)");
     check(freed_adapter.freed && has("FREE:adapter"), "the context is freed");
+    check(driver_object_refs == 0 && pdo_refs == 0, "no pin: no arm was consumed");
     check(remove_record_ok(),
           "the runner's proof: AgxwJ813UnifiedRemoveV1 written once, after the claim release, "
           "before the free, stamped with this boot's start");
@@ -971,7 +973,8 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
           "the armed start claims the inventory and starts");
     check(get_info_calls == 2 && v1_writes == 2 && v1_blocked == 0u && v1_status == 0,
           "no refusal: past the top of the preflight, the claim succeeded, admitted (V1 blocked 0)");
-    check(driver_object_refs == 0 && pdo_refs == 0, "no pin on this path");
+    check(driver_object_refs == 1 && pdo_refs == 1 && other_refs == 0,
+          "the armed start's arm consumption pinned the driver object and the PDO, once");
     check(remove_record.writes == 1, "the armed start writes no Remove record");
     snprintf(extra, sizeof(extra),
              "\"first_status\":%d,\"remove_status\":%d,\"armed_status\":%d,\"armed_arm_consumed\":%d",
@@ -1072,10 +1075,34 @@ static void before_arm_remove(const char *dir)
         check(r == STATUS_SUCCESS && claim_free() && freed_adapter.freed && hw_touches == 0,
               "Remove as today: the claim released, the context freed, no hardware");
         check(remove_record_ok(), "the Remove record is written (never-armed context removed)");
+        check(driver_object_refs == 0 && pdo_refs == 0, "no pin: the arm was not consumed");
         snprintf(extra, sizeof(extra), "\"start_status\":%d,\"remove_status\":%d", (int)s, (int)r);
         snprintf(name, sizeof(name), "before_arm_remove_%s", names[i]);
         save(dir, name, extra);
     }
+}
+
+/* Ruling 6: a unified stop that fails at stage 1 (a stuck swap: the flip
+ * quiesce answers BUSY) keeps the context; both references, taken at the
+ * arm's consumption, are still held after Stop and Remove. */
+static void stop_stage1_busy_keeps_pin(const char *dir)
+{
+    PAGXW_ADAPTER a;
+    NTSTATUS st, r;
+    char extra[128];
+    reset_world();
+    a = started_owner();
+    check(driver_object_refs == 1 && pdo_refs == 1, "pinned at the arm's consumption");
+    fail_stage = 10; /* AgxwQuiesceDisplayFlip: STATUS_DEVICE_BUSY */
+    clear_trace();
+    st = AgxwStopDevice(a);
+    r = AgxwRemoveDevice(a);
+    check(!NT_SUCCESS(st) && has("STOP:flip-quiesce") && !freed_adapter.freed,
+          "the unified stop fails at stage 1 and the context is kept");
+    check(driver_object_refs == 1 && pdo_refs == 1 && other_refs == 0,
+          "both references still held, taken once, never released");
+    snprintf(extra, sizeof(extra), "\"stop_status\":%d,\"remove_status\":%d", (int)st, (int)r);
+    save(dir, "stop_stage1_busy_keeps_pin", extra);
 }
 
 /* Remove after a successful start: Stop runs as before, then reboot required. */
@@ -1107,6 +1134,7 @@ int main(int argc, char **argv)
     failed_start_remove(argv[1]);
     before_arm_remove(argv[1]);
     remove_after_success(argv[1]);
+    stop_stage1_busy_keeps_pin(argv[1]);
     printf("{\"result\":\"%s\",\"checks\":%u,\"failures\":%u}\n", failures ? "FAIL" : "PASS", checks,
            failures);
     return failures != 0;

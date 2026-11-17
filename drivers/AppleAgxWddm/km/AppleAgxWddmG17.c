@@ -784,6 +784,23 @@ NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter)
                                    AGXW_START_MODE_G17_RENDER_REGISTRY);
 }
 
+/* M1 (ruling 6): from the unified arm's consumption on, the DCP owner and its
+ * service thread may live until reboot ("the DCP stays adopted until reboot")
+ * whatever Stop or Remove do: the thread is driver code and opens its registry
+ * key through the PDO every 10 s (Run->Pdo, unreferenced by the session
+ * platform). One reference on the driver object keeps the image mapped, one
+ * on the PDO keeps the device object. Once per boot, never released. */
+static volatile LONG AgxwJ813ImagePinned;
+static VOID AgxwJ813PinImageUntilReboot(PAGXW_ADAPTER Adapter)
+{
+    if (InterlockedCompareExchange(&AgxwJ813ImagePinned, 1, 0) != 0)
+        return;
+    if (AgxwDriverObject != NULL)
+        ObReferenceObject(AgxwDriverObject);
+    if (Adapter->PhysicalDeviceObject != NULL)
+        ObReferenceObject(Adapter->PhysicalDeviceObject);
+}
+
 NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
 {
     if (!AgxwIsJ813UnifiedOwner(Adapter))
@@ -791,10 +808,13 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
     {
         NTSTATUS status = AgxwG17ConsumeStartArm(Adapter, L"AgxwJ813UnifiedArm", 0x4a313355u); /* J13U */
         /* M1 (FP27): consumed, or attempted and not proven: from here a
-         * failed start keeps every owner until reboot (AgxwRemoveDevice).
-         * NOT_ARMED leaves the flag clear. */
-        if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)
+         * failed start keeps every owner until reboot (AgxwRemoveDevice), and
+         * the image and the PDO are pinned (ruling 6). NOT_ARMED leaves the
+         * flag clear and pins nothing. */
+        if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {
             Adapter->J813UnifiedArmConsumed = TRUE;
+            AgxwJ813PinImageUntilReboot(Adapter);
+        }
         /* Stage E (FP23): a consumption that was attempted but not proven
          * (ARM_STUCK) counts as consumed: the DCP arms go too. */
         if (status == AGXW_G17_STATUS_ARM_STUCK)

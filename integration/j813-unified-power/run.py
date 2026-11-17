@@ -87,25 +87,25 @@ MUTANTS = {
         ["remove_after_success_unchanged"]),
     # M1: the flag set on every consumption result, NOT_ARMED included.
     "m1_flag_on_not_armed": (
-        "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)\n",
-        "if (1)\n", ["before_arm_remove_arm_gone_at_consumption"]),
+        "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {\n",
+        "if (1) {\n", ["before_arm_remove_arm_gone_at_consumption"]),
     # M1: ARM_STUCK not counted as consumed.
     "m1_arm_stuck_not_counted": (
-        "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)\n",
-        "if (NT_SUCCESS(status))\n", ["failed_start_remove_arm_stuck"]),
+        "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {\n",
+        "if (NT_SUCCESS(status)) {\n", ["failed_start_remove_arm_stuck"]),
     # M1: the record's key not volatile (could survive a reboot).
     "m1_record_not_volatile": (
         "AppleAgxWddm.c", "REG_OPTION_VOLATILE, &disposition)))", "REG_OPTION_NON_VOLATILE, &disposition)))",
         ["boot157_unarmed_then_armed", "boundary_armed_admission_refused"]),
-    # M1: the kept failed start does not pin the image.
+    # M1 (ruling 6): the arm's consumption does not pin the image.
     "m1_pin_missing": (
-        "AppleAgxWddm.c", "        AgxwJ813PinImageUntilReboot(adapter);\n        return STATUS_SUCCESS;",
-        "        return STATUS_SUCCESS;", FAILED_START),
+        "AppleAgxWddmG17.c", "            AgxwJ813PinImageUntilReboot(Adapter);\n", "",
+        FAILED_START + ["stop_stage1_busy_keeps_pin", "boot157_unarmed_then_armed"]),
     # M1: the PDO the service thread uses not referenced.
     "m1_pdo_pin_missing": (
-        "AppleAgxWddm.c",
+        "AppleAgxWddmG17.c",
         "    if (Adapter->PhysicalDeviceObject != NULL)\n        ObReferenceObject(Adapter->PhysicalDeviceObject);\n",
-        "", FAILED_START),
+        "", FAILED_START + ["stop_stage1_busy_keeps_pin"]),
     # M1: Remove's record for the runner not written.
     "m1_record_missing": (
         "AppleAgxWddm.c", "        AgxwJ813WriteRemoveRecord(adapter);\n", "        (VOID)0;\n",
@@ -186,16 +186,18 @@ def extract(src):
     parts += [fn(bt, n) for n in ("ticks", "wait_elapsed_us", "wait_expired", "wait_done",
                                   "wait_timeout", "cpu_stop_all", "agxw_g17_boot_stop_retained")]
     parts += ["/* AppleAgxWddmG17.c */", mac(g, "AGXW_G17_STATUS_NOT_ARMED"),
-              mac(g, "AGXW_G17_STATUS_ARM_STUCK"), fn(g, "AgxwG17SessionStopRetained"),
-              fn(g, "AgxwG17ConsumeUnifiedArm")]
+              mac(g, "AGXW_G17_STATUS_ARM_STUCK"), fn(g, "AgxwG17SessionStopRetained")]
+    if "static volatile LONG AgxwJ813ImagePinned;" in g:
+        parts += ["static volatile LONG AgxwJ813ImagePinned;", fn(g, "AgxwJ813PinImageUntilReboot")]
+    else:  # trees before ruling 6
+        parts += ["static volatile LONG AgxwJ813ImagePinned;"]
+    parts += [fn(g, "AgxwG17ConsumeUnifiedArm")]
     parts += ["/* AppleAgxWddm.c */"]
     if re.search(r"(?m)^static VOID AgxwJ813WriteRemoveRecord\(", k):
         i = k.index("#define AGXW_J813_REMOVE_KEY")
         parts += [k[i:k.index("\n", k.index("\n", i) + 1) + 1], fn(k, "AgxwJ813WriteRemoveRecord")]
     else:  # the tree before M1
         parts += ["static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER a) { (void)a; }"]
-    if re.search(r"(?m)^static VOID AgxwJ813PinImageUntilReboot\(", k):
-        parts += [fn(k, "AgxwJ813PinImageUntilReboot")]
     parts += [fn(k, n) for n in ("AgxwAddDevice", "AgxwLifecycleHasRetainedOwnership",
                                  "AgxwLifecycleRecordStartFailure", "AgxwFinalizePnpRetainedStop",
                                  "AgxwJ813StartFailedAfterArm", "AgxwG17BackendStart",
@@ -239,6 +241,9 @@ def source_checks(src):
                           t) is None and
                 re.search(r'L"[^"]*(ResourcesReady|ArmConsumed)[^"]*"', t) is None
                 for t in list(km.values()) + list(disp.values())),
+        "the pin is never released: no ObDereferenceObject on AgxwDriverObject or a PhysicalDeviceObject":
+            all(re.search(r"ObDereferenceObject\(\s*(AgxwDriverObject|[\w>.-]*PhysicalDeviceObject)", t) is None
+                for t in km.values()),
         "AgxwUnload stays empty and nothing in km/ calls AppleDisplayJ813OwnerStop":
             re.sub(r"\s", "", fn(src["AppleAgxWddm.c"], "AgxwUnload")) == "staticVOIDAgxwUnload(VOID){}" and
             all("AppleDisplayJ813OwnerStop" not in t for t in km.values()),
