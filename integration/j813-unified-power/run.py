@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""J813 unified owner: the ending paths, end to end with the actual bodies.
+
+M2: SetPowerState after a successful unified FULL start (dxgkrnl's shutdown:
+monitor D3, then adapter D3 with each shutdown action) and monitor off/on.
+M1: RemoveDevice after a unified start that consumed its arm and failed (each
+stage), after a preflight refusal (the armed-boot flow: refused boot-time
+start, Remove, arm, AddDevice, armed start), before the arm, and after a
+successful start.
+
+Compiled actual bodies (extracted from the tree, nothing edited):
+AppleAgxWddm.c AgxwAddDevice, AgxwLifecycleHasRetainedOwnership,
+AgxwLifecycleRecordStartFailure, AgxwFinalizePnpRetainedStop,
+AgxwJ813StartFailedAfterArm, AgxwG17BackendStart, AgxwCloseAndDrainSubmissions,
+AgxwStopGpuDevice, AgxwJ813StopUnified, AgxwStopDevice, AgxwRemoveDevice,
+AgxwTdrTransientOwnerMask, AgxwQuiesceGpuDmaFailStop, AgxwSetPowerState;
+AppleAgxWddm.h AgxwIsJ813UnifiedOwner, AgxwNoteFirmwareDownAt, the KMD wait
+helpers; AppleAgxWddmG17.c AgxwG17ConsumeUnifiedArm, AgxwG17SessionStopRetained
+and the arm statuses; agxw_g17_boot.c's retained stop; AppleDisplay.c (built
+with APPLE_DISPLAY_J813_SESSION=1 as build-macos.sh builds it) the J813
+embedded claim statics, AppleDisplayJ813EmbeddedRemoveBegin/Complete,
+AppleDisplayRemoveDeviceCommon, AppleDisplayLibraryRemoveEmbedded,
+AppleDisplayLibrarySetJ813ResourceInventory, AppleDisplaySetPowerState;
+AppleDisplayJ813SessionPlatform.c AppleDisplayJ813OwnerActive and
+AppleDisplayJ813OwnerSetPanelPower; the cores agxw_lifecycle.c and
+agxw_tdr_policy.c. The preflight is mirrored in e2e.c; its mirrored lines are
+pinned here (source checks). OS, firmware, DCP session and every G14 hardware
+entry are modelled; each G14 entry counts as a hardware touch.
+
+Writes, in --out (create-only): run/ (e2e.inc, build.log, workflow.log,
+cases/*.json), one folder per mutant, and result.json (sha256 of every input,
+the cases, the source checks, the mutants). --before-m1 records the tree before
+the M1 change: every case outside M1 passes and the M1 cases' failures are
+listed.
+"""
+import argparse
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+H = pathlib.Path(__file__).resolve().parent
+R = H.parents[1]
+CORE = R / "drivers/AppleAgxWddm/core"
+KM = R / "drivers/AppleAgxWddm/km"
+DISP = R / "drivers/AppleDisplay"
+FILES = {"AppleAgxWddm.c": KM / "AppleAgxWddm.c", "AppleAgxWddm.h": KM / "AppleAgxWddm.h",
+         "AppleAgxWddmG17.c": KM / "AppleAgxWddmG17.c",
+         "AppleAgxWddmJ813.c": KM / "AppleAgxWddmJ813.c",
+         "AppleDisplay.c": DISP / "AppleDisplay.c",
+         "AppleDisplayJ813SessionPlatform.c": DISP / "AppleDisplayJ813SessionPlatform.c",
+         "agxw_g17_boot.c": CORE / "agxw_g17_boot.c"}
+
+FAILED_START = ["failed_start_remove_" + s for s in ("arm_stuck", "marker", "pool", "gpu_boot",
+                                                     "queues", "dcp_start", "source_count",
+                                                     "flip_start")]
+SHUTDOWN = ["shutdown_d3_shutdown", "shutdown_d3_shutdown_reset", "shutdown_d3_shutdown_off"]
+M1_CASES = set(FAILED_START)
+GUARD = "if (adapter->J813UnifiedArmConsumed && adapter->Lifecycle.epoch == 0u)"
+FLAG = "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)\n            Adapter->J813UnifiedArmConsumed = TRUE;"
+
+# name -> (file, old, new, cases that must FAIL)
+MUTANTS = {
+    # M1: keep-everything widened to a preflight refusal (the inventory claim
+    # alone): the armed-boot flow must catch it (the armed start gets BUSY).
+    "m1_widened_to_preflight": (
+        "AppleAgxWddm.c", GUARD,
+        "if (adapter->J813UnifiedResourcesReady && adapter->Lifecycle.epoch == 0u)",
+        ["boot157_unarmed_then_armed", "boundary_armed_blocker_refused"]),
+    # M1: keyed on the owner predicate (set before the arm, :1394).
+    "m1_keyed_on_owner_predicate": (
+        "AppleAgxWddm.c", GUARD,
+        "if (AgxwIsJ813UnifiedOwner(adapter) && adapter->Lifecycle.epoch == 0u)",
+        ["before_arm_remove_arm_gone_at_consumption"]),
+    # M1: the guard gone: Remove after a failed post-arm start runs Stop.
+    "m1_guard_removed": ("AppleAgxWddm.c", GUARD, "if (0)", FAILED_START),
+    # M1: the success test dropped: Remove after a successful start skips Stop.
+    "m1_epoch_dropped": (
+        "AppleAgxWddm.c", GUARD, "if (adapter->J813UnifiedArmConsumed)",
+        ["remove_after_success_unchanged"]),
+    # M1: the flag set on every consumption result, NOT_ARMED included.
+    "m1_flag_on_not_armed": (
+        "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)\n",
+        "if (1)\n", ["before_arm_remove_arm_gone_at_consumption"]),
+    # M1: ARM_STUCK not counted as consumed.
+    "m1_arm_stuck_not_counted": (
+        "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)\n",
+        "if (NT_SUCCESS(status))\n", ["failed_start_remove_arm_stuck"]),
+    # M2: a quiesce whose PMGR consistency test always fails is the deliberate
+    # VIDEO_TDR_FAILURE bugcheck.
+    "m2_quiesce_bugchecks": (
+        "AppleAgxWddm.c",
+        "if ((!Adapter->PowerDomainsAcquired) != (!Adapter->GpuPower.active))", "if (1)",
+        SHUTDOWN),
+    # M2: the owner's BUSY guard on a held external scanout gone: child D3 swaps.
+    "m2_external_busy_gone": (
+        "AppleDisplayJ813SessionPlatform.c", "if (Run->External.active) {", "if (0) {",
+        SHUTDOWN + ["monitor_off_on"]),
+    # M2: AppleDisplay's J813 owner branch gone: the owner never sees panel power.
+    "m2_owner_branch_gone": (
+        "AppleDisplay.c",
+        "if (AppleDisplayJ813OwnerActive()) {\n        /* J813 gate 6: the internal panel's",
+        "if (0) {\n        /* J813 gate 6: the internal panel's",
+        ["monitor_off_on_control_no_external"]),
+}
+
+
+def pin(p):
+    b = pathlib.Path(p).read_bytes()
+    return {"sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)}
+
+
+def fn(text, name):
+    """The definition of `name`: starts at column 0, '{' before any ';'."""
+    for m in re.finditer(r"(?m)^(?:static )?[A-Za-z_][^\n;#(]*\b" + name + r"\(", text):
+        brace, semi = text.find("{", m.end()), text.find(";", m.end())
+        if brace != -1 and (semi == -1 or brace < semi):
+            return text[m.start():text.index("\n}\n", m.start()) + 3]
+    raise AssertionError(name)
+
+
+def mac(text, name):
+    m = re.search(r"(?m)^#define " + name + r"\b.*$", text)
+    assert m, name
+    return m.group(0)
+
+
+def extract(src):
+    k, h, g, d = src["AppleAgxWddm.c"], src["AppleAgxWddm.h"], src["AppleAgxWddmG17.c"], \
+        src["AppleDisplay.c"]
+    parts = ["/* AppleAgxWddm.h */"]
+    parts += [fn(h, n) for n in ("AgxwIsJ813UnifiedOwner", "AgxwNoteFirmwareDownAt")]
+    nfd = mac(h, "AgxwNoteFirmwareDown")
+    parts += [nfd + "\n" + h.split(nfd, 1)[1].split("\n", 2)[1]]
+    parts += [fn(h, n) for n in ("AgxwKmdWaitBegin", "AgxwKmdWaitExpired", "AgxwKmdWaitStep",
+                                 "AgxwKmdWaitDone")]
+    parts += ["/* AppleDisplayJ813SessionPlatform.c */"]
+    parts += [fn(src["AppleDisplayJ813SessionPlatform.c"], n)
+              for n in ("AppleDisplayJ813OwnerActive", "AppleDisplayJ813OwnerSetPanelPower")]
+    parts += ["/* AppleDisplay.c */"]
+    i = d.index("static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;")
+    parts += [d[i:d.index("};\n", i) + 3]]
+    parts += [fn(d, n) for n in ("AppleDisplayJ813EmbeddedRemoveBegin",
+                                 "AppleDisplayJ813EmbeddedRemoveComplete",
+                                 "AppleDisplayRemoveDeviceCommon",
+                                 "AppleDisplayLibraryRemoveEmbedded",
+                                 "AppleDisplayLibrarySetJ813ResourceInventory",
+                                 "AppleDisplaySetPowerState")]
+    bt = src["agxw_g17_boot.c"]
+    parts += ["/* agxw_g17_boot.c */"] + [mac(bt, n) for n in ("BACKSTOP", "STOP_WAIT_US",
+                                                               "STOP_STEP_US")]
+    parts += [mac(bt, n) for n in ("CPU_CONTROL", "CPU_RUN", "CPU_STOP_SECOND_CLEAR")]
+    parts += [fn(bt, n) for n in ("ticks", "wait_elapsed_us", "wait_expired", "wait_done",
+                                  "wait_timeout", "cpu_stop_all", "agxw_g17_boot_stop_retained")]
+    parts += ["/* AppleAgxWddmG17.c */", mac(g, "AGXW_G17_STATUS_NOT_ARMED"),
+              mac(g, "AGXW_G17_STATUS_ARM_STUCK"), fn(g, "AgxwG17SessionStopRetained"),
+              fn(g, "AgxwG17ConsumeUnifiedArm")]
+    parts += ["/* AppleAgxWddm.c */"]
+    parts += [fn(k, n) for n in ("AgxwAddDevice", "AgxwLifecycleHasRetainedOwnership",
+                                 "AgxwLifecycleRecordStartFailure", "AgxwFinalizePnpRetainedStop",
+                                 "AgxwJ813StartFailedAfterArm", "AgxwG17BackendStart",
+                                 "AgxwCloseAndDrainSubmissions", "AgxwStopGpuDevice",
+                                 "AgxwJ813StopUnified", "AgxwStopDevice", "AgxwRemoveDevice",
+                                 "AgxwTdrTransientOwnerMask", "AgxwQuiesceGpuDmaFailStop",
+                                 "AgxwSetPowerState")]
+    return "\n".join(parts) + "\n"
+
+
+def source_checks(src):
+    """The mirrored preflight lines, and where the M1 flag can live."""
+    pre = fn(src["AppleAgxWddmJ813.c"], "AgxwJ813UnifiedPreflight")
+    start = fn(src["AppleAgxWddm.c"], "AgxwStartDevice")
+    km = {p.name: p.read_text() for p in sorted(KM.glob("*.c"))}
+    disp = {p.name: p.read_text() for p in sorted(DISP.glob("*.c"))}
+    out = {
+        "preflight top refusal = the five fields e2e.c mirrors":
+            "if (Adapter->J813UnifiedResourcesReady || Adapter->Started ||\n"
+            "        Adapter->HardwarePrepared || Adapter->FirmwareBooted ||\n"
+            "        Adapter->G17Session != NULL)\n        return STATUS_INVALID_DEVICE_STATE;" in pre,
+        "preflight claims through AppleDisplayLibrarySetJ813ResourceInventory, ready only on success":
+            "status = AppleDisplayLibrarySetJ813ResourceInventory(&Adapter->Display," in pre and
+            re.search(r"if \(NT_SUCCESS\(status\)\) \{\s*Adapter->J813UnifiedResources = inventory;"
+                      r"\s*KeMemoryBarrier\(\);\s*Adapter->J813UnifiedResourcesReady = TRUE;", pre)
+            is not None,
+        "preflight reads the arms, never consumes or deletes them":
+            "AgxwG17Consume" not in pre and "ZwDeleteValueKey" not in pre,
+        "preflight sets J813NoGpuProducer only when admitted, else STATUS_NOT_SUPPORTED":
+            "if (admitted) {" in pre and "Adapter->J813NoGpuProducer = TRUE;\n        return STATUS_SUCCESS;"
+            in pre and "return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;" in pre,
+        "StartDevice: a refused preflight returns before the backend start":
+            "if (!NT_SUCCESS(unifiedStatus)) return unifiedStatus;\n        if (unified) return "
+            "AgxwG17BackendStart(" in start,
+        "J813UnifiedResourcesReady / J813UnifiedArmConsumed are written only as adapter members":
+            all(re.search(r"(?<![>.\w])" + n + r"\s*=[^=]", t) is None
+                for t in list(km.values()) + list(disp.values())
+                for n in ("J813UnifiedResourcesReady", "J813UnifiedArmConsumed")),
+        "no file-scope variable and no registry value carries either flag":
+            all(re.search(r"(?m)^[^ \t/*].*\b(J813UnifiedResourcesReady|J813UnifiedArmConsumed)\b",
+                          t) is None and
+                re.search(r'L"[^"]*(ResourcesReady|ArmConsumed)[^"]*"', t) is None
+                for t in list(km.values()) + list(disp.values())),
+        "the only file-static state on the claim path is the display core's claim, released by "
+        "AppleDisplayJ813EmbeddedRemoveComplete (run)":
+            "static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;" in src["AppleDisplay.c"] and
+            "AppleDisplayJ813EmbeddedDevice = NULL;" in fn(src["AppleDisplay.c"],
+                                                          "AppleDisplayJ813EmbeddedRemoveComplete"),
+    }
+    return out
+
+
+def build_and_run(src, out):
+    out.mkdir(parents=True, exist_ok=False)
+    (out / "cases").mkdir()
+    (out / "e2e.inc").write_text(extract(src))
+    cc = str(pathlib.Path("/opt/homebrew/opt/llvm/bin/clang").resolve())
+    cmd = [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+           "-Wno-unused-parameter", "-Wno-unused-but-set-variable", "-Wno-unused-variable",
+           "-Wno-unused-label", "-fsanitize=address,undefined", "-g",
+           "-DAPPLE_DISPLAY_J813_SESSION=1", "-I" + str(CORE), "-I" + str(out), "-I" + str(H),
+           "-I" + str(R / "drivers/AppleAgxGpu/cores/agx-uat-core"),
+           "-o", str(out / "workflow"), str(H / "e2e.c"), str(CORE / "agxw_lifecycle.c"),
+           str(CORE / "agxw_tdr_policy.c")]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    (out / "build.log").write_text(p.stdout + p.stderr)
+    if p.returncode != 0:
+        return {"result": "build-error", "command": cmd, "log": p.stderr[-3000:]}
+    q = subprocess.run([str(out / "workflow"), str(out / "cases")], capture_output=True,
+                       text=True, timeout=600)
+    (out / "workflow.log").write_text(q.stdout + q.stderr)
+    cases = {}
+    for f in sorted((out / "cases").glob("*.json")):
+        c = json.loads(f.read_text())
+        cases[c["case"]] = c
+    try:
+        summary = json.loads(q.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        summary = {"result": "FAIL", "checks": 0}
+    return {"result": summary.get("result"), "checks": summary.get("checks"),
+            "failures": summary.get("failures"), "returncode": q.returncode,
+            "failed_cases": sorted(n for n, c in cases.items() if c["failures"] != 0),
+            "cases": cases, "command": cmd}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", type=pathlib.Path, required=True)
+    ap.add_argument("--before-m1", action="store_true")
+    a = ap.parse_args()
+    out = a.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    src = {n: p.read_text() for n, p in FILES.items()}
+    inputs = list(FILES.values()) + [
+        CORE / "agxw_g17_boot.h", CORE / "agxw_lifecycle.c", CORE / "agxw_lifecycle.h",
+        CORE / "agxw_tdr_policy.c", CORE / "agxw_tdr_policy.h", CORE / "agxw_kmd_wait.h",
+        H / "e2e.c", H / "run.py", H / "README.md"]
+    before = {str(p.relative_to(R)): pin(p) for p in inputs}
+    result = build_and_run(src, out / "run")
+    head = subprocess.run(["git", "-C", str(R), "rev-parse", "HEAD"], capture_output=True,
+                          text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(R), "status", "--porcelain", "--", "drivers",
+                            "integration/j813-unified-power"], capture_output=True,
+                           text=True).stdout.strip()
+    checks = source_checks(src)
+    failed = set(result.get("failed_cases") or [])
+    if a.before_m1:
+        ok = (result.get("returncode") is not None and failed and failed <= M1_CASES)
+    else:
+        ok = result.get("result") == "PASS" and result.get("returncode") == 0
+    ok = bool(ok) and all(checks.values())
+    mutants = []
+    for name, (f, old, new, must_fail) in MUTANTS.items():
+        entry = {"name": name, "file": f, "must_fail": must_fail, "anchor_count": src[f].count(old)}
+        if entry["anchor_count"] != 1:
+            entry["verdict"] = "anchor-absent" if a.before_m1 and name.startswith("m1_") \
+                else "invalid-anchor"
+        else:
+            m = dict(src)
+            m[f] = m[f].replace(old, new)
+            r = build_and_run(m, out / ("mutant-" + name))
+            entry["failed_cases"] = r.get("failed_cases")
+            entry["mutant_result"] = r.get("result")
+            entry["verdict"] = ("killed" if set(must_fail) <= set(r.get("failed_cases") or [])
+                                else "survived")
+        mutants.append(entry)
+    ok = ok and all(e["verdict"] in ("killed", "anchor-absent") for e in mutants)
+    after = {str(p.relative_to(R)): pin(p) for p in inputs}
+    report = {
+        "result": ("before-m1-as-expected" if a.before_m1 and ok else
+                   "PASS" if ok and before == after else "FAIL"),
+        "mode": "before-m1" if a.before_m1 else "full",
+        "git_head": head, "source_dirty": bool(dirty), "inputs_stable": before == after,
+        "checks": result.get("checks"), "failed_cases": result.get("failed_cases"),
+        "source_checks": checks, "cases": result.get("cases"), "mutants": mutants,
+        "inputs": before, "command": result.get("command"), "hardware_qualified": False,
+        "limits": ["OS, firmware, DCP session and G14 hardware entries are modelled; every "
+                   "G14 ASC/RTKit/PMGR/DCP-RTKit entry counts as a hardware touch.",
+                   "The preflight is mirrored (its lines are pinned in source_checks), not run.",
+                   "The owner's swaps (asi_j813_session_blank / present_scanout) are recorded "
+                   "at asi_j813_owner_panel_power, not run.",
+                   "That PnP removes the device after a failed start and the restart runs "
+                   "AddDevice is dxgkrnl/PnP behaviour, modelled here, not observed."],
+        "artifacts": {str(p.relative_to(out)): pin(p) for p in out.rglob("*")
+                      if p.is_file() and p.name != "result.json"},
+    }
+    (out / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps({k: report[k] for k in ("result", "checks", "failed_cases")} |
+                     {"source_checks_ok": all(checks.values())} |
+                     {"mutants": {e["name"]: e["verdict"] for e in mutants}}))
+    print("receipt", out / "result.json", pin(out / "result.json")["sha256"])
+    return 0 if report["result"] in ("PASS", "before-m1-as-expected") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
