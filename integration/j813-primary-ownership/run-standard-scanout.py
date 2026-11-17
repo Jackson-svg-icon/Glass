@@ -24,7 +24,7 @@ FUNCS = ['AgxwMemoryFallbackRecordsProvision', 'AgxwMemoryFallbackRecordsDestroy
          'AgxwPrimaryWritesQuarantineLocked', 'AgxwPrimaryWritesCancelLocked', 'AgxwPrimaryWritesValidateLocked',
          'AgxwPrimaryWritesPublishedLocked', 'AgxwPrimaryWritesCompleteLocked', 'AgxwCddRectInside',
          'AgxwCddFormatsByteCompatible', 'AgxwStandardShadow', 'AgxwStandardCpuReadyLocked',
-         'AgxwStandardCddLocked', 'AgxwDisplayAllocationNeedsSnapshot', 'AgxwStandardSnapshotAcquireLocked',
+         'AgxwStandardCddLocked', 'AgxwDisplayAllocationNeedsSnapshot', 'AgxwStandardSnapshotCopyLocked', 'AgxwStandardSnapshotAcquireLocked',
          'AgxwDereferenceDisplayPhysicalPagesLocked']
 
 
@@ -106,7 +106,7 @@ def main():
         for name, old, new in [
                 ('snapshot-copy-skipped',
                  'RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + index] + offset, span.Bytes + used, n);',
-                 '(void)used; (void)index; (void)offset;'),
+                 '(void)used; (void)index; (void)offset; (void)pool;'),
                 ('held-snapshot-reused',
                  'if (pool->Snapshots[slot].References == 0 && pool->Snapshots[slot].Owner == NULL &&',
                  'if (pool->Snapshots[slot].References >= 0 &&')]:

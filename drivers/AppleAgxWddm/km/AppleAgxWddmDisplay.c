@@ -498,6 +498,90 @@ static BOOLEAN AgxwDisplayCapsMatchBackend(
         Caps->retirement_model == APPLE_DISPLAY_RETIREMENT_EXACT_SWAP;
 }
 
+/* Fix (b) (integration/j813-unified-display/SNAPSHOT-FLIP-FAILURES.md): one of
+ * the unified owner's two standard snapshot slots, mapped once at the flip
+ * start. It holds no allocation (Allocation NULL: the destroy reaper and the
+ * occlusion deferral pass it by) and its page references are not retained
+ * (the page release skips them). Record carries the slot number plus one. */
+static BOOLEAN AgxwDisplaySnapshotSlot(
+    _In_ const AGXW_DISPLAY_SCANOUT_SURFACE *Surface, _Out_opt_ ULONG *Slot)
+{
+    ULONG_PTR tag;
+
+    if (!Surface->InUse || Surface->CleanupOnly || Surface->Allocation != NULL ||
+        Surface->PhysicalReferences == NULL || Surface->PhysicalReferenceCount == 0u ||
+        Surface->PhysicalReferences[0].Fallback !=
+            AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT)
+        return FALSE;
+    tag = (ULONG_PTR)Surface->PhysicalReferences[0].Record;
+    if (tag < 1u || tag > 2u)
+        return FALSE;
+    if (Slot != NULL)
+        *Slot = (ULONG)(tag - 1u);
+    return TRUE;
+}
+
+/* SF5/SF6: both slots are reserved and mapped here, before publication, into
+ * cache entries 0 and 1. A partial map leaves a cleanup-only entry for the
+ * caller's failure path to unmap. */
+static NTSTATUS AgxwDisplayMapSnapshotSlots(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ uint64_t SurfaceBytes)
+{
+    ULONG slot;
+
+    for (slot = 0u; slot < 2u; slot++) {
+        PAGXW_DISPLAY_SCANOUT_SURFACE surface =
+            &Adapter->DisplayScanoutSurfaces[slot];
+        SIZE_T count = 0u;
+        SIZE_T index;
+        NTSTATUS status;
+
+        status = AgxwStandardSnapshotSlotPages(
+            Adapter, (SIZE_T)SurfaceBytes, slot, surface->PhysicalPages,
+            surface->PhysicalReferenceCapacity, &count);
+        if (!NT_SUCCESS(status))
+            return status;
+        RtlZeroMemory(surface->PhysicalReferences,
+                      count * sizeof(*surface->PhysicalReferences));
+        for (index = 0u; index < count; index++) {
+            surface->PhysicalReferences[index].PhysicalAddress =
+                surface->PhysicalPages[index];
+            surface->PhysicalReferences[index].AperturePage = index;
+            surface->PhysicalReferences[index].Fallback =
+                AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT;
+        }
+        surface->PhysicalReferences[0].Record = (PVOID)(ULONG_PTR)(slot + 1u);
+        (VOID)InterlockedIncrement(&Adapter->DisplayMapScanoutAttemptCount);
+        surface->Handle = NULL;
+        status = Adapter->DisplayScanoutInterface.MapScanout(
+            Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
+            surface->PhysicalPages, (uint32_t)count,
+            Adapter->DisplayScanoutCaps.width, Adapter->DisplayScanoutCaps.height,
+            Adapter->DisplayScanoutCaps.stride, APPLE_DISPLAY_FMT_BGRA8888,
+            &surface->Handle, &surface->Dva);
+        if (!NT_SUCCESS(status)) {
+            if (surface->Handle != NULL) {
+                surface->InUse = TRUE;
+                surface->CleanupOnly = TRUE;
+            }
+            return status;
+        }
+        surface->InUse = TRUE;
+        surface->CleanupOnly = FALSE;
+        surface->Allocation = NULL;
+        surface->PrimaryAddress.QuadPart = 0;
+        surface->Size = SurfaceBytes;
+        surface->Width = Adapter->DisplayScanoutCaps.width;
+        surface->Height = Adapter->DisplayScanoutCaps.height;
+        surface->Stride = Adapter->DisplayScanoutCaps.stride;
+        surface->Format = D3DDDIFMT_X8R8G8B8;
+        surface->LastUseGeneration = 0u;
+        surface->PhysicalReferenceCount = count;
+        (VOID)InterlockedIncrement(&Adapter->DisplayScanoutMapCount);
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 {
     QUERY_INTERFACE query;
@@ -662,6 +746,14 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         }
         surface->PhysicalReferenceCapacity = reference_capacity;
     }
+    /* Fix (b): the unified owner scans its standard primaries only through
+     * the two snapshot slots, each mapped here once, before publication. */
+    if (AgxwIsJ813UnifiedOwner(Adapter)) {
+        status = AgxwDisplayMapSnapshotSlots(Adapter, surface_bytes);
+        if (!NT_SUCCESS(status)) {
+            goto DirectFailure;
+        }
+    }
     status = Adapter->DisplayScanoutInterface.RegisterPresentCompletion(
         Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
         AgxwDisplayPresentCompletion, Adapter);
@@ -712,6 +804,19 @@ OpenPublication:
     return STATUS_SUCCESS;
 
 DirectFailure:
+    /* Fix (b): snapshot slots mapped above were never presented (the scanout
+     * core counts a never-submitted surface retired); unmap them first. */
+    for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
+        PAGXW_DISPLAY_SCANOUT_SURFACE surface =
+            &Adapter->DisplayScanoutSurfaces[index];
+
+        if (surface->InUse && surface->Handle != NULL &&
+            Adapter->DisplayScanoutInterface.UnmapScanout != NULL) {
+            (VOID)Adapter->DisplayScanoutInterface.UnmapScanout(
+                Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
+                surface->Handle);
+        }
+    }
     for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
         AgxwDisplayFreeSurfaceStorage(
             &Adapter->DisplayScanoutSurfaces[index]);
@@ -1851,6 +1956,10 @@ static NTSTATUS AgxwDisplayEvictRetiredSurface(
             *SurfaceOut = surface;
             return STATUS_SUCCESS;
         }
+        /* Fix (b), SF5: the snapshot slots stay mapped until the stop. */
+        if (AgxwDisplaySnapshotSlot(surface, NULL)) {
+            continue;
+        }
         if (InterlockedCompareExchange(
                 &Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 &&
             Adapter->DisplayPendingPresent.Surface == surface) {
@@ -1899,6 +2008,7 @@ static NTSTATUS AgxwDisplayEvictRetiredSurface(
                     &Adapter->DisplayScanoutSurfaces[index];
 
                 if (!candidate->InUse || candidate == oldest ||
+                    AgxwDisplaySnapshotSlot(candidate, NULL) ||
                     (InterlockedCompareExchange(
                          &Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 &&
                      Adapter->DisplayPendingPresent.Surface == candidate) ||
@@ -2020,6 +2130,91 @@ static VOID AgxwDisplayMapScanoutResult(
         &Adapter->DisplayMapScanoutLastStatus, (LONG)Status);
 }
 
+/* Fix (b), SF1-SF4, SF7, SF11, SF15, SF16: a standard primary's present.
+ * Refill the slot the DCP retired that is not the pending present's, then
+ * name that slot. Both slots busy: hold (STATUS_DEVICE_BUSY, nothing copied).
+ * The worker never gets here while a present is pending (the
+ * PENDING_PRESENT break), so a late or missing D590 copies nothing. The
+ * worker drops the view's allocation reference after the present: the slot
+ * holds the bytes, not the allocation. */
+static NTSTATUS AgxwDisplayRefillSnapshotSlot(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_DISPLAY_ALLOCATION_VIEW View,
+    _In_ PHYSICAL_ADDRESS PrimaryAddress,
+    _In_ ULONG64 Generation,
+    _In_ SIZE_T Length,
+    _Outptr_ PAGXW_DISPLAY_SCANOUT_SURFACE *SurfaceOut)
+{
+    PAGXW_DISPLAY_SCANOUT_SURFACE target = NULL;
+    ULONG target_slot = 0u;
+    ULONG found = 0u;
+    ULONG index;
+    NTSTATUS status;
+
+    for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
+        PAGXW_DISPLAY_SCANOUT_SURFACE surface =
+            &Adapter->DisplayScanoutSurfaces[index];
+        uint32_t retired = 0u;
+        ULONG slot = 0u;
+
+        if (!AgxwDisplaySnapshotSlot(surface, &slot)) {
+            continue;
+        }
+        found++;
+        if (InterlockedCompareExchange(
+                &Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 &&
+            Adapter->DisplayPendingPresent.Surface == surface) {
+            continue;
+        }
+        status = Adapter->DisplayScanoutInterface.QuerySurfaceRetired(
+            Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
+            surface->Handle, &retired);
+        if (!NT_SUCCESS(status)) {
+            return AgxwDisplayGetOrMapResult(
+                Adapter, status, AGXW_DISPLAY_GET_OR_MAP_STAGE_EVICT);
+        }
+        if (retired == 0u) {
+            continue;
+        }
+        /* Before the first present both are retired: take the older. */
+        if (target == NULL ||
+            surface->LastUseGeneration < target->LastUseGeneration) {
+            target = surface;
+            target_slot = slot;
+        }
+    }
+    if (found != 2u) {
+        return AgxwDisplayGetOrMapResult(
+            Adapter, STATUS_DEVICE_NOT_READY,
+            AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
+    }
+    if (target == NULL) {
+        return AgxwDisplayGetOrMapResult(
+            Adapter, STATUS_DEVICE_BUSY, AGXW_DISPLAY_GET_OR_MAP_STAGE_EVICT);
+    }
+    (VOID)AgxwDisplayGetOrMapResult(
+        Adapter, STATUS_PENDING, AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    status = AgxwStandardSnapshotFillLocked(
+        Adapter, View->Allocation, Length, target_slot);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (!NT_SUCCESS(status)) {
+        return AgxwDisplayGetOrMapResult(
+            Adapter, status, AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
+    }
+    target->PrimaryAddress = PrimaryAddress;
+    target->LastUseGeneration = Generation;
+    (VOID)InterlockedExchange(&Adapter->DisplayScanoutFallbackBacked, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayScanoutReferenceKind,
+        AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT);
+    *SurfaceOut = target;
+    return AgxwDisplayGetOrMapResult(
+        Adapter, STATUS_SUCCESS, AGXW_DISPLAY_GET_OR_MAP_STAGE_CACHE_HIT);
+}
+
 static NTSTATUS AgxwDisplayGetOrMapSurface(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_DISPLAY_ALLOCATION_VIEW View,
@@ -2051,6 +2246,14 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
         return AgxwDisplayGetOrMapResult(
             Adapter, STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE,
             AGXW_DISPLAY_GET_OR_MAP_STAGE_VALIDATE_VIEW);
+    }
+    /* Fix (b), SF1/SF5/SF11: a standard primary is scanned only from the two
+     * snapshot slots: never matched by (allocation, address) below, never
+     * mapped here. */
+    if (AgxwDisplayAllocationNeedsSnapshot(Adapter, View->Allocation)) {
+        return AgxwDisplayRefillSnapshotSlot(
+            Adapter, View, PrimaryAddress, Generation, (SIZE_T)length,
+            SurfaceOut);
     }
     for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
         surface = &Adapter->DisplayScanoutSurfaces[index];
@@ -2796,7 +2999,10 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
              * knob and not a behaviour: a production miniport does not seed,
              * and whether this removes the blank tells us which defect we
              * actually have. */
+            /* Fix (b): a snapshot slot was just filled with the primary's
+             * own bytes; seeding would overwrite them. */
             if (NT_SUCCESS(status) && surface != NULL &&
+                !AgxwDisplaySnapshotSlot(surface, NULL) &&
                 seed_candidate &&
                 InterlockedCompareExchange(
                     &adapter->TunableDisplaySeedPolicy, 0, 0) != 0) {

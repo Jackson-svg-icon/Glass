@@ -276,6 +276,9 @@ typedef struct _AGXW_DISPLAY_PHYSICAL_REFERENCE {
 #define AGXW_DISPLAY_REFERENCE_APERTURE       0u
 #define AGXW_DISPLAY_REFERENCE_FALLBACK       1u
 #define AGXW_DISPLAY_REFERENCE_DIRECT_BACKING 2u
+/* A page of one of the two standard snapshot slots (AppleAgxWddmMemory.c
+ * defines the same value). */
+#define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3u
 struct ntasi_agx_submission_memory_plan;
 struct ntasi_agx_submission_binding_set;
 struct ntasi_agx_submit_plan;
@@ -5162,6 +5165,17 @@ NTSTATUS AgxwExecuteCddPresentResident(
 ULONG AgxwDescribeDisplayAllocationRefusal(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+/* Fix (b) (integration/j813-unified-display/SNAPSHOT-FLIP-FAILURES.md): the
+ * two standard snapshot slots belong to the display, which maps each once at
+ * the flip start. SlotPages reserves both slots, sized as CreateAllocation
+ * sizes a primary of Length bytes, and returns slot Slot's first
+ * pages(Length) physical pages; PASSIVE, takes DeviceLock. FillLocked copies
+ * a standard primary's first Length bytes into slot Slot, which the caller
+ * proved the DCP retired; DeviceLock held. */
+NTSTATUS AgxwStandardSnapshotSlotPages(PAGXW_ADAPTER Adapter, SIZE_T Length, ULONG Slot,
+    uint64_t *Pages, SIZE_T Capacity, SIZE_T *Count);
+NTSTATUS AgxwStandardSnapshotFillLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
+    SIZE_T Length, ULONG Slot);
 NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 
 BOOLEAN AgxwReferenceDisplayAllocation(

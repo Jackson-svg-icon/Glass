@@ -28,8 +28,13 @@ FP3. Unarmed / unknown mode / blocker refused does more than today: an arm
      no arm consumed, no marker, no pool, no G17 map/boot, no DCP call.
 FP4. V1 record changed for the old decoder. Check: V1 keeps its exact
      layout (magic 'J13U' 0x5533314a, version 1, size); its `blocked` field
-     is the mask after admission (7 for every refusal, as today; 0 only when
-     the full-no-producer start is admitted). V2 is a new value name
+     is the mask after admission: 7 when the resource admission failed or
+     the refusal came before a mode was chosen (unarmed, unknown arm value,
+     DCP session arm absent or not accepted); the mask of the blockers not
+     admitted when the mode was chosen but a blocker refused (2 when the
+     no-producer gate is missing or reports another version); 0 only when
+     the full-no-producer start is admitted. Corrected 2026-11-17: the
+     earlier text said 7 for every refusal. V2 is a new value name
      AgxwJ813UnifiedAdmissionV2 with its own magic, version and size and a
      new decoder file name.
 FP5. Arms peeked with side effects, or the DCP arm judged by a different

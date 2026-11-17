@@ -218,7 +218,7 @@ def present_build(where):
              'AgxwPrimaryWritesQuarantineLocked', 'AgxwPrimaryWritesCancelLocked', 'AgxwPrimaryWritesValidateLocked',
              'AgxwPrimaryWritesPublishedLocked', 'AgxwPrimaryWritesCompleteLocked', 'AgxwCddRectInside',
              'AgxwCddFormatsByteCompatible', 'AgxwStandardShadow', 'AgxwStandardCpuReadyLocked',
-             'AgxwStandardCddLocked', 'AgxwDisplayAllocationNeedsSnapshot', 'AgxwStandardSnapshotAcquireLocked',
+             'AgxwStandardCddLocked', 'AgxwDisplayAllocationNeedsSnapshot', 'AgxwStandardSnapshotCopyLocked', 'AgxwStandardSnapshotAcquireLocked',
              'AgxwDereferenceDisplayPhysicalPagesLocked']
     write = t[t.index('struct _AGXW_PRIMARY_WRITE_SET {'):t.index('/* DeviceLock held. CPU source identity',
                                                                    t.index('struct _AGXW_PRIMARY_WRITE_SET {'))]

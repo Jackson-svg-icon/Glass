@@ -41,53 +41,70 @@ SF4. D590 late or never. With no free slot the present is refused BUSY:
      nothing is copied, nothing is released by time, and no third slot is
      taken. The current frame holds, and the next present after the D590
      proceeds. The 40 ms flip wait is unchanged.
-SF5. DART work per present. Required: MapScanout runs once per slot, on first
-     use; a refill calls neither MapScanout nor UnmapScanout. Present itself
-     does no DART work (ScanoutCore.c:204-256). Steady state for any number of
-     presents: exactly 2 MapScanout and 0 UnmapScanout, so dart_moved is
-     evaluated only at those two maps.
-SF6. First presents before both slots are mapped. Present 1 maps slot A on
-     the miss path. Present 2 (A on screen) maps slot B. Present 3 refills
-     whichever of A and B is retired. If mapping B fails, the present fails
-     with the map status and A stays on screen.
+SF5. DART work per present. Required: both slots are reserved and mapped in
+     AgxwStartDisplayFlip, before publication: exactly 2 MapScanout for the
+     unified owner's whole flip lifetime. A refill calls neither MapScanout
+     nor UnmapScanout, and present does no DART work (ScanoutCore.c:204-256),
+     so dart_moved is evaluated at those two maps and at the stop's two
+     unmaps only.
+SF6. A slot map fails at the flip start. The start fails before publication.
+     A slot already mapped (never presented, so the core counts it retired)
+     is unmapped on the failure path, and the start returns the map status.
 SF7. Partial copy (a source span fails to map mid-copy). The slot is retired,
-     so partial bytes are never presented. The present fails and the slot's
-     owner and references stay as they were: ownership moves only after every
-     byte is copied.
-SF8. Lease accounting on refill. The new allocation's display reference and
-     snapshot owner lease are taken, and the old ones released, exactly once
-     each. The old allocation stays valid until its lease is released. No
-     leak and no double release across many refills.
-SF9. Destroyed allocation whose bytes sit in a slot. The destroy reaper does
-     not unmap slot surfaces (that would be DART work and a third map). The
-     destroyed allocation's reference and lease are released at that slot's
-     next refill, or at flip finalize or eviction, so at most two destroyed
-     primaries are deferred. A destroyed allocation is never read: the copy
+     so partial bytes are never presented. The present fails and the slot
+     keeps its old generation.
+SF8. Leases. A slot holds bytes, not an allocation. The refill takes no lease
+     that outlives the copy. The view's display reference keeps the source
+     valid during the copy, and the worker drops it after the present
+     (Display.c:3140). No leak and no double release across many refills.
+SF9. Destroyed allocation. A slot never references an allocation (its
+     Allocation is NULL), so the destroy reaper passes it by and a destroy
+     never unmaps a slot. A destroyed allocation is never read: the copy
      reads only the allocation being presented, whose view reference refuses
      DestroyPending.
-SF10. LRU eviction of a slot surface (when non-standard surfaces need cache
-     entries). This follows the existing rule: only when retired. It unmaps
-     and frees the slot, and the next standard present maps it again. Not
-     expected in H1, where every primary is standard; counted, not refused.
+SF10. Eviction. The 8-entry cache's LRU eviction never picks a slot. Only
+     the stop teardown unmaps the slots, once each, after exact retirement.
 SF11. A standard primary taking the ordinary cache-hit path. Required: the
      snapshot decision runs before the hit loop, so a standard primary never
      matches by (allocation, address).
 SF12. Byte exactness. The slot holds exactly the primary's first length bytes
      (stride x height) at copy time; nothing from the previous owner remains
      within length.
-SF13. Size mismatch. A slot's page count is fixed when the pool is provisioned
-     (Memory.c:1835-1852). A present whose length needs more pages than the
-     slot holds is refused with STATUS_INVALID_PARAMETER and nothing copied.
-     A smaller length refills only its own pages.
-SF14. Stale references. Each refill gets a new snapshot generation, and a
-     reference from an older generation can never release the slot
-     (Memory.c:14165-14170 rule kept).
+SF13. Size mismatch. The flip start reserves both slots for the mode's
+     stride x height rounded up to 64 KiB, as CreateAllocation sizes a
+     primary (AgxwStandardSnapshotsReserve, Memory.c:1831). The primary's own
+     reservation at CreateAllocation then finds slots large enough. A present
+     whose length needs more pages than a slot holds is refused with
+     STATUS_INVALID_PARAMETER and nothing copied.
+SF14. Leases on display slots. A slot handed to the display (DisplayMapped)
+     is never leased per allocation by the old acquire path. Each refill
+     gets a new snapshot generation.
 SF15. Locking. The refill runs under DeviceLock at PASSIVE in the flip worker,
      as the acquire does. QuerySurfaceRetired runs outside DeviceLock, as in
      AgxwDisplayEvictRetiredSurface.
-SF16. Mode or stop teardown. Slot surfaces are released by the existing
-     teardown (flip finalize: unmap after exact retirement, then release
-     pages), which returns both slots to free.
+SF16. Stop teardown. Slot surfaces are released by the existing teardown
+     (flip finalize: unmap after exact retirement, then release pages; slot
+     page references are not retained, so the release skips them). A
+     restarted flip start maps the same two slots again.
+
+## Accepted limits for the first armed run
+
+SF17. The refill copies the primary (stride x height bytes; 17,039,360 at
+     2560x1664) into a slot under DeviceLock, as the earlier lease path did
+     on a cache miss, but now on every present. DeviceLock is held for the
+     whole copy, plus the CPU-ready checks and the span maps it needs. Moving
+     the copy out of the lock is a separate change: those checks and the
+     aperture PFNs it maps are DeviceLock state. If the present rate
+     disappoints on hardware, this is the first suspect. Where to read it:
+     the escape diagnostics present_stage_map_{ticks,count,max_ticks}
+     (AppleAgxWddmCaps.c:1292-1297, printed by tools/agxw-memory-probe.c:863),
+     measured from dequeue to the DCP call (Display.c:2886-2890). On this
+     path that span is the DeviceLock wait, the copy and two
+     QuerySurfaceRetired calls; it is an upper bound on the copy, not a
+     split.
+SF18. An occluded present to a slot (the child in D3) is retired or dropped,
+     never deferred. AgxwDisplayDeferOccludedFlip needs the surface's
+     allocation, and a slot holds none. The next blt queues a new present.
 
 ## Evidence correction
 

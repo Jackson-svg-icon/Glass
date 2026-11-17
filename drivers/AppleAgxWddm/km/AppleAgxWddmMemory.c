@@ -1718,6 +1718,9 @@ typedef struct _AGXW_STANDARD_SNAPSHOT {
     uint64_t Generation;
     LONG References;
     ULONG First, Pages;
+    /* Fix (b): mapped by the display for the boot; only
+     * AgxwStandardSnapshotFillLocked writes it, never a per-allocation lease. */
+    BOOLEAN DisplayMapped;
     UCHAR Retained[AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES];
 } AGXW_STANDARD_SNAPSHOT;
 typedef struct _AGXW_G17_PRIMARY_POOL {
@@ -12805,27 +12808,15 @@ BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE Handle)
 }
 
 #define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3u
-static NTSTATUS AgxwStandardSnapshotAcquireLocked(PAGXW_ADAPTER Adapter,
-    PAGXW_ALLOCATION Allocation, SIZE_T Length,
-    PAGXW_DISPLAY_PHYSICAL_REFERENCE References, SIZE_T Capacity, SIZE_T *Count)
+/* Length bytes of Allocation (CPU-ready at Aperture) into Snapshot's pages,
+ * then a full barrier: every byte is in the slot before anything can name it
+ * to the DCP. The slots are MmNonCached. DeviceLock held. */
+static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
+    PAGXW_ALLOCATION Allocation, uint64_t aperture, SIZE_T Length,
+    AGXW_STANDARD_SNAPSHOT *snapshot)
 {
     AGXW_G17_PRIMARY_POOL *pool = Adapter->G17PrimaryPool;
-    AGXW_STANDARD_SNAPSHOT *snapshot = NULL;
-    uint64_t aperture;
-    SIZE_T pages = (Length + NTASI_AGX_BO_UAT_PAGE_SIZE - 1) / NTASI_AGX_BO_UAT_PAGE_SIZE;
-    NTSTATUS status = AgxwStandardCpuReadyLocked(Adapter, Allocation, &aperture);
-    if (!NT_SUCCESS(status)) return status;
-    if (pool == NULL || Length == 0 || Length > Allocation->Plan.allocation_size ||
-        pages > Capacity || pages > MAXLONG || pool->SnapshotSerial == UINT64_MAX ||
-        Allocation->DisplayReferenceCount == MAXLONG)
-        return STATUS_INVALID_PARAMETER;
-    for (UINT slot = 0; slot < 2; slot++) {
-        if (pool->Snapshots[slot].References == 0 && pool->Snapshots[slot].Owner == NULL &&
-            pool->Snapshots[slot].Pages >= pages) { snapshot = &pool->Snapshots[slot]; break; }
-    }
-    if (snapshot == NULL) return STATUS_DEVICE_BUSY;
-    /* No slot lease is published until all bytes are copied. A failed source
-     * map changes only the unused candidate slot; the current slot is immutable. */
+    NTSTATUS status;
     SIZE_T done = 0;
     while (done < Length) {
         AGXW_CDD_ALIAS_MDL storage;
@@ -12849,6 +12840,33 @@ static NTSTATUS AgxwStandardSnapshotAcquireLocked(PAGXW_ADAPTER Adapter,
         AgxwCddUnmapSpan(&storage, &span);
     }
     KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwStandardSnapshotAcquireLocked(PAGXW_ADAPTER Adapter,
+    PAGXW_ALLOCATION Allocation, SIZE_T Length,
+    PAGXW_DISPLAY_PHYSICAL_REFERENCE References, SIZE_T Capacity, SIZE_T *Count)
+{
+    AGXW_G17_PRIMARY_POOL *pool = Adapter->G17PrimaryPool;
+    AGXW_STANDARD_SNAPSHOT *snapshot = NULL;
+    uint64_t aperture;
+    SIZE_T pages = (Length + NTASI_AGX_BO_UAT_PAGE_SIZE - 1) / NTASI_AGX_BO_UAT_PAGE_SIZE;
+    NTSTATUS status = AgxwStandardCpuReadyLocked(Adapter, Allocation, &aperture);
+    if (!NT_SUCCESS(status)) return status;
+    if (pool == NULL || Length == 0 || Length > Allocation->Plan.allocation_size ||
+        pages > Capacity || pages > MAXLONG || pool->SnapshotSerial == UINT64_MAX ||
+        Allocation->DisplayReferenceCount == MAXLONG)
+        return STATUS_INVALID_PARAMETER;
+    for (UINT slot = 0; slot < 2; slot++) {
+        if (pool->Snapshots[slot].References == 0 && pool->Snapshots[slot].Owner == NULL &&
+            !pool->Snapshots[slot].DisplayMapped &&
+            pool->Snapshots[slot].Pages >= pages) { snapshot = &pool->Snapshots[slot]; break; }
+    }
+    if (snapshot == NULL) return STATUS_DEVICE_BUSY;
+    /* No slot lease is published until all bytes are copied. A failed source
+     * map changes only the unused candidate slot; the current slot is immutable. */
+    status = AgxwStandardSnapshotCopyLocked(Adapter, Allocation, aperture, Length, snapshot);
+    if (!NT_SUCCESS(status)) return status;
     snapshot->Generation = ++pool->SnapshotSerial;
     snapshot->Owner = Allocation;
     snapshot->References = (LONG)pages;
@@ -12866,6 +12884,80 @@ static NTSTATUS AgxwStandardSnapshotAcquireLocked(PAGXW_ADAPTER Adapter,
         References[i].Retained = 1;
     }
     *Count = pages;
+    return STATUS_SUCCESS;
+}
+
+/* Fix (b), SF5/SF13: reserve both slots for a primary of Length bytes (64 KiB
+ * granules, as CreateAllocation sizes it, so the primary's own reservation
+ * later finds them large enough) and hand slot Slot's pages to the display,
+ * which maps them once. A slot so handed is never leased per allocation. */
+NTSTATUS AgxwStandardSnapshotSlotPages(PAGXW_ADAPTER Adapter, SIZE_T Length, ULONG Slot,
+    uint64_t *Pages, SIZE_T Capacity, SIZE_T *Count)
+{
+    AGXW_G17_PRIMARY_POOL *pool;
+    AGXW_STANDARD_SNAPSHOT *snapshot;
+    uint64_t reserved;
+    SIZE_T pages;
+    NTSTATUS status;
+
+    if (Count != NULL) *Count = 0;
+    if (Adapter == NULL || Pages == NULL || Count == NULL || Slot >= 2u || Length == 0u ||
+        (uint64_t)Length > UINT64_MAX - AGXW_WDDM_LARGE_PAGE_MASK ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    reserved = ((uint64_t)Length + AGXW_WDDM_LARGE_PAGE_MASK) & ~(uint64_t)AGXW_WDDM_LARGE_PAGE_MASK;
+    pages = (Length + NTASI_AGX_BO_UAT_PAGE_SIZE - 1) / NTASI_AGX_BO_UAT_PAGE_SIZE;
+    if (pages > Capacity || reserved / NTASI_AGX_BO_UAT_PAGE_SIZE > AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES)
+        return STATUS_INVALID_PARAMETER;
+    status = AgxwStandardSnapshotsReserve(Adapter, (ULONG)(reserved / NTASI_AGX_BO_UAT_PAGE_SIZE));
+    if (!NT_SUCCESS(status)) return status;
+    AgxwMemoryLock(Adapter);
+    pool = Adapter->G17PrimaryPool;
+    snapshot = pool != NULL ? &pool->Snapshots[Slot] : NULL;
+    if (snapshot == NULL || snapshot->Pages < pages || snapshot->References != 0 ||
+        snapshot->Owner != NULL) {
+        AgxwMemoryUnlock(Adapter);
+        return STATUS_DEVICE_BUSY;
+    }
+    for (SIZE_T i = 0; i < pages; i++)
+        Pages[i] = pool->Physical[snapshot->First + i];
+    snapshot->DisplayMapped = TRUE;
+    AgxwMemoryUnlock(Adapter);
+    *Count = pages;
+    return STATUS_SUCCESS;
+}
+
+/* Fix (b), SF1/SF7/SF12/SF14: the per-present refill of a display slot the
+ * caller proved retired. Copy first, barrier, then a new generation; on any
+ * failure the slot is left unnamed (the DCP is not scanning it). The slot
+ * holds bytes, not the allocation: no lease outlives the copy (SF8, SF9). */
+NTSTATUS AgxwStandardSnapshotFillLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
+    SIZE_T Length, ULONG Slot)
+{
+    AGXW_G17_PRIMARY_POOL *pool;
+    PAGXW_ALLOCATION allocation;
+    AGXW_STANDARD_SNAPSHOT *snapshot;
+    uint64_t aperture = 0;
+    SIZE_T pages;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Slot >= 2u || Length == 0u)
+        return STATUS_INVALID_PARAMETER;
+    pool = Adapter->G17PrimaryPool;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (pool == NULL || allocation == NULL || !AgxwStandardPrimary(allocation) ||
+        Length > allocation->Plan.allocation_size)
+        return STATUS_INVALID_PARAMETER;
+    snapshot = &pool->Snapshots[Slot];
+    pages = (Length + NTASI_AGX_BO_UAT_PAGE_SIZE - 1) / NTASI_AGX_BO_UAT_PAGE_SIZE;
+    if (!snapshot->DisplayMapped || pages > snapshot->Pages || snapshot->References != 0 ||
+        snapshot->Owner != NULL || pool->SnapshotSerial == UINT64_MAX)
+        return STATUS_INVALID_PARAMETER;
+    status = AgxwStandardCpuReadyLocked(Adapter, allocation, &aperture);
+    if (!NT_SUCCESS(status)) return status;
+    status = AgxwStandardSnapshotCopyLocked(Adapter, allocation, aperture, Length, snapshot);
+    if (!NT_SUCCESS(status)) return status;
+    snapshot->Generation = ++pool->SnapshotSerial;
     return STATUS_SUCCESS;
 }
 
