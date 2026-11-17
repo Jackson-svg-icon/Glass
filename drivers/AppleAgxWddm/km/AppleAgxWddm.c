@@ -2801,14 +2801,21 @@ static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
 /* M1: a kept failed start can leave driver code running: the DCP owner's
  * service thread (AppleDisplayJ813OwnerStart, from the display start on) and
  * a queued G17 journal work item. One extra reference on the driver object
- * keeps the image mapped until reboot, whatever dxgkrnl does with the device
- * after Remove. Once per boot. */
-static VOID AgxwJ813PinImageUntilReboot(VOID)
+ * keeps the image mapped, and one on the PDO keeps the device object the
+ * service thread opens its registry key through every 10 s (Run->Pdo, the PDO
+ * AppleDisplay was initialized with, unreferenced by the session platform).
+ * Never released: until reboot, whatever dxgkrnl does after Remove. Once per
+ * boot. */
+static VOID AgxwJ813PinImageUntilReboot(PAGXW_ADAPTER Adapter)
 {
     static volatile LONG pinned;
 
-    if (AgxwDriverObject != NULL && InterlockedCompareExchange(&pinned, 1, 0) == 0)
+    if (InterlockedCompareExchange(&pinned, 1, 0) != 0)
+        return;
+    if (AgxwDriverObject != NULL)
         ObReferenceObject(AgxwDriverObject);
+    if (Adapter->PhysicalDeviceObject != NULL)
+        ObReferenceObject(Adapter->PhysicalDeviceObject);
 }
 
 _Use_decl_annotations_
@@ -2824,11 +2831,13 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
     /* M1 (FP27): a unified start that consumed its arm and then failed (no
      * lifecycle start ever succeeded) keeps every owner until reboot: no stop
      * stage, nothing freed, the display inventory claim kept, no register
-     * access; the image is pinned. Same status as the retained-owner remove
-     * below. A preflight refusal never sets the flag and is removed as before. */
+     * access; the image and the PDO are pinned. STATUS_SUCCESS, as the
+     * retained-owner remove below: no failing status from Remove on this path
+     * (what dxgkrnl does with one is not established). A preflight refusal
+     * never sets the flag and is removed as before. */
     if (adapter->J813UnifiedArmConsumed && adapter->Lifecycle.epoch == 0u) {
-        AgxwJ813PinImageUntilReboot();
-        return STATUS_PNP_REBOOT_REQUIRED;
+        AgxwJ813PinImageUntilReboot(adapter);
+        return STATUS_SUCCESS;
     }
     {
         NTSTATUS status = AgxwStopDevice(adapter);
@@ -2838,9 +2847,10 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
         }
     }
     /* Neither stopped ASC readback nor POST release grants reclamation of
-     * this one-boot G17/DCP epoch. Preserve all storage through reboot. */
+     * this one-boot G17/DCP epoch. Preserve all storage through reboot.
+     * STATUS_SUCCESS (M1 ruling): no failing status from Remove. */
     if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL)
-        return STATUS_PNP_REBOOT_REQUIRED;
+        return STATUS_SUCCESS;
     {
         NTSTATUS status = AgxwFinalizePnpRetainedStop(adapter);
 

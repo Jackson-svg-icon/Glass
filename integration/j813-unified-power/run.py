@@ -99,8 +99,13 @@ MUTANTS = {
         ["boot157_unarmed_then_armed", "boundary_armed_admission_refused"]),
     # M1: the kept failed start does not pin the image.
     "m1_pin_missing": (
-        "AppleAgxWddm.c", "        AgxwJ813PinImageUntilReboot();\n        return STATUS_PNP_REBOOT_REQUIRED;",
-        "        return STATUS_PNP_REBOOT_REQUIRED;", FAILED_START),
+        "AppleAgxWddm.c", "        AgxwJ813PinImageUntilReboot(adapter);\n        return STATUS_SUCCESS;",
+        "        return STATUS_SUCCESS;", FAILED_START),
+    # M1: the PDO the service thread uses not referenced.
+    "m1_pdo_pin_missing": (
+        "AppleAgxWddm.c",
+        "    if (Adapter->PhysicalDeviceObject != NULL)\n        ObReferenceObject(Adapter->PhysicalDeviceObject);\n",
+        "", FAILED_START),
     # M1: Remove's record for the runner not written.
     "m1_record_missing": (
         "AppleAgxWddm.c", "        AgxwJ813WriteRemoveRecord(adapter);\n", "        (VOID)0;\n",
@@ -234,6 +239,9 @@ def source_checks(src):
                           t) is None and
                 re.search(r'L"[^"]*(ResourcesReady|ArmConsumed)[^"]*"', t) is None
                 for t in list(km.values()) + list(disp.values())),
+        "AgxwUnload stays empty and nothing in km/ calls AppleDisplayJ813OwnerStop":
+            re.sub(r"\s", "", fn(src["AppleAgxWddm.c"], "AgxwUnload")) == "staticVOIDAgxwUnload(VOID){}" and
+            all("AppleDisplayJ813OwnerStop" not in t for t in km.values()),
         "the only file-static state on the claim path is the display core's claim, released by "
         "AppleDisplayJ813EmbeddedRemoveComplete (run)":
             "static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;" in src["AppleDisplay.c"] and

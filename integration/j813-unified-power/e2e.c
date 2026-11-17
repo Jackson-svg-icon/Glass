@@ -424,11 +424,13 @@ static NTSTATUS ZwCreateKey(HANDLE *k, ULONG access, OBJECT_ATTRIBUTES *o, ULONG
     *k = &remove_key_handle;
     return STATUS_SUCCESS;
 }
-/* The driver object and its references: one extra reference keeps the image. */
-static int driver_object_refs;
+/* The driver object, the PDO and their references: the pin keeps the image
+ * and the device object the DCP owner's service thread uses. */
+static int driver_object_refs, pdo_refs, other_refs;
 static DEVICE_OBJECT driver_object_storage;
 static PVOID AgxwDriverObject = &driver_object_storage;
-#define ObReferenceObject(o) ((void)(o), driver_object_refs++)
+static void ob_reference(PVOID o);
+#define ObReferenceObject(o) ob_reference((PVOID)(o))
 static ULONG reg_unified_arm, reg_dcp_session_arm;
 static unsigned v1_writes, get_info_calls;
 static ULONG v1_blocked;
@@ -745,6 +747,12 @@ static NTSTATUS start_device(PAGXW_ADAPTER a)
     return AgxwG17BackendStart(a, &s, &i, &ns, &nc, TRUE);
 }
 static DEVICE_OBJECT pdo;
+static void ob_reference(PVOID o)
+{
+    if (o == AgxwDriverObject) driver_object_refs++;
+    else if (o == (PVOID)&pdo) pdo_refs++;
+    else other_refs++;
+}
 static PAGXW_ADAPTER add_device(void)
 {
     PVOID ctx = NULL;
@@ -963,7 +971,7 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
           "the armed start claims the inventory and starts");
     check(get_info_calls == 2 && v1_writes == 2 && v1_blocked == 0u && v1_status == 0,
           "no refusal: past the top of the preflight, the claim succeeded, admitted (V1 blocked 0)");
-    check(driver_object_refs == 0, "no image pin on this path");
+    check(driver_object_refs == 0 && pdo_refs == 0, "no pin on this path");
     check(remove_record.writes == 1, "the armed start writes no Remove record");
     snprintf(extra, sizeof(extra),
              "\"first_status\":%d,\"remove_status\":%d,\"armed_status\":%d,\"armed_arm_consumed\":%d",
@@ -1019,14 +1027,15 @@ static void failed_start_remove(const char *dir)
         clear_trace();
         frees_before = frees;
         r = AgxwRemoveDevice(a);
-        check(r == STATUS_PNP_REBOOT_REQUIRED, "Remove returns STATUS_PNP_REBOOT_REQUIRED");
+        check(r == STATUS_SUCCESS, "Remove returns STATUS_SUCCESS (no failing status on this path)");
         check(!any_stop_ran(), "no stop stage runs (no submit drain, flip quiesce, firmware stop, display stop)");
         check(!freed_adapter.freed && frees == frees_before && !has("REMOVE:"), "nothing is freed or released");
         check(!claim_free() && AppleDisplayJ813EmbeddedDevice == &a->Display,
               "the inventory claim is kept until reboot");
         check(hw_touches == 0 && cpu_writes == 0, "no hardware is touched");
         check(remove_record.writes == 0, "no Remove record");
-        check(driver_object_refs == 1, "the image is pinned (one driver-object reference per boot)");
+        check(driver_object_refs == 1 && pdo_refs == 1 && other_refs == 0,
+              "pinned once per boot: one reference on the driver object, one on the PDO, never released");
         snprintf(name, sizeof(name), "failed_start_remove_%s", st[i].name);
         snprintf(extra, sizeof(extra), "\"start_status\":%d,\"remove_status\":%d,\"lifecycle_phase\":%u",
                  (int)s, (int)r, freed_adapter.freed ? freed_adapter.phase : a->Lifecycle.phase);
@@ -1078,7 +1087,7 @@ static void remove_after_success(const char *dir)
     a = started_owner();
     clear_trace();
     r = AgxwRemoveDevice(a);
-    check(r == STATUS_PNP_REBOOT_REQUIRED, "Remove after success: STATUS_PNP_REBOOT_REQUIRED (unchanged)");
+    check(r == STATUS_SUCCESS, "Remove after success: STATUS_SUCCESS after the unified stop (no failing status)");
     check(unified_stop_ran() && cpu_writes > 0 && display_stops == 1 && a->PnpRetainedStop,
           "the unified stop ran first, as before (submissions, flip quiesce, firmware stop, display stop)");
     check(hw_touches == 0 && !freed_adapter.freed, "no G14 entry; nothing freed");
