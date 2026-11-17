@@ -72,7 +72,7 @@ typedef struct adapter {
  LONG MailboxPoisoned,PagingPoisoned,LifecycleRestartStage,LifecycleRestartStatus,J813UnifiedStopBusy;
  ULONG J813UnifiedStopStage;
  struct agxw_kmd_wait_record KmdWaits;
- BOOLEAN J813NoGpuProducer; unsigned char J813NoGpuProducerReserved[3]; LONG J813NoProducerRefused[AGXW_J813_NP_KINDS]; ULONG J813NoProducerReserved;
+ BOOLEAN J813NoGpuProducer; BOOLEAN J813UnifiedArmConsumed; unsigned char J813NoGpuProducerReserved[2]; LONG J813NoProducerRefused[AGXW_J813_NP_KINDS]; ULONG J813NoProducerReserved;
 } AGXW_ADAPTER,*PAGXW_ADAPTER;
 static LONG AgxwLiveRestartRefusedCount;
 static LONG InterlockedExchange(LONG*p,LONG v){LONG o=*p;*p=v;return o;}
