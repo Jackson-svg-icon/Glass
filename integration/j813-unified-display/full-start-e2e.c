@@ -98,6 +98,9 @@ static uint32_t reg_unified,reg_session,reg_probe;
  * ARM_STUCK = the delete was attempted and not proven; SUCCESS = deleted. */
 static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a,const wchar_t*name,ULONG expected){(void)a;(void)name;event("unified-arm");if(reg_unified!=expected)return AGXW_G17_STATUS_NOT_ARMED;reg_unified=0;return fail_stage==2?AGXW_G17_STATUS_ARM_STUCK:STATUS_SUCCESS;}
 static void AgxwJ813DeleteDcpArms(PAGXW_ADAPTER a){(void)a;event("dcp-arms-deleted");reg_session=reg_probe=0;}
+/* M1 ruling 6: the image and PDO pin taken at the unified arm's consumption (modelled). */
+static unsigned pins;
+static void AgxwJ813PinImageUntilReboot(PAGXW_ADAPTER a){(void)a;pins++;event("pin");}
 static int AgxwG17ConsumeRenderArm(PAGXW_ADAPTER a){(void)a;return effect(2,"render-arm");}
 static int AgxwClaimStartDeviceMarker(void){event("marker");return marker;}
 static void AgxwLoadTunables(PAGXW_ADAPTER a){(void)a;}
@@ -145,7 +148,7 @@ static void AgxwG17RenderJournal(PAGXW_ADAPTER a,USHORT d,USHORT r,LONG s,ULONG 
 #include "full-start-kmd.inc"
 
 #define DCP_ARM UINT32_C(0x44313348) /* 'D13H', one of the display core's accepted session arms */
-static void reset(AGXW_ADAPTER*a){memset(a,0,sizeof(*a));a->J813UnifiedResourcesReady=a->DisplayInitialized=1;agxw_lifecycle_init(&a->Lifecycle);events[0]=0;used=0;fail_stage=marker=0;
+static void reset(AGXW_ADAPTER*a){memset(a,0,sizeof(*a));a->J813UnifiedResourcesReady=a->DisplayInitialized=1;agxw_lifecycle_init(&a->Lifecycle);events[0]=0;used=0;pins=0;fail_stage=marker=0;
  reg_unified=AGXW_J813_UNIFIED_ARM;reg_session=DCP_ARM;reg_probe=DCP_ARM;journal_count=0;
  /* What the preflight's admission sets for an armed H1 (FP8: its only writer). */
  a->J813NoGpuProducer=1;}
@@ -166,8 +169,8 @@ int main(int argc,char**argv){assert(argc==2);AGXW_ADAPTER a;ULONG ns,nc;int r;c
  check(!agxw_j813_cadence_matches(166669u,60000u)&&!agxw_j813_cadence_matches(83333u,60000u)&&!agxw_j813_cadence_matches(0u,60000u)&&!agxw_j813_cadence_matches(166667u,0u),"a nominal interval that is not the mode's refresh is refused");
  /* ---- Start: armed H1 (FP14, FP18, FP23). ---- */
  reset(&a);r=start(&a,&ns,&nc);check(r==0&&ns==1&&nc==1&&a.Started,"full start publishes 1 source and 1 child");
- check(strstr(events,"profile unified-arm marker pool gpu-boot params queues mailbox dcp-start caps poll")!=NULL&&!strstr(events,"prewarm"),"order: arm, marker, pool, GPU firmware, render init, mailbox, display, caps, poll; no prewarm in the no-producer state");
- check(!reg_unified&&!reg_session&&!reg_probe,"pass: all three one-shot arms gone");save(argv[1],"start",r);
+ check(strstr(events,"profile unified-arm pin marker pool gpu-boot params queues mailbox dcp-start caps poll")!=NULL&&!strstr(events,"prewarm"),"order: arm (pinned at consumption), marker, pool, GPU firmware, render init, mailbox, display, caps, poll; no prewarm in the no-producer state");
+ check(!reg_unified&&!reg_session&&!reg_probe,"pass: all three one-shot arms gone");check(pins==1&&a.J813UnifiedArmConsumed,"the consumed arm pins the image once (ruling 6)");save(argv[1],"start",r);
  /* ---- The gate: every kind refused with a recorded reason (FP15). ---- */
  {uint8_t render[8]={0},compute[8]={1,0},other[8]={7,0},priv[32]={0};NTSTATUS g;
   priv[0]=6;priv[28]=1;/* v6 with one primary-write range */
@@ -181,7 +184,7 @@ int main(int argc,char**argv){assert(argc==2);AGXW_ADAPTER a;ULONG ns,nc;int r;c
   a.J813NoGpuProducer=1;a.StartMode=AGXW_START_MODE_G17_RENDER;g=AgxwJ813NoProducerRefuse(&a,render,8u,NULL,0u,7u);check(g==STATUS_SUCCESS&&journal_count==6,"not the unified owner: the gate passes work on unchanged (render-only adapters)");a.StartMode=AGXW_START_MODE_FULL;}
  /* ---- Refusals before the arm: nothing consumed (FP3, FP24). ---- */
  reset(&a);fail_stage=1;r=start(&a,&ns,&nc);check(r!=0&&reg_unified&&reg_session&&reg_probe&&!strstr(events,"unified-arm"),"failure before the arm consumes nothing");save(argv[1],"before-arm",r);
- reset(&a);reg_unified=0;r=start(&a,&ns,&nc);check(r!=0&&reg_session&&reg_probe&&!strstr(events,"marker")&&!strstr(events,"pool"),"unarmed start: refused at the arm, DCP arms intact, no marker or pool");save(argv[1],"unarmed",r);
+ reset(&a);reg_unified=0;r=start(&a,&ns,&nc);check(r!=0&&reg_session&&reg_probe&&!strstr(events,"marker")&&!strstr(events,"pool")&&!pins,"unarmed start: refused at the arm, DCP arms intact, no marker, pool or pin");save(argv[1],"unarmed",r);
  reset(&a);a.J813NoGpuProducer=0;r=start(&a,&ns,&nc);check(r!=0&&reg_unified&&reg_session&&!strstr(events,"profile"),"no admitted mode: the unified start refuses before anything");save(argv[1],"not-admitted",r);
  /* ---- Every failure after the arm leaves no arm set (FP23). ---- */
  {const int stages[]={2,3,4,5,6,7,8};const char*names[]={"arm-consumed","pool","gpu-boot","render-init","display","sources","caps"};
