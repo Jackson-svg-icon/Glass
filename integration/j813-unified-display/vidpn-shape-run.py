@@ -209,7 +209,13 @@ def main():
     else:
         want_fill.add('AppleDisplayLibraryGetVSyncFrequency')
     checks = {
-        'only AppleDisplay.c changed under drivers/AppleDisplay since the base': other in ([], ['drivers/AppleDisplay/AppleDisplay.c']),
+        # Merged head: commit B (d8f252d) adds one export prototype to AppleDisplayLibrary.h.
+        'only AppleDisplay.c changed under drivers/AppleDisplay since the base (plus commit B\'s export prototype)':
+            [x for x in other if x != 'drivers/AppleDisplay/AppleDisplayLibrary.h'] in ([], ['drivers/AppleDisplay/AppleDisplay.c']) and
+            ('drivers/AppleDisplay/AppleDisplayLibrary.h' not in other or
+             [l for l in subprocess.run(['git', 'diff', '-U0', args.base_ref, '--', 'drivers/AppleDisplay/AppleDisplayLibrary.h'],
+                                        cwd=R, capture_output=True, text=True, check=True).stdout.splitlines()
+              if l.startswith('+') and not l.startswith('+++') and 'VOID AppleDisplayLibraryQuiesceChildConnect(' in l]),
         'AppleDisplayFillDmmSignalInfo is called exactly at the expected sites': sorted(set(fill_sites)) == sorted(want_fill)
             and len(fill_sites) == len(want_fill),
         'AppleDisplayJ813DmmDisplayOnly() is read exactly by the fill, the telemetry slot and the monitor site':
