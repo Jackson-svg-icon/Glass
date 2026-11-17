@@ -146,7 +146,10 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
   assert(r==STATUS_NOT_SUPPORTED&&v2.bytes==60u&&v2.status==0&&v2.mode==AGXW_J813_MODE_NONE&&v2.blocked_before==7u&&v2.blocked_after==7u&&
    v2.refusal==AGXW_J813_REFUSE_NOT_ARMED&&v2.reason[0]==1u&&v2.reason[1]==1u&&v2.reason[2]==1u&&v2.resource_count==16u&&v2.gpu_gate_version==0u&&
    v2.unified_arm_seen==0u&&v2.dcp_session_arm_seen==0u);
-  assert(((ULONG*)record)[3]==7u&&((LONG*)record)[4]==0&&((ULONG*)record)[5]==16u);}
+  assert(((ULONG*)record)[3]==7u&&((LONG*)record)[4]==0&&((ULONG*)record)[5]==16u);
+  /* End to end: the actual setter took the seven display ranges (its normalized copy). */
+  assert(adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display);
+  for(unsigned i=0;i<7;i++)assert(AppleDisplayJ813EmbeddedMemory[i].start==real_start[9+i]&&AppleDisplayJ813EmbeddedMemory[i].length==real_length[9+i]);}
  if(fixture_bad)assert(bad&&v2.refusal==AGXW_J813_REFUSE_RESOURCES&&v2.resource_count<=16u);
  if(bad){assert(r==STATUS_DEVICE_CONFIGURATION_ERROR&&!adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==NULL);}
  else {assert(r==(full_arms?STATUS_SUCCESS:STATUS_NOT_SUPPORTED)&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
