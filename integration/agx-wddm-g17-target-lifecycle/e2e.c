@@ -77,8 +77,17 @@ typedef int32_t NTSTATUS;typedef uint32_t ULONG,UINT;typedef uint64_t ULONGLONG;
 #define AGXW_G17R_OBJECTS AGXW_G17_JOB_MAX_USER_OBJECTS
 #define AGXW_G17R_WHERE(a,b,c) ((a)|((b)<<8)|((c)<<16))
 typedef struct {void *Adapter;struct agxw_g17_boot *Boot;} AGXW_G17R_STATE;
+/* df52231 added the primary producer write set to AgxwG17rPublish. This
+ * lifecycle has no primary producer: the set is always NULL, which the real
+ * AgxwPrimaryWritesValidateLocked/PublishedLocked treat as the unchanged old
+ * contract (AppleAgxWddmMemory.c). A non-NULL set would be a different
+ * workflow (primary-ownership), so the model aborts on one. */
+typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
+#define NT_SUCCESS(s) (((NTSTATUS)(s))>=0)
+static NTSTATUS AgxwPrimaryWritesValidateLocked(void *a,AGXW_PRIMARY_WRITE_SET *s,BOOLEAN m){(void)a;(void)m;if(s)abort();return STATUS_SUCCESS;}
+static void AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *s){if(s)abort();}
 typedef struct {int Redirected,Stale,JobBroken,Inflight;uint32_t Context,ObjectCount,InflightFence,Submits,JournaledFence;
- struct agxw_g17_job *Job;const struct agxw_g17_job_object *Objects[AGXW_G17R_OBJECTS];} AGXW_G17R_VM;
+ struct agxw_g17_job *Job;const struct agxw_g17_job_object *Objects[AGXW_G17R_OBJECTS];AGXW_PRIMARY_WRITE_SET *PrimaryWrites;} AGXW_G17R_VM;
 static uint32_t AgxwG17rCollectObjects(void *a,struct agxw_g17_job *j,const struct agxw_g17_job_object **o,uint32_t c){(void)a;return agxw_g17_job_collect_objects(j,o,c);}
 static int AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *s,AGXW_G17R_VM *v,ULONG slot,ULONG ddi,ULONG flags)
 {(void)s;(void)slot;(void)ddi;(void)flags;const struct agxw_g17_job_object *o[AGXW_G17R_OBJECTS];uint32_t n=agxw_g17_job_collect_objects(v->Job,o,AGXW_G17R_OBJECTS);
@@ -93,14 +102,14 @@ static void actual_publication(void)
  AGXW_G17R_STATE st={0,boot};AGXW_G17R_VM v={0};v.Job=job;v.Context=X_CTX;v.Submits=1;v.ObjectCount=AgxwG17rCollectObjects(NULL,job,v.Objects,AGXW_G17R_OBJECTS);
  uint32_t rn=shape(r,2048,1536);struct ntasi_kmd_uapi_cmd_header header={0};BOOLEAN lost=0;
  jm.model_dimension=2048;jm.model_height=1536;jm.model_target_va=up(job->compact_next,0x8000);jm.model_tpc_va=up(jm.model_target_va+0x8000+2*PAGE,0x8000);jm.model_heapmeta_offset=0x4000;jm.no_refill=1;
- int rc=AgxwG17rPublish(&st,&v,1,&header,r+CMD_HEADER,rn-CMD_HEADER,3,1,&lost);
+ int rc=AgxwG17rPublish(&st,&v,1,&header,r+CMD_HEADER,rn-CMD_HEADER,3,1,NULL,&lost);
  check(rc==0 && !lost && v.Inflight && v.ObjectCount==37 && job->generation==1,"actual KMD prepares growth and refreshes all37 mappings before submit");
  uint64_t tag=0;int status=0;for(int i=0;i<1000;i++){status=agxw_g17_job_service(job,&tag);if(status!=AGXW_G17_JOB_SERVICE_PENDING)break;agxw_g17_boot_sleep(boot,1000);}
  check(status==AGXW_G17_JOB_SERVICE_RETIRED && tag==3 && job->generation==2 && !m.violations,"actual KMD path publishes then retires resized draw");
  owner_evidence("actual-KMD-resized");boot_end();
  initial("resize-KMD-partial",c,&n);memset(&v,0,sizeof(v));v.Job=job;v.Context=X_CTX;v.Submits=1;v.ObjectCount=AgxwG17rCollectObjects(NULL,job,v.Objects,AGXW_G17R_OBJECTS);
  uint64_t oldTarget=job->target.memory.physical,oldTpc=job->tpc.memory.physical;int db=jm.doorbells;jm.k.alloc_fail_at=jm.allocations+2;
- rc=AgxwG17rPublish(&st,&v,1,&header,r+CMD_HEADER,rn-CMD_HEADER,3,1,&lost);
+ rc=AgxwG17rPublish(&st,&v,1,&header,r+CMD_HEADER,rn-CMD_HEADER,3,1,NULL,&lost);
  struct agxw_g17_job_vm same={job->vm,X_CTX,kb.ttb0,kb.ttb1};
  check(rc==STATUS_DEVICE_HARDWARE_ERROR && lost && !v.Inflight && job->faulted && v.ObjectCount==35 && jm.doorbells==db,
        "actual KMD partial-growth failure marks lost without publishing cached35 as current");
