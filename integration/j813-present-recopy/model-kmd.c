@@ -86,6 +86,50 @@ BOOLEAN ExSetTimer(PEX_TIMER timer, LONGLONG due, LONGLONG period, PVOID paramet
     return TRUE;
 }
 ULONG64 _ReadStatusReg(int reg) { (void)reg; return (ULONG64)M.qpc; }
+/* Registry: the driver key holds the values the display bodies write; the
+ * snapshot copy record (AgxwJ813SnapshotCopyV1) is read back by the cases. */
+static struct { char name[64]; uint8_t data[256]; ULONG size; unsigned writes; } MREG[8];
+void RtlInitUnicodeString(PUNICODE_STRING s, PCWSTR text)
+{
+    size_t n = 0;
+    while (text[n]) n++;
+    s->Buffer = (WCHAR *)text; s->Length = (USHORT)(n * 2); s->MaximumLength = (USHORT)(n * 2 + 2);
+}
+NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT pdo, ULONG which, ACCESS_MASK access, PHANDLE key)
+{
+    (void)pdo; (void)access;
+    assert(which == PLUGPLAY_REGKEY_DRIVER && !M.lock_held);
+    *key = (HANDLE)(uintptr_t)0x4b4559;
+    return STATUS_SUCCESS;
+}
+NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type, PVOID data, ULONG size)
+{
+    char n[64];
+    size_t i;
+    (void)key; (void)index; (void)type;
+    for (i = 0; i < name->Length / 2u && i + 1 < sizeof(n); i++) n[i] = (char)name->Buffer[i];
+    n[i] = 0;
+    for (unsigned k = 0; k < 8u; k++) {
+        if (MREG[k].name[0] == 0 || !strcmp(MREG[k].name, n)) {
+            snprintf(MREG[k].name, sizeof(MREG[k].name), "%s", n);
+            MREG[k].size = size < sizeof(MREG[k].data) ? size : (ULONG)sizeof(MREG[k].data);
+            memcpy(MREG[k].data, data, MREG[k].size);
+            MREG[k].writes++;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+NTSTATUS ZwFlushKey(HANDLE key) { (void)key; return STATUS_SUCCESS; }
+NTSTATUS ZwClose(HANDLE h) { (void)h; return STATUS_SUCCESS; }
+static const uint8_t *model_reg(const char *name, ULONG *size)
+{
+    for (unsigned k = 0; k < 8u; k++)
+        if (!strcmp(MREG[k].name, name)) { *size = MREG[k].size; return MREG[k].data; }
+    *size = 0;
+    return NULL;
+}
+
 /* Stage B's drain record lives in the G17 session's boot trace; none here. */
 struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER Adapter) { (void)Adapter; return NULL; }
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_INTEGER interval)

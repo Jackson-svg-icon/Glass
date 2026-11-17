@@ -21,7 +21,8 @@ ROOTS = ['AgxwInitializeDisplayFlip', 'AgxwQuiesceDisplayFlip', 'AgxwFinalizeDis
 HEADER_INLINES = {'AgxwDiagnosticsCountersEnabled', 'AgxwDisplayAccountWait', 'AgxwIsJ813UnifiedOwner',
                   'AgxwDiagnosticsLevel', 'AgxwKmdWaitBegin', 'AgxwKmdWaitExpired', 'AgxwKmdWaitStep',
                   'AgxwKmdWaitDone'}
-CORE_INCLUDES = ['agx_time.h', 'agxw_contract.h', 'agxw_completion.h', 'agxw_clock.h', 'agxw_cdd_copy.h',
+MEMORY_REAL = ['AgxwStandardSnapshotAccount']
+CORE_INCLUDES = ['agx_time.h', 'agxw_j813_snapshot_copy.h', 'agxw_contract.h', 'agxw_completion.h', 'agxw_clock.h', 'agxw_cdd_copy.h',
                  'agxw_kmd_wait.h', 'agxw_j813_admission.h', 'agxw_memory.h', 'agxw_startmode.h',
                  'agxw_resources.h', 'agxw_j813_resources.h', 'agxw_lifecycle.h', 'agxw_profile.h']
 DEF = re.compile(r'(?m)^(?:static\s+|FORCEINLINE\s+|__forceinline\s+|inline\s+)*'
@@ -68,9 +69,27 @@ def source(rel, rev=None):
                           text=True, check=True, env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')).stdout
 
 
-def generate(out, rev=None):
+def local_closure(chunks, ids):
+    """File-local define/typedef/struct/var chunks needed by `ids`, transitively, in file order."""
+    pool = [c for c in chunks if c[0] in ('define', 'typedef', 'struct', 'var')]
+    chosen, todo = set(), set(ids)
+    changed = True
+    while changed:
+        changed = False
+        for i, (kind, names, txt) in enumerate(pool):
+            if i not in chosen and names & todo:
+                chosen.add(i)
+                todo |= set(slicer.IDENT.findall(txt))
+                changed = True
+    return [pool[i][2] for i in sorted(chosen)]
+
+
+def generate(out, rev=None, mutate=()):
     out.mkdir(parents=True, exist_ok=True)
     disp = source('drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c', rev)
+    for needle, replacement in mutate:
+        assert disp.count(needle) == 1, ('mutant needle', needle[:60], disp.count(needle))
+        disp = disp.replace(needle, replacement)
     hdr = source('drivers/AppleAgxWddm/km/AppleAgxWddm.h', rev)
     gpu_if = source('drivers/AppleDisplay/AppleDisplayGpuInterface.h', rev)
     adisp = source('drivers/AppleDisplay/AppleDisplay.h', rev)
@@ -79,13 +98,21 @@ def generate(out, rev=None):
     keep = closure(disp, defs, ROOTS)
     funcs = sorted(keep, key=lambda f: defs[f][0])
     bodies = [disp[defs[f][0]:defs[f][1]] for f in funcs]
+    # Real Memory.c bodies on the path (when the revision has them).
+    mem = source('drivers/AppleAgxWddm/km/AppleAgxWddmMemory.c', rev)
+    mdefs = definitions(mem)
+    mkeep = closure(mem, mdefs, [f for f in MEMORY_REAL if f in mdefs])
+    mfuncs = sorted(mkeep, key=lambda f: mdefs[f][0])
+    mbodies = [mem[mdefs[f][0]:mdefs[f][1]] for f in mfuncs]
+    mids = set(slicer.IDENT.findall('\n'.join(mbodies)))
+    mem_local = local_closure(slicer.chunks(mem), mids)
     protos = []
-    for f, body in zip(funcs, bodies):
+    for f, body in zip(funcs + mfuncs, bodies + mbodies):
         sig = body[:body.index('{')].strip()
         sig = re.sub(r'(?m)^_Use_decl_annotations_\s*', '', sig)
         protos.append(sig + ';')
     # File-scope statics the bodies use (tables, small helpers, macros).
-    code = '\n'.join(bodies)
+    code = '\n'.join(bodies + mbodies + mem_local)
     disp_chunks = [c for c in slicer.chunks(disp[:]) if c[0] in ('define', 'typedef', 'struct', 'var')]
     local = []
     ids = set(slicer.IDENT.findall(code))
@@ -104,9 +131,9 @@ def generate(out, rev=None):
     parts = ['#include "shim.h"\n']
     parts += ['#include "%s"\n' % h for h in CORE_INCLUDES]
     parts += ['typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;\n']
-    parts += emitted + [adapter] + inlines + local
+    parts += emitted + [adapter] + inlines + local + mem_local
     parts += ['\n/* ---- actual bodies, AppleAgxWddmDisplay.c ---- */\n']
-    parts += [p + '\n' for p in protos] + ['#include "model-kmd.c"\n'] + bodies
+    parts += [p + '\n' for p in protos] + ['#include "model-kmd.c"\n'] + bodies + mbodies
     parts += ['\n#include "present-e2e.c"\n']
     (out / 'kmd-tu.c').write_text(''.join(parts))
     return funcs
@@ -139,9 +166,9 @@ def display_cores():
     return [pathlib.Path(s) for s in sess[:-1]]
 
 
-def build(out, rev=None, extra_kmd_flags=()):
+def build(out, rev=None, extra_kmd_flags=(), mutate=()):
     """kmd-tu.c (actual display bodies + models + cases) and the DCP model, linked."""
-    generate(out, rev)
+    generate(out, rev, mutate)
     cc = '/opt/homebrew/opt/llvm/bin/clang'
     san = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     kmd = [cc, '-c', '-std=c17', '-g', '-O1', '-fshort-wchar', '-Wall', '-Wno-unused-function',

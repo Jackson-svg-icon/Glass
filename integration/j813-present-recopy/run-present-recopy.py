@@ -16,7 +16,35 @@ H = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(H))
 import build_kmd  # noqa: E402
 
-CASES = ['fresh-each-present']
+RETIRED = ("        if (retired == 0u) {\n            continue;\n        }\n"
+           "        /* Before the first present both are retired: take the older. */\n")
+PENDING_SKIP = ("        found++;\n        if (InterlockedCompareExchange(\n"
+                "                &Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 &&\n"
+                "            Adapter->DisplayPendingPresent.Surface == surface) {\n            continue;\n        }\n")
+PENDING_BREAK = ("        } else if (InterlockedCompareExchange(\n"
+                 "                       &adapter->DisplayPendingPresent.InUse, 0, 0) != 0) {\n"
+                 "            breakReason = AGXW_DISPLAY_WORKER_BREAK_PENDING_PRESENT;\n        }\n")
+FILL = ("    status = AgxwStandardSnapshotFillLocked(\n"
+        "        Adapter, View->Allocation, Length, target_slot);\n")
+# The reviewer's three mutants, applied to the code under test; each must fail a case.
+QUEUE_PENDING = ("        (InterlockedCompareExchange(\n"
+                 "             &Adapter->DisplayPendingPresent.InUse, 0, 0) == 0 &&\n"
+                 "         AgxwDisplayHasReadyFlip(Adapter));\n")
+MUTANTS = [
+    # The refill takes a slot that is NOT retired: in steady state that is the one on screen.
+    ('copy-into-current', [(RETIRED, "        if (retired != 0u) {\n            continue;\n        }\n"
+                                     "        /* Before the first present both are retired: take the older. */\n")]),
+    # The worker runs while a present is pending and refills that present's own slot.
+    ('copy-into-pending', [(QUEUE_PENDING, "        AgxwDisplayHasReadyFlip(Adapter);\n"),
+                           (PENDING_BREAK, "        }\n"),
+                           (PENDING_SKIP, PENDING_SKIP.replace("{\n            continue;\n        }",
+                                                                "{\n            target = surface;\n"
+                                                                "            target_slot = slot;\n"
+                                                                "            break;\n        }"))]),
+    # The slot is presented without the copy (the stale bytes the DCP must catch).
+    ('present-without-copy', [(FILL, "    status = STATUS_SUCCESS;\n")]),
+]
+CASES = ['fresh-each-present', 'record-counts', 'hold-both-busy', 'first-into-slot0', 'quiesce-race', 'stuck-swap']
 
 
 def pin(p):
@@ -68,7 +96,15 @@ def main():
         where = o / label
         exe, cmds = build_kmd.build(where, rev)
         runs[label] = {'rev': rev or 'worktree', 'commands': cmds, 'cases': run_cases(exe, where)}
-    code_ok = all(c['result'] == 'PASS' for c in runs['code']['cases'].values())
+    mutants = []
+    for name, edits in MUTANTS:
+        where = o / 'mutants' / name
+        exe, _ = build_kmd.build(where, None, mutate=edits)
+        res = run_cases(exe, where)
+        killers = sorted(c for c, v in res.items() if v['result'] != 'PASS')
+        mutants.append({'name': name, 'killed': bool(killers), 'killed_by': killers})
+    runs['mutants'] = mutants
+    code_ok = all(c['result'] == 'PASS' for c in runs['code']['cases'].values()) and all(m['killed'] for m in mutants)
     fails_on_base = sorted(c for c, v in runs['base']['cases'].items() if v['result'] != 'PASS')
     assert all(pin(pathlib.Path(p)) == v for p, v in before.items()), 'an input changed during the run'
     result = {
@@ -82,7 +118,8 @@ def main():
     }
     (o / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps({'result': result['result'], 'code': result['cases_passing_on_code'],
-                      'fails_on_base': fails_on_base}))
+                      'fails_on_base': fails_on_base,
+                      'mutants': {m['name']: m['killed_by'] for m in mutants}}))
     return 0 if code_ok else 1
 
 

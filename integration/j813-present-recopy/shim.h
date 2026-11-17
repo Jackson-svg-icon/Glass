@@ -71,6 +71,18 @@ BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF r);
 void ExReleaseRundownProtection(PEX_RUNDOWN_REF r);
 void ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF r);
 void ExReInitializeRundownProtection(PEX_RUNDOWN_REF r);
+typedef struct _RTL_BITMAP { ULONG SizeOfBitMap; PULONG Buffer; } RTL_BITMAP, *PRTL_BITMAP;
+#define PLUGPLAY_REGKEY_DRIVER 2
+#define KEY_SET_VALUE 0x0002u
+#define KEY_READ 0x20019u
+#define KEY_WRITE 0x20006u
+#define REG_BINARY 3u
+#define REG_DWORD 4u
+void RtlInitUnicodeString(PUNICODE_STRING s, PCWSTR text);
+NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT pdo, ULONG which, ACCESS_MASK access, PHANDLE key);
+NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type, PVOID data, ULONG size);
+NTSTATUS ZwFlushKey(HANDLE key);
+NTSTATUS ZwClose(HANDLE h);
 /* DXGK (d3dkmddi.h values; only the members the display bodies use). */
 typedef struct { UINT Width, Height, Pitch; int ColorFormat; PHYSICAL_ADDRESS PhysicAddress; ULONG TargetId, AcpiId; }
     DXGK_DISPLAY_INFORMATION, *PDXGK_DISPLAY_INFORMATION;
