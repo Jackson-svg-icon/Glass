@@ -23,9 +23,12 @@ embedded claim statics, AppleDisplayJ813EmbeddedRemoveBegin/Complete,
 AppleDisplayRemoveDeviceCommon, AppleDisplayLibraryRemoveEmbedded,
 AppleDisplayLibrarySetJ813ResourceInventory, AppleDisplaySetPowerState;
 AppleDisplayJ813SessionPlatform.c AppleDisplayJ813OwnerActive and
-AppleDisplayJ813OwnerSetPanelPower; the cores agxw_lifecycle.c and
-agxw_tdr_policy.c. The preflight is mirrored in e2e.c; its mirrored lines are
-pinned here (source checks). OS, firmware, DCP session and every G14 hardware
+AppleDisplayJ813OwnerSetPanelPower; AppleDisplayJ813Core.c's window table and
+asi_j813_resources_validate; AppleAgxWddmJ813.c AgxwJ813UnifiedPreflight with
+its identity, parameter and RAM-overlap helpers; the cores agxw_lifecycle.c,
+agxw_tdr_policy.c, agxw_j813_resources.c, agxw_j813_admission.c and
+agxw_j813_noprod.c. AgxwStartDevice's FULL dispatch is mirrored; its lines
+are pinned here (source checks). OS, firmware, DCP session and every G14 hardware
 entry are modelled; each G14 entry counts as a hardware touch.
 
 Writes, in --out (create-only): run/ (e2e.inc, build.log, workflow.log,
@@ -51,6 +54,7 @@ FILES = {"AppleAgxWddm.c": KM / "AppleAgxWddm.c", "AppleAgxWddm.h": KM / "AppleA
          "AppleAgxWddmG17.c": KM / "AppleAgxWddmG17.c",
          "AppleAgxWddmJ813.c": KM / "AppleAgxWddmJ813.c",
          "AppleDisplay.c": DISP / "AppleDisplay.c",
+         "AppleDisplayJ813Core.c": DISP / "AppleDisplayJ813Core.c",
          "AppleDisplayJ813SessionPlatform.c": DISP / "AppleDisplayJ813SessionPlatform.c",
          "agxw_g17_boot.c": CORE / "agxw_g17_boot.c"}
 
@@ -69,7 +73,7 @@ MUTANTS = {
     "m1_widened_to_preflight": (
         "AppleAgxWddm.c", GUARD,
         "if (adapter->J813UnifiedResourcesReady && adapter->Lifecycle.epoch == 0u)",
-        ["boot157_unarmed_then_armed", "boundary_armed_blocker_refused"]),
+        ["boot157_unarmed_then_armed", "boundary_armed_admission_refused"]),
     # M1: keyed on the owner predicate (set before the arm, :1394).
     "m1_keyed_on_owner_predicate": (
         "AppleAgxWddm.c", GUARD,
@@ -89,10 +93,18 @@ MUTANTS = {
     "m1_arm_stuck_not_counted": (
         "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK)\n",
         "if (NT_SUCCESS(status))\n", ["failed_start_remove_arm_stuck"]),
+    # M1: the record's key not volatile (could survive a reboot).
+    "m1_record_not_volatile": (
+        "AppleAgxWddm.c", "REG_OPTION_VOLATILE, &disposition)))", "REG_OPTION_NON_VOLATILE, &disposition)))",
+        ["boot157_unarmed_then_armed", "boundary_armed_admission_refused"]),
+    # M1: the kept failed start does not pin the image.
+    "m1_pin_missing": (
+        "AppleAgxWddm.c", "        AgxwJ813PinImageUntilReboot();\n        return STATUS_PNP_REBOOT_REQUIRED;",
+        "        return STATUS_PNP_REBOOT_REQUIRED;", FAILED_START),
     # M1: Remove's record for the runner not written.
     "m1_record_missing": (
         "AppleAgxWddm.c", "        AgxwJ813WriteRemoveRecord(adapter);\n", "        (VOID)0;\n",
-        ["boot157_unarmed_then_armed", "boundary_armed_blocker_refused",
+        ["boot157_unarmed_then_armed", "boundary_armed_admission_refused",
          "before_arm_remove_profile_failure", "before_arm_remove_arm_gone_at_consumption"]),
     # M2: a quiesce whose PMGR consistency test always fails is the deliberate
     # VIDEO_TDR_FAILURE bugcheck.
@@ -148,12 +160,20 @@ def extract(src):
     parts += ["/* AppleDisplay.c */"]
     i = d.index("static PAPPLE_DISPLAY_DEVICE AppleDisplayJ813EmbeddedDevice;")
     parts += [d[i:d.index("};\n", i) + 3]]
+    core = src["AppleDisplayJ813Core.c"]
+    w = core.index("static const struct asi_j813_range j813_windows")
+    parts += ["/* AppleDisplayJ813Core.c */", core[w:core.index("};\n", w) + 3],
+              fn(core, "asi_j813_resources_validate"), "/* AppleDisplay.c */"]
     parts += [fn(d, n) for n in ("AppleDisplayJ813EmbeddedRemoveBegin",
                                  "AppleDisplayJ813EmbeddedRemoveComplete",
                                  "AppleDisplayRemoveDeviceCommon",
                                  "AppleDisplayLibraryRemoveEmbedded",
                                  "AppleDisplayLibrarySetJ813ResourceInventory",
                                  "AppleDisplaySetPowerState")]
+    parts += ["/* AppleAgxWddmJ813.c */"]
+    parts += [fn(src["AppleAgxWddmJ813.c"], n) for n in ("AgxwJ813ReadParameter", "AgxwJ813RamOverlap",
+                                                        "AgxwJ813UnifiedIdentity",
+                                                        "AgxwJ813UnifiedPreflight")]
     bt = src["agxw_g17_boot.c"]
     parts += ["/* agxw_g17_boot.c */"] + [mac(bt, n) for n in ("BACKSTOP", "STOP_WAIT_US",
                                                                "STOP_STEP_US")]
@@ -165,9 +185,12 @@ def extract(src):
               fn(g, "AgxwG17ConsumeUnifiedArm")]
     parts += ["/* AppleAgxWddm.c */"]
     if re.search(r"(?m)^static VOID AgxwJ813WriteRemoveRecord\(", k):
-        parts += [fn(k, "AgxwJ813WriteRemoveRecord")]
+        i = k.index("#define AGXW_J813_REMOVE_KEY")
+        parts += [k[i:k.index("\n", k.index("\n", i) + 1) + 1], fn(k, "AgxwJ813WriteRemoveRecord")]
     else:  # the tree before M1
         parts += ["static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER a) { (void)a; }"]
+    if re.search(r"(?m)^static VOID AgxwJ813PinImageUntilReboot\(", k):
+        parts += [fn(k, "AgxwJ813PinImageUntilReboot")]
     parts += [fn(k, n) for n in ("AgxwAddDevice", "AgxwLifecycleHasRetainedOwnership",
                                  "AgxwLifecycleRecordStartFailure", "AgxwFinalizePnpRetainedStop",
                                  "AgxwJ813StartFailedAfterArm", "AgxwG17BackendStart",
@@ -228,10 +251,12 @@ def build_and_run(src, out):
     cmd = [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
            "-Wno-unused-parameter", "-Wno-unused-but-set-variable", "-Wno-unused-variable",
            "-Wno-unused-label", "-fsanitize=address,undefined", "-g",
-           "-DAPPLE_DISPLAY_J813_SESSION=1", "-I" + str(CORE), "-I" + str(out), "-I" + str(H),
+           "-DAPPLE_DISPLAY_J813_SESSION=1", "-I" + str(CORE), "-I" + str(DISP), "-I" + str(out),
+           "-I" + str(H),
            "-I" + str(R / "drivers/AppleAgxGpu/cores/agx-uat-core"),
            "-o", str(out / "workflow"), str(H / "e2e.c"), str(CORE / "agxw_lifecycle.c"),
-           str(CORE / "agxw_tdr_policy.c")]
+           str(CORE / "agxw_tdr_policy.c"), str(CORE / "agxw_j813_resources.c"),
+           str(CORE / "agxw_j813_admission.c"), str(CORE / "agxw_j813_noprod.c")]
     p = subprocess.run(cmd, capture_output=True, text=True)
     (out / "build.log").write_text(p.stdout + p.stderr)
     if p.returncode != 0:
@@ -265,6 +290,9 @@ def main():
     inputs = list(FILES.values()) + [
         CORE / "agxw_g17_boot.h", CORE / "agxw_lifecycle.c", CORE / "agxw_lifecycle.h",
         CORE / "agxw_tdr_policy.c", CORE / "agxw_tdr_policy.h", CORE / "agxw_kmd_wait.h",
+        CORE / "agxw_j813_resources.c", CORE / "agxw_j813_resources.h",
+        CORE / "agxw_j813_admission.c", CORE / "agxw_j813_admission.h",
+        CORE / "agxw_j813_noprod.c", CORE / "agxw_j813_noprod.h", DISP / "AppleDisplayJ813Core.h",
         H / "e2e.c", H / "run.py", H / "README.md"]
     before = {str(p.relative_to(R)): pin(p) for p in inputs}
     result = build_and_run(src, out / "run")
@@ -307,7 +335,10 @@ def main():
         "inputs": before, "command": result.get("command"), "hardware_qualified": False,
         "limits": ["OS, firmware, DCP session and G14 hardware entries are modelled; every "
                    "G14 ASC/RTKit/PMGR/DCP-RTKit entry counts as a hardware touch.",
-                   "The preflight is mirrored (its lines are pinned in source_checks), not run.",
+                   "AgxwStartDevice's three-line FULL dispatch is mirrored (pinned in "
+                   "source_checks); the preflight itself is actual, fed a modelled 16-entry "
+                   "translated resource list built from the agxw_g17_boot.h and "
+                   "AppleDisplayJ813Core.h constants.",
                    "The owner's swaps (asi_j813_session_blank / present_scanout) are recorded "
                    "at asi_j813_owner_panel_power, not run.",
                    "That PnP removes the device after a failed start and the restart runs "

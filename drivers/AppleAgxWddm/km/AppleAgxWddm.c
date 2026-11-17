@@ -2758,10 +2758,12 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
 /* M1 (FP27): the runner's proof, before it writes the arm, that RemoveDevice
  * completed for a J813 context whose preflight claimed the inventory and that
  * never consumed the arm, so the next start comes with AddDevice (a fresh
- * context) instead of reusing this one. REG_BINARY AgxwJ813UnifiedRemoveV1
- * under the driver key, beside AgxwJ813UnifiedAdmissionV1/V2; flushed. Times
- * only, no pointer: SystemTime - InterruptTime is this boot's start instant,
- * so a value left by an earlier boot is told apart. */
+ * context) instead of reusing this one. REG_BINARY AgxwJ813UnifiedRemoveV1 in
+ * a VOLATILE key under Control (as the once-per-boot start markers): it cannot
+ * survive a reboot, so its presence alone means this boot. The times are
+ * information only. No pointer. */
+#define AGXW_J813_REMOVE_KEY \
+    L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\AppleAgxWddmJ813Remove"
 static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
 {
     struct {
@@ -2770,7 +2772,9 @@ static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
         ULONGLONG interrupt_time; /* KeQueryInterruptTime, 100 ns since boot */
     } record;
     LARGE_INTEGER now;
-    UNICODE_STRING value;
+    UNICODE_STRING path, value;
+    OBJECT_ATTRIBUTES attributes;
+    ULONG disposition = 0;
     HANDLE key = NULL;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -2783,13 +2787,28 @@ static VOID AgxwJ813WriteRemoveRecord(PAGXW_ADAPTER Adapter)
     KeQuerySystemTime(&now);
     record.system_time = (ULONGLONG)now.QuadPart;
     record.interrupt_time = KeQueryInterruptTime();
-    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
-            PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
+    RtlInitUnicodeString(&path, AGXW_J813_REMOVE_KEY);
+    InitializeObjectAttributes(&attributes, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &attributes, 0, NULL,
+                                REG_OPTION_VOLATILE, &disposition)))
         return;
     RtlInitUnicodeString(&value, L"AgxwJ813UnifiedRemoveV1");
     (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &record, sizeof(record));
-    (VOID)ZwFlushKey(key);
     ZwClose(key);
+}
+
+/* M1: a kept failed start can leave driver code running: the DCP owner's
+ * service thread (AppleDisplayJ813OwnerStart, from the display start on) and
+ * a queued G17 journal work item. One extra reference on the driver object
+ * keeps the image mapped until reboot, whatever dxgkrnl does with the device
+ * after Remove. Once per boot. */
+static VOID AgxwJ813PinImageUntilReboot(VOID)
+{
+    static volatile LONG pinned;
+
+    if (AgxwDriverObject != NULL && InterlockedCompareExchange(&pinned, 1, 0) == 0)
+        ObReferenceObject(AgxwDriverObject);
 }
 
 _Use_decl_annotations_
@@ -2805,10 +2824,12 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
     /* M1 (FP27): a unified start that consumed its arm and then failed (no
      * lifecycle start ever succeeded) keeps every owner until reboot: no stop
      * stage, nothing freed, the display inventory claim kept, no register
-     * access. Same status as the retained-owner remove below. A preflight
-     * refusal never sets the flag and is removed as before. */
-    if (adapter->J813UnifiedArmConsumed && adapter->Lifecycle.epoch == 0u)
+     * access; the image is pinned. Same status as the retained-owner remove
+     * below. A preflight refusal never sets the flag and is removed as before. */
+    if (adapter->J813UnifiedArmConsumed && adapter->Lifecycle.epoch == 0u) {
+        AgxwJ813PinImageUntilReboot();
         return STATUS_PNP_REBOOT_REQUIRED;
+    }
     {
         NTSTATUS status = AgxwStopDevice(adapter);
 

@@ -7,10 +7,12 @@
  * entry: submission drain, AgxwStopGpuDevice), the retained-stop finalize,
  * Remove, SetPowerState with the DMA fail-stop quiesce, AppleDisplay's
  * SetPowerState (J813 session build), its embedded remove and the J813
- * inventory claim (file-static), and the J813 owner's active/panel-power
- * entries. Modelled here: dxgkrnl, the registry, the preflight (mirrored;
- * run.py pins the mirrored lines), the G17 firmware and DCP session, and
- * every G14 entry. A G14 ASC, RTKit, PMGR or DCP-RTKit entry increments
+ * inventory claim (file-static), the J813 owner's active/panel-power entries,
+ * and the unified preflight (AgxwJ813UnifiedPreflight with its identity,
+ * parameter read and RAM-overlap helpers, the resource core, the display
+ * range validator, the admission core and the no-producer gate's version).
+ * Modelled here: dxgkrnl (GetDeviceInformation hands the 16-entry J813 list),
+ * the registry, the G17 firmware and DCP session, and every G14 entry. A G14 ASC, RTKit, PMGR or DCP-RTKit entry increments
  * `hw_touches` and names itself in the trace.
  */
 #include <assert.h>
@@ -23,6 +25,8 @@
 #include <wchar.h>
 
 #include "agxw_contract.h"
+#include "agxw_j813_admission.h"
+#include "agxw_j813_resources.h"
 #include "agxw_g17_boot.h"
 #include "agxw_kmd_wait.h"
 #include "agxw_lifecycle.h"
@@ -44,7 +48,27 @@ typedef struct { int64_t QuadPart; } LARGE_INTEGER, PHYSICAL_ADDRESS;
 typedef struct _LIST_ENTRY { struct _LIST_ENTRY *Flink, *Blink; } LIST_ENTRY;
 typedef struct { void (*Routine)(PVOID); PVOID Parameter; } WORK_QUEUE_ITEM;
 typedef struct { int unused; } DEVICE_OBJECT, *PDEVICE_OBJECT;
-typedef struct { ULONG Size; PVOID DeviceHandle; } DXGKRNL_INTERFACE;
+typedef uint16_t USHORT;
+#define CmResourceTypeMemory 3
+typedef struct {
+    UCHAR Type, ShareDisposition;
+    USHORT Flags;
+    union { struct { LARGE_INTEGER Start; ULONG Length; } Memory; } u;
+} CM_PARTIAL_RESOURCE_DESCRIPTOR, *PCM_PARTIAL_RESOURCE_DESCRIPTOR;
+typedef struct {
+    USHORT Version, Revision;
+    ULONG Count;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[AGXW_J813_UNIFIED_RESOURCES];
+} CM_PARTIAL_RESOURCE_LIST, *PCM_PARTIAL_RESOURCE_LIST;
+typedef struct { int InterfaceType; ULONG BusNumber; CM_PARTIAL_RESOURCE_LIST PartialResourceList; }
+    CM_FULL_RESOURCE_DESCRIPTOR;
+typedef struct { ULONG Count; CM_FULL_RESOURCE_DESCRIPTOR List[1]; } CM_RESOURCE_LIST, *PCM_RESOURCE_LIST;
+typedef struct { PCM_RESOURCE_LIST TranslatedResourceList; } DXGK_DEVICE_INFO;
+typedef struct {
+    ULONG Size;
+    PVOID DeviceHandle;
+    NTSTATUS (*DxgkCbGetDeviceInformation)(PVOID DeviceHandle, DXGK_DEVICE_INFO *Info);
+} DXGKRNL_INTERFACE;
 typedef struct { ULONG unused; } DXGK_START_INFO;
 typedef struct { ULONG Width, Height, Pitch; LARGE_INTEGER PhysicAddress; } DXGK_DISPLAY_INFORMATION,
     *PDXGK_DISPLAY_INFORMATION;
@@ -165,9 +189,6 @@ static void KeBugCheckEx(ULONG code, ULONG_PTR a, ULONG_PTR b, ULONG_PTR c, ULON
 #define APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS 0x10u
 #define APPLE_DISPLAY_POOL_TAG 9
 #define ASI_DISP_OK 0
-#define ASI_J813_RESOURCE_COUNT 4
-#define ASI_J813_OK 0
-struct asi_j813_range { uint64_t base, size; };
 struct apple_display_runtime_telemetry_v1 { int32_t last_brightness_status; uint32_t sampled; };
 typedef struct APPLE_DISPLAY_DEVICE {
     BOOLEAN Started, ScanoutQuiescing, DcpTakeoverActive, BrightnessInterfaceEnabled;
@@ -226,8 +247,6 @@ static NTSTATUS AppleDisplayDcpPlatformRelease(void *p)
 static void AppleDisplayQuiesceChildConnect(PAPPLE_DISPLAY_DEVICE d) { (void)d; }
 static void AppleDisplayUnmapFrameBuffer(PAPPLE_DISPLAY_DEVICE d) { (void)d; }
 static BOOLEAN AppleDisplayReleaseAsyncOwner(PAPPLE_DISPLAY_DEVICE d) { (void)d; return TRUE; }
-static int asi_j813_resources_validate(const struct asi_j813_range *m, SIZE_T n, int f, struct asi_j813_range *o)
-{ (void)f; if (n != ASI_J813_RESOURCE_COUNT) return -1; memcpy(o, m, sizeof(*o) * n); return ASI_J813_OK; }
 
 /* The J813 owner (AppleDisplayJ813SessionPlatform.c): its run record and
  * session are modelled; AppleDisplayJ813OwnerActive/SetPanelPower are actual.
@@ -306,6 +325,7 @@ typedef struct _AGXW_ADAPTER {
     struct agxw_lifecycle_state Lifecycle;
     struct agxw_adapter_identity Identity;
     APPLE_DISPLAY_DEVICE Display;
+    struct agxw_j813_inventory J813UnifiedResources;
     BOOLEAN DisplayInitialized, DisplayStarted, J813UnifiedResourcesReady, J813NoGpuProducer;
     BOOLEAN J813UnifiedArmConsumed;
     BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted, G17PrimaryWriteContract;
@@ -363,13 +383,97 @@ static void ExFreePoolWithTag(PVOID p, ULONG tag)
 
 /* ---- the registry: the driver key's values and the arms --------------------------- */
 typedef PVOID HANDLE;
-typedef uint16_t USHORT;
+typedef wchar_t WCHAR;
 typedef struct { USHORT Length, MaximumLength; const wchar_t *Buffer; } UNICODE_STRING;
+typedef struct { HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; } OBJECT_ATTRIBUTES;
+#define InitializeObjectAttributes(p, n, a, r, s) \
+    ((p)->ObjectName = (n), (p)->Attributes = (a), (p)->RootDirectory = (r), (void)(s))
+typedef struct { ULONG TitleIndex, Type, DataLength; UCHAR Data[1]; } KEY_VALUE_PARTIAL_INFORMATION,
+    *PKEY_VALUE_PARTIAL_INFORMATION;
+typedef struct { LARGE_INTEGER BaseAddress, NumberOfBytes; } PHYSICAL_MEMORY_RANGE, *PPHYSICAL_MEMORY_RANGE;
+#define UNALIGNED
 #define PLUGPLAY_REGKEY_DRIVER 2
+#define KEY_READ 0x20019
 #define KEY_WRITE 0x20006
+#define KEY_QUERY_VALUE 0x1
+#define OBJ_KERNEL_HANDLE 0x200
+#define OBJ_CASE_INSENSITIVE 0x40
+#define REG_DWORD 4
 #define REG_BINARY 3
-static int driver_key_handle;
-static struct { int writes; wchar_t name[64]; uint8_t data[64]; ULONG bytes; } remove_record;
+#define KeyValuePartialInformation 2
+#define DevicePropertyHardwareID 1
+#define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034)
+#define KEY_SET_VALUE 0x2
+#define REG_OPTION_NON_VOLATILE 0
+#define REG_OPTION_VOLATILE 1
+#define REG_CREATED_NEW_KEY 1
+#define REG_OPENED_EXISTING_KEY 2
+static int driver_key_handle, parameters_key_handle, remove_key_handle;
+static int remove_key_volatile, remove_key_creates;
+static NTSTATUS ZwCreateKey(HANDLE *k, ULONG access, OBJECT_ATTRIBUTES *o, ULONG title, PVOID cls,
+                            ULONG options, ULONG *disposition)
+{
+    (void)access, (void)title, (void)cls;
+    if (o->RootDirectory != NULL ||
+        wcscmp(o->ObjectName->Buffer,
+               L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\AppleAgxWddmJ813Remove") != 0)
+        return STATUS_INVALID_PARAMETER;
+    remove_key_creates++;
+    remove_key_volatile = options == REG_OPTION_VOLATILE;
+    *disposition = remove_key_creates == 1 ? REG_CREATED_NEW_KEY : REG_OPENED_EXISTING_KEY;
+    *k = &remove_key_handle;
+    return STATUS_SUCCESS;
+}
+/* The driver object and its references: one extra reference keeps the image. */
+static int driver_object_refs;
+static DEVICE_OBJECT driver_object_storage;
+static PVOID AgxwDriverObject = &driver_object_storage;
+#define ObReferenceObject(o) ((void)(o), driver_object_refs++)
+static ULONG reg_unified_arm, reg_dcp_session_arm;
+static unsigned v1_writes, get_info_calls;
+static ULONG v1_blocked;
+static LONG v1_status;
+static BOOLEAN RtlEqualUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b, BOOLEAN ci)
+{ (void)ci; return a->Length == b->Length && wcsncmp(a->Buffer, b->Buffer, a->Length / sizeof(wchar_t)) == 0; }
+static NTSTATUS IoGetDeviceProperty(PDEVICE_OBJECT p, int which, ULONG cap, PVOID out, ULONG *bytes)
+{   /* the unified device's hardware IDs: ACPI\AURA8171 */
+    static const WCHAR ids[] = L"ACPI\\AURA8171\0";
+    (void)p, (void)which;
+    *bytes = sizeof(ids);
+    if (cap < sizeof(ids)) return STATUS_INSUFFICIENT_RESOURCES;
+    memcpy(out, ids, sizeof(ids));
+    return STATUS_SUCCESS;
+}
+static int AgxwReadStartMode(PDEVICE_OBJECT p) { (void)p; return 2; /* AGXW_START_MODE_FULL */ }
+static BOOLEAN AgxwReadDriverKeyDword(PDEVICE_OBJECT p, const wchar_t *name, ULONG *v)
+{
+    (void)p;
+    if (wcscmp(name, L"AgxwJ813UnifiedArm") != 0 || reg_unified_arm == 0) return FALSE;
+    *v = reg_unified_arm;
+    return TRUE;
+}
+static NTSTATUS ZwOpenKey(HANDLE *k, ULONG access, OBJECT_ATTRIBUTES *o)
+{ (void)access; if (wcscmp(o->ObjectName->Buffer, L"Parameters") != 0) return STATUS_OBJECT_NAME_NOT_FOUND; *k = &parameters_key_handle; return STATUS_SUCCESS; }
+static NTSTATUS ZwQueryValueKey(HANDLE k, UNICODE_STRING *n, int cls, PVOID out, ULONG cap, ULONG *bytes)
+{
+    PKEY_VALUE_PARTIAL_INFORMATION i = out;
+    (void)cls;
+    if (k != &parameters_key_handle || wcscmp(n->Buffer, L"J813DcpSessionArm") != 0 || reg_dcp_session_arm == 0)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    *bytes = (ULONG)(offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG));
+    if (cap < *bytes) return STATUS_INSUFFICIENT_RESOURCES;
+    i->Type = REG_DWORD, i->DataLength = sizeof(ULONG);
+    memcpy(i->Data, &reg_dcp_session_arm, sizeof(ULONG));
+    return STATUS_SUCCESS;
+}
+static PPHYSICAL_MEMORY_RANGE MmGetPhysicalMemoryRanges(void)
+{   /* OS RAM, away from the G17 memory ranges; zero-terminated */
+    PPHYSICAL_MEMORY_RANGE r = calloc(2, sizeof(*r));
+    r[0].BaseAddress.QuadPart = 0x800000000ll, r[0].NumberOfBytes.QuadPart = 0x200000000ll;
+    return r;
+}
+static void ExFreePool(PVOID p) { free(p); }
+static struct { int writes, in_volatile_key; wchar_t name[64]; uint8_t data[64]; ULONG bytes; } remove_record;
 static void RtlInitUnicodeString(UNICODE_STRING *u, const wchar_t *s)
 { u->Buffer = s; u->Length = u->MaximumLength = (USHORT)(wcslen(s) * sizeof(wchar_t)); }
 static NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT p, ULONG which, ULONG access, HANDLE *key)
@@ -377,9 +481,16 @@ static NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT p, ULONG which, ULONG acc
 static NTSTATUS ZwSetValueKey(HANDLE k, UNICODE_STRING *n, ULONG t, ULONG type, PVOID d, ULONG bytes)
 {
     (void)k, (void)t;
+    if (type == REG_BINARY && wcscmp(n->Buffer, L"AgxwJ813UnifiedAdmissionV1") == 0 && bytes >= 20) {
+        v1_writes++;
+        memcpy(&v1_blocked, (uint8_t *)d + 12, 4);
+        memcpy(&v1_status, (uint8_t *)d + 16, 4);
+        event("REG:AdmissionV1");
+    }
     if (type == REG_BINARY && wcscmp(n->Buffer, L"AgxwJ813UnifiedRemoveV1") == 0 &&
         bytes <= sizeof(remove_record.data)) {
         remove_record.writes++;
+        remove_record.in_volatile_key = k == &remove_key_handle && remove_key_volatile;
         wcsncpy(remove_record.name, n->Buffer, 63);
         memcpy(remove_record.data, d, bytes);
         remove_record.bytes = bytes;
@@ -389,9 +500,9 @@ static NTSTATUS ZwSetValueKey(HANDLE k, UNICODE_STRING *n, ULONG t, ULONG type, 
 }
 static NTSTATUS ZwFlushKey(HANDLE k) { (void)k; return STATUS_SUCCESS; }
 static NTSTATUS ZwClose(HANDLE k) { (void)k; return STATUS_SUCCESS; }
-static ULONG reg_unified_arm, reg_dcp_session_arm;
 static int arm_stuck, arm_reads, arm_deletes, dcp_arm_deletes;
-#define J813_UNIFIED_ARM_VALUE 0x4a313355u
+#define J813_UNIFIED_ARM_VALUE AGXW_J813_UNIFIED_ARM
+#define J813_DCP_SESSION_ARM_VALUE 0x44313344u /* an accepted session arm (agxw_j813_admission.c) */
 static void AgxwJ813DeleteDcpArms(PAGXW_ADAPTER a) { (void)a; dcp_arm_deletes++; reg_dcp_session_arm = 0; event("dcp-arms-deleted"); }
 /* AppleAgxWddmG17.c AgxwG17ConsumeStartArm, modelled below the include. */
 static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expected);
@@ -575,41 +686,58 @@ static NTSTATUS AgxwG17ConsumeStartArm(PAGXW_ADAPTER a, PCWSTR name, ULONG expec
     return STATUS_SUCCESS;
 }
 
-/* ---- the preflight, mirrored (AppleAgxWddmJ813.c AgxwJ813UnifiedPreflight) --------
- * run.py pins the mirrored source: the top refusal (five fields), the
- * inventory claim through AppleDisplayLibrarySetJ813ResourceInventory (actual,
- * above), J813UnifiedResourcesReady = TRUE on the claim, the arms only read,
- * J813NoGpuProducer = TRUE only when admitted, STATUS_NOT_SUPPORTED otherwise. */
-static int blockers_admitted = 1;
+/* ---- the preflight: actual (AgxwJ813UnifiedPreflight) ----------------------------
+ * dxgkrnl's GetDeviceInformation hands the unified device's 16 translated
+ * memory resources in the contract order: the G17 SGX and two wrappers, the
+ * six G17 memory ranges (cacheable), the seven DCP windows by role. */
+static CM_RESOURCE_LIST j813_resources;
+static void build_resources(void)
+{
+    static const uint64_t base[AGXW_J813_UNIFIED_RESOURCES] = {
+        AGXW_G17_SGX_BASE, AGXW_G17_GFX_WRAPPER_BASE, AGXW_G17_GFX1_WRAPPER_BASE,
+        0x20000000000ull, 0x20000100000ull, 0x20000200000ull, 0x20000300000ull,
+        0x20000400000ull, 0x20000600000ull,
+        ASI_J813_DISP_0_BASE, ASI_J813_DISP_1_BASE, ASI_J813_DISP0_DART_BASE,
+        ASI_J813_DCP_DART_BASE, ASI_J813_DISP_2_BASE, ASI_J813_DISP_3_BASE, ASI_J813_DISP_4_BASE };
+    static const uint64_t size[AGXW_J813_UNIFIED_RESOURCES] = {
+        AGXW_G17_SGX_SIZE, AGXW_G17_WRAPPER_SIZE, AGXW_G17_WRAPPER_SIZE,
+        0x4000, 0x4000, AGXW_G17_PAGETABLES_MIN, 0x4000, AGXW_G17_DATA_SIZE_GFX,
+        AGXW_G17_DATA_SIZE_GFX1,
+        ASI_J813_DISP_0_LENGTH, ASI_J813_DISP_1_LENGTH, ASI_J813_DISP0_DART_LENGTH,
+        ASI_J813_DCP_DART_LENGTH, ASI_J813_DISP_2_LENGTH, ASI_J813_DISP_3_LENGTH,
+        ASI_J813_DISP_4_LENGTH };
+    PCM_PARTIAL_RESOURCE_LIST l = &j813_resources.List[0].PartialResourceList;
+    memset(&j813_resources, 0, sizeof(j813_resources));
+    j813_resources.Count = 1;
+    l->Count = AGXW_J813_UNIFIED_RESOURCES;
+    for (unsigned i = 0; i < AGXW_J813_UNIFIED_RESOURCES; i++) {
+        l->PartialDescriptors[i].Type = CmResourceTypeMemory;
+        l->PartialDescriptors[i].Flags = i >= 3 && i < 9 ? AGXW_J813_MEMORY_CACHEABLE : 0;
+        l->PartialDescriptors[i].u.Memory.Start.QuadPart = (int64_t)base[i];
+        l->PartialDescriptors[i].u.Memory.Length = (ULONG)size[i];
+    }
+}
+static NTSTATUS get_device_information(PVOID handle, DXGK_DEVICE_INFO *info)
+{
+    (void)handle;
+    get_info_calls++;
+    info->TranslatedResourceList = &j813_resources;
+    return STATUS_SUCCESS;
+}
 static NTSTATUS preflight(PAGXW_ADAPTER a)
 {
-    static const struct asi_j813_range display[ASI_J813_RESOURCE_COUNT] = {
-        { 0x2a0000000ull, 0x4000 }, { 0x2a1000000ull, 0x4000 }, { 0x2a2000000ull, 0x4000 },
-        { 0x2a3000000ull, 0x4000 } };
-    NTSTATUS status;
+    DXGKRNL_INTERFACE i = { sizeof(i), a, get_device_information };
+    BOOLEAN handled = FALSE;
+    NTSTATUS s;
     event("PREFLIGHT");
-    if (a->J813UnifiedResourcesReady || a->Started || a->HardwarePrepared || a->FirmwareBooted ||
-        a->G17Session != NULL) {
-        event("preflight-refused-top");
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-    status = AppleDisplayLibrarySetJ813ResourceInventory(&a->Display, display, ASI_J813_RESOURCE_COUNT);
-    if (NT_SUCCESS(status))
-        a->J813UnifiedResourcesReady = TRUE;
-    else
-        event(status == STATUS_DEVICE_BUSY ? "inventory-busy" : "inventory-refused");
-    if (NT_SUCCESS(status) && reg_unified_arm == J813_UNIFIED_ARM_VALUE && reg_dcp_session_arm != 0 &&
-        blockers_admitted) {
-        a->J813NoGpuProducer = TRUE;
-        return STATUS_SUCCESS;
-    }
-    event("preflight-refused");
-    return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
+    s = AgxwJ813UnifiedPreflight(a, &i, &handled);
+    check(handled, "the preflight handles the unified identity");
+    return s;
 }
 /* AgxwStartDevice's FULL dispatch (AppleAgxWddm.c, the J813 identity). */
 static NTSTATUS start_device(PAGXW_ADAPTER a)
 {
-    DXGKRNL_INTERFACE i = { sizeof(i), a };
+    DXGKRNL_INTERFACE i = { sizeof(i), a, get_device_information };
     DXGK_START_INFO s = { 0 };
     ULONG ns = 99, nc = 99;
     NTSTATUS st = preflight(a);
@@ -624,16 +752,17 @@ static PAGXW_ADAPTER add_device(void)
     check(NT_SUCCESS(s) && ctx != NULL, "AddDevice succeeds");
     return (PAGXW_ADAPTER)ctx;
 }
-/* AgxwJ813UnifiedRemoveV1: written once, 'J13R' v1, 32 bytes, claim released,
- * SystemTime - InterruptTime = this boot's start; after the display remove
- * released the claim and before the context is freed. */
+/* AgxwJ813UnifiedRemoveV1: written once, in the VOLATILE key
+ * HKLM\SYSTEM\CurrentControlSet\Control\AppleAgxWddmJ813Remove, 'J13R' v1,
+ * 32 bytes, claim released, the two times (information); after the display
+ * remove released the claim and before the context is freed. */
 static int remove_record_ok(void)
 {
     struct { ULONG magic, version, bytes, claim; ULONGLONG st, it; } r;
     const char *reg = strstr(events, "REG:AgxwJ813UnifiedRemoveV1");
     const char *fin = strstr(events, "REMOVE:flip-finalize"), *fr = strstr(events, "FREE:adapter");
-    if (remove_record.writes != 1 || remove_record.bytes != sizeof(r) || !reg || !fin || !fr ||
-        !(fin < reg && reg < fr))
+    if (remove_record.writes != 1 || !remove_record.in_volatile_key || remove_record.bytes != sizeof(r) ||
+        !reg || !fin || !fr || !(fin < reg && reg < fr))
         return 0;
     memcpy(&r, remove_record.data, sizeof(r));
     return r.magic == 0x5233314au && r.version == 1u && r.bytes == 32u && r.claim == 1u &&
@@ -645,8 +774,10 @@ static void reset_world(void)
 {
     clear_trace();
     case_checks = case_failures = 0;
-    fail_stage = 0, start_marker_claimed = 0, owner_external_on_flip = 1, blockers_admitted = 1;
-    reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = 0x4a313344u;
+    fail_stage = 0, start_marker_claimed = 0, owner_external_on_flip = 1;
+    reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = J813_DCP_SESSION_ARM_VALUE;
+    v1_writes = get_info_calls = 0, v1_blocked = 0, v1_status = 0;
+    build_resources();
     arm_stuck = arm_reads = arm_deletes = dcp_arm_deletes = 0;
     cpu_writes = display_stops = swaps = hw_touches = bugchecks = 0;
     stall_us = 0, wake_promote = -1;
@@ -655,6 +786,7 @@ static void reset_world(void)
     vticks = 0, clock100 = 1000000u;
     J813sOwner = NULL;
     memset(&remove_record, 0, sizeof(remove_record));
+    remove_key_creates = remove_key_volatile = 0;
     /* a fresh boot: the display core's file-statics start free */
     AppleDisplayJ813EmbeddedDevice = NULL;
     AppleDisplayJ813EmbeddedClaimed = 0;
@@ -792,10 +924,12 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
     char extra[512];
     reset_world();
     if (!first_armed) reg_unified_arm = 0, reg_dcp_session_arm = 0;
-    blockers_admitted = first_admitted;
+    if (!first_admitted) reg_dcp_session_arm = 0; /* armed, the admission refuses (DCP arm) */
     a = add_device();
     s1 = start_device(a);
-    check(s1 == STATUS_NOT_SUPPORTED, "the boot-time start is refused at the preflight");
+    check(s1 == STATUS_NOT_SUPPORTED && get_info_calls == 1 && v1_writes == 1 && v1_blocked == 7u &&
+              v1_status == 0,
+          "the boot-time start is refused by the admission (V1 blocked 7, resources admitted)");
     check(a->J813UnifiedResourcesReady && AppleDisplayJ813EmbeddedDevice == &a->Display &&
               AppleDisplayJ813EmbeddedClaimed == 1,
           "the refused preflight holds the inventory claim (the display core's file-statics)");
@@ -817,8 +951,7 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
           "the runner's proof: AgxwJ813UnifiedRemoveV1 written once, after the claim release, "
           "before the free, stamped with this boot's start");
     /* The runner now writes the arm, then restarts the device. */
-    reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = 0x4a313344u;
-    blockers_admitted = 1;
+    reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = J813_DCP_SESSION_ARM_VALUE;
     clear_trace();
     b = add_device();
     check(b != NULL && !b->J813UnifiedResourcesReady && !b->J813UnifiedArmConsumed &&
@@ -828,8 +961,9 @@ static void armed_boot_flow(const char *dir, const char *name, int first_armed, 
     s2 = start_device(b);
     check(s2 == STATUS_SUCCESS && b->Started && AppleDisplayJ813EmbeddedDevice == &b->Display,
           "the armed start claims the inventory and starts");
-    check(!has("preflight-refused-top") && !has("inventory-busy"),
-          "no BUSY: neither the context's flags nor the static claim refuse it");
+    check(get_info_calls == 2 && v1_writes == 2 && v1_blocked == 0u && v1_status == 0,
+          "no refusal: past the top of the preflight, the claim succeeded, admitted (V1 blocked 0)");
+    check(driver_object_refs == 0, "no image pin on this path");
     check(remove_record.writes == 1, "the armed start writes no Remove record");
     snprintf(extra, sizeof(extra),
              "\"first_status\":%d,\"remove_status\":%d,\"armed_status\":%d,\"armed_arm_consumed\":%d",
@@ -848,11 +982,12 @@ static void same_context_restart(const char *dir)
     reg_unified_arm = 0, reg_dcp_session_arm = 0;
     a = add_device();
     s1 = start_device(a);
-    reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = 0x4a313344u;
+    reg_unified_arm = J813_UNIFIED_ARM_VALUE, reg_dcp_session_arm = J813_DCP_SESSION_ARM_VALUE;
     clear_trace();
     s2 = start_device(a);
-    check(s1 == STATUS_NOT_SUPPORTED && s2 == STATUS_INVALID_DEVICE_STATE && has("preflight-refused-top"),
-          "a same-context restart is refused at the top of the preflight");
+    check(s1 == STATUS_NOT_SUPPORTED && s2 == STATUS_INVALID_DEVICE_STATE && get_info_calls == 1 &&
+              v1_writes == 1,
+          "a same-context restart is refused at the top of the preflight (no device query, no record)");
     check(arm_reads == 0 && reg_unified_arm == J813_UNIFIED_ARM_VALUE && hw_touches == 0,
           "fail-safe: the arm is not consumed; no hardware");
     check(remove_record.writes == 0,
@@ -891,6 +1026,7 @@ static void failed_start_remove(const char *dir)
               "the inventory claim is kept until reboot");
         check(hw_touches == 0 && cpu_writes == 0, "no hardware is touched");
         check(remove_record.writes == 0, "no Remove record");
+        check(driver_object_refs == 1, "the image is pinned (one driver-object reference per boot)");
         snprintf(name, sizeof(name), "failed_start_remove_%s", st[i].name);
         snprintf(extra, sizeof(extra), "\"start_status\":%d,\"remove_status\":%d,\"lifecycle_phase\":%u",
                  (int)s, (int)r, freed_adapter.freed ? freed_adapter.phase : a->Lifecycle.phase);
@@ -957,7 +1093,7 @@ int main(int argc, char **argv)
     shutdown_d3_owner_busy(argv[1]);
     monitor_off_on(argv[1]);
     armed_boot_flow(argv[1], "boot157_unarmed_then_armed", 0, 1);
-    armed_boot_flow(argv[1], "boundary_armed_blocker_refused", 1, 0);
+    armed_boot_flow(argv[1], "boundary_armed_admission_refused", 1, 0);
     same_context_restart(argv[1]);
     failed_start_remove(argv[1]);
     before_arm_remove(argv[1]);

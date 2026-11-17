@@ -19,7 +19,7 @@ Cases:
   not promote deferred presents (PanelPowered is FALSE on J813).
   `monitor_off_on_control_no_external`: the same without the external
   scanout held blanks and restores (the BUSY guard is what stops it above).
-- `boot157_unarmed_then_armed`, `boundary_armed_blocker_refused`: the
+- `boot157_unarmed_then_armed`, `boundary_armed_admission_refused`: the
   armed-boot flow with the real Remove and AddDevice: refused boot-time start,
   Remove (Stop's G14 entry on a never-started adapter, the claim released),
   the arm, AddDevice, the armed start with no BUSY.
