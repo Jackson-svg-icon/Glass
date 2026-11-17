@@ -29,10 +29,13 @@ def main():
         p=mu/'Platform/MacBookAir2026Pkg/AcpiTables'/f'{name}.asl';bind(p)
         run(['/opt/homebrew/bin/iasl','-p',str(out/name),str(p)],name);amls.append(str(out/(name+'.aml')))
     compiled=[]
-    for name in ['AuraG17GpuDevice','AuraJ813DisplayDevice']:
+    # Merged Mu (codex/j813-mu-quiet-unified): selection by the /chosen marker.
+    for name in ['AuraG17GpuDevice','AuraJ813DisplayDevice','AuraJ813UnifiedDisplay']:
         p=mu/'Silicon/Apple/AppleSiliconPkg/Drivers/AcpiPlatformDxe'/f'{name}.c';bind(p)
         text=re.sub(r'^#include[^\n]*\n','',p.read_text(),flags=re.M)
         q=out/f'{name}.c';q.write_text('#include "shim.h"\n'+text);compiled.append(str(q))
+    h=mu/'Silicon/Apple/AppleSiliconPkg/Drivers/AcpiPlatformDxe/AuraJ813UnifiedDisplay.h';bind(h)
+    assert '#define AURA_J813_UNIFIED_DISPLAY_MARKER  "aura,windows-unified-display-v1"' in h.read_text(),'marker name drift'
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmJ813.c';bind(p)
     q=out/'kmd.c';q.write_text('#include "shim.h"\n'+re.sub(r'^#include[^\n]*\n','',p.read_text(),flags=re.M));compiled.append(str(q))
     p=R/'drivers/AppleAgxWddm/km/AppleAgxWddmG17.c';bind(p);g=p.read_text()
@@ -63,7 +66,7 @@ def main():
         for name in d.read_text().replace('\\\n',' ').split()[1:]:
             p=pathlib.Path(name)
             if p.is_file():bind(p)
-    cases=['legacy','unified','missing-dcp','wrong-chip','reserved-ram','reserved-overlap','reserved-wrap','data-size','driver-extra','driver-irq','driver-flags','driver-dcp','driver-reorder','driver-ram','driver-overlap','duplicate-owner']
+    cases=['legacy','marker-length','marker-value','unified','missing-dcp','wrong-chip','reserved-ram','reserved-overlap','reserved-wrap','data-size','driver-extra','driver-irq','driver-flags','driver-dcp','driver-reorder','driver-ram','driver-overlap','duplicate-owner']
     results=[json.loads(run([str(out/'e2e'),*amls,c],c)) for c in cases]
     # The shipping ABI stays closed: the actual preflight always fails Start;
     # source inspection guards accidental legacy G17R startup changes.

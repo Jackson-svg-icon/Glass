@@ -7,7 +7,17 @@ static uint64_t base[6]={0x20000000000ULL,0x20000100000ULL,0x20000200000ULL,
                          0x20000300000ULL,0x20000400000ULL,0x20000600000ULL};
 static uint64_t size[6]={0x4000,0x4000,0x44000,0x4000,0x134000,0x130000};
 static const char *names[]={"gfx-handoff","gpu-region","gfx-shared-region","gfx-shared-l2-region","gfx-data","gfx1-data"};
-bool PcdAppleG17GpuProbe=true,PcdAppleJ813DisplayDevice=true,PcdAppleJ813UnifiedDisplay;
+bool PcdAppleG17GpuProbe=true,PcdAppleJ813DisplayDevice=true,PcdAppleJ813UnifiedDisplay=true; /* allow gate */
+/* /chosen marker aura,windows-unified-display-v1: 0 absent, 1 exactly 4 bytes LE 1,
+ * 2 wrong length (3 bytes), 3 wrong value (2). */
+static int marker_mode=1;static unsigned marker_warnings,marker_reads;
+static uint8_t marker_bytes[4];struct aura_dt_node{int chosen;};static struct aura_dt_node chosen_node={1};
+dt_node_t *dt_get(const char*n){return !strcmp(n,"/chosen")?&chosen_node:NULL;}
+void *dt_prop(dt_node_t*node,const char*k,size_t*n){
+ if(node!=&chosen_node||strcmp(k,"aura,windows-unified-display-v1")||marker_mode==0)return NULL;
+ marker_reads++;uint32_t v=marker_mode==3?2u:1u;memcpy(marker_bytes,&v,4);*n=marker_mode==2?3u:4u;return marker_bytes;}
+void aura_debug(unsigned level,const char*fmt,...){
+ if((level&DEBUG_WARN)&&!strncmp(fmt,"Aura display: unified marker",28))marker_warnings++;}
 static int map(UINTN*n,EFI_GCD_MEMORY_SPACE_DESCRIPTOR**p){*n=1;*p=calloc(1,sizeof(**p));(*p)->GcdMemoryType=EfiGcdMemoryTypeSystemMemory;(*p)->BaseAddress=ram_overlap?base[0]:0x30000000000ULL;(*p)->Length=0x10000;return 0;}
 static EFI_DXE_SERVICES ds={map};EFI_DXE_SERVICES *gDS=&ds;
 const void *dt_get_prop(const char *node,const char *name,size_t*n){
@@ -39,14 +49,19 @@ static struct asi_j813_range AppleDisplayJ813EmbeddedMemory[ASI_J813_RESOURCE_CO
 static uint8_t *load(const char*p,size_t*n){FILE*f=fopen(p,"rb");assert(f);fseek(f,0,SEEK_END);*n=ftell(f);rewind(f);uint8_t*b=malloc(*n);assert(fread(b,1,*n,f)==*n);fclose(f);return b;}
 static bool admitted(uint8_t*b,size_t n){return AppleG17GpuTableAdmitted((void*)b,n)&&AppleJ813DisplayTableAdmitted((void*)b,n);}
 static void descriptors(uint8_t*b,size_t n){resources.Count=1;resources.List[0].PartialResourceList.Count=0;for(size_t i=36;i+46<=n;i++)if(b[i]==0x8a&&b[i+1]==0x2b&&b[i+2]==0&&b[i+3]==0){unsigned x=resources.List[0].PartialResourceList.Count++;assert(x<17);CM_PARTIAL_RESOURCE_DESCRIPTOR*d=&resources.List[0].PartialResourceList.PartialDescriptors[x];d->Type=CmResourceTypeMemory;memcpy(&d->u.Memory.Start.QuadPart,b+i+14,8);uint64_t len;memcpy(&len,b+i+38,8);assert(len<=UINT32_MAX);d->u.Memory.Length=len;d->Flags=((b[i+5]>>1)&3)==1?0x20:0;i+=45;}}
-int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i=0;i<3;i++)t[i]=load(argv[i+1],n+i);const char*c=argv[4];PcdAppleJ813UnifiedDisplay=strcmp(c,"legacy")!=0;
+int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i=0;i<3;i++)t[i]=load(argv[i+1],n+i);const char*c=argv[4];
+ marker_mode=!strcmp(c,"legacy")?0:!strcmp(c,"marker-length")?2:!strcmp(c,"marker-value")?3:1;
+ const bool legacy=marker_mode!=1;
  if(!strcmp(c,"missing-dcp"))missing=true;if(!strcmp(c,"wrong-chip"))chip++;
  if(!strcmp(c,"reserved-ram"))ram_overlap=true;if(!strcmp(c,"reserved-overlap"))base[1]=base[0];
  if(!strcmp(c,"reserved-wrap"))base[0]=UINT64_MAX-0x3fff;
  if(!strcmp(c,"data-size"))size[4]+=0x4000;
  bool a[3];for(int i=0;i<3;i++)a[i]=admitted(t[i],n[i]);
  bool malformed=!strcmp(c,"missing-dcp")||!strcmp(c,"wrong-chip")||!strcmp(c,"reserved-ram")||!strcmp(c,"reserved-overlap")||!strcmp(c,"reserved-wrap")||!strcmp(c,"data-size");
- if(!PcdAppleJ813UnifiedDisplay){assert(a[0]&&a[1]&&!a[2]);}
+ /* Selection is latched: every table admission above read the marker once. */
+ assert(marker_reads==(marker_mode==0?0u:1u));
+ assert(marker_warnings==(marker_mode>=2?1u:0u));
+ if(legacy){assert(a[0]&&a[1]&&!a[2]);}
  else if(malformed){assert(!a[0]&&!a[1]&&!a[2]);}
  else {assert(!a[0]&&!a[1]&&a[2]);descriptors(t[2],n[2]);assert(resources.List[0].PartialResourceList.Count==16);
  CM_PARTIAL_RESOURCE_DESCRIPTOR*d=resources.List[0].PartialResourceList.PartialDescriptors;
@@ -92,5 +107,5 @@ int main(int argc,char**argv){assert(argc==5);size_t n[3];uint8_t*t[3];for(int i
 
  if(!strcmp(c,"duplicate-owner")){AGXW_ADAPTER other={.PhysicalDeviceObject=(void*)2};r=AgxwJ813UnifiedPreflight(&other,&dx,&handled);assert(r==STATUS_INVALID_DEVICE_STATE&&!other.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display);}}
  }
- printf("{\"case\":\"%s\",\"result\":\"PASS\",\"published\":[%d,%d,%d],\"dxgk_queries\":%u,\"adapter_started\":false,\"hardware\":false}\n",c,a[0],a[1],a[2],get_info);
+ printf("{\"case\":\"%s\",\"result\":\"PASS\",\"marker\":%d,\"marker_warnings\":%u,\"published\":[%d,%d,%d],\"dxgk_queries\":%u,\"adapter_started\":false,\"hardware\":false}\n",c,marker_mode,marker_warnings,a[0],a[1],a[2],get_info);
  for(int i=0;i<3;i++)free(t[i]);return 0;}

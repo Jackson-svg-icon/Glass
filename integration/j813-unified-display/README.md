@@ -41,8 +41,20 @@ source-backed recursion bounds (17/9/4 frames including rejecting leaves),
 
 ```
 python3 -B integration/j813-unified-display/run.py \
-  --mu /Users/mcruz/.codex/worktrees/j813-unified-display-mu/mu \
+  --mu /Volumes/Untitled/aurora-silicon/j813-worktrees/j813-mu-unified \
   --out build/unified-display/e2e-NEW
+```
+
+Since 2026-11-17 `--mu` names the merged tree (codex/j813-mu-quiet-unified).
+There the unified device is chosen by the host's `/chosen` property
+`aura,windows-unified-display-v1` (exactly 4 bytes, little-endian 1, latched),
+and `PcdAppleJ813UnifiedDisplay` is only the allow gate. The workflow compiles
+AuraJ813UnifiedDisplay.c with a modeled `dt_get`/`dt_prop` and keeps the PCD
+true. Cases `legacy` (marker absent), `marker-length` and `marker-value` (one
+warning) must publish AURA8170+AURA8180 and withhold AURA8171; every other case
+sets the marker and must publish only AURA8171.
+
+```
 python3 -B integration/j813-unified-display/build.py \
   --out build/unified-display/native-NEW
 ```

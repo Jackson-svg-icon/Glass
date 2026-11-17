@@ -21,7 +21,14 @@
 #define VOID void
 #define TRUE true
 #define FALSE false
-#define DEBUG(x) ((void)0)
+/* Firmware log lines are recorded (level and format only) so cases can count
+ * the selection warning the merged Mu tree prints (7ad68eb..1fdd86d). */
+#define DEBUG_INIT 0x00000001u
+#define DEBUG_WARN 0x00000002u
+#define DEBUG_INFO 0x00000040u
+#define DEBUG_ERROR 0x80000000u
+void aura_debug(unsigned level,const char*fmt,...);
+#define DEBUG(x) aura_debug x
 #define EFI_ERROR(x) ((x)!=0)
 #define SIGNATURE_32(a,b,c,d) ((uint32_t)(a)|((uint32_t)(b)<<8)|((uint32_t)(c)<<16)|((uint32_t)(d)<<24))
 typedef bool BOOLEAN; typedef BOOLEAN *PBOOLEAN;
@@ -39,6 +46,14 @@ extern bool PcdAppleG17GpuProbe,PcdAppleJ813DisplayDevice,PcdAppleJ813UnifiedDis
 #define CompareMem memcmp
 #define FreePool free
 const void *dt_get_prop(const char*,const char*,size_t*);
+/* Merged tree: the unified device is chosen by the host's /chosen marker
+ * aura,windows-unified-display-v1 (AuraJ813UnifiedDisplay.c); the PCD only
+ * allows it. */
+#define AURA_J813_UNIFIED_DISPLAY_MARKER "aura,windows-unified-display-v1" /* run.py checks the Mu header */
+typedef struct aura_dt_node dt_node_t;
+dt_node_t *dt_get(const char*);
+void *dt_prop(dt_node_t*,const char*,size_t*);
+BOOLEAN AppleJ813UnifiedDisplaySelected(VOID);
 int AsciiSPrint(char*,size_t,const char*,...);
 BOOLEAN AppleG17GpuTableAdmitted(EFI_ACPI_DESCRIPTION_HEADER*,UINTN);
 BOOLEAN AppleJ813DisplayTableAdmitted(const EFI_ACPI_DESCRIPTION_HEADER*,UINTN);
