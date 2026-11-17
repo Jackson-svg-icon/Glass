@@ -57,13 +57,17 @@ KMD_FUNCS = ['AgxwDisplayCapsMatchBackend', 'AgxwDisplayDereferenceV3', 'AgxwDis
              'AgxwDisplayReserveCompletionSlot', 'AgxwDisplayTakeNextCompletion', 'AgxwDisplayReleaseCompletionSlot',
              'AgxwDisplayRecordCompletionMismatch', 'AgxwDisplayPublishLatchedMpoState', 'AgxwDisplayPresentCompletion',
              'AgxwDisplayDrainOneCompletion', 'AgxwDisplayResyncFallbackScanout', 'AgxwDisplayVsyncCanNotify',
-             'AgxwDisplayVsyncWorker', 'AgxwDisplayVsyncTimerCallback', 'AgxwStartDisplayFlip', 'AgxwGetScanLine']
+             'AgxwDisplayVsyncWorker', 'AgxwDisplayVsyncTimerCallback', 'AgxwStartDisplayFlip', 'AgxwGetScanLine',
+             'AgxwDisplayMapSnapshotSlots']
+# Fix (b) (b0a477d): the unified flip start maps the two snapshot slots; absent from the old-ref flip start.
+OPTIONAL_FUNCS = {'AgxwDisplayMapSnapshotSlots'}
 CONSTS = ['AGXW_FLIP_POISON_RESET', 'AGXW_FLIP_POISON_STOP', 'AGXW_FLIP_POISON_NO_SLOT', 'AGXW_FLIP_POISON_UNCORRELATED',
           'AGXW_FLIP_POISON_INCOMPAT', 'AGXW_FLIP_POISON_NOT_COMPLETED', 'AGXW_FLIP_POISON_OTHER',
           'AGXW_DISPLAY_START_DETAIL_CADENCE', 'AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED',
           'AGXW_DISPLAY_PUBLICATION_CLOSED', 'AGXW_DISPLAY_PUBLICATION_COUNT_MASK', 'AGXW_DISPLAY_NATIVE_PAGE_SIZE',
           'AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS', 'AGXW_DISPLAY_RESYNC_ENABLED', 'AGXW_DISPLAY_RESYNC_VSYNC_DIVISOR',
           'AGXW_DISPLAY_SCANOUT_SURFACE_COUNT', 'AGXW_DISPLAY_COMPLETION_SLOT_COUNT', 'AGXW_DISPLAY_FLIP_READY',
+          'AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT',
           'AGXW_DISPLAY_SCANOUT_OFFLINE', 'AGXW_DISPLAY_SCANOUT_UNAVAILABLE', 'AGXW_DISPLAY_SCANOUT_DIRECT_V3',
           'AGXW_DISPLAY_SCANOUT_POISONED', 'AGXW_DISPLAY_MPO_NONE', 'AGXW_DISPLAY_MPO_BASE', 'AGXW_DISPLAY_MPO3',
           'AGXW_ADMISSION_DISPLAY_START', 'AGXW_POOL_TAG']
@@ -76,7 +80,8 @@ def generate(o, disp, hdr):
     s = hdr.index('typedef struct _AGXW_ADAPTER {')
     st = re.sub(r'/\*.*?\*/', '', hdr[s:hdr.index('} AGXW_ADAPTER, *PAGXW_ADAPTER;', s)], flags=re.S)
     stmts = [x.strip() for x in st.split(';')]
-    bodies = {n: body(disp, n) for n in KMD_FUNCS}
+    bodies = {n: body(disp, n) for n in KMD_FUNCS
+              if n not in OPTIONAL_FUNCS or ('NTSTATUS ' + n + '(') in disp}
     fields = set()
     for b in bodies.values():
         fields |= set(re.findall(r'[Aa]dapter->(\w+)', b))
@@ -101,7 +106,7 @@ def generate(o, disp, hdr):
                  'static VOID AgxwDisplayVsyncTimerCallback(PEX_TIMER, PVOID);\n'
                  'static VOID AgxwDisplayVsyncWorker(PVOID);\n'
                  'static BOOLEAN AgxwDisplayNotifyMpo3PresentId(PAGXW_ADAPTER, ULONG64);')
-    for n in sorted(KMD_FUNCS, key=lambda n: disp.index(bodies[n])):
+    for n in sorted(bodies, key=lambda n: disp.index(bodies[n])):
         parts.append(bodies[n])
     (o / 'cadence-kmd.inc').write_text('\n\n'.join(parts) + '\n')
     return sorted(fields)

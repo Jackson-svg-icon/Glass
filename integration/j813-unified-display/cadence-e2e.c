@@ -102,7 +102,8 @@ typedef struct {
     struct { UINT ValidPhysicalAdapterMask : 1; } Flags;
 } DXGKARGCB_NOTIFY_INTERRUPT_DATA;
 typedef struct { UINT VidPnTargetId; BOOLEAN InVerticalBlank; UINT ScanLine; } DXGKARG_GETSCANLINE;
-typedef struct _AGXW_DISPLAY_PHYSICAL_REFERENCE { uint64_t Page; PVOID Mdl; } AGXW_DISPLAY_PHYSICAL_REFERENCE,
+/* The driver's field names (AppleAgxWddm.h); the flip start's slot maps fill them (fix b). */
+typedef struct _AGXW_DISPLAY_PHYSICAL_REFERENCE { uint64_t PhysicalAddress; PVOID Allocation; uint64_t Generation; SIZE_T AperturePage; PVOID Record; uint8_t Fallback, Retained; } AGXW_DISPLAY_PHYSICAL_REFERENCE,
     *PAGXW_DISPLAY_PHYSICAL_REFERENCE;
 typedef struct {
     HANDLE DeviceHandle;
@@ -152,6 +153,19 @@ static NTSTATUS AgxwSynchronizeDxgkInterrupt(struct _AGXW_ADAPTER *a, PKSYNCHRON
 { (void)a; (void)n; *ret = r(c); return STATUS_SUCCESS; }
 static VOID ExQueueWorkItem(WORK_QUEUE_ITEM *item, int queue);
 static NTSTATUS AppleDisplayLibraryQueryInterface(APPLE_DISPLAY_DEVICE *d, QUERY_INTERFACE *q);
+/* Fix (b) (b0a477d): the unified flip start maps the two snapshot slots. Memory.c's slot
+ * reservation is modelled: 1040 pages per slot at fixed fake physical addresses. */
+#define D3DDDIFMT_X8R8G8B8 22
+static NTSTATUS AgxwStandardSnapshotSlotPages(struct _AGXW_ADAPTER *a, SIZE_T length, ULONG slot, uint64_t *pages,
+                                              SIZE_T capacity, SIZE_T *count)
+{
+    SIZE_T n = (length + 16383u) / 16384u;
+    (void)a;
+    if (n > capacity) return STATUS_INVALID_PARAMETER;
+    for (SIZE_T i = 0; i < n; i++) pages[i] = UINT64_C(0x800000000) + ((uint64_t)slot << 32) + i * 16384u;
+    *count = n;
+    return STATUS_SUCCESS;
+}
 
 #include "cadence-kmd.inc"
 
@@ -175,7 +189,7 @@ static NTSTATUS dcp_caps(PVOID c, struct apple_display_scanout_caps_v3 *o)
 }
 static NTSTATUS dcp_map(PVOID c, const uint64_t *p, uint32_t n, uint32_t w, uint32_t h, uint32_t s, uint32_t f,
                         APPLE_DISPLAY_SCANOUT_HANDLE *oh, uint64_t *od)
-{ (void)c; (void)p; (void)n; (void)w; (void)h; (void)s; (void)f; (void)oh; (void)od; m.maps++; return STATUS_UNSUCCESSFUL; }
+{ (void)c; (void)p; (void)n; (void)w; (void)h; (void)s; (void)f; m.maps++; *oh = (APPLE_DISPLAY_SCANOUT_HANDLE)(uintptr_t)m.maps; *od = 0; return STATUS_SUCCESS; }
 static NTSTATUS dcp_present(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h, uint32_t *id) { (void)c; (void)h; (void)id; m.presents++; return STATUS_UNSUCCESSFUL; }
 static NTSTATUS dcp_unmap(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h) { (void)c; (void)h; m.unmaps++; return STATUS_UNSUCCESSFUL; }
 static NTSTATUS dcp_register(PVOID c, APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK cb, PVOID ctx)
@@ -263,6 +277,8 @@ static NTSTATUS start_case(const char *name, int unified, uint32_t period, uint3
         check(m.timers == 1 && a->DisplayVsyncPeriod100ns == (LONG)period, "the nominal timer is armed with this period");
         check(!unified || (m.queries == 1 && m.registers == 1 && a->DisplayScanoutMode == AGXW_DISPLAY_SCANOUT_DIRECT_V3),
               "unified owner: v3 interface queried, D590 completion registered, direct v3 scanout");
+        check(!unified || (m.maps == 2 && m.presents == 0 && m.unmaps == 0),
+              "unified owner: the two snapshot slots mapped once at the start, nothing presented (fix b)");
         check(m.traces == 0, "no cadence refusal recorded");
     } else {
         check(st == STATUS_GRAPHICS_INVALID_FREQUENCY, "fp21: the start fails closed with STATUS_GRAPHICS_INVALID_FREQUENCY");
@@ -394,6 +410,7 @@ static PAGXW_ADAPTER started_owner(void)
 {
     PAGXW_ADAPTER a = fresh(TRUE, 166667u, 60000u, 60u);
     if (AgxwStartDisplayFlip(a) != STATUS_SUCCESS) { fprintf(stderr, "FAIL setup: start\n"); exit(4); }
+    m.maps = 0; /* the start's two slot maps (fix b); the FP22 ticks must map nothing */
     a->Started = TRUE; a->DisplayStarted = TRUE; a->DisplayFlipPoisoned = 0;
     a->DisplayVsyncEnabled = 1; a->DisplayVsyncLegacyEnabled = 1;  /* dxgkrnl enabled CRTC_VSYNC */
     a->DisplayFlipDisplayedAddress = C1; a->DisplayFlipDisplayedAddressValid = 1;
