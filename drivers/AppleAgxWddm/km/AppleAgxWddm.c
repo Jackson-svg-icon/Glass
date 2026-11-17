@@ -2740,11 +2740,22 @@ static BOOLEAN AgxwJ813KeepContext(const AGXW_ADAPTER *Adapter)
  *   finds vsync disabled and DisplayStarted clear (AgxwDisplayVsyncCanNotify).
  * - the display's child-connect timer (QueryChildStatus): its DPC calls
  *   DxgkCbIndicateChildStatus. Cancelled and run down.
+ * - the present-completion callback registered at the flip start: the owner
+ *   thread's D590 delivery reaches AgxwDisplayPresentCompletion ->
+ *   DxgkCbQueueDpc, gated on nothing here. Unregistered as AgxwQuiesceDisplay-
+ *   Flip does; for J813 that is AppleDisplayJ813ScanoutRegister, software only
+ *   and serialized with delivery, so none is in flight once it returns.
+ * - on a Remove exit (WaitVsyncWorker), a vsync worker that already passed its
+ *   gate holds DisplayVsyncRundown across DxgkCbNotifyInterrupt: the timer is
+ *   deleted with wait and the rundown waited, as AgxwFinalizeDisplayFlip does.
+ *   A Stop exit leaves that wait to Remove (Remove always precedes Unload).
  * Left running: the DCP owner's service thread (no DxgkCb; the image and the
  * PDO are pinned at the arm's consumption) and a queued G17 journal work item
  * (registry only). PASSIVE. Idempotent. */
-static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter)
+static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVsyncWorker)
 {
+    PEX_TIMER vsyncTimer;
+
     (VOID)InterlockedExchange(&Adapter->SubmitStopping, 1);
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
@@ -2761,7 +2772,22 @@ static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncMpo2Enabled, 0);
     if (Adapter->DisplayVsyncTimer != NULL)
         (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
+    if (WaitVsyncWorker) {
+        vsyncTimer = Adapter->DisplayVsyncTimer;
+        Adapter->DisplayVsyncTimer = NULL;
+        if (vsyncTimer != NULL)
+            (VOID)ExDeleteTimer(vsyncTimer, TRUE, TRUE, NULL);
+        if (InterlockedCompareExchange(&Adapter->DisplayVsyncRundownCompleted, 1, 0) == 0)
+            ExWaitForRundownProtectionRelease(&Adapter->DisplayVsyncRundown);
+    }
     AppleDisplayLibraryQuiesceChildConnect(&Adapter->Display);
+    if (InterlockedExchange(&Adapter->DisplayScanoutCallbackRegistered, 0) != 0 &&
+        !NT_SUCCESS(Adapter->DisplayScanoutInterface.RegisterPresentCompletion(
+            Adapter->DisplayScanoutInterface.InterfaceHeader.Context, NULL, NULL))) {
+        /* Still registered: recorded; the context stays kept. */
+        (VOID)InterlockedExchange(&Adapter->DisplayScanoutCallbackRegistered, 1);
+        (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
+    }
     if (!AgxwCompletionCancelDeferred(Adapter))
         (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
 }
@@ -2774,7 +2800,7 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
 
     /* M1 (ruling 4): a kept context is stopped by software only. */
     if (adapter != NULL && AgxwJ813KeepContext(adapter)) {
-        AgxwJ813KeepAndCancelCallbacks(adapter);
+        AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);
         return STATUS_SUCCESS;
     }
     if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL) {
@@ -2782,7 +2808,7 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
         if (!NT_SUCCESS(status)) {
             /* M1 (ruling 7): a unified stop that failed at any stage keeps
              * the context; no failing status from Stop. */
-            AgxwJ813KeepAndCancelCallbacks(adapter);
+            AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);
             return STATUS_SUCCESS;
         }
         return status;
@@ -2881,7 +2907,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
      * not established). A preflight refusal never sets the flag and is
      * removed as before. */
     if (AgxwJ813KeepContext(adapter)) {
-        AgxwJ813KeepAndCancelCallbacks(adapter);
+        AgxwJ813KeepAndCancelCallbacks(adapter, TRUE);
         return STATUS_SUCCESS;
     }
     {
@@ -2896,7 +2922,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
      * STATUS_SUCCESS (M1 rulings 2, 7): no failing status from Remove; the
      * kept context gets the same software-only cancel. */
     if (AgxwIsJ813UnifiedOwner(adapter) && adapter->G17Session != NULL) {
-        AgxwJ813KeepAndCancelCallbacks(adapter);
+        AgxwJ813KeepAndCancelCallbacks(adapter, TRUE);
         return STATUS_SUCCESS;
     }
     {
@@ -4276,6 +4302,10 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
     NTSTATUS displayStatus;
     NTSTATUS transitionEndStatus;
 
+    /* M1: a kept context is never touched again, D3 or D0 (shutdown after a
+     * kept failure must not reach the fail-stop quiesce or its bugcheck). */
+    if (adapter != NULL && adapter->J813UnifiedKept)
+        return STATUS_SUCCESS;
     /* A lower adapter D-state is different from the embedded display child's
      * panel power policy: firmware must not be left able to DMA while the
      * platform gates GPX/AFR/GFX. Until retained-state wake is implemented,
@@ -5176,10 +5206,13 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
 
 /* M1 (ruling 11): what DxgkDdiStopDeviceAndReleasePostDisplayOwnership returns
  * for a kept context. A failing status touches nothing and fills no
- * DisplayInfo; the WDK header (dispmprt.h) states no fallback, and fallback to
- * DxgkDdiStopDevice after a failing status is from the documentation as
- * recalled, not verified locally; first measured on hardware. A success status
- * here would run the software-only cancel and still fill no DisplayInfo. */
+ * DisplayInfo; the WDK header (dispmprt.h) states no fallback. Our boots: on
+ * boots 79-88 dxgkrnl called this DDI on the render adapter (FAILURE-MODEL
+ * A2); the code then (35653a4:4777-4780) returned STATUS_NOT_SUPPORTED, and A5
+ * records Stop, Remove and Unload following on boots 84 and 86, which
+ * survived. That status is inferred from the code; it was not logged. A
+ * success status here would run the software-only cancel and still fill no
+ * DisplayInfo. */
 #define AGXW_J813_KEPT_RELEASE_POST_STATUS STATUS_NOT_SUPPORTED
 
 _Use_decl_annotations_
@@ -5198,7 +5231,7 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
      * DisplayInfo; the plain StopDevice that follows keeps it (ruling 4). */
     if (AgxwJ813KeepContext(adapter)) {
         if (NT_SUCCESS(AGXW_J813_KEPT_RELEASE_POST_STATUS))
-            AgxwJ813KeepAndCancelCallbacks(adapter);
+            AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);
         return AGXW_J813_KEPT_RELEASE_POST_STATUS;
     }
     /* Validate before the first destructive action.  A successful return

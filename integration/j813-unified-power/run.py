@@ -84,7 +84,7 @@ MUTANTS = {
     # Stop and, without a G17 session, the ordinary teardown.
     "m1_guard_removed": (
         "AppleAgxWddm.c",
-        "    if (AgxwJ813KeepContext(adapter)) {\n        AgxwJ813KeepAndCancelCallbacks(adapter);\n"
+        "    if (AgxwJ813KeepContext(adapter)) {\n        AgxwJ813KeepAndCancelCallbacks(adapter, TRUE);\n"
         "        return STATUS_SUCCESS;\n    }\n    {\n        NTSTATUS status = AgxwStopDevice(adapter);",
         "    {\n        NTSTATUS status = AgxwStopDevice(adapter);",
         ["failed_start_remove_arm_stuck", "failed_start_remove_marker", "failed_start_remove_pool"]),
@@ -98,13 +98,13 @@ MUTANTS = {
         "AppleAgxWddm.c",
         "    /* M1 (ruling 4): a kept context is stopped by software only. */\n"
         "    if (adapter != NULL && AgxwJ813KeepContext(adapter)) {\n"
-        "        AgxwJ813KeepAndCancelCallbacks(adapter);\n        return STATUS_SUCCESS;\n    }\n",
+        "        AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);\n        return STATUS_SUCCESS;\n    }\n",
         "", A5),
     # Ruling 5: a timer left armed after a kept exit (the vsync ExTimer).
     "m1_timer_left_armed": (
         "AppleAgxWddm.c",
         "    if (Adapter->DisplayVsyncTimer != NULL)\n        (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);\n",
-        "", A5 + ["stop_stage1_busy_keeps_pin"]),
+        "", A5),
     # Ruling 5: the condition ignores the commit.
     "m1_ignores_commit": (
         "AppleAgxWddm.c", "    if (NT_SUCCESS(status))\n        AgxwJ813NoteShown(adapter);\n", "",
@@ -116,9 +116,25 @@ MUTANTS = {
     # Ruling 7: a kept exit (a unified stop failed at stage 1) returns its failing status.
     "m1_kept_exit_failing_status": (
         "AppleAgxWddm.c",
-        "            AgxwJ813KeepAndCancelCallbacks(adapter);\n            return STATUS_SUCCESS;\n        }\n        return status;",
-        "            AgxwJ813KeepAndCancelCallbacks(adapter);\n            return status;\n        }\n        return status;",
+        "            AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);\n            return STATUS_SUCCESS;\n        }\n        return status;",
+        "            AgxwJ813KeepAndCancelCallbacks(adapter, FALSE);\n            return status;\n        }\n        return status;",
         ["stop_stage1_busy_keeps_pin"]),
+    # Reviewer fix 1: the present-completion callback left registered on a kept exit.
+    "m1_present_callback_left": (
+        "AppleAgxWddm.c",
+        "    if (InterlockedExchange(&Adapter->DisplayScanoutCallbackRegistered, 0) != 0 &&\n",
+        "    if (0 &&\n", ["kept_present_pending_d590"]),
+    # Reviewer fix 2: the vsync worker not waited on the Remove exit.
+    "m1_vsync_worker_not_waited": (
+        "AppleAgxWddm.c",
+        "            ExWaitForRundownProtectionRelease(&Adapter->DisplayVsyncRundown);\n    }\n"
+        "    AppleDisplayLibraryQuiesceChildConnect",
+        "            (VOID)0;\n    }\n    AppleDisplayLibraryQuiesceChildConnect",
+        ["kept_vsync_worker_in_flight"]),
+    # Reviewer fix 3: SetPowerState on a kept context not guarded.
+    "m1_power_on_kept": (
+        "AppleAgxWddm.c", "    if (adapter != NULL && adapter->J813UnifiedKept)\n        return STATUS_SUCCESS;\n",
+        "", ["kept_set_power_state"]),
     # M1: the flag set on every consumption result, NOT_ARMED included.
     "m1_flag_on_not_armed": (
         "AppleAgxWddmG17.c", "if (NT_SUCCESS(status) || status == AGXW_G17_STATUS_ARM_STUCK) {\n",

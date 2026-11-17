@@ -331,6 +331,12 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayVsyncEnabled, DisplayVsyncLegacyEnabled, DisplayVsyncMpoEnabled,
         DisplayVsyncMpo2Enabled;
     PVOID DisplayVsyncTimer;
+    volatile LONG DisplayScanoutCallbackRegistered, DisplayVsyncRundownCompleted;
+    int DisplayVsyncRundown; /* EX_RUNDOWN_REF */
+    struct {
+        NTSTATUS (*RegisterPresentCompletion)(PVOID Context, PVOID Callback, PVOID CallbackContext);
+        struct { PVOID Context; } InterfaceHeader;
+    } DisplayScanoutInterface;
     BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted, G17PrimaryWriteContract;
     BOOLEAN PnpRetainedStop, PowerDomainsAcquired, AscCpuStarted, RtkitInitialized,
         InitdataPublished;
@@ -370,6 +376,31 @@ typedef struct { int unused; } DXGKARG_COMMITVIDPN, DXGKARG_PRESENT, DXGKARG_SET
  * display's child-connect timer (QueryChildStatus). */
 static int poll_armed, sched_armed, vsync_armed, child_armed, dpc_flushes;
 static int vsync_timer_object;
+typedef PVOID PEX_TIMER;
+/* The present-completion callback the flip start registers: the DCP owner
+ * thread's D590 delivery reaches DxgkCbQueueDpc while it is registered. A
+ * vsync worker past its gate calls DxgkCbNotifyInterrupt when it runs; the
+ * rundown wait lets it finish first. */
+static int present_cb_registered, d590_dxgkcb, vsync_worker_past_gate, notify_after_remove;
+static NTSTATUS register_present_completion(PVOID ctx, PVOID cb, PVOID cbctx)
+{
+    (void)ctx;
+    if (cb == NULL && cbctx == NULL) {
+        present_cb_registered = 0;
+        event("UNREGISTER:present-completion");
+    }
+    return STATUS_SUCCESS;
+}
+static void deliver_d590(void)
+{ if (present_cb_registered) { d590_dxgkcb++; event("DXGKCB:QueueDpc-from-D590"); } }
+static BOOLEAN ExDeleteTimer(PVOID t, BOOLEAN cancel, BOOLEAN wait, PVOID p)
+{ (void)cancel, (void)wait, (void)p; if (t == &vsync_timer_object) vsync_armed = 0; event("DELETE:vsync-timer"); return TRUE; }
+static void ExWaitForRundownProtectionRelease(int *r)
+{
+    (void)r;
+    if (vsync_worker_past_gate) { vsync_worker_past_gate = 0; event("vsync-worker-notified-before-return"); }
+    event("WAIT:vsync-rundown");
+}
 
 /* ---- pool: the adapter's last state is kept when it is freed ---------------------- */
 static struct {
@@ -598,12 +629,15 @@ static void AgxwWriteAdmissionTrace(PAGXW_ADAPTER a, int b, ULONG c, NTSTATUS d,
 static NTSTATUS AgxwStartDisplayFlip(PAGXW_ADAPTER a)
 {
     NTSTATUS s;
-    (void)a;
     s = effect(8, "flip-start");
     /* The flip start maps the primary through the scanout interface:
      * AppleDisplayJ813ScanoutMap -> asi_j813_external_acquire, active = 1. */
     if (NT_SUCCESS(s) && owner_external_on_flip)
         owner_run.External.active = 1;
+    if (NT_SUCCESS(s)) {
+        a->DisplayScanoutInterface.RegisterPresentCompletion = register_present_completion;
+        a->DisplayScanoutCallbackRegistered = 1, present_cb_registered = 1;
+    }
     return s;
 }
 static BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER a)
@@ -626,7 +660,13 @@ static void KeQuerySystemTime(LARGE_INTEGER *t) { t->QuadPart = (int64_t)(MODEL_
 static void KeDelayExecutionThread(int mode, int alert, LARGE_INTEGER *d) { (void)mode, (void)alert; clock100 += (uint64_t)(-d->QuadPart); }
 static void AgxwG17PersistKmdWaits(PAGXW_ADAPTER a) { (void)a; }
 static struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER a) { return &a->KmdWaits; }
-static NTSTATUS AgxwQuiesceDisplayFlip(PAGXW_ADAPTER a) { (void)a; return effect(10, "STOP:flip-quiesce"); }
+static NTSTATUS AgxwQuiesceDisplayFlip(PAGXW_ADAPTER a)
+{   /* on success it unregisters the present completion (Display.c:960-970) */
+    NTSTATUS s = effect(10, "STOP:flip-quiesce");
+    if (NT_SUCCESS(s) && InterlockedExchange(&a->DisplayScanoutCallbackRegistered, 0) != 0)
+        present_cb_registered = 0;
+    return s;
+}
 static BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER a) { (void)a; event("prewarm-quiesce"); return TRUE; }
 static BOOLEAN AgxwCompletionCloseDeferredForPnpSleep(PAGXW_ADAPTER a) { (void)a; event("STOP:workers-drain"); return TRUE; }
 static struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER a) { return a->G17Session; }
@@ -841,6 +881,7 @@ static void reset_world(void)
     memset(&remove_record, 0, sizeof(remove_record));
     AgxwJ813ImagePinned = 0, driver_object_refs = pdo_refs = other_refs = 0; /* a new boot */
     poll_armed = sched_armed = vsync_armed = child_armed = dpc_flushes = 0;
+    present_cb_registered = d590_dxgkcb = vsync_worker_past_gate = notify_after_remove = 0;
     remove_key_creates = remove_key_volatile = 0;
     /* a fresh boot: the display core's file-statics start free */
     AppleDisplayJ813EmbeddedDevice = NULL;
@@ -1280,6 +1321,75 @@ static void a5_after_shown(const char *dir, const char *name, int how)
     save(dir, name, NULL);
 }
 
+/* ---- reviewer's cases on commit B --------------------------------------------------- */
+/* (a) a kept exit after Shown with a present pending: its D590 is delivered
+ * after Stop and again after Remove; zero DxgkCb calls. */
+static void kept_present_pending_d590(const char *dir)
+{
+    PAGXW_ADAPTER a;
+    NTSTATUS st, r;
+    DXGKARG_COMMITVIDPN args = { 0 };
+    reset_world();
+    a = started_owner();
+    check(present_cb_registered && a->DisplayScanoutCallbackRegistered, "the flip start registered the completion");
+    (void)AgxwCommitVidPn(a, &args);
+    fail_stage = 10; /* a stuck swap: the unified stop fails at stage 1, a kept exit */
+    clear_trace();
+    st = AgxwStopDevice(a);
+    deliver_d590();
+    r = AgxwRemoveDevice(a);
+    deliver_d590();
+    AgxwUnload();
+    check(st == STATUS_SUCCESS && r == STATUS_SUCCESS && a->J813UnifiedKept, "kept, SUCCESS");
+    check(d590_dxgkcb == 0 && !present_cb_registered && has("UNREGISTER:present-completion"),
+          "the D590s after Stop and after Remove reach no DxgkCb: the completion was unregistered");
+    save(dir, "kept_present_pending_d590", NULL);
+}
+
+/* (b) a vsync worker past its gate across the exit: no NotifyInterrupt after
+ * Remove returns. */
+static void kept_vsync_worker_in_flight(const char *dir)
+{
+    PAGXW_ADAPTER a;
+    NTSTATUS st, r;
+    reset_world();
+    a = started_owner();
+    arm_callbacks(a);
+    vsync_worker_past_gate = 1;
+    clear_trace();
+    st = AgxwStopDevice(a);
+    r = AgxwRemoveDevice(a);
+    if (vsync_worker_past_gate) notify_after_remove++;
+    AgxwUnload();
+    check(st == STATUS_SUCCESS && r == STATUS_SUCCESS, "kept, SUCCESS");
+    check(notify_after_remove == 0 && has("WAIT:vsync-rundown") && has("DELETE:vsync-timer") &&
+              a->DisplayVsyncTimer == NULL,
+          "Remove deleted the timer with wait and waited the rundown: no NotifyInterrupt after it returns");
+    save(dir, "kept_vsync_worker_in_flight", NULL);
+}
+
+/* (c) SetPowerState D3 and D0 on a kept context touch nothing. */
+static void kept_set_power_state(const char *dir)
+{
+    PAGXW_ADAPTER a;
+    NTSTATUS s[4];
+    reset_world();
+    a = started_owner();
+    (void)AgxwStopDevice(a);
+    (void)AgxwRemoveDevice(a);
+    check(a->J813UnifiedKept, "kept");
+    clear_trace();
+    s[0] = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD3, PowerActionShutdown);
+    s[1] = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD3, PowerActionShutdown);
+    s[2] = AgxwSetPowerState(a, DISPLAY_ADAPTER_HW_ID, PowerDeviceD0, PowerActionNone);
+    s[3] = AgxwSetPowerState(a, APPLE_DISPLAY_CHILD_UID, PowerDeviceD0, PowerActionNone);
+    check(s[0] == STATUS_SUCCESS && s[1] == STATUS_SUCCESS && s[2] == STATUS_SUCCESS && s[3] == STATUS_SUCCESS,
+          "D3 and D0 return STATUS_SUCCESS");
+    check(used == 0 && bugchecks == 0 && hw_touches == 0 && a->PagingPoisoned == 0 && swaps == 0,
+          "nothing is touched: no quiesce, no display call, no bugcheck");
+    save(dir, "kept_set_power_state", NULL);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -1298,6 +1408,9 @@ int main(int argc, char **argv)
     a5_after_shown(argv[1], "a5_after_commit_runs_unified_stop", 0);
     a5_after_shown(argv[1], "a5_after_present_runs_unified_stop", 1);
     a5_after_shown(argv[1], "a5_after_flip_runs_unified_stop", 2);
+    kept_present_pending_d590(argv[1]);
+    kept_vsync_worker_in_flight(argv[1]);
+    kept_set_power_state(argv[1]);
     printf("{\"result\":\"%s\",\"checks\":%u,\"failures\":%u}\n", failures ? "FAIL" : "PASS", checks,
            failures);
     return failures != 0;
