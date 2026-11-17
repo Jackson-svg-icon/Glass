@@ -76,6 +76,17 @@
  * IndependentFlipExclusive, MoveFlip -- is an ownership or topology
  * transition that promises nothing about content. */
 #define AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED UINT32_C(0x00000006)
+/* Ruling 8. Not a DXGK flag: the flip slot's recorded flags carry it when the
+ * slot was filled by DxgkDdiSetVidPnSourceAddress, which refuses a NULL
+ * allocation and one it cannot reference before it reserves a slot. dxgkrnl
+ * cannot supply it (SetAddress refuses every bit outside
+ * AGXW_DISPLAY_FLIP_FLAG_MASK). The recorded flags are read only here in
+ * Display.c (the worker's copy into DisplayPendingPresentSetAddressFlags and
+ * the cookie latch); SetAddressTrace records Args->Flags.Value, not them. */
+#define AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS UINT32_C(0x40000000)
+_Static_assert((AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS &
+                AGXW_DISPLAY_FLIP_FLAG_MASK) == 0u,
+               "the SetAddress marker overlaps a DXGK flag SetAddress accepts");
 /* Flip drains: 1 ms steps, bounded by AGXW_KMD_FLIP_DRAIN_MS (5 s) on the
  * interrupt clock (stage B 3e; AgxwDisplayDrainZero). */
 #define AGXW_DISPLAY_FLIP_DRAIN_MS 1
@@ -2586,10 +2597,23 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
              *
              * The panel is still scanning out whatever the last real
              * publication put there, so the honest cookie is the one already
-             * recorded. Leave it, and leave Valid alone with it. */
+             * recorded. Leave it, and leave Valid alone with it.
+             *
+             * Ruling 8, the unified owner: dxgkrnl's mode-set address set
+             * carries ModeChange only (flags 0x01), and refusing it left the
+             * cookie 0 for good. There any SetVidPnSourceAddress present
+             * (marked FROM_SET_ADDRESS; it always names a referenced
+             * allocation) latches its primary once its D590 is here, whatever
+             * its flags; a blt re-present or plane-off is never marked and
+             * leaves the cookie on the last address set's primary. Other
+             * owners keep the flag test alone. */
             if (((ULONG)InterlockedCompareExchange(
                      &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &
-                 AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u) {
+                 AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u ||
+                (AgxwIsJ813UnifiedOwner(Adapter) &&
+                 ((ULONG)InterlockedCompareExchange(
+                      &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &
+                  AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u)) {
                 (VOID)InterlockedExchange64(
                     &Adapter->DisplayFlipDisplayedAddress,
                     Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
@@ -3864,6 +3888,12 @@ static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
     RtlZeroMemory(&slot->View, sizeof(slot->View));
     slot->PrimaryAddress.QuadPart = 0;
     slot->Generation = (ULONG64)generation;
+    /* Ruling 8, as for the blt re-present: a plane-off is not an address set,
+     * and on the unified owner it must not inherit a stale marker that would
+     * latch its zero PrimaryAddress. */
+    if (AgxwIsJ813UnifiedOwner(Adapter))
+        Adapter->DisplayFlipSlotSetAddressFlags[
+            (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;
     slot_state = AgxwDisplayMpoStateForSlot(Adapter, slot);
     if (slot_state == NULL) {
         AgxwDisplayReleaseFlipSlot(slot);
@@ -4206,6 +4236,14 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
     slot->View = view;
     slot->PrimaryAddress = PrimaryAddress;
     slot->Generation = (ULONG64)generation;
+    /* Ruling 8: on the unified owner a blt re-present latches no cookie, so
+     * its flip slot records no SetAddress flags. Without this it carries
+     * those of whichever address set last used the slot index (the release
+     * does not clear them), and a stale FlipOnNextVSync latched the blt's
+     * address. Other owners keep their blt latching as it is. */
+    if (AgxwIsJ813UnifiedOwner(Adapter))
+        Adapter->DisplayFlipSlotSetAddressFlags[
+            (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;
     {
         PAGXW_DISPLAY_MPO_STATE mpo_state =
             AgxwDisplayMpoStateForSlot(Adapter, slot);
@@ -4505,7 +4543,8 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
     }
     slot->View = view;
     adapter->DisplayFlipSlotSetAddressFlags[
-        (ULONG)(slot - &adapter->DisplayFlipSlots[0])] = Args->Flags.Value;
+        (ULONG)(slot - &adapter->DisplayFlipSlots[0])] =
+        Args->Flags.Value | AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS;
     slot->PrimaryAddress = Args->PrimaryAddress;
     slot->Generation = (ULONG64)generation;
     slot_mpo_state = AgxwDisplayMpoStateForSlot(adapter, slot);
