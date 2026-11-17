@@ -62,6 +62,15 @@ static uint64_t ld(const uint8_t *p, size_t off)
     return v;
 }
 static struct agxw_g17_boot boot; /* large: static */
+/* Stage B (waits design 1j): the handoff spin is measured on ops.counter; each
+ * read costs 20 ns of model time, so a held lock expires at 20 ms. */
+static uint64_t counter_ps;
+static uint64_t fake_counter(void *c)
+{
+    (void)c;
+    counter_ps += 20000u;
+    return counter_ps * 24u / 1000000u;
+}
 
 static void boot_reset(void)
 {
@@ -70,6 +79,8 @@ static void boot_reset(void)
     memset(ttbs, 0, sizeof(ttbs));
     boot.ops.barrier = fake_barrier;
     boot.ops.tlbi_all = fake_tlbi;
+    boot.ops.counter = fake_counter;
+    counter_ps = 0;
     boot.config.regions[AGXW_G17_REGION_HANDOFF].cpu = handoff;
     boot.config.regions[AGXW_G17_REGION_HANDOFF].size = sizeof(handoff);
     boot.config.regions[AGXW_G17_REGION_TTBS].cpu = ttbs;
@@ -496,6 +507,11 @@ static void test_ttbat(void)
                   handoff[0x10] == 0 &&
                   (boot.trace.detail == 0x10CCu || boot.trace.detail == 0x10CDu),
               "P3: a handoff-lock timeout writes nothing, leaves no AP claim, records 0x10CC/D");
+        check(boot.trace.waits.timeouts[AGXW_G17_WAIT_HANDOFF] == 1 &&
+                  boot.trace.waits.backstops[AGXW_G17_WAIT_HANDOFF] == 0 &&
+                  boot.trace.waits.timeout_us[AGXW_G17_WAIT_HANDOFF] >= 20000u &&
+                  boot.trace.waits.timeout_us[AGXW_G17_WAIT_HANDOFF] <= 20001u,
+              "P3: the held lock expires at 20 ms of counter time, recorded once (stage B 1j)");
     }
     handoff[0x11] = 0;
     boot.faulted = 1;

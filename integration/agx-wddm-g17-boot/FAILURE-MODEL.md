@@ -114,3 +114,29 @@ T1. Accept trace bits other than power (0x1), submission (0x2) and
 T2. Lose the sequence to the periodic records: 0x105 / 0x106 (processing
     loop) and 0x3000247 (GFX1 tick) are counted, not kept, so the channel-1
     ring (now 256) holds one job's flow; every record is still counted.
+
+## Stage B (2026-11-17): waits measured in time
+
+Design and rulings: the waits design note (1a-1j, failures 1-31). Every wait
+of the startup core reads ops.counter (24 MHz, CNTFRQ checked at admission)
+from its own origin: outbound FIFO 12 s booting / 1.5 s running, EPMAP, IOP
+and AP ACKs 25 s each, initdata ACK 5 s, control counters 25 s, PMGR power
+5 ms (1 us stalls), handoff spin 20 ms (pure spin), retained-stop and fault
+readback 2.5 s. Failure modes the replay covers:
+
+W1. A wait still counts iterations: with every iteration fifty times
+    cheaper it gives up before its deadline (T cases, x1/50, x1, x3).
+W2. The deadline fires early or late (expiry within two steps of it), or
+    with another status or detail than the counted wait gave (F cases;
+    details pinned from the pre-stage-B code).
+W3. A frozen counter hangs the wait: the iteration backstop (100 x the
+    deadline's iterations at the nominal step; 100 x 1,000,000 for the spin)
+    ends it with AGXW_G17_WAIT_BACKSTOP(class, detail).
+W4. The early-arrival path changes: in count mode the transcript and every
+    version 1 trace byte equal the pre-stage-B receipt; in time mode only
+    the counter timestamp differs (run.py).
+W5. Elapsed time lost or misplaced: trace version 2 appends the wait record
+    (max on success, elapsed at the last expiry, counts); decoded by
+    decode-trace-v2.c, which also reads version 1 traces.
+W6. CNTFRQ other than 24 MHz is admitted: refused at ADMIT before any MMIO
+    write, detail 0xC0F0... | frequency.

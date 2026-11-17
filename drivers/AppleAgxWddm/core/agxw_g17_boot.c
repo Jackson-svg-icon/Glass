@@ -26,7 +26,10 @@
 #define A2I_SEND1 0x8808u
 #define I2A_RECV0 0x8830u
 #define I2A_RECV1 0x8838u
-#define TX_DEADLINE_MS 500u
+/* 1a: a full outbound FIFO, measured from the first full read; 1 ms steps. */
+#define TX_BOOT_US 12000000u
+#define TX_RUN_US 1500000u
+#define TX_STEP_US 1000u
 #define RX_RING AGXW_G17_RX_RING
 
 /* ---- RTKit (rtkit.c) -------------------------------------------------------- */
@@ -59,7 +62,9 @@
 #define OSLOG_LOG 2u
 #define IOVA44 ((UINT64_C(1) << 44) - 1u)
 #define IOVA36 ((UINT64_C(1) << 36) - 1u)
-#define WAIT_MS 1000u
+/* 1b-1d: Linux allows 1 s each; the old 1000 counted 1 ms sleeps gave 8-24 s. */
+#define RTKIT_WAIT_US 25000000u
+#define RTKIT_STEP_US 1000u
 
 /* ---- Firmware messages (fw_msg.rs, live_boot.rs) ------------------------------ */
 #define INITDATA_TAG UINT64_C(0x0081000000000000)
@@ -68,9 +73,10 @@
 #define INITDATA_ACK UINT64_C(0x0009000000000000)
 #define POWER_TRANSITION_END UINT64_C(0x0089000000000000)
 #define IDLE_POLICY UINT64_C(0x0084000000000011)
-#define ACK_POLLS 200u
+/* 1e: initdata ACK, 10 ms steps; 1f: control counters, 1 ms steps. */
+#define ACK_WAIT_US 5000000u
 #define ACK_POLL_US 10000u
-#define COUNTER_POLLS 1000u
+#define COUNTER_WAIT_US 25000000u
 #define COUNTER_POLL_US 1000u
 
 /* ---- SGX / PMGR (regs.rs, pmgr-pwrstate.c) ------------------------------------ */
@@ -85,7 +91,9 @@
 #define PS_BUSY (1u << 11)
 #define PS_RESET (1u << 12)
 #define PS_AUTO_ENABLE (1u << 28)
-#define PS_POLLS 100u
+/* 1g: busy-wait in 1 us stalls, read on the counter (never the OS tick). */
+#define PS_WAIT_US 5000u
+#define PS_STEP_US 1u
 #define ID_VERSION 0xd04000u
 #define ID_COUNTS_1 0xd04010u
 #define CORE_MASKS 0xe01500u
@@ -106,7 +114,15 @@
 #define HANDOFF_FLUSH_SLOTS 65u
 #define HANDOFF_FLUSH_STRIDE 0x18u
 #define HANDOFF_UNK3 0x640u
-#define HANDOFF_SPIN_LIMIT 1000000u
+/* 1j: one 20 ms budget per lock attempt (the old 1,000,000 spins were 2 ms on
+ * a P-core, 8-16 ms on a slow E-core); a pure spin, no stall or sleep. */
+#define HANDOFF_WAIT_US 20000u
+#define HANDOFF_BACKSTOP UINT64_C(100000000) /* 100 x the old spin count */
+/* Iteration backstop: 100 x the iterations the deadline needs at its step. */
+#define BACKSTOP(wait_us, step_us) (UINT64_C(100) * ((wait_us) / (step_us)))
+/* 1h, 1i: ASC stop readback after a retained stop or a fault, 1 ms steps. */
+#define STOP_WAIT_US 2500000u
+#define STOP_STEP_US 1000u
 #define TTBAT_SLOTS 64u
 #define TTB_VALID UINT64_C(1)
 #define KERNEL_ALIAS_CTX 1u
@@ -186,6 +202,64 @@ static int fail(struct agxw_g17_boot *b, int status, uint64_t detail)
     return status;
 }
 
+/* ---- Measured waits (waits design 1a-1j) --------------------------------------------- */
+
+/* ops.counter, or a frozen clock when a caller's ops have none (the backstop
+ * then bounds the wait). */
+static uint64_t ticks(const struct agxw_g17_boot *b)
+{
+    return b->ops.counter != NULL ? b->ops.counter(b->ops.context) : 0u;
+}
+
+/* Microseconds since `start`; a counter that went backwards counts as no time. */
+static uint32_t wait_elapsed_us(const struct agxw_g17_boot *b, uint64_t start)
+{
+    uint64_t now = ticks(b), us;
+    if (now <= start)
+        return 0;
+    us = (now - start) / AGXW_G17_COUNTER_PER_US;
+    return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+}
+
+/* Checked only after the iteration's poll and condition test. 0: keep
+ * waiting, 1: the deadline passed, 2: the iteration backstop was reached. */
+static int wait_expired(const struct agxw_g17_boot *b, uint64_t start, uint32_t deadline_us,
+                        uint64_t iterations, uint64_t backstop)
+{
+    uint64_t now = ticks(b);
+    if (now > start && now - start >= (uint64_t)deadline_us * AGXW_G17_COUNTER_PER_US)
+        return 1;
+    return iterations >= backstop ? 2 : 0;
+}
+
+static void wait_done(struct agxw_g17_boot *b, uint32_t cls, uint64_t start)
+{
+    struct agxw_g17_wait_record *w = &b->trace.waits;
+    uint32_t us = wait_elapsed_us(b, start);
+    if (us > w->max_us[cls])
+        w->max_us[cls] = us;
+    if (w->waits[cls] != UINT32_MAX)
+        w->waits[cls]++;
+}
+
+/* Records the expiry and returns the detail to report: the old detail at the
+ * deadline, the backstop form when the counter did not advance. */
+static uint64_t wait_timeout(struct agxw_g17_boot *b, uint32_t cls, uint64_t start, int why,
+                             uint64_t detail)
+{
+    struct agxw_g17_wait_record *w = &b->trace.waits;
+    w->timeout_us[cls] = wait_elapsed_us(b, start);
+    if (w->timeouts[cls] != UINT32_MAX)
+        w->timeouts[cls]++;
+    if (why == 2)
+    {
+        if (w->backstops[cls] != UINT32_MAX)
+            w->backstops[cls]++;
+        return AGXW_G17_WAIT_BACKSTOP(cls, detail);
+    }
+    return detail;
+}
+
 /* ---- Mailbox --------------------------------------------------------------------- */
 
 static void rx_fill(struct agxw_g17_boot *b, uint32_t role)
@@ -222,17 +296,27 @@ static void rx_fill_started(struct agxw_g17_boot *b)
 static int send(struct agxw_g17_boot *b, uint32_t role, uint8_t endpoint, uint64_t payload)
 {
     uint32_t window = b->roles[role].window;
-    uint32_t waited = 0;
+    /* 1a: 12 s while booting; 1.5 s once running (the submit DDI's TDR). */
+    const uint32_t cls = b->running ? AGXW_G17_WAIT_TX_RUN : AGXW_G17_WAIT_TX_BOOT;
+    const uint32_t deadline = b->running ? TX_RUN_US : TX_BOOT_US;
+    uint64_t start = 0, waited = 0;
+    int why;
 
     while (b->ops.read32(b->ops.context, window, A2I_CONTROL) & CONTROL_FULL)
     {
-        if (waited++ >= TX_DEADLINE_MS)
+        if (waited == 0u)
+            start = ticks(b);
+        else if ((why = wait_expired(b, start, deadline, waited, BACKSTOP(deadline, TX_STEP_US))) != 0)
             return fail(b, AGXW_G17_BOOT_ERR_TRANSPORT,
-                        ((uint64_t)role << 56) | ((uint64_t)endpoint << 48) | 0xF011u);
+                        wait_timeout(b, cls, start, why,
+                                     ((uint64_t)role << 56) | ((uint64_t)endpoint << 48) | 0xF011u));
+        waited++;
         /* Never let a full outbound FIFO block inbound traffic. */
         rx_fill_started(b);
-        b->ops.sleep_us(b->ops.context, 1000u);
+        b->ops.sleep_us(b->ops.context, TX_STEP_US);
     }
+    if (waited != 0u)
+        wait_done(b, cls, start);
     barrier(b); /* dma_wmb: shared memory visible before the doorbell */
     b->ops.write64(b->ops.context, window, A2I_SEND0, payload);
     b->ops.write64(b->ops.context, window, A2I_SEND1, (uint64_t)endpoint);
@@ -511,47 +595,59 @@ static int any_crashed(const struct agxw_g17_boot *b)
     return b->roles[0].crashed || b->roles[1].crashed;
 }
 
-/* rtkit.c apple_rtkit_boot_common: EPMAP (1 s), IOP power ACK (1 s), AP ON (1 s). */
+/* rtkit.c apple_rtkit_boot_common: EPMAP, IOP power ACK, AP ON. Linux allows
+ * 1 s each; here 25 s each on the counter (waits design 1b-1d). */
 static int rtkit_boot(struct agxw_g17_boot *b, uint32_t role)
 {
     struct agxw_g17_role *r = &b->roles[role];
-    int status;
-    uint32_t i;
+    const uint64_t backstop = BACKSTOP(RTKIT_WAIT_US, RTKIT_STEP_US);
+    uint64_t start, i;
+    int status, why;
 
+    start = ticks(b);
     for (i = 0; !r->epmap_done; i++)
     {
         if ((status = service(b)) != 0)
             return status;
         if (r->epmap_done)
             break;
-        if (i >= WAIT_MS)
+        if ((why = wait_expired(b, start, RTKIT_WAIT_US, i, backstop)) != 0)
             return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
-                        ((uint64_t)r->hello_done << 8) | b->trace.role[role].epmap_messages);
-        b->ops.sleep_us(b->ops.context, 1000u);
+                        wait_timeout(b, AGXW_G17_WAIT_EPMAP, start, why,
+                                     ((uint64_t)r->hello_done << 8) |
+                                         b->trace.role[role].epmap_messages));
+        b->ops.sleep_us(b->ops.context, RTKIT_STEP_US);
     }
+    wait_done(b, AGXW_G17_WAIT_EPMAP, start);
+    start = ticks(b);
     for (i = 0; !r->iop_ack; i++)
     {
         if ((status = service(b)) != 0)
             return status;
         if (r->iop_ack)
             break;
-        if (i >= WAIT_MS)
-            return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT, 0x7u);
-        b->ops.sleep_us(b->ops.context, 1000u);
+        if ((why = wait_expired(b, start, RTKIT_WAIT_US, i, backstop)) != 0)
+            return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
+                        wait_timeout(b, AGXW_G17_WAIT_IOP, start, why, 0x7u));
+        b->ops.sleep_us(b->ops.context, RTKIT_STEP_US);
     }
+    wait_done(b, AGXW_G17_WAIT_IOP, start);
     r->ap_ack = 0;
     if ((status = send(b, role, EP_MGMT, ((uint64_t)MGMT_AP_PWR << 52) | POWER_ON)) != 0)
         return status;
+    start = ticks(b);
     for (i = 0; !r->ap_ack; i++)
     {
         if ((status = service(b)) != 0)
             return status;
         if (r->ap_ack)
             break;
-        if (i >= WAIT_MS)
-            return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT, 0xbu);
-        b->ops.sleep_us(b->ops.context, 1000u);
+        if ((why = wait_expired(b, start, RTKIT_WAIT_US, i, backstop)) != 0)
+            return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
+                        wait_timeout(b, AGXW_G17_WAIT_AP, start, why, 0xbu));
+        b->ops.sleep_us(b->ops.context, RTKIT_STEP_US);
     }
+    wait_done(b, AGXW_G17_WAIT_AP, start);
     if ((b->trace.role[role].ap_power & 0xffu) != POWER_ON)
         return fail(b, AGXW_G17_BOOT_ERR_PROTOCOL, b->trace.role[role].ap_power);
     return 0;
@@ -599,6 +695,10 @@ static int admit(struct agxw_g17_boot *b)
         AGXW_G17_HANDOFF_MIN, AGXW_G17_TTBS_MIN, AGXW_G17_PAGETABLES_MIN, PAGE,
         AGXW_G17_DATA_SIZE_GFX, AGXW_G17_DATA_SIZE_GFX1};
 
+    /* Every wait deadline is in 24 MHz ticks (waits design failure 3). */
+    if (b->config.counter_hz != AGXW_G17_COUNTER_HZ)
+        return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT,
+                    UINT64_C(0xC0F0000000000000) | (b->config.counter_hz & 0xffffffffu));
     for (uint32_t i = 0; i < AGXW_G17_REGIONS; i++)
     {
         int needs_cpu = i < AGXW_G17_REGION_DATA_GFX;
@@ -647,14 +747,20 @@ static int power_domain(struct agxw_g17_boot *b, uint32_t index, uint32_t offset
                     PS_WAS_PWRGATED | PS_BUSY | PS_TARGET);
         reg |= PS_ACTIVE;
         sgx_write(b, offset, reg);
-        for (uint32_t i = 0;; i++)
         {
-            if (PS_ACTUAL(sgx_read(b, offset)) == PS_ACTIVE)
-                break;
-            if (i >= PS_POLLS)
-                return fail(b, AGXW_G17_BOOT_ERR_POWER,
-                            ((uint64_t)index << 32) | sgx_read(b, offset));
-            b->ops.stall_us(b->ops.context, 1u);
+            const uint64_t start = ticks(b);
+            int why;
+            for (uint64_t i = 0;; i++)
+            {
+                if (PS_ACTUAL(sgx_read(b, offset)) == PS_ACTIVE)
+                    break;
+                if ((why = wait_expired(b, start, PS_WAIT_US, i, BACKSTOP(PS_WAIT_US, PS_STEP_US))) != 0)
+                    return fail(b, AGXW_G17_BOOT_ERR_POWER,
+                                wait_timeout(b, AGXW_G17_WAIT_POWER, start, why,
+                                             ((uint64_t)index << 32) | sgx_read(b, offset)));
+                b->ops.stall_us(b->ops.context, PS_STEP_US);
+            }
+            wait_done(b, AGXW_G17_WAIT_POWER, start);
         }
         sgx_write(b, offset, reg | PS_AUTO_ENABLE);
     }
@@ -709,28 +815,41 @@ static int identity(struct agxw_g17_boot *b)
 
 /* ---- UAT (mmu.rs) -------------------------------------------------------------------- */
 
+/* 1j: one 20 ms budget on the counter for the whole attempt, shared by the
+ * turn and lock spins (waits design section 6). A pure spin: it may run under
+ * the device lock above PASSIVE. The counter is read only once the firmware
+ * holds the lock. */
 static int handoff_lock(struct agxw_g17_boot *b, uint8_t *h)
 {
-    uint32_t spins = 0;
+    uint64_t spins = 0, start = 0;
+    int why;
     st8(h, HANDOFF_LOCK_AP, 1u);
     barrier(b);
     while (ld8(h, HANDOFF_LOCK_FW) != 0u)
     {
+        if (spins == 0u)
+            start = ticks(b);
         if (ld32(h, HANDOFF_TURN) != 0u)
         {
             st8(h, HANDOFF_LOCK_AP, 0u);
             while (ld32(h, HANDOFF_TURN) != 0u)
-                if (++spins >= HANDOFF_SPIN_LIMIT)
-                    return fail(b, AGXW_G17_BOOT_ERR_UAT, 0x10CCu);
+                if ((why = wait_expired(b, start, HANDOFF_WAIT_US, ++spins, HANDOFF_BACKSTOP)) != 0)
+                    return fail(b, AGXW_G17_BOOT_ERR_UAT,
+                                wait_timeout(b, AGXW_G17_WAIT_HANDOFF, start, why, 0x10CCu));
             st8(h, HANDOFF_LOCK_AP, 1u);
             barrier(b);
         }
-        if (++spins >= HANDOFF_SPIN_LIMIT)
+        if ((why = wait_expired(b, start, HANDOFF_WAIT_US, ++spins, HANDOFF_BACKSTOP)) != 0)
         {
             st8(h, HANDOFF_LOCK_AP, 0u);
-            return fail(b, AGXW_G17_BOOT_ERR_UAT, 0x10CDu);
+            return fail(b, AGXW_G17_BOOT_ERR_UAT,
+                        wait_timeout(b, AGXW_G17_WAIT_HANDOFF, start, why, 0x10CDu));
         }
     }
+    if (spins != 0u)
+        wait_done(b, AGXW_G17_WAIT_HANDOFF, start);
+    else if (b->trace.waits.waits[AGXW_G17_WAIT_HANDOFF] != UINT32_MAX)
+        b->trace.waits.waits[AGXW_G17_WAIT_HANDOFF]++; /* uncontended: counted, no clock read */
     barrier(b);
     return 0;
 }
@@ -1041,32 +1160,51 @@ static int initdata(struct agxw_g17_boot *b, uint32_t role)
         (status = start_endpoint(b, role, EP_CONTROL)) != 0 ||
         (status = send(b, role, EP_INITDATA, doorbell)) != 0)
         return status;
-    for (uint32_t i = 0; i < ACK_POLLS; i++)
     {
-        b->trace.role[role].ack_polls = i + 1u;
-        if ((status = poll_step(b)) != 0)
-            return status;
-        if (r->acked)
-            return 0;
-        b->ops.sleep_us(b->ops.context, ACK_POLL_US);
+        /* 1e: 5 s on the counter from the doorbell, 10 ms steps. */
+        const uint64_t start = ticks(b);
+        int why;
+        for (uint64_t i = 0;; i++)
+        {
+            b->trace.role[role].ack_polls = i < UINT32_MAX ? (uint32_t)i + 1u : UINT32_MAX;
+            if ((status = poll_step(b)) != 0)
+                return status;
+            if (r->acked)
+            {
+                wait_done(b, AGXW_G17_WAIT_INITDATA, start);
+                return 0;
+            }
+            if ((why = wait_expired(b, start, ACK_WAIT_US, i, BACKSTOP(ACK_WAIT_US, ACK_POLL_US))) != 0)
+                return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
+                            wait_timeout(b, AGXW_G17_WAIT_INITDATA, start, why, doorbell));
+            b->ops.sleep_us(b->ops.context, ACK_POLL_US);
+        }
     }
-    return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT, doorbell);
 }
 
 static int wait_counters(struct agxw_g17_boot *b, const uint32_t expected[6], uint32_t out[6])
 {
-    int status;
-    for (uint32_t i = 0; i < COUNTER_POLLS; i++)
+    /* 1f: 25 s on the counter from the control message, 1 ms steps. */
+    const uint64_t start = ticks(b);
+    int status, why;
+    for (uint64_t i = 0;; i++)
     {
         if ((status = poll_step(b)) != 0)
             return status;
         if (counters_are(b, expected, out))
+        {
+            wait_done(b, AGXW_G17_WAIT_COUNTERS, start);
             return 0;
+        }
+        if ((why = wait_expired(b, start, COUNTER_WAIT_US, i,
+                                BACKSTOP(COUNTER_WAIT_US, COUNTER_POLL_US))) != 0)
+            return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
+                        wait_timeout(b, AGXW_G17_WAIT_COUNTERS, start, why,
+                                     ((uint64_t)out[0] << 48) | ((uint64_t)out[1] << 40) |
+                                         ((uint64_t)out[2] << 32) | ((uint64_t)out[3] << 16) |
+                                         ((uint64_t)out[4] << 8) | out[5]));
         b->ops.sleep_us(b->ops.context, COUNTER_POLL_US);
     }
-    return fail(b, AGXW_G17_BOOT_ERR_TIMEOUT,
-                ((uint64_t)out[0] << 48) | ((uint64_t)out[1] << 40) | ((uint64_t)out[2] << 32) |
-                    ((uint64_t)out[3] << 16) | ((uint64_t)out[4] << 8) | out[5]);
 }
 
 static int retire_openings(struct agxw_g17_boot *b)
@@ -1622,22 +1760,33 @@ int agxw_g17_boot_stop_retained(struct agxw_g17_boot *b)
         b->retained_stop = 1u;
         cpu_stop_all(b);
     }
-    for (uint32_t attempt = 0; attempt < 100u; attempt++) {
-        uint32_t stopped = 0;
-        for (uint32_t role = 0; role < AGXW_G17_ROLES; role++) {
-            uint32_t w = b->roles[role].window;
-            uint32_t control = b->ops.read32(b->ops.context, w, 0x44u);
-            uint32_t status = b->ops.read32(b->ops.context, w, 0x48u);
-            if ((control & 0x30u) == 0u && (status & 0x23u) == 0x22u)
-                stopped++;
+    {
+        /* 1h: 2.5 s on the counter per attempt, 1 ms steps; a retry restarts
+         * its own deadline and never reissues the stop. */
+        const uint64_t start = ticks(b);
+        int why;
+        for (uint64_t attempt = 0;; attempt++) {
+            uint32_t stopped = 0;
+            for (uint32_t role = 0; role < AGXW_G17_ROLES; role++) {
+                uint32_t w = b->roles[role].window;
+                uint32_t control = b->ops.read32(b->ops.context, w, 0x44u);
+                uint32_t status = b->ops.read32(b->ops.context, w, 0x48u);
+                if ((control & 0x30u) == 0u && (status & 0x23u) == 0x22u)
+                    stopped++;
+            }
+            if (stopped == AGXW_G17_ROLES) {
+                wait_done(b, AGXW_G17_WAIT_RETAINED, start);
+                b->retained_stop = 2u;
+                return 0;
+            }
+            if ((why = wait_expired(b, start, STOP_WAIT_US, attempt,
+                                    BACKSTOP(STOP_WAIT_US, STOP_STEP_US))) != 0) {
+                (void)wait_timeout(b, AGXW_G17_WAIT_RETAINED, start, why, 0u);
+                return AGXW_G17_BOOT_ERR_STATE;
+            }
+            b->ops.sleep_us(b->ops.context, STOP_STEP_US);
         }
-        if (stopped == AGXW_G17_ROLES) {
-            b->retained_stop = 2u;
-            return 0;
-        }
-        b->ops.sleep_us(b->ops.context, 1000u);
     }
-    return AGXW_G17_BOOT_ERR_STATE;
 }
 
 int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
@@ -1700,22 +1849,37 @@ void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
         return;
     }
     o = &b->ops;
-    /* A stop request settles quickly; poll only the two ASC status words,
-     * bounded at about 100 ms, before deciding. */
-    for (uint32_t attempt = 0; attempt < 100u; attempt++)
+    /* A stop request settles quickly; poll only the two ASC status words
+     * before deciding: 1i, 2.5 s on the counter, 1 ms steps. */
     {
-        out->flags = 0;
-        for (uint32_t r = 0; r < AGXW_G17_ROLES; r++)
+        const uint64_t start = ticks(b);
+        int why;
+        for (uint64_t attempt = 0;; attempt++)
         {
-            uint32_t w = r == 0 ? AGXW_G17_WINDOW_GFX : AGXW_G17_WINDOW_GFX1;
-            out->cpu_control[r] = o->read32(o->context, w, 0x44u);
-            out->cpu_status[r] = o->read32(o->context, w, 0x48u);
-            if ((out->cpu_control[r] & 0x30u) != 0u || (out->cpu_status[r] & 0x23u) != 0x22u)
-                out->flags |= AGXW_G17_STOPPED_NOT_QUIESCED;
+            out->flags = 0;
+            for (uint32_t r = 0; r < AGXW_G17_ROLES; r++)
+            {
+                uint32_t w = r == 0 ? AGXW_G17_WINDOW_GFX : AGXW_G17_WINDOW_GFX1;
+                out->cpu_control[r] = o->read32(o->context, w, 0x44u);
+                out->cpu_status[r] = o->read32(o->context, w, 0x48u);
+                if ((out->cpu_control[r] & 0x30u) != 0u || (out->cpu_status[r] & 0x23u) != 0x22u)
+                    out->flags |= AGXW_G17_STOPPED_NOT_QUIESCED;
+            }
+            if (out->flags == 0u)
+            {
+                wait_done(b, AGXW_G17_WAIT_READBACK, start);
+                break;
+            }
+            if (o->sleep_us == NULL)
+                break;
+            if ((why = wait_expired(b, start, STOP_WAIT_US, attempt,
+                                    BACKSTOP(STOP_WAIT_US, STOP_STEP_US))) != 0)
+            {
+                (void)wait_timeout(b, AGXW_G17_WAIT_READBACK, start, why, 0u);
+                break;
+            }
+            o->sleep_us(o->context, STOP_STEP_US);
         }
-        if (out->flags == 0u || o->sleep_us == NULL)
-            break;
-        o->sleep_us(o->context, 1000u);
     }
     if (out->flags)
         return;

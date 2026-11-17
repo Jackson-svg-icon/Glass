@@ -172,6 +172,22 @@ static struct
     int (*a2i_full)(int role);
 } ext;
 
+/* Model clock (stage B, waits design section 5). Time mode (the default):
+ * every sleep and stall advances the clock by its requested length times
+ * num/den, and each counter read costs read_ps picoseconds, so a wait that
+ * counts iterations and a wait that reads the clock give different results
+ * when an iteration gets cheaper. Count mode: one 1 us tick per sleep or
+ * stall call whatever its length, exactly as before stage B; kept only to
+ * compare the happy path byte for byte with the pre-stage-B receipts.
+ * Frozen: the counter never advances (the iteration backstop must fire).
+ * The firmware model's countdowns run per call in every mode. Not reset by
+ * run_case. */
+static struct
+{
+    int count_mode, frozen;
+    uint64_t num, den, read_ps;
+} vclock = {0, 0, 1, 1, 0};
+
 struct knobs
 {
     int cpu_busy_after_stop, other_queue_selected, gpc_nonzero;
@@ -180,6 +196,9 @@ struct knobs
         root_change, root2_absent, a2i_stuck, openings_stuck, idle_stuck, dma_fail,
         lock_fw_stuck, data_size_bad, lower_dirty, trace_flags_bad, noise, perf_no_boost,
         perf_policy_bad;
+    /* Stage B: the IOP or AP power reply never comes; the firmware holds the
+     * handoff turn as well as its lock; CNTFRQ is not 24 MHz. */
+    int iop_silent, ap_silent, lock_turn_stuck, counter_hz_bad;
 };
 
 #define QCAP 32
@@ -208,6 +227,8 @@ static struct
     struct fw fw[2];
     uint64_t send0[2];
     uint64_t vtime;
+    /* Stage B: picoseconds of model time, and the calls that spent it. */
+    uint64_t vps, sleeps, stalls, counter_reads;
     int violations;
     char order[128][24];
     int norder;
@@ -361,7 +382,8 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
                 if (base != 0)
                     violation("LAST on wrong base");
                 f->epmap_done = 1;
-                push(r, 0, UINT64_C(0x0070000000000020)); /* IOP power ACK: ON */
+                if (!m.k.iop_silent)
+                    push(r, 0, UINT64_C(0x0070000000000020)); /* IOP power ACK: ON */
             }
         }
         else if (type == 5)
@@ -416,7 +438,8 @@ static void fw_receive(int r, uint8_t ep, uint64_t msg)
                 violation("AP power state %llx", (unsigned long long)msg);
             f->ap_on = 1;
             fw_boot_writes(r);
-            push(r, 0, UINT64_C(0x00b0000000000000) | (m.k.ap_bad ? 0x10 : 0x20));
+            if (!m.k.ap_silent)
+                push(r, 0, UINT64_C(0x00b0000000000000) | (m.k.ap_bad ? 0x10 : 0x20));
         }
         else
             violation("unexpected management type %u", type);
@@ -754,11 +777,18 @@ static void mmio_write64(void *c, uint32_t w, uint32_t off, uint64_t v)
     fw_receive(r, (uint8_t)v, m.send0[r]);
 }
 
+static void advance(uint32_t us)
+{
+    if (!vclock.count_mode)
+        m.vps += (uint64_t)us * UINT64_C(1000000) * vclock.num / vclock.den;
+}
 static void sleep_us(void *c, uint32_t us)
 {
     (void)c;
     if (ext.sleep)
         ext.sleep(us);
+    m.sleeps++;
+    advance(us);
     tick();
 }
 static void stall_us(void *c, uint32_t us)
@@ -768,12 +798,20 @@ static void stall_us(void *c, uint32_t us)
         ext.stall(us);
     else if (ext.sleep)
         ext.sleep(us);
+    m.stalls++;
+    advance(us);
     tick();
 }
 static uint64_t counter(void *c)
 {
     (void)c;
-    return m.vtime * 24;
+    m.counter_reads++;
+    if (vclock.count_mode)
+        return m.vtime * 24;
+    if (vclock.frozen)
+        return UINT64_C(24000);
+    m.vps += vclock.read_ps;
+    return m.vps * 24u / UINT64_C(1000000);
 }
 static void barrier(void *c)
 {
@@ -911,8 +949,10 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
     /* Entries above the kernel window may hold junk; adoption clears them. */
     for (int i = 3; i < 12; i++)
         st64(m.pagetables, (size_t)i * 8, UINT64_C(0x10000123456) & ~UINT64_C(0x3fff));
-    if (k->lock_fw_stuck)
+    if (k->lock_fw_stuck || k->lock_turn_stuck)
         m.handoff[0x11] = 1;
+    if (k->lock_turn_stuck)
+        st32(m.handoff, 0x14, 1);
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.regions[AGXW_G17_REGION_HANDOFF] = (struct agxw_g17_memory_region){PA_HANDOFF, PAGE, m.handoff};
@@ -938,6 +978,7 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
     cfg.trace_flags = k->trace_flags_bad ? 0x4u : AGXW_G17_TRACE_ALLOWED;
     cfg.perf_policy = k->perf_policy_bad ? 2u : k->perf_no_boost ? AGXW_G17_PERF_NO_BOOST
                                                                  : AGXW_G17_PERF_NATIVE;
+    cfg.counter_hz = k->counter_hz_bad ? UINT64_C(25000000) : AGXW_G17_COUNTER_HZ;
     ops.context = &m;
     memset(boot, 0, sizeof(*boot));
     *status_out = agxw_g17_boot_run(boot, &ops, &cfg);
@@ -979,6 +1020,243 @@ static void expect_failure(const char *name, const struct knobs *k, uint32_t sta
     check(m.violations == 0, "%s: no protocol/order violation", name);
 }
 
+/* ---- Stage B: measured waits (waits design 1a-1j) -------------------------------------- */
+/* For every converted wait: (F) the condition never comes at the nominal step:
+ * the same status and detail as before stage B, at the deadline; (T) every
+ * iteration fifty times cheaper, and three times dearer: still the deadline in
+ * model time, and in the cheap run more iterations than the old count (a
+ * counted wait would have given up early); a frozen counter: the backstop with
+ * its own detail; (E) the condition comes: the wait is counted, no expiry. */
+
+enum timed_kind
+{
+    TIMED_BOOT,
+    TIMED_TX_RUN,
+    TIMED_RETAINED,
+    TIMED_READBACK
+};
+struct timed
+{
+    const char *name;
+    uint32_t cls;
+    enum timed_kind kind;
+    void (*arm)(struct knobs *k);
+    uint32_t stage;       /* failed stage (boot path and TX) */
+    int status;           /* status as before stage B */
+    uint64_t detail;      /* detail as before stage B */
+    uint32_t deadline_us; /* the ruling's deadline */
+    uint32_t step_us;     /* nominal step: requested sleep or stall; 0 = a spin */
+    uint64_t old_count;   /* iterations the wait had before stage B */
+    uint64_t backstop;    /* 100 x deadline / nominal step (spin: 100 x old count) */
+};
+
+static void arm_a2i(struct knobs *k) { k->a2i_stuck = 1; }
+static void arm_hello(struct knobs *k) { k->hello_silent = 1; }
+static void arm_iop(struct knobs *k) { k->iop_silent = 1; }
+static void arm_ap(struct knobs *k) { k->ap_silent = 1; }
+static void arm_ack(struct knobs *k) { k->ack_bad = 1; }
+static void arm_openings(struct knobs *k) { k->openings_stuck = 1; }
+static void arm_idle(struct knobs *k) { k->idle_stuck = 1; }
+static void arm_power(struct knobs *k) { k->gfx_off = k->power_stuck = 1; }
+static void arm_lock(struct knobs *k) { k->lock_fw_stuck = 1; }
+static void arm_turn(struct knobs *k) { k->lock_turn_stuck = 1; }
+static int always_full(int role) { (void)role; return 1; }
+
+#define SPIN_PS UINT64_C(20000) /* nominal cost of one handoff spin: 20 ns */
+
+static const struct timed timed[] = {
+    {"1a outbound FIFO full while booting", AGXW_G17_WAIT_TX_BOOT, TIMED_BOOT, arm_a2i,
+     AGXW_G17_STAGE_RTKIT_GFX1, AGXW_G17_BOOT_ERR_TRANSPORT, UINT64_C(0x010000000000F011),
+     12000000u, 1000u, 500u, 1200000u},
+    {"1a outbound FIFO full once running", AGXW_G17_WAIT_TX_RUN, TIMED_TX_RUN, NULL,
+     AGXW_G17_STAGE_RUNNING, AGXW_G17_BOOT_ERR_TRANSPORT, UINT64_C(0x002100000000F011),
+     1500000u, 1000u, 500u, 150000u},
+    {"1b EPMAP never comes", AGXW_G17_WAIT_EPMAP, TIMED_BOOT, arm_hello,
+     AGXW_G17_STAGE_RTKIT_GFX1, AGXW_G17_BOOT_ERR_TIMEOUT, 0u, 25000000u, 1000u, 1000u, 2500000u},
+    {"1c IOP power ACK never comes", AGXW_G17_WAIT_IOP, TIMED_BOOT, arm_iop,
+     AGXW_G17_STAGE_RTKIT_GFX1, AGXW_G17_BOOT_ERR_TIMEOUT, 0x7u, 25000000u, 1000u, 1000u, 2500000u},
+    {"1d AP power ACK never comes", AGXW_G17_WAIT_AP, TIMED_BOOT, arm_ap,
+     AGXW_G17_STAGE_RTKIT_GFX1, AGXW_G17_BOOT_ERR_TIMEOUT, 0xbu, 25000000u, 1000u, 1000u, 2500000u},
+    {"1e initdata ACK never comes", AGXW_G17_WAIT_INITDATA, TIMED_BOOT, arm_ack,
+     AGXW_G17_STAGE_INITDATA_GFX1, AGXW_G17_BOOT_ERR_TIMEOUT, UINT64_C(0x00810c20001b0000),
+     5000000u, 10000u, 200u, 50000u},
+    {"1f openings never retire", AGXW_G17_WAIT_COUNTERS, TIMED_BOOT, arm_openings,
+     AGXW_G17_STAGE_OPENINGS, AGXW_G17_BOOT_ERR_TIMEOUT, UINT64_C(0x100000001),
+     25000000u, 1000u, 1000u, 2500000u},
+    {"1f idle policy never retires", AGXW_G17_WAIT_COUNTERS, TIMED_BOOT, arm_idle,
+     AGXW_G17_STAGE_IDLE_POLICY, AGXW_G17_BOOT_ERR_TIMEOUT, UINT64_C(0x1010200010101),
+     25000000u, 1000u, 1000u, 2500000u},
+    {"1g power state never active", AGXW_G17_WAIT_POWER, TIMED_BOOT, arm_power,
+     AGXW_G17_STAGE_POWER, AGXW_G17_BOOT_ERR_POWER, UINT64_C(0x10000000f), 5000u, 1u,
+     100u, 500000u},
+    {"1j handoff lock held by the firmware", AGXW_G17_WAIT_HANDOFF, TIMED_BOOT, arm_lock,
+     AGXW_G17_STAGE_UAT_PREPARE, AGXW_G17_BOOT_ERR_UAT, 0x10CDu, 20000u, 0u, 1000000u,
+     100000000u},
+    {"1j handoff turn held by the firmware", AGXW_G17_WAIT_HANDOFF, TIMED_BOOT, arm_turn,
+     AGXW_G17_STAGE_UAT_PREPARE, AGXW_G17_BOOT_ERR_UAT, 0x10CCu, 20000u, 0u, 1000000u,
+     100000000u},
+    {"1h retained-stop readback never quiescent", AGXW_G17_WAIT_RETAINED, TIMED_RETAINED, NULL, 0,
+     AGXW_G17_BOOT_ERR_STATE, 0u, 2500000u, 1000u, 100u, 250000u},
+    {"1i fault readback never quiescent", AGXW_G17_WAIT_READBACK, TIMED_READBACK, NULL, 0,
+     AGXW_G17_STOPPED_NOT_QUIESCED, 0u, 2500000u, 1000u, 100u, 250000u},
+};
+
+struct timed_result
+{
+    int status;
+    uint64_t detail;
+    uint32_t stage, elapsed_us, timeouts, backstops, retained_stop;
+    uint64_t iterations;
+};
+
+/* One run of a timed case. `stuck` 0 is the (E) run: the condition comes. */
+static struct timed_result timed_run(const struct timed *t, int stuck)
+{
+    struct knobs k = {0};
+    struct timed_result r = {0};
+    uint64_t before = 0;
+    const struct agxw_g17_wait_record *w = &boot->trace.waits;
+
+    if (t->kind == TIMED_BOOT && stuck)
+        t->arm(&k);
+    if (t->kind == TIMED_BOOT)
+    {
+        run_case(&k, &r.status, NULL);
+        before = 0;
+    }
+    else
+    {
+        int frozen = vclock.frozen;
+        vclock.frozen = 0; /* boot normally, freeze only the wait under test */
+        run_case(&k, &r.status, NULL);
+        vclock.frozen = frozen;
+        if (r.status != 0)
+            return r;
+        if (t->kind == TIMED_TX_RUN)
+        {
+            ext.a2i_full = stuck ? always_full : NULL;
+            before = m.sleeps;
+            r.status = agxw_g17_boot_send_control(boot, 0, UINT64_C(0x0089000000000000));
+            ext.a2i_full = NULL;
+        }
+        else if (t->kind == TIMED_RETAINED)
+        {
+            m.k.cpu_busy_after_stop = stuck;
+            before = m.sleeps;
+            r.status = agxw_g17_boot_stop_retained(boot);
+            r.retained_stop = boot->retained_stop;
+        }
+        else
+        {
+            struct agxw_g17_stopped_regs regs;
+            agxw_g17_boot_fault(boot, AGXW_G17_BOOT_ERR_TIMEOUT, 1u);
+            m.k.cpu_busy_after_stop = stuck;
+            before = m.sleeps;
+            agxw_g17_boot_read_stopped(boot, &regs);
+            r.status = (int)regs.flags;
+        }
+    }
+    r.iterations = t->step_us == 0u ? m.counter_reads
+                   : t->cls == AGXW_G17_WAIT_POWER ? m.stalls : m.sleeps - before;
+    r.detail = t->kind == TIMED_TX_RUN || t->kind == TIMED_BOOT ? boot->trace.detail : 0u;
+    r.stage = boot->trace.failed_stage;
+    r.elapsed_us = w->timeout_us[t->cls];
+    r.timeouts = w->timeouts[t->cls];
+    r.backstops = w->backstops[t->cls];
+    return r;
+}
+
+static void timed_cases(void)
+{
+    static const uint64_t scale[3][2] = {{1, 50}, {1, 1}, {3, 1}};
+    for (size_t i = 0; i < sizeof(timed) / sizeof(timed[0]); i++)
+    {
+        const struct timed *t = &timed[i];
+        struct timed_result r, e;
+        const uint64_t want_detail = t->detail;
+
+        /* (F) at the nominal step. The details are the ones the counted
+         * waits gave (receipt stageB-g1/g17-boot-01-cases-vs-old). */
+        vclock.num = 1, vclock.den = 1, vclock.read_ps = t->step_us ? 0 : SPIN_PS;
+        r = timed_run(t, 1);
+        check(r.status == t->status && r.detail == want_detail &&
+                  (t->kind != TIMED_BOOT || r.stage == t->stage),
+              "%s (F): status %d detail %llx stage %u as before stage B (got %d, %llx, %u)", t->name,
+              t->status, (unsigned long long)want_detail, t->stage, r.status,
+              (unsigned long long)r.detail, r.stage);
+        for (int sidx = 0; sidx < 3; sidx++)
+        {
+            uint64_t num = scale[sidx][0], den = scale[sidx][1];
+            uint64_t step_ps = t->step_us ? (uint64_t)t->step_us * 1000000u * num / den
+                                          : SPIN_PS * num / den;
+            uint64_t slack_us = 2u * (step_ps / 1000000u) + 2u;
+            vclock.num = num, vclock.den = den, vclock.read_ps = t->step_us ? 0 : SPIN_PS * num / den;
+            r = timed_run(t, 1);
+            check(r.status == t->status && r.detail == want_detail && r.timeouts == 1 &&
+                      r.backstops == 0 && r.elapsed_us >= t->deadline_us &&
+                      r.elapsed_us <= t->deadline_us + slack_us,
+                  "%s (T x%llu/%llu): expires at %u us of model time (got %u us, %llu iterations, "
+                  "status %d, detail %llx)",
+                  t->name, (unsigned long long)num, (unsigned long long)den, t->deadline_us,
+                  r.elapsed_us, (unsigned long long)r.iterations, r.status,
+                  (unsigned long long)r.detail);
+            if (den == 50)
+                check(r.iterations > t->old_count,
+                      "%s (T x1/50): %llu iterations, more than the old count %llu: a time, not a count",
+                      t->name, (unsigned long long)r.iterations, (unsigned long long)t->old_count);
+        }
+        /* Frozen counter: only the backstop ends it, with its own detail. */
+        vclock.num = 1, vclock.den = 1, vclock.read_ps = 0, vclock.frozen = 1;
+        r = timed_run(t, 1);
+        vclock.frozen = 0;
+        check(r.status == t->status &&
+                  (t->kind == TIMED_RETAINED || t->kind == TIMED_READBACK ||
+                   r.detail == AGXW_G17_WAIT_BACKSTOP(t->cls, want_detail)) &&
+                  r.timeouts == 1 && r.backstops == 1 && r.iterations >= t->backstop &&
+                  r.iterations <= t->backstop + 64u,
+              "%s (frozen counter): the backstop ends it after %llu iterations with detail %llx "
+              "(got %llu, %llx)",
+              t->name, (unsigned long long)t->backstop,
+              (unsigned long long)AGXW_G17_WAIT_BACKSTOP(t->cls, want_detail),
+              (unsigned long long)r.iterations, (unsigned long long)r.detail);
+        /* (E) the condition comes: counted, no expiry. */
+        e = timed_run(t, 0);
+        check(e.status == 0 && e.timeouts == 0 && e.backstops == 0 &&
+                  (t->kind != TIMED_RETAINED || e.retained_stop == 2u),
+              "%s (E): the condition comes, status 0, no expiry recorded", t->name);
+    }
+    {
+        /* (E) happy path in time mode: waits counted per class, nothing expired. */
+        struct knobs k = {0};
+        int s;
+        const struct agxw_g17_wait_record *w = &boot->trace.waits;
+        uint32_t expired = 0;
+        vclock.num = vclock.den = 1, vclock.read_ps = 0;
+        run_case(&k, &s, NULL);
+        for (uint32_t c = 0; c < AGXW_G17_WAIT_SLOTS; c++)
+            expired += w->timeouts[c] + w->backstops[c] + w->timeout_us[c];
+        check(s == 0 && expired == 0 && w->waits[AGXW_G17_WAIT_EPMAP] == 2 &&
+                  w->waits[AGXW_G17_WAIT_IOP] == 2 && w->waits[AGXW_G17_WAIT_AP] == 2 &&
+                  w->waits[AGXW_G17_WAIT_INITDATA] == 2 && w->waits[AGXW_G17_WAIT_COUNTERS] == 2 &&
+                  w->waits[AGXW_G17_WAIT_HANDOFF] == 1 && w->waits[AGXW_G17_WAIT_POWER] == 0 &&
+                  w->max_us[AGXW_G17_WAIT_INITDATA] ==
+                      10000u * (boot->trace.role[1].ack_polls > boot->trace.role[0].ack_polls
+                                    ? boot->trace.role[1].ack_polls - 1u
+                                    : boot->trace.role[0].ack_polls - 1u),
+              "happy path (E, time mode): EPMAP/IOP/AP/initdata/counters counted twice, handoff "
+              "once, initdata ACK after %u us (ack_polls %u/%u, one 10 ms step between polls), "
+              "nothing expired",
+              w->max_us[AGXW_G17_WAIT_INITDATA], boot->trace.role[0].ack_polls,
+              boot->trace.role[1].ack_polls);
+        k.gfx_off = 1;
+        run_case(&k, &s, NULL);
+        check(s == 0 && w->waits[AGXW_G17_WAIT_POWER] == 1 && w->timeouts[AGXW_G17_WAIT_POWER] == 0 &&
+                  w->max_us[AGXW_G17_WAIT_POWER] >= 1u && w->max_us[AGXW_G17_WAIT_POWER] <= 4u,
+              "gfx domain off (E): one power wait of %u us (three 1 us stalls), no expiry",
+              w->max_us[AGXW_G17_WAIT_POWER]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     struct knobs ok = {0};
@@ -990,7 +1268,29 @@ int main(int argc, char **argv)
         return 2;
     boot = calloc(1, sizeof(*boot));
 
-    /* Happy path with transcript and trace artifact. */
+    /* Stage B (E, count mode): the happy path with one tick per sleep or stall
+     * call, as every receipt before stage B. run.py compares the transcript
+     * and the version 1 prefix of this trace with the pinned pre-stage-B shas. */
+    snprintf(path, sizeof(path), "%s/transcript-count.txt", argv[1]);
+    ok.noise = 1;
+    vclock.count_mode = 1;
+    {
+        FILE *t = fopen(path, "w");
+        if (!t)
+            return 2;
+        run_case(&ok, &s, t);
+        fclose(t);
+        m.transcript = NULL;
+    }
+    vclock.count_mode = 0;
+    check(s == 0 && boot->trace.stage == AGXW_G17_STAGE_RUNNING && m.violations == 0,
+          "count mode: happy path reaches RUNNING with no violation (status %d)", s);
+    snprintf(path, sizeof(path), "%s/trace-count.bin", argv[1]);
+    f = fopen(path, "wb");
+    fwrite(&boot->trace, sizeof(boot->trace), 1, f);
+    fclose(f);
+
+    /* Happy path with transcript and trace artifact (time mode). */
     snprintf(path, sizeof(path), "%s/transcript.txt", argv[1]);
     ok.noise = 1;
     {
@@ -1125,6 +1425,18 @@ int main(int argc, char **argv)
              AGXW_G17_BOOT_ERR_TIMEOUT, 3);
     FAILCASE(a2i_stuck, "outbound FIFO full", AGXW_G17_STAGE_RTKIT_GFX1,
              AGXW_G17_BOOT_ERR_TRANSPORT, 2);
+    FAILCASE(counter_hz_bad, "CNTFRQ not 24 MHz", AGXW_G17_STAGE_ADMIT, AGXW_G17_BOOT_ERR_ARGUMENT, 0);
+    {
+        struct knobs k = {0};
+        unsigned long w0;
+        k.counter_hz_bad = 1;
+        w0 = mmio_writes;
+        run_case(&k, &s, NULL);
+        check(mmio_writes == w0 && boot->trace.detail == (UINT64_C(0xC0F0000000000000) | 25000000u),
+              "CNTFRQ not 24 MHz: no MMIO write, detail carries the frequency (detail %llx)",
+              (unsigned long long)boot->trace.detail);
+    }
+    timed_cases();
 
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
     return failures ? 1 : 0;

@@ -14,6 +14,20 @@ HERE = Path(__file__).resolve().parent
 REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
 MIN_CHECKS = 150
 EXPECTED_DOORBELLS = ["ap  -> fw1 ep 20 00810c20001b0000", "ap  -> fw0 ep 20 00810c20001a8000"]
+# Stage B (E): the pre-stage-B happy path (receipts g17-boot-01 at 32ec3e8 and
+# stageB-base at df9208b): its transcript, and its 784-byte version 1 trace.
+PINNED_TRANSCRIPT_SHA256 = "e747849544885efec26d14074cba30594b1b56fe39c2dbd9331a6202ecbdc7c0"
+PINNED_TRACE_V1_SHA256 = "853749f413947dc4f7ce7c0ae8b9f916e9589e6d07f307f6ad0e2d1f57ba1742"
+TRACE_V1_SIZE = 784
+TRACE_V2_SIZE = 1024
+TIMESTAMP_OFFSET = 216  # offsetof(struct agxw_g17_boot_trace, timestamp), uint64
+
+
+def v1_prefix(trace):
+    """The version 1 fields of a trace, with the header as version 1 wrote it."""
+    head = bytearray(trace[:TRACE_V1_SIZE])
+    struct.pack_into("<II", head, 4, 1, TRACE_V1_SIZE)
+    return bytes(head)
 
 
 def sha(path):
@@ -29,6 +43,7 @@ def main():
     core = ROOT / "drivers/AppleAgxWddm/core"
     uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
     sources = [HERE / "replay.c", HERE / "run.py", HERE / "FAILURE-MODEL.md",
+               HERE / "decode-trace-v2.c",
                core / "agxw_g17_boot.c", core / "agxw_g17_boot.h", core / "agxw_g17_graph.c",
                core / "agxw_g17_graph.h", core / "agxw_g17_generated.h", core / "agxw_kernel_uat.c",
                core / "agxw_kernel_uat.h", uat / "agx_uat.c", uat / "agx_uat.h"]
@@ -68,11 +83,48 @@ def main():
         assert doorbells == EXPECTED_DOORBELLS, f"doorbells {doorbells}"
         trace = (out / "trace.bin").read_bytes()
         magic, version, size, stage, failed = struct.unpack_from("<5I", trace)
-        assert (magic, version, size, failed) == (0x42373147, 1, len(trace), 0), "trace header"
+        assert (magic, version, size, failed) == (0x42373147, 2, len(trace), 0), "trace header"
+        assert size == TRACE_V2_SIZE, "trace v2 size"
         assert stage == 20, "trace stage is not RUNNING"
         report["trace"] = {"bytes": len(trace), "sha256": sha(out / "trace.bin"), "stage": stage}
         report["transcript"] = {"messages": len(transcript),
                                 "sha256": sha(out / "transcript.txt")}
+        # Stage B (E): count mode reproduces the pre-stage-B receipt byte for
+        # byte; time mode sends the same messages and keeps every version 1
+        # field except the counter timestamp.
+        counted = (out / "trace-count.bin").read_bytes()
+        prefix = v1_prefix(counted)
+        same = {
+            "transcript_count_equals_pinned":
+                sha(out / "transcript-count.txt") == PINNED_TRANSCRIPT_SHA256,
+            "transcript_time_equals_pinned": report["transcript"]["sha256"] == PINNED_TRANSCRIPT_SHA256,
+            "trace_count_v1_equals_pinned":
+                hashlib.sha256(prefix).hexdigest() == PINNED_TRACE_V1_SHA256,
+        }
+        timed = bytearray(v1_prefix(trace))
+        timed[TIMESTAMP_OFFSET:TIMESTAMP_OFFSET + 8] = prefix[TIMESTAMP_OFFSET:TIMESTAMP_OFFSET + 8]
+        same["trace_time_v1_equals_pinned_but_timestamp"] = \
+            hashlib.sha256(bytes(timed)).hexdigest() == PINNED_TRACE_V1_SHA256
+        report["stage_b_early"] = same
+        assert all(same.values()), f"stage B early-arrival comparison {same}"
+        # The version 2 decoder (new file name; decode-trace.c is unchanged)
+        # reads version 1 and version 2 traces.
+        build_decoder = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", core, "-I", uat,
+                         HERE / "decode-trace-v2.c", "-o", out / "decode-trace-v2"]
+        assert run(build_decoder, "build-decoder.log") == 0, "decoder build failed"
+        (out / "trace-v1.bin").write_bytes(prefix)
+        decoded = {}
+        for name in ("trace.bin", "trace-count.bin", "trace-v1.bin"):
+            rc = run([out / "decode-trace-v2", out / name], name + ".json.log")
+            text = (out / (name + ".json.log")).read_text()
+            assert rc == 0, f"decoder refused {name}"
+            (out / (name.replace(".bin", "") + ".json")).write_text(text)
+            decoded[name] = json.loads(text)
+        assert decoded["trace-v1.bin"]["version"] == 1 and "waits" not in decoded["trace-v1.bin"]
+        assert decoded["trace.bin"]["version"] == 2
+        waits = decoded["trace.bin"]["waits"]
+        report["waits"] = waits
+        assert all(w["timeouts"] == 0 and w["backstops"] == 0 for w in waits.values()), "happy-path expiry"
         report["result"] = "passed"
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"

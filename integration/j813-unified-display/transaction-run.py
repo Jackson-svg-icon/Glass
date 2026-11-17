@@ -11,13 +11,16 @@ def pin(p):
 def fn(t,n):
  m=re.search(r'(?m)^(?:static )?[^\n]*\b'+n+r'\(',t);assert m,n
  return t[m.start():t.index('\n}\n',m.start())+3]
+def mac(t,n):
+ m=re.search(r'(?m)^#define '+n+r'\b.*$',t);assert m,n
+ return m.group(0)
 def main():
  a=argparse.ArgumentParser();a.add_argument('--out',type=pathlib.Path,required=True);x=a.parse_args();o=x.out.resolve();o.mkdir(parents=True,exist_ok=False);(o/'cases').mkdir()
  c=R/'drivers/AppleAgxWddm/core';k=R/'drivers/AppleAgxWddm/km';inputs=[H/'transaction-e2e.c',H/'transaction-run.py',H/'START-STOP-FAILURES.md',k/'AppleAgxWddm.c',k/'AppleAgxWddmG17.c',c/'agxw_g17_boot.c',c/'agxw_lifecycle.c',c/'agxw_lifecycle.h',c/'agxw_g17_boot.h']
  before={str(p):pin(p) for p in inputs}
  (o/'transaction-kmd.inc').write_text('\n'.join(fn((k/'AppleAgxWddm.c').read_text(),n) for n in ['AgxwG17BackendStart','AgxwJ813StopUnified']))
  (o/'transaction-platform.inc').write_text(fn((k/'AppleAgxWddmG17.c').read_text(),'AgxwG17SessionStopRetained'))
- (o/'transaction-boot.inc').write_text('\n'.join(fn((c/'agxw_g17_boot.c').read_text(),n) for n in ['cpu_stop_all','agxw_g17_boot_stop_retained']))
+ bt=(c/'agxw_g17_boot.c').read_text();(o/'transaction-boot.inc').write_text('\n'.join([mac(bt,n) for n in ['BACKSTOP','STOP_WAIT_US','STOP_STEP_US']]+[fn(bt,n) for n in ['ticks','wait_elapsed_us','wait_expired','wait_done','wait_timeout','cpu_stop_all','agxw_g17_boot_stop_retained']]))
  cc=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve();before[str(cc)]=pin(cc)
  cmd=[str(cc),'-std=c17','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-g','-I'+str(c),'-I'+str(o),'-I'+str(R/'drivers/AppleAgxGpu/cores/agx-uat-core'),'-MMD','-MF',str(o/'dependencies.d'),'-o',str(o/'workflow'),str(H/'transaction-e2e.c'),str(c/'agxw_lifecycle.c')]
  for name,argv in [('build',cmd),('workflow',[str(o/'workflow'),str(o/'cases')])]:

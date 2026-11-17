@@ -1127,6 +1127,9 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->config.perf_policy = AGXW_G17_PERF_NATIVE;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
         p->config.perf_policy = value;
+    /* Every boot wait is measured on the counter: admission refuses unless
+     * CNTFRQ_EL0 is 24 MHz (waits design failure 3). */
+    p->config.counter_hz = (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0);
     /* Job options for the WDDM submit path: split TA/fragment publication on
      * by default (the core raises it to its floor and caps it), GPC perf-state
      * copy on, both overridable without a rebuild. */
@@ -1237,6 +1240,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * so it needs no idle drainer. */
     p->config.trace_flags = p->job_armed ? p->trace_flags : 0u;
     p->config.perf_policy = p->job_armed ? p->perf_policy : AGXW_G17_PERF_NATIVE;
+    p->config.counter_hz = (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0);
     bound = ops;
     bound.context = p;
     if (p->job_armed && p->job_clock)

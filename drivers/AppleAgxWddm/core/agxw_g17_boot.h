@@ -169,10 +169,50 @@ struct agxw_g17_boot_config {
     struct agxw_g17_ops graph_ops;
     uint32_t trace_flags; /* subset of AGXW_G17_TRACE_ALLOWED */
     uint32_t perf_policy; /* AGXW_G17_PERF_NATIVE or AGXW_G17_PERF_NO_BOOST (items P1-P3) */
+    /* CNTFRQ_EL0 as read by the platform. Every wait deadline is measured on
+     * ops.counter in 24 MHz ticks, so admission refuses any other value. */
+    uint64_t counter_hz;
+};
+
+/* Waits measured in time (stage B, waits design 1a-1j). Deadlines are read on
+ * ops.counter from each wait's own origin; the iteration backstop (100 times
+ * the iterations the deadline needs at the nominal step) only bounds a
+ * counter that does not advance, and reports AGXW_G17_WAIT_BACKSTOP(). */
+#define AGXW_G17_COUNTER_HZ UINT64_C(24000000)
+#define AGXW_G17_COUNTER_PER_US (AGXW_G17_COUNTER_HZ / 1000000u)
+#define AGXW_G17_WAIT_BACKSTOP(cls, detail)                                                    \
+    (UINT64_C(0xB5C0000000000000) | ((uint64_t)(cls) << 40) |                                 \
+     ((uint64_t)(detail) & UINT64_C(0xffffffffff)))
+enum agxw_g17_wait_class {
+    AGXW_G17_WAIT_TX_BOOT = 0,   /* 1a: outbound FIFO full while booting, 12 s */
+    AGXW_G17_WAIT_TX_RUN = 1,    /* 1a: outbound FIFO full once running, 1.5 s */
+    AGXW_G17_WAIT_EPMAP = 2,     /* 1b: RTKit EPMAP, 25 s */
+    AGXW_G17_WAIT_IOP = 3,       /* 1c: IOP power ACK, 25 s */
+    AGXW_G17_WAIT_AP = 4,        /* 1d: AP power ACK, 25 s */
+    AGXW_G17_WAIT_INITDATA = 5,  /* 1e: initdata ACK, 5 s */
+    AGXW_G17_WAIT_COUNTERS = 6,  /* 1f: opening and idle-policy counters, 25 s */
+    AGXW_G17_WAIT_POWER = 7,     /* 1g: PMGR power state, 5 ms */
+    AGXW_G17_WAIT_HANDOFF = 8,   /* 1j: handoff lock spin, 20 ms */
+    AGXW_G17_WAIT_RETAINED = 9,  /* 1h: retained-stop ASC readback, 2.5 s */
+    AGXW_G17_WAIT_READBACK = 10, /* 1i: fault readback, 2.5 s */
+    AGXW_G17_WAIT_CLASSES = 11
+};
+#define AGXW_G17_WAIT_SLOTS 12u
+/* Durations in microseconds and counts only, never an address. A maximum is
+ * kept for the life of the boot object; a timeout keeps its last elapsed time. */
+struct agxw_g17_wait_record {
+    uint32_t max_us[AGXW_G17_WAIT_SLOTS];     /* longest wait that ended with its condition */
+    uint32_t timeout_us[AGXW_G17_WAIT_SLOTS]; /* elapsed at the last expiry, 0 = none */
+    uint32_t waits[AGXW_G17_WAIT_SLOTS];      /* waits that ended with their condition */
+    uint32_t timeouts[AGXW_G17_WAIT_SLOTS];   /* expiries (deadline or backstop) */
+    uint32_t backstops[AGXW_G17_WAIT_SLOTS];  /* expiries by the iteration backstop */
 };
 
 #define AGXW_G17_TRACE_MAGIC UINT32_C(0x42373147) /* 'G17B' */
-#define AGXW_G17_TRACE_VERSION 1u
+/* Version 2 appends `waits` (struct agxw_g17_wait_record); every version 1
+ * field keeps its offset. Decoder: integration/agx-wddm-g17-boot/decode-trace-v2.c. */
+#define AGXW_G17_TRACE_VERSION 2u
+#define AGXW_G17_TRACE_V1_SIZE 784u
 #define AGXW_G17_TRACE_APP_MESSAGES 8u
 
 struct agxw_g17_role_trace {
@@ -244,7 +284,14 @@ struct agxw_g17_boot_trace {
     int32_t graph_error;
     int32_t uat_status;
     struct agxw_g17_role_trace role[AGXW_G17_ROLES];
+    /* version 2 */
+    struct agxw_g17_wait_record waits;
 };
+_Static_assert(offsetof(struct agxw_g17_boot_trace, waits) == AGXW_G17_TRACE_V1_SIZE,
+               "trace v1 layout");
+_Static_assert(sizeof(struct agxw_g17_boot_trace) ==
+                   AGXW_G17_TRACE_V1_SIZE + sizeof(struct agxw_g17_wait_record),
+               "trace v2 size");
 
 struct agxw_g17_buffer_state {
     uint64_t request; /* first accepted request payload */
