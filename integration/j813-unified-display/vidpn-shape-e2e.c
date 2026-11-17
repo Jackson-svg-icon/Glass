@@ -35,6 +35,7 @@ typedef uint32_t D3DDDI_VIDEO_PRESENT_TARGET_ID; typedef int KIRQL;
 #include "AppleDisplayPresentCore.h"
 #include "AppleDisplayModeSetCensus.h"
 #include "AppleDisplayRuntimeTelemetry.h"
+#include "agxw_j813_admission.h" /* agxw_j813_cadence_matches: the flip start's cadence check (059647b) */
 
 #define TRUE 1
 #define FALSE 0
@@ -200,6 +201,8 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     struct asi_disp_surface FrameBuffer;
     struct asi_disp_timing NativeTiming;
     uint32_t ActiveRefreshHz;
+    uint32_t ActiveRefreshMilliHz;   /* what the caps report and the cadence check compares */
+    uint32_t ActiveVsyncPeriod100ns; /* what the unified flip start arms its nominal timer from */
     BOOLEAN ActiveFixed120Enabled;
     BOOLEAN PathEverLive;
     struct apple_display_runtime_telemetry_v1 RuntimeTelemetry;
@@ -542,6 +545,31 @@ static int monitor_sys_mode_from_edid(const uint8_t *edid, D3DKMDT_MONITOR_SOURC
 
 static uint8_t g_edid_received[ASI_DISP_EDID_SIZE];
 
+/* The timing selection as AppleDisplayStartDevice runs it (AppleDisplay.c: RefreshHz from
+ * asi_disp_j414s_select_fixed_refresh, the J813 owner's asi_disp_timing_j813_fixed(RefreshHz), the period from
+ * asi_disp_fixed_refresh_period_100ns(RefreshHz), ActiveRefreshMilliHz = RefreshHz * 1000u; the runner checks those
+ * lines), over every input the selection takes; every accepted J813 selection must give the same figures. */
+static uint32_t g_sel_hz, g_sel_period, g_sel_mhz;
+static unsigned g_sel_accepted, g_sel_disagree;
+static void j813_timing_selection(void)
+{
+    static const uint32_t fps[] = {60u << 16, (60u << 16) - 0x80u, 120u << 16, (120u << 16) + 0x80u, 59u << 16, 0u};
+    for (int takeover = 0; takeover < 2; takeover++)
+        for (int iomfb = 0; iomfb < 2; iomfb++)
+            for (int f120 = 0; f120 < 2; f120++)
+                for (unsigned i = 0; i < sizeof(fps) / sizeof(fps[0]); i++) {
+                    uint32_t hz = 0, period = 0;
+                    struct asi_disp_timing t;
+                    if (asi_disp_j414s_select_fixed_refresh(takeover, iomfb, f120, fps[i], &hz) != ASI_DISP_OK ||
+                        asi_disp_timing_j813_fixed(hz, &t) != ASI_DISP_OK ||
+                        asi_disp_fixed_refresh_period_100ns(hz, &period) != ASI_DISP_OK)
+                        continue;
+                    if (g_sel_accepted++ && (hz != g_sel_hz || period != g_sel_period || hz * 1000u != g_sel_mhz))
+                        g_sel_disagree++;
+                    g_sel_hz = hz; g_sel_period = period; g_sel_mhz = hz * 1000u;
+                }
+}
+
 static void device_init(APPLE_DISPLAY_DEVICE *d)
 {
     /* StartDevice's values for the J813 owner (AppleDisplay.c start: asi_disp_timing_j813_fixed(RefreshHz),
@@ -550,8 +578,10 @@ static void device_init(APPLE_DISPLAY_DEVICE *d)
     d->DxgkInterface.DxgkCbQueryVidPnInterface = query_vidpn_interface;
     d->FrameBuffer.width = ASI_DISP_J813_WIDTH; d->FrameBuffer.height = ASI_DISP_J813_HEIGHT;
     d->FrameBuffer.stride = ASI_DISP_J813_STRIDE;
-    if (asi_disp_timing_j813_fixed(60u, &d->NativeTiming) != ASI_DISP_OK) model_error("j813 timing");
-    d->ActiveRefreshHz = 60u;
+    if (asi_disp_timing_j813_fixed(g_sel_hz, &d->NativeTiming) != ASI_DISP_OK) model_error("j813 timing");
+    d->ActiveVsyncPeriod100ns = g_sel_period;
+    d->ActiveRefreshMilliHz = g_sel_mhz;
+    d->ActiveRefreshHz = g_sel_hz;
     d->ActiveFixed120Enabled = d->ActiveRefreshHz == ASI_DISP_J414S_REFRESH_HZ;
     d->RuntimeTelemetry.target_native_add_status = 0x7777;
     d->RuntimeTelemetry.target_fallback_add_status = 0x7777;
@@ -582,6 +612,7 @@ struct outcome {
     int monitor_equal_to_target;  /* model compare, across the monitor set */
     int edid_equal_to_target;
     UINT da_num, da_den;
+    uint32_t mhz_after, period_after, hz_after;
     int32_t native_slot, fallback_slot;
     ULONG target_add_status; int target_add_status_set;
 };
@@ -699,6 +730,11 @@ static void run_schedule(const char *name, enum rule rule, int embedded, struct 
     if (embedded) {
         AppleDisplayLibraryGetVSyncFrequency((PVOID)&dev, &o->da_num, &o->da_den);
         if (g_trace) fprintf(g_trace, "describe-allocation vsync=%u/%u\n", o->da_num, o->da_den);
+        /* What the unified flip start reads after everything above ran (Adapter->Display is this struct). */
+        o->mhz_after = dev.ActiveRefreshMilliHz; o->period_after = dev.ActiveVsyncPeriod100ns;
+        o->hz_after = dev.ActiveRefreshHz;
+        if (g_trace) fprintf(g_trace, "flip-start-inputs refresh_millihz=%u period_100ns=%u refresh_hz=%u\n",
+                             o->mhz_after, o->period_after, o->hz_after);
     }
     mset_free(mon); mset_free(v.src); mset_free(v.tgt);
     fprintf(g_trace, "end\n");
@@ -716,7 +752,8 @@ static void write_json(const char *cases, const char *name, const struct outcome
                "\"monitor_adds\": %d, \"monitor_modes_after\": %d, \"monitor_add_skipped\": %s, "
                "\"monitor_add_status\": %s, \"monitor_match_count\": %u, \"monitor_equal_to_target\": %d, "
                "\"edid_equal_to_target\": %d, \"describe_allocation\": [%u, %u], \"target_add_status\": %u, "
-               "\"native_slot\": %d, \"fallback_slot\": %d}\n",
+               "\"native_slot\": %d, \"fallback_slot\": %d, \"flip_start_refresh_millihz\": %u, "
+               "\"flip_start_period_100ns\": %u}\n",
             name, rule_name(rule), embedded, (uint32_t)o->first_status, o->first_step, o->target.TotalSize.cx,
             o->target.TotalSize.cy, o->target.ActiveSize.cx, o->target.ActiveSize.cy, o->target.VSyncFreq.Numerator,
             o->target.VSyncFreq.Denominator, o->target.HSyncFreq.Numerator, o->target.HSyncFreq.Denominator,
@@ -724,7 +761,8 @@ static void write_json(const char *cases, const char *name, const struct outcome
             o->pinned_rebuilds, o->pinned_matches, o->desired_tgt_shape, o->monitor_creates, o->monitor_adds,
             o->monitor_modes_after, o->mon_skipped_set ? (o->mon_skipped ? "1" : "0") : "null",
             o->mon_status_set ? "\"written\"" : "null", o->mon_match, o->monitor_equal_to_target,
-            o->edid_equal_to_target, o->da_num, o->da_den, o->target_add_status, o->native_slot, o->fallback_slot);
+            o->edid_equal_to_target, o->da_num, o->da_den, o->target_add_status, o->native_slot, o->fallback_slot,
+            o->mhz_after, o->period_after);
     fclose(f);
 }
 
@@ -773,6 +811,7 @@ int main(int argc, char **argv)
     }
     fclose(ef);
     int all = !strcmp(which, "all");
+    j813_timing_selection();
 #if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
     const int embedded = 1;
 #else
@@ -850,6 +889,34 @@ int main(int argc, char **argv)
         check(o.da_num == o.target.VSyncFreq.Numerator && o.da_den == o.target.VSyncFreq.Denominator &&
               o.da_num == 3342125u && o.da_den == 55704u,
               "Y: DescribeAllocation reports the target's VSyncFreq (3342125/55704)");
+        {
+            /* The flip start's cadence inputs under Y: from the timing selection, not from the raster the target
+             * now publishes, and unchanged by everything Y runs. Margin against the real check. */
+            const uint64_t exact = UINT64_C(10000000000);
+            uint64_t sc = (uint64_t)o.period_after * o.mhz_after;
+            uint64_t delta = sc > exact ? sc - exact : exact - sc;
+            uint64_t raster_mhz = ((uint64_t)o.target.VSyncFreq.Numerator * 1000u +
+                                   o.target.VSyncFreq.Denominator / 2u) / o.target.VSyncFreq.Denominator;
+            uint64_t sc_mixed = (uint64_t)o.period_after * raster_mhz;
+            uint64_t delta_mixed = sc_mixed > exact ? sc_mixed - exact : exact - sc_mixed;
+            char x[400];
+            check(g_sel_accepted > 0 && g_sel_disagree == 0 && g_sel_hz == 60u && g_sel_period == 166667u &&
+                  g_sel_mhz == 60000u,
+                  "Y: every J813 timing selection gives RefreshHz 60, period 166667, 60000 mHz");
+            check(o.mhz_after == g_sel_mhz && o.period_after == g_sel_period && o.hz_after == g_sel_hz,
+                  "Y: ActiveRefreshMilliHz and ActiveVsyncPeriod100ns are unchanged after the whole Y schedule");
+            check(agxw_j813_cadence_matches(o.period_after, o.mhz_after) && delta == 20000u && o.mhz_after == 60000u,
+                  "Y: the real cadence check passes the flip start's inputs: |166667 x 60000 - 10^10| = 20000, "
+                  "allowed 60000 (one third of a step)");
+            check(raster_mhz == 59998u && !agxw_j813_cadence_matches(o.period_after, (uint32_t)raster_mhz) &&
+                      delta_mixed == 313334u,
+                  "Y: counterfactual: had the raster's 59998 mHz reached the check beside 166667, it would refuse "
+                  "(313334 > 59998)");
+            snprintf(x, sizeof(x), "flip-start-margin delta=%llu allowed=%u mixed_raster_mhz=%llu mixed_delta=%llu "
+                     "selections=%u\n", (unsigned long long)delta, o.mhz_after, (unsigned long long)raster_mhz,
+                     (unsigned long long)delta_mixed, g_sel_accepted);
+            if (g_trace) fputs(x, g_trace);
+        }
 #else
         /* X': under the hypothesis it exists for (the hardware rejected the explicit target): NOTSPECIFIED
          * accepted. */

@@ -23,6 +23,7 @@ OPTION = 'Y'   # the expectations of the commit this copy ships in; the X' sibli
 R = pathlib.Path(__file__).resolve().parents[2]
 H = pathlib.Path(__file__).resolve().parent
 D = R / 'drivers/AppleDisplay'
+CORE = R / 'drivers/AppleAgxWddm/core'
 W = pathlib.Path('/Users/mcruz/.codex/worktrees/aura-windows-boot/aura-internal/build/windows-hardware')
 BOOT74 = W / 'display-j813-session-07/monitor-query-74-01/response.txt'
 # The EDID Windows received for the J813's panel on boot 74 (BasicDisplay's monitor MONITOR\APP1414, "Apple Panel"),
@@ -104,8 +105,8 @@ def build(o, name, cc, embedded):
         defs.append('-DAPPLE_DISPLAY_EMBEDDED_LIBRARY=1')
     cmd = [str(cc), '-std=c17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
            '-Wno-sign-compare', '-fsanitize=address,undefined', '-g', *defs, '-I' + str(o), '-I' + str(D),
-           '-o', str(o / name), str(H / 'vidpn-shape-e2e.c'), str(D / 'AppleDisplayModeCore.c'),
-           str(D / 'AppleDisplayEdidCore.c'), str(D / 'AppleDisplayJ813DmmCore.c')]
+           '-I' + str(CORE), '-o', str(o / name), str(H / 'vidpn-shape-e2e.c'), str(D / 'AppleDisplayModeCore.c'),
+           str(D / 'AppleDisplayEdidCore.c'), str(D / 'AppleDisplayJ813DmmCore.c'), str(CORE / 'agxw_j813_cadence.c')]
     p = subprocess.run(cmd, capture_output=True, text=True)
     (o / (name + '.build.log')).write_text(p.stdout + p.stderr)
     assert p.returncode == 0, (name, p.stderr[-3000:])
@@ -157,7 +158,7 @@ def main():
               D / 'AppleDisplayEdidCore.c', D / 'AppleDisplayEdidCore.h', D / 'AppleDisplayJ813DmmCore.c',
               D / 'AppleDisplayJ813DmmCore.h', D / 'AppleDisplayModeSetCensus.h', D / 'AppleDisplayRuntimeTelemetry.h',
               D / 'AppleDisplayPresentCore.h', D / 'AppleDisplayLibrary.h', R / 'drivers/AppleAgxWddm/build-macos.sh',
-              D / 'build-macos.sh', CLANG_CL]
+              D / 'build-macos.sh', CORE / 'agxw_j813_cadence.c', CORE / 'agxw_j813_admission.h', CLANG_CL]
     before = {str(p): pin(p) for p in inputs}
 
     # The EDID: boot 74's receipt (untrusted data, parsed as JSON only) must still carry EDID_B64.
@@ -234,6 +235,28 @@ def main():
             'if (!Device->ActiveFixed120Enabled) {\n        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonitorAddSkipped", 1u,'
             in body(src, 'AppleDisplayRecommendMonitorModesInner'),
     }
+    # The flip start's cadence inputs: every writer of ActiveRefreshMilliHz / ActiveVsyncPeriod100ns in the
+    # AppleDisplay and AppleAgxWddm sources (an assignment or an address handed out), with file:line.
+    writers = []
+    for p in sorted(list(D.glob('*.c')) + list((R / 'drivers/AppleAgxWddm/km').glob('*.c')) + list(CORE.glob('*.c'))):
+        t = p.read_text(errors='replace')
+        for m in re.finditer(r'(?:\b\w+(?:->|\.)(ActiveRefreshMilliHz|ActiveVsyncPeriod100ns)\s*=(?!=)|'
+                             r'&\s*\w+(?:->|\.)(?:\w+\.)?(ActiveRefreshMilliHz|ActiveVsyncPeriod100ns)\b)', t):
+            writers.append('%s:%d %s [%s]' % (p.relative_to(R), t.count('\n', 0, m.start()) + 1,
+                                              ' '.join(t[m.start():t.index('\n', m.start())].split()),
+                                              enclosing(t, m.start())))
+    start = body(src, 'AppleDisplayStartDevice')
+    checks['cadence inputs: the only writers are a zero clear and AppleDisplayStartDevice (no other file, no fill)'] = (
+        len(writers) == 4 and all(w.startswith('drivers/AppleDisplay/AppleDisplay.c:') for w in writers) and
+        sum(1 for w in writers if '= 0;' in w) == 2 and
+        sum(1 for w in writers if w.endswith('[AppleDisplayStartDevice]') and '= 0;' not in w) == 2)
+    checks['cadence inputs: StartDevice sets them from the selection\'s RefreshHz only'] = (
+        'asi_disp_fixed_refresh_period_100ns(\n            RefreshHz, &Device->ActiveVsyncPeriod100ns)' in start and
+        'Device->ActiveRefreshMilliHz = RefreshHz * 1000u;' in start and
+        start.count('&RefreshHz)') == 1 and 'asi_disp_j414s_select_fixed_refresh(' in start and
+        re.search(r'\bRefreshHz\s*=(?!=)', start) is None)
+    checks['cadence inputs: the unified start is AppleDisplayStartDevice (library forward)'] = re.search(
+        r'APPLE_DISPLAY_LIBRARY_FORWARD_STATUS\(\s*AppleDisplayLibraryStartDevice, AppleDisplayStartDevice,', src) is not None
     if OPTION == 'Y':
         checks['Y: the predicate is FALSE in the embedded build and unchanged in the standalone one'] = (
             '#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)\n    return FALSE;\n#else\n'
@@ -242,7 +265,8 @@ def main():
         checks["X': the predicate is unchanged"] = '{\n    return AppleDisplayJ813OwnerActive();\n}' in pred
     (o / 'source-checks.json').write_text(json.dumps({'checks': checks, 'fill_dmm_sites': fill_sites,
                                                       'predicate_sites': pred_sites, 'direct_fill_sites': direct,
-                                                      'changed_under_drivers_AppleDisplay': other}, indent=1) + '\n')
+                                                      'changed_under_drivers_AppleDisplay': other,
+                                                      'cadence_input_writers': writers}, indent=1) + '\n')
     assert all(checks.values()), {n: v for n, v in checks.items() if not v}
 
     cc = pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve()
