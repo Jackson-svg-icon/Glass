@@ -2781,13 +2781,19 @@ int main(int argc, char **argv)
               "wddm: service publishes the fragment after the TA, then retires tag 0x1234 once (items 72, 73)");
         check(agxw_g17_job_service(job, &tag) == AGXW_G17_JOB_SERVICE_IDLE,
               "wddm: nothing in flight after retirement: idle (item 73)");
-        /* Item 75: refusals before any write; the session continues. */
+        /* Item 75: refusals before any write; the session continues.
+         * 5b271c9 (FAILURE-MODES-target-rebuild.md:9-15) deliberately stopped
+         * refusing a changed render size: the target is rebuilt instead.
+         * That acceptance is exercised with the target model by
+         * agx-wddm-g17-target-lifecycle, which includes this file. Submitting
+         * `wide` here would leave a generation in flight that this fixed
+         * 256x256 model cannot retire, so only the bad VDM base stays. */
+        (void)wide;
         d0 = jm.doorbells;
-        check(agxw_g17_job_submit(job, &wide, sizeof(wide), 1, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
-                  agxw_g17_job_submit(job, &bad, sizeof(bad), 2, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
+        check(agxw_g17_job_submit(job, &bad, sizeof(bad), 2, &expectation) == AGXW_G17_JOB_ERR_TRANSLATE &&
                   jm.doorbells == d0 && job->trace.failed_stage == 0 && job->succeeded &&
                   job->generation_count == 2 && boot->running && !boot->faulted,
-              "wddm: a changed size and a bad VDM base are refused before any write (item 75)");
+              "wddm: a bad VDM base is refused before any write (item 75)");
         {
             /* Item 85: driver memory is never a valid command address. */
             struct agxw_g17_uapi_cmd_render evil = cmd;

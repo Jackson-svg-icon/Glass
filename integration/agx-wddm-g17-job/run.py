@@ -121,8 +121,12 @@ MUTANTS = [
      [(SLOTS, "    write_slots(j, NULL, umad);\n")]),
     # The malicious client's lists (directory, free list, page list) kept as A
     # left them, with everything else reset: B takes A's entries.
+    # 5b271c9 added the same memset to the target rebuild; anchor on the
+    # scrub loop's own header so the mutant still hits the handoff scrub.
     ("scrub_keeps_client_allocator_lists", "handoff",
-     [("        memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);\n",
+     [("    for (uint32_t i = 0; i < count; i++)\n    {\n"
+       "        memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);\n",
+       "    for (uint32_t i = 0; i < count; i++)\n    {\n"
        "        if (objects[i] != &j->usc_directory && objects[i] != &j->usc_freelist &&\n"
        "            objects[i] != &j->page_list)\n"
        "            memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);\n"),

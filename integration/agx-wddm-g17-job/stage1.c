@@ -198,12 +198,15 @@ static int open_on(struct agxw_kernel_uat_mapper *mapper, uint64_t ttb0, uint64_
 static void cube_first(void)
 {
     struct jknobs k = {.split = 1};
-    struct agxw_g17_uapi_cmd_render cube, triangle, tib5, tib8, wide;
+    struct agxw_g17_uapi_cmd_render cube, triangle, tib5, tib8, msaa2, wide;
     static struct agxw_g17_job_request plan[AGXW_G17_JOB_PLAN_MAX];
     uint64_t ttb0 = 0, ttb1 = 0;
     uint32_t n;
     int r, same;
     shape(&cube, 8), shape(&triangle, 0), shape(&tib5, 10), shape(&tib8, 16);
+    /* Translator-accepted 2-sample layout (translate.c:487-489); its
+     * tib_blocks is samples << 16 (translate.c:716-719), over the cap. */
+    shape(&msaa2, 8), msaa2.base.samples = 2u, msaa2.base.ppp_multisamplectl = 0x44ccu;
     shape(&wide, 8), wide.base.width_px = 128u;
     job_ops.split_delay_us = 100;
     check(start(&k, NULL) == 0 && boot->running && device_vm(&ttb0, &ttb1, 0, 0) == 0,
@@ -237,10 +240,32 @@ static void cube_first(void)
     /* 5. Refusals at a retired generation (failure modes 1, 3, 4, 5). */
     refused("cube-first tib 5 (sample_size_B 10)", &tib5, AGXW_G17_JOB_MISMATCH_TIB_BLOCKS, 4u, 5u, 0u);
     refused("cube-first tib 8 (sample_size_B 16)", &tib8, AGXW_G17_JOB_MISMATCH_TIB_BLOCKS, 4u, 8u, 0u);
-    refused("cube-first width 256 -> 128", &wide, AGXW_G17_JOB_MISMATCH_WIDTH, 256u, 128u, 1u);
-    check(job->refusal.retained[4] == 4u && job->refusal.command[4] == 4u && job->refusal.mismatch_mask == 1u,
-          "stage1 cube-first width 256 -> 128: tib_blocks still recorded (4 retained, 4 in the command), not "
-          "compared; only width mismatches");
+    /* 5b271c9 (FAILURE-MODES-target-rebuild.md:9-15): a width change is a
+     * target rebuild, not a refusal (submit compare=0, agxw_g17_job.c:2186);
+     * agx-wddm-g17-target-lifecycle covers it. The refusal kept here is the
+     * one a translator-accepted multisample command still meets. */
+    refused("cube-first 2 samples (tib samples << 16)", &msaa2, AGXW_G17_JOB_MISMATCH_TIB_BLOCKS, 4u,
+            UINT64_C(2) << 16, 0u);
+    check(job->refusal.mismatch_mask == (1u << (AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u)) &&
+              job->refusal.compared == 0u && job->refusal.command[0] == 0u, /* job.c:747-750: filled only when compared */
+          "stage1 cube-first 2 samples: only tib_blocks flagged; shapes are not compared or recorded since 5b271c9 "
+          "(width retained %llu, command %llu)",
+          (unsigned long long)job->refusal.retained[0], (unsigned long long)job->refusal.command[0]);
+    {
+        /* The public compare (agxw_g17_job_check_command, used by the offline
+         * refusal replay tool) still compares width..utile_config and never
+         * tib_blocks (failure modes 1 and 4); submit stopped asking for it. */
+        struct agxw_g17_job_refusal cw, ct;
+        int rw = agxw_g17_job_check_command(job, &wide, sizeof(wide), 1, NULL, NULL, &cw);
+        int rt = agxw_g17_job_check_command(job, &triangle, sizeof(triangle), 1, NULL, NULL, &ct);
+        check(rw == AGXW_G17_JOB_ERR_TRANSLATE && cw.compared == 1u &&
+                  cw.mismatch == AGXW_G17_JOB_MISMATCH_WIDTH && cw.mismatch_mask == 1u &&
+                  cw.retained[0] == 256u && cw.command[0] == 128u && cw.retained[4] == 4u && cw.command[4] == 4u &&
+                  rt == 0 && ct.compared == 1u && ct.mismatch_mask == 0u && ct.retained[4] == 4u &&
+                  ct.command[4] == 0u,
+              "stage1 cube-first compare API: width 256 -> 128 flagged alone; tib 4 -> 0 not compared "
+              "(got %d/%u/0x%x, %d/0x%x)", rw, cw.mismatch, cw.mismatch_mask, rt, ct.mismatch_mask);
+    }
     /* 6. The session continues: a triangle after the refusals. */
     r = generation(&triangle, 0u, 0x5105u, 0);
     verify("cube-first", 5u, "triangle", 0u, r, ttb0);
