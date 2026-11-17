@@ -185,19 +185,35 @@ static void dart_stop(struct asi_j813_session *s, uint8_t reason,
                                    chunk);
 }
 
-/* Ruling F: the fault state equal to the owner-start baseline. */
+/* Ruling F, narrowed after boot 149: the fault state against the owner-start
+ * baseline. Both DARTs' exception bitmaps, BLOCK_ERROR and DIAG_LOCK always;
+ * a stream's STATUS and ADDR_LO/HI only while its bit is set in its DART's
+ * bitmap in either snapshot (Linux reads a stream's record only for a set
+ * bit, apple-dart.c e50ba38:3819-3841). STATUS bit 12 of sid 0, the stream
+ * the owner maps, stays always compared: its meaning is not established.
+ * Reads only; nothing is written or cleared, and the baseline is unchanged. */
+#define ASI_J813_DART_STATUS_BIT12 UINT32_C(0x1000)
 static int dart_moved(const struct asi_j813_dart_snapshot *b,
                       const struct asi_j813_dart_snapshot *n)
 {
+    const uint32_t sid0 = UINT32_C(1) << ASI_J813_SCANOUT_SID;
+    const uint32_t sid23 = UINT32_C(1) << ASI_J813_DCP_SID;
+    const int sid0_pending = ((b->disp0_bitmap | n->disp0_bitmap) & sid0) != 0;
+    const int sid23_pending = ((b->dcp_bitmap | n->dcp_bitmap) & sid23) != 0;
+
     return n->status != 0 || b->status != 0 ||
            n->disp0_bitmap != b->disp0_bitmap ||
            n->disp0_block != b->disp0_block ||
-           n->disp0_diag != b->disp0_diag ||
-           n->sid0_status != b->sid0_status || n->sid0_lo != b->sid0_lo ||
-           n->sid0_hi != b->sid0_hi || n->dcp_bitmap != b->dcp_bitmap ||
+           n->disp0_diag != b->disp0_diag || n->dcp_bitmap != b->dcp_bitmap ||
            n->dcp_block != b->dcp_block || n->dcp_diag != b->dcp_diag ||
-           n->sid23_status != b->sid23_status || n->sid23_lo != b->sid23_lo ||
-           n->sid23_hi != b->sid23_hi;
+           ((n->sid0_status ^ b->sid0_status) &
+            ASI_J813_DART_STATUS_BIT12) != 0 ||
+           (sid0_pending &&
+            (n->sid0_status != b->sid0_status || n->sid0_lo != b->sid0_lo ||
+             n->sid0_hi != b->sid0_hi)) ||
+           (sid23_pending &&
+            (n->sid23_status != b->sid23_status ||
+             n->sid23_lo != b->sid23_lo || n->sid23_hi != b->sid23_hi));
 }
 static int scanout_invalidate(struct asi_j813_stream_context *c)
 {
