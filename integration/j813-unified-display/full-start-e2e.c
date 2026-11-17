@@ -171,12 +171,14 @@ int main(int argc,char**argv){assert(argc==2);AGXW_ADAPTER a;ULONG ns,nc;int r;c
  /* ---- The gate: every kind refused with a recorded reason (FP15). ---- */
  {uint8_t render[8]={0},compute[8]={1,0},other[8]={7,0},priv[32]={0};NTSTATUS g;
   priv[0]=6;priv[28]=1;/* v6 with one primary-write range */
-  g=AgxwJ813NoProducerRefuse(&a,render,8u,NULL,0u,1u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_RENDER]==1&&journal_count==1&&journal_reason==AGXW_G17_REASON_NO_PRODUCER,"render submit refused, counted, journaled with NO_PRODUCER");
+  g=AgxwJ813NoProducerRefuse(&a,render,8u,NULL,0u,1u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_RENDER]==1&&journal_count==1&&journal_reason==AGXW_G17_REASON_NO_PRODUCER&&(journal_where&AGXW_J813_NP_WHERE_STATE_SET),"render submit refused, counted, journaled with NO_PRODUCER and the recorded state");
   g=AgxwJ813NoProducerRefuse(&a,compute,8u,NULL,0u,2u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_COMPUTE]==1&&journal_count==2,"compute submit refused, counted, journaled");
   g=AgxwJ813NoProducerRefuse(&a,render,8u,(const struct agxw_submit_private*)(const void*)priv,32u,3u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_GPU_WRITE]==1&&a.J813NoProducerRefused[AGXW_J813_NP_RENDER]==2&&(journal_where&0x100u),"v6 primary-write declaration refused and counted as a GPU-write declaration");
   g=AgxwJ813NoProducerRefuse(&a,other,8u,NULL,0u,4u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_OTHER]==1,"any other command refused");
   g=AgxwJ813NoProducerRefuse(&a,NULL,0u,NULL,0u,5u);check(g==STATUS_NOT_SUPPORTED&&a.J813NoProducerRefused[AGXW_J813_NP_OTHER]==2,"an empty command refused");
-  a.J813NoGpuProducer=0;g=AgxwJ813NoProducerRefuse(&a,render,8u,NULL,0u,6u);check(g==STATUS_SUCCESS&&journal_count==5,"outside the state the gate passes work on unchanged (render-only adapters)");}
+  /* Fail safe: the owner decides, not the flag; a FALSE flag never opens the gate. */
+  a.J813NoGpuProducer=0;g=AgxwJ813NoProducerRefuse(&a,render,8u,NULL,0u,6u);check(g==STATUS_NOT_SUPPORTED&&journal_count==6&&!(journal_where&AGXW_J813_NP_WHERE_STATE_SET),"unified owner with the state flag clear: still refused, journaled without the state bit");
+  a.J813NoGpuProducer=1;a.StartMode=AGXW_START_MODE_G17_RENDER;g=AgxwJ813NoProducerRefuse(&a,render,8u,NULL,0u,7u);check(g==STATUS_SUCCESS&&journal_count==6,"not the unified owner: the gate passes work on unchanged (render-only adapters)");a.StartMode=AGXW_START_MODE_FULL;}
  /* ---- Refusals before the arm: nothing consumed (FP3, FP24). ---- */
  reset(&a);fail_stage=1;r=start(&a,&ns,&nc);check(r!=0&&reg_unified&&reg_session&&reg_probe&&!strstr(events,"unified-arm"),"failure before the arm consumes nothing");save(argv[1],"before-arm",r);
  reset(&a);reg_unified=0;r=start(&a,&ns,&nc);check(r!=0&&reg_session&&reg_probe&&!strstr(events,"marker")&&!strstr(events,"pool"),"unarmed start: refused at the arm, DCP arms intact, no marker or pool");save(argv[1],"unarmed",r);

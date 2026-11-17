@@ -153,10 +153,10 @@ def main():
         (m / 'full-start-kmd.inc').write_bytes((o / 'full-start-kmd.inc').read_bytes())
         text = (m / file).read_text()
         if name == 'gate-off':
-            # The gate reads the state; make it read a field that is always 0.
-            at = text.index('AgxwJ813NoProducerRefuse(')
-            assert 'J813NoGpuProducer' in text[at:], name
-            text = text[:at] + text[at:].replace('J813NoGpuProducer', 'J813NoGpuProducerReserved[0]', 1)
+            # The gate's deciding condition (fail-safe form, 57de19d): the owner test.
+            needle = 'if (!AgxwIsJ813UnifiedOwner(Adapter))\n        return STATUS_SUCCESS;'
+            assert text.count(needle) == 1, name
+            text = text.replace(needle, 'if (1)\n        return STATUS_SUCCESS;')
         else:
             assert text.count(old) >= 1, name
             text = text.replace(old, new)
