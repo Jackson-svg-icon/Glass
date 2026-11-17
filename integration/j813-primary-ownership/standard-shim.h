@@ -109,7 +109,7 @@ static bool AgxwBackingPoolElasticReleaseLocked(PAGXW_ADAPTER a,void*p,size_t n)
 struct agxw_g17_job {bool retired;};
 typedef struct {bool Inflight,JobBroken,Published;uint32_t Context;unsigned PendingCount;void*PrimaryWrites;struct agxw_g17_job*Job;} AGXW_G17R_VM;
 struct model_boot {bool running,faulted;struct{struct{void*cpu;uint64_t physical;}regions[6];}config;};
-typedef struct {struct model_boot*Boot;LONG Lost,TimeoutPending;AGXW_G17R_VM Vm[4];} AGXW_G17R_STATE;
+typedef struct {struct model_boot*Boot;LONG Lost,TimeoutPending,Outstanding;AGXW_G17R_VM Vm[4];ULONG IdleServiceMs,IdlePolls;uint64_t LastIdlePoll;} AGXW_G17R_STATE;
 static AGXW_G17R_STATE cpu_state;static struct model_boot cpu_boot;
 static AGXW_G17R_STATE*AgxwG17rState(PAGXW_ADAPTER a){(void)a;return &cpu_state;}
 static bool agxw_g17_job_retirement_proven(struct agxw_g17_job*j){return j->retired;}

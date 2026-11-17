@@ -216,6 +216,33 @@ M4. A TDR on the unified owner reaches the G14 recovery: ResetFromTimeout
     AgxwRestartAscCpuRetained is reachable only through
     AgxwTryFullGpuRestart, which only AgxwRestartFromTimeout calls after the
     guard; the G17 handler calls no ASC or firmware function.
+M4b. Ruling 10 (supersedes ruling 9's deferred-step form). For the unified
+    owner, AgxwG17RenderTimeout records the timeout and returns success. It
+    sets no TimeoutPending, no Lost and no fault, and arms no poll, so the
+    deferred step (agxw_g17_boot_fault, cpu_stop_all) is never armed and CPU
+    access readiness is unchanged. Readiness gates the CDD blt, the snapshot
+    refill, primary paging transfers and the unified stop's stage 0. A
+    refused primary paging transfer fails as
+    STATUS_GRAPHICS_ALLOCATION_BUSY, which is bugcheck 0x10E on the next
+    move of a primary (boot 105).
+    Flip slots across a timeout: nothing is touched. A pending present stays
+    pending, and the queued flip slots stay queued.
+    - If the timeout's cause is a present whose D590 never comes (M5), the
+      worker keeps breaking on the pending present. The 8 slots can then
+      fill, and the post-restart SetVidPnSourceAddress returns
+      STATUS_DEVICE_BUSY (AppleAgxWddmDisplay.c:4472-4476): the flip is not
+      queued.
+    - What dxgkrnl does next is its own. The likely end is another timeout
+      after TdrDelay and the frozen picture (M5); past TdrLimitCount the
+      machine crashes.
+    Case: the standard-scanout workflow runs the actual AgxwG17RenderTimeout,
+    AgxwG17rTakeTimeoutLocked and AgxwG17rServiceLocked: reset, restart,
+    five services, then readiness and a CDD present. A render-only contrast
+    keeps today's behaviour. Mutant tdr-unified-pending (today's form) is
+    killed.
+    Named open item for after the arm: a real firmware fault while idle (the
+    idle poll's agxw_g17_boot_fault) still makes readiness FALSE and wedges
+    the display paths. On the sheet that is the frozen-picture ending.
 M5. A late or missing flip completion, or a DCP crash.
     - The cookie never advances, and the vsync timer keeps reporting the
       displayed address.

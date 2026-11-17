@@ -2555,6 +2555,22 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
 
     if (st == NULL)
         return STATUS_SUCCESS;
+    /* Ruling 10 (M4): the J813 unified owner has no GPU producer (its gate
+     * refuses every submit), so nothing is on the firmware and a timeout
+     * changes no session state. It is recorded and reported as success:
+     * no TimeoutPending, no Lost, no fault, no poll armed. The deferred step
+     * (AgxwG17rTakeTimeoutLocked: agxw_g17_boot_fault, cpu_stop_all) is never
+     * armed, and AgxwG17RenderCpuAccessReadyLocked, which the CDD blt, the
+     * snapshot refill, primary paging transfers and the unified stop's
+     * stage 0 require, stays as it was. */
+    if (AgxwIsJ813UnifiedOwner(Adapter))
+    {
+        AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
+                       AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,
+                       (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
+                           ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
+        return STATUS_SUCCESS;
+    }
     /* No lock: this can run synchronously inside DxgkCbNotifyInterrupt from
      * the service's notify loop. The next service step faults the session. */
     if (!Restart && InterlockedCompareExchange(&st->Lost, 0, 0) == 0)

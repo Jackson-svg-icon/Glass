@@ -310,11 +310,48 @@ int main(void)
         CHECK(AgxwStandardSnapshotAccount(&adapter, FALSE, FALSE, 7u, 0u, 17039360u, &rec) &&
                   rec.failures == 1u && rec.copies == 2u && rec.lock_waits == 3u && rec.lock_wait_total_us == 47u,
               "copy record: a failed refill counts its lock wait and a failure, not a copy");
-        locked = held_lock;
         printf("RECORD ");
         for (size_t i = 0; i < sizeof(rec); i++)
             printf("%02x", ((const unsigned char *)&rec)[i]);
         printf("\n");
+        locked = held_lock;
+    }
+    /* Ruling 10 (M4): the actual AgxwG17RenderTimeout (reset, then restart) on the live
+     * unified owner, then the actual poll service step several times, then the actual
+     * readiness predicate and CDD present that the display and paging paths require. */
+    {
+        AGXW_G17R_STATE *s = &cpu_state;
+        AGXW_DISPLAY_ALLOCATION_VIEW view = {0};
+        tdr_records = tdr_poll_arms = tdr_cpu_stop_all = 0;
+        model_unified_owner = 1;
+        s->Lost = s->TimeoutPending = 0;
+        s->IdleServiceMs = 0;
+        CHECK(AgxwG17RenderTimeout(&adapter, FALSE) == STATUS_SUCCESS &&
+                  AgxwG17RenderTimeout(&adapter, TRUE) == STATUS_SUCCESS && tdr_records == 2 &&
+                  tdr_poll_arms == 0 && !s->TimeoutPending && !s->Lost,
+              "ruling 10: reset and restart on the unified owner are recorded; nothing pending, nothing lost, no poll armed");
+        for (int i = 0; i < 5; i++)
+            AgxwG17rServiceLocked(s);
+        CHECK(tdr_cpu_stop_all == 0 && !cpu_boot.faulted && !s->Lost,
+              "ruling 10: five poll services after the timeout never reach cpu_stop_all; the session is not lost");
+        CHECK(AgxwG17RenderCpuAccessReadyLocked(&adapter),
+              "ruling 10: CPU access readiness stays TRUE (the CDD blt, the refill, primary paging transfers and the unified stop's stage 0 gate on it)");
+        paint(&shadow, 0x53000001u);
+        CHECK(AgxwStandardCddLocked(&adapter, &shadow, &a, &rect, 1, &rect, &rect, 0, false, &view) == 0 &&
+                  view.Allocation == &a,
+              "ruling 10: a CDD present into the standard primary proceeds after the timeout");
+        a.DisplayReferenceCount--;
+        /* Contrast: the render-only route keeps today's behaviour. */
+        model_unified_owner = 0;
+        tdr_poll_arms = 0;
+        CHECK(AgxwG17RenderTimeout(&adapter, FALSE) == STATUS_SUCCESS && s->TimeoutPending && tdr_poll_arms == 1,
+              "contrast: a render-only adapter's reset still sets TimeoutPending and arms the poll");
+        AgxwG17rServiceLocked(s);
+        CHECK(tdr_cpu_stop_all == 1 && s->Lost && !AgxwG17RenderCpuAccessReadyLocked(&adapter),
+              "contrast: its next poll service faults the session (cpu_stop_all) and readiness goes FALSE, as today");
+        model_unified_owner = 1;
+        s->Lost = s->TimeoutPending = 0;
+        cpu_boot.faulted = 0;
     }
     printf("WORKFLOW PASS checks=%u hardware=false\n", checks);
     return 0;

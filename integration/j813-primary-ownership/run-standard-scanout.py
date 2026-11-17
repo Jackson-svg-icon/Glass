@@ -9,7 +9,7 @@ is (actual session and scanout cores, simulated DCP that checks every scanned
 page and byte). Two translation units, linked. Create-only artifact folder;
 result.json pins every input. Offline only; no hardware claim.
 """
-import argparse, hashlib, json, subprocess, sys
+import argparse, hashlib, json, re, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run import function
@@ -45,6 +45,9 @@ def main():
               t.index('/* DeviceLock held. CPU source identity', t.index('struct _AGXW_PRIMARY_WRITE_SET {'))]
     code = ('#include "standard-shim.h"\n#include "agxw_cdd_copy.h"\n' + block + pool +
             function(g17, 'AgxwG17RenderCpuAccessReadyLocked') +
+            # Ruling 10 (M4): the actual TDR handler and the poll service's timeout step.
+            '\n#include "tdr-model.h"\n' + '\n'.join(function(g17, n) for n in
+            ('AgxwG17rTakeTimeoutLocked', 'AgxwG17rServiceLocked', 'AgxwG17RenderTimeout')) +
             '\ntypedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;\n' + write +
             '\n#define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3\n' + '\n'.join(function(t, n) for n in FUNCS))
     (o / 'actual.h').write_text(code)
@@ -59,7 +62,7 @@ def main():
     files = [D / 'km/AppleAgxWddmMemory.c', D / 'km/AppleAgxWddmG17Render.c', D / 'core/agxw_memory.h',
              D / 'core/agxw_contract.h', D / 'core/agxw_contract.c', D / 'core/agxw_profile.c',
              D / 'core/agxw_cdd_copy.h', D / 'core/agxw_cdd_copy.c', H / 'run.py', H / 'run-standard-scanout.py',
-             H / 'standard-shim.h', H / 'standard-scanout-e2e.c', H / 'scanout-model.c', H / 'scanout-model.h',
+             H / 'standard-shim.h', H / 'tdr-model.h', H / 'standard-scanout-e2e.c', H / 'scanout-model.c', H / 'scanout-model.h',
              Path(harness), A / 'tests/run-host-tests.sh',
              R / 'integration/j813-unified-display/STANDARD-PRIMARY-FAILURES.md',
              R / 'integration/j813-unified-display/FULL-NO-PRODUCER-FAILURES.md',
@@ -121,6 +124,19 @@ def main():
         assert refill.index('AgxwStandardSnapshotFillLocked(') < refill.index('ExReleasePushLockExclusive(') < \
             refill.rindex('AgxwDisplayAccountSnapshotCopy('), 'accounted after the lock is released'
         assert 'L"AgxwJ813SnapshotCopyV1"' in account and 'REG_BINARY' in account, 'record value name'
+        # Ruling 10: the paths the case shows proceeding all gate on the predicate it runs,
+        # and nothing in km/ but the G17 glue reads Lost or TimeoutPending.
+        mem, main_c = t, (D / 'km/AppleAgxWddm.c').read_text()
+        assert 'AgxwG17RenderCpuAccessReadyLocked(Adapter)' in function(mem, 'AgxwMemoryPagingTransferLocked'), \
+            'primary paging transfer gates on the readiness predicate'
+        assert 'AgxwG17RenderCpuAccessReadyLocked(Adapter)' in function(main_c, 'AgxwJ813StopUnified'), \
+            'the unified stop stage 0 gates on the readiness predicate'
+        assert 'AgxwG17RenderCpuAccessReadyLocked(' in function(mem, 'AgxwStandardCpuReadyLocked')
+        for f in (D / 'km').glob('*.c'):
+            if f.name != 'AppleAgxWddmG17Render.c':
+                assert not re.search(r'->(?:Lost|TimeoutPending)\b', f.read_text()), f.name
+        fault = (D / 'core/agxw_g17_boot.c').read_text()
+        assert 'cpu_stop_all(b);' in function(fault, 'agxw_g17_boot_fault'), 'boot_fault stops both CPUs'
         j['copy_record'] = d
         # Mutants of the actual KMD snapshot code: each must fail the workflow.
         mutants = []
@@ -128,6 +144,9 @@ def main():
                 ('snapshot-copy-skipped',
                  'RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + index] + offset, span.Bytes + used, n);',
                  '(void)used; (void)index; (void)offset; (void)pool;'),
+                ('tdr-unified-pending',
+                 'if (AgxwIsJ813UnifiedOwner(Adapter))\n    {',
+                 'if (0)\n    {'),
                 ('held-snapshot-reused',
                  'if (pool->Snapshots[slot].References == 0 && pool->Snapshots[slot].Owner == NULL &&',
                  'if (pool->Snapshots[slot].References >= 0 &&')]:
