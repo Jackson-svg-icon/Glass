@@ -1,0 +1,46 @@
+# UMD stack rebuild: how it could be wrong (written before the merge and before any build)
+
+Scope: rebuild AuroraD3D11Triton.dll (and the files built with it), the renamed DXVK pair and vulkan_asahi.dll for Windows ARM64
+on this Mac, with the toolchains already on disk, and bind every binary to its source commit, toolchain and command. Nothing is
+registered, staged or installed. Known identities: 4a5fb596… (729a30c, ran on boots 140 and 153), d2939efc… (ce611b1),
+06cec3d2… (ff94438); DXVK pair c36b1639… / 884b87ef…; vulkan_asahi 6a039e7f… (Mesa ad6e0e20, ran), 8ecacae4… (Mesa f98855c).
+
+Each line: the failure, then the check that must catch it.
+
+- R1 Wrong source tree: a dirty worktree, untracked or ignored files, or a regenerated file reach the compiler. Build only from
+  `git archive` exports of named commits; record the tree id; every compiled input must lie in the export or in the pinned toolchain.
+- R2 The merge changes UMD code: a conflict choice alters a compiled input. After the merge, umd/**, gpu/dxvk-port/** and
+  integration/j813-primary-runtime/** must equal ff94438 byte for byte; the only other compiled inputs that may differ are 0240a506's
+  drivers/AppleAgxWddm/core files, listed by name.
+- R3 Toolchain or header drift since 2026-11-10: llvm-mingw, mingw import libraries, WDK/SDK 26100.6584. Compare current hashes with
+  the pins in the preserved ce611b1 inputs-before.json; any difference is reported, not ignored.
+- R4 The wrong compiler runs (script defaults point at missing $HOME/Toolchains, or a Homebrew clang). Set CC and TOOLCHAINS
+  explicitly; record `--version` and the resolved path; the dependency files must name only pinned inputs.
+- R5 Host inputs leak in (macOS SDK headers, a Python that changes a generated header). The staged winddk/d3d10umddi.h and every
+  compiled header are hashed and compared with the preserved build's actual-compiled-inputs.json.
+- R6 The build is not deterministic (link time, embedded absolute path, build id, link order). Calibrate: rebuild ce611b1 and require
+  d2939efc exactly, with only the source root in `__FILE__` and the link time set from the preserved file. Two builds of one tree
+  must match once those two inputs are fixed.
+- R7 The path mapping changes more than `__FILE__`. Caught by R6: the calibration must be byte-identical, not "close".
+- R8 Timestamp recovery patches the wrong bytes and misses a real match, or claims one by patching. Offsets are taken from
+  llvm-readobj and proven on the calibration file; a found time is then given to the linker and the linker's own output is hashed.
+- R9 A false "identical": hashing a stale copy, the unstripped file, or a copy in another folder. Hash the build's output path
+  directly; record size; every quoted hash rechecked with shasum.
+- R10 The DXVK gate is satisfied by a substitute: the original backend manifest (j813-bridge-lifecycle) is gone. Only a manifest
+  produced by a DXVK build on this host may feed build-macos.sh's patch gates; never a hand-written one.
+- R11 A build needs the network (git submodules, meson wraps, package caches). Builds run with downloads disabled; a missing input
+  stops that part with the exact missing path.
+- R12 A build writes into another worktree (Mesa source, ~/.codex/worktrees) or the takeover worktree. Build directories live in the
+  scratch folder; git status of every touched worktree is recorded before and after.
+- R13 Mesa from the wrong commit. Record the commit; calibrate the method against the preserved f98855c build 8ecacae4… before
+  trusting a build of the fences tip.
+- R14 Host workflows read the preserved copies or ~/.codex paths instead of this branch, or write under ~/.codex. Every workflow is
+  run with explicit paths into this branch and the scratch folder; scripts that hard-code ~/.codex outputs are not run as is.
+- R15 A workflow passes vacuously (zero cases, mutants not compiled, missing inputs read as success). Report cases, checks and
+  mutants that failed as required, per workflow.
+- R16 An environment failure (a removed pinned file) is reported as a regression, or the reverse. Each failure is classified with the
+  missing path or the failing check.
+- R17 The ICD JSON is regenerated with different bytes than 68381563… and called the same. Its source and substitutions are
+  recorded; a byte mismatch is stated.
+- R18 The identity of the shipped line is misreported: the branch-tip UMD compiles 0240a506's agxw_contract, so it cannot equal any
+  earlier binary. Each build records which contract file hashes it compiled.
