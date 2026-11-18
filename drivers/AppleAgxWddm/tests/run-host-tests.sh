@@ -40,6 +40,12 @@ EXPECTED_PLAIN=33
 EXPECTED_SANITIZE=31
 EXPECTED_SAFETY=2
 
+# The sanitizer options this run inherited ("x" + value when set), recorded as
+# ignored: the sanitizer phase sets its own (see UBSAN_OPTIONS below).
+inherited_asan=${ASAN_OPTIONS+x$ASAN_OPTIONS}
+inherited_ubsan=${UBSAN_OPTIONS+x$UBSAN_OPTIONS}
+inherited_lsan=${LSAN_OPTIONS+x$LSAN_OPTIONS}
+
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out_arg=
 tree_arg=
@@ -89,6 +95,7 @@ finish() {
     OUT=$out ERROR=$1 TREE_DIR=$tree ROOT_DIR=$root SCRIPT=$script_root/tests/run-host-tests.sh \
     SCRIPT_ROOT=$script_root M1N1_GIT=$m1n1_git ABI_COMMIT=$M1N1_ABI_COMMIT ABI_PATH=$M1N1_ABI_PATH \
     HDR=$hdr HDR_BLOB=$hdr_blob STARTED=$started FINISHED=$finished \
+    INH_ASAN=$inherited_asan INH_UBSAN=$inherited_ubsan INH_LSAN=$inherited_lsan \
     EXPECTED="plain=$EXPECTED_PLAIN asan-ubsan=$EXPECTED_SANITIZE safety=$EXPECTED_SAFETY" \
     python3 - <<'EOF'
 import hashlib, json, os, subprocess, sys
@@ -153,6 +160,11 @@ report = {
         "repo": os.path.normpath(E["M1N1_GIT"]), "commit": E["ABI_COMMIT"], "path": E["ABI_PATH"],
         "blob": E["HDR_BLOB"] or None, "copy": E["HDR"] or None,
         "sha256": sha(E["HDR"]) if E["HDR"] and Path(E["HDR"]).is_file() else None}},
+    "sanitizer_env": {
+        "used": {"UBSAN_OPTIONS": "halt_on_error=1", "ASAN_OPTIONS": None, "LSAN_OPTIONS": None},
+        "inherited_ignored": {k: (E[v][1:] if E[v] else None) for k, v in
+                              (("ASAN_OPTIONS", "INH_ASAN"), ("UBSAN_OPTIONS", "INH_UBSAN"),
+                               ("LSAN_OPTIONS", "INH_LSAN"))}},
     "expected": expected, "ran": ran, "passed": passed,
     "cases": cases, "failures": failures,
     "sources": sources, "sources_digest": digest,
@@ -546,9 +558,12 @@ run_check kernel-safety python3 "$root/tests/check-kernel-safety.py"
 
 # UBSan reports and carries on by default, so a report would leave a zero exit
 # and a PASS row; halt_on_error makes it the non-zero exit the verdict reads.
-# Last, so it overrides any halt_on_error already in the environment.
-UBSAN_OPTIONS=${UBSAN_OPTIONS:+$UBSAN_OPTIONS:}halt_on_error=1
+# Set outright, not appended: an inherited abort_on_error=0:exitcode=0 turns an
+# ASan or UBSan report into exit 0 whatever comes after it. Inherited values
+# are ignored and recorded in result.json (sanitizer_env).
+UBSAN_OPTIONS=halt_on_error=1
 export UBSAN_OPTIONS
+unset ASAN_OPTIONS LSAN_OPTIONS
 
 if command -v clang >/dev/null 2>&1; then
     sanitize_and_run agxw-contract \
