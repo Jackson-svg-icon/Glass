@@ -16,6 +16,13 @@ The set:
   primary's pages never mapped zero-copy) is proven by reading the source; not yet pinned by any case. Its first case,
   C1.14, will live there, and a case a step adds must gate that step's build.
   It gates on its recorded baseline, not on PASS (EXPECTED_FAILURES below; ruling (b), 2026-11-18).
+- 28 from producer step S1: the driver's own host gate, drivers/AppleAgxWddm/tests/run-host-tests.sh (dead since
+  df52231, repaired on codex/j813-harness-repair, merged at 54508f7). It writes result.json with 66 cases (33 plain
+  suites, 31 sanitizer runs, 2 kernel-safety checks) and exits non-zero on any failure, on zero suites, or when its
+  named m1n1 input commit is missing. Baselines (recorded by the repair worker): PASS 66 of 66 at 0240a50's driver
+  source, at 283bf55 and at bfe7212.
+- Cumulative from S1 on: every step's new cases are in the set too (S1's in j813-present-recopy and in the S1 entry
+  below).
 External inputs, read only: the Mu tree (mu-unified) and the Mesa tree (ownership), as for 0240a50; the asahi
 workspace's pinned WDK/SDK headers (g17-paging).
 """
@@ -31,6 +38,7 @@ I = W / "integration"
 MU = "/Volumes/Untitled/aurora-silicon/j813-worktrees/j813-mu-unified"
 MESA = "/Users/mcruz/.codex/worktrees/j813-primary-write-ownership/j813-g17-windows"
 ASAHI = "/Volumes/Untitled/aurora-silicon/asahi-workspace"
+M1N1 = "/Volumes/Untitled/aurora-silicon/m1n1"  # the host gate's named input commit lives here (read only)
 
 
 def flows(o):
@@ -63,6 +71,9 @@ def flows(o):
         "ram-overlap": ["python3", I / "j813-unified-display/ram-overlap-run.py", "--out", o / "ram-overlap"],
         # 27th, from producer S1 (see the docstring).
         "g17-paging": ["python3", I / "agx-wddm-g17-paging/run.py", "--output", o / "g17-paging", "--workspace", ASAHI],
+        # 28th, from producer S1: the driver's own host gate (29 core suites plus the kernel-API safety gate),
+        # repaired on codex/j813-harness-repair and merged (9e7978a).
+        "agxw-host": ["sh", W / "drivers/AppleAgxWddm/tests/run-host-tests.sh", "--out", o / "agxw-host", "--m1n1-git", M1N1],
     }
 
 
