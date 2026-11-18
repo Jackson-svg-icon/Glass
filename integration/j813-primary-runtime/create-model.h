@@ -6,6 +6,7 @@
 static struct {
     unsigned allocate_flags[OBS_MAX], allocate_primary[OBS_MAX], allocate_count;
     unsigned bridge_set, bridge_clear, bridge_info, bridge_calls;
+    unsigned long long bridge_reserved;
     unsigned texture_misc[OBS_MAX], texture_count;
 } obs;
 static int bridge_mode;
@@ -47,6 +48,14 @@ static HRESULT ID3D11Device1_CreateTexture2D(ID3D11Device1 *d, const D3D11_TEXTU
                                              const void *init, ID3D11Texture2D **out)
 {
     (void)d; (void)init;
+    /* DXVK's linear-export contract (gpu/dxvk-port/patches/0005, as relaxed by 0007 for runtime-owned
+     * resources): a linear image must be render-target capable, one 2D subresource, DEFAULT usage. */
+    if ((x->MiscFlags & TRITON_D3D11_MISC_LINEAR_EXPORT) != 0u &&
+        ((x->BindFlags & D3D11_BIND_RENDER_TARGET) == 0u || x->MipLevels != 1u || x->ArraySize != 1u ||
+         x->SampleDesc.Count != 1u || x->Usage != D3D11_USAGE_DEFAULT || x->CPUAccessFlags != 0u)) {
+        *out = NULL;
+        return E_INVALIDARG;
+    }
     *out = new_texture(x);
     return S_OK;
 }
@@ -91,9 +100,10 @@ static int tritonBridgeBeginResource(struct triton_bridge_resource_scope *s, str
                                      unsigned vidpn, unsigned se, unsigned sset, unsigned sclear, unsigned sinfo,
                                      unsigned svidpn)
 {
-    (void)s; (void)pD; (void)h; (void)reserved; (void)vidpn; (void)sset; (void)sclear; (void)sinfo; (void)svidpn;
+    (void)s; (void)pD; (void)h; (void)vidpn; (void)sset; (void)sclear; (void)sinfo; (void)svidpn;
     assert(se == 0u);
     obs.bridge_calls++;
+    obs.bridge_reserved = reserved;
     obs.bridge_set = set;
     obs.bridge_clear = clear;
     obs.bridge_info = info;

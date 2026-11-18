@@ -78,3 +78,8 @@ Added before the standard-only primary change (coordinator ruling B, 2026-11-17 
   the runtime allocation retired. With an exact backend, every BGRA/BGRX primary must be created. Workflow:
   run-create.py variant standard-linear (create-linear-e2e.c), recorded RED/GREEN and not gating. Red at a37d8b7+: 27 of 27 cases
   violate (created without linear export).
+  Extended by ruling PM16 (2026-11-17, both sides): the pitch of a standard primary is exactly width × 4, so PITCH_ALIGN128 must never
+  be set where it would change it (12160 against 12096 at width 3024; a 3024×1964 shape is added). The declaration uses existing
+  contract fields: bridge flag set exactly PRIMARY|SHAREABLE with PITCH_ALIGN128 cleared, and the reserved word the standard
+  descriptor of width, height and format. The model now enforces DXVK's linear-export contract (render-target bind required, patch
+  0005/0007). Red: 30 of 30.
