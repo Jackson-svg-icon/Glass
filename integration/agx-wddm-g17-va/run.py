@@ -53,6 +53,8 @@ HEADERS = [CORE / n for n in ("agxw_profile.h", "agxw_contract.h", "agxw_paging.
                               "agxw_g17_params.h", "agxw_g17_translate.h",
                               "agxw_dma_copy.h")] + [UAT / "agx_uat.h"]
 JOB_REPLAY = ROOT / "integration/agx-wddm-g17-job/replay.c"
+JOB_RUN = ROOT / "integration/agx-wddm-g17-job/run.py"
+TREE = ROOT  # the driver sources; --tree points it at an export (use_tree)
 
 LINUX_REVISION = "e50ba38b24140fc0751b811ea093c8f843bcec76"
 DEFAULT_LINUX = "/Volumes/Untitled/aurora-silicon/linux"
@@ -165,6 +167,37 @@ SANITIZED = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-g", "-fsanitize=addres
              "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"]
 
 
+def use_tree(tree):
+    """Takes every driver source, header and mutant anchor from <tree>/drivers, e.g. an export
+    of another commit's driver source; the harness (this folder, the job replay) stays this
+    checkout's."""
+    global TREE, CORE, KMD, UAT, PROFILE_C, CONTRACT_C, PAGING_C, PARAMS_C, JOB_C, DMA_C
+    global C_SOURCES, HEADERS, MUTANTS
+    old_core = CORE
+    TREE = tree
+    CORE = tree / "drivers/AppleAgxWddm/core"
+    KMD = tree / "drivers/AppleAgxGpu/cores/kmd-uapi-core"
+    UAT = tree / "drivers/AppleAgxGpu/cores/agx-uat-core"
+    PROFILE_C, CONTRACT_C, PAGING_C = CORE / "agxw_profile.c", CORE / "agxw_contract.c", CORE / "agxw_paging.c"
+    PARAMS_C, JOB_C, DMA_C = CORE / "agxw_g17_params.c", CORE / "agxw_g17_job.c", CORE / "agxw_dma_copy.c"
+    C_SOURCES = [PROFILE_C, CONTRACT_C, PAGING_C, PARAMS_C, DMA_C, UAT / "agx_uat.c"]
+    HEADERS = [CORE / n for n in ("agxw_profile.h", "agxw_contract.h", "agxw_paging.h",
+                                  "agxw_g17_params.h", "agxw_g17_translate.h",
+                                  "agxw_dma_copy.h")] + [UAT / "agx_uat.h"]
+    MUTANTS = [(CORE / source.relative_to(old_core), name, old, new)
+               for source, name, old, new in MUTANTS]
+
+
+def rel(p):
+    """A source's name in the receipt: relative to the driver tree or to this checkout."""
+    for base in (TREE, ROOT):
+        try:
+            return str(p.relative_to(base))
+        except ValueError:
+            pass
+    return str(p)
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -189,7 +222,8 @@ def extract_covers(job_text):
             "KERNEL_START", "KERNEL_END")
     defines = [m.group(0) for m in re.finditer(r"^#define (\w+) .*$", job_text, re.M)
                if m.group(1) in want]
-    assert len(defines) == len(want), f"agxw_g17_job.c: constants {len(defines)}/{len(want)}"
+    if len(defines) != len(want):  # not assert: python -O strips asserts
+        raise RuntimeError(f"agxw_g17_job.c: constants {len(defines)}/{len(want)}")
     start = job_text.index("static int translate_covers(")
     depth, i = 0, job_text.index("{", start)
     while True:
@@ -201,19 +235,114 @@ def extract_covers(job_text):
             "\n".join(defines) + "\n" + job_text[start:i] + "\n")
 
 
+def c_value(expr, defs, seen=()):
+    """One of the job replay's address expressions, with C's meaning: numbers, UINT64_C(n),
+    names from the replay's own #defines, +, -, ?: and parentheses (uint64 arithmetic).
+    Anything else raises; nothing is read as 0 (REPAIR-20261118, items 1-2)."""
+    tokens = re.findall(r"0[xX][0-9a-fA-F]+|\d+|\w+|\S", expr)
+    pos = 0
+
+    def take(want=None):
+        nonlocal pos
+        t = tokens[pos] if pos < len(tokens) else None
+        if t is None or (want is not None and t != want):
+            raise ValueError(f"job table: expected {want or 'a term'} at {t!r} in {expr!r}")
+        pos += 1
+        return t
+
+    def number(t):
+        if not re.fullmatch(r"0[xX][0-9a-fA-F]+|0|[1-9]\d*", t):
+            raise ValueError(f"job table: not a plain number {t!r} in {expr!r}")
+        return int(t, 0)
+
+    def primary():
+        t = take()
+        if t == "(":
+            v = cond()
+            take(")")
+            return v
+        if t == "UINT64_C":
+            take("(")
+            v = number(take())
+            take(")")
+            return v
+        if t[0].isdigit():
+            return number(t)
+        if re.fullmatch(r"[A-Za-z_]\w*", t) and t in defs and t not in seen:
+            return c_value(defs[t], defs, seen + (t,))
+        raise ValueError(f"job table: unknown name or token {t!r} in {expr!r}")
+
+    def add():
+        v = primary()
+        while pos < len(tokens) and tokens[pos] in ("+", "-"):
+            r = primary() if take() == "+" else -primary()
+            v = (v + r) & M64
+        return v
+
+    def cond():
+        v = add()
+        if pos < len(tokens) and tokens[pos] == "?":
+            take("?")
+            a = cond()
+            take(":")
+            b = cond()
+            return a if v else b
+        return v
+
+    value = cond()
+    if pos != len(tokens):
+        raise ValueError(f"job table: trailing {tokens[pos:]} in {expr!r}")
+    return value
+
+
 def parse_job_objects(text):
-    """x_objects and the USC blocks from the job suite's replay."""
-    defs = {m.group(1): int(m.group(2), 16) for m in
-            re.finditer(r"^#define (X_\w+) UINT64_C\((0x[0-9a-fA-F]+)\)", text, re.M)}
-    body = re.search(r"\} x_objects\[\] = \{(.*?)\};", text, re.S).group(1)
+    """x_objects and the USC blocks from the job suite's replay, as the job suite builds it.
+
+    Since 949b637 the table's addresses are expressions over AGXW_G17_COLD_MODEL (two
+    placements). They are evaluated with the replay's own #ifndef default, the placement the job
+    suite builds and proves (job/run.py passes no -D for it). Every entry must evaluate; an entry
+    that does not is an error, never a skipped row. Returns (objects, model, table entries)."""
+    defs = {}
+    for m in re.finditer(r"^#define ([A-Za-z_]\w*)[ \t]+(.*?)[ \t]*(?:/\*.*|//.*)?$", text, re.M):
+        if defs.setdefault(m.group(1), m.group(2)) != m.group(2):
+            raise ValueError(f"job replay: {m.group(1)} is defined twice, differently")
+    match = re.search(r"\} x_objects\[\] = \{(.*?)\};", text, re.S)
+    if not match:
+        raise ValueError("job replay: no x_objects table")
+    body, entries, depth, start = match.group(1), [], 0, None
+    for i, ch in enumerate(body):
+        if ch == "{":
+            depth += 1
+            if depth == 1:
+                start = i + 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                entries.append(body[start:i])
+        elif depth == 0 and not (ch.isspace() or ch == ","):
+            raise ValueError(f"job replay: x_objects holds {ch!r} outside an entry")
+    if depth != 0 or not entries:
+        raise ValueError(f"job replay: x_objects has {len(entries)} entries, braces depth {depth}")
     objects = []
-    for va, nbytes, guards in re.findall(r"\{(\w+|UINT64_C\(0x[0-9a-fA-F]+\)), (0x[0-9a-fA-F]+), (\d)\}",
-                                         body):
-        v = defs[va] if va in defs else int(re.search(r"0x[0-9a-fA-F]+", va).group(0), 16)
-        objects.append((v, int(nbytes, 16), int(guards)))
+    for entry in entries:
+        fields, level, last = [], 0, 0
+        for i, ch in enumerate(entry):
+            level += {"(": 1, ")": -1}.get(ch, 0)
+            if ch == "," and level == 0:
+                fields.append(entry[last:i])
+                last = i + 1
+        fields.append(entry[last:])
+        if len(fields) != 3:
+            raise ValueError(f"job replay: x_objects entry {{{entry}}} has {len(fields)} fields")
+        objects.append(tuple(c_value(f.strip(), defs) for f in fields))
+    base, stride = c_value("X_USC_BLOCK0", defs), c_value("X_USC_BLOCK_STRIDE", defs)
     for k in range(19):
-        objects.append((defs["X_USC_BLOCK0"] + k * defs["X_USC_BLOCK_STRIDE"], 0x200000, 2))
-    return sorted(objects)
+        objects.append((base + k * stride, 0x200000, 2))
+    # None for a table older than the switch; a table that uses it without its default fails
+    # above, on the unknown name.
+    model = {"AGXW_G17_COLD_MODEL": c_value("AGXW_G17_COLD_MODEL", defs)
+             if "AGXW_G17_COLD_MODEL" in defs else None}
+    return sorted(objects), model, len(entries)
 
 
 def kmd_ranges():
@@ -456,7 +585,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--linux", type=Path, default=Path(DEFAULT_LINUX))
     parser.add_argument("--no-mutants", action="store_true")
+    parser.add_argument("--tree", type=Path, default=ROOT,
+                        help="the driver sources: a checkout or an export holding drivers/ "
+                             "(default: this checkout)")
     args = parser.parse_args()
+    use_tree(args.tree.resolve())
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     cc = os.environ.get("CC", "clang")
@@ -485,10 +618,13 @@ def main():
                            "(span arithmetic tested, enabling conditions not). In the head "
                            "[0x10_0040_0000, 0x10_0200_0000) a raw bind is dropped, not "
                            "refused."},
-              "sources": {str(p.relative_to(ROOT)): sha(p.read_bytes()) for p in
+              "tree": str(TREE),
+              "tree_note": (TREE / "TREE").read_text().strip() if (TREE / "TREE").is_file() else None,
+              "no_mutants": args.no_mutants,
+              "sources": {rel(p): sha(p.read_bytes()) for p in
                           [HERE / n for n in ("FAILURE-MODEL.md", "README.md", "run.py",
                                               "reference.rs", "replay.c")] + C_SOURCES +
-                          [JOB_C, JOB_REPLAY] + HEADERS},
+                          [JOB_C, JOB_REPLAY, JOB_RUN] + HEADERS},
               "linux": {"revision": LINUX_REVISION, "files": {}},
               "commands": [], "failures": []}
     failures = report["failures"]
@@ -519,7 +655,8 @@ def main():
                                    f"{LINUX_REVISION}:{ASAHI}/{name}"],
                                   capture_output=True, check=True).stdout
             report["linux"]["files"][name] = {"sha256": sha(data), "pinned": pinned}
-            assert sha(data) == pinned, f"{name}: SHA-256 differs from the pin"
+            if sha(data) != pinned:  # not assert: python -O strips asserts
+                raise RuntimeError(f"{name}: SHA-256 differs from the pin")
             linux[name] = data.decode()
         ref_text = (HERE / "reference.rs").read_text()
         blocks = re.findall(r"// BEGIN EXCERPT (\S+) (\d+)-(\d+)\n(.*?)\n\s*// END EXCERPT",
@@ -535,9 +672,15 @@ def main():
             failures.append({"reason": f"only {len(blocks)} excerpts"})
 
         # 2. The KMD's objects in the client VM are where the job suite proves them.
-        parsed = parse_job_objects(JOB_REPLAY.read_text())
+        # The placement compared is the one the job suite builds: the replay's own model
+        # default. A job runner that overrode it would prove another placement.
+        if "AGXW_G17_COLD_MODEL" in JOB_RUN.read_text():
+            raise RuntimeError("the job runner sets AGXW_G17_COLD_MODEL; the placement it proves "
+                               "is no longer the replay's default")
+        parsed, model, entries = parse_job_objects(JOB_REPLAY.read_text())
         held = sorted((va, n, g) for _, va, n, g in OBJECTS)
         report["objects"] = {"count": len(held), "equal_job_suite": parsed == held,
+                             "job_table_entries": entries, "job_model": model,
                              "span": [hex(min(v for v, _, _ in held)),
                                       hex(max(v + n + g * P for v, n, g in held))]}
         if parsed != held:
@@ -571,7 +714,8 @@ def main():
         for name in ("reference-checked", "reference-wrapping", "replay"):
             run([out / name, out / "cases.txt", out / f"results-{name}.txt"], f"{name}-run.log")
             results[name] = (out / f"results-{name}.txt").read_text().splitlines()
-            assert len(results[name]) == len(rows), f"{name}: {len(results[name])} results"
+            if len(results[name]) != len(rows):  # not assert: python -O strips asserts
+                raise RuntimeError(f"{name}: {len(results[name])} results for {len(rows)} cases")
         linux_rows = (results["reference-checked"], results["reference-wrapping"])
         case_failures, stats, walk, usc_differences, winsys_only_usc = judge(
             rows, *linux_rows, results["replay"])
