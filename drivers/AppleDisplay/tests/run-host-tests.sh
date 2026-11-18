@@ -48,20 +48,35 @@ if ! gate_env_clean; then
     dropped=$(gate_env_names |
         /usr/bin/grep -v -x -E 'HOME|TMPDIR|J813_SESSION_REPLAY_DIR|J813_CRASHLOG_CAPTURE' |
         /usr/bin/sort -u | /usr/bin/tr '\n' ' ')
+    # The marker is this shell's process id: exec keeps it, so after a real
+    # re-exec GATE_REEXEC equals $$.
     exec /usr/bin/env -i PATH="$GATE_PATH" HOME="${HOME:-/var/empty}" TMPDIR="${TMPDIR:-/tmp}" \
-        GATE_REEXEC=1 GATE_DROPPED="$dropped" \
+        GATE_REEXEC=$$ GATE_DROPPED="$dropped" \
         ${J813_SESSION_REPLAY_DIR+"J813_SESSION_REPLAY_DIR=$J813_SESSION_REPLAY_DIR"} \
         ${J813_CRASHLOG_CAPTURE+"J813_CRASHLOG_CAPTURE=$J813_CRASHLOG_CAPTURE"} \
         /bin/sh "$0" "$@"
 fi
+# A run that did not re-execute (the caller handed over an environment that
+# was already the allowed set) records "not re-executed", not GATE_DROPPED:
+# that list is the caller's to write then. Even after a re-exec it is only
+# what the first pass wrote, so it is a record, not a proof.
+if [ "${GATE_REEXEC:-}" = "$$" ]; then gate_reexecuted=1; else gate_reexecuted=0; fi
+# git reads no configuration but the repository's own. HOME passes through,
+# and with it the caller's ~/.gitconfig; /usr/bin/git (Xcode's) also reads a
+# system file of its own. GIT_CONFIG_NOSYSTEM drops that one.
+GIT_CONFIG_GLOBAL=/dev/null
+GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 
 # The toolchain: cc and clang from /usr/bin; python3 is one named interpreter,
 # Homebrew's python@3.11 by absolute path (coordinator's ruling, 2026-11-18).
 # The session-v7 decoder needs Python 3.10 or later (`dict | None`):
 # /usr/bin/python3 is 3.9.6 and fails 12 of the 17 replay records, while
 # python3.11 decodes all 17. Not whatever python3 is first on PATH. A run on
-# another toolchain says so in result.json (toolchain_matches_baseline), and
-# does not fail for it.
+# another toolchain says so in result.json's first lines
+# (toolchain_matches_baseline, toolchain_differs) and in the verdict line, and
+# does not fail for it. Every python3 call is -I -B (no user site, no
+# PYTHON* variables, no __pycache__ written).
 GATE_PYTHON=/opt/homebrew/opt/python@3.11/bin/python3.11
 BASELINE_TOOLCHAIN="cc: Apple clang version 21.0.0 (clang-2100.4.1.1) | clang: Apple clang version 21.0.0 (clang-2100.4.1.1) | python3: Python 3.11.18"
 
@@ -111,15 +126,19 @@ cc_bin=
 clang_bin=
 python_bin=
 toolchain=
+disagree=
 write_result() { # result error
     if [ -n "$python_bin" ] && [ -x "$python_bin" ]; then
+        gate_dropped=
+        if [ "$gate_reexecuted" = 1 ]; then gate_dropped=${GATE_DROPPED:-}; fi
         RESULT=$1 ERROR=$2 OUT=$out TREE_DIR=${tree:-} SCRIPT=$script_root/tests/run-host-tests.sh \
         SCRIPT_ROOT=$script_root TOOLS=$tools STARTED=$started STEP=$step \
         PLAIN=$plain_ran SANITIZE=$sanitize_ran RECORDS=$records CRASHLOGS=$crashlogs \
         EXPECTED="plain=$EXPECTED_PLAIN asan-ubsan=$EXPECTED_SANITIZE" \
         CC_BIN=$cc_bin CLANG_BIN=$clang_bin PY_BIN=$python_bin TOOLCHAIN=$toolchain \
-        BASELINE_TOOLCHAIN=$BASELINE_TOOLCHAIN GATE_PATH=$GATE_PATH DROPPED=${GATE_DROPPED:-} \
-        "$python_bin" -I - <<'EOF'
+        BASELINE_TOOLCHAIN=$BASELINE_TOOLCHAIN GATE_PATH=$GATE_PATH DROPPED=$gate_dropped \
+        REEXECUTED=$gate_reexecuted \
+        "$python_bin" -I -B - <<'EOF'
 import hashlib, json, os, subprocess, time
 from pathlib import Path
 E = os.environ
@@ -134,9 +153,28 @@ def version(p):
         return None
     r = subprocess.run([p, "--version"], capture_output=True, text=True)
     return ((r.stdout or r.stderr).splitlines() or [None])[0]
+def line(*cmd):
+    r = subprocess.run(list(cmd), capture_output=True, text=True)
+    return ((r.stdout or "").splitlines() or [None])[0] if r.returncode == 0 else None
 tree = Path(E["TREE_DIR"]) if E["TREE_DIR"] else None
+# A toolchain that differs from the baselines' does not fail the run; it is said in
+# the result's first lines, part by part.
+differs = [("%s (the baselines': %s)" % (now, then)) for now, then in
+           zip(E["TOOLCHAIN"].split(" | "), E["BASELINE_TOOLCHAIN"].split(" | ")) if now != then]
+if len(E["TOOLCHAIN"].split(" | ")) != len(E["BASELINE_TOOLCHAIN"].split(" | ")):
+    differs.append("toolchain %r (the baselines': %r)" % (E["TOOLCHAIN"], E["BASELINE_TOOLCHAIN"]))
+# /usr/bin/cc and /usr/bin/clang are xcrun shims: the compiler that ran is the
+# selected Xcode's (DEVELOPER_DIR and SDKROOT are unset after env -i).
+xcrun_clang = line("/usr/bin/xcrun", "-f", "clang")
+xcode = {"xcode_select_p": line("/usr/bin/xcode-select", "-p"),
+         "xcrun_f_clang": xcrun_clang, "xcrun_f_clang_version": version(xcrun_clang),
+         "xcrun_f_cc": line("/usr/bin/xcrun", "-f", "cc")}
+reexecuted = E["REEXECUTED"] == "1"
 report = {
-    "result": E["RESULT"], "error": E["ERROR"] or None, "failed_at": None if E["RESULT"] == "PASS" else E["STEP"],
+    "result": E["RESULT"],
+    "toolchain_matches_baseline": E["TOOLCHAIN"] == E["BASELINE_TOOLCHAIN"],
+    "toolchain_differs": differs or None,
+    "error": E["ERROR"] or None, "failed_at": None if E["RESULT"] == "PASS" else E["STEP"],
     "scope": "host: AppleDisplay portable cores, 20 C suites and 20 ASan/UBSan reruns, and the J813 session "
              "replay's gate and crash records decoded against their expectations; no hardware, no WDK",
     "started": E["STARTED"], "finished": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -151,18 +189,35 @@ report = {
     "ran": {"plain": int(E["PLAIN"]), "asan-ubsan": int(E["SANITIZE"])},
     "decoded": {"gate_records": int(E["RECORDS"]), "crash_records": int(E["CRASHLOGS"])},
     "cases": int(E["PLAIN"]) + int(E["SANITIZE"]) + int(E["RECORDS"]) + int(E["CRASHLOGS"]),
-    "environment": {"path": E["GATE_PATH"], "dropped": E["DROPPED"].split(),
-                    "dropped_means": "inherited and ignored: the run re-executed under env -i and /bin/sh",
+    "environment": {"path": E["GATE_PATH"], "reexecuted": reexecuted,
+                    "dropped": E["DROPPED"].split() if reexecuted else "not re-executed",
+                    "dropped_means": ("inherited and ignored: the run re-executed under env -i and /bin/sh; "
+                                      "the names as its first pass listed them (a record, not a proof)")
+                                     if reexecuted else
+                                     "the caller's environment was already the allowed set: no re-exec",
                     "sanitizer_options": {"UBSAN_OPTIONS": "halt_on_error=1", "ASAN_OPTIONS": None,
                                           "LSAN_OPTIONS": None}},
-    "toolchain": {k: {"path": E[v] or None, "realpath": os.path.realpath(E[v]) if E[v] else None,
-                      "version": version(E[v])}
-                  for k, v in (("cc", "CC_BIN"), ("clang", "CLANG_BIN"), ("python3", "PY_BIN"))},
+    "toolchain": dict({k: {"path": E[v] or None, "realpath": os.path.realpath(E[v]) if E[v] else None,
+                           "version": version(E[v])}
+                       for k, v in (("cc", "CC_BIN"), ("clang", "CLANG_BIN"), ("python3", "PY_BIN"))},
+                      git={"path": "/usr/bin/git", "version": version("/usr/bin/git"),
+                           "config": "the repository's own only (GIT_CONFIG_GLOBAL=/dev/null, "
+                                     "GIT_CONFIG_NOSYSTEM=1)"},
+                      xcode=xcode),
     "toolchain_baseline": E["BASELINE_TOOLCHAIN"],
-    "toolchain_matches_baseline": E["TOOLCHAIN"] == E["BASELINE_TOOLCHAIN"],
 }
 (Path(E["OUT"]) / "result.json").write_text(json.dumps(report, indent=1) + "\n")
 EOF
+        # The file must say what the shell decided: the shell holds the
+        # verdict, and the Python above only writes it down.
+        file_verdict=$(/usr/bin/sed -n 's/^ "result": "\([A-Za-z]*\)",$/\1/p' "$out/result.json" | /usr/bin/head -1)
+        if [ "$file_verdict" != "$1" ]; then
+            disagree="the verdict disagrees: the suite's own $1, result.json ${file_verdict:-unreadable}"
+            echo "FAIL: $disagree" >&2
+            /bin/mv "$out/result.json" "$out/result.disagreed.json"
+            printf '{"result": "FAILED", "error": "%s"}\n' "$disagree" > "$out/result.json"
+            return 1
+        fi
     else
         printf '{"result": "%s", "error": "%s"}\n' "$1" "$2" > "$out/result.json"
     fi
@@ -295,13 +350,13 @@ fi
 step=decode
 for record in "$J813_SESSION_REPLAY_DIR"/*.record.bin; do
     [ -e "$record" ] || break
-    "$python_bin" -I "$tools/decode-apple-display-j813-session-v7.py" \
+    "$python_bin" -I -B "$tools/decode-apple-display-j813-session-v7.py" \
         "$record" --expect "${record%.record.bin}.expect.json"
     records=$((records + 1))
 done
 for record in "$J813_SESSION_REPLAY_DIR"/*.crashlog.bin; do
     [ -e "$record" ] || break
-    "$python_bin" -I "$tools/decode-apple-display-j813-crashlog.py" \
+    "$python_bin" -I -B "$tools/decode-apple-display-j813-crashlog.py" \
         "$record" --expect "${record%.crashlog.bin}.expect.json"
     crashlogs=$((crashlogs + 1))
 done
@@ -313,7 +368,7 @@ fi
 # tests/check-j813-crashlog-capture.sh; the harness above already failed
 # if the file is missing or its SHA-256 differs.
 if [ -n "${J813_CRASHLOG_CAPTURE:-}" ]; then
-    "$python_bin" -I "$tools/decode-apple-display-j813-crashlog.py" \
+    "$python_bin" -I -B "$tools/decode-apple-display-j813-crashlog.py" \
         "$J813_CRASHLOG_CAPTURE" --expect \
         "$J813_SESSION_REPLAY_DIR/j813-crashlog-b109-raw.expect.json"
 fi
@@ -440,6 +495,11 @@ if [ "$plain_ran" -ne "$EXPECTED_PLAIN" ] || [ "$sanitize_ran" -ne "$EXPECTED_SA
     error="partial run: plain $plain_ran of $EXPECTED_PLAIN, asan-ubsan $sanitize_ran of $EXPECTED_SANITIZE"
     exit 1
 fi
-write_result PASS ""
+if ! write_result PASS ""; then
+    error=$disagree
+    exit 1
+fi
 finished=1
-echo "apple-display host suite: PASS (plain $plain_ran/$EXPECTED_PLAIN, asan-ubsan $sanitize_ran/$EXPECTED_SANITIZE, decoded $records gate + $crashlogs crash records)"
+toolchain_note=
+[ "$toolchain" = "$BASELINE_TOOLCHAIN" ] || toolchain_note=" [the toolchain differs from the baselines']"
+echo "apple-display host suite: PASS (plain $plain_ran/$EXPECTED_PLAIN, asan-ubsan $sanitize_ran/$EXPECTED_SANITIZE, decoded $records gate + $crashlogs crash records)$toolchain_note"

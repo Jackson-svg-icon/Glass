@@ -60,18 +60,34 @@ if ! gate_env_clean; then
     fi
     dropped=$(gate_env_names | /usr/bin/grep -v -x -E 'HOME|TMPDIR|AURORA_M1N1_ROOT' |
         /usr/bin/sort -u | /usr/bin/tr '\n' ' ')
+    # The marker is this shell's process id: exec keeps it, so after a real
+    # re-exec GATE_REEXEC equals $$.
     exec /usr/bin/env -i PATH="$GATE_PATH" HOME="${HOME:-/var/empty}" TMPDIR="${TMPDIR:-/tmp}" \
-        GATE_REEXEC=1 GATE_DROPPED="$dropped" \
+        GATE_REEXEC=$$ GATE_DROPPED="$dropped" \
         ${AURORA_M1N1_ROOT+"AURORA_M1N1_ROOT=$AURORA_M1N1_ROOT"} \
         /bin/sh "$0" "$@"
 fi
+# A run that did not re-execute (the caller handed over an environment that
+# was already the allowed set) records "not re-executed", not GATE_DROPPED:
+# that list is the caller's to write then. Even after a re-exec it is only
+# what the first pass wrote, so it is a record, not a proof.
+if [ "${GATE_REEXEC:-}" = "$$" ]; then gate_reexecuted=1; else gate_reexecuted=0; fi
+# git reads no configuration but the repository's own. HOME passes through,
+# and with it the caller's ~/.gitconfig; /usr/bin/git (Xcode's) also reads a
+# system file of its own. GIT_CONFIG_NOSYSTEM drops that one.
+GIT_CONFIG_GLOBAL=/dev/null
+GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 
 # The toolchain: cc and clang from /usr/bin (the programs every earlier baseline
 # used), and one named python3 for our tooling, Homebrew's python@3.11 by
 # absolute path (the coordinator's ruling for the display suite, applied here).
 # Earlier baselines ran miniforge's 3.10.12 from PATH; /usr/bin/python3 is
-# Xcode's 3.9.6. A run on another toolchain says so in result.json
-# (toolchain_matches_baseline), and does not fail for it.
+# Xcode's 3.9.6. A run on another toolchain says so in result.json's first
+# lines (toolchain_matches_baseline, toolchain_differs) and in the verdict
+# line, and does not fail for it. Every python3 call is -I -B: HOME passes
+# through, and without -I the caller's user site (usercustomize, .pth) would
+# run inside the verdict; -B keeps __pycache__ out of the tested tree.
 GATE_PYTHON=/opt/homebrew/opt/python@3.11/bin/python3.11
 BASELINE_TOOLCHAIN="cc: Apple clang version 21.0.0 (clang-2100.4.1.1) | clang: Apple clang version 21.0.0 (clang-2100.4.1.1) | python3: Python 3.11.18"
 
@@ -152,14 +168,17 @@ finish() {
         finish_reached=1
         exit 1
     fi
+    gate_dropped=
+    if [ "$gate_reexecuted" = 1 ]; then gate_dropped=${GATE_DROPPED:-}; fi
     set +e
     OUT=$out ERROR=$1 TREE_DIR=$tree ROOT_DIR=$root SCRIPT=$script_root/tests/run-host-tests.sh \
     SCRIPT_ROOT=$script_root M1N1_GIT=$m1n1_git ABI_COMMIT=$M1N1_ABI_COMMIT ABI_PATH=$M1N1_ABI_PATH \
     HDR=$hdr HDR_BLOB=$hdr_blob STARTED=$started FINISHED=$finished_at \
     CC_BIN=$cc_bin CLANG_BIN=$clang_bin PY_BIN=$python_bin TOOLCHAIN=$toolchain \
-    BASELINE_TOOLCHAIN=$BASELINE_TOOLCHAIN GATE_PATH=$GATE_PATH DROPPED=${GATE_DROPPED:-} \
+    BASELINE_TOOLCHAIN=$BASELINE_TOOLCHAIN GATE_PATH=$GATE_PATH DROPPED=$gate_dropped \
+    REEXECUTED=$gate_reexecuted \
     EXPECTED="plain=$EXPECTED_PLAIN asan-ubsan=$EXPECTED_SANITIZE safety=$EXPECTED_SAFETY" \
-    "$python_bin" - <<'EOF'
+    "$python_bin" -I -B - > "$out/logs/verdict.log" <<'EOF'
 import hashlib, json, os, subprocess, sys
 from pathlib import Path
 
@@ -210,8 +229,26 @@ def git(*a):
     r = subprocess.run(["git", "--no-optional-locks", "-C", E["SCRIPT_ROOT"]] + list(a),
                        capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else None
+def line(*cmd):
+    r = subprocess.run(list(cmd), capture_output=True, text=True)
+    return ((r.stdout or "").splitlines() or [None])[0] if r.returncode == 0 else None
+# A toolchain that differs from the baselines' does not fail the run; it is said in
+# the result's first lines, part by part.
+differs = [("%s (the baselines': %s)" % (now, then)) for now, then in
+           zip(E["TOOLCHAIN"].split(" | "), E["BASELINE_TOOLCHAIN"].split(" | ")) if now != then]
+if len(E["TOOLCHAIN"].split(" | ")) != len(E["BASELINE_TOOLCHAIN"].split(" | ")):
+    differs.append("toolchain %r (the baselines': %r)" % (E["TOOLCHAIN"], E["BASELINE_TOOLCHAIN"]))
+# /usr/bin/cc and /usr/bin/clang are xcrun shims: the compiler that ran is the
+# selected Xcode's (DEVELOPER_DIR and SDKROOT are unset after env -i).
+xcrun_clang = line("/usr/bin/xcrun", "-f", "clang")
+xcode = {"xcode_select_p": line("/usr/bin/xcode-select", "-p"),
+         "xcrun_f_clang": xcrun_clang, "xcrun_f_clang_version": version(xcrun_clang),
+         "xcrun_f_cc": line("/usr/bin/xcrun", "-f", "cc")}
+reexecuted = E["REEXECUTED"] == "1"
 report = {
     "result": result,
+    "toolchain_matches_baseline": E["TOOLCHAIN"] == E["BASELINE_TOOLCHAIN"],
+    "toolchain_differs": differs or None,
     "error": error,
     "scope": "host: AppleAgxWddm portable cores, %d C suites, %d ASan/UBSan reruns, the kernel-API safety gate; "
              "no hardware, no WDK" % (expected["plain"], expected["asan-ubsan"]),
@@ -231,27 +268,60 @@ report = {
         "used": {"UBSAN_OPTIONS": "halt_on_error=1", "ASAN_OPTIONS": None, "LSAN_OPTIONS": None},
         "inherited_ignored": {k: ("dropped" if k in E["DROPPED"].split() else None)
                               for k in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS")}},
-    "environment": {"path": E["GATE_PATH"], "dropped": E["DROPPED"].split(),
-                    "dropped_means": "inherited and ignored: the run re-executed under env -i and /bin/sh"},
+    "environment": {"path": E["GATE_PATH"], "reexecuted": reexecuted,
+                    "dropped": E["DROPPED"].split() if reexecuted else "not re-executed",
+                    "dropped_means": ("inherited and ignored: the run re-executed under env -i and /bin/sh; "
+                                      "the names as its first pass listed them (a record, not a proof)")
+                                     if reexecuted else
+                                     "the caller's environment was already the allowed set: no re-exec"},
     "toolchain": dict({k: {"path": E[v] or None, "realpath": os.path.realpath(E[v]) if E[v] else None,
                            "version": version(E[v])}
                        for k, v in (("cc", "CC_BIN"), ("clang", "CLANG_BIN"), ("python3", "PY_BIN"))},
-                      git={"path": "/usr/bin/git", "version": version("/usr/bin/git")}),
+                      git={"path": "/usr/bin/git", "version": version("/usr/bin/git"),
+                           "config": "the repository's own only (GIT_CONFIG_GLOBAL=/dev/null, "
+                                     "GIT_CONFIG_NOSYSTEM=1)"},
+                      xcode=xcode),
     "toolchain_baseline": E["BASELINE_TOOLCHAIN"],
-    "toolchain_matches_baseline": E["TOOLCHAIN"] == E["BASELINE_TOOLCHAIN"],
     "expected": expected, "ran": ran, "passed": passed,
     "cases": cases, "failures": failures,
     "sources": sources, "sources_digest": digest,
 }
 (out / "result.json").write_text(json.dumps(report, indent=1) + "\n")
-print("apple-agx-wddm host gate: %s (%s)%s" % (
+print("apple-agx-wddm host gate: %s (%s)%s%s" % (
     result, ", ".join("%s %d/%d" % (k, passed[k], expected[k]) for k in expected),
-    (": " + error) if error else ""))
+    (": " + error) if error else "",
+    " [the toolchain differs from the baselines']" if differs else ""))
 for f in failures:
     print(f)
 sys.exit(0 if result == "PASS" else 1)
 EOF
     status=$?
+    /bin/cat "$out/logs/verdict.log"
+    # The verdict once more, by this shell alone, from suites.tsv and the error.
+    # The Python above wrote result.json, printed its line and chose its exit
+    # status; nothing it runs can patch this. All three must say what the shell
+    # says, or the run fails and says so.
+    gate_verdict=$(/usr/bin/awk -F '\t' -v want="$EXPECTED_PLAIN $EXPECTED_SANITIZE $EXPECTED_SAFETY" '
+        { ran[$1]++; if ($3 != "PASS") bad = 1 }
+        END {
+            split(want, w, " ")
+            if (ran["plain"] + 0 != w[1] + 0 || ran["asan-ubsan"] + 0 != w[2] + 0 || ran["safety"] + 0 != w[3] + 0) bad = 1
+            print (NR > 0 && !bad) ? "PASS" : "FAILED"
+        }' "$out/suites.tsv")
+    [ -z "$1" ] || gate_verdict=FAILED
+    file_verdict=$(/usr/bin/sed -n 's/^ "result": "\([A-Z]*\)",$/\1/p' "$out/result.json" | /usr/bin/head -1)
+    printed_verdict=$(/usr/bin/sed -n 's/^apple-agx-wddm host gate: \([A-Z]*\) .*/\1/p' "$out/logs/verdict.log" |
+        /usr/bin/head -1)
+    if [ "$status" = 0 ]; then exit_verdict=PASS; else exit_verdict=FAILED; fi
+    if [ "$gate_verdict" != "$file_verdict" ] || [ "$gate_verdict" != "$printed_verdict" ] ||
+        [ "$gate_verdict" != "$exit_verdict" ]; then
+        disagree="the verdict disagrees: the gate's own $gate_verdict, result.json ${file_verdict:-unreadable}, printed ${printed_verdict:-none}, exit $status"
+        echo "FAIL: $disagree" >&2
+        /bin/mv "$out/result.json" "$out/result.disagreed.json"
+        printf '{"result": "FAILED", "error": "%s"}\n' "$disagree" > "$out/result.json"
+        finish_reached=1
+        exit 1
+    fi
     finish_reached=1
     exit "$status"
 }
@@ -645,8 +715,8 @@ build_and_run agxw-tdr-policy \
 # a guard. Then scans our own sources for the legacy pool family, plain
 # MmMapIoSpace (which maps EXECUTABLE on ARM64), and MmMapIoSpaceEx without
 # PAGE_READWRITE|PAGE_NOCACHE.
-run_check kernel-safety-selftest "$python_bin" "$root/tests/check-kernel-safety.py" --selftest
-run_check kernel-safety "$python_bin" "$root/tests/check-kernel-safety.py"
+run_check kernel-safety-selftest "$python_bin" -I -B "$root/tests/check-kernel-safety.py" --selftest
+run_check kernel-safety "$python_bin" -I -B "$root/tests/check-kernel-safety.py"
 
 # UBSan reports and carries on by default, so a report would leave a zero exit
 # and a PASS row; halt_on_error makes it the non-zero exit the verdict reads.
