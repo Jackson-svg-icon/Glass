@@ -32,11 +32,17 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
 pass_count=0
 fail_summary=""
+# Every suite this gate declares, the conformance core included. A run that
+# passes fewer is a failure, whatever the reason: a skip, a dropped suite or a
+# run cut short (tests/REPAIR-20261118.md).
+expected_count=26
+ran_count=0
 
 run_suite() {
     label=$1
     dir=$2
 
+    ran_count=$((ran_count + 1))
     echo "==> $label ($dir)"
     if ( cd "$root/$dir" && make test ); then
         pass_count=$((pass_count + 1))
@@ -52,6 +58,7 @@ run_script_suite() {
     dir=$2
     script=$3
 
+    ran_count=$((ran_count + 1))
     echo "==> $label ($dir/$script)"
     if ( cd "$root/$dir" && "$script" ); then
         pass_count=$((pass_count + 1))
@@ -96,6 +103,7 @@ run_suite "ntagx-shim"           "cores/ntagx-shim"
 
 mesa_worktree=${MESA_WORKTREE:-$HOME/Developer/Asahi/worktrees/mesa-agx-failclosed-g15-g17}
 if [ -d "$mesa_worktree/.git" ] || git -C "$mesa_worktree" rev-parse --git-dir >/dev/null 2>&1; then
+    ran_count=$((ran_count + 1))
     echo "==> kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
     if ( cd "$root/cores/kmd-uapi-conformance-core" &&
          make MESA_WORKTREE="$mesa_worktree" test ); then
@@ -108,12 +116,19 @@ if [ -d "$mesa_worktree/.git" ] || git -C "$mesa_worktree" rev-parse --git-dir >
 else
     echo "==> SKIPPED: kmd-uapi-conformance-core (cores/kmd-uapi-conformance-core)"
     echo "    external pinned Mesa checkout not found at $mesa_worktree"
+    echo "FAIL: kmd-uapi-conformance-core cannot run: input missing"
     echo
+    fail_summary="$fail_summary\n  - kmd-uapi-conformance-core (cannot run: input missing: pinned Mesa checkout at $mesa_worktree)"
+fi
+
+if [ -z "$fail_summary" ] && [ "$pass_count" -ne "$expected_count" ]; then
+    fail_summary="\n  - $ran_count of $expected_count declared suites ran"
 fi
 
 if [ -n "$fail_summary" ]; then
     echo "FAILED suites:$fail_summary"
+    echo "AppleAgxGpu host tests: FAILED, $pass_count/$expected_count suites passed"
     exit 1
 fi
 
-echo "AppleAgxGpu host tests: $pass_count/$pass_count suites passed"
+echo "AppleAgxGpu host tests: $pass_count/$expected_count suites passed"
