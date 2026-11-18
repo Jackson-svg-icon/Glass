@@ -681,6 +681,26 @@ void kx_preset_dword(const WCHAR *name, ULONG value)
 /* ---- not reachable from the replay: trap ------------------------------------ */
 
 VOID DxgkInitialize(void) { kx_trap("DxgkInitialize"); }
+/* Imports the driver gained after this replay was written (process identity for the DWM gate, the J813 arms'
+ * consumption, the display owner's service thread, bitmap pools, device properties). None is on a replayed path:
+ * each traps, so a case that reaches one fails loudly instead of running on a guess. */
+#define KX_TRAP_IMPORT(name) static void kx_##name(void) { kx_trap(#name); }
+KX_TRAP_IMPORT(ZwDeleteValueKey)
+KX_TRAP_IMPORT(SeCaptureSubjectContext)
+KX_TRAP_IMPORT(SeLockSubjectContext)
+KX_TRAP_IMPORT(SeUnlockSubjectContext)
+KX_TRAP_IMPORT(SeReleaseSubjectContext)
+KX_TRAP_IMPORT(SeTokenIsAdmin)
+KX_TRAP_IMPORT(RtlFindClearBitsAndSet)
+KX_TRAP_IMPORT(RtlAreBitsSet)
+KX_TRAP_IMPORT(RtlEqualUnicodeString)
+KX_TRAP_IMPORT(PsCreateSystemThread)
+KX_TRAP_IMPORT(PsTerminateSystemThread)
+KX_TRAP_IMPORT(ObReferenceObjectByHandle)
+KX_TRAP_IMPORT(ObfDereferenceObject)
+KX_TRAP_IMPORT(KeInitializeMutex)
+KX_TRAP_IMPORT(KeReleaseMutex)
+KX_TRAP_IMPORT(IoGetDeviceProperty)
 
 /* ---- the import table ----------------------------------------------------------- */
 
@@ -762,3 +782,20 @@ KX_IMP(ZwClose)
 KX_IMP(ZwFlushKey)
 KX_IMP(ZwSetValueKey)
 KX_IMP(ZwQueryValueKey)
+/* Traps for the imports the driver gained after this replay was written (see KX_TRAP_IMPORT above). */
+KX_IMP(ZwDeleteValueKey)
+KX_IMP(SeCaptureSubjectContext)
+KX_IMP(SeLockSubjectContext)
+KX_IMP(SeUnlockSubjectContext)
+KX_IMP(SeReleaseSubjectContext)
+KX_IMP(SeTokenIsAdmin)
+KX_IMP(RtlFindClearBitsAndSet)
+KX_IMP(RtlAreBitsSet)
+KX_IMP(RtlEqualUnicodeString)
+KX_IMP(PsCreateSystemThread)
+KX_IMP(PsTerminateSystemThread)
+KX_IMP(ObReferenceObjectByHandle)
+KX_IMP(ObfDereferenceObject)
+KX_IMP(KeInitializeMutex)
+KX_IMP(KeReleaseMutex)
+KX_IMP(IoGetDeviceProperty)

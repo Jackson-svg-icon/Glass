@@ -135,6 +135,12 @@ VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *C
 BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
 VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_UNSUCCESSFUL; }
+/* The session functions the driver gained after this replay was written (the unified arm, the retained stop, the
+ * KMD wait record). The replay never arms the unified start and keeps no wait record. */
+NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_UNSUCCESSFUL; }
+NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_UNSUCCESSFUL; }
+VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER Adapter) { (void)Adapter; return NULL; }
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *I)
 {
     (void)Adapter, (void)I;

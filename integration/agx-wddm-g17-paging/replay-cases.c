@@ -1153,13 +1153,13 @@ static void compute_routing(void)
     ExAcquirePushLockExclusive(&adapter->DeviceLock);
     sr = AgxwG17RenderSetRootLocked(adapter, c.vm, (uint64_t)(ULONG_PTR)root);
     n = compute_command(cmd, NTASI_KMD_UAPI_CMD_COMPUTE, 0xffffu, 0xffffu);
-    s1 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, 0x7001u, &arm);
+    s1 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, NULL, 0u, 0x7001u, &arm);
     n = compute_command(cmd, NTASI_KMD_UAPI_CMD_COMPUTE, 1u, 0xffffu);
-    s2 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, 0x7002u, &arm);
+    s2 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, NULL, 0u, 0x7002u, &arm);
     n = compute_command(cmd, 2u, 0xffffu, 0xffffu);
-    s3 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, 0x7003u, &arm);
+    s3 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, NULL, 0u, 0x7003u, &arm);
     n = compute_command(cmd, NTASI_KMD_UAPI_CMD_RENDER, 1u, 0xffffu);
-    s4 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, 0x7004u, &arm);
+    s4 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, NULL, 0u, 0x7004u, &arm);
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
     kx_pump();
