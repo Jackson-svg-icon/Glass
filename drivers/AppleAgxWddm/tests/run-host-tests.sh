@@ -112,17 +112,29 @@ if not error and short:
     error = "partial run: " + "; ".join(short)
 result = "PASS" if not error and not failures else "FAILED"
 
-sources = {}
-for argv in sorted((out / "logs").glob("*.argv")):
-    for a in argv.read_text().splitlines():
-        if a.endswith(".c") and Path(a).is_file():
-            sources[os.path.normpath(a)] = sha(a)
 tree = Path(E["TREE_DIR"])
 root = Path(os.path.normpath(E["ROOT_DIR"]))
-digest = hashlib.sha256("".join("%s %s\n" % (os.path.relpath(p, tree), h)
+# Every file a compile read, .c and headers, from the -MM lists; keyed relative to
+# the tree (or to the output folder, for the input read from git).
+def key(p):
+    for base, tag in ((out, "<out>/"), (tree, "")):  # out first: it may sit inside the tree
+        rel = os.path.relpath(p, base)
+        if not rel.startswith(".."):
+            return tag + rel
+    return p
+sources = {}
+for deps in sorted((out / "logs").glob("*.deps")):
+    for line in deps.read_text().replace("\\\n", " ").splitlines():
+        for p in line.split(":", 1)[1].split() if ":" in line else []:
+            p = os.path.normpath(p)
+            if Path(p).is_file():
+                sources[key(p)] = sha(p)
+digest = hashlib.sha256("".join("%s %s\n" % (p, h)
                                 for p, h in sorted(sources.items())).encode()).hexdigest()
 def git(*a):
-    r = subprocess.run(["git", "-C", E["SCRIPT_ROOT"]] + list(a), capture_output=True, text=True)
+    # --no-optional-locks: status must not refresh the harness checkout's index.
+    r = subprocess.run(["git", "--no-optional-locks", "-C", E["SCRIPT_ROOT"]] + list(a),
+                       capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else None
 report = {
     "result": result,
@@ -183,6 +195,19 @@ run_suite() {
         cat "$out/logs/$name.build.log" >&2
         echo "FAIL $name: build exit $status" >&2
         record "$phase" "$name" FAIL "build exit $status"
+        return 0
+    fi
+    # The files this compile read, headers included (-MM: the tree's and the
+    # inputs', not the system's), for the sources digest. A separate pass, so
+    # the compile line above stays as it is.
+    set +e
+    "$@" -MM -Wno-unused-command-line-argument > "$out/logs/$name.deps" 2> "$out/logs/$name.deps.log"
+    status=$?
+    set -e
+    if [ "$status" -ne 0 ]; then
+        cat "$out/logs/$name.deps.log" >&2
+        echo "FAIL $name: dependency list exit $status" >&2
+        record "$phase" "$name" FAIL "dependency list exit $status"
         return 0
     fi
     set +e
@@ -518,6 +543,12 @@ build_and_run agxw-tdr-policy \
 # PAGE_READWRITE|PAGE_NOCACHE.
 run_check kernel-safety-selftest python3 "$root/tests/check-kernel-safety.py" --selftest
 run_check kernel-safety python3 "$root/tests/check-kernel-safety.py"
+
+# UBSan reports and carries on by default, so a report would leave a zero exit
+# and a PASS row; halt_on_error makes it the non-zero exit the verdict reads.
+# Last, so it overrides any halt_on_error already in the environment.
+UBSAN_OPTIONS=${UBSAN_OPTIONS:+$UBSAN_OPTIONS:}halt_on_error=1
+export UBSAN_OPTIONS
 
 if command -v clang >/dev/null 2>&1; then
     sanitize_and_run agxw-contract \
