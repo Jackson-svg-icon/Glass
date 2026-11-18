@@ -71,7 +71,8 @@ def flows(o):
         "ram-overlap": ["python3", I / "j813-unified-display/ram-overlap-run.py", "--out", o / "ram-overlap"],
         # 27th, from producer S1 (see the docstring).
         "g17-paging": ["python3", I / "agx-wddm-g17-paging/run.py", "--output", o / "g17-paging", "--workspace", ASAHI],
-        # 28th, from producer S1: the driver's own host gate (29 core suites plus the kernel-API safety gate),
+        # 28th, from producer S1: the driver's own host gate (66 cases: 33 plain suites, 31 sanitizer runs and
+        # 2 kernel-safety checks),
         # repaired on codex/j813-harness-repair and merged (9e7978a).
         "agxw-host": ["sh", W / "drivers/AppleAgxWddm/tests/run-host-tests.sh", "--out", o / "agxw-host", "--m1n1-git", M1N1],
     }
@@ -86,7 +87,10 @@ EXPECTED_FAILURES = {
         "case": "compute_routing_through_the_miniport",
         "reason": "949b637 (2026-11-10, cold compute ownership and lazy graphics) replaced, on purpose, the refusal "
                   "of a compute before any render (F71) that this case asserts; it stays failing as a marker. "
-                  "Baseline at 0240a50's driver source with the repaired harness (bfcddf6): 58 cases, 57 pass.",
+                  "Baseline at 0240a50's driver source with the repaired harness (bfcddf6): 58 cases, 57 pass. "
+                  "Re-pinned after call 1 got a valid v5 private (a1906d6): the same five lines, 58 cases, 1114 "
+                  "checks, result.json sha256 a4ddb135c4717b003a23d2f5472ac52cd8e232fa23f41283f31d4e00f9a90d5b "
+                  "(call 1 stops at the cold-compute job open, VM_NOT_PUBLISHED, before the private is read).",
         "baseline_cases": 58,
         "fail_lines": [
             "FAIL compute_routing_through_the_miniport: a compute before any render: STATUS_NOT_SUPPORTED (F71)",
