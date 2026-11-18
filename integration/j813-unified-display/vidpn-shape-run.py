@@ -196,6 +196,12 @@ def main():
                               capture_output=True, text=True, check=True).stdout
     other = subprocess.run(['git', 'diff', '--name-only', args.base_ref, '--', 'drivers/AppleDisplay'], cwd=R,
                            capture_output=True, text=True, check=True).stdout.split()
+    # The display driver's own host gate and its records live under drivers/AppleDisplay/tests/ and change with the
+    # harness repairs (coordinator's ruling, 2026-11-18): that ONE path prefix is allowed, nothing more general. The
+    # check keeps its meaning: the display driver's SOURCE did not move.
+    TESTS_PREFIX = 'drivers/AppleDisplay/tests/'
+    allowed_tests = sorted(x for x in other if x.startswith(TESTS_PREFIX))
+    other = [x for x in other if not x.startswith(TESTS_PREFIX)]
     agxw_build = (R / 'drivers/AppleAgxWddm/build-macos.sh').read_text()
     pred = body(src, 'AppleDisplayJ813DmmDisplayOnly')
     fill_sites = sorted(enclosing(src, m.start()) for m in re.finditer(r'\bAppleDisplayFillDmmSignalInfo\(', src))
@@ -382,6 +388,12 @@ def main():
                                                       'sha256_base': hashlib.sha256(pp_base).hexdigest()},
         'embedded_preprocessed_changed_lines': len(em_diff), 'base_embedded_failed_checks': base_fails,
         'mutants': mutants, 'source_checks': checks, 'boot74_receipt': receipt, 'boot84_86_receipts': receipts84,
+        'source_scope': {'enforced': 'only drivers/AppleDisplay/AppleDisplay.c (and commit B\'s one export prototype '
+                                     'in AppleDisplayLibrary.h) changed under drivers/AppleDisplay since the base',
+                         'allowed_prefix': 'drivers/AppleDisplay/tests/',
+                         'allowed_prefix_reason': 'the display driver\'s host gate and its records change with the '
+                                                  'harness repairs; coordinator\'s ruling 2026-11-18',
+                         'allowed_files_seen': allowed_tests},
         'edid_sha256': hashlib.sha256(edid).hexdigest(), 'build_command': cmd_e, 'preprocess_command': pp_cmd,
         'inputs': before, 'hardware_qualified': False,
         'limits': ['dxgkrnl/DMM is modeled; its target-add rule is the hardware table in AppleDisplayJ813DmmTests.c '
