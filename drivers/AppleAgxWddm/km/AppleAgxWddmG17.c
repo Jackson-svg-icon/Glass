@@ -215,6 +215,41 @@ static uint64_t AgxwG17CounterPhysical(void *Context)
     return (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0);
 }
 
+/* COUNTER-RATE-FAILURES.md (CR4): the self-check's raw figures, through the
+ * counter callback the boot itself will use (the trapped CNTPCT read on the
+ * unified path), against KeQueryPerformanceCounter: five 1 ms windows, deltas
+ * only. The core judges them (best window, half to double); this only
+ * samples. A window that cannot be read stays zero. PASSIVE, about 5 ms. */
+static VOID AgxwG17SampleCounter(struct agxw_g17_boot_config *Config,
+                                 uint64_t (*Counter)(void *), void *Context)
+{
+    LARGE_INTEGER frequency;
+
+    RtlZeroMemory(Config->counter_windows, sizeof(Config->counter_windows));
+    Config->qpc_hz = 0;
+    if (Counter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    (VOID)KeQueryPerformanceCounter(&frequency);
+    if (frequency.QuadPart <= 0)
+        return;
+    Config->qpc_hz = (uint64_t)frequency.QuadPart;
+    for (ULONG w = 0; w < RTL_NUMBER_OF(Config->counter_windows); w++)
+    {
+        LARGE_INTEGER q0, q1;
+        uint64_t c0, c1;
+
+        q0 = KeQueryPerformanceCounter(NULL);
+        c0 = Counter(Context);
+        KeStallExecutionProcessor(1000u);
+        c1 = Counter(Context);
+        q1 = KeQueryPerformanceCounter(NULL);
+        if (q1.QuadPart <= q0.QuadPart || c1 <= c0)
+            continue;
+        Config->counter_windows[w].counter_ticks = c1 - c0;
+        Config->counter_windows[w].qpc_ticks = (uint64_t)(q1.QuadPart - q0.QuadPart);
+    }
+}
+
 static void AgxwG17Barrier(void *Context)
 {
     AGXW_UNUSED(Context);
@@ -702,6 +737,12 @@ static VOID AgxwG17Persist(PAGXW_ADAPTER Adapter, const struct agxw_g17_platform
                         sizeof(P->resources));
     RtlInitUnicodeString(&name, L"AgxwG17BootOutcome");
     (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &outcome, sizeof(outcome));
+    /* COUNTER-RATE-FAILURES.md (CR5): the admit's clock decision, every run. */
+    RtlInitUnicodeString(&name, L"AgxwG17CounterCheck");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.clock, sizeof(P->boot.clock));
+    /* Every wait's figures on success as well as on expiry. */
+    RtlInitUnicodeString(&name, L"AgxwG17Waits");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->boot.waits, sizeof(P->boot.waits));
     (VOID)ZwFlushKey(key);
     ZwClose(key);
 }
@@ -1159,8 +1200,9 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->config.perf_policy = AGXW_G17_PERF_NATIVE;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
         p->config.perf_policy = value;
-    /* Every boot wait is measured on the counter: admission refuses unless
-     * CNTFRQ_EL0 is 24 MHz (waits design failure 3). */
+    /* Every boot wait is measured on the counter at the rate CNTFRQ_EL0
+     * reports (1 GHz on the J813 guest, 24 MHz on earlier Apple silicon),
+     * which the admit checks against the measured rate below. */
     p->config.counter_hz = (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0);
     /* Job options for the WDDM submit path: split TA/fragment publication on
      * by default (the core raises it to its floor and caps it), GPC perf-state
@@ -1174,6 +1216,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     bound = ops;
     bound.context = p;
     bound.counter = AgxwG17CounterPhysical;
+    AgxwG17SampleCounter(&p->config, bound.counter, bound.context);
     /* 1 ms waits must mean 1 ms for the life of the adapter (the completion
      * poll runs every 2 ms); never restored before reboot. */
     (VOID)ExSetTimerResolution(10000u, TRUE);
@@ -1277,6 +1320,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     bound.context = p;
     if (p->job_armed && p->job_clock)
         bound.counter = AgxwG17CounterPhysical;
+    AgxwG17SampleCounter(&p->config, bound.counter, bound.context);
 
     /* 1 ms waits must mean 1 ms: the default 15.6 ms tick would stretch every
      * bounded wait sixteen-fold. Restored before returning. */

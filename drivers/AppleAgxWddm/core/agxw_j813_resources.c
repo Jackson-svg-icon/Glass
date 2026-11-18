@@ -8,36 +8,62 @@ static uint32_t rd32(const uint8_t *p)
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
-    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_RESOURCES], size_t *count)
+static int walk_refuse(struct agxw_j813_walk_report *r, uint32_t code, uint32_t index, uint32_t type)
 {
+    r->code = code;
+    r->first_bad_index = index;
+    r->first_bad_type = type;
+    return -(int)code;
+}
+
+int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
+    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_RESOURCES], size_t *count,
+    struct agxw_j813_walk_report *report)
+{
+    struct agxw_j813_walk_report local, *r = report != NULL ? report : &local;
     uint32_t entries;
     size_t found = 0;
 
+    memset(r, 0, sizeof(*r));
+    r->first_bad_index = UINT32_MAX;
     if (count != NULL) *count = 0;
     if (list == NULL || memory == NULL || count == NULL ||
-        bytes < AGXW_J813_CM_LIST_HEADER_BYTES || rd32(list) != 1u)
-        return -1; /* one full list */
+        bytes < AGXW_J813_CM_LIST_HEADER_BYTES)
+        return walk_refuse(r, AGXW_J813_WALK_ARGUMENT, UINT32_MAX, 0);
+    r->full_lists = rd32(list);
+    if (r->full_lists != 1u)
+        return walk_refuse(r, AGXW_J813_WALK_LISTS, UINT32_MAX, 0); /* one full list */
     entries = rd32(list + 16);
+    r->partials = entries;
+    if (entries > AGXW_J813_CM_MAX_PARTIALS)
+        return walk_refuse(r, AGXW_J813_WALK_CAP, UINT32_MAX, 0);
     if (entries > (bytes - AGXW_J813_CM_LIST_HEADER_BYTES) / AGXW_J813_CM_DESCRIPTOR_BYTES)
-        return -1;
+        return walk_refuse(r, AGXW_J813_WALK_TRUNCATED, UINT32_MAX, 0);
     memset(memory, 0, AGXW_J813_UNIFIED_RESOURCES * sizeof(*memory));
     for (uint32_t i = 0; i < entries; i++) {
         const uint8_t *d = list + AGXW_J813_CM_LIST_HEADER_BYTES + (size_t)i * AGXW_J813_CM_DESCRIPTOR_BYTES;
         uint64_t start = (uint64_t)rd32(d + 4) | (uint64_t)rd32(d + 8) << 32;
 
-        if (d[0] == AGXW_J813_CM_TYPE_DEVICE_PRIVATE)
+        if (d[0] == AGXW_J813_CM_TYPE_DEVICE_PRIVATE) {
+            r->private_entries++;
             continue;
-        if (d[0] != AGXW_J813_CM_TYPE_MEMORY || found >= AGXW_J813_UNIFIED_RESOURCES ||
-            start == 0 || start > (uint64_t)INT64_MAX)
-            return -2;
+        }
+        if (d[0] != AGXW_J813_CM_TYPE_MEMORY) {
+            r->other++;
+            return walk_refuse(r, AGXW_J813_WALK_OTHER_TYPE, i, d[0]);
+        }
+        r->memory++;
+        if (found >= AGXW_J813_UNIFIED_RESOURCES)
+            return walk_refuse(r, AGXW_J813_WALK_TOO_MANY, i, d[0]);
+        if (start == 0 || start > (uint64_t)INT64_MAX)
+            return walk_refuse(r, AGXW_J813_WALK_BAD_START, i, d[0]);
         memory[found].start = start;
         memory[found].length = rd32(d + 12);
         memory[found].flags = (uint32_t)d[2] | (uint32_t)d[3] << 8;
         found++;
     }
     if (found != AGXW_J813_UNIFIED_RESOURCES)
-        return -2;
+        return walk_refuse(r, AGXW_J813_WALK_TOO_FEW, UINT32_MAX, 0);
     *count = found;
     return 0;
 }

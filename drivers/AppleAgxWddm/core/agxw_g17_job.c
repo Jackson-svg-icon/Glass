@@ -112,8 +112,8 @@ static const uint8_t queue_ids[2] = {10u, 11u};
 #define SCHEDULER_POINTERS (0x1257e0u - 0x4c000u)
 
 /* live_boot.rs: install 1000 x 1 ms; generation 1 draw 10000 x 20 x 1 ms.
- * Stage B (waits design 2a-2c, rulings of 2026-11-17): measured on the 24 MHz
- * counter instead of counted: the install 1.5 s from its doorbell; generation
+ * Stage B (waits design 2a-2c, rulings of 2026-11-17): measured on the counter
+ * (at the boot's admitted rate) instead of counted: the install 1.5 s from its doorbell; generation
  * 1 the 200 s and later generations the 10 s the counts stood for, from the
  * generation's publication, so the TDR stays the practical bound. */
 #define INSTALL_WAIT_US 1500000u
@@ -1544,7 +1544,8 @@ static int job_wait_expired(const struct agxw_g17_job *j, uint64_t since, uint32
     if (j->boot->ops.counter == NULL)
         return calls > budget_us / POLL_US ? 1 : 0;
     t = now(j);
-    if (t > since && t - since >= (uint64_t)budget_us * AGXW_G17_COUNTER_PER_US)
+    /* The boot's admitted rate (COUNTER-RATE-FAILURES.md); 0 expires at once. */
+    if (t > since && t - since >= (uint64_t)budget_us * j->boot->ticks_per_us)
         return 1;
     return calls > UINT64_C(100) * (budget_us / POLL_US) ? 2 : 0;
 }
@@ -1552,9 +1553,9 @@ static int job_wait_expired(const struct agxw_g17_job *j, uint64_t since, uint32
 static uint32_t job_wait_elapsed_us(const struct agxw_g17_job *j, uint64_t since)
 {
     uint64_t t = now(j), us;
-    if (t <= since)
+    if (t <= since || j->boot->ticks_per_us == 0u)
         return 0;
-    us = (t - since) / AGXW_G17_COUNTER_PER_US;
+    us = (t - since) / j->boot->ticks_per_us;
     return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
 }
 
@@ -2344,7 +2345,6 @@ failed:
 
 #define CDM_TERMINATE UINT32_C(0x40000000)
 #define CDM_SSTT_FLUSH UINT32_C(0x60024102)
-#define COUNTER_PER_MS UINT64_C(24000) /* cntvct_el0 at 24 MHz */
 
 static const uint64_t compute_object_bytes[5] = {
     AGXW_G17_COMPUTE_DESCRIPTOR_OBJECT_BYTES, AGXW_G17_COMPUTE_ENTRY_OBJECT_BYTES,
@@ -2849,11 +2849,13 @@ static int owner_retired(struct agxw_g17_job *j)
            agxw_g17_compute_complete(&o, j->boot->signalled, j->compute_generation, &done) == 0 && done;
 }
 
-/* The phase's budget from its doorbell: the 24 MHz counter, else 1 ms per call. */
+/* The phase's budget from its doorbell: the counter at the boot's admitted
+ * rate (COUNTER-RATE-FAILURES.md), else 1 ms per call. */
 static int compute_expired(const struct agxw_g17_job *j, uint32_t budget_ms)
 {
     if (j->boot->ops.counter != NULL)
-        return now(j) - j->compute_since > (uint64_t)budget_ms * COUNTER_PER_MS;
+        return now(j) - j->compute_since >
+               (uint64_t)budget_ms * 1000u * j->boot->ticks_per_us;
     return j->compute_polls > budget_ms;
 }
 

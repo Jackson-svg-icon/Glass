@@ -6,7 +6,7 @@ registry arms, firmware and display effects modeled. Source checks cover the
 call sites the model does not run. Mutants must fail. Create-only artifact
 folder; result.json pins every input. Offline; no hardware claim.
 """
-import argparse, hashlib, json, pathlib, re, subprocess
+import argparse, os, hashlib, json, pathlib, re, subprocess
 
 R = pathlib.Path(__file__).resolve().parents[2]
 H = pathlib.Path(__file__).resolve().parent
@@ -130,6 +130,13 @@ def main():
         assert p.returncode == 0, (name, p.stderr[-2000:])
     result = json.loads((o / 'workflow.log').read_text().splitlines()[-1])
     assert result['result'] == 'PASS'
+    # COUNTER-RATE-FAILURES.md: the default run models the J813's 1 GHz counter; this one 24 MHz.
+    (o / 'cases-24mhz').mkdir()
+    p = subprocess.run([str(o / 'workflow'), str(o / 'cases-24mhz')], capture_output=True, text=True,
+                       env=dict(os.environ, J813_MODEL_TICKS_PER_US='24'))
+    (o / 'workflow-24mhz.log').write_text(p.stdout + p.stderr)
+    assert p.returncode == 0 and json.loads(p.stdout.splitlines()[-1])['result'] == 'PASS', p.stderr[-1500:]
+    result['counter_rates_ticks_per_us'] = [1000, 24]
     # The V2 record through its new decoder (decode-admission-v2.py).
     p = subprocess.run(['python3', str(H / 'decode-admission-v2.py'), str(o / 'cases/admission-v2.bin')],
                        capture_output=True, text=True)

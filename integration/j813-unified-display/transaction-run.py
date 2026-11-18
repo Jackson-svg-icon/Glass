@@ -43,12 +43,17 @@ def main():
  kc='\n'.join(q.read_text() for q in sorted(k.glob('*.c')))
  assert len(re.findall(r'\bAgxwTryFullGpuRestart\(',mt))==2 and len(re.findall(r'\bAgxwRestartAscCpuRetained\(',kc))==2,'ASC restart reachable only through AgxwRestartFromTimeout'
  rt=fn((k/'AppleAgxWddmG17Render.c').read_text(),'AgxwG17RenderTimeout');assert not re.search(r'\bAgxw\w*(?:Asc|Firmware|Restart)\w*\(',rt),'the G17 timeout handler touches no ASC or firmware'
- bt=(c/'agxw_g17_boot.c').read_text();(o/'transaction-boot.inc').write_text('\n'.join([mac(bt,n) for n in ['BACKSTOP','STOP_WAIT_US','STOP_STEP_US']]+[fn(bt,n) for n in ['ticks','wait_elapsed_us','wait_expired','wait_done','wait_timeout','cpu_stop_all','agxw_g17_boot_stop_retained']]))
+ bt=(c/'agxw_g17_boot.c').read_text();(o/'transaction-boot.inc').write_text('\n'.join([mac(bt,n) for n in ['BACKSTOP','STOP_WAIT_US','STOP_STEP_US']]+[fn(bt,n) for n in ['ticks','wait_elapsed_us','wait_expired','wait_record','wait_done','wait_timeout','cpu_stop_all','agxw_g17_boot_stop_retained']]))
  cc=pathlib.Path('/opt/homebrew/opt/llvm/bin/clang').resolve();before[str(cc)]=pin(cc)
  cmd=[str(cc),'-std=c17','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-g','-I'+str(c),'-I'+str(o),'-I'+str(R/'drivers/AppleAgxGpu/cores/agx-uat-core'),'-MMD','-MF',str(o/'dependencies.d'),'-o',str(o/'workflow'),str(H/'transaction-e2e.c'),str(c/'agxw_lifecycle.c')]
  for name,argv in [('build',cmd),('workflow',[str(o/'workflow'),str(o/'cases')])]:
   p=subprocess.run(argv,capture_output=True,text=True);(o/(name+'.log')).write_text(p.stdout+p.stderr);assert p.returncode==0,(name,p.stderr[-2000:])
  result=json.loads((o/'workflow.log').read_text());assert result['result']=='PASS'
+ # COUNTER-RATE-FAILURES.md: the default run models the J813's 1 GHz counter; this one 24 MHz.
+ import os;(o/'cases-24mhz').mkdir();env=dict(os.environ,J813_MODEL_TICKS_PER_US='24')
+ p=subprocess.run([str(o/'workflow'),str(o/'cases-24mhz')],capture_output=True,text=True,env=env);(o/'workflow-24mhz.log').write_text(p.stdout+p.stderr)
+ assert p.returncode==0 and json.loads(p.stdout)['result']=='PASS',('24 MHz run',p.stderr[-1500:])
+ result['counter_rates_ticks_per_us']=[1000,24]
  # Three concrete omission regressions; each compiles the same actual bodies
  # and must fail the full startup/POST/retained-stop workflow above.
  mutants=[]

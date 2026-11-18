@@ -557,8 +557,8 @@ enum agxw_g17_job_phase {
     AGXW_G17_JOB_PHASE_COMPUTE_INSTALL = 3, /* queue 12's install record published */
     AGXW_G17_JOB_PHASE_COMPUTE = 4          /* a dispatch record published */
 };
-/* live_boot.rs budgets, from the phase's doorbell (24 MHz counter; 1 ms per
- * service call when the platform has none). */
+/* live_boot.rs budgets, from the phase's doorbell (the counter at the boot's
+ * admitted rate; 1 ms per service call when the platform has none). */
 #define AGXW_G17_JOB_COMPUTE_INSTALL_MS AGXW_G17_COMPUTE_INSTALL_BUDGET_MS
 #define AGXW_G17_JOB_COMPUTE_DISPATCH_MS AGXW_G17_COMPUTE_DISPATCH_BUDGET_MS
 

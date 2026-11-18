@@ -94,9 +94,12 @@ static void wr(void*c,uint32_t w,uint32_t off,uint32_t v){(void)c;check(off==0x4
 /* Stage B: the ASC readback (waits design 1h) is measured on ops.counter; each
  * modeled 1 ms sleep advances a 24 MHz model counter by its requested length. */
 static uint64_t vticks;
-static void sl(void*c,uint32_t us){(void)c;vticks+=(uint64_t)us*AGXW_G17_COUNTER_PER_US;}
+/* COUNTER-RATE-FAILURES.md: the counter's rate in ticks per microsecond, 1000 (the J813's
+ * 1 GHz) unless J813_MODEL_TICKS_PER_US says otherwise (the runner also runs 24). */
+static uint32_t model_tpu(void){static uint32_t v;if(!v){const char*e=getenv("J813_MODEL_TICKS_PER_US");v=e?(uint32_t)strtoul(e,NULL,10):1000u;if(!v)v=1000u;}return v;}
+static void sl(void*c,uint32_t us){(void)c;vticks+=(uint64_t)us*model_tpu();}
 static uint64_t ctr(void*c){(void)c;return vticks;}
-static int AgxwG17BootSession(PAGXW_ADAPTER a,DXGKRNL_INTERFACE*d){(void)d;int s=effect(4,"gpu-boot");if(!s){a->G17Session=&boot;boot.attempted=boot.running=1;boot.ops.read32=rd;boot.ops.write32=wr;boot.ops.sleep_us=sl;boot.ops.counter=ctr;for(unsigned r=0;r<2;r++){boot.roles[r].cpu_started=1;boot.roles[r].window=r?AGXW_G17_WINDOW_GFX1:AGXW_G17_WINDOW_GFX;control[r]=0x30;}}return s;}
+static int AgxwG17BootSession(PAGXW_ADAPTER a,DXGKRNL_INTERFACE*d){(void)d;int s=effect(4,"gpu-boot");if(!s){a->G17Session=&boot;boot.attempted=boot.running=1;boot.ticks_per_us=model_tpu();boot.ops.read32=rd;boot.ops.write32=wr;boot.ops.sleep_us=sl;boot.ops.counter=ctr;for(unsigned r=0;r<2;r++){boot.roles[r].cpu_started=1;boot.roles[r].window=r?AGXW_G17_WINDOW_GFX1:AGXW_G17_WINDOW_GFX;control[r]=0x30;}}return s;}
 static void AgxwG17PublishParams(PAGXW_ADAPTER a){(void)a;event("params");}
 static int AgxwG17RenderInitialize(PAGXW_ADAPTER a){(void)a;return effect(5,"queues");}
 static void AgxwLifecycleRecordStartFailure(PAGXW_ADAPTER a,NTSTATUS s){agxw_lifecycle_start_failed(&a->Lifecycle,s,a->G17Session||a->G17PrimaryPool||a->Display.Started);}

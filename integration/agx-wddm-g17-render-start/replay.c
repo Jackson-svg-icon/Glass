@@ -86,6 +86,9 @@ static void boot_reset(void)
     boot.config.regions[AGXW_G17_REGION_TTBS].cpu = ttbs;
     boot.config.regions[AGXW_G17_REGION_TTBS].size = sizeof(ttbs);
     boot.running = 1;
+    /* The admit sets the wait rate (COUNTER-RATE-FAILURES.md); this model builds a
+     * running boot without one, at its fake counter's 24 ticks per microsecond. */
+    boot.ticks_per_us = 24u;
     tlbis = barriers = 0;
 }
 

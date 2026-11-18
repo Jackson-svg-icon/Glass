@@ -34,8 +34,33 @@ typedef int (*agxw_j813_ram_overlap)(void *, uint64_t, uint64_t);
  * their own order (memory[i] is the i-th MEMORY entry, never descriptor i);
  * any other type refuses. Reads only the `bytes` given. 0 on success, with
  * *count = AGXW_J813_UNIFIED_RESOURCES; negative otherwise. */
+#define AGXW_J813_CM_MAX_PARTIALS 64u /* RESOURCE-WALK-FAILURES.md DG2 */
+/* What the walk saw, for AgxwJ813ResourceWalkV1 (DG1). Counts only. */
+enum agxw_j813_walk_code {
+    AGXW_J813_WALK_OK = 0,
+    AGXW_J813_WALK_ARGUMENT = 1,     /* no list, or shorter than its header */
+    AGXW_J813_WALK_LISTS = 2,        /* not exactly one full list */
+    AGXW_J813_WALK_CAP = 3,          /* partial count above AGXW_J813_CM_MAX_PARTIALS */
+    AGXW_J813_WALK_TRUNCATED = 4,    /* partial count beyond the list's bytes */
+    AGXW_J813_WALK_OTHER_TYPE = 5,   /* neither memory nor device-private */
+    AGXW_J813_WALK_TOO_MANY = 6,     /* a 17th memory entry */
+    AGXW_J813_WALK_BAD_START = 7,    /* a memory start of 0 or above INT64_MAX */
+    AGXW_J813_WALK_TOO_FEW = 8       /* fewer than 16 memory entries */
+};
+struct agxw_j813_walk_report {
+    uint32_t code;
+    uint32_t full_lists;      /* the list's Count */
+    uint32_t partials;        /* the full list's partial Count */
+    uint32_t memory;          /* memory entries seen */
+    uint32_t private_entries; /* device-private entries skipped */
+    uint32_t other;           /* entries of any other type seen */
+    uint32_t first_bad_index; /* the refusing entry, UINT32_MAX for none */
+    uint32_t first_bad_type;
+};
+/* report may be NULL. */
 int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
-    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_RESOURCES], size_t *count);
+    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_RESOURCES], size_t *count,
+    struct agxw_j813_walk_report *report);
 int agxw_j813_unified_resources(const struct agxw_j813_resource *memory,
     size_t count, size_t interrupt_count, agxw_j813_ram_overlap overlap,
     void *context, struct agxw_j813_inventory *out);

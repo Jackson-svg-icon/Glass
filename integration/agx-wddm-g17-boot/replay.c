@@ -187,6 +187,15 @@ static struct
     int count_mode, frozen;
     uint64_t num, den, read_ps;
 } vclock = {0, 0, 1, 1, 0};
+/* COUNTER-RATE-FAILURES.md: the counter's real rate (24 MHz on earlier Apple
+ * silicon, 1 GHz on this J813) and what the KMD's self-check measured;
+ * run_case hands the admit both. 0 measured = the KMD did not measure. */
+static uint64_t model_hz = UINT64_C(24000000), model_measured_hz = UINT64_C(24000000);
+/* The counter's value at model time 0 (uptime before the boot), and one
+ * self-check window whose counter delta runs `model_stolen_x` times fast (a
+ * long hypervisor exit inside that window; 0 = none). */
+static uint64_t model_counter_base, model_stolen_x;
+static uint32_t model_stolen_window;
 
 struct knobs
 {
@@ -807,11 +816,11 @@ static uint64_t counter(void *c)
     (void)c;
     m.counter_reads++;
     if (vclock.count_mode)
-        return m.vtime * 24;
+        return model_counter_base + m.vtime * (model_hz / 1000000u);
     if (vclock.frozen)
         return UINT64_C(24000);
     m.vps += vclock.read_ps;
-    return m.vps * 24u / UINT64_C(1000000);
+    return model_counter_base + (uint64_t)((unsigned __int128)m.vps * model_hz / UINT64_C(1000000000000));
 }
 static void barrier(void *c)
 {
@@ -978,7 +987,18 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
     cfg.trace_flags = k->trace_flags_bad ? 0x4u : AGXW_G17_TRACE_ALLOWED;
     cfg.perf_policy = k->perf_policy_bad ? 2u : k->perf_no_boost ? AGXW_G17_PERF_NO_BOOST
                                                                  : AGXW_G17_PERF_NATIVE;
-    cfg.counter_hz = k->counter_hz_bad ? UINT64_C(25000000) : AGXW_G17_COUNTER_HZ;
+    /* Not a whole number of ticks per microsecond: refused (CR1). */
+    cfg.counter_hz = k->counter_hz_bad ? UINT64_C(24576000) : model_hz;
+    /* The KMD's self-check: five 1 ms windows on a 1 GHz QPC. */
+    cfg.qpc_hz = model_measured_hz ? UINT64_C(1000000000) : 0u;
+    for (uint32_t w = 0; w < 5u && model_measured_hz; w++)
+    {
+        uint64_t rate = k->counter_hz_bad ? UINT64_C(24576000) : model_measured_hz;
+        cfg.counter_windows[w].qpc_ticks = UINT64_C(1000000);
+        cfg.counter_windows[w].counter_ticks = rate / 1000u;
+        if (model_stolen_x && w == model_stolen_window)
+            cfg.counter_windows[w].counter_ticks *= model_stolen_x;
+    }
     ops.context = &m;
     memset(boot, 0, sizeof(*boot));
     *status_out = agxw_g17_boot_run(boot, &ops, &cfg);
@@ -1425,18 +1445,129 @@ int main(int argc, char **argv)
              AGXW_G17_BOOT_ERR_TIMEOUT, 3);
     FAILCASE(a2i_stuck, "outbound FIFO full", AGXW_G17_STAGE_RTKIT_GFX1,
              AGXW_G17_BOOT_ERR_TRANSPORT, 2);
-    FAILCASE(counter_hz_bad, "CNTFRQ not 24 MHz", AGXW_G17_STAGE_ADMIT, AGXW_G17_BOOT_ERR_ARGUMENT, 0);
+    FAILCASE(counter_hz_bad, "CNTFRQ not a whole number of ticks per microsecond", AGXW_G17_STAGE_ADMIT,
+             AGXW_G17_BOOT_ERR_ARGUMENT, 0);
     {
         struct knobs k = {0};
         unsigned long w0;
         k.counter_hz_bad = 1;
         w0 = mmio_writes;
         run_case(&k, &s, NULL);
-        check(mmio_writes == w0 && boot->trace.detail == (UINT64_C(0xC0F0000000000000) | 25000000u),
-              "CNTFRQ not 24 MHz: no MMIO write, detail carries the frequency (detail %llx)",
-              (unsigned long long)boot->trace.detail);
+        check(mmio_writes == w0 && boot->trace.detail == (UINT64_C(0xC0F0000000000000) | 24576000u) &&
+                  boot->clock.check == AGXW_G17_CLOCK_UNSUPPORTED && boot->clock.counter_hz == 24576000u,
+              "CNTFRQ 24.576 MHz: refused at the admit, no MMIO write, detail and clock record carry it "
+              "(detail %llx)", (unsigned long long)boot->trace.detail);
     }
     timed_cases();
+    {
+        /* COUNTER-RATE-FAILURES.md at 1 GHz, boot 160's reported frequency. */
+        struct knobs k = {0};
+        static uint8_t *saved[AGXW_G17_OBJECT_COUNT];
+        static size_t saved_size[AGXW_G17_OBJECT_COUNT];
+        int same = 1;
+        unsigned long w0;
+        vclock.num = vclock.den = 1, vclock.read_ps = 0;
+        k.noise = 1; /* as the pinned time-mode happy path */
+        run_case(&k, &s, NULL); /* 24 MHz: the graph bytes handed to the firmware */
+        for (uint32_t i = 0; i < AGXW_G17_OBJECT_COUNT; i++)
+            if (boot->graph.buffers[i].cpu && boot->graph.buffers[i].page_count)
+            {
+                saved_size[i] = (size_t)boot->graph.buffers[i].page_count * 16384u;
+                saved[i] = malloc(saved_size[i]);
+                memcpy(saved[i], boot->graph.buffers[i].cpu, saved_size[i]);
+            }
+        model_hz = model_measured_hz = UINT64_C(1000000000);
+        snprintf(path, sizeof(path), "%s/transcript-1ghz.txt", argv[1]);
+        {
+            FILE *t1 = fopen(path, "w");
+            if (!t1)
+                return 2;
+            run_case(&k, &s, t1);
+            fclose(t1);
+            m.transcript = NULL;
+        }
+        k.noise = 0;
+        check(s == 0 && boot->trace.stage == AGXW_G17_STAGE_RUNNING && boot->trace.failed_stage == 0 &&
+                  m.violations == 0 && boot->clock.check == AGXW_G17_CLOCK_OK &&
+                  boot->clock.ticks_per_us == 1000u && boot->clock.counter_hz == 1000000000u,
+              "1 GHz (boot 160): admitted and RUNNING; clock record 1 GHz, 1000 ticks/us "
+              "(status %d stage %u failed %u detail %llx)",
+              s, boot->trace.stage, boot->trace.failed_stage, (unsigned long long)boot->trace.detail);
+        for (uint32_t i = 0; i < AGXW_G17_OBJECT_COUNT; i++)
+            if (saved[i])
+            {
+                if ((size_t)boot->graph.buffers[i].page_count * 16384u != saved_size[i])
+                    same = 0;
+                else
+                    for (size_t b = 0; b < saved_size[i]; b++)
+                        if (!(i == 3 && b >= 0xb75c && b < 0xb764) &&
+                            saved[i][b] != ((const uint8_t *)boot->graph.buffers[i].cpu)[b])
+                            same = 0;
+                free(saved[i]);
+                saved[i] = NULL;
+            }
+        check(same, "1 GHz: every graph byte handed to the firmware equals the 24 MHz run's, except the "
+                    "boot_timestamp word (the raw counter, as on boot 153)");
+        /* The records the KMD persists, as the core wrote them, for the decoders. */
+        snprintf(path, sizeof(path), "%s/counter-check-1ghz.bin", argv[1]);
+        f = fopen(path, "wb");
+        fwrite(&boot->clock, sizeof(boot->clock), 1, f);
+        fclose(f);
+        snprintf(path, sizeof(path), "%s/waits-1ghz.bin", argv[1]);
+        f = fopen(path, "wb");
+        fwrite(&boot->waits, sizeof(boot->waits), 1, f);
+        fclose(f);
+        check(boot->waits.magic == AGXW_G17_WAITS_MAGIC &&
+                  boot->waits.last_end[AGXW_G17_WAIT_EPMAP] == AGXW_G17_WAIT_END_CONDITION &&
+                  boot->waits.last_polls[AGXW_G17_WAIT_EPMAP] >= 1u &&
+                  boot->waits.last_end[AGXW_G17_WAIT_INITDATA] == AGXW_G17_WAIT_END_CONDITION,
+              "1 GHz: AgxwG17Waits holds each wait's elapsed time and polls on success");
+        /* The KMD's self-check measured 24 MHz on a counter reporting 1 GHz. */
+        model_measured_hz = UINT64_C(24000000);
+        w0 = mmio_writes;
+        run_case(&k, &s, NULL);
+        check(s == AGXW_G17_BOOT_ERR_ARGUMENT && boot->trace.failed_stage == AGXW_G17_STAGE_ADMIT &&
+                  mmio_writes == w0 &&
+                  boot->trace.detail == (UINT64_C(0xC0F1000000000000) | (UINT64_C(1000) << 32) | 24000u) &&
+                  boot->clock.check == AGXW_G17_CLOCK_MISMATCH && boot->clock.measured_hz == 24000000u,
+              "1 GHz reported, 24 MHz measured: refused at the admit with both figures (detail %llx)",
+              (unsigned long long)boot->trace.detail);
+        /* A long hypervisor exit inside one window: that window runs 40 times
+         * fast; the others agree; it passes on the best window. */
+        model_measured_hz = UINT64_C(1000000000);
+        model_stolen_x = 40u, model_stolen_window = 2u;
+        run_case(&k, &s, NULL);
+        check(s == 0 && boot->trace.stage == AGXW_G17_STAGE_RUNNING && boot->clock.check == AGXW_G17_CLOCK_OK &&
+                  boot->clock.best_window != 2u && boot->clock.windows[2].counter_ticks == UINT64_C(40000000) &&
+                  boot->clock.measured_hz == UINT64_C(1000000000),
+              "one window with a large stolen-time gap among good ones: admitted on the best window, every "
+              "window's raw figures recorded (best %u, measured %llu)",
+              boot->clock.best_window, (unsigned long long)boot->clock.measured_hz);
+        /* Every window stolen-fast by 3x: outside half-to-double, refused. */
+        model_stolen_x = 0;
+        model_measured_hz = UINT64_C(3000000000);
+        run_case(&k, &s, NULL);
+        check(s == AGXW_G17_BOOT_ERR_ARGUMENT && boot->clock.check == AGXW_G17_CLOCK_MISMATCH,
+              "every window 3x fast: refused (detail %llx)", (unsigned long long)boot->trace.detail);
+        model_measured_hz = 0;
+        run_case(&k, &s, NULL);
+        check(s == AGXW_G17_BOOT_ERR_ARGUMENT && boot->trace.failed_stage == AGXW_G17_STAGE_ADMIT &&
+                  boot->trace.detail == (UINT64_C(0xC0F2000000000000) | 1000000000u) &&
+                  boot->clock.check == AGXW_G17_CLOCK_NOT_MEASURED,
+              "not measured: refused at the admit (detail %llx)", (unsigned long long)boot->trace.detail);
+        /* Every wait expires at its deadline in model wall time at 1 GHz too. */
+        model_measured_hz = UINT64_C(1000000000);
+        printf("TIMED 1GHZ\n");
+        model_counter_base = UINT64_C(26) * 3600u * UINT64_C(1000000000); /* 26 h of uptime at 1 GHz */
+        run_case(&k, &s, NULL);
+        check(s == 0 && boot->trace.stage == AGXW_G17_STAGE_RUNNING &&
+                  boot->trace.timestamp >= model_counter_base,
+              "1 GHz with the counter 26 hours into uptime: RUNNING; the raw timestamp read as is "
+              "(%llu)", (unsigned long long)boot->trace.timestamp);
+        timed_cases();
+        model_counter_base = 0;
+        model_hz = model_measured_hz = UINT64_C(24000000);
+    }
 
     printf("RESULT %s %d\n", failures ? "FAIL" : "PASS", checks);
     return failures ? 1 : 0;

@@ -39,10 +39,13 @@ NTSTATUS IoGetDeviceProperty(void*p,int k,ULONG cap,void*out,ULONG*n){(void)p;as
 NTSTATUS IoOpenDeviceRegistryKey(void*p,int t,int a,HANDLE*k){(void)p;(void)t;(void)a;*k=(void*)1;return 0;}
 /* Stage E: V1 and V2 are separate values; the arms are read-only here. */
 static unsigned char record2[256];static size_t record2_size;static unsigned reg_writes2,reg_deletes;
+/* RESOURCE-WALK-FAILURES.md DG1: the walk's own record. */
+static struct {ULONG magic,version,bytes;struct agxw_j813_walk_report report;} walk_record;static unsigned walk_writes;
 static uint32_t arm_unified,arm_dcp;static bool parameters_key;static struct agxw_j813_admission_v2 v2_out;
 static bool named(const UNICODE_STRING*u,const WCHAR*s){UNICODE_STRING x;RtlInitUnicodeString(&x,s);return RtlEqualUnicodeString(u,&x,0);}
 NTSTATUS ZwSetValueKey(HANDLE k,UNICODE_STRING*n,int t,int type,void*v,ULONG bytes){(void)k;(void)t;assert(type==REG_BINARY);
  if(named(n,L"AgxwJ813UnifiedAdmissionV2")){assert(bytes<=sizeof(record2));memcpy(record2,v,bytes);record2_size=bytes;reg_writes2++;return 0;}
+ if(named(n,L"AgxwJ813ResourceWalkV1")){assert(bytes==sizeof(walk_record));memcpy(&walk_record,v,bytes);walk_writes++;return 0;}
  assert(named(n,L"AgxwJ813UnifiedAdmissionV1")&&bytes<=sizeof(record));memcpy(record,v,bytes);record_size=bytes;reg_writes++;return 0;}
 BOOLEAN AgxwReadDriverKeyDword(void*p,PCWSTR name,ULONG*v){(void)p;UNICODE_STRING u;RtlInitUnicodeString(&u,name);assert(named(&u,L"AgxwJ813UnifiedArm"));if(!arm_unified)return 0;*v=arm_unified;return 1;}
 NTSTATUS ZwOpenKey(HANDLE*k,ULONG access,OBJECT_ATTRIBUTES*o){assert(access==KEY_QUERY_VALUE&&o->RootDirectory==(void*)1&&named(o->ObjectName,L"Parameters"));if(!parameters_key)return STATUS_OBJECT_NAME_NOT_FOUND;*k=(void*)2;return 0;}
@@ -75,12 +78,13 @@ static void pattern_list(const char*dir,const char*pattern){load_list(dir,"aura8
  CM_PARTIAL_RESOURCE_LIST*l=&resources.List[0].PartialResourceList;CM_PARTIAL_RESOURCE_DESCRIPTOR mem[16],priv=l->PartialDescriptors[1];unsigned m=0;
  for(unsigned i=0;i<l->Count;i++)if(l->PartialDescriptors[i].Type==CmResourceTypeMemory){assert(m<16);mem[m++]=l->PartialDescriptors[i];}
  assert(m==16&&priv.Type==CmResourceTypeDevicePrivate);unsigned k=0;m=0;
- for(const char*q=pattern;*q;q++){assert(k<40);l->PartialDescriptors[k++]=*q=='M'?mem[m++%16]:priv;}l->Count=k;}
+ for(const char*q=pattern;*q;q++){assert(k<72);l->PartialDescriptors[k++]=*q=='M'?mem[m++%16]:priv;}l->Count=k;}
 int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i=0;i<3;i++)t[i]=load(argv[i+1],n+i);const char*c=argv[4];const char*fx=argv[5];
  /* Boot 158 cases: admitted ones and refused ones. */
  const bool fixture_good=!strcmp(c,"real-translated")||!strcmp(c,"real-raw")||!strcmp(c,"real-bootconfig")||
   !strcmp(c,"private-first")||!strcmp(c,"private-pair")||!strcmp(c,"private-last");
- const bool fixture_bad=!strcmp(c,"memory-15")||!strcmp(c,"memory-17")||!strcmp(c,"non-memory")||!strcmp(c,"memory-large");
+ const bool fixture_bad=!strcmp(c,"memory-15")||!strcmp(c,"memory-17")||!strcmp(c,"non-memory")||!strcmp(c,"memory-large")||
+  !strcmp(c,"partial-65");
  marker_mode=!strcmp(c,"legacy")?0:!strcmp(c,"marker-length")?2:!strcmp(c,"marker-value")?3:1;
  const bool legacy=marker_mode!=1;
  if(!strcmp(c,"missing-dcp"))missing=true;if(!strcmp(c,"wrong-chip"))chip++;
@@ -110,6 +114,7 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
   else if(!strcmp(c,"private-last"))pattern_list(fx,"MMMMMMMMMMMMMMMMP");
   else if(!strcmp(c,"memory-15"))pattern_list(fx,"MPMPMPMPMPMPMPMPMPMPMPMPMPMPMP");
   else if(!strcmp(c,"memory-17"))pattern_list(fx,"MPMPMPMPMPMPMPMPMPMPMPMPMPMPMPMPMP");
+  else if(!strcmp(c,"partial-65"))pattern_list(fx,"MPMPMPMPMPMPMPMPMPMPMPMPMPMPMPMPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP");
   else{load_list(fx,"aura8171-translated.bin");CM_PARTIAL_RESOURCE_DESCRIPTOR*x=resources.List[0].PartialResourceList.PartialDescriptors;
    if(!strcmp(c,"non-memory")){x[1].Type=CmResourceTypeInterrupt;}else{x[2].Type=CmResourceTypeMemoryLarge;}}
   assert(resources.Count==1);}
@@ -151,6 +156,17 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
   assert(adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display);
   for(unsigned i=0;i<7;i++)assert(AppleDisplayJ813EmbeddedMemory[i].start==real_start[9+i]&&AppleDisplayJ813EmbeddedMemory[i].length==real_length[9+i]);}
  if(fixture_bad)assert(bad&&v2.refusal==AGXW_J813_REFUSE_RESOURCES&&v2.resource_count<=16u);
+ /* DG1, DG2: the walk record carries the code and the raw figures. */
+ if(fixture_good||fixture_bad){const struct agxw_j813_walk_report*w=&walk_record.report;
+  assert(walk_writes==1&&walk_record.magic==0x5733314au&&walk_record.version==1u&&walk_record.bytes==44u&&w->full_lists==1u);
+  if(fixture_good)assert(w->code==AGXW_J813_WALK_OK&&w->memory==16u&&w->other==0u&&w->first_bad_index==UINT32_MAX&&
+   w->partials==resources.List[0].PartialResourceList.Count&&w->private_entries==w->partials-16u);
+  if(!strcmp(c,"real-translated"))assert(w->partials==32u&&w->private_entries==16u);
+  if(!strcmp(c,"memory-15"))assert(w->code==AGXW_J813_WALK_TOO_FEW&&w->memory==15u&&w->partials==30u);
+  if(!strcmp(c,"memory-17"))assert(w->code==AGXW_J813_WALK_TOO_MANY&&w->memory==17u&&w->first_bad_index==32u);
+  if(!strcmp(c,"non-memory"))assert(w->code==AGXW_J813_WALK_OTHER_TYPE&&w->first_bad_index==1u&&w->first_bad_type==2u);
+  if(!strcmp(c,"memory-large"))assert(w->code==AGXW_J813_WALK_OTHER_TYPE&&w->first_bad_index==2u&&w->first_bad_type==7u);
+  if(!strcmp(c,"partial-65"))assert(w->code==AGXW_J813_WALK_CAP&&w->partials==65u&&w->memory==0u);}
  if(bad){assert(r==STATUS_DEVICE_CONFIGURATION_ERROR&&!adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==NULL);}
  else {assert(r==(full_arms?STATUS_SUCCESS:STATUS_NOT_SUPPORTED)&&adapter.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display&&((LONG*)record)[4]==0);
  assert(adapter.J813UnifiedResourcesReady);
@@ -183,5 +199,6 @@ int main(int argc,char**argv){assert(argc==6);size_t n[3];uint8_t*t[3];for(int i
 
  if(!strcmp(c,"duplicate-owner")){AGXW_ADAPTER other={.PhysicalDeviceObject=(void*)2};r=AgxwJ813UnifiedPreflight(&other,&dx,&handled);assert(r==STATUS_INVALID_DEVICE_STATE&&!other.Display.EmbeddedResourceInventoryReady&&AppleDisplayJ813EmbeddedDevice==&adapter.Display);}}
  }
+ if(walk_writes){printf("{\"walk_hex\":\"");for(size_t i=0;i<sizeof(walk_record);i++)printf("%02x",((const unsigned char*)&walk_record)[i]);printf("\"}\n");}
  printf("{\"case\":\"%s\",\"result\":\"PASS\",\"v2\":{\"refusal\":%u,\"blocked_after\":%u,\"reasons\":[%u,%u,%u]},\"marker\":%d,\"marker_warnings\":%u,\"published\":[%d,%d,%d],\"dxgk_queries\":%u,\"adapter_started\":false,\"hardware\":false}\n",c,v2_out.refusal,v2_out.blocked_after,v2_out.reason[0],v2_out.reason[1],v2_out.reason[2],marker_mode,marker_warnings,a[0],a[1],a[2],get_info);
  for(int i=0;i<3;i++)free(t[i]);return 0;}

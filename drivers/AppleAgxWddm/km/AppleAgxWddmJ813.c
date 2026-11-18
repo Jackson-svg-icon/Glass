@@ -141,6 +141,12 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     struct agxw_j813_arms arms;
     struct agxw_j813_admission admission;
     struct agxw_j813_admission_v2 recordV2;
+    /* RESOURCE-WALK-FAILURES.md DG1: AgxwJ813ResourceWalkV1, beside V1/V2. */
+    struct {
+        ULONG magic, version, bytes;
+        struct agxw_j813_walk_report report;
+    } walk;
+    BOOLEAN walked_list = FALSE;
     struct {
         ULONG magic, version, bytes, blocked;
         LONG status;
@@ -161,6 +167,10 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
         return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(&inventory, sizeof(inventory));
     RtlZeroMemory(&record, sizeof(record));
+    RtlZeroMemory(&walk, sizeof(walk));
+    walk.magic = 0x5733314au; /* 'J13W' */
+    walk.version = 1;
+    walk.bytes = sizeof(walk);
     if (AgxwReadStartMode(Adapter->PhysicalDeviceObject) != AGXW_START_MODE_FULL)
         return STATUS_DEVICE_NOT_READY;
     if (Dxgk->Size < RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DxgkCbGetDeviceInformation) ||
@@ -181,8 +191,9 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
         SIZE_T bytes = AGXW_J813_CM_LIST_HEADER_BYTES +
             (SIZE_T)info.TranslatedResourceList->List[0].PartialResourceList.Count *
                 AGXW_J813_CM_DESCRIPTOR_BYTES;
+        walked_list = TRUE;
         if (agxw_j813_resource_walk((const uint8_t *)info.TranslatedResourceList, bytes,
-                                    memory, &walked) != 0) {
+                                    memory, &walked, &walk.report) != 0) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
         }
         count = (ULONG)walked;
@@ -235,6 +246,10 @@ Done:
         (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &record, sizeof(record));
         RtlInitUnicodeString(&value, L"AgxwJ813UnifiedAdmissionV2");
         (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &recordV2, sizeof(recordV2));
+        if (walked_list) {
+            RtlInitUnicodeString(&value, L"AgxwJ813ResourceWalkV1");
+            (VOID)ZwSetValueKey(key, &value, 0, REG_BINARY, &walk, sizeof(walk));
+        }
         (VOID)ZwFlushKey(key);
         ZwClose(key);
     }

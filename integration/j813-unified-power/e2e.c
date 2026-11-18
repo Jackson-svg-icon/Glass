@@ -590,7 +590,10 @@ static uint32_t rd(void *c, uint32_t w, uint32_t off)
 static void wr(void *c, uint32_t w, uint32_t off, uint32_t v)
 { (void)c, (void)off; unsigned r = w == AGXW_G17_WINDOW_GFX1 ? 1 : 0; control[r] = v; cpu_status[r] = 0x22; cpu_writes++; event("STOP:g17-asc-write"); }
 static uint64_t vticks;
-static void sl(void *c, uint32_t us) { (void)c; vticks += (uint64_t)us * AGXW_G17_COUNTER_PER_US; }
+/* COUNTER-RATE-FAILURES.md: the counter's rate in ticks per microsecond, 1000 (the J813's
+ * 1 GHz) unless J813_MODEL_TICKS_PER_US says otherwise (the runner also runs 24). */
+static uint32_t model_tpu(void){static uint32_t v;if(!v){const char*e=getenv("J813_MODEL_TICKS_PER_US");v=e?(uint32_t)strtoul(e,NULL,10):1000u;if(!v)v=1000u;}return v;}
+static void sl(void *c, uint32_t us) { (void)c; vticks += (uint64_t)us * model_tpu(); }
 static uint64_t ctr(void *c) { (void)c; return vticks; }
 static NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER a, DXGKRNL_INTERFACE *d)
 {
@@ -601,6 +604,7 @@ static NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER a, DXGKRNL_INTERFACE *d)
     a->G17Session = &boot;
     boot.attempted = 1;
     boot.running = NT_SUCCESS(s);
+    boot.ticks_per_us = model_tpu();
     boot.ops.read32 = rd, boot.ops.write32 = wr, boot.ops.sleep_us = sl, boot.ops.counter = ctr;
     for (unsigned r = 0; r < 2; r++) {
         boot.roles[r].cpu_started = 1;

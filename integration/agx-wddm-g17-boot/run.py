@@ -44,6 +44,7 @@ def main():
     core = ROOT / "drivers/AppleAgxWddm/core"
     uat = ROOT / "drivers/AppleAgxGpu/cores/agx-uat-core"
     sources = [HERE / "replay.c", HERE / "run.py", HERE / "FAILURE-MODEL.md",
+               HERE / "decode-g17-counter-check-v1.py", HERE / "decode-g17-waits-v1.py",
                HERE / "decode-trace-v2.c", HERE / "decode-trace-v3.c",
                core / "agxw_kmd_wait.h",
                core / "agxw_g17_boot.c", core / "agxw_g17_boot.h", core / "agxw_g17_graph.c",
@@ -107,6 +108,9 @@ def main():
         timed[TIMESTAMP_OFFSET:TIMESTAMP_OFFSET + 8] = prefix[TIMESTAMP_OFFSET:TIMESTAMP_OFFSET + 8]
         same["trace_time_v1_equals_pinned_but_timestamp"] = \
             hashlib.sha256(bytes(timed)).hexdigest() == PINNED_TRACE_V1_SHA256
+        # COUNTER-RATE-FAILURES.md (CR6): at 1 GHz the boot sends the firmware the
+        # same messages as the pinned 24 MHz run.
+        same["transcript_1ghz_equals_pinned"] = sha(out / "transcript-1ghz.txt") == PINNED_TRANSCRIPT_SHA256
         report["stage_b_early"] = same
         assert all(same.values()), f"stage B early-arrival comparison {same}"
         # The version 3 decoder (new file name; decode-trace.c and
@@ -132,6 +136,44 @@ def main():
         waits = decoded["trace.bin"]["waits"]
         report["waits"] = waits
         assert all(w["timeouts"] == 0 and w["backstops"] == 0 for w in waits.values()), "happy-path expiry"
+        # The new records, as the core wrote them, through their decoders.
+        dec = {}
+        for script, blob in (("decode-g17-counter-check-v1.py", "counter-check-1ghz.bin"),
+                             ("decode-g17-waits-v1.py", "waits-1ghz.bin")):
+            assert run(["python3", "-I", HERE / script, out / blob], blob + ".json") == 0, "decode " + blob
+            dec[blob] = json.loads((out / (blob + ".json")).read_text())
+        c = dec["counter-check-1ghz.bin"]
+        assert (c["check"], c["counter_hz"], c["measured_hz"], c["ticks_per_us"], c["qpc_hz"]) == \
+            ("ok", 1000000000, 1000000000, 1000, 1000000000) and len(c["windows"]) == 5, c
+        w = dec["waits-1ghz.bin"]["waits"]
+        assert w["epmap"]["last_end"] == "condition" and w["epmap"]["last_polls"] >= 1, w
+        assert w["initdata"]["last_end"] == "condition", w
+        report["records"] = dec
+        # Mutants (COUNTER-RATE-FAILURES.md): each must fail the replay.
+        boot_c = (core / "agxw_g17_boot.c").read_text()
+        mutants = []
+        for name, old, new, witness in [
+            ("old-equality-check", "    if (hz == 0u || hz % 1000000u != 0u",
+             "    if (hz != UINT64_C(24000000) || hz % 1000000u != 0u",
+             "1 GHz (boot 160): admitted and RUNNING"),
+            ("deadline-24mhz-constant", "now - start >= (uint64_t)deadline_us * b->ticks_per_us",
+             "now - start >= (uint64_t)deadline_us * 24u", "expires at")]:
+            assert boot_c.count(old) == 1, name
+            d = out / ("mutant-" + name)
+            d.mkdir()
+            (d / "agxw_g17_boot.c").write_text(boot_c.replace(old, new, 1))
+            mb = [str(x) if x != core / "agxw_g17_boot.c" else str(d / "agxw_g17_boot.c") for x in build]
+            mb[mb.index("-o") + 1] = str(d / "replay")
+            assert run(mb, "mutant-" + name + "-build.log") == 0, "mutant build " + name
+            mrc = run([d / "replay", d], "mutant-" + name + ".log", timeout=900)
+            mlog = (out / ("mutant-" + name + ".log")).read_text()
+            fails = [l for l in mlog.splitlines() if l.startswith("FAIL") and witness in l]
+            killed = mrc != 0 and bool(fails)
+            if name == "old-equality-check":  # it reproduces boot 160's admit exactly
+                killed = killed and "detail c0f000003b9aca00" in fails[0]
+            mutants.append({"name": name, "killed": killed, "first": fails[0][:200] if fails else None})
+            assert killed, "mutant survived: " + name
+        report["mutants"] = mutants
         report["result"] = "passed"
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"

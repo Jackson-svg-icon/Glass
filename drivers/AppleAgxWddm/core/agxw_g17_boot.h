@@ -146,7 +146,9 @@ struct agxw_g17_boot_ops {
     void (*sleep_us)(void *context, uint32_t us);
     /* Busy-wait `us` microseconds (PMGR transitions are 1 us steps). */
     void (*stall_us)(void *context, uint32_t us);
-    /* cntvct_el0 (24 MHz on Apple silicon). */
+    /* The architectural counter (the KMD reads CNTPCT_EL0). Its rate is
+     * config.counter_hz: 24 MHz on earlier Apple silicon, 1 GHz on the J813
+     * guest (COUNTER-RATE-FAILURES.md). */
     uint64_t (*counter)(void *context);
     /* Full system barrier (dsb sy) around shared-memory publication. */
     void (*barrier)(void *context);
@@ -170,17 +172,59 @@ struct agxw_g17_boot_config {
     struct agxw_g17_ops graph_ops;
     uint32_t trace_flags; /* subset of AGXW_G17_TRACE_ALLOWED */
     uint32_t perf_policy; /* AGXW_G17_PERF_NATIVE or AGXW_G17_PERF_NO_BOOST (items P1-P3) */
-    /* CNTFRQ_EL0 as read by the platform. Every wait deadline is measured on
-     * ops.counter in 24 MHz ticks, so admission refuses any other value. */
+    /* CNTFRQ_EL0 as read by the platform, and the KMD's self-check: ops.counter
+     * against KeQueryPerformanceCounter (qpc_hz) over AGXW_G17_CLOCK_WINDOWS
+     * short windows, deltas only. The admit accepts a whole number of ticks
+     * per microsecond, 1 to AGXW_G17_COUNTER_MAX_TICKS_PER_US, whose best
+     * window (smallest disagreement) measures within half to double of it;
+     * every wait deadline is then in that many ticks per microsecond. */
     uint64_t counter_hz;
+    uint64_t qpc_hz;
+    struct agxw_g17_clock_window {
+        uint64_t counter_ticks; /* ops.counter delta over the window */
+        uint64_t qpc_ticks;     /* KeQueryPerformanceCounter delta, same window */
+    } counter_windows[5];
 };
 
 /* Waits measured in time (stage B, waits design 1a-1j). Deadlines are read on
  * ops.counter from each wait's own origin; the iteration backstop (100 times
  * the iterations the deadline needs at the nominal step) only bounds a
  * counter that does not advance, and reports AGXW_G17_WAIT_BACKSTOP(). */
-#define AGXW_G17_COUNTER_HZ UINT64_C(24000000)
-#define AGXW_G17_COUNTER_PER_US (AGXW_G17_COUNTER_HZ / 1000000u)
+#define AGXW_G17_COUNTER_MAX_TICKS_PER_US 1000u   /* 1 GHz (Armv8.6 and later) */
+#define AGXW_G17_CLOCK_WINDOWS 5u
+/* The self-check catches a unit error (24 MHz against 1 GHz is a factor of
+ * 41.7), not drift: the trapped CNTPCT the boot reads includes the
+ * hypervisor's stolen time, which CNTVCT (and so, likely, QPC) excludes, so
+ * one window can legitimately run fast. Best of five windows, accepted within
+ * half to double the reported rate. */
+/* Deadlines are 32-bit microseconds (boot) and 32-bit milliseconds (job and
+ * compute budgets): their products with the tick rate fit in 64 bits. */
+_Static_assert((uint64_t)UINT32_MAX * AGXW_G17_COUNTER_MAX_TICKS_PER_US * 1000u <= UINT64_MAX / 2u,
+               "deadline products fit in 64 bits at the highest tick rate");
+
+/* The admit's clock decision, kept for the KMD to persist on every boot run
+ * as AgxwG17CounterCheck (REG_BINARY, driver key; not the older, different
+ * value AgxwG17Clocks). Counts and rates only. */
+#define AGXW_G17_CLOCK_MAGIC UINT32_C(0x4b373147) /* 'G17K' */
+#define AGXW_G17_CLOCK_VERSION 1u
+enum agxw_g17_clock_check {
+    AGXW_G17_CLOCK_UNCHECKED = 0,    /* the admit has not run */
+    AGXW_G17_CLOCK_OK = 1,
+    AGXW_G17_CLOCK_UNSUPPORTED = 2,  /* not a whole 1..1000 ticks per microsecond */
+    AGXW_G17_CLOCK_NOT_MEASURED = 3, /* the KMD's self-check gave no rate */
+    AGXW_G17_CLOCK_MISMATCH = 4      /* measured rate off the reported one */
+};
+struct agxw_g17_clock_record {
+    uint32_t magic, version, bytes, check;
+    uint64_t counter_hz;    /* reported (CNTFRQ_EL0) */
+    uint64_t measured_hz;   /* the best window's rate, 0 = none valid */
+    uint32_t ticks_per_us;  /* admitted, 0 when refused */
+    uint32_t best_window;   /* index, or UINT32_MAX */
+    uint64_t qpc_hz;
+    struct agxw_g17_clock_window windows[AGXW_G17_CLOCK_WINDOWS]; /* raw, every window */
+};
+_Static_assert(sizeof(struct agxw_g17_clock_record) == 128u, "AgxwG17CounterCheck layout");
+
 #define AGXW_G17_WAIT_BACKSTOP(cls, detail)                                                    \
     (UINT64_C(0xB5C0000000000000) | ((uint64_t)(cls) << 40) |                                 \
      ((uint64_t)(detail) & UINT64_C(0xffffffffff)))
@@ -208,6 +252,27 @@ struct agxw_g17_wait_record {
     uint32_t timeouts[AGXW_G17_WAIT_SLOTS];   /* expiries (deadline or backstop) */
     uint32_t backstops[AGXW_G17_WAIT_SLOTS];  /* expiries by the iteration backstop */
 };
+
+/* COUNTER-RATE-FAILURES.md: every wait's figures on SUCCESS as well as on expiry,
+ * persisted by the KMD with the trace as AgxwG17Waits (REG_BINARY, driver key;
+ * the trace keeps its v3 layout). Per class, the last wait's elapsed time,
+ * polls and end, and the most polls any wait of the class took. */
+#define AGXW_G17_WAITS_MAGIC UINT32_C(0x57373147) /* 'G17W' */
+#define AGXW_G17_WAITS_VERSION 1u
+enum agxw_g17_wait_end {
+    AGXW_G17_WAIT_END_NONE = 0,
+    AGXW_G17_WAIT_END_CONDITION = 1,
+    AGXW_G17_WAIT_END_DEADLINE = 2,
+    AGXW_G17_WAIT_END_BACKSTOP = 3
+};
+struct agxw_g17_waits_record {
+    uint32_t magic, version, bytes, slots;
+    uint32_t last_us[AGXW_G17_WAIT_SLOTS];    /* microseconds */
+    uint32_t last_polls[AGXW_G17_WAIT_SLOTS]; /* condition tests */
+    uint32_t max_polls[AGXW_G17_WAIT_SLOTS];
+    uint32_t last_end[AGXW_G17_WAIT_SLOTS];   /* enum agxw_g17_wait_end */
+};
+_Static_assert(sizeof(struct agxw_g17_waits_record) == 208u, "AgxwG17Waits layout");
 
 #define AGXW_G17_TRACE_MAGIC UINT32_C(0x42373147) /* 'G17B' */
 /* Version 2 appends `waits` (struct agxw_g17_wait_record); version 3 appends
@@ -397,6 +462,12 @@ struct agxw_g17_boot {
     uint8_t running;
     uint8_t faulted;
     uint8_t retained_stop; /* 0=live, 1=requested, 2=ASC readback complete */
+    /* Set by the admit (COUNTER-RATE-FAILURES.md); 0 before it, and every wait
+     * then expires at once (fail closed). */
+    uint32_t ticks_per_us;
+    struct agxw_g17_clock_record clock;
+    struct agxw_g17_waits_record waits; /* AgxwG17Waits */
+    uint32_t wait_polls;                /* the current wait's failed condition tests */
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items

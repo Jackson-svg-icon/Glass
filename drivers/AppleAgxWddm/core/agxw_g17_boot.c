@@ -211,31 +211,60 @@ static uint64_t ticks(const struct agxw_g17_boot *b)
     return b->ops.counter != NULL ? b->ops.counter(b->ops.context) : 0u;
 }
 
-/* Microseconds since `start`; a counter that went backwards counts as no time. */
+/* Microseconds since `start` at the admitted rate; a counter that went
+ * backwards, or no admitted rate, counts as no time. */
 static uint32_t wait_elapsed_us(const struct agxw_g17_boot *b, uint64_t start)
 {
     uint64_t now = ticks(b), us;
-    if (now <= start)
+    if (now <= start || b->ticks_per_us == 0u)
         return 0;
-    us = (now - start) / AGXW_G17_COUNTER_PER_US;
+    us = (now - start) / b->ticks_per_us;
     return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
 }
 
 /* Checked only after the iteration's poll and condition test. 0: keep
  * waiting, 1: the deadline passed, 2: the iteration backstop was reached. */
-static int wait_expired(const struct agxw_g17_boot *b, uint64_t start, uint32_t deadline_us,
+static int wait_expired(struct agxw_g17_boot *b, uint64_t start, uint32_t deadline_us,
                         uint64_t iterations, uint64_t backstop)
 {
     uint64_t now = ticks(b);
-    if (now > start && now - start >= (uint64_t)deadline_us * AGXW_G17_COUNTER_PER_US)
+    /* One failed condition test of the current wait (waits never nest). */
+    b->wait_polls++;
+    /* No admitted rate: the deadline is 0 ticks, so it expires (fail closed). */
+    if (now > start && now - start >= (uint64_t)deadline_us * b->ticks_per_us)
         return 1;
     return iterations >= backstop ? 2 : 0;
+}
+
+/* AgxwG17Waits: the last wait of the class and the most polls; resets the count. */
+static void wait_record(struct agxw_g17_boot *b, uint32_t cls, uint32_t us, uint32_t end)
+{
+    struct agxw_g17_waits_record *r = &b->waits;
+    uint32_t polls = b->wait_polls + (end == AGXW_G17_WAIT_END_CONDITION ? 1u : 0u);
+
+    if (r->magic == 0u)
+    {
+        r->magic = AGXW_G17_WAITS_MAGIC;
+        r->version = AGXW_G17_WAITS_VERSION;
+        r->bytes = (uint32_t)sizeof(*r);
+        r->slots = AGXW_G17_WAIT_SLOTS;
+    }
+    if (cls < AGXW_G17_WAIT_SLOTS)
+    {
+        r->last_us[cls] = us;
+        r->last_polls[cls] = polls;
+        r->last_end[cls] = end;
+        if (polls > r->max_polls[cls])
+            r->max_polls[cls] = polls;
+    }
+    b->wait_polls = 0;
 }
 
 static void wait_done(struct agxw_g17_boot *b, uint32_t cls, uint64_t start)
 {
     struct agxw_g17_wait_record *w = &b->trace.waits;
     uint32_t us = wait_elapsed_us(b, start);
+    wait_record(b, cls, us, AGXW_G17_WAIT_END_CONDITION);
     if (us > w->max_us[cls])
         w->max_us[cls] = us;
     if (w->waits[cls] != UINT32_MAX)
@@ -249,6 +278,7 @@ static uint64_t wait_timeout(struct agxw_g17_boot *b, uint32_t cls, uint64_t sta
 {
     struct agxw_g17_wait_record *w = &b->trace.waits;
     w->timeout_us[cls] = wait_elapsed_us(b, start);
+    wait_record(b, cls, w->timeout_us[cls], why == 2 ? AGXW_G17_WAIT_END_BACKSTOP : AGXW_G17_WAIT_END_DEADLINE);
     if (w->timeouts[cls] != UINT32_MAX)
         w->timeouts[cls]++;
     if (why == 2)
@@ -695,10 +725,67 @@ static int admit(struct agxw_g17_boot *b)
         AGXW_G17_HANDOFF_MIN, AGXW_G17_TTBS_MIN, AGXW_G17_PAGETABLES_MIN, PAGE,
         AGXW_G17_DATA_SIZE_GFX, AGXW_G17_DATA_SIZE_GFX1};
 
-    /* Every wait deadline is in 24 MHz ticks (waits design failure 3). */
-    if (b->config.counter_hz != AGXW_G17_COUNTER_HZ)
-        return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT,
-                    UINT64_C(0xC0F0000000000000) | (b->config.counter_hz & 0xffffffffu));
+    /* COUNTER-RATE-FAILURES.md: the wait rate comes from the platform. A whole
+     * number of ticks per microsecond, 1 to 1000 (24 MHz and 1 GHz alike), and
+     * ops.counter measured within the tolerance of it; refused otherwise with
+     * the figures in the detail and the clock record. */
+    {
+        const uint64_t hz = b->config.counter_hz, qhz = b->config.qpc_hz;
+        struct agxw_g17_clock_record *c = &b->clock;
+        uint64_t measured = 0, best_error = UINT64_MAX;
+
+        memset(c, 0, sizeof(*c));
+        c->magic = AGXW_G17_CLOCK_MAGIC;
+        c->version = AGXW_G17_CLOCK_VERSION;
+        c->bytes = (uint32_t)sizeof(*c);
+        c->counter_hz = hz;
+        c->qpc_hz = qhz;
+        c->best_window = UINT32_MAX;
+        memcpy(c->windows, b->config.counter_windows, sizeof(c->windows));
+        b->ticks_per_us = 0;
+        /* Each window's rate from deltas only, dividing first (no product of
+         * an absolute counter value); the window closest to the reported rate. */
+        for (uint32_t w = 0; w < AGXW_G17_CLOCK_WINDOWS; w++)
+        {
+            const uint64_t ct = c->windows[w].counter_ticks, qt = c->windows[w].qpc_ticks;
+            uint64_t rate, error;
+            if (ct == 0u || qt == 0u || qhz == 0u || qt > UINT64_MAX / qhz ||
+                ct / qt > UINT64_MAX / qhz)
+                continue;
+            rate = ct / qt * qhz + ct % qt * qhz / qt;
+            error = rate > hz ? rate - hz : hz - rate;
+            if (error < best_error)
+            {
+                best_error = error;
+                measured = rate;
+                c->best_window = w;
+            }
+        }
+        c->measured_hz = measured;
+        if (hz == 0u || hz % 1000000u != 0u ||
+            hz / 1000000u > AGXW_G17_COUNTER_MAX_TICKS_PER_US)
+        {
+            c->check = AGXW_G17_CLOCK_UNSUPPORTED;
+            return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT,
+                        UINT64_C(0xC0F0000000000000) | (hz & 0xffffffffu));
+        }
+        if (measured == 0u)
+        {
+            c->check = AGXW_G17_CLOCK_NOT_MEASURED;
+            return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT,
+                        UINT64_C(0xC0F2000000000000) | (hz & 0xffffffffu));
+        }
+        if (measured < hz / 2u || measured > hz * 2u)
+        {
+            c->check = AGXW_G17_CLOCK_MISMATCH;
+            return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT,
+                        UINT64_C(0xC0F1000000000000) | ((hz / 1000000u) << 32) |
+                            ((measured / 1000u) & 0xffffffffu));
+        }
+        c->check = AGXW_G17_CLOCK_OK;
+        c->ticks_per_us = (uint32_t)(hz / 1000000u);
+        b->ticks_per_us = c->ticks_per_us;
+    }
     for (uint32_t i = 0; i < AGXW_G17_REGIONS; i++)
     {
         int needs_cpu = i < AGXW_G17_REGION_DATA_GFX;

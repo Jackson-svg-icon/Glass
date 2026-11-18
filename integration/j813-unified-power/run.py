@@ -243,7 +243,7 @@ def extract(src):
     parts += ["/* agxw_g17_boot.c */"] + [mac(bt, n) for n in ("BACKSTOP", "STOP_WAIT_US",
                                                                "STOP_STEP_US")]
     parts += [mac(bt, n) for n in ("CPU_CONTROL", "CPU_RUN", "CPU_STOP_SECOND_CLEAR")]
-    parts += [fn(bt, n) for n in ("ticks", "wait_elapsed_us", "wait_expired", "wait_done",
+    parts += [fn(bt, n) for n in ("ticks", "wait_elapsed_us", "wait_expired", "wait_record", "wait_done",
                                   "wait_timeout", "cpu_stop_all", "agxw_g17_boot_stop_retained")]
     parts += ["/* AppleAgxWddmG17.c */", mac(g, "AGXW_G17_STATUS_NOT_ARMED"),
               mac(g, "AGXW_G17_STATUS_ARM_STUCK"), fn(g, "AgxwG17SessionStopRetained")]
