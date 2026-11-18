@@ -97,6 +97,20 @@ Added before the explicit linear-tight bit (coordinator ruling 2026-11-17 23:40,
   Red before the change: run-create.py change and standard-linear variants fail (flip buffers refused by the kernel model; the
   contract does not list the bit), run.py fixed fails at mode 20.
 
+Added for the reviewer's first condition on the bit (coordinator, 2026-11-17 23:55), case first:
+
+- R28 A failed measurement must fail the DDI create itself, with no handle left reachable. Through tritonCreateResource's real
+  external-memory block (tritonResource.c:1876-1928, extracted verbatim) and the real create path, every primary the measurement
+  refuses must:
+  - reach the runtime as a failed create (pfnSetErrorCb with E_OUTOFMEMORY, the only value that does not remove the device,
+    :1901-1920);
+  - leave the resource without pResource, hKMResource, hKMAllocation or hAllocationRTResource;
+  - retire the runtime allocation exactly once;
+  - release every backend texture;
+  - never take the device hold.
+  Mutant: the same source with the layout refusal returning S_OK after retiring must be red. Workflow: run-create.py variant
+  create-failure-reported (create-outer-e2e.c).
+
 Added before the timestamp case (coordinator, 2026-11-17 23:35; case only, no driver change):
 
 - R27 The answer about Mesa's timestamp is wrong because it was read, not run: the unit Mesa expects from AGXW_ESC_GET_TIME, what

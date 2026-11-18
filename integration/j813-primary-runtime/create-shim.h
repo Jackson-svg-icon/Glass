@@ -54,6 +54,11 @@ typedef struct {uint32_t a;uint16_t b,c;uint8_t d[8];} GUID; typedef const GUID 
 #define D3D11_TEXTURE_LAYOUT_UNDEFINED 0
 #define TRITON_D3D11_MISC_LINEAR_EXPORT 0x40000000u
 #define D3D10DDIRESOURCE_TEXTURE2D 3
+/* d3d10umddi.h:375-389 */
+#define D3D10_DDI_RESOURCE_MISC_SHARED 0x2
+#define D3D10_DDI_RESOURCE_MISC_REMOTE 0x400
+#define D3D11_1DDI_RESOURCE_MISC_RESTRICTED_CONTENT 0x800
+#define D3D11_1DDI_RESOURCE_MISC_RESTRICT_SHARED_RESOURCE_DRIVER 0x1000
 /* dxgiddi.h */
 #define DXGI_DDI_PRIMARY_OPTIONAL 0x1
 #define DXGI_DDI_PRIMARY_NONPREROTATED 0x2
@@ -81,7 +86,7 @@ typedef struct {HANDLE hResource;} D3DDDICB_DEALLOCATE;
 typedef struct {unsigned refs;UINT width,height,misc;BOOL linear;} ID3D11Texture2D;typedef ID3D11Texture2D ID3D11Resource;
 typedef struct {unsigned refs;} ID3D11Device1;
 typedef struct TRITON_DEVICE {ID3D11Device1 *pDev1;D3D10DDI_HRTRESOURCE hRTDevice;struct{HRESULT(*pfnAllocateCb)(HANDLE,D3DDDICB_ALLOCATE*);HRESULT(*pfnDeallocateCb)(HANDLE,D3DDDICB_DEALLOCATE*);}KTCallbacks;HRESULT error;} TRITON_DEVICE,*PTRITON_DEVICE;
-typedef struct {ID3D11Resource *pResource;ID3D11Texture2D *pPresentStaging;SIZE_T PresentAllocationSize,ScanoutRowPitch;BOOL IsLinearScanout,UsesCpuPresentCopy,DeallocateByRuntimeResource,IsShared,OwnsKmResource,IsPresentable;UINT hKMResource,hKMAllocation,Width,Height;D3D10DDI_HRTRESOURCE hAllocationRTResource;} TRITON_RESOURCE,*PTRITON_RESOURCE;
+typedef struct {ID3D11Resource *pResource;ID3D11Texture2D *pPresentStaging;SIZE_T PresentAllocationSize,ScanoutRowPitch;BOOL IsLinearScanout,UsesCpuPresentCopy,DeallocateByRuntimeResource,IsShared,OwnsKmResource,IsPresentable;UINT hKMResource,hKMAllocation,Width,Height,Depth,MipLevels,ArraySize,BindFlags,MiscFlags,MapFlags,Usage,ByteStride;DXGI_FORMAT Format;DXGI_SAMPLE_DESC SampleDesc;D3D10DDI_HRTRESOURCE hAllocationRTResource,hRTResource;} TRITON_RESOURCE,*PTRITON_RESOURCE;
 struct triton_bridge_resource_scope {int unused;};
 #define CTL_CODE(t,f,m,a) 0u
 /* Ruling 2026-11-17 (design rev2 S4 K16.3): bit 10, AGXW_ALLOC_LINEAR_TIGHT, declares a measured linear standard primary. */
