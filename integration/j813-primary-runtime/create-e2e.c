@@ -93,6 +93,14 @@ int main(void)
                    (unsigned)res.IsLinearScanout);
             snprintf(msg, sizeof(msg), "no direct-scanout flags for shape %s bridge=%d", s->name, mode);
             check(direct == 0u && !res.IsLinearScanout, msg);
+            {
+                /* The linear-tight declaration appears only on a primary handed to the bridge. */
+                unsigned tight = obs.bridge_set & CASE_LINEAR_TIGHT;
+                for (unsigned k = 0; k < obs.allocate_count; k++)
+                    tight |= obs.allocate_flags[k] & CASE_LINEAR_TIGHT;
+                snprintf(msg, sizeof(msg), "linear-tight only on a bridged primary: %s bridge=%d", s->name, mode);
+                check(tight == 0u || (s->primary && mode && obs.allocate_count == 0u), msg);
+            }
             if (s->flip && mode) {
                 /* The bridge is the only reachable path: CreateDevice requires HONEYKRISP_RT_DEVICE=1
                  * (tritonDDI.c:908-911) and with it tritonBridgeBeginResource returns 1 or -1, never 0. */
@@ -101,7 +109,8 @@ int main(void)
                 check(hr == S_OK && res.pResource != NULL, msg);
                 snprintf(msg, sizeof(msg), "flip buffer %s bridge=%d is a standard PRIMARY|SHAREABLE primary",
                          s->name, mode);
-                check(obs.allocate_count == 0u && obs.bridge_calls == 1u && obs.bridge_set == standard &&
+                check(obs.allocate_count == 0u && obs.bridge_calls == 1u &&
+                      obs.bridge_set == (standard | CASE_LINEAR_TIGHT) &&
                       (obs.bridge_clear & forbidden) == forbidden && obs.bridge_info == 1u, msg);
                 created_flip++;
             } else if (s->flip) {

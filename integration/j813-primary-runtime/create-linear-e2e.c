@@ -53,6 +53,21 @@ static const char *const backends[] = {"exact", "padded", "no-linear"};
 int main(void)
 {
     unsigned violations = 0, cases = 0, created = 0, closed = 0;
+    uint64_t probe_desc = 0;
+
+    /* R26: the kernel's standard-primary test as ruled for S4 (modeled in create-model.h). */
+    assert(agxw_standard_desc_pack(2560, 1664, D3DDDIFMT_A8R8G8B8, &probe_desc) == 0);
+    if (kernel_standard_primary_admits(AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE, probe_desc, 17039360u) ||
+        !kernel_standard_primary_admits(AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE | CASE_LINEAR_TIGHT, probe_desc,
+                                        17039360u) ||
+        kernel_standard_primary_admits(AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE | CASE_LINEAR_TIGHT |
+                                       AGXW_ALLOC_PITCH_ALIGN128, probe_desc, 17039360u)) {
+        printf("VIOLATION kernel model: a primary without LINEAR_TIGHT, or with PITCH_ALIGN128, is admitted, or one with"
+               " it is refused (the contract must list the bit in AGXW_ALLOC_FLAGS_ALL)\n");
+        violations++;
+    } else {
+        printf("PASS kernel model refuses PRIMARY|SHAREABLE without LINEAR_TIGHT and admits it with the bit\n");
+    }
 
     for (size_t i = 0; i < sizeof(lshapes) / sizeof(lshapes[0]); i++) {
         for (int b = 0; b < 3; b++) {
@@ -98,7 +113,8 @@ int main(void)
                     why = "accepted a backend image whose rows are not the contract's pitch";
                 else if (bridge_size != want_size)
                     why = "handed the kernel an allocation that is not 64K-rounded pitch x height";
-                else if (obs.bridge_set != flags || (obs.bridge_clear & AGXW_ALLOC_PITCH_ALIGN128) == 0u ||
+                else if (obs.bridge_set != (flags | CASE_LINEAR_TIGHT) ||
+                         (obs.bridge_clear & AGXW_ALLOC_PITCH_ALIGN128) == 0u ||
                          agxw_alloc_pitch(s->width, obs.bridge_set) != pitch)
                     why = "declared flags whose contract pitch is not width x 4 (PITCH_ALIGN128 not cleared)";
                 else {

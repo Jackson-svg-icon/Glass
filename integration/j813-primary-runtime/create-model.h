@@ -10,6 +10,7 @@ static struct {
     unsigned texture_misc[OBS_MAX], texture_count;
 } obs;
 static int bridge_mode;
+static unsigned long long bridge_size;
 static ID3D11Texture2D textures[OBS_MAX];
 
 static HRESULT allocate_effect(HANDLE h, D3DDDICB_ALLOCATE *a)
@@ -44,10 +45,38 @@ static ID3D11Texture2D *new_texture(const D3D11_TEXTURE2D_DESC *x)
                            .linear = (x->MiscFlags & TRITON_D3D11_MISC_LINEAR_EXPORT) != 0u};
     return t;
 }
+static uint64_t round64k(uint64_t v);
+/* The allocation a runtime-owned bridge texture gets: the backend's private data with the bridge's set/clear and
+ * reserved word applied (Mesa agx_d3dkmt_bridge.c:590-600), validated by the contract as Mesa does (:600), then the
+ * kernel's standard-primary test as ruled for S4: flags exactly PRIMARY|SHAREABLE|LINEAR_TIGHT (Memory.c:1877-1878 with
+ * the bit), the standard descriptor in an A8R8G8B8/X8R8G8B8 format, size 64K-rounded width x 4 x height
+ * (Memory.c:15136-15149). Returns 1 when the allocation would be created. */
+static unsigned kernel_refusals;
+static int kernel_standard_primary_admits(uint32_t flags, uint64_t reserved, uint64_t size)
+{
+    struct agxw_alloc_private p = {.version = AGXW_ALLOC_PRIVATE_VERSION, .struct_size = sizeof(p), .size = size,
+                                   .flags = flags, .align_log2 = AGXW_WDDM_LARGE_PAGE_BITS, .reserved = reserved};
+    uint32_t w, h, f;
+    if (agxw_alloc_private_validate(&p, sizeof(p)) != 0)
+        return 0;
+    if (flags != (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE | CASE_LINEAR_TIGHT))
+        return 0;
+    if (agxw_standard_desc_unpack(reserved, &w, &h, &f) != 0 || w == 0u || h == 0u ||
+        (f != D3DDDIFMT_A8R8G8B8 && f != D3DDDIFMT_X8R8G8B8))
+        return 0;
+    return size == round64k((uint64_t)w * 4u * h);
+}
 static HRESULT ID3D11Device1_CreateTexture2D(ID3D11Device1 *d, const D3D11_TEXTURE2D_DESC *x,
                                              const void *init, ID3D11Texture2D **out)
 {
     (void)d; (void)init;
+    if (bridge_mode && obs.bridge_calls != 0u && obs.bridge_info == 1u &&
+        (x->MiscFlags & TRITON_D3D11_MISC_RUNTIME_RESOURCE) != 0u &&
+        !kernel_standard_primary_admits(obs.bridge_set & ~obs.bridge_clear, obs.bridge_reserved, bridge_size)) {
+        kernel_refusals++;
+        *out = NULL;
+        return E_FAIL;
+    }
     /* DXVK's linear-export contract (gpu/dxvk-port/patches/0005, as relaxed by 0007 for runtime-owned
      * resources): a linear image must be render-target capable, one 2D subresource, DEFAULT usage. */
     if ((x->MiscFlags & TRITON_D3D11_MISC_LINEAR_EXPORT) != 0u &&
@@ -94,7 +123,6 @@ static HRESULT tritonOpenNtShareTexture(PTRITON_DEVICE d, const D3D11_TEXTURE2D_
     *out = new_texture(x);
     return S_OK;
 }
-static unsigned long long bridge_size;
 static int tritonBridgeBeginResource(struct triton_bridge_resource_scope *s, struct TRITON_DEVICE *pD, void *h,
                                      unsigned set, unsigned clear, unsigned long long reserved, unsigned info,
                                      unsigned vidpn, unsigned se, unsigned sset, unsigned sclear, unsigned sinfo,

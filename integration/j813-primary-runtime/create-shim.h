@@ -84,5 +84,7 @@ typedef struct TRITON_DEVICE {ID3D11Device1 *pDev1;D3D10DDI_HRTRESOURCE hRTDevic
 typedef struct {ID3D11Resource *pResource;ID3D11Texture2D *pPresentStaging;SIZE_T PresentAllocationSize,ScanoutRowPitch;BOOL IsLinearScanout,UsesCpuPresentCopy,DeallocateByRuntimeResource,IsShared,OwnsKmResource,IsPresentable;UINT hKMResource,hKMAllocation,Width,Height;D3D10DDI_HRTRESOURCE hAllocationRTResource;} TRITON_RESOURCE,*PTRITON_RESOURCE;
 struct triton_bridge_resource_scope {int unused;};
 #define CTL_CODE(t,f,m,a) 0u
+/* Ruling 2026-11-17 (design rev2 S4 K16.3): bit 10, AGXW_ALLOC_LINEAR_TIGHT, declares a measured linear standard primary. */
+#define CASE_LINEAR_TIGHT (1u << 10)
 static unsigned checks;
 static void check(bool q,const char *s){if(!q){fprintf(stderr,"FAIL %s\n",s);printf("FAIL %s\n",s);exit(3);}checks++;printf("PASS %s\n",s);}

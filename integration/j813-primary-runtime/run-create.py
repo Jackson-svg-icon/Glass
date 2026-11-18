@@ -10,6 +10,7 @@ Variants:
   standard-linear (R25): every standard primary linear at width x 4 with a 64K-rounded pitch x height allocation and
                   the standard declaration, or failed closed. Gating since the fix (ruling PM16).
   standard-linear-before-fix  a37d8b7's tritonResource.c (the R25 mutant): must stay RED.
+  standard-linear-without-declaration  15aae7b's tritonResource.c (the R26 mutant, no LINEAR_TIGHT): must stay RED.
 Writes only under --out. No Windows, GPU or scanout runs.
 """
 from pathlib import Path
@@ -27,6 +28,7 @@ NAMES = ['tritonDxgiToD3dFormat', 'tritonIsDirectScanoutCandidate', 'tritonAlloc
 OPTIONAL = {'tritonStandardPrimaryLayout'}
 MUTANT_FAILURE = 'FAIL no direct-scanout flags for shape flip-buffer bridge=1'
 R25_BEFORE_REF = 'a37d8b77d538e827b374c81df68680a19bf69b91'
+R26_BEFORE_REF = '15aae7ba18ae269035b916e95289eaeb86d6fde1'
 
 
 def sha(p):
@@ -68,12 +70,16 @@ def main():
     # R25 fix mutant: the tree before the standard-primary layout fix (a37d8b7) must stay red on the R25 case.
     mutant_r25 = subprocess.check_output(['git', 'show', f'{R25_BEFORE_REF}:umd/compat/tritonResource.c'], cwd=R,
                                          text=True)
+    # R26 mutant: the PM16 fix without the LINEAR_TIGHT declaration (15aae7b) must be refused by the kernel model.
+    mutant_r26 = subprocess.check_output(['git', 'show', f'{R26_BEFORE_REF}:umd/compat/tritonResource.c'], cwd=R,
+                                         text=True)
     # (name, source, driver, expectation): 'success' and 'mutant' gate the result; 'expected-red' (R25) is
     # recorded as RED or GREEN and does not gate it until its user-mode fix is ruled in.
     variants = [('change', U.read_text(), 'create-e2e.c', 'success'),
                 ('without-change', mutant, 'create-e2e.c', 'mutant'),
                 ('standard-linear', U.read_text(), 'create-linear-e2e.c', 'success'),
-                ('standard-linear-before-fix', mutant_r25, 'create-linear-e2e.c', 'mutant-red')]
+                ('standard-linear-before-fix', mutant_r25, 'create-linear-e2e.c', 'mutant-red'),
+                ('standard-linear-without-declaration', mutant_r26, 'create-linear-e2e.c', 'mutant-red')]
     cc = Path(shutil.which(os.environ.get('CC', 'clang'))).resolve()
     result = {'scope': 'actual Triton create-path bodies; runtime callbacks, bridge, DXVK textures and layout measurement '
                        'modeled; no Windows/GPU/scanout execution',

@@ -86,6 +86,17 @@ Added before the standard-only primary change (coordinator ruling B, 2026-11-17 
   Fixed by the user-mode half of ruling PM16 (tritonStandardPrimaryLayout and the primary branch of tritonCreateAliasedTexture2D):
   green, 30 checks (9 created, 21 failed closed); now gating, with a37d8b7's source kept as its red mutant.
 
+Added before the explicit linear-tight bit (coordinator ruling 2026-11-17 23:40, design rev2 S4 K16.3), case first:
+
+- R26 A standard primary must carry AGXW_ALLOC_LINEAR_TIGHT = (1u << 10), listed in AGXW_ALLOC_FLAGS_ALL, and only a standard
+  primary handed to the bridge may carry it. The kernel model in create-model.h applies the bridge's set/clear (Mesa
+  agx_d3dkmt_bridge.c:590-600), validates with the contract as Mesa does, then the ruled S4 test: flags exactly
+  PRIMARY|SHAREABLE|LINEAR_TIGHT (Memory.c:1877-1878 with the bit), standard descriptor, 64K-rounded width x 4 x height. A primary
+  without the bit is refused there. Mutant: 15aae7b's source (PM16 without the bit) must stay red. Reopen: the user-mode reopen
+  (tritonLinearPrimaryOpenShape) must accept a standard primary carrying the bit; integration/j813-primary-runtime/e2e.c mode 20.
+  Red before the change: run-create.py change and standard-linear variants fail (flip buffers refused by the kernel model; the
+  contract does not list the bit), run.py fixed fails at mode 20.
+
 Added before the timestamp case (coordinator, 2026-11-17 23:35; case only, no driver change):
 
 - R27 The answer about Mesa's timestamp is wrong because it was read, not run: the unit Mesa expects from AGXW_ESC_GET_TIME, what
