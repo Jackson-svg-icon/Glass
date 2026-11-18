@@ -120,7 +120,7 @@ int main(void)
                     why = "failed without retiring the runtime allocation";
             }
             printf("%s shape=%s backend=%s hr=0x%08x pitch_want=%llu size_want=%llu backend_size=%llu"
-                   " linear_export=%u%s%s\n", why ? "VIOLATION" : "OK", s->name, backends[b], (unsigned)hr,
+                   " linear_export=%u%s%s\n", why ? "VIOLATION" : "PASS", s->name, backends[b], (unsigned)hr,
                    (unsigned long long)pitch, (unsigned long long)want_size, (unsigned long long)bridge_size,
                    obs.texture_count ? (obs.texture_misc[0] & TRITON_D3D11_MISC_LINEAR_EXPORT) != 0u : 0u,
                    why ? ": " : "", why ? why : "");

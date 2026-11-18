@@ -7,8 +7,9 @@ Variants:
   change          this tree's umd/compat/tritonResource.c: must request no DIRECT_SCANOUT/NO_CPU_MAP allocation for
                   any shape, bridge on or off, and must still create every flip buffer as a standard primary.
   without-change  ff94438's tritonResource.c (the mutant): must fail on the flip-buffer shape.
-  standard-linear EXPECTED RED (R25): every standard primary linear at agxw_alloc_pitch with a 64K-rounded
-                  pitch x height allocation, or failed closed; recorded RED/GREEN, not gating, until its fix is ruled in.
+  standard-linear (R25): every standard primary linear at width x 4 with a 64K-rounded pitch x height allocation and
+                  the standard declaration, or failed closed. Gating since the fix (ruling PM16).
+  standard-linear-before-fix  a37d8b7's tritonResource.c (the R25 mutant): must stay RED.
 Writes only under --out. No Windows, GPU or scanout runs.
 """
 from pathlib import Path
@@ -20,9 +21,12 @@ R = H.parents[1]
 U = R / 'umd/compat/tritonResource.c'
 K = R / 'drivers/AppleAgxWddm/core'
 MUTANT_REF = 'ff944386d658a3d4e383a89bd8e70f9e65aad601'
+# In dependency order. tritonStandardPrimaryLayout (R25 fix) is absent from older sources (the mutant).
 NAMES = ['tritonDxgiToD3dFormat', 'tritonIsDirectScanoutCandidate', 'tritonAllocateDirectScanout',
-         'tritonCreateAliasedTexture2D']
+         'tritonStandardPrimaryLayout', 'tritonCreateAliasedTexture2D']
+OPTIONAL = {'tritonStandardPrimaryLayout'}
 MUTANT_FAILURE = 'FAIL no direct-scanout flags for shape flip-buffer bridge=1'
+R25_BEFORE_REF = 'a37d8b77d538e827b374c81df68680a19bf69b91'
 
 
 def sha(p):
@@ -46,7 +50,9 @@ def function(s, name):
 def program(source, e2e):
     prelude = source[source.index('typedef uint64_t TRITON_VK_IMAGE;'):source.index('SIZE_T APIENTRY')]
     return ('#include "create-shim.h"\n' + prelude + '#include "create-model.h"\n' +
-            ''.join(function(source, n) for n in NAMES) + f'#include "{e2e}"\n')
+            ''.join(function(source, n) for n in NAMES
+                    if n not in OPTIONAL or re.search(r'(?m)^' + re.escape(n) + r'\(', source)) +
+            f'#include "{e2e}"\n')
 
 
 def main():
@@ -59,11 +65,15 @@ def main():
              H / 'create-e2e.c', H / 'create-linear-e2e.c', H / 'run-create.py']
     pins = {str(p): sha(p) for p in files}
     mutant = subprocess.check_output(['git', 'show', f'{MUTANT_REF}:umd/compat/tritonResource.c'], cwd=R, text=True)
+    # R25 fix mutant: the tree before the standard-primary layout fix (a37d8b7) must stay red on the R25 case.
+    mutant_r25 = subprocess.check_output(['git', 'show', f'{R25_BEFORE_REF}:umd/compat/tritonResource.c'], cwd=R,
+                                         text=True)
     # (name, source, driver, expectation): 'success' and 'mutant' gate the result; 'expected-red' (R25) is
     # recorded as RED or GREEN and does not gate it until its user-mode fix is ruled in.
     variants = [('change', U.read_text(), 'create-e2e.c', 'success'),
                 ('without-change', mutant, 'create-e2e.c', 'mutant'),
-                ('standard-linear', U.read_text(), 'create-linear-e2e.c', 'expected-red')]
+                ('standard-linear', U.read_text(), 'create-linear-e2e.c', 'success'),
+                ('standard-linear-before-fix', mutant_r25, 'create-linear-e2e.c', 'mutant-red')]
     cc = Path(shutil.which(os.environ.get('CC', 'clang'))).resolve()
     result = {'scope': 'actual Triton create-path bodies; runtime callbacks, bridge, DXVK textures and layout measurement '
                        'modeled; no Windows/GPU/scanout execution',
@@ -93,11 +103,17 @@ def main():
                 'summary': [x for x in rr.stdout.splitlines() if x.startswith(('SUMMARY', 'RESULT'))],
                 'violations': [x for x in rr.stdout.splitlines() if x.startswith('VIOLATION')], 'argv': cmd})
             continue
-        passed = green if expectation == 'success' else (rr.returncode != 0 and MUTANT_FAILURE in rr.stdout)
+        if expectation == 'success':
+            passed = green
+        elif expectation == 'mutant-red':
+            passed = rr.returncode == 4 and 'RESULT RED' in rr.stdout
+        else:
+            passed = rr.returncode != 0 and MUTANT_FAILURE in rr.stdout
         result['cases'].append({'case': name, 'passed': passed, 'returncode': rr.returncode, 'driver': e2e,
                                 'checks': sum(x.startswith('PASS ') for x in rr.stdout.splitlines()),
                                 'observations': [x for x in rr.stdout.splitlines() if x.startswith('OBS ')],
-                                'expectation': 'success' if expectation == 'success' else MUTANT_FAILURE,
+                                'expectation': {'success': 'success', 'mutant-red': 'RESULT RED (R25 before fix)'}.get(
+                                    expectation, MUTANT_FAILURE),
                                 'argv': cmd})
     assert pins == {str(p): sha(p) for p in files}, 'source changed'
     result['result'] = 'PASS' if all(x['passed'] for x in result['cases']) else 'FAIL'

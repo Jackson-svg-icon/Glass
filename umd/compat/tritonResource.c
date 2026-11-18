@@ -756,6 +756,39 @@ tritonLinearPrimaryOpenShape(const struct agxw_alloc_private *private_data,
     return TRUE;
 }
 
+/* A created standard primary is the kernel's linear standard surface: offset 0,
+ * rows of agxw_alloc_pitch(width, flags) bytes, which is width x 4 because
+ * PITCH_ALIGN128 is always cleared for it, and an allocation of exactly that
+ * pitch x height rounded to 64 KiB (the kernel's CreateAllocation check).
+ * Measure the backend image actually made; anything else fails closed. */
+static BOOL
+tritonStandardPrimaryLayout(PTRITON_DEVICE pD, ID3D11Texture2D *texture,
+                            UINT width, UINT height, uint32_t flags,
+                            uint64_t allocation_size)
+{
+    TRITON_VK_SUBRESOURCE_LAYOUT layout;
+    uint64_t measured_size = 0u;
+    uint64_t row, used;
+
+    if (texture == NULL || width == 0u || height == 0u ||
+        (flags & AGXW_ALLOC_PITCH_ALIGN128) != 0u)
+        return FALSE;
+    row = agxw_alloc_pitch(width, flags);
+    if (row != (uint64_t)width * 4u || height > UINT64_MAX / row)
+        return FALSE;
+    used = row * height;
+    if (used > UINT64_MAX - AGXW_WDDM_LARGE_PAGE_MASK)
+        return FALSE;
+    memset(&layout, 0, sizeof(layout));
+    return tritonMeasureTextureObject(pD, texture, &measured_size, &layout) &&
+           layout.offset == 0u && layout.rowPitch == row &&
+           layout.size >= used && measured_size >= used &&
+           allocation_size ==
+               ((used + AGXW_WDDM_LARGE_PAGE_MASK) &
+                ~(uint64_t)AGXW_WDDM_LARGE_PAGE_MASK) &&
+           measured_size <= allocation_size;
+}
+
 static BOOL
 tritonIsAllocatePairProbeImage(void)
 {
@@ -1247,6 +1280,16 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     native_desc.MiscFlags |= TRITON_D3D11_MISC_RUNTIME_RESOURCE;
 
     if (primary) {
+        /* A standard primary is a linear surface in a kernel standard format
+         * (A8R8G8B8/X8R8G8B8). Ask DXVK for a linear image at the exact
+         * width x 4 stride (patches 0005/0006/0007; a linear image must be
+         * render-target capable) and check what was made below. A primary in
+         * any other format cannot be one: refuse it before anything is made. */
+        if (d3d_format != (uint32_t)D3DDDIFMT_A8R8G8B8 &&
+            d3d_format != (uint32_t)D3DDDIFMT_X8R8G8B8)
+            return DXGI_ERROR_UNSUPPORTED;
+        native_desc.MiscFlags |= TRITON_D3D11_MISC_LINEAR_EXPORT;
+        native_desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
         bridge_flags_set = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE;
         bridge_flags_clear = AGXW_ALLOC_WRITEBACK |
                              AGXW_ALLOC_VM_PRIVATE |
@@ -1363,6 +1406,24 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
                    (unsigned long long)allocation_size,
                    (unsigned long long)scanout_row_bytes);
         } else {
+            if (primary &&
+                !tritonStandardPrimaryLayout(pD, scanout_texture,
+                                             desc.Width, desc.Height,
+                                             bridge_flags_set,
+                                             allocation_size)) {
+                /* Fail closed: the backend did not make the kernel's linear
+                 * standard surface. Retire the runtime allocation the
+                 * completed handoff transferred to Triton. */
+                TR_LOG("external: standard primary layout REFUSED %ux%u "
+                       "allocation=%u size=%llu",
+                       (unsigned)desc.Width, (unsigned)desc.Height,
+                       (unsigned)native_allocation,
+                       (unsigned long long)allocation_size);
+                ID3D11Texture2D_Release(scanout_texture);
+                tritonDeallocateRuntimeResource(
+                    pD, hRTResource.handle, 0u);
+                return DXGI_ERROR_UNSUPPORTED;
+            }
             resource->pResource = (ID3D11Resource *)scanout_texture;
             resource->hKMResource = native_km_resource;
             resource->hKMAllocation = native_allocation;

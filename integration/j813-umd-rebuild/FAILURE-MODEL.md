@@ -83,3 +83,5 @@ Added before the standard-only primary change (coordinator ruling B, 2026-11-17 
   contract fields: bridge flag set exactly PRIMARY|SHAREABLE with PITCH_ALIGN128 cleared, and the reserved word the standard
   descriptor of width, height and format. The model now enforces DXVK's linear-export contract (render-target bind required, patch
   0005/0007). Red: 30 of 30.
+  Fixed by the user-mode half of ruling PM16 (tritonStandardPrimaryLayout and the primary branch of tritonCreateAliasedTexture2D):
+  green, 30 checks (9 created, 21 failed closed); now gating, with a37d8b7's source kept as its red mutant.
