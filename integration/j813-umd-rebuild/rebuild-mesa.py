@@ -10,8 +10,9 @@ Builds, each in a local `git clone --shared` of the on-disk Mesa repository insi
   M2-fences   the line to ship: Mesa codex/j813-mesa-fences tip with this branch's AuroraSilicon tree
               (0240a506's contract).
 gpu/honeykrisp-port/build-windows.sh runs unchanged (mesa-branch mode, pinned generated set). The build
-directory sits four levels under the Mesa tree as in the references (R21). The link time is set with
-SOURCE_DATE_EPOCH. Writes only under --out. Fetches nothing. Registers, stages or installs nothing.
+directory sits at the reference's subpath under the Mesa tree (R21), and a compile-only wrapper in a toolchain
+overlay adds -fdebug-prefix-map so the debug info, which lld's build id hashes before strip, names the reference's
+roots (stable worktree paths for M2). The link time is set with SOURCE_DATE_EPOCH. Writes only under --out. Fetches nothing. Registers, stages or installs nothing.
 """
 import argparse
 import hashlib
@@ -40,6 +41,11 @@ BOOT153_ICD = ('6a039e7fd089f1e9455af1ed92208490c746c430d6b0c879814158d1d881a1de
 # AuroraSilicon f5624ec, whose package_adapter.py names its hash, was committed.
 M1_WINDOW_FROM = ('mesa', 'ad6e0e20584e6774cdb8dc1c32c2a8ecb451453a')
 M1_WINDOW_TO = ('as', 'f5624eca48981f96dc070a53fdc354d472d1bc85')
+# The roots each reference build's debug info named (from its native-build.json / builder script).
+M0_ROOTS = ('/Users/mcruz/.codex/worktrees/j813-primary-runtime-mesa/j813-g17-windows', REF_M0_ROOT,
+            'build/primary-runtime/windows-native-01')
+M1_ROOTS = ('/Users/mcruz/.codex/worktrees/j813-bridge-adapter-identity/j813-g17-windows',
+            '/Users/mcruz/.codex/worktrees/j813-bridge-lifecycle/AuroraSilicon', 'build/adapter-identity/windows-native-01')
 
 
 def mesa_git(*args, cwd=MESA_REPO):
@@ -66,8 +72,53 @@ def reference_pin_check(as_root):
 
 
 def objects(build_dir):
-    return {str(p.relative_to(build_dir)): rb.sha(p) for p in sorted(build_dir.rglob('*'))
-            if p.suffix in ('.obj', '.o') and p.is_file()}
+    """Object hashes without debug sections: the debug info holds absolute build paths (R21)."""
+    strip = rb.TC / 'llvm-mingw/bin/llvm-strip'
+    tmp = build_dir.parent / 'object-compare.tmp'
+    result = {}
+    for p in sorted(build_dir.rglob('*')):
+        if p.suffix in ('.obj', '.o') and p.is_file():
+            subprocess.run([str(strip), '--strip-debug', '-o', str(tmp), str(p)], check=True)
+            result[str(p.relative_to(build_dir))] = rb.sha(tmp)
+    tmp.unlink(missing_ok=True)
+    return result
+
+
+CC_WRAPPER = '''#!{python}
+# Compile-only debug-path map for one Mesa rebuild (R21): lld's CodeView build id hashes the image
+# before strip, debug info included, so the absolute source, AuroraSilicon and toolchain roots must read
+# as the reference build's. Nothing else is added; non-compile invocations (meson probes, links) pass through.
+import subprocess, sys
+a = sys.argv[1:]
+if "-c" in a:
+    a = {maps!r} + a
+raise SystemExit(subprocess.call([{real!r}] + a))
+'''
+
+
+def toolchain_overlay(d, maps):
+    """A TOOLCHAINS root identical to the real one except the two llvm-mingw C/C++ drivers, which become
+    compile-only wrappers that add -fdebug-prefix-map and then run the real driver by its usual path."""
+    t2 = d / 'toolchains'
+    t2.mkdir()
+    for entry in rb.TC.iterdir():
+        if entry.name != 'llvm-mingw':
+            (t2 / entry.name).symlink_to(entry)
+    real_mingw = rb.TC / 'llvm-mingw'
+    (t2 / 'llvm-mingw').mkdir()
+    for entry in real_mingw.iterdir():
+        if entry.name != 'bin':
+            (t2 / 'llvm-mingw' / entry.name).symlink_to(entry)
+    (t2 / 'llvm-mingw/bin').mkdir()
+    flags = [f'-fdebug-prefix-map={src}={dst}' for src, dst in maps + [(str(t2), str(rb.TC))]]
+    for tool in (real_mingw / 'bin').iterdir():
+        target = t2 / 'llvm-mingw/bin' / tool.name
+        if tool.name in ('aarch64-w64-mingw32-clang', 'aarch64-w64-mingw32-clang++'):
+            target.write_text(CC_WRAPPER.format(python=sys.executable, maps=flags, real=str(tool)))
+            target.chmod(0o755)
+        else:
+            target.symlink_to(tool)
+    return t2, flags
 
 
 def compare_objects(a, b):
@@ -76,7 +127,9 @@ def compare_objects(a, b):
             'only_first': sorted(set(a) - set(b)), 'only_second': sorted(set(b) - set(a))}
 
 
-def build_mesa(out, label, mesa_commit, as_commit, overrides, stamp):
+def build_mesa(out, label, mesa_commit, as_commit, overrides, stamp, roots):
+    """roots: (Mesa source root, AuroraSilicon root, build subpath under the Mesa root) the debug info
+    should name, i.e. the reference build's for a calibration and stable worktree paths otherwise."""
     d = out / label
     as_root = d / 'as/AuroraSilicon'
     trees = compose_as_tree(as_root, as_commit, overrides)
@@ -87,9 +140,11 @@ def build_mesa(out, label, mesa_commit, as_commit, overrides, stamp):
     tools.mkdir()
     (tools / 'rg').write_text('#!/bin/zsh\nexec -a rg ' + shlex.quote(str(rb.RIPGREP)) + ' "$@"\n')
     (tools / 'rg').chmod(0o755)
-    build_root = src / 'build/rebuild/windows-native-01'
+    orig_src, orig_as, build_subpath = roots
+    toolchains, prefix_maps = toolchain_overlay(d, [(str(src), orig_src), (str(as_root), orig_as)])
+    build_root = src / build_subpath
     env = rb.base_env(d / 'tmp')
-    env.update(MESA_SOURCE=str(src), TOOLCHAINS=str(rb.TC), BUILD_ROOT=str(build_root),
+    env.update(MESA_SOURCE=str(src), TOOLCHAINS=str(toolchains), BUILD_ROOT=str(build_root),
                HONEYKRISP_PINNED_GENERATED=str(PIN), HONEYKRISP_PINNED_GENERATED_SHA256=PIN_SUMS_SHA,
                SOURCE_DATE_EPOCH=str(stamp), PATH=f"{tools}:{env['PATH']}")
     argv = ['/bin/zsh', str(as_root / 'gpu/honeykrisp-port/build-windows.sh'), 'arm64', 'd3dkmt']
@@ -100,6 +155,7 @@ def build_mesa(out, label, mesa_commit, as_commit, overrides, stamp):
     result = {'label': label, 'mesa_commit': mesa_commit, 'as_commit': as_commit,
               'as_overrides': {k: list(v) for k, v in overrides.items()}, 'as_trees': trees,
               'link_time': stamp, 'argv': argv, 'environment': env, 'returncode': rc,
+              'debug_prefix_maps': prefix_maps, 'build_subpath': build_subpath,
               'seconds': round(time.time() - started, 1),
               'build_log': {'path': str(d / 'build.log'), **rb.pin(d / 'build.log')},
               'as_tree_unchanged': rb.pin_tree(as_root) == as_before,
@@ -142,7 +198,7 @@ def main():
         stamp = rb.pe_stamps(ref_dll.read_bytes())[0]
         m0 = build_mesa(out, 'M0-f98855c', 'f98855ce6ce4df9f380ff438bddde4b2412800fc', '96fd289',
                         {'drivers/AppleAgxWddm/core/agxw_contract.h':
-                         ('df52231', 'drivers/AppleAgxWddm/core/agxw_contract.h')}, stamp)
+                         ('df52231', 'drivers/AppleAgxWddm/core/agxw_contract.h')}, stamp, M0_ROOTS)
         m0['reference_pins'] = reference_pin_check(out / 'M0-f98855c/as/AuroraSilicon')
         m0['reference'] = {'path': str(ref_dll), **rb.pin(ref_dll), 'link_time': stamp}
         if m0['dll']:
@@ -155,7 +211,8 @@ def main():
     if 'M1' in only:
         lo = int(mesa_git('show', '-s', '--format=%ct', M1_WINDOW_FROM[1]))
         hi = int(rb.git('show', '-s', '--format=%ct', M1_WINDOW_TO[1]))
-        m1 = build_mesa(out, 'M1-ad6e0e20', 'ad6e0e20584e6774cdb8dc1c32c2a8ecb451453a', '3261fa4', {}, lo)
+        m1 = build_mesa(out, 'M1-ad6e0e20', 'ad6e0e20584e6774cdb8dc1c32c2a8ecb451453a', '3261fa4', {}, lo,
+                        M1_ROOTS)
         m1['as_tree_is_hypothesis'] = True
         if m1['dll']:
             dll = Path(m1['dll']).read_bytes()
@@ -165,7 +222,7 @@ def main():
                             'ranges': ranges, 'candidates_tried': tried, 'found_link_time': found}
             if found is not None:
                 m1b = build_mesa(out, 'M1b-ad6e0e20-linked', 'ad6e0e20584e6774cdb8dc1c32c2a8ecb451453a',
-                                 '3261fa4', {}, found)
+                                 '3261fa4', {}, found, M1_ROOTS)
                 m1b['identical_to_boot153'] = bool(m1b['dll']) and rb.sha(m1b['dll']) == BOOT153_ICD[0]
                 builds['M1b-ad6e0e20-linked'] = m1b
         builds['M1-ad6e0e20'] = m1
@@ -173,7 +230,9 @@ def main():
     if 'M2' in only:
         fences = mesa_git('rev-parse', 'codex/j813-mesa-fences')
         m2 = build_mesa(out, 'M2-fences', fences, head, {},
-                        int(mesa_git('show', '-s', '--format=%ct', fences)))
+                        int(mesa_git('show', '-s', '--format=%ct', fences)),
+                        ('/Volumes/Untitled/aurora-silicon/j813-worktrees/j813-mesa-fences', str(rb.REPO),
+                         'build/rebuild/windows-native-01'))
         m2['mesa_branch'] = 'codex/j813-mesa-fences'
         if 'M0-f98855c' in builds and builds['M0-f98855c'].get('build_dir') and m2.get('build_dir'):
             m2['objects_vs_M0'] = compare_objects(objects(Path(m2['build_dir'])),
