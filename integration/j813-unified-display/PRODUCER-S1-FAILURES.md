@@ -95,15 +95,37 @@ Mode 1:
 S1-33. Tonight's path changes beyond I1.10 (i)-(v). Required: the 27 workflows green, with agx-wddm-g17-paging on its
        recorded baseline. Each moved expectation is listed with the C1 case that asserts it.
 Proof (i):
+Proof (i) is "proven by reading the source; not yet pinned by any case". No existing case creates a primary
+allocation or drives a paging update over one; the 57 passing paging cases are no evidence for it. C1.14 will be the
+FIRST case on that path.
 S1-34. An allocation leaf maps a standard primary's CPU page when its sources coalesce, so GPU writes bypass the shadow.
-       Pinned on "!Allocation->Plan.primary" (Memory.c:3706-3712).
-S1-35. A handle-less InitialUpdate encodes a primary's aperture pages zero-copy (N7). Pinned on the Allocation != NULL
-       skip (Paging.c:2379-2380).
+       The source's guard is "!Allocation->Plan.primary" (Memory.c:3706-3712).
+S1-35. A handle-less InitialUpdate encodes a primary's aperture pages zero-copy (N7). The source's guard is the
+       Allocation != NULL skip (Paging.c:2379-2380).
+The ways C1.14 itself could be wrong (written before it; the case waits for the reviewer's word on the harness repair):
+S1-36. The primary it creates is not really standard. A plan that fails AgxwG17StandardPrimaryPlanValid
+       (Memory.c:1875-1882), a size that misses the standard size rule (Memory.c:15136-15149), or a direct plan would
+       exercise another branch. Required: the case asserts the plan the production AgxwCreateAllocation recorded (primary
+       set, the standard flags, no direct scanout) before any paging.
+S1-37. Its paging update never reaches the allocation leaf transaction. A handle-less update, a 64 KiB single-page
+       update that only writes invalid entries (Paging.c:3345-3371), or a refused update would pass vacuously. Required:
+       the update goes through BuildPagingBuffer and AgxwUpdatePageTable (Paging.c:3548) into
+       AgxwPrepareAllocationLeafTransactionLocked. The case asserts that the leaf was written VALID, and with what PA.
+S1-38. Its sources do not coalesce, so the primary test is never the deciding term. Required: the four 4 KiB sources of a
+       16 KiB group are contiguous and aligned, so a non-primary allocation with the same sources WOULD be encoded
+       zero-copy. The case asserts that contrast with an ordinary allocation in the same run.
+S1-39. Its mutant fails for another reason: a compile error, a trap, a crash or a different case failing. Required: the
+       mutant only removes the primary term; it is built and run whole; it is counted killed only when C1.14's own leaf
+       PA check fails with the source PA where the record's backing PA was required, and every other case still
+       passes.
+S1-40. The N7 half names pages that are not the primary's aperture pages, or uses a handle-less update the driver
+       refuses earlier for another reason. Required: the same allocation's pages, and a refusal recorded as "not
+       encoded" by the skip, not by an earlier check.
 Recorded, nothing to fix (rev5 d): after a GPU loss, a quarantined primary stays pinned against paging and its
 destroy stays deferred for the rest of the boot (Memory.c:1892-1897, :16106-16123). That is a bounded leak.
 
 ## Cases (rev5, 16), red before the code
-C1.1-C1.13, C1.15 and C1.16 fail on today's source. C1.6's predicate-FALSE half passes by design. C1.14 passes on
-today's source (pins) with both mutants failing. C1.14 is written only after the driver reviewer has seen the paging
-harness repair (coordinator, 2026-11-18). The gate for S1's build: the 26 pass, and agx-wddm-g17-paging shows exactly
+C1.1-C1.13, C1.15 and C1.16 fail on today's source. C1.6's predicate-FALSE half passes by design. C1.14 is the first
+case on the primary-leaf path. It must pass on today's source with both mutants failing (S1-36..S1-40). It is
+written only after the driver reviewer has seen the paging harness repair (coordinator, 2026-11-18). The gate for S1's build: the 26 pass, and agx-wddm-g17-paging shows exactly
 its recorded baseline (57 of 58, compute_routing_through_the_miniport failing by name; regression-set.py).

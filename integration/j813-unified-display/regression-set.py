@@ -8,8 +8,9 @@ compiles and runs models (and the paging workflow's bare-metal replay under qemu
 The set:
 - 26 workflows gated 0240a50, tonight's armed start (build/stageE/final-0240a50/regression.json in the takeover
   worktree). That runner was a scratch file. This is the same list, the same commands and the same counts.
-- 27 from producer step S1: agx-wddm-g17-paging joins (coordinator's ruling, 2026-11-17). Case C1.14 (proof (i): a
-  standard primary's pages never mapped zero-copy) lives there, and a case a step adds must gate that step's build.
+- 27 from producer step S1: agx-wddm-g17-paging joins (coordinator's ruling, 2026-11-17). Proof (i) (a standard
+  primary's pages never mapped zero-copy) is proven by reading the source; not yet pinned by any case. Its first case,
+  C1.14, will live there, and a case a step adds must gate that step's build.
   It gates on its recorded baseline, not on PASS (EXPECTED_FAILURES below; ruling (b), 2026-11-18).
 External inputs, read only: the Mu tree (mu-unified) and the Mesa tree (ownership), as for 0240a50; the asahi
 workspace's pinned WDK/SDK headers (g17-paging).
