@@ -136,11 +136,11 @@ BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter) { (void)Adapter; ret
 VOID AgxwG17PublishParams(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 NTSTATUS AgxwG17ConsumeRenderArm(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_UNSUCCESSFUL; }
 /* The session functions the driver gained after this replay was written (the unified arm, the retained stop, the
- * KMD wait record). The replay never arms the unified start and keeps no wait record. */
-NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_UNSUCCESSFUL; }
-NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_UNSUCCESSFUL; }
-VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter) { (void)Adapter; }
-struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER Adapter) { (void)Adapter; return NULL; }
+ * KMD wait record). No replayed path reaches them; each ends the run as FAIL if one ever does. */
+NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter) { (void)Adapter; kx_unexpected("AgxwG17ConsumeUnifiedArm"); }
+NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter) { (void)Adapter; kx_unexpected("AgxwG17SessionStopRetained"); }
+VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter) { (void)Adapter; kx_unexpected("AgxwG17PersistKmdWaits"); }
+struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER Adapter) { (void)Adapter; kx_unexpected("AgxwKmdWaitRecord"); }
 NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *I)
 {
     (void)Adapter, (void)I;

@@ -98,6 +98,15 @@ static void kx_trap(const char *name)
     kx_exit(4);
 }
 
+/* The same, for driver functions the replay stands in for but never expects to run (replay.c). */
+void kx_unexpected(const char *name)
+{
+    kx_say("\nUNEXPECTED DRIVER CALL ");
+    kx_say(name);
+    kx_say("\nRESULT FAIL unexpected-call\n");
+    kx_exit(4);
+}
+
 /* ---- C runtime ------------------------------------------------------------ */
 
 void *memset(void *p, int c, size_t n)

@@ -1198,9 +1198,26 @@ static void compute_routing(void)
              "NOT_SUPPORTED / INVALID_PARAMETER / NOT_SUPPORTED / INVALID_PARAMETER");
 }
 
+#if defined(REPLAY_TRAP_SELFTEST)
+/* run.py's trap self-tests: reach one trap before any case. The run must end there as FAIL; the line below is
+ * printed only if the trap returned, which run.py treats as a failure of the harness. */
+static void replay_trap_selftest(void)
+{
+#if REPLAY_TRAP_SELFTEST == 1
+    (VOID)ZwDeleteValueKey(NULL, NULL);   /* a kernel import trap (kstubs.c) */
+#elif REPLAY_TRAP_SELFTEST == 2
+    (VOID)AgxwKmdWaitRecord(NULL);        /* a driver stand-in trap (replay.c) */
+#endif
+    kx_say("RESULT PASS trap returned\n");
+}
+#endif
+
 static void run_cases(void)
 {
     ULONG first_start;
+#if defined(REPLAY_TRAP_SELFTEST)
+    replay_trap_selftest();
+#endif
     /* First: before any case leaves a shadow live (SHADOW_PRESENT would
      * refuse every submit ahead of the routing under test). */
     compute_routing();

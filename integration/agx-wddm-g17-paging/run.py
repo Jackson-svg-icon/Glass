@@ -53,6 +53,10 @@ def driver_sources(tree):
     return out
 
 
+# The trap self-tests: (REPLAY_TRAP_SELFTEST value, console kind, the call reached first).
+TRAP_SELFTESTS = ((1, "KERNEL", "ZwDeleteValueKey"), (2, "DRIVER", "AgxwKmdWaitRecord"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -60,6 +64,8 @@ def main():
     ap.add_argument("--tree", type=Path, default=ROOT)
     ap.add_argument("--baseline", action="store_true",
                     help="build only the recorded-update replay (pre-fix tree)")
+    # Internal: one trap self-test build (see TRAP_SELFTESTS); its run must end as FAIL at the trap.
+    ap.add_argument("--selftest-call", type=int, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--workspace", type=Path, default=Path(os.environ.get(
         "AURORA_ASAHI_WORKSPACE", str(ROOT.parent / "asahi-workspace"))))
     args = ap.parse_args()
@@ -101,6 +107,8 @@ def main():
               "/clang:-Wno-everything"] + ["/I" + str(p) for p in inc]
     if args.baseline:
         cflags.append("/DREPLAY_BASELINE")
+    if args.selftest_call:
+        cflags.append(f"/DREPLAY_TRAP_SELFTEST={args.selftest_call}")
     sources = driver_sources(tree) + [HERE / "kstubs.c", HERE / "replay.c",
                                       HERE / "replay-start.S"]
     harness = [HERE / n for n in ("run.py", "replay.c", "replay.h", "kstubs.c",
@@ -207,6 +215,24 @@ def main():
               and "decoder_errors" not in report)
         if not args.baseline and decoded is not None:
             ok = ok and check_decoded(decoded, report)
+        if not args.baseline and not args.selftest_call:
+            # A trap the replay reaches must end the run as FAIL, never return quietly. One build per kind:
+            # a kernel import trap (kstubs.c) and a driver stand-in trap (replay.c), each reached first.
+            report["trap_selftests"] = []
+            for n, kind, name in TRAP_SELFTESTS:
+                sub = out / f"trap-selftest-{n}"
+                c = [sys.executable, str(Path(__file__).resolve()), "--output", str(sub), "--tree", str(tree),
+                     "--workspace", str(args.workspace), "--selftest-call", str(n)]
+                report["commands"].append(c)
+                subprocess.run(c, capture_output=True, text=True, timeout=1800)
+                sub_console = (sub / "console.log").read_text() if (sub / "console.log").exists() else ""
+                sub_result = json.loads((sub / "result.json").read_text()).get("result") \
+                    if (sub / "result.json").exists() else None
+                loud = (sub_result == "failed" and f"UNEXPECTED {kind} CALL {name}" in sub_console and
+                        "RESULT FAIL unexpected-" in sub_console and "trap returned" not in sub_console)
+                report["trap_selftests"].append({"call": name, "kind": kind, "result": sub_result,
+                                                 "failed_loudly": loud})
+                ok = ok and loud
         report["result"] = "passed" if ok else "failed"
         report["outputs"] = {n: sha(out / n) for n in (
             "replay.exe", "replay.bin", "console.log", "journal.bin", "journal.json",

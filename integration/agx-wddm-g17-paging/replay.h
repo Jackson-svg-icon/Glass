@@ -10,6 +10,8 @@ void kx_hex(uint64_t v, int digits);
 void kx_dec(uint64_t v);
 int kx_write_file(const char *name, const void *data, size_t size);
 __declspec(noreturn) void kx_exit(int code);
+/* A call the replay does not implement: prints it and ends the run as FAIL (never returns). */
+__declspec(noreturn) void kx_unexpected(const char *name);
 void kx_pump(void);
 void *kx_alloc_pages(SIZE_T size);
 void kx_preset_dword(const WCHAR *name, ULONG value);
