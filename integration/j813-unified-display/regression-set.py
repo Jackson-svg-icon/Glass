@@ -10,6 +10,7 @@ The set:
   worktree). That runner was a scratch file. This is the same list, the same commands and the same counts.
 - 27 from producer step S1: agx-wddm-g17-paging joins (coordinator's ruling, 2026-11-17). Case C1.14 (proof (i): a
   standard primary's pages never mapped zero-copy) lives there, and a case a step adds must gate that step's build.
+  It gates on its recorded baseline, not on PASS (EXPECTED_FAILURES below; ruling (b), 2026-11-18).
 External inputs, read only: the Mu tree (mu-unified) and the Mesa tree (ownership), as for 0240a50; the asahi
 workspace's pinned WDK/SDK headers (g17-paging).
 """
@@ -60,6 +61,54 @@ def flows(o):
     }
 
 
+# A named expected failure: a workflow that gates on "no change against its recorded baseline" instead of PASS
+# (coordinator's ruling (b), 2026-11-18). It is not a skipped case: the workflow runs whole, and the gate holds only
+# if exactly this case fails, with exactly these failure lines, every other case passes, and every trap self-test
+# failed loudly. Any other failure, or this case failing in another way, is a stop.
+EXPECTED_FAILURES = {
+    "g17-paging": {
+        "case": "compute_routing_through_the_miniport",
+        "reason": "949b637 (2026-11-10, cold compute ownership and lazy graphics) replaced, on purpose, the refusal "
+                  "of a compute before any render (F71) that this case asserts; it stays failing as a marker. "
+                  "Baseline at 0240a50's driver source with the repaired harness (bfcddf6): 58 cases, 57 pass.",
+        "baseline_cases": 58,
+        "fail_lines": [
+            "FAIL compute_routing_through_the_miniport: a compute before any render: STATUS_NOT_SUPPORTED (F71)",
+            "FAIL compute_routing_through_the_miniport: journal: SUBMIT / COMPUTE_NO_RENDER naming the fence",
+            "FAIL compute_routing_through_the_miniport: journal: its REFUSAL line (step 15, job check, persisted, "
+            "status 0x7000) (F77)",
+            "FAIL compute_routing_through_the_miniport: AgxwG17RefusalCount = 2: the two compute refusals, not the "
+            "type or render framing ones",
+            "FAIL compute_routing_through_the_miniport: AgxwG17RefusalRecord: the compute before render (job_check "
+            "6, step 15, status 0x7000, fence, stream base, 136 bytes received)",
+        ],
+    },
+}
+
+
+def baseline_gate(name, d):
+    """The expected-failure gate: (holds, why)."""
+    x = EXPECTED_FAILURES[name]
+    try:
+        j = json.loads((d / "result.json").read_text())
+    except Exception as e:
+        return False, "no result.json: %s" % e
+    cases = j.get("cases") or []
+    failed = sorted(c["case"] for c in cases if c.get("verdict") != "PASS")
+    if j.get("error"):
+        return False, "error: %s" % j["error"]
+    if len(cases) < x["baseline_cases"]:
+        return False, "%d cases, fewer than the baseline's %d" % (len(cases), x["baseline_cases"])
+    if failed != [x["case"]]:
+        return False, "failed cases %s, expected exactly [%s]" % (failed, x["case"])
+    if sorted(j.get("failures") or []) != sorted(x["fail_lines"]):
+        return False, "the expected case fails differently: %s" % (j.get("failures"),)
+    traps = j.get("trap_selftests") or []
+    if not traps or not all(t.get("failed_loudly") for t in traps):
+        return False, "trap self-tests: %s" % (traps,)
+    return True, "baseline: %d cases, only %s fails, as recorded" % (len(cases), x["case"])
+
+
 def counts(d):
     for fn in ("result.json", "summary.json"):
         p = d / fn
@@ -94,6 +143,10 @@ def run(name, cmd, out):
         rc = subprocess.run([str(c) for c in cmd], cwd=W, stdout=f, stderr=subprocess.STDOUT).returncode
     c = counts(out / name)
     c.update(returncode=rc, seconds=round(time.time() - t, 1))
+    if name in EXPECTED_FAILURES:
+        holds, why = baseline_gate(name, out / name)
+        c.update(gate="baseline", gate_holds=holds, gate_detail=why,
+                 expected_failure=EXPECTED_FAILURES[name]["case"])
     return name, c
 
 
@@ -110,7 +163,10 @@ def main():
     with cf.ThreadPoolExecutor(max_workers=4) as ex:
         for name, c in ex.map(lambda n: run(n, table[n], out), names):
             results[name] = c
-    ok = sum(1 for c in results.values() if c["returncode"] == 0 and str(c.get("result")).upper() in ("PASS", "PASSED"))
+    ok = sum(1 for c in results.values()
+             if (c.get("gate") == "baseline" and c.get("gate_holds")) or
+             (c.get("gate") != "baseline" and c["returncode"] == 0 and
+              str(c.get("result")).upper() in ("PASS", "PASSED")))
     summary = {"prefix": prefix, "commit": commit, "tree_clean_at_start": clean, "workflows": len(results),
                "passing": ok, "results": results}
     (out / "regression.json").write_text(json.dumps(summary, indent=1) + "\n")
