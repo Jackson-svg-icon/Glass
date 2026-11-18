@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""The unified (AURA8171) driver's offline regression set: every workflow that gates a build of this branch.
+
+usage: regression-set.py <prefix> [name ...]
+Writes build/<prefix>/<name>/ (+ .stdout) and build/<prefix>/regression.json in this checkout. Offline only:
+compiles and runs models (and the paging workflow's bare-metal replay under qemu); touches nothing outside build/.
+
+The set:
+- 26 workflows gated 0240a50, tonight's armed start (build/stageE/final-0240a50/regression.json in the takeover
+  worktree). That runner was a scratch file. This is the same list, the same commands and the same counts.
+- 27 from producer step S1: agx-wddm-g17-paging joins (coordinator's ruling, 2026-11-17). Case C1.14 (proof (i): a
+  standard primary's pages never mapped zero-copy) lives there, and a case a step adds must gate that step's build.
+External inputs, read only: the Mu tree (mu-unified) and the Mesa tree (ownership), as for 0240a50; the asahi
+workspace's pinned WDK/SDK headers (g17-paging).
+"""
+import concurrent.futures as cf
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+W = Path(__file__).resolve().parents[2]
+I = W / "integration"
+MU = "/Volumes/Untitled/aurora-silicon/j813-worktrees/j813-mu-unified"
+MESA = "/Users/mcruz/.codex/worktrees/j813-primary-write-ownership/j813-g17-windows"
+ASAHI = "/Volumes/Untitled/aurora-silicon/asahi-workspace"
+
+
+def flows(o):
+    return {
+        "native": ["python3", I / "j813-unified-display/build.py", "--out", o / "native"],
+        "mu-unified": ["python3", I / "j813-unified-display/run.py", "--mu", MU, "--out", o / "mu-unified"],
+        "transaction": ["python3", I / "j813-unified-display/transaction-run.py", "--out", o / "transaction"],
+        "waits": ["python3", I / "j813-unified-display/waits-run.py", "--out", o / "waits"],
+        "standard": ["python3", I / "j813-primary-ownership/run-standard.py", "--out", o / "standard"],
+        "ownership": ["python3", I / "j813-primary-ownership/run.py", "--mesa", MESA, "--out", o / "ownership"],
+        "provisioning": ["python3", I / "j813-primary-ownership/run-provision.py", "--out", o / "provisioning"],
+        "embedded-owner": ["python3", I / "j813-embedded-owner/run.py", "--out", o / "embedded-owner"],
+        "quiesce": ["python3", I / "j813-embedded-owner/quiesce-run.py", o / "quiesce"],
+        "scanout-verify": ["python3", I / "j813-primary-scanout/verify.py", "--out", o / "scanout-verify", "--mutations"],
+        "first-compute": ["python3", I / "agx-wddm-g17-first-compute/run.py", "--output", o / "first-compute", "--no-mutants"],
+        "g17-boot": ["python3", I / "agx-wddm-g17-boot/run.py", "--output", o / "g17-boot"],
+        "g17-render-start": ["python3", I / "agx-wddm-g17-render-start/run.py", "--output", o / "g17-render-start"],
+        "g17-compute-km": ["python3", I / "agx-wddm-g17-compute-km/run.py", "--output", o / "g17-compute-km", "--no-mutants"],
+        "g17-ring": ["python3", I / "agx-wddm-g17-ring/run.py", "--output", o / "g17-ring", "--no-mutants"],
+        "g17-target-lifecycle": ["python3", I / "agx-wddm-g17-target-lifecycle/run.py", "--output", o / "g17-target-lifecycle", "--mutants"],
+        "g17-job": ["python3", I / "agx-wddm-g17-job/run.py", "--output", o / "g17-job"],
+        "g17-refusal": ["python3", I / "agx-wddm-g17-refusal/run.py", "--output", o / "g17-refusal"],
+        "standard-scanout": ["python3", I / "j813-primary-ownership/run-standard-scanout.py", "--out", o / "standard-scanout"],
+        "full-start": ["python3", I / "j813-unified-display/full-start-run.py", "--out", o / "full-start"],
+        "no-producer": ["python3", I / "j813-no-producer/run-no-producer.py", "--out", o / "no-producer"],
+        "power": ["python3", I / "j813-unified-power/run.py", "--out", o / "power"],
+        "cadence": ["python3", I / "j813-unified-display/cadence-run.py", "--out", o / "cadence"],
+        "vidpn-shape": ["python3", I / "j813-unified-display/vidpn-shape-run.py", "--out", o / "vidpn-shape"],
+        "present-recopy": ["python3", I / "j813-present-recopy/run-present-recopy.py", "--out", o / "present-recopy"],
+        "ram-overlap": ["python3", I / "j813-unified-display/ram-overlap-run.py", "--out", o / "ram-overlap"],
+        # 27th, from producer S1 (see the docstring).
+        "g17-paging": ["python3", I / "agx-wddm-g17-paging/run.py", "--output", o / "g17-paging", "--workspace", ASAHI],
+    }
+
+
+def counts(d):
+    for fn in ("result.json", "summary.json"):
+        p = d / fn
+        if p.exists():
+            try:
+                j = json.loads(p.read_text())
+            except Exception as e:
+                return {"parse_error": str(e)}
+            out = {"result": j.get("result")}
+            if "cases_passing_on_code" in j:  # present-recopy
+                out["cases"] = len(j["cases_passing_on_code"])
+                out["fail_on_base"] = len(j.get("cases_failing_on_base", []))
+                out["fail_before_ruling8"] = len(j.get("cases_failing_before_ruling8", []))
+                mu = (j.get("runs") or {}).get("mutants") or []
+                out["mutants"] = len(mu)
+                out["mutants_killed"] = sum(1 for m in mu if (m.get("killed") if isinstance(m, dict) else m))
+            for k in ("checks", "cases", "mutants", "mutations", "primary_cases", "input_count", "binaries"):
+                v = j.get(k)
+                if isinstance(v, (list, dict)):
+                    out[k] = len(v)
+                    if k == "binaries":
+                        out["sys_sha256"] = v.get("AppleAgxWddm.sys", {}).get("sha256")
+                elif v is not None:
+                    out[k] = v
+            return out
+    return {"result": None}
+
+
+def run(name, cmd, out):
+    t = time.time()
+    with open(out / (name + ".stdout"), "wb") as f:
+        rc = subprocess.run([str(c) for c in cmd], cwd=W, stdout=f, stderr=subprocess.STDOUT).returncode
+    c = counts(out / name)
+    c.update(returncode=rc, seconds=round(time.time() - t, 1))
+    return name, c
+
+
+def main():
+    prefix = sys.argv[1]
+    out = W / "build" / prefix
+    out.mkdir(parents=True, exist_ok=True)
+    table = flows(out)
+    names = sys.argv[2:] or list(table)
+    commit = subprocess.run(["git", "-C", str(W), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    clean = not subprocess.run(["git", "-C", str(W), "status", "--porcelain"], capture_output=True,
+                               text=True).stdout.strip()
+    results = {}
+    with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        for name, c in ex.map(lambda n: run(n, table[n], out), names):
+            results[name] = c
+    ok = sum(1 for c in results.values() if c["returncode"] == 0 and str(c.get("result")).upper() in ("PASS", "PASSED"))
+    summary = {"prefix": prefix, "commit": commit, "tree_clean_at_start": clean, "workflows": len(results),
+               "passing": ok, "results": results}
+    (out / "regression.json").write_text(json.dumps(summary, indent=1) + "\n")
+    for n, c in results.items():
+        print(n, json.dumps(c))
+    print(f"REGRESSION {ok}/{len(results)} pass -> {out / 'regression.json'}")
+
+
+if __name__ == "__main__":
+    main()
