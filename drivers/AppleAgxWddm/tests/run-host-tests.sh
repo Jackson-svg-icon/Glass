@@ -10,7 +10,9 @@
 #
 # tests/run-platform-host-tests.sh picks this up automatically by glob.
 #
-# usage: run-host-tests.sh [--out DIR] [--tree DIR] [--m1n1-git DIR]
+# usage: run-host-tests.sh [--out DIR] [--tree DIR] [--m1n1-git DIR] [--cc PATH] [--python PATH]
+#   --cc PATH       the plain-phase compiler (default /usr/bin/cc); never $CC.
+#   --python PATH   the python3 for the safety checks and the verdict (default below).
 #   --out DIR       the run's own output folder; it must be absent or empty. It
 #                   keeps the input read from git, every binary, every log and
 #                   result.json. Without it the run uses a fresh temporary
@@ -29,6 +31,50 @@
 
 set -eu
 
+# The run trusts nothing it inherits. It re-executes itself once under an
+# emptied environment and /bin/sh with a fixed PATH, so a clang or python3
+# earlier on PATH, CC, sanitizer options or DYLD_INSERT_LIBRARIES cannot decide
+# the verdict. It passes on HOME, TMPDIR and AURORA_M1N1_ROOT. The names it
+# dropped are recorded in result.json (environment.dropped).
+GATE_PATH=/usr/bin:/bin:/usr/sbin:/sbin
+# The exported names as this shell holds them. The shell's own `export -p`,
+# not /usr/bin/env: system protection strips DYLD_* from what a protected
+# program sees, so env would hide a preload that this shell's children get.
+gate_env_names() {
+    export -p | /usr/bin/sed -n -e 's/^export \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p' \
+        -e 's/^declare -x \([A-Za-z_][A-Za-z0-9_]*\).*/\1/p'
+}
+gate_env_clean() {
+    [ "${PATH:-}" = "$GATE_PATH" ] || return 1
+    for n in $(gate_env_names); do
+        case $n in
+        PATH | HOME | TMPDIR | PWD | OLDPWD | SHLVL | _ | GATE_REEXEC | GATE_DROPPED | AURORA_M1N1_ROOT) ;;
+        *) return 1 ;;
+        esac
+    done
+}
+if ! gate_env_clean; then
+    if [ -n "${GATE_REEXEC:-}" ]; then
+        echo "FAIL: the environment is not clean after the re-exec" >&2
+        exit 1
+    fi
+    dropped=$(gate_env_names | /usr/bin/grep -v -x -E 'HOME|TMPDIR|AURORA_M1N1_ROOT' |
+        /usr/bin/sort -u | /usr/bin/tr '\n' ' ')
+    exec /usr/bin/env -i PATH="$GATE_PATH" HOME="${HOME:-/var/empty}" TMPDIR="${TMPDIR:-/tmp}" \
+        GATE_REEXEC=1 GATE_DROPPED="$dropped" \
+        ${AURORA_M1N1_ROOT+"AURORA_M1N1_ROOT=$AURORA_M1N1_ROOT"} \
+        /bin/sh "$0" "$@"
+fi
+
+# The toolchain: cc and clang from /usr/bin (the programs every earlier baseline
+# used), and one named python3 for our tooling, Homebrew's python@3.11 by
+# absolute path (the coordinator's ruling for the display suite, applied here).
+# Earlier baselines ran miniforge's 3.10.12 from PATH; /usr/bin/python3 is
+# Xcode's 3.9.6. A run on another toolchain says so in result.json
+# (toolchain_matches_baseline), and does not fail for it.
+GATE_PYTHON=/opt/homebrew/opt/python@3.11/bin/python3.11
+BASELINE_TOOLCHAIN="cc: Apple clang version 21.0.0 (clang-2100.4.1.1) | clang: Apple clang version 21.0.0 (clang-2100.4.1.1) | python3: Python 3.11.18"
+
 # gpu_backing_pool_abi.h as m1n1 3b04bd5 introduced it (2026-08-14 16:56:59),
 # 2m45s before 21f54f6 added AgxwBackingPoolParityTests.c against it. Every later
 # version of the file differs only in comments, whitespace and the copyright line.
@@ -40,22 +86,20 @@ EXPECTED_PLAIN=33
 EXPECTED_SANITIZE=31
 EXPECTED_SAFETY=2
 
-# The sanitizer options this run inherited ("x" + value when set), recorded as
-# ignored: the sanitizer phase sets its own (see UBSAN_OPTIONS below).
-inherited_asan=${ASAN_OPTIONS+x$ASAN_OPTIONS}
-inherited_ubsan=${UBSAN_OPTIONS+x$UBSAN_OPTIONS}
-inherited_lsan=${LSAN_OPTIONS+x$LSAN_OPTIONS}
-
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out_arg=
 tree_arg=
 m1n1_arg=
+cc_arg=/usr/bin/cc
+python_arg=$GATE_PYTHON
 while [ $# -gt 0 ]; do
     case $1 in
     --out) out_arg=$2; shift 2 ;;
     --tree) tree_arg=$2; shift 2 ;;
     --m1n1-git) m1n1_arg=$2; shift 2 ;;
-    *) echo "usage: $0 [--out DIR] [--tree DIR] [--m1n1-git DIR]" >&2; exit 2 ;;
+    --cc) cc_arg=$2; shift 2 ;;
+    --python) python_arg=$2; shift 2 ;;
+    *) echo "usage: $0 [--out DIR] [--tree DIR] [--m1n1-git DIR] [--cc PATH] [--python PATH]" >&2; exit 2 ;;
     esac
 done
 
@@ -89,6 +133,10 @@ started=$(date '+%Y-%m-%d %H:%M:%S %Z')
 
 hdr=
 hdr_blob=
+cc_bin=
+clang_bin=
+python_bin=
+toolchain=
 m1n1_git=${m1n1_arg:-${AURORA_M1N1_ROOT:-$script_root/../../../m1n1}}
 tree=${tree_arg:-$script_root/../..}
 root=$tree/drivers/AppleAgxWddm
@@ -96,18 +144,30 @@ root=$tree/drivers/AppleAgxWddm
 # Writes result.json from suites.tsv and judges the run: PASS only with no error,
 # no failed row and every declared count met. Exits with the verdict.
 finish() {
-    finished=$(date '+%Y-%m-%d %H:%M:%S %Z')
+    finished_at=$(date '+%Y-%m-%d %H:%M:%S %Z')
+    # Without its python3 the verdict cannot be computed: record the failure plainly.
+    if [ -z "$python_bin" ] || [ ! -x "$python_bin" ]; then
+        printf '{"result": "FAILED", "error": "%s"}\n' "${1:-no python3 for the verdict}" > "$out/result.json"
+        finished=1
+        exit 1
+    fi
     set +e
     OUT=$out ERROR=$1 TREE_DIR=$tree ROOT_DIR=$root SCRIPT=$script_root/tests/run-host-tests.sh \
     SCRIPT_ROOT=$script_root M1N1_GIT=$m1n1_git ABI_COMMIT=$M1N1_ABI_COMMIT ABI_PATH=$M1N1_ABI_PATH \
-    HDR=$hdr HDR_BLOB=$hdr_blob STARTED=$started FINISHED=$finished \
-    INH_ASAN=$inherited_asan INH_UBSAN=$inherited_ubsan INH_LSAN=$inherited_lsan \
+    HDR=$hdr HDR_BLOB=$hdr_blob STARTED=$started FINISHED=$finished_at \
+    CC_BIN=$cc_bin CLANG_BIN=$clang_bin PY_BIN=$python_bin TOOLCHAIN=$toolchain \
+    BASELINE_TOOLCHAIN=$BASELINE_TOOLCHAIN GATE_PATH=$GATE_PATH DROPPED=${GATE_DROPPED:-} \
     EXPECTED="plain=$EXPECTED_PLAIN asan-ubsan=$EXPECTED_SANITIZE safety=$EXPECTED_SAFETY" \
-    python3 - <<'EOF'
+    "$python_bin" - <<'EOF'
 import hashlib, json, os, subprocess, sys
 from pathlib import Path
 
 E = os.environ
+def version(p):
+    if not p:
+        return None
+    r = subprocess.run([p, "--version"], capture_output=True, text=True)
+    return ((r.stdout or r.stderr).splitlines() or [None])[0]
 out = Path(E["OUT"])
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -168,9 +228,16 @@ report = {
         "sha256": sha(E["HDR"]) if E["HDR"] and Path(E["HDR"]).is_file() else None}},
     "sanitizer_env": {
         "used": {"UBSAN_OPTIONS": "halt_on_error=1", "ASAN_OPTIONS": None, "LSAN_OPTIONS": None},
-        "inherited_ignored": {k: (E[v][1:] if E[v] else None) for k, v in
-                              (("ASAN_OPTIONS", "INH_ASAN"), ("UBSAN_OPTIONS", "INH_UBSAN"),
-                               ("LSAN_OPTIONS", "INH_LSAN"))}},
+        "inherited_ignored": {k: ("dropped" if k in E["DROPPED"].split() else None)
+                              for k in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS")}},
+    "environment": {"path": E["GATE_PATH"], "dropped": E["DROPPED"].split(),
+                    "dropped_means": "inherited and ignored: the run re-executed under env -i and /bin/sh"},
+    "toolchain": dict({k: {"path": E[v] or None, "realpath": os.path.realpath(E[v]) if E[v] else None,
+                           "version": version(E[v])}
+                       for k, v in (("cc", "CC_BIN"), ("clang", "CLANG_BIN"), ("python3", "PY_BIN"))},
+                      git={"path": "/usr/bin/git", "version": version("/usr/bin/git")}),
+    "toolchain_baseline": E["BASELINE_TOOLCHAIN"],
+    "toolchain_matches_baseline": E["TOOLCHAIN"] == E["BASELINE_TOOLCHAIN"],
     "expected": expected, "ran": ran, "passed": passed,
     "cases": cases, "failures": failures,
     "sources": sources, "sources_digest": digest,
@@ -263,12 +330,29 @@ run_check() {
 # part way never leaves a pass behind.
 printf '{"result": "incomplete", "started": "%s"}\n' "$started" > "$out/result.json"
 
+# Every tool by absolute path, python3 first (the verdict needs it), recorded
+# with its version.
+abs_tool() { # what path
+    case $2 in /*) ;; *) input_missing "$1 must be an absolute path, not $2" ;; esac
+    [ -x "$2" ] || input_missing "$1 at $2"
+}
+abs_tool "python3 (the safety checks and the verdict, --python)" "$python_arg"
+python_bin=$python_arg
+abs_tool "the plain compiler (--cc)" "$cc_arg"
+cc_bin=$cc_arg
+clang_bin=$(command -v clang) || input_missing "clang on $GATE_PATH (the $EXPECTED_SANITIZE ASan/UBSan runs)"
+abs_tool clang "$clang_bin"
+toolchain="cc: $("$cc_bin" --version 2>&1 | /usr/bin/head -1) | clang: $("$clang_bin" --version 2>&1 | /usr/bin/head -1) | python3: $("$python_bin" --version 2>&1 | /usr/bin/head -1)"
+echo "toolchain: $toolchain"
+[ "$toolchain" = "$BASELINE_TOOLCHAIN" ] ||
+    echo "NOTE: the toolchain differs from the baselines' ($BASELINE_TOOLCHAIN); result.json says so"
+
 [ -d "$root/core" ] && [ -d "$root/tests" ] ||
     input_missing "the tree $tree has no drivers/AppleAgxWddm/core and tests"
 tree=$(CDPATH= cd -- "$tree" && pwd)
 root=$tree/drivers/AppleAgxWddm
 
-compiler=${CC:-cc}
+compiler=$cc_bin
 
 # The m1n1 ABI header: from the named commit only, into this run's own folder.
 export GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
@@ -310,7 +394,7 @@ build_and_run() {
 sanitize_and_run() {
     name=$1
     shift
-    run_suite asan-ubsan "$name-sanitize" clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+    run_suite asan-ubsan "$name-sanitize" "$clang_bin" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer "$@"
 }
 
@@ -560,8 +644,8 @@ build_and_run agxw-tdr-policy \
 # a guard. Then scans our own sources for the legacy pool family, plain
 # MmMapIoSpace (which maps EXECUTABLE on ARM64), and MmMapIoSpaceEx without
 # PAGE_READWRITE|PAGE_NOCACHE.
-run_check kernel-safety-selftest python3 "$root/tests/check-kernel-safety.py" --selftest
-run_check kernel-safety python3 "$root/tests/check-kernel-safety.py"
+run_check kernel-safety-selftest "$python_bin" "$root/tests/check-kernel-safety.py" --selftest
+run_check kernel-safety "$python_bin" "$root/tests/check-kernel-safety.py"
 
 # UBSan reports and carries on by default, so a report would leave a zero exit
 # and a PASS row; halt_on_error makes it the non-zero exit the verdict reads.
