@@ -60,7 +60,7 @@ def run(out, name, argv, env=None, receipt=None, parse=None):
         row['verdict'] = data.get('result') or data.get('verdict')
         if isinstance(data.get('cases'), list):
             row['cases'] = len(data['cases'])
-            row['cases_passed'] = sum(1 for c in data['cases'] if c.get('passed'))
+            row['cases_passed'] = sum(1 for c in data['cases'] if c.get('passed', c.get('pass')))
             row['checks'] = sum(c.get('checks') or 0 for c in data['cases'])
         elif data.get('checks') is not None:
             row['checks'] = data['checks'] if not isinstance(data['checks'], list) else len(data['checks'])
@@ -134,6 +134,14 @@ def main():
                                                 rb.TC / 'llvm-mingw/bin/aarch64-w64-mingw32-clang',
                                                 '--winddk', winddk, '--output', out / 'triton-foreground/out'],
                      receipt=out / 'triton-foreground/out/result.json'))
+    # The aggregate verdict also requires the AuroraSilicon overlay copy of the bridge to equal Mesa's: record both.
+    fg = tests[-1]
+    fg_out = out / 'triton-foreground/out'
+    fg['children'] = {c.name: json.loads((c / 'result.json').read_text()).get('verdict')
+                      for c in sorted(fg_out.iterdir()) if (c / 'result.json').is_file()}
+    fg['overlay_bridge_sha256'] = rb.sha(R / 'gpu/honeykrisp-port/bridge/agx_d3dkmt_bridge.c')
+    fg['mesa_bridge_sha256'] = rb.sha(mesa / 'src/asahi/lib/agx_d3dkmt_bridge.c')
+    fg['overlay_equals_mesa_bridge'] = fg['overlay_bridge_sha256'] == fg['mesa_bridge_sha256']
     for script, name in [('run.py', 'runtime-bridge-transport'), ('run-publisher.py', 'runtime-bridge-publisher'),
                          ('run-adapter.py', 'runtime-bridge-adapter'), ('run-alias.py', 'runtime-bridge-alias')]:
         tests.append(run(out, name, [PY, R / 'integration/agx-runtime-bridge' / script, '--mesa', mesa,
