@@ -107,6 +107,7 @@ struct agxw_bridge_provider_core {
    unsigned slot;    /* own slot index, encoded into this provider's tokens */
    const void *cb;   /* const struct agxw_ddi_devicecallbacks * */
    void *hRTDevice;  /* the runtime device handle */
+   void *hRTAdapter; /* ABI4 runtime adapter, required for Escape callbacks */
    /* Publisher-owned revocation cell (AuroraGpuBridge v2): before every
     * callback the Windows half compares *alive against alive_value; a
     * mismatch means the runtime device was destroyed (or the slot re-let)

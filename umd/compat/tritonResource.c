@@ -23,6 +23,9 @@
  * to DXGI and imports it into Honeykrisp as borrowed storage; GPU PTEs and DCP
  * therefore consume the same KMD-owned native pages. There is no donor,
  * adopter, hidden allocation, CPU shadow, or present-time copy.
+ * Standard CPU-visible primaries reopened by the runtime retain their WC
+ * role and exact allocation handle. Their separate GPU mirror and display
+ * snapshots, including bidirectional coherence, are owned by the KMD.
  *
  * The old borrowed-allocation/adoption and bounded CPU-copy paths remain only
  * behind the explicit non-bridge A/B mode. Once HONEYKRISP_RT_DEVICE requests
@@ -193,6 +196,7 @@ SIZE_T APIENTRY
 tritonCalcPrivateResourceSize(D3D10DDI_HDEVICE hDevice,
                               const D3D11DDIARG_CREATERESOURCE *pArgs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return 0);
     (void)hDevice;
     (void)pArgs;
     return sizeof(TRITON_RESOURCE);
@@ -202,6 +206,7 @@ SIZE_T APIENTRY
 tritonCalcPrivateOpenedResourceSize(D3D10DDI_HDEVICE hDevice,
                                     const D3D10DDIARG_OPENRESOURCE *pArgs)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return 0);
     (void)hDevice;
     (void)pArgs;
     return sizeof(TRITON_RESOURCE);
@@ -546,6 +551,8 @@ tritonOpenLocalAllocationTexture(PTRITON_DEVICE pD,
     interop->lpVtbl->Release(interop);
     if (SUCCEEDED(hr) && texture != NULL)
         *out_resource = (ID3D11Resource *)texture;
+    else if (texture != NULL)
+        ID3D11Texture2D_Release(texture);
     return FAILED(hr) ? hr :
            (*out_resource != NULL ? S_OK : E_OUTOFMEMORY);
 }
@@ -707,6 +714,46 @@ tritonIsDirectScanoutCandidate(const D3D11DDIARG_CREATERESOURCE *args,
            args->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
            args->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
            args->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+}
+
+/* An OpenResource already names the runtime's authoritative allocation.
+ * Its storage role must survive the nested texture import just as it does
+ * in CreateResource; an optimal image cannot reinterpret these linear pages. */
+static BOOL
+tritonLinearPrimaryOpenShape(const struct agxw_alloc_private *private_data,
+                             UINT width, UINT height, DXGI_FORMAT format,
+                             uint64_t *row_bytes, uint64_t *used_bytes)
+{
+    const uint32_t standard_flags = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE;
+    const uint32_t direct_flags = standard_flags | AGXW_ALLOC_DIRECT_SCANOUT |
+                                 AGXW_ALLOC_NO_CPU_MAP;
+    uint64_t row, used;
+
+    if (private_data == NULL || row_bytes == NULL || used_bytes == NULL ||
+        (private_data->flags != direct_flags &&
+         (private_data->flags & ~AGXW_ALLOC_PITCH_ALIGN128) != standard_flags) ||
+        private_data->align_log2 != AGXW_WDDM_LARGE_PAGE_BITS ||
+        width == 0u || width > (UINT32_MAX - 127u) / 4u || height == 0u ||
+        (format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+         format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+         format != DXGI_FORMAT_B8G8R8X8_UNORM &&
+         format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB))
+        return FALSE;
+    /* Standard primaries retain their CPU-visible WC role. KMD owns their
+     * native GPU mirror/coherence; the same runtime allocation is imported
+     * as a linear GPU image here. Do not add NO_CPU_MAP or invent an alias. */
+    row = agxw_alloc_pitch(width, private_data->flags);
+    if (height > UINT64_MAX / row)
+        return FALSE;
+    used = row * height;
+    if (used > UINT64_MAX - AGXW_WDDM_LARGE_PAGE_MASK ||
+        private_data->size !=
+            ((used + AGXW_WDDM_LARGE_PAGE_MASK) &
+             ~(uint64_t)AGXW_WDDM_LARGE_PAGE_MASK))
+        return FALSE;
+    *row_bytes = row;
+    *used_bytes = used;
+    return TRUE;
 }
 
 static BOOL
@@ -1716,6 +1763,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
                      D3D10DDI_HRESOURCE hResource,
                      D3D10DDI_HRTRESOURCE hRTResource)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
     D3D11_SUBRESOURCE_DATA *initial = NULL;
@@ -1905,6 +1953,7 @@ static void tritonResourceReleaseDevice(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
 void APIENTRY
 tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TR_LOG("DestroyResource: entry");
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
@@ -1940,6 +1989,7 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
                    D3D10DDI_HRESOURCE hResource,
                    D3D10DDI_HRTRESOURCE hRTResource)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
     const D3DDDI_OPENALLOCATIONINFO2 *open_info;
@@ -1949,6 +1999,8 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
     HANDLE shared_handle = NULL;
     uint32_t width, height, d3d_format;
     DXGI_FORMAT format;
+    BOOL linear_primary;
+    uint64_t primary_row = 0u, primary_used = 0u;
     HRESULT hr;
 
     if (pD == NULL || r == NULL || pArgs == NULL || pD->pDev1 == NULL ||
@@ -1975,6 +2027,16 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
         tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
         return;
     }
+    linear_primary =
+        (private_data->flags & (AGXW_ALLOC_PRIMARY |
+                               AGXW_ALLOC_DIRECT_SCANOUT)) != 0u;
+    if (linear_primary &&
+        (hRTResource.handle == NULL || !tritonBridgeRuntimeDeviceRequested() ||
+         !tritonLinearPrimaryOpenShape(private_data, width, height, format,
+                                       &primary_row, &primary_used))) {
+        tritonSetError(pD, DXGI_ERROR_UNSUPPORTED);
+        return;
+    }
 
     memset(&desc, 0, sizeof(desc));
     desc.Width = width;
@@ -1987,6 +2049,33 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED |
                      D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    if (linear_primary) {
+        TRITON_VK_SUBRESOURCE_LAYOUT layout;
+        uint64_t measured_size = 0u;
+
+        desc.MiscFlags |= TRITON_D3D11_MISC_LINEAR_EXPORT;
+        memset(&layout, 0, sizeof(layout));
+        hr = tritonOpenLocalAllocationTexture(pD, &desc,
+                                              open_info->hAllocation,
+                                              &r->pResource);
+        if (FAILED(hr) || r->pResource == NULL ||
+            !tritonMeasureTextureObject(pD,
+                (ID3D11Texture2D *)r->pResource, &measured_size, &layout) ||
+            layout.offset != 0u || layout.rowPitch != primary_row ||
+            layout.size < primary_used || measured_size < primary_used ||
+            layout.size > measured_size || private_data->size < measured_size) {
+            if (r->pResource != NULL) {
+                ID3D11Resource_Release(r->pResource);
+                r->pResource = NULL;
+            }
+            tritonSetError(pD, FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED);
+            return;
+        }
+        r->PresentAllocationSize = (SIZE_T)private_data->size;
+        r->ScanoutRowPitch = (SIZE_T)primary_row;
+        r->IsLinearScanout = TRUE;
+        r->UsesCpuPresentCopy = FALSE;
+    } else {
     /*
      * In runtime-device mode Honeykrisp submits through this exact D3D
      * runtime device's callbacks. The hAllocation supplied to OpenResource is
@@ -2051,6 +2140,7 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
         tritonSetError(pD, FAILED(hr) ? hr : E_FAIL);
         return;
     }
+    }
 
     r->hRTResource = hRTResource;
     r->Format = format;
@@ -2081,6 +2171,8 @@ tritonResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                   UINT subresource, D3D10_DDI_MAP map, UINT flags,
                   D3D10DDI_MAPPED_SUBRESOURCE *mapped)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
     D3D11_MAPPED_SUBRESOURCE m = {0};
@@ -2107,6 +2199,8 @@ void APIENTRY
 tritonResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                     UINT subresource)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
     if (pD != NULL && r != NULL && r->pResource != NULL)
@@ -2117,6 +2211,8 @@ BOOL APIENTRY
 tritonResourceIsStagingBusy(D3D10DDI_HDEVICE hDevice,
                             D3D10DDI_HRESOURCE hResource)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return 0);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
     D3D11_MAPPED_SUBRESOURCE mapped = {0};
@@ -2144,6 +2240,8 @@ tritonResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice,
     D3D10DDI_HRESOURCE hResource, UINT subresource, const D3D10_DDI_BOX *box,
     const VOID *source, UINT rowPitch, UINT depthPitch)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
     if (pD != NULL && r != NULL && r->pResource != NULL)
@@ -2156,6 +2254,8 @@ tritonResourceUpdateSubresourceUP_11_1(D3D10DDI_HDEVICE hDevice,
     D3D10DDI_HRESOURCE hResource, UINT subresource, const D3D10_DDI_BOX *box,
     const VOID *source, UINT rowPitch, UINT depthPitch, UINT flags)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
     if (pD != NULL && r != NULL && r->pResource != NULL)
@@ -2168,6 +2268,8 @@ void APIENTRY
 tritonResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
                    D3D10DDI_HRESOURCE hSrc)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)hDst.pDrvPrivate;
     PTRITON_RESOURCE src = (PTRITON_RESOURCE)hSrc.pDrvPrivate;
@@ -2181,6 +2283,8 @@ tritonResourceCopyRegion(D3D10DDI_HDEVICE hDevice,
     D3D10DDI_HRESOURCE hDst, UINT dstSubresource, UINT x, UINT y, UINT z,
     D3D10DDI_HRESOURCE hSrc, UINT srcSubresource, const D3D10_DDI_BOX *box)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)hDst.pDrvPrivate;
     PTRITON_RESOURCE src = (PTRITON_RESOURCE)hSrc.pDrvPrivate;
@@ -2197,6 +2301,8 @@ tritonResourceCopyRegion_11_1(D3D10DDI_HDEVICE hDevice,
     D3D10DDI_HRESOURCE hSrc, UINT srcSubresource, const D3D10_DDI_BOX *box,
     UINT flags)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)hDst.pDrvPrivate;
     PTRITON_RESOURCE src = (PTRITON_RESOURCE)hSrc.pDrvPrivate;
@@ -2212,6 +2318,8 @@ tritonResourceResolveSubresource(D3D10DDI_HDEVICE hDevice,
     D3D10DDI_HRESOURCE hDst, UINT dstSubresource, D3D10DDI_HRESOURCE hSrc,
     UINT srcSubresource, DXGI_FORMAT format)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)hDst.pDrvPrivate;
     PTRITON_RESOURCE src = (PTRITON_RESOURCE)hSrc.pDrvPrivate;
@@ -2225,6 +2333,8 @@ void APIENTRY
 tritonResourceReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice,
                                   D3D10DDI_HRESOURCE hResource)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice; (void)hResource;
 }
 
@@ -2232,6 +2342,8 @@ void APIENTRY
 tritonShaderResourceViewReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice,
     D3D10DDI_HSHADERRESOURCEVIEW hView, D3D10DDI_HRESOURCE hResource)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     (void)hDevice; (void)hView; (void)hResource;
 }
 
@@ -2254,6 +2366,8 @@ tritonFillConstantBuffers(UINT start, UINT count,
 void APIENTRY tritonCs_ ## stage ## _Set10(D3D10DDI_HDEVICE hDevice, UINT start, \
     UINT count, const D3D10DDI_HRESOURCE *handles) \
 { \
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return); \
+    TRITON_DDI_PROGRESS(); \
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate; \
     ID3D11Buffer *buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {0}; \
     if (pD == NULL || !tritonFillConstantBuffers(start, count, handles, buffers)) { \
@@ -2275,6 +2389,8 @@ void APIENTRY tritonCs_ ## stage ## _Set11_1(D3D10DDI_HDEVICE hDevice, UINT star
     UINT count, const D3D10DDI_HRESOURCE *handles, const UINT *first, \
     const UINT *numbers) \
 { \
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return); \
+    TRITON_DDI_PROGRESS(); \
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate; \
     ID3D11Buffer *buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {0}; \
     if (pD == NULL || !tritonFillConstantBuffers(start, count, handles, buffers)) { \
@@ -2296,6 +2412,8 @@ tritonDefaultCbUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice,
     D3D10DDI_HRESOURCE hResource, UINT subresource, const D3D10_DDI_BOX *box,
     const VOID *source, UINT rowPitch, UINT depthPitch)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     tritonResourceUpdateSubresourceUP(hDevice, hResource, subresource, box,
                                       source, rowPitch, depthPitch);
 }
@@ -2305,6 +2423,8 @@ tritonDefaultCbUpdateSubresourceUP_11_1(D3D10DDI_HDEVICE hDevice,
     D3D10DDI_HRESOURCE hResource, UINT subresource, const D3D10_DDI_BOX *box,
     const VOID *source, UINT rowPitch, UINT depthPitch, UINT flags)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     tritonResourceUpdateSubresourceUP_11_1(hDevice, hResource, subresource, box,
                                            source, rowPitch, depthPitch, flags);
 }
@@ -2316,6 +2436,8 @@ tritonUpdateTileMappings(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hTiled,
     UINT ranges, const UINT *rangeFlags, const UINT *starts,
     const UINT *counts, UINT flags)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE tiled = (PTRITON_RESOURCE)hTiled.pDrvPrivate;
     PTRITON_RESOURCE pool = (PTRITON_RESOURCE)hPool.pDrvPrivate;
@@ -2337,6 +2459,8 @@ tritonCopyTileMappings(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
     const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *srcCoord,
     const D3DWDDM1_3DDI_TILE_REGION_SIZE *size, UINT flags)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)hDst.pDrvPrivate;
     PTRITON_RESOURCE src = (PTRITON_RESOURCE)hSrc.pDrvPrivate;
@@ -2356,6 +2480,8 @@ tritonCopyTiles(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hTiled,
     const D3DWDDM1_3DDI_TILE_REGION_SIZE *size, D3D10DDI_HRESOURCE hBuffer,
     UINT64 offset, UINT flags)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE tiled = (PTRITON_RESOURCE)hTiled.pDrvPrivate;
     PTRITON_RESOURCE buffer = (PTRITON_RESOURCE)hBuffer.pDrvPrivate;
@@ -2372,6 +2498,8 @@ tritonUpdateTiles(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hTiled,
     const D3DWDDM1_3DDI_TILED_RESOURCE_COORDINATE *coord,
     const D3DWDDM1_3DDI_TILE_REGION_SIZE *size, const VOID *source, UINT flags)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE tiled = (PTRITON_RESOURCE)hTiled.pDrvPrivate;
     if (pD != NULL && pD->pCtx2 != NULL && tiled != NULL && tiled->pResource != NULL)
@@ -2405,6 +2533,8 @@ tritonTiledResourceBarrier(D3D10DDI_HDEVICE hDevice,
     D3D11DDI_HANDLETYPE beforeType, VOID *before,
     D3D11DDI_HANDLETYPE afterType, VOID *after)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     if (pD != NULL && pD->pCtx2 != NULL)
         ID3D11DeviceContext2_TiledResourceBarrier(pD->pCtx2,
@@ -2416,6 +2546,7 @@ void APIENTRY
 tritonGetMipPacking(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                     UINT *packed, UINT *tiles)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
     D3D11_PACKED_MIP_DESC desc = {0};
@@ -2434,6 +2565,8 @@ void APIENTRY
 tritonResizeTilePool(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                      UINT64 size)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
     HRESULT hr;
@@ -2449,6 +2582,7 @@ tritonGetResourceLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
     UINT count, D3DKMT_HANDLE *allocation, D3DWDDM2_0DDI_TEXTURE_LAYOUT *layout,
     UINT *transition, D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT *subresources)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     (void)hDevice; (void)hResource;
     if (allocation) *allocation = 0;
     if (layout) *layout = D3DWDDM2_0DDI_TL_UNDEFINED;
@@ -2457,10 +2591,18 @@ tritonGetResourceLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
 }
 
 void APIENTRY tritonSetHardwareProtection(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, BOOL f)
-{ (void)d; (void)r; (void)f; }
+{
+    TRITON_DDI_GUARD(d.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS(); (void)d; (void)r; (void)f; }
 void APIENTRY tritonSetHardwareProtectionState(D3D10DDI_HDEVICE d, BOOL f)
-{ (void)d; (void)f; }
+{
+    TRITON_DDI_GUARD(d.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS(); (void)d; (void)f; }
 void APIENTRY tritonAcquireResource(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, HANDLE h)
-{ (void)d; (void)r; (void)h; }
+{
+    TRITON_DDI_GUARD(d.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS(); (void)d; (void)r; (void)h; }
 void APIENTRY tritonReleaseResource(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, HANDLE h)
-{ (void)d; (void)r; (void)h; }
+{
+    TRITON_DDI_GUARD(d.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS(); (void)d; (void)r; (void)h; }

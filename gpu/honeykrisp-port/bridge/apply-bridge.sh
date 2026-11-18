@@ -31,6 +31,9 @@ cp "$here/agx_d3dkmt_bridge.c" "$here/agx_d3dkmt_bridge.h" \
    "$here/agx_bridge_vma.c" "$here/agx_bridge_vma.h" \
    "$here/agx_bridge_vma_core.c" "$here/agx_bridge_vma_core.h" "$lib/"
 
+cp "$here/agxw_bridge_escape.c" "$here/agxw_bridge_escape.h" "$lib/"
+cp "$here/../../../umd/compat/aurora_gpu_bridge.h" "$lib/"
+
 # 2. Winsys open/close-device hook (idempotent: skip if already applied).
 if grep -q agx_d3dkmt_bridge_install "$lib/agx_device_d3dkmt.c"; then
    print "device open/close hook already present, skipping patch"
@@ -326,6 +329,16 @@ open(p, "w").write(s.replace(anchor, add, 1))
 print("meson.build: bridge sources added")
 PY
 fi
+
+python3 - "$lib/meson.build" <<'PY_ESCAPE'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+if "'agxw_bridge_escape.c'" not in s:
+    anchor = "    'agx_d3dkmt_bridge.c',"
+    assert s.count(anchor) == 1
+    p.write_text(s.replace(anchor, anchor + "\n    'agxw_bridge_escape.c',"))
+PY_ESCAPE
 
 print "runtime-device bridge overlaid onto $mesa"
 

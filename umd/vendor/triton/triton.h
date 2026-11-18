@@ -39,6 +39,7 @@
 
 /* tritonSetError logs every failure handed to the runtime. */
 #include "triton_log.h"
+#include "tritonDdiGuard.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +47,7 @@ extern "C" {
 
 typedef struct TRITON_ADAPTER {
     D3D10DDI_HRTADAPTER          hRTAdapter;
+    PFND3DDDI_QUERYADAPTERINFOCB query_adapter_info;
 } TRITON_ADAPTER, *PTRITON_ADAPTER;
 
 struct TRITON_SHADER;
@@ -62,6 +64,7 @@ typedef struct TRITON_DEVICE {
      * does not expose the newer interfaces. WDDM 1.3+ handlers check for
      * NULL and fall back to TR_STUB. */
     ID3D11Device1                  *pDev1;
+    HANDLE                         backendCompletion;
     ID3D11Device2                  *pDev2;
     ID3D11Device3                  *pDev3;
     ID3D11DeviceContext1           *pCtx1;
@@ -147,6 +150,7 @@ typedef struct TRITON_DEVICE {
 #define TRITON_PRESENT_EVENT_POOL 8
     HANDLE                          presentEventPool[TRITON_PRESENT_EVENT_POOL];
     UINT                            presentEventPoolCount;
+    UINT                            presentEventCount;
     BOOL                            presentEventPoolArmed[TRITON_PRESENT_EVENT_POOL];
     /* Serialises the present-fence protocol and every use of the shared
      * internal immediate context (lazy fence init/teardown, the fence-value

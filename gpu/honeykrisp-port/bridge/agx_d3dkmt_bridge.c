@@ -39,71 +39,13 @@
 #include <stdio.h>
 #include <string.h>
 
-/* -------------------------------------------------------------------------
- * The exported consumer ABI of the Aurora UMD. MUST match, field for field,
- * umd/compat/aurora_gpu_bridge.h.
- * ------------------------------------------------------------------------- */
-/* v2: generation-based revocation. v1's `callbacks` pointed into the
- * RUNTIME-OWNED TRITON_DEVICE block, which the runtime recycles across
- * Create/Destroy; a winsys outliving its D3D device called through freed
- * memory (measured: LogonUI 0xc0000005 in the allocation flow, 0.1.340). v2
- * hands over a pointer to STABLE publisher storage plus an alive cell checked
- * before every callback. Both sides ship together; a version mismatch makes
- * acquire return 0 and bridge mode reports "no runtime bridge" fail-closed. */
-#define AURORA_GPU_BRIDGE_ABI_VERSION 3u
-#define AURORA_GPU_BRIDGE_MODULE "AuroraD3D11Triton.dll"
-
-typedef struct AuroraGpuBridge {
-   unsigned int struct_size;
-   unsigned int abi_version;
-   const void *callbacks;
-   void *hRTDevice;
-   const volatile long *alive;
-   unsigned long alive_value;
-   /* v3: publisher-owned in-flight counter. Held across every callback so the
-    * publisher can DRAIN stragglers before freeing the runtime device, which
-    * `alive` alone cannot do -- testing it and then calling through hRTDevice
-    * leaves a window the device can be freed in. Must mirror
-    * umd/compat/aurora_gpu_bridge.h exactly; struct_size is checked. */
-   volatile long *in_flight;
-} AuroraGpuBridge;
-
-typedef int(__cdecl *PFN_AuroraGpuBridgeAcquire)(AuroraGpuBridge *);
-
-#define AURORA_GPU_RESOURCE_BRIDGE_ABI_VERSION 2u
-typedef struct AuroraGpuResourceBridge {
-   unsigned int struct_size;
-   unsigned int abi_version;
-   void *hRTDevice;
-   void *hRTResource;
-   unsigned int allocation_flags_set;
-   unsigned int allocation_flags_clear;
-   unsigned long long allocation_reserved;
-   unsigned int allocation_info_flags;
-   unsigned int vidpn_source_id;
-   unsigned int secondary_enabled;
-   unsigned int secondary_flags_set;
-   unsigned int secondary_flags_clear;
-   unsigned int secondary_info_flags;
-   unsigned int secondary_vidpn_source_id;
-} AuroraGpuResourceBridge;
-
-typedef struct AuroraGpuResourceBridgeResult {
-   unsigned int struct_size;
-   unsigned int abi_version;
-   void *hRTDevice;
-   void *hRTResource;
-   unsigned int status;
-   unsigned int hKMResource;
-   unsigned int hAllocation;
-   unsigned int secondary_hAllocation;
-   unsigned long long allocation_size;
-} AuroraGpuResourceBridgeResult;
-
-typedef int(__cdecl *PFN_AuroraGpuResourceBridgeAcquire)(
-   AuroraGpuResourceBridge *);
-typedef void(__cdecl *PFN_AuroraGpuResourceBridgeComplete)(
-   const AuroraGpuResourceBridgeResult *);
+/* One ABI declaration is shared with the publisher; imports use GetProcAddress. */
+#define AURORA_GPU_BRIDGE_API
+#include "aurora_gpu_bridge.h"
+#include "agxw_bridge_escape.h"
+typedef PFN_AuroraGpuBridgeAcquireCurrentThread PFN_AuroraGpuBridgeAcquire;
+typedef PFN_AuroraGpuResourceBridgeAcquireCurrentThread PFN_AuroraGpuResourceBridgeAcquire;
+typedef PFN_AuroraGpuResourceBridgeCompleteCurrentThread PFN_AuroraGpuResourceBridgeComplete;
 
 static PFN_AuroraGpuResourceBridgeAcquire g_resource_acquire;
 static PFN_AuroraGpuResourceBridgeComplete g_resource_complete;
@@ -126,6 +68,82 @@ static PFN_AuroraGpuResourceBridgeComplete g_resource_complete;
  * ------------------------------------------------------------------------- */
 static SRWLOCK g_registry_lock = SRWLOCK_INIT;
 static struct agxw_bridge_registry g_registry;
+/* Each installed winsys owns a real publisher module reference and preserves
+ * its adapter-only raw thunk. No sentinel is ever passed to this thunk. */
+static HMODULE g_publisher[AGXW_BRIDGE_MAX_DEVICES];
+static agxw_bridge_raw_escape g_raw_escape[AGXW_BRIDGE_MAX_DEVICES];
+static agx_kmt_handle g_raw_adapter[AGXW_BRIDGE_MAX_DEVICES];
+/* Consumer lifetime includes post-callback context/resource bookkeeping. */
+static volatile LONG g_local_calls[AGXW_BRIDGE_MAX_DEVICES];
+static volatile LONG g_local_closing[AGXW_BRIDGE_MAX_DEVICES];
+static _Thread_local unsigned g_local_depth[AGXW_BRIDGE_MAX_DEVICES];
+/* Context operations serialize translation, callback, and token retirement.
+ * Workers never need the UMD foreground lock. CPU fence waits stay outside. */
+static CRITICAL_SECTION g_context_gate[AGXW_BRIDGE_MAX_DEVICES];
+#define CONTEXT_INVOKE(slot_, call_) \
+   __extension__({ \
+      EnterCriticalSection(&g_context_gate[(slot_)]); \
+      agx_kmt_status _context_status = (call_); \
+      LeaveCriticalSection(&g_context_gate[(slot_)]); \
+      _context_status; \
+   })
+
+
+static bool
+consumer_enter(unsigned slot)
+{
+   InterlockedIncrement(&g_local_calls[slot]);
+   if (InterlockedCompareExchange(&g_local_closing[slot], 0, 0) != 0 ||
+       !g_registry.prov[slot].in_use) {
+      InterlockedDecrement(&g_local_calls[slot]);
+      return false;
+   }
+   ++g_local_depth[slot];
+   return true;
+}
+
+static void
+consumer_leave(unsigned slot)
+{
+   assert(g_local_depth[slot] != 0);
+   --g_local_depth[slot];
+   InterlockedDecrement(&g_local_calls[slot]);
+}
+
+/* A void device destructor cannot safely report a deferred destruction to its
+ * caller. Preserve its active stack instead of returning into object frees. */
+static void
+consumer_preserve_reentrant(unsigned slot)
+{
+   if (g_local_depth[slot] == 0)
+      return;
+   InterlockedExchange(&g_local_closing[slot], 1);
+   fprintf(stderr, "agx bridge: preserving reentrant consumer teardown; "
+                   "process cleanup required\n");
+   fflush(stderr);
+   for (;;)
+      Sleep(1000);
+}
+
+static void
+consumer_close(unsigned slot)
+{
+   consumer_preserve_reentrant(slot);
+   InterlockedExchange(&g_local_closing[slot], 1);
+   while (InterlockedCompareExchange(&g_local_calls[slot], 0, 0) != 0)
+      Sleep(1);
+}
+
+#define CONSUMER_INVOKE(slot_, call_) \
+   __extension__({ \
+      agx_kmt_status _ci_status = AGXW_STATUS_DEVICE_REMOVED; \
+      if (consumer_enter(slot_)) { \
+         _ci_status = (call_); \
+         consumer_leave(slot_); \
+      } \
+      _ci_status; \
+   })
+
 static SRWLOCK g_ctx_lock[AGXW_BRIDGE_MAX_DEVICES];
 static SRWLOCK g_resource_lock[AGXW_BRIDGE_MAX_DEVICES];
 
@@ -352,7 +370,7 @@ static bool
 bridge_enter(const struct agxw_bridge_provider_core *p)
 {
    if (p->in_flight == NULL)
-      return true;
+      return false;
    (void)InterlockedIncrement((volatile LONG *)p->in_flight);
    return true;
 }
@@ -369,10 +387,10 @@ bridge_leave(const struct agxw_bridge_provider_core *p)
 #define BRIDGE_INVOKE(slot_, p_, call_)                                        \
    __extension__({                                                             \
       agx_kmt_status _bi_st = AGXW_STATUS_DEVICE_REMOVED;                       \
-      bridge_enter((p_));                                                       \
-      if (!provider_revoked((slot_), (p_)))                                     \
+      bool _bi_entered = bridge_enter((p_));                                                       \
+      if (_bi_entered && !provider_revoked((slot_), (p_)))                                     \
          _bi_st = (call_);                                                      \
-      bridge_leave((p_));                                                       \
+      if (_bi_entered) bridge_leave((p_));                                                       \
       _bi_st;                                                                   \
    })
 
@@ -391,6 +409,20 @@ bridge_leave(const struct agxw_bridge_provider_core *p)
  * ------------------------------------------------------------------------- */
 
 static agx_kmt_status
+impl_escape(unsigned s, const struct agx_kmt_escape *a)
+{
+   if (a == NULL)
+      return AGXW_STATUS_INVALID_PARAMETER;
+   if (a->hDevice == 0)
+      return agxw_bridge_escape_dispatch(NULL, g_raw_adapter[s],
+                                        g_raw_escape[s], NULL, a);
+   PROVIDER(s);
+   return BRIDGE_INVOKE(s, p,
+      agxw_bridge_escape_dispatch(p, g_raw_adapter[s], g_raw_escape[s],
+                                  cb->pfnEscapeCb, a));
+}
+
+static agx_kmt_status
 impl_create_paging_queue(unsigned s, struct agx_kmt_createpagingqueue *a)
 {
    PROVIDER(s);
@@ -398,7 +430,7 @@ impl_create_paging_queue(unsigned s, struct agx_kmt_createpagingqueue *a)
       .Priority = a->Priority,
       .PhysicalAdapterIndex = a->PhysicalAdapterIndex,
    };
-   agx_kmt_status st = cb->pfnCreatePagingQueueCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnCreatePagingQueueCb(dev, &c));
    if (AGX_KMT_SUCCESS(st)) {
       a->hPagingQueue = c.hPagingQueue;
       a->hSyncObject = c.hSyncObject;
@@ -412,7 +444,7 @@ impl_destroy_paging_queue(unsigned s, struct agx_kmt_destroypagingqueue *a)
 {
    PROVIDER(s);
    struct agxw_ddi_destroypagingqueue c = {.hPagingQueue = a->hPagingQueue};
-   return cb->pfnDestroyPagingQueueCb(dev, &c);
+   return BRIDGE_INVOKE(s, p, cb->pfnDestroyPagingQueueCb(dev, &c));
 }
 
 static agx_kmt_status
@@ -685,7 +717,7 @@ impl_create_allocation2(unsigned s, struct agx_kmt_createallocation *a)
       .NumAllocations = atomic_pair ? 2u : a->NumAllocations,
       .pAllocationInfo2 = atomic_pair ? atomic_info : a->pAllocationInfo2,
    };
-   agx_kmt_status st = cb->pfnAllocateCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnAllocateCb(dev, &c));
    if (atomic_pair && a->pAllocationInfo2 != NULL)
       a->pAllocationInfo2[0].hAllocation = atomic_info[0].hAllocation;
    if (degraded) {
@@ -855,7 +887,7 @@ impl_make_resident(unsigned s, struct agx_kmt_makeresident *a)
 {
    PROVIDER(s);
    /* agx_kmt_makeresident IS D3DDDI_MAKERESIDENT: forward unchanged. */
-   agx_kmt_status st = cb->pfnMakeResidentCb(dev, a);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnMakeResidentCb(dev, a));
    const agx_kmt_status returned =
       st == AGXW_HRESULT_E_PENDING ? AGXW_STATUS_PENDING : st;
    const bool failed = !AGX_KMT_SUCCESS(returned);
@@ -899,7 +931,7 @@ impl_evict(unsigned s, struct agx_kmt_evict *a)
       .AllocationList = a->AllocationList,
       .Flags = a->Flags,
    };
-   agx_kmt_status st = cb->pfnEvictCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnEvictCb(dev, &c));
    a->NumBytesToTrim = c.NumBytesToTrim;
    return st;
 }
@@ -909,7 +941,7 @@ impl_lock2(unsigned s, struct agx_kmt_lock2 *a)
 {
    PROVIDER(s);
    struct agxw_ddi_lock2 c = {.hAllocation = a->hAllocation, .Flags = a->Flags};
-   agx_kmt_status st = cb->pfnLock2Cb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnLock2Cb(dev, &c));
    if (AGX_KMT_SUCCESS(st))
       a->pData = c.pData;
    return st;
@@ -920,7 +952,7 @@ impl_unlock2(unsigned s, const struct agx_kmt_unlock2 *a)
 {
    PROVIDER(s);
    struct agxw_ddi_unlock2 c = {.hAllocation = a->hAllocation};
-   return cb->pfnUnlock2Cb(dev, &c);
+   return BRIDGE_INVOKE(s, p, cb->pfnUnlock2Cb(dev, &c));
 }
 
 static agx_kmt_status
@@ -932,7 +964,7 @@ impl_invalidate_cache(unsigned s, const struct agx_kmt_invalidatecache *a)
       .Offset = (size_t)a->Offset,
       .Length = (size_t)a->Length,
    };
-   return cb->pfnInvalidateCacheCb(dev, &c);
+   return BRIDGE_INVOKE(s, p, cb->pfnInvalidateCacheCb(dev, &c));
 }
 
 static agx_kmt_status
@@ -958,12 +990,12 @@ impl_reserve_gpuva(unsigned s, struct agx_kmt_reservegpuva *a)
 
       fixed.MinimumAddress = 0;
       fixed.MaximumAddress = 0;
-      agx_kmt_status st = cb->pfnReserveGpuVirtualAddressCb(dev, &fixed);
+      agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnReserveGpuVirtualAddressCb(dev, &fixed));
       a->VirtualAddress = fixed.VirtualAddress;
       a->PagingFenceValue = fixed.PagingFenceValue;
       return st;
    }
-   return cb->pfnReserveGpuVirtualAddressCb(dev, a);
+   return BRIDGE_INVOKE(s, p, cb->pfnReserveGpuVirtualAddressCb(dev, a));
 }
 
 static agx_kmt_status
@@ -983,7 +1015,7 @@ impl_free_gpuva(unsigned s, const struct agx_kmt_freegpuva *a)
    /* Device-scoped callback; the thunk's hAdapter is dropped. */
    struct agxw_ddi_freegpuva c = {.BaseAddress = a->BaseAddress,
                                   .Size = a->Size};
-   return cb->pfnFreeGpuVirtualAddressCb(dev, &c);
+   return BRIDGE_INVOKE(s, p, cb->pfnFreeGpuVirtualAddressCb(dev, &c));
 }
 
 static agx_kmt_status
@@ -1026,7 +1058,7 @@ impl_update_gpuva(unsigned s, const struct agx_kmt_updategpuva *a)
       .FenceValue = a->FenceValue,
       .Flags = a->Flags,
    };
-   agx_kmt_status st = cb->pfnUpdateGpuVirtualAddressCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnUpdateGpuVirtualAddressCb(dev, &c));
    const bool failed = !AGX_KMT_SUCCESS(st);
 
    AcquireSRWLockExclusive(&g_diag_lock[s]);
@@ -1074,7 +1106,7 @@ impl_create_context_virtual(unsigned s, struct agx_kmt_createcontextvirtual *a)
       .pPrivateDriverData = a->pPrivateDriverData,
       .PrivateDriverDataSize = a->PrivateDriverDataSize,
    };
-   agx_kmt_status st = cb->pfnCreateContextVirtualCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnCreateContextVirtualCb(dev, &c));
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    struct agxw_bridge_diag *diag = &g_diag[s];
    const uint64_t call = ++diag->context_create_calls;
@@ -1097,7 +1129,7 @@ impl_create_context_virtual(unsigned s, struct agx_kmt_createcontextvirtual *a)
    ReleaseSRWLockExclusive(&g_ctx_lock[s]);
    if (token == 0) {
       struct agxw_ddi_destroycontext d = {.hContext = c.hContext};
-      agx_kmt_status cleanup_st = cb->pfnDestroyContextCb(dev, &d);
+      agx_kmt_status cleanup_st = BRIDGE_INVOKE(s, p, cb->pfnDestroyContextCb(dev, &d));
       AcquireSRWLockExclusive(&g_diag_lock[s]);
       g_diag[s].context_create_token_failures++;
       g_diag[s].context_destroy_calls++;
@@ -1152,7 +1184,7 @@ impl_destroy_context(unsigned s, const struct agx_kmt_destroycontext *a)
    }
 
    struct agxw_ddi_destroycontext c = {.hContext = hctx};
-   agx_kmt_status st = cb->pfnDestroyContextCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnDestroyContextCb(dev, &c));
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    g_diag[s].context_destroy_callback_failures += !AGX_KMT_SUCCESS(st);
    ReleaseSRWLockExclusive(&g_diag_lock[s]);
@@ -1201,7 +1233,7 @@ impl_submit_command(unsigned s, const struct agx_kmt_submitcommand *a)
         i < a->NumPrimaries && i < AGX_KMT_MAX_WRITTEN_PRIMARIES; ++i)
       c.WrittenPrimaries[i] = a->WrittenPrimaries[i];
 
-   return cb->pfnSubmitCommandCb(dev, &c);
+   return BRIDGE_INVOKE(s, p, cb->pfnSubmitCommandCb(dev, &c));
 }
 
 static agx_kmt_status
@@ -1209,7 +1241,7 @@ impl_create_syncobj2(unsigned s, struct agx_kmt_createsyncobj2 *a)
 {
    PROVIDER(s);
    struct agxw_ddi_createsyncobj2 c = {.Info = a->Info};
-   agx_kmt_status st = cb->pfnCreateSynchronizationObject2Cb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnCreateSynchronizationObject2Cb(dev, &c));
    if (AGX_KMT_SUCCESS(st)) {
       a->Info = c.Info; /* carries FenceValueCPU/GPUVirtualAddress out */
       a->hSyncObject = c.hSyncObject;
@@ -1248,7 +1280,7 @@ impl_destroy_syncobj(unsigned s, const struct agx_kmt_destroysyncobj *a)
 {
    PROVIDER(s);
    struct agxw_ddi_destroysyncobj c = {.hSyncObject = a->hSyncObject};
-   agx_kmt_status st = cb->pfnDestroySynchronizationObjectCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnDestroySynchronizationObjectCb(dev, &c));
    AcquireSRWLockExclusive(&g_diag_lock[s]);
    struct agxw_bridge_diag *diag = &g_diag[s];
    const uint64_t call = ++diag->sync_destroy_calls;
@@ -1276,7 +1308,7 @@ impl_signal_from_cpu(unsigned s, const struct agx_kmt_signalsyncfromcpu *a)
       .ObjectHandleArray = a->ObjectHandleArray,
       .FenceValueArray = a->FenceValueArray,
    };
-   agx_kmt_status st = cb->pfnSignalSynchronizationObjectFromCpuCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnSignalSynchronizationObjectFromCpuCb(dev, &c));
    agx_bridge_valog(
       "QUEUE SignalSyncCpu slot=%u stage=return status=0x%08x count=%u first_sync=0x%08x first_value=%llu",
       s, (unsigned)st, a->ObjectCount, first_handle,
@@ -1303,7 +1335,7 @@ impl_wait_from_cpu(unsigned s, const struct agx_kmt_waitsyncfromcpu *a)
       .hAsyncEvent = a->hAsyncEvent,
       .Flags = a->Flags,
    };
-   agx_kmt_status st = cb->pfnWaitForSynchronizationObjectFromCpuCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnWaitForSynchronizationObjectFromCpuCb(dev, &c));
    agx_bridge_valog(
       "QUEUE WaitSyncCpu slot=%u stage=return status=0x%08x count=%u first_sync=0x%08x first_value=%llu",
       s, (unsigned)st, a->ObjectCount, first_handle,
@@ -1337,7 +1369,7 @@ impl_signal_from_gpu(unsigned s, const struct agx_kmt_signalsyncfromgpu *a)
       "QUEUE SignalSyncGpu slot=%u stage=entry context=0x%08x count=%u first_sync=0x%08x first_value=%llu",
       s, (unsigned)(uintptr_t)hctx, a->ObjectCount, first_handle,
       (unsigned long long)first_value);
-   agx_kmt_status st = cb->pfnSignalSynchronizationObjectFromGpuCb(dev, &c);
+   agx_kmt_status st = BRIDGE_INVOKE(s, p, cb->pfnSignalSynchronizationObjectFromGpuCb(dev, &c));
    agx_bridge_valog(
       "QUEUE SignalSyncGpu slot=%u stage=return status=0x%08x context=0x%08x count=%u first_sync=0x%08x first_value=%llu",
       s, (unsigned)st, (unsigned)(uintptr_t)hctx, a->ObjectCount,
@@ -1362,7 +1394,7 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
       .ObjectHandleArray = a->ObjectHandleArray,
       .MonitoredFenceValueArray = a->MonitoredFenceValueArray,
    };
-   return cb->pfnWaitForSynchronizationObjectFromGpuCb(dev, &c);
+   return BRIDGE_INVOKE(s, p, cb->pfnWaitForSynchronizationObjectFromGpuCb(dev, &c));
 }
 
 /* -------------------------------------------------------------------------
@@ -1374,112 +1406,117 @@ impl_wait_from_gpu(unsigned s, const struct agx_kmt_waitsyncfromgpu *a)
    static agx_kmt_status AGX_KMT_API bt_cpq_##N(                               \
       struct agx_kmt_createpagingqueue *a)                                     \
    {                                                                           \
-      return impl_create_paging_queue((N), a);                                 \
+      return CONSUMER_INVOKE((N), impl_create_paging_queue((N), a));                                 \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_dpq_##N(                               \
       struct agx_kmt_destroypagingqueue *a)                                    \
    {                                                                           \
-      return impl_destroy_paging_queue((N), a);                                \
+      return CONSUMER_INVOKE((N), impl_destroy_paging_queue((N), a));                                \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_ca2_##N(                               \
       struct agx_kmt_createallocation *a)                                      \
    {                                                                           \
-      return impl_create_allocation2((N), a);                                  \
+      return CONSUMER_INVOKE((N), impl_create_allocation2((N), a));                                  \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_da2_##N(                               \
       const struct agx_kmt_destroyallocation2 *a)                              \
    {                                                                           \
-      return impl_destroy_allocation2((N), a);                                 \
+      return CONSUMER_INVOKE((N), impl_destroy_allocation2((N), a));                                 \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_mr_##N(struct agx_kmt_makeresident *a) \
    {                                                                           \
-      return impl_make_resident((N), a);                                       \
+      return CONSUMER_INVOKE((N), impl_make_resident((N), a));                                       \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_ev_##N(struct agx_kmt_evict *a)        \
    {                                                                           \
-      return impl_evict((N), a);                                               \
+      return CONSUMER_INVOKE((N), impl_evict((N), a));                                               \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_l2_##N(struct agx_kmt_lock2 *a)        \
    {                                                                           \
-      return impl_lock2((N), a);                                               \
+      return CONSUMER_INVOKE((N), impl_lock2((N), a));                                               \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_u2_##N(                               \
       const struct agx_kmt_unlock2 *a)                                         \
    {                                                                           \
-      return impl_unlock2((N), a);                                             \
+      return CONSUMER_INVOKE((N), impl_unlock2((N), a));                                             \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_ic_##N(                               \
       const struct agx_kmt_invalidatecache *a)                                 \
    {                                                                           \
-      return impl_invalidate_cache((N), a);                                    \
+      return CONSUMER_INVOKE((N), impl_invalidate_cache((N), a));                                    \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_rva_##N(                              \
       struct agx_kmt_reservegpuva *a)                                          \
    {                                                                           \
-      return impl_reserve_gpuva((N), a);                                       \
+      return CONSUMER_INVOKE((N), impl_reserve_gpuva((N), a));                                       \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_mva_##N(struct agx_kmt_mapgpuva *a)    \
    {                                                                           \
-      return impl_map_gpuva((N), a);                                           \
+      return CONSUMER_INVOKE((N), impl_map_gpuva((N), a));                                           \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_fva_##N(                              \
       const struct agx_kmt_freegpuva *a)                                       \
    {                                                                           \
-      return impl_free_gpuva((N), a);                                          \
+      return CONSUMER_INVOKE((N), impl_free_gpuva((N), a));                                          \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_uva_##N(                              \
       const struct agx_kmt_updategpuva *a)                                     \
    {                                                                           \
-      return impl_update_gpuva((N), a);                                        \
+      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_update_gpuva((N), a)));                                        \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_ccv_##N(                              \
       struct agx_kmt_createcontextvirtual *a)                                  \
    {                                                                           \
-      return impl_create_context_virtual((N), a);                             \
+      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_create_context_virtual((N), a)));                             \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_dc_##N(                               \
       const struct agx_kmt_destroycontext *a)                                  \
    {                                                                           \
-      return impl_destroy_context((N), a);                                     \
+      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_destroy_context((N), a)));                                     \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_sc_##N(                               \
       const struct agx_kmt_submitcommand *a)                                   \
    {                                                                           \
-      return impl_submit_command((N), a);                                      \
+      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_submit_command((N), a)));                                      \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_cso2_##N(                             \
       struct agx_kmt_createsyncobj2 *a)                                        \
    {                                                                           \
-      return impl_create_syncobj2((N), a);                                     \
+      return CONSUMER_INVOKE((N), impl_create_syncobj2((N), a));                                     \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_dso_##N(                              \
       const struct agx_kmt_destroysyncobj *a)                                  \
    {                                                                           \
-      return impl_destroy_syncobj((N), a);                                     \
+      return CONSUMER_INVOKE((N), impl_destroy_syncobj((N), a));                                     \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_scpu_##N(                             \
       const struct agx_kmt_signalsyncfromcpu *a)                              \
    {                                                                           \
-      return impl_signal_from_cpu((N), a);                                     \
+      return CONSUMER_INVOKE((N), impl_signal_from_cpu((N), a));                                     \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_wcpu_##N(                             \
       const struct agx_kmt_waitsyncfromcpu *a)                                \
    {                                                                           \
-      return impl_wait_from_cpu((N), a);                                       \
+      return CONSUMER_INVOKE((N), impl_wait_from_cpu((N), a));                                       \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_sgpu_##N(                             \
       const struct agx_kmt_signalsyncfromgpu *a)                              \
    {                                                                           \
-      return impl_signal_from_gpu((N), a);                                     \
+      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_signal_from_gpu((N), a)));                                     \
    }                                                                           \
    static agx_kmt_status AGX_KMT_API bt_wgpu_##N(                             \
       const struct agx_kmt_waitsyncfromgpu *a)                                \
    {                                                                           \
-      return impl_wait_from_gpu((N), a);                                       \
+      return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_wait_from_gpu((N), a)));                                       \
    }
+
+#define GEN_ESCAPE(N) \
+   static agx_kmt_status AGX_KMT_API bt_esc_##N(const struct agx_kmt_escape *a) \
+   { return CONSUMER_INVOKE((N), CONTEXT_INVOKE((N), impl_escape((N), a))); }
 
 #define INST(N)                                                                \
    case (N):                                                                   \
+      f->Escape = bt_esc_##N;                                            \
       f->CreatePagingQueue = bt_cpq_##N;                                       \
       f->DestroyPagingQueue = bt_dpq_##N;                                      \
       f->CreateAllocation2 = bt_ca2_##N;                                       \
@@ -1520,10 +1557,41 @@ _Static_assert(AGXW_BRIDGE_MAX_DEVICES == 64,
                "BRIDGE_APPLY lists exactly AGXW_BRIDGE_MAX_DEVICES slots");
 
 BRIDGE_APPLY(GEN)
+BRIDGE_APPLY(GEN_ESCAPE)
+
+/* D3DDDI_DEVICECALLBACKS has no open-resource callback. The outer runtime
+ * already opens the allocation for this hRTDevice; DXVK's private tagged-local
+ * import uses op4 and borrows that exact owner handle. A global/NT import or
+ * export fallback cannot use a bridge sentinel as a raw kernel device. */
+#define REJECT_RAW_DEVICE(name, type) \
+   static agx_kmt_status AGX_KMT_API name(type *a) \
+   { (void)a; return AGXW_STATUS_NOT_IMPLEMENTED; }
+REJECT_RAW_DEVICE(reject_create_device, struct agx_kmt_createdevice)
+REJECT_RAW_DEVICE(reject_destroy_device, const struct agx_kmt_destroydevice)
+REJECT_RAW_DEVICE(reject_query_resource, struct agx_kmt_queryresourceinfo)
+REJECT_RAW_DEVICE(reject_query_resource_nt, struct agx_kmt_queryresourceinfofromnthandle)
+REJECT_RAW_DEVICE(reject_open_resource, struct agx_kmt_openresource)
+REJECT_RAW_DEVICE(reject_open_resource_nt, struct agx_kmt_openresourcefromnthandle)
+#undef REJECT_RAW_DEVICE
+static agx_kmt_status AGX_KMT_API
+reject_share_objects(uint32_t count, const agx_kmt_handle *handles,
+                     void *attributes, uint32_t access, void **out)
+{
+   (void)count; (void)handles; (void)attributes; (void)access;
+   if (out != NULL) *out = NULL;
+   return AGXW_STATUS_NOT_IMPLEMENTED;
+}
 
 static void
 install_slot(struct agx_d3dkmt_fns *f, unsigned slot)
 {
+   f->CreateDevice = reject_create_device;
+   f->DestroyDevice = reject_destroy_device;
+   f->QueryResourceInfo = reject_query_resource;
+   f->QueryResourceInfoFromNtHandle = reject_query_resource_nt;
+   f->OpenResource = reject_open_resource;
+   f->OpenResourceFromNtHandle = reject_open_resource_nt;
+   f->ShareObjects = reject_share_objects;
    switch (slot) {
       BRIDGE_APPLY(INST)
    default:
@@ -1606,11 +1674,99 @@ agx_d3dkmt_bridge_enabled(void)
    return v != NULL && v[0] != '\0' && v[0] != '0';
 }
 
+/* Runtime adapter handles carry no LUID. Establish the supported unique
+ * adapter case using independent callback/raw identities and a complete
+ * enumeration; ambiguous multi-Aurora systems are refused. */
+static bool
+bridge_adapter_matches(struct agx_d3dkmt_winsys *ws, const AuroraGpuBridge *b)
+{
+   struct agxw_adapter_identity runtime_id = {0}, raw_id = {0}, parsed;
+   struct agx_d3dkmt_policy policy;
+   struct agxw_ddi_queryadapterinfo rq = {&runtime_id, sizeof(runtime_id)};
+   struct agx_kmt_queryadapterinfo raw = {
+      .hAdapter = ws->adapter, .Type = AGX_KMT_QAITYPE_UMDRIVERPRIVATE,
+      .pPrivateDriverData = &raw_id, .PrivateDriverDataSize = sizeof(raw_id),
+   };
+   pfn_agxw_queryadapterinfo query = (pfn_agxw_queryadapterinfo)b->query_adapter_info;
+   InterlockedIncrement((volatile LONG *)b->in_flight);
+   agx_kmt_status status = AGXW_STATUS_DEVICE_REMOVED;
+   if (*(const volatile LONG *)b->alive == (LONG)b->alive_value)
+      status = query(b->hRTAdapter, &rq);
+   InterlockedDecrement((volatile LONG *)b->in_flight);
+   if (status != 0 || ws->fns.QueryAdapterInfo(&raw) != 0 ||
+       agx_d3dkmt_parse_identity(&runtime_id, sizeof(runtime_id), &policy, &parsed) != 0 ||
+       agx_d3dkmt_parse_identity(&raw_id, sizeof(raw_id), &policy, &parsed) != 0 ||
+       memcmp(&runtime_id, &raw_id, sizeof(raw_id)) != 0)
+      return false;
+
+   struct agx_kmt_adapterinfo adapters[64] = {0};
+   struct agx_kmt_enumadapters2 e = {0};
+   if (ws->fns.EnumAdapters2(&e) != 0 || e.NumAdapters == 0 || e.NumAdapters > 64)
+      return false;
+   const uint32_t capacity = e.NumAdapters;
+   e.pAdapters = adapters;
+   agx_kmt_status enum_status = ws->fns.EnumAdapters2(&e);
+   /* NumAdapters and partial outputs have no ownership guarantee on error.
+    * Refuse without sending unproven handles into CloseAdapter. An impossible
+    * successful count is likewise not a proved, bounded output list. */
+   if (enum_status != 0 || e.NumAdapters > capacity)
+      return false;
+   bool valid = e.NumAdapters > 0;
+   for (uint32_t i = 0; i < e.NumAdapters; ++i) {
+      if (adapters[i].hAdapter == 0) valid = false;
+      for (uint32_t j = 0; j < i; ++j)
+         if (adapters[i].hAdapter == adapters[j].hAdapter) valid = false;
+   }
+   unsigned qualifying = 0;
+   bool own_luid = false;
+   for (uint32_t i = 0; valid && i < e.NumAdapters; ++i) {
+      if (adapters[i].hAdapter == 0) { valid = false; break; }
+      struct agx_kmt_adaptertype type = {0};
+      struct agx_kmt_queryadapterinfo type_q = {
+         .hAdapter = adapters[i].hAdapter, .Type = AGX_KMT_QAITYPE_ADAPTERTYPE,
+         .pPrivateDriverData = &type, .PrivateDriverDataSize = sizeof(type),
+      };
+      if (ws->fns.QueryAdapterInfo(&type_q) != 0) { valid = false; break; }
+      /* An independently classified software/display-only adapter cannot
+       * own this hardware runtime root. Unknown render adapters are never
+       * silently skipped as proof of uniqueness. */
+      if ((type.Value & AGX_KMT_ADAPTERTYPE_SOFTWAREDEVICE) ||
+          !(type.Value & AGX_KMT_ADAPTERTYPE_RENDERSUPPORTED))
+         continue;
+      struct agxw_adapter_identity id = {0};
+      struct agx_kmt_queryadapterinfo q = {
+         .hAdapter = adapters[i].hAdapter, .Type = AGX_KMT_QAITYPE_UMDRIVERPRIVATE,
+         .pPrivateDriverData = &id, .PrivateDriverDataSize = sizeof(id),
+      };
+      if (ws->fns.QueryAdapterInfo(&q) != 0 ||
+          agx_d3dkmt_parse_identity(&id, sizeof(id), &policy, &parsed) != 0) {
+         valid = false; break;
+      }
+      qualifying++;
+      own_luid = adapters[i].AdapterLuid.HighPart == ws->luid.HighPart &&
+                 adapters[i].AdapterLuid.LowPart == ws->luid.LowPart &&
+                 memcmp(&id, &runtime_id, sizeof(id)) == 0;
+   }
+   /* A successful bounded enumeration owns its handles. Close each distinct
+    * nonzero returned handle exactly once, even when later validation fails. */
+   for (uint32_t i = 0; i < e.NumAdapters; ++i) {
+      bool duplicate = false;
+      for (uint32_t j = 0; j < i; ++j)
+         duplicate |= adapters[i].hAdapter == adapters[j].hAdapter;
+      if (adapters[i].hAdapter != 0 && !duplicate) {
+         struct agx_kmt_closeadapter close = {.hAdapter = adapters[i].hAdapter};
+         if (ws->fns.CloseAdapter(&close) != 0)
+            valid = false;
+      }
+   }
+   return valid && qualifying == 1 && own_luid;
+}
+
 bool
 agx_d3dkmt_bridge_install(struct agx_d3dkmt_winsys *ws)
 {
-   HMODULE umd = GetModuleHandleA(AURORA_GPU_BRIDGE_MODULE);
-   if (umd == NULL) {
+   HMODULE umd = NULL;
+   if (!GetModuleHandleExA(0, AURORA_GPU_BRIDGE_MODULE, &umd)) {
       fprintf(stderr, "agx_d3dkmt_bridge: %s not loaded in this process\n",
               AURORA_GPU_BRIDGE_MODULE);
       return false;
@@ -1638,20 +1794,49 @@ agx_d3dkmt_bridge_install(struct agx_d3dkmt_winsys *ws)
     * last resort for the lone-device case and safely returns 0 when ambiguous. */
    int ok = (acquire_current != NULL && acquire_current(&b)) ||
             (acquire_single != NULL && acquire_single(&b));
-   if (!ok || b.callbacks == NULL || b.hRTDevice == NULL ||
-       b.alive == NULL) {
+   if (!ok || b.struct_size != sizeof(b) ||
+       b.abi_version != AURORA_GPU_BRIDGE_ABI_VERSION ||
+       b.callbacks == NULL || b.hRTDevice == NULL || b.hRTAdapter == NULL ||
+       b.alive == NULL || b.in_flight == NULL || b.query_adapter_info == NULL) {
       fprintf(stderr, "agx_d3dkmt_bridge: no runtime bridge published for this "
                       "thread (ABI/version mismatch or device not creating)\n");
+      FreeLibrary(umd);
+      return false;
+   }
+   if (!bridge_adapter_matches(ws, &b)) {
+      fprintf(stderr, "agx_d3dkmt_bridge: runtime/raw adapter identity ambiguous or mismatched\n");
+      FreeLibrary(umd);
       return false;
    }
    const struct agxw_ddi_devicecallbacks *callbacks =
       (const struct agxw_ddi_devicecallbacks *)b.callbacks;
    if (resource_acquire == NULL || resource_complete == NULL ||
        callbacks->pfnAllocateCb == NULL ||
-       callbacks->pfnDeallocate2Cb == NULL) {
+       callbacks->pfnCreateContextVirtualCb == NULL ||
+       callbacks->pfnCreatePagingQueueCb == NULL ||
+       callbacks->pfnCreateSynchronizationObject2Cb == NULL ||
+       callbacks->pfnDeallocate2Cb == NULL ||
+       callbacks->pfnDestroyContextCb == NULL ||
+       callbacks->pfnDestroyPagingQueueCb == NULL ||
+       callbacks->pfnDestroySynchronizationObjectCb == NULL ||
+       callbacks->pfnEscapeCb == NULL ||
+       callbacks->pfnEvictCb == NULL ||
+       callbacks->pfnFreeGpuVirtualAddressCb == NULL ||
+       callbacks->pfnInvalidateCacheCb == NULL ||
+       callbacks->pfnLock2Cb == NULL ||
+       callbacks->pfnMakeResidentCb == NULL ||
+       callbacks->pfnReserveGpuVirtualAddressCb == NULL ||
+       callbacks->pfnSignalSynchronizationObjectFromCpuCb == NULL ||
+       callbacks->pfnSignalSynchronizationObjectFromGpuCb == NULL ||
+       callbacks->pfnSubmitCommandCb == NULL ||
+       callbacks->pfnUnlock2Cb == NULL ||
+       callbacks->pfnUpdateGpuVirtualAddressCb == NULL ||
+       callbacks->pfnWaitForSynchronizationObjectFromCpuCb == NULL ||
+       callbacks->pfnWaitForSynchronizationObjectFromGpuCb == NULL) {
       fprintf(stderr,
               "agx_d3dkmt_bridge: runtime-resource handoff ABI/callbacks "
               "missing; refusing partial bridge\n");
+      FreeLibrary(umd);
       return false;
    }
    g_resource_acquire = resource_acquire;
@@ -1659,16 +1844,26 @@ agx_d3dkmt_bridge_install(struct agx_d3dkmt_winsys *ws)
 
    AcquireSRWLockExclusive(&g_registry_lock);
    int slot = agxw_bridge_provider_alloc(&g_registry, b.callbacks, b.hRTDevice);
+   if (slot >= 0 && !InitializeCriticalSectionEx(&g_context_gate[slot], 0, 0)) {
+      agxw_bridge_provider_free(&g_registry, (unsigned)slot);
+      slot = -1;
+   }
    if (slot >= 0) {
+      g_publisher[slot] = umd;
+      g_raw_adapter[slot] = ws->adapter;
+      g_raw_escape[slot] = ws->fns.Escape;
+      g_registry.prov[slot].hRTAdapter = b.hRTAdapter;
       g_registry.prov[slot].alive = (const void *)b.alive;
       g_registry.prov[slot].alive_value = (uint64_t)b.alive_value;
       g_registry.prov[slot].in_flight = (const void *)b.in_flight;
+      InterlockedExchange(&g_local_closing[slot], 0);
    }
    ReleaseSRWLockExclusive(&g_registry_lock);
    if (slot < 0) {
       fprintf(stderr,
               "agx_d3dkmt_bridge: all %u provider slots in use; refusing device\n",
               AGXW_BRIDGE_MAX_DEVICES);
+      FreeLibrary(umd);
       return false;
    }
 
@@ -1689,30 +1884,42 @@ agx_d3dkmt_bridge_install(struct agx_d3dkmt_winsys *ws)
 }
 
 void
+agx_d3dkmt_bridge_wait_teardown(const struct agx_d3dkmt_winsys *ws)
+{
+   if (ws == NULL || !agxw_bridge_is_sentinel(ws->device))
+      return;
+   unsigned slot = agxw_bridge_slot_of_sentinel(ws->device);
+   if (slot < AGXW_BRIDGE_MAX_DEVICES)
+      consumer_preserve_reentrant(slot);
+}
+
+void
 agx_d3dkmt_bridge_uninstall(struct agx_d3dkmt_winsys *ws)
 {
    if (ws == NULL || !agxw_bridge_is_sentinel(ws->device))
       return;
    unsigned slot = agxw_bridge_slot_of_sentinel(ws->device);
+   if (slot >= AGXW_BRIDGE_MAX_DEVICES)
+      return;
+
+   /* No registry/context lock held: entered callbacks may still need them. */
+   consumer_close(slot);
 
    AcquireSRWLockShared(&g_registry_lock);
    const struct agxw_bridge_provider_core *provider =
       agxw_bridge_provider_get(&g_registry, slot);
    const unsigned live_resources = agxw_bridge_resource_count(provider);
+   const unsigned live_contexts = agxw_bridge_ctx_count(provider);
    ReleaseSRWLockShared(&g_registry_lock);
-   if (live_resources != 0) {
-      fprintf(stderr,
-              "agx_d3dkmt_bridge: SEVERE provider teardown with %u live "
-              "runtime resources in slot %u; destroy-before-uninstall "
-              "contract violated\n",
-              live_resources, slot);
-      agx_bridge_valog(
-         "SEVERE RESOURCE LEAK slot=%u live=%u provider teardown would "
-         "strand hRTResource owners",
-         slot, live_resources);
+   if (live_resources != 0 || live_contexts != 0) {
+      agx_bridge_valog("BRIDGE PRESERVED slot=%u resources=%u contexts=%u; "
+                       "cleanup incomplete, retaining owner and module",
+                       slot, live_resources, live_contexts);
+      fprintf(stderr, "agx_d3dkmt_bridge: retaining slot %u and publisher "
+                      "module: %u resources, %u contexts remain\n",
+                      slot, live_resources, live_contexts);
+      return;
    }
-   assert(live_resources == 0 &&
-          "runtime resources must be destroyed before bridge uninstall");
 
    AcquireSRWLockShared(&g_diag_lock[slot]);
    const struct agxw_bridge_diag *summary = &g_diag[slot];
@@ -1763,9 +1970,16 @@ agx_d3dkmt_bridge_uninstall(struct agx_d3dkmt_winsys *ws)
       (unsigned long long)summary->sync_destroy_failures);
    ReleaseSRWLockShared(&g_diag_lock[slot]);
 
+   DeleteCriticalSection(&g_context_gate[slot]);
    AcquireSRWLockExclusive(&g_registry_lock);
+   HMODULE publisher = g_publisher[slot];
+   g_publisher[slot] = NULL;
+   g_raw_escape[slot] = NULL;
+   g_raw_adapter[slot] = 0;
    agxw_bridge_provider_free(&g_registry, slot);
    ReleaseSRWLockExclusive(&g_registry_lock);
+   if (publisher != NULL)
+      FreeLibrary(publisher);
 }
 
 void

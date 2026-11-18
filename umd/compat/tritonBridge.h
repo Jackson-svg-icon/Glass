@@ -49,7 +49,9 @@ struct triton_bridge_resource_scope {
 extern "C" {
 #endif
 
-void tritonBridgeBeginHandoff(struct TRITON_DEVICE *pD);
+/* Returns 1 only after a safe reservation and TLS handoff. A requested bridge
+ * must fail device creation if this returns 0. */
+int tritonBridgeBeginHandoff(struct TRITON_DEVICE *pD);
 void tritonBridgeCommit(struct TRITON_DEVICE *pD);
 void tritonBridgeUnpublish(struct TRITON_DEVICE *pD);
 int tritonBridgeRuntimeDeviceRequested(void);
