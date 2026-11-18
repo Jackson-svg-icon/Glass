@@ -729,9 +729,12 @@ tritonLinearPrimaryOpenShape(const struct agxw_alloc_private *private_data,
                                  AGXW_ALLOC_NO_CPU_MAP;
     uint64_t row, used;
 
+    /* A standard primary may carry the measured-linear declaration
+     * (AGXW_ALLOC_LINEAR_TIGHT); the layout is measured here regardless. */
     if (private_data == NULL || row_bytes == NULL || used_bytes == NULL ||
         (private_data->flags != direct_flags &&
-         (private_data->flags & ~AGXW_ALLOC_PITCH_ALIGN128) != standard_flags) ||
+         (private_data->flags & ~(AGXW_ALLOC_PITCH_ALIGN128 |
+                                  AGXW_ALLOC_LINEAR_TIGHT)) != standard_flags) ||
         private_data->align_log2 != AGXW_WDDM_LARGE_PAGE_BITS ||
         width == 0u || width > (UINT32_MAX - 127u) / 4u || height == 0u ||
         (format != DXGI_FORMAT_B8G8R8A8_UNORM &&
@@ -1290,7 +1293,13 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
             return DXGI_ERROR_UNSUPPORTED;
         native_desc.MiscFlags |= TRITON_D3D11_MISC_LINEAR_EXPORT;
         native_desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-        bridge_flags_set = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE;
+        /* AGXW_ALLOC_LINEAR_TIGHT declares the measured linear layout to the
+         * kernel. The allocation is made inside the nested create, before the
+         * image can be measured; tritonStandardPrimaryLayout measures it right
+         * after the handoff and retires the allocation unless it is exactly
+         * that, so no primary carrying the bit outlives a failed check. */
+        bridge_flags_set = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |
+                           AGXW_ALLOC_LINEAR_TIGHT;
         bridge_flags_clear = AGXW_ALLOC_WRITEBACK |
                              AGXW_ALLOC_VM_PRIVATE |
                              AGXW_ALLOC_NO_CPU_MAP |

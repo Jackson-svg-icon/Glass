@@ -94,8 +94,9 @@ int main(void)
             snprintf(msg, sizeof(msg), "no direct-scanout flags for shape %s bridge=%d", s->name, mode);
             check(direct == 0u && !res.IsLinearScanout, msg);
             {
-                /* The linear-tight declaration appears only on a primary handed to the bridge. */
-                unsigned tight = obs.bridge_set & CASE_LINEAR_TIGHT;
+                /* The linear-tight declaration reaches an allocation only on a primary the bridge took: a flag set
+                 * handed to a bridge that declined (bridge=0) is never applied to any allocation. */
+                unsigned tight = mode ? obs.bridge_set & CASE_LINEAR_TIGHT : 0u;
                 for (unsigned k = 0; k < obs.allocate_count; k++)
                     tight |= obs.allocate_flags[k] & CASE_LINEAR_TIGHT;
                 snprintf(msg, sizeof(msg), "linear-tight only on a bridged primary: %s bridge=%d", s->name, mode);

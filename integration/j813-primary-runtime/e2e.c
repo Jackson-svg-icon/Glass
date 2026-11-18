@@ -1,5 +1,6 @@
 /* Ruling 2026-11-17 (design rev2 S4 K16.3): bit 10, AGXW_ALLOC_LINEAR_TIGHT, declares a measured linear standard primary. */
 #define CASE_LINEAR_TIGHT (1u << 10)
+_Static_assert(CASE_LINEAR_TIGHT == AGXW_ALLOC_LINEAR_TIGHT, "the case's bit is the contract's");
 static ID3D11Texture2D texture;static UINT last_misc;static TRITON_VK_INTEROP_DEVICE1 interop;
 static ULONG release_interop(TRITON_VK_INTEROP_DEVICE1*d){assert(d==&interop);return 1;}
 static HRESULT import_effect(TRITON_VK_INTEROP_DEVICE1*d,const D3D11_TEXTURE2D_DESC1*x,UINT allocation,ID3D11Texture2D**out){assert(d==&interop&&allocation==0x123);import_calls++;last_misc=x->MiscFlags;assert(x->Width==2560&&x->Height==1664&&x->CPUAccessFlags==0);assert(!(x->MiscFlags&(D3D11_RESOURCE_MISC_SHARED_NTHANDLE|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)));texture.bo=agx_d3dkmt_bo_import_local(&dev,allocation,sizeof(canonical),"model backend");assert(texture.bo);texture.refs=1;*out=&texture;return fault==5?E_FAIL:S_OK;}

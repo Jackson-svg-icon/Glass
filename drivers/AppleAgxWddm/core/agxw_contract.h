@@ -3299,7 +3299,21 @@ enum agxw_alloc_flags {
      * SCANOUT_DONOR, and ADOPT_EXISTING are refused.  Only the Aurora D3D UMD
      * emits this bit after validating the resource against the active mode.
      */
-    AGXW_ALLOC_DIRECT_SCANOUT = (1u << 9)
+    AGXW_ALLOC_DIRECT_SCANOUT = (1u << 9),
+    /*
+     * Measured linear standard primary.  The user-mode driver declares that
+     * the image backing this PRIMARY|SHAREABLE allocation is linear with
+     * offset 0, rows of exactly width x 4 bytes (agxw_alloc_pitch with
+     * PITCH_ALIGN128 clear) and at least pitch x height bytes, as measured
+     * from the backend image (vkGetImageSubresourceLayout), and that the
+     * allocation is that pitch x height rounded to 64 KiB.  No pitch value
+     * is carried: width x 4 is the only legal pitch, and width, height and
+     * format are in the standard descriptor (reserved).  Never combined with
+     * PITCH_ALIGN128, DIRECT_SCANOUT, NO_CPU_MAP, WRITEBACK, VM_PRIVATE,
+     * SCANOUT_DONOR or ADOPT_EXISTING.  A consumer built without this bit
+     * refuses it through AGXW_ALLOC_FLAGS_ALL, so both sides fail closed.
+     */
+    AGXW_ALLOC_LINEAR_TIGHT = (1u << 10)
 };
 
 #define AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP (1u << 3)
@@ -3308,7 +3322,7 @@ enum agxw_alloc_flags {
     (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE |    \
      AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY | AGXW_ALLOC_PITCH_ALIGN128 | \
      AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING |                 \
-     AGXW_ALLOC_DIRECT_SCANOUT)
+     AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_LINEAR_TIGHT)
 
 /* Row stride in bytes for a linear standard surface of this width. */
 static inline uint32_t agxw_alloc_pitch(uint32_t width, uint32_t flags)

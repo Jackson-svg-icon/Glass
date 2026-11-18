@@ -86,5 +86,6 @@ struct triton_bridge_resource_scope {int unused;};
 #define CTL_CODE(t,f,m,a) 0u
 /* Ruling 2026-11-17 (design rev2 S4 K16.3): bit 10, AGXW_ALLOC_LINEAR_TIGHT, declares a measured linear standard primary. */
 #define CASE_LINEAR_TIGHT (1u << 10)
+_Static_assert(CASE_LINEAR_TIGHT == AGXW_ALLOC_LINEAR_TIGHT, "the case's bit is the contract's");
 static unsigned checks;
 static void check(bool q,const char *s){if(!q){fprintf(stderr,"FAIL %s\n",s);printf("FAIL %s\n",s);exit(3);}checks++;printf("PASS %s\n",s);}
