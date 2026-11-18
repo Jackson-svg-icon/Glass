@@ -11,7 +11,8 @@ Builds, each from a `git archive` export into --out (never from a working tree):
 
 umd/build-macos.sh and gpu/dxvk-port/build-d3d11-windows.sh run unchanged. Two inputs that are not
 source are set explicitly and recorded: the source root seen by `__FILE__` (the compiler wrapper adds
--fmacro-prefix-map, nothing else) and the link time (SOURCE_DATE_EPOCH, honoured by lld 22).
+-fmacro-prefix-map with -fno-file-reproducible, nothing else) and the link time (SOURCE_DATE_EPOCH,
+honoured by lld 22).
 Writes only under --out. Fetches nothing. Registers, stages or installs nothing.
 See FAILURE-MODEL.md (R1-R18) for what each check is for.
 """
@@ -261,14 +262,17 @@ def build_dxvk(out, commit):
 
 WRAPPER = '''#!{python}
 # Compiler wrapper for one rebuild. Adds, for compiles only, the dependency file and one
-# -fmacro-prefix-map (the source root seen by __FILE__). Every argv is recorded.
+# -fmacro-prefix-map (the source root seen by __FILE__). -fno-file-reproducible keeps '/' in the
+# remapped __FILE__: clang otherwise switches it to the Windows target's '\\' whenever a prefix
+# map is given (run-01 showed exactly that), while the original builds had no map and kept '/'.
+# Every argv is recorded.
 import hashlib, json, subprocess, sys
 from pathlib import Path
 a = sys.argv[1:]
 d = Path({deps!r})
 n = hashlib.sha256(json.dumps(a).encode()).hexdigest()
 if "-c" in a:
-    a = [{prefix_map!r}] + a + ["-MD", "-MF", str(d / (n + ".d"))]
+    a = [{prefix_map!r}, "-fno-file-reproducible"] + a + ["-MD", "-MF", str(d / (n + ".d"))]
 (d / (n + ".json")).write_text(json.dumps(a))
 raise SystemExit(subprocess.call([{clang!r}] + a))
 '''
