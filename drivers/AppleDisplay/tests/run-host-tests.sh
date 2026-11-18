@@ -55,12 +55,15 @@ if ! gate_env_clean; then
         /bin/sh "$0" "$@"
 fi
 
-# The toolchain the baselines ran: cc and clang from /usr/bin; python3 is
-# miniforge's 3.10.12, because the session-v7 decoder needs Python 3.10 or later
-# (`dict | None`) and /usr/bin/python3 is 3.9.6. A run on another toolchain says
-# so in result.json (toolchain_matches_baseline), and does not fail for it.
-GATE_PYTHON=/opt/homebrew/Caskroom/miniforge/base/bin/python3
-BASELINE_TOOLCHAIN="cc: Apple clang version 21.0.0 (clang-2100.4.1.1) | clang: Apple clang version 21.0.0 (clang-2100.4.1.1) | python3: Python 3.10.12"
+# The toolchain: cc and clang from /usr/bin; python3 is one named interpreter,
+# Homebrew's python@3.11 by absolute path (coordinator's ruling, 2026-11-18).
+# The session-v7 decoder needs Python 3.10 or later (`dict | None`):
+# /usr/bin/python3 is 3.9.6 and fails 12 of the 17 replay records, while
+# python3.11 decodes all 17. Not whatever python3 is first on PATH. A run on
+# another toolchain says so in result.json (toolchain_matches_baseline), and
+# does not fail for it.
+GATE_PYTHON=/opt/homebrew/opt/python@3.11/bin/python3.11
+BASELINE_TOOLCHAIN="cc: Apple clang version 21.0.0 (clang-2100.4.1.1) | clang: Apple clang version 21.0.0 (clang-2100.4.1.1) | python3: Python 3.11.18"
 
 EXPECTED_PLAIN=20
 EXPECTED_SANITIZE=20
