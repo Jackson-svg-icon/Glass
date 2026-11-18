@@ -7,6 +7,8 @@ Variants:
   change          this tree's umd/compat/tritonResource.c: must request no DIRECT_SCANOUT/NO_CPU_MAP allocation for
                   any shape, bridge on or off, and must still create every flip buffer as a standard primary.
   without-change  ff94438's tritonResource.c (the mutant): must fail on the flip-buffer shape.
+  standard-linear EXPECTED RED (R25): every standard primary linear at agxw_alloc_pitch with a 64K-rounded
+                  pitch x height allocation, or failed closed; recorded RED/GREEN, not gating, until its fix is ruled in.
 Writes only under --out. No Windows, GPU or scanout runs.
 """
 from pathlib import Path
@@ -41,10 +43,10 @@ def function(s, name):
     return s[start:end] + '\n'
 
 
-def program(source):
+def program(source, e2e):
     prelude = source[source.index('typedef uint64_t TRITON_VK_IMAGE;'):source.index('SIZE_T APIENTRY')]
     return ('#include "create-shim.h"\n' + prelude + '#include "create-model.h"\n' +
-            ''.join(function(source, n) for n in NAMES) + '#include "create-e2e.c"\n')
+            ''.join(function(source, n) for n in NAMES) + f'#include "{e2e}"\n')
 
 
 def main():
@@ -54,21 +56,25 @@ def main():
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     files = [U, K / 'agxw_contract.c', K / 'agxw_contract.h', H / 'create-shim.h', H / 'create-model.h',
-             H / 'create-e2e.c', H / 'run-create.py']
+             H / 'create-e2e.c', H / 'create-linear-e2e.c', H / 'run-create.py']
     pins = {str(p): sha(p) for p in files}
     mutant = subprocess.check_output(['git', 'show', f'{MUTANT_REF}:umd/compat/tritonResource.c'], cwd=R, text=True)
-    variants = [('change', U.read_text(), True), ('without-change', mutant, False)]
+    # (name, source, driver, expectation): 'success' and 'mutant' gate the result; 'expected-red' (R25) is
+    # recorded as RED or GREEN and does not gate it until its user-mode fix is ruled in.
+    variants = [('change', U.read_text(), 'create-e2e.c', 'success'),
+                ('without-change', mutant, 'create-e2e.c', 'mutant'),
+                ('standard-linear', U.read_text(), 'create-linear-e2e.c', 'expected-red')]
     cc = Path(shutil.which(os.environ.get('CC', 'clang'))).resolve()
     result = {'scope': 'actual Triton create-path bodies; runtime callbacks, bridge, DXVK textures and layout measurement '
                        'modeled; no Windows/GPU/scanout execution',
               'hardware_accessed': False, 'source_pins': pins, 'mutant_source': f'{MUTANT_REF}:umd/compat/tritonResource.c',
               'mutant_source_sha256': hashlib.sha256(mutant.encode()).hexdigest(),
               'compiler': {'path': str(cc), 'sha256': sha(cc)}, 'cases': []}
-    for name, text, success in variants:
+    for name, text, e2e, expectation in variants:
         p = out / name
         p.mkdir()
         src = p / 'workflow.c'
-        src.write_text(program(text))
+        src.write_text(program(text, e2e))
         exe = p / 'workflow'
         cmd = [str(cc), '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-const-variable',
                '-Wno-unused-parameter', '-Wno-missing-field-initializers', '-g', '-fsanitize=address,undefined',
@@ -79,17 +85,26 @@ def main():
             raise RuntimeError('compile failed ' + str(p / 'build.log'))
         rr = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (p / 'run.log').write_text(rr.stdout)
-        passed = (rr.returncode == 0 and 'RESULT PASS' in rr.stdout) if success else \
-                 (rr.returncode != 0 and MUTANT_FAILURE in rr.stdout)
-        result['cases'].append({'case': name, 'passed': passed, 'returncode': rr.returncode,
+        green = rr.returncode == 0 and 'RESULT PASS' in rr.stdout
+        if expectation == 'expected-red':
+            state = 'GREEN' if green else ('RED' if rr.returncode == 4 and 'RESULT RED' in rr.stdout else 'BROKEN')
+            result.setdefault('expected_red', []).append({
+                'case': name, 'state': state, 'returncode': rr.returncode, 'driver': e2e,
+                'summary': [x for x in rr.stdout.splitlines() if x.startswith(('SUMMARY', 'RESULT'))],
+                'violations': [x for x in rr.stdout.splitlines() if x.startswith('VIOLATION')], 'argv': cmd})
+            continue
+        passed = green if expectation == 'success' else (rr.returncode != 0 and MUTANT_FAILURE in rr.stdout)
+        result['cases'].append({'case': name, 'passed': passed, 'returncode': rr.returncode, 'driver': e2e,
                                 'checks': sum(x.startswith('PASS ') for x in rr.stdout.splitlines()),
                                 'observations': [x for x in rr.stdout.splitlines() if x.startswith('OBS ')],
-                                'expectation': 'success' if success else MUTANT_FAILURE, 'argv': cmd})
+                                'expectation': 'success' if expectation == 'success' else MUTANT_FAILURE,
+                                'argv': cmd})
     assert pins == {str(p): sha(p) for p in files}, 'source changed'
     result['result'] = 'PASS' if all(x['passed'] for x in result['cases']) else 'FAIL'
     result['artifacts'] = {str(p.relative_to(out)): sha(p) for p in out.rglob('*') if p.is_file()}
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
-    print(result['result'], [(x['case'], x['passed'], x['checks']) for x in result['cases']])
+    print(result['result'], [(x['case'], x['passed'], x['checks']) for x in result['cases']],
+          [(x['case'], x['state'], x['summary']) for x in result.get('expected_red', [])])
     return result['result'] != 'PASS'
 
 

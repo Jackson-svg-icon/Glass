@@ -71,3 +71,10 @@ Added before the standard-only primary change (coordinator ruling B, 2026-11-17 
   for linear candidates, :1101-1111). Its pages then hold the backend's chosen image layout, while the kernel's standard primary is
   linear rows of agxw_alloc_pitch (km/AppleAgxWddmMemory.c:15136-15149). The workflow records, per shape, whether the created texture
   asked for a linear layout.
+- R25 EXPECTED RED, case only (coordinator ruling 2026-11-17 23:20; the user-mode fix waits for the driver reviewer's verdict).
+  Every standard primary the create path makes must have asked the backend for a linear image, accepted only offset 0 and rows of
+  agxw_alloc_pitch(width, flags), and handed the kernel a 64 KiB-rounded pitch × height allocation in a kernel standard format. Every
+  primary it cannot make so (backend rows padded, no linear image, non-standard format) must fail closed: an error, no resource, and
+  the runtime allocation retired. With an exact backend, every BGRA/BGRX primary must be created. Workflow:
+  run-create.py variant standard-linear (create-linear-e2e.c), recorded RED/GREEN and not gating. Red at a37d8b7+: 27 of 27 cases
+  violate (created without linear export).

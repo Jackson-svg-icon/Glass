@@ -26,7 +26,13 @@ static HRESULT allocate_effect(HANDLE h, D3DDDICB_ALLOCATE *a)
     return S_OK;
 }
 static HRESULT deallocate_effect(HANDLE h, D3DDDICB_DEALLOCATE *a) { (void)h; (void)a; return S_OK; }
-static void tritonDeallocateRuntimeResource(PTRITON_DEVICE d, HANDLE h, UINT a) { (void)d; (void)h; (void)a; }
+static unsigned runtime_deallocations;
+static void tritonDeallocateRuntimeResource(PTRITON_DEVICE d, HANDLE h, UINT a) { (void)d; (void)h; (void)a; runtime_deallocations++; }
+/* Backend behaviour for linear images (create-linear-e2e.c varies these; create-e2e.c keeps the defaults):
+ * backend_linear 0 = the backend cannot give a linear image even when asked; backend_pitch_pad adds bytes to
+ * each linear row, as a backend whose row alignment differs from the contract's would. */
+static int backend_linear = 1;
+static unsigned backend_pitch_pad;
 
 static ID3D11Texture2D *new_texture(const D3D11_TEXTURE2D_DESC *x)
 {
@@ -50,9 +56,10 @@ static BOOL tritonMeasureTextureObject(PTRITON_DEVICE d, ID3D11Texture2D *t, uin
                                        TRITON_VK_SUBRESOURCE_LAYOUT *l)
 {
     (void)d;
-    uint64_t bytes = (uint64_t)t->width * 4u * t->height;
+    uint64_t row = t->linear && backend_linear ? (uint64_t)t->width * 4u + backend_pitch_pad : 0u;
+    uint64_t bytes = row ? row * t->height : (uint64_t)t->width * 4u * t->height;
     *size = bytes;
-    *l = (TRITON_VK_SUBRESOURCE_LAYOUT){.size = bytes, .rowPitch = t->linear ? (uint64_t)t->width * 4u : 0u};
+    *l = (TRITON_VK_SUBRESOURCE_LAYOUT){.size = bytes, .rowPitch = row};
     return TRUE;
 }
 static BOOL tritonMeasureExternalTexture(PTRITON_DEVICE d, const D3D11_TEXTURE2D_DESC *x, uint64_t *size,
