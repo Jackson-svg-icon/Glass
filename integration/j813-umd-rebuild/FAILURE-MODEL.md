@@ -57,3 +57,17 @@ Added before writing the Mesa rebuild (after the UMD and DXVK results):
   directory must sit at the reference's depth under the source tree, or bytes differ for a path reason only.
 - R22 A link-time search over a 54 MB file is slow and a wide window invites a false sense of coverage. Search only windows the
   records justify (Mesa commit time to the package commit that names the DLL), and state the window searched.
+
+Added before the standard-only primary change (coordinator ruling B, 2026-11-17 23:15), case first:
+
+- R23 After the change (scanout_candidate false, umd/compat/tritonResource.c:1059), the user-mode driver must request no allocation
+  with AGXW_ALLOC_DIRECT_SCANOUT or AGXW_ALLOC_NO_CPU_MAP. That covers every CreateResource shape, with and without the runtime-device
+  bridge, both in its own pfnAllocateCb requests and in the flags it hands the bridge to set. Mutant: the unchanged source (ff94438's
+  tritonResource.c) must set them for the flip-buffer shape. Workflow: integration/j813-primary-runtime/run-create.py. Outside this
+  case, and left unchanged by ruling: the allocation-pair probe (tritonResource.c:759-795, :1797-1798), which runs only in
+  aurora-allocpair-probe.exe with AURORA_ALLOC_PAIR_PROBE=1, still requests one direct 257x129 allocation; dwm.exe cannot match its
+  image-name check.
+- R24 Observed, not gated: after the change a flip buffer is created without TRITON_D3D11_MISC_LINEAR_EXPORT (that flag is added only
+  for linear candidates, :1101-1111). Its pages then hold the backend's chosen image layout, while the kernel's standard primary is
+  linear rows of agxw_alloc_pitch (km/AppleAgxWddmMemory.c:15136-15149). The workflow records, per shape, whether the created texture
+  asked for a linear layout.
