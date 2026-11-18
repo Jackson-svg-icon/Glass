@@ -85,3 +85,15 @@ Added before the standard-only primary change (coordinator ruling B, 2026-11-17 
   0005/0007). Red: 30 of 30.
   Fixed by the user-mode half of ruling PM16 (tritonStandardPrimaryLayout and the primary branch of tritonCreateAliasedTexture2D):
   green, 30 checks (9 created, 21 failed closed); now gating, with a37d8b7's source kept as its red mutant.
+
+Added before the timestamp case (coordinator, 2026-11-17 23:35; case only, no driver change):
+
+- R27 The answer about Mesa's timestamp is wrong because it was read, not run: the unit Mesa expects from AGXW_ESC_GET_TIME, what
+  it does with the value, and what each consumer returns when the escape answers at 1 GHz, at 24 MHz, or fails. Workflow:
+  integration/j813-umd-timestamps/run.py compiles the real Mesa bodies (d3dkmt_escape, d3dkmt_get_time, agx_get_gpu_timestamp,
+  agx_init_timestamps, agx_gpu_timestamp_to_ns, hk_get_timestamp, Gallium agx_get_timestamp) from both the boot-153 Mesa (ad6e0e20)
+  and the ship Mesa (1c230cc) against a model escape, and records each consumer's return in each scenario. Ways it could mislead:
+  extracting a different body than the one compiled into vulkan_asahi (checked: the extracted file blobs are the committed ones, and
+  Gallium is recorded as not built into the Windows ICD); a model escape that does not follow the escape ABI (it uses the real
+  agxw_escape_header and AGXW_GET_TIME_SIZE from the matching AuroraSilicon contract); a scenario that passes because nothing was
+  read (each scenario checks the exact value).
