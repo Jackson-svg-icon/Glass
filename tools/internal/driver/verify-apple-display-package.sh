@@ -47,14 +47,17 @@ done
 
 check_inf() {
     local inf=$1
-    grep -Eq '^[[:space:]]*DriverVer[[:space:]]*=[[:space:]]*08/12/2026,0\.5\.6\.0[[:space:]]*$' "$inf" || {
-        print -u2 "$inf does not carry the ADST-v4/DCPEP DriverVer 08/12/2026,0.5.6.0"; exit 3
+    grep -Eq '^[[:space:]]*DriverVer[[:space:]]*=[[:space:]]*11/09/2026,0\.8\.1\.0[[:space:]]*$' "$inf" || {
+        print -u2 "$inf does not carry the J813-owner DriverVer 11/09/2026,0.8.1.0"; exit 3
     }
     grep -Eiq '^[[:space:]]*CatalogFile[[:space:]]*=[[:space:]]*AppleDisplay\.cat[[:space:]]*$' "$inf" || {
         print -u2 "$inf does not name AppleDisplay.cat"; exit 3
     }
     grep -Fq 'ACPI\NTAS0070' "$inf" || {
         print -u2 "$inf does not bind ACPI\\NTAS0070"; exit 3
+    }
+    grep -Fq 'ACPI\AURA8180' "$inf" || {
+        print -u2 "$inf does not bind ACPI\\AURA8180 (J813 DCP)"; exit 3
     }
     grep -Eiq '^[[:space:]]*Class[[:space:]]*=[[:space:]]*Display[[:space:]]*$' "$inf" || {
         print -u2 "$inf is not Class=Display"; exit 3

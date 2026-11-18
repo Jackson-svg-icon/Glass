@@ -542,7 +542,19 @@ def report(record: dict[str, int], provenance: str = "") -> int:
                 f"{status_text(native)}; legacy NOTSPECIFIED fallback = "
                 f"{status_text(fallback)}"
             )
-            if native != 0 and fallback == 0:
+            not_attempted = native == -1073741637  # 0xC00000BB
+            if not_attempted and fallback == 0:
+                print(
+                    "      -> J813 display-only path (AppleDisplay 0.7.1.0+): "
+                    "only the KMDOD sample shape was published, and dxgkrnl "
+                    "accepted it."
+                )
+            elif not_attempted:
+                print(
+                    "      -> J813 display-only path: dxgkrnl rejected the "
+                    "KMDOD sample shape too (J813 failure model item 48)."
+                )
+            elif native != 0 and fallback == 0:
                 print(
                     "      -> dxgkrnl accepts the sample shape and rejects "
                     "our exact rationals: the 120 Hz signal representation "

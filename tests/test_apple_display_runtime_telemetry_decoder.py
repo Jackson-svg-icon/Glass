@@ -195,6 +195,18 @@ class RuntimeTelemetryDecoder(unittest.TestCase):
         self.assertIn("0xC01E030A", text)
         self.assertIn("accepts the sample shape and rejects", text)
 
+    def test_j813_display_only_shape_is_named(self) -> None:
+        # 0.7.1.0 on the J813 publishes only the KMDOD sample shape and records
+        # the explicit slot as not attempted (STATUS_NOT_SUPPORTED).
+        rejected = packed_record(
+            sampled=S["DMM"],
+            enum_cofunc_calls=1,
+            target_native_add_status=-1073741637,  # 0xC00000BB
+            target_fallback_add_status=-1071774966,  # 0xC01E030A
+        )
+        _code, text = run_report(decoder.decode(rejected))
+        self.assertIn("rejected the KMDOD sample shape too", text)
+
     def test_target_assign_step_points_at_monitor_cofunctionality(self) -> None:
         blob = packed_record(
             sampled=S["DMM"],
