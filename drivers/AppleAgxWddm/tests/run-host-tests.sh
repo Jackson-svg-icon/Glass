@@ -116,14 +116,15 @@ else
     out=$(mktemp -d "${TMPDIR:-/tmp}/apple-agx-wddm-tests.XXXXXX")
     keep=0
 fi
-finished=0
+finish_reached=0
 cleanup() {
     status=$?
     if [ "$keep" = 0 ]; then rm -rf "$out"; fi
-    # /bin/sh on macOS (bash 3.2) leaves $? at 0 when a syntax error ends the
-    # script under an EXIT trap: a run that never reached finish() must not
-    # exit 0 (result.json still says "incomplete").
-    if [ "$finished" != 1 ] && [ "$status" = 0 ]; then exit 1; fi
+    # /bin/sh on macOS (bash 3.2) leaves $? at 0 when a syntax error, an
+    # unbound variable or a failed ${x:?} ends the script under an EXIT trap:
+    # a run that never reached finish() must not exit 0 (result.json still
+    # says "incomplete").
+    if [ "$finish_reached" != 1 ] && [ "$status" = 0 ]; then exit 1; fi
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' HUP INT TERM
@@ -148,7 +149,7 @@ finish() {
     # Without its python3 the verdict cannot be computed: record the failure plainly.
     if [ -z "$python_bin" ] || [ ! -x "$python_bin" ]; then
         printf '{"result": "FAILED", "error": "%s"}\n' "${1:-no python3 for the verdict}" > "$out/result.json"
-        finished=1
+        finish_reached=1
         exit 1
     fi
     set +e
@@ -251,7 +252,7 @@ for f in failures:
 sys.exit(0 if result == "PASS" else 1)
 EOF
     status=$?
-    finished=1
+    finish_reached=1
     exit "$status"
 }
 
