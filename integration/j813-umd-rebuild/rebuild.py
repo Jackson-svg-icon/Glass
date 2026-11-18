@@ -7,7 +7,9 @@ Builds, each from a `git archive` export into --out (never from a working tree):
   B-ce611b1  calibration: must reproduce the preserved umd-final-01 build (d2939efc...).
   D-ff94438  calibration: must reproduce the preserved native-01 build (06cec3d2...).
   A-729a30c  the boot-140/153 identity: link-time search for 4a5fb596..., then a linker-made copy.
-  C-tip      the branch tip (ff94438's UMD with 0240a506's contract files): the line to ship.
+  C-tip      the branch tip (ff94438's UMD with 0240a506's contract files): the line to ship;
+             its objects are compared with A's and D's, and every differing object is recompiled
+             from both trees with function/data sections for a layout-independent function diff.
 
 umd/build-macos.sh and gpu/dxvk-port/build-d3d11-windows.sh run unchanged. Two inputs that are not
 source are set explicitly and recorded: the source root seen by `__FILE__` (the compiler wrapper adds
@@ -164,9 +166,25 @@ def is_pe(path):
 
 # --- object and function comparison ------------------------------------------------------------
 
-def disassembly_by_symbol(obj):
+def section_bytes(obj, section):
+    out = subprocess.check_output([str(OBJDUMP), '-s', '-j', section, str(obj)], text=True)
+    data = bytearray()
+    for line in out.splitlines():
+        m = re.match(r'^ ([0-9a-f]{4,}) ((?:[0-9a-f]{2,8} ?){1,4})', line)
+        if m:
+            data += bytes.fromhex(m.group(2).replace(' ', ''))
+    return bytes(data)
+
+
+def disassembly_by_symbol(obj, resolve_rdata=False):
+    """Per-function disassembly with layout noise removed. With resolve_rdata, an immediate that
+    addresses the object's .rdata (a PAGEOFFSET relocation against .rdata, section below 4 KiB so
+    the adrp page addend is 0) is replaced by the constant bytes it reads, so a constant that only
+    moved compares equal and a constant that changed does not."""
     text = subprocess.check_output([str(OBJDUMP), '-d', '-r', '--no-show-raw-insn',
                                     '--no-leading-addr', str(obj)], text=True)
+    rdata = section_bytes(obj, '.rdata') if resolve_rdata else b''
+    rdata_ok = resolve_rdata and len(rdata) < 4096
     functions, name, body = {}, None, []
     for line in text.splitlines():
         m = re.match(r'^<(.+)>:$', line.strip()) or re.match(r'^[0-9a-f]+ <(.+)>:$', line.strip())
@@ -175,14 +193,78 @@ def disassembly_by_symbol(obj):
                 functions[name] = '\n'.join(body)
             name, body = m.group(1), []
             continue
-        if name is None or not line.strip():
+        if name is None or not line.strip() or line.startswith('Disassembly of section'):
             continue
         line = re.sub(r'^\s*[0-9a-f]+:\s+(IMAGE_REL_)', r'\1', line)   # relocation offsets shift
         line = re.sub(r'0x[0-9a-f]+ <', '<', line)                     # absolute branch targets shift
+        if line.strip().startswith('IMAGE_REL_') and body:
+            # The instruction before a relocation carries only a placeholder target in an object
+            # (adrp/bl print a meaningless "<sym+off>"); the relocation line names the real one.
+            body[-1] = re.sub(r'<[^>]*>', '<reloc>', body[-1])
+            r = re.match(r'IMAGE_REL_ARM64_PAGEOFFSET_12[AL]\s+\.rdata$', line.strip())
+            imm = re.search(r'#0x([0-9a-f]+)', body[-1])
+            if rdata_ok and r and imm:
+                off = int(imm.group(1), 16)
+                width = {'q': 16, 'd': 8, 'x': 8, 's': 4, 'w': 4}.get(
+                    body[-1].split()[1][0], 16) if body[-1].startswith('ldr') else 16
+                body[-1] = body[-1].replace(imm.group(0), '=' + rdata[off:off + width].hex())
         body.append(line.strip())
     if name:
         functions[name] = '\n'.join(body)
     return functions
+
+
+ANALYSIS_ROOT = '/aurora-analysis-root'
+
+
+def analysis_object(build_dir, name, dest):
+    """Recompile one object of a build with its recorded argv, plus -ffunction-sections and
+    -fdata-sections and one neutral __FILE__ root, so that a function's code no longer depends on
+    where its neighbours or its string constants landed. Comparison only; never linked."""
+    for p in sorted((build_dir / 'deps').glob('*.json')):
+        a = json.loads(p.read_text())
+        if '-c' in a and a[a.index('-o') + 1].endswith('/obj/' + name):
+            break
+    else:
+        raise ValueError(f'no recorded compile for {name} in {build_dir}')
+    i = a.index('-MF')
+    del a[i:i + 2]
+    a.remove('-MD')
+    a = [f"-fmacro-prefix-map={x.split('=')[1]}={ANALYSIS_ROOT}" if x.startswith('-fmacro-prefix-map=')
+         else x for x in a]
+    a[a.index('-o') + 1] = str(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(CLANG), *a, '-ffunction-sections', '-fdata-sections'], check=True)
+    return dest
+
+
+def constant_sections(obj):
+    """Multiset of read-only data section contents (names vary; contents identify constants)."""
+    out = subprocess.check_output([str(OBJDUMP), '-s', str(obj)], text=True)
+    found, name, rows = [], None, []
+    for line in out.splitlines() + ['Contents of section <end>:']:
+        m = re.match(r'^Contents of section (\S+):', line)
+        if m:
+            if name and name.startswith('.rdata'):
+                found.append(hashlib.sha256('\n'.join(r[5:] for r in rows).encode()).hexdigest())
+            name, rows = m.group(1), []
+        elif name:
+            rows.append(line)
+    return sorted(found)
+
+
+def analyse_difference(build_a, build_b, name, dest):
+    oa = analysis_object(build_a, name, dest / 'a' / name)
+    ob = analysis_object(build_b, name, dest / 'b' / name)
+    fa, fb = disassembly_by_symbol(oa, True), disassembly_by_symbol(ob, True)
+    ca, cb = constant_sections(oa), constant_sections(ob)
+    return {'identical_object': sha(oa) == sha(ob),
+            'functions_code_changed': sorted(k for k in set(fa) & set(fb) if fa[k] != fb[k]),
+            'functions_added': sorted(set(fa) - set(fb)),
+            'functions_removed': sorted(set(fb) - set(fa)),
+            'functions_same_code': len([k for k in set(fa) & set(fb) if fa[k] == fb[k]]),
+            'constants_only_in_first': len([h for h in ca if h not in cb]),
+            'constants_only_in_second': len([h for h in cb if h not in ca])}
 
 
 def section_digests(obj):
@@ -423,6 +505,12 @@ def main():
     if c['returncode'] == 0:
         c['objects_vs'] = {k: compare_objects(Path(c['objects']), Path(builds[k]['objects']))
                            for k in ('A-729a30c', 'D-ff94438') if builds[k]['returncode'] == 0}
+        # Function by function, independent of layout: each differing object recompiled from both
+        # trees with function/data sections and one __FILE__ root (comparison only).
+        for k, v in c['objects_vs'].items():
+            for name in v['different']:
+                v['different'][name]['isolated'] = analyse_difference(
+                    out / 'C-tip', out / k, name, out / 'analysis' / f'C-tip-vs-{k}')
         c['compiled_input_tree_vs_ff94438'] = {
             p: {'tip': c['trees'][p], 'ff94438': builds['D-ff94438']['trees'][p]} for p in UMD_DIRS}
 
