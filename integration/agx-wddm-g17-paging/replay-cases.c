@@ -1136,6 +1136,7 @@ static uint32_t compute_command(UCHAR *cmd, uint16_t type, uint16_t vdm, uint16_
 static void compute_routing(void)
 {
     static UCHAR cmd[8u + 128u];
+    static struct agxw_submit_private_v5 priv5;
     struct client c;
     UINT64 *root;
     BOOLEAN arm = TRUE;
@@ -1153,7 +1154,19 @@ static void compute_routing(void)
     ExAcquirePushLockExclusive(&adapter->DeviceLock);
     sr = AgxwG17RenderSetRootLocked(adapter, c.vm, (uint64_t)(ULONG_PTR)root);
     n = compute_command(cmd, NTASI_KMD_UAPI_CMD_COMPUTE, 0xffffu, 0xffffu);
-    s1 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, NULL, 0u, 0x7001u, &arm);
+    /* Call 1 carries a minimal VALID private of the version this adapter expects: v5, no ranges, no flags (the
+     * adapter has no primary-write contract, so AgxwPrimaryWritesAcquireLocked returns success with no set).
+     * Production never passes NULL (AgxwSubmitCommandVirtual validates the private first). Calls 2-4 keep
+     * NULL/0: the header, barrier and type checks refuse them before the private is read. */
+    RtlZeroMemory(&priv5, sizeof(priv5));
+    priv5.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V5;
+    priv5.base.struct_size = (uint32_t)sizeof(priv5);
+    check(agxw_profile_submit_private_validate(AgxwHardwareProfile(adapter), &priv5.base,
+                                               (uint32_t)sizeof(priv5)) == 0 &&
+              !adapter->G17PrimaryWriteContract,
+          "call 1's private: a valid v5 for this adapter (no primary-write contract)");
+    s1 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, &priv5.base,
+                                   (uint32_t)sizeof(priv5), 0x7001u, &arm);
     n = compute_command(cmd, NTASI_KMD_UAPI_CMD_COMPUTE, 1u, 0xffffu);
     s2 = AgxwG17RenderSubmitLocked(adapter, (PAGXW_CONTEXT)c.context, c.vm, cmd, n, NULL, 0u, 0x7002u, &arm);
     n = compute_command(cmd, 2u, 0xffffu, 0xffffu);
@@ -1163,6 +1176,29 @@ static void compute_routing(void)
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
     kx_pump();
+    /* What each call returned and what the journal recorded (notes, not checks). */
+    note_hex("s1 (compute first, v5 private) status", (uint32_t)s1);
+    note_hex("s2 status", (uint32_t)s2);
+    note_hex("s3 status", (uint32_t)s3);
+    note_hex("s4 status", (uint32_t)s4);
+    {
+        const struct agxw_g17_ddi_journal *jj = journal();
+        for (uint32_t seq = since; jj != NULL && seq < jj->total; seq++)
+            for (uint32_t i = 0; i < AGXW_G17_DDI_JOURNAL_ENTRIES; i++)
+                if (jj->entries[i].seq == seq) {
+                    kx_say("  journal ddi=");
+                    kx_dec(jj->entries[i].ddi);
+                    kx_say(" reason=");
+                    kx_dec(jj->entries[i].reason);
+                    kx_say(" status=0x");
+                    kx_hex((uint32_t)jj->entries[i].status, 8);
+                    kx_say(" where=0x");
+                    kx_hex(jj->entries[i].where, 8);
+                    kx_say(" detail=0x");
+                    kx_hex(jj->entries[i].detail, 16);
+                    kx_say("\n");
+                }
+    }
     check(sr == STATUS_SUCCESS, "the device's root published (SetRootPageTable)");
     check(s1 == STATUS_NOT_SUPPORTED, "a compute before any render: STATUS_NOT_SUPPORTED (F71)");
     e = entry_after(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_NO_RENDER, since);
