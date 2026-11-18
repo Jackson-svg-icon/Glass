@@ -2,7 +2,11 @@
 """The unified (AURA8171) driver's offline regression set: every workflow that gates a build of this branch.
 
 usage: regression-set.py <prefix> [name ...]
-Writes build/<prefix>/<name>/ (+ .stdout) and build/<prefix>/regression.json in this checkout. Offline only:
+Writes build/<prefix>/<name>/ (+ .stdout) and build/<prefix>/regression.json in this checkout, and EXITS NON-ZERO
+unless every workflow passed its gate. A gate is read from the exit status AND regression.json: a workflow passes
+when it exited 0 with PASS (or, for one with a named expected failure, its baseline holds) AND it ran at least one
+case or check; a workflow that ran nothing fails the run (coordinator's ruling, 2026-11-18;
+regression-set-selftest.py shows the runner failing). Offline only:
 compiles and runs models (and the paging workflow's bare-metal replay under qemu); touches nothing outside build/.
 
 The set:
@@ -138,12 +142,48 @@ def counts(d):
     return {"result": None}
 
 
+def work_count(d):
+    """How much a workflow ran: its cases, else its checks (cases may be a word such as "all"), else the counts the
+    older workflows report (scanout-verify's primary cases, the native build's inputs, present-recopy's cases passing
+    on the code, embedded-owner's nested workflow checks, no-producer's case checks). 0 means it ran nothing."""
+    for fn in ("result.json", "summary.json"):
+        p = d / fn
+        if not p.exists():
+            continue
+        try:
+            j = json.loads(p.read_text())
+        except Exception:
+            return 0
+        for k in ("cases", "checks", "primary_cases", "input_count", "cases_passing_on_code"):
+            v = j.get(k)
+            n = len(v) if isinstance(v, (list, dict)) else v if isinstance(v, int) else 0
+            if n > 0:
+                return n
+        nested = j.get("workflow")
+        if isinstance(nested, dict) and isinstance(nested.get("checks"), int) and nested["checks"] > 0:
+            return nested["checks"]
+        cc = j.get("case_checks")
+        if isinstance(cc, dict) and sum(v for v in cc.values() if isinstance(v, int)) > 0:
+            return sum(v for v in cc.values() if isinstance(v, int))
+        return 0
+    return 0
+
+
+def gate(c):
+    """A workflow passes its gate: its expected-failure baseline holds, or it exited 0 with PASS; and it ran work."""
+    if c.get("work", 0) <= 0:
+        return False
+    if c.get("gate") == "baseline":
+        return bool(c.get("gate_holds"))
+    return c["returncode"] == 0 and str(c.get("result")).upper() in ("PASS", "PASSED")
+
+
 def run(name, cmd, out):
     t = time.time()
     with open(out / (name + ".stdout"), "wb") as f:
         rc = subprocess.run([str(c) for c in cmd], cwd=W, stdout=f, stderr=subprocess.STDOUT).returncode
     c = counts(out / name)
-    c.update(returncode=rc, seconds=round(time.time() - t, 1))
+    c.update(returncode=rc, seconds=round(time.time() - t, 1), work=work_count(out / name))
     if name in EXPECTED_FAILURES:
         holds, why = baseline_gate(name, out / name)
         c.update(gate="baseline", gate_holds=holds, gate_detail=why,
@@ -164,17 +204,18 @@ def main():
     with cf.ThreadPoolExecutor(max_workers=4) as ex:
         for name, c in ex.map(lambda n: run(n, table[n], out), names):
             results[name] = c
-    ok = sum(1 for c in results.values()
-             if (c.get("gate") == "baseline" and c.get("gate_holds")) or
-             (c.get("gate") != "baseline" and c["returncode"] == 0 and
-              str(c.get("result")).upper() in ("PASS", "PASSED")))
+    for c in results.values():
+        c["gate_passed"] = gate(c)
+    ok = sum(1 for c in results.values() if c["gate_passed"])
     summary = {"prefix": prefix, "commit": commit, "tree_clean_at_start": clean, "workflows": len(results),
                "passing": ok, "results": results}
     (out / "regression.json").write_text(json.dumps(summary, indent=1) + "\n")
     for n, c in results.items():
         print(n, json.dumps(c))
     print(f"REGRESSION {ok}/{len(results)} pass -> {out / 'regression.json'}")
+    # The gate is read from this exit status AND regression.json: non-zero unless every workflow passed its gate.
+    return 0 if results and ok == len(results) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
