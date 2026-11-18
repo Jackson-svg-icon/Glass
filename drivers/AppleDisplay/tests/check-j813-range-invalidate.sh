@@ -247,11 +247,26 @@ bad = (0x3a5200000).to_bytes(8, "little")
 sys.exit(1 if bad in b or (0x3a5200000).to_bytes(5, "little") in b else 0)' "$sys" ||
     fail ".sys contains the uart0 base"
 LC_ALL=C grep -q -a 'J\x00?8\x00?1\x00?3' "$sys" || true
+# The last test of step 5. Its failure is the named stale one (5e835ee compiled
+# the switch out; REPAIR-20261118.md): it is recorded, the receipt below is
+# still written with it, and the run then fails with it (coordinator's ruling).
+named_failure=
 python3 -I -c '
 import sys
 b = open(sys.argv[1], "rb").read()
 sys.exit(0 if "J813DcpBurstEnable".encode("utf-16-le") in b else 1)' "$sys" ||
-    fail ".sys lacks the burst switch name (experiment build expected)"
+    named_failure=".sys lacks the burst switch name (experiment build expected)"
+if [ -n "$named_failure" ]; then
+    verdict=FAILED
+    burst_switch=false
+    failure_line="\"failure\": \"$named_failure\",
+ "
+else
+    verdict=PASS
+    burst_switch=true
+    failure_line=
+fi
+receipt_result=$verdict
 
 # 6. Receipt.
 h() { shasum -a 256 "$1" | cut -d' ' -f1; }
@@ -277,10 +292,25 @@ cat >"$out/RECEIPT.json" <<EOF
  "sys_sha256": "$(h "$sys")",
  "sys_has_hvlog": false,
  "sys_has_uart0_base": false,
- "sys_has_burst_switch": true,
- "result": "PASS"
+ "sys_has_burst_switch": $burst_switch,
+ ${failure_line}"result": "$receipt_result"
 }
 EOF
 python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$out/RECEIPT.json" || fail "receipt JSON"
+# The receipt must say what the run decided. The verdict is taken from
+# named_failure alone, not from the variables that filled the receipt.
+[ -n "$named_failure" ] && expected=FAILED || expected=PASS
+python3 -I -c '
+import json, sys
+r = json.load(open(sys.argv[1]))
+want = sys.argv[2]
+ok = (r.get("result") == want and r.get("sys_has_burst_switch") is (want == "PASS") and
+      ("failure" in r) == (want != "PASS"))
+sys.exit(0 if ok else 1)' "$out/RECEIPT.json" "$expected" ||
+    fail "the receipt contradicts the run's verdict ($expected)"
+if [ -n "$named_failure" ]; then
+    echo "receipt (FAILED, the named failure inside): $out/RECEIPT.json"
+    fail "$named_failure"
+fi
 cp "$out/RECEIPT.json" "$out/result.json"
 echo "PASS: receipt $out/RECEIPT.json"
