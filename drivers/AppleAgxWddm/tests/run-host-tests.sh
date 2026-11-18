@@ -9,21 +9,265 @@
 # ASan/UBSan when clang is available.
 #
 # tests/run-platform-host-tests.sh picks this up automatically by glob.
+#
+# usage: run-host-tests.sh [--out DIR] [--tree DIR] [--m1n1-git DIR]
+#   --out DIR       the run's own output folder; it must be absent or empty. It
+#                   keeps the input read from git, every binary, every log and
+#                   result.json. Without it the run uses a fresh temporary
+#                   folder and deletes it at exit.
+#   --tree DIR      the source tree to test: a checkout or an export holding
+#                   drivers/ (default: the tree this script is in). Every
+#                   source, suite and safety-check script comes from it.
+#   --m1n1-git DIR  the local m1n1 git repository the ABI header is read from
+#                   (default: $AURORA_M1N1_ROOT, else the repository's sibling
+#                   ../m1n1). Only its object store is read: the branch it has
+#                   checked out does not matter. Nothing is fetched.
+#
+# Exit 0 only when every declared suite and check ran and passed (result.json
+# "PASS"). A missing input is a failure ("cannot run: input missing"), never a
+# skip. See REPAIR-20261118.md.
 
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-out=$(mktemp -d "${TMPDIR:-/tmp}/apple-agx-wddm-tests.XXXXXX")
-trap 'rm -rf "$out"' EXIT HUP INT TERM
+# gpu_backing_pool_abi.h as m1n1 3b04bd5 introduced it (2026-08-14 16:56:59),
+# 2m45s before 21f54f6 added AgxwBackingPoolParityTests.c against it. Every later
+# version of the file differs only in comments, whitespace and the copyright line.
+M1N1_ABI_COMMIT=3b04bd5434affc34d97bdef931710021b913080b
+M1N1_ABI_PATH=src/gpu_backing_pool_abi.h
+
+# What a complete run is. A run that does less is a failure, not a pass.
+EXPECTED_PLAIN=33
+EXPECTED_SANITIZE=31
+EXPECTED_SAFETY=2
+
+script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+out_arg=
+tree_arg=
+m1n1_arg=
+while [ $# -gt 0 ]; do
+    case $1 in
+    --out) out_arg=$2; shift 2 ;;
+    --tree) tree_arg=$2; shift 2 ;;
+    --m1n1-git) m1n1_arg=$2; shift 2 ;;
+    *) echo "usage: $0 [--out DIR] [--tree DIR] [--m1n1-git DIR]" >&2; exit 2 ;;
+    esac
+done
+
+if [ -n "$out_arg" ]; then
+    mkdir -p "$out_arg"
+    listing=$(ls -A "$out_arg") # an assignment, so a failing ls stops the run
+    if [ -n "$listing" ]; then
+        echo "FAIL: output folder $out_arg is not empty; a stale result or binary could pass for this run's" >&2
+        exit 1
+    fi
+    out=$(CDPATH= cd -- "$out_arg" && pwd)
+    keep=1
+else
+    out=$(mktemp -d "${TMPDIR:-/tmp}/apple-agx-wddm-tests.XXXXXX")
+    keep=0
+fi
+cleanup() {
+    if [ "$keep" = 0 ]; then rm -rf "$out"; fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' HUP INT TERM
+mkdir "$out/bin" "$out/logs" "$out/inputs"
+: > "$out/suites.tsv"
+started=$(date '+%Y-%m-%d %H:%M:%S %Z')
+
+hdr=
+hdr_blob=
+m1n1_git=${m1n1_arg:-${AURORA_M1N1_ROOT:-$script_root/../../../m1n1}}
+tree=${tree_arg:-$script_root/../..}
+root=$tree/drivers/AppleAgxWddm
+
+# Writes result.json from suites.tsv and judges the run: PASS only with no error,
+# no failed row and every declared count met. Exits with the verdict.
+finish() {
+    finished=$(date '+%Y-%m-%d %H:%M:%S %Z')
+    set +e
+    OUT=$out ERROR=$1 TREE_DIR=$tree ROOT_DIR=$root SCRIPT=$script_root/tests/run-host-tests.sh \
+    SCRIPT_ROOT=$script_root M1N1_GIT=$m1n1_git ABI_COMMIT=$M1N1_ABI_COMMIT ABI_PATH=$M1N1_ABI_PATH \
+    HDR=$hdr HDR_BLOB=$hdr_blob STARTED=$started FINISHED=$finished \
+    EXPECTED="plain=$EXPECTED_PLAIN asan-ubsan=$EXPECTED_SANITIZE safety=$EXPECTED_SAFETY" \
+    python3 - <<'EOF'
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+E = os.environ
+out = Path(E["OUT"])
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+expected = {k: int(v) for k, v in (x.split("=") for x in E["EXPECTED"].split())}
+rows = [l.split("\t") for l in (out / "suites.tsv").read_text().splitlines() if l]
+cases = [{"case": n, "phase": p, "verdict": v, "detail": d} for p, n, v, d in rows]
+ran = {k: sum(1 for c in cases if c["phase"] == k) for k in expected}
+passed = {k: sum(1 for c in cases if c["phase"] == k and c["verdict"] == "PASS") for k in expected}
+failures = ["FAIL %s (%s): %s" % (c["case"], c["phase"], c["detail"]) for c in cases if c["verdict"] != "PASS"]
+error = E["ERROR"] or None
+if not error and not cases:
+    error = "zero suites ran"
+short = ["%s ran %d of %d" % (k, ran[k], expected[k]) for k in expected if ran[k] != expected[k]]
+if not error and short:
+    error = "partial run: " + "; ".join(short)
+result = "PASS" if not error and not failures else "FAILED"
+
+sources = {}
+for argv in sorted((out / "logs").glob("*.argv")):
+    for a in argv.read_text().splitlines():
+        if a.endswith(".c") and Path(a).is_file():
+            sources[os.path.normpath(a)] = sha(a)
+tree = Path(E["TREE_DIR"])
+root = Path(os.path.normpath(E["ROOT_DIR"]))
+digest = hashlib.sha256("".join("%s %s\n" % (os.path.relpath(p, tree), h)
+                                for p, h in sorted(sources.items())).encode()).hexdigest()
+def git(*a):
+    r = subprocess.run(["git", "-C", E["SCRIPT_ROOT"]] + list(a), capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+report = {
+    "result": result,
+    "error": error,
+    "scope": "host: AppleAgxWddm portable cores, %d C suites, %d ASan/UBSan reruns, the kernel-API safety gate; "
+             "no hardware, no WDK" % (expected["plain"], expected["asan-ubsan"]),
+    "started": E["STARTED"], "finished": E["FINISHED"],
+    "tree": os.path.normpath(str(tree)),
+    "tree_note": (tree / "TREE").read_text().strip() if (tree / "TREE").is_file() else None,
+    "harness": E["SCRIPT"], "harness_sha256": sha(E["SCRIPT"]),
+    "harness_blob": subprocess.run(["git", "hash-object", E["SCRIPT"]], capture_output=True,
+                                   text=True).stdout.strip() or None,
+    "harness_commit": git("rev-parse", "HEAD"),
+    "harness_clean": git("status", "--porcelain", "--", E["SCRIPT"]) == "",
+    "inputs": {"gpu_backing_pool_abi.h": {
+        "repo": os.path.normpath(E["M1N1_GIT"]), "commit": E["ABI_COMMIT"], "path": E["ABI_PATH"],
+        "blob": E["HDR_BLOB"] or None, "copy": E["HDR"] or None,
+        "sha256": sha(E["HDR"]) if E["HDR"] and Path(E["HDR"]).is_file() else None}},
+    "expected": expected, "ran": ran, "passed": passed,
+    "cases": cases, "failures": failures,
+    "sources": sources, "sources_digest": digest,
+}
+(out / "result.json").write_text(json.dumps(report, indent=1) + "\n")
+print("apple-agx-wddm host gate: %s (%s)%s" % (
+    result, ", ".join("%s %d/%d" % (k, passed[k], expected[k]) for k in expected),
+    (": " + error) if error else ""))
+for f in failures:
+    print(f)
+sys.exit(0 if result == "PASS" else 1)
+EOF
+    status=$?
+    exit "$status"
+}
+
+input_missing() {
+    echo "FAIL: cannot run: input missing: $1" >&2
+    finish "cannot run: input missing: $1"
+}
+
+record() {
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$out/suites.tsv"
+}
+
+# run_suite <phase> <name> <compiler and arguments...>: builds <name> fresh,
+# runs it, and records PASS only for a clean build and a zero exit.
+run_suite() {
+    phase=$1
+    name=$2
+    shift 2
+    bin=$out/bin/$name
+    rm -f "$bin"
+    printf '%s\n' "$@" > "$out/logs/$name.argv"
+    set +e
+    "$@" -o "$bin" > "$out/logs/$name.build.log" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -ne 0 ] || [ ! -x "$bin" ]; then
+        cat "$out/logs/$name.build.log" >&2
+        echo "FAIL $name: build exit $status" >&2
+        record "$phase" "$name" FAIL "build exit $status"
+        return 0
+    fi
+    set +e
+    "$bin" > "$out/logs/$name.run.log" 2>&1
+    status=$?
+    set -e
+    cat "$out/logs/$name.run.log"
+    if [ "$status" -ne 0 ]; then
+        echo "FAIL $name: exit $status" >&2
+        record "$phase" "$name" FAIL "exit $status"
+    else
+        record "$phase" "$name" PASS ""
+    fi
+}
+
+# run_check <name> <command...>: a kernel-safety check, judged by its exit.
+run_check() {
+    name=$1
+    shift
+    set +e
+    "$@" > "$out/logs/$name.log" 2>&1
+    status=$?
+    set -e
+    cat "$out/logs/$name.log"
+    if [ "$status" -ne 0 ]; then
+        echo "FAIL $name: exit $status" >&2
+        record safety "$name" FAIL "exit $status"
+    else
+        record safety "$name" PASS ""
+    fi
+}
+
+# result.json says "incomplete" until finish() replaces it, so a run that dies
+# part way never leaves a pass behind.
+printf '{"result": "incomplete", "started": "%s"}\n' "$started" > "$out/result.json"
+
+[ -d "$root/core" ] && [ -d "$root/tests" ] ||
+    input_missing "the tree $tree has no drivers/AppleAgxWddm/core and tests"
+tree=$(CDPATH= cd -- "$tree" && pwd)
+root=$tree/drivers/AppleAgxWddm
 
 compiler=${CC:-cc}
+
+# The m1n1 ABI header: from the named commit only, into this run's own folder.
+export GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
+git -C "$m1n1_git" cat-file -e "$M1N1_ABI_COMMIT^{commit}" 2>/dev/null ||
+    input_missing "m1n1 commit $M1N1_ABI_COMMIT is not in the local repository $m1n1_git"
+git -C "$m1n1_git" cat-file -e "$M1N1_ABI_COMMIT:$M1N1_ABI_PATH" 2>/dev/null ||
+    input_missing "$M1N1_ABI_PATH is not at m1n1 $M1N1_ABI_COMMIT in $m1n1_git"
+mkdir -p "$out/inputs/m1n1/src"
+hdr=$out/inputs/m1n1/$M1N1_ABI_PATH
+git -C "$m1n1_git" show "$M1N1_ABI_COMMIT:$M1N1_ABI_PATH" > "$hdr"
+hdr_blob=$(git -C "$m1n1_git" rev-parse "$M1N1_ABI_COMMIT:$M1N1_ABI_PATH")
+[ "$(git hash-object "$hdr")" = "$hdr_blob" ] ||
+    input_missing "$hdr does not hash to blob $hdr_blob"
+# No other copy may be able to stand in for it, and the parity suite must
+# resolve exactly this one.
+shadow=$(find "$root" -name gpu_backing_pool_abi.h) # an assignment: a failing find stops the run
+if [ -n "$shadow" ]; then
+    echo "FAIL: input substituted: the tree carries its own gpu_backing_pool_abi.h" >&2
+    finish "input substituted: the tree carries its own gpu_backing_pool_abi.h"
+fi
+deps=$("$compiler" -std=c11 -I "$root/core" -I "$out/inputs/m1n1/src" -M \
+    "$root/tests/AgxwBackingPoolParityTests.c" 2>&1) || deps=
+case $deps in
+*"$hdr"*) ;;
+*)
+    echo "FAIL: input substituted: the parity suite does not include $hdr" >&2
+    finish "input substituted: the parity suite does not include $hdr"
+    ;;
+esac
+echo "input: $M1N1_ABI_PATH from m1n1 $M1N1_ABI_COMMIT (blob $hdr_blob) -> $hdr"
 
 build_and_run() {
     name=$1
     shift
-    "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -I "$root/core" "$@" -o "$out/$name"
-    "$out/$name"
+    run_suite plain "$name" "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -I "$root/core" "$@"
+}
+
+sanitize_and_run() {
+    name=$1
+    shift
+    run_suite asan-ubsan "$name-sanitize" clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer "$@"
 }
 
 build_and_run agxw-contract \
@@ -34,11 +278,10 @@ build_and_run agxw-backing-pool \
     "$root/core/agxw_backing_pool.c" \
     "$root/tests/AgxwBackingPoolTests.c"
 
-# The m1n1 checkout is a sibling of the repository root.  AURORA_M1N1_ROOT
-# overrides the relative default so the suite also runs from a git worktree
-# nested inside the repo (where ../../.. is not the repo's parent).
+# The m1n1 side of the ABI is the header read above from the named commit, not
+# whatever branch a sibling m1n1 checkout happens to be on.
 build_and_run agxw-backing-pool-parity \
-    -I "${AURORA_M1N1_ROOT:-$root/../../../m1n1}/src" \
+    -I "$out/inputs/m1n1/src" \
     "$root/tests/AgxwBackingPoolParityTests.c"
 
 # The WDDM GET_PARAMS/GET_TIME implementation deliberately reuses the exact
@@ -160,7 +403,10 @@ build_and_run agxw-kernel-policy \
     "$root/core/agxw_kernel_policy.c" \
     "$root/tests/AgxwKernelPolicyTests.c"
 
+# agxw_profile.c calls agxw_submit_private_validate_layout (agxw_contract.c)
+# since df52231, so the VM suite links the contract as the context suite does.
 build_and_run agxw-vm \
+    "$root/core/agxw_contract.c" \
     "$root/core/agxw_vm.c" \
     -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
     "$root/core/agxw_profile.c" \
@@ -270,182 +516,125 @@ build_and_run agxw-tdr-policy \
 # a guard. Then scans our own sources for the legacy pool family, plain
 # MmMapIoSpace (which maps EXECUTABLE on ARM64), and MmMapIoSpaceEx without
 # PAGE_READWRITE|PAGE_NOCACHE.
-python3 "$root/tests/check-kernel-safety.py" --selftest
-python3 "$root/tests/check-kernel-safety.py"
+run_check kernel-safety-selftest python3 "$root/tests/check-kernel-safety.py" --selftest
+run_check kernel-safety python3 "$root/tests/check-kernel-safety.py"
 
 if command -v clang >/dev/null 2>&1; then
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-contract \
         -I "$root/core" \
         "$root/core/agxw_contract.c" \
-        "$root/tests/AgxwContractTests.c" \
-        -o "$out/agxw-contract-sanitize"
-    "$out/agxw-contract-sanitize"
+        "$root/tests/AgxwContractTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-backing-pool \
         -I "$root/core" \
         "$root/core/agxw_backing_pool.c" \
-        "$root/tests/AgxwBackingPoolTests.c" \
-        -o "$out/agxw-backing-pool-sanitize"
-    "$out/agxw-backing-pool-sanitize"
+        "$root/tests/AgxwBackingPoolTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-properties \
         -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
         -I "$root/../AppleAgxGpu/cores/agx-time-core" \
         -I "$root/../AppleAgxGpu/src/portable" \
         "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
         "$root/../AppleAgxGpu/src/portable/agxkmd_t6020_params.c" \
-        "$root/tests/AgxwPropertiesTests.c" \
-        -o "$out/agxw-properties-sanitize"
-    "$out/agxw-properties-sanitize"
+        "$root/tests/AgxwPropertiesTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-clock \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-time-core" \
         "$root/core/agxw_clock.c" \
         "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
-        "$root/tests/AgxwClockTests.c" \
-        -o "$out/agxw-clock-sanitize"
-    "$out/agxw-clock-sanitize"
+        "$root/tests/AgxwClockTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-history \
         -I "$root/core" \
         "$root/core/agxw_history.c" \
-        "$root/tests/AgxwHistoryTests.c" \
-        -o "$out/agxw-history-sanitize"
-    "$out/agxw-history-sanitize"
+        "$root/tests/AgxwHistoryTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-paging \
         -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         "$root/core/agxw_paging.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
-        "$root/tests/AgxwPagingTests.c" \
-        -o "$out/agxw-paging-sanitize"
-    "$out/agxw-paging-sanitize"
+        "$root/tests/AgxwPagingTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-dma-copy \
         -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_dma_copy.c" \
-    "$root/core/agxw_profile.c" \
+        "$root/core/agxw_profile.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
-        "$root/tests/AgxwDmaCopyTests.c" \
-        -o "$out/agxw-dma-copy-sanitize"
-    "$out/agxw-dma-copy-sanitize"
+        "$root/tests/AgxwDmaCopyTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+    sanitize_and_run agxw-cdd-copy \
+        -pthread \
         -I "$root/core" \
         "$root/core/agxw_cdd_copy.c" \
-        "$root/tests/AgxwCddCopyTests.c" \
-        -o "$out/agxw-cdd-copy-sanitize"
-    "$out/agxw-cdd-copy-sanitize"
+        "$root/tests/AgxwCddCopyTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-render \
         -I "$root/core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_render.c" \
-        "$root/tests/AgxwRenderTests.c" \
-        -o "$out/agxw-render-sanitize"
-    "$out/agxw-render-sanitize"
+        "$root/tests/AgxwRenderTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-memory \
         -I "$root/core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_memory.c" \
-        "$root/tests/AgxwMemoryTests.c" \
-        -o "$out/agxw-memory-sanitize"
-    "$out/agxw-memory-sanitize"
+        "$root/tests/AgxwMemoryTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-direct-binding \
         -I "$root/core" \
         "$root/core/agxw_direct_binding.c" \
-        "$root/tests/AgxwDirectBindingTests.c" \
-        -o "$out/agxw-direct-binding-sanitize"
-    "$out/agxw-direct-binding-sanitize"
+        "$root/tests/AgxwDirectBindingTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-submit-resolution \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         "$root/core/agxw_submit_resolution.c" \
-        "$root/tests/AgxwSubmitResolutionTests.c" \
-        -o "$out/agxw-submit-resolution-sanitize"
-    "$out/agxw-submit-resolution-sanitize"
+        "$root/tests/AgxwSubmitResolutionTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-bo-backing \
         -I "$root/../AppleAgxGpu/cores/agx-bo-backing-core" \
         "$root/../AppleAgxGpu/cores/agx-bo-backing-core/agx_bo_backing.c" \
-        "$root/../AppleAgxGpu/cores/agx-bo-backing-core/test_agx_bo_backing.c" \
-        -o "$out/agxw-bo-backing-sanitize"
-    "$out/agxw-bo-backing-sanitize"
+        "$root/../AppleAgxGpu/cores/agx-bo-backing-core/test_agx_bo_backing.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-resources \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-resource-core" \
         -I "$root/../AppleDisplay" \
         "$root/core/agxw_resources.c" \
         "$root/../AppleAgxGpu/cores/agx-resource-core/agx_resource.c" \
         "$root/../AppleDisplay/AppleDisplayDcpResourceCore.c" \
-        "$root/tests/AgxwResourcesTests.c" \
-        -o "$out/agxw-resources-sanitize"
-    "$out/agxw-resources-sanitize"
+        "$root/tests/AgxwResourcesTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-hardware \
         -I "$root/core" \
         "$root/core/agxw_hardware.c" \
-        "$root/tests/AgxwHardwareTests.c" \
-        -o "$out/agxw-hardware-sanitize"
-    "$out/agxw-hardware-sanitize"
+        "$root/tests/AgxwHardwareTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion \
-        -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-lifecycle \
         -I "$root/core" \
         "$root/core/agxw_lifecycle.c" \
-        "$root/tests/AgxwLifecycleTests.c" \
-        -o "$out/agxw-lifecycle-sanitize"
-    "$out/agxw-lifecycle-sanitize"
+        "$root/tests/AgxwLifecycleTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-firmware \
         -I "$root/core" \
         "$root/core/agxw_firmware.c" \
-        "$root/tests/AgxwFirmwareTests.c" \
-        -o "$out/agxw-firmware-sanitize"
-    "$out/agxw-firmware-sanitize"
+        "$root/tests/AgxwFirmwareTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-context0 \
         -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         "$root/core/agxw_context0.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
-        "$root/tests/AgxwContext0Tests.c" \
-        -o "$out/agxw-context0-sanitize"
-    "$out/agxw-context0-sanitize"
+        "$root/tests/AgxwContext0Tests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-kernel-uat \
         -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         "$root/core/agxw_kernel_uat.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
-        "$root/tests/AgxwKernelUatTests.c" \
-        -o "$out/agxw-kernel-uat-sanitize"
-    "$out/agxw-kernel-uat-sanitize"
+        "$root/tests/AgxwKernelUatTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-kernel-policy \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         -I "$root/../AppleAgxGpu/cores/agx-initdata-core" \
@@ -453,37 +642,29 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/../AppleAgxGpu/cores/agx-rtkit-transport-core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
         "$root/core/agxw_kernel_policy.c" \
-        "$root/tests/AgxwKernelPolicyTests.c" \
-        -o "$out/agxw-kernel-policy-sanitize"
-    "$out/agxw-kernel-policy-sanitize"
+        "$root/tests/AgxwKernelPolicyTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-vm \
         -I "$root/core" \
+        "$root/core/agxw_contract.c" \
         "$root/core/agxw_vm.c" \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-    "$root/core/agxw_profile.c" \
-        "$root/tests/AgxwVmTests.c" \
-        -o "$out/agxw-vm-sanitize"
-    "$out/agxw-vm-sanitize"
+        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        "$root/core/agxw_profile.c" \
+        "$root/tests/AgxwVmTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-context \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
         "$root/core/agxw_contract.c" \
         "$root/core/agxw_vm.c" \
-    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
-    "$root/core/agxw_profile.c" \
+        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        "$root/core/agxw_profile.c" \
         "$root/core/agxw_context.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
-        "$root/tests/AgxwContextTests.c" \
-        -o "$out/agxw-context-sanitize"
-    "$out/agxw-context-sanitize"
+        "$root/tests/AgxwContextTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-queue \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
         "$root/core/agxw_queue.c" \
@@ -494,12 +675,9 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue_backing.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_buffer_backing.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
-        "$root/tests/AgxwQueueTests.c" \
-        -o "$out/agxw-queue-sanitize"
-    "$out/agxw-queue-sanitize"
+        "$root/tests/AgxwQueueTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-submit \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
         "$root/core/agxw_contract.c" \
@@ -514,12 +692,9 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_ring.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
-        "$root/tests/AgxwSubmitTests.c" \
-        -o "$out/agxw-submit-sanitize"
-    "$out/agxw-submit-sanitize"
+        "$root/tests/AgxwSubmitTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-barrier-elision \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
         "$root/core/agxw_barrier_elision.c" \
@@ -531,12 +706,9 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
-        "$root/tests/AgxwBarrierElisionTests.c" \
-        -o "$out/agxw-barrier-elision-sanitize"
-    "$out/agxw-barrier-elision-sanitize"
+        "$root/tests/AgxwBarrierElisionTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-attachment-suppression \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
@@ -547,12 +719,9 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
-        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/test_agx_submission_materialize.c" \
-        -o "$out/agxw-attachment-suppression-sanitize"
-    "$out/agxw-attachment-suppression-sanitize"
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/test_agx_submission_materialize.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-completion \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
         "$root/core/agxw_completion.c" \
@@ -561,38 +730,28 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_owner.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_drain.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_completion.c" \
-        "$root/tests/AgxwCompletionTests.c" \
-        -o "$out/agxw-completion-sanitize"
-    "$out/agxw-completion-sanitize"
+        "$root/tests/AgxwCompletionTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-uat-backend \
         -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
         "$root/core/agxw_uat_backend.c" \
         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
-        "$root/tests/AgxwUatBackendTests.c" \
-        -o "$out/agxw-uat-backend-sanitize"
-    "$out/agxw-uat-backend-sanitize"
+        "$root/tests/AgxwUatBackendTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-scanout \
         -I "$root/core" \
-        "$root/core/agxw_scanout.c" "$root/tests/AgxwScanoutTests.c" \
-        -o "$out/agxw-scanout-sanitize"
-    "$out/agxw-scanout-sanitize"
+        "$root/core/agxw_scanout.c" "$root/tests/AgxwScanoutTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-startmode \
         -I "$root/core" \
-        "$root/core/agxw_startmode.c" "$root/tests/AgxwStartModeTests.c" \
-        -o "$out/agxw-startmode-sanitize"
-    "$out/agxw-startmode-sanitize"
+        "$root/core/agxw_startmode.c" "$root/tests/AgxwStartModeTests.c"
 
-    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -fsanitize=address,undefined -fno-omit-frame-pointer \
+    sanitize_and_run agxw-tdr-policy \
         -I "$root/core" \
         "$root/core/agxw_tdr_policy.c" \
-        "$root/tests/AgxwTdrPolicyTests.c" \
-        -o "$out/agxw-tdr-policy-sanitize"
-    "$out/agxw-tdr-policy-sanitize"
+        "$root/tests/AgxwTdrPolicyTests.c"
+else
+    echo "FAIL: clang is not on PATH; the $EXPECTED_SANITIZE ASan/UBSan runs cannot run" >&2
 fi
+
+finish ""
