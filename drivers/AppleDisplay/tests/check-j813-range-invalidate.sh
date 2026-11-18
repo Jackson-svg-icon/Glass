@@ -4,7 +4,13 @@
 # Range build, item 3: host proof that every stream-0 invalidate the J813
 # owner issues is Linux e50ba38's T8142 range form, register for register.
 #
-#   check-j813-range-invalidate.sh [OUT_DIR]
+#   check-j813-range-invalidate.sh [--tree DIR] [OUT_DIR]
+#
+# --tree DIR takes the driver source from DIR (a checkout or an export holding
+# drivers/); the harness (this script, the host suite, tools/) stays this
+# checkout's. OUT_DIR must be absent or empty; it ends with RECEIPT.json and
+# result.json (the regression set's), which says "incomplete" until the end
+# and FAILED with the reason on any failure (REPAIR-20261118.md).
 #
 # 1. Runs the AppleDisplay host suite; the gate-7 and gate-8 replays dump
 #    every DART register write (j813-range-gate7/8.writes) and assert the 17
@@ -26,18 +32,41 @@
 
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+harness=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+tree_arg=
+if [ "${1:-}" = --tree ]; then
+    tree_arg=$2
+    shift 2
+fi
+if [ -n "$tree_arg" ]; then
+    root=$(CDPATH= cd -- "$tree_arg/drivers/AppleDisplay" && pwd)
+else
+    root=$harness
+fi
 tree=$(CDPATH= cd -- "$root/../.." && pwd)
 linux=${LINUX_TREE:-/Volumes/Untitled/aurora-silicon/linux}
-out=${1:-$(mktemp -d "${TMPDIR:-/tmp}/j813-range-proof.XXXXXX")}
+if [ -n "${1:-}" ]; then
+    mkdir -p "$1"
+    listing=$(ls -A "$1") # an assignment, so a failing ls stops the run
+    [ -z "$listing" ] || { echo "FAIL: OUT_DIR $1 is not empty; an old receipt could pass for this run's" >&2; exit 1; }
+    out=$(CDPATH= cd -- "$1" && pwd)
+else
+    out=$(mktemp -d "${TMPDIR:-/tmp}/j813-range-proof.XXXXXX")
+fi
 mkdir -p "$out/replay"
-fail() { echo "FAIL: $*" >&2; exit 1; }
+printf '{"result": "incomplete"}\n' >"$out/result.json"
+fail() {
+    echo "FAIL: $*" >&2
+    python3 -I -c 'import json, sys; json.dump({"result": "FAILED", "error": sys.argv[2]}, open(sys.argv[1], "w"))' \
+        "$out/result.json" "$*" 2>/dev/null || printf '{"result": "FAILED"}\n' >"$out/result.json"
+    exit 1
+}
 
 # The Linux function text this proof is pinned to (e50ba38, :1335-1384).
 linux_fn_sha=${LINUX_FN_SHA256:-}
 
 # 1. The suite and the replay's writes.
-J813_SESSION_REPLAY_DIR=$out/replay sh "$root/tests/run-host-tests.sh" \
+J813_SESSION_REPLAY_DIR=$out/replay sh "$harness/tests/run-host-tests.sh" --tree "$tree" \
     >"$out/host-tests.log" 2>&1 || { tail -20 "$out/host-tests.log" >&2; fail "host suite"; }
 for g in gate7 gate8; do
     [ -s "$out/replay/j813-range-$g.writes" ] || fail "no $g writes"
@@ -165,11 +194,12 @@ mut_session() { # name sed-expression
     m=$out/mut-$1-tree
     rm -rf "$m"; mkdir -p "$m/drivers"
     for d in AppleDisplay AppleDart AppleDcp AppleRtkit; do cp -R "$tree/drivers/$d" "$m/drivers/$d"; done
-    mkdir -p "$m/tools" && cp "$tree"/tools/decode-apple-display-j813-*.py "$m/tools/"
     sed -i '' "$2" "$m/drivers/AppleDisplay/AppleDisplayJ813SessionCore.c"
     cmp -s "$m/drivers/AppleDisplay/AppleDisplayJ813SessionCore.c" \
         "$root/AppleDisplayJ813SessionCore.c" && fail "session mutant $1 did not change the source"
-    if sh "$m/drivers/AppleDisplay/tests/run-host-tests.sh" >"$out/mut-$1.log" 2>&1; then
+    # The harness suite on the mutant tree: its tools are this checkout's, so a
+    # missing tool cannot pass for a kill.
+    if sh "$harness/tests/run-host-tests.sh" --tree "$m" >"$out/mut-$1.log" 2>&1; then
         fail "session mutant $1 survived"
     fi
     results="$results\"mutant_$1\": \"killed\","
@@ -228,8 +258,9 @@ h() { shasum -a 256 "$1" | cut -d' ' -f1; }
 cat >"$out/RECEIPT.json" <<EOF
 {
  "proof": "J813 range invalidate vs Linux e50ba38",
- "tree_head": "$(git -C "$tree" rev-parse HEAD)",
- "tree_dirty": $( [ -z "$(git -C "$tree" status --porcelain)" ] && echo false || echo true ),
+ "tree_head": "$(git --no-optional-locks -C "$tree" rev-parse HEAD 2>/dev/null)",
+ "tree_dirty": $( [ -z "$(git --no-optional-locks -C "$tree" status --porcelain 2>/dev/null)" ] && echo false || echo true ),
+ "harness_head": "$(git --no-optional-locks -C "$harness" rev-parse HEAD 2>/dev/null)",
  "linux_function_sha256": "$fn_sha",
  "linux_defines_sha256": "$defs_sha",
  "linux_source_sha256": "$(h "$out/apple-dart-e50ba38.c")",
@@ -251,4 +282,5 @@ cat >"$out/RECEIPT.json" <<EOF
 }
 EOF
 python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$out/RECEIPT.json" || fail "receipt JSON"
+cp "$out/RECEIPT.json" "$out/result.json"
 echo "PASS: receipt $out/RECEIPT.json"
