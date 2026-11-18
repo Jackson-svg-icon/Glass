@@ -44,3 +44,16 @@ Each line: the failure, then the check that must catch it.
   recorded; a byte mismatch is stated.
 - R18 The identity of the shipped line is misreported: the branch-tip UMD compiles 0240a506's agxw_contract, so it cannot equal any
   earlier binary. Each build records which contract file hashes it compiled.
+
+Added before writing the Mesa rebuild (after the UMD and DXVK results):
+
+- R19 The AuroraSilicon side of a reference Mesa build is not what we think. vulkan_asahi compiles AS files (kmd-uapi-core,
+  agxw_contract, the port overlay) and runs the port's scripts. A reconstructed AS tree must match every AS pin the reference recorded
+  before its build counts as a calibration; where no pins survive (6a039e7f), the tree is a stated hypothesis and a miss is reported as
+  a miss, not tuned until something matches.
+- R20 The Mesa source is touched. Builds use a local `git clone --shared --no-checkout` of the on-disk Mesa repository (no remote,
+  no fetch) in the scratch folder; the Mesa repository and its worktrees are not written.
+- R21 Path-dependent bytes: vulkan_asahi embeds `__FILE__` relative to the meson build directory ("../../../../src/…"). The build
+  directory must sit at the reference's depth under the source tree, or bytes differ for a path reason only.
+- R22 A link-time search over a 54 MB file is slow and a wide window invites a false sense of coverage. Search only windows the
+  records justify (Mesa commit time to the package commit that names the DLL), and state the window searched.
