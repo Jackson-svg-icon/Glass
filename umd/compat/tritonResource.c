@@ -1056,8 +1056,11 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     if (agxw_standard_desc_pack(desc.Width, desc.Height, d3d_format,
                                 &standard_desc) != 0)
         return DXGI_ERROR_UNSUPPORTED;
-    scanout_candidate = primary && tritonIsDirectScanoutCandidate(
-        args, desc.Width, desc.Height, usage);
+    /* Standard primaries only: every primary takes the standard bridge path
+     * and the kernel refuses direct primaries. Direct scanout returns later
+     * as its own step; the classifier stays compiled for it. */
+    scanout_candidate = FALSE;
+    (void)tritonIsDirectScanoutCandidate;
     /* primary_desc=1 on the back buffers proves DXGI accepted a flip-model
      * composition target; primary_desc=0 means it is still on blt-model. */
     TR_LOG("external: create probe primary_desc=%d bind=0x%08x misc=0x%08x %ux%u",

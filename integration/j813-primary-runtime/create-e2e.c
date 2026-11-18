@@ -1,8 +1,10 @@
 /* Create-path primary kind (R23): drive the real tritonCreateAliasedTexture2D over the swap-chain and
  * shared-texture shapes, with and without the runtime-device bridge, and require that no allocation the
  * user-mode driver requests, and no flag set it hands the bridge, carries DIRECT_SCANOUT or NO_CPU_MAP.
- * Positive controls keep the case from passing vacuously: every flip-buffer shape must still be created,
- * as a standard PRIMARY|SHAREABLE primary. OBS lines record whether the texture asked for a linear layout. */
+ * Positive controls keep the case from passing vacuously: through the bridge (the only reachable path) every
+ * flip-buffer shape must still be created as a standard PRIMARY|SHAREABLE primary; the unreachable non-bridge
+ * path must ask for a standard primary and refuse it, as before. OBS lines record whether the texture asked
+ * for a linear layout (R24). */
 struct shape {
     const char *name;
     UINT width, height;
@@ -51,7 +53,7 @@ static const unsigned forbidden = AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_
 int main(void)
 {
     char msg[256];
-    unsigned created_flip = 0;
+    unsigned created_flip = 0, refused_flip = 0;
 
     for (int mode = 1; mode >= 0; mode--) {
         for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
@@ -91,24 +93,32 @@ int main(void)
                    (unsigned)res.IsLinearScanout);
             snprintf(msg, sizeof(msg), "no direct-scanout flags for shape %s bridge=%d", s->name, mode);
             check(direct == 0u && !res.IsLinearScanout, msg);
-            if (s->flip) {
+            if (s->flip && mode) {
+                /* The bridge is the only reachable path: CreateDevice requires HONEYKRISP_RT_DEVICE=1
+                 * (tritonDDI.c:908-911) and with it tritonBridgeBeginResource returns 1 or -1, never 0. */
                 unsigned standard = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE;
                 snprintf(msg, sizeof(msg), "flip buffer %s bridge=%d is created", s->name, mode);
                 check(hr == S_OK && res.pResource != NULL, msg);
                 snprintf(msg, sizeof(msg), "flip buffer %s bridge=%d is a standard PRIMARY|SHAREABLE primary",
                          s->name, mode);
-                if (mode)
-                    check(obs.allocate_count == 0u && obs.bridge_calls == 1u && obs.bridge_set == standard &&
-                          (obs.bridge_clear & forbidden) == forbidden && obs.bridge_info == 1u, msg);
-                else
-                    check(obs.allocate_count == 1u && obs.allocate_flags[0] == standard &&
-                          obs.allocate_primary[0] == 1u, msg);
+                check(obs.allocate_count == 0u && obs.bridge_calls == 1u && obs.bridge_set == standard &&
+                      (obs.bridge_clear & forbidden) == forbidden && obs.bridge_info == 1u, msg);
                 created_flip++;
+            } else if (s->flip) {
+                /* Non-bridge path (unreachable in this build, kept for coverage): it asks for a standard
+                 * primary and then fails closed on a primary that is not tight-linear, as it did before. */
+                unsigned standard = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE;
+                snprintf(msg, sizeof(msg), "flip buffer %s bridge=%d asks for a standard primary and is refused",
+                         s->name, mode);
+                check(hr == DXGI_ERROR_UNSUPPORTED && obs.allocate_count == 1u &&
+                      obs.allocate_flags[0] == standard && obs.allocate_primary[0] == 1u, msg);
+                refused_flip++;
             }
         }
     }
-    snprintf(msg, sizeof(msg), "all %u flip-buffer creates reached the standard path", created_flip);
-    check(created_flip == 10u, msg);
+    snprintf(msg, sizeof(msg), "%u flip-buffer creates through the bridge, %u legacy refusals", created_flip,
+             refused_flip);
+    check(created_flip == 5u && refused_flip == 5u, msg);
     printf("RESULT PASS checks=%u\n", checks);
     return 0;
 }
