@@ -136,6 +136,14 @@ MUTANTS = (
             "    RtlZeroMemory(data, sizeof(*data));\n",
      "cases": ["c2a_53_bytes"],
      "must_fail": ["FAIL c2a_53_bytes: the canary past 53 bytes intact"]},
+    # Batch-1 review fix (part 36, S1): the atomic bit-set, pinned by source.
+    {"name": "mfix-plain-or",
+     "what": "agxw_probe_note_query's atomic fetch-or replaced by the plain |= (core/agxw_startmode.c)",
+     "file": "drivers/AppleAgxWddm/core/agxw_startmode.c",
+     "old": "    (void)__atomic_fetch_or(&result->qai_types_requested, bit, __ATOMIC_SEQ_CST);\n",
+     "new": "    result->qai_types_requested |= bit;\n",
+     "cases": ["c2c_atomic_note_query"],
+     "must_fail": ["FAIL c2c_atomic_note_query: the type bit is set by one atomic fetch-or on qai_types_requested"]},
 )
 
 
