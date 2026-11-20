@@ -127,6 +127,8 @@ def main():
  # U1b's whole-frame mapper and fallback counter, read only once the driver has them (the cases are red before).
  defs=[]
  if re.search(r'(?m)^static NTSTATUS AgxwCddMapWholeLocked\(',t):funcs.insert(funcs.index('AgxwStandardSnapshotCopyLocked'),'AgxwCddMapWholeLocked')
+ # U1b pieces: the refill's up-front page check, read only once the driver has it.
+ if re.search(r'(?m)^static NTSTATUS AgxwCddWholePagesValidLocked\(',t):funcs.insert(funcs.index('AgxwStandardSnapshotCopyLocked'),'AgxwCddWholePagesValidLocked')
  if 'ULONG WholeMapFallbacks;' in pool:defs.append('-DAGXW_U1B_WHOLE_MAP_FALLBACKS=1')
  write=t[t.index('struct _AGXW_PRIMARY_WRITE_SET {'):t.index('/* DeviceLock held. CPU source identity',t.index('struct _AGXW_PRIMARY_WRITE_SET {'))]
  # 0.20.3.0 U1b expectation: the real span mapper and its types run on standard-shim.h's Mm-level model

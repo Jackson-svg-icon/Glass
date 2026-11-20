@@ -143,9 +143,14 @@ def main():
         # snapshot-copy-skipped mutates the copy that runs: since 0.20.3.0 U1b the whole-frame piece copy (the
         # released span copy is then the fallback, never taken on the modelled maps); before U1b, the span copy.
         # U1a then reads the slot page through AgxwStandardSlotCpu: the first form present is mutated.
+        # The U1b pieces change maps the frame in pieces of at most 4,089 pages: the copy of each mapped piece
+        # (whole.Bytes from the piece's start, one level deeper) is the first form once the code has it.
         tail = ('\n                              at % NTASI_AGX_BO_UAT_PAGE_SIZE,\n'
                 '                          whole.Bytes + at, piece);')
-        forms = [('RtlCopyMemory((PUCHAR)AgxwStandardSlotCpu(pool, snapshot, at / NTASI_AGX_BO_UAT_PAGE_SIZE) +' + tail,
+        forms = [('RtlCopyMemory((PUCHAR)AgxwStandardSlotCpu(pool, snapshot, at / NTASI_AGX_BO_UAT_PAGE_SIZE) +'
+                  '\n                                  at % NTASI_AGX_BO_UAT_PAGE_SIZE,\n'
+                  '                              whole.Bytes + (at - from), piece);', '(void)piece;'),
+                 ('RtlCopyMemory((PUCHAR)AgxwStandardSlotCpu(pool, snapshot, at / NTASI_AGX_BO_UAT_PAGE_SIZE) +' + tail,
                   '(void)piece;'),
                  ('RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + at / NTASI_AGX_BO_UAT_PAGE_SIZE] +' + tail,
                   '(void)piece;'),

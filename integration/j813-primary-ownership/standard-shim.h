@@ -108,9 +108,13 @@ static ULONG RtlFindClearBitsAndSet(RTL_BITMAP*b,ULONG n,ULONG hint){(void)hint;
 static bool RtlAreBitsSet(RTL_BITMAP*b,ULONG i,ULONG n){assert(locked);for(ULONG k=0;k<n;k++)if(!bit(b,i+k))return false;return true;}
 static void RtlClearBits(RTL_BITMAP*b,ULONG i,ULONG n){assert(locked);for(ULONG k=0;k<n;k++)b->Buffer[(i+k)/32]&=~(1u<<((i+k)%32));}
 /* The PFN vector starts at pfns and may run past it into the storage that follows the MDL (AGXW_CDD_ALIAS_MDL's
- * Pfns, as in Windows), so MmGetMdlPfnArray is plain pointer arithmetic (no array bound for UBSan to apply). */
-typedef struct {unsigned MdlFlags;ULONG ByteCount;unsigned char *cpu;PFN_NUMBER pfns[4];} MDL,*PMDL;
-static void MmInitializeMdl(PMDL p,void*v,size_t n){(void)v;assert(n&&n%PAGE_SIZE==0&&n<=UINT32_MAX);memset(p,0,sizeof(*p));p->ByteCount=(ULONG)n;}
+ * Pfns, as in Windows), so MmGetMdlPfnArray is plain pointer arithmetic (no array bound for UBSan to apply).
+ * 0.20.3.0 U1b pieces (expectation commit): Size is the WDK's CSHORT, signed 16 bits (km/wdm.h:18604,
+ * km/miniport.h:965), and MmInitializeMdl stores it as the WDK macro does, sizeof(MDL) + sizeof(PFN_NUMBER) x pages,
+ * so a list of more than 4,089 pages reads negative there. sizeof(MDL) is the pinned WDK's arm64 48. */
+typedef struct {short Size;unsigned short MdlFlags;ULONG ByteCount;unsigned char *cpu;PFN_NUMBER pfns[4];} MDL,*PMDL;
+_Static_assert(sizeof(MDL)==48,"the model's MDL is the WDK's arm64 size (48)");
+static void MmInitializeMdl(PMDL p,void*v,size_t n){(void)v;assert(n&&n%PAGE_SIZE==0&&n<=UINT32_MAX);memset(p,0,sizeof(*p));p->Size=(short)(sizeof(MDL)+sizeof(PFN_NUMBER)*(n/PAGE_SIZE));p->ByteCount=(ULONG)n;}
 #define MmGetMdlPfnArray(p) ((PPFN_NUMBER)((char*)(p)+offsetof(MDL,pfns)))
 static size_t AgxwMemoryLeafMdlStride(void){return sizeof(MDL);}
 typedef struct {PMDL Mdl;void*CpuAddress;uint64_t*PhysicalPages;size_t PageCount,Size;int CacheType;} AGXW_KERNEL_ALLOCATION,*PAGXW_KERNEL_ALLOCATION;
@@ -181,12 +185,15 @@ static NTSTATUS AgxwCddAllocationReadyLocked(PAGXW_ADAPTER a,PAGXW_ALLOCATION p,
 #ifndef AGXW_SHIM_MM_MODEL
 /* Workflows that keep the modelled source maps (standard-scanout, no-producer): a span and a whole frame are the
  * allocation's own bytes. The whole-frame mapper (0.20.3.0 U1b) is modelled the same way, with the real one's
- * signature; it is unused until U1b's code calls it. */
+ * signature; it is unused until U1b's code calls it. Since the U1b pieces expectation commit the whole-frame mapper
+ * maps a piece that starts base - source_base bytes into the allocation, and the refill's up-front page check
+ * (AgxwCddWholePagesValidLocked, the real one runs in the standard workflow) is modelled as passing. */
 typedef struct {MDL Mdl;} AGXW_CDD_ALIAS_MDL,*PAGXW_CDD_ALIAS_MDL;
 typedef struct {unsigned char*Bytes;SIZE_T ByteCount;PMDL Mdl;} AGXW_CDD_MAPPED_SPAN,*PAGXW_CDD_MAPPED_SPAN;
 static NTSTATUS AgxwCddMapSpanLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*p,uint64_t base,uint64_t off,SIZE_T n,PAGXW_CDD_ALIAS_MDL m,PAGXW_CDD_MAPPED_SPAN v){(void)a;assert(locked&&base==p->source_base&&p->mapped&&off+n<=p->Plan.allocation_size);if(++map_calls==fail_map)return -1;if(n>65536)n=65536;v->Bytes=p->source_bytes+off;v->ByteCount=n;v->Mdl=&m->Mdl;return 0;}
 static void AgxwCddUnmapSpan(PAGXW_CDD_ALIAS_MDL m,PAGXW_CDD_MAPPED_SPAN v){(void)m;(void)v;assert(locked);}
-static NTSTATUS AgxwCddMapWholeLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*p,uint64_t base,SIZE_T n,PMDL m,SIZE_T cap,PAGXW_CDD_MAPPED_SPAN v){(void)a;(void)cap;assert(locked&&base==p->source_base&&p->mapped&&n<=p->Plan.allocation_size&&m);v->Bytes=p->source_bytes;v->ByteCount=n;v->Mdl=m;return 0;}
+static NTSTATUS AgxwCddWholePagesValidLocked(PAGXW_ADAPTER a,uint64_t base,SIZE_T n){(void)a;(void)base;assert(locked&&n);return 0;}
+static NTSTATUS AgxwCddMapWholeLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*p,uint64_t base,SIZE_T n,PMDL m,SIZE_T cap,PAGXW_CDD_MAPPED_SPAN v){(void)a;(void)cap;assert(locked&&base>=p->source_base&&p->mapped&&base-p->source_base+n<=p->Plan.allocation_size&&m);v->Bytes=p->source_bytes+(base-p->source_base);v->ByteCount=n;v->Mdl=m;return 0;}
 #else
 /* Mm-level model (0.20.3.0 U1b expectation commit): run-standard.py extracts the real AgxwCddMapSpanLocked and
  * AgxwCddUnmapSpan (and the whole-frame mapper once it exists) with their types, and they run on this.
@@ -196,7 +203,10 @@ static NTSTATUS AgxwCddMapWholeLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*p,ui
  *   bytes outside every allocation read 0xEE.
  * - A map is a copy-in of those bytes into a host buffer, so a wrong PFN or page order shows as wrong bytes. It
  *   records its mode, cache type, BugCheckOnFailure, priority and page count; mm_refuse_above models system-PTE
- *   pressure (a map of more pages returns NULL). */
+ *   pressure (a map of more pages returns NULL).
+ * - U1b pieces (expectation commit): every map asked for is logged in order (its first aperture page, pages, the
+ *   MDL's Size as stored, made or refused, and its arguments); mm_refuse_nth refuses the n-th map asked for (1-based,
+ *   0 = none), so a case can refuse one piece of a refill and not the other. */
 #include "aperture-consts.h" /* AGXW_APERTURE_INVALID_PFN (AppleAgxWddm.h) and AGXW_PHYSICAL_ADDRESS_LIMIT (M), extracted */
 #define KernelMode 0
 #define NormalPagePriority 16u          /* WDM MM_PAGE_PRIORITY */
@@ -217,14 +227,20 @@ static void model_page(PFN_NUMBER pfn,unsigned char*out){
   if(lo<hi)memcpy(out+(lo-at),model_owner[i].bytes+(lo-b),(size_t)(hi-lo));}}
 static int mm_maps,mm_unmaps,mm_live,mm_refused,mm_refuse_above,mm_last_mode=-1,mm_last_cache=-1;static unsigned mm_last_bug=~0u,mm_last_prio;static size_t mm_max_pages;
 static struct {void*p;PMDL m;} mm_map[16];
+#define MM_LOG 64
+static int mm_calls,mm_refuse_nth,mm_logged;
+static struct {size_t first,pages;short size;bool made;int mode,cache;unsigned bug,prio;} mm_log[MM_LOG];
 static void*MmMapLockedPagesSpecifyCache(PMDL m,int mode,int cache,void*base,unsigned bug,unsigned prio){
  assert(m&&!base&&(m->MdlFlags&MDL_PAGES_LOCKED)&&m->ByteCount);
- size_t n=m->ByteCount/PAGE_SIZE;PPFN_NUMBER f=MmGetMdlPfnArray(m);int s=0;
- mm_last_mode=mode;mm_last_cache=cache;mm_last_bug=bug;mm_last_prio=prio;
- if(mm_refuse_above&&n>(size_t)mm_refuse_above){mm_refused++;return NULL;}
+ size_t n=m->ByteCount/PAGE_SIZE;PPFN_NUMBER f=MmGetMdlPfnArray(m);int s=0,l=mm_logged<MM_LOG?mm_logged++:-1;
+ mm_last_mode=mode;mm_last_cache=cache;mm_last_bug=bug;mm_last_prio=prio;mm_calls++;
+ if(l>=0){mm_log[l].first=(size_t)((f[0]-MODEL_PFN_BASE)^5u);mm_log[l].pages=n;mm_log[l].size=m->Size;mm_log[l].made=false;
+  mm_log[l].mode=mode;mm_log[l].cache=cache;mm_log[l].bug=bug;mm_log[l].prio=prio;}
+ if((mm_refuse_above&&n>(size_t)mm_refuse_above)||mm_calls==mm_refuse_nth){mm_refused++;return NULL;}
  if(n>mm_max_pages)mm_max_pages=n; /* the largest map MADE; a refused one is counted in mm_refused only */
  while(s<16&&mm_map[s].p)s++;assert(s<16);
  unsigned char*b=malloc(n*PAGE_SIZE);assert(b);for(size_t i=0;i<n;i++)model_page(f[i],b+i*PAGE_SIZE);
+ if(l>=0)mm_log[l].made=true;
  mm_map[s].p=b;mm_map[s].m=m;mm_maps++;mm_live++;return b;}
 static void MmUnmapLockedPages(void*p,PMDL m){for(int s=0;s<16;s++)if(mm_map[s].p==p){assert(mm_map[s].m==m);free(p);mm_map[s].p=NULL;mm_unmaps++;mm_live--;return;}abort();}
 static void MmUnmapIoSpace(void*p,size_t n){(void)p;(void)n;abort();}
