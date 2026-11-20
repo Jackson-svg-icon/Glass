@@ -599,6 +599,7 @@ tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
     /* LOOK ONLY (default; AgxwFirstDrawPresent != 'J13F'): refuse as boot
      * 166 did, before the present context, any copy, fence or flush wait,
      * and the runtime's callback. Only the logged identity query runs. */
+    tritonFdSummaryAtPresent();
     if (!tritonFdPresentReal()) {
         tritonPresentLookIdentity(pD);
         *stage = FD_P_LOOK_ONLY;
@@ -1226,6 +1227,7 @@ tritonSubmitMpoNow(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
     if (pD == NULL)
         return E_INVALIDARG;
     /* LOOK ONLY: as tritonSubmitPresentNow. */
+    tritonFdSummaryAtPresent();
     if (!tritonFdPresentReal()) {
         tritonPresentLookIdentity(pD);
         *stage = FD_P_LOOK_ONLY;

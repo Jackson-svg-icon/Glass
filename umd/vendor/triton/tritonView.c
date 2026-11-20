@@ -15,6 +15,7 @@
 
 #include "triton.h"
 #include "triton_log.h"
+#include "tritonFirstDraw.h"
 
 /* ---------- per-resource view list + rotation support ---------- */
 
@@ -608,6 +609,66 @@ tritonDestroyRenderTargetView(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVI
     v->pResource = NULL;
 }
 
+/* First-draw call map: UAV and render-target binds (first-draw process
+ * only for the lines; the counts are interlocked increments). */
+static void
+tritonFdUavs(const char *where, int counter,
+             const D3D11DDI_HUNORDEREDACCESSVIEW *ph, UINT n)
+{
+    static volatile LONG logged[2];
+    char text[300];
+    int len = 0, w;
+    UINT i, shown = 0;
+    BOOL any = FALSE;
+
+    if (ph == NULL || n == 0u || n > D3D11_1_UAV_SLOT_COUNT)
+        return;
+    for (i = 0; i < n && !any; ++i)
+        any = ph[i].pDrvPrivate != NULL;
+    if (!any)
+        return;
+    FD_COUNT(counter);
+    if (!tritonFdMapOn() || logged[counter == FD_C_UAV_CS ? 0 : 1] != 0 ||
+        InterlockedExchange(&logged[counter == FD_C_UAV_CS ? 0 : 1], 1) != 0)
+        return;
+    text[0] = '\0';
+    for (i = 0; i < n && shown < 4u; ++i) {
+        const TRITON_UAVIEW *v = (const TRITON_UAVIEW *)ph[i].pDrvPrivate;
+        const TRITON_RESOURCE *r = v ? v->pResource : NULL;
+        if (v == NULL)
+            continue;
+        w = _snprintf_s(text + len, sizeof(text) - len, _TRUNCATE,
+                        " [slot %u: %u %ux%u p%u s%u]", i, FD_RID(r));
+        len = w > 0 ? len + w : len;
+        ++shown;
+    }
+    tritonFdLog("uav: first non-empty bind for %s count=%u%s", where, n, text);
+}
+
+static void
+tritonFdRenderTargets(const D3D10DDI_HRENDERTARGETVIEW *phRTVs, UINT nrtv,
+                      const D3D11DDI_HUNORDEREDACCESSVIEW *phUAVs, UINT nuav)
+{
+    static volatile LONG rt_logged;
+    UINT i;
+
+    tritonFdUavs("output-merger", FD_C_UAV_OM, phUAVs, nuav);
+    if (rt_logged || !tritonFdMapOn() || phRTVs == NULL ||
+        nrtv > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)
+        return;
+    for (i = 0; i < nrtv; ++i) {
+        const TRITON_RTVIEW *v = (const TRITON_RTVIEW *)phRTVs[i].pDrvPrivate;
+        const TRITON_RESOURCE *r = v ? v->pResource : NULL;
+        if (r != NULL && (r->CreatedAsPrimary || r->IsShared)) {
+            if (InterlockedExchange(&rt_logged, 1) == 0)
+                tritonFdLog("rt: first primary/shared render target slot=%u "
+                            "res=%u %ux%u p%u s%u of %u targets", i,
+                            FD_RID(r), nrtv);
+            return;
+        }
+    }
+}
+
 void APIENTRY
 tritonClearRenderTargetView(D3D10DDI_HDEVICE hDevice,
                             D3D10DDI_HRENDERTARGETVIEW hRTV,
@@ -615,6 +676,13 @@ tritonClearRenderTargetView(D3D10DDI_HDEVICE hDevice,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    {
+        const TRITON_RTVIEW *fd_v = (const TRITON_RTVIEW *)hRTV.pDrvPrivate;
+        const TRITON_RESOURCE *fd_r = fd_v ? fd_v->pResource : NULL;
+        FD_COUNT(FD_C_CLEAR_RTV);
+        FD_FIRST_DETAIL("clear: first ClearRenderTargetView dst=%u %ux%u "
+                        "p%u s%u", FD_RID(fd_r));
+    }
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RTVIEW v  = (PTRITON_RTVIEW)(hRTV.pDrvPrivate);
     if (!pD || !v || !v->pRTV) return;
@@ -628,6 +696,13 @@ tritonClearDepthStencilView(D3D10DDI_HDEVICE hDevice,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    {
+        const TRITON_DSVIEW *fd_v = (const TRITON_DSVIEW *)hDSV.pDrvPrivate;
+        const TRITON_RESOURCE *fd_r = fd_v ? fd_v->pResource : NULL;
+        FD_COUNT(FD_C_CLEAR_DSV);
+        FD_FIRST_DETAIL("clear: first ClearDepthStencilView dst=%u %ux%u "
+                        "p%u s%u flags=0x%x", FD_RID(fd_r), Flags);
+    }
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_DSVIEW v  = (PTRITON_DSVIEW)(hDSV.pDrvPrivate);
     if (!pD || !v || !v->pDSV) return;
@@ -640,6 +715,7 @@ tritonFlush(D3D10DDI_HDEVICE hDevice)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_FLUSH);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pD->pCtx1) return;
     ID3D11DeviceContext1_Flush(pD->pCtx1);
@@ -650,6 +726,7 @@ tritonFlush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return 0);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_FLUSH);
     (void)FlushFlags;
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pD->pCtx1) return FALSE;
@@ -672,6 +749,8 @@ tritonSetRenderTargets(D3D10DDI_HDEVICE hDevice,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_RT_SET);
+    tritonFdRenderTargets(phRTVs, NumRTVs, phUAVs, NumUAVs);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pD->pCtx1) return;
 
@@ -1007,6 +1086,12 @@ tritonClearUAVUint(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    {
+        const TRITON_UAVIEW *fd_v = (const TRITON_UAVIEW *)hUAV.pDrvPrivate;
+        const TRITON_RESOURCE *fd_r = fd_v ? fd_v->pResource : NULL;
+        FD_COUNT(FD_C_CLEAR_UAV);
+        FD_FIRST_DETAIL("clear: first ClearUnorderedAccessViewUint dst=%u %ux%u p%u s%u", FD_RID(fd_r));
+    }
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_UAVIEW v  = (PTRITON_UAVIEW)(hUAV.pDrvPrivate);
     if (!pD || !v || !v->pUAV) return;
@@ -1019,6 +1104,12 @@ tritonClearUAVFloat(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hUAV
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    {
+        const TRITON_UAVIEW *fd_v = (const TRITON_UAVIEW *)hUAV.pDrvPrivate;
+        const TRITON_RESOURCE *fd_r = fd_v ? fd_v->pResource : NULL;
+        FD_COUNT(FD_C_CLEAR_UAV);
+        FD_FIRST_DETAIL("clear: first ClearUnorderedAccessViewFloat dst=%u %ux%u p%u s%u", FD_RID(fd_r));
+    }
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_UAVIEW v  = (PTRITON_UAVIEW)(hUAV.pDrvPrivate);
     if (!pD || !v || !v->pUAV) return;
@@ -1077,6 +1168,7 @@ tritonCsSetUAVs(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    tritonFdUavs("compute", FD_C_UAV_CS, ph, N);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     if (N > D3D11_1_UAV_SLOT_COUNT || Start >= D3D11_1_UAV_SLOT_COUNT ||
@@ -1449,6 +1541,7 @@ tritonFlush_WDDM2_0(D3D10DDI_HDEVICE hDevice, UINT ContextType, UINT FlushFlags)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return 0);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_FLUSH);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return FALSE;
     if (pD->pCtx3) {

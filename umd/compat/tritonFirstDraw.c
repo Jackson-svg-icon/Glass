@@ -12,6 +12,7 @@
 #include <wchar.h>
 
 #include "tritonBridge.h"
+#include "tritonDdiGuard.h"
 #include "tritonFirstDraw.h"
 
 #define FD_DEVICE_KEY L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
@@ -386,6 +387,150 @@ tritonFdPresentReal(void)
                   "status %ld)", g_fd_present == TRITON_FD_MAGIC ? "REAL" :
                   "look-only", g_fd_present, g_fd_present_status);
     return g_fd_present == TRITON_FD_MAGIC;
+}
+
+/* ---- device call map (first-draw process only) --------------------------
+ * Every DDI scope counts its call site (tritonDdiGuard.h); the first call
+ * lands here. Category counters are bumped by the detailed entries. Nothing
+ * here calls the runtime or the kernel. */
+#define FD_SITES 256
+
+volatile LONG g_fd_counts[FD_C_COUNT];
+static struct triton_fd_site *g_fd_sites[FD_SITES];
+static volatile LONG g_fd_nsites;
+static volatile LONG g_fd_query_counts[4][32];
+static volatile LONG g_fd_query_first[4][32];
+static volatile LONG g_fd_query_created;
+
+int
+tritonFdMapOn(void)
+{
+    return g_fd_latch_won;
+}
+
+void
+tritonFdSiteFirst(struct triton_fd_site *site)
+{
+    LONG i = InterlockedIncrement(&g_fd_nsites) - 1;
+
+    if (i < FD_SITES)
+        g_fd_sites[i] = site;
+    if (tritonFdMapOn())
+        tritonFdLog("ddi: %s", site->name);
+}
+
+static const char *
+tritonFdQueryName(unsigned type)
+{
+    static const char *const names[] = {
+        "event", "occlusion", "timestamp", "timestamp-disjoint",
+        "pipeline-stats", "occlusion-predicate", "so-stats",
+        "so-overflow-predicate"};
+    return type < sizeof(names) / sizeof(names[0]) ? names[type] : "other";
+}
+
+void
+tritonFdQuery(int op, unsigned type)
+{
+    static const char *const ops[] = {"create", "begin", "end", "get-data"};
+    const unsigned t = type < 32u ? type : 31u;
+
+    if (op < 0 || op > 3)
+        return;
+    InterlockedIncrement(&g_fd_query_counts[op][t]);
+    if (!tritonFdMapOn())
+        return;
+    if (op == 0) {
+        LONG n = InterlockedIncrement(&g_fd_query_created);
+        if (n <= 16)
+            tritonFdLog("query: create %ld type=%u (%s)", n, type,
+                        tritonFdQueryName(type));
+    } else if (g_fd_query_first[op][t] == 0 &&
+               InterlockedExchange(&g_fd_query_first[op][t], 1) == 0) {
+        tritonFdLog("query: first %s type=%u (%s)", ops[op], type,
+                    tritonFdQueryName(type));
+    }
+}
+
+void
+tritonFdSummaryAtPresent(void)
+{
+    static volatile LONG presents;
+    volatile LONG *c = g_fd_counts;
+    char text[440];
+    int len = 0, w;
+    LONG n, sites, i;
+    unsigned t;
+
+    if (!tritonFdMapOn())
+        return;
+    n = InterlockedIncrement(&presents);
+    if (n > 3)
+        return;
+    /* Process-wide counts since the first device. */
+    tritonFdLog("frame summary at present %ld: draws=%ld [draw %ld indexed "
+                "%ld instanced %ld indexed-instanced %ld auto %ld indirect "
+                "%ld indexed-indirect %ld] dispatch=%ld indirect=%ld", n,
+                c[FD_C_DRAW] + c[FD_C_DRAW_INDEXED] + c[FD_C_DRAW_INSTANCED] +
+                    c[FD_C_DRAW_INDEXED_INSTANCED] + c[FD_C_DRAW_AUTO] +
+                    c[FD_C_DRAW_INDIRECT] + c[FD_C_DRAW_INDEXED_INDIRECT],
+                c[FD_C_DRAW], c[FD_C_DRAW_INDEXED], c[FD_C_DRAW_INSTANCED],
+                c[FD_C_DRAW_INDEXED_INSTANCED], c[FD_C_DRAW_AUTO],
+                c[FD_C_DRAW_INDIRECT], c[FD_C_DRAW_INDEXED_INDIRECT],
+                c[FD_C_DISPATCH], c[FD_C_DISPATCH_INDIRECT]);
+    tritonFdLog("frame summary at present %ld: uav-binds cs=%ld om=%ld "
+                "so-binds=%ld clears rtv=%ld dsv=%ld uav=%ld view=%ld "
+                "copy=%ld copy-region=%ld resolve=%ld flush=%ld rt-binds=%ld",
+                n, c[FD_C_UAV_CS], c[FD_C_UAV_OM], c[FD_C_SO],
+                c[FD_C_CLEAR_RTV], c[FD_C_CLEAR_DSV], c[FD_C_CLEAR_UAV],
+                c[FD_C_CLEAR_VIEW], c[FD_C_COPY], c[FD_C_COPY_REGION],
+                c[FD_C_RESOLVE], c[FD_C_FLUSH], c[FD_C_RT_SET]);
+    w = _snprintf_s(text, sizeof(text), _TRUNCATE, "maps by type:");
+    len = w > 0 ? w : 0;
+    for (t = 0; t < 8u; ++t) {
+        w = _snprintf_s(text + len, sizeof(text) - len, _TRUNCATE, " %u=%ld",
+                        t, c[FD_C_MAP0 + t]);
+        len = w > 0 ? len + w : len;
+    }
+    w = _snprintf_s(text + len, sizeof(text) - len, _TRUNCATE,
+                    "; queries create/begin/end/get-data by type:");
+    len = w > 0 ? len + w : len;
+    for (t = 0; t < 32u; ++t) {
+        if (g_fd_query_counts[0][t] == 0 && g_fd_query_counts[1][t] == 0 &&
+            g_fd_query_counts[2][t] == 0 && g_fd_query_counts[3][t] == 0)
+            continue;
+        w = _snprintf_s(text + len, sizeof(text) - len, _TRUNCATE,
+                        " %s=%ld/%ld/%ld/%ld", tritonFdQueryName(t),
+                        g_fd_query_counts[0][t], g_fd_query_counts[1][t],
+                        g_fd_query_counts[2][t], g_fd_query_counts[3][t]);
+        len = w > 0 ? len + w : len;
+    }
+    tritonFdLog("frame summary at present %ld: %s", n, text);
+    if (n != 1)
+        return;
+    /* Once: every entry called so far and its count, packed. */
+    sites = g_fd_nsites < FD_SITES ? g_fd_nsites : FD_SITES;
+    len = 0;
+    for (i = 0; i < sites; ++i) {
+        const struct triton_fd_site *s = g_fd_sites[i];
+        const char *name;
+
+        if (s == NULL)
+            continue;
+        name = strncmp(s->name, "triton", 6) == 0 ? s->name + 6 : s->name;
+        w = _snprintf_s(text + len, sizeof(text) - len, _TRUNCATE, " %s=%ld",
+                        name, s->count);
+        if (w < 0 || len + w > 360) {
+            text[len] = '\0';
+            tritonFdLog("ddi counts:%s", text);
+            len = 0;
+            w = _snprintf_s(text, sizeof(text), _TRUNCATE, " %s=%ld", name,
+                            s->count);
+        }
+        len = w > 0 ? len + w : len;
+    }
+    if (len > 0)
+        tritonFdLog("ddi counts:%s", text);
 }
 
 void

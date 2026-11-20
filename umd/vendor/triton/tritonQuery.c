@@ -14,6 +14,7 @@
 
 #include "triton.h"
 #include "triton_log.h"
+#include "tritonFirstDraw.h"
 
 static D3D11_QUERY tritonQueryDdiToD3D11(D3D10DDI_QUERY q)
 {
@@ -55,6 +56,8 @@ tritonCreateQuery(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CREATEQUERY *pArgs
     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
     if (!pD || !q) return;
     q->pQuery   = NULL;
+    q->DdiType  = pArgs ? (UINT)pArgs->Query : 0u;
+    tritonFdQuery(0, q->DdiType);
 
     D3D11_QUERY_DESC d = {};
     d.Query     = tritonQueryDdiToD3D11(pArgs->Query);
@@ -89,6 +92,8 @@ tritonQueryBegin(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
+    if (q != NULL)
+        tritonFdQuery(1, q->DdiType);
     if (!pD || !q || !q->pQuery) return;
     ID3D11DeviceContext1_Begin(pD->pCtx1, (ID3D11Asynchronous *)q->pQuery);
 }
@@ -99,6 +104,8 @@ tritonQueryEnd(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
+    if (q != NULL)
+        tritonFdQuery(2, q->DdiType);
     if (!pD || !q || !q->pQuery) return;
     ID3D11DeviceContext1_End(pD->pCtx1, (ID3D11Asynchronous *)q->pQuery);
 }
@@ -110,6 +117,8 @@ tritonQueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery,
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
+    if (q != NULL)
+        tritonFdQuery(3, q->DdiType);
     if (!pD || !q || !q->pQuery) return;
     /* DDI's D3D10_DDI_GET_DATA_FLAG values match D3D11_ASYNC_GETDATA_DONOTFLUSH.
      * GetData returns S_FALSE when the query result isn't ready. The DDI's
@@ -510,6 +519,9 @@ tritonClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE HandleType,
                 const D3D10_DDI_RECT *pRect, UINT NumRects)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    FD_COUNT(FD_C_CLEAR_VIEW);
+    FD_FIRST_DETAIL("clear: first ClearView handle-type=%u rects=%u",
+                    (unsigned)HandleType, NumRects);
     TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !hView) return;

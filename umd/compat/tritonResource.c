@@ -2272,6 +2272,11 @@ tritonResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
     TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
+    FD_COUNT(FD_C_MAP0 + ((unsigned)map & 7u));
+    if (r != NULL && (r->CreatedAsPrimary || r->IsShared))
+        FD_FIRST_DETAIL("map: first map of a primary/shared resource %u %ux%u "
+                        "p%u s%u type=%u flags=0x%x", FD_RID(r), (unsigned)map,
+                        flags);
     D3D11_MAPPED_SUBRESOURCE m = {0};
     HRESULT hr;
     UINT mapFlags = (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) ?
@@ -2370,6 +2375,9 @@ tritonResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)hDst.pDrvPrivate;
     PTRITON_RESOURCE src = (PTRITON_RESOURCE)hSrc.pDrvPrivate;
+    FD_COUNT(FD_C_COPY);
+    FD_FIRST_DETAIL("copy: first CopyResource dst=%u %ux%u p%u s%u src=%u %ux%u "
+                    "p%u s%u", FD_RID(dst), FD_RID(src));
     if (pD != NULL && dst != NULL && src != NULL &&
         dst->pResource != NULL && src->pResource != NULL)
         ID3D11DeviceContext1_CopyResource(pD->pCtx1, dst->pResource, src->pResource);
@@ -2385,6 +2393,9 @@ tritonResourceCopyRegion(D3D10DDI_HDEVICE hDevice,
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)hDst.pDrvPrivate;
     PTRITON_RESOURCE src = (PTRITON_RESOURCE)hSrc.pDrvPrivate;
+    FD_COUNT(FD_C_COPY_REGION);
+    FD_FIRST_DETAIL("copy: first CopySubresourceRegion dst=%u %ux%u p%u s%u src=%u %ux%u "
+                    "p%u s%u", FD_RID(dst), FD_RID(src));
     if (pD != NULL && dst != NULL && src != NULL &&
         dst->pResource != NULL && src->pResource != NULL)
         ID3D11DeviceContext1_CopySubresourceRegion(pD->pCtx1, dst->pResource,
@@ -2403,6 +2414,9 @@ tritonResourceCopyRegion_11_1(D3D10DDI_HDEVICE hDevice,
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)hDst.pDrvPrivate;
     PTRITON_RESOURCE src = (PTRITON_RESOURCE)hSrc.pDrvPrivate;
+    FD_COUNT(FD_C_COPY_REGION);
+    FD_FIRST_DETAIL("copy: first CopySubresourceRegion1 dst=%u %ux%u p%u s%u src=%u %ux%u "
+                    "p%u s%u", FD_RID(dst), FD_RID(src));
     if (pD != NULL && dst != NULL && src != NULL &&
         dst->pResource != NULL && src->pResource != NULL)
         ID3D11DeviceContext1_CopySubresourceRegion1(pD->pCtx1, dst->pResource,
@@ -2420,6 +2434,9 @@ tritonResourceResolveSubresource(D3D10DDI_HDEVICE hDevice,
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE dst = (PTRITON_RESOURCE)hDst.pDrvPrivate;
     PTRITON_RESOURCE src = (PTRITON_RESOURCE)hSrc.pDrvPrivate;
+    FD_COUNT(FD_C_RESOLVE);
+    FD_FIRST_DETAIL("copy: first ResolveSubresource dst=%u %ux%u p%u s%u src=%u %ux%u "
+                    "p%u s%u", FD_RID(dst), FD_RID(src));
     if (pD != NULL && dst != NULL && src != NULL &&
         dst->pResource != NULL && src->pResource != NULL)
         ID3D11DeviceContext1_ResolveSubresource(pD->pCtx1, dst->pResource,

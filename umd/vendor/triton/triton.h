@@ -422,6 +422,7 @@ typedef enum TRITON_SHADER_KIND {
 
 typedef struct TRITON_QUERY {
     ID3D11Query       *pQuery;
+    UINT               DdiType;  /* D3D10DDI_QUERY, first-draw call map only */
 } TRITON_QUERY, *PTRITON_QUERY;
 
 typedef struct TRITON_SHADER {

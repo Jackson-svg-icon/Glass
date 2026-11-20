@@ -14,6 +14,7 @@
 
 #include "triton.h"
 #include "triton_log.h"
+#include "tritonFirstDraw.h"
 
 /* D3D10/11_1 DDI enums share the underlying integer values with their
  * D3D11 counterparts where d3d10umddi.h says "HW consumes values
@@ -672,6 +673,9 @@ tritonDraw(D3D10DDI_HDEVICE hDevice, UINT VertexCount, UINT StartVertexLocation)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_DRAW);
+    FD_FIRST_DETAIL("draw: first Draw vertices=%u start=%u", VertexCount,
+                    StartVertexLocation);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_Draw(pD->pCtx1, VertexCount, StartVertexLocation);
@@ -683,6 +687,9 @@ tritonDrawIndexed(D3D10DDI_HDEVICE hDevice, UINT IndexCount,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_DRAW_INDEXED);
+    FD_FIRST_DETAIL("draw: first DrawIndexed indices=%u start=%u base=%d",
+                    IndexCount, StartIndexLocation, BaseVertexLocation);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_DrawIndexed(pD->pCtx1, IndexCount, StartIndexLocation, BaseVertexLocation);
@@ -695,6 +702,9 @@ tritonDrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_DRAW_INSTANCED);
+    FD_FIRST_DETAIL("draw: first DrawInstanced vertices=%u instances=%u",
+                    VertexCountPerInstance, InstanceCount);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_DrawInstanced(pD->pCtx1, VertexCountPerInstance, InstanceCount,
@@ -708,6 +718,9 @@ tritonDrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_DRAW_INDEXED_INSTANCED);
+    FD_FIRST_DETAIL("draw: first DrawIndexedInstanced indices=%u "
+                    "instances=%u", IndexCountPerInstance, InstanceCount);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_DrawIndexedInstanced(pD->pCtx1, IndexCountPerInstance, InstanceCount,
@@ -720,6 +733,8 @@ tritonDrawAuto(D3D10DDI_HDEVICE hDevice)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_DRAW_AUTO);
+    FD_FIRST_DETAIL("draw: first DrawAuto");
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_DrawAuto(pD->pCtx1);
@@ -731,6 +746,8 @@ tritonDrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_DRAW_INDIRECT);
+    FD_FIRST_DETAIL("draw: first DrawInstancedIndirect offset=%u", Offset);
     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
     if (!pD || !r || !r->pResource) return;
@@ -744,6 +761,9 @@ tritonDrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_DRAW_INDEXED_INDIRECT);
+    FD_FIRST_DETAIL("draw: first DrawIndexedInstancedIndirect offset=%u",
+                    Offset);
     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
     if (!pD || !r || !r->pResource) return;
@@ -756,6 +776,8 @@ tritonDispatch(D3D10DDI_HDEVICE hDevice, UINT X, UINT Y, UINT Z)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_DISPATCH);
+    FD_FIRST_DETAIL("compute: first Dispatch groups=%ux%ux%u", X, Y, Z);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     ID3D11DeviceContext1_Dispatch(pD->pCtx1, X, Y, Z);
@@ -767,6 +789,9 @@ tritonDispatchIndirect(D3D10DDI_HDEVICE hDevice,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    FD_COUNT(FD_C_DISPATCH_INDIRECT);
+    FD_FIRST_DETAIL("compute: first DispatchIndirect offset=%u (group "
+                    "counts are in the buffer)", Offset);
     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
     if (!pD || !r || !r->pResource) return;
@@ -782,6 +807,16 @@ tritonSoSetTargets(D3D10DDI_HDEVICE hDevice, UINT NumBuffers, UINT ClearTargets,
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     TRITON_DDI_PROGRESS();
+    if (phBuffers != NULL && NumBuffers <= D3D11_SO_BUFFER_SLOT_COUNT) {
+        for (UINT k = 0; k < NumBuffers; ++k) {
+            if (phBuffers[k].pDrvPrivate != NULL) {
+                FD_COUNT(FD_C_SO);
+                FD_FIRST_DETAIL("so: first non-empty SoSetTargets buffers=%u "
+                                "first-set=%u", NumBuffers, k);
+                break;
+            }
+        }
+    }
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD) return;
     /* ClearTargets is a hint: how many trailing slots beyond NumBuffers
