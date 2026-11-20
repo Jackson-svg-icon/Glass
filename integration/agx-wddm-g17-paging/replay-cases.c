@@ -1328,12 +1328,13 @@ static void qai_storm(ULONG queries)
 
 static void c2b_storm(void)
 {
-    ULONG jw, jf, calls;
+    ULONG jw, jf, calls, pw;
     uint32_t since;
 
     begin_case("c2b_storm");
     since = journal_total();
     jw = reg_writes(QAI_JOURNAL), jf = reg_flushes(QAI_JOURNAL), calls = adapter->Probe.query_call_count;
+    pw = reg_writes(QAI_PROBE);
     qai_storm(60u * 22u);
     note_hex("c2b_storm journal writes", reg_writes(QAI_JOURNAL) - jw);
     note_hex("c2b_storm journal flushes", reg_flushes(QAI_JOURNAL) - jf);
@@ -1346,6 +1347,10 @@ static void c2b_storm(void)
     check(reg_writes(QAI_JOURNAL) - jw <= 3u + 60u,
           "journal writes over the 60 s storm <= the first pairs' 3 + one a second while dirty");
     check(adapter->Probe.query_call_count - calls == 1320u, "query_call_count counts every query: 1,320");
+    /* U2c: before U2a type 25 still fails, so its probe write is bounded to once a second; plus the latch's two
+     * new bits (NODEPERFDATA, ADAPTERPERFDATA). */
+    check(reg_writes(QAI_PROBE) - pw <= 2u + 61u,
+          "probe writes over the 60 s storm <= the latch's 2 + one a second while type 25 fails");
     check(journal_count_qai(QAI_NODEPERF, 44u, since) == 1u && journal_count_qai(QAI_ADAPTERPERF, 53u, since) == 1u,
           "the persisted journal holds one entry per pair: (24, 44 B) once, (25, 53 B) once");
     end_case("60 s, 22 queries a second, types 24 (44 B) and 25 (53 B)", "U2b case 4");
@@ -1429,6 +1434,101 @@ static void c2b_header_fresh(void)
     end_case("a dirty-only change during the storm", "U2b case 6b");
 }
 
+/* ---- U2c (design A2): the latch, and failing queries bounded ------------------------------------------- */
+
+/* The persisted probe record's qai_types_requested. */
+static int probe_bits(uint32_t *bits)
+{
+    struct kx_value *x = kx_find_value(QAI_PROBE);
+    if (x == NULL || x->size != sizeof(struct agxw_probe_result))
+        return 0;
+    *bits = ((const struct agxw_probe_result *)x->data)->qai_types_requested;
+    return 1;
+}
+
+/* Bit 0 (UMDRIVERPRIVATE, the hard-stop sign) reaches the registry by itself, at the same model time, when a
+ * user-mode driver's first query succeeds; the latch writes once per new bit. */
+static void c2c_latch(void)
+{
+    static struct agxw_paging_diagnostics diag;
+    ULONG pw;
+    uint32_t bits = 0;
+    uint64_t t0;
+    NTSTATUS s;
+
+    begin_case("c2c_latch");
+    check((adapter->Probe.qai_types_requested & (1u << AGXW_PROBE_QAI_UMDRIVERPRIVATE)) == 0u,
+          "bit 0 not yet requested");
+    pw = reg_writes(QAI_PROBE);
+    t0 = kx_clock_now();
+    s = qai(DXGKQAITYPE_UMDRIVERPRIVATE, &diag, sizeof(diag));
+    check(s == STATUS_SUCCESS, "UMDRIVERPRIVATE (paging diagnostics size) answers STATUS_SUCCESS");
+    check(reg_writes(QAI_PROBE) == pw + 1u && kx_clock_now() - t0 < QAI_SECOND / 100u,
+          "the first UMDRIVERPRIVATE query writes the probe record at once (one write, the same model time)");
+    check(probe_bits(&bits) && (bits & (1u << AGXW_PROBE_QAI_UMDRIVERPRIVATE)) != 0u,
+          "the persisted AgxwCapsProbeResult carries bit 0 of qai_types_requested");
+    pw = reg_writes(QAI_PROBE);
+    (void)qai(DXGKQAITYPE_UMDRIVERPRIVATE, &diag, sizeof(diag));
+    (void)qai(QAI_NODEPERF, qai_buf, 44u);
+    check(reg_writes(QAI_PROBE) == pw, "no new bit, no latch write (two successful repeats at OFF write nothing)");
+    end_case("after the storm: the first UMDRIVERPRIVATE query", "U2c case 7");
+}
+
+/* A failing query repeated 100 times over 10 s writes the probe record at most once a second. */
+static void c2c_failure_bound(void)
+{
+    ULONG pw;
+    NTSTATUS s = STATUS_SUCCESS;
+
+    begin_case("c2c_failure_bound");
+    pw = reg_writes(QAI_PROBE);
+    for (ULONG i = 0; i < 100u; i++) {
+        s = qai(QAI_ADAPTERPERF, qai_buf, 52u);
+        kx_clock_advance(QAI_SECOND / 10u);
+    }
+    check(s == STATUS_BUFFER_TOO_SMALL, "type 25 at 52 bytes: STATUS_BUFFER_TOO_SMALL");
+    note_hex("c2c_failure_bound probe writes", reg_writes(QAI_PROBE) - pw);
+    check(reg_writes(QAI_PROBE) - pw <= 11u, "100 failing queries over 10 s write the probe record <= 11 times");
+    end_case("type 25 at 52 bytes, 100 times over 10 s", "U2c case 8");
+}
+
+/* The latch at every diagnostics level: one write each, carrying the new bit. */
+static void c2c_level(LONG level, UINT type, void *buf, UINT size, uint32_t bit, const char *once,
+                      const char *carries)
+{
+    ULONG pw;
+    uint32_t bits = 0;
+
+    adapter->TunableDiagnosticsLevel = level;
+    check((adapter->Probe.qai_types_requested & (1u << bit)) == 0u, "the level's type not yet requested");
+    pw = reg_writes(QAI_PROBE);
+    (void)qai(type, buf, size);
+    check(reg_writes(QAI_PROBE) == pw + 1u, once);
+    check(probe_bits(&bits) && (bits & (1u << bit)) != 0u, carries);
+    adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;
+}
+
+static void c2c_levels(void)
+{
+    static DXGK_64_BIT_ONLY_CAPS caps64;
+    static DXGK_DISPLAY_DRIVERCAPS_EXTENSION capsx;
+
+    begin_case("c2c_levels");
+    c2c_level((LONG)AGXW_DIAG_LEVEL_OFF, DXGKQAITYPE_64BITONLYCAPS, &caps64, sizeof(caps64),
+              AGXW_PROBE_QAI_64BITONLYCAPS,
+              "at OFF the first query of a new type writes the probe record once (the latch)",
+              "at OFF the persisted record carries the new bit");
+    c2c_level((LONG)AGXW_DIAG_LEVEL_COUNTERS, DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION, &capsx, sizeof(capsx),
+              AGXW_PROBE_QAI_DISPLAY_DRIVERCAPS_EXTENSION,
+              "at COUNTERS the first query of a new type writes the probe record once (the latch)",
+              "at COUNTERS the persisted record carries the new bit");
+    /* An unknown type answers STATUS_NOT_SUPPORTED and sets the OTHER bit. */
+    c2c_level((LONG)AGXW_DIAG_LEVEL_FULL, 999u, qai_buf, sizeof(qai_buf), AGXW_PROBE_QAI_OTHER,
+              "at FULL the first query of a new type writes the probe record once (the latch)",
+              "at FULL the persisted record carries the new bit");
+    end_case("the latch at OFF, COUNTERS and FULL", "U2c case 9 (its FULL arm a pin)");
+}
+
 static void qai_cases(void)
 {
     qai_harness_reach();
@@ -1436,6 +1536,9 @@ static void qai_cases(void)
     c2b_new_pair();
     c2b_refusal_still_urgent();
     c2b_header_fresh();
+    c2c_latch();
+    c2c_failure_bound();
+    c2c_levels();
 }
 
 #if defined(REPLAY_TRAP_SELFTEST)
