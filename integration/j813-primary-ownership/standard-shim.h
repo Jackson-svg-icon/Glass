@@ -21,7 +21,13 @@ typedef int MEMORY_CACHING_TYPE; typedef int D3DDDIFORMAT;
  * snapshot copy piece stays inside one 16 KiB slot page. The copy itself is memcpy, as before. */
 #define PIECE_LOG 8192u
 static int piece_watch;static size_t piece_count;static struct {void*d;size_t n;} pieces[PIECE_LOG];
-static void model_copy(void*d,const void*s,size_t n){if(piece_watch&&piece_count<PIECE_LOG){pieces[piece_count].d=d;pieces[piece_count].n=n;piece_count++;}memcpy(d,s,n);}
+/* 0.20.3.0 U1a: barriers are logged in order with the copies while barrier_watch is set (KeMemoryBarrier = DMB SY,
+ * _DataSynchronizationBarrier = DSB SY on ARM64), so a case can show which barrier follows the last slot store. */
+static int barrier_watch,bar_n;static unsigned long ev_seq,last_copy_seq;static struct {char k;unsigned long seq;} bar[64];
+static void model_barrier(char k){if(barrier_watch&&bar_n<64){bar[bar_n].k=k;bar[bar_n].seq=++ev_seq;bar_n++;}}
+#define KeMemoryBarrier() model_barrier('M')
+#define _DataSynchronizationBarrier() model_barrier('D')
+static void model_copy(void*d,const void*s,size_t n){if(piece_watch&&piece_count<PIECE_LOG){pieces[piece_count].d=d;pieces[piece_count].n=n;piece_count++;}if(barrier_watch)last_copy_seq=++ev_seq;memcpy(d,s,n);}
 #define RtlCopyMemory(d,s,n) model_copy(d,s,n)
 #else
 #define RtlCopyMemory(d,s,n) memcpy(d,s,n)
@@ -71,7 +77,10 @@ static void model_copy(void*d,const void*s,size_t n){if(piece_watch&&piece_count
 #define FIELD_OFFSET(t,f) offsetof(t,f)
 #define CONTAINING_RECORD(p,t,f) ((t*)((char*)(p)-offsetof(t,f)))
 #define RtlZeroMemory(p,n) memset(p,0,n)
+#ifndef AGXW_SHIM_MM_MODEL
 #define KeMemoryBarrier() ((void)0)
+#define _DataSynchronizationBarrier() ((void)0)
+#endif
 static int irql,profile=AGXW_PROFILE_J813,chunk_calls,fail_chunk,bad_physical,chunk_live,meta_calls,fail_meta,meta_live,locked,bug_expected;
 static jmp_buf bug;
 static int KeGetCurrentIrql(void){return irql;}
@@ -81,10 +90,16 @@ static void *ExAllocatePool2(int f,size_t n,int tag){(void)f;(void)tag;if(++meta
 static void ExFreePoolWithTag(void*p,int tag){(void)tag;assert(p);meta_live--;free(p);}
 static _Noreturn void KeBugCheckEx(int c,uintptr_t a,uintptr_t b,uintptr_t d,uintptr_t e){(void)c;(void)a;(void)b;(void)d;(void)e;if(bug_expected)longjmp(bug,1);abort();}
 typedef struct {int64_t QuadPart;} PHYSICAL_ADDRESS;
-static void*chunk_ptr[64];static size_t chunk_size[64];
-static void *MmAllocateContiguousMemorySpecifyCacheNode(size_t n,PHYSICAL_ADDRESS l,PHYSICAL_ADDRESS h,PHYSICAL_ADDRESS b,int cache,int node){(void)l;(void)h;(void)b;(void)node;assert(cache==MmNonCached&&!locked);if(++chunk_calls==fail_chunk)return NULL;void*p=malloc(n);assert(p);chunk_ptr[chunk_calls]=p;chunk_size[chunk_calls]=n;chunk_live++;return p;}
+/* Contiguous chunks (0.20.3.0 U1a expectation): the pool's chunks are MmNonCached and U1a's own slot chunks
+ * MmWriteCombined; no other type is asked for, each chunk's type is recorded (chunk_cache, for the cases) and a chunk
+ * is freed with the type it was allocated with. Bases are 4 KiB aligned (MmGetPhysicalAddress below). */
+static void*chunk_ptr[128];static size_t chunk_size[128];static int chunk_cache[128];
+static void *MmAllocateContiguousMemorySpecifyCacheNode(size_t n,PHYSICAL_ADDRESS l,PHYSICAL_ADDRESS h,PHYSICAL_ADDRESS b,int cache,int node){(void)l;(void)h;(void)b;(void)node;assert((cache==MmNonCached||cache==MmWriteCombined)&&!locked);if(++chunk_calls==fail_chunk)return NULL;assert(chunk_calls<128);void*p=malloc(n);assert(p);chunk_ptr[chunk_calls]=p;chunk_size[chunk_calls]=n;chunk_cache[chunk_calls]=cache;chunk_live++;return p;}
 static PHYSICAL_ADDRESS MmGetPhysicalAddress(void*p){for(int i=1;i<=chunk_calls;i++)if(chunk_ptr[i]==p)return(PHYSICAL_ADDRESS){bad_physical==i?((int64_t)1<<42):0x10000000ll+(int64_t)i*0x800000+4096};abort();}
-static void MmFreeContiguousMemorySpecifyCache(void*p,size_t n,int cache){assert(cache==MmNonCached);for(int i=1;i<=chunk_calls;i++)if(chunk_ptr[i]==p){assert(n==chunk_size[i]);chunk_ptr[i]=NULL;chunk_live--;free(p);return;}abort();}
+static void MmFreeContiguousMemorySpecifyCache(void*p,size_t n,int cache){for(int i=1;i<=chunk_calls;i++)if(chunk_ptr[i]==p){assert(n==chunk_size[i]&&cache==chunk_cache[i]);chunk_ptr[i]=NULL;chunk_live--;free(p);return;}abort();}
+/* For the cases: the live chunk holding physical address pa (0 when none), and the host bytes the DCP would read there. */
+static int model_pa_chunk(uint64_t pa){for(int i=1;i<=chunk_calls;i++)if(chunk_ptr[i]){uint64_t b=(uint64_t)MmGetPhysicalAddress(chunk_ptr[i]).QuadPart;if(pa>=b&&pa<b+chunk_size[i])return i;}return 0;}
+static unsigned char*model_pa_host(uint64_t pa){int i=model_pa_chunk(pa);return i?(unsigned char*)chunk_ptr[i]+(pa-(uint64_t)MmGetPhysicalAddress(chunk_ptr[i]).QuadPart):NULL;}
 typedef struct {ULONG SizeOfBitMap;ULONG*Buffer;} RTL_BITMAP;
 static void RtlInitializeBitMap(RTL_BITMAP*b,ULONG*p,ULONG n){b->SizeOfBitMap=n;b->Buffer=p;}
 static bool bit(RTL_BITMAP*b,ULONG i){return(b->Buffer[i/32]>>(i%32))&1;}
@@ -108,6 +123,17 @@ typedef struct {bool InUse;uint64_t Generation;SIZE_T OffsetInPages,NumberOfPage
 typedef struct _ADAPTER {void *G17PrimaryWriteQuarantine;AMAP *ApertureMappings;ULONG ApertureMappingCapacity;LONG64 AllocationShadowCopyInBytes,AllocationShadowCopyOutBytes;LONG DisplayScanoutMode,DisplayFlipPoisoned,DisplayBltFlipNoSlotCount,DisplayBltFlipRefusedCount,DisplayBltFlipQueuedCount;LONG64 DisplayBltFlipPendingAddress,DisplayFlipGeneration;void*DisplayBltFlipPendingAllocation;LONG PagingFailureDetail;ULONG G17PrimaryWriteQuarantineCount;bool G17PrimaryWriteContract,Started,Stopping;void*G17PrimaryPool;LONG BackingPoolReady;ULONG BackingPoolPageCount;struct{ULONG kmd_noncached_first_page;}BackingPoolPartition;struct{uint64_t data_base;}BackingPoolHeader;PPFN_NUMBER AperturePagePfns;SIZE_T AperturePageCount;} ADAPTER,*PAGXW_ADAPTER;
 static ADAPTER adapter;
 static void AgxwMemoryLock(PAGXW_ADAPTER a){(void)a;assert(!locked);locked=1;}
+/* 0.20.3.0 U1a: the pool's start parameters (driver-key DWORDs) and its AgxwJ813SnapshotSlotV1 record, modelled at
+ * the driver's own two helpers (outside the extracted pool block; their bodies call AgxwReadDriverKeyDword and
+ * IoOpenDeviceRegistryKey / ZwSetValueKey / ZwFlushKey, compiled by g17-paging and native). A record write is
+ * outside AgxwMemoryLock; each is captured with its flush flag. Absent unless a case sets slot_param_present. */
+#include <wchar.h>
+static int slot_param_present,slot_param_reads,param_reads;static ULONG slot_param;
+static BOOLEAN AgxwG17PoolParameter(PAGXW_ADAPTER a,const wchar_t*name,ULONG*v){(void)a;param_reads++;if(wcscmp(name,L"AgxwJ813SnapshotSlotCache")==0){slot_param_reads++;if(slot_param_present){*v=slot_param;return TRUE;}}return FALSE;}
+struct agxw_j813_snapshot_slot_v1;
+#define SLOT_RECORD_BYTES 40
+static int slot_writes,slot_flushes;static unsigned char slot_record[8][SLOT_RECORD_BYTES];static int slot_record_flush[8];
+static void AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER a,const struct agxw_j813_snapshot_slot_v1*r,BOOLEAN f){(void)a;assert(!locked&&r);if(slot_writes<8){memcpy(slot_record[slot_writes],r,SLOT_RECORD_BYTES);slot_record_flush[slot_writes]=f;}slot_writes++;if(f)slot_flushes++;}
 static void AgxwMemoryUnlock(PAGXW_ADAPTER a){(void)a;assert(locked);locked=0;}
 static const struct agxw_hardware_profile*AgxwHardwareProfile(PAGXW_ADAPTER a){(void)a;return agxw_profile_lookup(profile);}
 static bool AgxwUsesG17Backend(PAGXW_ADAPTER a){(void)a;return true;}
