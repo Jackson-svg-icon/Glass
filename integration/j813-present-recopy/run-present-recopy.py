@@ -100,6 +100,17 @@ MUTANTS = [
                                     "            (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;\n"
                                     "    {\n"), None)]),
 ]
+# 0.20.3.0 origin counter (design r2 A7): each dies by its witness line in its own case (the witness rule; the
+# mutants above keep G11's any-case rule).
+ORIGIN_MUTANTS = [
+    ('mo-swapped', [("        (SetAddressFlags & AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u,\n",
+                     "        (SetAddressFlags & AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) == 0u,\n")],
+     'origin-counts', 'FAIL origin: set_address_copies == 3 (the flips from DxgkDdiSetVidPnSourceAddress)'),
+    ('mo-every-refill', [("    if (!due)\n        return;\n", ""),
+                         ("    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &record, sizeof(record));\n",
+                          "    if (due)\n        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &record, sizeof(record));\n")],
+     'origin-flush-with-v1', 'FAIL five more refills within the second: neither value written again'),
+]
 CASES = ['h1-modeset-01', 'h1-modeset-05', 'blt-after-01', 'blt-after-04', 'blt-after-05', 'non-unified-cookie',
          'modeset-missing-01', 'modeset-missing-05', 'null-allocation-set',
          'cookie-modechange', 'h1-sequence', 'cookie-flip', 'cookie-blt', 'fresh-each-present', 'record-counts', 'hold-both-busy', 'first-into-slot0', 'quiesce-race', 'stuck-swap',
@@ -245,6 +256,14 @@ def main():
         res = run_cases(exe, where)
         killers = sorted(c for c, v in res.items() if v['result'] != 'PASS')
         mutants.append({'name': name, 'killed': bool(killers), 'killed_by': killers})
+    for name, edits, case, witness in ORIGIN_MUTANTS:
+        where = o / 'mutants' / name
+        exe, _ = build_kmd.build(where, None, mutate=edits)
+        res = run_cases(exe, where)
+        killers = sorted(c for c, v in res.items() if v['result'] != 'PASS')
+        hit = witness in res.get(case, {}).get('lines', []) and \
+            witness not in runs['code']['cases'].get(case, {}).get('lines', [])
+        mutants.append({'name': name, 'killed': hit, 'killed_by': killers, 'witness_case': case, 'witness': witness})
     runs['mutants'] = mutants
     decoder = decoder_cases(o)
     decoded = origin_decoded(o, o / 'code' / 'case-origin-counts.log')
