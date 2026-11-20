@@ -236,6 +236,8 @@ typedef struct _AGXW_G17R_STATE {
      * sets refused for a displayed direct primary; raw table page resolutions. */
     volatile LONG DirectPrimaryBusy;
     volatile LONG RawTablePages;
+    /* Part 4 (interlocked): sticky-cause flips dropped under R1. */
+    volatile LONG StickyDrops;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -415,6 +417,24 @@ VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, UL
                    (VmId & 0xffu) | (AllocationHeld ? 1u << 8 : 0u) | (RecordHeld ? 1u << 9 : 0u) |
                        ((Site & 3u) << 10),
                    ((ULONGLONG)(count & 0xffffffu) << 40) | ((GpuVa >> 14) & UINT64_C(0xffffffffff)));
+}
+
+/* Part 4: a sticky-cause standard-primary flip dropped under R1 (the flip
+ * worker, PASSIVE, no lock held). Counted, journalled at counts 1, 2, 4, ...
+ * (layout at AGXW_G17_REASON_STICKY_DROP). */
+_Use_decl_annotations_
+VOID AgxwG17RenderJournalStickyDrop(PAGXW_ADAPTER Adapter, ULONG Cause, ULONG64 Generation)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONG count;
+
+    if (st == NULL)
+        return;
+    count = (ULONG)InterlockedIncrement(&st->StickyDrops);
+    if (count == 0u || (count & (count - 1u)) != 0u)
+        return;
+    AgxwG17rRecord(st, AGXW_G17_DDI_PRESENT, AGXW_G17_REASON_STICKY_DROP, 0, Cause,
+                   ((ULONGLONG)count << 32) | (Generation & 0xffffffffu));
 }
 
 /* Q12: a 16 KiB aperture table address resolved to its raw pages. DeviceLock

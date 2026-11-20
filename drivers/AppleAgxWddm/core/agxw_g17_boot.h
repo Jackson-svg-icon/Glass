@@ -790,7 +790,15 @@ enum agxw_g17_ddi_reason {
      * [31:8] (saturating); detail = count << 32 | raw physical >> 14 [31:0]
      * (saturating). A SetRoot that reaches it is refused afterwards as
      * RESOLVED_MISMATCH unless the desired root is that raw page. */
-    AGXW_G17_REASON_RAW_TABLE_PAGE = 50
+    AGXW_G17_REASON_RAW_TABLE_PAGE = 50,
+    /* FAILURE-MODES-user-present-path-2.md part 4 (report-only case),
+     * PRESENT: a flip of a standard primary with a sticky cause (quarantined,
+     * or a failed CPU write) dropped under R1 because a non-snapshot surface
+     * is cached; nothing it does moves the panel off that surface. Counted;
+     * journalled at counts 1, 2, 4, ... status 0, where = the cause
+     * (enum agxw_display_cwrc_cause), detail = count << 32 | flip generation
+     * [31:0]. */
+    AGXW_G17_REASON_STICKY_DROP = 51
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {

@@ -105,7 +105,8 @@ struct agxw_j813_snapshot_copy_v2 {
     uint64_t busy_gpu;                    /* refills a standard primary's readiness refused BUSY (0 by design) */
     uint64_t cwrc_not_scannable;          /* L2 (first-draw round 2): another allocation's view refused */
     uint64_t l2_held_direct_cached;       /* L2 not completed (today's drop): a non-snapshot surface is cached */
-    uint64_t cwrc_direct_cached;          /* S1 causes completed while a non-snapshot surface is cached */
+    uint64_t cwrc_direct_cached;          /* S1 causes DROPPED (no completion) while a non-snapshot surface is cached
+                                           * (part 3 R1; before 1b335ce: completed) */
 };
 
 #if defined(__cplusplus)

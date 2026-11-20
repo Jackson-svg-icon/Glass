@@ -305,6 +305,10 @@ static VOID AgxwDisplayDereferenceV3(_Inout_ PAGXW_ADAPTER Adapter)
 }
 
 static KDEFERRED_ROUTINE AgxwDisplayParkDpc;
+/* Part 4: the coalesce ends the park of a flip it releases. */
+static VOID AgxwDisplayEndPark(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG64 Generation,
+    _In_ enum agxw_display_park_end How);
 
 VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 {
@@ -947,6 +951,9 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
         }
     }
+    /* Part 4: no flip is queued now, so no park may stand. The cancel above
+     * ran before the drain; a pass past its live check could still arm one. */
+    AgxwDisplayCancelPark(Adapter);
 
     if (InterlockedCompareExchange(
             &Adapter->DisplayScanoutMode, 0, 0) ==
@@ -2836,6 +2843,11 @@ static VOID AgxwDisplayCoalescePowerWake(_Inout_ PAGXW_ADAPTER Adapter)
             continue;
         }
         view = slot->View;
+        /* Part 4: a park never outlives its flip (keyed: a no-op unless this
+         * slot's generation is the parked one). No worker runs here. */
+        AgxwDisplayEndPark(Adapter, slot->Generation,
+                           (enum agxw_display_park_end)agxw_display_park_end_for_exit(
+                               AGXW_DISPLAY_FLIP_EXIT_RELEASED, AGXW_DISPLAY_CWRC_NONE));
         AgxwDisplayReleaseFlipSlot(slot);
         if (view.Allocation != NULL) {
             AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
@@ -3032,13 +3044,19 @@ static BOOLEAN AgxwDisplayParkExpired(
     return FALSE;
 }
 
-/* The park of Generation (if any) ends: cancel the timer, clear, count. */
+/* The park of Generation (if any) ends: cancel the timer, clear, count.
+ * Part 4 invariant: park state set implies the parked flip is still queued
+ * READY. Every exit by which a flip leaves calls this with its own generation
+ * (the worker's FlipDone, the coalesce, the stop's cancel); keyed and
+ * idempotent, so a second call or another generation's call does nothing. */
 static VOID AgxwDisplayEndPark(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG64 Generation,
     _In_ enum agxw_display_park_end How)
 {
     LONG cause;
 
+    if (How == AGXW_DISPLAY_PARK_END_KEEP)
+        return;
     if ((ULONG64)InterlockedCompareExchange64(
             &Adapter->DisplayParkGeneration, 0, 0) != Generation)
         return;
@@ -3138,18 +3156,20 @@ static BOOLEAN AgxwDisplayRetainedAllowed(_Inout_ PAGXW_ADAPTER Adapter, _In_ UL
     return FALSE;
 }
 
-/* Part 3 R2: the worker's tail, after it cleared WorkQueued. TRUE when a park
- * is pending and its timer fired during the pass (its DPC's queue attempt may
- * have met WorkQueued at 1 and been lost) or its deadline passed. KeSetTimer
- * resets the timer's signal state at every arming, and the tail never arms
- * it. The rule is core's (agxw_display_park_tail_requeue, host-tested). */
-static BOOLEAN AgxwDisplayParkRequeueDue(_In_ PAGXW_ADAPTER Adapter)
+/* Part 3 R2, part 4: the worker's tail, after it cleared WorkQueued. TRUE when
+ * the park this pass armed (HeldGeneration; 0: none) still stands and its
+ * timer fired during the pass (its DPC's queue attempt may have met
+ * WorkQueued at 1 and been lost) or its deadline passed. Never for park state
+ * left from another flip. KeSetTimer resets the timer's signal state at every
+ * arming, and the tail never arms it. The rule is core's
+ * (agxw_display_park_tail_requeue, host-tested). */
+static BOOLEAN AgxwDisplayParkRequeueDue(_In_ PAGXW_ADAPTER Adapter, _In_ ULONG64 HeldGeneration)
 {
     return agxw_display_park_tail_requeue(
                AgxwDisplayLive(Adapter) ? 1 : 0,
                (uint32_t)InterlockedCompareExchange(&Adapter->DisplayParkCause, 0, 0),
                (uint64_t)InterlockedCompareExchange64(&Adapter->DisplayParkGeneration, 0, 0),
-               0u, /* part 4 cases commit: the held generation is wired in the next commit */
+               (uint64_t)HeldGeneration,
                InterlockedCompareExchange64(&Adapter->DisplayParkDeadline, 0, 0),
                (int64_t)KeQueryInterruptTime(),
                KeReadStateTimer(&Adapter->DisplayParkTimer) ? 1 : 0) != 0;
@@ -3161,6 +3181,7 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
     HANDLE gpu_write_blocked_allocation = NULL;
     BOOLEAN stopping = FALSE;          /* producer S1, I1.11 */
     BOOLEAN parked_slots_busy = FALSE; /* producer S1, I1.5 (b) */
+    ULONG64 park_held_generation = 0u; /* part 4: the park this pass armed */
 
     if (adapter == NULL) {
         return;
@@ -3415,10 +3436,13 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                     standard_state, AgxwJ813ProducerMode(adapter) ? 1 : 0,
                     AgxwDisplayParkExpired(adapter, generation, AGXW_DISPLAY_PARK_GPU_WRITE)
                         ? 1 : 0,
-                    &cause) == AGXW_DISPLAY_FLIP_RETAIN)
+                    &cause) == AGXW_DISPLAY_FLIP_RETAIN) {
                 cwrc = (enum agxw_display_cwrc_cause)cause;
-            else
+            } else {
                 gpu_write_blocked_allocation = view.Allocation;
+                /* Part 4: the park this pass armed; the tail's term is its. */
+                park_held_generation = generation;
+            }
         }
         if (gpu_write_blocked_allocation != NULL) {
             AgxwDisplayRecordWorkerBreak(
@@ -3429,19 +3453,25 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         (VOID)InterlockedExchange64(
             &adapter->DisplayFlipDequeuedGeneration, (LONG64)generation);
         if (cwrc != AGXW_DISPLAY_CWRC_NONE) {
-            AgxwDisplayEndPark(
-                adapter, generation,
-                cwrc == AGXW_DISPLAY_CWRC_EXPIRED ? AGXW_DISPLAY_PARK_END_EXPIRED
-                : (cwrc == AGXW_DISPLAY_CWRC_QUARANTINED ||
-                   cwrc == AGXW_DISPLAY_CWRC_CPU_WRITE_FAILED)
-                    ? AGXW_DISPLAY_PARK_END_LOSS
-                    : AGXW_DISPLAY_PARK_END_OTHER);
-            if (AgxwDisplayRetainedAllowed(adapter, (ULONG)cwrc)) {
+            const BOOLEAN allowed = AgxwDisplayRetainedAllowed(adapter, (ULONG)cwrc);
+
+            /* The end kind is core's (part 4); the same as before here. */
+            AgxwDisplayEndPark(adapter, generation,
+                               (enum agxw_display_park_end)agxw_display_park_end_for_exit(
+                                   allowed ? AGXW_DISPLAY_FLIP_EXIT_COMPLETED
+                                           : AGXW_DISPLAY_FLIP_EXIT_DROPPED,
+                                   (uint32_t)cwrc));
+            if (allowed) {
                 AgxwDisplayCompleteRetained(adapter, &mpo_state, address, generation, cwrc);
                 status = STATUS_SUCCESS;
             } else {
                 /* R1: today's drop (no completion), as for a refused refill. */
                 status = STATUS_DEVICE_BUSY;
+                /* Part 4, report-only: a sticky cause drops every later flip
+                 * of this primary while the direct surface stays cached. */
+                if (cwrc == AGXW_DISPLAY_CWRC_QUARANTINED ||
+                    cwrc == AGXW_DISPLAY_CWRC_CPU_WRITE_FAILED)
+                    AgxwG17RenderJournalStickyDrop(adapter, (ULONG)cwrc, generation);
             }
             goto FlipDone;
         }
@@ -3495,16 +3525,21 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                 if (action == AGXW_DISPLAY_FLIP_PARK_SLOTS) {
                     /* Both slots unretired (a late D590): park, slot READY. */
                     parked_slots_busy = TRUE;
+                    /* Part 4: the park this pass armed; the tail's term is its. */
+                    park_held_generation = generation;
                     AgxwDisplayRecordWorkerBreak(
                         adapter, AGXW_DISPLAY_WORKER_BREAK_PARKED_SLOTS_BUSY);
                     break;
                 }
                 if (action == AGXW_DISPLAY_FLIP_RETAIN) {
+                    const BOOLEAN allowed = AgxwDisplayRetainedAllowed(adapter, cause);
+
                     AgxwDisplayEndPark(adapter, generation,
-                                       cause == AGXW_DISPLAY_CWRC_EXPIRED
-                                           ? AGXW_DISPLAY_PARK_END_EXPIRED
-                                           : AGXW_DISPLAY_PARK_END_OTHER);
-                    if (AgxwDisplayRetainedAllowed(adapter, cause)) {
+                                       (enum agxw_display_park_end)agxw_display_park_end_for_exit(
+                                           allowed ? AGXW_DISPLAY_FLIP_EXIT_COMPLETED
+                                                   : AGXW_DISPLAY_FLIP_EXIT_DROPPED,
+                                           cause));
+                    if (allowed) {
                         AgxwDisplayCompleteRetained(adapter, &mpo_state, address, generation,
                                                     (enum agxw_display_cwrc_cause)cause);
                         status = STATUS_SUCCESS;
@@ -3515,7 +3550,10 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                 }
                 if (action == AGXW_DISPLAY_FLIP_REFILL && standard_state != 0u)
                     /* The refill copied: a park of this flip ends, woken. */
-                    AgxwDisplayEndPark(adapter, generation, AGXW_DISPLAY_PARK_END_COPIED);
+                    AgxwDisplayEndPark(adapter, generation,
+                                       (enum agxw_display_park_end)agxw_display_park_end_for_exit(
+                                           AGXW_DISPLAY_FLIP_EXIT_COPIED, AGXW_DISPLAY_CWRC_NONE));
+                /* A DROP (any other refill failure) ends the park at FlipDone. */
             }
             /* Seed a never-written primary from what the panel is already
              * showing, so a content-free ownership transition publishes a
@@ -3861,6 +3899,14 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
 FlipDone:
         (VOID)InterlockedExchange(
             &adapter->DisplayFlipLastStatus, (LONG)status);
+        /* Part 4: this flip leaves the READY queue here by every path (the
+         * slot is released below, or deferred occluded): a park of its
+         * generation ends now. A no-op when an earlier exit ended it or it
+         * was never parked; covers the refill DROP and the scan-out-
+         * unavailable exits, which had no end of their own. */
+        AgxwDisplayEndPark(adapter, generation,
+                           (enum agxw_display_park_end)agxw_display_park_end_for_exit(
+                               AGXW_DISPLAY_FLIP_EXIT_DONE, AGXW_DISPLAY_CWRC_NONE));
         if (deferred) {
             /* DEFERRED_OCCLUDED is invisible to the ordinary queue helper,
              * but a later SetAddress is still runnable and needs its own
@@ -3909,7 +3955,8 @@ FlipDone:
          * park timer runs it; only a completion that landed before the
          * WorkQueued clear needs this side to queue, or (part 3 R2) a timer
          * wake that met WorkQueued at 1 during this pass. */
-        if (AgxwDisplayHasReadyCompletion(adapter) || AgxwDisplayParkRequeueDue(adapter))
+        if (AgxwDisplayHasReadyCompletion(adapter) ||
+            AgxwDisplayParkRequeueDue(adapter, park_held_generation))
             AgxwQueueDisplayFlipWorker(adapter);
     } else if (gpu_write_blocked_allocation != NULL) {
         BOOLEAN still_pending;
@@ -3924,8 +3971,10 @@ FlipDone:
             adapter, gpu_write_blocked_allocation);
         ExReleasePushLockExclusive(&adapter->DeviceLock);
         KeLeaveCriticalRegion();
-        /* Part 3 R2: also a park whose timer wake this pass may have lost. */
-        if (!still_pending || AgxwDisplayParkRequeueDue(adapter))
+        /* Part 3 R2: also a park whose timer wake this pass may have lost,
+         * part 4: only the write-set park this pass armed. A direct-primary
+         * GPU-write hold passes 0 and behaves exactly as at b8fb1a9. */
+        if (!still_pending || AgxwDisplayParkRequeueDue(adapter, park_held_generation))
             AgxwQueueDisplayFlipWorker(adapter);
     } else {
         AgxwQueueDisplayFlipWorker(adapter);

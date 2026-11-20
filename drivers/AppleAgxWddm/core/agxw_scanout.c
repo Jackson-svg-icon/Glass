@@ -259,10 +259,14 @@ int agxw_display_park_tail_requeue(int live, uint32_t parked_cause, uint64_t par
                                    uint64_t held_generation, int64_t parked_deadline, int64_t now,
                                    int timer_fired)
 {
-    /* 1b335ce: any park state, whichever flip it names. */
-    (void)parked_generation;
-    (void)held_generation;
-    if (!live || parked_cause == 0u)
+    /* R2: the timer's wake can be lost in the queue's compare-and-swap while
+     * a pass runs; the tail, after it cleared WorkQueued, queues the pass the
+     * wake would have. Part 4: only for the park this pass parked or re-parked
+     * (its flip is the oldest READY one, which the next pass takes again);
+     * never for park state left from another flip. One extra pass at most:
+     * that pass expires or re-arms. */
+    if (!live || parked_cause == 0u || held_generation == 0u ||
+        parked_generation != held_generation)
         return 0;
     return timer_fired || now >= parked_deadline;
 }
@@ -278,16 +282,17 @@ static uint32_t agxw_display_park_end_for_cause(uint32_t cause)
 
 uint32_t agxw_display_park_end_for_exit(uint32_t exit_kind, uint32_t cause)
 {
-    /* 1b335ce: the park ended at a completion, an R1 drop and a copy only. */
+    /* Part 4: a park never outlives its flip. Only a flip that stays queued
+     * READY keeps it; every way of leaving ends it, an unknown one too. */
     switch (exit_kind) {
+    case AGXW_DISPLAY_FLIP_EXIT_HELD:
+        return AGXW_DISPLAY_PARK_END_KEEP;
     case AGXW_DISPLAY_FLIP_EXIT_COPIED:
         return AGXW_DISPLAY_PARK_END_COPIED;
     case AGXW_DISPLAY_FLIP_EXIT_COMPLETED:
-        return agxw_display_park_end_for_cause(cause);
     case AGXW_DISPLAY_FLIP_EXIT_DROPPED:
-        return cause != AGXW_DISPLAY_CWRC_NONE ? agxw_display_park_end_for_cause(cause)
-                                               : AGXW_DISPLAY_PARK_END_KEEP;
+        return agxw_display_park_end_for_cause(cause);
     default:
-        return AGXW_DISPLAY_PARK_END_KEEP;
+        return AGXW_DISPLAY_PARK_END_OTHER;
     }
 }

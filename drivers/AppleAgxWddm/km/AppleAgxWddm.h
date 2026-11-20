@@ -4691,6 +4691,8 @@ VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, UL
                                            BOOLEAN AllocationHeld, BOOLEAN RecordHeld,
                                            ULONGLONG GpuVa);
 VOID AgxwG17RenderJournalRawTablePage(PAGXW_ADAPTER Adapter, ULONG Where, ULONGLONG RawPhysical);
+/* Part 4: a sticky-cause flip dropped under R1 (flip worker, PASSIVE). */
+VOID AgxwG17RenderJournalStickyDrop(PAGXW_ADAPTER Adapter, ULONG Cause, ULONG64 Generation);
 /* L3: TRUE when Plan is a standard primary's plan (Memory.c's own test). */
 BOOLEAN AgxwAllocationPlanStandardPrimary(const struct agxw_allocation_plan *Plan);
 /* 0.20.3.0 U2b: TRUE the first time this adapter query (type, status) pair is seen. */
