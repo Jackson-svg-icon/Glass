@@ -172,12 +172,35 @@ uint32_t agxw_display_park_decide(uint32_t parked_cause, uint64_t parked_generat
  * zero means the drop (today's behaviour). direct_surface_cached: a cached
  * surface other than a pool snapshot slot is in use. */
 int agxw_display_retained_allowed(uint32_t cause, int direct_surface_cached);
-/* R2: nonzero when the worker's tail, after it cleared WorkQueued, must queue
- * another pass for the park (cause nonzero): its timer fired during the pass
- * (a wake the queue's compare-and-swap may have lost) or its deadline passed.
- * Never when the display is not live. */
-int agxw_display_park_tail_requeue(int live, uint32_t parked_cause, int64_t parked_deadline,
-                                   int64_t now, int timer_fired);
+/* R2 (part 4): nonzero when the worker's tail, after it cleared WorkQueued,
+ * must queue another pass for the park this pass is holding: held_generation
+ * is the generation this pass parked or re-parked (0: it parked nothing), and
+ * the park state must name it (cause nonzero, parked_generation equal). Then
+ * its timer fired during the pass (a wake the queue's compare-and-swap may
+ * have lost) or its deadline passed. Never when the display is not live. */
+int agxw_display_park_tail_requeue(int live, uint32_t parked_cause, uint64_t parked_generation,
+                                   uint64_t held_generation, int64_t parked_deadline, int64_t now,
+                                   int timer_fired);
+
+/* Part 4: how a park ends when its flip leaves (the invariant: park state set
+ * implies the parked flip is still queued READY). The end kinds are producer
+ * S1's (moved from km/AppleAgxWddmDisplay.c), plus KEEP. */
+enum agxw_display_park_end {
+    AGXW_DISPLAY_PARK_END_COPIED = 0,  /* the flip was copied: the wake came */
+    AGXW_DISPLAY_PARK_END_EXPIRED = 1, /* the deadline */
+    AGXW_DISPLAY_PARK_END_LOSS = 2,    /* a quarantine or failed CPU write named the primary */
+    AGXW_DISPLAY_PARK_END_OTHER = 3,
+    AGXW_DISPLAY_PARK_END_KEEP = 4     /* the flip stays queued READY: the park stands */
+};
+enum agxw_display_flip_exit {
+    AGXW_DISPLAY_FLIP_EXIT_HELD = 0,      /* the pass stopped on it; it stays READY */
+    AGXW_DISPLAY_FLIP_EXIT_COPIED = 1,    /* refilled; on to the present */
+    AGXW_DISPLAY_FLIP_EXIT_COMPLETED = 2, /* completed with the retained picture (cause) */
+    AGXW_DISPLAY_FLIP_EXIT_DROPPED = 3,   /* left with no completion (cause, or none) */
+    AGXW_DISPLAY_FLIP_EXIT_DONE = 4,      /* the worker's FlipDone: leaves READY by any path */
+    AGXW_DISPLAY_FLIP_EXIT_RELEASED = 5   /* its slot released outside the worker (coalesce, stop) */
+};
+uint32_t agxw_display_park_end_for_exit(uint32_t exit_kind, uint32_t cause);
 
 #if defined(__cplusplus)
 }

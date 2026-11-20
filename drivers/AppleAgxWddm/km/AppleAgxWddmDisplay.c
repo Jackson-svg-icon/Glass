@@ -2942,12 +2942,7 @@ static VOID AgxwDisplayRecordWorkerBreak(
 #define AGXW_DISPLAY_PARK_GPU_WRITE 1
 #define AGXW_DISPLAY_PARK_SLOTS_BUSY 2
 
-enum agxw_display_park_end {
-    AGXW_DISPLAY_PARK_END_COPIED,  /* the flip was copied: the wake came */
-    AGXW_DISPLAY_PARK_END_EXPIRED, /* the deadline: completed with retained content */
-    AGXW_DISPLAY_PARK_END_LOSS,    /* a quarantine named the primary (loss, TDR) */
-    AGXW_DISPLAY_PARK_END_OTHER,
-};
+/* enum agxw_display_park_end is core's (core/agxw_scanout.h, part 4). */
 
 /* I1.11: the scheduler DPC's own test before it queues the worker
  * (AppleAgxWddm.c AgxwDpcRoutine). The keep path clears these under
@@ -3153,6 +3148,8 @@ static BOOLEAN AgxwDisplayParkRequeueDue(_In_ PAGXW_ADAPTER Adapter)
     return agxw_display_park_tail_requeue(
                AgxwDisplayLive(Adapter) ? 1 : 0,
                (uint32_t)InterlockedCompareExchange(&Adapter->DisplayParkCause, 0, 0),
+               (uint64_t)InterlockedCompareExchange64(&Adapter->DisplayParkGeneration, 0, 0),
+               0u, /* part 4 cases commit: the held generation is wired in the next commit */
                InterlockedCompareExchange64(&Adapter->DisplayParkDeadline, 0, 0),
                (int64_t)KeQueryInterruptTime(),
                KeReadStateTimer(&Adapter->DisplayParkTimer) ? 1 : 0) != 0;

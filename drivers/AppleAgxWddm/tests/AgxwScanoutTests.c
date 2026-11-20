@@ -296,19 +296,57 @@ static void test_flip_decisions(void)
                       agxw_display_retained_allowed(AGXW_DISPLAY_CWRC_NONE, 1) == 0);
     }
 
-    /* Part 3 R2: the tail requeues a park whose wake may have been lost. */
+    /* Part 3 R2: the tail requeues a park whose wake may have been lost (the
+     * park this pass holds: generation 7 parked, held 7). */
     flip_case("R2: the timer fired while the pass ran: requeue",
-              agxw_display_park_tail_requeue(1, 1u, 1000 + bound, 1000 + bound / 2, 1) != 0);
+              agxw_display_park_tail_requeue(1, 1u, 7u, 7u, 1000 + bound, 1000 + bound / 2, 1) != 0);
     flip_case("R2: the deadline passed (no timer seen): requeue",
-              agxw_display_park_tail_requeue(1, 2u, 1000 + bound, 1000 + bound + 1, 0) != 0);
+              agxw_display_park_tail_requeue(1, 2u, 7u, 7u, 1000 + bound, 1000 + bound + 1, 0) != 0);
     flip_case("R2: exactly at the deadline: requeue",
-              agxw_display_park_tail_requeue(1, 1u, 1000 + bound, 1000 + bound, 0) != 0);
+              agxw_display_park_tail_requeue(1, 1u, 7u, 7u, 1000 + bound, 1000 + bound, 0) != 0);
     flip_case("R2: a park neither fired nor due: no requeue (the timer wakes it)",
-              agxw_display_park_tail_requeue(1, 1u, 1000 + bound, 1000 + bound - 1, 0) == 0);
+              agxw_display_park_tail_requeue(1, 1u, 7u, 7u, 1000 + bound, 1000 + bound - 1, 0) == 0);
     flip_case("R2: no park: no requeue, even with a stale timer state or deadline",
-              agxw_display_park_tail_requeue(1, 0u, 0, 1000 + bound, 1) == 0);
+              agxw_display_park_tail_requeue(1, 0u, 0u, 7u, 0, 1000 + bound, 1) == 0);
     flip_case("R2: not live (stop, keep, Remove): no requeue, even when due",
-              agxw_display_park_tail_requeue(0, 1u, 1000 + bound, 1000 + bound + 1, 1) == 0);
+              agxw_display_park_tail_requeue(0, 1u, 7u, 7u, 1000 + bound, 1000 + bound + 1, 1) == 0);
+    /* Part 4: only the park this pass is holding. */
+    flip_case("part 4: a pass that parked nothing (a direct GPU-write hold): no requeue on a stale park",
+              agxw_display_park_tail_requeue(1, 1u, 7u, 0u, 1000 + bound, 1000 + bound + 1, 1) == 0);
+    flip_case("part 4: a pass that parked generation 9 while the state names 7: no requeue",
+              agxw_display_park_tail_requeue(1, 1u, 7u, 9u, 1000 + bound, 1000 + bound + 1, 1) == 0);
+
+    /* Part 4: a park ends when its flip leaves, at every exit kind. */
+    flip_case("part 4: a held flip keeps its park",
+              agxw_display_park_end_for_exit(AGXW_DISPLAY_FLIP_EXIT_HELD, AGXW_DISPLAY_CWRC_NONE) ==
+                  AGXW_DISPLAY_PARK_END_KEEP);
+    flip_case("part 4: copied: ends, woken",
+              agxw_display_park_end_for_exit(AGXW_DISPLAY_FLIP_EXIT_COPIED, AGXW_DISPLAY_CWRC_NONE) ==
+                  AGXW_DISPLAY_PARK_END_COPIED);
+    flip_case("part 4: completed at the deadline: ends, expired",
+              agxw_display_park_end_for_exit(AGXW_DISPLAY_FLIP_EXIT_COMPLETED,
+                                             AGXW_DISPLAY_CWRC_EXPIRED) ==
+                  AGXW_DISPLAY_PARK_END_EXPIRED);
+    flip_case("part 4: completed, quarantined: ends, loss",
+              agxw_display_park_end_for_exit(AGXW_DISPLAY_FLIP_EXIT_COMPLETED,
+                                             AGXW_DISPLAY_CWRC_QUARANTINED) ==
+                  AGXW_DISPLAY_PARK_END_LOSS);
+    flip_case("part 4: an R1 drop at the deadline: ends, expired",
+              agxw_display_park_end_for_exit(AGXW_DISPLAY_FLIP_EXIT_DROPPED,
+                                             AGXW_DISPLAY_CWRC_EXPIRED) ==
+                  AGXW_DISPLAY_PARK_END_EXPIRED);
+    flip_case("part 4: dropped by a refill failure (no cause): ends",
+              agxw_display_park_end_for_exit(AGXW_DISPLAY_FLIP_EXIT_DROPPED, AGXW_DISPLAY_CWRC_NONE) ==
+                  AGXW_DISPLAY_PARK_END_OTHER);
+    flip_case("part 4: FlipDone (scan-out unavailable, a failed present, a deferral): ends",
+              agxw_display_park_end_for_exit(AGXW_DISPLAY_FLIP_EXIT_DONE, AGXW_DISPLAY_CWRC_NONE) ==
+                  AGXW_DISPLAY_PARK_END_OTHER);
+    flip_case("part 4: released by the coalesce or a stop: ends",
+              agxw_display_park_end_for_exit(AGXW_DISPLAY_FLIP_EXIT_RELEASED, AGXW_DISPLAY_CWRC_NONE) ==
+                  AGXW_DISPLAY_PARK_END_OTHER);
+    flip_case("part 4: an unknown exit kind ends the park rather than keep it",
+              agxw_display_park_end_for_exit(99u, AGXW_DISPLAY_CWRC_NONE) ==
+                  AGXW_DISPLAY_PARK_END_OTHER);
     check(g_flip_failed == 0, "flip worker decision cases");
 }
 
