@@ -53,9 +53,29 @@ MUTANTS = (
      "what": "J813sWriteRecords no longer writes AppleDisplayJ813OwnerV1",
      "old": "    if (J813S_OWNER_ARM(Run->Arm))\n        (VOID)J813sWriteRecord(Run->Pdo, L\"AppleDisplayJ813OwnerV1\",",
      "new": "    if (0)\n        (VOID)J813sWriteRecord(Run->Pdo, L\"AppleDisplayJ813OwnerV1\",",
-     "cases": ["record_harness_reach"],
+     "cases": ["record_harness_reach", "c3_periodic", "c3_dirty", "c3_stop", "c3_other_callers"],
      "must_fail": ["FAIL record_harness_reach: a dirty pass writes the session record once and the owner record "
                    "once"]},
+    # U3 (design A4).
+    {"name": "m3-flush-always",
+     "what": "J813sWriteRecord ignores Flush: every write flushed, the period-only one too",
+     "old": "    if (NT_SUCCESS(Status) && Flush)\n        Status = ZwFlushKey(Key);\n",
+     "new": "    if (NT_SUCCESS(Status) && (Flush || 1))\n        Status = ZwFlushKey(Key);\n",
+     "cases": ["c3_periodic"],
+     "must_fail": ["FAIL c3_periodic: a period-only write: ZwFlushKey x0"]},
+    {"name": "m3-flush-never",
+     "what": "J813sWriteRecord never flushes",
+     "old": "    if (NT_SUCCESS(Status) && Flush)\n        Status = ZwFlushKey(Key);\n",
+     "new": "    if (NT_SUCCESS(Status) && Flush && 0)\n        Status = ZwFlushKey(Key);\n",
+     "cases": ["c3_dirty", "c3_stop", "c3_other_callers"],
+     "must_fail": ["FAIL c3_dirty: a dirty write: ZwFlushKey x2",
+                   "FAIL c3_stop: the stop write: ZwFlushKey x2"]},
+    {"name": "m3-collect-unflushed",
+     "what": "the collect escape (AppleDisplayJ813OwnerCollect) passes FALSE",
+     "old": "                Run->BurstRecord, sizeof(Run->BurstRecord), TRUE)))",
+     "new": "                Run->BurstRecord, sizeof(Run->BurstRecord), FALSE)))",
+     "cases": ["c3_other_callers"],
+     "must_fail": ["FAIL c3_other_callers: the collect escape's write: ZwFlushKey x1"]},
 )
 
 
