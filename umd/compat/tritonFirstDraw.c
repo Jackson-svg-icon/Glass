@@ -5,6 +5,7 @@
  */
 #include <windows.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -175,6 +176,116 @@ tritonFdSetEars(void)
                 err == 0 && fp != NULL ? "ok" : "FAILED", (int)err);
 }
 
+/* ---- the latch: one dwm.exe process per boot gets a device -------------
+ * It removes the restart churn (boot 166: a dwm restart every ~1.5 s, each
+ * with new devices) and nothing else. The first dwm.exe to reach this point
+ * in a boot creates fd-latch-<boot>.pid in the log's folder with CREATE_NEW
+ * (the create is the atomic test) and is allowed every device for its life;
+ * every later dwm.exe of the boot is refused like an unswitched process.
+ * <boot> is the kernel's boot time minus its clock-adjustment bias
+ * (SystemTimeOfDayInformation BootTime - BootTimeBias): every system-time
+ * change moves both by the same delta, so the difference is constant within
+ * a boot and differs between boots. Anything unusable refuses (fail closed). */
+typedef LONG(NTAPI *PFN_FD_QUERY_SYSTEM_INFORMATION)(ULONG, PVOID, ULONG,
+                                                     PULONG);
+
+struct fd_timeofday { /* SYSTEM_TIMEOFDAY_INFORMATION (class 3) */
+    LARGE_INTEGER BootTime;
+    LARGE_INTEGER CurrentTime;
+    LARGE_INTEGER TimeZoneBias;
+    ULONG TimeZoneId;
+    ULONG Reserved;
+    ULONGLONG BootTimeBias;
+    ULONGLONG SleepTimeBias;
+};
+
+static INIT_ONCE g_fd_latch_once = INIT_ONCE_STATIC_INIT;
+static BOOL g_fd_latch_won;
+static char g_fd_latch_why[160] = "gate: refuse, latch: undecided";
+#define FD_LATCH_WHY(...) \
+    (void)_snprintf_s(g_fd_latch_why, sizeof(g_fd_latch_why), _TRUNCATE, \
+                      __VA_ARGS__)
+
+static BOOL CALLBACK
+tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    PFN_FD_QUERY_SYSTEM_INFORMATION query;
+    struct fd_timeofday tod;
+    ULONG got = 0;
+    LONG status = -1;
+    WCHAR path[MAX_PATH];
+    WCHAR *slash;
+    char text[64];
+    SYSTEMTIME now;
+    HANDLE file;
+    DWORD n = 0, error;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+
+    (void)once; (void)param; (void)ctx;
+    query = ntdll == NULL ? NULL :
+        (PFN_FD_QUERY_SYSTEM_INFORMATION)(void *)GetProcAddress(
+            ntdll, "NtQuerySystemInformation");
+    memset(&tod, 0, sizeof(tod));
+    if (query != NULL)
+        status = query(3u /* SystemTimeOfDayInformation */, &tod,
+                       (ULONG)sizeof(tod), &got);
+    if (status < 0 || got < offsetof(struct fd_timeofday, SleepTimeBias)) {
+        FD_LATCH_WHY("gate: refuse, latch: boot time query failed status "
+                    "0x%08lx length %lu", (unsigned long)status, got);
+        return TRUE;
+    }
+    wcscpy(path, g_fd_log);
+    slash = wcsrchr(path, L'\\');
+    if (slash == NULL || slash == path ||
+        (size_t)(slash - path) + 40u >= ARRAYSIZE(path)) {
+        FD_LATCH_WHY("gate: refuse, latch: no usable folder in the log path");
+        return TRUE;
+    }
+    if (_snwprintf_s(slash + 1, ARRAYSIZE(path) - (size_t)(slash + 1 - path),
+                     _TRUNCATE, L"fd-latch-%016llx.pid",
+                     (unsigned long long)((ULONGLONG)tod.BootTime.QuadPart -
+                                          tod.BootTimeBias)) < 0) {
+        FD_LATCH_WHY("gate: refuse, latch: marker name too long");
+        return TRUE;
+    }
+    file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                       CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        GetSystemTime(&now);
+        n = (DWORD)_snprintf_s(text, sizeof(text), _TRUNCATE,
+                               "pid %lu since %04u-%02u-%02u %02u:%02u:%02uZ",
+                               GetCurrentProcessId(), now.wYear, now.wMonth,
+                               now.wDay, now.wHour, now.wMinute, now.wSecond);
+        if ((int)n > 0)
+            (void)WriteFile(file, text, n, &n, NULL);
+        CloseHandle(file);
+        g_fd_latch_won = TRUE;
+        tritonFdLog("gate: latch won, marker %ls", slash + 1);
+        return TRUE;
+    }
+    error = GetLastError();
+    if (error != ERROR_FILE_EXISTS) {
+        FD_LATCH_WHY("gate: refuse, latch: marker %ls create failed %lu",
+                    slash + 1, error);
+        return TRUE;
+    }
+    n = 0;
+    file = CreateFileW(path, GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        if (!ReadFile(file, text, (DWORD)sizeof(text) - 1u, &n, NULL))
+            n = 0;
+        CloseHandle(file);
+    }
+    text[n] = '\0';
+    for (DWORD i = 0; i < n; ++i)
+        if (text[i] < ' ' || text[i] > '~')
+            text[i] = '?';
+    FD_LATCH_WHY("gate: refuse, latch held by %s", n != 0u ? text : "pid ? since ?");
+    return TRUE;
+}
+
 int
 tritonFirstDrawGate(void)
 {
@@ -222,6 +333,12 @@ tritonFirstDrawGate(void)
     if (!dwm) {
         tritonFdLog("gate: refuse, AgxwFirstDrawUmd set but process is not "
                     "dwm.exe");
+        return 0;
+    }
+    /* One dwm.exe process per boot (decided once per process). */
+    InitOnceExecuteOnce(&g_fd_latch_once, tritonFdLatchDecide, NULL, NULL);
+    if (!g_fd_latch_won) {
+        tritonFdLog("%s", g_fd_latch_why);
         return 0;
     }
     /* Both views, before the backend loads: the Win32 block (read by this
