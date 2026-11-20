@@ -2086,6 +2086,74 @@ static VOID AgxwApertureLedger(PAGXW_ADAPTER Adapter,
     Ledger->release = AgxwApertureLedgerRelease;
 }
 
+/* MAP/UNMAP_APERTURE_SEGMENT refusals, one PagingFailureDetail each
+ * (FAILURE-MODES-aperture-map.md, the record). All are 200 or more, so no
+ * >= 161/181/191 hand-off of the update path can read one as its own. */
+#define AGXW_APERTURE_DETAIL_MAP_BUSY 200u          /* the new allocation's owner is busy */
+#define AGXW_APERTURE_DETAIL_MAP_ARGUMENT 201u      /* a malformed request */
+#define AGXW_APERTURE_DETAIL_MAP_LIVE_BUSY 202u     /* a live overlap's owner is busy */
+#define AGXW_APERTURE_DETAIL_MAP_NOT_REPLAY 203u    /* the one live overlap is not an exact replay */
+#define AGXW_APERTURE_DETAIL_MAP_LIVE_OVERLAP 204u  /* a live overlap among others */
+#define AGXW_APERTURE_DETAIL_MAP_LEDGER 205u        /* the ledger breaks its own rules */
+#define AGXW_APERTURE_DETAIL_MAP_SLOTS 206u         /* no free ledger slot */
+#define AGXW_APERTURE_DETAIL_UNMAP_ARGUMENT 210u    /* a malformed request */
+#define AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY 211u   /* a live entry's owner is busy */
+#define AGXW_APERTURE_DETAIL_UNMAP_DISPLAY 212u     /* the display still holds a live entry */
+#define AGXW_APERTURE_DETAIL_UNMAP_SHADOW 213u      /* shadow preflight: a 16 KiB table page cut,
+                                                     * or the table transaction already in use */
+#define AGXW_APERTURE_DETAIL_UNMAP_LEDGER 215u      /* the ledger breaks its own rules */
+#define AGXW_APERTURE_DETAIL_UNMAP_SLOTS 216u       /* no free ledger slot */
+
+/* A refused map or unmap: its detail, and in the update-shape fields of the
+ * failure record (written for UPDATE_PAGE_TABLE otherwise; read them with
+ * AgxwPagingFailureOperation 5 or 6) the request and the conflicting entry:
+ * StartIndex/EntryCount = the request's first page and pages,
+ * AllocationOffset/AllocationSize = the conflicting entry's first page and
+ * pages, Mode = 0 none, 1 live, 2 dummy, HasAllocation = the request named an
+ * allocation; the other shape fields are zero. Like AgxwCaptureUpdate, an
+ * earlier kept refusal (PagingPoisoned) keeps its shape. */
+static NTSTATUS AgxwApertureRefuse(PAGXW_ADAPTER Adapter, ULONG Detail, NTSTATUS Status,
+                                   SIZE_T Offset, SIZE_T Pages, HANDLE Allocation,
+                                   const AGXW_APERTURE_MAPPING *Conflict)
+{
+    uint64_t conflict_offset = 0u;
+    uint64_t conflict_pages = 0u;
+    LONG kind = 0;
+
+    (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, (LONG)Detail);
+    if (InterlockedCompareExchange(&Adapter->PagingPoisoned, 0, 0) != 0)
+        return Status;
+    if (Conflict != NULL) {
+        conflict_offset = (uint64_t)Conflict->OffsetInPages;
+        conflict_pages = (uint64_t)Conflict->NumberOfPages;
+        kind = Conflict->Dummy ? 2 : 1;
+    }
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateFlags, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateLevel, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateStartIndex, (LONG)(ULONG)Offset);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateEntryCount, (LONG)(ULONG)Pages);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateAllocationPresent,
+                              Allocation != NULL ? 1 : 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateMode, kind);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateFirstVaLow, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateFirstVaHigh, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateAllocationOffsetLow,
+                              (LONG)(ULONG)conflict_offset);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateAllocationOffsetHigh,
+                              (LONG)(ULONG)(conflict_offset >> 32));
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateAllocationSizeLow,
+                              (LONG)(ULONG)conflict_pages);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateAllocationSizeHigh,
+                              (LONG)(ULONG)(conflict_pages >> 32));
+    (VOID)InterlockedExchange(&Adapter->PagingUpdatePteAddressLow, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdatePteAddressHigh, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateDriverProtectionLow, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateDriverProtectionHigh, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateFirstPteFlagsLow, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateFirstPteFlagsHigh, 0);
+    return Status;
+}
+
 static NTSTATUS AgxwMapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
 {
@@ -2098,8 +2166,12 @@ static NTSTATUS AgxwMapApertureSegment(
     NTSTATUS ownership;
     int result;
 
+    /* Details describe this call only (0: AGXW_UPDATE_DETAIL_NONE). */
+    (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 0);
     ownership = AgxwStandardBackingMutationReadyLocked(Adapter, Args->MapApertureSegment.hAllocation);
-    if (!NT_SUCCESS(ownership)) return ownership;
+    if (!NT_SUCCESS(ownership))
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_BUSY, ownership, offset,
+                                  pages, Args->MapApertureSegment.hAllocation, NULL);
     if (Args->MapApertureSegment.SegmentId != AGXW_SEGMENT_APERTURE ||
         (Args->MapApertureSegment.Flags.Value & ~0x1u) != 0u ||
         Adapter->AperturePagePfns == NULL ||
@@ -2110,7 +2182,9 @@ static NTSTATUS AgxwMapApertureSegment(
         !AgxwPagingOwnersValidLocked(
             Adapter, Args->MapApertureSegment.hDevice,
             Args->MapApertureSegment.hAllocation)) {
-        return STATUS_INVALID_PARAMETER;
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_ARGUMENT,
+                                  STATUS_INVALID_PARAMETER, offset, pages,
+                                  Args->MapApertureSegment.hAllocation, NULL);
     }
     for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
         PAGXW_APERTURE_MAPPING current =
@@ -2126,7 +2200,10 @@ static NTSTATUS AgxwMapApertureSegment(
             continue;
         }
         ownership = AgxwStandardBackingMutationReadyLocked(Adapter, current->Allocation);
-        if (!NT_SUCCESS(ownership)) return ownership;
+        if (!NT_SUCCESS(ownership))
+            return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_LIVE_BUSY, ownership,
+                                      offset, pages, Args->MapApertureSegment.hAllocation,
+                                      current);
     }
 
     /* The interval decision and the ledger change live in core/agxw_paging.c
@@ -2149,13 +2226,25 @@ static NTSTATUS AgxwMapApertureSegment(
                 Args->MapApertureSegment.MdlOffset)) {
             return STATUS_SUCCESS;
         }
-        return STATUS_INVALID_DEVICE_STATE;
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_NOT_REPLAY,
+                                  STATUS_INVALID_DEVICE_STATE, offset, pages,
+                                  Args->MapApertureSegment.hAllocation, overlap);
     }
     if (result == AGXW_APERTURE_MAP_ERR_SLOTS) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_SLOTS,
+                                  STATUS_INSUFFICIENT_RESOURCES, offset, pages,
+                                  Args->MapApertureSegment.hAllocation, NULL);
+    }
+    if (result == AGXW_APERTURE_MAP_ERR_LIVE) {
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_LIVE_OVERLAP,
+                                  STATUS_INVALID_DEVICE_STATE, offset, pages,
+                                  Args->MapApertureSegment.hAllocation,
+                                  &Adapter->ApertureMappings[plan.live_index]);
     }
     if (result != AGXW_APERTURE_MAP_OK) {
-        return STATUS_INVALID_DEVICE_STATE;
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_LEDGER,
+                                  STATUS_INVALID_DEVICE_STATE, offset, pages,
+                                  Args->MapApertureSegment.hAllocation, NULL);
     }
     /* The full transaction is preflighted. Remnants are published before the
      * new mapping's slot is written, while DeviceLock excludes readers. */
@@ -2200,6 +2289,8 @@ static NTSTATUS AgxwUnmapApertureSegment(
     int result;
     NTSTATUS status;
 
+    /* Details describe this call only (0: AGXW_UPDATE_DETAIL_NONE). */
+    (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 0);
     if (Args->UnmapApertureSegment.SegmentId != AGXW_SEGMENT_APERTURE ||
         Adapter->AperturePagePfns == NULL ||
         !AgxwApertureRangeValid(Adapter, offset, pages) ||
@@ -2209,7 +2300,9 @@ static NTSTATUS AgxwUnmapApertureSegment(
         !AgxwPagingOwnersValidLocked(
             Adapter, Args->UnmapApertureSegment.hDevice,
             Args->UnmapApertureSegment.hAllocation)) {
-        return STATUS_INVALID_PARAMETER;
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_ARGUMENT,
+                                  STATUS_INVALID_PARAMETER, offset, pages,
+                                  Args->UnmapApertureSegment.hAllocation, NULL);
     }
 
     /* The interval decision and the ledger change live in core/agxw_paging.c
@@ -2229,10 +2322,14 @@ static NTSTATUS AgxwUnmapApertureSegment(
         return STATUS_SUCCESS;
     }
     if (result == AGXW_APERTURE_MAP_ERR_SLOTS) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_SLOTS,
+                                  STATUS_INSUFFICIENT_RESOURCES, offset, pages,
+                                  Args->UnmapApertureSegment.hAllocation, NULL);
     }
     if (result != AGXW_APERTURE_MAP_OK) {
-        return STATUS_INVALID_DEVICE_STATE;
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_LEDGER,
+                                  STATUS_INVALID_DEVICE_STATE, offset, pages,
+                                  Args->UnmapApertureSegment.hAllocation, NULL);
     }
     /* Every live entry the range takes over, whatever its handles (Windows
      * owns the range; FAILURE-MODES-aperture-map.md U4): direct scanout
@@ -2249,18 +2346,24 @@ static NTSTATUS AgxwUnmapApertureSegment(
             continue;
         }
         status = AgxwStandardBackingMutationReadyLocked(Adapter, mapping->Allocation);
-        if (!NT_SUCCESS(status)) return status;
+        if (!NT_SUCCESS(status))
+            return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY, status,
+                                      offset, pages, Args->UnmapApertureSegment.hAllocation,
+                                      mapping);
         if (InterlockedCompareExchange(
                 &mapping->DisplayReferenceCount, 0, 0) != 0) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 187);
-            return STATUS_DEVICE_BUSY;
+            return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_DISPLAY,
+                                      STATUS_DEVICE_BUSY, offset, pages,
+                                      Args->UnmapApertureSegment.hAllocation, mapping);
         }
     }
     if (plan.live != 0u) {
         status = AgxwPageTableShadowUnmapPreflightLocked(
             Adapter, offset, pages, &table_transaction);
         if (!NT_SUCCESS(status))
-            return status;
+            return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_SHADOW, status,
+                                      offset, pages, Args->UnmapApertureSegment.hAllocation,
+                                      NULL);
         AgxwPageTableTransactionCommitLocked(table_transaction);
         table_transaction = NULL;
         AgxwDetachPageTableShadowsForUnmapLocked(
