@@ -13,7 +13,32 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from run import function
 H=Path(__file__).resolve().parent;R=H.parents[1]
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
-CASES=['c1b_full_frame','c1b_unaligned_offset','c1b_odd_length','c1b_bad_pfn','c1b_map_refused','c1b_one_map','c1b_mode0_mid_chunk']
+CASES=['c1b_full_frame','c1b_unaligned_offset','c1b_odd_length','c1b_bad_pfn','c1b_map_refused','c1b_one_map','c1b_mode0_mid_chunk','c1a_absent','c1a_wc','c1a_unknown','c1a_no_alias','c1a_dsb','c1a_chunk_edge','c1a_alloc_refused','c1a_capacity_short','c1a_alignment']
+def own_chunk_pin(t):
+ """Case 19's source pin (design r2 A6; reviewer part 35 S5): U1a's own-chunk arrays are touched only by their
+ allocator and the two slot-page helpers, the helpers are called only at the copy, acquire, slot-page and validation
+ sites, and no MmMap* / MmMapIoSpace* call receives an own chunk or a helper's address. Returns the failing checks."""
+ own=re.compile(r'\bOwn(Cpu|Physical|Raw)\b');helper=re.compile(r'\bAgxwStandardSlot(Cpu|Physical)\(')
+ s=t[t.index('typedef struct _AGXW_STANDARD_SNAPSHOT {'):t.index('} AGXW_STANDARD_SNAPSHOT;')]
+ present=all(x in s for x in ('OwnCpu','OwnPhysical','OwnRaw'))
+ sites=['AgxwStandardSnapshotCopyLocked','AgxwStandardSnapshotAcquireLocked','AgxwStandardSnapshotSlotPages','AgxwDereferenceDisplayPhysicalPagesLocked']
+ helpers=['AgxwStandardSlotCpu','AgxwStandardSlotPhysical'];fn=lambda n:function(t,n) if present else ''
+ calls=[t[m.start():t.index(';',m.start())] for m in re.finditer(r'\bMmMap\w*\(',t)]
+ checks=[('the own-chunk arrays exist in AGXW_STANDARD_SNAPSHOT (OwnCpu, OwnPhysical, OwnRaw)',present),
+  ('the own-chunk arrays are touched only by their allocator and the two slot-page helpers',present and len(own.findall(t))==len(own.findall(s))+sum(len(own.findall(fn(n))) for n in ['AgxwG17OwnSlotChunksAllocate']+helpers)),
+  ('the slot-page helpers are called only at the copy, acquire, slot-page and validation sites',present and len(helper.findall(t))==sum(len(helper.findall(fn(n))) for n in sites+helpers) and all(helper.search(fn(n)) for n in sites)),
+  ('no MmMap* or MmMapIoSpace* call receives an own chunk or a slot-page helper\'s address',present and not any(own.search(c) or helper.search(c) for c in calls))]
+ return ['FAIL c1a_no_alias: source pin: %s'%x for x,ok in checks if not ok]
+def record_decodes(o,out):
+ """c1a_wc's reservation record, decoded by the reviewed decoder (design r2 B4). Returns the failing checks."""
+ dec=R/'integration/j813-unified-display/decode-snapshot-slot-v1.py';m=re.search(r'(?m)^RECORD c1a_wc 1 ([0-9a-f]{80})$',out)
+ if not dec.exists() or not m:return ['FAIL c1a_wc: the reservation record decodes with decode-snapshot-slot-v1.py']
+ b=o/'slot-record-c1a_wc.bin';b.write_bytes(bytes.fromhex(m.group(1)))
+ r=subprocess.run([sys.executable,'-I',str(dec),str(b)],capture_output=True,text=True)
+ try:d=json.loads(r.stdout)
+ except ValueError:d={}
+ ok=r.returncode==0 and d.get('requested')==1 and d.get('applied')==1 and d.get('status')==0 and d.get('slot_pages')==1040 and d.get('own_capacity_pages')==1280
+ return [] if ok else ['FAIL c1a_wc: the reservation record decodes with decode-snapshot-slot-v1.py']
 E2E='standard_33'  # the 33 standard checks, judged as one case beside the U1b cases
 M='drivers/AppleAgxWddm/km/AppleAgxWddmMemory.c'
 MUTANTS=(
@@ -99,6 +124,8 @@ def main():
    r=subprocess.run([o/'r1fast',c],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=900);out=r.stdout.decode('latin-1');(o/('case-%s.log'%c)).write_text(out)
    m=re.search(r'(?m)^CASE (PASS|FAIL) %s \| checks=(\d+)$'%c,out);lines=[x for x in out.splitlines() if x.startswith('FAIL %s:'%c)]
    if not m:lines.append('FAIL %s: the case ran to its end (rc=%d)'%(c,r.returncode))
+   if c=='c1a_no_alias':lines+=own_chunk_pin(t)
+   if c=='c1a_wc':lines+=record_decodes(o,out)
    verdict='PASS' if m and m.group(1)=='PASS' and not r.returncode and not lines else 'FAIL'
    cases.append(dict(case=c,verdict=verdict,checks=int(m.group(2)) if m else 0));failures+=lines
   j['result']='PASS' if all(c['verdict']=='PASS' for c in cases) else 'FAIL'

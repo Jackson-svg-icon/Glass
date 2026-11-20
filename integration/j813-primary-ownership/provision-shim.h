@@ -32,6 +32,7 @@ typedef int MEMORY_CACHING_TYPE;
 #define STATUS_DEVICE_BUSY (-7)
 #define STATUS_DEVICE_DATA_ERROR (-8)
 #define STATUS_NOT_SUPPORTED (-10)
+#define STATUS_BUFFER_TOO_SMALL (-16) /* 0.20.3.0 U1a: a reservation over the own chunks */
 #define STATUS_INVALID_HANDLE (-11)
 #define AGXW_VM_CONTEXT_COUNT 4
 #define AGXW_G17_REGION_TTBS 1
