@@ -19,6 +19,7 @@ typedef int MEMORY_CACHING_TYPE;
 #define MAXSIZE_T SIZE_MAX
 #define PASSIVE_LEVEL 0
 #define MmNonCached 0
+#define MmWriteCombined 2 /* 0.20.3.0 U1a: named by the pool block (mode 1 never runs here) */
 #define MmCached 1
 #define MM_ANY_NODE_OK 0
 #define POOL_FLAG_NON_PAGED 0
