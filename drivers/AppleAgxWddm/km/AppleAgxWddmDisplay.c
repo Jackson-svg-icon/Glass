@@ -24,6 +24,7 @@
 
 #include "AppleAgxWddm.h"
 #include "agxw_j813_snapshot_copy.h"
+#include "agxw_j813_refill_origin.h"
 
 #define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
 
@@ -2154,17 +2155,23 @@ static VOID AgxwDisplayMapScanoutResult(
  * and of the copy under it, per refill, and the presents held; written to
  * the driver key as AgxwJ813SnapshotCopyV1 at most once a second (decoder:
  * integration/j813-unified-display/decode-snapshot-copy-v1.py). The flip
- * worker is PASSIVE and holds no lock here. */
+ * worker is PASSIVE and holds no lock here.
+ * 0.20.3.0 origin counter (design r2 E): SetAddressFlags are the flip's own
+ * (the worker's set_address_flags); AgxwJ813RefillOriginV1 is written right
+ * after V1, on the same open key, and never at any other time. */
 static VOID AgxwDisplayAccountSnapshotCopy(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN Held, _In_ BOOLEAN Copied,
+    _In_ ULONG SetAddressFlags,
     _In_ LONG64 LockWaitTicks, _In_ LONG64 CopyTicks, _In_ LONG64 Frequency,
     _In_ SIZE_T Bytes)
 {
     struct agxw_j813_snapshot_copy_v1 record;
+    struct agxw_j813_refill_origin_v1 origin;
     uint64_t wait_us = 0u;
     uint64_t copy_us = 0u;
     HANDLE key = NULL;
     UNICODE_STRING name;
+    BOOLEAN due;
 
     if (Frequency > 0) {
         if (LockWaitTicks > 0)
@@ -2173,8 +2180,12 @@ static VOID AgxwDisplayAccountSnapshotCopy(
             copy_us = (uint64_t)CopyTicks * 1000000u / (uint64_t)Frequency;
     }
     RtlZeroMemory(&record, sizeof(record));
-    if (!AgxwStandardSnapshotAccount(Adapter, Held, Copied, wait_us, copy_us,
-                                     Bytes, &record))
+    RtlZeroMemory(&origin, sizeof(origin));
+    due = AgxwStandardSnapshotAccount(
+        Adapter, Held, Copied,
+        (SetAddressFlags & AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u,
+        wait_us, copy_us, Bytes, &record, &origin);
+    if (!due)
         return;
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(
             Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
@@ -2182,6 +2193,8 @@ static VOID AgxwDisplayAccountSnapshotCopy(
         return;
     RtlInitUnicodeString(&name, L"AgxwJ813SnapshotCopyV1");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &record, sizeof(record));
+    RtlInitUnicodeString(&name, L"AgxwJ813RefillOriginV1");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &origin, sizeof(origin));
     ZwClose(key);
 }
 
@@ -2197,6 +2210,7 @@ static NTSTATUS AgxwDisplayRefillSnapshotSlot(
     _In_ PAGXW_DISPLAY_ALLOCATION_VIEW View,
     _In_ PHYSICAL_ADDRESS PrimaryAddress,
     _In_ ULONG64 Generation,
+    _In_ ULONG SetAddressFlags,
     _In_ SIZE_T Length,
     _Outptr_ PAGXW_DISPLAY_SCANOUT_SURFACE *SurfaceOut)
 {
@@ -2245,7 +2259,7 @@ static NTSTATUS AgxwDisplayRefillSnapshotSlot(
             AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
     }
     if (target == NULL) {
-        AgxwDisplayAccountSnapshotCopy(Adapter, TRUE, FALSE, 0, 0, 0, 0u);
+        AgxwDisplayAccountSnapshotCopy(Adapter, TRUE, FALSE, SetAddressFlags, 0, 0, 0, 0u);
         return AgxwDisplayGetOrMapResult(
             Adapter, STATUS_DEVICE_BUSY, AGXW_DISPLAY_GET_OR_MAP_STAGE_EVICT);
     }
@@ -2261,7 +2275,7 @@ static NTSTATUS AgxwDisplayRefillSnapshotSlot(
     ExReleasePushLockExclusive(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
     AgxwDisplayAccountSnapshotCopy(
-        Adapter, FALSE, NT_SUCCESS(status),
+        Adapter, FALSE, NT_SUCCESS(status), SetAddressFlags,
         lock_acquired.QuadPart - lock_requested.QuadPart,
         copy_done.QuadPart - lock_acquired.QuadPart, frequency.QuadPart, Length);
     if (!NT_SUCCESS(status)) {
@@ -2284,6 +2298,7 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
     _Inout_ PAGXW_DISPLAY_ALLOCATION_VIEW View,
     _In_ PHYSICAL_ADDRESS PrimaryAddress,
     _In_ ULONG64 Generation,
+    _In_ ULONG SetAddressFlags,
     _Outptr_ PAGXW_DISPLAY_SCANOUT_SURFACE *SurfaceOut)
 {
     PAGXW_DISPLAY_SCANOUT_SURFACE surface;
@@ -2316,8 +2331,8 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
      * mapped here. */
     if (AgxwDisplayAllocationNeedsSnapshot(Adapter, View->Allocation)) {
         return AgxwDisplayRefillSnapshotSlot(
-            Adapter, View, PrimaryAddress, Generation, (SIZE_T)length,
-            SurfaceOut);
+            Adapter, View, PrimaryAddress, Generation, SetAddressFlags,
+            (SIZE_T)length, SurfaceOut);
     }
     for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
         surface = &Adapter->DisplayScanoutSurfaces[index];
@@ -3065,8 +3080,10 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                 !mpo_state.Enabled) {
                 status = STATUS_SUCCESS;
             } else {
+                /* 0.20.3.0 origin counter: the flip's own SetAddress flags. */
                 status = AgxwDisplayGetOrMapSurface(
-                    adapter, &view, address, generation, &surface);
+                    adapter, &view, address, generation, set_address_flags,
+                    &surface);
             }
             /* Seed a never-written primary from what the panel is already
              * showing, so a content-free ownership transition publishes a

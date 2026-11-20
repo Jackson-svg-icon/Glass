@@ -1738,6 +1738,7 @@ static VOID AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER Adapter,
  * are Windows allocations, not AGBP/ACPI memory and not per-submit shadows. */
 #include "agxw_j813_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
 #include "agxw_j813_snapshot_slot.h" /* and U1a's slot record */
+#include "agxw_j813_refill_origin.h" /* and the origin counter's record */
 #define AGXW_G17_PRIMARY_PAGES 8192u
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
 #define AGXW_G17_PRIMARY_CHUNKS (AGXW_G17_PRIMARY_PAGES / AGXW_G17_PRIMARY_CHUNK_PAGES)
@@ -1796,6 +1797,9 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     /* Fix (b) visibility (AgxwJ813SnapshotCopyV1), under DeviceLock. */
     struct agxw_j813_snapshot_copy_v1 CopyRecord;
     uint64_t CopyFlushedAt100ns;
+    /* 0.20.3.0 origin counter (AgxwJ813RefillOriginV1), beside the copy
+     * record and flushed with it, under DeviceLock. */
+    struct agxw_j813_refill_origin_v1 OriginRecord;
     /* U1b (0.20.3.0): the whole-frame source MDL (one piece at a time), used
      * only by AgxwStandardSnapshotCopyLocked under DeviceLock (both its
      * callers hold it), and the pieces copied by spans instead (a refused
@@ -13299,26 +13303,42 @@ NTSTATUS AgxwStandardSnapshotFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation
 
 /* Fix (b) visibility, SF17: account one refill attempt in the pool's copy
  * record. Returns TRUE with Record filled when the 1 s registry flush is due;
- * the caller writes it outside DeviceLock. PASSIVE; takes DeviceLock. */
+ * the caller writes it outside DeviceLock. PASSIVE; takes DeviceLock.
+ * 0.20.3.0 origin counter (design r2 E): a copied refill is also counted by
+ * its origin, FromSetAddress (the flip's own flags carried
+ * AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) or the blt re-present, and Origin
+ * is filled exactly when Record is: the caller writes it right after V1. */
 BOOLEAN AgxwStandardSnapshotAccount(PAGXW_ADAPTER Adapter, BOOLEAN Held, BOOLEAN Copied,
-    uint64_t LockWaitUs, uint64_t CopyUs, SIZE_T Bytes,
-    struct agxw_j813_snapshot_copy_v1 *Record)
+    BOOLEAN FromSetAddress, uint64_t LockWaitUs, uint64_t CopyUs, SIZE_T Bytes,
+    struct agxw_j813_snapshot_copy_v1 *Record, struct agxw_j813_refill_origin_v1 *Origin)
 {
     AGXW_G17_PRIMARY_POOL *pool;
     uint64_t now = KeQueryInterruptTime();
     BOOLEAN due = FALSE;
 
-    if (Adapter == NULL || Record == NULL)
+    if (Adapter == NULL || Record == NULL || Origin == NULL)
         return FALSE;
     AgxwMemoryLock(Adapter);
     pool = Adapter->G17PrimaryPool;
     if (pool != NULL) {
         agxw_j813_snapshot_copy_add(&pool->CopyRecord, Held, Copied, LockWaitUs, CopyUs, Bytes);
+        if (!Held && Copied) {
+            if (FromSetAddress)
+                pool->OriginRecord.set_address_copies++;
+            else
+                pool->OriginRecord.blt_represent_copies++;
+        }
         if (pool->CopyFlushedAt100ns == 0 ||
             now - pool->CopyFlushedAt100ns >= AGXW_J813_SNAPSHOT_COPY_FLUSH_100NS) {
             pool->CopyFlushedAt100ns = now != 0 ? now : 1;
             pool->CopyRecord.flushes++;
             *Record = pool->CopyRecord;
+            pool->OriginRecord.magic = AGXW_J813_REFILL_ORIGIN_MAGIC;
+            pool->OriginRecord.version = AGXW_J813_REFILL_ORIGIN_VERSION;
+            pool->OriginRecord.bytes = (uint32_t)sizeof(pool->OriginRecord);
+            pool->OriginRecord.reserved = 0u;
+            pool->OriginRecord.flushes++;
+            *Origin = pool->OriginRecord;
             due = TRUE;
         }
     }
