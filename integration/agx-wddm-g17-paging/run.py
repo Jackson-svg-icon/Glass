@@ -139,6 +139,34 @@ MUTANTS = (
 )
 
 
+def note_query_pin(tree):
+    """Batch-1 review fix (part 36, S1), a SOURCE PIN, not a replay case: the replay runs one CPU, so two
+    racing QueryAdapterInfo calls cannot be staged. agxw_probe_note_query must set the type bit with one
+    atomic fetch-or (a plain |= can drop a racing query's bit, and the U2c latch hangs on that mask), and its
+    unused int return is removed (the latch compares the masks, AppleAgxWddmCaps.c)."""
+    name = "c2c_atomic_note_query"
+    src = (tree / "drivers/AppleAgxWddm/core/agxw_startmode.c").read_text()
+    hdr = (tree / "drivers/AppleAgxWddm/core/agxw_startmode.h").read_text()
+    m = re.search(r"\n(\w+) agxw_probe_note_query\(struct agxw_probe_result \*result,[^)]*\)\n\{\n(.*?)\n\}\n",
+                  src, re.S)
+    body = m.group(2) if m else ""
+    checks = [
+        ("agxw_probe_note_query is found in agxw_startmode.c", m is not None),
+        ("the type bit is set by one atomic fetch-or on qai_types_requested",
+         body.count("__atomic_fetch_or(&result->qai_types_requested, bit, __ATOMIC_SEQ_CST)") == 1),
+        ("no plain read-modify-write of qai_types_requested in agxw_probe_note_query",
+         re.search(r"qai_types_requested\s*(\|=|=[^=])", body) is None and
+         "(result->qai_types_requested & bit)" not in body),
+        ("agxw_probe_note_query returns void in agxw_startmode.c and agxw_startmode.h",
+         m is not None and m.group(1) == "void" and
+         re.search(r"\nvoid agxw_probe_note_query\(struct agxw_probe_result \*result,", hdr) is not None),
+    ]
+    failures = ["FAIL %s: %s" % (name, text) for text, ok in checks if not ok]
+    case = {"case": name, "verdict": "FAIL" if failures else "PASS", "row": "source pin",
+            "detail": "%d of %d source checks hold" % (len(checks) - len(failures), len(checks))}
+    return case, failures
+
+
 def run_mutant(m, tree, out, workspace, base_cases, base_failures):
     """Copy tree/drivers, apply the edit, run this workflow on the copy, judge it against the unmutated run."""
     mdir = out / ("mutant-" + m["name"])
@@ -322,6 +350,10 @@ def main():
                               "row": m.group(3).strip(), "detail": (m.group(4) or "").strip()})
         report["cases"] = cases
         report["failures"] = [l for l in console.splitlines() if l.startswith("FAIL ")]
+        if not args.baseline:
+            pin_case, pin_failures = note_query_pin(tree)
+            cases.append(pin_case)
+            report["failures"] += pin_failures
         report["returncode"] = q.returncode
         m = re.search(r"checks=(\d+) failures=(\d+)", console)
         report["checks"] = int(m.group(1)) if m else 0
