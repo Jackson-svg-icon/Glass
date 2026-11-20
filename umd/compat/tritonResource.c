@@ -1293,13 +1293,15 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
             return DXGI_ERROR_UNSUPPORTED;
         native_desc.MiscFlags |= TRITON_D3D11_MISC_LINEAR_EXPORT;
         native_desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-        /* AGXW_ALLOC_LINEAR_TIGHT declares the measured linear layout to the
-         * kernel. The allocation is made inside the nested create, before the
-         * image can be measured; tritonStandardPrimaryLayout measures it right
-         * after the handoff and retires the allocation unless it is exactly
-         * that, so no primary carrying the bit outlives a failed check. */
-        bridge_flags_set = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |
-                           AGXW_ALLOC_LINEAR_TIGHT;
+        /* First-draw build: AGXW_ALLOC_LINEAR_TIGHT is NOT declared. No kernel
+         * accepts that bit yet (AGXW_ALLOC_FLAGS_ALL at 0240a506 and f73c170
+         * stops at DIRECT_SCANOUT), so declaring it fails every standard
+         * primary at CreateAllocation. The layout is still measured: the
+         * allocation is made inside the nested create, before the image can
+         * be measured; tritonStandardPrimaryLayout measures it right after the
+         * handoff and retires the allocation unless it is exactly linear
+         * width x 4, so no primary outlives a failed check. */
+        bridge_flags_set = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE;
         bridge_flags_clear = AGXW_ALLOC_WRITEBACK |
                              AGXW_ALLOC_VM_PRIVATE |
                              AGXW_ALLOC_NO_CPU_MAP |
