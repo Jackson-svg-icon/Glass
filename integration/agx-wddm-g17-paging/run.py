@@ -117,6 +117,25 @@ MUTANTS = (
      "new": "    if (0)\n        return FALSE;\n",
      "cases": ["c2c_failure_bound"],
      "must_fail": ["FAIL c2c_failure_bound: 100 failing queries over 10 s write the probe record <= 11 times"]},
+    # U2a (design A3).
+    {"name": "m2a-sizeof",
+     "what": "the released size test: the whole 56-byte wire struct required",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c",
+     "old": "    if (Query->OutputDataSize <\n"
+            "        FIELD_OFFSET(struct agxw_adapter_perfdata_wire, PowerStateOverride) +\n"
+            "            sizeof(data->PowerStateOverride)) {\n",
+     "new": "    if (Query->OutputDataSize < sizeof(*data)) {\n",
+     "cases": ["c2b_storm", "c2a_53_bytes"],
+     "must_fail": ["FAIL c2a_53_bytes: type 25 at 53 bytes: STATUS_SUCCESS"]},
+    {"name": "m2a-zero-sizeof",
+     "what": "sizeof(*data) bytes zeroed instead of OutputDataSize: 56 bytes into dxgkrnl's 53",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c",
+     "old": "    data = (struct agxw_adapter_perfdata_wire *)Query->pOutputData;\n"
+            "    RtlZeroMemory(data, Query->OutputDataSize);\n",
+     "new": "    data = (struct agxw_adapter_perfdata_wire *)Query->pOutputData;\n"
+            "    RtlZeroMemory(data, sizeof(*data));\n",
+     "cases": ["c2a_53_bytes"],
+     "must_fail": ["FAIL c2a_53_bytes: the canary past 53 bytes intact"]},
 )
 
 
