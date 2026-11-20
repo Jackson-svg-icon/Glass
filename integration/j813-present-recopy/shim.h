@@ -39,6 +39,7 @@ typedef struct _IO_WORKITEM *PIO_WORKITEM;
 typedef struct _DEVICE_OBJECT DEVICE_OBJECT, *PDEVICE_OBJECT;
 typedef struct _EX_TIMER *PEX_TIMER;
 typedef struct _MDL { void *cpu; } MDL, *PMDL;
+typedef ULONG_PTR PFN_NUMBER, *PPFN_NUMBER; /* 0.20.3.0 U1b: the pool holds the whole-frame MDL */
 typedef enum { MmNonCached = 0, MmCached = 1, MmWriteCombined = 2 } MEMORY_CACHING_TYPE;
 typedef enum { CriticalWorkQueue = 0, DelayedWorkQueue = 1 } WORK_QUEUE_TYPE;
 typedef struct { uint32_t Data1; uint16_t Data2, Data3; uint8_t Data4[8]; } GUID;
