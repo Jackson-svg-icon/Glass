@@ -530,8 +530,12 @@ static int J813sAttachStreams(PJ813S_CONTEXT C,
     return ASI_J813_GATE_OK;
 }
 
+/* Flush: every event write flushes the key; only the service thread's
+ * period-only write does not (0.20.3.0 U3: ZwFlushKey flushes the whole hive,
+ * and the D590 service thread waited on it every ten seconds). */
 static NTSTATUS J813sWriteRecord(PDEVICE_OBJECT Pdo, PCWSTR ValueName,
-                                 const UCHAR *Record, ULONG Size)
+                                 const UCHAR *Record, ULONG Size,
+                                 BOOLEAN Flush)
 {
     UNICODE_STRING Name;
     HANDLE Key = NULL;
@@ -543,7 +547,7 @@ static NTSTATUS J813sWriteRecord(PDEVICE_OBJECT Pdo, PCWSTR ValueName,
         return Status;
     RtlInitUnicodeString(&Name, ValueName);
     Status = ZwSetValueKey(Key, &Name, 0, REG_BINARY, (PVOID)Record, Size);
-    if (NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status) && Flush)
         Status = ZwFlushKey(Key);
     ZwClose(Key);
     return Status;
@@ -783,7 +787,7 @@ static NTSTATUS J813sCaptureCrashlog(PDEVICE_OBJECT Pdo,
                                           J813S_CRASHLOG_RECORD_MAX);
     Status = RecordSize != 0
                  ? J813sWriteRecord(Pdo, L"AppleDisplayJ813CrashlogV1", Record,
-                                    (ULONG)RecordSize)
+                                    (ULONG)RecordSize, TRUE)
                  : STATUS_BUFFER_TOO_SMALL;
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: J813 crashlog source=%u iova %llx locate=%d "
@@ -969,17 +973,18 @@ static SIZE_T J813sSerialize(PJ813S_RUN Run)
 }
 
 /* PASSIVE_LEVEL only (item 29). */
-static NTSTATUS J813sWriteRecords(PJ813S_RUN Run, SIZE_T Size)
+static NTSTATUS J813sWriteRecords(PJ813S_RUN Run, SIZE_T Size, BOOLEAN Flush)
 {
     NTSTATUS Status;
 
     Status = Size != 0 ? J813sWriteRecord(Run->Pdo,
                                           L"AppleDisplayJ813SessionV1",
-                                          Run->Record, (ULONG)Size)
+                                          Run->Record, (ULONG)Size, Flush)
                        : STATUS_BUFFER_TOO_SMALL;
     if (J813S_OWNER_ARM(Run->Arm))
         (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813OwnerV1",
-                               Run->OwnerRecord, sizeof(Run->OwnerRecord));
+                               Run->OwnerRecord, sizeof(Run->OwnerRecord),
+                               Flush);
     return Status;
 }
 
@@ -1013,7 +1018,7 @@ NTSTATUS AppleDisplayJ813SessionGateRun(
                                         ASI_J813_GATE_WATCH_US);
         }
     }
-    Status = J813sWriteRecords(Run, J813sSerialize(Run));
+    Status = J813sWriteRecords(Run, J813sSerialize(Run), TRUE);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: J813 DCP gate %08x platform=%d start=%d "
                "step=%u status=%d record=%x\n",
@@ -1081,7 +1086,7 @@ static VOID J813sServiceThread(PVOID Context)
         uint32_t Handled = 0;
         uint64_t Now;
         SIZE_T Size = 0;
-        BOOLEAN Write;
+        BOOLEAN Write, Dirty;
 
         if (Wait == STATUS_SUCCESS)
             break;
@@ -1116,8 +1121,8 @@ static VOID J813sServiceThread(PVOID Context)
             asi_j813_session_service(Run->Session, 64, &Handled);
         Run->Gate->service_rounds++;
         Run->Gate->service_messages += Handled;
-        Write = InterlockedExchange(&Run->Dirty, 0) != 0 ||
-                Now - LastRecord >= J813S_RECORD_PERIOD_US;
+        Dirty = InterlockedExchange(&Run->Dirty, 0) != 0;
+        Write = Dirty || Now - LastRecord >= J813S_RECORD_PERIOD_US;
         if (Write)
             Size = J813sSerialize(Run);
         PriorServiceUs = J813sClampUs(J813sNowUs(NULL) - Now);
@@ -1125,9 +1130,11 @@ static VOID J813sServiceThread(PVOID Context)
         J813sDeliver(Run);
         PriorRecordUs = 0;
         if (Write) {
-            /* PASSIVE_LEVEL here, never under AppleDisplay's fast mutex. */
+            /* PASSIVE_LEVEL here, never under AppleDisplay's fast mutex.
+             * A period-only write is not flushed (0.20.3.0 U3); a dirty
+             * one is. */
             Wrote = J813sNowUs(NULL);
-            (VOID)J813sWriteRecords(Run, Size);
+            (VOID)J813sWriteRecords(Run, Size, Dirty);
             LastRecord = Now;
             Wrote = J813sNowUs(NULL) - Wrote;
             PriorRecordUs = J813sClampUs(Wrote);
@@ -1217,7 +1224,7 @@ NTSTATUS AppleDisplayJ813OwnerStart(
             }
         }
     }
-    (VOID)J813sWriteRecords(Run, J813sSerialize(Run));
+    (VOID)J813sWriteRecords(Run, J813sSerialize(Run), TRUE);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: J813 panel owner platform=%d start=%d "
                "step=%u status=%x\n",
@@ -1307,7 +1314,7 @@ VOID AppleDisplayJ813OwnerCollect(_Inout_updates_bytes_(Size) PUCHAR Io,
             asi_j813_owner_record(&Run->Owner, Run->Gate, Run->Session,
                 Run->BurstRecord, sizeof(Run->BurstRecord)) != 0 &&
             NT_SUCCESS(J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813OwnerV1",
-                Run->BurstRecord, sizeof(Run->BurstRecord))))
+                Run->BurstRecord, sizeof(Run->BurstRecord), TRUE)))
             Result = 0;
         else
             Result = ASI_J813_BURST_ERR_INPUT;
@@ -1348,7 +1355,8 @@ VOID AppleDisplayJ813OwnerBurst(_Inout_updates_bytes_(Size) PUCHAR Io,
     if (asi_j813_owner_record(&Run->Owner, Run->Gate, Run->Session,
                               Run->BurstRecord, sizeof(Run->BurstRecord)) != 0)
         (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813OwnerV1",
-                               Run->BurstRecord, sizeof(Run->BurstRecord));
+                               Run->BurstRecord, sizeof(Run->BurstRecord),
+                               TRUE);
     J813sUnlock(Run);
 }
 #endif
@@ -1655,7 +1663,7 @@ VOID AppleDisplayJ813OwnerStop(VOID)
     /* External pages remain retained: Stop is not a scanout barrier. */
     Size = J813sSerialize(Run);
     J813sUnlock(Run);
-    (VOID)J813sWriteRecords(Run, Size);
+    (VOID)J813sWriteRecords(Run, Size, TRUE);
     (VOID)AppleDisplayJ813ScanoutRegister(NULL, NULL);
     J813sCaptureAfterCrash(Run);
 }
