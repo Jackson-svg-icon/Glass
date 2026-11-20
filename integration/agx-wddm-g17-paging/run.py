@@ -70,6 +70,31 @@ MUTANTS = (
      "new": "",
      "cases": ["qai_harness_reach"],
      "must_fail": ["FAIL qai_harness_reach: a 2-byte NUMPOWERCOMPONENTS answer counts undersized_output_buffers once"]},
+    # U2b (design A1).
+    {"name": "m2b-always",
+     "what": "the first-occurrence test removed: every adapter query journalled and flushed again",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c",
+     "old": "        if (firstPair) {\n            AgxwG17RenderJournal(",
+     "new": "        if (TRUE) {\n            AgxwG17RenderJournal(",
+     "cases": ["c2b_storm", "c2b_header_fresh"],
+     "must_fail": ["FAIL c2b_storm: journal ZwFlushKey over the 60 s storm <= 3 (the two first pairs only)"]},
+    {"name": "m2b-one-mask",
+     "what": "success and failure share one mask: a success after a failure of the same type is not new",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c",
+     "old": "        first = (st->QaiSucceeded & bit) == 0u;\n",
+     "new": "        first = ((st->QaiSucceeded | st->QaiFailed) & bit) == 0u;\n",
+     "cases": ["c2b_new_pair"],
+     "must_fail": ["FAIL c2b_new_pair: the new pair (26, OK) after (26, BUFFER_TOO_SMALL): exactly one journal "
+                   "write with one ZwFlushKey"]},
+    {"name": "m2b-no-flush-call",
+     "what": "a repeated pair also skips AgxwG17RenderFlushJournal (the flush call moved inside the first-pair branch)",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c",
+     "old": "            AgxwG17RenderJournalUrgent(Adapter);\n        }\n",
+     "new": "            AgxwG17RenderJournalUrgent(Adapter);\n            AgxwG17RenderFlushJournal(Adapter);\n        }\n"
+            "        if (0)\n",
+     "cases": ["c2b_header_fresh"],
+     "must_fail": ["FAIL c2b_header_fresh: within one second of model time the persisted journal holds the context "
+                   "create"]},
 )
 
 
