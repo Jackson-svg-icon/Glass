@@ -2042,15 +2042,62 @@ static BOOLEAN AgxwPagingOwnersValidLocked(
 /* Memory.c owns the standard CPU/GPU source lifetime. */
 NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
 
+/* The aperture ledger as core/agxw_paging.c's map plan reads and changes it
+ * (FAILURE-MODES-aperture-map.md). DeviceLock is held throughout. */
+static void AgxwApertureLedgerRead(void *Context, uint32_t Index,
+                                   struct agxw_aperture_entry *Out)
+{
+    const AGXW_APERTURE_MAPPING *mapping =
+        &((PAGXW_ADAPTER)Context)->ApertureMappings[Index];
+
+    Out->offset = (uint64_t)mapping->OffsetInPages;
+    Out->pages = (uint64_t)mapping->NumberOfPages;
+    Out->in_use = (uint8_t)(mapping->InUse ? 1u : 0u);
+    Out->dummy = (uint8_t)(mapping->Dummy ? 1u : 0u);
+}
+
+static void AgxwApertureLedgerCopy(void *Context, uint32_t From, uint32_t To)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    adapter->ApertureMappings[To] = adapter->ApertureMappings[From];
+    adapter->ApertureMappingCount++;
+}
+
+/* A remnant keeps [Offset, Offset + Pages) of itself: it begins further into
+ * the allocation by exactly the pages it gave up at its start. */
+static void AgxwApertureLedgerKeep(void *Context, uint32_t Index,
+                                   uint64_t Offset, uint64_t Pages)
+{
+    PAGXW_APERTURE_MAPPING mapping =
+        &((PAGXW_ADAPTER)Context)->ApertureMappings[Index];
+
+    mapping->AllocationPageOffset += (SIZE_T)Offset - mapping->OffsetInPages;
+    mapping->OffsetInPages = (SIZE_T)Offset;
+    mapping->NumberOfPages = (SIZE_T)Pages;
+}
+
+static void AgxwApertureLedgerRelease(void *Context, uint32_t Index)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    RtlZeroMemory(&adapter->ApertureMappings[Index],
+                  sizeof(adapter->ApertureMappings[Index]));
+    adapter->ApertureMappingCount--;
+}
+
 static NTSTATUS AgxwMapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
 {
     const SIZE_T offset = Args->MapApertureSegment.OffsetInPages;
     const SIZE_T pages = Args->MapApertureSegment.NumberOfPages;
     PAGXW_APERTURE_MAPPING overlap = NULL;
-    ULONG overlap_index = MAXULONG;
+    struct agxw_aperture_ledger_ops ledger;
+    struct agxw_aperture_map_plan plan;
+    ULONG overlaps = 0u;
     ULONG index;
     NTSTATUS ownership;
+    int result;
 
     ownership = AgxwStandardBackingMutationReadyLocked(Adapter, Args->MapApertureSegment.hAllocation);
     if (!NT_SUCCESS(ownership)) return ownership;
@@ -2078,14 +2125,22 @@ static NTSTATUS AgxwMapApertureSegment(
         }
         ownership = AgxwStandardBackingMutationReadyLocked(Adapter, current->Allocation);
         if (!NT_SUCCESS(ownership)) return ownership;
-        if (overlap != NULL) {
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        overlap = current;
-        overlap_index = index;
+        /* The plan refuses a second overlap. */
+        if (++overlaps > 1u)
+            break;
     }
 
-    if (overlap != NULL && !overlap->Dummy) {
+    /* The interval decision and the ledger change live in core/agxw_paging.c
+     * (host-tested); nothing changes unless the plan returns OK. */
+    ledger.context = Adapter;
+    ledger.capacity = Adapter->ApertureMappingCapacity;
+    ledger.read = AgxwApertureLedgerRead;
+    ledger.copy = AgxwApertureLedgerCopy;
+    ledger.keep = AgxwApertureLedgerKeep;
+    ledger.release = AgxwApertureLedgerRelease;
+    result = agxw_aperture_map_plan(&ledger, (uint64_t)offset, (uint64_t)pages, &plan);
+    if (result == AGXW_APERTURE_MAP_REPLAY) {
+        overlap = &Adapter->ApertureMappings[plan.live_index];
         /* A duplicate Map callback is harmless and can occur while VidMm
          * rebuilds a paging buffer. Any different overlap would destroy PFN
          * provenance for one of the mappings and is refused atomically. */
@@ -2102,61 +2157,17 @@ static NTSTATUS AgxwMapApertureSegment(
         }
         return STATUS_INVALID_DEVICE_STATE;
     }
-
-    if (overlap != NULL) {
-        SIZE_T old_end = overlap->OffsetInPages + overlap->NumberOfPages;
-        SIZE_T map_end = offset + pages;
-        BOOLEAN need_left = offset > overlap->OffsetInPages;
-        BOOLEAN need_right = map_end < old_end;
-        ULONG left_index = MAXULONG;
-        ULONG right_index = MAXULONG;
-
-        if (offset < overlap->OffsetInPages || map_end > old_end) {
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        if (need_left) {
-            left_index = AgxwApertureFindFreeLocked(
-                Adapter, overlap_index, MAXULONG);
-            if (left_index == MAXULONG) {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-        }
-        if (need_right) {
-            right_index = AgxwApertureFindFreeLocked(
-                Adapter, overlap_index, left_index);
-            if (right_index == MAXULONG) {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-        }
-        /* The full transaction is preflighted. Publish leftovers before
-         * replacing the original slot, while DeviceLock excludes readers. */
-        if (need_left) {
-            Adapter->ApertureMappings[left_index] = *overlap;
-            Adapter->ApertureMappings[left_index].NumberOfPages =
-                offset - overlap->OffsetInPages;
-            /* The left remnant starts where the original did, so it keeps the
-             * original allocation-relative offset. */
-            Adapter->ApertureMappingCount++;
-        }
-        if (need_right) {
-            Adapter->ApertureMappings[right_index] = *overlap;
-            Adapter->ApertureMappings[right_index].OffsetInPages = map_end;
-            Adapter->ApertureMappings[right_index].NumberOfPages =
-                old_end - map_end;
-            /* The right remnant begins further into the allocation by exactly
-             * the pages the new mapping consumed. */
-            Adapter->ApertureMappings[right_index].AllocationPageOffset =
-                overlap->AllocationPageOffset +
-                (map_end - overlap->OffsetInPages);
-            Adapter->ApertureMappingCount++;
-        }
-    } else {
-        overlap_index = AgxwApertureFindFreeLocked(
-            Adapter, MAXULONG, MAXULONG);
-        if (overlap_index == MAXULONG) {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        overlap = &Adapter->ApertureMappings[overlap_index];
+    if (result == AGXW_APERTURE_MAP_ERR_SLOTS) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (result != AGXW_APERTURE_MAP_OK) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    /* The full transaction is preflighted. Remnants are published before the
+     * new mapping's slot is written, while DeviceLock excludes readers. */
+    agxw_aperture_map_apply(&ledger, (uint64_t)offset, (uint64_t)pages, &plan);
+    overlap = &Adapter->ApertureMappings[plan.new_slot];
+    if (plan.new_slot_fresh) {
         Adapter->ApertureMappingCount++;
     }
 

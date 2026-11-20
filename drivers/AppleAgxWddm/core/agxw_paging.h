@@ -419,6 +419,58 @@ int agxw_single_page_leaf_encode(const struct agxw_dxgk_pte *groups, uint32_t gr
 int agxw_leaf_drop_span(uint32_t start_index, uint32_t count, uint8_t use64k,
                         uint32_t *destination_index_out, uint32_t *count_out);
 
+/*
+ * MAP_APERTURE_SEGMENT interval bookkeeping (FAILURE-MODES-aperture-map.md).
+ *
+ * The KMD's aperture ledger (AGXW_APERTURE_MAPPING[], km/AppleAgxWddm.h) as a
+ * map sees it. In-use entries never overlap. A live entry records an MDL; a
+ * dummy entry is a range an UNMAP gave back to VidMm (it translates to the
+ * dummy page). A page no entry covers was never mapped.
+ *
+ * The plan decides everything before anything changes: it reads the ledger,
+ * finds every slot the map needs and refuses without a change. The apply then
+ * cannot fail; it touches only dummy entries, through the caller's callbacks:
+ * copy (a free slot becomes a copy of an entry; the caller counts it), keep (an
+ * entry keeps only [offset, offset + pages) of itself; the caller moves its
+ * allocation-relative offset by the same amount) and release (the entry is no
+ * longer in use; the caller uncounts it). The caller fills the new mapping's
+ * slot and counts it when plan.new_slot_fresh is set.
+ */
+struct agxw_aperture_entry {
+    uint64_t offset; /* first aperture page */
+    uint64_t pages;
+    uint8_t in_use;
+    uint8_t dummy;
+};
+struct agxw_aperture_ledger_ops {
+    void *context;
+    uint32_t capacity;
+    void (*read)(void *context, uint32_t index, struct agxw_aperture_entry *out);
+    void (*copy)(void *context, uint32_t from, uint32_t to);
+    void (*keep)(void *context, uint32_t index, uint64_t offset, uint64_t pages);
+    void (*release)(void *context, uint32_t index);
+};
+#define AGXW_APERTURE_NONE UINT32_MAX
+#define AGXW_APERTURE_MAP_OK 0
+#define AGXW_APERTURE_MAP_REPLAY 1 /* the one overlap is live: exact replay or refusal, caller decides */
+#define AGXW_APERTURE_MAP_ERR_ARGUMENT (-1) /* bad request or a ledger that breaks its own rules */
+#define AGXW_APERTURE_MAP_ERR_LIVE (-2)     /* a live entry overlaps, and so does something else */
+#define AGXW_APERTURE_MAP_ERR_SHAPE (-3)    /* not inside one dummy */
+#define AGXW_APERTURE_MAP_ERR_SLOTS (-4)    /* no free slot for the new mapping or a remnant */
+struct agxw_aperture_map_plan {
+    uint32_t live_index;  /* REPLAY: the live entry */
+    uint32_t left_index;  /* the dummy that keeps [its offset, offset) */
+    uint32_t right_index; /* the dummy that keeps [offset + pages, its end) */
+    uint32_t right_slot;  /* right_index, or a free slot when one dummy keeps both sides */
+    uint32_t new_slot;    /* the new mapping's slot */
+    uint32_t released;    /* dummies wholly inside the range the apply releases */
+    uint8_t new_slot_fresh; /* new_slot was free (else it is a reused covered dummy) */
+};
+int agxw_aperture_map_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
+                           uint64_t pages, struct agxw_aperture_map_plan *plan);
+void agxw_aperture_map_apply(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
+                             uint64_t pages, const struct agxw_aperture_map_plan *plan);
+
 #if defined(__cplusplus)
 }
 #endif

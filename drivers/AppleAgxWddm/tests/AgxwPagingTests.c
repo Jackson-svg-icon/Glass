@@ -1023,6 +1023,339 @@ static void test_page_table_transaction_fault_injection(void)
           "a fault beyond the request does not perturb successful commit");
 }
 
+/* ---- MAP_APERTURE_SEGMENT bookkeeping (FAILURE-MODES-aperture-map.md) ----
+ * A model of the KMD's aperture ledger driven through the same core plan and
+ * apply the KMD uses (AgxwMapApertureSegment), with the KMD's UNMAP as it is
+ * (AgxwUnmapApertureSegment: one containing entry, else a silent success; the
+ * unmapped range becomes a dummy). Every case reports itself; the suite fails
+ * if any does. */
+#define AP_CAP 64u
+struct ap_slot {
+    uint64_t offset;
+    uint64_t pages;
+    uint64_t alloc_page_offset;
+    uint32_t tag; /* the allocation; 0 for a dummy */
+    uint8_t in_use;
+    uint8_t dummy;
+};
+struct ap_ledger {
+    struct ap_slot s[AP_CAP];
+    uint32_t capacity;
+    uint32_t count;
+};
+
+static void ap_read(void *context, uint32_t index, struct agxw_aperture_entry *out)
+{
+    const struct ap_ledger *l = (const struct ap_ledger *)context;
+
+    out->offset = l->s[index].offset;
+    out->pages = l->s[index].pages;
+    out->in_use = l->s[index].in_use;
+    out->dummy = l->s[index].dummy;
+}
+
+static void ap_copy(void *context, uint32_t from, uint32_t to)
+{
+    struct ap_ledger *l = (struct ap_ledger *)context;
+
+    l->s[to] = l->s[from];
+    l->count++;
+}
+
+static void ap_keep(void *context, uint32_t index, uint64_t offset, uint64_t pages)
+{
+    struct ap_ledger *l = (struct ap_ledger *)context;
+
+    l->s[index].alloc_page_offset += offset - l->s[index].offset;
+    l->s[index].offset = offset;
+    l->s[index].pages = pages;
+}
+
+static void ap_release(void *context, uint32_t index)
+{
+    struct ap_ledger *l = (struct ap_ledger *)context;
+
+    memset(&l->s[index], 0, sizeof(l->s[index]));
+    l->count--;
+}
+
+static void ap_init(struct ap_ledger *l, uint32_t capacity)
+{
+    memset(l, 0, sizeof(*l));
+    l->capacity = capacity;
+}
+
+static void ap_ops(struct ap_ledger *l, struct agxw_aperture_ledger_ops *ops)
+{
+    ops->context = l;
+    ops->capacity = l->capacity;
+    ops->read = ap_read;
+    ops->copy = ap_copy;
+    ops->keep = ap_keep;
+    ops->release = ap_release;
+}
+
+/* AgxwMapApertureSegment's sequence: 1 mapped, 2 exact replay (no change),
+ * 0 refused (no change). */
+static int ap_map(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint32_t tag)
+{
+    struct agxw_aperture_ledger_ops ops;
+    struct agxw_aperture_map_plan plan;
+    struct ap_slot *s;
+    int result;
+
+    ap_ops(l, &ops);
+    result = agxw_aperture_map_plan(&ops, offset, pages, &plan);
+    if (result == AGXW_APERTURE_MAP_REPLAY) {
+        s = &l->s[plan.live_index];
+        return s->offset == offset && s->pages == pages && s->tag == tag ? 2 : 0;
+    }
+    if (result != AGXW_APERTURE_MAP_OK)
+        return 0;
+    agxw_aperture_map_apply(&ops, offset, pages, &plan);
+    if (plan.new_slot_fresh)
+        l->count++;
+    s = &l->s[plan.new_slot];
+    memset(s, 0, sizeof(*s));
+    s->offset = offset;
+    s->pages = pages;
+    s->tag = tag;
+    s->in_use = 1u;
+    return 1;
+}
+
+static uint32_t ap_free_slot(const struct ap_ledger *l, uint32_t exclude)
+{
+    for (uint32_t i = 0u; i < l->capacity; i++)
+        if (i != exclude && !l->s[i].in_use)
+            return i;
+    return AGXW_APERTURE_NONE;
+}
+
+/* AgxwUnmapApertureSegment's ledger change as it is: 1 made a dummy, 2 no
+ * single entry contains the range (silent success, nothing changed), 3 exact
+ * dummy replay, 0 no slot. The right remnant keeps the entry's
+ * allocation-relative offset, as the KMD's does. */
+static int ap_unmap(struct ap_ledger *l, uint64_t offset, uint64_t pages)
+{
+    uint32_t m = AGXW_APERTURE_NONE, left = AGXW_APERTURE_NONE, right = AGXW_APERTURE_NONE;
+    uint64_t end = offset + pages, old_offset, old_end;
+
+    for (uint32_t i = 0u; i < l->capacity; i++) {
+        if (!l->s[i].in_use || offset < l->s[i].offset)
+            continue;
+        if (offset - l->s[i].offset <= l->s[i].pages &&
+            pages <= l->s[i].pages - (offset - l->s[i].offset)) {
+            m = i;
+            break;
+        }
+    }
+    if (m == AGXW_APERTURE_NONE)
+        return 2;
+    if (l->s[m].dummy && l->s[m].offset == offset && l->s[m].pages == pages)
+        return 3;
+    old_offset = l->s[m].offset;
+    old_end = old_offset + l->s[m].pages;
+    if (offset > old_offset && (left = ap_free_slot(l, m)) == AGXW_APERTURE_NONE)
+        return 0;
+    if (end < old_end) {
+        for (uint32_t i = 0u; i < l->capacity; i++)
+            if (i != m && i != left && !l->s[i].in_use) {
+                right = i;
+                break;
+            }
+        if (right == AGXW_APERTURE_NONE)
+            return 0;
+    }
+    if (left != AGXW_APERTURE_NONE) {
+        l->s[left] = l->s[m];
+        l->s[left].pages = offset - old_offset;
+        l->count++;
+    }
+    if (right != AGXW_APERTURE_NONE) {
+        l->s[right] = l->s[m];
+        l->s[right].offset = end;
+        l->s[right].pages = old_end - end;
+        l->count++;
+    }
+    memset(&l->s[m], 0, sizeof(l->s[m]));
+    l->s[m].offset = offset;
+    l->s[m].pages = pages;
+    l->s[m].in_use = 1u;
+    l->s[m].dummy = 1u;
+    return 1;
+}
+
+/* I1 and I2: in-use entries disjoint and non-empty; the count is exact. */
+static int ap_sound(const struct ap_ledger *l)
+{
+    uint32_t used = 0u;
+
+    for (uint32_t i = 0u; i < l->capacity; i++) {
+        if (!l->s[i].in_use)
+            continue;
+        used++;
+        if (l->s[i].pages == 0u)
+            return 0;
+        for (uint32_t j = i + 1u; j < l->capacity; j++)
+            if (l->s[j].in_use && l->s[i].offset < l->s[j].offset + l->s[j].pages &&
+                l->s[j].offset < l->s[i].offset + l->s[i].pages)
+                return 0;
+    }
+    return used == l->count;
+}
+
+/* Page `page` belongs to: 0 nothing, 1 a dummy, 2 the live entry `tag`, 3 another live entry. */
+static int ap_page(const struct ap_ledger *l, uint64_t page, uint32_t tag)
+{
+    for (uint32_t i = 0u; i < l->capacity; i++) {
+        if (!l->s[i].in_use || page < l->s[i].offset ||
+            page >= l->s[i].offset + l->s[i].pages)
+            continue;
+        if (l->s[i].dummy)
+            return 1;
+        return l->s[i].tag == tag ? 2 : 3;
+    }
+    return 0;
+}
+
+static int ap_span(const struct ap_ledger *l, uint64_t first, uint64_t end, int want,
+                   uint32_t tag)
+{
+    for (uint64_t page = first; page < end; page++)
+        if (ap_page(l, page, tag) != want)
+            return 0;
+    return 1;
+}
+
+static int ap_same(const struct ap_ledger *a, const struct ap_ledger *b)
+{
+    if (a->count != b->count || a->capacity != b->capacity)
+        return 0;
+    for (uint32_t i = 0u; i < a->capacity; i++)
+        if (a->s[i].in_use != b->s[i].in_use || a->s[i].dummy != b->s[i].dummy ||
+            a->s[i].offset != b->s[i].offset || a->s[i].pages != b->s[i].pages ||
+            a->s[i].tag != b->s[i].tag || a->s[i].alloc_page_offset != b->s[i].alloc_page_offset)
+            return 0;
+    return 1;
+}
+
+static int g_ap_failed;
+
+static void ap_case(const char *name, int ok)
+{
+    printf("agxw-paging: aperture case %s: %s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok)
+        g_ap_failed++;
+}
+
+static void test_aperture_map_bookkeeping(void)
+{
+    struct ap_ledger l, before;
+    int ok;
+
+    /* The map that crosses a placeholder's edge (refused on boot 166?). */
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 10u, 1u) == 1 && ap_unmap(&l, 10u, 10u) == 1 &&
+         ap_map(&l, 15u, 15u, 2u) == 1 && ap_sound(&l) && ap_span(&l, 10u, 15u, 1, 0u) &&
+         ap_span(&l, 15u, 30u, 2, 2u) && ap_span(&l, 30u, 40u, 0, 0u);
+    ap_case("map crosses a placeholder's right edge", ok);
+
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 10u, 1u) == 1 && ap_unmap(&l, 10u, 10u) == 1 &&
+         ap_map(&l, 5u, 10u, 2u) == 1 && ap_sound(&l) && ap_span(&l, 5u, 15u, 2, 2u) &&
+         ap_span(&l, 15u, 20u, 1, 0u) && ap_span(&l, 0u, 5u, 0, 0u);
+    ap_case("map crosses a placeholder's left edge", ok);
+
+    /* The map that spans two placeholders. */
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 10u, 1u) == 1 && ap_map(&l, 20u, 10u, 2u) == 1 &&
+         ap_unmap(&l, 10u, 10u) == 1 && ap_unmap(&l, 20u, 10u) == 1 &&
+         ap_map(&l, 15u, 10u, 3u) == 1 && ap_sound(&l) && l.count == 3u &&
+         ap_span(&l, 10u, 15u, 1, 0u) && ap_span(&l, 15u, 25u, 2, 3u) &&
+         ap_span(&l, 25u, 30u, 1, 0u);
+    ap_case("map spans two placeholders", ok);
+
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 10u, 1u) == 1 && ap_map(&l, 25u, 5u, 2u) == 1 &&
+         ap_unmap(&l, 10u, 10u) == 1 && ap_unmap(&l, 25u, 5u) == 1 &&
+         ap_map(&l, 5u, 35u, 3u) == 1 && ap_sound(&l) && l.count == 1u &&
+         ap_span(&l, 5u, 40u, 2, 3u);
+    ap_case("map covers two placeholders and the gap between them", ok);
+
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 0u, 10u, 1u) == 1 && ap_map(&l, 20u, 10u, 2u) == 1 &&
+         ap_unmap(&l, 0u, 10u) == 1 && ap_unmap(&l, 20u, 10u) == 1 &&
+         ap_map(&l, 10u, 10u, 3u) == 1 && ap_sound(&l) && l.count == 3u &&
+         ap_span(&l, 0u, 10u, 1, 0u) && ap_span(&l, 10u, 20u, 2, 3u) &&
+         ap_span(&l, 20u, 30u, 1, 0u);
+    ap_case("map between two placeholders touches both", ok);
+
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 30u, 1u) == 1 && ap_unmap(&l, 10u, 30u) == 1 &&
+         ap_map(&l, 20u, 10u, 2u) == 1 && ap_sound(&l) && l.count == 3u &&
+         ap_span(&l, 10u, 20u, 1, 0u) && ap_span(&l, 20u, 30u, 2, 2u) &&
+         ap_span(&l, 30u, 40u, 1, 0u);
+    ap_case("map inside one placeholder (the shape 0.20.2.0 accepts)", ok);
+
+    /* The map that overlaps a live entry is still refused, with no change. */
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 10u, 1u) == 1;
+    before = l;
+    ok = ok && ap_map(&l, 15u, 10u, 2u) == 0 && ap_same(&l, &before);
+    ap_case("map overlapping a live entry is refused unchanged", ok);
+
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 10u, 1u) == 1 && ap_map(&l, 20u, 10u, 2u) == 1 &&
+         ap_unmap(&l, 20u, 10u) == 1;
+    before = l;
+    ok = ok && ap_map(&l, 15u, 10u, 3u) == 0 && ap_same(&l, &before);
+    ap_case("map overlapping a live entry and a placeholder is refused unchanged", ok);
+
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 10u, 1u) == 1;
+    before = l;
+    ok = ok && ap_map(&l, 10u, 10u, 1u) == 2 && ap_same(&l, &before);
+    ap_case("exact replay of a live map changes nothing", ok);
+
+    /* Part of a mapped range unmapped, then remapped: inside the hole it maps;
+     * across into a live remnant it is refused. */
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 20u, 1u) == 1 && ap_unmap(&l, 15u, 5u) == 1 && ap_sound(&l) &&
+         ap_map(&l, 15u, 5u, 2u) == 1 && ap_sound(&l) && ap_span(&l, 10u, 15u, 2, 1u) &&
+         ap_span(&l, 15u, 20u, 2, 2u) && ap_span(&l, 20u, 30u, 2, 1u);
+    ap_case("partial unmap then a remap of the hole", ok);
+
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 20u, 1u) == 1 && ap_unmap(&l, 15u, 5u) == 1;
+    before = l;
+    ok = ok && ap_map(&l, 12u, 6u, 2u) == 0 && ap_same(&l, &before);
+    ap_case("partial unmap then a remap across into a live remnant is refused unchanged", ok);
+
+    /* dwm's restarts: map, unmap, map of varying sizes over one start, beside a
+     * live neighbour. The ledger stays sound and does not grow. */
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 0u, 50u, 999u) == 1;
+    for (uint32_t i = 0u; ok && i < 500u; i++) {
+        uint64_t size = (uint64_t)(4u + (i * 7u) % 13u);
+        ok = ap_map(&l, 100u, size, i + 1u) == 1 && ap_sound(&l) &&
+             ap_span(&l, 100u, 100u + size, 2, i + 1u) && ap_unmap(&l, 100u, size) == 1 &&
+             ap_sound(&l) && ap_span(&l, 0u, 50u, 2, 999u) && l.count <= 4u;
+    }
+    ap_case("500 cycles of map, unmap, map of varying sizes", ok);
+
+    /* A full ledger refuses without a change; the exact refill still fits. */
+    ap_init(&l, 3u);
+    ok = ap_map(&l, 0u, 10u, 1u) == 1 && ap_map(&l, 20u, 10u, 2u) == 1 &&
+         ap_map(&l, 40u, 10u, 3u) == 1 && ap_unmap(&l, 40u, 10u) == 1 && l.count == 3u;
+    before = l;
+    ok = ok && ap_map(&l, 42u, 3u, 4u) == 0 && ap_same(&l, &before) &&
+         ap_map(&l, 40u, 10u, 5u) == 1 && ap_sound(&l) && l.count == 3u;
+    ap_case("a full ledger refuses a split unchanged and takes an exact refill", ok);
+
+    check(g_ap_failed == 0, "aperture map bookkeeping cases");
+}
+
 int main(void)
 {
     test_entry_counts();
@@ -1042,6 +1375,7 @@ int main(void)
     test_shadow_unmap_classification();
     test_shadow_owner_reuse();
     test_page_table_transaction_fault_injection();
+    test_aperture_map_bookkeeping();
 
     printf("agxw-paging: OK (%d checks)\n", g_checks);
     return 0;
