@@ -13,7 +13,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from run import function
 H=Path(__file__).resolve().parent;R=H.parents[1]
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
-CASES=['c1b_full_frame','c1b_unaligned_offset','c1b_odd_length','c1b_bad_pfn','c1b_map_refused','c1b_one_map','c1b_mode0_mid_chunk','c1a_absent','c1a_wc','c1a_unknown','c1a_no_alias','c1a_dsb','c1a_chunk_edge','c1a_alloc_refused','c1a_capacity_short','c1a_alignment']
+CASES=['c1b_full_frame','c1b_unaligned_offset','c1b_odd_length','c1b_bad_pfn','c1b_map_refused','c1b_one_map','c1b_mode0_mid_chunk','c1a_absent','c1a_wc','c1a_unknown','c1a_no_alias','c1a_dsb','c1a_chunk_edge','c1a_alloc_refused','c1a_capacity_short','c1a_alignment','c1p_two_pieces','c1p_unaligned_split','c1p_piece_refused','c1p_bad_pfn_late']
 def own_chunk_pin(t):
  """Case 19's source pin (design r2 A6; reviewer part 35 S5): U1a's own-chunk arrays are touched only by their
  allocator and the two slot-page helpers, the helpers are called only at the copy, acquire, slot-page and validation

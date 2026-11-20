@@ -7,7 +7,17 @@
  * Written before U1b's code (workspace rule: cases first, seen red on the code before the change).
  * Failure modes (A5): F-1b-1 a refused whole map (cases 14, 15), F-1b-2 an invalid PFN (13), F-1b-3 pieces
  * at every 16 KiB slot page and a slot starting mid-chunk (10, 11, 12, 29), F-1b-4 map/unmap balance on every
- * path (all), F-1b-5 the source attribute (15); F-1b-6 (DeviceLock) is a source property of both callers. */
+ * path (all), F-1b-5 the source attribute (15); F-1b-6 (DeviceLock) is a source property of both callers.
+ * U1b pieces (the coordinator's order of 2026-11-19: the whole-frame map in pieces of at most 4,089 pages, so each
+ * MDL's Size, a signed 16-bit CSHORT, stays positive; then reviewer part 38: pieces of 4,088 pages), cases P1-P4 and
+ * the expectation changes to 14 and 15, written before the code. Failure modes: F-p-1 a piece list larger than Size
+ * can state (P1, 14's large frame, 15); F-p-2 the bytes at a piece boundary (P1 page aligned, P2 not: a copy piece
+ * must end at the map-piece edge as well as at every slot-page edge); F-p-3 a piece that returns no mapping: that piece
+ * alone by spans from where the copy stopped, counted per piece, the result byte-identical (P3 each piece in turn,
+ * 14); F-p-4 an invalid PFN in a later piece after an earlier piece is copied (P4, a pin: one whole map checked every
+ * PFN first); F-p-5 a piece left mapped (balance in P1-P4, 15); F-p-6 a piece's arguments (15 checks every map);
+ * F-p-7 the DSB after the last piece's last store (20, unchanged); F-p-8 DeviceLock, one piece mapped at a time and
+ * no map kept across refills (a source property; balance after every refill). */
 #include "actual.h"
 static const char *cname;
 static unsigned cchecks;
@@ -84,10 +94,46 @@ static bool slot_untouched(const AGXW_STANDARD_SNAPSHOT *s, SIZE_T from)
 static void mm_reset(void)
 {
     mm_maps = mm_unmaps = mm_refused = 0; mm_max_pages = 0; mm_last_cache = mm_last_mode = -1;
-    mm_last_bug = ~0u; mm_last_prio = 0;
+    mm_last_bug = ~0u; mm_last_prio = 0; mm_calls = mm_refuse_nth = mm_logged = 0;
 }
 
 static bool balanced(void) { return mm_unmaps == mm_maps && mm_live == 0; }
+
+/* U1b pieces: the maps logged since mm_reset. A piece is a map over 17 pages (a 64 KiB span is 16 or 17). The
+ * ordered piece is 4,088 pages (a multiple of four, so a page-aligned piece ends on a 16 KiB slot page); 4,089 is the
+ * most pages whose MDL Size stays positive as a CSHORT ((32,767 - 48) / 8). */
+#define MAP_PIECE_PAGES 4088u
+static bool is_piece(int i) { return mm_log[i].pages > 17u; }
+static int made_pieces(void) { int n = 0; for (int i = 0; i < mm_logged; i++) n += mm_log[i].made && is_piece(i); return n; }
+static int made_spans(void) { int n = 0; for (int i = 0; i < mm_logged; i++) n += mm_log[i].made && !is_piece(i); return n; }
+static bool log_complete(void) { return mm_logged > 0 && mm_logged < MM_LOG; }
+static bool made_pages_fit(void)
+{
+    for (int i = 0; i < mm_logged; i++) if (mm_log[i].made && mm_log[i].pages > MAP_PIECE_PAGES) return false;
+    return log_complete();
+}
+static bool made_sizes_positive(void)
+{
+    for (int i = 0; i < mm_logged; i++) if (mm_log[i].made && mm_log[i].size <= 0) return false;
+    return log_complete();
+}
+/* The maps made cover aperture pages [first, first + pages) once, in order, each starting where the last ended. */
+static bool made_cover(SIZE_T first, SIZE_T pages)
+{
+    SIZE_T next = first; int n = 0;
+    for (int i = 0; i < mm_logged; i++) {
+        if (!mm_log[i].made) continue;
+        if (mm_log[i].first != next) return false;
+        next = mm_log[i].first + mm_log[i].pages; n++;
+    }
+    return log_complete() && n > 0 && next == first + pages;
+}
+static bool range_equals(const AGXW_STANDARD_SNAPSHOT *s, const unsigned char *src, SIZE_T from, SIZE_T to)
+{
+    for (SIZE_T at = from; at < to; at++)
+        if (((unsigned char *)P->Cpu[s->First + at / SLOT_PAGE])[at % SLOT_PAGE] != src[at]) return false;
+    return true;
+}
 
 static NTSTATUS refill(ALLOC *a, SIZE_T length, ULONG slot)
 {
@@ -207,22 +253,31 @@ static void c1b_map_refused(void)
     canary(s); mm_reset(); mm_refuse_above = 16; /* system PTEs short: only a 64 KiB span maps */
     CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_SUCCESS, "the refill succeeds through the span fallback (STATUS_SUCCESS)");
     CHECK(slot_equals(s, A.source_bytes, FRAME_BYTES), "the span fallback copies the same bytes");
-    CHECK(mm_refused == 1, "the whole-frame map was asked for once and refused (one map over 16 pages, NULL)");
-    CHECK(mm_maps == 260 && mm_max_pages <= 16, "the fallback maps 64 KiB spans: 260 span maps");
+    /* U1b pieces expectation (ordered): each of the frame's two pieces is asked for and refused, and each falls
+     * back by spans over its own range (4,088 pages: 256 spans, the last 32 KiB; 72 pages: 5). */
+    CHECK(mm_refused == 2, "each piece's map was asked for once and refused (two maps over 16 pages, NULL)");
+    CHECK(mm_maps == 261 && mm_max_pages <= 16, "the fallback maps 64 KiB spans piece by piece: 256 + 5 = 261 span maps");
 #ifdef AGXW_U1B_WHOLE_MAP_FALLBACKS
-    CHECK(P->WholeMapFallbacks == 1, "the pool's fallback counter is 1");
+    CHECK(P->WholeMapFallbacks == 2, "the pool's fallback counter counts each refused piece: 2");
 #else
-    CHECK(0, "the pool's fallback counter is 1");
+    CHECK(0, "the pool's fallback counter counts each refused piece: 2");
 #endif
     CHECK(balanced(), "map and unmap balance: unmaps == maps, none live after the refill");
     canary(s); mm_reset(); mm_refuse_above = 0;
+#ifdef AGXW_U1B_WHOLE_MAP_FALLBACKS
+    ULONG before = P->WholeMapFallbacks;
+#endif
     CHECK(refill(&B, BIG_BYTES, 0) == STATUS_SUCCESS && slot_equals(s, B.source_bytes, BIG_BYTES),
           "a 33,554,432-byte frame (8192 4 KiB pages, more than one MDL describes) is copied byte for byte");
-    CHECK(mm_refused == 0 && mm_max_pages <= 16, "that frame is copied by spans: no map over 16 pages is asked for");
+    /* U1b pieces expectation (ordered): that frame is mapped in pieces of 4,088 pages, none refused. */
+    CHECK(mm_refused == 0 && mm_maps == 3 && mm_logged == 3 && mm_log[0].pages == MAP_PIECE_PAGES &&
+          mm_log[1].pages == MAP_PIECE_PAGES && made_pages_fit() && made_sizes_positive() &&
+          made_cover(B.source_base / PAGE_SIZE, 8192),
+          "that frame is mapped in three pieces (4,088 + 4,088 + 16 pages), each with a positive size field, no span");
 #ifdef AGXW_U1B_WHOLE_MAP_FALLBACKS
-    CHECK(P->WholeMapFallbacks == 2, "the pool's fallback counter counts that frame too: 2");
+    CHECK(P->WholeMapFallbacks == before, "no piece of that frame fell back: the counter is unchanged by it");
 #else
-    CHECK(0, "the pool's fallback counter counts that frame too: 2");
+    CHECK(0, "no piece of that frame fell back: the counter is unchanged by it");
 #endif
     CHECK(balanced(), "map and unmap balance after the large frame: unmaps == maps, none live");
 }
@@ -234,16 +289,140 @@ static void c1b_one_map(void)
     CHECK(display_slot(FRAME_BYTES, 0) == 0, "slot 0 handed to the display for a 2560x1664 frame");
     mm_reset();
     CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_SUCCESS, "the refill returns STATUS_SUCCESS");
-    CHECK(mm_maps == 1, "one refill maps the source once: maps == 1");
-    CHECK(mm_max_pages == 4160, "the one map covers the whole frame: 4,160 pages");
-    CHECK(mm_last_mode == KernelMode && mm_last_cache == MmWriteCombined,
-          "the map is KernelMode and MmWriteCombined (the plan's uncached source rule)");
-    CHECK(mm_last_bug == FALSE, "the map passes BugCheckOnFailure FALSE");
-    CHECK(mm_last_prio == (NormalPagePriority | MdlMappingNoExecute),
-          "the map's priority is NormalPagePriority | MdlMappingNoExecute");
+    /* U1b pieces expectation (ordered): one map per piece of at most 4,088 pages, every map with the arguments. */
+    CHECK(mm_maps == 2, "one refill maps the source once per piece: maps == 2");
+    CHECK(made_cover(A.source_base / PAGE_SIZE, 4160) && mm_logged == 2 && mm_log[0].pages == MAP_PIECE_PAGES,
+          "the two maps cover the frame's 4,160 pages once, in order: 4,088 then 72");
+    bool mode = log_complete(), bug = log_complete(), prio = log_complete();
+    for (int i = 0; i < mm_logged; i++) {
+        mode = mode && mm_log[i].mode == KernelMode && mm_log[i].cache == MmWriteCombined;
+        bug = bug && mm_log[i].bug == FALSE;
+        prio = prio && mm_log[i].prio == (NormalPagePriority | MdlMappingNoExecute);
+    }
+    CHECK(mode, "every map is KernelMode and MmWriteCombined (the plan's uncached source rule)");
+    CHECK(bug, "every map passes BugCheckOnFailure FALSE");
+    CHECK(prio, "every map's priority is NormalPagePriority | MdlMappingNoExecute");
     CHECK(balanced(), "map and unmap balance: unmaps == maps, none live after the refill");
-    CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_SUCCESS && mm_maps == 2 && mm_unmaps == 2,
-          "a second refill maps once more: maps == 2, unmaps == 2");
+    CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_SUCCESS && mm_maps == 4 && mm_unmaps == 4,
+          "a second refill maps once per piece more: maps == 4, unmaps == 4");
+}
+
+/* ---- U1b pieces (the coordinator's order of 2026-11-19; reviewer part 38's two notes): cases P1-P4. */
+/* P1: a frame of more than 4,089 pages is mapped in two pieces, each with a positive MDL size field. */
+static void c1p_two_pieces(void)
+{
+    setup(); A = primary(1, 0, FRAME_BYTES, 2560, 1664);
+    CHECK(display_slot(FRAME_BYTES, 0) == 0, "slot 0 handed to the display for a 2560x1664 frame (4,160 pages)");
+    AGXW_STANDARD_SNAPSHOT *s = &P->Snapshots[0];
+    canary(s); mm_reset();
+    CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_SUCCESS, "the refill returns STATUS_SUCCESS");
+    CHECK(mm_maps == 2 && made_pieces() == 2 && mm_refused == 0,
+          "a frame of more than 4,089 pages shows two mappings, none refused");
+    CHECK(made_pages_fit(), "each mapping is at most 4,088 pages");
+    CHECK(made_sizes_positive(),
+          "each mapping's MDL size field is positive as a signed 16-bit value (48 + 8 x pages < 32,768)");
+    CHECK(made_cover(A.source_base / PAGE_SIZE, 4160),
+          "the mappings cover the frame's 4,160 pages once, in order");
+    SIZE_T edge = mm_logged > 1 ? (SIZE_T)mm_log[0].pages * PAGE_SIZE : 0;
+    CHECK(edge > SLOT_PAGE && edge < FRAME_BYTES && edge % SLOT_PAGE == 0 &&
+          range_equals(s, A.source_bytes, edge - SLOT_PAGE, edge + SLOT_PAGE),
+          "page aligned: the piece boundary is a slot-page edge and the slot equals the source across it");
+    CHECK(slot_equals(s, A.source_bytes, FRAME_BYTES), "the slot equals the source byte for byte");
+    CHECK(balanced(), "map and unmap balance: unmaps == maps, none live after the refill");
+}
+
+/* P2: the unaligned split (case 11's 0x...3040 arm): the first piece is 4,088 pages from the source's first page, so
+ * it holds 64 bytes fewer than 4,088 x 4 KiB and its edge falls 64 bytes before a slot-page edge; copy pieces end at
+ * both the map-piece edge and every slot-page edge. */
+static void c1p_unaligned_split(void)
+{
+    setup(); A = primary(2, 0x3040, FRAME_BYTES, 2560, 1664);
+    CHECK(display_slot(FRAME_BYTES, 0) == 0, "slot 0 handed to the display for a 2560x1664 frame");
+    AGXW_STANDARD_SNAPSHOT *s = &P->Snapshots[0];
+    canary(s); mm_reset(); piece_count = 0; piece_watch = 1;
+    NTSTATUS st = refill(&A, FRAME_BYTES, 0);
+    piece_watch = 0;
+    CHECK(st == STATUS_SUCCESS && slot_equals(s, A.source_bytes, FRAME_BYTES),
+          "aperture offset 0x88003040 (not page aligned): the slot equals the source byte for byte");
+    CHECK(mm_refused == 0 && made_pieces() == 2 && made_spans() == 0 && mm_logged == 2 &&
+          mm_log[0].first == A.source_base / PAGE_SIZE && mm_log[0].pages == MAP_PIECE_PAGES,
+          "the unaligned split maps two pieces whole: the first 4,088 pages from the source's first page, none falling back");
+    CHECK(made_pages_fit() && made_sizes_positive(), "each mapping is at most 4,088 pages with a positive size field");
+    CHECK(made_cover(A.source_base / PAGE_SIZE, 4161),
+          "the mappings cover the frame's 4,161 pages once, in order: 4,088 then 73");
+    SIZE_T edge = (SIZE_T)MAP_PIECE_PAGES * PAGE_SIZE - (SIZE_T)(A.source_base % PAGE_SIZE);
+    bool ends = false;
+    for (size_t k = 0; k < piece_count && !ends; k++)
+        ends = pieces[k].d == (unsigned char *)P->Cpu[s->First + (edge - 1) / SLOT_PAGE] + (edge - 1) % SLOT_PAGE + 1 - pieces[k].n &&
+               pieces[k].n == SLOT_PAGE - 64u;
+    CHECK(ends, "a copy piece ends at the map-piece edge, 64 bytes before a slot-page edge (16,320 bytes)");
+    CHECK(pieces_in_slot_pages(s), "each copy piece ends at a 16 KiB slot page (no piece crosses one)");
+    CHECK(range_equals(s, A.source_bytes, edge - SLOT_PAGE, edge + SLOT_PAGE),
+          "the slot equals the source across the piece boundary (16 KiB each side)");
+    CHECK(balanced(), "map and unmap balance: unmaps == maps, none live after the refill");
+}
+
+/* P3: a piece that returns no mapping is copied by spans from where the copy stopped, that piece only, counted. */
+static void c1p_piece_refused(void)
+{
+    setup(); A = primary(1, 0, FRAME_BYTES, 2560, 1664);
+    CHECK(display_slot(FRAME_BYTES, 0) == 0, "slot 0 handed to the display for a 2560x1664 frame");
+    AGXW_STANDARD_SNAPSHOT *s = &P->Snapshots[0];
+    canary(s); mm_reset(); mm_refuse_nth = 2; /* the second piece's map returns NULL */
+    CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_SUCCESS && slot_equals(s, A.source_bytes, FRAME_BYTES),
+          "second piece refused: the refill succeeds and the slot equals the source byte for byte");
+    CHECK(mm_refused == 1 && mm_logged >= 2 && mm_log[0].made && mm_log[0].pages == MAP_PIECE_PAGES &&
+          !mm_log[1].made && is_piece(1),
+          "second piece refused: the first piece is mapped whole (4,088 pages), the second's map returns NULL");
+    CHECK(made_pieces() == 1 && made_spans() == 5 && mm_log[2].first == mm_log[0].first + MAP_PIECE_PAGES,
+          "second piece refused: only it is copied by 64 KiB spans (5 span maps, from where the first piece stopped)");
+#ifdef AGXW_U1B_WHOLE_MAP_FALLBACKS
+    CHECK(P->WholeMapFallbacks == 1, "the pool's fallback counter counts the refused piece: 1");
+#else
+    CHECK(0, "the pool's fallback counter counts the refused piece: 1");
+#endif
+    CHECK(balanced(), "second piece refused: map and unmap balance, none live after the refill");
+    canary(s); mm_reset(); mm_refuse_nth = 1; /* the first piece's map returns NULL */
+    CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_SUCCESS && slot_equals(s, A.source_bytes, FRAME_BYTES),
+          "first piece refused: the refill succeeds and the slot equals the source byte for byte");
+    CHECK(mm_refused == 1 && !mm_log[0].made && is_piece(0) && made_spans() == 256 && made_pieces() == 1 &&
+          mm_log[mm_logged - 1].made && mm_log[mm_logged - 1].pages == 72u,
+          "first piece refused: it is copied by 256 span maps, then the second piece is mapped whole (72 pages)");
+#ifdef AGXW_U1B_WHOLE_MAP_FALLBACKS
+    CHECK(P->WholeMapFallbacks == 2, "the pool's fallback counter counts that piece too: 2");
+#else
+    CHECK(0, "the pool's fallback counter counts that piece too: 2");
+#endif
+    CHECK(balanced(), "first piece refused: map and unmap balance, none live after the refill");
+}
+
+/* P4 (a pin: one whole-frame map checked every PFN before it mapped): an invalid PFN in the last piece fails the
+ * refill and the acquire before any piece is mapped or any byte copied. */
+static void c1p_bad_pfn_late(void)
+{
+    setup(); A = primary(1, 0, FRAME_BYTES, 2560, 1664);
+    CHECK(display_slot(FRAME_BYTES, 0) == 0, "slot 0 handed to the display, slot 1 left for an acquire");
+    AGXW_STANDARD_SNAPSHOT *s0 = &P->Snapshots[0], *s1 = &P->Snapshots[1];
+    adapter.AperturePagePfns[A.source_base / PAGE_SIZE + 4159u] = AGXW_APERTURE_INVALID_PFN;
+    uint64_t g0 = s0->Generation, g1 = s1->Generation, serial = P->SnapshotSerial;
+    canary(s0); canary(s1); mm_reset();
+    CHECK(refill(&A, FRAME_BYTES, 0) == STATUS_INVALID_ADDRESS,
+          "refill: an invalid PFN at the frame's last page (its last piece) returns STATUS_INVALID_ADDRESS");
+    CHECK(slot_untouched(s0, 0), "refill: no byte of the slot written");
+    CHECK(mm_calls == 0 && s0->Generation == g0 && P->SnapshotSerial == serial,
+          "refill: no map asked for and the generation unchanged");
+    AGXW_DISPLAY_PHYSICAL_REFERENCE *refs = calloc(1040, sizeof(*refs));
+    SIZE_T n = 0;
+    assert(refs);
+    mm_reset(); locked = 1;
+    NTSTATUS st = AgxwStandardSnapshotAcquireLocked(&adapter, &A, FRAME_BYTES, refs, 1040, &n);
+    locked = 0;
+    CHECK(st == STATUS_INVALID_ADDRESS && slot_untouched(s1, 0) && mm_calls == 0,
+          "acquire: the same invalid PFN returns STATUS_INVALID_ADDRESS, no map asked for, no byte written");
+    CHECK(s1->Owner == NULL && s1->References == 0 && s1->Generation == g1 && A.DisplayReferenceCount == 0 &&
+          P->SnapshotSerial == serial, "acquire: the slot stays unnamed (no owner, no references, no generation)");
+    CHECK(balanced(), "map and unmap balance: unmaps == maps, none live");
+    free(refs);
 }
 
 /* 29 */
@@ -488,6 +667,8 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"c1b_full_frame", c1b_full_frame}, {"c1b_unaligned_offset", c1b_unaligned_offset},
     {"c1b_odd_length", c1b_odd_length}, {"c1b_bad_pfn", c1b_bad_pfn}, {"c1b_map_refused", c1b_map_refused},
     {"c1b_one_map", c1b_one_map}, {"c1b_mode0_mid_chunk", c1b_mode0_mid_chunk},
+    {"c1p_two_pieces", c1p_two_pieces}, {"c1p_unaligned_split", c1p_unaligned_split},
+    {"c1p_piece_refused", c1p_piece_refused}, {"c1p_bad_pfn_late", c1p_bad_pfn_late},
 };
 
 int main(int argc, char **argv)
