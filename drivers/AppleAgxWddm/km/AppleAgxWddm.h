@@ -4623,6 +4623,8 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderJournalUrgent(PAGXW_ADAPTER Adapter);
 /* 0.20.3.0 U2b: TRUE the first time this adapter query (type, status) pair is seen. */
 BOOLEAN AgxwG17RenderJournalQueryFirst(PAGXW_ADAPTER Adapter, ULONG Type, LONG Status);
+/* 0.20.3.0 U2c: a failing query's probe write is due (first pair, or a second since the last). */
+BOOLEAN AgxwG17RenderQueryFailureWriteDue(PAGXW_ADAPTER Adapter, BOOLEAN FirstPair);
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
 /* DeviceLock held. */
 NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root);

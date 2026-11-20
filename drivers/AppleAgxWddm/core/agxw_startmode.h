@@ -265,9 +265,10 @@ struct agxw_probe_result {
     struct agxw_probe_query_trace query_trace[AGXW_PROBE_QUERY_TRACE_COUNT];
 };
 
-/* Record one QueryAdapterInfo call. Total and safe on any input. */
-void agxw_probe_note_query(struct agxw_probe_result *result,
-                           enum agxw_probe_qai_bit which);
+/* Record one QueryAdapterInfo call. Total and safe on any input. Returns 1
+ * when the type's bit was not set before (0.20.3.0 U2c), else 0. */
+int agxw_probe_note_query(struct agxw_probe_result *result,
+                          enum agxw_probe_qai_bit which);
 
 /* Record both the total and, for the first two calls, the exact raw WDK QAI
  * numeric type. Total and safe on any input. */

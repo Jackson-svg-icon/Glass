@@ -199,6 +199,8 @@ typedef struct _AGXW_G17R_STATE {
     ULONGLONG QaiSucceeded;
     ULONGLONG QaiFailed;
     LONG QaiFailedStatus[64];
+    /* 0.20.3.0 U2c (interlocked): when a failing query last wrote the probe record. */
+    volatile LONG64 QaiFailureLastWrite;
     /* job evidence to persist at the next PASSIVE, lock-free flush */
     volatile LONG PersistPending;
     struct agxw_g17_job *PersistJob;
@@ -324,6 +326,24 @@ BOOLEAN AgxwG17RenderJournalQueryFirst(PAGXW_ADAPTER Adapter, ULONG Type, LONG S
     }
     KeReleaseSpinLock(&st->JournalLock, irql);
     return first;
+}
+
+/* 0.20.3.0 U2c: whether a failing adapter query writes the probe record now: on its first (type, status), then at
+ * most once a second. TRUE (as released) for an adapter without G17 state. */
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderQueryFailureWriteDue(PAGXW_ADAPTER Adapter, BOOLEAN FirstPair)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONGLONG now, last;
+
+    if (st == NULL)
+        return TRUE;
+    now = KeQueryInterruptTime();
+    last = (ULONGLONG)InterlockedCompareExchange64(&st->QaiFailureLastWrite, 0, 0);
+    if (!FirstPair && last != 0u && now - last < 10000000u)
+        return FALSE;
+    (VOID)InterlockedExchange64(&st->QaiFailureLastWrite, (LONG64)now);
+    return TRUE;
 }
 
 static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)

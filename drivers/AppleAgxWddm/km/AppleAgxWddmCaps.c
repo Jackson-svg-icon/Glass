@@ -4351,10 +4351,12 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
 {
     NTSTATUS status;
     BOOLEAN firstPair = TRUE; /* 0.20.3.0 U2b: this (type, status) is new */
+    uint32_t requested;       /* 0.20.3.0 U2c: the latch's "before" */
 
     if (Query->pOutputData == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    requested = Adapter->Probe.qai_types_requested;
 
     switch (Query->Type) {
     case DXGKQAITYPE_UMDRIVERPRIVATE:
@@ -4465,13 +4467,31 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
         AgxwG17RenderFlushJournal(Adapter);
     }
 
+    /* 0.20.3.0 U2c, the latch: a query type seen for the first time is
+     * written at once at every diagnostics level (LIFECYCLE), so bit 0
+     * (UMDRIVERPRIVATE, the hard-stop sign) reaches the registry by itself
+     * when a user-mode driver first opens the adapter. At most one write per
+     * type bit per adapter life; it is this query's only write. */
+    if (Adapter->Probe.qai_types_requested != requested) {
+        AgxwWriteProbeResult(Adapter, &Adapter->Probe,
+                             AGXW_DIAG_PERSIST_LIFECYCLE);
+        if (!NT_SUCCESS(status) && status != STATUS_NOT_SUPPORTED) {
+            (VOID)AgxwG17RenderQueryFailureWriteDue(Adapter, TRUE);
+        }
+        return status;
+    }
+
     /* Normal query state remains in the adapter and is persisted only during
      * an explicit FULL forensic run. A failing query remains exceptional and
-     * is written even when ordinary persistence is disabled. */
-    AgxwWriteProbeResult(
-        Adapter, &Adapter->Probe,
-        NT_SUCCESS(status) || status == STATUS_NOT_SUPPORTED
-            ? AGXW_DIAG_PERSIST_SUCCESS
-            : AGXW_DIAG_PERSIST_FAILURE);
+     * is written even when ordinary persistence is disabled: on its first
+     * (type, status), then at most once a second (0.20.3.0 U2c), so a
+     * repeating failure does not storm the registry. */
+    if (NT_SUCCESS(status) || status == STATUS_NOT_SUPPORTED) {
+        AgxwWriteProbeResult(Adapter, &Adapter->Probe,
+                             AGXW_DIAG_PERSIST_SUCCESS);
+    } else if (AgxwG17RenderQueryFailureWriteDue(Adapter, firstPair)) {
+        AgxwWriteProbeResult(Adapter, &Adapter->Probe,
+                             AGXW_DIAG_PERSIST_FAILURE);
+    }
     return status;
 }
