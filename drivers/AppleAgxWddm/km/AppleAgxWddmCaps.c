@@ -4320,7 +4320,13 @@ static NTSTATUS AgxwQueryAdapterPerfData(
 {
     struct agxw_adapter_perfdata_wire *data;
 
-    if (Query->OutputDataSize < sizeof(*data)) {
+    /* dxgkrnl offers 53 bytes (boot 162): the wire prefix through
+     * PowerStateOverride, without the struct's tail padding (0.20.3.0 U2a).
+     * Only OutputDataSize bytes are zeroed, and the one store below lies
+     * inside them. */
+    if (Query->OutputDataSize <
+        FIELD_OFFSET(struct agxw_adapter_perfdata_wire, PowerStateOverride) +
+            sizeof(data->PowerStateOverride)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     data = (struct agxw_adapter_perfdata_wire *)Query->pOutputData;
