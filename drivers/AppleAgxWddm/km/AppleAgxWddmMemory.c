@@ -1802,10 +1802,12 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     struct agxw_j813_refill_origin_v1 OriginRecord;
     /* U1b (0.20.3.0): the whole-frame source MDL (one piece at a time), used
      * only by AgxwStandardSnapshotCopyLocked under DeviceLock (both its
-     * callers hold it), and the pieces copied by spans instead (a refused
-     * map). In memory only. */
+     * callers hold it); the pieces copied by spans instead (a refused map),
+     * and the copies whose every piece was mapped whole. Both persisted in
+     * AgxwJ813RefillOriginV1 at the copy record's flush (part 37 item 1). */
     AGXW_CDD_WHOLE_MDL WholeMap;
     ULONG WholeMapFallbacks;
+    uint64_t WholeMapCopies;
     /* U1a (0.20.3.0): mode 1's chunks taken at init and not yet published;
      * the AgxwJ813SnapshotSlotV1 record, and whether the first reservation's
      * write is done. Under AgxwMemoryLock after publication. */
@@ -13128,6 +13130,7 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
     AGXW_CDD_MAPPED_SPAN whole;
     NTSTATUS status;
     SIZE_T from, to;
+    BOOLEAN fell_back = FALSE;
     status = AgxwCddWholePagesValidLocked(Adapter, aperture, Length);
     if (!NT_SUCCESS(status))
         return status;
@@ -13157,6 +13160,7 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
         if (status != STATUS_INSUFFICIENT_RESOURCES)
             return status;
         pool->WholeMapFallbacks++;
+        fell_back = TRUE;
         for (SIZE_T done = from; done < to; ) {
             AGXW_CDD_ALIAS_MDL storage;
             AGXW_CDD_MAPPED_SPAN span;
@@ -13180,6 +13184,8 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
         }
     }
     _DataSynchronizationBarrier(); /* U1a: DSB SY, not DMB: every slot store is complete */
+    if (!fell_back)
+        pool->WholeMapCopies++;
     return STATUS_SUCCESS;
 }
 
@@ -13338,6 +13344,9 @@ BOOLEAN AgxwStandardSnapshotAccount(PAGXW_ADAPTER Adapter, BOOLEAN Held, BOOLEAN
             pool->OriginRecord.bytes = (uint32_t)sizeof(pool->OriginRecord);
             pool->OriginRecord.reserved = 0u;
             pool->OriginRecord.flushes++;
+            /* Part 37 item 1: the whole-frame map's counts, persisted. */
+            pool->OriginRecord.whole_map_copies = pool->WholeMapCopies;
+            pool->OriginRecord.whole_map_fallbacks = pool->WholeMapFallbacks;
             *Origin = pool->OriginRecord;
             due = TRUE;
         }
