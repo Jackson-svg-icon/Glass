@@ -23,6 +23,7 @@ The set:
   source, at 283bf55 and at bfe7212.
 - Cumulative from S1 on: every step's new cases are in the set too (S1's in j813-present-recopy and in the S1 entry
   below).
+- 29 on codex/j813-r1-fast (0.20.3.0, design A0): integration/j813-display-record-flush joins (harness entry H-U3).
 External inputs, read only: the Mu tree (mu-unified) and the Mesa tree (ownership), as for 0240a50; the asahi
 workspace's pinned WDK/SDK headers (g17-paging).
 """
@@ -75,6 +76,9 @@ def flows(o):
         # 2 kernel-safety checks),
         # repaired on codex/j813-harness-repair and merged (9e7978a).
         "agxw-host": ["sh", W / "drivers/AppleAgxWddm/tests/run-host-tests.sh", "--out", o / "agxw-host", "--m1n1-git", M1N1],
+        # 29th, from 0.20.3.0 (design A0, harness entry H-U3): the J813 owner's record writes and their key flushes
+        # (AppleDisplayJ813SessionPlatform.c), which no other workflow reaches.
+        "record-flush": ["python3", I / "j813-display-record-flush/run.py", "--out", o / "record-flush"],
     }
 
 
