@@ -95,6 +95,29 @@ MUTANTS = (
      "cases": ["c2b_header_fresh"],
      "must_fail": ["FAIL c2b_header_fresh: within one second of model time the persisted journal holds the context "
                    "create"]},
+    # U2c (design A2).
+    {"name": "m2c-success-reason",
+     "what": "the latch written with AGXW_DIAG_PERSIST_SUCCESS (persisted only at FULL)",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c",
+     "old": "        AgxwWriteProbeResult(Adapter, &Adapter->Probe,\n                             AGXW_DIAG_PERSIST_LIFECYCLE);\n",
+     "new": "        AgxwWriteProbeResult(Adapter, &Adapter->Probe,\n                             AGXW_DIAG_PERSIST_SUCCESS);\n",
+     "cases": ["c2c_latch", "c2c_levels"],
+     "must_fail": ["FAIL c2c_levels: at OFF the first query of a new type writes the probe record once (the latch)"]},
+    {"name": "m2c-every-query",
+     "what": "the latch writes on every query",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c",
+     "old": "    if (Adapter->Probe.qai_types_requested != requested) {\n",
+     "new": "    if (1) {\n",
+     "cases": ["qai_harness_reach", "c2b_storm", "c2c_latch", "c2c_failure_bound"],
+     "must_fail": ["FAIL c2b_storm: probe writes over the 60 s storm <= the latch's 2 + one a second while type 25 "
+                   "fails"]},
+    {"name": "m2c-unbounded-failure",
+     "what": "the once-a-second bound on a failing query's probe write removed",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c",
+     "old": "    if (!FirstPair && last != 0u && now - last < 10000000u)\n        return FALSE;\n",
+     "new": "    if (0)\n        return FALSE;\n",
+     "cases": ["c2b_storm", "c2c_failure_bound"],
+     "must_fail": ["FAIL c2c_failure_bound: 100 failing queries over 10 s write the probe record <= 11 times"]},
 )
 
 
