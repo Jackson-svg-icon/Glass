@@ -3120,11 +3120,42 @@ static VOID AgxwDisplayCompleteRetained(
     }
     if (counter != NULL)
         (VOID)InterlockedIncrement64(counter);
-    /* Round 2: S1's causes complete as S1 does; count when the panel may be
-     * scanning an allocation's own pages (L2 is held back then, its caller). */
-    if (Cause != AGXW_DISPLAY_CWRC_NOT_SCANNABLE && AgxwDisplayDirectSurfaceCached(Adapter))
-        (VOID)InterlockedIncrement64((volatile LONG64 *)&Adapter->DisplaySnapshotV2.cwrc_direct_cached);
     AgxwDisplayFlushSnapshotV2(Adapter, FALSE);
+}
+
+/* Part 3 R1 (the coordinator's decision; FAILURE-MODES-user-present-path-2.md
+ * part 3): TRUE to complete a FLIP_RETAIN flip with the retained picture.
+ * FALSE while a non-snapshot surface is cached, for EVERY cause: the caller
+ * takes today's drop, counted here (cwrc_direct_cached for S1's causes,
+ * l2_held_direct_cached for L2). S1's bound on a completion is given up in
+ * exactly that case; the flip still leaves the queue at FlipDone. The rule is
+ * core's (agxw_display_retained_allowed, host-tested). */
+static BOOLEAN AgxwDisplayRetainedAllowed(_Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG Cause)
+{
+    if (Cause == AGXW_DISPLAY_CWRC_NONE)
+        return FALSE;
+    if (agxw_display_retained_allowed(Cause, AgxwDisplayDirectSurfaceCached(Adapter) ? 1 : 0))
+        return TRUE;
+    (VOID)InterlockedIncrement64(
+        Cause == AGXW_DISPLAY_CWRC_NOT_SCANNABLE
+            ? (volatile LONG64 *)&Adapter->DisplaySnapshotV2.l2_held_direct_cached
+            : (volatile LONG64 *)&Adapter->DisplaySnapshotV2.cwrc_direct_cached);
+    return FALSE;
+}
+
+/* Part 3 R2: the worker's tail, after it cleared WorkQueued. TRUE when a park
+ * is pending and its timer fired during the pass (its DPC's queue attempt may
+ * have met WorkQueued at 1 and been lost) or its deadline passed. KeSetTimer
+ * resets the timer's signal state at every arming, and the tail never arms
+ * it. The rule is core's (agxw_display_park_tail_requeue, host-tested). */
+static BOOLEAN AgxwDisplayParkRequeueDue(_In_ PAGXW_ADAPTER Adapter)
+{
+    return agxw_display_park_tail_requeue(
+               AgxwDisplayLive(Adapter) ? 1 : 0,
+               (uint32_t)InterlockedCompareExchange(&Adapter->DisplayParkCause, 0, 0),
+               InterlockedCompareExchange64(&Adapter->DisplayParkDeadline, 0, 0),
+               (int64_t)KeQueryInterruptTime(),
+               KeReadStateTimer(&Adapter->DisplayParkTimer) ? 1 : 0) != 0;
 }
 
 static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
@@ -3408,8 +3439,13 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                    cwrc == AGXW_DISPLAY_CWRC_CPU_WRITE_FAILED)
                     ? AGXW_DISPLAY_PARK_END_LOSS
                     : AGXW_DISPLAY_PARK_END_OTHER);
-            AgxwDisplayCompleteRetained(adapter, &mpo_state, address, generation, cwrc);
-            status = STATUS_SUCCESS;
+            if (AgxwDisplayRetainedAllowed(adapter, (ULONG)cwrc)) {
+                AgxwDisplayCompleteRetained(adapter, &mpo_state, address, generation, cwrc);
+                status = STATUS_SUCCESS;
+            } else {
+                /* R1: today's drop (no completion), as for a refused refill. */
+                status = STATUS_DEVICE_BUSY;
+            }
             goto FlipDone;
         }
 
@@ -3466,25 +3502,19 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                         adapter, AGXW_DISPLAY_WORKER_BREAK_PARKED_SLOTS_BUSY);
                     break;
                 }
-                if (action == AGXW_DISPLAY_FLIP_RETAIN &&
-                    cause == AGXW_DISPLAY_CWRC_NOT_SCANNABLE &&
-                    AgxwDisplayDirectSurfaceCached(adapter)) {
-                    /* L2 only where S1's Q6 argument holds: the panel may be
-                     * scanning an allocation's own pages, which a completion
-                     * would tell dxgkrnl are off screen. Today's drop. */
-                    (VOID)InterlockedIncrement64(
-                        (volatile LONG64 *)&adapter->DisplaySnapshotV2.l2_held_direct_cached);
-                    action = AGXW_DISPLAY_FLIP_DROP;
-                }
                 if (action == AGXW_DISPLAY_FLIP_RETAIN) {
                     AgxwDisplayEndPark(adapter, generation,
                                        cause == AGXW_DISPLAY_CWRC_EXPIRED
                                            ? AGXW_DISPLAY_PARK_END_EXPIRED
                                            : AGXW_DISPLAY_PARK_END_OTHER);
-                    AgxwDisplayCompleteRetained(adapter, &mpo_state, address, generation,
-                                                (enum agxw_display_cwrc_cause)cause);
-                    status = STATUS_SUCCESS;
-                    goto FlipDone;
+                    if (AgxwDisplayRetainedAllowed(adapter, cause)) {
+                        AgxwDisplayCompleteRetained(adapter, &mpo_state, address, generation,
+                                                    (enum agxw_display_cwrc_cause)cause);
+                        status = STATUS_SUCCESS;
+                        goto FlipDone;
+                    }
+                    /* R1: a non-snapshot surface is cached: today's drop,
+                     * with the refill's own failure status (no completion). */
                 }
                 if (action == AGXW_DISPLAY_FLIP_REFILL && standard_state != 0u)
                     /* The refill copied: a park of this flip ends, woken. */
@@ -3880,8 +3910,9 @@ FlipDone:
     } else if (parked_slots_busy) {
         /* Producer S1 (I1.5 b): the D590 (through the scheduler DPC) or the
          * park timer runs it; only a completion that landed before the
-         * WorkQueued clear needs this side to queue. */
-        if (AgxwDisplayHasReadyCompletion(adapter))
+         * WorkQueued clear needs this side to queue, or (part 3 R2) a timer
+         * wake that met WorkQueued at 1 during this pass. */
+        if (AgxwDisplayHasReadyCompletion(adapter) || AgxwDisplayParkRequeueDue(adapter))
             AgxwQueueDisplayFlipWorker(adapter);
     } else if (gpu_write_blocked_allocation != NULL) {
         BOOLEAN still_pending;
@@ -3896,7 +3927,8 @@ FlipDone:
             adapter, gpu_write_blocked_allocation);
         ExReleasePushLockExclusive(&adapter->DeviceLock);
         KeLeaveCriticalRegion();
-        if (!still_pending)
+        /* Part 3 R2: also a park whose timer wake this pass may have lost. */
+        if (!still_pending || AgxwDisplayParkRequeueDue(adapter))
             AgxwQueueDisplayFlipWorker(adapter);
     } else {
         AgxwQueueDisplayFlipWorker(adapter);

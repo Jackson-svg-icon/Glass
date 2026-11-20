@@ -246,20 +246,22 @@ uint32_t agxw_display_park_decide(uint32_t parked_cause, uint64_t parked_generat
 
 int agxw_display_retained_allowed(uint32_t cause, int direct_surface_cached)
 {
-    /* b8fb1a9: only L2 is held back while a direct surface is cached. */
+    /* R1 (the coordinator's decision): a retained completion tells Windows
+     * the flip's surface is on screen while the DCP keeps scanning what it
+     * scans. Only when that can only be a pool snapshot slot; otherwise every
+     * cause takes the drop, and S1's completion bound is given up there. */
     if (cause == AGXW_DISPLAY_CWRC_NONE)
         return 0;
-    return !(cause == AGXW_DISPLAY_CWRC_NOT_SCANNABLE && direct_surface_cached);
+    return !direct_surface_cached;
 }
 
 int agxw_display_park_tail_requeue(int live, uint32_t parked_cause, int64_t parked_deadline,
                                    int64_t now, int timer_fired)
 {
-    /* b8fb1a9: the tail never queues a pass for the park itself. */
-    (void)live;
-    (void)parked_cause;
-    (void)parked_deadline;
-    (void)now;
-    (void)timer_fired;
-    return 0;
+    /* R2: the timer's wake can be lost in the queue's compare-and-swap while
+     * a pass runs; the tail, after it cleared WorkQueued, queues the pass the
+     * wake would have. One extra pass at most: that pass expires or re-arms. */
+    if (!live || parked_cause == 0u)
+        return 0;
+    return timer_fired || now >= parked_deadline;
 }
