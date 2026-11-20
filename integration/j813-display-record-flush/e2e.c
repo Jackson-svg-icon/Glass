@@ -239,9 +239,86 @@ static void record_harness_reach(void)
     end_case("the extracted record block and writers run; per-value counters");
 }
 
+/* ---- U3 (design A4): no key flush on the periodic ten-second write -------------------------------------- */
+
+/* Case 25: a period-only write (nothing dirty, ten seconds since the last record) writes both records, unflushed. */
+static void c3_periodic(void)
+{
+    uint64_t last = 0;
+    BOOLEAN wrote;
+
+    begin_case("c3_periodic");
+    run_init();
+    run.Dirty = 0;
+    model_now_us = J813S_RECORD_PERIOD_US;
+    wrote = record_service_pass(&run, model_now_us, &last);
+    check(wrote, "ten seconds since the last record: the pass writes");
+    check(reg_writes(SESSION) == 1u && reg_writes(OWNER) == 1u,
+          "a period-only write: ZwSetValueKey x2 (session, owner)");
+    check(reg_flushes(SESSION) == 0u && reg_flushes(OWNER) == 0u, "a period-only write: ZwFlushKey x0");
+    end_case("the service thread's ten-second write, nothing dirty");
+}
+
+/* Case 26: a dirty write keeps its flushes (also when the period has elapsed too). */
+static void c3_dirty(void)
+{
+    uint64_t last = 0;
+
+    begin_case("c3_dirty");
+    run_init();
+    run.Dirty = 1;
+    model_now_us = 1000u;
+    (void)record_service_pass(&run, model_now_us, &last);
+    check(reg_writes(SESSION) == 1u && reg_writes(OWNER) == 1u, "a dirty write: ZwSetValueKey x2");
+    check(reg_flushes(SESSION) == 1u && reg_flushes(OWNER) == 1u, "a dirty write: ZwFlushKey x2");
+    reg_reset();
+    run.Dirty = 1;
+    model_now_us = 3u * J813S_RECORD_PERIOD_US;
+    (void)record_service_pass(&run, model_now_us, &last);
+    check(reg_flushes(SESSION) == 1u && reg_flushes(OWNER) == 1u,
+          "dirty with the period also elapsed: ZwFlushKey x2");
+    end_case("the service thread's write of a dirty run");
+}
+
+/* Case 27: the stop write (SP's AppleDisplayJ813OwnerStop) keeps its flushes. */
+static void c3_stop(void)
+{
+    begin_case("c3_stop");
+    run_init();
+    check(NT_SUCCESS(record_call_stop(&run, 0x400u)), "the stop write succeeds");
+    check(reg_flushes(SESSION) == 1u && reg_flushes(OWNER) == 1u, "the stop write: ZwFlushKey x2");
+    end_case("AppleDisplayJ813OwnerStop's record write");
+}
+
+/* Case 28: every other caller keeps its flushes. */
+static void c3_other_callers(void)
+{
+    begin_case("c3_other_callers");
+    run_init();
+    (void)record_call_gate(&run);
+    check(reg_flushes(SESSION) == 1u && reg_flushes(OWNER) == 1u, "the gate write: ZwFlushKey x2");
+    reg_reset();
+    (void)record_call_start(&run);
+    check(reg_flushes(SESSION) == 1u && reg_flushes(OWNER) == 1u, "the owner start write: ZwFlushKey x2");
+    reg_reset();
+    (void)record_call_crashlog(&pdo, session_record, 0x200u);
+    check(reg_flushes(CRASHLOG) == 1u, "the crashlog write: ZwFlushKey x1");
+    reg_reset();
+    (void)record_call_collect(&run);
+    check(reg_flushes(OWNER) == 1u, "the collect escape's write: ZwFlushKey x1");
+    reg_reset();
+    (void)record_call_burst(&run);
+    check(reg_flushes(OWNER) == 1u, "the burst write: ZwFlushKey x1");
+    end_case("gate, owner start, crashlog, collect escape and burst");
+}
+
 static void run_cases(void)
 {
     record_harness_reach();
+    c3_periodic();
+    c3_dirty();
+    c3_stop();
+    c3_other_callers();
 }
 
 int main(void)
