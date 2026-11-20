@@ -1,17 +1,54 @@
 #!/usr/bin/env python3
-"""Actual standard primary ownership transaction; Windows PFN/CPU maps modeled."""
-import argparse,hashlib,json,re,subprocess,sys,os
+"""Actual standard primary ownership transaction; Windows PFN/CPU maps modeled (since 0.20.3.0 U1b an Mm-level
+model: the real source mappers run on it).
+
+Two binaries from one actual.h: e2e (the 33 standard checks, exits on the first failure) and r1fast (the U1b cases of
+design r2 A5, standard-r1fast-e2e.c, one process per case, checks that do not exit). --tree runs on another source
+tree (the mutants' copies). --mutants applies each of MUTANTS to a copy of the tree's drivers/ and judges it by the
+design's kill rule: it BUILDS, its witness FAIL line is printed (and absent from the unmutated run), every listed case
+fails, and every other case keeps its verdict and its failure lines."""
+import argparse,hashlib,json,re,shutil,subprocess,sys,os
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from run import function
-H=Path(__file__).resolve().parent;R=H.parents[1];D=R/'drivers/AppleAgxWddm'
+H=Path(__file__).resolve().parent;R=H.parents[1]
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+CASES=['c1b_full_frame','c1b_unaligned_offset','c1b_odd_length','c1b_bad_pfn','c1b_map_refused','c1b_one_map','c1b_mode0_mid_chunk']
+E2E='standard_33'  # the 33 standard checks, judged as one case beside the U1b cases
+MUTANTS=()
+def run_mutant(m,tree,out,base_cases,base_failures):
+ """Copy tree/drivers, apply the edit once, run this workflow on the copy, judge it against the unmutated run."""
+ mdir=out/('mutant-'+m['name']);rec={k:m[k] for k in ('name','what','file','old','new','cases','must_fail')}
+ mtree=mdir/'tree';shutil.copytree(tree/'drivers',mtree/'drivers',symlinks=True);target=mtree/m['file'];text=target.read_text()
+ rec['occurrences']=text.count(m['old'])
+ if rec['occurrences']!=1:rec.update(built=False,killed=False,error='the edit does not apply exactly once');return rec
+ target.write_text(text.replace(m['old'],m['new']));rec['file_sha256']={'before':hashlib.sha256(text.encode()).hexdigest(),'after':sha(target)}
+ cmd=[sys.executable,str(Path(__file__).resolve()),'--out',str(mdir/'run'),'--tree',str(mtree)];rec['command']=cmd
+ subprocess.run(cmd,capture_output=True,text=True,timeout=1800)
+ try:r=json.loads((mdir/'run/result.json').read_text())
+ except (OSError,ValueError) as e:rec.update(built=False,killed=False,error='no mutant result: %s'%e);return rec
+ rec['result_sha256']=sha(mdir/'run/result.json');rec['built']=bool(r.get('built'))
+ cases={c['case']:c['verdict'] for c in r.get('cases',[])};failures=r.get('failures',[])
+ mine=lambda f:any(f.startswith('FAIL %s:'%c) for c in m['cases'])
+ rec['cases_changed']=sorted(c for c in set(cases)|set(base_cases) if cases.get(c)!=base_cases.get(c))
+ rec['failing_checks']=[f for f in failures if mine(f)]
+ rec['must_fail_missing']=[f for f in m['must_fail'] if f not in failures]
+ rec['must_fail_in_base']=[f for f in m['must_fail'] if f in base_failures]
+ others=[c for c in set(cases)|set(base_cases) if c not in m['cases']]
+ rec['other_cases_unchanged']=all(cases.get(c)==base_cases.get(c) for c in others) and sorted(f for f in failures if not mine(f))==sorted(f for f in base_failures if not mine(f))
+ rec['killed']=rec['built'] and not rec['must_fail_missing'] and not rec['must_fail_in_base'] and all(cases.get(c)=='FAIL' for c in m['cases']) and rec['other_cases_unchanged']
+ return rec
 def main():
- p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True);a=p.parse_args();o=a.out.resolve();o.mkdir(parents=True,exist_ok=False)
+ p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True);p.add_argument('--tree',type=Path,default=R);p.add_argument('--mutants',action='store_true');a=p.parse_args();o=a.out.resolve();o.mkdir(parents=True,exist_ok=False)
+ tree=a.tree.resolve();D=tree/'drivers/AppleAgxWddm'
  t=(D/'km/AppleAgxWddmMemory.c').read_text();g17=(D/'km/AppleAgxWddmG17Render.c').read_text()
  block=t[t.index('#define AGXW_ALLOCATION_FALLBACK_BLOCK_MAGIC'):t.index('typedef struct _AGXW_OPEN_ALLOCATION')]
  pool=t[t.index('/* A bounded primary-only pool'):t.index('static NTSTATUS AgxwMemoryPrimaryArenaReserve(')]
- funcs=['AgxwMemoryFallbackRecordsProvision','AgxwMemoryFallbackRecordsDestroy','AgxwMemoryCopySourceIntoShadowLocked','AgxwMemoryCopyShadowBytesToSourcePageLocked','AgxwStandardNativeReadyLocked','AgxwStandardNativeCopyLocked','AgxwPrimaryWriteAllocationValid','AgxwPrimaryWritesQuarantineLocked','AgxwPrimaryWritesCancelLocked','AgxwPrimaryWritesValidateLocked','AgxwPrimaryWritesPublishedLocked','AgxwPrimaryWritesCompleteLocked','AgxwCddRectInside','AgxwCddFormatsByteCompatible','AgxwStandardShadow','AgxwStandardCpuReadyLocked','AgxwStandardCddLocked','AgxwDisplayAllocationNeedsSnapshot','AgxwCddMapSpanLocked','AgxwCddUnmapSpan','AgxwStandardSnapshotCopyLocked','AgxwStandardSnapshotAcquireLocked','AgxwDereferenceDisplayPhysicalPagesLocked']
+ funcs=['AgxwMemoryFallbackRecordsProvision','AgxwMemoryFallbackRecordsDestroy','AgxwMemoryCopySourceIntoShadowLocked','AgxwMemoryCopyShadowBytesToSourcePageLocked','AgxwStandardNativeReadyLocked','AgxwStandardNativeCopyLocked','AgxwPrimaryWriteAllocationValid','AgxwPrimaryWritesQuarantineLocked','AgxwPrimaryWritesCancelLocked','AgxwPrimaryWritesValidateLocked','AgxwPrimaryWritesPublishedLocked','AgxwPrimaryWritesCompleteLocked','AgxwCddRectInside','AgxwCddFormatsByteCompatible','AgxwStandardShadow','AgxwStandardCpuReadyLocked','AgxwStandardCddLocked','AgxwDisplayAllocationNeedsSnapshot','AgxwCddMapSpanLocked','AgxwCddUnmapSpan','AgxwStandardSnapshotCopyLocked','AgxwStandardSnapshotAcquireLocked','AgxwStandardSnapshotSlotPages','AgxwStandardSnapshotFillLocked','AgxwDereferenceDisplayPhysicalPagesLocked']
+ # U1b's whole-frame mapper and fallback counter, read only once the driver has them (the cases are red before).
+ defs=[]
+ if re.search(r'(?m)^static NTSTATUS AgxwCddMapWholeLocked\(',t):funcs.insert(funcs.index('AgxwStandardSnapshotCopyLocked'),'AgxwCddMapWholeLocked')
+ if 'ULONG WholeMapFallbacks;' in pool:defs.append('-DAGXW_U1B_WHOLE_MAP_FALLBACKS=1')
  write=t[t.index('struct _AGXW_PRIMARY_WRITE_SET {'):t.index('/* DeviceLock held. CPU source identity',t.index('struct _AGXW_PRIMARY_WRITE_SET {'))]
  # 0.20.3.0 U1b expectation: the real span mapper and its types run on standard-shim.h's Mm-level model
  # (AGXW_SHIM_MM_MODEL); the two constants it checks PFNs against are taken from the driver's own text.
@@ -23,14 +60,38 @@ def main():
  cdd=function(t,'AgxwExecuteCddPresentInternal');assert cdd.index('AgxwStandardCddLocked(')<cdd.index('AgxwAdoptNoteCddTouchLocked(')
  publish=function(g17,'AgxwG17rPublish');assert publish.index('AgxwPrimaryWritesValidateLocked(')<publish.index('AgxwPrimaryWritesPublishedLocked(')
  submit=(D/'km/AppleAgxWddmSubmit.c').read_text();assert 'NT_SUCCESS(execute_status) && (!Adapter->G17PrimaryWriteContract || referenced)'in submit
- files=[D/'km/AppleAgxWddmMemory.c',D/'km/AppleAgxWddmSubmit.c',D/'km/AppleAgxWddmPaging.c',D/'km/AppleAgxWddmG17Render.c',D/'km/AppleAgxWddm.h',D/'core/agxw_memory.h',D/'core/agxw_contract.h',D/'core/agxw_contract.c',D/'core/agxw_profile.c',D/'core/agxw_cdd_copy.h',D/'core/agxw_cdd_copy.c',H/'run.py',H/'run-standard.py',H/'standard-shim.h',H/'standard-e2e.c',R/'integration/j813-unified-display/STANDARD-PRIMARY-FAILURES.md']
+ files=[D/'km/AppleAgxWddmMemory.c',D/'km/AppleAgxWddmSubmit.c',D/'km/AppleAgxWddmPaging.c',D/'km/AppleAgxWddmG17Render.c',D/'km/AppleAgxWddm.h',D/'core/agxw_memory.h',D/'core/agxw_contract.h',D/'core/agxw_contract.c',D/'core/agxw_profile.c',D/'core/agxw_cdd_copy.h',D/'core/agxw_cdd_copy.c',H/'run.py',H/'run-standard.py',H/'standard-shim.h',H/'standard-e2e.c',H/'standard-r1fast-e2e.c',R/'integration/j813-unified-display/STANDARD-PRIMARY-FAILURES.md']
  pins={str(p):sha(p)for p in files};cc=subprocess.check_output(['xcrun','--find','clang'],text=True).strip()
- cmd=['/usr/bin/clang','-std=c11','-g','-O1','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-multichar','-DAGXW_SHIM_MM_MODEL','-fsanitize=address,undefined','-I'+str(H),'-I'+str(o),'-I'+str(D/'core'),'-I'+str(R/'drivers/AppleAgxGpu/cores/agx-uat-core'),str(H/'standard-e2e.c'),str(D/'core/agxw_cdd_copy.c'),str(D/'core/agxw_profile.c'),str(D/'core/agxw_contract.c'),'-o',str(o/'e2e')]
- j=dict(result='INCOMPLETE',sources=pins,argv=cmd,compiler={cc:sha(cc)},hardware_qualified=False,model=['Windows allocations/PFNs, source mapping, CPU copy primitives and page-table walk/submit refs modeled','Actual pool/provision, CDD preflight/publication, v6 validate/publish/retire/copy, immutable snapshot acquire/release run together','G17 real retirement owner helper exercised; firmware produces modeled bytes after retirement boundary, no hardware claim'])
+ base=['/usr/bin/clang','-std=c11','-g','-O1','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-multichar','-DAGXW_SHIM_MM_MODEL']+defs+['-fsanitize=address,undefined','-I'+str(H),'-I'+str(o),'-I'+str(D/'core'),'-I'+str(tree/'drivers/AppleAgxGpu/cores/agx-uat-core')]
+ core=[str(D/'core/agxw_cdd_copy.c'),str(D/'core/agxw_profile.c'),str(D/'core/agxw_contract.c')]
+ cmd=base+[str(H/'standard-e2e.c')]+core+['-o',str(o/'e2e')];cmd2=base+[str(H/'standard-r1fast-e2e.c')]+core+['-o',str(o/'r1fast')]
+ j=dict(result='INCOMPLETE',tree=str(tree),sources=pins,argv=cmd,argv_cases=cmd2,defines=defs,compiler={cc:sha(cc)},hardware_qualified=False,built=False,model=['Windows allocations/PFNs, source mapping (Mm-level: MmMapLockedPagesSpecifyCache a copy-in of each PFN), CPU copy primitives and page-table walk/submit refs modeled','Actual pool/provision, CDD preflight/publication, v6 validate/publish/retire/copy, immutable snapshot acquire/release/refill, span and whole-frame mappers run together','G17 real retirement owner helper exercised; firmware produces modeled bytes after retirement boundary, no hardware claim'])
+ cases=[];failures=[]
  try:
   r=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT);(o/'build.log').write_bytes(r.stdout);assert not r.returncode,'build'
-  r=subprocess.run([o/'e2e'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT);(o/'trace.log').write_bytes(r.stdout);assert not r.returncode,'workflow';j['checks']=sum(x.startswith(b'PASS ')for x in r.stdout.splitlines())
-  j['result']='PASS';assert all(sha(p)==h for p,h in pins.items()),'source drift'
+  r=subprocess.run(cmd2,stdout=subprocess.PIPE,stderr=subprocess.STDOUT);(o/'build-cases.log').write_bytes(r.stdout);assert not r.returncode,'build of the U1b cases'
+  j['built']=True
+  r=subprocess.run([o/'e2e'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT);(o/'trace.log').write_bytes(r.stdout);j['checks']=sum(x.startswith(b'PASS ')for x in r.stdout.splitlines())
+  ok=not r.returncode and b'WORKFLOW PASS' in r.stdout;cases.append(dict(case=E2E,verdict='PASS' if ok else 'FAIL',checks=j['checks']))
+  failures+=['FAIL %s: %s'%(E2E,x[5:]) for x in r.stdout.decode('latin-1').splitlines() if x.startswith('FAIL ')]
+  if not ok and not any(f.startswith('FAIL %s:'%E2E) for f in failures):failures.append('FAIL %s: the 33 checks ran to their end (rc=%d)'%(E2E,r.returncode))
+  for c in CASES:
+   r=subprocess.run([o/'r1fast',c],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=900);out=r.stdout.decode('latin-1');(o/('case-%s.log'%c)).write_text(out)
+   m=re.search(r'(?m)^CASE (PASS|FAIL) %s \| checks=(\d+)$'%c,out);lines=[x for x in out.splitlines() if x.startswith('FAIL %s:'%c)]
+   if not m:lines.append('FAIL %s: the case ran to its end (rc=%d)'%(c,r.returncode))
+   verdict='PASS' if m and m.group(1)=='PASS' and not r.returncode and not lines else 'FAIL'
+   cases.append(dict(case=c,verdict=verdict,checks=int(m.group(2)) if m else 0));failures+=lines
+  j['result']='PASS' if all(c['verdict']=='PASS' for c in cases) else 'FAIL'
+  assert all(sha(p)==h for p,h in pins.items()),'source drift'
  except Exception as e:j['result']='FAIL';j['error']=str(e)
- j['artifacts']={str(p.relative_to(o)):sha(p)for p in o.rglob('*')if p.is_file()};(o/'result.json').write_text(json.dumps(j,indent=2)+'\n');print(j['result'],j.get('checks'),j.get('error'));return j['result']!='PASS'
+ j['cases']=cases;j['failures']=failures
+ if a.mutants:
+  base_cases={c['case']:c['verdict'] for c in cases};j['mutants']=[]
+  if j['result']!='PASS':j['mutants_error']='the unmutated run is not PASS: no mutant is judged against it'
+  else:
+   for m in MUTANTS:j['mutants'].append(run_mutant(m,tree,o,base_cases,failures))
+   if not all(x['killed'] for x in j['mutants']):j['result']='FAIL';j['error']='a mutant was not killed (or not built)'
+  if 'mutants_error' in j:j['result']='FAIL'
+ j['artifacts']={str(p.relative_to(o)):sha(p)for p in o.rglob('*')if p.is_file() and 'mutant-' not in str(p.relative_to(o))};(o/'result.json').write_text(json.dumps(j,indent=2)+'\n')
+ print(j['result'],j.get('checks'),j.get('error'),'cases:',' '.join('%s=%s'%(c['case'],c['verdict'])for c in cases));return j['result']!='PASS'
 if __name__=='__main__':sys.exit(main())
