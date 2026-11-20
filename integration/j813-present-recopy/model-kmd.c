@@ -115,8 +115,13 @@ static void model_tick(void)
 }
 ULONG64 _ReadStatusReg(int reg) { (void)reg; return (ULONG64)M.qpc; }
 /* Registry: the driver key holds the values the display bodies write; the
- * snapshot copy record (AgxwJ813SnapshotCopyV1) is read back by the cases. */
-static struct { char name[64]; uint8_t data[256]; ULONG size; unsigned writes; } MREG[8];
+ * snapshot copy record (AgxwJ813SnapshotCopyV1) is read back by the cases.
+ * 0.20.3.0 origin counter (expectation commit, no check moves): each open of
+ * the driver key gets a handle of its own, and each value's last write keeps
+ * that handle and a write sequence number, so a case can show two values
+ * written one right after the other on the same open key. */
+static struct { char name[64]; uint8_t data[256]; ULONG size; unsigned writes; HANDLE key; unsigned seq; } MREG[8];
+static unsigned model_reg_opens, model_reg_seq;
 void RtlInitUnicodeString(PUNICODE_STRING s, PCWSTR text)
 {
     size_t n = 0;
@@ -127,14 +132,14 @@ NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT pdo, ULONG which, ACCESS_MASK ac
 {
     (void)pdo; (void)access;
     assert(which == PLUGPLAY_REGKEY_DRIVER && !M.lock_held);
-    *key = (HANDLE)(uintptr_t)0x4b4559;
+    *key = (HANDLE)(uintptr_t)(0x4b450000u + ++model_reg_opens);
     return STATUS_SUCCESS;
 }
 NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type, PVOID data, ULONG size)
 {
     char n[64];
     size_t i;
-    (void)key; (void)index; (void)type;
+    (void)index; (void)type;
     for (i = 0; i < name->Length / 2u && i + 1 < sizeof(n); i++) n[i] = (char)name->Buffer[i];
     n[i] = 0;
     for (unsigned k = 0; k < 8u; k++) {
@@ -143,6 +148,8 @@ NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type
             MREG[k].size = size < sizeof(MREG[k].data) ? size : (ULONG)sizeof(MREG[k].data);
             memcpy(MREG[k].data, data, MREG[k].size);
             MREG[k].writes++;
+            MREG[k].key = key;
+            MREG[k].seq = ++model_reg_seq;
             return STATUS_SUCCESS;
         }
     }

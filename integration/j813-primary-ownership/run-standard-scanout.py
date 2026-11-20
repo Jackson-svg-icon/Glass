@@ -72,7 +72,9 @@ def main():
     pins = {str(f): sha(f) for f in files}
     cc = '/usr/bin/clang'
     san = ['-fsanitize=address,undefined']
-    kmd = [cc, '-c', '-std=c11', '-g', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+    # 0.20.3.0 origin counter: the e2e calls AgxwStandardSnapshotAccount with its origin arguments once M has them.
+    origin = ['-DAGXW_ORIGIN_ACCOUNT=1'] if 'FromSetAddress' in function(t, 'AgxwStandardSnapshotAccount') else []
+    kmd = [cc, '-c', '-std=c11', '-g', '-O1', *origin, '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
            '-Wno-unused-parameter', '-Wno-multichar', *san, '-I' + str(H), '-I' + str(o), '-I' + str(D / 'core'),
            '-I' + str(R / 'drivers/AppleAgxGpu/cores/agx-uat-core')]
     dcp = [cc, '-c', '-std=c11', '-g', '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Werror', *san,

@@ -116,6 +116,16 @@ static void release(AGXW_DISPLAY_PHYSICAL_REFERENCE *r, SIZE_T n)
     AgxwDereferenceDisplayPhysicalPagesLocked(&adapter, r, n);
 }
 
+/* 0.20.3.0 origin counter: the account call with the origin arguments once M has them (run-standard-scanout.py
+ * defines AGXW_ORIGIN_ACCOUNT); the copy-record checks below are the same either way. */
+#ifdef AGXW_ORIGIN_ACCOUNT
+static struct agxw_j813_refill_origin_v1 origin_rec;
+#define ACCOUNT(held, copied, wait, copy, bytes, rec) \
+    AgxwStandardSnapshotAccount(&adapter, held, copied, FALSE, wait, copy, bytes, rec, &origin_rec)
+#else
+#define ACCOUNT(held, copied, wait, copy, bytes, rec) \
+    AgxwStandardSnapshotAccount(&adapter, held, copied, wait, copy, bytes, rec)
+#endif
 static ALLOC a, a2, shadow;
 static RECT rect = {0, 0, 2560, 1664};
 static uint64_t pa[PAGES];
@@ -292,22 +302,22 @@ int main(void)
         p->CopyFlushedAt100ns = 0;
         interrupt_time = 1000u;
         memset(&rec, 0, sizeof(rec));
-        CHECK(AgxwStandardSnapshotAccount(&adapter, FALSE, TRUE, 30u, 4000u, 17039360u, &rec) &&
+        CHECK(ACCOUNT(FALSE, TRUE, 30u, 4000u, 17039360u, &rec) &&
                   rec.magic == AGXW_J813_SNAPSHOT_COPY_MAGIC && rec.bytes == 80u && rec.copies == 1u &&
                   rec.flushes == 1u && rec.copy_total_us == 4000u && rec.lock_wait_total_us == 30u &&
                   rec.copy_bytes == 17039360u,
               "copy record: the first refill is counted and flushed at once");
         interrupt_time += 1000000u; /* 0.1 s */
-        CHECK(!AgxwStandardSnapshotAccount(&adapter, FALSE, TRUE, 10u, 5000u, 17039360u, &rec) &&
+        CHECK(!ACCOUNT(FALSE, TRUE, 10u, 5000u, 17039360u, &rec) &&
                   p->CopyRecord.copies == 2u && p->CopyRecord.copy_max_us == 5000u &&
                   p->CopyRecord.lock_wait_max_us == 30u && p->CopyRecord.copy_total_us == 9000u,
               "copy record: a refill 0.1 s later advances the counts without a flush");
         interrupt_time += 10000000u; /* 1 s */
-        CHECK(AgxwStandardSnapshotAccount(&adapter, TRUE, FALSE, 0u, 0u, 0u, &rec) && rec.held == 1u &&
+        CHECK(ACCOUNT(TRUE, FALSE, 0u, 0u, 0u, &rec) && rec.held == 1u &&
                   rec.copies == 2u && rec.flushes == 2u && rec.lock_waits == 2u,
               "copy record: a held present a second later is counted as held and flushes both refills");
         interrupt_time += 10000000u;
-        CHECK(AgxwStandardSnapshotAccount(&adapter, FALSE, FALSE, 7u, 0u, 17039360u, &rec) &&
+        CHECK(ACCOUNT(FALSE, FALSE, 7u, 0u, 17039360u, &rec) &&
                   rec.failures == 1u && rec.copies == 2u && rec.lock_waits == 3u && rec.lock_wait_total_us == 47u,
               "copy record: a failed refill counts its lock wait and a failure, not a copy");
         printf("RECORD ");

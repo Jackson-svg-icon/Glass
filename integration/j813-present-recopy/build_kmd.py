@@ -25,6 +25,7 @@ MEMORY_REAL = ['AgxwStandardSnapshotAccount']
 CORE_INCLUDES = ['agx_time.h', 'agxw_j813_snapshot_copy.h', 'agxw_j813_snapshot_slot.h', 'agxw_contract.h', 'agxw_completion.h', 'agxw_clock.h', 'agxw_cdd_copy.h',
                  'agxw_kmd_wait.h', 'agxw_j813_admission.h', 'agxw_memory.h', 'agxw_startmode.h',
                  'agxw_resources.h', 'agxw_j813_resources.h', 'agxw_lifecycle.h', 'agxw_profile.h']
+ORIGIN_INCLUDES = ['agxw_j813_refill_origin.h']
 DEF = re.compile(r'(?m)^(?:static\s+|FORCEINLINE\s+|__forceinline\s+|inline\s+)*'
                  r'[A-Za-z_][\w \t\*]*?\b([A-Za-z_]\w*)\(([^;{}]*?)\)\s*\{')
 
@@ -137,6 +138,9 @@ def generate(out, rev=None, mutate=()):
     emitted.append(display)
     parts = ['#include "shim.h"\n']
     parts += ['#include "%s"\n' % h for h in CORE_INCLUDES]
+    # 0.20.3.0 origin counter: its record header, once the tree has it (the display bodies of every revision are
+    # built against the worktree's core headers).
+    parts += ['#include "%s"\n' % h for h in ORIGIN_INCLUDES if (R / 'drivers/AppleAgxWddm/core' / h).exists()]
     parts += ['typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;\n']
     parts += emitted + [adapter] + inlines + local + mem_local
     parts += ['\n/* ---- actual bodies, AppleAgxWddmDisplay.c ---- */\n']
