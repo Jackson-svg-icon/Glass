@@ -16,7 +16,16 @@ typedef int MEMORY_CACHING_TYPE; typedef int D3DDDIFORMAT;
 #define MmWriteCombined 2
 #define MAXLONG INT32_MAX
 #define _Use_decl_annotations_
+#ifdef AGXW_SHIM_MM_MODEL
+/* 0.20.3.0 U1b: copies are logged (destination, length) while piece_watch is set, so a case can show that each
+ * snapshot copy piece stays inside one 16 KiB slot page. The copy itself is memcpy, as before. */
+#define PIECE_LOG 8192u
+static int piece_watch;static size_t piece_count;static struct {void*d;size_t n;} pieces[PIECE_LOG];
+static void model_copy(void*d,const void*s,size_t n){if(piece_watch&&piece_count<PIECE_LOG){pieces[piece_count].d=d;pieces[piece_count].n=n;piece_count++;}memcpy(d,s,n);}
+#define RtlCopyMemory(d,s,n) model_copy(d,s,n)
+#else
 #define RtlCopyMemory(d,s,n) memcpy(d,s,n)
+#endif
 #define D3DDDIFMT_A8R8G8B8 21
 #define D3DDDIFMT_X8R8G8B8 22
 #define STATUS_REVISION_MISMATCH (-12)
@@ -82,9 +91,11 @@ static bool bit(RTL_BITMAP*b,ULONG i){return(b->Buffer[i/32]>>(i%32))&1;}
 static ULONG RtlFindClearBitsAndSet(RTL_BITMAP*b,ULONG n,ULONG hint){(void)hint;assert(locked);for(ULONG i=0;i+n<=b->SizeOfBitMap;i++){ULONG k=0;while(k<n&&!bit(b,i+k))k++;if(k==n){for(k=0;k<n;k++)b->Buffer[(i+k)/32]|=1u<<((i+k)%32);return i;}i+=k;}return MAXULONG;}
 static bool RtlAreBitsSet(RTL_BITMAP*b,ULONG i,ULONG n){assert(locked);for(ULONG k=0;k<n;k++)if(!bit(b,i+k))return false;return true;}
 static void RtlClearBits(RTL_BITMAP*b,ULONG i,ULONG n){assert(locked);for(ULONG k=0;k<n;k++)b->Buffer[(i+k)/32]&=~(1u<<((i+k)%32));}
-typedef struct {unsigned MdlFlags;unsigned char *cpu;PFN_NUMBER pfns[4];} MDL,*PMDL;
-static void MmInitializeMdl(PMDL p,void*v,size_t n){(void)v;assert(n==16384);memset(p,0,sizeof(*p));}
-#define MmGetMdlPfnArray(p) ((p)->pfns)
+/* The PFN vector starts at pfns and may run past it into the storage that follows the MDL (AGXW_CDD_ALIAS_MDL's
+ * Pfns, as in Windows), so MmGetMdlPfnArray is plain pointer arithmetic (no array bound for UBSan to apply). */
+typedef struct {unsigned MdlFlags;ULONG ByteCount;unsigned char *cpu;PFN_NUMBER pfns[4];} MDL,*PMDL;
+static void MmInitializeMdl(PMDL p,void*v,size_t n){(void)v;assert(n&&n%PAGE_SIZE==0&&n<=UINT32_MAX);memset(p,0,sizeof(*p));p->ByteCount=(ULONG)n;}
+#define MmGetMdlPfnArray(p) ((PPFN_NUMBER)((char*)(p)+offsetof(MDL,pfns)))
 static size_t AgxwMemoryLeafMdlStride(void){return sizeof(MDL);}
 typedef struct {PMDL Mdl;void*CpuAddress;uint64_t*PhysicalPages;size_t PageCount,Size;int CacheType;} AGXW_KERNEL_ALLOCATION,*PAGXW_KERNEL_ALLOCATION;
 typedef struct {PMDL Mdl;int CacheType;} AGXW_ALLOCATION_SOURCE_ALIAS,*PAGXW_ALLOCATION_SOURCE_ALIAS;
@@ -94,7 +105,7 @@ typedef struct _ALLOC {struct agxw_allocation_plan Plan;LONG SubmissionReference
 typedef struct _RECORD {struct ntasi_agx_bo_shadow_page Page;struct{PAGXW_ALLOCATION Allocation;SIZE_T PageIndex;struct _RECORD*Record;uint64_t Generation,PhysicalAddress;}Lookup;ULONG State;UCHAR BackingOwnership;PAGXW_ALLOCATION Allocation;SIZE_T PageIndex;AGXW_KERNEL_ALLOCATION Backing;AGXW_ALLOCATION_SOURCE_ALIAS Alias;LONG DisplayReferenceCount;BOOLEAN TransactionReserve;} AGXW_ALLOCATION_FALLBACK_RECORD,*PAGXW_ALLOCATION_FALLBACK_RECORD;
 typedef struct {PAGXW_ALLOCATION Allocation;} AGXW_DISPLAY_ALLOCATION_VIEW,*PAGXW_DISPLAY_ALLOCATION_VIEW;
 typedef struct {bool InUse;uint64_t Generation;SIZE_T OffsetInPages,NumberOfPages;LONG DisplayReferenceCount;} AMAP,*PAGXW_APERTURE_MAPPING;
-typedef struct _ADAPTER {void *G17PrimaryWriteQuarantine;AMAP *ApertureMappings;ULONG ApertureMappingCapacity;LONG64 AllocationShadowCopyInBytes,AllocationShadowCopyOutBytes;LONG DisplayScanoutMode,DisplayFlipPoisoned,DisplayBltFlipNoSlotCount,DisplayBltFlipRefusedCount,DisplayBltFlipQueuedCount;LONG64 DisplayBltFlipPendingAddress,DisplayFlipGeneration;void*DisplayBltFlipPendingAllocation;LONG PagingFailureDetail;ULONG G17PrimaryWriteQuarantineCount;bool G17PrimaryWriteContract,Started,Stopping;void*G17PrimaryPool;LONG BackingPoolReady;ULONG BackingPoolPageCount;struct{ULONG kmd_noncached_first_page;}BackingPoolPartition;struct{uint64_t data_base;}BackingPoolHeader;} ADAPTER,*PAGXW_ADAPTER;
+typedef struct _ADAPTER {void *G17PrimaryWriteQuarantine;AMAP *ApertureMappings;ULONG ApertureMappingCapacity;LONG64 AllocationShadowCopyInBytes,AllocationShadowCopyOutBytes;LONG DisplayScanoutMode,DisplayFlipPoisoned,DisplayBltFlipNoSlotCount,DisplayBltFlipRefusedCount,DisplayBltFlipQueuedCount;LONG64 DisplayBltFlipPendingAddress,DisplayFlipGeneration;void*DisplayBltFlipPendingAllocation;LONG PagingFailureDetail;ULONG G17PrimaryWriteQuarantineCount;bool G17PrimaryWriteContract,Started,Stopping;void*G17PrimaryPool;LONG BackingPoolReady;ULONG BackingPoolPageCount;struct{ULONG kmd_noncached_first_page;}BackingPoolPartition;struct{uint64_t data_base;}BackingPoolHeader;PPFN_NUMBER AperturePagePfns;SIZE_T AperturePageCount;} ADAPTER,*PAGXW_ADAPTER;
 static ADAPTER adapter;
 static void AgxwMemoryLock(PAGXW_ADAPTER a){(void)a;assert(!locked);locked=1;}
 static void AgxwMemoryUnlock(PAGXW_ADAPTER a){(void)a;assert(locked);locked=0;}
@@ -139,11 +150,57 @@ static void*AgxwMemorySourceAliasMapLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION
 static void AgxwMemorySourceAliasUnmapLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION_SOURCE_ALIAS*x,void*p,unsigned n){(void)a;(void)x;(void)p;(void)n;assert(locked);}
 static PAGXW_ALLOCATION_FALLBACK_RECORD AgxwMemoryFallbackAtLocked(PAGXW_ALLOCATION a,SIZE_T i){return i<a->ShadowPageCount?&a->FallbackRecords[i]:NULL;}
 typedef struct {LONG left,top,right,bottom;} RECT;
+static NTSTATUS AgxwCddAllocationReadyLocked(PAGXW_ADAPTER a,PAGXW_ALLOCATION p,bool primary,uint64_t*o,NTSTATUS*r,void*d){(void)d;(void)primary;assert(locked);*r=-3;if(!AgxwAllocationValid(p,a)||!p->mapped)return -3;*o=p->source_base;*r=0;return 0;}
+#ifndef AGXW_SHIM_MM_MODEL
+/* Workflows that keep the modelled source maps (standard-scanout, no-producer): a span and a whole frame are the
+ * allocation's own bytes. The whole-frame mapper (0.20.3.0 U1b) is modelled the same way, with the real one's
+ * signature; it is unused until U1b's code calls it. */
 typedef struct {MDL Mdl;} AGXW_CDD_ALIAS_MDL,*PAGXW_CDD_ALIAS_MDL;
 typedef struct {unsigned char*Bytes;SIZE_T ByteCount;PMDL Mdl;} AGXW_CDD_MAPPED_SPAN,*PAGXW_CDD_MAPPED_SPAN;
-static NTSTATUS AgxwCddAllocationReadyLocked(PAGXW_ADAPTER a,PAGXW_ALLOCATION p,bool primary,uint64_t*o,NTSTATUS*r,void*d){(void)d;(void)primary;assert(locked);*r=-3;if(!AgxwAllocationValid(p,a)||!p->mapped)return -3;*o=p->source_base;*r=0;return 0;}
 static NTSTATUS AgxwCddMapSpanLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*p,uint64_t base,uint64_t off,SIZE_T n,PAGXW_CDD_ALIAS_MDL m,PAGXW_CDD_MAPPED_SPAN v){(void)a;assert(locked&&base==p->source_base&&p->mapped&&off+n<=p->Plan.allocation_size);if(++map_calls==fail_map)return -1;if(n>65536)n=65536;v->Bytes=p->source_bytes+off;v->ByteCount=n;v->Mdl=&m->Mdl;return 0;}
 static void AgxwCddUnmapSpan(PAGXW_CDD_ALIAS_MDL m,PAGXW_CDD_MAPPED_SPAN v){(void)m;(void)v;assert(locked);}
+static NTSTATUS AgxwCddMapWholeLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*p,uint64_t base,SIZE_T n,PMDL m,SIZE_T cap,PAGXW_CDD_MAPPED_SPAN v){(void)a;(void)cap;assert(locked&&base==p->source_base&&p->mapped&&n<=p->Plan.allocation_size&&m);v->Bytes=p->source_bytes;v->ByteCount=n;v->Mdl=m;return 0;}
+#else
+/* Mm-level model (0.20.3.0 U1b expectation commit): run-standard.py extracts the real AgxwCddMapSpanLocked and
+ * AgxwCddUnmapSpan (and the whole-frame mapper once it exists) with their types, and they run on this.
+ * - Aperture page k holds PFN model_pfn(k), a permutation, so the PFNs of one frame are discontiguous; pages no
+ *   allocation covers hold AGXW_APERTURE_INVALID_PFN.
+ * - A PFN's bytes are those of the allocation (registered by the e2e's make()) whose aperture range holds its page;
+ *   bytes outside every allocation read 0xEE.
+ * - A map is a copy-in of those bytes into a host buffer, so a wrong PFN or page order shows as wrong bytes. It
+ *   records its mode, cache type, BugCheckOnFailure, priority and page count; mm_refuse_above models system-PTE
+ *   pressure (a map of more pages returns NULL). */
+#include "aperture-consts.h" /* AGXW_APERTURE_INVALID_PFN (AppleAgxWddm.h) and AGXW_PHYSICAL_ADDRESS_LIMIT (M), extracted */
+#define KernelMode 0
+#define NormalPagePriority 16u          /* WDM MM_PAGE_PRIORITY */
+#define MdlMappingNoExecute 0x40000000u /* WDM */
+#define MODEL_PFN_BASE 0x100000u
+#define MODEL_APERTURE_PAGES 0xA0000u   /* 2.5 GiB of 4 KiB aperture pages: every e2e allocation's range */
+static PFN_NUMBER model_pfn(size_t k){return (PFN_NUMBER)(MODEL_PFN_BASE+(k^5u));}
+static struct {uint64_t base;size_t size;const unsigned char*bytes;} model_owner[16];static int model_owners;
+static void model_register(uint64_t base,size_t size,const unsigned char*bytes){
+ assert(model_owners<16&&size&&base+size<=(uint64_t)MODEL_APERTURE_PAGES*PAGE_SIZE);
+ if(!adapter.AperturePagePfns){adapter.AperturePagePfns=malloc(MODEL_APERTURE_PAGES*sizeof(PFN_NUMBER));assert(adapter.AperturePagePfns);
+  for(size_t k=0;k<MODEL_APERTURE_PAGES;k++)adapter.AperturePagePfns[k]=AGXW_APERTURE_INVALID_PFN;adapter.AperturePageCount=MODEL_APERTURE_PAGES;}
+ model_owner[model_owners].base=base;model_owner[model_owners].size=size;model_owner[model_owners].bytes=bytes;model_owners++;
+ for(uint64_t k=base/PAGE_SIZE;k<(base+size+PAGE_SIZE-1)/PAGE_SIZE;k++)adapter.AperturePagePfns[k]=model_pfn((size_t)k);}
+static void model_page(PFN_NUMBER pfn,unsigned char*out){
+ assert(pfn>=MODEL_PFN_BASE);uint64_t at=(uint64_t)((pfn-MODEL_PFN_BASE)^5u)*PAGE_SIZE;memset(out,0xEE,PAGE_SIZE);
+ for(int i=0;i<model_owners;i++){uint64_t b=model_owner[i].base,e=b+model_owner[i].size,lo=at>b?at:b,hi=at+PAGE_SIZE<e?at+PAGE_SIZE:e;
+  if(lo<hi)memcpy(out+(lo-at),model_owner[i].bytes+(lo-b),(size_t)(hi-lo));}}
+static int mm_maps,mm_unmaps,mm_live,mm_refused,mm_refuse_above,mm_last_mode=-1,mm_last_cache=-1;static unsigned mm_last_bug=~0u,mm_last_prio;static size_t mm_max_pages;
+static struct {void*p;PMDL m;} mm_map[16];
+static void*MmMapLockedPagesSpecifyCache(PMDL m,int mode,int cache,void*base,unsigned bug,unsigned prio){
+ assert(m&&!base&&(m->MdlFlags&MDL_PAGES_LOCKED)&&m->ByteCount);
+ size_t n=m->ByteCount/PAGE_SIZE;PPFN_NUMBER f=MmGetMdlPfnArray(m);int s=0;
+ mm_last_mode=mode;mm_last_cache=cache;mm_last_bug=bug;mm_last_prio=prio;if(n>mm_max_pages)mm_max_pages=n;
+ if(mm_refuse_above&&n>(size_t)mm_refuse_above){mm_refused++;return NULL;}
+ while(s<16&&mm_map[s].p)s++;assert(s<16);
+ unsigned char*b=malloc(n*PAGE_SIZE);assert(b);for(size_t i=0;i<n;i++)model_page(f[i],b+i*PAGE_SIZE);
+ mm_map[s].p=b;mm_map[s].m=m;mm_maps++;mm_live++;return b;}
+static void MmUnmapLockedPages(void*p,PMDL m){for(int s=0;s<16;s++)if(mm_map[s].p==p){assert(mm_map[s].m==m);free(p);mm_map[s].p=NULL;mm_unmaps++;mm_live--;return;}abort();}
+static void MmUnmapIoSpace(void*p,size_t n){(void)p;(void)n;abort();}
+#endif
 static NTSTATUS AgxwCddCopyLinearApertureLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*s,uint64_t sb,const AGXW_ALLOCATION*d,uint64_t db,SIZE_T n){(void)a;assert(locked&&sb==s->source_base&&db==d->source_base&&n<=s->Plan.allocation_size&&n<=d->Plan.allocation_size);memcpy(d->source_bytes,s->source_bytes,fail_copy?n/2:n);return fail_copy?-8:0;}
 static NTSTATUS AgxwCddCopyRowLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*s,uint64_t sb,uint64_t so,const AGXW_ALLOCATION*d,uint64_t db,uint64_t doff,SIZE_T n){(void)a;assert(locked&&sb==s->source_base&&db==d->source_base&&so+n<=s->Plan.allocation_size&&doff+n<=d->Plan.allocation_size);memcpy(d->source_bytes+doff,s->source_bytes+so,n);return 0;}
 static NTSTATUS AgxwCddFillRowLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*d,uint64_t db,uint64_t off,SIZE_T pixels,UINT color){(void)a;assert(locked&&db==d->source_base&&off+pixels*4<=d->Plan.allocation_size);for(SIZE_T i=0;i<pixels;i++)((UINT32*)(d->source_bytes+off))[i]=color;return 0;}
