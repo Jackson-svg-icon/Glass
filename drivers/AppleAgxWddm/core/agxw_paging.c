@@ -956,31 +956,24 @@ static int agxw_aperture_overlaps(uint64_t first, uint64_t first_end, uint64_t s
     return first < second_end && second < first_end;
 }
 
-int agxw_aperture_map_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
-                           uint64_t pages, struct agxw_aperture_map_plan *plan)
+/* What both plans read: every overlap counted and classified (head, tail,
+ * covered), the first two free slots noted. Live overlaps are classified only
+ * when the plan takes them over (the unmap). */
+static int agxw_aperture_census(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
+                                uint64_t end, struct agxw_aperture_map_plan *plan,
+                                uint32_t *covered, uint32_t *free0, uint32_t *free1)
 {
     struct agxw_aperture_entry e;
-    uint64_t end, e_end;
-    uint32_t index, overlaps = 0u, live = 0u, covered = 0u;
-    uint32_t free0 = AGXW_APERTURE_NONE, free1 = AGXW_APERTURE_NONE;
-    int split;
+    uint64_t e_end;
+    uint32_t index;
 
-    if (plan == NULL)
-        return AGXW_APERTURE_MAP_ERR_ARGUMENT;
-    plan->live_index = plan->left_index = plan->right_index = AGXW_APERTURE_NONE;
-    plan->right_slot = plan->new_slot = AGXW_APERTURE_NONE;
-    plan->released = 0u;
-    plan->new_slot_fresh = 0u;
-    if (ops == NULL || ops->read == NULL || pages == 0u || offset > UINT64_MAX - pages)
-        return AGXW_APERTURE_MAP_ERR_ARGUMENT;
-    end = offset + pages;
     for (index = 0u; index < ops->capacity; index++) {
         ops->read(ops->context, index, &e);
         if (!e.in_use) {
-            if (free0 == AGXW_APERTURE_NONE)
-                free0 = index;
-            else if (free1 == AGXW_APERTURE_NONE)
-                free1 = index;
+            if (*free0 == AGXW_APERTURE_NONE)
+                *free0 = index;
+            else if (*free1 == AGXW_APERTURE_NONE)
+                *free1 = index;
             continue;
         }
         if (e.pages == 0u || e.offset > UINT64_MAX - e.pages)
@@ -988,14 +981,16 @@ int agxw_aperture_map_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t 
         e_end = e.offset + e.pages;
         if (!agxw_aperture_overlaps(offset, end, e.offset, e_end))
             continue;
-        overlaps++;
+        plan->overlaps++;
+        plan->single_index = index;
         if (!e.dummy) {
-            live++;
+            plan->live++;
             plan->live_index = index;
-            continue;
+            if (!plan->take_live)
+                continue;
         }
-        /* Disjoint entries: one dummy at most can start before the range and
-         * one at most can end after it. Two would overlap each other. */
+        /* Disjoint entries: one at most can start before the range and one
+         * at most can end after it. Two would overlap each other. */
         if (e.offset < offset) {
             if (plan->left_index != AGXW_APERTURE_NONE)
                 return AGXW_APERTURE_MAP_ERR_ARGUMENT;
@@ -1007,17 +1002,38 @@ int agxw_aperture_map_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t 
             plan->right_index = index;
         }
         if (e.offset >= offset && e_end <= end) {
-            covered++;
+            (*covered)++;
             if (plan->new_slot == AGXW_APERTURE_NONE)
                 plan->new_slot = index;
         }
     }
-    /* A live overlap is never taken over: the one exact replay is the
-     * caller's to accept, anything else is refused. Dummies are VidMm's free
-     * space: the map may cross their edges and span any number of them. */
-    if (live != 0u)
-        return (live == 1u && overlaps == 1u) ? AGXW_APERTURE_MAP_REPLAY
-                                               : AGXW_APERTURE_MAP_ERR_LIVE;
+    if (plan->overlaps != 1u)
+        plan->single_index = AGXW_APERTURE_NONE;
+    return AGXW_APERTURE_MAP_OK;
+}
+
+static int agxw_aperture_plan_begin(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
+                                    uint64_t pages, uint8_t take_live,
+                                    struct agxw_aperture_map_plan *plan)
+{
+    if (plan == NULL)
+        return AGXW_APERTURE_MAP_ERR_ARGUMENT;
+    plan->live_index = plan->left_index = plan->right_index = AGXW_APERTURE_NONE;
+    plan->right_slot = plan->new_slot = plan->single_index = AGXW_APERTURE_NONE;
+    plan->released = plan->overlaps = plan->live = plan->foreign = 0u;
+    plan->new_slot_fresh = 0u;
+    plan->take_live = take_live;
+    if (ops == NULL || ops->read == NULL || pages == 0u || offset > UINT64_MAX - pages)
+        return AGXW_APERTURE_MAP_ERR_ARGUMENT;
+    return AGXW_APERTURE_MAP_OK;
+}
+
+/* Every slot the apply needs, found before anything changes. */
+static int agxw_aperture_plan_slots(struct agxw_aperture_map_plan *plan, uint32_t covered,
+                                    uint32_t free0, uint32_t free1)
+{
+    int split;
+
     split = plan->left_index != AGXW_APERTURE_NONE && plan->left_index == plan->right_index;
     if (plan->new_slot == AGXW_APERTURE_NONE) {
         plan->new_slot = free0;
@@ -1037,6 +1053,56 @@ int agxw_aperture_map_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t 
     return AGXW_APERTURE_MAP_OK;
 }
 
+int agxw_aperture_map_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
+                           uint64_t pages, struct agxw_aperture_map_plan *plan)
+{
+    uint32_t covered = 0u, free0 = AGXW_APERTURE_NONE, free1 = AGXW_APERTURE_NONE;
+    int result;
+
+    result = agxw_aperture_plan_begin(ops, offset, pages, 0u, plan);
+    if (result == AGXW_APERTURE_MAP_OK)
+        result = agxw_aperture_census(ops, offset, offset + pages, plan, &covered, &free0, &free1);
+    if (result != AGXW_APERTURE_MAP_OK)
+        return result;
+    /* A live overlap is never taken over: the one exact replay is the
+     * caller's to accept, anything else is refused. Dummies are VidMm's free
+     * space: the map may cross their edges and span any number of them. */
+    if (plan->live != 0u)
+        return (plan->live == 1u && plan->overlaps == 1u) ? AGXW_APERTURE_MAP_REPLAY
+                                                          : AGXW_APERTURE_MAP_ERR_LIVE;
+    return agxw_aperture_plan_slots(plan, covered, free0, free1);
+}
+
+int agxw_aperture_unmap_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
+                             uint64_t pages, uint64_t device, uint64_t allocation,
+                             uint64_t dummy_page, struct agxw_aperture_map_plan *plan)
+{
+    struct agxw_aperture_entry e;
+    uint32_t covered = 0u, free0 = AGXW_APERTURE_NONE, free1 = AGXW_APERTURE_NONE;
+    int result;
+
+    result = agxw_aperture_plan_begin(ops, offset, pages, 1u, plan);
+    if (result == AGXW_APERTURE_MAP_OK)
+        result = agxw_aperture_census(ops, offset, offset + pages, plan, &covered, &free0, &free1);
+    if (result != AGXW_APERTURE_MAP_OK)
+        return result;
+    /* 0.20.2.0 rules (km/AppleAgxWddmPaging.c UNMAP before this): one entry
+     * must contain the whole range, else success with no change; so must an
+     * exact replay of a dummy with the same dummy page, and a request whose
+     * non-NULL handles differ from the entry's. */
+    if (plan->single_index == AGXW_APERTURE_NONE)
+        return AGXW_APERTURE_UNMAP_NOTHING;
+    ops->read(ops->context, plan->single_index, &e);
+    if (e.offset > offset || e.offset + e.pages < offset + pages)
+        return AGXW_APERTURE_UNMAP_NOTHING;
+    if (e.dummy && e.offset == offset && e.pages == pages && e.dummy_page == dummy_page)
+        return AGXW_APERTURE_UNMAP_NOTHING;
+    if ((device != 0u && e.owner_device != device) ||
+        (allocation != 0u && e.owner_allocation != allocation))
+        return AGXW_APERTURE_UNMAP_NOTHING;
+    return agxw_aperture_plan_slots(plan, covered, free0, free1);
+}
+
 void agxw_aperture_map_apply(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
                              uint64_t pages, const struct agxw_aperture_map_plan *plan)
 {
@@ -1045,27 +1111,31 @@ void agxw_aperture_map_apply(const struct agxw_aperture_ledger_ops *ops, uint64_
     uint32_t index;
 
     if (ops == NULL || ops->read == NULL || ops->copy == NULL || ops->keep == NULL ||
-        ops->release == NULL || plan == NULL || pages == 0u || offset > UINT64_MAX - pages ||
-        plan->new_slot == AGXW_APERTURE_NONE)
+        ops->resize == NULL || ops->release == NULL || plan == NULL || pages == 0u ||
+        offset > UINT64_MAX - pages || plan->new_slot == AGXW_APERTURE_NONE)
         return;
     end = offset + pages;
-    /* Remnants first, while the dummies still have their old extents. */
+    /* Remnants first, while the entries still have their old extents. */
     if (plan->right_index != AGXW_APERTURE_NONE) {
         ops->read(ops->context, plan->right_index, &e);
         if (plan->right_slot != plan->right_index)
             ops->copy(ops->context, plan->right_index, plan->right_slot);
-        ops->keep(ops->context, plan->right_slot, end, e.offset + e.pages - end);
+        if (plan->take_live)
+            ops->resize(ops->context, plan->right_slot, end, e.offset + e.pages - end);
+        else
+            ops->keep(ops->context, plan->right_slot, end, e.offset + e.pages - end);
     }
     if (plan->left_index != AGXW_APERTURE_NONE) {
         ops->read(ops->context, plan->left_index, &e);
         ops->keep(ops->context, plan->left_index, e.offset, offset - e.offset);
     }
-    /* What still overlaps is a covered dummy; the reused one becomes the map. */
+    /* What still overlaps is a covered entry (the map: a dummy); the reused
+     * one becomes the new mapping or the unmap's dummy. */
     for (index = 0u; index < ops->capacity; index++) {
         if (index == plan->new_slot)
             continue;
         ops->read(ops->context, index, &e);
-        if (e.in_use && e.dummy &&
+        if (e.in_use && (e.dummy || plan->take_live) &&
             agxw_aperture_overlaps(offset, end, e.offset, e.offset + e.pages))
             ops->release(ops->context, index);
     }

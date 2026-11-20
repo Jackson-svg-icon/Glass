@@ -435,10 +435,18 @@ int agxw_leaf_drop_span(uint32_t start_index, uint32_t count, uint8_t use64k,
  * allocation-relative offset by the same amount) and release (the entry is no
  * longer in use; the caller uncounts it). The caller fills the new mapping's
  * slot and counts it when plan.new_slot_fresh is set.
+ *
+ * UNMAP_APERTURE_SEGMENT uses the same plan shape and apply (plan.take_live):
+ * the entries it takes over may be live, and the caller fills new_slot with
+ * the dummy for the range. The entry's owner handles and dummy page are opaque
+ * values the unmap plan only compares.
  */
 struct agxw_aperture_entry {
     uint64_t offset; /* first aperture page */
     uint64_t pages;
+    uint64_t owner_device;     /* opaque: the handle the entry records */
+    uint64_t owner_allocation; /* opaque */
+    uint64_t dummy_page;       /* a dummy's dummy page */
     uint8_t in_use;
     uint8_t dummy;
 };
@@ -448,25 +456,36 @@ struct agxw_aperture_ledger_ops {
     void (*read)(void *context, uint32_t index, struct agxw_aperture_entry *out);
     void (*copy)(void *context, uint32_t from, uint32_t to);
     void (*keep)(void *context, uint32_t index, uint64_t offset, uint64_t pages);
+    /* 0.20.2.0 unmap only: like keep, but the allocation-relative offset stays */
+    void (*resize)(void *context, uint32_t index, uint64_t offset, uint64_t pages);
     void (*release)(void *context, uint32_t index);
 };
 #define AGXW_APERTURE_NONE UINT32_MAX
 #define AGXW_APERTURE_MAP_OK 0
 #define AGXW_APERTURE_MAP_REPLAY 1 /* the one overlap is live: exact replay or refusal, caller decides */
+#define AGXW_APERTURE_UNMAP_NOTHING 2 /* unmap: success with no change */
 #define AGXW_APERTURE_MAP_ERR_ARGUMENT (-1) /* bad request or a ledger that breaks its own rules */
 #define AGXW_APERTURE_MAP_ERR_LIVE (-2)     /* a live entry overlaps, and so does something else */
 #define AGXW_APERTURE_MAP_ERR_SLOTS (-4)    /* no free slot for the new mapping or a remnant */
 struct agxw_aperture_map_plan {
-    uint32_t live_index;  /* REPLAY: the live entry */
-    uint32_t left_index;  /* the dummy that keeps [its offset, offset) */
-    uint32_t right_index; /* the dummy that keeps [offset + pages, its end) */
-    uint32_t right_slot;  /* right_index, or a free slot when one dummy keeps both sides */
-    uint32_t new_slot;    /* the new mapping's slot */
-    uint32_t released;    /* dummies wholly inside the range the apply releases */
-    uint8_t new_slot_fresh; /* new_slot was free (else it is a reused covered dummy) */
+    uint32_t live_index;  /* REPLAY: the live entry (unmap: the last live overlap) */
+    uint32_t left_index;  /* the entry that keeps [its offset, offset) */
+    uint32_t right_index; /* the entry that keeps [offset + pages, its end) */
+    uint32_t right_slot;  /* right_index, or a free slot when one entry keeps both sides */
+    uint32_t new_slot;    /* the new mapping's (unmap: the dummy's) slot */
+    uint32_t released;    /* entries wholly inside the range the apply releases */
+    uint32_t overlaps;    /* in-use entries the range overlaps */
+    uint32_t live;        /* of them live */
+    uint32_t single_index; /* the overlap when there is exactly one */
+    uint32_t foreign;     /* unmap: live overlaps recorded under other handles */
+    uint8_t new_slot_fresh; /* new_slot was free (else it is a reused covered entry) */
+    uint8_t take_live;    /* unmap: live overlaps are taken over too */
 };
 int agxw_aperture_map_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
                            uint64_t pages, struct agxw_aperture_map_plan *plan);
+int agxw_aperture_unmap_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
+                             uint64_t pages, uint64_t device, uint64_t allocation,
+                             uint64_t dummy_page, struct agxw_aperture_map_plan *plan);
 void agxw_aperture_map_apply(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
                              uint64_t pages, const struct agxw_aperture_map_plan *plan);
 

@@ -613,20 +613,6 @@ static BOOLEAN AgxwApertureRangesOverlap(
            SecondOffset < FirstOffset + FirstPages;
 }
 
-static ULONG AgxwApertureFindFreeLocked(PAGXW_ADAPTER Adapter,
-                                        ULONG Exclude0, ULONG Exclude1)
-{
-    ULONG index;
-
-    for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
-        if (index != Exclude0 && index != Exclude1 &&
-            !Adapter->ApertureMappings[index].InUse) {
-            return index;
-        }
-    }
-    return MAXULONG;
-}
-
 static BOOLEAN AgxwApertureMdlValid(PMDL Mdl, ULONG MdlOffset,
                                     SIZE_T NumberOfPages)
 {
@@ -2052,6 +2038,9 @@ static void AgxwApertureLedgerRead(void *Context, uint32_t Index,
 
     Out->offset = (uint64_t)mapping->OffsetInPages;
     Out->pages = (uint64_t)mapping->NumberOfPages;
+    Out->owner_device = (uint64_t)(ULONG_PTR)mapping->Device;
+    Out->owner_allocation = (uint64_t)(ULONG_PTR)mapping->Allocation;
+    Out->dummy_page = (uint64_t)mapping->DummyPage.QuadPart;
     Out->in_use = (uint8_t)(mapping->InUse ? 1u : 0u);
     Out->dummy = (uint8_t)(mapping->Dummy ? 1u : 0u);
 }
@@ -2077,6 +2066,18 @@ static void AgxwApertureLedgerKeep(void *Context, uint32_t Index,
     mapping->NumberOfPages = (SIZE_T)Pages;
 }
 
+/* The 0.20.2.0 unmap's right remnant: the range moves, the
+ * allocation-relative offset does not. */
+static void AgxwApertureLedgerResize(void *Context, uint32_t Index,
+                                     uint64_t Offset, uint64_t Pages)
+{
+    PAGXW_APERTURE_MAPPING mapping =
+        &((PAGXW_ADAPTER)Context)->ApertureMappings[Index];
+
+    mapping->OffsetInPages = (SIZE_T)Offset;
+    mapping->NumberOfPages = (SIZE_T)Pages;
+}
+
 static void AgxwApertureLedgerRelease(void *Context, uint32_t Index)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
@@ -2084,6 +2085,18 @@ static void AgxwApertureLedgerRelease(void *Context, uint32_t Index)
     RtlZeroMemory(&adapter->ApertureMappings[Index],
                   sizeof(adapter->ApertureMappings[Index]));
     adapter->ApertureMappingCount--;
+}
+
+static VOID AgxwApertureLedger(PAGXW_ADAPTER Adapter,
+                               struct agxw_aperture_ledger_ops *Ledger)
+{
+    Ledger->context = Adapter;
+    Ledger->capacity = Adapter->ApertureMappingCapacity;
+    Ledger->read = AgxwApertureLedgerRead;
+    Ledger->copy = AgxwApertureLedgerCopy;
+    Ledger->keep = AgxwApertureLedgerKeep;
+    Ledger->resize = AgxwApertureLedgerResize;
+    Ledger->release = AgxwApertureLedgerRelease;
 }
 
 static NTSTATUS AgxwMapApertureSegment(
@@ -2131,12 +2144,7 @@ static NTSTATUS AgxwMapApertureSegment(
 
     /* The interval decision and the ledger change live in core/agxw_paging.c
      * (host-tested); nothing changes unless the plan returns OK. */
-    ledger.context = Adapter;
-    ledger.capacity = Adapter->ApertureMappingCapacity;
-    ledger.read = AgxwApertureLedgerRead;
-    ledger.copy = AgxwApertureLedgerCopy;
-    ledger.keep = AgxwApertureLedgerKeep;
-    ledger.release = AgxwApertureLedgerRelease;
+    AgxwApertureLedger(Adapter, &ledger);
     result = agxw_aperture_map_plan(&ledger, (uint64_t)offset, (uint64_t)pages, &plan);
     if (result == AGXW_APERTURE_MAP_REPLAY) {
         overlap = &Adapter->ApertureMappings[plan.live_index];
@@ -2199,8 +2207,9 @@ static NTSTATUS AgxwUnmapApertureSegment(
         (uint64_t)Args->UnmapApertureSegment.DummyPage.QuadPart;
     PAGXW_APERTURE_MAPPING mapping = NULL;
     PAGXW_PAGE_TABLE_TRANSACTION table_transaction = NULL;
-    ULONG mapping_index = MAXULONG;
-    ULONG index;
+    struct agxw_aperture_ledger_ops ledger;
+    struct agxw_aperture_map_plan plan;
+    int result;
     NTSTATUS status;
 
     if (Args->UnmapApertureSegment.SegmentId != AGXW_SEGMENT_APERTURE ||
@@ -2215,44 +2224,29 @@ static NTSTATUS AgxwUnmapApertureSegment(
         return STATUS_INVALID_PARAMETER;
     }
 
-    for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
-        PAGXW_APERTURE_MAPPING current =
-            &Adapter->ApertureMappings[index];
-        SIZE_T relative;
-
-        if (!current->InUse || offset < current->OffsetInPages) {
-            continue;
-        }
-        relative = offset - current->OffsetInPages;
-        if (relative <= current->NumberOfPages &&
-            pages <= current->NumberOfPages - relative) {
-            mapping = current;
-            mapping_index = index;
-            break;
-        }
-    }
-
-    if (mapping == NULL) {
-        /* dxgkrnl may issue an allocationless detach for system paging state
-         * that never acquired a driver allocation. There is no hardware GART
-         * to tear down in that case, and failing a paging detach is fatal. */
+    /* The interval decision and the ledger change live in core/agxw_paging.c
+     * (host-tested); nothing changes unless the plan returns OK. */
+    AgxwApertureLedger(Adapter, &ledger);
+    result = agxw_aperture_unmap_plan(
+        &ledger, (uint64_t)offset, (uint64_t)pages,
+        (uint64_t)(ULONG_PTR)Args->UnmapApertureSegment.hDevice,
+        (uint64_t)(ULONG_PTR)Args->UnmapApertureSegment.hAllocation,
+        (uint64_t)Args->UnmapApertureSegment.DummyPage.QuadPart, &plan);
+    if (result == AGXW_APERTURE_UNMAP_NOTHING) {
+        /* No single entry contains the range (dxgkrnl may issue an
+         * allocationless detach for system paging state that never acquired
+         * a driver allocation; there is no hardware GART to tear down), an
+         * exact replay of the same detach, or other handles: success, and
+         * failing a paging detach is fatal. */
         return STATUS_SUCCESS;
     }
-    if (mapping->Dummy && mapping->OffsetInPages == offset &&
-        mapping->NumberOfPages == pages &&
-        mapping->DummyPage.QuadPart ==
-            Args->UnmapApertureSegment.DummyPage.QuadPart) {
-        /* Exact replay of the same detach is idempotent. A partial range or a
-         * new dummy page must continue through the split transaction below;
-         * rewriting the outer span would change unrelated translations. */
-        return STATUS_SUCCESS;
+    if (result == AGXW_APERTURE_MAP_ERR_SLOTS) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
-    if ((Args->UnmapApertureSegment.hDevice != NULL &&
-         mapping->Device != Args->UnmapApertureSegment.hDevice) ||
-        (Args->UnmapApertureSegment.hAllocation != NULL &&
-         mapping->Allocation != Args->UnmapApertureSegment.hAllocation)) {
-        return STATUS_SUCCESS;
+    if (result != AGXW_APERTURE_MAP_OK) {
+        return STATUS_INVALID_DEVICE_STATE;
     }
+    mapping = &Adapter->ApertureMappings[plan.single_index];
     /* Direct scanout retains this exact durable aperture generation until the
      * display transport retires it. Splitting or replacing the interval would
      * redirect the physical vector while AppleDisplay still consumes it. */
@@ -2268,52 +2262,17 @@ static NTSTATUS AgxwUnmapApertureSegment(
             Adapter, offset, pages, &table_transaction);
         if (!NT_SUCCESS(status))
             return status;
+        AgxwPageTableTransactionCommitLocked(table_transaction);
+        table_transaction = NULL;
+        AgxwDetachPageTableShadowsForUnmapLocked(
+            Adapter, offset, pages);
     }
-
-    {
-        SIZE_T old_offset = mapping->OffsetInPages;
-        SIZE_T old_end = old_offset + mapping->NumberOfPages;
-        SIZE_T unmap_end = offset + pages;
-        BOOLEAN need_left = offset > old_offset;
-        BOOLEAN need_right = unmap_end < old_end;
-        ULONG left_index = MAXULONG;
-        ULONG right_index = MAXULONG;
-
-        if (need_left) {
-            left_index = AgxwApertureFindFreeLocked(
-                Adapter, mapping_index, MAXULONG);
-            if (left_index == MAXULONG) {
-                AgxwPageTableTransactionAbortLocked(table_transaction);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-        }
-        if (need_right) {
-            right_index = AgxwApertureFindFreeLocked(
-                Adapter, mapping_index, left_index);
-            if (right_index == MAXULONG) {
-                AgxwPageTableTransactionAbortLocked(table_transaction);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-        }
-        if (!mapping->Dummy) {
-            AgxwPageTableTransactionCommitLocked(table_transaction);
-            table_transaction = NULL;
-            AgxwDetachPageTableShadowsForUnmapLocked(
-                Adapter, offset, pages);
-        }
-        if (need_left) {
-            Adapter->ApertureMappings[left_index] = *mapping;
-            Adapter->ApertureMappings[left_index].NumberOfPages =
-                offset - old_offset;
-            Adapter->ApertureMappingCount++;
-        }
-        if (need_right) {
-            Adapter->ApertureMappings[right_index] = *mapping;
-            Adapter->ApertureMappings[right_index].OffsetInPages = unmap_end;
-            Adapter->ApertureMappings[right_index].NumberOfPages =
-                old_end - unmap_end;
-            Adapter->ApertureMappingCount++;
-        }
+    /* The full transaction is preflighted. Remnants are published before the
+     * dummy is written, while DeviceLock excludes readers. */
+    agxw_aperture_map_apply(&ledger, (uint64_t)offset, (uint64_t)pages, &plan);
+    mapping = &Adapter->ApertureMappings[plan.new_slot];
+    if (plan.new_slot_fresh) {
+        Adapter->ApertureMappingCount++;
     }
 
     RtlZeroMemory(mapping, sizeof(*mapping));

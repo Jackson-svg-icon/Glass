@@ -1023,18 +1023,19 @@ static void test_page_table_transaction_fault_injection(void)
           "a fault beyond the request does not perturb successful commit");
 }
 
-/* ---- MAP_APERTURE_SEGMENT bookkeeping (FAILURE-MODES-aperture-map.md) ----
- * A model of the KMD's aperture ledger driven through the same core plan and
- * apply the KMD uses (AgxwMapApertureSegment), with the KMD's UNMAP as it is
- * (AgxwUnmapApertureSegment: one containing entry, else a silent success; the
- * unmapped range becomes a dummy). Every case reports itself; the suite fails
+/* ---- MAP/UNMAP_APERTURE_SEGMENT bookkeeping (FAILURE-MODES-aperture-map.md) ----
+ * A model of the KMD's aperture ledger driven through the same core plans and
+ * apply the KMD uses (AgxwMapApertureSegment, AgxwUnmapApertureSegment), in
+ * the KMD's order. Not modelled: the KMD-only checks (owner busy, display
+ * reference, page-table shadows). Every case reports itself; the suite fails
  * if any does. */
-#define AP_CAP 64u
+#define AP_CAP 256u
 struct ap_slot {
     uint64_t offset;
     uint64_t pages;
     uint64_t alloc_page_offset;
-    uint32_t tag; /* the allocation; 0 for a dummy */
+    uint64_t dummy_page;
+    uint32_t tag; /* the allocation handle; 0 for none */
     uint8_t in_use;
     uint8_t dummy;
 };
@@ -1050,8 +1051,19 @@ static void ap_read(void *context, uint32_t index, struct agxw_aperture_entry *o
 
     out->offset = l->s[index].offset;
     out->pages = l->s[index].pages;
+    out->owner_device = 0u;
+    out->owner_allocation = l->s[index].tag;
+    out->dummy_page = l->s[index].dummy_page;
     out->in_use = l->s[index].in_use;
     out->dummy = l->s[index].dummy;
+}
+
+static void ap_resize(void *context, uint32_t index, uint64_t offset, uint64_t pages)
+{
+    struct ap_ledger *l = (struct ap_ledger *)context;
+
+    l->s[index].offset = offset;
+    l->s[index].pages = pages;
 }
 
 static void ap_copy(void *context, uint32_t from, uint32_t to)
@@ -1092,12 +1104,15 @@ static void ap_ops(struct ap_ledger *l, struct agxw_aperture_ledger_ops *ops)
     ops->read = ap_read;
     ops->copy = ap_copy;
     ops->keep = ap_keep;
+    ops->resize = ap_resize;
     ops->release = ap_release;
 }
 
 /* AgxwMapApertureSegment's sequence: 1 mapped, 2 exact replay (no change),
- * 0 refused (no change). */
-static int ap_map(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint32_t tag)
+ * 0 refused (no change). `alloc` is the MDL offset (the allocation page the
+ * range starts at). */
+static int ap_map_at(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint32_t tag,
+                     uint64_t alloc)
 {
     struct agxw_aperture_ledger_ops ops;
     struct agxw_aperture_map_plan plan;
@@ -1119,71 +1134,51 @@ static int ap_map(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint32_t
     memset(s, 0, sizeof(*s));
     s->offset = offset;
     s->pages = pages;
+    s->alloc_page_offset = alloc;
     s->tag = tag;
     s->in_use = 1u;
     return 1;
 }
 
-static uint32_t ap_free_slot(const struct ap_ledger *l, uint32_t exclude)
+static int ap_map(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint32_t tag)
 {
-    for (uint32_t i = 0u; i < l->capacity; i++)
-        if (i != exclude && !l->s[i].in_use)
-            return i;
-    return AGXW_APERTURE_NONE;
+    return ap_map_at(l, offset, pages, tag, 0u);
 }
 
-/* AgxwUnmapApertureSegment's ledger change as it is: 1 made a dummy, 2 no
- * single entry contains the range (silent success, nothing changed), 3 exact
- * dummy replay, 0 no slot. The right remnant keeps the entry's
- * allocation-relative offset, as the KMD's does. */
+/* AgxwUnmapApertureSegment's sequence: 1 the range is now one dummy, 2
+ * success with no change, 0 refused (no change). `tag` is the request's
+ * allocation handle (0: none), `dummy_page` its dummy page. */
+static int ap_unmap_by(struct ap_ledger *l, uint64_t offset, uint64_t pages, uint32_t tag,
+                       uint64_t dummy_page)
+{
+    struct agxw_aperture_ledger_ops ops;
+    struct agxw_aperture_map_plan plan;
+    struct ap_slot *s;
+    int result;
+
+    ap_ops(l, &ops);
+    result = agxw_aperture_unmap_plan(&ops, offset, pages, 0u, tag, dummy_page, &plan);
+    if (result == AGXW_APERTURE_UNMAP_NOTHING)
+        return 2;
+    if (result != AGXW_APERTURE_MAP_OK)
+        return 0;
+    agxw_aperture_map_apply(&ops, offset, pages, &plan);
+    if (plan.new_slot_fresh)
+        l->count++;
+    s = &l->s[plan.new_slot];
+    memset(s, 0, sizeof(*s));
+    s->offset = offset;
+    s->pages = pages;
+    s->dummy_page = dummy_page;
+    s->tag = tag;
+    s->in_use = 1u;
+    s->dummy = 1u;
+    return 1;
+}
+
 static int ap_unmap(struct ap_ledger *l, uint64_t offset, uint64_t pages)
 {
-    uint32_t m = AGXW_APERTURE_NONE, left = AGXW_APERTURE_NONE, right = AGXW_APERTURE_NONE;
-    uint64_t end = offset + pages, old_offset, old_end;
-
-    for (uint32_t i = 0u; i < l->capacity; i++) {
-        if (!l->s[i].in_use || offset < l->s[i].offset)
-            continue;
-        if (offset - l->s[i].offset <= l->s[i].pages &&
-            pages <= l->s[i].pages - (offset - l->s[i].offset)) {
-            m = i;
-            break;
-        }
-    }
-    if (m == AGXW_APERTURE_NONE)
-        return 2;
-    if (l->s[m].dummy && l->s[m].offset == offset && l->s[m].pages == pages)
-        return 3;
-    old_offset = l->s[m].offset;
-    old_end = old_offset + l->s[m].pages;
-    if (offset > old_offset && (left = ap_free_slot(l, m)) == AGXW_APERTURE_NONE)
-        return 0;
-    if (end < old_end) {
-        for (uint32_t i = 0u; i < l->capacity; i++)
-            if (i != m && i != left && !l->s[i].in_use) {
-                right = i;
-                break;
-            }
-        if (right == AGXW_APERTURE_NONE)
-            return 0;
-    }
-    if (left != AGXW_APERTURE_NONE) {
-        l->s[left] = l->s[m];
-        l->s[left].pages = offset - old_offset;
-        l->count++;
-    }
-    if (right != AGXW_APERTURE_NONE) {
-        l->s[right] = l->s[m];
-        l->s[right].offset = end;
-        l->s[right].pages = old_end - end;
-        l->count++;
-    }
-    memset(&l->s[m], 0, sizeof(l->s[m]));
-    l->s[m].offset = offset;
-    l->s[m].pages = pages;
-    l->s[m].in_use = 1u;
-    l->s[m].dummy = 1u;
-    return 1;
+    return ap_unmap_by(l, offset, pages, 0u, 0u);
 }
 
 /* I1 and I2: in-use entries disjoint and non-empty; the count is exact. */
@@ -1238,6 +1233,71 @@ static int ap_same(const struct ap_ledger *a, const struct ap_ledger *b)
             a->s[i].tag != b->s[i].tag || a->s[i].alloc_page_offset != b->s[i].alloc_page_offset)
             return 0;
     return 1;
+}
+
+/* What Windows was told, page by page: 0 never mapped, AP_FREED unmapped,
+ * else the allocation (tag) and the allocation page it put there. */
+#define AP_PAGES 256u
+#define AP_FREED UINT32_MAX
+struct ap_world {
+    uint32_t owner[AP_PAGES];
+    uint64_t alloc_page[AP_PAGES];
+};
+
+static void ap_world_map(struct ap_world *w, uint64_t offset, uint64_t pages, uint32_t tag,
+                         uint64_t alloc)
+{
+    for (uint64_t i = 0u; i < pages && offset + i < AP_PAGES; i++) {
+        w->owner[offset + i] = tag;
+        w->alloc_page[offset + i] = alloc + i;
+    }
+}
+
+static void ap_world_unmap(struct ap_world *w, uint64_t offset, uint64_t pages)
+{
+    for (uint64_t i = 0u; i < pages && offset + i < AP_PAGES; i++) {
+        w->owner[offset + i] = AP_FREED;
+        w->alloc_page[offset + i] = 0u;
+    }
+}
+
+/* The ledger agrees with Windows: sound; every page Windows has mapped is in
+ * one live entry of that allocation that names the same allocation page
+ * (AllocationPageOffset included); no live entry for a page Windows was told
+ * is free or never mapped. */
+static int ap_agrees(const struct ap_ledger *l, const struct ap_world *w)
+{
+    if (!ap_sound(l))
+        return 0;
+    for (uint64_t page = 0u; page < AP_PAGES; page++) {
+        const struct ap_slot *found = NULL;
+
+        for (uint32_t i = 0u; i < l->capacity; i++)
+            if (l->s[i].in_use && page >= l->s[i].offset &&
+                page < l->s[i].offset + l->s[i].pages)
+                found = &l->s[i];
+        if (w->owner[page] != 0u && w->owner[page] != AP_FREED) {
+            if (found == NULL || found->dummy || found->tag != w->owner[page] ||
+                found->alloc_page_offset + (page - found->offset) != w->alloc_page[page])
+                return 0;
+        } else if (found != NULL && !found->dummy) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The source lookup's view (Memory.c's resolve from tiled mappings reads a
+ * live entry's pages as allocation pages from AllocationPageOffset): the
+ * aperture page holding allocation page `alloc` of `tag`, or UINT64_MAX. */
+static uint64_t ap_source(const struct ap_ledger *l, uint32_t tag, uint64_t alloc)
+{
+    for (uint32_t i = 0u; i < l->capacity; i++)
+        if (l->s[i].in_use && !l->s[i].dummy && l->s[i].tag == tag &&
+            alloc >= l->s[i].alloc_page_offset &&
+            alloc < l->s[i].alloc_page_offset + l->s[i].pages)
+            return l->s[i].offset + (alloc - l->s[i].alloc_page_offset);
+    return UINT64_MAX;
 }
 
 static int g_ap_failed;
@@ -1356,6 +1416,161 @@ static void test_aperture_map_bookkeeping(void)
     check(g_ap_failed == 0, "aperture map bookkeeping cases");
 }
 
+/* A small deterministic generator for the mixed sequence. */
+static uint32_t ap_next(uint32_t *state)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return *state >> 8;
+}
+
+static void test_aperture_unmap_bookkeeping(void)
+{
+    static struct ap_world w;
+    static struct ap_ledger l, before;
+    int ok;
+
+    /* One allocation mapped in two chunks, unmapped in one call; then the
+     * boot 166 route: a new map over the freed range. */
+    ap_init(&l, AP_CAP);
+    memset(&w, 0, sizeof(w));
+    ok = ap_map_at(&l, 10u, 5u, 1u, 0u) == 1 && ap_map_at(&l, 15u, 5u, 1u, 5u) == 1;
+    ap_world_map(&w, 10u, 10u, 1u, 0u);
+    ok = ok && ap_agrees(&l, &w) && ap_unmap_by(&l, 10u, 10u, 1u, 0u) == 1;
+    ap_world_unmap(&w, 10u, 10u);
+    ok = ok && ap_agrees(&l, &w) && ap_map(&l, 12u, 6u, 2u) == 1;
+    ap_world_map(&w, 12u, 6u, 2u, 0u);
+    ok = ok && ap_agrees(&l, &w);
+    ap_case("unmap across two live entries, then a map over the range", ok);
+
+    ap_init(&l, AP_CAP);
+    memset(&w, 0, sizeof(w));
+    ok = ap_map(&l, 10u, 5u, 1u) == 1 && ap_map(&l, 15u, 5u, 2u) == 1 &&
+         ap_map(&l, 20u, 5u, 3u) == 1 && ap_unmap_by(&l, 15u, 5u, 2u, 0u) == 1;
+    ap_world_map(&w, 10u, 5u, 1u, 0u);
+    ap_world_map(&w, 20u, 5u, 3u, 0u);
+    ap_world_unmap(&w, 15u, 5u);
+    ok = ok && ap_agrees(&l, &w) && ap_unmap_by(&l, 10u, 15u, 0u, 0u) == 1;
+    ap_world_unmap(&w, 10u, 15u);
+    ok = ok && ap_agrees(&l, &w) && l.count == 1u;
+    ap_case("unmap across three entries with a placeholder between", ok);
+
+    ap_init(&l, AP_CAP);
+    memset(&w, 0, sizeof(w));
+    ok = ap_map(&l, 10u, 10u, 1u) == 1 && ap_map(&l, 20u, 10u, 2u) == 1 &&
+         ap_unmap_by(&l, 20u, 10u, 2u, 0u) == 1;
+    ap_world_map(&w, 10u, 10u, 1u, 0u);
+    ap_world_unmap(&w, 20u, 10u);
+    ok = ok && ap_agrees(&l, &w) && ap_unmap_by(&l, 5u, 30u, 1u, 0u) == 1;
+    ap_world_unmap(&w, 5u, 30u);
+    ok = ok && ap_agrees(&l, &w) && l.count == 1u && ap_span(&l, 5u, 35u, 1, 0u);
+    ap_case("unmap wider than what is mapped (part placeholder, part never mapped)", ok);
+
+    ap_init(&l, AP_CAP);
+    ok = ap_unmap_by(&l, 100u, 10u, 0u, 0u) == 2 && l.count == 0u;
+    ap_case("unmap touching no entry succeeds with no change", ok);
+
+    /* Other handles: Windows owns the range; the unmap is performed. */
+    ap_init(&l, AP_CAP);
+    memset(&w, 0, sizeof(w));
+    ok = ap_map(&l, 10u, 10u, 1u) == 1 && ap_unmap_by(&l, 10u, 10u, 7u, 0u) == 1;
+    ap_world_unmap(&w, 10u, 10u);
+    ok = ok && ap_agrees(&l, &w);
+    ap_init(&l, AP_CAP);
+    memset(&w, 0, sizeof(w));
+    ok = ok && ap_map(&l, 10u, 20u, 1u) == 1 && ap_unmap_by(&l, 15u, 5u, 7u, 0u) == 1;
+    ap_world_map(&w, 10u, 20u, 1u, 0u);
+    ap_world_unmap(&w, 15u, 5u);
+    ok = ok && ap_agrees(&l, &w);
+    ap_case("unmap whose handles differ from the entry's is performed", ok);
+
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 10u, 10u, 1u) == 1 && ap_unmap_by(&l, 10u, 10u, 1u, 5u) == 1;
+    before = l;
+    ok = ok && ap_unmap_by(&l, 10u, 10u, 1u, 5u) == 2 && ap_same(&l, &before) &&
+         ap_unmap_by(&l, 10u, 10u, 1u, 9u) == 1 && ap_sound(&l) && l.count == 1u &&
+         ap_span(&l, 10u, 20u, 1, 0u);
+    for (uint32_t i = 0u; i < l.capacity; i++)
+        if (l.s[i].in_use)
+            ok = ok && l.s[i].dummy_page == 9u;
+    ap_case("exact dummy replay changes nothing; a new dummy page rewrites it", ok);
+
+    /* F13: the right remnant of a partial unmap begins further into the
+     * allocation; the source lookup must find each allocation page where it is. */
+    ap_init(&l, AP_CAP);
+    memset(&w, 0, sizeof(w));
+    ok = ap_map_at(&l, 10u, 20u, 1u, 0u) == 1 && ap_unmap_by(&l, 15u, 5u, 1u, 0u) == 1;
+    ap_world_map(&w, 10u, 20u, 1u, 0u);
+    ap_world_unmap(&w, 15u, 5u);
+    ok = ok && ap_agrees(&l, &w) && ap_source(&l, 1u, 2u) == 12u &&
+         ap_source(&l, 1u, 7u) == UINT64_MAX && ap_source(&l, 1u, 12u) == 22u &&
+         ap_source(&l, 1u, 19u) == 29u;
+    ap_case("partial unmap: the right remnant's allocation offset and the source lookup", ok);
+
+    /* Mixed sequences: Windows maps only free space (in one to three chunks),
+     * unmaps whole allocations, parts of them, ranges across and beyond what is
+     * mapped, and sometimes under another handle. Every call must succeed and
+     * the ledger must agree with Windows after every step. */
+    ap_init(&l, AP_CAP);
+    memset(&w, 0, sizeof(w));
+    ok = 1;
+    {
+        uint32_t state = 0x13579bdfu, tag = 1u;
+
+        for (uint32_t step = 0u; ok && step < 1500u; step++) {
+            uint32_t kind = ap_next(&state) % 4u;
+            uint64_t start = ap_next(&state) % (AP_PAGES - 32u);
+            uint64_t length = 1u + ap_next(&state) % 24u;
+
+            if (kind == 0u || kind == 1u) {
+                int free_space = 1;
+                uint64_t chunks = 1u + ap_next(&state) % 3u, done = 0u;
+
+                for (uint64_t p = start; p < start + length; p++)
+                    if (w.owner[p] != 0u && w.owner[p] != AP_FREED)
+                        free_space = 0;
+                if (!free_space)
+                    continue;
+                tag++;
+                for (uint64_t c = 0u; ok && c < chunks && done < length; c++) {
+                    uint64_t piece = c + 1u == chunks ? length - done
+                                                      : 1u + (length - done) / 2u;
+                    if (piece > length - done)
+                        piece = length - done;
+                    ok = ap_map_at(&l, start + done, piece, tag, done) == 1;
+                    done += piece;
+                }
+                ap_world_map(&w, start, length, tag, 0u);
+            } else if (kind == 2u) {
+                uint32_t owner = w.owner[start];
+                uint64_t first = start, last = start;
+
+                if (owner == 0u || owner == AP_FREED)
+                    continue;
+                while (first > 0u && w.owner[first - 1u] == owner)
+                    first--;
+                while (last + 1u < AP_PAGES && w.owner[last + 1u] == owner)
+                    last++;
+                if ((ap_next(&state) & 1u) != 0u && last > first) {
+                    /* a part of the allocation */
+                    first += ap_next(&state) % (last - first);
+                }
+                ok = ap_unmap_by(&l, first, last - first + 1u,
+                                 (ap_next(&state) % 5u) == 0u ? owner + 1000u : owner,
+                                 0x4000u) == 1;
+                ap_world_unmap(&w, first, last - first + 1u);
+            } else {
+                int r = ap_unmap_by(&l, start, length, 0u, 0x4000u);
+                ok = r == 1 || r == 2;
+                ap_world_unmap(&w, start, length);
+            }
+            ok = ok && ap_agrees(&l, &w);
+        }
+    }
+    ap_case("1500 mixed map and unmap steps agree with Windows after every step", ok);
+
+    check(g_ap_failed == 0, "aperture unmap bookkeeping cases");
+}
+
 int main(void)
 {
     test_entry_counts();
@@ -1376,6 +1591,7 @@ int main(void)
     test_shadow_owner_reuse();
     test_page_table_transaction_fault_injection();
     test_aperture_map_bookkeeping();
+    test_aperture_unmap_bookkeeping();
 
     printf("agxw-paging: OK (%d checks)\n", g_checks);
     return 0;
