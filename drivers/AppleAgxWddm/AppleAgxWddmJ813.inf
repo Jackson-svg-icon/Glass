@@ -49,6 +49,10 @@ AppleAgxWddm.sys
 [AppleAgxWddmJ813_Probe]
 HKR,,AgxwStartMode,%REG_DWORD%,0x47313752
 HKR,,AgxwDiagnosticHardwareProfile,%REG_DWORD%,1
+; 0.20.3.0 U1a: the standard snapshot slots in chunks of their own, write-combined
+; (mode 1). 0 or absent is the released MmNonCached pool slots. A reinstall
+; writes this 1 again over a manual 0.
+HKR,,AgxwJ813SnapshotSlotCache,%REG_DWORD%,1
 ; dxgkrnl's AddAdapter reads the UMD registration of a render adapter and
 ; fails with STATUS_OBJECT_NAME_NOT_FOUND without it (boot 78). No G17 UMD
 ; exists yet (Honeykrisp is checkpoint 3): the placeholder is deliberately

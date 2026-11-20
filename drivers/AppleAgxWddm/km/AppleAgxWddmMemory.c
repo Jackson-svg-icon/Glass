@@ -1706,14 +1706,47 @@ VOID AgxwBackingPoolReleaseKernel(
     AgxwMemoryUnlock(Adapter);
 }
 
+/* U1a (0.20.3.0): the primary pool's start parameters (driver-key DWORDs, read
+ * once at pool init, PASSIVE, before Started) and its AgxwJ813SnapshotSlotV1
+ * record (written as the flip worker writes AgxwJ813SnapshotCopyV1, never under
+ * AgxwMemoryLock; Flush adds one ZwFlushKey). */
+#include "agxw_j813_snapshot_slot.h"
+static BOOLEAN AgxwG17PoolParameter(PAGXW_ADAPTER Adapter, PCWSTR Name, ULONG *Value)
+{
+    return Adapter->PhysicalDeviceObject != NULL &&
+           AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, Name, Value);
+}
+
+static VOID AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER Adapter,
+    const struct agxw_j813_snapshot_slot_v1 *Record, BOOLEAN Flush)
+{
+    HANDLE key;
+    UNICODE_STRING name;
+
+    if (Adapter->PhysicalDeviceObject == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+            PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &key)))
+        return;
+    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotSlotV1");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)Record, sizeof(*Record));
+    if (Flush)
+        (VOID)ZwFlushKey(key);
+    ZwClose(key);
+}
+
 /* A bounded primary-only pool, provisioned before adapter publication. These
  * are Windows allocations, not AGBP/ACPI memory and not per-submit shadows. */
 #include "agxw_j813_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
+#include "agxw_j813_snapshot_slot.h" /* and U1a's slot record */
 #define AGXW_G17_PRIMARY_PAGES 8192u
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
 #define AGXW_G17_PRIMARY_CHUNKS (AGXW_G17_PRIMARY_PAGES / AGXW_G17_PRIMARY_CHUNK_PAGES)
 #define AGXW_G17_PRIMARY_CHUNK_BYTES ((AGXW_G17_PRIMARY_CHUNK_PAGES + 1u) * NTASI_AGX_BO_UAT_PAGE_SIZE)
 #define AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES 2048u /* one DCP 32 MiB window */
+/* U1a (0.20.3.0) mode 1: each slot's own write-combined chunks, the pool's
+ * chunk size and pattern; 1280 pages per slot against a 2560x1664 frame's 1040. */
+#define AGXW_G17_OWN_CHUNKS_PER_SLOT 5u
+#define AGXW_G17_OWN_PAGES_PER_SLOT (AGXW_G17_OWN_CHUNKS_PER_SLOT * AGXW_G17_PRIMARY_CHUNK_PAGES)
 /* U1b (0.20.3.0): the source MDL of one whole-frame mapping per refill. An
  * MDL's Size is 16 bits, so one MDL describes at most this many 4 KiB pages
  * (8185 on arm64: 33,525,760 bytes, more than a 2560x1664 frame's 4160). A
@@ -1736,6 +1769,14 @@ typedef struct _AGXW_STANDARD_SNAPSHOT {
      * AgxwStandardSnapshotFillLocked writes it, never a per-allocation lease. */
     BOOLEAN DisplayMapped;
     UCHAR Retained[AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES];
+    /* U1a (0.20.3.0) mode 1: OwnChunks set at the first reservation; then the
+     * slot's pages are its own chunks (OwnRaw as allocated, OwnCpu/OwnPhysical
+     * each chunk's first 16 KiB-aligned page), never pool pages, read only
+     * through the two slot-page helpers. Never freed once published. */
+    BOOLEAN OwnChunks;
+    PVOID OwnRaw[AGXW_G17_OWN_CHUNKS_PER_SLOT];
+    PUCHAR OwnCpu[AGXW_G17_OWN_CHUNKS_PER_SLOT];
+    uint64_t OwnPhysical[AGXW_G17_OWN_CHUNKS_PER_SLOT];
 } AGXW_STANDARD_SNAPSHOT;
 typedef struct _AGXW_G17_PRIMARY_POOL {
     RTL_BITMAP Used;
@@ -1755,13 +1796,88 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
      * pages than one MDL describes). In memory only. */
     AGXW_CDD_WHOLE_MDL WholeMap;
     ULONG WholeMapFallbacks;
+    /* U1a (0.20.3.0): mode 1's chunks taken at init and not yet published;
+     * the AgxwJ813SnapshotSlotV1 record, and whether the first reservation's
+     * write is done. Under AgxwMemoryLock after publication. */
+    BOOLEAN SlotOwnReady;
+    BOOLEAN SlotRecorded;
+    struct agxw_j813_snapshot_slot_v1 SlotRecord;
 } AGXW_G17_PRIMARY_POOL;
+
+/* U1a (0.20.3.0): slot page Page's CPU and physical address. A pool slot's are
+ * pool->Cpu/Physical[First + Page], the released expressions; an own-chunk
+ * slot's page is page Page % 256 of its chunk Page / 256. */
+static inline PVOID AgxwStandardSlotCpu(const AGXW_G17_PRIMARY_POOL *Pool,
+    const AGXW_STANDARD_SNAPSHOT *Slot, SIZE_T Page)
+{
+    if (!Slot->OwnChunks)
+        return Pool->Cpu[Slot->First + Page];
+    return Slot->OwnCpu[Page / AGXW_G17_PRIMARY_CHUNK_PAGES] +
+           (Page % AGXW_G17_PRIMARY_CHUNK_PAGES) * NTASI_AGX_BO_UAT_PAGE_SIZE;
+}
+
+static inline uint64_t AgxwStandardSlotPhysical(const AGXW_G17_PRIMARY_POOL *Pool,
+    const AGXW_STANDARD_SNAPSHOT *Slot, SIZE_T Page)
+{
+    if (!Slot->OwnChunks)
+        return Pool->Physical[Slot->First + Page];
+    return Slot->OwnPhysical[Page / AGXW_G17_PRIMARY_CHUNK_PAGES] +
+           (uint64_t)(Page % AGXW_G17_PRIMARY_CHUNK_PAGES) * NTASI_AGX_BO_UAT_PAGE_SIZE;
+}
+
+/* U1a (0.20.3.0) mode 1: 2 slots x 5 chunks, MmWriteCombined, in the pool's own
+ * pattern (one page over-allocated, the base checked below 2^42 and rounded up
+ * to 16 KiB, 256 pages used), so every page PA passes the DART hand-off's
+ * J813S_PAGE check. Nothing else maps them. On a refusal the chunks already
+ * taken are freed with MmWriteCombined (never published) and the status is
+ * returned: pool init then keeps mode 0. */
+static NTSTATUS AgxwG17OwnSlotChunksAllocate(AGXW_G17_PRIMARY_POOL *pool,
+    PHYSICAL_ADDRESS low, PHYSICAL_ADDRESS high, PHYSICAL_ADDRESS boundary)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG slot = 0; slot < 2 && NT_SUCCESS(status); slot++) {
+        AGXW_STANDARD_SNAPSHOT *s = &pool->Snapshots[slot];
+        for (ULONG chunk = 0; chunk < AGXW_G17_OWN_CHUNKS_PER_SLOT; chunk++) {
+            uint64_t own_raw, own_aligned;
+            s->OwnRaw[chunk] = MmAllocateContiguousMemorySpecifyCacheNode(
+                AGXW_G17_PRIMARY_CHUNK_BYTES, low, high, boundary,
+                MmWriteCombined, MM_ANY_NODE_OK);
+            if (s->OwnRaw[chunk] == NULL) {
+                status = STATUS_INSUFFICIENT_RESOURCES; break;
+            }
+            own_raw = (uint64_t)MmGetPhysicalAddress(s->OwnRaw[chunk]).QuadPart;
+            if (own_raw == 0 || own_raw > (UINT64_C(1) << 42) - AGXW_G17_PRIMARY_CHUNK_BYTES) {
+                status = STATUS_INVALID_ADDRESS; break;
+            }
+            own_aligned = (own_raw + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) &
+                          ~((uint64_t)NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+            s->OwnPhysical[chunk] = own_aligned;
+            s->OwnCpu[chunk] = (PUCHAR)s->OwnRaw[chunk] + (SIZE_T)(own_aligned - own_raw);
+        }
+    }
+    if (NT_SUCCESS(status))
+        return status;
+    for (ULONG slot = 0; slot < 2; slot++) {
+        AGXW_STANDARD_SNAPSHOT *s = &pool->Snapshots[slot];
+        for (ULONG chunk = 0; chunk < AGXW_G17_OWN_CHUNKS_PER_SLOT; chunk++) {
+            if (s->OwnRaw[chunk] != NULL)
+                MmFreeContiguousMemorySpecifyCache(s->OwnRaw[chunk],
+                    AGXW_G17_PRIMARY_CHUNK_BYTES, MmWriteCombined);
+            s->OwnRaw[chunk] = NULL;
+            s->OwnCpu[chunk] = NULL;
+            s->OwnPhysical[chunk] = 0;
+        }
+    }
+    return status;
+}
 
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17_PRIMARY_POOL *pool;
     PHYSICAL_ADDRESS low, high, boundary;
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+    struct agxw_j813_snapshot_slot_v1 *record;
+    ULONG requested = 0;
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813 ||
         !Adapter->G17PrimaryWriteContract || Adapter->Started ||
@@ -1791,9 +1907,34 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
                               (SIZE_T)page * NTASI_AGX_BO_UAT_PAGE_SIZE;
         }
     }
+    /* U1a (0.20.3.0): the slot parameter, read once here. 1 takes mode 1's own
+     * write-combined chunks now, never at a reservation; a refusal keeps the
+     * released pool slots (mode 0), recorded, and pool init still succeeds.
+     * Absent, 0 or anything else is mode 0. */
+    record = &pool->SlotRecord;
+    record->magic = AGXW_J813_SNAPSHOT_SLOT_MAGIC;
+    record->version = AGXW_J813_SNAPSHOT_SLOT_VERSION;
+    record->bytes = (uint32_t)sizeof(*record);
+    record->requested = AGXW_J813_SNAPSHOT_SLOT_ABSENT;
+    record->applied = AGXW_J813_SNAPSHOT_SLOT_RELEASED;
+    record->copy_loop_requested = AGXW_J813_SNAPSHOT_SLOT_ABSENT;
+    if (AgxwG17PoolParameter(Adapter, L"AgxwJ813SnapshotSlotCache", &requested))
+        record->requested = requested;
+    if (record->requested == AGXW_J813_SNAPSHOT_SLOT_OWN_WC) {
+        NTSTATUS own = AgxwG17OwnSlotChunksAllocate(pool, low, high, boundary);
+        record->status = (int32_t)own;
+        if (NT_SUCCESS(own)) {
+            pool->SlotOwnReady = TRUE;
+            record->own_capacity_pages = AGXW_G17_OWN_PAGES_PER_SLOT;
+        }
+    } else if (record->requested != AGXW_J813_SNAPSHOT_SLOT_ABSENT &&
+               record->requested != AGXW_J813_SNAPSHOT_SLOT_RELEASED) {
+        record->status = (int32_t)STATUS_NOT_SUPPORTED; /* unknown: mode 0 */
+    }
     RtlInitializeBitMap(&pool->Used, pool->Bits, AGXW_G17_PRIMARY_PAGES);
     KeMemoryBarrier();
     Adapter->G17PrimaryPool = pool;
+    AgxwStandardSnapshotSlotRecordWrite(Adapter, record, FALSE);
     /* Successful pools remain session-owned until reboot. Returning a surface
      * lease below reuses pages, never frees physical memory behind firmware. */
     return STATUS_SUCCESS;
@@ -1858,6 +1999,8 @@ static NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages)
 {
     AGXW_G17_PRIMARY_POOL *pool;
     NTSTATUS status = STATUS_SUCCESS;
+    struct agxw_j813_snapshot_slot_v1 record;
+    BOOLEAN recorded = FALSE;
     if (Pages == 0 || Pages > AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES)
         return STATUS_NOT_SUPPORTED;
     AgxwMemoryLock(Adapter);
@@ -1866,7 +2009,20 @@ static NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages)
     else if (pool->Snapshots[0].Pages != 0) {
         if (Pages > pool->Snapshots[0].Pages || pool->Snapshots[1].Pages != pool->Snapshots[0].Pages)
             status = STATUS_NOT_SUPPORTED;
+    } else if (pool->SlotOwnReady && Pages <= AGXW_G17_OWN_PAGES_PER_SLOT) {
+        /* U1a mode 1: the slots are published in their own chunks; no pool
+         * page is taken. */
+        for (UINT slot = 0; slot < 2; slot++) {
+            pool->Snapshots[slot].OwnChunks = TRUE;
+            pool->Snapshots[slot].First = 0;
+            pool->Snapshots[slot].Pages = Pages;
+        }
+        pool->SlotRecord.applied = AGXW_J813_SNAPSHOT_SLOT_OWN_WC;
     } else {
+        /* Mode 0, the released path. Mode 1's chunks too small for this
+         * reservation (another mode size): recorded, and they stay unused. */
+        if (pool->SlotOwnReady)
+            pool->SlotRecord.status = (int32_t)STATUS_BUFFER_TOO_SMALL;
         ULONG first = RtlFindClearBitsAndSet(&pool->Used, Pages, 0);
         ULONG second = first == MAXULONG ? MAXULONG : RtlFindClearBitsAndSet(&pool->Used, Pages, 0);
         if (second == MAXULONG) {
@@ -1879,7 +2035,17 @@ static NTSTATUS AgxwStandardSnapshotsReserve(PAGXW_ADAPTER Adapter, ULONG Pages)
             pool->Leased += 2 * Pages;
         }
     }
+    if (NT_SUCCESS(status) && !pool->SlotRecorded && pool->Snapshots[0].Pages != 0) {
+        pool->SlotRecorded = TRUE;
+        pool->SlotRecord.slot_pages = pool->Snapshots[0].Pages;
+        record = pool->SlotRecord;
+        recorded = TRUE;
+    }
     AgxwMemoryUnlock(Adapter);
+    /* The first reservation makes applied final: that record gets one key
+     * flush (it is what a boot after a bugcheck must find). */
+    if (recorded)
+        AgxwStandardSnapshotSlotRecordWrite(Adapter, &record, TRUE);
     return status;
 }
 
@@ -12896,7 +13062,8 @@ BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE Handle)
 #define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3u
 /* Length bytes of Allocation (CPU-ready at Aperture) into Snapshot's pages,
  * then a full barrier: every byte is in the slot before anything can name it
- * to the DCP. The slots are MmNonCached. DeviceLock held.
+ * to the DCP. The slots are MmNonCached (mode 0) or, with U1a's mode 1, their
+ * own write-combined chunks; a DSB SY completes every store. DeviceLock held.
  * U1b (0.20.3.0): the source is mapped ONCE for the whole refill, through the
  * pool's MDL, and copied in pieces that end at every 16 KiB slot page (pool
  * pages are VA-contiguous only inside a chunk, and a slot may start
@@ -12921,13 +13088,13 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
         for (SIZE_T at = 0; at < Length; ) {
             SIZE_T piece = NTASI_AGX_BO_UAT_PAGE_SIZE - at % NTASI_AGX_BO_UAT_PAGE_SIZE;
             if (piece > Length - at) piece = Length - at;
-            RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + at / NTASI_AGX_BO_UAT_PAGE_SIZE] +
+            RtlCopyMemory((PUCHAR)AgxwStandardSlotCpu(pool, snapshot, at / NTASI_AGX_BO_UAT_PAGE_SIZE) +
                               at % NTASI_AGX_BO_UAT_PAGE_SIZE,
                           whole.Bytes + at, piece);
             at += piece;
         }
         AgxwCddUnmapSpan(NULL, &whole);
-        KeMemoryBarrier();
+        _DataSynchronizationBarrier(); /* U1a: DSB SY, not DMB: every slot store is complete */
         return STATUS_SUCCESS;
     }
     if (status != STATUS_INSUFFICIENT_RESOURCES)
@@ -12948,13 +13115,13 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
             SIZE_T offset = at % NTASI_AGX_BO_UAT_PAGE_SIZE;
             SIZE_T n = NTASI_AGX_BO_UAT_PAGE_SIZE - offset;
             if (n > span.ByteCount - used) n = span.ByteCount - used;
-            RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + index] + offset, span.Bytes + used, n);
+            RtlCopyMemory((PUCHAR)AgxwStandardSlotCpu(pool, snapshot, index) + offset, span.Bytes + used, n);
             used += n;
         }
         done += span.ByteCount;
         AgxwCddUnmapSpan(&storage, &span);
     }
-    KeMemoryBarrier();
+    _DataSynchronizationBarrier(); /* U1a: DSB SY, not DMB: every slot store is complete */
     return STATUS_SUCCESS;
 }
 
@@ -12990,7 +13157,7 @@ static NTSTATUS AgxwStandardSnapshotAcquireLocked(PAGXW_ADAPTER Adapter,
     RtlZeroMemory(References, pages * sizeof(*References));
     for (SIZE_T i = 0; i < pages; i++) {
         snapshot->Retained[i] = 1;
-        References[i].PhysicalAddress = pool->Physical[snapshot->First + i];
+        References[i].PhysicalAddress = AgxwStandardSlotPhysical(pool, snapshot, i);
         References[i].Allocation = Allocation;
         References[i].Generation = snapshot->Generation;
         References[i].AperturePage = i;
@@ -13035,7 +13202,7 @@ NTSTATUS AgxwStandardSnapshotSlotPages(PAGXW_ADAPTER Adapter, SIZE_T Length, ULO
         return STATUS_DEVICE_BUSY;
     }
     for (SIZE_T i = 0; i < pages; i++)
-        Pages[i] = pool->Physical[snapshot->First + i];
+        Pages[i] = AgxwStandardSlotPhysical(pool, snapshot, i);
     snapshot->DisplayMapped = TRUE;
     AgxwMemoryUnlock(Adapter);
     *Count = pages;
@@ -14402,7 +14569,7 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(
                         reference->Generation != snapshot->Generation ||
                         reference->AperturePage >= snapshot->Pages || snapshot->References <= 0 ||
                         snapshot->Retained[reference->AperturePage] != 1 ||
-                        reference->PhysicalAddress != pool->Physical[snapshot->First + reference->AperturePage])
+                        reference->PhysicalAddress != AgxwStandardSlotPhysical(pool, snapshot, reference->AperturePage))
                         continue;
                     snapshot->Retained[reference->AperturePage] = 0;
                     if (--snapshot->References == 0) {
