@@ -227,7 +227,7 @@ static void model_page(PFN_NUMBER pfn,unsigned char*out){
   if(lo<hi)memcpy(out+(lo-at),model_owner[i].bytes+(lo-b),(size_t)(hi-lo));}}
 static int mm_maps,mm_unmaps,mm_live,mm_refused,mm_refuse_above,mm_last_mode=-1,mm_last_cache=-1;static unsigned mm_last_bug=~0u,mm_last_prio;static size_t mm_max_pages;
 static struct {void*p;PMDL m;} mm_map[16];
-#define MM_LOG 64
+#define MM_LOG 1024 /* a refused piece's 256 span maps and more fit */
 static int mm_calls,mm_refuse_nth,mm_logged;
 static struct {size_t first,pages;short size;bool made;int mode,cache;unsigned bug,prio;} mm_log[MM_LOG];
 static void*MmMapLockedPagesSpecifyCache(PMDL m,int mode,int cache,void*base,unsigned bug,unsigned prio){
