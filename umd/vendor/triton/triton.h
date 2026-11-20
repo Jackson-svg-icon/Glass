@@ -350,6 +350,9 @@ typedef struct TRITON_RESOURCE {
      * Honeykrisp's imported texture is a borrowed view, so release that view
      * first and then deallocate the outer runtime resource exactly once. */
     BOOL                   DeallocateByRuntimeResource;
+    /* First-draw log only: CreateResource had pPrimaryDesc. A property of the
+     * runtime's handle, so RotateResourceIdentities does not move it. */
+    BOOL                   CreatedAsPrimary;
 
     /* Head of the intrusive list of live views wrapping this resource. */
     TRITON_VIEWLINK       *pViewList;

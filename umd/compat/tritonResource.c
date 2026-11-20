@@ -1863,6 +1863,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
         return;
     }
     memset(r, 0, sizeof(*r));
+    r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL;
     r->hRTResource = hRTResource;
     r->Format = pArgs->Format;
     r->MipLevels = pArgs->MipLevels;
@@ -1905,6 +1906,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
              * Only a resource that actually reaches the panel needs the alias. */
             TR_LOG("CreateResource: aliased path declined; ordinary create");
             memset(r, 0, sizeof(*r));
+            r->CreatedAsPrimary = pArgs->pPrimaryDesc != NULL;
             r->hRTResource = hRTResource;
             r->Format = pArgs->Format;
             r->MipLevels = pArgs->MipLevels;

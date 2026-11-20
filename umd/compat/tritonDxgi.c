@@ -511,27 +511,73 @@ static void tritonPresentProbeContent(PTRITON_DEVICE pD, PTRITON_RESOURCE src)
 }
 #endif
 
-/* First-draw log: the first three presents of this process, either path. */
-static void
-tritonFdLogPresent(const char *path, PTRITON_RESOURCE r, HRESULT hr)
-{
-    static LONG count;
-    LONG n = InterlockedIncrement(&count);
+/* First-draw log: where a present left our code. FD_P_CALLBACK means the
+ * runtime's present callback was called and hr is its result; every other
+ * value is an early return of ours, before the kernel is asked. */
+enum {
+    FD_P_ARGS = 1,
+    FD_P_NO_CONTEXT,
+    FD_P_NO_CALLBACK,
+    FD_P_NO_ALLOCATION,
+    FD_P_CPU_COPY,
+    FD_P_PUBLISH_DIRECT,
+    FD_P_FLUSH_WAIT,
+    FD_P_MPO_SOURCE,
+    FD_P_CALLBACK
+};
 
-    if (n <= 3)
-        tritonFdLog("present %ld (%s): allocation=%u %ux%u direct=%u "
-                    "hr=0x%08lx", n, path, r ? (unsigned)r->hKMAllocation : 0u,
-                    r ? (unsigned)r->Width : 0u, r ? (unsigned)r->Height : 0u,
-                    r && r->IsLinearScanout ? 1u : 0u, (unsigned long)hr);
+static const char *const fd_p_names[] = {
+    "?", "args", "no-kernel-context", "no-present-callback",
+    "no-source-allocation", "cpu-copy", "publish-direct", "flush-wait",
+    "mpo-source", "callback"
+};
+
+/* The first three presents of this process and the first failure of each
+ * kind: entry, DXGI flags, source and destination, the source's creation
+ * shape, and where it left our code. */
+static void
+tritonFdLogPresent(const char *entry, UINT flags, PTRITON_RESOURCE src,
+                   PTRITON_RESOURCE dst, int stage, HRESULT hr)
+{
+    static LONG count, failed_kinds;
+    LONG n = InterlockedIncrement(&count);
+    BOOL first_kind = FALSE;
+
+    if (stage < 0 || stage > FD_P_CALLBACK)
+        stage = 0;
+    if (FAILED(hr)) {
+        LONG bit = 1L << stage;
+        first_kind = (InterlockedOr(&failed_kinds, bit) & bit) == 0;
+    }
+    if (n > 3 && !first_kind)
+        return;
+    tritonFdLog("present %ld %s flags=0x%08x src=%u %ux%u fmt=%u bind=0x%x "
+                "misc=0x%x primary=%u shared=%u presentable=%u cpucopy=%u "
+                "direct=%u size=%llu dst=%u %ux%u %s=%s hr=0x%08lx",
+                n, entry, flags, src ? (unsigned)src->hKMAllocation : 0u,
+                src ? (unsigned)src->Width : 0u, src ? (unsigned)src->Height : 0u,
+                src ? (unsigned)src->Format : 0u, src ? src->BindFlags : 0u,
+                src ? src->MiscFlags : 0u,
+                src && src->CreatedAsPrimary ? 1u : 0u,
+                src && src->IsShared ? 1u : 0u,
+                src && src->IsPresentable ? 1u : 0u,
+                src && src->UsesCpuPresentCopy ? 1u : 0u,
+                src && src->IsLinearScanout ? 1u : 0u,
+                src ? (unsigned long long)src->PresentAllocationSize : 0ull,
+                dst ? (unsigned)dst->hKMAllocation : 0u,
+                dst ? (unsigned)dst->Width : 0u, dst ? (unsigned)dst->Height : 0u,
+                stage == FD_P_CALLBACK ? "path" : "early", fd_p_names[stage],
+                (unsigned long)hr);
 }
 
 static HRESULT
 tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
-                       PTRITON_RESOURCE dst, void *context)
+                       PTRITON_RESOURCE dst, void *context, int *stage)
 {
     DXGIDDICB_PRESENT cb;
     HRESULT hr;
 
+    *stage = FD_P_ARGS;
     if (pD == NULL || src == NULL)
         return E_INVALIDARG;
     InterlockedIncrement(&pD->presentInFlight);
@@ -539,6 +585,9 @@ tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
         tritonPresentEnsureKernelContext(pD);
     if (pD->hKMContext == NULL || pD->pfnPresentCb == NULL ||
         src->hKMAllocation == 0) {
+        *stage = pD->hKMContext == NULL ? FD_P_NO_CONTEXT :
+                 pD->pfnPresentCb == NULL ? FD_P_NO_CALLBACK :
+                 FD_P_NO_ALLOCATION;
         InterlockedDecrement(&pD->presentInFlight);
         TR_LOG("Present refused: no aliasing D3DKMT allocation");
         return DXGI_ERROR_UNSUPPORTED;
@@ -548,19 +597,24 @@ tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
     tritonPresentProbeContent(pD, src);
 #endif
 
+    *stage = FD_P_CPU_COPY;
     hr = tritonCopyPresentToRuntimeAllocation(pD, src);
     if (FAILED(hr)) {
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
-    if (src->IsLinearScanout)
+    if (src->IsLinearScanout) {
+        *stage = FD_P_PUBLISH_DIRECT;
         hr = tritonPresentPublishDirect(pD);
-    else
+    } else {
+        *stage = FD_P_FLUSH_WAIT;
         hr = tritonPresentFlushAndWait(pD);
+    }
     if (FAILED(hr)) {
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
+    *stage = FD_P_CALLBACK;
     memset(&cb, 0, sizeof(cb));
     cb.hSrcAllocation = src->hKMAllocation;
     cb.hDstAllocation = dst ? dst->hKMAllocation : 0;
@@ -581,11 +635,13 @@ tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
 
 static HRESULT
 tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
-                    PTRITON_RESOURCE dst, void *context)
+                    PTRITON_RESOURCE dst, void *context, const char *entry,
+                    UINT flags)
 {
-    HRESULT hr = tritonSubmitPresentNow(pD, src, dst, context);
+    int stage = 0;
+    HRESULT hr = tritonSubmitPresentNow(pD, src, dst, context, &stage);
 
-    tritonFdLogPresent("PresentCb", src, hr);
+    tritonFdLogPresent(entry, flags, src, dst, stage, hr);
     return hr;
 }
 
@@ -601,7 +657,7 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *args)
         (PTRITON_DEVICE)(uintptr_t)args->hDevice,
         (PTRITON_RESOURCE)(uintptr_t)args->hSurfaceToPresent,
         (PTRITON_RESOURCE)(uintptr_t)args->hDstResource,
-        args->pDXGIContext);
+        args->pDXGIContext, "Present", args->Flags.Value);
 }
 
 static HRESULT APIENTRY
@@ -928,7 +984,7 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *args)
         (PTRITON_DEVICE)(uintptr_t)args->hDevice,
         (PTRITON_RESOURCE)(uintptr_t)args->phSurfacesToPresent[0].hSurface,
         (PTRITON_RESOURCE)(uintptr_t)args->hDstResource,
-        args->pDXGIContext);
+        args->pDXGIContext, "Present1", args->Flags.Value);
 }
 
 static HRESULT APIENTRY
@@ -1118,35 +1174,42 @@ tritonMpoRectMatchesResource(const RECT *rect, PTRITON_RESOURCE resource)
 
 static HRESULT
 tritonSubmitMpoNow(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
-                   UINT subresource, BOOL enabled, void *context)
+                   UINT subresource, BOOL enabled, void *context, int *stage)
 {
     DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY cb;
     HRESULT hr = S_OK;
 
+    *stage = FD_P_ARGS;
     if (pD == NULL)
         return E_INVALIDARG;
     InterlockedIncrement(&pD->presentInFlight);
     if (pD->hKMContext == NULL)
         tritonPresentEnsureKernelContext(pD);
     if (pD->hKMContext == NULL || pD->pfnPresentMpoCb == NULL) {
+        *stage = pD->hKMContext == NULL ? FD_P_NO_CONTEXT : FD_P_NO_CALLBACK;
         hr = DXGI_ERROR_UNSUPPORTED;
         goto Done;
     }
     if (enabled) {
         if (resource == NULL || !resource->IsLinearScanout ||
             resource->hKMAllocation == 0 || subresource != 0u) {
+            *stage = FD_P_MPO_SOURCE;
             hr = E_INVALIDARG;
             goto Done;
         }
 #if AGX_GPU_DIAG >= 2
         tritonPresentProbeContent(pD, resource);
 #endif
+        *stage = FD_P_CPU_COPY;
         hr = tritonCopyPresentToRuntimeAllocation(pD, resource);
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr)) {
+            *stage = FD_P_PUBLISH_DIRECT;
             hr = tritonPresentPublishDirect(pD);
+        }
         if (FAILED(hr))
             goto Done;
     }
+    *stage = FD_P_CALLBACK;
     memset(&cb, 0, sizeof(cb));
     cb.pDXGIContext = context;
     cb.hContext = pD->hKMContext;
@@ -1177,11 +1240,12 @@ static HRESULT
 tritonSubmitMpo(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
                 UINT subresource, BOOL enabled, void *context)
 {
+    int stage = 0;
     HRESULT hr = tritonSubmitMpoNow(pD, resource, subresource, enabled,
-                                    context);
+                                    context, &stage);
 
-    tritonFdLogPresent(enabled ? "PresentMpoCb" : "PresentMpoCb off",
-                       enabled ? resource : NULL, hr);
+    tritonFdLogPresent(enabled ? "PresentMpo" : "PresentMpo-off", 0u,
+                       enabled ? resource : NULL, NULL, stage, hr);
     return hr;
 }
 

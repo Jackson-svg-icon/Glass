@@ -4,15 +4,63 @@
  */
 
 #include "tritonPresent.h"
+#include "tritonFirstDraw.h"
 #include "tritonKif.h"
 #include "triton_log.h"
 #include "agxw_contract.h"
 
+/* The USC window base the Vulkan driver gives its own VA-interlock context on
+ * a G17 adapter: dev->shader_base, chosen from the chip identity
+ * (Mesa agx_device.c, AGX_M5_SHADER_BASE / AGX_G17P_USC_WINDOW_BASE). The
+ * J813 kernel profile admits only a 4 GiB aligned window from its driver base
+ * up and outside the driver range (core/agxw_profile.c,
+ * agxw_profile_context_private_validate); AGXW_VM_USER_START is refused there
+ * (trace detail 11, boot 166). */
+#define TRITON_G17_USC_EXEC_BASE UINT64_C(0x10000000000)
+
+/* usc_exec_base for the present context, from the kernel's own adapter
+ * identity, asked the way the Vulkan driver's bridge asks it (the adapter's
+ * QueryAdapterInfoCb with struct agxw_adapter_identity). G17 -> the window
+ * above; anything else, or no usable answer -> AGXW_VM_USER_START (G14). */
+static uint64_t
+tritonPresentUscBase(PTRITON_DEVICE pD)
+{
+    static LONG logged;
+    struct agxw_adapter_identity identity;
+    D3DDDICB_QUERYADAPTERINFO query;
+    HRESULT hr = E_FAIL;
+    BOOL valid;
+
+    memset(&identity, 0, sizeof(identity));
+    memset(&query, 0, sizeof(query));
+    query.pPrivateDriverData = &identity;
+    query.PrivateDriverDataSize = sizeof(identity);
+    if (pD->pAdapter != NULL && pD->pAdapter->query_adapter_info != NULL &&
+        pD->pAdapter->hRTAdapter.handle != NULL)
+        hr = pD->pAdapter->query_adapter_info(pD->pAdapter->hRTAdapter.handle,
+                                              &query);
+    valid = SUCCEEDED(hr) && identity.magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
+            identity.version == AGXW_ADAPTER_IDENTITY_VERSION &&
+            identity.struct_size == sizeof(identity);
+    if (InterlockedIncrement(&logged) <= 3)
+        tritonFdLog("present-context: identity hr=0x%08lx valid=%u "
+                    "chip=0x%04x G%u%c rev=0x%02x", (unsigned long)hr,
+                    valid ? 1u : 0u, identity.chip_id, identity.gpu_generation,
+                    identity.gpu_variant >= 0x20u &&
+                            identity.gpu_variant < 0x7fu
+                        ? (char)identity.gpu_variant : '?',
+                    identity.gpu_revision);
+    return valid && identity.gpu_generation == 17u ? TRITON_G17_USC_EXEC_BASE
+                                                   : AGXW_VM_USER_START;
+}
+
 void
 tritonPresentEnsureKernelContext(PTRITON_DEVICE pD)
 {
+    static LONG attempts;
     D3DDDICB_CREATECONTEXTVIRTUAL cc;
     struct agxw_context_private private_data;
+    HRESULT hr;
 
     if (pD == NULL || pD->hKMContext != NULL)
         return;                         /* idempotent */
@@ -32,7 +80,7 @@ tritonPresentEnsureKernelContext(PTRITON_DEVICE pD)
         private_data.struct_size = sizeof(private_data);
         private_data.priority = AGXW_PRIORITY_MEDIUM;
         private_data.flags = AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK;
-        private_data.usc_exec_base = AGXW_VM_USER_START;
+        private_data.usc_exec_base = tritonPresentUscBase(pD);
         /* Present itself has no AGX command queue.  A VM-only virtual context
          * supplies the scheduler HCONTEXT without allocating another firmware
          * WorkQueue or pretending the empty flip packet executes GPU work. */
@@ -41,8 +89,14 @@ tritonPresentEnsureKernelContext(PTRITON_DEVICE pD)
         cc.pPrivateDriverData = &private_data;
         cc.PrivateDriverDataSize = sizeof(private_data);
 
-        if (SUCCEEDED(pD->KTCallbacks.pfnCreateContextVirtualCb(
-                          pD->hRTDevice.handle, &cc))) {
+        hr = pD->KTCallbacks.pfnCreateContextVirtualCb(pD->hRTDevice.handle,
+                                                       &cc);
+        if (InterlockedIncrement(&attempts) <= 3 || SUCCEEDED(hr))
+            tritonFdLog("present-context: create usc_exec_base=0x%llx hr=0x%08lx "
+                        "%s hContext=%p", (unsigned long long)private_data.usc_exec_base,
+                        (unsigned long)hr, SUCCEEDED(hr) ? "created" : "REFUSED",
+                        SUCCEEDED(hr) ? (void *)cc.hContext : NULL);
+        if (SUCCEEDED(hr)) {
             pD->hKMContext = cc.hContext;
             TR_LOG("present: VM-only kernel context created lazily (node 0)");
         } else {
