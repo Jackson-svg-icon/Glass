@@ -23,6 +23,8 @@ static INIT_ONCE g_fd_once = INIT_ONCE_STATIC_INIT;
 static LONG g_fd_status = ERROR_SUCCESS; /* first failing registry call */
 static const char *g_fd_step = "none";   /* which call it was */
 static DWORD g_fd_magic;                 /* AgxwFirstDrawUmd, 0 if absent */
+static DWORD g_fd_present;               /* AgxwFirstDrawPresent, 0 if absent */
+static LONG g_fd_present_status = ERROR_FILE_NOT_FOUND;
 static WCHAR g_fd_log[MAX_PATH];         /* AgxwFirstDrawLog, empty = silent */
 static LONG g_fd_lines;
 static LONG g_fd_env_set;
@@ -67,6 +69,12 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
         if (RegGetValueW(key, NULL, L"AgxwFirstDrawLog", RRF_RT_REG_SZ, NULL,
                          g_fd_log, &size) != ERROR_SUCCESS)
             g_fd_log[0] = L'\0';
+        size = sizeof(g_fd_present);
+        g_fd_present_status = RegGetValueW(key, NULL, L"AgxwFirstDrawPresent",
+                                           RRF_RT_REG_DWORD, NULL,
+                                           &g_fd_present, &size);
+        if (g_fd_present_status != ERROR_SUCCESS)
+            g_fd_present = 0u;
         g_fd_step = "read AgxwFirstDrawUmd";
         size = sizeof(g_fd_magic);
         status = RegGetValueW(key, NULL, L"AgxwFirstDrawUmd", RRF_RT_REG_DWORD,
@@ -363,6 +371,21 @@ tritonFirstDrawGate(void)
                 "%s set win32=1 crt=1", TRITON_FD_MAGIC, FD_ENV);
     tritonFdSetEars();
     return 2;
+}
+
+/* The present switch. Default LOOK ONLY: the kernel's present path for a user
+ * context does not exist yet (a flip that passed DxgkDdiPresent would reach
+ * SubmitCommandVirtual's argument check and a scheduler-owned packet's
+ * error is bugcheck 0x119), so only the exact value turns the real path on.
+ * A failed read, a wrong type or any other value is look-only. */
+int
+tritonFdPresentReal(void)
+{
+    InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
+    FD_FIRST_CALL("present: mode %s, AgxwFirstDrawPresent 0x%08lx (read "
+                  "status %ld)", g_fd_present == TRITON_FD_MAGIC ? "REAL" :
+                  "look-only", g_fd_present, g_fd_present_status);
+    return g_fd_present == TRITON_FD_MAGIC;
 }
 
 void

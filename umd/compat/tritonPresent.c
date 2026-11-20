@@ -55,6 +55,16 @@ tritonPresentUscBase(PTRITON_DEVICE pD)
 }
 
 void
+tritonPresentLookIdentity(PTRITON_DEVICE pD)
+{
+    static LONG once;
+
+    if (pD != NULL && InterlockedExchange(&once, 1) == 0)
+        tritonFdLog("present-context (look-only): base would be 0x%llx",
+                    (unsigned long long)tritonPresentUscBase(pD));
+}
+
+void
 tritonPresentEnsureKernelContext(PTRITON_DEVICE pD)
 {
     static LONG attempts;

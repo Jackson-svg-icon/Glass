@@ -44,6 +44,10 @@ extern "C" {
  * missing kernel context degrades presentation rather than breaking the
  * device. */
 void tritonPresentEnsureKernelContext(PTRITON_DEVICE pD);
+/* First draw, LOOK ONLY: run and log the adapter-identity query once per
+ * process (the same query the Vulkan driver's bridge makes per device);
+ * creates nothing. */
+void tritonPresentLookIdentity(PTRITON_DEVICE pD);
 
 /* Deliberately absent, and the absence is the substitution:
  *

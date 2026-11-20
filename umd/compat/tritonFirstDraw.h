@@ -32,6 +32,15 @@ struct TRITON_DEVICE;
 int tritonFirstDrawGate(void);
 void tritonFdLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void tritonFdLogStack(const char *who);
+/* Nonzero only when the driver key has AgxwFirstDrawPresent (REG_DWORD) =
+ * TRITON_FD_MAGIC: the real present path. Otherwise LOOK ONLY. */
+int tritonFdPresentReal(void);
+/* Call map: log once per call site (the first call only). */
+#define FD_FIRST_CALL(...) do {                               \
+        static LONG _fd_first_call;                           \
+        if (InterlockedExchange(&_fd_first_call, 1) == 0)     \
+            tritonFdLog(__VA_ARGS__);                         \
+    } while (0)
 HRESULT tritonFdRunBackend(HRESULT (*fn)(void *), void *ctx,
                            struct TRITON_DEVICE *handoff);
 

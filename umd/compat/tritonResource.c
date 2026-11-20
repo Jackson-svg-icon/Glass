@@ -1844,11 +1844,11 @@ tritonResourceNeedsExternalMemory(const D3D11DDIARG_CREATERESOURCE *a)
            a->pPrimaryDesc != NULL;
 }
 
-void APIENTRY
-tritonCreateResource(D3D10DDI_HDEVICE hDevice,
-                     const D3D11DDIARG_CREATERESOURCE *pArgs,
-                     D3D10DDI_HRESOURCE hResource,
-                     D3D10DDI_HRTRESOURCE hRTResource)
+static void
+tritonCreateResourceNow(D3D10DDI_HDEVICE hDevice,
+                        const D3D11DDIARG_CREATERESOURCE *pArgs,
+                        D3D10DDI_HRESOURCE hResource,
+                        D3D10DDI_HRTRESOURCE hRTResource)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
@@ -2080,11 +2080,11 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
     tritonResourceReleaseDevice(pD, r);
 }
 
-void APIENTRY
-tritonOpenResource(D3D10DDI_HDEVICE hDevice,
-                   const D3D10DDIARG_OPENRESOURCE *pArgs,
-                   D3D10DDI_HRESOURCE hResource,
-                   D3D10DDI_HRTRESOURCE hRTResource)
+static void
+tritonOpenResourceNow(D3D10DDI_HDEVICE hDevice,
+                      const D3D10DDIARG_OPENRESOURCE *pArgs,
+                      D3D10DDI_HRESOURCE hResource,
+                      D3D10DDI_HRTRESOURCE hRTResource)
 {
     TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
@@ -2703,3 +2703,66 @@ void APIENTRY tritonReleaseResource(D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE r, HA
 {
     TRITON_DDI_GUARD(d.pDrvPrivate, return);
     TRITON_DDI_PROGRESS(); (void)d; (void)r; (void)h; }
+
+/* First-draw call map: the first 32 resource creations and the first 16
+ * opens of this process, one line each, after the DDI has run. */
+void APIENTRY
+tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+                     const D3D11DDIARG_CREATERESOURCE *pArgs,
+                     D3D10DDI_HRESOURCE hResource,
+                     D3D10DDI_HRTRESOURCE hRTResource)
+{
+    static LONG count;
+    const TRITON_RESOURCE *r = (const TRITON_RESOURCE *)hResource.pDrvPrivate;
+    const D3D10DDI_MIPINFO *mip;
+    const DXGI_DDI_PRIMARY_DESC *primary;
+    LONG n;
+
+    tritonCreateResourceNow(hDevice, pArgs, hResource, hRTResource);
+    n = InterlockedIncrement(&count);
+    if (n > 32 || pArgs == NULL)
+        return;
+    mip = pArgs->pMipInfoList;
+    primary = pArgs->pPrimaryDesc;
+    tritonFdLog("resource %ld create %ux%u mips=%u array=%u fmt=%u bind=0x%x "
+                "misc=0x%x usage=%u cpu=0x%x samples=%u primary=%u source=%u "
+                "mode=%ux%u -> made=%u shared=%u allocation=%u",
+                n, mip ? (unsigned)mip[0].TexelWidth : 0u,
+                mip ? (unsigned)mip[0].TexelHeight : 0u,
+                (unsigned)pArgs->MipLevels, (unsigned)pArgs->ArraySize,
+                (unsigned)pArgs->Format, (unsigned)pArgs->BindFlags,
+                (unsigned)pArgs->MiscFlags, (unsigned)pArgs->Usage,
+                (unsigned)pArgs->MapFlags, (unsigned)pArgs->SampleDesc.Count,
+                primary ? 1u : 0u,
+                primary ? (unsigned)primary->VidPnSourceId : 0u,
+                primary ? (unsigned)primary->ModeDesc.Width : 0u,
+                primary ? (unsigned)primary->ModeDesc.Height : 0u,
+                r && r->pResource ? 1u : 0u, r && r->IsShared ? 1u : 0u,
+                r ? (unsigned)r->hKMAllocation : 0u);
+}
+
+void APIENTRY
+tritonOpenResource(D3D10DDI_HDEVICE hDevice,
+                   const D3D10DDIARG_OPENRESOURCE *pArgs,
+                   D3D10DDI_HRESOURCE hResource,
+                   D3D10DDI_HRTRESOURCE hRTResource)
+{
+    static LONG count;
+    const TRITON_RESOURCE *r = (const TRITON_RESOURCE *)hResource.pDrvPrivate;
+    LONG n;
+
+    tritonOpenResourceNow(hDevice, pArgs, hResource, hRTResource);
+    n = InterlockedIncrement(&count);
+    if (n > 16 || pArgs == NULL)
+        return;
+    tritonFdLog("resource %ld open allocations=%u first=%u -> %ux%u fmt=%u "
+                "bind=0x%x misc=0x%x made=%u shared=%u allocation=%u",
+                n, (unsigned)pArgs->NumAllocations,
+                pArgs->NumAllocations != 0u && pArgs->pOpenAllocationInfo != NULL
+                    ? (unsigned)pArgs->pOpenAllocationInfo[0].hAllocation : 0u,
+                r ? (unsigned)r->Width : 0u, r ? (unsigned)r->Height : 0u,
+                r ? (unsigned)r->Format : 0u, r ? r->BindFlags : 0u,
+                r ? r->MiscFlags : 0u, r && r->pResource ? 1u : 0u,
+                r && r->IsShared ? 1u : 0u,
+                r ? (unsigned)r->hKMAllocation : 0u);
+}
