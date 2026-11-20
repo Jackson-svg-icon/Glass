@@ -266,6 +266,49 @@ static void test_flip_decisions(void)
               agxw_display_park_decide(0u, 7u, 1000 + bound, 7u, 2000, &deadline) ==
                       AGXW_DISPLAY_PARK_NEW &&
                   deadline == 2000 + bound);
+
+    /* Part 3 R1: every cause held back while a non-snapshot surface is cached. */
+    {
+        static const struct {
+            uint32_t cause;
+            const char *name;
+        } causes[] = {
+            {AGXW_DISPLAY_CWRC_NEVER_WRITTEN, "never written"},
+            {AGXW_DISPLAY_CWRC_SIZE_MISMATCH, "size mismatch"},
+            {AGXW_DISPLAY_CWRC_EXPIRED, "expired park"},
+            {AGXW_DISPLAY_CWRC_QUARANTINED, "quarantined"},
+            {AGXW_DISPLAY_CWRC_CPU_WRITE_FAILED, "failed CPU write"},
+            {AGXW_DISPLAY_CWRC_NOT_SCANNABLE, "L2 not scannable"},
+        };
+        char name[160];
+        unsigned i;
+
+        for (i = 0; i < sizeof(causes) / sizeof(causes[0]); i++) {
+            snprintf(name, sizeof(name),
+                     "R1: %s, only snapshot slots cached: completes retained", causes[i].name);
+            flip_case(name, agxw_display_retained_allowed(causes[i].cause, 0) != 0);
+            snprintf(name, sizeof(name),
+                     "R1: %s, a direct surface cached: dropped", causes[i].name);
+            flip_case(name, agxw_display_retained_allowed(causes[i].cause, 1) == 0);
+        }
+        flip_case("R1: no cause: never a retained completion",
+                  agxw_display_retained_allowed(AGXW_DISPLAY_CWRC_NONE, 0) == 0 &&
+                      agxw_display_retained_allowed(AGXW_DISPLAY_CWRC_NONE, 1) == 0);
+    }
+
+    /* Part 3 R2: the tail requeues a park whose wake may have been lost. */
+    flip_case("R2: the timer fired while the pass ran: requeue",
+              agxw_display_park_tail_requeue(1, 1u, 1000 + bound, 1000 + bound / 2, 1) != 0);
+    flip_case("R2: the deadline passed (no timer seen): requeue",
+              agxw_display_park_tail_requeue(1, 2u, 1000 + bound, 1000 + bound + 1, 0) != 0);
+    flip_case("R2: exactly at the deadline: requeue",
+              agxw_display_park_tail_requeue(1, 1u, 1000 + bound, 1000 + bound, 0) != 0);
+    flip_case("R2: a park neither fired nor due: no requeue (the timer wakes it)",
+              agxw_display_park_tail_requeue(1, 1u, 1000 + bound, 1000 + bound - 1, 0) == 0);
+    flip_case("R2: no park: no requeue, even with a stale timer state or deadline",
+              agxw_display_park_tail_requeue(1, 0u, 0, 1000 + bound, 1) == 0);
+    flip_case("R2: not live (stop, keep, Remove): no requeue, even when due",
+              agxw_display_park_tail_requeue(0, 1u, 1000 + bound, 1000 + bound + 1, 1) == 0);
     check(g_flip_failed == 0, "flip worker decision cases");
 }
 

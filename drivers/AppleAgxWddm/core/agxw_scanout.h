@@ -167,6 +167,18 @@ uint32_t agxw_display_park_decide(uint32_t parked_cause, uint64_t parked_generat
                                   int64_t parked_deadline, uint64_t generation, int64_t now,
                                   int64_t *deadline_out);
 
+/* FAILURE-MODES-user-present-path-2.md part 3, R1: nonzero when a flip whose
+ * decision is FLIP_RETAIN with `cause` may complete with the retained picture;
+ * zero means the drop (today's behaviour). direct_surface_cached: a cached
+ * surface other than a pool snapshot slot is in use. */
+int agxw_display_retained_allowed(uint32_t cause, int direct_surface_cached);
+/* R2: nonzero when the worker's tail, after it cleared WorkQueued, must queue
+ * another pass for the park (cause nonzero): its timer fired during the pass
+ * (a wake the queue's compare-and-swap may have lost) or its deadline passed.
+ * Never when the display is not live. */
+int agxw_display_park_tail_requeue(int live, uint32_t parked_cause, int64_t parked_deadline,
+                                   int64_t now, int timer_fired);
+
 #if defined(__cplusplus)
 }
 #endif

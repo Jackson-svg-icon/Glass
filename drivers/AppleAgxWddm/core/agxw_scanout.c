@@ -243,3 +243,23 @@ uint32_t agxw_display_park_decide(uint32_t parked_cause, uint64_t parked_generat
     *deadline_out = parked_deadline;
     return now >= parked_deadline ? AGXW_DISPLAY_PARK_EXPIRED : AGXW_DISPLAY_PARK_WAIT;
 }
+
+int agxw_display_retained_allowed(uint32_t cause, int direct_surface_cached)
+{
+    /* b8fb1a9: only L2 is held back while a direct surface is cached. */
+    if (cause == AGXW_DISPLAY_CWRC_NONE)
+        return 0;
+    return !(cause == AGXW_DISPLAY_CWRC_NOT_SCANNABLE && direct_surface_cached);
+}
+
+int agxw_display_park_tail_requeue(int live, uint32_t parked_cause, int64_t parked_deadline,
+                                   int64_t now, int timer_fired)
+{
+    /* b8fb1a9: the tail never queues a pass for the park itself. */
+    (void)live;
+    (void)parked_cause;
+    (void)parked_deadline;
+    (void)now;
+    (void)timer_fired;
+    return 0;
+}
