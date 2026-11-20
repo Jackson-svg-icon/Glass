@@ -106,6 +106,51 @@ CASES = ['h1-modeset-01', 'h1-modeset-05', 'blt-after-01', 'blt-after-04', 'blt-
          'no-dart-per-present', 'three-buffers', 'byte-exact', 'destroyed-allocation', 'partial-copy']
 
 
+# 0.20.3.0 origin counter: the pinned decoder's own cases. The coordinator's ruling of 2026-11-19: 56 bytes, a header
+# of four u32 (magic 'J13O', version 1, byte count 56, a reserved word written zero) and five u64 counts; the decoder
+# refuses, and names, a reserved word not zero, a byte count other than 56 for version 1 and a version it does not
+# know. Failure modes: a well-formed record misread (dec-accepts); each refusal missing or not naming itself
+# (dec-reserved-nonzero, dec-bytes-not-56, dec-unknown-version); a blob shorter than its byte count read (dec-length).
+ORIGIN_DECODER = build_kmd.R / 'integration/j813-unified-display/decode-refill-origin-v1.py'
+
+
+def origin_blob(version=1, size=56, reserved=0, counts=(3, 4, 7, 0, 2), length=None):
+    import struct
+    b = struct.pack('<4I5Q', 0x4F33314A, version, size, reserved, *counts)
+    return b if length is None else b[:length]
+
+
+def decoder_cases(o):
+    cases = [('dec-accepts', origin_blob(), None),
+             ('dec-reserved-nonzero', origin_blob(reserved=1), 'reserved'),
+             ('dec-bytes-not-56', origin_blob(size=48), 'byte count'),
+             ('dec-unknown-version', origin_blob(version=2), 'version'),
+             ('dec-length', origin_blob(length=48), 'length')]
+    where = o / 'origin-decoder'
+    where.mkdir()
+    out = {}
+    for name, blob, refusal in cases:
+        p = where / (name + '.bin')
+        p.write_bytes(blob)
+        r = subprocess.run([sys.executable, '-I', str(ORIGIN_DECODER), str(p)], capture_output=True, text=True)
+        if refusal is None:
+            try:
+                d = json.loads(r.stdout)
+            except ValueError:
+                d = {}
+            ok = r.returncode == 0 and tuple(d.get(k) for k in ('set_address_copies', 'blt_represent_copies',
+                                                                 'whole_map_copies', 'whole_map_fallbacks',
+                                                                 'flushes')) == (3, 4, 7, 0, 2)
+            what = 'a well-formed 56-byte record decodes to its five counts (3, 4, 7, 0, 2)'
+        else:
+            last = (r.stderr.strip().splitlines() or [''])[-1]
+            ok = r.returncode != 0 and refusal in last
+            what = 'refused, and the refusal names the %s' % refusal
+        out[name] = {'result': 'PASS' if ok else 'FAIL', 'line': '%s %s: %s' % ('PASS' if ok else 'FAIL', name, what),
+                     'returncode': r.returncode, 'stdout': r.stdout[-400:], 'stderr': r.stderr[-400:]}
+    return out
+
+
 def pin(p):
     b = pathlib.Path(p).read_bytes()
     return {'sha256': hashlib.sha256(b).hexdigest(), 'bytes': len(b)}
@@ -149,6 +194,7 @@ def main():
                                                                 'shim.h', 'model-kmd.c', 'dcp-model.c', 'dcp-model.h',
                                                                 'present-e2e.c')]
     inputs += build_kmd.display_cores() + [build_kmd.R / 'drivers/AppleDisplay/tests/AppleDisplayJ813SessionCoreTests.c']
+    inputs += [ORIGIN_DECODER]
     before = {str(p): pin(p) for p in inputs}
     head = subprocess.run(['git', '-C', str(build_kmd.R), 'rev-parse', 'HEAD'], capture_output=True, text=True,
                           env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')).stdout.strip()
@@ -174,9 +220,11 @@ def main():
         killers = sorted(c for c, v in res.items() if v['result'] != 'PASS')
         mutants.append({'name': name, 'killed': bool(killers), 'killed_by': killers})
     runs['mutants'] = mutants
+    decoder = decoder_cases(o)
     same_elsewhere = runs['pre_ruling8']['cases']['non-unified-cookie']['result'] == 'PASS'
     code_ok = all(c['result'] == 'PASS' for c in runs['code']['cases'].values()) and \
-        all(m['killed'] for m in mutants if not m.get('identical_to_code')) and same_elsewhere
+        all(m['killed'] for m in mutants if not m.get('identical_to_code')) and same_elsewhere and \
+        all(c['result'] == 'PASS' for c in decoder.values())
     fails_on_base = sorted(c for c, v in runs['base']['cases'].items() if v['result'] != 'PASS')
     assert all(pin(pathlib.Path(p)) == v for p, v in before.items()), 'an input changed during the run'
     result = {
@@ -187,6 +235,7 @@ def main():
         'cases_failing_before_ruling8': sorted(c for c, v in runs['pre_ruling8']['cases'].items()
                                                if v['result'] != 'PASS'),
         'non_unified_unchanged': same_elsewhere, 'runs': runs, 'inputs': before,
+        'origin_decoder_cases': decoder, 'origin_decoder_sha256': pin(ORIGIN_DECODER)['sha256'],
         'modelled': ['Windows kernel services, work items (run by a pump), DPC requests, DXGK callbacks',
                      'Memory.c: the byte copy into a snapshot slot (fix: FillLocked/SlotPages; base: the '
                      'acquire on a cache miss), allocation views; exact, counted, lock state recorded',
@@ -199,6 +248,7 @@ def main():
                       'fails_on_base': fails_on_base,
                       'fails_before_ruling8': result['cases_failing_before_ruling8'],
                       'non_unified_unchanged': same_elsewhere,
+                      'origin_decoder': [c['line'] for c in decoder.values()],
                       'mutants': {m['name']: ('identical to code' if m.get('identical_to_code') else m['killed_by'])
                                   for m in mutants}}))
     return 0 if code_ok else 1
