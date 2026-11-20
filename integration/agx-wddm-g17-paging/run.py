@@ -77,7 +77,7 @@ MUTANTS = (
      "old": "        if (firstPair) {\n            AgxwG17RenderJournal(",
      "new": "        if (TRUE) {\n            AgxwG17RenderJournal(",
      "cases": ["c2b_storm", "c2b_header_fresh"],
-     "must_fail": ["FAIL c2b_storm: journal ZwFlushKey over the 60 s storm <= 3 (the two first pairs only)"]},
+     "must_fail": ["FAIL c2b_storm: journal ZwFlushKey over the 60 s storm <= 2 (the two first pairs, each once)"]},
     {"name": "m2b-one-mask",
      "what": "success and failure share one mask: a success after a failure of the same type is not new",
      "file": "drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c",
@@ -109,14 +109,13 @@ MUTANTS = (
      "old": "    if (Adapter->Probe.qai_types_requested != requested) {\n",
      "new": "    if (1) {\n",
      "cases": ["qai_harness_reach", "c2b_storm", "c2c_latch", "c2c_failure_bound"],
-     "must_fail": ["FAIL c2b_storm: probe writes over the 60 s storm <= the latch's 2 + one a second while type 25 "
-                   "fails"]},
+     "must_fail": ["FAIL c2b_storm: probe writes over the 60 s storm <= 3 (the latch's bits only)"]},
     {"name": "m2c-unbounded-failure",
      "what": "the once-a-second bound on a failing query's probe write removed",
      "file": "drivers/AppleAgxWddm/km/AppleAgxWddmG17Render.c",
      "old": "    if (!FirstPair && last != 0u && now - last < 10000000u)\n        return FALSE;\n",
      "new": "    if (0)\n        return FALSE;\n",
-     "cases": ["c2b_storm", "c2c_failure_bound"],
+     "cases": ["c2c_failure_bound"],
      "must_fail": ["FAIL c2c_failure_bound: 100 failing queries over 10 s write the probe record <= 11 times"]},
 )
 

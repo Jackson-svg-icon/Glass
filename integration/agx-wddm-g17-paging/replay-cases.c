@@ -1314,6 +1314,21 @@ static uint32_t journal_count_qai(UINT type, UINT size, uint32_t since)
     return n;
 }
 
+static uint32_t journal_count_qai_status(UINT type, UINT size, uint32_t since, int32_t status)
+{
+    const struct agxw_g17_ddi_journal *j = journal();
+    uint32_t n = 0;
+    if (j == NULL)
+        return 0;
+    for (uint32_t i = 0; i < AGXW_G17_DDI_JOURNAL_ENTRIES; i++) {
+        const struct agxw_g17_ddi_entry *e = &j->entries[i];
+        if (e->seq >= since && e->seq < j->total && e->ddi == AGXW_G17_DDI_QUERY_ADAPTER_INFO &&
+            e->detail == ((uint64_t)type | ((uint64_t)size << 32)) && e->status == status)
+            n++;
+    }
+    return n;
+}
+
 /* The boot 162 sequence: type 24 at 44 bytes and type 25 at 53 bytes, alternating. */
 static void qai_storm(ULONG queries)
 {
@@ -1339,20 +1354,19 @@ static void c2b_storm(void)
     note_hex("c2b_storm journal writes", reg_writes(QAI_JOURNAL) - jw);
     note_hex("c2b_storm journal flushes", reg_flushes(QAI_JOURNAL) - jf);
     note_hex("c2b_storm probe writes", reg_writes(QAI_PROBE));
-    /* Before U2a type 25 fails at 53 bytes: (24, OK) is flushed once, and the failing first pair
-     * (25, BUFFER_TOO_SMALL) twice, as released for a failing first pair (its urgent record, R:266-269, then the
-     * query path's urgent flush, C:4453-4454). */
-    check(reg_flushes(QAI_JOURNAL) - jf <= 3u,
-          "journal ZwFlushKey over the 60 s storm <= 3 (the two first pairs only)");
-    check(reg_writes(QAI_JOURNAL) - jw <= 3u + 60u,
-          "journal writes over the 60 s storm <= the first pairs' 3 + one a second while dirty");
+    /* The build's expectations (U2a: type 25 answers at 53 bytes): two first pairs, (24, OK) and (25, OK), each
+     * journalled and flushed once; the probe record written only by the latch's two new bits (NODEPERFDATA,
+     * ADAPTERPERFDATA). */
+    check(reg_flushes(QAI_JOURNAL) - jf <= 2u,
+          "journal ZwFlushKey over the 60 s storm <= 2 (the two first pairs, each once)");
+    check(reg_writes(QAI_JOURNAL) - jw <= 2u + 60u,
+          "journal writes over the 60 s storm <= the first pairs' 2 + one a second while dirty");
     check(adapter->Probe.query_call_count - calls == 1320u, "query_call_count counts every query: 1,320");
-    /* U2c: before U2a type 25 still fails, so its probe write is bounded to once a second; plus the latch's two
-     * new bits (NODEPERFDATA, ADAPTERPERFDATA). */
-    check(reg_writes(QAI_PROBE) - pw <= 2u + 61u,
-          "probe writes over the 60 s storm <= the latch's 2 + one a second while type 25 fails");
+    check(reg_writes(QAI_PROBE) - pw <= 3u, "probe writes over the 60 s storm <= 3 (the latch's bits only)");
     check(journal_count_qai(QAI_NODEPERF, 44u, since) == 1u && journal_count_qai(QAI_ADAPTERPERF, 53u, since) == 1u,
           "the persisted journal holds one entry per pair: (24, 44 B) once, (25, 53 B) once");
+    check(journal_count_qai_status(QAI_ADAPTERPERF, 53u, since, 0) == 1u,
+          "the (25, 53 B) entry is STATUS_SUCCESS");
     end_case("60 s, 22 queries a second, types 24 (44 B) and 25 (53 B)", "U2b case 4");
 }
 
@@ -1529,6 +1543,51 @@ static void c2c_levels(void)
     end_case("the latch at OFF, COUNTERS and FULL", "U2c case 9 (its FULL arm a pin)");
 }
 
+/* ---- U2a (design A3): answer the 53-byte ADAPTERPERFDATA query ------------------------------------------ */
+
+/* Type 25 into a buffer of `size` bytes followed by a canary; the bytes past it must stay 0xCC. */
+static NTSTATUS c2a_query(UCHAR *buf, UINT size)
+{
+    RtlFillMemory(buf, 64u, 0xCC);
+    return qai(QAI_ADAPTERPERF, buf, size);
+}
+
+static int bytes_are(const UCHAR *p, UINT from, UINT to, UCHAR v)
+{
+    for (UINT i = from; i < to; i++)
+        if (p[i] != v)
+            return 0;
+    return 1;
+}
+
+static void c2a_cases(void)
+{
+    static UCHAR buf[64];
+    NTSTATUS s;
+
+    begin_case("c2a_53_bytes");
+    s = c2a_query(buf, 53u);
+    check(s == STATUS_SUCCESS, "type 25 at 53 bytes: STATUS_SUCCESS");
+    check(buf[52] == 1u, "byte 52 (PowerStateOverride) == 1");
+    check(bytes_are(buf, 0u, 52u, 0u), "bytes 0-51 == 0");
+    check(bytes_are(buf, 53u, 64u, 0xCC), "the canary past 53 bytes intact");
+    end_case("type 25 at dxgkrnl's 53 bytes (boot 162)", "U2a case 1");
+
+    begin_case("c2a_52_bytes");
+    s = c2a_query(buf, 52u);
+    check(s == STATUS_BUFFER_TOO_SMALL, "type 25 at 52 bytes: STATUS_BUFFER_TOO_SMALL");
+    check(bytes_are(buf, 0u, 64u, 0xCC), "nothing written");
+    end_case("type 25 at 52 bytes, one short of PowerStateOverride", "U2a case 2 (pin)");
+
+    begin_case("c2a_56_bytes");
+    s = c2a_query(buf, 56u);
+    check(s == STATUS_SUCCESS, "type 25 at 56 bytes: STATUS_SUCCESS");
+    check(bytes_are(buf, 0u, 52u, 0u) && buf[52] == 1u && bytes_are(buf, 53u, 56u, 0u),
+          "all zero except byte 52 == 1");
+    check(bytes_are(buf, 56u, 64u, 0xCC), "the canary past 56 bytes intact");
+    end_case("type 25 at the wire struct's 56 bytes", "U2a case 3 (pin)");
+}
+
 static void qai_cases(void)
 {
     qai_harness_reach();
@@ -1539,6 +1598,8 @@ static void qai_cases(void)
     c2c_latch();
     c2c_failure_bound();
     c2c_levels();
+    /* Last: their type-25 pairs must not precede the storm's. */
+    c2a_cases();
 }
 
 #if defined(REPLAY_TRAP_SELFTEST)
