@@ -182,6 +182,35 @@ static VOID AgxwFlipPresentReject(PAGXW_ADAPTER Adapter, ULONG Reason)
                               (LONG)Reason);
 }
 
+/* C1 (FAILURE-MODES-user-present-path.md): every exit of the flip branch is
+ * journalled (AGXW_G17_DDI_PRESENT, the first 16 calls; layout in
+ * agxw_g17_boot.h). PASSIVE, after DeviceLock is released. Returns Status. */
+static NTSTATUS AgxwFlipPresentFinish(PAGXW_ADAPTER Adapter, const DXGKARG_PRESENT *Present,
+                                      NTSTATUS Status, ULONG Reject,
+                                      const struct agxw_allocation_plan *Plan)
+{
+    ULONG where = (Present->Flags.Value & 0x3fffu) | ((Reject & 0xffu) << 16);
+    ULONGLONG pages = 0u;
+
+    if (Plan != NULL) {
+        where |= (Plan->shareable ? (1u << 24) : 0u) | (Plan->primary ? (1u << 25) : 0u) |
+                 (Plan->direct_scanout ? (1u << 26) : 0u) |
+                 (Plan->cpu_visible ? (1u << 27) : 0u) | (1u << 28);
+        pages = Plan->allocation_size >> 12;
+        if (pages > 0xffffffffu)
+            pages = 0xffffffffu;
+    }
+    if (Adapter->J813FirstDrawLift)
+        where |= 1u << 29;
+    AgxwG17RenderJournalPresentCall(
+        Adapter, (LONG)Status, where,
+        (pages << 32) | ((ULONGLONG)(Present->DmaSize > 0xffffu ? 0xffffu : Present->DmaSize) << 16) |
+            (ULONGLONG)(Present->DmaBufferPrivateDataSize > 0xffffu
+                            ? 0xffffu
+                            : Present->DmaBufferPrivateDataSize));
+    return Status;
+}
+
 NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
 {
     PAGXW_CONTEXT context = (PAGXW_CONTEXT)hContext;
@@ -190,6 +219,7 @@ NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
     struct agxw_allocation_plan source_plan;
     HANDLE source_allocation;
     BOOLEAN ready = FALSE;
+    BOOLEAN plan_read = FALSE;
     ULONG reject = AGXW_FLIP_REJECT_NONE;
 
     if (context == NULL || context->Magic != AGXW_CONTEXT_MAGIC ||
@@ -414,22 +444,26 @@ cdd_fail:
     if (context->SystemContext || context->InternalContext ||
         pPresent->pAllocationInfo == NULL) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_CONTEXT_KIND);
-        return STATUS_INVALID_PARAMETER;
+        return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
+                                     AGXW_FLIP_REJECT_CONTEXT_KIND, NULL);
     }
     if (!pPresent->Flags.Flip && !pPresent->Flags.RedirectedFlip) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_NOT_FLIP);
-        return STATUS_INVALID_PARAMETER;
+        return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
+                                     AGXW_FLIP_REJECT_NOT_FLIP, NULL);
     }
     if ((pPresent->Flags.Value & ~(UINT32_C(0x0000200c))) != 0u) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_FLAGS);
-        return STATUS_INVALID_PARAMETER;
+        return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
+                                     AGXW_FLIP_REJECT_FLAGS, NULL);
     }
     source_allocation =
         pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
             .hDeviceSpecificAllocation;
     if (source_allocation == NULL) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_NO_SOURCE);
-        return STATUS_INVALID_PARAMETER;
+        return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
+                                     AGXW_FLIP_REJECT_NO_SOURCE, NULL);
     }
 
     KeEnterCriticalRegion();
@@ -458,15 +492,25 @@ cdd_fail:
                                             &source_plan)) {
         reject = AGXW_FLIP_REJECT_PAGING_PLAN;
     } else if (source_plan.shareable == 0u) {
+        plan_read = TRUE;
         reject = AGXW_FLIP_REJECT_NOT_SHAREABLE;
     } else {
+        plan_read = TRUE;
         ready = TRUE;
     }
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
+    /* First-draw experiment (FAILURE-MODES-user-present-path.md P7): on the
+     * J813 unified owner a user flip is accepted only under the lift; its
+     * packet is the user-present handler's (AppleAgxWddmSubmit.c). */
+    if (ready && AgxwIsJ813UnifiedOwner(adapter) && !adapter->J813FirstDrawLift) {
+        ready = FALSE;
+        reject = AGXW_FLIP_REJECT_NOT_LIFTED;
+    }
     if (!ready) {
         AgxwFlipPresentReject(adapter, reject);
-        return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
+        return AgxwFlipPresentFinish(adapter, pPresent, STATUS_GRAPHICS_CANNOTCOLORCONVERT,
+                                     reject, plan_read ? &source_plan : NULL);
     }
     (VOID)InterlockedIncrement(&adapter->FlipPresentReadyCount);
 
@@ -478,5 +522,6 @@ cdd_fail:
         RtlZeroMemory(pPresent->pDmaBufferPrivateData,
                       pPresent->DmaBufferPrivateDataSize);
     }
-    return STATUS_SUCCESS;
+    return AgxwFlipPresentFinish(adapter, pPresent, STATUS_SUCCESS, AGXW_FLIP_REJECT_NONE,
+                                 &source_plan);
 }

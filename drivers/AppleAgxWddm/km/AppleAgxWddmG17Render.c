@@ -226,6 +226,12 @@ typedef struct _AGXW_G17R_STATE {
      * submit was journalled; submits refused for their private version. */
     volatile LONG FirstDrawPassMarked;
     volatile LONG FirstDrawVersionRefused;
+    /* FAILURE-MODES-user-present-path.md (interlocked): Present calls of
+     * non-GDI contexts, present packets the user-present handler took, and
+     * present packets the TDR drain gate refused. */
+    volatile LONG PresentCalls;
+    volatile LONG PresentPackets;
+    volatile LONG PresentDrainRefused;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -320,6 +326,69 @@ VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULON
         return;
     AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PRIVATE_DATA, Status,
                    AGXW_J813_FD_WHERE_VERSION | Site, ((ULONGLONG)count << 32) | Version);
+}
+
+/* C1 (FAILURE-MODES-user-present-path.md P5, P6): one DxgkDdiPresent call of
+ * a non-GDI context. The first 16 are journalled. The first is also flushed to
+ * disk at once: synchronously here when the caller is at PASSIVE with APCs
+ * enabled (the caller holds no driver lock), else by the journal work item. */
+_Use_decl_annotations_
+VOID AgxwG17RenderJournalPresentCall(PAGXW_ADAPTER Adapter, LONG Status, ULONG Where,
+                                     ULONGLONG Detail)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    LONG count;
+
+    if (st == NULL)
+        return;
+    count = InterlockedIncrement(&st->PresentCalls);
+    if (count <= 0 || count > 16)
+        return;
+    AgxwG17rRecord(st, AGXW_G17_DDI_PRESENT,
+                   NT_SUCCESS(Status) ? AGXW_G17_REASON_OK : AGXW_G17_REASON_PRESENT_REFUSED,
+                   Status, Where, Detail);
+    if (count == 1)
+    {
+        (VOID)InterlockedExchange(&st->JournalDirty, 1);
+        (VOID)InterlockedExchange(&st->JournalUrgent, 1);
+        AgxwG17rRequestFlush(st);
+    }
+}
+
+/* C2 (P3, P6): a present packet the user-present handler took. DeviceLock
+ * held, so the flush goes to the work item. The first 16, and every one whose
+ * fence could not be queued. */
+_Use_decl_annotations_
+VOID AgxwG17RenderJournalPresentPacket(PAGXW_ADAPTER Adapter, LONG Status, ULONG Where,
+                                       ULONGLONG Detail)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    LONG count;
+
+    if (st == NULL)
+        return;
+    count = InterlockedIncrement(&st->PresentPackets);
+    if (NT_SUCCESS(Status) && (count <= 0 || count > 16))
+        return;
+    AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PRESENT_PACKET, Status, Where,
+                   Detail);
+}
+
+/* C3: a present packet the TDR drain gate refused; counted, journalled at
+ * counts 1, 2, 4, ... */
+_Use_decl_annotations_
+VOID AgxwG17RenderJournalPresentDrainRefused(PAGXW_ADAPTER Adapter, ULONG Flags, ULONG Fence)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONG count;
+
+    if (st == NULL)
+        return;
+    count = (ULONG)InterlockedIncrement(&st->PresentDrainRefused);
+    if (count == 0u || (count & (count - 1u)) != 0u)
+        return;
+    AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PRESENT_DRAIN,
+                   STATUS_INVALID_PARAMETER, Flags, ((ULONGLONG)count << 32) | Fence);
 }
 
 _Use_decl_annotations_

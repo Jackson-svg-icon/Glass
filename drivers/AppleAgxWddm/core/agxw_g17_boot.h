@@ -628,7 +628,14 @@ enum agxw_g17_ddi {
     AGXW_G17_DDI_RESET = 15,
     AGXW_G17_DDI_RESTART = 16,
     AGXW_G17_DDI_CREATE_PROCESS = 17,
-    AGXW_G17_DDI_QUERY_ADAPTER_INFO = 18 /* detail = DXGK_QUERYADAPTERINFOTYPE */
+    AGXW_G17_DDI_QUERY_ADAPTER_INFO = 18, /* detail = DXGK_QUERYADAPTERINFOTYPE */
+    /* FAILURE-MODES-user-present-path.md C1: a DxgkDdiPresent call of a
+     * non-GDI context (the first 16). status = what Present returned; where =
+     * DXGK_PRESENTFLAGS [13:0] | flip reject reason [23:16] | source plan
+     * shareable [24], primary [25], direct_scanout [26], cpu_visible [27],
+     * plan read [28], lift on [29]; detail = source size in 4 KiB pages << 32 |
+     * DmaSize [31:16] | DmaBufferPrivateDataSize [15:0] (each saturating). */
+    AGXW_G17_DDI_PRESENT = 19
 };
 /* START / OK detail: root index bits [15:0], idle service ms [31:16], split
  * delay us [62:32], and (0.19.18.0) refused command bytes persisted
@@ -747,7 +754,21 @@ enum agxw_g17_ddi_reason {
     /* Stage E: refused because the adapter admits no GPU producer for this
      * boot (J813 FULL start, no-producer state); status = kind, where = kind |
      * AGXW_J813_NP_WHERE_DECLARES_WRITES when a v6 write declaration rode along. */
-    AGXW_G17_REASON_NO_PRODUCER = 45
+    AGXW_G17_REASON_NO_PRODUCER = 45,
+    /* FAILURE-MODES-user-present-path.md C2, SUBMIT: a present packet taken
+     * by the user-present handler (the first 16, and every one whose fence
+     * could not be queued). status = the queue result (0: queued, it retires
+     * in order; else the adapter was poisoned); where = DXGK_SUBMITCOMMANDFLAGS
+     * [15:0] | kind [23:16] (1 empty, 2 with DMA bytes) | a context was named
+     * [24]; detail = fence << 32 | DmaBufferSize [31:16] |
+     * DmaBufferUmdPrivateDataSize [15:0] (each saturating). */
+    AGXW_G17_REASON_PRESENT_PACKET = 46,
+    /* C3, SUBMIT: a present packet the TDR drain gate refused (status
+     * INVALID_PARAMETER, as before); at counts 1, 2, 4, ...; where = flags,
+     * detail = count << 32 | fence. */
+    AGXW_G17_REASON_PRESENT_DRAIN = 47,
+    /* C1, PRESENT: the call was refused (status, reason in where). */
+    AGXW_G17_REASON_PRESENT_REFUSED = 48
 };
 /* AGXW_G17_REASON_SINGLE_PAGE verdicts (where[28:27]). */
 enum agxw_g17_single_page_verdict {

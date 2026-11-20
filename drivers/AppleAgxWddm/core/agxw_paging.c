@@ -1094,9 +1094,28 @@ int agxw_aperture_unmap_plan(const struct agxw_aperture_ledger_ops *ops, uint64_
      * with the same dummy page succeed with no change. */
     if (plan->overlaps == 0u)
         return AGXW_APERTURE_UNMAP_NOTHING;
-    if (plan->single_index != AGXW_APERTURE_NONE) {
-        ops->read(ops->context, plan->single_index, &e);
-        if (e.dummy && e.offset == offset && e.pages == pages && e.dummy_page == dummy_page)
+    /* Placeholders that already carry this dummy page and cover the whole
+     * range: the range already translates as asked. No change, no slot (an
+     * exact replay is the one-entry case). */
+    if (plan->live == 0u) {
+        uint64_t same = 0u;
+
+        for (index = 0u; index < ops->capacity; index++) {
+            uint64_t first, last;
+
+            ops->read(ops->context, index, &e);
+            if (!e.in_use ||
+                !agxw_aperture_overlaps(offset, offset + pages, e.offset, e.offset + e.pages))
+                continue;
+            if (e.dummy_page != dummy_page) {
+                same = 0u;
+                break;
+            }
+            first = e.offset > offset ? e.offset : offset;
+            last = e.offset + e.pages < offset + pages ? e.offset + e.pages : offset + pages;
+            same += last - first;
+        }
+        if (same == pages)
             return AGXW_APERTURE_UNMAP_NOTHING;
     }
     /* Other handles are counted, never compared further (a recorded handle

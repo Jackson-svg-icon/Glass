@@ -2241,7 +2241,10 @@ static NTSTATUS AgxwMapApertureSegment(
                                   Args->MapApertureSegment.hAllocation,
                                   &Adapter->ApertureMappings[plan.live_index]);
     }
-    if (result != AGXW_APERTURE_MAP_OK) {
+    /* The apply returns without a change on arguments the plan never passes
+     * with OK; the slot written below must exist (the damage read's item 2). */
+    if (result != AGXW_APERTURE_MAP_OK ||
+        plan.new_slot >= Adapter->ApertureMappingCapacity) {
         return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_LEDGER,
                                   STATUS_INVALID_DEVICE_STATE, offset, pages,
                                   Args->MapApertureSegment.hAllocation, NULL);
@@ -2326,7 +2329,9 @@ static NTSTATUS AgxwUnmapApertureSegment(
                                   STATUS_INSUFFICIENT_RESOURCES, offset, pages,
                                   Args->UnmapApertureSegment.hAllocation, NULL);
     }
-    if (result != AGXW_APERTURE_MAP_OK) {
+    /* As in the map: the slot written below must exist (item 2). */
+    if (result != AGXW_APERTURE_MAP_OK ||
+        plan.new_slot >= Adapter->ApertureMappingCapacity) {
         return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_LEDGER,
                                   STATUS_INVALID_DEVICE_STATE, offset, pages,
                                   Args->UnmapApertureSegment.hAllocation, NULL);

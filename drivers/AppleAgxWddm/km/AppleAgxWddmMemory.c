@@ -2085,12 +2085,16 @@ static BOOLEAN AgxwStandardPrimary(const AGXW_ALLOCATION *Allocation)
 }
 
 /* DeviceLock held by aperture paging. Immutable DCP snapshots no longer
- * depend on these PFNs, but accepted GPU/CPU work does. */
+ * depend on these PFNs, but accepted GPU/CPU work does. PrimaryCpuWriteFailed
+ * is a content quarantine, not work in flight (its write cleared
+ * PrimaryCpuWriteActive in the same step): it keeps the partial contents from
+ * being displayed or written again, and must not refuse Windows' map or unmap
+ * of the backing, which is fatal (FAILURE-MODES-user-present-path.md A3). */
 NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
 {
     PAGXW_ALLOCATION a = AgxwAllocationFromDriverHandle(Handle, Adapter);
     if (!AgxwStandardPrimary(a)) return STATUS_SUCCESS;
-    return a->StandardGpuActive || a->PrimaryCpuWriteActive || a->PrimaryCpuWriteFailed ||
+    return a->StandardGpuActive || a->PrimaryCpuWriteActive ||
         a->SubmissionReferenceCount != 0 || a->ReadMappingReferenceCount != 0
         ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }

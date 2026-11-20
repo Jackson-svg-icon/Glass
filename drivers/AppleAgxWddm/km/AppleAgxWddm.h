@@ -975,6 +975,7 @@ _Static_assert(sizeof(struct agxw_set_address_trace) == 92u,
 #define AGXW_FLIP_REJECT_CONTEXT_TABLE   7u  /* lookup, vm_id or private_flags */
 #define AGXW_FLIP_REJECT_PAGING_PLAN     8u  /* GetAllocationPagingPlan failed */
 #define AGXW_FLIP_REJECT_NOT_SHAREABLE   9u  /* plan.shareable == 0 */
+#define AGXW_FLIP_REJECT_NOT_LIFTED      10u /* J813 unified owner without AgxwJ813FirstDrawLift */
 
 /* Submit-latency stamp ring. Power of two so the index is a mask, and large
  * enough that a fence cannot wrap within one submit's flight time at any rate
@@ -4642,6 +4643,15 @@ VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
 /* Makes the next AgxwG17RenderFlushJournal write at once (no rate limit). */
 VOID AgxwG17RenderJournalUrgent(PAGXW_ADAPTER Adapter);
+/* FAILURE-MODES-user-present-path.md: C1 a Present call of a non-GDI context
+ * (PASSIVE, no driver lock held; the first 16, the first flushed at once); C2 a
+ * present packet the user-present handler took (DeviceLock held; the first 16
+ * and every failed queue); C3 a present packet the TDR drain gate refused. */
+VOID AgxwG17RenderJournalPresentCall(PAGXW_ADAPTER Adapter, LONG Status, ULONG Where,
+                                     ULONGLONG Detail);
+VOID AgxwG17RenderJournalPresentPacket(PAGXW_ADAPTER Adapter, LONG Status, ULONG Where,
+                                       ULONGLONG Detail);
+VOID AgxwG17RenderJournalPresentDrainRefused(PAGXW_ADAPTER Adapter, ULONG Flags, ULONG Fence);
 /* 0.20.3.0 U2b: TRUE the first time this adapter query (type, status) pair is seen. */
 BOOLEAN AgxwG17RenderJournalQueryFirst(PAGXW_ADAPTER Adapter, ULONG Type, LONG Status);
 /* 0.20.3.0 U2c: a failing query's probe write is due (first pair, or a second since the last). */

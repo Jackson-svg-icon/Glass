@@ -6985,6 +6985,66 @@ unlock:
     return status;
 }
 
+/* C2 (FAILURE-MODES-user-present-path.md): a present packet that is not a
+ * valid system GDI context's (the CDD handler keeps those) and neither Paging
+ * nor ContextSwitch (the scheduler handler's): agxw_submit_user_present_classify.
+ * Nothing in it is executed: our Present writes no DMA bytes, and bytes that
+ * are there anyway are counted, not run. Its fence is queued with the other
+ * CPU-completed fences, whose drain holds it behind every older G17 fence and
+ * whose notify never reports it twice (Completion.c, the legacy drain and
+ * AgxwCompletionSynchronizedNotify): never before GPU work that may still be
+ * writing memory. G17 backends only: that hold exists only there. Handled
+ * means the caller returns success; a status other than success here means
+ * the fence could not be queued and the caller poisons the adapter. */
+static NTSTATUS AgxwSubmitUserPresentPacket(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    _Out_ BOOLEAN *Handled)
+{
+    PAGXW_CONTEXT context;
+    uint32_t kind;
+    NTSTATUS status;
+
+    if (Handled != NULL)
+        *Handled = FALSE;
+    if (Adapter == NULL || Submit == NULL || Handled == NULL ||
+        !AgxwUsesG17Backend(Adapter))
+        return STATUS_SUCCESS;
+    context = (PAGXW_CONTEXT)Submit->hContext;
+    kind = agxw_submit_user_present_classify(
+        (uint32_t)Submit->Flags.Value,
+        AgxwSubmitCddContextValid(Adapter, context) ? 1 : 0,
+        (uint64_t)Submit->DmaBufferSize);
+    if (kind == AGXW_USER_PRESENT_NOT_OURS)
+        return STATUS_SUCCESS;
+    *Handled = TRUE;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);
+    status = AgxwCompletionEnqueueImmediateFence(
+        Adapter, Submit->SubmissionFenceId, FALSE) ?
+             STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+    if (AgxwCompletionPublicationRelease(Adapter) < 0) {
+        (void)InterlockedExchange(
+            &Adapter->SubmissionPublicationInFlight, 0);
+        AgxwSubmitNotePoison(Adapter, 13);
+        status = STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    AgxwG17RenderJournalPresentPacket(
+        Adapter, (LONG)status,
+        ((ULONG)Submit->Flags.Value & 0xffffu) | (kind << 16) |
+            (context != NULL ? (1u << 24) : 0u),
+        ((ULONGLONG)Submit->SubmissionFenceId << 32) |
+            ((ULONGLONG)(Submit->DmaBufferSize > 0xffffu ? 0xffffu : Submit->DmaBufferSize)
+             << 16) |
+            (ULONGLONG)(Submit->DmaBufferUmdPrivateDataSize > 0xffffu
+                            ? 0xffffu
+                            : Submit->DmaBufferUmdPrivateDataSize));
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    return status;
+}
+
 _Use_decl_annotations_
 BOOLEAN AgxwSubmitDrainGateAcquire(PAGXW_ADAPTER Adapter)
 {
@@ -8205,6 +8265,21 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
         AgxwSubmitDiagDdiFinish(
             adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 101, status);
+        return STATUS_SUCCESS;
+    }
+    /* C2: a user-context present packet. Taken means success: any other
+     * status here would be 0x119/arg1=2. A fence that could not be queued
+     * poisons the adapter for the TDR that follows. */
+    status = AgxwSubmitUserPresentPacket(
+        adapter, pSubmitCommand, &scheduler_packet);
+    if (scheduler_packet) {
+        if (!NT_SUCCESS(status) && adapter != NULL) {
+            AgxwSubmitNotePoison(adapter, 27);
+            (void)InterlockedExchange(&adapter->CompletionPoisoned, 1);
+            (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
+        }
+        AgxwSubmitDiagDdiFinish(
+            adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 102, status);
         return STATUS_SUCCESS;
     }
     status = AgxwSubmitSchedulerPacket(
@@ -9509,8 +9584,16 @@ NTSTATUS AgxwSubmitCommandVirtual(
     /* DxgkDdiSubmitCommandVirtual accepts only success or invalid parameter.
      * A TDR closes the drain gate before dxgkrnl stops every racing submit;
      * reject that unaccepted packet through the DDI's ordered error path. */
-    if (!AgxwSubmitDrainGateAcquire(adapter))
+    if (!AgxwSubmitDrainGateAcquire(adapter)) {
+        /* C3: count a present packet refused here; the answer is unchanged. */
+        if ((pSubmitCommand->Flags.Value &
+             (AGXW_SUBMIT_FLAG_PRESENT | AGXW_SUBMIT_FLAG_REDIRECTED_PRESENT |
+              AGXW_SUBMIT_FLAG_FLIP | AGXW_SUBMIT_FLAG_FLIP_WITH_NO_WAIT)) != 0u)
+            AgxwG17RenderJournalPresentDrainRefused(
+                adapter, (ULONG)pSubmitCommand->Flags.Value,
+                (ULONG)pSubmitCommand->SubmissionFenceId);
         return STATUS_INVALID_PARAMETER;
+    }
     if (agxw_submit_resubmission_requires_execution(
             pSubmitCommand->Flags.Paging ? true : false,
             pSubmitCommand->Flags.ContextSwitch ? true : false,

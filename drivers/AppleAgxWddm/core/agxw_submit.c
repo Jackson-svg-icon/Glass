@@ -242,10 +242,19 @@ int agxw_submit_transaction_publish(
 uint32_t agxw_submit_user_present_classify(uint32_t flags, int cdd_context,
                                            uint64_t dma_bytes)
 {
-    /* 651cd1b: no handler takes a user-context present packet; it reaches the
-     * argument check, which refuses it. */
-    (void)flags;
-    (void)cdd_context;
-    (void)dma_bytes;
-    return AGXW_USER_PRESENT_NOT_OURS;
+    const uint32_t present_bits = AGXW_SUBMIT_FLAG_PRESENT |
+                                  AGXW_SUBMIT_FLAG_REDIRECTED_PRESENT |
+                                  AGXW_SUBMIT_FLAG_FLIP |
+                                  AGXW_SUBMIT_FLAG_FLIP_WITH_NO_WAIT;
+
+    /* Paging and ContextSwitch packets stay the scheduler-packet handler's
+     * whatever else they carry; a valid system GDI context's present stays
+     * the CDD handler's; a packet without a present bit is a render packet.
+     * NullRendering, Resubmission and bits this header does not name ride
+     * along. */
+    if ((flags & present_bits) == 0u ||
+        (flags & (AGXW_SUBMIT_FLAG_PAGING | AGXW_SUBMIT_FLAG_CONTEXT_SWITCH)) != 0u ||
+        cdd_context != 0)
+        return AGXW_USER_PRESENT_NOT_OURS;
+    return dma_bytes != 0u ? AGXW_USER_PRESENT_DMA : AGXW_USER_PRESENT_EMPTY;
 }
