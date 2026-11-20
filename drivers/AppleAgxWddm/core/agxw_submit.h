@@ -162,6 +162,29 @@ int agxw_submit_transaction_publish(
     bool transport_accepted,
     bool completion_route_ready);
 
+/* DXGK_SUBMITCOMMANDFLAGS bits (d3dkmddi.h, WDDM 2.2 layout). */
+#define AGXW_SUBMIT_FLAG_PAGING UINT32_C(0x001)
+#define AGXW_SUBMIT_FLAG_PRESENT UINT32_C(0x002)
+#define AGXW_SUBMIT_FLAG_REDIRECTED_PRESENT UINT32_C(0x004)
+#define AGXW_SUBMIT_FLAG_NULL_RENDERING UINT32_C(0x008)
+#define AGXW_SUBMIT_FLAG_FLIP UINT32_C(0x010)
+#define AGXW_SUBMIT_FLAG_FLIP_WITH_NO_WAIT UINT32_C(0x020)
+#define AGXW_SUBMIT_FLAG_CONTEXT_SWITCH UINT32_C(0x040)
+#define AGXW_SUBMIT_FLAG_RESUBMISSION UINT32_C(0x080)
+#define AGXW_SUBMIT_FLAG_VIRTUAL_MACHINE_DATA UINT32_C(0x100)
+
+/* The user-context present packet (FAILURE-MODES-user-present-path.md). What
+ * AgxwSubmitUserPresentPacket does with a packet: NOT_OURS leaves it to the
+ * scheduler-packet handler and the render path; a taken packet (EMPTY, or DMA:
+ * it carries DMA bytes, which nothing executes) has its fence retired in order
+ * behind older GPU work, and the DDI returns success whatever happens after.
+ * `cdd_context` is nonzero for a valid system GDI context (the CDD handler's). */
+#define AGXW_USER_PRESENT_NOT_OURS 0u
+#define AGXW_USER_PRESENT_EMPTY 1u
+#define AGXW_USER_PRESENT_DMA 2u
+uint32_t agxw_submit_user_present_classify(uint32_t flags, int cdd_context,
+                                           uint64_t dma_bytes);
+
 #if defined(__cplusplus)
 }
 #endif

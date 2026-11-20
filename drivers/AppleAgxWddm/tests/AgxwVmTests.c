@@ -241,6 +241,134 @@ static void test_all_63_asids(void)
     check(table.live_count == 0u, "all ASID slots returned");
 }
 
+/* FAILURE-MODES-user-present-path.md P2 (the damage class): a CPU-completed
+ * present fence is reported only after every older G17 fence, whatever that
+ * work's state; never twice; never when an older or equal fence was already
+ * reported. These are the rules the legacy drain applies
+ * (AgxwG17RenderHoldsFence -> agxw_vm_g17_fence_holds) and the notify's
+ * subsumption (agxw_vm_g17_fence_newer against LastCompletedFence). */
+static struct agxw_vm_g17_fence_ring g_ring;
+
+static void ring_reset(void)
+{
+    memset(&g_ring, 0, sizeof(g_ring));
+}
+
+static void ring_push(uint32_t fence, uint8_t state)
+{
+    struct agxw_vm_g17_fence *f;
+
+    check(agxw_vm_g17_fence_push(&g_ring, fence, 1u, AGXW_VM_G17_FENCE_QUEUED) == 0,
+          "fence order: push a G17 fence");
+    f = agxw_vm_g17_fence_find(&g_ring, fence, 1u);
+    check(f != NULL, "fence order: find the pushed fence");
+    if (f != NULL)
+        f->state = state;
+}
+
+/* The G17 notify: report or drop the head while it may go; returns reports. */
+static uint32_t ring_notify(uint32_t *last_completed)
+{
+    struct agxw_vm_g17_fence head;
+    uint32_t reports = 0u;
+
+    for (;;) {
+        uint32_t action = agxw_vm_g17_fence_report(&g_ring, *last_completed, &head);
+
+        if (action == AGXW_VM_G17_REPORT_WAIT)
+            return reports;
+        if (action == AGXW_VM_G17_REPORT_SEND) {
+            *last_completed = head.fence;
+            reports++;
+        }
+        check(agxw_vm_g17_fence_pop(&g_ring, head.fence) == 0, "fence order: pop the head");
+    }
+}
+
+/* The legacy drain for one queued present fence: 1 reported, 0 held, 2 subsumed. */
+static int present_drain(uint32_t present, uint32_t *last_completed)
+{
+    if (agxw_vm_g17_fence_holds(agxw_vm_g17_fence_snapshot(&g_ring), present))
+        return 0;
+    if (!agxw_vm_g17_fence_newer(present, *last_completed))
+        return 2;
+    *last_completed = present;
+    return 1;
+}
+
+static void test_present_fence_order(void)
+{
+    static const uint8_t live_states[] = {AGXW_VM_G17_FENCE_QUEUED, AGXW_VM_G17_FENCE_PUBLISHED,
+                                          AGXW_VM_G17_FENCE_RETIRED, AGXW_VM_G17_FENCE_FAULTED};
+    uint32_t last = 0u;
+
+    ring_reset();
+    check(present_drain(5u, &last) == 1 && last == 5u,
+          "fence order: no G17 work: the present fence is reported at once");
+    check(present_drain(5u, &last) == 2,
+          "fence order: the same present fence again is subsumed, never reported twice");
+
+    /* Older G17 work in each state holds a newer present fence until reported. */
+    for (uint32_t i = 0u; i < sizeof(live_states); i++) {
+        ring_reset();
+        last = 9u;
+        ring_push(10u, live_states[i]);
+        check(present_drain(11u, &last) == 0 && last == 9u,
+              "fence order: older G17 work (queued, published, retired or faulted, not yet "
+              "reported) holds the present fence");
+        check(present_drain(9u, &last) == 2,
+              "fence order: a present fence older than the G17 work is not held, and is "
+              "subsumed when already covered");
+        if (live_states[i] == AGXW_VM_G17_FENCE_RETIRED ||
+            live_states[i] == AGXW_VM_G17_FENCE_FAULTED) {
+            check(ring_notify(&last) == 1u && last == 10u,
+                  "fence order: the G17 fence is reported first");
+            check(present_drain(11u, &last) == 1 && last == 11u,
+                  "fence order: then the present fence, once");
+        } else {
+            check(ring_notify(&last) == 0u && present_drain(11u, &last) == 0,
+                  "fence order: work still running keeps the present fence held");
+        }
+    }
+
+    /* Cancelled work (its slot's fences dropped) and a lost adapter (all
+     * dropped): never reported, popped, and the present fence goes. */
+    ring_reset();
+    last = 9u;
+    ring_push(10u, AGXW_VM_G17_FENCE_QUEUED);
+    check(agxw_vm_g17_fence_drop(&g_ring, 1u) == 1u, "fence order: cancel the slot's work");
+    check(present_drain(11u, &last) == 0, "fence order: dropped but not yet popped still holds");
+    check(ring_notify(&last) == 0u && last == 9u, "fence order: a dropped fence is never reported");
+    check(present_drain(11u, &last) == 1 && last == 11u,
+          "fence order: after the drop the present fence is reported");
+
+    ring_reset();
+    last = 99u;
+    ring_push(100u, AGXW_VM_G17_FENCE_PUBLISHED);
+    ring_push(102u, AGXW_VM_G17_FENCE_QUEUED);
+    check(agxw_vm_g17_fence_drop(&g_ring, AGXW_VM_G17_ALL_SLOTS) == 2u,
+          "fence order: the adapter lost: every fence dropped");
+    check(ring_notify(&last) == 0u && present_drain(103u, &last) == 1,
+          "fence order: a lost adapter releases the present fence without reporting G17");
+
+    /* Two G17 fences around a present fence: it waits for the older one only. */
+    ring_reset();
+    last = 9u;
+    ring_push(10u, AGXW_VM_G17_FENCE_RETIRED);
+    ring_push(12u, AGXW_VM_G17_FENCE_QUEUED);
+    check(present_drain(11u, &last) == 0, "fence order: held by the older G17 fence 10");
+    check(ring_notify(&last) == 1u && last == 10u, "fence order: 10 reported, 12 still running");
+    check(present_drain(11u, &last) == 1 && last == 11u,
+          "fence order: 11 goes before the newer 12");
+    check(present_drain(13u, &last) == 0, "fence order: 13 waits for 12");
+
+    /* Fence ids wrap: an id past 0xffffffff is still newer. */
+    ring_reset();
+    last = UINT32_C(0xfffffffd);
+    ring_push(UINT32_C(0xfffffffe), AGXW_VM_G17_FENCE_PUBLISHED);
+    check(present_drain(1u, &last) == 0, "fence order: a wrapped present fence is held");
+}
+
 int main(void)
 {
     test_default_description_and_validation();
@@ -248,6 +376,7 @@ int main(void)
     test_create_and_destroy_failures_are_recoverable();
     test_busy_lifetime();
     test_all_63_asids();
+    test_present_fence_order();
     printf("agxw-vm: OK (%d checks)\n", g_checks);
     return 0;
 }

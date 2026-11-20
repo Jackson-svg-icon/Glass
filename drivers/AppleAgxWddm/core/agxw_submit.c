@@ -238,3 +238,14 @@ int agxw_submit_transaction_publish(
     transaction->state = AGXW_SUBMIT_TRANSACTION_PUBLISHED;
     return AGXW_SUBMIT_TRANSACTION_OK;
 }
+
+uint32_t agxw_submit_user_present_classify(uint32_t flags, int cdd_context,
+                                           uint64_t dma_bytes)
+{
+    /* 651cd1b: no handler takes a user-context present packet; it reaches the
+     * argument check, which refuses it. */
+    (void)flags;
+    (void)cdd_context;
+    (void)dma_bytes;
+    return AGXW_USER_PRESENT_NOT_OURS;
+}

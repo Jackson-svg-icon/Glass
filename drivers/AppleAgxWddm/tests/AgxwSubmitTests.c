@@ -495,12 +495,89 @@ static void test_transaction_failure_atomicity(void)
     transaction_fixture_free(fixture);
 }
 
+/* FAILURE-MODES-user-present-path.md P1, P4, P9: which packets the
+ * user-present handler takes. A taken packet is retired and its DDI result is
+ * success; a packet it does not take goes on to the scheduler-packet handler
+ * (Paging, ContextSwitch) or the render path, exactly as before. */
+static void test_user_present_classify(void)
+{
+    const uint32_t present = AGXW_SUBMIT_FLAG_PRESENT;
+    const uint32_t flip = AGXW_SUBMIT_FLAG_FLIP;
+    unsigned mismatches = 0u;
+
+    check(agxw_submit_user_present_classify(present | flip, 0, 0u) ==
+              AGXW_USER_PRESENT_EMPTY,
+          "user present: Present|Flip with no DMA is taken");
+    check(agxw_submit_user_present_classify(present, 0, 0u) ==
+              AGXW_USER_PRESENT_EMPTY,
+          "user present: Present alone is taken");
+    check(agxw_submit_user_present_classify(flip, 0, 0u) ==
+              AGXW_USER_PRESENT_EMPTY,
+          "user present: Flip without Present (the MPO shape) is taken");
+    check(agxw_submit_user_present_classify(AGXW_SUBMIT_FLAG_FLIP_WITH_NO_WAIT, 0, 0u) ==
+              AGXW_USER_PRESENT_EMPTY,
+          "user present: FlipWithNoWait is taken");
+    check(agxw_submit_user_present_classify(AGXW_SUBMIT_FLAG_REDIRECTED_PRESENT, 0, 0u) ==
+              AGXW_USER_PRESENT_EMPTY,
+          "user present: RedirectedPresent is taken");
+    check(agxw_submit_user_present_classify(present | AGXW_SUBMIT_FLAG_RESUBMISSION, 0, 0u) ==
+              AGXW_USER_PRESENT_EMPTY,
+          "user present: Present|Resubmission is taken");
+    check(agxw_submit_user_present_classify(present | AGXW_SUBMIT_FLAG_NULL_RENDERING, 0, 0u) ==
+              AGXW_USER_PRESENT_EMPTY,
+          "user present: Present|NullRendering is taken");
+    check(agxw_submit_user_present_classify(present | UINT32_C(0x80000000), 0, 0u) ==
+              AGXW_USER_PRESENT_EMPTY,
+          "user present: an unknown high bit beside Present does not change it");
+    check(agxw_submit_user_present_classify(present | flip, 0, 4096u) ==
+              AGXW_USER_PRESENT_DMA,
+          "user present: DMA bytes: taken, nothing executed");
+    check(agxw_submit_user_present_classify(AGXW_SUBMIT_FLAG_PAGING | present, 0, 0u) ==
+              AGXW_USER_PRESENT_NOT_OURS,
+          "user present: Paging|Present stays the scheduler handler's");
+    check(agxw_submit_user_present_classify(AGXW_SUBMIT_FLAG_CONTEXT_SWITCH | present, 0, 0u) ==
+              AGXW_USER_PRESENT_NOT_OURS,
+          "user present: ContextSwitch|Present stays the scheduler handler's");
+    check(agxw_submit_user_present_classify(0u, 0, 4096u) == AGXW_USER_PRESENT_NOT_OURS,
+          "user present: a render packet (no flags) is not taken");
+    check(agxw_submit_user_present_classify(AGXW_SUBMIT_FLAG_NULL_RENDERING |
+                                                AGXW_SUBMIT_FLAG_RESUBMISSION, 0, 0u) ==
+              AGXW_USER_PRESENT_NOT_OURS,
+          "user present: NullRendering|Resubmission without a present bit is not taken");
+    check(agxw_submit_user_present_classify(present | flip, 1, 0u) ==
+              AGXW_USER_PRESENT_NOT_OURS,
+          "user present: a valid GDI context's present is the CDD handler's");
+    /* Every combination of the nine WDK bits, on both context kinds, with and
+     * without DMA bytes. */
+    for (uint32_t flags = 0u; flags < UINT32_C(0x200); flags++) {
+        for (int cdd = 0; cdd <= 1; cdd++) {
+            for (uint64_t dma = 0u; dma <= 4096u; dma += 4096u) {
+                int presentish = (flags & (AGXW_SUBMIT_FLAG_PRESENT |
+                                           AGXW_SUBMIT_FLAG_REDIRECTED_PRESENT |
+                                           AGXW_SUBMIT_FLAG_FLIP |
+                                           AGXW_SUBMIT_FLAG_FLIP_WITH_NO_WAIT)) != 0u;
+                int scheduler = (flags & (AGXW_SUBMIT_FLAG_PAGING |
+                                          AGXW_SUBMIT_FLAG_CONTEXT_SWITCH)) != 0u;
+                uint32_t want = (!presentish || scheduler || cdd)
+                                    ? AGXW_USER_PRESENT_NOT_OURS
+                                    : (dma != 0u ? AGXW_USER_PRESENT_DMA
+                                                 : AGXW_USER_PRESENT_EMPTY);
+                if (agxw_submit_user_present_classify(flags, cdd, dma) != want)
+                    mismatches++;
+            }
+        }
+    }
+    check(mismatches == 0u,
+          "user present: all 2048 flag, context and DMA combinations classify as ruled");
+}
+
 int main(void)
 {
     test_fence_dependencies();
     test_preflight();
     test_transaction_lifecycle();
     test_transaction_failure_atomicity();
+    test_user_present_classify();
     printf("AgxwSubmitTests: %u checks, %u failures\n", checks, failures);
     return failures == 0u ? 0 : 1;
 }

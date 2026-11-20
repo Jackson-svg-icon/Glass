@@ -1485,6 +1485,19 @@ static void test_aperture_unmap_bookkeeping(void)
             ok = ok && l.s[i].dummy_page == 9u;
     ap_case("exact dummy replay changes nothing; a new dummy page rewrites it", ok);
 
+    /* The damage read's item 1: an unmap inside placeholders that already
+     * carry its dummy page changes nothing and needs no slot, even at a full
+     * ledger; a different dummy page still rewrites (and needs the slots). */
+    ap_init(&l, 3u);
+    ok = ap_map(&l, 10u, 10u, 1u) == 1 && ap_map(&l, 20u, 10u, 2u) == 1 &&
+         ap_map(&l, 40u, 5u, 3u) == 1 && ap_unmap_by(&l, 10u, 10u, 1u, 5u) == 1 &&
+         ap_unmap_by(&l, 20u, 10u, 2u, 5u) == 1 && l.count == 3u;
+    before = l;
+    ok = ok && ap_unmap_by(&l, 13u, 4u, 1u, 5u) == 2 && ap_same(&l, &before) &&
+         ap_unmap_by(&l, 15u, 10u, 0u, 5u) == 2 && ap_same(&l, &before) &&
+         ap_unmap_by(&l, 13u, 4u, 1u, 6u) == 0 && ap_same(&l, &before);
+    ap_case("unmap inside placeholders with the same dummy page needs no slot", ok);
+
     /* F13: the right remnant of a partial unmap begins further into the
      * allocation; the source lookup must find each allocation page where it is. */
     ap_init(&l, AP_CAP);
