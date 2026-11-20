@@ -140,6 +140,17 @@ def main():
         fault = (D / 'core/agxw_g17_boot.c').read_text()
         assert 'cpu_stop_all(b);' in function(fault, 'agxw_g17_boot_fault'), 'boot_fault stops both CPUs'
         j['copy_record'] = d
+        # Reviewer part 37 item 1: the origin record through its pinned decoder, once M writes it.
+        if origin:
+            rec = next(x for x in lines if x.startswith(b'RECORD-ORIGIN '))[14:].decode()
+            (o / 'refill-origin-v1.bin').write_bytes(bytes.fromhex(rec))
+            r = subprocess.run([sys.executable, '-I', str(R / 'integration/j813-unified-display/decode-refill-origin-v1.py'),
+                                str(o / 'refill-origin-v1.bin')], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            (o / 'refill-origin-v1.json').write_bytes(r.stdout)
+            assert r.returncode == 0, 'decode origin record'
+            d2 = json.loads(r.stdout)
+            assert d2['whole_map_fallbacks'] == 2 and d2['whole_map_copies'] > 0, d2
+            j['origin_record'] = d2
         # Mutants of the actual KMD snapshot code: each must fail the workflow.
         mutants = []
         # snapshot-copy-skipped mutates the copy that runs: since 0.20.3.0 U1b the whole-frame piece copy (the

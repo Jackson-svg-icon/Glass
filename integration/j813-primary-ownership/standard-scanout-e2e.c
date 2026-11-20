@@ -131,6 +131,18 @@ static RECT rect = {0, 0, 2560, 1664};
 static uint64_t pa[PAGES];
 static uint8_t *host[PAGES];
 
+/* Reviewer part 37 item 1: every snapshot acquire goes through here, so the case knows how many copies were made
+ * with the whole-frame map (whole_refuse clear) and how many with it forced NULL. */
+static unsigned whole_copies, forced_copies;
+static NTSTATUS acquire(ALLOC *x, AGXW_DISPLAY_PHYSICAL_REFERENCE *r, SIZE_T *n)
+{
+    NTSTATUS st = AgxwStandardSnapshotAcquireLocked(&adapter, x, x->Plan.allocation_size, r, PAGES, n);
+    if (st == 0) {
+        if (whole_refuse) forced_copies++;
+        else whole_copies++;
+    }
+    return st;
+}
 /* Present: the CPU-written shadow is copied into the standard primary (the
  * CDD present), then one immutable snapshot of the primary is taken. */
 static int present_copy(uint32_t seed, AGXW_DISPLAY_PHYSICAL_REFERENCE *r)
@@ -142,10 +154,7 @@ static int present_copy(uint32_t seed, AGXW_DISPLAY_PHYSICAL_REFERENCE *r)
         view.Allocation != &a)
         return -1;
     a.DisplayReferenceCount--;
-    return AgxwStandardSnapshotAcquireLocked(&adapter, &a, a.Plan.allocation_size, r, PAGES, &n) == 0 &&
-                   n == PAGES
-               ? 0
-               : 1;
+    return acquire(&a, r, &n) == 0 && n == PAGES ? 0 : 1;
 }
 /* The flip worker's share, modeled: register the snapshot with the DCP model,
  * map it through the actual scanout core (v3) and present it. */
@@ -194,9 +203,12 @@ int main(void)
     CHECK(sm_start() == 0 && sm_pages_per_surface() == PAGES,
           "DCP model: actual session and scanout cores up, external owner on the POST surface");
 
-    /* Present 1: snapshot -> v3 map -> swap -> exact D590. */
+    /* Present 1: snapshot -> v3 map -> swap -> exact D590. Reviewer part 37 item 1: its whole-frame map is forced
+     * NULL (both pieces), so this copy goes by spans and is counted in the persisted record below. */
+    whole_refuse = 1;
     CHECK(present_copy(0x51000001u, r1) == 0 && slot_of(r1) >= 0,
           "present 1: CPU-written frame copied into the primary and into an immutable snapshot");
+    whole_refuse = 0;
     CHECK(flip(r1, 0x51000001u, 0, &t1, &id1) == 0 && id1 != 0,
           "present 1: the snapshot's own pages mapped (v3) and presented");
     sm_serve(20000);
@@ -258,7 +270,7 @@ int main(void)
               "item 5: all-zero CPU frame copied into the primary");
         a.DisplayReferenceCount--;
     }
-    CHECK(AgxwStandardSnapshotAcquireLocked(&adapter, &a, a.Plan.allocation_size, r5, PAGES, &n) == 0 &&
+    CHECK(acquire(&a, r5, &n) == 0 &&
               snap_of(r5) == held3,
           "item 5: the zero frame takes the slot that held frame 3's nonzero bytes");
     CHECK(snapshot_byte(r5, 0) == 0 && snapshot_byte(r5, 8191) == 0 && snapshot_byte(r5, 17039359) == 0,
@@ -278,7 +290,7 @@ int main(void)
               "item 13: a partial CPU copy poisons that primary");
     }
     fail_copy = 0;
-    CHECK(AgxwStandardSnapshotAcquireLocked(&adapter, &a2, a2.Plan.allocation_size, r5, PAGES, &n) != 0 &&
+    CHECK(acquire(&a2, r5, &n) != 0 &&
               sm_current() == t4,
           "item 13: poisoned content is never snapshotted although a slot is free; the DCP keeps frame 4");
 
@@ -324,6 +336,18 @@ int main(void)
         for (size_t i = 0; i < sizeof(rec); i++)
             printf("%02x", ((const unsigned char *)&rec)[i]);
         printf("\n");
+#ifdef AGXW_ORIGIN_ACCOUNT
+        /* Reviewer part 37 item 1 (written before its code): the whole-frame map's counts in the persisted record,
+         * AgxwJ813RefillOriginV1 as the last flush above filled it. */
+        printf("RECORD-ORIGIN ");
+        for (size_t i = 0; i < sizeof(origin_rec); i++)
+            printf("%02x", ((const unsigned char *)&origin_rec)[i]);
+        printf("\n");
+        CHECK(forced_copies == 1u && origin_rec.whole_map_fallbacks == 2u,
+              "part 37 item 1: a forced NULL whole-frame map (present 1, both pieces) shows in the persisted record: whole_map_fallbacks == 2");
+        CHECK(whole_copies > 0u && origin_rec.whole_map_copies == whole_copies,
+              "part 37 item 1: the persisted record counts every other snapshot copy as mapped whole (whole_map_copies)");
+#endif
         locked = held_lock;
     }
     /* Ruling 10 (M4): the actual AgxwG17RenderTimeout (reset, then restart) on the live

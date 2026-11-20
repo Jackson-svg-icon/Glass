@@ -197,7 +197,10 @@ typedef struct {unsigned char*Bytes;SIZE_T ByteCount;PMDL Mdl;} AGXW_CDD_MAPPED_
 static NTSTATUS AgxwCddMapSpanLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*p,uint64_t base,uint64_t off,SIZE_T n,PAGXW_CDD_ALIAS_MDL m,PAGXW_CDD_MAPPED_SPAN v){(void)a;assert(locked&&base==p->source_base&&p->mapped&&off+n<=p->Plan.allocation_size);if(++map_calls==fail_map)return -1;if(n>65536)n=65536;v->Bytes=p->source_bytes+off;v->ByteCount=n;v->Mdl=&m->Mdl;return 0;}
 static void AgxwCddUnmapSpan(PAGXW_CDD_ALIAS_MDL m,PAGXW_CDD_MAPPED_SPAN v){(void)m;(void)v;assert(locked);}
 static NTSTATUS AgxwCddWholePagesValidLocked(PAGXW_ADAPTER a,uint64_t base,SIZE_T n){(void)a;(void)base;assert(locked&&n);return 0;}
-static NTSTATUS AgxwCddMapWholeLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*p,uint64_t base,SIZE_T n,PMDL m,SIZE_T cap,PAGXW_CDD_MAPPED_SPAN v){(void)a;(void)cap;assert(locked&&base>=p->source_base&&p->mapped&&base-p->source_base+n<=p->Plan.allocation_size&&m);v->Bytes=p->source_bytes+(base-p->source_base);v->ByteCount=n;v->Mdl=m;return 0;}
+/* Reviewer part 37 item 1: whole_refuse makes every whole-frame map return no mapping (a NULL map), as the real
+ * mapper reports it; the copy then falls back to the modelled spans. */
+static int whole_refuse;
+static NTSTATUS AgxwCddMapWholeLocked(PAGXW_ADAPTER a,const AGXW_ALLOCATION*p,uint64_t base,SIZE_T n,PMDL m,SIZE_T cap,PAGXW_CDD_MAPPED_SPAN v){(void)a;(void)cap;assert(locked&&base>=p->source_base&&p->mapped&&base-p->source_base+n<=p->Plan.allocation_size&&m);if(whole_refuse)return STATUS_INSUFFICIENT_RESOURCES;v->Bytes=p->source_bytes+(base-p->source_base);v->ByteCount=n;v->Mdl=m;return 0;}
 #else
 /* Mm-level model (0.20.3.0 U1b expectation commit): run-standard.py extracts the real AgxwCddMapSpanLocked and
  * AgxwCddUnmapSpan (and the whole-frame mapper once it exists) with their types, and they run on this.
