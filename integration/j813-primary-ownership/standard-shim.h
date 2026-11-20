@@ -193,8 +193,9 @@ static struct {void*p;PMDL m;} mm_map[16];
 static void*MmMapLockedPagesSpecifyCache(PMDL m,int mode,int cache,void*base,unsigned bug,unsigned prio){
  assert(m&&!base&&(m->MdlFlags&MDL_PAGES_LOCKED)&&m->ByteCount);
  size_t n=m->ByteCount/PAGE_SIZE;PPFN_NUMBER f=MmGetMdlPfnArray(m);int s=0;
- mm_last_mode=mode;mm_last_cache=cache;mm_last_bug=bug;mm_last_prio=prio;if(n>mm_max_pages)mm_max_pages=n;
+ mm_last_mode=mode;mm_last_cache=cache;mm_last_bug=bug;mm_last_prio=prio;
  if(mm_refuse_above&&n>(size_t)mm_refuse_above){mm_refused++;return NULL;}
+ if(n>mm_max_pages)mm_max_pages=n; /* the largest map MADE; a refused one is counted in mm_refused only */
  while(s<16&&mm_map[s].p)s++;assert(s<16);
  unsigned char*b=malloc(n*PAGE_SIZE);assert(b);for(size_t i=0;i<n;i++)model_page(f[i],b+i*PAGE_SIZE);
  mm_map[s].p=b;mm_map[s].m=m;mm_maps++;mm_live++;return b;}
