@@ -399,8 +399,9 @@ VOID AgxwG17RenderJournalPresentDrainRefused(PAGXW_ADAPTER Adapter, ULONG Flags,
  * direct primary the display references. DeviceLock held; counted, journalled
  * at counts 1, 2, 4, ... (layout at AGXW_G17_REASON_DIRECT_PRIMARY_BUSY). */
 _Use_decl_annotations_
-VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, BOOLEAN AllocationHeld,
-                                           BOOLEAN RecordHeld, ULONGLONG GpuVa)
+VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, ULONG Site,
+                                           BOOLEAN AllocationHeld, BOOLEAN RecordHeld,
+                                           ULONGLONG GpuVa)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     ULONG count;
@@ -411,7 +412,8 @@ VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, BO
     if (count == 0u || (count & (count - 1u)) != 0u)
         return;
     AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_DIRECT_PRIMARY_BUSY, STATUS_DEVICE_BUSY,
-                   (VmId & 0xffu) | (AllocationHeld ? 1u << 8 : 0u) | (RecordHeld ? 1u << 9 : 0u),
+                   (VmId & 0xffu) | (AllocationHeld ? 1u << 8 : 0u) | (RecordHeld ? 1u << 9 : 0u) |
+                       ((Site & 3u) << 10),
                    ((ULONGLONG)(count & 0xffffffu) << 40) | ((GpuVa >> 14) & UINT64_C(0xffffffffff)));
 }
 

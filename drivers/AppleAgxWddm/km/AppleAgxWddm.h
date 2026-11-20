@@ -4687,8 +4687,9 @@ VOID AgxwG17RenderJournalPresentDrainRefused(PAGXW_ADAPTER Adapter, ULONG Flags,
 /* FAILURE-MODES-user-present-path-2.md, records only (DeviceLock held; at
  * counts 1, 2, 4, ...): L4 a write set refused for a displayed direct primary;
  * Q12 a 16 KiB aperture table address resolved to its raw pages. */
-VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, BOOLEAN AllocationHeld,
-                                           BOOLEAN RecordHeld, ULONGLONG GpuVa);
+VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, ULONG Site,
+                                           BOOLEAN AllocationHeld, BOOLEAN RecordHeld,
+                                           ULONGLONG GpuVa);
 VOID AgxwG17RenderJournalRawTablePage(PAGXW_ADAPTER Adapter, ULONG Where, ULONGLONG RawPhysical);
 /* L3: TRUE when Plan is a standard primary's plan (Memory.c's own test). */
 BOOLEAN AgxwAllocationPlanStandardPrimary(const struct agxw_allocation_plan *Plan);

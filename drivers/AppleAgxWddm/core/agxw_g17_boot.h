@@ -773,10 +773,13 @@ enum agxw_g17_ddi_reason {
     AGXW_G17_REASON_PRESENT_REFUSED = 48,
     /* FAILURE-MODES-user-present-path-2.md L4, SUBMIT: a v6 write range named
      * a page of a direct primary the display still references, and the write
-     * set was refused STATUS_DEVICE_BUSY (as before; a record only). Counted;
-     * journalled at counts 1, 2, 4, ... status = STATUS_DEVICE_BUSY, where =
-     * vm [7:0] | allocation display reference held [8] | fallback record's
-     * display reference held [9]; detail = count << 40 | GPU VA >> 14 [39:0]. */
+     * set was refused STATUS_DEVICE_BUSY (as before; a record only). Counted
+     * over all three sites; journalled at counts 1, 2, 4, ... status =
+     * STATUS_DEVICE_BUSY, where = vm [7:0] | allocation display reference
+     * held [8] | fallback record's display reference held [9] | site [11:10]
+     * (agxw_g17_direct_primary_site: 1 and 2 are the race itself, the display
+     * took the reference after the acquire passed); detail = count << 40 |
+     * GPU VA >> 14 [39:0]. */
     AGXW_G17_REASON_DIRECT_PRIMARY_BUSY = 49,
     /* Q12 (the raw table page), BUILD_PAGING: a 16 KiB aperture address (a
      * parent entry, a FLUSH_TLB root or a SetRoot root: the only 16 KiB
@@ -788,6 +791,12 @@ enum agxw_g17_ddi_reason {
      * (saturating). A SetRoot that reaches it is refused afterwards as
      * RESOLVED_MISMATCH unless the desired root is that raw page. */
     AGXW_G17_REASON_RAW_TABLE_PAGE = 50
+};
+/* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
+enum agxw_g17_direct_primary_site {
+    AGXW_G17_DIRECT_PRIMARY_AT_ACQUIRE = 0,  /* AgxwPrimaryWritesAcquireLocked */
+    AGXW_G17_DIRECT_PRIMARY_AT_PUBLISH = 1,  /* AgxwPrimaryWritesValidateLocked, CheckMapping */
+    AGXW_G17_DIRECT_PRIMARY_AT_COMPLETE = 2  /* the same, from AgxwPrimaryWritesCompleteLocked */
 };
 /* AGXW_G17_REASON_SINGLE_PAGE verdicts (where[28:27]). */
 enum agxw_g17_single_page_verdict {

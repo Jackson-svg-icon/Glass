@@ -10689,7 +10689,9 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                 if (held || record_held) {
                     /* L4 (FAILURE-MODES-user-present-path-2.md): the same
                      * refusal as before, now recorded. */
-                    AgxwG17RenderJournalDirectPrimaryBusy(Adapter, VmId, held, record_held, va);
+                    AgxwG17RenderJournalDirectPrimaryBusy(Adapter, VmId,
+                                                          AGXW_G17_DIRECT_PRIMARY_AT_ACQUIRE,
+                                                          held, record_held, va);
                     status = STATUS_DEVICE_BUSY; goto Fail;
                 }
             }
@@ -10748,11 +10750,26 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
         record = AgxwMemoryFallbackAtLocked(ref->Allocation, ref->PageIndex);
         if (!AgxwPrimaryWriteAllocationValid(ref->Allocation) || record == NULL ||
             (Set->Pages[i].Write &&
-             (InterlockedCompareExchange(&ref->Allocation->PrimaryWriteReferenceCount, 0, 0) <= 0 ||
-              (!AgxwStandardPrimary(ref->Allocation) &&
-               (InterlockedCompareExchange(&ref->Allocation->DisplayReferenceCount, 0, 0) != 0 ||
-                InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0)))))
+             InterlockedCompareExchange(&ref->Allocation->PrimaryWriteReferenceCount, 0, 0) <= 0))
             return STATUS_DEVICE_BUSY;
+        if (Set->Pages[i].Write && !AgxwStandardPrimary(ref->Allocation)) {
+            BOOLEAN held =
+                InterlockedCompareExchange(&ref->Allocation->DisplayReferenceCount, 0, 0) != 0;
+            BOOLEAN record_held =
+                InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0;
+
+            if (held || record_held) {
+                /* L4: the race itself, seen after the acquire passed: at
+                 * publication (CheckMapping) or at completion. The same
+                 * refusal as before, now recorded. */
+                AgxwG17RenderJournalDirectPrimaryBusy(
+                    Adapter, Set->VmId,
+                    CheckMapping ? AGXW_G17_DIRECT_PRIMARY_AT_PUBLISH
+                                 : AGXW_G17_DIRECT_PRIMARY_AT_COMPLETE,
+                    held, record_held, Set->Pages[i].VirtualAddress);
+                return STATUS_DEVICE_BUSY;
+            }
+        }
     }
     if (CheckMapping) {
         /* Validate every standard source before any copy, then copy each
