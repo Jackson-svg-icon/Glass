@@ -181,23 +181,23 @@ void agxw_probe_init(struct agxw_probe_result *result,
     result->reported_segment_count = AGXW_SEGMENT_COUNT;
 }
 
-int agxw_probe_note_query(struct agxw_probe_result *result,
-                          enum agxw_probe_qai_bit which)
+void agxw_probe_note_query(struct agxw_probe_result *result,
+                           enum agxw_probe_qai_bit which)
 {
     uint32_t bit;
 
     if (result == NULL) {
-        return 0;
+        return;
     }
     if ((uint32_t)which >= (uint32_t)AGXW_PROBE_QAI_BIT_COUNT) {
-        return 0;
+        return;
     }
     bit = (uint32_t)1u << (uint32_t)which;
-    if ((result->qai_types_requested & bit) != 0u) {
-        return 0;
-    }
-    result->qai_types_requested |= bit;
-    return 1;
+    /* Atomic (0.20.3.0, batch-1 review): queries can race, and a plain |=
+     * could drop another query's bit, which the U2c latch (a compare of the
+     * mask before and after the switch) would then miss until that type's
+     * next query. */
+    (void)__atomic_fetch_or(&result->qai_types_requested, bit, __ATOMIC_SEQ_CST);
 }
 
 void agxw_probe_note_unsupported_query(struct agxw_probe_result *result,
