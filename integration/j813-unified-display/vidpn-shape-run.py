@@ -202,6 +202,13 @@ def main():
     TESTS_PREFIX = 'drivers/AppleDisplay/tests/'
     allowed_tests = sorted(x for x in other if x.startswith(TESTS_PREFIX))
     other = [x for x in other if not x.startswith(TESTS_PREFIX)]
+    # 0.20.3.0 U3 (design F, its own expectation commit): AppleDisplayJ813SessionPlatform.c drops the key flush of
+    # the periodic owner/session record write (17.2 ms mean, 48.4 ms max, on the D590 service thread on boot 162).
+    # That ONE named file is allowed, nothing more general. The check keeps its meaning: that file holds no VidPN
+    # code, and AppleDisplay.c's preprocessed identity below is checked as before.
+    U3_FILE = 'drivers/AppleDisplay/AppleDisplayJ813SessionPlatform.c'
+    allowed_u3 = sorted(x for x in other if x == U3_FILE)
+    other = [x for x in other if x != U3_FILE]
     agxw_build = (R / 'drivers/AppleAgxWddm/build-macos.sh').read_text()
     pred = body(src, 'AppleDisplayJ813DmmDisplayOnly')
     fill_sites = sorted(enclosing(src, m.start()) for m in re.finditer(r'\bAppleDisplayFillDmmSignalInfo\(', src))
@@ -393,7 +400,11 @@ def main():
                          'allowed_prefix': 'drivers/AppleDisplay/tests/',
                          'allowed_prefix_reason': 'the display driver\'s host gate and its records change with the '
                                                   'harness repairs; coordinator\'s ruling 2026-11-18',
-                         'allowed_files_seen': allowed_tests},
+                         'allowed_files_seen': allowed_tests,
+                         'allowed_file': U3_FILE,
+                         'allowed_file_reason': '0.20.3.0 U3: the periodic record write loses its key flush '
+                                                '(design F); the file holds no VidPN code',
+                         'allowed_file_seen': allowed_u3},
         'edid_sha256': hashlib.sha256(edid).hexdigest(), 'build_command': cmd_e, 'preprocess_command': pp_cmd,
         'inputs': before, 'hardware_qualified': False,
         'limits': ['dxgkrnl/DMM is modeled; its target-add rule is the hardware table in AppleDisplayJ813DmmTests.c '
