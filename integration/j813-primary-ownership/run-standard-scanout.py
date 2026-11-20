@@ -140,10 +140,19 @@ def main():
         j['copy_record'] = d
         # Mutants of the actual KMD snapshot code: each must fail the workflow.
         mutants = []
+        # snapshot-copy-skipped mutates the copy that runs: since 0.20.3.0 U1b the whole-frame piece copy (the
+        # released span copy is then the fallback, never taken on the modelled maps); before U1b, the span copy.
+        whole_copy = ('RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + at / NTASI_AGX_BO_UAT_PAGE_SIZE] +\n'
+                      '                              at % NTASI_AGX_BO_UAT_PAGE_SIZE,\n'
+                      '                          whole.Bytes + at, piece);')
+        if whole_copy in (o / 'actual.h').read_text():
+            copy_skipped = ('snapshot-copy-skipped', whole_copy, '(void)piece;')
+        else:
+            copy_skipped = ('snapshot-copy-skipped',
+                            'RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + index] + offset, span.Bytes + used, n);',
+                            '(void)used; (void)index; (void)offset; (void)pool;')
         for name, old, new in [
-                ('snapshot-copy-skipped',
-                 'RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + index] + offset, span.Bytes + used, n);',
-                 '(void)used; (void)index; (void)offset; (void)pool;'),
+                copy_skipped,
                 ('tdr-unified-pending',
                  'if (AgxwIsJ813UnifiedOwner(Adapter))\n    {',
                  'if (0)\n    {'),
