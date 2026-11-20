@@ -933,8 +933,14 @@ static NTSTATUS AgxwSubmitG17Locked(
     /* Do not open/modify a job under an unadvertised write-ownership ABI. */
     if (Adapter->G17PrimaryWriteContract !=
         (((const struct agxw_submit_private *)Submit->pDmaBufferPrivateData)->version ==
-            AGXW_SUBMIT_PRIVATE_VERSION_V6))
+            AGXW_SUBMIT_PRIVATE_VERSION_V6)) {
+        /* First-draw experiment: the refusal is journalled (sampled). */
+        if (Adapter->J813FirstDrawLift)
+            AgxwG17RenderJournalVersionRefused(
+                Adapter, STATUS_NOT_SUPPORTED, AGXW_J813_FD_SITE_DISPATCH,
+                ((const struct agxw_submit_private *)Submit->pDmaBufferPrivateData)->version);
         return STATUS_NOT_SUPPORTED;
+    }
     RtlZeroMemory(&read_context, sizeof(read_context));
     RtlZeroMemory(&source, sizeof(source));
     RtlZeroMemory(&header, sizeof(header));
@@ -1000,8 +1006,15 @@ static NTSTATUS AgxwSubmitArgumentsValidate(
              AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813))
             return STATUS_NOT_SUPPORTED;
         if (Adapter->G17PrimaryWriteContract &&
-            p->version != AGXW_SUBMIT_PRIVATE_VERSION_V6)
+            p->version != AGXW_SUBMIT_PRIVATE_VERSION_V6) {
+            /* First-draw experiment: a UMD sending another version is
+             * visible in the journal (sampled), not only in the event log. */
+            if (Adapter->J813FirstDrawLift)
+                AgxwG17RenderJournalVersionRefused(
+                    Adapter, STATUS_REVISION_MISMATCH,
+                    AGXW_J813_FD_SITE_VALIDATE, p->version);
             return STATUS_REVISION_MISMATCH;
+        }
     }
     total = (uint64_t)Submit->DmaBufferVirtualAddress +
             (uint64_t)Submit->DmaBufferSize;

@@ -14,6 +14,10 @@ uint32_t agxw_j813_np_gate_version(void);
 /* NO_PRODUCER journal entries: where bit set when the admission had recorded
  * J813NoGpuProducer (the gate refuses for the unified owner either way). */
 #define AGXW_J813_NP_WHERE_STATE_SET 0x200u
+/* First-draw experiment: a NO_PRODUCER entry with this where bit and status 0
+ * is not a refusal: it marks the first submit the AgxwJ813FirstDrawLift lift
+ * let through (once per G17 session). */
+#define AGXW_J813_NP_WHERE_LIFTED 0x400u
 #if defined(__cplusplus)
 }
 #endif

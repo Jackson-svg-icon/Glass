@@ -3806,7 +3806,13 @@ typedef struct _AGXW_ADAPTER {
      * were J813NoGpuProducerReserved: no size or offset change. */
     BOOLEAN J813UnifiedKept;
     volatile LONG J813NoProducerRefused[AGXW_J813_NP_KINDS];
-    ULONG J813NoProducerReserved;
+    /* First-draw experiment (FAILURE-MODES-first-draw-lift.md): TRUE only when
+     * the unified start, after consuming its arm, read the driver-key DWORD
+     * AgxwJ813FirstDrawLift equal to AGXW_J813_FIRST_DRAW_LIFT. Written once by
+     * AgxwG17BackendStart before Started, by nothing else; zeroed (off) at
+     * allocation. Takes a reserved byte: no size or offset change. */
+    BOOLEAN J813FirstDrawLift;
+    UCHAR J813NoProducerReserved[3];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4604,6 +4610,21 @@ VOID AgxwJ813DeleteDcpArms(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId);
+/* First-draw experiment (FAILURE-MODES-first-draw-lift.md): the driver-key
+ * DWORD AgxwJ813FirstDrawLift turns the lift on only with exactly this value;
+ * the start echoes what it saw as AgxwJ813FirstDrawState (0 off, 1 on). */
+#define AGXW_J813_FIRST_DRAW_LIFT 0x4631334Au /* 'J13F' */
+/* Under the lift, a submit refused for its private version is journalled as
+ * SUBMIT / AGXW_G17_REASON_PRIVATE_DATA, where = AGXW_J813_FD_WHERE_VERSION |
+ * site, detail = refusal count << 32 | the private's version, at counts 1, 2,
+ * 4, 8, ... only. Sites: AgxwSubmitArgumentsValidate, AgxwSubmitG17Locked. */
+#define AGXW_J813_FD_WHERE_VERSION 0x46440000u /* 'FD' << 16 */
+#define AGXW_J813_FD_SITE_VALIDATE 1u
+#define AGXW_J813_FD_SITE_DISPATCH 2u
+/* TRUE once per G17 session: the first submit the lift lets through. */
+BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter);
+/* Count a version refusal and journal it at power-of-two counts (above). */
+VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULONG Site, ULONG Version);
 /* Stage B: write AgxwG17BootTrace again, with the drains' kmd_waits
  * (no-op without a G17 session). PASSIVE only. */
 VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter);

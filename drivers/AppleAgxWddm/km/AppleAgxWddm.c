@@ -1363,6 +1363,24 @@ static VOID AgxwJ813StartFailedAfterArm(PAGXW_ADAPTER adapter, BOOLEAN Unified)
         AgxwJ813DeleteDcpArms(adapter);
 }
 
+/* First-draw experiment (FAILURE-MODES-first-draw-lift.md A4/A5): what the
+ * unified start saw, as the driver-key DWORD AgxwJ813FirstDrawState (0 off,
+ * 1 on). A failed write is ignored; the start goes on. PASSIVE. */
+static VOID AgxwJ813RecordFirstDrawState(PAGXW_ADAPTER adapter)
+{
+    HANDLE key = NULL;
+    UNICODE_STRING value;
+    ULONG state = adapter->J813FirstDrawLift ? 1u : 0u;
+
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(adapter->PhysicalDeviceObject,
+            PLUGPLAY_REGKEY_DRIVER, KEY_WRITE, &key)))
+        return;
+    RtlInitUnicodeString(&value, L"AgxwJ813FirstDrawState");
+    (VOID)ZwSetValueKey(key, &value, 0, REG_DWORD, &state, sizeof(state));
+    (VOID)ZwFlushKey(key);
+    ZwClose(key);
+}
+
 static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
                                    DXGK_START_INFO *DxgkStartInfo,
                                    DXGKRNL_INTERFACE *DxgkInterface,
@@ -1403,6 +1421,17 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     status = Unified ? AgxwG17ConsumeUnifiedArm(adapter) : AgxwG17ConsumeRenderArm(adapter);
     if (!NT_SUCCESS(status))
         return status;
+    /* First-draw experiment (FAILURE-MODES-first-draw-lift.md A1-A3): read
+     * once, here, only for the armed unified start. Absent, not a DWORD or
+     * any other value: off. */
+    if (Unified) {
+        ULONG lift = 0;
+        adapter->J813FirstDrawLift =
+            (AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
+                                    L"AgxwJ813FirstDrawLift", &lift) &&
+             lift == AGXW_J813_FIRST_DRAW_LIFT) ? TRUE : FALSE;
+        AgxwJ813RecordFirstDrawState(adapter);
+    }
     if (AgxwClaimStartDeviceMarker()) {
         (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
         AgxwJ813StartFailedAfterArm(adapter, Unified);
@@ -1450,6 +1479,11 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * just measured; before Started, so the first UMDRIVERPRIVATE query after
      * the start already names the G17G (integration/agx-wddm-g17-params). */
     AgxwG17PublishParams(adapter);
+    /* First-draw experiment (FAILURE-MODES-first-draw-lift.md B4): the
+     * unified start accepts only v6 submits (AgxwSubmitArgumentsValidate);
+     * under the lift the identity says so, so the UMD sends v6. */
+    if (Unified && adapter->J813FirstDrawLift)
+        adapter->Identity.submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V6;
     /* The dxgkrnl-facing half: VM/context backends, 42-bit root geometry,
      * allocation transaction pool, DDI journal. Nothing is rolled back. */
     status = AgxwG17RenderInitialize(adapter);
@@ -1518,8 +1552,10 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      * submit's JOB_OPEN takes it instead of allocating under the lock. */
     /* Stage E (FP18, ruled): no prewarm in the no-GPU-producer state. It
      * only allocates job memory for a first JOB_OPEN that this state refuses;
-     * nothing later in the start depends on it. */
-    if (!Unified)
+     * nothing later in the start depends on it.
+     * First-draw experiment (FAILURE-MODES-first-draw-lift.md C1-C3): under
+     * the lift the first JOB_OPEN can happen, so the prewarm runs. */
+    if (!Unified || adapter->J813FirstDrawLift)
         AgxwG17SessionStartPrewarm(adapter);
     *NumberOfVideoPresentSources = Unified ? displaySources : 0;
     *NumberOfChildren = Unified ? displayChildren : 0;

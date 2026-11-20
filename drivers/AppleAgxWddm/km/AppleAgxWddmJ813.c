@@ -289,6 +289,25 @@ NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, 
      * never open the gate. Every other adapter is unchanged. */
     if (!AgxwIsJ813UnifiedOwner(Adapter))
         return STATUS_SUCCESS;
+    /* First-draw experiment (FAILURE-MODES-first-draw-lift.md): under the
+     * lift every submit goes on to the split path's own checks. The first one
+     * leaves a NO_PRODUCER entry with status 0 and AGXW_J813_NP_WHERE_LIFTED
+     * (same where/detail layout as a refusal); nothing is counted as refused. */
+    if (Adapter->J813FirstDrawLift) {
+        if (AgxwG17RenderFirstDrawPassFirst(Adapter)) {
+            kind = agxw_j813_np_classify(Cmdbuf, CmdbufSize, (const uint8_t *)Private,
+                                         PrivateBytes, &declares_writes);
+            if (kind >= AGXW_J813_NP_KINDS)
+                kind = AGXW_J813_NP_OTHER;
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_NO_PRODUCER,
+                                 STATUS_SUCCESS,
+                                 kind | AGXW_J813_NP_WHERE_LIFTED |
+                                     (declares_writes != 0u ? AGXW_J813_NP_WHERE_DECLARES_WRITES : 0u) |
+                                     (Adapter->J813NoGpuProducer ? AGXW_J813_NP_WHERE_STATE_SET : 0u),
+                                 ((ULONGLONG)CmdbufSize << 32) | SubmissionFenceId);
+        }
+        return STATUS_SUCCESS;
+    }
     kind = agxw_j813_np_classify(Cmdbuf, CmdbufSize, (const uint8_t *)Private, PrivateBytes,
                                  &declares_writes);
     /* Range-checked against the array itself: any kind out of range is "other". */

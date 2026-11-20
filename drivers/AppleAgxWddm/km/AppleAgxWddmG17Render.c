@@ -221,6 +221,11 @@ typedef struct _AGXW_G17R_STATE {
      * encoded (AGXW_G17R_TIB_NONE before its first). */
     const struct agxw_g17_job *TibJob;
     uint32_t LastTib;
+    /* First-draw experiment (FAILURE-MODES-first-draw-lift.md, interlocked;
+     * written only under the adapter's J813FirstDrawLift): the first lifted
+     * submit was journalled; submits refused for their private version. */
+    volatile LONG FirstDrawPassMarked;
+    volatile LONG FirstDrawVersionRefused;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -285,6 +290,36 @@ VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG
 
     if (st != NULL)
         AgxwG17rRecord(st, Ddi, Reason, Status, Where, Detail);
+}
+
+/* First-draw experiment: TRUE exactly once per session, for the first submit
+ * AgxwJ813NoProducerRefuse lets through under the lift. */
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    return st != NULL && InterlockedCompareExchange(&st->FirstDrawPassMarked, 1, 0) == 0;
+}
+
+/* First-draw experiment: a submit refused for its private version. Every one
+ * is counted; only counts 1, 2, 4, 8, ... are journalled (at most 32 entries
+ * for any number of refusals), so the ring and its urgent flush are never
+ * flooded. where = AGXW_J813_FD_WHERE_VERSION | Site, detail = count << 32 |
+ * Version. */
+_Use_decl_annotations_
+VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULONG Site, ULONG Version)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONG count;
+
+    if (st == NULL)
+        return;
+    count = (ULONG)InterlockedIncrement(&st->FirstDrawVersionRefused);
+    if (count == 0u || (count & (count - 1u)) != 0u)
+        return;
+    AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PRIVATE_DATA, Status,
+                   AGXW_J813_FD_WHERE_VERSION | Site, ((ULONGLONG)count << 32) | Version);
 }
 
 _Use_decl_annotations_
@@ -2616,8 +2651,10 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
      * (AgxwG17rTakeTimeoutLocked: agxw_g17_boot_fault, cpu_stop_all) is never
      * armed, and AgxwG17RenderCpuAccessReadyLocked, which the CDD blt, the
      * snapshot refill, primary paging transfers and the unified stop's
-     * stage 0 require, stays as it was. */
-    if (AgxwIsJ813UnifiedOwner(Adapter))
+     * stage 0 require, stays as it was.
+     * First-draw experiment (FAILURE-MODES-first-draw-lift.md D1-D3): under
+     * the lift submits reach the firmware, so the split path below applies. */
+    if (AgxwIsJ813UnifiedOwner(Adapter) && !Adapter->J813FirstDrawLift)
     {
         AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
                        AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,
