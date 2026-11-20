@@ -1714,6 +1714,19 @@ VOID AgxwBackingPoolReleaseKernel(
 #define AGXW_G17_PRIMARY_CHUNKS (AGXW_G17_PRIMARY_PAGES / AGXW_G17_PRIMARY_CHUNK_PAGES)
 #define AGXW_G17_PRIMARY_CHUNK_BYTES ((AGXW_G17_PRIMARY_CHUNK_PAGES + 1u) * NTASI_AGX_BO_UAT_PAGE_SIZE)
 #define AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES 2048u /* one DCP 32 MiB window */
+/* U1b (0.20.3.0): the source MDL of one whole-frame mapping per refill. An
+ * MDL's Size is 16 bits, so one MDL describes at most this many 4 KiB pages
+ * (8185 on arm64: 33,525,760 bytes, more than a 2560x1664 frame's 4160). A
+ * longer refill is copied by 64 KiB spans, as released. */
+#define AGXW_CDD_WHOLE_PAGE_CAPACITY \
+    ((65535u - (ULONG)sizeof(MDL)) / (ULONG)sizeof(PFN_NUMBER))
+typedef struct _AGXW_CDD_WHOLE_MDL {
+    MDL Mdl;
+    PFN_NUMBER Pfns[AGXW_CDD_WHOLE_PAGE_CAPACITY];
+} AGXW_CDD_WHOLE_MDL;
+_Static_assert(
+    FIELD_OFFSET(AGXW_CDD_WHOLE_MDL, Pfns) == sizeof(MDL),
+    "whole-frame MDL PFN vector must immediately follow MDL");
 typedef struct _AGXW_STANDARD_SNAPSHOT {
     PAGXW_ALLOCATION Owner;
     uint64_t Generation;
@@ -1736,6 +1749,12 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     /* Fix (b) visibility (AgxwJ813SnapshotCopyV1), under DeviceLock. */
     struct agxw_j813_snapshot_copy_v1 CopyRecord;
     uint64_t CopyFlushedAt100ns;
+    /* U1b (0.20.3.0): the whole-frame source MDL, used only by
+     * AgxwStandardSnapshotCopyLocked under DeviceLock (both its callers hold
+     * it), and the refills copied by spans instead (a refused map, or more
+     * pages than one MDL describes). In memory only. */
+    AGXW_CDD_WHOLE_MDL WholeMap;
+    ULONG WholeMapFallbacks;
 } AGXW_G17_PRIMARY_POOL;
 
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
@@ -9255,6 +9274,69 @@ static VOID AgxwCddUnmapSpan(
         RtlZeroMemory(Storage, sizeof(*Storage));
 }
 
+/* U1b (0.20.3.0): Length bytes of Allocation from ApertureOffset in ONE
+ * mapping, through Mdl (Capacity PFNs). The PFN checks, the cache-type rule
+ * and the mapping arguments are AgxwCddMapSpanLocked's: BugCheckOnFailure
+ * FALSE, so a refused mapping returns NULL. STATUS_INSUFFICIENT_RESOURCES
+ * means only "not mappable at once" (that NULL, or more pages than Mdl
+ * holds), and the caller then copies by spans; an invalid PFN or range fails
+ * before anything is mapped. Unmap with AgxwCddUnmapSpan(NULL, Span). */
+static NTSTATUS AgxwCddMapWholeLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    uint64_t ApertureOffset, SIZE_T Length, PMDL Mdl, SIZE_T Capacity,
+    PAGXW_CDD_MAPPED_SPAN Span)
+{
+    SIZE_T first_page;
+    SIZE_T page_offset;
+    SIZE_T page_count;
+    PPFN_NUMBER pfns;
+    SIZE_T index;
+    MEMORY_CACHING_TYPE cache_type;
+
+    if (Adapter == NULL || Allocation == NULL || Mdl == NULL ||
+        Span == NULL || Length == 0u ||
+        (uint64_t)Length > Allocation->Plan.allocation_size ||
+        ApertureOffset > UINT64_MAX - Length) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    first_page = (SIZE_T)(ApertureOffset / PAGE_SIZE);
+    page_offset = (SIZE_T)(ApertureOffset & (PAGE_SIZE - 1u));
+    page_count = (page_offset + Length + PAGE_SIZE - 1u) / PAGE_SIZE;
+    if (first_page > Adapter->AperturePageCount ||
+        page_count > Adapter->AperturePageCount - first_page) {
+        return STATUS_INVALID_ADDRESS;
+    }
+    if (page_count > Capacity)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlZeroMemory(Span, sizeof(*Span));
+    MmInitializeMdl(Mdl, NULL, (ULONG)(page_count * PAGE_SIZE));
+    Mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    pfns = MmGetMdlPfnArray(Mdl);
+    for (index = 0u; index < page_count; index++) {
+        PFN_NUMBER pfn =
+            Adapter->AperturePagePfns[first_page + index];
+
+        if (pfn == AGXW_APERTURE_INVALID_PFN ||
+            (uint64_t)pfn >=
+                (AGXW_PHYSICAL_ADDRESS_LIMIT >> PAGE_SHIFT)) {
+            return STATUS_INVALID_ADDRESS;
+        }
+        pfns[index] = pfn;
+    }
+    cache_type = Allocation->Plan.cached != 0u
+                     ? MmCached : MmWriteCombined;
+    Span->Mapping = MmMapLockedPagesSpecifyCache(
+        Mdl, KernelMode, cache_type, NULL, FALSE,
+        NormalPagePriority | MdlMappingNoExecute);
+    if (Span->Mapping == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Span->Bytes = (PUCHAR)Span->Mapping + page_offset;
+    Span->ByteCount = Length;
+    Span->Mdl = Mdl;
+    return STATUS_SUCCESS;
+}
+
 /* Map at most one WDDM large page from the VidMm-owned local range. The range
  * has no permanent KMD alias; this temporary mapping exists only for a paging
  * transfer or fill and uses the allocation's declared cache class. */
@@ -12814,14 +12896,43 @@ BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE Handle)
 #define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3u
 /* Length bytes of Allocation (CPU-ready at Aperture) into Snapshot's pages,
  * then a full barrier: every byte is in the slot before anything can name it
- * to the DCP. The slots are MmNonCached. DeviceLock held. */
+ * to the DCP. The slots are MmNonCached. DeviceLock held.
+ * U1b (0.20.3.0): the source is mapped ONCE for the whole refill, through the
+ * pool's MDL, and copied in pieces that end at every 16 KiB slot page (pool
+ * pages are VA-contiguous only inside a chunk, and a slot may start
+ * mid-chunk). Only a mapping that cannot be had at once (a NULL map, or more
+ * pages than one MDL describes) falls back to the released 64 KiB span loop,
+ * counted; an invalid PFN fails the refill before any byte is copied. No
+ * mapping is kept across refills: VidMm may move the primary's pages. */
 static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
     PAGXW_ALLOCATION Allocation, uint64_t aperture, SIZE_T Length,
     AGXW_STANDARD_SNAPSHOT *snapshot)
 {
     AGXW_G17_PRIMARY_POOL *pool = Adapter->G17PrimaryPool;
+    AGXW_CDD_MAPPED_SPAN whole;
     NTSTATUS status;
     SIZE_T done = 0;
+    status = AgxwCddMapWholeLocked(Adapter, Allocation, aperture, Length,
+                                   &pool->WholeMap.Mdl,
+                                   AGXW_CDD_WHOLE_PAGE_CAPACITY, &whole);
+    if (NT_SUCCESS(status)) {
+        if (Allocation->Plan.cached) KeFlushIoBuffers(whole.Mdl, FALSE, TRUE);
+        KeMemoryBarrier();
+        for (SIZE_T at = 0; at < Length; ) {
+            SIZE_T piece = NTASI_AGX_BO_UAT_PAGE_SIZE - at % NTASI_AGX_BO_UAT_PAGE_SIZE;
+            if (piece > Length - at) piece = Length - at;
+            RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + at / NTASI_AGX_BO_UAT_PAGE_SIZE] +
+                              at % NTASI_AGX_BO_UAT_PAGE_SIZE,
+                          whole.Bytes + at, piece);
+            at += piece;
+        }
+        AgxwCddUnmapSpan(NULL, &whole);
+        KeMemoryBarrier();
+        return STATUS_SUCCESS;
+    }
+    if (status != STATUS_INSUFFICIENT_RESOURCES)
+        return status;
+    pool->WholeMapFallbacks++;
     while (done < Length) {
         AGXW_CDD_ALIAS_MDL storage;
         AGXW_CDD_MAPPED_SPAN span;
