@@ -61,6 +61,10 @@ MUTANTS=(
   'old':'        AgxwCddUnmapSpan(NULL, &whole);\n','new':'',
   'cases':['c1b_full_frame','c1b_unaligned_offset','c1b_odd_length','c1b_one_map','c1b_mode0_mid_chunk'],
   'must_fail':['FAIL c1b_one_map: map and unmap balance: unmaps == maps, none live after the refill']},
+ # Reviewer part 37, S3: the whole-frame mapper asks for a bugcheck on failure.
+ {'name':'m1b-bugcheck-true','what':'the whole-frame mapper passes BugCheckOnFailure TRUE','file':M,
+  'old':'\n        Mdl, KernelMode, cache_type, NULL, FALSE,\n','new':'\n        Mdl, KernelMode, cache_type, NULL, TRUE,\n',
+  'cases':['c1b_one_map'],'must_fail':['FAIL c1b_one_map: the map passes BugCheckOnFailure FALSE']},
  # U1a (design r2 A6).
  {'name':'m1a-no-dsb','what':'the whole-frame copy ends with KeMemoryBarrier (DMB SY) instead of the DSB SY','file':M,
   'old':'        AgxwCddUnmapSpan(NULL, &whole);\n        _DataSynchronizationBarrier();',
