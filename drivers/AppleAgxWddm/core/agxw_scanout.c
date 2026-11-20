@@ -163,3 +163,41 @@ uint32_t agxw_scanout_negotiation_order(enum agxw_scanout_version *out,
     }
     return count;
 }
+
+uint32_t agxw_display_flip_before_refill(uint32_t standard_state, int producer_mode,
+                                         int park_expired, uint32_t *cause)
+{
+    /* 958b0b3: a flip goes straight to the refill. */
+    (void)standard_state;
+    (void)producer_mode;
+    (void)park_expired;
+    if (cause != NULL)
+        *cause = AGXW_DISPLAY_CWRC_NONE;
+    return AGXW_DISPLAY_FLIP_REFILL;
+}
+
+uint32_t agxw_display_flip_after_refill(uint32_t standard_state, uint32_t outcome,
+                                        int park_expired, uint32_t *cause)
+{
+    /* 958b0b3: a refill that did not copy drops the flip. */
+    (void)standard_state;
+    (void)park_expired;
+    if (cause != NULL)
+        *cause = AGXW_DISPLAY_CWRC_NONE;
+    return outcome == AGXW_DISPLAY_REFILL_COPIED ? AGXW_DISPLAY_FLIP_REFILL
+                                                 : AGXW_DISPLAY_FLIP_DROP;
+}
+
+uint32_t agxw_display_park_decide(uint32_t parked_cause, uint64_t parked_generation,
+                                  int64_t parked_deadline, uint64_t generation, int64_t now,
+                                  int64_t *deadline_out)
+{
+    /* 958b0b3: nothing parks. */
+    (void)parked_cause;
+    (void)parked_generation;
+    (void)parked_deadline;
+    (void)generation;
+    if (deadline_out != NULL)
+        *deadline_out = now;
+    return AGXW_DISPLAY_PARK_EXPIRED;
+}

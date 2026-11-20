@@ -1498,6 +1498,32 @@ static void test_aperture_unmap_bookkeeping(void)
          ap_unmap_by(&l, 13u, 4u, 1u, 6u) == 0 && ap_same(&l, &before);
     ap_case("unmap inside placeholders with the same dummy page needs no slot", ok);
 
+    /* SetRoot after an unmap (FAILURE-MODES-user-present-path-2.md Q11): the
+     * history resolver asks every ledger entry whether it blocks the formerly
+     * bound root's pages. A placeholder left by the unmap does not; a live
+     * entry over those pages (another allocation mapped there) does. */
+    ap_init(&l, AP_CAP);
+    ok = ap_map(&l, 100u, 4u, 0u) == 1 && ap_map(&l, 0u, 10u, 5u) == 1 &&
+         ap_unmap(&l, 100u, 4u) == 1;
+    {
+        int blocked = 0;
+        struct agxw_aperture_entry e;
+
+        for (uint32_t i = 0u; i < l.capacity; i++) {
+            ap_read(&l, i, &e);
+            blocked |= agxw_aperture_history_blocks(&e, 100u, 4u);
+        }
+        ok = ok && !blocked;
+        ok = ok && ap_map(&l, 100u, 4u, 9u) == 1;
+        blocked = 0;
+        for (uint32_t i = 0u; i < l.capacity; i++) {
+            ap_read(&l, i, &e);
+            blocked |= agxw_aperture_history_blocks(&e, 100u, 4u);
+        }
+        ok = ok && blocked;
+    }
+    ap_case("SetRoot after an unmap: the placeholder does not block, a new live map does", ok);
+
     /* F13: the right remnant of a partial unmap begins further into the
      * allocation; the source lookup must find each allocation page where it is. */
     ap_init(&l, AP_CAP);

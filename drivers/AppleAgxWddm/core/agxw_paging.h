@@ -486,6 +486,11 @@ int agxw_aperture_unmap_plan(const struct agxw_aperture_ledger_ops *ops, uint64_
                              uint64_t dummy_page, struct agxw_aperture_map_plan *plan);
 void agxw_aperture_map_apply(const struct agxw_aperture_ledger_ops *ops, uint64_t offset,
                              uint64_t pages, const struct agxw_aperture_map_plan *plan);
+/* SetRoot's history resolver (km/AppleAgxWddmPaging.c): nonzero when ledger
+ * entry `e` keeps a formerly bound table root at [first_page, first_page +
+ * pages) from being accepted (FAILURE-MODES-user-present-path-2.md Q11). */
+int agxw_aperture_history_blocks(const struct agxw_aperture_entry *e, uint64_t first_page,
+                                 uint64_t pages);
 
 #if defined(__cplusplus)
 }

@@ -154,6 +154,27 @@ int agxw_create_allocation_plan(
  */
 int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan);
 
+/*
+ * A standard primary's CPU readiness (FAILURE-MODES-user-present-path-2.md Q3,
+ * Q7): the facts AgxwStandardCpuReadyLocked (km/AppleAgxWddmMemory.c) reads,
+ * and whether the CPU may touch the primary's CPU backing now. `snapshot` is
+ * nonzero for the snapshot refill (it only reads the backing), zero for the
+ * CDD writers. Nonzero = busy.
+ */
+struct agxw_standard_ready_facts {
+    uint8_t standard;         /* a standard primary or a standard shadow */
+    uint8_t cpu_write_active; /* PrimaryCpuWriteActive */
+    uint8_t cpu_write_failed; /* PrimaryCpuWriteFailed */
+    uint8_t destroy_pending;
+    uint8_t gpu_active;       /* StandardGpuActive (a published set names it) */
+    uint8_t gpu_idle;         /* every G17 VM idle (AgxwG17RenderCpuAccessReadyLocked) */
+    int32_t submission_refs;  /* SubmissionReferenceCount */
+    int32_t read_mapping_refs; /* ReadMappingReferenceCount */
+    int32_t write_refs;       /* PrimaryWriteReferenceCount: written pages of live sets */
+    int32_t quarantined_refs; /* QuarantinedWriteRefs: written pages of quarantined sets */
+};
+int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int snapshot);
+
 #if defined(__cplusplus)
 }
 #endif

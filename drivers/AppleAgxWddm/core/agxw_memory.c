@@ -304,3 +304,14 @@ int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan)
     plan->require_direct_aperture = plan->shareable != 0u ? 1u : 0u;
     return AGXW_MEMORY_OK;
 }
+
+int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int snapshot)
+{
+    /* 958b0b3: one form for every caller, and the GPU's global state. */
+    (void)snapshot;
+    if (facts == NULL)
+        return 1;
+    return !facts->standard || facts->cpu_write_active || facts->cpu_write_failed ||
+           facts->gpu_active || facts->destroy_pending || facts->submission_refs != 0 ||
+           facts->read_mapping_refs != 0 || !facts->gpu_idle;
+}

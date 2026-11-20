@@ -533,6 +533,73 @@ static void test_malformed_requests(void)
           "64 KiB round-up overflow is rejected by the planner");
 }
 
+/* Producer S1 C1.1, C1.16 (FAILURE-MODES-user-present-path-2.md Q3, Q7): a
+ * standard primary's readiness. The snapshot refill only reads the CPU
+ * backing: refused by a live write set or a quarantine, never by the GPU's
+ * global state or read references. The CDD writers keep their terms. */
+static int g_ready_failed;
+
+static void ready_case(const char *name, int ok)
+{
+    printf("agxw-memory: readiness case %s: %s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok)
+        g_ready_failed++;
+}
+
+static void test_standard_readiness(void)
+{
+    struct agxw_standard_ready_facts base, f;
+
+    memset(&base, 0, sizeof(base));
+    base.standard = 1u;
+    base.gpu_idle = 1u;
+    ready_case("an idle primary is ready for both forms",
+               !agxw_standard_cpu_busy(&base, 1) && !agxw_standard_cpu_busy(&base, 0));
+    f = base;
+    f.gpu_idle = 0u;
+    ready_case("snapshot refill: GPU work on other allocations does not refuse it",
+               !agxw_standard_cpu_busy(&f, 1));
+    ready_case("CDD write: GPU work on other allocations does not refuse it",
+               !agxw_standard_cpu_busy(&f, 0));
+    f = base;
+    f.gpu_active = 1u;
+    f.submission_refs = 1;
+    ready_case("snapshot refill: a published read-only set naming the primary does not refuse it",
+               !agxw_standard_cpu_busy(&f, 1));
+    ready_case("CDD write: a set naming the primary still refuses it",
+               agxw_standard_cpu_busy(&f, 0) != 0);
+    f = base;
+    f.read_mapping_refs = 1;
+    ready_case("snapshot refill: a read mapping does not refuse it; CDD write: it does",
+               !agxw_standard_cpu_busy(&f, 1) && agxw_standard_cpu_busy(&f, 0) != 0);
+    f = base;
+    f.gpu_active = 1u;
+    f.submission_refs = 2;
+    f.write_refs = 2;
+    ready_case("snapshot refill: a live write set refuses it",
+               agxw_standard_cpu_busy(&f, 1) != 0);
+    f.quarantined_refs = 2;
+    ready_case("snapshot refill: a quarantined set refuses it for good",
+               agxw_standard_cpu_busy(&f, 1) != 0);
+    f = base;
+    f.cpu_write_active = 1u;
+    ready_case("an open CPU write refuses both forms",
+               agxw_standard_cpu_busy(&f, 1) != 0 && agxw_standard_cpu_busy(&f, 0) != 0);
+    f = base;
+    f.cpu_write_failed = 1u;
+    ready_case("a failed CPU write refuses both forms",
+               agxw_standard_cpu_busy(&f, 1) != 0 && agxw_standard_cpu_busy(&f, 0) != 0);
+    f = base;
+    f.destroy_pending = 1u;
+    ready_case("a pending destroy refuses both forms",
+               agxw_standard_cpu_busy(&f, 1) != 0 && agxw_standard_cpu_busy(&f, 0) != 0);
+    f = base;
+    f.standard = 0u;
+    ready_case("not a standard primary or shadow: refused",
+               agxw_standard_cpu_busy(&f, 1) != 0 && agxw_standard_cpu_busy(&f, 0) != 0);
+    check(g_ready_failed == 0, "standard primary readiness cases");
+}
+
 int main(void)
 {
     test_native_page_span();
@@ -545,6 +612,7 @@ int main(void)
     test_resource_ownership();
     test_scanout_donor_adoption();
     test_malformed_requests();
+    test_standard_readiness();
 
     printf("agxw-memory: OK (%d checks)\n", g_checks);
     return 0;

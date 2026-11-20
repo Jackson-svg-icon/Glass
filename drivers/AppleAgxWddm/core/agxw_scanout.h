@@ -117,6 +117,56 @@ int agxw_scanout_policy_from_caps(const void *caps, uint32_t reply_bytes,
 uint32_t agxw_scanout_negotiation_order(enum agxw_scanout_version *out,
                                         uint32_t capacity);
 
+/*
+ * The flip worker's decisions (producer S1 and L2;
+ * FAILURE-MODES-user-present-path-2.md): what one READY flip does before and
+ * after its refill, and the park clock. `standard_state` is
+ * AgxwDisplayStandardPrimaryStateLocked's answer (0: not a standard primary).
+ */
+#define AGXW_DISPLAY_STANDARD_PRIMARY 0x1u
+#define AGXW_DISPLAY_STANDARD_QUARANTINED 0x2u
+#define AGXW_DISPLAY_STANDARD_CPU_WRITE_FAILED 0x4u
+#define AGXW_DISPLAY_STANDARD_NEVER_WRITTEN 0x8u
+#define AGXW_DISPLAY_STANDARD_WRITE_LIVE 0x10u
+
+enum agxw_display_flip_action {
+    AGXW_DISPLAY_FLIP_REFILL = 0,     /* go on to the refill (or, after it, the swap) */
+    AGXW_DISPLAY_FLIP_PARK_WRITE = 1, /* park: a live write set names the primary */
+    AGXW_DISPLAY_FLIP_PARK_SLOTS = 2, /* park: both snapshot slots unretired */
+    AGXW_DISPLAY_FLIP_RETAIN = 3,     /* complete with retained content (*cause) */
+    AGXW_DISPLAY_FLIP_DROP = 4        /* release without a completion (as before) */
+};
+enum agxw_display_cwrc_cause {
+    AGXW_DISPLAY_CWRC_NONE = 0,
+    AGXW_DISPLAY_CWRC_NEVER_WRITTEN = 1,    /* (a) producer mode only */
+    AGXW_DISPLAY_CWRC_SIZE_MISMATCH = 2,    /* (b) a standard primary's view no longer matches */
+    AGXW_DISPLAY_CWRC_EXPIRED = 3,          /* (c) the park's deadline */
+    AGXW_DISPLAY_CWRC_QUARANTINED = 4,      /* (d) */
+    AGXW_DISPLAY_CWRC_CPU_WRITE_FAILED = 5, /* (d) */
+    AGXW_DISPLAY_CWRC_NOT_SCANNABLE = 6     /* L2: another allocation's view fails the check */
+};
+enum agxw_display_refill_outcome {
+    AGXW_DISPLAY_REFILL_COPIED = 0,       /* the surface is ready */
+    AGXW_DISPLAY_REFILL_VIEW_REFUSED = 1, /* the view check (size, format, length) */
+    AGXW_DISPLAY_REFILL_SLOTS_BUSY = 2,   /* both snapshot slots unretired */
+    AGXW_DISPLAY_REFILL_OTHER = 3         /* any other failure */
+};
+uint32_t agxw_display_flip_before_refill(uint32_t standard_state, int producer_mode,
+                                         int park_expired, uint32_t *cause);
+uint32_t agxw_display_flip_after_refill(uint32_t standard_state, uint32_t outcome,
+                                        int park_expired, uint32_t *cause);
+
+/* The park clock: one 250 ms deadline per flip generation, whatever the
+ * cause. NEW: no park of this generation (*deadline_out = now + bound); WAIT:
+ * re-arm for the remainder (*deadline_out unchanged); EXPIRED: at or past it. */
+#define AGXW_DISPLAY_PARK_BOUND_100NS (250LL * 10000LL)
+#define AGXW_DISPLAY_PARK_NEW 0u
+#define AGXW_DISPLAY_PARK_WAIT 1u
+#define AGXW_DISPLAY_PARK_EXPIRED 2u
+uint32_t agxw_display_park_decide(uint32_t parked_cause, uint64_t parked_generation,
+                                  int64_t parked_deadline, uint64_t generation, int64_t now,
+                                  int64_t *deadline_out);
+
 #if defined(__cplusplus)
 }
 #endif

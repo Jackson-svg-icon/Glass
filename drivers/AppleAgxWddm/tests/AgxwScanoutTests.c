@@ -173,12 +173,109 @@ static void test_negotiation_order(void)
     check(agxw_scanout_negotiation_order(NULL, 3) == 0, "NULL out rejected");
 }
 
+/* Producer S1 (I1.5, I1.9) and L2 (FAILURE-MODES-user-present-path-2.md Q1,
+ * Q4, Q8, Q9): the flip worker's decisions for one READY flip. */
+static int g_flip_failed;
+
+static void flip_case(const char *name, int ok)
+{
+    printf("agxw-scanout: flip case %s: %s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok)
+        g_flip_failed++;
+}
+
+static void test_flip_decisions(void)
+{
+    const uint32_t p = AGXW_DISPLAY_STANDARD_PRIMARY;
+    const int64_t bound = AGXW_DISPLAY_PARK_BOUND_100NS;
+    uint32_t cause = 99u;
+    int64_t deadline = 0;
+
+    flip_case("a quarantined primary completes with retained content at once",
+              agxw_display_flip_before_refill(p | AGXW_DISPLAY_STANDARD_QUARANTINED, 0, 0,
+                                              &cause) == AGXW_DISPLAY_FLIP_RETAIN &&
+                  cause == AGXW_DISPLAY_CWRC_QUARANTINED);
+    flip_case("a failed CPU write completes with retained content at once",
+              agxw_display_flip_before_refill(p | AGXW_DISPLAY_STANDARD_CPU_WRITE_FAILED, 0, 0,
+                                              &cause) == AGXW_DISPLAY_FLIP_RETAIN &&
+                  cause == AGXW_DISPLAY_CWRC_CPU_WRITE_FAILED);
+    flip_case("a quarantine wins over a live write set",
+              agxw_display_flip_before_refill(p | AGXW_DISPLAY_STANDARD_QUARANTINED |
+                                                  AGXW_DISPLAY_STANDARD_WRITE_LIVE,
+                                              0, 0, &cause) == AGXW_DISPLAY_FLIP_RETAIN &&
+                  cause == AGXW_DISPLAY_CWRC_QUARANTINED);
+    flip_case("never written, outside producer mode: inert, the refill",
+              agxw_display_flip_before_refill(p | AGXW_DISPLAY_STANDARD_NEVER_WRITTEN, 0, 0,
+                                              &cause) == AGXW_DISPLAY_FLIP_REFILL);
+    flip_case("never written, in producer mode: retained",
+              agxw_display_flip_before_refill(p | AGXW_DISPLAY_STANDARD_NEVER_WRITTEN, 1, 0,
+                                              &cause) == AGXW_DISPLAY_FLIP_RETAIN &&
+                  cause == AGXW_DISPLAY_CWRC_NEVER_WRITTEN);
+    flip_case("a live write set parks the flip",
+              agxw_display_flip_before_refill(p | AGXW_DISPLAY_STANDARD_WRITE_LIVE, 0, 0,
+                                              &cause) == AGXW_DISPLAY_FLIP_PARK_WRITE);
+    flip_case("a live write set past the park's deadline: retained (expired)",
+              agxw_display_flip_before_refill(p | AGXW_DISPLAY_STANDARD_WRITE_LIVE, 0, 1,
+                                              &cause) == AGXW_DISPLAY_FLIP_RETAIN &&
+                  cause == AGXW_DISPLAY_CWRC_EXPIRED);
+    flip_case("a plain standard primary goes to the refill",
+              agxw_display_flip_before_refill(p, 0, 0, &cause) == AGXW_DISPLAY_FLIP_REFILL);
+    flip_case("another allocation goes to the refill as before",
+              agxw_display_flip_before_refill(0u, 0, 0, &cause) == AGXW_DISPLAY_FLIP_REFILL);
+
+    flip_case("copied: on to the swap",
+              agxw_display_flip_after_refill(p, AGXW_DISPLAY_REFILL_COPIED, 0, &cause) ==
+                  AGXW_DISPLAY_FLIP_REFILL);
+    flip_case("a standard primary's view refused (a mode set): retained (size)",
+              agxw_display_flip_after_refill(p, AGXW_DISPLAY_REFILL_VIEW_REFUSED, 0, &cause) ==
+                      AGXW_DISPLAY_FLIP_RETAIN &&
+                  cause == AGXW_DISPLAY_CWRC_SIZE_MISMATCH);
+    flip_case("both snapshot slots unretired: park",
+              agxw_display_flip_after_refill(p, AGXW_DISPLAY_REFILL_SLOTS_BUSY, 0, &cause) ==
+                  AGXW_DISPLAY_FLIP_PARK_SLOTS);
+    flip_case("slots still busy past the deadline: retained (expired)",
+              agxw_display_flip_after_refill(p, AGXW_DISPLAY_REFILL_SLOTS_BUSY, 1, &cause) ==
+                      AGXW_DISPLAY_FLIP_RETAIN &&
+                  cause == AGXW_DISPLAY_CWRC_EXPIRED);
+    flip_case("a standard primary's other refill failure: dropped as before",
+              agxw_display_flip_after_refill(p, AGXW_DISPLAY_REFILL_OTHER, 0, &cause) ==
+                  AGXW_DISPLAY_FLIP_DROP);
+    flip_case("L2: another allocation's view refused: retained (not scannable)",
+              agxw_display_flip_after_refill(0u, AGXW_DISPLAY_REFILL_VIEW_REFUSED, 0, &cause) ==
+                      AGXW_DISPLAY_FLIP_RETAIN &&
+                  cause == AGXW_DISPLAY_CWRC_NOT_SCANNABLE);
+    flip_case("another allocation's other failure: dropped as before",
+              agxw_display_flip_after_refill(0u, AGXW_DISPLAY_REFILL_OTHER, 0, &cause) ==
+                  AGXW_DISPLAY_FLIP_DROP);
+
+    flip_case("the first park of a generation: a 250 ms deadline",
+              agxw_display_park_decide(0u, 0u, 0, 7u, 1000, &deadline) == AGXW_DISPLAY_PARK_NEW &&
+                  deadline == 1000 + bound);
+    flip_case("an early wake: re-armed for the same deadline",
+              agxw_display_park_decide(1u, 7u, 1000 + bound, 7u, 1000 + bound / 2, &deadline) ==
+                      AGXW_DISPLAY_PARK_WAIT &&
+                  deadline == 1000 + bound);
+    flip_case("at the deadline: expired",
+              agxw_display_park_decide(1u, 7u, 1000 + bound, 7u, 1000 + bound, &deadline) ==
+                  AGXW_DISPLAY_PARK_EXPIRED);
+    flip_case("a newer flip generation: a new park and deadline",
+              agxw_display_park_decide(1u, 7u, 1000 + bound, 8u, 1000 + bound + 5, &deadline) ==
+                      AGXW_DISPLAY_PARK_NEW &&
+                  deadline == 1000 + bound + 5 + bound);
+    flip_case("a cancelled park (no cause): a new park",
+              agxw_display_park_decide(0u, 7u, 1000 + bound, 7u, 2000, &deadline) ==
+                      AGXW_DISPLAY_PARK_NEW &&
+                  deadline == 2000 + bound);
+    check(g_flip_failed == 0, "flip worker decision cases");
+}
+
 int main(void)
 {
     test_guid_distinctness();
     test_zeroed_caps_are_conservative();
     test_capable_caps();
     test_negotiation_order();
+    test_flip_decisions();
     printf("agxw-scanout: OK (%d checks)\n", g_checks);
     return 0;
 }
