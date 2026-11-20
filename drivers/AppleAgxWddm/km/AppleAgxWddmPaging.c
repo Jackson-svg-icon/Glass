@@ -2066,18 +2066,6 @@ static void AgxwApertureLedgerKeep(void *Context, uint32_t Index,
     mapping->NumberOfPages = (SIZE_T)Pages;
 }
 
-/* The 0.20.2.0 unmap's right remnant: the range moves, the
- * allocation-relative offset does not. */
-static void AgxwApertureLedgerResize(void *Context, uint32_t Index,
-                                     uint64_t Offset, uint64_t Pages)
-{
-    PAGXW_APERTURE_MAPPING mapping =
-        &((PAGXW_ADAPTER)Context)->ApertureMappings[Index];
-
-    mapping->OffsetInPages = (SIZE_T)Offset;
-    mapping->NumberOfPages = (SIZE_T)Pages;
-}
-
 static void AgxwApertureLedgerRelease(void *Context, uint32_t Index)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
@@ -2095,7 +2083,6 @@ static VOID AgxwApertureLedger(PAGXW_ADAPTER Adapter,
     Ledger->read = AgxwApertureLedgerRead;
     Ledger->copy = AgxwApertureLedgerCopy;
     Ledger->keep = AgxwApertureLedgerKeep;
-    Ledger->resize = AgxwApertureLedgerResize;
     Ledger->release = AgxwApertureLedgerRelease;
 }
 
@@ -2209,6 +2196,7 @@ static NTSTATUS AgxwUnmapApertureSegment(
     PAGXW_PAGE_TABLE_TRANSACTION table_transaction = NULL;
     struct agxw_aperture_ledger_ops ledger;
     struct agxw_aperture_map_plan plan;
+    ULONG index;
     int result;
     NTSTATUS status;
 
@@ -2233,11 +2221,11 @@ static NTSTATUS AgxwUnmapApertureSegment(
         (uint64_t)(ULONG_PTR)Args->UnmapApertureSegment.hAllocation,
         (uint64_t)Args->UnmapApertureSegment.DummyPage.QuadPart, &plan);
     if (result == AGXW_APERTURE_UNMAP_NOTHING) {
-        /* No single entry contains the range (dxgkrnl may issue an
-         * allocationless detach for system paging state that never acquired
-         * a driver allocation; there is no hardware GART to tear down), an
-         * exact replay of the same detach, or other handles: success, and
-         * failing a paging detach is fatal. */
+        /* No entry overlaps the range (dxgkrnl may issue an allocationless
+         * detach for system paging state that never acquired a driver
+         * allocation; there is no hardware GART to tear down) or an exact
+         * replay of the same detach: success, and failing a paging detach is
+         * fatal. */
         return STATUS_SUCCESS;
     }
     if (result == AGXW_APERTURE_MAP_ERR_SLOTS) {
@@ -2246,18 +2234,29 @@ static NTSTATUS AgxwUnmapApertureSegment(
     if (result != AGXW_APERTURE_MAP_OK) {
         return STATUS_INVALID_DEVICE_STATE;
     }
-    mapping = &Adapter->ApertureMappings[plan.single_index];
-    /* Direct scanout retains this exact durable aperture generation until the
-     * display transport retires it. Splitting or replacing the interval would
-     * redirect the physical vector while AppleDisplay still consumes it. */
-    status = AgxwStandardBackingMutationReadyLocked(Adapter, mapping->Allocation);
-    if (!NT_SUCCESS(status)) return status;
-    if (InterlockedCompareExchange(
-            &mapping->DisplayReferenceCount, 0, 0) != 0) {
-        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 187);
-        return STATUS_DEVICE_BUSY;
+    /* Every live entry the range takes over, whatever its handles (Windows
+     * owns the range; FAILURE-MODES-aperture-map.md U4): direct scanout
+     * retains its exact durable aperture generation until the display
+     * transport retires it, and accepted GPU/CPU work holds a standard
+     * primary's pages. A dummy has no pages and its Allocation may name a
+     * destroyed allocation: it is not asked. */
+    for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
+        mapping = &Adapter->ApertureMappings[index];
+        if (!mapping->InUse || mapping->Dummy ||
+            !AgxwApertureRangesOverlap(
+                offset, pages, mapping->OffsetInPages,
+                mapping->NumberOfPages)) {
+            continue;
+        }
+        status = AgxwStandardBackingMutationReadyLocked(Adapter, mapping->Allocation);
+        if (!NT_SUCCESS(status)) return status;
+        if (InterlockedCompareExchange(
+                &mapping->DisplayReferenceCount, 0, 0) != 0) {
+            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 187);
+            return STATUS_DEVICE_BUSY;
+        }
     }
-    if (!mapping->Dummy) {
+    if (plan.live != 0u) {
         status = AgxwPageTableShadowUnmapPreflightLocked(
             Adapter, offset, pages, &table_transaction);
         if (!NT_SUCCESS(status))

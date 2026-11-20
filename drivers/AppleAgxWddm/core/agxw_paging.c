@@ -1079,6 +1079,7 @@ int agxw_aperture_unmap_plan(const struct agxw_aperture_ledger_ops *ops, uint64_
 {
     struct agxw_aperture_entry e;
     uint32_t covered = 0u, free0 = AGXW_APERTURE_NONE, free1 = AGXW_APERTURE_NONE;
+    uint32_t index;
     int result;
 
     result = agxw_aperture_plan_begin(ops, offset, pages, 1u, plan);
@@ -1086,20 +1087,28 @@ int agxw_aperture_unmap_plan(const struct agxw_aperture_ledger_ops *ops, uint64_
         result = agxw_aperture_census(ops, offset, offset + pages, plan, &covered, &free0, &free1);
     if (result != AGXW_APERTURE_MAP_OK)
         return result;
-    /* 0.20.2.0 rules (km/AppleAgxWddmPaging.c UNMAP before this): one entry
-     * must contain the whole range, else success with no change; so must an
-     * exact replay of a dummy with the same dummy page, and a request whose
-     * non-NULL handles differ from the entry's. */
-    if (plan->single_index == AGXW_APERTURE_NONE)
+    /* Windows owns the aperture range: after this call the whole range is
+     * one dummy, whatever entries it crossed, whatever handles they were
+     * recorded under. A range touching no entry (an allocationless detach of
+     * state that never had a driver mapping) and an exact replay of a dummy
+     * with the same dummy page succeed with no change. */
+    if (plan->overlaps == 0u)
         return AGXW_APERTURE_UNMAP_NOTHING;
-    ops->read(ops->context, plan->single_index, &e);
-    if (e.offset > offset || e.offset + e.pages < offset + pages)
-        return AGXW_APERTURE_UNMAP_NOTHING;
-    if (e.dummy && e.offset == offset && e.pages == pages && e.dummy_page == dummy_page)
-        return AGXW_APERTURE_UNMAP_NOTHING;
-    if ((device != 0u && e.owner_device != device) ||
-        (allocation != 0u && e.owner_allocation != allocation))
-        return AGXW_APERTURE_UNMAP_NOTHING;
+    if (plan->single_index != AGXW_APERTURE_NONE) {
+        ops->read(ops->context, plan->single_index, &e);
+        if (e.dummy && e.offset == offset && e.pages == pages && e.dummy_page == dummy_page)
+            return AGXW_APERTURE_UNMAP_NOTHING;
+    }
+    /* Other handles are counted, never compared further (a recorded handle
+     * may name a destroyed allocation) and never refused (fatal). */
+    for (index = 0u; index < ops->capacity; index++) {
+        ops->read(ops->context, index, &e);
+        if (e.in_use && !e.dummy &&
+            agxw_aperture_overlaps(offset, offset + pages, e.offset, e.offset + e.pages) &&
+            ((device != 0u && e.owner_device != device) ||
+             (allocation != 0u && e.owner_allocation != allocation)))
+            plan->foreign++;
+    }
     return agxw_aperture_plan_slots(plan, covered, free0, free1);
 }
 
@@ -1111,19 +1120,17 @@ void agxw_aperture_map_apply(const struct agxw_aperture_ledger_ops *ops, uint64_
     uint32_t index;
 
     if (ops == NULL || ops->read == NULL || ops->copy == NULL || ops->keep == NULL ||
-        ops->resize == NULL || ops->release == NULL || plan == NULL || pages == 0u ||
+        ops->release == NULL || plan == NULL || pages == 0u ||
         offset > UINT64_MAX - pages || plan->new_slot == AGXW_APERTURE_NONE)
         return;
     end = offset + pages;
-    /* Remnants first, while the entries still have their old extents. */
+    /* Remnants first, while the entries still have their old extents. A tail
+     * remnant begins further into the allocation (keep moves its offset). */
     if (plan->right_index != AGXW_APERTURE_NONE) {
         ops->read(ops->context, plan->right_index, &e);
         if (plan->right_slot != plan->right_index)
             ops->copy(ops->context, plan->right_index, plan->right_slot);
-        if (plan->take_live)
-            ops->resize(ops->context, plan->right_slot, end, e.offset + e.pages - end);
-        else
-            ops->keep(ops->context, plan->right_slot, end, e.offset + e.pages - end);
+        ops->keep(ops->context, plan->right_slot, end, e.offset + e.pages - end);
     }
     if (plan->left_index != AGXW_APERTURE_NONE) {
         ops->read(ops->context, plan->left_index, &e);

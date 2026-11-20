@@ -1058,14 +1058,6 @@ static void ap_read(void *context, uint32_t index, struct agxw_aperture_entry *o
     out->dummy = l->s[index].dummy;
 }
 
-static void ap_resize(void *context, uint32_t index, uint64_t offset, uint64_t pages)
-{
-    struct ap_ledger *l = (struct ap_ledger *)context;
-
-    l->s[index].offset = offset;
-    l->s[index].pages = pages;
-}
-
 static void ap_copy(void *context, uint32_t from, uint32_t to)
 {
     struct ap_ledger *l = (struct ap_ledger *)context;
@@ -1104,7 +1096,6 @@ static void ap_ops(struct ap_ledger *l, struct agxw_aperture_ledger_ops *ops)
     ops->read = ap_read;
     ops->copy = ap_copy;
     ops->keep = ap_keep;
-    ops->resize = ap_resize;
     ops->release = ap_release;
 }
 

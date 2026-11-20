@@ -456,8 +456,6 @@ struct agxw_aperture_ledger_ops {
     void (*read)(void *context, uint32_t index, struct agxw_aperture_entry *out);
     void (*copy)(void *context, uint32_t from, uint32_t to);
     void (*keep)(void *context, uint32_t index, uint64_t offset, uint64_t pages);
-    /* 0.20.2.0 unmap only: like keep, but the allocation-relative offset stays */
-    void (*resize)(void *context, uint32_t index, uint64_t offset, uint64_t pages);
     void (*release)(void *context, uint32_t index);
 };
 #define AGXW_APERTURE_NONE UINT32_MAX
