@@ -103,7 +103,8 @@ MUTANTS = [
 CASES = ['h1-modeset-01', 'h1-modeset-05', 'blt-after-01', 'blt-after-04', 'blt-after-05', 'non-unified-cookie',
          'modeset-missing-01', 'modeset-missing-05', 'null-allocation-set',
          'cookie-modechange', 'h1-sequence', 'cookie-flip', 'cookie-blt', 'fresh-each-present', 'record-counts', 'hold-both-busy', 'first-into-slot0', 'quiesce-race', 'stuck-swap',
-         'no-dart-per-present', 'three-buffers', 'byte-exact', 'destroyed-allocation', 'partial-copy']
+         'no-dart-per-present', 'three-buffers', 'byte-exact', 'destroyed-allocation', 'partial-copy',
+         'origin-counts', 'origin-flush-with-v1']
 
 
 # 0.20.3.0 origin counter: the pinned decoder's own cases. The coordinator's ruling of 2026-11-19: 56 bytes, a header
@@ -149,6 +150,31 @@ def decoder_cases(o):
         out[name] = {'result': 'PASS' if ok else 'FAIL', 'line': '%s %s: %s' % ('PASS' if ok else 'FAIL', name, what),
                      'returncode': r.returncode, 'stdout': r.stdout[-400:], 'stderr': r.stderr[-400:]}
     return out
+
+
+def origin_decoded(o, case_log):
+    """Case 23 (origin-counts) on the code: its two records through the pinned decoder, with its V1 cross-check."""
+    import re
+    text = case_log.read_text() if case_log.exists() else ''
+    m = re.search(r'(?m)^RECORD-ORIGIN ([0-9a-f]+)$', text)
+    v = re.search(r'(?m)^RECORD-V1 ([0-9a-f]+)$', text)
+    what = 'origin-counts: its records decode with decode-refill-origin-v1.py (3 and 4; copies and flushes match V1)'
+    res = {'result': 'FAIL', 'line': 'FAIL ' + what}
+    if not m or not v:
+        return res
+    ob, vb = o / 'origin-counts-origin.bin', o / 'origin-counts-v1.bin'
+    ob.write_bytes(bytes.fromhex(m.group(1)))
+    vb.write_bytes(bytes.fromhex(v.group(1)))
+    r = subprocess.run([sys.executable, '-I', str(ORIGIN_DECODER), str(ob), str(vb)], capture_output=True, text=True)
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        d = {}
+    x = d.get('cross_check', {})
+    ok = r.returncode == 0 and d.get('set_address_copies') == 3 and d.get('blt_represent_copies') == 4 and \
+        x.get('copies_match') is True and x.get('flushes_match') is True
+    res.update(decoded=d, stderr=r.stderr[-400:], result='PASS' if ok else 'FAIL', line=('PASS ' if ok else 'FAIL ') + what)
+    return res
 
 
 def pin(p):
@@ -221,10 +247,11 @@ def main():
         mutants.append({'name': name, 'killed': bool(killers), 'killed_by': killers})
     runs['mutants'] = mutants
     decoder = decoder_cases(o)
+    decoded = origin_decoded(o, o / 'code' / 'case-origin-counts.log')
     same_elsewhere = runs['pre_ruling8']['cases']['non-unified-cookie']['result'] == 'PASS'
     code_ok = all(c['result'] == 'PASS' for c in runs['code']['cases'].values()) and \
         all(m['killed'] for m in mutants if not m.get('identical_to_code')) and same_elsewhere and \
-        all(c['result'] == 'PASS' for c in decoder.values())
+        all(c['result'] == 'PASS' for c in decoder.values()) and decoded['result'] == 'PASS'
     fails_on_base = sorted(c for c, v in runs['base']['cases'].items() if v['result'] != 'PASS')
     assert all(pin(pathlib.Path(p)) == v for p, v in before.items()), 'an input changed during the run'
     result = {
@@ -236,6 +263,7 @@ def main():
                                                if v['result'] != 'PASS'),
         'non_unified_unchanged': same_elsewhere, 'runs': runs, 'inputs': before,
         'origin_decoder_cases': decoder, 'origin_decoder_sha256': pin(ORIGIN_DECODER)['sha256'],
+        'origin_decoded': decoded,
         'modelled': ['Windows kernel services, work items (run by a pump), DPC requests, DXGK callbacks',
                      'Memory.c: the byte copy into a snapshot slot (fix: FillLocked/SlotPages; base: the '
                      'acquire on a cache miss), allocation views; exact, counted, lock state recorded',
@@ -248,7 +276,7 @@ def main():
                       'fails_on_base': fails_on_base,
                       'fails_before_ruling8': result['cases_failing_before_ruling8'],
                       'non_unified_unchanged': same_elsewhere,
-                      'origin_decoder': [c['line'] for c in decoder.values()],
+                      'origin_decoder': [c['line'] for c in decoder.values()] + [decoded['line']],
                       'mutants': {m['name']: ('identical to code' if m.get('identical_to_code') else m['killed_by'])
                                   for m in mutants}}))
     return 0 if code_ok else 1
