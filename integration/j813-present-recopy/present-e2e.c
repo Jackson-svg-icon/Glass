@@ -144,6 +144,7 @@ static void case_record_counts(void)
  * F-o-3 a write of its own (case 24: written exactly when V1 is, right after it, on the same open key); F-o-4 a held
  * or failed present counted (only copies count; V1 shows none held or failed). */
 #define ORIGIN_BYTES 56u
+static NTSTATUS flip_at(MODEL_ALLOC *a, uint32_t seed, PHYSICAL_ADDRESS address); /* below, with the cookie cases */
 static const uint8_t *origin_raw(ULONG *size) { return model_reg("AgxwJ813RefillOriginV1", size); }
 static uint64_t le_at(const uint8_t *b, unsigned off, unsigned n)
 {
