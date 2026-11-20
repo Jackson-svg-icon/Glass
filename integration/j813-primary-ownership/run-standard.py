@@ -15,7 +15,27 @@ H=Path(__file__).resolve().parent;R=H.parents[1]
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 CASES=['c1b_full_frame','c1b_unaligned_offset','c1b_odd_length','c1b_bad_pfn','c1b_map_refused','c1b_one_map','c1b_mode0_mid_chunk']
 E2E='standard_33'  # the 33 standard checks, judged as one case beside the U1b cases
-MUTANTS=()
+M='drivers/AppleAgxWddm/km/AppleAgxWddmMemory.c'
+MUTANTS=(
+ # U1b (design r2 A5). Each is one exact edit of the tree's M, applied to a copy.
+ {'name':'m1b-no-fallback','what':'a refused whole-frame map fails the refill instead of falling back to the span loop','file':M,
+  'old':'    if (status != STATUS_INSUFFICIENT_RESOURCES)\n        return status;\n    pool->WholeMapFallbacks++;\n',
+  'new':'    if (!NT_SUCCESS(status))\n        return status;\n    pool->WholeMapFallbacks++;\n',
+  'cases':['c1b_map_refused'],'must_fail':['FAIL c1b_map_refused: the refill succeeds through the span fallback (STATUS_SUCCESS)']},
+ {'name':'m1b-fallback-on-bad-pfn','what':'an invalid PFN also falls back to the span loop','file':M,
+  'old':'    if (status != STATUS_INSUFFICIENT_RESOURCES)\n        return status;\n',
+  'new':'    if (status != STATUS_INSUFFICIENT_RESOURCES && status != STATUS_INVALID_ADDRESS)\n        return status;\n',
+  'cases':['c1b_bad_pfn'],'must_fail':['FAIL c1b_bad_pfn: refill: no byte of the slot written']},
+ {'name':'m1b-piece-off-by-one','what':'each whole-frame copy piece one byte longer than the rest of its slot page','file':M,
+  'old':'            SIZE_T piece = NTASI_AGX_BO_UAT_PAGE_SIZE - at % NTASI_AGX_BO_UAT_PAGE_SIZE;\n',
+  'new':'            SIZE_T piece = NTASI_AGX_BO_UAT_PAGE_SIZE - at % NTASI_AGX_BO_UAT_PAGE_SIZE + 1u;\n',
+  'cases':['c1b_full_frame','c1b_unaligned_offset','c1b_odd_length','c1b_mode0_mid_chunk'],
+  'must_fail':['FAIL c1b_mode0_mid_chunk: each copy piece ends at a 16 KiB slot page (no piece crosses one)']},
+ {'name':'m1b-no-unmap','what':'the whole-frame mapping is never unmapped','file':M,
+  'old':'        AgxwCddUnmapSpan(NULL, &whole);\n','new':'',
+  'cases':['c1b_full_frame','c1b_unaligned_offset','c1b_odd_length','c1b_one_map','c1b_mode0_mid_chunk'],
+  'must_fail':['FAIL c1b_one_map: map and unmap balance: unmaps == maps, none live after the refill']},
+)
 def run_mutant(m,tree,out,base_cases,base_failures):
  """Copy tree/drivers, apply the edit once, run this workflow on the copy, judge it against the unmutated run."""
  mdir=out/('mutant-'+m['name']);rec={k:m[k] for k in ('name','what','file','old','new','cases','must_fail')}
