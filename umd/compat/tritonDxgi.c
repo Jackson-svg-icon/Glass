@@ -23,6 +23,7 @@
 
 #include "triton.h"
 #include "tritonDxgi.h"
+#include "tritonFirstDraw.h"
 #include "tritonPresent.h"
 #include "triton_log.h"
 
@@ -510,9 +511,23 @@ static void tritonPresentProbeContent(PTRITON_DEVICE pD, PTRITON_RESOURCE src)
 }
 #endif
 
+/* First-draw log: the first three presents of this process, either path. */
+static void
+tritonFdLogPresent(const char *path, PTRITON_RESOURCE r, HRESULT hr)
+{
+    static LONG count;
+    LONG n = InterlockedIncrement(&count);
+
+    if (n <= 3)
+        tritonFdLog("present %ld (%s): allocation=%u %ux%u direct=%u "
+                    "hr=0x%08lx", n, path, r ? (unsigned)r->hKMAllocation : 0u,
+                    r ? (unsigned)r->Width : 0u, r ? (unsigned)r->Height : 0u,
+                    r && r->IsLinearScanout ? 1u : 0u, (unsigned long)hr);
+}
+
 static HRESULT
-tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
-                    PTRITON_RESOURCE dst, void *context)
+tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
+                       PTRITON_RESOURCE dst, void *context)
 {
     DXGIDDICB_PRESENT cb;
     HRESULT hr;
@@ -561,6 +576,16 @@ tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
     if (pD->presentLockInit)
         LeaveCriticalSection(&pD->kmCtxLock);
     InterlockedDecrement(&pD->presentInFlight);
+    return hr;
+}
+
+static HRESULT
+tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
+                    PTRITON_RESOURCE dst, void *context)
+{
+    HRESULT hr = tritonSubmitPresentNow(pD, src, dst, context);
+
+    tritonFdLogPresent("PresentCb", src, hr);
     return hr;
 }
 
@@ -1092,8 +1117,8 @@ tritonMpoRectMatchesResource(const RECT *rect, PTRITON_RESOURCE resource)
 }
 
 static HRESULT
-tritonSubmitMpo(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
-                UINT subresource, BOOL enabled, void *context)
+tritonSubmitMpoNow(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
+                   UINT subresource, BOOL enabled, void *context)
 {
     DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY cb;
     HRESULT hr = S_OK;
@@ -1145,6 +1170,18 @@ tritonSubmitMpo(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
         LeaveCriticalSection(&pD->kmCtxLock);
 Done:
     InterlockedDecrement(&pD->presentInFlight);
+    return hr;
+}
+
+static HRESULT
+tritonSubmitMpo(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
+                UINT subresource, BOOL enabled, void *context)
+{
+    HRESULT hr = tritonSubmitMpoNow(pD, resource, subresource, enabled,
+                                    context);
+
+    tritonFdLogPresent(enabled ? "PresentMpoCb" : "PresentMpoCb off",
+                       enabled ? resource : NULL, hr);
     return hr;
 }
 

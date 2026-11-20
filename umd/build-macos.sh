@@ -256,6 +256,7 @@ triton_sources=(
     "$port/compat/tritonKif.c"
     "$port/compat/tritonBridge.c"
     "$port/compat/tritonDdiGuard.c"
+    "$port/compat/tritonFirstDraw.c"
     "$port/compat/aurora_d3d11_factory.c"
     "$port/compat/npt_log.c"
 )
@@ -276,7 +277,7 @@ done
 "$cc" -shared -o "$out/AuroraD3D11Triton.dll" "$triton_objects[@]" \
     "$port/compat/AuroraD3D11Triton.def" \
     -Wl,--kill-at \
-    -ldxguid -luuid -lgdi32 -lkernel32
+    -ldxguid -luuid -lgdi32 -ladvapi32 -lkernel32
 cp "$out/AuroraD3D11Triton.dll" "$out/AuroraD3D11Triton.unstripped.dll"
 "$strip" --strip-all "$out/AuroraD3D11Triton.dll"
 

@@ -36,6 +36,7 @@
 #include "triton.h"
 #include "tritonBridge.h"
 #include "triton_log.h"
+#include "tritonFirstDraw.h"
 #include "agxw_contract.h"
 
 #include <stdint.h>
@@ -1416,6 +1417,10 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
                    (unsigned)native_km_resource,
                    (unsigned long long)allocation_size,
                    (unsigned long long)scanout_row_bytes);
+            tritonFdLog("primary: direct %ux%u fmt=%u allocation=%u size=%llu",
+                        (unsigned)desc.Width, (unsigned)desc.Height,
+                        (unsigned)desc.Format, (unsigned)native_allocation,
+                        (unsigned long long)allocation_size);
         } else {
             if (primary &&
                 !tritonStandardPrimaryLayout(pD, scanout_texture,
@@ -1435,6 +1440,13 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
                     pD, hRTResource.handle, 0u);
                 return DXGI_ERROR_UNSUPPORTED;
             }
+            if (primary)
+                tritonFdLog("primary: standard %ux%u fmt=%u allocation=%u "
+                            "size=%llu flags=0x%x",
+                            (unsigned)desc.Width, (unsigned)desc.Height,
+                            (unsigned)desc.Format, (unsigned)native_allocation,
+                            (unsigned long long)allocation_size,
+                            bridge_flags_set);
             resource->pResource = (ID3D11Resource *)scanout_texture;
             resource->hKMResource = native_km_resource;
             resource->hKMAllocation = native_allocation;
@@ -1878,6 +1890,14 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
     if (tritonResourceNeedsExternalMemory(pArgs)) {
         hr = tritonCreateAliasedTexture2D(
             pD, pArgs, hRTResource, r, usage, cpu, bind, misc);
+        if (pArgs->pPrimaryDesc != NULL)
+            tritonFdLog("primary create: %ux%u fmt=%u bind=0x%x misc=0x%x "
+                        "hr=0x%08lx allocation=%u direct=%u",
+                        (unsigned)r->Width, (unsigned)r->Height,
+                        (unsigned)pArgs->Format, (unsigned)pArgs->BindFlags,
+                        (unsigned)pArgs->MiscFlags, (unsigned long)hr,
+                        (unsigned)r->hKMAllocation,
+                        r->IsLinearScanout ? 1u : 0u);
         if (hr == E_NOTIMPL) {
             /* The aliased path declined this shape.  It is an optimization --
              * KMD-visible storage for scanout and cross-process sharing -- not

@@ -18,6 +18,7 @@
 #include "npt_common.h"
 #include "tritonBridge.h"
 #include "tritonDxgi.h"
+#include "tritonFirstDraw.h"
 #include "tritonKif.h"
 #include "tritonPresent.h"
 #include "tritonVideo.h"
@@ -898,18 +899,11 @@ static void tritonProcessRuntime(const void *owner)
 
 /* ---------- pfnCreateDevice ---------- */
 
-static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
-                                           D3D10DDIARG_CREATEDEVICE *pArgs)
+/* Body of pfnCreateDevice, entered only after tritonFirstDrawGate allowed it
+ * (see tritonCreateDevice below). */
+static HRESULT tritonCreateDeviceAllowed(D3D10DDI_HADAPTER hAdapter,
+                                         D3D10DDIARG_CREATEDEVICE *pArgs)
 {
-    /* Qualification registration is process-opt-in. Without this exact mode,
-     * Honeykrisp defaults to a separate raw KMT device. Refuse before touching
-     * runtime/private state or entering the nested backend. */
-    char runtime_mode[2] = {0};
-    if (GetEnvironmentVariableA("HONEYKRISP_RT_DEVICE", runtime_mode,
-                               (DWORD)sizeof(runtime_mode)) != 1 ||
-        runtime_mode[0] != '1')
-        return DXGI_ERROR_UNSUPPORTED;
-
     PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(hAdapter.pDrvPrivate);
     PTRITON_DEVICE  p        = (PTRITON_DEVICE)(pArgs->hDrvDevice.pDrvPrivate);
     if (!pAdapter || !p) {
@@ -1067,6 +1061,7 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
      */
     if (!tritonBridgeBeginHandoff(p) && tritonBridgeRuntimeDeviceRequested()) {
         TR_LOG("CreateDevice: runtime bridge reservation refused");
+        tritonFdLog("CreateDevice: runtime bridge reservation refused (E_FAIL)");
         return E_FAIL;
     }
 
@@ -1080,6 +1075,11 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
         0 /* Flags */, requestedLevels, requestedLevelCount,
         D3D11_SDK_VERSION,
         &raw_dev, &p->FeatureLevel, &raw_ctx, &p->backendCompletion);
+    tritonFdLog("CreateDevice: backend create hr=0x%08lx device=%s level=0x%x "
+                "vulkan-1.dll=%s vulkan_asahi.dll=%s", (unsigned long)hr,
+                raw_dev ? "yes" : "no", (unsigned)p->FeatureLevel,
+                GetModuleHandleA("vulkan-1.dll") ? "loaded" : "absent",
+                GetModuleHandleA("vulkan_asahi.dll") ? "loaded" : "absent");
     if (FAILED(hr) || !raw_dev || !raw_ctx) {
         TR_LOG("CreateDevice: npt_d3d11_create_device_internal failed 0x%08lx", hr);
         if (raw_ctx) ID3D11DeviceContext_Release(raw_ctx);
@@ -1146,6 +1146,24 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     tritonBridgeCommit(p);
     TRITON_DDI_CREATE_COMMIT();
     return S_OK;
+}
+
+static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
+                                           D3D10DDIARG_CREATEDEVICE *pArgs)
+{
+    HRESULT hr;
+
+    /* Qualification registration is opt-in: the process set
+     * HONEYKRISP_RT_DEVICE=1 itself, or (first-draw experiment) the driver key
+     * enables dwm.exe and the gate sets it for this process. Without that
+     * mode Honeykrisp defaults to a separate raw KMT device, so refuse before
+     * touching runtime/private state or entering the nested backend. */
+    if (!tritonFirstDrawGate())
+        return DXGI_ERROR_UNSUPPORTED;
+    hr = tritonCreateDeviceAllowed(hAdapter, pArgs);
+    tritonFdLog("CreateDevice: hr=0x%08lx interface=0x%08x", (unsigned long)hr,
+                pArgs ? (unsigned)pArgs->Interface : 0u);
+    return hr;
 }
 
 static SIZE_T APIENTRY tritonCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,

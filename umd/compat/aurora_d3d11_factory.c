@@ -49,6 +49,7 @@
 #include <d3d11.h>
 
 #include "triton_log.h"
+#include "tritonFirstDraw.h"
 
 /* Built by gpu/dxvk-port with a name prefix so it cannot collide with the
  * system runtime.  Kept as a macro so the packaging and the loader agree by
@@ -102,24 +103,32 @@ AuroraLoadBackendOnce(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
     char    path[MAX_PATH * 2];
     HMODULE backend;
+    DWORD   error;
 
     (void)once; (void)param; (void)ctx;
 
     if (!AuroraPathBesideSelf(AURORA_DXVK_D3D11_DLL, path, sizeof path)) {
         TR_LOG("backend: cannot resolve a path beside this module");
+        tritonFdLog("backend: cannot resolve a path beside this module");
         return TRUE;      /* leave g_pfnCreateDevice NULL; CreateDevice fails */
     }
 
     /* Absolute path + ALTERED_SEARCH_PATH: never the application directory,
      * and the backend's own dependencies resolve beside the backend. */
     backend = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    error = backend ? 0ul : GetLastError();
+    tritonFdLog("backend: LoadLibraryEx(%s) = %p error %lu", path,
+                (void *)backend, error);
     if (backend == NULL) {
-        TR_LOG("backend: LoadLibraryEx(%s) failed %lu", path, GetLastError());
+        TR_LOG("backend: LoadLibraryEx(%s) failed %lu", path, error);
         return TRUE;
     }
 
     g_pfnCreateDevice = (PFN_AURORA_D3D11_CREATE_DEVICE)(void *)
         GetProcAddress(backend, "AuroraD3D11CreateDeviceV1");
+    tritonFdLog("backend: AuroraD3D11CreateDeviceV1 %s, dxvk_dxgi.dll %s",
+                g_pfnCreateDevice ? "found" : "MISSING",
+                GetModuleHandleA("dxvk_dxgi.dll") ? "loaded" : "absent");
     if (g_pfnCreateDevice == NULL) {
         TR_LOG("backend: %s lacks private completion ABI V1", AURORA_DXVK_D3D11_DLL);
         FreeLibrary(backend);
