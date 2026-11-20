@@ -321,6 +321,10 @@ enum agxw_display_worker_break_reason {
     AGXW_DISPLAY_WORKER_BREAK_NO_READY_SLOT = 6u,
     AGXW_DISPLAY_WORKER_BREAK_GPU_WRITE_PENDING = 7u,
     AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT = 8u,
+    /* Producer S1. Counted in the adapter only: the diagnostics wire record keeps the first REASON_COUNT. */
+    AGXW_DISPLAY_WORKER_BREAK_STOPPING = 8u,          /* the display is not live (keep, stop, Remove) */
+    AGXW_DISPLAY_WORKER_BREAK_PARKED_SLOTS_BUSY = 9u, /* both snapshot slots unretired: parked */
+    AGXW_DISPLAY_WORKER_BREAK_ADAPTER_COUNT = 10u,
 };
 
 /* serial is published last.  Readers ignore a slot unless serial matches the

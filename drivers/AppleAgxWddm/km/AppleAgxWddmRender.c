@@ -199,6 +199,15 @@ static NTSTATUS AgxwFlipPresentFinish(PAGXW_ADAPTER Adapter, const DXGKARG_PRESE
         pages = Plan->allocation_size >> 12;
         if (pages > 0xffffffffu)
             pages = 0xffffffffu;
+        /* L3 (FAILURE-MODES-user-present-path-2.md): the source's class and
+         * whether it can hold the scanout. A record only; the caps are read
+         * without DeviceLock (two 32-bit fields, set at start and mode set). */
+        if (AgxwAllocationPlanStandardPrimary(Plan))
+            where |= 1u << 30;
+        if (Adapter->DisplayScanoutCaps.stride != 0u && Adapter->DisplayScanoutCaps.height != 0u &&
+            Plan->allocation_size >= (uint64_t)Adapter->DisplayScanoutCaps.stride *
+                                         Adapter->DisplayScanoutCaps.height)
+            where |= 1u << 31;
     }
     if (Adapter->J813FirstDrawLift)
         where |= 1u << 29;

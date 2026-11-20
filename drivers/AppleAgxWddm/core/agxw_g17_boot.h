@@ -633,7 +633,9 @@ enum agxw_g17_ddi {
      * non-GDI context (the first 16). status = what Present returned; where =
      * DXGK_PRESENTFLAGS [13:0] | flip reject reason [23:16] | source plan
      * shareable [24], primary [25], direct_scanout [26], cpu_visible [27],
-     * plan read [28], lift on [29]; detail = source size in 4 KiB pages << 32 |
+     * plan read [28], lift on [29], and (FAILURE-MODES-user-present-path-2.md
+     * L3, a record only) a standard-primary plan [30], source size at least the
+     * scanout's stride * height [31]; detail = source size in 4 KiB pages << 32 |
      * DmaSize [31:16] | DmaBufferPrivateDataSize [15:0] (each saturating). */
     AGXW_G17_DDI_PRESENT = 19
 };
@@ -768,7 +770,24 @@ enum agxw_g17_ddi_reason {
      * detail = count << 32 | fence. */
     AGXW_G17_REASON_PRESENT_DRAIN = 47,
     /* C1, PRESENT: the call was refused (status, reason in where). */
-    AGXW_G17_REASON_PRESENT_REFUSED = 48
+    AGXW_G17_REASON_PRESENT_REFUSED = 48,
+    /* FAILURE-MODES-user-present-path-2.md L4, SUBMIT: a v6 write range named
+     * a page of a direct primary the display still references, and the write
+     * set was refused STATUS_DEVICE_BUSY (as before; a record only). Counted;
+     * journalled at counts 1, 2, 4, ... status = STATUS_DEVICE_BUSY, where =
+     * vm [7:0] | allocation display reference held [8] | fallback record's
+     * display reference held [9]; detail = count << 40 | GPU VA >> 14 [39:0]. */
+    AGXW_G17_REASON_DIRECT_PRIMARY_BUSY = 49,
+    /* Q12 (the raw table page), BUILD_PAGING: a 16 KiB aperture address (a
+     * parent entry, a FLUSH_TLB root or a SetRoot root: the only 16 KiB
+     * callers) resolved to its raw pages because no page-table twin is bound
+     * to it; the same address is returned as before (a record only). Counted;
+     * journalled at counts 1, 2, 4, ... status 0, where = a twin was found [0]
+     * | bound [1] | to this page [2] | at this generation [3] | aperture page
+     * [31:8] (saturating); detail = count << 32 | raw physical >> 14 [31:0]
+     * (saturating). A SetRoot that reaches it is refused afterwards as
+     * RESOLVED_MISMATCH unless the desired root is that raw page. */
+    AGXW_G17_REASON_RAW_TABLE_PAGE = 50
 };
 /* AGXW_G17_REASON_SINGLE_PAGE verdicts (where[28:27]). */
 enum agxw_g17_single_page_verdict {

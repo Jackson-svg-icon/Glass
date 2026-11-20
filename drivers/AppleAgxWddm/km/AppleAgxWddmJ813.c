@@ -273,6 +273,15 @@ Done:
  * legal rejection; dxgkrnl then puts the device in error and treats the
  * SubmissionFenceId as completed after the earlier packets. The byte
  * offsets agxw_j813_np_classify reads are asserted in AppleAgxWddmG17Render.c. */
+/* Producer S1: the GPU-producer mode predicate. FALSE until step S4 admits
+ * mode 2 (AGXW_J813_MODE_FULL_PRODUCER); every S1 rule gated on it (the
+ * never-written completion with retained content, I1.9 (a)) is inert. */
+BOOLEAN AgxwJ813ProducerMode(PAGXW_ADAPTER Adapter)
+{
+    AGXW_UNUSED(Adapter);
+    return FALSE;
+}
+
 NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
                                   UINT SubmissionFenceId)

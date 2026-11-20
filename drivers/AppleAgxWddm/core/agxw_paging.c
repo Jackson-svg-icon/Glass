@@ -1170,10 +1170,12 @@ void agxw_aperture_map_apply(const struct agxw_aperture_ledger_ops *ops, uint64_
 int agxw_aperture_history_blocks(const struct agxw_aperture_entry *e, uint64_t first_page,
                                  uint64_t pages)
 {
-    /* 958b0b3: any in-use entry over the range blocks it. */
+    /* A LIVE entry over the range blocks it (another allocation mapped
+     * there). A placeholder does not: the unmap that made it is exactly the
+     * case the history resolver exists for. A malformed one blocks. */
     if (e == NULL || !e->in_use || pages == 0u || first_page > UINT64_MAX - pages ||
         e->pages == 0u || e->offset > UINT64_MAX - e->pages)
         return e != NULL && e->in_use;
-    return agxw_aperture_overlaps(first_page, first_page + pages, e->offset,
-                                  e->offset + e->pages);
+    return !e->dummy && agxw_aperture_overlaps(first_page, first_page + pages, e->offset,
+                                               e->offset + e->pages);
 }

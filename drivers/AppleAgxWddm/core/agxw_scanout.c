@@ -167,37 +167,79 @@ uint32_t agxw_scanout_negotiation_order(enum agxw_scanout_version *out,
 uint32_t agxw_display_flip_before_refill(uint32_t standard_state, int producer_mode,
                                          int park_expired, uint32_t *cause)
 {
-    /* 958b0b3: a flip goes straight to the refill. */
-    (void)standard_state;
-    (void)producer_mode;
-    (void)park_expired;
-    if (cause != NULL)
-        *cause = AGXW_DISPLAY_CWRC_NONE;
+    uint32_t none = AGXW_DISPLAY_CWRC_NONE;
+
+    if (cause == NULL)
+        cause = &none;
+    *cause = AGXW_DISPLAY_CWRC_NONE;
+    /* Producer S1 (D3), in this order: (d) completes at once; (a) only in
+     * producer mode; a live write set parks, until the deadline; else the
+     * refill. Another allocation goes to the refill as before. */
+    if ((standard_state & AGXW_DISPLAY_STANDARD_PRIMARY) == 0u)
+        return AGXW_DISPLAY_FLIP_REFILL;
+    if ((standard_state & AGXW_DISPLAY_STANDARD_QUARANTINED) != 0u) {
+        *cause = AGXW_DISPLAY_CWRC_QUARANTINED;
+        return AGXW_DISPLAY_FLIP_RETAIN;
+    }
+    if ((standard_state & AGXW_DISPLAY_STANDARD_CPU_WRITE_FAILED) != 0u) {
+        *cause = AGXW_DISPLAY_CWRC_CPU_WRITE_FAILED;
+        return AGXW_DISPLAY_FLIP_RETAIN;
+    }
+    if ((standard_state & AGXW_DISPLAY_STANDARD_NEVER_WRITTEN) != 0u && producer_mode) {
+        *cause = AGXW_DISPLAY_CWRC_NEVER_WRITTEN;
+        return AGXW_DISPLAY_FLIP_RETAIN;
+    }
+    if ((standard_state & AGXW_DISPLAY_STANDARD_WRITE_LIVE) != 0u) {
+        if (!park_expired)
+            return AGXW_DISPLAY_FLIP_PARK_WRITE;
+        *cause = AGXW_DISPLAY_CWRC_EXPIRED;
+        return AGXW_DISPLAY_FLIP_RETAIN;
+    }
     return AGXW_DISPLAY_FLIP_REFILL;
 }
 
 uint32_t agxw_display_flip_after_refill(uint32_t standard_state, uint32_t outcome,
                                         int park_expired, uint32_t *cause)
 {
-    /* 958b0b3: a refill that did not copy drops the flip. */
-    (void)standard_state;
-    (void)park_expired;
-    if (cause != NULL)
-        *cause = AGXW_DISPLAY_CWRC_NONE;
-    return outcome == AGXW_DISPLAY_REFILL_COPIED ? AGXW_DISPLAY_FLIP_REFILL
-                                                 : AGXW_DISPLAY_FLIP_DROP;
+    uint32_t none = AGXW_DISPLAY_CWRC_NONE;
+    int standard = (standard_state & AGXW_DISPLAY_STANDARD_PRIMARY) != 0u;
+
+    if (cause == NULL)
+        cause = &none;
+    *cause = AGXW_DISPLAY_CWRC_NONE;
+    switch (outcome) {
+    case AGXW_DISPLAY_REFILL_COPIED:
+        return AGXW_DISPLAY_FLIP_REFILL;
+    case AGXW_DISPLAY_REFILL_VIEW_REFUSED:
+        /* S1 (b) for a standard primary; L2 for any other view: it can never
+         * be scanned, so its flip completes without new pixels. */
+        *cause = standard ? AGXW_DISPLAY_CWRC_SIZE_MISMATCH : AGXW_DISPLAY_CWRC_NOT_SCANNABLE;
+        return AGXW_DISPLAY_FLIP_RETAIN;
+    case AGXW_DISPLAY_REFILL_SLOTS_BUSY:
+        if (!standard)
+            return AGXW_DISPLAY_FLIP_DROP;
+        if (!park_expired)
+            return AGXW_DISPLAY_FLIP_PARK_SLOTS;
+        *cause = AGXW_DISPLAY_CWRC_EXPIRED;
+        return AGXW_DISPLAY_FLIP_RETAIN;
+    default:
+        return AGXW_DISPLAY_FLIP_DROP;
+    }
 }
 
 uint32_t agxw_display_park_decide(uint32_t parked_cause, uint64_t parked_generation,
                                   int64_t parked_deadline, uint64_t generation, int64_t now,
                                   int64_t *deadline_out)
 {
-    /* 958b0b3: nothing parks. */
-    (void)parked_cause;
-    (void)parked_generation;
-    (void)parked_deadline;
-    (void)generation;
-    if (deadline_out != NULL)
-        *deadline_out = now;
-    return AGXW_DISPLAY_PARK_EXPIRED;
+    int64_t ignored;
+
+    if (deadline_out == NULL)
+        deadline_out = &ignored;
+    /* Producer S1 (I1.5): one deadline per generation, whatever the cause. */
+    if (parked_cause == 0u || parked_generation != generation) {
+        *deadline_out = now + AGXW_DISPLAY_PARK_BOUND_100NS;
+        return AGXW_DISPLAY_PARK_NEW;
+    }
+    *deadline_out = parked_deadline;
+    return now >= parked_deadline ? AGXW_DISPLAY_PARK_EXPIRED : AGXW_DISPLAY_PARK_WAIT;
 }

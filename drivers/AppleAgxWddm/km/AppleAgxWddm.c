@@ -2801,6 +2801,10 @@ static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVs
     Adapter->DisplayStarted = FALSE;
     ExReleasePushLockExclusive(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
+    /* Producer S1 (I1.11): the park ends with the keep; its DPC, if queued,
+     * reaches only the gated wake (which now sees Stopping) and is flushed by
+     * AgxwCompletionCancelDeferred below. */
+    AgxwDisplayCancelPark(Adapter);
     AgxwMailboxClose(Adapter);
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 0);
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncLegacyEnabled, 0);

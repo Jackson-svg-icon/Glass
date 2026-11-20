@@ -304,6 +304,8 @@ static VOID AgxwDisplayDereferenceV3(_Inout_ PAGXW_ADAPTER Adapter)
                   sizeof(Adapter->DisplayScanoutCaps));
 }
 
+static KDEFERRED_ROUTINE AgxwDisplayParkDpc;
+
 VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL) {
@@ -311,6 +313,11 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     }
     ExInitializeWorkItem(&Adapter->DisplayFlipWorkItem,
                          AgxwDisplayFlipWorker, Adapter);
+    /* Producer S1 (I1.5, E2): the park's one-shot timer and DPC live in the
+     * adapter from AddDevice on: nothing is allocated at the flip start, the
+     * clock rate is not raised, and nothing is freed under a queued DPC. */
+    KeInitializeTimer(&Adapter->DisplayParkTimer);
+    KeInitializeDpc(&Adapter->DisplayParkDpc, AgxwDisplayParkDpc, Adapter);
     ExInitializeWorkItem(&Adapter->DisplayResyncWorkItem,
                          AgxwDisplayResyncWorker, Adapter);
     ExInitializeWorkItem(&Adapter->DisplayVsyncWorkItem,
@@ -884,6 +891,9 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     if (Adapter->DisplayVsyncTimer != NULL) {
         (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
     }
+    /* Producer S1 (I1.11): the park ends with the stop; a park DPC already
+     * queued reaches only the gated wake, which sees the stop. */
+    AgxwDisplayCancelPark(Adapter);
     /* Do not wait for the periodic DPC here.  StopDevice is invoked under
      * dxgkrnl synchronization, while a DPC that already passed the enabled
      * check can be waiting in DxgkCbSynchronizeExecution.  Waiting for its
@@ -1012,6 +1022,10 @@ VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         return;
     }
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 0);
+    /* Producer S1: Remove cancels the park timer and waits out its DPC before
+     * the adapter can go. */
+    AgxwDisplayCancelPark(Adapter);
+    KeFlushQueuedDpcs();
     timer = Adapter->DisplayVsyncTimer;
     Adapter->DisplayVsyncTimer = NULL;
     if (timer != NULL) {
@@ -2151,6 +2165,40 @@ static VOID AgxwDisplayMapScanoutResult(
         &Adapter->DisplayMapScanoutLastStatus, (LONG)Status);
 }
 
+/* Producer S1 (D3): AgxwJ813SnapshotCopyV2 (core/agxw_j813_snapshot_copy.h),
+ * V1 as last written plus the park and completion counters; written with V1
+ * (Force) and on a park or completion event, at most once a second after the
+ * first write. The flip worker's own (PASSIVE, single instance) fields. */
+static VOID AgxwDisplayFlushSnapshotV2(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN Force)
+{
+    struct agxw_j813_snapshot_copy_v2 record;
+    LONG64 now = (LONG64)KeQueryInterruptTime();
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        (!Force && Adapter->DisplaySnapshotV2FlushedAt != 0 &&
+         now - Adapter->DisplaySnapshotV2FlushedAt <
+             (LONG64)AGXW_J813_SNAPSHOT_COPY_FLUSH_100NS))
+        return;
+    Adapter->DisplaySnapshotV2FlushedAt = now != 0 ? now : 1;
+    /* The counters, read whole (each is interlocked; the record is a
+     * snapshot, not a transaction). */
+    record = Adapter->DisplaySnapshotV2;
+    record.magic = AGXW_J813_SNAPSHOT_COPY_V2_MAGIC;
+    record.version = AGXW_J813_SNAPSHOT_COPY_V2_VERSION;
+    record.bytes = (uint32_t)sizeof(record);
+    record.flushes = ++Adapter->DisplaySnapshotV2.flushes;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(
+            Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+            KEY_SET_VALUE, &key)))
+        return;
+    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotCopyV2");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &record, sizeof(record));
+    ZwClose(key);
+}
+
 /* Fix (b) visibility, SF17: count, total and maximum of the DeviceLock wait
  * and of the copy under it, per refill, and the presents held; written to
  * the driver key as AgxwJ813SnapshotCopyV1 at most once a second (decoder:
@@ -2195,7 +2243,34 @@ static VOID AgxwDisplayAccountSnapshotCopy(
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &record, sizeof(record));
     RtlInitUnicodeString(&name, L"AgxwJ813RefillOriginV1");
     (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &origin, sizeof(origin));
+    /* Round 2 (ruling): the retained completions as a new origin, beside V1. */
+    {
+        struct agxw_j813_refill_origin_v2 origin2;
+        const struct agxw_j813_snapshot_copy_v2 *s = &Adapter->DisplaySnapshotV2;
+
+        RtlZeroMemory(&origin2, sizeof(origin2));
+        origin2.magic = origin.magic;
+        origin2.version = AGXW_J813_REFILL_ORIGIN_V2_VERSION;
+        origin2.bytes = (uint32_t)sizeof(origin2);
+        origin2.set_address_copies = origin.set_address_copies;
+        origin2.blt_represent_copies = origin.blt_represent_copies;
+        origin2.whole_map_copies = origin.whole_map_copies;
+        origin2.whole_map_fallbacks = origin.whole_map_fallbacks;
+        origin2.flushes = origin.flushes;
+        origin2.retained_completions =
+            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_never_written, 0, 0) +
+            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_size_mismatch, 0, 0) +
+            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_expired, 0, 0) +
+            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_quarantined, 0, 0) +
+            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_cpu_write_failed, 0, 0) +
+            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_not_scannable, 0, 0);
+        RtlInitUnicodeString(&name, L"AgxwJ813RefillOriginV2");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &origin2, sizeof(origin2));
+    }
     ZwClose(key);
+    /* Producer S1: V2 is written whenever V1 is. */
+    Adapter->DisplaySnapshotV2.v1 = record;
+    AgxwDisplayFlushSnapshotV2(Adapter, TRUE);
 }
 
 /* Fix (b), SF1-SF4, SF7, SF11, SF15, SF16: a standard primary's present.
@@ -2221,6 +2296,7 @@ static NTSTATUS AgxwDisplayRefillSnapshotSlot(
     ULONG index;
     NTSTATUS status;
 
+    (VOID)InterlockedExchange(&Adapter->DisplayRefillSlotsBusy, 0);
     for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
         PAGXW_DISPLAY_SCANOUT_SURFACE surface =
             &Adapter->DisplayScanoutSurfaces[index];
@@ -2259,6 +2335,8 @@ static NTSTATUS AgxwDisplayRefillSnapshotSlot(
             AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
     }
     if (target == NULL) {
+        /* Producer S1 (I1.5 b): the worker parks on this, not on the status. */
+        (VOID)InterlockedExchange(&Adapter->DisplayRefillSlotsBusy, 1);
         AgxwDisplayAccountSnapshotCopy(Adapter, TRUE, FALSE, SetAddressFlags, 0, 0, 0, 0u);
         return AgxwDisplayGetOrMapResult(
             Adapter, STATUS_DEVICE_BUSY, AGXW_DISPLAY_GET_OR_MAP_STAGE_EVICT);
@@ -2279,9 +2357,15 @@ static NTSTATUS AgxwDisplayRefillSnapshotSlot(
         lock_acquired.QuadPart - lock_requested.QuadPart,
         copy_done.QuadPart - lock_acquired.QuadPart, frequency.QuadPart, Length);
     if (!NT_SUCCESS(status)) {
+        if (status == STATUS_DEVICE_BUSY)
+            (VOID)InterlockedIncrement64((volatile LONG64 *)&Adapter->DisplaySnapshotV2.busy_gpu);
         return AgxwDisplayGetOrMapResult(
             Adapter, status, AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
     }
+    /* Producer S1: the D8 boot's central counter (the copy no longer waits on
+     * the GPU's global state). */
+    if (AgxwG17RenderOutstandingCount(Adapter) > 0)
+        (VOID)InterlockedIncrement64((volatile LONG64 *)&Adapter->DisplaySnapshotV2.copies_with_gpu_outstanding);
     target->PrimaryAddress = PrimaryAddress;
     target->LastUseGeneration = Generation;
     (VOID)InterlockedExchange(&Adapter->DisplayScanoutFallbackBacked, 0);
@@ -2838,18 +2922,217 @@ static VOID AgxwDisplayRecordWorkerBreak(
 {
     if (!AgxwDiagnosticsCountersEnabled(Adapter) ||
         Reason <= AGXW_DISPLAY_WORKER_BREAK_NONE ||
-        Reason >= AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT) {
+        Reason >= AGXW_DISPLAY_WORKER_BREAK_ADAPTER_COUNT) {
         return;
     }
     (VOID)InterlockedExchange(
         &Adapter->DisplayWorkerLastBreakReason, (LONG)Reason);
-    (VOID)InterlockedIncrement(&Adapter->DisplayWorkerBreakCount[Reason]);
+    if (Reason < AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT)
+        (VOID)InterlockedIncrement(&Adapter->DisplayWorkerBreakCount[Reason]);
+    else
+        (VOID)InterlockedIncrement(&Adapter->DisplayWorkerBreakCountS1[
+            Reason - AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT]);
+}
+
+/* ---- Producer S1 (D3): the park, its gated wakes, and completion with
+ * retained content (N/j813-producer-mode-design-rev5-S1-20261117.md) ---- */
+
+/* The park's causes; its 250 ms bound, the completion causes and the
+ * decisions are core's (core/agxw_scanout.h, host-tested). */
+#define AGXW_DISPLAY_PARK_GPU_WRITE 1
+#define AGXW_DISPLAY_PARK_SLOTS_BUSY 2
+
+enum agxw_display_park_end {
+    AGXW_DISPLAY_PARK_END_COPIED,  /* the flip was copied: the wake came */
+    AGXW_DISPLAY_PARK_END_EXPIRED, /* the deadline: completed with retained content */
+    AGXW_DISPLAY_PARK_END_LOSS,    /* a quarantine named the primary (loss, TDR) */
+    AGXW_DISPLAY_PARK_END_OTHER,
+};
+
+/* I1.11: the scheduler DPC's own test before it queues the worker
+ * (AppleAgxWddm.c AgxwDpcRoutine). The keep path clears these under
+ * DeviceLock, so after a keep no S1 wake queues a worker, and a worker that
+ * runs anyway stops before the DCP. */
+static BOOLEAN AgxwDisplayLive(_In_ PAGXW_ADAPTER Adapter)
+{
+    return Adapter->DisplayStarted && !Adapter->Stopping &&
+           !Adapter->PnpRetainedStop && Adapter->Started;
+}
+
+/* I1.8: the sink wake. Interlocked only (AgxwQueueDisplayFlipWorker is), so
+ * legal under DeviceLock at PASSIVE and from the park DPC at DISPATCH. */
+_Use_decl_annotations_
+VOID AgxwDisplayStandardWriteSetFinished(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    if (!AgxwDisplayLive(Adapter)) {
+        (VOID)InterlockedIncrement64((volatile LONG64 *)&Adapter->DisplaySnapshotV2.wake_suppressed_not_live);
+        return;
+    }
+    AgxwQueueDisplayFlipWorker(Adapter);
+}
+
+/* I1.5 (E1): the park timer's DPC decides nothing and touches no park state:
+ * it only wakes the worker, which reads the park's own Deadline. A stale DPC
+ * of an earlier park is one extra wake. */
+static VOID AgxwDisplayParkDpc(
+    _In_ PKDPC Dpc, _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1, _In_opt_ PVOID SystemArgument2)
+{
+    AGXW_UNUSED(Dpc);
+    AGXW_UNUSED(SystemArgument1);
+    AGXW_UNUSED(SystemArgument2);
+    AgxwDisplayStandardWriteSetFinished((PAGXW_ADAPTER)DeferredContext);
+}
+
+_Use_decl_annotations_
+VOID AgxwDisplayCancelPark(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    (VOID)KeCancelTimer(&Adapter->DisplayParkTimer);
+    (VOID)InterlockedExchange(&Adapter->DisplayParkCause, 0);
+    (VOID)InterlockedExchange64(&Adapter->DisplayParkGeneration, 0);
+    (VOID)InterlockedExchange64(&Adapter->DisplayParkDeadline, 0);
+}
+
+/* I1.5: park the oldest READY flip (Generation). The first park of a
+ * generation records its cause and a 250 ms deadline and sets the timer; a
+ * later pass re-arms the remainder (an early wake), or answers TRUE at or
+ * after the deadline (the caller completes with retained content). One
+ * deadline per generation, whatever the cause. */
+static BOOLEAN AgxwDisplayParkExpired(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG64 Generation, _In_ LONG Cause)
+{
+    LONG64 now = (LONG64)KeQueryInterruptTime();
+    int64_t deadline = 0;
+    LARGE_INTEGER due;
+    uint32_t verdict;
+
+    /* The clock is core's (agxw_display_park_decide, host-tested). */
+    verdict = agxw_display_park_decide(
+        (uint32_t)InterlockedCompareExchange(&Adapter->DisplayParkCause, 0, 0),
+        (uint64_t)InterlockedCompareExchange64(&Adapter->DisplayParkGeneration, 0, 0),
+        InterlockedCompareExchange64(&Adapter->DisplayParkDeadline, 0, 0),
+        Generation, now, &deadline);
+    if (verdict == AGXW_DISPLAY_PARK_EXPIRED)
+        return TRUE;
+    if (verdict == AGXW_DISPLAY_PARK_NEW) {
+        (VOID)InterlockedExchange64(&Adapter->DisplayParkGeneration, (LONG64)Generation);
+        (VOID)InterlockedExchange64(&Adapter->DisplayParkDeadline, deadline);
+        (VOID)InterlockedExchange(&Adapter->DisplayParkCause, Cause);
+        (VOID)InterlockedIncrement64(Cause == AGXW_DISPLAY_PARK_GPU_WRITE
+                                         ? (volatile LONG64 *)&Adapter->DisplaySnapshotV2.parked_gpu_write
+                                         : (volatile LONG64 *)&Adapter->DisplaySnapshotV2.parked_slots_busy);
+    } else {
+        if (InterlockedExchange(&Adapter->DisplayParkCause, Cause) != Cause)
+            (VOID)InterlockedIncrement64(Cause == AGXW_DISPLAY_PARK_GPU_WRITE
+                                             ? (volatile LONG64 *)&Adapter->DisplaySnapshotV2.parked_gpu_write
+                                             : (volatile LONG64 *)&Adapter->DisplaySnapshotV2.parked_slots_busy);
+    }
+    due.QuadPart = -(deadline - now); /* relative: the same absolute deadline */
+    (VOID)KeSetTimer(&Adapter->DisplayParkTimer, due, &Adapter->DisplayParkDpc);
+    AgxwDisplayFlushSnapshotV2(Adapter, FALSE);
+    return FALSE;
+}
+
+/* The park of Generation (if any) ends: cancel the timer, clear, count. */
+static VOID AgxwDisplayEndPark(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG64 Generation,
+    _In_ enum agxw_display_park_end How)
+{
+    LONG cause;
+
+    if ((ULONG64)InterlockedCompareExchange64(
+            &Adapter->DisplayParkGeneration, 0, 0) != Generation)
+        return;
+    cause = InterlockedExchange(&Adapter->DisplayParkCause, 0);
+    if (cause == 0)
+        return;
+    (VOID)KeCancelTimer(&Adapter->DisplayParkTimer);
+    (VOID)InterlockedExchange64(&Adapter->DisplayParkGeneration, 0);
+    (VOID)InterlockedExchange64(&Adapter->DisplayParkDeadline, 0);
+    if (How == AGXW_DISPLAY_PARK_END_COPIED)
+        (VOID)InterlockedIncrement64(cause == AGXW_DISPLAY_PARK_GPU_WRITE
+                                         ? (volatile LONG64 *)&Adapter->DisplaySnapshotV2.park_woken_by_sink
+                                         : (volatile LONG64 *)&Adapter->DisplaySnapshotV2.park_woken_by_d590);
+    else if (How == AGXW_DISPLAY_PARK_END_EXPIRED)
+        (VOID)InterlockedIncrement64((volatile LONG64 *)&Adapter->DisplaySnapshotV2.park_expired);
+    else if (How == AGXW_DISPLAY_PARK_END_LOSS && cause == AGXW_DISPLAY_PARK_GPU_WRITE)
+        (VOID)InterlockedIncrement64((volatile LONG64 *)&Adapter->DisplaySnapshotV2.park_released_by_loss);
+}
+
+/* Round 2 (FAILURE-MODES-user-present-path-2.md Q6, Q9): a retained
+ * completion names this flip's address done while the DCP keeps scanning what
+ * it scans. That releases nothing only when what it scans is the driver's own
+ * pool (a snapshot slot). TRUE when any cached surface other than a snapshot
+ * slot is in use (a superset of "the panel may scan an allocation's own
+ * pages"). The worker's own cache; read without DeviceLock as the seed scan
+ * does. */
+static BOOLEAN AgxwDisplayDirectSurfaceCached(_In_ PAGXW_ADAPTER Adapter)
+{
+    ULONG index;
+
+    for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
+        const AGXW_DISPLAY_SCANOUT_SURFACE *surface = &Adapter->DisplayScanoutSurfaces[index];
+
+        if (surface->InUse && !AgxwDisplaySnapshotSlot(surface, NULL))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* I1.9: complete with retained content. No copy and no swap: the panel keeps
+ * the slot it scans (in copy mode never the primary), so naming this flip's
+ * own address only tells dxgkrnl the flip is finished. The caller releases
+ * the slot and drops the allocation reference, once, like any completed
+ * flip. DisplayResyncAllocation is untouched. */
+static VOID AgxwDisplayCompleteRetained(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ const AGXW_DISPLAY_MPO_STATE *Mpo,
+    _In_ PHYSICAL_ADDRESS Address, _In_ ULONG64 Generation,
+    _In_ enum agxw_display_cwrc_cause Cause)
+{
+    volatile LONG64 *counter = NULL; /* a field of Adapter->DisplaySnapshotV2 */
+
+    (VOID)InterlockedExchange64(
+        &Adapter->DisplayFlipCompletedGeneration, (LONG64)Generation);
+    if (Mpo->Kind == AGXW_DISPLAY_MPO3 && Mpo->PresentId != 0u) {
+        /* The one MPO3 completion slot; the vsync worker reports it once. */
+        (VOID)InterlockedExchange64(
+            &Adapter->DisplayMpo3PendingPresentId, (LONG64)Mpo->PresentId);
+        KeMemoryBarrier();
+        (VOID)InterlockedExchange(&Adapter->DisplayMpo3CompletionPending, 1);
+    } else {
+        /* The pair the D590 latch sets: the next CRTC_VSYNC retires it. */
+        (VOID)InterlockedExchange64(
+            &Adapter->DisplayFlipDisplayedAddress, Address.QuadPart);
+        (VOID)InterlockedExchange(&Adapter->DisplayFlipDisplayedAddressValid, 1);
+    }
+    switch (Cause) {
+    case AGXW_DISPLAY_CWRC_NEVER_WRITTEN: counter = (volatile LONG64 *)&Adapter->DisplaySnapshotV2.cwrc_never_written; break;
+    case AGXW_DISPLAY_CWRC_SIZE_MISMATCH: counter = (volatile LONG64 *)&Adapter->DisplaySnapshotV2.cwrc_size_mismatch; break;
+    case AGXW_DISPLAY_CWRC_EXPIRED: counter = (volatile LONG64 *)&Adapter->DisplaySnapshotV2.cwrc_expired; break;
+    case AGXW_DISPLAY_CWRC_QUARANTINED: counter = (volatile LONG64 *)&Adapter->DisplaySnapshotV2.cwrc_quarantined; break;
+    case AGXW_DISPLAY_CWRC_CPU_WRITE_FAILED: counter = (volatile LONG64 *)&Adapter->DisplaySnapshotV2.cwrc_cpu_write_failed; break;
+    case AGXW_DISPLAY_CWRC_NOT_SCANNABLE: counter = (volatile LONG64 *)&Adapter->DisplaySnapshotV2.cwrc_not_scannable; break;
+    default: break;
+    }
+    if (counter != NULL)
+        (VOID)InterlockedIncrement64(counter);
+    /* Round 2: S1's causes complete as S1 does; count when the panel may be
+     * scanning an allocation's own pages (L2 is held back then, its caller). */
+    if (Cause != AGXW_DISPLAY_CWRC_NOT_SCANNABLE && AgxwDisplayDirectSurfaceCached(Adapter))
+        (VOID)InterlockedIncrement64((volatile LONG64 *)&Adapter->DisplaySnapshotV2.cwrc_direct_cached);
+    AgxwDisplayFlushSnapshotV2(Adapter, FALSE);
 }
 
 static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     HANDLE gpu_write_blocked_allocation = NULL;
+    BOOLEAN stopping = FALSE;          /* producer S1, I1.11 */
+    BOOLEAN parked_slots_busy = FALSE; /* producer S1, I1.5 (b) */
 
     if (adapter == NULL) {
         return;
@@ -2877,7 +3160,19 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         NTSTATUS status;
         enum agxw_display_worker_break_reason breakReason =
             AGXW_DISPLAY_WORKER_BREAK_NONE;
+        ULONG standard_state = 0u;
+        enum agxw_display_cwrc_cause cwrc = AGXW_DISPLAY_CWRC_NONE;
+        BOOLEAN park_gpu_write = FALSE;
+        BOOLEAN live_lost = FALSE;
 
+        /* Producer S1 (I1.11): a worker that runs after a keep, a stop or a
+         * Remove stops here, before the drain and anything in the DCP. */
+        if (!AgxwDisplayLive(adapter)) {
+            stopping = TRUE;
+            (VOID)InterlockedIncrement64((volatile LONG64 *)&adapter->DisplaySnapshotV2.worker_stopping_breaks);
+            AgxwDisplayRecordWorkerBreak(adapter, AGXW_DISPLAY_WORKER_BREAK_STOPPING);
+            break;
+        }
         while (AgxwDisplayDrainOneCompletion(adapter)) {
             /* Drain exact terminal events before starting another present. */
         }
@@ -2950,7 +3245,30 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         if (mpo_state.Kind == AGXW_DISPLAY_MPO_NONE || mpo_state.Enabled) {
             KeEnterCriticalRegion();
             ExAcquirePushLockExclusive(&adapter->DeviceLock);
-            if (AgxwDisplayAllocationGpuWritePendingLocked(
+            if (!AgxwDisplayLive(adapter)) {
+                /* Producer S1 (I1.11): the keep sets its flags under this lock. */
+                live_lost = TRUE;
+            } else if ((standard_state = AgxwDisplayStandardPrimaryStateLocked(
+                            adapter, view.Allocation)) != 0u) {
+                /* Producer S1 (D3): a standard primary never takes the
+                 * never-written hold below (PM15) and never waits on the
+                 * GPU's global state. In this order: (d) completes at once;
+                 * (a) only in producer mode; a live write set parks; else
+                 * the refill. */
+                /* The decision is core's (agxw_display_flip_before_refill,
+                 * host-tested); the expiry is decided below, unlocked. */
+                uint32_t cause = AGXW_DISPLAY_CWRC_NONE;
+                uint32_t action = agxw_display_flip_before_refill(
+                    standard_state, AgxwJ813ProducerMode(adapter) ? 1 : 0, 0, &cause);
+
+                if (action == AGXW_DISPLAY_FLIP_RETAIN)
+                    cwrc = (enum agxw_display_cwrc_cause)cause;
+                else if (action == AGXW_DISPLAY_FLIP_PARK_WRITE)
+                    park_gpu_write = TRUE;
+                else
+                    (VOID)InterlockedExchange(
+                        &adapter->DisplayFirstFrameHoldPasses, 0);
+            } else if (AgxwDisplayAllocationGpuWritePendingLocked(
                     adapter, view.Allocation)) {
                 gpu_write_blocked_allocation = view.Allocation;
             } else if (AgxwDisplayAllocationNeverWrittenLocked(
@@ -3054,6 +3372,26 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
             ExReleasePushLockExclusive(&adapter->DeviceLock);
             KeLeaveCriticalRegion();
         }
+        if (live_lost) {
+            stopping = TRUE;
+            (VOID)InterlockedIncrement64((volatile LONG64 *)&adapter->DisplaySnapshotV2.worker_stopping_breaks);
+            AgxwDisplayRecordWorkerBreak(adapter, AGXW_DISPLAY_WORKER_BREAK_STOPPING);
+            break;
+        }
+        /* Producer S1 (I1.5 a): park on the live write set, bounded; the sink
+         * wake or the park timer runs this again. */
+        if (park_gpu_write) {
+            uint32_t cause = AGXW_DISPLAY_CWRC_NONE;
+
+            if (agxw_display_flip_before_refill(
+                    standard_state, AgxwJ813ProducerMode(adapter) ? 1 : 0,
+                    AgxwDisplayParkExpired(adapter, generation, AGXW_DISPLAY_PARK_GPU_WRITE)
+                        ? 1 : 0,
+                    &cause) == AGXW_DISPLAY_FLIP_RETAIN)
+                cwrc = (enum agxw_display_cwrc_cause)cause;
+            else
+                gpu_write_blocked_allocation = view.Allocation;
+        }
         if (gpu_write_blocked_allocation != NULL) {
             AgxwDisplayRecordWorkerBreak(
                 adapter, AGXW_DISPLAY_WORKER_BREAK_GPU_WRITE_PENDING);
@@ -3062,6 +3400,18 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
 
         (VOID)InterlockedExchange64(
             &adapter->DisplayFlipDequeuedGeneration, (LONG64)generation);
+        if (cwrc != AGXW_DISPLAY_CWRC_NONE) {
+            AgxwDisplayEndPark(
+                adapter, generation,
+                cwrc == AGXW_DISPLAY_CWRC_EXPIRED ? AGXW_DISPLAY_PARK_END_EXPIRED
+                : (cwrc == AGXW_DISPLAY_CWRC_QUARANTINED ||
+                   cwrc == AGXW_DISPLAY_CWRC_CPU_WRITE_FAILED)
+                    ? AGXW_DISPLAY_PARK_END_LOSS
+                    : AGXW_DISPLAY_PARK_END_OTHER);
+            AgxwDisplayCompleteRetained(adapter, &mpo_state, address, generation, cwrc);
+            status = STATUS_SUCCESS;
+            goto FlipDone;
+        }
 
         if (InterlockedCompareExchange(
                 &adapter->DisplayScanoutMode, 0, 0) ==
@@ -3084,6 +3434,61 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                 status = AgxwDisplayGetOrMapSurface(
                     adapter, &view, address, generation, set_address_flags,
                     &surface);
+            }
+            /* Producer S1 (I1.5 b, I1.9 b) and L2: the refill's outcome; the
+             * decision is core's (agxw_display_flip_after_refill). A flip
+             * that cannot get new pixels completes with the retained picture;
+             * a park waits, bounded; anything else is today's drop. */
+            {
+                uint32_t outcome;
+                uint32_t cause = AGXW_DISPLAY_CWRC_NONE;
+                uint32_t action;
+                BOOLEAN expired = FALSE;
+
+                if (NT_SUCCESS(status))
+                    outcome = AGXW_DISPLAY_REFILL_COPIED;
+                else if (status == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE)
+                    outcome = AGXW_DISPLAY_REFILL_VIEW_REFUSED;
+                else if (standard_state != 0u &&
+                         InterlockedExchange(&adapter->DisplayRefillSlotsBusy, 0) != 0)
+                    outcome = AGXW_DISPLAY_REFILL_SLOTS_BUSY;
+                else
+                    outcome = AGXW_DISPLAY_REFILL_OTHER;
+                if (outcome == AGXW_DISPLAY_REFILL_SLOTS_BUSY)
+                    expired = AgxwDisplayParkExpired(
+                        adapter, generation, AGXW_DISPLAY_PARK_SLOTS_BUSY);
+                action = agxw_display_flip_after_refill(
+                    standard_state, outcome, expired ? 1 : 0, &cause);
+                if (action == AGXW_DISPLAY_FLIP_PARK_SLOTS) {
+                    /* Both slots unretired (a late D590): park, slot READY. */
+                    parked_slots_busy = TRUE;
+                    AgxwDisplayRecordWorkerBreak(
+                        adapter, AGXW_DISPLAY_WORKER_BREAK_PARKED_SLOTS_BUSY);
+                    break;
+                }
+                if (action == AGXW_DISPLAY_FLIP_RETAIN &&
+                    cause == AGXW_DISPLAY_CWRC_NOT_SCANNABLE &&
+                    AgxwDisplayDirectSurfaceCached(adapter)) {
+                    /* L2 only where S1's Q6 argument holds: the panel may be
+                     * scanning an allocation's own pages, which a completion
+                     * would tell dxgkrnl are off screen. Today's drop. */
+                    (VOID)InterlockedIncrement64(
+                        (volatile LONG64 *)&adapter->DisplaySnapshotV2.l2_held_direct_cached);
+                    action = AGXW_DISPLAY_FLIP_DROP;
+                }
+                if (action == AGXW_DISPLAY_FLIP_RETAIN) {
+                    AgxwDisplayEndPark(adapter, generation,
+                                       cause == AGXW_DISPLAY_CWRC_EXPIRED
+                                           ? AGXW_DISPLAY_PARK_END_EXPIRED
+                                           : AGXW_DISPLAY_PARK_END_OTHER);
+                    AgxwDisplayCompleteRetained(adapter, &mpo_state, address, generation,
+                                                (enum agxw_display_cwrc_cause)cause);
+                    status = STATUS_SUCCESS;
+                    goto FlipDone;
+                }
+                if (action == AGXW_DISPLAY_FLIP_REFILL && standard_state != 0u)
+                    /* The refill copied: a park of this flip ends, woken. */
+                    AgxwDisplayEndPark(adapter, generation, AGXW_DISPLAY_PARK_END_COPIED);
             }
             /* Seed a never-written primary from what the panel is already
              * showing, so a content-free ownership transition publishes a
@@ -3426,6 +3831,7 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                 }
             }
         }
+FlipDone:
         (VOID)InterlockedExchange(
             &adapter->DisplayFlipLastStatus, (LONG)status);
         if (deferred) {
@@ -3469,7 +3875,15 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
     KeMemoryBarrier();
     /* Close the producer race around WorkQueued: a SetAddress/DPC that
      * published while this worker was active could not queue another item. */
-    if (gpu_write_blocked_allocation != NULL) {
+    if (stopping) {
+        /* Producer S1 (I1.11): not live; no self-requeue (it would spin). */
+    } else if (parked_slots_busy) {
+        /* Producer S1 (I1.5 b): the D590 (through the scheduler DPC) or the
+         * park timer runs it; only a completion that landed before the
+         * WorkQueued clear needs this side to queue. */
+        if (AgxwDisplayHasReadyCompletion(adapter))
+            AgxwQueueDisplayFlipWorker(adapter);
+    } else if (gpu_write_blocked_allocation != NULL) {
         BOOLEAN still_pending;
 
         /* Completion can race the WorkQueued clear: if it finalized before

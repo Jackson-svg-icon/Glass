@@ -115,6 +115,10 @@ struct _AGXW_ALLOCATION {
     /* Negotiated J813 primary writers, a subset of SubmissionReferenceCount.
      * Read-only primary leases may coexist with DCP scanout readers. */
     volatile LONG PrimaryWriteReferenceCount;
+    /* Producer S1 (B3): the written pages of quarantined sets that name this
+     * allocation; raised only by AgxwPrimaryWritesQuarantineLocked, never
+     * lowered (a quarantined set keeps its references for the boot). */
+    volatile LONG QuarantinedWriteRefs;
     /* Cached VM read snapshots keep allocation identity alive between
      * submissions without blocking VidMm leaf replacement. Active borrowers
      * separately hold SubmissionReferenceCount. */
@@ -2076,6 +2080,13 @@ static BOOLEAN AgxwG17StandardPrimaryPlanValid(const struct agxw_allocation_plan
            Plan->primary && Plan->shareable && Plan->cpu_visible &&
            !Plan->direct_scanout && !Plan->cached && !Plan->vm_private &&
            !Plan->scanout_donor && !Plan->adopt_content && !Plan->native_local;
+}
+
+/* L3 (FAILURE-MODES-user-present-path-2.md): Present's record of its source. */
+_Use_decl_annotations_
+BOOLEAN AgxwAllocationPlanStandardPrimary(const struct agxw_allocation_plan *Plan)
+{
+    return Plan != NULL && AgxwG17StandardPrimaryPlanValid(Plan);
 }
 
 static BOOLEAN AgxwStandardPrimary(const AGXW_ALLOCATION *Allocation)
@@ -10537,26 +10548,61 @@ static BOOLEAN AgxwPrimaryWriteAllocationValid(PAGXW_ALLOCATION Allocation)
            !Allocation->PrimaryCpuWriteActive && !Allocation->PrimaryCpuWriteFailed;
 }
 
+/* Producer S1 (D3), B3: a live write set names P while P's written-page
+ * references exceed the quarantined ones; P is quarantined once any
+ * quarantined set names it. Both under DeviceLock. */
+static BOOLEAN AgxwStandardWriteSetsLive(const AGXW_ALLOCATION *Allocation)
+{
+    return InterlockedCompareExchange(
+               (volatile LONG *)&Allocation->PrimaryWriteReferenceCount, 0, 0) -
+           InterlockedCompareExchange(
+               (volatile LONG *)&Allocation->QuarantinedWriteRefs, 0, 0) > 0;
+}
+
+static BOOLEAN AgxwStandardQuarantined(const AGXW_ALLOCATION *Allocation)
+{
+    return InterlockedCompareExchange(
+               (volatile LONG *)&Allocation->QuarantinedWriteRefs, 0, 0) > 0;
+}
+
+static BOOLEAN AgxwPrimaryWritesNameStandard(const AGXW_PRIMARY_WRITE_SET *Set)
+{
+    for (uint32_t i = 0; i < Set->Count; i++)
+        if (AgxwStandardPrimary(Set->Pages[i].Reference.Allocation)) return TRUE;
+    return FALSE;
+}
+
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set)
 {
+    BOOLEAN standard;
     if (Adapter == NULL || Set == NULL || *Set == NULL) return;
+    /* B3: the set's written pages stay referenced for the boot; count them
+     * once, here, so WriteSetsLive falls for the allocations it names. */
+    for (uint32_t i = 0; i < (*Set)->Count; i++)
+        if ((*Set)->Pages[i].Write && (*Set)->Pages[i].Reference.Allocation != NULL)
+            (VOID)InterlockedIncrement(&(*Set)->Pages[i].Reference.Allocation->QuarantinedWriteRefs);
+    standard = AgxwPrimaryWritesNameStandard(*Set);
     (*Set)->Next = Adapter->G17PrimaryWriteQuarantine;
     Adapter->G17PrimaryWriteQuarantine = *Set;
     Adapter->G17PrimaryWriteQuarantineCount++;
     *Set = NULL;
+    /* I1.8: one of the two wake sites (a loss, a TDR, a failed publish). */
+    if (standard) AgxwDisplayStandardWriteSetFinished(Adapter);
 }
 
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set)
 {
     AGXW_PRIMARY_WRITE_SET *set;
+    BOOLEAN standard;
     if (Adapter == NULL || Set == NULL || *Set == NULL) return;
     set = *Set;
     if (set->Published) {
         AgxwPrimaryWritesQuarantineLocked(Adapter, Set);
         return;
     }
+    standard = AgxwPrimaryWritesNameStandard(set);
     for (uint32_t i = 0; i < set->Count; i++) {
         if (set->Pages[i].Write && set->Pages[i].Reference.Allocation != NULL)
             (VOID)InterlockedDecrement(&set->Pages[i].Reference.Allocation->PrimaryWriteReferenceCount);
@@ -10565,6 +10611,9 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
     }
     ExFreePoolWithTag(set, 'wPGA');
     *Set = NULL;
+    /* I1.8: the other wake site. Complete ends here after copy-out; an
+     * unpublished cancel or a failed acquire ends here too. */
+    if (standard) AgxwDisplayStandardWriteSetFinished(Adapter);
 }
 
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
@@ -10628,11 +10677,21 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             if (!NT_SUCCESS(status)) goto Fail;
             if (!allocation->Plan.primary && !allocation->DirectScanout) continue;
             record = AgxwMemoryFallbackAtLocked(allocation, page_index);
-            if (!AgxwPrimaryWriteAllocationValid(allocation) || record == NULL ||
-                (i >= read_count && !AgxwStandardPrimary(allocation) &&
-                 (InterlockedCompareExchange(&allocation->DisplayReferenceCount, 0, 0) != 0 ||
-                  InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0))) {
+            if (!AgxwPrimaryWriteAllocationValid(allocation) || record == NULL) {
                 status = STATUS_DEVICE_BUSY; goto Fail;
+            }
+            if (i >= read_count && !AgxwStandardPrimary(allocation)) {
+                BOOLEAN held =
+                    InterlockedCompareExchange(&allocation->DisplayReferenceCount, 0, 0) != 0;
+                BOOLEAN record_held =
+                    InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0;
+
+                if (held || record_held) {
+                    /* L4 (FAILURE-MODES-user-present-path-2.md): the same
+                     * refusal as before, now recorded. */
+                    AgxwG17RenderJournalDirectPrimaryBusy(Adapter, VmId, held, record_held, va);
+                    status = STATUS_DEVICE_BUSY; goto Fail;
+                }
             }
             status = AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
                 Adapter, physical, &set->Pages[set->Count - 1u].Reference);
@@ -12998,16 +13057,32 @@ static BOOLEAN AgxwStandardShadow(const AGXW_ALLOCATION *Allocation)
                                    (Allocation->Plan.flags & AGXW_ALLOC_PITCH_ALIGN128));
 }
 
+/* Producer S1 (D3, rev5): the readiness no longer consults the GPU's global
+ * state. Snapshot (the two snapshot callers, which only READ P's CPU
+ * backing): exact, refused only by a live write set or a quarantine; a read
+ * reference touches only the shadow and copy-in only reads the backing
+ * (AgxwPrimaryWritesValidateLocked), so SubmissionReferenceCount,
+ * ReadMappingReferenceCount and StandardGpuActive are not tested. The CDD
+ * callers write: they keep today's terms, SubmissionReferenceCount included. */
 static NTSTATUS AgxwStandardCpuReadyLocked(PAGXW_ADAPTER Adapter,
-    PAGXW_ALLOCATION Allocation, uint64_t *Aperture)
+    PAGXW_ALLOCATION Allocation, BOOLEAN Snapshot, uint64_t *Aperture)
 {
+    struct agxw_standard_ready_facts facts;
     NTSTATUS resolved;
-    if ((!AgxwStandardPrimary(Allocation) && !AgxwStandardShadow(Allocation)) ||
-        Allocation->PrimaryCpuWriteActive || Allocation->PrimaryCpuWriteFailed ||
-        Allocation->StandardGpuActive || Allocation->DestroyPending ||
-        Allocation->SubmissionReferenceCount != 0 ||
-        Allocation->ReadMappingReferenceCount != 0 ||
-        !AgxwG17RenderCpuAccessReadyLocked(Adapter))
+
+    /* The rule is core's (agxw_standard_cpu_busy, host-tested). */
+    RtlZeroMemory(&facts, sizeof(facts));
+    facts.standard = (uint8_t)(AgxwStandardPrimary(Allocation) || AgxwStandardShadow(Allocation));
+    facts.cpu_write_active = (uint8_t)(Allocation->PrimaryCpuWriteActive ? 1u : 0u);
+    facts.cpu_write_failed = (uint8_t)(Allocation->PrimaryCpuWriteFailed ? 1u : 0u);
+    facts.destroy_pending = (uint8_t)(Allocation->DestroyPending ? 1u : 0u);
+    facts.gpu_active = (uint8_t)(Allocation->StandardGpuActive ? 1u : 0u);
+    facts.gpu_idle = (uint8_t)(AgxwG17RenderCpuAccessReadyLocked(Adapter) ? 1u : 0u);
+    facts.submission_refs = InterlockedCompareExchange(&Allocation->SubmissionReferenceCount, 0, 0);
+    facts.read_mapping_refs = InterlockedCompareExchange(&Allocation->ReadMappingReferenceCount, 0, 0);
+    facts.write_refs = InterlockedCompareExchange(&Allocation->PrimaryWriteReferenceCount, 0, 0);
+    facts.quarantined_refs = InterlockedCompareExchange(&Allocation->QuarantinedWriteRefs, 0, 0);
+    if (agxw_standard_cpu_busy(&facts, Snapshot ? 1 : 0))
         return STATUS_DEVICE_BUSY;
     return AgxwCddAllocationReadyLocked(Adapter, Allocation, FALSE, Aperture, &resolved, NULL);
 }
@@ -13027,7 +13102,7 @@ static NTSTATUS AgxwStandardCddLocked(PAGXW_ADAPTER Adapter,
     if ((!AgxwStandardPrimary(Destination) || (!Fill && !AgxwStandardShadow(Source))) &&
         (Fill || !AgxwStandardPrimary(Source) || !AgxwStandardShadow(Destination)))
         return STATUS_NOT_SUPPORTED;
-    status = AgxwStandardCpuReadyLocked(Adapter, Destination, &dst);
+    status = AgxwStandardCpuReadyLocked(Adapter, Destination, FALSE, &dst);
     if (!NT_SUCCESS(status)) return status;
     dp = agxw_alloc_pitch(Destination->Width, Destination->Plan.flags);
     if (!Fill) {
@@ -13040,7 +13115,7 @@ static NTSTATUS AgxwStandardCddLocked(PAGXW_ADAPTER Adapter,
             (int64_t)SourceRect->bottom - SourceRect->top !=
                 (int64_t)DestinationRect->bottom - DestinationRect->top)
             return STATUS_INVALID_PARAMETER;
-        status = AgxwStandardCpuReadyLocked(Adapter, Source, &src);
+        status = AgxwStandardCpuReadyLocked(Adapter, Source, FALSE, &src);
         if (!NT_SUCCESS(status)) return status;
         if (src == dst || (src < dst && Source->Plan.allocation_size > dst - src) ||
             (dst < src && Destination->Plan.allocation_size > src - dst))
@@ -13201,7 +13276,7 @@ static NTSTATUS AgxwStandardSnapshotAcquireLocked(PAGXW_ADAPTER Adapter,
     AGXW_STANDARD_SNAPSHOT *snapshot = NULL;
     uint64_t aperture;
     SIZE_T pages = (Length + NTASI_AGX_BO_UAT_PAGE_SIZE - 1) / NTASI_AGX_BO_UAT_PAGE_SIZE;
-    NTSTATUS status = AgxwStandardCpuReadyLocked(Adapter, Allocation, &aperture);
+    NTSTATUS status = AgxwStandardCpuReadyLocked(Adapter, Allocation, TRUE, &aperture);
     if (!NT_SUCCESS(status)) return status;
     if (pool == NULL || Length == 0 || Length > Allocation->Plan.allocation_size ||
         pages > Capacity || pages > MAXLONG || pool->SnapshotSerial == UINT64_MAX ||
@@ -13303,7 +13378,7 @@ NTSTATUS AgxwStandardSnapshotFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation
     if (!snapshot->DisplayMapped || pages > snapshot->Pages || snapshot->References != 0 ||
         snapshot->Owner != NULL || pool->SnapshotSerial == UINT64_MAX)
         return STATUS_INVALID_PARAMETER;
-    status = AgxwStandardCpuReadyLocked(Adapter, allocation, &aperture);
+    status = AgxwStandardCpuReadyLocked(Adapter, allocation, TRUE, &aperture);
     if (!NT_SUCCESS(status)) return status;
     status = AgxwStandardSnapshotCopyLocked(Adapter, allocation, aperture, Length, snapshot);
     if (!NT_SUCCESS(status)) return status;
@@ -13368,8 +13443,13 @@ static NTSTATUS AgxwPrimaryCpuBeginLocked(PAGXW_ADAPTER Adapter,
         InterlockedCompareExchange(&Allocation->SubmissionReferenceCount, 0, 0) != 0 ||
         InterlockedCompareExchange(&Allocation->ReadMappingReferenceCount, 0, 0) != 0 ||
         InterlockedCompareExchange(&Allocation->DisplayReferenceCount, 0, 0) != 0 ||
-        !AgxwG17RenderCpuAccessReadyLocked(Adapter))
+        (!AgxwStandardPrimary(Allocation) && !AgxwG17RenderCpuAccessReadyLocked(Adapter)))
         return STATUS_DEVICE_BUSY;
+    /* Producer S1 (I1.4, rev5 a): a standard primary no longer waits on the
+     * GPU's global state. The SubmissionReferenceCount term above already
+     * refuses while any live or quarantined set references it (as the
+     * readiness's CDD form does, AgxwStandardCpuReadyLocked); nothing else
+     * is added. Direct primaries keep the global term. */
     if (Allocation->FallbackRecords == NULL || Allocation->ShadowPageCount == 0 ||
         Allocation->Plan.allocation_size !=
             (uint64_t)Allocation->ShadowPageCount * NTASI_AGX_BO_UAT_PAGE_SIZE)
@@ -14795,7 +14875,14 @@ BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
         return FALSE;
     allocation = AgxwAllocationFromDriverHandle(
         AllocationHandle, Adapter);
-    if (allocation == NULL || !allocation->DirectScanout)
+    if (allocation == NULL)
+        return FALSE;
+    /* Producer S1 (I1.5, rev5 b): a standard primary's flip waits only for a
+     * live write set; not for StandardGpuActive, which publish sets for read
+     * pages too. */
+    if (AgxwStandardPrimary(allocation))
+        return AgxwStandardWriteSetsLive(allocation);
+    if (!allocation->DirectScanout)
         return FALSE;
 
     /* A direct primary is the Honeykrisp render target and the DCP surface.
@@ -14841,6 +14928,33 @@ BOOLEAN AgxwDisplayAllocationNeverWrittenLocked(
         !allocation->PrimaryCpuWriteFailed) return FALSE;
     return InterlockedCompareExchange(
                &allocation->GpuWriteCompletedCount, 0, 0) == 0;
+}
+
+/* Producer S1 (D3): what the flip worker needs to know about a standard
+ * primary, under DeviceLock (AGXW_DISPLAY_STANDARD_*). */
+_Use_decl_annotations_
+ULONG AgxwDisplayStandardPrimaryStateLocked(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+    ULONG state;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return 0u;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL || !AgxwStandardPrimary(allocation))
+        return 0u;
+    state = AGXW_DISPLAY_STANDARD_PRIMARY;
+    if (AgxwStandardQuarantined(allocation))
+        state |= AGXW_DISPLAY_STANDARD_QUARANTINED;
+    if (allocation->PrimaryCpuWriteFailed)
+        state |= AGXW_DISPLAY_STANDARD_CPU_WRITE_FAILED;
+    if (InterlockedCompareExchange(&allocation->GpuWriteCompletedCount, 0, 0) == 0 &&
+        !allocation->PrimaryCpuWriteCompleted)
+        state |= AGXW_DISPLAY_STANDARD_NEVER_WRITTEN;
+    if (AgxwStandardWriteSetsLive(allocation))
+        state |= AGXW_DISPLAY_STANDARD_WRITE_LIVE;
+    return state;
 }
 
 _Use_decl_annotations_

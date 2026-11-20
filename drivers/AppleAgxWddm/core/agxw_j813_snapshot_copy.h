@@ -73,6 +73,41 @@ static inline void agxw_j813_snapshot_copy_add(struct agxw_j813_snapshot_copy_v1
     r->copy_bytes = agxw_j813_snapshot_copy_clamp(bytes);
 }
 
+/*
+ * Producer S1 (D3; PRODUCER-S1-FAILURES.md): AgxwJ813SnapshotCopyV2 (REG_BINARY, device driver key), a NEW value
+ * beside V1, which keeps its bytes. V1 whole (as last written), then the standard primary's park and
+ * completion-with-retained-content counters. Written with V1 and on a park or completion event, at most once a
+ * second after the first write. Counts only. WDK-free.
+ */
+#define AGXW_J813_SNAPSHOT_COPY_V2_MAGIC UINT32_C(0x5433314a) /* 'J13T' */
+#define AGXW_J813_SNAPSHOT_COPY_V2_VERSION 2u
+
+struct agxw_j813_snapshot_copy_v2 {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t bytes;
+    uint32_t flushes;                     /* V2 registry writes, this one included */
+    struct agxw_j813_snapshot_copy_v1 v1; /* the V1 record as last written */
+    uint64_t parked_gpu_write;            /* parks begun: a live write set names the primary */
+    uint64_t parked_slots_busy;           /* parks begun: both snapshot slots unretired */
+    uint64_t park_woken_by_sink;          /* GPU_WRITE parks ended by a copy (the set finished) */
+    uint64_t park_woken_by_d590;          /* SLOTS_BUSY parks ended by a copy (a slot retired) */
+    uint64_t park_expired;                /* parks ended at their 250 ms deadline */
+    uint64_t park_released_by_loss;       /* GPU_WRITE parks ended by a quarantine (loss or TDR) */
+    uint64_t wake_suppressed_not_live;    /* sink or park-timer wakes refused: display not live */
+    uint64_t worker_stopping_breaks;      /* worker passes stopped: display not live */
+    uint64_t cwrc_never_written;          /* completed with retained content: (a) never written, producer mode */
+    uint64_t cwrc_size_mismatch;          /* (b) the view no longer matches the scanout */
+    uint64_t cwrc_expired;                /* (c) a park reached its deadline */
+    uint64_t cwrc_quarantined;            /* (d) the primary is quarantined */
+    uint64_t cwrc_cpu_write_failed;       /* (d) the primary's CPU write failed */
+    uint64_t copies_with_gpu_outstanding; /* refills copied while the G17 Outstanding count was > 0 */
+    uint64_t busy_gpu;                    /* refills a standard primary's readiness refused BUSY (0 by design) */
+    uint64_t cwrc_not_scannable;          /* L2 (first-draw round 2): another allocation's view refused */
+    uint64_t l2_held_direct_cached;       /* L2 not completed (today's drop): a non-snapshot surface is cached */
+    uint64_t cwrc_direct_cached;          /* S1 causes completed while a non-snapshot surface is cached */
+};
+
 #if defined(__cplusplus)
 }
 #endif

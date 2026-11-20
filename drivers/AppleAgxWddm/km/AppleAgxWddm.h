@@ -83,6 +83,8 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_backing_pool.h"
 #include "agxw_completion.h"
 #include "agxw_clock.h"
+#include "agxw_j813_snapshot_copy.h"
+#include "agxw_scanout.h"
 #include "agxw_cdd_copy.h"
 #include "agxw_context.h"
 #include "agxw_context0.h"
@@ -3814,6 +3816,31 @@ typedef struct _AGXW_ADAPTER {
      * allocation. Takes a reserved byte: no size or offset change. */
     BOOLEAN J813FirstDrawLift;
     UCHAR J813NoProducerReserved[3];
+    /* Producer S1 (D3): the one park of the oldest READY flip (a standard
+     * primary named by a live write set, or both snapshot slots unretired).
+     * The worker owns it; AgxwDisplayCancelPark clears it. The timer and its
+     * DPC live here (initialized at AddDevice), so nothing is allocated at
+     * the flip start and nothing is freed under a queued DPC; the DPC only
+     * calls the gated wake. Deadline is interrupt time (100 ns). */
+    KTIMER DisplayParkTimer;
+    KDPC DisplayParkDpc;
+    volatile LONG64 DisplayParkGeneration;
+    volatile LONG DisplayParkCause;
+    volatile LONG64 DisplayParkDeadline;
+    /* Set by the snapshot refill when both slots are unretired (the park's
+     * SLOTS test, not the busy status a destroy-pending fill shares). */
+    volatile LONG DisplayRefillSlotsBusy;
+    /* AgxwJ813SnapshotCopyV2 (core/agxw_j813_snapshot_copy.h), kept as the
+     * record itself: its counters are incremented in place (interlocked, at
+     * the record's own field names), its header and V1 copy filled when it is
+     * written. */
+    struct agxw_j813_snapshot_copy_v2 DisplaySnapshotV2;
+    LONG64 DisplaySnapshotV2FlushedAt;
+    /* Producer S1: the two break reasons past the diagnostics wire record's
+     * AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT (STOPPING, PARKED_SLOTS_BUSY). */
+    volatile LONG DisplayWorkerBreakCountS1[
+        AGXW_DISPLAY_WORKER_BREAK_ADAPTER_COUNT -
+        AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4160,8 +4187,13 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5b688 for the v145 never-fail paging, SINGLE_PAGE and paging
  *    telemetry fields (0.19.17.0);
  * -> 0x5b800 for the J813 unified resource snapshot and stop transaction;
- * -> 0x5b818 for the stage E no-GPU-producer state and refusal counters. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b818u,
+ * -> 0x5b818 for the stage E no-GPU-producer state and refusal counters;
+ * -> 0x5b9a0 for producer S1's park, its AgxwJ813SnapshotCopyV2 counters and
+ *    the two S1 worker break reasons (appended; earlier offsets unchanged);
+ * -> 0x5b9b8 for first-draw round 2's L2 counts (cwrc_not_scannable,
+ *    l2_held_direct_cached, cwrc_direct_cached, appended to
+ *    AgxwJ813SnapshotCopyV2 inside DisplaySnapshotV2). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b9b8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4652,6 +4684,14 @@ VOID AgxwG17RenderJournalPresentCall(PAGXW_ADAPTER Adapter, LONG Status, ULONG W
 VOID AgxwG17RenderJournalPresentPacket(PAGXW_ADAPTER Adapter, LONG Status, ULONG Where,
                                        ULONGLONG Detail);
 VOID AgxwG17RenderJournalPresentDrainRefused(PAGXW_ADAPTER Adapter, ULONG Flags, ULONG Fence);
+/* FAILURE-MODES-user-present-path-2.md, records only (DeviceLock held; at
+ * counts 1, 2, 4, ...): L4 a write set refused for a displayed direct primary;
+ * Q12 a 16 KiB aperture table address resolved to its raw pages. */
+VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, BOOLEAN AllocationHeld,
+                                           BOOLEAN RecordHeld, ULONGLONG GpuVa);
+VOID AgxwG17RenderJournalRawTablePage(PAGXW_ADAPTER Adapter, ULONG Where, ULONGLONG RawPhysical);
+/* L3: TRUE when Plan is a standard primary's plan (Memory.c's own test). */
+BOOLEAN AgxwAllocationPlanStandardPrimary(const struct agxw_allocation_plan *Plan);
 /* 0.20.3.0 U2b: TRUE the first time this adapter query (type, status) pair is seen. */
 BOOLEAN AgxwG17RenderJournalQueryFirst(PAGXW_ADAPTER Adapter, ULONG Type, LONG Status);
 /* 0.20.3.0 U2c: a failing query's probe write is due (first pair, or a second since the last). */
@@ -5241,6 +5281,21 @@ BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
     _In_ HANDLE AllocationHandle);
 BOOLEAN AgxwDisplayAllocationNeverWrittenLocked(
     _In_ PAGXW_ADAPTER Adapter, _In_ HANDLE AllocationHandle);
+/* Producer S1 (D3): a standard primary's state for the flip worker, under
+ * DeviceLock (AGXW_DISPLAY_STANDARD_*, core/agxw_scanout.h). 0 for anything
+ * that is not a standard primary. */
+ULONG AgxwDisplayStandardPrimaryStateLocked(
+    _In_ PAGXW_ADAPTER Adapter, _In_ HANDLE AllocationHandle);
+/* Producer S1: the sink wake, called by AgxwPrimaryWritesCancelLocked's
+ * unpublished branch and AgxwPrimaryWritesQuarantineLocked when the set names
+ * a standard primary (PASSIVE, DeviceLock held; interlocked only). */
+VOID AgxwDisplayStandardWriteSetFinished(_Inout_ PAGXW_ADAPTER Adapter);
+/* Producer S1: cancel the park timer and clear the park (keep, stop, Remove). */
+VOID AgxwDisplayCancelPark(_Inout_ PAGXW_ADAPTER Adapter);
+/* Producer S1: FALSE until step S4 admits producer mode. */
+BOOLEAN AgxwJ813ProducerMode(_In_ PAGXW_ADAPTER Adapter);
+/* Producer S1: the G17 render state's Outstanding count (0 without one). */
+LONG AgxwG17RenderOutstandingCount(_In_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwDisplayAllocationDestroyPending(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);

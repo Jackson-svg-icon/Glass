@@ -1520,6 +1520,8 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
     uint64_t offset;
     ULONG index;
     ULONG active_seen = 0u;
+    BOOLEAN raw_table = FALSE;
+    ULONG raw_table_where = 0u;
 
     if (PhysicalAddress != NULL) {
         *PhysicalAddress = 0u;
@@ -1652,6 +1654,16 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
                         (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
                     return TRUE;
                 }
+                /* Q12 (the raw table page): no twin bound here; recorded at
+                 * the raw return below, the answer unchanged. */
+                raw_table = TRUE;
+                raw_table_where =
+                    (shadow != NULL ? 1u : 0u) |
+                    (shadow != NULL && shadow->BackingBound ? 2u : 0u) |
+                    (shadow != NULL && shadow->BackingAperturePage == request_page ? 4u : 0u) |
+                    (shadow != NULL && shadow->BackingGeneration == mapping->Generation ? 8u
+                                                                                       : 0u) |
+                    ((ULONG)(request_page > 0xffffffu ? 0xffffffu : request_page) << 8);
             }
 
             for (page = 1u; page < request_pages; page++) {
@@ -1669,12 +1681,17 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
                 (uint64_t)Length > AGXW_PHYSICAL_ADDRESS_LIMIT - first) {
                 return FALSE;
             }
+            if (raw_table)
+                AgxwG17RenderJournalRawTablePage(Adapter, raw_table_where, first);
             *PhysicalAddress = first;
             return TRUE;
         }
     }
     return FALSE;
 }
+
+static void AgxwApertureLedgerRead(void *Context, uint32_t Index,
+                                   struct agxw_aperture_entry *Out);
 
 /* DeviceLock must be held. VidMm may issue the per-context SetRoot callback
  * after UNMAP_APERTURE_SEGMENT has removed the live MDL/PFN provenance. This
@@ -1737,7 +1754,7 @@ BOOLEAN AgxwResolveHistoricalPageTableRootLocked(
     for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[index];
-        SIZE_T mapping_end;
+        struct agxw_aperture_entry entry;
 
         if (!mapping->InUse)
             continue;
@@ -1748,9 +1765,12 @@ BOOLEAN AgxwResolveHistoricalPageTableRootLocked(
             *Detail = AGXW_SET_ROOT_DETAIL_HISTORY_LEDGER;
             return FALSE;
         }
-        mapping_end = mapping->OffsetInPages + mapping->NumberOfPages;
-        if (request_page < mapping_end &&
-            mapping->OffsetInPages < request_end) {
+        /* FAILURE-MODES-user-present-path-2.md Q11: only a LIVE mapping over
+         * the range blocks; the placeholder the unmap left there does not
+         * (core/agxw_paging.c agxw_aperture_history_blocks). */
+        AgxwApertureLedgerRead(Adapter, index, &entry);
+        if (agxw_aperture_history_blocks(&entry, (uint64_t)request_page,
+                                         (uint64_t)(request_end - request_page))) {
             *Detail = AGXW_SET_ROOT_DETAIL_HISTORY_LIVE_OVERLAP;
             return FALSE;
         }

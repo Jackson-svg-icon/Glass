@@ -307,11 +307,16 @@ int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan)
 
 int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int snapshot)
 {
-    /* 958b0b3: one form for every caller, and the GPU's global state. */
-    (void)snapshot;
+    /* Producer S1 (D3): the GPU's global state is no term of either form.
+     * The snapshot only reads the CPU backing: refused by a live write set
+     * (written pages not all quarantined) or a quarantine. The CDD writers
+     * keep the set, read-mapping and GPU-active terms. */
     if (facts == NULL)
         return 1;
-    return !facts->standard || facts->cpu_write_active || facts->cpu_write_failed ||
-           facts->gpu_active || facts->destroy_pending || facts->submission_refs != 0 ||
-           facts->read_mapping_refs != 0 || !facts->gpu_idle;
+    if (!facts->standard || facts->cpu_write_active || facts->cpu_write_failed ||
+        facts->destroy_pending)
+        return 1;
+    if (snapshot)
+        return facts->write_refs - facts->quarantined_refs > 0 || facts->quarantined_refs > 0;
+    return facts->gpu_active || facts->submission_refs != 0 || facts->read_mapping_refs != 0;
 }
