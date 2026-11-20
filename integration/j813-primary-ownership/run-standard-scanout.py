@@ -170,6 +170,13 @@ def main():
                  ('RtlCopyMemory((PUCHAR)pool->Cpu[snapshot->First + index] + offset, span.Bytes + used, n);',
                   '(void)used; (void)index; (void)offset; (void)pool;')]
         text0 = (o / 'actual.h').read_text()
+        # Reviewer part 37 item 1: the fallback count not persisted; judged by its witness line (first failure).
+        item1 = ('mi1-fallbacks-not-persisted',
+                 '            pool->OriginRecord.whole_map_fallbacks = pool->WholeMapFallbacks;\n',
+                 '            pool->OriginRecord.whole_map_fallbacks = 0u;\n')
+        ITEM1_MUTANTS = [item1] if item1[1] in text0 else []
+        ITEM1_WITNESS = ('FAIL part 37 item 1: a forced NULL whole-frame map (present 1, both pieces) shows in the '
+                         'persisted record: whole_map_fallbacks == 2')
         copy_skipped = ('snapshot-copy-skipped',) + next((f for f in forms if f[0] in text0), forms[-1])
         for name, old, new in [
                 copy_skipped,
@@ -178,7 +185,7 @@ def main():
                  'if (0)\n    {'),
                 ('held-snapshot-reused',
                  'if (pool->Snapshots[slot].References == 0 && pool->Snapshots[slot].Owner == NULL &&',
-                 'if (pool->Snapshots[slot].References >= 0 &&')]:
+                 'if (pool->Snapshots[slot].References >= 0 &&')] + ITEM1_MUTANTS:
             m = o / ('mutant-' + name)
             m.mkdir()
             text = (o / 'actual.h').read_text()
@@ -194,7 +201,8 @@ def main():
             r = subprocess.run([m / 'e2e'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
             (m / 'trace.log').write_bytes(r.stdout)
             first = next((x.decode() for x in r.stdout.splitlines() if x.startswith(b'FAIL')), None)
-            mutants.append({'name': name, 'exit': r.returncode, 'killed': r.returncode != 0, 'first_failure': first})
+            killed = r.returncode != 0 and (name != item1[0] or first == ITEM1_WITNESS)
+            mutants.append({'name': name, 'exit': r.returncode, 'killed': killed, 'first_failure': first})
         j['mutants'] = mutants
         assert all(x['killed'] for x in mutants), 'a mutant survived'
         assert all(sha(f) == h for f, h in pins.items()), 'source drift'
