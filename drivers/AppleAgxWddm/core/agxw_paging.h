@@ -455,7 +455,6 @@ struct agxw_aperture_ledger_ops {
 #define AGXW_APERTURE_MAP_REPLAY 1 /* the one overlap is live: exact replay or refusal, caller decides */
 #define AGXW_APERTURE_MAP_ERR_ARGUMENT (-1) /* bad request or a ledger that breaks its own rules */
 #define AGXW_APERTURE_MAP_ERR_LIVE (-2)     /* a live entry overlaps, and so does something else */
-#define AGXW_APERTURE_MAP_ERR_SHAPE (-3)    /* not inside one dummy */
 #define AGXW_APERTURE_MAP_ERR_SLOTS (-4)    /* no free slot for the new mapping or a remnant */
 struct agxw_aperture_map_plan {
     uint32_t live_index;  /* REPLAY: the live entry */

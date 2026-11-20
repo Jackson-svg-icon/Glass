@@ -961,7 +961,7 @@ int agxw_aperture_map_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t 
 {
     struct agxw_aperture_entry e;
     uint64_t end, e_end;
-    uint32_t index, overlaps = 0u, live = 0u, covered = 0u, containing = 0u;
+    uint32_t index, overlaps = 0u, live = 0u, covered = 0u;
     uint32_t free0 = AGXW_APERTURE_NONE, free1 = AGXW_APERTURE_NONE;
     int split;
 
@@ -1011,18 +1011,13 @@ int agxw_aperture_map_plan(const struct agxw_aperture_ledger_ops *ops, uint64_t 
             if (plan->new_slot == AGXW_APERTURE_NONE)
                 plan->new_slot = index;
         }
-        if (e.offset <= offset && e_end >= end)
-            containing++;
     }
-    /* 0.20.2.0 rules: at most one overlapping entry, and a dummy must
-     * contain the whole range (km/AppleAgxWddmPaging.c MAP before this). */
-    if (overlaps > 1u)
-        return AGXW_APERTURE_MAP_ERR_SHAPE;
+    /* A live overlap is never taken over: the one exact replay is the
+     * caller's to accept, anything else is refused. Dummies are VidMm's free
+     * space: the map may cross their edges and span any number of them. */
     if (live != 0u)
         return (live == 1u && overlaps == 1u) ? AGXW_APERTURE_MAP_REPLAY
                                                : AGXW_APERTURE_MAP_ERR_LIVE;
-    if (overlaps == 1u && containing == 0u)
-        return AGXW_APERTURE_MAP_ERR_SHAPE;
     split = plan->left_index != AGXW_APERTURE_NONE && plan->left_index == plan->right_index;
     if (plan->new_slot == AGXW_APERTURE_NONE) {
         plan->new_slot = free0;

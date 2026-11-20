@@ -2094,7 +2094,6 @@ static NTSTATUS AgxwMapApertureSegment(
     PAGXW_APERTURE_MAPPING overlap = NULL;
     struct agxw_aperture_ledger_ops ledger;
     struct agxw_aperture_map_plan plan;
-    ULONG overlaps = 0u;
     ULONG index;
     NTSTATUS ownership;
     int result;
@@ -2117,7 +2116,10 @@ static NTSTATUS AgxwMapApertureSegment(
         PAGXW_APERTURE_MAPPING current =
             &Adapter->ApertureMappings[index];
 
-        if (!current->InUse ||
+        /* A dummy's pages are VidMm's free space (INVALID in the PFN
+         * snapshot, no display reference) and its Allocation may name a
+         * destroyed allocation: only a live overlap's owner is asked. */
+        if (!current->InUse || current->Dummy ||
             !AgxwApertureRangesOverlap(
                 offset, pages, current->OffsetInPages,
                 current->NumberOfPages)) {
@@ -2125,9 +2127,6 @@ static NTSTATUS AgxwMapApertureSegment(
         }
         ownership = AgxwStandardBackingMutationReadyLocked(Adapter, current->Allocation);
         if (!NT_SUCCESS(ownership)) return ownership;
-        /* The plan refuses a second overlap. */
-        if (++overlaps > 1u)
-            break;
     }
 
     /* The interval decision and the ledger change live in core/agxw_paging.c
