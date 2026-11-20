@@ -80,8 +80,8 @@ MUTANTS=(
  {'name':'m1p-piece-edge-ignored','what':'a copy piece is clamped at the frame end, not at its map-piece edge','file':M,
   'old':'                if (piece > to - at) piece = to - at;\n',
   'new':'                if (piece > Length - at) piece = Length - at;\n',
-  'cases':['c1b_unaligned_offset','c1p_unaligned_split'],
-  'must_fail':['FAIL c1p_unaligned_split: the case ran to its end (rc=-6)']},  # ASan: a read past the piece's mapping
+  'cases':['c1p_unaligned_split'],
+  'must_fail':['FAIL c1p_unaligned_split: every copy source lies inside its piece\'s mapping (no copy runs past a mapping\'s end)']},
  {'name':'m1p-spans-from-start','what':'a refused piece is copied by spans from the frame start, not from where the copy stopped','file':M,
   'old':'        for (SIZE_T done = from; done < to; ) {\n','new':'        for (SIZE_T done = 0; done < to; ) {\n',
   'cases':['c1b_map_refused','c1p_piece_refused'],

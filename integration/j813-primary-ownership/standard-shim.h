@@ -27,7 +27,11 @@ static int barrier_watch,bar_n;static unsigned long ev_seq,last_copy_seq;static 
 static void model_barrier(char k){if(barrier_watch&&bar_n<64){bar[bar_n].k=k;bar[bar_n].seq=++ev_seq;bar_n++;}}
 #define KeMemoryBarrier() model_barrier('M')
 #define _DataSynchronizationBarrier() model_barrier('D')
-static void model_copy(void*d,const void*s,size_t n){if(piece_watch&&piece_count<PIECE_LOG){pieces[piece_count].d=d;pieces[piece_count].n=n;piece_count++;}if(barrier_watch)last_copy_seq=++ev_seq;memcpy(d,s,n);}
+/* 0.20.3.0 U1b pieces (reviewer part 40): a copy whose source starts inside a live source mapping must end inside it;
+ * one that runs past the mapping's end is counted (copy_outside_map) and copies only what lies inside, so a case
+ * names the fault instead of a read past the buffer ending the process. */
+static unsigned long copy_outside_map;static size_t model_source_fit(const void*s,size_t n);
+static void model_copy(void*d,const void*s,size_t n){if(piece_watch&&piece_count<PIECE_LOG){pieces[piece_count].d=d;pieces[piece_count].n=n;piece_count++;}if(barrier_watch)last_copy_seq=++ev_seq;size_t k=model_source_fit(s,n);if(k<n)copy_outside_map++;memcpy(d,s,k);}
 #define RtlCopyMemory(d,s,n) model_copy(d,s,n)
 #else
 #define RtlCopyMemory(d,s,n) memcpy(d,s,n)
@@ -242,6 +246,7 @@ static void*MmMapLockedPagesSpecifyCache(PMDL m,int mode,int cache,void*base,uns
  unsigned char*b=malloc(n*PAGE_SIZE);assert(b);for(size_t i=0;i<n;i++)model_page(f[i],b+i*PAGE_SIZE);
  if(l>=0)mm_log[l].made=true;
  mm_map[s].p=b;mm_map[s].m=m;mm_maps++;mm_live++;return b;}
+static size_t model_source_fit(const void*s,size_t n){const unsigned char*c=s;for(int i=0;i<16;i++){const unsigned char*b=mm_map[i].p;if(b&&c>=b&&c<b+mm_map[i].m->ByteCount){size_t room=(size_t)(b+mm_map[i].m->ByteCount-c);return n<room?n:room;}}return n;}
 static void MmUnmapLockedPages(void*p,PMDL m){for(int s=0;s<16;s++)if(mm_map[s].p==p){assert(mm_map[s].m==m);free(p);mm_map[s].p=NULL;mm_unmaps++;mm_live--;return;}abort();}
 static void MmUnmapIoSpace(void*p,size_t n){(void)p;(void)n;abort();}
 #endif

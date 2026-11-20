@@ -94,7 +94,7 @@ static bool slot_untouched(const AGXW_STANDARD_SNAPSHOT *s, SIZE_T from)
 static void mm_reset(void)
 {
     mm_maps = mm_unmaps = mm_refused = 0; mm_max_pages = 0; mm_last_cache = mm_last_mode = -1;
-    mm_last_bug = ~0u; mm_last_prio = 0; mm_calls = mm_refuse_nth = mm_logged = 0;
+    mm_last_bug = ~0u; mm_last_prio = 0; mm_calls = mm_refuse_nth = mm_logged = 0; copy_outside_map = 0;
 }
 
 static bool balanced(void) { return mm_unmaps == mm_maps && mm_live == 0; }
@@ -357,6 +357,7 @@ static void c1p_unaligned_split(void)
                pieces[k].n == SLOT_PAGE - 64u;
     CHECK(ends, "a copy piece ends at the map-piece edge, 64 bytes before a slot-page edge (16,320 bytes)");
     CHECK(pieces_in_slot_pages(s), "each copy piece ends at a 16 KiB slot page (no piece crosses one)");
+    CHECK(copy_outside_map == 0, "every copy source lies inside its piece's mapping (no copy runs past a mapping's end)");
     CHECK(range_equals(s, A.source_bytes, edge - SLOT_PAGE, edge + SLOT_PAGE),
           "the slot equals the source across the piece boundary (16 KiB each side)");
     CHECK(balanced(), "map and unmap balance: unmaps == maps, none live after the refill");
