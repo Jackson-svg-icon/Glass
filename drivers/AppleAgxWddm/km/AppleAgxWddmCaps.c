@@ -4350,6 +4350,7 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
                               const DXGKARG_QUERYADAPTERINFO *Query)
 {
     NTSTATUS status;
+    BOOLEAN firstPair = TRUE; /* 0.20.3.0 U2b: this (type, status) is new */
 
     if (Query->pOutputData == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -4439,18 +4440,28 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
                                Query->InputDataSize, Query->OutputDataSize,
                                (int32_t)status);
 
-    /* G17 render: every adapter-info query is journaled and flushed, so a
-     * start that dxgkrnl abandons still shows how far its queries got. */
+    /* G17 render: each adapter-info query's (type, status) pair is journaled
+     * and flushed the first time it is seen, so a start that dxgkrnl
+     * abandons still shows how far its queries got. A repeated pair is only
+     * counted (query_call_count above): dxgkrnl repeats its interval queries
+     * many times a second (0.20.3.0 U2b). */
     if (AgxwUsesG17Backend(Adapter)) {
-        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_ADAPTER_INFO,
-                             NT_SUCCESS(status) ? AGXW_G17_REASON_OK
-                                                : AGXW_G17_REASON_NOT_READY,
-                             (LONG)status, 0u,
-                             (ULONGLONG)(ULONG)Query->Type |
-                                 ((ULONGLONG)Query->OutputDataSize << 32));
-        /* Unthrottled: the start-time queries land within a millisecond of
-         * START, inside the once-a-second flush window (boot 86 lost them). */
-        AgxwG17RenderJournalUrgent(Adapter);
+        firstPair = AgxwG17RenderJournalQueryFirst(
+            Adapter, (ULONG)Query->Type, (LONG)status);
+        if (firstPair) {
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_ADAPTER_INFO,
+                                 NT_SUCCESS(status) ? AGXW_G17_REASON_OK
+                                                    : AGXW_G17_REASON_NOT_READY,
+                                 (LONG)status, 0u,
+                                 (ULONGLONG)(ULONG)Query->Type |
+                                     ((ULONGLONG)Query->OutputDataSize << 32));
+            /* Unthrottled: the start-time queries land within a millisecond
+             * of START, inside the once-a-second flush window (boot 86 lost
+             * them). */
+            AgxwG17RenderJournalUrgent(Adapter);
+        }
+        /* Kept for every query (design B3): non-urgent, it writes a dirty
+         * journal header at most once a second and does no key flush. */
         AgxwG17RenderFlushJournal(Adapter);
     }
 

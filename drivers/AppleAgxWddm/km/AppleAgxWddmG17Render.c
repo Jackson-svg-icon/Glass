@@ -194,6 +194,11 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG JournalWorkQueued;
     volatile LONG FlushOwner;
     WORK_QUEUE_ITEM JournalWork;
+    /* 0.20.3.0 U2b (JournalLock): the adapter-query (type, status) pairs already journalled, for types below 64.
+     * Success and failure are separate pairs; a failed type keeps its last failing status. */
+    ULONGLONG QaiSucceeded;
+    ULONGLONG QaiFailed;
+    LONG QaiFailedStatus[64];
     /* job evidence to persist at the next PASSIVE, lock-free flush */
     volatile LONG PersistPending;
     struct agxw_g17_job *PersistJob;
@@ -290,6 +295,35 @@ VOID AgxwG17RenderJournalUrgent(PAGXW_ADAPTER Adapter)
         (VOID)InterlockedExchange(&st->JournalDirty, 1);
         (VOID)InterlockedExchange(&st->JournalUrgent, 1);
     }
+}
+
+/* 0.20.3.0 U2b: TRUE the first time an adapter query's (type, status) pair is seen, so the caller journals it
+ * then and only counts its repeats. A type of 64 or more, or an adapter without G17 state, is always new. */
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderJournalQueryFirst(PAGXW_ADAPTER Adapter, ULONG Type, LONG Status)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONGLONG bit;
+    BOOLEAN first;
+    KIRQL irql;
+
+    if (st == NULL || Type >= 64u)
+        return TRUE;
+    bit = 1ull << Type;
+    KeAcquireSpinLock(&st->JournalLock, &irql);
+    if (NT_SUCCESS(Status))
+    {
+        first = (st->QaiSucceeded & bit) == 0u;
+        st->QaiSucceeded |= bit;
+    }
+    else
+    {
+        first = (st->QaiFailed & bit) == 0u || st->QaiFailedStatus[Type] != Status;
+        st->QaiFailed |= bit;
+        st->QaiFailedStatus[Type] = Status;
+    }
+    KeReleaseSpinLock(&st->JournalLock, irql);
+    return first;
 }
 
 static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)

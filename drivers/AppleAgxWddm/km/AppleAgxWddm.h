@@ -4621,6 +4621,8 @@ VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
 /* Makes the next AgxwG17RenderFlushJournal write at once (no rate limit). */
 VOID AgxwG17RenderJournalUrgent(PAGXW_ADAPTER Adapter);
+/* 0.20.3.0 U2b: TRUE the first time this adapter query (type, status) pair is seen. */
+BOOLEAN AgxwG17RenderJournalQueryFirst(PAGXW_ADAPTER Adapter, ULONG Type, LONG Status);
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
 /* DeviceLock held. */
 NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root);
