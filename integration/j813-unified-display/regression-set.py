@@ -94,8 +94,11 @@ EXPECTED_FAILURES = {
                   "Baseline at 0240a50's driver source with the repaired harness (bfcddf6): 58 cases, 57 pass. "
                   "Re-pinned after call 1 got a valid v5 private (a1906d6): the same five lines, 58 cases, 1114 "
                   "checks, result.json sha256 a4ddb135c4717b003a23d2f5472ac52cd8e232fa23f41283f31d4e00f9a90d5b "
-                  "(call 1 stops at the cold-compute job open, VM_NOT_PUBLISHED, before the private is read).",
-        "baseline_cases": 58,
+                  "(call 1 stops at the cold-compute job open, VM_NOT_PUBLISHED, before the private is read). "
+                  "Re-pinned on codex/j813-r1-fast for 0.20.3.0's QueryAdapterInfo cases (H-U2's "
+                  "qai_harness_reach, U2b's 4, U2c's 3, U2a's 3: 11 new, all passing at 1460b47): 69 cases, the "
+                  "same five lines.",
+        "baseline_cases": 69,
         "fail_lines": [
             "FAIL compute_routing_through_the_miniport: a compute before any render: STATUS_NOT_SUPPORTED (F71)",
             "FAIL compute_routing_through_the_miniport: journal: SUBMIT / COMPUTE_NO_RENDER naming the fence",
