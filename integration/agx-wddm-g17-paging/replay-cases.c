@@ -1288,9 +1288,154 @@ static void qai_harness_reach(void)
              "harness entry H-U2");
 }
 
+/* ---- U2b (design A1): each (type, status) pair journalled once; the header still written ---------------- */
+
+#define QAI_NODEPERF 24u    /* AGXW_QAI_NODEPERFDATA: 40-byte wire, dxgkrnl offers 44 */
+#define QAI_ADAPTERPERF 25u /* AGXW_QAI_ADAPTERPERFDATA: 56-byte wire, dxgkrnl offers 53 (boot 162) */
+#define QAI_PERFCAPS 26u    /* AGXW_QAI_ADAPTERPERFDATA_CAPS: 32-byte wire */
+#define QAI_SECOND 10000000u
+#define QAI_STORM_STEP (QAI_SECOND / 22u) /* 22 queries a second, the boot 162 rate */
+
+static UCHAR qai_buf[128];
+
+/* Persisted journal entries for one query (ddi 18, detail = type | size << 32) recorded at or after `since`. */
+static uint32_t journal_count_qai(UINT type, UINT size, uint32_t since)
+{
+    const struct agxw_g17_ddi_journal *j = journal();
+    uint32_t n = 0;
+    if (j == NULL)
+        return 0;
+    for (uint32_t i = 0; i < AGXW_G17_DDI_JOURNAL_ENTRIES; i++) {
+        const struct agxw_g17_ddi_entry *e = &j->entries[i];
+        if (e->seq >= since && e->seq < j->total && e->ddi == AGXW_G17_DDI_QUERY_ADAPTER_INFO &&
+            e->detail == ((uint64_t)type | ((uint64_t)size << 32)))
+            n++;
+    }
+    return n;
+}
+
+/* The boot 162 sequence: type 24 at 44 bytes and type 25 at 53 bytes, alternating. */
+static void qai_storm(ULONG queries)
+{
+    for (ULONG i = 0; i < queries; i++) {
+        if ((i & 1u) == 0u)
+            (void)qai(QAI_NODEPERF, qai_buf, 44u);
+        else
+            (void)qai(QAI_ADAPTERPERF, qai_buf, 53u);
+        kx_clock_advance(QAI_STORM_STEP);
+    }
+}
+
+static void c2b_storm(void)
+{
+    ULONG jw, jf, calls;
+    uint32_t since;
+
+    begin_case("c2b_storm");
+    since = journal_total();
+    jw = reg_writes(QAI_JOURNAL), jf = reg_flushes(QAI_JOURNAL), calls = adapter->Probe.query_call_count;
+    qai_storm(60u * 22u);
+    note_hex("c2b_storm journal writes", reg_writes(QAI_JOURNAL) - jw);
+    note_hex("c2b_storm journal flushes", reg_flushes(QAI_JOURNAL) - jf);
+    note_hex("c2b_storm probe writes", reg_writes(QAI_PROBE));
+    /* Before U2a type 25 fails at 53 bytes: (24, OK) is flushed once, and the failing first pair
+     * (25, BUFFER_TOO_SMALL) twice, as released for a failing first pair (its urgent record, R:266-269, then the
+     * query path's urgent flush, C:4453-4454). */
+    check(reg_flushes(QAI_JOURNAL) - jf <= 3u,
+          "journal ZwFlushKey over the 60 s storm <= 3 (the two first pairs only)");
+    check(reg_writes(QAI_JOURNAL) - jw <= 3u + 60u,
+          "journal writes over the 60 s storm <= the first pairs' 3 + one a second while dirty");
+    check(adapter->Probe.query_call_count - calls == 1320u, "query_call_count counts every query: 1,320");
+    check(journal_count_qai(QAI_NODEPERF, 44u, since) == 1u && journal_count_qai(QAI_ADAPTERPERF, 53u, since) == 1u,
+          "the persisted journal holds one entry per pair: (24, 44 B) once, (25, 53 B) once");
+    end_case("60 s, 22 queries a second, types 24 (44 B) and 25 (53 B)", "U2b case 4");
+}
+
+/* A new pair is journalled and flushed at once, also when the same type failed before (success and failure are
+ * separate pairs). */
+static void c2b_new_pair(void)
+{
+    ULONG jw, jf;
+    NTSTATUS s;
+    const struct agxw_g17_ddi_entry *e;
+    uint32_t since;
+
+    begin_case("c2b_new_pair");
+    since = journal_total();
+    jw = reg_writes(QAI_JOURNAL), jf = reg_flushes(QAI_JOURNAL);
+    s = qai(QAI_PERFCAPS, qai_buf, 31u);
+    check(s == STATUS_BUFFER_TOO_SMALL, "type 26 at 31 bytes: STATUS_BUFFER_TOO_SMALL");
+    check(reg_writes(QAI_JOURNAL) == jw + 2u && reg_flushes(QAI_JOURNAL) == jf + 2u &&
+              journal_find(AGXW_G17_DDI_QUERY_ADAPTER_INFO, AGXW_G17_REASON_NOT_READY, since) != NULL,
+          "the failing new pair (26, BUFFER_TOO_SMALL): journalled and flushed at once, as released");
+    since = journal_total();
+    jw = reg_writes(QAI_JOURNAL), jf = reg_flushes(QAI_JOURNAL);
+    s = qai(QAI_PERFCAPS, qai_buf, 32u);
+    check(s == STATUS_SUCCESS, "type 26 at 32 bytes: STATUS_SUCCESS");
+    check(reg_writes(QAI_JOURNAL) == jw + 1u && reg_flushes(QAI_JOURNAL) == jf + 1u,
+          "the new pair (26, OK) after (26, BUFFER_TOO_SMALL): exactly one journal write with one ZwFlushKey");
+    e = journal_find(AGXW_G17_DDI_QUERY_ADAPTER_INFO, AGXW_G17_REASON_OK, since);
+    check(e != NULL && e->status == 0 && e->detail == ((uint64_t)QAI_PERFCAPS | ((uint64_t)32u << 32)),
+          "its persisted entry: ddi 18, OK, status 0, detail 26 | 32 << 32");
+    end_case("after the storm: type 26 refused at 31 B, then answered at 32 B", "U2b case 5 (pin)");
+}
+
+/* A regression guard: a refusal after the storm is still written at once with its flush. */
+static void c2b_refusal_still_urgent(void)
+{
+    struct client c;
+    ULONG jf;
+    uint32_t since;
+    NTSTATUS s;
+
+    begin_case("c2b_refusal_still_urgent");
+    c = new_client();
+    qai_storm(22u);
+    since = journal_total();
+    jf = reg_flushes(QAI_JOURNAL);
+    s = submit(c.context);
+    check(!NT_SUCCESS(s), "the replay's empty submit record is refused");
+    check(journal_find(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PRIVATE_DATA, since) != NULL,
+          "the refusal (SUBMIT / PRIVATE_DATA) is in the persisted journal at once");
+    check(reg_flushes(QAI_JOURNAL) > jf, "the refusal's journal write is flushed (ZwFlushKey)");
+    end_case("a refused submit after the storm", "U2b case 6 (regression guard)");
+}
+
+/* B3: dirty journal state that asks for no flush still reaches the registry within a second during the storm,
+ * without a key flush. A fault is not such a change at this source: faults++ (R:593, via R:2481) is always
+ * followed by an urgent JOB_FAULTED record (R:2518-2522). A context create is: its CREATE_CONTEXT OK record
+ * (R:1046) only marks the journal dirty (R:265-266), and no flush call follows it. */
+static void c2b_header_fresh(void)
+{
+    HANDLE process, device;
+    ULONG jf;
+    uint32_t since;
+    uint64_t t0;
+    const struct agxw_g17_ddi_entry *e;
+
+    begin_case("c2b_header_fresh");
+    process = create_process(FALSE);
+    device = create_device(process);
+    qai_storm(22u * 5u);
+    since = journal_total();
+    (void)create_context(device);
+    jf = reg_flushes(QAI_JOURNAL);
+    t0 = kx_clock_now();
+    while (kx_clock_now() - t0 <= QAI_SECOND)
+        qai_storm(2u);
+    e = journal_find(AGXW_G17_DDI_CREATE_CONTEXT, AGXW_G17_REASON_OK, since);
+    check(e != NULL, "within one second of model time the persisted journal holds the context create");
+    check(reg_flushes(QAI_JOURNAL) == jf, "with no ZwFlushKey (a plain, once-a-second journal write)");
+    end_case("a dirty-only change during the storm", "U2b case 6b");
+}
+
 static void qai_cases(void)
 {
     qai_harness_reach();
+    c2b_storm();
+    c2b_new_pair();
+    c2b_refusal_still_urgent();
+    c2b_header_fresh();
 }
 
 #if defined(REPLAY_TRAP_SELFTEST)
