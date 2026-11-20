@@ -273,6 +273,25 @@ tritonBridgeBeginHandoff(struct TRITON_DEVICE *pD)
     return 1;
 }
 
+int
+tritonBridgeSetThreadHandoff(struct TRITON_DEVICE *pD)
+{
+    DWORD tls = tritonBridgeTls();
+
+    if (pD == NULL || tls == TLS_OUT_OF_INDEXES || TlsGetValue(tls) != NULL)
+        return 0;
+    return TlsSetValue(tls, pD) ? 1 : 0;
+}
+
+void
+tritonBridgeClearThreadHandoff(struct TRITON_DEVICE *pD)
+{
+    DWORD tls = tritonBridgeTls();
+
+    if (tls != TLS_OUT_OF_INDEXES && TlsGetValue(tls) == pD)
+        (void)TlsSetValue(tls, NULL);
+}
+
 void
 tritonBridgeCommit(struct TRITON_DEVICE *pD)
 {

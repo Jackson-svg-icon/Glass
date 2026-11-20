@@ -10,6 +10,7 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "tritonBridge.h"
 #include "tritonFirstDraw.h"
 
 #define FD_DEVICE_KEY L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
@@ -122,6 +123,58 @@ tritonFdLog(const char *fmt, ...)
     CloseHandle(file);
 }
 
+/* One variable in both views: the Win32 block (DXVK reads it with
+ * GetEnvironmentVariableW) and the shared UCRT table (Mesa's getenv). */
+static void
+tritonFdSetVar(const char *name, const WCHAR *value)
+{
+    WCHAR wname[32];
+    char narrow[MAX_PATH * 3];
+
+    if (MultiByteToWideChar(CP_ACP, 0, name, -1, wname, ARRAYSIZE(wname)) == 0 ||
+        WideCharToMultiByte(CP_ACP, 0, value, -1, narrow, (int)sizeof(narrow),
+                            NULL, NULL) == 0)
+        return;
+    (void)SetEnvironmentVariableW(wname, value);
+    (void)_putenv_s(name, narrow);
+}
+
+/* Switch-on path only, before the backend loads: DXVK's own log (files
+ * dwm_d3d11.log and dwm_dxgi.log in the log's folder), the winsys's
+ * enumeration switch (effective only in an AGX_GPU_DIAG >= 2 vulkan_asahi),
+ * and, because Mesa writes its diagnostics to stderr and MESA_LOG_FILE is not
+ * honoured on Windows, the process's shared UCRT stderr into mesa-stderr.log. */
+static void
+tritonFdSetEars(void)
+{
+    static LONG done;
+    WCHAR dir[MAX_PATH], file[MAX_PATH + 32];
+    WCHAR *slash;
+    FILE *fp = NULL;
+    errno_t err;
+
+    if (InterlockedExchange(&done, 1) != 0)
+        return;
+    wcscpy(dir, g_fd_log);
+    slash = wcsrchr(dir, L'\\');
+    if (slash == NULL || slash == dir) {
+        tritonFdLog("ears: log path has no folder; DXVK/Mesa logs not set");
+        return;
+    }
+    *slash = L'\0';
+    tritonFdSetVar("DXVK_LOG_PATH", dir);
+    tritonFdSetVar("DXVK_LOG_LEVEL", L"info");
+    tritonFdSetVar("NTAGX_ENUM_LOG", L"1");
+    wcscpy(file, dir);
+    wcscat(file, L"\\mesa-stderr.log");
+    err = _wfreopen_s(&fp, file, L"a", stderr);
+    if (err == 0 && fp != NULL)
+        (void)setvbuf(stderr, NULL, _IONBF, 0);
+    tritonFdLog("ears: DXVK_LOG_PATH, DXVK_LOG_LEVEL=info, NTAGX_ENUM_LOG=1 "
+                "set; stderr -> mesa-stderr.log %s (errno %d)",
+                err == 0 && fp != NULL ? "ok" : "FAILED", (int)err);
+}
+
 int
 tritonFirstDrawGate(void)
 {
@@ -151,7 +204,7 @@ tritonFirstDrawGate(void)
         mode[0] == '1') {
         tritonFdLog("gate: allow, process environment %s=1%s", FD_ENV,
                     g_fd_env_set ? " (set earlier by this DLL)" : "");
-        return 1;
+        return g_fd_env_set ? 2 : 1;
     }
     if (g_fd_status != ERROR_SUCCESS) {
         tritonFdLog("gate: refuse, driver key: %s failed status %ld",
@@ -191,5 +244,294 @@ tritonFirstDrawGate(void)
     InterlockedExchange(&g_fd_env_set, 1);
     tritonFdLog("gate: allow, driver key AgxwFirstDrawUmd=0x%08x and dwm.exe; "
                 "%s set win32=1 crt=1", TRITON_FD_MAGIC, FD_ENV);
+    tritonFdSetEars();
     return 2;
+}
+
+void
+tritonFdLogStack(const char *who)
+{
+    ULONG_PTR low = 0, high = 0, committed;
+    volatile char here = 0;
+
+    GetCurrentThreadStackLimits(&low, &high);
+    committed = (ULONG_PTR)((PNT_TIB)NtCurrentTeb())->StackLimit;
+    tritonFdLog("%s: thread %lu stack base=0x%llx limit=0x%llx size=%llu "
+                "in_use=%llu committed=%llu", who, GetCurrentThreadId(),
+                (unsigned long long)high, (unsigned long long)low,
+                (unsigned long long)(high - low),
+                (unsigned long long)(high - (ULONG_PTR)&here),
+                (unsigned long long)(high - committed));
+}
+
+/* ---- crash logger: a vectored handler for the backend create only ------
+ * Runs on the faulting thread, possibly with almost no stack left: static
+ * buffers, no printf, no heap, no loader lock; one pre-opened file handle. */
+#define FDC_TEXT 6144
+#define FDC_RECORDS 8
+#define FDC_FRAMES 48
+#define FDC_HEAD 40
+#define FDC_TAIL 8
+
+static HANDLE g_fdc_file = INVALID_HANDLE_VALUE;
+static volatile LONG g_fdc_busy, g_fdc_records, g_fdc_skipped;
+static char g_fdc_text[FDC_TEXT];
+static unsigned g_fdc_len;
+static ULONG64 g_fdc_tail[FDC_TAIL];
+static PVOID g_fdc_frames[FDC_FRAMES];
+
+static void
+fdc_str(const char *s)
+{
+    while (*s != '\0' && g_fdc_len < FDC_TEXT - 2u)
+        g_fdc_text[g_fdc_len++] = *s++;
+}
+
+static void
+fdc_num(ULONG64 v, unsigned base)
+{
+    char digits[24];
+    unsigned n = 0;
+
+    if (base == 16u)
+        fdc_str("0x");
+    do {
+        digits[n++] = "0123456789abcdef"[v % base];
+        v /= base;
+    } while (v != 0u && n < sizeof(digits));
+    while (n != 0u && g_fdc_len < FDC_TEXT - 2u)
+        g_fdc_text[g_fdc_len++] = digits[--n];
+}
+
+/* The module's own name from its export directory, read in place. */
+static const char *
+fdc_module_name(const BYTE *base)
+{
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    const IMAGE_NT_HEADERS64 *nt;
+    const IMAGE_DATA_DIRECTORY *dir;
+    const IMAGE_EXPORT_DIRECTORY *exp;
+
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+        dos->e_lfanew > 4096)
+        return NULL;
+    nt = (const IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
+        return NULL;
+    dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (dir->VirtualAddress == 0u || dir->Size < sizeof(*exp) ||
+        dir->VirtualAddress >= nt->OptionalHeader.SizeOfImage)
+        return NULL;
+    exp = (const IMAGE_EXPORT_DIRECTORY *)(base + dir->VirtualAddress);
+    if (exp->Name == 0u || exp->Name >= nt->OptionalHeader.SizeOfImage)
+        return NULL;
+    return (const char *)(base + exp->Name);
+}
+
+static void
+fdc_addr(ULONG64 addr)
+{
+    HMODULE mod = NULL;
+    const char *name;
+
+    fdc_str(" ");
+    if (addr != 0u &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)(ULONG_PTR)addr, &mod) &&
+        mod != NULL) {
+        name = fdc_module_name((const BYTE *)mod);
+        fdc_str(name != NULL ? name : "?");
+        fdc_str("+");
+        fdc_num(addr - (ULONG64)(ULONG_PTR)mod, 16u);
+    } else {
+        fdc_num(addr, 16u);
+    }
+}
+
+static LONG CALLBACK
+tritonFdCrashHandler(PEXCEPTION_POINTERS ep)
+{
+    const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    const DWORD code = er->ExceptionCode;
+    ULONG_PTR low = 0, high = 0;
+    DWORD written;
+
+    if (code != 0xC00000FDu && code != 0xC0000005u && code != 0xC000001Du &&
+        code != 0x80000003u)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (InterlockedCompareExchange(&g_fdc_busy, 1, 0) != 0) {
+        InterlockedIncrement(&g_fdc_skipped);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (g_fdc_file != INVALID_HANDLE_VALUE && g_fdc_records < FDC_RECORDS) {
+        g_fdc_records++;
+        GetCurrentThreadStackLimits(&low, &high);
+        g_fdc_len = 0;
+        fdc_str("crash: code");
+        fdc_num(code, 16u);
+        fdc_str(" at");
+        fdc_addr((ULONG64)(ULONG_PTR)er->ExceptionAddress);
+        if (code == 0xC0000005u && er->NumberParameters >= 2u) {
+            fdc_str(" access ");
+            fdc_num(er->ExceptionInformation[0], 10u);
+            fdc_str(" address");
+            fdc_addr(er->ExceptionInformation[1]);
+        }
+        fdc_str(" pid ");
+        fdc_num(GetCurrentProcessId(), 10u);
+        fdc_str(" thread ");
+        fdc_num(GetCurrentThreadId(), 10u);
+        fdc_str(" stack base ");
+        fdc_num(high, 16u);
+        fdc_str(" limit ");
+        fdc_num(low, 16u);
+        {
+            /* Unwind-data walk from this handler: the dispatcher frames, then
+             * the faulting frame and its callers (PE unwind info, so it does
+             * not depend on frame records). Innermost 48 only. */
+            const WORD n = RtlCaptureStackBackTrace(0, FDC_FRAMES,
+                                                    g_fdc_frames, NULL);
+            WORD i;
+
+            fdc_str("\r\n  frames (unwind):");
+            for (i = 0; i < n; ++i)
+                fdc_addr((ULONG64)(ULONG_PTR)g_fdc_frames[i]);
+        }
+#if defined(__aarch64__)
+        {
+            const CONTEXT *c = ep->ContextRecord;
+            ULONG64 fp = c->Fp, next;
+            unsigned total = 0, i;
+
+            fdc_str(" sp ");
+            fdc_num(c->Sp, 16u);
+            fdc_str(" pc");
+            fdc_addr(c->Pc);
+            fdc_str(" lr");
+            fdc_addr(c->Lr);
+            fdc_str("\r\n  frames (fp chain):");
+            /* Frame records {fp, lr} live between sp and the stack base,
+             * 16-byte aligned, strictly increasing. */
+            while (fp >= c->Sp && fp <= (ULONG64)high - 16u &&
+                   (fp & 15u) == 0u && total < 1000000u) {
+                const ULONG64 *record = (const ULONG64 *)(ULONG_PTR)fp;
+                if (total < FDC_HEAD)
+                    fdc_addr(record[1]);
+                else
+                    g_fdc_tail[(total - FDC_HEAD) % FDC_TAIL] = record[1];
+                total++;
+                next = record[0];
+                if (next <= fp)
+                    break;
+                fp = next;
+            }
+            fdc_str("\r\n  depth ");
+            fdc_num(total, 10u);
+            if (total > FDC_HEAD) {
+                unsigned tail = total - FDC_HEAD;
+                unsigned count = tail < FDC_TAIL ? tail : FDC_TAIL;
+                fdc_str(", outermost:");
+                for (i = tail - count; i < tail; ++i)
+                    fdc_addr(g_fdc_tail[i % FDC_TAIL]);
+            }
+        }
+#endif
+        g_fdc_text[g_fdc_len++] = '\r';
+        g_fdc_text[g_fdc_len++] = '\n';
+        (void)WriteFile(g_fdc_file, g_fdc_text, g_fdc_len, &written, NULL);
+    }
+    InterlockedExchange(&g_fdc_busy, 0);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+struct fd_helper {
+    HRESULT (*fn)(void *);
+    void *ctx;
+    struct TRITON_DEVICE *handoff;
+    HRESULT hr;
+};
+
+static DWORD WINAPI
+tritonFdHelper(LPVOID param)
+{
+    struct fd_helper *h = (struct fd_helper *)param;
+    ULONG guarantee = 64u * 1024u;
+    int published = 0;
+
+    (void)SetThreadStackGuarantee(&guarantee);
+    tritonFdLogStack("helper: before backend create");
+    if (h->handoff != NULL) {
+        published = tritonBridgeSetThreadHandoff(h->handoff);
+        if (!published) {
+            tritonFdLog("helper: device bridge handoff NOT published; "
+                        "backend create not run");
+            h->hr = E_FAIL;
+            return 0;
+        }
+    }
+    h->hr = h->fn(h->ctx);
+    if (published)
+        tritonBridgeClearThreadHandoff(h->handoff);
+    tritonFdLogStack("helper: after backend create");
+    tritonFdLog("helper: backend create returned hr=0x%08lx bridge=%s",
+                (unsigned long)h->hr, published ? "published" : "none");
+    return 0;
+}
+
+HRESULT
+tritonFdRunBackend(HRESULT (*fn)(void *), void *ctx,
+                   struct TRITON_DEVICE *handoff)
+{
+    struct fd_helper h = {fn, ctx, handoff, E_FAIL};
+    ULONG guarantee = 64u * 1024u;
+    HANDLE thread, file = INVALID_HANDLE_VALUE;
+    PVOID veh = NULL;
+    DWORD tid = 0, waited = 0;
+
+    (void)SetThreadStackGuarantee(&guarantee);
+    InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
+    if (g_fd_log[0] != L'\0')
+        file = CreateFileW(g_fd_log, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        g_fdc_file = file;
+        g_fdc_records = 0;
+        g_fdc_skipped = 0;
+        veh = AddVectoredExceptionHandler(1, tritonFdCrashHandler);
+    }
+    tritonFdLog("backend: crash logger %s", veh ? "installed" : "NOT installed");
+    thread = CreateThread(NULL, 8u << 20, tritonFdHelper, &h,
+                          STACK_SIZE_PARAM_IS_A_RESERVATION, &tid);
+    if (thread == NULL) {
+        tritonFdLog("backend: CreateThread (8 MB reserve) failed %lu; refusing",
+                    GetLastError());
+        h.hr = E_OUTOFMEMORY;
+    } else {
+        tritonFdLog("backend: create runs on helper thread %lu (8 MB reserve)",
+                    tid);
+        while (WaitForSingleObject(thread, 5000) == WAIT_TIMEOUT) {
+            waited += 5u;
+            tritonFdLog("backend: helper %lu still running after %lu s", tid,
+                        waited);
+        }
+        CloseHandle(thread);
+    }
+    if (veh != NULL)
+        RemoveVectoredExceptionHandler(veh);
+    if (file != INVALID_HANDLE_VALUE) {
+        /* A handler still running on another thread holds the busy flag:
+         * take it before the handle goes away. */
+        while (InterlockedCompareExchange(&g_fdc_busy, 1, 0) != 0)
+            Sleep(1);
+        g_fdc_file = INVALID_HANDLE_VALUE;
+        InterlockedExchange(&g_fdc_busy, 0);
+        CloseHandle(file);
+        tritonFdLog("backend: crash logger removed, records=%ld skipped=%ld",
+                    g_fdc_records, g_fdc_skipped);
+    }
+    return h.hr;
 }

@@ -9,16 +9,30 @@
  *                          process is dwm.exe, in which case the gate sets
  *                          HONEYKRISP_RT_DEVICE=1 for this process before the
  *                          backend is loaded. Zero = refuse, as before.
+ *                          Returns 2 on that switch-on path (also for later
+ *                          devices of the same process), 1 for tools.
  *   tritonFdLog(fmt, ...)  Appends one line to the file named by the driver
  *                          key's AgxwFirstDrawLog (REG_SZ). Silent when the
  *                          value is absent or the file cannot be opened.
+ *   tritonFdLogStack(who)  Logs the calling thread's stack limits and use.
+ *   tritonFdRunBackend()   Switch-on path only: runs fn(ctx) on a helper
+ *                          thread with an 8 MB stack reserve, the device
+ *                          bridge handoff published on it, and a crash
+ *                          logger (vectored handler) installed meanwhile.
  */
 #ifndef TRITON_FIRST_DRAW_H
 #define TRITON_FIRST_DRAW_H
 
+#include <windows.h>
+
 #define TRITON_FD_MAGIC 0x4631334Au /* 'J13F' */
+
+struct TRITON_DEVICE;
 
 int tritonFirstDrawGate(void);
 void tritonFdLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void tritonFdLogStack(const char *who);
+HRESULT tritonFdRunBackend(HRESULT (*fn)(void *), void *ctx,
+                           struct TRITON_DEVICE *handoff);
 
 #endif

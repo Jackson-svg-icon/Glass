@@ -899,10 +899,31 @@ static void tritonProcessRuntime(const void *owner)
 
 /* ---------- pfnCreateDevice ---------- */
 
+/* The nested backend create, as a thunk for tritonFdRunBackend's helper. */
+struct triton_backend_create {
+    const D3D_FEATURE_LEVEL *levels;
+    UINT                     level_count;
+    ID3D11Device           **device;
+    D3D_FEATURE_LEVEL       *level;
+    ID3D11DeviceContext    **context;
+    HANDLE                  *completion;
+};
+
+static HRESULT tritonBackendCreate(void *param)
+{
+    struct triton_backend_create *c = (struct triton_backend_create *)param;
+
+    return npt_d3d11_create_device_internal(
+        NULL /* pAdapter */, D3D_DRIVER_TYPE_HARDWARE, NULL,
+        0 /* Flags */, c->levels, c->level_count, D3D11_SDK_VERSION,
+        c->device, c->level, c->context, c->completion);
+}
+
 /* Body of pfnCreateDevice, entered only after tritonFirstDrawGate allowed it
- * (see tritonCreateDevice below). */
+ * (see tritonCreateDevice below). first_draw: the driver-key switch path. */
 static HRESULT tritonCreateDeviceAllowed(D3D10DDI_HADAPTER hAdapter,
-                                         D3D10DDIARG_CREATEDEVICE *pArgs)
+                                         D3D10DDIARG_CREATEDEVICE *pArgs,
+                                         BOOL first_draw)
 {
     PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(hAdapter.pDrvPrivate);
     PTRITON_DEVICE  p        = (PTRITON_DEVICE)(pArgs->hDrvDevice.pDrvPrivate);
@@ -1059,7 +1080,8 @@ static HRESULT tritonCreateDeviceAllowed(D3D10DDI_HADAPTER hAdapter,
      * until a bridge-consuming Honeykrisp asks for it: it only stores two
      * pointers and never invokes a callback.  See compat/aurora_gpu_bridge.h.
      */
-    if (!tritonBridgeBeginHandoff(p) && tritonBridgeRuntimeDeviceRequested()) {
+    const int handoff = tritonBridgeBeginHandoff(p);
+    if (!handoff && tritonBridgeRuntimeDeviceRequested()) {
         TR_LOG("CreateDevice: runtime bridge reservation refused");
         tritonFdLog("CreateDevice: runtime bridge reservation refused (E_FAIL)");
         return E_FAIL;
@@ -1070,11 +1092,16 @@ static HRESULT tritonCreateDeviceAllowed(D3D10DDI_HADAPTER hAdapter,
      * Triton works with. */
     ID3D11Device        *raw_dev = NULL;
     ID3D11DeviceContext *raw_ctx = NULL;
-    HRESULT hr = npt_d3d11_create_device_internal(
-        NULL /* pAdapter */, D3D_DRIVER_TYPE_HARDWARE, NULL,
-        0 /* Flags */, requestedLevels, requestedLevelCount,
-        D3D11_SDK_VERSION,
-        &raw_dev, &p->FeatureLevel, &raw_ctx, &p->backendCompletion);
+    struct triton_backend_create backend = {
+        requestedLevels, requestedLevelCount,
+        &raw_dev, &p->FeatureLevel, &raw_ctx, &p->backendCompletion};
+    /* First draw: dwm's calling thread overflowed its stack inside the
+     * backend (boot 165), so on the switch path the create runs on a helper
+     * thread with an 8 MB stack and this device's bridge handoff. */
+    HRESULT hr = first_draw
+        ? tritonFdRunBackend(tritonBackendCreate, &backend,
+                             handoff ? p : NULL)
+        : tritonBackendCreate(&backend);
     tritonFdLog("CreateDevice: backend create hr=0x%08lx device=%s level=0x%x "
                 "vulkan-1.dll=%s vulkan_asahi.dll=%s", (unsigned long)hr,
                 raw_dev ? "yes" : "no", (unsigned)p->FeatureLevel,
@@ -1152,15 +1179,18 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
                                            D3D10DDIARG_CREATEDEVICE *pArgs)
 {
     HRESULT hr;
+    int gate;
 
+    tritonFdLogStack("CreateDevice: calling thread");
     /* Qualification registration is opt-in: the process set
      * HONEYKRISP_RT_DEVICE=1 itself, or (first-draw experiment) the driver key
      * enables dwm.exe and the gate sets it for this process. Without that
      * mode Honeykrisp defaults to a separate raw KMT device, so refuse before
      * touching runtime/private state or entering the nested backend. */
-    if (!tritonFirstDrawGate())
+    gate = tritonFirstDrawGate();
+    if (!gate)
         return DXGI_ERROR_UNSUPPORTED;
-    hr = tritonCreateDeviceAllowed(hAdapter, pArgs);
+    hr = tritonCreateDeviceAllowed(hAdapter, pArgs, gate == 2);
     tritonFdLog("CreateDevice: hr=0x%08lx interface=0x%08x", (unsigned long)hr,
                 pArgs ? (unsigned)pArgs->Interface : 0u);
     return hr;
