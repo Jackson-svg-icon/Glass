@@ -341,6 +341,8 @@ static NTSTATUS kx_KeDelayExecutionThread(KPROCESSOR_MODE m, BOOLEAN a, PLARGE_I
     return STATUS_SUCCESS;
 }
 static VOID kx_KeStallExecutionProcessor(ULONG us) { kx_advance((ULONG64)us * 10u); }
+void kx_clock_advance(uint64_t ticks) { kx_advance(ticks); }
+uint64_t kx_clock_now(void) { return kx_ticks; }
 
 /* ---- IRQL, locks, critical regions ---------------------------------------- */
 
@@ -619,10 +621,13 @@ static NTSTATUS kx_ZwCreateKey(PHANDLE k, ACCESS_MASK a, POBJECT_ATTRIBUTES o, U
 }
 static NTSTATUS kx_ZwDeleteKey(HANDLE k) { (void)k; return STATUS_SUCCESS; }
 static NTSTATUS kx_ZwClose(HANDLE k) { (void)k; return STATUS_SUCCESS; }
+static struct kx_value *kx_last_written; /* H-U2: the value a ZwFlushKey is counted against */
 static NTSTATUS kx_ZwFlushKey(HANDLE k)
 {
     (void)k;
     kx_registry_flushes++;
+    if (kx_last_written != NULL)
+        kx_last_written->flushes++;
     return STATUS_SUCCESS;
 }
 static NTSTATUS kx_ZwSetValueKey(HANDLE k, PUNICODE_STRING n, ULONG ti, ULONG type, PVOID data,
@@ -648,6 +653,7 @@ static NTSTATUS kx_ZwSetValueKey(HANDLE k, PUNICODE_STRING n, ULONG ti, ULONG ty
     v->size = size;
     memcpy(v->data, data, size);
     v->writes++;
+    kx_last_written = v;
     return STATUS_SUCCESS;
 }
 static NTSTATUS kx_ZwQueryValueKey(HANDLE k, PUNICODE_STRING n, KEY_VALUE_INFORMATION_CLASS c,

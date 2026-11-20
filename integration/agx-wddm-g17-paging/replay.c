@@ -518,6 +518,42 @@ static uint32_t journal_count(uint16_t ddi, uint16_t reason, uint32_t since)
     return n;
 }
 
+/* ---- H-U2 (0.20.3.0 design A0): DxgkDdiQueryAdapterInfo and the per-value counters ------ */
+
+/* ZwSetValueKey calls for this value name, and ZwFlushKey calls made while it was the value last written. */
+static ULONG reg_writes(const WCHAR *name)
+{
+    struct kx_value *x = kx_find_value(name);
+    return x != NULL ? x->writes : 0u;
+}
+static ULONG reg_flushes(const WCHAR *name)
+{
+    struct kx_value *x = kx_find_value(name);
+    return x != NULL ? x->flushes : 0u;
+}
+
+/* The replay calls each DDI by its production function and captures no DDI table (DxgkInitialize is a trap,
+ * kstubs.c). The table's QueryAdapterInfo entry is AppleAgxWddm.c's static AgxwQueryAdapterInfoDdi: it returns
+ * STATUS_DEVICE_NOT_READY unless the adapter is Started and its start policy answers capability queries, then calls
+ * AgxwQueryAdapterInfo. So the driver checks those two guards on the replay's started adapter and calls
+ * AgxwQueryAdapterInfo with a caller-chosen type and buffer. */
+static ULONG qai_guard_failures;
+static NTSTATUS qai(UINT type, void *out, UINT size)
+{
+    DXGKARG_QUERYADAPTERINFO q;
+    NTSTATUS s;
+
+    RtlZeroMemory(&q, sizeof(q));
+    q.Type = (DXGK_QUERYADAPTERINFOTYPE)type;
+    q.pOutputData = out;
+    q.OutputDataSize = size;
+    if (!adapter->Started || adapter->StartPolicy.answer_capability_queries == 0u)
+        qai_guard_failures++;
+    s = AgxwQueryAdapterInfo(adapter, &q);
+    kx_pump();
+    return s;
+}
+
 static UINT next_fence = 1;
 static NTSTATUS submit(HANDLE context)
 {

@@ -1234,6 +1234,65 @@ static void compute_routing(void)
              "NOT_SUPPORTED / INVALID_PARAMETER / NOT_SUPPORTED / INVALID_PARAMETER");
 }
 
+/* ---- QueryAdapterInfo (0.20.3.0, design A0 H-U2) ---------------------------------------------------------- */
+
+#define QAI_JOURNAL L"AgxwG17DdiJournal"
+#define QAI_PROBE L"AgxwCapsProbeResult"
+
+/* The harness entry itself: the DDI's guards hold on the replay's started adapter, AgxwQueryAdapterInfo answers,
+ * the probe counters move, the per-value counters see the journal's write and flush, the model clock advances.
+ * NUMPOWERCOMPONENTS carries no probe bit and is used by no other case, so this is a first (type, status) pair on
+ * every version: journalled and flushed at once, and only its failure writes the probe record at OFF. */
+static void qai_harness_reach(void)
+{
+    UINT out[2] = {0xA5A5A5A5u, 0xA5A5A5A5u};
+    ULONG jw, jf, pw, calls, under;
+    uint64_t t0, i0;
+    NTSTATUS s;
+    const struct agxw_g17_ddi_entry *e;
+    uint32_t since;
+
+    begin_case("qai_harness_reach");
+    check(adapter->Started && adapter->StartPolicy.answer_capability_queries != 0u,
+          "the QueryAdapterInfo DDI's guards hold: Started, answer_capability_queries");
+    check(AgxwDiagnosticsLevel(adapter) == AGXW_DIAG_LEVEL_OFF, "the replay adapter's diagnostics level is OFF");
+    since = journal_total();
+    jw = reg_writes(QAI_JOURNAL), jf = reg_flushes(QAI_JOURNAL), pw = reg_writes(QAI_PROBE);
+    calls = adapter->Probe.query_call_count, under = adapter->Probe.undersized_output_buffers;
+    s = qai(DXGKQAITYPE_NUMPOWERCOMPONENTS, out, sizeof(out[0]));
+    check(s == STATUS_SUCCESS && out[0] == 0u && out[1] == 0xA5A5A5A5u,
+          "NUMPOWERCOMPONENTS with 4 bytes: STATUS_SUCCESS, 0 components, nothing past the buffer");
+    check(adapter->Probe.query_call_count == calls + 1u, "one query counts query_call_count once");
+    check(reg_writes(QAI_JOURNAL) == jw + 1u && reg_flushes(QAI_JOURNAL) == jf + 1u,
+          "a first (type, status) pair: one journal write with one ZwFlushKey");
+    check(reg_writes(QAI_PROBE) == pw, "a successful query writes no probe record at OFF");
+    e = journal_find(AGXW_G17_DDI_QUERY_ADAPTER_INFO, AGXW_G17_REASON_OK, since);
+    check(e != NULL && e->status == 0 &&
+              e->detail == ((uint64_t)DXGKQAITYPE_NUMPOWERCOMPONENTS | ((uint64_t)sizeof(out[0]) << 32)),
+          "the persisted journal holds the query: ddi 18, OK, detail = type | size << 32");
+    s = qai(DXGKQAITYPE_NUMPOWERCOMPONENTS, out, 2u);
+    check(s == STATUS_BUFFER_TOO_SMALL, "NUMPOWERCOMPONENTS with 2 bytes: STATUS_BUFFER_TOO_SMALL");
+    check(adapter->Probe.undersized_output_buffers == under + 1u,
+          "a 2-byte NUMPOWERCOMPONENTS answer counts undersized_output_buffers once");
+    /* Two, as released: the failing entry's own urgent request (AgxwG17rRecord, reason != OK) writes and flushes,
+     * then the query path's urgent mark and flush write it again. */
+    check(reg_writes(QAI_JOURNAL) == jw + 3u && reg_flushes(QAI_JOURNAL) == jf + 3u,
+          "the failing first pair: written and flushed at once (two more journal writes, two more ZwFlushKey)");
+    check(reg_writes(QAI_PROBE) == pw + 1u, "the failing first pair writes the probe record once at OFF");
+    check(qai_guard_failures == 0u, "every query met the DDI's guards");
+    t0 = kx_clock_now(), i0 = KeQueryInterruptTime();
+    kx_clock_advance(10000000u);
+    check(kx_clock_now() - t0 >= 10000000u && KeQueryInterruptTime() - i0 >= 10000000u,
+          "the model clock: one second advanced is one second of KeQueryInterruptTime");
+    end_case("QueryAdapterInfo reached through the DDI's guards; per-value counters; model clock",
+             "harness entry H-U2");
+}
+
+static void qai_cases(void)
+{
+    qai_harness_reach();
+}
+
 #if defined(REPLAY_TRAP_SELFTEST)
 /* run.py's trap self-tests: reach one trap before any case. The run must end there as FAIL; the line below is
  * printed only if the trap returned, which run.py treats as a failure of the harness. */
@@ -1257,6 +1316,9 @@ static void run_cases(void)
     /* First: before any case leaves a shadow live (SHADOW_PRESENT would
      * refuse every submit ahead of the routing under test). */
     compute_routing();
+    /* 0.20.3.0: the QueryAdapterInfo cases next, so the later cases' journal entries are the ring's newest (the
+     * decoder check reads the final ring). */
+    qai_cases();
     single_page_rows();
     coverage_maps();
     drop_cases();

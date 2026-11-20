@@ -56,6 +56,68 @@ def driver_sources(tree):
 # The trap self-tests: (REPLAY_TRAP_SELFTEST value, console kind, the call reached first).
 TRAP_SELFTESTS = ((1, "KERNEL", "ZwDeleteValueKey"), (2, "DRIVER", "AgxwKmdWaitRecord"))
 
+# Mutants (--mutants). The machinery is 486bfc5's (harness part only; C1.14's mutants are S1's and are not here).
+# Each is one exact edit, applied to a COPY of the tree's drivers/ (never to the tree itself), built and run whole.
+# Kill rule (0.20.3.0 design): a mutant counts as killed only when it BUILDS and its witness case prints the FAIL
+# line of its witness check. Stricter here, as in 486bfc5: every line in must_fail is printed, each case in "cases"
+# fails, and every other case keeps its verdict and its failure lines. A mutant that does not build is "not built".
+MUTANTS = (
+    # H-U2 (A0), the harness entry shown able to fail: the undersized-buffer count removed from QueryAdapterInfo.
+    {"name": "h-u2-undersized-uncounted",
+     "what": "AgxwQueryAdapterInfo no longer counts undersized_output_buffers (AppleAgxWddmCaps.c, after the switch)",
+     "file": "drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c",
+     "old": "        Adapter->Probe.undersized_output_buffers++;\n",
+     "new": "",
+     "cases": ["qai_harness_reach"],
+     "must_fail": ["FAIL qai_harness_reach: a 2-byte NUMPOWERCOMPONENTS answer counts undersized_output_buffers once"]},
+)
+
+
+def run_mutant(m, tree, out, workspace, base_cases, base_failures):
+    """Copy tree/drivers, apply the edit, run this workflow on the copy, judge it against the unmutated run."""
+    mdir = out / ("mutant-" + m["name"])
+    rec = {k: m[k] for k in ("name", "what", "file", "old", "new", "cases", "must_fail")}
+    mtree = mdir / "tree"
+    shutil.copytree(tree / "drivers", mtree / "drivers", symlinks=True)
+    target = mtree / m["file"]
+    text = target.read_text()
+    rec["occurrences"] = text.count(m["old"])
+    if rec["occurrences"] != 1:
+        rec.update(built=False, killed=False, error="the edit does not apply exactly once")
+        return rec
+    target.write_text(text.replace(m["old"], m["new"]))
+    rec["file_sha256"] = {"before": hashlib.sha256(text.encode()).hexdigest(), "after": sha(target)}
+    (mtree / "TREE").write_text("mutant %s of %s: %s\n" % (m["name"], tree, m["what"]))
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--output", str(mdir / "run"), "--tree", str(mtree),
+           "--workspace", str(workspace), "--skip-trap-selftests"]
+    rec["command"] = cmd
+    subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    try:
+        r = json.loads((mdir / "run/result.json").read_text())
+    except (OSError, ValueError) as e:
+        rec.update(built=False, killed=False, error="no mutant result: %s" % e)
+        return rec
+    rec["result_sha256"] = sha(mdir / "run/result.json")
+    rec["built"] = not r.get("error") and (mdir / "run/replay.bin").exists()
+    rec["checks"] = r.get("checks")
+    cases = {c["case"]: c["verdict"] for c in r.get("cases", [])}
+    failures = r.get("failures", [])
+    rec["cases_changed"] = sorted(c for c in set(cases) | set(base_cases) if cases.get(c) != base_cases.get(c))
+    rec["failing_checks"] = [f for f in failures if any(f.startswith("FAIL %s:" % c) for c in m["cases"])]
+    rec["must_fail_missing"] = [f for f in m["must_fail"] if f not in failures]
+    # Added for 0.20.3.0: a witness line the unmutated run already prints distinguishes nothing.
+    rec["must_fail_in_base"] = [f for f in m["must_fail"] if f in base_failures]
+    others = [c for c in set(cases) | set(base_cases) if c not in m["cases"]]
+    rec["other_cases_unchanged"] = (
+        all(cases.get(c) == base_cases.get(c) for c in others) and
+        sorted(f for f in failures if not any(f.startswith("FAIL %s:" % c) for c in m["cases"])) ==
+        sorted(f for f in base_failures if not any(f.startswith("FAIL %s:" % c) for c in m["cases"])))
+    rec["killed"] = (rec["built"] and not rec["must_fail_missing"] and not rec["must_fail_in_base"] and
+                     all(cases.get(c) == "FAIL" for c in m["cases"]) and rec["other_cases_unchanged"])
+    if r.get("error"):
+        rec["error"] = r["error"]
+    return rec
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
@@ -64,8 +126,13 @@ def main():
     ap.add_argument("--tree", type=Path, default=ROOT)
     ap.add_argument("--baseline", action="store_true",
                     help="build only the recorded-update replay (pre-fix tree)")
+    ap.add_argument("--mutants", action="store_true",
+                    help="also build and run the mutants (MUTANTS) from a copy of the tree's drivers/ and record "
+                         "whether each is killed in result.json")
     # Internal: one trap self-test build (see TRAP_SELFTESTS); its run must end as FAIL at the trap.
     ap.add_argument("--selftest-call", type=int, default=0, help=argparse.SUPPRESS)
+    # Internal: a mutant's run (judged by its cases against the unmutated run, not by its own result).
+    ap.add_argument("--skip-trap-selftests", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--workspace", type=Path, default=Path(os.environ.get(
         "AURORA_ASAHI_WORKSPACE", str(ROOT.parent / "asahi-workspace"))))
     args = ap.parse_args()
@@ -215,7 +282,7 @@ def main():
               and "decoder_errors" not in report)
         if not args.baseline and decoded is not None:
             ok = ok and check_decoded(decoded, report)
-        if not args.baseline and not args.selftest_call:
+        if not args.baseline and not args.selftest_call and not args.skip_trap_selftests:
             # A trap the replay reaches must end the run as FAIL, never return quietly. One build per kind:
             # a kernel import trap (kstubs.c) and a driver stand-in trap (replay.c), each reached first.
             report["trap_selftests"] = []
@@ -233,6 +300,17 @@ def main():
                 report["trap_selftests"].append({"call": name, "kind": kind, "result": sub_result,
                                                  "failed_loudly": loud})
                 ok = ok and loud
+        if args.mutants and not args.baseline and not args.selftest_call:
+            base_cases = {c["case"]: c["verdict"] for c in cases}
+            if any(c not in base_cases for m in MUTANTS for c in m["cases"]):
+                raise RuntimeError("--mutants: a mutant's case is missing from the unmutated run")
+            report["mutants"] = []
+            for m in MUTANTS:
+                rec = run_mutant(m, tree, out, args.workspace, base_cases, report["failures"])
+                report["commands"].append(rec.get("command"))
+                report["mutants"].append(rec)
+            report["mutants_killed"] = all(r["killed"] for r in report["mutants"])
+            ok = ok and report["mutants_killed"]
         report["result"] = "passed" if ok else "failed"
         report["outputs"] = {n: sha(out / n) for n in (
             "replay.exe", "replay.bin", "console.log", "journal.bin", "journal.json",
@@ -246,7 +324,10 @@ def main():
                      {"cases": len(report.get("cases", [])),
                       "failed_cases": [c["case"] for c in report.get("cases", [])
                                        if c["verdict"] != "PASS"],
-                      "failures": report.get("failures", [])[:20]}))
+                      "failures": report.get("failures", [])[:20]} |
+                     ({"mutants": [{k: r.get(k) for k in ("name", "built", "killed", "cases_changed",
+                                                         "must_fail_missing", "other_cases_unchanged", "error")}
+                                   for r in report["mutants"]]} if "mutants" in report else {})))
     return 0 if report["result"] == "passed" else 1
 
 

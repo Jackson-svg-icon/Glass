@@ -15,6 +15,9 @@ __declspec(noreturn) void kx_unexpected(const char *name);
 void kx_pump(void);
 void *kx_alloc_pages(SIZE_T size);
 void kx_preset_dword(const WCHAR *name, ULONG value);
+/* H-U2 (0.20.3.0): the model clock the cases advance. KeQueryInterruptTime reads it (10,000,000 ticks = 1 s). */
+void kx_clock_advance(uint64_t ticks);
+uint64_t kx_clock_now(void);
 
 #define KX_VALUES 256
 #define KX_VALUE_BYTES 8192 /* AgxwG17RefusalRecord is 0x110 + 4096 bytes */
@@ -24,8 +27,12 @@ struct kx_value {
     ULONG type;
     ULONG size;
     ULONG writes;
+    /* H-U2: ZwFlushKey calls made while this was the value last written (a flush is per key; every driver path
+     * that flushes does so right after the write it means to make durable). */
+    ULONG flushes;
     int preset;
-    UCHAR data[KX_VALUE_BYTES];
+    /* Read back through typed views (the journal's 64-bit fields) on a strict-alignment target. */
+    UCHAR data[KX_VALUE_BYTES] __attribute__((aligned(16)));
 };
 struct kx_value *kx_find_value(const WCHAR *name);
 extern struct kx_value kx_values[KX_VALUES];

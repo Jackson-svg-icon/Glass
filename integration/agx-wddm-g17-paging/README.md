@@ -74,6 +74,30 @@ The harness also checks:
   DMA buffer. It matches a 64-bit word at an aligned offset, a Low/High
   DWORD pair, or a lone DWORD equal to a pointer's low word.
 
+### QueryAdapterInfo (0.20.3.0, harness entry H-U2)
+
+The replay captures no DDI table (`DxgkInitialize` is a trap). The table's
+QueryAdapterInfo entry is the static `AgxwQueryAdapterInfoDdi`, which answers
+only when the adapter is `Started` and its start policy answers capability
+queries, and then calls `AgxwQueryAdapterInfo`. `replay.c`'s `qai()` checks
+those two guards on the replay's started adapter and calls
+`AgxwQueryAdapterInfo` with a caller-chosen type and buffer. The replay
+registry also counts per value name:
+- the `ZwSetValueKey` calls;
+- the `ZwFlushKey` calls made while that value was the last one written.
+
+The cases advance a model clock (`kx_clock_advance`, which
+`KeQueryInterruptTime` reads). `qai_harness_reach` pins the entry itself.
+
+`--mutants` builds each entry of `run.py`'s `MUTANTS` from a copy of
+`drivers/`. This is 486bfc5's machinery, harness part only. A mutant is
+killed only when all of these hold:
+- it builds;
+- every witness `FAIL` line in `must_fail` is printed, and none of them is
+  printed by the unmutated run;
+- its cases fail;
+- every other case keeps its verdict and its failure lines.
+
 ## Baseline
 
 The recorded boot-105 update can be replayed against the tree before the fix:
