@@ -966,13 +966,12 @@ VOID AgxwSetRootPageTable(
             AGXW_SET_ROOT_DETAIL_PROCESS_IDENTITY);
         return;
     }
-    /* REFUSALS-FATAL bug 4: a root size other than this root's own is about
-     * this process's root alone. The J813 root decodes a fixed count, so a
-     * smaller NumEntries cannot be honoured (Microsoft: indices at or above
-     * it must fault) and a larger one names entries it cannot decode. Nothing
-     * is published; the process is marked, so its devices' submits are
-     * refused (a per-device error); the adapter is not poisoned. */
-    if (pSetPageTable->NumEntries != root_entries) {
+    /* REFUSALS-FATAL bug 4: a root larger than this root's own names entries
+     * it cannot decode, about this process's root alone. Nothing is
+     * published; the process is marked, so its devices' submits are refused
+     * (a per-device error); the adapter is not poisoned. A smaller one is
+     * honoured below, before the publication. */
+    if (pSetPageTable->NumEntries > root_entries) {
         marks = AgxwProcessNoteDroppedUpdateLocked(
             adapter, (HANDLE)process, 0u, AGXW_SET_ROOT_MARK_ENTRY_COUNT,
             AGXW_RULE_B_OPERATION_SET_ROOT, 2u, 0u);
@@ -1099,6 +1098,43 @@ VOID AgxwSetRootPageTable(
     }
     published_root =
         (empty_twin || recorded_root) ? resolved_root : desired_root;
+    /* The coordinator's ruling on bug 4's open point 3: a smaller root is
+     * honoured. Microsoft has the GPU fault on any top-level index at or
+     * above NumEntries (0: every index, an empty root), so those entries are
+     * written invalid in the twin about to be published, destructively: a
+     * root that grows again is a new table from VidMm with its own first
+     * UPDATE. Counted, with the entries that were valid when forced (a
+     * finding). If the twin cannot be written (not this process's root, a
+     * transaction open), the count cannot be honoured: nothing is published
+     * and the process is marked as for a larger one. Whether the GPU's
+     * translation cache keeps a forced entry is boot 2's (beside M3). */
+    if (pSetPageTable->NumEntries < root_entries) {
+        ULONG valid_before = 0u;
+
+        if (!AgxwRootTwinInvalidateFromLocked(
+                adapter, published_root, (HANDLE)process,
+                pSetPageTable->NumEntries, &valid_before)) {
+            marks = AgxwProcessNoteDroppedUpdateLocked(
+                adapter, (HANDLE)process, 0u, AGXW_SET_ROOT_MARK_ENTRY_COUNT,
+                AGXW_RULE_B_OPERATION_SET_ROOT, 2u, 0u);
+            (VOID)InterlockedIncrement(&adapter->PagingDroppedUpdates);
+            (VOID)InterlockedOr(
+                &adapter->PagingEvidencePending,
+                AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+            AgxwG17RenderNoteSetRootLocked(
+                adapter, AGXW_SET_ROOT_MARK_ENTRY_COUNT,
+                STATUS_INVALID_DEVICE_STATE, marks, pSetPageTable->NumEntries);
+            AgxwProcessUnlock(adapter);
+            AgxwG17RenderFlushJournal(adapter);
+            AgxwSetRootTraceTerminal(
+                adapter, AGXW_SET_ROOT_STAGE_ARGUMENT,
+                AGXW_SET_ROOT_DETAIL_ENTRY_COUNT, FALSE, TRUE);
+            return;
+        }
+        AgxwG17RenderNoteSetRootLocked(
+            adapter, AGXW_SET_ROOT_ENTRY_COUNT_HONOURED, STATUS_SUCCESS,
+            (LONG)valid_before, pSetPageTable->NumEntries);
+    }
     if (g17) {
         NTSTATUS g17_status =
             AgxwG17RenderSetRootLocked(adapter, vm_id, published_root);

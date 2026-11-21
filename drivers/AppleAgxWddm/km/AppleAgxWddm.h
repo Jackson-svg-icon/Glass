@@ -5032,24 +5032,34 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
  * process's, never the adapter's. The marks are recorded on the process like
  * a dropped update (AgxwProcessNoteDroppedUpdateLocked, operation
  * AGXW_RULE_B_OPERATION_SET_ROOT, level 2), so every later G17 submit of its
- * devices is refused (AgxwG17RenderBindsDroppedLocked): a NumEntries other
- * than the root's own, the backend's NOT_READY, its PUBLISH_FAILED with the
- * slot taken. DESIRED_EMPTY_BOUND is a success: the process's empty root twin
- * published before its first level-2 publish. */
+ * devices is refused (AgxwG17RenderBindsDroppedLocked): a NumEntries above
+ * the root's own (or a smaller one whose twin cannot be written), the
+ * backend's NOT_READY, its PUBLISH_FAILED with the slot taken. Two are
+ * successes: DESIRED_EMPTY_BOUND, the process's empty root twin published
+ * before its first level-2 publish; ENTRY_COUNT_HONOURED, a NumEntries below
+ * the root's own honoured by writing the twin's entries at or above it
+ * invalid before the publication (AgxwRootTwinInvalidateFromLocked). */
 #define AGXW_SET_ROOT_MARK_ENTRY_COUNT 40u
 #define AGXW_SET_ROOT_MARK_NOT_READY 41u
 #define AGXW_SET_ROOT_MARK_PUBLISH_FAILED 42u
 #define AGXW_SET_ROOT_DESIRED_EMPTY_BOUND 43u
-/* DeviceLock held: count one of the four (Detail) in the G17 render state.
+#define AGXW_SET_ROOT_ENTRY_COUNT_HONOURED 44u
+/* DeviceLock held: count one of the five (Detail) in the G17 render state.
  * A mark is journalled at counts 1, 2, 4, ... of its own count as SET_ROOT
  * PAGING_DROPPED: where = agxw_g17_ddi_drop_where(SET_ROOT, 2, 0, Detail,
- * ProcessMarks), status = Status, detail = agxw_g17_ddi_drop_detail(Value,
- * the count, 0, 0, 0, 0), Value being NumEntries for the entry count and the
- * refused root for the backend's two. The journal's writer
- * (AgxwG17RenderFlushJournal) also writes the four counts as driver-key
- * REG_DWORDs: AgxwSetRootDesiredEmptyBinds, AgxwSetRootEntryCountMarks,
- * AgxwSetRootNotReadyMarks, AgxwSetRootPublishFailedMarks. */
-VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG Status, LONG ProcessMarks,
+ * Count, the process's marks), status = Status, detail =
+ * agxw_g17_ddi_drop_detail(Value, the mark's count, 0, 0, 0, 0), Value being
+ * NumEntries for the entry count and the refused root for the backend's two.
+ * For ENTRY_COUNT_HONOURED, Count is the number of entries that were valid
+ * when forced invalid (added up; a nonzero one makes the next journal write
+ * urgent: a finding) and Value the NumEntries. The journal's writer
+ * (AgxwG17RenderFlushJournal) writes the counts as driver-key REG_DWORDs:
+ * AgxwSetRootDesiredEmptyBinds, AgxwSetRootEntryCountMarks,
+ * AgxwSetRootNotReadyMarks, AgxwSetRootPublishFailedMarks,
+ * AgxwSetRootEntryCountHonoured, AgxwSetRootEntriesValidWhenForced, and
+ * AgxwSetRootLastNumEntries (the SetRoot trace's SetRootNumEntries: the last
+ * NumEntries a SetRoot carried). */
+VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG Status, LONG Count,
                                     ULONG64 Value);
 BOOLEAN AgxwG17RenderVmRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t *Root);
 BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t *Context,

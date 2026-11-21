@@ -141,6 +141,7 @@ HEADER_DEFINES = ['AGXW_RULE_C_DETAIL_COPY_INVALIDATED', 'AGXW_RULE_C_DETAIL_COP
                   # REFUSALS-FATAL bug 4 (absent before its fix): SetRoot's per-process outcomes.
                   'AGXW_SET_ROOT_MARK_ENTRY_COUNT', 'AGXW_SET_ROOT_MARK_NOT_READY',
                   'AGXW_SET_ROOT_MARK_PUBLISH_FAILED', 'AGXW_SET_ROOT_DESIRED_EMPTY_BOUND',
+                  'AGXW_SET_ROOT_ENTRY_COUNT_HONOURED',
                   'AGXW_G17_SET_ROOT_NOT_READY', 'AGXW_G17_SET_ROOT_SLOT_TAKEN',
                   # The start's refusal of AgxwG17ReserveVa=0 on the unified adapter (rule V).
                   'AGXW_G17_RESERVE_VA_OFF_REFUSED']

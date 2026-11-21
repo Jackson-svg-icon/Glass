@@ -247,6 +247,10 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG SetRootEntryCountMarks;
     volatile LONG SetRootNotReadyMarks;
     volatile LONG SetRootPublishFailedMarks;
+    /* The ruling on bug 4's open point 3 (interlocked): honoured shrinks of a
+     * root, and the entries that were valid when forced invalid (summed). */
+    volatile LONG SetRootEntryCountHonoured;
+    volatile LONG SetRootEntriesValidWhenForced;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -745,23 +749,30 @@ static VOID AgxwG17rPersistRefusal(AGXW_G17R_STATE *St)
 }
 
 /* REFUSALS-FATAL bug 4: the SetRoot counts, next to the journal in the
- * driver key (PASSIVE, the flush owner), once any is non-zero. They survive
- * the journal ring's wrap; the end-of-boot read takes them from `reg query`. */
+ * driver key (PASSIVE, the flush owner), once any SetRoot has been seen.
+ * They survive the journal ring's wrap; the end-of-boot read takes them from
+ * `reg query`. AgxwSetRootLastNumEntries is the SetRoot trace's own
+ * SetRootNumEntries (the last NumEntries a SetRoot carried, -1 for none). */
 static VOID AgxwG17rWriteSetRootCounts(AGXW_G17R_STATE *St, HANDLE Key)
 {
-    static const PCWSTR names[4] = {L"AgxwSetRootDesiredEmptyBinds", L"AgxwSetRootEntryCountMarks",
-                                    L"AgxwSetRootNotReadyMarks", L"AgxwSetRootPublishFailedMarks"};
+    static const PCWSTR names[7] = {L"AgxwSetRootDesiredEmptyBinds", L"AgxwSetRootEntryCountMarks",
+                                    L"AgxwSetRootNotReadyMarks", L"AgxwSetRootPublishFailedMarks",
+                                    L"AgxwSetRootEntryCountHonoured", L"AgxwSetRootEntriesValidWhenForced",
+                                    L"AgxwSetRootLastNumEntries"};
     UNICODE_STRING name;
-    ULONG values[4];
+    ULONG values[7];
     ULONG i;
 
     values[0] = (ULONG)InterlockedCompareExchange(&St->SetRootDesiredEmptyBinds, 0, 0);
     values[1] = (ULONG)InterlockedCompareExchange(&St->SetRootEntryCountMarks, 0, 0);
     values[2] = (ULONG)InterlockedCompareExchange(&St->SetRootNotReadyMarks, 0, 0);
     values[3] = (ULONG)InterlockedCompareExchange(&St->SetRootPublishFailedMarks, 0, 0);
-    if ((values[0] | values[1] | values[2] | values[3]) == 0u)
+    values[4] = (ULONG)InterlockedCompareExchange(&St->SetRootEntryCountHonoured, 0, 0);
+    values[5] = (ULONG)InterlockedCompareExchange(&St->SetRootEntriesValidWhenForced, 0, 0);
+    values[6] = (ULONG)InterlockedCompareExchange(&St->Adapter->SetRootNumEntries, 0, 0);
+    if (InterlockedCompareExchange(&St->Adapter->SetRootCalls, 0, 0) == 0)
         return;
-    for (i = 0; i < 4u; i++)
+    for (i = 0; i < 7u; i++)
     {
         RtlInitUnicodeString(&name, names[i]);
         (VOID)ZwSetValueKey(Key, &name, 0, REG_DWORD, &values[i], (ULONG)sizeof(values[i]));
@@ -1567,7 +1578,7 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
  * bind is a success and only counted; a mark is counted and journalled at
  * counts 1, 2, 4, ... of its own count (urgent: written and flushed). */
 _Use_decl_annotations_
-VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG Status, LONG ProcessMarks,
+VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG Status, LONG Count,
                                     ULONG64 Value)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
@@ -1576,6 +1587,19 @@ VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG St
 
     if (st == NULL)
         return;
+    if (Detail == AGXW_SET_ROOT_ENTRY_COUNT_HONOURED)
+    {
+        /* A shrink honoured: counted with the entries it found valid; a
+         * nonzero one is a finding, written and flushed at the next flush. */
+        (VOID)InterlockedIncrement(&st->SetRootEntryCountHonoured);
+        if (Count > 0)
+        {
+            (VOID)InterlockedExchangeAdd(&st->SetRootEntriesValidWhenForced, Count);
+            (VOID)InterlockedExchange(&st->JournalUrgent, 1);
+        }
+        (VOID)InterlockedExchange(&st->JournalDirty, 1);
+        return;
+    }
     if (Detail == AGXW_SET_ROOT_DESIRED_EMPTY_BOUND)
         counter = &st->SetRootDesiredEmptyBinds;
     else if (Detail == AGXW_SET_ROOT_MARK_ENTRY_COUNT)
@@ -1592,7 +1616,7 @@ VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG St
         return;
     AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PAGING_DROPPED, Status,
                    agxw_g17_ddi_drop_where(AGXW_RULE_B_OPERATION_SET_ROOT, 2u, 0u, Detail,
-                                           ProcessMarks > 0 ? (uint32_t)ProcessMarks : 0u),
+                                           Count > 0 ? (uint32_t)Count : 0u),
                    agxw_g17_ddi_drop_detail(Value, (uint32_t)count, 0u, 0, 0, 0));
 }
 
