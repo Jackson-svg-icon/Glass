@@ -272,6 +272,13 @@ The K3 handler has the same silent shape: 6415-6416 (IRQL), 6432-6435 (context s
 
 All three entry points (km/AppleAgxWddm.c:3560-3588) end in AgxwSetVidPnSourceAddressInternal (Display.c:4965). How dxgkrnl answers a failed scheduler flip is not recorded in the repo. The audit called this class 3, believed 0x119, to be settled with one deliberate refusal on a test boot.
 
+**For boot 178 the drops below are switched OFF** (the coordinator's ruling on the fresh reader's D2-D5, merge 5, c93284eb). Everything after this paragraph describes the code with `AGXW_FLIP_DROPS_ENABLED` 1 (km/AppleAgxWddmFlipSwitch.h). The header's default is 0, and the package build and the kernel check pass no define. With it off:
+- every hook is its a254ea6f form: the five SetVidPnSourceAddress exits (NULL allocation, display not started, publication closed, poisoned, no free slot) return their old statuses with no drop;
+- the vsync gate is the old expression;
+- no drop is queued or reported, the ControlInterrupt counters stay 0, and AgxwFlipDropsV1 is never written.
+
+That is the behaviour boots 164 and 165 ran through an armed dwm restart loop and an ordinary shutdown without a stop. No record shows a flip refusal ever stopping the J813: boot 166's stop was a paging MAP failed closed (operation 5, 0xC0000184). The drops come back on the boot 2 track, with D2-D5 fixed and the reader's r2, r3 and r4 green (rule FLIPS-B2, red today by design).
+
 **178-flips (the coordinator's shape): a flip no longer fails for a state the driver made itself.** Such a flip returns STATUS_SUCCESS and is dropped: no slot, no reference, nothing published. It is counted under its case, and its completion still reaches dxgkrnl (Display.c, AgxwDisplayFlipDrop and the helpers named AgxwDisplayFlipDrop*). Line numbers below are the audit's (69d866d). What is now true:
 - 4975-4976, 4978-4980, NULL. 4981-4983, wrong VidPnSourceId. Class 1, unchanged.
 - 4984-4987, hAllocation NULL: **a drop, success**.
