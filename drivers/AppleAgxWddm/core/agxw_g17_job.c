@@ -24,6 +24,7 @@
 #include "agxw_g17_sksm.h"
 #include "agxw_g17_uapi.h"
 #include "agxw_g17_translate.h"
+#include "agxw_contract.h"
 #include <string.h>
 
 #define PAGE UINT64_C(0x4000)
@@ -38,6 +39,14 @@
 #define KERNEL_END UINT64_C(0x1800000000)
 #define USC_EXEC_BASE UINT64_C(0x10000000000)
 #define USC_WINDOW_SIZE (UINT64_C(1) << 32)
+/* The same facts as the agreement between the three pieces (core/agxw_agreement.h,
+ * section 3), so the kernel's job translation and the user-mode drivers cannot drift. */
+_Static_assert(USC_EXEC_BASE == AGXW_J813_USC_EXEC_BASE, "agreement: J813 shader window base");
+_Static_assert(USC_WINDOW_SIZE == AGXW_J813_USC_WINDOW_SIZE, "agreement: J813 shader window size");
+_Static_assert(USER_START == AGXW_J813_USER_START && USER_END == AGXW_J813_USER_END,
+               "agreement: J813 user VA");
+_Static_assert(KERNEL_START == AGXW_J813_DRIVER_START && KERNEL_END == AGXW_J813_DRIVER_END,
+               "agreement: J813 driver range");
 #define OBJECT_ALIGN UINT64_C(0x8000)
 #define MAX_DIMENSION 16384u
 #define TILE_CAPACITY 32768u

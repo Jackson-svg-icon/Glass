@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""build-package.py: the ONE build of the J813 combined driver package (design decisions 1 and 2).
+
+From one clean commit of this tree and the commits pinned in tools/one-tree/PINS.json it builds
+  AppleAgxWddm.sys        drivers/AppleAgxWddm/build-macos.sh, under env -i, then signed with the cleared release tool
+  AuroraD3D11Triton.dll   umd/build-macos.sh
+  dxvk_d3d11/dxgi.dll     gpu/dxvk-port/build-d3d11-windows.sh (must equal the pinned pair)
+  vulkan_asahi.dll        gpu/honeykrisp-port/build-windows.sh from the pinned Mesa commit, network denied
+  aurora-offscreen-test.exe  tools/one-tree/offscreen-test (step 3; built when its source exists)
+renders the INF from drivers/AppleAgxWddm/AppleAgxWddmJ813Unified.inx, stamps ONE version (read from
+core/agxw_agreement.h) into the INF and checks it in every binary, and writes OUT/package/ with
+MANIFEST.json and SHA256SUMS. The manifest holds no time or run path: two runs of one commit give the
+same file. Everything else of a run (logs, unsigned and unstripped images, records) is under OUT/.
+
+  /opt/homebrew/opt/python@3.11/bin/python3.11 -I -B tools/one-tree/build-package.py --out NEW_FOLDER
+
+Builds happen in the fixed work folder named by PINS.json (emptied at the start): every absolute path a
+compiler records is then the same in every run. Fetches nothing (git archive of local objects; Meson with
+--wrap-mode=nodownload under sandbox-exec denying remote IP). Installs, stages or copies nothing anywhere
+but OUT and the work folder. Never touches the hardware.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import types
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = Path(subprocess.check_output(['/usr/bin/git', '-C', str(HERE), 'rev-parse', '--show-toplevel'],
+                                    text=True).strip())
+PINS = json.loads((HERE / 'PINS.json').read_text())
+GIT_ENV = {'GIT_NO_LAZY_FETCH': '1', 'PATH': '/usr/bin:/bin', 'HOME': os.path.expanduser('~')}
+EXPORT_PATHS = ['drivers/AppleAgxWddm', 'drivers/AppleAgxGpu', 'drivers/AppleRtkit', 'drivers/AppleDart',
+                'drivers/AppleDcp', 'drivers/AppleDisplay', 'umd', 'gpu/honeykrisp-port', 'gpu/dxvk-port',
+                'tools/one-tree']
+BAN = re.compile(r'wifi|wlan|password|passwd|psk|credential|secret|wpa', re.I)
+BAN_EXCEPT = {'drivers/AppleAgxWddm/tests/AgxwPagingTests.c'}   # "wpa" inside "AgxwPaging" (ruled, 0.20.3.0 record)
+SWITCHES = ('AgxwJ813FirstDrawLift', 'AgxwFirstDrawUmd', 'AgxwFirstDrawPresent', 'AgxwFirstDrawTest')
+
+
+class Stop(Exception):
+    pass
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def fsha(p):
+    return sha(Path(p).read_bytes())
+
+
+def git(*args, cwd=REPO):
+    return subprocess.check_output(['/usr/bin/git', '-C', str(cwd), *args], text=True, env=GIT_ENV).strip()
+
+
+def pe_timestamp(b):
+    off = struct.unpack_from('<I', b, 0x3c)[0]
+    if b[off:off + 4] != b'PE\0\0':
+        raise Stop('not a PE image')
+    return struct.unpack_from('<I', b, off + 8)[0]
+
+
+def run(label, argv, env, cwd, logs):
+    log = logs / f'{label}.log'
+    t0 = time.time()
+    with log.open('w') as f:
+        rc = subprocess.run(argv, env=env, cwd=str(cwd), stdout=f, stderr=subprocess.STDOUT).returncode
+    secs = round(time.time() - t0, 1)
+    print(f'{label}: rc={rc} {secs}s log={log}', flush=True)
+    if rc != 0:
+        tail = log.read_text(errors='replace').splitlines()[-30:]
+        raise Stop(f'{label} failed (rc {rc}); last lines:\n' + '\n'.join(tail))
+    return {'argv': argv, 'cwd': str(cwd), 'seconds': secs, 'log': str(log)}
+
+
+def check_names(root):
+    bad = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        for n in dirnames + filenames:
+            rel = os.path.relpath(os.path.join(dirpath, n), root)
+            if BAN.search(n) and rel not in BAN_EXCEPT:
+                bad.append(rel)
+    if bad:
+        raise Stop(f'guarded names in the export: {bad[:10]}')
+
+
+def version_from_header(commit):
+    text = git('show', f'{commit}:drivers/AppleAgxWddm/core/agxw_agreement.h')
+    v = re.search(r'#define AGXW_PACKAGE_VERSION_STRING "([0-9.]+)"', text).group(1)
+    marker = re.search(r'#define AGXW_PACKAGE_VERSION_MARKER "([^"]+)"', text).group(1)
+    parts = [int(re.search(rf'#define AGXW_PACKAGE_VERSION_{k} (\d+)', text).group(1))
+             for k in ('MAJOR', 'MINOR', 'BUILD', 'REVISION')]
+    if '.'.join(map(str, parts)) != v or v not in marker:
+        raise Stop(f'agxw_agreement.h version fields disagree: {parts} {v!r} {marker!r}')
+    return v, marker
+
+
+def marker_check(name, data, marker):
+    n = data.count(marker.encode() + b'\0')
+    if n != 1:
+        raise Stop(f'{name}: the version marker {marker!r} occurs {n} times (want exactly 1)')
+
+
+def tool_pins():
+    out = {}
+    for k, p in PINS['tools'].items():
+        rp = os.path.realpath(p)
+        out[k] = {'path': p, 'resolved': rp, 'sha256': fsha(rp)}
+    return out
+
+
+def sign_kernel(unsigned_path, signed_path, epoch, version, record_dir):
+    """The cleared release tool (uj813p01_r9b.py, loaded from its checked bytes, never edited): its signing preflight
+    before and after, its sign_cmd (description with the package version), its leaf/normalized/description checks and
+    after_signing_r8. ONE deviation from its run_signer_r8, which refuses any extra option: '-time <epoch>' is added
+    so the signature, and so the package, is the same in every run."""
+    rt = PINS['release_tool']
+    src = Path(rt['path']).read_bytes()
+    if sha(src) != rt['sha256']:
+        raise Stop(f"the release tool is not {rt['sha256'][:16]}...")
+    t = types.ModuleType('uj813p01_r9b_one_tree')
+    t.__file__ = rt['path']
+    exec(compile(src, rt['path'], 'exec', dont_inherit=True), t.__dict__)
+    m = t.m
+    t.VERSION = version                       # description() and sign_cmd() read this module global
+    data = Path(unsigned_path).read_bytes()
+    lay = m.pe_layout(data)
+    if lay['machine'] != 0xAA64 or lay['cert_off']:
+        raise Stop('the kernel image is not an unsigned ARM64 image')
+    desc = t.description('kernel driver')
+    cmd = t.sign_cmd(str(unsigned_path), str(signed_path), 'kernel driver')
+    i = cmd.index('-in')
+    cmd[i:i] = ['-time', str(epoch)]
+    for when in ('before', 'after'):
+        if when == 'after':
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=dict(t.SIGNER_ENV_R8))
+            (record_dir / 'sign-sys.log').write_text(r.stdout + r.stderr)
+            if r.returncode != 0:
+                raise Stop('osslsigncode failed (see sign-sys.log)')
+        pre, fails = t.signing_preflight_r8()
+        if fails:
+            raise Stop(f'signing preflight {when} the signer: {fails}')
+    signed = Path(signed_path).read_bytes()
+    if m.leaf_thumbprints(m.pe_pkcs7(signed)) != [m.SIGNER] or not m.normalized_equal(data, signed):
+        raise Stop('signer or normalized content differs')
+    if desc.encode('ascii') not in signed:
+        raise Stop('the signature does not carry the description')
+    v = t.after_signing_r8(data, signed, desc, str(record_dir / 'after-signing-sys-r8.json'))
+    return {'description': desc, 'signer_thumbprint': m.SIGNER, 'signing_time': epoch,
+            'pe_digest': m.authenticode_digest(signed), 'after_signing': v['manifest']['verdict'],
+            'release_tool': {'path': rt['path'], 'sha256': rt['sha256'], 'revision': t.TOOL_REVISION,
+                             'used': ['signing_preflight_r8', 'sign_cmd', 'description', 'after_signing_r8',
+                                      'm.leaf_thumbprints', 'm.normalized_equal', 'm.authenticode_digest'],
+                             'deviation': "'-time <SOURCE_DATE_EPOCH>' added to sign_cmd's command; the signer is "
+                                          'run between two of the tool\'s preflights with its SIGNER_ENV_R8'}}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('--out', type=Path, required=True, help='a new folder for this run')
+    a = ap.parse_args()
+    if not (sys.flags.isolated and sys.flags.dont_write_bytecode):
+        raise Stop('run under python3.11 -I -B (the signing check needs it)')
+    out = a.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    logs = out / 'logs'
+    logs.mkdir()
+
+    commit = git('rev-parse', 'HEAD')
+    dirty = git('status', '--porcelain', '--untracked-files=no')
+    if dirty:
+        raise Stop(f'the tree has uncommitted changes; commit first:\n{dirty}')
+    epoch = int(git('log', '-1', '--format=%ct', commit))
+    version, marker = version_from_header(commit)
+    driverver = time.strftime('%m/%d/%Y', time.gmtime(epoch)) + ',' + version
+    print(f'one-tree build: commit {commit} version {version} SOURCE_DATE_EPOCH {epoch}', flush=True)
+
+    mp = PINS['mesa']
+    mesa_head = git('rev-parse', 'HEAD', cwd=mp['worktree'])
+    if mesa_head != mp['commit'] or git('status', '--porcelain', '--untracked-files=no', cwd=mp['worktree']):
+        raise Stop(f"the Mesa worktree {mp['worktree']} is not clean at the pin {mp['commit']} (HEAD {mesa_head})")
+    dp = PINS['dxvk']
+    if git('rev-parse', 'HEAD', cwd=dp['source']) != dp['commit'] or git('status', '--porcelain', cwd=dp['source']):
+        raise Stop(f"the DXVK source is not clean at {dp['commit']}")
+    lp = PINS['libagx_pinned_generated']
+    if fsha(Path(lp['path']) / 'SHA256SUMS') != lp['sha256']:
+        raise Stop('the pinned libagx set differs from its pin')
+    tools_before = tool_pins()
+
+    work = Path(PINS['work_dir'])
+    if not str(work).endswith('/one-tree/work'):
+        raise Stop(f'work_dir {work} is not a one-tree work folder')
+    if work.exists():
+        shutil.rmtree(work)
+    src = work / 'src'
+    src.mkdir(parents=True)
+    tar = subprocess.run(['/usr/bin/git', '-C', str(REPO), 'archive', '--format=tar', commit, *EXPORT_PATHS],
+                         check=True, stdout=subprocess.PIPE, env=GIT_ENV).stdout
+    subprocess.run(['/usr/bin/tar', '-xf', '-', '-C', str(src)], input=tar, check=True)
+    check_names(src)
+    trees = {p: git('rev-parse', f'{commit}:{p}') for p in EXPORT_PATHS}
+    builds = {}
+    T = PINS['tools']
+    sysp = '/usr/bin:/bin:/usr/sbin:/sbin'
+
+    # Kernel image: the 0.20.3.0 release build line (build-8), under env -i.
+    kout = work / 'kernel-out/AppleAgxWddm'
+    kenv = {'PATH': f"{Path(T['python311']).parent.parent / 'libexec/bin'}:{sysp}", 'LC_ALL': 'C', 'TZ': 'UTC',
+            'TMPDIR': str(work / 'tmp-kernel'), 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONNOUSERSITE': '1',
+            'SOURCE_DATE_EPOCH': str(epoch), 'AURORA_ASAHI_WORKSPACE': PINS['asahi_workspace'],
+            'OUT_DIR': str(kout), 'CLANG_CL': T['clang_cl'], 'LINKER': T['lld_link'],
+            'LLVM_READOBJ': T['llvm_readobj'], 'LLVM_OBJDUMP': T['llvm_objdump']}
+    (work / 'tmp-kernel').mkdir()
+    builds['kernel'] = run('kernel', ['/bin/zsh', '-f', './build-macos.sh'], kenv,
+                           src / 'drivers/AppleAgxWddm', logs)
+
+    # DXVK pair (umd variant): must be the pinned pair.
+    toolsdir = work / 'tools'
+    toolsdir.mkdir()
+    (toolsdir / 'rg').write_text('#!/bin/zsh -f\nARGV0=rg exec ' + json.dumps(PINS['rg']) + ' "$@"\n')
+    (toolsdir / 'rg').chmod(0o755)
+    base = {'PATH': f"{toolsdir}:{Path(T['umd_python']).parent}:{sysp}", 'HOME': os.path.expanduser('~'),
+            'LANG': 'en_US.UTF-8'}
+    denv = dict(base, TMPDIR=str(work / 'tmp-dxvk'), DXVK_SOURCE=dp['source'], TOOLCHAINS=PINS['toolchains'],
+                BUILD_ROOT=str(work / 'dxvk'))
+    (work / 'tmp-dxvk').mkdir()
+    builds['dxvk'] = run('dxvk', ['/bin/zsh', str(src / 'gpu/dxvk-port/build-d3d11-windows.sh'), 'arm64', 'umd'],
+                         denv, work, logs)
+    dxvk_bin = work / 'dxvk/dxvk-d3d11-umd-windows/arm64/bin'
+    for n, h in dp['expect'].items():
+        if fsha(dxvk_bin / n) != h:
+            raise Stop(f'{n} is {fsha(dxvk_bin / n)}, not the pinned {h}')
+
+    # Our D3D11 DLL.
+    uenv = dict(base, TMPDIR=str(work / 'tmp-umd'), AURORA_ASAHI_WORKSPACE=PINS['asahi_workspace'],
+                TOOLCHAINS=PINS['toolchains'], BUILD_ROOT=str(work / 'umd'), AURORA_DXVK_UMD_DIR=str(dxvk_bin),
+                AURORA_DXVK_UMD_MANIFEST=str(dxvk_bin.parent / 'BUILD-MANIFEST.txt'), AGX_GPU_DIAG='0',
+                AURORA_UMD_BACKEND='none', SOURCE_DATE_EPOCH=str(epoch))
+    (work / 'tmp-umd').mkdir()
+    builds['umd'] = run('umd', ['/bin/zsh', str(src / 'umd/build-macos.sh')], uenv, src, logs)
+    umd_out = work / 'umd/aurora-umd'
+
+    # The Vulkan driver from the pinned Mesa commit, against this tree's contract and agreement.
+    menv = dict(base, PATH=f"{toolsdir}:{Path(T['mesa_python']).parent}:/opt/homebrew/bin:{sysp}",
+                TMPDIR=str(work / 'tmp-mesa'), TOOLCHAINS=PINS['toolchains'], MESA_SOURCE=mp['worktree'],
+                BUILD_ROOT=str(work / 'mesa'), HONEYKRISP_WINSYS='d3dkmt',
+                HONEYKRISP_PINNED_GENERATED=lp['path'], HONEYKRISP_PINNED_GENERATED_SHA256=lp['sha256'],
+                MESON_PACKAGE_CACHE_DIR=str(Path(PINS['toolchains']) / 'meson-packagecache'),
+                LLVM_READOBJ=str(Path(PINS['toolchains']) / 'llvm-mingw/bin/llvm-readobj'),
+                LLVM_OBJDUMP=str(Path(PINS['toolchains']) / 'llvm-mingw/bin/llvm-objdump'),
+                SOURCE_DATE_EPOCH=str(epoch))
+    (work / 'tmp-mesa').mkdir()
+    sandbox = '(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (remote ip))'
+    builds['mesa'] = run('mesa', ['/usr/bin/sandbox-exec', '-p', sandbox, '/bin/zsh', '-f',
+                                  str(src / 'gpu/honeykrisp-port/build-windows.sh'), 'arm64', 'd3dkmt'],
+                         menv, work, logs)
+    mesa_out = work / 'mesa/honeykrisp-d3dkmt-windows-pinned-generated/arm64'
+
+    # Step 3's off-screen test program, when its source is in this commit.
+    test_src = src / 'tools/one-tree/offscreen-test/build.sh'
+    if test_src.exists():
+        tenv = dict(base, TMPDIR=str(work / 'tmp-test'), TOOLCHAINS=PINS['toolchains'],
+                    AURORA_ASAHI_WORKSPACE=PINS['asahi_workspace'], OUT_DIR=str(work / 'test'),
+                    SOURCE_DATE_EPOCH=str(epoch))
+        (work / 'tmp-test').mkdir()
+        builds['offscreen_test'] = run('offscreen-test', ['/bin/zsh', '-f', str(test_src)], tenv,
+                                       test_src.parent, logs)
+
+    if tool_pins() != tools_before:
+        raise Stop('a tool changed during the build')
+
+    # The package folder.
+    pkg = out / 'package'
+    pkg.mkdir()
+    (out / 'unsigned').mkdir()
+    (out / 'symbols').mkdir()
+    (out / 'signing').mkdir()
+    shutil.copy2(kout / 'AppleAgxWddm.sys', out / 'unsigned/AppleAgxWddm.sys')
+    shutil.copy2(kout / 'AppleAgxWddm.map', out / 'symbols/AppleAgxWddm.map')
+    kdata = (out / 'unsigned/AppleAgxWddm.sys').read_bytes()
+    marker_check('AppleAgxWddm.sys', kdata, marker)
+    if pe_timestamp(kdata) != epoch:
+        raise Stop('the kernel image TimeDateStamp is not SOURCE_DATE_EPOCH')
+    signing = sign_kernel(out / 'unsigned/AppleAgxWddm.sys', pkg / 'AppleAgxWddm.sys', epoch, version, out / 'signing')
+    marker_check('AppleAgxWddm.sys (signed)', (pkg / 'AppleAgxWddm.sys').read_bytes(), marker)
+
+    shutil.copy2(umd_out / 'AuroraD3D11Triton.dll', pkg / 'AuroraD3D11Triton.dll')
+    shutil.copy2(umd_out / 'AuroraD3D11Triton.unstripped.dll', out / 'symbols/AuroraD3D11Triton.unstripped.dll')
+    for n in dp['expect']:
+        shutil.copy2(dxvk_bin / n, pkg / n)
+    shutil.copy2(mesa_out / 'bin/vulkan_asahi.dll', pkg / 'vulkan_asahi.dll')
+    shutil.copy2(mesa_out / 'symbols/vulkan_asahi.unstripped.dll', out / 'symbols/vulkan_asahi.unstripped.dll')
+    shutil.copy2(src / 'tools/one-tree/j813-icd.json', pkg / 'j813-icd.json')
+    if 'offscreen_test' in builds:
+        shutil.copy2(work / 'test/aurora-offscreen-test.exe', pkg / 'aurora-offscreen-test.exe')
+    for n in ('AuroraD3D11Triton.dll', 'vulkan_asahi.dll') + (('aurora-offscreen-test.exe',)
+                                                              if 'offscreen_test' in builds else ()):
+        marker_check(n, (pkg / n).read_bytes(), marker)
+    stamps = {n: pe_timestamp((pkg / n).read_bytes()) for n in
+              ('AppleAgxWddm.sys', 'AuroraD3D11Triton.dll', 'vulkan_asahi.dll')}
+
+    inx = (src / 'drivers/AppleAgxWddm/AppleAgxWddmJ813Unified.inx').read_text()
+    inf = inx.replace('$DRIVERVER$', driverver).replace('$VERSION$', version)
+    if '$DRIVERVER$' in inf or '$VERSION$' in inf or f'DriverVer   = {driverver}\n' not in inf:
+        raise Stop('the INF did not render')
+    for s in SWITCHES:
+        if re.search(rf'^\s*HKR,,{s},', inf, re.I | re.M):
+            raise Stop(f'the INF sets the switch {s}')
+    (pkg / 'AppleAgxWddmJ813Unified.inf').write_bytes(inf.encode('ascii'))
+
+    files = []
+    for p in sorted(pkg.iterdir()):
+        b = p.read_bytes()
+        files.append({'name': p.name, 'sha256': sha(b), 'length': len(b)})
+    manifest = {
+        'schema': 'j813-one-tree-package-v1',
+        'version': version, 'driverver': driverver, 'hwid': 'ACPI\\AURA8171',
+        'status': 'BUILT, NOT INSTALLED: the coordinator writes the receipt that names this manifest',
+        'source': {'repository': 'AuroraSilicon', 'branch': git('rev-parse', '--abbrev-ref', 'HEAD'),
+                   'commit': commit, 'source_date_epoch': epoch, 'trees': trees},
+        'pins': {'mesa': {k: mp[k] for k in ('repository', 'branch', 'commit')},
+                 'dxvk': {'commit': dp['commit'], 'expect': dp['expect']},
+                 'libagx_pinned_generated': lp['sha256']},
+        'version_marker': marker,
+        'pe_timestamps': stamps,
+        'kernel': {'unsigned_sha256': sha(kdata), 'unsigned_length': len(kdata), **signing},
+        'switches_in_inf': [],
+        'files': files,
+        'tools': {k: v['sha256'] for k, v in tools_before.items()},
+    }
+    (pkg / 'MANIFEST.json').write_text(json.dumps(manifest, indent=1, sort_keys=True) + '\n')
+    (pkg / 'SHA256SUMS').write_text(''.join(f"{f['sha256']}  {f['name']}\n" for f in files) +
+                                    f"{fsha(pkg / 'MANIFEST.json')}  MANIFEST.json\n")
+    record = {'schema': 'j813-one-tree-run-v1', 'out': str(out), 'work': str(work), 'builds': builds,
+              'tools': tools_before, 'ended': time.strftime('%Y-%m-%d %H:%M:%S %Z'),
+              'manifest_sha256': fsha(pkg / 'MANIFEST.json')}
+    (out / 'RUN-RECORD.json').write_text(json.dumps(record, indent=1, default=str) + '\n')
+    print(f"PACKAGE {pkg} MANIFEST sha256 {record['manifest_sha256']}")
+    for f in files:
+        print(f"  {f['sha256']}  {f['length']:>9}  {f['name']}")
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Stop as e:
+        print(f'STOP: {e}', file=sys.stderr)
+        sys.exit(1)

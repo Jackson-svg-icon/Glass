@@ -14,6 +14,13 @@
 
 #include "agxw_contract.h"
 
+/* Section 1 of agxw_agreement.h: the one package version, in every binary
+ * that compiles this file (the kernel image, our D3D11 DLL, vulkan_asahi.dll).
+ * `used` keeps it through the linkers' garbage collection; the build script
+ * checks the bytes in each output. */
+__attribute__((used)) const char agxw_package_version_marker[] =
+    AGXW_PACKAGE_VERSION_MARKER;
+
 #include <string.h>
 
 int agxw_perf_elapsed(uint64_t start, uint64_t end, uint64_t *out_ticks)

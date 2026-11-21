@@ -4382,6 +4382,11 @@ int agxw_perf_scope_transition(struct agxw_perf_scope *scope, uint64_t now,
 int agxw_perf_scope_finish(struct agxw_perf_scope *scope, uint64_t now,
                            struct agxw_perf_interval *out_interval);
 
+/* The agreement between the kernel driver, our D3D11 DLL and the Vulkan
+ * driver: one header, compiled by all three because they all include this
+ * one. */
+#include "agxw_agreement.h"
+
 #if defined(__cplusplus)
 }
 #endif

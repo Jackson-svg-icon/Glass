@@ -16,7 +16,8 @@
  * up and outside the driver range (core/agxw_profile.c,
  * agxw_profile_context_private_validate); AGXW_VM_USER_START is refused there
  * (trace detail 11, boot 166). */
-#define TRITON_G17_USC_EXEC_BASE UINT64_C(0x10000000000)
+/* drivers/AppleAgxWddm/core/agxw_agreement.h, section 3. */
+#define TRITON_G17_USC_EXEC_BASE AGXW_J813_USC_EXEC_BASE
 
 /* usc_exec_base for the present context, from the kernel's own adapter
  * identity, asked the way the Vulkan driver's bridge asks it (the adapter's
