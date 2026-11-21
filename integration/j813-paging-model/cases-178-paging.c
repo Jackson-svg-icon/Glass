@@ -317,10 +317,13 @@ static void p8_virtual_unresolved_live(void)
     model.allocation[model_allocation_index(w)] = NULL;       /* W does not resolve any more */
     marks = process_marks(&d);
     s[1] = v_fill(w, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);
+    /* Point 2(a): a handle that no longer resolves has no stamp, and a stamp
+     * of 0 matches nothing: the entry is not that handle's any more, so no
+     * piece is live (row T7 has no case left; this is now T4). */
     CHECK(ok && all_success(s, 2) && model.frame_ops == 0u && p8_all(v_frame((uintptr_t)w, 0), 0xeeu) &&
-              process_marks(&d) > marks && A.PagingVirtualUnresolved == 1 && A.PagingVirtualZeroMarked == 1 &&
+              process_marks(&d) == marks && A.PagingVirtualUnresolved == 1 && A.PagingVirtualZeroMarked == 0 &&
               model.gpu_off_calls == 0u,
-          "a FILL of an allocation that does not resolve, with a live piece, writes nothing and marks its owner "
+          "a FILL of a handle that no longer resolves matches no entry: nothing written, nobody marked "
           "(tables %d, 0x%08x 0x%08x, frame ops %u, marks %ld->%ld)", ok, s[0], s[1], model.frame_ops, (long)marks,
           (long)process_marks(&d));
 }
@@ -846,27 +849,60 @@ static void p8_root_invalidate_transaction_open(void)
  * new allocation at X's address mapped at 20200 on new pages, and a FILL of
  * it through an address with no leaf (done through its backing). Wanted: no
  * byte in the old pages, which are not the new allocation's. */
+/* A new allocation at a destroyed one's address: the same handle, a new
+ * stamp (the model's CreateGeneration). */
+static void p8_recreate(HANDLE h)
+{
+    int i = model_allocation_index(h);
+
+    if (i < 0) return;
+    model.allocation[i] = NULL;
+    model.cpu_revoked[i] = FALSE;
+    model_add_allocation(h);
+}
+
 static void p8_ledger_outlives_allocation(void)
 {
     HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
     const uintptr_t fresh = 0x1309;                          /* the new allocation's own pages */
     PFN_NUMBER pfns[4];
     uint8_t old[16384];
-    NTSTATUS s[2];
-    int ok, kept;
+    NTSTATUS s[3];
+    int ok, kept[2];
 
     begin("C", "p8_ledger_outlives_allocation");
     ok = v_tables(x, y);
     v_bytes(x, y);
     memcpy(old, v_frame((uintptr_t)x, 0), sizeof(old));
+    p8_recreate(x);                                           /* X destroyed with its MAP at 20000 held */
     for (unsigned i = 0; i < 4u; i++) pfns[i] = backing_pfn(fresh, i);
-    s[0] = vidmm_map(&dev, x, 20200, 4, 0, pfns);             /* the recycled handle's own MAP */
+    s[0] = vidmm_map(&dev, x, 20200, 4, 0, pfns);             /* the new allocation's own MAP */
     s[1] = v_fill(x, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA + 3u * 16384u);
-    kept = memcmp(old, v_frame((uintptr_t)x, 0), sizeof(old)) == 0;
-    CHECK(ok && all_success(s, 2) && kept && p8_all(v_frame(fresh, 0), 0x5au),
-          "a ledger entry of a destroyed allocation is never matched by a new allocation at its address: the old "
-          "pages get no byte (tables %d, 0x%08x 0x%08x, old pages kept %d, new pages 0x%02x)", ok, s[0], s[1], kept,
-          v_frame(fresh, 0)[0]);
+    kept[0] = memcmp(old, v_frame((uintptr_t)x, 0), sizeof(old)) == 0;
+    s[2] = v_transfer(x, 0, 16384u, U_LEAF_VA, U_LEAF_VA + 3u * 16384u);   /* from the old frame's leaf */
+    kept[1] = memcmp(old, v_frame((uintptr_t)x, 0), sizeof(old)) == 0;
+    CHECK(ok && all_success(s, 3) && kept[0] && kept[1] && A.PagingLedgerStampMismatches != 0,
+          "a ledger entry of a destroyed allocation is never matched by a new allocation at its address: neither a "
+          "FILL nor a TRANSFER of it reaches the old pages (tables %d, 0x%08x 0x%08x 0x%08x, old pages kept %d %d, "
+          "mismatches %ld)", ok, s[0], s[1], s[2], kept[0], kept[1], (long)A.PagingLedgerStampMismatches);
+}
+
+/* Point 2(a), rebind: VidMm's MAP of a new allocation at the same handle,
+ * range and pages as a destroyed one's live entry is not a replay of it. */
+static void p8_ledger_replay_new_allocation(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "p8_ledger_replay_new_allocation");
+    ok = v_tables(x, y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);             /* an exact replay: answered */
+    p8_recreate(x);
+    s[1] = vidmm_map(&dev, x, 20000, 4, 0, NULL);             /* the new allocation: not the old one's replay */
+    CHECK(ok && s[0] == 0 && !NT_SUCCESS(s[1]) && A.PagingLedgerStampMismatches != 0,
+          "a MAP by a new allocation at a destroyed one's handle is never answered as that entry's replay "
+          "(tables %d, 0x%08x 0x%08x, mismatches %ld)", ok, s[0], s[1], (long)A.PagingLedgerStampMismatches);
 }
 
 static void cases_178_paging(void)
@@ -902,4 +938,5 @@ static void cases_178_paging(void)
     p8_root_invalidate_not_its_root();
     p8_root_invalidate_transaction_open();
     p8_ledger_outlives_allocation();
+    p8_ledger_replay_new_allocation();
 }

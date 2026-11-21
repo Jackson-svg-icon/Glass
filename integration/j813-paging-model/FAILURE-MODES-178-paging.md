@@ -201,3 +201,14 @@ The coordinator asked: "Show, with lines, that a ledger entry cannot outlive its
 - Each ledger entry keeps the raw handle (AGXW_APERTURE_MAPPING.Allocation, AppleAgxWddm.h:619) and no identity of the allocation. Its Generation is the ledger's, not the allocation's.
 - So an allocation destroyed while its MAP is held leaves a live entry, and a new allocation at the recycled pool address matches it.
 - V10. Case p8_ledger_outlives_allocation, red: the new allocation's FILL through its backing writes the old pages too. The fix waits for the coordinator.
+
+### Point 2's ruling, (a): the stamp
+
+The coordinator, verbatim: "The stamp: [...] Never reused, 64-bit, taken at create, recorded in the entry at MAP, required by every lookup that matches an entry to an allocation (the piece plan, the owned-parts marking, the mappers marking, the content-owner lookup, rebind). The handle alone never matches again. A stamp of 0 is "no allocation" and matches nothing."
+
+- V10a. The stamp is the allocation's CreateGeneration (Memory.c), which is 64-bit, taken at CreateAllocation, never 0 and never reused.
+  - It is recorded in the entry at MAP (AllocationStamp).
+  - Every match of an entry to an allocation requires it: in Paging.c, the piece plan, the owned-parts and mappers marking, the content owner and the MAP replay; in Memory.c, every lookup that resolves an entry's handle.
+  - A handle that matches with another stamp is counted in PagingLedgerStampMismatches.
+  - Cases: p8_ledger_outlives_allocation (a FILL and a TRANSFER of the new allocation, old pages untouched) and p8_ledger_replay_new_allocation (the MAP is not a replay).
+- T7 has no case left: a handle that does not resolve has stamp 0 and matches no entry, so p8_virtual_unresolved_live is now row T4 (nothing written, nobody marked).

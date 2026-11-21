@@ -617,6 +617,12 @@ typedef struct _AGXW_APERTURE_MAPPING {
     PHYSICAL_ADDRESS DummyPage;
     HANDLE Device;
     HANDLE Allocation;
+    /* Part 8 (point 2(a)): the allocation's stamp at MAP, its CreateGeneration
+     * (never reused, never 0). Every lookup that matches an entry to an
+     * allocation requires it: the handle alone never matches again, since a
+     * recycled address gives a new allocation the old handle. 0: no
+     * allocation (an allocationless MAP, a dummy), which matches nothing. */
+    uint64_t AllocationStamp;
     UINT MapFlags;
     volatile LONG DisplayReferenceCount;
     BOOLEAN InUse;
@@ -4106,6 +4112,9 @@ typedef struct _AGXW_ADAPTER {
      * other allocation, an allocationless mapping, nothing live); once per
      * op and kind (AGXW_VIRTUAL_NOT_OWNED_*, AppleAgxWddmPaging.c). */
     volatile LONG PagingVirtualNotOwnedBy[6];
+    /* Part 8 (point 2(a)), appended: ledger entries whose handle matched an
+     * allocation's but whose stamp did not (a destroyed allocation's entry). */
+    volatile LONG PagingLedgerStampMismatches;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4484,8 +4493,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    (appended after 178-fence at the merge: the record at 0x5bbe8, the 64-bit generation at
  *    0x5bc48, the queue at 0x5bc50);
  * -> 0x5bd58 for part 8's paging-process one exits and COPY hole offs (ruling 1, appended);
- * -> 0x5bd70 for part 8's not-owned split (ruling 2, appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd70u,
+ * -> 0x5bd70 for part 8's not-owned split (ruling 2, appended);
+ * -> 0x5bd78 for part 8's ledger stamp mismatches (point 2(a), appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd78u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&

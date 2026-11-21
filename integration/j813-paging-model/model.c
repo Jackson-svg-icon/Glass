@@ -13,6 +13,8 @@ int model_lock_depth;
 #define MODEL_ALLOCATIONS 8192
 static struct {
     HANDLE allocation[MODEL_ALLOCATIONS];   /* allocations the kernel knows */
+    uint64_t stamp[MODEL_ALLOCATIONS];      /* part 8: each one's CreateGeneration */
+    uint64_t next_stamp;
     BOOLEAN busy[MODEL_ALLOCATIONS];        /* owner busy: the GPU as user */
     /* the kernel's own CPU writer of an allocation's pages: active, honours
      * the revoked mark, the mark; writes it made after an unmap returned */
@@ -120,7 +122,16 @@ static int model_allocation_index(HANDLE h)
 static void model_add_allocation(HANDLE h)
 {
     for (int i = 0; i < MODEL_ALLOCATIONS; i++)
-        if (model.allocation[i] == NULL) { model.allocation[i] = h; return; }
+        if (model.allocation[i] == NULL) { model.allocation[i] = h; model.stamp[i] = ++model.next_stamp; return; }
+}
+
+/* Memory.c (part 8, point 2(a)): the allocation's stamp, its CreateGeneration;
+ * 0 for a handle the kernel does not know. */
+uint64_t AgxwAllocationStampLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
+{
+    int i = model_allocation_index(Allocation);
+    (void)Adapter;
+    return i >= 0 ? model.stamp[i] : 0u;
 }
 
 static void model_set_busy(HANDLE h, BOOLEAN busy)
