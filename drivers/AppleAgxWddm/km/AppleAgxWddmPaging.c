@@ -120,6 +120,15 @@ typedef struct _AGXW_PAGE_TABLE_TRANSACTION {
     PAGXW_ADAPTER Adapter;
     ULONG ShadowCount;
     ULONG ReclaimCount;
+    /* Part 6 (C72): a rebuild's COPY marks, spent only at the commit: the
+     * marked twins whose marks it applied exactly (up to four; beyond that
+     * the marks stay, the safe direction), and the entries it wrote invalid,
+     * counted and journalled at the commit. An abort leaves the marks. */
+    PAGXW_PAGE_TABLE_SHADOW CopySpent[4];
+    ULONG CopySpentCount;
+    ULONG CopyInvalidated;
+    UINT CopyLevel;
+    uint64_t CopyVa;
     AGXW_PAGE_TABLE_TRANSACTION_SHADOW
         Shadow[AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS];
     PAGXW_PAGE_TABLE_SHADOW Reclaim[AGXW_PAGE_TABLE_SHADOW_CAPACITY];
@@ -1225,6 +1234,8 @@ static NTSTATUS AgxwPageTableTransactionBeginLocked(
      * be read. */
     transaction->ShadowCount = 0u;
     transaction->ReclaimCount = 0u;
+    transaction->CopySpentCount = 0u;
+    transaction->CopyInvalidated = 0u;
     transaction->Adapter = Adapter;
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionPrepareOrdinal, 0);
@@ -1745,6 +1756,8 @@ static VOID AgxwPageTableTransactionScrubLocked(
     Transaction->Adapter = NULL;
     Transaction->ShadowCount = 0u;
     Transaction->ReclaimCount = 0u;
+    Transaction->CopySpentCount = 0u;
+    Transaction->CopyInvalidated = 0u;
 }
 
 static VOID AgxwPageTableTransactionAbortLocked(
@@ -1859,6 +1872,21 @@ static VOID AgxwPageTableTransactionCommitLocked(
             if (plan->Rebuilt && plan->RebuildInvalidated != 0u)
                 AgxwPageTableRebuildNoteLocked(Adapter, plan);
         }
+    }
+    /* Part 6 (C72): the rebuild's COPY marks are spent here, and only here. */
+    for (index = 0u; index < Transaction->CopySpentCount; index++) {
+        if (Transaction->CopySpent[index] != NULL && Transaction->CopySpent[index]->InUse)
+            AgxwCopyMarksResetLocked(Adapter, Transaction->CopySpent[index]);
+    }
+    if (Transaction->CopyInvalidated != 0u) {
+        (VOID)InterlockedExchangeAdd(&Adapter->PagingCopyRebuildInvalidated,
+                                     (LONG)Transaction->CopyInvalidated);
+        AgxwG17RenderJournal(
+            Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
+            agxw_g17_ddi_drop_where((uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, Transaction->CopyLevel, 0u,
+                                    AGXW_RULE_C_DETAIL_COPY_REBUILD, 0u),
+            agxw_g17_ddi_drop_detail(Transaction->CopyVa, Transaction->CopyInvalidated, 0u, 0, 0, 0));
+        (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
     }
     AgxwPageTableTransactionScrubLocked(Transaction);
     (VOID)InterlockedExchange(
@@ -4901,7 +4929,8 @@ static BOOLEAN AgxwEntryNamesLiveTwinLocked(PAGXW_ADAPTER Adapter, uint64_t Entr
  * be current; a fault is the safe direction. For a leaf the moved table is a
  * marked twin of the same process whose marks were written at the VA this
  * UPDATE's own arguments name (FirstPteVirtualAddress less StartIndex); that
- * twin's marks are then spent. A directory or root has no such VA in its
+ * twin's marks are then spent, at the commit (C72: an abort leaves them).
+ * A directory or root has no such VA in its
  * UPDATE, so every marked twin of that process and level counts. The entries
  * are added to the build's own count, so the commit writes them invalid in
  * VidMm's new page too and marks the process (AgxwPageTableRebuildNoteLocked).
@@ -4959,19 +4988,16 @@ static VOID AgxwCopyMarksApplyToRebuildLocked(
                 }
             }
         }
-        if (exact)
-            AgxwCopyMarksResetLocked(Adapter, marked);
+        /* C72: spent only when the transaction commits. */
+        if (exact && Transaction->CopySpentCount < RTL_NUMBER_OF(Transaction->CopySpent))
+            Transaction->CopySpent[Transaction->CopySpentCount++] = marked;
     }
     if (invalidated == 0u)
         return;
     plan->RebuildInvalidated += invalidated;
-    (VOID)InterlockedExchangeAdd(&Adapter->PagingCopyRebuildInvalidated, (LONG)invalidated);
-    AgxwG17RenderJournal(
-        Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
-        agxw_g17_ddi_drop_where((uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel, 0u,
-                                AGXW_RULE_C_DETAIL_COPY_REBUILD, 0u),
-        agxw_g17_ddi_drop_detail((uint64_t)Update->FirstPteVirtualAddress, invalidated, 0u, 0, 0, 0));
-    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+    Transaction->CopyInvalidated += invalidated;
+    Transaction->CopyLevel = Update->PageTableLevel;
+    Transaction->CopyVa = (uint64_t)Update->FirstPteVirtualAddress;
 }
 
 static NTSTATUS AgxwUpdatePageTable(
