@@ -2865,6 +2865,70 @@ static void c_table_leaf_inverse(void)
           leaf ? (unsigned long long)twin_get(leaf, 2) : 0ull);
 }
 
+
+/* C69: D's page table moved by VidMm after a COPY into it: VidMm restores
+ * its own page (which never received the copy) into u_page7 and UPDATEs it,
+ * so the new twin is built from that page (A13). */
+static PAGXW_PAGE_TABLE_SHADOW c_restore_d(NTSTATUS *s)
+{
+    memcpy(u_page7, u_page5, sizeof(u_page7));
+    model_add_cpu_page(u_page7, U_P7_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    *s = vidmm_update(0, 0x0u, 20u, 4u, U_LEAF_VA + (UINT64_C(64) << 20) + 5u * 16384u, NULL, &proc, u_page7, 0);
+    return twin_of(U_P7_PA, &proc);
+}
+
+static void c_copy_rebuild(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, t = (HANDLE)0x1305, w = (HANDLE)0x1307;
+    PAGXW_PAGE_TABLE_SHADOW td, nt;
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    NTSTATUS sc, s[4];
+    PFN_NUMBER pfns[8];
+    int ok;
+
+    begin("C", "c13i_copy_rebuild_empty_destination");
+    ok = c_tables(x, y, t);
+    td = twin_of(U_P5_PA, &proc);
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 8u;                    /* S's entries 0 (X) and 1 (Y) onto D's 0 and 1 */
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    sc = c_copy(r, 1u);
+    nt = c_restore_d(&s[0]);
+    CHECK(ok && sc == 0 && td != NULL && leaf_names(twin_get(td, 0), (uintptr_t)x, 0) && page_get(u_page5, 0) == 0u &&
+              s[0] == 0 && nt != NULL && twin_get(nt, 0) == 0u && twin_get(nt, 1) == 0u,
+          "where VidMm's page held invalid entries at a COPY's destination, a rebuild from it gives the copied "
+          "entries invalid, the safe direction (tables %d, 0x%08x, VidMm 0x%llx, update 0x%08x, rebuilt 0x%llx "
+          "0x%llx)", ok, sc, (unsigned long long)page_get(u_page5, 0), s[0],
+          nt ? (unsigned long long)twin_get(nt, 0) : 0ull, nt ? (unsigned long long)twin_get(nt, 1) : 0ull);
+
+    begin("C", "c13j_copy_rebuild_stale_destination");
+    ok = c_tables(x, y, t);
+    td = twin_of(U_P5_PA, &proc);
+    u_ptes_aperture(20100);
+    s[0] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA + (UINT64_C(64) << 20), y, &proc, u_page5, 0);   /* D[0] = Y */
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 4u;                    /* S's entry 0 (X) onto D's 0 */
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    sc = c_copy(r, 1u);
+    /* VidMm believes D[0] holds X now: Y is unmapped without touching D[0],
+     * and the system reuses Y's physical pages for W at the same place. */
+    s[1] = vidmm_unmap(&dev, y, 20100, 8);
+    model_add_allocation(w);
+    for (unsigned i = 0; i < 8u; i++) pfns[i] = backing_pfn((uintptr_t)y, i);
+    s[2] = vidmm_map(&dev, w, 20100, 8, 0, pfns);
+    nt = c_restore_d(&s[3]);
+    CHECK(ok && all_success(s, 4) && sc == 0 && td != NULL && leaf_names(twin_get(td, 0), (uintptr_t)x, 0) &&
+              leaf_names(page_get(u_page5, 0), (uintptr_t)y, 0) && nt != NULL &&
+              !leaf_names(twin_get(nt, 0), (uintptr_t)y, 0),
+          "a rebuild from VidMm's page never gives an entry naming a frame VidMm does not map at that index: "
+          "here VidMm's stale entry (Y's frame, now W's page) must not come back valid (tables %d, 0x%08x, VidMm "
+          "0x%llx, rebuilt 0x%llx)", ok, sc, (unsigned long long)page_get(u_page5, 0),
+          nt ? (unsigned long long)twin_get(nt, 0) : 0ull);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2897,6 +2961,7 @@ int main(void)
     c_copy_review();
     c_after_stopping();
     c_table_leaf_inverse();
+    c_copy_rebuild();
     c_copy_page_table_entries();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
