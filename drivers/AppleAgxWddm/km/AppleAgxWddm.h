@@ -4136,6 +4136,10 @@ typedef struct _AGXW_ADAPTER {
      * entries, or names another allocation than the entries in its range:
      * the range is unmapped as for any UNMAP. */
     volatile LONG PagingUnmapHandleMismatches;
+    /* Part 8 (N2), appended: live entries of dead allocations (their stamp
+     * names no live allocation) that a MAP over their range unmapped first,
+     * by the UNMAP path, inside the same request. */
+    volatile LONG PagingMapDeadEntriesUnmapped;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4518,8 +4522,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bd78 for part 8's ledger stamp mismatches (point 2(a), appended);
  * -> 0x5bd80 for part 8's destroyed-while-mapped counts (point 2(b), appended);
  * -> 0x5bd88 for part 8's converted VIRTUAL refusals (point 1, appended);
- * -> 0x5bd90 for part 8's UNMAP handle mismatches (P2, appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd90u,
+ * -> 0x5bd90 for part 8's UNMAP handle mismatches (P2, appended);
+ * -> 0x5bd98 for part 8's dead entries a MAP unmapped (N2, appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd98u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5960,6 +5965,9 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 /* Part 8 (P2): an UNMAP whose handles do not match the range it names; the
  * range unmapped as for any UNMAP. */
 #define AGXW_RULE_C_DETAIL_UNMAP_HANDLE_MISMATCH 37u
+/* Part 8 (N2): a MAP unmapped a dead allocation's live entry over its range
+ * first, by the UNMAP path. */
+#define AGXW_RULE_C_DETAIL_MAP_DEAD_ENTRY_UNMAPPED 38u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */

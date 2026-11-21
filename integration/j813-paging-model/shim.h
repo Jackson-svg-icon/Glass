@@ -414,6 +414,7 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingDestroyedMappedEntries, PagingDestroyedMappedPages;
     volatile LONG PagingVirtualPastAllocation, PagingVirtualPhaseMismatch, PagingVirtualOverlapZeroMarked;
     volatile LONG PagingUnmapHandleMismatches;
+    volatile LONG PagingMapDeadEntriesUnmapped;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;

@@ -1313,6 +1313,118 @@ static void p8_virtual_owner_device_destroyed(void)
           "(tables %d, map 0x%08x)", ok, s);
 }
 
+/* N2 (the coordinator's ruling): a live entry whose allocation is dead
+ * never blocks a MAP. Every such entry over the MAP's range is unmapped
+ * first by the UNMAP path, inside the same request, counted; the MAP is
+ * then planned anew and goes on. A dead allocation: destroyed while mapped
+ * (P1: counted only) and freed. */
+static void p8_dead(HANDLE h)
+{
+    p8_destroy_note(h);
+    p8_free(h);
+}
+
+static int p8_live_entry_for(HANDLE h, SIZE_T first)
+{
+    uint64_t stamp = AgxwAllocationStampLocked(&A, h);
+
+    for (ULONG i = 0u; i < A.ApertureMappingCount; i++)
+        if (A.ApertureMappings[i].InUse && !A.ApertureMappings[i].Dummy && A.ApertureMappings[i].Allocation == h &&
+            A.ApertureMappings[i].AllocationStamp == stamp && stamp != 0u && A.ApertureMappings[i].OffsetInPages == first)
+            return 1;
+    return 0;
+}
+
+static void p8_map_dead_case(const char *name, SIZE_T first, SIZE_T pages, int dummy_beside)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308, z = (HANDLE)0x130b;
+    PAGXW_PAGE_TABLE_SHADOW leaf;
+    uint64_t dead;
+    LONG revoked;
+    NTSTATUS s[2] = {0, 0};
+    int ok;
+
+    begin("C", name);
+    ok = v_tables(x, y);
+    leaf = twin_of(U_LEAF_PA, &proc);
+    model_add_allocation(w);
+    if (dummy_beside) {
+        model_add_allocation(z);
+        s[0] = vidmm_map(&dev, z, 20004, 4, 0, NULL);
+        if (s[0] == 0) s[0] = vidmm_unmap(&dev, z, 20004, 4);       /* a dummy beside X's entry */
+    }
+    dead = AgxwAllocationStampLocked(&A, x);
+    p8_dead(x);
+    revoked = A.PagingRevokedLeaves;
+    s[1] = vidmm_map(&dev, w, first, pages, 0, NULL);
+    CHECK(ok && leaf != NULL && all_success(s, 2) && !p8_live_entry_with_stamp(dead) && p8_live_entry_for(w, first) &&
+              twin_get(leaf, 0) == 0u && A.PagingRevokedLeaves > revoked && A.PagingMapDeadEntriesUnmapped == 1,
+          "a MAP over a dead allocation's entry unmaps it first by the UNMAP path (revoked, counted) and goes on "
+          "(tables %d, 0x%08x 0x%08x, dead unmapped %ld, revoked %ld->%ld)", ok, s[0], s[1],
+          (long)A.PagingMapDeadEntriesUnmapped, (long)revoked, (long)A.PagingRevokedLeaves);
+}
+
+/* N2, the recycled address: the dead entry's handle names a new allocation,
+ * busy and with CPU users; the implied UNMAP neither asks nor marks it. */
+static void p8_map_dead_recycled_busy(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308;
+    unsigned delays;
+    NTSTATUS s;
+    int ok, i;
+
+    begin("C", "p8_map_dead_recycled_busy");
+    ok = v_tables(x, y);
+    model_add_allocation(w);
+    p8_dead(x);
+    model_add_allocation(x);                                  /* a new allocation at the recycled address */
+    model_set_busy(x, TRUE);
+    i = model_allocation_index(x);
+    if (i >= 0) model.cpu_user[i] = TRUE;
+    delays = model.delays;
+    s = vidmm_map(&dev, w, 20000, 4, 0, NULL);
+    CHECK(ok && i >= 0 && NT_SUCCESS(s) && p8_live_entry_for(w, 20000) && model.delays == delays &&
+              !model.cpu_revoked[i] && model.gpu_off_calls == 0u && A.PagingMapDeadEntriesUnmapped == 1,
+          "a MAP over a dead entry whose handle now names a busy new allocation goes on without asking or marking "
+          "it (tables %d, 0x%08x, waits %u, revoked %d, dead unmapped %ld)", ok, s, model.delays - delays,
+          i >= 0 ? model.cpu_revoked[i] : -1, (long)A.PagingMapDeadEntriesUnmapped);
+}
+
+/* N2, a wait inside the implied UNMAP: the dead entry is still held by the
+ * display (a dead allocation has no CPU users the UNMAP can ask: its owner
+ * checks ask only a live allocation). The UNMAP releases DeviceLock while
+ * the flip worker removes the range from the display's DART; the MAP is
+ * then planned anew from the ledger as it stands and goes on. */
+static void p8_map_dead_unmap_waits(void)
+{
+    HANDLE q = (HANDLE)0x120b, w = (HANDLE)0x1308;
+    unsigned delays;
+    NTSTATUS s[2];
+
+    begin("C", "p8_map_dead_unmap_waits");
+    s[0] = display_holds(q, 300, 16);
+    model.ack_after = 2u;
+    p8_dead(q);
+    model_add_allocation(w);
+    delays = model.delays;
+    s[1] = vidmm_map(&dev, w, 300, 16, 0, NULL);
+    CHECK(all_success(s, 2) && model.delays > delays && !model_dart_names(300, 16) && p8_live_entry_for(w, 300) &&
+              A.PagingMapDeadEntriesUnmapped == 1,
+          "a MAP whose implied UNMAP waits for the display, with DeviceLock released, is planned anew after it and "
+          "goes on (0x%08x 0x%08x, waits %u, dead unmapped %ld)", s[0], s[1], model.delays - delays,
+          (long)A.PagingMapDeadEntriesUnmapped);
+}
+
+static void p8_map_dead_cases(void)
+{
+    p8_map_dead_case("p8_map_dead_exact_range", 20000, 4, 0);
+    p8_map_dead_case("p8_map_dead_partial_from_below", 20002, 4, 0);
+    p8_map_dead_case("p8_map_dead_partial_from_above", 19998, 4, 0);
+    p8_map_dead_case("p8_map_dead_and_dummy", 20002, 6, 1);
+    p8_map_dead_recycled_busy();
+    p8_map_dead_unmap_waits();
+}
+
 static void p8_unmap_handle_cases(void)
 {
     p8_map_over_dead_entry_no_read();
@@ -1481,4 +1593,5 @@ static void cases_178_paging(void)
     p8_destroy_unmapped_does_nothing();
     p8_destroy_counts_only();
     p8_unmap_handle_cases();
+    p8_map_dead_cases();
 }

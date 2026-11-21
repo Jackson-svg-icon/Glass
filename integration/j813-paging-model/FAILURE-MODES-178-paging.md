@@ -290,3 +290,20 @@ The coordinator: "The MAP's live-overlap owner check uses AgxwMappingLiveOwnerLo
 - N3b. Case p8_map_over_dead_entry_recycled_busy: a new allocation at the recycled address, busy and with CPU users, is neither asked (no wait) nor marked (its CPU users not revoked).
 - N3c (the table). AgxwAllocationContentOwnerLocked read the entry's device through its handle (`device->Magic`). Case p8_virtual_owner_device_destroyed: W mapped by a device that is then destroyed, and a zero-and-mark TRANSFER of W. Wanted: no read, and W's owner still marked.
 - N3d (the table). AgxwAllocationSourcePagesMapped (Memory.c) resolved each entry through AgxwAllocationOfMapping, which reads the entry's handle. It is called on the UPDATE path (AgxwLeafTransactionValidateOldBindingLocked). There is no harness case: the leaf transaction is a stand-in there, so the kernel build checks it.
+
+## N2: a dead allocation's live entry never blocks a MAP
+
+The coordinator (verbatim, in part): "A live entry whose allocation is dead (its stamp names no live allocation) never blocks a MAP. Every such entry that overlaps the MAP's range is unmapped first by the UNMAP path itself, inside the same request, counted and journalled under its own name; then the MAP is planned again from the ledger as it then stands and goes on. [...] If that UNMAP releases DeviceLock while it waits, nothing computed before it is used after it: the MAP's plan is made anew. Its failures are the UNMAP's own, with the UNMAP's record. A live entry of a LIVE allocation that is not an exact replay stays what it is today."
+
+- N2a. A MAP over a dead entry (destroyed while mapped, counted only by P1) was refused: one overlap is a non-replay (203), several are a live overlap (204). Wanted:
+  - each dead entry over the range is unmapped first by AgxwApertureRequestLocked, naming the entry's own range, device and allocation as recorded;
+  - the MAP is then planned anew;
+  - the unmapped entries are counted in PagingMapDeadEntriesUnmapped (registry AgxwP8MapDeadEntryUnmapped) and journalled (rule C detail 38).
+- "Dead" uses AgxwAllocationStampByLookupLocked against the entry's AllocationStamp. A stamp of 0 (allocationless entries, dummies) is never dead.
+- Cases:
+  - p8_map_dead_exact_range;
+  - p8_map_dead_partial_from_below and p8_map_dead_partial_from_above;
+  - p8_map_dead_and_dummy (a MAP spanning a dead entry and a dummy);
+  - p8_map_dead_recycled_busy (the new allocation at the recycled address neither asked nor marked);
+  - p8_map_dead_unmap_waits (the implied UNMAP waits for the display with DeviceLock released, and the MAP is planned anew after it).
+- On CPU users: a dead allocation has none the UNMAP can wait out, because its owner checks ask only a live allocation (P2, N3). The wait case is therefore the display's hold.
