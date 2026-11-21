@@ -60,6 +60,7 @@ static AGXW_PAGE_TABLE_TWIN_RECORD reserve[RESERVE];
 static uint8_t reserve_mem[RESERVE][16384] __attribute__((aligned(16384)));
 static uint8_t dma[4096] __attribute__((aligned(4096)));
 static PFN_NUMBER win_pfn[262144];     /* VidMm's view: 0 = not mapped */
+static uint64_t revoke_frames[262144];  /* the revoke's scratch (allocated at start in the kernel) */
 static unsigned fails;
 static const char *rule_now, *case_now;
 
@@ -101,6 +102,7 @@ static void adapter_reset(void)
     A.ApertureSegmentSize = (SIZE_T)AGXW_APERTURE_SEGMENT_SIZE;
     A.AperturePageCount = AP_PAGES;
     A.AperturePagePfns = pfns;
+    A.ApertureRevokeFrames = revoke_frames;
     A.ApertureMappings = ledger;
     A.ApertureMappingCapacity = AGXW_APERTURE_MAPPING_CAPACITY;
     A.PageTableShadows = shadows;
@@ -1092,6 +1094,7 @@ static NTSTATUS b_directory_names(uint64_t canonical, uint64_t *entry, PAGXW_PAG
 }
 
 static uint8_t vidmm_table_page[16384] __attribute__((aligned(16384)));   /* VidMm's CPU alias of page X */
+static uint8_t vidmm_table_page2[16384] __attribute__((aligned(16384)));  /* and of another table page */
 
 static void b_zeroing_history_tables(void)
 {
@@ -1292,8 +1295,25 @@ static void a_revoke(void)
     twin_set(t1, 0, fx);                                  /* names x's frame */
     twin_set(t1, 2, fy);                                  /* names y's frame: must survive */
     twin_set(t1, 3, ptr);                                 /* a table pointer: must survive */
-    t2 = make_twin(0x3c100000ull, &procA, 0);             /* A's leaf table */
-    if (t2) twin_set(t2, 5, ((uint64_t)backing_pfn((uintptr_t)x, 2) << PAGE_SHIFT & ~0x3fffull) | 0x3u);
+    /* A's leaf table, made from VidMm's page (a recorded write: the twin's
+     * frame summary is taken when it is made); its entry 5 names the frame
+     * holding x's third page. Every kernel writer of a twin records what it
+     * writes or writes zeros (the commit, a twin's creation, the drop, the
+     * revoke); a byte written past them is failure mode A8. */
+    memset(vidmm_table_page2, 0, sizeof(vidmm_table_page2));
+    {
+        uint64_t e = (((uint64_t)backing_pfn((uintptr_t)x, 2) << PAGE_SHIFT) & ~0x3fffull) | 0x3u;
+        memcpy(vidmm_table_page2 + 5 * 8, &e, sizeof(e));
+    }
+    model_add_cpu_page(vidmm_table_page2, 0x3c100000ull);
+    t2 = NULL;
+    {
+        PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+        sc = AgxwPageTableTransactionBeginLocked(&A, &tx);
+        if (sc == STATUS_SUCCESS) sc = PREPARE_CPU_SHADOW(tx, vidmm_table_page2, &procA, FALSE, &t2);
+        if (sc == STATUS_SUCCESS) AgxwPageTableTransactionCommitLocked(tx);
+        else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+    }
     memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
     memcpy(vidmm_table_page + 7 * 8, &fx, sizeof(fx));    /* a twin made by copying VidMm's page */
     model_add_cpu_page(vidmm_table_page, 0x3c200000ull);
