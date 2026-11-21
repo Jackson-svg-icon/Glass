@@ -306,6 +306,10 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
     model.publish_zero = model.publish_probe ? model.publish_probe(Root) : -1;
     return STATUS_SUCCESS;
 }
+/* Bug 4's SetRoot counts and journal (G17Render.c; the setroot program runs the real one). */
+VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG Status, LONG ProcessMarks,
+                                    ULONG64 Value)
+{ (void)Adapter; (void)Detail; (void)Status; (void)ProcessMarks; (void)Value; }
 static void model_add_cpu_page(void *va, uint64_t pa)
 {
     if (model.cpu_pages < 16u) {
