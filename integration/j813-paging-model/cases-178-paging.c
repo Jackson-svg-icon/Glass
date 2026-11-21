@@ -5,6 +5,8 @@
  * program, so every helper of cases.c is in scope; its entry is
  * cases_178_paging().
  */
+#include <sys/wait.h>
+#include <unistd.h>
 
 
 /* Helpers: a frame's bytes all equal to `b`; the 16 KiB of allocation
@@ -1122,8 +1124,98 @@ static void p8_unmap_dead_entry_recycled_busy(void)
           (long)A.PagingUnmapHandleMismatches);
 }
 
+/* The coordinator's P2 addition: the UNMAP dereferences neither a freed
+ * allocation nor a freed device handle. Each case maps a range for a handle
+ * that is a real heap block, frees the block (the destroy), and has VidMm
+ * UNMAP the range naming it. The UNMAP runs in a child process: a read
+ * through the freed block is caught by AddressSanitizer there, and the
+ * child's exit says whether the case held. */
+static HANDLE p8_freed_device;
+static HANDLE p8_freed_allocation;
+
+static int p8_in_child(int (*Body)(void))
+{
+    pid_t pid = fork();
+    int status = 0;
+
+    if (pid == 0)
+        _exit(Body() ? 0 : 1);
+    if (pid < 0 || waitpid(pid, &status, 0) != pid)
+        return 0;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int p8_no_live_entry_at(SIZE_T first)
+{
+    for (ULONG i = 0u; i < A.ApertureMappingCount; i++)
+        if (A.ApertureMappings[i].InUse && !A.ApertureMappings[i].Dummy && A.ApertureMappings[i].OffsetInPages == first)
+            return 0;
+    return 1;
+}
+
+static int p8_unmap_destroyed_allocation_body(void)
+{
+    LONG before = A.PagingUnmapHandleMismatches;
+    NTSTATUS s = vidmm_unmap(&dev, p8_freed_allocation, 20300, 4);
+    return NT_SUCCESS(s) && p8_no_live_entry_at(20300) && A.PagingUnmapHandleMismatches > before;
+}
+
+static void p8_unmap_destroyed_allocation_no_read(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PFN_NUMBER pfns[4];
+    NTSTATUS s;
+    int ok, held;
+
+    begin("C", "p8_unmap_destroyed_allocation_no_read");
+    ok = v_tables(x, y);
+    p8_freed_allocation = (HANDLE)malloc(64);
+    model.heap_handle[model.heap_handles++] = p8_freed_allocation;
+    model_add_allocation(p8_freed_allocation);
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = backing_pfn(0x1309, i);
+    s = vidmm_map(&dev, p8_freed_allocation, 20300, 4, 0, pfns);
+    p8_destroy_note(p8_freed_allocation);
+    p8_free(p8_freed_allocation);
+    free(p8_freed_allocation);                                /* the allocation's memory freed */
+    held = p8_in_child(p8_unmap_destroyed_allocation_body);
+    CHECK(ok && s == 0 && held,
+          "an UNMAP naming a destroyed allocation never reads through its freed handle: it succeeds, unmaps the "
+          "range and counts the mismatch (tables %d, map 0x%08x)", ok, s);
+}
+
+static int p8_unmap_destroyed_device_body(void)
+{
+    NTSTATUS s = vidmm_unmap(p8_freed_device, (HANDLE)0x1308, 20300, 4);
+    return NT_SUCCESS(s) && p8_no_live_entry_at(20300);
+}
+
+static void p8_unmap_destroyed_device_no_read(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308;
+    PAGXW_DEVICE device;
+    NTSTATUS s;
+    int ok, held;
+
+    begin("C", "p8_unmap_destroyed_device_no_read");
+    ok = v_tables(x, y);
+    device = (PAGXW_DEVICE)calloc(1, sizeof(*device));
+    device->Magic = AGXW_DEVICE_MAGIC;
+    device->Adapter = &A;
+    device->KmdProcess = &proc;
+    p8_freed_device = device;
+    model_add_allocation(w);
+    s = vidmm_map(device, w, 20300, 4, 0, NULL);
+    free(device);                                             /* the device destroyed */
+    held = p8_in_child(p8_unmap_destroyed_device_body);
+    CHECK(ok && s == 0 && held,
+          "an UNMAP naming a destroyed device never reads through its freed handle: it succeeds and unmaps the "
+          "range (tables %d, map 0x%08x)", ok, s);
+}
+
 static void p8_unmap_handle_cases(void)
 {
+    p8_unmap_destroyed_allocation_no_read();
+    p8_unmap_destroyed_device_no_read();
     p8_unmap_handle_case("p8_unmap_freed_handle", 0);
     p8_unmap_handle_case("p8_unmap_null_handle", 1);
     p8_unmap_handle_case("p8_unmap_other_allocation_handle", 2);

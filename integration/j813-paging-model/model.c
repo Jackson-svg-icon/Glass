@@ -15,6 +15,11 @@ static struct {
     HANDLE allocation[MODEL_ALLOCATIONS];   /* allocations the kernel knows */
     uint64_t stamp[MODEL_ALLOCATIONS];      /* part 8: each one's CreateGeneration */
     uint64_t next_stamp;
+    /* Part 8 (the coordinator's P2 addition): handles that are real heap
+     * blocks, read through as the real code reads an allocation (its Magic),
+     * so a read after the block is freed is caught (AddressSanitizer). */
+    HANDLE heap_handle[16];
+    unsigned heap_handles;
     BOOLEAN busy[MODEL_ALLOCATIONS];        /* owner busy: the GPU as user */
     /* the kernel's own CPU writer of an allocation's pages: active, honours
      * the revoked mark, the mark; writes it made after an unmap returned */
@@ -126,11 +131,23 @@ static void model_add_allocation(HANDLE h)
 }
 
 /* Memory.c (part 8, point 2(a)): the allocation's stamp, its CreateGeneration;
- * 0 for a handle the kernel does not know. */
+ * 0 for a handle the kernel does not know. The real one resolves the handle
+ * by reading through it (AgxwAllocationFromDriverHandle reads Magic and
+ * Adapter): for a heap handle the model reads the block too. */
+static int model_heap_handle(HANDLE h)
+{
+    for (unsigned i = 0; i < model.heap_handles; i++)
+        if (model.heap_handle[i] == h) return 1;
+    return 0;
+}
+
 uint64_t AgxwAllocationStampLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {
-    int i = model_allocation_index(Allocation);
+    int i;
     (void)Adapter;
+    if (Allocation != NULL && model_heap_handle(Allocation))
+        (void)*(volatile const uint32_t *)Allocation;
+    i = model_allocation_index(Allocation);
     return i >= 0 ? model.stamp[i] : 0u;
 }
 

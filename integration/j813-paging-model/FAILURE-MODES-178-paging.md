@@ -261,3 +261,21 @@ The coordinator's ruling (verbatim, in part): "Part (b), the purge at destroy, c
 - P2''. Since P1's ruling a dead allocation's entry stays live, and its handle may name a new allocation at the recycled address. The UNMAP's per-entry owner checks (busy owner, CPU users) must ask only an entry's live allocation, matched by stamp, never the new allocation its handle names. Otherwise an UNMAP of the range waits on unrelated GPU work and, past the bound, takes the GPU off. Case p8_unmap_dead_entry_recycled_busy.
 - AgxwApertureUnmapDestroyedAllocationLocked and its cases stay in the tree, not called. The purge goes on boot 2's list, "with P1 settled".
 - Left as in boots 164 to 166: a MAP that VidMm sends over a range a dead entry still holds is an overlap that is not a replay, so it is refused. It needs VidMm to destroy without unmapping, which the new counter will show (AgxwP8DestroyedMappedEntries, expected 0).
+
+## The coordinator's P2 addition: the UNMAP reads through neither freed handle
+
+Verbatim: "the UNMAP fix dereferences neither a freed allocation nor a freed device handle; hDevice is treated like hAllocation (resolved by lookup, never by reading through the pointer), with a case for a destroyed device."
+
+- P2a. At ed4708b8 the UNMAP still read through both handles.
+  - AgxwAllocationStampLocked resolves the allocation by AgxwAllocationFromDriverHandle, which reads Magic and Adapter.
+  - AgxwPagingOwnersValidLocked reads the device's Magic and Adapter.
+  - Its owner checks resolved a dead entry's handle the same way (AgxwMappingLiveOwnerLocked).
+  - For a destroyed allocation or device, each of these is a read of freed pool.
+- Wanted:
+  - the UNMAP's allocation handle and every entry's handle are resolved by lookup in the adapter's live allocation list (AllocationList, under DeviceLock), comparing values and reading only live list nodes;
+  - its device handle is never read through.
+  - There is no device list: UserDevices covers only devices with a VM, and system devices never enter it (AppleAgxWddmDevice.c:200-216). So hDevice is compared by value only, against the live entries the UNMAP takes over. Smallest list proposed (Device.c, not this change): a link in AGXW_DEVICE and an adapter list head, linked in AgxwCreateDevice and unlinked in AgxwDestroyDevice under DeviceLock, with a lookup by value.
+- Cases, each with the handle a real heap block that is freed, the UNMAP run in a child process so AddressSanitizer catches a read:
+  - p8_unmap_destroyed_allocation_no_read: success, the range unmapped, the mismatch counted;
+  - p8_unmap_destroyed_device_no_read: success, the range unmapped. A destroyed device named for its own range has the value the entry recorded, so it cannot be told from a live one without the device list, and is not counted.
+- The stamp counter is left as it is. Counting only a different nonzero stamp, once per op, is more than two lines, because the piece plan and the markings call the match once per piece. T4b prints AgxwP8LedgerStampMismatch without judging it.
