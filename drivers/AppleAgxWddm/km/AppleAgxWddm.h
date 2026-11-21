@@ -4976,7 +4976,12 @@ VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter);
 extern PDRIVER_OBJECT AgxwDriverObject;
 /* StartDevice, after AgxwG17BootSession reached RUNNING; PASSIVE. Installs the
  * G17 VM and context backends, the 42-bit root geometry, the allocation
- * transaction pool, and writes the first journal entry. */
+ * transaction pool, and writes the first journal entry. On the J813 unified
+ * adapter a present AgxwG17ReserveVa of 0 makes it refuse, closed, with this
+ * status and a START RESERVATION line: the memory model's rule that the GPU
+ * walks no system process's tables rests on the job open's reservation check,
+ * which that value would turn off (MEMORY-MODEL.md). */
+#define AGXW_G17_RESERVE_VA_OFF_REFUSED STATUS_INVALID_PARAMETER_MIX
 NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter);
 /* DDI journal: any IRQL <= DISPATCH; persisted at PASSIVE (directly when
  * APCs are enabled, otherwise through a work item). */

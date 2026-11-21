@@ -1345,6 +1345,35 @@ static int32_t AgxwG17rQueueDestroy(void *Context, uint32_t ContextId, uint64_t 
 
 /* ---- Start -------------------------------------------------------------------------- */
 
+/* The memory model's rule (MEMORY-MODEL.md): the GPU walks no system
+ * process's tables. It rests on the job open's reservation check
+ * (RequireReservation: a job opens only for a process whose driver-range
+ * reservation succeeded, and system processes never get one, Process.c), and
+ * the operator's AgxwG17ReserveVa=0 would turn that check off. On the J813
+ * unified adapter the start refuses a present 0, closed: journalled as START
+ * RESERVATION, status AGXW_G17_RESERVE_VA_OFF_REFUSED, where 0, detail 0 (the
+ * value), the check left on. Absent (or not a DWORD) or nonzero: the check on.
+ * The render-only start keeps the switch as it was; the legacy backend never
+ * reads it. PASSIVE, no lock held; St is published and its journal is live. */
+static NTSTATUS AgxwG17rStartReserveVa(AGXW_G17R_STATE *St, DEVICE_OBJECT *DriverKeyDevice)
+{
+    ULONG value = 1u;
+
+    St->RequireReservation = TRUE;
+    if (!AgxwReadDriverKeyDword(DriverKeyDevice, L"AgxwG17ReserveVa", &value) || value != 0u)
+        return STATUS_SUCCESS;
+    if (AgxwIsJ813UnifiedOwner(St->Adapter))
+    {
+        AgxwG17rRecord(St, AGXW_G17_DDI_START, AGXW_G17_REASON_RESERVATION,
+                       AGXW_G17_RESERVE_VA_OFF_REFUSED, 0, 0);
+        return AGXW_G17_RESERVE_VA_OFF_REFUSED;
+    }
+    /* Operator opt-out only: then the paging guard and the per-submit object
+     * check are the sole protection of the driver range. */
+    St->RequireReservation = FALSE;
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
 {
@@ -1383,10 +1412,8 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleServiceMs",
                                    &value))
             st->IdleServiceMs = value > 1000u ? 1000u : value;
-        /* Operator opt-out only: then the paging guard and the per-submit
-         * object check are the sole protection of the driver range. */
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17ReserveVa", &value))
-            st->RequireReservation = value != 0u;
+        /* AgxwG17ReserveVa is read once the journal can record a refusal
+         * (AgxwG17rStartReserveVa, below). */
         /* 0.19.18.0 L2: refused command bytes are persisted only on opt-in. */
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                    AGXW_G17_REFUSAL_PAYLOAD_VALUE_NAME, &value))
@@ -1411,6 +1438,9 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     KeMemoryBarrier();
     *slot = st; /* retained until reboot, like the session */
 
+    status = AgxwG17rStartReserveVa(st, Adapter->PhysicalDeviceObject);
+    if (!NT_SUCCESS(status))
+        return status;
     status = AgxwG17InitializeAllocationState(Adapter);
     if (!NT_SUCCESS(status))
     {

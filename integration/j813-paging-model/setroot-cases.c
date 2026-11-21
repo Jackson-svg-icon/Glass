@@ -27,6 +27,8 @@
  * Output: "PASS|FAIL S <case>: <what>" lines, "SETROOT END" last.
  */
 
+#include <wchar.h>
+
 /* Bug 4's codes (km/AppleAgxWddm.h). Against a tree from before the fix
  * (run.py --tree), the values the fix gives them, and the cases FAIL. */
 #ifndef AGXW_SET_ROOT_MARK_ENTRY_COUNT
@@ -40,6 +42,13 @@
 #endif
 #ifndef AGXW_G17_SET_ROOT_SLOT_TAKEN
 #define AGXW_G17_SET_ROOT_SLOT_TAKEN STATUS_CONFLICTING_ADDRESSES
+#endif
+/* Rule V: the start's refusal of AgxwG17ReserveVa=0 on the unified adapter. */
+#ifndef STATUS_INVALID_PARAMETER_MIX
+#define STATUS_INVALID_PARAMETER_MIX ((NTSTATUS)0xC0000030L)
+#endif
+#ifndef AGXW_G17_RESERVE_VA_OFF_REFUSED
+#define AGXW_G17_RESERVE_VA_OFF_REFUSED STATUS_INVALID_PARAMETER_MIX
 #endif
 
 /* ---- stand-ins for what the copied G17Render.c functions read ---------- */
@@ -62,6 +71,8 @@ typedef struct _AGXW_G17R_VM {
 
 typedef struct _AGXW_G17R_STATE {
     ULONG Magic;
+    PAGXW_ADAPTER Adapter;
+    BOOLEAN RequireReservation;   /* the job open's reservation check */
     struct agxw_g17_boot *Boot;
     AGXW_G17R_VM Vm[AGXW_VM_CONTEXT_COUNT];
     volatile LONG Lost;
@@ -145,6 +156,37 @@ uint64_t agxw_g17_ddi_binds_dropped_detail(uint64_t va, uint32_t detail, uint32_
     return (va & UINT64_C(0x3ffffffffff)) | (model_saturate(detail, 8) << 42) |
            (model_saturate(operation, 6) << 50) | ((uint64_t)(flags & 0xfu) << 56) |
            (model_saturate(level, 2) << 60);
+}
+
+/* Rule V's stand-ins: the driver key's DWORD reader (AppleAgxWddm.h; a value
+ * present or absent; an absent read still writes 0 into its output, so only
+ * its answer says absent) and the unified-owner predicate (the header's
+ * AgxwIsJ813UnifiedOwner: FULL start mode, the J813 inventory admitted, the
+ * J813 profile; true by then on the unified start, AppleAgxWddm.c). */
+typedef struct _DEVICE_OBJECT DEVICE_OBJECT;
+typedef const wchar_t *PCWSTR;
+static struct {
+    BOOLEAN present;
+    ULONG value;
+    unsigned reads, reserve_va_reads;
+    BOOLEAN unified;
+} sr_reg;
+BOOLEAN AgxwReadDriverKeyDword(DEVICE_OBJECT *PhysicalDeviceObject, PCWSTR Name, ULONG *Value)
+{
+    (void)PhysicalDeviceObject;
+    sr_reg.reads++;
+    if (wcscmp(Name, L"AgxwG17ReserveVa") != 0) {
+        *Value = 0u;
+        return FALSE;
+    }
+    sr_reg.reserve_va_reads++;
+    *Value = sr_reg.present ? sr_reg.value : 0u;
+    return sr_reg.present;
+}
+static BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    (void)Adapter;
+    return sr_reg.unified;
 }
 
 #include "gen-g17render.c"
@@ -543,6 +585,72 @@ static void s_adapter_broken(void)
     }
 }
 
+/* ---- v1-v4: AgxwG17ReserveVa at the G17 start (rule V) ----------------- */
+
+/* The START RESERVATION lines journalled, and the last one's status. */
+static unsigned sr_reserve_lines(LONG *status)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < sr_lines && i < SR_LINES; i++)
+        if (sr_journal[i].ddi == AGXW_G17_DDI_START && sr_journal[i].reason == AGXW_G17_REASON_RESERVATION) {
+            n++;
+            if (status) *status = sr_journal[i].status;
+        }
+    return n;
+}
+
+static void s_reserve_va(void)
+{
+    static const struct {
+        const char *name;
+        BOOLEAN unified, g14, present;
+        ULONG value;
+        BOOLEAN refused, require;
+    } v[] = {
+        {"v1_reserve_va_zero_unified_refused", TRUE, FALSE, TRUE, 0u, TRUE, TRUE},
+        {"v2_reserve_va_absent_unified_starts", TRUE, FALSE, FALSE, 0u, FALSE, TRUE},
+        {"v3_reserve_va_one_unified_starts", TRUE, FALSE, TRUE, 1u, FALSE, TRUE},
+        {"v3b_reserve_va_seven_unified_starts", TRUE, FALSE, TRUE, 7u, FALSE, TRUE},
+        {"v4_reserve_va_zero_render_only_kept", FALSE, FALSE, TRUE, 0u, FALSE, FALSE},
+        {"v4b_reserve_va_zero_legacy_kept", FALSE, TRUE, TRUE, 0u, FALSE, FALSE},
+    };
+
+    for (unsigned k = 0; k < sizeof(v) / sizeof(v[0]); k++) {
+        NTSTATUS st = STATUS_PENDING;
+        LONG line_status = 0;
+        unsigned lines;
+
+        begin("V", v[k].name);
+        sr_world(0u);
+        model.g14 = v[k].g14;
+        memset(&sr_reg, 0, sizeof(sr_reg));
+        sr_reg.unified = v[k].unified;
+        sr_reg.present = v[k].present;
+        sr_reg.value = v[k].value;
+        sr_st.Adapter = &A;
+        sr_st.RequireReservation = !v[k].require;     /* the opposite of what is wanted */
+#ifdef HARNESS_HAS_AgxwG17rStartReserveVa
+        st = AgxwG17rStartReserveVa(&sr_st, NULL);
+        const int has = 1;
+        const char *absent = "";
+#else
+        const int has = 0;
+        const char *absent = "; this tree has no start check for AgxwG17ReserveVa";
+#endif
+        lines = sr_reserve_lines(&line_status);
+        CHECK(has && (v[k].refused ? st == AGXW_G17_RESERVE_VA_OFF_REFUSED : st == STATUS_SUCCESS) &&
+            sr_st.RequireReservation == v[k].require && sr_reg.reserve_va_reads == 1u &&
+            lines == (v[k].refused ? 1u : 0u) &&
+            (!v[k].refused || line_status == (LONG)AGXW_G17_RESERVE_VA_OFF_REFUSED),
+          "%s, AgxwG17ReserveVa %s%lu: the start %s (0x%08x), the job open's reservation check %s (%u), "
+          "%u START RESERVATION line%s (status 0x%08lx), the value read once by its name (%u)%s",
+          v[k].unified ? "unified" : v[k].g14 ? "legacy (G14)" : "render-only", v[k].present ? "" : "absent, ",
+          (unsigned long)v[k].value, v[k].refused ? "refuses, closed" : "goes on", st,
+          v[k].require ? "on" : "off as before", sr_st.RequireReservation, lines, lines == 1u ? "" : "s",
+          (unsigned long)(ULONG)line_status, sr_reg.reserve_va_reads, absent);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -550,6 +658,7 @@ int main(void)
     s_entry_count();
     s_backend();
     s_adapter_broken();
+    s_reserve_va();
     printf("SETROOT END failures=%u\n", fails);
     return 0;
 }

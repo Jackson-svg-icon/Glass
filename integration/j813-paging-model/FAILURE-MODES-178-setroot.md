@@ -83,3 +83,25 @@ The program compiles the paging program's code (the real Paging.c and Process.c 
 - s6 backend NOT_READY: S13-S15, S19-S22.
 - s7 PUBLISH_FAILED, the slot taken: S13, S14, S16, S19-S22.
 - s8 the adapter's own state broken: the session lost, the session unusable at a first publication, the VM not in the table: S17, S18, S26.
+
+## V. AgxwG17ReserveVa=0 refused on the G17 unified adapter
+
+Written 2026-11-21 15:00 EST, before the cases v1-v4 and the code. The coordinator's ruling: the rule the model rests on, "the GPU walks no system process's tables", must not hang on an operator's registry value. Today it rests on the job open's reservation check (G17Render.c, `RequireReservation`: a job opens only for a process whose driver-range reservation succeeded; system processes never get one, Process.c), and `AgxwG17ReserveVa=0` turns that check off. On the J813 unified adapter the start refuses a present 0, closed and journalled. Absent or nonzero is unchanged, and so are the render-only G17 start mode and the legacy backend.
+
+- V1. A present 0 on a unified adapter still starts with the check off (today), so a system process's job can open and the GPU walk its tables.
+- V2. The refusal is not closed: a line is journalled but the start goes on, or the start returns success.
+- V3. The refusal is not distinguishable at the end-of-boot read: there is no journal line, or the status is shared with another start failure. STATUS_DEVICE_CONFIGURATION_ERROR, for example, is already the root-bits failure of the same function.
+- V4. The journal line is lost: it is recorded before the journal is initialized or before the render state is published, so the flush finds no state, or it is recorded where the flush is deferred and never written.
+- V5. An absent value or a nonzero value is refused: an adapter that does not start for no reason.
+- V6. The value read is stale. The existing block reuses one variable across its reads (AgxwG17IdleServiceMs is read first), so an absent AgxwG17ReserveVa could be taken as present, or a failed read as 0.
+- V7. The render-only G17 start mode, or the legacy backend, refuses a 0 or changes its meaning. The ruling keeps them as they are; the legacy backend never reads the value (desk: it has one reader, the G17 start).
+- V8. The guard is weakened on the refusal path: `RequireReservation` is left FALSE in the render state, which is retained until reboot.
+- V9. The refusal comes after hardware the start cannot leave safely. `AgxwG17RenderInitialize` runs after the firmware boot (AppleAgxWddm.c:1489), so the refusal takes the same failure path as its other failures (AgxwJ813StartFailedAfterArm, firmware retained). Refusing before the boot would need AppleAgxWddm.c, which is not this worker's file (desk).
+- V10. A value that is not a DWORD: the reader answers FALSE, which means absent, so the check stays on (desk).
+
+Cases (the setroot program, rule V). The start's check is copied by name from G17Render.c and run against stand-ins of the driver-key reader and of the unified-owner predicate:
+
+- v1 unified, present 0: refused with AGXW_G17_RESERVE_VA_OFF_REFUSED, a START RESERVATION line carrying that status, the check left on, the value read by its name (V1-V4, V8).
+- v2 unified, absent: starts, the check on, no line. The stand-in reader writes 0 into its output even when it answers absent, so a check that reads the output without the answer refuses (V5, V6).
+- v3 unified, present 1 and 7: start, the check on, no line (V5).
+- v4 not unified (the render-only start, and the G14 flag set), present 0: starts with the check off, as before, no line (V7).
