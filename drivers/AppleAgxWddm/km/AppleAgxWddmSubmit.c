@@ -8184,6 +8184,26 @@ static NTSTATUS AgxwSubmitSyncAllInputsForGpuLocked(
     return status;
 }
 
+/* DeviceLock held: the adapter-state refusals of the submit path, a poisoned
+ * adapter and the stop gate (taken out of AgxwSubmitCommandVirtualInner
+ * unchanged, so the fence model runs them; FAILURE-MODES-178-fence.md F24). */
+static NTSTATUS AgxwSubmitAdapterAdmitsLocked(PAGXW_ADAPTER adapter)
+{
+    if (InterlockedCompareExchange(&adapter->PagingPoisoned, 0, 0) != 0)
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    if (InterlockedCompareExchange(
+            &adapter->CompletionPoisoned, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &adapter->MailboxPoisoned, 0, 0) != 0)
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    if (adapter->Stopping || !adapter->Started ||
+        !adapter->HardwarePrepared || !adapter->FirmwareBooted ||
+        (!adapter->ResourceContractValid && !AgxwUsesG17Backend(adapter)) ||
+        !adapter->ContextBackendInstalled)
+        return STATUS_DEVICE_NOT_READY;
+    return STATUS_SUCCESS;
+}
+
 /*
  * The real DDI body.  Reached only through AgxwSubmitCommandVirtual below,
  * which holds the drain gate for its entire duration.
@@ -8393,24 +8413,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         adapter, &perf_scope, AGXW_SUBMIT_PERF_PHASE_PREFLIGHT_PLAN);
     perf_lock_held = perf_scope.active != 0u ? TRUE : FALSE;
     diag_stage = 6;
-    if (InterlockedCompareExchange(&adapter->PagingPoisoned, 0, 0) != 0) {
-        status = STATUS_DEVICE_HARDWARE_ERROR;
+    status = AgxwSubmitAdapterAdmitsLocked(adapter);
+    if (!NT_SUCCESS(status))
         goto unlock;
-    }
-    if (InterlockedCompareExchange(
-            &adapter->CompletionPoisoned, 0, 0) != 0 ||
-        InterlockedCompareExchange(
-            &adapter->MailboxPoisoned, 0, 0) != 0) {
-        status = STATUS_DEVICE_HARDWARE_ERROR;
-        goto unlock;
-    }
-    if (adapter->Stopping || !adapter->Started ||
-        !adapter->HardwarePrepared || !adapter->FirmwareBooted ||
-        (!adapter->ResourceContractValid && !AgxwUsesG17Backend(adapter)) ||
-        !adapter->ContextBackendInstalled) {
-        status = STATUS_DEVICE_NOT_READY;
-        goto unlock;
-    }
     if (AgxwUsesG17Backend(adapter)) {
         /* J813 G17 render-only adapter: none of the G14 stages below apply. */
         BOOLEAN arm_poll = FALSE;
@@ -9568,6 +9573,24 @@ static NTSTATUS AgxwSubmitCommandVirtualAdmitted(
     return status;
 }
 
+/* 178-fence (FAILURE-MODES-178-fence.md): the DDI's one answer, at every
+ * exit below. Microsoft's page for DxgkDdiSubmitCommandVirtual allows
+ * STATUS_SUCCESS and STATUS_INVALID_PARAMETER only; any other value is a
+ * bugcheck. For the refusal the OS counts the SubmissionFenceId completed
+ * after every earlier packet, and the driver's notion follows it
+ * (AgxwCompletionRefuseFence), whichever exit refused: the lift off, a
+ * marked process, a poisoned adapter, the stop gate, the TDR drain gate, a
+ * held record not queued, or any other. */
+static NTSTATUS AgxwSubmitVirtualAnswer(
+    PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    LONG64 Predecessor, NTSTATUS Status)
+{
+    if (Status == STATUS_SUCCESS)
+        return STATUS_SUCCESS;
+    AgxwCompletionRefuseFence(Adapter, Submit->SubmissionFenceId, Predecessor);
+    return STATUS_INVALID_PARAMETER;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwSubmitCommandVirtual(
     CONST HANDLE hAdapter,
@@ -9577,10 +9600,14 @@ NTSTATUS AgxwSubmitCommandVirtual(
     DXGKARG_SUBMITCOMMANDVIRTUAL normalized_submit;
     const DXGKARG_SUBMITCOMMANDVIRTUAL *submit = pSubmitCommand;
     ULONG admission_epoch;
+    LONG64 predecessor;
     NTSTATUS status;
 
     if (adapter == NULL || pSubmitCommand == NULL)
         return STATUS_INVALID_PARAMETER;
+    /* 178-fence: the fence's predecessor, taken before any exit. */
+    predecessor = AgxwCompletionNoteSubmitFence(
+        adapter, pSubmitCommand->SubmissionFenceId);
     /* DxgkDdiSubmitCommandVirtual accepts only success or invalid parameter.
      * A TDR closes the drain gate before dxgkrnl stops every racing submit;
      * reject that unaccepted packet through the DDI's ordered error path. */
@@ -9592,7 +9619,8 @@ NTSTATUS AgxwSubmitCommandVirtual(
             AgxwG17RenderJournalPresentDrainRefused(
                 adapter, (ULONG)pSubmitCommand->Flags.Value,
                 (ULONG)pSubmitCommand->SubmissionFenceId);
-        return STATUS_INVALID_PARAMETER;
+        return AgxwSubmitVirtualAnswer(
+            adapter, pSubmitCommand, predecessor, STATUS_INVALID_PARAMETER);
     }
     if (agxw_submit_resubmission_requires_execution(
             pSubmitCommand->Flags.Paging ? true : false,
@@ -9626,12 +9654,14 @@ NTSTATUS AgxwSubmitCommandVirtual(
         }
         AgxwSubmitPreemptAdmissionReleaseNoWake(adapter);
         AgxwSubmitDrainGateRelease(adapter);
-        return status;
+        return AgxwSubmitVirtualAnswer(
+            adapter, pSubmitCommand, predecessor, status);
     }
 
     status = AgxwSubmitCommandVirtualAdmitted(
         adapter, submit, admission_epoch);
     AgxwSubmitPreemptAdmissionRelease(adapter);
     AgxwSubmitDrainGateRelease(adapter);
-    return status;
+    return AgxwSubmitVirtualAnswer(
+        adapter, pSubmitCommand, predecessor, status);
 }

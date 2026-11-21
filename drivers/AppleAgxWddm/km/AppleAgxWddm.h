@@ -1018,6 +1018,30 @@ _Static_assert(sizeof(struct agxw_set_address_trace) == 92u,
  * this driver has ever sustained (measured peak ~45 submits/s). */
 #define AGXW_SUBMIT_LATENCY_SLOTS 256u
 
+/* 178-fence (integration/j813-paging-model/FAILURE-MODES-178-fence.md): a
+ * refused DxgkDdiSubmitCommandVirtual's fence counts as completed in order.
+ * One slot per refused fence still waiting for an earlier fence: each is a
+ * different device, since the OS fails every later call on a device in
+ * error. SubmitNewestFence's valid bit. The DDI journal's statuses under
+ * AGXW_G17_REASON_FENCE_REFUSED (outside enum agxw_g17_fence_refusal's 1-4):
+ * on SUBMIT, a refusal, where = refusals so far, detail = predecessor << 32 |
+ * fence (QUEUED: it waits in a slot; REPEATED: refused again, or already at
+ * or below LastCompletedFence; OVERFLOW: no free slot, a newer terminal
+ * covers it); on NOTIFY, COMPLETED, where = refused fences a newer terminal
+ * covered, detail = refused fences counted completed << 32 | the newest of
+ * them; on NOTIFY, SILENCED, a terminal for a refused fence still waiting
+ * was not sent (F25), detail = silenced so far << 32 | fence. The first
+ * AGXW_REFUSED_FENCE_JOURNAL_FIRST of each kind are journalled, then powers
+ * of two. */
+#define AGXW_REFUSED_FENCE_SLOTS 32u
+#define AGXW_SUBMIT_FENCE_VALID ((LONG64)1 << 32)
+#define AGXW_REFUSED_FENCE_JOURNAL_QUEUED 0x10
+#define AGXW_REFUSED_FENCE_JOURNAL_COMPLETED 0x11
+#define AGXW_REFUSED_FENCE_JOURNAL_REPEATED 0x12
+#define AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW 0x13
+#define AGXW_REFUSED_FENCE_JOURNAL_SILENCED 0x14
+#define AGXW_REFUSED_FENCE_JOURNAL_FIRST 16u
+
 typedef struct _AGXW_ADAPTER {
     /* --- dxgkrnl linkage --- */
     DEVICE_OBJECT *PhysicalDeviceObject;
@@ -3972,6 +3996,29 @@ typedef struct _AGXW_ADAPTER {
      * VIRTUAL_FILL (VaDiagOpOtherCount keeps every other unexpected code). */
     volatile LONG VaDiagOpVirtualTransferCount;
     volatile LONG VaDiagOpVirtualFillCount;
+    /* 178-fence, appended after part 8 at the merge (FAILURE-MODES-178-fence.md): refused fences
+     * counted completed by the rule (the driver's notion moved to them). */
+    volatile LONG RefusedFenceCompleted;
+    /* The newest fence that entered a submit DDI, with
+     * AGXW_SUBMIT_FENCE_VALID; a refused fence's predecessor is its value
+     * before that fence entered (AgxwCompletionNoteSubmitFence). */
+    volatile LONG64 SubmitNewestFence;
+    /* Refused fences waiting for their predecessor: fence << 32 | the
+     * distance back to the predecessor; 0 is free. Claimed and cleared only
+     * by interlocked compare-exchange; LastCompletedFence moves to them only
+     * inside a DxgkCbSynchronizeExecution routine (Completion.c). */
+    volatile LONG64 RefusedFences[AGXW_REFUSED_FENCE_SLOTS];
+    /* Refused submits seen; refused fences a newer terminal covered first;
+     * refused again (or already at or below the notion); refused with no
+     * free slot; the newest fence counted completed by the rule. */
+    volatile LONG RefusedFenceSeen;
+    volatile LONG RefusedFenceCovered;
+    volatile LONG RefusedFenceRepeated;
+    volatile LONG RefusedFenceOverflow;
+    volatile LONG RefusedFenceLast;
+    /* Terminals for a refused fence still waiting, silenced at the completion
+     * boundary (F25). */
+    volatile LONG RefusedFenceLateSilenced;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4342,9 +4389,16 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba78 for part 8's backing-write counters (appended);
  * -> 0x5ba88 for part 8's paging frame windows (appended);
  * -> 0x5bac0 for part 8's UPDATE one-exit counters (appended);
- * -> 0x5bac8 for part 8's VIRTUAL census (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bac8u,
+ * -> 0x5bac8 for part 8's VIRTUAL census (appended);
+ * -> 0x5bbe8 for 178-fence's refused-fence slots and counters (appended after part 8 at the merge:
+ *    RefusedFenceCompleted takes the tail padding at 0x5bac4, the 64-bit SubmitNewestFence and the
+ *    slots start 8-aligned at 0x5bac8). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bbe8u,
                "AGXW_ADAPTER crash snapshot size");
+/* ARM64 64-bit interlocked operations need natural alignment. */
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
+                   (FIELD_OFFSET(AGXW_ADAPTER, RefusedFences) & 7u) == 0u,
+               "AGXW_ADAPTER refused-fence slots offset and alignment");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
     "AGXW_ADAPTER compute executable failure offset");
@@ -6349,6 +6403,24 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
     _Inout_ PAGXW_ADAPTER Adapter,
     UINT SubmissionFenceId,
     BOOLEAN Fault);
+/* 178-fence (FAILURE-MODES-178-fence.md). At the entry of both submit DDIs:
+ * records the fence as the newest that entered and returns the value before
+ * it (the fence's predecessor, with AGXW_SUBMIT_FENCE_VALID). */
+LONG64 AgxwCompletionNoteSubmitFence(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT SubmissionFenceId);
+/* DxgkDdiSubmitCommandVirtual answered STATUS_INVALID_PARAMETER: the fence
+ * counts as completed once LastCompletedFence reaches Predecessor (the
+ * AgxwCompletionNoteSubmitFence value). Never reported as DMA_COMPLETED.
+ * PASSIVE, no lock held; never calls into dxgkrnl. */
+VOID AgxwCompletionRefuseFence(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT SubmissionFenceId,
+    _In_ LONG64 Predecessor);
+/* PASSIVE: moves LastCompletedFence to every due refused fence inside the
+ * synchronized boundary. TRUE when due work is left (the boundary was busy;
+ * the deferred timer is re-armed). */
+BOOLEAN AgxwCompletionDrainRefusedFences(_Inout_ PAGXW_ADAPTER Adapter);
 /* PASSIVE_LEVEL, DeviceLock held. Legal only after either verified ASC STOP or
  * a fresh fw_status.halted observation, plus mailbox quiescence. TDR/dxgkrnl
  * owns and discards the old scheduler fence state.  A PnP stop passes FALSE

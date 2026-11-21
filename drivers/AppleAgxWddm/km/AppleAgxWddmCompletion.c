@@ -11,6 +11,7 @@
 #include "AppleAgxWddm.h"
 
 #include "agx_publication_coordinator.h"
+#include "agxw_g17_boot.h"
 #include "agxw_scheduler_notification.h"
 
 /* KeSetTimer's relative DueTime unit is 100ns, so one millisecond is 10000.
@@ -54,7 +55,17 @@ typedef struct _AGXW_SCHEDULER_NOTIFY_CONTEXT {
     BOOLEAN PreemptFence;
     BOOLEAN Notified;
     BOOLEAN Subsumed;
+    /* 178-fence: refused fences the routine counted completed; the terminal
+     * was for a refused fence and was silenced (F25). */
+    ULONG RefusedCompleted;
+    BOOLEAN RefusedSilenced;
 } AGXW_SCHEDULER_NOTIFY_CONTEXT, *PAGXW_SCHEDULER_NOTIFY_CONTEXT;
+
+/* 178-fence: AgxwCompletionSynchronizedRefused's context. */
+typedef struct _AGXW_REFUSED_FENCE_DRAIN_CONTEXT {
+    PAGXW_ADAPTER Adapter;
+    ULONG Completed;
+} AGXW_REFUSED_FENCE_DRAIN_CONTEXT, *PAGXW_REFUSED_FENCE_DRAIN_CONTEXT;
 
 typedef struct _AGXW_PREEMPT_TAIL_CONTEXT {
     PAGXW_ADAPTER Adapter;
@@ -124,6 +135,213 @@ static BOOLEAN AgxwFenceIdIsNewer(UINT Candidate, UINT Completed)
      * half the sequence space outstanding, so signed modular comparison is
      * unambiguous and also handles UINT_MAX -> 0. */
     return (LONG)(Candidate - Completed) > 0;
+}
+
+/* 178-fence (integration/j813-paging-model/FAILURE-MODES-178-fence.md): a
+ * refused DxgkDdiSubmitCommandVirtual's fence.
+ *
+ * Microsoft's page for that DDI: when it answers STATUS_INVALID_PARAMETER,
+ * the OS itself counts the SubmissionFenceId completed once every earlier
+ * packet on the hardware has finished, and the driver's own last completed
+ * fence is to be updated to it at that point. So the fence is never
+ * reported as DMA_COMPLETED: no DMA buffer of it ran, and reporting a fence
+ * VidSch no longer expects is 0x119/1 (FAILURE-MODEL.md A8). Only the
+ * driver's notion, LastCompletedFence, moves to it. That is what
+ * QueryCurrentFence answers and what a DMA_PREEMPTED carries. It moves in
+ * order, monotonically, inside the DxgkCbSynchronizeExecution routine that
+ * writes every terminal.
+ *
+ * A slot holds fence << 32 | the distance back to its predecessor: the
+ * newest fence that entered a submit DDI before it. The fence is due once
+ * LastCompletedFence has reached that predecessor. Every older fence entered
+ * before the predecessor did, so a due fence is never ahead of a fence the
+ * driver still has to report. A distance is never 0, so 0 is a free slot. */
+static BOOLEAN AgxwRefusedFenceSlotDecode(
+    LONG64 Slot, PUINT Fence, PUINT Predecessor)
+{
+    UINT distance = (UINT)(ULONG64)Slot;
+
+    *Fence = (UINT)((ULONG64)Slot >> 32);
+    *Predecessor = *Fence - distance;
+    return distance != 0u;
+}
+
+/* The newest fence reachable from Completed through due refused fences: one
+ * becomes due when the notion reaches its predecessor, which may itself be
+ * a refused fence. Reads the slots only; any IRQL. */
+static UINT AgxwCompletionRefusedFenceReach(
+    PAGXW_ADAPTER Adapter, UINT Completed)
+{
+    UINT newest = Completed;
+    ULONG pass;
+    ULONG i;
+
+    for (pass = 0u; pass < AGXW_REFUSED_FENCE_SLOTS; pass++) {
+        BOOLEAN moved = FALSE;
+
+        for (i = 0u; i < AGXW_REFUSED_FENCE_SLOTS; i++) {
+            UINT fence;
+            UINT predecessor;
+
+            if (!AgxwRefusedFenceSlotDecode(
+                    InterlockedCompareExchange64(
+                        &Adapter->RefusedFences[i], 0, 0),
+                    &fence, &predecessor))
+                continue;
+            if (AgxwFenceIdIsNewer(fence, newest) &&
+                !AgxwFenceIdIsNewer(predecessor, newest)) {
+                newest = fence;
+                moved = TRUE;
+            }
+        }
+        if (!moved)
+            break;
+    }
+    return newest;
+}
+
+/* DIRQL, inside a DxgkCbSynchronizeExecution routine only: interlocked
+ * operations, no lock, no call out. Moves LastCompletedFence to the newest
+ * due refused fence, then clears every slot at or below it. A slot counts
+ * completed when its fence was newer than the notion on entry, and covered
+ * when a terminal had already passed it. The notion is written before any
+ * slot is cleared, so a reader that misses a cleared slot
+ * (AgxwQueryCurrentFence) finds the moved notion. Returns the refused
+ * fences counted completed. */
+static ULONG AgxwCompletionApplyRefusedFencesSynchronized(
+    PAGXW_ADAPTER Adapter)
+{
+    UINT completed = (UINT)InterlockedCompareExchange(
+        &Adapter->LastCompletedFence, 0, 0);
+    UINT newest = AgxwCompletionRefusedFenceReach(Adapter, completed);
+    ULONG counted = 0u;
+    ULONG i;
+
+    if (newest != completed) {
+        (void)InterlockedExchange(
+            &Adapter->LastCompletedFence, (LONG)newest);
+        (void)InterlockedExchange(
+            &Adapter->RefusedFenceLast, (LONG)newest);
+    }
+    for (i = 0u; i < AGXW_REFUSED_FENCE_SLOTS; i++) {
+        LONG64 slot = InterlockedCompareExchange64(
+            &Adapter->RefusedFences[i], 0, 0);
+        UINT fence;
+        UINT predecessor;
+
+        if (!AgxwRefusedFenceSlotDecode(slot, &fence, &predecessor) ||
+            AgxwFenceIdIsNewer(fence, newest) ||
+            InterlockedCompareExchange64(
+                &Adapter->RefusedFences[i], 0, slot) != slot)
+            continue;
+        if (AgxwFenceIdIsNewer(fence, completed)) {
+            (void)InterlockedIncrement(&Adapter->RefusedFenceCompleted);
+            counted++;
+        } else {
+            (void)InterlockedIncrement(&Adapter->RefusedFenceCovered);
+        }
+    }
+    return counted;
+}
+
+/* A slot holds Fence: the DDI refused it and it still waits for its
+ * predecessor. Reads the slots only; any IRQL. */
+static BOOLEAN AgxwCompletionRefusedFencePending(
+    PAGXW_ADAPTER Adapter, UINT Fence)
+{
+    ULONG i;
+
+    for (i = 0u; i < AGXW_REFUSED_FENCE_SLOTS; i++) {
+        UINT fence;
+        UINT predecessor;
+
+        if (AgxwRefusedFenceSlotDecode(
+                InterlockedCompareExchange64(
+                    &Adapter->RefusedFences[i], 0, 0),
+                &fence, &predecessor) &&
+            fence == Fence)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* A refused fence is due, or already covered: the deferred worker has work. */
+static BOOLEAN AgxwCompletionRefusedFencesDue(PAGXW_ADAPTER Adapter)
+{
+    UINT completed;
+    ULONG i;
+
+    if (Adapter == NULL)
+        return FALSE;
+    completed = (UINT)InterlockedCompareExchange(
+        &Adapter->LastCompletedFence, 0, 0);
+    for (i = 0u; i < AGXW_REFUSED_FENCE_SLOTS; i++) {
+        UINT fence;
+        UINT predecessor;
+
+        if (AgxwRefusedFenceSlotDecode(
+                InterlockedCompareExchange64(
+                    &Adapter->RefusedFences[i], 0, 0),
+                &fence, &predecessor) &&
+            (!AgxwFenceIdIsNewer(fence, completed) ||
+             !AgxwFenceIdIsNewer(predecessor, completed)))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* The DDI journal takes the first AGXW_REFUSED_FENCE_JOURNAL_FIRST of a
+ * count, then powers of two, so refusals cannot flood its 64 entries. TRUE
+ * when a count in (Before, After] is due. (After ^ Before) > Before holds
+ * exactly when After's top bit is above Before's, which is when a power of
+ * two lies in between. */
+static BOOLEAN AgxwRefusedFenceJournalDue(ULONG Before, ULONG After)
+{
+    return After > Before &&
+           (Before < AGXW_REFUSED_FENCE_JOURNAL_FIRST ||
+            (After ^ Before) > Before);
+}
+
+/* PASSIVE, after a synchronized routine counted Counted refused fences
+ * completed (the journal takes a spin lock and queues a work item). */
+static VOID AgxwCompletionJournalRefusedCompleted(
+    PAGXW_ADAPTER Adapter, ULONG Counted)
+{
+    ULONG total;
+
+    if (Adapter == NULL || Counted == 0u)
+        return;
+    total = (ULONG)InterlockedCompareExchange(
+        &Adapter->RefusedFenceCompleted, 0, 0);
+    if (!AgxwRefusedFenceJournalDue(total - Counted, total))
+        return;
+    AgxwG17RenderJournal(
+        Adapter, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_FENCE_REFUSED,
+        AGXW_REFUSED_FENCE_JOURNAL_COMPLETED,
+        (ULONG)InterlockedCompareExchange(
+            &Adapter->RefusedFenceCovered, 0, 0),
+        ((ULONGLONG)total << 32) |
+            (UINT)InterlockedCompareExchange(
+                &Adapter->RefusedFenceLast, 0, 0));
+}
+
+/* PASSIVE, after a synchronized routine silenced a terminal for the refused
+ * Fence (F25): detail = silenced so far << 32 | Fence. */
+static VOID AgxwCompletionJournalRefusedSilenced(
+    PAGXW_ADAPTER Adapter, UINT Fence)
+{
+    ULONG count;
+
+    if (Adapter == NULL)
+        return;
+    count = (ULONG)InterlockedCompareExchange(
+        &Adapter->RefusedFenceLateSilenced, 0, 0);
+    if (!AgxwRefusedFenceJournalDue(count - 1u, count))
+        return;
+    AgxwG17RenderJournal(
+        Adapter, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_FENCE_REFUSED,
+        AGXW_REFUSED_FENCE_JOURNAL_SILENCED, 0u,
+        ((ULONGLONG)count << 32) | Fence);
 }
 
 static VOID AgxwCompletionBuildPageFault(
@@ -299,6 +517,12 @@ static BOOLEAN AgxwCompletionSynchronizedNotify(PVOID Context)
         adapter->DxgkInterface.DxgkCbNotifyInterrupt == NULL ||
         adapter->DxgkInterface.DeviceHandle == NULL)
         return FALSE;
+    /* 178-fence: every refused fence already due moves the notion first, so
+     * the preempt snapshot below carries it. It never changes the subsumed
+     * test: an older terminal than a due refused fence entered before that
+     * fence's predecessor, so the notion had already reached it. */
+    notify->RefusedCompleted +=
+        AgxwCompletionApplyRefusedFencesSynchronized(adapter);
     if (notify->TerminalFence) {
         UINT completed = (UINT)InterlockedCompareExchange(
             &adapter->LastCompletedFence, 0, 0);
@@ -310,6 +534,19 @@ static BOOLEAN AgxwCompletionSynchronizedNotify(PVOID Context)
          * callback is the single SynchronizeExecution-serialized boundary,
          * so suppress the stale terminal here, not in either producer. */
         if (!AgxwFenceIdIsNewer(notify->TerminalFenceId, completed)) {
+            notify->Subsumed = TRUE;
+            notify->Notified = TRUE;
+            return TRUE;
+        }
+        /* 178-fence (F25): the DDI refused this fence, and the OS counts it
+         * itself, so a terminal left behind by a failed exit is never sent.
+         * A refused fence that already counted fails the test above; one
+         * still waiting for its predecessor is in a slot. Answered as
+         * subsumed, so its producer retires it; the fence counts in order. */
+        if (AgxwCompletionRefusedFencePending(
+                adapter, notify->TerminalFenceId)) {
+            (void)InterlockedIncrement(&adapter->RefusedFenceLateSilenced);
+            notify->RefusedSilenced = TRUE;
             notify->Subsumed = TRUE;
             notify->Notified = TRUE;
             return TRUE;
@@ -330,6 +567,10 @@ static BOOLEAN AgxwCompletionSynchronizedNotify(PVOID Context)
         AgxwCompletionNoteTerminalLatency(adapter, notify->TerminalFenceId);
         (void)InterlockedExchange(
             &adapter->LastCompletedFence, (LONG)notify->TerminalFenceId);
+        /* 178-fence: a refused fence whose predecessor this terminal was
+         * counts now, in the same routine, in order after it. */
+        notify->RefusedCompleted +=
+            AgxwCompletionApplyRefusedFencesSynchronized(adapter);
     }
     notify->Notified = TRUE;
     return TRUE;
@@ -420,6 +661,9 @@ static NTSTATUS AgxwCompletionSynchronize(
     status = AgxwSynchronizeDxgkInterrupt(
         Adapter, AgxwCompletionSynchronizedNotify, &notify, 0u,
         &callback_result);
+    AgxwCompletionJournalRefusedCompleted(Adapter, notify.RefusedCompleted);
+    if (notify.RefusedSilenced)
+        AgxwCompletionJournalRefusedSilenced(Adapter, notify.TerminalFenceId);
     if (!NT_SUCCESS(status))
         return status;
     if (!callback_result || !notify.Notified)
@@ -572,6 +816,135 @@ static BOOLEAN AgxwLegacyDrainAcquireOrWake(PAGXW_ADAPTER Adapter);
 static VOID AgxwLegacyDrainRelease(PAGXW_ADAPTER Adapter);
 static BOOLEAN AgxwPreemptDrainAcquireOrWake(PAGXW_ADAPTER Adapter);
 static VOID AgxwPreemptDrainRelease(PAGXW_ADAPTER Adapter);
+
+/* 178-fence: the submit DDIs' side (FAILURE-MODES-178-fence.md). */
+_Use_decl_annotations_
+LONG64 AgxwCompletionNoteSubmitFence(
+    PAGXW_ADAPTER Adapter, UINT SubmissionFenceId)
+{
+    LONG64 prior;
+
+    if (Adapter == NULL)
+        return 0;
+    for (;;) {
+        prior = InterlockedCompareExchange64(
+            &Adapter->SubmitNewestFence, 0, 0);
+        /* Never moves back. A resubmitted or out-of-order fence keeps the
+         * newest as its predecessor: late, never early. */
+        if ((prior & AGXW_SUBMIT_FENCE_VALID) != 0 &&
+            !AgxwFenceIdIsNewer(SubmissionFenceId, (UINT)prior))
+            return prior;
+        if (InterlockedCompareExchange64(
+                &Adapter->SubmitNewestFence,
+                AGXW_SUBMIT_FENCE_VALID | (LONG64)SubmissionFenceId,
+                prior) == prior)
+            return prior;
+    }
+}
+
+_Use_decl_annotations_
+VOID AgxwCompletionRefuseFence(
+    PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, LONG64 Predecessor)
+{
+    LONG status = AGXW_REFUSED_FENCE_JOURNAL_REPEATED;
+    LONG64 slot;
+    UINT completed;
+    UINT predecessor;
+    ULONG count;
+    ULONG seen;
+    ULONG i;
+
+    if (Adapter == NULL)
+        return;
+    seen = (ULONG)InterlockedIncrement(&Adapter->RefusedFenceSeen);
+    completed = (UINT)InterlockedCompareExchange(
+        &Adapter->LastCompletedFence, 0, 0);
+    /* No fence entered before it: it waits for nothing but the notion. */
+    predecessor = (Predecessor & AGXW_SUBMIT_FENCE_VALID) != 0
+                      ? (UINT)Predecessor
+                      : completed;
+    slot = (LONG64)(((ULONG64)SubmissionFenceId << 32) |
+                    (UINT)(SubmissionFenceId - predecessor));
+    /* At or below the notion, or its own predecessor (a resubmission):
+     * already counted, never twice. */
+    if (AgxwFenceIdIsNewer(SubmissionFenceId, completed) &&
+        SubmissionFenceId != predecessor) {
+        status = AGXW_REFUSED_FENCE_JOURNAL_QUEUED;
+        for (i = 0u; i < AGXW_REFUSED_FENCE_SLOTS; i++) {
+            UINT fence;
+            UINT waits;
+
+            if (AgxwRefusedFenceSlotDecode(
+                    InterlockedCompareExchange64(
+                        &Adapter->RefusedFences[i], 0, 0),
+                    &fence, &waits) &&
+                fence == SubmissionFenceId)
+                status = AGXW_REFUSED_FENCE_JOURNAL_REPEATED;
+        }
+        if (status == AGXW_REFUSED_FENCE_JOURNAL_QUEUED) {
+            status = AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW;
+            for (i = 0u; i < AGXW_REFUSED_FENCE_SLOTS; i++) {
+                if (InterlockedCompareExchange64(
+                        &Adapter->RefusedFences[i], slot, 0) == 0) {
+                    status = AGXW_REFUSED_FENCE_JOURNAL_QUEUED;
+                    break;
+                }
+            }
+        }
+    }
+    count = status == AGXW_REFUSED_FENCE_JOURNAL_REPEATED
+                ? (ULONG)InterlockedIncrement(&Adapter->RefusedFenceRepeated)
+            : status == AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW
+                ? (ULONG)InterlockedIncrement(&Adapter->RefusedFenceOverflow)
+                : seen;
+    if (AgxwRefusedFenceJournalDue(count - 1u, count))
+        AgxwG17RenderJournal(
+            Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_FENCE_REFUSED,
+            status, seen,
+            ((ULONGLONG)predecessor << 32) | SubmissionFenceId);
+    /* Never from a submit DDI into dxgkrnl: the deferred worker moves the
+     * notion inside the synchronized boundary, and every terminal routine
+     * and QueryCurrentFence does it before then. */
+    if (status == AGXW_REFUSED_FENCE_JOURNAL_QUEUED)
+        (void)AgxwCompletionArmDeferred(Adapter);
+}
+
+static BOOLEAN AgxwCompletionSynchronizedRefused(PVOID Context)
+{
+    PAGXW_REFUSED_FENCE_DRAIN_CONTEXT drain =
+        (PAGXW_REFUSED_FENCE_DRAIN_CONTEXT)Context;
+
+    if (drain == NULL || drain->Adapter == NULL)
+        return FALSE;
+    drain->Completed =
+        AgxwCompletionApplyRefusedFencesSynchronized(drain->Adapter);
+    return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionDrainRefusedFences(PAGXW_ADAPTER Adapter)
+{
+    AGXW_REFUSED_FENCE_DRAIN_CONTEXT drain;
+    BOOLEAN callback_result = FALSE;
+    NTSTATUS status;
+
+    if (Adapter == NULL || !AgxwCompletionRefusedFencesDue(Adapter))
+        return FALSE;
+    RtlZeroMemory(&drain, sizeof(drain));
+    drain.Adapter = Adapter;
+    status = AgxwSynchronizeDxgkInterrupt(
+        Adapter, AgxwCompletionSynchronizedRefused, &drain, 0u,
+        &callback_result);
+    AgxwCompletionJournalRefusedCompleted(Adapter, drain.Completed);
+    if (NT_SUCCESS(status) && callback_result)
+        return FALSE;
+    /* Only a busy try-lock is retried: another producer is inside the
+     * boundary now. A boundary that cannot be used (no interface, not
+     * PASSIVE) is not re-armed; QueryCurrentFence still answers the fence. */
+    if (status == STATUS_DEVICE_BUSY)
+        (void)AgxwCompletionArmDeferred(Adapter);
+    return TRUE;
+}
 
 static VOID AgxwCompletionSchedulerDpcRetry(
     _In_ PKDPC Dpc,
@@ -893,6 +1266,11 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
                 &Adapter->PreemptHeldSubmitCount, 0, 0)))
         return TRUE;
 
+    /* 178-fence: a due refused fence is the worker's to count; on an idle
+     * adapter nothing else would queue it. */
+    if (AgxwCompletionRefusedFencesDue(Adapter))
+        return TRUE;
+
     return InterlockedCompareExchange(
                &Adapter->MailboxQuiescing, 0, 0) == 0 &&
            (InterlockedCompareExchange(
@@ -1037,6 +1415,9 @@ static bool AgxwSchedulerWorkerDrainLegacy(
     if (context == NULL || context->Adapter == NULL ||
         PublishedCount == NULL)
         return false;
+    /* 178-fence: a refused fence due with nothing else in flight is counted
+     * here (the refusal armed this timer). */
+    (void)AgxwCompletionDrainRefusedFences(context->Adapter);
     pending = AgxwCompletionRetryLegacyNotificationInternal(
         context->Adapter, FALSE, &published);
     context->LegacyPublishedCount = published;
@@ -4236,6 +4617,9 @@ NTSTATUS AgxwSubmitCommand(
      * fault terminal instead of a false success or an error return. */
     if (adapter == NULL || pSubmitCommand == NULL)
         return STATUS_SUCCESS;
+    /* 178-fence: this fence is the predecessor of a later refused one. */
+    (void)AgxwCompletionNoteSubmitFence(
+        adapter, pSubmitCommand->SubmissionFenceId);
     /* The legacy packet scheduler remains live for paging and CDD presents
      * even when D3D11 uses SubmitCommandVirtual.  It participates in the same
      * PnP rundown: otherwise Stop can observe SubmitInFlight == 0 and release
@@ -4374,6 +4758,8 @@ NTSTATUS AgxwQueryCurrentFence(
     DXGKARG_QUERYCURRENTFENCE *pCurrentFence)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    UINT completed;
+    UINT current;
 
     if (adapter == NULL || pCurrentFence == NULL ||
         pCurrentFence->NodeOrdinal != 0u ||
@@ -4391,7 +4777,18 @@ NTSTATUS AgxwQueryCurrentFence(
     if (InterlockedCompareExchange(
             &adapter->CompletionPoisoned, 0, 0) == 0)
         (void)AgxwCompletionDrainApplicationRing(adapter);
-    pCurrentFence->CurrentFence = (UINT)InterlockedCompareExchange(
+    /* 178-fence: never behind a refused fence whose earlier fences have all
+     * completed. The drain makes the notion durable; the reach answers it
+     * even when the boundary was busy. The notion is read again after the
+     * scan: a completion that cleared a slot meanwhile wrote it first. */
+    (void)AgxwCompletionDrainRefusedFences(adapter);
+    completed = (UINT)InterlockedCompareExchange(
         &adapter->LastCompletedFence, 0, 0);
+    current = AgxwCompletionRefusedFenceReach(adapter, completed);
+    completed = (UINT)InterlockedCompareExchange(
+        &adapter->LastCompletedFence, 0, 0);
+    if (AgxwFenceIdIsNewer(completed, current))
+        current = AgxwCompletionRefusedFenceReach(adapter, completed);
+    pCurrentFence->CurrentFence = current;
     return STATUS_SUCCESS;
 }
