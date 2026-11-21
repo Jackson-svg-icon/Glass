@@ -15,8 +15,15 @@ pixel. It shows nothing on screen. Why each guard exists: FAILURE-MODES.md.
 
     aurora-offscreen-test.exe --out <file> [--timeout-ms 1000..600000]
 
-- Run it from the guest agent's own session through wtrun.exe, never in the
-  user's session. Keep the image name `aurora-offscreen-test.exe`: the DLL
+- Start it with the guest agent's own plain CreateProcess: the payload, which
+  the agent runs in its own powershell.exe as it runs every payload, calls
+  .NET Process.Start with UseShellExecute=$false and CreateNoWindow=$true. The
+  program then runs in the agent's own session and on the agent's own token,
+  with no token, session, window-station or desktop argument; nothing is shown
+  and nothing runs in the user's session. If that session cannot get a
+  Direct3D device on our adapter, the result is code 10 (`no-device`): a
+  finding for the next boot's design, not something to work around.
+- Keep the image name `aurora-offscreen-test.exe`: the DLL
   admits this process by that name and the driver-key value
   AgxwFirstDrawTest = 0x4631334A only.
 - Start it with no VK_, MESA_, AGX_, ASAHI_, DXVK_ or HONEYKRISP_ variable in

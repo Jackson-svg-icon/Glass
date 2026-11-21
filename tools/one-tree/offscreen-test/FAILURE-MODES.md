@@ -3,8 +3,10 @@
 The program: tools/one-tree/offscreen-test, built by build.sh (called by
 tools/one-tree/build-package.py) into the package as aurora-offscreen-test.exe;
 a small form of the boot 140/153 probe (integration/j813-native-triton/probe.c),
-graphics only. Run from the guest agent's own session through wtrun.exe
-(CreateProcessW, own token, default desktop), never in the user's session; it
+graphics only. Started by the guest agent's own plain CreateProcess (the payload's .NET
+Process.Start with UseShellExecute=$false and CreateNoWindow=$true: the agent's
+own session and token, no token, session, window-station or desktop argument),
+never in the user's session; it
 shows nothing on screen. One run: find the combined adapter, create a D3D11
 device on it, draw a known pattern into an off-screen 64x64 target, copy it to
 a staging texture, read it back, compare every pixel, write the result file,
