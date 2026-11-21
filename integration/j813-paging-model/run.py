@@ -70,7 +70,11 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       # The reserve's diagnostics.
                       'AgxwPageTableTwinOwnerNoteLocked', 'AgxwPageTableTwinExhaustedLocked',
                       # A13: one construction path for a twin built from VidMm's page.
-                      'AgxwTwinBuildFrameIndex', 'AgxwPageTableTwinBuildLocked', 'AgxwPageTableRebuildNoteLocked']
+                      'AgxwTwinBuildFrameIndex', 'AgxwPageTableTwinBuildLocked', 'AgxwPageTableRebuildNoteLocked',
+                      'AgxwApertureFramesMarkLocked',
+                      # Part 3, step 3: the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL.
+                      'AgxwTwinRead64', 'AgxwVirtualPageFrameLocked', 'AgxwVirtualApertureLeftLocked',
+                      'AgxwVirtualApertureOpLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -85,7 +89,7 @@ HEADER_DEFINES = ['AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY',
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',
                   'AGXW_RESOLVE_TABLE', 'AGXW_RESOLVE_ROOT', 'AGXW_RULE_B_DETAIL_TABLE_ENTRY', 'AGXW_RULE_B_DETAIL_ROOT_NO_TWIN',
-                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_RULE_A_DETAIL_REBUILD', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
+                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_RULE_A_DETAIL_REBUILD', 'AGXW_RULE_C_DETAIL_VIRTUAL_LEFT', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
                   'AGXW_PAGING_EVIDENCE_SHADOW', 'AGXW_PAGING_EVIDENCE_GROUPS', 'AGXW_PAGING_EVIDENCE_TWINS']
 HEADER_TYPES = ['AGXW_APERTURE_MAPPING', 'AGXW_PAGE_TABLE_SHADOW']
 
@@ -164,7 +168,8 @@ def main():
     private = re.sub(r'(?m)^#define[ \t]+\w+(?:.*\\\n)*.*$', '', paging[start:end])
     # The UPDATE path's own types (ruling 8): its detail codes and the single-page record.
     for open_, close in (('enum agxw_paging_update_detail {', '\n};'),
-                         ('typedef struct _AGXW_SINGLE_PAGE_APPLY {', '} AGXW_SINGLE_PAGE_APPLY;')):
+                         ('typedef struct _AGXW_SINGLE_PAGE_APPLY {', '} AGXW_SINGLE_PAGE_APPLY;'),
+                         ('typedef struct _AGXW_TWIN_READER {', '} AGXW_TWIN_READER, *PAGXW_TWIN_READER;')):
         if open_ in paging:
             i = paging.index(open_)
             private += '\n' + paging[i:paging.index(close, i) + len(close)] + '\n'
