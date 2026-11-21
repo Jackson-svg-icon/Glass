@@ -170,12 +170,39 @@ def kernel_import_gate(readobj_text, list_text):
             'imports_sha256': sha(('\n'.join(imports) + '\n').encode())}
 
 
-def tool_pins():
+def tool_pins(tools=None):
+    """{name: {path, resolved, sha256}} of every PINS.json tools entry (`tools` is for the desk tests only)."""
+    tools = PINS['tools'] if tools is None else tools
     out = {}
-    for k, p in PINS['tools'].items():
+    for k, p in tools.items():
         rp = os.path.realpath(p)
+        if not os.path.isfile(rp):
+            raise Stop(f'the tool {k} ({p}) is missing or not a file')
         out[k] = {'path': p, 'resolved': rp, 'sha256': fsha(rp)}
     return out
+
+
+def check_tool_pins(found, expected):
+    """Every tool's file must have the sha256 PINS.json tools_sha256 expects, and every pin must name a tool, so a tool
+    changed between two packages (a `brew upgrade`, 2026-11-19) stops the build before anything is built: a tool
+    change is a commit of its new sha256. Ways it could fail: FAILURE-MODES.md (build-fixes)."""
+    bad = []
+    for k in sorted(set(found) | set(expected)):
+        e = expected.get(k)
+        if k not in found:
+            bad.append(f'{k}: pinned in tools_sha256 but not a tool')
+        elif not isinstance(e, str) or not re.fullmatch(r'[0-9a-f]{64}', e):
+            bad.append(f'{k}: no sha256 pinned in tools_sha256 ({e!r})')
+        elif found[k]['sha256'] != e:
+            bad.append(f"{k}: {found[k]['resolved']} is {found[k]['sha256']}, pinned {e}")
+    if bad:
+        raise Stop('tools differ from PINS.json tools_sha256 (a tool change is a commit of its new sha256 there): '
+                   + '; '.join(bad))
+    return found
+
+
+def checked_tool_pins():
+    return check_tool_pins(tool_pins(), PINS.get('tools_sha256', {}))
 
 
 def load_release_tool(version):
@@ -351,7 +378,7 @@ def main():
     dp = PINS['dxvk']
     if git('rev-parse', 'HEAD', cwd=dp['source']) != dp['commit'] or git('status', '--porcelain', cwd=dp['source']):
         raise Stop(f"the DXVK source is not clean at {dp['commit']}")
-    tools_before = tool_pins()
+    tools_before = checked_tool_pins()        # before the work folder is emptied or anything is built
 
     work = Path(PINS['work_dir'])
     if not str(work).endswith('/one-tree/work'):
