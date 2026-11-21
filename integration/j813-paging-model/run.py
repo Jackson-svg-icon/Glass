@@ -36,7 +36,7 @@ FUNCTIONS = [
     'AgxwPageTableShadowUnmapPreflightLocked', 'AgxwDetachPageTableShadowsForUnmapLocked',
     'AgxwResolveGpuPhysicalAddressLocked', 'AgxwPagingLock', 'AgxwPagingUnlock', 'AgxwPagingAdapterReady',
     'AgxwPagingOwnersValidLocked', 'AgxwApertureLedgerRead', 'AgxwApertureLedgerCopy', 'AgxwApertureLedgerKeep',
-    'AgxwApertureLedgerRelease', 'AgxwApertureLedger', 'AgxwApertureRefuse', 'AgxwMapApertureSegment',
+    'AgxwApertureLedgerRelease', 'AgxwApertureLedger', 'AgxwApertureRefuse', 'AgxwMapArgumentsValidLocked', 'AgxwMapApertureSegment',
     'AgxwUnmapApertureSegment', 'AgxwPagingFailClosed', 'AgxwBuildPagingBuffer',
     # Rule B (ruling 7): twin creation, the historical root, table entries, the FLUSH_TLB root.
     'AgxwPageTableTwinReserveLocked', 'AgxwPageTableTransactionFaultInjected',

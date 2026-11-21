@@ -146,6 +146,8 @@ Accepted for boot 178. Each one must be closed, or ruled again, before boot 2.
   - CPU users: they left at the revoked mark.
   - Its later retire never touches the ledger, whose entries are already dummies, so nothing is unmapped or freed twice.
 
+  The delta reader's M3: the MAP's own argument and range checks run first (AgxwMapArgumentsValidLocked), then the implied unmaps, then the plan, so a malformed MAP is refused (detail 201) with nothing changed. A failed implied UNMAP keeps the request's record as BuildPagingBuffer writes it (operation 5, the MAP, with the UNMAP's 21x detail) and adds its own journal line (rule C detail 38, flags 2), which tells it apart.
+
   All of these counters are expected 0: a nonzero `AgxwP8DestroyedMappedEntries` or `AgxwP8MapDeadEntryUnmapped` says VidMm destroyed an allocation without unmapping it.
 - **A list of all devices** (the coordinator's ruling on the P2 addition). A link in AGXW_DEVICE and a list head on the adapter, kept by CreateDevice and DestroyDevice under DeviceLock (Device.c), so that the UNMAP's device handle is resolved by lookup like its allocation handle, and a destroyed device named for its own range is counted in `PagingUnmapHandleMismatches`. UserDevices holds only devices with a VM, and system devices never enter it, so it cannot serve.
 - **A destroy-pending allocation's references after the MAP's implied unmap** (the ruling on DestroyPending): whether a submission or read reference on it needs more than the UNMAP path already does once GPU work is on (today a busy owner waits out its bound and is then forced, which on G17 is the GPU off).

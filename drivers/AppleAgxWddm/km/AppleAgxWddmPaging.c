@@ -3091,6 +3091,22 @@ static NTSTATUS AgxwApertureOwnerReadyLocked(
     return status;
 }
 
+/* A MAP's own argument and range checks (detail 201 when they fail).
+ * Part 8 (the delta reader's M3): the MAP's implied unmaps
+ * (AgxwApertureMapUnmapDeadLocked) run only after these pass, so a
+ * malformed MAP is refused before anything changes. DeviceLock held. */
+static BOOLEAN AgxwMapArgumentsValidLocked(PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
+{
+    const SIZE_T pages = Args->MapApertureSegment.NumberOfPages;
+
+    return Args->MapApertureSegment.SegmentId == AGXW_SEGMENT_APERTURE &&
+           (Args->MapApertureSegment.Flags.Value & ~0x1u) == 0u && Adapter->AperturePagePfns != NULL &&
+           AgxwApertureRangeValid(Adapter, Args->MapApertureSegment.OffsetInPages, pages) &&
+           AgxwApertureMdlValid(Args->MapApertureSegment.pMdl, Args->MapApertureSegment.MdlOffset, pages) &&
+           AgxwPagingOwnersValidLocked(Adapter, Args->MapApertureSegment.hDevice,
+                                       Args->MapApertureSegment.hAllocation);
+}
+
 static NTSTATUS AgxwMapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
     BOOLEAN OwnerForced)
@@ -3107,16 +3123,7 @@ static NTSTATUS AgxwMapApertureSegment(
 
     /* Details describe this call only (0: AGXW_UPDATE_DETAIL_NONE). */
     (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 0);
-    if (Args->MapApertureSegment.SegmentId != AGXW_SEGMENT_APERTURE ||
-        (Args->MapApertureSegment.Flags.Value & ~0x1u) != 0u ||
-        Adapter->AperturePagePfns == NULL ||
-        !AgxwApertureRangeValid(Adapter, offset, pages) ||
-        !AgxwApertureMdlValid(
-            Args->MapApertureSegment.pMdl,
-            Args->MapApertureSegment.MdlOffset, pages) ||
-        !AgxwPagingOwnersValidLocked(
-            Adapter, Args->MapApertureSegment.hDevice,
-            Args->MapApertureSegment.hAllocation)) {
+    if (!AgxwMapArgumentsValidLocked(Adapter, Args)) {
         return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_ARGUMENT,
                                   STATUS_INVALID_PARAMETER, offset, pages,
                                   Args->MapApertureSegment.hAllocation, NULL);
@@ -3778,6 +3785,12 @@ static NTSTATUS AgxwApertureRequestOneLocked(
  * owner checks still see that allocation live, so its busy owner and CPU
  * users are waited out on their bounds as for any UNMAP. The pending
  * destroy's later retire never touches the ledger: the entries are dummies.
+ * The delta reader's M3: nothing is unmapped for a MAP whose own argument
+ * and range checks fail (AgxwMapArgumentsValidLocked); the MAP then refuses
+ * itself with detail 201 and nothing has changed. An implied UNMAP that
+ * fails leaves the request's record as BuildPagingBuffer writes it
+ * (operation 5, the MAP, with the UNMAP's 21x detail) and its own journal
+ * line here (detail 38, flags 2, the UNMAP's status), which tells it apart.
  * DeviceLock held on entry and on return. */
 static NTSTATUS AgxwApertureMapUnmapDeadLocked(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args, BOOLEAN *LockHeld)
@@ -3787,8 +3800,8 @@ static NTSTATUS AgxwApertureMapUnmapDeadLocked(
     DXGKARG_BUILDPAGINGBUFFER unmap;
     ULONG round;
 
-    if (Adapter->ApertureMappings == NULL || !AgxwApertureRangeValid(Adapter, offset, pages))
-        return STATUS_SUCCESS;                      /* the MAP refuses it itself */
+    if (Adapter->ApertureMappings == NULL || !AgxwMapArgumentsValidLocked(Adapter, Args))
+        return STATUS_SUCCESS;                      /* the MAP refuses it itself, nothing changed */
     RtlZeroMemory(&unmap, sizeof(unmap));
     unmap.Operation = DXGK_OPERATION_UNMAP_APERTURE_SEGMENT;
     unmap.hSystemContext = Args->hSystemContext;
@@ -3822,8 +3835,16 @@ static NTSTATUS AgxwApertureMapUnmapDeadLocked(
         unmap.UnmapApertureSegment.OffsetInPages = dead->OffsetInPages;
         unmap.UnmapApertureSegment.NumberOfPages = dead->NumberOfPages;
         status = AgxwApertureRequestOneLocked(Adapter, &unmap, LockHeld);
-        if (!NT_SUCCESS(status))
+        if (!NT_SUCCESS(status)) {
+            AgxwG17RenderJournal(
+                Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, status,
+                agxw_g17_ddi_drop_where((uint32_t)DXGK_OPERATION_MAP_APERTURE_SEGMENT, 0u, pending ? 3u : 2u,
+                                        AGXW_RULE_C_DETAIL_MAP_DEAD_ENTRY_UNMAPPED, 0u),
+                agxw_g17_ddi_drop_detail((uint64_t)unmap.UnmapApertureSegment.OffsetInPages << PAGE_SHIFT,
+                                         (uint32_t)unmap.UnmapApertureSegment.NumberOfPages, 0u,
+                                         unmap.UnmapApertureSegment.hAllocation != NULL, 0, 0));
             return status;
+        }
         count = InterlockedIncrement(pending ? &Adapter->PagingMapDestroyPendingUnmapped
                                              : &Adapter->PagingMapDeadEntriesUnmapped);
         if (count <= 16 || (count & (count - 1)) == 0)
