@@ -433,13 +433,16 @@ static VOID AgxwDisplayFlipDropSupersede(_Inout_ PAGXW_ADAPTER Adapter)
 }
 
 /* A drop's completion is latched or awaits its report, and the poison is not
- * the stop's: the vsync runs for it although the flip path is poisoned. */
+ * the stop's: the vsync runs for it although the flip path is poisoned. The
+ * stop's poison is told by publication closed, not by the reason: the start
+ * clears the poison and not its reason, and the protocol-error setter sets
+ * none, so a reason of STOP can outlive its stop (F18b). */
 static BOOLEAN AgxwDisplayFlipDropPending(_In_ PAGXW_ADAPTER Adapter)
 {
     return InterlockedCompareExchange(&Adapter->DisplayFlipDropState, 0, 0) !=
             AGXW_FLIP_DROP_NONE &&
-        InterlockedCompareExchange(&Adapter->DisplayFlipPoisonReason, 0, 0) !=
-            (LONG)AGXW_FLIP_POISON_STOP;
+        (InterlockedCompareExchange(&Adapter->DisplayFlipPublicationGate, 0, 0) &
+         AGXW_DISPLAY_PUBLICATION_CLOSED) == 0;
 }
 
 /* The vsync worker (PASSIVE), before it builds this vblank's notification:
