@@ -5267,9 +5267,22 @@ static NTSTATUS AgxwUpdatePageTable(
             if (Update->DriverProtection != 0u ||
                 initial_table_pte.zero != 0u ||
                 initial_table_pte.large_page != 0u ||
-                initial_table_pte.segment != 0u ||
                 initial_table_pte.physical_adapter_index != 0u ||
                 initial_table_pte.page_table_page_size != 0u) {
+                return AgxwUpdateRefuse(
+                    Adapter, AGXW_UPDATE_DETAIL_INITIAL_PTE,
+                    STATUS_INVALID_PARAMETER);
+            }
+            /* Part 8 (U1; the coordinator: "segment 1 is our normal
+             * segment, so `segment != 0` is a wrong check, not a refusal
+             * to convert. Accept what AgxwNormalizeDxgkPteLocked accepts").
+             * The table page named by aperture offset is normalized to its
+             * canonical page, as every other PTE is (a segment-0 PTE is
+             * unchanged); only a PTE the normalization cannot resolve is
+             * refused, and that refusal takes the one exit. */
+            if (!AgxwNormalizeDxgkPteLocked(
+                    Adapter, &initial_table_pte, (SIZE_T)AGXW_PAGE_SIZE,
+                    AGXW_RESOLVE_LEAF, Update->hProcess)) {
                 return AgxwUpdateRefuse(
                     Adapter, AGXW_UPDATE_DETAIL_INITIAL_PTE,
                     STATUS_INVALID_PARAMETER);
