@@ -23,6 +23,13 @@ static struct {
     /* Part 8: an allocation Windows destroyed whose destroy Memory.c deferred
      * (a flip slot or an open count still held it): DestroyPending. */
     BOOLEAN destroy_pending[MODEL_ALLOCATIONS];
+    /* Part 8 (the delta reader's M2): open-allocation handles
+     * (AGXW_OPEN_ALLOCATION nodes, from OpenAllocation) and the allocation
+     * each opens. Memory.c's AgxwAllocationFromDriverHandle resolves one to
+     * its allocation by reading through it; its lookups by value walk only
+     * the allocation list, where no open node is. */
+    struct { HANDLE open; HANDLE allocation; } open[8];
+    unsigned opens;
     BOOLEAN busy[MODEL_ALLOCATIONS];        /* owner busy: the GPU as user */
     /* the kernel's own CPU writer of an allocation's pages: active, honours
      * the revoked mark, the mark; writes it made after an unmap returned */
@@ -119,12 +126,23 @@ static void model_reset(void)
     model_lock_depth = 0;
 }
 
-static int model_allocation_index(HANDLE h)
+/* The allocation list by value: what Memory.c's lookups by value walk. */
+static int model_allocation_index_by_value(HANDLE h)
 {
     for (int i = 0; i < MODEL_ALLOCATIONS; i++)
         if (model.allocation[i] == h && h != NULL)
             return i;
     return -1;
+}
+
+/* AgxwAllocationFromDriverHandle: an allocation handle, or an open handle's
+ * allocation. */
+static int model_allocation_index(HANDLE h)
+{
+    for (unsigned i = 0; h != NULL && i < model.opens; i++)
+        if (model.open[i].open == h)
+            return model_allocation_index_by_value(model.open[i].allocation);
+    return model_allocation_index_by_value(h);
 }
 
 static void model_add_allocation(HANDLE h)
@@ -157,7 +175,7 @@ static void model_touch(HANDLE h)
  * stamp, found by value. */
 BOOLEAN AgxwAllocationDestroyPendingByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t Stamp)
 {
-    int i = model_allocation_index(Allocation);
+    int i = model_allocation_index_by_value(Allocation);
     (void)Adapter;
     return i >= 0 && Stamp != 0u && model.stamp[i] == Stamp && model.destroy_pending[i];
 }
@@ -165,7 +183,7 @@ BOOLEAN AgxwAllocationDestroyPendingByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE
 /* Memory.c (P2): the lookup by value, which never reads the handle. */
 uint64_t AgxwAllocationStampByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {
-    int i = model_allocation_index(Allocation);
+    int i = model_allocation_index_by_value(Allocation);
     (void)Adapter;
     return i >= 0 ? model.stamp[i] : 0u;
 }

@@ -1516,8 +1516,141 @@ static void p8_map_malformed_over_dead_changes_nothing(void)
           "unmapped %ld)", ok, s, (long)A.PagingFailureDetail, (long)A.PagingMapDeadEntriesUnmapped);
 }
 
+/* The delta reader's M2: a MAP admits an open-allocation handle
+ * (AgxwAllocationFromDriverHandle resolves it to its allocation), but the
+ * lookups by value walked only the allocation list, so an entry MAPped with
+ * an open handle looked dead: N2 unmapped it under an overlapping MAP, and
+ * the owner checks (AgxwMappingLiveOwnerLocked) skipped its allocation. The
+ * entry is its allocation's: dead only when that allocation is (the
+ * stamp), whatever becomes of the open handle. */
+static void p8_open(HANDLE open, HANDLE allocation)
+{
+    model.open[model.opens].open = open;
+    model.open[model.opens].allocation = allocation;
+    model.opens++;
+}
+
+static void p8_close(HANDLE open)
+{
+    for (unsigned i = 0; i < model.opens; i++)
+        if (model.open[i].open == open) model.open[i].open = NULL;
+}
+
+/* The coordinator's case: a MAP named with an open handle, then an
+ * overlapping MAP: not dead, refused as a live overlap. */
+static void p8_map_open_handle_not_dead(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, z = (HANDLE)0x1311, o = (HANDLE)0x1312, w = (HANDLE)0x1308;
+    uint64_t stamp;
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "p8_map_open_handle_not_dead");
+    ok = v_tables(x, y);
+    model_add_allocation(z);
+    p8_open(o, z);
+    stamp = AgxwAllocationStampLocked(&A, z);
+    s[0] = vidmm_map(&dev, o, 20400, 4, 0, NULL);
+    model_add_allocation(w);
+    s[1] = vidmm_map(&dev, w, 20402, 4, 0, NULL);
+    CHECK(ok && s[0] == 0 && !NT_SUCCESS(s[1]) && A.PagingFailureDetail == 203 && p8_live_entry_with_stamp(stamp) &&
+              A.PagingMapDeadEntriesUnmapped == 0 && A.PagingMapDestroyPendingUnmapped == 0,
+          "an entry MAPped with an open handle is not dead: an overlapping MAP is refused as a live overlap "
+          "(tables %d, 0x%08x 0x%08x, detail %ld, dead unmapped %ld)", ok, s[0], s[1], (long)A.PagingFailureDetail,
+          (long)A.PagingMapDeadEntriesUnmapped);
+}
+
+/* Its owner checks are asked: an UNMAP of the range waits out the busy
+ * allocation behind the open handle. */
+static void p8_unmap_open_handle_owner_checked(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, z = (HANDLE)0x1311, o = (HANDLE)0x1312;
+    unsigned delays;
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "p8_unmap_open_handle_owner_checked");
+    ok = v_tables(x, y);
+    model_add_allocation(z);
+    p8_open(o, z);
+    s[0] = vidmm_map(&dev, o, 20400, 4, 0, NULL);
+    model_set_busy(z, TRUE);
+    delays = model.delays;
+    model.busy_clear_after = delays + 2u;
+    s[1] = vidmm_unmap(&dev, o, 20400, 4);
+    CHECK(ok && all_success(s, 2) && model.delays > delays && model.delay_with_lock == 0u && p8_no_live_entry_at(20400),
+          "an UNMAP of an entry MAPped with an open handle waits out the busy allocation behind it (tables %d, "
+          "0x%08x 0x%08x, waits %u)", ok, s[0], s[1], model.delays - delays);
+}
+
+/* The ruling on DestroyPending applies to the allocation behind the open
+ * handle: the overlapping MAP unmaps the entry first, counted as pending. */
+static void p8_map_open_handle_destroy_pending(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, z = (HANDLE)0x1311, o = (HANDLE)0x1312, w = (HANDLE)0x1308;
+    uint64_t stamp;
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "p8_map_open_handle_destroy_pending");
+    ok = v_tables(x, y);
+    model_add_allocation(z);
+    p8_open(o, z);
+    stamp = AgxwAllocationStampLocked(&A, z);
+    s[0] = vidmm_map(&dev, o, 20400, 4, 0, NULL);
+    p8_destroy_deferred(z);
+    model_add_allocation(w);
+    s[1] = vidmm_map(&dev, w, 20402, 4, 0, NULL);
+    CHECK(ok && all_success(s, 2) && !p8_live_entry_with_stamp(stamp) && p8_live_entry_for(w, 20402) &&
+              A.PagingMapDestroyPendingUnmapped == 1 && A.PagingMapDeadEntriesUnmapped == 0,
+          "a MAP over an open-handle entry of a destroy-pending allocation unmaps it first, counted as pending "
+          "(tables %d, 0x%08x 0x%08x, pending unmapped %ld, dead unmapped %ld)", ok, s[0], s[1],
+          (long)A.PagingMapDestroyPendingUnmapped, (long)A.PagingMapDeadEntriesUnmapped);
+}
+
+/* The open handle closed (its node freed) while the allocation lives: the
+ * entry is still its allocation's, an overlapping MAP is still refused as
+ * a live overlap, and nothing reads through the freed open node (the child
+ * runs under AddressSanitizer). */
+static uint64_t p8_open_stamp;
+
+static int p8_map_open_closed_body(void)
+{
+    NTSTATUS s = vidmm_map(&dev, (HANDLE)0x1308, 20402, 4, 0, NULL);
+
+    return !NT_SUCCESS(s) && A.PagingFailureDetail == 203 && p8_live_entry_with_stamp(p8_open_stamp) &&
+           A.PagingMapDeadEntriesUnmapped == 0;
+}
+
+static void p8_map_open_handle_closed_allocation_live(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, z = (HANDLE)0x1311, o;
+    NTSTATUS s;
+    int ok, held;
+
+    begin("C", "p8_map_open_handle_closed_allocation_live");
+    ok = v_tables(x, y);
+    o = (HANDLE)malloc(64);
+    model.heap_handle[model.heap_handles++] = o;
+    model_add_allocation(z);
+    p8_open(o, z);
+    p8_open_stamp = AgxwAllocationStampLocked(&A, z);
+    s = vidmm_map(&dev, o, 20400, 4, 0, NULL);
+    model_add_allocation((HANDLE)0x1308);
+    p8_close(o);
+    free(o);                                                  /* CloseAllocation: the open node freed */
+    held = p8_in_child(p8_map_open_closed_body);
+    CHECK(ok && s == 0 && held,
+          "an entry MAPped with an open handle stays its allocation's after the handle is closed: an overlapping "
+          "MAP is refused as a live overlap and nothing reads the freed open node (tables %d, map 0x%08x)", ok, s);
+}
+
 static void p8_map_dead_cases(void)
 {
+    p8_map_open_handle_not_dead();
+    p8_unmap_open_handle_owner_checked();
+    p8_map_open_handle_destroy_pending();
+    p8_map_open_handle_closed_allocation_live();
     p8_map_malformed_over_dead_changes_nothing();
     p8_map_pending_case("p8_map_pending_flip_slot_exact", 20000, 4);
     p8_map_pending_case("p8_map_pending_flip_slot_partial", 20002, 4);
