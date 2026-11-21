@@ -11,6 +11,7 @@
 #include "AppleAgxWddm.h"
 
 #include "agx_publication_coordinator.h"
+#include "agxw_g17_boot.h"
 #include "agxw_scheduler_notification.h"
 
 /* KeSetTimer's relative DueTime unit is 100ns, so one millisecond is 10000.
