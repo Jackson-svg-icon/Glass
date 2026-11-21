@@ -1182,11 +1182,15 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     int gate;
 
     tritonFdLogStack("CreateDevice: calling thread");
-    /* Qualification registration is opt-in: the process set
-     * HONEYKRISP_RT_DEVICE=1 itself, or (first-draw experiment) the driver key
-     * enables dwm.exe and the gate sets it for this process. Without that
-     * mode Honeykrisp defaults to a separate raw KMT device, so refuse before
-     * touching runtime/private state or entering the nested backend. */
+    /* Admission only by a driver-key switch (compat/tritonFirstDraw.c, the
+     * decision in compat/tritonFdGate.c): AgxwFirstDrawUmd admits dwm.exe
+     * (one process per boot), AgxwFirstDrawTest admits the off-screen test
+     * program AGXW_AGREE_TEST_IMAGE; the process environment never admits.
+     * On admission the gate sets HONEYKRISP_RT_DEVICE=1 for this process
+     * (without it Honeykrisp defaults to a separate raw KMT device) and
+     * returns 2, the helper-thread backend path. Anything else is refused
+     * here, before touching runtime/private state or entering the nested
+     * backend. */
     gate = tritonFirstDrawGate();
     if (!gate)
         return DXGI_ERROR_UNSUPPORTED;

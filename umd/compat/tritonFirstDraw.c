@@ -13,6 +13,7 @@
 
 #include "tritonBridge.h"
 #include "tritonDdiGuard.h"
+#include "tritonFdGate.h"
 #include "tritonFirstDraw.h"
 
 #define FD_DEVICE_KEY L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
@@ -20,15 +21,36 @@
 #define FD_ENV "HONEYKRISP_RT_DEVICE"
 #define FD_LINE_CAP 2000
 
+_Static_assert(TRITON_FD_MAGIC == AGXW_AGREE_SWITCH_ON,
+               "the DLL's switch value is the agreement's");
+
 static INIT_ONCE g_fd_once = INIT_ONCE_STATIC_INIT;
-static LONG g_fd_status = ERROR_SUCCESS; /* first failing registry call */
-static const char *g_fd_step = "none";   /* which call it was */
-static DWORD g_fd_magic;                 /* AgxwFirstDrawUmd, 0 if absent */
+static LONG g_fd_status = ERROR_SUCCESS; /* opening the driver key */
+static const char *g_fd_step = "none";   /* the failing call, if any */
+/* The two admission switches as read (present only as REG_DWORD of 4 bytes),
+ * with each read's status and raw value for the log. */
+static struct triton_fd_dword g_fd_umd;  /* AgxwFirstDrawUmd */
+static struct triton_fd_dword g_fd_test; /* AgxwFirstDrawTest */
+static LONG g_fd_umd_status = ERROR_FILE_NOT_FOUND;
+static LONG g_fd_test_status = ERROR_FILE_NOT_FOUND;
+static DWORD g_fd_umd_raw, g_fd_test_raw;
 static DWORD g_fd_present;               /* AgxwFirstDrawPresent, 0 if absent */
 static LONG g_fd_present_status = ERROR_FILE_NOT_FOUND;
 static WCHAR g_fd_log[MAX_PATH];         /* AgxwFirstDrawLog, empty = silent */
 static LONG g_fd_lines;
-static LONG g_fd_env_set;
+static LONG g_fd_env_set;                /* this DLL set FD_ENV (tail SET) */
+
+/* One admission switch: the input tritonFdGateDecide() takes. */
+static struct triton_fd_dword
+tritonFdReadSwitch(HKEY key, const WCHAR *name, LONG *status, DWORD *raw)
+{
+    DWORD type = REG_NONE, value = 0u, size = sizeof(value);
+
+    *status = RegGetValueW(key, NULL, name, RRF_RT_REG_DWORD, &type, &value,
+                           &size);
+    *raw = *status == ERROR_SUCCESS ? value : 0u;
+    return tritonFdDwordRead(*status, type, size, value);
+}
 
 /* Read-only, local registry: the device's Driver value names its driver
  * (software) key under Control\Class. Run once per process, from
@@ -76,12 +98,13 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
                                            &g_fd_present, &size);
         if (g_fd_present_status != ERROR_SUCCESS)
             g_fd_present = 0u;
-        g_fd_step = "read AgxwFirstDrawUmd";
-        size = sizeof(g_fd_magic);
-        status = RegGetValueW(key, NULL, L"AgxwFirstDrawUmd", RRF_RT_REG_DWORD,
-                              NULL, &g_fd_magic, &size);
-        if (status != ERROR_SUCCESS)
-            g_fd_magic = 0u;
+        /* The admission switches. A failed read is an absent input to the
+         * decision, never a failure of the key: the other switch still
+         * counts. */
+        g_fd_umd = tritonFdReadSwitch(key, L"AgxwFirstDrawUmd",
+                                      &g_fd_umd_status, &g_fd_umd_raw);
+        g_fd_test = tritonFdReadSwitch(key, L"AgxwFirstDrawTest",
+                                       &g_fd_test_status, &g_fd_test_raw);
         RegCloseKey(key);
     }
     g_fd_status = status;
@@ -149,8 +172,9 @@ tritonFdSetVar(const char *name, const WCHAR *value)
     (void)_putenv_s(name, narrow);
 }
 
-/* Switch-on path only, before the backend loads: DXVK's own log (files
- * dwm_d3d11.log and dwm_dxgi.log in the log's folder), the winsys's
+/* Switch-on path only (dwm.exe or the test program), before the backend
+ * loads: DXVK's own log (files <image>_d3d11.log and <image>_dxgi.log in the
+ * log's folder, e.g. dwm_d3d11.log), the winsys's
  * enumeration switch (effective only in an AGX_GPU_DIAG >= 2 vulkan_asahi),
  * and, because Mesa writes its diagnostics to stderr and MESA_LOG_FILE is not
  * honoured on Windows, the process's shared UCRT stderr into mesa-stderr.log. */
@@ -295,23 +319,100 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
     return TRUE;
 }
 
+/* ---- the shared admit tail's environment views --------------------------
+ * HONEYKRISP_RT_DEVICE=1 in both views, before the backend loads: the Win32
+ * block (read by tritonBridgeRuntimeDeviceRequested and by DXVK) and the
+ * shared UCRT table (read by a getenv() in the Vulkan driver, which chooses
+ * its runtime-device bridge by it; SetEnvironmentVariable does not refresh
+ * the table once it has been filled). tritonFdEnvApply() drives these; the
+ * reads here are only that tail's read-back, never an admission input. */
+struct fd_env_seen {
+    char win32;   /* first character the Win32 block read, '-' if none */
+    char crt[4];  /* what getenv returned, "-" if NULL */
+    DWORD error;  /* GetLastError after the Win32 read */
+};
+
+static int
+tritonFdEnvReadsOne(void *ctx)
+{
+    struct fd_env_seen *seen = ctx;
+    char mode[2] = {0};
+    const char *crt = getenv(FD_ENV);
+    DWORD n = GetEnvironmentVariableA(FD_ENV, mode, (DWORD)sizeof(mode));
+
+    seen->error = GetLastError();
+    seen->win32 = n == 1u ? mode[0] : '-';
+    (void)_snprintf_s(seen->crt, sizeof(seen->crt), _TRUNCATE, "%s",
+                      crt != NULL ? crt : "-");
+    return n == 1u && mode[0] == '1' && crt != NULL && strcmp(crt, "1") == 0;
+}
+
+static void
+tritonFdEnvSetOne(void *ctx)
+{
+    (void)ctx;
+    (void)SetEnvironmentVariableA(FD_ENV, "1");
+    (void)_putenv_s(FD_ENV, "1");
+}
+
+static void
+tritonFdEnvClear(void *ctx)
+{
+    (void)ctx;
+    (void)_putenv_s(FD_ENV, "");
+    (void)SetEnvironmentVariableA(FD_ENV, NULL);
+}
+
+/* Why the decision refused, for the log only (the decision is made by
+ * tritonFdGateDecide alone). */
+static void
+tritonFdLogRefusal(const struct triton_fd_gate_in *in)
+{
+    if (!in->key_open)
+        tritonFdLog("gate: refuse, driver key: %s failed status %ld",
+                    g_fd_step, g_fd_status);
+    else if (in->image == NULL)
+        tritonFdLog("gate: refuse, process image path unreadable");
+    else if (tritonFdBaseNameIs(in->image, in->image_len,
+                                AGXW_AGREE_TEST_IMAGE))
+        tritonFdLog("gate: refuse, process is " AGXW_AGREE_TEST_IMAGE
+                    " but AgxwFirstDrawTest 0x%08lx (read status %ld) is not "
+                    "0x%08x as REG_DWORD", g_fd_test_raw, g_fd_test_status,
+                    AGXW_AGREE_SWITCH_ON);
+    else if (tritonFdBaseNameIs(in->image, in->image_len, "dwm.exe"))
+        tritonFdLog("gate: refuse, process is dwm.exe but AgxwFirstDrawUmd "
+                    "0x%08lx (read status %ld) is not 0x%08x as REG_DWORD",
+                    g_fd_umd_raw, g_fd_umd_status, AGXW_AGREE_SWITCH_ON);
+    else
+        tritonFdLog("gate: refuse, process is neither dwm.exe nor "
+                    AGXW_AGREE_TEST_IMAGE " (AgxwFirstDrawUmd 0x%08lx, "
+                    "AgxwFirstDrawTest 0x%08lx)", g_fd_umd_raw, g_fd_test_raw);
+}
+
+/* CreateDevice's gate. Admission only by a driver-key switch: the decision
+ * (tritonFdGateDecide) takes the key's two DWORDs and the image path, never
+ * the process environment. FIRST-BUILD LIMIT: both processes are recognised
+ * by their image base name only (any ASCII case); a file of that name in any
+ * folder passes too. Returns 0 (refuse) or 2 (admitted: the backend then
+ * runs on the helper thread, tritonFdRunBackend). */
 int
 tritonFirstDrawGate(void)
 {
-    char mode[2] = {0}, image_utf8[MAX_PATH * 3];
+    char image_utf8[MAX_PATH * 3];
     WCHAR image[MAX_PATH];
-    const WCHAR *base = L"";
-    const char *crt;
+    struct triton_fd_gate_in in;
+    struct fd_env_seen seen;
+    struct triton_fd_env_ops ops = {&seen, tritonFdEnvReadsOne,
+                                    tritonFdEnvSetOne, tritonFdEnvClear};
+    enum triton_fd_verdict verdict;
+    enum triton_fd_env env;
+    const char *who;
     DWORD n;
-    BOOL dwm = FALSE;
 
     InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
     n = GetModuleFileNameW(NULL, image, ARRAYSIZE(image));
-    if (n != 0u && n < ARRAYSIZE(image)) {
-        base = wcsrchr(image, L'\\');
-        base = base != NULL ? base + 1 : image;
-        dwm = _wcsicmp(base, L"dwm.exe") == 0;
-    } else {
+    if (n == 0u || n >= ARRAYSIZE(image)) {
+        n = 0u; /* unreadable or truncated: no image, the decision refuses */
         image[0] = L'\0';
     }
     if (WideCharToMultiByte(CP_UTF8, 0, image, -1, image_utf8,
@@ -319,57 +420,47 @@ tritonFirstDrawGate(void)
         strcpy(image_utf8, "?");
     tritonFdLog("process %s pid %lu", image_utf8, GetCurrentProcessId());
 
-    /* Unchanged behaviour for tools: the process opted in itself. */
-    if (GetEnvironmentVariableA(FD_ENV, mode, (DWORD)sizeof(mode)) == 1u &&
-        mode[0] == '1') {
-        tritonFdLog("gate: allow, process environment %s=1%s", FD_ENV,
-                    g_fd_env_set ? " (set earlier by this DLL)" : "");
-        return g_fd_env_set ? 2 : 1;
-    }
-    if (g_fd_status != ERROR_SUCCESS) {
-        tritonFdLog("gate: refuse, driver key: %s failed status %ld",
-                    g_fd_step, g_fd_status);
+    memset(&in, 0, sizeof(in));
+    in.key_open = g_fd_status == ERROR_SUCCESS;
+    in.umd = g_fd_umd;
+    in.test = g_fd_test;
+    in.image = n != 0u ? image : NULL;
+    in.image_len = n;
+    verdict = tritonFdGateDecide(&in);
+    if (verdict == TRITON_FD_REFUSE) {
+        tritonFdLogRefusal(&in);
         return 0;
     }
-    if (g_fd_magic != TRITON_FD_MAGIC) {
-        tritonFdLog("gate: refuse, AgxwFirstDrawUmd 0x%08lx is not 0x%08x",
-                    g_fd_magic, TRITON_FD_MAGIC);
-        return 0;
+    /* One dwm.exe process per boot (decided once per process). The test
+     * program's verdict is ADMIT_TEST and never comes here. */
+    if (verdict == TRITON_FD_ADMIT_DWM) {
+        InitOnceExecuteOnce(&g_fd_latch_once, tritonFdLatchDecide, NULL, NULL);
+        if (!g_fd_latch_won) {
+            tritonFdLog("%s", g_fd_latch_why);
+            return 0;
+        }
     }
-    /* FIRST-BUILD LIMIT: the compositor is recognised by its image name only
-     * (base name dwm.exe, any case); a file of that name elsewhere passes too.
-     * Every other process is refused as before. */
-    if (!dwm) {
-        tritonFdLog("gate: refuse, AgxwFirstDrawUmd set but process is not "
-                    "dwm.exe");
-        return 0;
-    }
-    /* One dwm.exe process per boot (decided once per process). */
-    InitOnceExecuteOnce(&g_fd_latch_once, tritonFdLatchDecide, NULL, NULL);
-    if (!g_fd_latch_won) {
-        tritonFdLog("%s", g_fd_latch_why);
-        return 0;
-    }
-    /* Both views, before the backend loads: the Win32 block (read by this
-     * DLL's GetEnvironmentVariableA) and the shared UCRT table (read by a
-     * getenv() in the Vulkan driver; SetEnvironmentVariable does not refresh
-     * it once it has been filled). Both must read back as "1". */
-    (void)SetEnvironmentVariableA(FD_ENV, "1");
-    (void)_putenv_s(FD_ENV, "1");
-    mode[0] = '\0';
-    crt = getenv(FD_ENV);
-    if (GetEnvironmentVariableA(FD_ENV, mode, (DWORD)sizeof(mode)) != 1u ||
-        mode[0] != '1' || crt == NULL || strcmp(crt, "1") != 0) {
-        tritonFdLog("gate: refuse, environment set failed win32=%c crt=%s "
-                    "error %lu", mode[0] ? mode[0] : '-', crt ? crt : "-",
-                    GetLastError());
-        (void)_putenv_s(FD_ENV, "");
-        (void)SetEnvironmentVariableA(FD_ENV, NULL);
+    who = verdict == TRITON_FD_ADMIT_DWM
+              ? "AgxwFirstDrawUmd and dwm.exe"
+              : "AgxwFirstDrawTest and " AGXW_AGREE_TEST_IMAGE;
+    /* The tail shared by both admissions: FD_ENV=1 in both views, read back;
+     * written once per process. */
+    memset(&seen, 0, sizeof(seen));
+    env = tritonFdEnvApply(&ops, InterlockedCompareExchange(&g_fd_env_set,
+                                                            0, 0) != 0);
+    if (env == TRITON_FD_ENV_FAILED) {
+        InterlockedExchange(&g_fd_env_set, 0);
+        tritonFdLog("gate: refuse, %s: environment set failed win32=%c crt=%s "
+                    "error %lu; both views cleared", who,
+                    seen.win32 ? seen.win32 : '-', seen.crt[0] ? seen.crt : "-",
+                    seen.error);
         return 0;
     }
     InterlockedExchange(&g_fd_env_set, 1);
-    tritonFdLog("gate: allow, driver key AgxwFirstDrawUmd=0x%08x and dwm.exe; "
-                "%s set win32=1 crt=1", TRITON_FD_MAGIC, FD_ENV);
+    tritonFdLog("gate: allow, driver key %s (switch 0x%08x); %s %s win32=1 "
+                "crt=1", who, AGXW_AGREE_SWITCH_ON, FD_ENV,
+                env == TRITON_FD_ENV_KEPT ? "kept (set earlier by this DLL)"
+                                          : "set");
     tritonFdSetEars();
     return 2;
 }

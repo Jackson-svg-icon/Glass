@@ -2,15 +2,18 @@
  *
  * First-draw experiment on the J813 combined adapter (ACPI\AURA8171\0).
  *
- *   tritonFirstDrawGate()  CreateDevice's gate. Returns nonzero when a device
- *                          may be made: the process environment already has
- *                          HONEYKRISP_RT_DEVICE=1 (tools, unchanged), or the
- *                          driver key has AgxwFirstDrawUmd = 'J13F' and the
- *                          process is dwm.exe, in which case the gate sets
- *                          HONEYKRISP_RT_DEVICE=1 for this process before the
- *                          backend is loaded. Zero = refuse, as before.
- *                          Returns 2 on that switch-on path (also for later
- *                          devices of the same process), 1 for tools.
+ *   tritonFirstDrawGate()  CreateDevice's gate. Admission only by the driver
+ *                          key (decision: tritonFdGate.c, pure): the key has
+ *                          AgxwFirstDrawUmd = 'J13F' and the process is
+ *                          dwm.exe and wins the per-boot latch, or the key
+ *                          has AgxwFirstDrawTest = 'J13F' and the process
+ *                          image is AGXW_AGREE_TEST_IMAGE (no latch). The
+ *                          process environment is never an input. On either
+ *                          admission the gate sets HONEYKRISP_RT_DEVICE=1
+ *                          for this process before the backend is loaded
+ *                          (one shared tail). Returns 2 when admitted (also
+ *                          for later devices of the same process), 0 =
+ *                          refuse; the old tools value 1 is retired.
  *   tritonFdLog(fmt, ...)  Appends one line to the file named by the driver
  *                          key's AgxwFirstDrawLog (REG_SZ). Silent when the
  *                          value is absent or the file cannot be opened.

@@ -257,6 +257,7 @@ triton_sources=(
     "$port/compat/tritonBridge.c"
     "$port/compat/tritonDdiGuard.c"
     "$port/compat/tritonFirstDraw.c"
+    "$port/compat/tritonFdGate.c"
     "$port/compat/aurora_d3d11_factory.c"
     "$port/compat/npt_log.c"
 )
