@@ -986,6 +986,68 @@ struct agxw_set_address_trace {
 _Static_assert(sizeof(struct agxw_set_address_trace) == 92u,
                "SetAddress telemetry ABI drift");
 
+/* 178-flips: SetVidPnSourceAddress (and the MPO revisions and plane-off)
+ * never fails for a state the driver made itself; such a flip is dropped
+ * (Display.c, AgxwDisplayFlipDrop). Every drop is counted here under its case,
+ * with the last poisoned drop's detail; its owed completion's way to dxgkrnl
+ * (queued, reported by a vsync notification, or removed because dxgkrnl had
+ * no vsync type enabled that carries it, or cleared at the stop); and the
+ * vsync enables DxgkDdiControlInterrupt refused while poisoned, with whether
+ * a completion was owed then. Written whole as REG_BINARY
+ * AGXW_FLIP_DROP_RECORD_VALUE_NAME in the driver key at PASSIVE only: at the
+ * end of every stop (AgxwQuiesceDisplayFlip) and at RemoveDevice
+ * (AgxwFinalizeDisplayFlip), each followed by ZwFlushKey; also after a drop at
+ * PASSIVE and at the 1st, 2nd, 4th, ... reported completion. Counts, reasons
+ * and statuses only (K1). Little-endian 32-bit words in this order. */
+#define AGXW_FLIP_DROP_RECORD_MAGIC 0x31445046u /* 'FPD1', LE */
+#define AGXW_FLIP_DROP_RECORD_VERSION 1u
+#define AGXW_FLIP_DROP_RECORD_VALUE_NAME L"AgxwFlipDropsV1"
+struct agxw_flip_drop_record {
+    UINT32 Magic;
+    UINT32 Version;
+    UINT32 StructSize;
+    volatile LONG Writes;               /* registry writes, this one included */
+    volatile LONG DisplayStopped;       /* DisplayStarted clear: after the stop */
+    volatile LONG PublicationClosed;    /* the quiesce (or a D0 transition) closed publication */
+    volatile LONG Poisoned;             /* DisplayFlipPoisoned set */
+    volatile LONG NoSlot;               /* every flip slot busy */
+    volatile LONG NullAllocation;       /* hAllocation NULL (legacy DDI) */
+    volatile LONG LastPoisonReason;     /* DisplayFlipPoisonReason at the last poisoned drop */
+    volatile LONG LastPoisonFlipStatus; /* DisplayFlipLastStatus at the last poisoned drop */
+    volatile LONG LastReason;           /* the last drop's agxw_set_address_reject_reason */
+    volatile LONG Queued;               /* owed completions queued for the vsync */
+    volatile LONG Overflow;             /* owed completions not queued: the queue was full */
+    volatile LONG Reported;             /* carried by a vsync notification dxgkrnl received */
+    volatile LONG Unlistened;           /* removed: dxgkrnl had no vsync type enabled that carries it */
+    volatile LONG PlaneOff;             /* drops that were MPO plane-offs (counted above too) */
+    volatile LONG ClearedAtStop;        /* owed completions cleared at the stop or RemoveDevice */
+    volatile LONG VsyncEnableRefusedPoisoned; /* DxgkDdiControlInterrupt enables refused while poisoned */
+    volatile LONG VsyncEnableRefusedOwed;     /* ... of them, with a completion owed at that moment */
+};
+
+_Static_assert(sizeof(struct agxw_flip_drop_record) == 80u,
+               "AgxwFlipDropsV1 layout drift");
+
+/* One owed completion of a dropped flip (Display.c): Ready once the DDI has
+ * filled it; Flags AGXW_FLIP_DROP_ENTRY_*; Position, the generation of the
+ * newest flip accepted when it was dropped (flips at or below it are older,
+ * flips above it newer); the cookie; the MPO3 PresentId (0: none). */
+#define AGXW_FLIP_DROP_QUEUE_COUNT 8u
+#define AGXW_FLIP_DROP_ENTRY_COOKIE 0x1u
+#define AGXW_FLIP_DROP_ENTRY_PLANE_OFF 0x2u
+#define AGXW_FLIP_DROP_ENTRY_BASE 0x4u
+#define AGXW_FLIP_DROP_ENTRY_MPO3 0x8u
+typedef struct _AGXW_FLIP_DROP_ENTRY {
+    volatile LONG Ready;
+    ULONG Flags;
+    LONG64 Position;
+    LONG64 Cookie;
+    ULONG64 PresentId;
+} AGXW_FLIP_DROP_ENTRY, *PAGXW_FLIP_DROP_ENTRY;
+
+_Static_assert(sizeof(AGXW_FLIP_DROP_ENTRY) == 32u,
+               "flip drop entry layout drift");
+
 /*
  * Adapter context. One per physical adapter, allocated by DxgkDdiAddDevice and
  * handed back to dxgkrnl as the opaque MiniportDeviceContext.
@@ -4019,6 +4081,18 @@ typedef struct _AGXW_ADAPTER {
     /* Terminals for a refused fence still waiting, silenced at the completion
      * boundary (F25). */
     volatile LONG RefusedFenceLateSilenced;
+    /* 178-flips, appended after 178-fence at the merge: the drop record (above, AgxwFlipDropsV1); the
+     * queue of dropped flips' owed completions (Display.c): its consumer
+     * index (the vsync worker), its producer index (the flip DDIs), the
+     * producers' exclusion and a pad; the generation of the pending MPO3
+     * completion (DisplayMpo3PendingPresentId); the entries. */
+    struct agxw_flip_drop_record DisplayFlipDrops;
+    volatile LONG DisplayFlipDropHead;
+    volatile LONG DisplayFlipDropTail;
+    volatile LONG DisplayFlipDropWriter;
+    LONG DisplayFlipDropReserved;
+    volatile LONG64 DisplayMpo3PendingGeneration;
+    AGXW_FLIP_DROP_ENTRY DisplayFlipDropQueue[AGXW_FLIP_DROP_QUEUE_COUNT];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4392,8 +4466,11 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bac8 for part 8's VIRTUAL census (appended);
  * -> 0x5bbe8 for 178-fence's refused-fence slots and counters (appended after part 8 at the merge:
  *    RefusedFenceCompleted takes the tail padding at 0x5bac4, the 64-bit SubmitNewestFence and the
- *    slots start 8-aligned at 0x5bac8). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bbe8u,
+ *    slots start 8-aligned at 0x5bac8);
+ * -> 0x5bd50 for 178-flips' drop record and the queue of dropped flips' owed completions
+ *    (appended after 178-fence at the merge: the record at 0x5bbe8, the 64-bit generation at
+ *    0x5bc48, the queue at 0x5bc50). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd50u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
