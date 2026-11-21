@@ -672,6 +672,16 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
      * 0xff mixed). A COPY between two twins needs both known and equal. */
     UCHAR TableLevel;
     UCHAR TableUnit;
+    /* Part 6 (C70, C71): the entries a COPY wrote, which VidMm's own page
+     * never received (one bit per entry of the 16 KiB table, 2,048), their
+     * count, and for a leaf the VA it covered when they were written (from
+     * the hierarchy; UINT64_MAX when written under different VAs). When
+     * VidMm moves the table, the new twin built from VidMm's page gets every
+     * marked entry invalid. An UPDATE of an entry clears its mark. Reset when
+     * the twin is made, cleared when it is released. */
+    ULONG CopyMarkCount;
+    uint64_t CopyMarkBaseVa;
+    uint64_t CopyMarks[32];
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
 /* Per-DMA-buffer paging-packet tracking (DeviceLock).
@@ -3924,6 +3934,10 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingCopyEntries;
     volatile LONG PagingCopyEntriesInvalidated;
     volatile LONG PagingCopyRangesSkipped;
+    /* Part 6, appended: twins carrying COPY marks, and the copied entries a
+     * rebuild from VidMm's page wrote invalid. */
+    volatile LONG PagingCopyMarkedTwins;
+    volatile LONG PagingCopyRebuildInvalidated;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4287,8 +4301,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba40 for part 4's GPU off: the dead state and its three counters
  *    (appended; they replaced the forced UPDATE's counters and waiver, the
  *    same 16 bytes);
- * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba50u,
+ * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended);
+ * -> 0x5ba58 for part 6's COPY mark counters (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba58u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -5660,6 +5675,8 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_C_DETAIL_COPY_INVALIDATED 30u
 #define AGXW_RULE_C_DETAIL_COPY_SKIPPED 31u
 #define AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED 32u
+/* Part 6: a rebuild from VidMm's page wrote entries a COPY had written invalid. */
+#define AGXW_RULE_C_DETAIL_COPY_REBUILD 33u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */

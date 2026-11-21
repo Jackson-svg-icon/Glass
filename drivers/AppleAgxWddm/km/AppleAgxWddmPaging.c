@@ -281,6 +281,47 @@ VOID AgxwFreePagingDmaTwin(
     }
 }
 
+/* Part 6 (C70, C71): the marks a COPY leaves on a twin (AppleAgxWddm.h).
+ * DeviceLock held. */
+#define AGXW_TWIN_ENTRIES ((ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)))
+_Static_assert(sizeof(((AGXW_PAGE_TABLE_SHADOW *)0)->CopyMarks) * 8u ==
+                   AGXW_PAGE_SIZE / sizeof(uint64_t),
+               "one COPY mark per entry of a 16 KiB table");
+
+static VOID AgxwCopyMarksResetLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin)
+{
+    if (Twin->CopyMarkCount != 0u && Adapter != NULL)
+        (VOID)InterlockedDecrement(&Adapter->PagingCopyMarkedTwins);
+    Twin->CopyMarkCount = 0u;
+    Twin->CopyMarkBaseVa = 0u;
+    RtlZeroMemory(Twin->CopyMarks, sizeof(Twin->CopyMarks));
+}
+
+static VOID AgxwCopyMarkSetLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index)
+{
+    const uint64_t bit = UINT64_C(1) << (Index & 63u);
+
+    if (Index >= AGXW_TWIN_ENTRIES || (Twin->CopyMarks[Index >> 6] & bit) != 0u)
+        return;
+    Twin->CopyMarks[Index >> 6] |= bit;
+    if (Twin->CopyMarkCount++ == 0u)
+        (VOID)InterlockedIncrement(&Adapter->PagingCopyMarkedTwins);
+}
+
+static VOID AgxwCopyMarkClearLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, ULONG Index)
+{
+    const uint64_t bit = UINT64_C(1) << (Index & 63u);
+
+    if (Twin->CopyMarkCount == 0u || Index >= AGXW_TWIN_ENTRIES ||
+        (Twin->CopyMarks[Index >> 6] & bit) == 0u)
+        return;
+    Twin->CopyMarks[Index >> 6] &= ~bit;
+    if (--Twin->CopyMarkCount == 0u) {
+        Twin->CopyMarkBaseVa = 0u;
+        (VOID)InterlockedDecrement(&Adapter->PagingCopyMarkedTwins);
+    }
+}
+
 static VOID AgxwPageTableShadowDiscardBacking(
     PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Shadow)
 {
@@ -297,6 +338,8 @@ static VOID AgxwPageTableShadowDiscardBacking(
                 &Adapter->PageTableTwinReserveInUse);
         twin->State = AGXW_PAGE_TABLE_TWIN_FREE;
     }
+    /* Part 6: its COPY marks go with it. */
+    AgxwCopyMarksResetLocked(Adapter, Shadow);
     RtlZeroMemory(Shadow, sizeof(*Shadow));
 }
 
@@ -1500,6 +1543,8 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
     if (shadow == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     shadow->Prepared = TRUE;
+    /* Part 6: a twin is made with no COPY marks. */
+    AgxwCopyMarksResetLocked(Adapter, shadow);
     twin = AgxwPageTableTwinReserveLocked(Adapter, OwnerProcess);
     if (twin == NULL) {
         AgxwPageTableShadowDiscardBacking(Adapter, shadow);
@@ -4848,6 +4893,87 @@ static BOOLEAN AgxwEntryNamesLiveTwinLocked(PAGXW_ADAPTER Adapter, uint64_t Entr
     return FALSE;
 }
 
+/* Part 6 (C70; the coordinator's ruling on c13j). Shadow was just built
+ * from VidMm's page (A13) for the UPDATE: VidMm moved a table there. Every
+ * entry a COPY wrote in the table it moved is written invalid here, before
+ * anything can reach the new twin: VidMm's page never received the copy, and
+ * after the move neither VidMm's older value nor our copied one is known to
+ * be current; a fault is the safe direction. For a leaf the moved table is a
+ * marked twin of the same process whose marks were written at the VA this
+ * UPDATE's own arguments name (FirstPteVirtualAddress less StartIndex); that
+ * twin's marks are then spent. A directory or root has no such VA in its
+ * UPDATE, so every marked twin of that process and level counts. The entries
+ * are added to the build's own count, so the commit writes them invalid in
+ * VidMm's new page too and marks the process (AgxwPageTableRebuildNoteLocked).
+ * Counted and journalled. DeviceLock held. */
+static VOID AgxwCopyMarksApplyToRebuildLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_TRANSACTION Transaction,
+    PAGXW_PAGE_TABLE_SHADOW Shadow,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update, uint64_t LogicalPageSize)
+{
+    PAGXW_PAGE_TABLE_TRANSACTION_SHADOW plan = NULL;
+    volatile LONG64 *twin;
+    uint64_t base = UINT64_MAX;
+    ULONG invalidated = 0u;
+    ULONG index;
+
+    if (InterlockedCompareExchange(&Adapter->PagingCopyMarkedTwins, 0, 0) == 0 ||
+        Shadow == NULL || Shadow->HardwareCpuAddress == NULL)
+        return;
+    for (index = 0u; index < Transaction->ShadowCount; index++) {
+        if (Transaction->Shadow[index].Shadow == Shadow && Transaction->Shadow[index].NewShadow &&
+            Transaction->Shadow[index].Rebuilt)
+            plan = &Transaction->Shadow[index];
+    }
+    if (plan == NULL)
+        return;
+    if (Update->PageTableLevel == 0u &&
+        (uint64_t)Update->StartIndex * LogicalPageSize <= (uint64_t)Update->FirstPteVirtualAddress)
+        base = (uint64_t)Update->FirstPteVirtualAddress -
+               (uint64_t)Update->StartIndex * LogicalPageSize;
+    twin = (volatile LONG64 *)Shadow->HardwareCpuAddress;
+    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW marked = &Adapter->PageTableShadows[index];
+        BOOLEAN exact;
+        ULONG word;
+
+        if (!marked->InUse || marked == Shadow || marked->CopyMarkCount == 0u ||
+            marked->OwnerProcess != Update->hProcess ||
+            marked->TableLevel != (UCHAR)Update->PageTableLevel)
+            continue;
+        exact = Update->PageTableLevel == 0u && base != UINT64_MAX &&
+                marked->CopyMarkBaseVa == base;
+        if (Update->PageTableLevel == 0u && !exact && marked->CopyMarkBaseVa != UINT64_MAX)
+            continue;
+        for (word = 0u; word < RTL_NUMBER_OF(marked->CopyMarks); word++) {
+            uint64_t bits = marked->CopyMarks[word];
+            ULONG bit;
+
+            for (bit = 0u; bits != 0u && bit < 64u; bit++) {
+                if ((bits & (UINT64_C(1) << bit)) == 0u)
+                    continue;
+                bits &= ~(UINT64_C(1) << bit);
+                if (twin[word * 64u + bit] != 0) {
+                    twin[word * 64u + bit] = 0;
+                    invalidated++;
+                }
+            }
+        }
+        if (exact)
+            AgxwCopyMarksResetLocked(Adapter, marked);
+    }
+    if (invalidated == 0u)
+        return;
+    plan->RebuildInvalidated += invalidated;
+    (VOID)InterlockedExchangeAdd(&Adapter->PagingCopyRebuildInvalidated, (LONG)invalidated);
+    AgxwG17RenderJournal(
+        Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
+        agxw_g17_ddi_drop_where((uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel, 0u,
+                                AGXW_RULE_C_DETAIL_COPY_REBUILD, 0u),
+        agxw_g17_ddi_drop_detail((uint64_t)Update->FirstPteVirtualAddress, invalidated, 0u, 0, 0, 0));
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+}
+
 static NTSTATUS AgxwUpdatePageTable(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
@@ -5228,6 +5354,8 @@ static NTSTATUS AgxwUpdatePageTable(
         return AgxwUpdateRefuse(
             Adapter, AGXW_UPDATE_DETAIL_SHADOW, status);
     }
+    AgxwCopyMarksApplyToRebuildLocked(
+        Adapter, table_transaction, table_shadow, Update, logical_page_size);
 
     if (initial_table_leaf) {
         PAGXW_PAGE_TABLE_SHADOW child_shadow = NULL;
@@ -5487,6 +5615,8 @@ static NTSTATUS AgxwUpdatePageTable(
             continue;
         }
         hardware_destination[index] = (LONG64)staged[index];
+        /* Part 6 (C71): VidMm's page and the twin agree here again. */
+        AgxwCopyMarkClearLocked(Adapter, table_shadow, destination_index + index);
         /* Rule A: record what the twin's entries now name (the revoke's
          * back-reference). */
         if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
@@ -5704,6 +5834,8 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
             (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, detail);
             return InternalStatus;
         }
+        AgxwCopyMarksApplyToRebuildLocked(
+            Adapter, table_transaction, table_shadow, Update, logical_page_size);
         /* The driver range keeps its objects (S4). An unplaceable VA leaves
          * the whole hardware twin unwritten; the submit refusal below then
          * carries the safety (D2). */
@@ -6228,6 +6360,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
         uint64_t first_destination;
         uint64_t count;
         uint64_t first_va = 0u;
+        uint64_t copy_base = UINT64_MAX;
         uint32_t skip_first = 0u;
         uint32_t skip_count = 0u;
         ULONG skip_valid = 0u;
@@ -6292,6 +6425,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 continue;
             }
             first_va = base_va + first_destination * NTASI_AGX_UAT_PAGE_SIZE;
+            copy_base = base_va;
             /* UPDATE's driver-range guard, by UPDATE's own helper: in a
              * guarded process the entries inside the driver range are not
              * written; an unplaceable span writes none (C54). */
@@ -6315,6 +6449,13 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             Adapter, (volatile LONG64 *)staged, (ULONG)count, source->TableLevel,
             destination->OwnerProcess);
         to = (volatile LONG64 *)destination->HardwareCpuAddress + first_destination;
+        /* Part 6 (C70): the entries written here are not in VidMm's page.
+         * A leaf's marks remember the VA it covered (UINT64_MAX once two
+         * COPYs into it disagree); a directory's or root's take no VA. */
+        if (destination->CopyMarkCount == 0u)
+            destination->CopyMarkBaseVa = copy_base;
+        else if (destination->CopyMarkBaseVa != copy_base)
+            destination->CopyMarkBaseVa = UINT64_MAX;
         for (index = 0u; index < (ULONG)count; index++) {
             if (index - skip_first < skip_count) {
                 if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
@@ -6322,6 +6463,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 continue;
             }
             to[index] = (LONG64)staged[index];
+            AgxwCopyMarkSetLocked(Adapter, destination, (ULONG)first_destination + index);
             /* Rule A: what the twin's leaves now name. */
             if (source->TableLevel == 0u && (staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
                 destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
