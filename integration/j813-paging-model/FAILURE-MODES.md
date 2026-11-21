@@ -14,6 +14,15 @@ A page that Windows takes back (an aperture unmap, an eviction, a move) is never
 - A6. A driver-private mapping (snapshot slot, DMA twin, driver range) still names pages of an allocation that Windows evicted or moved. (desk for the display side.)
 - A7. A remap of the same aperture offset to a new MDL leaves the twin bound to the previous generation and the resolver still returns the old hardware page.
 
+Added 2026-11-21 for ruling 1 (revoke a range), written before the cases a8-a10:
+
+- A8. The revoke misses a leaf that names a page of the range: the leaf names the 16 KiB frame holding the page (any of its four 4 KiB pages), sits in another process's twin, in a twin made by copying VidMm's page (no write through UPDATE ever recorded it), or in a twin whose record of what its leaves name is stale.
+- A9. The revoke invalidates an entry that does not name the range: a leaf of a neighbouring allocation that stays mapped, a table pointer (a twin), a driver page.
+- A10. The revoke runs before the unmap is certain (an unmap refused afterwards has changed twins, against R4), or after the PFN snapshot is cleared (it has nothing to compare with).
+- A11. The GPU's translation cache is not flushed after leaves were revoked, or the flush comes after the unmap has completed. On G17 the flush is the synchronous TLBI-all (AgxwG17RenderNoteFlushTlb); on G13/G14, every user ASID.
+- A12. A revoked leaf leaves no trace: the process whose leaf it was is not marked (its VA space now has a hole VidMm does not know about), the event is not counted.
+- A13 (desk). A revoked leaf comes back when VidMm evicts and restores that leaf table: the restored copy of VidMm's page still holds it, and a twin made for it by a non-initial UPDATE copies it.
+
 ## Rule B. No resolver path hands the GPU a raw page as a table page
 
 Every table pointer the kernel writes for the GPU (parent entries, roots, the flush target) names a 16 KiB physically contiguous page that the kernel owns and fills: a twin. Never VidMm's 4 KiB page, never the first of four discontiguous pages.
@@ -68,6 +77,6 @@ dxgmms2 accepts only STATUS_SUCCESS and a genuine STATUS_GRAPHICS_INSUFFICIENT_D
 
 ## Which case drives which failure mode
 
-- A1: a1_unmap_leaves_old_page. A2: a2_unmap_keeps_twin. A7: a7_remap_new_pages_same_offset. A3-A6: not driven (A3 is c8; A4 needs the UPDATE path; A5 and A6 are desk).
+- A1: a1_unmap_leaves_old_page. A2: a2_unmap_keeps_twin. A7: a7_remap_new_pages_same_offset. A3-A6: not driven (A3 is c8; A4 needs the UPDATE path; A5 and A6 are desk). A8, A9, A11, A12: a8_revoke_every_naming_leaf (two processes; a copied twin; a neighbour and a table pointer that must survive). A10: a9_revoke_only_when_unmap_completes. A11 on G14: a10_revoke_flushes_every_asid. A13: desk.
 - B1: b1_system_table_without_twin. B2: b3_aperture_table_no_twin (b2_aperture_table_bound_twin is the good case). B4: b4_dummy_as_table. B6, B7: b5_leaf_16k_never_twin. B8, B9: b6_table_entry_written_invalid (the real AgxwPrepareTableEntries and the after-commit note; the commit between them, inside AgxwUpdatePageTable, is read until the UPDATE path joins the harness, ruling 8). B3, B10, B12: r2_set_root_no_twin (the real AgxwSetRootPageTable; r1_set_root_twin is the good case). B5, B11: r3_set_root_reserve_exhausted, and b6 for the child path. B13: f1_flush_root_no_twin, f2_flush_root_reserve_exhausted (the real AgxwFlushTlb on a G14 model). B14-B19, two processes: o1_set_root_other_process_twin (B17; A's empty root twin offered to B), o2_set_root_after_owner_destroyed (B19, B15), o3_set_root_unowned_table (B15, B16), o3_set_root_own_non_root_table (B16, B18), o3_set_root_rebound_twin (B14, B18); the same through FLUSH_TLB: o4_flush_root_other_process_twin, o5_flush_root_after_owner_destroyed, o6_flush_root_non_root_tables (B16, B18, B19). B20: b7_new_twin_zeroed. B21: b8_set_root_other_process_history. B22: b9_directory_names_other_process_table (the real AgxwPrepareTableEntries and AgxwPageTableTransactionPrepareCpuShadowLocked).
 - C1: c1_map_after_unmaps, c2_random_legal_walk. C2: c3_map_owner_busy, c4_replay_owner_busy, c5_ledger_full. C3: c6_unmap_owner_busy, c7_unmap_display_holding, c8_unmap_cuts_table_page. C7: c9_operation_codes (recorded, not judged). C4-C6, C8-C10: not driven (stand-ins).

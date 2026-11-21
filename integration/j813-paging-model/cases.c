@@ -1249,6 +1249,112 @@ static void a_unmap(void)
           ok, (unsigned long long)pa);
 }
 
+/* ---- rule A, ruling 1: revoke a range ------------------------------------ */
+
+#ifndef AGXW_RULE_A_DETAIL_REVOKED
+#define AGXW_RULE_A_DETAIL_REVOKED 27u
+#endif
+
+static uint64_t leaf_for(uintptr_t alloc, SIZE_T page)
+{
+    return ((uint64_t)backing_pfn(alloc, page) << PAGE_SHIFT) | 0x3u;   /* valid, page */
+}
+
+static void twin_set(PAGXW_PAGE_TABLE_SHADOW s, unsigned index, uint64_t entry)
+{
+    memcpy((uint8_t *)s->HardwareCpuAddress + index * 8u, &entry, sizeof(entry));
+}
+
+static uint64_t twin_get(PAGXW_PAGE_TABLE_SHADOW s, unsigned index)
+{
+    uint64_t e;
+    memcpy(&e, (const uint8_t *)s->HardwareCpuAddress + index * 8u, sizeof(e));
+    return e;
+}
+
+static void a_revoke(void)
+{
+    NTSTATUS sm, sx, sy, sc, su;
+    PAGXW_PAGE_TABLE_SHADOW t1, t2, t3 = NULL;
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const uint64_t fx = leaf_for((uintptr_t)x, 0), fy = leaf_for((uintptr_t)y, 0), ptr = 0x40000000ull | 0x3u;
+    ULONG da = 0, db = 0;
+    LONG ma, mb;
+
+    begin("A", "a8_revoke_every_naming_leaf");
+    A.ProcessList = &proc;
+    two_processes();
+    model_add_allocation(x);
+    model_add_allocation(y);
+    t1 = bind_twin(4, 16384, 0x700000u, &sm);            /* B's leaf table */
+    sx = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    sy = vidmm_map(&dev, y, 20100, 4, 0, NULL);          /* a neighbour that stays mapped */
+    twin_set(t1, 0, fx);                                  /* names x's frame */
+    twin_set(t1, 2, fy);                                  /* names y's frame: must survive */
+    twin_set(t1, 3, ptr);                                 /* a table pointer: must survive */
+    t2 = make_twin(0x3c100000ull, &procA, 0);             /* A's leaf table */
+    if (t2) twin_set(t2, 5, ((uint64_t)backing_pfn((uintptr_t)x, 2) << PAGE_SHIFT & ~0x3fffull) | 0x3u);
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    memcpy(vidmm_table_page + 7 * 8, &fx, sizeof(fx));    /* a twin made by copying VidMm's page */
+    model_add_cpu_page(vidmm_table_page, 0x3c200000ull);
+    {
+        PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+        sc = AgxwPageTableTransactionBeginLocked(&A, &tx);
+        if (sc == STATUS_SUCCESS) sc = PREPARE_CPU_SHADOW(tx, vidmm_table_page, &proc, FALSE, &t3);
+        if (sc == STATUS_SUCCESS) AgxwPageTableTransactionCommitLocked(tx);
+        else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+    }
+    su = vidmm_unmap(&dev, x, 20000, 4);                 /* VidMm does NOT invalidate first */
+    ma = process_marks_of(&procA, &da);
+    mb = process_marks_of(&proc, &db);
+    CHECK(sm == 0 && sx == 0 && sy == 0 && sc == 0 && t2 != NULL && t3 != NULL && su == 0 &&
+          twin_get(t1, 0) == 0u && twin_get(t2, 5) == 0u && twin_get(t3, 7) == 0u,
+          "after the unmap no leaf names the range: B's, A's and a copied twin's leaves are invalid "
+          "(0x%llx 0x%llx 0x%llx)", (unsigned long long)twin_get(t1, 0),
+          t2 ? (unsigned long long)twin_get(t2, 5) : 0ull, t3 ? (unsigned long long)twin_get(t3, 7) : 0ull);
+    CHECK(twin_get(t1, 2) == fy && twin_get(t1, 3) == ptr,
+          "a neighbour's leaf and a table pointer are left as they were (0x%llx 0x%llx)",
+          (unsigned long long)twin_get(t1, 2), (unsigned long long)twin_get(t1, 3));
+    CHECK(model.g17_flush_notes >= 1u && A.PagingRevokedLeaves == 3,
+          "the GPU's translation cache is flushed before the unmap returns, and the three revoked leaves "
+          "are counted (flushes %u, revoked %ld)", model.g17_flush_notes, (long)A.PagingRevokedLeaves);
+    CHECK(ma == 1 && da == AGXW_RULE_A_DETAIL_REVOKED && mb == 1 && db == AGXW_RULE_A_DETAIL_REVOKED,
+          "both processes whose leaves were revoked are marked (A %ld detail %lu, B %ld detail %lu)",
+          (long)ma, (unsigned long)da, (long)mb, (unsigned long)db);
+
+    begin("A", "a9_revoke_only_when_unmap_completes");
+    A.ProcessList = &proc;
+    model_add_allocation(x);
+    t1 = bind_twin(4, 16384, 0x700000u, &sm);
+    sx = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    twin_set(t1, 0, fx);
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
+            ledger[i].DisplayReferenceCount = 1;         /* an unmap that may be refused (c7's shape) */
+    su = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(sm == 0 && sx == 0 &&
+          ((!NT_SUCCESS(su) && twin_get(t1, 0) == fx && model.g17_flush_notes == 0u && process_marks(NULL) == 0) ||
+           (NT_SUCCESS(su) && twin_get(t1, 0) == 0u)),
+          "the revoke happens only when the unmap completes: refused, nothing changed; completed, the leaf "
+          "revoked (0x%08x, leaf 0x%llx, flushes %u)", su, (unsigned long long)twin_get(t1, 0),
+          model.g17_flush_notes);
+
+    begin("A", "a10_revoke_flushes_every_asid");
+    A.ProcessList = &proc;
+    model.g14 = TRUE;
+    A.HardwareState.started = 1u;
+    A.UserUat.kernel_root_configured = 1u;
+    A.UserUat.ops.tlbi_asid = model_tlbi_asid;
+    model_add_allocation(x);
+    t1 = bind_twin(4, 16384, 0x700000u, &sm);
+    sx = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    twin_set(t1, 0, fx);
+    su = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(sm == 0 && sx == 0 && su == 0 && twin_get(t1, 0) == 0u && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS,
+          "on G13/G14 a revoke invalidates every user ASID before the unmap returns (0x%08x, leaf 0x%llx, %u)",
+          su, (unsigned long long)twin_get(t1, 0), model.tlbi);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1269,6 +1375,7 @@ int main(void)
     o_flush_root_ownership();
     b_zeroing_history_tables();
     a_unmap();
+    a_revoke();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
 }

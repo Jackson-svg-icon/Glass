@@ -234,7 +234,7 @@ struct _AGXW_ADAPTER {
     /* the failure record and counters */
     volatile LONG PagingFailureCount, PagingFailureDetail, PagingFailureLatched,
         PagingFailureLatchedDetail, PagingFailureOperation, PagingFailureStatus, PagingPoisoned;
-    volatile LONG PagingDroppedUpdates, PagingEvidencePending, PagingEvidenceFlush;
+    volatile LONG PagingDroppedUpdates, PagingEvidencePending, PagingEvidenceFlush, PagingRevokedLeaves;
     /* the SetRootPageTable trace (AgxwSetRootTraceEntry/Terminal) */
     volatile LONG SetRootCalls, SetRootSuccesses, SetRootFailures, SetRootLastStage, SetRootLastDetail,
         SetRootContextLow, SetRootContextHigh, SetRootSegmentId, SetRootOffsetLow, SetRootOffsetHigh,
