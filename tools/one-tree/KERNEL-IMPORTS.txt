@@ -67,18 +67,18 @@ ntoskrnl.exe!KeWaitForSingleObject
 ntoskrnl.exe!MmAllocateContiguousMemorySpecifyCache
 ntoskrnl.exe!MmAllocateContiguousMemorySpecifyCacheNode
 ntoskrnl.exe!MmAllocateContiguousNodeMemory
-ntoskrnl.exe!MmAllocateMappingAddress
+ntoskrnl.exe!MmAllocateMappingAddress  # in H2 too; reserves the two paging frame windows at adapter start (part 8 condition 3: a VIRTUAL chunk cannot fail after its first byte); already used by the alias scratch windows
 ntoskrnl.exe!MmFreeContiguousMemory
 ntoskrnl.exe!MmFreeContiguousMemorySpecifyCache
-ntoskrnl.exe!MmFreeMappingAddress
+ntoskrnl.exe!MmFreeMappingAddress  # in H2 too; frees the paging frame windows at teardown
 ntoskrnl.exe!MmGetPhysicalAddress
 ntoskrnl.exe!MmGetPhysicalMemoryRanges
 ntoskrnl.exe!MmMapIoSpaceEx
 ntoskrnl.exe!MmMapLockedPagesSpecifyCache
-ntoskrnl.exe!MmMapLockedPagesWithReservedMapping
+ntoskrnl.exe!MmMapLockedPagesWithReservedMapping  # in H2 too; maps a paging frame chunk into its reserved window, allocating no system address space
 ntoskrnl.exe!MmUnmapIoSpace
 ntoskrnl.exe!MmUnmapLockedPages
-ntoskrnl.exe!MmUnmapReservedMapping
+ntoskrnl.exe!MmUnmapReservedMapping  # in H2 too; unmaps that chunk before the frame helper returns
 ntoskrnl.exe!ObReferenceObjectByHandle
 ntoskrnl.exe!ObfDereferenceObject
 ntoskrnl.exe!ObfReferenceObject
