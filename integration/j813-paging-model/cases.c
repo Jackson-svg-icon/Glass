@@ -3018,6 +3018,214 @@ static void c_copy_marks_abort(void)
           nt ? (unsigned long long)twin_get(nt, 1) : 0ull);
 }
 
+
+/* ---- part 7: physical pages reused (the independent review's C1, C2,
+ * H1, H2). Committed RED: the fix follows the coordinator's gate list. ---- */
+
+static AGXW_DEVICE devA;                   /* a device of process A */
+static uint8_t u_page8[16384] __attribute__((aligned(16384)));
+#define U_P8_PA UINT64_C(0x3c800000)
+
+/* A16, A17: X at leaf 0 of B's table; X's range unmapped with no
+ * invalidating UPDATE (the revoke zeroes our twin; VidMm's page still names
+ * X's frame); X's physical pages reused for W (of B, or of A); then VidMm
+ * moves the table: its page restored into u_page8 and UPDATEd. */
+static void a_reuse_rebuild(void)
+{
+    HANDLE x = (HANDLE)0x1301, w = (HANDLE)0x1308;
+    PAGXW_PAGE_TABLE_SHADOW t, nt;
+    PFN_NUMBER pfns[4];
+    NTSTATUS s[5];
+
+    for (int other = 0; other < 2; other++) {
+        begin("A", other ? "a16b_rebuild_reused_frame_other_process" : "a16_rebuild_reused_frame_other_allocation");
+        A.ProcessList = &proc;
+        proc.NumPasid = 1u;
+        two_processes();
+        devA.Magic = AGXW_DEVICE_MAGIC;
+        devA.Adapter = &A;
+        devA.KmdProcess = &procA;
+        model_add_allocation(x);
+        model_add_allocation(w);
+        s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+        t = u_leaf_mapped(x, 20000, &s[1], &s[2]);
+        s[3] = vidmm_unmap(&dev, x, 20000, 4);
+        for (unsigned i = 0; i < 4u; i++) pfns[i] = backing_pfn((uintptr_t)x, i);
+        s[4] = vidmm_map(other ? &devA : &dev, w, 20400, 4, 0, pfns);   /* the system reused X's pages */
+        memcpy(u_page8, vidmm_table_page, sizeof(u_page8));               /* VidMm's restore */
+        model_add_cpu_page(u_page8, U_P8_PA);
+        memset(u_ptes, 0, sizeof(u_ptes));
+        (void)vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 2u * 16384u, NULL, &proc, u_page8, 0);
+        nt = twin_of(U_P8_PA, &proc);
+        CHECK(all_success(s, 5) && t != NULL && twin_get(t, 0) == 0u &&
+                  leaf_names(page_get(vidmm_table_page, 0), (uintptr_t)x, 0) && nt != NULL &&
+                  !leaf_names(twin_get(nt, 0), (uintptr_t)x, 0),
+              "no leaf names a page owned by another %s: after the revoke, the reuse of X's pages for W and a move "
+              "of the table, the rebuilt leaf must not name them (rebuilt 0x%llx)",
+              other ? "process's allocation" : "allocation", nt ? (unsigned long long)twin_get(nt, 0) : 0ull);
+    }
+}
+
+/* B's leaf table L1 on U_LEAF_PA, its aperture backing mapped at 40000 (the
+ * twin bound), X at entry 0 and Y at entry 1. */
+static PAGXW_PAGE_TABLE_SHADOW b_table_with_leaves(HANDLE x, HANDLE y, NTSTATUS *s)
+{
+    PFN_NUMBER pfns[4];
+    PAGXW_PAGE_TABLE_SHADOW t;
+
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[2], &s[3]);
+    u_ptes_aperture(20100);
+    s[4] = vidmm_update(0, 0x0u, 4u, 4u, U_LEAF_VA + 16384u, y, &proc, vidmm_table_page, 0);
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_LEAF_PA >> PAGE_SHIFT) + i);
+    s[5] = vidmm_map(NULL, NULL, 40000, 4, 0, pfns);
+    return t;
+}
+
+static int twin_zero_outside(PAGXW_PAGE_TABLE_SHADOW t, unsigned first, unsigned count)
+{
+    if (t == NULL) return 0;
+    for (unsigned i = 0; i < 2048u; i++)
+        if ((i < first || i >= first + count) && twin_get(t, i) != 0u) return 0;
+    return 1;
+}
+
+static void b_reuse(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t, n;
+    PFN_NUMBER pfns[4];
+    NTSTATUS s[9];
+
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_LEAF_PA >> PAGE_SHIFT) + i);
+
+    /* B29: L1's page freed and given to L2 (a leaf for another VA range). */
+    begin("B", "b16_rebind_recycled_table_page");
+    t = b_table_with_leaves(x, y, s);
+    s[6] = vidmm_unmap(NULL, NULL, 40000, 4);                 /* L1 freed: its twin detached */
+    s[7] = vidmm_map(NULL, NULL, 40100, 4, 0, pfns);          /* the page to L2: the twin rebound */
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[8] = vidmm_update(0, 0x2u, 16u, 4u, U_LEAF_VA + (UINT64_C(96) << 20) + 4u * 16384u, NULL, &proc,
+                        vidmm_table_page, 0);                 /* L2's first, partial, InitialUpdate */
+    n = twin_of(U_LEAF_PA, &proc);
+    CHECK(all_success(s, 9) && t != NULL && n != NULL && twin_zero_outside(n, 4u, 1u),
+          "a table page given to another table of the same process gets a twin zeroed or rebuilt, not the old "
+          "table's entries (entries 0x%llx 0x%llx)", n ? (unsigned long long)twin_get(n, 0) : 0ull,
+          n ? (unsigned long long)twin_get(n, 1) : 0ull);
+
+    /* B30: L1's page recycled as a directory of B. */
+    begin("B", "b16b_leaf_page_recycled_as_directory");
+    t = b_table_with_leaves(x, y, s);
+    s[6] = vidmm_unmap(NULL, NULL, 40000, 4);
+    s[7] = vidmm_map(NULL, NULL, 40100, 4, 0, pfns);
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[8] = vidmm_update(1, 0x2u, 5u, 1u, 0, NULL, &proc, vidmm_table_page, 0);   /* a directory's InitialUpdate */
+    n = twin_of(U_LEAF_PA, &proc);
+    CHECK(all_success(s, 9) && t != NULL && n != NULL && twin_zero_outside(n, 5u, 1u),
+          "a leaf-table page recycled as a directory keeps none of the leaf's entries, which the GPU would read as "
+          "table descriptors (entries 0x%llx 0x%llx)", n ? (unsigned long long)twin_get(n, 0) : 0ull,
+          n ? (unsigned long long)twin_get(n, 1) : 0ull);
+
+    /* B31: a directory page recycled as a leaf. */
+    begin("B", "b16c_directory_page_recycled_as_leaf");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[1], &s[2]);                 /* the leaf the directory will name */
+    memset(u_page4, 0, sizeof(u_page4));
+    model_add_cpu_page(u_page4, U_P4_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(1, 0x3u, 0, agxw_page_table_entry_count(1u), 0, NULL, &proc, u_page4, 0);
+    u_ptes[0] = table_pte(0, U_LEAF_PA);
+    s[4] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, u_page4, 0);   /* entry 3: a table pointer */
+    memset(u_page4, 0, sizeof(u_page4));
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[5] = vidmm_update(0, 0x2u, 16u, 4u, U_LEAF_VA + (UINT64_C(128) << 20) + 4u * 16384u, NULL, &proc, u_page4, 0);
+    n = twin_of(U_P4_PA, &proc);
+    CHECK(all_success(s, 6) && t != NULL && n != NULL && twin_zero_outside(n, 4u, 1u),
+          "a directory page recycled as a leaf keeps no table pointer, which the GPU would read as a leaf naming a "
+          "twin (entry 3 0x%llx)", n ? (unsigned long long)twin_get(n, 3) : 0ull);
+
+    /* B32: A's twin for page P (A alive), P reused for a system table. */
+    begin("B", "b16d_system_adopts_process_twin");
+    A.ProcessList = &proc;
+    two_processes();
+    procA.DeviceReferences = 1u;
+    {
+        PAGXW_PAGE_TABLE_SHADOW ta = make_twin(U_P5_PA, &procA, 0xcd), sys;
+        memset(u_page5, 0, sizeof(u_page5));
+        model_add_cpu_page(u_page5, U_P5_PA);
+        memset(u_ptes, 0, sizeof(u_ptes));
+        s[0] = vidmm_update(0, 0x2u, 0, 4u, U_LEAF_VA + (UINT64_C(160) << 20), NULL, NULL, u_page5, 0);
+        sys = NULL;
+        for (unsigned i = 0; i < SHADOWS; i++)
+            if (shadows[i].InUse && shadows[i].CanonicalPhysicalAddress == U_P5_PA &&
+                shadows[i].OwnerProcess != &procA) sys = &shadows[i];
+        CHECK(ta != NULL && ta->OwnerProcess == &procA && twin_get(ta, 0) == UINT64_C(0xcdcdcdcdcdcdcdcd) &&
+                  sys != NULL && twin_zero_outside(sys, 0u, 1u),
+              "a page reused for a system table never adopts the process's twin: A's stays A's and untouched, the "
+              "system table gets its own empty twin (0x%08x, A's entry 0x%llx, system twin %s)", s[0],
+              ta ? (unsigned long long)twin_get(ta, 0) : 0ull, sys ? "made" : "none");
+    }
+
+    /* B33: an unowned (system) twin claimed by B. */
+    begin("B", "b16e_unowned_twin_claimed");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    {
+        PAGXW_PAGE_TABLE_SHADOW ts = make_twin(U_P5_PA, NULL, 0xcd), tb;
+        memset(u_page5, 0, sizeof(u_page5));
+        model_add_cpu_page(u_page5, U_P5_PA);
+        memset(u_ptes, 0, sizeof(u_ptes));
+        s[0] = vidmm_update(0, 0x2u, 0, 4u, U_LEAF_VA + (UINT64_C(192) << 20), NULL, &proc, u_page5, 0);
+        tb = twin_of(U_P5_PA, &proc);
+        CHECK(ts != NULL && tb != NULL && twin_zero_outside(tb, 0u, 1u),
+              "a process's first UPDATE of a page with an unowned twin gets none of that table's entries (0x%08x, "
+              "entry 1 0x%llx)", s[0], tb ? (unsigned long long)twin_get(tb, 1) : 0ull);
+    }
+}
+
+/* C73, C74. */
+static void c_reuse(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308;
+    NTSTATUS s[4];
+    int ok;
+
+    begin("C", "c16_virtual_op_after_revoke");
+    ok = v_tables(x, y);                                       /* the paging process maps X at U_LEAF_VA */
+    model_add_allocation(w);
+    s[0] = vidmm_unmap(&dev, x, 20000, 4);                     /* no invalidating UPDATE: the revoke */
+    s[1] = vidmm_map(&dev, w, 20000, 4, 0, NULL);              /* new pages at the same offsets */
+    s[2] = v_fill(w, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);       /* through the VA VidMm still maps */
+    CHECK(ok && s[0] == 0 && s[1] == 0 && NT_SUCCESS(s[2]) && A.PagingPoisoned == 0,
+          "after the revoke, a VIRTUAL_FILL through the paging process's own address never fails fatally (0x%08x "
+          "0x%08x 0x%08x, poisoned %ld)", s[0], s[1], s[2], (long)A.PagingPoisoned);
+
+    begin("C", "c16b_shared_canonical_system_lookup");
+    A.ProcessList = &proc;
+    two_processes();
+    procA.DeviceReferences = 1u;
+    {
+        PAGXW_PAGE_TABLE_SHADOW ta = make_twin(U_P5_PA, &procA, 0), tb = make_twin(U_P5_PA, &proc, 0);
+        memset(u_page5, 0, sizeof(u_page5));
+        model_add_cpu_page(u_page5, U_P5_PA);
+        memset(u_ptes, 0, sizeof(u_ptes));
+        s[0] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA + (UINT64_C(224) << 20), NULL, NULL, u_page5, 0);
+        CHECK(ta != NULL && tb != NULL && ta != tb && NT_SUCCESS(s[0]) && A.PagingPoisoned == 0,
+              "two twins sharing one physical page never make a system-process lookup of it fail into the poison "
+              "(0x%08x, poisoned %ld, detail %ld)", s[0], (long)A.PagingPoisoned, (long)A.PagingFailureDetail);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3053,6 +3261,9 @@ int main(void)
     c_copy_rebuild();
     c_copy_marks();
     c_copy_marks_abort();
+    a_reuse_rebuild();
+    b_reuse();
+    c_reuse();
     c_copy_page_table_entries();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
