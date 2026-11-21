@@ -319,8 +319,10 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
                          AgxwDisplayFlipWorker, Adapter);
     /* Producer S1 (I1.5, E2): the park's one-shot timer and DPC live in the
      * adapter from AddDevice on: nothing is allocated at the flip start, the
-     * clock rate is not raised, and nothing is freed under a queued DPC. */
-    KeInitializeTimer(&Adapter->DisplayParkTimer);
+     * clock rate is not raised, and nothing is freed under a queued DPC.
+     * KeInitializeTimerEx with NotificationTimer is what KeInitializeTimer
+     * does, through an import the last loaded kernel already had. */
+    KeInitializeTimerEx(&Adapter->DisplayParkTimer, NotificationTimer);
     KeInitializeDpc(&Adapter->DisplayParkDpc, AgxwDisplayParkDpc, Adapter);
     ExInitializeWorkItem(&Adapter->DisplayResyncWorkItem,
                          AgxwDisplayResyncWorker, Adapter);
