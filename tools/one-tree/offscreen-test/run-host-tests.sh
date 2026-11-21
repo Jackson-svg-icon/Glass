@@ -82,12 +82,22 @@ else
         bad 5 "DeleteFileW(g_out) / DeleteFileW(g_tmp) not found"
     fi
 
-    # Row 6: crash handlers; the core allocates nothing and prints nothing.
-    filters=$(grep -c 'SetUnhandledExceptionFilter(' "$m")
-    if [ "$filters" -ge 2 ] && grep -q 'signal(SIGABRT' "$m"; then
-        ok 6 "SetUnhandledExceptionFilter $filters times; signal(SIGABRT)"
+    # Row 6: crash handlers (the exception filter and SIGABRT, through one
+    # installer) set before the arguments are read and again after the device
+    # is made; the core allocates nothing and prints nothing.
+    awk '/^install_crash_handlers\(/ { on = 1 } on { print } on && /^}$/ { exit }' "$m" > "$out/install.c"
+    awk '/^wmain\(/ { on = 1 } on { print } on && /^}$/ { exit }' "$m" > "$out/wmain6.c"
+    first_inst=$(grep -n 'install_crash_handlers()' "$out/wmain6.c" | sed -n 1p | cut -d: -f1)
+    second_inst=$(grep -n 'install_crash_handlers()' "$out/wmain6.c" | sed -n 2p | cut -d: -f1)
+    parse_at=$(grep -n 'otest_parse_args(' "$out/wmain6.c" | head -1 | cut -d: -f1)
+    device_at=$(grep -n 'g_create_device(' "$out/wmain6.c" | head -1 | cut -d: -f1)
+    if grep -q 'SetUnhandledExceptionFilter(on_crash)' "$out/install.c" &&
+       grep -q 'signal(SIGABRT, on_abort)' "$out/install.c" &&
+       [ -n "$first_inst" ] && [ -n "$second_inst" ] && [ -n "$parse_at" ] && [ -n "$device_at" ] &&
+       [ "$first_inst" -lt "$parse_at" ] && [ "$second_inst" -gt "$device_at" ]; then
+        ok 6 "filter and SIGABRT installed before the arguments (line $first_inst) and after the device (line $second_inst)"
     else
-        bad 6 "SetUnhandledExceptionFilter $filters times or no signal(SIGABRT)"
+        bad 6 "crash handlers: installer or its two calls (before parse, after device) not found"
     fi
     if grep -Eq '(^|[^_[:alnum:]])(malloc|calloc|realloc|free|strdup|printf|sprintf|snprintf|vsnprintf|fprintf|puts|fputs)[[:space:]]*\(' \
            "$out/core.c"; then
