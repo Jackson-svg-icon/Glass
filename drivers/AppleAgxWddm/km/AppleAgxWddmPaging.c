@@ -5676,6 +5676,63 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
     return STATUS_SUCCESS;
 }
 
+/* Part 4 (detail 185 past its bound; ruling 2 applied, FAILURE-MODES
+ * C40-C42). The shadow-writer gate's holder is GPU work (class A) that did
+ * not end within the gate's bound (Memory.c: three 5 s waits). The UPDATE
+ * does not fail. In order: the adapter stops taking GPU work; the GPU is cut
+ * off from the entries this update touches (every 16 KiB entry of its range
+ * invalidated in the twin of the table it updates, then the translation
+ * cache flushed: the synchronous TLBI-all on G17, every user ASID
+ * elsewhere), so the job in flight cannot walk a half-updated table; then
+ * the update is applied through the normal path with the writer check
+ * waived for it alone. A job that faults afterwards is acceptable. DeviceLock
+ * held. */
+static NTSTATUS AgxwUpdatePageTableForcedLocked(
+    PAGXW_ADAPTER Adapter,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
+{
+    UINT flags = AgxwUpdateFlagsValue(&Update->Flags);
+    PAGXW_PAGE_TABLE_SHADOW twin = NULL;
+    PHYSICAL_ADDRESS canonical;
+    uint32_t destination = 0u;
+    uint32_t count = 0u;
+    uint32_t index;
+    NTSTATUS status;
+
+    (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
+    (VOID)InterlockedIncrement(&Adapter->PagingShadowWriterForced);
+    if (Update->PageTableLevel == 0u &&
+        Update->PageTableAddress.CpuVirtual != NULL) {
+        (VOID)agxw_leaf_drop_span(
+            Update->StartIndex, Update->NumPageTableEntries,
+            (flags & 0x8u) != 0u ? 1u : 0u, &destination, &count);
+        canonical = MmGetPhysicalAddress(Update->PageTableAddress.CpuVirtual);
+        if (count != 0u && canonical.QuadPart > 0 &&
+            AgxwFindPageTableShadowByCanonicalPhysicalLocked(
+                Adapter, (uint64_t)canonical.QuadPart, Update->hProcess,
+                &twin) &&
+            twin != NULL && twin->InUse && twin->HardwareCpuAddress != NULL) {
+            volatile LONG64 *entries =
+                (volatile LONG64 *)twin->HardwareCpuAddress + destination;
+
+            for (index = 0u; index < count; index++)
+                entries[index] = 0;
+        }
+    }
+    KeMemoryBarrier();
+    if (AgxwUsesG17Backend(Adapter)) {
+        AgxwG17RenderNoteFlushTlb(Adapter);
+    } else if (Adapter->UserUat.ops.tlbi_asid != NULL) {
+        for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++)
+            Adapter->UserUat.ops.tlbi_asid(
+                Adapter->UserUat.ops.context, index + 1u);
+    }
+    (VOID)InterlockedExchange(&Adapter->PagingShadowWriterWaived, 1);
+    status = AgxwUpdatePageTable(Adapter, Update);
+    (VOID)InterlockedExchange(&Adapter->PagingShadowWriterWaived, 0);
+    return status;
+}
+
 /* ---- Part 3, step 3: VIRTUAL_TRANSFER and VIRTUAL_FILL of an aperture
  * allocation, as CPU work through the aperture pages (FAILURE-MODES C32-C37).
  * They are class B users: the whole operation is one DeviceLock critical
@@ -6462,7 +6519,25 @@ NTSTATUS AgxwBuildPagingBuffer(
                     status = AgxwUpdatePageTable(
                         adapter,
                         &pBuildPagingBuffer->UpdatePageTable);
+                    /* Part 4: GPU work still writes the binding after the
+                     * gate's wait: the same holder past the same bound. */
+                    if (status == STATUS_DEVICE_BUSY &&
+                        InterlockedCompareExchange(
+                            &adapter->PagingFailureDetail, 0, 0) ==
+                            AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE)
+                        status = AgxwUpdatePageTableForcedLocked(
+                            adapter, &pBuildPagingBuffer->UpdatePageTable);
                 }
+            } else if (status == STATUS_IO_TIMEOUT) {
+                /* Part 4 (ruling 2): the gate held past its bound by GPU
+                 * work (class A): the UPDATE is forced, not failed. */
+                AgxwPagingLock(adapter);
+                paging_lock_held = TRUE;
+                status = AgxwPagingAdapterReady(adapter)
+                             ? AgxwUpdatePageTableForcedLocked(
+                                   adapter,
+                                   &pBuildPagingBuffer->UpdatePageTable)
+                             : STATUS_DEVICE_NOT_READY;
             }
         }
         if (!NT_SUCCESS(status) && status != STATUS_DEVICE_BUSY) {

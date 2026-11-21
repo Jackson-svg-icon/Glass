@@ -4530,8 +4530,14 @@ static NTSTATUS AgxwLeafTransactionValidateOldBindingLocked(
     page = &record->Page;
     alias = &record->Alias;
     backing = &record->Backing;
+    /* Part 4 (detail 185, ruling 2): waived only for the one UPDATE the
+     * paging path forces once the shadow-writer gate was held past its bound,
+     * after it stopped GPU work and cut the GPU off from the entries the
+     * update touches (Paging.c, AgxwUpdatePageTableForcedLocked). */
     if (InterlockedCompareExchange(
-            &allocation->SubmissionReferenceCount, 0, 0) != 0) {
+            &allocation->SubmissionReferenceCount, 0, 0) != 0 &&
+        InterlockedCompareExchange(
+            &Adapter->PagingShadowWriterWaived, 0, 0) == 0) {
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureDetail,
             AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE);

@@ -3905,6 +3905,10 @@ typedef struct _AGXW_ADAPTER {
     /* Part 3, appended: aperture VIRTUAL_TRANSFERs and VIRTUAL_FILLs that
      * left their pages alone (AgxwVirtualApertureLeftLocked). */
     volatile LONG PagingVirtualOpsLeft;
+    /* Part 4 (detail 185 past its bound), appended: the writer check waived
+     * for the one UPDATE being forced, and the forced UPDATEs. */
+    volatile LONG PagingShadowWriterWaived;
+    volatile LONG PagingShadowWriterForced;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4264,8 +4268,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba28 for the twin reserve's diagnostics (appended);
  * -> 0x5ba30 for A13's PagingRebuildInvalidatedEntries (appended, 4 bytes
  *    and the 8-byte tail padding); part 3's PagingVirtualOpsLeft takes that
- *    padding (the size stays). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba30u,
+ *    padding (the size stays);
+ * -> 0x5ba38 for part 4's shadow-writer waiver and count (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba38u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
