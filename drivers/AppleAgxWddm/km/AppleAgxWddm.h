@@ -4239,8 +4239,12 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    the two S1 worker break reasons (appended; earlier offsets unchanged);
  * -> 0x5b9b8 for first-draw round 2's L2 counts (cwrc_not_scannable,
  *    l2_held_direct_cached, cwrc_direct_cached, appended to
- *    AgxwJ813SnapshotCopyV2 inside DisplaySnapshotV2). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b9b8u,
+ *    AgxwJ813SnapshotCopyV2 inside DisplaySnapshotV2);
+ * -> 0x5ba08 for the paging rules' fields, appended after
+ *    DisplayWorkerBreakCountS1 (earlier offsets unchanged): the revoke's
+ *    scratch and count (ruling 1), the owner waits (ruling 2), the display
+ *    removal (ruling 3) and the ledger's longest walk (item 4). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba08u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
