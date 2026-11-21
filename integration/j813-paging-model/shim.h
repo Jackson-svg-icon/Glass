@@ -86,6 +86,7 @@ static inline LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; 
 static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c)
 { LONG o = *p; if (o == c) *p = v; return o; }
 static inline LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
+static inline LONG InterlockedAdd(volatile LONG *p, LONG v) { return *p += v; }
 static inline LONG InterlockedDecrement(volatile LONG *p) { return --*p; }
 static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
 static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p = o | v; return o; }
@@ -396,6 +397,17 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingCopyEntries, PagingCopyEntriesInvalidated, PagingCopyRangesSkipped;
     /* the GPU off past a class A bound: the adapter dead until reboot, and the offs made */
     volatile LONG G17GpuOff, PagingGpuOffs, PagingGpuOffFailures, PagingDeadCompletions;
+    /* part 6: twins carrying COPY marks, and copied indices a rebuild wrote invalid */
+    volatile LONG PagingCopyMarkedTwins, PagingCopyRebuildInvalidated;
+    /* part 8: twins zeroed on reuse (InitialUpdate, claim, level) */
+    volatile LONG PagingTwinReuseZeroedInitial, PagingTwinReuseZeroedOwner, PagingTwinReuseZeroedLevel;
+    /* part 8: VIRTUAL ops that met a range not established, by reason */
+    volatile LONG PagingVirtualNotOwned, PagingVirtualNoLeaf, PagingVirtualUnresolved, PagingVirtualZeroMarked;
+    volatile LONG PagingVirtualWriteFailures, PagingVirtualNotLive;
+    PVOID PagingFrameWindow[2];
+    /* part 8: UPDATE refusals converted by the one exit, by class, and the last detail */
+    volatile LONG PagingNotEstablished[12], PagingNotEstablishedLastDetail;
+    volatile LONG VaDiagOpVirtualTransferCount, VaDiagOpVirtualFillCount;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;

@@ -1,0 +1,145 @@
+# Failure modes for boot 178's list: Paging.c and the core (part 8)
+
+The coordinator's items (a) to (d), on the verdicts of FINDINGS-VERDICTS-36685988.md. Each is written before its case in cases-178-paging.c, or names the case in cases.c that already drives it. Each case is committed red before its fix.
+
+The shape of the fixes, as ruled: "One exit, not eight special cases. Where a system-process or directory-level request meets a refusal the code cannot show impossible, the request succeeds, the range is recorded as not established, a later VIRTUAL op on it takes the existing 'left' path (no byte moved, success), and whoever owns the content is marked. Where nobody can be marked, the adapter goes dead by the confirmed-off path. Never a failure returned to VidMm, never a byte moved through a leaf that was not established."
+
+## (a) No VIRTUAL op moves a byte through a leaf that is not established
+
+Verbatim, the coordinator: "no VIRTUAL op moves a byte through a leaf that is not established, now, for the allocation and address the op names." It is REACHABLE on boot 178 (PART8-A-VIRTUAL-REACHABLE.md): the lift gates only submits, and the VIRTUAL ops are CPU work.
+
+- V1. A VIRTUAL op walks the paging process's leaf at the address it names to a frame that is mapped now, but for another allocation, and writes it. The leaf was rebuilt from VidMm's stale page (the review's C2 in the paging process) or reused as it was (C1). The resolver's rule, "every 4 KiB part is mapped by anyone now", lets it through. Wanted: every frame of the op is mapped now by the op's own allocation (all four 4 KiB parts in live ledger entries of that allocation), or no byte moves. The op takes the "left" path (success, counted), and the owner of the op's allocation (its device's process) is marked. Case p8_virtual_frame_of_another_allocation.
+
+## (b) H1 and M5: a VIRTUAL op fails before its first byte or succeeds
+
+Verbatim, the coordinator: "a VIRTUAL op fails before its first byte or succeeds. It never fails for a leaf our own revoke removed, and never sends an allocation it cannot resolve to a refusing path."
+
+- V2 (H1). The walk of the paging process's tables finds no leaf at an address the op names: our own revoke removed it (VidMm unmapped the aperture range without an invalidating UPDATE for its own VA, then mapped new pages at the same offsets), and today the op is refused (INVALID_ADDRESS, then fatal). Wanted: the range is not established, so the op leaves (success, counted in PagingVirtualNoLeaf) and the content's owner is marked. Cases c16_virtual_op_after_revoke (cases.c, red at a254ea6f) and p8_virtual_no_leaf_marks_owner.
+- V3 (M5, point 2). An op names an allocation the driver cannot resolve (no handle, or one it does not know), and the dispatcher sends it to the local-segment path, which refuses it. Wanted: it leaves (success, counted in PagingVirtualUnresolved). Nobody can be marked, so the G17 adapter goes dead by the confirmed-off path. Case p8_virtual_unresolved_allocation.
+- V4 (M5, point 1). A chunk after the first fails (its frame mapping) once earlier chunks have moved bytes, and today the op returns that failure (then fatal). Wanted: the op succeeds, the failure is counted (PagingVirtualMidwayFailures) and the content's owner is marked. Case p8_virtual_midway_failure.
+
+## (c) and (d): UPDATE refusals at the system process and the directory levels take the one exit
+
+The verdicts' REACHABLE items on boot 178's path (FINDINGS-VERDICTS-36685988.md, part 2):
+- 2.1, INITIAL_PTE;
+- 2.2, the leaf and table preparation details at directory level and for the system process;
+- 2.3, SPAN and VA for the system process;
+- 2.4, SHADOW, CHILD_SHADOW and INITIAL_ENCODE, with 191 and 192.
+
+H2's detail 192 is closed by C1 (the system lookup adopts no process's twin; case c16b).
+
+- U1 (2.1, the coordinator: "segment 1 is our normal segment, so `segment != 0` is a wrong check, not a refusal to convert. Accept what AgxwNormalizeDxgkPteLocked accepts"). The paging process's construction shape names its table page by aperture offset (segment 1), and it is refused INITIAL_PTE, then fatal. Wanted: the entry is normalized (the aperture page's physical page) and admitted. Only a PTE the normalization cannot resolve is refused, and that refusal takes the one exit. Case p8_initial_pte_segment_one.
+- U2 (2.3). A system-process UPDATE is refused SPAN or VA, then fatal. Wanted: the one exit. The request succeeds, the touched range is written invalid where it can be placed, and the refusal is counted by its class (PagingNotEstablished). Nobody can be marked, so the adapter goes dead by the confirmed-off path. Case p8_system_va_one_exit.
+- U3 (2.2). A directory-level UPDATE of a client process is refused by the table preparation (here detail 186: a valid table entry naming page 0), then fatal: directory levels are never dropped. Wanted: the one exit. The request succeeds, the touched entries are written invalid in the twin and in VidMm's page, the refusal is counted by its class, and the process is marked. Case p8_directory_refusal_one_exit.
+- U4. What stays a refusal, because the code shows it impossible or it is the one stop:
+  - HEADER, PROCESS, FLAGS and 64K_LEVEL (class 1 by the header and our caps);
+  - the level-2 root preflight (NOT REACHABLE, verdicts 2.5);
+  - detail 197 (the GPU off not confirmed).
+
+## The counters the end-of-boot read finds
+
+Every converted refusal, every VIRTUAL op that left, every twin zeroed on reuse, and the operation census (VIRTUAL_TRANSFER, VIRTUAL_FILL, and every other operation code with the last one seen) are registry evidence DWORDs under the driver's key. They are written by AgxwWritePagingEvidence (km/AppleAgxWddmProbe.c) on the next paging call at PASSIVE. The names are in PART8-REPORT.md.
+
+## The review of (b): the one exit must not leave a destination's old content reachable
+
+The automated review (MEDIUM, AgxwVirtualApertureNotEstablishedLocked), in the coordinator's relay: "It is fail-open and leaks uninitialized memory. The new exit returns success when the paging root is missing, or after a midway failure (PagingVirtualMidwayFailures), without the bytes being moved. For a VIRTUAL_FILL that VidMm uses to clear an allocation, or a TRANSFER into it, 'success, no byte moved' leaves the destination holding whatever its pages held before: possibly another process's data. The owner mark refuses that process's GPU submits, but not its CPU access. A CPU Lock of the allocation can still read the old contents." It also says that on non-G17, or with no owner to mark, the success is paired with no enforcement at all.
+
+- V5. A FILL or a TRANSFER that is not established reports success, and the allocation's range keeps its old content. The CPU reaches it: this driver has no DxgkDdiLock, so VidMm maps the allocation's own pages for a CPU Lock and no mark of ours can refuse it. Wanted: the range is written through the allocation's own backing pages, never through the unestablished leaf. Those pages are the PFNs of its live ledger entries, placed by each entry's AllocationPageOffset. A FILL writes its own pattern; a TRANSFER writes zero. A page no live entry of the allocation maps is counted (PagingVirtualClearUncovered). Case p8_virtual_left_fill_clears.
+- V6. A failure after the first byte reports success with the rest of the range holding old data. Wanted: the rest is written the same way. Case p8_virtual_midway_clears_rest.
+- V7. The conversion reaches the legacy (non-G17) backend. Wanted: there it keeps its old behaviour. A missing leaf, an unresolvable allocation, no root and a failure after the first byte stay the refusals they were; no frame-ownership check, no mark, no clear. Case p8_virtual_legacy_unchanged.
+- V8. With nobody to mark, the exit must really take the adapter dead by the confirmed-off path, and a destination must still be cleared. Case p8_virtual_unresolved_allocation, which checks the off.
+
+### The coordinator's conditions on V5-V8 (verbatim, in order of weight)
+
+"1. The worst class still outranks the leak. 'The allocation's own backing pages' may be written only while they are the allocation's now: named by a MAP the driver holds at this moment, not unmapped and not under revocation, found through that allocation's own ledger entries and never by a search for the frame. If they are not live, no byte is written anywhere [...] 2. Where the backing is live, do the op itself through that path instead of clearing: the requested pattern for a FILL. Then the FILL really happened and nobody needs marking. Zeros plus the owner mark are for what cannot be done: a TRANSFER-into whose source cannot be read, and the rest of an op that failed midway. 3. Do not rest anything on 'CPU Lock is refused' until the worker shows [...] that our driver is called for a CPU lock of such an allocation at all [...] If it does not, that fallback does not exist, and the midway failure has to be made impossible instead of handled: a mapping window reserved once at adapter start."
+
+How the cases read now:
+- V5 (backing live): the FILL is done through the allocation's own live pages, and nobody is marked (p8_virtual_frame_of_another_allocation, p8_virtual_no_leaf_marks_owner).
+- V5 (backing unmapped): no byte is written anywhere (p8_virtual_fill_backing_unmapped).
+- V5 (TRANSFER not established, at the destination or at the source): the allocation's live pages are zeroed and its owner marked (p8_virtual_transfer_to_another_allocation, p8_virtual_transfer_source_unreadable).
+- V6 (a midway failure): it is made impossible in the kernel by a reserved mapping window. What is left is defensive: the rest is zeroed through the backing and the owner marked (p8_virtual_midway_failure).
+- V7 (the legacy backend): p8_virtual_legacy_unchanged.
+- V8 (with nobody to mark, the adapter goes dead): p8_virtual_unresolved_allocation. Its FILL writes nothing and needs no mark; its TRANSFER takes the adapter dead.
+
+## The VIRTUAL op in two phases: its table of outcomes
+
+The automated review of a5ad42e4, in the coordinator's relay:
+- "HIGH, a regression: cross-allocation writes on the legacy backend. The OWNED_PARTS check is now wrapped in `if (AgxwUsesG17Backend(Adapter) && ...)`. So on the legacy backend, a frame not fully owned no longer stops the op, which goes on to the write and copy steps."
+- "MEDIUM, fail-open: a FILL through the backing is not checked for completeness. `if (fill_done) { AgxwVirtualWriteThroughBackingLocked(...); return STATUS_SUCCESS; }` ignores whether every byte was written: an early return on revoked backing, uncovered pages, or a write failure."
+
+The coordinator's wording, as amended:
+- condition 2: "the op is done through the allocation's own live backing only when every live page of the range was written, checked; otherwise the not-done path";
+- the legacy backend: "it keeps its old refusal, every existing check included; no existing check moves inside a backend condition."
+
+The shape, verbatim: "Phase 1 moves no byte: it resolves the whole range into a per-page plan (established leaf; else the allocation's own live backing page; else not live; else cannot be resolved) and decides the outcome from the plan alone: do it all, do it through backing, write nothing, or zero-and-mark. Phase 2 only executes that plan, through a mapping that cannot fail after the first byte."
+
+The reserved window was taken (2254ec27). Each frame copy or fill maps into one of two windows reserved at adapter start, and the map allocates nothing.
+
+### Terms
+
+- Page: one 16 KiB page of the op. It is established when all of these hold:
+  - the paging process's tables give a leaf at each side's address, a write leaf for the destination and a read leaf for a transfer's source;
+  - each frame's four 4 KiB parts are mapped now, none under revocation;
+  - all four parts are mapped by live ledger entries of the op's own allocation;
+  - the allocation is not marked revoked.
+
+  Not established, by reason:
+  - no leaf: no paging process, no root, or a walk that fails;
+  - not owned: the frame is mapped now by anyone but not all by this allocation;
+  - not backed: the frame is not mapped now, it is under revocation, or the allocation is revoked.
+- Piece: one 4 KiB page of the allocation within the op's range, looked up only through that allocation's own live, non-dummy ledger entries, placed by AllocationPageOffset and never by a search for a frame. A piece is one of:
+  - live: an entry maps it now, its PFN is valid, it is not under the display's revocation, and the allocation is not revoked;
+  - not live: anything else. Its page is not the allocation's now, so no byte is written there and nothing of the allocation can leak through it. That is the correct outcome, not a gap.
+  - cannot be written: live, but the allocation does not resolve, so the frame helpers cannot write it.
+- Owner: the KmdProcess of the ledger entry's device. It is marked through AgxwProcessNoteDroppedUpdateLocked. With no owner, the adapter goes dead by the confirmed-off path (AgxwPagingGpuOffLocked). If that off cannot be confirmed, the result is detail 197, the one stop left.
+
+### The outcome is decided in phase 1, before any byte
+
+In this order:
+- R (both backends, as before): the request refused before any byte:
+  - the destination address is 0;
+  - the range runs past the allocation or overflows;
+  - the in-page offsets differ;
+  - the range runs past the scratch;
+  - for a transfer: Flags.Reserved, a bad direction, or no source;
+  - a transfer done through its leaves whose chunk writes what another chunk reads.
+
+  For an allocation that does not resolve, only the overflow and scratch bounds apply: its addresses are never walked.
+- Legacy (every check computed as on G17; only the outcome differs):
+  - the allocation does not resolve: INVALID_HANDLE;
+  - no root: INVALID_DEVICE_STATE;
+  - a page's walk fails: INVALID_ADDRESS;
+  - a page not established for any other reason: left (success, no byte);
+  - otherwise, done through the leaves, and a chunk that fails returns its status (no window there).
+- G17: zero-and-mark when the plan has a piece that cannot be written, or a transfer has a live piece on a page that is not established. Otherwise the op is done: established pages through their leaves, a FILL's live pieces through the backing with its pattern, and not-live pieces nothing.
+- G17, phase 2: a write that fails anyway (not expected with the window) is retried with zeros on the same bytes, counted, and the op ends marked.
+
+### Table
+
+| Row | Backend | Op | The plan | Outcome | Bytes written | Marked | Case |
+|---|---|---|---|---|---|---|---|
+| T1 | both | FILL | every page established | done through the leaves | the whole range, its pattern | nobody | c10b_virtual_fill_aperture |
+| T2 | both | TRANSFER | every page established, both sides | done through the leaves | the whole range, copied; a chunk onto itself skipped | nobody | c10_virtual_transfer_aperture, c10f_virtual_transfer_overlap (first half) |
+| T3 | G17 | FILL | a page not established; its pieces live | done through the backing | established pages through their leaves; live pieces through the ledger PFNs; its pattern | nobody | p8_virtual_frame_of_another_allocation, p8_virtual_no_leaf_marks_owner, c16_virtual_op_after_revoke |
+| T4 | G17 | FILL | a page not established; its pieces not live (unmapped, under revocation, revoked, past the allocation's entries) | the live part only | established pages and live pieces, its pattern; not-live pieces nothing | nobody | p8_virtual_fill_backing_unmapped, c10d_virtual_op_range_under_revocation, c10e_virtual_op_unmapped_address, p8_virtual_fill_revoked_mid_range, p8_virtual_fill_uncovered_page, p8_virtual_unresolved_allocation (FILL) |
+| T5 | G17 | TRANSFER | pages not established; none of their pieces live | the live part only | established pages copied; nothing else | nobody | c10c_virtual_op_leaves_on_mark, p8_virtual_transfer_live_part, p8_virtual_unresolved_allocation (TRANSFER) |
+| T6 | G17 | TRANSFER | a page not established with a live piece (the destination not the allocation's, or the source not readable) | zero-and-mark | every live piece of the range, zero, through the backing | the owner | p8_virtual_transfer_to_another_allocation, p8_virtual_transfer_source_unreadable |
+| T7 | G17 | FILL or TRANSFER | a live piece that cannot be written (the allocation does not resolve) | zero-and-mark | none (no live piece can be written) | the owner | p8_virtual_unresolved_live |
+| T8 | G17 | as T6 or T7 | nobody to mark | the adapter dead by the confirmed-off path | as T6 or T7 | nobody; adapter dead | p8_virtual_zero_mark_no_owner |
+| T9 | G17 | any | phase 2: a write fails through a leaf | that chunk zeroed where it can be; the rest goes on; marked | the plan's bytes, the failed chunk zero | the owner | p8_virtual_midway_failure |
+| T10 | G17 | FILL | phase 2: a write fails through the backing | that piece zeroed where it can be; the rest goes on; marked | the plan's bytes, the failed piece zero | the owner | p8_virtual_backing_write_failure |
+| T11 | both | any | R | refused before any byte (unchanged) | none | nobody | c10f_virtual_transfer_overlap (second half), p8_virtual_malformed_refused |
+| T12 | legacy | any | a page's walk fails (or no root, or the allocation does not resolve) | refused before any byte, as before | none | nobody | p8_virtual_legacy_unchanged |
+| T13 | legacy | any | a page not established, any other reason (a frame another allocation maps included) | left: success, no byte | none | nobody | p8_virtual_legacy_not_owned |
+| T14 | legacy | any | every page established; a chunk fails | its status, as before | the chunks before it | nobody | p8_virtual_legacy_chunk_failure |
+
+The counters, all G17 only, read at the end of boot (PART8-REPORT.md):
+- PagingVirtualOpsLeft: ops not done entirely through their leaves. The legacy left path counts here too, as before.
+- PagingVirtualNoLeaf, PagingVirtualNotOwned, PagingVirtualUnresolved: once per op, by reason.
+- PagingVirtualNotLive: not-live pieces.
+- PagingVirtualZeroMarked: ops that ended marked, T6 to T10.
+- PagingVirtualWriteFailures: writes that failed in phase 2.
+
+Two changes from earlier cases:
+- p8_virtual_unresolved_allocation's TRANSFER no longer takes the adapter dead. Nothing in its range is live, so by condition 1 there is nothing to leak (T5). T7 and T8 carry the off where something is live.
+- T13 replaces V7's "no frame-ownership check" on the legacy backend. The ownership check runs there too, and its outcome is the old left path.

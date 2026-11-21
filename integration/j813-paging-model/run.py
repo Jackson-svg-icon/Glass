@@ -50,7 +50,7 @@ FUNCTIONS = [
     'AgxwNoteSinglePageApplyLocked', 'AgxwPageTableRootCommitLocked', 'AgxwPageTableRootPreflightLocked',
     'AgxwPagingDmaTwinUpdateValidLocked', 'AgxwPrepareLeafEntries', 'AgxwPrepareLeafEntries64K',
     'AgxwPrepareSinglePageLeafEntries', 'AgxwUpdateDroppableLocked', 'AgxwUpdateFlagsValue', 'AgxwUpdatePageTable',
-    'AgxwUpdatePageTableDropLocked', 'AgxwUpdateRefuse', 'AgxwValidateAllocationRange',
+    'AgxwUpdatePageTableInvalidateLocked', 'AgxwUpdatePageTableDropLocked', 'AgxwNotEstablishedClass', 'AgxwUpdatePageTableNotEstablishedLocked', 'AgxwUpdateRefuse', 'AgxwValidateAllocationRange',
 ]
 # Copied when the tree has them (rule B's functions are absent before it): the cases that need them
 # then report FAIL, so the same cases run against an older tree (--tree).
@@ -81,7 +81,17 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwUpdatePageTablePastBoundLocked',
                       # Part 4, step 2: COPY_PAGE_TABLE_ENTRIES.
                       'AgxwCopyRangeTwinLocked', 'AgxwLeafTwinBaseVaLocked', 'AgxwCopyRangeSkippedLocked',
-                      'AgxwCopyPageTableEntriesLocked']
+                      'AgxwCopyPageTableEntriesLocked',
+                      # Part 5: the inverse of the paging process's one-entry table mapping.
+                      'AgxwEntryNamesLiveTwinLocked',
+                      # Part 6: the COPY marks.
+                      'AgxwCopyMarksResetLocked', 'AgxwCopyMarkSetLocked', 'AgxwCopyMarkClearLocked',
+                      'AgxwCopyMarksApplyToRebuildLocked',
+                      # Part 8: C1 (a twin that changes hands is zeroed; the system lookup).
+                      'AgxwTwinZeroForNewUseLocked', 'AgxwFindSystemTwinByCanonicalLocked',
+                      # Part 8: (a) and (b), the VIRTUAL ops' one exit.
+                      'AgxwApertureFramesMarkOwnedLocked', 'AgxwAllocationContentOwnerLocked',
+                      'AgxwVirtualOpPageLocked', 'AgxwVirtualOpPieceLocked', 'AgxwVirtualOpPagePiecesLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -118,7 +128,7 @@ DISPLAY_OPTIONAL_FUNCTIONS = [
 ]
 # Constants and the two ledger types copied from km/AppleAgxWddm.h.
 HEADER_DEFINES = ['AGXW_RULE_C_DETAIL_COPY_INVALIDATED', 'AGXW_RULE_C_DETAIL_COPY_SKIPPED',
-                  'AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED', 'AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
+                  'AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED', 'AGXW_RULE_C_DETAIL_COPY_REBUILD', 'AGXW_RULE_C_DETAIL_NOT_ESTABLISHED', 'AGXW_RULE_C_DETAIL_UPDATE_NOT_ESTABLISHED', 'AGXW_PAGING_EVIDENCE_PART8', 'AGXW_PAGING_EVIDENCE_CENSUS', 'AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
                   'AGXW_PAGE_TABLE_SHADOW_CAPACITY', 'AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY',
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',
@@ -203,7 +213,10 @@ def main():
     # The UPDATE path's own types (ruling 8): its detail codes and the single-page record.
     for open_, close in (('enum agxw_paging_update_detail {', '\n};'),
                          ('typedef struct _AGXW_SINGLE_PAGE_APPLY {', '} AGXW_SINGLE_PAGE_APPLY;'),
-                         ('typedef struct _AGXW_TWIN_READER {', '} AGXW_TWIN_READER, *PAGXW_TWIN_READER;')):
+                         ('typedef struct _AGXW_TWIN_READER {', '} AGXW_TWIN_READER, *PAGXW_TWIN_READER;'),
+                         # Part 8 (b): the two-phase VIRTUAL op's plan.
+                         ('typedef enum _AGXW_VIRTUAL_PAGE {', '} AGXW_VIRTUAL_PAGE;'),
+                         ('typedef struct _AGXW_VIRTUAL_OP {', '} AGXW_VIRTUAL_OP, *PAGXW_VIRTUAL_OP;')):
         if open_ in paging:
             i = paging.index(open_)
             private += '\n' + paging[i:paging.index(close, i) + len(close)] + '\n'
@@ -222,7 +235,17 @@ def main():
     gen += ['#define HARNESS_CPU_SHADOW_INITIAL %d' % (1 if 'InitialUpdate' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
     # A13 added the table's level.
     gen += ['#define HARNESS_CPU_SHADOW_LEVEL %d' % (1 if 'Level' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
-    gen += ['#include "cases.c"']
+    # Part 8: further case files, cases-178-*.c, each with an entry cases_178_<name>(), run after cases.c's
+    # own cases in the same program (cases.c's main is renamed, and a generated main calls both).
+    extra = sorted(HERE.glob('cases-178-*.c'))
+    if extra:
+        gen += ['#define main paging_cases_main', '#include "cases.c"', '#undef main']
+        gen += ['#include "%s"' % p.name for p in extra]
+        gen += ['int main(void)', '{', '    int r = paging_cases_main();']
+        gen += ['    %s();' % p.stem.replace('-', '_') for p in extra]
+        gen += ['    printf("PAGING-178 END failures=%u\\n", fails);', '    return r;', '}']
+    else:
+        gen += ['#include "cases.c"']
     (out / 'gen-paging.c').write_text('\n'.join(gen) + '\n')
 
     uat = tree / 'drivers/AppleAgxGpu/cores/agx-uat-core'
@@ -335,12 +358,13 @@ def main():
                         d / 'km/AppleAgxWddmMemory.c', HERE / 'shim.h', HERE / 'model.c', HERE / 'cases.c',
                         HERE / 'cpu-users-shim.h', HERE / 'cpu-users-model.c', HERE / 'cpu-users-cases.c',
                         d / 'km/AppleAgxWddmDisplay.c', HERE / 'display-model.c', HERE / 'display-cases.c',
-                        *gsrcs, Path(__file__).resolve()]}
+                        *gsrcs, *extra, Path(__file__).resolve()]}
     result = {'schema': 'j813-paging-model-v1', 'tree': str(tree), 'commit': commit, 'tree_dirty': dirty,
               'inputs': inputs, 'generated_sha256': sha((out / 'gen-paging.c').read_bytes()),
               'absent_functions': absent,
               'exit_code': r.returncode,
               'ran_to_end': 'PAGING-MODEL END' in r.stdout and 'CPU-USERS END' in r.stdout and
+                            (not extra or 'PAGING-178 END' in r.stdout) and
                             'DISPLAY-REMOVAL END' in r.stdout and 'GPU-OFF END' in r.stdout,
               'absent_display_functions': dabsent, 'absent_memory_functions': mabsent,
               'rules': rules, 'cases': cases}

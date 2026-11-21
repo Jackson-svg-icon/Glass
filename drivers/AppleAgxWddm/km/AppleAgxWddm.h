@@ -672,6 +672,16 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
      * 0xff mixed). A COPY between two twins needs both known and equal. */
     UCHAR TableLevel;
     UCHAR TableUnit;
+    /* Part 6 (C70, C71): the entries a COPY wrote, which VidMm's own page
+     * never received (one bit per entry of the 16 KiB table, 2,048), their
+     * count, and for a leaf the VA it covered when they were written (from
+     * the hierarchy; UINT64_MAX when written under different VAs). When
+     * VidMm moves the table, the new twin built from VidMm's page gets every
+     * marked entry invalid. An UPDATE of an entry clears its mark. Reset when
+     * the twin is made, cleared when it is released. */
+    ULONG CopyMarkCount;
+    uint64_t CopyMarkBaseVa;
+    uint64_t CopyMarks[32];
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
 /* Per-DMA-buffer paging-packet tracking (DeviceLock).
@@ -3924,6 +3934,44 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingCopyEntries;
     volatile LONG PagingCopyEntriesInvalidated;
     volatile LONG PagingCopyRangesSkipped;
+    /* Part 6, appended: twins carrying COPY marks, and the copied entries a
+     * rebuild from VidMm's page wrote invalid. */
+    volatile LONG PagingCopyMarkedTwins;
+    volatile LONG PagingCopyRebuildInvalidated;
+    /* Part 8 (C1), appended: twins found for a request and zeroed because
+     * the table changed hands: an InitialUpdate of a found twin, a claim of
+     * an unowned twin by a process, a change of level. */
+    volatile LONG PagingTwinReuseZeroedInitial;
+    volatile LONG PagingTwinReuseZeroedOwner;
+    volatile LONG PagingTwinReuseZeroedLevel;
+    /* Part 8 (V1-V9), appended: VIRTUAL ops with a page not established
+     * for their allocation, by reason (a frame another allocation maps, no
+     * leaf at the address, an allocation the driver cannot resolve); ops
+     * whose content was left to the owner mark (zero-and-mark, or a write
+     * that failed); writes that failed; and 4 KiB pieces of not-established
+     * pages that are not the allocation's now. */
+    volatile LONG PagingVirtualNotOwned;
+    volatile LONG PagingVirtualNoLeaf;
+    volatile LONG PagingVirtualUnresolved;
+    volatile LONG PagingVirtualZeroMarked;
+    volatile LONG PagingVirtualWriteFailures;
+    volatile LONG PagingVirtualNotLive;
+    /* Part 8 (V6; the coordinator's condition 3), appended: two mapping
+     * windows reserved once at adapter start (source and destination) for
+     * the paging frame copy and fill, so a chunk's CPU mapping cannot fail
+     * after the first byte (MmMapLockedPagesWithReservedMapping allocates
+     * nothing). NULL when the reservation failed: the frame helpers then map
+     * as before, and the one exit handles a later failure. */
+    PVOID PagingFrameWindow[2];
+    /* Part 8 ((c), (d)), appended: UPDATE refusals that took the one exit,
+     * by class (AGXW_NOT_ESTABLISHED_CLASS_*, AppleAgxWddmPaging.c), and the
+     * refusal detail of the last one. */
+    volatile LONG PagingNotEstablished[12];
+    volatile LONG PagingNotEstablishedLastDetail;
+    /* Part 8, appended: the operation census's VIRTUAL_TRANSFER and
+     * VIRTUAL_FILL (VaDiagOpOtherCount keeps every other unexpected code). */
+    volatile LONG VaDiagOpVirtualTransferCount;
+    volatile LONG VaDiagOpVirtualFillCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4287,8 +4335,15 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba40 for part 4's GPU off: the dead state and its three counters
  *    (appended; they replaced the forced UPDATE's counters and waiver, the
  *    same 16 bytes);
- * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba50u,
+ * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended);
+ * -> 0x5ba58 for part 6's COPY mark counters (appended);
+ * -> 0x5ba60 for part 8's twin reuse counters (appended);
+ * -> 0x5ba70 for part 8's VIRTUAL not-established counters (appended);
+ * -> 0x5ba78 for part 8's backing-write counters (appended);
+ * -> 0x5ba88 for part 8's paging frame windows (appended);
+ * -> 0x5bac0 for part 8's UPDATE one-exit counters (appended);
+ * -> 0x5bac8 for part 8's VIRTUAL census (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bac8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4591,6 +4646,10 @@ VOID AgxwVaDiagFlushIfDirty(
 #define AGXW_PAGING_EVIDENCE_GROUPS 0x8
 /* The twin reserve: in use, high-waters, the last exhaustion's process. */
 #define AGXW_PAGING_EVIDENCE_TWINS 0x10
+/* Part 8: the one exit's counters and the operation census (Probe.c). */
+#define AGXW_PAGING_EVIDENCE_PART8 0x20
+/* Part 8: the operation census (throttled like GROUPS). */
+#define AGXW_PAGING_EVIDENCE_CENSUS 0x40
 VOID AgxwWritePagingEvidence(
     _In_ PAGXW_ADAPTER Adapter, _In_ ULONG What, _In_ BOOLEAN Flush);
 /* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md P1-P4): AgxwG17RefusalRecord
@@ -5660,6 +5719,15 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_C_DETAIL_COPY_INVALIDATED 30u
 #define AGXW_RULE_C_DETAIL_COPY_SKIPPED 31u
 #define AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED 32u
+/* Part 6: a rebuild from VidMm's page wrote entries a COPY had written invalid. */
+#define AGXW_RULE_C_DETAIL_COPY_REBUILD 33u
+/* Part 8: a VIRTUAL op met a range not established for its allocation and
+ * moved no further byte (the one exit). */
+#define AGXW_RULE_C_DETAIL_NOT_ESTABLISHED 34u
+/* Part 8: an UPDATE refusal took the one exit: the request succeeded, its
+ * entries were written invalid where they could be placed, the process
+ * marked or the adapter taken dead (the class in the where's count). */
+#define AGXW_RULE_C_DETAIL_UPDATE_NOT_ESTABLISHED 35u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */

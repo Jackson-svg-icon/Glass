@@ -965,6 +965,42 @@ static VOID AgxwWritePagingEvidenceKey(
         AgxwVaDiagWriteQword(Key, L"AgxwTwinExhaustionOrdinalLow", L"AgxwTwinExhaustionOrdinalHigh",
                              (ULONG64)Adapter->PageTableTwinExhaustionOrdinal);
     }
+    if ((What & (AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8 |
+                 AGXW_PAGING_EVIDENCE_CENSUS)) != 0u) {
+        /* Part 8: every converted refusal's counter, the VIRTUAL op's
+         * outcomes, the twins zeroed on reuse, the GPU off, and the
+         * operation census; all REG_DWORD, prefix AgxwP8 (PART8-REPORT.md). */
+        static const PCWSTR not_established[RTL_NUMBER_OF(Adapter->PagingNotEstablished)] = {
+            L"AgxwP8UpdInitialPte", L"AgxwP8UpdSpan", L"AgxwP8UpdVa", L"AgxwP8UpdLeaf",
+            L"AgxwP8UpdTable", L"AgxwP8UpdShadow", L"AgxwP8UpdChildShadow",
+            L"AgxwP8UpdInitialEncode", L"AgxwP8UpdOwner", L"AgxwP8UpdPartial",
+            L"AgxwP8UpdAllocation", L"AgxwP8UpdOther"};
+        ULONG index;
+
+        for (index = 0u; index < RTL_NUMBER_OF(Adapter->PagingNotEstablished); index++)
+            AgxwVaDiagWriteDword(
+                Key, not_established[index],
+                (ULONG)InterlockedCompareExchange(&Adapter->PagingNotEstablished[index], 0, 0));
+        AGXW_EVIDENCE_DWORD(L"AgxwP8UpdLastDetail", PagingNotEstablishedLastDetail);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtLeft", PagingVirtualOpsLeft);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNoLeaf", PagingVirtualNoLeaf);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNotOwned", PagingVirtualNotOwned);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtUnresolved", PagingVirtualUnresolved);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNotLive", PagingVirtualNotLive);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtZeroMarked", PagingVirtualZeroMarked);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtWriteFailures", PagingVirtualWriteFailures);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8TwinZeroInitial", PagingTwinReuseZeroedInitial);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8TwinZeroOwner", PagingTwinReuseZeroedOwner);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8TwinZeroLevel", PagingTwinReuseZeroedLevel);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8CopyMarked", PagingCopyMarkedTwins);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8CopyRebuildInvalid", PagingCopyRebuildInvalidated);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8GpuOffs", PagingGpuOffs);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8GpuOffFailures", PagingGpuOffFailures);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8OpVirtTransfer", VaDiagOpVirtualTransferCount);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8OpVirtFill", VaDiagOpVirtualFillCount);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8OpOther", VaDiagOpOtherCount);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8OpOtherLastCode", VaDiagOpOtherLastCode);
+    }
     if ((What & AGXW_PAGING_EVIDENCE_GROUPS) != 0u) {
         AGXW_EVIDENCE_DWORD(L"AgxwGroupsDirectWb", PagingGroupsDirectWb);
         AGXW_EVIDENCE_DWORD(L"AgxwGroupsDirectWc", PagingGroupsDirectWc);
