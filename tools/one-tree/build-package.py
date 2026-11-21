@@ -178,11 +178,9 @@ def tool_pins():
     return out
 
 
-def sign_kernel(unsigned_path, signed_path, epoch, version, record_dir):
-    """The cleared release tool (uj813p01_r9b.py, loaded from its checked bytes, never edited): its signing preflight
-    before and after, its sign_cmd (description with the package version), its leaf/normalized/description checks and
-    after_signing_r8. ONE deviation from its run_signer_r8, which refuses any extra option: '-time <epoch>' is added
-    so the signature, and so the package, is the same in every run."""
+def load_release_tool(version):
+    """The cleared release tool (uj813p01_r9b.py) from its checked bytes, never edited, with VERSION set and the
+    pre-move certificate paths relocated: (t, its pinned package module m, the signer-pin tool u = U8, relocated)."""
     rt = PINS['release_tool']
     src = Path(rt['path']).read_bytes()
     if sha(src) != rt['sha256']:
@@ -205,6 +203,43 @@ def sign_kernel(unsigned_path, signed_path, epoch, version, record_dir):
                 if val.startswith(old + '/'):
                     setattr(mod, k, new + val[len(old):])
                     relocated.append(f'{mod.__name__}.{k}')
+    return types.SimpleNamespace(t=t, m=m, u=u, relocated=relocated)
+
+
+def sign_command_shape(cmd, epoch, t, u):
+    """run_signer_r8's command-shape check (the release tool's RT11 and RT91), made here because sign_kernel starts
+    the signer itself: the command is the one run_signer_r8 accepts plus exactly one option, '-time <epoch>' right
+    before '-in' with epoch the build's SOURCE_DATE_EPOCH. With that pair taken out, run_signer_r8's conditions, in its
+    order: the pinned signer path (U8's SIGNER_R8, = m.OSSLSIGNCODE) and `sign`; exactly m.sign_command's options
+    (t.SIGN_OPTIONS_R8) in its order and nothing else; the PFX and intermediate the files U8's preflight hashed
+    (m's and U8's m's paths both); the empty pass; sha256. Ways it could fail: FAILURE-MODES.md (build-fixes)."""
+    m, opts_r8 = t.m, tuple(t.SIGN_OPTIONS_R8)
+    want = opts_r8[:opts_r8.index('-in')] + ('-time',) + opts_r8[opts_r8.index('-in'):]
+    i = 2 + 2 * want.index('-time')
+    if (type(epoch) is not int or epoch <= 0 or type(cmd) is not list or len(cmd) != 2 + 2 * len(want)
+            or not all(type(x) is str for x in cmd) or tuple(cmd[2::2]) != want or cmd[i + 1] != str(epoch)):
+        shown = ' '.join(map(str, cmd[:2] + cmd[2::2])) if type(cmd) is list else type(cmd).__name__
+        raise Stop('RT11 (re-made in build-package.py): not the release tool\'s signer command with exactly one '
+                   f"'-time {epoch}' before '-in' ({shown}); the signer was not started")
+    base = cmd[:i] + cmd[i + 2:]
+    opts = tuple(base[2::2])
+    if (base[:2] != [u.SIGNER_R8['path'], 'sign'] or base[0] != m.OSSLSIGNCODE or len(base) != 2 + 2 * len(opts_r8)
+            or opts != opts_r8 or base[3] != m.PFX or base[5] != '' or base[7] != m.INTER or base[9] != 'sha256'
+            or base[3] != u.m.PFX or base[7] != u.m.INTER):
+        raise Stop("RT11 (re-made in build-package.py): not the pinned signer with m.sign_command's options "
+                   f"({' '.join(base[:2] + list(opts))}); the signer was not started")
+
+
+def sign_kernel(unsigned_path, signed_path, epoch, version, record_dir, tool=None):
+    """The cleared release tool (uj813p01_r9b.py, loaded from its checked bytes, never edited): its signing preflight
+    before and after, its sign_cmd (description with the package version), its leaf/normalized/description checks and
+    after_signing_r8. ONE deviation from its run_signer_r8, which refuses any extra option: '-time <epoch>' is added
+    so the signature, and so the package, is the same in every run; run_signer_r8's command-shape check (RT11, RT91)
+    is therefore re-made here (sign_command_shape) before the first preflight, with that option the one extra allowed.
+    `tool` (a load_release_tool result) is for the desk tests only."""
+    tool = tool or load_release_tool(version)
+    t, m, u, relocated = tool.t, tool.m, tool.u, tool.relocated
+    rt = PINS['release_tool']
     data = Path(unsigned_path).read_bytes()
     lay = m.pe_layout(data)
     if lay['machine'] != 0xAA64 or lay['cert_off']:
@@ -213,6 +248,7 @@ def sign_kernel(unsigned_path, signed_path, epoch, version, record_dir):
     cmd = t.sign_cmd(str(unsigned_path), str(signed_path), 'kernel driver')
     i = cmd.index('-in')
     cmd[i:i] = ['-time', str(epoch)]
+    sign_command_shape(cmd, epoch, t, u)
     for when in ('before', 'after'):
         if when == 'after':
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=dict(t.SIGNER_ENV_R8))
@@ -232,9 +268,13 @@ def sign_kernel(unsigned_path, signed_path, epoch, version, record_dir):
             'pe_digest': m.authenticode_digest(signed), 'after_signing': v['manifest']['verdict'],
             'release_tool': {'path': rt['path'], 'sha256': rt['sha256'], 'revision': t.TOOL_REVISION,
                              'used': ['signing_preflight_r8', 'sign_cmd', 'description', 'after_signing_r8',
-                                      'm.leaf_thumbprints', 'm.normalized_equal', 'm.authenticode_digest'],
+                                      'SIGN_OPTIONS_R8', 'm.leaf_thumbprints', 'm.normalized_equal',
+                                      'm.authenticode_digest'],
                              'deviation': "'-time <SOURCE_DATE_EPOCH>' added to sign_cmd's command; the signer is "
-                                          'run between two of the tool\'s preflights with its SIGNER_ENV_R8',
+                                          'run between two of the tool\'s preflights with its SIGNER_ENV_R8; '
+                                          "run_signer_r8's command-shape check (RT11, RT91) is re-made there, before "
+                                          "the first preflight, with '-time <SOURCE_DATE_EPOCH>' right before '-in' "
+                                          'the one extra option allowed',
                              'relocated': sorted(set(relocated))}}
 
 
