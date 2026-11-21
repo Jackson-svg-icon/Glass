@@ -835,6 +835,40 @@ static void p8_root_invalidate_transaction_open(void)
           "with a page-table transaction open the helper writes nothing (tables %d, done %d)", ok, done);
 }
 
+/* Point 2 (a boot 178 finding, red until the coordinator rules): nothing
+ * ends a ledger entry when its allocation is destroyed. Only MAP and UNMAP
+ * write the ledger (Paging.c AgxwApertureOperationLocked); DestroyAllocation
+ * (AgxwDestroyAllocationSingle, Memory.c) never touches ApertureMappings and
+ * frees the allocation. An allocation destroyed while VidMm still held its
+ * MAP leaves a live entry naming its handle, and a new allocation at the
+ * recycled address (the same handle) matches it in the piece lookup and in
+ * the owned-parts marking. Here: X destroyed with its MAP at 20000 held, a
+ * new allocation at X's address mapped at 20200 on new pages, and a FILL of
+ * it through an address with no leaf (done through its backing). Wanted: no
+ * byte in the old pages, which are not the new allocation's. */
+static void p8_ledger_outlives_allocation(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const uintptr_t fresh = 0x1309;                          /* the new allocation's own pages */
+    PFN_NUMBER pfns[4];
+    uint8_t old[16384];
+    NTSTATUS s[2];
+    int ok, kept;
+
+    begin("C", "p8_ledger_outlives_allocation");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    memcpy(old, v_frame((uintptr_t)x, 0), sizeof(old));
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = backing_pfn(fresh, i);
+    s[0] = vidmm_map(&dev, x, 20200, 4, 0, pfns);             /* the recycled handle's own MAP */
+    s[1] = v_fill(x, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA + 3u * 16384u);
+    kept = memcmp(old, v_frame((uintptr_t)x, 0), sizeof(old)) == 0;
+    CHECK(ok && all_success(s, 2) && kept && p8_all(v_frame(fresh, 0), 0x5au),
+          "a ledger entry of a destroyed allocation is never matched by a new allocation at its address: the old "
+          "pages get no byte (tables %d, 0x%08x 0x%08x, old pages kept %d, new pages 0x%02x)", ok, s[0], s[1], kept,
+          v_frame(fresh, 0)[0]);
+}
+
 static void cases_178_paging(void)
 {
     p8_virtual_frame_of_another_allocation();
@@ -867,4 +901,5 @@ static void cases_178_paging(void)
     p8_root_invalidate_all_and_past_end();
     p8_root_invalidate_not_its_root();
     p8_root_invalidate_transaction_open();
+    p8_ledger_outlives_allocation();
 }

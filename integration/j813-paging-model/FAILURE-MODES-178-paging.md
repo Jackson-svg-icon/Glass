@@ -191,3 +191,13 @@ The coordinator's ruling on 178-setroot's open point 3: honour a smaller NumEntr
 - S8. FirstEntry 0, which covers NumEntries 0, must write every entry invalid. A FirstEntry past the last entry must give TRUE with nothing written.
 
 Cases p8_root_invalidate_from (S1, S2, S5, S6, S7), p8_root_invalidate_all_and_past_end (S8), p8_root_invalidate_not_its_root (S3) and p8_root_invalidate_transaction_open (S4).
+
+## Point 2: a ledger entry outliving its allocation (a boot 178 finding)
+
+The coordinator asked: "Show, with lines, that a ledger entry cannot outlive its allocation".
+- Nothing enforces it. Only MAP and UNMAP write the ledger: Paging.c AgxwApertureOperationLocked, the MAP's entry at 3185 and the UNMAP's dummy at 3517-3523.
+- DestroyAllocation (AgxwDestroyAllocationSingle, Memory.c:16789-16942) never touches ApertureMappings. It frees the allocation at 16936 (ExFreePoolWithTag).
+- An UNMAP turns the entry into a dummy, and every lookup skips dummies (the piece lookup, the owned-parts and mappers marking). So the guarantee holds only if VidMm always unmaps before DestroyAllocation.
+- Each ledger entry keeps the raw handle (AGXW_APERTURE_MAPPING.Allocation, AppleAgxWddm.h:619) and no identity of the allocation. Its Generation is the ledger's, not the allocation's.
+- So an allocation destroyed while its MAP is held leaves a live entry, and a new allocation at the recycled pool address matches it.
+- V10. Case p8_ledger_outlives_allocation, red: the new allocation's FILL through its backing writes the old pages too. The fix waits for the coordinator.
