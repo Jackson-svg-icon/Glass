@@ -4309,8 +4309,8 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    same 16 bytes);
  * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended);
  * -> 0x5ba58 for part 6's COPY mark counters (appended);
-_X_
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba68u,
+ * -> 0x5ba60 for part 8's twin reuse counters (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba60u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
