@@ -114,6 +114,72 @@ static void p8_virtual_midway_failure(void)
           (long)A.PagingVirtualMidwayFailures, (long)process_marks(&d));
 }
 
+/* U1: the paging process's construction shape naming its table page
+ * (u_page4) by aperture offset: the page mapped allocationless at 41000. */
+static void p8_initial_pte_segment_one(void)
+{
+    PFN_NUMBER pfns[4];
+    PAGXW_PAGE_TABLE_SHADOW leaf, child;
+    NTSTATUS s[2];
+
+    begin("B", "p8_initial_pte_segment_one");
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_P4_PA >> PAGE_SHIFT) + i);
+    memset(u_page4, 0, sizeof(u_page4));
+    memset(u_page5, 0, sizeof(u_page5));
+    model_add_cpu_page(u_page4, U_P4_PA);
+    model_add_cpu_page(u_page5, U_P5_PA);
+    s[0] = vidmm_map(NULL, NULL, 41000, 4, 0, pfns);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(1, (uint64_t)41000u << PAGE_SHIFT);          /* segment 1: the aperture */
+    s[1] = vidmm_update(0, 0x2u, 0, 1u, U_LEAF_VA + (UINT64_C(256) << 20), NULL, NULL, u_page5, 0);
+    leaf = twin_of(U_P5_PA, NULL);
+    child = twin_of(U_P4_PA, NULL);
+    CHECK(all_success(s, 2) && leaf != NULL && child != NULL && (twin_get(leaf, 0) & 1u) != 0u &&
+              (twin_get(leaf, 0) & U_FRAME_MASK) == ((uint64_t)child->HardwarePhysicalAddress.QuadPart & U_FRAME_MASK),
+          "the construction shape naming its table page by aperture offset (segment 1) is normalized and admitted "
+          "(0x%08x 0x%08x, entry 0x%llx)", s[0], s[1], leaf ? (unsigned long long)twin_get(leaf, 0) : 0ull);
+}
+
+/* U2: a system-process leaf UPDATE past the VA range. */
+static void p8_system_va_one_exit(void)
+{
+    NTSTATUS s;
+
+    begin("C", "p8_system_va_one_exit");
+    memset(u_page5, 0, sizeof(u_page5));
+    model_add_cpu_page(u_page5, U_P5_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s = vidmm_update(0, 0x0u, 0, 4u, UINT64_C(1) << 43, NULL, NULL, u_page5, 0);
+    CHECK(NT_SUCCESS(s) && A.PagingNotEstablished[2] == 1 && model.gpu_off_calls == 1u && A.G17GpuOff == 1,
+          "a system-process UPDATE refused VA takes the one exit: success, counted by its class, and with nobody to "
+          "mark the adapter dead by the confirmed-off path (0x%08x, VA class %ld, offs %u)", s,
+          (long)A.PagingNotEstablished[2], model.gpu_off_calls);
+}
+
+/* U3: a client directory entry naming page 0 (detail 186). */
+static void p8_directory_refusal_one_exit(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW dir;
+    NTSTATUS s;
+    ULONG d = 0;
+    LONG before;
+    int ok;
+
+    begin("C", "p8_directory_refusal_one_exit");
+    ok = v_tables(x, y);
+    dir = twin_of(U_DIR_PA, &proc);
+    before = process_marks(&d);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, 0);
+    s = vidmm_update(1, 0x0u, 7u, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    CHECK(ok && dir != NULL && NT_SUCCESS(s) && twin_get(dir, 7) == 0u && page_get(vidmm_table_page3, 7) == 0u &&
+              A.PagingNotEstablished[4] == 1 && process_marks(&d) > before && model.gpu_off_calls == 0u,
+          "a directory-level refusal of a client takes the one exit: success, the entry invalid in the twin and in "
+          "VidMm's page, counted by its class, the process marked (tables %d, 0x%08x, table class %ld, marks %ld->%ld)",
+          ok, s, (long)A.PagingNotEstablished[4], (long)before, (long)process_marks(&d));
+}
+
 static void cases_178_paging(void)
 {
     p8_virtual_frame_of_another_allocation();
@@ -121,4 +187,7 @@ static void cases_178_paging(void)
     p8_virtual_no_leaf_marks_owner();
     p8_virtual_unresolved_allocation();
     p8_virtual_midway_failure();
+    p8_initial_pte_segment_one();
+    p8_system_va_one_exit();
+    p8_directory_refusal_one_exit();
 }

@@ -17,3 +17,25 @@ Verbatim, the coordinator: "a VIRTUAL op fails before its first byte or succeeds
 - V2 (H1). The walk of the paging process's tables finds no leaf at an address the op names: our own revoke removed it (VidMm unmapped the aperture range without an invalidating UPDATE for its own VA, then mapped new pages at the same offsets), and today the op is refused (INVALID_ADDRESS, then fatal). Wanted: the range is not established, so the op leaves (success, counted in PagingVirtualNoLeaf) and the content's owner is marked. Cases c16_virtual_op_after_revoke (cases.c, red at a254ea6f) and p8_virtual_no_leaf_marks_owner.
 - V3 (M5, point 2). An op names an allocation the driver cannot resolve (no handle, or one it does not know), and the dispatcher sends it to the local-segment path, which refuses it. Wanted: it leaves (success, counted in PagingVirtualUnresolved). Nobody can be marked, so the G17 adapter goes dead by the confirmed-off path. Case p8_virtual_unresolved_allocation.
 - V4 (M5, point 1). A chunk after the first fails (its frame mapping) once earlier chunks have moved bytes, and today the op returns that failure (then fatal). Wanted: the op succeeds, the failure is counted (PagingVirtualMidwayFailures) and the content's owner is marked. Case p8_virtual_midway_failure.
+
+## (c) and (d): UPDATE refusals at the system process and the directory levels take the one exit
+
+The verdicts' REACHABLE items on boot 178's path (FINDINGS-VERDICTS-36685988.md, part 2):
+- 2.1, INITIAL_PTE;
+- 2.2, the leaf and table preparation details at directory level and for the system process;
+- 2.3, SPAN and VA for the system process;
+- 2.4, SHADOW, CHILD_SHADOW and INITIAL_ENCODE, with 191 and 192.
+
+H2's detail 192 is closed by C1 (the system lookup adopts no process's twin; case c16b).
+
+- U1 (2.1, the coordinator: "segment 1 is our normal segment, so `segment != 0` is a wrong check, not a refusal to convert. Accept what AgxwNormalizeDxgkPteLocked accepts"). The paging process's construction shape names its table page by aperture offset (segment 1), and it is refused INITIAL_PTE, then fatal. Wanted: the entry is normalized (the aperture page's physical page) and admitted. Only a PTE the normalization cannot resolve is refused, and that refusal takes the one exit. Case p8_initial_pte_segment_one.
+- U2 (2.3). A system-process UPDATE is refused SPAN or VA, then fatal. Wanted: the one exit. The request succeeds, the touched range is written invalid where it can be placed, and the refusal is counted by its class (PagingNotEstablished). Nobody can be marked, so the adapter goes dead by the confirmed-off path. Case p8_system_va_one_exit.
+- U3 (2.2). A directory-level UPDATE of a client process is refused by the table preparation (here detail 186: a valid table entry naming page 0), then fatal: directory levels are never dropped. Wanted: the one exit. The request succeeds, the touched entries are written invalid in the twin and in VidMm's page, the refusal is counted by its class, and the process is marked. Case p8_directory_refusal_one_exit.
+- U4. What stays a refusal, because the code shows it impossible or it is the one stop:
+  - HEADER, PROCESS, FLAGS and 64K_LEVEL (class 1 by the header and our caps);
+  - the level-2 root preflight (NOT REACHABLE, verdicts 2.5);
+  - detail 197 (the GPU off not confirmed).
+
+## The counters the end-of-boot read finds
+
+Every converted refusal, every VIRTUAL op that left, every twin zeroed on reuse, and the operation census (VIRTUAL_TRANSFER, VIRTUAL_FILL, and every other operation code with the last one seen) are registry evidence DWORDs under the driver's key. They are written by AgxwWritePagingEvidence (km/AppleAgxWddmProbe.c) on the next paging call at PASSIVE. The names are in PART8-REPORT.md.
