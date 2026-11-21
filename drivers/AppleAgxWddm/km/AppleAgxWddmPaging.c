@@ -5370,7 +5370,12 @@ static NTSTATUS AgxwUpdatePageTable(
                 (LONG64)local_mixed_delta);
     }
 
-    /* All fallible work is complete. VidMm's allocation is the persisted
+    /* COPY_PAGE_TABLE_ENTRIES (AgxwCopyPageTableEntriesLocked) is the other
+     * way leaves are written: every guard below (the driver range, the
+     * direct-binding provenance, the mutation note, the directory re-assert)
+     * is kept there too, and one added here is added there.
+     *
+     * All fallible work is complete. VidMm's allocation is the persisted
      * canonical copy; AGX walks the physically contiguous hardware twin.
      * Mirroring the exact hardware-format bytes makes eviction/remap lossless.
      *
@@ -5459,9 +5464,25 @@ static NTSTATUS AgxwUpdatePageTable(
         AgxwNoteEncodedGroupsLocked(
             Adapter, Update, encoded_direct, encoded_shadowed,
             first_shadow_index);
-    /* Part 4: the table's level and index unit, for COPY_PAGE_TABLE_ENTRIES. */
+    /* Part 4: the table's level and index unit, and a leaf's base VA, for
+     * COPY_PAGE_TABLE_ENTRIES. */
     {
         UCHAR unit = Update->PageTableLevel != 0u ? 3u : (use64k ? 2u : 1u);
+
+        if (Update->PageTableLevel == 0u) {
+            uint64_t back = (uint64_t)Update->StartIndex * logical_page_size;
+            uint64_t base = (uint64_t)Update->FirstPteVirtualAddress - back;
+            BOOLEAN placed =
+                back <= (uint64_t)Update->FirstPteVirtualAddress &&
+                (base & (((uint64_t)1u << AGXW_PT_INDEX_BITS) * AGXW_PAGE_SIZE - 1u)) == 0u;
+
+            if (table_shadow->LeafBaseState == 0u && placed) {
+                table_shadow->LeafBaseVa = base;
+                table_shadow->LeafBaseState = 1u;
+            } else if (!placed || table_shadow->LeafBaseVa != base) {
+                table_shadow->LeafBaseState = 0xffu;
+            }
+        }
 
         if (table_shadow->TableUnit == 0u) {
             table_shadow->TableLevel = (UCHAR)Update->PageTableLevel;
@@ -6185,6 +6206,11 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
         uint64_t first_source;
         uint64_t first_destination;
         uint64_t count;
+        uint64_t first_va = 0u;
+        uint32_t skip_first = 0u;
+        uint32_t skip_count = 0u;
+        ULONG skip_valid = 0u;
+        HANDLE owner;
         ULONG invalidated;
         ULONG index;
 
@@ -6232,6 +6258,31 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             AgxwCopyRangeSkippedLocked(Adapter, (uint64_t)r->DstPageTableAddress);
             continue;
         }
+        owner = destination->OwnerProcess;
+        /* COPY keeps every guard UPDATE keeps (the security review of
+         * 6560f99). A leaf's guards are placed by the VA it covers: without
+         * it the range is not written (C55). */
+        if (source->TableLevel == 0u) {
+            if (destination->LeafBaseState != 1u) {
+                AgxwCopyRangeSkippedLocked(Adapter, (uint64_t)r->DstPageTableAddress);
+                continue;
+            }
+            first_va = destination->LeafBaseVa + first_destination * NTASI_AGX_UAT_PAGE_SIZE;
+            /* UPDATE's driver-range guard, by UPDATE's own helper: in a
+             * guarded process the entries inside the driver range are not
+             * written; an unplaceable span writes none (C54). */
+            if (AgxwUsesG17Backend(Adapter) && AgxwG17RenderGuardedProcessLocked(Adapter, owner)) {
+                const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
+
+                if (agxw_leaf_update_driver_span(
+                        destination->LeafBaseVa, 0u, AGXW_WDDM_PAGE_SIZE, (uint32_t)first_destination,
+                        (uint32_t)count, profile->private_start, profile->private_end, &skip_first,
+                        &skip_count) != 0) {
+                    skip_first = 0u;
+                    skip_count = (uint32_t)count;
+                }
+            }
+        }
         /* Every source entry read once, before any destination entry is
          * written (a copy within one table may overlap), then re-resolved. */
         for (index = 0u; index < (ULONG)count; index++)
@@ -6241,13 +6292,35 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             destination->OwnerProcess);
         to = (volatile LONG64 *)destination->HardwareCpuAddress + first_destination;
         for (index = 0u; index < (ULONG)count; index++) {
+            if (index - skip_first < skip_count) {
+                if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+                    skip_valid++;
+                continue;
+            }
             to[index] = (LONG64)staged[index];
             /* Rule A: what the twin's leaves now name. */
             if (source->TableLevel == 0u && (staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
                 destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
         }
         KeMemoryBarrier();
-        (VOID)InterlockedExchangeAdd(&Adapter->PagingCopyEntries, (LONG)count);
+        if (skip_count != 0u)
+            AgxwG17RenderNoteLeafSkip(Adapter, owner, skip_count, skip_valid, first_va);
+        if (owner != NULL) {
+            /* The destination's direct-binding records go (C56): what they
+             * name is no longer what those entries map, and COPY has no
+             * allocation to record a new binding for. */
+            if (source->TableLevel == 0u)
+                AgxwDirectBindingRemoveRangeLocked(Adapter, owner, first_va, (SIZE_T)count);
+            /* The queue mapper reconciles the span (a directory's is
+             * unprovable), and a directory write re-asserts the driver
+             * leaves below it, as UPDATE (C57). */
+            AgxwNoteUserUatProcessPageTableMutationLocked(
+                Adapter, owner, source->TableLevel == 0u ? first_va : 0u,
+                source->TableLevel == 0u ? count * NTASI_AGX_UAT_PAGE_SIZE : 0u);
+            if (AgxwUsesG17Backend(Adapter) && source->TableLevel != 0u)
+                AgxwG17RenderPageTableChangedLocked(Adapter, owner, source->TableLevel);
+        }
+        (VOID)InterlockedExchangeAdd(&Adapter->PagingCopyEntries, (LONG)(count - skip_count));
         if (invalidated != 0u) {
             /* The process's VA space now has holes VidMm does not know about. */
             (VOID)InterlockedExchangeAdd(&Adapter->PagingCopyEntriesInvalidated, (LONG)invalidated);
