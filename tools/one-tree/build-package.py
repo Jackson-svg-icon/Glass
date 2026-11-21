@@ -241,6 +241,23 @@ def checked_tool_pins():
     return check_tool_pins(tool_pins(), PINS.get('tools_sha256', {}))
 
 
+def meson_check():
+    """The Meson both Mesa builds run, pinned with its interpreter in tools (meson, meson_python,
+    meson_python_framework): its entry script's first line must name the pinned meson_python, so the pinned
+    interpreter is the one that runs it, and `meson --version` must be PINS.json meson_version."""
+    T = PINS['tools']
+    script = os.path.realpath(T['meson'])
+    first = Path(script).read_bytes().split(b'\n', 1)[0]
+    if first != b'#!' + T['meson_python'].encode():
+        raise Stop(f'the Meson entry script {script} starts {first[:120]!r}, not #!{T["meson_python"]} (meson_python)')
+    r = subprocess.run([T['meson'], '--version'], capture_output=True, text=True, timeout=120,
+                       env={'PATH': '/usr/bin:/bin'})
+    v = r.stdout.strip()
+    if r.returncode or v != PINS['meson_version']:
+        raise Stop(f"meson --version is {v!r} (rc {r.returncode}), PINS.json meson_version says {PINS['meson_version']!r}")
+    return v
+
+
 def git_hermetic(cwd, *args):
     """git for the Mesa source: no system or global config (the global one names git-lfs filters), hooks off, no
     automatic gc, no lazy fetch, under sandbox-exec denying remote IP."""
@@ -499,6 +516,7 @@ def main():
     if git('rev-parse', 'HEAD', cwd=dp['source']) != dp['commit'] or git('status', '--porcelain', cwd=dp['source']):
         raise Stop(f"the DXVK source is not clean at {dp['commit']}")
     tools_before = checked_tool_pins()        # before the work folder is emptied or anything is built
+    meson_check()
 
     work = Path(PINS['work_dir'])
     if not str(work).endswith('/one-tree/work'):
