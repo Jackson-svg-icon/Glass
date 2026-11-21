@@ -3,7 +3,7 @@
  "note": "Everything tools/one-tree/build-package.py builds from that is not in this tree. Paths are after the 2026-11-21 workspace move (common/MOVES-20261121.tsv). A change here is a commit of this tree; the package manifest records the pins it was built with.",
  "work_dir": "/Volumes/Untitled/aurora-silicon/j813/j813-u1-work-20261119/one-tree/work",
  "mesa": {
-  "repository": "/Volumes/Untitled/aurora-silicon/common/mesa",
+  "repository": "/Volumes/Untitled/aurora-silicon/j813/mesa-aurora",
   "worktree": "/Volumes/Untitled/aurora-silicon/j813/j813-worktrees/j813-one-tree-mesa",
   "branch": "codex/j813-one-tree-mesa",
   "commit": "8c584ae896e30cd7eaf00f100203de46e832e270"
