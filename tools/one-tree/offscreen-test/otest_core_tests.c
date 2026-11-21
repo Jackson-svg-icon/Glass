@@ -90,6 +90,10 @@ row18_outcomes(void)
         {OTEST_PASS, 0, "pass"},
         {OTEST_NO_DEVICE, 10, "no-device"},
         {OTEST_SUBMIT_REFUSED, 20, "submit-refused"},
+        {OTEST_MAP_ERROR, 21, "map-error"},
+        {OTEST_DEVICE_LOST_BEFORE_SUBMIT, 22, "device-lost-before-submit"},
+        {OTEST_NO_COMPLETION, 23, "no-completion"},
+        {OTEST_DEVICE_LOST_OTHER, 24, "device-lost-other"},
         {OTEST_READBACK_DIFFERS, 30, "readback-differs"},
         {OTEST_TIMEOUT, 40, "timeout"},
         {OTEST_SETUP_ERROR, 50, "setup-error"},
@@ -112,6 +116,7 @@ row18_outcomes(void)
               "first line is exactly '<word> code=<n> phase=<phase>'");
     }
     check(otest_outcome_word((enum otest_outcome)11) == NULL, 18, "11 is not an outcome");
+    check(otest_outcome_word((enum otest_outcome)25) == NULL, 18, "25 is not an outcome");
     check(otest_outcome_code((enum otest_outcome)11) == 60, 18, "a non-outcome maps to crash's code");
     otest_result_init(&r, (enum otest_outcome)11, OTEST_PHASE_WAIT);
     check(fmt(&r, buf, sizeof buf) == 0 && buf[0] == '\0', 18, "a non-outcome does not format");
@@ -198,8 +203,10 @@ row13_environment(void)
     static const char *const exact[] = {"HONEYKRISP_RT_DEVICE", "VK_ICD_FILENAMES", "VK_DRIVER_FILES",
                                         "VK_ADD_DRIVER_FILES", "VK_LAYER_PATH", "VK_ADD_LAYER_PATH",
                                         "VK_INSTANCE_LAYERS"};
+    static const char *const prefixes[] = {"VK_", "MESA_", "AGX_", "ASAHI_", "DXVK_", "HONEYKRISP_"};
     char e[128];
 
+    /* the seven earlier exact names: still refused, still listed for Windows' own lookup */
     check(otest_env_exact_count == sizeof exact / sizeof exact[0], 13, "exact list length");
     for (size_t i = 0; i < sizeof exact / sizeof exact[0]; i++) {
         int listed = 0;
@@ -209,28 +216,39 @@ row13_environment(void)
         snprintf(e, sizeof e, "%s=1", exact[i]);
         check(otest_env_entry_refused(e), 13, exact[i]);
         snprintf(e, sizeof e, "%s=", exact[i]);
-        check(otest_env_entry_refused(e), 13, "an empty value is still set");
-        snprintf(e, sizeof e, "%s", exact[i]);
-        check(otest_env_entry_refused(e), 13, "an entry with no '='");
-        for (char *p = e; *p; p++)
+        check(otest_env_entry_refused(e), 13, "an empty value is still present");
+        snprintf(e, sizeof e, "X%s=1", exact[i]);
+        check(!otest_env_entry_refused(e), 13, "a name that only contains it is not refused");
+    }
+    /* every prefix, any rest, any case, empty value, no '=' */
+    for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
+        snprintf(e, sizeof e, "%sANYTHING=1", prefixes[i]);
+        check(otest_env_entry_refused(e), 13, e);
+        snprintf(e, sizeof e, "%s=", prefixes[i]);
+        check(otest_env_entry_refused(e), 13, "the prefix alone");
+        snprintf(e, sizeof e, "%sX", prefixes[i]);
+        check(otest_env_entry_refused(e), 13, "no '='");
+        snprintf(e, sizeof e, "%smixed=1", prefixes[i]);
+        for (char *p = e; *p && *p != '='; p++)
             if (*p >= 'A' && *p <= 'Z' && ((p - e) % 2) == 0)
                 *p = (char)(*p - 'A' + 'a');
         check(otest_env_entry_refused(e), 13, "mixed case");
-        snprintf(e, sizeof e, "%s2=1", exact[i]);
-        check(!otest_env_entry_refused(e), 13, "a longer name is not the exact name");
-        snprintf(e, sizeof e, "X%s=1", exact[i]);
-        check(!otest_env_entry_refused(e), 13, "a prefixed name is not the exact name");
+        snprintf(e, sizeof e, "MY_%sX=1", prefixes[i]);
+        check(!otest_env_entry_refused(e), 13, "prefix not at the start");
+        snprintf(e, sizeof e, "%.*s=1", (int)strlen(prefixes[i]) - 1, prefixes[i]);
+        check(!otest_env_entry_refused(e), 13, "prefix without its '_'");
     }
-    static const char *const refused[] = {"DXVK_HUD=1", "DXVK_CONFIG_FILE=C:\\x", "dxvk_log_level=none",
-                                          "DXVK_=1", "VK_LOADER_DEBUG=all", "vk_loader_drivers_select=*",
-                                          "VK_LOADER_LAYERS_ENABLE=x", "Vk_Loader_=", "DXVK_X"};
+    static const char *const refused[] = {"DXVK_HUD=1", "dxvk_log_level=none", "VK_LOADER_DEBUG=all",
+                                          "VK_ICD_FILENAMES2=1", "VK_IMPLICIT_LAYER_PATH=x", "MESA_DEBUG=1",
+                                          "mesa_loader_driver_override=x", "AGX_MESA_DEBUG=1", "ASAHI_X=",
+                                          "HONEYKRISP_COMPLETION_TRACKING=1", "Vk_=1"};
     for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
         check(otest_env_entry_refused(refused[i]), 13, refused[i]);
-    static const char *const allowed[] = {"DXVK=1", "XDXVK_X=1", "MY_VK_LOADER_X=1", "VK_LOADE=1",
-                                          "VK_ICD_FILENAMES2=1", "PATH=C:\\Windows", "MESA_DEBUG=1",
-                                          "AGX_X=1", "VK_IMPLICIT_LAYER_PATH=x", "=C:=C:\\Windows",
+    static const char *const allowed[] = {"VK=1", "XVK_A=1", "MESA=1", "AGXW_X=1", "AGX=1", "ASAHI=1",
+                                          "HONEYKRISP=1", "MY_DXVK_X=1", "PATH=C:\\Windows",
+                                          "ENABLE_VULKAN_RENDERDOC_CAPTURE=1", "=C:=C:\\Windows",
                                           "=VK_ICD_FILENAMES=x", "", "SystemRoot=C:\\Windows",
-                                          "X=DXVK_HUD=1", "X=VK_ICD_FILENAMES"};
+                                          "X=DXVK_HUD=1", "X=VK_ICD_FILENAMES", " VK_X=1"};
     for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++)
         check(!otest_env_entry_refused(allowed[i]), 13, allowed[i]);
 
@@ -239,9 +257,41 @@ row13_environment(void)
     check(otest_env_name_len("NOEQ") == 4, 13, "no '=': the whole entry");
     check(otest_env_name_len("") == 0, 13, "empty entry");
     check(otest_env_name_refused("DXVK_HUDxx", 8), 13, "length-bounded name (DXVK_HUD)");
-    check(!otest_env_name_refused("VK_ICD_FILENAMESxx", 15), 13, "a cut exact name is not it");
-    check(otest_env_name_refused("VK_ICD_FILENAMES\0x", 16), 13, "exact name by length");
-    check(!otest_env_name_refused("VK_ICD_FILENAMES\0x", 18), 13, "an embedded NUL is not the name");
+    check(otest_env_name_refused("VK_", 3), 13, "length-bounded: VK_");
+    check(!otest_env_name_refused("VK_x", 2), 13, "length-bounded: VK is not VK_");
+    check(!otest_env_name_refused("MESA_X", 0), 13, "length 0");
+
+    /* the name list: every name, no duplicate, the count, spaces, the cut */
+    {
+        struct otest_namelist l;
+        char name[128];
+
+        otest_namelist_init(&l);
+        check(l.count == 0 && l.len == 0 && l.text[0] == '\0' && !l.cut, 13, "empty list");
+        otest_namelist_add(&l, "VK_ICD_FILENAMES=x", 16);
+        otest_namelist_add(&l, "DXVK_HUD", 8);
+        check(l.count == 2 && streq(l.text, "VK_ICD_FILENAMES DXVK_HUD"), 13, "two names, one space");
+        otest_namelist_add(&l, "vk_icd_filenames", 16);
+        check(l.count == 2 && streq(l.text, "VK_ICD_FILENAMES DXVK_HUD"), 13, "a duplicate in another case");
+        check(otest_namelist_has(&l, "dxvk_hud", 8) && !otest_namelist_has(&l, "DXVK_HU", 7) &&
+                  !otest_namelist_has(&l, "DXVK_HUDX", 9) && !otest_namelist_has(&l, "VK_ICD", 6), 13,
+              "has: whole names only");
+        otest_namelist_add(&l, "VK_A B", 6);
+        check(l.count == 3 && streq(l.text, "VK_ICD_FILENAMES DXVK_HUD VK_A?B") &&
+                  otest_namelist_has(&l, "VK_A B", 6), 13, "a space inside a name becomes '?'");
+        otest_namelist_add(&l, "", 0);
+        check(l.count == 3, 13, "an empty name is not added");
+        otest_namelist_init(&l);
+        for (int i = 0; i < 40; i++) {
+            snprintf(name, sizeof name, "MESA_%02d_%s", i,
+                     "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
+            otest_namelist_add(&l, name, strlen(name));
+        }
+        check(l.count == 40, 13, "40 long names counted");
+        check(l.cut && l.len <= OTEST_ENVLIST_MAX + 4u && strlen(l.text) == l.len &&
+                  l.len >= 4 && streq(l.text + l.len - 4, " ..."), 13, "the list is cut with ' ...'");
+        check(starts(l.text, "MESA_00_") && strstr(l.text, "MESA_01_") != NULL, 13, "the first names kept");
+    }
 }
 
 /* ------------------------------------------------------------ rows 10, 11, 12, 14 */
@@ -466,15 +516,76 @@ rows7_9_completion(void)
     check(otest_hr_lost(REMOVED) && otest_hr_lost(HUNG) && otest_hr_lost(RESET) && otest_hr_lost(DIE), 9,
           "the four lost HRESULTs");
     check(!otest_hr_lost(S_OK_) && !otest_hr_lost(STILL) && !otest_hr_lost(E_FAIL_), 9, "others are not lost");
-    check(otest_classify_failure(E_INVALIDARG_, S_OK_) == OTEST_SETUP_ERROR, 9, "alive device: setup-error");
-    check(otest_classify_failure(E_OUTOFMEMORY_, S_OK_) == OTEST_SETUP_ERROR, 9, "alive device, OOM: setup-error");
-    check(otest_classify_failure(E_INVALIDARG_, HUNG) == OTEST_SUBMIT_REFUSED, 9,
-          "removed reason failed: submit-refused");
-    check(otest_classify_failure(REMOVED, S_OK_) == OTEST_SUBMIT_REFUSED, 9,
-          "call says removed: submit-refused");
-    check(otest_classify_failure(S_OK_, RESET) == OTEST_SUBMIT_REFUSED, 9,
-          "after Flush: removed reason failed: submit-refused");
-    check(otest_classify_failure(S_OK_, S_OK_) == OTEST_SETUP_ERROR, 9, "nothing lost: setup-error");
+    const uint32_t INVALID_CALL_ = 0x887A0001u;
+    for (int f = 0; f <= 1; f++) {
+        check(otest_classify_failure(E_INVALIDARG_, S_OK_, f) == OTEST_SETUP_ERROR, 9, "alive device: setup-error");
+        check(otest_classify_failure(E_OUTOFMEMORY_, S_OK_, f) == OTEST_SETUP_ERROR, 9, "alive, OOM: setup-error");
+        check(otest_classify_failure(S_OK_, S_OK_, f) == OTEST_SETUP_ERROR, 9, "nothing lost: setup-error");
+    }
+    check(otest_classify_failure(E_INVALIDARG_, HUNG, 0) == OTEST_DEVICE_LOST_BEFORE_SUBMIT, 9,
+          "not flushed, removed reason hung: 22");
+    check(otest_classify_failure(REMOVED, S_OK_, 0) == OTEST_DEVICE_LOST_BEFORE_SUBMIT, 9,
+          "not flushed, call says removed: 22");
+    check(otest_classify_failure(S_OK_, E_FAIL_, 0) == OTEST_DEVICE_LOST_BEFORE_SUBMIT, 9,
+          "not flushed, unlisted reason: 22");
+    check(otest_classify_failure(E_INVALIDARG_, HUNG, 1) == OTEST_SUBMIT_REFUSED, 9, "flushed, hung: 20");
+    check(otest_classify_failure(REMOVED, S_OK_, 1) == OTEST_SUBMIT_REFUSED, 9, "flushed, call removed: 20");
+    check(otest_classify_failure(S_OK_, RESET, 1) == OTEST_SUBMIT_REFUSED, 9, "after Flush, reset: 20");
+    check(otest_classify_failure(S_OK_, DIE, 1) == OTEST_SUBMIT_REFUSED, 9, "after Flush, DIE: 20");
+    check(otest_classify_failure(S_OK_, E_FAIL_, 1) == OTEST_DEVICE_LOST_OTHER, 9, "flushed, E_FAIL reason: 24");
+    check(otest_classify_failure(HUNG, INVALID_CALL_, 1) == OTEST_DEVICE_LOST_OTHER, 9,
+          "flushed, INVALID_CALL reason (the removed reason first): 24");
+    check(otest_lost_listed(S_OK_, REMOVED) && otest_lost_listed(S_OK_, HUNG) && otest_lost_listed(S_OK_, RESET) &&
+              otest_lost_listed(S_OK_, DIE) && otest_lost_listed(HUNG, S_OK_), 9, "the four reasons are listed");
+    check(!otest_lost_listed(S_OK_, E_FAIL_) && !otest_lost_listed(S_OK_, INVALID_CALL_) &&
+              !otest_lost_listed(E_INVALIDARG_, S_OK_) && !otest_lost_listed(S_OK_, S_OK_), 9,
+          "nothing else is listed");
+
+    /* wait outcomes (the wait is always after the flush) */
+    check(otest_wait_outcome(OTEST_POLL_LOST, S_OK_, HUNG) == OTEST_SUBMIT_REFUSED, 9, "wait, lost hung: 20");
+    check(otest_wait_outcome(OTEST_POLL_LOST, REMOVED, S_OK_) == OTEST_SUBMIT_REFUSED, 9, "wait, Map removed: 20");
+    check(otest_wait_outcome(OTEST_POLL_LOST, S_OK_, E_FAIL_) == OTEST_DEVICE_LOST_OTHER, 9, "wait, E_FAIL: 24");
+    check(otest_wait_outcome(OTEST_POLL_NO_COMPLETION, STILL, S_OK_) == OTEST_NO_COMPLETION, 8, "no completion: 23");
+    check(otest_wait_outcome(OTEST_POLL_MAP_ERROR, E_INVALIDARG_, S_OK_) == OTEST_MAP_ERROR, 9, "map error: 21");
+    check(otest_wait_outcome(OTEST_POLL_MAP_ERROR, 0x00000001u, S_OK_) == OTEST_MAP_ERROR, 9, "Map S_FALSE: 21");
+    check(otest_wait_outcome(OTEST_POLL_DONE, S_OK_, S_OK_) == OTEST_PASS &&
+              otest_wait_outcome(OTEST_POLL_AGAIN, STILL, S_OK_) == OTEST_PASS, 9, "done and again: not an end");
+
+    /* 20 is one exact thing: over every pair of HRESULTs, flushed or not, at
+     * and before the wait deadline, 20 comes only from a flush and a listed
+     * reason, and every other end has its own code. */
+    {
+        static const uint32_t hrs[] = {0x00000000u, 0x00000001u, 0x887A000Au, 0x887A0005u, 0x887A0006u,
+                                       0x887A0007u, 0x887A0020u, 0x887A0001u, 0x80004005u, 0x80070057u,
+                                       0x8007000Eu};
+        const size_t n = sizeof hrs / sizeof hrs[0];
+        int ok = 1;
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = 0; j < n; j++) {
+                uint32_t c = hrs[i], rm = hrs[j];
+                int lost = otest_hr_lost(c) || (rm & 0x80000000u) != 0;
+                int listed = lost && otest_lost_listed(c, rm);
+                for (int f = 0; f <= 1; f++) {
+                    enum otest_outcome o = otest_classify_failure(c, rm, f);
+                    enum otest_outcome want = !lost ? OTEST_SETUP_ERROR
+                                              : !f ? OTEST_DEVICE_LOST_BEFORE_SUBMIT
+                                              : listed ? OTEST_SUBMIT_REFUSED : OTEST_DEVICE_LOST_OTHER;
+                    if (o != want)
+                        ok = 0;
+                }
+                for (int late = 0; late <= 1; late++) {
+                    enum otest_poll p = otest_classify_poll(c, rm, late ? dl : 0, dl);
+                    enum otest_outcome o = otest_wait_outcome(p, c, rm);
+                    enum otest_outcome want = lost ? (listed ? OTEST_SUBMIT_REFUSED : OTEST_DEVICE_LOST_OTHER)
+                                              : c == S_OK_ ? OTEST_PASS
+                                              : c == STILL ? (late ? OTEST_NO_COMPLETION : OTEST_PASS)
+                                              : OTEST_MAP_ERROR;
+                    if (o != want)
+                        ok = 0;
+                }
+            }
+        check(ok, 9, "every HRESULT pair: 20 only after the flush with one of the four reasons");
+    }
     check(streq(otest_lost_cause(S_OK_, REMOVED), "device-removed"), 9, "cause device-removed");
     check(streq(otest_lost_cause(S_OK_, HUNG), "device-hung"), 9, "cause device-hung");
     check(streq(otest_lost_cause(S_OK_, RESET), "device-reset"), 9, "cause device-reset");
@@ -588,12 +699,12 @@ rows1_6_17_text(void)
 
     /* the full detail order of a submit-refused result */
     otest_result_init(&r, OTEST_SUBMIT_REFUSED, OTEST_PHASE_WAIT);
-    r.cause = "no-completion";
+    r.cause = "device-hung";
     r.call = "Map";
     r.have_hr = 1;
     r.hr = OTEST_HR_WAS_STILL_DRAWING;
     r.have_removed = 1;
-    r.removed = 0;
+    r.removed = OTEST_HR_DEVICE_HUNG;
     r.have_luid = 1;
     r.luid_high = 0;
     r.luid_low = 0x0001A2B3u;
@@ -603,21 +714,43 @@ rows1_6_17_text(void)
     r.timeout_ms = 60000u;
     r.elapsed_ms = 55002u;
     r.marker = "M";
-    r.message = "no Map completion";
+    r.message = "lost while drawing";
     n = fmt(&r, buf, sizeof buf);
     {
         static const char *const want =
             "submit-refused code=20 phase=wait\n"
-            "cause=no-completion\n"
+            "cause=device-hung\n"
             "call=Map hr=0x887a000a\n"
-            "removed=0x00000000\n"
+            "removed=0x887a0006\n"
             "luid=00000000:0001a2b3\n"
             "dll=C:\\Windows\\System32\\DriverStore\\FileRepository\\x\\AuroraD3D11Triton.dll\n"
             "wait-ms=54990\n"
             "timeout-ms=60000 elapsed-ms=55002\n"
             "marker=M\n"
-            "message=no Map completion\n";
+            "message=lost while drawing\n";
         check(n == strlen(want) && streq(buf, want), 18, "submit-refused text, fixed order");
+    }
+    otest_result_init(&r, OTEST_NO_COMPLETION, OTEST_PHASE_WAIT);
+    n = fmt(&r, buf, sizeof buf);
+    check(n > 0 && line(buf, 0, l, sizeof l) && streq(l, "no-completion code=23 phase=wait"), 8,
+          "no-completion first line");
+    otest_result_init(&r, OTEST_SETUP_ERROR, OTEST_PHASE_ENV);
+    r.cause = "environment";
+    r.env_names = "VK_ICD_FILENAMES DXVK_HUD";
+    r.env_count = 2;
+    r.timeout_ms = 60000u;
+    r.elapsed_ms = 3u;
+    r.marker = "M";
+    n = fmt(&r, buf, sizeof buf);
+    {
+        static const char *const want =
+            "setup-error code=50 phase=environment\n"
+            "cause=environment\n"
+            "refused-env-count=2\n"
+            "refused-env=VK_ICD_FILENAMES DXVK_HUD\n"
+            "timeout-ms=60000 elapsed-ms=3\n"
+            "marker=M\n";
+        check(n == strlen(want) && streq(buf, want), 13, "environment text: count and every name");
     }
 
     /* the compare lines */
@@ -693,8 +826,19 @@ rows1_6_17_text(void)
         r.exception_code = 0xFFFFFFFFu; r.exception_address = UINT64_MAX; r.have_wait = 1;
         r.wait_ms = UINT64_MAX; r.timeout_ms = 600000u; r.elapsed_ms = UINT64_MAX;
         r.marker = "AGXW-PACKAGE-VERSION 0.21.0.0 J813 one tree"; r.message = msg;
-        n = fmt(&r, buf, sizeof buf);
-        check(n > 0 && n < OTEST_RESULT_MAX / 2u, 17, "every field at its largest fits");
+        {
+            static struct otest_namelist big;
+            otest_namelist_init(&big);
+            for (int i = 0; i < 100; i++) {
+                char nm[64];
+                snprintf(nm, sizeof nm, "VK_%03d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", i);
+                otest_namelist_add(&big, nm, strlen(nm));
+            }
+            r.env_names = big.text;
+            r.env_count = big.count;
+            n = fmt(&r, buf, sizeof buf);
+        }
+        check(n > 0 && n + 512u < OTEST_RESULT_MAX, 17, "every field at its largest fits, 512 bytes to spare");
         check(find_line(buf, "timeout-ms=", l, sizeof l) &&
                   streq(l, "timeout-ms=600000 elapsed-ms=18446744073709551615"), 17, "u64 decimal");
         /* overflow is reported, never cut silently, never written past cap */

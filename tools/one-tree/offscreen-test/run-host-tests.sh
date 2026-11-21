@@ -5,8 +5,8 @@
 # of FAILURE-MODES.md marked "host" or "source".
 #
 #   1. Source checks on main.c (the Windows part, which needs windows.h and
-#      cannot run here) and otest_core.c: rows 1, 3, 5, 6, 7, 8, 12, 13, 19,
-#      20, 22 (the marker's one definition). Comments are removed first, line
+#      cannot run here) and otest_core.c: rows 1, 3, 5, 6, 7, 8, 9, 12, 13,
+#      19, 20, 22 (the marker's one definition). Comments are removed first, line
 #      numbers kept.
 #   2. otest_core_tests.c with otest_core.c, /usr/bin/cc -std=c11 -Wall
 #      -Wextra -Werror: rows 1-4, 6-11, 13-18, 21.
@@ -138,6 +138,19 @@ else
         bad 8 "Map calls $maps, with DO_NOT_WAIT $mapsdnw"
     fi
 
+    # Row 9: the "flush issued" flag is set just before the Flush call, the
+    # failure helper passes it, and the wait's end goes through the core.
+    fl=$(grep -n 'g_flushed = 1;' "$m" | head -1 | cut -d: -f1)
+    fc=$(grep -n 'ID3D11DeviceContext_Flush(' "$m" | head -1 | cut -d: -f1)
+    nfl=$(grep -c 'g_flushed = 1;' "$m")
+    if [ -n "$fl" ] && [ -n "$fc" ] && [ "$nfl" -eq 1 ] && [ $((fc - fl)) -eq 1 ] &&
+       grep -q 'otest_classify_failure(.*g_flushed)' "$out/fail_dev.c" &&
+       grep -q 'otest_wait_outcome(' "$m"; then
+        ok 9 "g_flushed = 1 on the line before Flush; fail_dev() passes it; the wait ends through otest_wait_outcome()"
+    else
+        bad 9 "flush flag (line ${fl:-?}, Flush ${fc:-?}, $nfl sets) or its use in fail_dev()/the wait not found"
+    fi
+
     # Row 12: System32 DLLs by full path only; module paths checked; the
     # process's DLL search order untouched.
     lw=$(grep -c 'LoadLibraryExW(' "$m")
@@ -161,6 +174,16 @@ else
         ok 13 "the whole block and Windows' own lookup are both asked"
     else
         bad 13 "GetEnvironmentStringsW or GetEnvironmentVariableW missing"
+    fi
+    awk '/^wmain\(/ { on = 1 } on { print } on && /^}$/ { exit }' "$m" > "$out/wmain13.c"
+    ce=$(grep -c 'check_environment()' "$out/wmain13.c")
+    cel=$(grep -n 'check_environment()' "$out/wmain13.c" | head -1 | cut -d: -f1)
+    cdl=$(grep -n 'g_create_device(' "$out/wmain13.c" | head -1 | cut -d: -f1)
+    cea=$(grep -c 'check_environment()' "$m")
+    if [ "$ce" -eq 1 ] && [ "$cea" -eq 1 ] && [ -n "$cel" ] && [ -n "$cdl" ] && [ "$cel" -lt "$cdl" ]; then
+        ok 13 "check_environment() called once, before D3D11CreateDevice (the DLL's own variable is not seen)"
+    else
+        bad 13 "check_environment() calls: $ce in wmain, $cea in all; before the device: ${cel:-?} < ${cdl:-?}"
     fi
 
     # Row 19: no window, no swap chain, no present, graphics only.

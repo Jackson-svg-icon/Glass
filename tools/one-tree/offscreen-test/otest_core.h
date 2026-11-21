@@ -36,6 +36,7 @@
 #define OTEST_MESSAGE_MAX 240u
 #define OTEST_DLL_MAX 1024u
 #define OTEST_RESULT_MAX 4096u
+#define OTEST_ENVLIST_MAX 1024u
 
 /* HRESULT values (winerror.h); main.c asserts them against the SDK's. */
 #define OTEST_HR_S_OK 0x00000000u
@@ -49,7 +50,11 @@
 enum otest_outcome {
     OTEST_PASS = 0,
     OTEST_NO_DEVICE = 10,
-    OTEST_SUBMIT_REFUSED = 20,
+    OTEST_SUBMIT_REFUSED = 20,             /* flushed, then removed/hung/reset/driver-internal-error */
+    OTEST_MAP_ERROR = 21,                  /* flushed, alive, Map failed otherwise */
+    OTEST_DEVICE_LOST_BEFORE_SUBMIT = 22,  /* a loss before the program's flush */
+    OTEST_NO_COMPLETION = 23,              /* flushed, alive, still drawing at the wait's end */
+    OTEST_DEVICE_LOST_OTHER = 24,          /* flushed, then a loss for none of the four reasons */
     OTEST_READBACK_DIFFERS = 30,
     OTEST_TIMEOUT = 40,
     OTEST_SETUP_ERROR = 50,
@@ -97,7 +102,9 @@ struct otest_args {
 int otest_parse_args(int argc, char *const argv[], struct otest_args *a, const char **why);
 
 /* ---- environment (row 13) ---- */
-/* The exact names refused, for the caller's own lookups. */
+/* Refused: every name that begins with VK_, MESA_, AGX_, ASAHI_, DXVK_ or
+ * HONEYKRISP_ (ASCII case-insensitive). otest_env_exact holds the seven
+ * earlier exact names, for the caller's own Windows lookups. */
 extern const char *const otest_env_exact[];
 extern const size_t otest_env_exact_count;
 
@@ -105,7 +112,7 @@ extern const size_t otest_env_exact_count;
  * '=' belongs to the name, as in "=C:=C:\\x"); the whole length when there
  * is no '='. */
 size_t otest_env_name_len(const char *entry);
-/* Nonzero when name[0..len) is refused (ASCII case-insensitive). */
+/* Nonzero when name[0..len) begins with a refused prefix. */
 int otest_env_name_refused(const char *name, size_t len);
 /* Nonzero when the entry's name is refused. */
 int otest_env_entry_refused(const char *entry);
@@ -147,9 +154,9 @@ enum otest_cmp_status otest_compare(const uint8_t *data, uint32_t row_pitch, str
 enum otest_poll {
     OTEST_POLL_DONE,          /* Map S_OK on a live device: compare */
     OTEST_POLL_AGAIN,         /* still drawing, inside the wait */
-    OTEST_POLL_LOST,          /* removed, hung, reset: submit-refused */
-    OTEST_POLL_NO_COMPLETION, /* still drawing at the wait's end: submit-refused */
-    OTEST_POLL_MAP_ERROR      /* another Map result: submit-refused, cause map-error */
+    OTEST_POLL_LOST,          /* removed, hung, reset, ...: 20 or 24 */
+    OTEST_POLL_NO_COMPLETION, /* still drawing at the wait's end: 23 */
+    OTEST_POLL_MAP_ERROR      /* another Map result: 21 */
 };
 
 /* map_hr: the Map call's HRESULT; removed_hr: GetDeviceRemovedReason after
@@ -163,8 +170,17 @@ int otest_hr_lost(uint32_t hr);
  * "device-reset", "driver-internal-error", "device-lost"), from the removed
  * reason first, then the call's HRESULT; NULL when neither says lost. */
 const char *otest_lost_cause(uint32_t call_hr, uint32_t removed_hr);
-/* A device call that failed after the device exists. */
-enum otest_outcome otest_classify_failure(uint32_t call_hr, uint32_t removed_hr);
+/* Nonzero when the loss's reason (otest_lost_cause) is one of the four of
+ * code 20: removed, hung, reset, driver-internal error. */
+int otest_lost_listed(uint32_t call_hr, uint32_t removed_hr);
+/* A device call that failed (or a removed reason that failed) after the
+ * device exists; flushed: the program has issued its flush. Lost and not
+ * flushed: 22; lost and flushed: 20 for a listed reason, else 24; alive: 50. */
+enum otest_outcome otest_classify_failure(uint32_t call_hr, uint32_t removed_hr, int flushed);
+/* The outcome of the polled wait (always after the flush): LOST 20 or 24,
+ * NO_COMPLETION 23, MAP_ERROR 21; DONE and AGAIN are not an end yet and
+ * return OTEST_PASS (the compare decides). */
+enum otest_outcome otest_wait_outcome(enum otest_poll p, uint32_t map_hr, uint32_t removed_hr);
 /* The end of the polled wait, in ms since the start. */
 uint64_t otest_wait_deadline_ms(uint32_t timeout_ms);
 
@@ -201,6 +217,20 @@ enum otest_wd_action {
 
 enum otest_wd_action otest_watchdog_step(int won, int owner_written, uint64_t ms_past_deadline);
 
+/* ---- the refused names, all of them (row 13) ---- */
+struct otest_namelist {
+    char text[OTEST_ENVLIST_MAX + 4]; /* names separated by one space; "..." when cut */
+    size_t len;
+    unsigned count; /* every distinct name added, listed or cut */
+    int cut;
+};
+
+void otest_namelist_init(struct otest_namelist *l);
+/* Nonzero when name[0..len) is already in the list (ASCII case-insensitive). */
+int otest_namelist_has(const struct otest_namelist *l, const char *name, size_t len);
+/* Adds name[0..len) unless already there; a space inside it becomes '?'. */
+void otest_namelist_add(struct otest_namelist *l, const char *name, size_t len);
+
 /* ---- the result text (rows 17, 18) ---- */
 struct otest_result {
     enum otest_outcome outcome;
@@ -224,6 +254,8 @@ struct otest_result {
     uint32_t timeout_ms;
     uint64_t elapsed_ms;
     const char *marker;  /* NULL: no line */
+    const char *env_names; /* refused environment names, NULL: no lines */
+    unsigned env_count;
     const char *message; /* NULL: no line; cut at OTEST_MESSAGE_MAX */
 };
 
