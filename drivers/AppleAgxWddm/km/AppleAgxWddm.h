@@ -3864,6 +3864,9 @@ typedef struct _AGXW_ADAPTER {
      * stops taking GPU work). */
     volatile LONG PagingOwnerWaits;
     volatile LONG PagingOwnerWaitTimeouts;
+    /* Ruling 3, appended: unmaps completed with the display's hold
+     * discarded after one frame. */
+    volatile LONG PagingDisplayHoldForced;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:

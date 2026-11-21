@@ -49,7 +49,7 @@ Design decision 5 (2026-11-21). This states what `km/AppleAgxWddmPaging.c`, the 
     - (fixed, ruling 2: a map or unmap of a busy owner waits at PASSIVE outside DeviceLock, at most 11 s, the firmware's own job timeout (compute install 1 s + dispatch 10 s, core/agxw_g17_compute.h; a later render generation 10 s), re-running the request after each 10 ms wait; if the owner has not cleared, the adapter stops taking GPU work (PagingPoisoned), an unmap revokes its range, and the request completes; c3, c3b, c6, c6b PASS);
     - (fixed in the commit after 909dca9: an exact replay of a live map whose owner is busy is now answered before any owner is asked; c4 PASS);
     - the 4,097th live mapping, because the ledger is full (c5, detail 206);
-    - an unmap while the display holds the range (c7, detail 212);
+    - (fixed, ruling 3: an unmap while the display holds the range waits at most one frame outside DeviceLock, then completes with the hold discarded; c7, c7b PASS);
     - an unmap that cuts a 16 KiB table page (c8, detail 213).
   - Operation codes the dispatcher does not handle answer the same fatal status (c9 NOTE lines). Whether Windows sends any of them to this driver is in `REFUSALS-FATAL.md`.
 - **R4. An update or unmap that fails changes nothing.** HOLDS where tested: every refused case above leaves the ledger and the snapshot as they were (c2's views stay equal).

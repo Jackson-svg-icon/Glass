@@ -55,7 +55,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwFramesContain', 'AgxwRevokeApertureRangeLocked',
                       # Ruling 2: the busy owner.
                       'AgxwApertureOperationLocked', 'AgxwApertureOwnerBusyLocked', 'AgxwApertureOwnerReadyLocked',
-                      'AgxwApertureCpuUsersRemainLocked']
+                      'AgxwApertureCpuUsersRemainLocked',
+                      # Ruling 3: the display's hold; the waits of both.
+                      'AgxwApertureDisplayHeldLocked', 'AgxwPagingDisplayFrameMs', 'AgxwApertureRequestLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
