@@ -499,6 +499,8 @@ enum agxw_set_root_detail {
     AGXW_SET_ROOT_DETAIL_SUCCESS_EMPTY_TWIN = 37u,
     /* Rule B: no twin to be had; the process's devices are in error. */
     AGXW_SET_ROOT_DETAIL_NO_TWIN_PROCESS_ERROR = 38u,
+    /* Rule B: a twin recorded as this process's root, not its desired one. */
+    AGXW_SET_ROOT_DETAIL_SUCCESS_RECORDED_ROOT = 39u,
 };
 
 enum agxw_set_root_context_kind {

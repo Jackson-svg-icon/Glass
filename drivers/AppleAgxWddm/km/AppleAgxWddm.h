@@ -644,6 +644,12 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
     PHYSICAL_ADDRESS HardwarePhysicalAddress;
     uint64_t CanonicalPhysicalAddress;
     HANDLE OwnerProcess;
+    /* Rule B: the one process this twin is a root of (it equals
+     * OwnerProcess): set when SetRootPageTable or FLUSH_TLB bound it as a
+     * fresh empty root, or when a level-2 update published it as the
+     * process's root; never changed after; gone only when the twin is
+     * released at that process's DestroyProcess (no reclaim takes it). */
+    HANDLE RootOwner;
     PVOID TwinRecord;
     BOOLEAN InUse;
     BOOLEAN BackingBound;
@@ -5492,10 +5498,13 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle);
 /* Rule B (MEMORY-MODEL.md): what a resolver caller writes the answer into.
- * A TABLE answer (a parent entry, a root, a flush target; 16 KiB) is only
- * ever a kernel-owned twin; a LEAF answer is never one. */
+ * A TABLE answer (a parent entry; 16 KiB) is only ever a kernel-owned twin,
+ * never another process's root; a ROOT answer (SetRootPageTable, the
+ * FLUSH_TLB root) is a TABLE answer that is a root of exactly OwnerProcess;
+ * a LEAF answer is never a twin. */
 #define AGXW_RESOLVE_LEAF 1u
 #define AGXW_RESOLVE_TABLE 2u
+#define AGXW_RESOLVE_ROOT 3u
 /* Rule B outcomes, recorded like a dropped update (the process mark of
  * AgxwProcessNoteDroppedUpdateLocked, PagingDroppedUpdates): beyond the
  * agxw_paging_update_detail values and below 161. */
@@ -5503,8 +5512,8 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_B_DETAIL_ROOT_NO_TWIN 26u /* a root with no twin to be had */
 #define AGXW_RULE_B_OPERATION_SET_ROOT 63u  /* not a DXGK_OPERATION: SetRootPageTable */
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
- * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF or
- * AGXW_RESOLVE_TABLE. */
+ * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
+ * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */
 BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ CONST D3DGPU_PHYSICAL_ADDRESS *Address,
@@ -5522,12 +5531,12 @@ BOOLEAN AgxwRootWithoutTwinLocked(
     _In_opt_ HANDLE OwnerProcess,
     ULONG Operation,
     _Out_ uint64_t *PhysicalAddress);
-/* DeviceLock must be held. TRUE when HardwarePhysical is a live table twin
- * whose first Entries entries are all invalid (rule B: an empty root). */
-BOOLEAN AgxwPageTableTwinEmptyLocked(
+/* DeviceLock must be held. Rule B: TRUE when HardwarePhysical is a live
+ * twin owned by exactly OwnerProcess and recorded as its root (RootOwner). */
+BOOLEAN AgxwRecordedRootTwinLocked(
     _In_ PAGXW_ADAPTER Adapter,
     uint64_t HardwarePhysical,
-    UINT Entries);
+    _In_ HANDLE OwnerProcess);
 /* DeviceLock must be held. Exact historical Segment-1 SetRoot identity only;
  * arbitrary unresolved aperture offsets are never accepted. */
 BOOLEAN AgxwResolveHistoricalPageTableRootLocked(

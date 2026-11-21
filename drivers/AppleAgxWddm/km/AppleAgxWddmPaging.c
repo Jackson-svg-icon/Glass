@@ -883,6 +883,15 @@ static BOOLEAN AgxwPageTableTransactionPreflightOwnerLocked(
             }
             device_references = owner->DeviceReferences;
         }
+        /* Rule B: a root twin is released only at its owner's
+         * DestroyProcess, never reclaimed for another process: both keep
+         * their own twin. */
+        if (shadow->RootOwner != NULL ||
+            (owner != NULL &&
+             owner->RootPhysicalAddress ==
+                 (uint64_t)shadow->HardwarePhysicalAddress.QuadPart)) {
+            continue;
+        }
         for (vm_index = 0u; vm_index < AGXW_VM_MAX_USER_CONTEXTS;
              vm_index++) {
             const struct agxw_vm_slot *slot =
@@ -1511,10 +1520,37 @@ static VOID AgxwDetachPageTableShadowsForUnmapLocked(
     }
 }
 
+/* DeviceLock held. Rule B: Shadow is a root of exactly Process: owned by it
+ * and recorded as its root (RootOwner), or, not yet recorded, the twin that
+ * Process's own root record names. Found by address alone, a twin is not. */
+static BOOLEAN AgxwShadowIsRootOfLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Shadow, HANDLE Process)
+{
+    PAGXW_PROCESS process;
+
+    if (Shadow == NULL || Process == NULL || Shadow->OwnerProcess != Process)
+        return FALSE;
+    if (Shadow->RootOwner != NULL)
+        return Shadow->RootOwner == Process ? TRUE : FALSE;
+    for (process = Adapter->ProcessList; process != NULL;
+         process = process->Next) {
+        if ((HANDLE)process == Process)
+            return process->RootPhysicalAddress != 0u &&
+                           process->RootPhysicalAddress ==
+                               (uint64_t)Shadow->HardwarePhysicalAddress
+                                   .QuadPart
+                       ? TRUE
+                       : FALSE;
+    }
+    return FALSE;
+}
+
 /* DeviceLock must be held. Rule B (MEMORY-MODEL.md): Purpose says what the
- * caller writes the answer into. A TABLE answer (a parent entry, a root, a
- * flush target: always 16 KiB) is only ever a kernel-owned twin; with no twin
- * there is no address, never VidMm's raw page. A LEAF answer is the page
+ * caller writes the answer into. A TABLE answer (a parent entry: always
+ * 16 KiB) is only ever a kernel-owned twin, never a root of another process;
+ * a ROOT answer (SetRootPageTable, the FLUSH_TLB root) is only a twin that is
+ * a root of exactly OwnerProcess (AgxwShadowIsRootOfLocked). With no such
+ * twin there is no address, never VidMm's raw page. A LEAF answer is the page
  * itself and never a twin, at any length: a twin is not data. */
 _Use_decl_annotations_
 BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
@@ -1526,13 +1562,16 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
     ULONG index;
     ULONG active_seen = 0u;
     ULONG raw_table_where = 0u;
-    const BOOLEAN table = Purpose == AGXW_RESOLVE_TABLE ? TRUE : FALSE;
+    const BOOLEAN root = Purpose == AGXW_RESOLVE_ROOT ? TRUE : FALSE;
+    const BOOLEAN table =
+        (Purpose == AGXW_RESOLVE_TABLE || root) ? TRUE : FALSE;
 
     if (PhysicalAddress != NULL) {
         *PhysicalAddress = 0u;
     }
     if (Adapter == NULL || Address == NULL || PhysicalAddress == NULL ||
         (Purpose != AGXW_RESOLVE_LEAF && !table) ||
+        (root && OwnerProcess == NULL) ||
         (table && Length != (SIZE_T)AGXW_PAGE_SIZE) ||
         Length == 0u || Address->Padding != 0u ||
         (Address->SegmentOffset & (PAGE_SIZE - 1u)) != 0u ||
@@ -1549,11 +1588,16 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
 
         /* UPDATE_PAGE_TABLE parent entries, FLUSH_TLB and SetRootPageTable all
          * name the canonical first PFN even when VidMm's four backing PFNs are
-         * discontiguous: only that page's exact hardware twin answers. */
+         * discontiguous: only that page's exact hardware twin answers, and
+         * only under the ownership its purpose needs. */
         if (table) {
             if (!AgxwFindPageTableShadowByCanonicalPhysicalLocked(
                     Adapter, offset, OwnerProcess, &shadow) ||
-                shadow == NULL) {
+                shadow == NULL ||
+                (root ? !AgxwShadowIsRootOfLocked(
+                            Adapter, shadow, OwnerProcess)
+                      : shadow->RootOwner != NULL &&
+                            shadow->RootOwner != OwnerProcess)) {
                 return FALSE;
             }
             *PhysicalAddress =
@@ -1660,6 +1704,12 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
                     shadow->BackingAperturePage == request_page &&
                     shadow->BackingGeneration == mapping->Generation &&
                     shadow->HardwarePhysicalAddress.QuadPart > 0) {
+                    /* Bound here, but owned as the purpose needs? */
+                    if (root ? !AgxwShadowIsRootOfLocked(
+                                   Adapter, shadow, OwnerProcess)
+                             : shadow->RootOwner != NULL &&
+                                   shadow->RootOwner != OwnerProcess)
+                        return FALSE;
                     *PhysicalAddress =
                         (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
                     return TRUE;
@@ -1998,23 +2048,26 @@ static BOOLEAN AgxwPagingRootAddressValid(
                Address->SegmentId, Address->SegmentOffset) == 0;
 }
 
-/* DeviceLock held. Rule B: a root names a table page that has no twin. Bind
- * a fresh EMPTY twin from the reserve: the GPU walks an empty table and
- * faults. Its identity is the root's canonical first PFN when the address
- * still has one (segment 0, or a mapped aperture page), so VidMm's own
- * UPDATE of that table later fills this very twin (if that page already has
- * a twin of this process that is only not bound to this aperture page, that
- * twin is rebound instead, as VidMm's next UPDATE of the page would find
- * it). An aperture root with no
- * live PFN has no identity: its twin is keyed by its own hardware address,
- * which no VidMm address can name, and the process's one such twin is reused.
- * FALSE: no twin can be had (reserve or twin records exhausted, or the twin
- * ledger refuses the identity); nothing has changed. */
+/* DeviceLock held. Rule B: a root names a table page that has no twin of
+ * this process. Bind a fresh EMPTY twin taken from the reserve FOR
+ * OwnerProcess: zeroed (every entry invalid) by its preparation, owned by and
+ * recorded as a root of exactly OwnerProcess (RootOwner) before the commit
+ * makes it reachable, released only at that process's DestroyProcess. The GPU
+ * walks an empty table and faults. Its identity is the root's canonical first
+ * PFN when the address still has one (segment 0, or a mapped aperture page),
+ * so VidMm's own UPDATE of that table later fills this very twin; an aperture
+ * root with no live PFN has no identity, so its twin is keyed by its own
+ * hardware address, which no VidMm address can name, and the process's one
+ * such recorded twin is reused. Whatever the preparation finds instead (an
+ * existing twin it would rebind, an unowned twin it would claim) is never
+ * taken: the transaction is aborted. FALSE: no fresh twin of this process can
+ * be had; nothing has changed. */
 static BOOLEAN AgxwBindEmptyRootTwinLocked(
     PAGXW_ADAPTER Adapter, const D3DGPU_PHYSICAL_ADDRESS *Address,
     HANDLE OwnerProcess, uint64_t *PhysicalAddress)
 {
     PAGXW_PAGE_TABLE_TRANSACTION transaction = NULL;
+    PAGXW_PAGE_TABLE_TRANSACTION_SHADOW plan;
     PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
     uint64_t canonical = 0u;
     SIZE_T page;
@@ -2039,7 +2092,7 @@ static BOOLEAN AgxwBindEmptyRootTwinLocked(
         for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
             shadow = &Adapter->PageTableShadows[index];
             if (shadow->InUse && shadow->OwnerProcess == OwnerProcess &&
-                !shadow->BackingBound &&
+                shadow->RootOwner == OwnerProcess && !shadow->BackingBound &&
                 shadow->CanonicalPhysicalAddress ==
                     (uint64_t)shadow->HardwarePhysicalAddress.QuadPart &&
                 AgxwPageTableShadowLiveValid(shadow)) {
@@ -2052,58 +2105,55 @@ static BOOLEAN AgxwBindEmptyRootTwinLocked(
     if (!NT_SUCCESS(AgxwPageTableTransactionBeginLocked(
             Adapter, &transaction)))
         return FALSE;
-    if (canonical != 0u) {
-        status = AgxwPageTableTransactionPrepareShadowLocked(
-            transaction, canonical, NULL, OwnerProcess, &shadow);
-    } else {
-        status = AgxwPageTableTransactionPrepareNewLocked(
-            transaction, 0u, NULL, OwnerProcess, FALSE, 0u, 0u, &shadow);
-        if (NT_SUCCESS(status) && shadow != NULL) {
-            shadow->CanonicalPhysicalAddress =
-                (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
-            transaction->Shadow[transaction->ShadowCount - 1u]
-                .CanonicalPhysicalAddress =
-                shadow->CanonicalPhysicalAddress;
-        }
-    }
-    if (!NT_SUCCESS(status) || shadow == NULL ||
+    status = canonical != 0u
+                 ? AgxwPageTableTransactionPrepareShadowLocked(
+                       transaction, canonical, NULL, OwnerProcess, &shadow)
+                 : AgxwPageTableTransactionPrepareNewLocked(
+                       transaction, 0u, NULL, OwnerProcess, FALSE, 0u, 0u,
+                       &shadow);
+    plan = NT_SUCCESS(status) && transaction->ShadowCount != 0u
+               ? &transaction->Shadow[transaction->ShadowCount - 1u]
+               : NULL;
+    if (plan == NULL || shadow == NULL || plan->Shadow != shadow ||
+        !plan->NewShadow || plan->OwnerProcess != OwnerProcess ||
         shadow->HardwarePhysicalAddress.QuadPart <= 0) {
         AgxwPageTableTransactionAbortLocked(transaction);
         return FALSE;
     }
+    if (canonical == 0u) {
+        shadow->CanonicalPhysicalAddress =
+            (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
+        plan->CanonicalPhysicalAddress = shadow->CanonicalPhysicalAddress;
+    }
+    shadow->RootOwner = OwnerProcess;
     AgxwPageTableTransactionCommitLocked(transaction);
     *PhysicalAddress = (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
     return TRUE;
 }
 
-/* DeviceLock held. Rule B: TRUE when HardwarePhysical is a live twin whose
- * first Entries entries are all zero (invalid): as a root it gives the GPU
- * nothing to walk. A second context of a process whose root got an empty twin
- * resolves to that twin, which is not the process's desired root. */
+/* DeviceLock held. Rule B: TRUE when HardwarePhysical is a live twin owned by
+ * exactly OwnerProcess and recorded as its root (RootOwner): the twin a root
+ * path bound for it earlier, or a root a level-2 update published for it.
+ * Nothing about the twin's contents is consulted. */
 _Use_decl_annotations_
-BOOLEAN AgxwPageTableTwinEmptyLocked(
-    PAGXW_ADAPTER Adapter, uint64_t HardwarePhysical, UINT Entries)
+BOOLEAN AgxwRecordedRootTwinLocked(
+    PAGXW_ADAPTER Adapter, uint64_t HardwarePhysical, HANDLE OwnerProcess)
 {
     ULONG index;
-    UINT entry;
 
-    if (Adapter->PageTableShadows == NULL || Entries == 0u ||
-        Entries > (UINT)(AGXW_PAGE_SIZE / sizeof(uint64_t)))
+    if (Adapter->PageTableShadows == NULL || OwnerProcess == NULL ||
+        HardwarePhysical == 0u)
         return FALSE;
     for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
         PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
-        const volatile uint64_t *entries;
 
-        if (!AgxwPageTableShadowLiveValid(shadow) ||
-            (uint64_t)shadow->HardwarePhysicalAddress.QuadPart !=
+        if (shadow->InUse &&
+            (uint64_t)shadow->HardwarePhysicalAddress.QuadPart ==
                 HardwarePhysical)
-            continue;
-        entries = (const volatile uint64_t *)shadow->HardwareCpuAddress;
-        for (entry = 0u; entry < Entries; entry++) {
-            if (entries[entry] != 0u)
-                return FALSE;
-        }
-        return TRUE;
+            return shadow->OwnerProcess == OwnerProcess &&
+                           shadow->RootOwner == OwnerProcess
+                       ? TRUE
+                       : FALSE;
     }
     return FALSE;
 }
@@ -3114,6 +3164,19 @@ static NTSTATUS AgxwPrepareTableEntries(
                     &Adapter->PagingFailureDetail, 186);
                 return STATUS_INVALID_PARAMETER;
             }
+            /* Rule B: a twin recorded as another process's root is never a
+             * table pointer here (a lookup with no process finds any owner).
+             * Checked before the preparation, so nothing is rebound. */
+            if (AgxwFindPageTableShadowByCanonicalPhysicalLocked(
+                    Adapter, pte.page_address, Update->hProcess,
+                    &child_shadow) &&
+                child_shadow != NULL && child_shadow->RootOwner != NULL &&
+                child_shadow->RootOwner != Update->hProcess) {
+                Staged[output_index] = 0u;
+                invalidated++;
+                continue;
+            }
+            child_shadow = NULL;
             status = AgxwPageTableTransactionPrepareShadowLocked(
                 TableTransaction, pte.page_address, NULL,
                 Update->hProcess, &child_shadow);
@@ -4466,11 +4529,18 @@ static NTSTATUS AgxwUpdatePageTable(
         AgxwNoteEncodedGroupsLocked(
             Adapter, Update, encoded_direct, encoded_shadowed,
             first_shadow_index);
-    if (root_process != NULL)
+    if (root_process != NULL) {
         AgxwPageTableRootCommitLocked(
             Adapter, root_process,
             (uint64_t)table_shadow->HardwarePhysicalAddress.QuadPart,
             agxw_page_table_entry_count(2u));
+        /* Rule B: the published root is recorded on its twin, which is this
+         * process's own, so it stays a root of exactly this process and is
+         * released only at its DestroyProcess. */
+        if (table_shadow->OwnerProcess == (HANDLE)root_process &&
+            table_shadow->RootOwner == NULL)
+            table_shadow->RootOwner = (HANDLE)root_process;
+    }
     /* VidMm owns the process hierarchy and can replace a hardware-table twin
      * while servicing any level of the logical update. That can orphan a
      * descriptor below which the queue mapper installed KMD-only scratch
@@ -4808,13 +4878,15 @@ static NTSTATUS AgxwFlushTlb(
     if (!conservative_all &&
         !AgxwResolveGpuPhysicalAddressLocked(
             Adapter, &Flush->RootPageTableAddress,
-            (SIZE_T)AGXW_PAGE_SIZE, Flush->hProcess, AGXW_RESOLVE_TABLE,
+            (SIZE_T)AGXW_PAGE_SIZE, Flush->hProcess, AGXW_RESOLVE_ROOT,
             &root_physical)) {
-        /* Rule B: the root has no twin, so no VM can have it as its root
-         * (SetRoot publishes only twins): invalidate every ASID. Give the
-         * root a fresh empty twin for a later SetRoot or, with the reserve
-         * exhausted, put the owner's devices in error. Never a raw page,
-         * never a failure. The paging process (no hProcess) owns no twin. */
+        /* Rule B: the root is no root twin of hProcess, so the targeted
+         * flush has nothing it may aim at: invalidate every ASID. Give the
+         * root a fresh empty twin of hProcess for a later SetRoot or, when
+         * none can be had (reserve exhausted, or the page already has a twin
+         * that is not this process's root), put hProcess's devices in error.
+         * Never a raw page, never a failure. The paging process (no
+         * hProcess) gets no twin. */
         if (Flush->hProcess != NULL)
             (VOID)AgxwRootWithoutTwinLocked(
                 Adapter, &Flush->RootPageTableAddress, Flush->hProcess,
