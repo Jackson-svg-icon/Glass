@@ -39,6 +39,17 @@ static struct {
     ULONGLONG time;
     unsigned delays, busy_clear_after, delay_with_lock;
     void (*on_delay)(void);                 /* a case's change while the lock is free */
+    /* The display: its translation (the aperture pages its DART maps), the
+     * range our unmap revoked, the removal request the flip worker services,
+     * the switch's acknowledgement (after so many waits, 0 = never), our
+     * display copy of the range (class B), and its reads. */
+    BOOLEAN dart[262144];
+    SIZE_T revoke_first, revoke_pages;
+    BOOLEAN revoke_active, removal_requested, worker_never, switched, display_lost;
+    LONG removal_state;
+    unsigned removal_waits, ack_after, display_reads_after_return;
+    BOOLEAN copy_active, copy_honours;
+    void (*display_release)(SIZE_T first, SIZE_T pages);   /* the case's ledger release */
     /* VidMm's CPU pages and their physical addresses (MmGetPhysicalAddress) */
     struct { uintptr_t va; uint64_t pa; } cpu_page[16];
     unsigned cpu_pages;
@@ -205,6 +216,7 @@ VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG
 { (void)Adapter; (void)Process; (void)Status; (void)AdapterCount; model.drop_journal++; model.drop_where = Where; model.drop_detail = Detail; }
 NTSTATUS AgxwConfigureUserUatVmLocked(PAGXW_ADAPTER Adapter, uint32_t VmId)
 { (void)Adapter; (void)VmId; return STATUS_SUCCESS; }
+static void model_display_step(void);
 ULONGLONG KeQueryInterruptTime(void) { return model.time; }
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, LARGE_INTEGER *Interval)
 {
@@ -215,9 +227,52 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, LAR
     if (model.busy_clear_after != 0u && model.delays >= model.busy_clear_after)
         memset(model.busy, 0, sizeof(model.busy));          /* the owner clears, the lock free */
     model_cpu_writer_step();
+    model_display_step();
     if (model.on_delay != NULL)
         model.on_delay();
     return STATUS_SUCCESS;
+}
+/* The display (AppleAgxWddmDisplay.c stand-ins). */
+VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages)
+{ (void)Adapter; model.revoke_first = FirstPage; model.revoke_pages = Pages; model.revoke_active = TRUE; }
+VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter)
+{ (void)Adapter; model.removal_requested = TRUE; model.removal_state = 0; model.removal_waits = 0; }
+LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter) { (void)Adapter; return model.removal_state; }
+VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; model.revoke_active = FALSE; }
+static BOOLEAN model_dart_names(SIZE_T first, SIZE_T pages)
+{
+    for (SIZE_T p = first; p < first + pages && p < 262144u; p++)
+        if (model.dart[p]) return TRUE;
+    return FALSE;
+}
+/* One step of the display, the lock free: our copy reads the range unless it
+ * has dropped out at the mark; scan-out reads whatever the DART names; the
+ * flip worker services a removal (waits up to one frame, 42 steps, for the
+ * switch, then removes the translation whether or not it came). */
+static void model_display_step(void)
+{
+    if (model.copy_active) {
+        if (model.revoke_active && model.copy_honours)
+            model.copy_active = FALSE;
+        else if (model.unmap_returned)
+            model.display_reads_after_return++;
+    }
+    if (model.unmap_returned && model.revoke_pages != 0u && model_dart_names(model.revoke_first, model.revoke_pages))
+        model.display_reads_after_return++;
+    if (!model.removal_requested || model.worker_never)
+        return;
+    model.removal_waits++;
+    if (model.ack_after != 0u && model.removal_waits >= model.ack_after)
+        model.switched = TRUE;
+    if (!model.switched && model.removal_waits < 42u)
+        return;
+    for (SIZE_T p = model.revoke_first; p < model.revoke_first + model.revoke_pages && p < 262144u; p++)
+        model.dart[p] = FALSE;
+    if (model.display_release != NULL)
+        model.display_release(model.revoke_first, model.revoke_pages);
+    model.display_lost = !model.switched;
+    model.removal_state = model.switched ? 1 : 2;
+    model.removal_requested = FALSE;
 }
 static uint64_t model_saturate(uint64_t v, unsigned bits)
 { uint64_t m = (UINT64_C(1) << bits) - 1u; return v > m ? m : v; }

@@ -444,37 +444,79 @@ static void c_unmap_cpu_writer(void)
           s2, (long)A.PagingFailureDetail, win_pfn[192] != 0);
 }
 
-static void c_unmap_display_holding(void)
+/* The display's release of its references to [first, first + pages) (the
+ * flip worker's eviction ends them): what the model's worker does. */
+static void display_release(SIZE_T first, SIZE_T pages)
 {
-    HANDLE x = (HANDLE)0x1202;
-    NTSTATUS s1, s2;
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].OffsetInPages < first + pages &&
+            first < ledger[i].OffsetInPages + ledger[i].NumberOfPages)
+            ledger[i].DisplayReferenceCount = 0;
+}
 
-    begin("C", "c7_unmap_display_holding");
+/* A mapped range the display holds: a scan-out reference on its ledger entry
+ * and its pages in the display's DART. */
+static NTSTATUS display_holds(HANDLE x, SIZE_T off, SIZE_T pages)
+{
+    NTSTATUS s;
+
     model_add_allocation(x);
-    s1 = vidmm_map(&dev, x, 128, 16, 0, NULL);
+    s = vidmm_map(&dev, x, off, pages, 0, NULL);
     for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
         if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
-            ledger[i].DisplayReferenceCount = 1;   /* the display holds it (scan-out, snapshot) */
-    {
-        uint64_t generation = 0u;
-        int stale = 0;
+            ledger[i].DisplayReferenceCount = 1;
+    for (SIZE_T p = off; p < off + pages; p++)
+        model.dart[p] = TRUE;
+    model.display_release = display_release;
+    return s;
+}
 
-        for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
-            if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
-                generation = ledger[i].Generation;
-        s2 = vidmm_unmap(&dev, x, 128, 16);
-        CHECK(s1 == 0 && legal_answer(s2), "an unmap while the display holds the range is not refused "
-              "(0x%08x, detail %ld)", s2, (long)A.PagingFailureDetail);
-        for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
-            if (ledger[i].InUse && generation != 0u && ledger[i].Generation == generation)
-                stale = 1;
-        /* Ruling 3: never cleared; the bound is one frame (no active refresh
-         * known here: one frame at 24 Hz, 42 ms). */
-        CHECK(s2 == STATUS_SUCCESS && model.time >= 420000ull && model.time <= 430000ull &&
-              model.delay_with_lock == 0u && !stale && win_pfn[128] == 0,
-              "it waits one frame outside the lock (%llu ms), then completes; no live entry keeps the held "
-              "generation, so the display's later release matches nothing", (unsigned long long)(model.time / 10000u));
+static void display_unmap_case(const char *name, HANDLE x, SIZE_T off, unsigned ack_after, BOOLEAN copy,
+                               BOOLEAN worker_never)
+{
+    NTSTATUS s1, s2;
+    uint64_t generation = 0u;
+    int stale = 0;
+
+    begin("C", name);
+    s1 = display_holds(x, off, 16);
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
+            generation = ledger[i].Generation;
+    model.ack_after = ack_after;
+    model.worker_never = worker_never;
+    model.copy_active = copy;
+    model.copy_honours = TRUE;
+    s2 = vidmm_unmap(&dev, x, off, 16);
+    model.unmap_returned = TRUE;
+    for (int step = 0; step < 4; step++) model_display_step();   /* the display carries on */
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && generation != 0u && ledger[i].Generation == generation)
+            stale = 1;
+    if (worker_never) {
+        CHECK(s1 == 0 && !NT_SUCCESS(s2) && A.PagingFailureDetail == 212 && win_pfn[off] != 0,
+              "our flip worker never removes the translation: the unmap fails (a system stop, fatal by design) "
+              "naming the holder, and the pages are not given back (0x%08x, detail %ld)", s2,
+              (long)A.PagingFailureDetail);
+        return;
     }
+    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && !model_dart_names(off, 16) && model.display_reads_after_return == 0u &&
+          !stale && win_pfn[off] == 0 && model.delay_with_lock == 0u,
+          "after the unmap returns no display translation names the range and nothing of the display reads it "
+          "(0x%08x, DART %s, %u reads after)", s2, model_dart_names(off, 16) ? "still names it" : "clean",
+          model.display_reads_after_return);
+    CHECK(model.display_lost == (ack_after == 0u || ack_after > 42u) && model.revoke_active == FALSE,
+          "the display path is marked lost exactly when the switch was not acknowledged within the frame "
+          "(lost %d, ack after %u waits)", model.display_lost, ack_after);
+}
+
+static void c_unmap_display_holding(void)
+{
+    display_unmap_case("c7_unmap_display_holding", (HANDLE)0x1202, 128, 2u, FALSE, FALSE);
+    display_unmap_case("c7c_display_ack_late", (HANDLE)0x1205, 224, 100u, FALSE, FALSE);
+    display_unmap_case("c7d_display_ack_never", (HANDLE)0x1206, 256, 0u, FALSE, FALSE);
+    display_unmap_case("c7e_display_copy_in_flight", (HANDLE)0x1207, 288, 2u, TRUE, FALSE);
+    display_unmap_case("c7f_display_worker_never_runs", (HANDLE)0x1208, 320, 2u, FALSE, TRUE);
 }
 
 static void c7b_clear_display_hold(void)
@@ -494,13 +536,14 @@ static void c_unmap_display_hold_clears(void)
     s1 = vidmm_map(&dev, x, 160, 16, 0, NULL);
     for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
         if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
-            ledger[i].DisplayReferenceCount = 1;
+            ledger[i].DisplayReferenceCount = 1;    /* a hold with no DART entry: a copy finishing */
     model.on_delay = c7b_clear_display_hold;
+    model.worker_never = TRUE;                      /* released on its own, not by the removal */
     s2 = vidmm_unmap(&dev, x, 160, 16);
-    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && model.delays == 5u && A.PagingDisplayHoldForced == 0 &&
+    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && model.delays == 5u && !model.display_lost &&
           model.delay_with_lock == 0u,
-          "a display hold released within the frame: the unmap completes after the wait, nothing forced "
-          "(0x%08x, %u waits, forced %ld)", s2, model.delays, (long)A.PagingDisplayHoldForced);
+          "a display hold released within the wait: the unmap completes, the display not lost "
+          "(0x%08x, %u waits)", s2, model.delays);
 }
 
 /* A table twin bound to the allocationless (system page-table) mapping at

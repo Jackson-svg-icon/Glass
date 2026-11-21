@@ -285,6 +285,10 @@ BOOLEAN AgxwProcessHandleValid(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle);
 BOOLEAN AgxwStandardBackingCpuUserLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
 VOID AgxwStandardBackingRevokeCpuUsersLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
 VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
+VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages);
+VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter);
+LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter);
 PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress);
 /* Time and waiting (model.c): the interrupt time in 100 ns units, and a
  * relative wait that advances it. */
