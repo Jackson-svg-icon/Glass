@@ -540,10 +540,32 @@ static void p8_system_va_one_exit(void)
     /* The coordinator's ruling 1: the paging process's one exit takes no
      * GPU off; the VIRTUAL plan decides at the point content is at stake. */
     CHECK(NT_SUCCESS(s) && A.PagingNotEstablished[2] == 1 && A.PagingSystemNotEstablished == 1 &&
+              twin_of(U_P5_PA, NULL) != NULL &&
               model.gpu_off_calls == 0u && A.G17GpuOff == 0 && A.PagingFailureLatched == 1 && model.journal > journal,
           "a system-process UPDATE refused VA takes the one exit: success, counted by its class, latched and "
           "journalled, and no GPU off (0x%08x, VA class %ld, paging holes %ld, offs %u)", s,
           (long)A.PagingNotEstablished[2], (long)A.PagingSystemNotEstablished, model.gpu_off_calls);
+}
+
+/* The review of ruling 1 (MEDIUM): the no-off exit only where the
+ * invalidation was placed. With no transaction to be had, nothing can be
+ * written, so the paging process's old entries would stay live: the GPU
+ * off, as before the ruling. */
+static void p8_system_one_exit_not_placed(void)
+{
+    NTSTATUS s;
+
+    begin("C", "p8_system_one_exit_not_placed");
+    memset(u_page5, 0, sizeof(u_page5));
+    model_add_cpu_page(u_page5, U_P5_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    A.PageTableTransactionInUse = 1;                          /* no twin can be prepared */
+    s = vidmm_update(0, 0x0u, 0, 4u, UINT64_C(1) << 43, NULL, NULL, u_page5, 0);
+    A.PageTableTransactionInUse = 0;
+    CHECK(NT_SUCCESS(s) && A.PagingNotEstablished[2] == 1 && A.PagingSystemNotEstablished == 0 &&
+              twin_of(U_P5_PA, NULL) == NULL && model.gpu_off_calls == 1u && A.G17GpuOff == 1,
+          "a paging-process one exit whose invalidation cannot be placed takes the GPU off (0x%08x, paging holes %ld, "
+          "offs %u)", s, (long)A.PagingSystemNotEstablished, model.gpu_off_calls);
 }
 
 /* U2b (ruling 1): the same refusal for a system-flagged process: no GPU off,
@@ -594,6 +616,33 @@ static void p8_copy_after_paging_hole(void)
               model.gpu_off_calls == 1u && A.G17GpuOff == 1 && A.PagingCopyHoleGpuOffs == 1,
           "after a paging-process hole, a COPY range that finds no twin takes the GPU off (tables %d, 0x%08x 0x%08x, "
           "skipped %ld, offs %u)", ok, s[0], s[1], (long)A.PagingCopyRangesSkipped, model.gpu_off_calls);
+}
+
+/* The review of ruling 1: a COPY range skipped for its shape (both twins
+ * found through live paging-process leaves, a 4 KiB-unit range that is not
+ * whole 16 KiB entries) has nothing to do with a hole: no GPU off. */
+static void p8_copy_shape_skip_after_hole(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, t = (HANDLE)0x1305;
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "p8_copy_shape_skip_after_hole");
+    ok = c_tables(x, y, t);
+    memset(u_page8, 0, sizeof(u_page8));
+    model_add_cpu_page(u_page8, U_P8_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[0] = vidmm_update(0, 0x0u, 0, 4u, UINT64_C(1) << 43, NULL, NULL, u_page8, 0);   /* the hole */
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 3u;                            /* not whole 16 KiB entries */
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    s[1] = c_copy(r, 1u);
+    CHECK(ok && all_success(s, 2) && A.PagingSystemNotEstablished == 1 && A.PagingCopyRangesSkipped == 1 &&
+              model.gpu_off_calls == 0u && A.PagingCopyHoleGpuOffs == 0,
+          "after a paging-process hole, a COPY range skipped for its shape takes no GPU off (tables %d, 0x%08x "
+          "0x%08x, skipped %ld, offs %u)", ok, s[0], s[1], (long)A.PagingCopyRangesSkipped, model.gpu_off_calls);
 }
 
 /* U3: a client directory entry naming page 0 (detail 186). */
@@ -671,8 +720,10 @@ static void cases_178_paging(void)
     p8_virtual_not_owned_by_side_and_mapper();
     p8_initial_pte_segment_one();
     p8_system_va_one_exit();
+    p8_system_one_exit_not_placed();
     p8_system_flagged_one_exit();
     p8_directory_refusal_one_exit();
     p8_copy_after_paging_hole();
+    p8_copy_shape_skip_after_hole();
     p8_census_virtual_ops();
 }

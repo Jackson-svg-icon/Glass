@@ -162,3 +162,13 @@ Verbatim: "Row T6 rests on a premise the boot has to test: that a TRANSFER whose
   - what maps the frame: 0 another allocation (a part in a live entry of a different allocation), 1 an allocationless mapping (a part in a live entry with no allocation), 2 nothing live.
 - Outcomes are unchanged. Case p8_virtual_not_owned_by_side_and_mapper.
 - For boot 2: admit VidMm's own live allocationless mapping as a transfer side, if the census shows it (MEMORY-MODEL.md).
+
+### The review of ruling 1 (MEDIUM, Paging.c), as relayed
+
+"fail-open, with a stale GPU page-table mapping. `paging = !markable && (Update->hProcess == NULL || AgxwProcessHandleValid(...)); … if (paging) { InterlockedIncrement(&Adapter->PagingSystemNotEstablished); return STATUS_SUCCESS; }` returns success even when the touched entries were NOT written invalid (`placed` is FALSE). The paging process's old entries then stay live, with no off."
+
+- U2d. The no-off exit applies only where the invalidation was placed (`paging && placed`). Where it was not placed, the confirmed-off path applies, as before. Cases p8_system_one_exit_not_placed (not placed: off) and p8_system_va_one_exit (placed: no off).
+- U2e. The review also suggested the COPY off on every skipped range once a hole exists. Decided from the code: only a range that finds no twin can come from a hole.
+  - Every other skip finds both twins through live paging-process leaves, then refuses the range's shape: the owners differ, the unit or level is unknown or unequal, the entries are not whole, or the range is out of bounds. A hole cannot cause any of these.
+  - The leaf base-VA skip walks the destination owner's own hierarchy, never the paging process's for a client. A hole there is the client's own one exit, which marks it. For the paging process's own leaf, the GPU never walks it and the VIRTUAL plan reads it only through its ownership check.
+  - Case p8_copy_shape_skip_after_hole: a shape skip after a hole, no off.
