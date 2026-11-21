@@ -1,0 +1,365 @@
+# Refusals where Windows treats failure as fatal
+
+Step 1.4 of the agreed design (2026-11-21); the agreement it belongs to is core/agxw_agreement.h, section 6. Every place the kernel returns a failure from a DDI where Windows treats failure as fatal (paging operations, the submit path, flips, fence queries, reset), each with its mark. The item-by-item list below is the read-only audit of commit 69d866d (line numbers are at that commit; 9708e45 moved MAP_APERTURE_SEGMENT's lines by a few), copied whole. The audit's classes map onto the marks like this:
+
+- class 1 means **"cannot happen, because ..."**: the audit gives the reason with each item;
+- class 2 (BUG) means **open**, unless it is listed below as fixed;
+- class 3 (unclear) means **open**, with what would settle it.
+
+Cross-cutting fact: every non-success inside DxgkDdiBuildPagingBuffer becomes STATUS_GRAPHICS_ALLOCATION_BUSY (Paging.c, AgxwPagingFailClosed), and dxgmms2 accepts only SUCCESS and a genuine STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER (0xC01E0001). STATUS_DEVICE_BUSY (0x80000011) fails NT_SUCCESS, so every "busy" inside BuildPagingBuffer is a bugcheck, not a soft refusal.
+
+## The three refusals known from reading, and boot 166
+
+- **Boot 166, MAP_APERTURE_SEGMENT refused with 0xC0000184 after unmaps: bug, fixed in 6e9458b (map) and 4ef64ad (unmap).** 651cd1b only added diagnostics. Held by integration/j813-paging-model cases c1 (boot 166's shape) and c2 (3000 random legal steps).
+- **Owner busy** (MAP detail 200, live-overlap 202, UNMAP 211; AgxwStandardBackingMutationReadyLocked): **open**. One sub-case is **bug, fixed in 9708e45**: an exact replay of a live map whose owner is busy (case c4). The general cases c3 and c6 still FAIL. The audit's item 2 is how a quarantined primary reaches it: a quarantined write set keeps its references for the boot, so the next unmap or map of that primary bugchecks.
+- **Display holding** (UNMAP detail 212): **open** (case c7 FAIL; audit item 7).
+- **A quarantined surface's unmap**: **open**; this is the owner-busy path above (audit item 2).
+
+## The bugs, most likely first for dwm's first frames or the off-screen test
+
+1. The no-producer refusal with the lift off: every first GPU submit leaves as STATUS_INVALID_PARAMETER. The driver reads that as a per-device error; that is **unverified**. **Open.**
+2. A quarantined primary makes its next unmap fatal. **Open.**
+3. After the first GPU fault the session is lost for the boot while TDR reports success. **Open**; the agreement states it.
+4. One SetRootPageTable refusal poisons the whole adapter. **Open.**
+5. A full aperture ledger (MAP 206, UNMAP 216): 4,096 entries, adjacent dummies never merged (case c5 FAIL). **Open.**
+6. MPO3 refuses FlipImmediate, which Check3 approved. **Open.**
+7. Display holding (UNMAP 212). **Open.**
+8. Non-J813 only: user flip packets with Flags.Value != 0, same-segment TRANSFER and unhandled FILL on the local segment. **Open.**
+
+Also from the paging tests, not in the list above: an unmap that cuts a 16 KiB table page is refused (UNMAP 213, case c8). **Open.** Operation codes the dispatcher does not handle answer the fatal status (case c9 NOTE lines; the audit's A1 says which ones Windows may send to this driver). **Open** where the audit says unclear.
+
+---
+
+# AppleAgxWddm refusal audit (kernel DDIs)
+
+Source: j813-one-tree, commit 69d866d (branch codex/j813-one-tree), drivers/AppleAgxWddm. Read-only audit, 2026-11-21. Every file:line below was opened at that commit; paths are relative to drivers/AppleAgxWddm.
+
+Classes used: (1) cannot happen for a legal request, with the reason; (2) can happen for a legal request: BUG, with the triggering sequence; (3) unclear, with what would settle it.
+
+Adapter facts that decide what Windows may send (km/AppleAgxWddmCaps.c): WDDM 2.1 (DXGKDDI_WDDMv2_1, line 133; DDI table version 0x6003, km/AppleAgxWddm.c:5457), GpuMmuSupported=1 and IoMmuSupported=0 (136-138), PageTableUpdateMode = CPU_VIRTUAL (385), PreemptionAware=0 with NONE granularities (330-338), SupportPerEngineTDR=FALSE (334), PagingNode = 3D (152), PagingBufferSegmentId 0 (496). On the G17 backend (AgxwUsesG17Backend, km/AppleAgxWddm.h:4595: J813 unified owner or G17 render mode) the segment set is the aperture alone (Caps.c:485, 541); otherwise there is also a CPU-visible local memory segment (Caps.c:561-574). The WDDM 2.2 block (HwQueue, HwContext, periodic frame notification) is compiled out at 0x6003 (km/AppleAgxWddm.c:5581-5601).
+
+## Part A. Fatal-class DDIs
+
+### A1. DxgkDdiBuildPagingBuffer (km/AppleAgxWddmPaging.c AgxwBuildPagingBuffer, 4884)
+
+Established and confirmed. Every non-success of the operation switch reaches AgxwPagingFailClosed (5135-5136), which returns STATUS_GRAPHICS_ALLOCATION_BUSY (0xC01E0102) at 4880. The driver's own comment (4872-4879): "NOT legal on this path. dxgmms2 26100.9168 accepts only SUCCESS and a genuine INSUFFICIENT_DMA_BUFFER from BuildPagingBuffer; every other status, ALLOCATION_BUSY included, bugchecks 0x10E/0xB". HARDWARE-ITERATIONS.md:3942-3945 records the same measurement ("Any other failure reaches bugcheck 0x10E/0xB"). FailClosed also sets PagingPoisoned for INVALID_DEVICE_STATE, DEVICE_NOT_READY, DEVICE_REMOVED, IO_TIMEOUT, DATA_ERROR, INTERNAL_ERROR (4856-4863); that is moot because the return already bugchecks.
+
+The one legal non-success: STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER at 4992, returned before the operation runs when a token is required and DmaSize < 8 bytes. That is the documented "submit what you have and call me again with a fresh buffer" answer and is safe because nothing was changed. Hex note: from ntstatus.h as I know it, STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER is 0xC01E0001; 0xC01E0100 (the value in the brief) is STATUS_GRAPHICS_NO_VIDEO_MEMORY. The repo never spells the hex, so check the header before the agreement quotes a number.
+
+Prologue (before the switch):
+- 4897-4900: NULL adapter or args, INVALID_PARAMETER (0xC000000D), then fatal. Class 1: dxgkrnl always passes both.
+- 4901-4904: IRQL above PASSIVE, INVALID_DEVICE_STATE (0xC0000184), then fatal and poisoned. Class 1: the WDK calls this DDI at PASSIVE (the driver's own note at 1950).
+- 4939-4945: pDmaBuffer NULL for anything except a CPU_VIRTUAL UPDATE_PAGE_TABLE, INVALID_PARAMETER, then fatal. Class 3. Microsoft documents the NULL buffer only for paging-process table initialisation (the comment at 4932-4937). Whether VidMm also sends FLUSH_TLB, MAP or UNMAP with a NULL buffer during that initialisation is not settled. Every boot that reached the desktop says the common sequence does not, but the record cannot name a rare one. To settle it: a NULL-buffer failure latches PagingFailureOperation with status INVALID_PARAMETER and detail 0. Read that on any 0x10E boot.
+- 4948-4952: AgxwPagingAdapterReady false (1963-1982: Stopping, not Started, not HardwarePrepared, or on G17 no Uat), DEVICE_NOT_READY (0xC00000A3), then fatal. Class 1 between StartDevice and StopDevice. Class 3 for a paging call that lands after Stopping is set in StopDevice/RemoveDevice, if VidMm can still be tearing down; a boot log that bugchecks only at shutdown would show it.
+
+Operations this driver can be sent, given its caps (WDDM 2.1, GpuMmu, CPU_VIRTUAL page tables, no context allocations, no UseAlternateVA; enum values from d3dkmddi.h as I know them):
+- Handled: TRANSFER 0, DISCARD_CONTENT 2, MAP_APERTURE_SEGMENT 5, UNMAP_APERTURE_SEGMENT 6, VIRTUAL_TRANSFER 8, VIRTUAL_FILL 9, UPDATE_PAGE_TABLE 11, FLUSH_TLB 12, NOTIFY_RESIDENCY 14. DISCARD_CONTENT and NOTIFY_RESIDENCY return SUCCESS with no work (5110-5118). Class 1, and truthful.
+- Unhandled, so default gives NOT_SUPPORTED (0xC00000BB) at 5122, then fatal:
+  - FILL 1. Class 3 on J813, class 2 on adapters that have the local segment. VidMm fills or zeroes memory-segment allocations with it. The G17 segment set is aperture-only (Caps.c:485), whose backing comes from Mm, and I know of no FILL for an aperture segment; the non-G17 FULL adapter publishes a local memory segment (Caps.c:561-574). To settle on J813, read AgxwVaOpOtherLastCode and its count (Paging.c:4921-4928, persisted by Probe.c:1066) after a dwm session.
+  - READ_PHYSICAL 3 and WRITE_PHYSICAL 4. Class 3. I know of no VidMm path that issues them. Same counter settles it.
+  - SPECIAL_LOCK_TRANSFER 7. Class 1: it is sent only for a UseAlternateVA lock, and no source line sets UseAlternateVA (git grep finds none in km or core).
+  - INIT_CONTEXT_RESOURCE 10 and UPDATE_CONTEXT_ALLOCATION 13. Class 1: they apply only to context allocations created with DxgkCbCreateContextAllocation, which the driver never calls.
+  - SIGNAL_MONITORED_FENCE 15. Class 1 if the header comment is right: km/AppleAgxWddm.h:1880-1883 says it is a WDDM 2.2+ operation and this adapter negotiates 2.1.
+
+MAP_APERTURE_SEGMENT, AgxwMapApertureSegment (2177). Every refusal goes through AgxwApertureRefuse (2135), which sets PagingFailureDetail 200-206.
+- 2191-2194, detail 200 MAP_BUSY, STATUS_DEVICE_BUSY (0x80000011): AgxwStandardBackingMutationReadyLocked refuses the allocation being mapped. A warning-severity status is negative as an NTSTATUS, so NT_SUCCESS fails, 5135 sends it to FailClosed, and it is fatal like any other. BUG (class 2) after a quarantine; see items (b) and (d). Otherwise class 1: a non-resident allocation has no driver references.
+- 2195-2208, detail 201 MAP_ARGUMENT, INVALID_PARAMETER. The sub-conditions:
+  - SegmentId other than the aperture. Class 1: MAP is only sent for aperture segments.
+  - Flags.Value with any bit above bit 0. Class 3. As I recall the header, WDDM 2.0 added a ReadOnly bit (bit 1) to DXGK_MAPAPERTUREFLAGS. If VidMm sets it for a read-only allocation, a legal map is refused. Settle it from the WDK's d3dkmddi.h, and if the bit exists, accept it.
+  - AperturePagePfns NULL. Class 1 after AddDevice.
+  - Range outside the aperture (594-606). Class 1.
+  - MDL too short, or a PFN at or above 2^48 (616-646). Class 1: no Apple Silicon RAM sits at 2^48 or above.
+  - Device or allocation handle not the driver's (2029-2046). Class 1 provided VidMm maps before it calls DestroyAllocation, which is the order the ledger comments assume.
+- 2209-2227, detail 202 MAP_LIVE_BUSY, DEVICE_BUSY: the owner of a live overlap is busy. Reached only after a live overlap, which is itself the class-3 case of 203 and 204; fatal whenever it is reached (item b).
+- 2233-2251, detail 203 MAP_NOT_REPLAY, INVALID_DEVICE_STATE: the one live overlap is not an exact replay (same range, handles, flags and PFN snapshot). Class 3. VidMm maps over a live range only after unmapping it. Since 4ef64ad every UNMAP turns its whole range into a dummy, so a stale live entry left by an earlier "silent" unmap can no longer arise. Remaining doubt: a re-map after D0 or reset that splits differently from the original map. To settle: watch detail 203 or 204 with operation 5.
+- 2258-2263, detail 204 MAP_LIVE_OVERLAP, INVALID_DEVICE_STATE: a live overlap among other overlaps. Class 3, same reasoning as 203.
+- 2253-2257, detail 206 MAP_SLOTS, INSUFFICIENT_RESOURCES (0xC000009A): no free ledger slot. BUG (class 2). The ledger is fixed at 4096 entries (AppleAgxWddm.h:594; capacity set at Paging.c:431), and the aperture is 1 GiB, 262144 pages (core/agxw_contract.h:3474). Live mappings and dummy fragments share the 4096 slots. Adjacent dummies are never merged (core/agxw_paging.c:1134-1168 only splits and releases what a new range covers). Triggering sequence: more than 4096 resident aperture allocations (page tables are aperture allocations too), or long churn that leaves the range cut into more than 4096 pieces (many dwm restarts, as on boot 166). Not a first-frames risk; a long-uptime risk.
+- 2266-2271, detail 205 MAP_LEDGER, INVALID_DEVICE_STATE: the plan returned ERR_ARGUMENT (two overlaps starting before the range, a zero-length entry; core/agxw_paging.c:979-1001), or new_slot is not below capacity. Class 1 unless the ledger is already corrupt.
+
+UNMAP_APERTURE_SEGMENT, AgxwUnmapApertureSegment (2300). Details 210-216.
+- 2317-2329, detail 210 UNMAP_ARGUMENT, INVALID_PARAMETER: wrong segment, range outside the aperture, negative or unaligned dummy page, dummy page at or above 2^48, or invalid device/allocation handle. Class 1, with the same destroy-order assumption as 201.
+- 2339-2346: no overlap, or the dummies already cover the range with the same dummy page. Returns SUCCESS with no change (core/agxw_paging.c:1095-1120). Class 1, and correct.
+- 2347-2351, detail 216 UNMAP_SLOTS, INSUFFICIENT_RESOURCES: an unmap that splits one entry needs a free slot for the tail (core/agxw_paging.c:1037-1050). BUG (class 2), same full-ledger sequence as 206. A full ledger therefore fails the very unmap that would make room.
+- 2353-2358, detail 215 UNMAP_LEDGER, INVALID_DEVICE_STATE. Class 1 unless the ledger is corrupt.
+- 2373-2377, detail 211 UNMAP_LIVE_BUSY, DEVICE_BUSY: AgxwStandardBackingMutationReadyLocked refuses a live entry the range takes over. BUG (class 2): after any loss quarantine the refusal is permanent for that primary, and the next eviction or destroy of it bugchecks (items b and d).
+- 2378-2383, detail 212 UNMAP_DISPLAY, DEVICE_BUSY: a live entry still has DisplayReferenceCount != 0. BUG (class 2) on any adapter whose scanout cache holds aperture references for surfaces that are no longer on screen. Class 3 on J813, where standard primaries are scanned from snapshot slots (item c).
+- 2385-2391, detail 213 UNMAP_SHADOW: AgxwPageTableShadowUnmapPreflightLocked (1446-1481) fails. It returns INVALID_DEVICE_STATE when the range cuts one 16 KiB page-table twin, or when PageTableTransactionInUse is already 1 (1014-1020). Class 3 for the cut: VidMm unmaps whole page-table allocations, so a cut needs VidMm to split one, and the record would show detail 213. Class 1 for the in-use flag: every Begin is paired with Commit or Abort under DeviceLock (1336-1416) and BuildPagingBuffer holds DeviceLock.
+
+UPDATE_PAGE_TABLE, AgxwUpdatePageTable (3644), with the drop in AgxwUpdatePageTableDropLocked (4364). A refusal is turned into SUCCESS, with an invalidated leaf, a process mark and a later submit refusal, only when all of these hold (AgxwUpdateDroppableLocked, 4307-4358): G17 backend, PageTableLevel 0, a non-NULL guarded client hProcess, an aligned CPU address, a status in the input list (4321-4330) and a detail in the input list (4334-4357). It stays fatal whenever the drop cannot get a transaction or shadow (4399-4410; "keep the failure (D11)"), and every refusal on a non-G17 adapter stays fatal. The kept refusals:
+- 3702-3710, detail HEADER, INVALID_PARAMETER: NULL CPU address or entries, misaligned, not CPU_VIRTUAL, Reserved0 set, or pPageTableEntries64KB set. Class 1: the caps say CPU_VIRTUAL and DualPteSupported=0 (3718-3720).
+- 3711-3715, detail PROCESS, INVALID_HANDLE: unknown hProcess. Class 1 provided UPDATEs never follow DestroyProcess for that process.
+- 3721-3724, detail FLAGS, NOT_SUPPORTED: unknown flag bits. Kept for the system process and for levels 1-2. Class 3: the driver assumes a 4-bit flag set (3718), so a newer OS bit would be fatal. Settle from the target OS's d3dkmddi.h.
+- 3737-3742, detail 64K_LEVEL: Use64KBPages above level 0. Class 1 (64 KiB applies to leaves only).
+- 3768-3794, detail PARTIAL_CLEAR: an unaligned repeated initial clear whose PTE is valid. Kept for the system process (hProcess NULL). Class 1: the comment at 3763-3767 matches the measured Windows 11 shape.
+- 3804-3827, detail INITIAL_PTE: an allocationless single-entry initial leaf with unexpected PTE bits. Not in the drop list, so fatal even for clients. Class 3: it is admitted only for "the exact captured InitialUpdate shape" (3801); any other VidMm shape is fatal. Settle with detail INITIAL_PTE in the record.
+- 3877-3881 SPAN and 3884-3900 VA. Droppable for G17 level-0 clients; fatal for the system process and directory levels. Class 3 for the system process: boot 89's SPAN 0x10E (comment 3831-3843) was fixed by the partial-leaf invalidation, but only for allocationless updates.
+- 3946-3950, detail STAGING. Class 1: the span check at 3878 already bounds output_count to one 2048-entry table (core/agxw_paging.h:89).
+- 3994-3996, 4079-4086: leaf and table preparation details. 161-179 and 183 are droppable at level 0; directory-level TABLE details (181+) are kept. Class 3 per detail.
+- 4000-4017, detail SHADOW: the table transaction or the shadow prepare failed. Kept. Class 3: no free twin record among 4096 (AppleAgxWddm.h:595) would be a capacity BUG of the same kind as 206.
+- 4027 and 4039-4043, detail CHILD_SHADOW; 4056, detail INITIAL_ENCODE. Kept. Class 3.
+- 4088-4099, no detail, INVALID_DEVICE_STATE: the level-2 root preflight (3332) refuses the root for hProcess. Kept, and poisons. Class 3: settle with detail 0 and level 2 in the record.
+- The UPDATE retry at 5011-5036 waits at PASSIVE for the shadow gate when detail 185 (SHADOW_WRITER_ACTIVE) is set. That is the right shape: it waits rather than refusing.
+
+FLUSH_TLB, AgxwFlushTlb (4524). On G17 it always succeeds (4538-4543). Elsewhere: 4535-4537 NULL, and 4569-4572 DEVICE_NOT_READY when tlbi_asid is NULL or the hardware is not prepared. Class 1: AdapterReady already requires a configured kernel root.
+
+TRANSFER, AgxwMemoryPagingTransferLocked (km/AppleAgxWddmMemory.c:10152):
+- 10167-10169, NOT_SUPPORTED when the source and destination segment are the same. BUG (class 2) on local-segment adapters, where VidMm relocates within a memory segment to defragment it. Not reachable on J813 if VidMm never sends TRANSFER for an aperture-only set (class 3).
+- 10173-10174 INVALID_HANDLE, and 10185-10191 / 10221 INVALID_ADDRESS. Class 1.
+- 10177-10184: on J813, NOT_SUPPORTED for a non-standard primary or direct-scanout allocation, and DEVICE_BUSY for a busy or quarantined standard primary (it also tests PrimaryCpuWriteFailed and AgxwG17RenderCpuAccessReadyLocked, the GPU's global state). Both class 3 on J813, provided VidMm never sends TRANSFER for an aperture-only set. If it does, the busy case is class 2 after any quarantine (item d).
+- 10200-10208, DEVICE_BUSY when SubmissionReferenceCount != 0 on an eviction transfer. Fatal. Class 2 after a quarantine (item d). Otherwise class 1, if references always drop before the fence is reported (item b).
+- 10233 and 10318: shadow sync or copy failure; sets PrimaryCpuWriteFailed at 10317. Class 3.
+
+VIRTUAL_TRANSFER (Paging.c:5062-5090, Memory.c:11324) and VIRTUAL_FILL (Paging.c:5091-5109, Memory.c:11578):
+- Both return INVALID_HANDLE when the system context resolves to no process (5077-5082, 5097-5102).
+- Both accept only allocations with native_local set and the local segment in their set (11371-11375 INVALID_ADDRESS; 11616-11619 INVALID_DEVICE_STATE).
+- J813's G17 set has no local segment, so any virtual transfer or fill VidMm sends there is fatal. Class 3: on the G14 FULL adapter every virtual op arrived on the global context (comment 5064-5069), but nothing records them on J813. Settle with the op census: AgxwVaOpOtherCount and AgxwVaOpOtherLastCode (Paging.c:4921-4928) count every operation other than 5, 6, 11 and 12, so 8 and 9 land there, and a failure record would show operation 8 or 9.
+- Both also refuse with STATUS_DELETE_PENDING (0xC0000056) at 11376-11378 and 11620-11622 when DestroyPending is set. Class 3: DestroyPending is set by a deferred DestroyAllocation, and VidMm can fill or transfer only an allocation it still owns. The open question is whether the driver defers destruction past VidMm's view (DisplayReferenceCount; the comment at Display.c:2076-2085).
+- Both return DEVICE_BUSY at 11379-11385 and 11623-11629 for submission, display or read references. Fatal. Same class as the TRANSFER busy case: these paths need a local segment, which J813 lacks.
+
+
+### A2. DxgkDdiSubmitCommandVirtual (km/AppleAgxWddmSubmit.c) and DxgkDdiSubmitCommand (km/AppleAgxWddmCompletion.c:4222)
+
+Established and confirmed: AgxwSubmitCommandVirtualInner (8192) returns STATUS_INVALID_PARAMETER (0xC000000D) for every failure at 9476. The driver's comments call INVALID_PARAMETER "the DDI's only contract-legal rejection" (9490-9491, 9584). The J813 gate comment says what the driver assumes Windows does with it: "dxgkrnl then puts the device in error and treats the SubmissionFenceId as completed after the earlier packets" (km/AppleAgxWddmJ813.c:271-274). For scheduler-owned packets the driver's own comments say any error is 0x119: "Any error status escaping an accepted scheduler packet is bugcheck 0x119/arg1=2" (8288-8289), and "Taken means success: any other status here would be 0x119/arg1=2" (8270-8271). Packet kinds, in the order Inner tests them:
+- K1, CDD present (system GDI context with Flags.Present), AgxwSubmitCddPresentPacket (6577). Handled means Inner returns SUCCESS at 8268, with poison if the internal status failed (8261-8265).
+- K2, user present or flip (any Present/RedirectedPresent/Flip/FlipWithNoWait bit, not Paging or ContextSwitch, not a CDD context), AgxwSubmitUserPresentPacket (6999). G17 backends only (7010-7012). Always SUCCESS; a fence that cannot be queued poisons (7027-7032, 8276-8280).
+- K3, paging and context switch, AgxwSubmitSchedulerPacket (6398). Always SUCCESS at 8299.
+- K4, everything else: a user render or compute packet from D3DKMTSubmitCommand. Every failure below is INVALID_PARAMETER, a device error for the submitting process (the driver's assumption, not verified against dxgkrnl).
+
+Refusals that reach the DDI return, by packet kind:
+- 9582-9583, NULL args. Class 1.
+- 9587-9596, drain gate closed (TDR or stop in progress), any packet kind. Class 3 for K1-K3: a scheduler packet refused here gets the 0x119 the comments describe, unless dxgkrnl has already stopped scheduler submission when the gate closes. The comment (9585-9586) says the gate closes "before dxgkrnl stops every racing submit", so a racing paging packet can be refused. To settle: count gate refusals of packets with Paging set (C3 counts only present bits, 9589-9594).
+- 9612-9630, preempt admission closed and the hold record cannot be allocated or queued: INVALID_PARAMETER, any packet kind. Class 1 under this caps set: PreemptionAware=0 (Caps.c:330), so dxgkrnl should never preempt. Class 3 if it does; the allocation can fail under memory pressure.
+- 9515-9564 (dependency ordering, non-G17 only): allocation or enqueue failure, and an unknown evaluate result, give INVALID_PARAMETER for K4. Class 3 (pool exhaustion).
+- 8301-8305, AgxwSubmitArgumentsValidate (975-1024), INVALID_PARAMETER, K4:
+  - Flags.Value != 0 (985-987). K2 never reaches it on G17. On a non-G17 adapter K2 falls through to this check: every user flip packet is refused. BUG (class 2) on G14 FULL if DxgkDdiPresent ever accepts a flip there. Also any K4 packet with an incidental bit such as NullRendering (the K3 comment at 6420-6430 says dxgmms2 adds such bits). Class 3 for K4.
+  - Node or engine not 0. Class 1.
+  - DMA size or private-data sizes outside the template. Class 1 for a correct UMD; the agreement must state the sizes.
+  - Private-data version: V6 required when G17PrimaryWriteContract is set (J813), and V6 refused elsewhere: NOT_SUPPORTED or REVISION_MISMATCH (1004-1017). A UMD-contract rule, class 1 for a correct UMD.
+- 8364-8367, scratch or pool allocation failed, INSUFFICIENT_RESOURCES. Class 3 (memory pressure).
+- 8396-8399, PagingPoisoned. 8400-8406, Completion or Mailbox poisoned. Both HARDWARE_ERROR. K4. Not legal-request failures in themselves, but poison is sticky: PagingPoisoned is cleared only in AgxwG17BackendStart (km/AppleAgxWddm.c:1501), AgxwStartDevice (1912) and the G14 AgxwRestartInPlaceGpuEpoch (4052), and the J813 TDR handler does not clear it (G17Render.c:2800-2807). So after one SetRootPageTable refusal (A7) every later K4 submit of every process is refused until reboot. BUG (class 2) as a consequence of A7.
+- 8407-8413, Stopping, not started, firmware not booted, or no context backend: DEVICE_NOT_READY. K4. Class 1 between start and stop.
+- AgxwSubmitG17Locked (884-973), all K4:
+  - 901-908, context unresolvable. Class 1 for a live context.
+  - 912-915, AgxwG17RenderBindsDroppedLocked: the process had a paging update dropped (A1, the drop path), so every later submit of that process is refused. Deliberate (FAILURE-MODES D4). It is class 2 for whichever droppable UPDATE shapes VidMm sends legally; that list is the A1 class-3 items.
+  - 916-925, private data invalid. Class 1 for a correct UMD.
+  - 926-932, VM not walkable, INVALID_DEVICE_STATE. Class 3.
+  - 934-943, V6/contract mismatch, NOT_SUPPORTED. Class 1 (already checked at 1004-1017).
+  - 954-967, DMA fetch failed. Class 1 for a correct UMD.
+- AgxwG17RenderSubmitLocked (km/AppleAgxWddmG17Render.c:2040), all K4:
+  - 2062-2065, item (f), AgxwJ813NoProducerRefuse (km/AppleAgxWddmJ813.c:285), NOT_SUPPORTED internally, INVALID_PARAMETER at the DDI. Taken for every submit on the J813 unified owner unless J813FirstDrawLift is set (299-319). With the lift off, an ordinary user GPU submit (dwm's first render, or a small D3D11 test) reaches it every time: the device is put in error on its first Submit. Not a crash, by the driver's assumption about dxgkrnl. It is the designed state ("no GPU producer"), so class 1 against the design and class 2 against "dwm renders on the GPU". The open crash question is dxgkrnl's answer to a device error from dwm's own device: a dwm restart loop, after which the ledger churn of A1 (206/216) and item (d) apply.
+  - 2068-2073, session Lost, HARDWARE_ERROR. Lost is set at 1653 and never cleared: only a new session state, allocated zeroed at start (1310), starts at 0, and the J813 TDR handler does not touch it (2800-2817). After one GPU fault under the lift, every later submit of every process is refused for the boot. BUG (class 2) against recovery: the driver reports SUCCESS from ResetFromTimeout but never recovers.
+  - 2082-2120, command header framing. 2122-2134, VM not published, stale or JobBroken. 2136-2142, ShadowLive. Class 1 for a correct UMD, except JobBroken, which is a deliberate per-VM tombstone after a service failure.
+  - 2143-2149, queue full, DEVICE_BUSY: 64 adapter fences (core/agxw_vm.h:134) or 8 pending per VM (G17Render.c:49). Class 3: dxgkrnl's per-node submit depth is not bounded by anything this driver tells it. To settle: AGXW_G17_REASON_QUEUE_FULL in the G17 journal under a tight submit loop.
+  - 2155-2161, fence not newer than the newest. Class 1: no resubmission without preemption.
+  - 2162-2176, job open or rebind failed. 2177-2193, compute check refusal. 2194-2195, AgxwPrimaryWritesAcquireLocked failed. 2216-2230, publish failed. Class 3 per journal reason.
+
+DxgkDdiSubmitCommand (legacy, Completion.c:4222) never returns failure. Two silent no-ops:
+- 4245-4255: packets after stop or TDR admission close return SUCCESS with no fence. Class 3: dxgkrnl's reset discards them. That is safe only if admission closes no earlier than dxgkrnl's own reset.
+- 4353-4366: fence FIFO full, SUCCESS with no fence plus poison. The fence never completes, so a TDR follows. Class 3: the FIFO is "sized to the scheduler submission ledger" (4358).
+
+The K3 handler has the same silent shape: 6415-6416 (IRQL), 6432-6435 (context switch with a NULL context or bytes), 6510-6518 (poisoned or not ready: a context-switch packet gets no fence), and 6495-6497 / 6530-6532 (enqueue failure). Each returns SUCCESS from the DDI with no fence queued, so dxgkrnl waits for a fence that never comes and times out. Classification:
+- 6510-6518 combined with sticky PagingPoisoned: BUG (class 2) on J813 if dxgkrnl sends context-switch packets there. Each one becomes a TDR, and J813 TDRs change nothing (A4), so the TDR limit (by default 5 in 60 s, as I recall) ends in 0x116/0x117.
+- The rest: class 1.
+
+### A3. DxgkDdiPatch, DxgkDdiPreemptCommand, DxgkDdiQueryCurrentFence (km/AppleAgxWddmCompletion.c)
+
+- Patch (3948): never fails. It returns SUCCESS for paging packets, a NULL record, and a malformed CDD record, which it marks FAILED so that SubmitCommand retires it (3967-3987); the public CDD status mapper is at 3892-3898. Comment: "Patch itself must never expose an internal error across the scheduler boundary" (3969-3970). Class 1.
+- PreemptCommand (3818): never fails ("Any error return is VIDEO_SCHEDULER_INTERNAL_ERROR", 3828). Silent no-op at 3866-3880: the notification cannot be queued, so the preemption is never reported. The driver's own words: "dxgkrnl waits the full TDR timeout for a DMA_PREEMPTED that cannot come" (3870-3871). Also 3836-3837, drain gate closed, SUCCESS with nothing reported. Class 1 under PreemptionAware=0, where dxgkrnl should not call it; class 3 if it does (PreemptCommandCount at 3838 settles it).
+- QueryCurrentFence (4372): INVALID_PARAMETER at 4378-4381 for node or engine != 0. Class 1 (one node). Otherwise SUCCESS with LastCompletedFence.
+
+### A4. DxgkDdiResetFromTimeout, DxgkDdiRestartFromTimeout, DxgkDdiResetEngine (km/AppleAgxWddm.c)
+
+- ResetEngine (4940): STATUS_NOT_IMPLEMENTED (0xC0000002) always (4952). Class 1: SupportPerEngineTDR=FALSE (Caps.c:334), so dxgkrnl escalates to an adapter reset and never calls it.
+- ResetFromTimeout (4973) and RestartFromTimeout (5129): on J813 (AgxwTdrUsesG17Handler, 4963-4970) both go to AgxwG17RenderTimeout (G17Render.c:2784), which always returns SUCCESS.
+  - Without the lift it records and does nothing (2800-2807), which is truthful because nothing ran.
+  - With the lift it only arms TimeoutPending; the next service faults the session, sets Lost for good (1653), and quarantines every outstanding write set (1635-1649). Item (d) then turns the next unmap of those primaries into a 0x10E.
+  - Class 2 as "success that leaves work undone": Windows assumes the engine is reset and usable, but every later submit is refused (A2, 2068-2073).
+- Non-G17 adapters: ResetFromTimeout bugchecks itself with KeBugCheckEx(VIDEO_TDR_FAILURE) when it cannot stop DMA (5045-5051; comment "Returning an error makes dxgkrnl bugcheck anyway"); Restart returns the helper status at 5244. Not J813.
+
+### A5. Flips: DxgkDdiSetVidPnSourceAddress and the MPO variants (km/AppleAgxWddmDisplay.c)
+
+All three entry points (km/AppleAgxWddm.c:3560-3588) end in AgxwSetVidPnSourceAddressInternal (Display.c:4965). How dxgkrnl answers a failed scheduler flip is not recorded in the repo. Class 3, believed 0x119: settle with one deliberate refusal on a test boot. The refusals:
+- 4975-4976, 4978-4980, NULL. 4981-4983, wrong VidPnSourceId. Class 1.
+- 4984-4987, hAllocation NULL, INVALID_PARAMETER. Class 3: whether dxgkrnl ever programs a NULL primary on this source (blanking or mode change). The trace reason AGXW_SET_ADDRESS_NULL_ALLOCATION settles it.
+- 4988-4990, flags outside 0x1E7 (mask at 73): only the stereo bits 3-4 are excluded. Class 1 (no stereo caps).
+- 4991-4993, FlipImmediate together with FlipOnNextVSync. Class 1.
+- 4994-4997, driver private data present. Class 1: this UMD sends none.
+- 4998-5000, no QueueDpc callback. 5001-5003, display not started. 5004-5008, publication closed, DEVICE_NOT_READY. Class 1 during normal operation; class 3 across display stop and quiesce, if dxgkrnl can flip while AgxwDisplayPublicationEnter is closed.
+- 5011-5018, DisplayFlipPoisoned, DEVICE_NOT_READY. Sticky. Class 2 as a consequence: after any display poison every later flip fails. Settle by finding what sets DisplayFlipPoisoned and whether anything clears it.
+- 5019-5024, no free flip slot (8 slots, MaxQueuedFlipOnVSync=3, Caps.c:293), DEVICE_BUSY. Class 3: it holds only if every slot is released no later than the VSync that retires it.
+- 5025-5031, AgxwReferenceDisplayAllocation refused, INVALID_PARAMETER. Class 3: the allocation must still be valid (not DestroyPending) when dxgkrnl flips to it.
+- SetVidPnSourceAddressWithMultiPlaneOverlay3 (4514):
+  - 4535 (PlaneCount != 1) and 4543 (post-composition): class 1, because Check3 (4470-4512) refuses both shapes.
+  - 4546-4551 refuses plane->InputFlags.FlipImmediate and any input flag outside 0x1D, but Check3 never tests input flags and the caps advertise FlipImmediateMmIo (Caps.c:313). Class 3, likely 2: an independent-flip or tearing present (sync interval 0) can send an MPO3 FlipImmediate the check already approved. No counter records this refusal; MpoSetAddressCount (4534) counts entries only.
+  - 4559-4566, no context data, or the allocation fails AgxwMpoAllocationIsScanoutCompatible. Class 1, because Check3 tests the same predicate (4501). It becomes class 3 if the allocation changes between check and flip.
+- SetVidPnSourceAddressWithMultiPlaneOverlay (base, 4922): 4939 and 4949 for PlaneCount != 1 or a NULL allocation. Class 1, because the base check (4847) refuses those shapes (4779-4791).
+- Silent no-op: the flip slot is latched later by the PASSIVE display worker. For a J813 standard primary, the worker's snapshot acquire (Memory.c:13288-13307) refuses a quarantined or busy primary (DEVICE_BUSY) and refuses when both snapshot slots are held. What then happens to the flip's VSync report decides whether dxgkrnl waits for a flip that never completes. Class 3: trace AgxwStandardSnapshotAcquireLocked's callers in the display worker.
+
+### A6. DxgkDdiPresent ("present" class; failures return to the caller, e.g. dwm) (km/AppleAgxWddmRender.c:223, wrapped at km/AppleAgxWddm.c:3550)
+
+- CDD blt and colour-fill branch (system GDI context): INVALID_PARAMETER for shape refusals (330, 346), and INSUFFICIENT_DMA_BUFFER at 374 and 439. INSUFFICIENT_DMA_BUFFER is the legal "bigger buffer" answer for DxgkDdiPresent and DxgkDdiRender (MultipassOffset is preserved at 374).
+- Flip branch: INVALID_PARAMETER for a system or internal context, not a flip, flags outside 0x200C, or no source (453-476). STATUS_GRAPHICS_CANNOTCOLORCONVERT (0xC01E0008 as I recall the header) for the staged predicate (478-523): context state, adapter state (including PagingPoisoned at 489-491, sticky), context table, paging plan, not shareable, and on the J813 unified owner AGXW_FLIP_REJECT_NOT_LIFTED (515-518) unless the lift is on. A present-class refusal, so dwm falls back or fails that present. The CANNOTCOLORCONVERT choice is the documented "use another path" answer.
+- Item (e), a user flip that passes DxgkDdiPresent and is then refused in the submit path:
+  - On a G17 backend: cannot happen. A packet with any present or flip bit on a user context is taken by AgxwSubmitUserPresentPacket (Submit.c:6999-7046) and always returns SUCCESS. A failed fence queue poisons instead of refusing (7027-7032, 8276-8280).
+  - On a non-G17 adapter: the same packet reaches AgxwSubmitArgumentsValidate and is refused for Flags.Value != 0 (985-987). BUG (class 2) there; not J813.
+  - A J813 flip accepted under the lift can still be refused later, at SetVidPnSourceAddress (A5: poison, slot, reference, MPO3 FlipImmediate).
+- Render (Render.c:80), DxgkDdiRender, legacy patch path: INSUFFICIENT_DMA_BUFFER at 111 and 146 (legal); INVALID_PARAMETER, INVALID_USER_BUFFER and NO_MEMORY otherwise (103, 114, 119, 130, 148). Caller class (the runtime's Render call fails).
+
+### A7. DxgkDdiGetRootPageTableSize, DxgkDdiSetRootPageTable, DxgkDdiCreateProcess, DxgkDdiDestroyProcess (km/AppleAgxWddmProcess.c)
+
+- GetRootPageTableSize (681): returns 0 (no NTSTATUS) at 690-694 for IRQL, PhysicalAdapterIndex != 0, or NumberOfPte above the root's entry count. Class 1: one adapter at PASSIVE, and NumberOfPte comes from the level descriptor (km/AppleAgxWddmProfile.c:106).
+- SetRootPageTable (798) is VOID, so every refusal is a silent no-op with a sticky adapter-wide side effect. AgxwSetRootFail (789-795) calls AgxwPoisonPaging. PagingPoisoned then refuses every K4 submit (Submit.c:8396), every user flip (Render.c:489-491), and every context-switch fence (Submit.c:6510-6518, A2) until a start path clears it.
+  - The refusals: NULL args or IRQL (834-845); NULL context (846-851); unresolvable context (890-900); entry count (913-920); root address (921-927); VM, process, process identity or backend lookup (929-968); desired root empty or geometry (983, 992); historical resolve miss (997-1005); resolved root invalid or mismatched (1013-1028); G17 AgxwG17RenderSetRootLocked failure (1037-1042).
+  - Class 3 for the resolve and match paths. VidMm calls SetRootPageTable again whenever a root moves, and whether the "desired" root the driver derives always equals VidMm's new root after an eviction is exactly what the history resolver exists for. The rest are class 1.
+  - BUG (class 2) in effect: one refusal for one process poisons every process, dwm included. The adapter-not-ready exits (828-833, 853-859, 892-895) only record and do not poison: class 1.
+- CreateProcess (412): INVALID_PARAMETER for NumPasid != 1 (424-428); INVALID_DEVICE_STATE for IRQL (433); NOT_SUPPORTED for unknown flags (440); DEVICE_NOT_READY (444, 485); INSUFFICIENT_RESOURCES (452); the paging-twin status (474); OBJECT_NAME_COLLISION for a duplicate (499). Caller-class: the process's adapter open fails. Class 1, except the flags check, which is class 3: AGXW_PROCESS_SUPPORTED_FLAGS against what the OS sets for system and dwm processes. The trace step 3 settles it.
+- DestroyProcess (608): INVALID_HANDLE (626-631); DEVICE_BUSY when devices or paging-DMA contexts still reference it (633-638) or a VM slot still names it (642-652); DRIVER_INTERNAL_ERROR when the list is corrupt (658-662). The comment says "WDDM destroys devices before their process object" (640-641), so the first two are class 1 provided device teardown always releases the VM slot. Class 3 for a G17 VM kept past device destroy (a retained write set or JobBroken). A refusal leaks the process object; dxgkrnl's reaction is unrecorded.
+
+### A8. DxgkDdiCommitVidPn (km/AppleAgxWddm.c:3534)
+
+INVALID_PARAMETER when the display is not started (3540-3542); otherwise AppleDisplayLibraryCommitVidPn's status. A mode-set failure is reported to the caller and is not a scheduler bugcheck. Class 1 for the guard; I did not audit the library.
+
+### A9. Interrupt, DPC and completion paths that can drop a fence
+
+- By design: AgxwG17rDropOutstanding (G17Render.c:1632-1649) drops every queued or running fence after a loss, except the faulted one, which is reported. That fault drives dxgkrnl's TDR, which retires the rest. Class 1, given the fault report reaches dxgkrnl.
+- The silent SUCCESS-without-fence sites in A2 (Completion.c:4353-4366; Submit.c:6495-6497, 6510-6518, 6530-6532, 7024-7032) and A3 (Completion.c:3866-3880). Each turns into a TDR. On J813 a TDR changes nothing (A4), so a repeating cause runs into the TDR limit. That is class 2 only when the cause repeats; it repeats for sticky PagingPoisoned (A7).
+
+### Known items, explicitly
+
+- (a) Boot 166, MAP refused with operation 5 and 0xC0000184. The decision fix is 6e9458b ("a map may cross a placeholder's edge and span several (boot 166)"), with 4ef64ad for the unmap side. 651cd1b is "Diagnostics only: no decision changes" (its own message); it gave every refusal its detail. What can still fail a legal MAP or UNMAP:
+  - A full ledger (206 and 216, BUG, long uptime).
+  - Owner busy after a quarantine (200, 202 and 211, BUG; items b and d).
+  - Display holding (212; item c).
+  - The shadow preflight cut (213, class 3).
+  - MAP flag bits above bit 0 (201, class 3).
+  - A non-replay live overlap (203 and 204, class 3).
+- (b) AgxwStandardBackingMutationReadyLocked (km/AppleAgxWddmMemory.c:2104-2111). It returns STATUS_DEVICE_BUSY (0x80000011; fatal through 5135) for a J813 standard primary (AgxwStandardPrimary, 2092-2096: G17PrimaryWriteContract set and the plan is a standard primary) that has StandardGpuActive, PrimaryCpuWriteActive, SubmissionReferenceCount != 0 or ReadMappingReferenceCount != 0. Otherwise, including an unknown handle, it returns SUCCESS.
+  - The normal completion path releases the references before the fence is marked (G17Render.c:2487-2491, then 2492). PrimaryCpuWriteActive is set and cleared inside one DeviceLock hold (Memory.c:13454-13530 are all *Locked). So the busy state is not visible to a paging call in the normal path: class 1.
+  - Since 958b0b3 it no longer tests PrimaryCpuWriteFailed (comment 2098-2103).
+- (c) Display holding: UNMAP detail 212 (Paging.c:2378-2383). Aperture-mapping DisplayReferenceCount is raised only by the non-snapshot scanout path (Memory.c:14700-14720, from Display.c:2484) and released only when a cached surface is evicted from the scanout cache. Eviction happens on reuse (Display.c:1985-2041), when a DestroyPending surface is reaped (2087-2149), or at stop (960-994).
+  - So a direct-scanout surface stays referenced after it leaves the screen, while VidMm considers it unpinned. A legal eviction, or an unmap that runs before DestroyAllocation, then bugchecks. Class 2 on adapters where direct-scanout surfaces are cached.
+  - On J813 the standard primary goes through the snapshot slots (Memory.c:14445-14447) and never raises a mapping reference. Class 3 there for any direct-scanout plan (AgxwG17PrimaryPlanValid, 2068-2074) that reaches the cache; settle with DisplayScanoutReferenceKind and detail 212.
+- (d) A quarantined surface's unmap. AgxwPrimaryWritesQuarantineLocked (Memory.c:10575-10592) keeps a write set "for the boot" and never releases its submission references. Each page's reference was taken by AgxwReferenceAllocationShadowPhysicalForSubmissionLocked (10698-10699, which increments SubmissionReferenceCount at 7743), and only Cancel releases it (10606-10611). A published set also leaves StandardGpuActive TRUE (10806). The failed Complete path even re-sets it TRUE before returning (10833-10841).
+  - So after any quarantine the primary's AgxwStandardBackingMutationReadyLocked is DEVICE_BUSY forever. Quarantines happen in AgxwG17rDropOutstanding (1640-1644) on every loss, TDR timeout (2605), service failure (2502, 2543), publish loss (2222, 2539), a level-1/2 rewrite under live work (2272), or a dropped level-0 update under live work (2355).
+  - BUG (class 2). Sequence: under the lift, dwm renders to its standard primary; any GPU fault or TDR quarantines the set; dwm or the app recreates its swap chain, or VidMm evicts the primary; UNMAP detail 211 returns DEVICE_BUSY and bugchecks 0x10E. A TRANSFER of that primary would hit 10180-10183 the same way.
+- (e) See A6: cannot happen on J813; BUG on non-G17 adapters.
+- (f) See A2 (G17Render.c:2062-2065): with the lift off, every ordinary user GPU submit on the J813 unified owner ends in INVALID_PARAMETER (a device error) on its first Submit. By the driver's reading of the contract this is not a crash. It is the first thing dwm's GPU frames and any D3D11 test hit.
+
+## Part B. Other DDIs (coarse: distinct refusal reasons per DDI)
+
+"UMD" marks a reason that a correct user-mode driver can trigger, which the agreement must therefore state. Failures here return to the caller (runtime, UMD, dxgkrnl's object creation); none is a scheduler or VidMm bugcheck by itself.
+
+DxgkDdiCreateDevice (km/AppleAgxWddmDevice.c:107). Every refusal is STATUS_NO_MEMORY (0xC0000017); the cause lives only in the trace step (AgxwTraceCreateDevice 1-8):
+- NULL args (122); adapter not ready (126, 180).
+- Flags beyond bits 0-1 (134). UMD-visible only through the runtime.
+- Allocation (140); user UAT device init (160-164); process compatibility or reference (185-194).
+- VM create failure, i.e. VM table full or backend refusal (206-232). UMD: too many devices per adapter.
+
+DxgkDdiCreateContext (km/AppleAgxWddmContext.c:273). Mostly STATUS_GRAPHICS_DRIVER_MISMATCH (0xC01E0009):
+- System-context shape (319-328) and the system-context count (343-352).
+- Device not ready (302, 571 via AgxwContextDeviceReady 120-145). This includes sticky PagingPoisoned (141), so after A7 no process can create a new context.
+- Internal or GDI context: a second GDI internal context from a different process is refused (412-426). Class 3 across a dwm or csrss restart, if the old one is not yet destroyed.
+- User context with no private data, or on the system device (484). UMD.
+- Platform not ready (490, 579). Node or engine affinity not 3D/1 (492-499). UMD.
+- G17 shape checks (505-524). UMD.
+- STATUS_NO_MEMORY (335, 404, 532).
+- Context table full: a mapped status at 631-637.
+
+DxgkDdiCreateAllocation (km/AppleAgxWddmMemory.c:16171, Impl 15518):
+- INVALID_PARAMETER for NULL or adapter not ready (15540-15564), Flags beyond Resource (15566-15569), NumAllocations mismatch (15576-15578) and plan errors (15617-15618). UMD.
+- GRAPHICS_DRIVER_MISMATCH for an unsupported plan (15614-15615). UMD.
+- GRAPHICS_DRIVER_MISMATCH on J813 or G17 for any plan that is neither a G17 primary or standard primary nor restrictable to the aperture (15620-15630; the rule is core/agxw_memory.c:291-305: primary, scanout donor, adopt, or shareable plus VM-private). UMD.
+- INVALID_PARAMETER for a standard-primary descriptor that is not A8R8G8B8 or X8R8G8B8 or has a bad pitch or size (15632-15644). UMD.
+- NO_MEMORY (15656-15764).
+- One automatic retry on INSUFFICIENT_RESOURCES after reaping deferred destroys (16214-16229).
+
+DxgkDdiOpenAllocation (Memory.c:15135, Impl 15010):
+- INVALID_PARAMETER for argument shape: count, flags beyond 0x3, SubresourceIndex != 0 (15023-15031); adapter not ready or handle-data callbacks missing (15034-15040); hAllocation 0 (15044-15045); handle data unresolvable (15061-15070); device or allocation invalid, or OpenCount saturated (15086-15096). UMD.
+- GRAPHICS_DRIVER_MISMATCH: opening a VM-private allocation without Flags.Create (15076-15082). UMD.
+- NO_MEMORY (15051-15052). A failed atomic scanout pair closes what it opened (15154-15185).
+
+DxgkDdiDescribeAllocation (Memory.c:16337, Impl 16275): INVALID_PARAMETER for a NULL or unknown handle (16286-16289), a non-Describable allocation (16295-16297), or a refresh rate other than the panel's fallback (16309-16311). Class 3: a primary dxgkrnl describes before the driver marks it Describable.
+
+DxgkDdiGetStandardAllocationDriverData (km/AppleAgxWddm.c:4662): returns AgxwGetStandardAllocationDriverDataImpl's status (4692). The Impl was not audited here; its status is traced at 4704-4725.
+
+DxgkDdiValidateUpdateAllocationProperty (Memory.c:15396): INVALID_PARAMETER (15437) for an unknown allocation, a different supported segment set, a different preferred segment, SetAccessedPhysically, or any Reserved bit (15408-15431). UMD (D3DKMTUpdateAllocationProperty).
+
+DxgkDdiEscape (km/AppleAgxWddm.c:4855, then km/AppleAgxWddmEscape.c:73):
+- INVALID_PARAMETER for NULL (4861).
+- NOT_SUPPORTED when not started or escapes are disabled by start policy (4863-4864).
+- In AgxwEscape:
+  - INVALID_PARAMETER for header, validation, device or flags, blob size, or an unknown op (81, 84, 113, 136, 160, 286); BUFFER_TOO_SMALL (88). UMD.
+  - DEVICE_NOT_READY when G17 params, measured params or the backing pool are not ready (166, 176, 197). UMD: a UMD must tolerate it at startup.
+  - DEVICE_HARDWARE_ERROR (219); DEVICE_CONFIGURATION_ERROR on a CNTFRQ mismatch (271); INTEGER_OVERFLOW (277).
+
+DxgkDdiQueryAdapterInfo (km/AppleAgxWddm.c:4450, then km/AppleAgxWddmCaps.c:4355):
+- INVALID_PARAMETER for NULL (4456, 4363); DEVICE_NOT_READY before start (4459-4460).
+- NOT_SUPPORTED for any unlisted type (4430-4437; the listed types are 4368-4429).
+- BUFFER_TOO_SMALL from the handlers (for example 104-105, 367-368, 501-507). DEVICE_CONFIGURATION_ERROR for the local segment when the backing pool is not ready (550-560, non-G17).
+- UMD: the UMDRIVERPRIVATE size (4368).
+
+DxgkDdiRender (km/AppleAgxWddmRender.c:80): see A6. INSUFFICIENT_DMA_BUFFER (111, 146) is legal; the INVALID_PARAMETER and INVALID_USER_BUFFER shape rules (103, 114, 130, 148) are UMD.
+
+Destroy family. A refusal leaks the object; dxgkrnl's reaction is unrecorded:
+- DestroyDevice (Device.c:245): INVALID_HANDLE (257); DEVICE_BUSY (270; 298, VM slot live references; 310, UAT device not destroyable); INVALID_DEVICE_STATE (291, 357, 369, 374).
+- DestroyContext (Context.c:649): INVALID_HANDLE (661, 683, 707, 724); DEVICE_BUSY (669, dependency queue not idle; 738).
+- DestroyAllocation (Memory.c:16694) and CloseAllocation (15340): INVALID_PARAMETER for a NumAllocations mismatch (16711, 15353).
+- Class 3 chain: a G17 VM that keeps references because of a retained or quarantined write set gives DestroyDevice DEVICE_BUSY (298), which in turn gives DestroyProcess DEVICE_BUSY (A7).
+
+Scheduling and clock DDIs (km/AppleAgxWddm.c):
+- GetNodeMetadata: INVALID_PARAMETER (4883, 4893).
+- QueryEngineStatus (4906), QueryDependentEngineGroup (4731), SetStablePowerState (4834): no refusal.
+- CalibrateGpuClock: INVALID_PARAMETER (4763, 4792), DEVICE_CONFIGURATION_ERROR (4788), INTEGER_OVERFLOW (4790).
+- FormatHistoryBuffer: INVALID_PARAMETER (4805, 4824), BUFFER_TOO_SMALL (4821).
+- CollectDbgInfo: STATUS_NOT_IMPLEMENTED (4875), which only means no debug blob.
+- ControlInterrupt: AgxwControlDisplayVsync's status (4850).
+
+Display, VidPN and PnP DDIs (km/AppleAgxWddm.c):
+- QueryChildRelations, QueryChildStatus, SetPointerPosition, SetPointerShape, IsSupportedVidPn, RecommendFunctionalVidPn, EnumVidPnCofuncModality, SetVidPnSourceVisibility, UpdateActiveVidPnPresentPath, RecommendMonitorModes, QueryVidPnHWCapability, SystemDisplayEnable: INVALID_PARAMETER when the display is not started (3344, 3361, 3388, 3400, 3411, 3423, 3436, 3498, 3597, 3610, 3622, 3637); otherwise the AppleDisplay library's status (not audited).
+- QueryDeviceDescriptor: STATUS_MONITOR_NO_DESCRIPTOR (3375).
+- QueryInterface: NOT_SUPPORTED (4438).
+- SetPowerState: the display or transition status (4367-4393).
+- ControlModeBehavior (Display.c:4620) and UpdateMonitorLinkInfo (4653): INVALID_PARAMETER for NULL or the wrong target (4627, 4660, 4665).
+- PostMultiPlaneOverlayPresent (Display.c:4587): INVALID_PARAMETER for NULL or the wrong target or layer (4594, 4602).
+- CheckMultiPlaneOverlaySupport and Check3: INVALID_PARAMETER only for NULL (4779, 4477). Every unsupported configuration is SUCCESS with Supported=FALSE, which is correct.
+
+## Part C. Summary
+
+Counts, over the Part A items above (one item per site or site group; an item with a split verdict is counted under its J813 class): class 1, about 48; class 2 (BUG), 15 sites making up the 8 distinct bugs below plus (f) against the rendering goal; class 3, about 42. The class-3 items fall into three kinds:
+- Most hinge on an OS behaviour the repo does not record: which paging operations J813 receives, MAP flag bits, NULL DMA buffers, and dxgkrnl's answer to a failed flip.
+- About a dozen can be settled from records the driver already persists: PagingFailureOperation/Detail, AgxwVaOpOtherLastCode, the SetRoot trace and the G17 journal reasons.
+- The rest need one deliberate test.
+
+A cross-cutting fact for the agreement: STATUS_DEVICE_BUSY (0x80000011) is a warning status, so NT_SUCCESS fails on it. Every "busy" answer inside BuildPagingBuffer (owner busy, display holding, transfer busy) is therefore a 0x10E bugcheck, not a soft refusal.
+
+BUG items, most likely first for dwm's first GPU frames or a small off-screen D3D11 test on J813. Each gives the smallest safe change and its risk.
+
+1. (f) No-producer refusal with the lift off (G17Render.c:2062-2065). Every first GPU submit ends in INVALID_PARAMETER, a device error. Not a crash by the driver's reading, but certain, and it drives dwm into device-recreate churn, which feeds items 3 and 5.
+   - Change: none in the kernel. The agreement should say so, and the UMDs should read "no producer" from an escape or adapter-info bit and never submit (fall back to software).
+   - Risk: low. Today's behaviour is unchanged for a UMD that ignores the bit.
+2. A quarantined primary makes its next unmap fatal (item d). This applies under the lift after any GPU fault, timeout, publish loss, or level-1/2 or dropped-update loss with work in flight. Quarantined write sets keep SubmissionReferenceCount and StandardGpuActive (Memory.c:10575-10592, 10806, 10833-10841), so UNMAP detail 211, MAP detail 200, or a TRANSFER returns DEVICE_BUSY and bugchecks 0x10E when dwm or the test tears down its swap chain or VidMm evicts it.
+   - Change: in AgxwStandardBackingMutationReadyLocked, do not count references owned by quarantined sets once the session is Lost and both GPU CPUs are stopped. Keep only QuarantinedWriteRefs, the content quarantine, which never refuses paging. Alternatively, release the submission references inside AgxwPrimaryWritesQuarantineLocked when the loss path has stopped the firmware.
+   - Risk: medium. If any quarantine site fires while the firmware may still run (the level-1/2 and dropped-update sites say "work the firmware may still run through a hole", G17Render.c:2265), freeing the pages lets the GPU touch reused memory. Gate the discount on the stop, not on Lost alone.
+3. The session is lost for the boot while TDR reports success (G17Render.c:1653, 2068-2073, 2784-2817). Under the lift, one fault leaves every later submit of every process refused: a device-removed loop for dwm and every test, and it is how item 2 gets reached.
+   - Change: no kernel fix is small. A J813 restart path does not exist (a second firmware handoff hangs; km/AppleAgxWddm.c:4955-4962). The agreement should say "after the first GPU fault the adapter takes no GPU work until reboot", and the kernel should expose that as a queryable bit so UMDs stop submitting instead of looping.
+   - Risk: low.
+4. A SetRootPageTable refusal poisons the whole adapter (Process.c:789-795, through AgxwPoisonPaging). One process's root resolve or match miss (class 3 by itself) then refuses every user submit (Submit.c:8396), every user flip (Render.c:489-491), and every new context (Context.c:141). It also drops every context-switch fence (Submit.c:6510-6518), giving repeated no-op TDRs and possibly the TDR-limit bugcheck. Reachable at the first context creation of dwm or a test if VidMm's root and the driver's derived root disagree.
+   - Change: replace AgxwPoisonPaging in AgxwSetRootFail with a per-VM or per-process mark (the AgxwG17RenderBindsDroppedLocked pattern), so only that process's submits are refused, and journal it. In AgxwSubmitSchedulerPacket, queue the context-switch fence even when poisoned: it carries no GPU work.
+   - Risk: low. Each VM has its own TTBAT slot, so a bad root cannot reach another process's pages.
+5. A full aperture ledger: MAP 206 or UNMAP 216 returns INSUFFICIENT_RESOURCES and bugchecks 0x10E. The cause is more than 4096 live mappings plus never-merged dummy fragments (AppleAgxWddm.h:594; core/agxw_paging.c:1134-1168). Reached by long uptime and dwm restart churn (the boot 166 pattern), and faster by item 1's churn.
+   - Change: coalesce adjacent dummy entries that carry the same dummy page in agxw_aperture_map_apply. Or grow the ledger at PASSIVE when slots run out; BuildPagingBuffer is PASSIVE and the transaction is preflighted. A full ledger must also never block an UNMAP: an unmap only frees slots, except for a split.
+   - Risk: low. Host-testable in core; exact replay and the history resolver read only live entries (core/agxw_paging.c:1170-1181).
+6. MPO3 refuses FlipImmediate that Check3 approved (Display.c:4546-4551; caps FlipImmediateMmIo, Caps.c:313). Class 3, likely 2. It needs a tearing or independent-flip present, so it is unlikely in dwm's first frames.
+   - Change: accept FlipImmediate and pass it to the legacy path, which already accepts it (mask at 73).
+   - Risk: low. The base path is unchanged.
+7. Display holding (UNMAP 212): a cached direct-scanout surface keeps its aperture reference after it leaves the screen (Display.c:1985-2149; Memory.c:14700-14720). A legal eviction or destroy-unmap is then fatal. Mostly the non-G17 FULL adapter; class 3 on J813.
+   - Change: on UNMAP of a surface that is cached but not current, evict it from the scanout cache synchronously at PASSIVE (QuerySurfaceRetired, then UnmapScanout), waiting a bounded time for retirement, before deciding. Never return DEVICE_BUSY.
+   - Risk: medium. Waiting inside BuildPagingBuffer holds DeviceLock, so wait outside it, the way the shadow-writer retry at Paging.c:5011-5036 does.
+8. Non-J813 only:
+   - User flip packets are refused for Flags.Value != 0 (Submit.c:985-987; item e on G14). Change: extend AgxwSubmitUserPresentPacket beyond G17. Risk: low.
+   - Same-segment TRANSFER (Memory.c:10167-10169) and unhandled FILL (Paging.c:5119-5123) on the local segment bugcheck 0x10E. Change: implement both as CPU copy and fill under DeviceLock, as TRANSFER already is, or stop publishing the local segment. Risk: medium (the CPU cost of a large defragment).
+
+Not bugs, but the agreement must state them:
+- INSUFFICIENT_DMA_BUFFER is the only legal soft answer from BuildPagingBuffer, Render and Present.
+- INVALID_PARAMETER from SubmitCommandVirtual is assumed, not verified, to be a per-device error. Settle it once with a deliberate refusal on a test boot, for a user packet and for a scheduler packet.
+- Every UMD-visible rule in Part B (private-data version V6 on J813, allocation plan shapes, escape sizes) is part of the contract.
