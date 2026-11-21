@@ -6,12 +6,12 @@
  *   AppleAgxWddm.sys       the kernel driver   (drivers/AppleAgxWddm/km)
  *   AuroraD3D11Triton.dll  our Direct3D 11 user-mode driver   (umd/)
  *   vulkan_asahi.dll       the Mesa Vulkan driver, D3DKMT winsys, built
- *                          from the commit in gpu/honeykrisp-port/MESA-PIN
+ *                          from the Mesa commit pinned in tools/one-tree/PINS.json
  *
  * All three compile this header: agxw_contract.h includes it at its end, and
  * each of the three includes agxw_contract.h (Mesa through the contract
  * directory in src/asahi/lib/meson.build). A change to anything here is ONE
- * commit of this tree touching every side it concerns, plus a new MESA-PIN
+ * commit of this tree touching every side it concerns, plus a new Mesa pin
  * when Mesa's side changes. tools/one-tree/build-package.py builds all three
  * from one commit of this tree and checks the version marker in each.
  *

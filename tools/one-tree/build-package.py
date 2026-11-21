@@ -256,7 +256,10 @@ def main():
                 MESON_PACKAGE_CACHE_DIR=str(Path(PINS['toolchains']) / 'meson-packagecache'),
                 LLVM_READOBJ=str(Path(PINS['toolchains']) / 'llvm-mingw/bin/llvm-readobj'),
                 LLVM_OBJDUMP=str(Path(PINS['toolchains']) / 'llvm-mingw/bin/llvm-objdump'),
-                SOURCE_DATE_EPOCH=str(epoch))
+                SOURCE_DATE_EPOCH=str(epoch),
+                # The cross-installed SPIRV-Tools and DirectX-Headers .pc files name their prefix by absolute
+                # path; pkgconf takes it from each file's own location instead (2026-11-21 workspace move).
+                PKG_CONFIG_RELOCATE_PATHS='1')
     (work / 'tmp-mesa').mkdir()
     sandbox = '(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (remote ip))'
     builds['mesa'] = run('mesa', ['/usr/bin/sandbox-exec', '-p', sandbox, '/bin/zsh', '-f',

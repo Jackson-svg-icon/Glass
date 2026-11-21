@@ -1,0 +1,42 @@
+{
+ "schema": "j813-one-tree-pins-v1",
+ "note": "Everything tools/one-tree/build-package.py builds from that is not in this tree. Paths are after the 2026-11-21 workspace move (common/MOVES-20261121.tsv). A change here is a commit of this tree; the package manifest records the pins it was built with.",
+ "work_dir": "/Volumes/Untitled/aurora-silicon/j813/j813-u1-work-20261119/one-tree/work",
+ "mesa": {
+  "repository": "/Volumes/Untitled/aurora-silicon/common/mesa",
+  "worktree": "/Volumes/Untitled/aurora-silicon/j813/j813-worktrees/j813-one-tree-mesa",
+  "branch": "codex/j813-one-tree-mesa",
+  "commit": "8c584ae896e30cd7eaf00f100203de46e832e270"
+ },
+ "dxvk": {
+  "source": "/Volumes/Untitled/aurora-silicon/j813/toolchains/downloads/dxvk",
+  "commit": "1a5919b7edd111887648d1e8bf0c32733e2e00d3",
+  "expect": {
+   "dxvk_d3d11.dll": "c36b1639bc88c56ee571d7b2dcdd59728e7ec85d352881967ee3dcf0e724dd0e",
+   "dxvk_dxgi.dll": "884b87ef71fbff085e9920565f3a57906f4643f1fc64cfe3929db15221f428aa"
+  }
+ },
+ "libagx_pinned_generated": {
+  "path": "/Volumes/Untitled/aurora-silicon/j813/hk-build/libagx-pin-694afb7",
+  "sha256": "d904ab21a32efede0b7ddd65571a86e16f74af16577dc273585845e4362b342f"
+ },
+ "toolchains": "/Volumes/Untitled/aurora-silicon/j813/toolchains",
+ "asahi_workspace": "/Volumes/Untitled/aurora-silicon/common/asahi-workspace",
+ "release_tool": {
+  "path": "/Users/mcruz/.codex/worktrees/aura-windows-boot/aura-internal/build/windows-hardware/unified-j813-package-01/host/uj813p01_r9b.py",
+  "sha256": "e5238fe5da6cfd1eb5e5ae9b4ae873296565b9f007be5f717d4dd4830ecffb35"
+ },
+ "rg": "/Users/mcruz/Library/Application Support/Claude/claude-code/2.1.326/c4434d650cb3/claude.app/Contents/MacOS/claude",
+ "tools": {
+  "clang_cl": "/opt/homebrew/opt/llvm/bin/clang-cl",
+  "lld_link": "/opt/homebrew/bin/lld-link",
+  "llvm_readobj": "/opt/homebrew/opt/llvm/bin/llvm-readobj",
+  "llvm_objdump": "/opt/homebrew/opt/llvm/bin/llvm-objdump",
+  "python311": "/opt/homebrew/opt/python@3.11/bin/python3.11",
+  "umd_python": "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
+  "mesa_python": "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
+  "osslsigncode": "/opt/homebrew/bin/osslsigncode",
+  "mingw_clang": "/Volumes/Untitled/aurora-silicon/j813/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang",
+  "pkg_config": "/opt/homebrew/bin/pkg-config"
+ }
+}
