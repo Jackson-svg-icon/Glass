@@ -357,22 +357,24 @@ static void s_desired_empty(void)
           (long)A.PagingPoisoned);
     sr_check_a_untouched();
 
+    /* Rule B's answer for a root page that is another process's root (cases.c
+     * o1): the caller's own fresh empty twin, never the other's. */
     begin("S", "s3_desired_empty_other_process_root");
     sr_world(0u);
     sr_publish_a(UINT64_C(0x3b000000));
-    f0 = A.SetRootFailures;
     sr_set_root(1u, 0, UINT64_C(0x3b000000), SR_OURS);     /* B names A's root page */
-    marks = process_marks(&detail);
+    pub = SR_ROOT_OF(sr_ttbat[SR_CTX_B][0]);
+    sh = shadow_by_hardware(pub);
     sb = sr_submit(&ctxB, 1u);
-    CHECK(A.PagingPoisoned == 0 && sr_ttbat[SR_CTX_B][0] == 0u && sr_ttbat[SR_CTX_B][1] == 0u &&
-          !sr_st.Vm[1].Published,
-          "B's empty root on A's root page publishes nothing for B and does not poison the adapter "
-          "(TTBAT[%u] 0x%llx, poisoned %ld)", SR_CTX_B, (unsigned long long)sr_ttbat[SR_CTX_B][0],
+    CHECK(A.PagingPoisoned == 0 && pub != 0u && pub != sr_a.hw && sh != NULL && sh != sr_a.twin &&
+          sh->OwnerProcess == &proc && (!RULE_B_OWNERSHIP || ROOT_OWNER_IS(sh, &proc)) && reserve_twin_zero(pub),
+          "B's empty root on A's root page never gets A's twin: what TTBAT[%u] names is B's own fresh empty twin "
+          "(root 0x%llx, A's 0x%llx, B's %d, zero %d, poisoned %ld)", SR_CTX_B, (unsigned long long)pub,
+          (unsigned long long)sr_a.hw, sh != NULL && sh->OwnerProcess == &proc, reserve_twin_zero(pub),
           (long)A.PagingPoisoned);
-    CHECK(marks == 1 && detail == AGXW_RULE_B_DETAIL_ROOT_NO_TWIN && A.SetRootFailures == f0 + 1 &&
-          sb == STATUS_INVALID_DEVICE_STATE && sr_st.SetRootDesiredEmptyBinds == 0,
-          "B is marked instead (%ld, detail %lu, failures %ld -> %ld) and its next submit is refused per device "
-          "(0x%08x)", (long)marks, (unsigned long)detail, (long)f0, (long)A.SetRootFailures, sb);
+    CHECK(process_marks(NULL) == 0 && sb == STATUS_SUCCESS && sr_st.SetRootDesiredEmptyBinds == 1,
+          "B is not marked (%ld), its next submit is not refused (0x%08x), the bind is counted (%ld)",
+          (long)process_marks(NULL), sb, (long)sr_st.SetRootDesiredEmptyBinds);
     sr_check_a_untouched();
 
     begin("S", "s4_desired_empty_reserve_exhausted");
