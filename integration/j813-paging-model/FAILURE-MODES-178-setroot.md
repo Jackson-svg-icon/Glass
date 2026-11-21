@@ -14,7 +14,7 @@ The three stages boot 178 did not exclude:
 
 The required shape (the coordinator): a failure about one process's root costs that process its device, not the adapter. Desired-empty binds the empty root twin. An entry count other than ours, a backend NOT_READY and a PUBLISH_FAILED mark the process. Adapter poison stays only where the adapter's own state is broken. Every converted refusal keeps a counter that survives to the end-of-boot read.
 
-DxgkDdiSetRootPageTable returns nothing (Microsoft: "Return value: None"), and the targeted context is idle while its root is updated. A failure the driver cannot report has to show later, on that context's own work: its submits are refused with the per-device error. That is the existing process mark (`AgxwProcessNoteDroppedUpdateLocked`), which `AgxwG17RenderBindsDroppedLocked` reads at every G17 submit.
+DxgkDdiSetRootPageTable returns nothing (Microsoft's DDI page lists no return value), and the targeted context is idle while its root is updated. A failure the driver cannot report has to show later, on that context's own work: its submits are refused with the per-device error. That is the existing process mark (`AgxwProcessNoteDroppedUpdateLocked`), which `AgxwG17RenderBindsDroppedLocked` reads at every G17 submit.
 
 The order of badness (R0): 1. GPU, display or CPU access to memory Windows took back or gave to someone else; 2. a system stop; 3. one process losing its device; 4. an unnecessary refusal.
 
@@ -33,7 +33,7 @@ The order of badness (R0): 1. GPU, display or CPU access to memory Windows took 
 ### Entry count (S8-S12)
 
 - S8. A NumEntries other than ours still poisons the adapter.
-- S9. The process is not marked: its later submits run against a root whose size VidMm and the driver disagree on. Microsoft: "GPU should generate invalid fault when a virtual address has a top level page table entry index, which is greater or equal this value"; the J813 root decodes a fixed count, so a smaller count cannot be honoured and a larger one names entries it cannot decode.
+- S9. The process is not marked: its later submits run against a root whose size VidMm and the driver disagree on. Microsoft's description of NumEntries (DXGKARG_SETROOTPAGETABLE) has the GPU fault on any top-level index at or above it; the J813 root decodes a fixed count, so a smaller count cannot be honoured and a larger one names entries it cannot decode.
 - S10. Something is published before the mark (a partial publication), or the root of the process's other VM is changed.
 - S11. The wrong process is marked: the check runs before the context's VM and process are known, so no process can be named; or it marks by a stale or guessed VM.
 - S12. The mark is not counted, or the counter or its journal line is lost before the end-of-boot read.
