@@ -905,6 +905,118 @@ static void p8_ledger_replay_new_allocation(void)
           "(tables %d, 0x%08x 0x%08x, mismatches %ld)", ok, s[0], s[1], (long)A.PagingLedgerStampMismatches);
 }
 
+/* Point 2(b): DestroyAllocation's purge, called as Memory.c's
+ * AgxwDestroyAllocationSingle calls it (DeviceLock held, before the
+ * allocation's memory is freed). */
+static NTSTATUS p8_destroy(HANDLE h)
+{
+    NTSTATUS s;
+
+    AgxwPagingLock(&A);
+    s = AgxwApertureUnmapDestroyedAllocationLocked(&A, h, AgxwAllocationStampLocked(&A, h));
+    AgxwPagingUnlock(&A);
+    return s;
+}
+
+/* No live ledger entry names the allocation Allocation with stamp Stamp. */
+static int p8_no_live_entry(HANDLE h, uint64_t stamp)
+{
+    for (ULONG i = 0u; i < A.ApertureMappingCount; i++)
+        if (A.ApertureMappings[i].InUse && !A.ApertureMappings[i].Dummy && A.ApertureMappings[i].Allocation == h &&
+            A.ApertureMappings[i].AllocationStamp == stamp)
+            return 0;
+    return 1;
+}
+
+/* The coordinator's case: a destroy with the MAP held and no new allocation
+ * after it. The entry is a dummy, the frames are revoked, and VidMm's later
+ * UNMAP of the same range is harmless: success, nothing done twice. */
+static void p8_destroy_mapped_no_new_allocation(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW leaf;
+    uint64_t stamp;
+    LONG revoked[2], marks[2];
+    unsigned journal;
+    NTSTATUS s[2];
+    ULONG d = 0;
+    int ok, dummy;
+
+    begin("C", "p8_destroy_mapped_no_new_allocation");
+    ok = v_tables(x, y);
+    leaf = twin_of(U_LEAF_PA, &proc);
+    stamp = AgxwAllocationStampLocked(&A, x);
+    journal = model.journal;
+    s[0] = p8_destroy(x);
+    dummy = p8_no_live_entry(x, stamp);
+    revoked[0] = A.PagingRevokedLeaves;
+    marks[0] = process_marks(&d);
+    s[1] = vidmm_unmap(&dev, x, 20000, 4);                     /* VidMm's own UNMAP, later */
+    revoked[1] = A.PagingRevokedLeaves;
+    marks[1] = process_marks(&d);
+    CHECK(ok && leaf != NULL && all_success(s, 2) && dummy && twin_get(leaf, 0) == 0u && revoked[0] >= 1 &&
+              revoked[1] == revoked[0] && marks[1] == marks[0] && p8_no_live_entry(x, stamp) &&
+              A.PagingDestroyedMappedEntries == 1 && A.PagingDestroyedMappedPages == 4 && model.journal > journal,
+          "a destroy with the MAP held unmaps it by the UNMAP path: the entry a dummy, the frames revoked, counted "
+          "and journalled; VidMm's later UNMAP of the range does nothing twice (tables %d, 0x%08x 0x%08x, dummy %d, "
+          "leaf 0x%llx, revoked %ld->%ld, entries %ld pages %ld)", ok, s[0], s[1], dummy,
+          leaf ? (unsigned long long)twin_get(leaf, 0) : 0ull, (long)revoked[0], (long)revoked[1],
+          (long)A.PagingDestroyedMappedEntries, (long)A.PagingDestroyedMappedPages);
+}
+
+/* The coordinator's listed case: a destroy with the MAP held, then a new
+ * allocation at the same address, with a FILL and a TRANSFER on it: zero
+ * bytes reach the old pages, and the old entry is gone. */
+static void p8_destroy_mapped_then_new_allocation(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const uintptr_t fresh = 0x1309;
+    PFN_NUMBER pfns[4];
+    uint8_t old[16384];
+    uint64_t stamp;
+    NTSTATUS s[4];
+    int ok, kept;
+
+    begin("C", "p8_destroy_mapped_then_new_allocation");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    memcpy(old, v_frame((uintptr_t)x, 0), sizeof(old));
+    stamp = AgxwAllocationStampLocked(&A, x);
+    s[0] = p8_destroy(x);
+    p8_recreate(x);
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = backing_pfn(fresh, i);
+    s[1] = vidmm_map(&dev, x, 20200, 4, 0, pfns);
+    s[2] = v_fill(x, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA + 3u * 16384u);
+    s[3] = v_transfer(x, 0, 16384u, U_LEAF_VA, U_LEAF_VA + 3u * 16384u);
+    kept = memcmp(old, v_frame((uintptr_t)x, 0), sizeof(old)) == 0;
+    CHECK(ok && all_success(s, 4) && kept && p8_no_live_entry(x, stamp) && A.PagingDestroyedMappedEntries == 1 &&
+              A.PagingLedgerStampMismatches == 0,
+          "after a destroy with the MAP held, a new allocation at the same address reaches none of the old pages "
+          "and meets no old entry (tables %d, 0x%08x 0x%08x 0x%08x 0x%08x, kept %d, entries %ld, mismatches %ld)", ok,
+          s[0], s[1], s[2], s[3], kept, (long)A.PagingDestroyedMappedEntries, (long)A.PagingLedgerStampMismatches);
+}
+
+/* A destroy after VidMm's own UNMAP finds nothing to do and counts nothing. */
+static void p8_destroy_unmapped_does_nothing(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    LONG revoked;
+    unsigned journal;
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "p8_destroy_unmapped_does_nothing");
+    ok = v_tables(x, y);
+    s[0] = vidmm_unmap(&dev, x, 20000, 4);
+    revoked = A.PagingRevokedLeaves;
+    journal = model.journal;
+    s[1] = p8_destroy(x);
+    CHECK(ok && all_success(s, 2) && A.PagingRevokedLeaves == revoked && A.PagingDestroyedMappedEntries == 0 &&
+              A.PagingDestroyedMappedPages == 0 && model.journal == journal,
+          "a destroy of an allocation VidMm already unmapped does nothing (tables %d, 0x%08x 0x%08x, entries %ld)",
+          ok, s[0], s[1], (long)A.PagingDestroyedMappedEntries);
+}
+
 static void cases_178_paging(void)
 {
     p8_virtual_frame_of_another_allocation();
@@ -939,4 +1051,7 @@ static void cases_178_paging(void)
     p8_root_invalidate_transaction_open();
     p8_ledger_outlives_allocation();
     p8_ledger_replay_new_allocation();
+    p8_destroy_mapped_no_new_allocation();
+    p8_destroy_mapped_then_new_allocation();
+    p8_destroy_unmapped_does_nothing();
 }

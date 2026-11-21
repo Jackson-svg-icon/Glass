@@ -212,3 +212,16 @@ The coordinator, verbatim: "The stamp: [...] Never reused, 64-bit, taken at crea
   - A handle that matches with another stamp is counted in PagingLedgerStampMismatches.
   - Cases: p8_ledger_outlives_allocation (a FILL and a TRANSFER of the new allocation, old pages untouched) and p8_ledger_replay_new_allocation (the MAP is not a replay).
 - T7 has no case left: a handle that does not resolve has stamp 0 and matches no entry, so p8_virtual_unresolved_live is now row T4 (nothing written, nobody marked).
+
+### Point 2's ruling, (b): the purge at destroy
+
+The coordinator, verbatim: "It is exactly the UNMAP path's work for those entries, by the existing primitive, with UNMAP's outcomes and bounds, not a second implementation. Where an UNMAP would end in the one stop (the GPU off not confirmed), so does this; nothing new is invented for the destroy case. It runs before the allocation's memory is freed and before anything else in the destroy path can drop the last proof of which pages were mapped. Counted and journalled under its own name, "allocation destroyed while still mapped", with how many entries and pages."
+
+- V10b. AgxwDestroyAllocationSingle (Memory.c), first under DeviceLock, calls AgxwApertureUnmapDestroyedAllocationLocked (Paging.c).
+  - Each live entry with the allocation's handle and stamp becomes one UNMAP through AgxwApertureRequestLocked, with the entry's device, offset and pages, and no dummy page.
+  - It is counted in PagingDestroyedMappedEntries and PagingDestroyedMappedPages, and journalled under rule C detail 36.
+  - A failure is the UNMAP's own: the fail-closed record, returned.
+- Cases:
+  - p8_destroy_mapped_no_new_allocation: the entry is a dummy, the frames are revoked, and VidMm's later UNMAP does nothing twice;
+  - p8_destroy_mapped_then_new_allocation;
+  - p8_destroy_unmapped_does_nothing.

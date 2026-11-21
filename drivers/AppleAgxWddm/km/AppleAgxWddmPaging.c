@@ -3552,6 +3552,18 @@ static NTSTATUS AgxwUnmapApertureSegment(
     return STATUS_SUCCESS;
 }
 
+/* Part 8 (point 2(b)): DestroyAllocation's purge (AppleAgxWddm.h). Not
+ * written yet: the cases come first. */
+_Use_decl_annotations_
+NTSTATUS AgxwApertureUnmapDestroyedAllocationLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t Stamp)
+{
+    AGXW_UNUSED(Adapter);
+    AGXW_UNUSED(Allocation);
+    AGXW_UNUSED(Stamp);
+    return STATUS_SUCCESS;
+}
+
 /* Ruling 2: the bound on waiting for a busy owner is the firmware's own job
  * timeout, the longest a job may run before the driver's service faults it:
  * a compute job's install (AGXW_G17_COMPUTE_INSTALL_BUDGET_MS, 1 s) and then

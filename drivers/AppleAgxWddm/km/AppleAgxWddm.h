@@ -4115,6 +4115,11 @@ typedef struct _AGXW_ADAPTER {
     /* Part 8 (point 2(a)), appended: ledger entries whose handle matched an
      * allocation's but whose stamp did not (a destroyed allocation's entry). */
     volatile LONG PagingLedgerStampMismatches;
+    /* Part 8 (point 2(b)), appended: "allocation destroyed while still
+     * mapped": the live ledger entries DestroyAllocation found naming the
+     * allocation, and their pages, each unmapped by the UNMAP path. */
+    volatile LONG PagingDestroyedMappedEntries;
+    volatile LONG PagingDestroyedMappedPages;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4494,8 +4499,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    0x5bc48, the queue at 0x5bc50);
  * -> 0x5bd58 for part 8's paging-process one exits and COPY hole offs (ruling 1, appended);
  * -> 0x5bd70 for part 8's not-owned split (ruling 2, appended);
- * -> 0x5bd78 for part 8's ledger stamp mismatches (point 2(a), appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd78u,
+ * -> 0x5bd78 for part 8's ledger stamp mismatches (point 2(a), appended);
+ * -> 0x5bd80 for part 8's destroyed-while-mapped counts (point 2(b), appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd80u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5884,6 +5890,9 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
  * entries were written invalid where they could be placed, the process
  * marked or the adapter taken dead (the class in the where's count). */
 #define AGXW_RULE_C_DETAIL_UPDATE_NOT_ESTABLISHED 35u
+/* Part 8 (point 2(b)): an allocation destroyed while still mapped; its
+ * entries unmapped by the UNMAP path (the entries in the where's count). */
+#define AGXW_RULE_C_DETAIL_DESTROYED_MAPPED 36u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */
@@ -5904,6 +5913,17 @@ BOOLEAN AgxwRootWithoutTwinLocked(
     _In_opt_ HANDLE OwnerProcess,
     ULONG Operation,
     _Out_ uint64_t *PhysicalAddress);
+/* DeviceLock must be held (and is held again on return; an UNMAP's waits
+ * release it). Part 8 (point 2(b)): DestroyAllocation's purge. Every live
+ * ledger entry of the allocation Allocation names with stamp Stamp is
+ * unmapped by the UNMAP path itself (AgxwApertureRequestLocked), with its
+ * outcomes and bounds, before the allocation's memory is freed. Counted and
+ * journalled as "allocation destroyed while still mapped". A failure is the
+ * UNMAP's own (the fail-closed record). */
+NTSTATUS AgxwApertureUnmapDestroyedAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE Allocation,
+    uint64_t Stamp);
 /* Part 8 (point 2(a)): the stamp of the allocation Allocation names, its
  * CreateGeneration (64-bit, taken at CreateAllocation, never reused, never
  * 0); 0 for a handle that names no live allocation (Memory.c). */
