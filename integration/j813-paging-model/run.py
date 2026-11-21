@@ -52,7 +52,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwNoteTableEntriesInvalidatedLocked',
                       # Rule A (ruling 1): the revoke and its frame summary.
                       'AgxwUatEntryFrame', 'AgxwFrameBloomBit', 'AgxwTwinFrameBloom', 'AgxwFramesSortUnique',
-                      'AgxwFramesContain', 'AgxwRevokeApertureRangeLocked']
+                      'AgxwFramesContain', 'AgxwRevokeApertureRangeLocked',
+                      # Ruling 2: the busy owner.
+                      'AgxwApertureOperationLocked', 'AgxwApertureOwnerBusyLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',

@@ -11,7 +11,7 @@ Cross-cutting fact: every non-success inside DxgkDdiBuildPagingBuffer becomes ST
 ## The three refusals known from reading, and boot 166
 
 - **Boot 166, MAP_APERTURE_SEGMENT refused with 0xC0000184 after unmaps: bug, fixed in 6e9458b (map) and 4ef64ad (unmap).** 651cd1b only added diagnostics. Held by integration/j813-paging-model cases c1 (boot 166's shape) and c2 (3000 random legal steps).
-- **Owner busy** (MAP detail 200, live-overlap 202, UNMAP 211; AgxwStandardBackingMutationReadyLocked): **open**. One sub-case is **bug, fixed in 9708e45**: an exact replay of a live map whose owner is busy (case c4). The general cases c3 and c6 still FAIL. The audit's item 2 is how a quarantined primary reaches it: a quarantined write set keeps its references for the boot, so the next unmap or map of that primary bugchecks.
+- **Owner busy** (MAP detail 200, live-overlap 202, UNMAP 211; AgxwStandardBackingMutationReadyLocked): **fixed** (ruling 2): a bounded wait outside DeviceLock (11 s, the firmware's job timeout), then the adapter stops taking GPU work and the request completes; cases c3, c3b, c6, c6b. The history of this item follows. One sub-case is **bug, fixed in 9708e45**: an exact replay of a live map whose owner is busy (case c4). The general cases c3 and c6 still FAIL. The audit's item 2 is how a quarantined primary reaches it: a quarantined write set keeps its references for the boot, so the next unmap or map of that primary bugchecks.
 - **Display holding** (UNMAP detail 212): **open** (case c7 FAIL; audit item 7).
 - **A quarantined surface's unmap**: **open**; this is the owner-busy path above (audit item 2).
 

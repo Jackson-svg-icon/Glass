@@ -3859,6 +3859,11 @@ typedef struct _AGXW_ADAPTER {
      * unmap never allocates), and the number of leaves revoked. */
     uint64_t *ApertureRevokeFrames;
     volatile LONG PagingRevokedLeaves;
+    /* Ruling 2, appended: maps and unmaps that waited for a busy owner, and
+     * those whose owner did not clear within the bound (the adapter then
+     * stops taking GPU work). */
+    volatile LONG PagingOwnerWaits;
+    volatile LONG PagingOwnerWaitTimeouts;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:

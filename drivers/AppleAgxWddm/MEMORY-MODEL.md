@@ -46,10 +46,9 @@ Design decision 5 (2026-11-21). This states what `km/AppleAgxWddmPaging.c`, the 
   - Every non-success inside BuildPagingBuffer becomes STATUS_GRAPHICS_ALLOCATION_BUSY (Paging.c:4880), on which dxgmms2 bugchecks.
   - Fixed and holding: boot 166's shape, a map after unmaps (c1 PASS); 3,000 random legal maps, unmaps and replays (c2 PASS, snapshot equal to VidMm's view after every step).
   - Refused, each a Windows crash:
-    - a map of an allocation our bookkeeping calls busy (c3, detail 200);
+    - (fixed, ruling 2: a map or unmap of a busy owner waits at PASSIVE outside DeviceLock, at most 11 s, the firmware's own job timeout (compute install 1 s + dispatch 10 s, core/agxw_g17_compute.h; a later render generation 10 s), re-running the request after each 10 ms wait; if the owner has not cleared, the adapter stops taking GPU work (PagingPoisoned), an unmap revokes its range, and the request completes; c3, c3b, c6, c6b PASS);
     - (fixed in the commit after 909dca9: an exact replay of a live map whose owner is busy is now answered before any owner is asked; c4 PASS);
     - the 4,097th live mapping, because the ledger is full (c5, detail 206);
-    - an unmap of a busy owner's range (c6, detail 211);
     - an unmap while the display holds the range (c7, detail 212);
     - an unmap that cuts a 16 KiB table page (c8, detail 213).
   - Operation codes the dispatcher does not handle answer the same fatal status (c9 NOTE lines). Whether Windows sends any of them to this driver is in `REFUSALS-FATAL.md`.

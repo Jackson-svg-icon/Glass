@@ -18,6 +18,7 @@
 
 #include "AppleAgxWddm.h"
 #include "agxw_g17_boot.h"
+#include "agxw_g17_compute.h"
 
 struct agxw_paging_dma_token {
     uint32_t magic;
@@ -2420,8 +2421,11 @@ static NTSTATUS AgxwApertureRefuse(PAGXW_ADAPTER Adapter, ULONG Detail, NTSTATUS
     return Status;
 }
 
+/* OwnerForced (ruling 2): the busy owner did not clear within the bound and
+ * the adapter has stopped taking GPU work; the owner is no longer asked. */
 static NTSTATUS AgxwMapApertureSegment(
-    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
+    BOOLEAN OwnerForced)
 {
     const SIZE_T offset = Args->MapApertureSegment.OffsetInPages;
     const SIZE_T pages = Args->MapApertureSegment.NumberOfPages;
@@ -2478,7 +2482,9 @@ static NTSTATUS AgxwMapApertureSegment(
                                   STATUS_INVALID_DEVICE_STATE, offset, pages,
                                   Args->MapApertureSegment.hAllocation, overlap);
     }
-    ownership = AgxwStandardBackingMutationReadyLocked(Adapter, Args->MapApertureSegment.hAllocation);
+    ownership = OwnerForced ? STATUS_SUCCESS
+                            : AgxwStandardBackingMutationReadyLocked(
+                                  Adapter, Args->MapApertureSegment.hAllocation);
     if (!NT_SUCCESS(ownership))
         return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_BUSY, ownership, offset,
                                   pages, Args->MapApertureSegment.hAllocation, NULL);
@@ -2495,7 +2501,9 @@ static NTSTATUS AgxwMapApertureSegment(
                 current->NumberOfPages)) {
             continue;
         }
-        ownership = AgxwStandardBackingMutationReadyLocked(Adapter, current->Allocation);
+        ownership = OwnerForced ? STATUS_SUCCESS
+                                : AgxwStandardBackingMutationReadyLocked(
+                                      Adapter, current->Allocation);
         if (!NT_SUCCESS(ownership))
             return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_LIVE_BUSY, ownership,
                                       offset, pages, Args->MapApertureSegment.hAllocation,
@@ -2729,7 +2737,8 @@ static ULONG AgxwRevokeApertureRangeLocked(
 }
 
 static NTSTATUS AgxwUnmapApertureSegment(
-    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
+    BOOLEAN OwnerForced)
 {
     const SIZE_T offset = Args->UnmapApertureSegment.OffsetInPages;
     const SIZE_T pages = Args->UnmapApertureSegment.NumberOfPages;
@@ -2801,7 +2810,9 @@ static NTSTATUS AgxwUnmapApertureSegment(
                 mapping->NumberOfPages)) {
             continue;
         }
-        status = AgxwStandardBackingMutationReadyLocked(Adapter, mapping->Allocation);
+        status = OwnerForced ? STATUS_SUCCESS
+                             : AgxwStandardBackingMutationReadyLocked(
+                                   Adapter, mapping->Allocation);
         if (!NT_SUCCESS(status))
             return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY, status,
                                       offset, pages, Args->UnmapApertureSegment.hAllocation,
@@ -2846,6 +2857,43 @@ static NTSTATUS AgxwUnmapApertureSegment(
     (VOID)AgxwRevokeApertureRangeLocked(Adapter, offset, pages);
     AgxwApertureSnapshotUnmapLocked(Adapter, offset, pages);
     return STATUS_SUCCESS;
+}
+
+/* Ruling 2: the bound on waiting for a busy owner is the firmware's own job
+ * timeout, the longest a job may run before the driver's service faults it:
+ * a compute job's install (AGXW_G17_COMPUTE_INSTALL_BUDGET_MS, 1 s) and then
+ * its dispatch (AGXW_G17_COMPUTE_DISPATCH_BUDGET_MS, 10 s), each from its
+ * doorbell (core/agxw_g17_compute.h); a render generation after the boot's
+ * first has 10 s from publication (core/agxw_g17_job.c NEXT_WAIT_US). Polled
+ * every 10 ms, outside DeviceLock. */
+#define AGXW_PAGING_OWNER_WAIT_MS 11000u
+#define AGXW_PAGING_OWNER_POLL_MS 10u
+C_ASSERT(AGXW_PAGING_OWNER_WAIT_MS ==
+         AGXW_G17_COMPUTE_INSTALL_BUDGET_MS +
+             AGXW_G17_COMPUTE_DISPATCH_BUDGET_MS);
+
+static NTSTATUS AgxwApertureOperationLocked(
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
+    BOOLEAN OwnerForced)
+{
+    return Args->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT
+               ? AgxwMapApertureSegment(Adapter, Args, OwnerForced)
+               : AgxwUnmapApertureSegment(Adapter, Args, OwnerForced);
+}
+
+/* The map or unmap was refused only because an owner is busy. */
+static BOOLEAN AgxwApertureOwnerBusyLocked(
+    PAGXW_ADAPTER Adapter, NTSTATUS Status)
+{
+    LONG detail =
+        InterlockedCompareExchange(&Adapter->PagingFailureDetail, 0, 0);
+
+    return Status == STATUS_DEVICE_BUSY &&
+                   (detail == (LONG)AGXW_APERTURE_DETAIL_MAP_BUSY ||
+                    detail == (LONG)AGXW_APERTURE_DETAIL_MAP_LIVE_BUSY ||
+                    detail == (LONG)AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY)
+               ? TRUE
+               : FALSE;
 }
 
 static BOOLEAN AgxwNormalizeDxgkPteLocked(
@@ -5558,10 +5606,48 @@ NTSTATUS AgxwBuildPagingBuffer(
 
     switch (pBuildPagingBuffer->Operation) {
     case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
-        status = AgxwMapApertureSegment(adapter, pBuildPagingBuffer);
-        break;
     case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
-        status = AgxwUnmapApertureSegment(adapter, pBuildPagingBuffer);
+        status = AgxwApertureOperationLocked(
+            adapter, pBuildPagingBuffer, FALSE);
+        if (AgxwApertureOwnerBusyLocked(adapter, status)) {
+            /* Ruling 2: a busy owner is waited for, at PASSIVE and outside
+             * DeviceLock, bounded by the firmware's own job timeout; after
+             * each wait the whole request is re-run from its arguments, so
+             * nothing decided before the unlock is kept. */
+            const ULONGLONG deadline =
+                KeQueryInterruptTime() +
+                (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
+            LARGE_INTEGER interval;
+
+            interval.QuadPart = -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
+            (VOID)InterlockedIncrement(&adapter->PagingOwnerWaits);
+            do {
+                AgxwPagingUnlock(adapter);
+                paging_lock_held = FALSE;
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+                AgxwPagingLock(adapter);
+                paging_lock_held = TRUE;
+                if (!AgxwPagingAdapterReady(adapter)) {
+                    status = STATUS_DEVICE_NOT_READY;
+                    break;
+                }
+                status = AgxwApertureOperationLocked(
+                    adapter, pBuildPagingBuffer, FALSE);
+            } while (AgxwApertureOwnerBusyLocked(adapter, status) &&
+                     KeQueryInterruptTime() < deadline);
+            if (AgxwApertureOwnerBusyLocked(adapter, status)) {
+                /* The owner did not clear (a quarantined primary keeps its
+                 * references for the boot). The adapter stops taking GPU
+                 * work: every later submit is refused (PagingPoisoned). Then
+                 * the request completes without asking the owner; an unmap
+                 * revokes its range first (rule A). A job that then faults is
+                 * acceptable; a refusal is a bugcheck. */
+                (VOID)InterlockedExchange(&adapter->PagingPoisoned, 1);
+                (VOID)InterlockedIncrement(&adapter->PagingOwnerWaitTimeouts);
+                status = AgxwApertureOperationLocked(
+                    adapter, pBuildPagingBuffer, TRUE);
+            }
+        }
         break;
     case DXGK_OPERATION_UPDATE_PAGE_TABLE:
         status = AgxwUpdatePageTable(
