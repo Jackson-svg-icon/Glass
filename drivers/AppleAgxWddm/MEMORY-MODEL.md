@@ -56,9 +56,17 @@ UNMAP's page-table cut (213) was listed by mistake: ruling 5 fixed it. Since par
     - the request succeeds;
     - the entries it touches are written invalid in the twin and in VidMm's page where a twin can be prepared. This is the drop's own invalidation (`AgxwUpdatePageTableInvalidateLocked`), one to one at a directory level, so a later VIRTUAL op finds no leaf there;
     - it is counted by class (`PagingNotEstablished`, `PagingNotEstablishedLastDetail`), latched as the first-failure record if none is, and journalled (rule C detail 35);
-    - a guarded process is marked. Otherwise (the system process, a system-flagged or unknown process) the GPU goes off.
+    - a guarded process is marked;
+    - the paging process (hProcess NULL, or a system-flagged process) stops there, counted in `PagingSystemNotEstablished`, with no GPU off. This is the coordinator's ruling 1. The VIRTUAL op plans from the allocation's own ledger, so a missing paging-process leaf costs nothing until content is at stake. The one other reader of those leaves, COPY_PAGE_TABLE_ENTRIES, takes the GPU off itself when a range finds no twin after such a hole (`PagingCopyHoleGpuOffs`, a subset of `PagingGpuOffs`);
+    - a process that is gone (our bookkeeping broken) takes the GPU off.
 
-    Kept as refusals, because the code shows them impossible or they are the one stop: HEADER, PROCESS, FLAGS and 64K_LEVEL; the level-2 root preflight; 197; DEVICE_NOT_READY; and the shadow-writer retry. Cases p8_system_va_one_exit, p8_directory_refusal_one_exit and c14c's second half (a system-process PARTIAL_LIVE, part 5's C68, which was kept fatal there).
+    The GPU walks no system process's tables. [Placeholder: the SetRoot worker completes this sentence in its own commit, naming the refusal that holds it (in codex/j813-178-setroot), with the operator opt-out AgxwG17ReserveVa=0 and its answer.]
+
+    Kept as refusals, because the code shows them impossible or they are the one stop: HEADER, PROCESS, FLAGS and 64K_LEVEL; the level-2 root preflight; 197; DEVICE_NOT_READY; and the shadow-writer retry. Cases:
+    - p8_system_va_one_exit and p8_system_flagged_one_exit;
+    - p8_directory_refusal_one_exit;
+    - p8_copy_after_paging_hole;
+    - c14c's second half: a system-process PARTIAL_LIVE, part 5's C68, which was kept fatal there.
   - There are exactly two classes and no third: A, a device we cut off by removing its translation (the GPU through the twins, the display through its DART); B, our own code, which must leave.
   - The holders the refusal audit found, classified. Class A: a standard primary's StandardGpuActive and SubmissionReferenceCount (accepted GPU work, a quarantined write set's references); its ReadMappingReferenceCount (an identity hold for a cached VM epoch, which "must not block paging", core/agxw_queue.h); the ledger's DisplayReferenceCount (scan-out through the display's DART); the GPU references that hold a TRANSFER, VIRTUAL_TRANSFER or VIRTUAL_FILL and the shadow-writer gate an UPDATE waits on (the GPU retaining a fallback leaf). Class B: the primary's CPU writers (PrimaryCpuWriteActive; AgxwStandardCddLocked, AgxwPrimaryCpuBeginLocked to End), the display's copy into fallback backing (AgxwResyncDisplayFallbackBacking), the CDD and virtual-transfer span mappings, the CPU copy of a TRANSFER, the page-table transaction: each runs inside one DeviceLock critical section with no wait, so an unmap, holding that lock, never meets one in flight, and the primary's writers also honour the revoked mark. Not holders: DestroyPending and PrimaryCpuWriteFailed (states of an allocation, not references to its pages).
   - COPY_PAGE_TABLE_ENTRIES writes our twin, not VidMm's canonical page. This is the honest limit of the operation for this driver:
@@ -113,6 +121,7 @@ Accepted for boot 178. Each one must be closed, or ruled again, before boot 2.
 - **A rebuild keeps an aperture frame that is "mapped now", not "mapped for this allocation at this GPU address"** (part 6; the independent review's C2). This goes in before boot 2; it is cheap with today's bookkeeping (j813/work/one-tree/rules/PART6-REPORT.md).
   - The scenario is a leaf whose entry VidMm's page still holds after the revoke (rule A) zeroed it in the twin, whose physical page the system then reuses for another allocation (of the same or another process), and whose table VidMm then moves.
   - COPY's case of it is closed by the marks above.
+- **M2, the independent review's (COPY is a weaker second writer than UPDATE).** Beside it: record the paging process's not-established hole (its VA and level), so that a later COPY through it can name the table it could not find. Today it takes the GPU off without naming it (ruling 1, `PagingCopyHoleGpuOffs`).
   - Corrected in part 8: the paging process's case was wrongly left to this gate. There, the rebuilt leaf is not reached by the GPU but by a VIRTUAL op, which is a CPU write on boot 178's path. That write is closed now: a page whose frame is not all the op's own allocation's is not established, and no byte moves through it (part 8 (a), case p8_virtual_frame_of_another_allocation). What stays for boot 2 is the GPU's case, a client process's rebuilt leaf (a16, a16b, red).
 
 ## Not covered by these tests

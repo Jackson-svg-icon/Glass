@@ -982,6 +982,8 @@ static VOID AgxwWritePagingEvidenceKey(
                 Key, not_established[index],
                 (ULONG)InterlockedCompareExchange(&Adapter->PagingNotEstablished[index], 0, 0));
         AGXW_EVIDENCE_DWORD(L"AgxwP8UpdLastDetail", PagingNotEstablishedLastDetail);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8UpdPagingNoOff", PagingSystemNotEstablished);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8CopyHoleOffs", PagingCopyHoleGpuOffs);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtLeft", PagingVirtualOpsLeft);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNoLeaf", PagingVirtualNoLeaf);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNotOwned", PagingVirtualNotOwned);

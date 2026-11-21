@@ -6163,10 +6163,15 @@ static ULONG AgxwNotEstablishedClass(LONG Detail)
  * leaf there and takes the backing path; the refusal is counted by its
  * class (PagingNotEstablished, PagingNotEstablishedLastDetail), latched as
  * the first-failure record if none is, and journalled (rule C detail 35);
- * and the process that owns the tables is marked. With nobody to mark (the
- * system process, a system-flagged or unknown process), the adapter goes
- * dead by the confirmed-off path; an off not confirmed is the one stop left
- * (197). Kept as refusals, because the code shows them impossible or they
+ * and the process that owns the tables is marked. The paging process (the
+ * system process, hProcess NULL, or a system-flagged one) stops there,
+ * counted in PagingSystemNotEstablished, with no GPU off (the coordinator's
+ * ruling 1): the GPU walks no system process's tables, the VIRTUAL op plans
+ * from the allocation's own ledger (rows T3-T8 decide when content is at
+ * stake), and the one other reader, COPY, takes the off itself when a range
+ * finds no twin after such a hole. A process that is gone (our bookkeeping
+ * broken) takes the adapter dead by the confirmed-off path; an off not
+ * confirmed is the one stop left (197). Kept as refusals, because the code shows them impossible or they
  * are that stop (FAILURE-MODES-178-paging.md U4): HEADER, PROCESS, FLAGS and
  * 64K_LEVEL; the level-2 root preflight (INVALID_DEVICE_STATE with no
  * detail); 197; a device not ready; the shadow-writer retry (DEVICE_BUSY).
@@ -6180,6 +6185,7 @@ static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
     BOOLEAN hardware_skipped = FALSE;
     BOOLEAN placed;
     BOOLEAN markable;
+    BOOLEAN paging;
     UINT flags;
     ULONG cls;
 
@@ -6198,6 +6204,8 @@ static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
     placed = NT_SUCCESS(AgxwUpdatePageTableInvalidateLocked(Adapter, Update, &hardware_skipped));
     (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, detail);
     markable = AgxwG17RenderGuardedProcessLocked(Adapter, Update->hProcess);
+    paging = !markable &&
+             (Update->hProcess == NULL || AgxwProcessHandleValid(Adapter, Update->hProcess));
     if (InterlockedCompareExchange(&Adapter->PagingFailureLatched, 0, 0) == 0) {
         AgxwCaptureUpdate(Adapter, Update, TRUE);
         (VOID)InterlockedExchange(&Adapter->PagingFailureStatus, (LONG)InternalStatus);
@@ -6215,7 +6223,7 @@ static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
         agxw_g17_ddi_drop_where(
             (uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel, flags,
             AGXW_RULE_C_DETAIL_UPDATE_NOT_ESTABLISHED,
-            cls | (placed ? 0x10u : 0u) | (markable ? 0x20u : 0u)),
+            cls | (placed ? 0x10u : 0u) | (markable ? 0x20u : 0u) | (paging ? 0x40u : 0u)),
         agxw_g17_ddi_drop_detail(
             (uint64_t)Update->FirstPteVirtualAddress, Update->NumPageTableEntries,
             Update->DriverProtection, Update->hAllocation != NULL, hardware_skipped,
@@ -6224,6 +6232,10 @@ static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
         (VOID)AgxwProcessNoteDroppedUpdateLocked(
             Adapter, Update->hProcess, (uint64_t)Update->FirstPteVirtualAddress, (ULONG)detail,
             (ULONG)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel, flags);
+        return STATUS_SUCCESS;
+    }
+    if (paging) {
+        (VOID)InterlockedIncrement(&Adapter->PagingSystemNotEstablished);
         return STATUS_SUCCESS;
     }
     return AgxwPagingGpuOffLocked(Adapter, (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE);
@@ -6966,6 +6978,21 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             source->TableUnit != destination->TableUnit ||
             source->TableLevel != destination->TableLevel) {
             AgxwCopyRangeSkippedLocked(Adapter, (uint64_t)r->DstPageTableAddress);
+            /* Part 8 (the coordinator's ruling 1): a range that finds no
+             * twin after the paging process's one exit wrote a hole in its
+             * tables may leave a client's table stale; COPY is the reader of
+             * those leaves that is not the VIRTUAL plan, so the GPU off is
+             * taken here, counted on its own. */
+            if ((source == NULL || destination == NULL) && AgxwUsesG17Backend(Adapter) &&
+                InterlockedCompareExchange(&Adapter->PagingSystemNotEstablished, 0, 0) != 0 &&
+                !AgxwPagingGpuDeadLocked(Adapter)) {
+                NTSTATUS off = AgxwPagingGpuOffLocked(
+                    Adapter, (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES);
+
+                if (!NT_SUCCESS(off))
+                    return off;
+                (VOID)InterlockedIncrement(&Adapter->PagingCopyHoleGpuOffs);
+            }
             continue;
         }
         if (source->TableUnit == 1u) {
