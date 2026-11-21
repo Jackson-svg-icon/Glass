@@ -423,13 +423,28 @@ uint64_t AgxwAllocationStampLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
     return allocation != NULL ? allocation->CreateGeneration : 0u;
 }
 
+/* Part 8 (the delta reader's M2): the allocation a driver handle resolves
+ * to, an open-allocation handle's allocation or the allocation itself. It
+ * reads through the handle (AgxwAllocationFromDriverHandle), so it is asked
+ * only of a handle its caller has just validated live: the MAP's own, which
+ * records the answer (AGXW_APERTURE_MAPPING.ResolvedAllocation) so that no
+ * later lookup reads the handle, whose open node CloseAllocation frees
+ * while the allocation lives on. DeviceLock held. */
+_Use_decl_annotations_
+HANDLE AgxwAllocationResolveLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
+{
+    return Allocation != NULL ? (HANDLE)AgxwAllocationFromDriverHandle(Allocation, Adapter) : NULL;
+}
+
 /* Part 8 (the coordinator's P2 addition): the stamp of the live allocation
  * whose handle value is Allocation, found in the adapter's own allocation
  * list (every allocation from CreateAllocation until its retire, deferred
  * destroys included), comparing values and reading only live list nodes:
  * the handle itself is never read through, so a destroyed allocation's
  * freed handle gives 0. An open-allocation handle is not in the list and
- * gives 0 too. DeviceLock held. */
+ * gives 0 too: a ledger entry is looked up by the allocation its MAP's
+ * handle resolved to (M2, ResolvedAllocation), never by an open handle.
+ * DeviceLock held. */
 _Use_decl_annotations_
 uint64_t AgxwAllocationStampByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {

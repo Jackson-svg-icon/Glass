@@ -2897,13 +2897,16 @@ static BOOLEAN AgxwMappingIsAllocationLocked(
  * looked up by value in the live allocation list, so a dead allocation's
  * freed handle is never read), and NULL for an allocationless entry or a
  * dead allocation's, whose handle may name a new allocation at a recycled
- * address. */
+ * address. The delta reader's M2: the allocation is the one the MAP's
+ * handle resolved to (ResolvedAllocation), so an entry MAPped with an
+ * open-allocation handle is its allocation's, live while that allocation
+ * is, and its owner checks ask that allocation, never the open node. */
 static HANDLE AgxwMappingLiveOwnerLocked(PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping)
 {
-    if (Mapping->Allocation == NULL || Mapping->AllocationStamp == 0u ||
-        AgxwAllocationStampByLookupLocked(Adapter, Mapping->Allocation) != Mapping->AllocationStamp)
+    if (Mapping->ResolvedAllocation == NULL || Mapping->AllocationStamp == 0u ||
+        AgxwAllocationStampByLookupLocked(Adapter, Mapping->ResolvedAllocation) != Mapping->AllocationStamp)
         return NULL;
-    return Mapping->Allocation;
+    return Mapping->ResolvedAllocation;
 }
 
 static void AgxwApertureLedgerRead(void *Context, uint32_t Index,
@@ -3231,6 +3234,8 @@ static NTSTATUS AgxwMapApertureSegment(
     overlap->Generation = Adapter->ApertureMappingGeneration;
     overlap->Device = Args->MapApertureSegment.hDevice;
     overlap->Allocation = Args->MapApertureSegment.hAllocation;
+    /* M2: the MAP's own handle, validated live above, read through only here. */
+    overlap->ResolvedAllocation = AgxwAllocationResolveLocked(Adapter, Args->MapApertureSegment.hAllocation);
     overlap->AllocationStamp = AgxwAllocationStampLocked(Adapter, Args->MapApertureSegment.hAllocation);
     /* N3: the device is the MAP's own, validated live above. */
     overlap->OwnerProcess = Args->MapApertureSegment.hDevice != NULL
@@ -3766,9 +3771,10 @@ static NTSTATUS AgxwApertureRequestOneLocked(
 /* Part 8 (N2; the coordinator's ruling): "A live entry whose allocation is
  * dead (its stamp names no live allocation) never blocks a MAP." Every such
  * entry over the MAP's range (its stamp nonzero and not the stamp its
- * handle's value names in the live allocation list,
- * AgxwAllocationStampByLookupLocked; allocationless entries and dummies are
- * never dead) is unmapped first by the UNMAP path itself, inside the same
+ * allocation's value names in the live allocation list,
+ * AgxwAllocationStampByLookupLocked; the allocation is the one its MAP's
+ * handle resolved to, ResolvedAllocation (M2); allocationless entries and
+ * dummies are never dead) is unmapped first by the UNMAP path itself, inside the same
  * request: one UNMAP per entry through AgxwApertureRequestOneLocked, naming
  * the entry's own range, device and allocation as recorded (P2 never reads
  * through them) and no dummy page, with that UNMAP's revoke, flush, waits,
@@ -3818,10 +3824,11 @@ static NTSTATUS AgxwApertureMapUnmapDeadLocked(
             if (!mapping->InUse || mapping->Dummy || mapping->AllocationStamp == 0u ||
                 !AgxwApertureRangesOverlap(offset, pages, mapping->OffsetInPages, mapping->NumberOfPages))
                 continue;
-            if (AgxwAllocationStampByLookupLocked(Adapter, mapping->Allocation) != mapping->AllocationStamp) {
+            if (AgxwAllocationStampByLookupLocked(Adapter, mapping->ResolvedAllocation) !=
+                mapping->AllocationStamp) {
                 dead = mapping;
             } else if (AgxwAllocationDestroyPendingByLookupLocked(
-                           Adapter, mapping->Allocation, mapping->AllocationStamp)) {
+                           Adapter, mapping->ResolvedAllocation, mapping->AllocationStamp)) {
                 dead = mapping;
                 pending = TRUE;
             }

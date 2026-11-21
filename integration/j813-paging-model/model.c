@@ -188,6 +188,16 @@ uint64_t AgxwAllocationStampByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocat
     return i >= 0 ? model.stamp[i] : 0u;
 }
 
+/* Memory.c (M2): the allocation a live handle resolves to, read through it. */
+HANDLE AgxwAllocationResolveLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
+{
+    int i;
+    (void)Adapter;
+    model_touch(Allocation);
+    i = model_allocation_index(Allocation);
+    return i >= 0 ? model.allocation[i] : NULL;
+}
+
 uint64_t AgxwAllocationStampLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {
     int i;

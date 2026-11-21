@@ -617,6 +617,9 @@ typedef struct _AGXW_APERTURE_MAPPING {
     PHYSICAL_ADDRESS DummyPage;
     HANDLE Device;
     HANDLE Allocation;
+    /* Part 8 (M2): the allocation Allocation resolved to at MAP (an open
+     * handle's allocation; Allocation itself otherwise), looked up by value. */
+    HANDLE ResolvedAllocation;
     /* Part 8 (point 2(a)): the allocation's stamp at MAP, its CreateGeneration
      * (never reused, never 0). Every lookup that matches an entry to an
      * allocation requires it: the handle alone never matches again, since a
@@ -6030,6 +6033,9 @@ uint64_t AgxwAllocationStampLocked(
 uint64_t AgxwAllocationStampByLookupLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_opt_ HANDLE Allocation);
+/* DeviceLock must be held. Part 8 (M2): the allocation a live driver handle
+ * resolves to (an open handle's allocation), read through it; NULL if none. */
+HANDLE AgxwAllocationResolveLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Allocation);
 /* DeviceLock must be held. Part 8: TRUE when the live allocation whose
  * handle value is Allocation and whose CreateGeneration is Stamp, found in
  * the live allocation list by value, has been destroyed by Windows with its
