@@ -798,7 +798,15 @@ enum agxw_g17_ddi_reason {
      * journalled at counts 1, 2, 4, ... status 0, where = the cause
      * (enum agxw_display_cwrc_cause), detail = count << 32 | flip generation
      * [31:0]. */
-    AGXW_G17_REASON_STICKY_DROP = 51
+    AGXW_G17_REASON_STICKY_DROP = 51,
+    /* BUILD_PAGING: a new page-table twin could not be had because the twin
+     * reserve (4,096 records) is exhausted (rule B, B5/B28). Counted;
+     * journalled at counts 1, 2, 4, ... status 0, where = the requesting
+     * process's live twins [15:0] | the reserve's records in use [31:16]
+     * (each saturating); detail = count << 32 | the process id [31:0] (0
+     * for a request of no process). The adapter keeps the last one's
+     * process id and ordinal (AGXW_PAGING_EVIDENCE_TWINS). */
+    AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED = 52
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {

@@ -591,7 +591,12 @@ _Static_assert(sizeof(struct agxw_asc_boot_trace) == 112u,
  * backed by an MDL whose PFN array is the sole provenance for translating the
  * segment offset into a system physical address. The array is allocated once
  * at AddDevice, so BuildPagingBuffer never allocates from the paging path. */
-#define AGXW_APERTURE_MAPPING_CAPACITY 4096u
+/* Item 4 (the coordinator's ledger decision, 2026-11-21): one entry per page
+ * of the 1 GiB aperture (AGXW_APERTURE_SEGMENT_SIZE / 4 KiB), about 18 MiB
+ * allocated at adapter start: the entries are disjoint, non-empty intervals
+ * of aperture pages, so they can never outnumber it and the ledger cannot
+ * fill. Every walk is bounded by the entries in use (they are kept dense). */
+#define AGXW_APERTURE_MAPPING_CAPACITY 262144u
 #define AGXW_PAGE_TABLE_SHADOW_CAPACITY 4096u
 #define AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY \
     AGXW_PAGE_TABLE_SHADOW_CAPACITY
@@ -644,10 +649,23 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
     PHYSICAL_ADDRESS HardwarePhysicalAddress;
     uint64_t CanonicalPhysicalAddress;
     HANDLE OwnerProcess;
+    /* Rule B: the one process this twin is a root of (it equals
+     * OwnerProcess): set when SetRootPageTable or FLUSH_TLB bound it as a
+     * fresh empty root, or when a level-2 update published it as the
+     * process's root; never changed after; gone only when the twin is
+     * released at that process's DestroyProcess (no reclaim takes it). */
+    HANDLE RootOwner;
+    /* Rule A (revoke): what this twin's valid entries may name, recorded
+     * when they are written: one bit per hash of each 16 KiB frame
+     * (AgxwFrameBloomBit). Bits are only ever added. With LeafSummaryValid
+     * clear (a twin whose writes were not all recorded) it means nothing and
+     * every revoke scans the twin. */
+    uint64_t LeafFrameBloom;
     PVOID TwinRecord;
     BOOLEAN InUse;
     BOOLEAN BackingBound;
     BOOLEAN Prepared;
+    BOOLEAN LeafSummaryValid;
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
 /* Per-DMA-buffer paging-packet tracking (DeviceLock).
@@ -3841,6 +3859,46 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayWorkerBreakCountS1[
         AGXW_DISPLAY_WORKER_BREAK_ADAPTER_COUNT -
         AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT];
+    /* Rule A (ruling 1), appended: the revoke's scratch, one 16 KiB frame
+     * number per aperture page (allocated with the PFN snapshot, so an
+     * unmap never allocates), and the number of leaves revoked. */
+    uint64_t *ApertureRevokeFrames;
+    volatile LONG PagingRevokedLeaves;
+    /* Ruling 2, appended: maps and unmaps that waited for a busy owner, and
+     * those whose owner did not clear within the bound (the adapter then
+     * stops taking GPU work). */
+    volatile LONG PagingOwnerWaits;
+    volatile LONG PagingOwnerWaitTimeouts;
+    /* Ruling 3, appended: the display as a class-A user. The range an unmap
+     * revoked (no new flip may take it), the removal the flip worker is asked
+     * for and its state (0 pending, 1 switched and removed, 2 removed with
+     * the display path lost), the display path lost, and the unmaps that
+     * needed a removal. */
+    SIZE_T DisplayRevokeFirstPage;
+    SIZE_T DisplayRevokePages;
+    volatile LONG DisplayRevokeActive;
+    volatile LONG DisplayApertureRemovalRequested;
+    volatile LONG DisplayApertureRemovalState;
+    volatile LONG DisplayPathLost;
+    volatile LONG PagingDisplayRemovals;
+    /* The surface whose UnmapScanout failed during a removal (state 3), and
+     * its status: the unmap waiting on it failed closed. */
+    volatile LONG64 DisplayRemovalFailureSurface;
+    volatile LONG DisplayRemovalFailureStatus;
+    /* Item 4, appended: the longest walk of the aperture ledger (the entries
+     * in use + 2 at its longest). */
+    volatile LONG ApertureLedgerLongestWalk;
+    /* The twin reserve's diagnostics, appended (the reserve stays 4,096;
+     * PageTableTwinReserveInUse/HighWater/Exhaustions are the adapter's):
+     * the largest per-process high-water and that process's id, and the
+     * last exhaustion's process (id, ordinal, its live twins). Written
+     * under DeviceLock; read by the paging evidence part
+     * AGXW_PAGING_EVIDENCE_TWINS. */
+    volatile LONG PageTableTwinProcessHighWater;
+    volatile LONG PageTableTwinExhaustionProcessTwins;
+    LONG64 PageTableTwinProcessHighWaterPid;
+    LONG64 PageTableTwinExhaustionPid;
+    LONG64 PageTableTwinExhaustionOrdinal;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4192,8 +4250,13 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    the two S1 worker break reasons (appended; earlier offsets unchanged);
  * -> 0x5b9b8 for first-draw round 2's L2 counts (cwrc_not_scannable,
  *    l2_held_direct_cached, cwrc_direct_cached, appended to
- *    AgxwJ813SnapshotCopyV2 inside DisplaySnapshotV2). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5b9b8u,
+ *    AgxwJ813SnapshotCopyV2 inside DisplaySnapshotV2);
+ * -> 0x5ba08 for the paging rules' fields, appended after
+ *    DisplayWorkerBreakCountS1 (earlier offsets unchanged): the revoke's
+ *    scratch and count (ruling 1), the owner waits (ruling 2), the display
+ *    removal (ruling 3) and the ledger's longest walk (item 4);
+ * -> 0x5ba28 for the twin reserve's diagnostics (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba28u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4365,6 +4428,12 @@ typedef struct _AGXW_PROCESS {
     ULONG G17FirstDropOperation;
     ULONG G17FirstDropLevel;
     ULONG G17FirstDropFlags;
+    /* The twin reserve's diagnostics (the coordinator's decision of
+     * 2026-11-21: the reserve stays 4,096), DeviceLock: the live page-table
+     * twins this process owns and their high-water
+     * (AgxwPageTableTwinOwnerNoteLocked). */
+    ULONG PageTableTwins;
+    ULONG PageTableTwinHighWater;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
 struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
@@ -4488,6 +4557,8 @@ VOID AgxwVaDiagFlushIfDirty(
 #define AGXW_PAGING_EVIDENCE_SINGLE_PAGE 0x2
 #define AGXW_PAGING_EVIDENCE_SHADOW 0x4
 #define AGXW_PAGING_EVIDENCE_GROUPS 0x8
+/* The twin reserve: in use, high-waters, the last exhaustion's process. */
+#define AGXW_PAGING_EVIDENCE_TWINS 0x10
 VOID AgxwWritePagingEvidence(
     _In_ PAGXW_ADAPTER Adapter, _In_ ULONG What, _In_ BOOLEAN Flush);
 /* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md P1-P4): AgxwG17RefusalRecord
@@ -4691,6 +4762,9 @@ VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, UL
                                            BOOLEAN AllocationHeld, BOOLEAN RecordHeld,
                                            ULONGLONG GpuVa);
 VOID AgxwG17RenderJournalRawTablePage(PAGXW_ADAPTER Adapter, ULONG Where, ULONGLONG RawPhysical);
+/* The twin reserve exhausted (layout at AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED). */
+VOID AgxwG17RenderJournalTwinExhausted(PAGXW_ADAPTER Adapter, ULONG ProcessTwins, ULONG ReserveInUse,
+                                       ULONG64 ProcessId);
 /* Part 4: a sticky-cause flip dropped under R1 (flip worker, PASSIVE). */
 VOID AgxwG17RenderJournalStickyDrop(PAGXW_ADAPTER Adapter, ULONG Cause, ULONG64 Generation);
 /* L3: TRUE when Plan is a standard primary's plan (Memory.c's own test). */
@@ -5274,6 +5348,24 @@ BOOLEAN AgxwStandardSnapshotAccount(PAGXW_ADAPTER Adapter, BOOLEAN Held, BOOLEAN
     BOOLEAN FromSetAddress, uint64_t LockWaitUs, uint64_t CopyUs, SIZE_T Bytes,
     struct agxw_j813_snapshot_copy_v1 *Record, struct agxw_j813_refill_origin_v1 *Origin);
 NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+/* Ruling 2, DeviceLock held (AppleAgxWddmMemory.c): the kernel's own CPU
+ * writer of a standard primary's pages is in a write; the revoked mark that
+ * makes every such writer drop out at its next row, and its clearing when the
+ * allocation is mapped again. */
+BOOLEAN AgxwStandardBackingCpuUserLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+VOID AgxwStandardBackingRevokeCpuUsersLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+/* Ruling 3, the display as a class-A user of aperture pages
+ * (AppleAgxWddmDisplay.c). DeviceLock held: no new flip may take pages
+ * [FirstPage, FirstPage + Pages) until the revoke ends. PASSIVE, any lock:
+ * ask the flip worker to move scan-out off the range and remove the range
+ * from the display's translation; the state is 0 while pending, 1 done with
+ * the switch acknowledged, 2 done with the display path lost, 3 failed (an
+ * UnmapScanout failed: nothing released, the unmap must fail closed). */
+VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages);
+VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter);
+LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter);
 
 BOOLEAN AgxwReferenceDisplayAllocation(
     _In_ PAGXW_ADAPTER Adapter,
@@ -5491,14 +5583,48 @@ UINT AgxwPagingClassifySystemContextLocked(
 VOID AgxwReleasePageTableShadowsForProcessLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle);
+/* Rule B (MEMORY-MODEL.md): what a resolver caller writes the answer into.
+ * A TABLE answer (a parent entry; 16 KiB) is only ever a kernel-owned twin,
+ * never another process's root; a ROOT answer (SetRootPageTable, the
+ * FLUSH_TLB root) is a TABLE answer that is a root of exactly OwnerProcess;
+ * a LEAF answer is never a twin. */
+#define AGXW_RESOLVE_LEAF 1u
+#define AGXW_RESOLVE_TABLE 2u
+#define AGXW_RESOLVE_ROOT 3u
+/* Rule B outcomes, recorded like a dropped update (the process mark of
+ * AgxwProcessNoteDroppedUpdateLocked, PagingDroppedUpdates): beyond the
+ * agxw_paging_update_detail values and below 161. */
+#define AGXW_RULE_B_DETAIL_TABLE_ENTRY 25u  /* a directory entry written invalid */
+#define AGXW_RULE_B_DETAIL_ROOT_NO_TWIN 26u /* a root with no twin to be had */
+#define AGXW_RULE_B_OPERATION_SET_ROOT 63u  /* not a DXGK_OPERATION: SetRootPageTable */
+/* Rule A: a leaf naming an unmapped aperture page was revoked (ruling 1). */
+#define AGXW_RULE_A_DETAIL_REVOKED 27u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
- * through the live aperture MDL ledger. */
+ * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
+ * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */
 BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ CONST D3DGPU_PHYSICAL_ADDRESS *Address,
     SIZE_T Length,
     _In_opt_ HANDLE OwnerProcess,
+    ULONG Purpose,
     _Out_ uint64_t *PhysicalAddress);
+/* DeviceLock must be held. Rule B for the two root callers (SetRootPageTable
+ * and the FLUSH_TLB root) when the root has no twin: TRUE with a fresh empty
+ * twin bound and returned; FALSE when none can be had, and OwnerProcess's
+ * devices are then in error (never the adapter). */
+BOOLEAN AgxwRootWithoutTwinLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ CONST D3DGPU_PHYSICAL_ADDRESS *Address,
+    _In_opt_ HANDLE OwnerProcess,
+    ULONG Operation,
+    _Out_ uint64_t *PhysicalAddress);
+/* DeviceLock must be held. Rule B: TRUE when HardwarePhysical is a live
+ * twin owned by exactly OwnerProcess and recorded as its root (RootOwner). */
+BOOLEAN AgxwRecordedRootTwinLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    uint64_t HardwarePhysical,
+    _In_ HANDLE OwnerProcess);
 /* DeviceLock must be held. Exact historical Segment-1 SetRoot identity only;
  * arbitrary unresolved aperture offsets are never accepted. */
 BOOLEAN AgxwResolveHistoricalPageTableRootLocked(

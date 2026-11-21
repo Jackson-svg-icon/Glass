@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The kernel memory model's tests (design decision 5): the REAL paging code of km/AppleAgxWddmPaging.c, copied
 unchanged from a tree, driven through sequences Windows' video memory manager can legally issue, against a
-stand-in for VidMm and for the rest of the kernel (shim.h, model.c). Rules and failure modes:
+stand-in for VidMm and for the rest of the kernel (shim.h, model.c); SetRootPageTable and the process mark come
+from km/AppleAgxWddmProcess.c the same way. Rules and failure modes:
 FAILURE-MODES.md; the model itself: drivers/AppleAgxWddm/MEMORY-MODEL.md.
 
   python3 -I integration/j813-paging-model/run.py --out NEW_FOLDER [--tree TREE]
@@ -36,11 +37,54 @@ FUNCTIONS = [
     'AgxwPagingOwnersValidLocked', 'AgxwApertureLedgerRead', 'AgxwApertureLedgerCopy', 'AgxwApertureLedgerKeep',
     'AgxwApertureLedgerRelease', 'AgxwApertureLedger', 'AgxwApertureRefuse', 'AgxwMapApertureSegment',
     'AgxwUnmapApertureSegment', 'AgxwPagingFailClosed', 'AgxwBuildPagingBuffer',
+    # Rule B (ruling 7): twin creation, the historical root, table entries, the FLUSH_TLB root.
+    'AgxwPageTableTwinReserveLocked', 'AgxwPageTableTransactionFaultInjected',
+    'AgxwPageTableTransactionFindPrepared', 'AgxwPageTableShadowLiveValid',
+    'AgxwPageTableTransactionPrepareNewLocked', 'AgxwPageTableTransactionPrepareShadowLocked',
+    'AgxwResolveHistoricalPageTableRootLocked', 'AgxwPagingRootAddressValid', 'AgxwDxgkPteConvert',
+    'AgxwNormalizeDxgkPteLocked', 'AgxwPrepareTableEntries', 'AgxwFlushTlb',
+    'AgxwReleasePageTableShadowsForProcessLocked', 'AgxwPageTableTransactionPrepareCpuShadowLocked',
+    # Ruling 8: the real UPDATE_PAGE_TABLE path, the drop path and the commit.
+    'AgxwAllocationlessDmaRunMappedLocked', 'AgxwCaptureEffectiveUpdateProtection', 'AgxwCaptureUpdate',
+    'AgxwGetLocalLeafDisposition', 'AgxwInspectProcessUscWindowsLocked', 'AgxwNoteEncodedGroupsLocked',
+    'AgxwNoteSinglePageApplyLocked', 'AgxwPageTableRootCommitLocked', 'AgxwPageTableRootPreflightLocked',
+    'AgxwPagingDmaTwinUpdateValidLocked', 'AgxwPrepareLeafEntries', 'AgxwPrepareLeafEntries64K',
+    'AgxwPrepareSinglePageLeafEntries', 'AgxwUpdateDroppableLocked', 'AgxwUpdateFlagsValue', 'AgxwUpdatePageTable',
+    'AgxwUpdatePageTableDropLocked', 'AgxwUpdateRefuse', 'AgxwValidateAllocationRange',
+]
+# Copied when the tree has them (rule B's functions are absent before it): the cases that need them
+# then report FAIL, so the same cases run against an older tree (--tree).
+OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked', 'AgxwPageTableTwinEmptyLocked',
+                      'AgxwRecordedRootTwinLocked', 'AgxwRootWithoutTwinLocked',
+                      'AgxwNoteTableEntriesInvalidatedLocked',
+                      # Rule A (ruling 1): the revoke and its frame summary.
+                      'AgxwUatEntryFrame', 'AgxwFrameBloomBit', 'AgxwTwinFrameBloom', 'AgxwFramesSortUnique',
+                      'AgxwFramesContain', 'AgxwRevokeApertureRangeLocked',
+                      # Ruling 2: the busy owner.
+                      'AgxwApertureOperationLocked', 'AgxwApertureOwnerBusyLocked', 'AgxwApertureOwnerReadyLocked',
+                      'AgxwApertureCpuUsersRemainLocked',
+                      # Ruling 3: the display's hold; the waits of both.
+                      'AgxwApertureDisplayHeldLocked', 'AgxwApertureRequestLocked',
+                      # Item 4: the dense ledger.
+                      'AgxwApertureLedgerCompactLocked',
+                      # The reserve's diagnostics.
+                      'AgxwPageTableTwinOwnerNoteLocked', 'AgxwPageTableTwinExhaustedLocked']
+# The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
+PROCESS_FUNCTIONS = [
+    'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
+    'AgxwProcessHandleValid', 'AgxwProcessNoteDroppedUpdateLocked', 'AgxwProcessDroppedUpdatesLocked',
+    'AgxwRootAddressValid', 'AgxwPoisonPaging', 'AgxwSetRootTrace64', 'AgxwSetRootTraceEntry',
+    'AgxwSetRootTraceTerminal', 'AgxwSetRootFail', 'AgxwSetRootPageTable',
+    'AgxwG17RenderGuardedProcessLocked',
 ]
 # Constants and the two ledger types copied from km/AppleAgxWddm.h.
 HEADER_DEFINES = ['AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
                   'AGXW_PAGE_TABLE_SHADOW_CAPACITY', 'AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY',
-                  'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE']
+                  'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
+                  'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',
+                  'AGXW_RESOLVE_TABLE', 'AGXW_RESOLVE_ROOT', 'AGXW_RULE_B_DETAIL_TABLE_ENTRY', 'AGXW_RULE_B_DETAIL_ROOT_NO_TWIN',
+                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
+                  'AGXW_PAGING_EVIDENCE_SHADOW', 'AGXW_PAGING_EVIDENCE_GROUPS', 'AGXW_PAGING_EVIDENCE_TWINS']
 HEADER_TYPES = ['AGXW_APERTURE_MAPPING', 'AGXW_PAGE_TABLE_SHADOW']
 
 
@@ -49,9 +93,10 @@ def sha(b):
 
 
 def function(text, name):
-    """The whole definition of `name` at file scope (its comment block not included)."""
+    """The whole definition of `name` at file scope (its comment block not included); the return type may
+    stand on a line of its own."""
     m = None
-    for m2 in re.finditer(r'(?m)^(?:_Use_decl_annotations_\n)?(?:static\s+)?[A-Za-z_][\w \t\*]*\b' + name +
+    for m2 in re.finditer(r'(?m)^(?:_Use_decl_annotations_\n)?(?:static\s+)?[A-Za-z_][\w \t\*]*\n?\b' + name +
                           r'\s*\(', text):
         brace, semi = text.find('{', m2.end()), text.find(';', m2.end())
         if brace >= 0 and (semi < 0 or brace < semi):
@@ -102,6 +147,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     d = tree / 'drivers/AppleAgxWddm'
     paging = (d / 'km/AppleAgxWddmPaging.c').read_text()
+    process = (d / 'km/AppleAgxWddmProcess.c').read_text()
     header = (d / 'km/AppleAgxWddm.h').read_text()
 
     types = ['/* GENERATED by run.py from km/AppleAgxWddm.h; do not edit. */']
@@ -114,22 +160,35 @@ def main():
     end = paging.index('} AGXW_PAGE_TABLE_TRANSACTION, *PAGXW_PAGE_TABLE_TRANSACTION;')
     end = paging.index('\n', end) + 1
     private = re.sub(r'(?m)^#define[ \t]+\w+(?:.*\\\n)*.*$', '', paging[start:end])
-    fns = [function(paging, n) for n in FUNCTIONS]
-    gen = ['/* GENERATED by run.py: the real code of km/AppleAgxWddmPaging.c, copied unchanged. */',
+    # The UPDATE path's own types (ruling 8): its detail codes and the single-page record.
+    for open_, close in (('enum agxw_paging_update_detail {', '\n};'),
+                         ('typedef struct _AGXW_SINGLE_PAGE_APPLY {', '} AGXW_SINGLE_PAGE_APPLY;')):
+        if open_ in paging:
+            i = paging.index(open_)
+            private += '\n' + paging[i:paging.index(close, i) + len(close)] + '\n'
+    absent = [n for n in OPTIONAL_FUNCTIONS if not re.search(r'(?m)^[A-Za-z_][\w \t\*]*\b' + n + r'\s*\(', paging)]
+    fns = [function(paging, n) for n in FUNCTIONS + [n for n in OPTIONAL_FUNCTIONS if n not in absent]]
+    fns += [function(process, n) for n in PROCESS_FUNCTIONS]
+    gen = ['/* GENERATED by run.py: the real code of km/AppleAgxWddmPaging.c and km/AppleAgxWddmProcess.c, '
+           'copied unchanged. */',
            '#include "shim.h"']
-    gen += defines(paging)
+    gen += defines(paging) + defines(process)
     gen += [private, '#include "model.c"']
     gen += [prototype(f) for f in fns]
     gen += fns
+    # Which form of the CPU-shadow preparation the tree has (B-3 added InitialUpdate).
+    cpu_shadow = function(paging, 'AgxwPageTableTransactionPrepareCpuShadowLocked')
+    gen += ['#define HARNESS_CPU_SHADOW_INITIAL %d' % (1 if 'InitialUpdate' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
     gen += ['#include "cases.c"']
     (out / 'gen-paging.c').write_text('\n'.join(gen) + '\n')
 
     uat = tree / 'drivers/AppleAgxGpu/cores/agx-uat-core'
+    bo = tree / 'drivers/AppleAgxGpu/cores/agx-bo-backing-core'
     srcs = [out / 'gen-paging.c', d / 'core/agxw_paging.c', d / 'core/agxw_contract.c', d / 'core/agxw_backing_pool.c',
-            uat / 'agx_uat.c']
+            d / 'core/agxw_vm.c', d / 'core/agxw_profile.c', d / 'core/agxw_uat_backend.c', uat / 'agx_uat.c']
     cmd = ['/usr/bin/cc', '-std=c11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
            '-Wno-missing-braces', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
-           '-I', str(HERE), '-I', str(out), '-I', str(d / 'core'), '-I', str(uat),
+           '-I', str(HERE), '-I', str(out), '-I', str(d / 'core'), '-I', str(uat), '-I', str(bo),
            *map(str, srcs), '-o', str(out / 'paging-model')]
     b = subprocess.run(cmd, capture_output=True, text=True)
     (out / 'build.log').write_text(' '.join(cmd) + '\n' + b.stdout + b.stderr)
@@ -159,10 +218,11 @@ def main():
     except (OSError, subprocess.CalledProcessError):
         commit, dirty = None, None
     inputs = {str(p.relative_to(tree)) if p.is_relative_to(tree) else str(p): sha(p.read_bytes())
-              for p in [d / 'km/AppleAgxWddmPaging.c', d / 'km/AppleAgxWddm.h', *srcs[1:],
+              for p in [d / 'km/AppleAgxWddmPaging.c', d / 'km/AppleAgxWddmProcess.c', d / 'km/AppleAgxWddm.h', *srcs[1:],
                         HERE / 'shim.h', HERE / 'model.c', HERE / 'cases.c', Path(__file__).resolve()]}
     result = {'schema': 'j813-paging-model-v1', 'tree': str(tree), 'commit': commit, 'tree_dirty': dirty,
               'inputs': inputs, 'generated_sha256': sha((out / 'gen-paging.c').read_bytes()),
+              'absent_functions': absent,
               'exit_code': r.returncode, 'ran_to_end': 'PAGING-MODEL END' in r.stdout,
               'rules': rules, 'cases': cases}
     (out / 'result.json').write_text(json.dumps(result, indent=1, sort_keys=True) + '\n')

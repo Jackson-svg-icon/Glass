@@ -169,6 +169,11 @@ struct _AGXW_ALLOCATION {
     BOOLEAN PrimaryCpuWriteCompleted;
     BOOLEAN PrimaryCpuWriteFailed;
     BOOLEAN StandardGpuActive;
+    /* Ruling 2: set by a map or unmap that found this primary's owner busy;
+     * the kernel's CPU writers of its pages do not start, and drop out at
+     * their next row, while it is set. Cleared when the allocation is mapped
+     * again. */
+    volatile LONG BackingRevoked;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -2110,6 +2115,35 @@ NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Ha
         ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }
 
+/* Ruling 2 (a forced map or unmap): the busy terms above are the GPU as user
+ * (StandardGpuActive, SubmissionReferenceCount, and ReadMappingReferenceCount,
+ * which only keeps the allocation's identity for a cached VM epoch and "must
+ * not block paging", core/agxw_queue.h) and the kernel's own CPU writer
+ * (PrimaryCpuWriteActive). Only the GPU may be forced. Both CPU writers
+ * (AgxwStandardCddLocked; AgxwPrimaryCpuBeginLocked to AgxwPrimaryCpuEndLocked)
+ * set and clear the flag inside one DeviceLock critical section with no wait,
+ * so a map or unmap, holding that lock, finds it set only if a writer failed
+ * to clear it. */
+BOOLEAN AgxwStandardBackingCpuUserLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
+{
+    PAGXW_ALLOCATION a = AgxwAllocationFromDriverHandle(Handle, Adapter);
+    return AgxwStandardPrimary(a) && a->PrimaryCpuWriteActive ? TRUE : FALSE;
+}
+
+VOID AgxwStandardBackingRevokeCpuUsersLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
+{
+    PAGXW_ALLOCATION a = AgxwAllocationFromDriverHandle(Handle, Adapter);
+    if (AgxwStandardPrimary(a))
+        (VOID)InterlockedExchange(&a->BackingRevoked, 1);
+}
+
+VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
+{
+    PAGXW_ALLOCATION a = AgxwAllocationFromDriverHandle(Handle, Adapter);
+    if (AgxwStandardPrimary(a))
+        (VOID)InterlockedExchange(&a->BackingRevoked, 0);
+}
+
 static NTSTATUS AgxwMemoryPrimaryArenaReserve(
     PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation,
     SIZE_T LeafCount)
@@ -3660,7 +3694,7 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
      * in different mappings still resolves; only the redundant re-walking is
      * removed. */
     for (index = 0u;
-         index < Adapter->ApertureMappingCapacity && remaining != 0u;
+         index < Adapter->ApertureMappingCount && remaining != 0u;
          index++) {
         const AGXW_APERTURE_MAPPING *mapping =
             &Adapter->ApertureMappings[index];
@@ -8349,7 +8383,7 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
         SIZE_T span = 0u;
         ULONG index;
 
-        for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
+        for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
             PAGXW_APERTURE_MAPPING mapping =
                 &Adapter->ApertureMappings[index];
             AGXW_ALLOCATION *mapped_allocation;
@@ -8504,7 +8538,7 @@ static NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
      * span everything".  A duplicate base would make the primary's byte zero
      * ambiguous, so it fails closed exactly as before. */
     for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
+         mapping_index < Adapter->ApertureMappingCount;
          mapping_index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[mapping_index];
@@ -8556,7 +8590,7 @@ static NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
      * clipped page counts sum without double counting and reaching
      * required_pages proves complete tiling. */
     for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
+         mapping_index < Adapter->ApertureMappingCount;
          mapping_index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[mapping_index];
@@ -9179,7 +9213,7 @@ static NTSTATUS AgxwCddAllocationReadyAtOffsetLocked(
         return STATUS_INVALID_ADDRESS;
     }
     for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
+         mapping_index < Adapter->ApertureMappingCount;
          mapping_index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[mapping_index];
@@ -13160,6 +13194,9 @@ static NTSTATUS AgxwStandardCddLocked(PAGXW_ADAPTER Adapter,
                     (uint64_t)(Rects[i].right - Rects[i].left) * 4, Fill ? 1 : 2, &maps) != 0)
                 return STATUS_NOT_SUPPORTED;
     }
+    /* Ruling 2: never start a write on a revoked backing. */
+    if (InterlockedCompareExchange(&Destination->BackingRevoked, 0, 0) != 0)
+        return STATUS_CANCELLED;
     Destination->PrimaryCpuWriteActive = TRUE;
     if (full) status = Fill ? AgxwCddFillRowLocked(Adapter, Destination, dst, 0,
         (SIZE_T)(dp * Destination->Height / 4), Color) :
@@ -13171,6 +13208,11 @@ static NTSTATUS AgxwStandardCddLocked(PAGXW_ADAPTER Adapter,
             const RECT *r = &Rects[i];
             for (LONG y = r->top; y < r->bottom && NT_SUCCESS(status); y++) {
                 uint64_t off = (uint64_t)y * dp + (uint64_t)r->left * 4;
+                /* Ruling 2: a revoked backing ends the write at this row. */
+                if (InterlockedCompareExchange(&Destination->BackingRevoked, 0, 0) != 0) {
+                    status = STATUS_CANCELLED;
+                    break;
+                }
                 SIZE_T pixels = (SIZE_T)(r->right - r->left);
                 status = Fill ? AgxwCddFillRowLocked(Adapter, Destination, dst, off, pixels, Color) :
                     AgxwCddCopyRowLocked(Adapter, Source, src,
@@ -13456,6 +13498,7 @@ static NTSTATUS AgxwPrimaryCpuBeginLocked(PAGXW_ADAPTER Adapter,
 {
     if (!Adapter->G17PrimaryWriteContract || Allocation == NULL ||
         !AgxwPrimaryWriteAllocationValid(Allocation) ||
+        InterlockedCompareExchange(&Allocation->BackingRevoked, 0, 0) != 0 ||
         InterlockedCompareExchange(&Allocation->DestroyPending, 0, 0) != 0 ||
         InterlockedCompareExchange(&Allocation->SubmissionReferenceCount, 0, 0) != 0 ||
         InterlockedCompareExchange(&Allocation->ReadMappingReferenceCount, 0, 0) != 0 ||
@@ -13502,6 +13545,9 @@ static NTSTATUS AgxwPrimaryCpuRowLocked(PAGXW_ALLOCATION Allocation,
         Bytes > Allocation->Plan.allocation_size - Offset ||
         (!Fill && (Source == NULL || SourceVa == 0 || SourceVa > UINT64_MAX - Bytes)))
         return STATUS_INVALID_PARAMETER;
+    /* Ruling 2: a revoked backing ends the write at this row. */
+    if (InterlockedCompareExchange(&Allocation->BackingRevoked, 0, 0) != 0)
+        return STATUS_CANCELLED;
     while (done < Bytes) {
         uint64_t at = Offset + done;
         SIZE_T page = (SIZE_T)(at / NTASI_AGX_BO_UAT_PAGE_SIZE);
@@ -14599,7 +14645,7 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
                 Adapter->AperturePageCount - aperture_page)
             return STATUS_INVALID_PARAMETER;
         for (mapping_index = 0u;
-             mapping_index < Adapter->ApertureMappingCapacity;
+             mapping_index < Adapter->ApertureMappingCount;
              mapping_index++) {
             PAGXW_APERTURE_MAPPING mapping =
                 &Adapter->ApertureMappings[mapping_index];
@@ -14682,6 +14728,12 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
             if ((source_pa[0] &
                  (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u)
                 return STATUS_DATATYPE_MISALIGNMENT;
+            /* Ruling 3 (1): while an unmap of these pages is pending, no new
+             * flip may take them. */
+            if (InterlockedCompareExchange(&Adapter->DisplayRevokeActive, 0, 0) != 0 &&
+                aperture_page < Adapter->DisplayRevokeFirstPage + Adapter->DisplayRevokePages &&
+                Adapter->DisplayRevokeFirstPage < aperture_page + NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
+                return STATUS_DEVICE_BUSY;
             reference->PhysicalAddress = source_pa[0];
             reference->Generation = found_mapping->Generation;
             reference->AperturePage = aperture_page;
@@ -14702,7 +14754,7 @@ retain:
             ULONG mapping_index;
 
             for (mapping_index = 0u;
-                 mapping_index < Adapter->ApertureMappingCapacity;
+                 mapping_index < Adapter->ApertureMappingCount;
                  mapping_index++) {
                 PAGXW_APERTURE_MAPPING mapping =
                     &Adapter->ApertureMappings[mapping_index];
@@ -14782,7 +14834,7 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(
             ULONG mapping_index;
 
             for (mapping_index = 0u;
-                 mapping_index < Adapter->ApertureMappingCapacity;
+                 mapping_index < Adapter->ApertureMappingCount;
                  mapping_index++) {
                 PAGXW_APERTURE_MAPPING mapping =
                     &Adapter->ApertureMappings[mapping_index];

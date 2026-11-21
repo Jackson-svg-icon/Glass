@@ -808,6 +808,9 @@ VOID AgxwSetRootPageTable(
     uint64_t desired_root;
     uint64_t current_root;
     uint64_t resolved_root = 0u;
+    uint64_t published_root = 0u;
+    BOOLEAN empty_twin = FALSE;
+    BOOLEAN recorded_root = FALSE;
     UINT history_detail = AGXW_SET_ROOT_DETAIL_HISTORY_ABSENT;
     UINT context_detail = AGXW_SET_ROOT_DETAIL_CONTEXT_RESOLVE;
     UINT context_kind = AGXW_SET_ROOT_CONTEXT_NONE;
@@ -991,21 +994,37 @@ VOID AgxwSetRootPageTable(
             AGXW_SET_ROOT_DETAIL_DESIRED_GEOMETRY);
         return;
     }
+    /* Rule B: only a root twin of exactly this process answers (ROOT). */
     if (!AgxwResolveGpuPhysicalAddressLocked(
             adapter, &pSetPageTable->Address, (SIZE_T)AGXW_PAGE_SIZE,
-            (HANDLE)process, &resolved_root)) {
-        if (!AgxwResolveHistoricalPageTableRootLocked(
+            (HANDLE)process, AGXW_RESOLVE_ROOT, &resolved_root)) {
+        if (AgxwResolveHistoricalPageTableRootLocked(
                 adapter, &pSetPageTable->Address, (HANDLE)process,
                 desired_root, &resolved_root, &history_detail)) {
+            historical = TRUE;
+            (VOID)InterlockedExchange(
+                &adapter->SetRootHistoricalMatch, 1);
+        } else if (AgxwRootWithoutTwinLocked(
+                       adapter, &pSetPageTable->Address, (HANDLE)process,
+                       AGXW_RULE_B_OPERATION_SET_ROOT, &resolved_root)) {
+            /* Rule B: the root had no twin of this process. A fresh empty
+             * twin, taken for it and recorded as its root, is published
+             * below in place of the desired root: the GPU walks an empty
+             * table and faults, and VidMm's own UPDATE of that table later
+             * fills this very twin. */
+            empty_twin = TRUE;
+        } else {
+            /* Rule B: no own twin can be had (reserve exhausted, or the page
+             * already has a twin that is not this process's root). The
+             * process is marked, so its devices' submits are refused (a
+             * per-device error); nothing is published, no table changed,
+             * the adapter not poisoned. */
             AgxwProcessUnlock(adapter);
-            AgxwSetRootFail(
+            AgxwSetRootTraceTerminal(
                 adapter, AGXW_SET_ROOT_STAGE_RESOLVE_HISTORY,
-                history_detail);
+                AGXW_SET_ROOT_DETAIL_NO_TWIN_PROCESS_ERROR, FALSE, TRUE);
             return;
         }
-        historical = TRUE;
-        (VOID)InterlockedExchange(
-            &adapter->SetRootHistoricalMatch, 1);
     }
     AgxwSetRootTrace64(
         &adapter->SetRootResolvedLow, &adapter->SetRootResolvedHigh,
@@ -1019,16 +1038,32 @@ VOID AgxwSetRootPageTable(
             AGXW_SET_ROOT_DETAIL_RESOLVED_INVALID);
         return;
     }
-    if (resolved_root != desired_root) {
-        AgxwProcessUnlock(adapter);
-        AgxwSetRootFail(
-            adapter, AGXW_SET_ROOT_STAGE_DESIRED_MATCH,
-            AGXW_SET_ROOT_DETAIL_RESOLVED_MISMATCH);
-        return;
+    /* Rule B: a root twin other than the desired root is published only
+     * when it is recorded as exactly this process's root: the empty twin an
+     * earlier context or FLUSH_TLB bound for it, or a root it had before.
+     * Anything else fails closed: nothing published, this process's devices
+     * in error, never the adapter. */
+    if (!empty_twin && resolved_root != desired_root) {
+        if (!AgxwRecordedRootTwinLocked(
+                adapter, resolved_root, (HANDLE)process)) {
+            (VOID)AgxwProcessNoteDroppedUpdateLocked(
+                adapter, (HANDLE)process, 0u,
+                AGXW_RULE_B_DETAIL_ROOT_NO_TWIN,
+                AGXW_RULE_B_OPERATION_SET_ROOT, 2u, 0u);
+            (VOID)InterlockedIncrement(&adapter->PagingDroppedUpdates);
+            AgxwProcessUnlock(adapter);
+            AgxwSetRootTraceTerminal(
+                adapter, AGXW_SET_ROOT_STAGE_DESIRED_MATCH,
+                AGXW_SET_ROOT_DETAIL_RESOLVED_MISMATCH, FALSE, TRUE);
+            return;
+        }
+        recorded_root = TRUE;
     }
+    published_root =
+        (empty_twin || recorded_root) ? resolved_root : desired_root;
     if (g17) {
         NTSTATUS g17_status =
-            AgxwG17RenderSetRootLocked(adapter, vm_id, desired_root);
+            AgxwG17RenderSetRootLocked(adapter, vm_id, published_root);
 
         (VOID)InterlockedExchange(
             &adapter->SetRootPlatformStatus, (LONG)g17_status);
@@ -1042,14 +1077,16 @@ VOID AgxwSetRootPageTable(
         }
         AgxwSetRootTraceTerminal(
             adapter, AGXW_SET_ROOT_STAGE_SUCCESS,
-            historical ? AGXW_SET_ROOT_DETAIL_SUCCESS_HISTORY
-                       : AGXW_SET_ROOT_DETAIL_SUCCESS_LIVE,
+            empty_twin      ? AGXW_SET_ROOT_DETAIL_SUCCESS_EMPTY_TWIN
+            : recorded_root ? AGXW_SET_ROOT_DETAIL_SUCCESS_RECORDED_ROOT
+            : historical    ? AGXW_SET_ROOT_DETAIL_SUCCESS_HISTORY
+                            : AGXW_SET_ROOT_DETAIL_SUCCESS_LIVE,
             TRUE, FALSE);
         return;
     }
 
     result = agxw_uat_backend_context_set_root(
-        &adapter->UserUat, vm_id, desired_root,
+        &adapter->UserUat, vm_id, published_root,
         &platform_status);
     (VOID)InterlockedExchange(
         &adapter->SetRootBackendResult, (LONG)result);
@@ -1063,7 +1100,7 @@ VOID AgxwSetRootPageTable(
          * restore the temporary driver-owned root from first publication:
          * context_set_root has already freed that allocation by contract. */
         if (!NT_SUCCESS(mapper_status) &&
-            current_root != desired_root && context.root_owned == 0u) {
+            current_root != published_root && context.root_owned == 0u) {
             rollback_result = agxw_uat_backend_context_set_root(
                 &adapter->UserUat, vm_id, current_root,
                 &rollback_platform_status);
@@ -1093,7 +1130,9 @@ VOID AgxwSetRootPageTable(
     }
     AgxwSetRootTraceTerminal(
         adapter, AGXW_SET_ROOT_STAGE_SUCCESS,
-        historical ? AGXW_SET_ROOT_DETAIL_SUCCESS_HISTORY
-                   : AGXW_SET_ROOT_DETAIL_SUCCESS_LIVE,
+        empty_twin      ? AGXW_SET_ROOT_DETAIL_SUCCESS_EMPTY_TWIN
+        : recorded_root ? AGXW_SET_ROOT_DETAIL_SUCCESS_RECORDED_ROOT
+        : historical    ? AGXW_SET_ROOT_DETAIL_SUCCESS_HISTORY
+                        : AGXW_SET_ROOT_DETAIL_SUCCESS_LIVE,
         TRUE, FALSE);
 }

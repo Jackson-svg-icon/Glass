@@ -10,9 +10,42 @@
  * verdicts; "PAGING-MODEL END" last.
  */
 
+/* Rule B's purpose argument (ruling 7, 2026-11-21). Against a tree from
+ * before it (run.py --tree), the same cases call the old forms, and what
+ * needs a function that tree lacks reports FAIL. */
+#ifdef AGXW_RESOLVE_TABLE
+#define RULE_B_TREE 1
+#define RESOLVE(ad, len, purpose, pa) \
+    AgxwResolveGpuPhysicalAddressLocked(&A, (ad), (len), &proc, (purpose), (pa))
+#define PREPARE_TABLE(tx, up, staged, n, inv) \
+    AgxwPrepareTableEntries(&A, (tx), (up), FALSE, (staged), (n), (inv))
+#else
+#define RULE_B_TREE 0
+#define AGXW_RESOLVE_LEAF 1u
+#define AGXW_RESOLVE_TABLE 2u
+#define AGXW_RULE_B_DETAIL_TABLE_ENTRY 25u
+#define AGXW_RULE_B_DETAIL_ROOT_NO_TWIN 26u
+#define AGXW_SET_ROOT_DETAIL_SUCCESS_EMPTY_TWIN 37u
+#define AGXW_SET_ROOT_DETAIL_NO_TWIN_PROCESS_ERROR 38u
+#define RESOLVE(ad, len, purpose, pa) \
+    ((void)(purpose), AgxwResolveGpuPhysicalAddressLocked(&A, (ad), (len), &proc, (pa)))
+#define PREPARE_TABLE(tx, up, staged, n, inv) \
+    (*(inv) = 0u, AgxwPrepareTableEntries(&A, (tx), (up), FALSE, (staged), (n)))
+#endif
+/* The explicit root ownership record (the security review of c5fb2fd). */
+#ifdef AGXW_RESOLVE_ROOT
+#define RULE_B_OWNERSHIP 1
+#define ROOT_OWNER_IS(sh, p) ((sh)->RootOwner == (HANDLE)(p))
+#else
+#define RULE_B_OWNERSHIP 0
+#define ROOT_OWNER_IS(sh, p) 0
+#endif
+
 #define AP_PAGES ((SIZE_T)(AGXW_APERTURE_SEGMENT_SIZE / PAGE_SIZE))
 #define SHADOWS 16u
 #define DUMMY_PAGE 0x7f000000ll
+#define RESERVE 8u                       /* the twin reserve: 4,096 in the kernel */
+#define RESERVE_PA 0x50000000ll
 
 static AGXW_ADAPTER A;
 static AGXW_APERTURE_MAPPING ledger[AGXW_APERTURE_MAPPING_CAPACITY];
@@ -20,10 +53,14 @@ static PFN_NUMBER pfns[262144];
 static AGXW_PAGE_TABLE_SHADOW shadows[SHADOWS];
 static AGXW_PAGE_TABLE_TRANSACTION txstore;
 static AGXW_DEVICE dev;
-static AGXW_PROCESS proc;
+static AGXW_PROCESS proc;               /* process B where two take part */
+static AGXW_PROCESS procA;              /* process A */
 static uint8_t twin_mem[SHADOWS][16384] __attribute__((aligned(16384)));
+static AGXW_PAGE_TABLE_TWIN_RECORD reserve[RESERVE];
+static uint8_t reserve_mem[RESERVE][16384] __attribute__((aligned(16384)));
 static uint8_t dma[4096] __attribute__((aligned(4096)));
 static PFN_NUMBER win_pfn[262144];     /* VidMm's view: 0 = not mapped */
+static uint64_t revoke_frames[262144];  /* the revoke's scratch (allocated at start in the kernel) */
 static unsigned fails;
 static const char *rule_now, *case_now;
 
@@ -47,22 +84,39 @@ static void adapter_reset(void)
     memset(win_pfn, 0, sizeof(win_pfn));
     for (SIZE_T i = 0; i < AP_PAGES; i++)
         pfns[i] = AGXW_APERTURE_INVALID_PFN;
+    /* Old entries in every reserve record: a twin handed out empty must have
+     * been zeroed (B12). */
+    memset(reserve, 0, sizeof(reserve));
+    memset(reserve_mem, 0xab, sizeof(reserve_mem));
+    for (unsigned i = 0; i < RESERVE; i++) {
+        reserve[i].CpuAddress = reserve_mem[i];
+        reserve[i].PhysicalAddress.QuadPart = RESERVE_PA + (LONGLONG)i * 0x4000ll;
+        reserve[i].State = AGXW_PAGE_TABLE_TWIN_FREE;
+    }
+    memset(&dev, 0, sizeof(dev));
+    memset(&proc, 0, sizeof(proc));
+    memset(&procA, 0, sizeof(procA));
     A.Started = TRUE;
     A.HardwarePrepared = TRUE;
     A.Uat = &A;
     A.ApertureSegmentSize = (SIZE_T)AGXW_APERTURE_SEGMENT_SIZE;
     A.AperturePageCount = AP_PAGES;
     A.AperturePagePfns = pfns;
+    A.ApertureRevokeFrames = revoke_frames;
     A.ApertureMappings = ledger;
     A.ApertureMappingCapacity = AGXW_APERTURE_MAPPING_CAPACITY;
     A.PageTableShadows = shadows;
     A.PageTableShadowCapacity = SHADOWS;
     A.PageTableTransactionStorage = &txstore;
     A.PageTableTransactionStorageSize = sizeof(txstore);
+    A.PageTableTwinReserveRecords = reserve;
+    A.PageTableTwinReserveCapacity = RESERVE;
     dev.Magic = AGXW_DEVICE_MAGIC;
     dev.Adapter = &A;
     proc.Magic = AGXW_PROCESS_MAGIC;
     proc.Adapter = &A;
+    procA.Magic = AGXW_PROCESS_MAGIC;
+    procA.Adapter = &A;
 }
 
 static void begin(const char *rule, const char *name)
@@ -99,6 +153,8 @@ static int legal_answer(NTSTATUS s)
 {
     return s == STATUS_SUCCESS || s == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 }
+
+static PAGXW_PAGE_TABLE_SHADOW bind_twin(unsigned slot, SIZE_T first, PFN_NUMBER pfn0, NTSTATUS *map_status);
 
 static NTSTATUS vidmm_map(HANDLE device, HANDLE alloc, SIZE_T off, SIZE_T pages, SIZE_T first_page,
                           const PFN_NUMBER *explicit_pfns)
@@ -241,6 +297,22 @@ static void c_map_owner_busy(void)
     s = vidmm_map(&dev, x, 0, 4, 0, NULL);
     CHECK(legal_answer(s), "a map of an allocation our bookkeeping calls busy is not refused (0x%08x, detail %ld)",
           s, (long)A.PagingFailureDetail);
+    /* Ruling 2: the owner never clears. The bound is the firmware's own job
+     * timeout, 11 s (compute install 1 s + dispatch 10 s). */
+    CHECK(model.time >= 110000000ull && model.time <= 111000000ull && model.delay_with_lock == 0u &&
+          A.PagingPoisoned == 1 && win_pfn[0] != 0,
+          "it waits outside the lock for the bound (%llu ms), then the adapter stops taking GPU work and the map "
+          "completes (poisoned %ld, mapped %d)", (unsigned long long)(model.time / 10000u),
+          (long)A.PagingPoisoned, win_pfn[0] != 0);
+
+    begin("C", "c3b_map_owner_clears");
+    model_add_allocation(x);
+    model_set_busy(x, TRUE);
+    model.busy_clear_after = 3u;                 /* the GPU job retires after three waits */
+    s = vidmm_map(&dev, x, 0, 4, 0, NULL);
+    CHECK(s == STATUS_SUCCESS && model.delays == 3u && model.delay_with_lock == 0u && A.PagingPoisoned == 0,
+          "a busy owner that clears within the bound: the map completes after the wait and the adapter keeps "
+          "working (0x%08x, %u waits, poisoned %ld)", s, model.delays, (long)A.PagingPoisoned);
 }
 
 static void c_replay_owner_busy(void)
@@ -257,24 +329,50 @@ static void c_replay_owner_busy(void)
           "(0x%08x then 0x%08x, detail %ld)", s1, s2, (long)A.PagingFailureDetail);
 }
 
-static void c_ledger_full(void)
+static int ledger_dense(void)
 {
-    /* 4096 ledger entries for 262144 aperture pages: one-page allocations
-     * with one free page between them, the way a fragmented segment looks. */
-    NTSTATUS s = 0;
-    ULONG mapped = 0;
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if ((i < A.ApertureMappingCount) != (ledger[i].InUse != 0)) return 0;
+    return 1;
+}
 
-    begin("C", "c5_ledger_full");
-    for (ULONG i = 0; i < AGXW_APERTURE_MAPPING_CAPACITY + 8u; i++) {
+static void c_ledger_cannot_fill(void)
+{
+    /* A fragmented aperture: 8,192 one-page mappings with a free page between
+     * them, twice the old 4,096-entry ledger, then every one unmapped (each
+     * becomes a one-page dummy). The ledger holds one entry per aperture page
+     * and its entries are disjoint, non-empty page intervals, so it cannot
+     * fill; it stays dense, and no walk is longer than the entries in use + 2. */
+    enum { N = 8192 };
+    NTSTATUS s = 0;
+    ULONG mapped = 0, unmapped = 0;
+    int dense = 1;
+
+    begin("C", "c5_ledger_cannot_fill");
+    for (ULONG i = 0; i < N; i++) {
         HANDLE h = (HANDLE)(uintptr_t)(0x100000u + i);
         model_add_allocation(h);
         s = vidmm_map(&dev, h, (SIZE_T)i * 2u, 1, 0, NULL);
         if (!legal_answer(s)) break;
         mapped++;
+        if ((i & 1023u) == 0u && !ledger_dense()) dense = 0;
     }
-    CHECK(mapped == AGXW_APERTURE_MAPPING_CAPACITY + 8u,
-          "more live mappings than the ledger has entries (%u of %u wanted) are not refused (0x%08x, detail %ld)",
-          mapped, AGXW_APERTURE_MAPPING_CAPACITY + 8u, s, (long)A.PagingFailureDetail);
+    for (ULONG i = 0; i < mapped; i++) {
+        HANDLE h = (HANDLE)(uintptr_t)(0x100000u + i);
+        s = vidmm_unmap(&dev, h, (SIZE_T)i * 2u, 1);
+        if (!legal_answer(s)) break;
+        unmapped++;
+        if ((i & 1023u) == 0u && !ledger_dense()) dense = 0;
+    }
+    CHECK(mapped == N && unmapped == N,
+          "twice the old ledger's entries in live mappings, then as many dummies, are never refused "
+          "(%u mapped, %u unmapped of %u; 0x%08x, detail %ld)", mapped, unmapped, (unsigned)N, s,
+          (long)A.PagingFailureDetail);
+    CHECK(A.ApertureMappingCapacity == AP_PAGES && dense && ledger_dense() && A.ApertureMappingCount == N &&
+          A.ApertureLedgerLongestWalk <= (LONG)A.ApertureMappingCount + 2,
+          "the ledger has one entry per aperture page, stays dense, and its longest walk is the entries in use "
+          "plus 2 (capacity %u, %u entries, longest walk %ld)", (unsigned)A.ApertureMappingCapacity,
+          (unsigned)A.ApertureMappingCount, (long)A.ApertureLedgerLongestWalk);
 }
 
 static void c_unmap_owner_busy(void)
@@ -289,22 +387,196 @@ static void c_unmap_owner_busy(void)
     s2 = vidmm_unmap(&dev, x, 64, 16);
     CHECK(s1 == 0 && legal_answer(s2), "an unmap of a live range whose owner is busy is not refused "
           "(0x%08x, detail %ld)", s2, (long)A.PagingFailureDetail);
+
+    begin("C", "c6b_unmap_owner_never_clears");
+    A.ProcessList = &proc;
+    model_add_allocation(x);
+    {
+        NTSTATUS sm;
+        PAGXW_PAGE_TABLE_SHADOW t = bind_twin(4, 16384, 0x700000u, &sm);
+        uint64_t leaf = ((uint64_t)backing_pfn((uintptr_t)x, 0) << PAGE_SHIFT) | 0x3u;
+
+        s1 = vidmm_map(&dev, x, 64, 16, 0, NULL);
+        memcpy(t->HardwareCpuAddress, &leaf, sizeof(leaf));
+        model_set_busy(x, TRUE);                 /* a quarantined primary: never clears */
+        s2 = vidmm_unmap(&dev, x, 64, 16);
+        memcpy(&leaf, t->HardwareCpuAddress, sizeof(leaf));
+        CHECK(sm == 0 && s1 == 0 && s2 == STATUS_SUCCESS && leaf == 0u && A.PagingPoisoned == 1 &&
+              model.time >= 110000000ull && model.time <= 111000000ull && model.delay_with_lock == 0u &&
+              win_pfn[64] == 0,
+              "an owner that never clears: after the bound (%llu ms) the adapter stops taking GPU work, the range "
+              "is revoked and the unmap completes (0x%08x, leaf 0x%llx, poisoned %ld)",
+              (unsigned long long)(model.time / 10000u), s2, (unsigned long long)leaf, (long)A.PagingPoisoned);
+    }
+}
+
+static void c_unmap_cpu_writer(void)
+{
+    HANDLE x = (HANDLE)0x1204;
+    NTSTATUS s1, s2;
+    int i;
+
+    begin("C", "c6c_unmap_cpu_writer_drops_out");
+    model_add_allocation(x);
+    s1 = vidmm_map(&dev, x, 192, 16, 0, NULL);
+    i = model_allocation_index(x);
+    model.cpu_user[i] = TRUE;                    /* our CPU writer of x's pages, mid-write */
+    model.cpu_honours[i] = TRUE;
+    s2 = vidmm_unmap(&dev, x, 192, 16);
+    model.unmap_returned = TRUE;
+    for (int step = 0; step < 4; step++) model_cpu_writer_step();   /* it would carry on */
+    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && !model.cpu_user[i] && model.cpu_writes_after_return == 0u &&
+          A.PagingPoisoned == 0 && model.delay_with_lock == 0u,
+          "a kernel CPU writer active across an unmap drops out at the revoked mark, the unmap completes, and "
+          "nothing writes the pages after it returns (0x%08x, writer %s, %u writes after, poisoned %ld)", s2,
+          model.cpu_user[i] ? "still active" : "gone", model.cpu_writes_after_return, (long)A.PagingPoisoned);
+
+    begin("C", "c6d_unmap_cpu_writer_ignores_mark");
+    model_add_allocation(x);
+    s1 = vidmm_map(&dev, x, 192, 16, 0, NULL);
+    i = model_allocation_index(x);
+    model.cpu_user[i] = TRUE;
+    model.cpu_honours[i] = FALSE;                /* a writer that ignores the mark: a bug */
+    s2 = vidmm_unmap(&dev, x, 192, 16);
+    CHECK(s1 == 0 && !NT_SUCCESS(s2) && A.PagingFailureDetail == 217 && win_pfn[192] != 0,
+          "a CPU writer that ignores the mark: when the bound runs out the unmap fails (a system stop, fatal by "
+          "design) naming the holder, and the pages are not given back (0x%08x, detail %ld, still mapped %d)",
+          s2, (long)A.PagingFailureDetail, win_pfn[192] != 0);
+}
+
+/* The display's release of its references to [first, first + pages) (the
+ * flip worker's eviction ends them): what the model's worker does. */
+static void display_release(SIZE_T first, SIZE_T pages)
+{
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].OffsetInPages < first + pages &&
+            first < ledger[i].OffsetInPages + ledger[i].NumberOfPages)
+            ledger[i].DisplayReferenceCount = 0;
+}
+
+/* A mapped range the display holds: a scan-out reference on its ledger entry
+ * and its pages in the display's DART. */
+static NTSTATUS display_holds(HANDLE x, SIZE_T off, SIZE_T pages)
+{
+    NTSTATUS s;
+
+    model_add_allocation(x);
+    s = vidmm_map(&dev, x, off, pages, 0, NULL);
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
+            ledger[i].DisplayReferenceCount = 1;
+    for (SIZE_T p = off; p < off + pages; p++)
+        model.dart[p] = TRUE;
+    model.display_release = display_release;
+    return s;
+}
+
+static void display_unmap_case(const char *name, HANDLE x, SIZE_T off, unsigned ack_after, BOOLEAN copy,
+                               BOOLEAN worker_never);
+
+static void c_display_removal_faults(void)
+{
+    HANDLE x = (HANDLE)0x1209, y = (HANDLE)0x120a;
+    NTSTATUS s1, s2;
+    unsigned released;
+
+    begin("C", "c7g_display_unmap_scanout_fails");
+    s1 = display_holds(x, 352, 16);
+    model.ack_after = 2u;
+    model.unmap_scanout_fails = TRUE;
+    s2 = vidmm_unmap(&dev, x, 352, 16);
+    released = 1u;
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x && ledger[i].DisplayReferenceCount != 0)
+            released = 0u;
+    CHECK(s1 == 0 && !NT_SUCCESS(s2) && released == 0u && model_dart_names(352, 16) && win_pfn[352] != 0,
+          "UnmapScanout fails: nothing is released, the DART still names the range, and the unmap fails (a system "
+          "stop) instead of completing (0x%08x, detail %ld)", s2, (long)A.PagingFailureDetail);
+
+    begin("C", "c7h_display_pending_present");
+    s1 = display_holds(y, 384, 16);
+    model.ack_after = 2u;
+    model.pending_present_steps = 30u;           /* a pending present names the surface for 30 passes */
+    s2 = vidmm_unmap(&dev, y, 384, 16);
+    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && !model_dart_names(384, 16) && model.released_with_pending == 0u &&
+          model.pending_present_steps == 0u,
+          "a pending present names the surface: it is removed only after the present drains, then the unmap "
+          "completes (0x%08x, %u releases while pending)", s2, model.released_with_pending);
+}
+
+static void display_unmap_case(const char *name, HANDLE x, SIZE_T off, unsigned ack_after, BOOLEAN copy,
+                               BOOLEAN worker_never)
+{
+    NTSTATUS s1, s2;
+    uint64_t generation = 0u;
+    int stale = 0;
+
+    begin("C", name);
+    s1 = display_holds(x, off, 16);
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
+            generation = ledger[i].Generation;
+    model.ack_after = ack_after;
+    model.worker_never = worker_never;
+    model.copy_active = copy;
+    model.copy_honours = TRUE;
+    s2 = vidmm_unmap(&dev, x, off, 16);
+    model.unmap_returned = TRUE;
+    for (int step = 0; step < 4; step++) model_display_step();   /* the display carries on */
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && generation != 0u && ledger[i].Generation == generation)
+            stale = 1;
+    if (worker_never) {
+        CHECK(s1 == 0 && !NT_SUCCESS(s2) && A.PagingFailureDetail == 212 && win_pfn[off] != 0,
+              "our flip worker never removes the translation: the unmap fails (a system stop, fatal by design) "
+              "naming the holder, and the pages are not given back (0x%08x, detail %ld)", s2,
+              (long)A.PagingFailureDetail);
+        return;
+    }
+    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && !model_dart_names(off, 16) && model.display_reads_after_return == 0u &&
+          !stale && win_pfn[off] == 0 && model.delay_with_lock == 0u,
+          "after the unmap returns no display translation names the range and nothing of the display reads it "
+          "(0x%08x, DART %s, %u reads after)", s2, model_dart_names(off, 16) ? "still names it" : "clean",
+          model.display_reads_after_return);
+    CHECK(model.display_lost == (ack_after == 0u || ack_after > 42u) && model.revoke_active == FALSE,
+          "the display path is marked lost exactly when the switch was not acknowledged within the frame "
+          "(lost %d, ack after %u waits)", model.display_lost, ack_after);
 }
 
 static void c_unmap_display_holding(void)
 {
-    HANDLE x = (HANDLE)0x1202;
+    display_unmap_case("c7_unmap_display_holding", (HANDLE)0x1202, 128, 2u, FALSE, FALSE);
+    display_unmap_case("c7c_display_ack_late", (HANDLE)0x1205, 224, 100u, FALSE, FALSE);
+    display_unmap_case("c7d_display_ack_never", (HANDLE)0x1206, 256, 0u, FALSE, FALSE);
+    display_unmap_case("c7e_display_copy_in_flight", (HANDLE)0x1207, 288, 2u, TRUE, FALSE);
+    display_unmap_case("c7f_display_worker_never_runs", (HANDLE)0x1208, 320, 2u, FALSE, TRUE);
+}
+
+static void c7b_clear_display_hold(void)
+{
+    if (model.delays >= 5u)
+        for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+            ledger[i].DisplayReferenceCount = 0;    /* the flip worker evicted the surface */
+}
+
+static void c_unmap_display_hold_clears(void)
+{
+    HANDLE x = (HANDLE)0x1203;
     NTSTATUS s1, s2;
 
-    begin("C", "c7_unmap_display_holding");
+    begin("C", "c7b_unmap_display_hold_clears");
     model_add_allocation(x);
-    s1 = vidmm_map(&dev, x, 128, 16, 0, NULL);
+    s1 = vidmm_map(&dev, x, 160, 16, 0, NULL);
     for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
         if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
-            ledger[i].DisplayReferenceCount = 1;   /* the display holds it (scan-out, snapshot) */
-    s2 = vidmm_unmap(&dev, x, 128, 16);
-    CHECK(s1 == 0 && legal_answer(s2), "an unmap while the display holds the range is not refused "
-          "(0x%08x, detail %ld)", s2, (long)A.PagingFailureDetail);
+            ledger[i].DisplayReferenceCount = 1;    /* a hold with no DART entry: a copy finishing */
+    model.on_delay = c7b_clear_display_hold;
+    model.worker_never = TRUE;                      /* released on its own, not by the removal */
+    s2 = vidmm_unmap(&dev, x, 160, 16);
+    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && model.delays == 5u && !model.display_lost &&
+          model.delay_with_lock == 0u,
+          "a display hold released within the wait: the unmap completes, the display not lost "
+          "(0x%08x, %u waits)", s2, model.delays);
 }
 
 /* A table twin bound to the allocationless (system page-table) mapping at
@@ -331,10 +603,32 @@ static void c_unmap_cuts_table_page(void)
 
     begin("C", "c8_unmap_cuts_table_page");
     sh = bind_twin(0, 512, 0x200000u, &sm);
-    su = vidmm_unmap(NULL, NULL, 514, 4);   /* half of the table page, and two pages beyond */
-    CHECK(sm == 0 && sh->BackingBound, "setup: the table page is mapped and its twin bound (0x%08x)", sm);
+    {
+        BOOLEAN bound_before = sh->BackingBound;   /* read before the unmap, which may detach it */
+        su = vidmm_unmap(NULL, NULL, 514, 4);   /* half of the table page, and two pages beyond */
+        CHECK(sm == 0 && bound_before, "setup: the table page is mapped and its twin bound (0x%08x)", sm);
+    }
     CHECK(legal_answer(su), "an unmap that cuts a 16 KiB table page is not refused (0x%08x, detail %ld)",
           su, (long)A.PagingFailureDetail);
+    {
+        D3DGPU_PHYSICAL_ADDRESS ad;
+        uint64_t pa = 0;
+        BOOLEAN ok;
+        PFN_NUMBER fresh[4] = {0x210000u, 0x210001u, 0x210002u, 0x210003u};
+        NTSTATUS sr;
+
+        memset(&ad, 0, sizeof(ad));
+        ad.SegmentId = AGXW_SEGMENT_APERTURE;
+        ad.SegmentOffset = (UINT64)512 * PAGE_SIZE;
+        ok = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_TABLE, &pa);
+        sr = vidmm_map(NULL, NULL, 514, 4, 0, fresh);     /* new pages where the cut ones were */
+        CHECK(su == STATUS_SUCCESS && sh->InUse && !sh->BackingBound && sh->LastBackingAperturePage == 512u &&
+              !ok && sr == 0 && !sh->BackingBound,
+              "the cut twin is detached as a contained one is: still ours (in use), unbound, its last binding kept; "
+              "a TABLE resolve of its offset gets no address; new pages mapped at the cut offsets do not rebind it "
+              "(in use %u, bound %u, last %zu, resolve %u)", sh->InUse, sh->BackingBound,
+              (size_t)sh->LastBackingAperturePage, ok);
+    }
 }
 
 static void c_operations_recorded(void)
@@ -370,7 +664,7 @@ static void b_resolver(void)
     memset(&ad, 0, sizeof(ad));
     ad.SegmentId = 0;
     ad.SegmentOffset = 0x30000000ull;     /* a table page VidMm placed in system memory, no twin made */
-    ok = AgxwResolveGpuPhysicalAddressLocked(&A, &ad, (SIZE_T)AGXW_PAGE_SIZE, &proc, &pa);
+    ok = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_TABLE, &pa);
     CHECK(!ok || pa != ad.SegmentOffset,
           "a 16 KiB system-segment table page with no twin is refused, not returned raw (ok=%u pa=0x%llx)",
           ok, (unsigned long long)pa);
@@ -380,7 +674,7 @@ static void b_resolver(void)
     memset(&ad, 0, sizeof(ad));
     ad.SegmentId = AGXW_SEGMENT_APERTURE;
     ad.SegmentOffset = (UINT64)1024 * PAGE_SIZE;
-    ok = AgxwResolveGpuPhysicalAddressLocked(&A, &ad, (SIZE_T)AGXW_PAGE_SIZE, &proc, &pa);
+    ok = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_TABLE, &pa);
     CHECK(sm == 0 && ok && pa == (uint64_t)sh->HardwarePhysicalAddress.QuadPart,
           "a mapped table page with a bound twin resolves to the twin (ok=%u pa=0x%llx)",
           ok, (unsigned long long)pa);
@@ -392,7 +686,7 @@ static void b_resolver(void)
         memset(&ad, 0, sizeof(ad));
         ad.SegmentId = AGXW_SEGMENT_APERTURE;
         ad.SegmentOffset = (UINT64)2048 * PAGE_SIZE;
-        ok = AgxwResolveGpuPhysicalAddressLocked(&A, &ad, (SIZE_T)AGXW_PAGE_SIZE, &proc, &pa);
+        ok = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_TABLE, &pa);
         CHECK(sm == 0 && (!ok || pa != ((uint64_t)table[0] << PAGE_SHIFT)),
               "a mapped table page with no twin is refused, not returned raw (ok=%u pa=0x%llx, journalled %u)",
               ok, (unsigned long long)pa, model.raw_table_journal);
@@ -404,8 +698,745 @@ static void b_resolver(void)
     memset(&ad, 0, sizeof(ad));
     ad.SegmentId = AGXW_SEGMENT_APERTURE;
     ad.SegmentOffset = (UINT64)4096 * PAGE_SIZE;
-    ok = AgxwResolveGpuPhysicalAddressLocked(&A, &ad, (SIZE_T)AGXW_PAGE_SIZE, &proc, &pa);
+    ok = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_TABLE, &pa);
     CHECK(sm == 0 && su == 0 && !ok, "after the unmap, the dummy page is not handed out as a 16 KiB table (ok=%u)", ok);
+}
+
+/* ---- rule B, ruling 7: purposes, table entries, the two root callers ---- */
+
+static void reserve_exhaust(void)
+{
+    for (unsigned i = 0; i < RESERVE; i++)
+        reserve[i].State = AGXW_PAGE_TABLE_TWIN_LIVE;   /* every record in use elsewhere */
+}
+
+/* The reserve twin at hardware address pa, or -1. */
+static int reserve_index(uint64_t pa)
+{
+    if (pa < (uint64_t)RESERVE_PA || (pa - (uint64_t)RESERVE_PA) % 0x4000u != 0u ||
+        (pa - (uint64_t)RESERVE_PA) / 0x4000u >= RESERVE)
+        return -1;
+    return (int)((pa - (uint64_t)RESERVE_PA) / 0x4000u);
+}
+
+static int reserve_twin_zero(uint64_t pa)
+{
+    int i = reserve_index(pa);
+    if (i < 0) return 0;
+    for (unsigned b = 0; b < sizeof(reserve_mem[0]); b++)
+        if (reserve_mem[i][b] != 0u) return 0;
+    return 1;
+}
+
+static PAGXW_PAGE_TABLE_SHADOW shadow_by_hardware(uint64_t pa)
+{
+    for (unsigned i = 0; i < SHADOWS; i++)
+        if (shadows[i].InUse && (uint64_t)shadows[i].HardwarePhysicalAddress.QuadPart == pa)
+            return &shadows[i];
+    return NULL;
+}
+
+/* The process mark (AgxwProcessNoteDroppedUpdateLocked): its count and first detail. */
+static LONG process_marks_of(PAGXW_PROCESS p, ULONG *first_detail)
+{
+    LONG count = 0;
+    uint64_t va = 0;
+    ULONG detail = 0, operation = 0, level = 0, flags = 0;
+    (void)AgxwProcessDroppedUpdatesLocked(&A, p, &count, &va, &detail, &operation, &level, &flags);
+    if (first_detail) *first_detail = detail;
+    return count;
+}
+
+static LONG process_marks(ULONG *first_detail) { return process_marks_of(&proc, first_detail); }
+
+/* A DXGK_PTE naming a table page: segment 0 by physical address, or the aperture by offset. */
+static DXGK_PTE table_pte(UINT segment, uint64_t address)
+{
+    DXGK_PTE p;
+    memset(&p, 0, sizeof(p));
+    p.Valid = 1;
+    p.Segment = segment;
+    p.PageAddress = address >> PAGE_SHIFT;
+    return p;
+}
+
+static int table_entry_names(uint64_t entry, uint64_t pa)
+{
+    return (entry & 1u) != 0u && (entry & UINT64_C(0x0000ffffffffc000)) == pa;
+}
+
+static void b_purpose_and_entries(void)
+{
+    D3DGPU_PHYSICAL_ADDRESS ad;
+    uint64_t pa = 0, pa_seg0 = 0, pa_bound = 0, pa_free = 0;
+    BOOLEAN ok, ok_seg0, ok_bound, ok_free, ok_none, ok_4k;
+    NTSTATUS sm, sn;
+    PAGXW_PAGE_TABLE_SHADOW sh;
+    unsigned journal;
+
+    begin("B", "b5_leaf_16k_never_twin");
+    sh = bind_twin(6, 40000, 0xa00000u, &sm);
+    {
+        PFN_NUMBER table[4] = {0xb00000u, 0xb00001u, 0xb00002u, 0xb00003u};   /* contiguous, no twin */
+        sn = vidmm_map(NULL, NULL, 44000, 4, 0, table);
+    }
+    journal = model.raw_table_journal;
+    memset(&ad, 0, sizeof(ad));
+    ad.SegmentId = 0;
+    ad.SegmentOffset = sh->CanonicalPhysicalAddress;
+    ok_seg0 = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_LEAF, &pa_seg0);
+    ad.SegmentId = AGXW_SEGMENT_APERTURE;
+    ad.SegmentOffset = (UINT64)40000 * PAGE_SIZE;
+    ok_bound = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_LEAF, &pa_bound);
+    ad.SegmentOffset = (UINT64)44000 * PAGE_SIZE;
+    ok_free = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_LEAF, &pa_free);
+    CHECK(sm == 0 && sn == 0 && ok_seg0 && pa_seg0 == sh->CanonicalPhysicalAddress,
+          "a 16 KiB system-segment LEAF on a twin's canonical page is that page, never the twin "
+          "(ok=%u pa=0x%llx, twin 0x%llx)", ok_seg0, (unsigned long long)pa_seg0,
+          (unsigned long long)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(ok_bound && pa_bound == ((uint64_t)0xa00000u << PAGE_SHIFT),
+          "a 16 KiB aperture LEAF over a table page with a bound twin is its own pages, never the twin "
+          "(ok=%u pa=0x%llx)", ok_bound, (unsigned long long)pa_bound);
+    CHECK(ok_free && pa_free == ((uint64_t)0xb00000u << PAGE_SHIFT) && model.raw_table_journal == journal,
+          "a 16 KiB aperture LEAF is never journalled as a raw table page (ok=%u, journal %u -> %u)",
+          ok_free, journal, model.raw_table_journal);
+    ad.SegmentId = 0;
+    ad.SegmentOffset = sh->CanonicalPhysicalAddress;
+    ok_none = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, 0u, &pa);
+    ok_4k = RESOLVE(&ad, (SIZE_T)PAGE_SIZE, AGXW_RESOLVE_TABLE, &pa);
+    CHECK(!ok_none && !ok_4k, "a request with no stated purpose, or a TABLE request at 4 KiB, gets no address "
+          "(ok=%u ok=%u)", ok_none, ok_4k);
+
+    begin("B", "b6_table_entry_written_invalid");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    {
+        PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+        DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE up;
+        DXGK_PTE ptes[3];
+        uint64_t staged[3] = {~0ull, ~0ull, ~0ull};
+        uint32_t invalidated = 99u;
+        NTSTATUS st, sb, sm2;
+        ULONG detail = 0;
+        LONG marks;
+
+        sh = bind_twin(7, 48000, 0xc00000u, &sm);
+        {
+            PFN_NUMBER table[4] = {0xd00000u, 0xd00001u, 0xd00002u, 0xd00003u};   /* contiguous, no twin */
+            sm2 = vidmm_map(NULL, NULL, 52000, 4, 0, table);
+        }
+        ptes[0] = table_pte(AGXW_SEGMENT_APERTURE, (uint64_t)48000 * PAGE_SIZE);   /* bound twin */
+        ptes[1] = table_pte(AGXW_SEGMENT_APERTURE, (uint64_t)52000 * PAGE_SIZE);   /* no twin: b3's shape */
+        ptes[2] = table_pte(0, 0x32000000ull);   /* a child not yet seen: a fresh twin from the reserve */
+        memset(&up, 0, sizeof(up));
+        up.PageTableLevel = 1u;
+        up.hProcess = &proc;
+        up.FirstPteVirtualAddress = 0x40000000ull;
+        up.pPageTableEntries = ptes;
+        sb = AgxwPageTableTransactionBeginLocked(&A, &tx);
+        st = sb == 0 ? PREPARE_TABLE(tx, &up, staged, 3u, &invalidated) : sb;
+        if (NT_SUCCESS(st)) AgxwPageTableTransactionCommitLocked(tx);
+        else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+        CHECK(sm == 0 && sm2 == 0 && st == STATUS_SUCCESS,
+              "a directory update with one entry whose table page has no twin succeeds (0x%08x)", st);
+        CHECK(st == STATUS_SUCCESS && staged[1] == 0u && invalidated == 1u,
+              "that entry is written invalid and counted once (entry 0x%llx, %u counted)",
+              (unsigned long long)staged[1], invalidated);
+        CHECK(st == STATUS_SUCCESS && table_entry_names(staged[0], (uint64_t)sh->HardwarePhysicalAddress.QuadPart) &&
+              reserve_index(staged[2] & UINT64_C(0x0000ffffffffc000)) >= 0,
+              "the other entries are as asked: the bound twin, and a fresh twin for the new child "
+              "(0x%llx 0x%llx)", (unsigned long long)staged[0], (unsigned long long)staged[2]);
+#if RULE_B_TREE
+        AgxwNoteTableEntriesInvalidatedLocked(&A, &up, 0u, invalidated);
+#endif
+        marks = process_marks(&detail);
+        CHECK(RULE_B_TREE && A.PagingDroppedUpdates == 1 && model.drop_journal == 1u &&
+              ((model.drop_where >> 14) & 0xffu) == AGXW_RULE_B_DETAIL_TABLE_ENTRY &&
+              ((model.drop_detail >> 42) & 0x3fffu) == 1u &&
+              marks == 1 && detail == AGXW_RULE_B_DETAIL_TABLE_ENTRY,
+              "after the commit it is counted (%ld), journalled (%u, detail %lu) and the process marked "
+              "(%ld, detail %lu)%s", (long)A.PagingDroppedUpdates, model.drop_journal,
+              (unsigned long)((model.drop_where >> 14) & 0xffu), (long)marks, (unsigned long)detail,
+              RULE_B_TREE ? "" : "; this tree has no after-commit note");
+
+        /* B5 through the child path: the reserve is exhausted. */
+        reserve_exhaust();
+        ptes[0] = table_pte(0, 0x33000000ull);
+        staged[0] = ~0ull;
+        invalidated = 99u;
+        tx = NULL;
+        sb = AgxwPageTableTransactionBeginLocked(&A, &tx);
+        st = sb == 0 ? PREPARE_TABLE(tx, &up, staged, 1u, &invalidated) : sb;
+        if (NT_SUCCESS(st)) AgxwPageTableTransactionCommitLocked(tx);
+        else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+        CHECK(st == STATUS_SUCCESS && staged[0] == 0u && invalidated == 1u,
+              "with the reserve exhausted, a new child's entry is written invalid and the update succeeds "
+              "(0x%08x, entry 0x%llx, %u counted)", st, (unsigned long long)staged[0], invalidated);
+    }
+}
+
+/* The world SetRootPageTable checks before it resolves (G17, J813): a started
+ * adapter, VM 1 live for `proc`, whose desired root is `desired`. */
+static void set_root_world(uint64_t desired)
+{
+    A.FirmwareBooted = TRUE;
+    A.StartPolicy.create_devices = 1u;
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    proc.Pasid = 0u;
+    proc.RootPhysicalAddress = desired;
+    proc.RootEntries = agxw_page_table_entry_count(2u);
+    A.VmTable.slots[0].state = AGXW_VM_SLOT_LIVE;
+    A.VmTable.slots[0].vm_id = 1u;
+    A.VmTable.slots[0].description.process_cookie = (uint64_t)(uintptr_t)&proc;
+    A.VmTable.live_count = 1u;
+    model.set_root_vm_id = 1u;
+    model.set_root_device = &dev;
+}
+
+static void set_root(UINT segment, UINT64 offset)
+{
+    DXGKARG_SETROOTPAGETABLE a;
+    memset(&a, 0, sizeof(a));
+    a.hContext = (HANDLE)0x7000;
+    a.Address.SegmentId = segment;
+    a.Address.SegmentOffset = offset;
+    a.NumEntries = agxw_page_table_entry_count(2u);
+    AgxwSetRootPageTable((HANDLE)&A, &a);
+    if (model_lock_depth != 0) {
+        printf("FAIL %s %s: the device lock is held after SetRootPageTable (%d)\n", rule_now, case_now,
+               model_lock_depth);
+        fails++;
+        model_lock_depth = 0;
+    }
+}
+
+static void r_set_root(void)
+{
+    NTSTATUS sm;
+    PAGXW_PAGE_TABLE_SHADOW sh, empty;
+    uint64_t first;
+    ULONG detail = 0;
+    LONG marks;
+
+    begin("B", "r1_set_root_twin");
+    sh = bind_twin(8, 56000, 0xe00000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    set_root(AGXW_SEGMENT_APERTURE, (UINT64)56000 * PAGE_SIZE);
+    CHECK(sm == 0 && model.set_root_published == 1u &&
+          model.set_root_root == (uint64_t)sh->HardwarePhysicalAddress.QuadPart && A.PagingPoisoned == 0 &&
+          A.SetRootLastDetail == AGXW_SET_ROOT_DETAIL_SUCCESS_LIVE,
+          "a root with its twin publishes the twin (published %u root 0x%llx poisoned %ld detail %ld)",
+          model.set_root_published, (unsigned long long)model.set_root_root, (long)A.PagingPoisoned,
+          (long)A.SetRootLastDetail);
+
+    begin("B", "r2_set_root_no_twin");
+    sh = bind_twin(9, 60000, 0xf00000u, &sm);         /* the process's desired root, another table */
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    set_root(0, 0x34000000ull);                         /* a root with no twin */
+    first = model.set_root_root;
+    empty = shadow_by_hardware(first);
+    CHECK(sm == 0 && A.PagingPoisoned == 0,
+          "SetRootPageTable on a root with no twin does not poison the adapter (poisoned %ld, stage %ld detail %ld)",
+          (long)A.PagingPoisoned, (long)A.SetRootLastStage, (long)A.SetRootLastDetail);
+    CHECK(model.set_root_published == 1u && reserve_index(first) >= 0 && reserve_twin_zero(first) &&
+          empty != NULL && empty->CanonicalPhysicalAddress == 0x34000000ull && empty->OwnerProcess == &proc &&
+          A.SetRootLastDetail == AGXW_SET_ROOT_DETAIL_SUCCESS_EMPTY_TWIN,
+          "it publishes a fresh empty twin from the reserve, the process's own, keyed by the root's page "
+          "(published %u root 0x%llx zero %d detail %ld)", model.set_root_published,
+          (unsigned long long)first, reserve_twin_zero(first), (long)A.SetRootLastDetail);
+    set_root(0, 0x34000000ull);                         /* a second context of the process */
+    CHECK(model.set_root_published == 2u && model.set_root_root == first && A.PagingPoisoned == 0 &&
+          A.PageTableTwinReserveInUse == 1,
+          "a second SetRoot of that root publishes the same twin and takes no other (published %u, "
+          "reserve in use %ld, poisoned %ld)", model.set_root_published, (long)A.PageTableTwinReserveInUse,
+          (long)A.PagingPoisoned);
+    set_root(AGXW_SEGMENT_APERTURE, (UINT64)64000 * PAGE_SIZE);   /* never mapped: no canonical page */
+    first = model.set_root_root;
+    set_root(AGXW_SEGMENT_APERTURE, (UINT64)64000 * PAGE_SIZE);
+    marks = process_marks(NULL);
+    CHECK(model.set_root_published == 4u && model.set_root_root == first && reserve_index(first) >= 0 &&
+          reserve_twin_zero(first) && A.PageTableTwinReserveInUse == 2 && A.PagingPoisoned == 0 && marks == 0,
+          "an aperture root with no live page gets one empty twin, reused on the next SetRoot (published %u, "
+          "reserve in use %ld, marks %ld)", model.set_root_published, (long)A.PageTableTwinReserveInUse,
+          (long)marks);
+
+    begin("B", "r3_set_root_reserve_exhausted");
+    sh = bind_twin(10, 68000, 0x1000000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    reserve_exhaust();
+    set_root(0, 0x35000000ull);
+    marks = process_marks(&detail);
+    CHECK(sm == 0 && A.PagingPoisoned == 0 && model.set_root_published == 0u,
+          "with the reserve exhausted nothing is published and the adapter is not poisoned "
+          "(published %u poisoned %ld)", model.set_root_published, (long)A.PagingPoisoned);
+    CHECK(marks == 1 && detail == AGXW_RULE_B_DETAIL_ROOT_NO_TWIN &&
+          A.SetRootLastDetail == AGXW_SET_ROOT_DETAIL_NO_TWIN_PROCESS_ERROR,
+          "the process's devices go into error instead: marked (%ld, detail %lu), SetRoot detail %ld",
+          (long)marks, (unsigned long)detail, (long)A.SetRootLastDetail);
+}
+
+/* FLUSH_TLB on the G13/G14 backends (on G17 it never resolves the root):
+ * VM 1 live for `proc`, published with root `vm_root`. */
+static NTSTATUS flush_root(UINT segment, UINT64 offset, uint64_t vm_root)
+{
+    DXGKARG_BUILDPAGINGBUFFER a;
+
+    model.g14 = TRUE;
+    A.HardwareState.started = 1u;
+    A.UserUat.kernel_root_configured = 1u;
+    A.FirmwareBooted = TRUE;
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    A.VmTable.slots[0].state = AGXW_VM_SLOT_LIVE;
+    A.VmTable.slots[0].vm_id = 1u;
+    A.VmTable.slots[0].description.process_cookie = (uint64_t)(uintptr_t)&proc;
+    A.VmTable.live_count = 1u;
+    A.UserUat.contexts[0].state = AGXW_UAT_CONTEXT_PUBLISHED;
+    A.UserUat.contexts[0].vm_id = 1u;
+    A.UserUat.contexts[0].root.physical_address = vm_root;
+    A.UserUat.live_count = 1u;
+    A.UserUat.ops.tlbi_asid = model_tlbi_asid;
+    memset(&a, 0, sizeof(a));
+    a.Operation = DXGK_OPERATION_FLUSH_TLB;
+    a.FlushTlb.RootPageTableAddress.SegmentId = segment;
+    a.FlushTlb.RootPageTableAddress.SegmentOffset = offset;
+    a.FlushTlb.StartVirtualAddress = 0u;
+    a.FlushTlb.EndVirtualAddress = 0x10000u;
+    a.FlushTlb.hProcess = &proc;
+    return paging(&a);
+}
+
+static void f_flush_root(void)
+{
+    NTSTATUS sm, s;
+    PAGXW_PAGE_TABLE_SHADOW sh, empty = NULL;
+    ULONG detail = 0;
+    LONG marks;
+
+    begin("B", "f1_flush_root_no_twin");
+    sh = bind_twin(11, 72000, 0x1100000u, &sm);       /* VM 1's root, another table */
+    s = flush_root(0, 0x36000000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    for (unsigned i = 0; i < SHADOWS; i++)
+        if (shadows[i].InUse && shadows[i].CanonicalPhysicalAddress == 0x36000000ull) empty = &shadows[i];
+    CHECK(sm == 0 && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS,
+          "a FLUSH_TLB whose root has no twin succeeds and invalidates every ASID (0x%08x, %u of %u)",
+          s, model.tlbi, (unsigned)AGXW_VM_MAX_USER_CONTEXTS);
+    CHECK(empty != NULL && empty->OwnerProcess == &proc &&
+          reserve_index((uint64_t)empty->HardwarePhysicalAddress.QuadPart) >= 0 &&
+          reserve_twin_zero((uint64_t)empty->HardwarePhysicalAddress.QuadPart) && process_marks(NULL) == 0,
+          "and binds a fresh empty twin for that root, the process's own (bound %d)", empty != NULL);
+
+    begin("B", "f2_flush_root_reserve_exhausted");
+    sh = bind_twin(12, 76000, 0x1200000u, &sm);
+    reserve_exhaust();
+    s = flush_root(0, 0x37000000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    marks = process_marks(&detail);
+    CHECK(sm == 0 && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS && A.PagingPoisoned == 0,
+          "with the reserve exhausted the flush still succeeds over every ASID (0x%08x, %u, poisoned %ld)",
+          s, model.tlbi, (long)A.PagingPoisoned);
+    CHECK(marks == 1 && detail == AGXW_RULE_B_DETAIL_ROOT_NO_TWIN,
+          "and the owner's devices go into error (marked %ld, detail %lu)", (long)marks, (unsigned long)detail);
+
+    begin("B", "f3_flush_g17_never_resolves");
+    A.ProcessList = &proc;
+    {
+        DXGKARG_BUILDPAGINGBUFFER a;
+        memset(&a, 0, sizeof(a));
+        a.Operation = DXGK_OPERATION_FLUSH_TLB;
+        a.FlushTlb.RootPageTableAddress.SegmentOffset = 0x38000000ull;   /* no twin */
+        a.FlushTlb.hProcess = &proc;
+        s = paging(&a);
+    }
+    CHECK(s == STATUS_SUCCESS && model.g17_flush_notes == 1u && A.PageTableTwinReserveInUse == 0 &&
+          process_marks(NULL) == 0,
+          "on G17 (J813) FLUSH_TLB succeeds through the G17 note and never resolves its root "
+          "(0x%08x, notes %u, twins taken %ld)", s, model.g17_flush_notes, (long)A.PageTableTwinReserveInUse);
+}
+
+/* ---- rule B: root ownership, two processes (review of c5fb2fd) ---------- */
+
+/* A twin made by the real transaction for `canonical` and `owner`, its
+ * entries filled with `fill` (0: empty, every entry invalid). */
+static PAGXW_PAGE_TABLE_SHADOW make_twin(uint64_t canonical, HANDLE owner, uint8_t fill)
+{
+    PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+    PAGXW_PAGE_TABLE_SHADOW s = NULL;
+
+    if (AgxwPageTableTransactionBeginLocked(&A, &tx) != STATUS_SUCCESS)
+        return NULL;
+    if (AgxwPageTableTransactionPrepareShadowLocked(tx, canonical, NULL, owner, &s) != STATUS_SUCCESS || s == NULL) {
+        AgxwPageTableTransactionAbortLocked(tx);
+        return NULL;
+    }
+    AgxwPageTableTransactionCommitLocked(tx);
+    memset(s->HardwareCpuAddress, fill, 16384);
+    return s;
+}
+
+static uint64_t first_entry(PAGXW_PAGE_TABLE_SHADOW s)
+{
+    uint64_t e;
+    memcpy(&e, s->HardwareCpuAddress, sizeof(e));
+    return e;
+}
+
+static void two_processes(void)
+{
+    proc.Next = &procA;
+    procA.NumPasid = 1u;
+}
+
+/* SetRoot B published a root that is B's own fresh, empty twin (or nothing). */
+static int published_own_fresh(PAGXW_PAGE_TABLE_SHADOW not_this)
+{
+    PAGXW_PAGE_TABLE_SHADOW pub;
+    if (model.set_root_published == 0u) return 1;
+    pub = shadow_by_hardware(model.set_root_root);
+    return pub != NULL && pub != not_this && pub->OwnerProcess == &proc &&
+           reserve_twin_zero(model.set_root_root) && (!RULE_B_OWNERSHIP || ROOT_OWNER_IS(pub, &proc));
+}
+
+static void o_set_root_ownership(void)
+{
+    NTSTATUS sm, sd;
+    PAGXW_PAGE_TABLE_SHADOW sh, ta, u, tb, rb;
+    uint64_t ta_hw, u_hw, e0, g0;
+    int ta_slot;
+    LONG m0;
+
+    begin("B", "o1_set_root_other_process_twin");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);          /* B's desired root */
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    two_processes();                                     /* A alive, with no device */
+    ta = make_twin(0x39000000ull, &procA, 0);            /* A's root: an empty twin */
+    ta_hw = ta ? (uint64_t)ta->HardwarePhysicalAddress.QuadPart : 0u;
+    procA.RootPhysicalAddress = ta_hw;
+    procA.RootEntries = agxw_page_table_entry_count(2u);
+    set_root(0, 0x39000000ull);                          /* B names A's root page */
+    CHECK(sm == 0 && ta != NULL && ta->InUse && ta->OwnerProcess == &procA &&
+          (uint64_t)ta->HardwarePhysicalAddress.QuadPart == ta_hw && procA.RootPhysicalAddress == ta_hw,
+          "A's root twin stays A's: in use, owned by A, still A's root, never released for B "
+          "(in use %u, owner A %d, A's root kept %d)", ta ? ta->InUse : 0, ta && ta->OwnerProcess == &procA,
+          procA.RootPhysicalAddress == ta_hw);
+    CHECK(A.PagingPoisoned == 0 && model.set_root_root != ta_hw && published_own_fresh(ta),
+          "B never gets A's twin: what B gets is its own fresh empty twin, recorded as B's root "
+          "(published %u root 0x%llx, A's 0x%llx, poisoned %ld)", model.set_root_published,
+          (unsigned long long)model.set_root_root, (unsigned long long)ta_hw, (long)A.PagingPoisoned);
+
+    begin("B", "o2_set_root_after_owner_destroyed");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    two_processes();
+    ta = make_twin(0x3a000000ull, &procA, 0xcd);         /* A's root, with entries */
+    ta_hw = ta ? (uint64_t)ta->HardwarePhysicalAddress.QuadPart : 0u;
+    ta_slot = reserve_index(ta_hw);
+    procA.RootPhysicalAddress = ta_hw;
+    AgxwReleasePageTableShadowsForProcessLocked(&A, &procA);   /* A's DestroyProcess */
+    proc.Next = NULL;
+    u = make_twin(0x3a000000ull, NULL, 0);               /* the page recycled: a table of no process */
+    u_hw = u ? (uint64_t)u->HardwarePhysicalAddress.QuadPart : 0u;
+    printf("NOTE B o2_set_root_after_owner_destroyed: the recycled table uses A's twin record: %s\n",
+           reserve_index(u_hw) == ta_slot ? "yes" : "no");
+    m0 = process_marks(NULL);
+    set_root(0, 0x3a000000ull);
+    CHECK(sm == 0 && u != NULL && A.PagingPoisoned == 0 && model.set_root_published == 0u,
+          "B's SetRoot on A's recycled root page publishes nothing and poisons nothing "
+          "(published %u root 0x%llx, recycled table 0x%llx, poisoned %ld)", model.set_root_published,
+          (unsigned long long)model.set_root_root, (unsigned long long)u_hw, (long)A.PagingPoisoned);
+    CHECK(u != NULL && u->InUse && u->OwnerProcess == NULL && reserve_twin_zero(u_hw) &&
+          process_marks(NULL) == m0 + 1,
+          "the recycled table is left as it was (no process, no entries of A) and B's devices go into error "
+          "(marks %ld -> %ld)", (long)m0, (long)process_marks(NULL));
+
+    begin("B", "o3_set_root_unowned_table");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    u = make_twin(0x3b000000ull, NULL, 0);               /* an empty table of no process */
+    u_hw = u ? (uint64_t)u->HardwarePhysicalAddress.QuadPart : 0u;
+    set_root(0, 0x3b000000ull);
+    CHECK(sm == 0 && u != NULL && A.PagingPoisoned == 0 && model.set_root_published == 0u &&
+          u->OwnerProcess == NULL && process_marks(NULL) == 1,
+          "an empty unowned table is never B's root: nothing published, the table still no process's, "
+          "B's devices in error (published %u root 0x%llx, table 0x%llx, poisoned %ld, marks %ld)",
+          model.set_root_published, (unsigned long long)model.set_root_root, (unsigned long long)u_hw,
+          (long)A.PagingPoisoned, (long)process_marks(NULL));
+
+    begin("B", "o3_set_root_own_non_root_table");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    tb = make_twin(0x3c000000ull, &proc, 0xcd);          /* B's own leaf or directory, with entries */
+    e0 = tb ? first_entry(tb) : 0u;
+    g0 = tb ? tb->Generation : 0u;
+    set_root(0, 0x3c000000ull);
+    CHECK(sm == 0 && tb != NULL && A.PagingPoisoned == 0 && model.set_root_published == 0u &&
+          tb->OwnerProcess == &proc && first_entry(tb) == e0 && tb->Generation == g0 && process_marks(NULL) == 1,
+          "B's own non-root table is never its root: nothing published, the table unchanged, B's devices "
+          "in error, the adapter not poisoned (published %u, poisoned %ld, marks %ld)",
+          model.set_root_published, (long)A.PagingPoisoned, (long)process_marks(NULL));
+
+    begin("B", "o3_set_root_rebound_twin");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    model_add_allocation((HANDLE)0x1401);
+    {
+        PFN_NUMBER table[4] = {0x1400000u, 0x1400001u, 0x1400002u, 0x1400003u};
+        sd = vidmm_map(&dev, (HANDLE)0x1401, 84000, 4, 0, table);   /* with an allocation: never bound */
+    }
+    rb = make_twin((uint64_t)0x1400000u << PAGE_SHIFT, &proc, 0xcd);   /* B's existing twin of that page */
+    e0 = rb ? first_entry(rb) : 0u;
+    g0 = rb ? rb->Generation : 0u;
+    set_root(AGXW_SEGMENT_APERTURE, (UINT64)84000 * PAGE_SIZE);
+    CHECK(sm == 0 && sd == 0 && rb != NULL && !rb->BackingBound && A.PagingPoisoned == 0 &&
+          model.set_root_published == 0u && first_entry(rb) == e0 && rb->Generation == g0 &&
+          process_marks(NULL) == 1,
+          "an existing twin the bind would rebind is never published: nothing published, the twin not "
+          "rebound or changed, B's devices in error (published %u root 0x%llx, twin 0x%llx, generation "
+          "%llu -> %llu, marks %ld)", model.set_root_published, (unsigned long long)model.set_root_root,
+          rb ? (unsigned long long)rb->HardwarePhysicalAddress.QuadPart : 0ull, (unsigned long long)g0,
+          rb ? (unsigned long long)rb->Generation : 0ull, (long)process_marks(NULL));
+}
+
+static void o_flush_root_ownership(void)
+{
+    NTSTATUS sm, sd, s;
+    PAGXW_PAGE_TABLE_SHADOW sh, ta, u, tb, rb;
+    uint64_t ta_hw, e0, g0;
+    LONG m0;
+
+    begin("B", "o4_flush_root_other_process_twin");
+    sh = bind_twin(14, 88000, 0x1500000u, &sm);          /* B's VM root */
+    two_processes();
+    ta = make_twin(0x3d000000ull, &procA, 0);            /* A's root: an empty twin */
+    ta_hw = ta ? (uint64_t)ta->HardwarePhysicalAddress.QuadPart : 0u;
+    procA.RootPhysicalAddress = ta_hw;
+    s = flush_root(0, 0x3d000000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sm == 0 && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS && A.PagingPoisoned == 0,
+          "B's FLUSH_TLB naming A's root page succeeds over every ASID (0x%08x, %u)", s, model.tlbi);
+    CHECK(ta != NULL && ta->InUse && ta->OwnerProcess == &procA && procA.RootPhysicalAddress == ta_hw,
+          "and A's root twin stays A's, never released for B (in use %u, owner A %d, A's root kept %d)",
+          ta ? ta->InUse : 0, ta && ta->OwnerProcess == &procA, procA.RootPhysicalAddress == ta_hw);
+
+    begin("B", "o5_flush_root_after_owner_destroyed");
+    sh = bind_twin(14, 88000, 0x1500000u, &sm);
+    two_processes();
+    ta = make_twin(0x3e000000ull, &procA, 0xcd);
+    procA.RootPhysicalAddress = ta ? (uint64_t)ta->HardwarePhysicalAddress.QuadPart : 0u;
+    AgxwReleasePageTableShadowsForProcessLocked(&A, &procA);
+    proc.Next = NULL;
+    u = make_twin(0x3e000000ull, NULL, 0);
+    s = flush_root(0, 0x3e000000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sm == 0 && u != NULL && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS &&
+          u->InUse && u->OwnerProcess == NULL && reserve_twin_zero((uint64_t)u->HardwarePhysicalAddress.QuadPart) &&
+          process_marks(NULL) == 1,
+          "B's FLUSH_TLB on A's recycled root page flushes every ASID, never aims at the recycled table, "
+          "changes nothing and puts B's devices in error (0x%08x, %u, marks %ld)", s, model.tlbi,
+          (long)process_marks(NULL));
+
+    begin("B", "o6_flush_root_non_root_tables");
+    sh = bind_twin(14, 88000, 0x1500000u, &sm);
+    u = make_twin(0x3f000000ull, NULL, 0);
+    s = flush_root(0, 0x3f000000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sm == 0 && u != NULL && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS &&
+          u->OwnerProcess == NULL && process_marks(NULL) == 1,
+          "a FLUSH_TLB root that is an unowned table flushes every ASID and is never aimed at it "
+          "(0x%08x, %u, marks %ld)", s, model.tlbi, (long)process_marks(NULL));
+    tb = make_twin(0x3f800000ull, &proc, 0xcd);
+    e0 = tb ? first_entry(tb) : 0u;
+    g0 = tb ? tb->Generation : 0u;
+    m0 = process_marks(NULL);
+    model.tlbi = 0u;
+    s = flush_root(0, 0x3f800000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(tb != NULL && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS &&
+          first_entry(tb) == e0 && tb->Generation == g0 && process_marks(NULL) == m0 + 1,
+          "a FLUSH_TLB root that is B's own non-root table flushes every ASID and changes nothing "
+          "(0x%08x, %u, marks %ld -> %ld)", s, model.tlbi, (long)m0, (long)process_marks(NULL));
+    model_add_allocation((HANDLE)0x1601);
+    {
+        PFN_NUMBER table[4] = {0x1600000u, 0x1600001u, 0x1600002u, 0x1600003u};
+        sd = vidmm_map(&dev, (HANDLE)0x1601, 92000, 4, 0, table);
+    }
+    rb = make_twin((uint64_t)0x1600000u << PAGE_SHIFT, &proc, 0xcd);
+    e0 = rb ? first_entry(rb) : 0u;
+    g0 = rb ? rb->Generation : 0u;
+    m0 = process_marks(NULL);
+    model.tlbi = 0u;
+    s = flush_root(AGXW_SEGMENT_APERTURE, (UINT64)92000 * PAGE_SIZE,
+                   (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sd == 0 && rb != NULL && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS &&
+          !rb->BackingBound && first_entry(rb) == e0 && rb->Generation == g0 && process_marks(NULL) == m0 + 1,
+          "a FLUSH_TLB root whose page has an existing unbound twin flushes every ASID and neither binds nor "
+          "rebinds it (0x%08x, %u, generation %llu -> %llu, marks %ld -> %ld)", s, model.tlbi,
+          (unsigned long long)g0, rb ? (unsigned long long)rb->Generation : 0ull, (long)m0,
+          (long)process_marks(NULL));
+
+    begin("B", "f4_flush_own_root_targets");
+    sh = bind_twin(14, 88000, 0x1500000u, &sm);
+    proc.RootPhysicalAddress = (uint64_t)sh->HardwarePhysicalAddress.QuadPart;   /* B's recorded root */
+    proc.RootEntries = agxw_page_table_entry_count(2u);
+    s = flush_root(AGXW_SEGMENT_APERTURE, (UINT64)88000 * PAGE_SIZE, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sm == 0 && s == STATUS_SUCCESS && model.tlbi == 1u && process_marks(NULL) == 0,
+          "a FLUSH_TLB of B's own root invalidates exactly B's ASID (0x%08x, %u invalidated)", s, model.tlbi);
+}
+
+/* ---- rule B: B-1 to B-3 (zeroing, the historical root, non-root tables) - */
+
+#if HARNESS_CPU_SHADOW_INITIAL
+#define PREPARE_CPU_SHADOW(tx, cpu, owner, initial, out) \
+    AgxwPageTableTransactionPrepareCpuShadowLocked((tx), (cpu), (owner), (initial), (out))
+#else
+#define PREPARE_CPU_SHADOW(tx, cpu, owner, initial, out) \
+    ((void)(initial), AgxwPageTableTransactionPrepareCpuShadowLocked((tx), (cpu), (owner), (out)))
+#endif
+
+/* The publish probe: 1 when every byte of the root's 16 KiB is zero. */
+static int probe_zero(uint64_t root)
+{
+    PAGXW_PAGE_TABLE_SHADOW s = shadow_by_hardware(root);
+    if (s == NULL || s->HardwareCpuAddress == NULL) return 0;
+    for (unsigned b = 0; b < 16384u; b++)
+        if (((const uint8_t *)s->HardwareCpuAddress)[b] != 0u) return 0;
+    return 1;
+}
+
+static int twin_zero(PAGXW_PAGE_TABLE_SHADOW s)
+{
+    if (s == NULL || s->HardwareCpuAddress == NULL) return 0;
+    for (unsigned b = 0; b < 16384u; b++)
+        if (((const uint8_t *)s->HardwareCpuAddress)[b] != 0u) return 0;
+    return 1;
+}
+
+/* B's level-1 update with one segment-0 child entry naming `canonical`; the
+ * staged entry and the twin it points at. */
+static NTSTATUS b_directory_names(uint64_t canonical, uint64_t *entry, PAGXW_PAGE_TABLE_SHADOW *twin)
+{
+    PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE up;
+    DXGK_PTE pte = table_pte(0, canonical);
+    uint32_t invalidated = 0u;
+    NTSTATUS s;
+
+    *entry = ~0ull;
+    *twin = NULL;
+    memset(&up, 0, sizeof(up));
+    up.PageTableLevel = 1u;
+    up.hProcess = &proc;
+    up.FirstPteVirtualAddress = 0x80000000ull;
+    up.pPageTableEntries = &pte;
+    s = AgxwPageTableTransactionBeginLocked(&A, &tx);
+    if (s == STATUS_SUCCESS) s = PREPARE_TABLE(tx, &up, entry, 1u, &invalidated);
+    if (s == STATUS_SUCCESS) AgxwPageTableTransactionCommitLocked(tx);
+    else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+    if (s == STATUS_SUCCESS && (*entry & 1u) != 0u)
+        *twin = shadow_by_hardware(*entry & UINT64_C(0x0000ffffffffc000));
+    return s;
+}
+
+static uint8_t vidmm_table_page[16384] __attribute__((aligned(16384)));   /* VidMm's CPU alias of page X */
+static uint8_t vidmm_table_page2[16384] __attribute__((aligned(16384)));  /* and of another table page */
+
+static void b_zeroing_history_tables(void)
+{
+    NTSTATUS sm, sa, su, s;
+    PAGXW_PAGE_TABLE_SHADOW sh, ta, t, cs;
+    uint64_t ta_hw, first, entry;
+    int k;
+
+    begin("B", "b7_new_twin_zeroed");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    model.publish_probe = probe_zero;
+    set_root(0, 0x3a800000ull);                          /* the record holds 0xab bytes */
+    first = model.set_root_root;
+    CHECK(sm == 0 && model.set_root_published == 1u && reserve_index(first) >= 0 && model.publish_zero == 1,
+          "an empty root twin has every entry invalid at the moment SetRoot publishes it, though its "
+          "reserve record held old bytes (published %u, zero at publish %d)", model.set_root_published,
+          model.publish_zero);
+    two_processes();
+    ta = make_twin(0x3a900000ull, &procA, 0xcd);         /* A's twin, with entries */
+    k = ta ? reserve_index((uint64_t)ta->HardwarePhysicalAddress.QuadPart) : -1;
+    AgxwReleasePageTableShadowsForProcessLocked(&A, &procA);   /* A's DestroyProcess */
+    proc.Next = NULL;
+    if (k >= 0) memset(reserve_mem[k], 0xee, sizeof(reserve_mem[k]));   /* stale bytes left behind */
+    set_root(0, 0x3aa00000ull);                          /* B: another new root */
+    CHECK(k >= 0 && model.set_root_published == 2u && reserve_index(model.set_root_root) == k &&
+          model.publish_zero == 1,
+          "a recycled record that held entries is handed out again with every entry invalid at publish "
+          "(record %d reused %d, zero at publish %d)", k, reserve_index(model.set_root_root), model.publish_zero);
+
+    begin("B", "b8_set_root_other_process_history");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    two_processes();
+    {
+        PFN_NUMBER table[4] = {0x1700000u, 0x1700001u, 0x1700002u, 0x1700003u};
+        sa = vidmm_map(NULL, NULL, 96000, 4, 0, table);          /* A's root table page */
+    }
+    ta = make_twin((uint64_t)0x1700000u << PAGE_SHIFT, &procA, 0xcd);   /* bound there */
+    ta_hw = ta ? (uint64_t)ta->HardwarePhysicalAddress.QuadPart : 0u;
+    procA.RootPhysicalAddress = ta_hw;
+    procA.RootEntries = agxw_page_table_entry_count(2u);
+    su = vidmm_unmap(NULL, NULL, 96000, 4);              /* A's history now names page 96000 */
+    model.publish_probe = probe_zero;
+    set_root(AGXW_SEGMENT_APERTURE, (UINT64)96000 * PAGE_SIZE);
+    t = model.set_root_published ? shadow_by_hardware(model.set_root_root) : NULL;
+    CHECK(sa == 0 && su == 0 && ta != NULL && ta->LastBackingAperturePage == 96000u &&
+          model.set_root_root != ta_hw && (model.set_root_published == 0u ||
+                                           (t != NULL && t->OwnerProcess == &proc && model.publish_zero == 1)) &&
+          ta->InUse && ta->OwnerProcess == &procA && first_entry(ta) == 0xcdcdcdcdcdcdcdcdull,
+          "A alive: B's SetRoot on the page of A's historical root publishes nothing of A's "
+          "(published %u root 0x%llx, A's 0x%llx, zero %d)", model.set_root_published,
+          (unsigned long long)model.set_root_root, (unsigned long long)ta_hw, model.publish_zero);
+    AgxwReleasePageTableShadowsForProcessLocked(&A, &procA);
+    proc.Next = NULL;
+    set_root(AGXW_SEGMENT_APERTURE, (UINT64)96000 * PAGE_SIZE);
+    t = model.set_root_published ? shadow_by_hardware(model.set_root_root) : NULL;
+    CHECK(model.set_root_published == 0u || (t != NULL && t->OwnerProcess == &proc && model.publish_zero == 1),
+          "A destroyed: the same SetRoot publishes nothing that held A's entries (published %u, zero %d)",
+          model.set_root_published, model.publish_zero);
+
+    begin("B", "b9_directory_names_other_process_table");
+    A.ProcessList = &proc;
+    two_processes();
+    procA.DeviceReferences = 1u;                         /* (i) A alive, the table in use */
+    ta = make_twin(0x3b100000ull, &procA, 0xcd);
+    s = b_directory_names(0x3b100000ull, &entry, &t);
+    CHECK(ta != NULL && s == STATUS_SUCCESS && t != NULL && t != ta && t->OwnerProcess == &proc && twin_zero(t) &&
+          ta->InUse && ta->OwnerProcess == &procA,
+          "A alive with the table in use: B's entry points at B's own empty twin, A's stays A's "
+          "(0x%08x, entry 0x%llx)", s, (unsigned long long)entry);
+    procA.DeviceReferences = 0u;                         /* (ii) A alive, the table dropped */
+    ta = make_twin(0x3b200000ull, &procA, 0xcd);
+    s = b_directory_names(0x3b200000ull, &entry, &t);
+    printf("NOTE B b9_directory_names_other_process_table: (ii) A's dropped table twin %s\n",
+           ta != NULL && ta->InUse && ta->OwnerProcess == &procA ? "kept (coexist)" : "reclaimed");
+    CHECK(s == STATUS_SUCCESS && t != NULL && t->OwnerProcess == &proc && twin_zero(t),
+          "A alive having dropped the table: B's entry points at B's own empty twin (0x%08x, entry 0x%llx)",
+          s, (unsigned long long)entry);
+    /* (iii) VidMm recycles A's table page X to B. VidMm's page still holds the
+     * hardware-format entries the driver wrote there for A. */
+    ta = make_twin(0x3b300000ull, &procA, 0xcd);
+    memset(vidmm_table_page, 0xcd, sizeof(vidmm_table_page));
+    model_add_cpu_page(vidmm_table_page, 0x3b300000ull);
+    AgxwReleasePageTableShadowsForProcessLocked(&A, &procA);   /* A's DestroyProcess */
+    proc.Next = NULL;
+    {
+        PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+        cs = NULL;
+        sa = AgxwPageTableTransactionBeginLocked(&A, &tx);
+        if (sa == STATUS_SUCCESS)
+            sa = PREPARE_CPU_SHADOW(tx, vidmm_table_page, &proc, TRUE, &cs);   /* B's InitialUpdate of X */
+        if (sa == STATUS_SUCCESS) AgxwPageTableTransactionCommitLocked(tx);
+        else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+    }
+    s = b_directory_names(0x3b300000ull, &entry, &t);
+    CHECK(sa == STATUS_SUCCESS && cs != NULL && cs->OwnerProcess == &proc && twin_zero(cs),
+          "the page recycled to B: B's first (initial) UPDATE of it makes a twin with none of A's entries "
+          "(0x%08x, first entry 0x%llx)", sa, cs ? (unsigned long long)first_entry(cs) : 0ull);
+    CHECK(s == STATUS_SUCCESS && t != NULL && t == cs && twin_zero(t),
+          "and B's directory entry naming that page points at that twin, still empty (0x%08x, entry 0x%llx)",
+          s, (unsigned long long)entry);
 }
 
 /* ---- rule A: after an unmap no GPU entry keeps the old page ------------- */
@@ -428,7 +1459,7 @@ static void a_unmap(void)
     memset(&ad, 0, sizeof(ad));
     ad.SegmentId = 0;
     ad.SegmentOffset = sh->CanonicalPhysicalAddress;
-    ok = AgxwResolveGpuPhysicalAddressLocked(&A, &ad, (SIZE_T)AGXW_PAGE_SIZE, &proc, &pa);
+    ok = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_TABLE, &pa);
     CHECK(ok && pa == (uint64_t)sh->HardwarePhysicalAddress.QuadPart,
           "the kept twin is still what its canonical address resolves to (ok=%u)", ok);
 
@@ -455,10 +1486,504 @@ static void a_unmap(void)
     memset(&ad, 0, sizeof(ad));
     ad.SegmentId = AGXW_SEGMENT_APERTURE;
     ad.SegmentOffset = (UINT64)30000 * PAGE_SIZE;
-    ok = AgxwResolveGpuPhysicalAddressLocked(&A, &ad, (SIZE_T)AGXW_PAGE_SIZE, &proc, &pa);
+    ok = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_TABLE, &pa);
     CHECK(sm == 0 && su == 0 && sx == 0 && !(ok && pa == (uint64_t)sh->HardwarePhysicalAddress.QuadPart),
           "a new table page mapped at a reused offset never resolves to the old page's twin (ok=%u pa=0x%llx)",
           ok, (unsigned long long)pa);
+}
+
+/* ---- rule A, ruling 1: revoke a range ------------------------------------ */
+
+#ifndef AGXW_RULE_A_DETAIL_REVOKED
+#define AGXW_RULE_A_DETAIL_REVOKED 27u
+#endif
+
+static uint64_t leaf_for(uintptr_t alloc, SIZE_T page)
+{
+    return ((uint64_t)backing_pfn(alloc, page) << PAGE_SHIFT) | 0x3u;   /* valid, page */
+}
+
+static void twin_set(PAGXW_PAGE_TABLE_SHADOW s, unsigned index, uint64_t entry)
+{
+    memcpy((uint8_t *)s->HardwareCpuAddress + index * 8u, &entry, sizeof(entry));
+}
+
+static uint64_t twin_get(PAGXW_PAGE_TABLE_SHADOW s, unsigned index)
+{
+    uint64_t e;
+    memcpy(&e, (const uint8_t *)s->HardwareCpuAddress + index * 8u, sizeof(e));
+    return e;
+}
+
+static void a_revoke(void)
+{
+    NTSTATUS sm, sx, sy, sc, su;
+    PAGXW_PAGE_TABLE_SHADOW t1, t2, t3 = NULL;
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const uint64_t fx = leaf_for((uintptr_t)x, 0), fy = leaf_for((uintptr_t)y, 0), ptr = 0x40000000ull | 0x3u;
+    ULONG da = 0, db = 0;
+    LONG ma, mb;
+
+    begin("A", "a8_revoke_every_naming_leaf");
+    A.ProcessList = &proc;
+    two_processes();
+    model_add_allocation(x);
+    model_add_allocation(y);
+    t1 = bind_twin(4, 16384, 0x700000u, &sm);            /* B's leaf table */
+    sx = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    sy = vidmm_map(&dev, y, 20100, 4, 0, NULL);          /* a neighbour that stays mapped */
+    twin_set(t1, 0, fx);                                  /* names x's frame */
+    twin_set(t1, 2, fy);                                  /* names y's frame: must survive */
+    twin_set(t1, 3, ptr);                                 /* a table pointer: must survive */
+    /* A's leaf table, made from VidMm's page (a recorded write: the twin's
+     * frame summary is taken when it is made); its entry 5 names the frame
+     * holding x's third page. Every kernel writer of a twin records what it
+     * writes or writes zeros (the commit, a twin's creation, the drop, the
+     * revoke); a byte written past them is failure mode A8. */
+    memset(vidmm_table_page2, 0, sizeof(vidmm_table_page2));
+    {
+        uint64_t e = (((uint64_t)backing_pfn((uintptr_t)x, 2) << PAGE_SHIFT) & ~0x3fffull) | 0x3u;
+        memcpy(vidmm_table_page2 + 5 * 8, &e, sizeof(e));
+    }
+    model_add_cpu_page(vidmm_table_page2, 0x3c100000ull);
+    t2 = NULL;
+    {
+        PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+        sc = AgxwPageTableTransactionBeginLocked(&A, &tx);
+        if (sc == STATUS_SUCCESS) sc = PREPARE_CPU_SHADOW(tx, vidmm_table_page2, &procA, FALSE, &t2);
+        if (sc == STATUS_SUCCESS) AgxwPageTableTransactionCommitLocked(tx);
+        else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+    }
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    memcpy(vidmm_table_page + 7 * 8, &fx, sizeof(fx));    /* a twin made by copying VidMm's page */
+    model_add_cpu_page(vidmm_table_page, 0x3c200000ull);
+    {
+        PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+        sc = AgxwPageTableTransactionBeginLocked(&A, &tx);
+        if (sc == STATUS_SUCCESS) sc = PREPARE_CPU_SHADOW(tx, vidmm_table_page, &proc, FALSE, &t3);
+        if (sc == STATUS_SUCCESS) AgxwPageTableTransactionCommitLocked(tx);
+        else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+    }
+    su = vidmm_unmap(&dev, x, 20000, 4);                 /* VidMm does NOT invalidate first */
+    ma = process_marks_of(&procA, &da);
+    mb = process_marks_of(&proc, &db);
+    CHECK(sm == 0 && sx == 0 && sy == 0 && sc == 0 && t2 != NULL && t3 != NULL && su == 0 &&
+          twin_get(t1, 0) == 0u && twin_get(t2, 5) == 0u && twin_get(t3, 7) == 0u,
+          "after the unmap no leaf names the range: B's, A's and a copied twin's leaves are invalid "
+          "(0x%llx 0x%llx 0x%llx)", (unsigned long long)twin_get(t1, 0),
+          t2 ? (unsigned long long)twin_get(t2, 5) : 0ull, t3 ? (unsigned long long)twin_get(t3, 7) : 0ull);
+    CHECK(twin_get(t1, 2) == fy && twin_get(t1, 3) == ptr,
+          "a neighbour's leaf and a table pointer are left as they were (0x%llx 0x%llx)",
+          (unsigned long long)twin_get(t1, 2), (unsigned long long)twin_get(t1, 3));
+    CHECK(model.g17_flush_notes >= 1u && A.PagingRevokedLeaves == 3,
+          "the GPU's translation cache is flushed before the unmap returns, and the three revoked leaves "
+          "are counted (flushes %u, revoked %ld)", model.g17_flush_notes, (long)A.PagingRevokedLeaves);
+    CHECK(ma == 1 && da == AGXW_RULE_A_DETAIL_REVOKED && mb == 1 && db == AGXW_RULE_A_DETAIL_REVOKED,
+          "both processes whose leaves were revoked are marked (A %ld detail %lu, B %ld detail %lu)",
+          (long)ma, (unsigned long)da, (long)mb, (unsigned long)db);
+
+    begin("A", "a9_revoke_only_when_unmap_completes");
+    A.ProcessList = &proc;
+    model_add_allocation(x);
+    t1 = bind_twin(4, 16384, 0x700000u, &sm);
+    sx = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    twin_set(t1, 0, fx);
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
+            ledger[i].DisplayReferenceCount = 1;         /* an unmap that may be refused (c7's shape) */
+    su = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(sm == 0 && sx == 0 &&
+          ((!NT_SUCCESS(su) && twin_get(t1, 0) == fx && model.g17_flush_notes == 0u && process_marks(NULL) == 0) ||
+           (NT_SUCCESS(su) && twin_get(t1, 0) == 0u)),
+          "the revoke happens only when the unmap completes: refused, nothing changed; completed, the leaf "
+          "revoked (0x%08x, leaf 0x%llx, flushes %u)", su, (unsigned long long)twin_get(t1, 0),
+          model.g17_flush_notes);
+
+    begin("A", "a10_revoke_flushes_every_asid");
+    A.ProcessList = &proc;
+    model.g14 = TRUE;
+    A.HardwareState.started = 1u;
+    A.UserUat.kernel_root_configured = 1u;
+    A.UserUat.ops.tlbi_asid = model_tlbi_asid;
+    model_add_allocation(x);
+    t1 = bind_twin(4, 16384, 0x700000u, &sm);
+    sx = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    twin_set(t1, 0, fx);
+    su = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(sm == 0 && sx == 0 && su == 0 && twin_get(t1, 0) == 0u && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS,
+          "on G13/G14 a revoke invalidates every user ASID before the unmap returns (0x%08x, leaf 0x%llx, %u)",
+          su, (unsigned long long)twin_get(t1, 0), model.tlbi);
+}
+
+/* ---- ruling 8: the real UPDATE_PAGE_TABLE path, through BuildPagingBuffer -- */
+
+#define U_LEAF_VA UINT64_C(0x200000000)        /* a leaf table's base: 32 MiB aligned, below the J813 driver range */
+#define U_LEAF_PA UINT64_C(0x3c200000)         /* VidMm's leaf page (vidmm_table_page) */
+#define U_ROOT_PA UINT64_C(0x3c100000)         /* A's root page (vidmm_table_page2) */
+#define U_DIR_PA UINT64_C(0x3c300000)          /* B's directory page (vidmm_table_page3) */
+#define U_FRAME_MASK UINT64_C(0x0000ffffffffc000)
+
+static DXGK_PTE u_ptes[8192];
+static uint8_t vidmm_table_page3[16384] __attribute__((aligned(16384)));
+
+/* VidMm's UPDATE_PAGE_TABLE, CPU_VIRTUAL, through the real dispatcher. */
+static NTSTATUS vidmm_update(UINT level, UINT flags, UINT start, UINT count, UINT64 va, HANDLE alloc,
+                             PAGXW_PROCESS process, void *table_page, UINT64 protection)
+{
+    DXGKARG_BUILDPAGINGBUFFER a;
+
+    memset(&a, 0, sizeof(a));
+    a.Operation = DXGK_OPERATION_UPDATE_PAGE_TABLE;
+    a.UpdatePageTable.PageTableLevel = level;
+    a.UpdatePageTable.UpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
+    a.UpdatePageTable.PageTableAddress.CpuVirtual = table_page;
+    a.UpdatePageTable.pPageTableEntries = u_ptes;
+    a.UpdatePageTable.StartIndex = start;
+    a.UpdatePageTable.NumPageTableEntries = count;
+    a.UpdatePageTable.Flags.Value = flags;
+    a.UpdatePageTable.FirstPteVirtualAddress = va;
+    a.UpdatePageTable.hAllocation = alloc;
+    a.UpdatePageTable.hProcess = process;
+    a.UpdatePageTable.DriverProtection = protection;
+    return paging(&a);
+}
+
+/* A leaf DXGK_PTE naming one 4 KiB aperture page. */
+static DXGK_PTE aperture_pte(SIZE_T page)
+{
+    DXGK_PTE p;
+    memset(&p, 0, sizeof(p));
+    p.Valid = 1;
+    p.Segment = AGXW_SEGMENT_APERTURE;
+    p.PageAddress = page;
+    return p;
+}
+
+static void u_ptes_aperture(SIZE_T first)
+{
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 4u; i++)
+        u_ptes[i] = aperture_pte(first + i);
+}
+
+static PAGXW_PAGE_TABLE_SHADOW twin_of(uint64_t canonical, HANDLE owner)
+{
+    for (unsigned i = 0; i < SHADOWS; i++)
+        if (shadows[i].InUse && shadows[i].CanonicalPhysicalAddress == canonical &&
+            (owner == NULL || shadows[i].OwnerProcess == owner))
+            return &shadows[i];
+    return NULL;
+}
+
+static uint64_t page_get(const uint8_t *page, unsigned index)
+{
+    uint64_t e;
+    memcpy(&e, page + index * 8u, sizeof(e));
+    return e;
+}
+
+static int leaf_names(uint64_t entry, uintptr_t alloc, SIZE_T page)
+{
+    return (entry & 1u) != 0u &&
+           (entry & U_FRAME_MASK) == (((uint64_t)backing_pfn(alloc, page) << PAGE_SHIFT) & U_FRAME_MASK);
+}
+
+/* Entries of a 16 KiB page that are not zero, outside [first, first + count). */
+static unsigned nonzero_outside(const uint8_t *page, unsigned first, unsigned count)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < 2048u; i++)
+        if ((i < first || i >= first + count) && page_get(page, i) != 0u) n++;
+    return n;
+}
+
+/* B's new leaf table at U_LEAF_VA, initialised by VidMm (InitialUpdate,
+ * Repeat, one invalid PTE over all 8,192 logical entries), then X's four
+ * aperture pages at `first` mapped at entry 0. */
+static PAGXW_PAGE_TABLE_SHADOW u_leaf_mapped(HANDLE x, SIZE_T first, NTSTATUS *si, NTSTATUS *su)
+{
+    memset(vidmm_table_page, 0x5a, sizeof(vidmm_table_page));     /* a fresh page holds anything */
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    *si = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    u_ptes_aperture(first);
+    *su = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, &proc, vidmm_table_page, 0);
+    return twin_of(U_LEAF_PA, &proc);
+}
+
+static void u_update_path(void)
+{
+    NTSTATUS sm, si, su, sn, sa, sy, sd, sr, sx;
+    PAGXW_PAGE_TABLE_SHADOW t, rt, dt;
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const uint32_t n1 = agxw_page_table_entry_count(1u), n2 = agxw_page_table_entry_count(2u);
+    uint64_t leaf;
+    ULONG d = 0;
+    LONG m;
+
+    /* A14, A15: the commit records the leaf; the unmap revokes it; the old offsets do not bring it back. */
+    begin("A", "u1_update_commit_then_unmap_revokes");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    sm = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &si, &su);
+    leaf = t ? twin_get(t, 0) : 0u;
+    CHECK(sm == 0 && si == 0 && su == 0 && t != NULL && leaf_names(leaf, (uintptr_t)x, 0) &&
+          page_get(vidmm_table_page, 0) == leaf && nonzero_outside(vidmm_table_page, 0, 1) == 0u &&
+          (t->LeafFrameBloom & AgxwFrameBloomBit(AgxwUatEntryFrame(leaf))) != 0u,
+          "the real UPDATE commit writes X's leaf into the twin and VidMm's copy alike and records it in the "
+          "twin's frame summary (0x%08x 0x%08x 0x%08x, leaf 0x%llx, copy 0x%llx)", sm, si, su,
+          (unsigned long long)leaf, (unsigned long long)page_get(vidmm_table_page, 0));
+    sn = vidmm_unmap(&dev, x, 20000, 4);                  /* no invalidating UPDATE first */
+    m = process_marks(&d);
+    CHECK(sn == 0 && t != NULL && twin_get(t, 0) == 0u && A.PagingRevokedLeaves == 1 && model.g17_flush_notes >= 1u &&
+          m == 1 && d == AGXW_RULE_A_DETAIL_REVOKED,
+          "the unmap revokes the leaf the commit wrote, flushes, and marks B (0x%08x, leaf 0x%llx, revoked %ld, "
+          "marks %ld detail %lu)", sn, t ? (unsigned long long)twin_get(t, 0) : 0ull, (long)A.PagingRevokedLeaves,
+          (long)m, (unsigned long)d);
+    u_ptes_aperture(20000);
+    sa = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, &proc, vidmm_table_page, 0);
+    leaf = t ? twin_get(t, 0) : 0u;
+    CHECK(legal_answer(sa) && t != NULL && !leaf_names(leaf, (uintptr_t)x, 0) &&
+          !leaf_names(page_get(vidmm_table_page, 0), (uintptr_t)x, 0),
+          "an UPDATE naming the unmapped offsets again never makes a leaf of the old page, and Windows gets "
+          "success (0x%08x, leaf 0x%llx)", sa, (unsigned long long)leaf);
+
+    /* A4: a dropped UPDATE that moves a valid leaf leaves it invalid, not old. */
+    begin("A", "u5_dropped_move_invalidates_leaf");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    sm = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    sy = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &si, &su);
+    u_ptes_aperture(20100);                                 /* to Y's pages, with an unknown protection bit */
+    sd = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, UINT64_C(1) << 62);
+    m = process_marks(&d);
+    CHECK(sm == 0 && sy == 0 && si == 0 && su == 0 && sd == 0 && t != NULL && twin_get(t, 0) == 0u &&
+          page_get(vidmm_table_page, 0) == 0u && m == 1 && A.PagingDroppedUpdates == 1 && model.drop_journal == 1u,
+          "a refused move of a valid leaf is dropped: the leaf invalid in the twin and VidMm's copy, B marked, "
+          "the drop journalled, success (0x%08x, leaf 0x%llx, copy 0x%llx, marks %ld detail %lu)", sd,
+          t ? (unsigned long long)twin_get(t, 0) : 0ull, (unsigned long long)page_get(vidmm_table_page, 0), (long)m,
+          (unsigned long)d);
+
+    /* B23: a directory entry with no twin to be had, through the whole path. */
+    begin("B", "u2_update_directory_entry_no_twin");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    sm = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &si, &su);                  /* B's leaf table: its twin exists */
+    memset(vidmm_table_page3, 0x5a, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sx = vidmm_update(1, 0x3u, 0, n1, 0, NULL, &proc, vidmm_table_page3, 0);   /* the directory's InitialUpdate */
+    dt = twin_of(U_DIR_PA, &proc);
+    reserve_exhaust();                                      /* no record for another twin */
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, UINT64_C(0x3d000000));         /* a table page with no twin */
+    u_ptes[1] = table_pte(0, U_LEAF_PA);                    /* B's leaf table */
+    sd = vidmm_update(1, 0x0u, 0, 2u, 0, NULL, &proc, vidmm_table_page3, 0);
+    m = process_marks(&d);
+    CHECK(sm == 0 && si == 0 && su == 0 && sx == 0 && t != NULL && dt != NULL && sd == 0 && twin_get(dt, 0) == 0u &&
+          page_get(vidmm_table_page3, 0) == 0u &&
+          table_entry_names(twin_get(dt, 1), (uint64_t)t->HardwarePhysicalAddress.QuadPart) &&
+          page_get(vidmm_table_page3, 1) == twin_get(dt, 1) && m == 1 && d == AGXW_RULE_B_DETAIL_TABLE_ENTRY,
+          "through BuildPagingBuffer the entry with no twin to be had is written invalid in the twin and VidMm's "
+          "copy, the entry beside it names B's leaf twin, B is marked once (detail %lu), Windows gets success "
+          "(0x%08x 0x%08x, entries 0x%llx 0x%llx, marks %ld)", (unsigned long)d, sx, sd,
+          dt ? (unsigned long long)twin_get(dt, 0) : 0ull, dt ? (unsigned long long)twin_get(dt, 1) : 0ull, (long)m);
+
+    /* B24: the InitialUpdate's clear of VidMm's page, and no clear on a non-initial update. */
+    begin("B", "u3_initial_update_clears_vidmm_page");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    sm = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    sy = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    memset(vidmm_table_page, 0xcd, sizeof(vidmm_table_page));  /* A's entries, still in the recycled page */
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    u_ptes_aperture(20000);
+    si = vidmm_update(0, 0x2u, 4u, 4u, U_LEAF_VA + 4u * 4096u, x, &proc, vidmm_table_page, 0);  /* entry 1 only */
+    t = twin_of(U_LEAF_PA, &proc);
+    CHECK(sm == 0 && sy == 0 && si == 0 && t != NULL && leaf_names(twin_get(t, 1), (uintptr_t)x, 0) &&
+          page_get(vidmm_table_page, 1) == twin_get(t, 1) && nonzero_outside(vidmm_table_page, 1, 1) == 0u &&
+          nonzero_outside((const uint8_t *)t->HardwareCpuAddress, 1, 1) == 0u,
+          "B's InitialUpdate of the recycled page writes entry 1 as asked and leaves no other entry of A's in "
+          "VidMm's page or the twin (0x%08x, VidMm's page %u, twin %u other entries)", si,
+          nonzero_outside(vidmm_table_page, 1, 1), t ? nonzero_outside((const uint8_t *)t->HardwareCpuAddress, 1, 1) : 0u);
+    /* VidMm evicts the table and restores it at another page for the same process: a non-initial UPDATE. */
+    memcpy(vidmm_table_page2, vidmm_table_page, sizeof(vidmm_table_page2));
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    u_ptes_aperture(20100);
+    su = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 8u * 4096u, y, &proc, vidmm_table_page2, 0);  /* entry 2 */
+    rt = twin_of(U_ROOT_PA, &proc);
+    CHECK(su == 0 && rt != NULL && rt != t && leaf_names(twin_get(rt, 1), (uintptr_t)x, 0) &&
+          leaf_names(twin_get(rt, 2), (uintptr_t)y, 0) && page_get(vidmm_table_page2, 1) == twin_get(rt, 1) &&
+          page_get(vidmm_table_page2, 2) == twin_get(rt, 2),
+          "a non-initial UPDATE of the restored table keeps entry 1 (no clear) and writes entry 2 (0x%08x, "
+          "entries 0x%llx 0x%llx)", su, rt ? (unsigned long long)twin_get(rt, 1) : 0ull,
+          rt ? (unsigned long long)twin_get(rt, 2) : 0ull);
+
+    /* B25: the root publish records the owner; another process's entry naming it is written invalid. */
+    begin("B", "u4_update_root_records_owner");
+    A.ProcessList = &proc;
+    two_processes();                                        /* B -> A; A has no device */
+    proc.NumPasid = 1u;
+    memset(vidmm_table_page2, 0x5a, sizeof(vidmm_table_page2));
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sr = vidmm_update(2, 0x3u, 0, n2, 0, NULL, &procA, vidmm_table_page2, 0);   /* A's root, InitialUpdate */
+    rt = twin_of(U_ROOT_PA, &procA);
+    CHECK(sr == 0 && rt != NULL && procA.RootPhysicalAddress == (uint64_t)rt->HardwarePhysicalAddress.QuadPart &&
+          rt->OwnerProcess == &procA && ROOT_OWNER_IS(rt, &procA),
+          "a level-2 UPDATE publishes A's root and records A as the root twin's owner (0x%08x, root 0x%llx)", sr,
+          (unsigned long long)procA.RootPhysicalAddress);
+    memset(vidmm_table_page3, 0x5a, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sx = vidmm_update(1, 0x3u, 0, n1, 0, NULL, &proc, vidmm_table_page3, 0);
+    dt = twin_of(U_DIR_PA, &proc);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_ROOT_PA);                    /* B's entry names A's root page */
+    sd = vidmm_update(1, 0x0u, 0, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    t = dt ? shadow_by_hardware(twin_get(dt, 0) & U_FRAME_MASK) : NULL;
+    m = process_marks(&d);
+    CHECK(sx == 0 && sd == 0 && dt != NULL && rt != NULL && t != NULL && t != rt && t->OwnerProcess == &proc &&
+          twin_zero(t) && page_get(vidmm_table_page3, 0) == twin_get(dt, 0) && rt->InUse &&
+          rt->OwnerProcess == &procA && ROOT_OWNER_IS(rt, &procA) &&
+          procA.RootPhysicalAddress == (uint64_t)rt->HardwarePhysicalAddress.QuadPart && m == 0,
+          "B's directory entry naming A's root page names B's own fresh, empty twin, never A's root; A's root twin "
+          "is kept (not reclaimed, A without devices) with its owner and record (0x%08x 0x%08x, entry 0x%llx, "
+          "A's root 0x%llx)", sx, sd, dt ? (unsigned long long)twin_get(dt, 0) : 0ull,
+          (unsigned long long)procA.RootPhysicalAddress);
+
+    /* B25 (B16 through the UPDATE path): a lookup with no process finds any owner, A's root among them. */
+    begin("B", "u4b_system_directory_names_root");
+    A.ProcessList = &proc;
+    two_processes();
+    proc.NumPasid = 1u;
+    memset(vidmm_table_page2, 0x5a, sizeof(vidmm_table_page2));
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sr = vidmm_update(2, 0x3u, 0, n2, 0, NULL, &procA, vidmm_table_page2, 0);
+    rt = twin_of(U_ROOT_PA, &procA);
+    memset(vidmm_table_page3, 0x5a, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sx = vidmm_update(1, 0x3u, 0, n1, 0, NULL, NULL, vidmm_table_page3, 0);   /* the system process's directory */
+    dt = twin_of(U_DIR_PA, NULL);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_ROOT_PA);
+    sd = vidmm_update(1, 0x0u, 0, 1u, 0, NULL, NULL, vidmm_table_page3, 0);
+    CHECK(sr == 0 && sx == 0 && sd == 0 && rt != NULL && dt != NULL && twin_get(dt, 0) == 0u &&
+          page_get(vidmm_table_page3, 0) == 0u && rt->InUse && ROOT_OWNER_IS(rt, &procA) &&
+          A.PagingDroppedUpdates == 1,
+          "a system-process directory entry naming A's root page is written invalid (never A's root twin) and "
+          "counted, success (0x%08x 0x%08x 0x%08x, entry 0x%llx, counted %ld)", sr, sx, sd,
+          dt ? (unsigned long long)twin_get(dt, 0) : 0ull, (long)A.PagingDroppedUpdates);
+}
+
+
+/* ---- the reserve diagnostics (the reserve stays 4,096) ----------------- */
+
+#ifdef AGXW_PAGING_EVIDENCE_TWINS
+#define TWIN_EVIDENCE_PENDING() ((A.PagingEvidencePending & AGXW_PAGING_EVIDENCE_TWINS) != 0)
+#else
+#define TWIN_EVIDENCE_PENDING() 0
+#endif
+
+static uint8_t u_page4[16384] __attribute__((aligned(16384)));
+static uint8_t u_page5[16384] __attribute__((aligned(16384)));
+#define U_P4_PA UINT64_C(0x3c400000)
+#define U_P5_PA UINT64_C(0x3c500000)
+
+/* Each process's count equals the live twins it owns (B27). */
+static int twin_counts_agree(void)
+{
+    unsigned b = 0, a = 0;
+    for (unsigned i = 0; i < SHADOWS; i++) {
+        if (!shadows[i].InUse) continue;
+        if (shadows[i].OwnerProcess == &proc) b++;
+        if (shadows[i].OwnerProcess == &procA) a++;
+    }
+    return proc.PageTableTwins == b && procA.PageTableTwins == a;
+}
+
+static void b_reserve_diagnostics(void)
+{
+    NTSTATUS s[8];
+    const uint32_t n1 = agxw_page_table_entry_count(1u), n2 = agxw_page_table_entry_count(2u);
+    int agree1, agree2, agree3;
+    LONG high1, in_use2, high2, exhaustions;
+
+    begin("B", "b10_reserve_diagnostics");
+    A.ProcessList = &proc;
+    two_processes();                                   /* B -> A; A has no device */
+    proc.NumPasid = 1u;
+    proc.OwnerProcessId = (HANDLE)0x1234;
+    procA.OwnerProcessId = (HANDLE)0x5678;
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    memset(vidmm_table_page2, 0, sizeof(vidmm_table_page2));
+    memset(vidmm_table_page3, 0, sizeof(vidmm_table_page3));
+    memset(u_page4, 0, sizeof(u_page4));
+    memset(u_page5, 0, sizeof(u_page5));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    model_add_cpu_page(u_page4, U_P4_PA);
+    model_add_cpu_page(u_page5, U_P5_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    /* B: a leaf, a directory and a root; A: a leaf. */
+    s[0] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    s[1] = vidmm_update(1, 0x3u, 0, n1, 0, NULL, &proc, vidmm_table_page3, 0);
+    s[2] = vidmm_update(2, 0x3u, 0, n2, 0, NULL, &proc, vidmm_table_page2, 0);
+    s[3] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(32) << 20), NULL, &procA, u_page4, 0);
+    /* VidMm's own table (no process), then B's update of it: B claims it. */
+    s[4] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(64) << 20), NULL, NULL, u_page5, 0);
+    s[5] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA + (UINT64_C(64) << 20), NULL, &proc, u_page5, 0);
+    agree1 = twin_counts_agree();
+    high1 = A.PageTableTwinReserveHighWater;
+    CHECK(s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 && agree1 &&
+          proc.PageTableTwins == 4u && proc.PageTableTwinHighWater == 4u && procA.PageTableTwins == 1u &&
+          procA.PageTableTwinHighWater == 1u && high1 == 5 && A.PageTableTwinProcessHighWater == 4 &&
+          A.PageTableTwinProcessHighWaterPid == 0x1234,
+          "each process's twins and high-water follow what it owns, an unowned twin B claims counts for B, and "
+          "the adapter keeps the reserve's high-water and the largest process high-water with its id (B %u/%u, "
+          "A %u/%u, adapter %ld, process max %ld pid 0x%llx, agree %d)", proc.PageTableTwins,
+          proc.PageTableTwinHighWater, procA.PageTableTwins, procA.PageTableTwinHighWater, (long)high1,
+          (long)A.PageTableTwinProcessHighWater, (unsigned long long)A.PageTableTwinProcessHighWaterPid, agree1);
+    /* B's directory entry names A's dropped leaf page: A's twin is reclaimed, B gets its own. */
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_P4_PA);
+    s[6] = vidmm_update(1, 0x0u, 0, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    agree2 = twin_counts_agree();
+    in_use2 = A.PageTableTwinReserveInUse;
+    high2 = A.PageTableTwinReserveHighWater;
+    CHECK(s[6] == 0 && agree2 && procA.PageTableTwins == 0u && procA.PageTableTwinHighWater == 1u &&
+          proc.PageTableTwins == 5u && proc.PageTableTwinHighWater == 5u && in_use2 == 5 && high2 == 6,
+          "a reclaim moves the count from A to B, the high-waters stay at their peaks (B %u/%u, A %u/%u, in use "
+          "%ld, adapter high-water %ld, agree %d)", proc.PageTableTwins, proc.PageTableTwinHighWater,
+          procA.PageTableTwins, procA.PageTableTwinHighWater, (long)in_use2, (long)high2, agree2);
+    /* The reserve exhausted: B's next new table gets no twin. */
+    reserve_exhaust();
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, UINT64_C(0x3d000000));      /* entry 1 (the entries start at StartIndex) */
+    s[7] = vidmm_update(1, 0x0u, 1, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    agree3 = twin_counts_agree();
+    exhaustions = A.PageTableTwinReserveExhaustions;
+    CHECK(s[7] == 0 && agree3 && exhaustions == 1 && A.PageTableTwinExhaustionPid == 0x1234 &&
+          A.PageTableTwinExhaustionProcessTwins == 5 && model.twin_journal == 1u && model.twin_journal_pid == 0x1234u &&
+          model.twin_journal_twins == 5u && model.twin_journal_in_use == 5u && TWIN_EVIDENCE_PENDING(),
+          "the exhaustion is recorded with the process that met it (its id and its twins) and journalled, and the "
+          "diagnostics part is due (exhaustions %ld, pid 0x%llx, twins %ld, journal %u pid 0x%llx twins %lu "
+          "in use %lu, evidence %d)", (long)exhaustions, (unsigned long long)A.PageTableTwinExhaustionPid,
+          (long)A.PageTableTwinExhaustionProcessTwins, model.twin_journal,
+          (unsigned long long)model.twin_journal_pid, (unsigned long)model.twin_journal_twins,
+          (unsigned long)model.twin_journal_in_use, TWIN_EVIDENCE_PENDING());
 }
 
 int main(void)
@@ -468,13 +1993,25 @@ int main(void)
     c_random_legal_walk();
     c_map_owner_busy();
     c_replay_owner_busy();
-    c_ledger_full();
+    c_ledger_cannot_fill();
     c_unmap_owner_busy();
+    c_unmap_cpu_writer();
     c_unmap_display_holding();
+    c_unmap_display_hold_clears();
+    c_display_removal_faults();
     c_unmap_cuts_table_page();
     c_operations_recorded();
     b_resolver();
+    b_purpose_and_entries();
+    r_set_root();
+    f_flush_root();
+    o_set_root_ownership();
+    o_flush_root_ownership();
+    b_zeroing_history_tables();
     a_unmap();
+    a_revoke();
+    u_update_path();
+    b_reserve_diagnostics();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
 }
