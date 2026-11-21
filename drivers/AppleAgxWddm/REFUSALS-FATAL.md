@@ -25,7 +25,18 @@ Cross-cutting fact: every non-success inside DxgkDdiBuildPagingBuffer becomes ST
 1. The no-producer refusal with the lift off: every first GPU submit leaves DxgkDdiSubmitCommandVirtual as STATUS_INVALID_PARAMETER (Submit.c, the end of AgxwSubmitCommandVirtualInner). **Settled from Microsoft's documentation (read 2026-11-21): a per-device error, not a system stop.**
    - Source: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_submitcommandvirtual . It says that for STATUS_INVALID_PARAMETER "the OS will put the calling device in an error state".
    - The same page also says: later calls on that device fail; the submission's fence counts as completed once all earlier packets finish, and the driver should update its last completed fence to it; every other return value is a bugcheck.
-   - Obligations that follow: the driver's last-completed fence must take that value. Whether it does for a refused packet is **open**; check it in AgxwSubmitCommandVirtualInner's failure exit. Every status other than SUCCESS and INVALID_PARAMETER must stay impossible; today the inner function maps them all to INVALID_PARAMETER.
+   - The obligation is **fixed** (178-fence, 2026-11-21; integration/j813-paging-model/FAILURE-MODES-178-fence.md, the fence program's cases f1-f18 and e1-e13). Before the fix nothing moved LastCompletedFence for a refused fence, so QueryCurrentFence stayed below it.
+   - What is now true at every refusing exit of the DDI:
+     - The DDI's exits are: the lift off, a marked process, a poisoned adapter, the stop gate, malformed arguments, the G17 checks in AgxwSubmitG17Locked and G17Render.c, the TDR drain gate, and a preempt-held record not queued.
+     - Each one leaves through AgxwSubmitVirtualAnswer (Submit.c). It answers STATUS_INVALID_PARAMETER for anything but SUCCESS, so no other status can leave the DDI.
+     - It records the fence with its predecessor: the newest fence that entered either submit DDI before it (AgxwCompletionNoteSubmitFence).
+   - The fence counts as completed once LastCompletedFence reaches that predecessor: at once when nothing is in flight, otherwise in the synchronized routine that reports the earlier fence. It is monotonic and only inside DxgkCbSynchronizeExecution (AgxwCompletionApplyRefusedFencesSynchronized, Completion.c).
+   - QueryCurrentFence never answers below it, even when the synchronized boundary is busy. A DMA_PREEMPTED carries it.
+   - It is never reported as DMA_COMPLETED. The page says the OS counts it itself, and reporting a fence VidSch no longer expects is 0x119/1 (A8).
+   - Evidence for the end-of-boot read:
+     - The adapter counters RefusedFenceSeen, RefusedFenceCompleted, RefusedFenceCovered, RefusedFenceRepeated, RefusedFenceOverflow and RefusedFenceLast.
+     - The DDI journal (AgxwG17DdiJournal), reason FENCE_REFUSED: a SUBMIT entry per refusal, status AGXW_REFUSED_FENCE_JOURNAL_QUEUED, REPEATED or OVERFLOW, detail predecessor << 32 | fence. A NOTIFY entry per completion, status AGXW_REFUSED_FENCE_JOURNAL_COMPLETED, detail count << 32 | fence. The first 16 of each are written, then powers of two.
+   - Accepted limit: with all 32 slots waiting (32 devices refused while the GPU is busy), a further refused fence is counted as overflow. A newer terminal covers it, and until then QueryCurrentFence may be behind it.
    - DxgkDdiSubmitCommand (the non-virtual entry, Completion.c) allows no error at all: Microsoft's page for it says any error is a bugcheck (0x119).
    - DxgkDdiBuildPagingBuffer's page lists SUCCESS, STATUS_GRAPHICS_ALLOCATION_BUSY and STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER. The driver measured a bugcheck on ALLOCATION_BUSY from its paging path (boot 105; Paging.c, AgxwPagingFailClosed's comment); the measured rule stands.
 2. A quarantined primary makes its next unmap fatal. **Open.**

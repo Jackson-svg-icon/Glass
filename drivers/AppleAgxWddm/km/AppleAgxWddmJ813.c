@@ -271,7 +271,9 @@ Done:
  * refused submit. STATUS_NOT_SUPPORTED is internal: AgxwSubmitCommandVirtual-
  * Inner returns STATUS_INVALID_PARAMETER for every failure, the DDI's only
  * legal rejection; dxgkrnl then puts the device in error and treats the
- * SubmissionFenceId as completed after the earlier packets. The byte
+ * SubmissionFenceId as completed after the earlier packets, and the
+ * driver's LastCompletedFence follows it there (AgxwSubmitVirtualAnswer,
+ * AgxwCompletionRefuseFence; FAILURE-MODES-178-fence.md). The byte
  * offsets agxw_j813_np_classify reads are asserted in AppleAgxWddmG17Render.c. */
 /* Producer S1: the GPU-producer mode predicate. FALSE until step S4 admits
  * mode 2 (AGXW_J813_MODE_FULL_PRODUCER); every S1 rule gated on it (the
