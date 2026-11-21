@@ -80,7 +80,7 @@
   "glslang": "/Volumes/Untitled/aurora-silicon/j813/build/toolchains/glslang-native/bin/glslangValidator",
   "ninja": "/opt/homebrew/bin/ninja"
  },
- "tools_sha256_note": "The sha256 of each tools entry's resolved file; build-package.py stops before building on any difference, a missing pin or a pin without a tool, so a tool change is a commit here. Taken 2026-11-21 from the run-3668598-1 package manifest (its `tools`), checked equal to the files on disk before pinning.",
+ "tools_sha256_note": "The sha256 of each tools entry's resolved file, and as rg of the rg shim's target (rg above); build-package.py stops before building on any difference, a missing pin or a pin without a tool, so a tool change is a commit here. The tools entries' values were taken 2026-11-21 from the run-3668598-1 package manifest (its `tools`) and checked equal to the files on disk before pinning; rg was hashed from the file on disk on 2026-11-21 (no earlier record; the path names the Claude app version 2.1.326 that run-3668598-1 used).",
  "tools_sha256": {
   "clang_cl": "9d0a3f7f8ddaf3f6d8a633f7d06b2edb515e78c1929ac9edaf95f9930d8aec86",
   "lld_link": "030cb3e4e93f36334617651e5ce97ef7ff6417986228786069b4fd63e69aa771",
@@ -101,7 +101,8 @@
   "libspirv_tools_opt": "84b3f6495d64c655f1208a2b04dd36c98d966d18daa45d82e6c2e3a03e34e272",
   "libspirv_tools_link": "17c371862e80541264f361574ff22fe821cf607e9e681e92a7644bf247b308ec",
   "glslang": "6ce8f41d742835527d3e0fdca3a3b49af99896527b1d11f786bd33ea1388534c",
-  "ninja": "48761628046784f59bd789f5a72b88da99205c5849e5d19ae4d317854ae09e83"
+  "ninja": "48761628046784f59bd789f5a72b88da99205c5849e5d19ae4d317854ae09e83",
+  "rg": "3b18c0188336273cde9733380a3ef36b7d64456f7f94d9f136a16769625c5565"
  },
  "relocate": {
   "/Volumes/Untitled/aurora-silicon/asahi-workspace": "/Volumes/Untitled/aurora-silicon/common/asahi-workspace"

@@ -178,16 +178,43 @@ def kernel_import_gate(readobj_text, list_text):
             'imports_sha256': sha(('\n'.join(imports) + '\n').encode())}
 
 
-def tool_pins(tools=None):
-    """{name: {path, resolved, sha256}} of every PINS.json tools entry (`tools` is for the desk tests only)."""
+def tool_pins(tools=None, rg=None):
+    """{name: {path, resolved, sha256}} of every PINS.json tools entry and, as 'rg', of the rg shim's target (PINS
+    rg: the Claude app's binary, named by the app's version, which acts as ripgrep when started as rg). `tools` and
+    `rg` are for the desk tests only."""
     tools = PINS['tools'] if tools is None else tools
+    rg = PINS['rg'] if rg is None else rg
+    if 'rg' in tools:
+        raise Stop("a tools entry is named 'rg', the name of the rg shim's pin")
     out = {}
-    for k, p in tools.items():
+    for k, p in list(tools.items()) + [('rg', rg)]:
         rp = os.path.realpath(p)
-        if not os.path.isfile(rp):
-            raise Stop(f'the tool {k} ({p}) is missing or not a file')
+        if not os.path.isfile(rp) or (k == 'rg' and not os.access(rp, os.X_OK)):
+            raise Stop(f'the tool {k} ({p}) is missing or not a file' +
+                       (" or not executable: the rg shim's target goes when the Claude app updates; pin the new one "
+                        '(PINS.json rg and tools_sha256 rg) in a commit' if k == 'rg' else ''))
         out[k] = {'path': p, 'resolved': rp, 'sha256': fsha(rp)}
     return out
+
+
+def write_rg_shim(toolsdir, target=None):
+    shim = Path(toolsdir) / 'rg'
+    shim.write_text('#!/bin/zsh -f\nARGV0=rg exec ' + json.dumps(PINS['rg'] if target is None else target) + ' "$@"\n')
+    shim.chmod(0o755)
+    return shim
+
+
+def rg_shim_check(shim):
+    """The shim must act as ripgrep, since the build scripts' `if ... | rg -q ...; then stop` checks pass silently on
+    an rg that fails: on a known line a match must exit 0 and a non-match 1."""
+    for pattern, want in (('one-tree rg check', 0), ('not on the line', 1)):
+        try:
+            rc = subprocess.run([str(shim), '-q', '-F', pattern], input='j813 one-tree rg check\n', text=True,
+                                capture_output=True, timeout=60, env={'PATH': '/usr/bin:/bin'}).returncode
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Stop(f'the rg shim {shim} did not run: {e}')
+        if rc != want:
+            raise Stop(f'the rg shim {shim} does not act as ripgrep: `rg -q -F {pattern!r}` exited {rc}, not {want}')
 
 
 def check_tool_pins(found, expected):
@@ -515,8 +542,7 @@ def main():
     # DXVK pair (umd variant): must be the pinned pair.
     toolsdir = work / 'tools'
     toolsdir.mkdir()
-    (toolsdir / 'rg').write_text('#!/bin/zsh -f\nARGV0=rg exec ' + json.dumps(PINS['rg']) + ' "$@"\n')
-    (toolsdir / 'rg').chmod(0o755)
+    rg_shim_check(write_rg_shim(toolsdir))
     base = {'PATH': f"{toolsdir}:{Path(T['umd_python']).parent}:{sysp}", 'HOME': os.path.expanduser('~'),
             'LANG': 'en_US.UTF-8'}
     denv = dict(base, TMPDIR=str(work / 'tmp-dxvk'), DXVK_SOURCE=dp['source'], TOOLCHAINS=PINS['toolchains'],
