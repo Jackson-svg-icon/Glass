@@ -295,6 +295,8 @@ typedef struct _AGXW_PROCESS {
     /* the reserve diagnostics: the process's id, its live twins and their high-water */
     HANDLE OwnerProcessId;
     ULONG PageTableTwins, PageTableTwinHighWater;
+    /* the process's never-reused ordinal (AgxwProcessOrdinalLocked) */
+    ULONG64 DirectBindingGeneration;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 typedef struct _AGXW_DEVICE {
     ULONG Magic;

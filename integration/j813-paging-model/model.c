@@ -590,7 +590,16 @@ VOID AgxwNoteUserUatProcessPageTableMutationLocked(PAGXW_ADAPTER Adapter, HANDLE
     model.mutation_va = MutationVa;
     model.mutation_length = MutationLength;
 }
-ULONG64 AgxwProcessOrdinalLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle) { (void)Adapter; (void)ProcessHandle; return 1u; }
+/* Process.c's: the process found by value in the list, then its ordinal (its
+ * DirectBindingGeneration, never reused); 1 for a process the case left at
+ * 0, as the stand-in always answered; 0 for a handle no live process has. */
+ULONG64 AgxwProcessOrdinalLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle)
+{
+    for (PAGXW_PROCESS p = Adapter->ProcessList; p != NULL; p = p->Next)
+        if ((HANDLE)p == ProcessHandle)
+            return p->DirectBindingGeneration != 0u ? p->DirectBindingGeneration : 1u;
+    return 0u;
+}
 VOID AgxwG17RenderJournalTwinExhausted(PAGXW_ADAPTER Adapter, ULONG ProcessTwins, ULONG ReserveInUse, ULONG64 ProcessId)
 {
     (void)Adapter;

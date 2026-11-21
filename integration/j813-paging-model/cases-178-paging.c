@@ -1431,8 +1431,50 @@ static void p8_map_dead_cases(void)
     p8_map_dead_unmap_waits();
 }
 
+/* The review of 524c583e: the entry's owner process is matched by value,
+ * so a new process created at a destroyed one's address would match it (the
+ * ABA the allocation stamp closed). Process P maps W through its device; P
+ * is destroyed and a new process Q is created in the same block (a new
+ * ordinal); a zero-and-mark on W's entry must not mark Q, and with no live
+ * owner takes the path of an entry whose owner is gone (the GPU off). */
+static void p8_virtual_owner_process_recycled(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308;
+    PAGXW_PROCESS block;
+    PAGXW_DEVICE device;
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "p8_virtual_owner_process_recycled");
+    ok = v_tables(x, y);
+    block = (PAGXW_PROCESS)calloc(1, sizeof(*block));
+    block->Magic = AGXW_PROCESS_MAGIC;
+    block->Adapter = &A;
+    block->NumPasid = 1u;
+    block->DirectBindingGeneration = 100u;                    /* P */
+    block->Next = proc.Next;
+    proc.Next = block;
+    device = (PAGXW_DEVICE)calloc(1, sizeof(*device));
+    device->Magic = AGXW_DEVICE_MAGIC;
+    device->Adapter = &A;
+    device->KmdProcess = block;
+    model_add_allocation(w);
+    s[0] = vidmm_map(device, w, 20200, 4, 0, NULL);
+    free(device);
+    block->DirectBindingGeneration = 101u;                    /* P destroyed, Q created at its address */
+    block->G17DroppedUpdates = 0;
+    s[1] = v_transfer(w, 0, 16384u, U_LEAF_VA, U_LEAF_VA + 3u * 16384u);   /* zero-and-mark on W */
+    CHECK(ok && all_success(s, 2) && block->G17DroppedUpdates == 0 && model.gpu_off_calls == 1u,
+          "a zero-and-mark never marks a new process created at the owner's address: no live owner, the GPU off "
+          "(tables %d, 0x%08x 0x%08x, new process marked %ld, offs %u)", ok, s[0], s[1], (long)block->G17DroppedUpdates,
+          model.gpu_off_calls);
+    proc.Next = block->Next;
+    free(block);
+}
+
 static void p8_unmap_handle_cases(void)
 {
+    p8_virtual_owner_process_recycled();
     p8_map_over_dead_entry_no_read();
     p8_map_over_dead_entry_recycled_busy();
     p8_virtual_owner_device_destroyed();

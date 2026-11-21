@@ -307,3 +307,10 @@ The coordinator (verbatim, in part): "A live entry whose allocation is dead (its
   - p8_map_dead_recycled_busy (the new allocation at the recycled address neither asked nor marked);
   - p8_map_dead_unmap_waits (the implied UNMAP waits for the display with DeviceLock released, and the MAP is planned anew after it).
 - On CPU users: a dead allocation has none the UNMAP can wait out, because its owner checks ask only a live allocation (P2, N3). The wait case is therefore the display's hold.
+
+## The review of 524c583e: the owner process's ABA
+
+As relayed: if the process an entry recorded at MAP is destroyed and a new process is created at the same address, the old entry's OwnerProcess matches the new process. A zero-and-mark would then mark an innocent process: the wrong one loses its devices, and the right one goes unmarked. It is the same ABA the allocation stamp closed for allocations.
+
+- N3e. The entry also records the process's never-reused identity at MAP. That is AgxwProcessOrdinalLocked: the process found in the list by value, then its DirectBindingGeneration, assigned at CreateProcess from a monotonic adapter counter and never 0. The content-owner lookup requires both the value and the ordinal to match a live process. With no live owner, the path is that of an entry whose owner is gone (the GPU off).
+- Case p8_virtual_owner_process_recycled: P maps W through its device; P is destroyed and Q is created in the same block with a new ordinal; a zero-and-mark on W's entry marks no one and takes the GPU off.
