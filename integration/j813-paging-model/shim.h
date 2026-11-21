@@ -401,8 +401,8 @@ struct _AGXW_ADAPTER {
     /* part 8: twins zeroed on reuse (InitialUpdate, claim, level) */
     volatile LONG PagingTwinReuseZeroedInitial, PagingTwinReuseZeroedOwner, PagingTwinReuseZeroedLevel;
     /* part 8: VIRTUAL ops that met a range not established, by reason */
-    volatile LONG PagingVirtualNotOwned, PagingVirtualNoLeaf, PagingVirtualUnresolved, PagingVirtualMidwayFailures;
-    volatile LONG PagingVirtualBackingWriteFailures, PagingVirtualBackingUncovered;
+    volatile LONG PagingVirtualNotOwned, PagingVirtualNoLeaf, PagingVirtualUnresolved, PagingVirtualZeroMarked;
+    volatile LONG PagingVirtualWriteFailures, PagingVirtualNotLive;
     PVOID PagingFrameWindow[2];
     /* part 8: UPDATE refusals converted by the one exit, by class, and the last detail */
     volatile LONG PagingNotEstablished[12], PagingNotEstablishedLastDetail;

@@ -6315,10 +6315,10 @@ static VOID AgxwVirtualWriteThroughBackingLocked(
                     Adapter, Allocation, physical & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u),
                     (SIZE_T)((physical & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) + from), (SIZE_T)(to - from), Pattern,
                     page_start + from - OpOffset)))
-                (VOID)InterlockedIncrement(&Adapter->PagingVirtualBackingWriteFailures);
+                (VOID)InterlockedIncrement(&Adapter->PagingVirtualWriteFailures);
         }
         if (!covered)
-            (VOID)InterlockedIncrement(&Adapter->PagingVirtualBackingUncovered);
+            (VOID)InterlockedIncrement(&Adapter->PagingVirtualNotLive);
     }
 }
 
@@ -6517,7 +6517,7 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
             return AgxwVirtualApertureNotEstablishedLocked(
                 Adapter, Operation, Allocation, Offset, Size, DestinationVa, Pattern,
                 page == 0u ? 0u : page * page_size - in_page, status,
-                &Adapter->PagingVirtualMidwayFailures);
+                &Adapter->PagingVirtualZeroMarked);
     }
     return STATUS_SUCCESS;
 }

@@ -3944,18 +3944,18 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingTwinReuseZeroedInitial;
     volatile LONG PagingTwinReuseZeroedOwner;
     volatile LONG PagingTwinReuseZeroedLevel;
-    /* Part 8 (V1-V4), appended: VIRTUAL ops that met a range not established
-     * for their allocation, by reason: a frame another allocation maps, no
-     * leaf at the address, an allocation the driver cannot resolve, a
-     * failure after the first byte. */
+    /* Part 8 (V1-V9), appended: VIRTUAL ops with a page not established
+     * for their allocation, by reason (a frame another allocation maps, no
+     * leaf at the address, an allocation the driver cannot resolve); ops
+     * whose content was left to the owner mark (zero-and-mark, or a write
+     * that failed); writes that failed; and 4 KiB pieces of not-established
+     * pages that are not the allocation's now. */
     volatile LONG PagingVirtualNotOwned;
     volatile LONG PagingVirtualNoLeaf;
     volatile LONG PagingVirtualUnresolved;
-    volatile LONG PagingVirtualMidwayFailures;
-    /* Part 8 (V5), appended: writes through an allocation's own backing that
-     * failed, and pages of a not-established range no live entry of it maps. */
-    volatile LONG PagingVirtualBackingWriteFailures;
-    volatile LONG PagingVirtualBackingUncovered;
+    volatile LONG PagingVirtualZeroMarked;
+    volatile LONG PagingVirtualWriteFailures;
+    volatile LONG PagingVirtualNotLive;
     /* Part 8 (V6; the coordinator's condition 3), appended: two mapping
      * windows reserved once at adapter start (source and destination) for
      * the paging frame copy and fill, so a chunk's CPU mapping cannot fail

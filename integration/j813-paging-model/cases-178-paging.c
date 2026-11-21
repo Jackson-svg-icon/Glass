@@ -178,10 +178,10 @@ static void p8_virtual_midway_failure(void)
     model.frame_fail_at = 2u;
     s = v_fill(y, 0, 32768u, 0x5a5a5a5au, U_LEAF_VA + 16384u);
     CHECK(ok && NT_SUCCESS(s) && p8_all(v_frame((uintptr_t)y, 0), 0x5au) && p8_all(v_frame((uintptr_t)y, 4), 0u) &&
-              A.PagingVirtualMidwayFailures == 1 && process_marks(&d) > marks && A.PagingPoisoned == 0,
+              A.PagingVirtualZeroMarked == 1 && process_marks(&d) > marks && A.PagingPoisoned == 0,
           "a failure after the first byte never reports success over old data: the rest is zeroed through Y's own "
           "pages and Y's owner marked (tables %d, 0x%08x, midway %ld, marks %ld->%ld, first 0x%02x rest 0x%02x, "
-          "poisoned %ld)", ok, s, (long)A.PagingVirtualMidwayFailures, (long)marks, (long)process_marks(&d),
+          "poisoned %ld)", ok, s, (long)A.PagingVirtualZeroMarked, (long)marks, (long)process_marks(&d),
           v_frame((uintptr_t)y, 0)[0], v_frame((uintptr_t)y, 4)[0], (long)A.PagingPoisoned);
 }
 
