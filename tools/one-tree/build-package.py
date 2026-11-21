@@ -5,7 +5,8 @@ From one clean commit of this tree and the commits pinned in tools/one-tree/PINS
   AppleAgxWddm.sys        drivers/AppleAgxWddm/build-macos.sh, under env -i, then signed with the cleared release tool
   AuroraD3D11Triton.dll   umd/build-macos.sh
   dxvk_d3d11/dxgi.dll     gpu/dxvk-port/build-d3d11-windows.sh (must equal the pinned pair)
-  vulkan_asahi.dll        gpu/honeykrisp-port/build-windows.sh from the pinned Mesa commit, network denied;
+  vulkan_asahi.dll        gpu/honeykrisp-port/build-windows.sh from the pinned Mesa commit, network denied, in a
+                          fresh detached worktree of that commit made in the work folder (WORK/mesa-source);
                           its libagx/libpoly set is generated in that build by mesa_clc, vtn_bindgen2 and
                           asahi_clc built for this Mac from the same commit (tools/one-tree/
                           build-native-tools.py), recorded in OUT/generated and the manifest
@@ -20,7 +21,8 @@ same file. Everything else of a run (logs, unsigned and unstripped images, recor
 Builds happen in the fixed work folder named by PINS.json (emptied at the start): every absolute path a
 compiler records is then the same in every run. Fetches nothing (git archive of local objects; Meson with
 --wrap-mode=nodownload under sandbox-exec denying remote IP). Installs, stages or copies nothing anywhere
-but OUT and the work folder. Never touches the hardware.
+but OUT and the work folder; the one write elsewhere is git's own registration of WORK/mesa-source in the Mesa
+repository (.git/worktrees), removed at the next run's start. Never touches the hardware.
 """
 import argparse
 import hashlib
@@ -43,6 +45,12 @@ GIT_ENV = {'GIT_NO_LAZY_FETCH': '1', 'PATH': '/usr/bin:/bin', 'HOME': os.path.ex
 EXPORT_PATHS = ['drivers/AppleAgxWddm', 'drivers/AppleAgxGpu', 'drivers/AppleRtkit', 'drivers/AppleDart',
                 'drivers/AppleDcp', 'drivers/AppleDisplay', 'umd', 'gpu/honeykrisp-port', 'gpu/dxvk-port',
                 'tools/one-tree']
+NO_NET = '(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (remote ip))'
+GIT_HERMETIC_ENV = {'PATH': '/usr/bin:/bin', 'HOME': '/var/empty', 'GIT_CONFIG_NOSYSTEM': '1',
+                    'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0',
+                    'GIT_OPTIONAL_LOCKS': '0'}
+MESA_CONFIG_REFUSED = (r'^(filter\..*|core\.(hookspath|sparsecheckout|sparsecheckoutcone|fsmonitor|autocrlf|eol|'
+                       r'safecrlf|worktree)|extensions\.worktreeconfig)$')
 BAN = re.compile(r'wifi|wlan|password|passwd|psk|credential|secret|wpa', re.I)
 BAN_EXCEPT = {'drivers/AppleAgxWddm/tests/AgxwPagingTests.c'}   # "wpa" inside "AgxwPaging" (ruled, 0.20.3.0 record)
 SWITCHES = ('AgxwJ813FirstDrawLift', 'AgxwFirstDrawUmd', 'AgxwFirstDrawPresent', 'AgxwFirstDrawTest')
@@ -203,6 +211,93 @@ def check_tool_pins(found, expected):
 
 def checked_tool_pins():
     return check_tool_pins(tool_pins(), PINS.get('tools_sha256', {}))
+
+
+def git_hermetic(cwd, *args):
+    """git for the Mesa source: no system or global config (the global one names git-lfs filters), hooks off, no
+    automatic gc, no lazy fetch, under sandbox-exec denying remote IP."""
+    return subprocess.run(['/usr/bin/sandbox-exec', '-p', NO_NET, '/usr/bin/git', '-c', 'core.hooksPath=/dev/null',
+                           '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-C', str(cwd), *args],
+                          capture_output=True, text=True, env=GIT_HERMETIC_ENV)
+
+
+def mesa_repo_check(repo, commit):
+    """The pinned commit is in the Mesa repository (nothing is fetched), and the repository's own config sets nothing
+    that changes what a checkout writes or what status reports (a filter, a hooks path, sparse checkout, fsmonitor,
+    line-ending conversion, per-worktree config)."""
+    if not re.fullmatch(r'[0-9a-f]{40}', commit or ''):
+        raise Stop(f'the Mesa pin {commit!r} is not a full commit id')
+    if git_hermetic(repo, 'cat-file', '-e', commit + '^{commit}').returncode:
+        raise Stop(f'the Mesa commit {commit} is not in {repo} (nothing is fetched)')
+    cfg = git_hermetic(repo, 'config', '--local', '--includes', '--get-regexp', MESA_CONFIG_REFUSED)
+    if cfg.returncode not in (0, 1) or cfg.stdout.strip():
+        raise Stop(f'the Mesa repository {repo} sets config a clean checkout cannot have: '
+                   f'{(cfg.stdout or cfg.stderr).strip()[:300]}')
+
+
+def mesa_tree_clean(path):
+    """`git status --porcelain --untracked-files=all --ignored` prints nothing but .DS_Store entries, and every index
+    entry is an ordinary one (`git ls-files -v` tag H: no skip-worktree or assume-unchanged entry hiding a change)."""
+    st = git_hermetic(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored')
+    lv = git_hermetic(path, 'ls-files', '-v', '-z')
+    if st.returncode or lv.returncode:
+        raise Stop(f'git status or ls-files failed in the Mesa source {path}: {(st.stderr + lv.stderr).strip()[-300:]}')
+    bad = [(e[:2], e[3:]) for e in st.stdout.split('\0') if e and not
+           (e[:3] in ('?? ', '!! ') and e[3:].rsplit('/', 1)[-1] == '.DS_Store')]
+    bad += [(e[:1] + ' (index)', e[2:]) for e in lv.stdout.split('\0') if e and not e.startswith('H ')]
+    if bad:
+        groups = {}
+        for _, p in bad:
+            k = '/'.join(p.split('/')[:2])
+            groups[k] = groups.get(k, 0) + 1
+        raise Stop(f'the Mesa source {path} is not clean at the pin ({len(bad)} entries; first '
+                   f"{['%s %s' % b for b in bad[:6]]}; by folder {groups})")
+
+
+def release_mesa_worktree(repo, path):
+    """Before the work folder is emptied: a previous run's registration of `path` as a worktree of the Mesa
+    repository is removed with `git worktree remove --force` (git accepts a folder already gone). No other worktree
+    of the repository is touched (no prune)."""
+    def registered():
+        r = git_hermetic(repo, 'worktree', 'list', '--porcelain')
+        if r.returncode:
+            raise Stop(f'git worktree list failed in {repo}: {r.stderr.strip()[-300:]}')
+        return [os.path.realpath(x[9:]) for x in r.stdout.splitlines() if x.startswith('worktree ')]
+    target = os.path.realpath(path)
+    if target in registered():
+        r = git_hermetic(repo, 'worktree', 'remove', '--force', target)
+        if r.returncode or target in registered():
+            raise Stop(f'cannot remove the previous run\'s Mesa worktree {target}: {r.stderr.strip()[-300:]}')
+
+
+def fresh_mesa_worktree(repo, commit, path, work):
+    """Finding 3 of the review of be8408d4: the Windows Mesa build reads its source folder itself (build-windows.sh
+    builds in MESA_SOURCE for a branch), so untracked and ignored files there (Meson subproject folders, __pycache__)
+    were build inputs outside the commit pin. The source is now a fresh detached worktree of the pinned commit made
+    in the work folder for each run: `git worktree add --detach` from the pinned repository's local objects under
+    git_hermetic, then checked: HEAD the pin, detached, a worktree of that repository, clean (mesa_tree_clean).
+    Meson's one subproject here (zlib) comes from the package cache, whose files Meson checks against the pinned
+    zlib.wrap's sha256 (--wrap-mode=nodownload). Ways it could fail: FAILURE-MODES.md (build-fixes)."""
+    path, work = Path(path), Path(work)
+    if path.parent != work:
+        raise Stop(f'the Mesa worktree {path} is not directly in the work folder {work}')
+    if path.exists():
+        raise Stop(f'{path} exists; the Mesa worktree is made fresh for each run')
+    mesa_repo_check(repo, commit)
+    r = git_hermetic(repo, 'worktree', 'add', '--detach', str(path), commit)
+    if r.returncode:
+        raise Stop(f'git worktree add --detach {path} {commit} failed: {r.stderr.strip()[-400:]}')
+    head = git_hermetic(path, 'rev-parse', 'HEAD').stdout.strip()
+    if head != commit:
+        raise Stop(f'the Mesa worktree {path} is at {head!r}, not the pin {commit}')
+    if git_hermetic(path, 'symbolic-ref', '-q', 'HEAD').returncode == 0:
+        raise Stop(f'the Mesa worktree {path} is on a branch, not detached')
+    common = [git_hermetic(p, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
+              for p in (path, repo)]
+    if not all(common) or os.path.realpath(common[0]) != os.path.realpath(common[1]):
+        raise Stop(f'the Mesa worktree {path} is not a worktree of {repo} ({common})')
+    mesa_tree_clean(path)
+    return {'path': str(path), 'commit': head}
 
 
 def load_release_tool(version):
@@ -372,9 +467,7 @@ def main():
     print(f'one-tree build: commit {commit} version {version} SOURCE_DATE_EPOCH {epoch}', flush=True)
 
     mp = PINS['mesa']
-    mesa_head = git('rev-parse', 'HEAD', cwd=mp['worktree'])
-    if mesa_head != mp['commit'] or git('status', '--porcelain', '--untracked-files=no', cwd=mp['worktree']):
-        raise Stop(f"the Mesa worktree {mp['worktree']} is not clean at the pin {mp['commit']} (HEAD {mesa_head})")
+    mesa_repo_check(mp['repository'], mp['commit'])     # the source itself: fresh_mesa_worktree, below
     dp = PINS['dxvk']
     if git('rev-parse', 'HEAD', cwd=dp['source']) != dp['commit'] or git('status', '--porcelain', cwd=dp['source']):
         raise Stop(f"the DXVK source is not clean at {dp['commit']}")
@@ -383,6 +476,8 @@ def main():
     work = Path(PINS['work_dir'])
     if not str(work).endswith('/one-tree/work'):
         raise Stop(f'work_dir {work} is not a one-tree work folder')
+    mesa_src = work / 'mesa-source'
+    release_mesa_worktree(mp['repository'], mesa_src)
     if work.exists():
         # Finder writes .DS_Store into folders as they are emptied, so a single rmtree can meet "directory not
         # empty"; retry a few times, then stop.
@@ -400,6 +495,7 @@ def main():
                          check=True, stdout=subprocess.PIPE, env=GIT_ENV).stdout
     subprocess.run(['/usr/bin/tar', '-xf', '-', '-C', str(src)], input=tar, check=True)
     check_names(src)
+    fresh_mesa_worktree(mp['repository'], mp['commit'], mesa_src, work)
     trees = {p: git('rev-parse', f'{commit}:{p}') for p in EXPORT_PATHS}
     builds = {}
     T = PINS['tools']
@@ -454,7 +550,7 @@ def main():
     # The Vulkan driver from the pinned Mesa commit, against this tree's contract and agreement; the
     # Windows build generates libagx/libpoly with the native tools above.
     menv = dict(base, PATH=f"{toolsdir}:{Path(T['mesa_python']).parent}:/opt/homebrew/bin:{sysp}",
-                TMPDIR=str(work / 'tmp-mesa'), TOOLCHAINS=PINS['toolchains'], MESA_SOURCE=mp['worktree'],
+                TMPDIR=str(work / 'tmp-mesa'), TOOLCHAINS=PINS['toolchains'], MESA_SOURCE=str(mesa_src),
                 BUILD_ROOT=str(work / 'mesa'), HONEYKRISP_WINSYS='d3dkmt', GIT_NO_LAZY_FETCH='1',
                 MESA_CLC_NATIVE=str(native), GLSLANG_VALIDATOR=PINS['native_tools']['glslang'],
                 MESON_PACKAGE_CACHE_DIR=str(Path(PINS['toolchains']) / 'meson-packagecache'),
@@ -465,15 +561,21 @@ def main():
                 # path; pkgconf takes it from each file's own location instead (2026-11-21 workspace move).
                 PKG_CONFIG_RELOCATE_PATHS='1')
     (work / 'tmp-mesa').mkdir()
-    sandbox = '(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (remote ip))'
-    builds['mesa'] = run('mesa', ['/usr/bin/sandbox-exec', '-p', sandbox, '/bin/zsh', '-f',
+    builds['mesa'] = run('mesa', ['/usr/bin/sandbox-exec', '-p', NO_NET, '/bin/zsh', '-f',
                                   str(src / 'gpu/honeykrisp-port/build-windows.sh'), 'arm64', 'd3dkmt'],
                          menv, work, logs)
+    # What the build wrote into its source (Meson's extracted zlib, Python's __pycache__) goes to the logs; a tracked
+    # file it changed stops the package.
+    st = git_hermetic(mesa_src, 'status', '--porcelain=v1', '--ignored')
+    (logs / 'mesa-source-after-build.txt').write_text(st.stdout + st.stderr)
+    changed = [x for x in st.stdout.splitlines() if x[:2] not in ('??', '!!')]
+    if st.returncode or changed:
+        raise Stop(f'the Mesa build changed tracked files of its source (or status failed): {changed[:10]}')
     mesa_out = work / 'mesa/honeykrisp-d3dkmt-windows/arm64'
     generated = record_generated(work / 'mesa/honeykrisp-mesa-d3dkmt-arm64', native, out / 'generated',
                                  native_record, src, mp, logs)
     builds['libagx_desk_check'] = run('libagx-desk-check', [
-        T['python311'], '-I', '-B', str(src / 'tools/one-tree/check-libagx-set.py'), '--mesa', mp['worktree'],
+        T['python311'], '-I', '-B', str(src / 'tools/one-tree/check-libagx-set.py'), '--mesa', str(mesa_src),
         '--commit', mp['commit'], '--generated', str(out / 'generated'),
         '--record', str(out / 'generated/DESK-CHECK.json')],
         {'PATH': sysp, 'HOME': os.path.expanduser('~'), 'GIT_NO_LAZY_FETCH': '1'}, work, logs)
@@ -548,7 +650,10 @@ def main():
         'status': 'BUILT, NOT INSTALLED: the coordinator writes the receipt that names this manifest',
         'source': {'repository': 'AuroraSilicon', 'branch': git('rev-parse', '--abbrev-ref', 'HEAD'),
                    'commit': commit, 'source_date_epoch': epoch, 'trees': trees},
-        'pins': {'mesa': {k: mp[k] for k in ('repository', 'branch', 'commit')},
+        'pins': {'mesa': dict({k: mp[k] for k in ('repository', 'branch', 'commit')},
+                              source_tree='a fresh detached worktree of the commit (git worktree add --detach) '
+                                          'made in the work folder as mesa-source, git status --untracked-files=all '
+                                          '--ignored clean before the build'),
                  'dxvk': {'commit': dp['commit'], 'expect': dp['expect']}},
         'libagx_generated': generated,
         'version_marker': marker,
