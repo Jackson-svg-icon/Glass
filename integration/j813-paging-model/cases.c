@@ -2876,13 +2876,20 @@ static void c_table_leaf_inverse(void)
           "the paging process's one-entry table mapping is admitted, and its exact inverse invalidates the 16 KiB "
           "entry and succeeds (0x%08x 0x%08x, mapped 0x%llx, after 0x%llx)", s[0], s[1],
           (unsigned long long)mapped, leaf ? (unsigned long long)twin_get(leaf, 0) : 0ull);
-    /* A data leaf (a whole live group) partially invalidated: still refused. */
+    /* A data leaf (a whole live group) partially invalidated. Part 8 ((c),
+     * (d)): a system-process refusal takes the one exit: the request
+     * succeeds, the touched group is written invalid (no 4 KiB page VidMm
+     * unmapped stays reachable), the refusal is counted by its class, and
+     * nobody can be marked, so the adapter goes dead by the confirmed-off
+     * path (its live neighbours lose their mapping with no GPU to use it). */
     if (leaf != NULL) twin_set(leaf, 2, ((uint64_t)backing_pfn((uintptr_t)0x1301, 0) << PAGE_SHIFT) | 0x3u);
     memset(u_ptes, 0, sizeof(u_ptes));
     s[2] = vidmm_update(0, 0x0u, 8u, 1u, U_SYS_VA + 8u * 4096u, NULL, NULL, u_page5, 0);
-    CHECK(!NT_SUCCESS(s[2]) && leaf != NULL && twin_get(leaf, 2) != 0u,
-          "a partial invalidation over a live data leaf is still refused (0x%08x, entry 0x%llx)", s[2],
-          leaf ? (unsigned long long)twin_get(leaf, 2) : 0ull);
+    CHECK(NT_SUCCESS(s[2]) && leaf != NULL && twin_get(leaf, 2) == 0u && A.PagingNotEstablished[9] == 1 &&
+              model.gpu_off_calls == 1u && A.G17GpuOff == 1,
+          "a system-process partial invalidation over a live data leaf takes the one exit: success, the group "
+          "invalid, the adapter dead (0x%08x, entry 0x%llx, partial class %ld, offs %u)", s[2],
+          leaf ? (unsigned long long)twin_get(leaf, 2) : 0ull, (long)A.PagingNotEstablished[9], model.gpu_off_calls);
 }
 
 

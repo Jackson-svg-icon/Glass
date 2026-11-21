@@ -5908,6 +5908,132 @@ static BOOLEAN AgxwUpdateDroppableLocked(
     }
 }
 
+/* Every entry Update touches written invalid, in its twin and in VidMm's
+ * page. At level 0 the touched 16 KiB entries are rounded out and clamped
+ * to the leaf, so even a refused span has a defined invalidation
+ * (FAILURE-MODES D1), and a guarded process's driver range keeps its
+ * objects (S4); at a directory level the entries themselves (one to one),
+ * clamped to the table. A failure status, with nothing written, when there
+ * is no twin to write (D11). *HardwareSkipped: the VA could not be placed,
+ * so the hardware twin was left unwritten (D2). DeviceLock held. */
+static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
+    PAGXW_ADAPTER Adapter,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
+    BOOLEAN *HardwareSkipped)
+{
+    const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
+    PAGXW_PAGE_TABLE_TRANSACTION table_transaction = NULL;
+    PAGXW_PAGE_TABLE_SHADOW table_shadow = NULL;
+    volatile LONG64 *canonical;
+    volatile LONG64 *hardware;
+    const UINT level = Update->PageTableLevel;
+    UINT flags = AgxwUpdateFlagsValue(&Update->Flags);
+    BOOLEAN use64k = (flags & 0x8u) != 0u ? TRUE : FALSE;
+    uint64_t logical_page_size =
+        use64k ? AGXW_WDDM_LARGE_PAGE_SIZE : AGXW_WDDM_PAGE_SIZE;
+    uint64_t va = (uint64_t)Update->FirstPteVirtualAddress;
+    uint32_t entries = agxw_page_table_entry_count(level);
+    uint32_t destination = 0u;
+    uint32_t count = 0u;
+    uint32_t skip_first = 0u;
+    uint32_t skip_count = 0u;
+    BOOLEAN mirror_rebuild = FALSE;
+    uint32_t index;
+    NTSTATUS status;
+
+    *HardwareSkipped = FALSE;
+    if (Update->PageTableAddress.CpuVirtual == NULL ||
+        (((ULONG_PTR)Update->PageTableAddress.CpuVirtual) & (sizeof(uint64_t) - 1u)) != 0u ||
+        Update->UpdateMode != DXGK_PAGETABLEUPDATE_CPU_VIRTUAL || entries == 0u)
+        return STATUS_INVALID_PARAMETER;
+    if (level == 0u) {
+        (VOID)agxw_leaf_drop_span(
+            Update->StartIndex, Update->NumPageTableEntries, use64k ? 1u : 0u,
+            &destination, &count);
+    } else if (Update->StartIndex < entries) {
+        destination = Update->StartIndex;
+        count = Update->NumPageTableEntries < entries - Update->StartIndex
+                    ? Update->NumPageTableEntries : entries - Update->StartIndex;
+    }
+    if (count == 0u)
+        return STATUS_SUCCESS;
+    status = AgxwPageTableTransactionBeginLocked(Adapter, &table_transaction);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AgxwPageTableTransactionPrepareCpuShadowLocked(
+        table_transaction, Update->PageTableAddress.CpuVirtual,
+        Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
+        level, &table_shadow);
+    if (!NT_SUCCESS(status)) {
+        AgxwPageTableTransactionAbortLocked(table_transaction);
+        return status;
+    }
+    AgxwCopyMarksApplyToRebuildLocked(
+        Adapter, table_transaction, table_shadow, Update, logical_page_size);
+    /* The driver range keeps its objects (S4). An unplaceable VA leaves
+     * the whole hardware twin unwritten; the submit refusal then carries
+     * the safety (D2). */
+    if (level == 0u &&
+        agxw_leaf_update_driver_span(
+            va, Update->StartIndex, logical_page_size, destination, count,
+            profile->private_start, profile->private_end, &skip_first,
+            &skip_count) != 0) {
+        skip_first = 0u;
+        skip_count = count;
+        *HardwareSkipped = TRUE;
+    }
+    for (index = 0u; index < table_transaction->ShadowCount; index++) {
+        if (table_transaction->Shadow[index].Shadow == table_shadow &&
+            table_transaction->Shadow[index].NewShadow &&
+            table_transaction->Shadow[index].Rebuilt &&
+            table_transaction->Shadow[index].RebuildInvalidated != 0u)
+            mirror_rebuild = TRUE;
+    }
+    AgxwPageTableTransactionCommitLocked(table_transaction);
+    table_transaction = NULL;
+    if (mirror_rebuild) {
+        /* A13: what the build wrote invalid, in VidMm's copy too. */
+        canonical = (volatile LONG64 *)Update->PageTableAddress.CpuVirtual;
+        hardware = (volatile LONG64 *)table_shadow->HardwareCpuAddress;
+        for (index = 0u;
+             index < (uint32_t)(AGXW_PAGE_SIZE / sizeof(uint64_t)); index++) {
+            if (index - destination >= count && hardware[index] == 0 &&
+                canonical[index] != 0)
+                canonical[index] = 0;
+        }
+    }
+    canonical = (volatile LONG64 *)Update->PageTableAddress.CpuVirtual +
+                destination;
+    hardware = (volatile LONG64 *)table_shadow->HardwareCpuAddress +
+               destination;
+    for (index = 0; index < count; index++) {
+        canonical[index] = 0;
+        if (index - skip_first < skip_count)
+            continue;
+        hardware[index] = 0;
+    }
+    KeMemoryBarrier();
+    if (level != 0u) {
+        /* A directory entry's subtree is not a provable span; the driver's
+         * own leaves under it are re-asserted (security fix 1c). */
+        AgxwNoteUserUatProcessPageTableMutationLocked(Adapter, Update->hProcess, 0u, 0u);
+        if (Update->hProcess != NULL)
+            AgxwG17RenderPageTableChangedLocked(Adapter, Update->hProcess, level);
+        return STATUS_SUCCESS;
+    }
+    if (skip_count != 0u && !*HardwareSkipped)
+        AgxwG17RenderNoteLeafSkip(
+            Adapter, Update->hProcess, skip_count, 0u, va);
+    AgxwDirectBindingRemoveRangeLocked(
+        Adapter, Update->hProcess,
+        (va & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u)), (SIZE_T)count);
+    AgxwNoteUserUatProcessPageTableMutationLocked(
+        Adapter, Update->hProcess,
+        va & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u),
+        (uint64_t)count * NTASI_AGX_UAT_PAGE_SIZE);
+    return STATUS_SUCCESS;
+}
+
 /* DeviceLock held, after AgxwUpdatePageTable refused `Update` with
  * InternalStatus. Returns STATUS_SUCCESS when the update was dropped, or
  * InternalStatus when it must stay a failure. */
@@ -5916,109 +6042,20 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     NTSTATUS InternalStatus)
 {
-    const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
-    PAGXW_PAGE_TABLE_TRANSACTION table_transaction = NULL;
-    PAGXW_PAGE_TABLE_SHADOW table_shadow = NULL;
-    volatile LONG64 *canonical;
-    volatile LONG64 *hardware;
     LONG detail = InterlockedCompareExchange(&Adapter->PagingFailureDetail, 0, 0);
     UINT flags = AgxwUpdateFlagsValue(&Update->Flags);
-    BOOLEAN use64k = (flags & 0x8u) != 0u ? TRUE : FALSE;
-    uint64_t logical_page_size =
-        use64k ? AGXW_WDDM_LARGE_PAGE_SIZE : AGXW_WDDM_PAGE_SIZE;
     uint64_t va = (uint64_t)Update->FirstPteVirtualAddress;
-    uint32_t destination = 0u;
-    uint32_t count = 0u;
-    uint32_t skip_first = 0u;
-    uint32_t skip_count = 0u;
-    uint32_t skip_valid = 0u;
     BOOLEAN hardware_skipped = FALSE;
-    BOOLEAN mirror_rebuild = FALSE;
     LONG process_count;
     LONG adapter_count;
-    uint32_t index;
-    NTSTATUS status;
 
     if (!AgxwUpdateDroppableLocked(Adapter, Update, InternalStatus, detail))
         return InternalStatus;
-    /* Every touched 16 KiB entry, rounded out and clamped to the leaf, so
-     * even a refused span has a defined invalidation (FAILURE-MODES D1). */
-    (VOID)agxw_leaf_drop_span(
-        Update->StartIndex, Update->NumPageTableEntries, use64k ? 1u : 0u,
-        &destination, &count);
-    if (count != 0u) {
-        status = AgxwPageTableTransactionBeginLocked(Adapter, &table_transaction);
-        if (!NT_SUCCESS(status))
-            return InternalStatus;
-        status = AgxwPageTableTransactionPrepareCpuShadowLocked(
-            table_transaction, Update->PageTableAddress.CpuVirtual,
-            Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
-            0u, &table_shadow);
-        if (!NT_SUCCESS(status)) {
-            /* Nowhere to write the invalidation: keep the failure (D11). */
-            AgxwPageTableTransactionAbortLocked(table_transaction);
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, detail);
-            return InternalStatus;
-        }
-        AgxwCopyMarksApplyToRebuildLocked(
-            Adapter, table_transaction, table_shadow, Update, logical_page_size);
-        /* The driver range keeps its objects (S4). An unplaceable VA leaves
-         * the whole hardware twin unwritten; the submit refusal below then
-         * carries the safety (D2). */
-        if (agxw_leaf_update_driver_span(
-                va, Update->StartIndex, logical_page_size, destination, count,
-                profile->private_start, profile->private_end, &skip_first,
-                &skip_count) != 0) {
-            skip_first = 0u;
-            skip_count = count;
-            hardware_skipped = TRUE;
-        }
-        for (index = 0u; index < table_transaction->ShadowCount; index++) {
-            if (table_transaction->Shadow[index].Shadow == table_shadow &&
-                table_transaction->Shadow[index].NewShadow &&
-                table_transaction->Shadow[index].Rebuilt &&
-                table_transaction->Shadow[index].RebuildInvalidated != 0u)
-                mirror_rebuild = TRUE;
-        }
-        AgxwPageTableTransactionCommitLocked(table_transaction);
-        table_transaction = NULL;
-        if (mirror_rebuild) {
-            /* A13: what the build wrote invalid, in VidMm's copy too. */
-            canonical = (volatile LONG64 *)Update->PageTableAddress.CpuVirtual;
-            hardware = (volatile LONG64 *)table_shadow->HardwareCpuAddress;
-            for (index = 0u;
-                 index < (uint32_t)(AGXW_PAGE_SIZE / sizeof(uint64_t)); index++) {
-                if (index - destination >= count && hardware[index] == 0 &&
-                    canonical[index] != 0)
-                    canonical[index] = 0;
-            }
-        }
-        canonical = (volatile LONG64 *)Update->PageTableAddress.CpuVirtual +
-                    destination;
-        hardware = (volatile LONG64 *)table_shadow->HardwareCpuAddress +
-                   destination;
-        for (index = 0; index < count; index++) {
-            canonical[index] = 0;
-            if (index - skip_first < skip_count) {
-                if ((((uint64_t)hardware[index]) & NTASI_AGX_UAT_PTE_VALID) != 0u)
-                    skip_valid++;
-                continue;
-            }
-            hardware[index] = 0;
-        }
-        KeMemoryBarrier();
-        if (skip_count != 0u && !hardware_skipped)
-            AgxwG17RenderNoteLeafSkip(
-                Adapter, Update->hProcess, skip_count, 0u, va);
-        AgxwDirectBindingRemoveRangeLocked(
-            Adapter, Update->hProcess,
-            (va & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u)), (SIZE_T)count);
-        AgxwNoteUserUatProcessPageTableMutationLocked(
-            Adapter, Update->hProcess,
-            va & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u),
-            (uint64_t)count * NTASI_AGX_UAT_PAGE_SIZE);
+    if (!NT_SUCCESS(AgxwUpdatePageTableInvalidateLocked(Adapter, Update, &hardware_skipped))) {
+        /* Nowhere to write the invalidation: keep the failure (D11). */
+        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, detail);
+        return InternalStatus;
     }
-    AGXW_UNUSED(skip_valid);
     (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, detail);
     process_count = AgxwProcessNoteDroppedUpdateLocked(
         Adapter, Update->hProcess, va, (ULONG)detail,
@@ -6060,6 +6097,135 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
             (Update->DriverProtection & AGXW_VAPROT_SINGLE_PAGE) != 0u),
         adapter_count);
     return STATUS_SUCCESS;
+}
+
+/* Part 8 ((c), (d)): the class of an UPDATE refusal that took the one exit,
+ * the index of its counter in PagingNotEstablished. */
+#define AGXW_NOT_ESTABLISHED_CLASS_INITIAL_PTE 0u
+#define AGXW_NOT_ESTABLISHED_CLASS_SPAN 1u
+#define AGXW_NOT_ESTABLISHED_CLASS_VA 2u
+#define AGXW_NOT_ESTABLISHED_CLASS_LEAF 3u           /* leaf preparation and semantics */
+#define AGXW_NOT_ESTABLISHED_CLASS_TABLE 4u          /* table preparation (18, 180-189) */
+#define AGXW_NOT_ESTABLISHED_CLASS_SHADOW 5u         /* no twin, staging */
+#define AGXW_NOT_ESTABLISHED_CLASS_CHILD_SHADOW 6u
+#define AGXW_NOT_ESTABLISHED_CLASS_INITIAL_ENCODE 7u
+#define AGXW_NOT_ESTABLISHED_CLASS_OWNER 8u          /* twin ownership (191-196) */
+#define AGXW_NOT_ESTABLISHED_CLASS_PARTIAL 9u        /* PARTIAL_LIVE */
+#define AGXW_NOT_ESTABLISHED_CLASS_ALLOCATION 10u
+#define AGXW_NOT_ESTABLISHED_CLASS_OTHER 11u
+
+static ULONG AgxwNotEstablishedClass(LONG Detail)
+{
+    switch (Detail) {
+    case AGXW_UPDATE_DETAIL_INITIAL_PTE: return AGXW_NOT_ESTABLISHED_CLASS_INITIAL_PTE;
+    case AGXW_UPDATE_DETAIL_SPAN: return AGXW_NOT_ESTABLISHED_CLASS_SPAN;
+    case AGXW_UPDATE_DETAIL_VA: return AGXW_NOT_ESTABLISHED_CLASS_VA;
+    case AGXW_UPDATE_DETAIL_PROTECTION:
+    case AGXW_UPDATE_DETAIL_PARTIAL_CLEAR:
+    case AGXW_UPDATE_DETAIL_LEAF_64K:
+    case AGXW_UPDATE_DETAIL_LEAF_4K:
+    case AGXW_UPDATE_DETAIL_SP_USE64K:
+    case AGXW_UPDATE_DETAIL_SP_MIXED:
+    case AGXW_UPDATE_DETAIL_SP_NOT_REPEATING:
+    case AGXW_UPDATE_DETAIL_SP_NOT_CONTIGUOUS:
+    case AGXW_UPDATE_DETAIL_SP_WRITABLE:
+    case AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT:
+    case 183:
+        return AGXW_NOT_ESTABLISHED_CLASS_LEAF;
+    case AGXW_UPDATE_DETAIL_TABLE: return AGXW_NOT_ESTABLISHED_CLASS_TABLE;
+    case AGXW_UPDATE_DETAIL_SHADOW:
+    case AGXW_UPDATE_DETAIL_STAGING:
+        return AGXW_NOT_ESTABLISHED_CLASS_SHADOW;
+    case AGXW_UPDATE_DETAIL_CHILD_SHADOW: return AGXW_NOT_ESTABLISHED_CLASS_CHILD_SHADOW;
+    case AGXW_UPDATE_DETAIL_INITIAL_ENCODE: return AGXW_NOT_ESTABLISHED_CLASS_INITIAL_ENCODE;
+    case AGXW_UPDATE_DETAIL_PARTIAL_LIVE: return AGXW_NOT_ESTABLISHED_CLASS_PARTIAL;
+    case AGXW_UPDATE_DETAIL_ALLOCATION:
+    case AGXW_UPDATE_DETAIL_ALLOCATION_RANGE:
+        return AGXW_NOT_ESTABLISHED_CLASS_ALLOCATION;
+    default:
+        if (Detail >= 161 && Detail <= 179)
+            return AGXW_NOT_ESTABLISHED_CLASS_LEAF;
+        if (Detail >= 180 && Detail <= 189)
+            return AGXW_NOT_ESTABLISHED_CLASS_TABLE;
+        if (Detail >= 191 && Detail <= 196)
+            return AGXW_NOT_ESTABLISHED_CLASS_OWNER;
+        return AGXW_NOT_ESTABLISHED_CLASS_OTHER;
+    }
+}
+
+/* Part 8 ((c), (d); the coordinator's one exit). An UPDATE the driver
+ * refused and the drop above keeps (a directory level, the system process,
+ * a detail the drop keeps), where the code cannot show the request
+ * impossible: the request succeeds; the entries it touches are written
+ * invalid in the twin and in VidMm's page where they can be placed
+ * (AgxwUpdatePageTableInvalidateLocked), so a later VIRTUAL op finds no
+ * leaf there and takes the backing path; the refusal is counted by its
+ * class (PagingNotEstablished, PagingNotEstablishedLastDetail), latched as
+ * the first-failure record if none is, and journalled (rule C detail 35);
+ * and the process that owns the tables is marked. With nobody to mark (the
+ * system process, a system-flagged or unknown process), the adapter goes
+ * dead by the confirmed-off path; an off not confirmed is the one stop left
+ * (197). Kept as refusals, because the code shows them impossible or they
+ * are that stop (FAILURE-MODES-178-paging.md U4): HEADER, PROCESS, FLAGS and
+ * 64K_LEVEL; the level-2 root preflight (INVALID_DEVICE_STATE with no
+ * detail); 197; a device not ready; the shadow-writer retry (DEVICE_BUSY).
+ * G17 only: the legacy backend keeps its refusals. DeviceLock held. */
+static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
+    PAGXW_ADAPTER Adapter,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
+    NTSTATUS InternalStatus)
+{
+    LONG detail = InterlockedCompareExchange(&Adapter->PagingFailureDetail, 0, 0);
+    BOOLEAN hardware_skipped = FALSE;
+    BOOLEAN placed;
+    BOOLEAN markable;
+    UINT flags;
+    ULONG cls;
+
+    if (!AgxwUsesG17Backend(Adapter) || Update == NULL || NT_SUCCESS(InternalStatus) ||
+        InternalStatus == STATUS_DEVICE_BUSY || InternalStatus == STATUS_DEVICE_NOT_READY ||
+        detail == AGXW_UPDATE_DETAIL_HEADER || detail == AGXW_UPDATE_DETAIL_PROCESS ||
+        detail == AGXW_UPDATE_DETAIL_FLAGS || detail == AGXW_UPDATE_DETAIL_64K_LEVEL ||
+        detail == (LONG)AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED ||
+        (Update->PageTableLevel == 2u && detail == AGXW_UPDATE_DETAIL_NONE &&
+         InternalStatus == STATUS_INVALID_DEVICE_STATE))
+        return InternalStatus;
+    flags = AgxwUpdateFlagsValue(&Update->Flags);
+    cls = AgxwNotEstablishedClass(detail);
+    (VOID)InterlockedIncrement(&Adapter->PagingNotEstablished[cls]);
+    (VOID)InterlockedExchange(&Adapter->PagingNotEstablishedLastDetail, detail);
+    placed = NT_SUCCESS(AgxwUpdatePageTableInvalidateLocked(Adapter, Update, &hardware_skipped));
+    (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, detail);
+    markable = AgxwG17RenderGuardedProcessLocked(Adapter, Update->hProcess);
+    if (InterlockedCompareExchange(&Adapter->PagingFailureLatched, 0, 0) == 0) {
+        AgxwCaptureUpdate(Adapter, Update, TRUE);
+        (VOID)InterlockedExchange(&Adapter->PagingFailureStatus, (LONG)InternalStatus);
+        (VOID)InterlockedExchange(
+            &Adapter->PagingFailureOperation, (LONG)DXGK_OPERATION_UPDATE_PAGE_TABLE);
+        (VOID)InterlockedExchange(&Adapter->PagingFailureLatchedDetail, detail);
+        (VOID)InterlockedExchange(&Adapter->PagingFailureLatched, 1);
+        (VOID)InterlockedExchange(&Adapter->PagingRecordPersistPending, 1);
+    }
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
+                        AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
+    (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
+    AgxwG17RenderJournal(
+        Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, InternalStatus,
+        agxw_g17_ddi_drop_where(
+            (uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel, flags,
+            AGXW_RULE_C_DETAIL_UPDATE_NOT_ESTABLISHED,
+            cls | (placed ? 0x10u : 0u) | (markable ? 0x20u : 0u)),
+        agxw_g17_ddi_drop_detail(
+            (uint64_t)Update->FirstPteVirtualAddress, Update->NumPageTableEntries,
+            Update->DriverProtection, Update->hAllocation != NULL, hardware_skipped,
+            (Update->DriverProtection & AGXW_VAPROT_SINGLE_PAGE) != 0u));
+    if (markable) {
+        (VOID)AgxwProcessNoteDroppedUpdateLocked(
+            Adapter, Update->hProcess, (uint64_t)Update->FirstPteVirtualAddress, (ULONG)detail,
+            (ULONG)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel, flags);
+        return STATUS_SUCCESS;
+    }
+    return AgxwPagingGpuOffLocked(Adapter, (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE);
 }
 
 /* Part 4: the GPU off (the coordinator's decision; FAILURE-MODES C59-C66),
@@ -7510,6 +7676,10 @@ NTSTATUS AgxwBuildPagingBuffer(
             }
             if (paging_lock_held && AgxwPagingAdapterReady(adapter))
                 status = AgxwUpdatePageTableDropLocked(
+                    adapter, &pBuildPagingBuffer->UpdatePageTable, status);
+            /* Part 8 ((c), (d)): what the drop keeps takes the one exit. */
+            if (!NT_SUCCESS(status) && paging_lock_held && AgxwPagingAdapterReady(adapter))
+                status = AgxwUpdatePageTableNotEstablishedLocked(
                     adapter, &pBuildPagingBuffer->UpdatePageTable, status);
         }
         if (!NT_SUCCESS(status))

@@ -3963,6 +3963,11 @@ typedef struct _AGXW_ADAPTER {
      * nothing). NULL when the reservation failed: the frame helpers then map
      * as before, and the one exit handles a later failure. */
     PVOID PagingFrameWindow[2];
+    /* Part 8 ((c), (d)), appended: UPDATE refusals that took the one exit,
+     * by class (AGXW_NOT_ESTABLISHED_CLASS_*, AppleAgxWddmPaging.c), and the
+     * refusal detail of the last one. */
+    volatile LONG PagingNotEstablished[12];
+    volatile LONG PagingNotEstablishedLastDetail;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4331,8 +4336,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba60 for part 8's twin reuse counters (appended);
  * -> 0x5ba70 for part 8's VIRTUAL not-established counters (appended);
  * -> 0x5ba78 for part 8's backing-write counters (appended);
- * -> 0x5ba88 for part 8's paging frame windows (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba88u,
+ * -> 0x5ba88 for part 8's paging frame windows (appended);
+ * -> 0x5bac0 for part 8's UPDATE one-exit counters (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bac0u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -5711,6 +5717,10 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 /* Part 8: a VIRTUAL op met a range not established for its allocation and
  * moved no further byte (the one exit). */
 #define AGXW_RULE_C_DETAIL_NOT_ESTABLISHED 34u
+/* Part 8: an UPDATE refusal took the one exit: the request succeeded, its
+ * entries were written invalid where they could be placed, the process
+ * marked or the adapter taken dead (the class in the where's count). */
+#define AGXW_RULE_C_DETAIL_UPDATE_NOT_ESTABLISHED 35u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */
