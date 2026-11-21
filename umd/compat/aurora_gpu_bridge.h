@@ -50,10 +50,13 @@ extern "C" {
  * must check before every callback: tritonBridgeUnpublish bumps it, so a
  * stale provider degrades to a clean device-removed error instead of a wild
  * indirect call. */
-#define AURORA_GPU_BRIDGE_ABI_VERSION 3u
+#ifndef AURORA_GPU_BRIDGE_API
+#define AURORA_GPU_BRIDGE_API __declspec(dllexport)
+#endif
+#define AURORA_GPU_BRIDGE_ABI_VERSION 4u
 #define AURORA_GPU_RESOURCE_BRIDGE_ABI_VERSION 2u
 
-/* The name Honeykrisp passes to GetModuleHandleA to find this UMD, then
+/* The name Honeykrisp passes to GetModuleHandleExA to retain this UMD, then
  * GetProcAddress for the acquire entry points below. */
 #define AURORA_GPU_BRIDGE_MODULE "AuroraD3D11Triton.dll"
 
@@ -61,8 +64,8 @@ typedef struct AuroraGpuBridge {
     unsigned int struct_size;  /* = sizeof(AuroraGpuBridge) */
     unsigned int abi_version;  /* = AURORA_GPU_BRIDGE_ABI_VERSION */
 
-    /* Opaque `const D3DDDI_DEVICECALLBACKS *`.  Every pfn*Cb in it acts on
-     * hRTDevice below and is the runtime device's kernel interface. */
+    /* Opaque `const D3DDDI_DEVICECALLBACKS *`. Most callbacks take hRTDevice;
+     * pfnEscapeCb instead takes hRTAdapter and names hRTDevice in its payload. */
     const void *callbacks;
 
     /* Opaque runtime device handle (D3D10DDI_HRTDEVICE::handle == the runtime
@@ -92,6 +95,15 @@ typedef struct AuroraGpuBridge {
      * device go. A call that got past the test is therefore waited for, and a
      * call that starts afterwards sees the bump and degrades. */
     volatile long *in_flight;
+
+    /* v4: D3D10DDI_HRTADAPTER::handle captured at OpenAdapter. Escape's first
+     * callback argument is this runtime adapter, never a D3DKMT integer or
+     * hRTDevice. Consumers require this field and hold a module reference for
+     * the entire lifetime of pointers into the publisher's static storage. */
+    void *hRTAdapter;
+    /* PFND3DDDI_QUERYADAPTERINFOCB: independently identifies this runtime
+     * adapter before a consumer accepts an enumerated raw adapter/LUID. */
+    const void *query_adapter_info;
 } AuroraGpuBridge;
 
 /* Synchronous CreateResource handoff.  Triton publishes the real runtime
@@ -140,7 +152,7 @@ typedef struct AuroraGpuResourceBridgeResult {
  * current-thread form. */
 typedef int(__cdecl *PFN_AuroraGpuBridgeAcquireCurrentThread)(
     AuroraGpuBridge *out);
-__declspec(dllexport) int __cdecl AuroraGpuBridgeAcquireCurrentThread(
+AURORA_GPU_BRIDGE_API int __cdecl AuroraGpuBridgeAcquireCurrentThread(
     AuroraGpuBridge *out);
 
 /* Retrieve the bridge when EXACTLY ONE device's bridge is reserved or live
@@ -150,22 +162,22 @@ __declspec(dllexport) int __cdecl AuroraGpuBridgeAcquireCurrentThread(
  * are present (ambiguous), or on ABI mismatch. */
 typedef int(__cdecl *PFN_AuroraGpuBridgeAcquireSingleActive)(
     AuroraGpuBridge *out);
-__declspec(dllexport) int __cdecl AuroraGpuBridgeAcquireSingleActive(
+AURORA_GPU_BRIDGE_API int __cdecl AuroraGpuBridgeAcquireSingleActive(
     AuroraGpuBridge *out);
 
 /* Number of live bridges (diagnostic; lets a consumer distinguish
  * "none published yet" from "ambiguous"). */
 typedef unsigned int(__cdecl *PFN_AuroraGpuBridgeCount)(void);
-__declspec(dllexport) unsigned int __cdecl AuroraGpuBridgeCount(void);
+AURORA_GPU_BRIDGE_API unsigned int __cdecl AuroraGpuBridgeCount(void);
 
 typedef int(__cdecl *PFN_AuroraGpuResourceBridgeAcquireCurrentThread)(
     AuroraGpuResourceBridge *out);
-__declspec(dllexport) int __cdecl
+AURORA_GPU_BRIDGE_API int __cdecl
 AuroraGpuResourceBridgeAcquireCurrentThread(AuroraGpuResourceBridge *out);
 
 typedef void(__cdecl *PFN_AuroraGpuResourceBridgeCompleteCurrentThread)(
     const AuroraGpuResourceBridgeResult *result);
-__declspec(dllexport) void __cdecl
+AURORA_GPU_BRIDGE_API void __cdecl
 AuroraGpuResourceBridgeCompleteCurrentThread(
     const AuroraGpuResourceBridgeResult *result);
 

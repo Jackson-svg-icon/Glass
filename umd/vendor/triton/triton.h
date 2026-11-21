@@ -39,6 +39,7 @@
 
 /* tritonSetError logs every failure handed to the runtime. */
 #include "triton_log.h"
+#include "tritonDdiGuard.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +47,7 @@ extern "C" {
 
 typedef struct TRITON_ADAPTER {
     D3D10DDI_HRTADAPTER          hRTAdapter;
+    PFND3DDDI_QUERYADAPTERINFOCB query_adapter_info;
 } TRITON_ADAPTER, *PTRITON_ADAPTER;
 
 struct TRITON_SHADER;
@@ -62,6 +64,7 @@ typedef struct TRITON_DEVICE {
      * does not expose the newer interfaces. WDDM 1.3+ handlers check for
      * NULL and fall back to TR_STUB. */
     ID3D11Device1                  *pDev1;
+    HANDLE                         backendCompletion;
     ID3D11Device2                  *pDev2;
     ID3D11Device3                  *pDev3;
     ID3D11DeviceContext1           *pCtx1;
@@ -147,6 +150,7 @@ typedef struct TRITON_DEVICE {
 #define TRITON_PRESENT_EVENT_POOL 8
     HANDLE                          presentEventPool[TRITON_PRESENT_EVENT_POOL];
     UINT                            presentEventPoolCount;
+    UINT                            presentEventCount;
     BOOL                            presentEventPoolArmed[TRITON_PRESENT_EVENT_POOL];
     /* Serialises the present-fence protocol and every use of the shared
      * internal immediate context (lazy fence init/teardown, the fence-value
@@ -346,6 +350,9 @@ typedef struct TRITON_RESOURCE {
      * Honeykrisp's imported texture is a borrowed view, so release that view
      * first and then deallocate the outer runtime resource exactly once. */
     BOOL                   DeallocateByRuntimeResource;
+    /* First-draw log only: CreateResource had pPrimaryDesc. A property of the
+     * runtime's handle, so RotateResourceIdentities does not move it. */
+    BOOL                   CreatedAsPrimary;
 
     /* Head of the intrusive list of live views wrapping this resource. */
     TRITON_VIEWLINK       *pViewList;
@@ -415,6 +422,7 @@ typedef enum TRITON_SHADER_KIND {
 
 typedef struct TRITON_QUERY {
     ID3D11Query       *pQuery;
+    UINT               DdiType;  /* D3D10DDI_QUERY, first-draw call map only */
 } TRITON_QUERY, *PTRITON_QUERY;
 
 typedef struct TRITON_SHADER {

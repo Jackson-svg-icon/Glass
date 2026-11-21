@@ -49,10 +49,18 @@ struct triton_bridge_resource_scope {
 extern "C" {
 #endif
 
-void tritonBridgeBeginHandoff(struct TRITON_DEVICE *pD);
+/* Returns 1 only after a safe reservation and TLS handoff. A requested bridge
+ * must fail device creation if this returns 0. */
+int tritonBridgeBeginHandoff(struct TRITON_DEVICE *pD);
 void tritonBridgeCommit(struct TRITON_DEVICE *pD);
 void tritonBridgeUnpublish(struct TRITON_DEVICE *pD);
 int tritonBridgeRuntimeDeviceRequested(void);
+/* First draw: a helper thread that runs the nested create for pD (whose
+ * calling thread holds the BeginHandoff reservation) sets the same
+ * thread-local handoff on ITSELF before the call and clears it after. Only
+ * the current thread's slot is touched; the reserved entry is not. */
+int tritonBridgeSetThreadHandoff(struct TRITON_DEVICE *pD);
+void tritonBridgeClearThreadHandoff(struct TRITON_DEVICE *pD);
 
 /* Returns 1 with a live scope, 0 only for the explicit non-bridge A/B mode,
  * and -1 when bridge mode was requested but no safe scope can be published. */

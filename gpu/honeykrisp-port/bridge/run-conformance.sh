@@ -27,6 +27,6 @@ cxx=${CXX:-${TOOLCHAINS:-$HOME/Toolchains}/llvm-mingw/bin/aarch64-w64-mingw32-cl
    -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000010 \
    -Wno-unknown-pragmas -Wno-ignored-attributes \
    -Wno-microsoft-enum-forward-reference \
-   -I"$winddk" -I"$mesalib" -I"$here" \
+   -I"$winddk" -I"$mesalib" -I"$here" -I"$here/../../../umd/compat" \
    "$here/agxw_bridge_conformance.cpp"
 print "agxw-bridge-conformance: OK (vendored DDI callback ABI matches WDK 26100.6584)"

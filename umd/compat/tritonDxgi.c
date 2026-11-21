@@ -23,6 +23,7 @@
 
 #include "triton.h"
 #include "tritonDxgi.h"
+#include "tritonFirstDraw.h"
 #include "tritonPresent.h"
 #include "triton_log.h"
 
@@ -107,7 +108,15 @@ tritonPresentTakeEventLocked(PTRITON_DEVICE pD)
             return event;
         }
     }
-    return CreateEventW(NULL, FALSE, FALSE, NULL);
+    /* Count checked-out events too: nested calls must not exceed retained
+     * ownership capacity and strand an armed handle on return. */
+    if (pD->presentEventCount >= TRITON_PRESENT_EVENT_POOL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (event) ++pD->presentEventCount;
+    return event;
 }
 
 static void
@@ -121,9 +130,11 @@ tritonPresentReturnEventLocked(PTRITON_DEVICE pD, HANDLE event, BOOL armed)
         pD->presentEventPoolArmed[index] = armed;
     } else if (!armed) {
         CloseHandle(event);
+        --pD->presentEventCount;
     } else {
-        /* A late SetEventOnCompletion must never target a recycled handle. */
-        TR_LOG("present-fence: retaining armed overflow event=%p", event);
+        /* Unreachable when total ownership is bounded before checkout. */
+        TR_LOG("present-fence: invalid armed overflow; preserving owner");
+        for (;;) Sleep(1000);
     }
 }
 
@@ -500,20 +511,108 @@ static void tritonPresentProbeContent(PTRITON_DEVICE pD, PTRITON_RESOURCE src)
 }
 #endif
 
+/* First-draw log: where a present left our code. FD_P_CALLBACK means the
+ * runtime's present callback was called and hr is its result; every other
+ * value is an early return of ours, before the kernel is asked. */
+enum {
+    FD_P_ARGS = 1,
+    FD_P_NO_CONTEXT,
+    FD_P_NO_CALLBACK,
+    FD_P_NO_ALLOCATION,
+    FD_P_CPU_COPY,
+    FD_P_PUBLISH_DIRECT,
+    FD_P_FLUSH_WAIT,
+    FD_P_MPO_SOURCE,
+    FD_P_LOOK_ONLY,
+    FD_P_CALLBACK
+};
+
+static const char *const fd_p_names[] = {
+    "?", "args", "no-kernel-context", "no-present-callback",
+    "no-source-allocation", "cpu-copy", "publish-direct", "flush-wait",
+    "mpo-source", "look-only", "callback"
+};
+
+/* Call map: a resource handle's allocation, size and primary flag. */
+static PTRITON_RESOURCE
+fd_res(UINT_PTR handle)
+{
+    return (PTRITON_RESOURCE)(uintptr_t)handle;
+}
+#define FD_RES(h)                                                          \
+    (fd_res((UINT_PTR)(h)) ? (unsigned)fd_res((UINT_PTR)(h))->hKMAllocation \
+                           : 0u),                                          \
+    (fd_res((UINT_PTR)(h)) ? (unsigned)fd_res((UINT_PTR)(h))->Width : 0u),  \
+    (fd_res((UINT_PTR)(h)) ? (unsigned)fd_res((UINT_PTR)(h))->Height : 0u), \
+    (fd_res((UINT_PTR)(h)) && fd_res((UINT_PTR)(h))->CreatedAsPrimary ? 1u : 0u)
+
+/* The first three presents of this process and the first failure of each
+ * kind: entry, DXGI flags, source and destination, the source's creation
+ * shape, and where it left our code. */
+static void
+tritonFdLogPresent(const char *entry, UINT flags, PTRITON_RESOURCE src,
+                   PTRITON_RESOURCE dst, int stage, HRESULT hr)
+{
+    static LONG count, failed_kinds;
+    LONG n = InterlockedIncrement(&count);
+    BOOL first_kind = FALSE;
+
+    if (stage < 0 || stage > FD_P_CALLBACK)
+        stage = 0;
+    if (FAILED(hr)) {
+        LONG bit = 1L << stage;
+        first_kind = (InterlockedOr(&failed_kinds, bit) & bit) == 0;
+    }
+    if (n > 3 && !first_kind)
+        return;
+    tritonFdLog("present %ld %s flags=0x%08x(blt=%u flip=%u) src=%u %ux%u "
+                "fmt=%u bind=0x%x "
+                "misc=0x%x primary=%u shared=%u presentable=%u cpucopy=%u "
+                "direct=%u size=%llu dst=%u %ux%u %s=%s hr=0x%08lx",
+                n, entry, flags, flags & 1u, (flags >> 1) & 1u,
+                src ? (unsigned)src->hKMAllocation : 0u,
+                src ? (unsigned)src->Width : 0u, src ? (unsigned)src->Height : 0u,
+                src ? (unsigned)src->Format : 0u, src ? src->BindFlags : 0u,
+                src ? src->MiscFlags : 0u,
+                src && src->CreatedAsPrimary ? 1u : 0u,
+                src && src->IsShared ? 1u : 0u,
+                src && src->IsPresentable ? 1u : 0u,
+                src && src->UsesCpuPresentCopy ? 1u : 0u,
+                src && src->IsLinearScanout ? 1u : 0u,
+                src ? (unsigned long long)src->PresentAllocationSize : 0ull,
+                dst ? (unsigned)dst->hKMAllocation : 0u,
+                dst ? (unsigned)dst->Width : 0u, dst ? (unsigned)dst->Height : 0u,
+                stage == FD_P_CALLBACK ? "path" : "early", fd_p_names[stage],
+                (unsigned long)hr);
+}
+
 static HRESULT
-tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
-                    PTRITON_RESOURCE dst, void *context)
+tritonSubmitPresentNow(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
+                       PTRITON_RESOURCE dst, void *context, int *stage)
 {
     DXGIDDICB_PRESENT cb;
     HRESULT hr;
 
+    *stage = FD_P_ARGS;
     if (pD == NULL || src == NULL)
         return E_INVALIDARG;
+    /* LOOK ONLY (default; AgxwFirstDrawPresent != 'J13F'): refuse as boot
+     * 166 did, before the present context, any copy, fence or flush wait,
+     * and the runtime's callback. Only the logged identity query runs. */
+    tritonFdSummaryAtPresent();
+    if (!tritonFdPresentReal()) {
+        tritonPresentLookIdentity(pD);
+        *stage = FD_P_LOOK_ONLY;
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     InterlockedIncrement(&pD->presentInFlight);
     if (pD->hKMContext == NULL)
         tritonPresentEnsureKernelContext(pD);
     if (pD->hKMContext == NULL || pD->pfnPresentCb == NULL ||
         src->hKMAllocation == 0) {
+        *stage = pD->hKMContext == NULL ? FD_P_NO_CONTEXT :
+                 pD->pfnPresentCb == NULL ? FD_P_NO_CALLBACK :
+                 FD_P_NO_ALLOCATION;
         InterlockedDecrement(&pD->presentInFlight);
         TR_LOG("Present refused: no aliasing D3DKMT allocation");
         return DXGI_ERROR_UNSUPPORTED;
@@ -523,19 +622,24 @@ tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
     tritonPresentProbeContent(pD, src);
 #endif
 
+    *stage = FD_P_CPU_COPY;
     hr = tritonCopyPresentToRuntimeAllocation(pD, src);
     if (FAILED(hr)) {
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
-    if (src->IsLinearScanout)
+    if (src->IsLinearScanout) {
+        *stage = FD_P_PUBLISH_DIRECT;
         hr = tritonPresentPublishDirect(pD);
-    else
+    } else {
+        *stage = FD_P_FLUSH_WAIT;
         hr = tritonPresentFlushAndWait(pD);
+    }
     if (FAILED(hr)) {
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
+    *stage = FD_P_CALLBACK;
     memset(&cb, 0, sizeof(cb));
     cb.hSrcAllocation = src->hKMAllocation;
     cb.hDstAllocation = dst ? dst->hKMAllocation : 0;
@@ -554,9 +658,24 @@ tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
     return hr;
 }
 
+static HRESULT
+tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
+                    PTRITON_RESOURCE dst, void *context, const char *entry,
+                    UINT flags)
+{
+    int stage = 0;
+    HRESULT hr = tritonSubmitPresentNow(pD, src, dst, context, &stage);
+
+    tritonFdLogPresent(entry, flags, src, dst, stage, hr);
+    return hr;
+}
+
 static HRESULT APIENTRY
 tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: Present");
     TR_LOG("DXGI DDI: tritonDxgiPresent entry");
     if (args == NULL)
         return E_INVALIDARG;
@@ -564,12 +683,15 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *args)
         (PTRITON_DEVICE)(uintptr_t)args->hDevice,
         (PTRITON_RESOURCE)(uintptr_t)args->hSurfaceToPresent,
         (PTRITON_RESOURCE)(uintptr_t)args->hDstResource,
-        args->pDXGIContext);
+        args->pDXGIContext, "Present", args->Flags.Value);
 }
 
 static HRESULT APIENTRY
 tritonDxgiGetGammaCaps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: GetGammaCaps");
     TR_LOG("DXGI DDI: DxgiGetGammaCaps");
     DXGI_GAMMA_CONTROL_CAPABILITIES *caps;
     if (args == NULL || args->pGammaCapabilities == NULL)
@@ -584,6 +706,9 @@ tritonDxgiGetGammaCaps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *args)
 static HRESULT APIENTRY
 tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: SetDisplayMode resource=%u %ux%u primary=%u subresource=%u", FD_RES(args ? args->hResource : 0), args ? (unsigned)args->SubResourceIndex : 0u);
     TR_LOG("DXGI DDI: DxgiSetDisplayMode resource=%p subresource=%u",
            args != NULL ? (void *)(uintptr_t)args->hResource : NULL,
            args != NULL ? (unsigned)args->SubResourceIndex : 0u);
@@ -613,6 +738,9 @@ tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
 static HRESULT APIENTRY
 tritonDxgiSetResourcePriority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: SetResourcePriority resource=%u %ux%u primary=%u priority=0x%x", FD_RES(args ? args->hResource : 0), args ? (unsigned)args->Priority : 0u);
     TR_LOG("DXGI DDI: DxgiSetResourcePriority");
     (void)args;
     return S_OK;
@@ -621,6 +749,9 @@ tritonDxgiSetResourcePriority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *args)
 static HRESULT APIENTRY
 tritonDxgiQueryResourceResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: QueryResourceResidency resources=%llu", args ? (unsigned long long)args->Resources : 0ull);
     TR_LOG("DXGI DDI: DxgiQueryResourceResidency");
     if (args == NULL || args->pStatus == NULL)
         return E_INVALIDARG;
@@ -633,6 +764,9 @@ static HRESULT APIENTRY
 tritonDxgiRotateResourceIdentities(
     DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: RotateResourceIdentities resources=%u first=%u %ux%u primary=%u", args ? (unsigned)args->Resources : 0u, FD_RES(args && args->pResources != NULL && args->Resources != 0u ? args->pResources[0] : 0));
     TR_LOG("DXGI DDI: DxgiRotateResourceIdentities count=%u",
            args != NULL ? (unsigned)args->Resources : 0u);
     PTRITON_DEVICE pD;
@@ -781,6 +915,9 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
 static HRESULT APIENTRY
 tritonDxgiBlt(DXGI_DDI_ARG_BLT *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: Blt src=%u %ux%u primary=%u dst=%u %ux%u primary=%u flags=0x%x rotate=%u", FD_RES(args ? args->hSrcResource : 0), FD_RES(args ? args->hDstResource : 0), args ? (unsigned)args->Flags.Value : 0u, args ? (unsigned)args->Rotate : 0u);
     TR_LOG("DXGI DDI: tritonDxgiBlt entry");
     PTRITON_RESOURCE src;
     if (args == NULL)
@@ -797,6 +934,9 @@ tritonDxgiBlt(DXGI_DDI_ARG_BLT *args)
 static HRESULT APIENTRY
 tritonDxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: ResolveSharedResource resource=%u %ux%u primary=%u", FD_RES(args ? args->hResource : 0));
     PTRITON_DEVICE pD;
     PTRITON_RESOURCE resource;
 
@@ -828,6 +968,9 @@ tritonDxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
 static HRESULT APIENTRY
 tritonDxgiBlt1(DXGI_DDI_ARG_BLT1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: Blt1 src=%u %ux%u primary=%u dst=%u %ux%u primary=%u flags=0x%x rotate=%u", FD_RES(args ? args->hSrcResource : 0), FD_RES(args ? args->hDstResource : 0), args ? (unsigned)args->Flags.Value : 0u, args ? (unsigned)args->Rotate : 0u);
     TR_LOG("DXGI DDI: tritonDxgiBlt1 entry");
     if (args == NULL)
         return E_INVALIDARG;
@@ -841,6 +984,9 @@ tritonDxgiBlt1(DXGI_DDI_ARG_BLT1 *args)
 static HRESULT APIENTRY
 tritonDxgiOfferResources(DXGI_DDI_ARG_OFFERRESOURCES *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: OfferResources resources=%u priority=%u", args ? (unsigned)args->Resources : 0u, args ? (unsigned)args->Priority : 0u);
     TR_LOG("DXGI DDI: DxgiOfferResources");
     (void)args;
     return S_OK;
@@ -849,6 +995,9 @@ tritonDxgiOfferResources(DXGI_DDI_ARG_OFFERRESOURCES *args)
 static HRESULT APIENTRY
 tritonDxgiReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: ReclaimResources resources=%u", args ? (unsigned)args->Resources : 0u);
     TR_LOG("DXGI DDI: DxgiReclaimResources");
     if (args == NULL)
         return E_INVALIDARG;
@@ -861,6 +1010,9 @@ tritonDxgiReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *args)
 static HRESULT APIENTRY
 tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: Present1 surfaces=%u", args ? (unsigned)args->SurfacesToPresent : 0u);
     TR_LOG("DXGI DDI: tritonDxgiPresent1 entry");
     if (args == NULL || args->SurfacesToPresent == 0 ||
         args->phSurfacesToPresent == NULL)
@@ -869,13 +1021,16 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *args)
         (PTRITON_DEVICE)(uintptr_t)args->hDevice,
         (PTRITON_RESOURCE)(uintptr_t)args->phSurfacesToPresent[0].hSurface,
         (PTRITON_RESOURCE)(uintptr_t)args->hDstResource,
-        args->pDXGIContext);
+        args->pDXGIContext, "Present1", args->Flags.Value);
 }
 
 static HRESULT APIENTRY
 tritonDxgiCheckPresentDurationSupport(
     DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: CheckPresentDurationSupport desired=%u", args ? (unsigned)args->DesiredPresentDuration : 0u);
     TR_LOG("DXGI DDI: DxgiCheckPresentDurationSupport requested=%u",
            args != NULL ? (unsigned)args->DesiredPresentDuration : 0u);
     if (args == NULL)
@@ -949,6 +1104,9 @@ tritonFillDxgi13(DXGI1_3_DDI_BASE_FUNCTIONS *p)
 static HRESULT APIENTRY
 tritonDxgiOfferResources1(DXGI_DDI_ARG_OFFERRESOURCES1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: OfferResources1 resources=%u priority=%u", args ? (unsigned)args->Resources : 0u, args ? (unsigned)args->Priority : 0u);
     TR_LOG("DXGI DDI: DxgiOfferResources1");
     /* Offer/reclaim is advisory: this driver never discards offered content,
      * so accepting is both legal and the cheapest correct answer. */
@@ -959,6 +1117,9 @@ tritonDxgiOfferResources1(DXGI_DDI_ARG_OFFERRESOURCES1 *args)
 static HRESULT APIENTRY
 tritonDxgiReclaimResources1(DXGI_DDI_ARG_RECLAIMRESOURCES1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: ReclaimResources1 resources=%u", args ? (unsigned)args->Resources : 0u);
     TR_LOG("DXGI DDI: DxgiReclaimResources1");
     /* Nothing was discarded, so nothing needs re-creating.  When the runtime
      * supplies a results array it wants per-resource "was it discarded"; all
@@ -974,6 +1135,9 @@ tritonDxgiReclaimResources1(DXGI_DDI_ARG_RECLAIMRESOURCES1 *args)
 static HRESULT APIENTRY
 tritonDxgiTrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: TrimResidencySet bytes=%llu", args ? (unsigned long long)args->NumBytesToTrim : 0ull);
     TR_LOG("DXGI DDI: DxgiTrimResidencySet");
     /* Residency trimming is a hint; this driver keeps its working set resident
      * through the bridge and has nothing to release on demand. */
@@ -984,6 +1148,9 @@ tritonDxgiTrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET *args)
 static HRESULT APIENTRY
 tritonDxgiGetMultiplaneOverlayCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: GetMultiplaneOverlayCaps source=%u", args ? (unsigned)args->VidPnSourceId : 0u);
     TR_LOG("DXGI DDI: DxgiGetMultiplaneOverlayCaps");
     if (args == NULL || args->VidPnSourceId != 0u)
         return E_INVALIDARG;
@@ -1000,6 +1167,9 @@ static HRESULT APIENTRY
 tritonDxgiGetMultiplaneOverlayGroupCaps(
     DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: GetMultiplaneOverlayGroupCaps source=%u group=%u", args ? (unsigned)args->VidPnSourceId : 0u, args ? (unsigned)args->GroupIndex : 0u);
     TR_LOG("DXGI DDI: DxgiGetMultiplaneOverlayGroupCaps");
     if (args == NULL || args->VidPnSourceId != 0u ||
         args->GroupIndex != 0u)
@@ -1020,6 +1190,9 @@ static HRESULT APIENTRY
 tritonDxgiCheckMultiplaneOverlayColorSpaceSupport(
     DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: CheckMultiplaneOverlayColorSpaceSupport source=%u format=%u colorspace=%u", args ? (unsigned)args->VidPnSourceId : 0u, args ? (unsigned)args->Format : 0u, args ? (unsigned)args->ColorSpace : 0u);
     TR_LOG("DXGI DDI: DxgiCheckMultiplaneOverlayColorSpaceSupport");
     if (args == NULL || args->VidPnSourceId != 0u)
         return E_INVALIDARG;
@@ -1044,36 +1217,50 @@ tritonMpoRectMatchesResource(const RECT *rect, PTRITON_RESOURCE resource)
 }
 
 static HRESULT
-tritonSubmitMpo(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
-                UINT subresource, BOOL enabled, void *context)
+tritonSubmitMpoNow(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
+                   UINT subresource, BOOL enabled, void *context, int *stage)
 {
     DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY cb;
     HRESULT hr = S_OK;
 
+    *stage = FD_P_ARGS;
     if (pD == NULL)
         return E_INVALIDARG;
+    /* LOOK ONLY: as tritonSubmitPresentNow. */
+    tritonFdSummaryAtPresent();
+    if (!tritonFdPresentReal()) {
+        tritonPresentLookIdentity(pD);
+        *stage = FD_P_LOOK_ONLY;
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     InterlockedIncrement(&pD->presentInFlight);
     if (pD->hKMContext == NULL)
         tritonPresentEnsureKernelContext(pD);
     if (pD->hKMContext == NULL || pD->pfnPresentMpoCb == NULL) {
+        *stage = pD->hKMContext == NULL ? FD_P_NO_CONTEXT : FD_P_NO_CALLBACK;
         hr = DXGI_ERROR_UNSUPPORTED;
         goto Done;
     }
     if (enabled) {
         if (resource == NULL || !resource->IsLinearScanout ||
             resource->hKMAllocation == 0 || subresource != 0u) {
+            *stage = FD_P_MPO_SOURCE;
             hr = E_INVALIDARG;
             goto Done;
         }
 #if AGX_GPU_DIAG >= 2
         tritonPresentProbeContent(pD, resource);
 #endif
+        *stage = FD_P_CPU_COPY;
         hr = tritonCopyPresentToRuntimeAllocation(pD, resource);
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr)) {
+            *stage = FD_P_PUBLISH_DIRECT;
             hr = tritonPresentPublishDirect(pD);
+        }
         if (FAILED(hr))
             goto Done;
     }
+    *stage = FD_P_CALLBACK;
     memset(&cb, 0, sizeof(cb));
     cb.pDXGIContext = context;
     cb.hContext = pD->hKMContext;
@@ -1100,9 +1287,25 @@ Done:
     return hr;
 }
 
+static HRESULT
+tritonSubmitMpo(PTRITON_DEVICE pD, PTRITON_RESOURCE resource,
+                UINT subresource, BOOL enabled, void *context)
+{
+    int stage = 0;
+    HRESULT hr = tritonSubmitMpoNow(pD, resource, subresource, enabled,
+                                    context, &stage);
+
+    tritonFdLogPresent(enabled ? "PresentMpo" : "PresentMpo-off", 0u,
+                       enabled ? resource : NULL, NULL, stage, hr);
+    return hr;
+}
+
 static HRESULT APIENTRY
 tritonDxgiPresentMultiplaneOverlay(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: PresentMultiplaneOverlay");
     DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY *plane;
     PTRITON_RESOURCE resource;
 
@@ -1148,6 +1351,9 @@ static HRESULT APIENTRY
 tritonDxgiPresentMultiplaneOverlay1(
     DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *args)
 {
+    TRITON_DDI_GUARD((args ? (const void *)(UINT_PTR)args->hDevice : NULL), return E_FAIL);
+    TRITON_DDI_PROGRESS();
+    FD_FIRST_CALL("call: PresentMultiplaneOverlay1");
     DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY1 *plane;
     PTRITON_RESOURCE resource;
 

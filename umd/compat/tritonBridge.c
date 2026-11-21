@@ -13,7 +13,8 @@
  *     failed create unpublishes the reservation before returning.
  *
  * Nothing here calls a runtime callback; it only stores and hands out the
- * table pointer + runtime device handle.  It cannot fail CreateDevice.
+ * table pointer + runtime handles. A requested bridge reservation can fail
+ * CreateDevice before the nested backend is created.
  */
 
 #include "triton.h"
@@ -22,6 +23,7 @@
 #include "triton_log.h"
 
 #include <string.h>
+#include <stdint.h>
 
 /* Bound is generous: one entry per live D3D device with an Aurora UMD.  A
  * real desktop has a handful; the array keeps the lock region tiny and never
@@ -49,8 +51,11 @@ struct triton_bridge_entry {
      * wild call. */
     volatile LONG generation;
     void *hRTDevice;
+    void *hRTAdapter;
+    PFND3DDDI_QUERYADAPTERINFOCB query_adapter_info;
     const struct TRITON_DEVICE *owner; /* identity key for retire */
     int in_use;
+    int retiring;
     int committed; /* visible to AcquireSingleActive only after Commit */
 };
 
@@ -209,15 +214,17 @@ tritonBridgeEndResource(struct triton_bridge_resource_scope *scope,
     return ok ? 1 : ((claimed || consumer_expected) ? -1 : 0);
 }
 
-void
+int
 tritonBridgeBeginHandoff(struct TRITON_DEVICE *pD)
 {
-    if (pD == NULL || pD->hRTDevice.handle == NULL)
-        return;
+    if (pD == NULL || pD->hRTDevice.handle == NULL || pD->pAdapter == NULL ||
+        pD->pAdapter->hRTAdapter.handle == NULL ||
+        pD->pAdapter->query_adapter_info == NULL)
+        return 0;
 
     DWORD tls = tritonBridgeTls();
-    if (tls != TLS_OUT_OF_INDEXES)
-        (void)TlsSetValue(tls, pD);
+    if (tls == TLS_OUT_OF_INDEXES || TlsGetValue(tls) != NULL)
+        return 0;
 
     /* Reserve and fill the stable slot before the nested DXVK create runs:
      * the consumer acquiring on this thread must receive slot storage, never
@@ -226,10 +233,11 @@ tritonBridgeBeginHandoff(struct TRITON_DEVICE *pD)
     int slot = -1;
     for (int i = 0; i < TRITON_BRIDGE_MAX; ++i) {
         if (g_bridge[i].in_use && g_bridge[i].owner == pD) {
-            slot = i; /* re-begin on the same device: refresh in place */
-            break;
+            ReleaseSRWLockExclusive(&g_bridge_lock);
+            return 0; /* Never overwrite an existing or draining tenancy. */
         }
-        if (slot < 0 && !g_bridge[i].in_use)
+        if (slot < 0 && !g_bridge[i].in_use &&
+            g_bridge[i].generation < INT32_MAX - 1)
             slot = i;
     }
     if (slot >= 0) {
@@ -239,8 +247,11 @@ tritonBridgeBeginHandoff(struct TRITON_DEVICE *pD)
         InterlockedIncrement(&e->generation);
         e->callbacks_copy = pD->KTCallbacks;
         e->hRTDevice = pD->hRTDevice.handle;
+        e->hRTAdapter = pD->pAdapter->hRTAdapter.handle;
+        e->query_adapter_info = pD->pAdapter->query_adapter_info;
         e->owner = pD;
         e->in_use = 1;
+        e->retiring = 0;
         e->committed = 0;
     }
     ReleaseSRWLockExclusive(&g_bridge_lock);
@@ -253,6 +264,32 @@ tritonBridgeBeginHandoff(struct TRITON_DEVICE *pD)
         TR_LOG("bridge: begin handoff hRTDevice=%p slot=%d gen=%ld",
                pD->hRTDevice.handle, slot,
                (long)g_bridge[slot].generation);
+    if (slot < 0)
+        return 0;
+    if (!TlsSetValue(tls, pD)) {
+        tritonBridgeUnpublish(pD);
+        return 0;
+    }
+    return 1;
+}
+
+int
+tritonBridgeSetThreadHandoff(struct TRITON_DEVICE *pD)
+{
+    DWORD tls = tritonBridgeTls();
+
+    if (pD == NULL || tls == TLS_OUT_OF_INDEXES || TlsGetValue(tls) != NULL)
+        return 0;
+    return TlsSetValue(tls, pD) ? 1 : 0;
+}
+
+void
+tritonBridgeClearThreadHandoff(struct TRITON_DEVICE *pD)
+{
+    DWORD tls = tritonBridgeTls();
+
+    if (tls != TLS_OUT_OF_INDEXES && TlsGetValue(tls) == pD)
+        (void)TlsSetValue(tls, NULL);
 }
 
 void
@@ -270,7 +307,7 @@ tritonBridgeCommit(struct TRITON_DEVICE *pD)
     AcquireSRWLockExclusive(&g_bridge_lock);
     int slot = -1;
     for (int i = 0; i < TRITON_BRIDGE_MAX; ++i) {
-        if (g_bridge[i].in_use && g_bridge[i].owner == pD) {
+        if (g_bridge[i].in_use && !g_bridge[i].retiring && g_bridge[i].owner == pD) {
             slot = i; /* reserved by BeginHandoff */
             break;
         }
@@ -303,6 +340,8 @@ tritonBridgeUnpublish(struct TRITON_DEVICE *pD)
     if (tls != TLS_OUT_OF_INDEXES && TlsGetValue(tls) == pD)
         (void)TlsSetValue(tls, NULL);
 
+    struct triton_bridge_entry *retiring = NULL;
+    LONG retiring_generation = 0;
     AcquireSRWLockExclusive(&g_bridge_lock);
     for (int i = 0; i < TRITON_BRIDGE_MAX; ++i) {
         struct triton_bridge_entry *e = &g_bridge[i];
@@ -311,7 +350,13 @@ tritonBridgeUnpublish(struct TRITON_DEVICE *pD)
              * a straggler provider call must observe the bump and degrade to
              * device-removed rather than execute a stale table. generation is
              * deliberately NOT reset: values are never reissued. */
-            InterlockedIncrement(&e->generation);
+            if (!e->retiring) {
+                e->retiring = 1;
+                InterlockedIncrement(&e->generation);
+                if (e->committed && g_bridge_count > 0)
+                    g_bridge_count--;
+                e->committed = 0;
+            }
             /* Revoking is not enough. A consumer that already passed the
              * generation test holds hRTDevice and will call through it; the
              * runtime device must not be freed until that call returns. This
@@ -320,26 +365,28 @@ tritonBridgeUnpublish(struct TRITON_DEVICE *pD)
              * DXVK destroys resources on worker threads while the main thread
              * tears the device down.
              *
-             * Bump first (above) so new calls degrade, then drain. Bounded:
-             * a wedged consumer must not deadlock DestroyDevice, and by then
-             * the generation bump has already made every later call safe. */
-            for (int spin = 0; spin < 2000; ++spin) {
-                if (InterlockedCompareExchange(&e->in_flight, 0, 0) == 0)
-                    break;
-                Sleep(1);
-            }
-            if (InterlockedCompareExchange(&e->in_flight, 0, 0) != 0)
-                TR_LOG("bridge: unpublish drained out with %ld call(s) still "
-                       "in flight", (long)e->in_flight);
-            memset(&e->callbacks_copy, 0, sizeof(e->callbacks_copy));
-            e->hRTDevice = NULL;
-            e->owner = NULL;
-            e->in_use = 0;
-            if (e->committed && g_bridge_count > 0)
-                g_bridge_count--;
-            e->committed = 0;
+             * Revoke under the lock, then drain outside it. A deadline cannot
+             * make an outstanding runtime callback safe to free. */
+            retiring = e;
+            retiring_generation = e->generation;
             break;
         }
+    }
+    ReleaseSRWLockExclusive(&g_bridge_lock);
+    if (retiring == NULL)
+        return;
+    while (InterlockedCompareExchange(&retiring->in_flight, 0, 0) != 0)
+        Sleep(1);
+    AcquireSRWLockExclusive(&g_bridge_lock);
+    if (retiring->in_use && retiring->retiring && retiring->owner == pD &&
+        retiring->generation == retiring_generation) {
+        memset(&retiring->callbacks_copy, 0, sizeof(retiring->callbacks_copy));
+        retiring->hRTDevice = NULL;
+        retiring->hRTAdapter = NULL;
+        retiring->query_adapter_info = NULL;
+        retiring->owner = NULL;
+        retiring->in_use = 0;
+        retiring->retiring = 0;
     }
     ReleaseSRWLockExclusive(&g_bridge_lock);
 }
@@ -350,13 +397,16 @@ static int
 tritonBridgeFill(AuroraGpuBridge *out, const struct triton_bridge_entry *e)
 {
     if (out == NULL || out->struct_size != sizeof(*out) ||
-        out->abi_version != AURORA_GPU_BRIDGE_ABI_VERSION)
+        out->abi_version != AURORA_GPU_BRIDGE_ABI_VERSION ||
+        !e->in_use || e->retiring || e->hRTDevice == NULL || e->hRTAdapter == NULL || e->query_adapter_info == NULL)
         return 0;
     out->callbacks = &e->callbacks_copy;
     out->hRTDevice = e->hRTDevice;
     out->alive = &e->generation;
     out->alive_value = (unsigned long)e->generation;
     out->in_flight = (volatile long *)&e->in_flight;
+    out->hRTAdapter = e->hRTAdapter;
+    out->query_adapter_info = (const void *)e->query_adapter_info;
     return 1;
 }
 
@@ -398,7 +448,7 @@ AuroraGpuBridgeAcquireSingleActive(AuroraGpuBridge *out)
     unsigned int in_use_count = 0;
     AcquireSRWLockExclusive(&g_bridge_lock);
     for (int i = 0; i < TRITON_BRIDGE_MAX; ++i) {
-        if (g_bridge[i].in_use) {
+        if (g_bridge[i].in_use && !g_bridge[i].retiring) {
             sole_slot = i;
             in_use_count++;
         }

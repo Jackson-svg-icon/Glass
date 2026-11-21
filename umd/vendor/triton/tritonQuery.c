@@ -14,6 +14,7 @@
 
 #include "triton.h"
 #include "triton_log.h"
+#include "tritonFirstDraw.h"
 
 static D3D11_QUERY tritonQueryDdiToD3D11(D3D10DDI_QUERY q)
 {
@@ -42,6 +43,7 @@ static D3D11_QUERY tritonQueryDdiToD3D11(D3D10DDI_QUERY q)
 SIZE_T APIENTRY
 tritonCalcPrivateQuerySize(D3D10DDI_HDEVICE hDev, const D3D10DDIARG_CREATEQUERY *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_QUERY);
 }
 
@@ -49,10 +51,13 @@ void APIENTRY
 tritonCreateQuery(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CREATEQUERY *pArgs,
                   D3D10DDI_HQUERY hQuery, D3D10DDI_HRTQUERY hRTQuery)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
     if (!pD || !q) return;
     q->pQuery   = NULL;
+    q->DdiType  = pArgs ? (UINT)pArgs->Query : 0u;
+    tritonFdQuery(0, q->DdiType);
 
     D3D11_QUERY_DESC d = {};
     d.Query     = tritonQueryDdiToD3D11(pArgs->Query);
@@ -75,6 +80,7 @@ tritonCreateQuery(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CREATEQUERY *pArgs
 void APIENTRY
 tritonDestroyQuery(D3D10DDI_HDEVICE hDev, D3D10DDI_HQUERY hQuery)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
     PTRITON_QUERY q = (PTRITON_QUERY)(hQuery.pDrvPrivate);
     if (!q) return;
     if (q->pQuery) { ID3D11Query_Release(q->pQuery); q->pQuery = NULL; }
@@ -83,8 +89,11 @@ tritonDestroyQuery(D3D10DDI_HDEVICE hDev, D3D10DDI_HQUERY hQuery)
 void APIENTRY
 tritonQueryBegin(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
+    if (q != NULL)
+        tritonFdQuery(1, q->DdiType);
     if (!pD || !q || !q->pQuery) return;
     ID3D11DeviceContext1_Begin(pD->pCtx1, (ID3D11Asynchronous *)q->pQuery);
 }
@@ -92,8 +101,11 @@ tritonQueryBegin(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
 void APIENTRY
 tritonQueryEnd(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
+    if (q != NULL)
+        tritonFdQuery(2, q->DdiType);
     if (!pD || !q || !q->pQuery) return;
     ID3D11DeviceContext1_End(pD->pCtx1, (ID3D11Asynchronous *)q->pQuery);
 }
@@ -102,8 +114,11 @@ void APIENTRY
 tritonQueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery,
                    VOID *pData, UINT DataSize, UINT Flags)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
+    if (q != NULL)
+        tritonFdQuery(3, q->DdiType);
     if (!pD || !q || !q->pQuery) return;
     /* DDI's D3D10_DDI_GET_DATA_FLAG values match D3D11_ASYNC_GETDATA_DONOTFLUSH.
      * GetData returns S_FALSE when the query result isn't ready. The DDI's
@@ -120,6 +135,8 @@ tritonQueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hQuery,
 void APIENTRY
 tritonSetPredication(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hPred, BOOL PredicateValue)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_QUERY  q  = hPred.pDrvPrivate ? (PTRITON_QUERY)(hPred.pDrvPrivate) : NULL;
     if (!pD) return;
@@ -297,6 +314,7 @@ static UINT tritonTranslateFormatSupport(DXGI_FORMAT Format, UINT s1, UINT s2)
 void APIENTRY
 tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOut)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pOut) { if (pOut) *pOut = 0; return; }
     *pOut = 0;
@@ -391,6 +409,7 @@ void APIENTRY
 tritonCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format,
                                     UINT SampleCount, UINT *pNumQualityLevels)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pNumQualityLevels) { if (pNumQualityLevels) *pNumQualityLevels = 0; return; }
 #if AGX_GPU_DIAG >= 2
@@ -428,6 +447,7 @@ tritonCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format
 void APIENTRY
 tritonCheckCounterInfo(D3D10DDI_HDEVICE hDev, D3D10DDI_COUNTER_INFO *pInfo)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
     if (!pInfo) return;
     pInfo->LastDeviceDependentCounter   = (D3D10DDI_QUERY)0;
     pInfo->NumSimultaneousCounters      = 0;
@@ -441,6 +461,7 @@ tritonCheckCounter(D3D10DDI_HDEVICE hDev, D3D10DDI_QUERY q, D3D10DDI_COUNTER_TYP
                    LPSTR pUnits,            UINT *pUnitsLength,
                    LPSTR pDescription,      UINT *pDescriptionLength)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
     if (pType)              *pType = D3D10DDI_COUNTER_TYPE_UINT32;
     if (pActiveCounters)    *pActiveCounters = 0;
     if (pNameLength)        *pNameLength = 0;
@@ -455,6 +476,8 @@ void APIENTRY
 tritonDiscard(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE HandleType,
               VOID *hResourceOrView, const D3D10_DDI_RECT *pRects, UINT NumRects)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !hResourceOrView) return;
     /* D3D11.1 DiscardView/Resource ignore the rect array. */
@@ -495,6 +518,11 @@ tritonClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE HandleType,
                 VOID *hView, const FLOAT Color[4],
                 const D3D10_DDI_RECT *pRect, UINT NumRects)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
+    FD_COUNT(FD_C_CLEAR_VIEW);
+    FD_FIRST_DETAIL("clear: first ClearView handle-type=%u rects=%u",
+                    (unsigned)HandleType, NumRects);
+    TRITON_DDI_PROGRESS();
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !hView) return;
     /* PFND3D11_1DDI_CLEARVIEW: valid types are RTV, UAV, and the video
@@ -521,6 +549,7 @@ void APIENTRY
 tritonCheckDirectFlipSupport(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D10DDI_HRESOURCE hRes2,
                              UINT flags, BOOL *pSupported)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDev.pDrvPrivate);
     PTRITON_RESOURCE a = (PTRITON_RESOURCE)(hRes.pDrvPrivate);
     PTRITON_RESOURCE b = (PTRITON_RESOURCE)(hRes2.pDrvPrivate);
@@ -560,7 +589,9 @@ tritonCheckDirectFlipSupport(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D
 }
 
 void APIENTRY
-tritonAssignDebugBinary(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADER hShader, UINT size, const VOID *pData) {}
+tritonAssignDebugBinary(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADER hShader, UINT size, const VOID *pData) {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();}
 
 /* WDDM 1.3 CheckMultisampleQualityLevels (Flags-aware). */
 
@@ -569,6 +600,7 @@ tritonCheckMultisampleQualityLevels_1_3(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Fo
                                         UINT SampleCount, UINT Flags,
                                         UINT *pNumQualityLevels)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pNumQualityLevels) { if (pNumQualityLevels) *pNumQualityLevels = 0; return; }
     if (SampleCount == 1u) {
@@ -603,12 +635,16 @@ tritonCheckMultisampleQualityLevels_1_3(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Fo
 void APIENTRY
 tritonSetMarker(D3D10DDI_HDEVICE hDev)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     TR_STUB("SetMarker (DDI has no name; D3D11 marker API requires one)");
 }
 
 void APIENTRY
 tritonSetMarkerMode(D3D10DDI_HDEVICE hDev, D3DWDDM1_3DDI_MARKER_TYPE type, UINT flags)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return);
+    TRITON_DDI_PROGRESS();
     TR_STUB("SetMarkerMode (driver-internal; no D3D11 equivalent)");
 }
 
@@ -637,6 +673,7 @@ D3D11_CONTEXT_TYPE tritonContextFlagToEnum(UINT flag)
 SIZE_T APIENTRY
 tritonCalcPrivateQuerySize_WDDM2_0(D3D10DDI_HDEVICE hDev, const D3DWDDM2_0DDIARG_CREATEQUERY *pArgs)
 {
+    TRITON_DDI_GUARD(hDev.pDrvPrivate, return 0);
     return sizeof(TRITON_QUERY);
 }
 
@@ -645,6 +682,7 @@ tritonCreateQuery_WDDM2_0(D3D10DDI_HDEVICE hDevice,
                           const D3DWDDM2_0DDIARG_CREATEQUERY *pArgs,
                           D3D10DDI_HQUERY hQuery, D3D10DDI_HRTQUERY hRTQuery)
 {
+    TRITON_DDI_GUARD(hDevice.pDrvPrivate, return);
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_QUERY  q  = (PTRITON_QUERY)(hQuery.pDrvPrivate);
     if (!pD || !q) return;
