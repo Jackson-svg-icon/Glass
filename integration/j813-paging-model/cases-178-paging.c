@@ -1212,8 +1212,109 @@ static void p8_unmap_destroyed_device_no_read(void)
           "range (tables %d, map 0x%08x)", ok, s);
 }
 
+/* N3 (the delta reader's finding, the coordinator's ruling): the MAP's
+ * live-overlap owner check never reads through a dead entry's handle, and
+ * never asks or marks a new allocation at its recycled address. A dead
+ * entry: an allocation destroyed while still mapped (P1, counted only),
+ * its block freed. The owner check runs when the MAP overlaps more than one
+ * live entry (one alone is answered as a replay or refused before it), so
+ * the MAP spans the dead entry and a live allocation V's entry beside it. */
+static int p8_map_over_dead_entry_body(void)
+{
+    (void)vidmm_map(&dev, (HANDLE)0x1308, 20302, 4, 0, NULL);
+    return 1;                                                  /* reaching here: nothing read */
+}
+
+static void p8_map_over_dead_entry_no_read(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PFN_NUMBER pfns[4];
+    NTSTATUS s;
+    int ok, held;
+
+    begin("C", "p8_map_over_dead_entry_no_read");
+    ok = v_tables(x, y);
+    p8_freed_allocation = (HANDLE)malloc(64);
+    model.heap_handle[model.heap_handles++] = p8_freed_allocation;
+    model_add_allocation(p8_freed_allocation);
+    model_add_allocation((HANDLE)0x1308);
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = backing_pfn(0x1309, i);
+    s = vidmm_map(&dev, p8_freed_allocation, 20300, 4, 0, pfns);
+    model_add_allocation((HANDLE)0x130a);
+    if (s == 0) s = vidmm_map(&dev, (HANDLE)0x130a, 20304, 4, 0, NULL);   /* V, live, beside it */
+    p8_destroy_note(p8_freed_allocation);
+    p8_free(p8_freed_allocation);
+    free(p8_freed_allocation);
+    held = p8_in_child(p8_map_over_dead_entry_body);
+    CHECK(ok && s == 0 && held,
+          "a MAP over a dead entry never reads through the destroyed allocation's freed handle (tables %d, map "
+          "0x%08x)", ok, s);
+}
+
+static void p8_map_over_dead_entry_recycled_busy(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308;
+    unsigned delays;
+    NTSTATUS s;
+    int ok, i;
+
+    begin("C", "p8_map_over_dead_entry_recycled_busy");
+    ok = v_tables(x, y);
+    model_add_allocation(w);
+    model_add_allocation((HANDLE)0x130a);
+    ok = ok && vidmm_map(&dev, (HANDLE)0x130a, 20004, 4, 0, NULL) == 0;   /* V, live, beside X */
+    p8_destroy_note(x);
+    p8_free(x);
+    model_add_allocation(x);                                  /* a new allocation at the recycled address */
+    model_set_busy(x, TRUE);                                  /* busy, with CPU users */
+    i = model_allocation_index(x);
+    if (i >= 0) model.cpu_user[i] = TRUE;
+    delays = model.delays;
+    s = vidmm_map(&dev, w, 20002, 4, 0, NULL);                /* partly over X's dead entry */
+    CHECK(ok && i >= 0 && model.delays == delays && !model.cpu_revoked[i] && model.gpu_off_calls == 0u,
+          "a MAP over a dead entry never asks the new allocation at its recycled address, nor marks its CPU users "
+          "(tables %d, map 0x%08x detail %ld, waits %u, revoked %d, offs %u)", ok, s, (long)A.PagingFailureDetail,
+          model.delays - delays, i >= 0 ? model.cpu_revoked[i] : -1, model.gpu_off_calls);
+}
+
+/* The table's other paging-path read: the VIRTUAL op's content owner read
+ * the entry's device through its handle. W mapped by a device that is then
+ * destroyed; a TRANSFER of W that is zero-and-mark looks its owner up. */
+static int p8_virtual_owner_device_destroyed_body(void)
+{
+    ULONG d = 0;
+    LONG marks = process_marks(&d);
+    NTSTATUS s = v_transfer((HANDLE)0x1308, 0, 16384u, U_LEAF_VA, U_LEAF_VA + 3u * 16384u);
+    return NT_SUCCESS(s) && process_marks(&d) > marks;
+}
+
+static void p8_virtual_owner_device_destroyed(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308;
+    PAGXW_DEVICE device;
+    NTSTATUS s;
+    int ok, held;
+
+    begin("C", "p8_virtual_owner_device_destroyed");
+    ok = v_tables(x, y);
+    device = (PAGXW_DEVICE)calloc(1, sizeof(*device));
+    device->Magic = AGXW_DEVICE_MAGIC;
+    device->Adapter = &A;
+    device->KmdProcess = &proc;
+    model_add_allocation(w);
+    s = vidmm_map(device, w, 20200, 4, 0, NULL);
+    free(device);                                             /* the device destroyed, W alive */
+    held = p8_in_child(p8_virtual_owner_device_destroyed_body);
+    CHECK(ok && s == 0 && held,
+          "the VIRTUAL op's content owner never reads through a destroyed device: W's owner is still marked "
+          "(tables %d, map 0x%08x)", ok, s);
+}
+
 static void p8_unmap_handle_cases(void)
 {
+    p8_map_over_dead_entry_no_read();
+    p8_map_over_dead_entry_recycled_busy();
+    p8_virtual_owner_device_destroyed();
     p8_unmap_destroyed_allocation_no_read();
     p8_unmap_destroyed_device_no_read();
     p8_unmap_handle_case("p8_unmap_freed_handle", 0);

@@ -279,3 +279,14 @@ Verbatim: "the UNMAP fix dereferences neither a freed allocation nor a freed dev
   - p8_unmap_destroyed_allocation_no_read: success, the range unmapped, the mismatch counted;
   - p8_unmap_destroyed_device_no_read: success, the range unmapped. A destroyed device named for its own range has the value the entry recorded, so it cannot be told from a live one without the device list, and is not counted.
 - The stamp counter is left as it is. Counting only a different nonzero stamp, once per op, is more than two lines, because the piece plan and the markings call the match once per piece. T4b prints AgxwP8LedgerStampMismatch without judging it.
+
+## N3: the MAP's live-overlap owner check, and the other paging-path reads through an entry's handle
+
+The delta reader, as relayed: "The MAP's live-overlap owner check still passes `current->Allocation` to AgxwApertureOwnerReadyLocked (Paging.c:3178-3179 at 7945373e). That goes through Memory.c:2169-2190 to AgxwAllocationFromDriverHandle (382-397). For a dead entry (an allocation destroyed while mapped, which now stays live) it reads a freed pool block. If the address was recycled, it asks the new allocation whether it is busy, and can mark its CPU users revoked."
+
+The coordinator: "The MAP's live-overlap owner check uses AgxwMappingLiveOwnerLocked like the others; test first in the freed-memory form under AddressSanitizer. While there, show with one grep-level table that no other caller on a paging path still passes an entry's raw handle to anything that reads through it; if one does, it is converted in the same commit."
+
+- N3a. Case p8_map_over_dead_entry_no_read: a MAP partly over a dead entry, whose block is freed, run in a child. AddressSanitizer catches the read in the owner check.
+- N3b. Case p8_map_over_dead_entry_recycled_busy: a new allocation at the recycled address, busy and with CPU users, is neither asked (no wait) nor marked (its CPU users not revoked).
+- N3c (the table). AgxwAllocationContentOwnerLocked read the entry's device through its handle (`device->Magic`). Case p8_virtual_owner_device_destroyed: W mapped by a device that is then destroyed, and a zero-and-mark TRANSFER of W. Wanted: no read, and W's owner still marked.
+- N3d (the table). AgxwAllocationSourcePagesMapped (Memory.c) resolved each entry through AgxwAllocationOfMapping, which reads the entry's handle. It is called on the UPDATE path (AgxwLeafTransactionValidateOldBindingLocked). There is no harness case: the leaf transaction is a stand-in there, so the kernel build checks it.

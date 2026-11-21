@@ -141,6 +141,15 @@ static int model_heap_handle(HANDLE h)
     return 0;
 }
 
+/* N3: every Memory.c stand-in that the real code reaches by resolving a
+ * handle through AgxwAllocationFromDriverHandle reads a heap handle's block
+ * as the real one reads Magic. */
+static void model_touch(HANDLE h)
+{
+    if (h != NULL && model_heap_handle(h))
+        (void)*(volatile const uint32_t *)h;
+}
+
 /* Memory.c (P2): the lookup by value, which never reads the handle. */
 uint64_t AgxwAllocationStampByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {
@@ -167,7 +176,9 @@ static void model_set_busy(HANDLE h, BOOLEAN busy)
 
 NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
 {
-    int i = model_allocation_index(Handle);
+    int i;
+    model_touch(Handle);
+    i = model_allocation_index(Handle);
     (void)Adapter;
     return i >= 0 && (model.busy[i] || model.cpu_user[i]) ? model.busy_status : STATUS_SUCCESS;
 }
@@ -175,13 +186,17 @@ NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Ha
  * primary's pages, and the mark that makes them drop out. */
 BOOLEAN AgxwStandardBackingCpuUserLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
 {
-    int i = model_allocation_index(Handle);
+    int i;
+    model_touch(Handle);
+    i = model_allocation_index(Handle);
     (void)Adapter;
     return i >= 0 && model.cpu_user[i];
 }
 VOID AgxwStandardBackingRevokeCpuUsersLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
 {
-    int i = model_allocation_index(Handle);
+    int i;
+    model_touch(Handle);
+    i = model_allocation_index(Handle);
     (void)Adapter;
     if (i >= 0) model.cpu_revoked[i] = TRUE;
 }
