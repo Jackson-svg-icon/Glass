@@ -196,6 +196,14 @@ typedef struct {
     DXGK_MEMORY_TRANSFER_DIRECTION TransferDirection; DXGK_TRANSFERVIRTUALFLAGS Flags;
     D3DGPU_VIRTUAL_ADDRESS DestinationPageTable;
 } DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL;
+/* d3dkmddi.h 4676-4683, 4765-4769 */
+typedef struct _DXGK_BUILDPAGINGBUFFER_COPY_RANGE {
+    UINT NumPageTableEntries; D3DGPU_VIRTUAL_ADDRESS SrcPageTableAddress; D3DGPU_VIRTUAL_ADDRESS DstPageTableAddress;
+    UINT SrcStartPteIndex; UINT DstStartPteIndex;
+} DXGK_BUILDPAGINGBUFFER_COPY_RANGE;
+typedef struct _DXGK_BUILDPAGINGBUFFER_COPYPAGETABLEENTRIES {
+    UINT NumRanges; DXGK_BUILDPAGINGBUFFER_COPY_RANGE *pRanges;
+} DXGK_BUILDPAGINGBUFFER_COPYPAGETABLEENTRIES;
 /* d3dkmddi.h 4880-5075, in the header's order; the union carries the members the
  * paging code reads (the header's has more). */
 typedef struct _DXGKARG_BUILDPAGINGBUFFER {
@@ -212,6 +220,7 @@ typedef struct _DXGKARG_BUILDPAGINGBUFFER {
         DXGK_BUILDPAGINGBUFFER_FLUSHTLB FlushTlb;
         DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL TransferVirtual;
         DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL FillVirtual;
+        DXGK_BUILDPAGINGBUFFER_COPYPAGETABLEENTRIES CopyPageTableEntries;
         struct { UINT Reserved[64]; } Reserved;
     };
     HANDLE hSystemContext;
@@ -374,6 +383,8 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingVirtualOpsLeft;
     /* detail 185 past its bound: the writer check waived for one forced UPDATE, and the count */
     volatile LONG PagingShadowWriterWaived, PagingShadowWriterForced;
+    /* COPY_PAGE_TABLE_ENTRIES: entries copied, written invalid by the resolver, ranges left undone */
+    volatile LONG PagingCopyEntries, PagingCopyEntriesInvalidated, PagingCopyRangesSkipped;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;

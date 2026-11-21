@@ -2371,6 +2371,132 @@ static void c_shadow_writer(void)
     }
 }
 
+
+/* ---- part 4, step 2: COPY_PAGE_TABLE_ENTRIES, defensively ------------- */
+
+#ifndef AGXW_RULE_C_DETAIL_COPY_INVALIDATED
+#define AGXW_RULE_C_DETAIL_COPY_INVALIDATED 30u
+#endif
+
+/* The paging process's whole hierarchy over U_LEAF_VA (v_tables: X at
+ * leaf 0, Y at leaves 1-2), and two more leaf tables of it, S and D, whose
+ * pages the aperture maps (at 30000 and 30004) and whose GPU addresses the
+ * paging process's leaves 3 and 4 give: the page tables a COPY names. S
+ * holds X's leaf at entry 0 and Y's at entry 1. */
+#define C_VS (U_LEAF_VA + 3u * 16384u)
+#define C_VD (U_LEAF_VA + 4u * 16384u)
+static int c_tables(HANDLE x, HANDLE y, HANDLE t)
+{
+    NTSTATUS s[6];
+    PFN_NUMBER pfns[8];
+
+    if (!v_tables(x, y)) return 0;
+    model_add_allocation(t);
+    for (unsigned i = 0; i < 4u; i++) {
+        pfns[i] = (PFN_NUMBER)((U_P4_PA >> PAGE_SHIFT) + i);        /* S's page */
+        pfns[4 + i] = (PFN_NUMBER)((U_P5_PA >> PAGE_SHIFT) + i);    /* D's page */
+    }
+    memset(u_page4, 0, sizeof(u_page4));
+    memset(u_page5, 0, sizeof(u_page5));
+    model_add_cpu_page(u_page4, U_P4_PA);
+    model_add_cpu_page(u_page5, U_P5_PA);
+    s[0] = vidmm_map(&dev, t, 30000, 8, 0, pfns);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[1] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(32) << 20), NULL, &proc, u_page4, 0);   /* S */
+    s[2] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(64) << 20), NULL, &proc, u_page5, 0);   /* D */
+    u_ptes_aperture(20000);
+    s[3] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA + (UINT64_C(32) << 20), x, &proc, u_page4, 0);
+    u_ptes_aperture(20100);
+    s[4] = vidmm_update(0, 0x0u, 4u, 4u, U_LEAF_VA + (UINT64_C(32) << 20) + 16384u, y, &proc, u_page4, 0);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 8u; i++) u_ptes[i] = aperture_pte(30000 + i);
+    s[5] = vidmm_update(0, 0x0u, 12u, 8u, C_VS, t, &proc, vidmm_table_page, 0);   /* leaves 3, 4: S and D */
+    return all_success(s, 6);
+}
+
+static NTSTATUS c_copy(const DXGK_BUILDPAGINGBUFFER_COPY_RANGE *ranges, UINT count)
+{
+    DXGKARG_BUILDPAGINGBUFFER a;
+    memset(&a, 0, sizeof(a));
+    a.Operation = DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES;
+    a.CopyPageTableEntries.NumRanges = count;
+    a.CopyPageTableEntries.pRanges = (DXGK_BUILDPAGINGBUFFER_COPY_RANGE *)ranges;
+    return paging(&a);
+}
+
+static void c_copy_page_table_entries(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, t = (HANDLE)0x1305;
+    PAGXW_PAGE_TABLE_SHADOW ts, td;
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[2];
+    NTSTATUS sc;
+    int ok;
+    ULONG d = 0;
+    LONG m;
+
+    begin("C", "c13_copy_page_table_entries");
+    ok = c_tables(x, y, t);
+    ts = twin_of(U_P4_PA, &proc);
+    td = twin_of(U_P5_PA, &proc);
+    A.DisplayRevokeFirstPage = 20100;                         /* Y's pages are under revocation */
+    A.DisplayRevokePages = 4;
+    A.DisplayRevokeActive = 1;
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 8u;                            /* entries 0 and 1 of S (4 KiB units) */
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    sc = c_copy(r, 1u);
+    m = process_marks(&d);
+    CHECK(ok && ts != NULL && td != NULL && sc == 0 && leaf_names(twin_get(ts, 1), (uintptr_t)y, 0) &&
+          leaf_names(twin_get(td, 0), (uintptr_t)x, 0) && twin_get(td, 1) == 0u &&
+          A.PagingCopyEntries == 2 && A.PagingCopyEntriesInvalidated == 1 && m == 1 &&
+          d == AGXW_RULE_C_DETAIL_COPY_INVALIDATED,
+          "a COPY between two of our twins re-resolves every entry: X's leaf is copied, Y's (under revocation) is "
+          "written invalid and counted, the process marked, success (tables %d, 0x%08x, entries 0x%llx 0x%llx, "
+          "copied %ld invalid %ld, marks %ld detail %lu)", ok, sc, td ? (unsigned long long)twin_get(td, 0) : 0ull,
+          td ? (unsigned long long)twin_get(td, 1) : 0ull, (long)A.PagingCopyEntries,
+          (long)A.PagingCopyEntriesInvalidated, (long)m, (unsigned long)d);
+    A.DisplayRevokeActive = 0;
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 8u;                            /* within S: entries 0-1 onto 1-2, overlapping */
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VS;
+    r[0].DstStartPteIndex = 4u;
+    sc = c_copy(r, 1u);
+    CHECK(sc == 0 && ts != NULL && leaf_names(twin_get(ts, 0), (uintptr_t)x, 0) &&
+          leaf_names(twin_get(ts, 1), (uintptr_t)x, 0) && leaf_names(twin_get(ts, 2), (uintptr_t)y, 0),
+          "an overlapping copy within one table reads every source entry before writing (0x%08x, entries 0x%llx "
+          "0x%llx 0x%llx)", sc, ts ? (unsigned long long)twin_get(ts, 0) : 0ull,
+          ts ? (unsigned long long)twin_get(ts, 1) : 0ull, ts ? (unsigned long long)twin_get(ts, 2) : 0ull);
+
+    begin("C", "c13b_copy_geometry_unknown");
+    ok = c_tables(x, y, t);
+    td = twin_of(U_P5_PA, &proc);
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 6u;                            /* not whole 16 KiB entries */
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    r[1].NumPageTableEntries = 4u;                            /* a leaf onto a directory */
+    r[1].SrcPageTableAddress = C_VS;
+    r[1].DstPageTableAddress = U_LEAF_VA;                     /* leaf 0 is X's data page, not a table: no twin */
+    sc = c_copy(r, 2u);
+    CHECK(ok && sc == 0 && td != NULL && twin_get(td, 0) == 0u && A.PagingCopyEntries == 0 &&
+          A.PagingCopyRangesSkipped == 2,
+          "a range that is not whole entries, and one whose destination is no table of ours, write nothing, are "
+          "counted, and Windows gets success (0x%08x, skipped %ld)", sc, (long)A.PagingCopyRangesSkipped);
+
+    begin("C", "c13c_copy_names_no_twin");
+    ok = c_tables(x, y, t);
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 4u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = U_LEAF_VA + 20u * 16384u;      /* the paging process maps nothing there */
+    sc = c_copy(r, 1u);
+    CHECK(ok && sc == 0 && A.PagingCopyEntries == 0 && A.PagingCopyRangesSkipped == 1,
+          "a range whose address the paging process's tables do not map writes nothing, is counted, success "
+          "(0x%08x, skipped %ld)", sc, (long)A.PagingCopyRangesSkipped);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2400,6 +2526,7 @@ int main(void)
     a_rebuild();
     c_virtual_ops();
     c_shadow_writer();
+    c_copy_page_table_entries();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
 }
