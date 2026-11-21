@@ -53,7 +53,10 @@
 # through a Meson native file. None of the three tools runs; their outputs
 # (libagx/libpoly SPIR-V, bindgen headers and sources, libagx_shaders.{c,h})
 # are copied from <dir>/files after <dir>/SHA256SUMS is checked against <hex>
-# and every copied file against SHA256SUMS. Any mismatch, or an output the pin
+# and every copied file against SHA256SUMS, and each mesa_clc step only when
+# every file its compile read (the pin's INPUTS: the .cl sources, the headers
+# they include, the generated genxml headers) is byte-equal in this tree; a pin
+# without INPUTS is refused. Any mismatch, or an output the pin
 # does not list, fails the build. The set is meant to come from the Linux build
 # of the same Mesa (see the pin's tools.txt), so the DLL carries the same
 # precompiled shaders as the Linux driver. After the build, the script checks
@@ -874,7 +877,8 @@ if [[ -n $pinned_generated ]]; then
     # SHA256SUMS entry. The dry run names the pinned outputs because a
     # whole-graph one is never empty: Mesa's src/git_sha1.h depends on PHONY,
     # and a dry run cannot restat it, so everything above it shows as dirty.
-    pinned_outputs=(${(f)"$(awk 'NF { sub(/^\*/, "", $2); print $2 }' "$pinned_generated/SHA256SUMS")"})
+    pinned_outputs=(${(f)"$(python3 -I "$port/pinned-generated-replay.py" --outputs \
+        "$pinned_generated" "$pinned_generated_sha256")"})
     "$ninja" -C "$build_dir" -t commands > "$out/ninja-commands.txt"
     "$ninja" -C "$build_dir" -n -d explain "${pinned_outputs[@]}" \
         > "$out/ninja-noop.txt" 2>&1
@@ -901,6 +905,7 @@ for line in open(os.path.join(pin, "SHA256SUMS"), encoding="utf-8"):
     if line.strip():
         digest, rel = line.split(None, 1)
         sums[os.path.normpath(rel.strip().lstrip("*"))] = digest
+sums.pop("INPUTS", None)  # the pin's input record, not a build output
 
 replays = []
 for cmd in open(os.path.join(out, "ninja-commands.txt"), encoding="utf-8"):
