@@ -2428,6 +2428,34 @@ static void c_shadow_writer(void)
 #define C_VS (U_LEAF_VA + 3u * 16384u)
 #define C_VD (U_LEAF_VA + 4u * 16384u)
 static uint64_t c_d_base = U_LEAF_VA + (UINT64_C(64) << 20);   /* D's base VA (a case may move it) */
+/* Where c_tables links D into B's hierarchy: 0 at directory entry d + 2
+ * (U_LEAF_VA + 64 MiB), 1 nowhere, 2 in a second directory at root entry 1,
+ * entry 0 (0x10_0000_0000). S is always linked at d + 1. */
+static int c_d_link;
+static uint8_t u_page7[16384] __attribute__((aligned(16384)));
+#define U_P7_PA UINT64_C(0x3c700000)
+
+/* A directory entry of B's: in the first directory (vidmm_table_page3) or
+ * the second (u_page7), naming the table page `pa`, or invalid (pa 0). */
+static NTSTATUS c_dir_link(int second, unsigned entry, uint64_t pa)
+{
+    memset(u_ptes, 0, sizeof(u_ptes));
+    if (pa != 0u) u_ptes[0] = table_pte(0, pa);
+    return vidmm_update(1, 0x0u, entry, 1u, 0, NULL, &proc, second ? u_page7 : vidmm_table_page3, 0);
+}
+
+/* The second directory of B's, at root entry 1. */
+static NTSTATUS c_second_dir(void)
+{
+    NTSTATUS s[2];
+    memset(u_page7, 0, sizeof(u_page7));
+    model_add_cpu_page(u_page7, U_P7_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[0] = vidmm_update(1, 0x3u, 0, agxw_page_table_entry_count(1u), 0, NULL, &proc, u_page7, 0);
+    u_ptes[0] = table_pte(0, U_P7_PA);
+    s[1] = vidmm_update(2, 0x0u, 1u, 1u, 0, NULL, &proc, u_page6, 0);
+    return all_success(s, 2) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
 
 static int c_tables(HANDLE x, HANDLE y, HANDLE t)
 {
@@ -2455,7 +2483,16 @@ static int c_tables(HANDLE x, HANDLE y, HANDLE t)
     memset(u_ptes, 0, sizeof(u_ptes));
     for (unsigned i = 0; i < 8u; i++) u_ptes[i] = aperture_pte(30000 + i);
     s[5] = vidmm_update(0, 0x0u, 12u, 8u, C_VS, t, &proc, vidmm_table_page, 0);   /* leaves 3, 4: S and D */
-    return all_success(s, 6);
+    if (!all_success(s, 6)) return 0;
+    {
+        const unsigned d = ntasi_agx_uat_index(&AgxwHardwareProfile(&A)->uat, U_LEAF_VA, 2);
+
+        s[0] = c_dir_link(0, d + 1u, U_P4_PA);                                 /* S in B's hierarchy */
+        s[1] = c_d_link == 0 ? c_dir_link(0, d + 2u, U_P5_PA) : STATUS_SUCCESS;
+        s[2] = c_d_link == 2 ? c_second_dir() : STATUS_SUCCESS;
+        s[3] = c_d_link == 2 ? c_dir_link(1, 0u, U_P5_PA) : STATUS_SUCCESS;
+    }
+    return all_success(s, 4);
 }
 
 static NTSTATUS c_copy(const DXGK_BUILDPAGINGBUFFER_COPY_RANGE *ranges, UINT count)
@@ -2563,8 +2600,10 @@ static void c_copy_review(void)
      * copied onto D's 255 (the client's) and 256 (the driver's). */
     begin("C", "c13d_copy_driver_range");
     c_d_base = C_P_BASE;
+    c_d_link = 2;
     ok = c_tables(x, y, t);
     c_d_base = U_LEAF_VA + (UINT64_C(64) << 20);
+    c_d_link = 0;
     ts = twin_of(U_P4_PA, &proc);
     td = twin_of(U_P5_PA, &proc);
     if (td != NULL) twin_set(td, C_DRIVER_ENTRY, driver_pte);   /* the driver's own mapping */
@@ -2613,12 +2652,13 @@ static void c_copy_review(void)
           "before %u, copy 0x%08x, entry 0x%llx, records after %u)", ok, s[0], d, sc,
           td ? (unsigned long long)twin_get(td, 0) : 0ull, stale);
 
-    /* C55: D's base VA made unknown (two UPDATEs of it disagree). */
-    begin("C", "c13f_copy_base_unknown");
+    /* C55: D never linked into B's hierarchy: its base never confirmed. */
+    begin("C", "c13f_copy_base_never_confirmed");
+    c_d_link = 1;
     ok = c_tables(x, y, t);
+    c_d_link = 0;
     td = twin_of(U_P5_PA, &proc);
-    memset(u_ptes, 0, sizeof(u_ptes));
-    s[0] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + (UINT64_C(96) << 20) + 2u * 16384u, NULL, &proc, u_page5, 0);
+    s[0] = STATUS_SUCCESS;
     before = td != NULL ? twin_get(td, 0) : 1u;
     memset(r, 0, sizeof(r));
     r[0].NumPageTableEntries = 4u;
@@ -2627,10 +2667,52 @@ static void c_copy_review(void)
     sc = c_copy(r, 1u);
     CHECK(ok && s[0] == 0 && sc == 0 && td != NULL && twin_get(td, 0) == before && before == 0u &&
           A.PagingCopyEntries == 0 && A.PagingCopyRangesSkipped == 1,
-          "a leaf whose base VA is not known cannot be guarded: the range writes nothing, is counted, success "
+          "a leaf no directory entry names has no confirmed base, so it cannot be guarded: the range writes "
+          "nothing, is counted, success "
           "(tables %d, update 0x%08x, copy 0x%08x, entry 0x%llx, copied %ld skipped %ld)", ok, s[0], sc,
           td ? (unsigned long long)twin_get(td, 0) : 0ull, (long)A.PagingCopyEntries,
           (long)A.PagingCopyRangesSkipped);
+
+    /* C58: D linked at U_LEAF_VA + 64 MiB, then re-pointed by directory
+     * UPDATEs to 0x10_0000_0000 (the second directory's entry 0 names it,
+     * the first directory's d + 2 no longer does); a leaf COPY onto its
+     * entries 255 and 256. Then named twice: skipped. */
+    begin("C", "c13h_copy_after_directory_repoint");
+    ok = c_tables(x, y, t);
+    td = twin_of(U_P5_PA, &proc);
+    {
+        const unsigned dd = ntasi_agx_uat_index(u, U_LEAF_VA, 2) + 2u;
+
+        s[0] = c_second_dir();
+        s[1] = c_dir_link(1, 0u, U_P5_PA);
+        s[2] = c_dir_link(0, dd, 0u);
+        if (td != NULL) twin_set(td, C_DRIVER_ENTRY, driver_pte);
+        memset(r, 0, sizeof(r));
+        r[0].NumPageTableEntries = 8u;
+        r[0].SrcPageTableAddress = C_VS;
+        r[0].DstPageTableAddress = C_VD;
+        r[0].DstStartPteIndex = (C_DRIVER_ENTRY - 1u) * 4u;
+        sc = c_copy(r, 1u);
+        CHECK(ok && all_success(s, 3) && sc == 0 && td != NULL &&
+              leaf_names(twin_get(td, C_DRIVER_ENTRY - 1u), (uintptr_t)x, 0) &&
+              twin_get(td, C_DRIVER_ENTRY) == driver_pte && A.PagingCopyRangesSkipped == 0,
+              "a leaf re-pointed by directory UPDATEs is guarded by the base its hierarchy gives now: the driver "
+              "entry is untouched, the client's copied (tables %d, 0x%08x 0x%08x 0x%08x, copy 0x%08x, client "
+              "0x%llx, driver 0x%llx, skipped %ld)", ok, s[0], s[1], s[2], sc,
+              td ? (unsigned long long)twin_get(td, C_DRIVER_ENTRY - 1u) : 0ull,
+              td ? (unsigned long long)twin_get(td, C_DRIVER_ENTRY) : 0ull, (long)A.PagingCopyRangesSkipped);
+        s[0] = c_dir_link(0, dd, U_P5_PA);                  /* named by two entries now */
+        before = td != NULL ? twin_get(td, 0) : 1u;
+        memset(r, 0, sizeof(r));
+        r[0].NumPageTableEntries = 4u;
+        r[0].SrcPageTableAddress = C_VS;
+        r[0].DstPageTableAddress = C_VD;
+        sc = c_copy(r, 1u);
+        CHECK(s[0] == 0 && sc == 0 && td != NULL && twin_get(td, 0) == before && A.PagingCopyRangesSkipped == 1,
+              "a leaf two directory entries name has no one base: the COPY is skipped and counted (0x%08x, copy "
+              "0x%08x, entry 0x%llx, skipped %ld)", s[0], sc, td ? (unsigned long long)twin_get(td, 0) : 0ull,
+              (long)A.PagingCopyRangesSkipped);
+    }
 
     /* C57 (directory): B's directory page mapped in the paging process at
      * leaf 5 (W), and its entry for U_LEAF_VA copied onto the next one. */
