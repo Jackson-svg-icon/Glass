@@ -467,6 +467,8 @@ BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, L
 BOOLEAN AgxwResolveSetRootContextLocked(HANDLE hContext, PAGXW_ADAPTER Adapter, uint32_t *VmId,
                                         UINT *ContextKind, PAGXW_DEVICE *Device, UINT *Detail);
 NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root);
+VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG Status, LONG ProcessMarks,
+                                    ULONG64 Value);
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);

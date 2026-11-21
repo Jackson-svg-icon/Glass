@@ -5000,7 +5000,12 @@ VOID AgxwG17PersistKmdWaits(PAGXW_ADAPTER Adapter);
 extern PDRIVER_OBJECT AgxwDriverObject;
 /* StartDevice, after AgxwG17BootSession reached RUNNING; PASSIVE. Installs the
  * G17 VM and context backends, the 42-bit root geometry, the allocation
- * transaction pool, and writes the first journal entry. */
+ * transaction pool, and writes the first journal entry. On any G17 start on
+ * the J813 a present AgxwG17ReserveVa of 0 makes it refuse, closed, with this
+ * status and a START RESERVATION line: the memory model's rule that the GPU
+ * walks no system process's tables rests on the job open's reservation check,
+ * which that value would turn off (MEMORY-MODEL.md). */
+#define AGXW_G17_RESERVE_VA_OFF_REFUSED STATUS_INVALID_PARAMETER_MIX
 NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter);
 /* DDI journal: any IRQL <= DISPATCH; persisted at PASSIVE (directly when
  * APCs are enabled, otherwise through a work item). */
@@ -5037,8 +5042,49 @@ BOOLEAN AgxwG17RenderJournalQueryFirst(PAGXW_ADAPTER Adapter, ULONG Type, LONG S
 /* 0.20.3.0 U2c: a failing query's probe write is due (first pair, or a second since the last). */
 BOOLEAN AgxwG17RenderQueryFailureWriteDue(PAGXW_ADAPTER Adapter, BOOLEAN FirstPair);
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
-/* DeviceLock held. */
+/* DeviceLock held. Besides STATUS_SUCCESS, two answers are about this VM's
+ * slot alone (REFUSALS-FATAL bug 4): AGXW_G17_SET_ROOT_NOT_READY, the VM has
+ * no TTBAT slot, context or empty root assigned; AGXW_G17_SET_ROOT_SLOT_TAKEN,
+ * its first publication found the slot holding something, which is never
+ * overwritten. SetRootPageTable marks the process for those two. Every other
+ * failure (no G17 state, the session lost or not usable, the firmware holding
+ * the handoff lock, an invalid root) is the adapter's. */
+#define AGXW_G17_SET_ROOT_NOT_READY STATUS_DEVICE_NOT_READY
+#define AGXW_G17_SET_ROOT_SLOT_TAKEN STATUS_CONFLICTING_ADDRESSES
 NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root);
+/* REFUSALS-FATAL bug 4 (boot 178): SetRootPageTable outcomes that are one
+ * process's, never the adapter's. The marks are recorded on the process like
+ * a dropped update (AgxwProcessNoteDroppedUpdateLocked, operation
+ * AGXW_RULE_B_OPERATION_SET_ROOT, level 2), so every later G17 submit of its
+ * devices is refused (AgxwG17RenderBindsDroppedLocked): a NumEntries above
+ * the root's own (or a smaller one whose twin cannot be written), the
+ * backend's NOT_READY, its PUBLISH_FAILED with the slot taken. Two are
+ * successes: DESIRED_EMPTY_BOUND, the process's empty root twin published
+ * before its first level-2 publish; ENTRY_COUNT_HONOURED, a NumEntries below
+ * the root's own honoured by writing the twin's entries at or above it
+ * invalid before the publication (AgxwRootTwinInvalidateFromLocked). */
+#define AGXW_SET_ROOT_MARK_ENTRY_COUNT 40u
+#define AGXW_SET_ROOT_MARK_NOT_READY 41u
+#define AGXW_SET_ROOT_MARK_PUBLISH_FAILED 42u
+#define AGXW_SET_ROOT_DESIRED_EMPTY_BOUND 43u
+#define AGXW_SET_ROOT_ENTRY_COUNT_HONOURED 44u
+/* DeviceLock held: count one of the five (Detail) in the G17 render state.
+ * A mark is journalled at counts 1, 2, 4, ... of its own count as SET_ROOT
+ * PAGING_DROPPED: where = agxw_g17_ddi_drop_where(SET_ROOT, 2, 0, Detail,
+ * Count, the process's marks), status = Status, detail =
+ * agxw_g17_ddi_drop_detail(Value, the mark's count, 0, 0, 0, 0), Value being
+ * NumEntries for the entry count and the refused root for the backend's two.
+ * For ENTRY_COUNT_HONOURED, Count is the number of entries that were valid
+ * when forced invalid (added up; a nonzero one makes the next journal write
+ * urgent: a finding) and Value the NumEntries. The journal's writer
+ * (AgxwG17RenderFlushJournal) writes the counts as driver-key REG_DWORDs:
+ * AgxwSetRootDesiredEmptyBinds, AgxwSetRootEntryCountMarks,
+ * AgxwSetRootNotReadyMarks, AgxwSetRootPublishFailedMarks,
+ * AgxwSetRootEntryCountHonoured, AgxwSetRootEntriesValidWhenForced, and
+ * AgxwSetRootLastNumEntries (the SetRoot trace's SetRootNumEntries: the last
+ * NumEntries a SetRoot carried). */
+VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG Status, LONG Count,
+                                    ULONG64 Value);
 BOOLEAN AgxwG17RenderVmRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t *Root);
 BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t *Context,
                                   uint64_t *TtbatPhysical);

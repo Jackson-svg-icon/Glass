@@ -786,6 +786,11 @@ static VOID AgxwSetRootTraceTerminal(
     (VOID)InterlockedExchange(&Adapter->SetRootLastStage, (LONG)Stage);
 }
 
+/* Poisons the adapter: only for a SetRoot whose failure is the adapter's own
+ * state, or names no process to charge (REFUSALS-FATAL bug 4). A failure
+ * about one process's root marks that process instead (the entry count, the
+ * backend's NOT_READY and taken slot, rule B's no-twin and mismatch), and an
+ * empty desired root is bound to an empty twin. */
 static VOID AgxwSetRootFail(
     PAGXW_ADAPTER Adapter, UINT Stage, UINT Detail)
 {
@@ -811,6 +816,8 @@ VOID AgxwSetRootPageTable(
     uint64_t published_root = 0u;
     BOOLEAN empty_twin = FALSE;
     BOOLEAN recorded_root = FALSE;
+    BOOLEAN desired_empty = FALSE;
+    LONG marks;
     UINT history_detail = AGXW_SET_ROOT_DETAIL_HISTORY_ABSENT;
     UINT context_detail = AGXW_SET_ROOT_DETAIL_CONTEXT_RESOLVE;
     UINT context_kind = AGXW_SET_ROOT_CONTEXT_NONE;
@@ -913,8 +920,10 @@ VOID AgxwSetRootPageTable(
             AGXW_SET_ROOT_DETAIL_SUCCESS_ROOTLESS_SYSTEM, TRUE, FALSE);
         return;
     }
-    if (root_entries == 0u ||
-        pSetPageTable->NumEntries != root_entries) {
+    /* The driver's own root geometry: no entry count means every root is
+     * undecodable, the adapter's state. VidMm's NumEntries is checked once
+     * the process is known (bug 4). */
+    if (root_entries == 0u) {
         AgxwProcessUnlock(adapter);
         AgxwSetRootFail(
             adapter, AGXW_SET_ROOT_STAGE_ARGUMENT,
@@ -957,6 +966,29 @@ VOID AgxwSetRootPageTable(
             AGXW_SET_ROOT_DETAIL_PROCESS_IDENTITY);
         return;
     }
+    /* REFUSALS-FATAL bug 4: a root larger than this root's own names entries
+     * it cannot decode, about this process's root alone. Nothing is
+     * published; the process is marked, so its devices' submits are refused
+     * (a per-device error); the adapter is not poisoned. A smaller one is
+     * honoured below, before the publication. */
+    if (pSetPageTable->NumEntries > root_entries) {
+        marks = AgxwProcessNoteDroppedUpdateLocked(
+            adapter, (HANDLE)process, 0u, AGXW_SET_ROOT_MARK_ENTRY_COUNT,
+            AGXW_RULE_B_OPERATION_SET_ROOT, 2u, 0u);
+        (VOID)InterlockedIncrement(&adapter->PagingDroppedUpdates);
+        (VOID)InterlockedOr(
+            &adapter->PagingEvidencePending,
+            AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+        AgxwG17RenderNoteSetRootLocked(
+            adapter, AGXW_SET_ROOT_MARK_ENTRY_COUNT, STATUS_INVALID_PARAMETER,
+            marks, pSetPageTable->NumEntries);
+        AgxwProcessUnlock(adapter);
+        AgxwG17RenderFlushJournal(adapter);
+        AgxwSetRootTraceTerminal(
+            adapter, AGXW_SET_ROOT_STAGE_ARGUMENT,
+            AGXW_SET_ROOT_DETAIL_ENTRY_COUNT, FALSE, TRUE);
+        return;
+    }
     /* G17 render has no G14 UAT backend context: TTBAT is published through
      * the G17 boot session below. */
     RtlZeroMemory(&context, sizeof(context));
@@ -978,16 +1010,19 @@ VOID AgxwSetRootPageTable(
     AgxwSetRootTrace64(
         &adapter->SetRootCurrentLow, &adapter->SetRootCurrentHigh,
         current_root);
-    if (desired_root == 0u) {
-        AgxwProcessUnlock(adapter);
-        AgxwSetRootFail(
-            adapter, AGXW_SET_ROOT_STAGE_DESIRED_MATCH,
-            AGXW_SET_ROOT_DETAIL_DESIRED_EMPTY);
-        return;
-    }
-    if ((desired_root & (AGXW_PAGE_SIZE - 1u)) != 0u ||
-        (desired_root >> 48) != 0u ||
-        process->RootEntries != root_entries) {
+    /* REFUSALS-FATAL bug 4: an empty desired root is a SetRoot before the
+     * process's first level-2 publish (VidMm creates the context before it
+     * fills the root), not a broken adapter. The root is resolved like any
+     * other: the process's own root twin if one is recorded for that page
+     * already, else a fresh empty twin bound for it (AgxwRootWithoutTwinLocked
+     * below), which the GPU walks and faults on, and which VidMm's first
+     * level-2 UPDATE then fills. RootEntries is still 0 then, so the
+     * geometry of the recorded root is checked only when there is one. */
+    desired_empty = desired_root == 0u;
+    if (!desired_empty &&
+        ((desired_root & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+         (desired_root >> 48) != 0u ||
+         process->RootEntries != root_entries)) {
         AgxwProcessUnlock(adapter);
         AgxwSetRootFail(
             adapter, AGXW_SET_ROOT_STAGE_DESIRED_MATCH,
@@ -998,7 +1033,9 @@ VOID AgxwSetRootPageTable(
     if (!AgxwResolveGpuPhysicalAddressLocked(
             adapter, &pSetPageTable->Address, (SIZE_T)AGXW_PAGE_SIZE,
             (HANDLE)process, AGXW_RESOLVE_ROOT, &resolved_root)) {
-        if (AgxwResolveHistoricalPageTableRootLocked(
+        /* An empty desired root has no history to match. */
+        if (!desired_empty &&
+            AgxwResolveHistoricalPageTableRootLocked(
                 adapter, &pSetPageTable->Address, (HANDLE)process,
                 desired_root, &resolved_root, &history_detail)) {
             historical = TRUE;
@@ -1061,14 +1098,81 @@ VOID AgxwSetRootPageTable(
     }
     published_root =
         (empty_twin || recorded_root) ? resolved_root : desired_root;
+    /* The coordinator's ruling on bug 4's open point 3: a smaller root is
+     * honoured. Microsoft has the GPU fault on any top-level index at or
+     * above NumEntries (0: every index, an empty root), so those entries are
+     * written invalid in the twin about to be published, destructively: a
+     * root that grows again is a new table from VidMm with its own first
+     * UPDATE. Counted, with the entries that were valid when forced (a
+     * finding). If the twin cannot be written (not this process's root, a
+     * transaction open), the count cannot be honoured: nothing is published
+     * and the process is marked as for a larger one. Whether the GPU's
+     * translation cache keeps a forced entry is boot 2's (beside M3). */
+    if (pSetPageTable->NumEntries < root_entries) {
+        ULONG valid_before = 0u;
+
+        if (!AgxwRootTwinInvalidateFromLocked(
+                adapter, published_root, (HANDLE)process,
+                pSetPageTable->NumEntries, &valid_before)) {
+            marks = AgxwProcessNoteDroppedUpdateLocked(
+                adapter, (HANDLE)process, 0u, AGXW_SET_ROOT_MARK_ENTRY_COUNT,
+                AGXW_RULE_B_OPERATION_SET_ROOT, 2u, 0u);
+            (VOID)InterlockedIncrement(&adapter->PagingDroppedUpdates);
+            (VOID)InterlockedOr(
+                &adapter->PagingEvidencePending,
+                AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+            AgxwG17RenderNoteSetRootLocked(
+                adapter, AGXW_SET_ROOT_MARK_ENTRY_COUNT,
+                STATUS_INVALID_DEVICE_STATE, marks, pSetPageTable->NumEntries);
+            AgxwProcessUnlock(adapter);
+            AgxwG17RenderFlushJournal(adapter);
+            AgxwSetRootTraceTerminal(
+                adapter, AGXW_SET_ROOT_STAGE_ARGUMENT,
+                AGXW_SET_ROOT_DETAIL_ENTRY_COUNT, FALSE, TRUE);
+            return;
+        }
+        AgxwG17RenderNoteSetRootLocked(
+            adapter, AGXW_SET_ROOT_ENTRY_COUNT_HONOURED, STATUS_SUCCESS,
+            (LONG)valid_before, pSetPageTable->NumEntries);
+    }
     if (g17) {
         NTSTATUS g17_status =
             AgxwG17RenderSetRootLocked(adapter, vm_id, published_root);
+        /* REFUSALS-FATAL bug 4: the backend's two answers about this VM's
+         * slot alone (AppleAgxWddm.h) cost this process its device: nothing
+         * was published, TTBAT is as it was, the process is marked, the
+         * adapter not poisoned. Any other failure is the adapter's. */
+        ULONG mark = g17_status == AGXW_G17_SET_ROOT_NOT_READY
+                         ? AGXW_SET_ROOT_MARK_NOT_READY
+                     : g17_status == AGXW_G17_SET_ROOT_SLOT_TAKEN
+                         ? AGXW_SET_ROOT_MARK_PUBLISH_FAILED
+                         : 0u;
 
         (VOID)InterlockedExchange(
             &adapter->SetRootPlatformStatus, (LONG)g17_status);
+        if (mark != 0u) {
+            marks = AgxwProcessNoteDroppedUpdateLocked(
+                adapter, (HANDLE)process, 0u, mark,
+                AGXW_RULE_B_OPERATION_SET_ROOT, 2u, 0u);
+            (VOID)InterlockedIncrement(&adapter->PagingDroppedUpdates);
+            (VOID)InterlockedOr(
+                &adapter->PagingEvidencePending,
+                AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+            AgxwG17RenderNoteSetRootLocked(
+                adapter, mark, (LONG)g17_status, marks, published_root);
+        } else if (NT_SUCCESS(g17_status) && desired_empty) {
+            AgxwG17RenderNoteSetRootLocked(
+                adapter, AGXW_SET_ROOT_DESIRED_EMPTY_BOUND, STATUS_SUCCESS, 0,
+                published_root);
+        }
         AgxwProcessUnlock(adapter);
         AgxwG17RenderFlushJournal(adapter);
+        if (mark != 0u) {
+            AgxwSetRootTraceTerminal(
+                adapter, AGXW_SET_ROOT_STAGE_BACKEND,
+                AGXW_SET_ROOT_DETAIL_BACKEND_SET, FALSE, TRUE);
+            return;
+        }
         if (!NT_SUCCESS(g17_status)) {
             AgxwSetRootFail(
                 adapter, AGXW_SET_ROOT_STAGE_BACKEND,
