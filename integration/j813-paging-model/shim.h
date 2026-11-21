@@ -33,6 +33,7 @@ typedef union _LARGE_INTEGER {
 } LARGE_INTEGER, PHYSICAL_ADDRESS;
 typedef struct { uintptr_t Value; } EX_PUSH_LOCK;
 typedef UCHAR KIRQL;
+typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 
 #define TRUE 1
 #define FALSE 0
@@ -280,6 +281,10 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process
 /* ... and what SetRootPageTable, FLUSH_TLB and the rule-B note call there. */
 BOOLEAN AgxwProcessHandleValid(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle);
 PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress);
+/* Time and waiting (model.c): the interrupt time in 100 ns units, and a
+ * relative wait that advances it. */
+ULONGLONG KeQueryInterruptTime(void);
+NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, LARGE_INTEGER *Interval);
 LONG AgxwProcessNoteDroppedUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint64_t Va, ULONG Detail,
                                         ULONG Operation, ULONG Level, ULONG Flags);
 BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count, uint64_t *FirstVa,

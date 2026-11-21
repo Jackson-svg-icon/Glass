@@ -29,6 +29,10 @@ static struct {
     /* what a root holds at the moment SetRoot publishes it (cases set the probe) */
     int (*publish_probe)(uint64_t root);
     int publish_zero;
+    /* time (100 ns) and waits: an owner that clears after so many waits,
+     * and waits made with the device lock held (must stay 0) */
+    ULONGLONG time;
+    unsigned delays, busy_clear_after, delay_with_lock;
     /* VidMm's CPU pages and their physical addresses (MmGetPhysicalAddress) */
     struct { uintptr_t va; uint64_t pa; } cpu_page[16];
     unsigned cpu_pages;
@@ -162,6 +166,17 @@ VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG
 { (void)Adapter; (void)Process; (void)Status; (void)AdapterCount; model.drop_journal++; model.drop_where = Where; model.drop_detail = Detail; }
 NTSTATUS AgxwConfigureUserUatVmLocked(PAGXW_ADAPTER Adapter, uint32_t VmId)
 { (void)Adapter; (void)VmId; return STATUS_SUCCESS; }
+ULONGLONG KeQueryInterruptTime(void) { return model.time; }
+NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, LARGE_INTEGER *Interval)
+{
+    (void)WaitMode; (void)Alertable;
+    if (model_lock_depth != 0) model.delay_with_lock++;
+    model.time += (ULONGLONG)(Interval->QuadPart < 0 ? -Interval->QuadPart : 0);
+    model.delays++;
+    if (model.busy_clear_after != 0u && model.delays >= model.busy_clear_after)
+        memset(model.busy, 0, sizeof(model.busy));          /* the owner clears, the lock free */
+    return STATUS_SUCCESS;
+}
 static uint64_t model_saturate(uint64_t v, unsigned bits)
 { uint64_t m = (UINT64_C(1) << bits) - 1u; return v > m ? m : v; }
 uint32_t agxw_g17_ddi_drop_where(uint32_t operation, uint32_t level, uint32_t flags, uint32_t detail,

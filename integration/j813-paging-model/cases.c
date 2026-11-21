@@ -154,6 +154,8 @@ static int legal_answer(NTSTATUS s)
     return s == STATUS_SUCCESS || s == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 }
 
+static PAGXW_PAGE_TABLE_SHADOW bind_twin(unsigned slot, SIZE_T first, PFN_NUMBER pfn0, NTSTATUS *map_status);
+
 static NTSTATUS vidmm_map(HANDLE device, HANDLE alloc, SIZE_T off, SIZE_T pages, SIZE_T first_page,
                           const PFN_NUMBER *explicit_pfns)
 {
@@ -295,6 +297,22 @@ static void c_map_owner_busy(void)
     s = vidmm_map(&dev, x, 0, 4, 0, NULL);
     CHECK(legal_answer(s), "a map of an allocation our bookkeeping calls busy is not refused (0x%08x, detail %ld)",
           s, (long)A.PagingFailureDetail);
+    /* Ruling 2: the owner never clears. The bound is the firmware's own job
+     * timeout, 11 s (compute install 1 s + dispatch 10 s). */
+    CHECK(model.time >= 110000000ull && model.time <= 111000000ull && model.delay_with_lock == 0u &&
+          A.PagingPoisoned == 1 && win_pfn[0] != 0,
+          "it waits outside the lock for the bound (%llu ms), then the adapter stops taking GPU work and the map "
+          "completes (poisoned %ld, mapped %d)", (unsigned long long)(model.time / 10000u),
+          (long)A.PagingPoisoned, win_pfn[0] != 0);
+
+    begin("C", "c3b_map_owner_clears");
+    model_add_allocation(x);
+    model_set_busy(x, TRUE);
+    model.busy_clear_after = 3u;                 /* the GPU job retires after three waits */
+    s = vidmm_map(&dev, x, 0, 4, 0, NULL);
+    CHECK(s == STATUS_SUCCESS && model.delays == 3u && model.delay_with_lock == 0u && A.PagingPoisoned == 0,
+          "a busy owner that clears within the bound: the map completes after the wait and the adapter keeps "
+          "working (0x%08x, %u waits, poisoned %ld)", s, model.delays, (long)A.PagingPoisoned);
 }
 
 static void c_replay_owner_busy(void)
@@ -343,6 +361,27 @@ static void c_unmap_owner_busy(void)
     s2 = vidmm_unmap(&dev, x, 64, 16);
     CHECK(s1 == 0 && legal_answer(s2), "an unmap of a live range whose owner is busy is not refused "
           "(0x%08x, detail %ld)", s2, (long)A.PagingFailureDetail);
+
+    begin("C", "c6b_unmap_owner_never_clears");
+    A.ProcessList = &proc;
+    model_add_allocation(x);
+    {
+        NTSTATUS sm;
+        PAGXW_PAGE_TABLE_SHADOW t = bind_twin(4, 16384, 0x700000u, &sm);
+        uint64_t leaf = ((uint64_t)backing_pfn((uintptr_t)x, 0) << PAGE_SHIFT) | 0x3u;
+
+        s1 = vidmm_map(&dev, x, 64, 16, 0, NULL);
+        memcpy(t->HardwareCpuAddress, &leaf, sizeof(leaf));
+        model_set_busy(x, TRUE);                 /* a quarantined primary: never clears */
+        s2 = vidmm_unmap(&dev, x, 64, 16);
+        memcpy(&leaf, t->HardwareCpuAddress, sizeof(leaf));
+        CHECK(sm == 0 && s1 == 0 && s2 == STATUS_SUCCESS && leaf == 0u && A.PagingPoisoned == 1 &&
+              model.time >= 110000000ull && model.time <= 111000000ull && model.delay_with_lock == 0u &&
+              win_pfn[64] == 0,
+              "an owner that never clears: after the bound (%llu ms) the adapter stops taking GPU work, the range "
+              "is revoked and the unmap completes (0x%08x, leaf 0x%llx, poisoned %ld)",
+              (unsigned long long)(model.time / 10000u), s2, (unsigned long long)leaf, (long)A.PagingPoisoned);
+    }
 }
 
 static void c_unmap_display_holding(void)
