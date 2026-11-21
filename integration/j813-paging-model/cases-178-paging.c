@@ -975,6 +975,8 @@ static void p8_ledger_outlives_allocation(void)
           "mismatches %ld)", ok, s[0], s[1], s[2], kept[0], kept[1], (long)A.PagingLedgerStampMismatches);
 }
 
+static int p8_live_entry_for(HANDLE h, SIZE_T first);
+
 /* Point 2(a), rebind: VidMm's MAP of a new allocation at the same handle,
  * range and pages as a destroyed one's live entry is not a replay of it. */
 static void p8_ledger_replay_new_allocation(void)
@@ -988,9 +990,13 @@ static void p8_ledger_replay_new_allocation(void)
     s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);             /* an exact replay: answered */
     p8_recreate(x);
     s[1] = vidmm_map(&dev, x, 20000, 4, 0, NULL);             /* the new allocation: not the old one's replay */
-    CHECK(ok && s[0] == 0 && !NT_SUCCESS(s[1]) && A.PagingLedgerStampMismatches != 0,
-          "a MAP by a new allocation at a destroyed one's handle is never answered as that entry's replay "
-          "(tables %d, 0x%08x 0x%08x, mismatches %ld)", ok, s[0], s[1], (long)A.PagingLedgerStampMismatches);
+    /* N2: the dead entry is unmapped first by the UNMAP path, then the MAP
+     * is planned anew: a new entry with the new stamp, never the old one
+     * answered as a replay. */
+    CHECK(ok && s[0] == 0 && NT_SUCCESS(s[1]) && p8_live_entry_for(x, 20000) && A.PagingMapDeadEntriesUnmapped == 1,
+          "a MAP by a new allocation at a destroyed one's handle is never answered as that entry's replay: the dead "
+          "entry is unmapped first and the MAP is new (tables %d, 0x%08x 0x%08x, dead unmapped %ld)", ok, s[0], s[1],
+          (long)A.PagingMapDeadEntriesUnmapped);
 }
 
 /* P2: an allocation's memory freed. The real handle then names freed pool:

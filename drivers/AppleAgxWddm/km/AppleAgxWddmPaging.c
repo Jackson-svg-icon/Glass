@@ -3743,8 +3743,102 @@ static BOOLEAN AgxwApertureOwnerBusyLocked(
  * worker moves scan-out off it and removes it from the display's translation
  * whether or not the switch was acknowledged, and the unmap completes only
  * once the display holds nothing of the range; if our worker has not done
- * that within its bound the unmap fails (fatal by design). */
+ * that within its bound the unmap fails (fatal by design).
+ * Part 8 (N2): this is one request's own loop (AgxwApertureRequestOneLocked);
+ * AgxwApertureRequestLocked, below, first has a MAP unmap every dead
+ * allocation's live entry over its range (AgxwApertureMapUnmapDeadLocked),
+ * each through this loop, then runs the MAP through it, planned from the
+ * ledger as it then stands. No path recurses. */
+static NTSTATUS AgxwApertureRequestOneLocked(
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
+    BOOLEAN *LockHeld);
+
+/* Part 8 (N2; the coordinator's ruling): "A live entry whose allocation is
+ * dead (its stamp names no live allocation) never blocks a MAP." Every such
+ * entry over the MAP's range (its stamp nonzero and not the stamp its
+ * handle's value names in the live allocation list,
+ * AgxwAllocationStampByLookupLocked; allocationless entries and dummies are
+ * never dead) is unmapped first by the UNMAP path itself, inside the same
+ * request: one UNMAP per entry through AgxwApertureRequestOneLocked, naming
+ * the entry's own range, device and allocation as recorded (P2 never reads
+ * through them) and no dummy page, with that UNMAP's revoke, flush, waits,
+ * bounds and failure (its record, returned). Each is counted
+ * (PagingMapDeadEntriesUnmapped) and journalled (rule C detail 38). The
+ * ledger is looked at again from the start each round, since an UNMAP's
+ * wait releases DeviceLock; the MAP's own plan is made only after the last.
+ * A live allocation's entry that is not an exact replay stays refused.
+ * DeviceLock held on entry and on return. */
+static NTSTATUS AgxwApertureMapUnmapDeadLocked(
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args, BOOLEAN *LockHeld)
+{
+    const SIZE_T offset = Args->MapApertureSegment.OffsetInPages;
+    const SIZE_T pages = Args->MapApertureSegment.NumberOfPages;
+    DXGKARG_BUILDPAGINGBUFFER unmap;
+    ULONG round;
+
+    if (Adapter->ApertureMappings == NULL || !AgxwApertureRangeValid(Adapter, offset, pages))
+        return STATUS_SUCCESS;                      /* the MAP refuses it itself */
+    RtlZeroMemory(&unmap, sizeof(unmap));
+    unmap.Operation = DXGK_OPERATION_UNMAP_APERTURE_SEGMENT;
+    unmap.hSystemContext = Args->hSystemContext;
+    for (round = 0u; round <= Adapter->ApertureMappingCapacity; round++) {
+        PAGXW_APERTURE_MAPPING dead = NULL;
+        ULONG index;
+        LONG count;
+        NTSTATUS status;
+
+        for (index = 0u; dead == NULL && index < Adapter->ApertureMappingCount; index++) {
+            PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
+
+            if (mapping->InUse && !mapping->Dummy && mapping->AllocationStamp != 0u &&
+                AgxwApertureRangesOverlap(offset, pages, mapping->OffsetInPages, mapping->NumberOfPages) &&
+                AgxwAllocationStampByLookupLocked(Adapter, mapping->Allocation) != mapping->AllocationStamp)
+                dead = mapping;
+        }
+        if (dead == NULL)
+            return STATUS_SUCCESS;
+        RtlZeroMemory(&unmap.UnmapApertureSegment, sizeof(unmap.UnmapApertureSegment));
+        unmap.UnmapApertureSegment.hDevice = dead->Device;
+        unmap.UnmapApertureSegment.hAllocation = dead->Allocation;
+        unmap.UnmapApertureSegment.SegmentId = AGXW_SEGMENT_APERTURE;
+        unmap.UnmapApertureSegment.OffsetInPages = dead->OffsetInPages;
+        unmap.UnmapApertureSegment.NumberOfPages = dead->NumberOfPages;
+        status = AgxwApertureRequestOneLocked(Adapter, &unmap, LockHeld);
+        if (!NT_SUCCESS(status))
+            return status;
+        count = InterlockedIncrement(&Adapter->PagingMapDeadEntriesUnmapped);
+        if (count <= 16 || (count & (count - 1)) == 0)
+            AgxwG17RenderJournal(
+                Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
+                agxw_g17_ddi_drop_where((uint32_t)DXGK_OPERATION_MAP_APERTURE_SEGMENT, 0u, 0u,
+                                        AGXW_RULE_C_DETAIL_MAP_DEAD_ENTRY_UNMAPPED, 0u),
+                agxw_g17_ddi_drop_detail((uint64_t)unmap.UnmapApertureSegment.OffsetInPages << PAGE_SHIFT,
+                                         (uint32_t)unmap.UnmapApertureSegment.NumberOfPages, 0u,
+                                         unmap.UnmapApertureSegment.hAllocation != NULL, 0, 0));
+        (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
+                            AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
+        (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* One MAP or UNMAP, as BuildPagingBuffer sends it: a MAP first unmaps the
+ * dead allocations' entries over its range (N2), then each goes through its
+ * own wait loop. */
 static NTSTATUS AgxwApertureRequestLocked(
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
+    BOOLEAN *LockHeld)
+{
+    if (Args->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT) {
+        NTSTATUS status = AgxwApertureMapUnmapDeadLocked(Adapter, Args, LockHeld);
+
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return AgxwApertureRequestOneLocked(Adapter, Args, LockHeld);
+}
+
+static NTSTATUS AgxwApertureRequestOneLocked(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
     BOOLEAN *LockHeld)
 {

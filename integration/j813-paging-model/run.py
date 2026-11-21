@@ -65,7 +65,7 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwApertureOperationLocked', 'AgxwApertureOwnerBusyLocked', 'AgxwApertureOwnerReadyLocked',
                       'AgxwApertureCpuUsersRemainLocked',
                       # Ruling 3: the display's hold; the waits of both.
-                      'AgxwApertureDisplayHeldLocked', 'AgxwApertureRequestLocked',
+                      'AgxwApertureDisplayHeldLocked', 'AgxwApertureMapUnmapDeadLocked', 'AgxwApertureRequestLocked', 'AgxwApertureRequestOneLocked',
                       # Item 4: the dense ledger.
                       'AgxwApertureLedgerCompactLocked',
                       # The reserve's diagnostics.
