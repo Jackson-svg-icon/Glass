@@ -76,8 +76,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       # Part 3, step 3: the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL.
                       'AgxwTwinRead64', 'AgxwVirtualPageFrameLocked', 'AgxwVirtualApertureLeftLocked',
                       'AgxwVirtualApertureOpLocked',
-                      # Part 4, step 1: detail 185 past its bound.
-                      'AgxwUpdatePageTableForcedLocked', 'AgxwRevokeFramesLocked',
+                      # Part 4: the revoke primitive's frames, and the GPU off past a class A bound.
+                      'AgxwRevokeFramesLocked', 'AgxwPagingGpuDeadLocked', 'AgxwPagingGpuOffLocked',
+                      'AgxwUpdatePageTablePastBoundLocked',
                       # Part 4, step 2: COPY_PAGE_TABLE_ENTRIES.
                       'AgxwCopyRangeTwinLocked', 'AgxwLeafTwinBaseVaLocked', 'AgxwCopyRangeSkippedLocked',
                       'AgxwCopyPageTableEntriesLocked']
@@ -104,15 +105,6 @@ MEMORY_FUNCTIONS = [
 MEMORY_OPTIONAL_FUNCTIONS = [
     ('AgxwAllocationBackingRevokedLocked',
      'static BOOLEAN AgxwAllocationBackingRevokedLocked(PAGXW_ADAPTER A, HANDLE H) { (void)A; (void)H; return FALSE; }'),
-    # Part 4 (the security review of f6ffe52): the orphaned writers and the parked release.
-    ('AgxwMemoryOrphanShadowWritersLocked',
-     'static VOID AgxwMemoryOrphanShadowWritersLocked(PAGXW_ADAPTER A, HANDLE H) { (void)A; (void)H; }'),
-    ('AgxwMemoryDeferredReleaseLocked',
-     'static VOID AgxwMemoryDeferredReleaseLocked(PAGXW_ADAPTER A, PAGXW_ALLOCATION L, BOOLEAN D)'
-     ' { (void)A; (void)L; (void)D; }'),
-    ('AgxwMemoryFallbackReleaseOrDeferLocked',
-     'static VOID AgxwMemoryFallbackReleaseOrDeferLocked(PAGXW_ADAPTER A, PAGXW_ALLOCATION_FALLBACK_RECORD R)'
-     ' { AgxwMemoryFallbackReleaseCommittedLocked(A, R); }'),
 ]
 # Part 3, step 5: the display's removal pass, from km/AppleAgxWddmDisplay.c (the third program,
 # display-removal). Before ruling 3's fix the optional ones are absent; they then do nothing.
@@ -126,7 +118,7 @@ DISPLAY_OPTIONAL_FUNCTIONS = [
 ]
 # Constants and the two ledger types copied from km/AppleAgxWddm.h.
 HEADER_DEFINES = ['AGXW_RULE_C_DETAIL_COPY_INVALIDATED', 'AGXW_RULE_C_DETAIL_COPY_SKIPPED',
-                  'AGXW_RULE_C_DETAIL_FORCED_UNPROVEN', 'AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
+                  'AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED', 'AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
                   'AGXW_PAGE_TABLE_SHADOW_CAPACITY', 'AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY',
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',

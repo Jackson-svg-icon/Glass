@@ -85,6 +85,7 @@
 #define PS_TARGET 0xfu
 #define PS_ACTUAL(v) (((v) >> 4) & 0xfu)
 #define PS_ACTIVE 0xfu
+#define PS_PWRGATE 0x0u
 #define PS_WAS_PWRGATED (1u << 8)
 #define PS_WAS_CLKGATED (1u << 9)
 #define PS_DEV_DISABLE (1u << 10)
@@ -174,13 +175,48 @@ static void st8(uint8_t *p, size_t off, uint8_t v)
     *(volatile uint8_t *)(p + off) = v;
 }
 
+/* Every register, mailbox and TLB access of this file goes through these:
+ * once the GPU is off (powered_off) none reaches the hardware, a read of an
+ * unpowered block being its own system stop; each refused one is counted. */
+static int hw_off(struct agxw_g17_boot *b)
+{
+    if (!b->powered_off)
+        return 0;
+    if (b->refused_after_off != UINT32_MAX)
+        b->refused_after_off++;
+    return 1;
+}
+static uint32_t hw_read32(struct agxw_g17_boot *b, uint32_t window, uint32_t off)
+{
+    return hw_off(b) ? 0xffffffffu : b->ops.read32(b->ops.context, window, off);
+}
+static void hw_write32(struct agxw_g17_boot *b, uint32_t window, uint32_t off, uint32_t v)
+{
+    if (!hw_off(b))
+        b->ops.write32(b->ops.context, window, off, v);
+}
+static uint64_t hw_read64(struct agxw_g17_boot *b, uint32_t window, uint32_t off)
+{
+    return hw_off(b) ? UINT64_MAX : b->ops.read64(b->ops.context, window, off);
+}
+static void hw_write64(struct agxw_g17_boot *b, uint32_t window, uint32_t off, uint64_t v)
+{
+    if (!hw_off(b))
+        b->ops.write64(b->ops.context, window, off, v);
+}
+static void hw_tlbi(struct agxw_g17_boot *b)
+{
+    if (!hw_off(b))
+        b->ops.tlbi_all(b->ops.context);
+}
+
 static uint32_t sgx_read(struct agxw_g17_boot *b, uint32_t off)
 {
-    return b->ops.read32(b->ops.context, AGXW_G17_WINDOW_SGX, off);
+    return hw_read32(b, AGXW_G17_WINDOW_SGX, off);
 }
 static void sgx_write(struct agxw_g17_boot *b, uint32_t off, uint32_t v)
 {
-    b->ops.write32(b->ops.context, AGXW_G17_WINDOW_SGX, off, v);
+    hw_write32(b, AGXW_G17_WINDOW_SGX, off, v);
 }
 static void barrier(struct agxw_g17_boot *b)
 {
@@ -297,12 +333,15 @@ static void rx_fill(struct agxw_g17_boot *b, uint32_t role)
     struct agxw_g17_rx_ring *ring = &b->roles[role].rx;
     uint32_t window = b->roles[role].window;
 
+    if (b->powered_off)
+        return;
+
     while (ring->count < RX_RING &&
-           (b->ops.read32(b->ops.context, window, I2A_CONTROL) & CONTROL_EMPTY) == 0u)
+           (hw_read32(b, window, I2A_CONTROL) & CONTROL_EMPTY) == 0u)
     {
         uint32_t slot = (ring->head + ring->count) % RX_RING;
-        uint64_t low = b->ops.read64(b->ops.context, window, I2A_RECV0);
-        uint64_t high = b->ops.read64(b->ops.context, window, I2A_RECV1);
+        uint64_t low = hw_read64(b, window, I2A_RECV0);
+        uint64_t high = hw_read64(b, window, I2A_RECV1);
         ring->payload[slot] = low;
         ring->endpoint[slot] = (uint8_t)(high & 0xffu);
         if ((high & UINT64_C(0xffffff00)) != 0u)
@@ -332,7 +371,10 @@ static int send(struct agxw_g17_boot *b, uint32_t role, uint8_t endpoint, uint64
     uint64_t start = 0, waited = 0;
     int why;
 
-    while (b->ops.read32(b->ops.context, window, A2I_CONTROL) & CONTROL_FULL)
+    if (b->powered_off)
+        return AGXW_G17_BOOT_ERR_STATE; /* no mailbox traffic after the GPU off */
+
+    while (hw_read32(b, window, A2I_CONTROL) & CONTROL_FULL)
     {
         if (waited == 0u)
             start = ticks(b);
@@ -348,8 +390,8 @@ static int send(struct agxw_g17_boot *b, uint32_t role, uint8_t endpoint, uint64
     if (waited != 0u)
         wait_done(b, cls, start);
     barrier(b); /* dma_wmb: shared memory visible before the doorbell */
-    b->ops.write64(b->ops.context, window, A2I_SEND0, payload);
-    b->ops.write64(b->ops.context, window, A2I_SEND1, (uint64_t)endpoint);
+    hw_write64(b, window, A2I_SEND0, payload);
+    hw_write64(b, window, A2I_SEND1, (uint64_t)endpoint);
     b->trace.role[role].sent++;
     return 0;
 }
@@ -688,8 +730,8 @@ static int rtkit_boot(struct agxw_g17_boot *b, uint32_t role)
 static void cpu_start(struct agxw_g17_boot *b, uint32_t role)
 {
     uint32_t w = b->roles[role].window;
-    uint32_t v = b->ops.read32(b->ops.context, w, CPU_CONTROL);
-    b->ops.write32(b->ops.context, w, CPU_CONTROL, v | CPU_RUN);
+    uint32_t v = hw_read32(b, w, CPU_CONTROL);
+    hw_write32(b, w, CPU_CONTROL, v | CPU_RUN);
     b->roles[role].cpu_started = 1;
     b->trace.cpu_started_mask |= 1u << role;
 }
@@ -697,15 +739,17 @@ static void cpu_start(struct agxw_g17_boot *b, uint32_t role)
 /* Reverse of the measured start: GFX, then GFX1. Not a quiescence proof. */
 static void cpu_stop_all(struct agxw_g17_boot *b)
 {
+    if (b->powered_off)
+        return; /* the domains are off: nothing to stop, nothing to touch */
     for (uint32_t role = 0; role < AGXW_G17_ROLES; role++)
     {
         uint32_t w = b->roles[role].window, v;
         if (!b->roles[role].cpu_started)
             continue;
-        v = b->ops.read32(b->ops.context, w, CPU_CONTROL);
-        b->ops.write32(b->ops.context, w, CPU_CONTROL, v & ~CPU_RUN);
-        v = b->ops.read32(b->ops.context, w, CPU_CONTROL);
-        b->ops.write32(b->ops.context, w, CPU_CONTROL, v & ~CPU_STOP_SECOND_CLEAR);
+        v = hw_read32(b, w, CPU_CONTROL);
+        hw_write32(b, w, CPU_CONTROL, v & ~CPU_RUN);
+        v = hw_read32(b, w, CPU_CONTROL);
+        hw_write32(b, w, CPU_CONTROL, v & ~CPU_STOP_SECOND_CLEAR);
         b->trace.cpu_stop_requested_mask |= 1u << role;
     }
 }
@@ -1025,7 +1069,7 @@ static int uat_prepare(struct agxw_g17_boot *b)
             return fail(b, AGXW_G17_BOOT_ERR_UAT, ((uint64_t)role << 56) | va);
         }
     }
-    b->ops.tlbi_all(b->ops.context);
+    hw_tlbi(b);
     return 0;
 }
 
@@ -1036,7 +1080,7 @@ static void adopt_roots(struct agxw_g17_boot *b)
         b->snapshot[i] = b->trace.root_adopted[i] = ld64(root, (size_t)i * 8u);
     for (uint32_t i = KERNEL_TOP_INDEX + 1u; i < ROOT_ENTRIES; i++)
         st64(root, (size_t)i * 8u, 0u);
-    b->ops.tlbi_all(b->ops.context);
+    hw_tlbi(b);
 }
 
 static int confirm_roots(struct agxw_g17_boot *b)
@@ -1063,7 +1107,7 @@ static void mirror_root(struct agxw_g17_boot *b)
             b->trace.secondary_mirrored++;
         }
     }
-    b->ops.tlbi_all(b->ops.context);
+    hw_tlbi(b);
 }
 
 /* ---- Shared memory protocol (resources.rs) ---------------------------------------------- */
@@ -1482,7 +1526,7 @@ void agxw_g17_boot_sleep(struct agxw_g17_boot *b, uint32_t us)
 void agxw_g17_boot_invalidate(struct agxw_g17_boot *b)
 {
     if (b)
-        b->ops.tlbi_all(b->ops.context);
+        hw_tlbi(b);
 }
 
 int agxw_g17_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
@@ -1507,7 +1551,7 @@ int agxw_g17_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
     st64(ttbs, (size_t)ctx * 16u + 8u, ttb1);
     barrier(b);
     handoff_unlock(b, handoff);
-    b->ops.tlbi_all(b->ops.context);
+    hw_tlbi(b);
     return 0;
 }
 
@@ -1533,7 +1577,7 @@ int agxw_g17_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
     st64(ttbs, (size_t)ctx * 16u + 8u, ttb1);
     barrier(b);
     handoff_unlock(b, handoff);
-    b->ops.tlbi_all(b->ops.context);
+    hw_tlbi(b);
     return 0;
 }
 
@@ -1560,7 +1604,7 @@ int agxw_g17_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64
     b->ops.barrier(b->ops.context);
     st64(ttbs, (size_t)ctx * 16u + 8u, ttb1);
     b->ops.barrier(b->ops.context);
-    b->ops.tlbi_all(b->ops.context);
+    hw_tlbi(b);
     return 0;
 }
 
@@ -1831,10 +1875,13 @@ void agxw_g17_boot_fault(struct agxw_g17_boot *b, int status, uint64_t detail)
     b->trace.retained = 1;
 }
 
-int agxw_g17_boot_stop_retained(struct agxw_g17_boot *b)
+/* The retained stop and its readback. With AcceptFaulted (the GPU off), a
+ * session a fault already stopped (agxw_g17_boot_fault issued cpu_stop_all)
+ * is read back, not stopped again; the PnP stop keeps refusing it. */
+static int stop_confirm(struct agxw_g17_boot *b, int accept_faulted)
 {
-    if (b == NULL || !b->attempted || b->faulted ||
-        (!b->running && b->retained_stop == 0u) ||
+    if (b == NULL || !b->attempted || (b->faulted && !accept_faulted) ||
+        (!b->running && !b->faulted && b->retained_stop == 0u) ||
         b->ops.read32 == NULL || b->ops.write32 == NULL || b->ops.sleep_us == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
     if (b->retained_stop == 2u)
@@ -1845,7 +1892,8 @@ int agxw_g17_boot_stop_retained(struct agxw_g17_boot *b)
     b->trace.retained = 1;
     if (b->retained_stop == 0u) {
         b->retained_stop = 1u;
-        cpu_stop_all(b);
+        if (!b->faulted)
+            cpu_stop_all(b);
     }
     {
         /* 1h: 2.5 s on the counter per attempt, 1 ms steps; a retry restarts
@@ -1856,8 +1904,10 @@ int agxw_g17_boot_stop_retained(struct agxw_g17_boot *b)
             uint32_t stopped = 0;
             for (uint32_t role = 0; role < AGXW_G17_ROLES; role++) {
                 uint32_t w = b->roles[role].window;
-                uint32_t control = b->ops.read32(b->ops.context, w, 0x44u);
-                uint32_t status = b->ops.read32(b->ops.context, w, 0x48u);
+                uint32_t control = hw_read32(b, w, 0x44u);
+                uint32_t status = hw_read32(b, w, 0x48u);
+                b->stop_last[role][0] = control;
+                b->stop_last[role][1] = status;
                 if ((control & 0x30u) == 0u && (status & 0x23u) == 0x22u)
                     stopped++;
             }
@@ -1874,6 +1924,80 @@ int agxw_g17_boot_stop_retained(struct agxw_g17_boot *b)
             b->ops.sleep_us(b->ops.context, STOP_STEP_US);
         }
     }
+}
+
+int agxw_g17_boot_stop_retained(struct agxw_g17_boot *b)
+{
+    return stop_confirm(b, 0);
+}
+
+/* Linux pmgr-pwrstate.c apple_pmgr_ps_set(PWRGATE, auto_enable = false):
+ * TARGET to 0 with AUTO_ENABLE and the WAS flags cleared, then PS_ACTUAL
+ * polled to 0, in 1 us stalls on the counter (the bound of power_domain). */
+static int power_off_domain(struct agxw_g17_boot *b, uint32_t offset, uint32_t *last)
+{
+    uint32_t v = sgx_read(b, offset);
+    const uint64_t start = ticks(b);
+    int why;
+
+    *last = v;
+    if (PS_ACTUAL(v) == PS_PWRGATE)
+        return 0;
+    sgx_write(b, offset, (v & ~(PS_AUTO_ENABLE | PS_WAS_PWRGATED | PS_WAS_CLKGATED | PS_TARGET)) |
+                             PS_PWRGATE);
+    for (uint64_t i = 0;; i++) {
+        *last = sgx_read(b, offset);
+        if (PS_ACTUAL(*last) == PS_PWRGATE)
+            break;
+        if ((why = wait_expired(b, start, PS_WAIT_US, i, BACKSTOP(PS_WAIT_US, PS_STEP_US))) != 0) {
+            (void)wait_timeout(b, AGXW_G17_WAIT_POWER, start, why, ((uint64_t)offset << 32) | *last);
+            return AGXW_G17_BOOT_ERR_POWER;
+        }
+        b->ops.stall_us(b->ops.context, PS_STEP_US);
+    }
+    wait_done(b, AGXW_G17_WAIT_POWER, start);
+    return 0;
+}
+
+int agxw_g17_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_result *out)
+{
+    int status;
+
+    if (out != NULL)
+        memset(out, 0, sizeof(*out));
+    if (b == NULL || out == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    if (b->powered_off)
+        return 0;
+    /* 2. The firmware stopped on both roles, confirmed. */
+    status = stop_confirm(b, 1);
+    for (uint32_t role = 0; role < AGXW_G17_ROLES; role++) {
+        out->control[role] = b->stop_last[role][0];
+        out->status[role] = b->stop_last[role][1];
+    }
+    if (status != 0) {
+        out->step = AGXW_G17_GPU_OFF_STEP_FW_STOP;
+        return status;
+    }
+    if (b->ops.stall_us == NULL) {
+        out->step = AGXW_G17_GPU_OFF_STEP_POWER;
+        out->domain = PMGR_GFX;
+        return AGXW_G17_BOOT_ERR_STATE;
+    }
+    /* 3. GFX, then GPX, each confirmed OFF; GPX untouched if GFX is not. */
+    if ((status = power_off_domain(b, PMGR_GFX, &out->power_gfx)) != 0) {
+        out->step = AGXW_G17_GPU_OFF_STEP_POWER;
+        out->domain = PMGR_GFX;
+        return status;
+    }
+    if ((status = power_off_domain(b, PMGR_GPX, &out->power_gpx)) != 0) {
+        out->step = AGXW_G17_GPU_OFF_STEP_POWER;
+        out->domain = PMGR_GPX;
+        return status;
+    }
+    b->running = 0;
+    b->powered_off = 1;
+    return 0;
 }
 
 int agxw_g17_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *ops,
@@ -1935,6 +2059,11 @@ void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
         out->flags = AGXW_G17_STOPPED_NOT_FAULTED;
         return;
     }
+    if (b->powered_off)
+    {
+        out->flags = AGXW_G17_STOPPED_POWER_OFF; /* nothing is read after the GPU off */
+        return;
+    }
     o = &b->ops;
     /* A stop request settles quickly; poll only the two ASC status words
      * before deciding: 1i, 2.5 s on the counter, 1 ms steps. */
@@ -1947,8 +2076,8 @@ void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
             for (uint32_t r = 0; r < AGXW_G17_ROLES; r++)
             {
                 uint32_t w = r == 0 ? AGXW_G17_WINDOW_GFX : AGXW_G17_WINDOW_GFX1;
-                out->cpu_control[r] = o->read32(o->context, w, 0x44u);
-                out->cpu_status[r] = o->read32(o->context, w, 0x48u);
+                out->cpu_control[r] = hw_read32(b, w, 0x44u);
+                out->cpu_status[r] = hw_read32(b, w, 0x48u);
                 if ((out->cpu_control[r] & 0x30u) != 0u || (out->cpu_status[r] & 0x23u) != 0x22u)
                     out->flags |= AGXW_G17_STOPPED_NOT_QUIESCED;
             }
@@ -1979,37 +2108,35 @@ static void read_list(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out
     static const uint32_t slot_offsets[AGXW_G17_STOPPED_SLOT_REGS] = {
         0xc0b0u, 0xc0c8u, 0xc0d8u, 0xc128u, 0xc160u, 0xc168u,
         0xc170u, 0xc0f0u, 0xc0f8u, 0xc020u, 0xc028u, 0xc078u};
-    const struct agxw_g17_boot_ops *o = &b->ops;
-    out->power[0] = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe80000u);
-    out->power[1] = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0xe80110u);
+    out->power[0] = hw_read32(b, AGXW_G17_WINDOW_SGX, 0xe80000u);
+    out->power[1] = hw_read32(b, AGXW_G17_WINDOW_SGX, 0xe80110u);
     if ((out->power[0] & 0xffu) != 0xffu || (out->power[1] & 0xffu) != 0xffu)
     {
         out->flags |= AGXW_G17_STOPPED_POWER_OFF;
         return;
     }
     for (uint32_t n = 0; n < 4u; n++)
-        out->event_producer[n] = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x21168u + n * 8u);
-    out->selected_slot = o->read32(o->context, AGXW_G17_WINDOW_SGX, 0x10398u);
+        out->event_producer[n] = hw_read64(b, AGXW_G17_WINDOW_SGX, 0x21168u + n * 8u);
+    out->selected_slot = hw_read32(b, AGXW_G17_WINDOW_SGX, 0x10398u);
     for (uint32_t n = 0; n < AGXW_G17_STOPPED_SLOT_REGS; n++)
-        out->slot[n] = o->read64(o->context, AGXW_G17_WINDOW_SGX, slot_offsets[n]);
-    out->selected_queue = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x103a8u);
+        out->slot[n] = hw_read64(b, AGXW_G17_WINDOW_SGX, slot_offsets[n]);
+    out->selected_queue = hw_read64(b, AGXW_G17_WINDOW_SGX, 0x103a8u);
     if (out->selected_queue == 11u)
     {
-        out->queue_enable = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x21008u);
-        out->queue_stamp = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x21020u);
-        out->queue_completed = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0x21028u);
+        out->queue_enable = hw_read64(b, AGXW_G17_WINDOW_SGX, 0x21008u);
+        out->queue_stamp = hw_read64(b, AGXW_G17_WINDOW_SGX, 0x21020u);
+        out->queue_completed = hw_read64(b, AGXW_G17_WINDOW_SGX, 0x21028u);
     }
     else
     {
         out->flags |= AGXW_G17_STOPPED_QUEUE_SKIPPED;
     }
-    out->gmmu_bank = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0xd800u);
-    out->gmmu_fault_info = o->read64(o->context, AGXW_G17_WINDOW_SGX, 0xd8c0u);
+    out->gmmu_bank = hw_read64(b, AGXW_G17_WINDOW_SGX, 0xd800u);
+    out->gmmu_fault_info = hw_read64(b, AGXW_G17_WINDOW_SGX, 0xd8c0u);
 }
 
 void agxw_g17_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out)
 {
-    const struct agxw_g17_boot_ops *o;
     if (out == NULL)
         return;
     memset(out, 0, sizeof(*out));
@@ -2017,17 +2144,17 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_re
     out->version = AGXW_G17_STOPPED_VERSION;
     out->size = (uint32_t)sizeof(*out);
     out->flags = AGXW_G17_STOPPED_LIVE;
-    if (b == NULL || !b->running || b->faulted || b->ops.read32 == NULL || b->ops.read64 == NULL)
+    if (b == NULL || !b->running || b->faulted || b->powered_off || b->ops.read32 == NULL ||
+        b->ops.read64 == NULL)
     {
         out->flags |= AGXW_G17_STOPPED_NOT_RUNNING;
         return;
     }
-    o = &b->ops;
     for (uint32_t r = 0; r < AGXW_G17_ROLES; r++)
     {
         uint32_t w = r == 0 ? AGXW_G17_WINDOW_GFX : AGXW_G17_WINDOW_GFX1;
-        out->cpu_control[r] = o->read32(o->context, w, 0x44u);
-        out->cpu_status[r] = o->read32(o->context, w, 0x48u);
+        out->cpu_control[r] = hw_read32(b, w, 0x44u);
+        out->cpu_status[r] = hw_read32(b, w, 0x48u);
     }
     read_list(b, out);
 }

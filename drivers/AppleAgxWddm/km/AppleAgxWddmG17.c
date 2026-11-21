@@ -80,6 +80,9 @@ struct agxw_g17_platform
 {
     PUCHAR windows[AGXW_G17_WINDOWS];
     SIZE_T window_lengths[AGXW_G17_WINDOWS];
+    /* The GPU off confirmed (AgxwG17SessionGpuOffLocked): no register window
+     * is touched again, whatever calls the accessors. */
+    volatile LONG dead;
     struct agxw_g17_resource_record resources;
     struct agxw_g17_table_ref tables[AGXW_G17_TABLES];
     ULONG table_count;
@@ -154,7 +157,8 @@ static PUCHAR AgxwG17AllocateContiguous(SIZE_T Size, BOOLEAN WriteCombined,
 static PUCHAR AgxwG17Reg(struct agxw_g17_platform *P, uint32_t Window, uint32_t Offset,
                          SIZE_T Width)
 {
-    if (Window >= AGXW_G17_WINDOWS || P->windows[Window] == NULL ||
+    if (InterlockedCompareExchange(&P->dead, 0, 0) != 0 ||
+        Window >= AGXW_G17_WINDOWS || P->windows[Window] == NULL ||
         (SIZE_T)Offset > P->window_lengths[Window] ||
         Width > P->window_lengths[Window] - (SIZE_T)Offset)
         return NULL;
@@ -1474,6 +1478,46 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
         return STATUS_INVALID_DEVICE_STATE;
     return agxw_g17_boot_stop_retained(AgxwG17SessionBoot(Adapter)) == 0
         ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+}
+
+/* DeviceLock held, PASSIVE: steps 2-4 of the GPU off (the coordinator's
+ * forced path for a class A user past its bound; the caller, Paging.c, did
+ * step 1 and holds every runtime user of the session out with DeviceLock).
+ * 2. The firmware stopped on both roles, confirmed by the retained stop's
+ * readback; 3. GFX then GPX OFF, each confirmed by PS_ACTUAL, bounded
+ * (agxw_g17_boot_gpu_off); 4. the adapter dead until reboot: the register
+ * windows closed here and Adapter->G17GpuOff set. Not confirmed: the step and
+ * the last values read (step 2: role 0's CPU_CONTROL and CPU_STATUS in the
+ * high half, role 1's in the low, 16 bits each; step 3: the PS register's
+ * offset in the high half, its last word in the low), and nothing after that
+ * step was touched. */
+NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+    struct agxw_g17_gpu_off_result r;
+
+    *Step = 0u;
+    *Last = 0u;
+    if (InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0)
+        return STATUS_SUCCESS;
+    if (p == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        *Step = AGXW_G17_GPU_OFF_STEP_FW_STOP;
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0) {
+        *Step = r.step != 0u ? r.step : AGXW_G17_GPU_OFF_STEP_FW_STOP;
+        if (*Step == AGXW_G17_GPU_OFF_STEP_POWER)
+            *Last = ((ULONG64)r.domain << 32) |
+                    (r.domain == 0xe80000u ? r.power_gpx : r.power_gfx);
+        else
+            *Last = ((ULONG64)(r.control[0] & 0xffffu) << 48) | ((ULONG64)(r.status[0] & 0xffffu) << 32) |
+                    ((ULONG64)(r.control[1] & 0xffffu) << 16) | (ULONG64)(r.status[1] & 0xffffu);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    (VOID)InterlockedExchange(&p->dead, 1);
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&Adapter->G17GpuOff, 1);
+    return STATUS_SUCCESS;
 }
 
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter)

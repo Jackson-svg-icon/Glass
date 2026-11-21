@@ -462,6 +462,12 @@ struct agxw_g17_boot {
     uint8_t running;
     uint8_t faulted;
     uint8_t retained_stop; /* 0=live, 1=requested, 2=ASC readback complete */
+    /* The GPU off (agxw_g17_boot_gpu_off): GFX and GPX confirmed OFF. From
+     * then on no register, mailbox or TLB access reaches the hardware; each
+     * one refused is counted. The last stop readback, per role. */
+    uint8_t powered_off;
+    uint32_t refused_after_off;
+    uint32_t stop_last[AGXW_G17_ROLES][2]; /* CPU_CONTROL, CPU_STATUS */
     /* Set by the admit (COUNTER-RATE-FAILURES.md); 0 before it, and every wait
      * then expires at once (fail closed). */
     uint32_t ticks_per_us;
@@ -534,6 +540,26 @@ int agxw_g17_boot_run(struct agxw_g17_boot *boot, const struct agxw_g17_boot_ops
  * service callbacks. Stops both ASCs with bounded readback; retains every
  * firmware-visible mapping. This is not permission to free DMA memory. */
 int agxw_g17_boot_stop_retained(struct agxw_g17_boot *boot);
+
+/* The GPU off, the forced path for a class A user past its bound (the
+ * coordinator's decision): steps 2 and 3, the caller having done step 1 (no
+ * new GPU work, no new mailbox traffic) and holding every runtime user out.
+ * 2. The firmware stopped on both roles, confirmed by the retained stop's
+ *    readback (a session a fault already stopped is read back, not stopped
+ *    again). 3. GFX, then GPX, driven to OFF, each confirmed by PS_ACTUAL,
+ *    bounded. 0 when the GPU is off; from then on no access reaches the
+ *    hardware (powered_off). Otherwise the step not confirmed and the last
+ *    values read are in `out`, and nothing after that step was touched. */
+#define AGXW_G17_GPU_OFF_STEP_FW_STOP 2u
+#define AGXW_G17_GPU_OFF_STEP_POWER 3u
+struct agxw_g17_gpu_off_result {
+    uint32_t step;                     /* 0 off; 2 the firmware stop, 3 a power state, not confirmed */
+    uint32_t domain;                   /* step 3: the PS register not confirmed OFF (GFX 0xe80110, GPX 0xe80000) */
+    uint32_t control[AGXW_G17_ROLES];  /* the last stop readback: CPU_CONTROL, */
+    uint32_t status[AGXW_G17_ROLES];   /* and CPU_STATUS, per role */
+    uint32_t power_gfx, power_gpx;     /* the last PS words read (0 when not read) */
+};
+int agxw_g17_boot_gpu_off(struct agxw_g17_boot *boot, struct agxw_g17_gpu_off_result *out);
 
 /* ---- Services for the job runtime (valid only while `running`). ---- */
 

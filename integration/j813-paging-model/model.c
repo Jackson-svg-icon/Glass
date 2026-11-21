@@ -30,14 +30,8 @@ static struct {
      * the gate is held past its bound (the work never completes) */
     BOOLEAN shadow_writer, gate_never;
     unsigned gate_waits;
-    /* what the forced UPDATE's apply finds when it starts: the watched twin
-     * entry and the flushes so far (the cut-off must come first) */
-    volatile const uint64_t *watch_entry, *watch_entry2;
-    uint64_t at_apply_entry, at_apply_entry2;
-    unsigned at_apply_flushes, applies_waived, applies_dead;
-    /* the forced allocation's old bindings (Memory.c answers them), its orphaning */
-    uint64_t old_frames[4];
-    unsigned old_frame_count, orphanings;
+    /* updates the writer check let through because the adapter was dead */
+    unsigned applies_dead;
     /* the GPU off (km/AppleAgxWddmG17.c): the step it fails at (0 = it is
      * confirmed) and the last values it read; its calls, the poison seen at
      * the call, and the accesses to the GPU layer after it (each a trap) */
@@ -46,7 +40,6 @@ static struct {
     unsigned gpu_off_calls, after_off;
     LONG poisoned_at_off;
     BOOLEAN gpu_off;
-    HANDLE orphaned;
     /* the G17 journal */
     unsigned journal;
     ULONG journal_where;
@@ -512,18 +505,6 @@ VOID AgxwDirectBindingApplyPageTableUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE P
 }
 VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG Status, ULONG Where, ULONGLONG Detail)
 { (void)Adapter; (void)Ddi; (void)Reason; (void)Status; model.journal++; model.journal_where = Where; model.journal_detail = Detail; }
-/* Memory.c (part 4): the forced allocation's bound shadow frames over the
- * update's range, and the orphaning of its in-flight shadow references. */
-NTSTATUS AgxwMemoryAllocationShadowFramesLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t Offset,
-                                                uint64_t Bytes, uint64_t *Frames, ULONG Capacity, ULONG *Count)
-{
-    (void)Adapter; (void)Allocation; (void)Offset; (void)Bytes;
-    *Count = 0u;
-    for (unsigned i = 0; i < model.old_frame_count && *Count < Capacity; i++) Frames[(*Count)++] = model.old_frames[i];
-    return STATUS_SUCCESS;
-}
-VOID AgxwMemoryOrphanShadowWritersLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
-{ (void)Adapter; model.orphanings++; model.orphaned = Allocation; }
 VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skipped, ULONG ValidSkipped, ULONGLONG FirstVa)
 {
     (void)Adapter; (void)Process; (void)FirstVa;

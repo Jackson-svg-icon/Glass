@@ -255,10 +255,6 @@ typedef struct _AGXW_SUBMISSION_SHADOW_REFERENCE {
      * serialized submission acquired write ownership.  A failed terminal
      * must preserve that older content instead of clearing gpu_dirty. */
     uint8_t GpuDirtyPreexisting;
-    /* Part 4: the allocation's ShadowOrphanEpoch when this was taken; older
-     * than the allocation's, the reference is orphaned (its completion
-     * writes nothing back). */
-    uint64_t OrphanEpoch;
 } AGXW_SUBMISSION_SHADOW_REFERENCE,
     *PAGXW_SUBMISSION_SHADOW_REFERENCE;
 /* Opaque retained physical leaf for direct scanout. Callers consume only
@@ -3915,13 +3911,14 @@ typedef struct _AGXW_ADAPTER {
     /* Part 3, appended: aperture VIRTUAL_TRANSFERs and VIRTUAL_FILLs that
      * left their pages alone (AgxwVirtualApertureLeftLocked). */
     volatile LONG PagingVirtualOpsLeft;
-    /* Part 4 (detail 185 past its bound), appended: the forced UPDATEs, the
-     * shadow completions orphaned by one, and the one allocation whose
-     * old-binding writer check is waived while its forced UPDATE is applied
-     * (NULL otherwise). */
-    volatile LONG PagingShadowWriterForced;
-    volatile LONG PagingShadowOrphanedCompletions;
-    HANDLE PagingShadowWriterWaivedAllocation;
+    /* Part 4 (the GPU off past a class A bound), appended: the adapter dead
+     * until reboot (GFX and GPX confirmed OFF; set once, never cleared), the
+     * offs made, the offs not confirmed (each request failed), and the
+     * shadow completions that wrote nothing because the adapter was dead. */
+    volatile LONG G17GpuOff;
+    volatile LONG PagingGpuOffs;
+    volatile LONG PagingGpuOffFailures;
+    volatile LONG PagingDeadCompletions;
     /* Part 4, appended: COPY_PAGE_TABLE_ENTRIES, entries copied, entries the
      * resolver wrote invalid, ranges left undone (no twin, unknown geometry). */
     volatile LONG PagingCopyEntries;
@@ -4287,8 +4284,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba30 for A13's PagingRebuildInvalidatedEntries (appended, 4 bytes
  *    and the 8-byte tail padding); part 3's PagingVirtualOpsLeft takes that
  *    padding (the size stays);
- * -> 0x5ba40 for part 4's forced UPDATEs, orphaned completions and the
- *    scoped waiver (appended);
+ * -> 0x5ba40 for part 4's GPU off: the dead state and its three counters
+ *    (appended; they replaced the forced UPDATE's counters and waiver, the
+ *    same 16 bytes);
  * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended). */
 _Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba50u,
                "AGXW_ADAPTER crash snapshot size");
@@ -4715,6 +4713,8 @@ struct agxw_g17_job_ops;
 /* Session accessors (AppleAgxWddmG17.c). NULL outside G17_RENDER. */
 struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
+/* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmG17.c). */
+NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter);
 PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops);
@@ -4895,16 +4895,6 @@ NTSTATUS AgxwMemoryPagingTransferVirtualLocked(
     uint32_t VmId,
     _In_ const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *Transfer);
 /* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
-/* Part 4 (detail 185 past its bound; the security review of f6ffe52):
- * Memory.c's half of the forced UPDATE. The frames of Allocation's live
- * shadow bindings over [Offset, Offset + Bytes) (the old bindings the GPU is
- * cut off from), and the orphaning of its in-flight shadow writers (their
- * completion writes nothing back; what the update retires is released only
- * when the allocation's count reaches zero). DeviceLock held. */
-NTSTATUS AgxwMemoryAllocationShadowFramesLocked(
-    _In_ PAGXW_ADAPTER Adapter, _In_ HANDLE Allocation, _In_ uint64_t Offset,
-    _In_ uint64_t Bytes, _Out_ uint64_t *Frames, _In_ ULONG Capacity, _Out_ ULONG *Count);
-VOID AgxwMemoryOrphanShadowWritersLocked(_In_ PAGXW_ADAPTER Adapter, _In_ HANDLE Allocation);
 /* Part 3, the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL (Paging.c): the
  * bytes [Offset, Offset + Bytes) of one 16 KiB frame copied from another, or
  * filled with the 32-bit Pattern (byte k of the fill is Pattern's byte
@@ -5665,10 +5655,11 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
  * (the revoked mark, a range under revocation). */
 #define AGXW_RULE_C_DETAIL_VIRTUAL_LEFT 29u
 /* Part 4: COPY_PAGE_TABLE_ENTRIES wrote an entry invalid (the process is
- * marked), and a forced UPDATE's cut-off could not be proved. */
+ * marked) or left a range undone, and a request past a class A bound failed
+ * because the GPU off was not confirmed (the step in the where's flags). */
 #define AGXW_RULE_C_DETAIL_COPY_INVALIDATED 30u
 #define AGXW_RULE_C_DETAIL_COPY_SKIPPED 31u
-#define AGXW_RULE_C_DETAIL_FORCED_UNPROVEN 32u
+#define AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED 32u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */

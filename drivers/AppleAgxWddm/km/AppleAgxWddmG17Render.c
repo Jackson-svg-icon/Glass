@@ -1545,8 +1545,10 @@ VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter)
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
 
     /* No per-ASID invalidate is proven for G17: invalidate everything, as the
-     * boot session does after each TTBAT change. */
-    AgxwG17SessionTlbiAll();
+     * boot session does after each TTBAT change. Not after the GPU off: there
+     * is no translation left to invalidate and nothing is touched. */
+    if (InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0)
+        AgxwG17SessionTlbiAll();
     if (st != NULL)
     {
         (VOID)InterlockedIncrement(&st->FlushTlb);

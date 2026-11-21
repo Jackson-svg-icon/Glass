@@ -385,9 +385,6 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingRebuildInvalidatedEntries;
     /* VIRTUAL_TRANSFER and VIRTUAL_FILL that left at the revoked mark or a range under revocation */
     volatile LONG PagingVirtualOpsLeft;
-    /* detail 185 past its bound: the writer check waived for one forced UPDATE, and the count */
-    volatile LONG PagingShadowWriterWaived, PagingShadowWriterForced;   /* the first: f6ffe52's adapter-wide waiver */
-    volatile LONG PagingShadowOrphanedCompletions;
     /* what the shadow completion and the fallback release touch (cpu-users) */
     volatile LONG AllocationShadowStaleCopyOuts, AllocationShadowStaleLastPaLow, AllocationShadowStaleLastPaHigh,
         AllocationShadowDirtyPages, ScanoutWritebackSamplePages, ScanoutWritebackNonzeroPages,
@@ -395,11 +392,10 @@ struct _AGXW_ADAPTER {
     volatile LONG64 AllocationShadowCopyOutBytes;
     PVOID AllocationFallbackRecords;
     ULONG AllocationFallbackRecordCapacity;
-    HANDLE PagingShadowWriterWaivedAllocation;                          /* the waiver, for this allocation only */
     /* COPY_PAGE_TABLE_ENTRIES: entries copied, written invalid by the resolver, ranges left undone */
     volatile LONG PagingCopyEntries, PagingCopyEntriesInvalidated, PagingCopyRangesSkipped;
     /* the GPU off past a class A bound: the adapter dead until reboot, and the offs made */
-    volatile LONG G17GpuOff, PagingGpuOffs;
+    volatile LONG G17GpuOff, PagingGpuOffs, PagingGpuOffFailures, PagingDeadCompletions;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;
