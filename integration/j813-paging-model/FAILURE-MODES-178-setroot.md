@@ -71,7 +71,7 @@ The order of badness (R0): 1. GPU, display or CPU access to memory Windows took 
 
 Lines marked (desk) cannot be driven by the harness; they are read.
 
-## Cases (setroot-cases.c, the fifth program `setroot`)
+## Cases (setroot-cases.c, the seventh program `setroot` since the rebase onto 6a843137)
 
 The program compiles the paging program's code (the real Paging.c and Process.c functions) with the real `AgxwG17RenderSetRootLocked`, `AgxwG17RenderBindsDroppedLocked` and `AgxwG17rState` of km/AppleAgxWddmG17Render.c, copied by name. The G17 render state and the boot session's TTBAT are stand-ins carrying the members those functions read; model.c's stand-ins of the two G17 functions are renamed away for this program only.
 
@@ -107,3 +107,26 @@ Cases (the setroot program, rule V). The start's check is copied by name from G1
 - v3 unified, present 1 and 7: start, the check on, no line (V5).
 - v4 the render-only J813 start, present 0: refused like v1 (V7b; until cf381aa7 this case wanted the switch kept). v4c the same start, present 1: starts with the check on (V7b).
 - v4b the legacy flag set (AgxwUsesG17Backend false), present 0: goes on with the check off, as before, no line (V7).
+
+## N. A NumEntries below ours is honoured (the coordinator's ruling on open point 3)
+
+Written 2026-11-21 15:12 EST, before the cases s5b-s5e and the code, on codex/j813-one-tree 6a843137 with Paging.c's helper `AgxwRootTwinInvalidateFromLocked`. This supersedes S9 for a count below ours.
+
+The ruling: force the root twin's entries at or above NumEntries invalid, destructive included. A root that grows again is a new table from VidMm, with its own first UPDATE. NumEntries 0 publishes an empty root, counted, not a mark. More than ours stays a mark, with the count journalled. Neither Microsoft page treats 0 specially: the DXGKARG_SETROOTPAGETABLE page has the GPU fault on a top-level index "greater or equal this value", and the DxgkDdiSetRootPageTable page says nothing about the count.
+
+- N1. A smaller count is still marked (today, since bug 4's first fix): the process loses its device for a legal shrink.
+- N2. The count is taken but the entries at or above it stay valid in the published twin. The GPU then walks tables VidMm has dropped from the root, possibly pages Windows has reused (R0 1).
+- N3. The entries below the count are changed, or the wrong twin is written: another process's root, a twin that is not the one published, or VidMm's page.
+- N4. The forcing comes after the publication, so TTBAT names the twin while it still holds the dropped entries. Wanted: forced before the backend publishes. (Whether the GPU's translation cache keeps them is boot 2's, beside M3.)
+- N5. NumEntries 0 is marked, or poisons, or publishes a root with any valid entry. Wanted: every entry invalid, published, counted as honoured.
+- N6. The helper refuses (the twin is not this process's root, or a page-table transaction is open), and the root is published with its entries anyway. Wanted: not published, and the process marked with the entry-count mark, since the count cannot be honoured.
+- N7. A count above ours is honoured or ignored. Wanted: the mark, counted and journalled (s5 as before).
+- N8. What Windows passed cannot be read at the end of boot. Wanted: three driver-key DWORDs beside the four, written by the journal's writer: AgxwSetRootEntryCountHonoured (honoured shrinks), AgxwSetRootLastNumEntries (the last NumEntries a SetRoot carried, the SetRoot trace's own value) and AgxwSetRootEntriesValidWhenForced (entries valid when forced invalid, summed). A nonzero valid-when-forced is a finding: the shrink is made urgent, so the write is flushed.
+- N9. The valid-when-forced count is wrong: it counts entries below NumEntries, or invalid entries, or loses a shrink whose publication then fails (the entries are destroyed either way, so they are counted when forced).
+
+Cases:
+- s5 NumEntries 9: the mark, as before (N7).
+- s5b NumEntries 7: honoured. Published, entry 7 invalid, not marked, not poisoned, counted, B's submit allowed (N1, N2, N4).
+- s5c NumEntries 1: honoured. Entries 1 to 7 invalid, entry 0 kept (N2, N3).
+- s5d NumEntries 0: an empty root published, counted, not a mark (N5).
+- s5e entries 0 to 7 valid before a shrink to 3: entries 0 to 2 kept, 3 to 7 invalid, valid-when-forced equal to 5 (N2, N3, N9).

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * The fifth program (setroot): REFUSALS-FATAL bug 4, boot 178. A failure
+ * The seventh program (setroot): REFUSALS-FATAL bug 4, boot 178. A failure
  * about one process's root costs that process its device, never the adapter
  * (FAILURE-MODES-178-setroot.md, written before these cases).
  *
@@ -36,6 +36,9 @@
 #define AGXW_SET_ROOT_MARK_NOT_READY 41u
 #define AGXW_SET_ROOT_MARK_PUBLISH_FAILED 42u
 #define AGXW_SET_ROOT_DESIRED_EMPTY_BOUND 43u
+#endif
+#ifndef AGXW_SET_ROOT_ENTRY_COUNT_HONOURED
+#define AGXW_SET_ROOT_ENTRY_COUNT_HONOURED 44u
 #endif
 #ifndef AGXW_G17_SET_ROOT_NOT_READY
 #define AGXW_G17_SET_ROOT_NOT_READY STATUS_DEVICE_NOT_READY
@@ -80,6 +83,8 @@ typedef struct _AGXW_G17R_STATE {
     /* Bug 4's counts, by the names the fix gives them in G17Render.c. */
     volatile LONG SetRootDesiredEmptyBinds, SetRootEntryCountMarks, SetRootNotReadyMarks,
         SetRootPublishFailedMarks;
+    /* The honoured shrink (the coordinator's ruling on open point 3). */
+    volatile LONG SetRootEntryCountHonoured, SetRootEntriesValidWhenForced;
 } AGXW_G17R_STATE;
 
 static AGXW_G17R_STATE sr_st;
@@ -441,7 +446,7 @@ static void s_desired_empty(void)
 static void s_entry_count(void)
 {
     static const struct { const char *name; int delta; } v[] = {
-        {"s5_entry_count_more", 1}, {"s5b_entry_count_fewer", -1}};
+        {"s5_entry_count_more", 1}};   /* a count below ours is honoured: s_entry_count_honoured */
 
     for (unsigned k = 0; k < sizeof(v) / sizeof(v[0]); k++) {
         NTSTATUS sm, sb;
@@ -482,6 +487,70 @@ static void s_entry_count(void)
               sr_mark_line(AGXW_SET_ROOT_MARK_ENTRY_COUNT, 2u, n) && !sr_mark_line(AGXW_SET_ROOT_MARK_ENTRY_COUNT, 3u, n),
               "two more: counted to 3 (%ld), B's marks 3 (%ld), journalled at counts 1 and 2, not 3 (%u lines)",
               (long)sr_st.SetRootEntryCountMarks, (long)process_marks(NULL), sr_mark_lines());
+    }
+}
+
+/* ---- s5b-s5e: a count below ours honoured (the ruling on open point 3) -- */
+
+static void s_entry_count_honoured(void)
+{
+    /* n < 0: ours + n. */
+    static const struct { const char *name; int n; BOOLEAN all_valid; } v[] = {
+        {"s5b_entry_count_fewer_honoured", -1, FALSE},      /* ours - 1, a fresh (empty) twin */
+        {"s5c_entry_count_one_honoured", 1, TRUE},          /* entry 0 kept */
+        {"s5d_entry_count_zero_empty_root", 0, TRUE},       /* an empty root */
+        {"s5e_entry_count_valid_before_shrink", 3, TRUE},   /* entries 3.. valid before */
+    };
+
+    for (unsigned k = 0; k < sizeof(v) / sizeof(v[0]); k++) {
+        NTSTATUS sm, sb;
+        PAGXW_PAGE_TABLE_SHADOW sh;
+        uint64_t hw, before[64], *e;
+        LONG s0, f0, marks;
+        ULONG detail = 0;
+        const UINT ours = SR_OURS;
+        const UINT n = v[k].n < 0 ? (UINT)((int)ours + v[k].n) : (UINT)v[k].n;
+        unsigned kept = 1, cleared = 1, expect_forced = 0;
+
+        begin("S", v[k].name);
+        sh = bind_twin(8, 56000, 0xe00000u, &sm);           /* B's desired root, with its twin */
+        hw = (uint64_t)sh->HardwarePhysicalAddress.QuadPart;
+        e = (uint64_t *)sh->HardwareCpuAddress;
+        if (v[k].all_valid)
+            for (UINT i = 0; i < ours; i++)
+                e[i] = (UINT64_C(0x48000000) + (uint64_t)i * 0x4000u) | NTASI_AGX_UAT_PTE_VALID;
+        for (UINT i = 0; i < ours && i < 64u; i++)
+            before[i] = e[i];
+        for (UINT i = n; i < ours; i++)
+            expect_forced += (before[i] & NTASI_AGX_UAT_PTE_VALID) != 0u;
+        sr_world(hw);
+        sr_publish_a(UINT64_C(0x3b000000));
+        s0 = A.SetRootSuccesses;
+        f0 = A.SetRootFailures;
+        sr_set_root(1u, AGXW_SEGMENT_APERTURE, (UINT64)56000 * PAGE_SIZE, n);
+        marks = process_marks(&detail);
+        sb = sr_submit(&ctxB, 1u);
+        for (UINT i = 0; i < ours && i < 64u; i++) {
+            if (i < n && e[i] != before[i]) kept = 0;
+            if (i >= n && e[i] != 0u) cleared = 0;
+        }
+        CHECK(sm == 0 && A.PagingPoisoned == 0 && marks == 0 && sb == STATUS_SUCCESS &&
+              sr_ttbat[SR_CTX_B][0] == SR_TTB(hw, SR_CTX_B) && A.SetRootSuccesses == s0 + 1 &&
+              A.SetRootFailures == f0 && A.SetRootLastStage == AGXW_SET_ROOT_STAGE_SUCCESS && sr_mark_lines() == 0u,
+              "NumEntries %u (ours %u) is honoured: the root is published (TTBAT[%u] 0x%llx), B is not marked (%ld) "
+              "and its next submit not refused (0x%08x), the adapter not poisoned (%ld), success counted "
+              "(%ld -> %ld, failures %ld -> %ld)", n, ours, SR_CTX_B, (unsigned long long)sr_ttbat[SR_CTX_B][0],
+              (long)marks, sb, (long)A.PagingPoisoned, (long)s0, (long)A.SetRootSuccesses, (long)f0,
+              (long)A.SetRootFailures);
+        CHECK(kept && cleared,
+              "in the published twin the entries below %u are as they were (%u) and every entry from %u to %u is "
+              "invalid (%u)", n, kept, n, ours - 1u, cleared);
+        CHECK(sr_st.SetRootEntryCountHonoured == 1 && sr_st.SetRootEntriesValidWhenForced == (LONG)expect_forced &&
+              A.SetRootNumEntries == (LONG)n && (expect_forced == 0u || sr_st.JournalUrgent == 1),
+              "counted: honoured %ld, valid when forced %ld (wanted %u), the last NumEntries %ld%s",
+              (long)sr_st.SetRootEntryCountHonoured, (long)sr_st.SetRootEntriesValidWhenForced, expect_forced,
+              (long)A.SetRootNumEntries, expect_forced != 0u ? ", the finding made urgent" : "");
+        sr_check_a_untouched();
     }
 }
 
@@ -659,6 +728,7 @@ int main(void)
     setvbuf(stdout, NULL, _IOLBF, 0);
     s_desired_empty();
     s_entry_count();
+    s_entry_count_honoured();
     s_backend();
     s_adapter_broken();
     s_reserve_va();
