@@ -18,7 +18,7 @@
  *   1. the version             4. a present
  *   2. a GPU job               5. the switches (driver-key values)
  *   3. the VA layout and the   6. what the kernel may refuse
- *      shader window
+ *      shader window           7. what is not part of this agreement
  *
  * What is a rule here is a rule for all three. Where the code does not yet
  * keep a rule, section 6 and drivers/AppleAgxWddm/REFUSALS-FATAL.md say so.
@@ -211,5 +211,18 @@ enum agxw_refusal_class {
 };
 
 #define AGXW_AGREEMENT_REFUSALS(X) /* REFUSAL-LIST-PENDING */
+
+/* ---------------------------------------------------------------------------
+ * 7. What is not part of this agreement.
+ *
+ * A backing pool (AGBP). The J813 uses none: Aura produces no pool, and the
+ * driver's J813 paths never acquire one. Both existing sides of AGBP v1, m1n1
+ * 3b04bd5 (src/gpu_backing_pool_abi.h) and the driver's core/agxw_backing_pool.h
+ * (its validator in agxw_backing_pool.c), are hard-coded to T6020 / G14 'S',
+ * the J414s. tests/run-host-tests.sh checks their parity only when given
+ * --m1n1-git ("legacy J414s backing-pool parity"); it gates no J813 package.
+ * If an Aura machine ever needs a pool, the header in Aura, pinned by blob,
+ * with a real producer, comes first and gets its own design.
+ * ------------------------------------------------------------------------- */
 
 #endif /* AGXW_AGREEMENT_H */

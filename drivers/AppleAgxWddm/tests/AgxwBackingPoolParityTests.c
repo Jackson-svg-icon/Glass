@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 
+/*
+ * Legacy J414s backing-pool parity: the driver's AGBP v1 layout
+ * (core/agxw_backing_pool.h) against src/gpu_backing_pool_abi.h at m1n1
+ * 3b04bd5, the retired m1n1 fork for the J414s (T6020, G14 'S'). It runs only
+ * when run-host-tests.sh is given --m1n1-git, and it is not part of the J813
+ * agreement (core/agxw_agreement.h, section 7).
+ */
+
 #include <stddef.h>
 #include <stdio.h>
 
@@ -57,6 +65,6 @@ AGXW_ABI_FIELD(reserved1);
 
 int main(void)
 {
-    puts("agxw-backing-pool-parity: PASS (m1n1/KMD ABI v1)");
+    puts("legacy J414s backing-pool parity: PASS (m1n1 3b04bd5 / driver AGBP v1)");
     return 0;
 }

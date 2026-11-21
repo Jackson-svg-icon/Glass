@@ -20,22 +20,30 @@
 #   --tree DIR      the source tree to test: a checkout or an export holding
 #                   drivers/ (default: the tree this script is in). Every
 #                   source, suite and safety-check script comes from it.
-#   --m1n1-git DIR  the local m1n1 git repository the ABI header is read from
-#                   (default: $AURORA_M1N1_ROOT, else the repository's sibling
-#                   ../m1n1). Only its object store is read: the branch it has
-#                   checked out does not matter. Nothing is fetched.
+#   --m1n1-git DIR  also run the legacy J414s backing-pool parity suite: the
+#                   driver's AGBP v1 layout (core/agxw_backing_pool.h) against
+#                   src/gpu_backing_pool_abi.h at m1n1 3b04bd5, the retired
+#                   m1n1 fork for the J414s (T6020, G14 'S'), read from this
+#                   local m1n1 git repository. There is no default. Only its
+#                   object store is read: the branch it has checked out does
+#                   not matter. Nothing is fetched.
+#
+# Without --m1n1-git the legacy suite does not run. It is not part of the J813
+# agreement (core/agxw_agreement.h, section 7). The run prints and records in
+# result.json ("not_run") exactly one line saying so; that is not a failure.
 #
 # Exit 0 only when every declared suite and check ran and passed (result.json
-# "PASS"). A missing input is a failure ("cannot run: input missing"), never a
-# skip. See REPAIR-20261118.md.
+# "PASS"): 32 plain suites, 33 with --m1n1-git. A missing input is a failure
+# ("cannot run: input missing"), never a skip. See REPAIR-20261118.md.
 
 set -eu
 
 # The run trusts nothing it inherits. It re-executes itself once under an
 # emptied environment and /bin/sh with a fixed PATH, so a clang or python3
 # earlier on PATH, CC, sanitizer options or DYLD_INSERT_LIBRARIES cannot decide
-# the verdict. It passes on HOME, TMPDIR and AURORA_M1N1_ROOT. The names it
-# dropped are recorded in result.json (environment.dropped).
+# the verdict. It passes on HOME and TMPDIR only. The names it dropped are
+# recorded in result.json (environment.dropped). AURORA_M1N1_ROOT is one of
+# them now: the m1n1 repository comes from --m1n1-git alone.
 GATE_PATH=/usr/bin:/bin:/usr/sbin:/sbin
 # The exported names as this shell holds them. The shell's own `export -p`,
 # not /usr/bin/env: system protection strips DYLD_* from what a protected
@@ -48,7 +56,7 @@ gate_env_clean() {
     [ "${PATH:-}" = "$GATE_PATH" ] || return 1
     for n in $(gate_env_names); do
         case $n in
-        PATH | HOME | TMPDIR | PWD | OLDPWD | SHLVL | _ | GATE_REEXEC | GATE_DROPPED | AURORA_M1N1_ROOT) ;;
+        PATH | HOME | TMPDIR | PWD | OLDPWD | SHLVL | _ | GATE_REEXEC | GATE_DROPPED) ;;
         *) return 1 ;;
         esac
     done
@@ -58,13 +66,12 @@ if ! gate_env_clean; then
         echo "FAIL: the environment is not clean after the re-exec" >&2
         exit 1
     fi
-    dropped=$(gate_env_names | /usr/bin/grep -v -x -E 'HOME|TMPDIR|AURORA_M1N1_ROOT' |
+    dropped=$(gate_env_names | /usr/bin/grep -v -x -E 'HOME|TMPDIR' |
         /usr/bin/sort -u | /usr/bin/tr '\n' ' ')
     # The marker is this shell's process id: exec keeps it, so after a real
     # re-exec GATE_REEXEC equals $$.
     exec /usr/bin/env -i PATH="$GATE_PATH" HOME="${HOME:-/var/empty}" TMPDIR="${TMPDIR:-/tmp}" \
         GATE_REEXEC=$$ GATE_DROPPED="$dropped" \
-        ${AURORA_M1N1_ROOT+"AURORA_M1N1_ROOT=$AURORA_M1N1_ROOT"} \
         /bin/sh "$0" "$@"
 fi
 # A run that did not re-execute (the caller handed over an environment that
@@ -91,14 +98,20 @@ export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 GATE_PYTHON=/opt/homebrew/opt/python@3.11/bin/python3.11
 BASELINE_TOOLCHAIN="cc: Apple clang version 21.0.0 (clang-2100.4.1.1) | clang: Apple clang version 21.0.0 (clang-2100.4.1.1) | python3: Python 3.11.18"
 
+# The legacy J414s backing-pool parity suite (--m1n1-git only). Its input is
 # gpu_backing_pool_abi.h as m1n1 3b04bd5 introduced it (2026-08-14 16:56:59),
 # 2m45s before 21f54f6 added AgxwBackingPoolParityTests.c against it. Every later
 # version of the file differs only in comments, whitespace and the copyright line.
+# That m1n1 is the retired fork for the J414s; both sides of the parity are
+# hard-coded to T6020 / G14 'S'. It certifies nothing about the J813.
 M1N1_ABI_COMMIT=3b04bd5434affc34d97bdef931710021b913080b
 M1N1_ABI_PATH=src/gpu_backing_pool_abi.h
+LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of the J813 agreement (Aura produces no pool; the driver's J813 paths never acquire one)"
 
-# What a complete run is. A run that does less is a failure, not a pass.
-EXPECTED_PLAIN=33
+# What a complete run is. A run that does less is a failure, not a pass. The
+# legacy J414s backing-pool parity suite is one more plain suite, counted only
+# when --m1n1-git asks for it (below, after the arguments).
+EXPECTED_PLAIN=32
 EXPECTED_SANITIZE=31
 EXPECTED_SAFETY=2
 
@@ -106,18 +119,21 @@ script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out_arg=
 tree_arg=
 m1n1_arg=
+legacy_parity=0
 cc_arg=/usr/bin/cc
 python_arg=$GATE_PYTHON
 while [ $# -gt 0 ]; do
     case $1 in
     --out) out_arg=$2; shift 2 ;;
     --tree) tree_arg=$2; shift 2 ;;
-    --m1n1-git) m1n1_arg=$2; shift 2 ;;
+    --m1n1-git) m1n1_arg=$2; legacy_parity=1; shift 2 ;;
     --cc) cc_arg=$2; shift 2 ;;
     --python) python_arg=$2; shift 2 ;;
     *) echo "usage: $0 [--out DIR] [--tree DIR] [--m1n1-git DIR] [--cc PATH] [--python PATH]" >&2; exit 2 ;;
     esac
 done
+# Asked for explicitly, the legacy suite is declared and must run and pass.
+if [ "$legacy_parity" = 1 ]; then EXPECTED_PLAIN=$((EXPECTED_PLAIN + 1)); fi
 
 if [ -n "$out_arg" ]; then
     mkdir -p "$out_arg"
@@ -154,7 +170,8 @@ cc_bin=
 clang_bin=
 python_bin=
 toolchain=
-m1n1_git=${m1n1_arg:-${AURORA_M1N1_ROOT:-$script_root/../../../m1n1}}
+not_run=
+m1n1_git=$m1n1_arg
 tree=${tree_arg:-$script_root/../..}
 root=$tree/drivers/AppleAgxWddm
 
@@ -172,7 +189,8 @@ finish() {
     if [ "$gate_reexecuted" = 1 ]; then gate_dropped=${GATE_DROPPED:-}; fi
     set +e
     OUT=$out ERROR=$1 TREE_DIR=$tree ROOT_DIR=$root SCRIPT=$script_root/tests/run-host-tests.sh \
-    SCRIPT_ROOT=$script_root M1N1_GIT=$m1n1_git ABI_COMMIT=$M1N1_ABI_COMMIT ABI_PATH=$M1N1_ABI_PATH \
+    SCRIPT_ROOT=$script_root LEGACY_PARITY=$legacy_parity M1N1_GIT=$m1n1_git \
+    ABI_COMMIT=$M1N1_ABI_COMMIT ABI_PATH=$M1N1_ABI_PATH NOT_RUN=$not_run \
     HDR=$hdr HDR_BLOB=$hdr_blob STARTED=$started FINISHED=$finished_at \
     CC_BIN=$cc_bin CLANG_BIN=$clang_bin PY_BIN=$python_bin TOOLCHAIN=$toolchain \
     BASELINE_TOOLCHAIN=$BASELINE_TOOLCHAIN GATE_PATH=$GATE_PATH DROPPED=$gate_dropped \
@@ -260,10 +278,16 @@ report = {
                                    text=True).stdout.strip() or None,
     "harness_commit": git("rev-parse", "HEAD"),
     "harness_clean": git("status", "--porcelain", "--", E["SCRIPT"]) == "",
+    # Suites deliberately not run, each one line saying why (not a failure).
+    "not_run": [E["NOT_RUN"]] if E["NOT_RUN"] else [],
+    # The legacy J414s backing-pool parity suite's input, only when --m1n1-git asked for it.
     "inputs": {"gpu_backing_pool_abi.h": {
-        "repo": os.path.normpath(E["M1N1_GIT"]), "commit": E["ABI_COMMIT"], "path": E["ABI_PATH"],
+        "suite": "legacy J414s backing-pool parity (m1n1 3b04bd5, T6020 / G14 'S'; not part of the J813 agreement)",
+        "repo": os.path.normpath(E["M1N1_GIT"]) if E["M1N1_GIT"] else None,
+        "commit": E["ABI_COMMIT"], "path": E["ABI_PATH"],
         "blob": E["HDR_BLOB"] or None, "copy": E["HDR"] or None,
-        "sha256": sha(E["HDR"]) if E["HDR"] and Path(E["HDR"]).is_file() else None}},
+        "sha256": sha(E["HDR"]) if E["HDR"] and Path(E["HDR"]).is_file() else None}}
+              if E["LEGACY_PARITY"] == "1" else {},
     "sanitizer_env": {
         "used": {"UBSAN_OPTIONS": "halt_on_error=1", "ASAN_OPTIONS": None, "LSAN_OPTIONS": None},
         "inherited_ignored": {k: ("dropped" if k in E["DROPPED"].split() else None)
@@ -425,35 +449,44 @@ root=$tree/drivers/AppleAgxWddm
 
 compiler=$cc_bin
 
-# The m1n1 ABI header: from the named commit only, into this run's own folder.
 export GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
-git -C "$m1n1_git" cat-file -e "$M1N1_ABI_COMMIT^{commit}" 2>/dev/null ||
-    input_missing "m1n1 commit $M1N1_ABI_COMMIT is not in the local repository $m1n1_git"
-git -C "$m1n1_git" cat-file -e "$M1N1_ABI_COMMIT:$M1N1_ABI_PATH" 2>/dev/null ||
-    input_missing "$M1N1_ABI_PATH is not at m1n1 $M1N1_ABI_COMMIT in $m1n1_git"
-mkdir -p "$out/inputs/m1n1/src"
-hdr=$out/inputs/m1n1/$M1N1_ABI_PATH
-git -C "$m1n1_git" show "$M1N1_ABI_COMMIT:$M1N1_ABI_PATH" > "$hdr"
-hdr_blob=$(git -C "$m1n1_git" rev-parse "$M1N1_ABI_COMMIT:$M1N1_ABI_PATH")
-[ "$(git hash-object "$hdr")" = "$hdr_blob" ] ||
-    input_missing "$hdr does not hash to blob $hdr_blob"
-# No other copy may be able to stand in for it, and the parity suite must
-# resolve exactly this one.
-shadow=$(find "$root" -name gpu_backing_pool_abi.h) # an assignment: a failing find stops the run
-if [ -n "$shadow" ]; then
-    echo "FAIL: input substituted: the tree carries its own gpu_backing_pool_abi.h" >&2
-    finish "input substituted: the tree carries its own gpu_backing_pool_abi.h"
+# The legacy J414s backing-pool parity suite's one input, read only when
+# --m1n1-git asks for the suite: the m1n1 ABI header from the named commit
+# only, into this run's own folder. Nothing else in this run reads m1n1.
+if [ "$legacy_parity" = 1 ]; then
+    [ -n "$m1n1_git" ] || input_missing "--m1n1-git names no repository"
+    [ -d "$m1n1_git" ] || input_missing "the m1n1 repository $m1n1_git (--m1n1-git) is not a directory"
+    m1n1_git=$(CDPATH= cd -- "$m1n1_git" && pwd)
+    git -C "$m1n1_git" cat-file -e "$M1N1_ABI_COMMIT^{commit}" 2>/dev/null ||
+        input_missing "m1n1 commit $M1N1_ABI_COMMIT is not in the local repository $m1n1_git"
+    git -C "$m1n1_git" cat-file -e "$M1N1_ABI_COMMIT:$M1N1_ABI_PATH" 2>/dev/null ||
+        input_missing "$M1N1_ABI_PATH is not at m1n1 $M1N1_ABI_COMMIT in $m1n1_git"
+    mkdir -p "$out/inputs/m1n1/src"
+    hdr=$out/inputs/m1n1/$M1N1_ABI_PATH
+    git -C "$m1n1_git" show "$M1N1_ABI_COMMIT:$M1N1_ABI_PATH" > "$hdr"
+    hdr_blob=$(git -C "$m1n1_git" rev-parse "$M1N1_ABI_COMMIT:$M1N1_ABI_PATH")
+    [ "$(git hash-object "$hdr")" = "$hdr_blob" ] ||
+        input_missing "$hdr does not hash to blob $hdr_blob"
+    # No other copy may be able to stand in for it, and the parity suite must
+    # resolve exactly this one.
+    shadow=$(find "$root" -name gpu_backing_pool_abi.h) # an assignment: a failing find stops the run
+    if [ -n "$shadow" ]; then
+        echo "FAIL: input substituted: the tree carries its own gpu_backing_pool_abi.h" >&2
+        finish "input substituted: the tree carries its own gpu_backing_pool_abi.h"
+    fi
+    deps=$("$compiler" -std=c11 -I "$root/core" -I "$out/inputs/m1n1/src" -M \
+        "$root/tests/AgxwBackingPoolParityTests.c" 2>&1) || deps=
+    case $deps in
+    *"$hdr"*) ;;
+    *)
+        echo "FAIL: input substituted: the legacy J414s backing-pool parity suite does not include $hdr" >&2
+        finish "input substituted: the legacy J414s backing-pool parity suite does not include $hdr"
+        ;;
+    esac
+    echo "input (legacy J414s backing-pool parity): $M1N1_ABI_PATH from m1n1 $M1N1_ABI_COMMIT (blob $hdr_blob) -> $hdr"
+else
+    not_run=$LEGACY_PARITY_NOT_RUN
 fi
-deps=$("$compiler" -std=c11 -I "$root/core" -I "$out/inputs/m1n1/src" -M \
-    "$root/tests/AgxwBackingPoolParityTests.c" 2>&1) || deps=
-case $deps in
-*"$hdr"*) ;;
-*)
-    echo "FAIL: input substituted: the parity suite does not include $hdr" >&2
-    finish "input substituted: the parity suite does not include $hdr"
-    ;;
-esac
-echo "input: $M1N1_ABI_PATH from m1n1 $M1N1_ABI_COMMIT (blob $hdr_blob) -> $hdr"
 
 build_and_run() {
     name=$1
@@ -477,11 +510,17 @@ build_and_run agxw-backing-pool \
     "$root/core/agxw_backing_pool.c" \
     "$root/tests/AgxwBackingPoolTests.c"
 
-# The m1n1 side of the ABI is the header read above from the named commit, not
-# whatever branch a sibling m1n1 checkout happens to be on.
-build_and_run agxw-backing-pool-parity \
-    -I "$out/inputs/m1n1/src" \
-    "$root/tests/AgxwBackingPoolParityTests.c"
+# Legacy J414s backing-pool parity, only with --m1n1-git: the driver's AGBP v1
+# layout against the J414s m1n1 fork's header, read above from the named
+# commit, not whatever branch an m1n1 checkout happens to be on. Without it,
+# the one "not run" line, and the verdict counts the other suites.
+if [ "$legacy_parity" = 1 ]; then
+    build_and_run legacy-j414s-backing-pool-parity \
+        -I "$out/inputs/m1n1/src" \
+        "$root/tests/AgxwBackingPoolParityTests.c"
+else
+    echo "$not_run"
+fi
 
 # The WDDM GET_PARAMS/GET_TIME implementation deliberately reuses the exact
 # AppleAgxGpu portable producers. Build their J414s values in this driver's
