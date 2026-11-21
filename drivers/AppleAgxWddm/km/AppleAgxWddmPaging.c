@@ -3229,6 +3229,9 @@ static NTSTATUS AgxwMapApertureSegment(
     overlap->OwnerProcess = Args->MapApertureSegment.hDevice != NULL
                                 ? ((PAGXW_DEVICE)Args->MapApertureSegment.hDevice)->KmdProcess
                                 : NULL;
+    overlap->OwnerProcessOrdinal = overlap->OwnerProcess != NULL
+                                       ? AgxwProcessOrdinalLocked(Adapter, overlap->OwnerProcess)
+                                       : 0u;
     overlap->MapFlags = Args->MapApertureSegment.Flags.Value;
     overlap->InUse = TRUE;
     AgxwApertureSnapshotMapLocked(
@@ -7050,7 +7053,10 @@ static VOID AgxwApertureFramesMarkMappersLocked(
  * process, from a live ledger entry of it; NULL when none names one. N3:
  * the process recorded at MAP, found in the adapter's process list by
  * value, never the device read through its handle (it may be destroyed
- * while the allocation lives). */
+ * while the allocation lives). The review of 524c583e: with its ordinal
+ * recorded at MAP too (AgxwProcessOrdinalLocked: found by value, then its
+ * never-reused DirectBindingGeneration), so a new process created at a
+ * destroyed one's address never matches; then there is no live owner. */
 static HANDLE AgxwAllocationContentOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {
     const uint64_t stamp = AgxwAllocationStampLocked(Adapter, Allocation);
@@ -7061,7 +7067,8 @@ static HANDLE AgxwAllocationContentOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE All
 
         if (mapping->InUse && !mapping->Dummy &&
             AgxwMappingIsAllocationLocked(Adapter, mapping, Allocation, stamp) &&
-            mapping->OwnerProcess != NULL && AgxwProcessHandleValid(Adapter, mapping->OwnerProcess))
+            mapping->OwnerProcess != NULL && mapping->OwnerProcessOrdinal != 0u &&
+            AgxwProcessOrdinalLocked(Adapter, mapping->OwnerProcess) == mapping->OwnerProcessOrdinal)
             return mapping->OwnerProcess;
     }
     return NULL;

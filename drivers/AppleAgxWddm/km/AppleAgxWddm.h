@@ -627,6 +627,9 @@ typedef struct _AGXW_APERTURE_MAPPING {
      * device the MAP names, so no later lookup reads the device through its
      * handle (a device destroyed while its allocation lives). */
     HANDLE OwnerProcess;
+    /* and that process's never-reused ordinal (AgxwProcessOrdinalLocked), so
+     * a new process at a destroyed one's address never matches. */
+    ULONG64 OwnerProcessOrdinal;
     UINT MapFlags;
     volatile LONG DisplayReferenceCount;
     BOOLEAN InUse;
