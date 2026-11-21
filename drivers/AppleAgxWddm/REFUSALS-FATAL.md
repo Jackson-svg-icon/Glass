@@ -102,7 +102,7 @@ MAP_APERTURE_SEGMENT, AgxwMapApertureSegment (2177). Every refusal goes through 
 - 2191-2194, detail 200 MAP_BUSY, STATUS_DEVICE_BUSY (0x80000011): AgxwStandardBackingMutationReadyLocked refuses the allocation being mapped. A warning-severity status is negative as an NTSTATUS, so NT_SUCCESS fails, 5135 sends it to FailClosed, and it is fatal like any other. BUG (class 2) after a quarantine; see items (b) and (d). Otherwise class 1: a non-resident allocation has no driver references.
 - 2195-2208, detail 201 MAP_ARGUMENT, INVALID_PARAMETER. The sub-conditions:
   - SegmentId other than the aperture. Class 1: MAP is only sent for aperture segments.
-  - Flags.Value with any bit above bit 0. Class 3. As I recall the header, WDDM 2.0 added a ReadOnly bit (bit 1) to DXGK_MAPAPERTUREFLAGS. If VidMm sets it for a read-only allocation, a legal map is refused. Settle it from the WDK's d3dkmddi.h, and if the bit exists, accept it.
+  - Flags.Value with any bit above bit 0. Class 1, settled from the kit's d3dkmddi.h (part 4): DXGK_MAPAPERTUREFLAGS (4662-4673) has CacheCoherent (bit 0) and then `Reserved : 31` (4669); there is no ReadOnly bit (an earlier note here recalled one wrongly). The bits above bit 0 are **reserved by the header at line 4669; Windows does not issue them.**
   - AperturePagePfns NULL. Class 1 after AddDevice.
   - Range outside the aperture (594-606). Class 1.
   - MDL too short, or a PFN at or above 2^48 (616-646). Class 1: no Apple Silicon RAM sits at 2^48 or above.
@@ -141,17 +141,17 @@ UPDATE_PAGE_TABLE, AgxwUpdatePageTable (3644), with the drop in AgxwUpdatePageTa
 
 FLUSH_TLB, AgxwFlushTlb (4524). On G17 it always succeeds (4538-4543). Elsewhere: 4535-4537 NULL, and 4569-4572 DEVICE_NOT_READY when tlbi_asid is NULL or the hardware is not prepared. Class 1: AdapterReady already requires a configured kernel root.
 
-TRANSFER, AgxwMemoryPagingTransferLocked (km/AppleAgxWddmMemory.c:10152):
+TRANSFER, AgxwMemoryPagingTransferLocked (km/AppleAgxWddmMemory.c:10152). Since part 3 every refusal below is **class 1 on J813**: the header marks TRANSFER WDDMv1 only (4595), so it is not issued to this WDDMv2 driver (see "Paging operations"). The classes given per line are the audit's, for a WDDMv1 caller:
 - 10167-10169, NOT_SUPPORTED when the source and destination segment are the same. BUG (class 2) on local-segment adapters, where VidMm relocates within a memory segment to defragment it. Not reachable on J813 if VidMm never sends TRANSFER for an aperture-only set (class 3).
 - 10173-10174 INVALID_HANDLE, and 10185-10191 / 10221 INVALID_ADDRESS. Class 1.
 - 10177-10184: on J813, NOT_SUPPORTED for a non-standard primary or direct-scanout allocation, and DEVICE_BUSY for a busy or quarantined standard primary (it also tests PrimaryCpuWriteFailed and AgxwG17RenderCpuAccessReadyLocked, the GPU's global state). Both class 3 on J813, provided VidMm never sends TRANSFER for an aperture-only set. If it does, the busy case is class 2 after any quarantine (item d).
 - 10200-10208, DEVICE_BUSY when SubmissionReferenceCount != 0 on an eviction transfer. Fatal. Class 2 after a quarantine (item d). Otherwise class 1, if references always drop before the fence is reported (item b).
 - 10233 and 10318: shadow sync or copy failure; sets PrimaryCpuWriteFailed at 10317. Class 3.
 
-VIRTUAL_TRANSFER (Paging.c:5062-5090, Memory.c:11324) and VIRTUAL_FILL (Paging.c:5091-5109, Memory.c:11578):
+VIRTUAL_TRANSFER (Paging.c:5062-5090, Memory.c:11324) and VIRTUAL_FILL (Paging.c:5091-5109, Memory.c:11578). **Implemented for aperture allocations since part 3** (AgxwVirtualApertureOpLocked, Paging.c: a CPU copy or fill through the aperture pages the paging process's tables give, cases c10-c10f): J813's allocations take that path, and its one refusal is a GPU address the tables do not give, a request VidMm cannot legally send (class 1, R4); the revoked mark and a range under revocation leave the pages alone, counted, success. The lines below are the audit's reading of the local-segment path (the non-G17 adapter), which is unchanged:
 - Both return INVALID_HANDLE when the system context resolves to no process (5077-5082, 5097-5102).
 - Both accept only allocations with native_local set and the local segment in their set (11371-11375 INVALID_ADDRESS; 11616-11619 INVALID_DEVICE_STATE).
-- J813's G17 set has no local segment, so any virtual transfer or fill VidMm sends there is fatal. Class 3: on the G14 FULL adapter every virtual op arrived on the global context (comment 5064-5069), but nothing records them on J813. Settle with the op census: AgxwVaOpOtherCount and AgxwVaOpOtherLastCode (Paging.c:4921-4928) count every operation other than 5, 6, 11 and 12, so 8 and 9 land there, and a failure record would show operation 8 or 9.
+- J813's G17 set has no local segment: before part 3 any virtual transfer or fill VidMm sent there was fatal. Settled by part 3: the aperture path above (the op census, AgxwVaOpOtherCount and AgxwVaOpOtherLastCode, still counts them).
 - Both also refuse with STATUS_DELETE_PENDING (0xC0000056) at 11376-11378 and 11620-11622 when DestroyPending is set. Class 3: DestroyPending is set by a deferred DestroyAllocation, and VidMm can fill or transfer only an allocation it still owns. The open question is whether the driver defers destruction past VidMm's view (DisplayReferenceCount; the comment at Display.c:2076-2085).
 - Both return DEVICE_BUSY at 11379-11385 and 11623-11629 for submission, display or read references. Fatal. Same class as the TRANSFER busy case: these paths need a local segment, which J813 lacks.
 
@@ -270,7 +270,7 @@ INVALID_PARAMETER when the display is not started (3540-3542); otherwise AppleDi
   - Owner busy after a quarantine (200, 202 and 211, BUG; items b and d).
   - Display holding (212; item c).
   - The shadow preflight cut (213, class 3).
-  - MAP flag bits above bit 0 (201, class 3).
+  - MAP flag bits above bit 0 (201: class 1 since part 4, reserved by the header at line 4669).
   - A non-replay live overlap (203 and 204, class 3).
 - (b) AgxwStandardBackingMutationReadyLocked (km/AppleAgxWddmMemory.c:2104-2111). It returns STATUS_DEVICE_BUSY (0x80000011; fatal through 5135) for a J813 standard primary (AgxwStandardPrimary, 2092-2096: G17PrimaryWriteContract set and the plan is a standard primary) that has StandardGpuActive, PrimaryCpuWriteActive, SubmissionReferenceCount != 0 or ReadMappingReferenceCount != 0. Otherwise, including an unknown handle, it returns SUCCESS.
   - The normal completion path releases the references before the fence is marked (G17Render.c:2487-2491, then 2492). PrimaryCpuWriteActive is set and cleared inside one DeviceLock hold (Memory.c:13454-13530 are all *Locked). So the busy state is not visible to a paging call in the normal path: class 1.
