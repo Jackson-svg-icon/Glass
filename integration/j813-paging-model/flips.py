@@ -5,6 +5,12 @@ and the AGXW_ADAPTER members they use are sliced from the real headers by integr
 (reused as it is); the WDK basics are flips-shim.h; the kernel services with observable effects are flips-model.c;
 the cases are flips-cases.c. The drop helpers of the fix are found by their prefix (AgxwDisplayFlipDrop), so an
 older tree builds without them and the cases that need them FAIL. Failure modes: FAILURE-MODES-178-flips.md.
+
+178-flipswitch: the program is built twice from the same gen-flips.c. The OFF build takes the switch's default
+from km/AppleAgxWddmFlipSwitch.h (forced in with -include; the package build compiles that same default) and runs
+the a254ea6f-equivalence cases and the D1 case (rule FLIPS-OFF). The ON build defines AGXW_FLIP_DROPS_ENABLED=1 and
+runs the 27 cases of (g) (rule FLIPS) and the fresh reader's r2, r3, r4 (rule FLIPS-B2: committed red for the boot 2
+track, kept out of the gate by their rule). Before the switch exists the OFF build compiles the tree as it is.
 """
 import importlib.util
 import re
@@ -32,6 +38,9 @@ FUNCTIONS = [
     'AgxwMpo3AttributesSupported', 'AgxwDisplayQueueMpoPlaneDisable',
     'AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3', 'AgxwSetVidPnSourceAddressWithMultiPlaneOverlay',
     'AgxwSetVidPnSourceAddressInternal', 'AgxwSetVidPnSourceAddress',
+    # 178-flipswitch: the worker queue (2a07aefb's poison re-read) and the removal request it serves (D1).
+    'AgxwDisplayTakeNextFlip', 'AgxwDisplayHasReadyFlip', 'AgxwDisplayHasReadyCompletion',
+    'AgxwQueueDisplayFlipWorker', 'AgxwDisplayRequestApertureRemoval',
 ]
 NEW_PREFIX = 'AgxwDisplayFlipDrop'
 HEADER_INLINES = {'AgxwDiagnosticsCountersEnabled', 'AgxwDisplayAccountWait', 'AgxwIsJ813UnifiedOwner',
@@ -115,24 +124,48 @@ def generate(tree, out):
     return names, absent
 
 
+SWITCH_HEADER = 'drivers/AppleAgxWddm/km/AppleAgxWddmFlipSwitch.h'
+SWITCH_MACRO = 'AGXW_FLIP_DROPS_ENABLED'
+
+
 def build_and_run(tree, out):
-    """Generate, compile and run; returns (CompletedProcess of the run, names copied, names absent, inputs)."""
+    """Generate once, compile and run twice (OFF: the header's default; ON: the switch defined 1).
+
+    Returns (CompletedProcess of both runs, names copied, names absent, inputs). The merged stdout carries
+    "FLIPS END" only when both runs reached their end."""
     names, absent = generate(tree, out)
     cc = '/opt/homebrew/opt/llvm/bin/clang'
     timecore = tree / 'drivers/AppleAgxGpu/cores/agx-time-core'
-    cmd = [cc, '-std=c17', '-g', '-O1', '-fshort-wchar', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
-           '-Wno-unused-but-set-variable', '-Wno-missing-braces', '-Wno-unused-value', '-Wno-gnu-empty-struct',
-           '-Wno-c23-extensions', '-Werror=implicit-function-declaration', '-Werror=incompatible-pointer-types',
-           '-Werror=int-conversion', '-Werror=return-type', '-fsanitize=address,undefined',
-           '-fno-sanitize-recover=all', '-I', str(HERE), '-I', str(out)] + include_flags(tree) + [
-           str(out / 'gen-flips.c'), str(timecore / 'agx_time.c'), '-o', str(out / 'flips')]
-    b = subprocess.run(cmd, capture_output=True, text=True)
-    (out / 'build-flips.log').write_text(' '.join(cmd) + '\n' + b.stdout + b.stderr)
-    if b.returncode != 0:
-        print((b.stdout + b.stderr)[-4000:])
-        raise SystemExit('flips build failed; see build-flips.log')
-    r = subprocess.run([str(out / 'flips')], capture_output=True, text=True, timeout=600)
-    (out / 'run-flips.log').write_text(r.stdout + r.stderr)
+    switch = tree / SWITCH_HEADER
+    base = [cc, '-std=c17', '-g', '-O1', '-fshort-wchar', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
+            '-Wno-unused-but-set-variable', '-Wno-missing-braces', '-Wno-unused-value', '-Wno-gnu-empty-struct',
+            '-Wno-c23-extensions', '-Werror=implicit-function-declaration', '-Werror=incompatible-pointer-types',
+            '-Werror=int-conversion', '-Werror=return-type', '-fsanitize=address,undefined',
+            '-fno-sanitize-recover=all', '-I', str(HERE), '-I', str(out)] + include_flags(tree)
+    if switch.exists():
+        base += ['-include', str(switch)]
+    base += ['-DHARNESS_SWITCH_HEADER=%d' % (1 if switch.exists() else 0)]
+    runs = []
+    for label, flags in (('off', []), ('on', ['-D%s=1' % SWITCH_MACRO])):
+        exe = out / ('flips-' + label)
+        cmd = base + flags + [str(out / 'gen-flips.c'), str(timecore / 'agx_time.c'), '-o', str(exe)]
+        b = subprocess.run(cmd, capture_output=True, text=True)
+        (out / ('build-flips-%s.log' % label)).write_text(' '.join(cmd) + '\n' + b.stdout + b.stderr)
+        if b.returncode != 0:
+            print((b.stdout + b.stderr)[-4000:])
+            raise SystemExit('flips (%s) build failed; see build-flips-%s.log' % (label, label))
+        r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=600)
+        (out / ('run-flips-%s.log' % label)).write_text(r.stdout + r.stderr)
+        runs.append(r)
+    stdout = ''.join(r.stdout for r in runs)
+    if not all('FLIPS END' in r.stdout for r in runs):
+        stdout = stdout.replace('FLIPS END', 'FLIPS INCOMPLETE')
+    merged = subprocess.CompletedProcess([str(out / 'flips-off'), str(out / 'flips-on')],
+                                         runs[0].returncode | runs[1].returncode, stdout,
+                                         ''.join(r.stderr for r in runs))
+    (out / 'run-flips.log').write_text(merged.stdout + merged.stderr)
     inputs = [tree / 'drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c', HERE / 'flips.py', HERE / 'flips-shim.h',
               HERE / 'flips-model.c', HERE / 'flips-cases.c', HERE.parent / 'j813-present-recopy/slicer.py']
-    return r, names, absent, inputs
+    if switch.exists():
+        inputs.append(switch)
+    return merged, names, absent, inputs

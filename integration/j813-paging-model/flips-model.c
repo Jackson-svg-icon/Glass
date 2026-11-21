@@ -33,7 +33,33 @@ static struct {
     unsigned trace_writes;
     int synchronize_fails;          /* AgxwSynchronizeDxgkInterrupt answers busy */
     unsigned dcp_calls;             /* any call into the display's scan-out interface or library */
+    /* 178-flipswitch. The trace's last persistence reason (any IRQL). D1: the ledger's display hold per
+     * aperture page (the entries' DisplayReferenceCount, Memory.c AgxwReferenceDisplayPhysicalPagesLocked /
+     * AgxwDereferenceDisplayPhysicalPagesLocked), UnmapScanout made to succeed, and the order of DART removals
+     * ('U' n) and page releases ('R' n) of surface handle 0x100 + n. */
+    int trace_last_reason;
+    unsigned trace_calls;
+    unsigned hold[32768];
+    int dcp_unmap_ok;
+    char dcp_log[64];
+    unsigned dcp_log_len;
 } M;
+static void model_dcp_log(char what, unsigned n)
+{
+    if (M.dcp_log_len + 2u < sizeof(M.dcp_log)) {
+        M.dcp_log[M.dcp_log_len++] = what;
+        M.dcp_log[M.dcp_log_len++] = (char)('0' + (n % 10u));
+    }
+}
+/* Paging.c:3557-3579 (ed4708b8): an UNMAP whose range overlaps a ledger entry the display holds
+ * (DisplayReferenceCount != 0) is refused (detail UNMAP_DISPLAY) and waits up to 1 s for the flip worker's
+ * removal (3800-3816); with no hold it goes through at once. TRUE: this UNMAP would wait. */
+static int model_unmap_would_wait(SIZE_T first, SIZE_T pages)
+{
+    for (SIZE_T p = first; p < first + pages && p < 32768u; p++)
+        if (M.hold[p] != 0u) return 1;
+    return 0;
+}
 
 /* ---------------------------------------------------------------- IRQL, locks */
 KIRQL KeGetCurrentIrql(void) { return (KIRQL)M.irql; }
@@ -165,9 +191,23 @@ VOID AgxwDereferenceDisplayAllocation(PAGXW_ADAPTER Adapter, HANDLE AllocationHa
     (void)Adapter;
     if (a != NULL) a->refs--;
 }
+/* The real one (Memory.c:15001-15071) ends an APERTURE reference's hold on its ledger entry and zeroes every
+ * retained reference; a snapshot slot's reference holds no aperture entry. */
 VOID AgxwDereferenceDisplayPhysicalPagesLocked(PAGXW_ADAPTER Adapter, PAGXW_DISPLAY_PHYSICAL_REFERENCE References,
                                                SIZE_T ReferenceCount)
-{ (void)Adapter; (void)References; (void)ReferenceCount; }
+{
+    (void)Adapter;
+    if (References == NULL) return;
+    for (unsigned n = 0; n < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; n++)
+        if (References == Adapter->DisplayScanoutSurfaces[n].PhysicalReferences) { model_dcp_log('R', n); break; }
+    for (SIZE_T i = 0; i < ReferenceCount; i++) {
+        if (References[i].Retained == 0u) continue;
+        if (References[i].Fallback == AGXW_DISPLAY_REFERENCE_APERTURE && References[i].AperturePage < 32768u &&
+            M.hold[References[i].AperturePage] != 0u)
+            M.hold[References[i].AperturePage]--;
+        memset(&References[i], 0, sizeof(References[i]));
+    }
+}
 
 /* ---------------------------------------------------------------- the display's other halves */
 NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(PAPPLE_DISPLAY_DEVICE Device) { (void)Device; M.dcp_calls++; return STATUS_SUCCESS; }
@@ -178,7 +218,14 @@ static NTSTATUS DcpMap(PVOID c, const uint64_t *p, uint32_t n, uint32_t w, uint3
                        APPLE_DISPLAY_SCANOUT_HANDLE *oh, uint64_t *od)
 { (void)c; (void)p; (void)n; (void)w; (void)h; (void)s; (void)f; (void)oh; (void)od; M.dcp_calls++; return STATUS_UNSUCCESSFUL; }
 static NTSTATUS DcpPresent(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h, uint32_t *sw) { (void)c; (void)h; (void)sw; M.dcp_calls++; return STATUS_UNSUCCESSFUL; }
-static NTSTATUS DcpUnmap(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h) { (void)c; (void)h; M.dcp_calls++; return STATUS_UNSUCCESSFUL; }
+static NTSTATUS DcpUnmap(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h)
+{
+    (void)c;
+    M.dcp_calls++;
+    if (!M.dcp_unmap_ok) return STATUS_UNSUCCESSFUL;
+    model_dcp_log('U', (unsigned)((uintptr_t)h - 0x100u));
+    return STATUS_SUCCESS;
+}
 static NTSTATUS DcpRegister(PVOID c, APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK cb, PVOID cc)
 { (void)c; (void)cb; (void)cc; M.dcp_calls++; return STATUS_SUCCESS; }
 static NTSTATUS DcpRetired(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h, uint32_t *r) { (void)c; (void)h; if (r) *r = 1u; M.dcp_calls++; return STATUS_SUCCESS; }
@@ -191,7 +238,9 @@ BOOLEAN AgxwCompletionQueueServiceDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; M.
 BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; M.completion_dpcs++; return TRUE; }
 VOID AgxwWriteSetAddressTrace(PAGXW_ADAPTER Adapter, enum agxw_diagnostics_persistence_reason Reason)
 {
-    (void)Adapter; (void)Reason;
+    (void)Adapter;
+    M.trace_calls++;
+    M.trace_last_reason = (int)Reason;
     if (M.irql == PASSIVE_LEVEL) M.trace_writes++;
 }
 

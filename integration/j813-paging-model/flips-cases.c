@@ -8,15 +8,16 @@
  * the vblank the real AgxwDisplayVsyncWorker. What dxgkrnl receives is the
  * model's record of DxgkCbNotifyInterrupt; what the end-of-boot read finds is
  * the model's driver key (value AgxwFlipDropsV1).
- * Output: "PASS|FAIL FLIPS <case>: ...", "FLIPS END" last.
+ * Output: "PASS|FAIL <rule> <case>: ...", "FLIPS END" last (rules: see 178-flipswitch below).
  */
 static AGXW_ADAPTER *A;
 static struct agxw_hardware_profile fprof;
 static unsigned ffails;
 static const char *fcase;
+static const char *frule = "FLIPS"; /* 178-flipswitch: FLIPS (on), FLIPS-B2 (on, boot 2's red), FLIPS-OFF (off) */
 
 #define FCHECK(cond, ...) do {                                                  \
-        printf("%s FLIPS %s: ", (cond) ? "PASS" : "FAIL", fcase);              \
+        printf("%s %s %s: ", (cond) ? "PASS" : "FAIL", frule, fcase);          \
         printf(__VA_ARGS__);                                                    \
         printf("\n");                                                           \
         if (!(cond)) ffails++;                                                  \
@@ -898,10 +899,473 @@ static void case_older_mpo3_pending(void)
            "the pended 0x70 goes out before the drop's 0x71, each once (%u reported)", n);
 }
 
+/* ======================================================================
+ * 178-flipswitch. The coordinator's ruling on D2-D5: "for boot 178 the drop
+ * behaviour is switched OFF and the flip path answers as it did at
+ * a254ea6f". The OFF build (the header's default, the package's build) runs
+ * the s cases: each hook answers as its a254ea6f form (Display.c line
+ * numbers at a254ea6f in the messages), and the record stays all zero. It
+ * also runs q1, D1 in the J813's mode. The ON build runs the 27 above and
+ * the fresh reader's r2, r3, r4 (rule FLIPS-B2), committed red for the boot
+ * 2 track. FAILURE-MODES-178-flips.md, W1-W16 and D1a-D1d.
+ * ====================================================================== */
+#ifndef AGXW_FLIP_DROPS_ENABLED
+#define AGXW_FLIP_DROPS_ENABLED 0 /* no switch in the tree (before the item): the OFF build is the tree as it is */
+#endif
+
+/* An owed completion put in the queue by hand: what a drop of (g) would
+ * leave. The OFF build must not look at it. */
+static void fake_owed(LONG64 position, ULONG flags, LONG64 cookie, ULONG64 present_id)
+{
+    PAGXW_FLIP_DROP_ENTRY e = &A->DisplayFlipDropQueue[(ULONG)A->DisplayFlipDropTail % AGXW_FLIP_DROP_QUEUE_COUNT];
+    e->Flags = flags;
+    e->Position = position;
+    e->Cookie = cookie;
+    e->PresentId = present_id;
+    e->Ready = 1;
+    A->DisplayFlipDropTail++;
+}
+
+static int zero_bytes(const volatile void *p, size_t n)
+{
+    const volatile uint8_t *b = (const volatile uint8_t *)p;
+    for (size_t i = 0; i < n; i++)
+        if (b[i] != 0u) return 0;
+    return 1;
+}
+
+/* W1, W3: the NULL hAllocation exit (a254ea6f:5097-5100), before the flag test. */
+static void case_off_null_allocation(void)
+{
+    fbegin("s1_off_null_allocation_refused");
+    NTSTATUS a = flip(NULL, faddr(0), 0x04u);
+    LONG reason_a = A->SetAddressTrace.SetAddressRejectReason;
+    int persist_a = M.trace_last_reason;
+    NTSTATUS b = flip(NULL, faddr(0), 0x80000000u); /* a flag outside the mask as well */
+    LONG reason_b = A->SetAddressTrace.SetAddressRejectReason;
+    FCHECK(a == STATUS_INVALID_PARAMETER && reason_a == AGXW_SET_ADDRESS_NULL_ALLOCATION &&
+           b == STATUS_INVALID_PARAMETER && reason_b == AGXW_SET_ADDRESS_NULL_ALLOCATION,
+           "a NULL hAllocation is refused INVALID_PARAMETER with reason NULL_ALLOCATION, tested before the flags "
+           "(a bad flag with it still names NULL_ALLOCATION) as at a254ea6f:5097-5100 (statuses %08x %08x, reasons "
+           "%ld %ld)", (unsigned)a, (unsigned)b, (long)reason_a, (long)reason_b);
+    FCHECK(A->DisplaySetAddressRejectedCount == 2 && A->DisplaySetAddressAcceptedCount == 0 &&
+           persist_a == AGXW_DIAG_PERSIST_FAILURE && busy_slots() == 0u && refs_total() == 0 && gate_count() == 0,
+           "each refusal is counted rejected and persisted as a FAILURE (a254ea6f:4386-4401); no slot, no reference, "
+           "the gate untouched (rejected %ld, persist %d)", (long)A->DisplaySetAddressRejectedCount, persist_a);
+}
+
+/* W1, W2: the display not started (after the stop). */
+static void case_off_display_stopped(void)
+{
+    fbegin("s2_off_display_stopped_refused");
+    A->DisplayStarted = FALSE;
+    NTSTATUS l = flip(falloc(0), faddr(0), 0x04u);
+    LONG reason = A->SetAddressTrace.SetAddressRejectReason;
+    NTSTATUS m = mpo3(falloc(1), faddr(1), 0x31u, TRUE, 0u);
+    NTSTATUS po3 = mpo3(NULL, 0, 0x32u, FALSE, 0u);
+    NTSTATUS pob = mpo_base(NULL, 0, FALSE);
+    FCHECK(l == STATUS_INVALID_PARAMETER && reason == AGXW_SET_ADDRESS_DISPLAY_STOPPED &&
+           m == STATUS_INVALID_PARAMETER && po3 == STATUS_INVALID_PARAMETER && pob == STATUS_INVALID_PARAMETER &&
+           busy_slots() == 0u && refs_total() == 0 && gate_count() == 0,
+           "display not started: the legacy DDI and MPO3 refuse INVALID_PARAMETER, DISPLAY_STOPPED "
+           "(a254ea6f:5114-5116); the MPO3 and base plane-offs INVALID_PARAMETER in the first test "
+           "(a254ea6f:4487-4492) (statuses %08x %08x %08x %08x)", (unsigned)l, (unsigned)m, (unsigned)po3,
+           (unsigned)pob);
+}
+
+/* W1, W2: publication closed (the quiesce, or a child-D0 transition). */
+static void case_off_publication_closed(void)
+{
+    fbegin("s3_off_publication_closed_refused");
+    A->DisplayFlipPublicationGate |= AGXW_DISPLAY_PUBLICATION_CLOSED;
+    NTSTATUS l = flip(falloc(0), faddr(0), 0x04u);
+    LONG reason = A->SetAddressTrace.SetAddressRejectReason;
+    NTSTATUS m = mpo3(falloc(1), faddr(1), 0x41u, TRUE, 0u);
+    NTSTATUS po = mpo3(NULL, 0, 0x42u, FALSE, 0u);
+    FCHECK(l == STATUS_DEVICE_NOT_READY && reason == AGXW_SET_ADDRESS_PUBLICATION_CLOSED &&
+           m == STATUS_DEVICE_NOT_READY && po == STATUS_DEVICE_NOT_READY && busy_slots() == 0u &&
+           refs_total() == 0 && gate_count() == 0,
+           "publication closed: the legacy DDI and MPO3 refuse DEVICE_NOT_READY, PUBLICATION_CLOSED "
+           "(a254ea6f:5117-5121); the plane-off DEVICE_NOT_READY (a254ea6f:4493-4494) (statuses %08x %08x %08x)",
+           (unsigned)l, (unsigned)m, (unsigned)po);
+}
+
+/* W1, W2: each poison setter. */
+static void case_off_poisoned(void)
+{
+    fbegin("s4_off_poisoned_refused");
+    unsigned bad = 0u;
+    for (unsigned i = 0; i < sizeof(setters) / sizeof(setters[0]); i++) {
+        fstart();
+        A->SetAddressTrace.SetAddressPoisoned = 0;
+        poison(&setters[i]);
+        NTSTATUS l = flip(falloc(0), faddr(0), 0x04u);
+        LONG reason = A->SetAddressTrace.SetAddressRejectReason;
+        NTSTATUS m = mpo3(falloc(1), faddr(1), 0x51u, TRUE, 0u);
+        NTSTATUS po = mpo3(NULL, 0, 0x52u, FALSE, 0u);
+        if (!(l == STATUS_DEVICE_NOT_READY && reason == AGXW_SET_ADDRESS_POISONED && m == STATUS_DEVICE_NOT_READY &&
+              po == STATUS_DEVICE_NOT_READY && A->SetAddressTrace.SetAddressPoisoned == 1 && busy_slots() == 0u &&
+              refs_total() == 0 && gate_count() == 0)) {
+            bad++;
+            printf("INFO FLIPS-OFF s4 %s: %08x %08x %08x reason %ld\n", setters[i].name, (unsigned)l, (unsigned)m,
+                   (unsigned)po, (long)reason);
+        }
+    }
+    FCHECK(bad == 0u,
+           "poisoned, for each of the five setters: the legacy DDI and MPO3 refuse DEVICE_NOT_READY, POISONED, the "
+           "gate left (a254ea6f:5124-5131); the plane-off DEVICE_NOT_READY (a254ea6f:4495-4499) (%u setters differ)",
+           bad);
+}
+
+/* W1, W2: no free flip slot. */
+static void case_off_no_slot(void)
+{
+    fbegin("s5_off_no_slot_refused");
+    unsigned accepted = 0u;
+    for (unsigned k = 0; k < AGXW_DISPLAY_FLIP_SLOT_COUNT; k++)
+        accepted += flip(falloc(k), faddr(k), 0x04u) == STATUS_SUCCESS;
+    NTSTATUS l = flip(falloc(9), faddr(9), 0x04u);
+    LONG reason = A->SetAddressTrace.SetAddressRejectReason;
+    NTSTATUS m = mpo3(falloc(10), faddr(10), 0x61u, TRUE, 0u);
+    NTSTATUS po = mpo3(NULL, 0, 0x62u, FALSE, 0u);
+    FCHECK(accepted == AGXW_DISPLAY_FLIP_SLOT_COUNT && l == STATUS_DEVICE_BUSY && reason == AGXW_SET_ADDRESS_NO_SLOT &&
+           m == STATUS_DEVICE_BUSY && po == STATUS_DEVICE_BUSY && FA[9].refs == 0 && FA[10].refs == 0 &&
+           refs_total() == (LONG)AGXW_DISPLAY_FLIP_SLOT_COUNT && gate_count() == 0,
+           "every slot busy: the legacy DDI and MPO3 refuse DEVICE_BUSY, NO_SLOT, the gate left "
+           "(a254ea6f:5132-5137); the plane-off DEVICE_BUSY (a254ea6f:4500-4504) (statuses %08x %08x %08x)",
+           (unsigned)l, (unsigned)m, (unsigned)po);
+}
+
+/* W4, W5: the vsync gate is a254ea6f's expression (a254ea6f:1424-1436),
+ * whatever is in the queue; poisoned, a vblank notifies nothing. */
+static BOOLEAN old_gate(void)
+{
+    return A != NULL && A->DisplayVsyncEnabled != 0 && A->DisplayFlipPoisoned == 0 &&
+        A->DisplayStarted && A->Started &&
+        A->DxgkInterfaceSize >= RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DxgkCbSynchronizeExecution) &&
+        A->DxgkInterface.DxgkCbSynchronizeExecution != NULL && A->DxgkInterface.DxgkCbNotifyInterrupt != NULL &&
+        A->DxgkInterface.DxgkCbQueueDpc != NULL;
+}
+static void case_off_vsync_gate(void)
+{
+    fbegin("s6_off_vsync_gate_is_a254ea6f");
+    unsigned differ = 0u, tried = 0u;
+    for (unsigned bits = 0; bits < 128u; bits++) {
+        fbegin("s6_off_vsync_gate_is_a254ea6f");
+        A->DisplayVsyncEnabled = (bits & 1u) ? 1 : 0;
+        A->DisplayFlipPoisoned = (bits & 2u) ? 1 : 0;
+        A->DisplayStarted = (bits & 4u) ? TRUE : FALSE;
+        A->Started = (bits & 8u) ? TRUE : FALSE;
+        if (bits & 16u) fake_owed(0, AGXW_FLIP_DROP_ENTRY_COOKIE, faddr(1), 0u);
+        if (bits & 32u) A->DisplayFlipPublicationGate |= AGXW_DISPLAY_PUBLICATION_CLOSED;
+        if (bits & 64u) A->DxgkInterface.DxgkCbNotifyInterrupt = NULL;
+        tried++;
+        differ += (AgxwDisplayVsyncCanNotify(A) ? 1 : 0) != (old_gate() ? 1 : 0);
+    }
+    fbegin("s6_off_vsync_gate_is_a254ea6f");
+    A->DisplayFlipPoisoned = 1;                       /* 3915: publication open */
+    fake_owed(0, AGXW_FLIP_DROP_ENTRY_COOKIE, faddr(1), 0u);
+    fake_owed(0, AGXW_FLIP_DROP_ENTRY_MPO3, 0, 0x77u);
+    vblanks(3);
+    FCHECK(differ == 0u && tried == 128u && M.notifies == 0u && A->DisplayFlipDropHead == 0,
+           "AgxwDisplayVsyncCanNotify equals a254ea6f's expression in all %u states (enabled, poisoned, started, an "
+           "entry in the drop queue, publication closed, no notify callback): %u differ; poisoned with entries "
+           "queued, three vblanks notify nothing (%u) and the queue is not read", tried, differ, M.notifies);
+}
+
+/* W5: the MPO3 latch does not wait behind an owed drop
+ * (a254ea6f:1278-1285: notified at once, or pended alone). */
+static void case_off_mpo3_latch(void)
+{
+    fbegin("s7_off_mpo3_latch_is_a254ea6f");
+    AGXW_DISPLAY_MPO_STATE st;
+    memset(&st, 0, sizeof(st));
+    st.Kind = AGXW_DISPLAY_MPO3;
+    st.Enabled = TRUE;
+    st.PresentId = 0x71u;
+    fake_owed(0, AGXW_FLIP_DROP_ENTRY_MPO3, 0, 0x70u);  /* older than the flip below */
+    A->DisplayFlipCompletedGeneration = 1;
+    M.irql = PASSIVE_LEVEL;
+    AgxwDisplayPublishLatchedMpoState(A, &st);
+    FCHECK(reports(REPORT_MPO2, 0x71) == 1u && reports(REPORT_MPO2, 0x70) == 0u &&
+           A->DisplayMpo3CompletionPending == 0 && A->DisplayMpo3PendingGeneration == 0,
+           "an MPO3 completion is notified at once, as at a254ea6f; it does not wait behind an entry of the drop "
+           "queue, and DisplayMpo3PendingGeneration is never written (reported %u, pending %ld, generation %lld)",
+           reports(REPORT_MPO2, 0x71), (long)A->DisplayMpo3CompletionPending,
+           (long long)A->DisplayMpo3PendingGeneration);
+}
+
+/* W6: DxgkDdiControlInterrupt's refusal while poisoned is a254ea6f's: no count. */
+static void case_off_vsync_enable(void)
+{
+    fbegin("s8_off_vsync_enable_refused_uncounted");
+    poison(&setters[1]);
+    fake_owed(0, AGXW_FLIP_DROP_ENTRY_COOKIE, faddr(1), 0u);
+    M.irql = DISPATCH_LEVEL;
+    NTSTATUS e1 = AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE);
+    NTSTATUS e2 = AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2, TRUE);
+    M.irql = PASSIVE_LEVEL;
+    FCHECK(e1 == STATUS_DEVICE_NOT_READY && e2 == STATUS_DEVICE_NOT_READY &&
+           A->DisplayFlipDrops.VsyncEnableRefusedPoisoned == 0 && A->DisplayFlipDrops.VsyncEnableRefusedOwed == 0,
+           "the enable is refused DEVICE_NOT_READY while poisoned (%08x %08x) and neither ControlInterrupt counter "
+           "moves (%ld %ld): they sit behind the switch", (unsigned)e1, (unsigned)e2,
+           (long)A->DisplayFlipDrops.VsyncEnableRefusedPoisoned, (long)A->DisplayFlipDrops.VsyncEnableRefusedOwed);
+}
+
+/* W8: AgxwFlipDropsV1 is never written, and the adapter's record stays all zero. */
+static void case_off_record(void)
+{
+    fbegin("s9_off_record_never_written");
+    int zero_after_init = zero_bytes(&A->DisplayFlipDrops, sizeof(A->DisplayFlipDrops));
+    (void)flip(NULL, faddr(0), 0x04u);
+    A->DisplayFlipPublicationGate |= AGXW_DISPLAY_PUBLICATION_CLOSED;
+    (void)flip(falloc(0), faddr(0), 0x04u);
+    (void)mpo3(NULL, 0, 0x81u, FALSE, 0u);
+    A->DisplayFlipPublicationGate &= ~AGXW_DISPLAY_PUBLICATION_CLOSED;
+    poison(&setters[3]);
+    (void)flip(falloc(1), faddr(1), 0x04u);
+    vblanks(2);
+    NTSTATUS q = stop();
+    A->DisplayStarted = FALSE;
+    (void)flip(falloc(2), faddr(2), 0x04u);
+    M.irql = PASSIVE_LEVEL;
+    AgxwFinalizeDisplayFlip(A);
+    ULONG size = 9;
+    unsigned writes = 9;
+    const uint8_t *v = model_reg("AgxwFlipDropsV1", &size, &writes);
+    FCHECK(q == STATUS_SUCCESS && v == NULL && size == 0u && writes == 0u && zero_after_init &&
+           zero_bytes(&A->DisplayFlipDrops, sizeof(A->DisplayFlipDrops)) &&
+           zero_bytes(A->DisplayFlipDropQueue, sizeof(A->DisplayFlipDropQueue)) && A->DisplayFlipDropHead == 0 &&
+           A->DisplayFlipDropTail == 0 && A->DisplayFlipDropWriter == 0 && A->DisplayMpo3PendingGeneration == 0 &&
+           M.violations == 0u,
+           "after AddDevice, refusals of every kind at DIRQL, vblanks, the stop and RemoveDevice: no value "
+           "AgxwFlipDropsV1 in the driver key (%s), and the adapter's 80-byte record, queue and indices all zero "
+           "(record %s)", v == NULL ? "absent" : "WRITTEN",
+           zero_bytes(&A->DisplayFlipDrops, sizeof(A->DisplayFlipDrops)) ? "zero" : "NOT zero");
+}
+
+/* W11: 2a07aefb's re-read. The poison is set between AgxwQueueDisplayFlipWorker's
+ * entry test and its compare-exchange: as at a254ea6f:4095-4125 the worker is
+ * queued (its pass serves the removal first). */
+static void s10_poison_now(void)
+{
+    A->DisplayFlipPoisoned = 1;
+    A->DisplayFlipPoisonReason = AGXW_FLIP_POISON_OTHER;
+}
+static void case_off_worker_queue(void)
+{
+    fbegin("s10_off_worker_queue_is_a254ea6f");
+    A->DisplayApertureRemovalRequested = 1;           /* an UNMAP waits on the display */
+    hk_fired = 0; hk_addr = &A->DisplayFlipWorkQueued; hk_skip = 0; hk_fn = s10_poison_now;
+    AgxwQueueDisplayFlipWorker(A);
+    hk_fn = NULL;
+    FCHECK(hk_fired == 1 && A->DisplayFlipWorkItem.Queued == 1 && A->DisplayFlipWorkQueued == 1,
+           "a caller past the entry test when the poison is set queues the worker, as at a254ea6f; 2a07aefb's "
+           "re-read (which would cancel it, and with it the removal pass) is behind the switch (hook %d, queued %d, "
+           "WorkQueued %ld)", hk_fired, A->DisplayFlipWorkItem.Queued, (long)A->DisplayFlipWorkQueued);
+}
+
+/* W7: neither the drop lock nor a latch clear is taken at AddDevice, the DDIs,
+ * the stop or RemoveDevice (the start's clear, Display.c OpenPublication, is
+ * not in this program: read). */
+static unsigned s11_tries;
+static void s11_count(void) { s11_tries++; hk_fn = s11_count; }
+static void case_off_no_lock(void)
+{
+    fbegin("s11_off_drop_lock_and_clears_not_taken");
+    A->DisplayFlipDropHead = 3;
+    A->DisplayFlipDropTail = 3;
+    fake_owed(1, AGXW_FLIP_DROP_ENTRY_COOKIE, faddr(1), 0u);
+    fake_owed(1, AGXW_FLIP_DROP_ENTRY_COOKIE, faddr(2), 0u);
+    s11_tries = 0u;
+    hk_fired = 0; hk_addr = &A->DisplayFlipDropWriter; hk_skip = 0; hk_fn = s11_count;
+    M.irql = PASSIVE_LEVEL;
+    AgxwInitializeDisplayFlip(A);                      /* AddDevice again: the queue is not reset */
+    A->DisplayStarted = TRUE; A->Started = TRUE; A->DisplayVsyncEnabled = 1;
+    (void)flip(NULL, faddr(0), 0x04u);
+    poison(&setters[0]);
+    (void)flip(falloc(0), faddr(0), 0x04u);
+    (void)mpo3(NULL, 0, 0x91u, FALSE, 0u);
+    NTSTATUS q = stop();
+    M.irql = PASSIVE_LEVEL;
+    AgxwFinalizeDisplayFlip(A);
+    hk_fn = NULL;
+    FCHECK(q == STATUS_SUCCESS && s11_tries == 0u && A->DisplayFlipDropHead == 3 && A->DisplayFlipDropTail == 5 &&
+           A->DisplayFlipDrops.ClearedAtStop == 0 && A->DisplayFlipDrops.Queued == 0,
+           "no compare-exchange on the drop lock (%u) and no clear: two entries put in the queue by hand stay "
+           "(head %ld, tail %ld, cleared %ld) through AddDevice, refusals, the stop and RemoveDevice", s11_tries,
+           (long)A->DisplayFlipDropHead, (long)A->DisplayFlipDropTail, (long)A->DisplayFlipDrops.ClearedAtStop);
+}
+
+/* D1 (the coordinator's first case): the J813's mode is DIRECT_V3. A cached
+ * surface of a former primary holds four APERTURE pages of the ledger, a
+ * snapshot slot is mapped beside it; the real stop retires both. An UNMAP of
+ * the primary's range then finds no display hold: it goes through at once,
+ * with no removal requested and no wait (Paging.c:3574-3579). */
+static PAGXW_DISPLAY_SCANOUT_SURFACE d1_surface(unsigned n, HANDLE allocation, SIZE_T first, BOOLEAN snapshot)
+{
+    PAGXW_DISPLAY_SCANOUT_SURFACE s = &A->DisplayScanoutSurfaces[n];
+    s->InUse = TRUE;
+    s->Allocation = allocation;
+    s->Handle = (APPLE_DISPLAY_SCANOUT_HANDLE)(uintptr_t)(0x100u + n);
+    s->PhysicalReferences = calloc(4, sizeof(*s->PhysicalReferences));
+    s->PhysicalPages = calloc(4, sizeof(*s->PhysicalPages));
+    s->PhysicalReferenceCapacity = 4u;
+    s->PhysicalReferenceCount = 4u;
+    for (unsigned k = 0; k < 4u; k++) {
+        s->PhysicalReferences[k].AperturePage = first + k;
+        s->PhysicalReferences[k].Retained = 1u;
+        s->PhysicalReferences[k].Fallback = snapshot ? AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT
+                                                     : AGXW_DISPLAY_REFERENCE_APERTURE;
+        s->PhysicalReferences[k].Record = snapshot ? (PVOID)(uintptr_t)1u : NULL;
+        if (!snapshot) M.hold[first + k]++;
+    }
+    if (allocation != NULL) fa_of(allocation)->refs++;   /* the surface's own allocation reference */
+    return s;
+}
+static unsigned hold_total(void)
+{
+    unsigned n = 0u;
+    for (unsigned p = 0; p < 32768u; p++) n += M.hold[p];
+    return n;
+}
+static void d1_setup(void)
+{
+    A->DisplayScanoutMode = AGXW_DISPLAY_SCANOUT_DIRECT_V3;
+    A->DisplayScanoutCallbackRegistered = 1;
+    A->DisplayScanoutInterfaceReferenced = 1;
+    (void)d1_surface(0, falloc(0), 20000, FALSE);
+    (void)d1_surface(1, NULL, 20000, TRUE);
+}
+static void case_d1_stop_retires(void)
+{
+    fbegin("q1_stop_retires_former_primary_unmap_no_wait");
+    d1_setup();
+    M.dcp_unmap_ok = 1;
+    int before = model_unmap_would_wait(20000, 4);
+    NTSTATUS q = stop();
+    int after = model_unmap_would_wait(20000, 4);
+    FCHECK(before == 1 && q == STATUS_SUCCESS && after == 0 && hold_total() == 0u &&
+           strcmp(M.dcp_log, "U0R0U1R1") == 0 && FA[0].refs == 0 && !A->DisplayScanoutSurfaces[0].InUse &&
+           !A->DisplayScanoutSurfaces[1].InUse && A->DisplayScanoutMode == AGXW_DISPLAY_SCANOUT_OFFLINE &&
+           A->DisplayApertureRemovalRequested == 0 && A->DisplayFlipPoisoned == 1,
+           "DIRECT_V3: before the stop an UNMAP of the primary's range would wait on the display (%d); the stop "
+           "returns %08x having removed each surface from the DART before releasing its pages (%s), every ledger "
+           "hold ended (%u left) and the allocation reference dropped; after it the same UNMAP finds no hold: "
+           "success, no wait, no removal requested (%d)", before, (unsigned)q, M.dcp_log, hold_total(), after);
+    /* D1c, read: a stop that fails after the poison (here UnmapScanout) leaves
+     * the hold, and a removal request then starts no worker. Fail closed:
+     * StopDevice returns the error. Not changed by this item. */
+    fbegin("q1_stop_retires_former_primary_unmap_no_wait");
+    d1_setup();
+    M.dcp_unmap_ok = 0;
+    NTSTATUS qf = stop();
+    int held = model_unmap_would_wait(20000, 4);
+    AgxwDisplayRequestApertureRemoval(A);
+    printf("INFO FLIPS-OFF D1c: a stop failing at UnmapScanout returns %08x with the hold left (%d); a removal "
+           "request then queues no worker (queued %d, WorkQueued %ld): the poisoned queue never serves it\n",
+           (unsigned)qf, held, A->DisplayFlipWorkItem.Queued, (long)A->DisplayFlipWorkQueued);
+    for (unsigned n = 0; n < 2u; n++) {
+        free(A->DisplayScanoutSurfaces[n].PhysicalReferences);
+        free(A->DisplayScanoutSurfaces[n].PhysicalPages);
+        A->DisplayScanoutSurfaces[n].PhysicalReferences = NULL;
+        A->DisplayScanoutSurfaces[n].PhysicalPages = NULL;
+    }
+}
+
+/* ---- the fresh reader's r2, r3, r4 (its reviewer-cases.c, unchanged but
+ * for the rule): red with the switch on until D2, D4, D3 are fixed on the
+ * boot 2 track. ---- */
+
+/* R2 (Q5, F37): the drain of a newer flip to the SAME address lands between
+ * Apply's completed-generation read and its compare-exchange (A, B dropped, A). */
+static void r2_drain(void)
+{
+    A->DisplayFlipCompletedGeneration = 2;
+    A->DisplayFlipDisplayedAddress = faddr(0);
+    A->DisplayFlipDisplayedAddressValid = 1;
+}
+static void case_r2_apply_aba(void)
+{
+    fbegin("r2_apply_aba_same_address");
+    NTSTATUS a1 = flip(falloc(0), faddr(0), 0x04u); /* gen 1, address A */
+    complete_slot(0);                               /* displayed A, completed 1 */
+    A->DisplayFlipPublicationGate |= AGXW_DISPLAY_PUBLICATION_CLOSED;
+    NTSTATUS b = flip(falloc(1), faddr(1), 0x04u);  /* dropped B, position 1 */
+    A->DisplayFlipPublicationGate &= ~AGXW_DISPLAY_PUBLICATION_CLOSED;
+    NTSTATUS a2 = flip(falloc(0), faddr(0), 0x04u); /* gen 2, address A again */
+    hk_fired = 0; hk_addr = &A->DisplayFlipDisplayedAddress; hk_skip = 1; hk_fn = r2_drain;
+    vblank();                                       /* reports B; Apply races the drain of gen 2 */
+    hk_fn = NULL;
+    unsigned before = M.report_n;
+    vblank();
+    int64_t next = M.report_n > before ? M.report[before].value : -1;
+    FCHECK(a1 == 0 && b == 0 && a2 == 0 && hk_fired == 1 && A->DisplayFlipCompletedGeneration == 2 &&
+               A->DisplayFlipDisplayedAddress == faddr(0) && next == faddr(0),
+           "gen 2 (address A=%llx) completed after the drop B=%llx was reported: effective scan address %llx, "
+           "next vblank reports %llx (hook fired %d)",
+           (unsigned long long)faddr(0), (unsigned long long)faddr(1),
+           (unsigned long long)A->DisplayFlipDisplayedAddress, (unsigned long long)next, hk_fired);
+}
+
+/* R3 (Q6, F16/F24/F36): poisoned; Publishable reads "no MPO3 pending", then the
+ * in-flight pass completes the OLDER MPO3 flip (its direct notify fails: the
+ * try-mutex is busy), pends it and ends, then Publishable reads WorkQueued 0. */
+static void r3_pass_completes_older(void)
+{
+    M.synchronize_fails = 1;
+    complete_slot_mpo(0);
+    M.synchronize_fails = 0;
+    A->DisplayFlipWorkQueued = 0;
+}
+static void case_r3_publishable_toctou(void)
+{
+    fbegin("r3_publishable_toctou_poisoned");
+    NTSTATUS x = mpo3(falloc(0), faddr(0), 0x50u, TRUE, 0u); /* gen 1, slot 0 */
+    A->DisplayFlipWorkQueued = 1;                             /* a pass in flight */
+    A->DisplayFlipPoisoned = 1;                               /* 3915: publication open */
+    NTSTATUS y = mpo3(falloc(1), faddr(1), 0x51u, TRUE, 0u); /* dropped, position 1 */
+    hk_fired = 0; hk_addr = &A->DisplayFlipWorkQueued; hk_skip = 0; hk_fn = r3_pass_completes_older;
+    vblanks(3);
+    hk_fn = NULL;
+    uint64_t seq[8] = {0};
+    unsigned n = mpo2_sequence(seq, 8);
+    FCHECK(x == 0 && y == 0 && hk_fired == 1 && n == 2u && seq[0] == 0x50u && seq[1] == 0x51u,
+           "older 0x50 must go out before the drop's 0x51: sequence %llx, %llx (%u reported, hook fired %d)",
+           (unsigned long long)seq[0], (unsigned long long)seq[1], n, hk_fired);
+}
+
+/* R4 (Q5, F34): an owed drop (publication closed, position 0); a newer MPO3
+ * completion is pended behind it; then a poison while a pass is in flight. */
+static void case_r4_pending_bypasses_owed_drop(void)
+{
+    fbegin("r4_newer_pending_mpo3_bypasses_owed_drop");
+    A->DisplayFlipPublicationGate |= AGXW_DISPLAY_PUBLICATION_CLOSED;
+    NTSTATUS b = mpo3(falloc(0), faddr(0), 0x60u, TRUE, 0u); /* dropped, position 0 */
+    A->DisplayFlipPublicationGate &= ~AGXW_DISPLAY_PUBLICATION_CLOSED;
+    NTSTATUS c = mpo3(falloc(1), faddr(1), 0x61u, TRUE, 0u); /* gen 1, slot 0 */
+    complete_slot_mpo(0);                                     /* pended behind 0x60 (F34) */
+    LONG pended = A->DisplayMpo3CompletionPending;
+    A->DisplayFlipPoisoned = 1;                               /* 3915: publication open */
+    A->DisplayFlipWorkQueued = 1;                             /* a pass still in flight */
+    vblank();
+    A->DisplayFlipWorkQueued = 0;                             /* the pass ends */
+    vblanks(3);
+    uint64_t seq[8] = {0};
+    unsigned n = mpo2_sequence(seq, 8);
+    FCHECK(b == 0 && c == 0 && pended == 1 && n == 2u && seq[0] == 0x60u && seq[1] == 0x61u,
+           "the owed 0x60 must go out before the newer 0x61: sequence %llx, %llx (%u reported)",
+           (unsigned long long)seq[0], (unsigned long long)seq[1], n);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    printf("INFO FLIPS drop helpers in this tree: %d\n", HARNESS_FLIP_DROP_HELPERS);
+    printf("INFO FLIPS drop helpers in this tree: %d; switch header %s; this build: switch %s\n",
+           HARNESS_FLIP_DROP_HELPERS, HARNESS_SWITCH_HEADER ? "present" : "absent",
+           AGXW_FLIP_DROPS_ENABLED ? "ON (the boot 2 track)" : "OFF (boot 178, the package's default)");
+#if AGXW_FLIP_DROPS_ENABLED
+    frule = "FLIPS";
     case_ordinary();
     case_after_quiesce();
     for (unsigned i = 0; i < sizeof(setters) / sizeof(setters[0]); i++)
@@ -926,6 +1390,25 @@ int main(void)
     case_mpo3_plane_off();
     case_older_present_pending();
     case_older_mpo3_pending();
+    frule = "FLIPS-B2";
+    case_r2_apply_aba();
+    case_r3_publishable_toctou();
+    case_r4_pending_bypasses_owed_drop();
+#else
+    frule = "FLIPS-OFF";
+    case_off_null_allocation();
+    case_off_display_stopped();
+    case_off_publication_closed();
+    case_off_poisoned();
+    case_off_no_slot();
+    case_off_vsync_gate();
+    case_off_mpo3_latch();
+    case_off_vsync_enable();
+    case_off_record();
+    case_off_worker_queue();
+    case_off_no_lock();
+    case_d1_stop_retires();
+#endif
     printf("FLIPS END failures=%u\n", ffails);
     return 0;
 }
