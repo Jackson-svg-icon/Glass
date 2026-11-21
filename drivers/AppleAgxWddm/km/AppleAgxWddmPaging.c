@@ -2891,6 +2891,19 @@ static BOOLEAN AgxwMappingIsAllocationLocked(
     return FALSE;
 }
 
+/* Part 8 (P2): the live allocation a ledger entry belongs to, for the
+ * owner checks a request asks of it (busy, CPU users): its handle, while
+ * that handle names the allocation the entry was made for (the stamp), and
+ * NULL for an allocationless entry or a dead allocation's, whose handle may
+ * name a new allocation at a recycled address. */
+static HANDLE AgxwMappingLiveOwnerLocked(PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping)
+{
+    if (Mapping->Allocation == NULL || Mapping->AllocationStamp == 0u ||
+        AgxwAllocationStampLocked(Adapter, Mapping->Allocation) != Mapping->AllocationStamp)
+        return NULL;
+    return Mapping->Allocation;
+}
+
 static void AgxwApertureLedgerRead(void *Context, uint32_t Index,
                                    struct agxw_aperture_entry *Out)
 {
@@ -3437,6 +3450,8 @@ static NTSTATUS AgxwUnmapApertureSegment(
     const SIZE_T pages = Args->UnmapApertureSegment.NumberOfPages;
     const uint64_t dummy =
         (uint64_t)Args->UnmapApertureSegment.DummyPage.QuadPart;
+    HANDLE unmap_device;
+    HANDLE unmap_allocation;
     PAGXW_APERTURE_MAPPING mapping = NULL;
     PAGXW_PAGE_TABLE_TRANSACTION table_transaction = NULL;
     struct agxw_aperture_ledger_ops ledger;
@@ -3448,18 +3463,61 @@ static NTSTATUS AgxwUnmapApertureSegment(
 
     /* Details describe this call only (0: AGXW_UPDATE_DETAIL_NONE). */
     (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 0);
+    /* The malformed-range refusals stay (class 1). */
     if (Args->UnmapApertureSegment.SegmentId != AGXW_SEGMENT_APERTURE ||
         Adapter->AperturePagePfns == NULL ||
         !AgxwApertureRangeValid(Adapter, offset, pages) ||
         Args->UnmapApertureSegment.DummyPage.QuadPart < 0 ||
         (dummy & (PAGE_SIZE - 1u)) != 0u ||
-        dummy >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
-        !AgxwPagingOwnersValidLocked(
-            Adapter, Args->UnmapApertureSegment.hDevice,
-            Args->UnmapApertureSegment.hAllocation)) {
+        dummy >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
         return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_ARGUMENT,
                                   STATUS_INVALID_PARAMETER, offset, pages,
                                   Args->UnmapApertureSegment.hAllocation, NULL);
+    }
+    /* Part 8 (the coordinator's ruling on P2): "An UNMAP is governed by its
+     * range. It is never refused for the device or allocation handle it
+     * names." A device handle that does not resolve, an allocation handle
+     * that does not (a destroyed allocation's: freed memory), or one that is
+     * not the allocation of every live entry in the range (NULL over an
+     * allocation's entries, another allocation's handle) is counted
+     * (PagingUnmapHandleMismatches) and journalled (rule C detail 37), and
+     * the range is unmapped as for any UNMAP. Nothing below asks the
+     * UNMAP's own handles anything; the dummy records only handles that
+     * resolve. Microsoft's page gives NULL only for a DMA buffer
+     * (hAllocation) and the primary (hDevice). */
+    {
+        const uint64_t stamp = AgxwAllocationStampLocked(Adapter, Args->UnmapApertureSegment.hAllocation);
+        const BOOLEAN device_resolves =
+            AgxwPagingOwnersValidLocked(Adapter, Args->UnmapApertureSegment.hDevice, NULL);
+        const BOOLEAN allocation_resolves =
+            Args->UnmapApertureSegment.hAllocation == NULL || stamp != 0u;
+        BOOLEAN entries_match = TRUE;
+        LONG count;
+
+        for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
+            mapping = &Adapter->ApertureMappings[index];
+            if (mapping->InUse && !mapping->Dummy &&
+                AgxwApertureRangesOverlap(offset, pages, mapping->OffsetInPages, mapping->NumberOfPages) &&
+                mapping->AllocationStamp != stamp)
+                entries_match = FALSE;
+        }
+        unmap_device = device_resolves ? Args->UnmapApertureSegment.hDevice : NULL;
+        unmap_allocation = allocation_resolves ? Args->UnmapApertureSegment.hAllocation : NULL;
+        if (!device_resolves || !allocation_resolves || !entries_match) {
+            count = InterlockedIncrement(&Adapter->PagingUnmapHandleMismatches);
+            if (count <= 16 || (count & (count - 1)) == 0)
+                AgxwG17RenderJournal(
+                    Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
+                    agxw_g17_ddi_drop_where(
+                        (uint32_t)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, 0u,
+                        (device_resolves ? 0u : 1u) | (allocation_resolves ? 0u : 2u) | (entries_match ? 0u : 4u),
+                        AGXW_RULE_C_DETAIL_UNMAP_HANDLE_MISMATCH, 0u),
+                    agxw_g17_ddi_drop_detail((uint64_t)offset << PAGE_SHIFT, (uint32_t)pages, 0u,
+                                             Args->UnmapApertureSegment.hAllocation != NULL, 0, 0));
+            (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
+                                AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
+            (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
+        }
     }
 
     /* The interval decision and the ledger change live in core/agxw_paging.c
@@ -3504,8 +3562,10 @@ static NTSTATUS AgxwUnmapApertureSegment(
                 mapping->NumberOfPages)) {
             continue;
         }
+        /* P2: the entry's live allocation, never a new one at a dead
+         * entry's recycled handle. */
         status = AgxwApertureOwnerReadyLocked(
-            Adapter, mapping->Allocation, OwnerForced, &detail,
+            Adapter, AgxwMappingLiveOwnerLocked(Adapter, mapping), OwnerForced, &detail,
             AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY);
         if (!NT_SUCCESS(status))
             return AgxwApertureRefuse(Adapter, detail, status,
@@ -3542,8 +3602,8 @@ static NTSTATUS AgxwUnmapApertureSegment(
     mapping->OffsetInPages = offset;
     mapping->NumberOfPages = pages;
     mapping->DummyPage = Args->UnmapApertureSegment.DummyPage;
-    mapping->Device = Args->UnmapApertureSegment.hDevice;
-    mapping->Allocation = Args->UnmapApertureSegment.hAllocation;
+    mapping->Device = unmap_device;
+    mapping->Allocation = unmap_allocation;
     mapping->InUse = TRUE;
     mapping->Dummy = TRUE;
     /* Rule A: every check has passed and nothing below can fail; the PFN
@@ -3619,7 +3679,7 @@ static BOOLEAN AgxwApertureCpuUsersRemainLocked(
         if (mapping->InUse && !mapping->Dummy &&
             AgxwApertureRangesOverlap(offset, pages, mapping->OffsetInPages,
                                       mapping->NumberOfPages) &&
-            AgxwStandardBackingCpuUserLocked(Adapter, mapping->Allocation))
+            AgxwStandardBackingCpuUserLocked(Adapter, AgxwMappingLiveOwnerLocked(Adapter, mapping)))
             return TRUE;
     }
     return FALSE;
