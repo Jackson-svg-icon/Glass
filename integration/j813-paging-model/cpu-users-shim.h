@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * The second program of the paging model: the kernel CPU users of an
+ * aperture allocation's pages (class B), the REAL code of
+ * km/AppleAgxWddmMemory.c copied by run.py into gen-cpu-users.c. The
+ * allocation and its fallback records carry only the members that code reads,
+ * by their kernel names. Part 3, step 4 (detail 217's condition b).
+ */
+#include "shim.h"
+#include "agxw_cdd_copy.h"
+#include "agxw_dma_copy.h"
+
+typedef struct { LONG left, top, right, bottom; } RECT;
+typedef enum { D3DDDIFMT_A8R8G8B8 = 21, D3DDDIFMT_X8R8G8B8 = 22 } D3DDDIFORMAT;
+typedef enum { MmNonCached = 0, MmCached = 1, MmWriteCombined = 2 } MEMORY_CACHING_TYPE;
+
+typedef struct _AGXW_ALLOCATION AGXW_ALLOCATION, *PAGXW_ALLOCATION;
+typedef struct _AGXW_KERNEL_ALLOCATION {
+    PMDL Mdl; PVOID CpuAddress; uint64_t *PhysicalPages; SIZE_T PageCount, Size; MEMORY_CACHING_TYPE CacheType;
+} AGXW_KERNEL_ALLOCATION;
+typedef struct _AGXW_SHADOW_LOOKUP_ENTRY {
+    PAGXW_ALLOCATION Allocation; SIZE_T PageIndex; uint64_t PhysicalAddress, Generation; PVOID Record;
+    struct _AGXW_SHADOW_LOOKUP_ENTRY *Next;
+} AGXW_SHADOW_LOOKUP_ENTRY;
+typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
+    ULONG State; PAGXW_ALLOCATION Allocation; SIZE_T PageIndex; AGXW_KERNEL_ALLOCATION Backing;
+    struct ntasi_agx_bo_shadow_page Page; AGXW_SHADOW_LOOKUP_ENTRY Lookup; volatile LONG DisplayReferenceCount;
+} AGXW_ALLOCATION_FALLBACK_RECORD, *PAGXW_ALLOCATION_FALLBACK_RECORD;
+struct _AGXW_ALLOCATION {
+    ULONG Magic;
+    PAGXW_ADAPTER Adapter;
+    struct agxw_allocation_plan Plan;
+    SIZE_T ShadowPageCount;
+    PAGXW_ALLOCATION_FALLBACK_RECORD FallbackRecords;
+    UINT Width, Height;
+    D3DDDIFORMAT Format;
+    PVOID ContentDonor;
+    BOOLEAN DirectScanout, StandardGpuActive, PrimaryCpuWriteActive, PrimaryCpuWriteFailed,
+        PrimaryCpuWriteCompleted;
+    volatile LONG BackingRevoked, DestroyPending, SubmissionReferenceCount, ReadMappingReferenceCount,
+        DisplayReferenceCount, PrimaryWriteReferenceCount, QuarantinedWriteRefs, GpuWriteCompletedCount;
+};
+typedef struct _AGXW_DISPLAY_ALLOCATION_VIEW {
+    HANDLE Allocation; uint64_t Size; UINT Width, Height; D3DDDIFORMAT Format; ULONG ShadowPageCount;
+} AGXW_DISPLAY_ALLOCATION_VIEW, *PAGXW_DISPLAY_ALLOCATION_VIEW;
+struct agxw_aperture_resolve_diag;
+#define AGXW_ALLOCATION_MAGIC 0x414c5847u
+#define AGXW_CDD_PRESENT_MAX_RECTS 64u

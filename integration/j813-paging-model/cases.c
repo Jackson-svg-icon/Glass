@@ -442,6 +442,24 @@ static void c_unmap_cpu_writer(void)
           "a CPU writer that ignores the mark: when the bound runs out the unmap fails (a system stop, fatal by "
           "design) naming the holder, and the pages are not given back (0x%08x, detail %ld, still mapped %d)",
           s2, (long)A.PagingFailureDetail, win_pfn[192] != 0);
+
+    /* C38: our CPU user is waited for one poll (our own critical sections),
+     * not the GPU's 11 s, with the GPU owner idle and with it busy. */
+    for (int gpu = 0; gpu < 2; gpu++) {
+        begin("C", "c6e_unmap_cpu_user_bound");
+        model_add_allocation(x);
+        s1 = vidmm_map(&dev, x, 192, 16, 0, NULL);
+        i = model_allocation_index(x);
+        model.cpu_user[i] = TRUE;
+        model.cpu_honours[i] = FALSE;            /* a writer that ignores the mark */
+        model.busy[i] = gpu ? TRUE : FALSE;      /* and the GPU, busy or not */
+        s2 = vidmm_unmap(&dev, x, 192, 16);
+        CHECK(s1 == 0 && !NT_SUCCESS(s2) && A.PagingFailureDetail == 217 && model.time <= 20u * 10000u &&
+              A.PagingPoisoned == 0,
+              "a CPU user still flagged after one poll ends the wait at once (detail 217), the GPU %s: our own "
+              "critical sections bound it, not the GPU's 11 s (0x%08x, detail %ld, waited %llu ms)",
+              gpu ? "busy" : "idle", s2, (long)A.PagingFailureDetail, (unsigned long long)(model.time / 10000u));
+    }
 }
 
 /* The display's release of its references to [first, first + pages) (the

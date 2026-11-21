@@ -1,0 +1,72 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * What the CPU users of km/AppleAgxWddmMemory.c reach in other functions:
+ * the row writers (they count what they write; a case may set the revoked
+ * mark after so many rows, as an unmap's revoke between rows would), the
+ * aperture readiness, the display reference. Included before the copied
+ * functions.
+ */
+static struct {
+    unsigned rows;                  /* rows (or linear copies) the writers wrote */
+    unsigned revoke_after;          /* set the destination's mark after this many rows (0: never) */
+    PAGXW_ALLOCATION revoke_target;
+    unsigned references;            /* display references taken */
+} um;
+
+static void um_row(void)
+{
+    um.rows++;
+    if (um.revoke_after != 0u && um.rows == um.revoke_after && um.revoke_target != NULL)
+        um.revoke_target->BackingRevoked = 1;
+}
+static AGXW_ALLOCATION *AgxwAllocationFromDriverHandle(HANDLE AllocationHandle, PAGXW_ADAPTER Adapter)
+{
+    AGXW_ALLOCATION *a = (AGXW_ALLOCATION *)AllocationHandle;
+    return a != NULL && a->Magic == AGXW_ALLOCATION_MAGIC && a->Adapter == Adapter ? a : NULL;
+}
+static NTSTATUS AgxwCddAllocationReadyLocked(PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
+    BOOLEAN RequirePrimary, uint64_t *ApertureOffset, NTSTATUS *ResolverStatus,
+    struct agxw_aperture_resolve_diag *Diag)
+{
+    (void)Adapter; (void)RequirePrimary; (void)Diag;
+    if (ApertureOffset != NULL) *ApertureOffset = (uint64_t)(uintptr_t)Allocation & 0xfff0000u;
+    if (ResolverStatus != NULL) *ResolverStatus = STATUS_SUCCESS;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS AgxwCddFillRowLocked(PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Destination,
+    uint64_t DestinationApertureOffset, uint64_t DestinationOffset, SIZE_T PixelCount, UINT Color)
+{
+    (void)Adapter; (void)Destination; (void)DestinationApertureOffset; (void)DestinationOffset;
+    (void)PixelCount; (void)Color;
+    um_row();
+    return STATUS_SUCCESS;
+}
+static NTSTATUS AgxwCddCopyRowLocked(PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Source,
+    uint64_t SourceApertureOffset, uint64_t SourceOffset, const AGXW_ALLOCATION *Destination,
+    uint64_t DestinationApertureOffset, uint64_t DestinationOffset, SIZE_T ByteCount)
+{
+    (void)Adapter; (void)Source; (void)SourceApertureOffset; (void)SourceOffset; (void)Destination;
+    (void)DestinationApertureOffset; (void)DestinationOffset; (void)ByteCount;
+    um_row();
+    return STATUS_SUCCESS;
+}
+static NTSTATUS AgxwCddCopyLinearApertureLocked(PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Source,
+    uint64_t SourceApertureOffset, const AGXW_ALLOCATION *Destination, uint64_t DestinationApertureOffset,
+    SIZE_T ByteCount)
+{
+    (void)Adapter; (void)Source; (void)SourceApertureOffset; (void)Destination;
+    (void)DestinationApertureOffset; (void)ByteCount;
+    um_row();
+    return STATUS_SUCCESS;
+}
+BOOLEAN AgxwReferenceDisplayAllocation(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
+                                       PAGXW_DISPLAY_ALLOCATION_VIEW View)
+{
+    (void)Adapter;
+    um.references++;
+    View->Allocation = AllocationHandle;
+    return TRUE;
+}
+BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter)
+{ (void)Adapter; return agxw_profile_lookup(AGXW_PROFILE_J813); }

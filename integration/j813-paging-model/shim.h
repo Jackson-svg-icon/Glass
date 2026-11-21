@@ -65,6 +65,8 @@ typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 #define STATUS_DATA_ERROR ((NTSTATUS)0xC000003EL)
 #define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035L)
 #define STATUS_INVALID_ADDRESS ((NTSTATUS)0xC0000141L)
+#define STATUS_CANCELLED ((NTSTATUS)0xC0000120L)
+#define STATUS_DEVICE_DATA_ERROR ((NTSTATUS)0xC000009CL)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3L)
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
@@ -241,7 +243,7 @@ typedef struct _AGXW_DEVICE {
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 struct _AGXW_ADAPTER {
-    BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted;
+    BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted, G17PrimaryWriteContract;
     struct agxw_start_policy StartPolicy;
     struct agxw_hardware_state HardwareState;
     void *Uat;
