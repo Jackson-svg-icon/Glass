@@ -1373,11 +1373,17 @@ static VOID AgxwApertureFramesMarkLocked(
  * tables and stale entries of a recycled page therefore never enter a twin.
  * Without the scratch (the adapter not started) nothing is kept. DeviceLock
  * held; the scratch is the revoke's (both run under DeviceLock). */
-static ULONG AgxwPageTableTwinBuildLocked(
-    PAGXW_ADAPTER Adapter, volatile LONG64 *Twin,
-    const AGXW_PAGE_TABLE_TWIN_SOURCE *Source, HANDLE OwnerProcess)
+/* The resolver of the one construction path (A13), on Entries[0, Count) of
+ * a table of level Level owned by OwnerProcess: each valid entry is kept
+ * only if the UPDATE path could give it now; the rest are written invalid.
+ * Its rules are the ones stated above. Used by the builder and by
+ * COPY_PAGE_TABLE_ENTRIES (part 4). Returns the entries written invalid.
+ * DeviceLock held. */
+static ULONG AgxwTwinEntriesResolveLocked(
+    PAGXW_ADAPTER Adapter, volatile LONG64 *Twin, ULONG Count, UINT Level,
+    HANDLE OwnerProcess)
 {
-    const ULONG entries = (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t));
+    const ULONG entries = Count;
     uint64_t *frames = Adapter->ApertureRevokeFrames;
     uint64_t dma_twin = 0u;
     BOOLEAN has_dma_twin = FALSE;
@@ -1386,15 +1392,16 @@ static ULONG AgxwPageTableTwinBuildLocked(
     ULONG index;
 
     for (index = 0u; index < entries; index++) {
-        uint64_t value = (uint64_t)Source->Entries[index];
+        uint64_t value = (uint64_t)Twin[index];
 
-        Twin[index] = (value & NTASI_AGX_UAT_PTE_VALID) != 0u ? (LONG64)value : 0;
-        if ((value & NTASI_AGX_UAT_PTE_VALID) != 0u && frames != NULL)
+        if ((value & NTASI_AGX_UAT_PTE_VALID) == 0u)
+            Twin[index] = 0;
+        else if (frames != NULL)
             frames[count++] = AgxwUatEntryFrame(value);
     }
     if (frames != NULL && count != 0u) {
         count = AgxwFramesSortUnique(frames, count);
-        if (Source->Level == 0u) {
+        if (Level == 0u) {
             AgxwApertureFramesMarkLocked(Adapter, frames, count);
             has_dma_twin = OwnerProcess != NULL &&
                            AgxwProcessPagingDmaTwinLocked(Adapter, OwnerProcess, &dma_twin) &&
@@ -1430,11 +1437,11 @@ static ULONG AgxwPageTableTwinBuildLocked(
         if (at >= 0 && (frames[at] & AGXW_TWIN_BUILD_ALL_PARTS) == AGXW_TWIN_BUILD_ALL_PARTS &&
             (frames[at] & AGXW_TWIN_BUILD_REVOKING) == 0u)
             keep = TRUE;
-        else if (Source->Level == 0u && has_dma_twin &&
+        else if (Level == 0u && has_dma_twin &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) >= dma_twin &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) - dma_twin < (uint64_t)AGXW_WDDM_LARGE_PAGE_SIZE)
             keep = TRUE;
-        else if (Source->Level == 0u && !AgxwUsesG17Backend(Adapter) &&
+        else if (Level == 0u && !AgxwUsesG17Backend(Adapter) &&
                  Adapter->BackingPoolPartition.vidmm_local_size != 0u &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) >= Adapter->BackingPoolPartition.vidmm_local_base &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) - Adapter->BackingPoolPartition.vidmm_local_base <
@@ -1446,6 +1453,21 @@ static ULONG AgxwPageTableTwinBuildLocked(
         }
     }
     return invalidated;
+}
+
+static ULONG AgxwPageTableTwinBuildLocked(
+    PAGXW_ADAPTER Adapter, volatile LONG64 *Twin,
+    const AGXW_PAGE_TABLE_TWIN_SOURCE *Source, HANDLE OwnerProcess)
+{
+    const ULONG entries = (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t));
+    ULONG index;
+
+    for (index = 0u; index < entries; index++) {
+        uint64_t value = (uint64_t)Source->Entries[index];
+
+        Twin[index] = (value & NTASI_AGX_UAT_PTE_VALID) != 0u ? (LONG64)value : 0;
+    }
+    return AgxwTwinEntriesResolveLocked(Adapter, Twin, entries, Source->Level, OwnerProcess);
 }
 
 static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
@@ -5437,6 +5459,18 @@ static NTSTATUS AgxwUpdatePageTable(
         AgxwNoteEncodedGroupsLocked(
             Adapter, Update, encoded_direct, encoded_shadowed,
             first_shadow_index);
+    /* Part 4: the table's level and index unit, for COPY_PAGE_TABLE_ENTRIES. */
+    {
+        UCHAR unit = Update->PageTableLevel != 0u ? 3u : (use64k ? 2u : 1u);
+
+        if (table_shadow->TableUnit == 0u) {
+            table_shadow->TableLevel = (UCHAR)Update->PageTableLevel;
+            table_shadow->TableUnit = unit;
+        } else if (table_shadow->TableLevel != (UCHAR)Update->PageTableLevel ||
+                   table_shadow->TableUnit != unit) {
+            table_shadow->TableUnit = 0xffu;
+        }
+    }
     if (root_process != NULL) {
         AgxwPageTableRootCommitLocked(
             Adapter, root_process,
@@ -6072,6 +6106,164 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         }
         if (!NT_SUCCESS(status))
             return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ---- Part 4, step 2: COPY_PAGE_TABLE_ENTRIES, defensively ---------------
+ * Microsoft's documentation does not say when it is issued ("This operation
+ * is called to copy page table entries from one location to another.
+ * Available starting with WDDM 2.0."). Each range's source and destination
+ * page tables are named by GPU virtual address (DXGK_BUILDPAGINGBUFFER_
+ * COPY_RANGE, d3dkmddi.h 4676-4683): each is walked through the paging
+ * process's own tables to the page-table page, whose twin is found by that
+ * canonical page. The entries are never copied as raw bits: they are read
+ * once from the source twin and re-resolved by the one construction path's
+ * resolver (AgxwTwinEntriesResolveLocked), which writes invalid and counts
+ * what the UPDATE path would not give. A range that names no twin of ours,
+ * or whose geometry is not known and equal on both sides, writes nothing and
+ * is counted and journalled. Windows gets success (R0). DeviceLock held. */
+static PAGXW_PAGE_TABLE_SHADOW AgxwCopyRangeTwinLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_TWIN_READER Reader, uint64_t Root,
+    uint64_t PageTableVa, uint8_t Permissions)
+{
+    PAGXW_PAGE_TABLE_SHADOW twin = NULL;
+    uint64_t frame;
+
+    if (PageTableVa == 0u ||
+        !AgxwVirtualPageFrameLocked(
+            Adapter, Reader, Root,
+            PageTableVa & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u), Permissions,
+            &frame))
+        return NULL;
+    if (!AgxwFindPageTableShadowByCanonicalPhysicalLocked(
+            Adapter,
+            (frame << NTASI_AGX_UAT_PAGE_BITS) +
+                (PageTableVa & (NTASI_AGX_UAT_PAGE_SIZE - 1u)),
+            NULL, &twin) ||
+        twin == NULL || !twin->InUse || twin->HardwareCpuAddress == NULL)
+        return NULL;
+    return twin;
+}
+
+static VOID AgxwCopyRangeSkippedLocked(PAGXW_ADAPTER Adapter, uint64_t Va)
+{
+    LONG count = InterlockedIncrement(&Adapter->PagingCopyRangesSkipped);
+
+    if (count <= 16 || (count & (count - 1)) == 0)
+        AgxwG17RenderJournal(
+            Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
+            agxw_g17_ddi_drop_where((uint32_t)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, 0u, 0u,
+                                    AGXW_RULE_C_DETAIL_COPY_SKIPPED, 0u),
+            agxw_g17_ddi_drop_detail(Va, 0u, 0u, 0, 0, 0));
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+}
+
+static NTSTATUS AgxwCopyPageTableEntriesLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Process,
+    const DXGK_BUILDPAGINGBUFFER_COPYPAGETABLEENTRIES *Copy)
+{
+    const ULONG table_entries = (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t));
+    AGXW_TWIN_READER reader;
+    uint64_t root = 0u;
+    BOOLEAN has_root;
+    UINT range;
+
+    if (Copy->NumRanges == 0u)
+        return STATUS_SUCCESS;
+    if (Copy->pRanges == NULL)
+        return STATUS_INVALID_PARAMETER;
+    has_root = Process != NULL && AgxwProcessPagingRootLocked(Adapter, Process, &root);
+    RtlZeroMemory(&reader, sizeof(reader));
+    reader.Adapter = Adapter;
+    for (range = 0u; range < Copy->NumRanges; range++) {
+        const DXGK_BUILDPAGINGBUFFER_COPY_RANGE *r = &Copy->pRanges[range];
+        PAGXW_PAGE_TABLE_SHADOW source;
+        PAGXW_PAGE_TABLE_SHADOW destination;
+        volatile LONG64 *to;
+        uint64_t *staged = Adapter->PagingStaging;
+        uint64_t first_source;
+        uint64_t first_destination;
+        uint64_t count;
+        ULONG invalidated;
+        ULONG index;
+
+        if (r->NumPageTableEntries == 0u)
+            continue;
+        source = has_root ? AgxwCopyRangeTwinLocked(
+                                Adapter, &reader, root, (uint64_t)r->SrcPageTableAddress,
+                                NTASI_AGX_UAT_PERM_R)
+                          : NULL;
+        destination = has_root ? AgxwCopyRangeTwinLocked(
+                                     Adapter, &reader, root, (uint64_t)r->DstPageTableAddress,
+                                     NTASI_AGX_UAT_PERM_W)
+                               : NULL;
+        /* The geometry: both twins known, of one level and one index unit,
+         * of one process; whole 16 KiB entries; inside both tables. */
+        if (source == NULL || destination == NULL ||
+            source->OwnerProcess != destination->OwnerProcess ||
+            source->TableUnit == 0u || source->TableUnit == 0xffu ||
+            source->TableUnit != destination->TableUnit ||
+            source->TableLevel != destination->TableLevel) {
+            AgxwCopyRangeSkippedLocked(Adapter, (uint64_t)r->DstPageTableAddress);
+            continue;
+        }
+        if (source->TableUnit == 1u) {
+            if ((r->SrcStartPteIndex % AGXW_PTE_GROUP_COALESCE_4K) != 0u ||
+                (r->DstStartPteIndex % AGXW_PTE_GROUP_COALESCE_4K) != 0u ||
+                (r->NumPageTableEntries % AGXW_PTE_GROUP_COALESCE_4K) != 0u) {
+                AgxwCopyRangeSkippedLocked(Adapter, (uint64_t)r->DstPageTableAddress);
+                continue;
+            }
+            first_source = r->SrcStartPteIndex / AGXW_PTE_GROUP_COALESCE_4K;
+            first_destination = r->DstStartPteIndex / AGXW_PTE_GROUP_COALESCE_4K;
+            count = r->NumPageTableEntries / AGXW_PTE_GROUP_COALESCE_4K;
+        } else if (source->TableUnit == 2u) {
+            first_source = (uint64_t)r->SrcStartPteIndex * AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE;
+            first_destination = (uint64_t)r->DstStartPteIndex * AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE;
+            count = (uint64_t)r->NumPageTableEntries * AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE;
+        } else {
+            first_source = r->SrcStartPteIndex;
+            first_destination = r->DstStartPteIndex;
+            count = r->NumPageTableEntries;
+        }
+        if (count > table_entries || first_source > table_entries - count ||
+            first_destination > table_entries - count) {
+            AgxwCopyRangeSkippedLocked(Adapter, (uint64_t)r->DstPageTableAddress);
+            continue;
+        }
+        /* Every source entry read once, before any destination entry is
+         * written (a copy within one table may overlap), then re-resolved. */
+        for (index = 0u; index < (ULONG)count; index++)
+            staged[index] = (uint64_t)((volatile LONG64 *)source->HardwareCpuAddress)[first_source + index];
+        invalidated = AgxwTwinEntriesResolveLocked(
+            Adapter, (volatile LONG64 *)staged, (ULONG)count, source->TableLevel,
+            destination->OwnerProcess);
+        to = (volatile LONG64 *)destination->HardwareCpuAddress + first_destination;
+        for (index = 0u; index < (ULONG)count; index++) {
+            to[index] = (LONG64)staged[index];
+            /* Rule A: what the twin's leaves now name. */
+            if (source->TableLevel == 0u && (staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+                destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
+        }
+        KeMemoryBarrier();
+        (VOID)InterlockedExchangeAdd(&Adapter->PagingCopyEntries, (LONG)count);
+        if (invalidated != 0u) {
+            /* The process's VA space now has holes VidMm does not know about. */
+            (VOID)InterlockedExchangeAdd(&Adapter->PagingCopyEntriesInvalidated, (LONG)invalidated);
+            AgxwG17RenderNoteDroppedLocked(
+                Adapter, destination->OwnerProcess,
+                agxw_g17_ddi_drop_where(
+                    (uint32_t)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, source->TableLevel, 0u,
+                    AGXW_RULE_C_DETAIL_COPY_INVALIDATED,
+                    (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
+                        Adapter, destination->OwnerProcess, (uint64_t)r->DstPageTableAddress,
+                        AGXW_RULE_C_DETAIL_COPY_INVALIDATED,
+                        (ULONG)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, source->TableLevel, 0u)),
+                STATUS_SUCCESS,
+                agxw_g17_ddi_drop_detail((uint64_t)r->DstPageTableAddress, invalidated, 0u, 0, 0, 0),
+                InterlockedIncrement(&Adapter->PagingDroppedUpdates));
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -6761,6 +6953,14 @@ NTSTATUS AgxwBuildPagingBuffer(
         }
         break;
     }
+    case DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES:
+        /* Part 4: defensively (AgxwCopyPageTableEntriesLocked). */
+        status = AgxwCopyPageTableEntriesLocked(
+            adapter,
+            AgxwPagingProcessFromSystemContextLocked(
+                adapter, pBuildPagingBuffer->hSystemContext),
+            &pBuildPagingBuffer->CopyPageTableEntries);
+        break;
     case DXGK_OPERATION_DISCARD_CONTENT:
     case DXGK_OPERATION_NOTIFY_RESIDENCY:
         /* Nothing is cached outside the allocation's own pages, so there is

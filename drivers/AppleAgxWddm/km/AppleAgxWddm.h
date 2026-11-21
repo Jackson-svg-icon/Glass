@@ -670,6 +670,12 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
     BOOLEAN BackingBound;
     BOOLEAN Prepared;
     BOOLEAN LeafSummaryValid;
+    /* Part 4 (COPY_PAGE_TABLE_ENTRIES): the table's level and the unit of
+     * its entry indices, as VidMm's UPDATEs of it gave them (Unit 0 unknown,
+     * 1 a leaf of 4 KiB entries, 2 a leaf of 64 KiB entries, 3 a directory,
+     * 0xff mixed). A COPY between two twins needs both known and equal. */
+    UCHAR TableLevel;
+    UCHAR TableUnit;
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
 /* Per-DMA-buffer paging-packet tracking (DeviceLock).
@@ -3916,6 +3922,11 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingShadowWriterForced;
     volatile LONG PagingShadowOrphanedCompletions;
     HANDLE PagingShadowWriterWaivedAllocation;
+    /* Part 4, appended: COPY_PAGE_TABLE_ENTRIES, entries copied, entries the
+     * resolver wrote invalid, ranges left undone (no twin, unknown geometry). */
+    volatile LONG PagingCopyEntries;
+    volatile LONG PagingCopyEntriesInvalidated;
+    volatile LONG PagingCopyRangesSkipped;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4277,8 +4288,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    and the 8-byte tail padding); part 3's PagingVirtualOpsLeft takes that
  *    padding (the size stays);
  * -> 0x5ba40 for part 4's forced UPDATEs, orphaned completions and the
- *    scoped waiver (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba40u,
+ *    scoped waiver (appended);
+ * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba50u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -5655,6 +5667,7 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 /* Part 4: COPY_PAGE_TABLE_ENTRIES wrote an entry invalid (the process is
  * marked), and a forced UPDATE's cut-off could not be proved. */
 #define AGXW_RULE_C_DETAIL_COPY_INVALIDATED 30u
+#define AGXW_RULE_C_DETAIL_COPY_SKIPPED 31u
 #define AGXW_RULE_C_DETAIL_FORCED_UNPROVEN 32u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
