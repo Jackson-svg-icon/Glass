@@ -141,6 +141,14 @@ static int model_heap_handle(HANDLE h)
     return 0;
 }
 
+/* Memory.c (P2): the lookup by value, which never reads the handle. */
+uint64_t AgxwAllocationStampByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
+{
+    int i = model_allocation_index(Allocation);
+    (void)Adapter;
+    return i >= 0 ? model.stamp[i] : 0u;
+}
+
 uint64_t AgxwAllocationStampLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {
     int i;

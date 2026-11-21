@@ -6003,6 +6003,12 @@ NTSTATUS AgxwApertureUnmapDestroyedAllocationLocked(
 uint64_t AgxwAllocationStampLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_opt_ HANDLE Allocation);
+/* DeviceLock must be held. Part 8 (P2): the same stamp, found by looking the
+ * handle's value up in the adapter's live allocation list, never by reading
+ * through it, so a destroyed allocation's freed handle is never read. */
+uint64_t AgxwAllocationStampByLookupLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE Allocation);
 /* DeviceLock must be held. Part 8, for SetRootPageTable (178-setroot, the
  * coordinator's ruling on open point 3: a smaller NumEntries is honoured).
  * Root entries FirstEntry to the root's last (agxw_page_table_entry_count(2))

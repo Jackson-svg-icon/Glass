@@ -2893,13 +2893,15 @@ static BOOLEAN AgxwMappingIsAllocationLocked(
 
 /* Part 8 (P2): the live allocation a ledger entry belongs to, for the
  * owner checks a request asks of it (busy, CPU users): its handle, while
- * that handle names the allocation the entry was made for (the stamp), and
- * NULL for an allocationless entry or a dead allocation's, whose handle may
- * name a new allocation at a recycled address. */
+ * that handle names the allocation the entry was made for (the stamp,
+ * looked up by value in the live allocation list, so a dead allocation's
+ * freed handle is never read), and NULL for an allocationless entry or a
+ * dead allocation's, whose handle may name a new allocation at a recycled
+ * address. */
 static HANDLE AgxwMappingLiveOwnerLocked(PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping)
 {
     if (Mapping->Allocation == NULL || Mapping->AllocationStamp == 0u ||
-        AgxwAllocationStampLocked(Adapter, Mapping->Allocation) != Mapping->AllocationStamp)
+        AgxwAllocationStampByLookupLocked(Adapter, Mapping->Allocation) != Mapping->AllocationStamp)
         return NULL;
     return Mapping->Allocation;
 }
@@ -3484,24 +3486,37 @@ static NTSTATUS AgxwUnmapApertureSegment(
      * the range is unmapped as for any UNMAP. Nothing below asks the
      * UNMAP's own handles anything; the dummy records only handles that
      * resolve. Microsoft's page gives NULL only for a DMA buffer
-     * (hAllocation) and the primary (hDevice). */
+     * (hAllocation) and the primary (hDevice).
+     * Neither handle is ever read through (the coordinator's P2 addition):
+     * the allocation is looked up by value in the live allocation list
+     * (AgxwAllocationStampByLookupLocked). The driver keeps no list of every
+     * device (UserDevices holds only devices with a VM), so the device
+     * handle is only compared by value with the device each live entry in
+     * the range recorded at MAP; a destroyed device named for its own range
+     * cannot be told from a live one until such a list exists. */
     {
-        const uint64_t stamp = AgxwAllocationStampLocked(Adapter, Args->UnmapApertureSegment.hAllocation);
-        const BOOLEAN device_resolves =
-            AgxwPagingOwnersValidLocked(Adapter, Args->UnmapApertureSegment.hDevice, NULL);
+        const uint64_t stamp =
+            AgxwAllocationStampByLookupLocked(Adapter, Args->UnmapApertureSegment.hAllocation);
         const BOOLEAN allocation_resolves =
             Args->UnmapApertureSegment.hAllocation == NULL || stamp != 0u;
+        BOOLEAN device_resolves = TRUE;
+        BOOLEAN device_seen = FALSE;
         BOOLEAN entries_match = TRUE;
         LONG count;
 
         for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
             mapping = &Adapter->ApertureMappings[index];
-            if (mapping->InUse && !mapping->Dummy &&
-                AgxwApertureRangesOverlap(offset, pages, mapping->OffsetInPages, mapping->NumberOfPages) &&
-                mapping->AllocationStamp != stamp)
+            if (!mapping->InUse || mapping->Dummy ||
+                !AgxwApertureRangesOverlap(offset, pages, mapping->OffsetInPages, mapping->NumberOfPages))
+                continue;
+            if (mapping->AllocationStamp != stamp)
                 entries_match = FALSE;
+            if (mapping->Device != Args->UnmapApertureSegment.hDevice)
+                device_resolves = FALSE;
+            else
+                device_seen = TRUE;
         }
-        unmap_device = device_resolves ? Args->UnmapApertureSegment.hDevice : NULL;
+        unmap_device = device_resolves && device_seen ? Args->UnmapApertureSegment.hDevice : NULL;
         unmap_allocation = allocation_resolves ? Args->UnmapApertureSegment.hAllocation : NULL;
         if (!device_resolves || !allocation_resolves || !entries_match) {
             count = InterlockedIncrement(&Adapter->PagingUnmapHandleMismatches);

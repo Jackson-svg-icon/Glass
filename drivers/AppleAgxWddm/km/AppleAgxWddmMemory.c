@@ -423,6 +423,27 @@ uint64_t AgxwAllocationStampLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
     return allocation != NULL ? allocation->CreateGeneration : 0u;
 }
 
+/* Part 8 (the coordinator's P2 addition): the stamp of the live allocation
+ * whose handle value is Allocation, found in the adapter's own allocation
+ * list (every allocation from CreateAllocation until its retire, deferred
+ * destroys included), comparing values and reading only live list nodes:
+ * the handle itself is never read through, so a destroyed allocation's
+ * freed handle gives 0. An open-allocation handle is not in the list and
+ * gives 0 too. DeviceLock held. */
+_Use_decl_annotations_
+uint64_t AgxwAllocationStampByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
+{
+    const AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || Allocation == NULL)
+        return 0u;
+    for (allocation = Adapter->AllocationList; allocation != NULL; allocation = allocation->Next) {
+        if ((HANDLE)allocation == Allocation)
+            return allocation->CreateGeneration;
+    }
+    return 0u;
+}
+
 static PAGXW_KERNEL_ALLOCATION AgxwMemoryShadowBackingAt(
     AGXW_ALLOCATION *Allocation, SIZE_T PageIndex)
 {
