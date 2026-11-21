@@ -2188,10 +2188,6 @@ static NTSTATUS AgxwMapApertureSegment(
 
     /* Details describe this call only (0: AGXW_UPDATE_DETAIL_NONE). */
     (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 0);
-    ownership = AgxwStandardBackingMutationReadyLocked(Adapter, Args->MapApertureSegment.hAllocation);
-    if (!NT_SUCCESS(ownership))
-        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_BUSY, ownership, offset,
-                                  pages, Args->MapApertureSegment.hAllocation, NULL);
     if (Args->MapApertureSegment.SegmentId != AGXW_SEGMENT_APERTURE ||
         (Args->MapApertureSegment.Flags.Value & ~0x1u) != 0u ||
         Adapter->AperturePagePfns == NULL ||
@@ -2206,6 +2202,40 @@ static NTSTATUS AgxwMapApertureSegment(
                                   STATUS_INVALID_PARAMETER, offset, pages,
                                   Args->MapApertureSegment.hAllocation, NULL);
     }
+
+    /* The interval decision and the ledger change live in core/agxw_paging.c
+     * (host-tested); nothing changes unless the plan returns OK.
+     *
+     * Rule C (MEMORY-MODEL.md R3; integration/j813-paging-model case c4): an
+     * exact replay changes nothing, so it is answered before any owner is
+     * asked. A duplicate Map callback is harmless and can occur while VidMm
+     * rebuilds a paging buffer; refusing it because the owner is busy was a
+     * refusal of a legal request, which dxgmms2 bugchecks on. Any different
+     * overlap would destroy PFN provenance for one of the mappings and is
+     * refused atomically. */
+    AgxwApertureLedger(Adapter, &ledger);
+    result = agxw_aperture_map_plan(&ledger, (uint64_t)offset, (uint64_t)pages, &plan);
+    if (result == AGXW_APERTURE_MAP_REPLAY) {
+        overlap = &Adapter->ApertureMappings[plan.live_index];
+        if (overlap->OffsetInPages == offset &&
+            overlap->NumberOfPages == pages &&
+            overlap->Device == Args->MapApertureSegment.hDevice &&
+            overlap->Allocation == Args->MapApertureSegment.hAllocation &&
+            overlap->MapFlags == Args->MapApertureSegment.Flags.Value &&
+            AgxwApertureSnapshotMatchesLocked(
+                Adapter, offset, pages,
+                Args->MapApertureSegment.pMdl,
+                Args->MapApertureSegment.MdlOffset)) {
+            return STATUS_SUCCESS;
+        }
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_NOT_REPLAY,
+                                  STATUS_INVALID_DEVICE_STATE, offset, pages,
+                                  Args->MapApertureSegment.hAllocation, overlap);
+    }
+    ownership = AgxwStandardBackingMutationReadyLocked(Adapter, Args->MapApertureSegment.hAllocation);
+    if (!NT_SUCCESS(ownership))
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_BUSY, ownership, offset,
+                                  pages, Args->MapApertureSegment.hAllocation, NULL);
     for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
         PAGXW_APERTURE_MAPPING current =
             &Adapter->ApertureMappings[index];
@@ -2226,30 +2256,6 @@ static NTSTATUS AgxwMapApertureSegment(
                                       current);
     }
 
-    /* The interval decision and the ledger change live in core/agxw_paging.c
-     * (host-tested); nothing changes unless the plan returns OK. */
-    AgxwApertureLedger(Adapter, &ledger);
-    result = agxw_aperture_map_plan(&ledger, (uint64_t)offset, (uint64_t)pages, &plan);
-    if (result == AGXW_APERTURE_MAP_REPLAY) {
-        overlap = &Adapter->ApertureMappings[plan.live_index];
-        /* A duplicate Map callback is harmless and can occur while VidMm
-         * rebuilds a paging buffer. Any different overlap would destroy PFN
-         * provenance for one of the mappings and is refused atomically. */
-        if (overlap->OffsetInPages == offset &&
-            overlap->NumberOfPages == pages &&
-            overlap->Device == Args->MapApertureSegment.hDevice &&
-            overlap->Allocation == Args->MapApertureSegment.hAllocation &&
-            overlap->MapFlags == Args->MapApertureSegment.Flags.Value &&
-            AgxwApertureSnapshotMatchesLocked(
-                Adapter, offset, pages,
-                Args->MapApertureSegment.pMdl,
-                Args->MapApertureSegment.MdlOffset)) {
-            return STATUS_SUCCESS;
-        }
-        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_NOT_REPLAY,
-                                  STATUS_INVALID_DEVICE_STATE, offset, pages,
-                                  Args->MapApertureSegment.hAllocation, overlap);
-    }
     if (result == AGXW_APERTURE_MAP_ERR_SLOTS) {
         return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_SLOTS,
                                   STATUS_INSUFFICIENT_RESOURCES, offset, pages,

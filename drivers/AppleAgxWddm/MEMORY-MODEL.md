@@ -43,7 +43,7 @@ Design decision 5 (2026-11-21). This states what `km/AppleAgxWddmPaging.c`, the 
   - Fixed and holding: boot 166's shape, a map after unmaps (c1 PASS); 3,000 random legal maps, unmaps and replays (c2 PASS, snapshot equal to VidMm's view after every step).
   - Refused, each a Windows crash:
     - a map of an allocation our bookkeeping calls busy (c3, detail 200);
-    - an exact replay of a live map whose owner is busy (c4, detail 200, checked before the replay test);
+    - (fixed in the commit after 909dca9: an exact replay of a live map whose owner is busy is now answered before any owner is asked; c4 PASS);
     - the 4,097th live mapping, because the ledger is full (c5, detail 206);
     - an unmap of a busy owner's range (c6, detail 211);
     - an unmap while the display holds the range (c7, detail 212);
