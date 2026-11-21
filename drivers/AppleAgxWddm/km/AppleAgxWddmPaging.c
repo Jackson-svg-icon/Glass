@@ -3060,6 +3060,8 @@ static BOOLEAN AgxwPagingGpuDeadLocked(PAGXW_ADAPTER Adapter)
 {
     return InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) != 0 ? TRUE : FALSE;
 }
+/* Part 4: the GPU off past a class A bound (defined below, with the UPDATE). */
+static NTSTATUS AgxwPagingGpuOffLocked(PAGXW_ADAPTER Adapter, UINT Operation);
 
 /* The revoke primitive (rule A): every valid entry of
  * every live twin that names one of the sorted, unique 16 KiB frames
