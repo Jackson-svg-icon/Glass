@@ -4143,6 +4143,10 @@ typedef struct _AGXW_ADAPTER {
      * names no live allocation) that a MAP over their range unmapped first,
      * by the UNMAP path, inside the same request. */
     volatile LONG PagingMapDeadEntriesUnmapped;
+    /* Part 8 (the ruling on DestroyPending), appended: live entries of
+     * allocations Windows has destroyed whose destroy we deferred
+     * (DestroyPending) that a MAP over their range unmapped first. */
+    volatile LONG PagingMapDestroyPendingUnmapped;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4527,8 +4531,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bd88 for part 8's converted VIRTUAL refusals (point 1, appended);
  * -> 0x5bd90 for part 8's UNMAP handle mismatches (P2, appended);
  * -> 0x5bd90 still with part 8's dead entries a MAP unmapped (N2, appended: the
- *    LONG takes the tail padding at 0x5bd8c). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd90u,
+ *    LONG takes the tail padding at 0x5bd8c);
+ * -> 0x5bd98 for part 8's destroy-pending entries a MAP unmapped (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd98u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -6025,6 +6030,14 @@ uint64_t AgxwAllocationStampLocked(
 uint64_t AgxwAllocationStampByLookupLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_opt_ HANDLE Allocation);
+/* DeviceLock must be held. Part 8: TRUE when the live allocation whose
+ * handle value is Allocation and whose CreateGeneration is Stamp, found in
+ * the live allocation list by value, has been destroyed by Windows with its
+ * destroy deferred (DestroyPending), read from that live object. */
+BOOLEAN AgxwAllocationDestroyPendingByLookupLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE Allocation,
+    uint64_t Stamp);
 /* DeviceLock must be held. Part 8, for SetRootPageTable (178-setroot, the
  * coordinator's ruling on open point 3: a smaller NumEntries is honoured).
  * Root entries FirstEntry to the root's last (agxw_page_table_entry_count(2))

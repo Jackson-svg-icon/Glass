@@ -314,3 +314,16 @@ As relayed: if the process an entry recorded at MAP is destroyed and a new proce
 
 - N3e. The entry also records the process's never-reused identity at MAP. That is AgxwProcessOrdinalLocked: the process found in the list by value, then its DirectBindingGeneration, assigned at CreateProcess from a monotonic adapter counter and never 0. The content-owner lookup requires both the value and the ordinal to match a live process. With no live owner, the path is that of an entry whose owner is gone (the GPU off).
 - Case p8_virtual_owner_process_recycled: P maps W through its device; P is destroyed and Q is created in the same block with a new ordinal; a zero-and-mark on W's entry marks no one and takes the GPU off.
+
+## The ruling on DestroyPending: a deferred destroy's entry never blocks a MAP
+
+The coordinator (verbatim, in part): "For the MAP's implied unmap, an entry whose allocation Windows has destroyed (DestroyPending set, found by value in the live list, never read through a raw handle) is treated as a dead allocation's entry. Nothing else changes: the UNMAP path governs it with its display-reference wait, its bounds and its failures, and a live, not-destroyed allocation's entry that is not an exact replay is still refused."
+
+- N2b. With the destroy deferred (a flip slot or an open count holds the allocation), the allocation stays in the live list, so N2's dead test still found it, and the MAP over its entry was refused. That is the dwm restart loop's likeliest case.
+  - Wanted: the MAP unmaps it first by the UNMAP path, counted in PagingMapDestroyPendingUnmapped (registry AgxwP8MapDestroyPendingUnmapped), apart from the dead count.
+  - DestroyPending is read from the live allocation found by value whose CreateGeneration equals the entry's stamp (AgxwAllocationDestroyPendingByLookupLocked), so a recycled address is never taken for it.
+- Cases:
+  - p8_map_pending_flip_slot_exact and p8_map_pending_flip_slot_partial;
+  - p8_map_pending_open_count_exact and p8_map_pending_open_count_partial (the model's DestroyPending stands for both holds);
+  - p8_map_pending_display_wait_then_retire: the implied unmap waits for the display, the MAP goes on, the pending destroy retires, and VidMm's own later UNMAP of the range does nothing twice.
+- The retire (AgxwReapPendingDestroyAllocations, then AgxwRetireAllocationBackingLocked) never touches the ledger. The entries the implied unmap left are dummies, which no lookup asks. So nothing is unmapped or freed twice, and P1's destroy count was taken once, at DestroyAllocation.

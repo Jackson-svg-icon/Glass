@@ -20,6 +20,9 @@ static struct {
      * so a read after the block is freed is caught (AddressSanitizer). */
     HANDLE heap_handle[16];
     unsigned heap_handles;
+    /* Part 8: an allocation Windows destroyed whose destroy Memory.c deferred
+     * (a flip slot or an open count still held it): DestroyPending. */
+    BOOLEAN destroy_pending[MODEL_ALLOCATIONS];
     BOOLEAN busy[MODEL_ALLOCATIONS];        /* owner busy: the GPU as user */
     /* the kernel's own CPU writer of an allocation's pages: active, honours
      * the revoked mark, the mark; writes it made after an unmap returned */
@@ -148,6 +151,15 @@ static void model_touch(HANDLE h)
 {
     if (h != NULL && model_heap_handle(h))
         (void)*(volatile const uint32_t *)h;
+}
+
+/* Memory.c: DestroyPending of the live allocation with this handle value and
+ * stamp, found by value. */
+BOOLEAN AgxwAllocationDestroyPendingByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t Stamp)
+{
+    int i = model_allocation_index(Allocation);
+    (void)Adapter;
+    return i >= 0 && Stamp != 0u && model.stamp[i] == Stamp && model.destroy_pending[i];
 }
 
 /* Memory.c (P2): the lookup by value, which never reads the handle. */

@@ -1421,8 +1421,84 @@ static void p8_map_dead_unmap_waits(void)
           (long)A.PagingMapDeadEntriesUnmapped);
 }
 
+/* The coordinator's ruling on DestroyPending ((b), now): for the MAP's
+ * implied unmap, an entry whose allocation Windows has destroyed but whose
+ * destroy we deferred (DestroyPending: a flip slot or an open count still
+ * held it; the allocation stays in the live list) is treated as a dead
+ * allocation's entry, counted on its own. The UNMAP path governs it. In the
+ * model the deferral is the allocation's DestroyPending; the flip-slot hold
+ * and the open-count hold differ only in Memory.c, which the paging side
+ * does not see. */
+static void p8_destroy_deferred(HANDLE h)
+{
+    int i = model_allocation_index(h);
+
+    p8_destroy_note(h);
+    if (i >= 0) model.destroy_pending[i] = TRUE;
+}
+
+static void p8_map_pending_case(const char *name, SIZE_T first, SIZE_T pages)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308;
+    PAGXW_PAGE_TABLE_SHADOW leaf;
+    uint64_t stamp;
+    NTSTATUS s;
+    int ok;
+
+    begin("C", name);
+    ok = v_tables(x, y);
+    leaf = twin_of(U_LEAF_PA, &proc);
+    model_add_allocation(w);
+    stamp = AgxwAllocationStampLocked(&A, x);
+    p8_destroy_deferred(x);
+    s = vidmm_map(&dev, w, first, pages, 0, NULL);
+    CHECK(ok && leaf != NULL && NT_SUCCESS(s) && !p8_live_entry_with_stamp(stamp) && p8_live_entry_for(w, first) &&
+              twin_get(leaf, 0) == 0u && A.PagingMapDestroyPendingUnmapped == 1 && A.PagingMapDeadEntriesUnmapped == 0,
+          "a MAP over a destroy-pending allocation's entry unmaps it first by the UNMAP path, counted on its own, "
+          "and goes on (tables %d, 0x%08x, pending unmapped %ld, dead unmapped %ld)", ok, s,
+          (long)A.PagingMapDestroyPendingUnmapped, (long)A.PagingMapDeadEntriesUnmapped);
+}
+
+/* The display-held wait inside the implied unmap: the flip slot's scan-out
+ * still names the range; the UNMAP waits for the flip worker to remove it,
+ * DeviceLock released; the MAP is planned anew after it. Then the pending
+ * destroy retires (the allocation's memory freed): the retire does not
+ * touch the ledger, whose entries are already dummies, and VidMm's own
+ * later UNMAP of the range is harmless: success, nothing unmapped or
+ * revoked twice. */
+static void p8_map_pending_display_wait_then_retire(void)
+{
+    HANDLE q = (HANDLE)0x120b, w = (HANDLE)0x1308;
+    unsigned delays;
+    LONG revoked, destroyed;
+    NTSTATUS s[3];
+
+    begin("C", "p8_map_pending_display_wait_then_retire");
+    s[0] = display_holds(q, 300, 16);
+    model.ack_after = 2u;
+    p8_destroy_deferred(q);
+    model_add_allocation(w);
+    delays = model.delays;
+    s[1] = vidmm_map(&dev, w, 300, 8, 0, NULL);              /* over the first half */
+    revoked = A.PagingRevokedLeaves;
+    destroyed = A.PagingDestroyedMappedEntries;
+    p8_free(q);                                               /* the pending destroy retires */
+    s[2] = vidmm_unmap(&dev, q, 308, 8);                      /* VidMm's own UNMAP of the rest, later */
+    CHECK(all_success(s, 3) && model.delays > delays && !model_dart_names(300, 16) && p8_live_entry_for(w, 300) &&
+              p8_no_live_entry_at(300) == 0 && A.PagingMapDestroyPendingUnmapped == 1 &&
+              A.PagingRevokedLeaves == revoked && A.PagingDestroyedMappedEntries == destroyed,
+          "a MAP over a destroy-pending entry the display still holds waits for the display inside its unmap, goes "
+          "on, and after the retire VidMm's own UNMAP does nothing twice (0x%08x 0x%08x 0x%08x, waits %u, pending "
+          "unmapped %ld)", s[0], s[1], s[2], model.delays - delays, (long)A.PagingMapDestroyPendingUnmapped);
+}
+
 static void p8_map_dead_cases(void)
 {
+    p8_map_pending_case("p8_map_pending_flip_slot_exact", 20000, 4);
+    p8_map_pending_case("p8_map_pending_flip_slot_partial", 20002, 4);
+    p8_map_pending_case("p8_map_pending_open_count_exact", 20000, 4);
+    p8_map_pending_case("p8_map_pending_open_count_partial", 19998, 4);
+    p8_map_pending_display_wait_then_retire();
     p8_map_dead_case("p8_map_dead_exact_range", 20000, 4, 0);
     p8_map_dead_case("p8_map_dead_partial_from_below", 20002, 4, 0);
     p8_map_dead_case("p8_map_dead_partial_from_above", 19998, 4, 0);
