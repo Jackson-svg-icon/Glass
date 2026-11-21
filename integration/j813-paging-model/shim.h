@@ -86,6 +86,7 @@ static inline LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; 
 static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c)
 { LONG o = *p; if (o == c) *p = v; return o; }
 static inline LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
+static inline LONG InterlockedAdd(volatile LONG *p, LONG v) { return *p += v; }
 static inline LONG InterlockedDecrement(volatile LONG *p) { return --*p; }
 static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
 static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p = o | v; return o; }

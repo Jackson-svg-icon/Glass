@@ -91,7 +91,7 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwTwinZeroForNewUseLocked', 'AgxwFindSystemTwinByCanonicalLocked',
                       # Part 8: (a) and (b), the VIRTUAL ops' one exit.
                       'AgxwApertureFramesMarkOwnedLocked', 'AgxwAllocationContentOwnerLocked',
-                      'AgxwVirtualWriteThroughBackingLocked', 'AgxwVirtualApertureNotEstablishedLocked']
+                      'AgxwVirtualOpPageLocked', 'AgxwVirtualOpPieceLocked', 'AgxwVirtualOpPagePiecesLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -213,7 +213,10 @@ def main():
     # The UPDATE path's own types (ruling 8): its detail codes and the single-page record.
     for open_, close in (('enum agxw_paging_update_detail {', '\n};'),
                          ('typedef struct _AGXW_SINGLE_PAGE_APPLY {', '} AGXW_SINGLE_PAGE_APPLY;'),
-                         ('typedef struct _AGXW_TWIN_READER {', '} AGXW_TWIN_READER, *PAGXW_TWIN_READER;')):
+                         ('typedef struct _AGXW_TWIN_READER {', '} AGXW_TWIN_READER, *PAGXW_TWIN_READER;'),
+                         # Part 8 (b): the two-phase VIRTUAL op's plan.
+                         ('typedef enum _AGXW_VIRTUAL_PAGE {', '} AGXW_VIRTUAL_PAGE;'),
+                         ('typedef struct _AGXW_VIRTUAL_OP {', '} AGXW_VIRTUAL_OP, *PAGXW_VIRTUAL_OP;')):
         if open_ in paging:
             i = paging.index(open_)
             private += '\n' + paging[i:paging.index(close, i) + len(close)] + '\n'

@@ -6200,25 +6200,184 @@ static NTSTATUS AgxwVirtualApertureLeftLocked(
     return STATUS_SUCCESS;
 }
 
-/* One aperture VIRTUAL_TRANSFER (SourceVa != 0) or VIRTUAL_FILL of
- * [Offset, Offset + Size) of Allocation, between the GPU addresses of the
- * paging process Process. In order:
- *   1. the request itself (sizes, the same in-page offset on every side);
- *   2. every 16 KiB page of every side resolved through Process's tables
- *      (from the root its UPDATEs published, by a reader that admits only
- *      live twins): read for the source, write for the destination. A page
- *      the tables do not give is a request VidMm cannot legally send: refused
- *      before any byte (class 1, R4);
- *   3. every frame backed by the aperture now (all four 4 KiB pages mapped,
- *      none under revocation) and the allocation without the revoked mark;
- *      otherwise the operation leaves: nothing touched, counted, success;
- *      the sources marked for step 4;
- *   4. a destination frame that another chunk reads is refused before any
- *      byte (the result would depend on the order); a chunk onto its own
- *      bytes is left as it is;
- *   5. the work, chunk by chunk, the revoked mark looked at before each.
- * DeviceLock held throughout, PASSIVE, no wait. The scratch is the
- * revoke's (both run under DeviceLock). */
+/* ---- Part 8 (b): one aperture VIRTUAL_TRANSFER or VIRTUAL_FILL, in two
+ * phases (the coordinator's shape). The table of outcomes, one case per row,
+ * is "The VIRTUAL op in two phases" in FAILURE-MODES-178-paging.md.
+ *
+ * Phase 1 moves no byte. It resolves the whole range into a plan and decides
+ * the outcome from the plan alone:
+ *   - per 16 KiB page of the op: established (the paging process's tables
+ *     give each side a leaf, a write leaf for the destination and a read
+ *     leaf for a transfer's source, whose frame's four 4 KiB parts are
+ *     mapped now, none under revocation, all by live ledger entries of the
+ *     op's own allocation, and the allocation not revoked), or not: no leaf,
+ *     not owned, not backed;
+ *   - per 4 KiB piece of the allocation in a page that is not established,
+ *     looked up only through that allocation's own live ledger entries: live,
+ *     not live (not the allocation's now: nothing of it can leak there), or
+ *     live but not writable (the allocation does not resolve).
+ * The outcomes:
+ *   - refused before any byte, both backends, as before: a malformed
+ *     request, a range past the scratch, and a transfer done through its
+ *     leaves whose chunk writes what another chunk reads (T11);
+ *   - the legacy backend keeps its old outcomes, every check made as here:
+ *     an allocation that does not resolve, no root and a walk that fails are
+ *     refused; any other page not established leaves the op (success, no
+ *     byte); every page established is done through the leaves, and a chunk
+ *     that fails returns its status (T12-T14);
+ *   - G17, zero-and-mark when a piece cannot be written, or a TRANSFER has a
+ *     live piece in a page not established: every live piece zero through
+ *     the allocation's own backing, and the content's owner marked; with
+ *     nobody to mark, the adapter dead by the confirmed-off path (T6-T8);
+ *   - G17, otherwise done: established pages through their leaves, a FILL's
+ *     live pieces through the backing with its pattern, pieces not live
+ *     nothing (T1-T5).
+ * Phase 2 executes the plan. On G17 every frame copy and fill maps into a
+ * window reserved at adapter start, so a chunk's mapping cannot fail after
+ * the first byte. A write that fails anyway is zeroed where it can be,
+ * counted, and the op ends marked (T9, T10).
+ *
+ * DeviceLock is held exclusive throughout, at PASSIVE, with no wait, so the
+ * plan cannot change between the phases. The frame scratch is the revoke's. */
+typedef enum _AGXW_VIRTUAL_PAGE {
+    AgxwVirtualPageEstablished = 0,
+    AgxwVirtualPageNoLeaf,
+    AgxwVirtualPageNotOwned,
+    AgxwVirtualPageNotBacked
+} AGXW_VIRTUAL_PAGE;
+
+typedef struct _AGXW_VIRTUAL_OP {
+    PAGXW_ADAPTER Adapter;
+    HANDLE Allocation;
+    BOOLEAN Transfer;
+    BOOLEAN Resolved;       /* the allocation's paging plan */
+    BOOLEAN Rooted;         /* the paging process's published root */
+    uint64_t Root;
+    uint64_t Offset;        /* the range in the allocation */
+    uint64_t Size;
+    uint64_t InPage;        /* Offset within its 16 KiB page */
+    uint64_t SourceVa;
+    uint64_t DestinationVa;
+    AGXW_TWIN_READER Reader;
+    uint64_t *Frames;       /* every side's frame: sorted, unique, marked */
+    ULONG FrameCount;
+} AGXW_VIRTUAL_OP, *PAGXW_VIRTUAL_OP;
+
+/* The plan of the op's page Page: established, with its frames, or why
+ * not. */
+static AGXW_VIRTUAL_PAGE AgxwVirtualOpPageLocked(
+    PAGXW_VIRTUAL_OP Op, uint64_t Page, uint64_t *Destination, uint64_t *Source)
+{
+    ULONG side;
+
+    *Destination = 0u;
+    *Source = 0u;
+    for (side = 0u; side < (Op->Transfer ? 2u : 1u); side++) {
+        uint64_t *frame = side == 0u ? Destination : Source;
+        LONG at;
+
+        if (!Op->Rooted ||
+            !AgxwVirtualPageFrameLocked(
+                Op->Adapter, &Op->Reader, Op->Root,
+                (side == 0u ? Op->DestinationVa : Op->SourceVa) - Op->InPage +
+                    Page * NTASI_AGX_UAT_PAGE_SIZE,
+                side == 0u ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R, frame))
+            return AgxwVirtualPageNoLeaf;
+        at = AgxwTwinBuildFrameIndex(Op->Frames, Op->FrameCount, *frame);
+        if (at < 0 ||
+            (Op->Frames[at] & AGXW_TWIN_BUILD_ALL_PARTS) != AGXW_TWIN_BUILD_ALL_PARTS ||
+            (Op->Frames[at] & AGXW_TWIN_BUILD_REVOKING) != 0u)
+            return AgxwVirtualPageNotBacked;
+        if ((Op->Frames[at] & AGXW_TWIN_BUILD_OWNED_PARTS) != AGXW_TWIN_BUILD_OWNED_PARTS)
+            return AgxwVirtualPageNotOwned;
+    }
+    if (AgxwAllocationBackingRevokedLocked(Op->Adapter, Op->Allocation))
+        return AgxwVirtualPageNotBacked;
+    return AgxwVirtualPageEstablished;
+}
+
+/* The allocation's page Piece (bytes [From, To) of it), looked up only
+ * through its own live, non-dummy ledger entries, placed by each entry's
+ * AllocationPageOffset and never by a search for a frame. TRUE when it is
+ * live: an entry maps it now, the PFN is valid, none under the display's
+ * revocation, and the allocation not revoked. With Write, every live mapping
+ * of it gets Pattern (byte k of the op is Pattern's byte k & 3; 0 for
+ * zeros). A write that fails is counted, retried with zeros, and *Failed
+ * set. An allocation that does not resolve is never written. */
+static BOOLEAN AgxwVirtualOpPieceLocked(
+    PAGXW_VIRTUAL_OP Op, uint64_t Piece, uint64_t From, uint64_t To,
+    BOOLEAN Write, UINT Pattern, BOOLEAN *Failed)
+{
+    PAGXW_ADAPTER adapter = Op->Adapter;
+    const uint64_t phase = Piece * PAGE_SIZE + From - Op->Offset;
+    BOOLEAN live = FALSE;
+    ULONG index;
+
+    if (Op->Allocation == NULL || AgxwAllocationBackingRevokedLocked(adapter, Op->Allocation))
+        return FALSE;
+    for (index = 0u; index < adapter->ApertureMappingCount; index++) {
+        PAGXW_APERTURE_MAPPING mapping = &adapter->ApertureMappings[index];
+        SIZE_T aperture_page;
+        PFN_NUMBER pfn;
+        uint64_t physical;
+        uint64_t frame;
+
+        if (!mapping->InUse || mapping->Dummy || mapping->Allocation != Op->Allocation ||
+            Piece < (uint64_t)mapping->AllocationPageOffset ||
+            Piece - (uint64_t)mapping->AllocationPageOffset >= (uint64_t)mapping->NumberOfPages)
+            continue;
+        aperture_page = mapping->OffsetInPages + (SIZE_T)(Piece - (uint64_t)mapping->AllocationPageOffset);
+        if (aperture_page >= adapter->AperturePageCount ||
+            (InterlockedCompareExchange(&adapter->DisplayRevokeActive, 0, 0) != 0 &&
+             aperture_page >= adapter->DisplayRevokeFirstPage &&
+             aperture_page - adapter->DisplayRevokeFirstPage < adapter->DisplayRevokePages))
+            continue;
+        pfn = adapter->AperturePagePfns[aperture_page];
+        if (pfn == AGXW_APERTURE_INVALID_PFN)
+            continue;
+        live = TRUE;
+        if (!Write || !Op->Resolved)
+            continue;
+        physical = (uint64_t)pfn << PAGE_SHIFT;
+        frame = physical & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u);
+        if (!NT_SUCCESS(AgxwMemoryPagingFrameFillLocked(
+                adapter, Op->Allocation, frame, (SIZE_T)(physical - frame + From),
+                (SIZE_T)(To - From), Pattern, phase))) {
+            (VOID)InterlockedIncrement(&adapter->PagingVirtualWriteFailures);
+            *Failed = TRUE;
+            (VOID)AgxwMemoryPagingFrameFillLocked(
+                adapter, Op->Allocation, frame, (SIZE_T)(physical - frame + From),
+                (SIZE_T)(To - From), 0u, 0u);
+        }
+    }
+    return live;
+}
+
+/* The pieces of the op's page Page, through AgxwVirtualOpPieceLocked:
+ * counted (phase 1) or written (phase 2). */
+static VOID AgxwVirtualOpPagePiecesLocked(
+    PAGXW_VIRTUAL_OP Op, uint64_t Page, BOOLEAN Write, UINT Pattern,
+    ULONG *Live, ULONG *NotLive, ULONG *Unwritable, BOOLEAN *Failed)
+{
+    const uint64_t start = Op->Offset - Op->InPage + Page * NTASI_AGX_UAT_PAGE_SIZE;
+    const uint64_t low = start > Op->Offset ? start : Op->Offset;
+    const uint64_t high = Op->Offset + Op->Size - start < NTASI_AGX_UAT_PAGE_SIZE
+                              ? Op->Offset + Op->Size : start + NTASI_AGX_UAT_PAGE_SIZE;
+    uint64_t piece;
+
+    for (piece = low / PAGE_SIZE; piece <= (high - 1u) / PAGE_SIZE; piece++) {
+        const uint64_t from = low > piece * PAGE_SIZE ? low - piece * PAGE_SIZE : 0u;
+        const uint64_t to = high - piece * PAGE_SIZE < PAGE_SIZE ? high - piece * PAGE_SIZE : PAGE_SIZE;
+
+        if (!AgxwVirtualOpPieceLocked(Op, piece, from, to, Write, Pattern, Failed))
+            (*NotLive)++;
+        else if (Op->Resolved)
+            (*Live)++;
+        else
+            (*Unwritable)++;
+    }
+}
+
 /* Part 8 (V1): which 4 KiB parts of the sorted, unique frames the
  * allocation itself maps now: every page of its live, non-dummy ledger
  * entries. DeviceLock held. */
@@ -6266,260 +6425,209 @@ static HANDLE AgxwAllocationContentOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE All
     return NULL;
 }
 
-/* Part 8 (V5; the coordinator's condition 1): bytes [Offset, Offset +
- * Size) of Allocation written through its own backing pages, only while
- * they are its now: the PFN snapshot of its own live, non-dummy ledger
- * entries (placed by AllocationPageOffset, never found by a frame search),
- * none under the display's revocation, the allocation without the revoked
- * mark. A page no such entry maps gets no byte: it is not the allocation's
- * any more. Fill pattern Pattern (byte k of the op is Pattern's byte k & 3),
- * or zero. Counted. DeviceLock held. */
-static VOID AgxwVirtualWriteThroughBackingLocked(
-    PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t Offset, uint64_t Size,
-    uint64_t OpOffset, UINT Pattern)
-{
-    uint64_t page;
-
-    if (Allocation == NULL || Size == 0u || Offset > UINT64_MAX - Size ||
-        AgxwAllocationBackingRevokedLocked(Adapter, Allocation))
-        return;
-    for (page = Offset / PAGE_SIZE; page <= (Offset + Size - 1u) / PAGE_SIZE; page++) {
-        const uint64_t page_start = page * PAGE_SIZE;
-        const uint64_t from = Offset > page_start ? Offset - page_start : 0u;
-        const uint64_t to = Offset + Size < page_start + PAGE_SIZE ? Offset + Size - page_start : PAGE_SIZE;
-        BOOLEAN covered = FALSE;
-        ULONG index;
-
-        for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
-            PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
-            SIZE_T aperture_page;
-            PFN_NUMBER pfn;
-            uint64_t physical;
-
-            if (!mapping->InUse || mapping->Dummy || mapping->Allocation != Allocation ||
-                page < (uint64_t)mapping->AllocationPageOffset ||
-                page - (uint64_t)mapping->AllocationPageOffset >= (uint64_t)mapping->NumberOfPages)
-                continue;
-            aperture_page = mapping->OffsetInPages + (SIZE_T)(page - (uint64_t)mapping->AllocationPageOffset);
-            if (aperture_page >= Adapter->AperturePageCount ||
-                (InterlockedCompareExchange(&Adapter->DisplayRevokeActive, 0, 0) != 0 &&
-                 aperture_page >= Adapter->DisplayRevokeFirstPage &&
-                 aperture_page - Adapter->DisplayRevokeFirstPage < Adapter->DisplayRevokePages))
-                continue;
-            pfn = Adapter->AperturePagePfns[aperture_page];
-            if (pfn == AGXW_APERTURE_INVALID_PFN)
-                continue;
-            physical = (uint64_t)pfn << PAGE_SHIFT;
-            covered = TRUE;
-            if (!NT_SUCCESS(AgxwMemoryPagingFrameFillLocked(
-                    Adapter, Allocation, physical & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u),
-                    (SIZE_T)((physical & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) + from), (SIZE_T)(to - from), Pattern,
-                    page_start + from - OpOffset)))
-                (VOID)InterlockedIncrement(&Adapter->PagingVirtualWriteFailures);
-        }
-        if (!covered)
-            (VOID)InterlockedIncrement(&Adapter->PagingVirtualNotLive);
-    }
-}
-
-/* Part 8 (V1-V8; the one exit, with the coordinator's three conditions): a
- * VIRTUAL op whose range is not established, now, for the allocation and
- * address it names moves no byte through that range's leaves, and succeeds.
- * - A FILL not yet begun is done through the allocation's own live backing
- *   (AgxwVirtualWriteThroughBackingLocked): the fill really happens, nobody
- *   needs marking; pages that are not the allocation's now get no byte.
- * - A TRANSFER, or the rest of an op that failed after DoneBytes, cannot be
- *   done: its range in the allocation's live backing is zeroed the same way,
- *   and the owner of the content (its device's process) is marked. With
- *   nobody to mark, the G17 adapter goes dead by the confirmed-off path; an
- *   off not confirmed is the one stop left (detail 197).
- * Counted (PagingVirtualOpsLeft, and by Reason) and journalled (rule C detail
- * 34). The legacy backend keeps its old behaviour: LegacyStatus. DeviceLock
- * held. */
-static NTSTATUS AgxwVirtualApertureNotEstablishedLocked(
-    PAGXW_ADAPTER Adapter, UINT Operation, HANDLE Allocation, uint64_t Offset, uint64_t Size,
-    uint64_t Va, UINT Pattern, uint64_t DoneBytes, NTSTATUS LegacyStatus, volatile LONG *Reason)
-{
-    HANDLE owner;
-    const BOOLEAN fill_done = Operation == (UINT)DXGK_OPERATION_VIRTUAL_FILL && DoneBytes == 0u;
-
-    if (!AgxwUsesG17Backend(Adapter))
-        return LegacyStatus;
-    owner = AgxwAllocationContentOwnerLocked(Adapter, Allocation);
-    (VOID)InterlockedIncrement(Reason);
-    (VOID)InterlockedIncrement(&Adapter->PagingVirtualOpsLeft);
-    AgxwG17RenderJournal(
-        Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
-        agxw_g17_ddi_drop_where(Operation, 0u, fill_done ? 1u : 0u, AGXW_RULE_C_DETAIL_NOT_ESTABLISHED,
-                                owner != NULL ? 1u : 0u),
-        agxw_g17_ddi_drop_detail(Va, (uint32_t)(Size / NTASI_AGX_UAT_PAGE_SIZE), 0u, Allocation != NULL, 0, 0));
-    (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
-                        AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
-    if (DoneBytes > Size)
-        DoneBytes = Size;
-    if (fill_done) {
-        AgxwVirtualWriteThroughBackingLocked(Adapter, Allocation, Offset, Size, Offset, Pattern);
-        return STATUS_SUCCESS;
-    }
-    AgxwVirtualWriteThroughBackingLocked(Adapter, Allocation, Offset + DoneBytes, Size - DoneBytes, Offset, 0u);
-    if (owner != NULL) {
-        (VOID)AgxwProcessNoteDroppedUpdateLocked(
-            Adapter, owner, Va, AGXW_RULE_C_DETAIL_NOT_ESTABLISHED, Operation, 0u, 0u);
-        return STATUS_SUCCESS;
-    }
-    return AgxwPagingGpuOffLocked(Adapter, Operation);
-}
-
+/* The op (see the head of this part). Process is the paging process, NULL
+ * when the request names none; SourceVa is 0 for a FILL. */
 static NTSTATUS AgxwVirtualApertureOpLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, HANDLE Allocation, UINT Operation,
     uint64_t Offset, uint64_t Size, uint64_t SourceVa, uint64_t DestinationVa,
     UINT Pattern)
 {
     const uint64_t page_size = NTASI_AGX_UAT_PAGE_SIZE;
-    const BOOLEAN transfer = SourceVa != 0u ? TRUE : FALSE;
+    const uint64_t capacity = (uint64_t)(Adapter->AperturePageCount / 2u);
+    const BOOLEAN g17 = AgxwUsesG17Backend(Adapter);
     struct agxw_allocation_plan plan;
-    AGXW_TWIN_READER reader;
-    uint64_t *frames = Adapter->ApertureRevokeFrames;
-    uint64_t in_page = Offset & (page_size - 1u);
-    uint64_t root = 0u;
+    AGXW_VIRTUAL_OP op;
     uint64_t pages;
     uint64_t page;
+    uint64_t frame;
+    uint64_t destination;
+    uint64_t source;
     ULONG count = 0u;
+    ULONG established = 0u;
+    ULONG no_leaf = 0u;
+    ULONG not_owned = 0u;
+    ULONG live = 0u;
+    ULONG not_live = 0u;
+    ULONG unwritable = 0u;
+    ULONG unused[3];
+    BOOLEAN walk_failed = FALSE;
+    BOOLEAN zero_and_mark;
+    BOOLEAN failed = FALSE;
+    HANDLE owner;
+    LONG left = 0;
     NTSTATUS status;
 
     if (Size == 0u)
         return STATUS_SUCCESS;
-    /* Part 8 (V3): an allocation the driver cannot resolve leaves. */
-    if (!AgxwGetAllocationPagingPlan(Adapter, Allocation, &plan))
-        return AgxwVirtualApertureNotEstablishedLocked(
-            Adapter, Operation, Allocation, Offset, Size, DestinationVa, Pattern, 0u, STATUS_INVALID_HANDLE,
-            &Adapter->PagingVirtualUnresolved);
-    if (DestinationVa == 0u || Offset > plan.allocation_size ||
-        Size > plan.allocation_size - Offset ||
-        DestinationVa > UINT64_MAX - Size - page_size ||
-        (DestinationVa & (page_size - 1u)) != in_page ||
-        (transfer && (SourceVa > UINT64_MAX - Size - page_size ||
-                      (SourceVa & (page_size - 1u)) != in_page)))
+    RtlZeroMemory(&op, sizeof(op));
+    op.Adapter = Adapter;
+    op.Allocation = Allocation;
+    op.Transfer = SourceVa != 0u ? TRUE : FALSE;
+    op.Offset = Offset;
+    op.Size = Size;
+    op.InPage = Offset & (page_size - 1u);
+    op.SourceVa = SourceVa;
+    op.DestinationVa = DestinationVa;
+    op.Reader.Adapter = Adapter;
+    op.Frames = Adapter->ApertureRevokeFrames;
+
+    /* Phase 1a, the request: refused before any byte, as before (T11, T12).
+     * An allocation that does not resolve is never walked, so only the
+     * range's own bounds apply to it. */
+    op.Resolved = AgxwGetAllocationPagingPlan(Adapter, Allocation, &plan);
+    if (!op.Resolved && !g17)
+        return STATUS_INVALID_HANDLE;
+    if (Size > UINT64_MAX - page_size || Offset > UINT64_MAX - Size - page_size ||
+        (op.Resolved &&
+         (DestinationVa == 0u || Offset > plan.allocation_size ||
+          Size > plan.allocation_size - Offset ||
+          DestinationVa > UINT64_MAX - Size - page_size ||
+          (DestinationVa & (page_size - 1u)) != op.InPage ||
+          (op.Transfer && (SourceVa > UINT64_MAX - Size - page_size ||
+                           (SourceVa & (page_size - 1u)) != op.InPage)))))
         return STATUS_INVALID_ADDRESS;
-    /* Part 8 (V2): no root, so no leaf: not established. */
-    if (!AgxwProcessPagingRootLocked(Adapter, Process, &root))
-        return AgxwVirtualApertureNotEstablishedLocked(
-            Adapter, Operation, Allocation, Offset, Size, DestinationVa, Pattern, 0u, STATUS_INVALID_DEVICE_STATE,
-            &Adapter->PagingVirtualNoLeaf);
-    pages = (in_page + Size + page_size - 1u) / page_size;
-    if (frames == NULL || pages > (uint64_t)(Adapter->AperturePageCount / 2u))
+    op.Rooted = op.Resolved && AgxwProcessPagingRootLocked(Adapter, Process, &op.Root);
+    if (op.Resolved && !op.Rooted && !g17)
+        return STATUS_INVALID_DEVICE_STATE;
+    pages = (op.InPage + Size + page_size - 1u) / page_size;
+    if (op.Frames == NULL || pages > capacity)
         return STATUS_INVALID_PARAMETER;
-    RtlZeroMemory(&reader, sizeof(reader));
-    reader.Adapter = Adapter;
 
-    /* 2. Every page of every side, before any byte. */
-    for (page = 0u; page < pages; page++) {
-        uint64_t frame;
+    /* Phase 1b: every side of every page walked once, and the frames marked
+     * (their parts mapped now, under revocation, by this allocation). */
+    for (page = 0u; op.Rooted && page < pages; page++) {
+        ULONG side;
 
-        /* Part 8 (V2, H1): a page the tables do not give (our own revoke
-         * can remove a leaf VidMm still counts on) is not established. */
-        if (!AgxwVirtualPageFrameLocked(
-                Adapter, &reader, root, (DestinationVa - in_page) + page * page_size,
-                NTASI_AGX_UAT_PERM_W, &frame))
-            return AgxwVirtualApertureNotEstablishedLocked(
-                Adapter, Operation, Allocation, Offset, Size, DestinationVa, Pattern, 0u, STATUS_INVALID_ADDRESS,
-                &Adapter->PagingVirtualNoLeaf);
-        frames[count++] = frame;
-        if (transfer) {
-            if (!AgxwVirtualPageFrameLocked(
-                    Adapter, &reader, root, (SourceVa - in_page) + page * page_size,
-                    NTASI_AGX_UAT_PERM_R, &frame))
-                return AgxwVirtualApertureNotEstablishedLocked(
-                    Adapter, Operation, Allocation, Offset, Size, DestinationVa, Pattern, 0u,
-                    STATUS_INVALID_ADDRESS, &Adapter->PagingVirtualNoLeaf);
-            frames[count++] = frame;
+        for (side = 0u; side < (op.Transfer ? 2u : 1u); side++) {
+            if (AgxwVirtualPageFrameLocked(
+                    Adapter, &op.Reader, op.Root,
+                    (side == 0u ? DestinationVa : SourceVa) - op.InPage + page * page_size,
+                    side == 0u ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R, &frame))
+                op.Frames[count++] = frame;
+            else
+                walk_failed = TRUE;
         }
     }
-    count = AgxwFramesSortUnique(frames, count);
-    AgxwApertureFramesMarkLocked(Adapter, frames, count);
-    AgxwApertureFramesMarkOwnedLocked(Adapter, frames, count, Allocation);
-    /* 3. Backed now, not under revocation, the mark clear; and the sources
-     * marked for step 4. Part 8 (V1): and backed now by this allocation:
-     * a frame the walk gives that another allocation maps (a leaf rebuilt
-     * from VidMm's stale page, or reused) is not established for it. */
-    for (page = 0u; page < pages; page++) {
-        uint64_t frame;
-        LONG at;
+    if (walk_failed && !g17)
+        return STATUS_INVALID_ADDRESS;
+    op.FrameCount = AgxwFramesSortUnique(op.Frames, count);
+    AgxwApertureFramesMarkLocked(Adapter, op.Frames, op.FrameCount);
+    AgxwApertureFramesMarkOwnedLocked(Adapter, op.Frames, op.FrameCount, Allocation);
 
-        for (ULONG side = 0u; side < (transfer ? 2u : 1u); side++) {
-            (VOID)AgxwVirtualPageFrameLocked(
-                Adapter, &reader, root,
-                (side == 0u ? DestinationVa : SourceVa) - in_page + page * page_size,
-                side == 0u ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R, &frame);
-            at = AgxwTwinBuildFrameIndex(frames, count, frame);
-            if (at < 0 ||
-                (frames[at] & AGXW_TWIN_BUILD_ALL_PARTS) != AGXW_TWIN_BUILD_ALL_PARTS ||
-                (frames[at] & AGXW_TWIN_BUILD_REVOKING) != 0u)
-                return AgxwVirtualApertureLeftLocked(Adapter, Operation, DestinationVa, Size);
-            /* G17 only: the legacy backend keeps its old behaviour. */
-            if (AgxwUsesG17Backend(Adapter) &&
-                (frames[at] & AGXW_TWIN_BUILD_OWNED_PARTS) != AGXW_TWIN_BUILD_OWNED_PARTS)
-                return AgxwVirtualApertureNotEstablishedLocked(
-                    Adapter, Operation, Allocation, Offset, Size, DestinationVa, Pattern, 0u,
-                    STATUS_SUCCESS, &Adapter->PagingVirtualNotOwned);
-            if (side == 1u)
-                frames[at] |= AGXW_TWIN_BUILD_SOURCE;
+    /* Phase 1c, the plan: an established page needs nothing more (a
+     * transfer's source frame is marked for the order check); every other
+     * page's pieces are looked up through the backing. */
+    for (page = 0u; page < pages; page++) {
+        switch (AgxwVirtualOpPageLocked(&op, page, &destination, &source)) {
+        case AgxwVirtualPageEstablished: {
+            LONG at = AgxwTwinBuildFrameIndex(op.Frames, op.FrameCount, source);
+
+            established++;
+            if (op.Transfer && at >= 0)
+                op.Frames[at] |= AGXW_TWIN_BUILD_SOURCE;
+            continue;
         }
+        case AgxwVirtualPageNoLeaf:
+            no_leaf++;
+            break;
+        case AgxwVirtualPageNotOwned:
+            not_owned++;
+            break;
+        default:
+            break;
+        }
+        AgxwVirtualOpPagePiecesLocked(&op, page, FALSE, 0u, &live, &not_live, &unwritable, &failed);
     }
-    if (AgxwAllocationBackingRevokedLocked(Adapter, Allocation))
+
+    /* Phase 1d, the outcome, from the plan alone. */
+    if (!g17 && established != pages)
         return AgxwVirtualApertureLeftLocked(Adapter, Operation, DestinationVa, Size);
-    /* 4. No chunk writes what another chunk reads. */
-    for (page = 0u; transfer && page < pages; page++) {
-        uint64_t destination;
-        uint64_t source;
+    zero_and_mark = unwritable != 0u || (op.Transfer && live != 0u);
+    for (page = 0u; op.Transfer && !zero_and_mark && page < pages; page++) {
         LONG at;
 
-        (VOID)AgxwVirtualPageFrameLocked(
-            Adapter, &reader, root, DestinationVa - in_page + page * page_size,
-            NTASI_AGX_UAT_PERM_W, &destination);
-        (VOID)AgxwVirtualPageFrameLocked(
-            Adapter, &reader, root, SourceVa - in_page + page * page_size,
-            NTASI_AGX_UAT_PERM_R, &source);
-        at = AgxwTwinBuildFrameIndex(frames, count, destination);
-        if (destination != source && at >= 0 && (frames[at] & AGXW_TWIN_BUILD_SOURCE) != 0u)
+        if (AgxwVirtualOpPageLocked(&op, page, &destination, &source) != AgxwVirtualPageEstablished)
+            continue;
+        at = AgxwTwinBuildFrameIndex(op.Frames, op.FrameCount, destination);
+        if (destination != source && at >= 0 && (op.Frames[at] & AGXW_TWIN_BUILD_SOURCE) != 0u)
             return STATUS_NOT_SUPPORTED;
     }
-    /* 5. The work. */
-    for (page = 0u; page < pages; page++) {
-        uint64_t first = page == 0u ? in_page : 0u;
-        uint64_t end = page + 1u == pages ? in_page + Size - page * page_size : page_size;
-        uint64_t destination;
-        uint64_t source = 0u;
 
-        if (AgxwAllocationBackingRevokedLocked(Adapter, Allocation))
-            return AgxwVirtualApertureLeftLocked(Adapter, Operation, DestinationVa, Size);
-        (VOID)AgxwVirtualPageFrameLocked(
-            Adapter, &reader, root, DestinationVa - in_page + page * page_size,
-            NTASI_AGX_UAT_PERM_W, &destination);
-        if (transfer) {
-            (VOID)AgxwVirtualPageFrameLocked(
-                Adapter, &reader, root, SourceVa - in_page + page * page_size,
-                NTASI_AGX_UAT_PERM_R, &source);
-            if (source == destination)
-                continue;
-            status = AgxwMemoryPagingFrameCopyLocked(
-                Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
-                source << NTASI_AGX_UAT_PAGE_BITS, (SIZE_T)first, (SIZE_T)(end - first));
-        } else {
-            status = AgxwMemoryPagingFrameFillLocked(
-                Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
-                (SIZE_T)first, (SIZE_T)(end - first), Pattern,
-                page * page_size + first - in_page);
+    /* Phase 2: the plan executed. */
+    for (page = 0u; page < pages; page++) {
+        const uint64_t first = page == 0u ? op.InPage : 0u;
+        const uint64_t end = page + 1u == pages ? op.InPage + Size - page * page_size : page_size;
+
+        /* The revoked mark, looked at before every chunk as before. It
+         * cannot change under DeviceLock; if it did, the rest is not the
+         * allocation's and gets nothing. */
+        if (AgxwAllocationBackingRevokedLocked(Adapter, Allocation)) {
+            if (!g17)
+                return AgxwVirtualApertureLeftLocked(Adapter, Operation, DestinationVa, Size);
+            break;
         }
-        /* Part 8 (V4, M5): never a failure once a byte may have moved: the
-         * op succeeds and the content's owner is marked. */
-        if (!NT_SUCCESS(status))
-            return AgxwVirtualApertureNotEstablishedLocked(
-                Adapter, Operation, Allocation, Offset, Size, DestinationVa, Pattern,
-                page == 0u ? 0u : page * page_size - in_page, status,
-                &Adapter->PagingVirtualZeroMarked);
+        if (zero_and_mark ||
+            AgxwVirtualOpPageLocked(&op, page, &destination, &source) != AgxwVirtualPageEstablished) {
+            if (zero_and_mark || !op.Transfer)
+                AgxwVirtualOpPagePiecesLocked(&op, page, TRUE, zero_and_mark ? 0u : Pattern,
+                                              &unused[0], &unused[1], &unused[2], &failed);
+            continue;
+        }
+        if (op.Transfer && source == destination)
+            continue;
+        status = op.Transfer
+                     ? AgxwMemoryPagingFrameCopyLocked(
+                           Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
+                           source << NTASI_AGX_UAT_PAGE_BITS, (SIZE_T)first, (SIZE_T)(end - first))
+                     : AgxwMemoryPagingFrameFillLocked(
+                           Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
+                           (SIZE_T)first, (SIZE_T)(end - first), Pattern,
+                           page * page_size + first - op.InPage);
+        if (NT_SUCCESS(status))
+            continue;
+        if (!g17)
+            return status;
+        (VOID)InterlockedIncrement(&Adapter->PagingVirtualWriteFailures);
+        failed = TRUE;
+        (VOID)AgxwMemoryPagingFrameFillLocked(
+            Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
+            (SIZE_T)first, (SIZE_T)(end - first), 0u, 0u);
     }
-    return STATUS_SUCCESS;
+
+    /* G17: what the end-of-boot read finds, then the mark. */
+    if (established == pages && !failed)
+        return STATUS_SUCCESS;
+    if (established != pages) {
+        left = InterlockedIncrement(&Adapter->PagingVirtualOpsLeft);
+        if (no_leaf != 0u)
+            (VOID)InterlockedIncrement(&Adapter->PagingVirtualNoLeaf);
+        if (not_owned != 0u)
+            (VOID)InterlockedIncrement(&Adapter->PagingVirtualNotOwned);
+        if (!op.Resolved)
+            (VOID)InterlockedIncrement(&Adapter->PagingVirtualUnresolved);
+        (VOID)InterlockedAdd(&Adapter->PagingVirtualNotLive, (LONG)not_live);
+    }
+    zero_and_mark = zero_and_mark || failed;
+    owner = zero_and_mark ? AgxwAllocationContentOwnerLocked(Adapter, Allocation) : NULL;
+    if (zero_and_mark || left <= 16 || (left & (left - 1)) == 0)
+        AgxwG17RenderJournal(
+            Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
+            agxw_g17_ddi_drop_where(
+                Operation, 0u,
+                (established != pages ? 1u : 0u) | (zero_and_mark ? 2u : 0u) | (failed ? 4u : 0u),
+                AGXW_RULE_C_DETAIL_NOT_ESTABLISHED, owner != NULL ? 1u : 0u),
+            agxw_g17_ddi_drop_detail(DestinationVa, (uint32_t)pages, 0u, Allocation != NULL, 0, 0));
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
+                        AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
+    if (!zero_and_mark)
+        return STATUS_SUCCESS;
+    (VOID)InterlockedIncrement(&Adapter->PagingVirtualZeroMarked);
+    if (owner != NULL) {
+        (VOID)AgxwProcessNoteDroppedUpdateLocked(
+            Adapter, owner, DestinationVa, AGXW_RULE_C_DETAIL_NOT_ESTABLISHED, Operation, 0u, 0u);
+        return STATUS_SUCCESS;
+    }
+    return AgxwPagingGpuOffLocked(Adapter, Operation);
 }
 
 /* ---- Part 4, step 2: COPY_PAGE_TABLE_ENTRIES, defensively ---------------
@@ -7419,15 +7527,7 @@ NTSTATUS AgxwBuildPagingBuffer(
             AgxwPagingDeviceFromSystemContextLocked(
                 adapter, pBuildPagingBuffer->hSystemContext);
 
-        if (paging_process == NULL && AgxwUsesG17Backend(adapter)) {
-            /* Part 8 (V2): no paging process, so no leaf: not established. */
-            status = AgxwVirtualApertureNotEstablishedLocked(
-                adapter, (UINT)DXGK_OPERATION_VIRTUAL_TRANSFER, pBuildPagingBuffer->TransferVirtual.hAllocation,
-                (uint64_t)pBuildPagingBuffer->TransferVirtual.AllocationOffsetInBytes,
-                (uint64_t)pBuildPagingBuffer->TransferVirtual.TransferSizeInBytes,
-                (uint64_t)pBuildPagingBuffer->TransferVirtual.DestinationVirtualAddress, 0u, 0u,
-                STATUS_INVALID_HANDLE, &adapter->PagingVirtualNoLeaf);
-        } else if (paging_process == NULL) {
+        if (paging_process == NULL && !AgxwUsesG17Backend(adapter)) {
             (VOID)InterlockedExchange(
                 &adapter->PagingFailureDetail,
                 AGXW_PAGING_DETAIL_VIRTUAL_TRANSFER_NO_DEVICE +
@@ -7440,10 +7540,14 @@ NTSTATUS AgxwBuildPagingBuffer(
 
             /* Part 3: an aperture allocation (J813's only kind) is copied
              * by the CPU through its aperture pages; the local segment keeps
-             * its own path. */
-            if (AgxwGetAllocationPagingPlan(adapter, t->hAllocation, &virtual_plan) &&
-                (virtual_plan.native_local == 0u ||
-                 (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) == 0u))
+             * its own path. Part 8 (b): G17 has no local segment, so every
+             * request takes the two-phase op, a missing paging process or an
+             * allocation the driver cannot resolve included (its plan has no
+             * leaf, and the op decides from the allocation's own backing). */
+            if (AgxwUsesG17Backend(adapter) ||
+                (AgxwGetAllocationPagingPlan(adapter, t->hAllocation, &virtual_plan) &&
+                 (virtual_plan.native_local == 0u ||
+                  (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) == 0u)))
                 status = t->Flags.Reserved != 0u ||
                                  (UINT)t->TransferDirection > (UINT)DXGK_MEMORY_TRANSFER_LOCAL_TO_LOCAL
                              ? STATUS_INVALID_PARAMETER
@@ -7454,14 +7558,6 @@ NTSTATUS AgxwBuildPagingBuffer(
                                    (UINT)DXGK_OPERATION_VIRTUAL_TRANSFER,
                                    t->AllocationOffsetInBytes, t->TransferSizeInBytes,
                                    t->SourceVirtualAddress, t->DestinationVirtualAddress, 0u);
-            else if (AgxwUsesG17Backend(adapter))
-                /* Part 8 (V3, M5): G17 has no local segment; an allocation
-                 * the driver cannot resolve goes to no refusing path. */
-                status = AgxwVirtualApertureNotEstablishedLocked(
-                    adapter, (UINT)DXGK_OPERATION_VIRTUAL_TRANSFER, t->hAllocation,
-                    (uint64_t)t->AllocationOffsetInBytes, (uint64_t)t->TransferSizeInBytes,
-                    (uint64_t)t->DestinationVirtualAddress, 0u, 0u, STATUS_INVALID_HANDLE,
-                    &adapter->PagingVirtualUnresolved);
             else
                 status = AgxwMemoryPagingTransferVirtualLocked(
                     adapter, paging_process,
@@ -7476,15 +7572,7 @@ NTSTATUS AgxwBuildPagingBuffer(
             AgxwPagingProcessFromSystemContextLocked(
                 adapter, pBuildPagingBuffer->hSystemContext);
 
-        if (paging_process == NULL && AgxwUsesG17Backend(adapter)) {
-            status = AgxwVirtualApertureNotEstablishedLocked(
-                adapter, (UINT)DXGK_OPERATION_VIRTUAL_FILL, pBuildPagingBuffer->FillVirtual.hAllocation,
-                (uint64_t)pBuildPagingBuffer->FillVirtual.AllocationOffsetInBytes,
-                (uint64_t)pBuildPagingBuffer->FillVirtual.FillSizeInBytes,
-                (uint64_t)pBuildPagingBuffer->FillVirtual.DestinationVirtualAddress,
-                pBuildPagingBuffer->FillVirtual.FillPattern, 0u, STATUS_INVALID_HANDLE,
-                &adapter->PagingVirtualNoLeaf);
-        } else if (paging_process == NULL) {
+        if (paging_process == NULL && !AgxwUsesG17Backend(adapter)) {
             (VOID)InterlockedExchange(
                 &adapter->PagingFailureDetail,
                 AGXW_PAGING_DETAIL_VIRTUAL_FILL_NO_PROCESS +
@@ -7495,21 +7583,17 @@ NTSTATUS AgxwBuildPagingBuffer(
             const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *f =
                 &pBuildPagingBuffer->FillVirtual;
 
-            /* Part 3: as VIRTUAL_TRANSFER, a CPU fill for the aperture. */
-            if (AgxwGetAllocationPagingPlan(adapter, f->hAllocation, &virtual_plan) &&
-                (virtual_plan.native_local == 0u ||
-                 (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) == 0u))
+            /* Part 3: as VIRTUAL_TRANSFER, a CPU fill for the aperture; on
+             * G17 every request (part 8 (b)). */
+            if (AgxwUsesG17Backend(adapter) ||
+                (AgxwGetAllocationPagingPlan(adapter, f->hAllocation, &virtual_plan) &&
+                 (virtual_plan.native_local == 0u ||
+                  (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) == 0u)))
                 status = AgxwVirtualApertureOpLocked(
                     adapter, paging_process, f->hAllocation,
                     (UINT)DXGK_OPERATION_VIRTUAL_FILL, f->AllocationOffsetInBytes,
                     f->FillSizeInBytes, 0u, f->DestinationVirtualAddress,
                     f->FillPattern);
-            else if (AgxwUsesG17Backend(adapter))
-                status = AgxwVirtualApertureNotEstablishedLocked(
-                    adapter, (UINT)DXGK_OPERATION_VIRTUAL_FILL, f->hAllocation,
-                    (uint64_t)f->AllocationOffsetInBytes, (uint64_t)f->FillSizeInBytes,
-                    (uint64_t)f->DestinationVirtualAddress, f->FillPattern, 0u, STATUS_INVALID_HANDLE,
-                    &adapter->PagingVirtualUnresolved);
             else
                 status = AgxwMemoryPagingFillVirtualLocked(
                     adapter, paging_process,
