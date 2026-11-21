@@ -511,6 +511,35 @@ static void p8_directory_refusal_one_exit(void)
           ok, s, (long)A.PagingNotEstablished[4], (long)before, (long)process_marks(&d));
 }
 
+/* The census: VIRTUAL_TRANSFER and VIRTUAL_FILL counted by their own
+ * operation, every other unexpected code as before, and the census pending
+ * for the end-of-boot evidence. */
+static void p8_census_virtual_ops(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    DXGKARG_BUILDPAGINGBUFFER a;
+    NTSTATUS s[3];
+    LONG other;
+    int ok;
+
+    begin("C", "p8_census_virtual_ops");
+    ok = v_tables(x, y);
+    other = A.VaDiagOpOtherCount;
+    s[0] = v_transfer(y, 0, 16384u, U_LEAF_VA + 16384u, U_LEAF_VA + 32768u);
+    s[1] = v_fill(y, 0, 16384u, 0u, U_LEAF_VA + 16384u);
+    s[2] = v_fill(y, 0, 16384u, 0u, U_LEAF_VA + 16384u);
+    memset(&a, 0, sizeof(a));
+    a.Operation = DXGK_OPERATION_DISCARD_CONTENT;
+    (void)paging(&a);
+    CHECK(ok && all_success(s, 3) && A.VaDiagOpVirtualTransferCount == 1 && A.VaDiagOpVirtualFillCount == 2 &&
+              A.VaDiagOpOtherCount == other + 1 && A.VaDiagOpOtherLastCode == (LONG)DXGK_OPERATION_DISCARD_CONTENT &&
+              (A.PagingEvidencePending & AGXW_PAGING_EVIDENCE_CENSUS) != 0,
+          "the census counts VIRTUAL_TRANSFER and VIRTUAL_FILL by their own operation and keeps the others, and the "
+          "census is pending for the evidence (tables %d, transfer %ld, fill %ld, other %ld->%ld last %ld, pending "
+          "0x%lx)", ok, (long)A.VaDiagOpVirtualTransferCount, (long)A.VaDiagOpVirtualFillCount, (long)other,
+          (long)A.VaDiagOpOtherCount, (long)A.VaDiagOpOtherLastCode, (unsigned long)A.PagingEvidencePending);
+}
+
 static void cases_178_paging(void)
 {
     p8_virtual_frame_of_another_allocation();
@@ -533,4 +562,5 @@ static void cases_178_paging(void)
     p8_initial_pte_segment_one();
     p8_system_va_one_exit();
     p8_directory_refusal_one_exit();
+    p8_census_virtual_ops();
 }

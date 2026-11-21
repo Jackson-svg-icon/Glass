@@ -3968,6 +3968,10 @@ typedef struct _AGXW_ADAPTER {
      * refusal detail of the last one. */
     volatile LONG PagingNotEstablished[12];
     volatile LONG PagingNotEstablishedLastDetail;
+    /* Part 8, appended: the operation census's VIRTUAL_TRANSFER and
+     * VIRTUAL_FILL (VaDiagOpOtherCount keeps every other unexpected code). */
+    volatile LONG VaDiagOpVirtualTransferCount;
+    volatile LONG VaDiagOpVirtualFillCount;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4337,8 +4341,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba70 for part 8's VIRTUAL not-established counters (appended);
  * -> 0x5ba78 for part 8's backing-write counters (appended);
  * -> 0x5ba88 for part 8's paging frame windows (appended);
- * -> 0x5bac0 for part 8's UPDATE one-exit counters (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bac0u,
+ * -> 0x5bac0 for part 8's UPDATE one-exit counters (appended);
+ * -> 0x5bac8 for part 8's VIRTUAL census (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bac8u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4643,6 +4648,8 @@ VOID AgxwVaDiagFlushIfDirty(
 #define AGXW_PAGING_EVIDENCE_TWINS 0x10
 /* Part 8: the one exit's counters and the operation census (Probe.c). */
 #define AGXW_PAGING_EVIDENCE_PART8 0x20
+/* Part 8: the operation census (throttled like GROUPS). */
+#define AGXW_PAGING_EVIDENCE_CENSUS 0x40
 VOID AgxwWritePagingEvidence(
     _In_ PAGXW_ADAPTER Adapter, _In_ ULONG What, _In_ BOOLEAN Flush);
 /* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md P1-P4): AgxwG17RefusalRecord
