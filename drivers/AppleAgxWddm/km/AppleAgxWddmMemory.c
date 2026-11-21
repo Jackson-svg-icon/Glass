@@ -16859,25 +16859,15 @@ static NTSTATUS AgxwDestroyAllocationSingle(
     AgxwReapPendingDestroyAllocations(adapter);
 
     if (allocation != NULL) {
-        NTSTATUS purge;
-
         AgxwMemoryLock(adapter);
 
-        /* Part 8 (point 2(b); the coordinator's ruling): first, before
-         * anything else here can drop the last proof of which pages were
-         * mapped and before the memory is freed, every ledger entry still
-         * mapping this allocation is unmapped by the UNMAP path itself
-         * (AgxwApertureUnmapDestroyedAllocationLocked, Paging.c), counted
-         * as "allocation destroyed while still mapped". VidMm normally
-         * unmaps first, so this finds nothing. A failure is the UNMAP's own
-         * (its fail-closed record), returned as it would be from
-         * BuildPagingBuffer. */
-        purge = AgxwApertureUnmapDestroyedAllocationLocked(
-            adapter, (HANDLE)allocation, allocation->CreateGeneration);
-        if (!NT_SUCCESS(purge)) {
-            AgxwMemoryUnlock(adapter);
-            return purge;
-        }
+        /* Part 8 (the coordinator's ruling on P1): the destroy never fails
+         * and never unmaps. Ledger entries still mapping this allocation are
+         * only counted and journalled, "allocation destroyed while still
+         * mapped" (AgxwApertureNoteDestroyedAllocationLocked, Paging.c); they
+         * keep a stamp no allocation has any more, which no lookup matches.
+         * VidMm normally unmaps first, so this finds nothing. */
+        AgxwApertureNoteDestroyedAllocationLocked(adapter, allocation->CreateGeneration);
 
         /* A cached VM snapshot owns only allocation identity while inactive,
          * so destroy must detach every current cache that names this object.

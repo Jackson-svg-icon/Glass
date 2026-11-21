@@ -3774,22 +3774,57 @@ static NTSTATUS AgxwApertureRequestLocked(
     return status;
 }
 
-/* Part 8 (P1): DestroyAllocation's count (AppleAgxWddm.h). Not written yet:
- * the cases come first. */
+/* Part 8 (the coordinator's ruling on P1): what DestroyAllocation does with
+ * the ledger for boot 178. It never fails and never unmaps (the purge,
+ * AgxwApertureUnmapDestroyedAllocationLocked, is boot 2's). Every live entry
+ * still carrying the allocation's stamp is counted, entries and pages, and
+ * journalled as "allocation destroyed while still mapped" (rule C detail
+ * 36, the entries in the where's count). The entries stay live with a stamp
+ * no allocation has any more: no lookup matches them (point 2(a)), and
+ * VidMm's own UNMAP of the range unmaps them whatever handle it names (P2).
+ * DeviceLock held. */
 _Use_decl_annotations_
 VOID AgxwApertureNoteDestroyedAllocationLocked(PAGXW_ADAPTER Adapter, uint64_t Stamp)
 {
-    AGXW_UNUSED(Adapter);
-    AGXW_UNUSED(Stamp);
+    uint64_t first_offset = 0u;
+    LONG entries = 0;
+    LONG pages = 0;
+    ULONG index;
+
+    if (Adapter == NULL || Stamp == 0u || Adapter->ApertureMappings == NULL)
+        return;
+    for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
+        const AGXW_APERTURE_MAPPING *mapping = &Adapter->ApertureMappings[index];
+
+        if (!mapping->InUse || mapping->Dummy || mapping->AllocationStamp != Stamp)
+            continue;
+        if (entries == 0)
+            first_offset = (uint64_t)mapping->OffsetInPages;
+        entries++;
+        pages += (LONG)mapping->NumberOfPages;
+    }
+    if (entries == 0)
+        return;
+    (VOID)InterlockedAdd(&Adapter->PagingDestroyedMappedEntries, entries);
+    (VOID)InterlockedAdd(&Adapter->PagingDestroyedMappedPages, pages);
+    AgxwG17RenderJournal(
+        Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
+        agxw_g17_ddi_drop_where((uint32_t)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, 0u, 0u,
+                                AGXW_RULE_C_DETAIL_DESTROYED_MAPPED, (uint32_t)entries),
+        agxw_g17_ddi_drop_detail(first_offset << PAGE_SHIFT, (uint32_t)pages, 0u, 1, 0, 0));
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
+                        AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
+    (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
 }
 
 static NTSTATUS AgxwPagingFailClosed(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args, NTSTATUS InternalStatus);
 
-/* Part 8 (point 2(b); the coordinator's ruling): DestroyAllocation's purge.
- * Memory.c's AgxwDestroyAllocationSingle calls it first under DeviceLock,
- * before anything else in the destroy path and before the allocation's
- * memory is freed. Every live ledger entry carrying the allocation's stamp
+/* Part 8 (point 2(b)): DestroyAllocation's purge. Not called since the
+ * coordinator's ruling on P1 (boot 2's list: "the purge at destroy, with P1
+ * settled"); kept with its cases. As written it ran first under DeviceLock
+ * in AgxwDestroyAllocationSingle, before the allocation's memory was
+ * freed. Every live ledger entry carrying the allocation's stamp
  * (whatever handle it recorded) is unmapped by the UNMAP path itself, one
  * UNMAP per entry through AgxwApertureRequestLocked, as BuildPagingBuffer
  * sends VidMm's: the same readiness gate, waits, bounds, revoke, flush and
