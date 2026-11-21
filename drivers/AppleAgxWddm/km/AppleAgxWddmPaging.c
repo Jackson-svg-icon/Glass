@@ -3255,6 +3255,15 @@ static NTSTATUS AgxwUnmapApertureSegment(
  * every 10 ms, outside DeviceLock. */
 #define AGXW_PAGING_OWNER_WAIT_MS 11000u
 #define AGXW_PAGING_OWNER_POLL_MS 10u
+/* Part 3 (detail 217's condition a): the bound of our own CPU users (class
+ * B) is our own critical sections, not the GPU's. Each holds DeviceLock for
+ * its whole use of the pages (a CDD present: AgxwExecuteCddPresentInternal;
+ * the display's fallback copy: AgxwResyncDisplayFallbackBacking; TRANSFER and
+ * the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL: BuildPagingBuffer), so this
+ * request's reacquisition of DeviceLock after one poll has waited out any of
+ * them. One still flagged then has kept its flag past its own exit, or
+ * ignores the revoked mark: the wait ends (detail 217, fatal by design). */
+#define AGXW_PAGING_CPU_USER_POLLS 1u
 C_ASSERT(AGXW_PAGING_OWNER_WAIT_MS ==
          AGXW_G17_COMPUTE_INSTALL_BUDGET_MS +
              AGXW_G17_COMPUTE_DISPATCH_BUDGET_MS);
@@ -3352,6 +3361,7 @@ static NTSTATUS AgxwApertureRequestLocked(
 {
     BOOLEAN owner_forced = FALSE;
     BOOLEAN display_revoked = FALSE;
+    ULONG cpu_user_polls = 0u;
     ULONGLONG owner_deadline = 0u;
     ULONGLONG display_deadline = 0u;
     NTSTATUS status = AgxwApertureOperationLocked(Adapter, Args, FALSE);
@@ -3367,6 +3377,17 @@ static NTSTATUS AgxwApertureRequestLocked(
             break;
         now = KeQueryInterruptTime();
         if (owner) {
+            /* Class B: a CPU user that outlasts its bound ends the wait
+             * now: the forced attempt refuses it (217) before anything
+             * changes, whatever the GPU's bound still allows. */
+            if (AgxwApertureCpuUsersRemainLocked(Adapter, Args)) {
+                if (cpu_user_polls >= AGXW_PAGING_CPU_USER_POLLS) {
+                    owner_forced = TRUE;
+                    status = AgxwApertureOperationLocked(Adapter, Args, TRUE);
+                    continue;
+                }
+                cpu_user_polls++;
+            }
             if (owner_deadline == 0u) {
                 owner_deadline =
                     now + (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
