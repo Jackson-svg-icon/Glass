@@ -45,6 +45,7 @@ static struct {
     ULONG journal_where;
     ULONGLONG journal_detail;
     unsigned local_virtual_ops, frame_ops;  /* Memory.c's local VIRTUAL path taken; frame copies and fills */
+    unsigned frame_fail_at;                 /* part 8: the frame copy or fill with this ordinal fails (0 = none) */
     /* the twin-reserve exhaustion journal (AgxwG17RenderJournalTwinExhausted) */
     unsigned twin_journal;
     ULONG twin_journal_twins, twin_journal_in_use;
@@ -258,6 +259,7 @@ NTSTATUS AgxwMemoryPagingFrameFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocatio
     uint8_t *d = model_frame_bytes(DestinationPhysical >> 14);
     (void)Adapter; (void)Allocation;
     if (d == NULL || Offset > 16384u || Bytes > 16384u - Offset) return STATUS_INSUFFICIENT_RESOURCES;
+    if (model.frame_fail_at != 0u && model.frame_ops + 1u == model.frame_fail_at) return STATUS_INSUFFICIENT_RESOURCES;
     for (SIZE_T i = 0; i < Bytes; i++) d[Offset + i] = (uint8_t)(Pattern >> (8u * (unsigned)((PatternPhase + i) & 3u)));
     model.frame_ops++;
     return STATUS_SUCCESS;
