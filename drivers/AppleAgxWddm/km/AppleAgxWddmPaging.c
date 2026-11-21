@@ -1342,7 +1342,10 @@ static ULONG AgxwFramesSortUnique(uint64_t *Frames, ULONG Count);
  * number (a frame number is below 2^34): the 4 KiB parts of the frame seen
  * mapped (bits 60-63), a part under revocation (bit 59), and, for the
  * aperture VIRTUAL_TRANSFER, a frame some chunk reads (bit 57). */
-#define AGXW_TWIN_BUILD_FRAME_MASK ((UINT64_C(1) << 57) - 1u)
+#define AGXW_TWIN_BUILD_FRAME_MASK ((UINT64_C(1) << 52) - 1u)
+/* Part 8 (V1): the four 4 KiB parts of a frame a VIRTUAL op's own
+ * allocation maps now (AgxwApertureFramesMarkOwnedLocked). */
+#define AGXW_TWIN_BUILD_OWNED_PARTS (UINT64_C(0xf) << 52)
 #define AGXW_TWIN_BUILD_SOURCE (UINT64_C(1) << 57)
 #define AGXW_TWIN_BUILD_REVOKING (UINT64_C(1) << 59)
 #define AGXW_TWIN_BUILD_ALL_PARTS (UINT64_C(0xf) << 60)
@@ -6216,6 +6219,83 @@ static NTSTATUS AgxwVirtualApertureLeftLocked(
  *   5. the work, chunk by chunk, the revoked mark looked at before each.
  * DeviceLock held throughout, PASSIVE, no wait. The scratch is the
  * revoke's (both run under DeviceLock). */
+/* Part 8 (V1): which 4 KiB parts of the sorted, unique frames the
+ * allocation itself maps now: every page of its live, non-dummy ledger
+ * entries. DeviceLock held. */
+static VOID AgxwApertureFramesMarkOwnedLocked(
+    PAGXW_ADAPTER Adapter, uint64_t *Frames, ULONG Count, HANDLE Allocation)
+{
+    ULONG index;
+
+    for (index = 0u; Allocation != NULL && index < Adapter->ApertureMappingCount; index++) {
+        PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
+        SIZE_T page;
+
+        if (!mapping->InUse || mapping->Dummy || mapping->Allocation != Allocation ||
+            mapping->OffsetInPages > Adapter->AperturePageCount ||
+            mapping->NumberOfPages > Adapter->AperturePageCount - mapping->OffsetInPages)
+            continue;
+        for (page = mapping->OffsetInPages; page < mapping->OffsetInPages + mapping->NumberOfPages; page++) {
+            PFN_NUMBER pfn = Adapter->AperturePagePfns[page];
+            LONG at;
+
+            if (pfn == AGXW_APERTURE_INVALID_PFN)
+                continue;
+            at = AgxwTwinBuildFrameIndex(Frames, Count,
+                                         ((uint64_t)pfn << PAGE_SHIFT) >> NTASI_AGX_UAT_PAGE_BITS);
+            if (at >= 0)
+                Frames[at] |= UINT64_C(1) << (52u + (uint32_t)(pfn & 3u));
+        }
+    }
+}
+
+/* Part 8 (V1-V4): the owner of an allocation's content, its device's
+ * process, from a live ledger entry of it; NULL when none names one. */
+static HANDLE AgxwAllocationContentOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
+{
+    ULONG index;
+
+    for (index = 0u; Allocation != NULL && index < Adapter->ApertureMappingCount; index++) {
+        PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
+        PAGXW_DEVICE device = (PAGXW_DEVICE)mapping->Device;
+
+        if (mapping->InUse && !mapping->Dummy && mapping->Allocation == Allocation && device != NULL &&
+            device->Magic == AGXW_DEVICE_MAGIC && device->Adapter == Adapter && device->KmdProcess != NULL)
+            return device->KmdProcess;
+    }
+    return NULL;
+}
+
+/* Part 8 (V1-V4; the one exit): a VIRTUAL op whose range is not
+ * established now for the allocation it names moves no further byte and
+ * succeeds; it is counted (PagingVirtualOpsLeft, and by Reason) and
+ * journalled (rule C detail 34), and the owner of the allocation's content
+ * is marked (its devices' submits are refused from then on). With nobody to
+ * mark, the G17 adapter goes dead by the confirmed-off path; an off not
+ * confirmed is the one stop left (detail 197). DeviceLock held. */
+static NTSTATUS AgxwVirtualApertureNotEstablishedLocked(
+    PAGXW_ADAPTER Adapter, UINT Operation, HANDLE Allocation, uint64_t Va, uint64_t Size,
+    volatile LONG *Reason)
+{
+    HANDLE owner = AgxwAllocationContentOwnerLocked(Adapter, Allocation);
+
+    (VOID)InterlockedIncrement(Reason);
+    (VOID)InterlockedIncrement(&Adapter->PagingVirtualOpsLeft);
+    AgxwG17RenderJournal(
+        Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
+        agxw_g17_ddi_drop_where(Operation, 0u, 0u, AGXW_RULE_C_DETAIL_NOT_ESTABLISHED, owner != NULL ? 1u : 0u),
+        agxw_g17_ddi_drop_detail(Va, (uint32_t)(Size / NTASI_AGX_UAT_PAGE_SIZE), 0u, Allocation != NULL, 0, 0));
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+    if (owner != NULL) {
+        (VOID)AgxwProcessNoteDroppedUpdateLocked(
+            Adapter, owner, Va, AGXW_RULE_C_DETAIL_NOT_ESTABLISHED, Operation, 0u, 0u);
+        return STATUS_SUCCESS;
+    }
+    if (AgxwUsesG17Backend(Adapter))
+        return AgxwPagingGpuOffLocked(Adapter, Operation);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwVirtualApertureOpLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, HANDLE Allocation, UINT Operation,
     uint64_t Offset, uint64_t Size, uint64_t SourceVa, uint64_t DestinationVa,
@@ -6271,8 +6351,11 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     }
     count = AgxwFramesSortUnique(frames, count);
     AgxwApertureFramesMarkLocked(Adapter, frames, count);
+    AgxwApertureFramesMarkOwnedLocked(Adapter, frames, count, Allocation);
     /* 3. Backed now, not under revocation, the mark clear; and the sources
-     * marked for step 4. */
+     * marked for step 4. Part 8 (V1): and backed now by this allocation:
+     * a frame the walk gives that another allocation maps (a leaf rebuilt
+     * from VidMm's stale page, or reused) is not established for it. */
     for (page = 0u; page < pages; page++) {
         uint64_t frame;
         LONG at;
@@ -6287,6 +6370,10 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
                 (frames[at] & AGXW_TWIN_BUILD_ALL_PARTS) != AGXW_TWIN_BUILD_ALL_PARTS ||
                 (frames[at] & AGXW_TWIN_BUILD_REVOKING) != 0u)
                 return AgxwVirtualApertureLeftLocked(Adapter, Operation, DestinationVa, Size);
+            if ((frames[at] & AGXW_TWIN_BUILD_OWNED_PARTS) != AGXW_TWIN_BUILD_OWNED_PARTS)
+                return AgxwVirtualApertureNotEstablishedLocked(
+                    Adapter, Operation, Allocation, DestinationVa, Size,
+                    &Adapter->PagingVirtualNotOwned);
             if (side == 1u)
                 frames[at] |= AGXW_TWIN_BUILD_SOURCE;
         }

@@ -400,6 +400,8 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingCopyMarkedTwins, PagingCopyRebuildInvalidated;
     /* part 8: twins zeroed on reuse (InitialUpdate, claim, level) */
     volatile LONG PagingTwinReuseZeroedInitial, PagingTwinReuseZeroedOwner, PagingTwinReuseZeroedLevel;
+    /* part 8: VIRTUAL ops that met a range not established, by reason */
+    volatile LONG PagingVirtualNotOwned, PagingVirtualNoLeaf, PagingVirtualUnresolved, PagingVirtualMidwayFailures;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;

@@ -2266,10 +2266,16 @@ static void c_virtual_ops(void)
     ok = v_tables(x, y);
     v_bytes(x, y);
     fx = v_frame((uintptr_t)x, 0); fy1 = v_frame((uintptr_t)y, 0); fy2 = v_frame((uintptr_t)y, 4);
-    s1 = v_transfer(x, 0, 16384u, vx, vy1);
-    s2 = v_transfer(x, 100, 5000, vx + 100u, vy2 + 100u);
-    same = ok && memcmp(fy1, fx, 16384) == 0 && memcmp(fy2 + 100, fx + 100, 5000) == 0 &&
-           v_untouched(fy2, 0, 100) && v_untouched(fy2, 5100, 16384);
+    /* Part 8 (V1): both sides are Y's own pages; a side another allocation
+     * maps is not established for the op (cases-178-paging.c). */
+    {
+        uint8_t first[16384];
+        memcpy(first, fy1, sizeof(first));
+        s1 = v_transfer(y, 0, 16384u, vy1, vy2);
+        s2 = v_transfer(y, 100, 5000, vy2 + 100u, vy1 + 100u);
+        same = ok && memcmp(fy2, first, 16384) == 0 && memcmp(fy1 + 100, first + 100, 5000) == 0;
+    }
+    (void)fx;
     CHECK(ok && s1 == 0 && s2 == 0 && same && model.local_virtual_ops == 0u,
           "a VIRTUAL_TRANSFER of an aperture allocation is a CPU copy between the pages the two GPU addresses name, "
           "exactly the bytes asked (tables %d, 0x%08x 0x%08x, bytes %d, local path %u)", ok, s1, s2, same,
@@ -2331,10 +2337,11 @@ static void c_virtual_ops(void)
         s1 = v_transfer(x, 0, 16384u, vx, vx);                    /* the same bytes: nothing to do */
         same = memcmp(before, fx, sizeof(before)) == 0;
     }
-    s2 = v_transfer(x, 0, 32768u, vx, vy1);                       /* chunk 0 writes Y1, which chunk 1 reads */
-    CHECK(ok && s1 == 0 && same && !NT_SUCCESS(s2) && v_untouched(fy1, 0, 16384),
+    fy2 = v_frame((uintptr_t)y, 4);
+    s2 = v_transfer(y, 0, 32768u, vy1, vy2);                      /* chunk 0 writes Y2, which chunk 1 reads */
+    CHECK(ok && s1 == 0 && same && !NT_SUCCESS(s2) && v_untouched(fy2, 0, 16384),
           "a transfer onto its own bytes is left as it is; one whose destination is another chunk's source is "
-          "refused before any byte (0x%08x 0x%08x, untouched %d)", s1, s2, v_untouched(fy1, 0, 16384));
+          "refused before any byte (0x%08x 0x%08x, untouched %d)", s1, s2, v_untouched(fy2, 0, 16384));
 }
 
 

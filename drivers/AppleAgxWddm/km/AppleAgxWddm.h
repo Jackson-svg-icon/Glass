@@ -3944,6 +3944,14 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingTwinReuseZeroedInitial;
     volatile LONG PagingTwinReuseZeroedOwner;
     volatile LONG PagingTwinReuseZeroedLevel;
+    /* Part 8 (V1-V4), appended: VIRTUAL ops that met a range not established
+     * for their allocation, by reason: a frame another allocation maps, no
+     * leaf at the address, an allocation the driver cannot resolve, a
+     * failure after the first byte. */
+    volatile LONG PagingVirtualNotOwned;
+    volatile LONG PagingVirtualNoLeaf;
+    volatile LONG PagingVirtualUnresolved;
+    volatile LONG PagingVirtualMidwayFailures;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4309,8 +4317,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    same 16 bytes);
  * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended);
  * -> 0x5ba58 for part 6's COPY mark counters (appended);
- * -> 0x5ba60 for part 8's twin reuse counters (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba60u,
+ * -> 0x5ba60 for part 8's twin reuse counters (appended);
+ * -> 0x5ba70 for part 8's VIRTUAL not-established counters (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba70u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -5684,6 +5693,9 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED 32u
 /* Part 6: a rebuild from VidMm's page wrote entries a COPY had written invalid. */
 #define AGXW_RULE_C_DETAIL_COPY_REBUILD 33u
+/* Part 8: a VIRTUAL op met a range not established for its allocation and
+ * moved no further byte (the one exit). */
+#define AGXW_RULE_C_DETAIL_NOT_ESTABLISHED 34u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */

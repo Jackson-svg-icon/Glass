@@ -33,7 +33,27 @@ static void p8_virtual_frame_of_another_allocation(void)
           (long)process_marks(&d));
 }
 
+/* V1, the transfer: X's page copied onto a page Y maps (the destination is
+ * not X's). */
+static void p8_virtual_transfer_to_another_allocation(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    NTSTATUS s;
+    int ok;
+
+    begin("C", "p8_virtual_transfer_to_another_allocation");
+    ok = v_tables(x, y);
+    dev.KmdProcess = &proc;
+    v_bytes(x, y);
+    s = v_transfer(x, 0, 16384u, U_LEAF_VA, U_LEAF_VA + 16384u);
+    CHECK(ok && NT_SUCCESS(s) && v_untouched(v_frame((uintptr_t)y, 0), 0, 16384) && model.frame_ops == 0u &&
+              A.PagingVirtualNotOwned == 1,
+          "a VIRTUAL_TRANSFER of X onto a page Y maps moves no byte and leaves (tables %d, 0x%08x, frame ops %u, "
+          "not owned %ld)", ok, s, model.frame_ops, (long)A.PagingVirtualNotOwned);
+}
+
 static void cases_178_paging(void)
 {
     p8_virtual_frame_of_another_allocation();
+    p8_virtual_transfer_to_another_allocation();
 }
