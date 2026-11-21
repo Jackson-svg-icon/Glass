@@ -329,24 +329,50 @@ static void c_replay_owner_busy(void)
           "(0x%08x then 0x%08x, detail %ld)", s1, s2, (long)A.PagingFailureDetail);
 }
 
-static void c_ledger_full(void)
+static int ledger_dense(void)
 {
-    /* 4096 ledger entries for 262144 aperture pages: one-page allocations
-     * with one free page between them, the way a fragmented segment looks. */
-    NTSTATUS s = 0;
-    ULONG mapped = 0;
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if ((i < A.ApertureMappingCount) != (ledger[i].InUse != 0)) return 0;
+    return 1;
+}
 
-    begin("C", "c5_ledger_full");
-    for (ULONG i = 0; i < AGXW_APERTURE_MAPPING_CAPACITY + 8u; i++) {
+static void c_ledger_cannot_fill(void)
+{
+    /* A fragmented aperture: 8,192 one-page mappings with a free page between
+     * them, twice the old 4,096-entry ledger, then every one unmapped (each
+     * becomes a one-page dummy). The ledger holds one entry per aperture page
+     * and its entries are disjoint, non-empty page intervals, so it cannot
+     * fill; it stays dense, and no walk is longer than the entries in use + 2. */
+    enum { N = 8192 };
+    NTSTATUS s = 0;
+    ULONG mapped = 0, unmapped = 0;
+    int dense = 1;
+
+    begin("C", "c5_ledger_cannot_fill");
+    for (ULONG i = 0; i < N; i++) {
         HANDLE h = (HANDLE)(uintptr_t)(0x100000u + i);
         model_add_allocation(h);
         s = vidmm_map(&dev, h, (SIZE_T)i * 2u, 1, 0, NULL);
         if (!legal_answer(s)) break;
         mapped++;
+        if ((i & 1023u) == 0u && !ledger_dense()) dense = 0;
     }
-    CHECK(mapped == AGXW_APERTURE_MAPPING_CAPACITY + 8u,
-          "more live mappings than the ledger has entries (%u of %u wanted) are not refused (0x%08x, detail %ld)",
-          mapped, AGXW_APERTURE_MAPPING_CAPACITY + 8u, s, (long)A.PagingFailureDetail);
+    for (ULONG i = 0; i < mapped; i++) {
+        HANDLE h = (HANDLE)(uintptr_t)(0x100000u + i);
+        s = vidmm_unmap(&dev, h, (SIZE_T)i * 2u, 1);
+        if (!legal_answer(s)) break;
+        unmapped++;
+        if ((i & 1023u) == 0u && !ledger_dense()) dense = 0;
+    }
+    CHECK(mapped == N && unmapped == N,
+          "twice the old ledger's entries in live mappings, then as many dummies, are never refused "
+          "(%u mapped, %u unmapped of %u; 0x%08x, detail %ld)", mapped, unmapped, (unsigned)N, s,
+          (long)A.PagingFailureDetail);
+    CHECK(A.ApertureMappingCapacity == AP_PAGES && dense && ledger_dense() && A.ApertureMappingCount == N &&
+          A.ApertureLedgerLongestWalk <= (LONG)A.ApertureMappingCount + 2,
+          "the ledger has one entry per aperture page, stays dense, and its longest walk is the entries in use "
+          "plus 2 (capacity %u, %u entries, longest walk %ld)", (unsigned)A.ApertureMappingCapacity,
+          (unsigned)A.ApertureMappingCount, (long)A.ApertureLedgerLongestWalk);
 }
 
 static void c_unmap_owner_busy(void)
@@ -1498,7 +1524,7 @@ int main(void)
     c_random_legal_walk();
     c_map_owner_busy();
     c_replay_owner_busy();
-    c_ledger_full();
+    c_ledger_cannot_fill();
     c_unmap_owner_busy();
     c_unmap_cpu_writer();
     c_unmap_display_holding();
