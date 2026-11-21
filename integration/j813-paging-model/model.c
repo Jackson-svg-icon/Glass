@@ -25,6 +25,10 @@ static struct {
     NTSTATUS transfer_status;
     unsigned raw_table_journal;
     uint64_t plan_size;                     /* every allocation's size (the paging plan) */
+    /* the twin-reserve exhaustion journal (AgxwG17RenderJournalTwinExhausted) */
+    unsigned twin_journal;
+    ULONG twin_journal_twins, twin_journal_in_use;
+    ULONG64 twin_journal_pid;
     BOOLEAN g14;                            /* AgxwUsesG17Backend answers FALSE */
     unsigned g17_flush_notes, tlbi;         /* FLUSH_TLB: G17 notes, per-ASID invalidations */
     /* SetRootPageTable: what hContext resolves to, what the G17 backend was handed */
@@ -361,5 +365,13 @@ VOID AgxwNoteUserUatProcessPageTableMutationLocked(PAGXW_ADAPTER Adapter, HANDLE
                                                    uint64_t MutationLength)
 { (void)Adapter; (void)KmdProcess; (void)MutationVa; (void)MutationLength; }
 ULONG64 AgxwProcessOrdinalLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle) { (void)Adapter; (void)ProcessHandle; return 1u; }
+VOID AgxwG17RenderJournalTwinExhausted(PAGXW_ADAPTER Adapter, ULONG ProcessTwins, ULONG ReserveInUse, ULONG64 ProcessId)
+{
+    (void)Adapter;
+    model.twin_journal++;
+    model.twin_journal_twins = ProcessTwins;
+    model.twin_journal_in_use = ReserveInUse;
+    model.twin_journal_pid = ProcessId;
+}
 BOOLEAN AgxwProcessPagingDmaTwinLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, uint64_t *PhysicalAddress)
 { (void)Adapter; (void)ProcessHandle; *PhysicalAddress = 0u; return FALSE; }

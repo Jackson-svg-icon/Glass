@@ -1887,6 +1887,105 @@ static void u_update_path(void)
           dt ? (unsigned long long)twin_get(dt, 0) : 0ull, (long)A.PagingDroppedUpdates);
 }
 
+
+/* ---- the reserve diagnostics (the reserve stays 4,096) ----------------- */
+
+#ifdef AGXW_PAGING_EVIDENCE_TWINS
+#define TWIN_EVIDENCE_PENDING() ((A.PagingEvidencePending & AGXW_PAGING_EVIDENCE_TWINS) != 0)
+#else
+#define TWIN_EVIDENCE_PENDING() 0
+#endif
+
+static uint8_t u_page4[16384] __attribute__((aligned(16384)));
+static uint8_t u_page5[16384] __attribute__((aligned(16384)));
+#define U_P4_PA UINT64_C(0x3c400000)
+#define U_P5_PA UINT64_C(0x3c500000)
+
+/* Each process's count equals the live twins it owns (B27). */
+static int twin_counts_agree(void)
+{
+    unsigned b = 0, a = 0;
+    for (unsigned i = 0; i < SHADOWS; i++) {
+        if (!shadows[i].InUse) continue;
+        if (shadows[i].OwnerProcess == &proc) b++;
+        if (shadows[i].OwnerProcess == &procA) a++;
+    }
+    return proc.PageTableTwins == b && procA.PageTableTwins == a;
+}
+
+static void b_reserve_diagnostics(void)
+{
+    NTSTATUS s[8];
+    const uint32_t n1 = agxw_page_table_entry_count(1u), n2 = agxw_page_table_entry_count(2u);
+    int agree1, agree2, agree3;
+    LONG high1, in_use2, high2, exhaustions;
+
+    begin("B", "b10_reserve_diagnostics");
+    A.ProcessList = &proc;
+    two_processes();                                   /* B -> A; A has no device */
+    proc.NumPasid = 1u;
+    proc.OwnerProcessId = (HANDLE)0x1234;
+    procA.OwnerProcessId = (HANDLE)0x5678;
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    memset(vidmm_table_page2, 0, sizeof(vidmm_table_page2));
+    memset(vidmm_table_page3, 0, sizeof(vidmm_table_page3));
+    memset(u_page4, 0, sizeof(u_page4));
+    memset(u_page5, 0, sizeof(u_page5));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    model_add_cpu_page(u_page4, U_P4_PA);
+    model_add_cpu_page(u_page5, U_P5_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    /* B: a leaf, a directory and a root; A: a leaf. */
+    s[0] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    s[1] = vidmm_update(1, 0x3u, 0, n1, 0, NULL, &proc, vidmm_table_page3, 0);
+    s[2] = vidmm_update(2, 0x3u, 0, n2, 0, NULL, &proc, vidmm_table_page2, 0);
+    s[3] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(32) << 20), NULL, &procA, u_page4, 0);
+    /* VidMm's own table (no process), then B's update of it: B claims it. */
+    s[4] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(64) << 20), NULL, NULL, u_page5, 0);
+    s[5] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA + (UINT64_C(64) << 20), NULL, &proc, u_page5, 0);
+    agree1 = twin_counts_agree();
+    high1 = A.PageTableTwinReserveHighWater;
+    CHECK(s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 && agree1 &&
+          proc.PageTableTwins == 4u && proc.PageTableTwinHighWater == 4u && procA.PageTableTwins == 1u &&
+          procA.PageTableTwinHighWater == 1u && high1 == 5 && A.PageTableTwinProcessHighWater == 4 &&
+          A.PageTableTwinProcessHighWaterPid == 0x1234,
+          "each process's twins and high-water follow what it owns, an unowned twin B claims counts for B, and "
+          "the adapter keeps the reserve's high-water and the largest process high-water with its id (B %u/%u, "
+          "A %u/%u, adapter %ld, process max %ld pid 0x%llx, agree %d)", proc.PageTableTwins,
+          proc.PageTableTwinHighWater, procA.PageTableTwins, procA.PageTableTwinHighWater, (long)high1,
+          (long)A.PageTableTwinProcessHighWater, (unsigned long long)A.PageTableTwinProcessHighWaterPid, agree1);
+    /* B's directory entry names A's dropped leaf page: A's twin is reclaimed, B gets its own. */
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_P4_PA);
+    s[6] = vidmm_update(1, 0x0u, 0, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    agree2 = twin_counts_agree();
+    in_use2 = A.PageTableTwinReserveInUse;
+    high2 = A.PageTableTwinReserveHighWater;
+    CHECK(s[6] == 0 && agree2 && procA.PageTableTwins == 0u && procA.PageTableTwinHighWater == 1u &&
+          proc.PageTableTwins == 5u && proc.PageTableTwinHighWater == 5u && in_use2 == 5 && high2 == 6,
+          "a reclaim moves the count from A to B, the high-waters stay at their peaks (B %u/%u, A %u/%u, in use "
+          "%ld, adapter high-water %ld, agree %d)", proc.PageTableTwins, proc.PageTableTwinHighWater,
+          procA.PageTableTwins, procA.PageTableTwinHighWater, (long)in_use2, (long)high2, agree2);
+    /* The reserve exhausted: B's next new table gets no twin. */
+    reserve_exhaust();
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, UINT64_C(0x3d000000));      /* entry 1 (the entries start at StartIndex) */
+    s[7] = vidmm_update(1, 0x0u, 1, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    agree3 = twin_counts_agree();
+    exhaustions = A.PageTableTwinReserveExhaustions;
+    CHECK(s[7] == 0 && agree3 && exhaustions == 1 && A.PageTableTwinExhaustionPid == 0x1234 &&
+          A.PageTableTwinExhaustionProcessTwins == 5 && model.twin_journal == 1u && model.twin_journal_pid == 0x1234u &&
+          model.twin_journal_twins == 5u && model.twin_journal_in_use == 5u && TWIN_EVIDENCE_PENDING(),
+          "the exhaustion is recorded with the process that met it (its id and its twins) and journalled, and the "
+          "diagnostics part is due (exhaustions %ld, pid 0x%llx, twins %ld, journal %u pid 0x%llx twins %lu "
+          "in use %lu, evidence %d)", (long)exhaustions, (unsigned long long)A.PageTableTwinExhaustionPid,
+          (long)A.PageTableTwinExhaustionProcessTwins, model.twin_journal,
+          (unsigned long long)model.twin_journal_pid, (unsigned long)model.twin_journal_twins,
+          (unsigned long)model.twin_journal_in_use, TWIN_EVIDENCE_PENDING());
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1912,6 +2011,7 @@ int main(void)
     a_unmap();
     a_revoke();
     u_update_path();
+    b_reserve_diagnostics();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
 }

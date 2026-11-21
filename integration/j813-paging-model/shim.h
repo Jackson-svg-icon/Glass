@@ -211,6 +211,9 @@ typedef struct _AGXW_PROCESS {
     LONG G17DroppedUpdates;
     uint64_t G17FirstDropVa;
     ULONG G17FirstDropDetail, G17FirstDropOperation, G17FirstDropLevel, G17FirstDropFlags;
+    /* the reserve diagnostics: the process's id, its live twins and their high-water */
+    HANDLE OwnerProcessId;
+    ULONG PageTableTwins, PageTableTwinHighWater;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 typedef struct _AGXW_DEVICE {
     ULONG Magic;
@@ -295,6 +298,9 @@ struct _AGXW_ADAPTER {
     LONG64 PagingSinglePageLowVa, PagingSinglePageHighVa, PagingSinglePageFirstPfn, PagingShadowFirstVa,
         PagingShadowFirstAllocationGeneration, PagingShadowFirstProcessOrdinal;
     volatile LONG64 LocalSegmentNativeLeafPages, LocalSegmentUnexpectedShadowPages, LocalSegmentMixedNativePages;
+    /* the reserve diagnostics */
+    volatile LONG PageTableTwinProcessHighWater, PageTableTwinExhaustionProcessTwins;
+    LONG64 PageTableTwinProcessHighWaterPid, PageTableTwinExhaustionPid, PageTableTwinExhaustionOrdinal;
 };
 
 /* What the paging code calls in other kernel files: model.c (the stand-in). */
