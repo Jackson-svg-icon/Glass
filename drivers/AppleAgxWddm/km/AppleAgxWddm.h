@@ -4127,6 +4127,11 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingVirtualPastAllocation;
     volatile LONG PagingVirtualPhaseMismatch;
     volatile LONG PagingVirtualOverlapZeroMarked;
+    /* Part 8 (the coordinator's ruling on P2), appended: UNMAPs whose device
+     * or allocation handle does not resolve, is NULL over an allocation's
+     * entries, or names another allocation than the entries in its range:
+     * the range is unmapped as for any UNMAP. */
+    volatile LONG PagingUnmapHandleMismatches;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4508,8 +4513,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bd70 for part 8's not-owned split (ruling 2, appended);
  * -> 0x5bd78 for part 8's ledger stamp mismatches (point 2(a), appended);
  * -> 0x5bd80 for part 8's destroyed-while-mapped counts (point 2(b), appended);
- * -> 0x5bd88 for part 8's converted VIRTUAL refusals (point 1, appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd88u,
+ * -> 0x5bd88 for part 8's converted VIRTUAL refusals (point 1, appended);
+ * -> 0x5bd90 for part 8's UNMAP handle mismatches (P2, appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd90u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5947,6 +5953,9 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 /* Part 8 (point 2(b)): an allocation destroyed while still mapped; its
  * entries unmapped by the UNMAP path (the entries in the where's count). */
 #define AGXW_RULE_C_DETAIL_DESTROYED_MAPPED 36u
+/* Part 8 (P2): an UNMAP whose handles do not match the range it names; the
+ * range unmapped as for any UNMAP. */
+#define AGXW_RULE_C_DETAIL_UNMAP_HANDLE_MISMATCH 37u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */
@@ -5967,8 +5976,18 @@ BOOLEAN AgxwRootWithoutTwinLocked(
     _In_opt_ HANDLE OwnerProcess,
     ULONG Operation,
     _Out_ uint64_t *PhysicalAddress);
+/* DeviceLock must be held. Part 8 (the coordinator's ruling on P1): what
+ * DestroyAllocation does with the ledger. It never fails and never unmaps:
+ * the live entries still carrying the allocation's stamp are counted
+ * (entries and pages) and journalled as "allocation destroyed while still
+ * mapped", and stay live with a stamp no allocation has any more, which no
+ * lookup matches. */
+VOID AgxwApertureNoteDestroyedAllocationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    uint64_t Stamp);
 /* DeviceLock must be held (and is held again on return; an UNMAP's waits
- * release it). Part 8 (point 2(b)): DestroyAllocation's purge. Every live
+ * release it). Part 8 (point 2(b)): DestroyAllocation's purge, not called
+ * since the ruling on P1 (boot 2's list). Every live
  * ledger entry of the allocation Allocation names with stamp Stamp is
  * unmapped by the UNMAP path itself (AgxwApertureRequestLocked), with its
  * outcomes and bounds, before the allocation's memory is freed. Counted and

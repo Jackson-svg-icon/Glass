@@ -3774,6 +3774,15 @@ static NTSTATUS AgxwApertureRequestLocked(
     return status;
 }
 
+/* Part 8 (P1): DestroyAllocation's count (AppleAgxWddm.h). Not written yet:
+ * the cases come first. */
+_Use_decl_annotations_
+VOID AgxwApertureNoteDestroyedAllocationLocked(PAGXW_ADAPTER Adapter, uint64_t Stamp)
+{
+    AGXW_UNUSED(Adapter);
+    AGXW_UNUSED(Stamp);
+}
+
 static NTSTATUS AgxwPagingFailClosed(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args, NTSTATUS InternalStatus);
 

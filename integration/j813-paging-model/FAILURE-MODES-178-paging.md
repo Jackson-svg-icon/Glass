@@ -243,3 +243,19 @@ T11 is split:
 | T11c | G17 | FILL / TRANSFER | an address out of the allocation offset's 16 KiB phase | leaves not used: FILL through the backing; TRANSFER zero-and-mark | live pieces: pattern / zero | nobody / the owner | p8_virtual_phase_mismatch |
 | T11d | G17 | TRANSFER | every page established, a chunk writing another's source | zero-and-mark | every live piece of the range, zero | the owner | c10f_virtual_transfer_overlap |
 | T11L | legacy | any | the phase, the overlap, the range past the allocation | refused before any byte, as before | none | nobody | p8_virtual_legacy_point1_refusals |
+
+## P1 and P2: the fresh reader's two findings in the purge at destroy
+
+The fresh reader, as relayed:
+- P1 (Critical): "if the purge's UNMAP fails, DestroyAllocation returns that status with the entries still mapped (Memory.c:16875-16880; the reader saw ALLOCATION_BUSY). It is not the one stop, so if Windows frees the memory, the ledger still maps pages Windows took back."
+- P2 (High): "after the purge, VidMm's own later UNMAP of that range still names the destroyed allocation's handle. It fails AgxwPagingOwnersValidLocked and is refused (Paging.c:3451-3463), and a refused paging request is the stop."
+
+P2's gap in the harness was real. p8_destroy_mapped_no_new_allocation never freed the handle, so the model's owner check resolved it where the real one does not. The real AgxwAllocationValid fails on freed memory, because the destroy clears Adapter and Magic. The model now frees the handle (p8_free), and the case is red.
+
+The coordinator's ruling (verbatim, in part): "Part (b), the purge at destroy, comes OUT of the destroy path for boot 178; part (a), the stamp, stays; P2 is fixed in the UNMAP. [...] It never fails and never unmaps. Under DeviceLock it only looks for live entries carrying the allocation's stamp, counts them (entries and pages) and journals "allocation destroyed while still mapped" [...] An UNMAP is governed by its range. It is never refused for the device or allocation handle it names: a handle that does not resolve, is NULL, or does not match the entries is counted and journalled under its own name, and the range is unmapped as for any UNMAP; with nothing live in the range it succeeds and does nothing."
+
+- P1'. DestroyAllocation calls AgxwApertureNoteDestroyedAllocationLocked. It counts and journals, and never fails or unmaps. The entries stay live with a stamp no allocation has any more. Case p8_destroy_counts_only: success; the entry live with the dead stamp; no revoke; counted and journalled; a new allocation at the address reaches no old page.
+- P2'. An UNMAP is never refused for its handles: it is unmapped as for any UNMAP, with the mismatch counted (PagingUnmapHandleMismatches, registry AgxwP8UnmapHandleMismatch) and journalled (rule C detail 37). Microsoft's page says nothing about an UNMAP after DestroyAllocation. On UnmapApertureSegment it says only "hAllocation is NULL when a DMA buffer is unmapped from the aperture segment because DMA buffers are not explicitly created by the driver" and "hDevice is NULL for the primary allocation". Cases:
+  - p8_unmap_freed_handle, p8_unmap_null_handle and p8_unmap_other_allocation_handle: each revokes what is live and succeeds, and a second UNMAP does nothing more;
+  - p8_destroy_mapped_no_new_allocation, whose handle is now freed.
+- AgxwApertureUnmapDestroyedAllocationLocked and its cases stay in the tree, not called. The purge goes on boot 2's list, "with P1 settled".

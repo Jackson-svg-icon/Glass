@@ -988,6 +988,119 @@ static void p8_ledger_replay_new_allocation(void)
           "(tables %d, 0x%08x 0x%08x, mismatches %ld)", ok, s[0], s[1], (long)A.PagingLedgerStampMismatches);
 }
 
+/* P2: an allocation's memory freed. The real handle then names freed pool:
+ * AgxwAllocationValid fails, so the plan, the stamp and the owner checks do
+ * not resolve it. */
+static void p8_free(HANDLE h)
+{
+    int i = model_allocation_index(h);
+
+    if (i >= 0) model.allocation[i] = NULL;
+}
+
+/* P1 as ruled: DestroyAllocation's only ledger work, the count, as Memory.c
+ * calls it (DeviceLock held, before the memory is freed). */
+static void p8_destroy_note(HANDLE h)
+{
+    AgxwPagingLock(&A);
+    AgxwApertureNoteDestroyedAllocationLocked(&A, AgxwAllocationStampLocked(&A, h));
+    AgxwPagingUnlock(&A);
+}
+
+/* A live entry with exactly this stamp exists. */
+static int p8_live_entry_with_stamp(uint64_t stamp)
+{
+    for (ULONG i = 0u; i < A.ApertureMappingCount; i++)
+        if (A.ApertureMappings[i].InUse && !A.ApertureMappings[i].Dummy && A.ApertureMappings[i].AllocationStamp == stamp)
+            return 1;
+    return 0;
+}
+
+/* P1 (the coordinator's ruling): a destroy with the MAP held never fails and
+ * never unmaps. The entry stays live with a stamp no allocation has any
+ * more, counted and journalled; a new allocation at the recycled address
+ * matches it in no lookup, and its FILL and TRANSFER write no byte to the
+ * old pages. */
+static void p8_destroy_counts_only(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const uintptr_t fresh = 0x1309;
+    PAGXW_PAGE_TABLE_SHADOW leaf;
+    PFN_NUMBER pfns[4];
+    uint8_t old[16384];
+    uint64_t stamp, entry0;
+    LONG revoked;
+    unsigned journal;
+    NTSTATUS s[3];
+    int ok, kept;
+
+    begin("C", "p8_destroy_counts_only");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    memcpy(old, v_frame((uintptr_t)x, 0), sizeof(old));
+    leaf = twin_of(U_LEAF_PA, &proc);
+    entry0 = leaf != NULL ? twin_get(leaf, 0) : 0u;
+    stamp = AgxwAllocationStampLocked(&A, x);
+    revoked = A.PagingRevokedLeaves;
+    journal = model.journal;
+    p8_destroy_note(x);
+    p8_free(x);
+    ok = ok && p8_live_entry_with_stamp(stamp) && leaf != NULL && twin_get(leaf, 0) == entry0 &&
+         A.PagingRevokedLeaves == revoked && A.PagingDestroyedMappedEntries == 1 &&
+         A.PagingDestroyedMappedPages == 4 && model.journal == journal + 1u;
+    model_add_allocation(x);                                  /* a new allocation at the recycled address */
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = backing_pfn(fresh, i);
+    s[0] = vidmm_map(&dev, x, 20200, 4, 0, pfns);
+    s[1] = v_fill(x, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA + 3u * 16384u);
+    s[2] = v_transfer(x, 0, 16384u, U_LEAF_VA, U_LEAF_VA + 3u * 16384u);
+    kept = memcmp(old, v_frame((uintptr_t)x, 0), sizeof(old)) == 0;
+    CHECK(ok && all_success(s, 3) && kept && p8_live_entry_with_stamp(stamp) && A.PagingLedgerStampMismatches != 0,
+          "a destroy with the MAP held never unmaps: the entry stays live with a dead stamp, counted and "
+          "journalled, and a new allocation at the address reaches no old page (tables %d, 0x%08x 0x%08x 0x%08x, "
+          "kept %d, entries %ld pages %ld)", ok, s[0], s[1], s[2], kept, (long)A.PagingDestroyedMappedEntries,
+          (long)A.PagingDestroyedMappedPages);
+}
+
+/* P2 (the coordinator's ruling): an UNMAP is governed by its range, never
+ * refused for the handles it names. After a destroy with the MAP held and
+ * the memory freed, VidMm's UNMAP of the range with the freed handle, with
+ * NULL, or with another live allocation's handle revokes what is live in it
+ * and succeeds, the mismatch counted; a second UNMAP does nothing more. */
+static void p8_unmap_handle_case(const char *name, int which)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW leaf;
+    uint64_t stamp;
+    LONG revoked[2];
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", name);
+    ok = v_tables(x, y);
+    leaf = twin_of(U_LEAF_PA, &proc);
+    stamp = AgxwAllocationStampLocked(&A, x);
+    if (which == 0) {
+        p8_destroy_note(x);
+        p8_free(x);
+    }
+    revoked[0] = A.PagingRevokedLeaves;
+    s[0] = vidmm_unmap(&dev, which == 0 ? x : which == 1 ? NULL : y, 20000, 4);
+    revoked[1] = A.PagingRevokedLeaves;
+    s[1] = vidmm_unmap(&dev, which == 0 ? x : which == 1 ? NULL : y, 20000, 4);   /* again: nothing more */
+    CHECK(ok && leaf != NULL && all_success(s, 2) && !p8_live_entry_with_stamp(stamp) && twin_get(leaf, 0) == 0u &&
+              revoked[1] > revoked[0] && A.PagingRevokedLeaves == revoked[1] && A.PagingUnmapHandleMismatches >= 1,
+          "an UNMAP of a live range is never refused for its handle: what is live is revoked, success, the mismatch "
+          "counted, and a second UNMAP does nothing more (tables %d, 0x%08x 0x%08x, mismatches %ld, revoked %ld->%ld)",
+          ok, s[0], s[1], (long)A.PagingUnmapHandleMismatches, (long)revoked[0], (long)A.PagingRevokedLeaves);
+}
+
+static void p8_unmap_handle_cases(void)
+{
+    p8_unmap_handle_case("p8_unmap_freed_handle", 0);
+    p8_unmap_handle_case("p8_unmap_null_handle", 1);
+    p8_unmap_handle_case("p8_unmap_other_allocation_handle", 2);
+}
+
 /* Point 2(b): DestroyAllocation's purge, called as Memory.c's
  * AgxwDestroyAllocationSingle calls it (DeviceLock held, before the
  * allocation's memory is freed). */
@@ -1034,6 +1147,7 @@ static void p8_destroy_mapped_no_new_allocation(void)
     dummy = p8_no_live_entry(x, stamp);
     revoked[0] = A.PagingRevokedLeaves;
     marks[0] = process_marks(&d);
+    p8_free(x);                                                /* P2: the handle names freed memory now */
     s[1] = vidmm_unmap(&dev, x, 20000, 4);                     /* VidMm's own UNMAP, later */
     revoked[1] = A.PagingRevokedLeaves;
     marks[1] = process_marks(&d);
@@ -1140,4 +1254,6 @@ static void cases_178_paging(void)
     p8_destroy_mapped_no_new_allocation();
     p8_destroy_mapped_then_new_allocation();
     p8_destroy_unmapped_does_nothing();
+    p8_destroy_counts_only();
+    p8_unmap_handle_cases();
 }
