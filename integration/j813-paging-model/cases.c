@@ -2539,6 +2539,52 @@ static void c_copy_page_table_entries(void)
           "(0x%08x, skipped %ld)", sc, (long)A.PagingCopyRangesSkipped);
 }
 
+
+/* The frame set's capacity, made one while the gate is waited for (c12e):
+ * the range's one valid entry fills it exactly, and the allocation's old
+ * binding is one more. */
+static SIZE_T c12e_pages;
+static void c12e_small_capacity(void) { c12e_pages = A.AperturePageCount; A.AperturePageCount = 1u; }
+
+/* C52, C53: the leaf at U_LEAF_VA names X, GPU work never ends, and the
+ * forced UPDATE's enumeration fails or its frame set would be truncated. */
+static void c_forced_unproven(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[3], su, sm;
+
+    for (int which = 0; which < 2; which++) {
+        begin("C", which == 0 ? "c12d_forced_enumeration_fails" : "c12e_forced_frames_at_capacity");
+        A.ProcessList = &proc;
+        proc.NumPasid = 1u;
+        model_add_allocation(x);
+        model_add_allocation(y);
+        s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+        s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+        t = u_leaf_mapped(x, 20000, &s[2], &su);
+        model.shadow_writer = TRUE;
+        model.gate_never = TRUE;
+        model.old_frames[0] = backing_pfn((uintptr_t)y, 0) >> 2;
+        model.old_frame_count = 1u;
+        if (which == 0)
+            model.old_frames_status = STATUS_INSUFFICIENT_RESOURCES;   /* the enumeration fails */
+        else
+            model.on_gate = c12e_small_capacity;
+        u_ptes_aperture(20100);
+        sm = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+        if (which == 1) A.AperturePageCount = c12e_pages;
+        CHECK(all_success(s, 3) && su == 0 && t != NULL && !NT_SUCCESS(sm) && model.applies_waived == 0u &&
+              A.PagingShadowWriterWaivedAllocation == NULL && !leaf_names(twin_get(t, 0), (uintptr_t)y, 0) &&
+              !leaf_names(page_get(vidmm_table_page, 0), (uintptr_t)y, 0) && model.journal >= 1u &&
+              (model.journal_detail >> 48) == (which == 0 ? 0xfff3u : 0xfff4u),
+              "%s: the cut-off is unproven, so the update is not applied, no waiver is set, and the call fails, "
+              "journalled with its own reason (0x%08x, applied %u, reason 0x%llx)",
+              which == 0 ? "the old bindings' enumeration fails" : "the frame set is exactly at capacity with one "
+              "more to add", sm, model.applies_waived, (unsigned long long)(model.journal_detail >> 48));
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2568,6 +2614,7 @@ int main(void)
     a_rebuild();
     c_virtual_ops();
     c_shadow_writer();
+    c_forced_unproven();
     c_copy_page_table_entries();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
