@@ -129,10 +129,18 @@ typedef enum _DXGK_BUILDPAGINGBUFFER_OPERATION {
     DXGK_OPERATION_MAP_MMU = 19, DXGK_OPERATION_UNMAP_MMU = 20,
     DXGK_OPERATION_NOTIFY_RESIDENCY2 = 21, DXGK_OPERATION_NOTIFY_ALLOC = 22
 } DXGK_BUILDPAGINGBUFFER_OPERATION;
-typedef enum { DXGK_PAGETABLEUPDATE_CPU_VIRTUAL = 0, DXGK_PAGETABLEUPDATE_GPU_VIRTUAL = 1 } DXGK_PAGETABLEUPDATE_MODE;
+/* d3dkmddi.h 2055-2060 */
+typedef enum _DXGK_PAGETABLEUPDATEMODE {
+    DXGK_PAGETABLEUPDATE_CPU_VIRTUAL, DXGK_PAGETABLEUPDATE_GPU_VIRTUAL, DXGK_PAGETABLEUPDATE_GPU_PHYSICAL
+} DXGK_PAGETABLEUPDATEMODE;
 typedef struct { UINT SegmentId; UINT Padding; UINT64 SegmentOffset; } D3DGPU_PHYSICAL_ADDRESS;
-typedef union { struct { UINT CacheCoherent : 1; UINT Reserved : 31; }; UINT Value; } DXGK_MAPAPERTUREFLAGS;
-typedef struct { UINT Value; } DXGK_UPDATEPAGETABLEFLAGS;
+/* d3dkmddi.h 4662-4673 */
+typedef struct _DXGK_MAPAPERTUREFLAGS { union { struct { UINT CacheCoherent : 1; UINT Reserved : 31; }; UINT Value; }; }
+    DXGK_MAPAPERTUREFLAGS;
+/* d3dkmddi.h 2081-2095, at the interface version this driver builds (below WDDM 3.1: no NativeFence) */
+typedef struct _DXGK_UPDATEPAGETABLEFLAGS {
+    UINT Repeat : 1; UINT InitialUpdate : 1; UINT NotifyEviction : 1; UINT Use64KBPages : 1; UINT Reserved : 28;
+} DXGK_UPDATEPAGETABLEFLAGS;
 typedef UINT64 D3DGPU_VIRTUAL_ADDRESS;
 /* DXGK_PTE (d3dkmddi.h): 19 flag bits, then the page number. */
 typedef struct _DXGK_PTE {
@@ -154,18 +162,21 @@ typedef struct {
     HANDLE hDevice, hAllocation; UINT SegmentId; SIZE_T OffsetInPages, NumberOfPages;
     PHYSICAL_ADDRESS DummyPage;
 } DXGK_BUILDPAGINGBUFFER_UNMAPAPERTURESEGMENT;
-/* DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE (d3dkmddi.h), the members the real UPDATE
- * path reads; the field order here is not the WDK's (the code reads by name). */
-typedef union { D3DGPU_VIRTUAL_ADDRESS GpuVirtual; VOID *CpuVirtual; } DXGK_PAGETABLEUPDATEADDRESS;
-typedef struct {
-    UINT PageTableLevel; DXGK_PAGETABLEUPDATE_MODE UpdateMode; DXGK_PAGETABLEUPDATEADDRESS PageTableAddress;
-    DXGK_PTE *pPageTableEntries; UINT StartIndex, NumPageTableEntries; DXGK_UPDATEPAGETABLEFLAGS Flags;
-    UINT64 FirstPteVirtualAddress; HANDLE hAllocation; SIZE_T AllocationOffsetInBytes; HANDLE hProcess;
-    UINT64 DriverProtection; UINT Reserved0; DXGK_PTE *pPageTableEntries64KB;
+/* d3dkmddi.h 2062-2070 */
+typedef struct _DXGK_PAGETABLEUPDATEADDRESS {
+    union { PVOID CpuVirtual; D3DGPU_PHYSICAL_ADDRESS GpuPhysical; D3DGPU_VIRTUAL_ADDRESS GpuVirtual; };
+} DXGK_PAGETABLEUPDATEADDRESS;
+/* d3dkmddi.h 4693-4709, in the header's order */
+typedef struct _DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE {
+    UINT PageTableLevel; HANDLE hAllocation; DXGK_PAGETABLEUPDATEADDRESS PageTableAddress;
+    DXGK_PTE *pPageTableEntries; UINT StartIndex; UINT NumPageTableEntries; UINT Reserved0;
+    DXGK_UPDATEPAGETABLEFLAGS Flags; UINT64 DriverProtection; UINT64 AllocationOffsetInBytes; HANDLE hProcess;
+    DXGK_PAGETABLEUPDATEMODE UpdateMode; DXGK_PTE *pPageTableEntries64KB; D3DGPU_VIRTUAL_ADDRESS FirstPteVirtualAddress;
 } DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE;
-typedef struct {
-    D3DGPU_PHYSICAL_ADDRESS RootPageTableAddress; D3DGPU_VIRTUAL_ADDRESS StartVirtualAddress, EndVirtualAddress;
-    HANDLE hProcess;
+/* d3dkmddi.h 4685-4691 */
+typedef struct _DXGK_BUILDPAGINGBUFFER_FLUSHTLB {
+    D3DGPU_PHYSICAL_ADDRESS RootPageTableAddress; HANDLE hProcess;
+    D3DGPU_VIRTUAL_ADDRESS StartVirtualAddress; D3DGPU_VIRTUAL_ADDRESS EndVirtualAddress;
 } DXGK_BUILDPAGINGBUFFER_FLUSHTLB;
 /* d3dkmddi.h (WDK 26100.6584), in the header's order. */
 typedef struct {
@@ -184,13 +195,15 @@ typedef struct {
     DXGK_MEMORY_TRANSFER_DIRECTION TransferDirection; DXGK_TRANSFERVIRTUALFLAGS Flags;
     D3DGPU_VIRTUAL_ADDRESS DestinationPageTable;
 } DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL;
+/* d3dkmddi.h 4880-5075, in the header's order; the union carries the members the
+ * paging code reads (the header's has more). */
 typedef struct _DXGKARG_BUILDPAGINGBUFFER {
     VOID *pDmaBuffer;
     UINT DmaSize;
     VOID *pDmaBufferPrivateData;
     UINT DmaBufferPrivateDataSize;
     DXGK_BUILDPAGINGBUFFER_OPERATION Operation;
-    HANDLE hSystemContext;
+    UINT MultipassOffset;
     union {
         DXGK_BUILDPAGINGBUFFER_MAPAPERTURESEGMENT MapApertureSegment;
         DXGK_BUILDPAGINGBUFFER_UNMAPAPERTURESEGMENT UnmapApertureSegment;
@@ -198,7 +211,11 @@ typedef struct _DXGKARG_BUILDPAGINGBUFFER {
         DXGK_BUILDPAGINGBUFFER_FLUSHTLB FlushTlb;
         DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL TransferVirtual;
         DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL FillVirtual;
+        struct { UINT Reserved[64]; } Reserved;
     };
+    HANDLE hSystemContext;
+    D3DGPU_VIRTUAL_ADDRESS DmaBufferGpuVirtualAddress;
+    UINT DmaBufferWriteOffset;
 } DXGKARG_BUILDPAGINGBUFFER;
 typedef struct { HANDLE hContext; D3DGPU_PHYSICAL_ADDRESS Address; UINT NumEntries; } DXGKARG_SETROOTPAGETABLE;
 

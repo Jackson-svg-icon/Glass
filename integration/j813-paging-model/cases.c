@@ -1661,7 +1661,7 @@ static NTSTATUS vidmm_update(UINT level, UINT flags, UINT start, UINT count, UIN
     a.UpdatePageTable.pPageTableEntries = u_ptes;
     a.UpdatePageTable.StartIndex = start;
     a.UpdatePageTable.NumPageTableEntries = count;
-    a.UpdatePageTable.Flags.Value = flags;
+    memcpy(&a.UpdatePageTable.Flags, &flags, sizeof(flags));   /* the header's struct has no Value */
     a.UpdatePageTable.FirstPteVirtualAddress = va;
     a.UpdatePageTable.hAllocation = alloc;
     a.UpdatePageTable.hProcess = process;
