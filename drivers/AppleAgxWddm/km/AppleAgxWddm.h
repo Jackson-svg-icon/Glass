@@ -5894,6 +5894,20 @@ BOOLEAN AgxwRootWithoutTwinLocked(
     _In_opt_ HANDLE OwnerProcess,
     ULONG Operation,
     _Out_ uint64_t *PhysicalAddress);
+/* DeviceLock must be held. Part 8, for SetRootPageTable (178-setroot, the
+ * coordinator's ruling on open point 3: a smaller NumEntries is honoured).
+ * Root entries FirstEntry to the root's last (agxw_page_table_entry_count(2))
+ * written invalid in the twin only, and only when the live twin at
+ * RootHardwarePhysical is a root of exactly OwnerProcess and no page-table
+ * transaction is open. *ValidBefore: how many of them were valid. FALSE,
+ * with nothing written and *ValidBefore 0, otherwise. Marks, flushes and
+ * journals nothing. FirstEntry 0 covers NumEntries 0. */
+BOOLEAN AgxwRootTwinInvalidateFromLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    uint64_t RootHardwarePhysical,
+    _In_ HANDLE OwnerProcess,
+    ULONG FirstEntry,
+    _Out_ ULONG *ValidBefore);
 /* DeviceLock must be held. Rule B: TRUE when HardwarePhysical is a live
  * twin owned by exactly OwnerProcess and recorded as its root (RootOwner). */
 BOOLEAN AgxwRecordedRootTwinLocked(

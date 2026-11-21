@@ -698,6 +698,143 @@ static void p8_census_virtual_ops(void)
           (long)A.VaDiagOpOtherCount, (long)A.VaDiagOpOtherLastCode, (unsigned long)A.PagingEvidencePending);
 }
 
+/* The SetRoot helper (FAILURE-MODES-178-paging.md, S1-S8). The paging
+ * process's tables of v_tables: proc's root twin, its entry r valid. */
+static PAGXW_PAGE_TABLE_SHADOW p8_root(ULONG *r)
+{
+    const struct ntasi_agx_uat_params *u = &AgxwHardwareProfile(&A)->uat;
+    *r = ntasi_agx_uat_index(u, U_LEAF_VA, 1);
+    return twin_of(U_P6_PA, &proc);
+}
+
+/* S1, S2, S5, S6, S7: entries F to the last of proc's root, all valid, with
+ * a COPY mark on F; the helper from F. */
+static void p8_root_invalidate_from(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const ULONG entries = (ULONG)agxw_page_table_entry_count(2u);
+    PAGXW_PAGE_TABLE_SHADOW root;
+    uint64_t pointer, generation = 0u, bloom = 0u, vidmm[64];
+    ULONG r = 0u, first, valid = 99u, i, d = 0u;
+    LONG marks;
+    unsigned journal, notes, tlbi;
+    BOOLEAN done;
+    int ok, kept = 1, cleared = 1, untouched = 1;
+
+    begin("C", "p8_root_invalidate_from");
+    ok = v_tables(x, y);
+    root = p8_root(&r);
+    pointer = root != NULL ? twin_get(root, r) : 0u;
+    first = r + 1u < entries ? r + 1u : r;
+    for (i = first; root != NULL && i < entries; i++) twin_set(root, i, pointer);
+    if (root != NULL) {
+        AgxwCopyMarkSetLocked(&A, root, first);
+        generation = root->Generation;
+        bloom = root->LeafFrameBloom;
+    }
+    for (i = 0u; i < entries && i < 64u; i++) vidmm[i] = page_get(u_page6, i);
+    marks = process_marks(&d);
+    journal = model.journal; notes = model.g17_flush_notes; tlbi = model.tlbi;
+    done = root != NULL &&
+           AgxwRootTwinInvalidateFromLocked(&A, (uint64_t)root->HardwarePhysicalAddress.QuadPart, &proc, first, &valid);
+    for (i = first; root != NULL && i < entries; i++) if (twin_get(root, i) != 0u) cleared = 0;
+    for (i = 0u; root != NULL && i < first; i++) if (i == r && twin_get(root, i) != pointer) kept = 0;
+    for (i = 0u; i < entries && i < 64u; i++) if (page_get(u_page6, i) != vidmm[i]) untouched = 0;
+    CHECK(ok && root != NULL && (pointer & 1u) != 0u && done && valid == entries - first && cleared && kept &&
+              untouched && root->CopyMarkCount == 0u && A.PagingCopyMarkedTwins == 0 && root->Generation == generation &&
+              root->LeafFrameBloom == bloom && process_marks(&d) == marks && model.journal == journal &&
+              model.g17_flush_notes == notes && model.tlbi == tlbi && A.PagingPoisoned == 0 && model.gpu_off_calls == 0u,
+          "the helper writes the process's root entries from F to the last invalid in the twin only, keeps those "
+          "below F, counts the valid ones, clears their COPY marks, and marks, flushes and journals nothing (tables "
+          "%d, done %d, valid %lu of %lu, cleared %d, kept %d, VidMm's page untouched %d, marks %lu)", ok, done,
+          (unsigned long)valid, (unsigned long)(entries - first), cleared, kept, untouched,
+          root != NULL ? (unsigned long)root->CopyMarkCount : 99ul);
+}
+
+/* S8: FirstEntry 0 (NumEntries 0) writes every entry invalid; one past the
+ * last writes nothing and succeeds. */
+static void p8_root_invalidate_all_and_past_end(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const ULONG entries = (ULONG)agxw_page_table_entry_count(2u);
+    PAGXW_PAGE_TABLE_SHADOW root;
+    uint64_t pointer;
+    ULONG r = 0u, valid[2] = {99u, 99u}, i;
+    BOOLEAN done[2];
+    int ok, cleared = 1;
+
+    begin("C", "p8_root_invalidate_all_and_past_end");
+    ok = v_tables(x, y);
+    root = p8_root(&r);
+    pointer = root != NULL ? twin_get(root, r) : 0u;
+    done[0] = root != NULL &&
+              AgxwRootTwinInvalidateFromLocked(&A, (uint64_t)root->HardwarePhysicalAddress.QuadPart, &proc, entries,
+                                               &valid[0]);
+    ok = ok && root != NULL && twin_get(root, r) == pointer;
+    done[1] = root != NULL &&
+              AgxwRootTwinInvalidateFromLocked(&A, (uint64_t)root->HardwarePhysicalAddress.QuadPart, &proc, 0u,
+                                               &valid[1]);
+    for (i = 0u; root != NULL && i < entries; i++) if (twin_get(root, i) != 0u) cleared = 0;
+    CHECK(ok && (pointer & 1u) != 0u && done[0] && valid[0] == 0u && done[1] && valid[1] == 1u && cleared &&
+              page_get(u_page6, r) != 0u,
+          "past the last entry the helper writes nothing; from entry 0 it writes the whole root invalid in the twin "
+          "(tables %d, %d/%lu, %d/%lu, cleared %d)", ok, done[0], (unsigned long)valid[0], done[1],
+          (unsigned long)valid[1], cleared);
+}
+
+/* S3: never a twin that is not OwnerProcess's own root. */
+static void p8_root_invalidate_not_its_root(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW root, leaf;
+    uint64_t pointer, entry0;
+    ULONG r = 0u, valid[3] = {99u, 99u, 99u};
+    BOOLEAN done[3];
+    int ok;
+
+    begin("C", "p8_root_invalidate_not_its_root");
+    ok = v_tables(x, y);
+    two_processes();
+    root = p8_root(&r);
+    leaf = twin_of(U_LEAF_PA, &proc);
+    pointer = root != NULL ? twin_get(root, r) : 0u;
+    entry0 = leaf != NULL ? twin_get(leaf, 0) : 0u;
+    done[0] = root != NULL &&
+              AgxwRootTwinInvalidateFromLocked(&A, (uint64_t)root->HardwarePhysicalAddress.QuadPart, &procA, 0u,
+                                               &valid[0]);
+    done[1] = leaf != NULL &&
+              AgxwRootTwinInvalidateFromLocked(&A, (uint64_t)leaf->HardwarePhysicalAddress.QuadPart, &proc, 0u,
+                                               &valid[1]);
+    done[2] = AgxwRootTwinInvalidateFromLocked(&A, UINT64_C(0x7fff0000), &proc, 0u, &valid[2]);
+    CHECK(ok && root != NULL && leaf != NULL && (pointer & 1u) != 0u && (entry0 & 1u) != 0u && !done[0] &&
+              !done[1] && !done[2] && valid[0] == 0u && valid[1] == 0u && valid[2] == 0u &&
+              twin_get(root, r) == pointer && twin_get(leaf, 0) == entry0,
+          "another process's root, the process's own leaf and an address no twin has are never written (tables %d, "
+          "%d %d %d)", ok, done[0], done[1], done[2]);
+}
+
+/* S4: never a twin under an open page-table transaction. */
+static void p8_root_invalidate_transaction_open(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW root;
+    uint64_t pointer;
+    ULONG r = 0u, valid = 99u;
+    BOOLEAN done;
+    int ok;
+
+    begin("C", "p8_root_invalidate_transaction_open");
+    ok = v_tables(x, y);
+    root = p8_root(&r);
+    pointer = root != NULL ? twin_get(root, r) : 0u;
+    A.PageTableTransactionInUse = 1;
+    done = root != NULL &&
+           AgxwRootTwinInvalidateFromLocked(&A, (uint64_t)root->HardwarePhysicalAddress.QuadPart, &proc, 0u, &valid);
+    A.PageTableTransactionInUse = 0;
+    CHECK(ok && root != NULL && (pointer & 1u) != 0u && !done && valid == 0u && twin_get(root, r) == pointer,
+          "with a page-table transaction open the helper writes nothing (tables %d, done %d)", ok, done);
+}
+
 static void cases_178_paging(void)
 {
     p8_virtual_frame_of_another_allocation();
@@ -726,4 +863,8 @@ static void cases_178_paging(void)
     p8_copy_after_paging_hole();
     p8_copy_shape_skip_after_hole();
     p8_census_virtual_ops();
+    p8_root_invalidate_from();
+    p8_root_invalidate_all_and_past_end();
+    p8_root_invalidate_not_its_root();
+    p8_root_invalidate_transaction_open();
 }

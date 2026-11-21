@@ -163,7 +163,7 @@ Verbatim: "Row T6 rests on a premise the boot has to test: that a TRANSFER whose
 - Outcomes are unchanged. Case p8_virtual_not_owned_by_side_and_mapper.
 - For boot 2: admit VidMm's own live allocationless mapping as a transfer side, if the census shows it (MEMORY-MODEL.md).
 
-### The review of ruling 1 (MEDIUM, Paging.c), as relayed
+## The review of ruling 1 (MEDIUM, Paging.c), as relayed
 
 "fail-open, with a stale GPU page-table mapping. `paging = !markable && (Update->hProcess == NULL || AgxwProcessHandleValid(...)); … if (paging) { InterlockedIncrement(&Adapter->PagingSystemNotEstablished); return STATUS_SUCCESS; }` returns success even when the touched entries were NOT written invalid (`placed` is FALSE). The paging process's old entries then stay live, with no off."
 
@@ -172,3 +172,22 @@ Verbatim: "Row T6 rests on a premise the boot has to test: that a TRANSFER whose
   - Every other skip finds both twins through live paging-process leaves, then refuses the range's shape: the owners differ, the unit or level is unknown or unequal, the entries are not whole, or the range is out of bounds. A hole cannot cause any of these.
   - The leaf base-VA skip walks the destination owner's own hierarchy, never the paging process's for a client. A hole there is the client's own one exit, which marks it. For the paging process's own leaf, the GPU never walks it and the VIRTUAL plan reads it only through its ownership check.
   - Case p8_copy_shape_skip_after_hole: a shape skip after a hole, no off.
+## The SetRoot helper: a root's entries from FirstEntry, invalid (after the merge ae44e198)
+
+The coordinator's ruling on 178-setroot's open point 3: honour a smaller NumEntries by forcing the root twin's entries at or above it invalid. The helper is `AgxwRootTwinInvalidateFromLocked(Adapter, RootHardwarePhysical, OwnerProcess, FirstEntry, *ValidBefore)`, with DeviceLock held, declared in AppleAgxWddm.h for Process.c. What it can get wrong:
+- S1. It writes past the root, or leaves an entry at or above FirstEntry valid. It must write exactly the entries from FirstEntry to the root's last (agxw_page_table_entry_count(2): 8 at a 39-bit IAS, 64 at J813's 42), and leave the entries below FirstEntry as they were.
+- S2. It writes VidMm's page. It must write the twin only.
+- S3. It writes a twin that is not OwnerProcess's own root, so one process's SetRoot changes another's tables or a non-root table. Each of these must give FALSE, with nothing written and *ValidBefore 0:
+  - another process's root;
+  - the process's own leaf or directory;
+  - an address no twin has.
+- S4. It writes a twin an open page-table transaction has prepared, under that transaction. With a transaction open it must give FALSE and write nothing.
+- S5. It leaves the twin's records inconsistent:
+  - a COPY mark on an entry it wrote invalid must go, as an UPDATE's write clears it, and PagingCopyMarkedTwins must follow;
+  - Generation (the binding epoch) must not change;
+  - the frame summary and the level must not change.
+- S6. It miscounts. *ValidBefore must be exactly the number of entries at or above FirstEntry that were valid before the write.
+- S7. It does more than it is for. It must mark no process, flush nothing, journal nothing, poison nothing and take no GPU off: a shrink is legal, and the caller counts and journals.
+- S8. FirstEntry 0, which covers NumEntries 0, must write every entry invalid. A FirstEntry past the last entry must give TRUE with nothing written.
+
+Cases p8_root_invalidate_from (S1, S2, S5, S6, S7), p8_root_invalidate_all_and_past_end (S8), p8_root_invalidate_not_its_root (S3) and p8_root_invalidate_transaction_open (S4).

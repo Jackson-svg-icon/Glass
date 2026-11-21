@@ -92,7 +92,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwTwinZeroForNewUseLocked', 'AgxwFindSystemTwinByCanonicalLocked',
                       # Part 8: (a) and (b), the VIRTUAL ops' one exit.
                       'AgxwApertureFramesMarkOwnedLocked', 'AgxwApertureFramesMarkMappersLocked', 'AgxwAllocationContentOwnerLocked',
-                      'AgxwVirtualOpPageLocked', 'AgxwVirtualOpPieceLocked', 'AgxwVirtualOpPagePiecesLocked', 'AgxwVirtualOpPageMappersLocked']
+                      'AgxwVirtualOpPageLocked', 'AgxwVirtualOpPieceLocked', 'AgxwVirtualOpPagePiecesLocked', 'AgxwVirtualOpPageMappersLocked',
+                      # Part 8: the SetRoot helper.
+                      'AgxwRootTwinInvalidateFromLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',

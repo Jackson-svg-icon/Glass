@@ -2696,6 +2696,22 @@ static BOOLEAN AgxwBindEmptyRootTwinLocked(
     return TRUE;
 }
 
+/* Part 8, for SetRootPageTable (AppleAgxWddm.h). Not written yet: the cases
+ * come first. */
+_Use_decl_annotations_
+BOOLEAN AgxwRootTwinInvalidateFromLocked(
+    PAGXW_ADAPTER Adapter, uint64_t RootHardwarePhysical, HANDLE OwnerProcess,
+    ULONG FirstEntry, ULONG *ValidBefore)
+{
+    AGXW_UNUSED(Adapter);
+    AGXW_UNUSED(RootHardwarePhysical);
+    AGXW_UNUSED(OwnerProcess);
+    AGXW_UNUSED(FirstEntry);
+    if (ValidBefore != NULL)
+        *ValidBefore = 0u;
+    return FALSE;
+}
+
 /* DeviceLock held. Rule B: TRUE when HardwarePhysical is a live twin owned by
  * exactly OwnerProcess and recorded as its root (RootOwner): the twin a root
  * path bound for it earlier, or a root a level-2 update published for it.
