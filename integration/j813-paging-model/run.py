@@ -68,7 +68,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       # Item 4: the dense ledger.
                       'AgxwApertureLedgerCompactLocked',
                       # The reserve's diagnostics.
-                      'AgxwPageTableTwinOwnerNoteLocked', 'AgxwPageTableTwinExhaustedLocked']
+                      'AgxwPageTableTwinOwnerNoteLocked', 'AgxwPageTableTwinExhaustedLocked',
+                      # A13: one construction path for a twin built from VidMm's page.
+                      'AgxwTwinBuildFrameIndex', 'AgxwPageTableTwinBuildLocked', 'AgxwPageTableRebuildNoteLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -83,7 +85,7 @@ HEADER_DEFINES = ['AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY',
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',
                   'AGXW_RESOLVE_TABLE', 'AGXW_RESOLVE_ROOT', 'AGXW_RULE_B_DETAIL_TABLE_ENTRY', 'AGXW_RULE_B_DETAIL_ROOT_NO_TWIN',
-                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
+                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_RULE_A_DETAIL_REBUILD', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
                   'AGXW_PAGING_EVIDENCE_SHADOW', 'AGXW_PAGING_EVIDENCE_GROUPS', 'AGXW_PAGING_EVIDENCE_TWINS']
 HEADER_TYPES = ['AGXW_APERTURE_MAPPING', 'AGXW_PAGE_TABLE_SHADOW']
 
@@ -179,6 +181,8 @@ def main():
     # Which form of the CPU-shadow preparation the tree has (B-3 added InitialUpdate).
     cpu_shadow = function(paging, 'AgxwPageTableTransactionPrepareCpuShadowLocked')
     gen += ['#define HARNESS_CPU_SHADOW_INITIAL %d' % (1 if 'InitialUpdate' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
+    # A13 added the table's level.
+    gen += ['#define HARNESS_CPU_SHADOW_LEVEL %d' % (1 if 'Level' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
     gen += ['#include "cases.c"']
     (out / 'gen-paging.c').write_text('\n'.join(gen) + '\n')
 

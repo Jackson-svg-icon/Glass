@@ -1281,7 +1281,10 @@ static void o_flush_root_ownership(void)
 
 /* ---- rule B: B-1 to B-3 (zeroing, the historical root, non-root tables) - */
 
-#if HARNESS_CPU_SHADOW_INITIAL
+#if HARNESS_CPU_SHADOW_LEVEL
+#define PREPARE_CPU_SHADOW(tx, cpu, owner, initial, out) \
+    AgxwPageTableTransactionPrepareCpuShadowLocked((tx), (cpu), (owner), (initial), 0u, (out))
+#elif HARNESS_CPU_SHADOW_INITIAL
 #define PREPARE_CPU_SHADOW(tx, cpu, owner, initial, out) \
     AgxwPageTableTransactionPrepareCpuShadowLocked((tx), (cpu), (owner), (initial), (out))
 #else

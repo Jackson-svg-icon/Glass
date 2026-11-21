@@ -3899,6 +3899,9 @@ typedef struct _AGXW_ADAPTER {
     LONG64 PageTableTwinProcessHighWaterPid;
     LONG64 PageTableTwinExhaustionPid;
     LONG64 PageTableTwinExhaustionOrdinal;
+    /* A13, appended: valid entries of VidMm's page that a twin built from
+     * it got invalid (AgxwPageTableTwinBuildLocked). */
+    volatile LONG PagingRebuildInvalidatedEntries;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4255,8 +4258,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    DisplayWorkerBreakCountS1 (earlier offsets unchanged): the revoke's
  *    scratch and count (ruling 1), the owner waits (ruling 2), the display
  *    removal (ruling 3) and the ledger's longest walk (item 4);
- * -> 0x5ba28 for the twin reserve's diagnostics (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba28u,
+ * -> 0x5ba28 for the twin reserve's diagnostics (appended);
+ * -> 0x5ba30 for A13's PagingRebuildInvalidatedEntries (appended, 4 bytes
+ *    and the 8-byte tail padding). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba30u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -5599,6 +5604,8 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_B_OPERATION_SET_ROOT 63u  /* not a DXGK_OPERATION: SetRootPageTable */
 /* Rule A: a leaf naming an unmapped aperture page was revoked (ruling 1). */
 #define AGXW_RULE_A_DETAIL_REVOKED 27u
+/* A13: a twin built from VidMm's page got some of its entries invalid. */
+#define AGXW_RULE_A_DETAIL_REBUILD 28u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */
