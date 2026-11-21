@@ -61,7 +61,7 @@ UNMAP's page-table cut (213) was listed by mistake: ruling 5 fixed it. Since par
     - the paging process (hProcess NULL, or a system-flagged process) stops there when its entries were written invalid, counted in `PagingSystemNotEstablished`, with no GPU off. Where nothing could be placed, the GPU goes off, as before (the review of ruling 1). This is the coordinator's ruling 1. The VIRTUAL op plans from the allocation's own ledger, so a missing paging-process leaf costs nothing until content is at stake. The one other reader of those leaves, COPY_PAGE_TABLE_ENTRIES, takes the GPU off itself when a range finds no twin after such a hole (`PagingCopyHoleGpuOffs`, a subset of `PagingGpuOffs`);
     - a process that is gone (our bookkeeping broken) takes the GPU off.
 
-    The GPU walks no system process's tables. [Placeholder: the SetRoot worker completes this sentence in its own commit, naming the refusal that holds it (in codex/j813-178-setroot), with the operator opt-out AgxwG17ReserveVa=0 and its answer.]
+    The GPU walks no system process's tables; held by the start's refusal of AgxwG17ReserveVa=0 on any G17 start on the J813 (codex/j813-178-setroot, be645e80): a present 0 fails the start, closed, with AGXW_G17_RESERVE_VA_OFF_REFUSED and a START RESERVATION journal line.
 
     Kept as refusals, because the code shows them impossible or they are the one stop: HEADER, PROCESS, FLAGS and 64K_LEVEL; the level-2 root preflight; 197; DEVICE_NOT_READY; and the shadow-writer retry. Cases:
     - p8_system_va_one_exit and p8_system_flagged_one_exit;
