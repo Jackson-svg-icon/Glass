@@ -2826,6 +2826,45 @@ static void c_after_stopping(void)
           "0x%08lx)", s[0], (unsigned long)A.PagingFailureStatus);
 }
 
+
+/* C68: the system process's leaf at U_SYS_VA maps the table page U_P4_PA
+ * through one logical entry (the construction shape), then VidMm writes that
+ * entry invalid. Then a data leaf's partial invalidation, still refused. */
+#define U_SYS_VA UINT64_C(0x400000000)
+static void c_table_leaf_inverse(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW leaf, child;
+    NTSTATUS s[4];
+    uint64_t mapped;
+
+    begin("C", "c14c_paging_table_leaf_inverse");
+    memset(u_page5, 0, sizeof(u_page5));
+    memset(u_page4, 0, sizeof(u_page4));
+    model_add_cpu_page(u_page5, U_P5_PA);
+    model_add_cpu_page(u_page4, U_P4_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_P4_PA);
+    s[0] = vidmm_update(0, 0x2u, 0, 1u, U_SYS_VA, NULL, NULL, u_page5, 0);    /* the construction shape */
+    leaf = twin_of(U_P5_PA, NULL);
+    child = twin_of(U_P4_PA, NULL);
+    mapped = leaf != NULL ? twin_get(leaf, 0) : 0u;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[1] = vidmm_update(0, 0x0u, 0, 1u, U_SYS_VA, NULL, NULL, u_page5, 0);    /* its inverse */
+    CHECK(s[0] == 0 && leaf != NULL && child != NULL && (mapped & 1u) != 0u &&
+              (mapped & U_FRAME_MASK) == ((uint64_t)child->HardwarePhysicalAddress.QuadPart & U_FRAME_MASK) &&
+              s[1] == 0 && twin_get(leaf, 0) == 0u,
+          "the paging process's one-entry table mapping is admitted, and its exact inverse invalidates the 16 KiB "
+          "entry and succeeds (0x%08x 0x%08x, mapped 0x%llx, after 0x%llx)", s[0], s[1],
+          (unsigned long long)mapped, leaf ? (unsigned long long)twin_get(leaf, 0) : 0ull);
+    /* A data leaf (a whole live group) partially invalidated: still refused. */
+    if (leaf != NULL) twin_set(leaf, 2, ((uint64_t)backing_pfn((uintptr_t)0x1301, 0) << PAGE_SHIFT) | 0x3u);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[2] = vidmm_update(0, 0x0u, 8u, 1u, U_SYS_VA + 8u * 4096u, NULL, NULL, u_page5, 0);
+    CHECK(!NT_SUCCESS(s[2]) && leaf != NULL && twin_get(leaf, 2) != 0u,
+          "a partial invalidation over a live data leaf is still refused (0x%08x, entry 0x%llx)", s[2],
+          leaf ? (unsigned long long)twin_get(leaf, 2) : 0ull);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2857,6 +2896,7 @@ int main(void)
     c_shadow_writer();
     c_copy_review();
     c_after_stopping();
+    c_table_leaf_inverse();
     c_copy_page_table_entries();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
