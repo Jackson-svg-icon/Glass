@@ -147,10 +147,11 @@ static void u_mark(void)
 
 static void u_old_binding(void)
 {
-    AGXW_LEAF_TRANSACTION_PAGE plan;
-    NTSTATUS busy, waived;
+    AGXW_LEAF_TRANSACTION_PAGE plan, other;
+    NTSTATUS busy, dead, dead_other;
+    LONG detail;
 
-    ubegin("c11d_old_binding_writer_waived");
+    ubegin("c11d_old_binding_writer_dead_adapter");
     memset(&plan, 0, sizeof(plan));
     N.ShadowPageCount = 1u;
     plan.Allocation = &N;
@@ -162,35 +163,21 @@ static void u_old_binding(void)
     um_shadow_page = 0u;
     N.SubmissionReferenceCount = 1;           /* GPU work references the allocation */
     busy = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
-    {
-        LONG detail = UA.PagingFailureDetail;
-        UA.PagingShadowWriterWaivedAllocation = (HANDLE)&N;   /* the forced UPDATE past the gate's bound */
-        UA.PagingFailureDetail = 0;
-        waived = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
-        UA.PagingShadowWriterWaivedAllocation = NULL;
-        UCHECK(busy == STATUS_DEVICE_BUSY && detail == 185 && waived == STATUS_SUCCESS,
-               "the old binding's writer check refuses while GPU work references the allocation (185), and only "
-               "the forced update's waiver lets it through (0x%08x detail %ld, waived 0x%08x)", busy, (long)detail,
-               waived);
-    }
-    {
-        /* The waiver names the forced allocation: another allocation with GPU
-         * work in flight is still refused while it stands. */
-        AGXW_LEAF_TRANSACTION_PAGE other = plan;
-        NTSTATUS scoped_own, scoped_other;
-        other.Allocation = &S;
-        S.SubmissionReferenceCount = 1;
-        S.ShadowPageCount = 1u;
-        UA.PagingShadowWriterWaivedAllocation = (HANDLE)&N;
-        um_shadow_owner = &N;
-        scoped_own = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
-        um_shadow_owner = &S;
-        scoped_other = AgxwLeafTransactionValidateOldBindingLocked(&UA, &other);
-        UA.PagingShadowWriterWaivedAllocation = NULL;
-        UCHECK(scoped_own == STATUS_SUCCESS && scoped_other == STATUS_DEVICE_BUSY,
-               "the waiver is scoped to the forced allocation: it lets that allocation's binding through and still "
-               "refuses another allocation in flight (own 0x%08x, other 0x%08x)", scoped_own, scoped_other);
-    }
+    detail = UA.PagingFailureDetail;
+    UA.G17GpuOff = 1;                          /* the GPU off confirmed: the adapter dead until reboot */
+    UA.PagingFailureDetail = 0;
+    dead = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
+    other = plan;
+    other.Allocation = &S;                     /* another process's allocation, its work in flight too */
+    S.SubmissionReferenceCount = 1;
+    S.ShadowPageCount = 1u;
+    um_shadow_owner = &S;
+    dead_other = AgxwLeafTransactionValidateOldBindingLocked(&UA, &other);
+    UA.G17GpuOff = 0;
+    UCHECK(busy == STATUS_DEVICE_BUSY && detail == 185 && dead == STATUS_SUCCESS && dead_other == STATUS_SUCCESS,
+           "the old binding's writer check refuses while GPU work references the allocation (185); once the "
+           "adapter is dead no GPU work can exist, and it passes for every allocation, with no waiver (0x%08x "
+           "detail %ld, dead 0x%08x, another 0x%08x)", busy, (long)detail, dead, dead_other);
 }
 
 /* The forced allocation N with one bound shadow page in flight (its record
@@ -223,35 +210,56 @@ static void u_bound(AGXW_ALLOCATION *a, unsigned r, AGXW_SUBMISSION_SHADOW_REFER
     memcpy(ref->SourcePa, rec->Page.source_pa, sizeof(ref->SourcePa));
 }
 
-static void u_orphaned_completion(void)
+/* C64: N's work was in flight when the adapter died; the UPDATE that the
+ * GPU off let through released N's old record at once. */
+static void u_completion_after_off(void)
+{
+    AGXW_SUBMISSION_SHADOW_REFERENCE rn;
+    NTSTATUS fn;
+    unsigned writes, releases;
+
+    ubegin("c11e_completion_after_off_writes_nothing");
+    UA.AllocationFallbackRecords = NULL;
+    u_bound(&N, 0, &rn);
+    UA.G17GpuOff = 1;
+    AgxwMemoryFallbackReleaseCommittedLocked(&UA, &records[0]);
+    writes = um_alias_writes;
+    releases = um_alias_releases;
+    fn = AgxwFinalizeAllocationShadowReferenceLocked(&UA, &rn, TRUE, TRUE);
+    UCHECK(fn == STATUS_SUCCESS && um_alias_writes == writes && um_alias_releases == releases &&
+               rn.Finalized == 1u && N.SubmissionReferenceCount == 0,
+           "a completion for work in flight when the adapter died writes nothing back and touches no record, "
+           "alias or backing (the old one already released); it finalizes and drops the count (0x%08x, writes %u, "
+           "releases %u, count %ld)", fn, um_alias_writes - writes, um_alias_releases - releases,
+           (long)N.SubmissionReferenceCount);
+    UA.G17GpuOff = 0;
+}
+
+/* C65: a second process's allocation S, its own work in flight when the
+ * adapter died, and N's: both completions after the off. */
+static void u_second_process_after_off(void)
 {
     AGXW_SUBMISSION_SHADOW_REFERENCE rn, rs;
     NTSTATUS fn, fs;
-    unsigned writes_n, released_after;
+    unsigned writes;
 
-    ubegin("c11e_orphaned_completion_writes_nothing");
+    ubegin("c11f_second_process_in_flight_when_dead");
     UA.AllocationFallbackRecords = NULL;
     u_bound(&N, 0, &rn);
     u_bound(&S, 1, &rs);
     S.Plan = N.Plan;
-    /* The forced UPDATE of N: its in-flight writers orphaned, then the commit
-     * retiring N's old record (a direct leaf now) parks it. */
-    AgxwMemoryOrphanShadowWritersLocked(&UA, (HANDLE)&N);
-    AgxwMemoryFallbackReleaseOrDeferLocked(&UA, &records[0]);
-    released_after = um_alias_releases;
-    fn = AgxwFinalizeAllocationShadowReferenceLocked(&UA, &rn, TRUE, TRUE);
-    writes_n = um_alias_writes;
-    UCHECK(released_after == 0u && fn == STATUS_SUCCESS && writes_n == 0u && rn.Finalized == 1u &&
-           N.SubmissionReferenceCount == 0 && records[0].State == 0u && um_alias_releases == 1u,
-           "after a forced UPDATE, the in-flight completion writes nothing into the old record, its alias or its "
-           "backing; it finalizes and drops the count, and only then is the old record released (0x%08x, writes %u, "
-           "released before %u after %u, count %ld)", fn, writes_n, released_after, um_alias_releases,
-           (long)N.SubmissionReferenceCount);
+    UA.G17GpuOff = 1;
+    writes = um_alias_writes;
     fs = AgxwFinalizeAllocationShadowReferenceLocked(&UA, &rs, TRUE, TRUE);
-    UCHECK(fs == STATUS_SUCCESS && um_alias_writes == writes_n + 1u && S.SubmissionReferenceCount == 0 &&
-           records[1].State == 2u,
-           "another allocation in flight is untouched by it: its completion writes back as before (0x%08x, writes "
-           "%u, its record live %u)", fs, um_alias_writes - writes_n, records[1].State == 2u);
+    fn = AgxwFinalizeAllocationShadowReferenceLocked(&UA, &rn, TRUE, TRUE);
+    UCHECK(fs == STATUS_SUCCESS && fn == STATUS_SUCCESS && um_alias_writes == writes && rs.Finalized == 1u &&
+               rn.Finalized == 1u && S.SubmissionReferenceCount == 0 && N.SubmissionReferenceCount == 0 &&
+               records[1].State == 2u && records[0].State == 2u,
+           "another process's work in flight when the adapter died writes nothing either: every completion after "
+           "the off finalizes and drops its count, and its record is left as it was for its owner's release "
+           "(0x%08x 0x%08x, writes %u, counts %ld %ld)", fs, fn, um_alias_writes - writes,
+           (long)S.SubmissionReferenceCount, (long)N.SubmissionReferenceCount);
+    UA.G17GpuOff = 0;
 }
 
 int main(void)
@@ -261,7 +269,8 @@ int main(void)
     u_primary_cpu_write();
     u_mark();
     u_old_binding();
-    u_orphaned_completion();
+    u_completion_after_off();
+    u_second_process_after_off();
     printf("CPU-USERS END failures=%u\n", ufails);
     return 0;
 }

@@ -34,10 +34,18 @@ static struct {
      * entry and the flushes so far (the cut-off must come first) */
     volatile const uint64_t *watch_entry, *watch_entry2;
     uint64_t at_apply_entry, at_apply_entry2;
-    unsigned at_apply_flushes, applies_waived;
+    unsigned at_apply_flushes, applies_waived, applies_dead;
     /* the forced allocation's old bindings (Memory.c answers them), its orphaning */
     uint64_t old_frames[4];
     unsigned old_frame_count, orphanings;
+    /* the GPU off (km/AppleAgxWddmG17.c): the step it fails at (0 = it is
+     * confirmed) and the last values it read; its calls, the poison seen at
+     * the call, and the accesses to the GPU layer after it (each a trap) */
+    ULONG gpu_off_fail_step;
+    ULONG64 gpu_off_last;
+    unsigned gpu_off_calls, after_off;
+    LONG poisoned_at_off;
+    BOOLEAN gpu_off;
     HANDLE orphaned;
     /* the G17 journal */
     unsigned journal;
@@ -317,7 +325,24 @@ PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress)
     return r;
 }
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter) { (void)Adapter; }
-VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter) { (void)Adapter; model.g17_flush_notes++; }
+VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter) { (void)Adapter; model.g17_flush_notes++; if (model.gpu_off) model.after_off++; }
+/* Steps 2-4 of the GPU off; on success the adapter is dead until reboot. */
+NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last)
+{
+    model.gpu_off_calls++;
+    model.poisoned_at_off = Adapter->PagingPoisoned;
+    *Step = 0u;
+    *Last = 0u;
+    if (model.gpu_off) model.after_off++;                  /* a second off: the session is not touched again */
+    if (model.gpu_off_fail_step != 0u) {
+        *Step = model.gpu_off_fail_step;
+        *Last = model.gpu_off_last;
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    model.gpu_off = TRUE;
+    Adapter->G17GpuOff = 1;
+    return STATUS_SUCCESS;
+}
 VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Where, LONG Status,
                                     ULONGLONG Detail, LONG AdapterCount)
 { (void)Adapter; (void)Process; (void)Status; (void)AdapterCount; model.drop_journal++; model.drop_where = Where; model.drop_detail = Detail; }
@@ -409,7 +434,7 @@ uint64_t agxw_g17_ddi_drop_detail(uint64_t va, uint32_t count, uint64_t driver_p
            ((driver_protection & 0xfu) << 56) | ((uint64_t)(has_allocation != 0) << 60) |
            ((uint64_t)(hardware_skipped != 0) << 61) | ((uint64_t)(single_page != 0) << 62);
 }
-static void model_tlbi_asid(void *Context, uint32_t Asid) { (void)Context; (void)Asid; model.tlbi++; }
+static void model_tlbi_asid(void *Context, uint32_t Asid) { (void)Context; (void)Asid; model.tlbi++; if (model.gpu_off) model.after_off++; }
 
 /* What the real UPDATE_PAGE_TABLE path calls in other files (ruling 8). The
  * allocation-plan leaf transaction (Memory.c) encodes direct leaves from the
@@ -423,22 +448,14 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(PAGXW_ADAPTER Adapter, HANDL
 {
     (void)AllocationHandle; (void)AllocationOffset;
     /* Phase 2's writer check (AgxwLeafTransactionValidateOldBindingLocked):
-     * the old binding's allocation has GPU work, unless the check is waived. */
-    {
-        BOOLEAN waived = Adapter->PagingShadowWriterWaived != 0 ||
-                         (Adapter->PagingShadowWriterWaivedAllocation != NULL &&
-                          Adapter->PagingShadowWriterWaivedAllocation == AllocationHandle);
-        if (model.shadow_writer && !waived) {
-            Adapter->PagingFailureDetail = AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE;
-            return STATUS_DEVICE_BUSY;
-        }
-        if (waived) {
-            model.applies_waived++;
-            model.at_apply_entry = model.watch_entry != NULL ? *model.watch_entry : ~0ull;
-            model.at_apply_entry2 = model.watch_entry2 != NULL ? *model.watch_entry2 : ~0ull;
-            model.at_apply_flushes = model.g17_flush_notes;
-        }
+     * the old binding's allocation has GPU work, unless the adapter is dead
+     * (the GPU off: no GPU work can exist). */
+    if (model.shadow_writer && Adapter->G17GpuOff == 0) {
+        Adapter->PagingFailureDetail = AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE;
+        return STATUS_DEVICE_BUSY;
     }
+    if (model.shadow_writer)
+        model.applies_dead++;
     model_leaf_tx.valid = 0u;
     for (uint32_t i = 0; i < GroupCount; i++) {
         if (agxw_pte_group_coalesce(&SourceGroups[i * AGXW_PTE_GROUP_COALESCE_4K], AGXW_PTE_GROUP_COALESCE_4K,

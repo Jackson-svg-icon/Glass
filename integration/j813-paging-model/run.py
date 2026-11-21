@@ -300,8 +300,24 @@ def main():
         raise SystemExit('display-removal build failed; see build-display-removal.log')
     dr = subprocess.run([str(out / 'display-removal')], capture_output=True, text=True, timeout=600)
     (out / 'run-display-removal.log').write_text(dr.stdout + dr.stderr)
-    r = subprocess.CompletedProcess(r.args, r.returncode | ur.returncode | dr.returncode,
-                                    r.stdout + ur.stdout + dr.stdout, r.stderr + ur.stderr + dr.stderr)
+    # The fourth program: the GPU off (core/agxw_g17_boot.c, compiled unchanged with its real dependencies)
+    # against a stand-in register file that traps every access once the off is confirmed.
+    gsrcs = [HERE / 'gpu-off-cases.c', d / 'core/agxw_g17_boot.c', d / 'core/agxw_g17_graph.c',
+             d / 'core/agxw_kernel_uat.c', uat / 'agx_uat.c']
+    gcmd = ['/usr/bin/cc', '-std=c11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
+            '-Wno-unused-parameter', '-Wno-missing-braces', '-fsanitize=address,undefined',
+            '-fno-sanitize-recover=undefined', '-I', str(d / 'core'), '-I', str(uat),
+            *[str(p) for p in gsrcs], '-o', str(out / 'gpu-off')]
+    gb = subprocess.run(gcmd, capture_output=True, text=True)
+    (out / 'build-gpu-off.log').write_text(' '.join(gcmd) + '\n' + gb.stdout + gb.stderr)
+    if gb.returncode != 0:
+        print((gb.stdout + gb.stderr)[-4000:])
+        raise SystemExit('gpu-off build failed; see build-gpu-off.log')
+    gr = subprocess.run([str(out / 'gpu-off')], capture_output=True, text=True, timeout=600)
+    (out / 'run-gpu-off.log').write_text(gr.stdout + gr.stderr)
+    r = subprocess.CompletedProcess(r.args, r.returncode | ur.returncode | dr.returncode | gr.returncode,
+                                    r.stdout + ur.stdout + dr.stdout + gr.stdout,
+                                    r.stderr + ur.stderr + dr.stderr + gr.stderr)
     cases, rules = {}, {}
     for line in r.stdout.splitlines():
         m = re.match(r'^(PASS|FAIL) (\S+) (\S+): ', line)
@@ -327,13 +343,13 @@ def main():
                         d / 'km/AppleAgxWddmMemory.c', HERE / 'shim.h', HERE / 'model.c', HERE / 'cases.c',
                         HERE / 'cpu-users-shim.h', HERE / 'cpu-users-model.c', HERE / 'cpu-users-cases.c',
                         d / 'km/AppleAgxWddmDisplay.c', HERE / 'display-model.c', HERE / 'display-cases.c',
-                        Path(__file__).resolve()]}
+                        *gsrcs, Path(__file__).resolve()]}
     result = {'schema': 'j813-paging-model-v1', 'tree': str(tree), 'commit': commit, 'tree_dirty': dirty,
               'inputs': inputs, 'generated_sha256': sha((out / 'gen-paging.c').read_bytes()),
               'absent_functions': absent,
               'exit_code': r.returncode,
               'ran_to_end': 'PAGING-MODEL END' in r.stdout and 'CPU-USERS END' in r.stdout and
-                            'DISPLAY-REMOVAL END' in r.stdout,
+                            'DISPLAY-REMOVAL END' in r.stdout and 'GPU-OFF END' in r.stdout,
               'absent_display_functions': dabsent, 'absent_memory_functions': mabsent,
               'rules': rules, 'cases': cases}
     (out / 'result.json').write_text(json.dumps(result, indent=1, sort_keys=True) + '\n')

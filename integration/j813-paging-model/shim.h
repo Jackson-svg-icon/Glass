@@ -398,6 +398,8 @@ struct _AGXW_ADAPTER {
     HANDLE PagingShadowWriterWaivedAllocation;                          /* the waiver, for this allocation only */
     /* COPY_PAGE_TABLE_ENTRIES: entries copied, written invalid by the resolver, ranges left undone */
     volatile LONG PagingCopyEntries, PagingCopyEntriesInvalidated, PagingCopyRangesSkipped;
+    /* the GPU off past a class A bound: the adapter dead until reboot, and the offs made */
+    volatile LONG G17GpuOff, PagingGpuOffs;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;
@@ -454,6 +456,7 @@ BOOLEAN AgxwResolveSetRootContextLocked(HANDLE hContext, PAGXW_ADAPTER Adapter, 
 NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root);
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
 VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Where, LONG Status,
                                     ULONGLONG Detail, LONG AdapterCount);
 NTSTATUS AgxwConfigureUserUatVmLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);

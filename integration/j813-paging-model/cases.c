@@ -286,6 +286,21 @@ static void c_random_legal_walk(void)
     CHECK(agree, "the driver's PFN snapshot equals Windows' view after every step");
 }
 
+#ifndef AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED
+#define AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED 32u
+#endif
+
+/* The journal entry of a GPU off not confirmed: the operation, the step (the
+ * flags field of the where) and rule C's detail; the detail word is the last
+ * values read. */
+static int gpu_off_journalled(UINT operation, ULONG step, ULONG64 last)
+{
+    return model.journal >= 1u && (model.journal_where & 0xffu) == operation &&
+           ((model.journal_where >> 10) & 0xfu) == step &&
+           ((model.journal_where >> 14) & 0xffu) == AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED &&
+           model.journal_detail == last;
+}
+
 static void c_map_owner_busy(void)
 {
     HANDLE x = (HANDLE)0x1101;
@@ -300,10 +315,24 @@ static void c_map_owner_busy(void)
     /* Ruling 2: the owner never clears. The bound is the firmware's own job
      * timeout, 11 s (compute install 1 s + dispatch 10 s). */
     CHECK(model.time >= 110000000ull && model.time <= 111000000ull && model.delay_with_lock == 0u &&
-          A.PagingPoisoned == 1 && win_pfn[0] != 0,
-          "it waits outside the lock for the bound (%llu ms), then the adapter stops taking GPU work and the map "
-          "completes (poisoned %ld, mapped %d)", (unsigned long long)(model.time / 10000u),
-          (long)A.PagingPoisoned, win_pfn[0] != 0);
+          A.PagingPoisoned == 1 && win_pfn[0] != 0 && model.gpu_off_calls == 1u && model.poisoned_at_off == 1 &&
+          A.G17GpuOff == 1 && model.after_off == 0u,
+          "it waits outside the lock for the bound (%llu ms), then no new GPU work, the GPU off confirmed, the "
+          "adapter dead, and the map completes through its normal path (poisoned %ld, offs %u, mapped %d)",
+          (unsigned long long)(model.time / 10000u), (long)A.PagingPoisoned, model.gpu_off_calls, win_pfn[0] != 0);
+
+    /* C60, C61: the GPU off not confirmed for the busy owner. */
+    begin("C", "c3c_map_owner_gpu_off_unconfirmed");
+    model_add_allocation(x);
+    model_set_busy(x, TRUE);
+    model.gpu_off_fail_step = 2u;
+    model.gpu_off_last = UINT64_C(0x0010002100100021);
+    s = vidmm_map(&dev, x, 0, 4, 0, NULL);
+    CHECK(!NT_SUCCESS(s) && win_pfn[0] == 0 && A.G17GpuOff == 0 && model.gpu_off_calls == 1u &&
+          gpu_off_journalled(DXGK_OPERATION_MAP_APERTURE_SEGMENT, 2u, model.gpu_off_last),
+          "a busy owner whose GPU off is not confirmed: the map is not applied and fails, journalled with the "
+          "step and the last values (0x%08x, mapped %d, where 0x%lx detail 0x%llx)", s, win_pfn[0] != 0,
+          (unsigned long)model.journal_where, (unsigned long long)model.journal_detail);
 
     begin("C", "c3b_map_owner_clears");
     model_add_allocation(x);
@@ -403,10 +432,12 @@ static void c_unmap_owner_busy(void)
         memcpy(&leaf, t->HardwareCpuAddress, sizeof(leaf));
         CHECK(sm == 0 && s1 == 0 && s2 == STATUS_SUCCESS && leaf == 0u && A.PagingPoisoned == 1 &&
               model.time >= 110000000ull && model.time <= 111000000ull && model.delay_with_lock == 0u &&
-              win_pfn[64] == 0,
-              "an owner that never clears: after the bound (%llu ms) the adapter stops taking GPU work, the range "
-              "is revoked and the unmap completes (0x%08x, leaf 0x%llx, poisoned %ld)",
-              (unsigned long long)(model.time / 10000u), s2, (unsigned long long)leaf, (long)A.PagingPoisoned);
+              win_pfn[64] == 0 && model.gpu_off_calls == 1u && A.G17GpuOff == 1 && model.after_off == 0u,
+              "an owner that never clears: after the bound (%llu ms) no new GPU work, the GPU off confirmed, and "
+              "the unmap completes through its normal path, its leaves revoked, nothing reaching the GPU layer "
+              "after the off (0x%08x, leaf 0x%llx, poisoned %ld, offs %u, accesses after %u)",
+              (unsigned long long)(model.time / 10000u), s2, (unsigned long long)leaf, (long)A.PagingPoisoned,
+              model.gpu_off_calls, model.after_off);
     }
 }
 
@@ -2309,88 +2340,87 @@ static void c_virtual_ops(void)
 
 /* ---- part 4, step 1: detail 185 past its bound (ruling 2) ------------- */
 
+/* X at leaf 0 of B's leaf table, a writer of X's old binding whose GPU work
+ * never completes; the UPDATE moving the leaf to Y. */
+static NTSTATUS c_writer_update(PAGXW_PAGE_TABLE_SHADOW *t, NTSTATUS s[4], HANDLE x, HANDLE y)
+{
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    *t = u_leaf_mapped(x, 20000, &s[2], &s[3]);
+    model.shadow_writer = TRUE;
+    model.gate_never = TRUE;
+    u_ptes_aperture(20100);
+    return vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+}
+
 static void c_shadow_writer(void)
 {
     HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
     PAGXW_PAGE_TABLE_SHADOW t;
-    NTSTATUS s[3], su;
+    NTSTATUS s[4], sm;
 
-    begin("C", "c12_update_shadow_writer_past_bound");
-    A.ProcessList = &proc;
-    proc.NumPasid = 1u;
-    model_add_allocation(x);
-    model_add_allocation(y);
-    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
-    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
-    t = u_leaf_mapped(x, 20000, &s[2], &su);                  /* leaf 0 names X */
-    /* Another leaf table naming X's frame: a GPU path to the old binding
-     * outside the table the update touches. */
-    memset(u_page4, 0, sizeof(u_page4));
-    model_add_cpu_page(u_page4, U_P4_PA);
-    memset(u_ptes, 0, sizeof(u_ptes));
-    (void)vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(32) << 20), NULL, &proc, u_page4, 0);
-    u_ptes_aperture(20000);
-    (void)vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA + (UINT64_C(32) << 20), x, &proc, u_page4, 0);
-    model.old_frames[0] = backing_pfn((uintptr_t)x, 0) >> 2;  /* the old binding Memory.c names */
-    model.old_frame_count = 1u;
-    model.shadow_writer = TRUE;                               /* GPU work still writes the old binding */
-    model.gate_never = TRUE;                                  /* and never completes */
-    model.on_delay = NULL;
-    model.watch_entry = t ? (volatile const uint64_t *)t->HardwareCpuAddress : NULL;
-    {
-        PAGXW_PAGE_TABLE_SHADOW alias = twin_of(U_P4_PA, &proc);
-        model.watch_entry2 = alias ? (volatile const uint64_t *)alias->HardwareCpuAddress : NULL;
-    }
-    {
-        unsigned flushes = model.g17_flush_notes;
-        uint64_t before = t ? twin_get(t, 0) : 0u;
-        NTSTATUS sm;
+    /* C59: the gate held past its bound. */
+    begin("C", "c12_update_gate_past_bound_gpu_off");
+    sm = c_writer_update(&t, s, x, y);
+    CHECK(all_success(s, 4) && t != NULL && sm == 0 && model.gate_waits == 1u && model.gpu_off_calls == 1u &&
+              model.poisoned_at_off == 1 && A.G17GpuOff == 1 && leaf_names(twin_get(t, 0), (uintptr_t)y, 0) &&
+              page_get(vidmm_table_page, 0) == twin_get(t, 0) && model.applies_dead == 1u && model.after_off == 0u,
+          "an UPDATE whose shadow-writer gate is held past its bound: no new GPU work, then the GPU off confirmed "
+          "(the firmware stopped, GFX and GPX off), the adapter dead, and only then the update through its normal "
+          "path, success (0x%08x, offs %u poisoned at the off %ld, dead %ld, leaf 0x%llx, accesses after the off %u)",
+          sm, model.gpu_off_calls, (long)model.poisoned_at_off, (long)A.G17GpuOff,
+          t ? (unsigned long long)twin_get(t, 0) : 0ull, model.after_off);
 
-        u_ptes_aperture(20100);                               /* VidMm moves the leaf to Y */
-        sm = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
-        CHECK(all_success(s, 3) && su == 0 && t != NULL && leaf_names(before, (uintptr_t)x, 0) && sm == 0 &&
-              A.PagingPoisoned == 1 && model.gate_waits == 1u && model.g17_flush_notes > flushes &&
-              leaf_names(twin_get(t, 0), (uintptr_t)y, 0) && !leaf_names(twin_get(t, 0), (uintptr_t)x, 0) &&
-              page_get(vidmm_table_page, 0) == twin_get(t, 0),
-              "an UPDATE whose shadow-writer gate is held past its bound is applied: the adapter stops taking GPU "
-              "work, the GPU is cut off and flushed, the new leaf is written and no leaf it removes is reachable "
-              "when it returns (0x%08x, poisoned %ld, flushes +%u, leaf 0x%llx)", sm, (long)A.PagingPoisoned,
-              model.g17_flush_notes - flushes, t ? (unsigned long long)twin_get(t, 0) : 0ull);
-        CHECK(model.applies_waived == 1u && model.at_apply_entry == 0u && model.at_apply_flushes > flushes,
-              "the cut-off comes before the apply: when the update starts, the entry it touches is already "
-              "invalid in the twin and the translation cache flushed (entry 0x%llx, flushes before the apply +%u)",
-              (unsigned long long)model.at_apply_entry, model.at_apply_flushes - flushes);
-        CHECK(model.watch_entry2 != NULL && model.at_apply_entry2 == 0u && model.orphanings == 1u &&
-              model.orphaned == y && A.PagingShadowWriterWaivedAllocation == NULL,
-              "no GPU path to the old binding is left when the update starts (another table's leaf naming it was "
-              "revoked through the revoke primitive), the forced allocation's in-flight writers were orphaned "
-              "first, and the waiver was for it alone and is gone (alias entry 0x%llx, orphanings %u)",
-              (unsigned long long)model.at_apply_entry2, model.orphanings);
-        CHECK(A.PagingShadowWriterWaived == 0 && A.PagingShadowWriterForced == 1,
-              "the writer check is waived for that one update only, and the forced update is counted (waived %ld, "
-              "forced %ld)", (long)A.PagingShadowWriterWaived, (long)A.PagingShadowWriterForced);
-    }
+    /* C61. */
+    begin("C", "c12c_gpu_off_firmware_stop_unconfirmed");
+    model.gpu_off_fail_step = 2u;
+    model.gpu_off_last = UINT64_C(0x0010002100100021);      /* both roles: RUN still set, not stopped */
+    sm = c_writer_update(&t, s, x, y);
+    CHECK(all_success(s, 4) && t != NULL && !NT_SUCCESS(sm) && model.gpu_off_calls == 1u && A.G17GpuOff == 0 &&
+              A.PagingPoisoned == 1 && leaf_names(twin_get(t, 0), (uintptr_t)x, 0) && model.applies_dead == 0u &&
+              gpu_off_journalled(DXGK_OPERATION_UPDATE_PAGE_TABLE, 2u, model.gpu_off_last),
+          "the firmware stop not confirmed within its bound: nothing applied, the request fails (could not confirm "
+          "the GPU off), journalled with the step and the last values read (0x%08x, leaf 0x%llx, journal %u where "
+          "0x%lx detail 0x%llx)", sm, t ? (unsigned long long)twin_get(t, 0) : 0ull, model.journal,
+          (unsigned long)model.journal_where, (unsigned long long)model.journal_detail);
 
-    begin("C", "c12c_forced_cutoff_unproven");
-    A.ProcessList = &proc;
-    proc.NumPasid = 1u;
-    model_add_allocation(x);
-    model_add_allocation(y);
-    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
-    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
-    memset(u_page5, 0x5a, sizeof(u_page5));                   /* a leaf table we have no twin of */
-    model_add_cpu_page(u_page5, U_P5_PA);
-    model.shadow_writer = TRUE;
-    model.gate_never = TRUE;
-    u_ptes_aperture(20100);
+    /* C62. */
+    begin("C", "c12d_gpu_off_power_unconfirmed");
+    model.gpu_off_fail_step = 3u;
+    model.gpu_off_last = (UINT64_C(0xe80110) << 32) | 0xf0u; /* GFX still ACTIVE */
+    sm = c_writer_update(&t, s, x, y);
+    CHECK(all_success(s, 4) && t != NULL && !NT_SUCCESS(sm) && A.G17GpuOff == 0 &&
+              leaf_names(twin_get(t, 0), (uintptr_t)x, 0) && model.applies_dead == 0u &&
+              gpu_off_journalled(DXGK_OPERATION_UPDATE_PAGE_TABLE, 3u, model.gpu_off_last),
+          "a power state not confirmed off within its bound: nothing applied, the request fails, journalled with "
+          "the step, the domain and its last word (0x%08x, journal where 0x%lx detail 0x%llx)", sm,
+          (unsigned long)model.journal_where, (unsigned long long)model.journal_detail);
+
+    /* C63, C66: after the off, nothing reaches the GPU layer; nothing waits
+     * for GPU work again; the off is not made twice. */
+    begin("C", "c12e_after_off_no_access");
+    sm = c_writer_update(&t, s, x, y);
     {
-        NTSTATUS sm = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, u_page5, 0);
-        CHECK(s[0] == 0 && s[1] == 0 && !NT_SUCCESS(sm) && model.applies_waived == 0u && twin_of(U_P5_PA, NULL) == NULL &&
-              page_get(u_page5, 0) == UINT64_C(0x5a5a5a5a5a5a5a5a) && A.PagingPoisoned == 1 && model.journal >= 1u &&
-              A.PagingShadowWriterWaivedAllocation == NULL,
-              "when the cut-off cannot be proved (no twin of the table to clear), the update is not applied and does "
-              "not report success: it fails, journalled, with GPU work stopped (0x%08x, applied %u, journal %u where "
-              "0x%lx)", sm, model.applies_waived, model.journal, (unsigned long)model.journal_where);
+        unsigned waits = model.gate_waits;
+        NTSTATUS su, sn;
+        uint64_t leaf;
+
+        model.shadow_writer = TRUE;                          /* the dead work still holds Y */
+        u_ptes_aperture(20000);
+        su = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, &proc, vidmm_table_page, 0);
+        sn = vidmm_unmap(&dev, x, 20000, 4);                  /* its leaf is revoked by the normal path */
+        leaf = t != NULL ? twin_get(t, 0) : 1u;
+        CHECK(sm == 0 && A.G17GpuOff == 1 && su == 0 && model.gate_waits == waits && model.gpu_off_calls == 1u &&
+                  t != NULL && leaf_names(page_get(vidmm_table_page, 0), (uintptr_t)x, 0) && sn == 0 &&
+                  leaf == 0u && model.after_off == 0u,
+              "with the adapter dead, a later UPDATE does not wait for GPU work and goes through its normal path, "
+              "an unmap completes through its normal path, the off is not made again, and nothing reaches the "
+              "GPU layer (0x%08x 0x%08x 0x%08x, waits +%u, offs %u, leaf 0x%llx, accesses after the off %u)", sm,
+              su, sn, model.gate_waits - waits, model.gpu_off_calls, (unsigned long long)leaf, model.after_off);
     }
 
     begin("C", "c12b_update_shadow_writer_clears");
@@ -2400,17 +2430,14 @@ static void c_shadow_writer(void)
     model_add_allocation(y);
     s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
     s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
-    t = u_leaf_mapped(x, 20000, &s[2], &su);
+    t = u_leaf_mapped(x, 20000, &s[2], &s[3]);
     model.shadow_writer = TRUE;                               /* the work completes: the gate is acquired */
     u_ptes_aperture(20100);
-    {
-        NTSTATUS sm = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
-        CHECK(all_success(s, 3) && sm == 0 && A.PagingPoisoned == 0 && A.PagingShadowWriterForced == 0 &&
+    sm = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && sm == 0 && A.PagingPoisoned == 0 && model.gpu_off_calls == 0u && A.G17GpuOff == 0 &&
               t != NULL && leaf_names(twin_get(t, 0), (uintptr_t)y, 0),
-              "a writer whose work completes within the bound is waited for and the UPDATE retried, nothing "
-              "forced (0x%08x, poisoned %ld, forced %ld)", sm, (long)A.PagingPoisoned,
-              (long)A.PagingShadowWriterForced);
-    }
+          "a writer whose work completes within the bound is waited for and the UPDATE retried, the GPU left on "
+          "(0x%08x, poisoned %ld, offs %u)", sm, (long)A.PagingPoisoned, model.gpu_off_calls);
 }
 
 
