@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""The kernel memory model's tests (design decision 5): the REAL paging code of km/AppleAgxWddmPaging.c, copied
+unchanged from a tree, driven through sequences Windows' video memory manager can legally issue, against a
+stand-in for VidMm and for the rest of the kernel (shim.h, model.c). Rules and failure modes:
+FAILURE-MODES.md; the model itself: drivers/AppleAgxWddm/MEMORY-MODEL.md.
+
+  python3 -I integration/j813-paging-model/run.py --out NEW_FOLDER [--tree TREE]
+
+Writes into NEW_FOLDER: gen-types.h and gen-paging.c (what was compiled), build.log, run.log (one line per check,
+"PASS|FAIL <rule> <case>: <what>"), and result.json (the tree's commit, the sha256 of every input, per-case
+verdicts, per-rule verdicts). Exit 0 when the program ran to its end, whatever the verdicts: a FAIL is a finding.
+Nothing is fetched; nothing outside NEW_FOLDER is written.
+"""
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+# The real code this harness takes, in file order (each copied whole by name).
+FUNCTIONS = [
+    'AgxwPageTableShadowDiscardBacking',
+    'AgxwApertureRangeValid', 'AgxwApertureRangesOverlap', 'AgxwApertureMdlValid',
+    'AgxwApertureSnapshotMatchesLocked', 'AgxwApertureSnapshotMapLocked', 'AgxwApertureSnapshotUnmapLocked',
+    'AgxwFindPageTableShadowByCanonicalPhysicalLocked', 'AgxwReleasePageTableShadowLocked',
+    'AgxwPageTableTransactionAppendReclaimLocked', 'AgxwPageTableTransactionPreflightOwnerLocked',
+    'AgxwFindPageTableApertureBackingLocked', 'AgxwBindProvisionalPageTableShadowsLocked',
+    'AgxwPageTableTransactionBeginLocked', 'AgxwPageTableTransactionScrubLocked',
+    'AgxwPageTableTransactionAbortLocked', 'AgxwPageTableTransactionCommitLocked',
+    'AgxwPageTableShadowUnmapPreflightLocked', 'AgxwDetachPageTableShadowsForUnmapLocked',
+    'AgxwResolveGpuPhysicalAddressLocked', 'AgxwPagingLock', 'AgxwPagingUnlock', 'AgxwPagingAdapterReady',
+    'AgxwPagingOwnersValidLocked', 'AgxwApertureLedgerRead', 'AgxwApertureLedgerCopy', 'AgxwApertureLedgerKeep',
+    'AgxwApertureLedgerRelease', 'AgxwApertureLedger', 'AgxwApertureRefuse', 'AgxwMapApertureSegment',
+    'AgxwUnmapApertureSegment', 'AgxwPagingFailClosed', 'AgxwBuildPagingBuffer',
+]
+# Constants and the two ledger types copied from km/AppleAgxWddm.h.
+HEADER_DEFINES = ['AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
+                  'AGXW_PAGE_TABLE_SHADOW_CAPACITY', 'AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY',
+                  'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE']
+HEADER_TYPES = ['AGXW_APERTURE_MAPPING', 'AGXW_PAGE_TABLE_SHADOW']
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def function(text, name):
+    """The whole definition of `name` at file scope (its comment block not included)."""
+    m = None
+    for m2 in re.finditer(r'(?m)^(?:_Use_decl_annotations_\n)?(?:static\s+)?[A-Za-z_][\w \t\*]*\b' + name +
+                          r'\s*\(', text):
+        brace, semi = text.find('{', m2.end()), text.find(';', m2.end())
+        if brace >= 0 and (semi < 0 or brace < semi):
+            m = m2
+            break
+    if m is None:
+        raise SystemExit(f'no definition of {name}')
+    i, depth = text.find('{', m.end()), 0
+    for j in range(i, len(text)):
+        if text[j] == '{':
+            depth += 1
+        elif text[j] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[m.start():j + 1] + '\n'
+    raise SystemExit(f'unbalanced {name}')
+
+
+def prototype(fn):
+    head = fn[:fn.index('{')].replace('_Use_decl_annotations_\n', '').strip()
+    return head + ';\n'
+
+
+def defines(text, names=None):
+    out = []
+    for m in re.finditer(r'(?m)^#define[ \t]+(\w+)(?:.*\\\n)*.*$', text):
+        if names is None or m.group(1) in names:
+            block = m.group(0)
+            if block.count('/*') > block.count('*/'):    # a comment that runs on past the line
+                block = text[m.start():text.index('*/', m.end()) + 2]
+            out.append(block)
+    return out
+
+
+def typedef(text, name):
+    m = re.search(r'(?ms)^typedef struct _' + name + r' \{.*?^\} ' + name + r', \*P' + name + r';$', text)
+    if not m:
+        raise SystemExit(f'no typedef {name}')
+    return m.group(0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--tree', type=Path, default=HERE.parents[1])
+    a = ap.parse_args()
+    out, tree = a.out.resolve(), a.tree.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    d = tree / 'drivers/AppleAgxWddm'
+    paging = (d / 'km/AppleAgxWddmPaging.c').read_text()
+    header = (d / 'km/AppleAgxWddm.h').read_text()
+
+    types = ['/* GENERATED by run.py from km/AppleAgxWddm.h; do not edit. */']
+    types += defines(header, set(HEADER_DEFINES))
+    types += [typedef(header, n) for n in HEADER_TYPES]
+    (out / 'gen-types.h').write_text('\n'.join(types) + '\n')
+
+    # Paging.c's own constants, then its private types (the token, twin and transaction records).
+    start = paging.index('struct agxw_paging_dma_token {')
+    end = paging.index('} AGXW_PAGE_TABLE_TRANSACTION, *PAGXW_PAGE_TABLE_TRANSACTION;')
+    end = paging.index('\n', end) + 1
+    private = re.sub(r'(?m)^#define[ \t]+\w+(?:.*\\\n)*.*$', '', paging[start:end])
+    fns = [function(paging, n) for n in FUNCTIONS]
+    gen = ['/* GENERATED by run.py: the real code of km/AppleAgxWddmPaging.c, copied unchanged. */',
+           '#include "shim.h"']
+    gen += defines(paging)
+    gen += [private, '#include "model.c"']
+    gen += [prototype(f) for f in fns]
+    gen += fns
+    gen += ['#include "cases.c"']
+    (out / 'gen-paging.c').write_text('\n'.join(gen) + '\n')
+
+    uat = tree / 'drivers/AppleAgxGpu/cores/agx-uat-core'
+    srcs = [out / 'gen-paging.c', d / 'core/agxw_paging.c', d / 'core/agxw_contract.c', d / 'core/agxw_backing_pool.c',
+            uat / 'agx_uat.c']
+    cmd = ['/usr/bin/cc', '-std=c11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
+           '-Wno-missing-braces', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
+           '-I', str(HERE), '-I', str(out), '-I', str(d / 'core'), '-I', str(uat),
+           *map(str, srcs), '-o', str(out / 'paging-model')]
+    b = subprocess.run(cmd, capture_output=True, text=True)
+    (out / 'build.log').write_text(' '.join(cmd) + '\n' + b.stdout + b.stderr)
+    if b.returncode != 0:
+        print((b.stdout + b.stderr)[-4000:])
+        raise SystemExit('build failed; see build.log')
+    r = subprocess.run([str(out / 'paging-model')], capture_output=True, text=True, timeout=600)
+    (out / 'run.log').write_text(r.stdout + r.stderr)
+    cases, rules = {}, {}
+    for line in r.stdout.splitlines():
+        m = re.match(r'^(PASS|FAIL) (\S+) (\S+): ', line)
+        if m:
+            v, rule, case = m.groups()
+            cases.setdefault(case, {'rule': rule, 'verdict': 'PASS'})
+            if v == 'FAIL':
+                cases[case]['verdict'] = 'FAIL'
+    for c in cases.values():
+        rules.setdefault(c['rule'], {'cases': 0, 'fail': 0})
+        rules[c['rule']]['cases'] += 1
+        rules[c['rule']]['fail'] += c['verdict'] == 'FAIL'
+    try:
+        commit = subprocess.check_output(['/usr/bin/git', '-C', str(tree), 'rev-parse', 'HEAD'], text=True,
+                                         env={'GIT_NO_LAZY_FETCH': '1', 'PATH': '/usr/bin:/bin'}).strip()
+        dirty = subprocess.check_output(['/usr/bin/git', '-C', str(tree), 'status', '--porcelain',
+                                         '--untracked-files=no'], text=True,
+                                        env={'GIT_NO_LAZY_FETCH': '1', 'PATH': '/usr/bin:/bin'}).strip() != ''
+    except (OSError, subprocess.CalledProcessError):
+        commit, dirty = None, None
+    inputs = {str(p.relative_to(tree)) if p.is_relative_to(tree) else str(p): sha(p.read_bytes())
+              for p in [d / 'km/AppleAgxWddmPaging.c', d / 'km/AppleAgxWddm.h', *srcs[1:],
+                        HERE / 'shim.h', HERE / 'model.c', HERE / 'cases.c', Path(__file__).resolve()]}
+    result = {'schema': 'j813-paging-model-v1', 'tree': str(tree), 'commit': commit, 'tree_dirty': dirty,
+              'inputs': inputs, 'generated_sha256': sha((out / 'gen-paging.c').read_bytes()),
+              'exit_code': r.returncode, 'ran_to_end': 'PAGING-MODEL END' in r.stdout,
+              'rules': rules, 'cases': cases}
+    (out / 'result.json').write_text(json.dumps(result, indent=1, sort_keys=True) + '\n')
+    print(r.stdout[-6000:])
+    print(json.dumps({'rules': rules, 'ran_to_end': result['ran_to_end'], 'exit_code': r.returncode}))
+    return 0 if result['ran_to_end'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

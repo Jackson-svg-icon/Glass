@@ -1,0 +1,58 @@
+# The kernel memory model, as the code is
+
+Design decision 5 (2026-11-21). This states what `km/AppleAgxWddmPaging.c`, the paging core `core/agxw_paging.c` and the parts of `km/AppleAgxWddmMemory.c` they call do today (one tree, commit 74eea55), not what they should do. Tests: `integration/j813-paging-model/` (failure modes in its FAILURE-MODES.md); run with `python3 -I integration/j813-paging-model/run.py --out NEW_FOLDER`.
+
+## Where GPU memory lives
+
+- **Aperture segment** (segment 1, 1 GiB, 262,144 pages of 4 KiB). VidMm backs it with system pages and tells the kernel with MAP_APERTURE_SEGMENT (an MDL) and UNMAP_APERTURE_SEGMENT (a dummy page). The kernel keeps two things. The first is a PFN snapshot, one entry per aperture page, copied from the MDL at map time and set INVALID at unmap. The second is a ledger of at most 4,096 entries, each either live (device, allocation, MDL offset, generation, display reference count) or dummy (a range VidMm took back, with its dummy page). Live entries never overlap. The interval decisions are in the core (`agxw_aperture_map_plan`, `_unmap_plan`, `_apply`); the kernel applies them only after every check has passed.
+- **Local segment** (segment 2): the backing-pool partition, translated by `agxw_backing_pool_local_physical`.
+- **System memory** (segment 0 in physical addresses): where VidMm places page-table pages that are not in the aperture.
+
+## How GPU virtual memory is mapped
+
+- GpuMmu with CPU-virtual updates. VidMm owns the page-table layout and asks for every entry with UPDATE_PAGE_TABLE in Windows' DXGK_PTE form, always in 4 KiB units. The GPU walks 16 KiB pages, so four Windows entries become one UAT leaf, once the core has proved they are physically contiguous with equal attributes. An upper level is one entry per table pointer.
+- **Every table page the GPU walks is a twin.** A twin is a 16 KiB, physically contiguous page that the kernel owns, taken from a fixed reserve of 4,096 (16 slabs of 4 MiB). VidMm's own page is the twin's canonical identity, recorded by its first physical address while VidMm's CPU alias is valid. A parent entry, a root (SetRootPageTable) and a flush target name the canonical address, and the resolver (`AgxwResolveGpuPhysicalAddressLocked`) turns it into the twin.
+- An update is a transaction. Every source entry is converted into staging before the first descriptor changes, then committed with aligned 64-bit stores, so a failure never exposes a half-written table. FLUSH_TLB does the per-ASID invalidation after a barrier.
+
+## How it is moved and released
+
+- TRANSFER is a CPU copy (`AgxwMemoryPagingTransferLocked`). VIRTUAL_TRANSFER and VIRTUAL_FILL run on the adapter-global paging context, resolved through the allocation. DISCARD_CONTENT and NOTIFY_RESIDENCY have nothing to do and succeed.
+- UNMAP turns the range into a dummy and sets its PFNs to INVALID. A twin whose backing lies wholly inside the range is detached (unbound) but kept in use, because a root or parent may still reach it. A twin whose 16 KiB backing the range cuts makes the unmap refuse before anything changes.
+- Neither the unmap nor anything else touches entries that the twins already hold. A leaf written while a range was mapped keeps naming that range's old pages until VidMm sends an UPDATE that invalidates it.
+- Standard primaries also have a GPU shadow, copied out to the CPU backing when the job that drew them retires, and two driver-owned snapshot slots for scan-out. Their readiness (`AgxwStandardBackingMutationReadyLocked`) is what "owner busy" means below.
+
+## Who owns each page-table page
+
+- VidMm owns the canonical page and its aperture mapping, from its map to its unmap.
+- The kernel owns each twin from the UPDATE that creates it until DestroyProcess of its owner, which happens only after every device and VM reference to it is gone. The one exception: when VidMm recycles a canonical PFN for another process, an unbound twin with no device or VM reference is reclaimed (`agxw_page_table_shadow_owner_action`).
+- The GPU only ever walks twins (rule B), never VidMm's pages.
+
+## The rules, and where they stand
+
+- **R1 (rule A). After an unmap, no GPU page-table entry keeps the old page.** OPEN.
+  - Twins are kept across an unmap and resolve to themselves (a2 PASS).
+  - A reused aperture offset never resolves to the old twin (a7 PASS).
+  - A leaf written while the range was mapped still names the old page after an unmap that had no invalidating UPDATE first (a1 FAIL). This holds only because VidMm invalidates before it unmaps; the kernel does not enforce it.
+- **R2 (rule B). No resolver path hands the GPU a raw page as a table page.** BROKEN in two states.
+  - A 16 KiB system-segment request with no twin returns the raw address (b1 FAIL, Paging.c:1558).
+  - A mapped aperture table page with no bound twin returns its first PFN when the four are contiguous; this is only journalled (b3 FAIL, Paging.c:1657-1686).
+  - A bound twin resolves correctly (b2 PASS); the dummy page is never a table (b4 PASS).
+  - Fixing this changes what the kernel writes into GPU page tables, so it is a damage-class change and is not made here.
+- **R3 (rule C). No paging request Windows is entitled to make is refused.** BROKEN.
+  - Every non-success inside BuildPagingBuffer becomes STATUS_GRAPHICS_ALLOCATION_BUSY (Paging.c:4880), on which dxgmms2 bugchecks.
+  - Fixed and holding: boot 166's shape, a map after unmaps (c1 PASS); 3,000 random legal maps, unmaps and replays (c2 PASS, snapshot equal to VidMm's view after every step).
+  - Refused, each a Windows crash:
+    - a map of an allocation our bookkeeping calls busy (c3, detail 200);
+    - an exact replay of a live map whose owner is busy (c4, detail 200, checked before the replay test);
+    - the 4,097th live mapping, because the ledger is full (c5, detail 206);
+    - an unmap of a busy owner's range (c6, detail 211);
+    - an unmap while the display holds the range (c7, detail 212);
+    - an unmap that cuts a 16 KiB table page (c8, detail 213).
+  - Operation codes the dispatcher does not handle answer the same fatal status (c9 NOTE lines). Whether Windows sends any of them to this driver is in `REFUSALS-FATAL.md`.
+- **R4. An update or unmap that fails changes nothing.** HOLDS where tested: every refused case above leaves the ledger and the snapshot as they were (c2's views stay equal).
+- **R5. A twin is never freed while a root or parent can reach it.** HOLDS by construction: detach at unmap, free only at DestroyProcess or by reclaim with no references (a2 PASS; reclaim not driven here).
+- **R6. The PFN snapshot equals VidMm's view after every successful map and unmap.** HOLDS (c1, c2).
+
+## Not covered by these tests
+
+The UPDATE_PAGE_TABLE path itself (`AgxwUpdatePageTable`, about 660 lines: leaf and table preparation, the drop path that turns a droppable refusal into an invalidation), FLUSH_TLB, TRANSFER and the standard-primary copy machinery all run as stand-ins in this harness. Their rules are read in the code, not tested here.
