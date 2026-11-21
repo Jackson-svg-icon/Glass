@@ -576,6 +576,30 @@ static void case_epoch(void)
            "a drop latched before a stop is not reported in the next epoch (status %08x)", (unsigned)st);
 }
 
+/* F18 and F28 together: the start clears the poison, not its reason, and the
+ * 3915 setter sets none. After a stop and a warm start the reason still reads
+ * STOP; a protocol-error poison then must still complete a dropped flip. The
+ * stop's own poison is the one with publication closed. */
+static void case_warm_restart(void)
+{
+    fbegin("f13_poison_after_a_warm_restart");
+    M.irql = PASSIVE_LEVEL;
+    NTSTATUS q = AgxwQuiesceDisplayFlip(A);          /* reason STOP */
+    A->DisplayFlipPoisoned = 0;                       /* the warm start's publication */
+    A->DisplayFlipLastStatus = STATUS_SUCCESS;
+    A->DisplayFlipPublicationGate = 0;
+    A->DisplayVsyncEnabled = 1;
+    A->DisplayVsyncLegacyEnabled = 1;
+    A->DisplayVsyncMpo2Enabled = 1;
+    poison(&setters[3]);                              /* 3915: no reason of its own */
+    NTSTATUS st = flip(falloc(1), faddr(1), 0x04u);
+    vblank();
+    FCHECK(q == STATUS_SUCCESS && A->DisplayFlipPoisonReason == AGXW_FLIP_POISON_STOP && st == STATUS_SUCCESS &&
+           reports(REPORT_LEGACY, faddr(1)) == 1u,
+           "after a stop and a warm start (the reason still STOP), a 3915 poison drops a flip whose completion is "
+           "still reported (status %08x, %u reports)", (unsigned)st, reports(REPORT_LEGACY, faddr(1)));
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -593,6 +617,7 @@ int main(void)
     case_plane_off();
     case_evidence();
     case_epoch();
+    case_warm_restart();
     printf("FLIPS END failures=%u\n", ffails);
     return 0;
 }

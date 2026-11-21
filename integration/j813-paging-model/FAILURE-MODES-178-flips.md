@@ -86,6 +86,7 @@ The DDI entry points are:
 - F16. The completion goes out early: it is reported while older flips are still queued. dxgkrnl would then retire buffers the panel may still read. Same rule as F15.
 - F17. Under poison the vsync worker never runs, because AgxwDisplayVsyncCanNotify requires DisplayFlipPoisoned == 0. The drop's completion is never reported, so every flip after a poison strands dxgkrnl.
 - F18. The poison gate is relaxed too far. Vsync must not report under poison with nothing to retire. Above all it must not report after the stop: no DxgkCbNotifyInterrupt once StopDevice has disabled vsync (DisplayVsyncEnabled 0) or cleared DisplayStarted.
+- F18b (added 2026-11-21 14:19 EST, after the GREEN commit e415f997, from reading it). The stop's poison is told apart by DisplayFlipPoisonReason == STOP, but the start clears the poison and not its reason, and the 3915 setter sets none. After a stop and a warm start the reason still reads STOP, so a 3915 poison is taken for the stop's: its drops are latched and never reported. Wanted: the stop's poison is the one with publication closed. Case f13.
 - F19. A NULL allocation or a ModeChange-only zero primary becomes the retirement cookie. Display.c records the 0.1.776 capture: a zero cookie stalls every flip.
 - F20. The cookie rule for a drop differs from the completion's, at the drain:
   - the J813 unified owner: every SetVidPnSourceAddress present (FROM_SET_ADDRESS);
