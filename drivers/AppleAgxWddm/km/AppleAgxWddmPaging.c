@@ -2370,6 +2370,8 @@ static VOID AgxwApertureLedger(PAGXW_ADAPTER Adapter,
                                                      * or the table transaction already in use */
 #define AGXW_APERTURE_DETAIL_UNMAP_LEDGER 215u      /* the ledger breaks its own rules */
 #define AGXW_APERTURE_DETAIL_UNMAP_SLOTS 216u       /* no free ledger slot */
+#define AGXW_APERTURE_DETAIL_CPU_USER 217u          /* a kernel CPU user did not drop out within
+                                                     * the bound: fatal by design (ruling 2) */
 
 /* A refused map or unmap: its detail, and in the update-shape fields of the
  * failure record (written for UPDATE_PAGE_TABLE otherwise; read them with
@@ -2422,7 +2424,30 @@ static NTSTATUS AgxwApertureRefuse(PAGXW_ADAPTER Adapter, ULONG Detail, NTSTATUS
 }
 
 /* OwnerForced (ruling 2): the busy owner did not clear within the bound and
- * the adapter has stopped taking GPU work; the owner is no longer asked. */
+ * the adapter has stopped taking GPU work; its GPU users are no longer asked.
+ * The kernel's own CPU users of the pages are always asked: a busy owner
+ * gets the revoked mark, so its CPU users drop out, and one still there
+ * refuses the request (AGXW_APERTURE_DETAIL_CPU_USER, fatal by design). */
+static NTSTATUS AgxwApertureOwnerReadyLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Allocation, BOOLEAN OwnerForced,
+    ULONG *Detail, ULONG BusyDetail)
+{
+    NTSTATUS status;
+
+    *Detail = BusyDetail;
+    if (OwnerForced) {
+        *Detail = AGXW_APERTURE_DETAIL_CPU_USER;
+        status = AgxwStandardBackingCpuUserLocked(Adapter, Allocation)
+                     ? STATUS_DEVICE_BUSY
+                     : STATUS_SUCCESS;
+    } else {
+        status = AgxwStandardBackingMutationReadyLocked(Adapter, Allocation);
+    }
+    if (!NT_SUCCESS(status))
+        AgxwStandardBackingRevokeCpuUsersLocked(Adapter, Allocation);
+    return status;
+}
+
 static NTSTATUS AgxwMapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
     BOOLEAN OwnerForced)
@@ -2433,6 +2458,7 @@ static NTSTATUS AgxwMapApertureSegment(
     struct agxw_aperture_ledger_ops ledger;
     struct agxw_aperture_map_plan plan;
     ULONG index;
+    ULONG detail;
     NTSTATUS ownership;
     int result;
 
@@ -2482,11 +2508,11 @@ static NTSTATUS AgxwMapApertureSegment(
                                   STATUS_INVALID_DEVICE_STATE, offset, pages,
                                   Args->MapApertureSegment.hAllocation, overlap);
     }
-    ownership = OwnerForced ? STATUS_SUCCESS
-                            : AgxwStandardBackingMutationReadyLocked(
-                                  Adapter, Args->MapApertureSegment.hAllocation);
+    ownership = AgxwApertureOwnerReadyLocked(
+        Adapter, Args->MapApertureSegment.hAllocation, OwnerForced, &detail,
+        AGXW_APERTURE_DETAIL_MAP_BUSY);
     if (!NT_SUCCESS(ownership))
-        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_BUSY, ownership, offset,
+        return AgxwApertureRefuse(Adapter, detail, ownership, offset,
                                   pages, Args->MapApertureSegment.hAllocation, NULL);
     for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
         PAGXW_APERTURE_MAPPING current =
@@ -2501,11 +2527,11 @@ static NTSTATUS AgxwMapApertureSegment(
                 current->NumberOfPages)) {
             continue;
         }
-        ownership = OwnerForced ? STATUS_SUCCESS
-                                : AgxwStandardBackingMutationReadyLocked(
-                                      Adapter, current->Allocation);
+        ownership = AgxwApertureOwnerReadyLocked(
+            Adapter, current->Allocation, OwnerForced, &detail,
+            AGXW_APERTURE_DETAIL_MAP_LIVE_BUSY);
         if (!NT_SUCCESS(ownership))
-            return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_MAP_LIVE_BUSY, ownership,
+            return AgxwApertureRefuse(Adapter, detail, ownership,
                                       offset, pages, Args->MapApertureSegment.hAllocation,
                                       current);
     }
@@ -2554,6 +2580,9 @@ static NTSTATUS AgxwMapApertureSegment(
         Adapter, offset, pages, Args->MapApertureSegment.pMdl,
         Args->MapApertureSegment.MdlOffset);
     AgxwBindProvisionalPageTableShadowsLocked(Adapter);
+    /* New pages: the allocation's CPU users may write again. */
+    AgxwStandardBackingClearRevokedLocked(
+        Adapter, Args->MapApertureSegment.hAllocation);
     return STATUS_SUCCESS;
 }
 
@@ -2749,6 +2778,7 @@ static NTSTATUS AgxwUnmapApertureSegment(
     struct agxw_aperture_ledger_ops ledger;
     struct agxw_aperture_map_plan plan;
     ULONG index;
+    ULONG detail;
     int result;
     NTSTATUS status;
 
@@ -2810,11 +2840,11 @@ static NTSTATUS AgxwUnmapApertureSegment(
                 mapping->NumberOfPages)) {
             continue;
         }
-        status = OwnerForced ? STATUS_SUCCESS
-                             : AgxwStandardBackingMutationReadyLocked(
-                                   Adapter, mapping->Allocation);
+        status = AgxwApertureOwnerReadyLocked(
+            Adapter, mapping->Allocation, OwnerForced, &detail,
+            AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY);
         if (!NT_SUCCESS(status))
-            return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY, status,
+            return AgxwApertureRefuse(Adapter, detail, status,
                                       offset, pages, Args->UnmapApertureSegment.hAllocation,
                                       mapping);
         if (InterlockedCompareExchange(
@@ -2879,6 +2909,34 @@ static NTSTATUS AgxwApertureOperationLocked(
     return Args->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT
                ? AgxwMapApertureSegment(Adapter, Args, OwnerForced)
                : AgxwUnmapApertureSegment(Adapter, Args, OwnerForced);
+}
+
+/* Ruling 2: a kernel CPU user of any owner the request touches is still
+ * there (the map's allocation, every live entry the range overlaps). */
+static BOOLEAN AgxwApertureCpuUsersRemainLocked(
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
+{
+    const BOOLEAN map =
+        Args->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT ? TRUE : FALSE;
+    const SIZE_T offset = map ? Args->MapApertureSegment.OffsetInPages
+                              : Args->UnmapApertureSegment.OffsetInPages;
+    const SIZE_T pages = map ? Args->MapApertureSegment.NumberOfPages
+                             : Args->UnmapApertureSegment.NumberOfPages;
+    ULONG index;
+
+    if (map && AgxwStandardBackingCpuUserLocked(
+                   Adapter, Args->MapApertureSegment.hAllocation))
+        return TRUE;
+    for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
+        PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
+
+        if (mapping->InUse && !mapping->Dummy &&
+            AgxwApertureRangesOverlap(offset, pages, mapping->OffsetInPages,
+                                      mapping->NumberOfPages) &&
+            AgxwStandardBackingCpuUserLocked(Adapter, mapping->Allocation))
+            return TRUE;
+    }
+    return FALSE;
 }
 
 /* The map or unmap was refused only because an owner is busy. */
@@ -5637,13 +5695,20 @@ NTSTATUS AgxwBuildPagingBuffer(
                      KeQueryInterruptTime() < deadline);
             if (AgxwApertureOwnerBusyLocked(adapter, status)) {
                 /* The owner did not clear (a quarantined primary keeps its
-                 * references for the boot). The adapter stops taking GPU
-                 * work: every later submit is refused (PagingPoisoned). Then
-                 * the request completes without asking the owner; an unmap
-                 * revokes its range first (rule A). A job that then faults is
-                 * acceptable; a refusal is a bugcheck. */
-                (VOID)InterlockedExchange(&adapter->PagingPoisoned, 1);
-                (VOID)InterlockedIncrement(&adapter->PagingOwnerWaitTimeouts);
+                 * references for the boot). Only the GPU as user may be
+                 * forced: with no kernel CPU user left (each dropped out at
+                 * the revoked mark), the adapter stops taking GPU work
+                 * (PagingPoisoned: every later submit is refused) and the
+                 * request completes, an unmap revoking its leaves and
+                 * flushing first (rule A). A kernel CPU user still there
+                 * makes the forced attempt refuse (detail 217) before
+                 * anything changes: fatal by design, never a success. */
+                if (!AgxwApertureCpuUsersRemainLocked(
+                        adapter, pBuildPagingBuffer)) {
+                    (VOID)InterlockedExchange(&adapter->PagingPoisoned, 1);
+                    (VOID)InterlockedIncrement(
+                        &adapter->PagingOwnerWaitTimeouts);
+                }
                 status = AgxwApertureOperationLocked(
                     adapter, pBuildPagingBuffer, TRUE);
             }
