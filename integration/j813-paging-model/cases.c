@@ -2777,6 +2777,55 @@ static void c_copy_review(void)
     }
 }
 
+
+/* ---- part 5: a paging request after StopDevice (C67) ------------------ */
+
+static NTSTATUS c_flush_g17(void)
+{
+    DXGKARG_BUILDPAGINGBUFFER a;
+    memset(&a, 0, sizeof(a));
+    a.Operation = DXGK_OPERATION_FLUSH_TLB;
+    a.FlushTlb.hProcess = &proc;
+    a.FlushTlb.EndVirtualAddress = 0x10000u;
+    return paging(&a);
+}
+
+static void c_after_stopping(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4];
+    int ok;
+
+    /* The hierarchy over U_LEAF_VA (X at leaf 0, Y at leaves 1-2), then
+     * StopDevice sets Stopping; then the stop completes (Started clear). */
+    begin("C", "c14_paging_after_stopping");
+    ok = v_tables(x, y);
+    t = twin_of(U_LEAF_PA, &proc);
+    A.Stopping = TRUE;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[0] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);   /* leaf 0 invalid */
+    s[1] = vidmm_unmap(&dev, x, 20000, 4);
+    s[2] = c_flush_g17();
+    A.Started = FALSE;
+    s[3] = vidmm_unmap(&dev, y, 20100, 8);
+    CHECK(ok && t != NULL && all_success(s, 4) && twin_get(t, 0) == 0u && win_pfn[20000] == 0 &&
+              win_pfn[20100] == 0 && twin_get(t, 1) == 0u,
+          "after StopDevice set Stopping, and after the stop completed, an UPDATE, an UNMAP and a FLUSH_TLB go "
+          "through their normal paths and succeed (tables %d, 0x%08x 0x%08x 0x%08x 0x%08x, leaf 0x%llx, leaf 1 "
+          "0x%llx)", ok, s[0], s[1], s[2], s[3], t ? (unsigned long long)twin_get(t, 0) : 0ull,
+          t ? (unsigned long long)twin_get(t, 1) : 0ull);
+
+    /* The legacy backend keeps the refusal: its flush is a register write. */
+    begin("C", "c14b_paging_after_stopping_legacy");
+    model.g14 = TRUE;
+    A.Stopping = TRUE;
+    s[0] = c_flush_g17();
+    CHECK(!NT_SUCCESS(s[0]) && A.PagingFailureStatus == STATUS_DEVICE_NOT_READY,
+          "on the legacy backend a paging request after Stopping is still refused, not ready (0x%08x, internal "
+          "0x%08lx)", s[0], (unsigned long)A.PagingFailureStatus);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2807,6 +2856,7 @@ int main(void)
     c_virtual_ops();
     c_shadow_writer();
     c_copy_review();
+    c_after_stopping();
     c_copy_page_table_entries();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
