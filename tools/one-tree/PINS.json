@@ -38,5 +38,9 @@
   "osslsigncode": "/opt/homebrew/bin/osslsigncode",
   "mingw_clang": "/Volumes/Untitled/aurora-silicon/j813/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang",
   "pkg_config": "/opt/homebrew/bin/pkg-config"
- }
+ },
+ "relocate": {
+  "/Volumes/Untitled/aurora-silicon/asahi-workspace": "/Volumes/Untitled/aurora-silicon/common/asahi-workspace"
+ },
+ "relocate_note": "Old-path prefixes inside the cleared release tool and the package tool it loads (both pinned by hash, never edited): applied to their loaded modules' string globals only; the tools' own preflight still checks every file it names against its pinned hash."
 }

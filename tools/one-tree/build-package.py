@@ -131,6 +131,19 @@ def sign_kernel(unsigned_path, signed_path, epoch, version, record_dir):
     exec(compile(src, rt['path'], 'exec', dont_inherit=True), t.__dict__)
     m = t.m
     t.VERSION = version                       # description() and sign_cmd() read this module global
+    # The tools name the WDK's test certificates by their pre-move path. Relocate the loaded modules' string
+    # globals (t, its pinned package module m, the signer-pin tool U8 and U8's own m); the preflight then checks
+    # the same files, by the same pinned hashes, at the new place.
+    u = t.load_u8_r8()
+    relocated = []
+    for mod in (t, m, u, u.m):
+        for k, val in list(vars(mod).items()):
+            if not isinstance(val, str):
+                continue
+            for old, new in PINS.get('relocate', {}).items():
+                if val.startswith(old + '/'):
+                    setattr(mod, k, new + val[len(old):])
+                    relocated.append(f'{mod.__name__}.{k}')
     data = Path(unsigned_path).read_bytes()
     lay = m.pe_layout(data)
     if lay['machine'] != 0xAA64 or lay['cert_off']:
@@ -160,7 +173,8 @@ def sign_kernel(unsigned_path, signed_path, epoch, version, record_dir):
                              'used': ['signing_preflight_r8', 'sign_cmd', 'description', 'after_signing_r8',
                                       'm.leaf_thumbprints', 'm.normalized_equal', 'm.authenticode_digest'],
                              'deviation': "'-time <SOURCE_DATE_EPOCH>' added to sign_cmd's command; the signer is "
-                                          'run between two of the tool\'s preflights with its SIGNER_ENV_R8'}}
+                                          'run between two of the tool\'s preflights with its SIGNER_ENV_R8',
+                             'relocated': sorted(set(relocated))}}
 
 
 def main():
