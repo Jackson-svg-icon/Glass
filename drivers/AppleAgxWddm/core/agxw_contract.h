@@ -495,6 +495,10 @@ enum agxw_set_root_detail {
     AGXW_SET_ROOT_DETAIL_CONTEXT_VM_IDENTITY = 34u,
     AGXW_SET_ROOT_DETAIL_SUCCESS_ROOTLESS_SYSTEM = 35u,
     AGXW_SET_ROOT_DETAIL_CONTEXT_REGISTRY = 36u,
+    /* Rule B: the root had no twin; a fresh empty twin was published. */
+    AGXW_SET_ROOT_DETAIL_SUCCESS_EMPTY_TWIN = 37u,
+    /* Rule B: no twin to be had; the process's devices are in error. */
+    AGXW_SET_ROOT_DETAIL_NO_TWIN_PROCESS_ERROR = 38u,
 };
 
 enum agxw_set_root_context_kind {

@@ -33,11 +33,12 @@ Design decision 5 (2026-11-21). This states what `km/AppleAgxWddmPaging.c`, the 
   - Twins are kept across an unmap and resolve to themselves (a2 PASS).
   - A reused aperture offset never resolves to the old twin (a7 PASS).
   - A leaf written while the range was mapped still names the old page after an unmap that had no invalidating UPDATE first (a1 FAIL). This holds only because VidMm invalidates before it unmaps; the kernel does not enforce it.
-- **R2 (rule B). No resolver path hands the GPU a raw page as a table page.** BROKEN in two states.
-  - A 16 KiB system-segment request with no twin returns the raw address (b1 FAIL, Paging.c:1558).
-  - A mapped aperture table page with no bound twin returns its first PFN when the four are contiguous; this is only journalled (b3 FAIL, Paging.c:1657-1686).
-  - A bound twin resolves correctly (b2 PASS); the dummy page is never a table (b4 PASS).
-  - Fixing this changes what the kernel writes into GPU page tables, so it is a damage-class change and is not made here.
+- **R2 (rule B). No resolver path hands the GPU a raw page as a table page.** FIXED in the resolver and its callers (ruling 7, the commit after ac022b1); it is called HOLDS only once the UPDATE path is in the harness (ruling 8).
+  - Every caller states its purpose, `AGXW_RESOLVE_TABLE` (parent entries, roots, the flush target; 16 KiB only) or `AGXW_RESOLVE_LEAF`. A TABLE request is answered only with a twin; with none there is no address (b1, b3 PASS; before the fix b1 returned the raw address and b3 the first PFN). A LEAF request never looks for a twin and is never journalled as a raw table page (b5 PASS). A bound twin resolves correctly (b2 PASS); the dummy page is never a table (b4 PASS).
+  - A directory entry whose table page has no twin, or whose new child cannot get one because the reserve is exhausted, is written invalid; the other entries are written as asked and the update succeeds; after the commit the event is counted with the drops (`PagingDroppedUpdates`), journalled (detail 25) and the process marked, so its devices' submits are refused (b6 PASS; the commit inside `AgxwUpdatePageTable` between the two is read). Before the fix the contiguous shape wrote VidMm's raw page into the entry and every other shape failed the update (a bugcheck).
+  - SetRootPageTable on a root with no twin and no historical match publishes a fresh empty twin and does not poison the adapter. The twin is keyed by the root's canonical page, so VidMm's own UPDATE of that table later fills it; an aperture root with no live page has no canonical page and gets one twin per process keyed by its own address. A later context naming that root gets the same twin while it is empty. With the reserve exhausted nothing is published and the process is marked instead (r1, r2, r3 PASS).
+  - FLUSH_TLB on a root with no twin invalidates every ASID, binds an empty twin for that root or marks the owner, and succeeds (f1, f2 PASS). On G17 (J813) FLUSH_TLB never resolves its root (f3 PASS).
+  - Open: every other SetRootFail stage still poisons the adapter (`REFUSALS-FATAL.md` bug 4). The process mark refuses submits on the G17 backend only.
 - **R3 (rule C). No paging request Windows is entitled to make is refused.** BROKEN.
   - Every non-success inside BuildPagingBuffer becomes STATUS_GRAPHICS_ALLOCATION_BUSY (Paging.c:4880), on which dxgmms2 bugchecks.
   - Fixed and holding: boot 166's shape, a map after unmaps (c1 PASS); 3,000 random legal maps, unmaps and replays (c2 PASS, snapshot equal to VidMm's view after every step).
@@ -55,4 +56,4 @@ Design decision 5 (2026-11-21). This states what `km/AppleAgxWddmPaging.c`, the 
 
 ## Not covered by these tests
 
-The UPDATE_PAGE_TABLE path itself (`AgxwUpdatePageTable`, about 660 lines: leaf and table preparation, the drop path that turns a droppable refusal into an invalidation), FLUSH_TLB, TRANSFER and the standard-primary copy machinery all run as stand-ins in this harness. Their rules are read in the code, not tested here.
+The UPDATE_PAGE_TABLE path itself (`AgxwUpdatePageTable`, about 660 lines: leaf preparation, the commit, the drop path that turns a droppable refusal into an invalidation), TRANSFER and the standard-primary copy machinery run as stand-ins in this harness; their rules are read in the code, not tested here. The real `AgxwPrepareTableEntries`, `AgxwFlushTlb` (on a G14 model; on G17 it only notes the flush) and `AgxwSetRootPageTable` (from `km/AppleAgxWddmProcess.c`) are in it since ruling 7.

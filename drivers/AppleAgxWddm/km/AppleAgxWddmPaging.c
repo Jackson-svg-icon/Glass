@@ -1511,22 +1511,29 @@ static VOID AgxwDetachPageTableShadowsForUnmapLocked(
     }
 }
 
-/* DeviceLock must be held. */
+/* DeviceLock must be held. Rule B (MEMORY-MODEL.md): Purpose says what the
+ * caller writes the answer into. A TABLE answer (a parent entry, a root, a
+ * flush target: always 16 KiB) is only ever a kernel-owned twin; with no twin
+ * there is no address, never VidMm's raw page. A LEAF answer is the page
+ * itself and never a twin, at any length: a twin is not data. */
 _Use_decl_annotations_
 BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
     PAGXW_ADAPTER Adapter, const D3DGPU_PHYSICAL_ADDRESS *Address,
-    SIZE_T Length, HANDLE OwnerProcess, uint64_t *PhysicalAddress)
+    SIZE_T Length, HANDLE OwnerProcess, ULONG Purpose,
+    uint64_t *PhysicalAddress)
 {
     uint64_t offset;
     ULONG index;
     ULONG active_seen = 0u;
-    BOOLEAN raw_table = FALSE;
     ULONG raw_table_where = 0u;
+    const BOOLEAN table = Purpose == AGXW_RESOLVE_TABLE ? TRUE : FALSE;
 
     if (PhysicalAddress != NULL) {
         *PhysicalAddress = 0u;
     }
     if (Adapter == NULL || Address == NULL || PhysicalAddress == NULL ||
+        (Purpose != AGXW_RESOLVE_LEAF && !table) ||
+        (table && Length != (SIZE_T)AGXW_PAGE_SIZE) ||
         Length == 0u || Address->Padding != 0u ||
         (Address->SegmentOffset & (PAGE_SIZE - 1u)) != 0u ||
         (Length & (PAGE_SIZE - 1u)) != 0u) {
@@ -1542,18 +1549,16 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
 
         /* UPDATE_PAGE_TABLE parent entries, FLUSH_TLB and SetRootPageTable all
          * name the canonical first PFN even when VidMm's four backing PFNs are
-         * discontiguous. Prefer the exact hardware twin before considering a
-         * directly walkable aligned system address. */
-        if (Length == (SIZE_T)AGXW_PAGE_SIZE) {
+         * discontiguous: only that page's exact hardware twin answers. */
+        if (table) {
             if (!AgxwFindPageTableShadowByCanonicalPhysicalLocked(
-                    Adapter, offset, OwnerProcess, &shadow)) {
+                    Adapter, offset, OwnerProcess, &shadow) ||
+                shadow == NULL) {
                 return FALSE;
             }
-            if (shadow != NULL) {
-                *PhysicalAddress =
-                    (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
-                return TRUE;
-            }
+            *PhysicalAddress =
+                (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
+            return TRUE;
         }
         *PhysicalAddress = offset;
         return TRUE;
@@ -1561,6 +1566,11 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
     if (Address->SegmentId == AGXW_SEGMENT_LOCAL) {
         uint64_t local_physical = 0u;
 
+        /* No page table lives in the local segment (PageTableSegmentId is
+         * the aperture, AgxwProfileLevelDesc), so nothing here has a twin. */
+        if (table) {
+            return FALSE;
+        }
         if (agxw_backing_pool_local_physical(
                 &Adapter->BackingPoolPartition, offset, (uint64_t)Length,
                 (uint64_t)PAGE_SIZE, &local_physical) !=
@@ -1613,7 +1623,7 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
             /* DummyPage is one 4 KiB page repeated over the unmapped aperture
              * range. It can safely satisfy a single system PTE, but it cannot
              * masquerade as a contiguous 16 KiB hardware page table. */
-            if (request_pages != 1u ||
+            if (table || request_pages != 1u ||
                 mapping->DummyPage.QuadPart < 0 ||
                 ((uint64_t)mapping->DummyPage.QuadPart &
                  (PAGE_SIZE - 1u)) != 0u ||
@@ -1640,7 +1650,7 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
             }
             first = (uint64_t)first_pfn << PAGE_SHIFT;
 
-            if (request_pages == AGXW_PAGES_PER_UAT_PAGE) {
+            if (table) {
                 PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
 
                 if (!AgxwFindPageTableShadowByCanonicalPhysicalLocked(
@@ -1654,9 +1664,8 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
                         (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
                     return TRUE;
                 }
-                /* Q12 (the raw table page): no twin bound here; recorded at
-                 * the raw return below, the answer unchanged. */
-                raw_table = TRUE;
+                /* Q12, rule B: no twin bound to this page. Journalled, and
+                 * no address: the raw pages are never a table. */
                 raw_table_where =
                     (shadow != NULL ? 1u : 0u) |
                     (shadow != NULL && shadow->BackingBound ? 2u : 0u) |
@@ -1664,6 +1673,8 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
                     (shadow != NULL && shadow->BackingGeneration == mapping->Generation ? 8u
                                                                                        : 0u) |
                     ((ULONG)(request_page > 0xffffffu ? 0xffffffu : request_page) << 8);
+                AgxwG17RenderJournalRawTablePage(Adapter, raw_table_where, first);
+                return FALSE;
             }
 
             for (page = 1u; page < request_pages; page++) {
@@ -1681,8 +1692,6 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
                 (uint64_t)Length > AGXW_PHYSICAL_ADDRESS_LIMIT - first) {
                 return FALSE;
             }
-            if (raw_table)
-                AgxwG17RenderJournalRawTablePage(Adapter, raw_table_where, first);
             *PhysicalAddress = first;
             return TRUE;
         }
@@ -1987,6 +1996,139 @@ static BOOLEAN AgxwPagingRootAddressValid(
     return Address != NULL && Address->Padding == 0u &&
            agxw_root_page_table_address_validate(
                Address->SegmentId, Address->SegmentOffset) == 0;
+}
+
+/* DeviceLock held. Rule B: a root names a table page that has no twin. Bind
+ * a fresh EMPTY twin from the reserve: the GPU walks an empty table and
+ * faults. Its identity is the root's canonical first PFN when the address
+ * still has one (segment 0, or a mapped aperture page), so VidMm's own
+ * UPDATE of that table later fills this very twin (if that page already has
+ * a twin of this process that is only not bound to this aperture page, that
+ * twin is rebound instead, as VidMm's next UPDATE of the page would find
+ * it). An aperture root with no
+ * live PFN has no identity: its twin is keyed by its own hardware address,
+ * which no VidMm address can name, and the process's one such twin is reused.
+ * FALSE: no twin can be had (reserve or twin records exhausted, or the twin
+ * ledger refuses the identity); nothing has changed. */
+static BOOLEAN AgxwBindEmptyRootTwinLocked(
+    PAGXW_ADAPTER Adapter, const D3DGPU_PHYSICAL_ADDRESS *Address,
+    HANDLE OwnerProcess, uint64_t *PhysicalAddress)
+{
+    PAGXW_PAGE_TABLE_TRANSACTION transaction = NULL;
+    PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
+    uint64_t canonical = 0u;
+    SIZE_T page;
+    ULONG index;
+    NTSTATUS status;
+
+    *PhysicalAddress = 0u;
+    if (OwnerProcess == NULL || Adapter->PageTableShadows == NULL ||
+        !AgxwPagingRootAddressValid(Address))
+        return FALSE;
+    if (Address->SegmentId == 0u) {
+        canonical = Address->SegmentOffset;
+    } else {
+        page = (SIZE_T)(Address->SegmentOffset / PAGE_SIZE);
+        if (Adapter->AperturePagePfns != NULL &&
+            page < Adapter->AperturePageCount &&
+            Adapter->AperturePagePfns[page] != AGXW_APERTURE_INVALID_PFN)
+            canonical = (uint64_t)Adapter->AperturePagePfns[page]
+                        << PAGE_SHIFT;
+    }
+    if (canonical == 0u) {
+        for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+            shadow = &Adapter->PageTableShadows[index];
+            if (shadow->InUse && shadow->OwnerProcess == OwnerProcess &&
+                !shadow->BackingBound &&
+                shadow->CanonicalPhysicalAddress ==
+                    (uint64_t)shadow->HardwarePhysicalAddress.QuadPart &&
+                AgxwPageTableShadowLiveValid(shadow)) {
+                *PhysicalAddress = shadow->CanonicalPhysicalAddress;
+                return TRUE;
+            }
+        }
+        shadow = NULL;
+    }
+    if (!NT_SUCCESS(AgxwPageTableTransactionBeginLocked(
+            Adapter, &transaction)))
+        return FALSE;
+    if (canonical != 0u) {
+        status = AgxwPageTableTransactionPrepareShadowLocked(
+            transaction, canonical, NULL, OwnerProcess, &shadow);
+    } else {
+        status = AgxwPageTableTransactionPrepareNewLocked(
+            transaction, 0u, NULL, OwnerProcess, FALSE, 0u, 0u, &shadow);
+        if (NT_SUCCESS(status) && shadow != NULL) {
+            shadow->CanonicalPhysicalAddress =
+                (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
+            transaction->Shadow[transaction->ShadowCount - 1u]
+                .CanonicalPhysicalAddress =
+                shadow->CanonicalPhysicalAddress;
+        }
+    }
+    if (!NT_SUCCESS(status) || shadow == NULL ||
+        shadow->HardwarePhysicalAddress.QuadPart <= 0) {
+        AgxwPageTableTransactionAbortLocked(transaction);
+        return FALSE;
+    }
+    AgxwPageTableTransactionCommitLocked(transaction);
+    *PhysicalAddress = (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
+    return TRUE;
+}
+
+/* DeviceLock held. Rule B: TRUE when HardwarePhysical is a live twin whose
+ * first Entries entries are all zero (invalid): as a root it gives the GPU
+ * nothing to walk. A second context of a process whose root got an empty twin
+ * resolves to that twin, which is not the process's desired root. */
+_Use_decl_annotations_
+BOOLEAN AgxwPageTableTwinEmptyLocked(
+    PAGXW_ADAPTER Adapter, uint64_t HardwarePhysical, UINT Entries)
+{
+    ULONG index;
+    UINT entry;
+
+    if (Adapter->PageTableShadows == NULL || Entries == 0u ||
+        Entries > (UINT)(AGXW_PAGE_SIZE / sizeof(uint64_t)))
+        return FALSE;
+    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+        const volatile uint64_t *entries;
+
+        if (!AgxwPageTableShadowLiveValid(shadow) ||
+            (uint64_t)shadow->HardwarePhysicalAddress.QuadPart !=
+                HardwarePhysical)
+            continue;
+        entries = (const volatile uint64_t *)shadow->HardwareCpuAddress;
+        for (entry = 0u; entry < Entries; entry++) {
+            if (entries[entry] != 0u)
+                return FALSE;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* DeviceLock held. Rule B for the two root callers (SetRootPageTable and the
+ * FLUSH_TLB root) once the root has resolved to no twin: never a raw page,
+ * never an adapter-wide failure. TRUE: a fresh empty twin is bound and is the
+ * answer. FALSE: none can be had; OwnerProcess is marked as with a dropped
+ * update, so every later submit of its devices is refused (a per-device
+ * error, FAILURE-MODES-singlepage.md D4), and the event is counted. */
+_Use_decl_annotations_
+BOOLEAN AgxwRootWithoutTwinLocked(
+    PAGXW_ADAPTER Adapter, const D3DGPU_PHYSICAL_ADDRESS *Address,
+    HANDLE OwnerProcess, ULONG Operation, uint64_t *PhysicalAddress)
+{
+    if (AgxwBindEmptyRootTwinLocked(
+            Adapter, Address, OwnerProcess, PhysicalAddress))
+        return TRUE;
+    (VOID)AgxwProcessNoteDroppedUpdateLocked(
+        Adapter, OwnerProcess, 0u, AGXW_RULE_B_DETAIL_ROOT_NO_TWIN,
+        Operation, 2u, 0u);
+    (VOID)InterlockedIncrement(&Adapter->PagingDroppedUpdates);
+    (VOID)InterlockedOr(
+        &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+    return FALSE;
 }
 
 static BOOLEAN AgxwDxgkPteConvert(const DXGK_PTE *Source,
@@ -2422,7 +2564,7 @@ static NTSTATUS AgxwUnmapApertureSegment(
 
 static BOOLEAN AgxwNormalizeDxgkPteLocked(
     PAGXW_ADAPTER Adapter, struct agxw_dxgk_pte *Pte, SIZE_T Length,
-    HANDLE OwnerProcess)
+    ULONG Purpose, HANDLE OwnerProcess)
 {
     D3DGPU_PHYSICAL_ADDRESS address;
     uint64_t physical;
@@ -2434,7 +2576,7 @@ static BOOLEAN AgxwNormalizeDxgkPteLocked(
     address.SegmentId = Pte->segment;
     address.SegmentOffset = Pte->page_address;
     if (!AgxwResolveGpuPhysicalAddressLocked(
-            Adapter, &address, Length, OwnerProcess, &physical)) {
+            Adapter, &address, Length, OwnerProcess, Purpose, &physical)) {
         return FALSE;
     }
     Pte->page_address = physical;
@@ -2714,7 +2856,7 @@ static NTSTATUS AgxwPrepareLeafEntries64K(
                 (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE);
         if (!AgxwNormalizeDxgkPteLocked(
                 Adapter, &pte, (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE,
-                Update->hProcess)) {
+                AGXW_RESOLVE_LEAF, Update->hProcess)) {
             return STATUS_CONFLICTING_ADDRESSES;
         }
         if (pte.valid && !HasPlan && !allocationless_dma) {
@@ -2855,7 +2997,7 @@ static NTSTATUS AgxwPrepareLeafEntries(
              group_index++) {
             if (!AgxwNormalizeDxgkPteLocked(
                     Adapter, &group[group_index],
-                    (SIZE_T)AGXW_WDDM_PAGE_SIZE,
+                    (SIZE_T)AGXW_WDDM_PAGE_SIZE, AGXW_RESOLVE_LEAF,
                     Update->hProcess)) {
                 return STATUS_CONFLICTING_ADDRESSES;
             }
@@ -2905,16 +3047,25 @@ static NTSTATUS AgxwPrepareLeafEntries(
     return STATUS_SUCCESS;
 }
 
+/* Rule B (MEMORY-MODEL.md): an entry whose table page has no twin to be had
+ * (the resolver gives a TABLE request no address, or the child's twin cannot
+ * be made because the reserve is exhausted) is staged invalid and counted in
+ * *InvalidatedOut instead of failing the update; the caller journals and
+ * counts it after the commit. The GPU faults below that entry and is never
+ * handed VidMm's page. */
 static NTSTATUS AgxwPrepareTableEntries(
     PAGXW_ADAPTER Adapter,
     PAGXW_PAGE_TABLE_TRANSACTION TableTransaction,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     BOOLEAN Repeat,
     uint64_t *Staged,
-    uint32_t OutputCount)
+    uint32_t OutputCount,
+    uint32_t *InvalidatedOut)
 {
     uint32_t output_index;
+    uint32_t invalidated = 0u;
 
+    *InvalidatedOut = 0u;
     for (output_index = 0; output_index < OutputCount; output_index++) {
         struct agxw_dxgk_pte pte;
         PAGXW_PAGE_TABLE_SHADOW child_shadow = NULL;
@@ -2966,6 +3117,13 @@ static NTSTATUS AgxwPrepareTableEntries(
             status = AgxwPageTableTransactionPrepareShadowLocked(
                 TableTransaction, pte.page_address, NULL,
                 Update->hProcess, &child_shadow);
+            if (status == STATUS_INSUFFICIENT_RESOURCES) {
+                /* Rule B (B5): no twin can be made for the child (nothing
+                 * was prepared for it). The entry is written invalid. */
+                Staged[output_index] = 0u;
+                invalidated++;
+                continue;
+            }
             if (!NT_SUCCESS(status)) {
                 LONG detail = InterlockedCompareExchange(
                     &Adapter->PagingFailureDetail, 0, 0);
@@ -2987,8 +3145,12 @@ static NTSTATUS AgxwPrepareTableEntries(
             pte.segment = 0u;
         } else if (!AgxwNormalizeDxgkPteLocked(
                        Adapter, &pte, (SIZE_T)AGXW_PAGE_SIZE,
-                       Update->hProcess)) {
-            return STATUS_CONFLICTING_ADDRESSES;
+                       AGXW_RESOLVE_TABLE, Update->hProcess)) {
+            /* Rule B: the table page has no twin, so the pointer gets no
+             * address. The entry is written invalid. */
+            Staged[output_index] = 0u;
+            invalidated++;
+            continue;
         }
 
         /* DriverProtection is the UMD's leaf-mapping metadata and VidMm
@@ -3004,6 +3166,7 @@ static NTSTATUS AgxwPrepareTableEntries(
             return STATUS_INVALID_PARAMETER;
         }
     }
+    *InvalidatedOut = invalidated;
     return STATUS_SUCCESS;
 }
 
@@ -3490,7 +3653,7 @@ static NTSTATUS AgxwPrepareSinglePageLeafEntries(
                     Adapter, AGXW_UPDATE_DETAIL_LEAF_4K, STATUS_DATA_ERROR);
             if (!AgxwNormalizeDxgkPteLocked(
                     Adapter, entry, (SIZE_T)AGXW_WDDM_PAGE_SIZE,
-                    Update->hProcess))
+                    AGXW_RESOLVE_LEAF, Update->hProcess))
                 return AgxwUpdateRefuse(
                     Adapter, AGXW_UPDATE_DETAIL_LEAF_4K,
                     STATUS_CONFLICTING_ADDRESSES);
@@ -3647,6 +3810,41 @@ static VOID AgxwNoteSinglePageApplyLocked(
     }
 }
 
+/* Rule B, DeviceLock held, after the commit: Count entries of this directory
+ * update were written invalid because their table page had no twin
+ * (AgxwPrepareTableEntries); Windows got success. The process's VA space now
+ * has a hole VidMm does not know about, so it is marked like a dropped update
+ * (its devices' submits are refused from here on, FAILURE-MODES-singlepage.md
+ * D4), counted with the drops and journalled. */
+static VOID AgxwNoteTableEntriesInvalidatedLocked(
+    PAGXW_ADAPTER Adapter,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update, UINT Flags,
+    uint32_t Count)
+{
+    uint64_t va = (uint64_t)Update->FirstPteVirtualAddress;
+    LONG process_count;
+    LONG adapter_count;
+
+    process_count = AgxwProcessNoteDroppedUpdateLocked(
+        Adapter, Update->hProcess, va, AGXW_RULE_B_DETAIL_TABLE_ENTRY,
+        (ULONG)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel,
+        Flags);
+    adapter_count = InterlockedIncrement(&Adapter->PagingDroppedUpdates);
+    (VOID)InterlockedOr(
+        &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+    if (adapter_count <= 16 || (adapter_count & (adapter_count - 1)) == 0)
+        (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
+    AgxwG17RenderNoteDroppedLocked(
+        Adapter, Update->hProcess,
+        agxw_g17_ddi_drop_where(
+            (uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel,
+            Flags, AGXW_RULE_B_DETAIL_TABLE_ENTRY, (uint32_t)process_count),
+        STATUS_SUCCESS,
+        agxw_g17_ddi_drop_detail(
+            va, Count, 0u, Update->hAllocation != NULL, 0, 0),
+        adapter_count);
+}
+
 static NTSTATUS AgxwUpdatePageTable(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
@@ -3696,6 +3894,7 @@ static NTSTATUS AgxwUpdatePageTable(
     uint32_t encoded_direct = 0u;
     uint32_t encoded_shadowed = 0u;
     uint32_t first_shadow_index = UINT32_MAX;
+    uint32_t table_invalidated = 0u;
 
     RtlZeroMemory(&single_page_apply, sizeof(single_page_apply));
     AgxwCaptureUpdate(Adapter, Update, FALSE);
@@ -4069,7 +4268,7 @@ static NTSTATUS AgxwUpdatePageTable(
     } else {
         status = AgxwPrepareTableEntries(
             Adapter, table_transaction, Update, repeat, staged,
-            output_count);
+            output_count, &table_invalidated);
     }
     if (!NT_SUCCESS(status)) {
         AgxwPageTableTransactionAbortLocked(table_transaction);
@@ -4236,6 +4435,9 @@ static NTSTATUS AgxwUpdatePageTable(
         AgxwG17RenderNotePartialLeaf(
             Adapter, Update->StartIndex, Update->NumPageTableEntries,
             g17_partial_valid, (uint64_t)Update->FirstPteVirtualAddress);
+    if (table_invalidated != 0u)
+        AgxwNoteTableEntriesInvalidatedLocked(
+            Adapter, Update, flags, table_invalidated);
     if (Update->PageTableLevel == 0u && Update->hProcess != NULL &&
         output_count != 0u) {
         uint64_t first_binding_va =
@@ -4604,11 +4806,23 @@ static NTSTATUS AgxwFlushTlb(
         conservative_all = TRUE;
     }
     if (!conservative_all &&
-        (!AgxwResolveGpuPhysicalAddressLocked(
-             Adapter, &Flush->RootPageTableAddress,
-             (SIZE_T)AGXW_PAGE_SIZE, Flush->hProcess,
-             &root_physical) ||
-         root_physical == 0u ||
+        !AgxwResolveGpuPhysicalAddressLocked(
+            Adapter, &Flush->RootPageTableAddress,
+            (SIZE_T)AGXW_PAGE_SIZE, Flush->hProcess, AGXW_RESOLVE_TABLE,
+            &root_physical)) {
+        /* Rule B: the root has no twin, so no VM can have it as its root
+         * (SetRoot publishes only twins): invalidate every ASID. Give the
+         * root a fresh empty twin for a later SetRoot or, with the reserve
+         * exhausted, put the owner's devices in error. Never a raw page,
+         * never a failure. The paging process (no hProcess) owns no twin. */
+        if (Flush->hProcess != NULL)
+            (VOID)AgxwRootWithoutTwinLocked(
+                Adapter, &Flush->RootPageTableAddress, Flush->hProcess,
+                (ULONG)DXGK_OPERATION_FLUSH_TLB, &root_physical);
+        conservative_all = TRUE;
+    }
+    if (!conservative_all &&
+        (root_physical == 0u ||
          (root_physical & (AGXW_PAGE_SIZE - 1u)) != 0u)) {
         conservative_all = TRUE;
     }

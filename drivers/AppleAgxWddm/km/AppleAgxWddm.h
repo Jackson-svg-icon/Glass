@@ -5491,14 +5491,43 @@ UINT AgxwPagingClassifySystemContextLocked(
 VOID AgxwReleasePageTableShadowsForProcessLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle);
+/* Rule B (MEMORY-MODEL.md): what a resolver caller writes the answer into.
+ * A TABLE answer (a parent entry, a root, a flush target; 16 KiB) is only
+ * ever a kernel-owned twin; a LEAF answer is never one. */
+#define AGXW_RESOLVE_LEAF 1u
+#define AGXW_RESOLVE_TABLE 2u
+/* Rule B outcomes, recorded like a dropped update (the process mark of
+ * AgxwProcessNoteDroppedUpdateLocked, PagingDroppedUpdates): beyond the
+ * agxw_paging_update_detail values and below 161. */
+#define AGXW_RULE_B_DETAIL_TABLE_ENTRY 25u  /* a directory entry written invalid */
+#define AGXW_RULE_B_DETAIL_ROOT_NO_TWIN 26u /* a root with no twin to be had */
+#define AGXW_RULE_B_OPERATION_SET_ROOT 63u  /* not a DXGK_OPERATION: SetRootPageTable */
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
- * through the live aperture MDL ledger. */
+ * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF or
+ * AGXW_RESOLVE_TABLE. */
 BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ CONST D3DGPU_PHYSICAL_ADDRESS *Address,
     SIZE_T Length,
     _In_opt_ HANDLE OwnerProcess,
+    ULONG Purpose,
     _Out_ uint64_t *PhysicalAddress);
+/* DeviceLock must be held. Rule B for the two root callers (SetRootPageTable
+ * and the FLUSH_TLB root) when the root has no twin: TRUE with a fresh empty
+ * twin bound and returned; FALSE when none can be had, and OwnerProcess's
+ * devices are then in error (never the adapter). */
+BOOLEAN AgxwRootWithoutTwinLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ CONST D3DGPU_PHYSICAL_ADDRESS *Address,
+    _In_opt_ HANDLE OwnerProcess,
+    ULONG Operation,
+    _Out_ uint64_t *PhysicalAddress);
+/* DeviceLock must be held. TRUE when HardwarePhysical is a live table twin
+ * whose first Entries entries are all invalid (rule B: an empty root). */
+BOOLEAN AgxwPageTableTwinEmptyLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    uint64_t HardwarePhysical,
+    UINT Entries);
 /* DeviceLock must be held. Exact historical Segment-1 SetRoot identity only;
  * arbitrary unresolved aperture offsets are never accepted. */
 BOOLEAN AgxwResolveHistoricalPageTableRootLocked(

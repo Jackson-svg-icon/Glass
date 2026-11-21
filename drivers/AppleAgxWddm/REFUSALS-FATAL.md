@@ -25,7 +25,7 @@ Cross-cutting fact: every non-success inside DxgkDdiBuildPagingBuffer becomes ST
    - DxgkDdiBuildPagingBuffer's page lists SUCCESS, STATUS_GRAPHICS_ALLOCATION_BUSY and STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER. The driver measured a bugcheck on ALLOCATION_BUSY from its paging path (boot 105; Paging.c, AgxwPagingFailClosed's comment); the measured rule stands.
 2. A quarantined primary makes its next unmap fatal. **Open.**
 3. After the first GPU fault the session is lost for the boot while TDR reports success. **Open**; the agreement states it.
-4. One SetRootPageTable refusal poisons the whole adapter. **Open.**
+4. One SetRootPageTable refusal poisons the whole adapter. **Open.** Since ruling 7 the resolve path no longer does: a root with no twin gets an empty twin, or with the reserve exhausted the process's devices go into error (MEMORY-MODEL.md R2). Every other SetRootFail stage still poisons.
 5. A full aperture ledger (MAP 206, UNMAP 216): 4,096 entries, adjacent dummies never merged (case c5 FAIL). **Open.**
 6. MPO3 refuses FlipImmediate, which Check3 approved. **Open.**
 7. Display holding (UNMAP 212). **Open.**
