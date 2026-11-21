@@ -444,6 +444,30 @@ uint64_t AgxwAllocationStampByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocat
     return 0u;
 }
 
+/* Part 8 (the coordinator's ruling on DestroyPending): whether the live
+ * allocation whose handle value is Allocation and whose CreateGeneration is
+ * Stamp has been destroyed by Windows with its destroy deferred (a flip slot
+ * or an open count still holds it, so it stays in the list until its
+ * retire). Found in the live allocation list by value; DestroyPending is
+ * read from that live object, never through the handle; the stamp keeps a
+ * recycled address from being taken for it. DeviceLock held. */
+_Use_decl_annotations_
+BOOLEAN AgxwAllocationDestroyPendingByLookupLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t Stamp)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || Allocation == NULL || Stamp == 0u)
+        return FALSE;
+    for (allocation = Adapter->AllocationList; allocation != NULL; allocation = allocation->Next) {
+        if ((HANDLE)allocation == Allocation)
+            return allocation->CreateGeneration == Stamp &&
+                           InterlockedCompareExchange(&allocation->DestroyPending, 0, 0) != 0
+                       ? TRUE
+                       : FALSE;
+    }
+    return FALSE;
+}
+
 static PAGXW_KERNEL_ALLOCATION AgxwMemoryShadowBackingAt(
     AGXW_ALLOCATION *Allocation, SIZE_T PageIndex)
 {

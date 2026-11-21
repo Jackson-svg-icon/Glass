@@ -989,6 +989,7 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8DestroyedMappedPages", PagingDestroyedMappedPages);
         AGXW_EVIDENCE_DWORD(L"AgxwP8UnmapHandleMismatch", PagingUnmapHandleMismatches);
         AGXW_EVIDENCE_DWORD(L"AgxwP8MapDeadEntryUnmapped", PagingMapDeadEntriesUnmapped);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8MapDestroyPendingUnmapped", PagingMapDestroyPendingUnmapped);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPastAllocation", PagingVirtualPastAllocation);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPhaseMismatch", PagingVirtualPhaseMismatch);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtOverlapZeroMarked", PagingVirtualOverlapZeroMarked);
