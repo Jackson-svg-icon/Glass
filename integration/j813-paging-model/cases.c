@@ -472,6 +472,39 @@ static NTSTATUS display_holds(HANDLE x, SIZE_T off, SIZE_T pages)
 }
 
 static void display_unmap_case(const char *name, HANDLE x, SIZE_T off, unsigned ack_after, BOOLEAN copy,
+                               BOOLEAN worker_never);
+
+static void c_display_removal_faults(void)
+{
+    HANDLE x = (HANDLE)0x1209, y = (HANDLE)0x120a;
+    NTSTATUS s1, s2;
+    unsigned released;
+
+    begin("C", "c7g_display_unmap_scanout_fails");
+    s1 = display_holds(x, 352, 16);
+    model.ack_after = 2u;
+    model.unmap_scanout_fails = TRUE;
+    s2 = vidmm_unmap(&dev, x, 352, 16);
+    released = 1u;
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x && ledger[i].DisplayReferenceCount != 0)
+            released = 0u;
+    CHECK(s1 == 0 && !NT_SUCCESS(s2) && released == 0u && model_dart_names(352, 16) && win_pfn[352] != 0,
+          "UnmapScanout fails: nothing is released, the DART still names the range, and the unmap fails (a system "
+          "stop) instead of completing (0x%08x, detail %ld)", s2, (long)A.PagingFailureDetail);
+
+    begin("C", "c7h_display_pending_present");
+    s1 = display_holds(y, 384, 16);
+    model.ack_after = 2u;
+    model.pending_present_steps = 30u;           /* a pending present names the surface for 30 passes */
+    s2 = vidmm_unmap(&dev, y, 384, 16);
+    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && !model_dart_names(384, 16) && model.released_with_pending == 0u &&
+          model.pending_present_steps == 0u,
+          "a pending present names the surface: it is removed only after the present drains, then the unmap "
+          "completes (0x%08x, %u releases while pending)", s2, model.released_with_pending);
+}
+
+static void display_unmap_case(const char *name, HANDLE x, SIZE_T off, unsigned ack_after, BOOLEAN copy,
                                BOOLEAN worker_never)
 {
     NTSTATUS s1, s2;
@@ -1594,6 +1627,7 @@ int main(void)
     c_unmap_cpu_writer();
     c_unmap_display_holding();
     c_unmap_display_hold_clears();
+    c_display_removal_faults();
     c_unmap_cuts_table_page();
     c_operations_recorded();
     b_resolver();

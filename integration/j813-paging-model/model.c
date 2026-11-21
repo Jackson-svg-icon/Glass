@@ -49,6 +49,9 @@ static struct {
     LONG removal_state;
     unsigned removal_waits, ack_after, display_reads_after_return;
     BOOLEAN copy_active, copy_honours;
+    BOOLEAN unmap_scanout_fails;            /* the display's UnmapScanout fails */
+    unsigned pending_present_steps;         /* a pending present names the surface this long */
+    unsigned released_with_pending;         /* releases made while it did (must stay 0) */
     void (*display_release)(SIZE_T first, SIZE_T pages);   /* the case's ledger release */
     /* VidMm's CPU pages and their physical addresses (MmGetPhysicalAddress) */
     struct { uintptr_t va; uint64_t pa; } cpu_page[16];
@@ -266,6 +269,15 @@ static void model_display_step(void)
         model.switched = TRUE;
     if (!model.switched && model.removal_waits < 42u)
         return;
+    if (model.pending_present_steps != 0u) {
+        model.pending_present_steps--;              /* left for a later pass */
+        return;
+    }
+    if (model.unmap_scanout_fails) {
+        model.removal_state = 3;                    /* not confirmed: nothing released */
+        model.removal_requested = FALSE;
+        return;
+    }
     for (SIZE_T p = model.revoke_first; p < model.revoke_first + model.revoke_pages && p < 262144u; p++)
         model.dart[p] = FALSE;
     if (model.display_release != NULL)
