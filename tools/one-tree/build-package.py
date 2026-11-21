@@ -259,7 +259,16 @@ def main():
     if not str(work).endswith('/one-tree/work'):
         raise Stop(f'work_dir {work} is not a one-tree work folder')
     if work.exists():
-        shutil.rmtree(work)
+        # Finder writes .DS_Store into folders as they are emptied, so a single rmtree can meet "directory not
+        # empty"; retry a few times, then stop.
+        for attempt in range(20):
+            try:
+                shutil.rmtree(work)
+                break
+            except OSError as e:
+                if attempt == 19:
+                    raise Stop(f'cannot empty the work folder {work}: {e}')
+                time.sleep(0.25)
     src = work / 'src'
     src.mkdir(parents=True)
     tar = subprocess.run(['/usr/bin/git', '-C', str(REPO), 'archive', '--format=tar', commit, *EXPORT_PATHS],
