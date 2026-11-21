@@ -17,7 +17,12 @@ Cross-cutting fact: every non-success inside DxgkDdiBuildPagingBuffer becomes ST
 
 ## The bugs, most likely first for dwm's first frames or the off-screen test
 
-1. The no-producer refusal with the lift off: every first GPU submit leaves as STATUS_INVALID_PARAMETER. The driver reads that as a per-device error; that is **unverified**. **Open.**
+1. The no-producer refusal with the lift off: every first GPU submit leaves DxgkDdiSubmitCommandVirtual as STATUS_INVALID_PARAMETER (Submit.c, the end of AgxwSubmitCommandVirtualInner). **Settled from Microsoft's documentation (read 2026-11-21): a per-device error, not a system stop.**
+   - Source: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_submitcommandvirtual . It says that for STATUS_INVALID_PARAMETER "the OS will put the calling device in an error state".
+   - The same page also says: later calls on that device fail; the submission's fence counts as completed once all earlier packets finish, and the driver should update its last completed fence to it; every other return value is a bugcheck.
+   - Obligations that follow: the driver's last-completed fence must take that value. Whether it does for a refused packet is **open**; check it in AgxwSubmitCommandVirtualInner's failure exit. Every status other than SUCCESS and INVALID_PARAMETER must stay impossible; today the inner function maps them all to INVALID_PARAMETER.
+   - DxgkDdiSubmitCommand (the non-virtual entry, Completion.c) allows no error at all: Microsoft's page for it says any error is a bugcheck (0x119).
+   - DxgkDdiBuildPagingBuffer's page lists SUCCESS, STATUS_GRAPHICS_ALLOCATION_BUSY and STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER. The driver measured a bugcheck on ALLOCATION_BUSY from its paging path (boot 105; Paging.c, AgxwPagingFailClosed's comment); the measured rule stands.
 2. A quarantined primary makes its next unmap fatal. **Open.**
 3. After the first GPU fault the session is lost for the boot while TDR reports success. **Open**; the agreement states it.
 4. One SetRootPageTable refusal poisons the whole adapter. **Open.**
