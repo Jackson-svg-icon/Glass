@@ -291,13 +291,30 @@ typedef struct { D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId; DXGK_SETVIDPNSOUR
 #define STATUS_GRAPHICS_INVALID_FREQUENCY ((NTSTATUS)0xC01E0315L)
 #define STATUS_DEVICE_CONFIGURATION_ERROR ((NTSTATUS)0xC0000182L)
 
+/* 178-flipswitch: the fresh reader's interleaving hook (its scratch patch, taken as it was): another thread's
+ * steps run once, just before one interlocked compare-exchange on hk_addr (after hk_skip such operations on it).
+ * hk_fn is cleared before it runs, so a step may re-arm it. Unarmed (hk_fn NULL) it changes nothing. */
+static volatile const void *hk_addr;
+static int hk_skip;
+static void (*hk_fn)(void);
+static int hk_fired;
+static inline void hk(volatile const void *p)
+{
+    if (hk_fn != NULL && p == hk_addr) {
+        if (hk_skip > 0) { hk_skip--; return; }
+        void (*f)(void) = hk_fn;
+        hk_fn = NULL;
+        hk_fired++;
+        f();
+    }
+}
 /* Interlocked primitives: the model is single-threaded, the semantics exact. */
 static inline LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
 static inline LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static inline LONG InterlockedDecrement(volatile LONG *p) { return --*p; }
 static inline LONG InterlockedAdd(volatile LONG *p, LONG v) { return *p += v; }
 static inline LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { LONG o = *p; *p += v; return o; }
-static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c) { LONG o = *p; if (o == c) *p = v; return o; }
+static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c) { hk(p); LONG o = *p; if (o == c) *p = v; return o; }
 static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p |= v; return o; }
 static inline LONG InterlockedAnd(volatile LONG *p, LONG v) { LONG o = *p; *p &= v; return o; }
 static inline LONG64 InterlockedExchange64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p = v; return o; }
@@ -305,7 +322,7 @@ static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
 static inline LONG64 InterlockedDecrement64(volatile LONG64 *p) { return --*p; }
 static inline LONG64 InterlockedAdd64(volatile LONG64 *p, LONG64 v) { return *p += v; }
 static inline LONG64 InterlockedExchangeAdd64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p += v; return o; }
-static inline LONG64 InterlockedCompareExchange64(volatile LONG64 *p, LONG64 v, LONG64 c) { LONG64 o = *p; if (o == c) *p = v; return o; }
+static inline LONG64 InterlockedCompareExchange64(volatile LONG64 *p, LONG64 v, LONG64 c) { hk(p); LONG64 o = *p; if (o == c) *p = v; return o; }
 static inline PVOID InterlockedExchangePointer(PVOID volatile *p, PVOID v) { PVOID o = *p; *p = v; return o; }
 static inline PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID v, PVOID c) { PVOID o = *p; if (o == c) *p = v; return o; }
 #define KeMemoryBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)

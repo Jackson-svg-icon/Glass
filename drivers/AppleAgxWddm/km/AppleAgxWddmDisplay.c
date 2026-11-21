@@ -23,13 +23,15 @@
  */
 
 #include "AppleAgxWddm.h"
+#include "AppleAgxWddmFlipSwitch.h"
 #include "agxw_j813_snapshot_copy.h"
 #include "agxw_j813_refill_origin.h"
 
 #define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
 
 /* Why the display flip path was poisoned.  Once poisoned, every flip is
- * dropped (178-flips: success, counted, its completion still reported) and
+ * refused (with AGXW_FLIP_DROPS_ENABLED, 178-flips: dropped, success,
+ * counted, its completion still reported) and
  * the vsync control refuses, the VidPn source is never shown again and the
  * compositor never presents -- a black desktop with no other error anywhere.
  * RESET is the initializer's deliberate "not ready yet"; a LATER value means a
@@ -79,9 +81,9 @@
  * transition that promises nothing about content. */
 #define AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED UINT32_C(0x00000006)
 /* Ruling 8. Not a DXGK flag: the flip slot's recorded flags carry it when the
- * slot was filled by DxgkDdiSetVidPnSourceAddress, which drops a NULL
- * allocation (178-flips) and refuses one it cannot reference before it
- * reserves a slot. dxgkrnl
+ * slot was filled by DxgkDdiSetVidPnSourceAddress, which refuses (with
+ * AGXW_FLIP_DROPS_ENABLED, 178-flips: drops) a NULL allocation and refuses
+ * one it cannot reference before it reserves a slot. dxgkrnl
  * cannot supply it (SetAddress refuses every bit outside
  * AGXW_DISPLAY_FLIP_FLAG_MASK). The recorded flags are read only here in
  * Display.c (the worker's copy into DisplayPendingPresentSetAddressFlags and
@@ -90,10 +92,12 @@
 _Static_assert((AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS &
                 AGXW_DISPLAY_FLIP_FLAG_MASK) == 0u,
                "the SetAddress marker overlaps a DXGK flag SetAddress accepts");
-/* SetAddressTrace.SetAddressRejectReason. Since 178-flips a call ending in
- * DISPLAY_STOPPED, PUBLICATION_CLOSED, POISONED, NO_SLOT or NULL_ALLOCATION
- * returns STATUS_SUCCESS (a drop, AgxwDisplayFlipDrop); the trace keeps the
- * case as the call's detail with that status. */
+/* SetAddressTrace.SetAddressRejectReason. With AGXW_FLIP_DROPS_ENABLED
+ * (178-flips) a call ending in DISPLAY_STOPPED, PUBLICATION_CLOSED, POISONED,
+ * NO_SLOT or NULL_ALLOCATION returns STATUS_SUCCESS (a drop,
+ * AgxwDisplayFlipDrop); the trace keeps the case as the call's detail with
+ * that status. Without it (boot 178, AppleAgxWddmFlipSwitch.h) each is the
+ * refusal it was at a254ea6f. */
 enum agxw_set_address_reject_reason {
     AGXW_SET_ADDRESS_ACCEPTED = 0,
     AGXW_SET_ADDRESS_NULL_ARGS = 1,
@@ -109,9 +113,11 @@ enum agxw_set_address_reject_reason {
     AGXW_SET_ADDRESS_NO_SLOT = 11,
     AGXW_SET_ADDRESS_ALLOCATION = 12
 };
+#if AGXW_FLIP_DROPS_ENABLED
 /* 178-flips: what AgxwDisplayFlipDropReport did with this vblank. */
 #define AGXW_FLIP_DROP_REPORT_NONE 0 /* nothing: the vblank goes on as before */
 #define AGXW_FLIP_DROP_REPORT_DONE 1 /* this vblank's notification was a drop's (or it waits for the next) */
+#endif
 /* Flip drains: 1 ms steps, bounded by AGXW_KMD_FLIP_DRAIN_MS (5 s) on the
  * interrupt clock (stage B 3e; AgxwDisplayDrainZero). */
 #define AGXW_DISPLAY_FLIP_DRAIN_MS 1
@@ -275,7 +281,10 @@ static VOID AgxwDisplayReleaseCompletionSlot(
     (VOID)InterlockedExchange(&Slot->Busy, 0);
 }
 
+#if AGXW_FLIP_DROPS_ENABLED
 /* ------------------------------------------------------------------------
+ * Compiled only with AGXW_FLIP_DROPS_ENABLED (AppleAgxWddmFlipSwitch.h; off
+ * for boot 178 by the coordinator's ruling on D2-D5, the boot 2 track's).
  * 178-flips: SetVidPnSourceAddress never fails for a state the driver made
  * itself (the coordinator's shape). The refusals it replaces were the
  * display not started (after the stop), publication closed (the quiesce, or
@@ -524,6 +533,7 @@ static VOID AgxwDisplayFlipDropWriteEvidence(
         (VOID)ZwFlushKey(key);
     ZwClose(key);
 }
+#endif /* AGXW_FLIP_DROPS_ENABLED */
 
 static VOID AgxwDisplayFreeSurfaceStorage(
     _Inout_ PAGXW_DISPLAY_SCANOUT_SURFACE Surface)
@@ -765,7 +775,9 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
                               (LONG)STATUS_NOT_SUPPORTED);
     (VOID)InterlockedExchange(&Adapter->DisplayMapScanoutLastStage,
                               AGXW_DISPLAY_MAP_SCANOUT_STAGE_NONE);
+#if AGXW_FLIP_DROPS_ENABLED
     AgxwDisplayFlipDropInitialize(Adapter);
+#endif
 }
 
 static BOOLEAN AgxwDisplayCapsMatchBackend(
@@ -1098,10 +1110,12 @@ OpenPublication:
         Adapter->Display.PostDisplayInfo.PhysicAddress.QuadPart);
     (VOID)InterlockedExchange(
         &Adapter->DisplayPowerWakeTransition, 0);
+#if AGXW_FLIP_DROPS_ENABLED
     /* 178-flips: a drop of the previous epoch is never reported in this one
      * (anything queued after the stop's clear is cleared here, under the
      * closed gate, with vsync off since the stop). */
     AgxwDisplayFlipDropClear(Adapter);
+#endif
     (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 0);
     (VOID)InterlockedExchange(&Adapter->DisplayFlipLastStatus,
                               (LONG)STATUS_SUCCESS);
@@ -1299,12 +1313,14 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     }
     (VOID)InterlockedExchange(
         &Adapter->DisplayScanoutMode, AGXW_DISPLAY_SCANOUT_OFFLINE);
+#if AGXW_FLIP_DROPS_ENABLED
     /* 178-flips: nothing owed is reported after our stop: vsync is off
      * (above) and the queue is cleared; every stop persists the drops so far
      * (flushed); the drops after it reach the record at RemoveDevice
      * (AgxwFinalizeDisplayFlip). */
     AgxwDisplayFlipDropClear(Adapter);
     AgxwDisplayFlipDropWriteEvidence(Adapter, TRUE);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -1332,11 +1348,13 @@ VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         ExWaitForRundownProtectionRelease(
             &Adapter->DisplayVsyncRundown);
     }
+#if AGXW_FLIP_DROPS_ENABLED
     /* 178-flips: the queue cleared and the last write of the drop record,
      * flushed (no flip can arrive once RemoveDevice runs; the vsync timer and
      * its worker are run down above, so no callback follows). */
     AgxwDisplayFlipDropClear(Adapter);
     AgxwDisplayFlipDropWriteEvidence(Adapter, TRUE);
+#endif
 }
 
 _Use_decl_annotations_
@@ -1565,6 +1583,7 @@ static VOID AgxwDisplayPublishLatchedMpoState(
             (PVOID volatile *)&Adapter->DisplayResyncAllocation, NULL);
         (VOID)InterlockedExchange64(&Adapter->DisplayResyncAddress, 0);
     }
+#if AGXW_FLIP_DROPS_ENABLED
     if (State->Kind == AGXW_DISPLAY_MPO3 && State->PresentId != 0u) {
         /* Both callers set DisplayFlipCompletedGeneration to this flip's
          * generation first. 178-flips (F34): an older dropped flip's owed
@@ -1585,8 +1604,21 @@ static VOID AgxwDisplayPublishLatchedMpoState(
                 &Adapter->DisplayMpo3CompletionPending, 1);
         }
     }
+#else
+    /* a254ea6f's form. */
+    if (State->Kind == AGXW_DISPLAY_MPO3 && State->PresentId != 0u &&
+        !AgxwDisplayNotifyMpo3PresentId(Adapter, State->PresentId)) {
+        (VOID)InterlockedExchange64(
+            &Adapter->DisplayMpo3PendingPresentId,
+            (LONG64)State->PresentId);
+        KeMemoryBarrier();
+        (VOID)InterlockedExchange(
+            &Adapter->DisplayMpo3CompletionPending, 1);
+    }
+#endif
 }
 
+#if AGXW_FLIP_DROPS_ENABLED
 /* 178-flips: may the owed completion at Position go out now? Only once
  * nothing older can still complete after it (F15, F16, F24, F36):
  * - not poisoned: no flip slot holds a flip at or below Position (a slot
@@ -1781,6 +1813,7 @@ static LONG AgxwDisplayFlipDropReport(_Inout_ PAGXW_ADAPTER Adapter)
     AgxwDisplayFlipDropPop(Adapter, head, TRUE);
     return AGXW_FLIP_DROP_REPORT_DONE;
 }
+#endif /* AGXW_FLIP_DROPS_ENABLED */
 
 /* Refresh a fallback-backed scanout surface from the primary, on vsync.
  *
@@ -1919,6 +1952,7 @@ static VOID AgxwDisplayResyncFallbackScanout(PAGXW_ADAPTER Adapter)
 
 static BOOLEAN AgxwDisplayVsyncCanNotify(_In_ PAGXW_ADAPTER Adapter)
 {
+#if AGXW_FLIP_DROPS_ENABLED
     /* 178-flips: a poisoned flip path still owes dxgkrnl the completion of a
      * flip it dropped; the vsync runs for that and nothing else
      * (AgxwDisplayVsyncWorker). The stop's poison never qualifies. */
@@ -1928,6 +1962,14 @@ static BOOLEAN AgxwDisplayVsyncCanNotify(_In_ PAGXW_ADAPTER Adapter)
         (InterlockedCompareExchange(
              &Adapter->DisplayFlipPoisoned, 0, 0) == 0 ||
          AgxwDisplayFlipDropPending(Adapter)) &&
+#else
+    /* a254ea6f's form: poisoned, no vsync at all. */
+    return Adapter != NULL &&
+        InterlockedCompareExchange(
+            &Adapter->DisplayVsyncEnabled, 0, 0) != 0 &&
+        InterlockedCompareExchange(
+            &Adapter->DisplayFlipPoisoned, 0, 0) == 0 &&
+#endif
         Adapter->DisplayStarted && Adapter->Started &&
         Adapter->DxgkInterfaceSize >= RTL_SIZEOF_THROUGH_FIELD(
             DXGKRNL_INTERFACE, DxgkCbSynchronizeExecution) &&
@@ -1985,6 +2027,7 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
          * cookie whenever dxgkrnl subscribed to it.  The bare zero-plane MPO2
          * tick survives only for the case where legacy is NOT enabled, so a
          * subscriber still learns the vblank occurred. */
+#if AGXW_FLIP_DROPS_ENABLED
         /* 178-flips: the oldest owed completion of a dropped flip goes out
          * first, as this vblank's notification, once nothing older can still
          * complete (AgxwDisplayFlipDropReport). Poisoned, the vblank goes out
@@ -1996,6 +2039,7 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
                  &adapter->DisplayMpo3CompletionPending, 0, 0) == 0)) {
             goto WorkerDone;
         }
+#endif
         RtlZeroMemory(&notify, sizeof(notify));
         notify.Adapter = adapter;
         if (InterlockedCompareExchange(
@@ -2269,6 +2313,7 @@ NTSTATUS AgxwControlDisplayVsync(
             InterlockedCompareExchange(
                 &Adapter->DisplayVsyncRundownCompleted, 0, 0) != 0 ||
             Adapter->DisplayVsyncTimer == NULL) {
+#if AGXW_FLIP_DROPS_ENABLED
             /* 178-flips, point 2: the refusal stays (boots 164-166 ran it);
              * counted while poisoned, and whether a dropped flip's completion
              * was owed at that moment (it then has no vblank to go out in). */
@@ -2281,6 +2326,7 @@ NTSTATUS AgxwControlDisplayVsync(
                     (VOID)InterlockedIncrement(
                         &Adapter->DisplayFlipDrops.VsyncEnableRefusedOwed);
             }
+#endif
             return STATUS_DEVICE_NOT_READY;
         }
         period100ns = InterlockedCompareExchange(
@@ -3636,10 +3682,13 @@ static VOID AgxwDisplayCompleteRetained(
     (VOID)InterlockedExchange64(
         &Adapter->DisplayFlipCompletedGeneration, (LONG64)Generation);
     if (Mpo->Kind == AGXW_DISPLAY_MPO3 && Mpo->PresentId != 0u) {
-        /* The one MPO3 completion slot; the vsync worker reports it once,
-         * after any older dropped flip's owed one (178-flips). */
+        /* The one MPO3 completion slot; the vsync worker reports it once
+         * (with AGXW_FLIP_DROPS_ENABLED, 178-flips: after any older dropped
+         * flip's owed one). */
+#if AGXW_FLIP_DROPS_ENABLED
         (VOID)InterlockedExchange64(
             &Adapter->DisplayMpo3PendingGeneration, (LONG64)Generation);
+#endif
         (VOID)InterlockedExchange64(
             &Adapter->DisplayMpo3PendingPresentId, (LONG64)Mpo->PresentId);
         KeMemoryBarrier();
@@ -4639,10 +4688,18 @@ VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
     if (pending && InterlockedCompareExchange(
             &Adapter->DisplayFlipWorkQueued, 1, 0) == 0) {
         KeMemoryBarrier();
+#if AGXW_FLIP_DROPS_ENABLED
         if (InterlockedCompareExchange(
                 &Adapter->DisplayPowerWakeTransition, 0, 0) != 0 ||
             InterlockedCompareExchange(
                 &Adapter->DisplayFlipPoisoned, 0, 0) != 0) {
+#else
+        /* a254ea6f's form. 2a07aefb's poison re-read exists for drop
+         * publication only, and it can only cancel passes, each of which
+         * serves a pending aperture removal first (D1): not for boot 178. */
+        if (InterlockedCompareExchange(
+                &Adapter->DisplayPowerWakeTransition, 0, 0) != 0) {
+#endif
             /* Close the gate-vs-CAS race: Begin may have observed zero only
              * after this producer's first gate read.  Cancel publication
              * before ExQueueWorkItem so the transition drain has a stable
@@ -4900,6 +4957,7 @@ static NTSTATUS AgxwTraceSetAddressResult(
     _In_ enum agxw_set_address_reject_reason Reason)
 {
     if (Adapter != NULL) {
+#if AGXW_FLIP_DROPS_ENABLED
         /* 178-flips: a drop (success with a case's reason) is counted in
          * DisplayFlipDrops, so accepted + rejected + drops = calls. */
         if (Reason == AGXW_SET_ADDRESS_ACCEPTED) {
@@ -4921,6 +4979,25 @@ static NTSTATUS AgxwTraceSetAddressResult(
                 : AGXW_DIAG_PERSIST_FAILURE);
         if (NT_SUCCESS(Status) && Reason != AGXW_SET_ADDRESS_ACCEPTED)
             AgxwDisplayFlipDropWriteEvidence(Adapter, FALSE);
+#else
+        /* a254ea6f's form: every reason but ACCEPTED is a refusal. */
+        if (Reason == AGXW_SET_ADDRESS_ACCEPTED) {
+            (VOID)InterlockedIncrement(
+                &Adapter->DisplaySetAddressAcceptedCount);
+        } else {
+            (VOID)InterlockedIncrement(
+                &Adapter->DisplaySetAddressRejectedCount);
+        }
+        (VOID)InterlockedExchange(
+            &Adapter->SetAddressTrace.SetAddressStatus, (LONG)Status);
+        (VOID)InterlockedExchange(
+            &Adapter->SetAddressTrace.SetAddressRejectReason,
+            (LONG)Reason);
+        AgxwWriteSetAddressTrace(
+            Adapter,
+            NT_SUCCESS(Status) ? AGXW_DIAG_PERSIST_SUCCESS
+                               : AGXW_DIAG_PERSIST_FAILURE);
+#endif
     }
     return Status;
 }
@@ -5006,6 +5083,7 @@ static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
     PAGXW_DISPLAY_MPO_STATE slot_state;
     LONG64 generation;
 
+#if AGXW_FLIP_DROPS_ENABLED
     if (Adapter == NULL || MpoState == NULL || MpoState->Enabled ||
         MpoState->Kind == AGXW_DISPLAY_MPO_NONE ||
         Adapter->DxgkInterface.DxgkCbQueueDpc == NULL) {
@@ -5031,6 +5109,27 @@ static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
         return AgxwDisplayFlipDrop(Adapter, AGXW_SET_ADDRESS_NO_SLOT,
                                    0u, 0, MpoState);
     }
+#else
+    /* a254ea6f's form. */
+    if (Adapter == NULL || MpoState == NULL || MpoState->Enabled ||
+        MpoState->Kind == AGXW_DISPLAY_MPO_NONE ||
+        Adapter->DxgkInterface.DxgkCbQueueDpc == NULL ||
+        !Adapter->DisplayStarted) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!AgxwDisplayPublicationEnter(Adapter))
+        return STATUS_DEVICE_NOT_READY;
+    if (InterlockedCompareExchange(
+            &Adapter->DisplayFlipPoisoned, 0, 0) != 0) {
+        AgxwDisplayPublicationLeave(Adapter);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    slot = AgxwDisplayReserveFlipSlot(Adapter);
+    if (slot == NULL) {
+        AgxwDisplayPublicationLeave(Adapter);
+        return STATUS_DEVICE_BUSY;
+    }
+#endif
     generation = InterlockedIncrement64(&Adapter->DisplayFlipGeneration);
     if (generation <= 0) {
         (VOID)InterlockedExchange64(&Adapter->DisplayFlipGeneration, 1);
@@ -5623,6 +5722,13 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
     if (Args->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
         return AgxwTraceSetAddressResult(
             adapter, STATUS_INVALID_PARAMETER, AGXW_SET_ADDRESS_SOURCE);
+#if !AGXW_FLIP_DROPS_ENABLED
+    /* a254ea6f's form: NULL refused, and before the flag test. */
+    if (Args->hAllocation == NULL)
+        return AgxwTraceSetAddressResult(
+            adapter, STATUS_INVALID_PARAMETER,
+            AGXW_SET_ADDRESS_NULL_ALLOCATION);
+#endif
     if ((Args->Flags.Value & ~AGXW_DISPLAY_FLIP_FLAG_MASK) != 0u)
         return AgxwTraceSetAddressResult(
             adapter, STATUS_INVALID_PARAMETER, AGXW_SET_ADDRESS_FLAGS);
@@ -5636,6 +5742,7 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
     if (adapter->DxgkInterface.DxgkCbQueueDpc == NULL)
         return AgxwTraceSetAddressResult(
             adapter, STATUS_INVALID_PARAMETER, AGXW_SET_ADDRESS_NO_DPC);
+#if AGXW_FLIP_DROPS_ENABLED
     /* 178-flips: from here a refusal would be of a state the driver made
      * itself, or (NULL hAllocation) of a legal input: each is a drop,
      * success with its case as the trace's detail (AgxwDisplayFlipDrop).
@@ -5694,6 +5801,33 @@ static NTSTATUS AgxwSetVidPnSourceAddressInternal(
         return AgxwTraceSetAddressResult(
             adapter, STATUS_SUCCESS, AGXW_SET_ADDRESS_NO_SLOT);
     }
+#else
+    /* a254ea6f's form: the driver's own states are refusals. */
+    if (!adapter->DisplayStarted)
+        return AgxwTraceSetAddressResult(
+            adapter, STATUS_INVALID_PARAMETER, AGXW_SET_ADDRESS_DISPLAY_STOPPED);
+    if (!AgxwDisplayPublicationEnter(adapter)) {
+        return AgxwTraceSetAddressResult(
+            adapter, STATUS_DEVICE_NOT_READY,
+            AGXW_SET_ADDRESS_PUBLICATION_CLOSED);
+    }
+    (VOID)InterlockedExchange(
+        &adapter->SetAddressTrace.SetAddressPublicationEntered, 1);
+    if (InterlockedCompareExchange(
+            &adapter->DisplayFlipPoisoned, 0, 0) != 0) {
+        (VOID)InterlockedExchange(
+            &adapter->SetAddressTrace.SetAddressPoisoned, 1);
+        AgxwDisplayPublicationLeave(adapter);
+        return AgxwTraceSetAddressResult(
+            adapter, STATUS_DEVICE_NOT_READY, AGXW_SET_ADDRESS_POISONED);
+    }
+    slot = AgxwDisplayReserveFlipSlot(adapter);
+    if (slot == NULL) {
+        AgxwDisplayPublicationLeave(adapter);
+        return AgxwTraceSetAddressResult(
+            adapter, STATUS_DEVICE_BUSY, AGXW_SET_ADDRESS_NO_SLOT);
+    }
+#endif
     if (!AgxwReferenceDisplayAllocation(
             adapter, Args->hAllocation, &view)) {
         AgxwDisplayReleaseFlipSlot(slot);

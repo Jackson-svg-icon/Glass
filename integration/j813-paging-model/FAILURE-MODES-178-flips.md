@@ -163,3 +163,50 @@ Path: the J813's caps (SupportMultiPlaneOverlay TRUE, MaxQueuedMultiPlaneOverlay
   - the interrupt model records every notification;
   - the reference model counts references, so a leak shows.
 - H3. The model is single-threaded, so F23 is read, not driven.
+
+# Boot 178: the flip-drop switch, and D1 (178-flipswitch; written before the cases and the code)
+
+Written 2026-11-21 16:40 EST, at ed4708b8 (Display.c there is 2a07aefb's), before any case or code of this item.
+
+## The ruling
+
+The coordinator, on the fresh reader's D2 to D5: "for boot 178 the drop behaviour is switched OFF and the flip path answers as it did at a254ea6f; (g) is finished on the boot 2 track with D2 to D5 fixed and its interleavings reviewed." One compile-time switch, off in the package build; with it off each hook is its a254ea6f form; the fields stay in the adapter so no offset moves.
+
+## The switch off (the boot 178 build)
+
+- W1. A SetVidPnSourceAddress exit still drops with the switch off, or answers other than at a254ea6f. Wanted, through the legacy DDI and through MPO3 (which ends in the same Internal):
+  - NULL hAllocation: STATUS_INVALID_PARAMETER, reason NULL_ALLOCATION, tested before the flag test (a254ea6f:5097-5100), so a NULL allocation with a bad flag still names NULL_ALLOCATION;
+  - display not started: STATUS_INVALID_PARAMETER, DISPLAY_STOPPED (5114-5116);
+  - publication closed: STATUS_DEVICE_NOT_READY, PUBLICATION_CLOSED (5117-5121);
+  - poisoned: STATUS_DEVICE_NOT_READY, POISONED, the gate left (5124-5131);
+  - no free slot: STATUS_DEVICE_BUSY, NO_SLOT, the gate left (5132-5137).
+- W2. The plane-off path (AgxwDisplayQueueMpoPlaneDisable) drops with the switch off. Wanted as at a254ea6f:4487-4505: not started is INVALID_PARAMETER in the first test, closed and poisoned DEVICE_NOT_READY, no slot DEVICE_BUSY.
+- W3. The trace counts a refusal as a drop: wanted, every non-ACCEPTED reason counted rejected and persisted with the FAILURE kind (a254ea6f:4380-4404), and no drop record written from it.
+- W4. The vsync gate with the switch off is not a254ea6f's expression (a254ea6f:1424-1436): poisoned means no notification at all, whatever was dropped.
+- W5. The vsync worker or the MPO3 completion paths still carry a drop hook with the switch off: the worker's report of an owed completion before its own notification, the MPO3 latch waiting behind an owed drop (AgxwDisplayFlipDropOwedBefore), the retained completion's DisplayMpo3PendingGeneration store.
+- W6. DxgkDdiControlInterrupt counts its poisoned refusals with the switch off (VsyncEnableRefusedPoisoned, VsyncEnableRefusedOwed). Wanted: the a254ea6f form (a254ea6f:1672ff), so the two counters stay zero and T4b may expect the whole record zero.
+- W7. The drop lock (D5's busy-wait shared between PASSIVE and DIRQL) or a latch clear is taken at AddDevice, the start's publication, the stop or RemoveDevice with the switch off.
+- W8. The record exists with the switch off: AgxwFlipDropsV1 written to the driver key (whole, or with only its header), or the adapter's DisplayFlipDrops not all zero (the initializer's Magic, Version and size). Wanted: never written, and all 80 bytes zero, so the T4b decoder knows that a value named AgxwFlipDropsV1 in the driver key is not this boot's.
+- W9. A field moves: the adapter size assert leaves 0x5bd90, or a flip field changes offset. Wanted: the fields stay, only code is switched.
+- W10. The package build gets the switch on. build-package.py runs build-macos.sh under env -i with a fixed environment and no AGXW_EXTRA_DEFINES; wanted: the default is off in the header, with no build-script change, and the built image has none of the drop code (no UTF-16 AgxwFlipDropsV1 in AppleAgxWddm.sys).
+- W11. 2a07aefb's poison re-read in AgxwQueueDisplayFlipWorker stays with the switch off. It exists for drop publication (AgxwDisplayFlipDropPublishable reads DisplayFlipWorkQueued under the poison). It is not independent of D1: the worker pass is what serves an aperture removal first (AgxwDisplayServiceApertureRemoval, before the live check), and the re-read only cancels passes, so it can only widen the time in which no removal runs under the poison. Wanted: behind the switch; off, the a254ea6f form (a254ea6f:4095-4125).
+- W12. With the switch off the build warns: an unused static helper or label is an error under /W4 /WX.
+
+## The switch on (the boot 2 track build)
+
+- W13. One of the 27 cases is lost with the switch on.
+- W14. The reader's r2 (D2, the cookie ABA in Apply), r3 (D4, Publishable's time-of-check gap) and r4 (D3, a pended MPO3 completion overtaking an older owed drop) are green with the switch on without a fix, or are red in the switch-off build (they must be red only where the drop code is compiled).
+
+## The harness
+
+- W15. The off build defines the switch itself instead of taking the header's default, so it does not test what the package gets. Wanted: off = the header's default, on = -D...=1.
+- W16. The two builds share case names, so result.json keeps one verdict for two programs; or r2/r3/r4's red is counted against the gate. Wanted: distinct names and a rule of their own for the boot 2 track's committed red cases.
+
+## D1 (the fresh reader: under the display poison the aperture removal never runs, so a display-held UNMAP stops)
+
+The chain, at ed4708b8: the stop's poison (Display.c:1191); AgxwQueueDisplayFlipWorker returns at once while poisoned; G17 paging goes on through and after the stop (Paging.c:2576-2600); an UNMAP whose range overlaps an entry with DisplayReferenceCount != 0 is refused (Paging.c:3574-3579), requests the removal (3800-3808) and waits up to 1 s (3814-3816); no worker runs, so the refusal stands and the result is 0x10E (the paging program's c7f shows the same end).
+
+- D1a. In the J813's mode, a display reference (an APERTURE reference on a ledger entry) survives a stop that returned success, so a later UNMAP of a former primary's range waits.
+- D1b. The same in a mode the J813 does not run: the release of surface pages sits inside the DIRECT_V3 block of the quiesce, while the storage free after it runs in every mode.
+- D1c. A stop that fails after the poison (any early exit of AgxwQuiesceDisplayFlip after 1191) leaves the surfaces and their references. StopDevice then fails closed; read, not changed here.
+- D1d. An UNMAP inside the stop, between the poison (1191) and the release (1274), waits on a removal the poisoned queue never starts; it completes only if the quiesce releases within the 1 s. Needs VidMm paging concurrently with StopDevice; read, not driven.
