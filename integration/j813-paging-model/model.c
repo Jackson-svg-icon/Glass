@@ -80,6 +80,14 @@ static struct {
     /* VidMm's CPU pages and their physical addresses (MmGetPhysicalAddress) */
     struct { uintptr_t va; uint64_t pa; } cpu_page[16];
     unsigned cpu_pages;
+    /* COPY's review (C54-C57): the direct-binding records (process, VA,
+     * allocation) UPDATE's apply makes and the removal drops, the driver-
+     * range skip note, the mutation note and the directory re-assert */
+    struct { HANDLE process; uint64_t va; HANDLE allocation; } binding[64];
+    unsigned bindings, leaf_skip_notes, leaf_skipped, leaf_skipped_valid, mutations, pt_changed;
+    HANDLE mutation_process;
+    uint64_t mutation_va, mutation_length;
+    UINT pt_changed_level;
     /* the dropped-update journal (AgxwG17RenderNoteDroppedLocked) */
     unsigned drop_journal;
     ULONG drop_where;
@@ -459,11 +467,32 @@ VOID AgxwAllocationLeafTransactionRangeDisposition(PAGXW_ALLOCATION_LEAF_TRANSAC
     (void)Transaction; (void)SourceGroups; (void)GroupCount; (void)PhysicalBase; (void)PhysicalSize;
     *DirectNativePages = *UnexpectedShadowPages = *MixedNativePages = 0u;
 }
+VOID AgxwDirectBindingRemoveRangeLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, uint64_t DeviceAddress, SIZE_T PageCount)
+{
+    (void)Adapter;
+    for (unsigned i = 0; i < model.bindings;) {
+        if (model.binding[i].process == ProcessHandle && model.binding[i].va >= DeviceAddress &&
+            model.binding[i].va - DeviceAddress < (uint64_t)PageCount * 16384u)
+            model.binding[i] = model.binding[--model.bindings];
+        else
+            i++;
+    }
+}
+/* A valid leaf records (process, VA, allocation); any other entry drops the
+ * VA's record, as the real registry does for shadow and invalid leaves. */
 VOID AgxwDirectBindingApplyPageTableUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, HANDLE AllocationHandle,
     uint64_t FirstGpuVa, const uint64_t *EncodedPtes, uint32_t PageCount)
-{ (void)Adapter; (void)ProcessHandle; (void)AllocationHandle; (void)FirstGpuVa; (void)EncodedPtes; (void)PageCount; }
-VOID AgxwDirectBindingRemoveRangeLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, uint64_t DeviceAddress, SIZE_T PageCount)
-{ (void)Adapter; (void)ProcessHandle; (void)DeviceAddress; (void)PageCount; }
+{
+    for (uint32_t i = 0; i < PageCount; i++) {
+        uint64_t va = FirstGpuVa + (uint64_t)i * 16384u;
+        AgxwDirectBindingRemoveRangeLocked(Adapter, ProcessHandle, va, 1u);
+        if ((EncodedPtes[i] & 1u) != 0u && model.bindings < 64u) {
+            model.binding[model.bindings].process = ProcessHandle;
+            model.binding[model.bindings].va = va;
+            model.binding[model.bindings++].allocation = AllocationHandle;
+        }
+    }
+}
 VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG Status, ULONG Where, ULONGLONG Detail)
 { (void)Adapter; (void)Ddi; (void)Reason; (void)Status; model.journal++; model.journal_where = Where; model.journal_detail = Detail; }
 /* Memory.c (part 4): the forced allocation's bound shadow frames over the
@@ -479,11 +508,16 @@ NTSTATUS AgxwMemoryAllocationShadowFramesLocked(PAGXW_ADAPTER Adapter, HANDLE Al
 VOID AgxwMemoryOrphanShadowWritersLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 { (void)Adapter; model.orphanings++; model.orphaned = Allocation; }
 VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skipped, ULONG ValidSkipped, ULONGLONG FirstVa)
-{ (void)Adapter; (void)Process; (void)Skipped; (void)ValidSkipped; (void)FirstVa; }
+{
+    (void)Adapter; (void)Process; (void)FirstVa;
+    model.leaf_skip_notes++;
+    model.leaf_skipped += Skipped;
+    model.leaf_skipped_valid += ValidSkipped;
+}
 VOID AgxwG17RenderNotePartialLeaf(PAGXW_ADAPTER Adapter, ULONG StartIndex, ULONG Count, ULONG Valid, ULONGLONG FirstVa)
 { (void)Adapter; (void)StartIndex; (void)Count; (void)Valid; (void)FirstVa; }
 VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, UINT Level)
-{ (void)Adapter; (void)Process; (void)Level; }
+{ (void)Adapter; (void)Process; model.pt_changed++; model.pt_changed_level = Level; }
 BOOLEAN AgxwGetAllocationBindingIdentityLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, uintptr_t *AllocationCookie,
     uint64_t *AllocationGeneration, enum agxw_direct_cache_class *CacheClass)
 { (void)Adapter; (void)AllocationHandle; *AllocationCookie = 0u; *AllocationGeneration = 0u; (void)CacheClass; return FALSE; }
@@ -491,7 +525,13 @@ const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter)
 { (void)Adapter; return agxw_profile_lookup(AGXW_PROFILE_J813); }
 VOID AgxwNoteUserUatProcessPageTableMutationLocked(PAGXW_ADAPTER Adapter, HANDLE KmdProcess, uint64_t MutationVa,
                                                    uint64_t MutationLength)
-{ (void)Adapter; (void)KmdProcess; (void)MutationVa; (void)MutationLength; }
+{
+    (void)Adapter;
+    model.mutations++;
+    model.mutation_process = KmdProcess;
+    model.mutation_va = MutationVa;
+    model.mutation_length = MutationLength;
+}
 ULONG64 AgxwProcessOrdinalLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle) { (void)Adapter; (void)ProcessHandle; return 1u; }
 VOID AgxwG17RenderJournalTwinExhausted(PAGXW_ADAPTER Adapter, ULONG ProcessTwins, ULONG ReserveInUse, ULONG64 ProcessId)
 {

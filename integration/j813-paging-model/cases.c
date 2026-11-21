@@ -2427,6 +2427,8 @@ static void c_shadow_writer(void)
  * holds X's leaf at entry 0 and Y's at entry 1. */
 #define C_VS (U_LEAF_VA + 3u * 16384u)
 #define C_VD (U_LEAF_VA + 4u * 16384u)
+static uint64_t c_d_base = U_LEAF_VA + (UINT64_C(64) << 20);   /* D's base VA (a case may move it) */
+
 static int c_tables(HANDLE x, HANDLE y, HANDLE t)
 {
     NTSTATUS s[6];
@@ -2445,7 +2447,7 @@ static int c_tables(HANDLE x, HANDLE y, HANDLE t)
     s[0] = vidmm_map(&dev, t, 30000, 8, 0, pfns);
     memset(u_ptes, 0, sizeof(u_ptes));
     s[1] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(32) << 20), NULL, &proc, u_page4, 0);   /* S */
-    s[2] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(64) << 20), NULL, &proc, u_page5, 0);   /* D */
+    s[2] = vidmm_update(0, 0x3u, 0, 8192u, c_d_base, NULL, &proc, u_page5, 0);   /* D */
     u_ptes_aperture(20000);
     s[3] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA + (UINT64_C(32) << 20), x, &proc, u_page4, 0);
     u_ptes_aperture(20100);
@@ -2539,6 +2541,133 @@ static void c_copy_page_table_entries(void)
           "(0x%08x, skipped %ld)", sc, (long)A.PagingCopyRangesSkipped);
 }
 
+
+/* The J813 driver range starts 4 MiB into the leaf at 0x10_0000_0000: of
+ * that leaf's entries, 0-255 are the client's and 256 on the driver's. */
+#define C_P_BASE UINT64_C(0x1000000000)
+#define C_DRIVER_ENTRY 256u
+
+static void c_copy_review(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, t = (HANDLE)0x1305, w = (HANDLE)0x1306;
+    const struct ntasi_agx_uat_params *u = &AgxwHardwareProfile(&A)->uat;
+    PAGXW_PAGE_TABLE_SHADOW ts, td, tdir;
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    const uint64_t driver_pte = UINT64_C(0x0000000badc0c000) | 0x3u;
+    uint64_t before;
+    NTSTATUS sc, s[3];
+    unsigned stale, d;
+    int ok;
+
+    /* C54, C57: D covers the leaf at 0x10_0000_0000; S's entries 0 and 1
+     * copied onto D's 255 (the client's) and 256 (the driver's). */
+    begin("C", "c13d_copy_driver_range");
+    c_d_base = C_P_BASE;
+    ok = c_tables(x, y, t);
+    c_d_base = U_LEAF_VA + (UINT64_C(64) << 20);
+    ts = twin_of(U_P4_PA, &proc);
+    td = twin_of(U_P5_PA, &proc);
+    if (td != NULL) twin_set(td, C_DRIVER_ENTRY, driver_pte);   /* the driver's own mapping */
+    model.leaf_skip_notes = model.leaf_skipped = model.leaf_skipped_valid = model.mutations = 0u;
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 8u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    r[0].DstStartPteIndex = (C_DRIVER_ENTRY - 1u) * 4u;
+    sc = c_copy(r, 1u);
+    CHECK(ok && ts != NULL && td != NULL && sc == 0 && leaf_names(twin_get(td, C_DRIVER_ENTRY - 1u), (uintptr_t)x, 0) &&
+          twin_get(td, C_DRIVER_ENTRY) == driver_pte && model.leaf_skip_notes == 1u && model.leaf_skipped == 1u &&
+          model.leaf_skipped_valid == 1u && model.mutations == 1u && model.mutation_process == (HANDLE)&proc &&
+          model.mutation_va == C_P_BASE + (C_DRIVER_ENTRY - 1u) * 16384u && model.mutation_length == 2u * 16384u,
+          "a COPY into a guarded process's leaf skips exactly the driver-range entries UPDATE skips, counted by "
+          "UPDATE's note, copies the client's, and notes the mutation (tables %d, 0x%08x, client 0x%llx, driver "
+          "0x%llx, skip notes %u skipped %u valid %u, mutations %u va 0x%llx length 0x%llx)", ok, sc,
+          td ? (unsigned long long)twin_get(td, C_DRIVER_ENTRY - 1u) : 0ull,
+          td ? (unsigned long long)twin_get(td, C_DRIVER_ENTRY) : 0ull, model.leaf_skip_notes, model.leaf_skipped,
+          model.leaf_skipped_valid, model.mutations, (unsigned long long)model.mutation_va,
+          (unsigned long long)model.mutation_length);
+
+    /* C56: X mapped at D's entry 0 by an UPDATE (a direct binding there),
+     * then S's entry 1 (Y) copied onto it. */
+    begin("C", "c13e_copy_direct_binding");
+    ok = c_tables(x, y, t);
+    td = twin_of(U_P5_PA, &proc);
+    u_ptes_aperture(20000);
+    s[0] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA + (UINT64_C(64) << 20), x, &proc, u_page5, 0);
+    d = 0u;
+    for (unsigned i = 0; i < model.bindings; i++)
+        if (model.binding[i].va == U_LEAF_VA + (UINT64_C(64) << 20) && model.binding[i].allocation == x) d++;
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 4u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].SrcStartPteIndex = 4u;
+    r[0].DstPageTableAddress = C_VD;
+    sc = c_copy(r, 1u);
+    stale = 0u;
+    for (unsigned i = 0; i < model.bindings; i++)
+        if (model.binding[i].process == (HANDLE)&proc && model.binding[i].va >= U_LEAF_VA + (UINT64_C(64) << 20) &&
+            model.binding[i].va < U_LEAF_VA + (UINT64_C(64) << 20) + 16384u) stale++;
+    CHECK(ok && s[0] == 0 && d == 1u && sc == 0 && td != NULL && leaf_names(twin_get(td, 0), (uintptr_t)y, 0) &&
+          stale == 0u,
+          "a COPY over a range with a direct-binding record leaves none stale (tables %d, update 0x%08x, record "
+          "before %u, copy 0x%08x, entry 0x%llx, records after %u)", ok, s[0], d, sc,
+          td ? (unsigned long long)twin_get(td, 0) : 0ull, stale);
+
+    /* C55: D's base VA made unknown (two UPDATEs of it disagree). */
+    begin("C", "c13f_copy_base_unknown");
+    ok = c_tables(x, y, t);
+    td = twin_of(U_P5_PA, &proc);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[0] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + (UINT64_C(96) << 20) + 2u * 16384u, NULL, &proc, u_page5, 0);
+    before = td != NULL ? twin_get(td, 0) : 1u;
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 4u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    sc = c_copy(r, 1u);
+    CHECK(ok && s[0] == 0 && sc == 0 && td != NULL && twin_get(td, 0) == before && before == 0u &&
+          A.PagingCopyEntries == 0 && A.PagingCopyRangesSkipped == 1,
+          "a leaf whose base VA is not known cannot be guarded: the range writes nothing, is counted, success "
+          "(tables %d, update 0x%08x, copy 0x%08x, entry 0x%llx, copied %ld skipped %ld)", ok, s[0], sc,
+          td ? (unsigned long long)twin_get(td, 0) : 0ull, (long)A.PagingCopyEntries,
+          (long)A.PagingCopyRangesSkipped);
+
+    /* C57 (directory): B's directory page mapped in the paging process at
+     * leaf 5 (W), and its entry for U_LEAF_VA copied onto the next one. */
+    begin("C", "c13g_copy_directory_reasserts");
+    ok = c_tables(x, y, t);
+    {
+        PFN_NUMBER pfns[4];
+        unsigned di = ntasi_agx_uat_index(u, U_LEAF_VA, 2);
+
+        model_add_allocation(w);
+        for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_DIR_PA >> PAGE_SHIFT) + i);
+        s[0] = vidmm_map(&dev, w, 30100, 4, 0, pfns);
+        memset(u_ptes, 0, sizeof(u_ptes));
+        for (unsigned i = 0; i < 4u; i++) u_ptes[i] = aperture_pte(30100 + i);
+        s[1] = vidmm_update(0, 0x0u, 20u, 4u, U_LEAF_VA + 5u * 16384u, w, &proc, vidmm_table_page, 0);
+        tdir = twin_of(U_DIR_PA, &proc);
+        model.pt_changed = 0u;
+        model.mutations = 0u;
+        memset(r, 0, sizeof(r));
+        r[0].NumPageTableEntries = 1u;
+        r[0].SrcPageTableAddress = U_LEAF_VA + 5u * 16384u;
+        r[0].SrcStartPteIndex = di;
+        r[0].DstPageTableAddress = U_LEAF_VA + 5u * 16384u;
+        r[0].DstStartPteIndex = di + 1u;
+        sc = c_copy(r, 1u);
+        CHECK(ok && all_success(s, 2) && sc == 0 && tdir != NULL && twin_get(tdir, di + 1u) == twin_get(tdir, di) &&
+              twin_get(tdir, di) != 0u && A.PagingCopyEntries == 1 && model.pt_changed == 1u &&
+              model.pt_changed_level == 1u && model.mutations == 1u && model.mutation_length == 0u,
+              "a directory COPY re-asserts the driver leaves and notes an unprovable mutation, as UPDATE does "
+              "(tables %d, 0x%08x 0x%08x, copy 0x%08x, entries 0x%llx 0x%llx, copied %ld, re-asserts %u level %u, "
+              "mutations %u length 0x%llx)", ok, s[0], s[1], sc,
+              tdir ? (unsigned long long)twin_get(tdir, di) : 0ull,
+              tdir ? (unsigned long long)twin_get(tdir, di + 1u) : 0ull, (long)A.PagingCopyEntries,
+              model.pt_changed, model.pt_changed_level, model.mutations, (unsigned long long)model.mutation_length);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2568,6 +2697,7 @@ int main(void)
     a_rebuild();
     c_virtual_ops();
     c_shadow_writer();
+    c_copy_review();
     c_copy_page_table_entries();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
