@@ -2929,6 +2929,65 @@ static void c_copy_rebuild(void)
           nt ? (unsigned long long)twin_get(nt, 0) : 0ull);
 }
 
+
+/* C70, C71: VidMm mapped Y at D's entries 0 and 1 (Y's groups 0 and 1);
+ * a COPY puts S's entries 0 (X) and 1 (Y's group 0) there; VidMm's page
+ * keeps Y's groups. Then VidMm moves D (c_restore_d). */
+static int c_copy_over_y(HANDLE x, HANDLE y, HANDLE t, NTSTATUS *s)
+{
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    int ok = c_tables(x, y, t);
+
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 8u; i++) u_ptes[i] = aperture_pte(20100 + i);
+    s[0] = vidmm_update(0, 0x0u, 0, 8u, U_LEAF_VA + (UINT64_C(64) << 20), y, &proc, u_page5, 0);
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 8u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    s[1] = c_copy(r, 1u);
+    return ok;
+}
+
+static void c_copy_marks(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, t = (HANDLE)0x1305;
+    PAGXW_PAGE_TABLE_SHADOW td, nt;
+    NTSTATUS s[4];
+    unsigned journal;
+    int ok;
+
+    begin("C", "c13k_copy_rebuild_copied_index_invalid");
+    ok = c_copy_over_y(x, y, t, s);
+    td = twin_of(U_P5_PA, &proc);
+    journal = model.drop_journal;
+    nt = c_restore_d(&s[2]);
+    CHECK(ok && all_success(s, 3) && td != NULL && leaf_names(twin_get(td, 0), (uintptr_t)x, 0) &&
+              leaf_names(page_get(u_page5, 0), (uintptr_t)y, 0) && nt != NULL && twin_get(nt, 0) == 0u &&
+              twin_get(nt, 1) == 0u && page_get(u_page7, 0) == 0u && page_get(u_page7, 1) == 0u &&
+              A.PagingCopyRebuildInvalidated == 2 && model.drop_journal > journal,
+          "a rebuild after a COPY writes the copied indices invalid, in the new twin and in VidMm's new page, "
+          "counted and journalled: neither VidMm's older value (still mapped) nor our copied one (tables %d, "
+          "rebuilt 0x%llx 0x%llx, VidMm 0x%llx 0x%llx, counted %ld, journal +%u)", ok,
+          nt ? (unsigned long long)twin_get(nt, 0) : 0ull, nt ? (unsigned long long)twin_get(nt, 1) : 0ull,
+          (unsigned long long)page_get(u_page7, 0), (unsigned long long)page_get(u_page7, 1),
+          (long)A.PagingCopyRebuildInvalidated, model.drop_journal - journal);
+
+    begin("C", "c13l_update_clears_copy_mark");
+    ok = c_copy_over_y(x, y, t, s);
+    td = twin_of(U_P5_PA, &proc);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 4u; i++) u_ptes[i] = aperture_pte(20104 + i);
+    s[2] = vidmm_update(0, 0x0u, 4u, 4u, U_LEAF_VA + (UINT64_C(64) << 20) + 16384u, y, &proc, u_page5, 0);  /* D[1] again */
+    nt = c_restore_d(&s[3]);
+    CHECK(ok && all_success(s, 4) && td != NULL && nt != NULL && twin_get(nt, 0) == 0u &&
+              leaf_names(twin_get(nt, 1), (uintptr_t)y, 4) && A.PagingCopyRebuildInvalidated == 1,
+          "a later UPDATE of a copied index clears its mark: the rebuild keeps that index as before, and writes "
+          "only the still-copied one invalid (tables %d, rebuilt 0x%llx 0x%llx, counted %ld)", ok,
+          nt ? (unsigned long long)twin_get(nt, 0) : 0ull, nt ? (unsigned long long)twin_get(nt, 1) : 0ull,
+          (long)A.PagingCopyRebuildInvalidated);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2962,6 +3021,7 @@ int main(void)
     c_after_stopping();
     c_table_leaf_inverse();
     c_copy_rebuild();
+    c_copy_marks();
     c_copy_page_table_entries();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;

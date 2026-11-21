@@ -396,6 +396,8 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingCopyEntries, PagingCopyEntriesInvalidated, PagingCopyRangesSkipped;
     /* the GPU off past a class A bound: the adapter dead until reboot, and the offs made */
     volatile LONG G17GpuOff, PagingGpuOffs, PagingGpuOffFailures, PagingDeadCompletions;
+    /* part 6: twins carrying COPY marks, and copied indices a rebuild wrote invalid */
+    volatile LONG PagingCopyMarkedTwins, PagingCopyRebuildInvalidated;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;
