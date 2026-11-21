@@ -2988,6 +2988,36 @@ static void c_copy_marks(void)
           (long)A.PagingCopyRebuildInvalidated);
 }
 
+
+/* C72: the rebuilding UPDATE of D's moved table is refused after its twin
+ * was built (a one-entry allocationless write over a live group:
+ * PARTIAL_LIVE), so its transaction aborts; for a client the drop path then
+ * rebuilds and commits. The marks must still be there for it. */
+static void c_copy_marks_abort(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, t = (HANDLE)0x1305;
+    PAGXW_PAGE_TABLE_SHADOW nt;
+    NTSTATUS s[3];
+    int ok;
+
+    begin("C", "c13m_copy_marks_survive_abort");
+    ok = c_copy_over_y(x, y, t, s);
+    u_ptes_aperture(20000);                           /* D[2] = X, written by VidMm: not marked */
+    s[2] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + (UINT64_C(64) << 20) + 2u * 16384u, x, &proc, u_page5, 0);
+    ok = ok && s[2] == 0;
+    memcpy(u_page7, u_page5, sizeof(u_page7));
+    model_add_cpu_page(u_page7, U_P7_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    /* one logical entry of D[2]'s live group: refused PARTIAL_LIVE after the build, then dropped */
+    s[2] = vidmm_update(0, 0x0u, 8u, 1u, U_LEAF_VA + (UINT64_C(64) << 20) + 2u * 16384u, NULL, &proc, u_page7, 0);
+    nt = twin_of(U_P7_PA, &proc);
+    CHECK(ok && all_success(s, 3) && nt != NULL && twin_get(nt, 0) == 0u && twin_get(nt, 1) == 0u,
+          "a rebuilding UPDATE that aborts leaves the COPY marks: the rebuild that follows (the drop path) still "
+          "writes the copied entries invalid (tables %d, 0x%08x 0x%08x 0x%08x, rebuilt 0x%llx 0x%llx)", ok, s[0],
+          s[1], s[2], nt ? (unsigned long long)twin_get(nt, 0) : 0ull,
+          nt ? (unsigned long long)twin_get(nt, 1) : 0ull);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3022,6 +3052,7 @@ int main(void)
     c_table_leaf_inverse();
     c_copy_rebuild();
     c_copy_marks();
+    c_copy_marks_abort();
     c_copy_page_table_entries();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
