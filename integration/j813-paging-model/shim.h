@@ -281,6 +281,9 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process
                                            const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *F);
 /* ... and what SetRootPageTable, FLUSH_TLB and the rule-B note call there. */
 BOOLEAN AgxwProcessHandleValid(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle);
+BOOLEAN AgxwStandardBackingCpuUserLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
+VOID AgxwStandardBackingRevokeCpuUsersLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
+VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
 PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress);
 /* Time and waiting (model.c): the interrupt time in 100 ns units, and a
  * relative wait that advances it. */

@@ -13,7 +13,12 @@ int model_lock_depth;
 #define MODEL_ALLOCATIONS 8192
 static struct {
     HANDLE allocation[MODEL_ALLOCATIONS];   /* allocations the kernel knows */
-    BOOLEAN busy[MODEL_ALLOCATIONS];        /* owner busy (GPU/CPU/display work) */
+    BOOLEAN busy[MODEL_ALLOCATIONS];        /* owner busy: the GPU as user */
+    /* the kernel's own CPU writer of an allocation's pages: active, honours
+     * the revoked mark, the mark; writes it made after an unmap returned */
+    BOOLEAN cpu_user[MODEL_ALLOCATIONS], cpu_honours[MODEL_ALLOCATIONS], cpu_revoked[MODEL_ALLOCATIONS];
+    unsigned cpu_writes, cpu_writes_after_return;
+    BOOLEAN unmap_returned;
     NTSTATUS busy_status;                   /* what "busy" answers */
     UINT pctx;                              /* the system context's class */
     HANDLE paging_process;                  /* the process of a virtual op */
@@ -76,7 +81,40 @@ NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Ha
 {
     int i = model_allocation_index(Handle);
     (void)Adapter;
-    return i >= 0 && model.busy[i] ? model.busy_status : STATUS_SUCCESS;
+    return i >= 0 && (model.busy[i] || model.cpu_user[i]) ? model.busy_status : STATUS_SUCCESS;
+}
+/* Memory.c's ruling-2 split (stand-ins): the kernel CPU users of a standard
+ * primary's pages, and the mark that makes them drop out. */
+BOOLEAN AgxwStandardBackingCpuUserLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
+{
+    int i = model_allocation_index(Handle);
+    (void)Adapter;
+    return i >= 0 && model.cpu_user[i];
+}
+VOID AgxwStandardBackingRevokeCpuUsersLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
+{
+    int i = model_allocation_index(Handle);
+    (void)Adapter;
+    if (i >= 0) model.cpu_revoked[i] = TRUE;
+}
+VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
+{
+    int i = model_allocation_index(Handle);
+    (void)Adapter;
+    if (i >= 0) model.cpu_revoked[i] = FALSE;
+}
+/* One step of every active CPU writer, run while the device lock is free. */
+static void model_cpu_writer_step(void)
+{
+    for (int i = 0; i < MODEL_ALLOCATIONS; i++) {
+        if (!model.cpu_user[i]) continue;
+        if (model.cpu_revoked[i] && model.cpu_honours[i]) {
+            model.cpu_user[i] = FALSE;              /* drops out at its next row */
+            continue;
+        }
+        model.cpu_writes++;
+        if (model.unmap_returned) model.cpu_writes_after_return++;
+    }
 }
 
 BOOLEAN AgxwGetAllocationPagingPlan(PAGXW_ADAPTER Adapter, HANDLE Handle,
@@ -176,6 +214,7 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, LAR
     model.delays++;
     if (model.busy_clear_after != 0u && model.delays >= model.busy_clear_after)
         memset(model.busy, 0, sizeof(model.busy));          /* the owner clears, the lock free */
+    model_cpu_writer_step();
     if (model.on_delay != NULL)
         model.on_delay();
     return STATUS_SUCCESS;

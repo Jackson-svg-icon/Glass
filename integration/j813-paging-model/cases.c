@@ -384,6 +384,40 @@ static void c_unmap_owner_busy(void)
     }
 }
 
+static void c_unmap_cpu_writer(void)
+{
+    HANDLE x = (HANDLE)0x1204;
+    NTSTATUS s1, s2;
+    int i;
+
+    begin("C", "c6c_unmap_cpu_writer_drops_out");
+    model_add_allocation(x);
+    s1 = vidmm_map(&dev, x, 192, 16, 0, NULL);
+    i = model_allocation_index(x);
+    model.cpu_user[i] = TRUE;                    /* our CPU writer of x's pages, mid-write */
+    model.cpu_honours[i] = TRUE;
+    s2 = vidmm_unmap(&dev, x, 192, 16);
+    model.unmap_returned = TRUE;
+    for (int step = 0; step < 4; step++) model_cpu_writer_step();   /* it would carry on */
+    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && !model.cpu_user[i] && model.cpu_writes_after_return == 0u &&
+          A.PagingPoisoned == 0 && model.delay_with_lock == 0u,
+          "a kernel CPU writer active across an unmap drops out at the revoked mark, the unmap completes, and "
+          "nothing writes the pages after it returns (0x%08x, writer %s, %u writes after, poisoned %ld)", s2,
+          model.cpu_user[i] ? "still active" : "gone", model.cpu_writes_after_return, (long)A.PagingPoisoned);
+
+    begin("C", "c6d_unmap_cpu_writer_ignores_mark");
+    model_add_allocation(x);
+    s1 = vidmm_map(&dev, x, 192, 16, 0, NULL);
+    i = model_allocation_index(x);
+    model.cpu_user[i] = TRUE;
+    model.cpu_honours[i] = FALSE;                /* a writer that ignores the mark: a bug */
+    s2 = vidmm_unmap(&dev, x, 192, 16);
+    CHECK(s1 == 0 && !NT_SUCCESS(s2) && A.PagingFailureDetail == 217 && win_pfn[192] != 0,
+          "a CPU writer that ignores the mark: when the bound runs out the unmap fails (a system stop, fatal by "
+          "design) naming the holder, and the pages are not given back (0x%08x, detail %ld, still mapped %d)",
+          s2, (long)A.PagingFailureDetail, win_pfn[192] != 0);
+}
+
 static void c_unmap_display_holding(void)
 {
     HANDLE x = (HANDLE)0x1202;
@@ -1466,6 +1500,7 @@ int main(void)
     c_replay_owner_busy();
     c_ledger_full();
     c_unmap_owner_busy();
+    c_unmap_cpu_writer();
     c_unmap_display_holding();
     c_unmap_display_hold_clears();
     c_unmap_cuts_table_page();
