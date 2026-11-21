@@ -43,6 +43,8 @@ typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 #define _Inout_
 #define _In_
 #define _Out_
+#define _Out_opt_
+#define _In_opt_
 #define C_ASSERT(e) _Static_assert(e, #e)
 #define PAGE_SIZE 4096u
 #define PAGE_SHIFT 12
@@ -87,6 +89,7 @@ static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
 static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p = o | v; return o; }
 static inline LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { LONG o = *p; *p = o + v; return o; }
 static inline LONG64 InterlockedExchangeAdd64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p = o + v; return o; }
+static inline LONG64 InterlockedExchange64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p = v; return o; }
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 #define KeMemoryBarrier() ((void)0)
 #define RtlZeroMemory(d, n) memset((d), 0, (n))
@@ -217,6 +220,33 @@ typedef struct { HANDLE hContext; D3DGPU_PHYSICAL_ADDRESS Address; UINT NumEntri
 #include "gen-types.h"
 
 typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;
+/* The display's surfaces and scan-out interface (km/AppleAgxWddm.h,
+ * drivers/AppleDisplay/AppleDisplayGpuInterface.h), the members the removal
+ * pass reads, by their names: the third program, display-removal. */
+typedef void *APPLE_DISPLAY_SCANOUT_HANDLE;
+typedef struct { PVOID Context; } INTERFACE;
+typedef struct _APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 {
+    INTERFACE InterfaceHeader;
+    NTSTATUS (*UnmapScanout)(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle);
+    NTSTATUS (*QuerySurfaceRetired)(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle, uint32_t *OutRetired);
+} APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3;
+typedef struct _AGXW_DISPLAY_PHYSICAL_REFERENCE {
+    uint64_t PhysicalAddress; PVOID Allocation; uint64_t Generation; SIZE_T AperturePage; PVOID Record;
+    uint8_t Fallback, Retained;
+} AGXW_DISPLAY_PHYSICAL_REFERENCE, *PAGXW_DISPLAY_PHYSICAL_REFERENCE;
+#define AGXW_DISPLAY_REFERENCE_APERTURE 0u
+#define AGXW_DISPLAY_REFERENCE_FALLBACK 1u
+#define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3u
+typedef struct _AGXW_DISPLAY_SCANOUT_SURFACE {
+    BOOLEAN InUse, CleanupOnly;
+    HANDLE Allocation;
+    APPLE_DISPLAY_SCANOUT_HANDLE Handle;
+    PAGXW_DISPLAY_PHYSICAL_REFERENCE PhysicalReferences;
+    SIZE_T PhysicalReferenceCount;
+} AGXW_DISPLAY_SCANOUT_SURFACE, *PAGXW_DISPLAY_SCANOUT_SURFACE;
+typedef struct _AGXW_DISPLAY_PENDING_PRESENT { volatile LONG InUse; PAGXW_DISPLAY_SCANOUT_SURFACE Surface; }
+    AGXW_DISPLAY_PENDING_PRESENT;
+#define AGXW_DISPLAY_SCANOUT_SURFACE_COUNT 8u
 typedef struct _AGXW_ALLOCATION_LEAF_TRANSACTION AGXW_ALLOCATION_LEAF_TRANSACTION, *PAGXW_ALLOCATION_LEAF_TRANSACTION;
 typedef struct _AGXW_PROCESS {
     ULONG Magic;
@@ -327,6 +357,13 @@ struct _AGXW_ADAPTER {
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;
+    /* the display's removal (the display-removal program) */
+    AGXW_DISPLAY_SCANOUT_SURFACE DisplayScanoutSurfaces[AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];
+    AGXW_DISPLAY_PENDING_PRESENT DisplayPendingPresent;
+    APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 DisplayScanoutInterface;
+    volatile LONG DisplayApertureRemovalRequested, DisplayApertureRemovalState, DisplayPathLost,
+        DisplayRemovalFailureStatus;
+    volatile LONG64 DisplayRemovalFailureSurface;
 };
 
 /* What the paging code calls in other kernel files: model.c (the stand-in). */
