@@ -185,7 +185,10 @@ VIRTUAL_TRANSFER (Paging.c:5062-5090, Memory.c:11324) and VIRTUAL_FILL (Paging.c
   - otherwise, its 4 KiB pieces are looked up through the allocation's own live ledger entries: live, not live, or cannot be written.
   It decides the outcome from the plan alone.
 - Phase 2 executes it through windows reserved at adapter start.
-- On G17 nothing is refused but a malformed request, a range past the scratch, and a transfer whose destination is another chunk's source, all before any byte. Not refused any more:
+- On G17 nothing is refused but arithmetic overflow, no destination and a range past the scratch, all before any byte. Not refused any more:
+  - a range past the allocation's size, which is planned (the coordinator's point 1);
+  - an address out of the 16 KiB phase, whose leaves are not used;
+  - a transfer whose destination is another chunk's source, which is zero-and-mark;
   - a GPU address the tables do not give: our own revoke can remove a leaf VidMm still counts on (the independent review's H1);
   - no paging process or root;
   - an allocation the driver cannot resolve;

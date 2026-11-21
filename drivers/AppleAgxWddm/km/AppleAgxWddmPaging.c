@@ -6595,9 +6595,12 @@ static NTSTATUS AgxwVirtualApertureLeftLocked(
  *     not live (not the allocation's now: nothing of it can leak there), or
  *     live but not writable (the allocation does not resolve).
  * The outcomes:
- *   - refused before any byte, both backends, as before: a malformed
- *     request, a range past the scratch, and a transfer done through its
- *     leaves whose chunk writes what another chunk reads (T11);
+ *   - refused before any byte, both backends, as before: arithmetic
+ *     overflow, no destination, a range past the scratch (T11a). On G17 a
+ *     range past the allocation's size is planned (T11b), an op out of the
+ *     16 KiB phase uses no leaf (T11c), and a transfer through its leaves
+ *     whose chunk writes what another chunk reads is zero-and-mark (T11d);
+ *     the legacy backend refuses those three as before (T11L);
  *   - the legacy backend keeps its old outcomes, every check made as here:
  *     an allocation that does not resolve, no root and a walk that fails are
  *     refused; any other page not established leaves the op (success, no
@@ -6903,6 +6906,9 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     BOOLEAN walk_failed = FALSE;
     BOOLEAN zero_and_mark;
     BOOLEAN failed = FALSE;
+    BOOLEAN past;
+    BOOLEAN out_of_phase;
+    BOOLEAN overlap = FALSE;
     HANDLE owner;
     LONG left = 0;
     NTSTATUS status;
@@ -6922,22 +6928,37 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     op.Reader.Adapter = Adapter;
     op.Frames = Adapter->ApertureRevokeFrames;
 
-    /* Phase 1a, the request: refused before any byte, as before (T11, T12).
-     * An allocation that does not resolve is never walked, so only the
-     * range's own bounds apply to it. */
+    /* Phase 1a, the request. Refused before any byte, both backends, as
+     * before (T11a, T12): arithmetic overflow and no destination (and the
+     * scratch, below). An allocation that does not resolve is never walked,
+     * so only the range's own bounds apply to it. */
     op.Resolved = AgxwGetAllocationPagingPlan(Adapter, Allocation, &plan);
     if (!op.Resolved && !g17)
         return STATUS_INVALID_HANDLE;
     if (Size > UINT64_MAX - page_size || Offset > UINT64_MAX - Size - page_size ||
         (op.Resolved &&
-         (DestinationVa == 0u || Offset > plan.allocation_size ||
-          Size > plan.allocation_size - Offset ||
-          DestinationVa > UINT64_MAX - Size - page_size ||
-          (DestinationVa & (page_size - 1u)) != op.InPage ||
-          (op.Transfer && (SourceVa > UINT64_MAX - Size - page_size ||
-                           (SourceVa & (page_size - 1u)) != op.InPage)))))
+         (DestinationVa == 0u || DestinationVa > UINT64_MAX - Size - page_size ||
+          (op.Transfer && SourceVa > UINT64_MAX - Size - page_size))))
         return STATUS_INVALID_ADDRESS;
-    op.Rooted = op.Resolved && AgxwProcessPagingRootLocked(Adapter, Process, &op.Root);
+    /* The coordinator's point 1. Microsoft's pages bound the op neither by
+     * the allocation's size (the Size we report, plan.allocation_size) nor
+     * by the 16 KiB phase of its addresses (DXGK_BUILDPAGINGBUFFER_
+     * TRANSFERVIRTUAL, _FILLVIRTUAL). The legacy backend refuses both as
+     * before (T11L). On G17 a range past the allocation is planned as usual,
+     * its pieces past the allocation's entries not live (T11b), and an op
+     * out of phase does not use its leaves: the plan works from the backing
+     * (T11c). */
+    past = op.Resolved && (Offset > plan.allocation_size || Size > plan.allocation_size - Offset);
+    out_of_phase = op.Resolved &&
+                   ((DestinationVa & (page_size - 1u)) != op.InPage ||
+                    (op.Transfer && (SourceVa & (page_size - 1u)) != op.InPage));
+    if (!g17 && (past || out_of_phase))
+        return STATUS_INVALID_ADDRESS;
+    if (past)
+        (VOID)InterlockedIncrement(&Adapter->PagingVirtualPastAllocation);
+    if (out_of_phase)
+        (VOID)InterlockedIncrement(&Adapter->PagingVirtualPhaseMismatch);
+    op.Rooted = op.Resolved && !out_of_phase && AgxwProcessPagingRootLocked(Adapter, Process, &op.Root);
     if (op.Resolved && !op.Rooted && !g17)
         return STATUS_INVALID_DEVICE_STATE;
     pages = (op.InPage + Size + page_size - 1u) / page_size;
@@ -7003,8 +7024,15 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         if (AgxwVirtualOpPageLocked(&op, page, &destination, &source) != AgxwVirtualPageEstablished)
             continue;
         at = AgxwTwinBuildFrameIndex(op.Frames, op.FrameCount, destination);
-        if (destination != source && at >= 0 && (op.Frames[at] & AGXW_TWIN_BUILD_SOURCE) != 0u)
-            return STATUS_NOT_SUPPORTED;
+        if (destination != source && at >= 0 && (op.Frames[at] & AGXW_TWIN_BUILD_SOURCE) != 0u) {
+            /* The coordinator's point 1 (T11d): on G17 the op is
+             * zero-and-mark, counted on its own; the legacy backend keeps
+             * its refusal (T11L). */
+            if (!g17)
+                return STATUS_NOT_SUPPORTED;
+            overlap = TRUE;
+            zero_and_mark = TRUE;
+        }
     }
 
     /* Phase 2: the plan executed. */
@@ -7049,11 +7077,13 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     }
 
     /* G17: what the end-of-boot read finds, then the mark. */
-    if (established == pages && !failed)
+    if (established == pages && !failed && !zero_and_mark)
         return STATUS_SUCCESS;
-    if (established != pages) {
+    if (overlap)
+        (VOID)InterlockedIncrement(&Adapter->PagingVirtualOverlapZeroMarked);
+    if (established != pages || zero_and_mark) {
         left = InterlockedIncrement(&Adapter->PagingVirtualOpsLeft);
-        if (no_leaf != 0u)
+        if (no_leaf != 0u && !out_of_phase)
             (VOID)InterlockedIncrement(&Adapter->PagingVirtualNoLeaf);
         if (not_owned != 0u)
             (VOID)InterlockedIncrement(&Adapter->PagingVirtualNotOwned);
@@ -7072,7 +7102,8 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
             Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
             agxw_g17_ddi_drop_where(
                 Operation, 0u,
-                (established != pages ? 1u : 0u) | (zero_and_mark ? 2u : 0u) | (failed ? 4u : 0u),
+                (established != pages ? 1u : 0u) | (zero_and_mark ? 2u : 0u) | (failed ? 4u : 0u) |
+                    (overlap ? 8u : 0u),
                 AGXW_RULE_C_DETAIL_NOT_ESTABLISHED, owner != NULL ? 1u : 0u),
             agxw_g17_ddi_drop_detail(DestinationVa, (uint32_t)pages, 0u, Allocation != NULL, 0, 0));
     (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
