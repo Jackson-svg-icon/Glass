@@ -43,10 +43,12 @@ FUNCTIONS = [
     'AgxwPageTableTransactionPrepareNewLocked', 'AgxwPageTableTransactionPrepareShadowLocked',
     'AgxwResolveHistoricalPageTableRootLocked', 'AgxwPagingRootAddressValid', 'AgxwDxgkPteConvert',
     'AgxwNormalizeDxgkPteLocked', 'AgxwPrepareTableEntries', 'AgxwFlushTlb',
+    'AgxwReleasePageTableShadowsForProcessLocked',
 ]
 # Copied when the tree has them (rule B's functions are absent before it): the cases that need them
 # then report FAIL, so the same cases run against an older tree (--tree).
-OPTIONAL_FUNCTIONS = ['AgxwBindEmptyRootTwinLocked', 'AgxwPageTableTwinEmptyLocked', 'AgxwRootWithoutTwinLocked',
+OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked', 'AgxwPageTableTwinEmptyLocked',
+                      'AgxwRecordedRootTwinLocked', 'AgxwRootWithoutTwinLocked',
                       'AgxwNoteTableEntriesInvalidatedLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
@@ -60,7 +62,7 @@ HEADER_DEFINES = ['AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY',
                   'AGXW_PAGE_TABLE_SHADOW_CAPACITY', 'AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY',
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',
-                  'AGXW_RESOLVE_TABLE', 'AGXW_RULE_B_DETAIL_TABLE_ENTRY', 'AGXW_RULE_B_DETAIL_ROOT_NO_TWIN',
+                  'AGXW_RESOLVE_TABLE', 'AGXW_RESOLVE_ROOT', 'AGXW_RULE_B_DETAIL_TABLE_ENTRY', 'AGXW_RULE_B_DETAIL_ROOT_NO_TWIN',
                   'AGXW_RULE_B_OPERATION_SET_ROOT']
 HEADER_TYPES = ['AGXW_APERTURE_MAPPING', 'AGXW_PAGE_TABLE_SHADOW']
 

@@ -32,11 +32,19 @@
 #define PREPARE_TABLE(tx, up, staged, n, inv) \
     (*(inv) = 0u, AgxwPrepareTableEntries(&A, (tx), (up), FALSE, (staged), (n)))
 #endif
+/* The explicit root ownership record (the security review of c5fb2fd). */
+#ifdef AGXW_RESOLVE_ROOT
+#define RULE_B_OWNERSHIP 1
+#define ROOT_OWNER_IS(sh, p) ((sh)->RootOwner == (HANDLE)(p))
+#else
+#define RULE_B_OWNERSHIP 0
+#define ROOT_OWNER_IS(sh, p) 0
+#endif
 
 #define AP_PAGES ((SIZE_T)(AGXW_APERTURE_SEGMENT_SIZE / PAGE_SIZE))
 #define SHADOWS 16u
 #define DUMMY_PAGE 0x7f000000ll
-#define RESERVE 4u                       /* the twin reserve: 4,096 in the kernel */
+#define RESERVE 8u                       /* the twin reserve: 4,096 in the kernel */
 #define RESERVE_PA 0x50000000ll
 
 static AGXW_ADAPTER A;
@@ -45,7 +53,8 @@ static PFN_NUMBER pfns[262144];
 static AGXW_PAGE_TABLE_SHADOW shadows[SHADOWS];
 static AGXW_PAGE_TABLE_TRANSACTION txstore;
 static AGXW_DEVICE dev;
-static AGXW_PROCESS proc;
+static AGXW_PROCESS proc;               /* process B where two take part */
+static AGXW_PROCESS procA;              /* process A */
 static uint8_t twin_mem[SHADOWS][16384] __attribute__((aligned(16384)));
 static AGXW_PAGE_TABLE_TWIN_RECORD reserve[RESERVE];
 static uint8_t reserve_mem[RESERVE][16384] __attribute__((aligned(16384)));
@@ -85,6 +94,7 @@ static void adapter_reset(void)
     }
     memset(&dev, 0, sizeof(dev));
     memset(&proc, 0, sizeof(proc));
+    memset(&procA, 0, sizeof(procA));
     A.Started = TRUE;
     A.HardwarePrepared = TRUE;
     A.Uat = &A;
@@ -103,6 +113,8 @@ static void adapter_reset(void)
     dev.Adapter = &A;
     proc.Magic = AGXW_PROCESS_MAGIC;
     proc.Adapter = &A;
+    procA.Magic = AGXW_PROCESS_MAGIC;
+    procA.Adapter = &A;
 }
 
 static void begin(const char *rule, const char *name)
@@ -483,15 +495,17 @@ static PAGXW_PAGE_TABLE_SHADOW shadow_by_hardware(uint64_t pa)
 }
 
 /* The process mark (AgxwProcessNoteDroppedUpdateLocked): its count and first detail. */
-static LONG process_marks(ULONG *first_detail)
+static LONG process_marks_of(PAGXW_PROCESS p, ULONG *first_detail)
 {
     LONG count = 0;
     uint64_t va = 0;
     ULONG detail = 0, operation = 0, level = 0, flags = 0;
-    (void)AgxwProcessDroppedUpdatesLocked(&A, &proc, &count, &va, &detail, &operation, &level, &flags);
+    (void)AgxwProcessDroppedUpdatesLocked(&A, p, &count, &va, &detail, &operation, &level, &flags);
     if (first_detail) *first_detail = detail;
     return count;
 }
+
+static LONG process_marks(ULONG *first_detail) { return process_marks_of(&proc, first_detail); }
 
 /* A DXGK_PTE naming a table page: segment 0 by physical address, or the aperture by offset. */
 static DXGK_PTE table_pte(UINT segment, uint64_t address)
@@ -798,6 +812,231 @@ static void f_flush_root(void)
           "(0x%08x, notes %u, twins taken %ld)", s, model.g17_flush_notes, (long)A.PageTableTwinReserveInUse);
 }
 
+/* ---- rule B: root ownership, two processes (review of c5fb2fd) ---------- */
+
+/* A twin made by the real transaction for `canonical` and `owner`, its
+ * entries filled with `fill` (0: empty, every entry invalid). */
+static PAGXW_PAGE_TABLE_SHADOW make_twin(uint64_t canonical, HANDLE owner, uint8_t fill)
+{
+    PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+    PAGXW_PAGE_TABLE_SHADOW s = NULL;
+
+    if (AgxwPageTableTransactionBeginLocked(&A, &tx) != STATUS_SUCCESS)
+        return NULL;
+    if (AgxwPageTableTransactionPrepareShadowLocked(tx, canonical, NULL, owner, &s) != STATUS_SUCCESS || s == NULL) {
+        AgxwPageTableTransactionAbortLocked(tx);
+        return NULL;
+    }
+    AgxwPageTableTransactionCommitLocked(tx);
+    memset(s->HardwareCpuAddress, fill, 16384);
+    return s;
+}
+
+static uint64_t first_entry(PAGXW_PAGE_TABLE_SHADOW s)
+{
+    uint64_t e;
+    memcpy(&e, s->HardwareCpuAddress, sizeof(e));
+    return e;
+}
+
+static void two_processes(void)
+{
+    proc.Next = &procA;
+    procA.NumPasid = 1u;
+}
+
+/* SetRoot B published a root that is B's own fresh, empty twin (or nothing). */
+static int published_own_fresh(PAGXW_PAGE_TABLE_SHADOW not_this)
+{
+    PAGXW_PAGE_TABLE_SHADOW pub;
+    if (model.set_root_published == 0u) return 1;
+    pub = shadow_by_hardware(model.set_root_root);
+    return pub != NULL && pub != not_this && pub->OwnerProcess == &proc &&
+           reserve_twin_zero(model.set_root_root) && (!RULE_B_OWNERSHIP || ROOT_OWNER_IS(pub, &proc));
+}
+
+static void o_set_root_ownership(void)
+{
+    NTSTATUS sm, sd;
+    PAGXW_PAGE_TABLE_SHADOW sh, ta, u, tb, rb;
+    uint64_t ta_hw, u_hw, e0, g0;
+    int ta_slot;
+    LONG m0;
+
+    begin("B", "o1_set_root_other_process_twin");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);          /* B's desired root */
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    two_processes();                                     /* A alive, with no device */
+    ta = make_twin(0x39000000ull, &procA, 0);            /* A's root: an empty twin */
+    ta_hw = ta ? (uint64_t)ta->HardwarePhysicalAddress.QuadPart : 0u;
+    procA.RootPhysicalAddress = ta_hw;
+    procA.RootEntries = agxw_page_table_entry_count(2u);
+    set_root(0, 0x39000000ull);                          /* B names A's root page */
+    CHECK(sm == 0 && ta != NULL && ta->InUse && ta->OwnerProcess == &procA &&
+          (uint64_t)ta->HardwarePhysicalAddress.QuadPart == ta_hw && procA.RootPhysicalAddress == ta_hw,
+          "A's root twin stays A's: in use, owned by A, still A's root, never released for B "
+          "(in use %u, owner A %d, A's root kept %d)", ta ? ta->InUse : 0, ta && ta->OwnerProcess == &procA,
+          procA.RootPhysicalAddress == ta_hw);
+    CHECK(A.PagingPoisoned == 0 && model.set_root_root != ta_hw && published_own_fresh(ta),
+          "B never gets A's twin: what B gets is its own fresh empty twin, recorded as B's root "
+          "(published %u root 0x%llx, A's 0x%llx, poisoned %ld)", model.set_root_published,
+          (unsigned long long)model.set_root_root, (unsigned long long)ta_hw, (long)A.PagingPoisoned);
+
+    begin("B", "o2_set_root_after_owner_destroyed");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    two_processes();
+    ta = make_twin(0x3a000000ull, &procA, 0xcd);         /* A's root, with entries */
+    ta_hw = ta ? (uint64_t)ta->HardwarePhysicalAddress.QuadPart : 0u;
+    ta_slot = reserve_index(ta_hw);
+    procA.RootPhysicalAddress = ta_hw;
+    AgxwReleasePageTableShadowsForProcessLocked(&A, &procA);   /* A's DestroyProcess */
+    proc.Next = NULL;
+    u = make_twin(0x3a000000ull, NULL, 0);               /* the page recycled: a table of no process */
+    u_hw = u ? (uint64_t)u->HardwarePhysicalAddress.QuadPart : 0u;
+    printf("NOTE B o2_set_root_after_owner_destroyed: the recycled table uses A's twin record: %s\n",
+           reserve_index(u_hw) == ta_slot ? "yes" : "no");
+    m0 = process_marks(NULL);
+    set_root(0, 0x3a000000ull);
+    CHECK(sm == 0 && u != NULL && A.PagingPoisoned == 0 && model.set_root_published == 0u,
+          "B's SetRoot on A's recycled root page publishes nothing and poisons nothing "
+          "(published %u root 0x%llx, recycled table 0x%llx, poisoned %ld)", model.set_root_published,
+          (unsigned long long)model.set_root_root, (unsigned long long)u_hw, (long)A.PagingPoisoned);
+    CHECK(u != NULL && u->InUse && u->OwnerProcess == NULL && reserve_twin_zero(u_hw) &&
+          process_marks(NULL) == m0 + 1,
+          "the recycled table is left as it was (no process, no entries of A) and B's devices go into error "
+          "(marks %ld -> %ld)", (long)m0, (long)process_marks(NULL));
+
+    begin("B", "o3_set_root_unowned_table");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    u = make_twin(0x3b000000ull, NULL, 0);               /* an empty table of no process */
+    u_hw = u ? (uint64_t)u->HardwarePhysicalAddress.QuadPart : 0u;
+    set_root(0, 0x3b000000ull);
+    CHECK(sm == 0 && u != NULL && A.PagingPoisoned == 0 && model.set_root_published == 0u &&
+          u->OwnerProcess == NULL && process_marks(NULL) == 1,
+          "an empty unowned table is never B's root: nothing published, the table still no process's, "
+          "B's devices in error (published %u root 0x%llx, table 0x%llx, poisoned %ld, marks %ld)",
+          model.set_root_published, (unsigned long long)model.set_root_root, (unsigned long long)u_hw,
+          (long)A.PagingPoisoned, (long)process_marks(NULL));
+
+    begin("B", "o3_set_root_own_non_root_table");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    tb = make_twin(0x3c000000ull, &proc, 0xcd);          /* B's own leaf or directory, with entries */
+    e0 = tb ? first_entry(tb) : 0u;
+    g0 = tb ? tb->Generation : 0u;
+    set_root(0, 0x3c000000ull);
+    CHECK(sm == 0 && tb != NULL && A.PagingPoisoned == 0 && model.set_root_published == 0u &&
+          tb->OwnerProcess == &proc && first_entry(tb) == e0 && tb->Generation == g0 && process_marks(NULL) == 1,
+          "B's own non-root table is never its root: nothing published, the table unchanged, B's devices "
+          "in error, the adapter not poisoned (published %u, poisoned %ld, marks %ld)",
+          model.set_root_published, (long)A.PagingPoisoned, (long)process_marks(NULL));
+
+    begin("B", "o3_set_root_rebound_twin");
+    sh = bind_twin(13, 80000, 0x1300000u, &sm);
+    set_root_world((uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    model_add_allocation((HANDLE)0x1401);
+    {
+        PFN_NUMBER table[4] = {0x1400000u, 0x1400001u, 0x1400002u, 0x1400003u};
+        sd = vidmm_map(&dev, (HANDLE)0x1401, 84000, 4, 0, table);   /* with an allocation: never bound */
+    }
+    rb = make_twin((uint64_t)0x1400000u << PAGE_SHIFT, &proc, 0xcd);   /* B's existing twin of that page */
+    e0 = rb ? first_entry(rb) : 0u;
+    g0 = rb ? rb->Generation : 0u;
+    set_root(AGXW_SEGMENT_APERTURE, (UINT64)84000 * PAGE_SIZE);
+    CHECK(sm == 0 && sd == 0 && rb != NULL && !rb->BackingBound && A.PagingPoisoned == 0 &&
+          model.set_root_published == 0u && first_entry(rb) == e0 && rb->Generation == g0 &&
+          process_marks(NULL) == 1,
+          "an existing twin the bind would rebind is never published: nothing published, the twin not "
+          "rebound or changed, B's devices in error (published %u root 0x%llx, twin 0x%llx, generation "
+          "%llu -> %llu, marks %ld)", model.set_root_published, (unsigned long long)model.set_root_root,
+          rb ? (unsigned long long)rb->HardwarePhysicalAddress.QuadPart : 0ull, (unsigned long long)g0,
+          rb ? (unsigned long long)rb->Generation : 0ull, (long)process_marks(NULL));
+}
+
+static void o_flush_root_ownership(void)
+{
+    NTSTATUS sm, sd, s;
+    PAGXW_PAGE_TABLE_SHADOW sh, ta, u, tb, rb;
+    uint64_t ta_hw, e0, g0;
+    LONG m0;
+
+    begin("B", "o4_flush_root_other_process_twin");
+    sh = bind_twin(14, 88000, 0x1500000u, &sm);          /* B's VM root */
+    two_processes();
+    ta = make_twin(0x3d000000ull, &procA, 0);            /* A's root: an empty twin */
+    ta_hw = ta ? (uint64_t)ta->HardwarePhysicalAddress.QuadPart : 0u;
+    procA.RootPhysicalAddress = ta_hw;
+    s = flush_root(0, 0x3d000000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sm == 0 && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS && A.PagingPoisoned == 0,
+          "B's FLUSH_TLB naming A's root page succeeds over every ASID (0x%08x, %u)", s, model.tlbi);
+    CHECK(ta != NULL && ta->InUse && ta->OwnerProcess == &procA && procA.RootPhysicalAddress == ta_hw,
+          "and A's root twin stays A's, never released for B (in use %u, owner A %d, A's root kept %d)",
+          ta ? ta->InUse : 0, ta && ta->OwnerProcess == &procA, procA.RootPhysicalAddress == ta_hw);
+
+    begin("B", "o5_flush_root_after_owner_destroyed");
+    sh = bind_twin(14, 88000, 0x1500000u, &sm);
+    two_processes();
+    ta = make_twin(0x3e000000ull, &procA, 0xcd);
+    procA.RootPhysicalAddress = ta ? (uint64_t)ta->HardwarePhysicalAddress.QuadPart : 0u;
+    AgxwReleasePageTableShadowsForProcessLocked(&A, &procA);
+    proc.Next = NULL;
+    u = make_twin(0x3e000000ull, NULL, 0);
+    s = flush_root(0, 0x3e000000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sm == 0 && u != NULL && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS &&
+          u->InUse && u->OwnerProcess == NULL && reserve_twin_zero((uint64_t)u->HardwarePhysicalAddress.QuadPart) &&
+          process_marks(NULL) == 1,
+          "B's FLUSH_TLB on A's recycled root page flushes every ASID, never aims at the recycled table, "
+          "changes nothing and puts B's devices in error (0x%08x, %u, marks %ld)", s, model.tlbi,
+          (long)process_marks(NULL));
+
+    begin("B", "o6_flush_root_non_root_tables");
+    sh = bind_twin(14, 88000, 0x1500000u, &sm);
+    u = make_twin(0x3f000000ull, NULL, 0);
+    s = flush_root(0, 0x3f000000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sm == 0 && u != NULL && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS &&
+          u->OwnerProcess == NULL && process_marks(NULL) == 1,
+          "a FLUSH_TLB root that is an unowned table flushes every ASID and is never aimed at it "
+          "(0x%08x, %u, marks %ld)", s, model.tlbi, (long)process_marks(NULL));
+    tb = make_twin(0x3f800000ull, &proc, 0xcd);
+    e0 = tb ? first_entry(tb) : 0u;
+    g0 = tb ? tb->Generation : 0u;
+    m0 = process_marks(NULL);
+    model.tlbi = 0u;
+    s = flush_root(0, 0x3f800000ull, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(tb != NULL && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS &&
+          first_entry(tb) == e0 && tb->Generation == g0 && process_marks(NULL) == m0 + 1,
+          "a FLUSH_TLB root that is B's own non-root table flushes every ASID and changes nothing "
+          "(0x%08x, %u, marks %ld -> %ld)", s, model.tlbi, (long)m0, (long)process_marks(NULL));
+    model_add_allocation((HANDLE)0x1601);
+    {
+        PFN_NUMBER table[4] = {0x1600000u, 0x1600001u, 0x1600002u, 0x1600003u};
+        sd = vidmm_map(&dev, (HANDLE)0x1601, 92000, 4, 0, table);
+    }
+    rb = make_twin((uint64_t)0x1600000u << PAGE_SHIFT, &proc, 0xcd);
+    e0 = rb ? first_entry(rb) : 0u;
+    g0 = rb ? rb->Generation : 0u;
+    m0 = process_marks(NULL);
+    model.tlbi = 0u;
+    s = flush_root(AGXW_SEGMENT_APERTURE, (UINT64)92000 * PAGE_SIZE,
+                   (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sd == 0 && rb != NULL && s == STATUS_SUCCESS && model.tlbi == AGXW_VM_MAX_USER_CONTEXTS &&
+          !rb->BackingBound && first_entry(rb) == e0 && rb->Generation == g0 && process_marks(NULL) == m0 + 1,
+          "a FLUSH_TLB root whose page has an existing unbound twin flushes every ASID and neither binds nor "
+          "rebinds it (0x%08x, %u, generation %llu -> %llu, marks %ld -> %ld)", s, model.tlbi,
+          (unsigned long long)g0, rb ? (unsigned long long)rb->Generation : 0ull, (long)m0,
+          (long)process_marks(NULL));
+
+    begin("B", "f4_flush_own_root_targets");
+    sh = bind_twin(14, 88000, 0x1500000u, &sm);
+    proc.RootPhysicalAddress = (uint64_t)sh->HardwarePhysicalAddress.QuadPart;   /* B's recorded root */
+    proc.RootEntries = agxw_page_table_entry_count(2u);
+    s = flush_root(AGXW_SEGMENT_APERTURE, (UINT64)88000 * PAGE_SIZE, (uint64_t)sh->HardwarePhysicalAddress.QuadPart);
+    CHECK(sm == 0 && s == STATUS_SUCCESS && model.tlbi == 1u && process_marks(NULL) == 0,
+          "a FLUSH_TLB of B's own root invalidates exactly B's ASID (0x%08x, %u invalidated)", s, model.tlbi);
+}
+
 /* ---- rule A: after an unmap no GPU entry keeps the old page ------------- */
 
 static void a_unmap(void)
@@ -867,6 +1106,8 @@ int main(void)
     b_purpose_and_entries();
     r_set_root();
     f_flush_root();
+    o_set_root_ownership();
+    o_flush_root_ownership();
     a_unmap();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
