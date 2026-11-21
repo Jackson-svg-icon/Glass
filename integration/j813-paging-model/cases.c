@@ -113,6 +113,7 @@ static void adapter_reset(void)
     A.PageTableTwinReserveCapacity = RESERVE;
     dev.Magic = AGXW_DEVICE_MAGIC;
     dev.Adapter = &A;
+    dev.KmdProcess = &proc;                      /* part 8: a device belongs to a process */
     proc.Magic = AGXW_PROCESS_MAGIC;
     proc.Adapter = &A;
     procA.Magic = AGXW_PROCESS_MAGIC;
@@ -2323,9 +2324,11 @@ static void c_virtual_ops(void)
     v_bytes(x, y);
     fy2 = v_frame((uintptr_t)y, 4);
     s1 = v_fill(y, 32768u - 8u, 16u, 0u, vy2 + 16384u - 8u);   /* runs into leaf 3, which maps nothing */
-    CHECK(ok && !NT_SUCCESS(s1) && model.frame_ops == 0u && v_untouched(fy2, 0, 16384),
-          "a request whose GPU addresses run past what the paging process maps is refused before any byte "
-          "(0x%08x, frame operations %u)", s1, model.frame_ops);
+    /* Part 8 (b): not refused any more: a range the tables do not give is
+     * not established, and the op leaves before any byte. */
+    CHECK(ok && NT_SUCCESS(s1) && model.frame_ops == 0u && v_untouched(fy2, 0, 16384) && A.PagingVirtualNoLeaf == 1,
+          "a request whose GPU addresses run past what the paging process maps moves no byte and leaves, never a "
+          "failure (0x%08x, frame operations %u)", s1, model.frame_ops);
 
     begin("C", "c10f_virtual_transfer_overlap");
     ok = v_tables(x, y);
@@ -2338,6 +2341,13 @@ static void c_virtual_ops(void)
         same = memcmp(before, fx, sizeof(before)) == 0;
     }
     fy2 = v_frame((uintptr_t)y, 4);
+    {
+        /* Y's pages 8-11 at leaf 3, so a 32 KiB transfer from vy1 to vy2 has
+         * both its sides mapped, by Y. */
+        NTSTATUS m = vidmm_map(&dev, y, 20108, 4, 8, NULL);
+        u_ptes_aperture(20108);
+        if (m == 0) (void)vidmm_update(0, 0x0u, 12u, 4u, U_LEAF_VA + 3u * 16384u, y, &proc, vidmm_table_page, 0);
+    }
     s2 = v_transfer(y, 0, 32768u, vy1, vy2);                      /* chunk 0 writes Y2, which chunk 1 reads */
     CHECK(ok && s1 == 0 && same && !NT_SUCCESS(s2) && v_untouched(fy2, 0, 16384),
           "a transfer onto its own bytes is left as it is; one whose destination is another chunk's source is "
