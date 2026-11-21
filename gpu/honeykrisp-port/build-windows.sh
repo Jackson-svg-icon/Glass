@@ -114,6 +114,15 @@ case $gpu_diag in
     0|1|2) ;;
     *) print -u2 "AGX_GPU_DIAG must be 0, 1, or 2"; exit 2 ;;
 esac
+# Public Mesa's per-submit completion tracking (hk_cmd_pending) on Windows:
+# Mesa's HK_WIN32_COMPLETION_TRACKING (src/asahi/vulkan/hk_cmd_pool.h), off
+# unless 1 (drivers/AppleAgxWddm/core/agxw_agreement.h section 5). On, every
+# submit gets one more fence signal after its job, outside the v6 blob.
+completion_tracking=${HONEYKRISP_COMPLETION_TRACKING:-0}
+case $completion_tracking in
+    0|1) ;;
+    *) print -u2 "HONEYKRISP_COMPLETION_TRACKING must be 0 or 1"; exit 2 ;;
+esac
 # Precomputed rather than substituted inline: `set -e` is active, and a failing
 # command substitution inside an assignment aborts the script in zsh.
 patch_0017=", 0017 through 0029"
@@ -718,7 +727,7 @@ export PKG_CONFIG_LIBDIR=$spirv_prefix/lib/pkgconfig:$dxheaders_prefix/lib/pkgco
 # with --wrap-mode=nodownload Meson verifies the wrap hash and never downloads.
 export MESON_PACKAGE_CACHE_DIR=${MESON_PACKAGE_CACHE_DIR:-$toolchains/meson-packagecache}
 
-args="-mno-ms-bitfields -DAGX_GPU_DIAG=$gpu_diag -iquote $port/overlay -include $port/overlay/ntagx_drm_compat.h -I$kmd/cores/kmd-uapi-core -I$kmd/cores/kmd-syncobj-core"
+args="-mno-ms-bitfields -DAGX_GPU_DIAG=$gpu_diag -DHK_WIN32_COMPLETION_TRACKING=$completion_tracking -iquote $port/overlay -include $port/overlay/ntagx_drm_compat.h -I$kmd/cores/kmd-uapi-core -I$kmd/cores/kmd-syncobj-core"
 # src/asahi/vulkan sources include the miniport contract too, and they are not
 # covered by src/asahi/lib's include_directories(), so the D3DKMT build needs
 # the contract core on the global include path as well.
@@ -1078,6 +1087,7 @@ python3 -I "$port/verify-dll-name-strings.py" "$out/bin/vulkan_asahi.dll" \
     print "Architecture: $target ($triple)"
     print "Winsys backend: $winsys"
     print "GPU diagnostics: $gpu_diag"
+    print "Completion tracking (HK_WIN32_COMPLETION_TRACKING): $completion_tracking"
     print "MSAA attachment sample counts: 1,2,4"
     print "Patches: $patch_summary"
     if [[ -n $pinned_generated ]]; then
