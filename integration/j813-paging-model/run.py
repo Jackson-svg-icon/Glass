@@ -86,7 +86,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwEntryNamesLiveTwinLocked',
                       # Part 6: the COPY marks.
                       'AgxwCopyMarksResetLocked', 'AgxwCopyMarkSetLocked', 'AgxwCopyMarkClearLocked',
-                      'AgxwCopyMarksApplyToRebuildLocked']
+                      'AgxwCopyMarksApplyToRebuildLocked',
+                      # Part 8: C1 (a twin that changes hands is zeroed; the system lookup).
+                      'AgxwTwinZeroForNewUseLocked', 'AgxwFindSystemTwinByCanonicalLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -227,7 +229,17 @@ def main():
     gen += ['#define HARNESS_CPU_SHADOW_INITIAL %d' % (1 if 'InitialUpdate' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
     # A13 added the table's level.
     gen += ['#define HARNESS_CPU_SHADOW_LEVEL %d' % (1 if 'Level' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
-    gen += ['#include "cases.c"']
+    # Part 8: further case files, cases-178-*.c, each with an entry cases_178_<name>(), run after cases.c's
+    # own cases in the same program (cases.c's main is renamed, and a generated main calls both).
+    extra = sorted(HERE.glob('cases-178-*.c'))
+    if extra:
+        gen += ['#define main paging_cases_main', '#include "cases.c"', '#undef main']
+        gen += ['#include "%s"' % p.name for p in extra]
+        gen += ['int main(void)', '{', '    int r = paging_cases_main();']
+        gen += ['    %s();' % p.stem.replace('-', '_') for p in extra]
+        gen += ['    printf("PAGING-178 END failures=%u\\n", fails);', '    return r;', '}']
+    else:
+        gen += ['#include "cases.c"']
     (out / 'gen-paging.c').write_text('\n'.join(gen) + '\n')
 
     uat = tree / 'drivers/AppleAgxGpu/cores/agx-uat-core'
@@ -340,12 +352,13 @@ def main():
                         d / 'km/AppleAgxWddmMemory.c', HERE / 'shim.h', HERE / 'model.c', HERE / 'cases.c',
                         HERE / 'cpu-users-shim.h', HERE / 'cpu-users-model.c', HERE / 'cpu-users-cases.c',
                         d / 'km/AppleAgxWddmDisplay.c', HERE / 'display-model.c', HERE / 'display-cases.c',
-                        *gsrcs, Path(__file__).resolve()]}
+                        *gsrcs, *extra, Path(__file__).resolve()]}
     result = {'schema': 'j813-paging-model-v1', 'tree': str(tree), 'commit': commit, 'tree_dirty': dirty,
               'inputs': inputs, 'generated_sha256': sha((out / 'gen-paging.c').read_bytes()),
               'absent_functions': absent,
               'exit_code': r.returncode,
               'ran_to_end': 'PAGING-MODEL END' in r.stdout and 'CPU-USERS END' in r.stdout and
+                            (not extra or 'PAGING-178 END' in r.stdout) and
                             'DISPLAY-REMOVAL END' in r.stdout and 'GPU-OFF END' in r.stdout,
               'absent_display_functions': dabsent, 'absent_memory_functions': mabsent,
               'rules': rules, 'cases': cases}

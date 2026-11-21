@@ -1604,6 +1604,51 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
     return STATUS_SUCCESS;
 }
 
+/* Part 8 (C1; the independent review's C1, FAILURE-MODES B29-B33): a twin
+ * found for a request whose table changed hands is zeroed, and its level
+ * set to the request's: an InitialUpdate of a found twin (the table is new
+ * to VidMm), a process's claim of an unowned (system) twin, a change of
+ * level. Its old entries are never walked again; a GPU walk of a parent
+ * that still names it faults. Its COPY marks and frame summary go too. The
+ * request then writes what VidMm asked. Counted. DeviceLock held. */
+static VOID AgxwTwinZeroForNewUseLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, LONG Level, volatile LONG *Counter)
+{
+    if (Twin == NULL || Twin->HardwareCpuAddress == NULL)
+        return;
+    RtlZeroMemory(Twin->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+    KeMemoryBarrier();
+    Twin->LeafFrameBloom = 0u;
+    Twin->LeafSummaryValid = TRUE;
+    Twin->TableLevel = Level >= 0 ? (UCHAR)Level : 0u;
+    Twin->TableUnit = 0u;
+    AgxwCopyMarksResetLocked(Adapter, Twin);
+    (VOID)InterlockedIncrement(Counter);
+}
+
+/* Part 8 (C1(b), H2): the twin of the system process (no process) for a
+ * canonical page is the one with no owner; another process's twin for the
+ * same page is never adopted. TRUE with *ShadowOut the twin or NULL; FALSE
+ * only when two unowned twins name the page (the table cannot be trusted). */
+static BOOLEAN AgxwFindSystemTwinByCanonicalLocked(
+    PAGXW_ADAPTER Adapter, uint64_t CanonicalPhysical, PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
+{
+    ULONG index;
+
+    *ShadowOut = NULL;
+    for (index = 0u; Adapter->PageTableShadows != NULL && index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+
+        if (!shadow->InUse || shadow->OwnerProcess != NULL ||
+            shadow->CanonicalPhysicalAddress != CanonicalPhysical)
+            continue;
+        if (*ShadowOut != NULL)
+            return FALSE;
+        *ShadowOut = shadow;
+    }
+    return TRUE;
+}
+
 static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
     PAGXW_PAGE_TABLE_TRANSACTION Transaction,
     uint64_t CanonicalPhysical, const AGXW_PAGE_TABLE_TWIN_SOURCE *Source,
@@ -1636,8 +1681,10 @@ static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
     has_backing = AgxwFindPageTableApertureBackingLocked(
         Adapter, CanonicalPhysical,
         &backing_aperture_page, &backing_generation);
-    if (!AgxwFindPageTableShadowByCanonicalPhysicalLocked(
-            Adapter, CanonicalPhysical, OwnerProcess, &shadow)) {
+    if (!(OwnerProcess != NULL
+              ? AgxwFindPageTableShadowByCanonicalPhysicalLocked(
+                    Adapter, CanonicalPhysical, OwnerProcess, &shadow)
+              : AgxwFindSystemTwinByCanonicalLocked(Adapter, CanonicalPhysical, &shadow))) {
         (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 192);
         return STATUS_INVALID_DEVICE_STATE;
     }
@@ -1673,6 +1720,10 @@ static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
         (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 196);
         return STATUS_INVALID_DEVICE_STATE;
     }
+    /* Part 8 (C1(c)): a process claims an unowned twin: it changes hands. */
+    if (OwnerProcess != NULL && shadow->OwnerProcess == NULL)
+        AgxwTwinZeroForNewUseLocked(Adapter, shadow, (LONG)shadow->TableLevel,
+                                    &Adapter->PagingTwinReuseZeroedOwner);
     if (Transaction->ShadowCount >=
         AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1708,6 +1759,8 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
 {
     AGXW_PAGE_TABLE_TWIN_SOURCE source;
     PHYSICAL_ADDRESS canonical;
+    NTSTATUS status;
+    ULONG index;
 
     if (VidMmCpuAddress == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -1716,9 +1769,25 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
         return STATUS_DATATYPE_MISALIGNMENT;
     source.Entries = (const volatile LONG64 *)VidMmCpuAddress;
     source.Level = Level;
-    return AgxwPageTableTransactionPrepareShadowLocked(
+    status = AgxwPageTableTransactionPrepareShadowLocked(
         Transaction, (uint64_t)canonical.QuadPart,
         InitialUpdate ? NULL : &source, OwnerProcess, ShadowOut);
+    if (!NT_SUCCESS(status) || *ShadowOut == NULL)
+        return status;
+    /* Part 8 (C1(a)): a found twin, not one this transaction made, is zeroed
+     * on an InitialUpdate (the table is new to VidMm) and on a change of
+     * level; a new one was built or zeroed already (A13, B22). */
+    for (index = 0u; index < Transaction->ShadowCount; index++) {
+        if (Transaction->Shadow[index].Shadow == *ShadowOut && Transaction->Shadow[index].NewShadow)
+            return status;
+    }
+    if (InitialUpdate)
+        AgxwTwinZeroForNewUseLocked(Transaction->Adapter, *ShadowOut, (LONG)Level,
+                                    &Transaction->Adapter->PagingTwinReuseZeroedInitial);
+    else if ((*ShadowOut)->TableUnit != 0u && (*ShadowOut)->TableLevel != (UCHAR)Level)
+        AgxwTwinZeroForNewUseLocked(Transaction->Adapter, *ShadowOut, (LONG)Level,
+                                    &Transaction->Adapter->PagingTwinReuseZeroedLevel);
+    return status;
 }
 
 /* Release the shared page-table transaction, zeroing only what was used.
@@ -4196,6 +4265,21 @@ static NTSTATUS AgxwPrepareTableEntries(
                 (VOID)InterlockedExchange(
                     &Adapter->PagingFailureDetail, 189);
                 return STATUS_INVALID_DEVICE_STATE;
+            }
+            /* Part 8 (C1(a)): a child of level L-1 found at another level
+             * changed hands; it is zeroed before this entry names it. */
+            {
+                ULONG plan_index;
+                BOOLEAN made = FALSE;
+
+                for (plan_index = 0u; plan_index < TableTransaction->ShadowCount; plan_index++)
+                    if (TableTransaction->Shadow[plan_index].Shadow == child_shadow &&
+                        TableTransaction->Shadow[plan_index].NewShadow)
+                        made = TRUE;
+                if (!made && child_shadow->TableUnit != 0u && Update->PageTableLevel != 0u &&
+                    child_shadow->TableLevel != (UCHAR)(Update->PageTableLevel - 1u))
+                    AgxwTwinZeroForNewUseLocked(Adapter, child_shadow, (LONG)Update->PageTableLevel - 1,
+                                                &Adapter->PagingTwinReuseZeroedLevel);
             }
             pte.page_address =
                 (uint64_t)child_shadow->HardwarePhysicalAddress.QuadPart;

@@ -398,6 +398,8 @@ struct _AGXW_ADAPTER {
     volatile LONG G17GpuOff, PagingGpuOffs, PagingGpuOffFailures, PagingDeadCompletions;
     /* part 6: twins carrying COPY marks, and copied indices a rebuild wrote invalid */
     volatile LONG PagingCopyMarkedTwins, PagingCopyRebuildInvalidated;
+    /* part 8: twins zeroed on reuse (InitialUpdate, claim, level) */
+    volatile LONG PagingTwinReuseZeroedInitial, PagingTwinReuseZeroedOwner, PagingTwinReuseZeroedLevel;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;

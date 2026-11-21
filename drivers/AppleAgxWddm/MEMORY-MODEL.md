@@ -79,6 +79,13 @@ UNMAP's page-table cut (213) was listed by mistake: ruling 5 fixed it. Rule C is
 - **R5. A twin is never freed while a root or parent can reach it.** HOLDS by construction: detach at unmap, free only at DestroyProcess or by reclaim with no references (a2 PASS; reclaim not driven here).
 - **R6. The PFN snapshot equals VidMm's view after every successful map and unmap.** HOLDS (c1, c2).
 
+- **A twin that changes hands** (part 8, C1; the independent review's C1). A twin found for a request is zeroed, and its level set to the request's, when its table changed hands:
+  - an InitialUpdate of a found twin: the table is new to VidMm;
+  - a process's claim of an unowned (system) twin;
+  - a change of level.
+
+  The system process never adopts another process's twin for the same page: its lookup takes only an unowned twin, or makes one. So two twins on one page no longer make its lookup fail (H2, detail 192). Counted as PagingTwinReuseZeroedInitial, PagingTwinReuseZeroedOwner and PagingTwinReuseZeroedLevel. Cases b16 to b16e and c16b.
+
 ## Boot 2's gate
 
 Accepted for boot 178. Each one must be closed, or ruled again, before boot 2.

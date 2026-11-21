@@ -3938,6 +3938,12 @@ typedef struct _AGXW_ADAPTER {
      * rebuild from VidMm's page wrote invalid. */
     volatile LONG PagingCopyMarkedTwins;
     volatile LONG PagingCopyRebuildInvalidated;
+    /* Part 8 (C1), appended: twins found for a request and zeroed because
+     * the table changed hands: an InitialUpdate of a found twin, a claim of
+     * an unowned twin by a process, a change of level. */
+    volatile LONG PagingTwinReuseZeroedInitial;
+    volatile LONG PagingTwinReuseZeroedOwner;
+    volatile LONG PagingTwinReuseZeroedLevel;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4302,8 +4308,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    (appended; they replaced the forced UPDATE's counters and waiver, the
  *    same 16 bytes);
  * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended);
- * -> 0x5ba58 for part 6's COPY mark counters (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba58u,
+ * -> 0x5ba58 for part 6's COPY mark counters (appended);
+ * -> 0x5ba68 for part 8's twin reuse counters (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba68u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
