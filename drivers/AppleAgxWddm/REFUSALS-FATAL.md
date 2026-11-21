@@ -34,6 +34,24 @@ Cross-cutting fact: every non-success inside DxgkDdiBuildPagingBuffer becomes ST
 
 Also from the paging tests, not in the list above: an unmap that cuts a 16 KiB table page (UNMAP 213, case c8): **fixed** (ruling 5): the cut twin is detached as a contained one is and the unmap succeeds; 213 remains only for the page-table transaction already in use (class 1: every Begin is paired with Commit or Abort under DeviceLock). Operation codes the dispatcher does not handle answer the fatal status (case c9 NOTE lines; the audit's A1 says which ones Windows may send to this driver). **Open** where the audit says unclear.
 
+## Paging operations (ruling 6, 2026-11-21)
+
+For every DXGK_BUILDPAGINGBUFFER_OPERATION, on J813 (the G17 backend: DXGKDDI_WDDMv2_1 at DDI version 0x6003, GpuMmuSupported 1, IoMmuSupported 0, PageTableUpdateMode CPU_VIRTUAL, the aperture as the only segment, Caps.c:485). The harness answer of each is case c9's NOTE line. Statements marked "from memory" are the WDK's documentation as I know it; no WDK header is in this tree, so they are to be settled against d3dkmddi.h.
+
+- TRANSFER: implemented (AgxwMemoryPagingTransferLocked, a CPU copy).
+- FILL: not handled. **Cannot be issued on J813, because we report no memory segment**: FILL fills a memory-segment allocation, and the G17 segment set is the aperture alone, whose pages come from Mm (from memory). **Bug on the non-G17 adapter**, which reports a CPU-visible local memory segment (Caps.c:561-574): open, not fixed here.
+- DISCARD_CONTENT: implemented (nothing to do; success).
+- READ_PHYSICAL, WRITE_PHYSICAL: not handled. **Cannot be issued**: documented as reserved for system use (from memory; to settle).
+- MAP_APERTURE_SEGMENT, UNMAP_APERTURE_SEGMENT: implemented; never refused for a busy owner, the display's hold, a cut table page or a full ledger (rulings 2-5, item 4). What remains fatal is fatal by design (details 212 and 217 above).
+- SPECIAL_LOCK_TRANSFER: not handled. **Cannot be issued, because we never set DXGK_ALLOCATIONINFOFLAGS.UseAlternateVA** (no source line sets it).
+- VIRTUAL_TRANSFER, VIRTUAL_FILL: dispatched, implemented for allocations in the local segment only. **Open on J813**: they refuse every aperture allocation (Memory.c: INVALID_ADDRESS, INVALID_DEVICE_STATE). VidMm issued them on the G14 adapter (measured, global context); whether it issues them on J813 is not recorded. If it does, that is a bug of this list, for the coordinator. Settle with AgxwVaOpOtherCount and AgxwVaOpOtherLastCode.
+- INIT_CONTEXT_RESOURCE, UPDATE_CONTEXT_ALLOCATION: not handled. **Cannot be issued, because we never create a context allocation** (no DxgkCbCreateContextAllocation call).
+- UPDATE_PAGE_TABLE, FLUSH_TLB: implemented.
+- NOTIFY_RESIDENCY: implemented (nothing to do; success).
+- COPY_PAGE_TABLE_ENTRIES: not handled. **Cannot be issued, because we report PageTableUpdateMode CPU_VIRTUAL**: the copy of page-table entries is a GPU-side paging operation (from memory; to settle).
+- SIGNAL_MONITORED_FENCE, NOTIFY_FENCE_RESIDENCY, NOTIFY_RESIDENCY2, NOTIFY_ALLOC, MAP_APERTURE_SEGMENT2: not handled. **Cannot be issued, because we report DXGKDDI_WDDMv2_1**: each belongs to a later WDDM version (from memory; to settle, with the exact version of each).
+- MAP_MMU, UNMAP_MMU: not handled. **Cannot be issued, because we report IoMmuSupported 0.**
+
 ---
 
 # AppleAgxWddm refusal audit (kernel DDIs)
