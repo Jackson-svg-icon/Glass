@@ -1349,12 +1349,13 @@ static int32_t AgxwG17rQueueDestroy(void *Context, uint32_t ContextId, uint64_t 
  * process's tables. It rests on the job open's reservation check
  * (RequireReservation: a job opens only for a process whose driver-range
  * reservation succeeded, and system processes never get one, Process.c), and
- * the operator's AgxwG17ReserveVa=0 would turn that check off. On the J813
- * unified adapter the start refuses a present 0, closed: journalled as START
- * RESERVATION, status AGXW_G17_RESERVE_VA_OFF_REFUSED, where 0, detail 0 (the
- * value), the check left on. Absent (or not a DWORD) or nonzero: the check on.
- * The render-only start keeps the switch as it was; the legacy backend never
- * reads it. PASSIVE, no lock held; St is published and its journal is live. */
+ * the operator's AgxwG17ReserveVa=0 would turn that check off. Any G17 start
+ * on the J813 (unified or render-only: both can open a job) refuses a present
+ * 0, closed: journalled as START RESERVATION, status
+ * AGXW_G17_RESERVE_VA_OFF_REFUSED, where 0, detail 0 (the value), the check
+ * left on. Absent (or not a DWORD) or nonzero: the check on. The legacy
+ * backend never reads it. PASSIVE, no lock held; St is published and its
+ * journal is live. */
 static NTSTATUS AgxwG17rStartReserveVa(AGXW_G17R_STATE *St, DEVICE_OBJECT *DriverKeyDevice)
 {
     ULONG value = 1u;
@@ -1362,7 +1363,7 @@ static NTSTATUS AgxwG17rStartReserveVa(AGXW_G17R_STATE *St, DEVICE_OBJECT *Drive
     St->RequireReservation = TRUE;
     if (!AgxwReadDriverKeyDword(DriverKeyDevice, L"AgxwG17ReserveVa", &value) || value != 0u)
         return STATUS_SUCCESS;
-    if (AgxwIsJ813UnifiedOwner(St->Adapter))
+    if (AgxwUsesG17Backend(St->Adapter) && AgxwHardwareProfile(St->Adapter)->id == AGXW_PROFILE_J813)
     {
         AgxwG17rRecord(St, AGXW_G17_DDI_START, AGXW_G17_REASON_RESERVATION,
                        AGXW_G17_RESERVE_VA_OFF_REFUSED, 0, 0);

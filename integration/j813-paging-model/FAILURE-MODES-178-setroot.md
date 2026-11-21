@@ -94,7 +94,8 @@ Written 2026-11-21 15:00 EST, before the cases v1-v4 and the code. The coordinat
 - V4. The journal line is lost: it is recorded before the journal is initialized or before the render state is published, so the flush finds no state, or it is recorded where the flush is deferred and never written.
 - V5. An absent value or a nonzero value is refused: an adapter that does not start for no reason.
 - V6. The value read is stale. The existing block reuses one variable across its reads (AgxwG17IdleServiceMs is read first), so an absent AgxwG17ReserveVa could be taken as present, or a failed read as 0.
-- V7. The render-only G17 start mode, or the legacy backend, refuses a 0 or changes its meaning. The ruling keeps them as they are; the legacy backend never reads the value (desk: it has one reader, the G17 start).
+- V7. The legacy backend refuses a 0 or changes its meaning. The ruling keeps it as it is; it never reads the value (desk: the value has one reader, the G17 start).
+- V7b (the coordinator, 2026-11-21 15:05 EST, after cf381aa7: "every J813 G17 start that can open a job refuses a present 0, render-only included"). The render-only G17 start on the J813 still honours a present 0, so its jobs open with the check off; or it refuses an absent or nonzero value.
 - V8. The guard is weakened on the refusal path: `RequireReservation` is left FALSE in the render state, which is retained until reboot.
 - V9. The refusal comes after hardware the start cannot leave safely. `AgxwG17RenderInitialize` runs after the firmware boot (AppleAgxWddm.c:1489), so the refusal takes the same failure path as its other failures (AgxwJ813StartFailedAfterArm, firmware retained). Refusing before the boot would need AppleAgxWddm.c, which is not this worker's file (desk).
 - V10. A value that is not a DWORD: the reader answers FALSE, which means absent, so the check stays on (desk).
@@ -104,4 +105,5 @@ Cases (the setroot program, rule V). The start's check is copied by name from G1
 - v1 unified, present 0: refused with AGXW_G17_RESERVE_VA_OFF_REFUSED, a START RESERVATION line carrying that status, the check left on, the value read by its name (V1-V4, V8).
 - v2 unified, absent: starts, the check on, no line. The stand-in reader writes 0 into its output even when it answers absent, so a check that reads the output without the answer refuses (V5, V6).
 - v3 unified, present 1 and 7: start, the check on, no line (V5).
-- v4 not unified (the render-only start, and the G14 flag set), present 0: starts with the check off, as before, no line (V7).
+- v4 the render-only J813 start, present 0: refused like v1 (V7b; until cf381aa7 this case wanted the switch kept). v4c the same start, present 1: starts with the check on (V7b).
+- v4b the legacy flag set (AgxwUsesG17Backend false), present 0: goes on with the check off, as before, no line (V7).

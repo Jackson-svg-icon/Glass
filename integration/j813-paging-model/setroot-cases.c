@@ -611,7 +611,10 @@ static void s_reserve_va(void)
         {"v2_reserve_va_absent_unified_starts", TRUE, FALSE, FALSE, 0u, FALSE, TRUE},
         {"v3_reserve_va_one_unified_starts", TRUE, FALSE, TRUE, 1u, FALSE, TRUE},
         {"v3b_reserve_va_seven_unified_starts", TRUE, FALSE, TRUE, 7u, FALSE, TRUE},
-        {"v4_reserve_va_zero_render_only_kept", FALSE, FALSE, TRUE, 0u, FALSE, FALSE},
+        /* The coordinator, after cf381aa7: every J813 G17 start that can open a
+         * job refuses a present 0, render-only included. */
+        {"v4_reserve_va_zero_render_only_refused", FALSE, FALSE, TRUE, 0u, TRUE, TRUE},
+        {"v4c_reserve_va_one_render_only_starts", FALSE, FALSE, TRUE, 1u, FALSE, TRUE},
         {"v4b_reserve_va_zero_legacy_kept", FALSE, TRUE, TRUE, 0u, FALSE, FALSE},
     };
 
