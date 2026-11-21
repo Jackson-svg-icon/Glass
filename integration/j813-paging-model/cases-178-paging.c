@@ -1492,8 +1492,33 @@ static void p8_map_pending_display_wait_then_retire(void)
           "unmapped %ld)", s[0], s[1], s[2], model.delays - delays, (long)A.PagingMapDestroyPendingUnmapped);
 }
 
+/* The delta reader's M3: the implied unmaps ran before the MAP's own
+ * argument check, so a malformed MAP changed the ledger before it was
+ * refused. A MAP naming an allocation the driver does not know, over a
+ * dead entry: refused, and nothing changes. */
+static void p8_map_malformed_over_dead_changes_nothing(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    uint64_t stamp;
+    LONG revoked;
+    NTSTATUS s;
+    int ok;
+
+    begin("C", "p8_map_malformed_over_dead_changes_nothing");
+    ok = v_tables(x, y);
+    stamp = AgxwAllocationStampLocked(&A, x);
+    p8_dead(x);
+    revoked = A.PagingRevokedLeaves;
+    s = vidmm_map(&dev, (HANDLE)0x13fe, 20000, 4, 0, NULL);  /* an allocation the driver does not know */
+    CHECK(ok && !NT_SUCCESS(s) && A.PagingFailureDetail == 201 && p8_live_entry_with_stamp(stamp) &&
+              A.PagingRevokedLeaves == revoked && A.PagingMapDeadEntriesUnmapped == 0,
+          "a malformed MAP over a dead entry is refused and changes nothing (tables %d, 0x%08x, detail %ld, dead "
+          "unmapped %ld)", ok, s, (long)A.PagingFailureDetail, (long)A.PagingMapDeadEntriesUnmapped);
+}
+
 static void p8_map_dead_cases(void)
 {
+    p8_map_malformed_over_dead_changes_nothing();
     p8_map_pending_case("p8_map_pending_flip_slot_exact", 20000, 4);
     p8_map_pending_case("p8_map_pending_flip_slot_partial", 20002, 4);
     p8_map_pending_case("p8_map_pending_open_count_exact", 20000, 4);
