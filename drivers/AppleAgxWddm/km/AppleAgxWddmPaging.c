@@ -2765,12 +2765,9 @@ static ULONG AgxwRevokeApertureRangeLocked(
     return revoked;
 }
 
-/* DisplayForced (ruling 3): the display's hold did not end within one frame;
- * the hold is discarded with the entry (the display's later release finds
- * its entry by mapping generation, which no dummy and no later map has). */
 static NTSTATUS AgxwUnmapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
-    BOOLEAN OwnerForced, BOOLEAN DisplayForced)
+    BOOLEAN OwnerForced)
 {
     const SIZE_T offset = Args->UnmapApertureSegment.OffsetInPages;
     const SIZE_T pages = Args->UnmapApertureSegment.NumberOfPages;
@@ -2850,7 +2847,7 @@ static NTSTATUS AgxwUnmapApertureSegment(
             return AgxwApertureRefuse(Adapter, detail, status,
                                       offset, pages, Args->UnmapApertureSegment.hAllocation,
                                       mapping);
-        if (!DisplayForced && InterlockedCompareExchange(
+        if (InterlockedCompareExchange(
                 &mapping->DisplayReferenceCount, 0, 0) != 0) {
             return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_DISPLAY,
                                       STATUS_DEVICE_BUSY, offset, pages,
@@ -2907,12 +2904,11 @@ C_ASSERT(AGXW_PAGING_OWNER_WAIT_MS ==
 
 static NTSTATUS AgxwApertureOperationLocked(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
-    BOOLEAN OwnerForced, BOOLEAN DisplayForced)
+    BOOLEAN OwnerForced)
 {
     return Args->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT
                ? AgxwMapApertureSegment(Adapter, Args, OwnerForced)
-               : AgxwUnmapApertureSegment(
-                     Adapter, Args, OwnerForced, DisplayForced);
+               : AgxwUnmapApertureSegment(Adapter, Args, OwnerForced);
 }
 
 /* The unmap was refused only because the display holds a live entry. */
@@ -2925,107 +2921,6 @@ static BOOLEAN AgxwApertureDisplayHeldLocked(
                        (LONG)AGXW_APERTURE_DETAIL_UNMAP_DISPLAY
                ? TRUE
                : FALSE;
-}
-
-/* Ruling 3: one frame of the active mode (its refresh in mHz), or one frame
- * at 24 Hz (42 ms) while no mode is known: the copy in flight from that
- * range is over within it. */
-static ULONG AgxwPagingDisplayFrameMs(PAGXW_ADAPTER Adapter)
-{
-    LONG milli_hz =
-        InterlockedCompareExchange(&Adapter->DisplayVsyncRefreshMilliHz, 0, 0);
-
-    return milli_hz > 0 ? (ULONG)((1000000u + (ULONG)milli_hz - 1u) /
-                                  (ULONG)milli_hz)
-                        : 42u;
-}
-
-/* DeviceLock held on entry and on return (*LockHeld says so). A map or unmap
- * that is refused only because an owner is busy (ruling 2) or the display
- * holds the range (ruling 3) is waited for at PASSIVE outside DeviceLock and
- * re-run from its arguments after each wait, so nothing decided before the
- * unlock is kept. Each kind has its own bound: the firmware's job timeout for
- * an owner, one frame for the display. When it passes, the request is forced
- * for that kind only: the GPU as owner after the adapter has stopped taking
- * GPU work (never a kernel CPU user, which refuses with detail 217), and the
- * display's hold discarded with the entry. */
-static NTSTATUS AgxwApertureRequestLocked(
-    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
-    BOOLEAN *LockHeld)
-{
-    BOOLEAN owner_forced = FALSE;
-    BOOLEAN display_forced = FALSE;
-    ULONGLONG owner_deadline = 0u;
-    ULONGLONG display_deadline = 0u;
-    NTSTATUS status =
-        AgxwApertureOperationLocked(Adapter, Args, FALSE, FALSE);
-
-    for (;;) {
-        const BOOLEAN owner = AgxwApertureOwnerBusyLocked(Adapter, status);
-        const BOOLEAN display =
-            !owner && AgxwApertureDisplayHeldLocked(Adapter, status);
-        ULONGLONG now;
-        LARGE_INTEGER interval;
-
-        if ((!owner && !display) || (owner && owner_forced) ||
-            (display && display_forced))
-            return status;
-        now = KeQueryInterruptTime();
-        if (owner) {
-            if (owner_deadline == 0u) {
-                owner_deadline =
-                    now + (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
-                (VOID)InterlockedIncrement(&Adapter->PagingOwnerWaits);
-            }
-            if (now >= owner_deadline) {
-                /* The owner did not clear (a quarantined primary keeps its
-                 * references for the boot). Only the GPU as user may be
-                 * forced: with no kernel CPU user left (each dropped out at
-                 * the revoked mark) the adapter stops taking GPU work
-                 * (PagingPoisoned: every later submit is refused), then an
-                 * unmap revokes its leaves and flushes before completing. A
-                 * kernel CPU user still there makes the forced attempt refuse
-                 * (detail 217) before anything changes: fatal by design. */
-                if (!AgxwApertureCpuUsersRemainLocked(Adapter, Args)) {
-                    (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
-                    (VOID)InterlockedIncrement(
-                        &Adapter->PagingOwnerWaitTimeouts);
-                }
-                owner_forced = TRUE;
-                status = AgxwApertureOperationLocked(
-                    Adapter, Args, owner_forced, display_forced);
-                continue;
-            }
-            interval.QuadPart =
-                -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
-        } else {
-            if (display_deadline == 0u) {
-                display_deadline =
-                    now + (ULONGLONG)AgxwPagingDisplayFrameMs(Adapter) * 10000u;
-            }
-            if (now >= display_deadline) {
-                /* The display still holds the range after one frame: the
-                 * unmap completes and the hold goes with the entry. The
-                 * screen keeps showing the scanned-out surface until the
-                 * next flip; the display only reads it. */
-                (VOID)InterlockedIncrement(&Adapter->PagingDisplayHoldForced);
-                display_forced = TRUE;
-                status = AgxwApertureOperationLocked(
-                    Adapter, Args, owner_forced, display_forced);
-                continue;
-            }
-            interval.QuadPart = -10000; /* 1 ms */
-        }
-        AgxwPagingUnlock(Adapter);
-        *LockHeld = FALSE;
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
-        AgxwPagingLock(Adapter);
-        *LockHeld = TRUE;
-        if (!AgxwPagingAdapterReady(Adapter))
-            return STATUS_DEVICE_NOT_READY;
-        status = AgxwApertureOperationLocked(
-            Adapter, Args, owner_forced, display_forced);
-    }
 }
 
 /* Ruling 2: a kernel CPU user of any owner the request touches is still
@@ -3069,6 +2964,112 @@ static BOOLEAN AgxwApertureOwnerBusyLocked(
                     detail == (LONG)AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY)
                ? TRUE
                : FALSE;
+}
+
+/* Ruling 3: how long the flip worker may take to move scan-out off a range
+ * (its own wait for the switch is one frame) and remove the range from the
+ * display's translation. That work is ours (class B): past this bound the
+ * unmap does not complete. */
+#define AGXW_PAGING_DISPLAY_REMOVAL_WAIT_MS 1000u
+
+/* DeviceLock held on entry and on return (*LockHeld says so). A map or unmap
+ * that is refused only because an owner is busy (ruling 2) or the display
+ * holds the range (ruling 3) is waited for at PASSIVE outside DeviceLock and
+ * re-run from its arguments after each wait, so nothing decided before the
+ * unlock is kept.
+ *
+ * There are two kinds of user and no third. Class A is a device we cut off by
+ * removing its translation: the GPU through the twins, the display through
+ * its DART. Class B is our own code, which must leave. A busy owner's GPU
+ * use is waited for up to the firmware's job timeout and then forced: the
+ * adapter stops taking GPU work and an unmap revokes its leaves and flushes;
+ * its kernel CPU users are never forced (detail 217). The display is never
+ * forced past: the range is revoked for it (no new flip takes it), the flip
+ * worker moves scan-out off it and removes it from the display's translation
+ * whether or not the switch was acknowledged, and the unmap completes only
+ * once the display holds nothing of the range; if our worker has not done
+ * that within its bound the unmap fails (fatal by design). */
+static NTSTATUS AgxwApertureRequestLocked(
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
+    BOOLEAN *LockHeld)
+{
+    BOOLEAN owner_forced = FALSE;
+    BOOLEAN display_revoked = FALSE;
+    ULONGLONG owner_deadline = 0u;
+    ULONGLONG display_deadline = 0u;
+    NTSTATUS status = AgxwApertureOperationLocked(Adapter, Args, FALSE);
+
+    for (;;) {
+        const BOOLEAN owner = AgxwApertureOwnerBusyLocked(Adapter, status);
+        const BOOLEAN display =
+            !owner && AgxwApertureDisplayHeldLocked(Adapter, status);
+        ULONGLONG now;
+        LARGE_INTEGER interval;
+
+        if ((!owner && !display) || (owner && owner_forced))
+            break;
+        now = KeQueryInterruptTime();
+        if (owner) {
+            if (owner_deadline == 0u) {
+                owner_deadline =
+                    now + (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
+                (VOID)InterlockedIncrement(&Adapter->PagingOwnerWaits);
+            }
+            if (now >= owner_deadline) {
+                /* The owner did not clear (a quarantined primary keeps its
+                 * references for the boot). Only the GPU as user may be
+                 * forced: with no kernel CPU user left (each dropped out at
+                 * the revoked mark) the adapter stops taking GPU work
+                 * (PagingPoisoned: every later submit is refused), then an
+                 * unmap revokes its leaves and flushes before completing. A
+                 * kernel CPU user still there makes the forced attempt refuse
+                 * (detail 217) before anything changes: fatal by design. */
+                if (!AgxwApertureCpuUsersRemainLocked(Adapter, Args)) {
+                    (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
+                    (VOID)InterlockedIncrement(
+                        &Adapter->PagingOwnerWaitTimeouts);
+                }
+                owner_forced = TRUE;
+                status = AgxwApertureOperationLocked(Adapter, Args, TRUE);
+                continue;
+            }
+            interval.QuadPart =
+                -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
+        } else {
+            if (!display_revoked) {
+                /* (1) no new flip takes the range; (2)-(3) the flip worker
+                 * moves scan-out off it and removes it from the display's
+                 * translation, whether or not the switch is acknowledged. */
+                AgxwDisplayRevokeApertureRangeLocked(
+                    Adapter, Args->UnmapApertureSegment.OffsetInPages,
+                    Args->UnmapApertureSegment.NumberOfPages);
+                AgxwDisplayRequestApertureRemoval(Adapter);
+                (VOID)InterlockedIncrement(&Adapter->PagingDisplayRemovals);
+                display_revoked = TRUE;
+                display_deadline =
+                    now + (ULONGLONG)AGXW_PAGING_DISPLAY_REMOVAL_WAIT_MS *
+                              10000u;
+            }
+            if (now >= display_deadline)
+                break; /* our worker did not remove it: the refusal stands */
+            interval.QuadPart = -10000; /* 1 ms */
+        }
+        AgxwPagingUnlock(Adapter);
+        *LockHeld = FALSE;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        AgxwPagingLock(Adapter);
+        *LockHeld = TRUE;
+        if (!AgxwPagingAdapterReady(Adapter)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
+        status = AgxwApertureOperationLocked(Adapter, Args, owner_forced);
+    }
+    /* (4) the unmap completed, or it stands refused; the range is the
+     * display's to take again either way. */
+    if (display_revoked)
+        AgxwDisplayEndApertureRevokeLocked(Adapter);
+    return status;
 }
 
 static BOOLEAN AgxwNormalizeDxgkPteLocked(

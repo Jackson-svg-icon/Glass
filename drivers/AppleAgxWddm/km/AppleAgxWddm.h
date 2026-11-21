@@ -3864,9 +3864,18 @@ typedef struct _AGXW_ADAPTER {
      * stops taking GPU work). */
     volatile LONG PagingOwnerWaits;
     volatile LONG PagingOwnerWaitTimeouts;
-    /* Ruling 3, appended: unmaps completed with the display's hold
-     * discarded after one frame. */
-    volatile LONG PagingDisplayHoldForced;
+    /* Ruling 3, appended: the display as a class-A user. The range an unmap
+     * revoked (no new flip may take it), the removal the flip worker is asked
+     * for and its state (0 pending, 1 switched and removed, 2 removed with
+     * the display path lost), the display path lost, and the unmaps that
+     * needed a removal. */
+    SIZE_T DisplayRevokeFirstPage;
+    SIZE_T DisplayRevokePages;
+    volatile LONG DisplayRevokeActive;
+    volatile LONG DisplayApertureRemovalRequested;
+    volatile LONG DisplayApertureRemovalState;
+    volatile LONG DisplayPathLost;
+    volatile LONG PagingDisplayRemovals;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -5307,6 +5316,16 @@ NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Al
 BOOLEAN AgxwStandardBackingCpuUserLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 VOID AgxwStandardBackingRevokeCpuUsersLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+/* Ruling 3, the display as a class-A user of aperture pages
+ * (AppleAgxWddmDisplay.c). DeviceLock held: no new flip may take pages
+ * [FirstPage, FirstPage + Pages) until the revoke ends. PASSIVE, any lock:
+ * ask the flip worker to move scan-out off the range and remove the range
+ * from the display's translation; the state is 0 while pending, 1 done with
+ * the switch acknowledged, 2 done with the display path lost. */
+VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages);
+VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter);
+LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter);
 
 BOOLEAN AgxwReferenceDisplayAllocation(
     _In_ PAGXW_ADAPTER Adapter,

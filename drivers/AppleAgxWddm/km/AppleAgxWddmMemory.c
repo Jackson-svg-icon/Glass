@@ -14728,6 +14728,12 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
             if ((source_pa[0] &
                  (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u)
                 return STATUS_DATATYPE_MISALIGNMENT;
+            /* Ruling 3 (1): while an unmap of these pages is pending, no new
+             * flip may take them. */
+            if (InterlockedCompareExchange(&Adapter->DisplayRevokeActive, 0, 0) != 0 &&
+                aperture_page < Adapter->DisplayRevokeFirstPage + Adapter->DisplayRevokePages &&
+                Adapter->DisplayRevokeFirstPage < aperture_page + NTASI_AGX_BO_SHADOW_MAX_SUBPAGES)
+                return STATUS_DEVICE_BUSY;
             reference->PhysicalAddress = source_pa[0];
             reference->Generation = found_mapping->Generation;
             reference->AperturePage = aperture_page;

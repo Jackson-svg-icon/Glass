@@ -3175,6 +3175,86 @@ static BOOLEAN AgxwDisplayParkRequeueDue(_In_ PAGXW_ADAPTER Adapter, _In_ ULONG6
                KeReadStateTimer(&Adapter->DisplayParkTimer) ? 1 : 0) != 0;
 }
 
+/* ---- Ruling 3: the display as a class-A user of aperture pages ---------- */
+
+_Use_decl_annotations_
+VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages)
+{
+    Adapter->DisplayRevokeFirstPage = FirstPage;
+    Adapter->DisplayRevokePages = Pages;
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&Adapter->DisplayRevokeActive, 1);
+}
+
+_Use_decl_annotations_
+VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter)
+{
+    (VOID)InterlockedExchange(&Adapter->DisplayRevokeActive, 0);
+}
+
+_Use_decl_annotations_
+VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter)
+{
+    (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, 0);
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 1);
+    AgxwQueueDisplayFlipWorker(Adapter);
+}
+
+_Use_decl_annotations_
+LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter)
+{
+    return InterlockedCompareExchange(&Adapter->DisplayApertureRemovalState, 0, 0);
+}
+
+/* The flip worker's pass for a pending removal (it owns the surface cache and
+ * the scan-out mappings). Every cached surface with an aperture reference in
+ * the revoked range is removed from the display's translation: unmapped from
+ * the display's DART (UnmapScanout) and its references released, which ends
+ * the ledger's hold. A surface still on screen would first be switched to a
+ * buffer the driver owns; that switch is not implemented, so removing one
+ * marks the display path lost (the panel may show a wrong frame or the
+ * display may fault; it touches nobody's memory). */
+static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    BOOLEAN lost = FALSE;
+    ULONG index;
+
+    if (InterlockedCompareExchange(&Adapter->DisplayApertureRemovalRequested, 0, 0) == 0)
+        return;
+    for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
+        PAGXW_DISPLAY_SCANOUT_SURFACE surface = &Adapter->DisplayScanoutSurfaces[index];
+        BOOLEAN in_range = FALSE;
+        uint32_t retired = 1u;
+        SIZE_T reference;
+
+        if (!surface->InUse || surface->CleanupOnly || surface->PhysicalReferences == NULL)
+            continue;
+        for (reference = 0u; reference < surface->PhysicalReferenceCount; reference++) {
+            const AGXW_DISPLAY_PHYSICAL_REFERENCE *r = &surface->PhysicalReferences[reference];
+
+            if (r->Retained != 0u && r->Fallback == AGXW_DISPLAY_REFERENCE_APERTURE &&
+                r->AperturePage < Adapter->DisplayRevokeFirstPage + Adapter->DisplayRevokePages &&
+                Adapter->DisplayRevokeFirstPage < r->AperturePage + 4u)
+                in_range = TRUE;
+        }
+        if (!in_range)
+            continue;
+        if (!NT_SUCCESS(Adapter->DisplayScanoutInterface.QuerySurfaceRetired(
+                Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
+                surface->Handle, &retired)) || retired == 0u)
+            lost = TRUE; /* on screen, and no switch to our own buffer yet */
+        (VOID)Adapter->DisplayScanoutInterface.UnmapScanout(
+            Adapter->DisplayScanoutInterface.InterfaceHeader.Context, surface->Handle);
+        AgxwDisplayReleaseSurfacePages(Adapter, surface);
+    }
+    if (lost)
+        (VOID)InterlockedExchange(&Adapter->DisplayPathLost, 1);
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, lost ? 2 : 1);
+    (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 0);
+}
+
 static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
@@ -3214,6 +3294,8 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         BOOLEAN park_gpu_write = FALSE;
         BOOLEAN live_lost = FALSE;
 
+        /* Ruling 3: an unmap waiting on the display is served first. */
+        AgxwDisplayServiceApertureRemoval(adapter);
         /* Producer S1 (I1.11): a worker that runs after a keep, a stop or a
          * Remove stops here, before the drain and anything in the DCP. */
         if (!AgxwDisplayLive(adapter)) {
@@ -3992,6 +4074,8 @@ VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
         return;
     }
     pending = AgxwDisplayHasReadyCompletion(Adapter) ||
+        InterlockedCompareExchange(
+            &Adapter->DisplayApertureRemovalRequested, 0, 0) != 0 ||
         InterlockedCompareExchange(
             &Adapter->DisplayRetirementReapRequested, 0, 0) != 0 ||
         (InterlockedCompareExchange(
