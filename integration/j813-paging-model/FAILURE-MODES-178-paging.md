@@ -60,3 +60,86 @@ How the cases read now:
 - V6 (a midway failure): it is made impossible in the kernel by a reserved mapping window. What is left is defensive: the rest is zeroed through the backing and the owner marked (p8_virtual_midway_failure).
 - V7 (the legacy backend): p8_virtual_legacy_unchanged.
 - V8 (with nobody to mark, the adapter goes dead): p8_virtual_unresolved_allocation. Its FILL writes nothing and needs no mark; its TRANSFER takes the adapter dead.
+
+## The VIRTUAL op in two phases: its table of outcomes
+
+The automated review of a5ad42e4, in the coordinator's relay:
+- "HIGH, a regression: cross-allocation writes on the legacy backend. The OWNED_PARTS check is now wrapped in `if (AgxwUsesG17Backend(Adapter) && ...)`. So on the legacy backend, a frame not fully owned no longer stops the op, which goes on to the write and copy steps."
+- "MEDIUM, fail-open: a FILL through the backing is not checked for completeness. `if (fill_done) { AgxwVirtualWriteThroughBackingLocked(...); return STATUS_SUCCESS; }` ignores whether every byte was written: an early return on revoked backing, uncovered pages, or a write failure."
+
+The coordinator's wording, as amended:
+- condition 2: "the op is done through the allocation's own live backing only when every live page of the range was written, checked; otherwise the not-done path";
+- the legacy backend: "it keeps its old refusal, every existing check included; no existing check moves inside a backend condition."
+
+The shape, verbatim: "Phase 1 moves no byte: it resolves the whole range into a per-page plan (established leaf; else the allocation's own live backing page; else not live; else cannot be resolved) and decides the outcome from the plan alone: do it all, do it through backing, write nothing, or zero-and-mark. Phase 2 only executes that plan, through a mapping that cannot fail after the first byte."
+
+The reserved window was taken (2254ec27). Each frame copy or fill maps into one of two windows reserved at adapter start, and the map allocates nothing.
+
+### Terms
+
+- Page: one 16 KiB page of the op. It is established when all of these hold:
+  - the paging process's tables give a leaf at each side's address, a write leaf for the destination and a read leaf for a transfer's source;
+  - each frame's four 4 KiB parts are mapped now, none under revocation;
+  - all four parts are mapped by live ledger entries of the op's own allocation;
+  - the allocation is not marked revoked.
+
+  Not established, by reason:
+  - no leaf: no paging process, no root, or a walk that fails;
+  - not owned: the frame is mapped now by anyone but not all by this allocation;
+  - not backed: the frame is not mapped now, it is under revocation, or the allocation is revoked.
+- Piece: one 4 KiB page of the allocation within the op's range, looked up only through that allocation's own live, non-dummy ledger entries, placed by AllocationPageOffset and never by a search for a frame. A piece is one of:
+  - live: an entry maps it now, its PFN is valid, it is not under the display's revocation, and the allocation is not revoked;
+  - not live: anything else. Its page is not the allocation's now, so no byte is written there and nothing of the allocation can leak through it. That is the correct outcome, not a gap.
+  - cannot be written: live, but the allocation does not resolve, so the frame helpers cannot write it.
+- Owner: the KmdProcess of the ledger entry's device. It is marked through AgxwProcessNoteDroppedUpdateLocked. With no owner, the adapter goes dead by the confirmed-off path (AgxwPagingGpuOffLocked). If that off cannot be confirmed, the result is detail 197, the one stop left.
+
+### The outcome is decided in phase 1, before any byte
+
+In this order:
+- R (both backends, as before): the request refused before any byte:
+  - the destination address is 0;
+  - the range runs past the allocation or overflows;
+  - the in-page offsets differ;
+  - the range runs past the scratch;
+  - for a transfer: Flags.Reserved, a bad direction, or no source;
+  - a transfer done through its leaves whose chunk writes what another chunk reads.
+
+  For an allocation that does not resolve, only the overflow and scratch bounds apply: its addresses are never walked.
+- Legacy (every check computed as on G17; only the outcome differs):
+  - the allocation does not resolve: INVALID_HANDLE;
+  - no root: INVALID_DEVICE_STATE;
+  - a page's walk fails: INVALID_ADDRESS;
+  - a page not established for any other reason: left (success, no byte);
+  - otherwise, done through the leaves, and a chunk that fails returns its status (no window there).
+- G17: zero-and-mark when the plan has a piece that cannot be written, or a transfer has a live piece on a page that is not established. Otherwise the op is done: established pages through their leaves, a FILL's live pieces through the backing with its pattern, and not-live pieces nothing.
+- G17, phase 2: a write that fails anyway (not expected with the window) is retried with zeros on the same bytes, counted, and the op ends marked.
+
+### Table
+
+| Row | Backend | Op | The plan | Outcome | Bytes written | Marked | Case |
+|---|---|---|---|---|---|---|---|
+| T1 | both | FILL | every page established | done through the leaves | the whole range, its pattern | nobody | c10b_virtual_fill_aperture |
+| T2 | both | TRANSFER | every page established, both sides | done through the leaves | the whole range, copied; a chunk onto itself skipped | nobody | c10_virtual_transfer_aperture, c10f_virtual_transfer_overlap (first half) |
+| T3 | G17 | FILL | a page not established; its pieces live | done through the backing | established pages through their leaves; live pieces through the ledger PFNs; its pattern | nobody | p8_virtual_frame_of_another_allocation, p8_virtual_no_leaf_marks_owner, c16_virtual_op_after_revoke |
+| T4 | G17 | FILL | a page not established; its pieces not live (unmapped, under revocation, revoked, past the allocation's entries) | the live part only | established pages and live pieces, its pattern; not-live pieces nothing | nobody | p8_virtual_fill_backing_unmapped, c10d_virtual_op_range_under_revocation, c10e_virtual_op_unmapped_address, p8_virtual_fill_revoked_mid_range, p8_virtual_fill_uncovered_page, p8_virtual_unresolved_allocation (FILL) |
+| T5 | G17 | TRANSFER | pages not established; none of their pieces live | the live part only | established pages copied; nothing else | nobody | c10c_virtual_op_leaves_on_mark, p8_virtual_transfer_live_part, p8_virtual_unresolved_allocation (TRANSFER) |
+| T6 | G17 | TRANSFER | a page not established with a live piece (the destination not the allocation's, or the source not readable) | zero-and-mark | every live piece of the range, zero, through the backing | the owner | p8_virtual_transfer_to_another_allocation, p8_virtual_transfer_source_unreadable |
+| T7 | G17 | FILL or TRANSFER | a live piece that cannot be written (the allocation does not resolve) | zero-and-mark | none (no live piece can be written) | the owner | p8_virtual_unresolved_live |
+| T8 | G17 | as T6 or T7 | nobody to mark | the adapter dead by the confirmed-off path | as T6 or T7 | nobody; adapter dead | p8_virtual_zero_mark_no_owner |
+| T9 | G17 | any | phase 2: a write fails through a leaf | that chunk zeroed where it can be; the rest goes on; marked | the plan's bytes, the failed chunk zero | the owner | p8_virtual_midway_failure |
+| T10 | G17 | FILL | phase 2: a write fails through the backing | that piece zeroed where it can be; the rest goes on; marked | the plan's bytes, the failed piece zero | the owner | p8_virtual_backing_write_failure |
+| T11 | both | any | R | refused before any byte (unchanged) | none | nobody | c10f_virtual_transfer_overlap (second half), p8_virtual_malformed_refused |
+| T12 | legacy | any | a page's walk fails (or no root, or the allocation does not resolve) | refused before any byte, as before | none | nobody | p8_virtual_legacy_unchanged |
+| T13 | legacy | any | a page not established, any other reason (a frame another allocation maps included) | left: success, no byte | none | nobody | p8_virtual_legacy_not_owned |
+| T14 | legacy | any | every page established; a chunk fails | its status, as before | the chunks before it | nobody | p8_virtual_legacy_chunk_failure |
+
+The counters, all G17 only, read at the end of boot (PART8-REPORT.md):
+- PagingVirtualOpsLeft: ops not done entirely through their leaves. The legacy left path counts here too, as before.
+- PagingVirtualNoLeaf, PagingVirtualNotOwned, PagingVirtualUnresolved: once per op, by reason.
+- PagingVirtualNotLive: not-live pieces.
+- PagingVirtualZeroMarked: ops that ended marked, T6 to T10.
+- PagingVirtualWriteFailures: writes that failed in phase 2.
+
+Two changes from earlier cases:
+- p8_virtual_unresolved_allocation's TRANSFER no longer takes the adapter dead. Nothing in its range is live, so by condition 1 there is nothing to leak (T5). T7 and T8 carry the off where something is live.
+- T13 replaces V7's "no frame-ownership check" on the legacy backend. The ownership check runs there too, and its outcome is the old left path.
