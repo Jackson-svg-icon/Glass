@@ -76,7 +76,7 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwTwinRead64', 'AgxwVirtualPageFrameLocked', 'AgxwVirtualApertureLeftLocked',
                       'AgxwVirtualApertureOpLocked',
                       # Part 4, step 1: detail 185 past its bound.
-                      'AgxwUpdatePageTableForcedLocked']
+                      'AgxwUpdatePageTableForcedLocked', 'AgxwRevokeFramesLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -104,7 +104,8 @@ MEMORY_OPTIONAL_FUNCTIONS = [
     ('AgxwMemoryOrphanShadowWritersLocked',
      'static VOID AgxwMemoryOrphanShadowWritersLocked(PAGXW_ADAPTER A, HANDLE H) { (void)A; (void)H; }'),
     ('AgxwMemoryDeferredReleaseLocked',
-     'static VOID AgxwMemoryDeferredReleaseLocked(PAGXW_ADAPTER A, PAGXW_ALLOCATION L) { (void)A; (void)L; }'),
+     'static VOID AgxwMemoryDeferredReleaseLocked(PAGXW_ADAPTER A, PAGXW_ALLOCATION L, BOOLEAN D)'
+     ' { (void)A; (void)L; (void)D; }'),
     ('AgxwMemoryFallbackReleaseOrDeferLocked',
      'static VOID AgxwMemoryFallbackReleaseOrDeferLocked(PAGXW_ADAPTER A, PAGXW_ALLOCATION_FALLBACK_RECORD R)'
      ' { AgxwMemoryFallbackReleaseCommittedLocked(A, R); }'),
@@ -120,7 +121,7 @@ DISPLAY_OPTIONAL_FUNCTIONS = [
     ('AgxwDisplayServiceApertureRemoval', 'static VOID AgxwDisplayServiceApertureRemoval(PAGXW_ADAPTER A)'),
 ]
 # Constants and the two ledger types copied from km/AppleAgxWddm.h.
-HEADER_DEFINES = ['AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
+HEADER_DEFINES = ['AGXW_RULE_C_DETAIL_COPY_INVALIDATED', 'AGXW_RULE_C_DETAIL_FORCED_UNPROVEN', 'AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
                   'AGXW_PAGE_TABLE_SHADOW_CAPACITY', 'AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY',
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',

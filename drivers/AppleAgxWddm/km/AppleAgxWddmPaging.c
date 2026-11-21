@@ -43,6 +43,8 @@ C_ASSERT(sizeof(struct agxw_paging_dma_token) == AGXW_PAGING_DMA_TOKEN_SIZE);
 /* The portable contract owns the complete 64-KiB Honeykrisp zero anchor.
  * Keep the VA-interlock triage census on that same span. */
 #define AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE 185u
+/* Part 4: a forced UPDATE whose cut-off could not be proved (not applied). */
+#define AGXW_PAGING_DETAIL_FORCED_CUTOFF_UNPROVEN 197u
 #define AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS \
     (AGXW_PAGING_MAX_STAGED_ENTRIES + 1u)
 
@@ -3030,33 +3032,25 @@ static BOOLEAN AgxwFramesContain(
  * names a twin, never an aperture page, and is never matched. The process of
  * every twin that lost a leaf is marked, as with a dropped update (its VA
  * space has a hole VidMm does not know about), and the leaves are counted. */
-static ULONG AgxwRevokeApertureRangeLocked(
-    PAGXW_ADAPTER Adapter, SIZE_T First, SIZE_T Count)
+/* The revoke primitive (rule A; part 4 also uses it): every valid entry of
+ * every live twin that names one of the sorted, unique 16 KiB frames
+ * Frames[0, FrameCount) is zeroed, and the process of each twin that lost
+ * one is marked (detail 27) and the event journalled under Operation. The
+ * caller flushes. Returns the entries revoked. DeviceLock held. */
+static ULONG AgxwRevokeFramesLocked(
+    PAGXW_ADAPTER Adapter, const uint64_t *Frames, ULONG FrameCount,
+    UINT Operation, uint64_t JournalVa)
 {
-    uint64_t *frames = Adapter->ApertureRevokeFrames;
     HANDLE marked[16];
     ULONG marked_count = 0u;
-    ULONG frame_count = 0u;
     ULONG revoked = 0u;
     uint64_t range_bloom = 0u;
-    SIZE_T page;
     ULONG index;
 
-    if (frames == NULL || Adapter->AperturePagePfns == NULL ||
-        Adapter->PageTableShadows == NULL)
+    if (Frames == NULL || FrameCount == 0u || Adapter->PageTableShadows == NULL)
         return 0u;
-    for (page = First; page < First + Count; page++) {
-        PFN_NUMBER pfn = Adapter->AperturePagePfns[page];
-
-        if (pfn != AGXW_APERTURE_INVALID_PFN)
-            frames[frame_count++] =
-                ((uint64_t)pfn << PAGE_SHIFT) >> NTASI_AGX_UAT_PAGE_BITS;
-    }
-    if (frame_count == 0u)
-        return 0u;
-    frame_count = AgxwFramesSortUnique(frames, frame_count);
-    for (index = 0u; index < frame_count; index++)
-        range_bloom |= AgxwFrameBloomBit(frames[index]);
+    for (index = 0u; index < FrameCount; index++)
+        range_bloom |= AgxwFrameBloomBit(Frames[index]);
     for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
         PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
         volatile LONG64 *entries;
@@ -3074,7 +3068,7 @@ static ULONG AgxwRevokeApertureRangeLocked(
             uint64_t value = (uint64_t)entries[entry];
 
             if ((value & NTASI_AGX_UAT_PTE_VALID) == 0u ||
-                !AgxwFramesContain(frames, frame_count,
+                !AgxwFramesContain(Frames, FrameCount,
                                    AgxwUatEntryFrame(value)))
                 continue;
             entries[entry] = 0;
@@ -3094,17 +3088,43 @@ static ULONG AgxwRevokeApertureRangeLocked(
         AgxwG17RenderNoteDroppedLocked(
             Adapter, shadow->OwnerProcess,
             agxw_g17_ddi_drop_where(
-                (uint32_t)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, 0u, 0u,
+                (uint32_t)Operation, 0u, 0u,
                 AGXW_RULE_A_DETAIL_REVOKED,
                 (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
                     Adapter, shadow->OwnerProcess, 0u,
-                    AGXW_RULE_A_DETAIL_REVOKED,
-                    (ULONG)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, 0u, 0u)),
+                    AGXW_RULE_A_DETAIL_REVOKED, (ULONG)Operation, 0u, 0u)),
             STATUS_SUCCESS,
-            agxw_g17_ddi_drop_detail(
-                (uint64_t)First * PAGE_SIZE, hit, 0u, 0, 0, 0),
+            agxw_g17_ddi_drop_detail(JournalVa, hit, 0u, 0, 0, 0),
             InterlockedIncrement(&Adapter->PagingDroppedUpdates));
     }
+    return revoked;
+}
+
+static ULONG AgxwRevokeApertureRangeLocked(
+    PAGXW_ADAPTER Adapter, SIZE_T First, SIZE_T Count)
+{
+    uint64_t *frames = Adapter->ApertureRevokeFrames;
+    ULONG frame_count = 0u;
+    ULONG revoked;
+    SIZE_T page;
+    ULONG index;
+
+    if (frames == NULL || Adapter->AperturePagePfns == NULL ||
+        Adapter->PageTableShadows == NULL)
+        return 0u;
+    for (page = First; page < First + Count; page++) {
+        PFN_NUMBER pfn = Adapter->AperturePagePfns[page];
+
+        if (pfn != AGXW_APERTURE_INVALID_PFN)
+            frames[frame_count++] =
+                ((uint64_t)pfn << PAGE_SHIFT) >> NTASI_AGX_UAT_PAGE_BITS;
+    }
+    if (frame_count == 0u)
+        return 0u;
+    frame_count = AgxwFramesSortUnique(frames, frame_count);
+    revoked = AgxwRevokeFramesLocked(
+        Adapter, frames, frame_count,
+        (UINT)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, (uint64_t)First * PAGE_SIZE);
     if (revoked == 0u)
         return 0u;
     KeMemoryBarrier();
@@ -5677,59 +5697,152 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
 }
 
 /* Part 4 (detail 185 past its bound; ruling 2 applied, FAILURE-MODES
- * C40-C42). The shadow-writer gate's holder is GPU work (class A) that did
- * not end within the gate's bound (Memory.c: three 5 s waits). The UPDATE
- * does not fail. In order: the adapter stops taking GPU work; the GPU is cut
- * off from the entries this update touches (every 16 KiB entry of its range
- * invalidated in the twin of the table it updates, then the translation
- * cache flushed: the synchronous TLBI-all on G17, every user ASID
- * elsewhere), so the job in flight cannot walk a half-updated table; then
- * the update is applied through the normal path with the writer check
- * waived for it alone. A job that faults afterwards is acceptable. DeviceLock
- * held. */
+ * C40-C42; the security review of f6ffe52, C48-C51). The shadow-writer
+ * gate's holder is GPU work (class A) that did not end within the gate's
+ * bound (Memory.c: three 5 s waits). In order:
+ *   1. the adapter stops taking GPU work;
+ *   2. the touched entries are cut off: every 16 KiB entry of the update's
+ *      range cleared in the twin of the table it updates, and, through the
+ *      revoke primitive, every live leaf naming a frame those entries named or
+ *      one of the forced allocation's old bindings over the range;
+ *   3. the translation cache is flushed;
+ *   4. the cut-off is proved for every touched entry: the twin found, each
+ *      entry of the range 0, no live leaf naming one of those frames, the
+ *      flush run;
+ *   5. the allocation's in-flight writers are orphaned (Memory.c), and the
+ *      update is applied through the normal path with the writer check
+ *      waived for that allocation alone.
+ * If step 4 fails the update is NOT applied: it fails (a system stop),
+ * journalled with the entry it could not clear. An update applied over
+ * entries the GPU may still walk is the worst outcome; a stop is second.
+ * A job that faults afterwards is acceptable. DeviceLock held. */
 static NTSTATUS AgxwUpdatePageTableForcedLocked(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
 {
     UINT flags = AgxwUpdateFlagsValue(&Update->Flags);
+    const uint64_t logical_page_size =
+        (flags & 0x8u) != 0u ? AGXW_WDDM_LARGE_PAGE_SIZE : AGXW_WDDM_PAGE_SIZE;
+    uint64_t *frames = Adapter->ApertureRevokeFrames;
+    const ULONG capacity = (ULONG)Adapter->AperturePageCount;
     PAGXW_PAGE_TABLE_SHADOW twin = NULL;
+    volatile LONG64 *entries = NULL;
     PHYSICAL_ADDRESS canonical;
     uint32_t destination = 0u;
     uint32_t count = 0u;
-    uint32_t index;
+    ULONG frame_count = 0u;
+    ULONG extra = 0u;
+    ULONG index;
+    LONG unproven = -1;     /* the entry not cleared; 0xfff0+: what failed */
+    BOOLEAN flushed = FALSE;
     NTSTATUS status;
 
+    /* 1. */
     (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     (VOID)InterlockedIncrement(&Adapter->PagingShadowWriterForced);
+    /* 2. */
+    canonical.QuadPart = 0;
     if (Update->PageTableLevel == 0u &&
         Update->PageTableAddress.CpuVirtual != NULL) {
         (VOID)agxw_leaf_drop_span(
             Update->StartIndex, Update->NumPageTableEntries,
             (flags & 0x8u) != 0u ? 1u : 0u, &destination, &count);
         canonical = MmGetPhysicalAddress(Update->PageTableAddress.CpuVirtual);
-        if (count != 0u && canonical.QuadPart > 0 &&
-            AgxwFindPageTableShadowByCanonicalPhysicalLocked(
-                Adapter, (uint64_t)canonical.QuadPart, Update->hProcess,
-                &twin) &&
-            twin != NULL && twin->InUse && twin->HardwareCpuAddress != NULL) {
-            volatile LONG64 *entries =
-                (volatile LONG64 *)twin->HardwareCpuAddress + destination;
+    }
+    if (count != 0u && canonical.QuadPart > 0 &&
+        AgxwFindPageTableShadowByCanonicalPhysicalLocked(
+            Adapter, (uint64_t)canonical.QuadPart, Update->hProcess, &twin) &&
+        twin != NULL && twin->InUse && twin->HardwareCpuAddress != NULL)
+        entries = (volatile LONG64 *)twin->HardwareCpuAddress + destination;
+    if (entries != NULL) {
+        for (index = 0u; index < count; index++) {
+            uint64_t value = (uint64_t)entries[index];
 
-            for (index = 0u; index < count; index++)
-                entries[index] = 0;
+            if (frames != NULL && (value & NTASI_AGX_UAT_PTE_VALID) != 0u &&
+                frame_count < capacity)
+                frames[frame_count++] = AgxwUatEntryFrame(value);
+            entries[index] = 0;
         }
     }
+    if (frames != NULL && Update->hAllocation != NULL &&
+        frame_count < capacity &&
+        NT_SUCCESS(AgxwMemoryAllocationShadowFramesLocked(
+            Adapter, Update->hAllocation,
+            (uint64_t)Update->AllocationOffsetInBytes,
+            (uint64_t)Update->NumPageTableEntries * logical_page_size,
+            frames + frame_count, capacity - frame_count, &extra)))
+        frame_count += extra;
+    if (frame_count != 0u) {
+        frame_count = AgxwFramesSortUnique(frames, frame_count);
+        (VOID)InterlockedExchangeAdd(
+            &Adapter->PagingRevokedLeaves,
+            (LONG)AgxwRevokeFramesLocked(
+                Adapter, frames, frame_count,
+                (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE,
+                (uint64_t)Update->FirstPteVirtualAddress));
+    }
+    /* 3. */
     KeMemoryBarrier();
     if (AgxwUsesG17Backend(Adapter)) {
         AgxwG17RenderNoteFlushTlb(Adapter);
+        flushed = TRUE;
     } else if (Adapter->UserUat.ops.tlbi_asid != NULL) {
         for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++)
             Adapter->UserUat.ops.tlbi_asid(
                 Adapter->UserUat.ops.context, index + 1u);
+        flushed = TRUE;
     }
-    (VOID)InterlockedExchange(&Adapter->PagingShadowWriterWaived, 1);
+    /* 4. */
+    if (entries == NULL)
+        unproven = 0xfff0;              /* no twin of the table, or no range */
+    else if (frames == NULL)
+        unproven = 0xfff1;              /* no scratch: the revoke could not run */
+    else if (!flushed)
+        unproven = 0xfff2;              /* no flush */
+    for (index = 0u; unproven < 0 && index < count; index++) {
+        if (entries[index] != 0)
+            unproven = (LONG)(destination + index);
+    }
+    for (index = 0u; unproven < 0 && frame_count != 0u &&
+                     index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+        const volatile LONG64 *live;
+        ULONG entry;
+
+        if (!shadow->InUse || shadow->HardwareCpuAddress == NULL)
+            continue;
+        live = (const volatile LONG64 *)shadow->HardwareCpuAddress;
+        for (entry = 0u;
+             entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
+            uint64_t value = (uint64_t)live[entry];
+
+            if ((value & NTASI_AGX_UAT_PTE_VALID) != 0u &&
+                AgxwFramesContain(frames, frame_count, AgxwUatEntryFrame(value))) {
+                unproven = (LONG)entry;
+                break;
+            }
+        }
+    }
+    if (unproven >= 0) {
+        (VOID)InterlockedExchange(
+            &Adapter->PagingFailureDetail,
+            (LONG)AGXW_PAGING_DETAIL_FORCED_CUTOFF_UNPROVEN);
+        AgxwG17RenderJournal(
+            Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED,
+            STATUS_INVALID_DEVICE_STATE,
+            agxw_g17_ddi_drop_where(
+                (uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel,
+                flags, AGXW_RULE_C_DETAIL_FORCED_UNPROVEN, 0u),
+            ((uint64_t)(uint32_t)unproven << 48) |
+                ((uint64_t)canonical.QuadPart & ((UINT64_C(1) << 48) - 1u)));
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    /* 5. */
+    if (Update->hAllocation != NULL)
+        AgxwMemoryOrphanShadowWritersLocked(Adapter, Update->hAllocation);
+    Adapter->PagingShadowWriterWaivedAllocation = Update->hAllocation;
     status = AgxwUpdatePageTable(Adapter, Update);
-    (VOID)InterlockedExchange(&Adapter->PagingShadowWriterWaived, 0);
+    Adapter->PagingShadowWriterWaivedAllocation = NULL;
     return status;
 }
 

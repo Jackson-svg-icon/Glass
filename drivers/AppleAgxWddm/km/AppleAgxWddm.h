@@ -255,6 +255,10 @@ typedef struct _AGXW_SUBMISSION_SHADOW_REFERENCE {
      * serialized submission acquired write ownership.  A failed terminal
      * must preserve that older content instead of clearing gpu_dirty. */
     uint8_t GpuDirtyPreexisting;
+    /* Part 4: the allocation's ShadowOrphanEpoch when this was taken; older
+     * than the allocation's, the reference is orphaned (its completion
+     * writes nothing back). */
+    uint64_t OrphanEpoch;
 } AGXW_SUBMISSION_SHADOW_REFERENCE,
     *PAGXW_SUBMISSION_SHADOW_REFERENCE;
 /* Opaque retained physical leaf for direct scanout. Callers consume only
@@ -3905,10 +3909,13 @@ typedef struct _AGXW_ADAPTER {
     /* Part 3, appended: aperture VIRTUAL_TRANSFERs and VIRTUAL_FILLs that
      * left their pages alone (AgxwVirtualApertureLeftLocked). */
     volatile LONG PagingVirtualOpsLeft;
-    /* Part 4 (detail 185 past its bound), appended: the writer check waived
-     * for the one UPDATE being forced, and the forced UPDATEs. */
-    volatile LONG PagingShadowWriterWaived;
+    /* Part 4 (detail 185 past its bound), appended: the forced UPDATEs, the
+     * shadow completions orphaned by one, and the one allocation whose
+     * old-binding writer check is waived while its forced UPDATE is applied
+     * (NULL otherwise). */
     volatile LONG PagingShadowWriterForced;
+    volatile LONG PagingShadowOrphanedCompletions;
+    HANDLE PagingShadowWriterWaivedAllocation;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4269,8 +4276,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba30 for A13's PagingRebuildInvalidatedEntries (appended, 4 bytes
  *    and the 8-byte tail padding); part 3's PagingVirtualOpsLeft takes that
  *    padding (the size stays);
- * -> 0x5ba38 for part 4's shadow-writer waiver and count (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba38u,
+ * -> 0x5ba40 for part 4's forced UPDATEs, orphaned completions and the
+ *    scoped waiver (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba40u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4875,6 +4883,16 @@ NTSTATUS AgxwMemoryPagingTransferVirtualLocked(
     uint32_t VmId,
     _In_ const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *Transfer);
 /* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
+/* Part 4 (detail 185 past its bound; the security review of f6ffe52):
+ * Memory.c's half of the forced UPDATE. The frames of Allocation's live
+ * shadow bindings over [Offset, Offset + Bytes) (the old bindings the GPU is
+ * cut off from), and the orphaning of its in-flight shadow writers (their
+ * completion writes nothing back; what the update retires is released only
+ * when the allocation's count reaches zero). DeviceLock held. */
+NTSTATUS AgxwMemoryAllocationShadowFramesLocked(
+    _In_ PAGXW_ADAPTER Adapter, _In_ HANDLE Allocation, _In_ uint64_t Offset,
+    _In_ uint64_t Bytes, _Out_ uint64_t *Frames, _In_ ULONG Capacity, _Out_ ULONG *Count);
+VOID AgxwMemoryOrphanShadowWritersLocked(_In_ PAGXW_ADAPTER Adapter, _In_ HANDLE Allocation);
 /* Part 3, the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL (Paging.c): the
  * bytes [Offset, Offset + Bytes) of one 16 KiB frame copied from another, or
  * filled with the 32-bit Pattern (byte k of the fill is Pattern's byte
@@ -5634,6 +5652,10 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 /* Part 3: an aperture VIRTUAL_TRANSFER or VIRTUAL_FILL left its pages alone
  * (the revoked mark, a range under revocation). */
 #define AGXW_RULE_C_DETAIL_VIRTUAL_LEFT 29u
+/* Part 4: COPY_PAGE_TABLE_ENTRIES wrote an entry invalid (the process is
+ * marked), and a forced UPDATE's cut-off could not be proved. */
+#define AGXW_RULE_C_DETAIL_COPY_INVALIDATED 30u
+#define AGXW_RULE_C_DETAIL_FORCED_UNPROVEN 32u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */

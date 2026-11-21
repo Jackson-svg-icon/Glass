@@ -112,6 +112,13 @@ struct _AGXW_ALLOCATION {
     ULONG OpenCount;
     volatile LONG DisplayReferenceCount;
     volatile LONG SubmissionReferenceCount;
+    /* Part 4 (detail 185 past its bound; the security review of f6ffe52):
+     * shadow references taken before this epoch belong to GPU work a forced
+     * UPDATE cut off, and their completion writes nothing back; while
+     * ShadowReleaseDeferred, records that UPDATE retired are parked (State 3)
+     * and released when SubmissionReferenceCount reaches zero. DeviceLock. */
+    uint64_t ShadowOrphanEpoch;
+    BOOLEAN ShadowReleaseDeferred;
     /* Negotiated J813 primary writers, a subset of SubmissionReferenceCount.
      * Read-only primary leases may coexist with DCP scanout readers. */
     volatile LONG PrimaryWriteReferenceCount;
@@ -191,6 +198,9 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     uint64_t LastCopyInSyncEpoch;
     volatile LONG DisplayReferenceCount;
     BOOLEAN TransactionReserve;
+    /* Part 4: retired by a forced UPDATE while GPU work still referenced its
+     * allocation: parked (State 3) until the count reaches zero. */
+    BOOLEAN ReleaseDeferred;
 } AGXW_ALLOCATION_FALLBACK_RECORD,
     *PAGXW_ALLOCATION_FALLBACK_RECORD;
 
@@ -4530,14 +4540,16 @@ static NTSTATUS AgxwLeafTransactionValidateOldBindingLocked(
     page = &record->Page;
     alias = &record->Alias;
     backing = &record->Backing;
-    /* Part 4 (detail 185, ruling 2): waived only for the one UPDATE the
-     * paging path forces once the shadow-writer gate was held past its bound,
-     * after it stopped GPU work and cut the GPU off from the entries the
-     * update touches (Paging.c, AgxwUpdatePageTableForcedLocked). */
+    /* Part 4 (detail 185, ruling 2): waived only for the allocation of the
+     * one UPDATE the paging path forces once the shadow-writer gate was held
+     * past its bound, after it stopped GPU work, proved the GPU cut off from
+     * the entries the update touches and orphaned that allocation's in-flight
+     * writers (Paging.c, AgxwUpdatePageTableForcedLocked). */
     if (InterlockedCompareExchange(
             &allocation->SubmissionReferenceCount, 0, 0) != 0 &&
-        InterlockedCompareExchange(
-            &Adapter->PagingShadowWriterWaived, 0, 0) == 0) {
+        (Adapter->PagingShadowWriterWaivedAllocation == NULL ||
+         AgxwAllocationFromDriverHandle(
+             Adapter->PagingShadowWriterWaivedAllocation, Adapter) != allocation)) {
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureDetail,
             AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE);
@@ -5325,6 +5337,18 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
             &plan->EncodedPte);
         if (!NT_SUCCESS(status))
             goto fail;
+        /* Part 4: a page whose old record is parked (its GPU work, cut off by
+         * a forced UPDATE, still holds the allocation) is not rebound until
+         * that work ends: the writer is still active. */
+        if (allocation->FallbackRecords != NULL &&
+            plan->PageIndex < allocation->ShadowPageCount &&
+            allocation->FallbackRecords[plan->PageIndex].State == 3u) {
+            (VOID)InterlockedExchange(
+                &Adapter->PagingFailureDetail,
+                AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE);
+            status = STATUS_DEVICE_BUSY;
+            goto fail;
+        }
         old_record = AgxwMemoryFallbackAtLocked(
             allocation, plan->PageIndex);
         plan->OldRecord = old_record;
@@ -5714,6 +5738,115 @@ static VOID AgxwMemoryFallbackReleaseCommittedLocked(
     (VOID)InterlockedDecrement(&Adapter->AllocationFallbackInUse);
 }
 
+/* Part 4 (the security review of f6ffe52, finding 2): a record a forced
+ * UPDATE retires while GPU work still references its allocation keeps its
+ * alias and its backing until the count reaches zero: parked (State 3, which
+ * neither FallbackAt nor the reserve scan takes), not released. Any other
+ * record is released at once, as before. DeviceLock held. */
+static VOID AgxwMemoryFallbackReleaseOrDeferLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record)
+{
+    AGXW_ALLOCATION *allocation = Record->Allocation;
+
+    if (allocation != NULL && allocation->ShadowReleaseDeferred &&
+        InterlockedCompareExchange(
+            &allocation->SubmissionReferenceCount, 0, 0) > 0) {
+        Record->ReleaseDeferred = TRUE;
+        Record->State = 3u;
+        return;
+    }
+    AgxwMemoryFallbackReleaseCommittedLocked(Adapter, Record);
+}
+
+/* The parked records of Allocation are released once its count is zero (or
+ * at its destroy): its own records and the adapter's reserve records that
+ * name it. DeviceLock held. */
+static VOID AgxwMemoryDeferredReleaseLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION Allocation, BOOLEAN AtDestroy)
+{
+    PAGXW_ALLOCATION_FALLBACK_RECORD reserve =
+        (PAGXW_ALLOCATION_FALLBACK_RECORD)Adapter->AllocationFallbackRecords;
+    SIZE_T index;
+
+    if (Allocation == NULL || !Allocation->ShadowReleaseDeferred ||
+        (!AtDestroy && InterlockedCompareExchange(
+                           &Allocation->SubmissionReferenceCount, 0, 0) > 0))
+        return;
+    for (index = 0u; Allocation->FallbackRecords != NULL &&
+                     index < Allocation->ShadowPageCount; index++) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record = &Allocation->FallbackRecords[index];
+
+        if (record->State == 3u && record->ReleaseDeferred) {
+            record->ReleaseDeferred = FALSE;
+            AgxwMemoryFallbackReleaseCommittedLocked(Adapter, record);
+        }
+    }
+    for (index = 0u; reserve != NULL &&
+                     index < Adapter->AllocationFallbackRecordCapacity; index++) {
+        if (reserve[index].State == 3u && reserve[index].ReleaseDeferred &&
+            reserve[index].Allocation == Allocation) {
+            reserve[index].ReleaseDeferred = FALSE;
+            AgxwMemoryFallbackReleaseCommittedLocked(Adapter, &reserve[index]);
+        }
+    }
+    Allocation->ShadowReleaseDeferred = FALSE;
+}
+
+/* Part 4 (finding 2): before a forced UPDATE of Allocation is applied, every
+ * in-flight shadow reference of it is orphaned (its completion writes nothing
+ * into a record, alias or backing the update replaces, or into source pages
+ * Windows may have taken back), and what the update retires is parked until
+ * the count reaches zero. This allocation only. DeviceLock held. */
+_Use_decl_annotations_
+VOID AgxwMemoryOrphanShadowWritersLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation =
+        AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+
+    if (allocation == NULL)
+        return;
+    allocation->ShadowOrphanEpoch++;
+    if (allocation->ShadowOrphanEpoch == 0u)
+        allocation->ShadowOrphanEpoch++;
+    allocation->ShadowReleaseDeferred = TRUE;
+}
+
+/* Part 4 (finding 1): the 16 KiB frames of Allocation's live shadow
+ * bindings over [Offset, Offset + Bytes): the old bindings a forced UPDATE
+ * cuts the GPU off from. DeviceLock held. */
+_Use_decl_annotations_
+NTSTATUS AgxwMemoryAllocationShadowFramesLocked(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, uint64_t Offset,
+    uint64_t Bytes, uint64_t *Frames, ULONG Capacity, ULONG *Count)
+{
+    AGXW_ALLOCATION *allocation =
+        AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    SIZE_T page;
+    SIZE_T end;
+
+    if (Count == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *Count = 0u;
+    if (allocation == NULL || Frames == NULL || Bytes == 0u ||
+        Offset > UINT64_MAX - Bytes)
+        return STATUS_INVALID_PARAMETER;
+    page = (SIZE_T)(Offset / NTASI_AGX_BO_UAT_PAGE_SIZE);
+    end = (SIZE_T)((Offset + Bytes + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
+                   NTASI_AGX_BO_UAT_PAGE_SIZE);
+    for (; page < end && page < allocation->ShadowPageCount; page++) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record =
+            AgxwMemoryFallbackAtLocked(allocation, page);
+
+        if (record == NULL || record->Page.bound == 0u ||
+            record->Backing.PhysicalPages == NULL)
+            continue;
+        if (*Count >= Capacity)
+            return STATUS_BUFFER_OVERFLOW;
+        Frames[(*Count)++] = record->Backing.PhysicalPages[0] >> NTASI_AGX_UAT_PAGE_BITS;
+    }
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 VOID AgxwCommitAllocationLeafTransactionLocked(
     PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction)
@@ -5754,7 +5887,7 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
         }
         if (plan->Action == AGXW_LEAF_TRANSACTION_DIRECT) {
             if (plan->WasBound) {
-                AgxwMemoryFallbackReleaseCommittedLocked(
+                AgxwMemoryFallbackReleaseOrDeferLocked(
                     adapter, old_record);
                 (VOID)InterlockedDecrement(
                     &adapter->AllocationShadowBoundPages);
@@ -5826,7 +5959,7 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
         AgxwMemoryShadowLookupPublishCommittedLocked(
             adapter, publish_record);
         if (plan->WasBound) {
-            AgxwMemoryFallbackReleaseCommittedLocked(
+            AgxwMemoryFallbackReleaseOrDeferLocked(
                 adapter, plan->PreparedRecord);
         }
         plan->PreparedRecord = NULL;
@@ -7799,6 +7932,7 @@ NTSTATUS AgxwReferenceAllocationShadowPhysicalForSubmissionCachedLocked(
     Reference->PageIndex = record->PageIndex;
     Reference->PhysicalAddress = record->Backing.PhysicalPages[0];
     Reference->Generation = record->Lookup.Generation;
+    Reference->OrphanEpoch = allocation->ShadowOrphanEpoch;
     RtlCopyMemory(
         Reference->SourcePa, page->source_pa,
         sizeof(Reference->SourcePa));
@@ -7822,6 +7956,8 @@ VOID AgxwDereferenceAllocationShadowForSubmissionLocked(
         (VOID)InterlockedExchange(
             &allocation->SubmissionReferenceCount, 0);
     }
+    if (AgxwAllocationValid(allocation, Adapter))
+        AgxwMemoryDeferredReleaseLocked(Adapter, allocation, FALSE);
     RtlZeroMemory(Reference, sizeof(*Reference));
 }
 
@@ -7897,6 +8033,25 @@ static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
 
     if (Reference->Finalized != 0u)
         return STATUS_SUCCESS;
+    /* Part 4 (finding 2): GPU work a forced UPDATE cut off. Its record may be
+     * replaced, its alias and source pages Windows' again: write nothing,
+     * finalize, drop the count, and release what the update parked once the
+     * count is zero. */
+    if (Reference->Allocation != NULL &&
+        AgxwAllocationValid(Reference->Allocation, Adapter) &&
+        Reference->OrphanEpoch != Reference->Allocation->ShadowOrphanEpoch) {
+        Reference->GpuWriteOwned = 0u;
+        Reference->Finalized = 1u;
+        (VOID)InterlockedIncrement(&Adapter->PagingShadowOrphanedCompletions);
+        if (InterlockedDecrement(
+                &Reference->Allocation->SubmissionReferenceCount) < 0) {
+            (VOID)InterlockedExchange(
+                &Reference->Allocation->SubmissionReferenceCount, 0);
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        AgxwMemoryDeferredReleaseLocked(Adapter, Reference->Allocation, FALSE);
+        return STATUS_SUCCESS;
+    }
     status = AgxwValidateSubmissionShadowReferenceLocked(
         Adapter, Reference, &page);
     if (!NT_SUCCESS(status))
@@ -8028,6 +8183,7 @@ static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
             &Reference->Allocation->SubmissionReferenceCount, 0);
         return STATUS_INVALID_DEVICE_STATE;
     }
+    AgxwMemoryDeferredReleaseLocked(Adapter, Reference->Allocation, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -16635,6 +16791,8 @@ static NTSTATUS AgxwRetireAllocationBackingLocked(
             AgxwMemoryFallbackReleaseCommittedLocked(adapter, record);
         }
     }
+    /* Part 4: records parked by a forced UPDATE go with their allocation. */
+    AgxwMemoryDeferredReleaseLocked(adapter, allocation, TRUE);
     AgxwAdoptUnlinkForDestroyLocked(adapter, allocation);
     AgxwDirectBindingRemoveAllocationLocked(
         adapter, (uintptr_t)allocation, allocation->CreateGeneration);

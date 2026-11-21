@@ -164,10 +164,10 @@ static void u_old_binding(void)
     busy = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
     {
         LONG detail = UA.PagingFailureDetail;
-        UA.PagingShadowWriterWaived = 1;      /* the forced UPDATE past the gate's bound */
+        UA.PagingShadowWriterWaivedAllocation = (HANDLE)&N;   /* the forced UPDATE past the gate's bound */
         UA.PagingFailureDetail = 0;
         waived = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
-        UA.PagingShadowWriterWaived = 0;
+        UA.PagingShadowWriterWaivedAllocation = NULL;
         UCHECK(busy == STATUS_DEVICE_BUSY && detail == 185 && waived == STATUS_SUCCESS,
                "the old binding's writer check refuses while GPU work references the allocation (185), and only "
                "the forced update's waiver lets it through (0x%08x detail %ld, waived 0x%08x)", busy, (long)detail,
