@@ -6,7 +6,7 @@
 #
 #   1. Source checks on main.c (the Windows part, which needs windows.h and
 #      cannot run here) and otest_core.c: rows 1, 3, 5, 6, 7, 8, 9, 12, 13,
-#      19, 20, 22 (the marker's one definition). Comments are removed first, line
+#      19, 20, 22 (the marker's one definition), 24 (the README). Comments are removed first, line
 #      numbers kept.
 #   2. otest_core_tests.c with otest_core.c, /usr/bin/cc -std=c11 -Wall
 #      -Wextra -Werror: rows 1-4, 6-11, 13-18, 21.
@@ -223,6 +223,17 @@ else
         bad 20 "main.c calls exit, _exit, _Exit, quick_exit or abort"
     else
         ok 20 "wmain() never returns; no exit family"
+    fi
+
+    # Row 24: the README holds the sheet author's three rules.
+    rd=$here/README.md
+    if [ -s "$rd" ] &&
+       grep -q '^- A missing result file is read as a crash, never as "not run"\.$' "$rd" &&
+       grep -q '^- The sheet records the exit code and the result file' "$rd" &&
+       grep -q '^- Boot 1 is judged PASS only on code 20 with one of the four reasons (removed, hung, reset, driver-internal error)' "$rd"; then
+        ok 24 "README.md: missing file = crash; record code and file; boot 1 PASS only on 20 with one of four reasons"
+    else
+        bad 24 "README.md missing or without the three rules"
     fi
 
     # Row 22: the marker's one definition.
