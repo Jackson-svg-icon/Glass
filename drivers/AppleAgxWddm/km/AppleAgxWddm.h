@@ -3956,6 +3956,13 @@ typedef struct _AGXW_ADAPTER {
      * failed, and pages of a not-established range no live entry of it maps. */
     volatile LONG PagingVirtualBackingWriteFailures;
     volatile LONG PagingVirtualBackingUncovered;
+    /* Part 8 (V6; the coordinator's condition 3), appended: two mapping
+     * windows reserved once at adapter start (source and destination) for
+     * the paging frame copy and fill, so a chunk's CPU mapping cannot fail
+     * after the first byte (MmMapLockedPagesWithReservedMapping allocates
+     * nothing). NULL when the reservation failed: the frame helpers then map
+     * as before, and the one exit handles a later failure. */
+    PVOID PagingFrameWindow[2];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4323,8 +4330,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba58 for part 6's COPY mark counters (appended);
  * -> 0x5ba60 for part 8's twin reuse counters (appended);
  * -> 0x5ba70 for part 8's VIRTUAL not-established counters (appended);
- * -> 0x5ba78 for part 8's backing-write counters (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba78u,
+ * -> 0x5ba78 for part 8's backing-write counters (appended);
+ * -> 0x5ba88 for part 8's paging frame windows (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba88u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,

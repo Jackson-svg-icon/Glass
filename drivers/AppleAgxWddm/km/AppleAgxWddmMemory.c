@@ -5090,6 +5090,22 @@ NTSTATUS AgxwInitializeAllocationFallbackPool(PAGXW_ADAPTER Adapter)
         else
             Adapter->AllocationLeafTransactionStorageSize = transaction_size;
     }
+    /* Part 8 (V6; the coordinator's condition 3): G17's paging frame copy
+     * and fill map each chunk into one of two windows reserved here, once,
+     * so the mapping of a chunk cannot fail after an op's first byte. An
+     * adapter that cannot reserve them does not start. */
+    for (ULONG window = 0u;
+         NT_SUCCESS(status) && AgxwUsesG17Backend(Adapter) &&
+         window < RTL_NUMBER_OF(Adapter->PagingFrameWindow);
+         window++) {
+        if (Adapter->PagingFrameWindow[window] != NULL)
+            continue;
+        Adapter->PagingFrameWindow[window] = MmAllocateMappingAddress(
+            (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE, /* AGXW_CDD_ALIAS_PAGE_CAPACITY pages */
+            AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
+        if (Adapter->PagingFrameWindow[window] == NULL)
+            status = STATUS_INSUFFICIENT_RESOURCES;
+    }
     if (NT_SUCCESS(status)) {
         /* These bytes are transaction-private CPU scratch, never a GPU
          * address. Nonpaged pool therefore supplies the required stability
@@ -5148,6 +5164,12 @@ VOID AgxwDestroyAllocationFallbackPool(PAGXW_ADAPTER Adapter)
         ExFreePoolWithTag(
             Adapter->AllocationLeafTransactionStaging,
             AGXW_ALLOCATION_FALLBACK_TAG);
+    }
+    for (ULONG window = 0u; window < RTL_NUMBER_OF(Adapter->PagingFrameWindow); window++) {
+        if (Adapter->PagingFrameWindow[window] != NULL)
+            MmFreeMappingAddress(Adapter->PagingFrameWindow[window],
+                                 AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
+        Adapter->PagingFrameWindow[window] = NULL;
     }
     Adapter->AllocationFallbackRecords = NULL;
     Adapter->AllocationFallbackRecordCapacity = 0u;
@@ -8695,6 +8717,8 @@ typedef struct _AGXW_CDD_MAPPED_SPAN {
     SIZE_T MappingByteCount;
     PMDL Mdl;
     BOOLEAN IoSpaceMapping;
+    /* Part 8: mapped into a window reserved at adapter start. */
+    PVOID ReservedWindow;
 } AGXW_CDD_MAPPED_SPAN, *PAGXW_CDD_MAPPED_SPAN;
 
 _Static_assert(
@@ -9525,6 +9549,8 @@ static VOID AgxwCddUnmapSpan(
                     DRIVER_VERIFIER_DETECTED_VIOLATION,
                     0x4157583au, (ULONG_PTR)Span, 0u, 0u);
             MmUnmapIoSpace(Span->Mapping, Span->MappingByteCount);
+        } else if (Span->ReservedWindow != NULL && Span->Mdl != NULL) {
+            MmUnmapReservedMapping(Span->ReservedWindow, AGXW_ALLOCATION_ALIAS_MAPPING_TAG, Span->Mdl);
         } else if (Span->Mdl != NULL) {
             MmUnmapLockedPages(Span->Mapping, Span->Mdl);
         }
@@ -10954,7 +10980,7 @@ static BOOLEAN AgxwMemoryPagingVirtualRangeIsUser(
 static NTSTATUS AgxwMapPagingDirectPhysicalSpanLocked(
     const AGXW_ALLOCATION *Allocation, uint64_t PhysicalAddress,
     SIZE_T RequestedBytes, PAGXW_CDD_ALIAS_MDL Storage,
-    PAGXW_CDD_MAPPED_SPAN Span)
+    PAGXW_CDD_MAPPED_SPAN Span, PVOID Window)
 {
     SIZE_T page_offset;
     SIZE_T page_count;
@@ -10996,10 +11022,19 @@ static NTSTATUS AgxwMapPagingDirectPhysicalSpanLocked(
         }
         pfns[index] = (PFN_NUMBER)(page_physical >> PAGE_SHIFT);
     }
-    Span->Mapping = MmMapLockedPagesSpecifyCache(
-        &Storage->Mdl, KernelMode,
-        Allocation->Plan.cached != 0u ? MmCached : MmWriteCombined,
-        NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
+    /* Part 8 (V6): a window reserved at adapter start, when given, maps
+     * without allocating. */
+    if (Window != NULL) {
+        Span->Mapping = MmMapLockedPagesWithReservedMapping(
+            Window, AGXW_ALLOCATION_ALIAS_MAPPING_TAG, &Storage->Mdl,
+            Allocation->Plan.cached != 0u ? MmCached : MmWriteCombined);
+        Span->ReservedWindow = Span->Mapping != NULL ? Window : NULL;
+    } else {
+        Span->Mapping = MmMapLockedPagesSpecifyCache(
+            &Storage->Mdl, KernelMode,
+            Allocation->Plan.cached != 0u ? MmCached : MmWriteCombined,
+            NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
+    }
     if (Span->Mapping == NULL) {
         RtlZeroMemory(Storage, sizeof(*Storage));
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -11336,7 +11371,7 @@ static NTSTATUS AgxwMemoryPagingVirtualMapSideLocked(
     } else if (Side->Kind == AGXW_PAGING_VIRTUAL_BACKING_DIRECT) {
         status = AgxwMapPagingDirectPhysicalSpanLocked(
             Allocation, Side->PhysicalAddress + PageOffset,
-            RequestedBytes, &Mapping->Storage, &Mapping->Span);
+            RequestedBytes, &Mapping->Storage, &Mapping->Span, NULL);
     } else {
         return STATUS_INVALID_DEVICE_STATE;
     }
@@ -11796,10 +11831,22 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
  * the aperture. Mapped as the local path maps a direct side
  * (AgxwMapPagingDirectPhysicalSpanLocked, the allocation's cache attribute),
  * with the same flushes. */
+/* Part 8 (V6): the window reserved at adapter start for side Side (0 the
+ * source, 1 the destination), G17 only; NULL maps as before. The frame copy
+ * and fill run only under DeviceLock held exclusive (AgxwPagingLock), and
+ * each unmaps before it returns, so a window is never mapped twice at once. */
+static PVOID AgxwMemoryPagingFrameWindow(const AGXW_ADAPTER *Adapter, ULONG Side)
+{
+    if (Adapter == NULL || Side >= RTL_NUMBER_OF(Adapter->PagingFrameWindow) ||
+        !AgxwUsesG17Backend(Adapter))
+        return NULL;
+    return Adapter->PagingFrameWindow[Side];
+}
+
 static NTSTATUS AgxwMemoryPagingFrameMapLocked(
     const AGXW_ALLOCATION *Allocation, uint64_t Physical, SIZE_T Offset,
     SIZE_T Bytes, BOOLEAN Write, PAGXW_CDD_ALIAS_MDL Storage,
-    PAGXW_CDD_MAPPED_SPAN Span)
+    PAGXW_CDD_MAPPED_SPAN Span, PVOID Window)
 {
     NTSTATUS status;
 
@@ -11809,7 +11856,7 @@ static NTSTATUS AgxwMemoryPagingFrameMapLocked(
         Bytes > NTASI_AGX_UAT_PAGE_SIZE - Offset)
         return STATUS_INVALID_PARAMETER;
     status = AgxwMapPagingDirectPhysicalSpanLocked(
-        Allocation, Physical + Offset, Bytes, Storage, Span);
+        Allocation, Physical + Offset, Bytes, Storage, Span, Window);
     if (!NT_SUCCESS(status))
         return status;
     if (Span->ByteCount < Bytes) {
@@ -11856,12 +11903,14 @@ NTSTATUS AgxwMemoryPagingFrameCopyLocked(
     RtlZeroMemory(&source_span, sizeof(source_span));
     RtlZeroMemory(&destination_span, sizeof(destination_span));
     status = AgxwMemoryPagingFrameMapLocked(
-        allocation, SourcePhysical, Offset, Bytes, FALSE, &source_storage, &source_span);
+        allocation, SourcePhysical, Offset, Bytes, FALSE, &source_storage, &source_span,
+        AgxwMemoryPagingFrameWindow(Adapter, 0u));
     if (!NT_SUCCESS(status))
         return status;
     status = AgxwMemoryPagingFrameMapLocked(
         allocation, DestinationPhysical, Offset, Bytes, TRUE,
-        &destination_storage, &destination_span);
+        &destination_storage, &destination_span,
+        AgxwMemoryPagingFrameWindow(Adapter, 1u));
     if (!NT_SUCCESS(status)) {
         AgxwMemoryPagingFrameUnmapLocked(allocation, FALSE, &source_storage, &source_span);
         return status;
@@ -11891,7 +11940,8 @@ NTSTATUS AgxwMemoryPagingFrameFillLocked(
     RtlZeroMemory(&storage, sizeof(storage));
     RtlZeroMemory(&span, sizeof(span));
     status = AgxwMemoryPagingFrameMapLocked(
-        allocation, DestinationPhysical, Offset, Bytes, TRUE, &storage, &span);
+        allocation, DestinationPhysical, Offset, Bytes, TRUE, &storage, &span,
+        AgxwMemoryPagingFrameWindow(Adapter, 1u));
     if (!NT_SUCCESS(status))
         return status;
     /* FillPattern is 32 bits (d3dkmddi.h); its bytes in order from the
