@@ -24,7 +24,7 @@ static struct {
     unsigned violations;            /* registry above PASSIVE, pushlock above APC_LEVEL */
     unsigned reg_opens, reg_flushes;
     struct { char name[64]; uint8_t data[256]; ULONG size; unsigned writes; } reg[16];
-    struct { int type; int64_t value; } report[1024];
+    struct { int type; int64_t value; int enabled; } report[1024];
     unsigned report_n;
     unsigned notifies, notify_after_stop;
     int stopped;                    /* StopDevice has returned (the case says so) */
@@ -32,6 +32,7 @@ static struct {
     LONG64 qpc;
     unsigned trace_writes;
     int synchronize_fails;          /* AgxwSynchronizeDxgkInterrupt answers busy */
+    unsigned dcp_calls;             /* any call into the display's scan-out interface or library */
 } M;
 
 /* ---------------------------------------------------------------- IRQL, locks */
@@ -169,7 +170,18 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(PAGXW_ADAPTER Adapter, PAGXW_DISP
 { (void)Adapter; (void)References; (void)ReferenceCount; }
 
 /* ---------------------------------------------------------------- the display's other halves */
-NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(PAPPLE_DISPLAY_DEVICE Device) { (void)Device; return STATUS_SUCCESS; }
+NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(PAPPLE_DISPLAY_DEVICE Device) { (void)Device; M.dcp_calls++; return STATUS_SUCCESS; }
+/* The DCP scan-out interface: every call counted (a vblank for a dropped
+ * flip must touch no device, FAILURE-MODES F29). */
+static NTSTATUS DcpCaps(PVOID c, struct apple_display_scanout_caps_v3 *o) { (void)c; (void)o; M.dcp_calls++; return STATUS_UNSUCCESSFUL; }
+static NTSTATUS DcpMap(PVOID c, const uint64_t *p, uint32_t n, uint32_t w, uint32_t h, uint32_t s, uint32_t f,
+                       APPLE_DISPLAY_SCANOUT_HANDLE *oh, uint64_t *od)
+{ (void)c; (void)p; (void)n; (void)w; (void)h; (void)s; (void)f; (void)oh; (void)od; M.dcp_calls++; return STATUS_UNSUCCESSFUL; }
+static NTSTATUS DcpPresent(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h, uint32_t *sw) { (void)c; (void)h; (void)sw; M.dcp_calls++; return STATUS_UNSUCCESSFUL; }
+static NTSTATUS DcpUnmap(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h) { (void)c; (void)h; M.dcp_calls++; return STATUS_UNSUCCESSFUL; }
+static NTSTATUS DcpRegister(PVOID c, APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK cb, PVOID cc)
+{ (void)c; (void)cb; (void)cc; M.dcp_calls++; return STATUS_SUCCESS; }
+static NTSTATUS DcpRetired(PVOID c, APPLE_DISPLAY_SCANOUT_HANDLE h, uint32_t *r) { (void)c; (void)h; if (r) *r = 1u; M.dcp_calls++; return STATUS_SUCCESS; }
 /* Static in Display.c, not under test here: the flip worker, the resync
  * worker and the park DPC are only named (work items, the DPC). */
 static VOID AgxwDisplayFlipWorker(PVOID Context) { (void)Context; }
@@ -198,6 +210,8 @@ static VOID ModelNotifyInterrupt(HANDLE device, const DXGKARGCB_NOTIFY_INTERRUPT
         M.report[M.report_n++].value = data->CrtcVsync.PhysicalAddress.QuadPart;
     } else if (data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY) {
         M.report[M.report_n].type = REPORT_MPO;
+        M.report[M.report_n].enabled = data->CrtcVsyncWithMultiPlaneOverlay.MultiPlaneOverlayVsyncInfoCount ?
+            (int)data->CrtcVsyncWithMultiPlaneOverlay.pMultiPlaneOverlayVsyncInfo[0].Enabled : -1;
         M.report[M.report_n++].value = data->CrtcVsyncWithMultiPlaneOverlay.MultiPlaneOverlayVsyncInfoCount ?
             data->CrtcVsyncWithMultiPlaneOverlay.pMultiPlaneOverlayVsyncInfo[0].PhysicalAddress.QuadPart : -1;
     } else if (data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {

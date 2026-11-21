@@ -22,10 +22,10 @@ static const char *fcase;
         if (!(cond)) ffails++;                                                  \
     } while (0)
 
-/* AgxwFlipDropsV1, as the fix writes it (17 little-endian 32-bit words). */
+/* AgxwFlipDropsV1, as the fix writes it (20 little-endian 32-bit words). */
 enum { R_MAGIC, R_VERSION, R_SIZE, R_WRITES, R_STOPPED, R_CLOSED, R_POISONED, R_NO_SLOT, R_NULL_ALLOCATION,
-       R_LAST_POISON_REASON, R_LAST_POISON_STATUS, R_LAST_REASON, R_LATCHED, R_SUPERSEDED, R_PUBLISHED, R_REPORTED,
-       R_PLANE_OFF, R_WORDS };
+       R_LAST_POISON_REASON, R_LAST_POISON_STATUS, R_LAST_REASON, R_QUEUED, R_OVERFLOW, R_REPORTED, R_UNLISTENED,
+       R_PLANE_OFF, R_CLEARED_AT_STOP, R_VSYNC_REFUSED_POISONED, R_VSYNC_REFUSED_OWED, R_WORDS };
 #define FLIP_DROP_MAGIC 0x31445046u /* 'FPD1' */
 static uint32_t rec[R_WORDS];
 static int rec_ok;
@@ -91,6 +91,14 @@ static void fbegin(const char *name)
     A->DxgkInterface.DxgkCbSynchronizeExecution = ModelSynchronize;
     A->DisplayScanoutCaps.width = 3024u;
     A->DisplayScanoutCaps.height = 1964u;
+    /* The DCP: every call is counted (a vblank for a drop touches no device). */
+    A->DisplayScanoutInterface.InterfaceHeader.Context = A;
+    A->DisplayScanoutInterface.QueryScanoutCaps = DcpCaps;
+    A->DisplayScanoutInterface.MapScanout = DcpMap;
+    A->DisplayScanoutInterface.PresentScanout = DcpPresent;
+    A->DisplayScanoutInterface.UnmapScanout = DcpUnmap;
+    A->DisplayScanoutInterface.RegisterPresentCompletion = DcpRegister;
+    A->DisplayScanoutInterface.QuerySurfaceRetired = DcpRetired;
     fstart();
 }
 
@@ -157,6 +165,35 @@ static NTSTATUS mpo3(HANDLE allocation, LONG64 address, ULONG64 present_id, BOOL
     return st;
 }
 
+/* DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay (the base revision), one
+ * full-mode plane, at DIRQL; Enabled FALSE is the base plane-off. */
+static NTSTATUS mpo_base(HANDLE allocation, LONG64 address, BOOLEAN enabled)
+{
+    DXGK_MULTIPLANE_OVERLAY_PLANE plane;
+    DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY args;
+    const RECT full = {0, 0, 3024, 1964};
+    NTSTATUS st;
+
+    memset(&plane, 0, sizeof(plane));
+    memset(&args, 0, sizeof(args));
+    plane.Enabled = enabled;
+    plane.hAllocation = allocation;
+    plane.AllocationSegment = 1;
+    plane.AllocationAddress.QuadPart = address;
+    plane.PlaneAttributes.SrcRect = full;
+    plane.PlaneAttributes.DstRect = full;
+    plane.PlaneAttributes.ClipRect = full;
+    plane.PlaneAttributes.Rotation = D3DDDI_ROTATION_IDENTITY;
+    args.VidPnSourceId = APPLE_DISPLAY_VIDPN_SOURCE_ID;
+    args.Flags.Value = 0x04u;
+    args.PlaneCount = 1;
+    args.pPlanes = &plane;
+    M.irql = HARNESS_DIRQL;
+    st = AgxwSetVidPnSourceAddressWithMultiPlaneOverlay(A, &args);
+    M.irql = PASSIVE_LEVEL;
+    return st;
+}
+
 /* One vblank: the work item the vsync timer queues (PASSIVE). */
 static void vblank(void)
 {
@@ -214,6 +251,34 @@ static void complete_slot(unsigned k)
     A->DisplayFlipCompletedGeneration = (LONG64)slot->Generation;
     AgxwDisplayReleaseFlipSlot(slot);
     if (allocation != NULL) AgxwDereferenceDisplayAllocation(A, allocation);
+}
+
+/* The completion drain for an MPO flip in slot k (Display.c, the D590's
+ * drain): the completed generation, the cookie for an enabled plane, the
+ * slot released, then the MPO state published (AgxwDisplayPublishLatchedMpoState,
+ * the real one: an MPO3 PresentId is notified at once or pended). */
+static void complete_slot_mpo(unsigned k)
+{
+    PAGXW_DISPLAY_FLIP_SLOT slot = &A->DisplayFlipSlots[k];
+    AGXW_DISPLAY_MPO_STATE state = A->DisplayMpoFlipStates[k];
+    HANDLE allocation = slot->View.Allocation;
+
+    A->DisplayFlipCompletedGeneration = (LONG64)slot->Generation;
+    if (state.Kind == AGXW_DISPLAY_MPO_NONE || state.Enabled) {
+        A->DisplayFlipDisplayedAddress = slot->PrimaryAddress.QuadPart;
+        A->DisplayFlipDisplayedAddressValid = 1;
+    }
+    AgxwDisplayReleaseFlipSlot(slot);
+    if (allocation != NULL) AgxwDereferenceDisplayAllocation(A, allocation);
+    M.irql = PASSIVE_LEVEL;
+    AgxwDisplayPublishLatchedMpoState(A, &state);
+}
+static unsigned mpo2_sequence(uint64_t *out, unsigned max)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < M.report_n && n < max; i++)
+        if (M.report[i].type == REPORT_MPO2) out[n++] = (uint64_t)M.report[i].value;
+    return n;
 }
 
 /* The stop (every StopDevice runs it), then the record as written. */
@@ -338,30 +403,36 @@ static void case_poisoned(const struct poison_setter *s)
     NTSTATUS q = stop();
     LONG want_reason = s->reason >= 0 ? s->reason : reason_before;
     FCHECK(q == STATUS_SUCCESS && rec_ok && rec[R_POISONED] == 1u && rec[R_LAST_POISON_REASON] == (uint32_t)want_reason &&
-           rec[R_LAST_POISON_STATUS] == (uint32_t)s->last && rec[R_LATCHED] == 1u &&
-           rec[R_PUBLISHED] == 1u && rec[R_REPORTED] == 1u,
-           "the stop writes AgxwFlipDropsV1: poisoned 1, the setter's reason %ld and last flip status %08x, latched, "
-           "published and reported 1 (record %s, poisoned %u reason %u status %08x)", (long)want_reason,
+           rec[R_LAST_POISON_STATUS] == (uint32_t)s->last && rec[R_QUEUED] == 1u && rec[R_REPORTED] == 1u,
+           "the stop writes AgxwFlipDropsV1: poisoned 1, the setter's reason %ld and last flip status %08x, queued "
+           "and reported 1 (record %s, poisoned %u reason %u status %08x)", (long)want_reason,
            (unsigned)s->last, rec_ok ? "present" : "absent", rec[R_POISONED], rec[R_LAST_POISON_REASON],
            rec[R_LAST_POISON_STATUS]);
 }
 
+/* F16, F23 and interleaving (b): AgxwQueueDisplayFlipWorker refuses to queue
+ * the worker while poisoned, so after the poison only a pass already in
+ * flight (DisplayFlipWorkQueued) can still complete an older flip; a present
+ * still pending without one never completes. */
 static void case_poisoned_stuck(void)
 {
     fbegin("f4_poisoned_older_flips_stuck");
     NTSTATUS a0 = flip(falloc(0), faddr(0), 0x04u), a1 = flip(falloc(1), faddr(1), 0x04u);
     poison(&setters[1]);
+    A->DisplayFlipWorkQueued = 1;       /* a worker pass already past its poison check */
     A->DisplayPendingPresent.InUse = 1; /* a present DCP has not completed yet */
     NTSTATUS st = flip(falloc(2), faddr(2), 0x04u);
     vblanks(3);
     FCHECK(a0 == STATUS_SUCCESS && a1 == STATUS_SUCCESS && st == STATUS_SUCCESS && FA[2].refs == 0 && M.notifies == 0u,
-           "two flips queued, then poisoned, a present pending: the third flip returns success, holds nothing, and "
-           "no vblank reports anything while DCP may still complete the older present (%u notifications)", M.notifies);
-    A->DisplayPendingPresent.InUse = 0;
+           "two flips queued, then poisoned, a worker pass in flight: the third flip returns success, holds "
+           "nothing, and no vblank reports anything while that pass may still complete an older flip (%u)",
+           M.notifies);
+    A->DisplayFlipWorkQueued = 0;       /* the pass ended; no later pass can start while poisoned */
     vblank();
     FCHECK(reports(REPORT_LEGACY, faddr(2)) == 1u,
-           "once nothing older can still complete (the poisoned worker never consumes the two queued flips), the "
-           "next vblank reports the drop's address; dxgkrnl's retirement is cumulative, so the two go with it");
+           "once no pass is in flight nothing older can complete (the pending present has no worker left to drain "
+           "it), and the next vblank reports the drop's address; dxgkrnl's retirement by the newest address takes "
+           "the two queued flips with it");
     FCHECK(busy_slots() == 2u && FA[0].refs == 1 && FA[1].refs == 1,
            "the two queued flips keep their slots and references until the stop");
     NTSTATUS q = stop();
@@ -406,13 +477,15 @@ static void case_no_slot(void)
            "the queue drains in order, then the drop's address is reported, after the queued flips' and never "
            "followed by an older one (first at report %d; the seventh flip's at %d)", drop, seventh);
     NTSTATUS q = stop();
-    FCHECK(q == STATUS_SUCCESS && refs_total() == 0 && rec_ok && rec[R_NO_SLOT] == 1u && rec[R_PUBLISHED] == 1u &&
-           rec[R_REPORTED] == 1u, "the record holds the drop under no slot, published and reported");
+    FCHECK(q == STATUS_SUCCESS && refs_total() == 0 && rec_ok && rec[R_NO_SLOT] == 1u && rec[R_QUEUED] == 1u &&
+           rec[R_REPORTED] == 1u, "the record holds the drop under no slot, queued and reported");
 }
 
+/* Point 3 (a), legacy: a newer accepted flip does not erase an older owed
+ * one; the owed cookies retire in order. */
 static void case_superseded(void)
 {
-    fbegin("f6_newer_flip_supersedes_the_drop");
+    fbegin("f6_newer_flip_does_not_erase_the_drop");
     for (unsigned k = 0; k < AGXW_DISPLAY_FLIP_SLOT_COUNT; k++)
         (void)flip(falloc(k), faddr(k), 0x04u);
     NTSTATUS d = flip(falloc(8), faddr(8), 0x04u);
@@ -427,12 +500,15 @@ static void case_superseded(void)
     }
     complete_slot(0); /* the newer flip, last in */
     vblanks(3);
-    FCHECK(reports(REPORT_LEGACY, faddr(8)) == 0u && M.report[M.report_n - 1].value == faddr(9),
-           "the newer flip supersedes the drop: its completion retires it, and the drop's older address is never "
-           "reported after it");
+    int seventh = first_report(REPORT_LEGACY, faddr(7)), drop = first_report(REPORT_LEGACY, faddr(8)),
+        newer = first_report(REPORT_LEGACY, faddr(9));
+    FCHECK(drop >= 0 && reports(REPORT_LEGACY, faddr(8)) >= 1u && seventh < drop && newer > drop &&
+           M.report[M.report_n - 1].value == faddr(9),
+           "the drop is reported after the older flips and before the newer flip, which is reported last (reports "
+           "%d, %d, %d)", seventh, drop, newer);
     NTSTATUS q = stop();
-    FCHECK(q == STATUS_SUCCESS && rec_ok && rec[R_NO_SLOT] == 1u && rec[R_SUPERSEDED] == 1u && rec[R_PUBLISHED] == 0u,
-           "the record counts the drop and its supersession, nothing published");
+    FCHECK(q == STATUS_SUCCESS && rec_ok && rec[R_NO_SLOT] == 1u && rec[R_QUEUED] == 1u && rec[R_REPORTED] == 1u,
+           "the record counts the drop queued and reported");
 }
 
 static void case_null_allocation(void)
@@ -457,8 +533,8 @@ static void case_null_allocation(void)
            "nothing is latched: every vblank keeps reporting the last real cookie, never 0 and never the NULL "
            "call's address");
     NTSTATUS q = stop();
-    FCHECK(q == STATUS_SUCCESS && rec_ok && rec[R_NULL_ALLOCATION] == 2u && rec[R_LATCHED] == 0u,
-           "the record counts the two NULL calls (not the refused one), nothing latched");
+    FCHECK(q == STATUS_SUCCESS && rec_ok && rec[R_NULL_ALLOCATION] == 2u && rec[R_QUEUED] == 0u,
+           "the record counts the two NULL calls (not the refused one), nothing queued");
 }
 
 static void case_refusals_kept(void)
@@ -600,6 +676,178 @@ static void case_warm_restart(void)
            "still reported (status %08x, %u reports)", (unsigned)st, reports(REPORT_LEGACY, faddr(1)));
 }
 
+/* Point 1 (a): the vsync a poisoned adapter runs for a dropped flip touches
+ * no device: no call into the DCP's scan-out interface or library, no flip
+ * worker; only the notification to dxgkrnl. */
+static void case_no_device(void)
+{
+    fbegin("f14_poisoned_vsync_touches_no_device");
+    poison(&setters[1]);
+    NTSTATUS s1 = flip(falloc(0), faddr(0), 0x04u);
+    NTSTATUS s2 = mpo3(falloc(1), faddr(1), 0xA1u, TRUE, 0u);
+    NTSTATUS s3 = mpo3(NULL, 0, 0xA2u, FALSE, 0u);
+    vblanks(6);
+    FCHECK(s1 == STATUS_SUCCESS && s2 == STATUS_SUCCESS && s3 == STATUS_SUCCESS && M.dcp_calls == 0u &&
+           M.service_requests == 0u && M.notifies == 3u && reports(REPORT_LEGACY, faddr(0)) == 1u &&
+           reports(REPORT_MPO2, 0xA1) == 1u && reports(REPORT_MPO2, 0xA2) == 1u,
+           "three drops while poisoned (a flip, an MPO3 flip, an MPO3 plane-off): six vblanks make exactly three "
+           "notifications, one per drop, and no call into the display (%u notifications, %u DCP calls)",
+           M.notifies, M.dcp_calls);
+}
+
+/* Point 1 (b): only while a completion is owed and dxgkrnl has vsync enabled. */
+static void case_only_when_owed(void)
+{
+    fbegin("f15_poisoned_vsync_only_when_owed_and_enabled");
+    poison(&setters[1]);
+    vblanks(3);
+    unsigned none_owed = M.notifies;
+    A->DisplayVsyncEnabled = 0; /* dxgkrnl turned vsync off */
+    (void)flip(falloc(0), faddr(0), 0x04u);
+    vblanks(3);
+    unsigned disabled = M.notifies;
+    A->DisplayVsyncEnabled = 1;
+    vblanks(4);
+    FCHECK(none_owed == 0u && disabled == 0u && M.notifies == 1u && reports(REPORT_LEGACY, faddr(0)) == 1u,
+           "poisoned: no vblank goes out with nothing owed (%u) or with vsync off (%u); once dxgkrnl enables vsync "
+           "the owed completion goes out once and nothing after (%u)", none_owed, disabled, M.notifies);
+}
+
+/* Points 1 (c) and 3 (a): each owed completion reported once, in order; no
+ * PresentId left unreported. */
+static void case_each_once(void)
+{
+    fbegin("f16_each_owed_completion_once_in_order");
+    poison(&setters[1]);
+    (void)mpo3(falloc(0), faddr(0), 0x81u, TRUE, 0u);
+    (void)mpo3(falloc(1), faddr(1), 0x82u, TRUE, 0u);
+    (void)flip(falloc(2), faddr(2), 0x04u);
+    vblanks(8);
+    uint64_t seq[8];
+    unsigned n = mpo2_sequence(seq, 8);
+    FCHECK(n == 2u && seq[0] == 0x81u && seq[1] == 0x82u && reports(REPORT_LEGACY, faddr(2)) == 1u &&
+           M.notifies == 3u,
+           "three drops before any vblank: PresentIds 0x81 then 0x82, each once, then the flip's address once, "
+           "then nothing (%u PresentIds, %u notifications)", n, M.notifies);
+    NTSTATUS q = stop();
+    FCHECK(q == STATUS_SUCCESS && rec_ok && rec[R_QUEUED] == 3u && rec[R_REPORTED] == 3u && rec[R_OVERFLOW] == 0u,
+           "the record: three queued, three reported, no overflow");
+}
+
+/* Point 1 (d): nothing is reported after our stop: the owed completions are
+ * cleared at the stop and at RemoveDevice. */
+static void case_cleared_at_stop(void)
+{
+    fbegin("f17_owed_completions_cleared_at_stop_and_remove");
+    poison(&setters[1]);
+    (void)flip(falloc(0), faddr(0), 0x04u);           /* owed; no vblank before the stop */
+    NTSTATUS q = stop();
+    uint32_t cleared = rec[R_CLEARED_AT_STOP];
+    /* The adapter's state as a warm start leaves it, without its reset. */
+    A->DisplayFlipPoisoned = 0;
+    A->DisplayFlipPublicationGate = 0;
+    A->DisplayVsyncEnabled = 1;
+    A->DisplayVsyncLegacyEnabled = 1;
+    vblanks(3);
+    FCHECK(q == STATUS_SUCCESS && rec_ok && cleared == 1u && reports(REPORT_LEGACY, faddr(0)) == 0u,
+           "the stop clears the owed completion (cleared %u): nothing reports it afterwards", cleared);
+    M.irql = PASSIVE_LEVEL;
+    (void)AgxwQuiesceDisplayFlip(A);
+    NTSTATUS s = flip(falloc(1), faddr(1), 0x04u);    /* after the stop: publication closed */
+    AgxwFinalizeDisplayFlip(A);
+    read_record();
+    vblanks(3);
+    FCHECK(s == STATUS_SUCCESS && rec_ok && rec[R_CLEARED_AT_STOP] == 2u && reports(REPORT_LEGACY, faddr(1)) == 0u,
+           "a drop after the stop is cleared at RemoveDevice (cleared %u) and never reported",
+           rec[R_CLEARED_AT_STOP]);
+}
+
+/* Point 2: DxgkDdiControlInterrupt keeps refusing the vsync enable while
+ * poisoned (boots 164-166 behaviour); the refusal is counted, and whether a
+ * completion was owed then. */
+static void case_vsync_enable_refused(void)
+{
+    fbegin("f18_vsync_enable_refused_while_poisoned_counted");
+    poison(&setters[1]);
+    (void)flip(falloc(0), faddr(0), 0x04u);
+    M.irql = DISPATCH_LEVEL;
+    NTSTATUS e1 = AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE);
+    M.irql = PASSIVE_LEVEL;
+    vblank();                                          /* the owed completion goes out */
+    M.irql = DISPATCH_LEVEL;
+    NTSTATUS e2 = AgxwControlDisplayVsync(A, DXGK_INTERRUPT_CRTC_VSYNC, TRUE);
+    M.irql = PASSIVE_LEVEL;
+    NTSTATUS q = stop();
+    FCHECK(e1 == STATUS_DEVICE_NOT_READY && e2 == STATUS_DEVICE_NOT_READY && q == STATUS_SUCCESS && rec_ok &&
+           rec[R_VSYNC_REFUSED_POISONED] == 2u && rec[R_VSYNC_REFUSED_OWED] == 1u,
+           "the enable is still refused (%08x %08x); the record counts two refusals while poisoned, one with a "
+           "completion owed (%u, %u)", (unsigned)e1, (unsigned)e2, rec[R_VSYNC_REFUSED_POISONED],
+           rec[R_VSYNC_REFUSED_OWED]);
+}
+
+/* Point 3 (a), MPO3: a newer accepted flip does not erase an older owed
+ * PresentId, and a newer completion waits behind it. */
+static void case_mpo3_order(void)
+{
+    fbegin("f19_mpo3_in_order_newer_does_not_erase");
+    NTSTATUS a = mpo3(falloc(0), faddr(0), 0x90u, TRUE, 0u);
+    A->DisplayFlipPublicationGate |= AGXW_DISPLAY_PUBLICATION_CLOSED; /* a child-D0 transition's brief close */
+    NTSTATUS d = mpo3(falloc(1), faddr(1), 0x91u, TRUE, 0u);
+    A->DisplayFlipPublicationGate &= ~AGXW_DISPLAY_PUBLICATION_CLOSED;
+    NTSTATUS f = mpo3(falloc(2), faddr(2), 0x92u, TRUE, 0u);
+    complete_slot_mpo(0);  /* 0x90 */
+    complete_slot_mpo(1);  /* 0x92, newer than the drop */
+    vblanks(4);
+    uint64_t seq[8];
+    unsigned n = mpo2_sequence(seq, 8);
+    FCHECK(a == STATUS_SUCCESS && d == STATUS_SUCCESS && f == STATUS_SUCCESS && n == 3u && seq[0] == 0x90u &&
+           seq[1] == 0x91u && seq[2] == 0x92u,
+           "PresentIds go out 0x90, 0x91 (the drop), 0x92, each once (%u reported: %llx %llx %llx)", n,
+           (unsigned long long)(n > 0 ? seq[0] : 0), (unsigned long long)(n > 1 ? seq[1] : 0),
+           (unsigned long long)(n > 2 ? seq[2] : 0));
+}
+
+/* Point 3 (b), the base revision: a dropped plane-off is reported as disabled
+ * at the next vsync, and the resync capture of its primary is released. */
+static void case_base_plane_off(void)
+{
+    fbegin("f20_base_plane_off_reported_disabled");
+    A->DisplayVsyncLegacyEnabled = 0;
+    A->DisplayVsyncMpo2Enabled = 0;
+    A->DisplayVsyncMpoEnabled = 1;     /* dxgkrnl enabled CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY only */
+    NTSTATUS a = mpo_base(falloc(0), faddr(0), TRUE);
+    complete_slot_mpo(0);
+    vblank();
+    int shown = M.report_n == 1u && M.report[0].type == REPORT_MPO && M.report[0].enabled == 1 &&
+                M.report[0].value == faddr(0);
+    poison(&setters[1]);
+    NTSTATUS off = mpo_base(NULL, 0, FALSE);
+    unsigned mark = M.report_n;
+    vblank();
+    FCHECK(a == STATUS_SUCCESS && shown && off == STATUS_SUCCESS && M.report_n == mark + 1u &&
+           M.report[mark].type == REPORT_MPO && M.report[mark].enabled == 0 && !A->DisplayActiveMpoState.Enabled &&
+           A->DisplayResyncAllocation == NULL,
+           "the base plane on screen, then poisoned: its dropped plane-off is reported disabled at the next vsync, "
+           "and the resync no longer names its primary (status %08x, %u reports)", (unsigned)off, M.report_n - mark);
+}
+
+/* Point 3 (b), MPO3: the dropped plane-off's PresentId goes out, the plane is
+ * published disabled and the resync released. */
+static void case_mpo3_plane_off(void)
+{
+    fbegin("f21_mpo3_plane_off_reported_disabled");
+    NTSTATUS a = mpo3(falloc(0), faddr(0), 0x94u, TRUE, 0u);
+    complete_slot_mpo(0);
+    poison(&setters[1]);
+    NTSTATUS off = mpo3(NULL, 0, 0x95u, FALSE, 0u);
+    vblank();
+    FCHECK(a == STATUS_SUCCESS && off == STATUS_SUCCESS && reports(REPORT_MPO2, 0x94) == 1u &&
+           reports(REPORT_MPO2, 0x95) == 1u && A->DisplayActiveMpoState.Kind == AGXW_DISPLAY_MPO3 &&
+           !A->DisplayActiveMpoState.Enabled && A->DisplayResyncAllocation == NULL,
+           "the MPO3 plane on screen, then poisoned: its dropped plane-off goes out (PresentId 0x95), the plane is "
+           "published disabled and the resync released");
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -618,6 +866,14 @@ int main(void)
     case_evidence();
     case_epoch();
     case_warm_restart();
+    case_no_device();
+    case_only_when_owed();
+    case_each_once();
+    case_cleared_at_stop();
+    case_vsync_enable_refused();
+    case_mpo3_order();
+    case_base_plane_off();
+    case_mpo3_plane_off();
     printf("FLIPS END failures=%u\n", ffails);
     return 0;
 }

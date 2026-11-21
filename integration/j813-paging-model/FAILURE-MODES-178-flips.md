@@ -102,6 +102,38 @@ The DDI entry points are:
 - F24. MPO3's one completion slot is overwritten. A drop must not replace a pending PresentId.
 - F25. A drop during the stop is reported after the stop. Vsync is off then, and the latch must stay unpublished until it is cleared at the next start.
 
+## The coordinator's follow-ups (added 2026-11-21 14:40 EST, before their cases)
+
+Path: the J813's caps (SupportMultiPlaneOverlay TRUE, MaxQueuedMultiPlaneOverlayFlipVSync 1, MaxQueuedFlipOnVSync 3) and its DDI table (the legacy DDI, the base MPO pair and MPO3 all registered, no gate) make every entry reachable. Boots 164-166's records do not name the DDI that was called, so the items close on every path.
+
+- F29. Point 1 (a): the vsync a poisoned adapter runs for a dropped flip touches a device, a DCP message or a register, or it queues the flip worker. Wanted: only DxgkCbNotifyInterrupt and its DPC. Case f14.
+- F30. Point 1 (b): it runs with nothing owed, or while dxgkrnl has vsync disabled. Case f15.
+- F31. Point 1 (c): an owed completion is reported twice, or lost. One way to lose it is a newer drop overwriting the one latch, for example two MPO3 drops before a vblank. Wanted: a queue, reported in order, each entry removed once a notification carrying it reached dxgkrnl. Case f16.
+- F32. Point 1 (d): an owed completion is reported after our stop has returned. Wanted:
+  - the queue cleared at the end of the quiesce and at RemoveDevice;
+  - drops while the display is stopped not queued.
+
+  Case f17.
+- F33. Point 2: a vsync enable that DxgkDdiControlInterrupt refuses while poisoned leaves no trace, and neither does whether a completion was owed at that moment. Wanted: two counts in AgxwFlipDropsV1. Case f18.
+- F34. Point 3 (a): two failures.
+  - A newer accepted flip of either kind erases an older owed completion, as e415f997's supersession did.
+  - A newer completion reaches dxgkrnl before an older owed one: AgxwDisplayPublishLatchedMpoState notifies an MPO3 PresentId at once.
+
+  Wanted:
+  - an owed completion keeps its place: its position is the generation of the newest accepted flip when it was dropped;
+  - a newer MPO3 completion is pended behind it;
+  - an older pending MPO3 completion is reported first.
+
+  Cases f6 and f19.
+- F35. Point 3 (b): a dropped plane-off is never reported as disabled.
+  - Base: the type-7 payload keeps the plane enabled.
+  - MPO3: the active plane state stays enabled, and the resync capture keeps naming the retired primary.
+
+  Cases f20 and f21.
+- F36. Interleaving (b), refined. Under the poison, a worker pass already past its poison check can still complete an older flip. A present still pending with no pass in flight never completes, because AgxwQueueDisplayFlipWorker refuses to queue the worker while poisoned. Wanted: wait while DisplayFlipWorkQueued is set, not for a pending present. Case f4.
+- F37. The drain, on the worker thread, races the vsync worker: a drop's cookie applied as the effective scan address after its report overwrites a newer completion's cookie. Wanted: the cookie applied only by a compare-exchange against the address read before the completed generation. (desk)
+- F38. The queue overflows. By the caps at most four completions can be owed (three legacy, one MPO). Wanted: an overflow counted, and the newest not queued.
+
 ## Kernel constraints
 
 - F26. The DDI's drop path uses something that is not DIRQL-safe: a spin lock, a pushlock, the registry, an allocation, a journal call. AgxwG17RenderJournal takes a spin lock and is "any IRQL <= DISPATCH". The drop path may use interlocked operations only.
