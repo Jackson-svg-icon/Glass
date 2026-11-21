@@ -71,6 +71,11 @@ else
     echo "aurora-umd: clang not found; skipping sanitizer pass"
 fi
 
+# The CreateDevice gate's decision and its shared admit tail
+# (compat/tritonFdGate.c), plus source checks of its Win32 part; strict
+# build, then ASan/UBSan. Rows of compat/FAILURE-MODES-test-admission.md.
+sh "$here/run-fdgate-tests.sh"
+
 # The generated device-function table is part of the source contract, so its
 # freshness is checked here too when a WDK is present -- a stale table would
 # otherwise only be caught by build-macos.sh.
