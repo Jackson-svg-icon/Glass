@@ -301,6 +301,11 @@ struct _AGXW_ADAPTER {
     /* the reserve diagnostics */
     volatile LONG PageTableTwinProcessHighWater, PageTableTwinExhaustionProcessTwins;
     LONG64 PageTableTwinProcessHighWaterPid, PageTableTwinExhaustionPid, PageTableTwinExhaustionOrdinal;
+    /* A13: entries a twin built from VidMm's page got invalid */
+    volatile LONG PagingRebuildInvalidatedEntries;
+    /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
+    SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
+    volatile LONG DisplayRevokeActive;
 };
 
 /* What the paging code calls in other kernel files: model.c (the stand-in). */

@@ -1986,6 +1986,132 @@ static void b_reserve_diagnostics(void)
           (unsigned long)model.twin_journal_in_use, TWIN_EVIDENCE_PENDING());
 }
 
+
+/* ---- A13: a twin built from VidMm's page (first sight, restore) -------- */
+
+#ifndef AGXW_RULE_A_DETAIL_REBUILD
+#define AGXW_RULE_A_DETAIL_REBUILD 28u
+#endif
+
+/* B's leaf table with X at entry 0 and Y at entry 1, then VidMm's restore of
+ * it at another page (a copy of VidMm's page) and a non-initial UPDATE of
+ * entry 2 there (Z's pages): the new twin is built from VidMm's page. */
+static PAGXW_PAGE_TABLE_SHADOW a13_restore(HANDLE x, HANDLE y, HANDLE z, BOOLEAN unmap_x, NTSTATUS *s, uint64_t *pre0,
+                                           uint64_t *pre1)
+{
+    PAGXW_PAGE_TABLE_SHADOW t;
+
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    s[2] = vidmm_map(&dev, z, 20200, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[3], &s[4]);
+    u_ptes_aperture(20100);
+    s[5] = vidmm_update(0, 0x0u, 4u, 4u, U_LEAF_VA + 4u * 4096u, y, &proc, vidmm_table_page, 0);
+    s[6] = unmap_x ? vidmm_unmap(&dev, x, 20000, 4) : STATUS_SUCCESS;   /* no invalidating UPDATE first */
+    memcpy(vidmm_table_page2, vidmm_table_page, sizeof(vidmm_table_page2));   /* VidMm's restore */
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    *pre0 = page_get(vidmm_table_page2, 0);
+    *pre1 = page_get(vidmm_table_page2, 1);
+    u_ptes_aperture(20200);
+    s[7] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 8u * 4096u, z, &proc, vidmm_table_page2, 0);
+    (void)t;
+    return twin_of(U_ROOT_PA, &proc);
+}
+
+static int all_success(const NTSTATUS *s, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++)
+        if (s[i] != STATUS_SUCCESS) return 0;
+    return 1;
+}
+
+static void a_rebuild(void)
+{
+    NTSTATUS s[8];
+    PAGXW_PAGE_TABLE_SHADOW nt, lt, rt, dt;
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, z = (HANDLE)0x1303;
+    uint64_t pre0 = 0, pre1 = 0;
+    ULONG d = 0;
+    LONG m;
+
+    begin("A", "a13_revoked_leaf_not_rebuilt");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    model_add_allocation(z);
+    nt = a13_restore(x, y, z, TRUE, s, &pre0, &pre1);
+    m = process_marks(&d);
+    CHECK(all_success(s, 8) && leaf_names(pre0, (uintptr_t)x, 0) && nt != NULL && twin_get(nt, 0) == 0u &&
+          leaf_names(twin_get(nt, 1), (uintptr_t)y, 0) && leaf_names(twin_get(nt, 2), (uintptr_t)z, 0),
+          "after revoke, evict, restore and rebuild, no leaf of the unmapped range is valid in the new twin; the "
+          "neighbour's leaf and the new one are (VidMm's restored copy named X: %d; entries 0x%llx 0x%llx 0x%llx)",
+          leaf_names(pre0, (uintptr_t)x, 0), nt ? (unsigned long long)twin_get(nt, 0) : 0ull,
+          nt ? (unsigned long long)twin_get(nt, 1) : 0ull, nt ? (unsigned long long)twin_get(nt, 2) : 0ull);
+    CHECK(A.PagingRebuildInvalidatedEntries == 1 && m == 2 && page_get(vidmm_table_page2, 0) == 0u &&
+          page_get(vidmm_table_page2, 1) == pre1,
+          "the entry is counted, B is marked again (the revoke, then the rebuild), and VidMm's copy now says what "
+          "the twin says (counted %ld, marks %ld, copy 0x%llx)", (long)A.PagingRebuildInvalidatedEntries, (long)m,
+          (unsigned long long)page_get(vidmm_table_page2, 0));
+
+    begin("A", "a13b_rebuild_under_revocation");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    model_add_allocation(z);
+    /* An unmap of Y's range is waiting on the display: Y's pages are under revocation. */
+    A.DisplayRevokeFirstPage = 20100;
+    A.DisplayRevokePages = 4;
+    A.DisplayRevokeActive = 1;
+    nt = a13_restore(x, y, z, FALSE, s, &pre0, &pre1);
+    CHECK(all_success(s, 8) && leaf_names(pre1, (uintptr_t)y, 0) && nt != NULL &&
+          leaf_names(twin_get(nt, 0), (uintptr_t)x, 0) && twin_get(nt, 1) == 0u &&
+          A.PagingRebuildInvalidatedEntries == 1,
+          "a twin built while a range is under revocation gets no leaf of it; a mapped neighbour's stays (entries "
+          "0x%llx 0x%llx, counted %ld)", nt ? (unsigned long long)twin_get(nt, 0) : 0ull,
+          nt ? (unsigned long long)twin_get(nt, 1) : 0ull, (long)A.PagingRebuildInvalidatedEntries);
+
+    begin("B", "a13c_rebuilt_directory_resolved");
+    A.ProcessList = &proc;
+    two_processes();
+    proc.NumPasid = 1u;
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    memset(vidmm_table_page2, 0, sizeof(vidmm_table_page2));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[0] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);        /* B's leaf */
+    s[1] = vidmm_update(2, 0x3u, 0, agxw_page_table_entry_count(2u), 0, NULL, &procA, vidmm_table_page2, 0);
+    lt = twin_of(U_LEAF_PA, &proc);
+    rt = twin_of(U_ROOT_PA, &procA);
+    /* B's directory as VidMm restores it: a pointer to B's leaf twin, one to
+     * A's root twin, one to a page that is no twin. */
+    memset(vidmm_table_page3, 0, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    if (lt != NULL && rt != NULL) {
+        uint64_t e0 = (uint64_t)lt->HardwarePhysicalAddress.QuadPart | 0x3u;
+        uint64_t e1 = (uint64_t)rt->HardwarePhysicalAddress.QuadPart | 0x3u;
+        uint64_t e2 = UINT64_C(0x7ff00000) | 0x3u;
+        memcpy(vidmm_table_page3 + 0 * 8, &e0, 8);
+        memcpy(vidmm_table_page3 + 1 * 8, &e1, 8);
+        memcpy(vidmm_table_page3 + 2 * 8, &e2, 8);
+    }
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[2] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, vidmm_table_page3, 0);   /* entry 3, invalid */
+    dt = twin_of(U_DIR_PA, &proc);
+    m = process_marks(&d);
+    CHECK(s[0] == 0 && s[1] == 0 && s[2] == 0 && lt != NULL && rt != NULL && dt != NULL &&
+          table_entry_names(twin_get(dt, 0), (uint64_t)lt->HardwarePhysicalAddress.QuadPart) &&
+          twin_get(dt, 1) == 0u && twin_get(dt, 2) == 0u && A.PagingRebuildInvalidatedEntries == 2 && m == 1 &&
+          d == AGXW_RULE_A_DETAIL_REBUILD,
+          "a directory built from VidMm's page keeps the pointer to B's own table and gets neither A's root nor a "
+          "page that is no twin; both counted, B marked (entries 0x%llx 0x%llx 0x%llx, counted %ld, marks %ld "
+          "detail %lu)", dt ? (unsigned long long)twin_get(dt, 0) : 0ull, dt ? (unsigned long long)twin_get(dt, 1) : 0ull,
+          dt ? (unsigned long long)twin_get(dt, 2) : 0ull, (long)A.PagingRebuildInvalidatedEntries, (long)m,
+          (unsigned long)d);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2012,6 +2138,7 @@ int main(void)
     a_revoke();
     u_update_path();
     b_reserve_diagnostics();
+    a_rebuild();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
 }

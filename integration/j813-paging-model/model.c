@@ -237,11 +237,14 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, LAR
 }
 /* The display (AppleAgxWddmDisplay.c stand-ins). */
 VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages)
-{ (void)Adapter; model.revoke_first = FirstPage; model.revoke_pages = Pages; model.revoke_active = TRUE; }
+{
+    model.revoke_first = FirstPage; model.revoke_pages = Pages; model.revoke_active = TRUE;
+    Adapter->DisplayRevokeFirstPage = FirstPage; Adapter->DisplayRevokePages = Pages; Adapter->DisplayRevokeActive = 1;
+}
 VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter)
 { (void)Adapter; model.removal_requested = TRUE; model.removal_state = 0; model.removal_waits = 0; }
 LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter) { (void)Adapter; return model.removal_state; }
-VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; model.revoke_active = FALSE; }
+VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER Adapter) { model.revoke_active = FALSE; Adapter->DisplayRevokeActive = 0; }
 static BOOLEAN model_dart_names(SIZE_T first, SIZE_T pages)
 {
     for (SIZE_T p = first; p < first + pages && p < 262144u; p++)
