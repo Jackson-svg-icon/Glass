@@ -848,6 +848,56 @@ static void case_mpo3_plane_off(void)
            "published disabled and the resync released");
 }
 
+/* F16 (not poisoned): an older flip already presented, its D590 still to
+ * come, holds the drop back; it goes out after that flip's own cookie. */
+static void case_older_present_pending(void)
+{
+    fbegin("f22_older_present_pending_holds_the_drop");
+    for (unsigned k = 0; k < AGXW_DISPLAY_FLIP_SLOT_COUNT; k++)
+        (void)flip(falloc(k), faddr(k), 0x04u);
+    NTSTATUS d = flip(falloc(8), faddr(8), 0x04u);
+    for (unsigned k = 0; k + 1u < AGXW_DISPLAY_FLIP_SLOT_COUNT; k++)
+        complete_slot(k);
+    /* the eighth is presented: its slot is released, its D590 pending */
+    PAGXW_DISPLAY_FLIP_SLOT last = &A->DisplayFlipSlots[7];
+    HANDLE allocation = last->View.Allocation;
+    A->DisplayPendingPresent.InUse = 1;
+    A->DisplayPendingPresent.Generation = last->Generation;
+    AgxwDisplayReleaseFlipSlot(last);
+    AgxwDereferenceDisplayAllocation(A, allocation);
+    vblanks(3);
+    unsigned early = reports(REPORT_LEGACY, faddr(8));
+    A->DisplayFlipDisplayedAddress = faddr(7); /* its D590: the drain latches it */
+    A->DisplayFlipCompletedGeneration = 8;
+    A->DisplayPendingPresent.InUse = 0;
+    vblanks(3);
+    int drop = first_report(REPORT_LEGACY, faddr(8)), older_after = 0;
+    for (unsigned i = drop < 0 ? M.report_n : (unsigned)drop; i < M.report_n; i++)
+        if (M.report[i].type != REPORT_LEGACY || M.report[i].value != faddr(8)) older_after = 1;
+    FCHECK(d == STATUS_SUCCESS && early == 0u && drop >= 0 && !older_after,
+           "every slot free but the eighth flip's present pending: the drop waits (%u early reports), then goes "
+           "out once that present completed, and nothing older follows it (first at report %d)", early, drop);
+}
+
+/* F24, F34: an older MPO3 completion still pending (its notify failed) goes
+ * out before a newer dropped flip's PresentId. */
+static void case_older_mpo3_pending(void)
+{
+    fbegin("f23_older_pending_mpo3_goes_first");
+    NTSTATUS a = mpo3(falloc(0), faddr(0), 0x70u, TRUE, 0u);
+    M.synchronize_fails = 1;
+    complete_slot_mpo(0);       /* its notify fails: pended */
+    M.synchronize_fails = 0;
+    A->DisplayFlipPublicationGate |= AGXW_DISPLAY_PUBLICATION_CLOSED;
+    NTSTATUS d = mpo3(falloc(1), faddr(1), 0x71u, TRUE, 0u);
+    A->DisplayFlipPublicationGate &= ~AGXW_DISPLAY_PUBLICATION_CLOSED;
+    vblanks(4);
+    uint64_t seq[8];
+    unsigned n = mpo2_sequence(seq, 8);
+    FCHECK(a == STATUS_SUCCESS && d == STATUS_SUCCESS && n == 2u && seq[0] == 0x70u && seq[1] == 0x71u,
+           "the pended 0x70 goes out before the drop's 0x71, each once (%u reported)", n);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -874,6 +924,8 @@ int main(void)
     case_mpo3_order();
     case_base_plane_off();
     case_mpo3_plane_off();
+    case_older_present_pending();
+    case_older_mpo3_pending();
     printf("FLIPS END failures=%u\n", ffails);
     return 0;
 }

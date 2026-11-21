@@ -989,14 +989,16 @@ _Static_assert(sizeof(struct agxw_set_address_trace) == 92u,
 /* 178-flips: SetVidPnSourceAddress (and the MPO revisions and plane-off)
  * never fails for a state the driver made itself; such a flip is dropped
  * (Display.c, AgxwDisplayFlipDrop). Every drop is counted here under its case,
- * with the last poisoned drop's detail, and its completion's way to dxgkrnl
- * (latched, superseded by a newer flip, published to the vsync, reported).
- * Written whole as REG_BINARY AGXW_FLIP_DROP_RECORD_VALUE_NAME in the driver
- * key at PASSIVE only: at the end of every stop (AgxwQuiesceDisplayFlip) and
- * at RemoveDevice (AgxwFinalizeDisplayFlip), each followed by ZwFlushKey;
- * also after a drop at PASSIVE and at the 1st, 2nd, 4th, ... reported
- * completion. Counts, reasons and statuses only (K1). Little-endian 32-bit
- * words in this order. */
+ * with the last poisoned drop's detail; its owed completion's way to dxgkrnl
+ * (queued, reported by a vsync notification, or removed because dxgkrnl had
+ * no vsync type enabled that carries it, or cleared at the stop); and the
+ * vsync enables DxgkDdiControlInterrupt refused while poisoned, with whether
+ * a completion was owed then. Written whole as REG_BINARY
+ * AGXW_FLIP_DROP_RECORD_VALUE_NAME in the driver key at PASSIVE only: at the
+ * end of every stop (AgxwQuiesceDisplayFlip) and at RemoveDevice
+ * (AgxwFinalizeDisplayFlip), each followed by ZwFlushKey; also after a drop at
+ * PASSIVE and at the 1st, 2nd, 4th, ... reported completion. Counts, reasons
+ * and statuses only (K1). Little-endian 32-bit words in this order. */
 #define AGXW_FLIP_DROP_RECORD_MAGIC 0x31445046u /* 'FPD1', LE */
 #define AGXW_FLIP_DROP_RECORD_VERSION 1u
 #define AGXW_FLIP_DROP_RECORD_VALUE_NAME L"AgxwFlipDropsV1"
@@ -1013,15 +1015,38 @@ struct agxw_flip_drop_record {
     volatile LONG LastPoisonReason;     /* DisplayFlipPoisonReason at the last poisoned drop */
     volatile LONG LastPoisonFlipStatus; /* DisplayFlipLastStatus at the last poisoned drop */
     volatile LONG LastReason;           /* the last drop's agxw_set_address_reject_reason */
-    volatile LONG Latched;              /* completions latched for the vsync */
-    volatile LONG Superseded;           /* ... taken over by a newer accepted flip */
-    volatile LONG Published;            /* ... handed to the vsync report */
-    volatile LONG Reported;             /* ... carried by a vsync notification dxgkrnl received */
+    volatile LONG Queued;               /* owed completions queued for the vsync */
+    volatile LONG Overflow;             /* owed completions not queued: the queue was full */
+    volatile LONG Reported;             /* carried by a vsync notification dxgkrnl received */
+    volatile LONG Unlistened;           /* removed: dxgkrnl had no vsync type enabled that carries it */
     volatile LONG PlaneOff;             /* drops that were MPO plane-offs (counted above too) */
+    volatile LONG ClearedAtStop;        /* owed completions cleared at the stop or RemoveDevice */
+    volatile LONG VsyncEnableRefusedPoisoned; /* DxgkDdiControlInterrupt enables refused while poisoned */
+    volatile LONG VsyncEnableRefusedOwed;     /* ... of them, with a completion owed at that moment */
 };
 
-_Static_assert(sizeof(struct agxw_flip_drop_record) == 68u,
+_Static_assert(sizeof(struct agxw_flip_drop_record) == 80u,
                "AgxwFlipDropsV1 layout drift");
+
+/* One owed completion of a dropped flip (Display.c): Ready once the DDI has
+ * filled it; Flags AGXW_FLIP_DROP_ENTRY_*; Position, the generation of the
+ * newest flip accepted when it was dropped (flips at or below it are older,
+ * flips above it newer); the cookie; the MPO3 PresentId (0: none). */
+#define AGXW_FLIP_DROP_QUEUE_COUNT 8u
+#define AGXW_FLIP_DROP_ENTRY_COOKIE 0x1u
+#define AGXW_FLIP_DROP_ENTRY_PLANE_OFF 0x2u
+#define AGXW_FLIP_DROP_ENTRY_BASE 0x4u
+#define AGXW_FLIP_DROP_ENTRY_MPO3 0x8u
+typedef struct _AGXW_FLIP_DROP_ENTRY {
+    volatile LONG Ready;
+    ULONG Flags;
+    LONG64 Position;
+    LONG64 Cookie;
+    ULONG64 PresentId;
+} AGXW_FLIP_DROP_ENTRY, *PAGXW_FLIP_DROP_ENTRY;
+
+_Static_assert(sizeof(AGXW_FLIP_DROP_ENTRY) == 32u,
+               "flip drop entry layout drift");
 
 /*
  * Adapter context. One per physical adapter, allocated by DxgkDdiAddDevice and
@@ -3975,17 +4000,18 @@ typedef struct _AGXW_ADAPTER {
      * rebuild from VidMm's page wrote invalid. */
     volatile LONG PagingCopyMarkedTwins;
     volatile LONG PagingCopyRebuildInvalidated;
-    /* 178-flips, appended: the drop record (above, AgxwFlipDropsV1), and the
-     * one latched completion of the newest dropped flip (Display.c): its state
-     * (0 none, 1 latched, 2 published to the vsync), a sequence count that is
-     * odd while the DDI writes it, the cookie and whether it is one, and the
-     * MPO3 PresentId (0: none). */
+    /* 178-flips, appended: the drop record (above, AgxwFlipDropsV1); the
+     * queue of dropped flips' owed completions (Display.c): its consumer
+     * index (the vsync worker), its producer index (the flip DDIs), the
+     * producers' exclusion and a pad; the generation of the pending MPO3
+     * completion (DisplayMpo3PendingPresentId); the entries. */
     struct agxw_flip_drop_record DisplayFlipDrops;
-    volatile LONG DisplayFlipDropState;
-    volatile LONG DisplayFlipDropSequence;
-    volatile LONG DisplayFlipDropHasCookie;
-    volatile LONG64 DisplayFlipDropCookie;
-    volatile LONG64 DisplayFlipDropPresentId;
+    volatile LONG DisplayFlipDropHead;
+    volatile LONG DisplayFlipDropTail;
+    volatile LONG DisplayFlipDropWriter;
+    LONG DisplayFlipDropReserved;
+    volatile LONG64 DisplayMpo3PendingGeneration;
+    AGXW_FLIP_DROP_ENTRY DisplayFlipDropQueue[AGXW_FLIP_DROP_QUEUE_COUNT];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4351,9 +4377,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    same 16 bytes);
  * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended);
  * -> 0x5ba58 for part 6's COPY mark counters (appended);
- * -> 0x5bab8 for 178-flips' drop record and the dropped flip's latched
- *    completion (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bab8u,
+ * -> 0x5bbc0 for 178-flips' drop record and the queue of dropped flips'
+ *    owed completions (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bbc0u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,

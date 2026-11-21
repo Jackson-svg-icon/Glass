@@ -241,26 +241,27 @@ All three entry points (km/AppleAgxWddm.c:3560-3588) end in AgxwSetVidPnSourceAd
 - 5025-5031, AgxwReferenceDisplayAllocation refused, INVALID_PARAMETER, unchanged. Class 3: the allocation must still be valid (not DestroyPending) when dxgkrnl flips to it. Not a state of ours.
 - **A drop's completion.**
   - Microsoft's page for DxgkDdiSetVidPnSourceAddress requires the driver to pass DXGK_INTERRUPT_CRTC_VSYNC "to report the effective scan address". An MPO3 flip completes by its PresentId in DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2.
-  - The drop's cookie is latched: its PrimaryAddress under the completion drain's latch rule, or its MPO3 PresentId.
-  - The vsync worker publishes it once nothing older can still complete after it. That means no flip slot busy (unless poisoned: a poisoned worker never consumes one), no present pending, and no MPO3 completion unreported.
-  - A newer accepted flip supersedes it.
-  - Under the poison the vsync runs for that completion only (AgxwDisplayVsyncCanNotify).
-  - After the stop nothing is reported (vsync is off), and the latch is cleared at the next start.
+  - The datum still owed is queued in order (8 entries; at most four can be owed under the caps): the PrimaryAddress under the completion drain's latch rule, the MPO3 PresentId, or for a plane-off the plane disabled. Its position is the generation of the newest flip accepted when it was dropped.
+  - The vsync worker reports the oldest one per vblank, as its own notification, once nothing older can still complete after it (AgxwDisplayFlipDropPublishable): no slot or pending present at or below its position, no older MPO3 completion unreported. Under the poison it waits only for a worker pass in flight: AgxwQueueDisplayFlipWorker refuses to queue the worker while poisoned.
+  - A newer accepted flip of either kind erases nothing. A newer MPO3 completion is pended behind an older owed one (AgxwDisplayPublishLatchedMpoState).
+  - A dropped plane-off is reported disabled: the base type-7 payload with Enabled FALSE, or the MPO3 PresentId, and the active plane state published disabled. This is safe because, when Windows takes the primary's pages back, our own revocation cuts the display's reach (AgxwDisplayRevokeApertureRangeLocked, AgxwDisplayServiceApertureRemoval).
+  - Under the poison the vsync runs only while a completion is owed and dxgkrnl has vsync enabled (AgxwDisplayVsyncCanNotify). It touches no device: the notification and its DPC only. Each completion goes out once.
+  - The queue is cleared at the end of every stop and at RemoveDevice (and at the start's publication), so nothing is reported after our stop has returned. A drop while the display is stopped is not queued.
 - **Evidence.**
-  - The driver key's REG_BINARY AgxwFlipDropsV1 (struct agxw_flip_drop_record, AppleAgxWddm.h) holds every case's count, the poisoned detail, the last reason, and latched / superseded / published / reported / plane-off counts.
+  - The driver key's REG_BINARY AgxwFlipDropsV1 (struct agxw_flip_drop_record, AppleAgxWddm.h, 20 words) holds every case's count, the poisoned detail, the last reason, the queued / overflow / reported / unlistened / plane-off / cleared-at-stop counts, and DxgkDdiControlInterrupt's vsync enables refused while poisoned, with those refused while a completion was owed.
   - It is written at PASSIVE only: at the end of every stop (AgxwQuiesceDisplayFlip) and at RemoveDevice (AgxwFinalizeDisplayFlip), each flushed; after a drop at PASSIVE; and at the 1st, 2nd, 4th, ... reported completion.
   - SetAddressTrace keeps the case as SetAddressRejectReason with status SUCCESS. DisplaySetAddressRejectedCount counts failures only, so accepted + rejected + drops = calls.
-- Held by integration/j813-paging-model's fifth program, flips: cases f1-f12, failure modes in FAILURE-MODES-178-flips.md, committed red at f4d2ef0a.
+- Held by integration/j813-paging-model's fifth program, flips: cases f1-f23, failure modes in FAILURE-MODES-178-flips.md, committed red at f4d2ef0a, 583455f0 and a0a78d35.
 - Open, and not this item:
   - MPO3's FlipImmediate refusal (below; item 6).
-  - DxgkDdiControlInterrupt's enable still answers DEVICE_NOT_READY while poisoned. If dxgkrnl turns vsync off and on again after a poison, a drop's completion has no vblank to go out in.
+  - DxgkDdiControlInterrupt's enable still answers DEVICE_NOT_READY while poisoned, kept for boot 178 (it ran on boots 164-166). An owed completion then has no vblank: a stuck present queue on an already frozen picture, not a stop. Counted (VsyncEnableRefusedPoisoned, VsyncEnableRefusedOwed). Microsoft's page for DxgkDdiControlInterrupt lists STATUS_SUCCESS and STATUS_NOT_IMPLEMENTED and says nothing of what dxgkrnl does with another failure.
 - SetVidPnSourceAddressWithMultiPlaneOverlay3 (4514):
   - 4535 (PlaneCount != 1) and 4543 (post-composition): class 1, because Check3 (4470-4512) refuses both shapes.
   - 4546-4551 refuses plane->InputFlags.FlipImmediate and any input flag outside 0x1D, but Check3 never tests input flags and the caps advertise FlipImmediateMmIo (Caps.c:313). Class 3, likely 2: an independent-flip or tearing present (sync interval 0) can send an MPO3 FlipImmediate the check already approved. No counter records this refusal; MpoSetAddressCount (4534) counts entries only.
   - 4559-4566, no context data, or the allocation fails AgxwMpoAllocationIsScanoutCompatible. Class 1, because Check3 tests the same predicate (4501). It becomes class 3 if the allocation changes between check and flip.
-  - The plane-off (AgxwDisplayQueueMpoPlaneDisable) **drops** in the same four states (success, counted, PlaneOff too), and its PresentId is completed the same way.
+  - The plane-off (AgxwDisplayQueueMpoPlaneDisable) **drops** in the same four states (success, counted, PlaneOff too). Its PresentId is completed the same way, and the plane is published disabled.
 - SetVidPnSourceAddressWithMultiPlaneOverlay (base, 4922): 4939 and 4949 for PlaneCount != 1 or a NULL allocation. Class 1, because the base check (4847) refuses those shapes (4779-4791). Microsoft's MPO pages carry no "If non-NULL" sentence for a plane's allocation, so these stay refusals.
-  - The base plane-off drops as MPO3's does. It has no PresentId, though, and the base vsync payload reports the active plane state, so a dropped base plane-off is never reported as disabled. **Open.**
+  - The base plane-off drops as MPO3's does, and is reported disabled at the next vsync after anything older: the type-7 payload with Enabled FALSE. **Closed.** The path: the J813's caps (SupportMultiPlaneOverlay TRUE) and its DDI table (the legacy DDI, the base MPO pair and MPO3, no gate) leave every entry reachable, and boots 164-166's records do not name the DDI called. So the items are closed on every path; no path is left open behind a cap.
 - Silent no-op: the flip slot is latched later by the PASSIVE display worker. For a J813 standard primary, the worker's snapshot acquire (Memory.c:13288-13307) refuses a quarantined or busy primary (DEVICE_BUSY) and refuses when both snapshot slots are held. What then happens to the flip's VSync report decides whether dxgkrnl waits for a flip that never completes. Class 3: trace AgxwStandardSnapshotAcquireLocked's callers in the display worker.
 
 ### A6. DxgkDdiPresent ("present" class; failures return to the caller, e.g. dwm) (km/AppleAgxWddmRender.c:223, wrapped at km/AppleAgxWddm.c:3550)
