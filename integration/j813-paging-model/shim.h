@@ -409,6 +409,7 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingNotEstablished[12], PagingNotEstablishedLastDetail;
     volatile LONG VaDiagOpVirtualTransferCount, VaDiagOpVirtualFillCount;
     volatile LONG PagingSystemNotEstablished, PagingCopyHoleGpuOffs;
+    volatile LONG PagingVirtualNotOwnedBy[6];
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;

@@ -152,3 +152,13 @@ Verbatim: "For the paging process (system-flagged, or hProcess NULL) a refusal t
 - U2b. The same holds for a system-flagged process, which is also not marked: the mark refuses nothing there. Case p8_system_flagged_one_exit.
 - U2c. The other reader of the paging process's leaves is COPY_PAGE_TABLE_ENTRIES (AgxwCopyRangeTwinLocked). After such a hole, a COPY range that finds no twin leaves a client's table stale. The GPU off is kept for that case, counted in PagingCopyHoleGpuOffs, which is a subset of PagingGpuOffs. Case p8_copy_after_paging_hole.
 - An unknown process never reaches the one exit: AgxwUpdatePageTable refuses it first, with detail PROCESS, which is kept. Inside the exit, a process that is gone keeps the off.
+
+## The coordinator's ruling 2: T6's premise, counted
+
+Verbatim: "Row T6 rests on a premise the boot has to test: that a TRANSFER whose other side is not the op's own allocation is never ordinary traffic. If VidMm moves content through its own allocationless scratch mappings, T6 would zero the content and cost the process its device on every such transfer once GPU work is on. Split the count so one boot answers it: not-owned by side (source, destination) and by what maps the frame (another allocation, an allocationless mapping, nothing live). [...] No behaviour change now."
+
+- V9. A side not established, meaning its frame is not mapped now, is under revocation, or is not all the op's allocation's, is counted in PagingVirtualNotOwnedBy, once per op and kind. The index is the side times three plus what maps the frame:
+  - sides: 0 the destination, 1 the source;
+  - what maps the frame: 0 another allocation (a part in a live entry of a different allocation), 1 an allocationless mapping (a part in a live entry with no allocation), 2 nothing live.
+- Outcomes are unchanged. Case p8_virtual_not_owned_by_side_and_mapper.
+- For boot 2: admit VidMm's own live allocationless mapping as a transfer side, if the census shows it (MEMORY-MODEL.md).

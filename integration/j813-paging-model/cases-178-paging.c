@@ -445,6 +445,60 @@ static void p8_virtual_legacy_chunk_failure(void)
           "first 0x%02x)", ok, s, (unsigned long)A.PagingFailureStatus, v_frame((uintptr_t)y, 0)[0]);
 }
 
+/* Ruling 2 (T6's premise): a side not established is counted by side and
+ * by what maps its frame. Six ops, one per kind: a FILL of X through leaf 0
+ * and a TRANSFER of Y from leaf 1 to leaf 2, each with the leaf made to name
+ * a frame Y (or X) maps, one an allocationless MAP holds, and one nobody
+ * maps. The outcomes are the table's; only the counts are new. */
+static uint64_t p8_entry_naming(uint64_t entry, uint64_t physical)
+{
+    return (entry & ~U_FRAME_MASK) | (physical & U_FRAME_MASK);
+}
+
+static void p8_virtual_not_owned_by_side_and_mapper(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW leaf;
+    PFN_NUMBER pfns[4];
+    uint64_t e0, e1, frame[3];
+    NTSTATUS s[7];
+    LONG by[6];
+    int ok, kinds = 1;
+
+    begin("C", "p8_virtual_not_owned_by_side_and_mapper");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_P4_PA >> PAGE_SHIFT) + i);
+    s[0] = vidmm_map(NULL, NULL, 41000, 4, 0, pfns);          /* VidMm's own allocationless mapping */
+    leaf = twin_of(U_LEAF_PA, &proc);
+    e0 = leaf != NULL ? twin_get(leaf, 0) : 0u;
+    e1 = leaf != NULL ? twin_get(leaf, 1) : 0u;
+    frame[1] = U_P4_PA;
+    frame[2] = UINT64_C(0x7f000000);                          /* nobody maps it */
+    /* The destination: X's fill through leaf 0. */
+    frame[0] = e1;                                            /* Y's first frame */
+    for (unsigned k = 0; k < 3u && leaf != NULL; k++) {
+        twin_set(leaf, 0, p8_entry_naming(e0, frame[k]));
+        s[1 + k] = v_fill(x, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);
+        for (unsigned j = 0; j < 6u; j++) by[j] = A.PagingVirtualNotOwnedBy[j];
+        for (unsigned j = 0; j < 6u; j++) if (by[j] != (j <= k ? 1 : 0)) kinds = 0;
+    }
+    if (leaf != NULL) twin_set(leaf, 0, e0);
+    /* The source: Y's transfer from leaf 1 onto leaf 2. */
+    frame[0] = e0;                                            /* X's frame */
+    for (unsigned k = 0; k < 3u && leaf != NULL; k++) {
+        twin_set(leaf, 1, p8_entry_naming(e1, frame[k]));
+        s[4 + k] = v_transfer(y, 0, 16384u, U_LEAF_VA + 16384u, U_LEAF_VA + 32768u);
+        for (unsigned j = 0; j < 6u; j++) by[j] = A.PagingVirtualNotOwnedBy[j];
+        for (unsigned j = 0; j < 6u; j++) if (by[j] != (j < 3u || j <= 3u + k ? 1 : 0)) kinds = 0;
+    }
+    CHECK(ok && leaf != NULL && all_success(s, 7) && kinds,
+          "a side not established is counted by side and by what maps its frame (tables %d, by %ld %ld %ld / %ld %ld "
+          "%ld)", ok, (long)A.PagingVirtualNotOwnedBy[0], (long)A.PagingVirtualNotOwnedBy[1],
+          (long)A.PagingVirtualNotOwnedBy[2], (long)A.PagingVirtualNotOwnedBy[3], (long)A.PagingVirtualNotOwnedBy[4],
+          (long)A.PagingVirtualNotOwnedBy[5]);
+}
+
 /* U1: the paging process's construction shape naming its table page
  * (u_page4) by aperture offset: the page mapped allocationless at 41000. */
 static void p8_initial_pte_segment_one(void)
@@ -614,6 +668,7 @@ static void cases_178_paging(void)
     p8_virtual_malformed_refused();
     p8_virtual_legacy_not_owned();
     p8_virtual_legacy_chunk_failure();
+    p8_virtual_not_owned_by_side_and_mapper();
     p8_initial_pte_segment_one();
     p8_system_va_one_exit();
     p8_system_flagged_one_exit();

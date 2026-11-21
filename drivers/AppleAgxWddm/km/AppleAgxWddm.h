@@ -4100,6 +4100,12 @@ typedef struct _AGXW_ADAPTER {
      * PagingGpuOffs). */
     volatile LONG PagingSystemNotEstablished;
     volatile LONG PagingCopyHoleGpuOffs;
+    /* Part 8 (the coordinator's ruling 2), appended: VIRTUAL ops with a
+     * side whose frame is not established for the op's allocation, by side
+     * (0-2 the destination, 3-5 the source) and by what maps the frame (the
+     * other allocation, an allocationless mapping, nothing live); once per
+     * op and kind (AGXW_VIRTUAL_NOT_OWNED_*, AppleAgxWddmPaging.c). */
+    volatile LONG PagingVirtualNotOwnedBy[6];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4477,8 +4483,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bd50 for 178-flips' drop record and the queue of dropped flips' owed completions
  *    (appended after 178-fence at the merge: the record at 0x5bbe8, the 64-bit generation at
  *    0x5bc48, the queue at 0x5bc50);
- * -> 0x5bd58 for part 8's paging-process one exits and COPY hole offs (ruling 1, appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd58u,
+ * -> 0x5bd58 for part 8's paging-process one exits and COPY hole offs (ruling 1, appended);
+ * -> 0x5bd70 for part 8's not-owned split (ruling 2, appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd70u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
