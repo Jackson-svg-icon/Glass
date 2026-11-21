@@ -4,7 +4,8 @@
  * just enough WDK types, NT statuses (values from the SDK's ntstatus.h) and
  * AGXW_ADAPTER fields for the REAL code of km/AppleAgxWddmPaging.c, which
  * run.py copies unchanged from the tree into one translation unit
- * (out/gen-paging.c). The paging core (core/agxw_paging.c) is linked as is.
+ * (out/gen-paging.c), with SetRootPageTable from km/AppleAgxWddmProcess.c.
+ * The paging, VM, profile and UAT-backend cores are linked as is.
  * Field types follow km/AppleAgxWddm.h; only fields that code reads exist.
  */
 #ifndef J813_PAGING_SHIM_H
@@ -48,8 +49,13 @@ typedef UCHAR KIRQL;
     ((ULONG)((((ULONG_PTR)(Va) & (PAGE_SIZE - 1u)) + (Size) + (PAGE_SIZE - 1u)) \
              >> PAGE_SHIFT))
 
+#define MAXLONG 0x7fffffffL
 #define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
 #define STATUS_SUCCESS ((NTSTATUS)0x00000000L)
+#define STATUS_PENDING ((NTSTATUS)0x00000103L)
+#define STATUS_DATATYPE_MISALIGNMENT ((NTSTATUS)0x80000002L)
+#define STATUS_CONFLICTING_ADDRESSES ((NTSTATUS)0xC0000018L)
+#define STATUS_DEVICE_HARDWARE_ERROR ((NTSTATUS)0xC0000483L)
 #define STATUS_DEVICE_BUSY ((NTSTATUS)0x80000011L)
 #define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008L)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000DL)
@@ -71,6 +77,7 @@ static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c)
 static inline LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static inline LONG InterlockedDecrement(volatile LONG *p) { return --*p; }
 static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
+static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p = o | v; return o; }
 #define KeMemoryBarrier() ((void)0)
 #define RtlZeroMemory(d, n) memset((d), 0, (n))
 #define RtlCopyMemory(d, s, n) memcpy((d), (s), (n))
@@ -113,6 +120,19 @@ typedef enum { DXGK_PAGETABLEUPDATE_CPU_VIRTUAL = 0, DXGK_PAGETABLEUPDATE_GPU_VI
 typedef struct { UINT SegmentId; UINT Padding; UINT64 SegmentOffset; } D3DGPU_PHYSICAL_ADDRESS;
 typedef union { struct { UINT CacheCoherent : 1; UINT Reserved : 31; }; UINT Value; } DXGK_MAPAPERTUREFLAGS;
 typedef struct { UINT Value; } DXGK_UPDATEPAGETABLEFLAGS;
+typedef UINT64 D3DGPU_VIRTUAL_ADDRESS;
+/* DXGK_PTE (d3dkmddi.h): 19 flag bits, then the page number. */
+typedef struct _DXGK_PTE {
+    union {
+        struct {
+            ULONGLONG Valid : 1, Zero : 1, CacheCoherent : 1, ReadOnly : 1, NoExecute : 1, Segment : 5,
+                LargePage : 1, PhysicalAdapterIndex : 6, PageTablePageSize : 2, SystemReserved0 : 1,
+                Reserved : 44;
+        };
+        ULONGLONG Flags;
+    };
+    union { ULONGLONG PageAddress; ULONGLONG PageTableAddress; };
+} DXGK_PTE;
 typedef struct {
     HANDLE hDevice, hAllocation; UINT SegmentId; SIZE_T OffsetInPages, NumberOfPages;
     PMDL pMdl; DXGK_MAPAPERTUREFLAGS Flags; ULONG MdlOffset;
@@ -124,8 +144,12 @@ typedef struct {
 typedef struct {
     UINT PageTableLevel; DXGK_PAGETABLEUPDATE_MODE UpdateMode; UINT64 FirstPteVirtualAddress;
     DXGK_UPDATEPAGETABLEFLAGS Flags; HANDLE hAllocation, hProcess;
+    DXGK_PTE *pPageTableEntries;
 } DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE;
-typedef struct { UINT64 RootPageTableAddress; HANDLE hProcess; } DXGK_BUILDPAGINGBUFFER_FLUSHTLB;
+typedef struct {
+    D3DGPU_PHYSICAL_ADDRESS RootPageTableAddress; D3DGPU_VIRTUAL_ADDRESS StartVirtualAddress, EndVirtualAddress;
+    HANDLE hProcess;
+} DXGK_BUILDPAGINGBUFFER_FLUSHTLB;
 typedef struct { UINT Reserved; } DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL, DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL;
 typedef struct _DXGKARG_BUILDPAGINGBUFFER {
     VOID *pDmaBuffer;
@@ -143,6 +167,7 @@ typedef struct _DXGKARG_BUILDPAGINGBUFFER {
         DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL FillVirtual;
     };
 } DXGKARG_BUILDPAGINGBUFFER;
+typedef struct { HANDLE hContext; D3DGPU_PHYSICAL_ADDRESS Address; UINT NumEntries; } DXGKARG_SETROOTPAGETABLE;
 
 /* The portable cores the real code calls (linked, not modelled). */
 #include "agxw_contract.h"
@@ -153,6 +178,7 @@ typedef struct _DXGKARG_BUILDPAGINGBUFFER {
 #include "agxw_backing_pool.h"
 #include "agxw_hardware.h"
 #include "agxw_memory.h"
+#include "agxw_startmode.h"
 
 /* Constants and the two ledger types, copied by run.py from km/AppleAgxWddm.h. */
 #include "gen-types.h"
@@ -165,15 +191,22 @@ typedef struct _AGXW_PROCESS {
     ULONG DeviceReferences;
     uint64_t RootPhysicalAddress;
     ULONG RootEntries;
+    ULONG NumPasid, Pasid, Flags;
+    /* the dropped-update mark (AgxwProcessNoteDroppedUpdateLocked) */
+    LONG G17DroppedUpdates;
+    uint64_t G17FirstDropVa;
+    ULONG G17FirstDropDetail, G17FirstDropOperation, G17FirstDropLevel, G17FirstDropFlags;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 typedef struct _AGXW_DEVICE {
     ULONG Magic;
     PAGXW_ADAPTER Adapter;
     uint32_t VmId;
+    BOOLEAN SystemDevice, GdiDevice;
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 struct _AGXW_ADAPTER {
-    BOOLEAN Started, Stopping, HardwarePrepared;
+    BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted;
+    struct agxw_start_policy StartPolicy;
     struct agxw_hardware_state HardwareState;
     void *Uat;
     struct agxw_uat_backend UserUat;
@@ -194,9 +227,21 @@ struct _AGXW_ADAPTER {
     PVOID PageTableTransactionStorage;
     SIZE_T PageTableTransactionStorageSize;
     volatile LONG PageTableTransactionInUse, PageTableTransactionPrepareOrdinal, PageTableTwinReserveInUse;
+    PVOID PageTableTwinReserveRecords;
+    ULONG PageTableTwinReserveCapacity;
+    volatile LONG PageTableTwinReserveHighWater, PageTableTwinReserveExhaustions,
+        PageTableTransactionFaultAfter;
     /* the failure record and counters */
     volatile LONG PagingFailureCount, PagingFailureDetail, PagingFailureLatched,
         PagingFailureLatchedDetail, PagingFailureOperation, PagingFailureStatus, PagingPoisoned;
+    volatile LONG PagingDroppedUpdates, PagingEvidencePending, PagingEvidenceFlush;
+    /* the SetRootPageTable trace (AgxwSetRootTraceEntry/Terminal) */
+    volatile LONG SetRootCalls, SetRootSuccesses, SetRootFailures, SetRootLastStage, SetRootLastDetail,
+        SetRootContextLow, SetRootContextHigh, SetRootSegmentId, SetRootOffsetLow, SetRootOffsetHigh,
+        SetRootNumEntries, SetRootVmId, SetRootProcessLow, SetRootProcessHigh, SetRootDesiredLow,
+        SetRootDesiredHigh, SetRootCurrentLow, SetRootCurrentHigh, SetRootResolvedLow, SetRootResolvedHigh,
+        SetRootHistoricalMatch, SetRootBackendResult, SetRootPlatformStatus, SetRootMapperStatus,
+        SetRootContextKind, SetRootDeviceLow, SetRootDeviceHigh, SetRootDeviceFlags;
     volatile LONG PagingUpdateAllocationOffsetHigh, PagingUpdateAllocationOffsetLow,
         PagingUpdateAllocationPresent, PagingUpdateAllocationSizeHigh, PagingUpdateAllocationSizeLow,
         PagingUpdateDriverProtectionHigh, PagingUpdateDriverProtectionLow, PagingUpdateEntryCount,
@@ -229,5 +274,23 @@ NTSTATUS AgxwMemoryPagingTransferVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Pro
                                                const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *T);
 NTSTATUS AgxwMemoryPagingFillVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
                                            const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *F);
+/* ... and what SetRootPageTable, FLUSH_TLB and the rule-B note call there. */
+BOOLEAN AgxwProcessHandleValid(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle);
+LONG AgxwProcessNoteDroppedUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint64_t Va, ULONG Detail,
+                                        ULONG Operation, ULONG Level, ULONG Flags);
+BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count, uint64_t *FirstVa,
+                                        ULONG *Detail, ULONG *Operation, ULONG *Level, ULONG *Flags);
+BOOLEAN AgxwResolveSetRootContextLocked(HANDLE hContext, PAGXW_ADAPTER Adapter, uint32_t *VmId,
+                                        UINT *ContextKind, PAGXW_DEVICE *Device, UINT *Detail);
+NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root);
+VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Where, LONG Status,
+                                    ULONGLONG Detail, LONG AdapterCount);
+NTSTATUS AgxwConfigureUserUatVmLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
+uint32_t agxw_g17_ddi_drop_where(uint32_t operation, uint32_t level, uint32_t flags, uint32_t detail,
+                                 uint32_t process_count);
+uint64_t agxw_g17_ddi_drop_detail(uint64_t va, uint32_t count, uint64_t driver_protection, int has_allocation,
+                                  int hardware_skipped, int single_page);
 
 #endif

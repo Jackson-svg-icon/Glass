@@ -17,8 +17,19 @@ static struct {
     NTSTATUS busy_status;                   /* what "busy" answers */
     UINT pctx;                              /* the system context's class */
     HANDLE paging_process;                  /* the process of a virtual op */
-    NTSTATUS update_status, drop_status, flush_status, transfer_status;
-    unsigned raw_table_journal, flushes, updates, drops;
+    NTSTATUS update_status, drop_status, transfer_status;
+    unsigned raw_table_journal, updates, drops;
+    BOOLEAN g14;                            /* AgxwUsesG17Backend answers FALSE */
+    unsigned g17_flush_notes, tlbi;         /* FLUSH_TLB: G17 notes, per-ASID invalidations */
+    /* SetRootPageTable: what hContext resolves to, what the G17 backend was handed */
+    uint32_t set_root_vm_id;
+    PAGXW_DEVICE set_root_device;
+    unsigned set_root_published;
+    uint64_t set_root_root;
+    /* the dropped-update journal (AgxwG17RenderNoteDroppedLocked) */
+    unsigned drop_journal;
+    ULONG drop_where;
+    ULONGLONG drop_detail;
 } model;
 
 static void model_reset(void)
@@ -65,7 +76,7 @@ BOOLEAN AgxwGetAllocationPagingPlan(PAGXW_ADAPTER Adapter, HANDLE Handle,
     return model_allocation_index(Handle) >= 0;
 }
 
-BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter) { (void)Adapter; return TRUE; }
+BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter) { (void)Adapter; return !model.g14; }
 BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter) { (void)Adapter; return FALSE; }
 VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter, ULONG Kind) { (void)Adapter; (void)Kind; }
 VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter) { (void)Adapter; }
@@ -82,7 +93,7 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process
                                            const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *F)
 { (void)Adapter; (void)Process; (void)F; return model.transfer_status; }
 
-/* Paging.c functions this harness does not take (the UPDATE and FLUSH paths,
+/* Paging.c functions this harness does not take (the UPDATE path,
  * the evidence writer, the system-context lookups): same signatures. */
 static NTSTATUS AgxwUpdatePageTable(PAGXW_ADAPTER Adapter, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
 { (void)Adapter; (void)Update; model.updates++; return model.update_status; }
@@ -93,8 +104,6 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(PAGXW_ADAPTER Adapter,
 static VOID AgxwCaptureUpdate(PAGXW_ADAPTER Adapter, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
                               BOOLEAN Refused)
 { (void)Adapter; (void)Update; (void)Refused; }
-static NTSTATUS AgxwFlushTlb(PAGXW_ADAPTER Adapter, const DXGK_BUILDPAGINGBUFFER_FLUSHTLB *Flush)
-{ (void)Adapter; (void)Flush; model.flushes++; return model.flush_status; }
 static VOID AgxwPagingPersistEvidence(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 UINT AgxwPagingClassifySystemContextLocked(PAGXW_ADAPTER Adapter, PVOID Context)
 { (void)Adapter; (void)Context; return model.pctx; }
@@ -102,3 +111,43 @@ static PAGXW_DEVICE AgxwPagingDeviceFromSystemContextLocked(PAGXW_ADAPTER Adapte
 { (void)Adapter; (void)Context; return NULL; }
 static HANDLE AgxwPagingProcessFromSystemContextLocked(PAGXW_ADAPTER Adapter, PVOID Context)
 { (void)Adapter; (void)Context; return model.paging_process; }
+
+/* What SetRootPageTable and FLUSH_TLB reach in other files (Context.c,
+ * G17Render.c, Uat.c), and the two G17 journal encoders (core/agxw_g17_boot.c,
+ * the same bit layout, not linked: that core needs the whole G17 graph). */
+BOOLEAN AgxwResolveSetRootContextLocked(HANDLE hContext, PAGXW_ADAPTER Adapter, uint32_t *VmId,
+                                        UINT *ContextKind, PAGXW_DEVICE *Device, UINT *Detail)
+{
+    (void)hContext; (void)Adapter;
+    *VmId = model.set_root_vm_id;
+    *ContextKind = AGXW_SET_ROOT_CONTEXT_USER;
+    *Device = model.set_root_device;
+    *Detail = AGXW_SET_ROOT_DETAIL_NONE;
+    return model.set_root_vm_id != 0u;
+}
+NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root)
+{ (void)Adapter; (void)VmId; model.set_root_published++; model.set_root_root = Root; return STATUS_SUCCESS; }
+VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter) { (void)Adapter; model.g17_flush_notes++; }
+VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Where, LONG Status,
+                                    ULONGLONG Detail, LONG AdapterCount)
+{ (void)Adapter; (void)Process; (void)Status; (void)AdapterCount; model.drop_journal++; model.drop_where = Where; model.drop_detail = Detail; }
+NTSTATUS AgxwConfigureUserUatVmLocked(PAGXW_ADAPTER Adapter, uint32_t VmId)
+{ (void)Adapter; (void)VmId; return STATUS_SUCCESS; }
+static uint64_t model_saturate(uint64_t v, unsigned bits)
+{ uint64_t m = (UINT64_C(1) << bits) - 1u; return v > m ? m : v; }
+uint32_t agxw_g17_ddi_drop_where(uint32_t operation, uint32_t level, uint32_t flags, uint32_t detail,
+                                 uint32_t process_count)
+{
+    return (uint32_t)(model_saturate(operation, 8) | (model_saturate(level, 2) << 8) |
+                      ((uint64_t)(flags & 0xfu) << 10) | (model_saturate(detail, 8) << 14) |
+                      (model_saturate(process_count, 10) << 22));
+}
+uint64_t agxw_g17_ddi_drop_detail(uint64_t va, uint32_t count, uint64_t driver_protection, int has_allocation,
+                                  int hardware_skipped, int single_page)
+{
+    return (va & UINT64_C(0x3ffffffffff)) | (model_saturate(count, 14) << 42) |
+           ((driver_protection & 0xfu) << 56) | ((uint64_t)(has_allocation != 0) << 60) |
+           ((uint64_t)(hardware_skipped != 0) << 61) | ((uint64_t)(single_page != 0) << 62);
+}
+static void model_tlbi_asid(void *Context, uint32_t Asid) { (void)Context; (void)Asid; model.tlbi++; }
