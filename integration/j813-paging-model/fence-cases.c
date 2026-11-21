@@ -684,6 +684,50 @@ static void fexit_case(const char *Name, enum fexit Exit, USHORT Reason)
     fend();
 }
 
+/* F25: a late completion for a refused fence (a job, pending entry or fence
+ * record an exit left behind). It reaches the completion boundary while the
+ * fence waits for its predecessor, and again after the fence counted. Neither
+ * is sent to dxgkrnl: both are answered as subsumed, so the producer retires
+ * them. Neither moves the notion: the fence still counts once, in order. The
+ * silenced one is counted and journalled. */
+static void g1_late_completion_silenced(void)
+{
+    NTSTATUS status;
+    ULONG64 detail = 0u;
+    unsigned reports;
+    UINT qcf;
+
+    fbegin("g1_late_completion_silenced", 10u);
+    (void)fsubmit(11u, FM_ACCEPT);
+    (void)fsubmit(12u, FM_REFUSE);
+    reports = fm.nreports;
+    status = fcomplete(12u, TRUE);
+    qcf = fqcf();
+    FCHECK(status == STATUS_SUCCESS && flast_subsumed && fm.nreports == reports && !freported(12u) &&
+           (UINT)FA.LastCompletedFence == 10u && qcf == 10u,
+           "a late completion of 12 while 11 runs: not sent, retired as subsumed, the notion stays 10 "
+           "(0x%08x, subsumed %d, %u, %u)", (unsigned)status, flast_subsumed, (UINT)FA.LastCompletedFence, qcf);
+    FCHECK(FA.RefusedFenceLateSilenced == 1 &&
+           fjournal(AGXW_G17_DDI_NOTIFY, AGXW_REFUSED_FENCE_JOURNAL_SILENCED, &detail) >= 0 &&
+           detail == (((ULONG64)1u << 32) | 12u),
+           "the silenced completion is counted and journalled: count 1, fence 12 (%d, 0x%llx)",
+           FA.RefusedFenceLateSilenced, (unsigned long long)detail);
+    (void)fcomplete(11u, TRUE);
+    qcf = fqcf();
+    FCHECK(freported(11u) && (UINT)FA.LastCompletedFence == 12u && qcf == 12u && FA.RefusedFenceCompleted == 1,
+           "then 11 is reported and 12 counts once, in order (%u, %u, %d)", (UINT)FA.LastCompletedFence, qcf,
+           FA.RefusedFenceCompleted);
+    (void)fsubmit(13u, FM_REFUSE);
+    (void)fqcf();
+    reports = fm.nreports;
+    status = fcomplete(13u, TRUE);
+    FCHECK(status == STATUS_SUCCESS && flast_subsumed && fm.nreports == reports && !freported(13u) &&
+           (UINT)FA.LastCompletedFence == 13u && FA.RefusedFenceCompleted == 2,
+           "a late completion of 13 after it counted: not sent, the notion stays 13, counted once (%u, %d)",
+           (UINT)FA.LastCompletedFence, FA.RefusedFenceCompleted);
+    fend();
+}
+
 int main(void)
 {
     f1_refused_idle();
@@ -718,6 +762,7 @@ int main(void)
     fexit_case("e11_vm_not_published", E_VM_NOT_PUBLISHED, AGXW_G17_REASON_VM_NOT_PUBLISHED);
     fexit_case("e12_dma_fetch", E_DMA_FETCH, AGXW_G17_REASON_DMA_FETCH);
     fexit_case("e13_session_lost", E_LOST, AGXW_G17_REASON_LOST);
+    g1_late_completion_silenced();
     printf("FENCE END failures=%u\n", ffails);
     return 0;
 }

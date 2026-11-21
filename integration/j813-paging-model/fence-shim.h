@@ -237,6 +237,9 @@ typedef struct _DXGK_CONTEXTINFO { UINT DmaBufferPrivateDataSize; } DXGK_CONTEXT
 #define AGXW_REFUSED_FENCE_JOURNAL_REPEATED 0x12
 #define AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW 0x13
 #endif
+#ifndef AGXW_REFUSED_FENCE_JOURNAL_SILENCED
+#define AGXW_REFUSED_FENCE_JOURNAL_SILENCED 0x14
+#endif
 #ifndef AGXW_REFUSED_FENCE_JOURNAL_FIRST
 #define AGXW_REFUSED_FENCE_JOURNAL_FIRST 16u
 #endif
@@ -293,7 +296,7 @@ struct _AGXW_ADAPTER {
     volatile LONG64 SubmitNewestFence;
     volatile LONG64 RefusedFences[AGXW_REFUSED_FENCE_SLOTS];
     volatile LONG RefusedFenceSeen, RefusedFenceCovered, RefusedFenceRepeated, RefusedFenceOverflow,
-        RefusedFenceLast;
+        RefusedFenceLast, RefusedFenceLateSilenced;
 };
 
 /* The driver's own declarations the copied code calls (km/AppleAgxWddm.h);

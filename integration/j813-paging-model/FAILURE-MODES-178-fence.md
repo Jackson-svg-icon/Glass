@@ -229,6 +229,23 @@ Three exits have no case:
 
 DxgkDdiSubmitCommand never refuses: every exit answers STATUS_SUCCESS, so it has no refused fence.
 
+F25. **A completion arrives for a refused fence** (the coordinator, 2026-11-21: "a submit that returns
+non-success has left nothing behind that can complete later under that fence").
+- What happens: an exit fails after a job, a pending entry or a fence record exists for the fence, and a
+  late completion reports a fence the scheduler has already counted (0x119). While the fence still waits
+  for its predecessor, the report also moves LastCompletedFence past an earlier fence still in flight.
+- The rule at the boundary: every fence terminal reaches dxgkrnl through
+  AgxwCompletionSynchronizedNotify. A terminal for a fence the DDI refused is silenced there. It is
+  answered as subsumed, so its producer retires it, nothing is sent, and it is counted
+  (RefusedFenceLateSilenced, and the journal's AGXW_REFUSED_FENCE_JOURNAL_SILENCED). The refused fence
+  itself still counts once, in order.
+  - A fence that has already counted is not newer than LastCompletedFence, so the existing subsumed test
+    silences it.
+  - A fence still waiting is matched against its slot.
+- Known gap: an overflowed refused fence (F13) has no slot and is not silenced. On the J813 no exit leaves
+  anything that could complete (the exit table in REPORT.md), so the gap goes with boot 2's item 3.
+- Case: g1 (late completions while the fence waits and after it counted).
+
 F23. **The QueryCurrentFence view racing a concurrent completion.**
 - What happens: a completion on another CPU clears the slots before it writes LastCompletedFence, and
   the view misses both.
