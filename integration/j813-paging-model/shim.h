@@ -276,6 +276,7 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process
                                            const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *F);
 /* ... and what SetRootPageTable, FLUSH_TLB and the rule-B note call there. */
 BOOLEAN AgxwProcessHandleValid(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle);
+PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress);
 LONG AgxwProcessNoteDroppedUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint64_t Va, ULONG Detail,
                                         ULONG Operation, ULONG Level, ULONG Flags);
 BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count, uint64_t *FirstVa,

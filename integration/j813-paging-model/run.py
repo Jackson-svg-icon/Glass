@@ -43,7 +43,7 @@ FUNCTIONS = [
     'AgxwPageTableTransactionPrepareNewLocked', 'AgxwPageTableTransactionPrepareShadowLocked',
     'AgxwResolveHistoricalPageTableRootLocked', 'AgxwPagingRootAddressValid', 'AgxwDxgkPteConvert',
     'AgxwNormalizeDxgkPteLocked', 'AgxwPrepareTableEntries', 'AgxwFlushTlb',
-    'AgxwReleasePageTableShadowsForProcessLocked',
+    'AgxwReleasePageTableShadowsForProcessLocked', 'AgxwPageTableTransactionPrepareCpuShadowLocked',
 ]
 # Copied when the tree has them (rule B's functions are absent before it): the cases that need them
 # then report FAIL, so the same cases run against an older tree (--tree).
@@ -149,6 +149,9 @@ def main():
     gen += [private, '#include "model.c"']
     gen += [prototype(f) for f in fns]
     gen += fns
+    # Which form of the CPU-shadow preparation the tree has (B-3 added InitialUpdate).
+    cpu_shadow = function(paging, 'AgxwPageTableTransactionPrepareCpuShadowLocked')
+    gen += ['#define HARNESS_CPU_SHADOW_INITIAL %d' % (1 if 'InitialUpdate' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
     gen += ['#include "cases.c"']
     (out / 'gen-paging.c').write_text('\n'.join(gen) + '\n')
 

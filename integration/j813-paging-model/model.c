@@ -26,6 +26,12 @@ static struct {
     PAGXW_DEVICE set_root_device;
     unsigned set_root_published;
     uint64_t set_root_root;
+    /* what a root holds at the moment SetRoot publishes it (cases set the probe) */
+    int (*publish_probe)(uint64_t root);
+    int publish_zero;
+    /* VidMm's CPU pages and their physical addresses (MmGetPhysicalAddress) */
+    struct { uintptr_t va; uint64_t pa; } cpu_page[16];
+    unsigned cpu_pages;
     /* the dropped-update journal (AgxwG17RenderNoteDroppedLocked) */
     unsigned drop_journal;
     ULONG drop_where;
@@ -126,7 +132,29 @@ BOOLEAN AgxwResolveSetRootContextLocked(HANDLE hContext, PAGXW_ADAPTER Adapter, 
     return model.set_root_vm_id != 0u;
 }
 NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root)
-{ (void)Adapter; (void)VmId; model.set_root_published++; model.set_root_root = Root; return STATUS_SUCCESS; }
+{
+    (void)Adapter; (void)VmId;
+    model.set_root_published++;
+    model.set_root_root = Root;
+    model.publish_zero = model.publish_probe ? model.publish_probe(Root) : -1;
+    return STATUS_SUCCESS;
+}
+static void model_add_cpu_page(void *va, uint64_t pa)
+{
+    if (model.cpu_pages < 16u) {
+        model.cpu_page[model.cpu_pages].va = (uintptr_t)va;
+        model.cpu_page[model.cpu_pages++].pa = pa;
+    }
+}
+PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress)
+{
+    PHYSICAL_ADDRESS r;
+    r.QuadPart = 0;
+    for (unsigned i = 0; i < model.cpu_pages; i++)
+        if ((uintptr_t)BaseAddress >= model.cpu_page[i].va && (uintptr_t)BaseAddress < model.cpu_page[i].va + 16384u)
+            r.QuadPart = (LONGLONG)(model.cpu_page[i].pa + ((uintptr_t)BaseAddress - model.cpu_page[i].va));
+    return r;
+}
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter) { (void)Adapter; model.g17_flush_notes++; }
 VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Where, LONG Status,
