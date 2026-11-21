@@ -1288,9 +1288,15 @@ static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
     return STATUS_SUCCESS;
 }
 
+/* Rule B (B22): a twin made for VidMm's table at VidMmCpuAddress starts as
+ * a copy of that page, which keeps an evicted and restored table lossless.
+ * On an InitialUpdate the table is new to VidMm; the page may be one VidMm
+ * recycled from another process and still hold the hardware-format entries
+ * the driver wrote there for that process, so a new twin is zeroed instead
+ * and VidMm's initialization fills it. */
 static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
     PAGXW_PAGE_TABLE_TRANSACTION Transaction,
-    PVOID VidMmCpuAddress, HANDLE OwnerProcess,
+    PVOID VidMmCpuAddress, HANDLE OwnerProcess, BOOLEAN InitialUpdate,
     PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
 {
     PHYSICAL_ADDRESS canonical;
@@ -1302,7 +1308,7 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
         return STATUS_DATATYPE_MISALIGNMENT;
     return AgxwPageTableTransactionPrepareShadowLocked(
         Transaction, (uint64_t)canonical.QuadPart,
-        VidMmCpuAddress, OwnerProcess, ShadowOut);
+        InitialUpdate ? NULL : VidMmCpuAddress, OwnerProcess, ShadowOut);
 }
 
 /* Release the shared page-table transaction, zeroing only what was used.
@@ -3958,6 +3964,7 @@ static NTSTATUS AgxwUpdatePageTable(
     uint32_t encoded_shadowed = 0u;
     uint32_t first_shadow_index = UINT32_MAX;
     uint32_t table_invalidated = 0u;
+    BOOLEAN clear_canonical = FALSE;
 
     RtlZeroMemory(&single_page_apply, sizeof(single_page_apply));
     AgxwCaptureUpdate(Adapter, Update, FALSE);
@@ -4274,7 +4281,8 @@ static NTSTATUS AgxwUpdatePageTable(
     }
     status = AgxwPageTableTransactionPrepareCpuShadowLocked(
         table_transaction, Update->PageTableAddress.CpuVirtual,
-        Update->hProcess, &table_shadow);
+        Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
+        &table_shadow);
     if (!NT_SUCCESS(status)) {
         AgxwPageTableTransactionAbortLocked(table_transaction);
         AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
@@ -4443,6 +4451,18 @@ static NTSTATUS AgxwUpdatePageTable(
      * dirty old bytes copy through mappings proven during preflight, embedded
      * lookup entries publish under DeviceLock, then the exact staged PTE image
      * becomes canonical and hardware-visible. */
+    /* Rule B (B22): a twin made by this InitialUpdate started zeroed, not as
+     * a copy of VidMm's page; that page may still hold another process's
+     * entries outside the range written here, which a later eviction and
+     * restore would copy back into a twin. Read before the commit scrubs the
+     * transaction; the page is cleared below. */
+    if ((flags & 0x2u) != 0u) {
+        for (index = 0u; index < table_transaction->ShadowCount; index++) {
+            if (table_transaction->Shadow[index].Shadow == table_shadow &&
+                table_transaction->Shadow[index].NewShadow)
+                clear_canonical = TRUE;
+        }
+    }
     AgxwCommitAllocationLeafTransactionLocked(leaf_transaction);
     leaf_transaction = NULL;
     AgxwPageTableTransactionCommitLocked(table_transaction);
@@ -4480,6 +4500,16 @@ static NTSTATUS AgxwUpdatePageTable(
      * and FlushTlb is the visibility boundary, so ordinary volatile 64-bit
      * stores are the required contract here. Publish canonical first, then
      * the live hardware table. */
+    if (clear_canonical) {
+        volatile LONG64 *canonical_page =
+            (volatile LONG64 *)Update->PageTableAddress.CpuVirtual;
+
+        for (index = 0u;
+             index < (uint32_t)(AGXW_PAGE_SIZE / sizeof(uint64_t)); index++) {
+            if (index - destination_index >= output_count)
+                canonical_page[index] = 0;
+        }
+    }
     for (index = 0; index < output_count; index++) {
         canonical_destination[index] = (LONG64)staged[index];
         if (index - g17_skip_first < g17_skip_count) {
@@ -4679,7 +4709,8 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
             return InternalStatus;
         status = AgxwPageTableTransactionPrepareCpuShadowLocked(
             table_transaction, Update->PageTableAddress.CpuVirtual,
-            Update->hProcess, &table_shadow);
+            Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
+            &table_shadow);
         if (!NT_SUCCESS(status)) {
             /* Nowhere to write the invalidation: keep the failure (D11). */
             AgxwPageTableTransactionAbortLocked(table_transaction);
