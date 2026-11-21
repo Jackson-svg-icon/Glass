@@ -2696,20 +2696,69 @@ static BOOLEAN AgxwBindEmptyRootTwinLocked(
     return TRUE;
 }
 
-/* Part 8, for SetRootPageTable (AppleAgxWddm.h). Not written yet: the cases
- * come first. */
+/* Part 8, for SetRootPageTable (178-setroot, the coordinator's ruling on
+ * open point 3: a smaller NumEntries is honoured by forcing the root twin's
+ * entries at or above it invalid; FAILURE-MODES-178-paging.md S1-S8).
+ * - Which twin: the live twin at RootHardwarePhysical, only when it is a
+ *   root of exactly OwnerProcess (AgxwShadowIsRootOfLocked: owned by it and
+ *   recorded as its root, or the twin its own root record names), not
+ *   prepared by a transaction, of no other known level, and only while no
+ *   page-table transaction is open.
+ * - What it writes: entries FirstEntry to the root's last
+ *   (agxw_page_table_entry_count(2): 8 at a 39-bit IAS, 64 at J813's 42),
+ *   invalid, in the twin only. VidMm's page is not touched: a root VidMm
+ *   moves is followed by another SetRoot, which forces them again.
+ * - Bookkeeping: an entry written invalid loses its COPY mark (it no longer
+ *   holds what a COPY wrote; PagingCopyMarkedTwins follows). The frame
+ *   summary only ever gains bits, and a root names tables, not leaf
+ *   frames, so it stays right. Generation is the twin's binding epoch,
+ *   which an entry write does not change (an UPDATE's commit does not
+ *   either). The level is unchanged.
+ * - *ValidBefore: how many of those entries were valid before the write.
+ * - FALSE, with nothing written and *ValidBefore 0, when the twin is not
+ *   that process's root or a transaction is open. TRUE otherwise, also when
+ *   FirstEntry is past the last entry (nothing to write).
+ * - It marks, flushes and journals nothing: a shrink is legal, the caller
+ *   counts and journals, and the GPU translation cache is boot 2's
+ *   (MEMORY-MODEL.md). FirstEntry 0 covers NumEntries 0.
+ * DeviceLock held. */
 _Use_decl_annotations_
 BOOLEAN AgxwRootTwinInvalidateFromLocked(
     PAGXW_ADAPTER Adapter, uint64_t RootHardwarePhysical, HANDLE OwnerProcess,
     ULONG FirstEntry, ULONG *ValidBefore)
 {
-    AGXW_UNUSED(Adapter);
-    AGXW_UNUSED(RootHardwarePhysical);
-    AGXW_UNUSED(OwnerProcess);
-    AGXW_UNUSED(FirstEntry);
+    const ULONG entries = (ULONG)agxw_page_table_entry_count(2u);
+    PAGXW_PAGE_TABLE_SHADOW twin = NULL;
+    volatile LONG64 *hardware;
+    ULONG index;
+
     if (ValidBefore != NULL)
         *ValidBefore = 0u;
-    return FALSE;
+    if (Adapter == NULL || ValidBefore == NULL || OwnerProcess == NULL ||
+        RootHardwarePhysical == 0u || Adapter->PageTableShadows == NULL ||
+        entries == 0u || entries > AGXW_TWIN_ENTRIES ||
+        InterlockedCompareExchange(&Adapter->PageTableTransactionInUse, 0, 0) != 0)
+        return FALSE;
+    for (index = 0u; twin == NULL && index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+
+        if (shadow->InUse && shadow->HardwareCpuAddress != NULL &&
+            (uint64_t)shadow->HardwarePhysicalAddress.QuadPart == RootHardwarePhysical)
+            twin = shadow;
+    }
+    if (twin == NULL || twin->Prepared ||
+        (twin->TableUnit != 0u && twin->TableLevel != 2u) ||
+        !AgxwShadowIsRootOfLocked(Adapter, twin, OwnerProcess))
+        return FALSE;
+    hardware = (volatile LONG64 *)twin->HardwareCpuAddress;
+    for (index = FirstEntry; index < entries; index++) {
+        if ((((uint64_t)hardware[index]) & NTASI_AGX_UAT_PTE_VALID) != 0u)
+            (*ValidBefore)++;
+        hardware[index] = 0;
+        AgxwCopyMarkClearLocked(Adapter, twin, index);
+    }
+    KeMemoryBarrier();
+    return TRUE;
 }
 
 /* DeviceLock held. Rule B: TRUE when HardwarePhysical is a live twin owned by
