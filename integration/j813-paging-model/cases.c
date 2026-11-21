@@ -574,6 +574,25 @@ static void c_unmap_cuts_table_page(void)
     CHECK(sm == 0 && sh->BackingBound, "setup: the table page is mapped and its twin bound (0x%08x)", sm);
     CHECK(legal_answer(su), "an unmap that cuts a 16 KiB table page is not refused (0x%08x, detail %ld)",
           su, (long)A.PagingFailureDetail);
+    {
+        D3DGPU_PHYSICAL_ADDRESS ad;
+        uint64_t pa = 0;
+        BOOLEAN ok;
+        PFN_NUMBER fresh[4] = {0x210000u, 0x210001u, 0x210002u, 0x210003u};
+        NTSTATUS sr;
+
+        memset(&ad, 0, sizeof(ad));
+        ad.SegmentId = AGXW_SEGMENT_APERTURE;
+        ad.SegmentOffset = (UINT64)512 * PAGE_SIZE;
+        ok = RESOLVE(&ad, (SIZE_T)AGXW_PAGE_SIZE, AGXW_RESOLVE_TABLE, &pa);
+        sr = vidmm_map(NULL, NULL, 514, 4, 0, fresh);     /* new pages where the cut ones were */
+        CHECK(su == STATUS_SUCCESS && sh->InUse && !sh->BackingBound && sh->LastBackingAperturePage == 512u &&
+              !ok && sr == 0 && !sh->BackingBound,
+              "the cut twin is detached as a contained one is: still ours (in use), unbound, its last binding kept; "
+              "a TABLE resolve of its offset gets no address; new pages mapped at the cut offsets do not rebind it "
+              "(in use %u, bound %u, last %zu, resolve %u)", sh->InUse, sh->BackingBound,
+              (size_t)sh->LastBackingAperturePage, ok);
+    }
 }
 
 static void c_operations_recorded(void)
