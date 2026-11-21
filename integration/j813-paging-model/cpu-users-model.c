@@ -68,5 +68,23 @@ BOOLEAN AgxwReferenceDisplayAllocation(PAGXW_ADAPTER Adapter, HANDLE AllocationH
     return TRUE;
 }
 BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+/* The old binding's identity checks (the shadow lookup, the source pages,
+ * the alias): all answer that the binding is the allocation's own. */
+static PAGXW_ALLOCATION um_shadow_owner;
+static SIZE_T um_shadow_page;
+static NTSTATUS AgxwFindAllocationShadowPhysicalLocked(PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+                                                       AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut)
+{
+    (void)Adapter; (void)PhysicalAddress;
+    *AllocationOut = um_shadow_owner;
+    *PageIndexOut = um_shadow_page;
+    return STATUS_SUCCESS;
+}
+static BOOLEAN AgxwAllocationSourcePagesMapped(const AGXW_ADAPTER *Adapter, const AGXW_ALLOCATION *Allocation,
+                                               const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
+{ (void)Adapter; (void)Allocation; (void)SourcePa; return TRUE; }
+static BOOLEAN AgxwMemorySourceAliasMatches(const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
+                                            const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
+{ (void)Alias; (void)SourcePa; return TRUE; }
 const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter)
 { (void)Adapter; return agxw_profile_lookup(AGXW_PROFILE_J813); }

@@ -144,12 +144,44 @@ static void u_mark(void)
     }
 }
 
+
+static void u_old_binding(void)
+{
+    AGXW_LEAF_TRANSACTION_PAGE plan;
+    NTSTATUS busy, waived;
+
+    ubegin("c11d_old_binding_writer_waived");
+    memset(&plan, 0, sizeof(plan));
+    N.ShadowPageCount = 1u;
+    plan.Allocation = &N;
+    plan.PageIndex = 0u;
+    plan.WasBound = TRUE;
+    plan.OldRecord = &records[0];
+    records[0].Alias.Mdl = (PMDL)&records[0];
+    um_shadow_owner = &N;
+    um_shadow_page = 0u;
+    N.SubmissionReferenceCount = 1;           /* GPU work references the allocation */
+    busy = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
+    {
+        LONG detail = UA.PagingFailureDetail;
+        UA.PagingShadowWriterWaived = 1;      /* the forced UPDATE past the gate's bound */
+        UA.PagingFailureDetail = 0;
+        waived = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
+        UA.PagingShadowWriterWaived = 0;
+        UCHECK(busy == STATUS_DEVICE_BUSY && detail == 185 && waived == STATUS_SUCCESS,
+               "the old binding's writer check refuses while GPU work references the allocation (185), and only "
+               "the forced update's waiver lets it through (0x%08x detail %ld, waived 0x%08x)", busy, (long)detail,
+               waived);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     u_cdd_present();
     u_primary_cpu_write();
     u_mark();
+    u_old_binding();
     printf("CPU-USERS END failures=%u\n", ufails);
     return 0;
 }

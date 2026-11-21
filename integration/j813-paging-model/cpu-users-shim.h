@@ -17,13 +17,16 @@ typedef enum { MmNonCached = 0, MmCached = 1, MmWriteCombined = 2 } MEMORY_CACHI
 typedef struct _AGXW_ALLOCATION AGXW_ALLOCATION, *PAGXW_ALLOCATION;
 typedef struct _AGXW_KERNEL_ALLOCATION {
     PMDL Mdl; PVOID CpuAddress; uint64_t *PhysicalPages; SIZE_T PageCount, Size; MEMORY_CACHING_TYPE CacheType;
-} AGXW_KERNEL_ALLOCATION;
+} AGXW_KERNEL_ALLOCATION, *PAGXW_KERNEL_ALLOCATION;
 typedef struct _AGXW_SHADOW_LOOKUP_ENTRY {
     PAGXW_ALLOCATION Allocation; SIZE_T PageIndex; uint64_t PhysicalAddress, Generation; PVOID Record;
     struct _AGXW_SHADOW_LOOKUP_ENTRY *Next;
 } AGXW_SHADOW_LOOKUP_ENTRY;
+typedef struct _AGXW_ALLOCATION_SOURCE_ALIAS { PMDL Mdl; MEMORY_CACHING_TYPE CacheType; } AGXW_ALLOCATION_SOURCE_ALIAS,
+    *PAGXW_ALLOCATION_SOURCE_ALIAS;
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
     ULONG State; PAGXW_ALLOCATION Allocation; SIZE_T PageIndex; AGXW_KERNEL_ALLOCATION Backing;
+    AGXW_ALLOCATION_SOURCE_ALIAS Alias;
     struct ntasi_agx_bo_shadow_page Page; AGXW_SHADOW_LOOKUP_ENTRY Lookup; volatile LONG DisplayReferenceCount;
 } AGXW_ALLOCATION_FALLBACK_RECORD, *PAGXW_ALLOCATION_FALLBACK_RECORD;
 struct _AGXW_ALLOCATION {
@@ -45,4 +48,12 @@ typedef struct _AGXW_DISPLAY_ALLOCATION_VIEW {
 } AGXW_DISPLAY_ALLOCATION_VIEW, *PAGXW_DISPLAY_ALLOCATION_VIEW;
 struct agxw_aperture_resolve_diag;
 #define AGXW_ALLOCATION_MAGIC 0x414c5847u
+#define AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE 185u
+enum agxw_leaf_transaction_action { AGXW_LEAF_TRANSACTION_DIRECT = 1, AGXW_LEAF_TRANSACTION_REPLAY = 2,
+                                    AGXW_LEAF_TRANSACTION_REPLACE = 3 };
+typedef struct _AGXW_LEAF_TRANSACTION_PAGE {
+    AGXW_ALLOCATION *Allocation; SIZE_T PageIndex; enum agxw_leaf_transaction_action Action;
+    uint64_t DriverProtection, EncodedPte; BOOLEAN Valid, WasBound, OldDirty;
+    PAGXW_ALLOCATION_FALLBACK_RECORD OldRecord, PreparedRecord;
+} AGXW_LEAF_TRANSACTION_PAGE;
 #define AGXW_CDD_PRESENT_MAX_RECTS 64u

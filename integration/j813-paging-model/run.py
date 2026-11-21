@@ -90,7 +90,7 @@ MEMORY_FUNCTIONS = [
     'AgxwCddRectInside', 'AgxwCddFormatsByteCompatible', 'AgxwStandardCpuReadyLocked', 'AgxwStandardCddLocked',
     'AgxwPrimaryWriteAllocationValid', 'AgxwPrimaryCpuBeginLocked', 'AgxwPrimaryCpuRowLocked',
     'AgxwPrimaryCpuEndLocked', 'AgxwStandardBackingCpuUserLocked', 'AgxwStandardBackingRevokeCpuUsersLocked',
-    'AgxwStandardBackingClearRevokedLocked',
+    'AgxwStandardBackingClearRevokedLocked', 'AgxwLeafTransactionValidateOldBindingLocked',
 ]
 MEMORY_OPTIONAL_FUNCTIONS = ['AgxwAllocationBackingRevokedLocked']
 # Part 3, step 5: the display's removal pass, from km/AppleAgxWddmDisplay.c (the third program,

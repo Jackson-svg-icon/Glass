@@ -2306,6 +2306,66 @@ static void c_virtual_ops(void)
           "refused before any byte (0x%08x 0x%08x, untouched %d)", s1, s2, v_untouched(fy1, 0, 16384));
 }
 
+
+/* ---- part 4, step 1: detail 185 past its bound (ruling 2) ------------- */
+
+static void c_shadow_writer(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[3], su;
+
+    begin("C", "c12_update_shadow_writer_past_bound");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[2], &su);                  /* leaf 0 names X */
+    model.shadow_writer = TRUE;                               /* GPU work still writes the old binding */
+    model.gate_never = TRUE;                                  /* and never completes */
+    model.on_delay = NULL;
+    {
+        unsigned flushes = model.g17_flush_notes;
+        uint64_t before = t ? twin_get(t, 0) : 0u;
+        NTSTATUS sm;
+
+        u_ptes_aperture(20100);                               /* VidMm moves the leaf to Y */
+        sm = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+        CHECK(all_success(s, 3) && su == 0 && t != NULL && leaf_names(before, (uintptr_t)x, 0) && sm == 0 &&
+              A.PagingPoisoned == 1 && model.gate_waits == 1u && model.g17_flush_notes > flushes &&
+              leaf_names(twin_get(t, 0), (uintptr_t)y, 0) && !leaf_names(twin_get(t, 0), (uintptr_t)x, 0) &&
+              page_get(vidmm_table_page, 0) == twin_get(t, 0),
+              "an UPDATE whose shadow-writer gate is held past its bound is applied: the adapter stops taking GPU "
+              "work, the GPU is cut off and flushed, the new leaf is written and no leaf it removes is reachable "
+              "when it returns (0x%08x, poisoned %ld, flushes +%u, leaf 0x%llx)", sm, (long)A.PagingPoisoned,
+              model.g17_flush_notes - flushes, t ? (unsigned long long)twin_get(t, 0) : 0ull);
+        CHECK(A.PagingShadowWriterWaived == 0 && A.PagingShadowWriterForced == 1,
+              "the writer check is waived for that one update only, and the forced update is counted (waived %ld, "
+              "forced %ld)", (long)A.PagingShadowWriterWaived, (long)A.PagingShadowWriterForced);
+    }
+
+    begin("C", "c12b_update_shadow_writer_clears");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[2], &su);
+    model.shadow_writer = TRUE;                               /* the work completes: the gate is acquired */
+    u_ptes_aperture(20100);
+    {
+        NTSTATUS sm = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+        CHECK(all_success(s, 3) && sm == 0 && A.PagingPoisoned == 0 && A.PagingShadowWriterForced == 0 &&
+              t != NULL && leaf_names(twin_get(t, 0), (uintptr_t)y, 0),
+              "a writer whose work completes within the bound is waited for and the UPDATE retried, nothing "
+              "forced (0x%08x, poisoned %ld, forced %ld)", sm, (long)A.PagingPoisoned,
+              (long)A.PagingShadowWriterForced);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2334,6 +2394,7 @@ int main(void)
     b_reserve_diagnostics();
     a_rebuild();
     c_virtual_ops();
+    c_shadow_writer();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
 }

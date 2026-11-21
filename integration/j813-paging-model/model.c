@@ -26,6 +26,10 @@ static struct {
     unsigned raw_table_journal;
     uint64_t plan_size;                     /* every allocation's size (the paging plan) */
     BOOLEAN native_local;                   /* allocations are local-segment ones (the non-G17 adapter) */
+    /* detail 185: GPU work still writes the shadow a leaf's old binding names;
+     * the gate is held past its bound (the work never completes) */
+    BOOLEAN shadow_writer, gate_never;
+    unsigned gate_waits;
     unsigned local_virtual_ops, frame_ops;  /* Memory.c's local VIRTUAL path taken; frame copies and fills */
     /* the twin-reserve exhaustion journal (AgxwG17RenderJournalTwinExhausted) */
     unsigned twin_journal;
@@ -165,7 +169,19 @@ VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter, ULONG Kind) { (void)Adapter; 
 VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 VOID AgxwG17RenderJournalRawTablePage(PAGXW_ADAPTER Adapter, ULONG Where, uint64_t Physical)
 { (void)Adapter; (void)Where; (void)Physical; model.raw_table_journal++; }
-NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_SUCCESS; }
+/* Memory.c's gate: acquired once the shadow writer's work completes, or
+ * STATUS_IO_TIMEOUT after its bound (3 x 5 s) when the work never does. */
+NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
+{
+    (void)Adapter;
+    model.gate_waits++;
+    if (model.shadow_writer && model.gate_never) {
+        model.time += UINT64_C(15) * 10000000u;
+        return STATUS_IO_TIMEOUT;
+    }
+    model.shadow_writer = FALSE;
+    return STATUS_SUCCESS;
+}
 VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 NTSTATUS AgxwMemoryPagingTransferLocked(PAGXW_ADAPTER Adapter, DXGKARG_BUILDPAGINGBUFFER *Args)
 { (void)Adapter; (void)Args; return model.transfer_status; }
@@ -384,7 +400,13 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(PAGXW_ADAPTER Adapter, HANDL
     uint64_t AllocationOffset, const struct agxw_dxgk_pte *SourceGroups, uint32_t GroupCount,
     uint64_t DriverProtection, uint64_t *EncodedPtes, PAGXW_ALLOCATION_LEAF_TRANSACTION *TransactionOut)
 {
-    (void)Adapter; (void)AllocationHandle; (void)AllocationOffset;
+    (void)AllocationHandle; (void)AllocationOffset;
+    /* Phase 2's writer check (AgxwLeafTransactionValidateOldBindingLocked):
+     * the old binding's allocation has GPU work, unless the check is waived. */
+    if (model.shadow_writer && Adapter->PagingShadowWriterWaived == 0) {
+        Adapter->PagingFailureDetail = AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE;
+        return STATUS_DEVICE_BUSY;
+    }
     model_leaf_tx.valid = 0u;
     for (uint32_t i = 0; i < GroupCount; i++) {
         if (agxw_pte_group_coalesce(&SourceGroups[i * AGXW_PTE_GROUP_COALESCE_4K], AGXW_PTE_GROUP_COALESCE_4K,

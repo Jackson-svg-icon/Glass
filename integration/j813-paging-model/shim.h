@@ -68,6 +68,7 @@ typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 #define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035L)
 #define STATUS_INVALID_ADDRESS ((NTSTATUS)0xC0000141L)
 #define STATUS_CANCELLED ((NTSTATUS)0xC0000120L)
+#define STATUS_NOT_FOUND ((NTSTATUS)0xC0000225L)
 #define STATUS_DEVICE_DATA_ERROR ((NTSTATUS)0xC000009CL)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3L)
@@ -371,6 +372,8 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingRebuildInvalidatedEntries;
     /* VIRTUAL_TRANSFER and VIRTUAL_FILL that left at the revoked mark or a range under revocation */
     volatile LONG PagingVirtualOpsLeft;
+    /* detail 185 past its bound: the writer check waived for one forced UPDATE, and the count */
+    volatile LONG PagingShadowWriterWaived, PagingShadowWriterForced;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;
