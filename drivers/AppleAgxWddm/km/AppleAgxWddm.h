@@ -5013,8 +5013,39 @@ BOOLEAN AgxwG17RenderJournalQueryFirst(PAGXW_ADAPTER Adapter, ULONG Type, LONG S
 /* 0.20.3.0 U2c: a failing query's probe write is due (first pair, or a second since the last). */
 BOOLEAN AgxwG17RenderQueryFailureWriteDue(PAGXW_ADAPTER Adapter, BOOLEAN FirstPair);
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
-/* DeviceLock held. */
+/* DeviceLock held. Besides STATUS_SUCCESS, two answers are about this VM's
+ * slot alone (REFUSALS-FATAL bug 4): AGXW_G17_SET_ROOT_NOT_READY, the VM has
+ * no TTBAT slot, context or empty root assigned; AGXW_G17_SET_ROOT_SLOT_TAKEN,
+ * its first publication found the slot holding something, which is never
+ * overwritten. SetRootPageTable marks the process for those two. Every other
+ * failure (no G17 state, the session lost or not usable, the firmware holding
+ * the handoff lock, an invalid root) is the adapter's. */
+#define AGXW_G17_SET_ROOT_NOT_READY STATUS_DEVICE_NOT_READY
+#define AGXW_G17_SET_ROOT_SLOT_TAKEN STATUS_CONFLICTING_ADDRESSES
 NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Root);
+/* REFUSALS-FATAL bug 4 (boot 178): SetRootPageTable outcomes that are one
+ * process's, never the adapter's. The marks are recorded on the process like
+ * a dropped update (AgxwProcessNoteDroppedUpdateLocked, operation
+ * AGXW_RULE_B_OPERATION_SET_ROOT, level 2), so every later G17 submit of its
+ * devices is refused (AgxwG17RenderBindsDroppedLocked): a NumEntries other
+ * than the root's own, the backend's NOT_READY, its PUBLISH_FAILED with the
+ * slot taken. DESIRED_EMPTY_BOUND is a success: the process's empty root twin
+ * published before its first level-2 publish. */
+#define AGXW_SET_ROOT_MARK_ENTRY_COUNT 40u
+#define AGXW_SET_ROOT_MARK_NOT_READY 41u
+#define AGXW_SET_ROOT_MARK_PUBLISH_FAILED 42u
+#define AGXW_SET_ROOT_DESIRED_EMPTY_BOUND 43u
+/* DeviceLock held: count one of the four (Detail) in the G17 render state.
+ * A mark is journalled at counts 1, 2, 4, ... of its own count as SET_ROOT
+ * PAGING_DROPPED: where = agxw_g17_ddi_drop_where(SET_ROOT, 2, 0, Detail,
+ * ProcessMarks), status = Status, detail = agxw_g17_ddi_drop_detail(Value,
+ * the count, 0, 0, 0, 0), Value being NumEntries for the entry count and the
+ * refused root for the backend's two. The journal's writer
+ * (AgxwG17RenderFlushJournal) also writes the four counts as driver-key
+ * REG_DWORDs: AgxwSetRootDesiredEmptyBinds, AgxwSetRootEntryCountMarks,
+ * AgxwSetRootNotReadyMarks, AgxwSetRootPublishFailedMarks. */
+VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG Status, LONG ProcessMarks,
+                                    ULONG64 Value);
 BOOLEAN AgxwG17RenderVmRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t *Root);
 BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t *Context,
                                   uint64_t *TtbatPhysical);

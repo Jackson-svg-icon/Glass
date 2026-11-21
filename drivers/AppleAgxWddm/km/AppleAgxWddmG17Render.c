@@ -240,6 +240,13 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG StickyDrops;
     /* Rule B (interlocked): twin-reserve exhaustions. */
     volatile LONG TwinExhaustions;
+    /* REFUSALS-FATAL bug 4 (interlocked): SetRootPageTable outcomes charged
+     * to one process (AgxwG17RenderNoteSetRootLocked); the flush writes them
+     * as driver-key DWORDs of the same names prefixed Agxw. */
+    volatile LONG SetRootDesiredEmptyBinds;
+    volatile LONG SetRootEntryCountMarks;
+    volatile LONG SetRootNotReadyMarks;
+    volatile LONG SetRootPublishFailedMarks;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -737,6 +744,30 @@ static VOID AgxwG17rPersistRefusal(AGXW_G17R_STATE *St)
     (VOID)InterlockedExchange(&St->RefusalCountPending, 1);
 }
 
+/* REFUSALS-FATAL bug 4: the SetRoot counts, next to the journal in the
+ * driver key (PASSIVE, the flush owner), once any is non-zero. They survive
+ * the journal ring's wrap; the end-of-boot read takes them from `reg query`. */
+static VOID AgxwG17rWriteSetRootCounts(AGXW_G17R_STATE *St, HANDLE Key)
+{
+    static const PCWSTR names[4] = {L"AgxwSetRootDesiredEmptyBinds", L"AgxwSetRootEntryCountMarks",
+                                    L"AgxwSetRootNotReadyMarks", L"AgxwSetRootPublishFailedMarks"};
+    UNICODE_STRING name;
+    ULONG values[4];
+    ULONG i;
+
+    values[0] = (ULONG)InterlockedCompareExchange(&St->SetRootDesiredEmptyBinds, 0, 0);
+    values[1] = (ULONG)InterlockedCompareExchange(&St->SetRootEntryCountMarks, 0, 0);
+    values[2] = (ULONG)InterlockedCompareExchange(&St->SetRootNotReadyMarks, 0, 0);
+    values[3] = (ULONG)InterlockedCompareExchange(&St->SetRootPublishFailedMarks, 0, 0);
+    if ((values[0] | values[1] | values[2] | values[3]) == 0u)
+        return;
+    for (i = 0; i < 4u; i++)
+    {
+        RtlInitUnicodeString(&name, names[i]);
+        (VOID)ZwSetValueKey(Key, &name, 0, REG_DWORD, &values[i], (ULONG)sizeof(values[i]));
+    }
+}
+
 _Use_decl_annotations_
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
 {
@@ -787,6 +818,7 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
             RtlInitUnicodeString(&name, L"AgxwG17DdiJournal");
             status = ZwSetValueKey(key, &name, 0, REG_BINARY, &st->JournalCopy,
                                    (ULONG)sizeof(st->JournalCopy));
+            AgxwG17rWriteSetRootCounts(st, key);
             if (urgent != 0)
                 (VOID)ZwFlushKey(key);
             ZwClose(key);
@@ -1438,11 +1470,12 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
         return STATUS_INVALID_DEVICE_STATE;
     vm = &st->Vm[VmId];
     where = AGXW_G17R_WHERE(VmId, vm->Context, 0);
+    /* Bug 4: this VM's own record, so the caller charges its process. */
     if (!vm->Assigned || vm->Context == 0u || vm->EmptyRootCpu == NULL)
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_NOT_READY,
-                       STATUS_INVALID_DEVICE_STATE, where, Root);
-        return STATUS_INVALID_DEVICE_STATE;
+                       AGXW_G17_SET_ROOT_NOT_READY, where, Root);
+        return AGXW_G17_SET_ROOT_NOT_READY;
     }
     if (Root == 0u || (Root & (AGXW_G17R_PAGE - 1u)) != 0u || (Root >> 48) != 0u)
     {
@@ -1471,7 +1504,12 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PUBLISH_FAILED, result,
                        where, ttb0);
-        return STATUS_DEVICE_HARDWARE_ERROR;
+        /* Bug 4: only a first publication that found this VM's slot taken
+         * (left as it is) is about this VM alone; a session that is not usable
+         * or a handoff lock the firmware keeps is the adapter's. */
+        return result == AGXW_G17_BOOT_ERR_BUSY && !vm->Published && !vm->HandOff
+                   ? AGXW_G17_SET_ROOT_SLOT_TAKEN
+                   : STATUS_DEVICE_HARDWARE_ERROR;
     }
     /* A job not yet rebound to this VM has nothing under its tables. */
     if (vm->Published && vm->Job != NULL && !vm->Stale && !vm->HandOff)
@@ -1491,6 +1529,40 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
                                                                : AGXW_G17_REASON_PUBLISH_FAILED,
                    STATUS_SUCCESS, where, ttb0);
     return STATUS_SUCCESS;
+}
+
+/* REFUSALS-FATAL bug 4, DeviceLock held: a SetRootPageTable outcome charged
+ * to one process (layout and the persisted names in AppleAgxWddm.h). The
+ * bind is a success and only counted; a mark is counted and journalled at
+ * counts 1, 2, 4, ... of its own count (urgent: written and flushed). */
+_Use_decl_annotations_
+VOID AgxwG17RenderNoteSetRootLocked(PAGXW_ADAPTER Adapter, ULONG Detail, LONG Status, LONG ProcessMarks,
+                                    ULONG64 Value)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    volatile LONG *counter;
+    LONG count;
+
+    if (st == NULL)
+        return;
+    if (Detail == AGXW_SET_ROOT_DESIRED_EMPTY_BOUND)
+        counter = &st->SetRootDesiredEmptyBinds;
+    else if (Detail == AGXW_SET_ROOT_MARK_ENTRY_COUNT)
+        counter = &st->SetRootEntryCountMarks;
+    else if (Detail == AGXW_SET_ROOT_MARK_NOT_READY)
+        counter = &st->SetRootNotReadyMarks;
+    else if (Detail == AGXW_SET_ROOT_MARK_PUBLISH_FAILED)
+        counter = &st->SetRootPublishFailedMarks;
+    else
+        return;
+    count = InterlockedIncrement(counter);
+    (VOID)InterlockedExchange(&st->JournalDirty, 1);
+    if (Detail == AGXW_SET_ROOT_DESIRED_EMPTY_BOUND || count <= 0 || (count & (count - 1)) != 0)
+        return;
+    AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PAGING_DROPPED, Status,
+                   agxw_g17_ddi_drop_where(AGXW_RULE_B_OPERATION_SET_ROOT, 2u, 0u, Detail,
+                                           ProcessMarks > 0 ? (uint32_t)ProcessMarks : 0u),
+                   agxw_g17_ddi_drop_detail(Value, (uint32_t)count, 0u, 0, 0, 0));
 }
 
 _Use_decl_annotations_
