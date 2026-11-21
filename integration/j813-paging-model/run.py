@@ -81,7 +81,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwUpdatePageTablePastBoundLocked',
                       # Part 4, step 2: COPY_PAGE_TABLE_ENTRIES.
                       'AgxwCopyRangeTwinLocked', 'AgxwLeafTwinBaseVaLocked', 'AgxwCopyRangeSkippedLocked',
-                      'AgxwCopyPageTableEntriesLocked']
+                      'AgxwCopyPageTableEntriesLocked',
+                      # Part 5: the inverse of the paging process's one-entry table mapping.
+                      'AgxwEntryNamesLiveTwinLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',

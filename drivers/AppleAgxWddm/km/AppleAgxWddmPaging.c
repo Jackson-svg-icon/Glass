@@ -4829,6 +4829,25 @@ static VOID AgxwNoteTableEntriesInvalidatedLocked(
         adapter_count);
 }
 
+/* Part 5 (C68): a valid leaf entry names a live twin's 16 KiB page (the
+ * paging process's mapping of one of its page tables). DeviceLock held. */
+static BOOLEAN AgxwEntryNamesLiveTwinLocked(PAGXW_ADAPTER Adapter, uint64_t Entry)
+{
+    const uint64_t frame = AgxwUatEntryFrame(Entry);
+    ULONG index;
+
+    if ((Entry & NTASI_AGX_UAT_PTE_VALID) == 0u || Adapter->PageTableShadows == NULL)
+        return FALSE;
+    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+        const PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+
+        if (shadow->InUse && shadow->HardwarePhysicalAddress.QuadPart > 0 &&
+            ((uint64_t)shadow->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS) == frame)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static NTSTATUS AgxwUpdatePageTable(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
@@ -5327,13 +5346,23 @@ static NTSTATUS AgxwUpdatePageTable(
         destination_index;
 
     /* G17 partial leaf: refuse rather than zero a live group. Groups the
-     * driver-range guard keeps are not written to the twin and are exempt. */
+     * driver-range guard keeps are not written to the twin and are exempt.
+     * Part 5 (C68): so is the exact inverse of the paging process's one-
+     * entry table mapping (the construction shape admitted above as
+     * initial_table_leaf): one invalid logical entry at a group's start, no
+     * InitialUpdate, whose 16 KiB hardware entry names a live twin. That
+     * entry is the table's mapping alone; no neighbouring page lives in it. */
     if (g17_partial_leaf) {
         for (index = 0; index < output_count; index++) {
             if (index - g17_skip_first < g17_skip_count)
                 continue;
             if ((((uint64_t)hardware_destination[index]) &
-                 NTASI_AGX_UAT_PTE_VALID) != 0u) {
+                 NTASI_AGX_UAT_PTE_VALID) != 0u &&
+                !(output_count == 1u && Update->NumPageTableEntries == 1u &&
+                  (Update->StartIndex % group_size) == 0u &&
+                  g17_partial_valid == 0u && (flags & 0x2u) == 0u &&
+                  AgxwEntryNamesLiveTwinLocked(
+                      Adapter, (uint64_t)hardware_destination[index]))) {
                 AgxwPageTableTransactionAbortLocked(table_transaction);
                 AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
                 return AgxwUpdateRefuse(
