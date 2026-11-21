@@ -112,6 +112,64 @@ def marker_check(name, data, marker):
         raise Stop(f'{name}: the version marker {marker!r} occurs {n} times (want exactly 1)')
 
 
+def parse_coff_imports(text):
+    """`llvm-readobj --coff-imports` text -> sorted list of 'dll!symbol' (dll lower case); ordinal imports as
+    'dll!#ordinal'. Refuses a text it cannot read completely (see kernel_import_gate)."""
+    found, dll, blocks = [], None, 0
+    for line in text.splitlines():
+        s = line.strip()
+        if s in ('Import {', 'DelayImport {'):
+            blocks, dll = blocks + 1, None
+        elif s.startswith('Name: '):
+            dll = s[6:].strip().lower()
+        elif s.startswith('Symbol:'):
+            if dll is None:
+                raise Stop('import table: a symbol outside a named import block')
+            m = re.fullmatch(r'Symbol: (\S+) \(\d+\)', s)
+            o = re.fullmatch(r'Symbol:\s+\((\d+)\)', s)
+            if m:
+                found.append(f'{dll}!{m.group(1)}')
+            elif o:
+                found.append(f'{dll}!#{o.group(1)}')
+            else:
+                raise Stop(f'import table: unreadable line {s!r}')
+    if not blocks or not found:
+        raise Stop('import table: no import read (llvm-readobj output not understood)')
+    return sorted(set(found))
+
+
+def parse_import_list(text):
+    """KERNEL-IMPORTS.txt -> set of 'dll!symbol'."""
+    out = set()
+    for line in text.splitlines():
+        s = line.split('  #', 1)[0].strip()
+        if not s or s.startswith('#'):
+            continue
+        if not re.fullmatch(r'[a-z0-9_.]+![A-Za-z_][A-Za-z0-9_@?$]*', s):
+            raise Stop(f'KERNEL-IMPORTS.txt: not an import line: {line!r}')
+        out.add(s)
+    if not out:
+        raise Stop('KERNEL-IMPORTS.txt lists no import')
+    return out
+
+
+def kernel_import_gate(readobj_text, list_text):
+    """The build refuses a kernel image that imports anything not on tools/one-tree/KERNEL-IMPORTS.txt (coordinator
+    ruling 2026-11-21: an unresolvable import fails the whole image at load). Ways this gate could fail, each
+    handled: the tool's output changes form (no block or no symbol read, or an unreadable Symbol line: refused,
+    never an empty pass); a delay-load import (DelayImport blocks are read too); an import by ordinal (never on the
+    list, so refused); DLL name case (lower-cased on both sides); a malformed list line (refused); the list edited
+    without review (its sha256 goes into the manifest)."""
+    imports = parse_coff_imports(readobj_text)
+    allowed = parse_import_list(list_text)
+    unlisted = [i for i in imports if i not in allowed]
+    if unlisted:
+        raise Stop('the kernel image imports names not on tools/one-tree/KERNEL-IMPORTS.txt (each must be shown to '
+                   'resolve and be accepted by name first): ' + ', '.join(unlisted))
+    return {'count': len(imports), 'list_sha256': sha(list_text.encode()),
+            'imports_sha256': sha(('\n'.join(imports) + '\n').encode())}
+
+
 def tool_pins():
     out = {}
     for k, p in PINS['tools'].items():
@@ -380,6 +438,12 @@ def main():
     marker_check('AppleAgxWddm.sys', kdata, marker)
     if pe_timestamp(kdata) != epoch:
         raise Stop('the kernel image TimeDateStamp is not SOURCE_DATE_EPOCH')
+    ro = subprocess.run([T['llvm_readobj'], '--coff-imports', str(out / 'unsigned/AppleAgxWddm.sys')],
+                        capture_output=True, text=True, env={'PATH': sysp, 'LC_ALL': 'C'})
+    if ro.returncode != 0:
+        raise Stop(f'llvm-readobj --coff-imports failed (rc {ro.returncode}): {ro.stderr[-300:]}')
+    kernel_imports = kernel_import_gate(ro.stdout, (src / 'tools/one-tree/KERNEL-IMPORTS.txt').read_text())
+    print(f"kernel imports: {kernel_imports['count']}, all on KERNEL-IMPORTS.txt", flush=True)
     signing = sign_kernel(out / 'unsigned/AppleAgxWddm.sys', pkg / 'AppleAgxWddm.sys', epoch, version, out / 'signing')
     marker_check('AppleAgxWddm.sys (signed)', (pkg / 'AppleAgxWddm.sys').read_bytes(), marker)
 
@@ -422,7 +486,8 @@ def main():
         'libagx_generated': generated,
         'version_marker': marker,
         'pe_timestamps': stamps,
-        'kernel': {'unsigned_sha256': sha(kdata), 'unsigned_length': len(kdata), **signing},
+        'kernel': {'unsigned_sha256': sha(kdata), 'unsigned_length': len(kdata), 'imports': kernel_imports,
+                   **signing},
         'switches_in_inf': [],
         'files': files,
         'tools': {k: v['sha256'] for k, v in tools_before.items()},
