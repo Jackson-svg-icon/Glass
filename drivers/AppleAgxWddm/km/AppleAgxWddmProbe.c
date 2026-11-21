@@ -987,6 +987,12 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtLeft", PagingVirtualOpsLeft);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNoLeaf", PagingVirtualNoLeaf);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNotOwned", PagingVirtualNotOwned);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtDstOtherAlloc", PagingVirtualNotOwnedBy[0]);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtDstAllocless", PagingVirtualNotOwnedBy[1]);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtDstNothing", PagingVirtualNotOwnedBy[2]);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtSrcOtherAlloc", PagingVirtualNotOwnedBy[3]);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtSrcAllocless", PagingVirtualNotOwnedBy[4]);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8VirtSrcNothing", PagingVirtualNotOwnedBy[5]);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtUnresolved", PagingVirtualUnresolved);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNotLive", PagingVirtualNotLive);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtZeroMarked", PagingVirtualZeroMarked);

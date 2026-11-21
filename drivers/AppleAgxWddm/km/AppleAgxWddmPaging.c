@@ -1347,6 +1347,11 @@ static ULONG AgxwFramesSortUnique(uint64_t *Frames, ULONG Count);
  * allocation maps now (AgxwApertureFramesMarkOwnedLocked). */
 #define AGXW_TWIN_BUILD_OWNED_PARTS (UINT64_C(0xf) << 52)
 #define AGXW_TWIN_BUILD_SOURCE (UINT64_C(1) << 57)
+/* Part 8 (ruling 2): a part of the frame another allocation maps now
+ * (bit 56), or an allocationless mapping (bit 58)
+ * (AgxwApertureFramesMarkMappersLocked). */
+#define AGXW_TWIN_BUILD_OTHER_ALLOCATION (UINT64_C(1) << 56)
+#define AGXW_TWIN_BUILD_ALLOCATIONLESS (UINT64_C(1) << 58)
 #define AGXW_TWIN_BUILD_REVOKING (UINT64_C(1) << 59)
 #define AGXW_TWIN_BUILD_ALL_PARTS (UINT64_C(0xf) << 60)
 
@@ -6602,6 +6607,38 @@ static VOID AgxwApertureFramesMarkOwnedLocked(
     }
 }
 
+/* Part 8 (the coordinator's ruling 2): which of the sorted, unique frames
+ * another allocation maps now (some part in a live, non-dummy ledger entry
+ * of a different allocation), and which an allocationless mapping does.
+ * For the count of T6's premise only. DeviceLock held. */
+static VOID AgxwApertureFramesMarkMappersLocked(
+    PAGXW_ADAPTER Adapter, uint64_t *Frames, ULONG Count, HANDLE Allocation)
+{
+    ULONG index;
+
+    for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
+        PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
+        SIZE_T page;
+
+        if (!mapping->InUse || mapping->Dummy || mapping->Allocation == Allocation ||
+            mapping->OffsetInPages > Adapter->AperturePageCount ||
+            mapping->NumberOfPages > Adapter->AperturePageCount - mapping->OffsetInPages)
+            continue;
+        for (page = mapping->OffsetInPages; page < mapping->OffsetInPages + mapping->NumberOfPages; page++) {
+            PFN_NUMBER pfn = Adapter->AperturePagePfns[page];
+            LONG at;
+
+            if (pfn == AGXW_APERTURE_INVALID_PFN)
+                continue;
+            at = AgxwTwinBuildFrameIndex(Frames, Count,
+                                         ((uint64_t)pfn << PAGE_SHIFT) >> NTASI_AGX_UAT_PAGE_BITS);
+            if (at >= 0)
+                Frames[at] |= mapping->Allocation != NULL ? AGXW_TWIN_BUILD_OTHER_ALLOCATION
+                                                          : AGXW_TWIN_BUILD_ALLOCATIONLESS;
+        }
+    }
+}
+
 /* Part 8 (V1-V4): the owner of an allocation's content, its device's
  * process, from a live ledger entry of it; NULL when none names one. */
 static HANDLE AgxwAllocationContentOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
@@ -6617,6 +6654,37 @@ static HANDLE AgxwAllocationContentOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE All
             return device->KmdProcess;
     }
     return NULL;
+}
+
+/* Part 8 (the coordinator's ruling 2): for a page not established, each
+ * side whose frame is not established for the op's allocation (not mapped
+ * now, under revocation, or not all its own), by what maps it: bit
+ * side * 3 + kind of *Seen, kind 0 another allocation, 1 an allocationless
+ * mapping, 2 nothing live. A side the tables give no leaf is not counted
+ * here (PagingVirtualNoLeaf). */
+static VOID AgxwVirtualOpPageMappersLocked(PAGXW_VIRTUAL_OP Op, uint64_t Page, ULONG *Seen)
+{
+    ULONG side;
+
+    for (side = 0u; Op->Rooted && side < (Op->Transfer ? 2u : 1u); side++) {
+        uint64_t frame;
+        uint64_t marks;
+        LONG at;
+
+        if (!AgxwVirtualPageFrameLocked(
+                Op->Adapter, &Op->Reader, Op->Root,
+                (side == 0u ? Op->DestinationVa : Op->SourceVa) - Op->InPage + Page * NTASI_AGX_UAT_PAGE_SIZE,
+                side == 0u ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R, &frame))
+            continue;
+        at = AgxwTwinBuildFrameIndex(Op->Frames, Op->FrameCount, frame);
+        marks = at >= 0 ? Op->Frames[at] : 0u;
+        if ((marks & AGXW_TWIN_BUILD_ALL_PARTS) == AGXW_TWIN_BUILD_ALL_PARTS &&
+            (marks & AGXW_TWIN_BUILD_REVOKING) == 0u &&
+            (marks & AGXW_TWIN_BUILD_OWNED_PARTS) == AGXW_TWIN_BUILD_OWNED_PARTS)
+            continue;
+        *Seen |= 1u << (side * 3u + ((marks & AGXW_TWIN_BUILD_OTHER_ALLOCATION) != 0u ? 0u
+                                     : (marks & AGXW_TWIN_BUILD_ALLOCATIONLESS) != 0u ? 1u : 2u));
+    }
 }
 
 /* The op (see the head of this part). Process is the paging process, NULL
@@ -6643,6 +6711,7 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     ULONG live = 0u;
     ULONG not_live = 0u;
     ULONG unwritable = 0u;
+    ULONG mappers = 0u;
     ULONG unused[3];
     BOOLEAN walk_failed = FALSE;
     BOOLEAN zero_and_mark;
@@ -6707,6 +6776,7 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     op.FrameCount = AgxwFramesSortUnique(op.Frames, count);
     AgxwApertureFramesMarkLocked(Adapter, op.Frames, op.FrameCount);
     AgxwApertureFramesMarkOwnedLocked(Adapter, op.Frames, op.FrameCount, Allocation);
+    AgxwApertureFramesMarkMappersLocked(Adapter, op.Frames, op.FrameCount, Allocation);
 
     /* Phase 1c, the plan: an established page needs nothing more (a
      * transfer's source frame is marked for the order check); every other
@@ -6726,8 +6796,10 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
             break;
         case AgxwVirtualPageNotOwned:
             not_owned++;
+            AgxwVirtualOpPageMappersLocked(&op, page, &mappers);
             break;
         default:
+            AgxwVirtualOpPageMappersLocked(&op, page, &mappers);
             break;
         }
         AgxwVirtualOpPagePiecesLocked(&op, page, FALSE, 0u, &live, &not_live, &unwritable, &failed);
@@ -6800,6 +6872,10 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         if (!op.Resolved)
             (VOID)InterlockedIncrement(&Adapter->PagingVirtualUnresolved);
         (VOID)InterlockedAdd(&Adapter->PagingVirtualNotLive, (LONG)not_live);
+        for (ULONG kind = 0u; kind < RTL_NUMBER_OF(Adapter->PagingVirtualNotOwnedBy); kind++) {
+            if ((mappers & (1u << kind)) != 0u)
+                (VOID)InterlockedIncrement(&Adapter->PagingVirtualNotOwnedBy[kind]);
+        }
     }
     zero_and_mark = zero_and_mark || failed;
     owner = zero_and_mark ? AgxwAllocationContentOwnerLocked(Adapter, Allocation) : NULL;
