@@ -25,10 +25,18 @@ typedef struct _AGXW_SHADOW_LOOKUP_ENTRY {
 typedef struct _AGXW_ALLOCATION_SOURCE_ALIAS { PMDL Mdl; MEMORY_CACHING_TYPE CacheType; } AGXW_ALLOCATION_SOURCE_ALIAS,
     *PAGXW_ALLOCATION_SOURCE_ALIAS;
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
-    ULONG State; PAGXW_ALLOCATION Allocation; SIZE_T PageIndex; AGXW_KERNEL_ALLOCATION Backing;
+    ULONG State; UCHAR BackingOwnership; PAGXW_ALLOCATION Allocation; SIZE_T PageIndex; AGXW_KERNEL_ALLOCATION Backing;
     AGXW_ALLOCATION_SOURCE_ALIAS Alias;
-    struct ntasi_agx_bo_shadow_page Page; AGXW_SHADOW_LOOKUP_ENTRY Lookup; volatile LONG DisplayReferenceCount;
+    struct ntasi_agx_bo_shadow_page Page; AGXW_SHADOW_LOOKUP_ENTRY Lookup; uint64_t LastCopyInSyncEpoch;
+    volatile LONG DisplayReferenceCount; BOOLEAN TransactionReserve;
+    BOOLEAN ReleaseDeferred;                 /* part 4: parked until the count reaches zero */
 } AGXW_ALLOCATION_FALLBACK_RECORD, *PAGXW_ALLOCATION_FALLBACK_RECORD;
+typedef struct _AGXW_SUBMISSION_SHADOW_REFERENCE {
+    PAGXW_ALLOCATION Allocation; SIZE_T PageIndex; uint64_t PhysicalAddress, Generation;
+    uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES];
+    uint8_t GpuWriteOwned, Finalized, DiagnosticSampled, DiagnosticByteOr, GpuDirtyPreexisting;
+    uint64_t OrphanEpoch;                    /* part 4: the allocation's orphan epoch when it was taken */
+} AGXW_SUBMISSION_SHADOW_REFERENCE, *PAGXW_SUBMISSION_SHADOW_REFERENCE;
 struct _AGXW_ALLOCATION {
     ULONG Magic;
     PAGXW_ADAPTER Adapter;
@@ -38,6 +46,8 @@ struct _AGXW_ALLOCATION {
     UINT Width, Height;
     D3DDDIFORMAT Format;
     PVOID ContentDonor;
+    uint64_t ShadowOrphanEpoch;              /* part 4 */
+    BOOLEAN ShadowReleaseDeferred, ScanoutDonor;
     BOOLEAN DirectScanout, StandardGpuActive, PrimaryCpuWriteActive, PrimaryCpuWriteFailed,
         PrimaryCpuWriteCompleted;
     volatile LONG BackingRevoked, DestroyPending, SubmissionReferenceCount, ReadMappingReferenceCount,

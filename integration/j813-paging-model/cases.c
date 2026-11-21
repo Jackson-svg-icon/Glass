@@ -2323,10 +2323,24 @@ static void c_shadow_writer(void)
     s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
     s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
     t = u_leaf_mapped(x, 20000, &s[2], &su);                  /* leaf 0 names X */
+    /* Another leaf table naming X's frame: a GPU path to the old binding
+     * outside the table the update touches. */
+    memset(u_page4, 0, sizeof(u_page4));
+    model_add_cpu_page(u_page4, U_P4_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    (void)vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(32) << 20), NULL, &proc, u_page4, 0);
+    u_ptes_aperture(20000);
+    (void)vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA + (UINT64_C(32) << 20), x, &proc, u_page4, 0);
+    model.old_frames[0] = backing_pfn((uintptr_t)x, 0) >> 2;  /* the old binding Memory.c names */
+    model.old_frame_count = 1u;
     model.shadow_writer = TRUE;                               /* GPU work still writes the old binding */
     model.gate_never = TRUE;                                  /* and never completes */
     model.on_delay = NULL;
     model.watch_entry = t ? (volatile const uint64_t *)t->HardwareCpuAddress : NULL;
+    {
+        PAGXW_PAGE_TABLE_SHADOW alias = twin_of(U_P4_PA, &proc);
+        model.watch_entry2 = alias ? (volatile const uint64_t *)alias->HardwareCpuAddress : NULL;
+    }
     {
         unsigned flushes = model.g17_flush_notes;
         uint64_t before = t ? twin_get(t, 0) : 0u;
@@ -2346,9 +2360,37 @@ static void c_shadow_writer(void)
               "the cut-off comes before the apply: when the update starts, the entry it touches is already "
               "invalid in the twin and the translation cache flushed (entry 0x%llx, flushes before the apply +%u)",
               (unsigned long long)model.at_apply_entry, model.at_apply_flushes - flushes);
+        CHECK(model.watch_entry2 != NULL && model.at_apply_entry2 == 0u && model.orphanings == 1u &&
+              model.orphaned == y && A.PagingShadowWriterWaivedAllocation == NULL,
+              "no GPU path to the old binding is left when the update starts (another table's leaf naming it was "
+              "revoked through the revoke primitive), the forced allocation's in-flight writers were orphaned "
+              "first, and the waiver was for it alone and is gone (alias entry 0x%llx, orphanings %u)",
+              (unsigned long long)model.at_apply_entry2, model.orphanings);
         CHECK(A.PagingShadowWriterWaived == 0 && A.PagingShadowWriterForced == 1,
               "the writer check is waived for that one update only, and the forced update is counted (waived %ld, "
               "forced %ld)", (long)A.PagingShadowWriterWaived, (long)A.PagingShadowWriterForced);
+    }
+
+    begin("C", "c12c_forced_cutoff_unproven");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    memset(u_page5, 0x5a, sizeof(u_page5));                   /* a leaf table we have no twin of */
+    model_add_cpu_page(u_page5, U_P5_PA);
+    model.shadow_writer = TRUE;
+    model.gate_never = TRUE;
+    u_ptes_aperture(20100);
+    {
+        NTSTATUS sm = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, u_page5, 0);
+        CHECK(s[0] == 0 && s[1] == 0 && !NT_SUCCESS(sm) && model.applies_waived == 0u && twin_of(U_P5_PA, NULL) == NULL &&
+              page_get(u_page5, 0) == UINT64_C(0x5a5a5a5a5a5a5a5a) && A.PagingPoisoned == 1 && model.journal >= 1u &&
+              A.PagingShadowWriterWaivedAllocation == NULL,
+              "when the cut-off cannot be proved (no twin of the table to clear), the update is not applied and does "
+              "not report success: it fails, journalled, with GPU work stopped (0x%08x, applied %u, journal %u where "
+              "0x%lx)", sm, model.applies_waived, model.journal, (unsigned long)model.journal_where);
     }
 
     begin("C", "c12b_update_shadow_writer_clears");

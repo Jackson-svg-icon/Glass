@@ -69,6 +69,7 @@ typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 #define STATUS_INVALID_ADDRESS ((NTSTATUS)0xC0000141L)
 #define STATUS_CANCELLED ((NTSTATUS)0xC0000120L)
 #define STATUS_NOT_FOUND ((NTSTATUS)0xC0000225L)
+#define STATUS_RETRY ((NTSTATUS)0xC000022DL)
 #define STATUS_DEVICE_DATA_ERROR ((NTSTATUS)0xC000009CL)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3L)
@@ -95,6 +96,9 @@ static inline LONG64 InterlockedExchange64(volatile LONG64 *p, LONG64 v) { LONG6
 #define KeMemoryBarrier() ((void)0)
 #define RtlZeroMemory(d, n) memset((d), 0, (n))
 #define RtlCopyMemory(d, s, n) memcpy((d), (s), (n))
+#define RtlCompareMemory(a, b, n) ((SIZE_T)(memcmp((a), (b), (n)) == 0 ? (n) : 0))
+#define KeFlushIoBuffers(m, r, d) ((void)(m), (void)(r), (void)(d))
+#define KeFlushWriteBuffer() ((void)0)
 extern KIRQL model_irql;
 extern int model_lock_depth;
 #define KeGetCurrentIrql() (model_irql)
@@ -382,7 +386,16 @@ struct _AGXW_ADAPTER {
     /* VIRTUAL_TRANSFER and VIRTUAL_FILL that left at the revoked mark or a range under revocation */
     volatile LONG PagingVirtualOpsLeft;
     /* detail 185 past its bound: the writer check waived for one forced UPDATE, and the count */
-    volatile LONG PagingShadowWriterWaived, PagingShadowWriterForced;
+    volatile LONG PagingShadowWriterWaived, PagingShadowWriterForced;   /* the first: f6ffe52's adapter-wide waiver */
+    volatile LONG PagingShadowOrphanedCompletions;
+    /* what the shadow completion and the fallback release touch (cpu-users) */
+    volatile LONG AllocationShadowStaleCopyOuts, AllocationShadowStaleLastPaLow, AllocationShadowStaleLastPaHigh,
+        AllocationShadowDirtyPages, ScanoutWritebackSamplePages, ScanoutWritebackNonzeroPages,
+        ScanoutWritebackByteOr, ScanoutWritebackLastPageOr, AllocationFallbackInUse;
+    volatile LONG64 AllocationShadowCopyOutBytes;
+    PVOID AllocationFallbackRecords;
+    ULONG AllocationFallbackRecordCapacity;
+    HANDLE PagingShadowWriterWaivedAllocation;                          /* the waiver, for this allocation only */
     /* COPY_PAGE_TABLE_ENTRIES: entries copied, written invalid by the resolver, ranges left undone */
     volatile LONG PagingCopyEntries, PagingCopyEntriesInvalidated, PagingCopyRangesSkipped;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */

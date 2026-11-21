@@ -86,5 +86,19 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(const AGXW_ADAPTER *Adapter, cons
 static BOOLEAN AgxwMemorySourceAliasMatches(const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
                                             const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
 { (void)Alias; (void)SourcePa; return TRUE; }
+/* The completion's writeback goes through the record's source alias: each
+ * mapping of an alias is counted as a write into the source pages. */
+static uint8_t um_alias_bytes[4][16384];
+static unsigned um_alias_writes, um_alias_releases, um_backing_releases;
+static PVOID AgxwMemorySourceAliasMapLocked(PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION_SOURCE_ALIAS *Alias, ULONG Slot)
+{ (void)Adapter; (void)Alias; um_alias_writes++; return um_alias_bytes[Slot & 3u]; }
+static VOID AgxwMemorySourceAliasUnmapLocked(PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION_SOURCE_ALIAS *Alias,
+                                             PVOID Mapping, ULONG Slot)
+{ (void)Adapter; (void)Alias; (void)Mapping; (void)Slot; }
+static VOID AgxwMemorySourceAliasRelease(PAGXW_ALLOCATION_SOURCE_ALIAS Alias) { Alias->Mdl = NULL; um_alias_releases++; }
+static VOID AgxwMemoryFallbackReleaseSparseBackingLocked(PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record,
+                                                         enum agxw_shadow_backing_event Event)
+{ (void)Adapter; (void)Record; (void)Event; um_backing_releases++; }
+static BOOLEAN AgxwDiagnosticsCaptureEnabled(const AGXW_ADAPTER *Adapter) { (void)Adapter; return FALSE; }
 const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter)
 { (void)Adapter; return agxw_profile_lookup(AGXW_PROFILE_J813); }

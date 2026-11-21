@@ -173,6 +173,85 @@ static void u_old_binding(void)
                "the forced update's waiver lets it through (0x%08x detail %ld, waived 0x%08x)", busy, (long)detail,
                waived);
     }
+    {
+        /* The waiver names the forced allocation: another allocation with GPU
+         * work in flight is still refused while it stands. */
+        AGXW_LEAF_TRANSACTION_PAGE other = plan;
+        NTSTATUS scoped_own, scoped_other;
+        other.Allocation = &S;
+        S.SubmissionReferenceCount = 1;
+        S.ShadowPageCount = 1u;
+        UA.PagingShadowWriterWaivedAllocation = (HANDLE)&N;
+        um_shadow_owner = &N;
+        scoped_own = AgxwLeafTransactionValidateOldBindingLocked(&UA, &plan);
+        um_shadow_owner = &S;
+        scoped_other = AgxwLeafTransactionValidateOldBindingLocked(&UA, &other);
+        UA.PagingShadowWriterWaivedAllocation = NULL;
+        UCHECK(scoped_own == STATUS_SUCCESS && scoped_other == STATUS_DEVICE_BUSY,
+               "the waiver is scoped to the forced allocation: it lets that allocation's binding through and still "
+               "refuses another allocation in flight (own 0x%08x, other 0x%08x)", scoped_own, scoped_other);
+    }
+}
+
+/* The forced allocation N with one bound shadow page in flight (its record
+ * r0, the reference held by a submission), and another allocation S with
+ * its own in flight. */
+static void u_bound(AGXW_ALLOCATION *a, unsigned r, AGXW_SUBMISSION_SHADOW_REFERENCE *ref)
+{
+    PAGXW_ALLOCATION_FALLBACK_RECORD rec = &records[r];
+
+    a->ShadowPageCount = 1u;
+    a->FallbackRecords = rec;
+    a->SubmissionReferenceCount = 1;
+    rec->State = 2u;
+    rec->BackingOwnership = AGXW_SHADOW_BACKING_LIVE;
+    rec->Allocation = a;
+    rec->PageIndex = 0u;
+    rec->Lookup.Allocation = a;
+    rec->Lookup.PageIndex = 0u;
+    rec->Lookup.Generation = 7u;
+    rec->Page.source_count = NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
+    rec->Page.gpu_dirty = 1u;
+    for (unsigned i = 0; i < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; i++) rec->Page.source_pa[i] = UINT64_C(0x90000000) + r * 0x10000u + i * 4096u;
+    rec->Alias.Mdl = (PMDL)rec;
+    memset(ref, 0, sizeof(*ref));
+    ref->Allocation = a;
+    ref->PageIndex = 0u;
+    ref->PhysicalAddress = rec->Backing.PhysicalPages[0];
+    ref->Generation = 7u;
+    ref->GpuWriteOwned = 1u;
+    memcpy(ref->SourcePa, rec->Page.source_pa, sizeof(ref->SourcePa));
+}
+
+static void u_orphaned_completion(void)
+{
+    AGXW_SUBMISSION_SHADOW_REFERENCE rn, rs;
+    NTSTATUS fn, fs;
+    unsigned writes_n, released_after;
+
+    ubegin("c11e_orphaned_completion_writes_nothing");
+    UA.AllocationFallbackRecords = NULL;
+    u_bound(&N, 0, &rn);
+    u_bound(&S, 1, &rs);
+    S.Plan = N.Plan;
+    /* The forced UPDATE of N: its in-flight writers orphaned, then the commit
+     * retiring N's old record (a direct leaf now) parks it. */
+    AgxwMemoryOrphanShadowWritersLocked(&UA, (HANDLE)&N);
+    AgxwMemoryFallbackReleaseOrDeferLocked(&UA, &records[0]);
+    released_after = um_alias_releases;
+    fn = AgxwFinalizeAllocationShadowReferenceLocked(&UA, &rn, TRUE, TRUE);
+    writes_n = um_alias_writes;
+    UCHECK(released_after == 0u && fn == STATUS_SUCCESS && writes_n == 0u && rn.Finalized == 1u &&
+           N.SubmissionReferenceCount == 0 && records[0].State == 0u && um_alias_releases == 1u,
+           "after a forced UPDATE, the in-flight completion writes nothing into the old record, its alias or its "
+           "backing; it finalizes and drops the count, and only then is the old record released (0x%08x, writes %u, "
+           "released before %u after %u, count %ld)", fn, writes_n, released_after, um_alias_releases,
+           (long)N.SubmissionReferenceCount);
+    fs = AgxwFinalizeAllocationShadowReferenceLocked(&UA, &rs, TRUE, TRUE);
+    UCHECK(fs == STATUS_SUCCESS && um_alias_writes == writes_n + 1u && S.SubmissionReferenceCount == 0 &&
+           records[1].State == 2u,
+           "another allocation in flight is untouched by it: its completion writes back as before (0x%08x, writes "
+           "%u, its record live %u)", fs, um_alias_writes - writes_n, records[1].State == 2u);
 }
 
 int main(void)
@@ -182,6 +261,7 @@ int main(void)
     u_primary_cpu_write();
     u_mark();
     u_old_binding();
+    u_orphaned_completion();
     printf("CPU-USERS END failures=%u\n", ufails);
     return 0;
 }

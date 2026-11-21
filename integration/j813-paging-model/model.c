@@ -32,9 +32,17 @@ static struct {
     unsigned gate_waits;
     /* what the forced UPDATE's apply finds when it starts: the watched twin
      * entry and the flushes so far (the cut-off must come first) */
-    volatile const uint64_t *watch_entry;
-    uint64_t at_apply_entry;
+    volatile const uint64_t *watch_entry, *watch_entry2;
+    uint64_t at_apply_entry, at_apply_entry2;
     unsigned at_apply_flushes, applies_waived;
+    /* the forced allocation's old bindings (Memory.c answers them), its orphaning */
+    uint64_t old_frames[4];
+    unsigned old_frame_count, orphanings;
+    HANDLE orphaned;
+    /* the G17 journal */
+    unsigned journal;
+    ULONG journal_where;
+    ULONGLONG journal_detail;
     unsigned local_virtual_ops, frame_ops;  /* Memory.c's local VIRTUAL path taken; frame copies and fills */
     /* the twin-reserve exhaustion journal (AgxwG17RenderJournalTwinExhausted) */
     unsigned twin_journal;
@@ -408,14 +416,20 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(PAGXW_ADAPTER Adapter, HANDL
     (void)AllocationHandle; (void)AllocationOffset;
     /* Phase 2's writer check (AgxwLeafTransactionValidateOldBindingLocked):
      * the old binding's allocation has GPU work, unless the check is waived. */
-    if (model.shadow_writer && Adapter->PagingShadowWriterWaived == 0) {
-        Adapter->PagingFailureDetail = AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE;
-        return STATUS_DEVICE_BUSY;
-    }
-    if (Adapter->PagingShadowWriterWaived != 0) {
-        model.applies_waived++;
-        model.at_apply_entry = model.watch_entry != NULL ? *model.watch_entry : ~0ull;
-        model.at_apply_flushes = model.g17_flush_notes;
+    {
+        BOOLEAN waived = Adapter->PagingShadowWriterWaived != 0 ||
+                         (Adapter->PagingShadowWriterWaivedAllocation != NULL &&
+                          Adapter->PagingShadowWriterWaivedAllocation == AllocationHandle);
+        if (model.shadow_writer && !waived) {
+            Adapter->PagingFailureDetail = AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE;
+            return STATUS_DEVICE_BUSY;
+        }
+        if (waived) {
+            model.applies_waived++;
+            model.at_apply_entry = model.watch_entry != NULL ? *model.watch_entry : ~0ull;
+            model.at_apply_entry2 = model.watch_entry2 != NULL ? *model.watch_entry2 : ~0ull;
+            model.at_apply_flushes = model.g17_flush_notes;
+        }
     }
     model_leaf_tx.valid = 0u;
     for (uint32_t i = 0; i < GroupCount; i++) {
@@ -451,7 +465,19 @@ VOID AgxwDirectBindingApplyPageTableUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE P
 VOID AgxwDirectBindingRemoveRangeLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, uint64_t DeviceAddress, SIZE_T PageCount)
 { (void)Adapter; (void)ProcessHandle; (void)DeviceAddress; (void)PageCount; }
 VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG Status, ULONG Where, ULONGLONG Detail)
-{ (void)Adapter; (void)Ddi; (void)Reason; (void)Status; (void)Where; (void)Detail; }
+{ (void)Adapter; (void)Ddi; (void)Reason; (void)Status; model.journal++; model.journal_where = Where; model.journal_detail = Detail; }
+/* Memory.c (part 4): the forced allocation's bound shadow frames over the
+ * update's range, and the orphaning of its in-flight shadow references. */
+NTSTATUS AgxwMemoryAllocationShadowFramesLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t Offset,
+                                                uint64_t Bytes, uint64_t *Frames, ULONG Capacity, ULONG *Count)
+{
+    (void)Adapter; (void)Allocation; (void)Offset; (void)Bytes;
+    *Count = 0u;
+    for (unsigned i = 0; i < model.old_frame_count && *Count < Capacity; i++) Frames[(*Count)++] = model.old_frames[i];
+    return STATUS_SUCCESS;
+}
+VOID AgxwMemoryOrphanShadowWritersLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
+{ (void)Adapter; model.orphanings++; model.orphaned = Allocation; }
 VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skipped, ULONG ValidSkipped, ULONGLONG FirstVa)
 { (void)Adapter; (void)Process; (void)Skipped; (void)ValidSkipped; (void)FirstVa; }
 VOID AgxwG17RenderNotePartialLeaf(PAGXW_ADAPTER Adapter, ULONG StartIndex, ULONG Count, ULONG Valid, ULONGLONG FirstVa)
