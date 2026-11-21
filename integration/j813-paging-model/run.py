@@ -147,6 +147,7 @@ FENCE_OPTIONAL_FUNCTIONS = [
     ('c', 'AgxwRefusedFenceSlotDecode', None), ('c', 'AgxwCompletionRefusedFenceReach', None),
     ('c', 'AgxwCompletionApplyRefusedFencesSynchronized', None), ('c', 'AgxwCompletionRefusedFencesDue', None),
     ('c', 'AgxwRefusedFenceJournalDue', None), ('c', 'AgxwCompletionJournalRefusedCompleted', None),
+    ('c', 'AgxwCompletionRefusedFencePending', None), ('c', 'AgxwCompletionJournalRefusedSilenced', None),
     ('c', 'AgxwCompletionNoteSubmitFence', None), ('c', 'AgxwCompletionRefuseFence', None),
     ('c', 'AgxwCompletionSynchronizedRefused', None),
     ('c', 'AgxwCompletionDrainRefusedFences',

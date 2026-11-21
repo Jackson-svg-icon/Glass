@@ -55,8 +55,10 @@ typedef struct _AGXW_SCHEDULER_NOTIFY_CONTEXT {
     BOOLEAN PreemptFence;
     BOOLEAN Notified;
     BOOLEAN Subsumed;
-    /* 178-fence: refused fences the routine counted completed. */
+    /* 178-fence: refused fences the routine counted completed; the terminal
+     * was for a refused fence and was silenced (F25). */
     ULONG RefusedCompleted;
+    BOOLEAN RefusedSilenced;
 } AGXW_SCHEDULER_NOTIFY_CONTEXT, *PAGXW_SCHEDULER_NOTIFY_CONTEXT;
 
 /* 178-fence: AgxwCompletionSynchronizedRefused's context. */
@@ -242,6 +244,27 @@ static ULONG AgxwCompletionApplyRefusedFencesSynchronized(
     return counted;
 }
 
+/* A slot holds Fence: the DDI refused it and it still waits for its
+ * predecessor. Reads the slots only; any IRQL. */
+static BOOLEAN AgxwCompletionRefusedFencePending(
+    PAGXW_ADAPTER Adapter, UINT Fence)
+{
+    ULONG i;
+
+    for (i = 0u; i < AGXW_REFUSED_FENCE_SLOTS; i++) {
+        UINT fence;
+        UINT predecessor;
+
+        if (AgxwRefusedFenceSlotDecode(
+                InterlockedCompareExchange64(
+                    &Adapter->RefusedFences[i], 0, 0),
+                &fence, &predecessor) &&
+            fence == Fence)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* A refused fence is due, or already covered: the deferred worker has work. */
 static BOOLEAN AgxwCompletionRefusedFencesDue(PAGXW_ADAPTER Adapter)
 {
@@ -300,6 +323,25 @@ static VOID AgxwCompletionJournalRefusedCompleted(
         ((ULONGLONG)total << 32) |
             (UINT)InterlockedCompareExchange(
                 &Adapter->RefusedFenceLast, 0, 0));
+}
+
+/* PASSIVE, after a synchronized routine silenced a terminal for the refused
+ * Fence (F25): detail = silenced so far << 32 | Fence. */
+static VOID AgxwCompletionJournalRefusedSilenced(
+    PAGXW_ADAPTER Adapter, UINT Fence)
+{
+    ULONG count;
+
+    if (Adapter == NULL)
+        return;
+    count = (ULONG)InterlockedCompareExchange(
+        &Adapter->RefusedFenceLateSilenced, 0, 0);
+    if (!AgxwRefusedFenceJournalDue(count - 1u, count))
+        return;
+    AgxwG17RenderJournal(
+        Adapter, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_FENCE_REFUSED,
+        AGXW_REFUSED_FENCE_JOURNAL_SILENCED, 0u,
+        ((ULONGLONG)count << 32) | Fence);
 }
 
 static VOID AgxwCompletionBuildPageFault(
@@ -496,6 +538,19 @@ static BOOLEAN AgxwCompletionSynchronizedNotify(PVOID Context)
             notify->Notified = TRUE;
             return TRUE;
         }
+        /* 178-fence (F25): the DDI refused this fence, and the OS counts it
+         * itself, so a terminal left behind by a failed exit is never sent.
+         * A refused fence that already counted fails the test above; one
+         * still waiting for its predecessor is in a slot. Answered as
+         * subsumed, so its producer retires it; the fence counts in order. */
+        if (AgxwCompletionRefusedFencePending(
+                adapter, notify->TerminalFenceId)) {
+            (void)InterlockedIncrement(&adapter->RefusedFenceLateSilenced);
+            notify->RefusedSilenced = TRUE;
+            notify->Subsumed = TRUE;
+            notify->Notified = TRUE;
+            return TRUE;
+        }
     }
     if (notify->PreemptFence) {
         /* LastCompletedFenceId and PREEMPTED must be one scheduler-visible
@@ -607,6 +662,8 @@ static NTSTATUS AgxwCompletionSynchronize(
         Adapter, AgxwCompletionSynchronizedNotify, &notify, 0u,
         &callback_result);
     AgxwCompletionJournalRefusedCompleted(Adapter, notify.RefusedCompleted);
+    if (notify.RefusedSilenced)
+        AgxwCompletionJournalRefusedSilenced(Adapter, notify.TerminalFenceId);
     if (!NT_SUCCESS(status))
         return status;
     if (!callback_result || !notify.Notified)

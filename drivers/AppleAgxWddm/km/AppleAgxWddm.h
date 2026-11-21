@@ -1029,14 +1029,17 @@ _Static_assert(sizeof(struct agxw_set_address_trace) == 92u,
  * or below LastCompletedFence; OVERFLOW: no free slot, a newer terminal
  * covers it); on NOTIFY, COMPLETED, where = refused fences a newer terminal
  * covered, detail = refused fences counted completed << 32 | the newest of
- * them. The first AGXW_REFUSED_FENCE_JOURNAL_FIRST of each kind are
- * journalled, then powers of two. */
+ * them; on NOTIFY, SILENCED, a terminal for a refused fence still waiting
+ * was not sent (F25), detail = silenced so far << 32 | fence. The first
+ * AGXW_REFUSED_FENCE_JOURNAL_FIRST of each kind are journalled, then powers
+ * of two. */
 #define AGXW_REFUSED_FENCE_SLOTS 32u
 #define AGXW_SUBMIT_FENCE_VALID ((LONG64)1 << 32)
 #define AGXW_REFUSED_FENCE_JOURNAL_QUEUED 0x10
 #define AGXW_REFUSED_FENCE_JOURNAL_COMPLETED 0x11
 #define AGXW_REFUSED_FENCE_JOURNAL_REPEATED 0x12
 #define AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW 0x13
+#define AGXW_REFUSED_FENCE_JOURNAL_SILENCED 0x14
 #define AGXW_REFUSED_FENCE_JOURNAL_FIRST 16u
 
 typedef struct _AGXW_ADAPTER {
@@ -3979,6 +3982,9 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG RefusedFenceRepeated;
     volatile LONG RefusedFenceOverflow;
     volatile LONG RefusedFenceLast;
+    /* Terminals for a refused fence still waiting, silenced at the completion
+     * boundary (F25; takes the tail padding at 0x5bb74, the size stays). */
+    volatile LONG RefusedFenceLateSilenced;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4346,7 +4352,8 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba58 for part 6's COPY mark counters (appended);
  * -> 0x5bb78 for 178-fence's refused-fence slots and counters (appended:
  *    RefusedFenceCompleted takes the tail padding at 0x5ba54, the 64-bit
- *    SubmitNewestFence and slots start 8-aligned at 0x5ba58). */
+ *    SubmitNewestFence and slots start 8-aligned at 0x5ba58;
+ *    RefusedFenceLateSilenced takes the tail padding at 0x5bb74). */
 _Static_assert(sizeof(AGXW_ADAPTER) == 0x5bb78u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
