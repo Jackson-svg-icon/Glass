@@ -2130,18 +2130,28 @@ BOOLEAN AgxwStandardBackingCpuUserLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
     return AgxwStandardPrimary(a) && a->PrimaryCpuWriteActive ? TRUE : FALSE;
 }
 
+/* Part 3: the mark is kept on every allocation, not only standard primaries:
+ * the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL are class B users of any
+ * allocation's pages and look at it before every chunk. */
 VOID AgxwStandardBackingRevokeCpuUsersLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
 {
     PAGXW_ALLOCATION a = AgxwAllocationFromDriverHandle(Handle, Adapter);
-    if (AgxwStandardPrimary(a))
+    if (a != NULL)
         (VOID)InterlockedExchange(&a->BackingRevoked, 1);
 }
 
 VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
 {
     PAGXW_ALLOCATION a = AgxwAllocationFromDriverHandle(Handle, Adapter);
-    if (AgxwStandardPrimary(a))
+    if (a != NULL)
         (VOID)InterlockedExchange(&a->BackingRevoked, 0);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwAllocationBackingRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
+{
+    PAGXW_ALLOCATION a = AgxwAllocationFromDriverHandle(Handle, Adapter);
+    return a != NULL && InterlockedCompareExchange(&a->BackingRevoked, 0, 0) != 0 ? TRUE : FALSE;
 }
 
 static NTSTATUS AgxwMemoryPrimaryArenaReserve(
@@ -11753,6 +11763,120 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
             AgxwCddUnmapSpan(&storage, &span);
         }
     }
+    return STATUS_SUCCESS;
+}
+
+/* Part 3, the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL (Paging.c,
+ * AgxwVirtualApertureOpLocked): the CPU work on one 16 KiB frame that
+ * Paging.c resolved through the paging process's tables and proved backed by
+ * the aperture. Mapped as the local path maps a direct side
+ * (AgxwMapPagingDirectPhysicalSpanLocked, the allocation's cache attribute),
+ * with the same flushes. */
+static NTSTATUS AgxwMemoryPagingFrameMapLocked(
+    const AGXW_ALLOCATION *Allocation, uint64_t Physical, SIZE_T Offset,
+    SIZE_T Bytes, BOOLEAN Write, PAGXW_CDD_ALIAS_MDL Storage,
+    PAGXW_CDD_MAPPED_SPAN Span)
+{
+    NTSTATUS status;
+
+    if (Allocation == NULL || Physical == 0u ||
+        (Physical & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
+        Offset > NTASI_AGX_UAT_PAGE_SIZE || Bytes == 0u ||
+        Bytes > NTASI_AGX_UAT_PAGE_SIZE - Offset)
+        return STATUS_INVALID_PARAMETER;
+    status = AgxwMapPagingDirectPhysicalSpanLocked(
+        Allocation, Physical + Offset, Bytes, Storage, Span);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (Span->ByteCount < Bytes) {
+        AgxwCddUnmapSpan(Storage, Span);
+        return STATUS_INVALID_BUFFER_SIZE;
+    }
+    if (Allocation->Plan.cached != 0u)
+        KeFlushIoBuffers(Span->Mdl, Write ? FALSE : TRUE, TRUE);
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+static VOID AgxwMemoryPagingFrameUnmapLocked(
+    const AGXW_ALLOCATION *Allocation, BOOLEAN Write,
+    PAGXW_CDD_ALIAS_MDL Storage, PAGXW_CDD_MAPPED_SPAN Span)
+{
+    if (Write) {
+        if (Allocation->Plan.cached != 0u)
+            KeFlushIoBuffers(Span->Mdl, FALSE, TRUE);
+        else
+            KeFlushWriteBuffer();
+        KeMemoryBarrier();
+    }
+    AgxwCddUnmapSpan(Storage, Span);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwMemoryPagingFrameCopyLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t DestinationPhysical,
+    uint64_t SourcePhysical, SIZE_T Offset, SIZE_T Bytes)
+{
+    const AGXW_ALLOCATION *allocation =
+        AgxwAllocationFromDriverHandle(Allocation, Adapter);
+    AGXW_CDD_ALIAS_MDL source_storage;
+    AGXW_CDD_ALIAS_MDL destination_storage;
+    AGXW_CDD_MAPPED_SPAN source_span;
+    AGXW_CDD_MAPPED_SPAN destination_span;
+    NTSTATUS status;
+
+    if (allocation == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&source_storage, sizeof(source_storage));
+    RtlZeroMemory(&destination_storage, sizeof(destination_storage));
+    RtlZeroMemory(&source_span, sizeof(source_span));
+    RtlZeroMemory(&destination_span, sizeof(destination_span));
+    status = AgxwMemoryPagingFrameMapLocked(
+        allocation, SourcePhysical, Offset, Bytes, FALSE, &source_storage, &source_span);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AgxwMemoryPagingFrameMapLocked(
+        allocation, DestinationPhysical, Offset, Bytes, TRUE,
+        &destination_storage, &destination_span);
+    if (!NT_SUCCESS(status)) {
+        AgxwMemoryPagingFrameUnmapLocked(allocation, FALSE, &source_storage, &source_span);
+        return status;
+    }
+    RtlMoveMemory(destination_span.Bytes, source_span.Bytes, Bytes);
+    KeMemoryBarrier();
+    AgxwMemoryPagingFrameUnmapLocked(allocation, TRUE, &destination_storage, &destination_span);
+    AgxwMemoryPagingFrameUnmapLocked(allocation, FALSE, &source_storage, &source_span);
+    (VOID)InterlockedAdd64(&Adapter->PagingTransferBytes, (LONG64)Bytes);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwMemoryPagingFrameFillLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t DestinationPhysical,
+    SIZE_T Offset, SIZE_T Bytes, UINT Pattern, uint64_t PatternPhase)
+{
+    const AGXW_ALLOCATION *allocation =
+        AgxwAllocationFromDriverHandle(Allocation, Adapter);
+    AGXW_CDD_ALIAS_MDL storage;
+    AGXW_CDD_MAPPED_SPAN span;
+    NTSTATUS status;
+    SIZE_T index;
+
+    if (allocation == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&storage, sizeof(storage));
+    RtlZeroMemory(&span, sizeof(span));
+    status = AgxwMemoryPagingFrameMapLocked(
+        allocation, DestinationPhysical, Offset, Bytes, TRUE, &storage, &span);
+    if (!NT_SUCCESS(status))
+        return status;
+    /* FillPattern is 32 bits (d3dkmddi.h); its bytes in order from the
+     * fill's first byte. */
+    for (index = 0u; index < Bytes; index++)
+        span.Bytes[index] =
+            (UCHAR)(Pattern >> (8u * (UINT)((PatternPhase + index) & 3u)));
+    KeMemoryBarrier();
+    AgxwMemoryPagingFrameUnmapLocked(allocation, TRUE, &storage, &span);
     return STATUS_SUCCESS;
 }
 

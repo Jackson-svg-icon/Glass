@@ -442,6 +442,24 @@ static void c_unmap_cpu_writer(void)
           "a CPU writer that ignores the mark: when the bound runs out the unmap fails (a system stop, fatal by "
           "design) naming the holder, and the pages are not given back (0x%08x, detail %ld, still mapped %d)",
           s2, (long)A.PagingFailureDetail, win_pfn[192] != 0);
+
+    /* C38: our CPU user is waited for one poll (our own critical sections),
+     * not the GPU's 11 s, with the GPU owner idle and with it busy. */
+    for (int gpu = 0; gpu < 2; gpu++) {
+        begin("C", "c6e_unmap_cpu_user_bound");
+        model_add_allocation(x);
+        s1 = vidmm_map(&dev, x, 192, 16, 0, NULL);
+        i = model_allocation_index(x);
+        model.cpu_user[i] = TRUE;
+        model.cpu_honours[i] = FALSE;            /* a writer that ignores the mark */
+        model.busy[i] = gpu ? TRUE : FALSE;      /* and the GPU, busy or not */
+        s2 = vidmm_unmap(&dev, x, 192, 16);
+        CHECK(s1 == 0 && !NT_SUCCESS(s2) && A.PagingFailureDetail == 217 && model.time <= 20u * 10000u &&
+              A.PagingPoisoned == 0,
+              "a CPU user still flagged after one poll ends the wait at once (detail 217), the GPU %s: our own "
+              "critical sections bound it, not the GPU's 11 s (0x%08x, detail %ld, waited %llu ms)",
+              gpu ? "busy" : "idle", s2, (long)A.PagingFailureDetail, (unsigned long long)(model.time / 10000u));
+    }
 }
 
 /* The display's release of its references to [first, first + pages) (the
@@ -1281,7 +1299,10 @@ static void o_flush_root_ownership(void)
 
 /* ---- rule B: B-1 to B-3 (zeroing, the historical root, non-root tables) - */
 
-#if HARNESS_CPU_SHADOW_INITIAL
+#if HARNESS_CPU_SHADOW_LEVEL
+#define PREPARE_CPU_SHADOW(tx, cpu, owner, initial, out) \
+    AgxwPageTableTransactionPrepareCpuShadowLocked((tx), (cpu), (owner), (initial), 0u, (out))
+#elif HARNESS_CPU_SHADOW_INITIAL
 #define PREPARE_CPU_SHADOW(tx, cpu, owner, initial, out) \
     AgxwPageTableTransactionPrepareCpuShadowLocked((tx), (cpu), (owner), (initial), (out))
 #else
@@ -1640,7 +1661,7 @@ static NTSTATUS vidmm_update(UINT level, UINT flags, UINT start, UINT count, UIN
     a.UpdatePageTable.pPageTableEntries = u_ptes;
     a.UpdatePageTable.StartIndex = start;
     a.UpdatePageTable.NumPageTableEntries = count;
-    a.UpdatePageTable.Flags.Value = flags;
+    memcpy(&a.UpdatePageTable.Flags, &flags, sizeof(flags));   /* the header's struct has no Value */
     a.UpdatePageTable.FirstPteVirtualAddress = va;
     a.UpdatePageTable.hAllocation = alloc;
     a.UpdatePageTable.hProcess = process;
@@ -1986,6 +2007,305 @@ static void b_reserve_diagnostics(void)
           (unsigned long)model.twin_journal_in_use, TWIN_EVIDENCE_PENDING());
 }
 
+
+/* ---- A13: a twin built from VidMm's page (first sight, restore) -------- */
+
+#ifndef AGXW_RULE_A_DETAIL_REBUILD
+#define AGXW_RULE_A_DETAIL_REBUILD 28u
+#endif
+
+/* B's leaf table with X at entry 0 and Y at entry 1, then VidMm's restore of
+ * it at another page (a copy of VidMm's page) and a non-initial UPDATE of
+ * entry 2 there (Z's pages): the new twin is built from VidMm's page. */
+static PAGXW_PAGE_TABLE_SHADOW a13_restore(HANDLE x, HANDLE y, HANDLE z, BOOLEAN unmap_x, NTSTATUS *s, uint64_t *pre0,
+                                           uint64_t *pre1)
+{
+    PAGXW_PAGE_TABLE_SHADOW t;
+
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    s[2] = vidmm_map(&dev, z, 20200, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[3], &s[4]);
+    u_ptes_aperture(20100);
+    s[5] = vidmm_update(0, 0x0u, 4u, 4u, U_LEAF_VA + 4u * 4096u, y, &proc, vidmm_table_page, 0);
+    s[6] = unmap_x ? vidmm_unmap(&dev, x, 20000, 4) : STATUS_SUCCESS;   /* no invalidating UPDATE first */
+    memcpy(vidmm_table_page2, vidmm_table_page, sizeof(vidmm_table_page2));   /* VidMm's restore */
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    *pre0 = page_get(vidmm_table_page2, 0);
+    *pre1 = page_get(vidmm_table_page2, 1);
+    u_ptes_aperture(20200);
+    s[7] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 8u * 4096u, z, &proc, vidmm_table_page2, 0);
+    (void)t;
+    return twin_of(U_ROOT_PA, &proc);
+}
+
+static int all_success(const NTSTATUS *s, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++)
+        if (s[i] != STATUS_SUCCESS) return 0;
+    return 1;
+}
+
+static void a_rebuild(void)
+{
+    NTSTATUS s[8];
+    PAGXW_PAGE_TABLE_SHADOW nt, lt, rt, dt;
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, z = (HANDLE)0x1303;
+    uint64_t pre0 = 0, pre1 = 0;
+    ULONG d = 0;
+    LONG m;
+
+    begin("A", "a13_revoked_leaf_not_rebuilt");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    model_add_allocation(z);
+    nt = a13_restore(x, y, z, TRUE, s, &pre0, &pre1);
+    m = process_marks(&d);
+    CHECK(all_success(s, 8) && leaf_names(pre0, (uintptr_t)x, 0) && nt != NULL && twin_get(nt, 0) == 0u &&
+          leaf_names(twin_get(nt, 1), (uintptr_t)y, 0) && leaf_names(twin_get(nt, 2), (uintptr_t)z, 0),
+          "after revoke, evict, restore and rebuild, no leaf of the unmapped range is valid in the new twin; the "
+          "neighbour's leaf and the new one are (VidMm's restored copy named X: %d; entries 0x%llx 0x%llx 0x%llx)",
+          leaf_names(pre0, (uintptr_t)x, 0), nt ? (unsigned long long)twin_get(nt, 0) : 0ull,
+          nt ? (unsigned long long)twin_get(nt, 1) : 0ull, nt ? (unsigned long long)twin_get(nt, 2) : 0ull);
+    CHECK(A.PagingRebuildInvalidatedEntries == 1 && m == 2 && page_get(vidmm_table_page2, 0) == 0u &&
+          page_get(vidmm_table_page2, 1) == pre1,
+          "the entry is counted, B is marked again (the revoke, then the rebuild), and VidMm's copy now says what "
+          "the twin says (counted %ld, marks %ld, copy 0x%llx)", (long)A.PagingRebuildInvalidatedEntries, (long)m,
+          (unsigned long long)page_get(vidmm_table_page2, 0));
+
+    begin("A", "a13b_rebuild_under_revocation");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    model_add_allocation(z);
+    /* An unmap of Y's range is waiting on the display: Y's pages are under revocation. */
+    A.DisplayRevokeFirstPage = 20100;
+    A.DisplayRevokePages = 4;
+    A.DisplayRevokeActive = 1;
+    nt = a13_restore(x, y, z, FALSE, s, &pre0, &pre1);
+    CHECK(all_success(s, 8) && leaf_names(pre1, (uintptr_t)y, 0) && nt != NULL &&
+          leaf_names(twin_get(nt, 0), (uintptr_t)x, 0) && twin_get(nt, 1) == 0u &&
+          A.PagingRebuildInvalidatedEntries == 1,
+          "a twin built while a range is under revocation gets no leaf of it; a mapped neighbour's stays (entries "
+          "0x%llx 0x%llx, counted %ld)", nt ? (unsigned long long)twin_get(nt, 0) : 0ull,
+          nt ? (unsigned long long)twin_get(nt, 1) : 0ull, (long)A.PagingRebuildInvalidatedEntries);
+
+    begin("B", "a13c_rebuilt_directory_resolved");
+    A.ProcessList = &proc;
+    two_processes();
+    proc.NumPasid = 1u;
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    memset(vidmm_table_page2, 0, sizeof(vidmm_table_page2));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[0] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);        /* B's leaf */
+    s[1] = vidmm_update(2, 0x3u, 0, agxw_page_table_entry_count(2u), 0, NULL, &procA, vidmm_table_page2, 0);
+    lt = twin_of(U_LEAF_PA, &proc);
+    rt = twin_of(U_ROOT_PA, &procA);
+    /* B's directory as VidMm restores it: a pointer to B's leaf twin, one to
+     * A's root twin, one to a page that is no twin. */
+    memset(vidmm_table_page3, 0, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    if (lt != NULL && rt != NULL) {
+        uint64_t e0 = (uint64_t)lt->HardwarePhysicalAddress.QuadPart | 0x3u;
+        uint64_t e1 = (uint64_t)rt->HardwarePhysicalAddress.QuadPart | 0x3u;
+        uint64_t e2 = UINT64_C(0x7ff00000) | 0x3u;
+        memcpy(vidmm_table_page3 + 0 * 8, &e0, 8);
+        memcpy(vidmm_table_page3 + 1 * 8, &e1, 8);
+        memcpy(vidmm_table_page3 + 2 * 8, &e2, 8);
+    }
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[2] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, vidmm_table_page3, 0);   /* entry 3, invalid */
+    dt = twin_of(U_DIR_PA, &proc);
+    m = process_marks(&d);
+    CHECK(s[0] == 0 && s[1] == 0 && s[2] == 0 && lt != NULL && rt != NULL && dt != NULL &&
+          table_entry_names(twin_get(dt, 0), (uint64_t)lt->HardwarePhysicalAddress.QuadPart) &&
+          twin_get(dt, 1) == 0u && twin_get(dt, 2) == 0u && A.PagingRebuildInvalidatedEntries == 2 && m == 1 &&
+          d == AGXW_RULE_A_DETAIL_REBUILD,
+          "a directory built from VidMm's page keeps the pointer to B's own table and gets neither A's root nor a "
+          "page that is no twin; both counted, B marked (entries 0x%llx 0x%llx 0x%llx, counted %ld, marks %ld "
+          "detail %lu)", dt ? (unsigned long long)twin_get(dt, 0) : 0ull, dt ? (unsigned long long)twin_get(dt, 1) : 0ull,
+          dt ? (unsigned long long)twin_get(dt, 2) : 0ull, (long)A.PagingRebuildInvalidatedEntries, (long)m,
+          (unsigned long)d);
+}
+
+
+/* ---- part 3, step 3: VIRTUAL_TRANSFER and VIRTUAL_FILL through the aperture */
+
+static uint8_t u_page6[16384] __attribute__((aligned(16384)));
+#define U_P6_PA UINT64_C(0x3c600000)
+
+/* The paging process (B) with a whole hierarchy over U_LEAF_VA, built by
+ * VidMm's UPDATEs: root -> directory -> leaf; X's four aperture pages at
+ * leaf 0, Y's eight at leaves 1 and 2. */
+static int v_tables(HANDLE x, HANDLE y)
+{
+    const struct ntasi_agx_uat_params *u = &AgxwHardwareProfile(&A)->uat;
+    NTSTATUS s[8];
+    unsigned r = ntasi_agx_uat_index(u, U_LEAF_VA, 1), d = ntasi_agx_uat_index(u, U_LEAF_VA, 2);
+
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model.paging_process = &proc;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    memset(vidmm_table_page3, 0, sizeof(vidmm_table_page3));
+    memset(u_page6, 0, sizeof(u_page6));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    model_add_cpu_page(u_page6, U_P6_PA);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 8, 0, NULL);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[2] = vidmm_update(2, 0x3u, 0, agxw_page_table_entry_count(2u), 0, NULL, &proc, u_page6, 0);
+    s[3] = vidmm_update(1, 0x3u, 0, agxw_page_table_entry_count(1u), 0, NULL, &proc, vidmm_table_page3, 0);
+    s[4] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_DIR_PA);
+    s[5] = vidmm_update(2, 0x0u, r, 1u, 0, NULL, &proc, u_page6, 0);
+    u_ptes[0] = table_pte(0, U_LEAF_PA);
+    s[6] = vidmm_update(1, 0x0u, d, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    u_ptes_aperture(20000);
+    s[7] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, &proc, vidmm_table_page, 0);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 8u; i++) u_ptes[i] = aperture_pte(20100 + i);
+    if (vidmm_update(0, 0x0u, 4u, 8u, U_LEAF_VA + 16384u, y, &proc, vidmm_table_page, 0) != 0) return 0;
+    return all_success(s, 8) && proc.RootPhysicalAddress != 0u;
+}
+
+static uint8_t *v_frame(uintptr_t alloc, SIZE_T page) { return model_frame_bytes(backing_pfn(alloc, page) >> 2); }
+
+static NTSTATUS v_transfer(HANDLE alloc, UINT64 offset, UINT64 size, UINT64 src, UINT64 dst)
+{
+    DXGKARG_BUILDPAGINGBUFFER a;
+    memset(&a, 0, sizeof(a));
+    a.Operation = DXGK_OPERATION_VIRTUAL_TRANSFER;
+    a.TransferVirtual.hAllocation = alloc;
+    a.TransferVirtual.AllocationOffsetInBytes = offset;
+    a.TransferVirtual.TransferSizeInBytes = size;
+    a.TransferVirtual.SourceVirtualAddress = src;
+    a.TransferVirtual.DestinationVirtualAddress = dst;
+    a.TransferVirtual.TransferDirection = DXGK_MEMORY_TRANSFER_LOCAL_TO_SYSTEM;
+    return paging(&a);
+}
+
+static NTSTATUS v_fill(HANDLE alloc, UINT64 offset, UINT64 size, UINT pattern, UINT64 dst)
+{
+    DXGKARG_BUILDPAGINGBUFFER a;
+    memset(&a, 0, sizeof(a));
+    a.Operation = DXGK_OPERATION_VIRTUAL_FILL;
+    a.FillVirtual.hAllocation = alloc;
+    a.FillVirtual.AllocationOffsetInBytes = offset;
+    a.FillVirtual.FillSizeInBytes = size;
+    a.FillVirtual.FillPattern = pattern;
+    a.FillVirtual.DestinationVirtualAddress = dst;
+    return paging(&a);
+}
+
+/* X's frame gets a known pattern, Y's two frames 0xee. */
+static void v_bytes(HANDLE x, HANDLE y)
+{
+    uint8_t *fx = v_frame((uintptr_t)x, 0), *fy1 = v_frame((uintptr_t)y, 0), *fy2 = v_frame((uintptr_t)y, 4);
+    for (unsigned i = 0; i < 16384u; i++) fx[i] = (uint8_t)(i * 7u + 3u);
+    memset(fy1, 0xee, 16384);
+    memset(fy2, 0xee, 16384);
+}
+
+static int v_untouched(const uint8_t *f, unsigned from, unsigned to)
+{
+    for (unsigned i = from; i < to; i++)
+        if (f[i] != 0xee) return 0;
+    return 1;
+}
+
+static void c_virtual_ops(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const UINT64 vx = U_LEAF_VA, vy1 = U_LEAF_VA + 16384u, vy2 = U_LEAF_VA + 32768u;
+    uint8_t *fx, *fy1, *fy2;
+    NTSTATUS s1, s2;
+    int ok, same;
+
+    begin("C", "c10_virtual_transfer_aperture");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    fx = v_frame((uintptr_t)x, 0); fy1 = v_frame((uintptr_t)y, 0); fy2 = v_frame((uintptr_t)y, 4);
+    s1 = v_transfer(x, 0, 16384u, vx, vy1);
+    s2 = v_transfer(x, 100, 5000, vx + 100u, vy2 + 100u);
+    same = ok && memcmp(fy1, fx, 16384) == 0 && memcmp(fy2 + 100, fx + 100, 5000) == 0 &&
+           v_untouched(fy2, 0, 100) && v_untouched(fy2, 5100, 16384);
+    CHECK(ok && s1 == 0 && s2 == 0 && same && model.local_virtual_ops == 0u,
+          "a VIRTUAL_TRANSFER of an aperture allocation is a CPU copy between the pages the two GPU addresses name, "
+          "exactly the bytes asked (tables %d, 0x%08x 0x%08x, bytes %d, local path %u)", ok, s1, s2, same,
+          model.local_virtual_ops);
+
+    begin("C", "c10b_virtual_fill_aperture");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    fy1 = v_frame((uintptr_t)y, 0); fy2 = v_frame((uintptr_t)y, 4);
+    s1 = v_fill(y, 8, 20000, 0x11223344u, vy1 + 8u);
+    same = ok && v_untouched(fy1, 0, 8) && v_untouched(fy2, 8 + 20000 - 16384, 16384);
+    for (unsigned i = 0; same && i < 20000u; i++) {
+        unsigned at = 8u + i;
+        uint8_t b = at < 16384u ? fy1[at] : fy2[at - 16384u];
+        if (b != (uint8_t)(0x11223344u >> (8u * (i & 3u)))) same = 0;
+    }
+    CHECK(ok && s1 == 0 && same,
+          "a VIRTUAL_FILL of an aperture allocation writes the 32-bit pattern, bytes in order from the fill's first "
+          "byte, across two pages and nothing beside (tables %d, 0x%08x, bytes %d)", ok, s1, same);
+
+    begin("C", "c10c_virtual_op_leaves_on_mark");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    fy1 = v_frame((uintptr_t)y, 0);
+    model.cpu_revoked[model_allocation_index(x)] = TRUE;   /* an unmap of X's pages revoked its users */
+    s1 = v_transfer(x, 0, 16384u, vx, vy1);
+    CHECK(ok && s1 == 0 && v_untouched(fy1, 0, 16384) && A.PagingVirtualOpsLeft == 1,
+          "a VIRTUAL_TRANSFER that meets the allocation's revoked mark touches nothing, is counted, and Windows gets "
+          "success (0x%08x, untouched %d, left %ld)", s1, v_untouched(fy1, 0, 16384), (long)A.PagingVirtualOpsLeft);
+
+    begin("C", "c10d_virtual_op_range_under_revocation");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    fy1 = v_frame((uintptr_t)y, 0);
+    A.DisplayRevokeFirstPage = 20100;
+    A.DisplayRevokePages = 8;
+    A.DisplayRevokeActive = 1;
+    s1 = v_fill(y, 0, 16384u, 0u, vy1);
+    CHECK(ok && s1 == 0 && v_untouched(fy1, 0, 16384) && A.PagingVirtualOpsLeft == 1,
+          "a VIRTUAL_FILL of pages under revocation touches nothing, is counted, and Windows gets success "
+          "(0x%08x, untouched %d, left %ld)", s1, v_untouched(fy1, 0, 16384), (long)A.PagingVirtualOpsLeft);
+
+    begin("C", "c10e_virtual_op_unmapped_address");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    fy2 = v_frame((uintptr_t)y, 4);
+    s1 = v_fill(y, 32768u - 8u, 16u, 0u, vy2 + 16384u - 8u);   /* runs into leaf 3, which maps nothing */
+    CHECK(ok && !NT_SUCCESS(s1) && model.frame_ops == 0u && v_untouched(fy2, 0, 16384),
+          "a request whose GPU addresses run past what the paging process maps is refused before any byte "
+          "(0x%08x, frame operations %u)", s1, model.frame_ops);
+
+    begin("C", "c10f_virtual_transfer_overlap");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    fx = v_frame((uintptr_t)x, 0); fy1 = v_frame((uintptr_t)y, 0);
+    {
+        uint8_t before[16384];
+        memcpy(before, fx, sizeof(before));
+        s1 = v_transfer(x, 0, 16384u, vx, vx);                    /* the same bytes: nothing to do */
+        same = memcmp(before, fx, sizeof(before)) == 0;
+    }
+    s2 = v_transfer(x, 0, 32768u, vx, vy1);                       /* chunk 0 writes Y1, which chunk 1 reads */
+    CHECK(ok && s1 == 0 && same && !NT_SUCCESS(s2) && v_untouched(fy1, 0, 16384),
+          "a transfer onto its own bytes is left as it is; one whose destination is another chunk's source is "
+          "refused before any byte (0x%08x 0x%08x, untouched %d)", s1, s2, v_untouched(fy1, 0, 16384));
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2012,6 +2332,8 @@ int main(void)
     a_revoke();
     u_update_path();
     b_reserve_diagnostics();
+    a_rebuild();
+    c_virtual_ops();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
 }

@@ -3899,6 +3899,12 @@ typedef struct _AGXW_ADAPTER {
     LONG64 PageTableTwinProcessHighWaterPid;
     LONG64 PageTableTwinExhaustionPid;
     LONG64 PageTableTwinExhaustionOrdinal;
+    /* A13, appended: valid entries of VidMm's page that a twin built from
+     * it got invalid (AgxwPageTableTwinBuildLocked). */
+    volatile LONG PagingRebuildInvalidatedEntries;
+    /* Part 3, appended: aperture VIRTUAL_TRANSFERs and VIRTUAL_FILLs that
+     * left their pages alone (AgxwVirtualApertureLeftLocked). */
+    volatile LONG PagingVirtualOpsLeft;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4255,8 +4261,11 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    DisplayWorkerBreakCountS1 (earlier offsets unchanged): the revoke's
  *    scratch and count (ruling 1), the owner waits (ruling 2), the display
  *    removal (ruling 3) and the ledger's longest walk (item 4);
- * -> 0x5ba28 for the twin reserve's diagnostics (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba28u,
+ * -> 0x5ba28 for the twin reserve's diagnostics (appended);
+ * -> 0x5ba30 for A13's PagingRebuildInvalidatedEntries (appended, 4 bytes
+ *    and the 8-byte tail padding); part 3's PagingVirtualOpsLeft takes that
+ *    padding (the size stays). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba30u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4861,6 +4870,22 @@ NTSTATUS AgxwMemoryPagingTransferVirtualLocked(
     uint32_t VmId,
     _In_ const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *Transfer);
 /* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
+/* Part 3, the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL (Paging.c): the
+ * bytes [Offset, Offset + Bytes) of one 16 KiB frame copied from another, or
+ * filled with the 32-bit Pattern (byte k of the fill is Pattern's byte
+ * (PatternPhase + k) mod 4), through CPU mappings with Allocation's cache
+ * attribute. DeviceLock held, PASSIVE. */
+NTSTATUS AgxwMemoryPagingFrameCopyLocked(
+    _In_ PAGXW_ADAPTER Adapter, _In_ HANDLE Allocation,
+    _In_ uint64_t DestinationPhysical, _In_ uint64_t SourcePhysical,
+    _In_ SIZE_T Offset, _In_ SIZE_T Bytes);
+NTSTATUS AgxwMemoryPagingFrameFillLocked(
+    _In_ PAGXW_ADAPTER Adapter, _In_ HANDLE Allocation,
+    _In_ uint64_t DestinationPhysical, _In_ SIZE_T Offset, _In_ SIZE_T Bytes,
+    _In_ UINT Pattern, _In_ uint64_t PatternPhase);
+/* Part 3: the revoked mark of any allocation (set while a map or unmap of
+ * its pages waits for its users, cleared by its next map). DeviceLock held. */
+BOOLEAN AgxwAllocationBackingRevokedLocked(_In_ PAGXW_ADAPTER Adapter, _In_ HANDLE Handle);
 NTSTATUS AgxwMemoryPagingFillVirtualLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle,
@@ -5599,6 +5624,11 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_B_OPERATION_SET_ROOT 63u  /* not a DXGK_OPERATION: SetRootPageTable */
 /* Rule A: a leaf naming an unmapped aperture page was revoked (ruling 1). */
 #define AGXW_RULE_A_DETAIL_REVOKED 27u
+/* A13: a twin built from VidMm's page got some of its entries invalid. */
+#define AGXW_RULE_A_DETAIL_REBUILD 28u
+/* Part 3: an aperture VIRTUAL_TRANSFER or VIRTUAL_FILL left its pages alone
+ * (the revoked mark, a range under revocation). */
+#define AGXW_RULE_C_DETAIL_VIRTUAL_LEFT 29u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */

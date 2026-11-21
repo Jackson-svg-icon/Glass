@@ -90,6 +90,13 @@ typedef struct _AGXW_PAGE_TABLE_TWIN_RESERVE {
 _Static_assert(offsetof(AGXW_PAGE_TABLE_TWIN_RESERVE, Records) == 0u,
                "table-twin reserve record ABI");
 
+/* A13: VidMm's page a new twin is built from (its CPU alias, valid during
+ * this callback) and the table's level (0 leaf, 1-2 directory). */
+typedef struct _AGXW_PAGE_TABLE_TWIN_SOURCE {
+    const volatile LONG64 *Entries;
+    UINT Level;
+} AGXW_PAGE_TABLE_TWIN_SOURCE, *PAGXW_PAGE_TABLE_TWIN_SOURCE;
+
 typedef struct _AGXW_PAGE_TABLE_TRANSACTION_SHADOW {
     PAGXW_PAGE_TABLE_SHADOW Shadow;
     uint64_t CanonicalPhysicalAddress;
@@ -98,6 +105,11 @@ typedef struct _AGXW_PAGE_TABLE_TRANSACTION_SHADOW {
     HANDLE OwnerProcess;
     BOOLEAN NewShadow;
     BOOLEAN BackingBound;
+    /* A13: built from VidMm's page, at this level; its valid entries the
+     * resolution wrote invalid (counted and marked at the commit). */
+    BOOLEAN Rebuilt;
+    UINT RebuildLevel;
+    ULONG RebuildInvalidated;
 } AGXW_PAGE_TABLE_TRANSACTION_SHADOW,
     *PAGXW_PAGE_TABLE_TRANSACTION_SHADOW;
 
@@ -1267,9 +1279,176 @@ static BOOLEAN AgxwPageTableShadowLiveValid(
                Shadow->HardwarePhysicalAddress.QuadPart;
 }
 
+static ULONG AgxwFramesSortUnique(uint64_t *Frames, ULONG Count);
+
+/* A13: the scratch entries of a twin build carry flags above the frame
+ * number (a frame number is below 2^34): the 4 KiB parts of the frame seen
+ * mapped (bits 60-63), a part under revocation (bit 59), and, for the
+ * aperture VIRTUAL_TRANSFER, a frame some chunk reads (bit 57). */
+#define AGXW_TWIN_BUILD_FRAME_MASK ((UINT64_C(1) << 57) - 1u)
+#define AGXW_TWIN_BUILD_SOURCE (UINT64_C(1) << 57)
+#define AGXW_TWIN_BUILD_REVOKING (UINT64_C(1) << 59)
+#define AGXW_TWIN_BUILD_ALL_PARTS (UINT64_C(0xf) << 60)
+
+static LONG AgxwTwinBuildFrameIndex(
+    const uint64_t *Frames, ULONG Count, uint64_t Frame)
+{
+    ULONG low = 0u;
+    ULONG high = Count;
+
+    while (low < high) {
+        ULONG mid = low + (high - low) / 2u;
+        uint64_t value = Frames[mid] & AGXW_TWIN_BUILD_FRAME_MASK;
+
+        if (value == Frame)
+            return (LONG)mid;
+        if (value < Frame)
+            low = mid + 1u;
+        else
+            high = mid;
+    }
+    return -1;
+}
+
+/* Which of the sorted, unique 16 KiB frames Frames[0, Count) the aperture
+ * backs now: for every 4 KiB page of a live entry (the PFN snapshot), the
+ * part bit of its frame, and the revoking bit when the page is in the range
+ * an unmap is revoking from the display. A frame is backed when all four
+ * part bits are set and the revoking bit is not. The rule the A13 builder
+ * and the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL share. DeviceLock held. */
+static VOID AgxwApertureFramesMarkLocked(
+    PAGXW_ADAPTER Adapter, uint64_t *Frames, ULONG Count)
+{
+    ULONG index;
+
+    for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
+        PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
+        SIZE_T page;
+
+        if (!mapping->InUse || mapping->Dummy ||
+            mapping->OffsetInPages > Adapter->AperturePageCount ||
+            mapping->NumberOfPages >
+                Adapter->AperturePageCount - mapping->OffsetInPages)
+            continue;
+        for (page = mapping->OffsetInPages;
+             page < mapping->OffsetInPages + mapping->NumberOfPages; page++) {
+            PFN_NUMBER pfn = Adapter->AperturePagePfns[page];
+            LONG at;
+
+            if (pfn == AGXW_APERTURE_INVALID_PFN)
+                continue;
+            at = AgxwTwinBuildFrameIndex(
+                Frames, Count,
+                ((uint64_t)pfn << PAGE_SHIFT) >> NTASI_AGX_UAT_PAGE_BITS);
+            if (at < 0)
+                continue;
+            Frames[at] |= UINT64_C(1) << (60u + (uint32_t)(pfn & 3u));
+            if (InterlockedCompareExchange(&Adapter->DisplayRevokeActive, 0, 0) != 0 &&
+                page >= Adapter->DisplayRevokeFirstPage &&
+                page - Adapter->DisplayRevokeFirstPage < Adapter->DisplayRevokePages)
+                Frames[at] |= AGXW_TWIN_BUILD_REVOKING;
+        }
+    }
+}
+
+/* A13 (the coordinator's fix direction, 2026-11-21): the one construction
+ * path for the contents of a twin built from VidMm's page (a table seen
+ * first by a non-initial UPDATE, a table VidMm restored at another page, a
+ * recycled page). Nothing is copied as is: VidMm's entries are read once
+ * into the twin, which is not reachable yet, and each valid one is kept only
+ * if the UPDATE path could give it to this twin now.
+ *   - A leaf (level 0) names a 16 KiB frame. It is kept when all four of the
+ *     frame's 4 KiB pages are mapped in the aperture now (the PFN snapshot of
+ *     a live entry) and none is in the range an unmap is revoking from the
+ *     display; or when it names this process's paging DMA twin; or, on the
+ *     non-G17 adapter, the local memory segment (the segment rule A does not
+ *     cover, which the UPDATE path resolves there).
+ *   - A table pointer (levels 1-2) is kept when it names a live twin the
+ *     TABLE resolution gives this process: its own or one of no process, and
+ *     not another process's root.
+ * Everything else is written invalid and counted; the caller marks the
+ * process at the commit. VidMm's revoked or freed pages, another process's
+ * tables and stale entries of a recycled page therefore never enter a twin.
+ * Without the scratch (the adapter not started) nothing is kept. DeviceLock
+ * held; the scratch is the revoke's (both run under DeviceLock). */
+static ULONG AgxwPageTableTwinBuildLocked(
+    PAGXW_ADAPTER Adapter, volatile LONG64 *Twin,
+    const AGXW_PAGE_TABLE_TWIN_SOURCE *Source, HANDLE OwnerProcess)
+{
+    const ULONG entries = (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t));
+    uint64_t *frames = Adapter->ApertureRevokeFrames;
+    uint64_t dma_twin = 0u;
+    BOOLEAN has_dma_twin = FALSE;
+    ULONG count = 0u;
+    ULONG invalidated = 0u;
+    ULONG index;
+
+    for (index = 0u; index < entries; index++) {
+        uint64_t value = (uint64_t)Source->Entries[index];
+
+        Twin[index] = (value & NTASI_AGX_UAT_PTE_VALID) != 0u ? (LONG64)value : 0;
+        if ((value & NTASI_AGX_UAT_PTE_VALID) != 0u && frames != NULL)
+            frames[count++] = AgxwUatEntryFrame(value);
+    }
+    if (frames != NULL && count != 0u) {
+        count = AgxwFramesSortUnique(frames, count);
+        if (Source->Level == 0u) {
+            AgxwApertureFramesMarkLocked(Adapter, frames, count);
+            has_dma_twin = OwnerProcess != NULL &&
+                           AgxwProcessPagingDmaTwinLocked(Adapter, OwnerProcess, &dma_twin) &&
+                           dma_twin != 0u;
+        } else {
+            for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+                PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+                LONG at;
+
+                if (!shadow->InUse || shadow->HardwarePhysicalAddress.QuadPart <= 0 ||
+                    (OwnerProcess != NULL && shadow->OwnerProcess != NULL &&
+                     shadow->OwnerProcess != OwnerProcess) ||
+                    (shadow->RootOwner != NULL && shadow->RootOwner != OwnerProcess))
+                    continue;
+                at = AgxwTwinBuildFrameIndex(
+                    frames, count,
+                    (uint64_t)shadow->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS);
+                if (at >= 0)
+                    frames[at] |= AGXW_TWIN_BUILD_ALL_PARTS;
+            }
+        }
+    }
+    for (index = 0u; index < entries; index++) {
+        uint64_t value = (uint64_t)Twin[index];
+        uint64_t frame;
+        LONG at;
+        BOOLEAN keep = FALSE;
+
+        if (value == 0u)
+            continue;
+        frame = AgxwUatEntryFrame(value);
+        at = frames != NULL ? AgxwTwinBuildFrameIndex(frames, count, frame) : -1;
+        if (at >= 0 && (frames[at] & AGXW_TWIN_BUILD_ALL_PARTS) == AGXW_TWIN_BUILD_ALL_PARTS &&
+            (frames[at] & AGXW_TWIN_BUILD_REVOKING) == 0u)
+            keep = TRUE;
+        else if (Source->Level == 0u && has_dma_twin &&
+                 (frame << NTASI_AGX_UAT_PAGE_BITS) >= dma_twin &&
+                 (frame << NTASI_AGX_UAT_PAGE_BITS) - dma_twin < (uint64_t)AGXW_WDDM_LARGE_PAGE_SIZE)
+            keep = TRUE;
+        else if (Source->Level == 0u && !AgxwUsesG17Backend(Adapter) &&
+                 Adapter->BackingPoolPartition.vidmm_local_size != 0u &&
+                 (frame << NTASI_AGX_UAT_PAGE_BITS) >= Adapter->BackingPoolPartition.vidmm_local_base &&
+                 (frame << NTASI_AGX_UAT_PAGE_BITS) - Adapter->BackingPoolPartition.vidmm_local_base <
+                     Adapter->BackingPoolPartition.vidmm_local_size)
+            keep = TRUE;
+        if (!keep) {
+            Twin[index] = 0;
+            invalidated++;
+        }
+    }
+    return invalidated;
+}
+
 static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
     PAGXW_PAGE_TABLE_TRANSACTION Transaction,
-    uint64_t CanonicalPhysical, PVOID VidMmCpuAddress,
+    uint64_t CanonicalPhysical, const AGXW_PAGE_TABLE_TWIN_SOURCE *Source,
     HANDLE OwnerProcess, BOOLEAN BackingBound,
     SIZE_T BackingAperturePage, uint64_t BackingGeneration,
     PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
@@ -1278,6 +1457,7 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
     PAGXW_PAGE_TABLE_TRANSACTION_SHADOW plan;
     PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
     PAGXW_PAGE_TABLE_TWIN_RECORD twin = NULL;
+    ULONG rebuild_invalidated = 0u;
     ULONG index;
 
     if (Transaction->ShadowCount >=
@@ -1303,15 +1483,16 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
     shadow->TwinRecord = twin;
     shadow->HardwareCpuAddress = twin->CpuAddress;
     shadow->HardwarePhysicalAddress = twin->PhysicalAddress;
-    if (VidMmCpuAddress != NULL)
-        RtlCopyMemory(
-            twin->CpuAddress, VidMmCpuAddress,
-            (SIZE_T)AGXW_PAGE_SIZE);
+    /* A13: never a copy. Built from VidMm's page through the resolution
+     * (AgxwPageTableTwinBuildLocked), or zeroed. */
+    if (Source != NULL && Source->Entries != NULL)
+        rebuild_invalidated = AgxwPageTableTwinBuildLocked(
+            Adapter, (volatile LONG64 *)twin->CpuAddress, Source, OwnerProcess);
     else
         RtlZeroMemory(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
     /* Rule A: the twin's frame summary starts from what it now holds. */
     shadow->LeafFrameBloom =
-        VidMmCpuAddress != NULL
+        Source != NULL && Source->Entries != NULL
             ? AgxwTwinFrameBloom((const volatile LONG64 *)twin->CpuAddress)
             : 0u;
     shadow->LeafSummaryValid = TRUE;
@@ -1335,13 +1516,16 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
     plan->OwnerProcess = OwnerProcess;
     plan->NewShadow = TRUE;
     plan->BackingBound = BackingBound;
+    plan->Rebuilt = Source != NULL && Source->Entries != NULL ? TRUE : FALSE;
+    plan->RebuildLevel = Source != NULL ? Source->Level : 0u;
+    plan->RebuildInvalidated = rebuild_invalidated;
     *ShadowOut = shadow;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
     PAGXW_PAGE_TABLE_TRANSACTION Transaction,
-    uint64_t CanonicalPhysical, PVOID VidMmCpuAddress,
+    uint64_t CanonicalPhysical, const AGXW_PAGE_TABLE_TWIN_SOURCE *Source,
     HANDLE OwnerProcess, PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
 {
     PAGXW_ADAPTER Adapter = Transaction->Adapter;
@@ -1385,7 +1569,7 @@ static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
     }
     if (shadow == NULL) {
         return AgxwPageTableTransactionPrepareNewLocked(
-            Transaction, CanonicalPhysical, VidMmCpuAddress,
+            Transaction, CanonicalPhysical, Source,
             OwnerProcess, has_backing, backing_aperture_page,
             backing_generation, ShadowOut);
     }
@@ -1428,17 +1612,20 @@ static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
     return STATUS_SUCCESS;
 }
 
-/* Rule B (B22): a twin made for VidMm's table at VidMmCpuAddress starts as
- * a copy of that page, which keeps an evicted and restored table lossless.
- * On an InitialUpdate the table is new to VidMm; the page may be one VidMm
- * recycled from another process and still hold the hardware-format entries
- * the driver wrote there for that process, so a new twin is zeroed instead
- * and VidMm's initialization fills it. */
+/* A twin made for VidMm's table at VidMmCpuAddress, a table of level Level.
+ * Rule B (B22): on an InitialUpdate the table is new to VidMm; the page may
+ * be one VidMm recycled from another process and still hold the
+ * hardware-format entries the driver wrote there for that process, so a new
+ * twin is zeroed and VidMm's initialization fills it. A13: otherwise it is
+ * built from VidMm's page through the resolution
+ * (AgxwPageTableTwinBuildLocked): an evicted and restored table keeps every
+ * entry the UPDATE path could still give it, and nothing else. */
 static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
     PAGXW_PAGE_TABLE_TRANSACTION Transaction,
     PVOID VidMmCpuAddress, HANDLE OwnerProcess, BOOLEAN InitialUpdate,
-    PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
+    UINT Level, PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
 {
+    AGXW_PAGE_TABLE_TWIN_SOURCE source;
     PHYSICAL_ADDRESS canonical;
 
     if (VidMmCpuAddress == NULL)
@@ -1446,9 +1633,11 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
     canonical = MmGetPhysicalAddress(VidMmCpuAddress);
     if (canonical.QuadPart <= 0)
         return STATUS_DATATYPE_MISALIGNMENT;
+    source.Entries = (const volatile LONG64 *)VidMmCpuAddress;
+    source.Level = Level;
     return AgxwPageTableTransactionPrepareShadowLocked(
         Transaction, (uint64_t)canonical.QuadPart,
-        InitialUpdate ? NULL : VidMmCpuAddress, OwnerProcess, ShadowOut);
+        InitialUpdate ? NULL : &source, OwnerProcess, ShadowOut);
 }
 
 /* Release the shared page-table transaction, zeroing only what was used.
@@ -1507,6 +1696,31 @@ static VOID AgxwPageTableTransactionAbortLocked(
     AgxwPageTableTransactionScrubLocked(Transaction);
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionInUse, 0);
+}
+
+/* A13, at the commit (nothing can fail now): valid entries of VidMm's page
+ * that a twin built from it got invalid (AgxwPageTableTwinBuildLocked). The
+ * process's VA space now has holes VidMm does not know about, so it is
+ * marked like a dropped update (detail 28: its devices' submits are refused
+ * from here on), and the entries are counted and journalled. */
+static VOID AgxwPageTableRebuildNoteLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_PAGE_TABLE_TRANSACTION_SHADOW *Plan)
+{
+    (VOID)InterlockedExchangeAdd(
+        &Adapter->PagingRebuildInvalidatedEntries, (LONG)Plan->RebuildInvalidated);
+    AgxwG17RenderNoteDroppedLocked(
+        Adapter, Plan->OwnerProcess,
+        agxw_g17_ddi_drop_where(
+            (uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, Plan->RebuildLevel, 0u,
+            AGXW_RULE_A_DETAIL_REBUILD,
+            (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
+                Adapter, Plan->OwnerProcess, 0u, AGXW_RULE_A_DETAIL_REBUILD,
+                (ULONG)DXGK_OPERATION_UPDATE_PAGE_TABLE, Plan->RebuildLevel, 0u)),
+        STATUS_SUCCESS,
+        agxw_g17_ddi_drop_detail(0u, Plan->RebuildInvalidated, 0u, 0, 0, 0),
+        InterlockedIncrement(&Adapter->PagingDroppedUpdates));
+    (VOID)InterlockedOr(
+        &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
 }
 
 /* All resource work and semantic validation has completed. This routine is a
@@ -1572,6 +1786,8 @@ static VOID AgxwPageTableTransactionCommitLocked(
             shadow->Prepared = FALSE;
             shadow->InUse = TRUE;
             Adapter->PageTableShadowCount++;
+            if (plan->Rebuilt && plan->RebuildInvalidated != 0u)
+                AgxwPageTableRebuildNoteLocked(Adapter, plan);
         }
     }
     AgxwPageTableTransactionScrubLocked(Transaction);
@@ -3039,6 +3255,15 @@ static NTSTATUS AgxwUnmapApertureSegment(
  * every 10 ms, outside DeviceLock. */
 #define AGXW_PAGING_OWNER_WAIT_MS 11000u
 #define AGXW_PAGING_OWNER_POLL_MS 10u
+/* Part 3 (detail 217's condition a): the bound of our own CPU users (class
+ * B) is our own critical sections, not the GPU's. Each holds DeviceLock for
+ * its whole use of the pages (a CDD present: AgxwExecuteCddPresentInternal;
+ * the display's fallback copy: AgxwResyncDisplayFallbackBacking; TRANSFER and
+ * the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL: BuildPagingBuffer), so this
+ * request's reacquisition of DeviceLock after one poll has waited out any of
+ * them. One still flagged then has kept its flag past its own exit, or
+ * ignores the revoked mark: the wait ends (detail 217, fatal by design). */
+#define AGXW_PAGING_CPU_USER_POLLS 1u
 C_ASSERT(AGXW_PAGING_OWNER_WAIT_MS ==
          AGXW_G17_COMPUTE_INSTALL_BUDGET_MS +
              AGXW_G17_COMPUTE_DISPATCH_BUDGET_MS);
@@ -3136,6 +3361,7 @@ static NTSTATUS AgxwApertureRequestLocked(
 {
     BOOLEAN owner_forced = FALSE;
     BOOLEAN display_revoked = FALSE;
+    ULONG cpu_user_polls = 0u;
     ULONGLONG owner_deadline = 0u;
     ULONGLONG display_deadline = 0u;
     NTSTATUS status = AgxwApertureOperationLocked(Adapter, Args, FALSE);
@@ -3151,6 +3377,17 @@ static NTSTATUS AgxwApertureRequestLocked(
             break;
         now = KeQueryInterruptTime();
         if (owner) {
+            /* Class B: a CPU user that outlasts its bound ends the wait
+             * now: the forced attempt refuses it (217) before anything
+             * changes, whatever the GPU's bound still allows. */
+            if (AgxwApertureCpuUsersRemainLocked(Adapter, Args)) {
+                if (cpu_user_polls >= AGXW_PAGING_CPU_USER_POLLS) {
+                    owner_forced = TRUE;
+                    status = AgxwApertureOperationLocked(Adapter, Args, TRUE);
+                    continue;
+                }
+                cpu_user_polls++;
+            }
             if (owner_deadline == 0u) {
                 owner_deadline =
                     now + (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
@@ -4561,6 +4798,7 @@ static NTSTATUS AgxwUpdatePageTable(
     uint32_t first_shadow_index = UINT32_MAX;
     uint32_t table_invalidated = 0u;
     BOOLEAN clear_canonical = FALSE;
+    BOOLEAN mirror_rebuild = FALSE;
 
     RtlZeroMemory(&single_page_apply, sizeof(single_page_apply));
     AgxwCaptureUpdate(Adapter, Update, FALSE);
@@ -4878,7 +5116,7 @@ static NTSTATUS AgxwUpdatePageTable(
     status = AgxwPageTableTransactionPrepareCpuShadowLocked(
         table_transaction, Update->PageTableAddress.CpuVirtual,
         Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
-        &table_shadow);
+        Update->PageTableLevel, &table_shadow);
     if (!NT_SUCCESS(status)) {
         AgxwPageTableTransactionAbortLocked(table_transaction);
         AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
@@ -5052,12 +5290,18 @@ static NTSTATUS AgxwUpdatePageTable(
      * entries outside the range written here, which a later eviction and
      * restore would copy back into a twin. Read before the commit scrubs the
      * transaction; the page is cleared below. */
-    if ((flags & 0x2u) != 0u) {
-        for (index = 0u; index < table_transaction->ShadowCount; index++) {
-            if (table_transaction->Shadow[index].Shadow == table_shadow &&
-                table_transaction->Shadow[index].NewShadow)
-                clear_canonical = TRUE;
-        }
+    for (index = 0u; index < table_transaction->ShadowCount; index++) {
+        const AGXW_PAGE_TABLE_TRANSACTION_SHADOW *plan =
+            &table_transaction->Shadow[index];
+
+        if (plan->Shadow != table_shadow || !plan->NewShadow)
+            continue;
+        if ((flags & 0x2u) != 0u)
+            clear_canonical = TRUE;
+        /* A13: entries the build wrote invalid are written invalid in
+         * VidMm's copy too, below. */
+        if (plan->Rebuilt && plan->RebuildInvalidated != 0u)
+            mirror_rebuild = TRUE;
     }
     AgxwCommitAllocationLeafTransactionLocked(leaf_transaction);
     leaf_transaction = NULL;
@@ -5103,6 +5347,19 @@ static NTSTATUS AgxwUpdatePageTable(
         for (index = 0u;
              index < (uint32_t)(AGXW_PAGE_SIZE / sizeof(uint64_t)); index++) {
             if (index - destination_index >= output_count)
+                canonical_page[index] = 0;
+        }
+    }
+    if (mirror_rebuild) {
+        volatile LONG64 *canonical_page =
+            (volatile LONG64 *)Update->PageTableAddress.CpuVirtual;
+        const volatile LONG64 *twin_page =
+            (const volatile LONG64 *)table_shadow->HardwareCpuAddress;
+
+        for (index = 0u;
+             index < (uint32_t)(AGXW_PAGE_SIZE / sizeof(uint64_t)); index++) {
+            if (index - destination_index >= output_count &&
+                twin_page[index] == 0 && canonical_page[index] != 0)
                 canonical_page[index] = 0;
         }
     }
@@ -5292,6 +5549,7 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
     uint32_t skip_count = 0u;
     uint32_t skip_valid = 0u;
     BOOLEAN hardware_skipped = FALSE;
+    BOOLEAN mirror_rebuild = FALSE;
     LONG process_count;
     LONG adapter_count;
     uint32_t index;
@@ -5311,7 +5569,7 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
         status = AgxwPageTableTransactionPrepareCpuShadowLocked(
             table_transaction, Update->PageTableAddress.CpuVirtual,
             Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
-            &table_shadow);
+            0u, &table_shadow);
         if (!NT_SUCCESS(status)) {
             /* Nowhere to write the invalidation: keep the failure (D11). */
             AgxwPageTableTransactionAbortLocked(table_transaction);
@@ -5329,8 +5587,26 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
             skip_count = count;
             hardware_skipped = TRUE;
         }
+        for (index = 0u; index < table_transaction->ShadowCount; index++) {
+            if (table_transaction->Shadow[index].Shadow == table_shadow &&
+                table_transaction->Shadow[index].NewShadow &&
+                table_transaction->Shadow[index].Rebuilt &&
+                table_transaction->Shadow[index].RebuildInvalidated != 0u)
+                mirror_rebuild = TRUE;
+        }
         AgxwPageTableTransactionCommitLocked(table_transaction);
         table_transaction = NULL;
+        if (mirror_rebuild) {
+            /* A13: what the build wrote invalid, in VidMm's copy too. */
+            canonical = (volatile LONG64 *)Update->PageTableAddress.CpuVirtual;
+            hardware = (volatile LONG64 *)table_shadow->HardwareCpuAddress;
+            for (index = 0u;
+                 index < (uint32_t)(AGXW_PAGE_SIZE / sizeof(uint64_t)); index++) {
+                if (index - destination >= count && hardware[index] == 0 &&
+                    canonical[index] != 0)
+                    canonical[index] = 0;
+            }
+        }
         canonical = (volatile LONG64 *)Update->PageTableAddress.CpuVirtual +
                     destination;
         hardware = (volatile LONG64 *)table_shadow->HardwareCpuAddress +
@@ -5397,6 +5673,236 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
             Update->hAllocation != NULL, hardware_skipped,
             (Update->DriverProtection & AGXW_VAPROT_SINGLE_PAGE) != 0u),
         adapter_count);
+    return STATUS_SUCCESS;
+}
+
+/* ---- Part 3, step 3: VIRTUAL_TRANSFER and VIRTUAL_FILL of an aperture
+ * allocation, as CPU work through the aperture pages (FAILURE-MODES C32-C37).
+ * They are class B users: the whole operation is one DeviceLock critical
+ * section with no wait on the GPU or on Windows, and the allocation's revoked
+ * mark is looked at before every 16 KiB chunk. ---------------------------- */
+
+/* The walk's reader: a 64-bit word of a live twin, by hardware address, and
+ * nothing else (the same authority as the resolver's TABLE answers). The
+ * last twins read are kept, since a range walks the same three tables. */
+typedef struct _AGXW_TWIN_READER {
+    PAGXW_ADAPTER Adapter;
+    PAGXW_PAGE_TABLE_SHADOW Recent[3];
+    ULONG Next;
+} AGXW_TWIN_READER, *PAGXW_TWIN_READER;
+
+static int AgxwTwinRead64(void *Context, uint64_t PhysicalAddress, uint64_t *Value)
+{
+    PAGXW_TWIN_READER reader = (PAGXW_TWIN_READER)Context;
+    uint64_t base = PhysicalAddress & ~(uint64_t)(AGXW_PAGE_SIZE - 1u);
+    uint64_t offset = PhysicalAddress & (AGXW_PAGE_SIZE - 1u);
+    PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
+    ULONG index;
+
+    if (reader == NULL || Value == NULL || (offset & 7u) != 0u)
+        return -1;
+    for (index = 0u; index < RTL_NUMBER_OF(reader->Recent); index++) {
+        PAGXW_PAGE_TABLE_SHADOW recent = reader->Recent[index];
+
+        if (recent != NULL && recent->InUse &&
+            (uint64_t)recent->HardwarePhysicalAddress.QuadPart == base)
+            shadow = recent;
+    }
+    for (index = 0u; shadow == NULL && reader->Adapter->PageTableShadows != NULL &&
+                     index < reader->Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW candidate = &reader->Adapter->PageTableShadows[index];
+
+        if (candidate->InUse && candidate->HardwareCpuAddress != NULL &&
+            (uint64_t)candidate->HardwarePhysicalAddress.QuadPart == base) {
+            shadow = candidate;
+            reader->Recent[reader->Next] = shadow;
+            reader->Next = (reader->Next + 1u) % RTL_NUMBER_OF(reader->Recent);
+        }
+    }
+    if (shadow == NULL || shadow->HardwareCpuAddress == NULL)
+        return -1;
+    *Value = (uint64_t)((volatile LONG64 *)shadow->HardwareCpuAddress)[offset / sizeof(uint64_t)];
+    return 0;
+}
+
+/* The 16 KiB frame the paging process's tables give the page at PageVa,
+ * with Permissions; FALSE when they give none. */
+static BOOLEAN AgxwVirtualPageFrameLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_TWIN_READER Reader, uint64_t Root,
+    uint64_t PageVa, uint8_t Permissions, uint64_t *Frame)
+{
+    uint64_t physical = 0u;
+    uint64_t leaf = 0u;
+
+    *Frame = 0u;
+    if (ntasi_agx_uat_walk_root(&AgxwHardwareProfile(Adapter)->uat, AgxwTwinRead64, Reader,
+                                Root, PageVa, &physical, &leaf) != NTASI_AGX_UAT_OK ||
+        physical == 0u || physical >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+        (physical & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
+        (ntasi_agx_uat_perm_gpu(leaf) & Permissions) != Permissions)
+        return FALSE;
+    *Frame = physical >> NTASI_AGX_UAT_PAGE_BITS;
+    return TRUE;
+}
+
+/* The operation left the pages alone (the revoked mark, a range under
+ * revocation): counted and journalled; Windows gets success (R0). */
+static NTSTATUS AgxwVirtualApertureLeftLocked(
+    PAGXW_ADAPTER Adapter, UINT Operation, uint64_t Va, uint64_t Size)
+{
+    LONG count = InterlockedIncrement(&Adapter->PagingVirtualOpsLeft);
+
+    if (count <= 16 || (count & (count - 1)) == 0)
+        AgxwG17RenderJournal(
+            Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, STATUS_SUCCESS,
+            agxw_g17_ddi_drop_where(Operation, 0u, 0u, AGXW_RULE_C_DETAIL_VIRTUAL_LEFT, 0u),
+            agxw_g17_ddi_drop_detail(Va, (uint32_t)(Size / NTASI_AGX_UAT_PAGE_SIZE), 0u, 1, 0, 0));
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+    return STATUS_SUCCESS;
+}
+
+/* One aperture VIRTUAL_TRANSFER (SourceVa != 0) or VIRTUAL_FILL of
+ * [Offset, Offset + Size) of Allocation, between the GPU addresses of the
+ * paging process Process. In order:
+ *   1. the request itself (sizes, the same in-page offset on every side);
+ *   2. every 16 KiB page of every side resolved through Process's tables
+ *      (from the root its UPDATEs published, by a reader that admits only
+ *      live twins): read for the source, write for the destination. A page
+ *      the tables do not give is a request VidMm cannot legally send: refused
+ *      before any byte (class 1, R4);
+ *   3. every frame backed by the aperture now (all four 4 KiB pages mapped,
+ *      none under revocation) and the allocation without the revoked mark;
+ *      otherwise the operation leaves: nothing touched, counted, success;
+ *      the sources marked for step 4;
+ *   4. a destination frame that another chunk reads is refused before any
+ *      byte (the result would depend on the order); a chunk onto its own
+ *      bytes is left as it is;
+ *   5. the work, chunk by chunk, the revoked mark looked at before each.
+ * DeviceLock held throughout, PASSIVE, no wait. The scratch is the
+ * revoke's (both run under DeviceLock). */
+static NTSTATUS AgxwVirtualApertureOpLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Process, HANDLE Allocation, UINT Operation,
+    uint64_t Offset, uint64_t Size, uint64_t SourceVa, uint64_t DestinationVa,
+    UINT Pattern)
+{
+    const uint64_t page_size = NTASI_AGX_UAT_PAGE_SIZE;
+    const BOOLEAN transfer = SourceVa != 0u ? TRUE : FALSE;
+    struct agxw_allocation_plan plan;
+    AGXW_TWIN_READER reader;
+    uint64_t *frames = Adapter->ApertureRevokeFrames;
+    uint64_t in_page = Offset & (page_size - 1u);
+    uint64_t root = 0u;
+    uint64_t pages;
+    uint64_t page;
+    ULONG count = 0u;
+    NTSTATUS status;
+
+    if (Size == 0u)
+        return STATUS_SUCCESS;
+    if (!AgxwGetAllocationPagingPlan(Adapter, Allocation, &plan))
+        return STATUS_INVALID_HANDLE;
+    if (DestinationVa == 0u || Offset > plan.allocation_size ||
+        Size > plan.allocation_size - Offset ||
+        DestinationVa > UINT64_MAX - Size - page_size ||
+        (DestinationVa & (page_size - 1u)) != in_page ||
+        (transfer && (SourceVa > UINT64_MAX - Size - page_size ||
+                      (SourceVa & (page_size - 1u)) != in_page)))
+        return STATUS_INVALID_ADDRESS;
+    if (!AgxwProcessPagingRootLocked(Adapter, Process, &root))
+        return STATUS_INVALID_DEVICE_STATE;
+    pages = (in_page + Size + page_size - 1u) / page_size;
+    if (frames == NULL || pages > (uint64_t)(Adapter->AperturePageCount / 2u))
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&reader, sizeof(reader));
+    reader.Adapter = Adapter;
+
+    /* 2. Every page of every side, before any byte. */
+    for (page = 0u; page < pages; page++) {
+        uint64_t frame;
+
+        if (!AgxwVirtualPageFrameLocked(
+                Adapter, &reader, root, (DestinationVa - in_page) + page * page_size,
+                NTASI_AGX_UAT_PERM_W, &frame))
+            return STATUS_INVALID_ADDRESS;
+        frames[count++] = frame;
+        if (transfer) {
+            if (!AgxwVirtualPageFrameLocked(
+                    Adapter, &reader, root, (SourceVa - in_page) + page * page_size,
+                    NTASI_AGX_UAT_PERM_R, &frame))
+                return STATUS_INVALID_ADDRESS;
+            frames[count++] = frame;
+        }
+    }
+    count = AgxwFramesSortUnique(frames, count);
+    AgxwApertureFramesMarkLocked(Adapter, frames, count);
+    /* 3. Backed now, not under revocation, the mark clear; and the sources
+     * marked for step 4. */
+    for (page = 0u; page < pages; page++) {
+        uint64_t frame;
+        LONG at;
+
+        for (ULONG side = 0u; side < (transfer ? 2u : 1u); side++) {
+            (VOID)AgxwVirtualPageFrameLocked(
+                Adapter, &reader, root,
+                (side == 0u ? DestinationVa : SourceVa) - in_page + page * page_size,
+                side == 0u ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R, &frame);
+            at = AgxwTwinBuildFrameIndex(frames, count, frame);
+            if (at < 0 ||
+                (frames[at] & AGXW_TWIN_BUILD_ALL_PARTS) != AGXW_TWIN_BUILD_ALL_PARTS ||
+                (frames[at] & AGXW_TWIN_BUILD_REVOKING) != 0u)
+                return AgxwVirtualApertureLeftLocked(Adapter, Operation, DestinationVa, Size);
+            if (side == 1u)
+                frames[at] |= AGXW_TWIN_BUILD_SOURCE;
+        }
+    }
+    if (AgxwAllocationBackingRevokedLocked(Adapter, Allocation))
+        return AgxwVirtualApertureLeftLocked(Adapter, Operation, DestinationVa, Size);
+    /* 4. No chunk writes what another chunk reads. */
+    for (page = 0u; transfer && page < pages; page++) {
+        uint64_t destination;
+        uint64_t source;
+        LONG at;
+
+        (VOID)AgxwVirtualPageFrameLocked(
+            Adapter, &reader, root, DestinationVa - in_page + page * page_size,
+            NTASI_AGX_UAT_PERM_W, &destination);
+        (VOID)AgxwVirtualPageFrameLocked(
+            Adapter, &reader, root, SourceVa - in_page + page * page_size,
+            NTASI_AGX_UAT_PERM_R, &source);
+        at = AgxwTwinBuildFrameIndex(frames, count, destination);
+        if (destination != source && at >= 0 && (frames[at] & AGXW_TWIN_BUILD_SOURCE) != 0u)
+            return STATUS_NOT_SUPPORTED;
+    }
+    /* 5. The work. */
+    for (page = 0u; page < pages; page++) {
+        uint64_t first = page == 0u ? in_page : 0u;
+        uint64_t end = page + 1u == pages ? in_page + Size - page * page_size : page_size;
+        uint64_t destination;
+        uint64_t source = 0u;
+
+        if (AgxwAllocationBackingRevokedLocked(Adapter, Allocation))
+            return AgxwVirtualApertureLeftLocked(Adapter, Operation, DestinationVa, Size);
+        (VOID)AgxwVirtualPageFrameLocked(
+            Adapter, &reader, root, DestinationVa - in_page + page * page_size,
+            NTASI_AGX_UAT_PERM_W, &destination);
+        if (transfer) {
+            (VOID)AgxwVirtualPageFrameLocked(
+                Adapter, &reader, root, SourceVa - in_page + page * page_size,
+                NTASI_AGX_UAT_PERM_R, &source);
+            if (source == destination)
+                continue;
+            status = AgxwMemoryPagingFrameCopyLocked(
+                Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
+                source << NTASI_AGX_UAT_PAGE_BITS, (SIZE_T)first, (SIZE_T)(end - first));
+        } else {
+            status = AgxwMemoryPagingFrameFillLocked(
+                Adapter, Allocation, destination << NTASI_AGX_UAT_PAGE_BITS,
+                (SIZE_T)first, (SIZE_T)(end - first), Pattern,
+                page * page_size + first - in_page);
+        }
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -6006,10 +6512,31 @@ NTSTATUS AgxwBuildPagingBuffer(
                     (LONG)(pctx & 0xfu));
             status = STATUS_INVALID_HANDLE;
         } else {
-            status = AgxwMemoryPagingTransferVirtualLocked(
-                adapter, paging_process,
-                paging_device != NULL ? paging_device->VmId : 0u,
-                &pBuildPagingBuffer->TransferVirtual);
+            struct agxw_allocation_plan virtual_plan;
+            const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *t =
+                &pBuildPagingBuffer->TransferVirtual;
+
+            /* Part 3: an aperture allocation (J813's only kind) is copied
+             * by the CPU through its aperture pages; the local segment keeps
+             * its own path. */
+            if (AgxwGetAllocationPagingPlan(adapter, t->hAllocation, &virtual_plan) &&
+                (virtual_plan.native_local == 0u ||
+                 (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) == 0u))
+                status = t->Flags.Reserved != 0u ||
+                                 (UINT)t->TransferDirection > (UINT)DXGK_MEMORY_TRANSFER_LOCAL_TO_LOCAL
+                             ? STATUS_INVALID_PARAMETER
+                         : t->SourceVirtualAddress == 0u && t->TransferSizeInBytes != 0u
+                             ? STATUS_INVALID_ADDRESS
+                             : AgxwVirtualApertureOpLocked(
+                                   adapter, paging_process, t->hAllocation,
+                                   (UINT)DXGK_OPERATION_VIRTUAL_TRANSFER,
+                                   t->AllocationOffsetInBytes, t->TransferSizeInBytes,
+                                   t->SourceVirtualAddress, t->DestinationVirtualAddress, 0u);
+            else
+                status = AgxwMemoryPagingTransferVirtualLocked(
+                    adapter, paging_process,
+                    paging_device != NULL ? paging_device->VmId : 0u,
+                    &pBuildPagingBuffer->TransferVirtual);
         }
         break;
     }
@@ -6026,9 +6553,23 @@ NTSTATUS AgxwBuildPagingBuffer(
                     (LONG)(pctx & 0xfu));
             status = STATUS_INVALID_HANDLE;
         } else {
-            status = AgxwMemoryPagingFillVirtualLocked(
-                adapter, paging_process,
-                &pBuildPagingBuffer->FillVirtual);
+            struct agxw_allocation_plan virtual_plan;
+            const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *f =
+                &pBuildPagingBuffer->FillVirtual;
+
+            /* Part 3: as VIRTUAL_TRANSFER, a CPU fill for the aperture. */
+            if (AgxwGetAllocationPagingPlan(adapter, f->hAllocation, &virtual_plan) &&
+                (virtual_plan.native_local == 0u ||
+                 (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) == 0u))
+                status = AgxwVirtualApertureOpLocked(
+                    adapter, paging_process, f->hAllocation,
+                    (UINT)DXGK_OPERATION_VIRTUAL_FILL, f->AllocationOffsetInBytes,
+                    f->FillSizeInBytes, 0u, f->DestinationVirtualAddress,
+                    f->FillPattern);
+            else
+                status = AgxwMemoryPagingFillVirtualLocked(
+                    adapter, paging_process,
+                    &pBuildPagingBuffer->FillVirtual);
         }
         break;
     }

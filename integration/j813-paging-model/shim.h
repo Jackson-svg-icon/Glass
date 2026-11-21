@@ -43,6 +43,8 @@ typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 #define _Inout_
 #define _In_
 #define _Out_
+#define _Out_opt_
+#define _In_opt_
 #define C_ASSERT(e) _Static_assert(e, #e)
 #define PAGE_SIZE 4096u
 #define PAGE_SHIFT 12
@@ -64,6 +66,9 @@ typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000DL)
 #define STATUS_DATA_ERROR ((NTSTATUS)0xC000003EL)
 #define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035L)
+#define STATUS_INVALID_ADDRESS ((NTSTATUS)0xC0000141L)
+#define STATUS_CANCELLED ((NTSTATUS)0xC0000120L)
+#define STATUS_DEVICE_DATA_ERROR ((NTSTATUS)0xC000009CL)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3L)
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
@@ -84,6 +89,7 @@ static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
 static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p = o | v; return o; }
 static inline LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { LONG o = *p; *p = o + v; return o; }
 static inline LONG64 InterlockedExchangeAdd64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p = o + v; return o; }
+static inline LONG64 InterlockedExchange64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p = v; return o; }
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 #define KeMemoryBarrier() ((void)0)
 #define RtlZeroMemory(d, n) memset((d), 0, (n))
@@ -123,10 +129,18 @@ typedef enum _DXGK_BUILDPAGINGBUFFER_OPERATION {
     DXGK_OPERATION_MAP_MMU = 19, DXGK_OPERATION_UNMAP_MMU = 20,
     DXGK_OPERATION_NOTIFY_RESIDENCY2 = 21, DXGK_OPERATION_NOTIFY_ALLOC = 22
 } DXGK_BUILDPAGINGBUFFER_OPERATION;
-typedef enum { DXGK_PAGETABLEUPDATE_CPU_VIRTUAL = 0, DXGK_PAGETABLEUPDATE_GPU_VIRTUAL = 1 } DXGK_PAGETABLEUPDATE_MODE;
+/* d3dkmddi.h 2055-2060 */
+typedef enum _DXGK_PAGETABLEUPDATEMODE {
+    DXGK_PAGETABLEUPDATE_CPU_VIRTUAL, DXGK_PAGETABLEUPDATE_GPU_VIRTUAL, DXGK_PAGETABLEUPDATE_GPU_PHYSICAL
+} DXGK_PAGETABLEUPDATEMODE;
 typedef struct { UINT SegmentId; UINT Padding; UINT64 SegmentOffset; } D3DGPU_PHYSICAL_ADDRESS;
-typedef union { struct { UINT CacheCoherent : 1; UINT Reserved : 31; }; UINT Value; } DXGK_MAPAPERTUREFLAGS;
-typedef struct { UINT Value; } DXGK_UPDATEPAGETABLEFLAGS;
+/* d3dkmddi.h 4662-4673 */
+typedef struct _DXGK_MAPAPERTUREFLAGS { union { struct { UINT CacheCoherent : 1; UINT Reserved : 31; }; UINT Value; }; }
+    DXGK_MAPAPERTUREFLAGS;
+/* d3dkmddi.h 2081-2095, at the interface version this driver builds (below WDDM 3.1: no NativeFence) */
+typedef struct _DXGK_UPDATEPAGETABLEFLAGS {
+    UINT Repeat : 1; UINT InitialUpdate : 1; UINT NotifyEviction : 1; UINT Use64KBPages : 1; UINT Reserved : 28;
+} DXGK_UPDATEPAGETABLEFLAGS;
 typedef UINT64 D3DGPU_VIRTUAL_ADDRESS;
 /* DXGK_PTE (d3dkmddi.h): 19 flag bits, then the page number. */
 typedef struct _DXGK_PTE {
@@ -148,27 +162,48 @@ typedef struct {
     HANDLE hDevice, hAllocation; UINT SegmentId; SIZE_T OffsetInPages, NumberOfPages;
     PHYSICAL_ADDRESS DummyPage;
 } DXGK_BUILDPAGINGBUFFER_UNMAPAPERTURESEGMENT;
-/* DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE (d3dkmddi.h), the members the real UPDATE
- * path reads; the field order here is not the WDK's (the code reads by name). */
-typedef union { D3DGPU_VIRTUAL_ADDRESS GpuVirtual; VOID *CpuVirtual; } DXGK_PAGETABLEUPDATEADDRESS;
-typedef struct {
-    UINT PageTableLevel; DXGK_PAGETABLEUPDATE_MODE UpdateMode; DXGK_PAGETABLEUPDATEADDRESS PageTableAddress;
-    DXGK_PTE *pPageTableEntries; UINT StartIndex, NumPageTableEntries; DXGK_UPDATEPAGETABLEFLAGS Flags;
-    UINT64 FirstPteVirtualAddress; HANDLE hAllocation; SIZE_T AllocationOffsetInBytes; HANDLE hProcess;
-    UINT64 DriverProtection; UINT Reserved0; DXGK_PTE *pPageTableEntries64KB;
+/* d3dkmddi.h 2062-2070 */
+typedef struct _DXGK_PAGETABLEUPDATEADDRESS {
+    union { PVOID CpuVirtual; D3DGPU_PHYSICAL_ADDRESS GpuPhysical; D3DGPU_VIRTUAL_ADDRESS GpuVirtual; };
+} DXGK_PAGETABLEUPDATEADDRESS;
+/* d3dkmddi.h 4693-4709, in the header's order */
+typedef struct _DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE {
+    UINT PageTableLevel; HANDLE hAllocation; DXGK_PAGETABLEUPDATEADDRESS PageTableAddress;
+    DXGK_PTE *pPageTableEntries; UINT StartIndex; UINT NumPageTableEntries; UINT Reserved0;
+    DXGK_UPDATEPAGETABLEFLAGS Flags; UINT64 DriverProtection; UINT64 AllocationOffsetInBytes; HANDLE hProcess;
+    DXGK_PAGETABLEUPDATEMODE UpdateMode; DXGK_PTE *pPageTableEntries64KB; D3DGPU_VIRTUAL_ADDRESS FirstPteVirtualAddress;
 } DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE;
-typedef struct {
-    D3DGPU_PHYSICAL_ADDRESS RootPageTableAddress; D3DGPU_VIRTUAL_ADDRESS StartVirtualAddress, EndVirtualAddress;
-    HANDLE hProcess;
+/* d3dkmddi.h 4685-4691 */
+typedef struct _DXGK_BUILDPAGINGBUFFER_FLUSHTLB {
+    D3DGPU_PHYSICAL_ADDRESS RootPageTableAddress; HANDLE hProcess;
+    D3DGPU_VIRTUAL_ADDRESS StartVirtualAddress; D3DGPU_VIRTUAL_ADDRESS EndVirtualAddress;
 } DXGK_BUILDPAGINGBUFFER_FLUSHTLB;
-typedef struct { UINT Reserved; } DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL, DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL;
+/* d3dkmddi.h (WDK 26100.6584), in the header's order. */
+typedef struct {
+    HANDLE hAllocation; UINT64 AllocationOffsetInBytes; UINT64 FillSizeInBytes; UINT FillPattern;
+    D3DGPU_VIRTUAL_ADDRESS DestinationVirtualAddress;
+} DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL;
+typedef enum {
+    DXGK_MEMORY_TRANSFER_LOCAL_TO_SYSTEM = 0, DXGK_MEMORY_TRANSFER_SYSTEM_TO_LOCAL = 1,
+    DXGK_MEMORY_TRANSFER_LOCAL_TO_LOCAL = 2
+} DXGK_MEMORY_TRANSFER_DIRECTION;
+typedef struct { union { struct { UINT Src64KBPages : 1, Dst64KBPages : 1, Reserved : 30; }; UINT Flags; }; }
+    DXGK_TRANSFERVIRTUALFLAGS;
+typedef struct {
+    HANDLE hAllocation; UINT64 AllocationOffsetInBytes; UINT64 TransferSizeInBytes;
+    D3DGPU_VIRTUAL_ADDRESS SourceVirtualAddress, DestinationVirtualAddress, SourcePageTable;
+    DXGK_MEMORY_TRANSFER_DIRECTION TransferDirection; DXGK_TRANSFERVIRTUALFLAGS Flags;
+    D3DGPU_VIRTUAL_ADDRESS DestinationPageTable;
+} DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL;
+/* d3dkmddi.h 4880-5075, in the header's order; the union carries the members the
+ * paging code reads (the header's has more). */
 typedef struct _DXGKARG_BUILDPAGINGBUFFER {
     VOID *pDmaBuffer;
     UINT DmaSize;
     VOID *pDmaBufferPrivateData;
     UINT DmaBufferPrivateDataSize;
     DXGK_BUILDPAGINGBUFFER_OPERATION Operation;
-    HANDLE hSystemContext;
+    UINT MultipassOffset;
     union {
         DXGK_BUILDPAGINGBUFFER_MAPAPERTURESEGMENT MapApertureSegment;
         DXGK_BUILDPAGINGBUFFER_UNMAPAPERTURESEGMENT UnmapApertureSegment;
@@ -176,7 +211,11 @@ typedef struct _DXGKARG_BUILDPAGINGBUFFER {
         DXGK_BUILDPAGINGBUFFER_FLUSHTLB FlushTlb;
         DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL TransferVirtual;
         DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL FillVirtual;
+        struct { UINT Reserved[64]; } Reserved;
     };
+    HANDLE hSystemContext;
+    D3DGPU_VIRTUAL_ADDRESS DmaBufferGpuVirtualAddress;
+    UINT DmaBufferWriteOffset;
 } DXGKARG_BUILDPAGINGBUFFER;
 typedef struct { HANDLE hContext; D3DGPU_PHYSICAL_ADDRESS Address; UINT NumEntries; } DXGKARG_SETROOTPAGETABLE;
 
@@ -198,6 +237,33 @@ typedef struct { HANDLE hContext; D3DGPU_PHYSICAL_ADDRESS Address; UINT NumEntri
 #include "gen-types.h"
 
 typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;
+/* The display's surfaces and scan-out interface (km/AppleAgxWddm.h,
+ * drivers/AppleDisplay/AppleDisplayGpuInterface.h), the members the removal
+ * pass reads, by their names: the third program, display-removal. */
+typedef void *APPLE_DISPLAY_SCANOUT_HANDLE;
+typedef struct { PVOID Context; } INTERFACE;
+typedef struct _APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 {
+    INTERFACE InterfaceHeader;
+    NTSTATUS (*UnmapScanout)(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle);
+    NTSTATUS (*QuerySurfaceRetired)(PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle, uint32_t *OutRetired);
+} APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3;
+typedef struct _AGXW_DISPLAY_PHYSICAL_REFERENCE {
+    uint64_t PhysicalAddress; PVOID Allocation; uint64_t Generation; SIZE_T AperturePage; PVOID Record;
+    uint8_t Fallback, Retained;
+} AGXW_DISPLAY_PHYSICAL_REFERENCE, *PAGXW_DISPLAY_PHYSICAL_REFERENCE;
+#define AGXW_DISPLAY_REFERENCE_APERTURE 0u
+#define AGXW_DISPLAY_REFERENCE_FALLBACK 1u
+#define AGXW_DISPLAY_REFERENCE_STANDARD_SNAPSHOT 3u
+typedef struct _AGXW_DISPLAY_SCANOUT_SURFACE {
+    BOOLEAN InUse, CleanupOnly;
+    HANDLE Allocation;
+    APPLE_DISPLAY_SCANOUT_HANDLE Handle;
+    PAGXW_DISPLAY_PHYSICAL_REFERENCE PhysicalReferences;
+    SIZE_T PhysicalReferenceCount;
+} AGXW_DISPLAY_SCANOUT_SURFACE, *PAGXW_DISPLAY_SCANOUT_SURFACE;
+typedef struct _AGXW_DISPLAY_PENDING_PRESENT { volatile LONG InUse; PAGXW_DISPLAY_SCANOUT_SURFACE Surface; }
+    AGXW_DISPLAY_PENDING_PRESENT;
+#define AGXW_DISPLAY_SCANOUT_SURFACE_COUNT 8u
 typedef struct _AGXW_ALLOCATION_LEAF_TRANSACTION AGXW_ALLOCATION_LEAF_TRANSACTION, *PAGXW_ALLOCATION_LEAF_TRANSACTION;
 typedef struct _AGXW_PROCESS {
     ULONG Magic;
@@ -224,7 +290,7 @@ typedef struct _AGXW_DEVICE {
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 struct _AGXW_ADAPTER {
-    BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted;
+    BOOLEAN Started, Stopping, HardwarePrepared, FirmwareBooted, G17PrimaryWriteContract;
     struct agxw_start_policy StartPolicy;
     struct agxw_hardware_state HardwareState;
     void *Uat;
@@ -301,6 +367,20 @@ struct _AGXW_ADAPTER {
     /* the reserve diagnostics */
     volatile LONG PageTableTwinProcessHighWater, PageTableTwinExhaustionProcessTwins;
     LONG64 PageTableTwinProcessHighWaterPid, PageTableTwinExhaustionPid, PageTableTwinExhaustionOrdinal;
+    /* A13: entries a twin built from VidMm's page got invalid */
+    volatile LONG PagingRebuildInvalidatedEntries;
+    /* VIRTUAL_TRANSFER and VIRTUAL_FILL that left at the revoked mark or a range under revocation */
+    volatile LONG PagingVirtualOpsLeft;
+    /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
+    SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
+    volatile LONG DisplayRevokeActive;
+    /* the display's removal (the display-removal program) */
+    AGXW_DISPLAY_SCANOUT_SURFACE DisplayScanoutSurfaces[AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];
+    AGXW_DISPLAY_PENDING_PRESENT DisplayPendingPresent;
+    APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 DisplayScanoutInterface;
+    volatile LONG DisplayApertureRemovalRequested, DisplayApertureRemovalState, DisplayPathLost,
+        DisplayRemovalFailureStatus;
+    volatile LONG64 DisplayRemovalFailureSurface;
 };
 
 /* What the paging code calls in other kernel files: model.c (the stand-in). */
@@ -317,6 +397,11 @@ VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwMemoryPagingTransferLocked(PAGXW_ADAPTER Adapter, DXGKARG_BUILDPAGINGBUFFER *Args);
 NTSTATUS AgxwMemoryPagingTransferVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint32_t VmId,
                                                const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *T);
+NTSTATUS AgxwMemoryPagingFrameCopyLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t DestinationPhysical,
+                                         uint64_t SourcePhysical, SIZE_T Offset, SIZE_T Bytes);
+NTSTATUS AgxwMemoryPagingFrameFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t DestinationPhysical,
+                                         SIZE_T Offset, SIZE_T Bytes, UINT Pattern, uint64_t PatternPhase);
+BOOLEAN AgxwAllocationBackingRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
 NTSTATUS AgxwMemoryPagingFillVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
                                            const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *F);
 /* ... and what SetRootPageTable, FLUSH_TLB and the rule-B note call there. */
