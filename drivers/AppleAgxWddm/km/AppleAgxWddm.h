@@ -650,10 +650,17 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
      * process's root; never changed after; gone only when the twin is
      * released at that process's DestroyProcess (no reclaim takes it). */
     HANDLE RootOwner;
+    /* Rule A (revoke): what this twin's valid entries may name, recorded
+     * when they are written: one bit per hash of each 16 KiB frame
+     * (AgxwFrameBloomBit). Bits are only ever added. With LeafSummaryValid
+     * clear (a twin whose writes were not all recorded) it means nothing and
+     * every revoke scans the twin. */
+    uint64_t LeafFrameBloom;
     PVOID TwinRecord;
     BOOLEAN InUse;
     BOOLEAN BackingBound;
     BOOLEAN Prepared;
+    BOOLEAN LeafSummaryValid;
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
 /* Per-DMA-buffer paging-packet tracking (DeviceLock).
@@ -3847,6 +3854,11 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayWorkerBreakCountS1[
         AGXW_DISPLAY_WORKER_BREAK_ADAPTER_COUNT -
         AGXW_DISPLAY_WORKER_BREAK_REASON_COUNT];
+    /* Rule A (ruling 1), appended: the revoke's scratch, one 16 KiB frame
+     * number per aperture page (allocated with the PFN snapshot, so an
+     * unmap never allocates), and the number of leaves revoked. */
+    uint64_t *ApertureRevokeFrames;
+    volatile LONG PagingRevokedLeaves;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -5511,6 +5523,8 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_B_DETAIL_TABLE_ENTRY 25u  /* a directory entry written invalid */
 #define AGXW_RULE_B_DETAIL_ROOT_NO_TWIN 26u /* a root with no twin to be had */
 #define AGXW_RULE_B_OPERATION_SET_ROOT 63u  /* not a DXGK_OPERATION: SetRootPageTable */
+/* Rule A: a leaf naming an unmapped aperture page was revoked (ruling 1). */
+#define AGXW_RULE_A_DETAIL_REVOKED 27u
 /* DeviceLock must be held. Resolves Segment0 directly and Segment1 only
  * through the live aperture MDL ledger; Purpose is AGXW_RESOLVE_LEAF,
  * AGXW_RESOLVE_TABLE or AGXW_RESOLVE_ROOT. */

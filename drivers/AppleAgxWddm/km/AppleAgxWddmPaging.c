@@ -282,6 +282,35 @@ static VOID AgxwPageTableShadowDiscardBacking(
     RtlZeroMemory(Shadow, sizeof(*Shadow));
 }
 
+/* Rule A (revoke): the 16 KiB frame a valid UAT entry names, and one bit of
+ * a twin's frame summary for it. */
+static uint64_t AgxwUatEntryFrame(uint64_t Entry)
+{
+    return (Entry & NTASI_AGX_UAT_OFFSET_MASK) >> NTASI_AGX_UAT_PAGE_BITS;
+}
+
+static uint64_t AgxwFrameBloomBit(uint64_t Frame)
+{
+    return UINT64_C(1) << ((Frame * UINT64_C(0x9E3779B97F4A7C15)) >> 58);
+}
+
+/* The frame summary of a whole twin (2,048 entries), for a twin whose bytes
+ * were copied rather than written entry by entry. */
+static uint64_t AgxwTwinFrameBloom(const volatile LONG64 *Entries)
+{
+    uint64_t bloom = 0u;
+    ULONG index;
+
+    for (index = 0u; index < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t));
+         index++) {
+        uint64_t entry = (uint64_t)Entries[index];
+
+        if ((entry & NTASI_AGX_UAT_PTE_VALID) != 0u)
+            bloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(entry));
+    }
+    return bloom;
+}
+
 static NTSTATUS AgxwInitializePageTableTransactionState(
     PAGXW_ADAPTER Adapter)
 {
@@ -485,6 +514,14 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
         AgxwDestroyPagingState(Adapter);
         return status;
     }
+    /* Rule A: the revoke's scratch, so an unmap never allocates. */
+    Adapter->ApertureRevokeFrames = (uint64_t *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, Adapter->AperturePageCount * sizeof(uint64_t),
+        AGXW_APERTURE_PFN_POOL_TAG);
+    if (Adapter->ApertureRevokeFrames == NULL) {
+        AgxwDestroyPagingState(Adapter);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     lookup_bytes =
         (SIZE_T)AGXW_ALLOCATION_SHADOW_LOOKUP_CAPACITY *
         sizeof(*Adapter->AllocationShadowLookupBuckets);
@@ -576,6 +613,11 @@ VOID AgxwDestroyPagingState(PAGXW_ADAPTER Adapter)
         Adapter->ApertureMappings = NULL;
         Adapter->ApertureMappingCapacity = 0u;
         Adapter->ApertureMappingCount = 0u;
+    }
+    if (Adapter->ApertureRevokeFrames != NULL) {
+        ExFreePoolWithTag(
+            Adapter->ApertureRevokeFrames, AGXW_APERTURE_PFN_POOL_TAG);
+        Adapter->ApertureRevokeFrames = NULL;
     }
     if (Adapter->AperturePagePfns != NULL) {
         RtlFillMemory(
@@ -1175,6 +1217,12 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
             (SIZE_T)AGXW_PAGE_SIZE);
     else
         RtlZeroMemory(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+    /* Rule A: the twin's frame summary starts from what it now holds. */
+    shadow->LeafFrameBloom =
+        VidMmCpuAddress != NULL
+            ? AgxwTwinFrameBloom((const volatile LONG64 *)twin->CpuAddress)
+            : 0u;
+    shadow->LeafSummaryValid = TRUE;
     shadow->CanonicalPhysicalAddress = CanonicalPhysical;
     shadow->OwnerProcess = OwnerProcess;
     shadow->BackingBound = BackingBound;
@@ -2501,6 +2549,185 @@ static NTSTATUS AgxwMapApertureSegment(
     return STATUS_SUCCESS;
 }
 
+/* Rule A (revoke): heapsort Frames[0..Count) ascending and drop repeats;
+ * returns the new count. In place, no allocation. */
+static ULONG AgxwFramesSortUnique(uint64_t *Frames, ULONG Count)
+{
+    ULONG start;
+    ULONG end;
+    ULONG out;
+    ULONG index;
+
+    if (Count < 2u)
+        return Count;
+    for (start = Count / 2u; start-- > 0u;) {
+        ULONG root = start;
+
+        for (;;) {
+            ULONG child = 2u * root + 1u;
+            uint64_t swap;
+
+            if (child >= Count)
+                break;
+            if (child + 1u < Count && Frames[child] < Frames[child + 1u])
+                child++;
+            if (Frames[root] >= Frames[child])
+                break;
+            swap = Frames[root];
+            Frames[root] = Frames[child];
+            Frames[child] = swap;
+            root = child;
+        }
+    }
+    for (end = Count - 1u; end > 0u; end--) {
+        uint64_t swap = Frames[0];
+        ULONG root = 0u;
+
+        Frames[0] = Frames[end];
+        Frames[end] = swap;
+        for (;;) {
+            ULONG child = 2u * root + 1u;
+
+            if (child >= end)
+                break;
+            if (child + 1u < end && Frames[child] < Frames[child + 1u])
+                child++;
+            if (Frames[root] >= Frames[child])
+                break;
+            swap = Frames[root];
+            Frames[root] = Frames[child];
+            Frames[child] = swap;
+            root = child;
+        }
+    }
+    for (out = 1u, index = 1u; index < Count; index++) {
+        if (Frames[index] != Frames[out - 1u])
+            Frames[out++] = Frames[index];
+    }
+    return out;
+}
+
+static BOOLEAN AgxwFramesContain(
+    const uint64_t *Frames, ULONG Count, uint64_t Frame)
+{
+    ULONG low = 0u;
+    ULONG high = Count;
+
+    while (low < high) {
+        ULONG middle = low + (high - low) / 2u;
+
+        if (Frames[middle] == Frame)
+            return TRUE;
+        if (Frames[middle] < Frame)
+            low = middle + 1u;
+        else
+            high = middle;
+    }
+    return FALSE;
+}
+
+/* Rule A (ruling 1), DeviceLock held. The unmap of aperture pages
+ * [First, First + Count) is certain and their PFN snapshot not yet cleared:
+ * revoke every valid entry of every live twin that names a 16 KiB frame
+ * holding one of those pages, then flush the GPU's translation cache, so the
+ * unmap completes with no reachable leaf naming the range. A twin whose
+ * recorded frame summary (LeafFrameBloom, kept when its entries are written)
+ * shares no bit with the range is skipped; any other live twin is scanned,
+ * 2,048 entries, so the work is bounded by the twins in use. A table pointer
+ * names a twin, never an aperture page, and is never matched. The process of
+ * every twin that lost a leaf is marked, as with a dropped update (its VA
+ * space has a hole VidMm does not know about), and the leaves are counted. */
+static ULONG AgxwRevokeApertureRangeLocked(
+    PAGXW_ADAPTER Adapter, SIZE_T First, SIZE_T Count)
+{
+    uint64_t *frames = Adapter->ApertureRevokeFrames;
+    HANDLE marked[16];
+    ULONG marked_count = 0u;
+    ULONG frame_count = 0u;
+    ULONG revoked = 0u;
+    uint64_t range_bloom = 0u;
+    SIZE_T page;
+    ULONG index;
+
+    if (frames == NULL || Adapter->AperturePagePfns == NULL ||
+        Adapter->PageTableShadows == NULL)
+        return 0u;
+    for (page = First; page < First + Count; page++) {
+        PFN_NUMBER pfn = Adapter->AperturePagePfns[page];
+
+        if (pfn != AGXW_APERTURE_INVALID_PFN)
+            frames[frame_count++] =
+                ((uint64_t)pfn << PAGE_SHIFT) >> NTASI_AGX_UAT_PAGE_BITS;
+    }
+    if (frame_count == 0u)
+        return 0u;
+    frame_count = AgxwFramesSortUnique(frames, frame_count);
+    for (index = 0u; index < frame_count; index++)
+        range_bloom |= AgxwFrameBloomBit(frames[index]);
+    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+        volatile LONG64 *entries;
+        ULONG entry;
+        ULONG hit = 0u;
+        ULONG seen;
+
+        if (!shadow->InUse || shadow->HardwareCpuAddress == NULL ||
+            (shadow->LeafSummaryValid &&
+             (shadow->LeafFrameBloom & range_bloom) == 0u))
+            continue;
+        entries = (volatile LONG64 *)shadow->HardwareCpuAddress;
+        for (entry = 0u;
+             entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
+            uint64_t value = (uint64_t)entries[entry];
+
+            if ((value & NTASI_AGX_UAT_PTE_VALID) == 0u ||
+                !AgxwFramesContain(frames, frame_count,
+                                   AgxwUatEntryFrame(value)))
+                continue;
+            entries[entry] = 0;
+            hit++;
+        }
+        if (hit == 0u)
+            continue;
+        revoked += hit;
+        for (seen = 0u; seen < marked_count; seen++) {
+            if (marked[seen] == shadow->OwnerProcess)
+                break;
+        }
+        if (seen < marked_count)
+            continue;
+        if (marked_count < RTL_NUMBER_OF(marked))
+            marked[marked_count++] = shadow->OwnerProcess;
+        AgxwG17RenderNoteDroppedLocked(
+            Adapter, shadow->OwnerProcess,
+            agxw_g17_ddi_drop_where(
+                (uint32_t)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, 0u, 0u,
+                AGXW_RULE_A_DETAIL_REVOKED,
+                (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
+                    Adapter, shadow->OwnerProcess, 0u,
+                    AGXW_RULE_A_DETAIL_REVOKED,
+                    (ULONG)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, 0u, 0u)),
+            STATUS_SUCCESS,
+            agxw_g17_ddi_drop_detail(
+                (uint64_t)First * PAGE_SIZE, hit, 0u, 0, 0, 0),
+            InterlockedIncrement(&Adapter->PagingDroppedUpdates));
+    }
+    if (revoked == 0u)
+        return 0u;
+    KeMemoryBarrier();
+    if (AgxwUsesG17Backend(Adapter)) {
+        AgxwG17RenderNoteFlushTlb(Adapter);
+    } else if (Adapter->UserUat.ops.tlbi_asid != NULL) {
+        for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++)
+            Adapter->UserUat.ops.tlbi_asid(
+                Adapter->UserUat.ops.context, index + 1u);
+    }
+    (VOID)InterlockedExchangeAdd(&Adapter->PagingRevokedLeaves, (LONG)revoked);
+    (VOID)InterlockedOr(
+        &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
+    return revoked;
+}
+
 static NTSTATUS AgxwUnmapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
 {
@@ -2614,6 +2841,9 @@ static NTSTATUS AgxwUnmapApertureSegment(
     mapping->Allocation = Args->UnmapApertureSegment.hAllocation;
     mapping->InUse = TRUE;
     mapping->Dummy = TRUE;
+    /* Rule A: every check has passed and nothing below can fail; the PFN
+     * snapshot still names the range's pages. */
+    (VOID)AgxwRevokeApertureRangeLocked(Adapter, offset, pages);
     AgxwApertureSnapshotUnmapLocked(Adapter, offset, pages);
     return STATUS_SUCCESS;
 }
@@ -4518,6 +4748,11 @@ static NTSTATUS AgxwUpdatePageTable(
             continue;
         }
         hardware_destination[index] = (LONG64)staged[index];
+        /* Rule A: record what the twin's entries now name (the revoke's
+         * back-reference). */
+        if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+            table_shadow->LeafFrameBloom |=
+                AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
     }
     KeMemoryBarrier();
     if (g17_skip_count != 0u)

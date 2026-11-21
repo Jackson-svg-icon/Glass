@@ -49,7 +49,10 @@ FUNCTIONS = [
 # then report FAIL, so the same cases run against an older tree (--tree).
 OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked', 'AgxwPageTableTwinEmptyLocked',
                       'AgxwRecordedRootTwinLocked', 'AgxwRootWithoutTwinLocked',
-                      'AgxwNoteTableEntriesInvalidatedLocked']
+                      'AgxwNoteTableEntriesInvalidatedLocked',
+                      # Rule A (ruling 1): the revoke and its frame summary.
+                      'AgxwUatEntryFrame', 'AgxwFrameBloomBit', 'AgxwTwinFrameBloom', 'AgxwFramesSortUnique',
+                      'AgxwFramesContain', 'AgxwRevokeApertureRangeLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',

@@ -78,6 +78,8 @@ static inline LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static inline LONG InterlockedDecrement(volatile LONG *p) { return --*p; }
 static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
 static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p = o | v; return o; }
+static inline LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { LONG o = *p; *p = o + v; return o; }
+#define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 #define KeMemoryBarrier() ((void)0)
 #define RtlZeroMemory(d, n) memset((d), 0, (n))
 #define RtlCopyMemory(d, s, n) memcpy((d), (s), (n))
@@ -235,6 +237,7 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingFailureCount, PagingFailureDetail, PagingFailureLatched,
         PagingFailureLatchedDetail, PagingFailureOperation, PagingFailureStatus, PagingPoisoned;
     volatile LONG PagingDroppedUpdates, PagingEvidencePending, PagingEvidenceFlush, PagingRevokedLeaves;
+    uint64_t *ApertureRevokeFrames;
     /* the SetRootPageTable trace (AgxwSetRootTraceEntry/Terminal) */
     volatile LONG SetRootCalls, SetRootSuccesses, SetRootFailures, SetRootLastStage, SetRootLastDetail,
         SetRootContextLow, SetRootContextHigh, SetRootSegmentId, SetRootOffsetLow, SetRootOffsetHigh,
