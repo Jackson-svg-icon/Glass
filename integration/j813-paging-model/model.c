@@ -25,6 +25,8 @@ static struct {
     NTSTATUS transfer_status;
     unsigned raw_table_journal;
     uint64_t plan_size;                     /* every allocation's size (the paging plan) */
+    BOOLEAN native_local;                   /* allocations are local-segment ones (the non-G17 adapter) */
+    unsigned local_virtual_ops, frame_ops;  /* Memory.c's local VIRTUAL path taken; frame copies and fills */
     /* the twin-reserve exhaustion journal (AgxwG17RenderJournalTwinExhausted) */
     unsigned twin_journal;
     ULONG twin_journal_twins, twin_journal_in_use;
@@ -67,9 +69,12 @@ static struct {
     ULONGLONG drop_detail;
 } model;
 
+static unsigned model_frames;            /* the CPU work's physical frames (below) */
+
 static void model_reset(void)
 {
     memset(&model, 0, sizeof(model));
+    model_frames = 0;
     model.busy_status = STATUS_DEVICE_BUSY;
     model.plan_size = UINT64_C(64) << 20;
     model.pctx = AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL;
@@ -144,6 +149,12 @@ BOOLEAN AgxwGetAllocationPagingPlan(PAGXW_ADAPTER Adapter, HANDLE Handle,
     if (Plan != NULL) {
         memset(Plan, 0, sizeof(*Plan));
         Plan->allocation_size = Plan->requested_size = model.plan_size;
+        if (model.native_local) {
+            Plan->native_local = 1u;
+            Plan->supported_segment_set = AGXW_LOCAL_SEGMENT_SET;
+        } else {
+            Plan->supported_segment_set = AGXW_APERTURE_SEGMENT_SET;
+        }
     }
     return model_allocation_index(Handle) >= 0;
 }
@@ -158,12 +169,68 @@ NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter) { (void)Ad
 VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 NTSTATUS AgxwMemoryPagingTransferLocked(PAGXW_ADAPTER Adapter, DXGKARG_BUILDPAGINGBUFFER *Args)
 { (void)Adapter; (void)Args; return model.transfer_status; }
+/* Memory.c's VIRTUAL_TRANSFER and VIRTUAL_FILL: local-segment allocations
+ * only, the rest refused exactly as Memory.c refuses them (an aperture
+ * allocation: INVALID_ADDRESS, INVALID_DEVICE_STATE). */
 NTSTATUS AgxwMemoryPagingTransferVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint32_t VmId,
                                                const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *T)
-{ (void)Adapter; (void)Process; (void)VmId; (void)T; return model.transfer_status; }
+{
+    (void)Adapter; (void)Process; (void)VmId;
+    model.local_virtual_ops++;
+    return model.native_local && T->TransferSizeInBytes != 0u ? model.transfer_status
+           : T->TransferSizeInBytes == 0u ? STATUS_SUCCESS : STATUS_INVALID_ADDRESS;
+}
 NTSTATUS AgxwMemoryPagingFillVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
                                            const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *F)
-{ (void)Adapter; (void)Process; (void)F; return model.transfer_status; }
+{
+    (void)Adapter; (void)Process;
+    model.local_virtual_ops++;
+    return model.native_local && F->FillSizeInBytes != 0u ? model.transfer_status
+           : F->FillSizeInBytes == 0u ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
+}
+/* Physical memory the CPU work reaches: 16 KiB frames, by frame number. */
+#define MODEL_FRAMES 16
+static struct { uint64_t frame; uint8_t bytes[16384]; } model_frame[MODEL_FRAMES];
+static uint8_t *model_frame_bytes(uint64_t frame)
+{
+    for (unsigned i = 0; i < model_frames; i++)
+        if (model_frame[i].frame == frame) return model_frame[i].bytes;
+    if (model_frames < MODEL_FRAMES) {
+        model_frame[model_frames].frame = frame;
+        memset(model_frame[model_frames].bytes, 0, 16384);
+        return model_frame[model_frames++].bytes;
+    }
+    return NULL;
+}
+/* Memory.c's CPU work on one 16 KiB frame (the aperture VIRTUAL_TRANSFER and
+ * VIRTUAL_FILL): the bytes [Offset, Offset + Bytes) of the frame. */
+NTSTATUS AgxwMemoryPagingFrameCopyLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t DestinationPhysical,
+                                         uint64_t SourcePhysical, SIZE_T Offset, SIZE_T Bytes)
+{
+    uint8_t *d = model_frame_bytes(DestinationPhysical >> 14), *s = model_frame_bytes(SourcePhysical >> 14);
+    (void)Adapter; (void)Allocation;
+    if (d == NULL || s == NULL || Offset > 16384u || Bytes > 16384u - Offset) return STATUS_INSUFFICIENT_RESOURCES;
+    memmove(d + Offset, s + Offset, Bytes);
+    model.frame_ops++;
+    return STATUS_SUCCESS;
+}
+NTSTATUS AgxwMemoryPagingFrameFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t DestinationPhysical,
+                                         SIZE_T Offset, SIZE_T Bytes, UINT Pattern, uint64_t PatternPhase)
+{
+    uint8_t *d = model_frame_bytes(DestinationPhysical >> 14);
+    (void)Adapter; (void)Allocation;
+    if (d == NULL || Offset > 16384u || Bytes > 16384u - Offset) return STATUS_INSUFFICIENT_RESOURCES;
+    for (SIZE_T i = 0; i < Bytes; i++) d[Offset + i] = (uint8_t)(Pattern >> (8u * (unsigned)((PatternPhase + i) & 3u)));
+    model.frame_ops++;
+    return STATUS_SUCCESS;
+}
+/* Memory.c: the revoked mark of any allocation (AgxwStandardBackingRevokeCpuUsersLocked sets it). */
+BOOLEAN AgxwAllocationBackingRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Handle)
+{
+    int i = model_allocation_index(Handle);
+    (void)Adapter;
+    return i >= 0 && model.cpu_revoked[i];
+}
 
 /* Paging.c functions this harness does not take (the evidence writer, the
  * system-context lookups): same signatures. */

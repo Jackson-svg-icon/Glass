@@ -77,7 +77,7 @@ PROCESS_FUNCTIONS = [
     'AgxwProcessHandleValid', 'AgxwProcessNoteDroppedUpdateLocked', 'AgxwProcessDroppedUpdatesLocked',
     'AgxwRootAddressValid', 'AgxwPoisonPaging', 'AgxwSetRootTrace64', 'AgxwSetRootTraceEntry',
     'AgxwSetRootTraceTerminal', 'AgxwSetRootFail', 'AgxwSetRootPageTable',
-    'AgxwG17RenderGuardedProcessLocked',
+    'AgxwG17RenderGuardedProcessLocked', 'AgxwProcessPagingRootLocked',
 ]
 # Constants and the two ledger types copied from km/AppleAgxWddm.h.
 HEADER_DEFINES = ['AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',

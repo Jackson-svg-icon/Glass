@@ -64,6 +64,7 @@ typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000DL)
 #define STATUS_DATA_ERROR ((NTSTATUS)0xC000003EL)
 #define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035L)
+#define STATUS_INVALID_ADDRESS ((NTSTATUS)0xC0000141L)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3L)
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
@@ -161,7 +162,23 @@ typedef struct {
     D3DGPU_PHYSICAL_ADDRESS RootPageTableAddress; D3DGPU_VIRTUAL_ADDRESS StartVirtualAddress, EndVirtualAddress;
     HANDLE hProcess;
 } DXGK_BUILDPAGINGBUFFER_FLUSHTLB;
-typedef struct { UINT Reserved; } DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL, DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL;
+/* d3dkmddi.h (WDK 26100.6584), in the header's order. */
+typedef struct {
+    HANDLE hAllocation; UINT64 AllocationOffsetInBytes; UINT64 FillSizeInBytes; UINT FillPattern;
+    D3DGPU_VIRTUAL_ADDRESS DestinationVirtualAddress;
+} DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL;
+typedef enum {
+    DXGK_MEMORY_TRANSFER_LOCAL_TO_SYSTEM = 0, DXGK_MEMORY_TRANSFER_SYSTEM_TO_LOCAL = 1,
+    DXGK_MEMORY_TRANSFER_LOCAL_TO_LOCAL = 2
+} DXGK_MEMORY_TRANSFER_DIRECTION;
+typedef struct { union { struct { UINT Src64KBPages : 1, Dst64KBPages : 1, Reserved : 30; }; UINT Flags; }; }
+    DXGK_TRANSFERVIRTUALFLAGS;
+typedef struct {
+    HANDLE hAllocation; UINT64 AllocationOffsetInBytes; UINT64 TransferSizeInBytes;
+    D3DGPU_VIRTUAL_ADDRESS SourceVirtualAddress, DestinationVirtualAddress, SourcePageTable;
+    DXGK_MEMORY_TRANSFER_DIRECTION TransferDirection; DXGK_TRANSFERVIRTUALFLAGS Flags;
+    D3DGPU_VIRTUAL_ADDRESS DestinationPageTable;
+} DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL;
 typedef struct _DXGKARG_BUILDPAGINGBUFFER {
     VOID *pDmaBuffer;
     UINT DmaSize;
@@ -303,6 +320,8 @@ struct _AGXW_ADAPTER {
     LONG64 PageTableTwinProcessHighWaterPid, PageTableTwinExhaustionPid, PageTableTwinExhaustionOrdinal;
     /* A13: entries a twin built from VidMm's page got invalid */
     volatile LONG PagingRebuildInvalidatedEntries;
+    /* VIRTUAL_TRANSFER and VIRTUAL_FILL that left at the revoked mark or a range under revocation */
+    volatile LONG PagingVirtualOpsLeft;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;
@@ -322,6 +341,11 @@ VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwMemoryPagingTransferLocked(PAGXW_ADAPTER Adapter, DXGKARG_BUILDPAGINGBUFFER *Args);
 NTSTATUS AgxwMemoryPagingTransferVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint32_t VmId,
                                                const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *T);
+NTSTATUS AgxwMemoryPagingFrameCopyLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t DestinationPhysical,
+                                         uint64_t SourcePhysical, SIZE_T Offset, SIZE_T Bytes);
+NTSTATUS AgxwMemoryPagingFrameFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t DestinationPhysical,
+                                         SIZE_T Offset, SIZE_T Bytes, UINT Pattern, uint64_t PatternPhase);
+BOOLEAN AgxwAllocationBackingRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Handle);
 NTSTATUS AgxwMemoryPagingFillVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
                                            const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *F);
 /* ... and what SetRootPageTable, FLUSH_TLB and the rule-B note call there. */
