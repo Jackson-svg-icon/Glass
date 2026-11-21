@@ -5464,25 +5464,9 @@ static NTSTATUS AgxwUpdatePageTable(
         AgxwNoteEncodedGroupsLocked(
             Adapter, Update, encoded_direct, encoded_shadowed,
             first_shadow_index);
-    /* Part 4: the table's level and index unit, and a leaf's base VA, for
-     * COPY_PAGE_TABLE_ENTRIES. */
+    /* Part 4: the table's level and index unit, for COPY_PAGE_TABLE_ENTRIES. */
     {
         UCHAR unit = Update->PageTableLevel != 0u ? 3u : (use64k ? 2u : 1u);
-
-        if (Update->PageTableLevel == 0u) {
-            uint64_t back = (uint64_t)Update->StartIndex * logical_page_size;
-            uint64_t base = (uint64_t)Update->FirstPteVirtualAddress - back;
-            BOOLEAN placed =
-                back <= (uint64_t)Update->FirstPteVirtualAddress &&
-                (base & (((uint64_t)1u << AGXW_PT_INDEX_BITS) * AGXW_PAGE_SIZE - 1u)) == 0u;
-
-            if (table_shadow->LeafBaseState == 0u && placed) {
-                table_shadow->LeafBaseVa = base;
-                table_shadow->LeafBaseState = 1u;
-            } else if (!placed || table_shadow->LeafBaseVa != base) {
-                table_shadow->LeafBaseState = 0xffu;
-            }
-        }
 
         if (table_shadow->TableUnit == 0u) {
             table_shadow->TableLevel = (UCHAR)Update->PageTableLevel;
@@ -6167,6 +6151,58 @@ static PAGXW_PAGE_TABLE_SHADOW AgxwCopyRangeTwinLocked(
     return twin;
 }
 
+/* The GPU VA a leaf twin covers, from the current hierarchy (C58): its
+ * process's root walked top-down and every directory entry naming the twin
+ * found. Exactly one gives the base; none (never confirmed), more than one
+ * (aliased), or no root gives none, and the caller writes nothing. Nothing is
+ * stored, so nothing can go stale: the answer is the hierarchy's at the
+ * moment of the write (DeviceLock held). UPDATE needs none of this: its
+ * driver-range guard takes the VA from its own arguments. */
+static BOOLEAN AgxwLeafTwinBaseVaLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Leaf, uint64_t *BaseVa)
+{
+    const struct ntasi_agx_uat_params *u = &AgxwHardwareProfile(Adapter)->uat;
+    const uint64_t table = NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE;
+    const uint64_t leaf = (uint64_t)Leaf->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS;
+    const ULONG directory_entries = 1u << NTASI_AGX_UAT_LX_INDEX_BITS;
+    AGXW_TWIN_READER reader;
+    uint64_t root = 0u;
+    ULONG root_entries = agxw_page_table_entry_count(2u);
+    ULONG links = 0u;
+    ULONG r;
+    ULONG d;
+
+    *BaseVa = 0u;
+    if (Leaf->OwnerProcess == NULL || Leaf->HardwarePhysicalAddress.QuadPart <= 0 ||
+        u->l0_bit <= NTASI_AGX_UAT_L1_BIT || u->l0_bit >= 64u ||
+        !AgxwProcessPagingRootLocked(Adapter, Leaf->OwnerProcess, &root))
+        return FALSE;
+    if (root_entries > (1u << (u->l0_bit - NTASI_AGX_UAT_L1_BIT)))
+        root_entries = 1u << (u->l0_bit - NTASI_AGX_UAT_L1_BIT);
+    RtlZeroMemory(&reader, sizeof(reader));
+    reader.Adapter = Adapter;
+    for (r = 0u; r < root_entries; r++) {
+        uint64_t entry;
+        uint64_t directory;
+
+        if (AgxwTwinRead64(&reader, root + (uint64_t)r * sizeof(uint64_t), &entry) != 0)
+            return FALSE;                       /* the root is no live twin */
+        if ((entry & table) != table)
+            continue;
+        directory = AgxwUatEntryFrame(entry) << NTASI_AGX_UAT_PAGE_BITS;
+        for (d = 0u; d < directory_entries; d++) {
+            if (AgxwTwinRead64(&reader, directory + (uint64_t)d * sizeof(uint64_t), &entry) != 0)
+                break;                          /* no twin: nothing of ours below */
+            if ((entry & table) != table || AgxwUatEntryFrame(entry) != leaf)
+                continue;
+            if (++links > 1u)
+                return FALSE;
+            *BaseVa = ((uint64_t)r << NTASI_AGX_UAT_L1_BIT) | ((uint64_t)d << NTASI_AGX_UAT_L2_BIT);
+        }
+    }
+    return links == 1u;
+}
+
 static VOID AgxwCopyRangeSkippedLocked(PAGXW_ADAPTER Adapter, uint64_t Va)
 {
     LONG count = InterlockedIncrement(&Adapter->PagingCopyRangesSkipped);
@@ -6260,14 +6296,17 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
         }
         owner = destination->OwnerProcess;
         /* COPY keeps every guard UPDATE keeps (the security review of
-         * 6560f99). A leaf's guards are placed by the VA it covers: without
-         * it the range is not written (C55). */
+         * 6560f99). A leaf's guards are placed by the VA it covers, from the
+         * current hierarchy (C58): without one the range is not written
+         * (C55). */
         if (source->TableLevel == 0u) {
-            if (destination->LeafBaseState != 1u) {
+            uint64_t base_va;
+
+            if (!AgxwLeafTwinBaseVaLocked(Adapter, destination, &base_va)) {
                 AgxwCopyRangeSkippedLocked(Adapter, (uint64_t)r->DstPageTableAddress);
                 continue;
             }
-            first_va = destination->LeafBaseVa + first_destination * NTASI_AGX_UAT_PAGE_SIZE;
+            first_va = base_va + first_destination * NTASI_AGX_UAT_PAGE_SIZE;
             /* UPDATE's driver-range guard, by UPDATE's own helper: in a
              * guarded process the entries inside the driver range are not
              * written; an unplaceable span writes none (C54). */
@@ -6275,7 +6314,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
 
                 if (agxw_leaf_update_driver_span(
-                        destination->LeafBaseVa, 0u, AGXW_WDDM_PAGE_SIZE, (uint32_t)first_destination,
+                        base_va, 0u, AGXW_WDDM_PAGE_SIZE, (uint32_t)first_destination,
                         (uint32_t)count, profile->private_start, profile->private_end, &skip_first,
                         &skip_count) != 0) {
                     skip_first = 0u;

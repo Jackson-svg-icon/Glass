@@ -79,7 +79,8 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       # Part 4, step 1: detail 185 past its bound.
                       'AgxwUpdatePageTableForcedLocked', 'AgxwRevokeFramesLocked',
                       # Part 4, step 2: COPY_PAGE_TABLE_ENTRIES.
-                      'AgxwCopyRangeTwinLocked', 'AgxwCopyRangeSkippedLocked', 'AgxwCopyPageTableEntriesLocked']
+                      'AgxwCopyRangeTwinLocked', 'AgxwLeafTwinBaseVaLocked', 'AgxwCopyRangeSkippedLocked',
+                      'AgxwCopyPageTableEntriesLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',

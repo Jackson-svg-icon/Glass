@@ -676,13 +676,6 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
      * 0xff mixed). A COPY between two twins needs both known and equal. */
     UCHAR TableLevel;
     UCHAR TableUnit;
-    /* Part 4 (COPY's review): the GPU VA a leaf twin covers, as VidMm's
-     * level-0 UPDATEs of it gave it (FirstPteVirtualAddress less StartIndex
-     * logical pages; State 0 unknown, 1 known, 0xff two UPDATEs disagreed).
-     * A leaf-level COPY places UPDATE's driver-range guard and the direct-
-     * binding removal with it, and writes nothing to a leaf without it. */
-    UCHAR LeafBaseState;
-    uint64_t LeafBaseVa;
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
 /* Per-DMA-buffer paging-packet tracking (DeviceLock).
