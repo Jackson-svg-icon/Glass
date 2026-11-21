@@ -623,6 +623,10 @@ typedef struct _AGXW_APERTURE_MAPPING {
      * recycled address gives a new allocation the old handle. 0: no
      * allocation (an allocationless MAP, a dummy), which matches nothing. */
     uint64_t AllocationStamp;
+    /* Part 8 (N3): the owning device's process, read at MAP from the live
+     * device the MAP names, so no later lookup reads the device through its
+     * handle (a device destroyed while its allocation lives). */
+    HANDLE OwnerProcess;
     UINT MapFlags;
     volatile LONG DisplayReferenceCount;
     BOOLEAN InUse;

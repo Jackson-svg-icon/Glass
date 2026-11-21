@@ -3755,7 +3755,6 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
          index++) {
         const AGXW_APERTURE_MAPPING *mapping =
             &Adapter->ApertureMappings[index];
-        AGXW_ALLOCATION *mapped_allocation;
         SIZE_T aperture_page;
 
         if (!mapping->InUse || mapping->Dummy ||
@@ -3767,9 +3766,13 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
         }
         /* The callback MDL is borrowed from VidMm and is not a durable
          * completion-time object. Compare canonical allocation identity
-         * and the PFN snapshot captured by MAP_APERTURE_SEGMENT instead. */
-        mapped_allocation = AgxwAllocationOfMapping(mapping, (PAGXW_ADAPTER)Adapter);
-        if (mapped_allocation != Allocation)
+         * and the PFN snapshot captured by MAP_APERTURE_SEGMENT instead.
+         * Part 8 (N3): the identity is the entry's stamp against this live
+         * allocation's CreateGeneration, so the entry's handle is never
+         * read through (a dead entry's is freed); this runs on the UPDATE
+         * path (AgxwLeafTransactionValidateOldBindingLocked). */
+        if (Allocation == NULL || mapping->AllocationStamp == 0u ||
+            mapping->AllocationStamp != Allocation->CreateGeneration)
             continue;
         for (aperture_page = mapping->OffsetInPages;
              aperture_page < mapping->OffsetInPages +

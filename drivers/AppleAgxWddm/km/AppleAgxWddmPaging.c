@@ -3175,8 +3175,10 @@ static NTSTATUS AgxwMapApertureSegment(
                 current->NumberOfPages)) {
             continue;
         }
+        /* N3: the entry's live allocation, never a dead entry's handle
+         * (freed, or a new allocation at its recycled address). */
         ownership = AgxwApertureOwnerReadyLocked(
-            Adapter, current->Allocation, OwnerForced, &detail,
+            Adapter, AgxwMappingLiveOwnerLocked(Adapter, current), OwnerForced, &detail,
             AGXW_APERTURE_DETAIL_MAP_LIVE_BUSY);
         if (!NT_SUCCESS(ownership))
             return AgxwApertureRefuse(Adapter, detail, ownership,
@@ -3223,6 +3225,10 @@ static NTSTATUS AgxwMapApertureSegment(
     overlap->Device = Args->MapApertureSegment.hDevice;
     overlap->Allocation = Args->MapApertureSegment.hAllocation;
     overlap->AllocationStamp = AgxwAllocationStampLocked(Adapter, Args->MapApertureSegment.hAllocation);
+    /* N3: the device is the MAP's own, validated live above. */
+    overlap->OwnerProcess = Args->MapApertureSegment.hDevice != NULL
+                                ? ((PAGXW_DEVICE)Args->MapApertureSegment.hDevice)->KmdProcess
+                                : NULL;
     overlap->MapFlags = Args->MapApertureSegment.Flags.Value;
     overlap->InUse = TRUE;
     AgxwApertureSnapshotMapLocked(
@@ -6947,7 +6953,10 @@ static VOID AgxwApertureFramesMarkMappersLocked(
 }
 
 /* Part 8 (V1-V4): the owner of an allocation's content, its device's
- * process, from a live ledger entry of it; NULL when none names one. */
+ * process, from a live ledger entry of it; NULL when none names one. N3:
+ * the process recorded at MAP, found in the adapter's process list by
+ * value, never the device read through its handle (it may be destroyed
+ * while the allocation lives). */
 static HANDLE AgxwAllocationContentOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {
     const uint64_t stamp = AgxwAllocationStampLocked(Adapter, Allocation);
@@ -6955,12 +6964,11 @@ static HANDLE AgxwAllocationContentOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE All
 
     for (index = 0u; Allocation != NULL && index < Adapter->ApertureMappingCount; index++) {
         PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
-        PAGXW_DEVICE device = (PAGXW_DEVICE)mapping->Device;
 
         if (mapping->InUse && !mapping->Dummy &&
-            AgxwMappingIsAllocationLocked(Adapter, mapping, Allocation, stamp) && device != NULL &&
-            device->Magic == AGXW_DEVICE_MAGIC && device->Adapter == Adapter && device->KmdProcess != NULL)
-            return device->KmdProcess;
+            AgxwMappingIsAllocationLocked(Adapter, mapping, Allocation, stamp) &&
+            mapping->OwnerProcess != NULL && AgxwProcessHandleValid(Adapter, mapping->OwnerProcess))
+            return mapping->OwnerProcess;
     }
     return NULL;
 }

@@ -340,7 +340,10 @@ static void p8_virtual_zero_mark_no_owner(void)
     begin("C", "p8_virtual_zero_mark_no_owner");
     ok = v_tables(x, y);
     v_bytes(x, y);
-    dev.KmdProcess = NULL;                                     /* nobody to mark */
+    /* Nobody to mark: X's entries recorded no owner process at MAP (N3: the
+     * owner is the process the device named at MAP, not read later). */
+    for (ULONG i = 0u; i < A.ApertureMappingCount; i++)
+        if (A.ApertureMappings[i].Allocation == x) A.ApertureMappings[i].OwnerProcess = NULL;
     s = v_transfer(x, 0, 16384u, U_LEAF_VA, U_LEAF_VA + 16384u);
     CHECK(ok && NT_SUCCESS(s) && p8_all(v_frame((uintptr_t)x, 0), 0u) && v_untouched(v_frame((uintptr_t)y, 0), 0, 16384) &&
               model.gpu_off_calls == 1u && A.G17GpuOff == 1,
