@@ -2219,8 +2219,10 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
             /* DummyPage is one 4 KiB page repeated over the unmapped aperture
              * range. It can safely satisfy a single system PTE, but it cannot
              * masquerade as a contiguous 16 KiB hardware page table. */
+            /* Part 8 (point 2(b)): a dummy DestroyAllocation's purge left
+             * names no dummy page (0), so it gives no address. */
             if (table || request_pages != 1u ||
-                mapping->DummyPage.QuadPart < 0 ||
+                mapping->DummyPage.QuadPart <= 0 ||
                 ((uint64_t)mapping->DummyPage.QuadPart &
                  (PAGE_SIZE - 1u)) != 0u ||
                 (uint64_t)mapping->DummyPage.QuadPart >=
@@ -3552,18 +3554,6 @@ static NTSTATUS AgxwUnmapApertureSegment(
     return STATUS_SUCCESS;
 }
 
-/* Part 8 (point 2(b)): DestroyAllocation's purge (AppleAgxWddm.h). Not
- * written yet: the cases come first. */
-_Use_decl_annotations_
-NTSTATUS AgxwApertureUnmapDestroyedAllocationLocked(
-    PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t Stamp)
-{
-    AGXW_UNUSED(Adapter);
-    AGXW_UNUSED(Allocation);
-    AGXW_UNUSED(Stamp);
-    return STATUS_SUCCESS;
-}
-
 /* Ruling 2: the bound on waiting for a busy owner is the firmware's own job
  * timeout, the longest a job may run before the driver's service faults it:
  * a compute job's install (AGXW_G17_COMPUTE_INSTALL_BUDGET_MS, 1 s) and then
@@ -3781,6 +3771,92 @@ static NTSTATUS AgxwApertureRequestLocked(
      * display's to take again either way. */
     if (display_revoked)
         AgxwDisplayEndApertureRevokeLocked(Adapter);
+    return status;
+}
+
+static NTSTATUS AgxwPagingFailClosed(
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args, NTSTATUS InternalStatus);
+
+/* Part 8 (point 2(b); the coordinator's ruling): DestroyAllocation's purge.
+ * Memory.c's AgxwDestroyAllocationSingle calls it first under DeviceLock,
+ * before anything else in the destroy path and before the allocation's
+ * memory is freed. Every live ledger entry carrying the allocation's stamp
+ * (whatever handle it recorded) is unmapped by the UNMAP path itself, one
+ * UNMAP per entry through AgxwApertureRequestLocked, as BuildPagingBuffer
+ * sends VidMm's: the same readiness gate, waits, bounds, revoke, flush and
+ * marks, and the same failure (the fail-closed record, whose status is
+ * returned: where an UNMAP would end in the one stop, so does this). The
+ * UNMAP names the entry's device, range and handle, and no dummy page: the
+ * dummy it leaves gives no address (AgxwResolveGpuPhysicalAddressLocked),
+ * and VidMm's own later UNMAP of the range replaces it, finding nothing left
+ * to revoke. Each UNMAP's waits release DeviceLock, so the ledger is looked
+ * at again from the start each round; each successful UNMAP ends at least
+ * one entry, so the rounds are bounded by the ledger's capacity. Counted
+ * and journalled as "allocation destroyed while still mapped"
+ * (PagingDestroyedMappedEntries, PagingDestroyedMappedPages; rule C detail
+ * 36, the entries in the where's count). DeviceLock held on entry and on
+ * return. */
+_Use_decl_annotations_
+NTSTATUS AgxwApertureUnmapDestroyedAllocationLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t Stamp)
+{
+    DXGKARG_BUILDPAGINGBUFFER args;
+    uint64_t first_offset = 0u;
+    LONG entries = 0;
+    LONG pages = 0;
+    ULONG round;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (Adapter == NULL || Allocation == NULL || Stamp == 0u || Adapter->ApertureMappings == NULL)
+        return STATUS_SUCCESS;
+    RtlZeroMemory(&args, sizeof(args));
+    args.Operation = DXGK_OPERATION_UNMAP_APERTURE_SEGMENT;
+    for (round = 0u; round <= Adapter->ApertureMappingCapacity; round++) {
+        PAGXW_APERTURE_MAPPING found = NULL;
+        BOOLEAN held = TRUE;
+        ULONG index;
+
+        for (index = 0u; found == NULL && index < Adapter->ApertureMappingCount; index++) {
+            PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
+
+            if (mapping->InUse && !mapping->Dummy && mapping->AllocationStamp == Stamp)
+                found = mapping;
+        }
+        if (found == NULL)
+            break;
+        RtlZeroMemory(&args.UnmapApertureSegment, sizeof(args.UnmapApertureSegment));
+        args.UnmapApertureSegment.hDevice = found->Device;
+        args.UnmapApertureSegment.hAllocation = found->Allocation;
+        args.UnmapApertureSegment.SegmentId = AGXW_SEGMENT_APERTURE;
+        args.UnmapApertureSegment.OffsetInPages = found->OffsetInPages;
+        args.UnmapApertureSegment.NumberOfPages = found->NumberOfPages;
+        if (entries == 0)
+            first_offset = (uint64_t)found->OffsetInPages;
+        entries++;
+        pages += (LONG)found->NumberOfPages;
+        /* BuildPagingBuffer's own gate, then its UNMAP. */
+        status = AgxwPagingAdapterReady(Adapter)
+                     ? AgxwApertureRequestLocked(Adapter, &args, &held)
+                     : STATUS_DEVICE_NOT_READY;
+        if (!held)
+            AgxwPagingLock(Adapter);
+        if (!NT_SUCCESS(status)) {
+            status = AgxwPagingFailClosed(Adapter, &args, status);
+            break;
+        }
+    }
+    if (entries == 0)
+        return status;
+    (VOID)InterlockedAdd(&Adapter->PagingDestroyedMappedEntries, entries);
+    (VOID)InterlockedAdd(&Adapter->PagingDestroyedMappedPages, pages);
+    AgxwG17RenderJournal(
+        Adapter, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_PAGING_DROPPED, status,
+        agxw_g17_ddi_drop_where((uint32_t)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, 0u, 0u,
+                                AGXW_RULE_C_DETAIL_DESTROYED_MAPPED, (uint32_t)entries),
+        agxw_g17_ddi_drop_detail(first_offset << PAGE_SHIFT, (uint32_t)pages, 0u, 1, 0, 0));
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
+                        AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
+    (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
     return status;
 }
 

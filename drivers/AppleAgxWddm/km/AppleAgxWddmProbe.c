@@ -985,6 +985,8 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8UpdPagingNoOff", PagingSystemNotEstablished);
         AGXW_EVIDENCE_DWORD(L"AgxwP8CopyHoleOffs", PagingCopyHoleGpuOffs);
         AGXW_EVIDENCE_DWORD(L"AgxwP8LedgerStampMismatch", PagingLedgerStampMismatches);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8DestroyedMappedEntries", PagingDestroyedMappedEntries);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8DestroyedMappedPages", PagingDestroyedMappedPages);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtLeft", PagingVirtualOpsLeft);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNoLeaf", PagingVirtualNoLeaf);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtNotOwned", PagingVirtualNotOwned);
