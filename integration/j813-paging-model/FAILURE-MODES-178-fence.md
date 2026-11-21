@@ -190,6 +190,45 @@ F22. **Reset and PnP stop.**
   until a newer terminal covers them. Late, never early.
 - Not a harness case: AgxwCompletionAbandonAfterDmaStopLocked is G14-only and not touched.
 
+F24. **A refusing exit left out** (the coordinator's addition, 2026-11-21).
+- The rule must hold at every exit where DxgkDdiSubmitCommandVirtual refuses on the J813, not only at
+  the lift-off refusal.
+- Each exit is driven through the real DDI, the real AgxwSubmitCommandVirtualAdmitted and, where the
+  exit lives in Submit.c or J813.c, through the real code. Inner itself is condensed to its G17 path in
+  fence-model.c; G17Render.c's own checks are stood in for, with that function's status and journal
+  reason.
+- For each exit: 12 refused there while 11 runs waits, then counts in order; 13 refused there at idle
+  counts at once.
+
+The exits found, and their cases:
+
+| exit | where | case |
+| --- | --- | --- |
+| lift off (no producer) | J813.c AgxwJ813NoProducerRefuse, from G17Render.c:2086 | e1, f1-f11 |
+| marked process (binds dropped) | Submit.c:912, G17Render.c:2390-2416 | e2 |
+| poisoned adapter: PagingPoisoned | Inner, Submit.c:8396 | e3 |
+| poisoned adapter: CompletionPoisoned | Inner | e4 |
+| poisoned adapter: MailboxPoisoned | Inner | e5 |
+| stop gate: Stopping | Inner, Submit.c:8407-8413 | e6 |
+| stop gate: not started, hardware not prepared, firmware not booted, no context backend | Inner, Submit.c:8407-8413 | e7 (firmware not booted) |
+| malformed arguments | Submit.c AgxwSubmitArgumentsValidate, from Inner | e8 |
+| context not resolved | Submit.c AgxwSubmitG17Locked | e9 |
+| private data refused | AgxwSubmitG17Locked | e10 |
+| VM not published | AgxwSubmitG17Locked | e11 |
+| DMA fetch failed | AgxwSubmitG17Locked | e12 |
+| the G17 session lost (and G17Render.c's later command checks) | G17Render.c, after the no-producer check | e13 |
+| the TDR drain gate | the DDI | f12 |
+| a preempt-held record not queued | the DDI | f13 |
+| an inner status that is not the DDI's | any exit that skips Inner's tail | f14 |
+
+Three exits have no case:
+- The scratch allocation failure in Inner. It leaves through the same tail as e3-e7.
+- The write-contract mismatch in AgxwSubmitG17Locked. AgxwSubmitArgumentsValidate refuses both of its
+  conditions first, so it is unreachable behind e8.
+- The fence-dependency path. It is not taken on G17.
+
+DxgkDdiSubmitCommand never refuses: every exit answers STATUS_SUCCESS, so it has no refused fence.
+
 F23. **The QueryCurrentFence view racing a concurrent completion.**
 - What happens: a completion on another CPU clears the slots before it writes LastCompletedFence, and
   the view misses both.

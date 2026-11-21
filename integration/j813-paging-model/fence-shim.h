@@ -3,8 +3,9 @@
  * The fifth program of the paging model, fence (FAILURE-MODES-178-fence.md):
  * a stand-in for dxgkrnl's scheduler side of DxgkDdiSubmitCommandVirtual,
  * DxgkDdiSubmitCommand, DxgkDdiQueryCurrentFence and DxgkCbNotifyInterrupt,
- * on the host. run.py copies the REAL code of km/AppleAgxWddmCompletion.c and
- * km/AppleAgxWddmSubmit.c unchanged into out/gen-fence.c after this header.
+ * on the host. run.py copies the REAL code of km/AppleAgxWddmCompletion.c,
+ * km/AppleAgxWddmSubmit.c and km/AppleAgxWddmJ813.c unchanged into
+ * out/gen-fence.c after this header.
  * WDK names and layouts follow d3dkmddi.h (WDK 26100) where the code reads
  * them; the adapter carries only the members that code reads, by their
  * kernel names and types (km/AppleAgxWddm.h). Self-contained: it shares no
@@ -64,6 +65,13 @@ typedef uint64_t D3DGPU_VIRTUAL_ADDRESS;
 #define STATUS_INVALID_DEVICE_STATE ((NTSTATUS)0xC0000184L)
 #define STATUS_DEVICE_PROTOCOL_ERROR ((NTSTATUS)0xC0000186L)
 #define STATUS_DEVICE_HARDWARE_ERROR ((NTSTATUS)0xC0000483L)
+#define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008L)
+#define STATUS_ACCESS_DENIED ((NTSTATUS)0xC0000022L)
+#define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
+#define STATUS_DEVICE_DATA_ERROR ((NTSTATUS)0xC000009CL)
+#define STATUS_INTEGER_OVERFLOW ((NTSTATUS)0xC0000095L)
+#define STATUS_INVALID_ADDRESS ((NTSTATUS)0xC0000141L)
+#define STATUS_REVISION_MISMATCH ((NTSTATUS)0xC0000059L)
 
 /* IRQLs. MODEL_DIRQL is what DxgkCbSynchronizeExecution runs its routine at. */
 #define PASSIVE_LEVEL 0
@@ -92,6 +100,9 @@ VOID KeReleaseSpinLock(KSPIN_LOCK *Lock, KIRQL OldIrql);
 BOOLEAN ExTryToAcquireFastMutex(FAST_MUTEX *Mutex);
 VOID ExReleaseFastMutex(FAST_MUTEX *Mutex);
 LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *Frequency);
+typedef struct { int Unused; } KTIMER, KDPC;
+/* The model counts every arm of the deferred completion timer. */
+BOOLEAN KeSetTimer(KTIMER *Timer, LARGE_INTEGER DueTime, KDPC *Dpc);
 
 /* d3dkmddi.h: the interrupt types and the parts of DXGKARGCB_NOTIFY_INTERRUPT_DATA the code writes. */
 typedef enum _DXGK_INTERRUPT_TYPE {
@@ -177,6 +188,7 @@ typedef struct _DXGKARG_SUBMITCOMMANDVIRTUAL {
     UINT DmaBufferSize;
     PVOID pDmaBufferPrivateData;
     UINT DmaBufferPrivateDataSize;
+    UINT DmaBufferUmdPrivateDataSize;
     UINT SubmissionFenceId;
     DXGK_SUBMITCOMMANDFLAGS Flags;
     UINT NodeOrdinal;
@@ -205,6 +217,11 @@ typedef struct _DXGKARG_SUBMITCOMMAND {
 #include "agxw_completion.h"
 #include "agxw_submit.h"
 #include "agxw_g17_boot.h"
+#include "agxw_dma_copy.h"
+#include "agxw_profile.h"
+#include "agxw_j813_noprod.h"
+#include "agxw_j813_admission.h"
+typedef struct _DXGK_CONTEXTINFO { UINT DmaBufferPrivateDataSize; } DXGK_CONTEXTINFO;
 
 /* Constants run.py did not find in km/AppleAgxWddm.h (an older tree): the
  * cases then compile and report FAIL. The values are the header's. */
@@ -225,8 +242,21 @@ typedef struct _DXGKARG_SUBMITCOMMAND {
 #endif
 
 typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;
+typedef struct _AGXW_CONTEXT { UINT ContextId; } AGXW_CONTEXT, *PAGXW_CONTEXT;
 struct _AGXW_ADAPTER {
-    BOOLEAN Started, Stopping, PnpRetainedStop;
+    BOOLEAN Started, Stopping, PnpRetainedStop, DisplayStarted;
+    /* The submit path's adapter gate (Inner) and argument checks. */
+    volatile LONG PagingPoisoned;
+    BOOLEAN HardwarePrepared, FirmwareBooted, ResourceContractValid, ContextBackendInstalled;
+    DXGK_CONTEXTINFO ContextInfoTemplate;
+    BOOLEAN G17PrimaryWriteContract;
+    /* The no-producer refusal (J813.c). */
+    BOOLEAN J813NoGpuProducer, J813FirstDrawLift;
+    volatile LONG J813NoProducerRefused[AGXW_J813_NP_KINDS];
+    /* The deferred completion timer (AgxwCompletionArmDeferredInternal). */
+    KTIMER SchedulerCompletionTimer;
+    KDPC SchedulerCompletionTimerDpc;
+    volatile LONG SchedulerCompletionTimerArmed;
     ULONG DxgkInterfaceSize;
     DXGKRNL_INTERFACE DxgkInterface;
     FAST_MUTEX DxgkInterruptSynchronizeMutex;
@@ -286,5 +316,20 @@ BOOLEAN AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionEnqueueImmediateFence(PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, BOOLEAN Fault);
 BOOLEAN AgxwCompletionEnqueuePagingFence(PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, BOOLEAN Fault);
 NTSTATUS AgxwCompletionDrainApplicationRing(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionKickFenceDependencies(PAGXW_ADAPTER Adapter);
+const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter);
+BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULONG Site, ULONG Version);
+BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t *Context,
+                                  uint64_t *TtbatPhysical);
+NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContext, PAGXW_CONTEXT *Context,
+                                           uint32_t *VmId);
+NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
+                                   const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
+                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll);
+NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
+                                         UINT SubmissionFenceId);
 
 #endif

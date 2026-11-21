@@ -15,6 +15,13 @@
  * - The GPU. A virtual submit the inner path accepts is in flight until the
  *   case completes it through the real AgxwCompletionNotifySchedulerEx (as the
  *   G17 ring does).
+ * - The submit path below the real DDI and the real
+ *   AgxwSubmitCommandVirtualAdmitted: AgxwSubmitCommandVirtualInner condensed
+ *   to its G17 path, over the real AgxwSubmitArgumentsValidate, the real
+ *   adapter gate (AgxwSubmitAdapterAdmitsLocked), the real AgxwSubmitG17Locked
+ *   and, inside the G17 render submit, the real AgxwJ813NoProducerRefuse
+ *   (J813.c). G17Render.c's own checks are stood in for: fm.exit makes one of
+ *   them refuse with that function's journal reason and status.
  * - The legacy FIFO. DxgkDdiSubmitCommand's paging fence is queued there and
  *   delivered by the real AgxwLegacyNotificationTry, held behind an older GPU
  *   fence as AgxwG17RenderHoldsFence holds it.
@@ -24,14 +31,20 @@
 KIRQL model_irql = PASSIVE_LEVEL;
 
 #define FM_FENCES 256u
-#define FM_JOURNAL 128u
+#define FM_JOURNAL 256u
 enum fm_kind { FM_NONE = 0, FM_GPU = 1, FM_CPU = 2, FM_HELD = 3, FM_REFUSED = 4 };
+/* FM_REFUSE: the lift is off (the no-producer refusal); FM_OTHER: an inner
+ * exit that skipped the tail's STATUS_INVALID_PARAMETER (F16). */
 enum fm_outcome { FM_ACCEPT = 0, FM_REFUSE = 1, FM_OTHER = 2 };
+/* G17Render.c's checks the model stands in for. */
+enum fm_exit { FX_NONE = 0, FX_CONTEXT, FX_MARKED, FX_VM, FX_PRIVATE, FX_DMA, FX_LOST };
 static struct {
     /* Every fence a submit DDI saw, and what became of it. */
     struct { UINT fence; enum fm_kind kind; BOOLEAN done; } f[FM_FENCES];
     unsigned nf;
     enum fm_outcome outcome;           /* what the inner path answers the next virtual submit */
+    enum fm_exit exit;
+    unsigned first_draw_passes;
     BOOLEAN gate_closed, preempt_closed, held_alloc_fail, held_enqueue_fail, sync_busy, tdr_closed;
     /* The legacy FIFO. */
     uint64_t fifo[64];
@@ -105,6 +118,14 @@ LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *Frequency)
     (void)Frequency;
     v.QuadPart = ++fm.qpc;
     return v;
+}
+BOOLEAN KeSetTimer(KTIMER *Timer, LARGE_INTEGER DueTime, KDPC *Dpc)
+{
+    (void)Timer;
+    (void)DueTime;
+    (void)Dpc;
+    fm.armed++;
+    return FALSE;
 }
 
 /* ---- dxgkrnl ---- */
@@ -259,20 +280,194 @@ static BOOLEAN AgxwSubmitPreemptHeldEnqueue(PAGXW_ADAPTER Adapter, PAGXW_PREEMPT
 }
 static VOID AgxwSubmitPreemptHeldFree(PAGXW_PREEMPT_HELD_SUBMIT Record) { (void)Record; }
 
-/* The inner path: accepted work is in flight on the GPU; a refusal is the
- * no-producer refusal (STATUS_INVALID_PARAMETER); FM_OTHER is an internal
- * status that is not the DDI's (F16). */
-static NTSTATUS AgxwSubmitCommandVirtualAdmitted(PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
-                                                 ULONG AdmissionEpoch)
+/* AgxwSubmitCommandVirtualAdmitted's G14 ordering path (not taken on G17). */
+typedef struct _AGXW_FENCE_DEPENDENCY_SUBMIT { int Unused; } AGXW_FENCE_DEPENDENCY_SUBMIT,
+    *PAGXW_FENCE_DEPENDENCY_SUBMIT;
+static BOOLEAN AgxwSubmitIsOrderedPacket(const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit) { (void)Submit; return FALSE; }
+static NTSTATUS AgxwSubmitFenceDependencyResolveContext(PAGXW_ADAPTER Adapter,
+                                                        const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+                                                        PAGXW_CONTEXT *Context)
 {
     (void)Adapter;
+    (void)Submit;
+    *Context = NULL;
+    return STATUS_NOT_SUPPORTED;
+}
+static BOOLEAN AgxwSubmitFenceDependencyClaimFast(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context)
+{
+    (void)Adapter;
+    (void)Context;
+    return FALSE;
+}
+static PAGXW_FENCE_DEPENDENCY_SUBMIT AgxwSubmitFenceDependencyAllocate(PAGXW_CONTEXT Context,
+                                                                       const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+                                                                       ULONG AdmissionEpoch)
+{
+    (void)Context;
+    (void)Submit;
     (void)AdmissionEpoch;
-    if (fm.outcome == FM_REFUSE)
-        return STATUS_INVALID_PARAMETER;
+    return NULL;
+}
+static BOOLEAN AgxwSubmitFenceDependencyEnqueue(PAGXW_ADAPTER Adapter, PAGXW_FENCE_DEPENDENCY_SUBMIT Record,
+                                                BOOLEAN AtContextHead, BOOLEAN ReleaseActive)
+{
+    (void)Adapter;
+    (void)Record;
+    (void)AtContextHead;
+    (void)ReleaseActive;
+    return FALSE;
+}
+static VOID AgxwSubmitFenceDependencyFree(PAGXW_FENCE_DEPENDENCY_SUBMIT Record) { (void)Record; }
+static int AgxwSubmitFenceDependencyEvaluate(PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
+{
+    (void)Adapter;
+    (void)Submit;
+    return AGXW_SUBMIT_FENCE_READY;
+}
+static VOID AgxwSubmitFenceDependencyReleaseActive(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context)
+{
+    (void)Adapter;
+    (void)Context;
+}
+BOOLEAN AgxwCompletionKickFenceDependencies(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
+
+/* The J813 profile, the unified owner, and G17Render.c's side of AgxwSubmitG17Locked. */
+static struct agxw_hardware_profile fm_profile = { .id = AGXW_PROFILE_J813 };
+static AGXW_CONTEXT fm_context = { .ContextId = 7u };
+const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter) { (void)Adapter; return &fm_profile; }
+BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter) { (void)Adapter; return TRUE; }
+BOOLEAN AgxwG17RenderFirstDrawPassFirst(PAGXW_ADAPTER Adapter) { (void)Adapter; return fm.first_draw_passes++ == 0u; }
+VOID AgxwG17RenderJournalVersionRefused(PAGXW_ADAPTER Adapter, LONG Status, ULONG Site, ULONG Version)
+{
+    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PRIVATE_DATA, Status, Site, Version);
+}
+NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContext, PAGXW_CONTEXT *Context,
+                                           uint32_t *VmId)
+{
+    (void)Adapter;
+    (void)hContext;
+    if (fm.exit == FX_CONTEXT)
+        return STATUS_INVALID_HANDLE;
+    *Context = &fm_context;
+    *VmId = 1u;
+    return STATUS_SUCCESS;
+}
+/* G17Render.c:2390-2416: a process whose binds were dropped is refused, journalled. */
+NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
+                                         UINT SubmissionFenceId)
+{
+    (void)Context;
+    (void)SubmissionFenceId;
+    if (fm.exit != FX_MARKED)
+        return STATUS_SUCCESS;
+    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_BINDS_DROPPED, 1, VmId, 0u);
+    return STATUS_INVALID_DEVICE_STATE;
+}
+BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t *Context,
+                                  uint64_t *TtbatPhysical)
+{
+    (void)Adapter;
+    (void)VmId;
+    if (fm.exit == FX_VM)
+        return FALSE;
+    *Context = 5u;
+    *TtbatPhysical = 0x10000u;
+    return TRUE;
+}
+int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *profile,
+                                         const struct agxw_submit_private *submit, uint32_t blob_size)
+{
+    (void)profile;
+    (void)submit;
+    (void)blob_size;
+    return fm.exit == FX_PRIVATE ? -1 : 0;
+}
+int agxw_dma_fetch_command_profile(const struct agxw_hardware_profile *profile,
+                                   const struct agxw_dma_copy_source *source, uint64_t gpu_va,
+                                   uint32_t declared_size, void *cmdbuf_out, size_t cmdbuf_capacity,
+                                   struct agxw_dma_header *header_out, uint64_t *failure_va)
+{
+    (void)profile;
+    (void)source;
+    (void)declared_size;
+    if (fm.exit == FX_DMA) {
+        *failure_va = gpu_va;
+        return AGXW_DMA_COPY_ERR_TRANSLATION;
+    }
+    memset(cmdbuf_out, 0, cmdbuf_capacity);
+    header_out->cmdbuf_size = (uint32_t)(cmdbuf_capacity < 64u ? cmdbuf_capacity : 64u);
+    return AGXW_DMA_COPY_OK;
+}
+/* Submit.c's DMA readers, only named by AgxwSubmitG17Locked here. */
+static int AgxwSubmitG17Read64(void *Context, uint64_t PhysicalAddress, uint64_t *Value)
+{
+    (void)Context;
+    (void)PhysicalAddress;
+    *Value = 0u;
+    return -1;
+}
+static int AgxwSubmitReadPhysical(void *Context, uint64_t PhysicalAddress, void *Destination, size_t Size)
+{
+    (void)Context;
+    (void)PhysicalAddress;
+    (void)Destination;
+    (void)Size;
+    return -1;
+}
+/* Copied from J813.c by run.py. */
+NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                  const struct agxw_submit_private *Private, uint32_t PrivateBytes,
+                                  UINT SubmissionFenceId);
+/* G17Render.c:2063-2098: the no-producer refusal first (2086), then the lost
+ * session; accepted work is in flight on the GPU. */
+NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context, uint32_t VmId,
+                                   const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                   const struct agxw_submit_private *Private, uint32_t PrivateBytes,
+                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll)
+{
+    NTSTATUS status;
+
+    (void)Context;
+    *ArmPoll = FALSE;
+    status = AgxwJ813NoProducerRefuse(Adapter, Cmdbuf, CmdbufSize, Private, PrivateBytes, SubmissionFenceId);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (fm.exit == FX_LOST) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_LOST, STATUS_DEVICE_HARDWARE_ERROR,
+                             VmId, SubmissionFenceId);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    fm_note(SubmissionFenceId, FM_GPU);
+    *ArmPoll = TRUE;
+    return STATUS_SUCCESS;
+}
+/* Copied from Submit.c by run.py. */
+static NTSTATUS AgxwSubmitArgumentsValidate(PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit);
+static NTSTATUS AgxwSubmitG17Locked(PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+                                    uint8_t *Cmdbuf, SIZE_T CmdbufCapacity, uint32_t *DiagVmId, BOOLEAN *ArmPoll);
+static NTSTATUS AgxwSubmitAdapterAdmitsLocked(PAGXW_ADAPTER Adapter);
+
+/* The real AgxwSubmitCommandVirtualInner condensed to its G17 path: the
+ * argument checks, the adapter gate (a poisoned adapter; the stop gate) under
+ * DeviceLock, AgxwSubmitG17Locked, and the tail, which answers
+ * STATUS_INVALID_PARAMETER for every failure. The scheduler and present
+ * packets ahead of it always answer STATUS_SUCCESS and are not modelled. */
+static NTSTATUS AgxwSubmitCommandVirtualInner(CONST HANDLE hAdapter, CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    uint8_t cmdbuf[256];
+    uint32_t vm_id = UINT32_MAX;
+    BOOLEAN arm_poll = FALSE;
+    NTSTATUS status;
+
     if (fm.outcome == FM_OTHER)
         return STATUS_NOT_SUPPORTED;
-    fm_note(Submit->SubmissionFenceId, FM_GPU);
-    return STATUS_SUCCESS;
+    if (!NT_SUCCESS(AgxwSubmitArgumentsValidate(adapter, pSubmitCommand)))
+        return STATUS_INVALID_PARAMETER;
+    status = AgxwSubmitAdapterAdmitsLocked(adapter);
+    if (NT_SUCCESS(status))
+        status = AgxwSubmitG17Locked(adapter, pSubmitCommand, cmdbuf, sizeof(cmdbuf), &vm_id, &arm_poll);
+    return NT_SUCCESS(status) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 /* DxgkDdiSubmitCommand's helpers. */
@@ -301,14 +496,6 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(PAGXW_ADAPTER Adapter, UINT SubmissionF
     return fm_enqueue(Adapter, SubmissionFenceId, Fault, TRUE);
 }
 NTSTATUS AgxwCompletionDrainApplicationRing(PAGXW_ADAPTER Adapter) { (void)Adapter; return STATUS_SUCCESS; }
-
-/* Completion.c's deferred timer: counted; a case runs the worker's pass itself. */
-static BOOLEAN AgxwCompletionArmDeferred(PAGXW_ADAPTER Adapter)
-{
-    (void)Adapter;
-    fm.armed++;
-    return TRUE;
-}
 
 /* Copied from Completion.c by run.py; declared here for the FIFO drain. */
 static NTSTATUS AgxwLegacyNotificationTry(PAGXW_ADAPTER Adapter, uint64_t Packed);

@@ -30,6 +30,12 @@ static void fbegin(const char *name, UINT LastCompleted)
     fm_adapter = &FA;
     model_irql = PASSIVE_LEVEL;
     FA.Started = TRUE;
+    FA.HardwarePrepared = TRUE;
+    FA.FirmwareBooted = TRUE;
+    FA.ResourceContractValid = TRUE;
+    FA.ContextBackendInstalled = TRUE;
+    FA.G17PrimaryWriteContract = TRUE;
+    FA.ContextInfoTemplate.DmaBufferPrivateDataSize = 4096u;
     FA.DxgkInterfaceSize = (ULONG)sizeof(FA.DxgkInterface);
     FA.DxgkInterface.Size = (ULONG)sizeof(FA.DxgkInterface);
     FA.DxgkInterface.DeviceHandle = (HANDLE)(uintptr_t)0x1000u;
@@ -57,36 +63,48 @@ static void fend(void)
            "DIRQL%s%s", fm.violation[0] ? ": " : "", fm.violation);
 }
 
-/* DxgkDdiSubmitCommandVirtual; Outcome is what the inner path answers. */
+/* A well-formed v6 packet on node 0: what the test program and Mesa send. */
+static struct agxw_submit_private fprivate = { .version = AGXW_SUBMIT_PRIVATE_VERSION_V6 };
+static void fpacket(DXGKARG_SUBMITCOMMANDVIRTUAL *s, UINT Fence)
+{
+    memset(s, 0, sizeof(*s));
+    s->hContext = (HANDLE)(uintptr_t)0x2000u;
+    s->DmaBufferVirtualAddress = 0x100000u;
+    s->DmaBufferSize = (UINT)sizeof(struct agxw_dma_header) + 64u;
+    s->pDmaBufferPrivateData = &fprivate;
+    s->DmaBufferPrivateDataSize = (UINT)sizeof(fprivate);
+    s->DmaBufferUmdPrivateDataSize = (UINT)sizeof(fprivate);
+    s->SubmissionFenceId = Fence;
+}
+/* DxgkDdiSubmitCommandVirtual. FM_REFUSE turns the lift off for this submit,
+ * so the real no-producer refusal (J813.c) refuses it; FM_ACCEPT turns it on. */
+static NTSTATUS fsend(DXGKARG_SUBMITCOMMANDVIRTUAL *s, enum fm_outcome Outcome)
+{
+    NTSTATUS status;
+
+    fm.outcome = Outcome;
+    FA.J813FirstDrawLift = Outcome != FM_REFUSE;
+    status = AgxwSubmitCommandVirtual(&FA, s);
+    fm.outcome = FM_ACCEPT;
+    if (status != STATUS_SUCCESS)
+        fm_note(s->SubmissionFenceId, FM_REFUSED);
+    return status;
+}
 static NTSTATUS fsubmit(UINT Fence, enum fm_outcome Outcome)
 {
     DXGKARG_SUBMITCOMMANDVIRTUAL s;
-    NTSTATUS status;
 
-    memset(&s, 0, sizeof(s));
-    s.hContext = (HANDLE)(uintptr_t)0x2000u;
-    s.SubmissionFenceId = Fence;
-    fm.outcome = Outcome;
-    status = AgxwSubmitCommandVirtual(&FA, &s);
-    fm.outcome = FM_ACCEPT;
-    if (status != STATUS_SUCCESS)
-        fm_note(Fence, FM_REFUSED);
-    return status;
+    fpacket(&s, Fence);
+    return fsend(&s, Outcome);
 }
 /* dxgkrnl resubmits a fence after a preempt. */
 static NTSTATUS fresubmit(UINT Fence, enum fm_outcome Outcome)
 {
     DXGKARG_SUBMITCOMMANDVIRTUAL s;
-    NTSTATUS status;
 
-    memset(&s, 0, sizeof(s));
-    s.hContext = (HANDLE)(uintptr_t)0x2000u;
-    s.SubmissionFenceId = Fence;
+    fpacket(&s, Fence);
     s.Flags.Resubmission = 1u;
-    fm.outcome = Outcome;
-    status = AgxwSubmitCommandVirtual(&FA, &s);
-    fm.outcome = FM_ACCEPT;
-    return status;
+    return fsend(&s, Outcome);
 }
 /* DxgkDdiSubmitCommand with a paging packet: CPU-completed through the FIFO. */
 static void fpaging(UINT Fence)
@@ -126,9 +144,11 @@ static NTSTATUS fcomplete(UINT Fence, BOOLEAN Succeeded)
     flast_subsumed = subsumed;
     return status;
 }
-/* The deferred worker's pass (AgxwSchedulerWorkerDrainLegacy). */
+/* The deferred timer fires (AgxwCompletionDeferredTimer clears its armed
+ * flag) and the worker's pass runs (AgxwSchedulerWorkerDrainLegacy). */
 static void fworker(void)
 {
+    (void)InterlockedExchange(&FA.SchedulerCompletionTimerArmed, 0);
     (void)AgxwCompletionDrainRefusedFences(&FA);
     (void)AgxwCompletionRetryLegacyNotification(&FA);
 }
@@ -376,11 +396,13 @@ static void f8_busy_boundary(void)
     fm.sync_busy = TRUE;
     (void)fsubmit(11u, FM_REFUSE);
     armed = fm.armed;
+    fworker();   /* the timer fires; the boundary is still busy */
+    FCHECK((UINT)FA.LastCompletedFence == 10u && armed != 0u && fm.armed > armed &&
+           AgxwCompletionPollWorkOutstanding(&FA),
+           "the worker could not enter: the notion waits, the timer is re-armed, the worker still sees work "
+           "(%u, timer arms %u -> %u)", (UINT)FA.LastCompletedFence, armed, fm.armed);
     qcf = fqcf();
     FCHECK(qcf == 11u, "QueryCurrentFence returns 11 though it could not enter the boundary (%u)", qcf);
-    FCHECK((UINT)FA.LastCompletedFence == 10u && fm.armed > armed && AgxwCompletionPollWorkOutstanding(&FA),
-           "the notion waits for the boundary; the timer re-armed and the worker sees work (%u, armed %u -> %u)",
-           (UINT)FA.LastCompletedFence, armed, fm.armed);
     fm.sync_busy = FALSE;
     fworker();
     FCHECK((UINT)FA.LastCompletedFence == 11u && FA.RefusedFenceCompleted == 1 &&
@@ -582,6 +604,86 @@ static void f18_fault_terminal(void)
     fend();
 }
 
+/* Every refusing exit of DxgkDdiSubmitCommandVirtual on the J813 (the
+ * coordinator's addition to F16): one case each. Each refuses fence 12 at its
+ * exit while 11 runs (12 must wait, then count in order), then fence 13 at
+ * the same exit with nothing in flight (13 must count at once). Reason is
+ * the journal reason that proves the exit was reached (0: the exit journals
+ * nothing; the lift-off refusal must then not have been reached). The TDR
+ * drain gate and the preempt-held record are f12 and f13; an inner status
+ * that is not the DDI's is f14. */
+enum fexit { E_LIFT_OFF, E_MARKED, E_PAGING_POISONED, E_COMPLETION_POISONED, E_MAILBOX_POISONED, E_STOPPING,
+             E_NOT_STARTED, E_ARGUMENTS, E_CONTEXT, E_PRIVATE_DATA, E_VM_NOT_PUBLISHED, E_DMA_FETCH, E_LOST };
+static unsigned fjournal_reason(USHORT Reason)
+{
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < fm.nj; i++)
+        n += fm.j[i].ddi == AGXW_G17_DDI_SUBMIT && fm.j[i].reason == Reason;
+    return n;
+}
+static LONG fno_producer_refused(void)
+{
+    LONG n = 0;
+
+    for (unsigned k = 0; k < AGXW_J813_NP_KINDS; k++)
+        n += FA.J813NoProducerRefused[k];
+    return n;
+}
+static NTSTATUS fexit_submit(enum fexit Exit, UINT Fence)
+{
+    DXGKARG_SUBMITCOMMANDVIRTUAL s;
+
+    fpacket(&s, Fence);
+    if (Exit == E_ARGUMENTS)
+        s.NodeOrdinal = 1u;   /* AgxwSubmitArgumentsValidate: not node 0 */
+    return fsend(&s, Exit == E_LIFT_OFF ? FM_REFUSE : FM_ACCEPT);
+}
+static void fexit_case(const char *Name, enum fexit Exit, USHORT Reason)
+{
+    NTSTATUS status;
+    unsigned before;
+    UINT qcf;
+
+    fbegin(Name, 10u);
+    (void)fsubmit(11u, FM_ACCEPT);
+    switch (Exit) {
+    case E_MARKED: fm.exit = FX_MARKED; break;
+    case E_PAGING_POISONED: FA.PagingPoisoned = 1; break;
+    case E_COMPLETION_POISONED: FA.CompletionPoisoned = 1; break;
+    case E_MAILBOX_POISONED: FA.MailboxPoisoned = 1; break;
+    case E_STOPPING: FA.Stopping = TRUE; break;
+    case E_NOT_STARTED: FA.FirmwareBooted = FALSE; break;
+    case E_CONTEXT: fm.exit = FX_CONTEXT; break;
+    case E_PRIVATE_DATA: fm.exit = FX_PRIVATE; break;
+    case E_VM_NOT_PUBLISHED: fm.exit = FX_VM; break;
+    case E_DMA_FETCH: fm.exit = FX_DMA; break;
+    case E_LOST: fm.exit = FX_LOST; break;
+    default: break;
+    }
+    before = Reason != 0u ? fjournal_reason(Reason) : 0u;
+    status = fexit_submit(Exit, 12u);
+    FCHECK(status == STATUS_INVALID_PARAMETER &&
+           (Reason != 0u ? fjournal_reason(Reason) > before : fno_producer_refused() == 0),
+           "refused at this exit: STATUS_INVALID_PARAMETER, %s (0x%08x)",
+           Reason != 0u ? "its journal entry written" : "before the lift-off refusal", (unsigned)status);
+    qcf = fqcf();
+    FCHECK(qcf == 10u && FA.RefusedFenceCompleted == 0, "12 waits while 11 runs: QueryCurrentFence 10 (%u, %d)",
+           qcf, FA.RefusedFenceCompleted);
+    (void)fcomplete(11u, TRUE);
+    qcf = fqcf();
+    FCHECK(freported(11u) && !flast_subsumed && (UINT)FA.LastCompletedFence == 12u && qcf == 12u &&
+           FA.RefusedFenceCompleted == 1,
+           "11 is reported, then 12 counts in order: 12 (%u, %u, %d)", (UINT)FA.LastCompletedFence, qcf,
+           FA.RefusedFenceCompleted);
+    status = fexit_submit(Exit, 13u);
+    qcf = fqcf();
+    FCHECK(status == STATUS_INVALID_PARAMETER && qcf == 13u && FA.RefusedFenceCompleted == 2 && !freported(13u),
+           "the same exit with nothing in flight: 13 counts at once (0x%08x, %u, %d)", (unsigned)status, qcf,
+           FA.RefusedFenceCompleted);
+    fend();
+}
+
 int main(void)
 {
     f1_refused_idle();
@@ -603,6 +705,19 @@ int main(void)
     f16_no_retry_storm();
     f17_out_of_order_entry();
     f18_fault_terminal();
+    fexit_case("e1_lift_off", E_LIFT_OFF, AGXW_G17_REASON_NO_PRODUCER);
+    fexit_case("e2_marked_process", E_MARKED, AGXW_G17_REASON_BINDS_DROPPED);
+    fexit_case("e3_paging_poisoned", E_PAGING_POISONED, 0u);
+    fexit_case("e4_completion_poisoned", E_COMPLETION_POISONED, 0u);
+    fexit_case("e5_mailbox_poisoned", E_MAILBOX_POISONED, 0u);
+    fexit_case("e6_stop_gate_stopping", E_STOPPING, 0u);
+    fexit_case("e7_stop_gate_not_ready", E_NOT_STARTED, 0u);
+    fexit_case("e8_malformed_arguments", E_ARGUMENTS, 0u);
+    fexit_case("e9_context_unresolved", E_CONTEXT, AGXW_G17_REASON_CONTEXT);
+    fexit_case("e10_private_data", E_PRIVATE_DATA, AGXW_G17_REASON_PRIVATE_DATA);
+    fexit_case("e11_vm_not_published", E_VM_NOT_PUBLISHED, AGXW_G17_REASON_VM_NOT_PUBLISHED);
+    fexit_case("e12_dma_fetch", E_DMA_FETCH, AGXW_G17_REASON_DMA_FETCH);
+    fexit_case("e13_session_lost", E_LOST, AGXW_G17_REASON_LOST);
     printf("FENCE END failures=%u\n", ffails);
     return 0;
 }

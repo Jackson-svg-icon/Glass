@@ -132,27 +132,42 @@ HEADER_DEFINES = ['AGXW_RULE_C_DETAIL_COPY_INVALIDATED', 'AGXW_RULE_C_DETAIL_COP
                   'AGXW_PAGING_EVIDENCE_SHADOW', 'AGXW_PAGING_EVIDENCE_GROUPS', 'AGXW_PAGING_EVIDENCE_TWINS']
 HEADER_TYPES = ['AGXW_APERTURE_MAPPING', 'AGXW_PAGE_TABLE_SHADOW']
 # The fifth program, fence (FAILURE-MODES-178-fence.md): a refused submit's fence. The real code of
-# km/AppleAgxWddmCompletion.c and km/AppleAgxWddmSubmit.c against fence-model.c's dxgkrnl.
-FENCE_COMPLETION_FUNCTIONS = [
+# km/AppleAgxWddmCompletion.c, km/AppleAgxWddmSubmit.c and km/AppleAgxWddmJ813.c against fence-model.c's dxgkrnl.
+FENCE_FUNCTIONS = [('c', n) for n in [
     'AgxwFenceIdIsNewer', 'AgxwCompletionBuildPageFault', 'AgxwCompletionNoteTerminalLatency',
     'AgxwCompletionSynchronizedNotify', 'AgxwCompletionSynchronize', 'AgxwSynchronizeDxgkInterrupt',
-    'AgxwCompletionNotifySchedulerEx', 'AgxwLegacyNotificationTry', 'AgxwCompletionPollWorkOutstanding',
-    'AgxwSubmitCommand', 'AgxwQueryCurrentFence']
-FENCE_SUBMIT_FUNCTIONS = ['AgxwSubmitCommandVirtual']
-# Absent before the rule (its cases then FAIL): (file, name, the stub used then, or None).
+    'AgxwCompletionNotifySchedulerEx', 'AgxwCompletionArmDeferredInternal', 'AgxwCompletionArmDeferred',
+    'AgxwLegacyNotificationTry', 'AgxwCompletionPollWorkOutstanding', 'AgxwSubmitCommand',
+    'AgxwQueryCurrentFence']] + [('s', n) for n in [
+    'AgxwSubmitDmaStatus', 'AgxwSubmitG17Locked', 'AgxwSubmitArgumentsValidate',
+    'AgxwSubmitCommandVirtualAdmitted', 'AgxwSubmitCommandVirtual']] + [('j', 'AgxwJ813NoProducerRefuse')]
+# Absent before the rule (its cases then FAIL): (file, name, the stub used then, or None). The adapter
+# gate's stub is Inner's inline gate as it stood at a254ea6f, so the same exits refuse there.
 FENCE_OPTIONAL_FUNCTIONS = [
-    ('c', 'AgxwRefusedFenceJournalDue', None), ('c', 'AgxwCompletionRefusedFenceReach', None),
+    ('c', 'AgxwRefusedFenceSlotDecode', None), ('c', 'AgxwCompletionRefusedFenceReach', None),
     ('c', 'AgxwCompletionApplyRefusedFencesSynchronized', None), ('c', 'AgxwCompletionRefusedFencesDue', None),
-    ('c', 'AgxwCompletionJournalRefusedCompleted', None), ('c', 'AgxwCompletionNoteSubmitFence', None),
-    ('c', 'AgxwCompletionRefuseFence', None), ('c', 'AgxwCompletionSynchronizedRefused', None),
+    ('c', 'AgxwRefusedFenceJournalDue', None), ('c', 'AgxwCompletionJournalRefusedCompleted', None),
+    ('c', 'AgxwCompletionNoteSubmitFence', None), ('c', 'AgxwCompletionRefuseFence', None),
+    ('c', 'AgxwCompletionSynchronizedRefused', None),
     ('c', 'AgxwCompletionDrainRefusedFences',
      'BOOLEAN AgxwCompletionDrainRefusedFences(PAGXW_ADAPTER A) { (void)A; return FALSE; }'),
-    ('s', 'AgxwSubmitVirtualAnswer', None)]
-FENCE_TYPES = ['AGXW_SCHEDULER_NOTIFY_CONTEXT', 'AGXW_REFUSED_FENCE_DRAIN_CONTEXT']   # Completion.c's own
+    ('s', 'AgxwSubmitVirtualAnswer', None),
+    ('s', 'AgxwSubmitAdapterAdmitsLocked',
+     'static NTSTATUS AgxwSubmitAdapterAdmitsLocked(PAGXW_ADAPTER adapter) {'
+     ' if (InterlockedCompareExchange(&adapter->PagingPoisoned, 0, 0) != 0) return STATUS_DEVICE_HARDWARE_ERROR;'
+     ' if (InterlockedCompareExchange(&adapter->CompletionPoisoned, 0, 0) != 0 ||'
+     ' InterlockedCompareExchange(&adapter->MailboxPoisoned, 0, 0) != 0) return STATUS_DEVICE_HARDWARE_ERROR;'
+     ' if (adapter->Stopping || !adapter->Started || !adapter->HardwarePrepared || !adapter->FirmwareBooted ||'
+     ' (!adapter->ResourceContractValid && !AgxwUsesG17Backend(adapter)) || !adapter->ContextBackendInstalled)'
+     ' return STATUS_DEVICE_NOT_READY; return STATUS_SUCCESS; }')]
+# The files' own types and constants.
+FENCE_TYPES = [('c', 'AGXW_SCHEDULER_NOTIFY_CONTEXT'), ('c', 'AGXW_REFUSED_FENCE_DRAIN_CONTEXT'),
+               ('s', 'AGXW_SUBMIT_READ_CONTEXT')]
+FENCE_COMPLETION_DEFINES = ['AGXW_100NS_PER_MS', 'AGXW_SCHEDULER_COMPLETION_DELAY_100NS']
 FENCE_HEADER_DEFINES = ['AGXW_SUBMIT_LATENCY_SLOTS', 'AGXW_REFUSED_FENCE_SLOTS', 'AGXW_SUBMIT_FENCE_VALID',
                         'AGXW_REFUSED_FENCE_JOURNAL_QUEUED', 'AGXW_REFUSED_FENCE_JOURNAL_COMPLETED',
                         'AGXW_REFUSED_FENCE_JOURNAL_REPEATED', 'AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW',
-                        'AGXW_REFUSED_FENCE_JOURNAL_FIRST']
+                        'AGXW_REFUSED_FENCE_JOURNAL_FIRST', 'AGXW_J813_FD_SITE_VALIDATE', 'AGXW_J813_FD_SITE_DISPATCH']
 
 
 def sha(b):
@@ -207,9 +222,9 @@ def typedef(text, name):
 
 def fence(tree, d, out, header):
     """The fifth program (FAILURE-MODES-178-fence.md): builds out/gen-fence.c and runs it."""
-    texts = {'c': (d / 'km/AppleAgxWddmCompletion.c').read_text(), 's': (d / 'km/AppleAgxWddmSubmit.c').read_text()}
-    fns = [function(texts['c'], n) for n in FENCE_COMPLETION_FUNCTIONS]
-    fns += [function(texts['s'], n) for n in FENCE_SUBMIT_FUNCTIONS]
+    texts = {k: (d / ('km/AppleAgxWddm' + f + '.c')).read_text()
+             for k, f in (('c', 'Completion'), ('s', 'Submit'), ('j', 'J813'))}
+    fns = [function(texts[f], n) for f, n in FENCE_FUNCTIONS]
     absent, stubs = [], []
     for f, n, stub in FENCE_OPTIONAL_FUNCTIONS:
         try:
@@ -219,17 +234,18 @@ def fence(tree, d, out, header):
             stubs += [stub + ' /* absent from this tree */'] if stub else []
     types = ['/* GENERATED by run.py from km/AppleAgxWddm.h; do not edit. */'] + defines(header, set(FENCE_HEADER_DEFINES))
     (out / 'gen-fence-types.h').write_text('\n'.join(types) + '\n')
-    gen = ['/* GENERATED by run.py: the real code of km/AppleAgxWddmCompletion.c and km/AppleAgxWddmSubmit.c, '
-           'copied unchanged. */', '#include "gen-fence-types.h"', '#include "fence-shim.h"']
-    gen += [typedef(texts['c'], n) for n in FENCE_TYPES if 'typedef struct _' + n + ' {' in texts['c']]
-    gen += ['#include "fence-model.c"'] + [prototype(f) for f in fns] + stubs + fns + ['#include "fence-cases.c"']
+    gen = ['/* GENERATED by run.py: the real code of km/AppleAgxWddmCompletion.c, km/AppleAgxWddmSubmit.c and '
+           'km/AppleAgxWddmJ813.c, copied unchanged. */', '#include "gen-fence-types.h"', '#include "fence-shim.h"']
+    gen += defines(texts['c'], set(FENCE_COMPLETION_DEFINES))
+    gen += [typedef(texts[f], n) for f, n in FENCE_TYPES if 'typedef struct _' + n + ' {' in texts[f]]
+    gen += [prototype(f) for f in fns] + stubs + ['#include "fence-model.c"'] + fns + ['#include "fence-cases.c"']
     (out / 'gen-fence.c').write_text('\n'.join(gen) + '\n')
     cores = tree / 'drivers/AppleAgxGpu/cores'
     cmd = ['/usr/bin/cc', '-std=c11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
            '-Wno-unused-parameter', '-Wno-missing-braces', '-fsanitize=address,undefined',
            '-fno-sanitize-recover=undefined', '-I', str(HERE), '-I', str(out), '-I', str(d / 'core'),
            '-I', str(cores / 'agx-cmdstream-core'), '-I', str(cores / 'agx-uat-core'),
-           str(out / 'gen-fence.c'), '-o', str(out / 'fence')]
+           str(out / 'gen-fence.c'), str(d / 'core/agxw_j813_noprod.c'), '-o', str(out / 'fence')]
     b = subprocess.run(cmd, capture_output=True, text=True)
     (out / 'build-fence.log').write_text(' '.join(cmd) + '\n' + b.stdout + b.stderr)
     if b.returncode != 0:
@@ -399,6 +415,7 @@ def main():
                         HERE / 'cpu-users-shim.h', HERE / 'cpu-users-model.c', HERE / 'cpu-users-cases.c',
                         d / 'km/AppleAgxWddmDisplay.c', HERE / 'display-model.c', HERE / 'display-cases.c',
                         *gsrcs, d / 'km/AppleAgxWddmCompletion.c', d / 'km/AppleAgxWddmSubmit.c',
+                        d / 'km/AppleAgxWddmJ813.c', d / 'core/agxw_j813_noprod.c',
                         HERE / 'fence-shim.h', HERE / 'fence-model.c', HERE / 'fence-cases.c', Path(__file__).resolve()]}
     result = {'schema': 'j813-paging-model-v1', 'tree': str(tree), 'commit': commit, 'tree_dirty': dirty,
               'inputs': inputs, 'generated_sha256': sha((out / 'gen-paging.c').read_bytes()),
