@@ -13,7 +13,9 @@
  *
  *   aurora-offscreen-test.exe --out <file> [--timeout-ms 1000..600000]
  *
- * Exit codes and the result file's first word: FAILURE-MODES.md. Every
+ * Exit codes and the result file's first word: FAILURE-MODES.md (code 20
+ * means exactly: our flush was issued, then the device reported removed,
+ * hung, reset or driver-internal error). Every
  * decision is made by the portable core (otest_core.c, host-tested); this
  * file gathers the inputs and acts. It never returns from wmain: once the
  * result is in place the process ends with TerminateProcess.
@@ -100,6 +102,8 @@ static atomic_int g_have_luid;
 static WCHAR g_sys[OTEST_SYS_W];
 static char g_sys8[3 * OTEST_SYS_W];
 static ID3D11Device *g_dev;
+static int g_flushed; /* set on the line before the one Flush call */
+static struct otest_namelist g_env;
 
 static void
 phase(int p)
@@ -269,8 +273,8 @@ fail(enum otest_outcome o, int ph, const char *cause, const char *call, int have
     finish(&r);
 }
 
-/* A failing device call after the device exists: the removed reason decides
- * between submit-refused and setup-error. */
+/* A failing device call after the device exists: the removed reason and the
+ * flush flag decide (22 before the flush; 20 or 24 after it; 50 alive). */
 __attribute__((noreturn)) static void
 fail_dev(int ph, const char *call, HRESULT hr)
 {
@@ -278,7 +282,7 @@ fail_dev(int ph, const char *call, HRESULT hr)
     HRESULT removed = g_dev ? ID3D11Device_GetDeviceRemovedReason(g_dev) : S_OK;
     const char *cause = otest_lost_cause((uint32_t)hr, (uint32_t)removed);
 
-    otest_result_init(&r, otest_classify_failure((uint32_t)hr, (uint32_t)removed), ph);
+    otest_result_init(&r, otest_classify_failure((uint32_t)hr, (uint32_t)removed, g_flushed), ph);
     r.cause = cause ? cause : "call-failed";
     r.call = call;
     r.have_hr = 1;
@@ -288,15 +292,17 @@ fail_dev(int ph, const char *call, HRESULT hr)
     finish(&r);
 }
 
-/* The device is not identifiable as ours: no-device, with the removed reason. */
+/* The device is not identifiable as ours: no-device, with the removed
+ * reason; a loss seen here (before the flush) is 22 with its reason. */
 __attribute__((noreturn)) static void
 fail_identity(const char *cause, const char *call, HRESULT hr)
 {
     struct otest_result r;
     HRESULT removed = g_dev ? ID3D11Device_GetDeviceRemovedReason(g_dev) : S_OK;
+    const char *lost = otest_lost_cause((uint32_t)hr, (uint32_t)removed);
 
-    otest_result_init(&r, OTEST_NO_DEVICE, OTEST_PHASE_IDENTITY);
-    r.cause = cause;
+    otest_result_init(&r, lost ? OTEST_DEVICE_LOST_BEFORE_SUBMIT : OTEST_NO_DEVICE, OTEST_PHASE_IDENTITY);
+    r.cause = lost ? lost : cause;
     r.call = call;
     r.have_hr = call != NULL;
     r.hr = (uint32_t)hr;
@@ -475,12 +481,17 @@ check_image_name(void)
     }
 }
 
+/* Every name present at start that begins with a refused prefix, all of
+ * them into the result. Called once, before the device: the DLL sets
+ * HONEYKRISP_RT_DEVICE inside the process afterwards. Values never read. */
 static void
 check_environment(void)
 {
     WCHAR *block = GetEnvironmentStringsW();
     char name[300];
+    struct otest_result r;
 
+    otest_namelist_init(&g_env);
     if (block == NULL)
         fail(OTEST_SETUP_ERROR, OTEST_PHASE_ENV, "environment", "GetEnvironmentStringsW", 1,
              HRESULT_FROM_WIN32(GetLastError()), NULL);
@@ -490,11 +501,8 @@ check_environment(void)
         for (i = 0; p[i] != L'\0' && i < sizeof name - 1u; i++)
             name[i] = p[i] < 0x80 ? (char)p[i] : '?';
         name[i] = '\0';
-        if (otest_env_entry_refused(name)) {
-            msg_copy(name, otest_env_name_len(name));
-            FreeEnvironmentStringsW(block);
-            fail(OTEST_SETUP_ERROR, OTEST_PHASE_ENV, "environment", NULL, 0, S_OK, g_msg);
-        }
+        if (otest_env_entry_refused(name))
+            otest_namelist_add(&g_env, name, otest_env_name_len(name));
     }
     FreeEnvironmentStringsW(block);
     /* Windows' own lookup, as DXVK and the Vulkan loader use it. */
@@ -509,8 +517,15 @@ check_environment(void)
         SetLastError(ERROR_SUCCESS);
         n = GetEnvironmentVariableW(wname, value, 2);
         if (n != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND)
-            fail(OTEST_SETUP_ERROR, OTEST_PHASE_ENV, "environment", NULL, 0, S_OK, otest_env_exact[k]);
+            otest_namelist_add(&g_env, otest_env_exact[k], strlen(otest_env_exact[k]));
     }
+    if (g_env.count == 0)
+        return;
+    otest_result_init(&r, OTEST_SETUP_ERROR, OTEST_PHASE_ENV);
+    r.cause = "environment";
+    r.env_names = g_env.text;
+    r.env_count = g_env.count;
+    finish(&r);
 }
 
 static void
@@ -883,6 +898,7 @@ wmain(int argc, wchar_t **wargv)
     if (FAILED(hr)) fail_dev(OTEST_PHASE_DRAW, "GetDeviceRemovedReason", hr);
 
     phase(OTEST_PHASE_FLUSH);
+    g_flushed = 1;
     ID3D11DeviceContext_Flush(ctx);
     hr = ID3D11Device_GetDeviceRemovedReason(dev);
     if (FAILED(hr)) fail_dev(OTEST_PHASE_FLUSH, "GetDeviceRemovedReason", hr);
@@ -903,10 +919,9 @@ wmain(int argc, wchar_t **wargv)
     if (poll != OTEST_POLL_DONE) {
         if (SUCCEEDED(hr))
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)stage, 0);
-        otest_result_init(&r, OTEST_SUBMIT_REFUSED, OTEST_PHASE_WAIT);
-        r.cause = poll == OTEST_POLL_LOST ? otest_lost_cause((uint32_t)hr, (uint32_t)removed)
-                  : poll == OTEST_POLL_NO_COMPLETION ? "no-completion"
-                                                     : "map-error";
+        /* 20 or 24 (lost, with its reason), 23 no completion, 21 map error */
+        otest_result_init(&r, otest_wait_outcome(poll, (uint32_t)hr, (uint32_t)removed), OTEST_PHASE_WAIT);
+        r.cause = poll == OTEST_POLL_LOST ? otest_lost_cause((uint32_t)hr, (uint32_t)removed) : NULL;
         r.call = "Map";
         r.have_hr = 1;
         r.hr = (uint32_t)hr;

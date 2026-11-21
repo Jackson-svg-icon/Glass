@@ -219,7 +219,7 @@ enum otest_wd_action otest_watchdog_step(int won, int owner_written, uint64_t ms
 
 /* ---- the refused names, all of them (row 13) ---- */
 struct otest_namelist {
-    char text[OTEST_ENVLIST_MAX + 4]; /* names separated by one space; "..." when cut */
+    char text[OTEST_ENVLIST_MAX + 5]; /* names separated by one space, " ..." when cut, NUL */
     size_t len;
     unsigned count; /* every distinct name added, listed or cut */
     int cut;

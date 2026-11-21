@@ -18,6 +18,10 @@ otest_outcome_word(enum otest_outcome o)
     case OTEST_PASS: return "pass";
     case OTEST_NO_DEVICE: return "no-device";
     case OTEST_SUBMIT_REFUSED: return "submit-refused";
+    case OTEST_MAP_ERROR: return "map-error";
+    case OTEST_DEVICE_LOST_BEFORE_SUBMIT: return "device-lost-before-submit";
+    case OTEST_NO_COMPLETION: return "no-completion";
+    case OTEST_DEVICE_LOST_OTHER: return "device-lost-other";
     case OTEST_READBACK_DIFFERS: return "readback-differs";
     case OTEST_TIMEOUT: return "timeout";
     case OTEST_SETUP_ERROR: return "setup-error";
@@ -188,9 +192,14 @@ const char *const otest_env_exact[] = {
 };
 const size_t otest_env_exact_count = sizeof otest_env_exact / sizeof otest_env_exact[0];
 
+/* Coordinator, part B (d): every name with one of these beginnings. */
 static const char *const k_env_prefix[] = {
+    "VK_",
+    "MESA_",
+    "AGX_",
+    "ASAHI_",
     "DXVK_",
-    "VK_LOADER_",
+    "HONEYKRISP_",
 };
 
 size_t
@@ -212,11 +221,7 @@ otest_env_name_refused(const char *name, size_t len)
 {
     if (name == NULL || len == 0)
         return 0;
-    for (size_t i = 0; i < otest_env_exact_count; i++) {
-        size_t n = strlen(otest_env_exact[i]);
-        if (len == n && ieq_n(name, otest_env_exact[i], n))
-            return 1;
-    }
+    /* The exact names all begin with VK_ or HONEYKRISP_: the prefixes cover them. */
     for (size_t i = 0; i < sizeof k_env_prefix / sizeof k_env_prefix[0]; i++) {
         size_t n = strlen(k_env_prefix[i]);
         if (len >= n && ieq_n(name, k_env_prefix[i], n))
@@ -401,10 +406,42 @@ otest_lost_cause(uint32_t call_hr, uint32_t removed_hr)
     return NULL;
 }
 
-enum otest_outcome
-otest_classify_failure(uint32_t call_hr, uint32_t removed_hr)
+int
+otest_lost_listed(uint32_t call_hr, uint32_t removed_hr)
 {
-    return otest_lost_cause(call_hr, removed_hr) != NULL ? OTEST_SUBMIT_REFUSED : OTEST_SETUP_ERROR;
+    const char *cause = otest_lost_cause(call_hr, removed_hr);
+
+    /* lost_name() gives "device-lost" for every reason outside the four. */
+    return cause != NULL && strcmp(cause, "device-lost") != 0;
+}
+
+static enum otest_outcome
+lost_outcome(uint32_t call_hr, uint32_t removed_hr)
+{
+    return otest_lost_listed(call_hr, removed_hr) ? OTEST_SUBMIT_REFUSED : OTEST_DEVICE_LOST_OTHER;
+}
+
+enum otest_outcome
+otest_classify_failure(uint32_t call_hr, uint32_t removed_hr, int flushed)
+{
+    if (otest_lost_cause(call_hr, removed_hr) == NULL)
+        return OTEST_SETUP_ERROR;
+    if (!flushed)
+        return OTEST_DEVICE_LOST_BEFORE_SUBMIT;
+    return lost_outcome(call_hr, removed_hr);
+}
+
+enum otest_outcome
+otest_wait_outcome(enum otest_poll p, uint32_t map_hr, uint32_t removed_hr)
+{
+    switch (p) {
+    case OTEST_POLL_LOST: return lost_outcome(map_hr, removed_hr);
+    case OTEST_POLL_NO_COMPLETION: return OTEST_NO_COMPLETION;
+    case OTEST_POLL_MAP_ERROR: return OTEST_MAP_ERROR;
+    case OTEST_POLL_DONE:
+    case OTEST_POLL_AGAIN: break;
+    }
+    return OTEST_PASS;
 }
 
 uint64_t
@@ -485,6 +522,69 @@ otest_watchdog_step(int won, int owner_written, uint64_t ms_past_deadline)
     if (ms_past_deadline < OTEST_WRITE_GRACE_MS)
         return OTEST_WD_WAIT;
     return OTEST_WD_OVERRIDE;
+}
+
+/* ------------------------------------------------------------ refused names */
+
+void
+otest_namelist_init(struct otest_namelist *l)
+{
+    memset(l, 0, sizeof *l);
+}
+
+static unsigned char
+name_unit(char c)
+{
+    return fold((unsigned char)(c == ' ' ? '?' : c));
+}
+
+int
+otest_namelist_has(const struct otest_namelist *l, const char *name, size_t len)
+{
+    size_t i = 0;
+
+    if (name == NULL || len == 0)
+        return 0;
+    while (i < l->len) {
+        size_t j = i;
+
+        while (j < l->len && l->text[j] != ' ')
+            j++;
+        if (j - i == len) {
+            size_t k = 0;
+            while (k < len && name_unit(l->text[i + k]) == name_unit(name[k]))
+                k++;
+            if (k == len)
+                return 1;
+        }
+        i = j + 1u;
+    }
+    return 0;
+}
+
+void
+otest_namelist_add(struct otest_namelist *l, const char *name, size_t len)
+{
+    size_t need;
+
+    if (name == NULL || len == 0 || otest_namelist_has(l, name, len))
+        return;
+    l->count++;
+    if (l->cut)
+        return;
+    need = (l->len ? 1u : 0u) + len;
+    if (l->len + need > OTEST_ENVLIST_MAX) {
+        memcpy(l->text + l->len, l->len ? " ..." : "...", l->len ? 4u : 3u);
+        l->len += l->len ? 4u : 3u;
+        l->text[l->len] = '\0';
+        l->cut = 1;
+        return;
+    }
+    if (l->len)
+        l->text[l->len++] = ' ';
+    for (size_t k = 0; k < len; k++)
+        l->text[l->len++] = name[k] == ' ' ? '?' : name[k];
+    l->text[l->len] = '\0';
 }
 
 /* ------------------------------------------------------------ result text */
@@ -604,6 +704,14 @@ otest_format(const struct otest_result *r, char *buf, size_t cap)
     if (r->cause) {
         put_raw(&s, "cause=");
         put_val(&s, r->cause, 0);
+        put_c(&s, '\n');
+    }
+    if (r->env_names) {
+        put_raw(&s, "refused-env-count=");
+        put_u64(&s, r->env_count);
+        put_c(&s, '\n');
+        put_raw(&s, "refused-env=");
+        put_val(&s, r->env_names, 0);
         put_c(&s, '\n');
     }
     if (r->call || r->have_hr) {

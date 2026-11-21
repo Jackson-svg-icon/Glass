@@ -291,6 +291,18 @@ row13_environment(void)
         check(l.cut && l.len <= OTEST_ENVLIST_MAX + 4u && strlen(l.text) == l.len &&
                   l.len >= 4 && streq(l.text + l.len - 4, " ..."), 13, "the list is cut with ' ...'");
         check(starts(l.text, "MESA_00_") && strstr(l.text, "MESA_01_") != NULL, 13, "the first names kept");
+        /* the edge: exactly 1024 bytes, then a cut (found while writing the code) */
+        {
+            static char longname[OTEST_ENVLIST_MAX + 1];
+            memset(longname, 'X', OTEST_ENVLIST_MAX);
+            memcpy(longname, "VK_", 3);
+            otest_namelist_init(&l);
+            otest_namelist_add(&l, longname, OTEST_ENVLIST_MAX);
+            check(l.len == OTEST_ENVLIST_MAX && !l.cut, 13, "a list of exactly 1024 bytes is not cut");
+            otest_namelist_add(&l, "VK_B", 4);
+            check(l.cut && l.count == 2 && l.len == OTEST_ENVLIST_MAX + 4u && l.text[l.len] == '\0' &&
+                      sizeof l.text >= OTEST_ENVLIST_MAX + 5u, 13, "1024 bytes then a cut: ' ...' and NUL fit");
+        }
     }
 }
 

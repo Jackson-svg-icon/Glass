@@ -175,6 +175,20 @@ else
     else
         bad 13 "GetEnvironmentStringsW or GetEnvironmentVariableW missing"
     fi
+    # every refused name goes into the list; the one result comes after both passes
+    awk '/^check_environment\(/ { on = 1 } on { print } on && /^}$/ { exit }' "$m" > "$out/env.c"
+    addl=$(grep -n -A1 'if (otest_env_entry_refused(name))$' "$out/env.c" |
+           grep -c 'otest_namelist_add(&g_env, name, otest_env_name_len(name));')
+    nfin=$(grep -c 'finish(&r);' "$out/env.c")
+    finl=$(grep -n 'finish(&r);' "$out/env.c" | tail -1 | cut -d: -f1)
+    gevl=$(grep -n 'GetEnvironmentVariableW(' "$out/env.c" | tail -1 | cut -d: -f1)
+    if [ "$addl" -eq 1 ] && [ "$nfin" -eq 1 ] && [ -n "$finl" ] && [ -n "$gevl" ] && [ "$finl" -gt "$gevl" ] &&
+       ! grep -q 'fail(OTEST_SETUP_ERROR, OTEST_PHASE_ENV, "environment", NULL' "$out/env.c" &&
+       grep -q 'r.env_names = g_env.text;' "$out/env.c"; then
+        ok 13 "every refused name is added; one result, after both passes, with the whole list"
+    else
+        bad 13 "check_environment(): unconditional add $addl, results $nfin, result after the lookups ${finl:-?} > ${gevl:-?}"
+    fi
     awk '/^wmain\(/ { on = 1 } on { print } on && /^}$/ { exit }' "$m" > "$out/wmain13.c"
     ce=$(grep -c 'check_environment()' "$out/wmain13.c")
     cel=$(grep -n 'check_environment()' "$out/wmain13.c" | head -1 | cut -d: -f1)
