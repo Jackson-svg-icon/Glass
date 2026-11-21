@@ -2326,6 +2326,7 @@ static void c_shadow_writer(void)
     model.shadow_writer = TRUE;                               /* GPU work still writes the old binding */
     model.gate_never = TRUE;                                  /* and never completes */
     model.on_delay = NULL;
+    model.watch_entry = t ? (volatile const uint64_t *)t->HardwareCpuAddress : NULL;
     {
         unsigned flushes = model.g17_flush_notes;
         uint64_t before = t ? twin_get(t, 0) : 0u;
@@ -2341,6 +2342,10 @@ static void c_shadow_writer(void)
               "work, the GPU is cut off and flushed, the new leaf is written and no leaf it removes is reachable "
               "when it returns (0x%08x, poisoned %ld, flushes +%u, leaf 0x%llx)", sm, (long)A.PagingPoisoned,
               model.g17_flush_notes - flushes, t ? (unsigned long long)twin_get(t, 0) : 0ull);
+        CHECK(model.applies_waived == 1u && model.at_apply_entry == 0u && model.at_apply_flushes > flushes,
+              "the cut-off comes before the apply: when the update starts, the entry it touches is already "
+              "invalid in the twin and the translation cache flushed (entry 0x%llx, flushes before the apply +%u)",
+              (unsigned long long)model.at_apply_entry, model.at_apply_flushes - flushes);
         CHECK(A.PagingShadowWriterWaived == 0 && A.PagingShadowWriterForced == 1,
               "the writer check is waived for that one update only, and the forced update is counted (waived %ld, "
               "forced %ld)", (long)A.PagingShadowWriterWaived, (long)A.PagingShadowWriterForced);

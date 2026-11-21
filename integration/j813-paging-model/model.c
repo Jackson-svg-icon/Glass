@@ -30,6 +30,11 @@ static struct {
      * the gate is held past its bound (the work never completes) */
     BOOLEAN shadow_writer, gate_never;
     unsigned gate_waits;
+    /* what the forced UPDATE's apply finds when it starts: the watched twin
+     * entry and the flushes so far (the cut-off must come first) */
+    volatile const uint64_t *watch_entry;
+    uint64_t at_apply_entry;
+    unsigned at_apply_flushes, applies_waived;
     unsigned local_virtual_ops, frame_ops;  /* Memory.c's local VIRTUAL path taken; frame copies and fills */
     /* the twin-reserve exhaustion journal (AgxwG17RenderJournalTwinExhausted) */
     unsigned twin_journal;
@@ -406,6 +411,11 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(PAGXW_ADAPTER Adapter, HANDL
     if (model.shadow_writer && Adapter->PagingShadowWriterWaived == 0) {
         Adapter->PagingFailureDetail = AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE;
         return STATUS_DEVICE_BUSY;
+    }
+    if (Adapter->PagingShadowWriterWaived != 0) {
+        model.applies_waived++;
+        model.at_apply_entry = model.watch_entry != NULL ? *model.watch_entry : ~0ull;
+        model.at_apply_flushes = model.g17_flush_notes;
     }
     model_leaf_tx.valid = 0u;
     for (uint32_t i = 0; i < GroupCount; i++) {
