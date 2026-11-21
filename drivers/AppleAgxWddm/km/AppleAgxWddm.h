@@ -4093,6 +4093,13 @@ typedef struct _AGXW_ADAPTER {
     LONG DisplayFlipDropReserved;
     volatile LONG64 DisplayMpo3PendingGeneration;
     AGXW_FLIP_DROP_ENTRY DisplayFlipDropQueue[AGXW_FLIP_DROP_QUEUE_COUNT];
+    /* Part 8 (the coordinator's ruling 1), appended: one exits of the
+     * paging process (hProcess NULL or system-flagged) that wrote its
+     * entries invalid and took no GPU off; and the GPU offs a COPY took
+     * because a range found no twin after such a hole (a subset of
+     * PagingGpuOffs). */
+    volatile LONG PagingSystemNotEstablished;
+    volatile LONG PagingCopyHoleGpuOffs;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4469,8 +4476,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    slots start 8-aligned at 0x5bac8);
  * -> 0x5bd50 for 178-flips' drop record and the queue of dropped flips' owed completions
  *    (appended after 178-fence at the merge: the record at 0x5bbe8, the 64-bit generation at
- *    0x5bc48, the queue at 0x5bc50). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd50u,
+ *    0x5bc48, the queue at 0x5bc50);
+ * -> 0x5bd58 for part 8's paging-process one exits and COPY hole offs (ruling 1, appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd58u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&

@@ -475,16 +475,71 @@ static void p8_initial_pte_segment_one(void)
 static void p8_system_va_one_exit(void)
 {
     NTSTATUS s;
+    unsigned journal;
 
     begin("C", "p8_system_va_one_exit");
     memset(u_page5, 0, sizeof(u_page5));
     model_add_cpu_page(u_page5, U_P5_PA);
     memset(u_ptes, 0, sizeof(u_ptes));
+    journal = model.journal;
     s = vidmm_update(0, 0x0u, 0, 4u, UINT64_C(1) << 43, NULL, NULL, u_page5, 0);
-    CHECK(NT_SUCCESS(s) && A.PagingNotEstablished[2] == 1 && model.gpu_off_calls == 1u && A.G17GpuOff == 1,
-          "a system-process UPDATE refused VA takes the one exit: success, counted by its class, and with nobody to "
-          "mark the adapter dead by the confirmed-off path (0x%08x, VA class %ld, offs %u)", s,
-          (long)A.PagingNotEstablished[2], model.gpu_off_calls);
+    /* The coordinator's ruling 1: the paging process's one exit takes no
+     * GPU off; the VIRTUAL plan decides at the point content is at stake. */
+    CHECK(NT_SUCCESS(s) && A.PagingNotEstablished[2] == 1 && A.PagingSystemNotEstablished == 1 &&
+              model.gpu_off_calls == 0u && A.G17GpuOff == 0 && A.PagingFailureLatched == 1 && model.journal > journal,
+          "a system-process UPDATE refused VA takes the one exit: success, counted by its class, latched and "
+          "journalled, and no GPU off (0x%08x, VA class %ld, paging holes %ld, offs %u)", s,
+          (long)A.PagingNotEstablished[2], (long)A.PagingSystemNotEstablished, model.gpu_off_calls);
+}
+
+/* U2b (ruling 1): the same refusal for a system-flagged process: no GPU off,
+ * and no mark (the mark refuses nothing there). */
+static void p8_system_flagged_one_exit(void)
+{
+    NTSTATUS s;
+    ULONG d = 0;
+    LONG marks;
+
+    begin("C", "p8_system_flagged_one_exit");
+    A.ProcessList = &proc;
+    two_processes();
+    procA.Flags |= AGXW_PROCESS_FLAG_SYSTEM;
+    memset(u_page5, 0, sizeof(u_page5));
+    model_add_cpu_page(u_page5, U_P5_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    marks = process_marks_of(&procA, &d);
+    s = vidmm_update(0, 0x0u, 0, 4u, UINT64_C(1) << 43, NULL, &procA, u_page5, 0);
+    CHECK(NT_SUCCESS(s) && A.PagingNotEstablished[2] == 1 && A.PagingSystemNotEstablished == 1 &&
+              model.gpu_off_calls == 0u && A.G17GpuOff == 0 && process_marks_of(&procA, &d) == marks,
+          "a system-flagged process's refused UPDATE takes the one exit with no GPU off and no mark (0x%08x, VA class "
+          "%ld, offs %u)", s, (long)A.PagingNotEstablished[2], model.gpu_off_calls);
+}
+
+/* Ruling 1's other reader: COPY walks the paging process's tables to find
+ * both page tables. After a paging-process one exit wrote a hole, a range
+ * that finds no twin leaves a client's table stale: the GPU off, there. */
+static void p8_copy_after_paging_hole(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, t = (HANDLE)0x1305;
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "p8_copy_after_paging_hole");
+    ok = c_tables(x, y, t);
+    memset(u_page8, 0, sizeof(u_page8));
+    model_add_cpu_page(u_page8, U_P8_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[0] = vidmm_update(0, 0x0u, 0, 4u, UINT64_C(1) << 43, NULL, NULL, u_page8, 0);   /* the hole */
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 4u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = U_LEAF_VA + 20u * 16384u;      /* the paging process maps nothing there */
+    s[1] = c_copy(r, 1u);
+    CHECK(ok && all_success(s, 2) && A.PagingSystemNotEstablished == 1 && A.PagingCopyRangesSkipped == 1 &&
+              model.gpu_off_calls == 1u && A.G17GpuOff == 1 && A.PagingCopyHoleGpuOffs == 1,
+          "after a paging-process hole, a COPY range that finds no twin takes the GPU off (tables %d, 0x%08x 0x%08x, "
+          "skipped %ld, offs %u)", ok, s[0], s[1], (long)A.PagingCopyRangesSkipped, model.gpu_off_calls);
 }
 
 /* U3: a client directory entry naming page 0 (detail 186). */
@@ -561,6 +616,8 @@ static void cases_178_paging(void)
     p8_virtual_legacy_chunk_failure();
     p8_initial_pte_segment_one();
     p8_system_va_one_exit();
+    p8_system_flagged_one_exit();
     p8_directory_refusal_one_exit();
+    p8_copy_after_paging_hole();
     p8_census_virtual_ops();
 }

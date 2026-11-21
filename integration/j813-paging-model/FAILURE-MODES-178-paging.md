@@ -143,3 +143,12 @@ The counters, all G17 only, read at the end of boot (PART8-REPORT.md):
 Two changes from earlier cases:
 - p8_virtual_unresolved_allocation's TRANSFER no longer takes the adapter dead. Nothing in its range is live, so by condition 1 there is nothing to leak (T5). T7 and T8 carry the off where something is live.
 - T13 replaces V7's "no frame-ownership check" on the legacy backend. The ownership check runs there too, and its outcome is the old left path.
+
+## The coordinator's ruling 1: the paging process's one exit takes no GPU off
+
+Verbatim: "For the paging process (system-flagged, or hProcess NULL) a refusal that takes the one exit should not take the GPU off. It succeeds, writes the entries invalid, counts by class, journals and latches, and stops there. Reason: since the VIRTUAL op now plans from the allocation's own ledger, a missing paging-process leaf costs nothing until content is at stake, and the plan's rows T3 to T8 decide it at that point, with the mark or the off where they belong. An unknown process keeps the off: that is our bookkeeping broken."
+
+- U2' (replaces U2's off). A system-process refusal (hProcess NULL) succeeds with no GPU off. It is counted by its class and in PagingSystemNotEstablished, latched and journalled. Case p8_system_va_one_exit. c14c's second half is the system process's PARTIAL_LIVE.
+- U2b. The same holds for a system-flagged process, which is also not marked: the mark refuses nothing there. Case p8_system_flagged_one_exit.
+- U2c. The other reader of the paging process's leaves is COPY_PAGE_TABLE_ENTRIES (AgxwCopyRangeTwinLocked). After such a hole, a COPY range that finds no twin leaves a client's table stale. The GPU off is kept for that case, counted in PagingCopyHoleGpuOffs, which is a subset of PagingGpuOffs. Case p8_copy_after_paging_hole.
+- An unknown process never reaches the one exit: AgxwUpdatePageTable refuses it first, with detail PROCESS, which is kept. Inside the exit, a process that is gone keeps the off.
