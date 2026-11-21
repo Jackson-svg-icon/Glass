@@ -3881,6 +3881,10 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayApertureRemovalState;
     volatile LONG DisplayPathLost;
     volatile LONG PagingDisplayRemovals;
+    /* The surface whose UnmapScanout failed during a removal (state 3), and
+     * its status: the unmap waiting on it failed closed. */
+    volatile LONG64 DisplayRemovalFailureSurface;
+    volatile LONG DisplayRemovalFailureStatus;
     /* Item 4, appended: the longest walk of the aperture ledger (the entries
      * in use + 2 at its longest). */
     volatile LONG ApertureLedgerLongestWalk;
@@ -5329,7 +5333,8 @@ VOID AgxwStandardBackingClearRevokedLocked(PAGXW_ADAPTER Adapter, HANDLE Allocat
  * [FirstPage, FirstPage + Pages) until the revoke ends. PASSIVE, any lock:
  * ask the flip worker to move scan-out off the range and remove the range
  * from the display's translation; the state is 0 while pending, 1 done with
- * the switch acknowledged, 2 done with the display path lost. */
+ * the switch acknowledged, 2 done with the display path lost, 3 failed (an
+ * UnmapScanout failed: nothing released, the unmap must fail closed). */
 VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER Adapter, SIZE_T FirstPage, SIZE_T Pages);
 VOID AgxwDisplayRequestApertureRemoval(PAGXW_ADAPTER Adapter);
 LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter);

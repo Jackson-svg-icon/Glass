@@ -3210,14 +3210,22 @@ LONG AgxwDisplayApertureRemovalState(PAGXW_ADAPTER Adapter)
 /* The flip worker's pass for a pending removal (it owns the surface cache and
  * the scan-out mappings). Every cached surface with an aperture reference in
  * the revoked range is removed from the display's translation: unmapped from
- * the display's DART (UnmapScanout) and its references released, which ends
- * the ledger's hold. A surface still on screen would first be switched to a
+ * the display's DART (UnmapScanout) and, only once that succeeded, its
+ * references released, which ends the ledger's hold and frees its cache
+ * slot. Our scan-out interface has no other way to remove a DART entry, so a
+ * failed UnmapScanout leaves the surface and its pages held and the removal
+ * failed (state 3): the unmap then fails closed, the surface named in
+ * DisplayRemovalFailureSurface. A surface a pending present still names is
+ * left for a later pass (the present's completion wakes the worker), so its
+ * slot cannot be reused under it; snapshot slots hold driver pages and are
+ * never in the range. A surface still on screen would first be switched to a
  * buffer the driver owns; that switch is not implemented, so removing one
- * marks the display path lost (the panel may show a wrong frame or the
- * display may fault; it touches nobody's memory). */
+ * marks the display path lost (a wrong frame or a display fault, touching
+ * nobody's memory). */
 static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
 {
     BOOLEAN lost = FALSE;
+    BOOLEAN deferred = FALSE;
     ULONG index;
 
     if (InterlockedCompareExchange(&Adapter->DisplayApertureRemovalRequested, 0, 0) == 0)
@@ -3227,8 +3235,10 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
         BOOLEAN in_range = FALSE;
         uint32_t retired = 1u;
         SIZE_T reference;
+        NTSTATUS status;
 
-        if (!surface->InUse || surface->CleanupOnly || surface->PhysicalReferences == NULL)
+        if (!surface->InUse || surface->CleanupOnly || surface->PhysicalReferences == NULL ||
+            AgxwDisplaySnapshotSlot(surface, NULL))
             continue;
         for (reference = 0u; reference < surface->PhysicalReferenceCount; reference++) {
             const AGXW_DISPLAY_PHYSICAL_REFERENCE *r = &surface->PhysicalReferences[reference];
@@ -3240,16 +3250,33 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
         }
         if (!in_range)
             continue;
+        if (InterlockedCompareExchange(&Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 &&
+            Adapter->DisplayPendingPresent.Surface == surface) {
+            deferred = TRUE; /* a later pass, once the present has drained */
+            continue;
+        }
         if (!NT_SUCCESS(Adapter->DisplayScanoutInterface.QuerySurfaceRetired(
                 Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
                 surface->Handle, &retired)) || retired == 0u)
             lost = TRUE; /* on screen, and no switch to our own buffer yet */
-        (VOID)Adapter->DisplayScanoutInterface.UnmapScanout(
+        status = Adapter->DisplayScanoutInterface.UnmapScanout(
             Adapter->DisplayScanoutInterface.InterfaceHeader.Context, surface->Handle);
+        if (!NT_SUCCESS(status)) {
+            /* Not confirmed gone from the DART: nothing is released. */
+            (VOID)InterlockedExchange64(
+                &Adapter->DisplayRemovalFailureSurface, (LONG64)(ULONG_PTR)surface->Handle);
+            (VOID)InterlockedExchange(&Adapter->DisplayRemovalFailureStatus, (LONG)status);
+            KeMemoryBarrier();
+            (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, 3);
+            (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 0);
+            return;
+        }
         AgxwDisplayReleaseSurfacePages(Adapter, surface);
     }
     if (lost)
         (VOID)InterlockedExchange(&Adapter->DisplayPathLost, 1);
+    if (deferred)
+        return; /* still requested: the worker comes back after the present */
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalState, lost ? 2 : 1);
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 0);

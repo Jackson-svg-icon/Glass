@@ -3098,8 +3098,9 @@ static NTSTATUS AgxwApertureRequestLocked(
                     now + (ULONGLONG)AGXW_PAGING_DISPLAY_REMOVAL_WAIT_MS *
                               10000u;
             }
-            if (now >= display_deadline)
-                break; /* our worker did not remove it: the refusal stands */
+            if (now >= display_deadline ||
+                AgxwDisplayApertureRemovalState(Adapter) == 3)
+                break; /* not removed, or not confirmed: the refusal stands */
             interval.QuadPart = -10000; /* 1 ms */
         }
         AgxwPagingUnlock(Adapter);
