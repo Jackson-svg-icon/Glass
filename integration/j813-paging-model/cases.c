@@ -395,9 +395,52 @@ static void c_unmap_display_holding(void)
     for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
         if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
             ledger[i].DisplayReferenceCount = 1;   /* the display holds it (scan-out, snapshot) */
-    s2 = vidmm_unmap(&dev, x, 128, 16);
-    CHECK(s1 == 0 && legal_answer(s2), "an unmap while the display holds the range is not refused "
-          "(0x%08x, detail %ld)", s2, (long)A.PagingFailureDetail);
+    {
+        uint64_t generation = 0u;
+        int stale = 0;
+
+        for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+            if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
+                generation = ledger[i].Generation;
+        s2 = vidmm_unmap(&dev, x, 128, 16);
+        CHECK(s1 == 0 && legal_answer(s2), "an unmap while the display holds the range is not refused "
+              "(0x%08x, detail %ld)", s2, (long)A.PagingFailureDetail);
+        for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+            if (ledger[i].InUse && generation != 0u && ledger[i].Generation == generation)
+                stale = 1;
+        /* Ruling 3: never cleared; the bound is one frame (no active refresh
+         * known here: one frame at 24 Hz, 42 ms). */
+        CHECK(s2 == STATUS_SUCCESS && model.time >= 420000ull && model.time <= 430000ull &&
+              model.delay_with_lock == 0u && !stale && win_pfn[128] == 0,
+              "it waits one frame outside the lock (%llu ms), then completes; no live entry keeps the held "
+              "generation, so the display's later release matches nothing", (unsigned long long)(model.time / 10000u));
+    }
+}
+
+static void c7b_clear_display_hold(void)
+{
+    if (model.delays >= 5u)
+        for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+            ledger[i].DisplayReferenceCount = 0;    /* the flip worker evicted the surface */
+}
+
+static void c_unmap_display_hold_clears(void)
+{
+    HANDLE x = (HANDLE)0x1203;
+    NTSTATUS s1, s2;
+
+    begin("C", "c7b_unmap_display_hold_clears");
+    model_add_allocation(x);
+    s1 = vidmm_map(&dev, x, 160, 16, 0, NULL);
+    for (ULONG i = 0; i < A.ApertureMappingCapacity; i++)
+        if (ledger[i].InUse && !ledger[i].Dummy && ledger[i].Allocation == x)
+            ledger[i].DisplayReferenceCount = 1;
+    model.on_delay = c7b_clear_display_hold;
+    s2 = vidmm_unmap(&dev, x, 160, 16);
+    CHECK(s1 == 0 && s2 == STATUS_SUCCESS && model.delays == 5u && A.PagingDisplayHoldForced == 0 &&
+          model.delay_with_lock == 0u,
+          "a display hold released within the frame: the unmap completes after the wait, nothing forced "
+          "(0x%08x, %u waits, forced %ld)", s2, model.delays, (long)A.PagingDisplayHoldForced);
 }
 
 /* A table twin bound to the allocationless (system page-table) mapping at
@@ -1424,6 +1467,7 @@ int main(void)
     c_ledger_full();
     c_unmap_owner_busy();
     c_unmap_display_holding();
+    c_unmap_display_hold_clears();
     c_unmap_cuts_table_page();
     c_operations_recorded();
     b_resolver();

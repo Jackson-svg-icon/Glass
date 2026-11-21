@@ -33,6 +33,7 @@ static struct {
      * and waits made with the device lock held (must stay 0) */
     ULONGLONG time;
     unsigned delays, busy_clear_after, delay_with_lock;
+    void (*on_delay)(void);                 /* a case's change while the lock is free */
     /* VidMm's CPU pages and their physical addresses (MmGetPhysicalAddress) */
     struct { uintptr_t va; uint64_t pa; } cpu_page[16];
     unsigned cpu_pages;
@@ -175,6 +176,8 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, LAR
     model.delays++;
     if (model.busy_clear_after != 0u && model.delays >= model.busy_clear_after)
         memset(model.busy, 0, sizeof(model.busy));          /* the owner clears, the lock free */
+    if (model.on_delay != NULL)
+        model.on_delay();
     return STATUS_SUCCESS;
 }
 static uint64_t model_saturate(uint64_t v, unsigned bits)
