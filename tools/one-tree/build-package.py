@@ -49,6 +49,7 @@ NO_NET = '(version 1)(allow default)(deny network-outbound (remote ip))(deny net
 GIT_HERMETIC_ENV = {'PATH': '/usr/bin:/bin', 'HOME': '/var/empty', 'GIT_CONFIG_NOSYSTEM': '1',
                     'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0',
                     'GIT_OPTIONAL_LOCKS': '0'}
+GIT_HERMETIC_ARGS = ('-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false')
 MESA_CONFIG_REFUSED = (r'^(filter\..*|core\.(hookspath|sparsecheckout|sparsecheckoutcone|fsmonitor|autocrlf|eol|'
                        r'safecrlf|worktree)|extensions\.worktreeconfig)$')
 BAN = re.compile(r'wifi|wlan|password|passwd|psk|credential|secret|wpa', re.I)
@@ -243,9 +244,8 @@ def checked_tool_pins():
 def git_hermetic(cwd, *args):
     """git for the Mesa source: no system or global config (the global one names git-lfs filters), hooks off, no
     automatic gc, no lazy fetch, under sandbox-exec denying remote IP."""
-    return subprocess.run(['/usr/bin/sandbox-exec', '-p', NO_NET, '/usr/bin/git', '-c', 'core.hooksPath=/dev/null',
-                           '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-C', str(cwd), *args],
-                          capture_output=True, text=True, env=GIT_HERMETIC_ENV)
+    return subprocess.run(['/usr/bin/sandbox-exec', '-p', NO_NET, '/usr/bin/git', *GIT_HERMETIC_ARGS, '-C', str(cwd),
+                           *args], capture_output=True, text=True, env=GIT_HERMETIC_ENV)
 
 
 def mesa_repo_check(repo, commit):

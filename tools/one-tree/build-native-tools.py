@@ -8,8 +8,8 @@ the Mesa commit it compiles, so the DLL's precompiled shaders come from its own 
   /opt/homebrew/opt/python@3.11/bin/python3.11 -I -B tools/one-tree/build-native-tools.py \
       --commit MESA_COMMIT --dest NEW_FOLDER
 
-The source is `git archive` of the commit out of the Mesa worktree named in PINS.json (the worktree is
-only read). The compilers are the ones PINS.json "native_tools" names; their versions are checked before
+The source is `git archive` of the commit from the objects of the Mesa repository named in PINS.json, by
+hermetic git (no checkout of Mesa is read). The compilers are the ones PINS.json "native_tools" names; their versions are checked before
 anything is built, so a Homebrew upgrade stops the build instead of changing the shaders. Network is
 denied (sandbox-exec) and Meson runs with --wrap-mode=nodownload. DEST/bin holds the three programs;
 DEST/TOOLS.json records the commit, the compiler versions and the programs' hashes.
@@ -26,8 +26,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PINS = json.loads((HERE / 'PINS.json').read_text())
-GIT_ENV = {'GIT_NO_LAZY_FETCH': '1', 'PATH': '/usr/bin:/bin', 'HOME': os.path.expanduser('~')}
 SANDBOX = '(version 1)(allow default)(deny network-outbound (remote ip))(deny network-inbound (remote ip))'
+# Hermetic git, as build-package.py's git_hermetic (a desk test holds these equal to its): no system or global
+# config (the global one names git-lfs filters), hooks off, no automatic gc, no lazy fetch, remote IP denied.
+GIT_HERMETIC_ENV = {'PATH': '/usr/bin:/bin', 'HOME': '/var/empty', 'GIT_CONFIG_NOSYSTEM': '1',
+                    'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0',
+                    'GIT_OPTIONAL_LOCKS': '0'}
+GIT_HERMETIC_ARGS = ('-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false')
+MESA_CONFIG_REFUSED = (r'^(filter\..*|core\.(hookspath|sparsecheckout|sparsecheckoutcone|fsmonitor|autocrlf|eol|'
+                       r'safecrlf|worktree)|extensions\.worktreeconfig)$')
 TARGETS = {'mesa_clc': 'src/compiler/clc/mesa_clc', 'vtn_bindgen2': 'src/compiler/spirv/vtn_bindgen2',
            'asahi_clc': 'src/asahi/clc/asahi_clc'}
 # The configuration of the retired toolchains/scripts/build-mesa-clc-native-j813.sh, unchanged: only the
@@ -95,6 +102,31 @@ def versions(env):
     return got
 
 
+def git_hermetic(cwd, *args, text=True):
+    return subprocess.run(['/usr/bin/sandbox-exec', '-p', SANDBOX, '/usr/bin/git', *GIT_HERMETIC_ARGS, '-C', str(cwd),
+                           *args], capture_output=True, text=text, env=GIT_HERMETIC_ENV)
+
+
+def mesa_source_tar(commit, repo=None):
+    """`git archive` of the commit from the pinned Mesa repository's objects, so no checkout of Mesa is an input of
+    any kind; refused unless the commit is there (nothing is fetched) and the repository's own config sets nothing
+    that changes what is written (a filter, line-ending conversion; the same rule as build-package.py's
+    mesa_repo_check). `repo` is for the desk tests only."""
+    repo = PINS['mesa']['repository'] if repo is None else repo
+    if not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise Stop(f'the Mesa commit {commit!r} is not a full commit id')
+    if git_hermetic(repo, 'cat-file', '-e', commit + '^{commit}').returncode:
+        raise Stop(f'the Mesa commit {commit} is not in {repo} (nothing is fetched)')
+    cfg = git_hermetic(repo, 'config', '--local', '--includes', '--get-regexp', MESA_CONFIG_REFUSED)
+    if cfg.returncode not in (0, 1) or cfg.stdout.strip():
+        raise Stop(f'the Mesa repository {repo} sets config a clean archive cannot have: '
+                   f'{(cfg.stdout or cfg.stderr).strip()[:300]}')
+    r = git_hermetic(repo, 'archive', '--format=tar', commit, text=False)
+    if r.returncode or not r.stdout:
+        raise Stop(f'git archive {commit} failed in {repo}: {r.stderr.decode(errors="replace").strip()[-300:]}')
+    return r.stdout
+
+
 def run(argv, env, cwd):
     print('+ ' + ' '.join(argv), flush=True)
     rc = subprocess.run(['/usr/bin/sandbox-exec', '-p', SANDBOX, *argv], env=env, cwd=str(cwd)).returncode
@@ -113,13 +145,11 @@ def main():
     dest.mkdir(parents=True, exist_ok=False)
     for d in ('src', 'tmp', 'bin'):
         (dest / d).mkdir()
-    mesa = PINS['mesa']['worktree']
     env = environment(dest)
     got = versions(env)
     print('native tools: ' + json.dumps(got, sort_keys=True), flush=True)
 
-    tar = subprocess.run(['/usr/bin/git', '-C', mesa, 'archive', '--format=tar', a.commit],
-                         check=True, stdout=subprocess.PIPE, env=GIT_ENV).stdout
+    tar = mesa_source_tar(a.commit)
     subprocess.run(['/usr/bin/tar', '-xf', '-', '-C', str(dest / 'src')], input=tar, check=True)
     meson = f"{PINS['toolchains']}/mesa-venv/bin/meson"
     run([meson, 'setup', str(dest / 'build'), str(dest / 'src'), *MESON_OPTIONS], env, dest)
@@ -132,7 +162,7 @@ def main():
         shutil.copy2(dest / 'build' / rel, dest / 'bin' / name)
         programs[name] = fsha(dest / 'bin' / name)
     links = out_of(['/usr/bin/otool', '-L', str(dest / 'bin/mesa_clc')], env).splitlines()[1:]
-    record = {'schema': 'j813-native-tools-v1', 'mesa_commit': a.commit, 'mesa_worktree': mesa,
+    record = {'schema': 'j813-native-tools-v1', 'mesa_commit': a.commit, 'mesa_repository': PINS['mesa']['repository'],
               'meson_options': MESON_OPTIONS, 'versions': got, 'programs': programs,
               'mesa_clc_links': [l.strip().split(' (')[0] for l in links],
               'libclc': PINS['native_tools']['libclc']}
