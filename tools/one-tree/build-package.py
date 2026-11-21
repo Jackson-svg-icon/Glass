@@ -5,7 +5,10 @@ From one clean commit of this tree and the commits pinned in tools/one-tree/PINS
   AppleAgxWddm.sys        drivers/AppleAgxWddm/build-macos.sh, under env -i, then signed with the cleared release tool
   AuroraD3D11Triton.dll   umd/build-macos.sh
   dxvk_d3d11/dxgi.dll     gpu/dxvk-port/build-d3d11-windows.sh (must equal the pinned pair)
-  vulkan_asahi.dll        gpu/honeykrisp-port/build-windows.sh from the pinned Mesa commit, network denied
+  vulkan_asahi.dll        gpu/honeykrisp-port/build-windows.sh from the pinned Mesa commit, network denied;
+                          its libagx/libpoly set is generated in that build by mesa_clc, vtn_bindgen2 and
+                          asahi_clc built for this Mac from the same commit (tools/one-tree/
+                          build-native-tools.py), recorded in OUT/generated and the manifest
   aurora-offscreen-test.exe  tools/one-tree/offscreen-test (step 3; built when its source exists)
 renders the INF from drivers/AppleAgxWddm/AppleAgxWddmJ813Unified.inx, stamps ONE version (read from
 core/agxw_agreement.h) into the INF and checks it in every binary, and writes OUT/package/ with
@@ -177,6 +180,52 @@ def sign_kernel(unsigned_path, signed_path, epoch, version, record_dir):
                              'relocated': sorted(set(relocated))}}
 
 
+GENERATED = ['src/asahi/libagx/libagx.spv', 'src/asahi/libagx/libagx.h', 'src/asahi/libagx/libagx.cpp',
+             'src/asahi/lib/libagx_shaders.h', 'src/asahi/lib/libagx_shaders.c',
+             'src/poly/cl/libpoly.spv', 'src/poly/cl/libpoly.h', 'src/poly/cl/libpoly.cpp']
+GENERATORS = {'src/asahi/libagx/libagx.spv': 'mesa_clc', 'src/asahi/libagx/libagx.h': 'vtn_bindgen2',
+              'src/asahi/lib/libagx_shaders.h': 'asahi_clc', 'src/poly/cl/libpoly.spv': 'mesa_clc',
+              'src/poly/cl/libpoly.h': 'vtn_bindgen2'}
+
+
+def record_generated(build, native, dest, native_record, src, mp, logs):
+    """The libagx/libpoly set the Windows build generated: OUT/generated (files/, INPUTS, SHA256SUMS, as a
+    pinned set for gpu/honeykrisp-port/pinned-generated-replay.py) and its manifest entry. Each output's
+    command in build.ninja must run the native tool built from the pinned commit."""
+    ninja = PINS['native_tools']['ninja']
+    for rel, tool in GENERATORS.items():
+        cmd = subprocess.run([ninja, '-C', str(build), '-t', 'commands', '-s', rel], check=True,
+                             capture_output=True, text=True).stdout.strip().splitlines()[-1]
+        if cmd.split()[0] != str(native / 'bin' / tool):
+            raise Stop(f'{rel} was not made by {native}/bin/{tool}: {cmd[:200]}')
+    for rel in GENERATED:
+        (dest / 'files' / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(build / rel, dest / 'files' / rel)
+    r = subprocess.run([PINS['tools']['python311'], '-I', str(src / 'gpu/honeykrisp-port/pinned-generated-replay.py'),
+                        '--record-inputs', str(build), 'src/asahi/libagx/libagx.spv', 'src/poly/cl/libpoly.spv'],
+                       capture_output=True, text=True, env={'PATH': '/usr/bin:/bin', 'NINJA': ninja})
+    if r.returncode:
+        raise Stop(f'recording the generated set\'s inputs failed: {r.stderr}')
+    (dest / 'INPUTS').write_text(r.stdout)
+    files = {rel: fsha(dest / 'files' / rel) for rel in GENERATED}
+    sums = ''.join(f'{h}  {rel}\n' for rel, h in files.items()) + f"{fsha(dest / 'INPUTS')}  INPUTS\n"
+    (dest / 'SHA256SUMS').write_text(sums)
+    (dest / 'TOOLS.json').write_text(json.dumps(native_record, indent=1, sort_keys=True) + '\n')
+    (logs / 'generated-inputs.txt').write_text(r.stdout)
+    roots = {}
+    for line in r.stdout.splitlines():
+        roots[line.split('  ')[2]] = roots.get(line.split('  ')[2], 0) + 1
+    nt = PINS['native_tools']
+    return {'how': 'generated in the Windows build by mesa_clc, vtn_bindgen2 and asahi_clc built for this Mac '
+                   'from the pinned Mesa commit (tools/one-tree/build-native-tools.py); OUT/generated holds the '
+                   'set as a pinned set (SHA256SUMS, INPUTS, files/)',
+            'mesa_commit': mp['commit'], 'sha256sums': sha(sums.encode()), 'files': files,
+            'inputs': {'sha256': fsha(dest / 'INPUTS'), 'recorded': roots},
+            'native_tools': {'versions': native_record['versions'], 'programs': native_record['programs'],
+                             'libclc': nt['libclc'], 'llvmspirvlib_release': nt['llvmspirvlib_release']},
+            'reference_toolchain': nt['reference']}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--out', type=Path, required=True, help='a new folder for this run')
@@ -204,9 +253,6 @@ def main():
     dp = PINS['dxvk']
     if git('rev-parse', 'HEAD', cwd=dp['source']) != dp['commit'] or git('status', '--porcelain', cwd=dp['source']):
         raise Stop(f"the DXVK source is not clean at {dp['commit']}")
-    lp = PINS['libagx_pinned_generated']
-    if fsha(Path(lp['path']) / 'SHA256SUMS') != lp['sha256']:
-        raise Stop('the pinned libagx set differs from its pin')
     tools_before = tool_pins()
 
     work = Path(PINS['work_dir'])
@@ -262,11 +308,21 @@ def main():
     builds['umd'] = run('umd', ['/bin/zsh', str(src / 'umd/build-macos.sh')], uenv, src, logs)
     umd_out = work / 'umd/aurora-umd'
 
-    # The Vulkan driver from the pinned Mesa commit, against this tree's contract and agreement.
+    # mesa_clc, vtn_bindgen2 and asahi_clc for this Mac, from the pinned Mesa commit.
+    native = work / 'native-tools'
+    builds['native_tools'] = run('native-tools', [T['python311'], '-I', '-B',
+                                                  str(src / 'tools/one-tree/build-native-tools.py'),
+                                                  '--commit', mp['commit'], '--dest', str(native)],
+                                 {'PATH': sysp, 'HOME': os.path.expanduser('~'), 'LANG': 'en_US.UTF-8',
+                                  'GIT_NO_LAZY_FETCH': '1'}, work, logs)
+    native_record = json.loads((native / 'TOOLS.json').read_text())
+
+    # The Vulkan driver from the pinned Mesa commit, against this tree's contract and agreement; the
+    # Windows build generates libagx/libpoly with the native tools above.
     menv = dict(base, PATH=f"{toolsdir}:{Path(T['mesa_python']).parent}:/opt/homebrew/bin:{sysp}",
                 TMPDIR=str(work / 'tmp-mesa'), TOOLCHAINS=PINS['toolchains'], MESA_SOURCE=mp['worktree'],
-                BUILD_ROOT=str(work / 'mesa'), HONEYKRISP_WINSYS='d3dkmt',
-                HONEYKRISP_PINNED_GENERATED=lp['path'], HONEYKRISP_PINNED_GENERATED_SHA256=lp['sha256'],
+                BUILD_ROOT=str(work / 'mesa'), HONEYKRISP_WINSYS='d3dkmt', GIT_NO_LAZY_FETCH='1',
+                MESA_CLC_NATIVE=str(native), GLSLANG_VALIDATOR=PINS['native_tools']['glslang'],
                 MESON_PACKAGE_CACHE_DIR=str(Path(PINS['toolchains']) / 'meson-packagecache'),
                 LLVM_READOBJ=str(Path(PINS['toolchains']) / 'llvm-mingw/bin/llvm-readobj'),
                 LLVM_OBJDUMP=str(Path(PINS['toolchains']) / 'llvm-mingw/bin/llvm-objdump'),
@@ -279,7 +335,16 @@ def main():
     builds['mesa'] = run('mesa', ['/usr/bin/sandbox-exec', '-p', sandbox, '/bin/zsh', '-f',
                                   str(src / 'gpu/honeykrisp-port/build-windows.sh'), 'arm64', 'd3dkmt'],
                          menv, work, logs)
-    mesa_out = work / 'mesa/honeykrisp-d3dkmt-windows-pinned-generated/arm64'
+    mesa_out = work / 'mesa/honeykrisp-d3dkmt-windows/arm64'
+    generated = record_generated(work / 'mesa/honeykrisp-mesa-d3dkmt-arm64', native, out / 'generated',
+                                 native_record, src, mp, logs)
+    builds['libagx_desk_check'] = run('libagx-desk-check', [
+        T['python311'], '-I', '-B', str(src / 'tools/one-tree/check-libagx-set.py'), '--mesa', mp['worktree'],
+        '--commit', mp['commit'], '--generated', str(out / 'generated'),
+        '--record', str(out / 'generated/DESK-CHECK.json')],
+        {'PATH': sysp, 'HOME': os.path.expanduser('~'), 'GIT_NO_LAZY_FETCH': '1'}, work, logs)
+    desk = json.loads((out / 'generated/DESK-CHECK.json').read_text())
+    generated['desk_check'] = {k: desk[k] for k in ('verdict', 'entry_points', 'g18g_tessellation')}
 
     # Step 3's off-screen test program, when its source is in this commit.
     test_src = src / 'tools/one-tree/offscreen-test/build.sh'
@@ -344,8 +409,8 @@ def main():
         'source': {'repository': 'AuroraSilicon', 'branch': git('rev-parse', '--abbrev-ref', 'HEAD'),
                    'commit': commit, 'source_date_epoch': epoch, 'trees': trees},
         'pins': {'mesa': {k: mp[k] for k in ('repository', 'branch', 'commit')},
-                 'dxvk': {'commit': dp['commit'], 'expect': dp['expect']},
-                 'libagx_pinned_generated': lp['sha256']},
+                 'dxvk': {'commit': dp['commit'], 'expect': dp['expect']}},
+        'libagx_generated': generated,
         'version_marker': marker,
         'pe_timestamps': stamps,
         'kernel': {'unsigned_sha256': sha(kdata), 'unsigned_length': len(kdata), **signing},

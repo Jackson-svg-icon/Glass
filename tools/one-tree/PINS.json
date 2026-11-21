@@ -4,9 +4,9 @@
  "work_dir": "/Volumes/Untitled/aurora-silicon/j813/j813-u1-work-20261119/one-tree/work",
  "mesa": {
   "repository": "/Volumes/Untitled/aurora-silicon/j813/mesa-aurora",
-  "worktree": "/Volumes/Untitled/aurora-silicon/j813/j813-worktrees/j813-one-tree-mesa",
-  "branch": "codex/j813-one-tree-mesa",
-  "commit": "8c584ae896e30cd7eaf00f100203de46e832e270"
+  "worktree": "/Volumes/Untitled/aurora-silicon/j813/j813-worktrees/j813-one-tree-mesa-public",
+  "branch": "codex/j813-one-tree-mesa-public",
+  "commit": "ebfe71e4617165995738b09719e2172923b02c74"
  },
  "dxvk": {
   "source": "/Volumes/Untitled/aurora-silicon/j813/toolchains/downloads/dxvk",
@@ -16,9 +16,31 @@
    "dxvk_dxgi.dll": "884b87ef71fbff085e9920565f3a57906f4643f1fc64cfe3929db15221f428aa"
   }
  },
- "libagx_pinned_generated": {
-  "path": "/Volumes/Untitled/aurora-silicon/j813/hk-build/libagx-pin-694afb7",
-  "sha256": "d904ab21a32efede0b7ddd65571a86e16f74af16577dc273585845e4362b342f"
+ "native_tools": {
+  "note": "tools/one-tree/build-native-tools.py builds mesa_clc, vtn_bindgen2 and asahi_clc from the pinned Mesa commit with these compilers (versions checked before and after); the Windows build then generates libagx/libpoly with them. LLVM 21 (the retired pin's) is not installed here and no SPIR-V translator for LLVM 22 is; LLVM 23 with the locally built translator 23.1.3 is used.",
+  "llvm": "/opt/homebrew/opt/llvm",
+  "llvm_version": "23.1.6",
+  "llvmspirvlib": "/Volumes/Untitled/aurora-silicon/j813/toolchains/spirv-llvm-translator-23.1.3",
+  "llvmspirvlib_version": "23.1.0.0",
+  "llvmspirvlib_release": "SPIRV-LLVM-Translator 23.1.3 (built locally, static libLLVMSPIRVLib.a)",
+  "spirv_tools_pkgconfig": "/opt/homebrew/opt/spirv-tools/lib/pkgconfig",
+  "spirv_tools_version": "2026.4.1",
+  "glslang": "/Volumes/Untitled/aurora-silicon/j813/toolchains/glslang-native/bin/glslangValidator",
+  "glslang_version": "16.6.0",
+  "ninja": "/opt/homebrew/bin/ninja",
+  "libclc": "not used: Mesa looks libclc up only for rusticl and microsoft-clc (meson.build dep_clc), so mesa_clc does not link it here or on the retired pin's Linux builder; none is installed here",
+  "reference": {
+   "what": "the retired pinned set (its tools.txt), generated on Linux from Mesa 694afb7fdb9; kept on disk, not read by the build",
+   "path": "/Volumes/Untitled/aurora-silicon/j813/hk-build/libagx-pin-694afb7",
+   "sha256sums": "d904ab21a32efede0b7ddd65571a86e16f74af16577dc273585845e4362b342f",
+   "builder": "lima-j873-builder, Linux 7.0.0-42-generic aarch64",
+   "llvm": "21.1.8",
+   "clang": "Ubuntu clang version 21.1.8 (6ubuntu1)",
+   "llvmspirvlib": "21.1.5 (libllvmspirvlib-21-dev; pkg-config 21.1.0.0)",
+   "libclc": "21.1.8 (libclc-21-dev; pkg-config 0.2.0), installed but not linked by mesa_clc",
+   "spirv_tools": "2026.1.1",
+   "glslang": "/usr/bin/glslangValidator (Ubuntu)"
+  }
  },
  "toolchains": "/Volumes/Untitled/aurora-silicon/j813/toolchains",
  "asahi_workspace": "/Volumes/Untitled/aurora-silicon/common/asahi-workspace",
@@ -37,7 +59,17 @@
   "mesa_python": "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
   "osslsigncode": "/opt/homebrew/bin/osslsigncode",
   "mingw_clang": "/Volumes/Untitled/aurora-silicon/j813/toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang",
-  "pkg_config": "/opt/homebrew/bin/pkg-config"
+  "pkg_config": "/opt/homebrew/bin/pkg-config",
+  "native_clang": "/opt/homebrew/opt/llvm/bin/clang",
+  "llvm_config": "/opt/homebrew/opt/llvm/bin/llvm-config",
+  "libllvm": "/opt/homebrew/opt/llvm/lib/libLLVM.dylib",
+  "libclang_cpp": "/opt/homebrew/opt/llvm/lib/libclang-cpp.dylib",
+  "llvmspirvlib": "/Volumes/Untitled/aurora-silicon/j813/toolchains/spirv-llvm-translator-23.1.3/lib/libLLVMSPIRVLib.a",
+  "libspirv_tools": "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib",
+  "libspirv_tools_opt": "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools-opt.dylib",
+  "libspirv_tools_link": "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools-link.dylib",
+  "glslang": "/Volumes/Untitled/aurora-silicon/j813/toolchains/glslang-native/bin/glslangValidator",
+  "ninja": "/opt/homebrew/bin/ninja"
  },
  "relocate": {
   "/Volumes/Untitled/aurora-silicon/asahi-workspace": "/Volumes/Untitled/aurora-silicon/common/asahi-workspace"
