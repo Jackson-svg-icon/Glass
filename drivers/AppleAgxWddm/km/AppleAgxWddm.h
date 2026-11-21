@@ -5904,6 +5904,12 @@ BOOLEAN AgxwRootWithoutTwinLocked(
     _In_opt_ HANDLE OwnerProcess,
     ULONG Operation,
     _Out_ uint64_t *PhysicalAddress);
+/* Part 8 (point 2(a)): the stamp of the allocation Allocation names, its
+ * CreateGeneration (64-bit, taken at CreateAllocation, never reused, never
+ * 0); 0 for a handle that names no live allocation (Memory.c). */
+uint64_t AgxwAllocationStampLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE Allocation);
 /* DeviceLock must be held. Part 8, for SetRootPageTable (178-setroot, the
  * coordinator's ruling on open point 3: a smaller NumEntries is honoured).
  * Root entries FirstEntry to the root's last (agxw_page_table_entry_count(2))

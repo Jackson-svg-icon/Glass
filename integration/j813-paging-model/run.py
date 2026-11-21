@@ -91,7 +91,7 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       # Part 8: C1 (a twin that changes hands is zeroed; the system lookup).
                       'AgxwTwinZeroForNewUseLocked', 'AgxwFindSystemTwinByCanonicalLocked',
                       # Part 8: (a) and (b), the VIRTUAL ops' one exit.
-                      'AgxwApertureFramesMarkOwnedLocked', 'AgxwApertureFramesMarkMappersLocked', 'AgxwAllocationContentOwnerLocked',
+                      'AgxwMappingIsAllocationLocked', 'AgxwApertureFramesMarkOwnedLocked', 'AgxwApertureFramesMarkMappersLocked', 'AgxwAllocationContentOwnerLocked',
                       'AgxwVirtualOpPageLocked', 'AgxwVirtualOpPieceLocked', 'AgxwVirtualOpPagePiecesLocked', 'AgxwVirtualOpPageMappersLocked',
                       # Part 8: the SetRoot helper.
                       'AgxwRootTwinInvalidateFromLocked']

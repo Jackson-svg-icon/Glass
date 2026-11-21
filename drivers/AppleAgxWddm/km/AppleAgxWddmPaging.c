@@ -2872,6 +2872,23 @@ NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Ha
 
 /* The aperture ledger as core/agxw_paging.c's map plan reads and changes it
  * (FAILURE-MODES-aperture-map.md). DeviceLock is held throughout. */
+/* Part 8 (point 2(a)): a ledger entry is Allocation's only when its stamp,
+ * recorded at MAP from the allocation's CreateGeneration, is Stamp, the
+ * stamp of the allocation Allocation names now. The handle alone never
+ * matches again: a recycled address gives a new allocation an old handle.
+ * A stamp of 0 (no allocation) matches nothing. A handle that matches with
+ * another stamp, a destroyed allocation's entry, is counted. */
+static BOOLEAN AgxwMappingIsAllocationLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping, HANDLE Allocation, uint64_t Stamp)
+{
+    if (Allocation == NULL || Mapping->Allocation != Allocation)
+        return FALSE;
+    if (Stamp != 0u && Mapping->AllocationStamp == Stamp)
+        return TRUE;
+    (VOID)InterlockedIncrement(&Adapter->PagingLedgerStampMismatches);
+    return FALSE;
+}
+
 static void AgxwApertureLedgerRead(void *Context, uint32_t Index,
                                    struct agxw_aperture_entry *Out)
 {
@@ -3105,7 +3122,12 @@ static NTSTATUS AgxwMapApertureSegment(
         if (overlap->OffsetInPages == offset &&
             overlap->NumberOfPages == pages &&
             overlap->Device == Args->MapApertureSegment.hDevice &&
-            overlap->Allocation == Args->MapApertureSegment.hAllocation &&
+            /* Point 2(a): the same allocation, not only the same handle. */
+            (Args->MapApertureSegment.hAllocation == NULL
+                 ? overlap->Allocation == NULL
+                 : AgxwMappingIsAllocationLocked(
+                       Adapter, overlap, Args->MapApertureSegment.hAllocation,
+                       AgxwAllocationStampLocked(Adapter, Args->MapApertureSegment.hAllocation))) &&
             overlap->MapFlags == Args->MapApertureSegment.Flags.Value &&
             AgxwApertureSnapshotMatchesLocked(
                 Adapter, offset, pages,
@@ -3183,6 +3205,7 @@ static NTSTATUS AgxwMapApertureSegment(
     overlap->Generation = Adapter->ApertureMappingGeneration;
     overlap->Device = Args->MapApertureSegment.hDevice;
     overlap->Allocation = Args->MapApertureSegment.hAllocation;
+    overlap->AllocationStamp = AgxwAllocationStampLocked(Adapter, Args->MapApertureSegment.hAllocation);
     overlap->MapFlags = Args->MapApertureSegment.Flags.Value;
     overlap->InUse = TRUE;
     AgxwApertureSnapshotMapLocked(
@@ -6516,6 +6539,7 @@ typedef enum _AGXW_VIRTUAL_PAGE {
 typedef struct _AGXW_VIRTUAL_OP {
     PAGXW_ADAPTER Adapter;
     HANDLE Allocation;
+    uint64_t Stamp;         /* the allocation's stamp now (point 2(a)) */
     BOOLEAN Transfer;
     BOOLEAN Resolved;       /* the allocation's paging plan */
     BOOLEAN Rooted;         /* the paging process's published root */
@@ -6589,7 +6613,8 @@ static BOOLEAN AgxwVirtualOpPieceLocked(
         uint64_t physical;
         uint64_t frame;
 
-        if (!mapping->InUse || mapping->Dummy || mapping->Allocation != Op->Allocation ||
+        if (!mapping->InUse || mapping->Dummy ||
+            !AgxwMappingIsAllocationLocked(adapter, mapping, Op->Allocation, Op->Stamp) ||
             Piece < (uint64_t)mapping->AllocationPageOffset ||
             Piece - (uint64_t)mapping->AllocationPageOffset >= (uint64_t)mapping->NumberOfPages)
             continue;
@@ -6649,7 +6674,7 @@ static VOID AgxwVirtualOpPagePiecesLocked(
  * allocation itself maps now: every page of its live, non-dummy ledger
  * entries. DeviceLock held. */
 static VOID AgxwApertureFramesMarkOwnedLocked(
-    PAGXW_ADAPTER Adapter, uint64_t *Frames, ULONG Count, HANDLE Allocation)
+    PAGXW_ADAPTER Adapter, uint64_t *Frames, ULONG Count, HANDLE Allocation, uint64_t Stamp)
 {
     ULONG index;
 
@@ -6657,7 +6682,8 @@ static VOID AgxwApertureFramesMarkOwnedLocked(
         PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
         SIZE_T page;
 
-        if (!mapping->InUse || mapping->Dummy || mapping->Allocation != Allocation ||
+        if (!mapping->InUse || mapping->Dummy ||
+            !AgxwMappingIsAllocationLocked(Adapter, mapping, Allocation, Stamp) ||
             mapping->OffsetInPages > Adapter->AperturePageCount ||
             mapping->NumberOfPages > Adapter->AperturePageCount - mapping->OffsetInPages)
             continue;
@@ -6680,7 +6706,7 @@ static VOID AgxwApertureFramesMarkOwnedLocked(
  * of a different allocation), and which an allocationless mapping does.
  * For the count of T6's premise only. DeviceLock held. */
 static VOID AgxwApertureFramesMarkMappersLocked(
-    PAGXW_ADAPTER Adapter, uint64_t *Frames, ULONG Count, HANDLE Allocation)
+    PAGXW_ADAPTER Adapter, uint64_t *Frames, ULONG Count, HANDLE Allocation, uint64_t Stamp)
 {
     ULONG index;
 
@@ -6688,7 +6714,10 @@ static VOID AgxwApertureFramesMarkMappersLocked(
         PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
         SIZE_T page;
 
-        if (!mapping->InUse || mapping->Dummy || mapping->Allocation == Allocation ||
+        /* A destroyed allocation's entry with the same handle is another
+         * allocation's (point 2(a)). */
+        if (!mapping->InUse || mapping->Dummy ||
+            AgxwMappingIsAllocationLocked(Adapter, mapping, Allocation, Stamp) ||
             mapping->OffsetInPages > Adapter->AperturePageCount ||
             mapping->NumberOfPages > Adapter->AperturePageCount - mapping->OffsetInPages)
             continue;
@@ -6711,13 +6740,15 @@ static VOID AgxwApertureFramesMarkMappersLocked(
  * process, from a live ledger entry of it; NULL when none names one. */
 static HANDLE AgxwAllocationContentOwnerLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {
+    const uint64_t stamp = AgxwAllocationStampLocked(Adapter, Allocation);
     ULONG index;
 
     for (index = 0u; Allocation != NULL && index < Adapter->ApertureMappingCount; index++) {
         PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
         PAGXW_DEVICE device = (PAGXW_DEVICE)mapping->Device;
 
-        if (mapping->InUse && !mapping->Dummy && mapping->Allocation == Allocation && device != NULL &&
+        if (mapping->InUse && !mapping->Dummy &&
+            AgxwMappingIsAllocationLocked(Adapter, mapping, Allocation, stamp) && device != NULL &&
             device->Magic == AGXW_DEVICE_MAGIC && device->Adapter == Adapter && device->KmdProcess != NULL)
             return device->KmdProcess;
     }
@@ -6793,6 +6824,7 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
     RtlZeroMemory(&op, sizeof(op));
     op.Adapter = Adapter;
     op.Allocation = Allocation;
+    op.Stamp = AgxwAllocationStampLocked(Adapter, Allocation);
     op.Transfer = SourceVa != 0u ? TRUE : FALSE;
     op.Offset = Offset;
     op.Size = Size;
@@ -6843,8 +6875,8 @@ static NTSTATUS AgxwVirtualApertureOpLocked(
         return STATUS_INVALID_ADDRESS;
     op.FrameCount = AgxwFramesSortUnique(op.Frames, count);
     AgxwApertureFramesMarkLocked(Adapter, op.Frames, op.FrameCount);
-    AgxwApertureFramesMarkOwnedLocked(Adapter, op.Frames, op.FrameCount, Allocation);
-    AgxwApertureFramesMarkMappersLocked(Adapter, op.Frames, op.FrameCount, Allocation);
+    AgxwApertureFramesMarkOwnedLocked(Adapter, op.Frames, op.FrameCount, Allocation, op.Stamp);
+    AgxwApertureFramesMarkMappersLocked(Adapter, op.Frames, op.FrameCount, Allocation, op.Stamp);
 
     /* Phase 1c, the plan: an established page needs nothing more (a
      * transfer's source frame is marked for the order check); every other

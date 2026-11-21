@@ -397,6 +397,32 @@ static AGXW_ALLOCATION *AgxwAllocationFromDriverHandle(
     return NULL;
 }
 
+/* Part 8 (point 2(a)): the allocation a ledger entry names, only while it is
+ * the allocation the entry was made for: the handle resolves and the stamp
+ * recorded at MAP is that allocation's CreateGeneration. The handle alone
+ * never matches again (a recycled address gives a new allocation an old
+ * handle). DeviceLock held. */
+static AGXW_ALLOCATION *AgxwAllocationOfMapping(
+    const AGXW_APERTURE_MAPPING *Mapping, PAGXW_ADAPTER Adapter)
+{
+    AGXW_ALLOCATION *allocation =
+        AgxwAllocationFromDriverHandle(Mapping->Allocation, Adapter);
+
+    if (allocation == NULL || Mapping->AllocationStamp == 0u ||
+        Mapping->AllocationStamp != allocation->CreateGeneration)
+        return NULL;
+    return allocation;
+}
+
+_Use_decl_annotations_
+uint64_t AgxwAllocationStampLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
+{
+    const AGXW_ALLOCATION *allocation =
+        Allocation != NULL ? AgxwAllocationFromDriverHandle(Allocation, Adapter) : NULL;
+
+    return allocation != NULL ? allocation->CreateGeneration : 0u;
+}
+
 static PAGXW_KERNEL_ALLOCATION AgxwMemoryShadowBackingAt(
     AGXW_ALLOCATION *Allocation, SIZE_T PageIndex)
 {
@@ -3721,8 +3747,7 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
         /* The callback MDL is borrowed from VidMm and is not a durable
          * completion-time object. Compare canonical allocation identity
          * and the PFN snapshot captured by MAP_APERTURE_SEGMENT instead. */
-        mapped_allocation = AgxwAllocationFromDriverHandle(
-            mapping->Allocation, (PAGXW_ADAPTER)Adapter);
+        mapped_allocation = AgxwAllocationOfMapping(mapping, (PAGXW_ADAPTER)Adapter);
         if (mapped_allocation != Allocation)
             continue;
         for (aperture_page = mapping->OffsetInPages;
@@ -8453,8 +8478,7 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
             if (relative >= mapping->NumberOfPages) {
                 continue;
             }
-            mapped_allocation = AgxwAllocationFromDriverHandle(
-                mapping->Allocation, Adapter);
+            mapped_allocation = AgxwAllocationOfMapping(mapping, Adapter);
             if (mapped_allocation != allocation) {
                 AgxwDisplayCompatibilityCopyTrace(
                     Adapter,
@@ -8606,8 +8630,7 @@ static NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
             mapping->NumberOfPages >
                 Adapter->AperturePageCount - mapping->OffsetInPages)
             continue;
-        mapped_allocation = AgxwAllocationFromDriverHandle(
-            mapping->Allocation, Adapter);
+        mapped_allocation = AgxwAllocationOfMapping(mapping, Adapter);
         if (mapped_allocation != Allocation)
             continue;
         if (Diag != NULL) {
@@ -8657,8 +8680,7 @@ static NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
         if (!mapping->InUse || mapping->Dummy || mapping->Generation == 0u ||
             mapping->NumberOfPages == 0u)
             continue;
-        mapped_allocation = AgxwAllocationFromDriverHandle(
-            mapping->Allocation, Adapter);
+        mapped_allocation = AgxwAllocationOfMapping(mapping, Adapter);
         if (mapped_allocation != Allocation)
             continue;
         if (mapping->AllocationPageOffset > allocation_pages ||
@@ -9282,8 +9304,7 @@ static NTSTATUS AgxwCddAllocationReadyAtOffsetLocked(
             mapping->OffsetInPages != first_page ||
             mapping->NumberOfPages != allocation_pages)
             continue;
-        mapped_allocation = AgxwAllocationFromDriverHandle(
-            mapping->Allocation, Adapter);
+        mapped_allocation = AgxwAllocationOfMapping(mapping, Adapter);
         if (mapped_allocation != Allocation)
             continue;
         if (found) {
@@ -14859,8 +14880,7 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
                 NTASI_AGX_BO_SHADOW_MAX_SUBPAGES >
                     mapping->NumberOfPages - relative)
                 continue;
-            mapped_allocation = AgxwAllocationFromDriverHandle(
-                mapping->Allocation, Adapter);
+            mapped_allocation = AgxwAllocationOfMapping(mapping, Adapter);
             if (mapped_allocation != allocation)
                 continue;
             if (found_mapping != NULL)
