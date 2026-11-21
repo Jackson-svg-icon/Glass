@@ -4120,6 +4120,13 @@ typedef struct _AGXW_ADAPTER {
      * allocation, and their pages, each unmapped by the UNMAP path. */
     volatile LONG PagingDestroyedMappedEntries;
     volatile LONG PagingDestroyedMappedPages;
+    /* Part 8 (the coordinator's point 1), appended: G17 VIRTUAL ops whose
+     * range runs past the allocation's size, whose addresses are out of the
+     * allocation offset's 16 KiB phase (their leaves not used), and whose
+     * transfer chunk would write what another reads (zero-and-mark). */
+    volatile LONG PagingVirtualPastAllocation;
+    volatile LONG PagingVirtualPhaseMismatch;
+    volatile LONG PagingVirtualOverlapZeroMarked;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4500,8 +4507,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bd58 for part 8's paging-process one exits and COPY hole offs (ruling 1, appended);
  * -> 0x5bd70 for part 8's not-owned split (ruling 2, appended);
  * -> 0x5bd78 for part 8's ledger stamp mismatches (point 2(a), appended);
- * -> 0x5bd80 for part 8's destroyed-while-mapped counts (point 2(b), appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd80u,
+ * -> 0x5bd80 for part 8's destroyed-while-mapped counts (point 2(b), appended);
+ * -> 0x5bd90 for part 8's converted VIRTUAL refusals (point 1, appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd90u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&

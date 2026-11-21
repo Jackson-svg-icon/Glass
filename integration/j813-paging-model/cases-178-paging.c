@@ -387,7 +387,8 @@ static void p8_virtual_malformed_refused(void)
     begin("C", "p8_virtual_malformed_refused");
     ok = v_tables(x, y);
     v_bytes(x, y);
-    s[0] = v_fill(y, 8u, 16u, 0x5a5a5a5au, U_LEAF_VA + 16384u);   /* the in-page offsets differ */
+    /* Point 1 (T11a): what stays refused, on both backends. */
+    s[0] = v_fill(y, UINT64_MAX - 100u, 16384u, 0x5a5a5a5au, U_LEAF_VA + 16384u);   /* the range overflows */
     s[1] = v_fill(y, 0, 16384u, 0x5a5a5a5au, 0);                  /* no destination */
     /* BuildPagingBuffer's boundary returns ALLOCATION_BUSY for every kept
      * failure; the internal status is the record's. */
@@ -396,6 +397,88 @@ static void p8_virtual_malformed_refused(void)
               v_untouched(v_frame((uintptr_t)y, 0), 0, 16384),
           "a malformed request is refused before any byte (tables %d, 0x%08x 0x%08x, internal 0x%08lx)", ok, s[0], s[1],
           (unsigned long)A.PagingFailureStatus);
+}
+
+/* Point 1 (T11b): a range past the allocation's size is not refused on G17;
+ * the pieces past its ledger entries are simply not live. The allocation is
+ * 32 KiB; the FILL covers its second group and 16 KiB past it. */
+static void p8_virtual_range_past_allocation(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    NTSTATUS s;
+    int ok;
+
+    begin("C", "p8_virtual_range_past_allocation");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    model.plan_size = 32768u;
+    s = v_fill(y, 16384u, 32768u, 0x5a5a5a5au, U_LEAF_VA + 32768u);
+    CHECK(ok && NT_SUCCESS(s) && p8_all(v_frame((uintptr_t)y, 4), 0x5au) && v_untouched(v_frame((uintptr_t)y, 0), 0, 16384) &&
+              A.PagingVirtualPastAllocation == 1 && model.gpu_off_calls == 0u,
+          "a FILL past the allocation's size is done on its live part, never refused (tables %d, 0x%08x, past %ld)",
+          ok, s, (long)A.PagingVirtualPastAllocation);
+}
+
+/* Point 1 (T11c): addresses out of the allocation offset's 16 KiB phase: the
+ * leaves are not used for the op, and the plan works from the backing. A
+ * FILL of Y's bytes 8-23 named at a VA whose in-page offset is 0 is done
+ * through Y's own pages; a TRANSFER so named cannot be done (its source is
+ * not used), so Y's live bytes of the range are zeroed and Y's owner marked. */
+static void p8_virtual_phase_mismatch(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    uint8_t *fy1;
+    NTSTATUS s[2];
+    ULONG d = 0;
+    LONG marks;
+    int ok, bytes = 1;
+
+    begin("C", "p8_virtual_phase_mismatch");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    fy1 = v_frame((uintptr_t)y, 0);
+    s[0] = v_fill(y, 8u, 16u, 0x5a5a5a5au, U_LEAF_VA + 16384u);
+    for (unsigned i = 0; i < 16384u; i++)
+        if (fy1[i] != (i >= 8u && i < 24u ? 0x5au : 0xeeu)) bytes = 0;
+    marks = process_marks(&d);
+    s[1] = v_transfer(y, 8u, 16u, U_LEAF_VA + 16384u, U_LEAF_VA + 32768u);
+    for (unsigned i = 8u; i < 24u; i++) if (fy1[i] != 0u) bytes = 0;
+    CHECK(ok && all_success(s, 2) && bytes && A.PagingVirtualPhaseMismatch == 2 && process_marks(&d) > marks &&
+              A.PagingVirtualNoLeaf == 0,
+          "an op out of the 16 KiB phase never uses its leaves: a FILL is done through the backing, a TRANSFER is "
+          "zero-and-mark, never refused (tables %d, 0x%08x 0x%08x, bytes %d, phase %ld)", ok, s[0], s[1], bytes,
+          (long)A.PagingVirtualPhaseMismatch);
+}
+
+/* Point 1, the legacy backend: the three keep their old refusals. */
+static void p8_virtual_legacy_point1_refusals(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    NTSTATUS s[3];
+    LONG status[3];
+    int ok;
+
+    begin("C", "p8_virtual_legacy_point1_refusals");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    {
+        NTSTATUS m = vidmm_map(&dev, y, 20108, 4, 8, NULL);
+        u_ptes_aperture(20108);
+        if (m == 0) (void)vidmm_update(0, 0x0u, 12u, 4u, U_LEAF_VA + 3u * 16384u, y, &proc, vidmm_table_page, 0);
+    }
+    p8_legacy();
+    s[0] = v_fill(y, 8u, 16u, 0x5a5a5a5au, U_LEAF_VA + 16384u);                 /* out of phase */
+    status[0] = A.PagingFailureStatus;
+    s[1] = v_transfer(y, 0, 32768u, U_LEAF_VA + 16384u, U_LEAF_VA + 32768u);   /* a chunk writes another's source */
+    status[1] = A.PagingFailureStatus;
+    model.plan_size = 32768u;
+    s[2] = v_fill(y, 16384u, 32768u, 0x5a5a5a5au, U_LEAF_VA + 32768u);          /* past the allocation */
+    status[2] = A.PagingFailureStatus;
+    CHECK(ok && !NT_SUCCESS(s[0]) && !NT_SUCCESS(s[1]) && !NT_SUCCESS(s[2]) && status[0] == STATUS_INVALID_ADDRESS &&
+              status[1] == STATUS_NOT_SUPPORTED && status[2] == STATUS_INVALID_ADDRESS && model.frame_ops == 0u,
+          "on the legacy backend the phase, the overlap and the range past the allocation stay refused (tables %d, "
+          "internal 0x%08lx 0x%08lx 0x%08lx)", ok, (unsigned long)status[0], (unsigned long)status[1],
+          (unsigned long)status[2]);
 }
 
 /* T13 (the review's HIGH): on the legacy backend the ownership check stays:
@@ -1036,6 +1119,9 @@ static void cases_178_paging(void)
     p8_virtual_malformed_refused();
     p8_virtual_legacy_not_owned();
     p8_virtual_legacy_chunk_failure();
+    p8_virtual_range_past_allocation();
+    p8_virtual_phase_mismatch();
+    p8_virtual_legacy_point1_refusals();
     p8_virtual_not_owned_by_side_and_mapper();
     p8_initial_pte_segment_one();
     p8_system_va_one_exit();

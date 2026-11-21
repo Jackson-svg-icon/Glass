@@ -225,3 +225,21 @@ The coordinator, verbatim: "It is exactly the UNMAP path's work for those entrie
   - p8_destroy_mapped_no_new_allocation: the entry is a dummy, the frames are revoked, and VidMm's later UNMAP does nothing twice;
   - p8_destroy_mapped_then_new_allocation;
   - p8_destroy_unmapped_does_nothing.
+
+## Point 1: three G17 refusals before the plan, given a reason or converted
+
+The coordinator (verbatim): "Arithmetic overflow, DestinationVa 0 and the scratch capacity stay as they are. These three do not have a reason yet: the range against plan.allocation_size [...]; the phase check [...]; STATUS_NOT_SUPPORTED when a chunk would write what another chunk reads."
+
+- **The range.** The size we report to VidMm is plan.allocation_size (Memory.c:16079, `info->Size = (SIZE_T)plan.allocation_size`). Microsoft's pages do not bound the op by it. DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL says only: "AllocationOffsetInBytes: The offset in bytes from the start of the allocation being transferred" and "TransferSizeInBytes: The number of bytes to transfer". FILLVIRTUAL says the same. So the refusal has no reason and is dropped on G17: pieces past the allocation's ledger entries are not live. Counted in PagingVirtualPastAllocation.
+- **The phase.** Neither page says anything about the 16 KiB phase of the virtual addresses: TRANSFERVIRTUAL says only that "The offset should not be added to SourceVirtualAddress or DesinationVirtualAddress". So the refusal has no reason and is dropped on G17. The op's leaves are not used, and the plan works from the backing: a FILL is done through it (T3/T4), and a TRANSFER with a live piece is zero-and-mark (T6). Counted in PagingVirtualPhaseMismatch.
+- **The overlap.** Converted on G17: such a transfer is zero-and-mark, counted in PagingVirtualOverlapZeroMarked. For boot 2: a correct ordered copy, only if the census shows such transfers.
+
+T11 is split:
+
+| Row | Backend | Op | The plan | Outcome | Bytes written | Marked | Case |
+|---|---|---|---|---|---|---|---|
+| T11a | both | any | arithmetic overflow, DestinationVa 0, past the scratch | refused before any byte | none | nobody | p8_virtual_malformed_refused |
+| T11b | G17 | any | the range past the allocation's size | planned as usual; pieces past its entries not live | the live part | as the plan's row | p8_virtual_range_past_allocation |
+| T11c | G17 | FILL / TRANSFER | an address out of the allocation offset's 16 KiB phase | leaves not used: FILL through the backing; TRANSFER zero-and-mark | live pieces: pattern / zero | nobody / the owner | p8_virtual_phase_mismatch |
+| T11d | G17 | TRANSFER | every page established, a chunk writing another's source | zero-and-mark | every live piece of the range, zero | the owner | c10f_virtual_transfer_overlap |
+| T11L | legacy | any | the phase, the overlap, the range past the allocation | refused before any byte, as before | none | nobody | p8_virtual_legacy_point1_refusals |

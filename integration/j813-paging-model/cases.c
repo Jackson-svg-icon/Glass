@@ -2255,6 +2255,12 @@ static int v_untouched(const uint8_t *f, unsigned from, unsigned to)
     return 1;
 }
 
+static int p8_all_bytes(const uint8_t *f, uint8_t b)
+{
+    for (unsigned i = 0; i < 16384u; i++) if (f[i] != b) return 0;
+    return 1;
+}
+
 static void c_virtual_ops(void)
 {
     HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
@@ -2352,9 +2358,17 @@ static void c_virtual_ops(void)
         if (m == 0) (void)vidmm_update(0, 0x0u, 12u, 4u, U_LEAF_VA + 3u * 16384u, y, &proc, vidmm_table_page, 0);
     }
     s2 = v_transfer(y, 0, 32768u, vy1, vy2);                      /* chunk 0 writes Y2, which chunk 1 reads */
-    CHECK(ok && s1 == 0 && same && !NT_SUCCESS(s2) && v_untouched(fy2, 0, 16384),
-          "a transfer onto its own bytes is left as it is; one whose destination is another chunk's source is "
-          "refused before any byte (0x%08x 0x%08x, untouched %d)", s1, s2, v_untouched(fy2, 0, 16384));
+    /* Part 8 (the coordinator's point 1, T11d): not refused any more. The op
+     * is zero-and-mark: Y's live pieces of the range zero through the
+     * backing, Y's owner marked, counted on its own. */
+    {
+        ULONG d = 0;
+        CHECK(ok && s1 == 0 && same && NT_SUCCESS(s2) && p8_all_bytes(fy1, 0u) && p8_all_bytes(fy2, 0u) &&
+                  A.PagingVirtualOverlapZeroMarked == 1 && process_marks(&d) > 0,
+              "a transfer onto its own bytes is left as it is; one whose destination is another chunk's source is "
+              "zero-and-mark, never refused (0x%08x 0x%08x, overlap %ld)", s1, s2,
+              (long)A.PagingVirtualOverlapZeroMarked);
+    }
 }
 
 
