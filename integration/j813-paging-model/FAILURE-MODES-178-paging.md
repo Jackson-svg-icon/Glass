@@ -39,3 +39,24 @@ H2's detail 192 is closed by C1 (the system lookup adopts no process's twin; cas
 ## The counters the end-of-boot read finds
 
 Every converted refusal, every VIRTUAL op that left, every twin zeroed on reuse, and the operation census (VIRTUAL_TRANSFER, VIRTUAL_FILL, and every other operation code with the last one seen) are registry evidence DWORDs under the driver's key. They are written by AgxwWritePagingEvidence (km/AppleAgxWddmProbe.c) on the next paging call at PASSIVE. The names are in PART8-REPORT.md.
+
+## The review of (b): the one exit must not leave a destination's old content reachable
+
+The automated review (MEDIUM, AgxwVirtualApertureNotEstablishedLocked), in the coordinator's relay: "It is fail-open and leaks uninitialized memory. The new exit returns success when the paging root is missing, or after a midway failure (PagingVirtualMidwayFailures), without the bytes being moved. For a VIRTUAL_FILL that VidMm uses to clear an allocation, or a TRANSFER into it, 'success, no byte moved' leaves the destination holding whatever its pages held before: possibly another process's data. The owner mark refuses that process's GPU submits, but not its CPU access. A CPU Lock of the allocation can still read the old contents." It also says that on non-G17, or with no owner to mark, the success is paired with no enforcement at all.
+
+- V5. A FILL or a TRANSFER that is not established reports success, and the allocation's range keeps its old content. The CPU reaches it: this driver has no DxgkDdiLock, so VidMm maps the allocation's own pages for a CPU Lock and no mark of ours can refuse it. Wanted: the range is written through the allocation's own backing pages, never through the unestablished leaf. Those pages are the PFNs of its live ledger entries, placed by each entry's AllocationPageOffset. A FILL writes its own pattern; a TRANSFER writes zero. A page no live entry of the allocation maps is counted (PagingVirtualClearUncovered). Case p8_virtual_left_fill_clears.
+- V6. A failure after the first byte reports success with the rest of the range holding old data. Wanted: the rest is written the same way. Case p8_virtual_midway_clears_rest.
+- V7. The conversion reaches the legacy (non-G17) backend. Wanted: there it keeps its old behaviour. A missing leaf, an unresolvable allocation, no root and a failure after the first byte stay the refusals they were; no frame-ownership check, no mark, no clear. Case p8_virtual_legacy_unchanged.
+- V8. With nobody to mark, the exit must really take the adapter dead by the confirmed-off path, and a destination must still be cleared. Case p8_virtual_unresolved_allocation, which checks the off.
+
+### The coordinator's conditions on V5-V8 (verbatim, in order of weight)
+
+"1. The worst class still outranks the leak. 'The allocation's own backing pages' may be written only while they are the allocation's now: named by a MAP the driver holds at this moment, not unmapped and not under revocation, found through that allocation's own ledger entries and never by a search for the frame. If they are not live, no byte is written anywhere [...] 2. Where the backing is live, do the op itself through that path instead of clearing: the requested pattern for a FILL. Then the FILL really happened and nobody needs marking. Zeros plus the owner mark are for what cannot be done: a TRANSFER-into whose source cannot be read, and the rest of an op that failed midway. 3. Do not rest anything on 'CPU Lock is refused' until the worker shows [...] that our driver is called for a CPU lock of such an allocation at all [...] If it does not, that fallback does not exist, and the midway failure has to be made impossible instead of handled: a mapping window reserved once at adapter start."
+
+How the cases read now:
+- V5 (backing live): the FILL is done through the allocation's own live pages, and nobody is marked (p8_virtual_frame_of_another_allocation, p8_virtual_no_leaf_marks_owner).
+- V5 (backing unmapped): no byte is written anywhere (p8_virtual_fill_backing_unmapped).
+- V5 (TRANSFER not established, at the destination or at the source): the allocation's live pages are zeroed and its owner marked (p8_virtual_transfer_to_another_allocation, p8_virtual_transfer_source_unreadable).
+- V6 (a midway failure): it is made impossible in the kernel by a reserved mapping window. What is left is defensive: the rest is zeroed through the backing and the owner marked (p8_virtual_midway_failure).
+- V7 (the legacy backend): p8_virtual_legacy_unchanged.
+- V8 (with nobody to mark, the adapter goes dead): p8_virtual_unresolved_allocation. Its FILL writes nothing and needs no mark; its TRANSFER takes the adapter dead.

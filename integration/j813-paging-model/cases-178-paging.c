@@ -7,111 +7,192 @@
  */
 
 
-/* V1: the paging process's leaf at U_LEAF_VA (X's page) made to name Y's
- * frame, as a stale rebuild would; then a VIRTUAL_FILL of X through it. */
+/* Helpers: a frame's bytes all equal to `b`; the 16 KiB of allocation
+ * `alloc`'s page group starting at `page`. */
+static int p8_all(const uint8_t *f, uint8_t b)
+{
+    for (unsigned i = 0; i < 16384u; i++) if (f[i] != b) return 0;
+    return 1;
+}
+
+/* V1 (FILL, backing live): the paging process's leaf 0 (X's page) made to
+ * name Y's frame, as a stale rebuild would; a fill of X through it. Y is
+ * never written; X's own pages get the pattern through X's backing; nobody
+ * needs marking. */
 static void p8_virtual_frame_of_another_allocation(void)
 {
     HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
     PAGXW_PAGE_TABLE_SHADOW leaf;
     NTSTATUS s;
     ULONG d = 0;
-    uint8_t before;
+    LONG marks;
     int ok;
 
     begin("C", "p8_virtual_frame_of_another_allocation");
     ok = v_tables(x, y);
-    dev.KmdProcess = &proc;                                  /* X's device's process: the content's owner */
+    v_bytes(x, y);
     leaf = twin_of(U_LEAF_PA, &proc);
     if (leaf != NULL) twin_set(leaf, 0, twin_get(leaf, 1));  /* leaf 0 now names Y's first frame */
-    before = v_frame((uintptr_t)y, 0)[0];
+    marks = process_marks(&d);
     s = v_fill(x, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);
-    CHECK(ok && leaf != NULL && NT_SUCCESS(s) && v_frame((uintptr_t)y, 0)[0] == before && model.frame_ops == 0u &&
-              A.PagingVirtualOpsLeft == 1 && process_marks(&d) >= 1,
-          "a VIRTUAL op moves no byte through a leaf that is not X's now: Y's frame is untouched, the op leaves "
-          "(success, counted) and X's owner is marked (tables %d, 0x%08x, Y byte 0x%02x->0x%02x, frame ops %u, left "
-          "%ld, marks %ld)", ok, s, before, v_frame((uintptr_t)y, 0)[0], model.frame_ops, (long)A.PagingVirtualOpsLeft,
-          (long)process_marks(&d));
+    CHECK(ok && leaf != NULL && NT_SUCCESS(s) && v_untouched(v_frame((uintptr_t)y, 0), 0, 16384) &&
+              p8_all(v_frame((uintptr_t)x, 0), 0x5au) && A.PagingVirtualNotOwned == 1 && process_marks(&d) == marks,
+          "a FILL moves no byte through a leaf that is not X's now: Y is untouched, the fill is done through X's own "
+          "live pages, nobody marked (tables %d, 0x%08x, not owned %ld, marks %ld->%ld)", ok, s,
+          (long)A.PagingVirtualNotOwned, (long)marks, (long)process_marks(&d));
 }
 
-/* V1, the transfer: X's page copied onto a page Y maps (the destination is
- * not X's). */
+/* V1 (FILL, backing unmapped): W never mapped; a fill of W through leaf 0
+ * (X's page). No byte anywhere: W's pages are not W's now. */
+static void p8_virtual_fill_backing_unmapped(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308;
+    NTSTATUS s;
+    int ok;
+
+    begin("C", "p8_virtual_fill_backing_unmapped");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    model_add_allocation(w);
+    memset(v_frame((uintptr_t)w, 0), 0xee, 16384u);
+    s = v_fill(w, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);
+    CHECK(ok && NT_SUCCESS(s) && model.frame_ops == 0u && v_untouched(v_frame((uintptr_t)x, 0), 0, 16384) &&
+              p8_all(v_frame((uintptr_t)w, 0), 0xeeu) && model.gpu_off_calls == 0u,
+          "a FILL not established whose backing is unmapped writes no byte anywhere (tables %d, 0x%08x, frame ops %u)",
+          ok, s, model.frame_ops);
+}
+
+/* V1 (TRANSFER, destination not established): X copied onto a page Y maps.
+ * X's live pages are zeroed and X's owner marked. */
 static void p8_virtual_transfer_to_another_allocation(void)
 {
     HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
     NTSTATUS s;
+    ULONG d = 0;
+    LONG marks;
     int ok;
 
     begin("C", "p8_virtual_transfer_to_another_allocation");
     ok = v_tables(x, y);
-    dev.KmdProcess = &proc;
     v_bytes(x, y);
+    marks = process_marks(&d);
     s = v_transfer(x, 0, 16384u, U_LEAF_VA, U_LEAF_VA + 16384u);
-    CHECK(ok && NT_SUCCESS(s) && v_untouched(v_frame((uintptr_t)y, 0), 0, 16384) && model.frame_ops == 0u &&
-              A.PagingVirtualNotOwned == 1,
-          "a VIRTUAL_TRANSFER of X onto a page Y maps moves no byte and leaves (tables %d, 0x%08x, frame ops %u, "
-          "not owned %ld)", ok, s, model.frame_ops, (long)A.PagingVirtualNotOwned);
+    CHECK(ok && NT_SUCCESS(s) && v_untouched(v_frame((uintptr_t)y, 0), 0, 16384) &&
+              p8_all(v_frame((uintptr_t)x, 0), 0u) && A.PagingVirtualNotOwned == 1 && process_marks(&d) > marks,
+          "a TRANSFER of X onto a page Y maps moves no byte through it: X's live pages are zeroed through X's backing "
+          "and X's owner marked (tables %d, 0x%08x, not owned %ld, marks %ld->%ld)", ok, s,
+          (long)A.PagingVirtualNotOwned, (long)marks, (long)process_marks(&d));
 }
 
-/* V2: the paging process's leaf 0 revoked (X's range unmapped with no
- * invalidating UPDATE), W mapped at the same offsets, then a fill of W
- * through the VA VidMm still maps. */
+/* V1 (TRANSFER, source cannot be read): leaf 1 (Y's page) made to name
+ * X's frame; a transfer of Y from it onto leaf 2 (Y's). */
+static void p8_virtual_transfer_source_unreadable(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW leaf;
+    NTSTATUS s;
+    ULONG d = 0;
+    LONG marks;
+    int ok;
+
+    begin("C", "p8_virtual_transfer_source_unreadable");
+    ok = v_tables(x, y);
+    v_bytes(x, y);
+    leaf = twin_of(U_LEAF_PA, &proc);
+    if (leaf != NULL) twin_set(leaf, 1, twin_get(leaf, 0));  /* leaf 1 now names X's frame */
+    marks = process_marks(&d);
+    s = v_transfer(y, 0, 16384u, U_LEAF_VA + 16384u, U_LEAF_VA + 32768u);
+    CHECK(ok && leaf != NULL && NT_SUCCESS(s) && v_untouched(v_frame((uintptr_t)x, 0), 0, 16384) &&
+              p8_all(v_frame((uintptr_t)y, 0), 0u) && p8_all(v_frame((uintptr_t)y, 4), 0u) &&
+              process_marks(&d) > marks,
+          "a TRANSFER whose source cannot be read leaves zeros in Y's live pages, through Y's backing, and Y's owner "
+          "marked (tables %d, 0x%08x, marks %ld->%ld)", ok, s, (long)marks, (long)process_marks(&d));
+}
+
+/* V2 (H1): leaf 0 revoked (X's range unmapped with no invalidating UPDATE),
+ * W mapped at the same offsets, a fill of W through the VA VidMm still
+ * maps: done through W's own pages, never refused. */
 static void p8_virtual_no_leaf_marks_owner(void)
 {
     HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, w = (HANDLE)0x1308;
     NTSTATUS s[3];
-    ULONG d = 0;
     int ok;
 
     begin("C", "p8_virtual_no_leaf_marks_owner");
     ok = v_tables(x, y);
-    dev.KmdProcess = &proc;
     model_add_allocation(w);
     s[0] = vidmm_unmap(&dev, x, 20000, 4);
     s[1] = vidmm_map(&dev, w, 20000, 4, 0, NULL);
+    memset(v_frame((uintptr_t)w, 0), 0xee, 16384u);          /* another process's old data */
     s[2] = v_fill(w, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);
-    CHECK(ok && all_success(s, 3) && model.frame_ops == 0u && A.PagingVirtualNoLeaf == 1 && process_marks(&d) >= 1 &&
+    CHECK(ok && all_success(s, 3) && p8_all(v_frame((uintptr_t)w, 0), 0x5au) && A.PagingVirtualNoLeaf == 1 &&
               A.PagingPoisoned == 0,
-          "a VIRTUAL op whose address lost its leaf to our own revoke leaves: success, no byte, counted, the "
-          "content's owner marked (tables %d, 0x%08x, no leaf %ld, marks %ld)", ok, s[2], (long)A.PagingVirtualNoLeaf,
-          (long)process_marks(&d));
+          "a FILL whose address lost its leaf to our own revoke is not refused: it is done through W's own live "
+          "pages (tables %d, 0x%08x, no leaf %ld)", ok, s[2], (long)A.PagingVirtualNoLeaf);
 }
 
-/* V3: a fill naming an allocation the driver does not know. */
+/* V3, V8: an allocation the driver cannot resolve. A FILL writes nothing
+ * and needs no mark; a TRANSFER has nobody to mark, so the adapter dies. */
 static void p8_virtual_unresolved_allocation(void)
 {
     HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
-    NTSTATUS s;
+    NTSTATUS s[2];
     int ok;
 
     begin("C", "p8_virtual_unresolved_allocation");
     ok = v_tables(x, y);
-    s = v_fill((HANDLE)0x13ff, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);
-    CHECK(ok && NT_SUCCESS(s) && model.frame_ops == 0u && model.local_virtual_ops == 0u &&
-              A.PagingVirtualUnresolved == 1 && model.gpu_off_calls == 1u && A.G17GpuOff == 1,
-          "a VIRTUAL op naming an allocation the driver cannot resolve goes to no refusing path: it leaves, and "
-          "with nobody to mark the adapter goes dead by the confirmed-off path (tables %d, 0x%08x, local %u, "
-          "unresolved %ld, offs %u)", ok, s, model.local_virtual_ops, (long)A.PagingVirtualUnresolved,
-          model.gpu_off_calls);
+    s[0] = v_fill((HANDLE)0x13ff, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);
+    CHECK(ok && NT_SUCCESS(s[0]) && model.frame_ops == 0u && model.local_virtual_ops == 0u &&
+              A.PagingVirtualUnresolved == 1 && model.gpu_off_calls == 0u,
+          "a FILL naming an allocation the driver cannot resolve goes to no refusing path and writes nothing "
+          "(tables %d, 0x%08x, local %u, unresolved %ld)", ok, s[0], model.local_virtual_ops,
+          (long)A.PagingVirtualUnresolved);
+    s[1] = v_transfer((HANDLE)0x13ff, 0, 16384u, U_LEAF_VA, U_LEAF_VA + 16384u);
+    CHECK(NT_SUCCESS(s[1]) && model.local_virtual_ops == 0u && A.PagingVirtualUnresolved == 2 &&
+              model.gpu_off_calls == 1u && A.G17GpuOff == 1,
+          "a TRANSFER of it has nobody to mark: the adapter goes dead by the confirmed-off path (0x%08x, offs %u)",
+          s[1], model.gpu_off_calls);
 }
 
-/* V4: a fill over Y's two pages whose second chunk fails. */
+/* V4, V6: a fill over Y's two pages whose second chunk fails: the rest is
+ * zeroed through Y's backing and Y's owner marked. */
 static void p8_virtual_midway_failure(void)
 {
     HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
     NTSTATUS s;
     ULONG d = 0;
+    LONG marks;
     int ok;
 
     begin("C", "p8_virtual_midway_failure");
     ok = v_tables(x, y);
-    dev.KmdProcess = &proc;
+    memset(v_frame((uintptr_t)y, 4), 0xee, 16384u);
+    marks = process_marks(&d);
     model.frame_fail_at = 2u;
     s = v_fill(y, 0, 32768u, 0x5a5a5a5au, U_LEAF_VA + 16384u);
-    CHECK(ok && NT_SUCCESS(s) && model.frame_ops == 1u && A.PagingVirtualMidwayFailures == 1 &&
-              process_marks(&d) >= 1 && A.PagingPoisoned == 0,
-          "a VIRTUAL op that fails after its first byte succeeds: counted, the content's owner marked, never a "
-          "failure (tables %d, 0x%08x, frame ops %u, midway %ld, marks %ld)", ok, s, model.frame_ops,
-          (long)A.PagingVirtualMidwayFailures, (long)process_marks(&d));
+    CHECK(ok && NT_SUCCESS(s) && p8_all(v_frame((uintptr_t)y, 0), 0x5au) && p8_all(v_frame((uintptr_t)y, 4), 0u) &&
+              A.PagingVirtualMidwayFailures == 1 && process_marks(&d) > marks && A.PagingPoisoned == 0,
+          "a failure after the first byte never reports success over old data: the rest is zeroed through Y's own "
+          "pages and Y's owner marked (tables %d, 0x%08x, midway %ld, marks %ld->%ld)", ok, s,
+          (long)A.PagingVirtualMidwayFailures, (long)marks, (long)process_marks(&d));
+}
+
+/* V7: the legacy backend keeps its old behaviour. */
+static void p8_virtual_legacy_unchanged(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "p8_virtual_legacy_unchanged");
+    ok = v_tables(x, y);
+    s[0] = vidmm_unmap(&dev, x, 20000, 4);                  /* leaf 0 revoked */
+    model.g14 = TRUE;
+    s[1] = v_fill(y, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);    /* no leaf there now */
+    CHECK(ok && s[0] == 0 && !NT_SUCCESS(s[1]) && A.PagingVirtualNoLeaf == 0 && model.gpu_off_calls == 0u &&
+              model.frame_ops == 0u,
+          "on the legacy backend the conversion does not apply: a VIRTUAL op with no leaf is refused as before "
+          "(tables %d, 0x%08x, no leaf %ld)", ok, s[1], (long)A.PagingVirtualNoLeaf);
 }
 
 /* U1: the paging process's construction shape naming its table page
@@ -183,10 +264,13 @@ static void p8_directory_refusal_one_exit(void)
 static void cases_178_paging(void)
 {
     p8_virtual_frame_of_another_allocation();
+    p8_virtual_fill_backing_unmapped();
     p8_virtual_transfer_to_another_allocation();
+    p8_virtual_transfer_source_unreadable();
     p8_virtual_no_leaf_marks_owner();
     p8_virtual_unresolved_allocation();
     p8_virtual_midway_failure();
+    p8_virtual_legacy_unchanged();
     p8_initial_pte_segment_one();
     p8_system_va_one_exit();
     p8_directory_refusal_one_exit();
