@@ -4640,11 +4640,18 @@ VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
             &Adapter->DisplayFlipWorkQueued, 1, 0) == 0) {
         KeMemoryBarrier();
         if (InterlockedCompareExchange(
-                &Adapter->DisplayPowerWakeTransition, 0, 0) != 0) {
+                &Adapter->DisplayPowerWakeTransition, 0, 0) != 0 ||
+            InterlockedCompareExchange(
+                &Adapter->DisplayFlipPoisoned, 0, 0) != 0) {
             /* Close the gate-vs-CAS race: Begin may have observed zero only
              * after this producer's first gate read.  Cancel publication
              * before ExQueueWorkItem so the transition drain has a stable
-             * zero and no latent worker can appear after panel power-on. */
+             * zero and no latent worker can appear after panel power-on.
+             * 178-flips: the same for the poison. A dropped flip's owed
+             * completion goes out under the poison once DisplayFlipWorkQueued
+             * reads zero (AgxwDisplayFlipDropPublishable); a pass queued
+             * after that read, by a caller that read the poison clear just
+             * before it was set, would drain an older completion behind it. */
             (VOID)InterlockedExchange(
                 &Adapter->DisplayFlipWorkQueued, 0);
             return;
