@@ -1094,11 +1094,40 @@ static void p8_unmap_handle_case(const char *name, int which)
           ok, s[0], s[1], (long)A.PagingUnmapHandleMismatches, (long)revoked[0], (long)A.PagingRevokedLeaves);
 }
 
+/* P2, the entry's side: after a destroy with the MAP held, the dead entry's
+ * handle may name a new allocation at the recycled address. VidMm's UNMAP of
+ * the range must not ask that new allocation whether it is busy: the entry
+ * is a dead allocation's, so it is unmapped with no wait and no GPU off. */
+static void p8_unmap_dead_entry_recycled_busy(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    uint64_t stamp;
+    NTSTATUS s;
+    unsigned delays;
+    int ok;
+
+    begin("C", "p8_unmap_dead_entry_recycled_busy");
+    ok = v_tables(x, y);
+    stamp = AgxwAllocationStampLocked(&A, x);
+    p8_destroy_note(x);
+    p8_free(x);
+    model_add_allocation(x);                                  /* a new allocation at the recycled address */
+    model_set_busy(x, TRUE);                                  /* and GPU work holds it */
+    delays = model.delays;
+    s = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(ok && NT_SUCCESS(s) && !p8_live_entry_with_stamp(stamp) && model.delays == delays &&
+              model.gpu_off_calls == 0u && A.PagingPoisoned == 0 && A.PagingUnmapHandleMismatches >= 1,
+          "an UNMAP of a dead allocation's entry never waits on the new allocation its handle names (tables %d, "
+          "0x%08x, waits %u, offs %u, mismatches %ld)", ok, s, model.delays - delays, model.gpu_off_calls,
+          (long)A.PagingUnmapHandleMismatches);
+}
+
 static void p8_unmap_handle_cases(void)
 {
     p8_unmap_handle_case("p8_unmap_freed_handle", 0);
     p8_unmap_handle_case("p8_unmap_null_handle", 1);
     p8_unmap_handle_case("p8_unmap_other_allocation_handle", 2);
+    p8_unmap_dead_entry_recycled_busy();
 }
 
 /* Point 2(b): DestroyAllocation's purge, called as Memory.c's
