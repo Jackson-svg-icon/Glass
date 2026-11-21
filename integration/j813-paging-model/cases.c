@@ -2324,11 +2324,14 @@ static void c_virtual_ops(void)
     v_bytes(x, y);
     fy2 = v_frame((uintptr_t)y, 4);
     s1 = v_fill(y, 32768u - 8u, 16u, 0u, vy2 + 16384u - 8u);   /* runs into leaf 3, which maps nothing */
-    /* Part 8 (b): not refused any more: a range the tables do not give is
-     * not established, and the op leaves before any byte. */
-    CHECK(ok && NT_SUCCESS(s1) && model.frame_ops == 0u && v_untouched(fy2, 0, 16384) && A.PagingVirtualNoLeaf == 1,
-          "a request whose GPU addresses run past what the paging process maps moves no byte and leaves, never a "
-          "failure (0x%08x, frame operations %u)", s1, model.frame_ops);
+    /* Part 8 (b) and the coordinator's condition 2: not refused any more. A
+     * range the tables do not give is not established: no byte moves through
+     * them, and the fill is done through Y's own live pages instead (its 8
+     * bytes in Y's second group; Y has no page 8 to write). */
+    CHECK(ok && NT_SUCCESS(s1) && v_untouched(fy2, 0, 16384u - 8u) && fy2[16383] == 0u && A.PagingVirtualNoLeaf == 1,
+          "a request whose GPU addresses run past what the paging process maps moves no byte through them and is "
+          "done through the allocation's own live pages, never a failure (0x%08x, frame operations %u)", s1,
+          model.frame_ops);
 
     begin("C", "c10f_virtual_transfer_overlap");
     ok = v_tables(x, y);

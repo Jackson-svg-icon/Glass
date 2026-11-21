@@ -402,6 +402,7 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingTwinReuseZeroedInitial, PagingTwinReuseZeroedOwner, PagingTwinReuseZeroedLevel;
     /* part 8: VIRTUAL ops that met a range not established, by reason */
     volatile LONG PagingVirtualNotOwned, PagingVirtualNoLeaf, PagingVirtualUnresolved, PagingVirtualMidwayFailures;
+    volatile LONG PagingVirtualBackingWriteFailures, PagingVirtualBackingUncovered;
     /* part 8: UPDATE refusals converted by the one exit, by class, and the last detail */
     volatile LONG PagingNotEstablished[12], PagingNotEstablishedLastDetail;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */

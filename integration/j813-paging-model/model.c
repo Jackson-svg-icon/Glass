@@ -259,7 +259,10 @@ NTSTATUS AgxwMemoryPagingFrameFillLocked(PAGXW_ADAPTER Adapter, HANDLE Allocatio
     uint8_t *d = model_frame_bytes(DestinationPhysical >> 14);
     (void)Adapter; (void)Allocation;
     if (d == NULL || Offset > 16384u || Bytes > 16384u - Offset) return STATUS_INSUFFICIENT_RESOURCES;
-    if (model.frame_fail_at != 0u && model.frame_ops + 1u == model.frame_fail_at) return STATUS_INSUFFICIENT_RESOURCES;
+    if (model.frame_fail_at != 0u && model.frame_ops + 1u == model.frame_fail_at) {
+        model.frame_fail_at = 0u;                       /* once */
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     for (SIZE_T i = 0; i < Bytes; i++) d[Offset + i] = (uint8_t)(Pattern >> (8u * (unsigned)((PatternPhase + i) & 3u)));
     model.frame_ops++;
     return STATUS_SUCCESS;

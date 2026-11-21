@@ -15,6 +15,13 @@ static int p8_all(const uint8_t *f, uint8_t b)
     return 1;
 }
 
+/* X's frame as v_bytes left it. */
+static int p8_x_intact(const uint8_t *f)
+{
+    for (unsigned i = 0; i < 16384u; i++) if (f[i] != (uint8_t)(i * 7u + 3u)) return 0;
+    return 1;
+}
+
 /* V1 (FILL, backing live): the paging process's leaf 0 (X's page) made to
  * name Y's frame, as a stale rebuild would; a fill of X through it. Y is
  * never written; X's own pages get the pattern through X's backing; nobody
@@ -56,7 +63,7 @@ static void p8_virtual_fill_backing_unmapped(void)
     model_add_allocation(w);
     memset(v_frame((uintptr_t)w, 0), 0xee, 16384u);
     s = v_fill(w, 0, 16384u, 0x5a5a5a5au, U_LEAF_VA);
-    CHECK(ok && NT_SUCCESS(s) && model.frame_ops == 0u && v_untouched(v_frame((uintptr_t)x, 0), 0, 16384) &&
+    CHECK(ok && NT_SUCCESS(s) && model.frame_ops == 0u && p8_x_intact(v_frame((uintptr_t)x, 0)) &&
               p8_all(v_frame((uintptr_t)w, 0), 0xeeu) && model.gpu_off_calls == 0u,
           "a FILL not established whose backing is unmapped writes no byte anywhere (tables %d, 0x%08x, frame ops %u)",
           ok, s, model.frame_ops);
@@ -102,8 +109,8 @@ static void p8_virtual_transfer_source_unreadable(void)
     if (leaf != NULL) twin_set(leaf, 1, twin_get(leaf, 0));  /* leaf 1 now names X's frame */
     marks = process_marks(&d);
     s = v_transfer(y, 0, 16384u, U_LEAF_VA + 16384u, U_LEAF_VA + 32768u);
-    CHECK(ok && leaf != NULL && NT_SUCCESS(s) && v_untouched(v_frame((uintptr_t)x, 0), 0, 16384) &&
-              p8_all(v_frame((uintptr_t)y, 0), 0u) && p8_all(v_frame((uintptr_t)y, 4), 0u) &&
+    CHECK(ok && leaf != NULL && NT_SUCCESS(s) && p8_x_intact(v_frame((uintptr_t)x, 0)) &&
+              p8_all(v_frame((uintptr_t)y, 0), 0u) && v_untouched(v_frame((uintptr_t)y, 4), 0, 16384) &&
               process_marks(&d) > marks,
           "a TRANSFER whose source cannot be read leaves zeros in Y's live pages, through Y's backing, and Y's owner "
           "marked (tables %d, 0x%08x, marks %ld->%ld)", ok, s, (long)marks, (long)process_marks(&d));
@@ -173,8 +180,9 @@ static void p8_virtual_midway_failure(void)
     CHECK(ok && NT_SUCCESS(s) && p8_all(v_frame((uintptr_t)y, 0), 0x5au) && p8_all(v_frame((uintptr_t)y, 4), 0u) &&
               A.PagingVirtualMidwayFailures == 1 && process_marks(&d) > marks && A.PagingPoisoned == 0,
           "a failure after the first byte never reports success over old data: the rest is zeroed through Y's own "
-          "pages and Y's owner marked (tables %d, 0x%08x, midway %ld, marks %ld->%ld)", ok, s,
-          (long)A.PagingVirtualMidwayFailures, (long)marks, (long)process_marks(&d));
+          "pages and Y's owner marked (tables %d, 0x%08x, midway %ld, marks %ld->%ld, first 0x%02x rest 0x%02x, "
+          "poisoned %ld)", ok, s, (long)A.PagingVirtualMidwayFailures, (long)marks, (long)process_marks(&d),
+          v_frame((uintptr_t)y, 0)[0], v_frame((uintptr_t)y, 4)[0], (long)A.PagingPoisoned);
 }
 
 /* V7: the legacy backend keeps its old behaviour. */

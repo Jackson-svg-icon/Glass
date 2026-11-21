@@ -91,7 +91,7 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwTwinZeroForNewUseLocked', 'AgxwFindSystemTwinByCanonicalLocked',
                       # Part 8: (a) and (b), the VIRTUAL ops' one exit.
                       'AgxwApertureFramesMarkOwnedLocked', 'AgxwAllocationContentOwnerLocked',
-                      'AgxwVirtualApertureNotEstablishedLocked']
+                      'AgxwVirtualWriteThroughBackingLocked', 'AgxwVirtualApertureNotEstablishedLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -128,7 +128,7 @@ DISPLAY_OPTIONAL_FUNCTIONS = [
 ]
 # Constants and the two ledger types copied from km/AppleAgxWddm.h.
 HEADER_DEFINES = ['AGXW_RULE_C_DETAIL_COPY_INVALIDATED', 'AGXW_RULE_C_DETAIL_COPY_SKIPPED',
-                  'AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED', 'AGXW_RULE_C_DETAIL_COPY_REBUILD', 'AGXW_RULE_C_DETAIL_NOT_ESTABLISHED', 'AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
+                  'AGXW_RULE_C_DETAIL_GPU_OFF_UNCONFIRMED', 'AGXW_RULE_C_DETAIL_COPY_REBUILD', 'AGXW_RULE_C_DETAIL_NOT_ESTABLISHED', 'AGXW_PAGING_EVIDENCE_PART8', 'AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
                   'AGXW_PAGE_TABLE_SHADOW_CAPACITY', 'AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY',
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',

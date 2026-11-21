@@ -3952,6 +3952,10 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingVirtualNoLeaf;
     volatile LONG PagingVirtualUnresolved;
     volatile LONG PagingVirtualMidwayFailures;
+    /* Part 8 (V5), appended: writes through an allocation's own backing that
+     * failed, and pages of a not-established range no live entry of it maps. */
+    volatile LONG PagingVirtualBackingWriteFailures;
+    volatile LONG PagingVirtualBackingUncovered;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4318,8 +4322,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba50 for part 4's COPY_PAGE_TABLE_ENTRIES counters (appended);
  * -> 0x5ba58 for part 6's COPY mark counters (appended);
  * -> 0x5ba60 for part 8's twin reuse counters (appended);
- * -> 0x5ba70 for part 8's VIRTUAL not-established counters (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba70u,
+ * -> 0x5ba70 for part 8's VIRTUAL not-established counters (appended);
+ * -> 0x5ba78 for part 8's backing-write counters (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba78u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4622,6 +4627,8 @@ VOID AgxwVaDiagFlushIfDirty(
 #define AGXW_PAGING_EVIDENCE_GROUPS 0x8
 /* The twin reserve: in use, high-waters, the last exhaustion's process. */
 #define AGXW_PAGING_EVIDENCE_TWINS 0x10
+/* Part 8: the one exit's counters and the operation census (Probe.c). */
+#define AGXW_PAGING_EVIDENCE_PART8 0x20
 VOID AgxwWritePagingEvidence(
     _In_ PAGXW_ADAPTER Adapter, _In_ ULONG What, _In_ BOOLEAN Flush);
 /* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md P1-P4): AgxwG17RefusalRecord
