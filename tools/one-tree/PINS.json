@@ -4,7 +4,7 @@
  "work_dir": "/Volumes/Untitled/aurora-silicon/j813/work/one-tree/work",
  "mesa": {
   "repository": "/Volumes/Untitled/aurora-silicon/j813/repos/mesa",
-  "worktree": "/Volumes/Untitled/aurora-silicon/j813/worktrees/j813-mesa",
+  "note": "The build reads only this repository's objects at `commit`, by hermetic git: no Mesa checkout is an input of any kind. build-package.py builds from a fresh detached worktree of the commit that it makes in the work folder (WORK/mesa-source); build-native-tools.py archives the commit from the repository. (The shared checkout this entry used to name as `worktree` was dropped on 2026-11-21: nothing reads it.)",
   "branch": "codex/j813-one-tree-mesa-public",
   "commit": "ebfe71e4617165995738b09719e2172923b02c74"
  },
@@ -78,7 +78,39 @@
   "libspirv_tools_opt": "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools-opt.dylib",
   "libspirv_tools_link": "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools-link.dylib",
   "glslang": "/Volumes/Untitled/aurora-silicon/j813/build/toolchains/glslang-native/bin/glslangValidator",
-  "ninja": "/opt/homebrew/bin/ninja"
+  "ninja": "/opt/homebrew/bin/ninja",
+  "meson": "/Volumes/Untitled/aurora-silicon/j813/build/toolchains/mesa-venv/bin/meson",
+  "meson_python": "/opt/homebrew/opt/python@3.15/bin/python3.15",
+  "meson_python_framework": "/opt/homebrew/opt/python@3.15/Frameworks/Python.framework/Versions/3.15/Python"
+ },
+ "meson_note": "meson is the Meson both Mesa builds run (build-windows.sh, build-native-tools.py: TOOLCHAINS/mesa-venv/bin/meson, resolving to Homebrew's entry script); meson_python is the interpreter its first line names and meson_python_framework the Python library that interpreter loads. build-package.py checks the entry script's interpreter line names meson_python and that `meson --version` is meson_version. The mesonbuild package the script imports is held by meson_version and the versioned Cellar path only; the tools' other loaded libraries are not pinned.",
+ "meson_version": "1.12.1",
+ "tools_sha256_note": "The sha256 of each tools entry's resolved file, and as rg of the rg shim's target (rg above); build-package.py stops before building on any difference, a missing pin or a pin without a tool, so a tool change is a commit here. The tools entries' values were taken 2026-11-21 from the run-3668598-1 package manifest (its `tools`) and checked equal to the files on disk before pinning; rg was hashed from the file on disk on 2026-11-21 (no earlier record; the path names the Claude app version 2.1.326 that run-3668598-1 used). meson, meson_python and meson_python_framework were hashed from the files on disk on 2026-11-21 (no earlier record of their bytes; each resolved file was made and last changed before run-1, the last package, and `meson --version` is the 1.12.1 its manifest records).",
+ "tools_sha256": {
+  "clang_cl": "9d0a3f7f8ddaf3f6d8a633f7d06b2edb515e78c1929ac9edaf95f9930d8aec86",
+  "lld_link": "030cb3e4e93f36334617651e5ce97ef7ff6417986228786069b4fd63e69aa771",
+  "llvm_readobj": "248d23009285fac88e13f4e26891a7b72554cc876b6f0a9a1725d180322780e9",
+  "llvm_objdump": "a28852fb7270835a2ee09a3ed64f18ea0b2a2bc1f46e3de5c80764f379abdd7e",
+  "python311": "6c3cb7fae319bee761aeba0ebb1eeae07b4a4c28fa5b74e73f02b6a7e1ff10d8",
+  "umd_python": "c5ab4b66de397b45995cfa94cbdd320c85c1a6a03f4c1e7f55ddb4621d509fe4",
+  "mesa_python": "c5ab4b66de397b45995cfa94cbdd320c85c1a6a03f4c1e7f55ddb4621d509fe4",
+  "osslsigncode": "8b4c0560f200d3689658b1ea2eb1b594a66c90df3ed1844df6ed4a887ac0a11f",
+  "mingw_clang": "c9b86311ade81d53235c93fafabdf98328d094de344ea9a9038e0dab6695ee9f",
+  "pkg_config": "501a701438130660166fcd9f0ba5d7b12e3793c49247bdae63479f11f9b03880",
+  "native_clang": "9d0a3f7f8ddaf3f6d8a633f7d06b2edb515e78c1929ac9edaf95f9930d8aec86",
+  "llvm_config": "9f1de1724af8912f22ab4e6262ca66ae7cff70504ec150a69b397c9ca1b073b2",
+  "libllvm": "4c393561ce7ffde7cbe7deb81f36feca1c0eaf1e65d088604b46816ed1dd1a2b",
+  "libclang_cpp": "247751678fa37213937cb30ef7f8e1db9a0256e36a959fc3455ae6970888573b",
+  "llvmspirvlib": "a06d9e6b4e5db7f28b1c9984ffa1b754d487058b2b1b542a857881c2a8bfb341",
+  "libspirv_tools": "df1a0a3a8733eae75ad0e08c539c85897f7e03801b18a83ce98aedab7144bba9",
+  "libspirv_tools_opt": "84b3f6495d64c655f1208a2b04dd36c98d966d18daa45d82e6c2e3a03e34e272",
+  "libspirv_tools_link": "17c371862e80541264f361574ff22fe821cf607e9e681e92a7644bf247b308ec",
+  "glslang": "6ce8f41d742835527d3e0fdca3a3b49af99896527b1d11f786bd33ea1388534c",
+  "ninja": "48761628046784f59bd789f5a72b88da99205c5849e5d19ae4d317854ae09e83",
+  "rg": "3b18c0188336273cde9733380a3ef36b7d64456f7f94d9f136a16769625c5565",
+  "meson": "4a0b03f00272a9af5598a4be3b90a27cb55c4ff48739c5cafb7a83bc2778c6ce",
+  "meson_python": "6cc907e4a022fefc843bcd93954eaf5a2cbfc77a095640bfadeeed96154190c5",
+  "meson_python_framework": "61039a666e11d71560cdc42a19ed209ce621c524ce944386be7921c7c8bcab6b"
  },
  "relocate": {
   "/Volumes/Untitled/aurora-silicon/asahi-workspace": "/Volumes/Untitled/aurora-silicon/common/asahi-workspace"
