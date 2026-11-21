@@ -14,6 +14,7 @@ Nothing is fetched; nothing outside NEW_FOLDER is written.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import re
 import subprocess
@@ -312,9 +313,14 @@ def main():
         raise SystemExit('gpu-off build failed; see build-gpu-off.log')
     gr = subprocess.run([str(out / 'gpu-off')], capture_output=True, text=True, timeout=600)
     (out / 'run-gpu-off.log').write_text(gr.stdout + gr.stderr)
-    r = subprocess.CompletedProcess(r.args, r.returncode | ur.returncode | dr.returncode | gr.returncode,
-                                    r.stdout + ur.stdout + dr.stdout + gr.stdout,
-                                    r.stderr + ur.stderr + dr.stderr + gr.stderr)
+    # The fifth program: the flip DDIs of km/AppleAgxWddmDisplay.c (item 178-flips; flips.py).
+    fspec = importlib.util.spec_from_file_location('flips', HERE / 'flips.py')
+    flips = importlib.util.module_from_spec(fspec)
+    fspec.loader.exec_module(flips)
+    fr, _, fabsent, finputs = flips.build_and_run(tree, out)
+    r = subprocess.CompletedProcess(r.args, r.returncode | ur.returncode | dr.returncode | gr.returncode | fr.returncode,
+                                    r.stdout + ur.stdout + dr.stdout + gr.stdout + fr.stdout,
+                                    r.stderr + ur.stderr + dr.stderr + gr.stderr + fr.stderr)
     cases, rules = {}, {}
     for line in r.stdout.splitlines():
         m = re.match(r'^(PASS|FAIL) (\S+) (\S+): ', line)
@@ -340,14 +346,15 @@ def main():
                         d / 'km/AppleAgxWddmMemory.c', HERE / 'shim.h', HERE / 'model.c', HERE / 'cases.c',
                         HERE / 'cpu-users-shim.h', HERE / 'cpu-users-model.c', HERE / 'cpu-users-cases.c',
                         d / 'km/AppleAgxWddmDisplay.c', HERE / 'display-model.c', HERE / 'display-cases.c',
-                        *gsrcs, Path(__file__).resolve()]}
+                        *gsrcs, *finputs, Path(__file__).resolve()]}
     result = {'schema': 'j813-paging-model-v1', 'tree': str(tree), 'commit': commit, 'tree_dirty': dirty,
               'inputs': inputs, 'generated_sha256': sha((out / 'gen-paging.c').read_bytes()),
               'absent_functions': absent,
               'exit_code': r.returncode,
               'ran_to_end': 'PAGING-MODEL END' in r.stdout and 'CPU-USERS END' in r.stdout and
-                            'DISPLAY-REMOVAL END' in r.stdout and 'GPU-OFF END' in r.stdout,
-              'absent_display_functions': dabsent, 'absent_memory_functions': mabsent,
+                            'DISPLAY-REMOVAL END' in r.stdout and 'GPU-OFF END' in r.stdout and
+                            'FLIPS END' in r.stdout,
+              'absent_display_functions': dabsent, 'absent_flip_functions': fabsent, 'absent_memory_functions': mabsent,
               'rules': rules, 'cases': cases}
     (out / 'result.json').write_text(json.dumps(result, indent=1, sort_keys=True) + '\n')
     print(r.stdout[-6000:])

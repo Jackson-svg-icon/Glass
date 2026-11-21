@@ -1,0 +1,132 @@
+# Failure modes for item 178-flips (written before the tests and the code)
+
+Written 2026-11-21 13:58 EST, at a254ea6f, before the cases (flips-cases.c) and before any change to km/AppleAgxWddmDisplay.c.
+
+## The rule
+
+The coordinator's shape: SetVidPnSourceAddress never fails for a state the driver made itself. That covers:
+- the quiesce or publication closed;
+- the poison;
+- no free flip slot.
+
+For those, the call returns success, and the flip is dropped and counted. The NULL hAllocation case follows Microsoft's page for the DDI.
+
+Microsoft's page for DXGKARG_SETVIDPNSOURCEADDRESS calls hAllocation "If non-NULL, a handle that the display miniport driver assigned to the allocation", and puts the duty to reprogram the hardware on that case only. So NULL is a legal input. The driver then has nothing new to program, and it keeps scanning what it scans.
+
+Every converted case keeps its own counter, and that counter must survive to the end-of-boot read. A dropped flip must not leave dxgkrnl waiting for a completion that never comes. Microsoft's page for DxgkDdiSetVidPnSourceAddress says that after a flip the driver "must pass the DXGK_INTERRUPT_CRTC_VSYNC interrupt type ... to report the effective scan address". An MPO3 flip completes through its PresentId (DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2).
+
+The DDI entry points are:
+- DxgkDdiSetVidPnSourceAddress (AgxwSetVidPnSourceAddress);
+- the base MPO revision, MPO2 and MPO3, all of which end in AgxwSetVidPnSourceAddressInternal;
+- the MPO plane-off path (AgxwDisplayQueueMpoPlaneDisable).
+
+## What the call answers
+
+- F1. A converted case still fails. Any of the following, through any entry, gives a non-success status:
+  - the display not started (after the stop);
+  - publication closed;
+  - poisoned;
+  - no free slot;
+  - a NULL allocation on the legacy DDI.
+
+  The entries are the legacy DDI, the base MPO, MPO3, and the MPO3 and base plane-off.
+- F2. A converted case returns success but keeps something:
+  - a flip slot left Busy, which leaks a slot;
+  - an allocation reference never dropped;
+  - the publication gate entered and not left. Its count then never drains, so the next quiesce returns STATUS_DEVICE_BUSY from the stop, which is worse than today.
+- F3. A converted case changes scan-out state it has no business changing:
+  - DisplayResyncAllocation or DisplayResyncAddress;
+  - DisplayFlipGeneration or DisplaySetAddressAcceptedGeneration;
+  - a slot's flags or MPO state;
+  - the turnaround stage timestamps.
+- F4. A refusal that is not the driver's own state is converted by mistake. These must keep their status, and they must not be counted as drops:
+  - NULL Args or the wrong VidPnSourceId;
+  - flags outside the mask, or FlipImmediate together with FlipOnNextVSync;
+  - driver private data;
+  - no QueueDpc callback;
+  - an allocation that cannot be referenced;
+  - MPO3's FlipImmediate, post-composition, attribute and context refusals (item 6 in REFUSALS-FATAL.md is not this item);
+  - the MPO wrappers' NULL plane allocation: their pages carry no "If non-NULL" sentence, and Check refuses those shapes.
+- F5. A NULL allocation that also carries an invalid flag (a stereo bit, say) gets success, because the NULL test runs before the flag test. The NULL case must be decided after the parameter checks.
+- F6. The ordinary flip changes. That would show in any of these:
+  - its status;
+  - the slot's view, address, generation or flags (FlipOnNextVSync | FROM_SET_ADDRESS);
+  - the resync capture;
+  - the accepted counter or the trace reason ACCEPTED;
+  - the gate count after the call;
+  - the service request (AgxwCompletionQueueServiceDpc).
+
+## Counting and the end-of-boot read
+
+- F7. A drop is counted wrongly: not at all, under the wrong case, or twice. One way to count twice is in the trace's rejected counter and in the drop counter.
+- F8. The counts never reach the registry:
+  - The flips run at DIRQL (FlipOnVSyncMmIo is TRUE in Caps.c, so dxgkrnl calls the DDI at DIRQL), and DIRQL cannot write the registry.
+  - The drops after the quiesce happen after its last write.
+  - A rate-limited writer leaves a stale value.
+
+  Wanted: forced writes at PASSIVE at the end of the quiesce (every stop) and at RemoveDevice (AgxwFinalizeDisplayFlip). Each forced write is followed by ZwFlushKey, so it survives a bugcheck right after.
+- F9. The registry is written at DIRQL: ZwSetValueKey or IoOpenDeviceRegistryKey from the DDI. That is a bugcheck. The writer must test PASSIVE and never be reached at DIRQL.
+- F10. The record persists a kernel pointer (K1). It may hold counts, reasons and statuses only.
+- F11. The record layout drifts and the reader misreads it. The record needs:
+  - a magic, a version and its own size;
+  - a static assert on the size;
+  - one value name.
+- F12. The existing AgxwSetAddressTrace changes meaning. Wanted:
+  - a drop's status is SUCCESS and its reason is the case's own code (POISONED, NO_SLOT, ...), which is the detail;
+  - DisplaySetAddressRejectedCount counts failures only, so that accepted + rejected + drops = calls.
+- F13. New AGXW_ADAPTER fields move a frozen crash-forensics offset. Wanted: append at the tail and re-pin only the size assert.
+
+## Completion: dxgkrnl must not wait for a flip that never comes
+
+- F14. A dropped flip is never reported. For a legacy flip, no CRTC_VSYNC ever names its PrimaryAddress. For MPO3, no VSYNC_INFO2 names its PresentId. dxgkrnl then holds the flip outstanding. Display.c records the measured consequence: "0.1.757's SUCCESS return strand the caller and TDR the adapter".
+- F15. The completion goes out of order. If a dropped (newer) flip's datum is reported and an older queued flip's completion then reports its older address, the cookie moves backwards. For MPO3, that is a PresentId going backwards. An older flip still counts as outstanding while:
+  - a flip slot is Busy;
+  - DisplayPendingPresent is in use;
+  - an MPO3 completion is still pending (the one completion slot).
+- F16. The completion goes out early: it is reported while older flips are still queued. dxgkrnl would then retire buffers the panel may still read. Same rule as F15.
+- F17. Under poison the vsync worker never runs, because AgxwDisplayVsyncCanNotify requires DisplayFlipPoisoned == 0. The drop's completion is never reported, so every flip after a poison strands dxgkrnl.
+- F18. The poison gate is relaxed too far. Vsync must not report under poison with nothing to retire. Above all it must not report after the stop: no DxgkCbNotifyInterrupt once StopDevice has disabled vsync (DisplayVsyncEnabled 0) or cleared DisplayStarted.
+- F19. A NULL allocation or a ModeChange-only zero primary becomes the retirement cookie. Display.c records the 0.1.776 capture: a zero cookie stalls every flip.
+- F20. The cookie rule for a drop differs from the completion's, at the drain:
+  - the J813 unified owner: every SetVidPnSourceAddress present (FROM_SET_ADDRESS);
+  - other owners: content-promised flags (FlipImmediate or FlipOnNextVSync) only;
+  - a plane-off: never a cookie.
+- F21. A drop's latched completion leaks into the next epoch. After a stop and a start, an old cookie or PresentId would be reported. Wanted: the latch is cleared at AgxwInitializeDisplayFlip and at AgxwStartDisplayFlip's publication.
+- F22. A newer accepted flip does not supersede the latch, so the drop's datum is reported after the newer flip's.
+- F23. The DDI (DIRQL, the latch's writer) races the vsync worker (PASSIVE, its publisher):
+  - torn values: one drop's cookie published with another's PresentId;
+  - the newest drop lost because the worker marked an older one published.
+
+  Wanted: a sequence count around the values, and a compare-exchange on the latch state. (desk: the model is single-threaded.)
+- F24. MPO3's one completion slot is overwritten. A drop must not replace a pending PresentId.
+- F25. A drop during the stop is reported after the stop. Vsync is off then, and the latch must stay unpublished until it is cleared at the next start.
+
+## Kernel constraints
+
+- F26. The DDI's drop path uses something that is not DIRQL-safe: a spin lock, a pushlock, the registry, an allocation, a journal call. AgxwG17RenderJournal takes a spin lock and is "any IRQL <= DISPATCH". The drop path may use interlocked operations only.
+- F27. A new import. The kernel check allows only KeReadStateTimer as new.
+- F28. A poison setter's state cannot be told apart in the evidence. Wanted: the last poisoned drop keeps DisplayFlipPoisonReason and DisplayFlipLastStatus. 3915 (protocol error) sets no reason, and its status is DEVICE_PROTOCOL_ERROR. The setters:
+  - 479, initialize: reason RESET;
+  - 912, quiesce: STOP;
+  - 1953, completion overflow: NO_SLOT;
+  - 2772, abandoned swap: INCOMPAT;
+  - 2789, not completed: NOT_COMPLETED;
+  - 3915, protocol error: no reason;
+  - 4192, 4209 and 4243, the power-wake transaction: OTHER.
+
+## Where the shape may not fit (to settle while writing the code)
+
+- S1. MPO3's page lists STATUS_RETRY for a driver that "failed to queue a request to the hardware due to pending flips". That would be the documented answer for no free slot on MPO3. But it sits in the hardware flip queue model (WDDM 3.0), and this driver is 0x6003. The shape says success, which is what the code does.
+- S2. A base-MPO plane-off carries no PresentId. The base vsync payload reports the active plane state. A dropped plane-off is never reported as disabled.
+- S3. Flips after StopDevice cannot be completed, since no vsync is left to report from. They are counted only.
+- S4. A drop at no-slot while slots stay stuck (a wedged worker) is completed only once the queue drains or a newer accepted flip supersedes it. That is no worse than the older flips stuck in the same queue.
+
+## The harness itself
+
+- H1. The copied functions differ from the tree's. They are taken from the file's text by name, as in display-removal. The new drop helpers are found by their prefix (AgxwDisplayFlipDrop), so an older tree builds without them, and the cases needing them FAIL.
+- H2. A stub hides a behaviour:
+  - the registry model asserts PASSIVE on every open and write;
+  - the lock models assert PASSIVE;
+  - the interrupt model records every notification;
+  - the reference model counts references, so a leak shows.
+- H3. The model is single-threaded, so F23 is read, not driven.

@@ -1,0 +1,228 @@
+/* SPDX-License-Identifier: MIT */
+/* The fifth program, flips (item 178-flips): what the REAL flip DDIs of
+ * km/AppleAgxWddmDisplay.c reach outside the bodies copied into gen-flips.c.
+ * Included before those bodies (one translation unit, so the sliced
+ * AGXW_ADAPTER is visible). What each stand-in records, and why it cannot
+ * hide the item's failure modes (FAILURE-MODES-178-flips.md):
+ * - IRQL is the case's: a DDI call runs at HARNESS_DIRQL, as dxgkrnl calls a
+ *   FlipOnVSyncMmIo driver. A registry open or write above PASSIVE, or a
+ *   pushlock above APC_LEVEL, is counted as a violation (F9, F26), never
+ *   performed.
+ * - The registry keeps every value written to the driver key, its writes and
+ *   its flushes (F8): the end-of-boot read is a read of these values.
+ * - Allocations count their references, so a drop that keeps one shows
+ *   (F2).
+ * - DxgkCbNotifyInterrupt records every report dxgkrnl received: the legacy
+ *   address, the base MPO plane's address, the MPO2 PresentIds (F14-F19,
+ *   F25); a report made after the case marked the adapter stopped is
+ *   counted. */
+#include "agx_time.h"
+
+static struct {
+    int irql;
+    int lock_held, critical;
+    unsigned violations;            /* registry above PASSIVE, pushlock above APC_LEVEL */
+    unsigned reg_opens, reg_flushes;
+    struct { char name[64]; uint8_t data[256]; ULONG size; unsigned writes; } reg[16];
+    struct { int type; int64_t value; } report[1024];
+    unsigned report_n;
+    unsigned notifies, notify_after_stop;
+    int stopped;                    /* StopDevice has returned (the case says so) */
+    unsigned queue_dpc, service_requests, completion_dpcs;
+    LONG64 qpc;
+    unsigned trace_writes;
+    int synchronize_fails;          /* AgxwSynchronizeDxgkInterrupt answers busy */
+} M;
+
+/* ---------------------------------------------------------------- IRQL, locks */
+KIRQL KeGetCurrentIrql(void) { return (KIRQL)M.irql; }
+void KeEnterCriticalRegion(void) { M.critical++; }
+void KeLeaveCriticalRegion(void) { M.critical--; }
+void ExAcquirePushLockExclusive(EX_PUSH_LOCK *lock)
+{
+    if (M.irql > APC_LEVEL) M.violations++;
+    assert(!lock->held);
+    lock->held = 1;
+    M.lock_held++;
+}
+void ExReleasePushLockExclusive(EX_PUSH_LOCK *lock) { assert(lock->held); lock->held = 0; M.lock_held--; }
+void ExAcquirePushLockShared(EX_PUSH_LOCK *lock) { ExAcquirePushLockExclusive(lock); }
+void ExReleasePushLockShared(EX_PUSH_LOCK *lock) { ExReleasePushLockExclusive(lock); }
+
+/* ---------------------------------------------------------------- time */
+LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER frequency)
+{
+    LARGE_INTEGER v;
+    if (frequency) frequency->QuadPart = 10000000;
+    v.QuadPart = ++M.qpc;
+    return v;
+}
+ULONG64 KeQueryInterruptTime(void) { return (ULONG64)M.qpc; }
+ULONG64 _ReadStatusReg(int reg) { (void)reg; return (ULONG64)(M.qpc * 24); }
+NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE mode, BOOLEAN alertable, PLARGE_INTEGER interval)
+{
+    (void)mode; (void)alertable;
+    M.qpc += interval != NULL && interval->QuadPart < 0 ? -interval->QuadPart : 10000;
+    return STATUS_SUCCESS;
+}
+struct agxw_kmd_wait_record *AgxwKmdWaitRecord(PAGXW_ADAPTER Adapter) { (void)Adapter; return NULL; }
+
+/* ---------------------------------------------------------------- pool, timers, DPCs, work items */
+void *ExAllocatePool2(ULONG64 flags, SIZE_T bytes, ULONG tag) { (void)flags; (void)tag; return calloc(1, bytes); }
+void ExFreePoolWithTag(void *p, ULONG tag) { (void)tag; free(p); }
+void ExFreePool(void *p) { free(p); }
+void ExQueueWorkItem(PWORK_QUEUE_ITEM item, WORK_QUEUE_TYPE type) { (void)type; item->Queued = 1; }
+PEX_TIMER ExAllocateTimer(PEXT_CALLBACK callback, PVOID context, ULONG attributes)
+{ (void)callback; (void)context; (void)attributes; return NULL; }
+BOOLEAN ExCancelTimer(PEX_TIMER timer, PVOID parameters) { (void)timer; (void)parameters; return TRUE; }
+BOOLEAN ExDeleteTimer(PEX_TIMER timer, BOOLEAN cancel, BOOLEAN wait, PVOID parameters)
+{ (void)timer; (void)cancel; (void)wait; (void)parameters; return TRUE; }
+BOOLEAN ExSetTimer(PEX_TIMER timer, LONGLONG due, LONGLONG period, PVOID parameters)
+{ (void)timer; (void)due; (void)period; (void)parameters; return TRUE; }
+void KeInitializeTimerEx(PKTIMER timer, TIMER_TYPE type) { (void)timer; (void)type; }
+BOOLEAN KeCancelTimer(PKTIMER timer) { (void)timer; return FALSE; }
+void KeInitializeDpc(PRKDPC dpc, PKDEFERRED_ROUTINE routine, PVOID context)
+{ dpc->routine = (void *)routine; dpc->context = context; }
+void KeFlushQueuedDpcs(void) {}
+void ExInitializeRundownProtection(PEX_RUNDOWN_REF r) { (void)r; }
+BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF r) { (void)r; return TRUE; }
+void ExReleaseRundownProtection(PEX_RUNDOWN_REF r) { (void)r; }
+void ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF r) { (void)r; }
+void ExReInitializeRundownProtection(PEX_RUNDOWN_REF r) { (void)r; }
+
+/* ---------------------------------------------------------------- registry (the driver key) */
+void RtlInitUnicodeString(PUNICODE_STRING s, PCWSTR text)
+{
+    size_t n = 0;
+    while (text[n]) n++;
+    s->Buffer = (WCHAR *)text; s->Length = (USHORT)(n * 2); s->MaximumLength = (USHORT)(n * 2 + 2);
+}
+NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT pdo, ULONG which, ACCESS_MASK access, PHANDLE key)
+{
+    (void)access;
+    if (M.irql != PASSIVE_LEVEL) { M.violations++; return STATUS_INVALID_DEVICE_STATE; }
+    assert(which == PLUGPLAY_REGKEY_DRIVER && pdo != NULL);
+    *key = (HANDLE)(uintptr_t)(0x4b450000u + ++M.reg_opens);
+    return STATUS_SUCCESS;
+}
+NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type, PVOID data, ULONG size)
+{
+    char n[64];
+    size_t i;
+    (void)key; (void)index; (void)type;
+    if (M.irql != PASSIVE_LEVEL) { M.violations++; return STATUS_INVALID_DEVICE_STATE; }
+    for (i = 0; i < name->Length / 2u && i + 1 < sizeof(n); i++) n[i] = (char)name->Buffer[i];
+    n[i] = 0;
+    for (unsigned k = 0; k < 16u; k++) {
+        if (M.reg[k].name[0] == 0 || !strcmp(M.reg[k].name, n)) {
+            snprintf(M.reg[k].name, sizeof(M.reg[k].name), "%s", n);
+            M.reg[k].size = size < sizeof(M.reg[k].data) ? size : (ULONG)sizeof(M.reg[k].data);
+            memcpy(M.reg[k].data, data, M.reg[k].size);
+            M.reg[k].writes++;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+NTSTATUS ZwFlushKey(HANDLE key) { (void)key; if (M.irql != PASSIVE_LEVEL) M.violations++; M.reg_flushes++; return STATUS_SUCCESS; }
+NTSTATUS ZwClose(HANDLE h) { (void)h; return STATUS_SUCCESS; }
+static const uint8_t *model_reg(const char *name, ULONG *size, unsigned *writes)
+{
+    for (unsigned k = 0; k < 16u; k++)
+        if (!strcmp(M.reg[k].name, name)) { *size = M.reg[k].size; if (writes) *writes = M.reg[k].writes; return M.reg[k].data; }
+    *size = 0;
+    if (writes) *writes = 0;
+    return NULL;
+}
+
+/* ---------------------------------------------------------------- allocations */
+typedef struct flips_alloc { int live; LONG refs; UINT width, height; D3DDDIFORMAT format; } FLIPS_ALLOC;
+static FLIPS_ALLOC FA[16];
+static FLIPS_ALLOC *fa_of(HANDLE h)
+{
+    for (unsigned k = 0; k < 16u; k++)
+        if (h == (HANDLE)&FA[k]) return &FA[k];
+    return NULL;
+}
+BOOLEAN AgxwReferenceDisplayAllocation(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, PAGXW_DISPLAY_ALLOCATION_VIEW View)
+{
+    FLIPS_ALLOC *a = fa_of(AllocationHandle);
+    (void)Adapter;
+    if (a == NULL || !a->live) return FALSE;
+    a->refs++;
+    memset(View, 0, sizeof(*View));
+    View->Allocation = AllocationHandle;
+    View->Width = a->width;
+    View->Height = a->height;
+    View->Format = a->format;
+    View->Size = (uint64_t)a->width * a->height * 4u;
+    return TRUE;
+}
+VOID AgxwDereferenceDisplayAllocation(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    FLIPS_ALLOC *a = fa_of(AllocationHandle);
+    (void)Adapter;
+    if (a != NULL) a->refs--;
+}
+VOID AgxwDereferenceDisplayPhysicalPagesLocked(PAGXW_ADAPTER Adapter, PAGXW_DISPLAY_PHYSICAL_REFERENCE References,
+                                               SIZE_T ReferenceCount)
+{ (void)Adapter; (void)References; (void)ReferenceCount; }
+
+/* ---------------------------------------------------------------- the display's other halves */
+NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(PAPPLE_DISPLAY_DEVICE Device) { (void)Device; return STATUS_SUCCESS; }
+/* Static in Display.c, not under test here: the flip worker, the resync
+ * worker and the park DPC are only named (work items, the DPC). */
+static VOID AgxwDisplayFlipWorker(PVOID Context) { (void)Context; }
+static VOID AgxwDisplayResyncWorker(PVOID Context) { (void)Context; }
+static VOID AgxwDisplayParkDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2) { (void)Dpc; (void)Context; (void)A1; (void)A2; }
+BOOLEAN AgxwCompletionQueueServiceDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; M.service_requests++; return TRUE; }
+BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; M.completion_dpcs++; return TRUE; }
+VOID AgxwWriteSetAddressTrace(PAGXW_ADAPTER Adapter, enum agxw_diagnostics_persistence_reason Reason)
+{
+    (void)Adapter; (void)Reason;
+    if (M.irql == PASSIVE_LEVEL) M.trace_writes++;
+}
+
+/* ---------------------------------------------------------------- dxgkrnl */
+#define REPORT_LEGACY 1
+#define REPORT_MPO 2
+#define REPORT_MPO2 3
+static VOID ModelNotifyInterrupt(HANDLE device, const DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
+{
+    (void)device;
+    M.notifies++;
+    if (M.stopped) M.notify_after_stop++;
+    if (M.report_n >= 1024u) return;
+    if (data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+        M.report[M.report_n].type = REPORT_LEGACY;
+        M.report[M.report_n++].value = data->CrtcVsync.PhysicalAddress.QuadPart;
+    } else if (data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY) {
+        M.report[M.report_n].type = REPORT_MPO;
+        M.report[M.report_n++].value = data->CrtcVsyncWithMultiPlaneOverlay.MultiPlaneOverlayVsyncInfoCount ?
+            data->CrtcVsyncWithMultiPlaneOverlay.pMultiPlaneOverlayVsyncInfo[0].PhysicalAddress.QuadPart : -1;
+    } else if (data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+        for (UINT i = 0; i < data->CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount && M.report_n < 1024u; i++) {
+            M.report[M.report_n].type = REPORT_MPO2;
+            M.report[M.report_n++].value = (int64_t)data->CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo[i].PresentId;
+        }
+    }
+}
+static BOOLEAN ModelQueueDpc(HANDLE device) { (void)device; M.queue_dpc++; return TRUE; }
+static NTSTATUS ModelSynchronize(HANDLE device, PKSYNCHRONIZE_ROUTINE routine, PVOID context, ULONG message,
+                                 PBOOLEAN result)
+{
+    int was = M.irql;
+    (void)device; (void)message;
+    M.irql = HARNESS_DIRQL;
+    BOOLEAN r = routine(context);
+    M.irql = was;
+    if (result) *result = r;
+    return STATUS_SUCCESS;
+}
+NTSTATUS AgxwSynchronizeDxgkInterrupt(PAGXW_ADAPTER Adapter, PKSYNCHRONIZE_ROUTINE SynchronizeRoutine, PVOID Context,
+                                      ULONG MessageNumber, PBOOLEAN ReturnValue)
+{
+    (void)Adapter;
+    if (M.synchronize_fails) { if (ReturnValue) *ReturnValue = FALSE; return STATUS_DEVICE_BUSY; }
+    return ModelSynchronize(NULL, SynchronizeRoutine, Context, MessageNumber, ReturnValue);
+}
