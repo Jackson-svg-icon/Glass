@@ -17,7 +17,7 @@ Design decision 5 (2026-11-21). This states what `km/AppleAgxWddmPaging.c`, the 
 ## How it is moved and released
 
 - TRANSFER is a CPU copy (`AgxwMemoryPagingTransferLocked`). VIRTUAL_TRANSFER and VIRTUAL_FILL run on the adapter-global paging context, resolved through the allocation. DISCARD_CONTENT and NOTIFY_RESIDENCY have nothing to do and succeed.
-- UNMAP turns the range into a dummy and sets its PFNs to INVALID. A twin whose backing lies wholly inside the range is detached (unbound) but kept in use, because a root or parent may still reach it. A twin whose 16 KiB backing the range cuts makes the unmap refuse before anything changes.
+- UNMAP turns the range into a dummy and sets its PFNs to INVALID. A twin whose backing lies wholly inside the range is detached (unbound) but kept in use, because a root or parent may still reach it. A twin whose 16 KiB backing the range cuts is detached the same way (ruling 5): it stays ours until DestroyProcess, the GPU keeps walking it (our memory, not VidMm's pages), it is no longer bound to aperture pages VidMm has taken back, so a TABLE resolve of that offset gets no address, and a later map of other pages there cannot rebind it (a rebind needs all four of its canonical pages in one allocationless mapping). Its entries are not touched by the unmap; leaves elsewhere naming the range's pages are revoked (rule A).
 - Neither the unmap nor anything else touches entries that the twins already hold. A leaf written while a range was mapped keeps naming that range's old pages until VidMm sends an UPDATE that invalidates it.
 - Standard primaries also have a GPU shadow, copied out to the CPU backing when the job that drew them retires, and two driver-owned snapshot slots for scan-out. Their readiness (`AgxwStandardBackingMutationReadyLocked`) is what "owner busy" means below.
 
@@ -53,7 +53,7 @@ Design decision 5 (2026-11-21). This states what `km/AppleAgxWddmPaging.c`, the 
     - (fixed in the commit after 909dca9: an exact replay of a live map whose owner is busy is now answered before any owner is asked; c4 PASS);
     - (cannot happen, item 4: the ledger has one entry per aperture page and its entries are disjoint page intervals; c5_ledger_full deleted with that reason, c5_ledger_cannot_fill PASS);
     - (fixed, ruling 3 as corrected: an unmap of a range the display holds revokes the range for the display (no new flip takes it) and asks the flip worker to move scan-out off it and remove it from the display's DART, whether or not the switch is acknowledged; it completes only once the display holds nothing of the range, waiting outside DeviceLock at most 1 s for our worker; a switch not acknowledged within the frame marks the display path lost; c7, c7b, c7c, c7d, c7e PASS; c7f, our worker never removing it, fails as designed);
-    - an unmap that cuts a 16 KiB table page (c8, detail 213).
+    - (fixed, ruling 5: an unmap that cuts a 16 KiB table page succeeds; its twin is detached as a contained one is, see below; c8 PASS).
   - Operation codes the dispatcher does not handle answer the same fatal status (c9 NOTE lines). Whether Windows sends any of them to this driver is in `REFUSALS-FATAL.md`.
 - **R4. An update or unmap that fails changes nothing.** HOLDS where tested: every refused case above leaves the ledger and the snapshot as they were (c2's views stay equal).
 - **R5. A twin is never freed while a root or parent can reach it.** HOLDS by construction: detach at unmap, free only at DestroyProcess or by reclaim with no references (a2 PASS; reclaim not driven here).

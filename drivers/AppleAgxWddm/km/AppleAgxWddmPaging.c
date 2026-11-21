@@ -1541,10 +1541,10 @@ static NTSTATUS AgxwPageTableShadowUnmapPreflightLocked(
         classification = agxw_page_table_shadow_unmap_classify(
             shadow->BackingAperturePage, FirstAperturePage,
             NumberOfPages);
-        if (classification == AGXW_SHADOW_UNMAP_PARTIAL) {
-            AgxwPageTableTransactionAbortLocked(transaction);
-            return STATUS_INVALID_DEVICE_STATE;
-        }
+        /* Ruling 5: a range that cuts a table page's 16 KiB is no longer
+         * refused; its twin is detached as a contained one is
+         * (AgxwDetachPageTableShadowsForUnmapLocked). */
+        AGXW_UNUSED(classification);
     }
     *TransactionOut = transaction;
     return STATUS_SUCCESS;
@@ -1565,9 +1565,15 @@ static VOID AgxwDetachPageTableShadowsForUnmapLocked(
         if (!shadow->InUse || !shadow->BackingBound) {
             continue;
         }
+        /* Ruling 5: a twin whose 16 KiB the range cuts (PARTIAL) is detached
+         * like one it contains: it stays ours until DestroyProcess, the GPU
+         * keeps walking it (our memory, not VidMm's pages), it is no longer
+         * bound to aperture pages VidMm has taken back, and a later map of
+         * other pages there cannot rebind it (a rebind needs all four of its
+         * canonical pages in one mapping). */
         if (agxw_page_table_shadow_unmap_classify(
                 shadow->BackingAperturePage, FirstAperturePage,
-                NumberOfPages) == AGXW_SHADOW_UNMAP_CONTAINED) {
+                NumberOfPages) != AGXW_SHADOW_UNMAP_DISJOINT) {
             /* Preserve LastBacking* as the exact owner-qualified historical
              * identity for a later per-context SetRootPageTable callback. */
             shadow->BackingAperturePage = 0u;

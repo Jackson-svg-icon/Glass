@@ -32,7 +32,7 @@ Cross-cutting fact: every non-success inside DxgkDdiBuildPagingBuffer becomes ST
 7. Display holding (UNMAP 212). **Open.**
 8. Non-J813 only: user flip packets with Flags.Value != 0, same-segment TRANSFER and unhandled FILL on the local segment. **Open.**
 
-Also from the paging tests, not in the list above: an unmap that cuts a 16 KiB table page is refused (UNMAP 213, case c8). **Open.** Operation codes the dispatcher does not handle answer the fatal status (case c9 NOTE lines; the audit's A1 says which ones Windows may send to this driver). **Open** where the audit says unclear.
+Also from the paging tests, not in the list above: an unmap that cuts a 16 KiB table page (UNMAP 213, case c8): **fixed** (ruling 5): the cut twin is detached as a contained one is and the unmap succeeds; 213 remains only for the page-table transaction already in use (class 1: every Begin is paired with Commit or Abort under DeviceLock). Operation codes the dispatcher does not handle answer the fatal status (case c9 NOTE lines; the audit's A1 says which ones Windows may send to this driver). **Open** where the audit says unclear.
 
 ---
 

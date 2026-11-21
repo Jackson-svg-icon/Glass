@@ -570,8 +570,11 @@ static void c_unmap_cuts_table_page(void)
 
     begin("C", "c8_unmap_cuts_table_page");
     sh = bind_twin(0, 512, 0x200000u, &sm);
-    su = vidmm_unmap(NULL, NULL, 514, 4);   /* half of the table page, and two pages beyond */
-    CHECK(sm == 0 && sh->BackingBound, "setup: the table page is mapped and its twin bound (0x%08x)", sm);
+    {
+        BOOLEAN bound_before = sh->BackingBound;   /* read before the unmap, which may detach it */
+        su = vidmm_unmap(NULL, NULL, 514, 4);   /* half of the table page, and two pages beyond */
+        CHECK(sm == 0 && bound_before, "setup: the table page is mapped and its twin bound (0x%08x)", sm);
+    }
     CHECK(legal_answer(su), "an unmap that cuts a 16 KiB table page is not refused (0x%08x, detail %ld)",
           su, (long)A.PagingFailureDetail);
     {
