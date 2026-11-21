@@ -6169,9 +6169,10 @@ static ULONG AgxwNotEstablishedClass(LONG Detail)
  * class (PagingNotEstablished, PagingNotEstablishedLastDetail), latched as
  * the first-failure record if none is, and journalled (rule C detail 35);
  * and the process that owns the tables is marked. The paging process (the
- * system process, hProcess NULL, or a system-flagged one) stops there,
- * counted in PagingSystemNotEstablished, with no GPU off (the coordinator's
- * ruling 1): the GPU walks no system process's tables, the VIRTUAL op plans
+ * system process, hProcess NULL, or a system-flagged one) stops there when
+ * its entries were written invalid, counted in PagingSystemNotEstablished,
+ * with no GPU off (the coordinator's ruling 1; where nothing could be
+ * placed, the off, as before): the GPU walks no system process's tables, the VIRTUAL op plans
  * from the allocation's own ledger (rows T3-T8 decide when content is at
  * stake), and the one other reader, COPY, takes the off itself when a range
  * finds no twin after such a hole. A process that is gone (our bookkeeping
@@ -6239,7 +6240,9 @@ static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
             (ULONG)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel, flags);
         return STATUS_SUCCESS;
     }
-    if (paging) {
+    /* The review of ruling 1: no off only where the entries were written
+     * invalid; otherwise the paging process's old entries stay live. */
+    if (paging && placed) {
         (VOID)InterlockedIncrement(&Adapter->PagingSystemNotEstablished);
         return STATUS_SUCCESS;
     }

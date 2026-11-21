@@ -148,7 +148,7 @@ UPDATE_PAGE_TABLE, AgxwUpdatePageTable (3644), with the drop in AgxwUpdatePageTa
   - with `PagingNotEstablishedLastDetail`.
 - It is latched as the first-failure record if none is, and journalled (rule C detail 35, the class in the where's count).
 - A guarded process is marked.
-- The paging process (hProcess NULL, or system-flagged) stops there, with no GPU off (the coordinator's ruling 1, `PagingSystemNotEstablished`). COPY, the other reader of its leaves, takes the GPU off when a range finds no twin after such a hole (`PagingCopyHoleGpuOffs`).
+- The paging process (hProcess NULL, or system-flagged) stops there, with no GPU off, when its entries were written invalid (the coordinator's ruling 1, `PagingSystemNotEstablished`). Where they could not be placed, the GPU goes off. COPY, the other reader of its leaves, takes the GPU off when a range finds no twin after such a hole (`PagingCopyHoleGpuOffs`).
 - A process that is gone takes the adapter dead by the confirmed-off path, whose failure (197) is the one stop.
 - At the end of boot these are the registry values `AgxwP8Upd*` (PART8-REPORT.md).
 
