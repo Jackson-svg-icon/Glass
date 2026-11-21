@@ -238,6 +238,8 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG RawTablePages;
     /* Part 4 (interlocked): sticky-cause flips dropped under R1. */
     volatile LONG StickyDrops;
+    /* Rule B (interlocked): twin-reserve exhaustions. */
+    volatile LONG TwinExhaustions;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -454,6 +456,26 @@ VOID AgxwG17RenderJournalRawTablePage(PAGXW_ADAPTER Adapter, ULONG Where, ULONGL
         return;
     AgxwG17rRecord(st, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_RAW_TABLE_PAGE, 0, Where,
                    ((ULONGLONG)count << 32) | (frame > 0xffffffffu ? 0xffffffffu : frame));
+}
+
+/* Rule B: the twin reserve exhausted. DeviceLock held; counted, journalled
+ * at counts 1, 2, 4, ... (layout at AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED). */
+_Use_decl_annotations_
+VOID AgxwG17RenderJournalTwinExhausted(PAGXW_ADAPTER Adapter, ULONG ProcessTwins, ULONG ReserveInUse,
+                                       ULONG64 ProcessId)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONG count;
+
+    if (st == NULL)
+        return;
+    count = (ULONG)InterlockedIncrement(&st->TwinExhaustions);
+    if (count == 0u || (count & (count - 1u)) != 0u)
+        return;
+    AgxwG17rRecord(st, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED, 0,
+                   (ProcessTwins > 0xffffu ? 0xffffu : ProcessTwins) |
+                       ((ReserveInUse > 0xffffu ? 0xffffu : ReserveInUse) << 16),
+                   ((ULONGLONG)count << 32) | (ProcessId & 0xffffffffu));
 }
 
 _Use_decl_annotations_

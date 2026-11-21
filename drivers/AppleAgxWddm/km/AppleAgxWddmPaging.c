@@ -835,6 +835,89 @@ static BOOLEAN AgxwFindPageTableShadowByCanonicalPhysicalLocked(
     return TRUE;
 }
 
+/* The twin reserve's diagnostics (the reserve stays 4,096), DeviceLock
+ * held: Owner's count of live twins moves by one, and a new high-water is
+ * kept on the process and, when it is the largest, on the adapter with the
+ * process's id (written as evidence at 1, 2, 4, ... twins). A twin of no
+ * process (VidMm's own tables) and a process DestroyProcess has already
+ * unlinked are not counted. */
+static VOID AgxwPageTableTwinOwnerNoteLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Owner, BOOLEAN Added)
+{
+    PAGXW_PROCESS process;
+
+    if (Adapter == NULL || Owner == NULL)
+        return;
+    for (process = Adapter->ProcessList; process != NULL;
+         process = process->Next) {
+        if ((HANDLE)process == Owner)
+            break;
+    }
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter)
+        return;
+    if (!Added) {
+        if (process->PageTableTwins != 0u)
+            process->PageTableTwins--;
+        return;
+    }
+    process->PageTableTwins++;
+    if (process->PageTableTwins <= process->PageTableTwinHighWater)
+        return;
+    process->PageTableTwinHighWater = process->PageTableTwins;
+    if ((LONG)process->PageTableTwinHighWater <=
+        Adapter->PageTableTwinProcessHighWater)
+        return;
+    Adapter->PageTableTwinProcessHighWater =
+        (LONG)process->PageTableTwinHighWater;
+    Adapter->PageTableTwinProcessHighWaterPid =
+        (LONG64)(ULONG_PTR)process->OwnerProcessId;
+    if ((process->PageTableTwinHighWater &
+         (process->PageTableTwinHighWater - 1u)) == 0u)
+        (VOID)InterlockedOr(
+            &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_TWINS);
+}
+
+/* The reserve could not give Owner's request a twin: the last exhaustion's
+ * process (id, ordinal, its live twins) on the adapter, journalled, and the
+ * evidence part due (flushed at 1, 2, 4, ... exhaustions). DeviceLock held. */
+static VOID AgxwPageTableTwinExhaustedLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Owner, LONG Count)
+{
+    PAGXW_PROCESS process = NULL;
+    ULONG64 process_id = 0u;
+    ULONG twins = 0u;
+
+    if (Owner != NULL) {
+        for (process = Adapter->ProcessList; process != NULL;
+             process = process->Next) {
+            if ((HANDLE)process == Owner)
+                break;
+        }
+    }
+    if (process != NULL && process->Magic == AGXW_PROCESS_MAGIC &&
+        process->Adapter == Adapter) {
+        process_id = (ULONG64)(ULONG_PTR)process->OwnerProcessId;
+        twins = process->PageTableTwins;
+        Adapter->PageTableTwinExhaustionOrdinal =
+            (LONG64)AgxwProcessOrdinalLocked(Adapter, Owner);
+    } else {
+        Adapter->PageTableTwinExhaustionOrdinal = 0;
+    }
+    Adapter->PageTableTwinExhaustionPid = (LONG64)process_id;
+    (VOID)InterlockedExchange(
+        &Adapter->PageTableTwinExhaustionProcessTwins, (LONG)twins);
+    (VOID)InterlockedOr(
+        &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_TWINS);
+    if (Count > 0 && (Count & (Count - 1)) == 0)
+        (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
+    AgxwG17RenderJournalTwinExhausted(
+        Adapter, twins,
+        (ULONG)InterlockedCompareExchange(
+            &Adapter->PageTableTwinReserveInUse, 0, 0),
+        process_id);
+}
+
 /* DeviceLock must be held. */
 static VOID AgxwReleasePageTableShadowLocked(
     PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Shadow)
@@ -842,6 +925,7 @@ static VOID AgxwReleasePageTableShadowLocked(
     if (Adapter == NULL || Shadow == NULL || !Shadow->InUse) {
         return;
     }
+    AgxwPageTableTwinOwnerNoteLocked(Adapter, Shadow->OwnerProcess, FALSE);
     AgxwPageTableShadowDiscardBacking(Adapter, Shadow);
     if (Adapter->PageTableShadowCount != 0u) {
         Adapter->PageTableShadowCount--;
@@ -1091,7 +1175,7 @@ static NTSTATUS AgxwPageTableTransactionBeginLocked(
 }
 
 static PAGXW_PAGE_TABLE_TWIN_RECORD AgxwPageTableTwinReserveLocked(
-    PAGXW_ADAPTER Adapter)
+    PAGXW_ADAPTER Adapter, HANDLE OwnerProcess)
 {
     PAGXW_PAGE_TABLE_TWIN_RECORD records =
         (PAGXW_PAGE_TABLE_TWIN_RECORD)
@@ -1120,8 +1204,9 @@ static PAGXW_PAGE_TABLE_TWIN_RECORD AgxwPageTableTwinReserveLocked(
         }
         return &records[index];
     }
-    (VOID)InterlockedIncrement(
-        &Adapter->PageTableTwinReserveExhaustions);
+    AgxwPageTableTwinExhaustedLocked(
+        Adapter, OwnerProcess,
+        InterlockedIncrement(&Adapter->PageTableTwinReserveExhaustions));
     return NULL;
 }
 
@@ -1210,7 +1295,7 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
     if (shadow == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     shadow->Prepared = TRUE;
-    twin = AgxwPageTableTwinReserveLocked(Adapter);
+    twin = AgxwPageTableTwinReserveLocked(Adapter, OwnerProcess);
     if (twin == NULL) {
         AgxwPageTableShadowDiscardBacking(Adapter, shadow);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1463,6 +1548,14 @@ static VOID AgxwPageTableTransactionCommitLocked(
                 plan->BackingAperturePage;
             shadow->LastBackingGeneration =
                 plan->BackingGeneration;
+        }
+        /* The reserve's diagnostics: a new twin counts for its owner; an
+         * existing one whose owner changes (an unowned twin claimed) moves. */
+        if (plan->NewShadow) {
+            AgxwPageTableTwinOwnerNoteLocked(Adapter, plan->OwnerProcess, TRUE);
+        } else if (shadow->OwnerProcess != plan->OwnerProcess) {
+            AgxwPageTableTwinOwnerNoteLocked(Adapter, shadow->OwnerProcess, FALSE);
+            AgxwPageTableTwinOwnerNoteLocked(Adapter, plan->OwnerProcess, TRUE);
         }
         shadow->OwnerProcess = plan->OwnerProcess;
         shadow->BackingBound = plan->BackingBound;

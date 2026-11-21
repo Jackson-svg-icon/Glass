@@ -948,6 +948,23 @@ static VOID AgxwWritePagingEvidenceKey(
                              L"AgxwShadowFirstProcessOrdinalHigh",
                              (ULONG64)Adapter->PagingShadowFirstProcessOrdinal);
     }
+    if ((What & AGXW_PAGING_EVIDENCE_TWINS) != 0u) {
+        /* The twin reserve (stays 4,096): its use per adapter and the largest
+         * per process, and the last exhaustion's process. */
+        AgxwVaDiagWriteDword(Key, L"AgxwTwinReserveCapacity",
+                             (ULONG)Adapter->PageTableTwinReserveCapacity);
+        AGXW_EVIDENCE_DWORD(L"AgxwTwinReserveInUse", PageTableTwinReserveInUse);
+        AGXW_EVIDENCE_DWORD(L"AgxwTwinReserveHighWater", PageTableTwinReserveHighWater);
+        AGXW_EVIDENCE_DWORD(L"AgxwTwinReserveExhaustions", PageTableTwinReserveExhaustions);
+        AGXW_EVIDENCE_DWORD(L"AgxwTwinProcessHighWater", PageTableTwinProcessHighWater);
+        AgxwVaDiagWriteQword(Key, L"AgxwTwinProcessHighWaterPidLow", L"AgxwTwinProcessHighWaterPidHigh",
+                             (ULONG64)Adapter->PageTableTwinProcessHighWaterPid);
+        AGXW_EVIDENCE_DWORD(L"AgxwTwinExhaustionProcessTwins", PageTableTwinExhaustionProcessTwins);
+        AgxwVaDiagWriteQword(Key, L"AgxwTwinExhaustionPidLow", L"AgxwTwinExhaustionPidHigh",
+                             (ULONG64)Adapter->PageTableTwinExhaustionPid);
+        AgxwVaDiagWriteQword(Key, L"AgxwTwinExhaustionOrdinalLow", L"AgxwTwinExhaustionOrdinalHigh",
+                             (ULONG64)Adapter->PageTableTwinExhaustionOrdinal);
+    }
     if ((What & AGXW_PAGING_EVIDENCE_GROUPS) != 0u) {
         AGXW_EVIDENCE_DWORD(L"AgxwGroupsDirectWb", PagingGroupsDirectWb);
         AGXW_EVIDENCE_DWORD(L"AgxwGroupsDirectWc", PagingGroupsDirectWc);

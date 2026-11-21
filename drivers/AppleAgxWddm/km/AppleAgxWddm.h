@@ -3888,6 +3888,17 @@ typedef struct _AGXW_ADAPTER {
     /* Item 4, appended: the longest walk of the aperture ledger (the entries
      * in use + 2 at its longest). */
     volatile LONG ApertureLedgerLongestWalk;
+    /* The twin reserve's diagnostics, appended (the reserve stays 4,096;
+     * PageTableTwinReserveInUse/HighWater/Exhaustions are the adapter's):
+     * the largest per-process high-water and that process's id, and the
+     * last exhaustion's process (id, ordinal, its live twins). Written
+     * under DeviceLock; read by the paging evidence part
+     * AGXW_PAGING_EVIDENCE_TWINS. */
+    volatile LONG PageTableTwinProcessHighWater;
+    volatile LONG PageTableTwinExhaustionProcessTwins;
+    LONG64 PageTableTwinProcessHighWaterPid;
+    LONG64 PageTableTwinExhaustionPid;
+    LONG64 PageTableTwinExhaustionOrdinal;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4243,8 +4254,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5ba08 for the paging rules' fields, appended after
  *    DisplayWorkerBreakCountS1 (earlier offsets unchanged): the revoke's
  *    scratch and count (ruling 1), the owner waits (ruling 2), the display
- *    removal (ruling 3) and the ledger's longest walk (item 4). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba08u,
+ *    removal (ruling 3) and the ledger's longest walk (item 4);
+ * -> 0x5ba28 for the twin reserve's diagnostics (appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5ba28u,
                "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, SubmitComputeExecFailureCount) == 0x5b158u,
@@ -4416,6 +4428,12 @@ typedef struct _AGXW_PROCESS {
     ULONG G17FirstDropOperation;
     ULONG G17FirstDropLevel;
     ULONG G17FirstDropFlags;
+    /* The twin reserve's diagnostics (the coordinator's decision of
+     * 2026-11-21: the reserve stays 4,096), DeviceLock: the live page-table
+     * twins this process owns and their high-water
+     * (AgxwPageTableTwinOwnerNoteLocked). */
+    ULONG PageTableTwins;
+    ULONG PageTableTwinHighWater;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
 struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
@@ -4539,6 +4557,8 @@ VOID AgxwVaDiagFlushIfDirty(
 #define AGXW_PAGING_EVIDENCE_SINGLE_PAGE 0x2
 #define AGXW_PAGING_EVIDENCE_SHADOW 0x4
 #define AGXW_PAGING_EVIDENCE_GROUPS 0x8
+/* The twin reserve: in use, high-waters, the last exhaustion's process. */
+#define AGXW_PAGING_EVIDENCE_TWINS 0x10
 VOID AgxwWritePagingEvidence(
     _In_ PAGXW_ADAPTER Adapter, _In_ ULONG What, _In_ BOOLEAN Flush);
 /* 0.19.18.0 (FAILURE-MODES-refusal-evidence.md P1-P4): AgxwG17RefusalRecord
@@ -4742,6 +4762,9 @@ VOID AgxwG17RenderJournalDirectPrimaryBusy(PAGXW_ADAPTER Adapter, ULONG VmId, UL
                                            BOOLEAN AllocationHeld, BOOLEAN RecordHeld,
                                            ULONGLONG GpuVa);
 VOID AgxwG17RenderJournalRawTablePage(PAGXW_ADAPTER Adapter, ULONG Where, ULONGLONG RawPhysical);
+/* The twin reserve exhausted (layout at AGXW_G17_REASON_TWIN_RESERVE_EXHAUSTED). */
+VOID AgxwG17RenderJournalTwinExhausted(PAGXW_ADAPTER Adapter, ULONG ProcessTwins, ULONG ReserveInUse,
+                                       ULONG64 ProcessId);
 /* Part 4: a sticky-cause flip dropped under R1 (flip worker, PASSIVE). */
 VOID AgxwG17RenderJournalStickyDrop(PAGXW_ADAPTER Adapter, ULONG Cause, ULONG64 Generation);
 /* L3: TRUE when Plan is a standard primary's plan (Memory.c's own test). */
