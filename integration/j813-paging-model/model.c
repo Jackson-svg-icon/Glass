@@ -22,8 +22,9 @@ static struct {
     NTSTATUS busy_status;                   /* what "busy" answers */
     UINT pctx;                              /* the system context's class */
     HANDLE paging_process;                  /* the process of a virtual op */
-    NTSTATUS update_status, drop_status, transfer_status;
-    unsigned raw_table_journal, updates, drops;
+    NTSTATUS transfer_status;
+    unsigned raw_table_journal;
+    uint64_t plan_size;                     /* every allocation's size (the paging plan) */
     BOOLEAN g14;                            /* AgxwUsesG17Backend answers FALSE */
     unsigned g17_flush_notes, tlbi;         /* FLUSH_TLB: G17 notes, per-ASID invalidations */
     /* SetRootPageTable: what hContext resolves to, what the G17 backend was handed */
@@ -66,6 +67,7 @@ static void model_reset(void)
 {
     memset(&model, 0, sizeof(model));
     model.busy_status = STATUS_DEVICE_BUSY;
+    model.plan_size = UINT64_C(64) << 20;
     model.pctx = AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL;
     model_irql = PASSIVE_LEVEL;
     model_lock_depth = 0;
@@ -135,7 +137,10 @@ BOOLEAN AgxwGetAllocationPagingPlan(PAGXW_ADAPTER Adapter, HANDLE Handle,
                                     struct agxw_allocation_plan *Plan)
 {
     (void)Adapter;
-    if (Plan != NULL) memset(Plan, 0, sizeof(*Plan));
+    if (Plan != NULL) {
+        memset(Plan, 0, sizeof(*Plan));
+        Plan->allocation_size = Plan->requested_size = model.plan_size;
+    }
     return model_allocation_index(Handle) >= 0;
 }
 
@@ -156,17 +161,8 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process
                                            const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *F)
 { (void)Adapter; (void)Process; (void)F; return model.transfer_status; }
 
-/* Paging.c functions this harness does not take (the UPDATE path,
- * the evidence writer, the system-context lookups): same signatures. */
-static NTSTATUS AgxwUpdatePageTable(PAGXW_ADAPTER Adapter, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
-{ (void)Adapter; (void)Update; model.updates++; return model.update_status; }
-static NTSTATUS AgxwUpdatePageTableDropLocked(PAGXW_ADAPTER Adapter,
-                                              const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
-                                              NTSTATUS InternalStatus)
-{ (void)Adapter; (void)Update; (void)InternalStatus; model.drops++; return model.drop_status; }
-static VOID AgxwCaptureUpdate(PAGXW_ADAPTER Adapter, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
-                              BOOLEAN Refused)
-{ (void)Adapter; (void)Update; (void)Refused; }
+/* Paging.c functions this harness does not take (the evidence writer, the
+ * system-context lookups): same signatures. */
 static VOID AgxwPagingPersistEvidence(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 UINT AgxwPagingClassifySystemContextLocked(PAGXW_ADAPTER Adapter, PVOID Context)
 { (void)Adapter; (void)Context; return model.pctx; }
@@ -303,3 +299,67 @@ uint64_t agxw_g17_ddi_drop_detail(uint64_t va, uint32_t count, uint64_t driver_p
            ((uint64_t)(hardware_skipped != 0) << 61) | ((uint64_t)(single_page != 0) << 62);
 }
 static void model_tlbi_asid(void *Context, uint32_t Asid) { (void)Context; (void)Asid; model.tlbi++; }
+
+/* What the real UPDATE_PAGE_TABLE path calls in other files (ruling 8). The
+ * allocation-plan leaf transaction (Memory.c) encodes direct leaves from the
+ * source groups, as for a fully native allocation; shadow leaves, direct
+ * bindings, the G17 journal and the user UAT notes are not modelled. */
+struct _AGXW_ALLOCATION_LEAF_TRANSACTION { uint32_t valid; };
+static struct _AGXW_ALLOCATION_LEAF_TRANSACTION model_leaf_tx;
+NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
+    uint64_t AllocationOffset, const struct agxw_dxgk_pte *SourceGroups, uint32_t GroupCount,
+    uint64_t DriverProtection, uint64_t *EncodedPtes, PAGXW_ALLOCATION_LEAF_TRANSACTION *TransactionOut)
+{
+    (void)Adapter; (void)AllocationHandle; (void)AllocationOffset;
+    model_leaf_tx.valid = 0u;
+    for (uint32_t i = 0; i < GroupCount; i++) {
+        if (agxw_pte_group_coalesce(&SourceGroups[i * AGXW_PTE_GROUP_COALESCE_4K], AGXW_PTE_GROUP_COALESCE_4K,
+                                    DriverProtection, &EncodedPtes[i]) != 0)
+            return STATUS_DATATYPE_MISALIGNMENT;
+        if ((EncodedPtes[i] & 1u) != 0u) model_leaf_tx.valid++;
+    }
+    *TransactionOut = &model_leaf_tx;
+    return STATUS_SUCCESS;
+}
+uint32_t agxw_g17_ddi_single_page_where(uint32_t start_index, uint32_t count, uint32_t verdict, uint32_t flags)
+{ (void)start_index; (void)count; (void)verdict; (void)flags; return 0u; }
+uint64_t agxw_g17_ddi_single_page_detail(uint64_t first_pa, uint64_t leaf_base_va, uint64_t allocation_offset)
+{ (void)first_pa; (void)leaf_base_va; (void)allocation_offset; return 0u; }
+VOID AgxwCommitAllocationLeafTransactionLocked(PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction) { (void)Transaction; }
+VOID AgxwAbortAllocationLeafTransactionLocked(PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction) { (void)Transaction; }
+uint32_t AgxwAllocationLeafTransactionDirectValidCount(PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction)
+{ return Transaction ? Transaction->valid : 0u; }
+VOID AgxwAllocationLeafTransactionShadowCounts(PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction, uint32_t *Direct,
+                                               uint32_t *Shadowed, uint32_t *FirstShadowIndex)
+{ *Direct = Transaction ? Transaction->valid : 0u; *Shadowed = 0u; *FirstShadowIndex = UINT32_MAX; }
+VOID AgxwAllocationLeafTransactionRangeDisposition(PAGXW_ALLOCATION_LEAF_TRANSACTION Transaction,
+    const struct agxw_dxgk_pte *SourceGroups, uint32_t GroupCount, uint64_t PhysicalBase, uint64_t PhysicalSize,
+    uint32_t *DirectNativePages, uint32_t *UnexpectedShadowPages, uint32_t *MixedNativePages)
+{
+    (void)Transaction; (void)SourceGroups; (void)GroupCount; (void)PhysicalBase; (void)PhysicalSize;
+    *DirectNativePages = *UnexpectedShadowPages = *MixedNativePages = 0u;
+}
+VOID AgxwDirectBindingApplyPageTableUpdateLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, HANDLE AllocationHandle,
+    uint64_t FirstGpuVa, const uint64_t *EncodedPtes, uint32_t PageCount)
+{ (void)Adapter; (void)ProcessHandle; (void)AllocationHandle; (void)FirstGpuVa; (void)EncodedPtes; (void)PageCount; }
+VOID AgxwDirectBindingRemoveRangeLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, uint64_t DeviceAddress, SIZE_T PageCount)
+{ (void)Adapter; (void)ProcessHandle; (void)DeviceAddress; (void)PageCount; }
+VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG Status, ULONG Where, ULONGLONG Detail)
+{ (void)Adapter; (void)Ddi; (void)Reason; (void)Status; (void)Where; (void)Detail; }
+VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skipped, ULONG ValidSkipped, ULONGLONG FirstVa)
+{ (void)Adapter; (void)Process; (void)Skipped; (void)ValidSkipped; (void)FirstVa; }
+VOID AgxwG17RenderNotePartialLeaf(PAGXW_ADAPTER Adapter, ULONG StartIndex, ULONG Count, ULONG Valid, ULONGLONG FirstVa)
+{ (void)Adapter; (void)StartIndex; (void)Count; (void)Valid; (void)FirstVa; }
+VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, UINT Level)
+{ (void)Adapter; (void)Process; (void)Level; }
+BOOLEAN AgxwGetAllocationBindingIdentityLocked(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, uintptr_t *AllocationCookie,
+    uint64_t *AllocationGeneration, enum agxw_direct_cache_class *CacheClass)
+{ (void)Adapter; (void)AllocationHandle; *AllocationCookie = 0u; *AllocationGeneration = 0u; (void)CacheClass; return FALSE; }
+const struct agxw_hardware_profile *AgxwHardwareProfile(PAGXW_ADAPTER Adapter)
+{ (void)Adapter; return agxw_profile_lookup(AGXW_PROFILE_J813); }
+VOID AgxwNoteUserUatProcessPageTableMutationLocked(PAGXW_ADAPTER Adapter, HANDLE KmdProcess, uint64_t MutationVa,
+                                                   uint64_t MutationLength)
+{ (void)Adapter; (void)KmdProcess; (void)MutationVa; (void)MutationLength; }
+ULONG64 AgxwProcessOrdinalLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle) { (void)Adapter; (void)ProcessHandle; return 1u; }
+BOOLEAN AgxwProcessPagingDmaTwinLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, uint64_t *PhysicalAddress)
+{ (void)Adapter; (void)ProcessHandle; *PhysicalAddress = 0u; return FALSE; }

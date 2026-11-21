@@ -20,6 +20,7 @@
 
 typedef void VOID, *PVOID;
 typedef uint8_t UCHAR, *PUCHAR, BOOLEAN;
+typedef uint16_t USHORT;
 typedef uint32_t ULONG, UINT, UINT32;
 typedef int32_t LONG, NTSTATUS;
 typedef int64_t LONGLONG, LONG64;
@@ -51,6 +52,7 @@ typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
              >> PAGE_SHIFT))
 
 #define MAXLONG 0x7fffffffL
+#define MAXSIZE_T SIZE_MAX
 #define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
 #define STATUS_SUCCESS ((NTSTATUS)0x00000000L)
 #define STATUS_PENDING ((NTSTATUS)0x00000103L)
@@ -61,6 +63,7 @@ typedef enum { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 #define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008L)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000DL)
 #define STATUS_DATA_ERROR ((NTSTATUS)0xC000003EL)
+#define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035L)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3L)
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5L)
@@ -80,6 +83,7 @@ static inline LONG InterlockedDecrement(volatile LONG *p) { return --*p; }
 static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
 static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p = o | v; return o; }
 static inline LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { LONG o = *p; *p = o + v; return o; }
+static inline LONG64 InterlockedExchangeAdd64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p = o + v; return o; }
 #define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
 #define KeMemoryBarrier() ((void)0)
 #define RtlZeroMemory(d, n) memset((d), 0, (n))
@@ -144,10 +148,14 @@ typedef struct {
     HANDLE hDevice, hAllocation; UINT SegmentId; SIZE_T OffsetInPages, NumberOfPages;
     PHYSICAL_ADDRESS DummyPage;
 } DXGK_BUILDPAGINGBUFFER_UNMAPAPERTURESEGMENT;
+/* DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE (d3dkmddi.h), the members the real UPDATE
+ * path reads; the field order here is not the WDK's (the code reads by name). */
+typedef union { D3DGPU_VIRTUAL_ADDRESS GpuVirtual; VOID *CpuVirtual; } DXGK_PAGETABLEUPDATEADDRESS;
 typedef struct {
-    UINT PageTableLevel; DXGK_PAGETABLEUPDATE_MODE UpdateMode; UINT64 FirstPteVirtualAddress;
-    DXGK_UPDATEPAGETABLEFLAGS Flags; HANDLE hAllocation, hProcess;
-    DXGK_PTE *pPageTableEntries;
+    UINT PageTableLevel; DXGK_PAGETABLEUPDATE_MODE UpdateMode; DXGK_PAGETABLEUPDATEADDRESS PageTableAddress;
+    DXGK_PTE *pPageTableEntries; UINT StartIndex, NumPageTableEntries; DXGK_UPDATEPAGETABLEFLAGS Flags;
+    UINT64 FirstPteVirtualAddress; HANDLE hAllocation; SIZE_T AllocationOffsetInBytes; HANDLE hProcess;
+    UINT64 DriverProtection; UINT Reserved0; DXGK_PTE *pPageTableEntries64KB;
 } DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE;
 typedef struct {
     D3DGPU_PHYSICAL_ADDRESS RootPageTableAddress; D3DGPU_VIRTUAL_ADDRESS StartVirtualAddress, EndVirtualAddress;
@@ -182,11 +190,15 @@ typedef struct { HANDLE hContext; D3DGPU_PHYSICAL_ADDRESS Address; UINT NumEntri
 #include "agxw_hardware.h"
 #include "agxw_memory.h"
 #include "agxw_startmode.h"
+#include "agxw_g17_boot.h"
+#include "agxw_direct_binding.h"
+#include "agx_bo_backing.h"
 
 /* Constants and the two ledger types, copied by run.py from km/AppleAgxWddm.h. */
 #include "gen-types.h"
 
 typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;
+typedef struct _AGXW_ALLOCATION_LEAF_TRANSACTION AGXW_ALLOCATION_LEAF_TRANSACTION, *PAGXW_ALLOCATION_LEAF_TRANSACTION;
 typedef struct _AGXW_PROCESS {
     ULONG Magic;
     PAGXW_ADAPTER Adapter;
@@ -205,6 +217,7 @@ typedef struct _AGXW_DEVICE {
     PAGXW_ADAPTER Adapter;
     uint32_t VmId;
     BOOLEAN SystemDevice, GdiDevice;
+    HANDLE KmdProcess;
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 struct _AGXW_ADAPTER {
@@ -262,6 +275,26 @@ struct _AGXW_ADAPTER {
         VaDiagOpOtherLastCode, VaDiagOpUnmapCount, VaDiagTokenCount, VaDiagUptCount,
         VaDiagUptZeroPageCount, VaDiagUptZeroPageLevel;
     volatile LONG64 LocalSegmentRangeRejects;
+    /* the real UPDATE_PAGE_TABLE path (ruling 8) */
+    uint64_t PagingStaging[AGXW_PAGING_MAX_STAGED_ENTRIES];
+    struct agxw_dxgk_pte PagingLeafSourceGroups[AGXW_PAGING_MAX_STAGED_ENTRIES * NTASI_AGX_BO_SHADOW_MAX_SUBPAGES];
+    struct agxw_context_table ContextTable;
+    struct _AGXW_DEVICE *UserDevices[AGXW_VM_CONTEXT_COUNT];
+    volatile LONG PagingUpdatePteValid, PagingUpdatePteSegment, PagingUpdatePtePageSize,
+        PagingUpdateProtectionCanonicalizationReason, PagingUpdateProtectionCanonicalizationCount,
+        PagingUpdateFirstPteZero, PagingUpdateFirstPteReadOnly, PagingUpdateFirstPteNoExecute,
+        PagingUpdateFirstPteLargePage, PagingUpdateEffectiveDriverProtectionLow,
+        PagingUpdateEffectiveDriverProtectionHigh, ZcLeaf64KValidCount, ZcLeaf4KValidCount,
+        RootPublishOldRootLow, RootPublishOldRootHigh, RootPublishNewRootLow, RootPublishNewRootHigh,
+        RootPublishMatchingVmCount, RootPublishFailureReason, RootPublishDeviceReferences,
+        PagingRecordPersistPending, PagingSinglePageVerdict, PagingSinglePageInvalidApplies,
+        PagingSinglePageEntries, PagingSinglePageApplies, PagingShadowGroups, PagingShadowFirstRecorded,
+        PagingGroupsUnknownClass, PagingGroupsShadowWc, PagingGroupsShadowWb, PagingGroupsDirectWc,
+        PagingGroupsDirectWb;
+    LONG PagingSinglePageFirstStart, PagingSinglePageFirstCount;
+    LONG64 PagingSinglePageLowVa, PagingSinglePageHighVa, PagingSinglePageFirstPfn, PagingShadowFirstVa,
+        PagingShadowFirstAllocationGeneration, PagingShadowFirstProcessOrdinal;
+    volatile LONG64 LocalSegmentNativeLeafPages, LocalSegmentUnexpectedShadowPages, LocalSegmentMixedNativePages;
 };
 
 /* What the paging code calls in other kernel files: model.c (the stand-in). */

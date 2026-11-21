@@ -44,6 +44,13 @@ FUNCTIONS = [
     'AgxwResolveHistoricalPageTableRootLocked', 'AgxwPagingRootAddressValid', 'AgxwDxgkPteConvert',
     'AgxwNormalizeDxgkPteLocked', 'AgxwPrepareTableEntries', 'AgxwFlushTlb',
     'AgxwReleasePageTableShadowsForProcessLocked', 'AgxwPageTableTransactionPrepareCpuShadowLocked',
+    # Ruling 8: the real UPDATE_PAGE_TABLE path, the drop path and the commit.
+    'AgxwAllocationlessDmaRunMappedLocked', 'AgxwCaptureEffectiveUpdateProtection', 'AgxwCaptureUpdate',
+    'AgxwGetLocalLeafDisposition', 'AgxwInspectProcessUscWindowsLocked', 'AgxwNoteEncodedGroupsLocked',
+    'AgxwNoteSinglePageApplyLocked', 'AgxwPageTableRootCommitLocked', 'AgxwPageTableRootPreflightLocked',
+    'AgxwPagingDmaTwinUpdateValidLocked', 'AgxwPrepareLeafEntries', 'AgxwPrepareLeafEntries64K',
+    'AgxwPrepareSinglePageLeafEntries', 'AgxwUpdateDroppableLocked', 'AgxwUpdateFlagsValue', 'AgxwUpdatePageTable',
+    'AgxwUpdatePageTableDropLocked', 'AgxwUpdateRefuse', 'AgxwValidateAllocationRange',
 ]
 # Copied when the tree has them (rule B's functions are absent before it): the cases that need them
 # then report FAIL, so the same cases run against an older tree (--tree).
@@ -66,6 +73,7 @@ PROCESS_FUNCTIONS = [
     'AgxwProcessHandleValid', 'AgxwProcessNoteDroppedUpdateLocked', 'AgxwProcessDroppedUpdatesLocked',
     'AgxwRootAddressValid', 'AgxwPoisonPaging', 'AgxwSetRootTrace64', 'AgxwSetRootTraceEntry',
     'AgxwSetRootTraceTerminal', 'AgxwSetRootFail', 'AgxwSetRootPageTable',
+    'AgxwG17RenderGuardedProcessLocked',
 ]
 # Constants and the two ledger types copied from km/AppleAgxWddm.h.
 HEADER_DEFINES = ['AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY', 'AGXW_DEVICE_MAGIC', 'AGXW_PROCESS_MAGIC',
@@ -73,7 +81,8 @@ HEADER_DEFINES = ['AGXW_APERTURE_INVALID_PFN', 'AGXW_APERTURE_MAPPING_CAPACITY',
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',
                   'AGXW_RESOLVE_TABLE', 'AGXW_RESOLVE_ROOT', 'AGXW_RULE_B_DETAIL_TABLE_ENTRY', 'AGXW_RULE_B_DETAIL_ROOT_NO_TWIN',
-                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED']
+                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
+                  'AGXW_PAGING_EVIDENCE_SHADOW', 'AGXW_PAGING_EVIDENCE_GROUPS']
 HEADER_TYPES = ['AGXW_APERTURE_MAPPING', 'AGXW_PAGE_TABLE_SHADOW']
 
 
@@ -149,6 +158,12 @@ def main():
     end = paging.index('} AGXW_PAGE_TABLE_TRANSACTION, *PAGXW_PAGE_TABLE_TRANSACTION;')
     end = paging.index('\n', end) + 1
     private = re.sub(r'(?m)^#define[ \t]+\w+(?:.*\\\n)*.*$', '', paging[start:end])
+    # The UPDATE path's own types (ruling 8): its detail codes and the single-page record.
+    for open_, close in (('enum agxw_paging_update_detail {', '\n};'),
+                         ('typedef struct _AGXW_SINGLE_PAGE_APPLY {', '} AGXW_SINGLE_PAGE_APPLY;')):
+        if open_ in paging:
+            i = paging.index(open_)
+            private += '\n' + paging[i:paging.index(close, i) + len(close)] + '\n'
     absent = [n for n in OPTIONAL_FUNCTIONS if not re.search(r'(?m)^[A-Za-z_][\w \t\*]*\b' + n + r'\s*\(', paging)]
     fns = [function(paging, n) for n in FUNCTIONS + [n for n in OPTIONAL_FUNCTIONS if n not in absent]]
     fns += [function(process, n) for n in PROCESS_FUNCTIONS]
@@ -166,11 +181,12 @@ def main():
     (out / 'gen-paging.c').write_text('\n'.join(gen) + '\n')
 
     uat = tree / 'drivers/AppleAgxGpu/cores/agx-uat-core'
+    bo = tree / 'drivers/AppleAgxGpu/cores/agx-bo-backing-core'
     srcs = [out / 'gen-paging.c', d / 'core/agxw_paging.c', d / 'core/agxw_contract.c', d / 'core/agxw_backing_pool.c',
             d / 'core/agxw_vm.c', d / 'core/agxw_profile.c', d / 'core/agxw_uat_backend.c', uat / 'agx_uat.c']
     cmd = ['/usr/bin/cc', '-std=c11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
            '-Wno-missing-braces', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
-           '-I', str(HERE), '-I', str(out), '-I', str(d / 'core'), '-I', str(uat),
+           '-I', str(HERE), '-I', str(out), '-I', str(d / 'core'), '-I', str(uat), '-I', str(bo),
            *map(str, srcs), '-o', str(out / 'paging-model')]
     b = subprocess.run(cmd, capture_output=True, text=True)
     (out / 'build.log').write_text(' '.join(cmd) + '\n' + b.stdout + b.stderr)

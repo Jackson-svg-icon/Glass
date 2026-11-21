@@ -1615,6 +1615,278 @@ static void a_revoke(void)
           su, (unsigned long long)twin_get(t1, 0), model.tlbi);
 }
 
+/* ---- ruling 8: the real UPDATE_PAGE_TABLE path, through BuildPagingBuffer -- */
+
+#define U_LEAF_VA UINT64_C(0x200000000)        /* a leaf table's base: 32 MiB aligned, below the J813 driver range */
+#define U_LEAF_PA UINT64_C(0x3c200000)         /* VidMm's leaf page (vidmm_table_page) */
+#define U_ROOT_PA UINT64_C(0x3c100000)         /* A's root page (vidmm_table_page2) */
+#define U_DIR_PA UINT64_C(0x3c300000)          /* B's directory page (vidmm_table_page3) */
+#define U_FRAME_MASK UINT64_C(0x0000ffffffffc000)
+
+static DXGK_PTE u_ptes[8192];
+static uint8_t vidmm_table_page3[16384] __attribute__((aligned(16384)));
+
+/* VidMm's UPDATE_PAGE_TABLE, CPU_VIRTUAL, through the real dispatcher. */
+static NTSTATUS vidmm_update(UINT level, UINT flags, UINT start, UINT count, UINT64 va, HANDLE alloc,
+                             PAGXW_PROCESS process, void *table_page, UINT64 protection)
+{
+    DXGKARG_BUILDPAGINGBUFFER a;
+
+    memset(&a, 0, sizeof(a));
+    a.Operation = DXGK_OPERATION_UPDATE_PAGE_TABLE;
+    a.UpdatePageTable.PageTableLevel = level;
+    a.UpdatePageTable.UpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
+    a.UpdatePageTable.PageTableAddress.CpuVirtual = table_page;
+    a.UpdatePageTable.pPageTableEntries = u_ptes;
+    a.UpdatePageTable.StartIndex = start;
+    a.UpdatePageTable.NumPageTableEntries = count;
+    a.UpdatePageTable.Flags.Value = flags;
+    a.UpdatePageTable.FirstPteVirtualAddress = va;
+    a.UpdatePageTable.hAllocation = alloc;
+    a.UpdatePageTable.hProcess = process;
+    a.UpdatePageTable.DriverProtection = protection;
+    return paging(&a);
+}
+
+/* A leaf DXGK_PTE naming one 4 KiB aperture page. */
+static DXGK_PTE aperture_pte(SIZE_T page)
+{
+    DXGK_PTE p;
+    memset(&p, 0, sizeof(p));
+    p.Valid = 1;
+    p.Segment = AGXW_SEGMENT_APERTURE;
+    p.PageAddress = page;
+    return p;
+}
+
+static void u_ptes_aperture(SIZE_T first)
+{
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 4u; i++)
+        u_ptes[i] = aperture_pte(first + i);
+}
+
+static PAGXW_PAGE_TABLE_SHADOW twin_of(uint64_t canonical, HANDLE owner)
+{
+    for (unsigned i = 0; i < SHADOWS; i++)
+        if (shadows[i].InUse && shadows[i].CanonicalPhysicalAddress == canonical &&
+            (owner == NULL || shadows[i].OwnerProcess == owner))
+            return &shadows[i];
+    return NULL;
+}
+
+static uint64_t page_get(const uint8_t *page, unsigned index)
+{
+    uint64_t e;
+    memcpy(&e, page + index * 8u, sizeof(e));
+    return e;
+}
+
+static int leaf_names(uint64_t entry, uintptr_t alloc, SIZE_T page)
+{
+    return (entry & 1u) != 0u &&
+           (entry & U_FRAME_MASK) == (((uint64_t)backing_pfn(alloc, page) << PAGE_SHIFT) & U_FRAME_MASK);
+}
+
+/* Entries of a 16 KiB page that are not zero, outside [first, first + count). */
+static unsigned nonzero_outside(const uint8_t *page, unsigned first, unsigned count)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < 2048u; i++)
+        if ((i < first || i >= first + count) && page_get(page, i) != 0u) n++;
+    return n;
+}
+
+/* B's new leaf table at U_LEAF_VA, initialised by VidMm (InitialUpdate,
+ * Repeat, one invalid PTE over all 8,192 logical entries), then X's four
+ * aperture pages at `first` mapped at entry 0. */
+static PAGXW_PAGE_TABLE_SHADOW u_leaf_mapped(HANDLE x, SIZE_T first, NTSTATUS *si, NTSTATUS *su)
+{
+    memset(vidmm_table_page, 0x5a, sizeof(vidmm_table_page));     /* a fresh page holds anything */
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    *si = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    u_ptes_aperture(first);
+    *su = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, &proc, vidmm_table_page, 0);
+    return twin_of(U_LEAF_PA, &proc);
+}
+
+static void u_update_path(void)
+{
+    NTSTATUS sm, si, su, sn, sa, sy, sd, sr, sx;
+    PAGXW_PAGE_TABLE_SHADOW t, rt, dt;
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    const uint32_t n1 = agxw_page_table_entry_count(1u), n2 = agxw_page_table_entry_count(2u);
+    uint64_t leaf;
+    ULONG d = 0;
+    LONG m;
+
+    /* A14, A15: the commit records the leaf; the unmap revokes it; the old offsets do not bring it back. */
+    begin("A", "u1_update_commit_then_unmap_revokes");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    sm = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &si, &su);
+    leaf = t ? twin_get(t, 0) : 0u;
+    CHECK(sm == 0 && si == 0 && su == 0 && t != NULL && leaf_names(leaf, (uintptr_t)x, 0) &&
+          page_get(vidmm_table_page, 0) == leaf && nonzero_outside(vidmm_table_page, 0, 1) == 0u &&
+          (t->LeafFrameBloom & AgxwFrameBloomBit(AgxwUatEntryFrame(leaf))) != 0u,
+          "the real UPDATE commit writes X's leaf into the twin and VidMm's copy alike and records it in the "
+          "twin's frame summary (0x%08x 0x%08x 0x%08x, leaf 0x%llx, copy 0x%llx)", sm, si, su,
+          (unsigned long long)leaf, (unsigned long long)page_get(vidmm_table_page, 0));
+    sn = vidmm_unmap(&dev, x, 20000, 4);                  /* no invalidating UPDATE first */
+    m = process_marks(&d);
+    CHECK(sn == 0 && t != NULL && twin_get(t, 0) == 0u && A.PagingRevokedLeaves == 1 && model.g17_flush_notes >= 1u &&
+          m == 1 && d == AGXW_RULE_A_DETAIL_REVOKED,
+          "the unmap revokes the leaf the commit wrote, flushes, and marks B (0x%08x, leaf 0x%llx, revoked %ld, "
+          "marks %ld detail %lu)", sn, t ? (unsigned long long)twin_get(t, 0) : 0ull, (long)A.PagingRevokedLeaves,
+          (long)m, (unsigned long)d);
+    u_ptes_aperture(20000);
+    sa = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, &proc, vidmm_table_page, 0);
+    leaf = t ? twin_get(t, 0) : 0u;
+    CHECK(legal_answer(sa) && t != NULL && !leaf_names(leaf, (uintptr_t)x, 0) &&
+          !leaf_names(page_get(vidmm_table_page, 0), (uintptr_t)x, 0),
+          "an UPDATE naming the unmapped offsets again never makes a leaf of the old page, and Windows gets "
+          "success (0x%08x, leaf 0x%llx)", sa, (unsigned long long)leaf);
+
+    /* A4: a dropped UPDATE that moves a valid leaf leaves it invalid, not old. */
+    begin("A", "u5_dropped_move_invalidates_leaf");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    sm = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    sy = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &si, &su);
+    u_ptes_aperture(20100);                                 /* to Y's pages, with an unknown protection bit */
+    sd = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, UINT64_C(1) << 62);
+    m = process_marks(&d);
+    CHECK(sm == 0 && sy == 0 && si == 0 && su == 0 && sd == 0 && t != NULL && twin_get(t, 0) == 0u &&
+          page_get(vidmm_table_page, 0) == 0u && m == 1 && A.PagingDroppedUpdates == 1 && model.drop_journal == 1u,
+          "a refused move of a valid leaf is dropped: the leaf invalid in the twin and VidMm's copy, B marked, "
+          "the drop journalled, success (0x%08x, leaf 0x%llx, copy 0x%llx, marks %ld detail %lu)", sd,
+          t ? (unsigned long long)twin_get(t, 0) : 0ull, (unsigned long long)page_get(vidmm_table_page, 0), (long)m,
+          (unsigned long)d);
+
+    /* B23: a directory entry with no twin to be had, through the whole path. */
+    begin("B", "u2_update_directory_entry_no_twin");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    sm = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &si, &su);                  /* B's leaf table: its twin exists */
+    memset(vidmm_table_page3, 0x5a, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sx = vidmm_update(1, 0x3u, 0, n1, 0, NULL, &proc, vidmm_table_page3, 0);   /* the directory's InitialUpdate */
+    dt = twin_of(U_DIR_PA, &proc);
+    reserve_exhaust();                                      /* no record for another twin */
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, UINT64_C(0x3d000000));         /* a table page with no twin */
+    u_ptes[1] = table_pte(0, U_LEAF_PA);                    /* B's leaf table */
+    sd = vidmm_update(1, 0x0u, 0, 2u, 0, NULL, &proc, vidmm_table_page3, 0);
+    m = process_marks(&d);
+    CHECK(sm == 0 && si == 0 && su == 0 && sx == 0 && t != NULL && dt != NULL && sd == 0 && twin_get(dt, 0) == 0u &&
+          page_get(vidmm_table_page3, 0) == 0u &&
+          table_entry_names(twin_get(dt, 1), (uint64_t)t->HardwarePhysicalAddress.QuadPart) &&
+          page_get(vidmm_table_page3, 1) == twin_get(dt, 1) && m == 1 && d == AGXW_RULE_B_DETAIL_TABLE_ENTRY,
+          "through BuildPagingBuffer the entry with no twin to be had is written invalid in the twin and VidMm's "
+          "copy, the entry beside it names B's leaf twin, B is marked once (detail %lu), Windows gets success "
+          "(0x%08x 0x%08x, entries 0x%llx 0x%llx, marks %ld)", (unsigned long)d, sx, sd,
+          dt ? (unsigned long long)twin_get(dt, 0) : 0ull, dt ? (unsigned long long)twin_get(dt, 1) : 0ull, (long)m);
+
+    /* B24: the InitialUpdate's clear of VidMm's page, and no clear on a non-initial update. */
+    begin("B", "u3_initial_update_clears_vidmm_page");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    sm = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    sy = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    memset(vidmm_table_page, 0xcd, sizeof(vidmm_table_page));  /* A's entries, still in the recycled page */
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    u_ptes_aperture(20000);
+    si = vidmm_update(0, 0x2u, 4u, 4u, U_LEAF_VA + 4u * 4096u, x, &proc, vidmm_table_page, 0);  /* entry 1 only */
+    t = twin_of(U_LEAF_PA, &proc);
+    CHECK(sm == 0 && sy == 0 && si == 0 && t != NULL && leaf_names(twin_get(t, 1), (uintptr_t)x, 0) &&
+          page_get(vidmm_table_page, 1) == twin_get(t, 1) && nonzero_outside(vidmm_table_page, 1, 1) == 0u &&
+          nonzero_outside((const uint8_t *)t->HardwareCpuAddress, 1, 1) == 0u,
+          "B's InitialUpdate of the recycled page writes entry 1 as asked and leaves no other entry of A's in "
+          "VidMm's page or the twin (0x%08x, VidMm's page %u, twin %u other entries)", si,
+          nonzero_outside(vidmm_table_page, 1, 1), t ? nonzero_outside((const uint8_t *)t->HardwareCpuAddress, 1, 1) : 0u);
+    /* VidMm evicts the table and restores it at another page for the same process: a non-initial UPDATE. */
+    memcpy(vidmm_table_page2, vidmm_table_page, sizeof(vidmm_table_page2));
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    u_ptes_aperture(20100);
+    su = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 8u * 4096u, y, &proc, vidmm_table_page2, 0);  /* entry 2 */
+    rt = twin_of(U_ROOT_PA, &proc);
+    CHECK(su == 0 && rt != NULL && rt != t && leaf_names(twin_get(rt, 1), (uintptr_t)x, 0) &&
+          leaf_names(twin_get(rt, 2), (uintptr_t)y, 0) && page_get(vidmm_table_page2, 1) == twin_get(rt, 1) &&
+          page_get(vidmm_table_page2, 2) == twin_get(rt, 2),
+          "a non-initial UPDATE of the restored table keeps entry 1 (no clear) and writes entry 2 (0x%08x, "
+          "entries 0x%llx 0x%llx)", su, rt ? (unsigned long long)twin_get(rt, 1) : 0ull,
+          rt ? (unsigned long long)twin_get(rt, 2) : 0ull);
+
+    /* B25: the root publish records the owner; another process's entry naming it is written invalid. */
+    begin("B", "u4_update_root_records_owner");
+    A.ProcessList = &proc;
+    two_processes();                                        /* B -> A; A has no device */
+    proc.NumPasid = 1u;
+    memset(vidmm_table_page2, 0x5a, sizeof(vidmm_table_page2));
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sr = vidmm_update(2, 0x3u, 0, n2, 0, NULL, &procA, vidmm_table_page2, 0);   /* A's root, InitialUpdate */
+    rt = twin_of(U_ROOT_PA, &procA);
+    CHECK(sr == 0 && rt != NULL && procA.RootPhysicalAddress == (uint64_t)rt->HardwarePhysicalAddress.QuadPart &&
+          rt->OwnerProcess == &procA && ROOT_OWNER_IS(rt, &procA),
+          "a level-2 UPDATE publishes A's root and records A as the root twin's owner (0x%08x, root 0x%llx)", sr,
+          (unsigned long long)procA.RootPhysicalAddress);
+    memset(vidmm_table_page3, 0x5a, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sx = vidmm_update(1, 0x3u, 0, n1, 0, NULL, &proc, vidmm_table_page3, 0);
+    dt = twin_of(U_DIR_PA, &proc);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_ROOT_PA);                    /* B's entry names A's root page */
+    sd = vidmm_update(1, 0x0u, 0, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    t = dt ? shadow_by_hardware(twin_get(dt, 0) & U_FRAME_MASK) : NULL;
+    m = process_marks(&d);
+    CHECK(sx == 0 && sd == 0 && dt != NULL && rt != NULL && t != NULL && t != rt && t->OwnerProcess == &proc &&
+          twin_zero(t) && page_get(vidmm_table_page3, 0) == twin_get(dt, 0) && rt->InUse &&
+          rt->OwnerProcess == &procA && ROOT_OWNER_IS(rt, &procA) &&
+          procA.RootPhysicalAddress == (uint64_t)rt->HardwarePhysicalAddress.QuadPart && m == 0,
+          "B's directory entry naming A's root page names B's own fresh, empty twin, never A's root; A's root twin "
+          "is kept (not reclaimed, A without devices) with its owner and record (0x%08x 0x%08x, entry 0x%llx, "
+          "A's root 0x%llx)", sx, sd, dt ? (unsigned long long)twin_get(dt, 0) : 0ull,
+          (unsigned long long)procA.RootPhysicalAddress);
+
+    /* B25 (B16 through the UPDATE path): a lookup with no process finds any owner, A's root among them. */
+    begin("B", "u4b_system_directory_names_root");
+    A.ProcessList = &proc;
+    two_processes();
+    proc.NumPasid = 1u;
+    memset(vidmm_table_page2, 0x5a, sizeof(vidmm_table_page2));
+    model_add_cpu_page(vidmm_table_page2, U_ROOT_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sr = vidmm_update(2, 0x3u, 0, n2, 0, NULL, &procA, vidmm_table_page2, 0);
+    rt = twin_of(U_ROOT_PA, &procA);
+    memset(vidmm_table_page3, 0x5a, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sx = vidmm_update(1, 0x3u, 0, n1, 0, NULL, NULL, vidmm_table_page3, 0);   /* the system process's directory */
+    dt = twin_of(U_DIR_PA, NULL);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_ROOT_PA);
+    sd = vidmm_update(1, 0x0u, 0, 1u, 0, NULL, NULL, vidmm_table_page3, 0);
+    CHECK(sr == 0 && sx == 0 && sd == 0 && rt != NULL && dt != NULL && twin_get(dt, 0) == 0u &&
+          page_get(vidmm_table_page3, 0) == 0u && rt->InUse && ROOT_OWNER_IS(rt, &procA) &&
+          A.PagingDroppedUpdates == 1,
+          "a system-process directory entry naming A's root page is written invalid (never A's root twin) and "
+          "counted, success (0x%08x 0x%08x 0x%08x, entry 0x%llx, counted %ld)", sr, sx, sd,
+          dt ? (unsigned long long)twin_get(dt, 0) : 0ull, (long)A.PagingDroppedUpdates);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1639,6 +1911,7 @@ int main(void)
     b_zeroing_history_tables();
     a_unmap();
     a_revoke();
+    u_update_path();
     printf("PAGING-MODEL END failures=%u\n", fails);
     return 0;
 }
