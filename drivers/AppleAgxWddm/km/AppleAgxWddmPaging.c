@@ -1627,6 +1627,7 @@ static VOID AgxwTwinZeroForNewUseLocked(
     Twin->TableUnit = 0u;
     AgxwCopyMarksResetLocked(Adapter, Twin);
     (VOID)InterlockedIncrement(Counter);
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
 }
 
 /* Part 8 (C1(b), H2): the twin of the system process (no process) for a
@@ -6262,6 +6263,8 @@ static NTSTATUS AgxwPagingGpuOffLocked(PAGXW_ADAPTER Adapter, UINT Operation)
     status = AgxwG17SessionGpuOffLocked(Adapter, &step, &last);
     if (NT_SUCCESS(status)) {
         (VOID)InterlockedIncrement(&Adapter->PagingGpuOffs);
+        (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
+        (VOID)InterlockedExchange(&Adapter->PagingEvidenceFlush, 1);
         return STATUS_SUCCESS;
     }
     (VOID)InterlockedIncrement(&Adapter->PagingGpuOffFailures);
@@ -7103,9 +7106,10 @@ static VOID AgxwPagingPersistEvidence(PAGXW_ADAPTER Adapter)
     if (what == 0)
         return;
     flush = InterlockedExchange(&Adapter->PagingEvidenceFlush, 0);
-    /* Group counters alone are written at most once a second. */
+    /* Group counters and the census alone are written at most once a
+     * second. */
     now = KeQueryInterruptTime();
-    if (what == AGXW_PAGING_EVIDENCE_GROUPS && flush == 0 &&
+    if ((what & ~(AGXW_PAGING_EVIDENCE_GROUPS | AGXW_PAGING_EVIDENCE_CENSUS)) == 0 && flush == 0 &&
         now - (ULONGLONG)Adapter->PagingEvidenceLastPersist < 10000000u) {
         (VOID)InterlockedOr(&Adapter->PagingEvidencePending, what);
         return;
@@ -7528,11 +7532,23 @@ NTSTATUS AgxwBuildPagingBuffer(
     case DXGK_OPERATION_UPDATE_PAGE_TABLE:
     case DXGK_OPERATION_FLUSH_TLB:
         break; /* counted in the success path below */
+    /* Part 8: the VIRTUAL ops by their own operation, so the other codes'
+     * last code stays readable; all three are paging evidence (PART8 group,
+     * throttled like GROUPS). */
+    case DXGK_OPERATION_VIRTUAL_TRANSFER:
+        (VOID)InterlockedIncrement(&adapter->VaDiagOpVirtualTransferCount);
+        (VOID)InterlockedOr(&adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_CENSUS);
+        break;
+    case DXGK_OPERATION_VIRTUAL_FILL:
+        (VOID)InterlockedIncrement(&adapter->VaDiagOpVirtualFillCount);
+        (VOID)InterlockedOr(&adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_CENSUS);
+        break;
     default:
         (VOID)InterlockedIncrement(&adapter->VaDiagOpOtherCount);
         (VOID)InterlockedExchange(
             &adapter->VaDiagOpOtherLastCode,
             (LONG)pBuildPagingBuffer->Operation);
+        (VOID)InterlockedOr(&adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_CENSUS);
         (VOID)InterlockedExchange(&adapter->VaDiagDirty, 1);
         AgxwVaDiagFlushIfDirty(
             adapter, AGXW_DIAG_PERSIST_SUCCESS);
