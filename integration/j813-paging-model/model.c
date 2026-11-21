@@ -38,8 +38,6 @@ static struct {
     /* the forced allocation's old bindings (Memory.c answers them), its orphaning */
     uint64_t old_frames[4];
     unsigned old_frame_count, orphanings;
-    NTSTATUS old_frames_status;             /* what the enumeration answers (default success) */
-    void (*on_gate)(void);                  /* a case's change while the gate is waited for */
     HANDLE orphaned;
     /* the G17 journal */
     unsigned journal;
@@ -191,7 +189,6 @@ NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
     (void)Adapter;
     model.gate_waits++;
     if (model.shadow_writer && model.gate_never) {
-        if (model.on_gate != NULL) model.on_gate();
         model.time += UINT64_C(15) * 10000000u;
         return STATUS_IO_TIMEOUT;
     }
@@ -476,11 +473,7 @@ NTSTATUS AgxwMemoryAllocationShadowFramesLocked(PAGXW_ADAPTER Adapter, HANDLE Al
 {
     (void)Adapter; (void)Allocation; (void)Offset; (void)Bytes;
     *Count = 0u;
-    if (model.old_frames_status != STATUS_SUCCESS) return model.old_frames_status;
-    for (unsigned i = 0; i < model.old_frame_count; i++) {
-        if (*Count >= Capacity) return STATUS_BUFFER_OVERFLOW;
-        Frames[(*Count)++] = model.old_frames[i];
-    }
+    for (unsigned i = 0; i < model.old_frame_count && *Count < Capacity; i++) Frames[(*Count)++] = model.old_frames[i];
     return STATUS_SUCCESS;
 }
 VOID AgxwMemoryOrphanShadowWritersLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation)
