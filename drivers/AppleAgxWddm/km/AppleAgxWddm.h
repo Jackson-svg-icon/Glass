@@ -591,7 +591,12 @@ _Static_assert(sizeof(struct agxw_asc_boot_trace) == 112u,
  * backed by an MDL whose PFN array is the sole provenance for translating the
  * segment offset into a system physical address. The array is allocated once
  * at AddDevice, so BuildPagingBuffer never allocates from the paging path. */
-#define AGXW_APERTURE_MAPPING_CAPACITY 4096u
+/* Item 4 (the coordinator's ledger decision, 2026-11-21): one entry per page
+ * of the 1 GiB aperture (AGXW_APERTURE_SEGMENT_SIZE / 4 KiB), about 18 MiB
+ * allocated at adapter start: the entries are disjoint, non-empty intervals
+ * of aperture pages, so they can never outnumber it and the ledger cannot
+ * fill. Every walk is bounded by the entries in use (they are kept dense). */
+#define AGXW_APERTURE_MAPPING_CAPACITY 262144u
 #define AGXW_PAGE_TABLE_SHADOW_CAPACITY 4096u
 #define AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY \
     AGXW_PAGE_TABLE_SHADOW_CAPACITY
@@ -3876,6 +3881,9 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayApertureRemovalState;
     volatile LONG DisplayPathLost;
     volatile LONG PagingDisplayRemovals;
+    /* Item 4, appended: the longest walk of the aperture ledger (the entries
+     * in use + 2 at its longest). */
+    volatile LONG ApertureLedgerLongestWalk;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:

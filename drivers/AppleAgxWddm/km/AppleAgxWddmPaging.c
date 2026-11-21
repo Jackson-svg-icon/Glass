@@ -20,6 +20,8 @@
 #include "agxw_g17_boot.h"
 #include "agxw_g17_compute.h"
 
+C_ASSERT(AGXW_APERTURE_MAPPING_CAPACITY == AGXW_APERTURE_SEGMENT_SIZE / 4096u);
+
 struct agxw_paging_dma_token {
     uint32_t magic;
     uint16_t version;
@@ -464,7 +466,11 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
 
     Adapter->AperturePageCount =
         Adapter->ApertureSegmentSize / PAGE_SIZE;
-    if (Adapter->AperturePageCount > MAXSIZE_T / sizeof(PFN_NUMBER)) {
+    /* Item 4: one ledger entry per aperture page, so it can never fill (its
+     * entries are disjoint, non-empty page intervals). A larger aperture is a
+     * start failure, never a run-time refusal. */
+    if (Adapter->AperturePageCount > MAXSIZE_T / sizeof(PFN_NUMBER) ||
+        Adapter->AperturePageCount > Adapter->ApertureMappingCapacity) {
         ExFreePoolWithTag(
             Adapter->ApertureMappings, AGXW_APERTURE_POOL_TAG);
         Adapter->ApertureMappings = NULL;
@@ -986,7 +992,7 @@ static BOOLEAN AgxwFindPageTableApertureBackingLocked(
         Adapter->AperturePagePfns == NULL)
         return FALSE;
     for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
+         mapping_index < Adapter->ApertureMappingCount;
          mapping_index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[mapping_index];
@@ -1698,7 +1704,7 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
         return FALSE;
     }
     for (index = 0u;
-         index < Adapter->ApertureMappingCapacity &&
+         index < Adapter->ApertureMappingCount &&
              active_seen < Adapter->ApertureMappingCount;
          index++) {
         PAGXW_APERTURE_MAPPING mapping =
@@ -1865,7 +1871,7 @@ BOOLEAN AgxwResolveHistoricalPageTableRootLocked(
         *Detail = AGXW_SET_ROOT_DETAIL_HISTORY_STATE;
         return FALSE;
     }
-    for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
+    for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[index];
         struct agxw_aperture_entry entry;
@@ -2342,11 +2348,45 @@ static void AgxwApertureLedgerRelease(void *Context, uint32_t Index)
     adapter->ApertureMappingCount--;
 }
 
+/* Item 4: after a map or unmap, keep the in-use entries dense in
+ * [0, ApertureMappingCount), in order. Nothing holds a slot index across a
+ * request: display references, twins and read retention name a mapping by
+ * its generation, and the core's plan uses indices within one request. Bound
+ * is the walk that request's plan had (no entry lies beyond it). */
+static VOID AgxwApertureLedgerCompactLocked(PAGXW_ADAPTER Adapter, ULONG Bound)
+{
+    ULONG read;
+    ULONG write = 0u;
+
+    if (Bound > Adapter->ApertureMappingCapacity)
+        Bound = Adapter->ApertureMappingCapacity;
+    for (read = 0u; read < Bound; read++) {
+        if (!Adapter->ApertureMappings[read].InUse)
+            continue;
+        if (read != write) {
+            Adapter->ApertureMappings[write] = Adapter->ApertureMappings[read];
+            RtlZeroMemory(&Adapter->ApertureMappings[read],
+                          sizeof(Adapter->ApertureMappings[read]));
+        }
+        write++;
+    }
+    Adapter->ApertureMappingCount = write;
+}
+
 static VOID AgxwApertureLedger(PAGXW_ADAPTER Adapter,
                                struct agxw_aperture_ledger_ops *Ledger)
 {
+    /* Item 4: the entries are dense in [0, ApertureMappingCount); the plan
+     * walks them and the two free slots after them, never the capacity. */
     Ledger->context = Adapter;
-    Ledger->capacity = Adapter->ApertureMappingCapacity;
+    Ledger->capacity =
+        Adapter->ApertureMappingCount + 2u < Adapter->ApertureMappingCapacity
+            ? Adapter->ApertureMappingCount + 2u
+            : Adapter->ApertureMappingCapacity;
+    if ((LONG)Ledger->capacity >
+        InterlockedCompareExchange(&Adapter->ApertureLedgerLongestWalk, 0, 0))
+        (VOID)InterlockedExchange(
+            &Adapter->ApertureLedgerLongestWalk, (LONG)Ledger->capacity);
     Ledger->read = AgxwApertureLedgerRead;
     Ledger->copy = AgxwApertureLedgerCopy;
     Ledger->keep = AgxwApertureLedgerKeep;
@@ -2514,7 +2554,7 @@ static NTSTATUS AgxwMapApertureSegment(
     if (!NT_SUCCESS(ownership))
         return AgxwApertureRefuse(Adapter, detail, ownership, offset,
                                   pages, Args->MapApertureSegment.hAllocation, NULL);
-    for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
+    for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
         PAGXW_APERTURE_MAPPING current =
             &Adapter->ApertureMappings[index];
 
@@ -2583,6 +2623,7 @@ static NTSTATUS AgxwMapApertureSegment(
     /* New pages: the allocation's CPU users may write again. */
     AgxwStandardBackingClearRevokedLocked(
         Adapter, Args->MapApertureSegment.hAllocation);
+    AgxwApertureLedgerCompactLocked(Adapter, ledger.capacity);
     return STATUS_SUCCESS;
 }
 
@@ -2832,7 +2873,7 @@ static NTSTATUS AgxwUnmapApertureSegment(
      * transport retires it, and accepted GPU/CPU work holds a standard
      * primary's pages. A dummy has no pages and its Allocation may name a
      * destroyed allocation: it is not asked. */
-    for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
+    for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
         mapping = &Adapter->ApertureMappings[index];
         if (!mapping->InUse || mapping->Dummy ||
             !AgxwApertureRangesOverlap(
@@ -2886,6 +2927,7 @@ static NTSTATUS AgxwUnmapApertureSegment(
      * snapshot still names the range's pages. */
     (VOID)AgxwRevokeApertureRangeLocked(Adapter, offset, pages);
     AgxwApertureSnapshotUnmapLocked(Adapter, offset, pages);
+    AgxwApertureLedgerCompactLocked(Adapter, ledger.capacity);
     return STATUS_SUCCESS;
 }
 
@@ -2939,7 +2981,7 @@ static BOOLEAN AgxwApertureCpuUsersRemainLocked(
     if (map && AgxwStandardBackingCpuUserLocked(
                    Adapter, Args->MapApertureSegment.hAllocation))
         return TRUE;
-    for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
+    for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
         PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
 
         if (mapping->InUse && !mapping->Dummy &&
@@ -3124,7 +3166,7 @@ static BOOLEAN AgxwAllocationlessDmaRunMappedLocked(
     total_pages = (SIZE_T)EntryCount * pages_per_entry;
 
     for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
+         mapping_index < Adapter->ApertureMappingCount;
          mapping_index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[mapping_index];

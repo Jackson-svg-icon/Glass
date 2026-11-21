@@ -27,7 +27,7 @@ Cross-cutting fact: every non-success inside DxgkDdiBuildPagingBuffer becomes ST
 2. A quarantined primary makes its next unmap fatal. **Open.**
 3. After the first GPU fault the session is lost for the boot while TDR reports success. **Open**; the agreement states it.
 4. One SetRootPageTable refusal poisons the whole adapter. **Open.** Since ruling 7 the resolve path no longer does: a root with no twin gets an empty twin, or with the reserve exhausted the process's devices go into error (MEMORY-MODEL.md R2). Every other SetRootFail stage still poisons.
-5. A full aperture ledger (MAP 206, UNMAP 216): 4,096 entries, adjacent dummies never merged (case c5 FAIL). **Open.**
+5. A full aperture ledger (MAP 206, UNMAP 216): **cannot happen** (item 4, the coordinator's decision of 2026-11-21). The ledger has one entry per aperture page (262,144, about 18 MiB, allocated at adapter start; a larger aperture fails the start, never a request), and its entries, live and dummy, are pairwise disjoint, non-empty intervals of aperture pages, so they never outnumber the pages; a split needs only the slots its after-state has. Kept dense in [0, count), every walk is bounded by the entries in use (the core's plan by count + 2); ApertureLedgerLongestWalk records the longest. Case c5_ledger_full was deleted with this reason; c5_ledger_cannot_fill shows twice the old 4,096 entries never refused.
 6. MPO3 refuses FlipImmediate, which Check3 approved. **Open.**
 7. Display holding (UNMAP 212). **Open.**
 8. Non-J813 only: user flip packets with Flags.Value != 0, same-segment TRANSFER and unhandled FILL on the local segment. **Open.**

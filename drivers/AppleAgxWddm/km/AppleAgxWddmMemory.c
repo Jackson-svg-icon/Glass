@@ -3694,7 +3694,7 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
      * in different mappings still resolves; only the redundant re-walking is
      * removed. */
     for (index = 0u;
-         index < Adapter->ApertureMappingCapacity && remaining != 0u;
+         index < Adapter->ApertureMappingCount && remaining != 0u;
          index++) {
         const AGXW_APERTURE_MAPPING *mapping =
             &Adapter->ApertureMappings[index];
@@ -8383,7 +8383,7 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
         SIZE_T span = 0u;
         ULONG index;
 
-        for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
+        for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
             PAGXW_APERTURE_MAPPING mapping =
                 &Adapter->ApertureMappings[index];
             AGXW_ALLOCATION *mapped_allocation;
@@ -8538,7 +8538,7 @@ static NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
      * span everything".  A duplicate base would make the primary's byte zero
      * ambiguous, so it fails closed exactly as before. */
     for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
+         mapping_index < Adapter->ApertureMappingCount;
          mapping_index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[mapping_index];
@@ -8590,7 +8590,7 @@ static NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
      * clipped page counts sum without double counting and reaching
      * required_pages proves complete tiling. */
     for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
+         mapping_index < Adapter->ApertureMappingCount;
          mapping_index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[mapping_index];
@@ -9213,7 +9213,7 @@ static NTSTATUS AgxwCddAllocationReadyAtOffsetLocked(
         return STATUS_INVALID_ADDRESS;
     }
     for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
+         mapping_index < Adapter->ApertureMappingCount;
          mapping_index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[mapping_index];
@@ -14645,7 +14645,7 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
                 Adapter->AperturePageCount - aperture_page)
             return STATUS_INVALID_PARAMETER;
         for (mapping_index = 0u;
-             mapping_index < Adapter->ApertureMappingCapacity;
+             mapping_index < Adapter->ApertureMappingCount;
              mapping_index++) {
             PAGXW_APERTURE_MAPPING mapping =
                 &Adapter->ApertureMappings[mapping_index];
@@ -14754,7 +14754,7 @@ retain:
             ULONG mapping_index;
 
             for (mapping_index = 0u;
-                 mapping_index < Adapter->ApertureMappingCapacity;
+                 mapping_index < Adapter->ApertureMappingCount;
                  mapping_index++) {
                 PAGXW_APERTURE_MAPPING mapping =
                     &Adapter->ApertureMappings[mapping_index];
@@ -14834,7 +14834,7 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(
             ULONG mapping_index;
 
             for (mapping_index = 0u;
-                 mapping_index < Adapter->ApertureMappingCapacity;
+                 mapping_index < Adapter->ApertureMappingCount;
                  mapping_index++) {
                 PAGXW_APERTURE_MAPPING mapping =
                     &Adapter->ApertureMappings[mapping_index];
