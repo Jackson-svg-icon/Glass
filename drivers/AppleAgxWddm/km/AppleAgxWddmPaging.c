@@ -2432,6 +2432,19 @@ static BOOLEAN AgxwPagingAdapterReady(const PAGXW_ADAPTER Adapter)
      * INSUFFICIENT_DMA_BUFFER retry storm and prevents ResetFromTimeout from
      * ever reaching its physical-stop boundary.  Stopping is the sole point
      * at which these retained paging resources cease to be usable. */
+    /* Part 5 (C67): on G17, StopDevice does not end paging. Windows calls
+     * StopDevice before it destroys its contexts and VMs (AppleAgxWddm.c,
+     * the stop's own record), so VidMm may still page while it tears them
+     * down. Every G17 paging operation is CPU work on driver-owned twins and
+     * the aperture ledger, which the stop retains until RemoveDevice, and
+     * its flush is a CPU TLB broadcast (none after the GPU off): the normal
+     * path is as safe during and after the stop as before it. So a request
+     * after Stopping, or after the stop completed (Started clear), goes
+     * through its normal path while those structures exist. The legacy
+     * backend keeps the gate: its flush writes registers the stop powers
+     * down. */
+    if (Adapter != NULL && Adapter->Stopping && AgxwUsesG17Backend(Adapter))
+        return Adapter->HardwarePrepared && Adapter->Uat != NULL;
     /* G17 render: no G14 hardware graph or kernel UAT root exists; the G17
      * firmware session owns TTBAT (AgxwG17RenderSetRootLocked). */
     return Adapter != NULL && !Adapter->Stopping && Adapter->Started &&
