@@ -94,11 +94,20 @@ _Static_assert(offsetof(AGXW_PAGE_TABLE_TWIN_RESERVE, Records) == 0u,
                "table-twin reserve record ABI");
 
 /* A13: VidMm's page a new twin is built from (its CPU alias, valid during
- * this callback) and the table's level (0 leaf, 1-2 directory). */
+ * this callback) and the table's level (0 leaf, 1-2 directory). Boot 2
+ * (item 1): for a leaf, the GPU VA the table covers, from the UPDATE's own
+ * arguments, when they give one (BaseKnown). */
 typedef struct _AGXW_PAGE_TABLE_TWIN_SOURCE {
     const volatile LONG64 *Entries;
     UINT Level;
+    BOOLEAN BaseKnown;
+    uint64_t BaseVa;
 } AGXW_PAGE_TABLE_TWIN_SOURCE, *PAGXW_PAGE_TABLE_TWIN_SOURCE;
+
+/* Boot 2 (item 1): AGXW_PAGE_TABLE_SHADOW.LeafBaseState. */
+#define AGXW_LEAF_BASE_UNKNOWN 0u
+#define AGXW_LEAF_BASE_KNOWN 1u
+#define AGXW_LEAF_BASE_MIXED 2u
 
 typedef struct _AGXW_PAGE_TABLE_TRANSACTION_SHADOW {
     PAGXW_PAGE_TABLE_SHADOW Shadow;
@@ -129,6 +138,11 @@ typedef struct _AGXW_PAGE_TABLE_TRANSACTION {
     ULONG CopyInvalidated;
     UINT CopyLevel;
     uint64_t CopyVa;
+    /* Boot 2 (item 1): the GPU VA of the leaf table the request names, from
+     * its own arguments (AgxwLeafUpdateBaseVa), for a twin built from
+     * VidMm's page; set by the UPDATE paths after the begin. */
+    BOOLEAN LeafBaseKnown;
+    uint64_t LeafBaseVa;
     AGXW_PAGE_TABLE_TRANSACTION_SHADOW
         Shadow[AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS];
     PAGXW_PAGE_TABLE_SHADOW Reclaim[AGXW_PAGE_TABLE_SHADOW_CAPACITY];
@@ -1236,6 +1250,8 @@ static NTSTATUS AgxwPageTableTransactionBeginLocked(
     transaction->ReclaimCount = 0u;
     transaction->CopySpentCount = 0u;
     transaction->CopyInvalidated = 0u;
+    transaction->LeafBaseKnown = FALSE;
+    transaction->LeafBaseVa = 0u;
     transaction->Adapter = Adapter;
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionPrepareOrdinal, 0);
@@ -1416,6 +1432,159 @@ static VOID AgxwApertureFramesMarkLocked(
     }
 }
 
+/* Boot 2 (item 1, a16; the independent review's C2; the delta reader's
+ * widening at 7945373e): the resolver's owner bits, set by
+ * AgxwApertureFramesMarkOwnerLocked. The VIRTUAL op gives bits 52-56 other
+ * meanings (AGXW_TWIN_BUILD_OWNED_PARTS, _OTHER_ALLOCATION); the two never
+ * share the scratch, both run under DeviceLock. */
+#define AGXW_TWIN_BUILD_OWNER_PARTS (UINT64_C(0xf) << 52)
+#define AGXW_TWIN_BUILD_OWNER_CONFLICT (UINT64_C(1) << 56)
+/* An allocationless entry's owner key: its MAP generation, tagged. */
+#define AGXW_TWIN_OWNER_KEY_ALLOCATIONLESS (UINT64_C(1) << 63)
+
+static HANDLE AgxwMappingLiveOwnerLocked(PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping);
+
+/* Which of the sorted, unique frames Frames[0, Count) one live owner maps
+ * now, whole and in order: part k of a frame (its 4 KiB page with PFN & 3 ==
+ * k) sets owner bit k when it is mapped by a live ledger entry of a live
+ * allocation (its stamp found by value in the live list, and not destroyed
+ * and deferred) or of an allocationless MAP, at allocation offset o + k,
+ * where (owner, o) is the frame's anchor, set by the first part seen
+ * (Anchors[2 at], Anchors[2 at + 1]). A part of a frame mapped by a dead or
+ * destroy-pending allocation's entry, or by another owner or at another
+ * offset than the anchor, sets the conflict bit. A frame is one owner's,
+ * mapped now, when all four owner bits are set and the conflict bit is not.
+ * The live list is asked once per ledger entry with a page in the frames
+ * (FAILURE-MODES-boot2-paging F5). DeviceLock held. */
+static VOID AgxwApertureFramesMarkOwnerLocked(
+    PAGXW_ADAPTER Adapter, uint64_t *Frames, ULONG Count, uint64_t *Anchors)
+{
+    ULONG index;
+
+    for (index = 0u; index < Adapter->ApertureMappingCount; index++) {
+        PAGXW_APERTURE_MAPPING mapping = &Adapter->ApertureMappings[index];
+        LONG usable = -1;
+        uint64_t key = 0u;
+        SIZE_T page;
+
+        if (!mapping->InUse || mapping->Dummy ||
+            mapping->OffsetInPages > Adapter->AperturePageCount ||
+            mapping->NumberOfPages >
+                Adapter->AperturePageCount - mapping->OffsetInPages)
+            continue;
+        for (page = mapping->OffsetInPages;
+             page < mapping->OffsetInPages + mapping->NumberOfPages; page++) {
+            PFN_NUMBER pfn = Adapter->AperturePagePfns[page];
+            uint64_t part, offset;
+            LONG at;
+
+            if (pfn == AGXW_APERTURE_INVALID_PFN)
+                continue;
+            at = AgxwTwinBuildFrameIndex(
+                Frames, Count,
+                ((uint64_t)pfn << PAGE_SHIFT) >> NTASI_AGX_UAT_PAGE_BITS);
+            if (at < 0)
+                continue;
+            if (usable < 0) {
+                if (mapping->Allocation == NULL) {
+                    key = AGXW_TWIN_OWNER_KEY_ALLOCATIONLESS | mapping->Generation;
+                    usable = mapping->Generation != 0u ? 1 : 0;
+                } else {
+                    HANDLE owner = AgxwMappingLiveOwnerLocked(Adapter, mapping);
+
+                    key = mapping->AllocationStamp;
+                    usable = owner != NULL &&
+                             !AgxwAllocationDestroyPendingByLookupLocked(
+                                 Adapter, owner, mapping->AllocationStamp)
+                                 ? 1 : 0;
+                }
+            }
+            part = (uint64_t)pfn & 3u;
+            offset = (uint64_t)mapping->AllocationPageOffset +
+                     (uint64_t)(page - mapping->OffsetInPages);
+            if ((Frames[at] & AGXW_TWIN_BUILD_OWNER_CONFLICT) != 0u)
+                continue;
+            if (usable == 0 || offset < part) {
+                Frames[at] |= AGXW_TWIN_BUILD_OWNER_CONFLICT;
+                continue;
+            }
+            if ((Frames[at] & AGXW_TWIN_BUILD_OWNER_PARTS) == 0u) {
+                Anchors[2u * (ULONG)at] = key;
+                Anchors[2u * (ULONG)at + 1u] = offset - part;
+            } else if (Anchors[2u * (ULONG)at] != key ||
+                       Anchors[2u * (ULONG)at + 1u] != offset - part) {
+                Frames[at] |= AGXW_TWIN_BUILD_OWNER_CONFLICT;
+                continue;
+            }
+            Frames[at] |= UINT64_C(1) << (52u + (uint32_t)part);
+        }
+    }
+}
+
+/* Boot 2 (item 1): the GPU VA a level-0 UPDATE's table covers, from its own
+ * arguments (FirstPteVirtualAddress less StartIndex logical pages, as the
+ * COPY marks take it); FALSE when they give none (F2). */
+static BOOLEAN AgxwLeafUpdateBaseVa(
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update, uint64_t LogicalPageSize, uint64_t *BaseVa)
+{
+    uint64_t back;
+
+    *BaseVa = 0u;
+    if (Update->PageTableLevel != 0u || LogicalPageSize == 0u ||
+        (uint64_t)Update->StartIndex > UINT64_MAX / LogicalPageSize)
+        return FALSE;
+    back = (uint64_t)Update->StartIndex * LogicalPageSize;
+    if (back > (uint64_t)Update->FirstPteVirtualAddress)
+        return FALSE;
+    *BaseVa = (uint64_t)Update->FirstPteVirtualAddress - back;
+    return TRUE;
+}
+
+/* Boot 2 (item 1): a leaf twin written or built for the table at BaseVa.
+ * A second base, or none, makes it mixed: no one's authority (F4). */
+static VOID AgxwLeafTwinBaseNoteLocked(
+    PAGXW_PAGE_TABLE_SHADOW Twin, BOOLEAN Known, uint64_t BaseVa)
+{
+    if (Twin == NULL)
+        return;
+    if (!Known) {
+        Twin->LeafBaseState = AGXW_LEAF_BASE_MIXED;
+    } else if (Twin->LeafBaseState == AGXW_LEAF_BASE_UNKNOWN) {
+        Twin->LeafBaseVa = BaseVa;
+        Twin->LeafBaseState = AGXW_LEAF_BASE_KNOWN;
+    } else if (Twin->LeafBaseState == AGXW_LEAF_BASE_KNOWN && Twin->LeafBaseVa != BaseVa) {
+        Twin->LeafBaseState = AGXW_LEAF_BASE_MIXED;
+    }
+}
+
+/* Boot 2 (item 1): the authority for the leaves of OwnerProcess's table at
+ * BaseVa: the live leaf twin of that process (or of no process, for the
+ * paging process) last written at that base (the highest Generation, F1),
+ * NULL when there is none. Rule A keeps every valid entry of a live twin
+ * current: an unmap revokes every entry naming its pages, so an entry the
+ * authority still holds names a frame mapped, since the UPDATE that wrote
+ * it for this address, by the allocation it was written for, at the offset
+ * it was written for. A twin being built is Prepared, not InUse, so it is
+ * never its own authority. DeviceLock held. */
+static const volatile LONG64 *AgxwLeafTwinAuthorityLocked(
+    PAGXW_ADAPTER Adapter, HANDLE OwnerProcess, uint64_t BaseVa)
+{
+    PAGXW_PAGE_TABLE_SHADOW best = NULL;
+    ULONG index;
+
+    for (index = 0u; Adapter->PageTableShadows != NULL && index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+
+        if (!shadow->InUse || shadow->Prepared || shadow->HardwareCpuAddress == NULL ||
+            shadow->OwnerProcess != OwnerProcess || shadow->TableLevel != 0u ||
+            shadow->LeafBaseState != AGXW_LEAF_BASE_KNOWN || shadow->LeafBaseVa != BaseVa)
+            continue;
+        if (best == NULL || shadow->Generation > best->Generation)
+            best = shadow;
+    }
+    return best != NULL ? (const volatile LONG64 *)best->HardwareCpuAddress : NULL;
+}
+
 /* A13 (the coordinator's fix direction, 2026-11-21): the one construction
  * path for the contents of a twin built from VidMm's page (a table seen
  * first by a non-initial UPDATE, a table VidMm restored at another page, a
@@ -1425,9 +1594,17 @@ static VOID AgxwApertureFramesMarkLocked(
  *   - A leaf (level 0) names a 16 KiB frame. It is kept when all four of the
  *     frame's 4 KiB pages are mapped in the aperture now (the PFN snapshot of
  *     a live entry) and none is in the range an unmap is revoking from the
- *     display; or when it names this process's paging DMA twin; or, on the
- *     non-G17 adapter, the local memory segment (the segment rule A does not
- *     cover, which the UPDATE path resolves there).
+ *     display, and (boot 2, item 1) all four are one live owner's, in order
+ *     (AgxwApertureFramesMarkOwnerLocked: a live, not destroy-pending
+ *     allocation's entries at consecutive offsets, or one allocationless
+ *     MAP's), and, for a twin built from VidMm's page, the authority for the
+ *     table's address (AgxwLeafTwinAuthorityLocked: our twin last written at
+ *     that GPU VA, which rule A keeps current) holds exactly the same entry
+ *     at the same index. So the frame is mapped now, for the allocation and
+ *     address the entry stands for. A build with no authority keeps no
+ *     aperture leaf. Or the leaf names this process's paging DMA twin; or, on
+ *     the non-G17 adapter, the local memory segment (the segment rule A does
+ *     not cover, which the UPDATE path resolves there).
  *   - A table pointer (levels 1-2) is kept when it names a live twin the
  *     TABLE resolution gives this process: its own or one of no process, and
  *     not another process's root.
@@ -1440,14 +1617,24 @@ static VOID AgxwApertureFramesMarkLocked(
  * a table of level Level owned by OwnerProcess: each valid entry is kept
  * only if the UPDATE path could give it now; the rest are written invalid.
  * Its rules are the ones stated above. Used by the builder and by
- * COPY_PAGE_TABLE_ENTRIES (part 4). Returns the entries written invalid.
- * DeviceLock held. */
+ * COPY_PAGE_TABLE_ENTRIES (part 4). Boot 2 (item 1): with AuthorityRequired
+ * (the builder) a leaf is kept only where Authority, the twin last written
+ * for the table's address, holds exactly the same entry at the same index
+ * (Authority NULL: no aperture leaf is kept); COPY's entries are its own
+ * live twin's, which rule A keeps current, so COPY passes FALSE. Returns
+ * the entries written invalid. DeviceLock held. */
 static ULONG AgxwTwinEntriesResolveLocked(
     PAGXW_ADAPTER Adapter, volatile LONG64 *Twin, ULONG Count, UINT Level,
-    HANDLE OwnerProcess)
+    HANDLE OwnerProcess, BOOLEAN AuthorityRequired, const volatile LONG64 *Authority)
 {
     const ULONG entries = Count;
+    const ULONG table_entries = (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t));
     uint64_t *frames = Adapter->ApertureRevokeFrames;
+    /* The owner pass's anchors, above the frames in the scratch (F6). */
+    uint64_t *anchors = frames != NULL && entries <= table_entries &&
+                                Adapter->AperturePageCount >= 3u * (SIZE_T)table_entries
+                            ? frames + table_entries
+                            : NULL;
     uint64_t dma_twin = 0u;
     BOOLEAN has_dma_twin = FALSE;
     ULONG count = 0u;
@@ -1466,6 +1653,8 @@ static ULONG AgxwTwinEntriesResolveLocked(
         count = AgxwFramesSortUnique(frames, count);
         if (Level == 0u) {
             AgxwApertureFramesMarkLocked(Adapter, frames, count);
+            if (anchors != NULL)
+                AgxwApertureFramesMarkOwnerLocked(Adapter, frames, count, anchors);
             has_dma_twin = OwnerProcess != NULL &&
                            AgxwProcessPagingDmaTwinLocked(Adapter, OwnerProcess, &dma_twin) &&
                            dma_twin != 0u;
@@ -1498,7 +1687,13 @@ static ULONG AgxwTwinEntriesResolveLocked(
         frame = AgxwUatEntryFrame(value);
         at = frames != NULL ? AgxwTwinBuildFrameIndex(frames, count, frame) : -1;
         if (at >= 0 && (frames[at] & AGXW_TWIN_BUILD_ALL_PARTS) == AGXW_TWIN_BUILD_ALL_PARTS &&
-            (frames[at] & AGXW_TWIN_BUILD_REVOKING) == 0u)
+            (frames[at] & AGXW_TWIN_BUILD_REVOKING) == 0u &&
+            (Level != 0u ||
+             (anchors != NULL &&
+              (frames[at] & AGXW_TWIN_BUILD_OWNER_PARTS) == AGXW_TWIN_BUILD_OWNER_PARTS &&
+              (frames[at] & AGXW_TWIN_BUILD_OWNER_CONFLICT) == 0u &&
+              (!AuthorityRequired ||
+               (Authority != NULL && (uint64_t)Authority[index] == value)))))
             keep = TRUE;
         else if (Level == 0u && has_dma_twin &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) >= dma_twin &&
@@ -1523,6 +1718,11 @@ static ULONG AgxwPageTableTwinBuildLocked(
     const AGXW_PAGE_TABLE_TWIN_SOURCE *Source, HANDLE OwnerProcess)
 {
     const ULONG entries = (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t));
+    /* Boot 2 (item 1): our twin last written for this table's address. */
+    const volatile LONG64 *authority =
+        Source->Level == 0u && Source->BaseKnown
+            ? AgxwLeafTwinAuthorityLocked(Adapter, OwnerProcess, Source->BaseVa)
+            : NULL;
     ULONG index;
 
     for (index = 0u; index < entries; index++) {
@@ -1530,7 +1730,8 @@ static ULONG AgxwPageTableTwinBuildLocked(
 
         Twin[index] = (value & NTASI_AGX_UAT_PTE_VALID) != 0u ? (LONG64)value : 0;
     }
-    return AgxwTwinEntriesResolveLocked(Adapter, Twin, entries, Source->Level, OwnerProcess);
+    return AgxwTwinEntriesResolveLocked(Adapter, Twin, entries, Source->Level, OwnerProcess, TRUE,
+                                        authority);
 }
 
 static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
@@ -1585,6 +1786,9 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
             ? AgxwTwinFrameBloom((const volatile LONG64 *)twin->CpuAddress)
             : 0u;
     shadow->LeafSummaryValid = TRUE;
+    /* Boot 2 (item 1): a twin built for a leaf table's address covers it. */
+    if (Source != NULL && Source->Entries != NULL && Source->Level == 0u)
+        AgxwLeafTwinBaseNoteLocked(shadow, Source->BaseKnown, Source->BaseVa);
     shadow->CanonicalPhysicalAddress = CanonicalPhysical;
     shadow->OwnerProcess = OwnerProcess;
     shadow->BackingBound = BackingBound;
@@ -1630,6 +1834,9 @@ static VOID AgxwTwinZeroForNewUseLocked(
     Twin->LeafSummaryValid = TRUE;
     Twin->TableLevel = Level >= 0 ? (UCHAR)Level : 0u;
     Twin->TableUnit = 0u;
+    /* Boot 2 (item 1, F3): no longer the authority for its old address. */
+    Twin->LeafBaseVa = 0u;
+    Twin->LeafBaseState = AGXW_LEAF_BASE_UNKNOWN;
     AgxwCopyMarksResetLocked(Adapter, Twin);
     (VOID)InterlockedIncrement(Counter);
     (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
@@ -1778,6 +1985,8 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
         return STATUS_DATATYPE_MISALIGNMENT;
     source.Entries = (const volatile LONG64 *)VidMmCpuAddress;
     source.Level = Level;
+    source.BaseKnown = Transaction->LeafBaseKnown;
+    source.BaseVa = Transaction->LeafBaseVa;
     status = AgxwPageTableTransactionPrepareShadowLocked(
         Transaction, (uint64_t)canonical.QuadPart,
         InitialUpdate ? NULL : &source, OwnerProcess, ShadowOut);
@@ -1836,6 +2045,8 @@ static VOID AgxwPageTableTransactionScrubLocked(
     Transaction->ReclaimCount = 0u;
     Transaction->CopySpentCount = 0u;
     Transaction->CopyInvalidated = 0u;
+    Transaction->LeafBaseKnown = FALSE;
+    Transaction->LeafBaseVa = 0u;
 }
 
 static VOID AgxwPageTableTransactionAbortLocked(
@@ -5477,8 +5688,14 @@ static VOID AgxwCopyMarksApplyToRebuildLocked(
 {
     PAGXW_PAGE_TABLE_TRANSACTION_SHADOW plan = NULL;
     volatile LONG64 *twin;
+    const volatile LONG64 *vidmm = (const volatile LONG64 *)Update->PageTableAddress.CpuVirtual;
     uint64_t base = UINT64_MAX;
     ULONG invalidated = 0u;
+    /* Boot 2 (item 1): copied entries the build itself already wrote
+     * invalid (VidMm's page holds a valid entry there that the authority,
+     * holding the copy, does not): still a copied index the rebuild wrote
+     * invalid, so counted here too, and not twice in the build's count. */
+    ULONG already = 0u;
     ULONG index;
 
     if (InterlockedCompareExchange(&Adapter->PagingCopyMarkedTwins, 0, 0) == 0 ||
@@ -5520,6 +5737,9 @@ static VOID AgxwCopyMarksApplyToRebuildLocked(
                 if (twin[word * 64u + bit] != 0) {
                     twin[word * 64u + bit] = 0;
                     invalidated++;
+                } else if (vidmm != NULL &&
+                           ((uint64_t)vidmm[word * 64u + bit] & NTASI_AGX_UAT_PTE_VALID) != 0u) {
+                    already++;
                 }
             }
         }
@@ -5527,10 +5747,10 @@ static VOID AgxwCopyMarksApplyToRebuildLocked(
         if (exact && Transaction->CopySpentCount < RTL_NUMBER_OF(Transaction->CopySpent))
             Transaction->CopySpent[Transaction->CopySpentCount++] = marked;
     }
-    if (invalidated == 0u)
+    if (invalidated == 0u && already == 0u)
         return;
     plan->RebuildInvalidated += invalidated;
-    Transaction->CopyInvalidated += invalidated;
+    Transaction->CopyInvalidated += invalidated + already;
     Transaction->CopyLevel = Update->PageTableLevel;
     Transaction->CopyVa = (uint64_t)Update->FirstPteVirtualAddress;
 }
@@ -5555,6 +5775,8 @@ static NTSTATUS AgxwUpdatePageTable(
     uint32_t output_count;
     UINT flags;
     uint64_t logical_page_size = AGXW_WDDM_PAGE_SIZE;
+    uint64_t base_va = 0u;
+    BOOLEAN base_known = FALSE;
     uint64_t effective_driver_protection = 0u;
     BOOLEAN has_plan = FALSE;
     BOOLEAN allow_allocationless_dma = FALSE;
@@ -5914,6 +6136,9 @@ static NTSTATUS AgxwUpdatePageTable(
         return AgxwUpdateRefuse(
             Adapter, AGXW_UPDATE_DETAIL_SHADOW, status);
     }
+    base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
+    table_transaction->LeafBaseKnown = base_known;
+    table_transaction->LeafBaseVa = base_va;
     status = AgxwPageTableTransactionPrepareCpuShadowLocked(
         table_transaction, Update->PageTableAddress.CpuVirtual,
         Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
@@ -6249,6 +6474,9 @@ static NTSTATUS AgxwUpdatePageTable(
             table_shadow->TableUnit = 0xffu;
         }
     }
+    /* Boot 2 (item 1): the GPU VA this leaf table covers (F2-F4). */
+    if (Update->PageTableLevel == 0u)
+        AgxwLeafTwinBaseNoteLocked(table_shadow, base_known, base_va);
     if (root_process != NULL) {
         AgxwPageTableRootCommitLocked(
             Adapter, root_process,
@@ -6380,6 +6608,8 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     uint64_t logical_page_size =
         use64k ? AGXW_WDDM_LARGE_PAGE_SIZE : AGXW_WDDM_PAGE_SIZE;
     uint64_t va = (uint64_t)Update->FirstPteVirtualAddress;
+    uint64_t base_va = 0u;
+    BOOLEAN base_known;
     uint32_t entries = agxw_page_table_entry_count(level);
     uint32_t destination = 0u;
     uint32_t count = 0u;
@@ -6408,6 +6638,9 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     status = AgxwPageTableTransactionBeginLocked(Adapter, &table_transaction);
     if (!NT_SUCCESS(status))
         return status;
+    base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
+    table_transaction->LeafBaseKnown = base_known;
+    table_transaction->LeafBaseVa = base_va;
     status = AgxwPageTableTransactionPrepareCpuShadowLocked(
         table_transaction, Update->PageTableAddress.CpuVirtual,
         Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
@@ -7621,7 +7854,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             staged[index] = (uint64_t)((volatile LONG64 *)source->HardwareCpuAddress)[first_source + index];
         invalidated = AgxwTwinEntriesResolveLocked(
             Adapter, (volatile LONG64 *)staged, (ULONG)count, source->TableLevel,
-            destination->OwnerProcess);
+            destination->OwnerProcess, FALSE, NULL);
         to = (volatile LONG64 *)destination->HardwareCpuAddress + first_destination;
         /* Part 6 (C70): the entries written here are not in VidMm's page.
          * A leaf's marks remember the VA it covered (UINT64_MAX once two

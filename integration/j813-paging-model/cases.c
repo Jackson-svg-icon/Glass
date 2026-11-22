@@ -1568,6 +1568,40 @@ static uint64_t twin_get(PAGXW_PAGE_TABLE_SHADOW s, unsigned index)
     return e;
 }
 
+/* Boot 2 (item 1, a16): a twin built from VidMm's page keeps an aperture
+ * leaf only where our twin last written at the table's address holds the
+ * same entry (the authority). a8 builds its twins from VidMm's pages
+ * directly, so each build is given one, made with VidMm's page's contents
+ * and released right after, so the revoke meets the same three leaves. */
+#define A8_BASE_VA UINT64_C(0x200000000)
+static PAGXW_PAGE_TABLE_SHADOW a8_authority(uint64_t canonical, HANDLE owner, const uint8_t *page)
+{
+#if HARNESS_LEAF_BASE
+    PAGXW_PAGE_TABLE_SHADOW s = make_twin(canonical, owner, 0);
+
+    if (s != NULL) {
+        memcpy(s->HardwareCpuAddress, page, 16384);
+        s->LeafSummaryValid = FALSE;
+        s->LeafBaseVa = A8_BASE_VA;
+        s->LeafBaseState = 1u;
+    }
+    return s;
+#else
+    (void)canonical; (void)owner; (void)page;
+    return NULL;
+#endif
+}
+
+static void a8_build_base(PAGXW_PAGE_TABLE_TRANSACTION tx)
+{
+#if HARNESS_LEAF_BASE
+    tx->LeafBaseKnown = TRUE;
+    tx->LeafBaseVa = A8_BASE_VA;
+#else
+    (void)tx;
+#endif
+}
+
 static void a_revoke(void)
 {
     NTSTATUS sm, sx, sy, sc, su;
@@ -1602,20 +1636,26 @@ static void a_revoke(void)
     t2 = NULL;
     {
         PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+        PAGXW_PAGE_TABLE_SHADOW auth = a8_authority(0x3ca00000ull, &procA, vidmm_table_page2);
         sc = AgxwPageTableTransactionBeginLocked(&A, &tx);
+        if (sc == STATUS_SUCCESS) a8_build_base(tx);
         if (sc == STATUS_SUCCESS) sc = PREPARE_CPU_SHADOW(tx, vidmm_table_page2, &procA, FALSE, &t2);
         if (sc == STATUS_SUCCESS) AgxwPageTableTransactionCommitLocked(tx);
         else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+        if (auth != NULL) AgxwReleasePageTableShadowLocked(&A, auth);
     }
     memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
     memcpy(vidmm_table_page + 7 * 8, &fx, sizeof(fx));    /* a twin made by copying VidMm's page */
     model_add_cpu_page(vidmm_table_page, 0x3c200000ull);
     {
         PAGXW_PAGE_TABLE_TRANSACTION tx = NULL;
+        PAGXW_PAGE_TABLE_SHADOW auth = a8_authority(0x3cb00000ull, &proc, vidmm_table_page);
         sc = AgxwPageTableTransactionBeginLocked(&A, &tx);
+        if (sc == STATUS_SUCCESS) a8_build_base(tx);
         if (sc == STATUS_SUCCESS) sc = PREPARE_CPU_SHADOW(tx, vidmm_table_page, &proc, FALSE, &t3);
         if (sc == STATUS_SUCCESS) AgxwPageTableTransactionCommitLocked(tx);
         else if (tx != NULL) AgxwPageTableTransactionAbortLocked(tx);
+        if (auth != NULL) AgxwReleasePageTableShadowLocked(&A, auth);
     }
     su = vidmm_unmap(&dev, x, 20000, 4);                 /* VidMm does NOT invalidate first */
     ma = process_marks_of(&procA, &da);

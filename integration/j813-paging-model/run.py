@@ -74,6 +74,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwTwinBuildFrameIndex', 'AgxwTwinEntriesResolveLocked', 'AgxwPageTableTwinBuildLocked',
                       'AgxwPageTableRebuildNoteLocked',
                       'AgxwApertureFramesMarkLocked',
+                      # Boot 2, item 1: the rebuilt leaf's owner and address (a16, C2).
+                      'AgxwApertureFramesMarkOwnerLocked', 'AgxwLeafUpdateBaseVa', 'AgxwLeafTwinBaseNoteLocked',
+                      'AgxwLeafTwinAuthorityLocked',
                       # Part 3, step 3: the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL.
                       'AgxwTwinRead64', 'AgxwVirtualPageFrameLocked', 'AgxwVirtualApertureLeftLocked',
                       'AgxwVirtualApertureOpLocked',
@@ -327,6 +330,8 @@ def main():
     gen += ['#define HARNESS_CPU_SHADOW_INITIAL %d' % (1 if 'InitialUpdate' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
     # A13 added the table's level.
     gen += ['#define HARNESS_CPU_SHADOW_LEVEL %d' % (1 if 'Level' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
+    # Boot 2 (item 1): a leaf table's base VA on its twin and in the transaction.
+    gen += ['#define HARNESS_LEAF_BASE %d' % (1 if 'LeafBaseKnown' in paging else 0)]
     # Part 8: further case files, cases-178-*.c, each with an entry cases_178_<name>(), run after cases.c's
     # own cases in the same program (cases.c's main is renamed, and a generated main calls both).
     gen_base = list(gen)   # the paging code before its case files (the setroot program's base)

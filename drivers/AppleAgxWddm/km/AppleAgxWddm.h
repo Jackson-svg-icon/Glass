@@ -698,6 +698,15 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
     ULONG CopyMarkCount;
     uint64_t CopyMarkBaseVa;
     uint64_t CopyMarks[32];
+    /* Boot 2 (item 1, a16; the independent review's C2): for a leaf table,
+     * the GPU VA it covers, as VidMm's level-0 UPDATEs of it name it
+     * (FirstPteVirtualAddress less StartIndex). LeafBaseState: 0 unknown, 1
+     * LeafBaseVa known, 2 mixed (two UPDATEs disagreed, or no base). Set
+     * when the twin is built or written; reset when it changes hands. The
+     * most recent twin of a process at a base is the authority a twin
+     * rebuilt for that base is checked against. */
+    uint64_t LeafBaseVa;
+    UCHAR LeafBaseState;
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
 /* Per-DMA-buffer paging-packet tracking (DeviceLock).
