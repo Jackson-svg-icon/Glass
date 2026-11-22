@@ -59,3 +59,11 @@ Verbatim, the coordinator: "past its bound the GPU is taken off only after the b
 - M1b. The writer never clears. Wanted: the GPU off only once the bound (11 s, the firmware's job timeout, from the first 185) has elapsed, then the UPDATE through its normal path. Case b2_m1_writer_holds_past_bound.
 - M1c. The gate held past its own bound (IO_TIMEOUT): that bound has elapsed; the off as before (c12_update_gate_past_bound_gpu_off unchanged).
 - M1d. A wait releases DeviceLock: a walked process's work may start meanwhile. The M3 walked check is made again after each wait.
+
+## 5. Item 21: detail 197's two meanings
+
+Two defines share 197: AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED (Paging.c:48, set only by AgxwPagingGpuOffLocked with STATUS_INVALID_DEVICE_STATE, counting PagingGpuOffFailures) and AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT (core/agxw_paging.h:6, set by Memory.c's leaf transaction with STATUS_NOT_SUPPORTED for a shared surface whose group is not one contiguous 16 KiB frame). Boot 178's record (operation 11, 0xC00000BB, detail 197, failure count 0, dropped updates 2) is the second: its status is NOT_SUPPORTED, PagingGpuOffFailures was 0, and a drop latched it (the analyst's BOOT178-ANALYSIS.md point 1, cross-checked: the only 197 site returning 0xC00000BB is Memory.c:4058-4067).
+
+- D197a. A record or counter reading 197 cannot say which happened. Wanted: distinct numbers. Case b2_197_distinct.
+- D197b. The UPDATE one exit treats every 197 as GPU_OFF_UNCONFIRMED (the stop it must keep), although its own class table files SHARED_REQUIRES_DIRECT as a leaf refusal. A shared-surface refusal that the drop cannot take (the paging process, hProcess NULL) skips the exit, reaches AgxwPagingFailClosed and ALLOCATION_BUSY, a 0x10E. Wanted: it takes the one exit (success, written invalid, counted as a leaf refusal) and never reaches the stop. Case b2_197_shared_system_one_exit.
+- D197c (item 20). The latched record of a drop does not say which process it marked: the mark lives only in the process object, the journal entry carries no process id. Wanted: the owner pid (AgxwProcessOwnerPidLocked's value) and the process's create flags saved with the latched shape, and written beside the latched record (AgxwPagingFailureProcessId, AgxwPagingFailureProcessFlags; 0 and 0xffffffff for no process). Case b2_197_latched_drop_names_process.

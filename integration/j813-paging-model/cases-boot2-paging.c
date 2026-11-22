@@ -634,6 +634,34 @@ static void b2_m1_cases(void)
           (unsigned long long)(model.gpu_off_time / 10000u));
 }
 
+/* ---- 5. Item 21: detail 197's two meanings ---- */
+
+static void b2_197_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    NTSTATUS s[2];
+
+    begin("C", "b2_197_distinct");
+    CHECK(AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED != AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT,
+          "the GPU off not confirmed and the shared surface's refusal have distinct details (%u, %u)",
+          (unsigned)AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED, (unsigned)AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT);
+
+    begin("C", "b2_197_shared_system_one_exit");
+    model_add_allocation(x);
+    memset(u_page5, 0, sizeof(u_page5));
+    model_add_cpu_page(u_page5, U_P5_PA);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    model.leaf_shared_refusal = TRUE;
+    u_ptes_aperture(20000);
+    s[1] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, NULL, u_page5, 0);
+    CHECK(all_success(s, 2) && A.PagingFailureCount == 0 &&
+              A.PagingNotEstablished[AGXW_NOT_ESTABLISHED_CLASS_LEAF] == 1 && model.gpu_off_calls == 0u,
+          "a shared-surface refusal the drop cannot take (the paging process) takes the one exit as a leaf "
+          "refusal, never the stop (0x%08x, failures %ld, leaf class %ld, offs %u)", s[1],
+          (long)A.PagingFailureCount, (long)A.PagingNotEstablished[AGXW_NOT_ESTABLISHED_CLASS_LEAF],
+          model.gpu_off_calls);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -649,4 +677,5 @@ static void cases_boot2_paging(void)
     b2_m3_case_a();
     b2_m4_cases();
     b2_m1_cases();
+    b2_197_cases();
 }

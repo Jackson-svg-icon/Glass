@@ -122,6 +122,9 @@ static struct {
     BOOLEAN gate_keeps_writer;
     unsigned writer_clear_after;
     ULONGLONG gpu_off_time;
+    /* Boot 2 (item 21): the leaf transaction refuses as Memory.c does for a
+     * shared surface needing direct backing (detail 197, NOT_SUPPORTED). */
+    BOOLEAN leaf_shared_refusal;
 } model;
 
 static unsigned model_frames;            /* the CPU work's physical frames (below) */
@@ -579,6 +582,10 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(PAGXW_ADAPTER Adapter, HANDL
     if (model.shadow_writer && Adapter->G17GpuOff == 0) {
         Adapter->PagingFailureDetail = AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE;
         return STATUS_DEVICE_BUSY;
+    }
+    if (model.leaf_shared_refusal) {
+        Adapter->PagingFailureDetail = AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT;
+        return STATUS_NOT_SUPPORTED;
     }
     if (model.shadow_writer)
         model.applies_dead++;
