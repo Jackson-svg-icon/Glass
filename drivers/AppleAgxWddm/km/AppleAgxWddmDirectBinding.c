@@ -321,7 +321,7 @@ VOID AgxwDirectBindingApplyPageTableUpdateLocked(
         if ((allocation_known || paging_twin_known) &&
             ntasi_agx_uat_pte_valid_page(EncodedPtes[page]) &&
             ntasi_agx_uat_pte_decode(
-                &ntasi_agx_uat_params_g13g14, EncodedPtes[page],
+                &AgxwHardwareProfile(Adapter)->uat, EncodedPtes[page],
                 &physical, &protection) == NTASI_AGX_UAT_OK) {
             if (allocation_known) {
                 PAGXW_ALLOCATION owner = NULL;

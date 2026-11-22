@@ -87,6 +87,7 @@ static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c)
 { LONG o = *p; if (o == c) *p = v; return o; }
 static inline LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static inline LONG InterlockedAdd(volatile LONG *p, LONG v) { return *p += v; }
+static inline LONG64 InterlockedAdd64(volatile LONG64 *p, LONG64 v) { return *p += v; }
 static inline LONG InterlockedDecrement(volatile LONG *p) { return --*p; }
 static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
 static inline LONG InterlockedOr(volatile LONG *p, LONG v) { LONG o = *p; *p = o | v; return o; }
@@ -112,8 +113,10 @@ extern int model_lock_depth;
 #define MODEL_MDL_PAGES 256u
 typedef struct _MDL {
     PVOID StartVa;
+    PVOID MappedSystemVa;
     ULONG ByteOffset;
     ULONG ByteCount;
+    ULONG MdlFlags;
     PFN_NUMBER Pfn[MODEL_MDL_PAGES];
 } MDL, *PMDL;
 #define MmGetMdlByteCount(m) ((m)->ByteCount)
@@ -209,6 +212,42 @@ typedef struct _DXGK_BUILDPAGINGBUFFER_COPY_RANGE {
 typedef struct _DXGK_BUILDPAGINGBUFFER_COPYPAGETABLEENTRIES {
     UINT NumRanges; DXGK_BUILDPAGINGBUFFER_COPY_RANGE *pRanges;
 } DXGK_BUILDPAGINGBUFFER_COPYPAGETABLEENTRIES;
+typedef struct {
+    HANDLE hAllocation;
+    UINT TransferOffset;
+    SIZE_T TransferSize;
+    struct {
+        UINT SegmentId;
+        union {
+            LARGE_INTEGER SegmentAddress;
+            PMDL pMdl;
+        };
+    } Source;
+    struct {
+        UINT SegmentId;
+        union {
+            LARGE_INTEGER SegmentAddress;
+            PMDL pMdl;
+        };
+    } Destination;
+    struct { UINT Value; } Flags;
+    UINT MdlOffset;
+} DXGK_BUILDPAGINGBUFFER_TRANSFER;
+typedef struct {
+    HANDLE hAllocation;
+    SIZE_T FillSize;
+    UINT FillPattern;
+    struct {
+        UINT SegmentId;
+        LARGE_INTEGER SegmentAddress;
+    } Destination;
+} DXGK_BUILDPAGINGBUFFER_FILL;
+typedef struct {
+    HANDLE hAllocation;
+    struct { UINT Value; } Flags;
+    UINT SegmentId;
+    PHYSICAL_ADDRESS SegmentAddress;
+} DXGK_BUILDPAGINGBUFFER_DISCARDCONTENT;
 /* d3dkmddi.h 4880-5075, in the header's order; the union carries the members the
  * paging code reads (the header's has more). */
 typedef struct _DXGKARG_BUILDPAGINGBUFFER {
@@ -219,6 +258,9 @@ typedef struct _DXGKARG_BUILDPAGINGBUFFER {
     DXGK_BUILDPAGINGBUFFER_OPERATION Operation;
     UINT MultipassOffset;
     union {
+        DXGK_BUILDPAGINGBUFFER_TRANSFER Transfer;
+        DXGK_BUILDPAGINGBUFFER_FILL Fill;
+        DXGK_BUILDPAGINGBUFFER_DISCARDCONTENT DiscardContent;
         DXGK_BUILDPAGINGBUFFER_MAPAPERTURESEGMENT MapApertureSegment;
         DXGK_BUILDPAGINGBUFFER_UNMAPAPERTURESEGMENT UnmapApertureSegment;
         DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE UpdatePageTable;
@@ -399,6 +441,12 @@ struct _AGXW_ADAPTER {
     ULONG AllocationFallbackRecordCapacity;
     /* COPY_PAGE_TABLE_ENTRIES: entries copied, written invalid by the resolver, ranges left undone */
     volatile LONG PagingCopyEntries, PagingCopyEntriesInvalidated, PagingCopyRangesSkipped;
+    /* Option A: G17 firmware-reserved contiguous local GPU pool ready flag. */
+    volatile LONG BackingPoolReady;
+    volatile LONG G17LocalPoolReady;
+    volatile LONG PagingTransferCount, PagingTransferLastStatus, AllocationShadowSyncFailures;
+    volatile LONG64 PagingTransferBytes, LocalSegmentTransferMapCount, LocalSegmentTransferBusyRejects,
+        LocalSegmentTransferInBytes, LocalSegmentTransferOutBytes;
     /* the GPU off past a class A bound: the adapter dead until reboot, and the offs made */
     volatile LONG G17GpuOff, PagingGpuOffs, PagingGpuOffFailures, PagingDeadCompletions;
     /* part 6: twins carrying COPY marks, and copied indices a rebuild wrote invalid */
@@ -456,13 +504,21 @@ NTSTATUS AgxwStandardBackingMutationReadyLocked(PAGXW_ADAPTER Adapter, HANDLE Ha
 BOOLEAN AgxwGetAllocationPagingPlan(PAGXW_ADAPTER Adapter, HANDLE Handle,
                                     struct agxw_allocation_plan *Plan);
 BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter);
+static inline BOOLEAN AgxwG17LocalPoolReady(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && AgxwUsesG17Backend(Adapter) &&
+           InterlockedCompareExchange((volatile LONG *)&Adapter->G17LocalPoolReady, 0, 0) != 0 &&
+           Adapter->BackingPoolPartition.vidmm_local_size != 0u;
+}
 BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter);
 VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter, ULONG Kind);
 VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderJournalRawTablePage(PAGXW_ADAPTER Adapter, ULONG Where, uint64_t Physical);
 NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter);
 VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter);
-NTSTATUS AgxwMemoryPagingTransferLocked(PAGXW_ADAPTER Adapter, DXGKARG_BUILDPAGINGBUFFER *Args);
+NTSTATUS AgxwMemoryPagingTransferLocked(PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args);
+NTSTATUS AgxwMemoryPagingFillLocked(PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args);
+NTSTATUS AgxwMemoryPagingDiscardContentLocked(PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args);
 NTSTATUS AgxwMemoryPagingTransferVirtualLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint32_t VmId,
                                                const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *T);
 NTSTATUS AgxwMemoryPagingFrameCopyLocked(PAGXW_ADAPTER Adapter, HANDLE Allocation, uint64_t DestinationPhysical,

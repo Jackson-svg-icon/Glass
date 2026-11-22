@@ -600,6 +600,115 @@ static void test_standard_readiness(void)
     check(g_ready_failed == 0, "standard primary readiness cases");
 }
 
+static void test_g17_local_placement(void)
+{
+    struct agxw_resource_private resource = make_resource();
+    struct agxw_alloc_private allocation;
+    struct agxw_allocation_plan p;
+
+    /* Shareable WB GDI/CDD/DWM 17 MB surface -> Local Segment 2, WC (S8),
+     * flags preserved so AgxwStandardShadow still matches. */
+    allocation = make_allocation(
+        UINT64_C(17039360),
+        AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_PITCH_ALIGN128);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK,
+          "Option A: shareable GDI/CDD/DWM surface placed in G17 local segment");
+    check(p.preferred_segment == AGXW_SEGMENT_LOCAL &&
+              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.native_local == 1u && p.cached == 0u &&
+              p.sparse_shadow == 1u && p.require_direct_aperture == 1u &&
+              p.cpu_visible == 1u &&
+              p.flags == (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_WRITEBACK |
+                          AGXW_ALLOC_PITCH_ALIGN128),
+          "Option A: shareable GDI/CDD surface is LOCAL-only, WC (S8), flags kept");
+
+    /* Shareable WC Vulkan/Triton swapchain surface -> Local Segment 2, WC. */
+    allocation = make_allocation(AGXW_WDDM_LARGE_PAGE_SIZE * 4u, AGXW_ALLOC_SHAREABLE);
+    check(plan(NULL, 0, 1, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
+              p.preferred_segment == AGXW_SEGMENT_LOCAL &&
+              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.native_local == 1u && p.cached == 0u &&
+              p.require_direct_aperture == 1u,
+          "Option A: shareable Vulkan/Triton surface placed in G17 local segment");
+
+    /* Shareable GPU-only (NO_CPU_MAP) -> Local Segment 2, cpu_visible == 0. */
+    allocation = make_allocation(
+        AGXW_WDDM_LARGE_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_NO_CPU_MAP);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
+              p.preferred_segment == AGXW_SEGMENT_LOCAL &&
+              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.native_local == 1u && p.cached == 0u && p.cpu_visible == 0u,
+          "Option A: GPU-only shareable surface placed in G17 local segment");
+
+    /* Private WC render BO (VM_PRIVATE and bare) -> Local Segment 2 (eliminates S11). */
+    allocation = make_allocation(AGXW_WDDM_LARGE_PAGE_SIZE * 2u, AGXW_ALLOC_VM_PRIVATE);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
+              p.preferred_segment == AGXW_SEGMENT_LOCAL &&
+              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.native_local == 1u && p.cached == 0u &&
+              p.require_direct_aperture == 0u,
+          "Option A: private WC BO placed in G17 local segment (S11 eliminated)");
+
+    allocation = make_allocation(AGXW_WDDM_LARGE_PAGE_SIZE, 0u);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
+              p.preferred_segment == AGXW_SEGMENT_LOCAL &&
+              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.native_local == 1u && p.cached == 0u,
+          "Option A: bare WC BO placed in G17 local segment");
+
+    /* S8: private explicit WRITEBACK BO MUST remain in Aperture Segment 1 (WB). */
+    allocation = make_allocation(
+        AGXW_WDDM_LARGE_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
+              p.preferred_segment == AGXW_SEGMENT_APERTURE &&
+              p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET &&
+              p.native_local == 0u && p.cached == 1u &&
+              p.sparse_shadow == 1u && p.require_direct_aperture == 0u,
+          "S8: private explicit WB BO stays in Aperture Segment 1");
+
+    /* S9: primaries, direct scanout, donor, adopt MUST be refused by g17_local
+     * so they stay on the primary pool / aperture path unchanged. */
+    allocation = make_allocation(
+        AGXW_WDDM_LARGE_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_UNSUPPORTED,
+          "S9: primary refused by g17_local (stays on primary pool)");
+
+    allocation = make_allocation(
+        AGXW_WDDM_LARGE_PAGE_SIZE,
+        AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY | AGXW_ALLOC_DIRECT_SCANOUT |
+            AGXW_ALLOC_NO_CPU_MAP);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_UNSUPPORTED,
+          "S9: direct scanout primary refused by g17_local");
+
+    allocation = make_allocation(
+        AGXW_WDDM_LARGE_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_UNSUPPORTED,
+          "S9: scanout donor refused by g17_local");
+
+    check(agxw_allocation_plan_g17_local(NULL) == AGXW_MEMORY_INVALID,
+          "NULL plan rejected by g17_local");
+
+    /* Backwards compatibility: 16-resource restrict_aperture keeps shareable in aperture. */
+    allocation = make_allocation(
+        AGXW_WDDM_LARGE_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_WRITEBACK);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) == AGXW_MEMORY_OK &&
+              agxw_allocation_plan_restrict_aperture(&p) == AGXW_MEMORY_OK &&
+              p.preferred_segment == AGXW_SEGMENT_APERTURE &&
+              p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET &&
+              p.native_local == 0u && p.cached == 1u &&
+              p.require_direct_aperture == 1u,
+          "16-resource backwards compat: restrict_aperture unchanged");
+}
+
 int main(void)
 {
     test_native_page_span();
@@ -613,6 +722,7 @@ int main(void)
     test_scanout_donor_adoption();
     test_malformed_requests();
     test_standard_readiness();
+    test_g17_local_placement();
 
     printf("agxw-memory: OK (%d checks)\n", g_checks);
     return 0;

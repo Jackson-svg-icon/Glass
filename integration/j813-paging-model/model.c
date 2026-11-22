@@ -62,6 +62,7 @@ static struct {
     ULONG journal_where;
     ULONGLONG journal_detail;
     unsigned local_virtual_ops, frame_ops;  /* Memory.c's local VIRTUAL path taken; frame copies and fills */
+    unsigned local_fill_ops, local_discard_ops;
     unsigned frame_fail_at;                 /* part 8: the frame copy or fill with this ordinal fails (0 = none) */
     /* the twin-reserve exhaustion journal (AgxwG17RenderJournalTwinExhausted) */
     unsigned twin_journal;
@@ -312,8 +313,12 @@ NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
     return STATUS_SUCCESS;
 }
 VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter) { (void)Adapter; }
-NTSTATUS AgxwMemoryPagingTransferLocked(PAGXW_ADAPTER Adapter, DXGKARG_BUILDPAGINGBUFFER *Args)
+NTSTATUS AgxwMemoryPagingTransferLocked(PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
 { (void)Adapter; (void)Args; return model.transfer_status; }
+NTSTATUS AgxwMemoryPagingFillLocked(PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
+{ (void)Adapter; (void)Args; model.local_fill_ops++; return model.transfer_status; }
+NTSTATUS AgxwMemoryPagingDiscardContentLocked(PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
+{ (void)Adapter; (void)Args; model.local_discard_ops++; return STATUS_SUCCESS; }
 /* Memory.c's VIRTUAL_TRANSFER and VIRTUAL_FILL: local-segment allocations
  * only, the rest refused exactly as Memory.c refuses them (an aperture
  * allocation: INVALID_ADDRESS, INVALID_DEVICE_STATE). */

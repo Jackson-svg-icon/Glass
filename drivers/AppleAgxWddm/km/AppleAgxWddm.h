@@ -4227,6 +4227,12 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingUnnamedLevel;
     volatile LONG PagingReleaseClientNamed;
     volatile LONG PagingReleaseSystemUnnamed;
+    /* Option A: J813 17th AURA8171 reserved GPU local pool and ready latch
+     * (appended at 0x5bdf8; all earlier crash-decoder offsets unchanged).
+     * Distinct from BackingPoolReady (J414s AGBP KMD bitmap leases). */
+    struct agxw_j813_resource J813LocalPool;
+    ULONG J813HasLocalPool;
+    volatile LONG G17LocalPoolReady;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4622,8 +4628,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    to 8);
  * -> 0x5bdd0 still with boot 2's C2 counter (merge 12: the LONG takes the
  *    tail padding at 0x5bdcc);
- * -> 0x5bdf8 for C2 round 3's ten LONGs from 0x5bdd0. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdf8u,
+ * -> 0x5bdf8 for C2 round 3's ten LONGs from 0x5bdd0;
+ * -> 0x5be18 for Option A's J813LocalPool (24 B), J813HasLocalPool (4 B) and
+ *    G17LocalPoolReady (4 B) appended from 0x5bdf8 (all earlier offsets unchanged). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5be18u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5048,6 +5056,15 @@ static __forceinline BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter)
            (Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
             AgxwIsJ813UnifiedOwner(Adapter));
 }
+/* Option A: TRUE only on G17 after AgxwG17InitializeLocalPool validated,
+ * cache-hygiene-cleaned, and published the 17th AURA8171 reserved pool. */
+static __forceinline BOOLEAN AgxwG17LocalPoolReady(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && AgxwUsesG17Backend(Adapter) &&
+           InterlockedCompareExchange(
+               (volatile LONG *)&Adapter->G17LocalPoolReady, 0, 0) != 0 &&
+           Adapter->BackingPoolPartition.vidmm_local_size != 0u;
+}
 /* Historical callers that specifically test the render-only public mode. */
 static __forceinline BOOLEAN AgxwIsG17Render(const AGXW_ADAPTER *Adapter)
 {
@@ -5286,8 +5303,19 @@ NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKRNL_INTERFACE *DxgkInterface);
 VOID AgxwLoadTunables(_Inout_ PAGXW_ADAPTER Adapter);
+/* Option A: validate provenance, clean/invalidate UEFI WB lines (K1), and
+ * publish the 17th AURA8171 reserved pool as G17 Local Segment 2. PASSIVE. */
+NTSTATUS AgxwG17InitializeLocalPool(_Inout_ PAGXW_ADAPTER Adapter);
 /* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
 NTSTATUS AgxwMemoryPagingTransferLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const DXGKARG_BUILDPAGINGBUFFER *Args);
+/* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
+NTSTATUS AgxwMemoryPagingFillLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const DXGKARG_BUILDPAGINGBUFFER *Args);
+/* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
+NTSTATUS AgxwMemoryPagingDiscardContentLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_BUILDPAGINGBUFFER *Args);
 /* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
@@ -5759,6 +5787,21 @@ NTSTATUS AgxwExecuteCddPresent(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_opt_ HANDLE SourceAllocation,
     _In_ HANDLE DestinationAllocation,
+    _In_reads_(RectCount) const RECT *DestinationRects,
+    _In_ UINT RectCount,
+    _In_ const RECT *SourceRect,
+    _In_ const RECT *DestinationRect,
+    _In_ UINT Color,
+    _In_ BOOLEAN ColorFill,
+    _In_ uint64_t SourceVirtualAddress,
+    _In_opt_ const struct agxw_dma_copy_source *CopySource,
+    _Inout_ PAGXW_DISPLAY_ALLOCATION_VIEW ProducedView);
+NTSTATUS AgxwExecuteCddPresentWithLocal(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE SourceAllocation,
+    _In_ uint64_t SourceLocalAddress,
+    _In_ HANDLE DestinationAllocation,
+    _In_ uint64_t DestinationLocalAddress,
     _In_reads_(RectCount) const RECT *DestinationRects,
     _In_ UINT RectCount,
     _In_ const RECT *SourceRect,

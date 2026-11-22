@@ -1854,11 +1854,14 @@ static ULONG AgxwTwinEntriesResolveLocked(
                  (frame << NTASI_AGX_UAT_PAGE_BITS) >= dma_twin &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) - dma_twin < (uint64_t)AGXW_WDDM_LARGE_PAGE_SIZE)
             keep = TRUE;
-        else if (Level == 0u && !AgxwUsesG17Backend(Adapter) &&
+        else if (Level == 0u &&
+                 (!AgxwUsesG17Backend(Adapter) || AgxwG17LocalPoolReady(Adapter)) &&
                  Adapter->BackingPoolPartition.vidmm_local_size != 0u &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) >= Adapter->BackingPoolPartition.vidmm_local_base &&
                  (frame << NTASI_AGX_UAT_PAGE_BITS) - Adapter->BackingPoolPartition.vidmm_local_base <
-                     Adapter->BackingPoolPartition.vidmm_local_size)
+                     Adapter->BackingPoolPartition.vidmm_local_size &&
+                 (!AgxwUsesG17Backend(Adapter) || !AuthorityRequired ||
+                  (Authority != NULL && (uint64_t)Authority[index] == value)))
             keep = TRUE;
         if (!keep) {
             /* Boot 2 (C2; C2 round 3, rule C): a pointer to a twin the
@@ -9522,9 +9525,15 @@ NTSTATUS AgxwBuildPagingBuffer(
         status = AgxwFlushTlb(adapter, &pBuildPagingBuffer->FlushTlb);
         break;
     case DXGK_OPERATION_TRANSFER:
-        /* Stage 5: the CPU performs the move and no DMA bytes are consumed;
-         * see AgxwMemoryPagingTransferLocked. DeviceLock is already held. */
+        /* Stage 5 / Option A: the CPU performs the move and no DMA bytes are
+         * consumed; see AgxwMemoryPagingTransferLocked. DeviceLock is held. */
         status = AgxwMemoryPagingTransferLocked(
+            adapter, pBuildPagingBuffer);
+        break;
+    case DXGK_OPERATION_FILL:
+        /* Option A: real CPU fill of Local Segment 2 (32-bit pattern, WC +
+         * write-buffer flush). DeviceLock is already held. */
+        status = AgxwMemoryPagingFillLocked(
             adapter, pBuildPagingBuffer);
         break;
     case DXGK_OPERATION_VIRTUAL_TRANSFER:
@@ -9552,17 +9561,21 @@ NTSTATUS AgxwBuildPagingBuffer(
             struct agxw_allocation_plan virtual_plan;
             const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *t =
                 &pBuildPagingBuffer->TransferVirtual;
+            BOOLEAN has_plan =
+                AgxwGetAllocationPagingPlan(adapter, t->hAllocation, &virtual_plan);
+            BOOLEAN is_local =
+                has_plan && virtual_plan.native_local != 0u &&
+                (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) != 0u;
+            BOOLEAN use_aperture =
+                (AgxwUsesG17Backend(adapter) &&
+                 (!AgxwG17LocalPoolReady(adapter) || !is_local || paging_process == NULL)) ||
+                (!AgxwUsesG17Backend(adapter) && has_plan && !is_local);
 
-            /* Part 3: an aperture allocation (J813's only kind) is copied
-             * by the CPU through its aperture pages; the local segment keeps
-             * its own path. Part 8 (b): G17 has no local segment, so every
-             * request takes the two-phase op, a missing paging process or an
-             * allocation the driver cannot resolve included (its plan has no
-             * leaf, and the op decides from the allocation's own backing). */
-            if (AgxwUsesG17Backend(adapter) ||
-                (AgxwGetAllocationPagingPlan(adapter, t->hAllocation, &virtual_plan) &&
-                 (virtual_plan.native_local == 0u ||
-                  (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) == 0u)))
+            /* Part 3 / Option A: aperture allocations (and all 16-resource G17
+             * allocations) use the two-phase aperture op; G17 Local Segment 2
+             * allocations (when the 1 GiB pool is ready) and G14 AGBP local
+             * allocations use the real local-segment VIRTUAL_TRANSFER path. */
+            if (use_aperture)
                 status = t->Flags.Reserved != 0u ||
                                  (UINT)t->TransferDirection > (UINT)DXGK_MEMORY_TRANSFER_LOCAL_TO_LOCAL
                              ? STATUS_INVALID_PARAMETER
@@ -9597,13 +9610,19 @@ NTSTATUS AgxwBuildPagingBuffer(
             struct agxw_allocation_plan virtual_plan;
             const DXGK_BUILDPAGINGBUFFER_FILLVIRTUAL *f =
                 &pBuildPagingBuffer->FillVirtual;
+            BOOLEAN has_plan =
+                AgxwGetAllocationPagingPlan(adapter, f->hAllocation, &virtual_plan);
+            BOOLEAN is_local =
+                has_plan && virtual_plan.native_local != 0u &&
+                (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) != 0u;
+            BOOLEAN use_aperture =
+                (AgxwUsesG17Backend(adapter) &&
+                 (!AgxwG17LocalPoolReady(adapter) || !is_local || paging_process == NULL)) ||
+                (!AgxwUsesG17Backend(adapter) && has_plan && !is_local);
 
-            /* Part 3: as VIRTUAL_TRANSFER, a CPU fill for the aperture; on
-             * G17 every request (part 8 (b)). */
-            if (AgxwUsesG17Backend(adapter) ||
-                (AgxwGetAllocationPagingPlan(adapter, f->hAllocation, &virtual_plan) &&
-                 (virtual_plan.native_local == 0u ||
-                  (virtual_plan.supported_segment_set & AGXW_LOCAL_SEGMENT_SET) == 0u)))
+            /* Part 3 / Option A: aperture allocations use the aperture op; G17
+             * Local Segment 2 allocations use the real local VIRTUAL_FILL. */
+            if (use_aperture)
                 status = AgxwVirtualApertureOpLocked(
                     adapter, paging_process, f->hAllocation,
                     (UINT)DXGK_OPERATION_VIRTUAL_FILL, f->AllocationOffsetInBytes,
@@ -9631,6 +9650,11 @@ NTSTATUS AgxwBuildPagingBuffer(
             &pBuildPagingBuffer->CopyPageTableEntries);
         break;
     case DXGK_OPERATION_DISCARD_CONTENT:
+        /* Option A: validate local/aperture discard target, drop dirty state,
+         * and issue memory barrier. Safe for NULL hAllocation. */
+        status = AgxwMemoryPagingDiscardContentLocked(
+            adapter, pBuildPagingBuffer);
+        break;
     case DXGK_OPERATION_NOTIFY_RESIDENCY:
         /* Nothing is cached outside the allocation's own pages, so there is
          * no driver state to drop or update.  Reporting success is truthful
