@@ -1005,6 +1005,8 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedMarkRefusals", PagingWalkedMarkRefusals);
         /* Boot 2 (M4): names of reclaimed twins written invalid. */
         AGXW_EVIDENCE_DWORD(L"AgxwP8ReclaimNamesInvalidated", PagingReclaimNamesInvalidated);
+        /* Boot 2 (C2): unowned twins refused under a process's directory. */
+        AGXW_EVIDENCE_DWORD(L"AgxwP8UnownedTwinRefused", PagingUnownedTwinRefused);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPastAllocation", PagingVirtualPastAllocation);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPhaseMismatch", PagingVirtualPhaseMismatch);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtOverlapZeroMarked", PagingVirtualOverlapZeroMarked);

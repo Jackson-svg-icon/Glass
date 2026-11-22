@@ -155,8 +155,11 @@ typedef struct _AGXW_PAGE_TABLE_TRANSACTION {
     BOOLEAN LeafBaseKnown;
     uint64_t LeafBaseVa;
     /* Boot 2 (M3): valid entries of found twins this transaction zeroed
-     * because their table changed hands (AgxwTwinZeroForNewUseLocked). */
+     * because their table changed hands (AgxwTwinZeroForNewUseLocked), and
+     * the process the zeroing was for; ended with the invalidate at the
+     * commit (by the UPDATE) or at the abort. */
     ULONG ChangedValid;
+    HANDLE ChangedOwner;
     AGXW_PAGE_TABLE_TRANSACTION_SHADOW
         Shadow[AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS];
     PAGXW_PAGE_TABLE_SHADOW Reclaim[AGXW_PAGE_TABLE_SHADOW_CAPACITY];
@@ -1267,6 +1270,7 @@ static NTSTATUS AgxwPageTableTransactionBeginLocked(
     transaction->LeafBaseKnown = FALSE;
     transaction->LeafBaseVa = 0u;
     transaction->ChangedValid = 0u;
+    transaction->ChangedOwner = NULL;
     transaction->Adapter = Adapter;
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionPrepareOrdinal, 0);
@@ -1454,6 +1458,9 @@ static VOID AgxwApertureFramesMarkLocked(
  * share the scratch, both run under DeviceLock. */
 #define AGXW_TWIN_BUILD_OWNER_PARTS (UINT64_C(0xf) << 52)
 #define AGXW_TWIN_BUILD_OWNER_CONFLICT (UINT64_C(1) << 56)
+/* Boot 2 (C2): at levels 1-2, a frame that is an unowned twin, refused as a
+ * table frame under a process's directory (counted when an entry names it). */
+#define AGXW_TWIN_BUILD_UNOWNED (UINT64_C(1) << 52)
 /* An allocationless entry's owner key: its MAP generation, tagged. */
 #define AGXW_TWIN_OWNER_KEY_ALLOCATIONLESS (UINT64_C(1) << 63)
 
@@ -1627,8 +1634,11 @@ static const volatile LONG64 *AgxwLeafTwinAuthorityLocked(
  *     the non-G17 adapter, the local memory segment (the segment rule A does
  *     not cover, which the UPDATE path resolves there).
  *   - A table pointer (levels 1-2) is kept when it names a live twin the
- *     TABLE resolution gives this process: its own or one of no process, and
- *     not another process's root.
+ *     TABLE resolution gives this process: for a process, its own twin only
+ *     (boot 2, C2: a user process's tree holds only that process's own
+ *     twins; an unowned twin is refused and counted,
+ *     PagingUnownedTwinRefused); for the paging process (no process), its
+ *     own or one of no process; never another process's root.
  * Everything else is written invalid and counted; the caller marks the
  * process at the commit. VidMm's revoked or freed pages, another process's
  * tables and stale entries of a recycled page therefore never enter a twin.
@@ -1685,15 +1695,25 @@ static ULONG AgxwTwinEntriesResolveLocked(
                 LONG at;
 
                 if (!shadow->InUse || shadow->HardwarePhysicalAddress.QuadPart <= 0 ||
-                    (OwnerProcess != NULL && shadow->OwnerProcess != NULL &&
-                     shadow->OwnerProcess != OwnerProcess) ||
                     (shadow->RootOwner != NULL && shadow->RootOwner != OwnerProcess))
                     continue;
                 at = AgxwTwinBuildFrameIndex(
                     frames, count,
                     (uint64_t)shadow->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS);
-                if (at >= 0)
-                    frames[at] |= AGXW_TWIN_BUILD_ALL_PARTS;
+                if (at < 0)
+                    continue;
+                /* Boot 2 (C2; the coordinator's ruling): under a process's
+                 * directory only that process's own twins are table frames.
+                 * An unowned twin is refused (and marked here to be counted)
+                 * as another process's twin always was, so no NULL-process
+                 * UPDATE or unowned-twin-skipping UNMAP reaches a walked
+                 * tree. The paging process keeps its own or unowned. */
+                if (OwnerProcess != NULL && shadow->OwnerProcess != OwnerProcess) {
+                    if (shadow->OwnerProcess == NULL)
+                        frames[at] |= AGXW_TWIN_BUILD_UNOWNED;
+                    continue;
+                }
+                frames[at] |= AGXW_TWIN_BUILD_ALL_PARTS;
             }
         }
     }
@@ -1727,6 +1747,10 @@ static ULONG AgxwTwinEntriesResolveLocked(
                      Adapter->BackingPoolPartition.vidmm_local_size)
             keep = TRUE;
         if (!keep) {
+            /* Boot 2 (C2): a pointer to an unowned twin refused under a
+             * process's directory is counted. */
+            if (Level != 0u && at >= 0 && (frames[at] & AGXW_TWIN_BUILD_UNOWNED) != 0u)
+                (VOID)InterlockedIncrement(&Adapter->PagingUnownedTwinRefused);
             Twin[index] = 0;
             invalidated++;
         }
@@ -1970,9 +1994,11 @@ static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
         return STATUS_INVALID_DEVICE_STATE;
     }
     /* Part 8 (C1(c)): a process claims an unowned twin: it changes hands. */
-    if (OwnerProcess != NULL && shadow->OwnerProcess == NULL)
+    if (OwnerProcess != NULL && shadow->OwnerProcess == NULL) {
         Transaction->ChangedValid += AgxwTwinZeroForNewUseLocked(
             Adapter, shadow, (LONG)shadow->TableLevel, &Adapter->PagingTwinReuseZeroedOwner);
+        Transaction->ChangedOwner = OwnerProcess;
+    }
     if (Transaction->ShadowCount >=
         AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2032,14 +2058,17 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
         if (Transaction->Shadow[index].Shadow == *ShadowOut && Transaction->Shadow[index].NewShadow)
             return status;
     }
-    if (InitialUpdate)
+    if (InitialUpdate) {
         Transaction->ChangedValid += AgxwTwinZeroForNewUseLocked(
             Transaction->Adapter, *ShadowOut, (LONG)Level,
             &Transaction->Adapter->PagingTwinReuseZeroedInitial);
-    else if ((*ShadowOut)->TableUnit != 0u && (*ShadowOut)->TableLevel != (UCHAR)Level)
+        Transaction->ChangedOwner = OwnerProcess;
+    } else if ((*ShadowOut)->TableUnit != 0u && (*ShadowOut)->TableLevel != (UCHAR)Level) {
         Transaction->ChangedValid += AgxwTwinZeroForNewUseLocked(
             Transaction->Adapter, *ShadowOut, (LONG)Level,
             &Transaction->Adapter->PagingTwinReuseZeroedLevel);
+        Transaction->ChangedOwner = OwnerProcess;
+    }
     return status;
 }
 
@@ -2083,6 +2112,7 @@ static VOID AgxwPageTableTransactionScrubLocked(
     Transaction->LeafBaseKnown = FALSE;
     Transaction->LeafBaseVa = 0u;
     Transaction->ChangedValid = 0u;
+    Transaction->ChangedOwner = NULL;
 }
 
 static VOID AgxwPageTableTransactionAbortLocked(
@@ -2101,6 +2131,15 @@ static VOID AgxwPageTableTransactionAbortLocked(
         if (plan->NewShadow)
             AgxwPageTableShadowDiscardBacking(Adapter, plan->Shadow);
     }
+    /* Boot 2 (M3; the fresh reader's M3): a found twin zeroed in prepare
+     * stays zeroed when the transaction aborts, and a later prepare (the drop
+     * path, the one exit) finds nothing valid there: the change is ended with
+     * the invalidate here, before the scrub forgets it, so the request still
+     * returns only after it (a walked owner is case A). */
+    if (Transaction->ChangedValid != 0u)
+        AgxwPagingChangeEndLocked(
+            Adapter, Transaction->ChangedOwner, AGXW_WALKED_CHANGE_UPDATE, Transaction->ChangedValid,
+            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, 0u, 0u);
     AgxwPageTableTransactionScrubLocked(Transaction);
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionInUse, 0);
@@ -2157,11 +2196,14 @@ static VOID AgxwReclaimedTwinUnnameLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABL
         ULONG entry;
 
         /* The coordinator's ruling on merge 9: the summary is used only for
-         * a twin known to be a leaf (level 0 with a leaf unit), where every
-         * store that can name a twin frame records it. Any other twin (a
-         * directory, a root, a level never recorded or mixed) is scanned
-         * whole: a pointer the device-VM mapper or COPY wrote there may be
-         * missing from it, and a reclaim is rare. */
+         * a twin known to be a leaf (level 0 with a leaf unit). Any other twin
+         * (a directory, a root, a level never recorded or mixed) is scanned
+         * whole, 2,048 words, a belt against a store nobody recorded; a
+         * reclaim is rare. The device-VM mapper's unrecorded stores, leaves
+         * and table pointers alike (it writes the first 32 MiB leaf twin
+         * too), cannot hide a name: its pages come from an allocator that
+         * never frees, and no reserve twin sits inside them (frame
+         * disjointness). */
         if (!shadow->InUse || shadow == Reclaimed || shadow->HardwareCpuAddress == NULL ||
             (shadow->LeafSummaryValid && shadow->TableLevel == 0u &&
              (shadow->TableUnit == 1u || shadow->TableUnit == 2u) &&
@@ -2196,7 +2238,7 @@ static VOID AgxwReclaimedTwinUnnameLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABL
                                          named, 0u, 0, 0, 0),
                 InterlockedIncrement(&Adapter->PagingDroppedUpdates));
         AgxwPagingChangeEndLocked(
-            Adapter, shadow->OwnerProcess, AGXW_WALKED_CHANGE_UPDATE, named,
+            Adapter, NULL /* L9: the owner is marked once, above */, AGXW_WALKED_CHANGE_UPDATE, named,
             (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, shadow->TableLevel,
             (uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart);
         (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
@@ -3667,7 +3709,8 @@ static BOOLEAN AgxwFramesContain(
  * recorded frame summary (LeafFrameBloom, kept when its entries are written)
  * shares no bit with the range is skipped; any other live twin is scanned,
  * 2,048 entries, so the work is bounded by the twins in use. A table pointer
- * names a twin, never an aperture page, and is never matched. The process of
+ * names a table page, never an aperture page, and is never matched: a twin,
+ * or a page the G17 device-VM mapper allocated itself. The process of
  * every twin that lost a leaf is marked, as with a dropped update (its VA
  * space has a hole VidMm does not know about), and the leaves are counted. */
 /* Part 4: the adapter is dead until reboot (the GPU off confirmed). */
@@ -4616,7 +4659,8 @@ VOID AgxwApertureNoteDestroyedAllocationLocked(PAGXW_ADAPTER Adapter, uint64_t S
 }
 
 static NTSTATUS AgxwPagingFailClosed(
-    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args, NTSTATUS InternalStatus);
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args, NTSTATUS InternalStatus,
+    BOOLEAN ProcessLatched);
 
 /* Part 8 (point 2(b)): DestroyAllocation's purge. Not called since the
  * coordinator's ruling on P1 (boot 2's list: "the purge at destroy, with P1
@@ -4683,7 +4727,7 @@ NTSTATUS AgxwApertureUnmapDestroyedAllocationLocked(
         if (!held)
             AgxwPagingLock(Adapter);
         if (!NT_SUCCESS(status)) {
-            status = AgxwPagingFailClosed(Adapter, &args, status);
+            status = AgxwPagingFailClosed(Adapter, &args, status, FALSE);
             break;
         }
     }
@@ -8703,16 +8747,26 @@ VOID AgxwPagingUnregisterSystemContextLocked(
 static NTSTATUS AgxwPagingFailClosed(
     PAGXW_ADAPTER Adapter,
     const DXGKARG_BUILDPAGINGBUFFER *Args,
-    NTSTATUS InternalStatus)
+    NTSTATUS InternalStatus,
+    BOOLEAN ProcessLatched)
 {
     BOOLEAN poison = FALSE;
 
     if (Adapter != NULL) {
         /* A kept failure replaces any dropped-update record: it is the
-         * event that ends this boot. */
+         * event that ends this boot. Boot 2 (L2): its process too. An
+         * UPDATE's was latched under DeviceLock by BuildPagingBuffer before
+         * the lock was released (ProcessLatched); otherwise, and for any
+         * other operation, the record names no process (0, 0xffffffff): not
+         * every caller holds DeviceLock, so the process list is not read
+         * here. */
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureLatchedDetail,
             InterlockedCompareExchange(&Adapter->PagingFailureDetail, 0, 0));
+        if (!ProcessLatched) {
+            (VOID)InterlockedExchange(&Adapter->PagingFailureLatchedProcessId, 0);
+            (VOID)InterlockedExchange(&Adapter->PagingFailureLatchedProcessFlags, (LONG)0xffffffffu);
+        }
         (VOID)InterlockedExchange(&Adapter->PagingFailureLatched, 1);
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureStatus, (LONG)InternalStatus);
@@ -8762,16 +8816,17 @@ NTSTATUS AgxwBuildPagingBuffer(
     BOOLEAN packet_token_required = FALSE;
     BOOLEAN paging_lock_held = FALSE;
     BOOLEAN shadow_gate_acquired = FALSE;
+    BOOLEAN process_latched = FALSE;
     UINT pctx = AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN;
     NTSTATUS status;
 
     if (adapter == NULL || pBuildPagingBuffer == NULL) {
         return AgxwPagingFailClosed(
-            adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER);
+            adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER, FALSE);
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return AgxwPagingFailClosed(
-            adapter, NULL, STATUS_INVALID_DEVICE_STATE);
+            adapter, NULL, STATUS_INVALID_DEVICE_STATE, FALSE);
     }
 
     /* Per-operation census (IRQL-safe increments).  Runs BEFORE any FailClosed
@@ -8824,7 +8879,7 @@ NTSTATUS AgxwBuildPagingBuffer(
          pBuildPagingBuffer->UpdatePageTable.UpdateMode !=
              DXGK_PAGETABLEUPDATE_CPU_VIRTUAL)) {
         return AgxwPagingFailClosed(
-            adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER);
+            adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER, FALSE);
     }
     AgxwPagingLock(adapter);
     paging_lock_held = TRUE;
@@ -8832,7 +8887,7 @@ NTSTATUS AgxwBuildPagingBuffer(
         AgxwPagingUnlock(adapter);
         paging_lock_held = FALSE;
         return AgxwPagingFailClosed(
-            adapter, pBuildPagingBuffer, STATUS_DEVICE_NOT_READY);
+            adapter, pBuildPagingBuffer, STATUS_DEVICE_NOT_READY, FALSE);
     }
     if (emit_token) {
         BOOLEAN aligned =
@@ -9152,6 +9207,13 @@ NTSTATUS AgxwBuildPagingBuffer(
         break;
     }
 
+    /* Boot 2 (L2): a kept UPDATE failure's process, latched while DeviceLock
+     * still makes the process list readable. */
+    if (!NT_SUCCESS(status) && paging_lock_held &&
+        pBuildPagingBuffer->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE) {
+        AgxwPagingLatchProcessLocked(adapter, pBuildPagingBuffer->UpdatePageTable.hProcess);
+        process_latched = TRUE;
+    }
     if (paging_lock_held) {
         AgxwPagingUnlock(adapter);
         paging_lock_held = FALSE;
@@ -9162,7 +9224,7 @@ NTSTATUS AgxwBuildPagingBuffer(
     }
     AgxwPagingPersistEvidence(adapter);
     if (!NT_SUCCESS(status)) {
-        return AgxwPagingFailClosed(adapter, pBuildPagingBuffer, status);
+        return AgxwPagingFailClosed(adapter, pBuildPagingBuffer, status, process_latched);
     }
 
     /* The first token can already be scheduler-visible while dxgmms2 keeps

@@ -786,6 +786,182 @@ static void b2_m4_dir_copy_cases(void)
           (long)before, (long)after, (unsigned long)first, (long)A.PagingReclaimNamesInvalidated);
 }
 
+/* ---- 8. The fresh reader at 01b242a5: C2, M3 (abort), L2, L9 ---- */
+
+static void b2_c2_cases(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW lt, u, dt, d2, st;
+    NTSTATUS s[8];
+    unsigned k = 0;
+    ULONG d = 0;
+    int ok;
+
+    /* C2a: B's directory restored by VidMm names B's leaf twin and an
+     * unowned twin U. */
+    begin("B", "b2_c2_rebuilt_directory_unowned_refused");
+    b2_world();
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[0] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    lt = twin_of(U_LEAF_PA, &proc);
+    u = make_twin(UINT64_C(0x3d000000), NULL, 0);
+    memset(vidmm_table_page3, 0, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    if (lt != NULL && u != NULL) {
+        uint64_t e0 = (uint64_t)lt->HardwarePhysicalAddress.QuadPart | 0x3u;
+        uint64_t e1 = (uint64_t)u->HardwarePhysicalAddress.QuadPart | 0x3u;
+        memcpy(vidmm_table_page3 + 0 * 8, &e0, 8);
+        memcpy(vidmm_table_page3 + 1 * 8, &e1, 8);
+    }
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[1] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    dt = twin_of(U_DIR_PA, &proc);
+    CHECK(all_success(s, 2) && lt != NULL && u != NULL && dt != NULL &&
+              table_entry_names(twin_get(dt, 0), (uint64_t)lt->HardwarePhysicalAddress.QuadPart) &&
+              twin_get(dt, 1) == 0u && page_get(vidmm_table_page3, 1) == 0u && A.PagingUnownedTwinRefused == 1 &&
+              process_marks(&d) >= 1 && d == AGXW_RULE_A_DETAIL_REBUILD,
+          "a rebuilt directory of B keeps B's own table and refuses the unowned twin: invalid in the twin and in "
+          "VidMm's page, counted, B marked as for any unresolved pointer (entries 0x%llx 0x%llx, refused %ld, "
+          "detail %lu)", dt ? (unsigned long long)twin_get(dt, 0) : 0ull,
+          dt ? (unsigned long long)twin_get(dt, 1) : 0ull, (long)A.PagingUnownedTwinRefused, (unsigned long)d);
+
+    /* C2b: a directory COPY of a pointer to an unowned twin into B's
+     * directory 2 (the source entry written past the commit, as an older
+     * rebuild could have left it). */
+    begin("B", "b2_c2_copy_directory_unowned_refused");
+    {
+        HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, tt = (HANDLE)0x1305, w = (HANDLE)0x1307,
+               w2 = (HANDLE)0x1309;
+        const unsigned dd = ntasi_agx_uat_index(&AgxwHardwareProfile(&A)->uat, U_LEAF_VA, 2);
+        DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+        PAGXW_PAGE_TABLE_SHADOW d1;
+        PFN_NUMBER pfns[4];
+
+        ok = c_tables(x, y, tt);
+        s[0] = c_second_dir();
+        model_add_allocation(w);
+        model_add_allocation(w2);
+        for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_DIR_PA >> PAGE_SHIFT) + i);
+        s[1] = vidmm_map(&dev, w, 30100, 4, 0, pfns);
+        for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_P7_PA >> PAGE_SHIFT) + i);
+        s[2] = vidmm_map(&dev, w2, 30200, 4, 0, pfns);
+        memset(u_ptes, 0, sizeof(u_ptes));
+        for (unsigned i = 0; i < 4u; i++) u_ptes[i] = aperture_pte(30100 + i);
+        s[3] = vidmm_update(0, 0x0u, 20u, 4u, U_LEAF_VA + 5u * 16384u, w, &proc, vidmm_table_page, 0);
+        memset(u_ptes, 0, sizeof(u_ptes));
+        for (unsigned i = 0; i < 4u; i++) u_ptes[i] = aperture_pte(30200 + i);
+        s[4] = vidmm_update(0, 0x0u, 24u, 4u, U_LEAF_VA + 6u * 16384u, w2, &proc, vidmm_table_page, 0);
+        d1 = twin_of(U_DIR_PA, &proc);
+        u = make_twin(UINT64_C(0x3d000000), NULL, 0);
+        k = dd + 3u;
+        if (d1 != NULL && u != NULL) {
+            twin_set(d1, k, (uint64_t)u->HardwarePhysicalAddress.QuadPart | 0x3u);
+            d1->LeafSummaryValid = FALSE;
+        }
+        memset(r, 0, sizeof(r));
+        r[0].NumPageTableEntries = 1u;
+        r[0].SrcPageTableAddress = U_LEAF_VA + 5u * 16384u;
+        r[0].SrcStartPteIndex = k;
+        r[0].DstPageTableAddress = U_LEAF_VA + 6u * 16384u;
+        r[0].DstStartPteIndex = k;
+        s[5] = c_copy(r, 1u);
+        d2 = twin_of(U_P7_PA, &proc);
+        st = u;
+        CHECK(ok && all_success(s, 6) && d1 != NULL && st != NULL && d2 != NULL && twin_get(d2, k) == 0u &&
+                  A.PagingUnownedTwinRefused == 1 && A.PagingCopyEntriesInvalidated == 1,
+              "a directory COPY never puts a pointer to an unowned twin into B's tree: invalid, counted, marked as "
+              "for any unresolved pointer (tables %d, entry 0x%llx, refused %ld, copy invalidated %ld)", ok,
+              d2 ? (unsigned long long)twin_get(d2, k) : 0ull, (long)A.PagingUnownedTwinRefused,
+              (long)A.PagingCopyEntriesInvalidated);
+    }
+}
+
+/* M3 (abort): B's leaf twin (X at entry 0) receives a level-1 UPDATE: the
+ * prepare zeroes the found twin (a change of level), then the table entry
+ * is refused (a zero-flagged pointer, 182), the transaction aborts, and the one exit
+ * prepares again. */
+static void b2_m3_abort_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4];
+    LONG zeroed;
+    unsigned f;
+
+    begin("A", "b2_m3_abort_zeroed_twin_flushes");
+    t = b2_leaf_x(x, s);
+    zeroed = A.PagingTwinReuseZeroedLevel;
+    f = model.g17_flush_notes;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, UINT64_C(0x3d400000));
+    u_ptes[0].Zero = 1;                               /* refused (182) after the prepare */
+    s[3] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && A.PagingTwinReuseZeroedLevel == zeroed + 1 &&
+              model.g17_flush_notes > f && A.PagingChangeFlushes >= 1,
+          "a found twin zeroed in prepare is a change even when the UPDATE then aborts: it ends with the "
+          "invalidate before the request returns (0x%08x, leaf 0x%llx, zeroed %ld -> %ld, flushes %u -> %u)", s[3],
+          t ? (unsigned long long)twin_get(t, 0) : 0ull, (long)zeroed, (long)A.PagingTwinReuseZeroedLevel, f,
+          model.g17_flush_notes);
+}
+
+/* L2: a kept failure after a drop replaces the latched process with its own
+ * (a MAP names no process: 0 and 0xffffffff). */
+static void b2_l2_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[5];
+
+    begin("C", "b2_l2_fail_closed_replaces_process");
+    t = b2_leaf_x(x, s);
+    proc.OwnerProcessId = (HANDLE)(uintptr_t)0x1234u;
+    proc.Flags = 0x2u;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);   /* dropped */
+    model_add_allocation(y);
+    s[4] = vidmm_map(&dev, y, 20000, 4, 0, NULL);      /* a live overlap: kept, the stop */
+    CHECK(all_success(s, 4) && t != NULL && !NT_SUCCESS(s[4]) && A.PagingFailureCount == 1 &&
+              A.PagingFailureLatchedProcessId == 0 && A.PagingFailureLatchedProcessFlags == (LONG)0xffffffffu,
+          "a kept failure replaces the latched record's process with its own, here none (0x%08x, failures %ld, pid "
+          "0x%lx, flags 0x%lx)", s[4], (long)A.PagingFailureCount, (unsigned long)A.PagingFailureLatchedProcessId,
+          (unsigned long)A.PagingFailureLatchedProcessFlags);
+
+    begin("C", "b2_l2_fail_closed_update_names_its_process");
+    t = b2_leaf_x(x, s);
+    two_processes();
+    proc.OwnerProcessId = (HANDLE)(uintptr_t)0x1234u;
+    proc.Flags = 0x2u;
+    procA.OwnerProcessId = (HANDLE)(uintptr_t)0x5678u;
+    procA.Flags = 0x0u;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);   /* dropped */
+    s[4] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, NULL, &procA, NULL, 0);                         /* kept */
+    CHECK(all_success(s, 4) && t != NULL && !NT_SUCCESS(s[4]) && A.PagingFailureCount == 1 &&
+              A.PagingFailureLatchedProcessId == 0x5678 && A.PagingFailureLatchedProcessFlags == 0,
+          "a kept UPDATE failure replaces the latched record's process with the UPDATE's (0x%08x, failures %ld, "
+          "pid 0x%lx, flags 0x%lx)", s[4], (long)A.PagingFailureCount,
+          (unsigned long)A.PagingFailureLatchedProcessId, (unsigned long)A.PagingFailureLatchedProcessFlags);
+}
+
+/* L9: the M4 un-naming of a walked owner's directory records one drop. */
+static void b2_l9_cases(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW leaf, dir, sys, bt;
+    NTSTATUS s;
+    ULONG d = 0;
+    LONG marks;
+
+    begin("B", "b2_l9_unname_walked_owner_once");
+    model.walked[model.walkeds++] = &procA;           /* A ran GPU work before it dropped its devices */
+    bt = b2_m4_reclaim(&leaf, &dir, &sys, 1, 0, &s);
+    marks = process_marks_of(&procA, &d);
+    CHECK(s == 0 && bt != NULL && dir != NULL && twin_get(dir, 7) == 0u && marks == 1 && d == 40u &&
+              A.PagingReclaimNamesInvalidated == 1,
+          "the un-naming of a walked owner's directory marks it once, detail 40, one drop record (marks %ld detail "
+          "%lu, invalidated %ld)", (long)marks, (unsigned long)d, (long)A.PagingReclaimNamesInvalidated);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -805,4 +981,8 @@ static void cases_boot2_paging(void)
     b2_197_latched_cases();
     b2_k5_cases();
     b2_m4_dir_copy_cases();
+    b2_c2_cases();
+    b2_m3_abort_cases();
+    b2_l2_cases();
+    b2_l9_cases();
 }

@@ -430,6 +430,8 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingReclaimNamesInvalidated;
     /* boot 2 (item 20): the latched record's process: its owner pid and create flags */
     volatile LONG PagingFailureLatchedProcessId, PagingFailureLatchedProcessFlags;
+    /* boot 2 (C2): unowned twins refused as table frames under a process's directory */
+    volatile LONG PagingUnownedTwinRefused;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;

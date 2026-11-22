@@ -671,14 +671,19 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
      * process's root; never changed after; gone only when the twin is
      * released at that process's DestroyProcess (no reclaim takes it). */
     HANDLE RootOwner;
-    /* Rule A (revoke): what this twin's valid entries may name, recorded
-     * when they are written: one bit per hash of each 16 KiB frame
-     * (AgxwFrameBloomBit). Bits are only ever added. With LeafSummaryValid
-     * clear (a twin whose writes were not all recorded) it means nothing and
-     * every revoke scans the twin. Boot 2: the build, UPDATE's commit and
-     * COPY record every valid entry they write, at every level; the G17
-     * device-VM mapper's stores (driver pages, its own tables) are not
-     * recorded, so M4 trusts the summary for leaf twins only. */
+    /* Rule A (revoke): what this twin's valid entries may name: one bit per
+     * hash of each 16 KiB frame (AgxwFrameBloomBit), only ever added. The
+     * build, UPDATE's commit and COPY record every valid entry they write, at
+     * every level. The G17 device-VM mapper (G17Render.c AgxwG17rUatWrite)
+     * also writes into twins, the first 32 MiB leaf twin included (the driver
+     * range's 28 MiB head shares VidMm's leaf at 0x1000000000, Process.c),
+     * and records nothing: what protects the summary's users from it is frame
+     * disjointness, since its pages come from an allocator that never frees
+     * (AgxwG17SessionAllocate, AgxwG17AllocateContiguous), which neither the
+     * twin reserve nor the aperture can sit inside. LeafSummaryValid is set
+     * when a twin is made or zeroed and nothing clears it; a twin with it
+     * clear (never set) is scanned whole. M4 scans non-leaf twins whole as a
+     * belt against a store nobody recorded. */
     uint64_t LeafFrameBloom;
     PVOID TwinRecord;
     BOOLEAN InUse;
@@ -4193,6 +4198,9 @@ typedef struct _AGXW_ADAPTER {
      * pid and create flags (0 and 0xffffffff for no process). */
     volatile LONG PagingFailureLatchedProcessId;
     volatile LONG PagingFailureLatchedProcessFlags;
+    /* Boot 2 (C2), appended: pointers to an unowned twin refused as table
+     * frames under a process's directory (a rebuild, a COPY). */
+    volatile LONG PagingUnownedTwinRefused;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4585,7 +4593,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    0x5bd98; merge 8);
  * -> 0x5bdd0 for boot 2's M4 counter at 0x5bdc0 and the latched record
  *    process's two LONGs at 0x5bdc4 (merge 9: the tail at 0x5bdcc padded
- *    to 8). */
+ *    to 8);
+ * -> 0x5bdd0 still with boot 2's C2 counter (merge 12: the LONG takes the
+ *    tail padding at 0x5bdcc). */
 _Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdd0u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
