@@ -154,6 +154,8 @@ typedef struct _AGXW_PAGE_TABLE_TRANSACTION {
      * VidMm's page; set by the UPDATE paths after the begin. */
     BOOLEAN LeafBaseKnown;
     uint64_t LeafBaseVa;
+    UCHAR LeafInitialUnit;
+    BOOLEAN ContinuedLeafInitial;
     /* Boot 2 (M3): valid entries of found twins this transaction zeroed
      * because their table changed hands (AgxwTwinZeroForNewUseLocked), and
      * the process the zeroing was for; ended with the invalidate at the
@@ -1267,6 +1269,8 @@ static NTSTATUS AgxwPageTableTransactionBeginLocked(
     transaction->ReclaimCount = 0u;
     transaction->CopySpentCount = 0u;
     transaction->CopyInvalidated = 0u;
+    transaction->LeafInitialUnit = 0u;
+    transaction->ContinuedLeafInitial = FALSE;
     transaction->LeafBaseKnown = FALSE;
     transaction->LeafBaseVa = 0u;
     transaction->ChangedValid = 0u;
@@ -2009,6 +2013,7 @@ static ULONG AgxwTwinZeroForNewUseLocked(
     Twin->LeafSummaryValid = TRUE;
     Twin->TableLevel = Level >= 0 ? (UCHAR)Level : 0u;
     Twin->TableUnit = 0u;
+    Twin->LeafInitialUnit = 0u;
     /* C2 round 4 (N-2): if VidMm moved a process's root elsewhere and is now
      * reusing the old root's page at a non-root level (or a claim), clear its
      * stale RootOwner so the new root can admit it as a child table. */
@@ -2431,7 +2436,21 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
             Transaction->Adapter, *ShadowOut, (LONG)Level,
             &Transaction->Adapter->PagingTwinReuseZeroedLevel);
         Transaction->ChangedOwner = OwnerProcess;
+    } else if (InitialUpdate && OwnerProcess != NULL && Level == 0u &&
+               Transaction->LeafInitialUnit != 0u &&
+               (*ShadowOut)->LeafInitialUnit == Transaction->LeafInitialUnit &&
+               (*ShadowOut)->OwnerProcess == OwnerProcess && recorded &&
+               (*ShadowOut)->TableUnit == Transaction->LeafInitialUnit &&
+               (*ShadowOut)->LeafBaseState == AGXW_LEAF_BASE_KNOWN &&
+               Transaction->LeafBaseKnown && (*ShadowOut)->LeafBaseVa == Transaction->LeafBaseVa) {
+        /* VidMm can populate a newly resident table with several ranged
+         * InitialUpdates. The preceding fragment already sanitized this twin.
+         * A detach, owner/level change, ordinary update or COPY closes it. */
+        Transaction->ContinuedLeafInitial = TRUE;
     } else if (InitialUpdate) {
+        if (Level == 0u && (*ShadowOut)->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
+            AgxwG17TraceLeafEdit(Transaction->Adapter, *ShadowOut, (*ShadowOut)->LeafBaseVa,
+                                 agxw_page_table_entry_count(0u), 'Z', 2u, NULL, 0u, 0u);
         /* Condition (ii) (the coordinator's (c)): not a B event. Owner and
          * level are unchanged, so it un-names nothing; its zeroing is a
          * change and ends with the invalidate. */
@@ -2483,6 +2502,8 @@ static VOID AgxwPageTableTransactionScrubLocked(
     Transaction->ReclaimCount = 0u;
     Transaction->CopySpentCount = 0u;
     Transaction->CopyInvalidated = 0u;
+    Transaction->LeafInitialUnit = 0u;
+    Transaction->ContinuedLeafInitial = FALSE;
     Transaction->LeafBaseKnown = FALSE;
     Transaction->LeafBaseVa = 0u;
     Transaction->ChangedValid = 0u;
@@ -2789,6 +2810,7 @@ static VOID AgxwDetachPageTableShadowsForUnmapLocked(
             shadow->BackingAperturePage = 0u;
             shadow->BackingGeneration = 0u;
             shadow->BackingBound = FALSE;
+            shadow->LeafInitialUnit = 0u;
             Adapter->PageTableShadowGeneration++;
             if (Adapter->PageTableShadowGeneration == 0u)
                 Adapter->PageTableShadowGeneration++;
@@ -6794,6 +6816,7 @@ static NTSTATUS AgxwUpdatePageTable(
     BOOLEAN clear_canonical = FALSE;
     BOOLEAN mirror_rebuild = FALSE;
     BOOLEAN new_leaf = FALSE;
+    UCHAR leaf_initial_unit = 0u;
 
     RtlZeroMemory(&single_page_apply, sizeof(single_page_apply));
     AgxwCaptureUpdate(Adapter, Update, FALSE);
@@ -7149,6 +7172,10 @@ static NTSTATUS AgxwUpdatePageTable(
     base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
     table_transaction->LeafBaseKnown = base_known;
     table_transaction->LeafBaseVa = base_va;
+    if (AgxwUsesG17Backend(Adapter) && Update->hProcess != NULL && Update->PageTableLevel == 0u &&
+        (flags & 6u) == 2u && base_known && output_count < agxw_page_table_entry_count(0u))
+        leaf_initial_unit = use64k ? 2u : 1u;
+    table_transaction->LeafInitialUnit = leaf_initial_unit;
     status = AgxwPageTableTransactionPrepareCpuShadowLocked(
         table_transaction, Update->PageTableAddress.CpuVirtual,
         Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
@@ -7352,6 +7379,8 @@ static NTSTATUS AgxwUpdatePageTable(
         if (plan->Rebuilt && plan->RebuildInvalidated != 0u)
             mirror_rebuild = TRUE;
     }
+    if (leaf_initial_unit != 0u && !table_transaction->ContinuedLeafInitial)
+        clear_canonical = TRUE;
     /* Boot 2 (M3): found twins the prepare zeroed, read before the commit
      * scrubs the transaction. */
     changed_valid = table_transaction->ChangedValid;
@@ -7500,6 +7529,7 @@ static NTSTATUS AgxwUpdatePageTable(
             table_shadow->TableUnit = 0xffu;
         }
     }
+    table_shadow->LeafInitialUnit = leaf_initial_unit;
     /* Boot 2 (item 1): the GPU VA this leaf table covers (F2-F4). */
     if (Update->PageTableLevel == 0u)
         AgxwLeafTwinBaseNoteLocked(table_shadow, base_known, base_va);
@@ -7677,6 +7707,9 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     base_known = AgxwLeafUpdateBaseVa(Update, logical_page_size, &base_va);
     table_transaction->LeafBaseKnown = base_known;
     table_transaction->LeafBaseVa = base_va;
+    if (AgxwUsesG17Backend(Adapter) && Update->hProcess != NULL && level == 0u &&
+        (flags & 6u) == 2u && base_known && count < entries)
+        table_transaction->LeafInitialUnit = use64k ? 2u : 1u;
     status = AgxwPageTableTransactionPrepareCpuShadowLocked(
         table_transaction, Update->PageTableAddress.CpuVirtual,
         Update->hProcess, (flags & 0x2u) != 0u ? TRUE : FALSE,
@@ -7709,6 +7742,7 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     changed_valid = table_transaction->ChangedValid;
     AgxwPageTableTransactionCommitLocked(table_transaction);
     table_transaction = NULL;
+    table_shadow->LeafInitialUnit = 0u;
     if (mirror_rebuild) {
         /* A13: what the build wrote invalid, in VidMm's copy too. */
         canonical = (volatile LONG64 *)Update->PageTableAddress.CpuVirtual;
@@ -8958,6 +8992,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
                 destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
         }
+        destination->LeafInitialUnit = 0u;
         KeMemoryBarrier();
         if (source->TableLevel == 0u)
             AgxwG17TraceLeafEdit(Adapter, destination, first_va, (ULONG)count,

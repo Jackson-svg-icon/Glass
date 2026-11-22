@@ -696,6 +696,8 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
      * 0xff mixed). A COPY between two twins needs both known and equal. */
     UCHAR TableLevel;
     UCHAR TableUnit;
+    /* Consecutive partial CPU InitialUpdates on this resident client leaf. */
+    UCHAR LeafInitialUnit;
     /* Part 6 (C70, C71): the entries a COPY wrote, which VidMm's own page
      * never received (one bit per entry of the 16 KiB table, 2,048), their
      * count, and for a leaf the VA it covered when they were written (from

@@ -1925,6 +1925,33 @@ static void u_update_path(void)
           "entries 0x%llx 0x%llx)", su, rt ? (unsigned long long)twin_get(rt, 1) : 0ull,
           rt ? (unsigned long long)twin_get(rt, 2) : 0ull);
 
+    begin("B", "j813_split_initial_leaf_preserves_render_surface");
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    model_add_allocation(x);
+    model_add_allocation(y);
+    sm = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    sy = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    memset(vidmm_table_page, 0xcd, sizeof(vidmm_table_page));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    u_ptes_aperture(20000);
+    si = vidmm_update(0, 2u, 912u, 4u, U_LEAF_VA + 228u * 16384u, x, &proc, vidmm_table_page, 0);
+    t = twin_of(U_LEAF_PA, &proc);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sn = vidmm_update(0, 2u, 0u, 912u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    u_ptes_aperture(20100);
+    su = vidmm_update(0, 0u, 892u, 4u, U_LEAF_VA + 223u * 16384u, y, &proc, vidmm_table_page, 0);
+    CHECK(sm == 0 && sy == 0 && si == 0 && sn == 0 && su == 0 && t &&
+          leaf_names(twin_get(t, 223), (uintptr_t)y, 0) && leaf_names(twin_get(t, 228), (uintptr_t)x, 0) &&
+          page_get(vidmm_table_page, 228) == twin_get(t, 228) && twin_get(t, 224) == 0,
+          "initial prefix clear preserves the texture in the walked table, primary maps below the guard "
+          "(primary %llx texture %llx canonical %llx)", t ? (unsigned long long)twin_get(t, 223) : 0ull,
+          t ? (unsigned long long)twin_get(t, 228) : 0ull, (unsigned long long)page_get(vidmm_table_page, 228));
+    memset(u_ptes, 0, sizeof(u_ptes));
+    sd = vidmm_update(0, 0u, 912u, 4u, U_LEAF_VA + 228u * 16384u, NULL, &proc, vidmm_table_page, 0);
+    CHECK(sd == 0 && t && twin_get(t, 228) == 0 && page_get(vidmm_table_page, 228) == 0 &&
+          leaf_names(twin_get(t, 223), (uintptr_t)y, 0), "an explicit texture invalidation preserves the primary");
+
     /* B25: the root publish records the owner; another process's entry naming it is written invalid. */
     begin("B", "u4_update_root_records_owner");
     A.ProcessList = &proc;
