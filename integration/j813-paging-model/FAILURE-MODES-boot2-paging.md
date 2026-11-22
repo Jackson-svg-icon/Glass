@@ -134,7 +134,7 @@ The reader found C2 not closed. UPDATE's table resolution by aperture offset (Ag
   Its own zeroing counts into the transaction's changed count. No count is discarded.
 - **C.** A pointer that fails A is not adopted. It takes the R0 unresolved path (success, entry invalid, counted, owner marked). There is one census by reason: no owner (AgxwP8UnownedTwinRefused, kept as the first), another owner, wrong level, a root.
 - **D.** The initial-table-leaf shape is special only for the paging process. A table twin is never data in a tree the GPU walks.
-- **E.** The paging process's admission stays as it is (any twin that is not a process's root). B's un-naming covers its directories and initial-table leaves too. Reason: COPY finds its source and destination twins by walking the paging process's tree (AgxwCopyRangeTwinLocked), so a stale system name can send one process's entries into another's twin.
+- **E.** The paging process's admission is today's: any twin that is not a process's root. One addition: D1 re-purposes a paging-process child whose recorded level does not match, where it used to adopt it. B's un-naming covers its directories and initial-table leaves too. Reason: COPY finds its source and destination twins by walking the paging process's tree (AgxwCopyRangeTwinLocked), so a stale system name can send one process's entries into another's twin.
 
 **The one admission function** is AgxwTableChildAdmitLocked(P, L, T, CreatedOrClaimedHere). It returns admit, or a reason: no owner, another owner, wrong level, a root. With P NULL it refuses only a twin recorded as a process's root (E).
 
@@ -174,7 +174,7 @@ TableUnit stays 0 until the table's own UPDATE, so COPY's geometry check is unch
   - An entry still naming P's twin from another client's twin is an anomaly. A forbids it, so it is counted on its own (PagingReleaseClientNamed, AgxwP8ReleaseClientNamed) and that owner is marked (rule B detail 40).
   - What the release could touch, and what it does:
     - the paging process's hole state, PagingSystemNotEstablished, which arms COPY's GPU off: never written;
-    - the GPU off itself (AgxwPagingGpuOffLocked, PagingGpuOffs, the dead state): never called;
+    - the GPU off itself (AgxwPagingGpuOffLocked, PagingGpuOffs, the dead state): never in the ordinary case. In the anomaly the marked client's work in flight or queued takes the confirmed off, as any mark does (AgxwG17RenderNoteDroppedLocked → AgxwG17rLose → the halt; an off not confirmed is the 'G17H' stop), here inside DestroyProcess. The model stubs that function, so its anomaly case shows the mark only (the delta reader at df9d4936, N-6);
     - PagingPoisoned: never written;
     - PagingFailureDetail, PagingFailureCount and the latched record: never written;
     - the walked mark (case A, WalkedChangeMarked): its change end passes no process, so no process is marked walked-changed;
@@ -192,7 +192,7 @@ TableUnit stays 0 until the table's own UPDATE, so COPY's geometry check is unch
 
 **D. Where a table twin is never data.**
 - The initial-table leaf is the only place a twin's address is written as a leaf: AgxwUpdatePageTable substitutes the child twin into the leaf. It is now the paging process's alone (hProcess NULL), whose tree the GPU never walks.
-- For a client, the same shape (level 0, one valid PTE, flags exactly 0x2, no allocation) is an ordinary update. When its PTE names a page VidMm keeps a table in, it is refused by the R0 drop (success, entry invalid, counted, the process marked as a drop marks). Such a page is the canonical page of a live twin.
+- For a client, the same shape (level 0, one valid PTE, flags exactly 0x2, no allocation) is an ordinary update. When its PTE names a page VidMm keeps a table in, it is refused by the R0 drop (success, entry invalid, counted, the process marked as a drop marks). Such a page is the canonical page of a live twin. The refusal's detail is 41 (AGXW_RULE_D_DETAIL_TABLE_AS_DATA): it has its own number in the rule-detail space, because 25 is rule B's table entry (the delta reader at df9d4936, N-5).
 - How the door tells the shape apart from the two allocationless leaves today's rules keep:
   - the process's paging DMA twin is a separate contiguous allocation (AgxwAllocatePagingDmaTwin), never a twin's canonical page;
   - the pages of one allocationless aperture MAP (the DMA pool's) are VidMm pages that hold no table, so no live twin has them as its canonical page.
@@ -228,7 +228,7 @@ TableUnit stays 0 until the table's own UPDATE, so COPY's geometry check is unch
   The reader's control, reader_c2_segment0_pointer_claims, passes before and after.
 - D: b2_r3_d_initial_leaf_client.
   - B sends the shape naming its own table page.
-  - Wanted: success, no table twin as data in B's leaf, no twin made or claimed for that page, the drop counted and B marked.
+  - Wanted: success, no table twin as data in B's leaf, no twin made or claimed for that page, the drop counted and B marked with detail 41.
 - Release: b2_r3_release_unnames_system_directory.
   - The paging process's directory names B's leaf twin; then DestroyProcess(B), and the freed record becomes another process's twin.
   - Wanted: the system entry invalid and counted; it never names the new twin; nobody marked; no hole state.

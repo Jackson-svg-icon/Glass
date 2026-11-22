@@ -1654,8 +1654,10 @@ static BOOLEAN AgxwTwinIsRootLocked(PAGXW_ADAPTER Adapter, const AGXW_PAGE_TABLE
  * Level - 1, and Child is nobody's root. A twin with no owner or no recorded
  * level qualifies only when this same transaction created it or claimed it
  * empty for Process at that level (CreatedOrClaimedHere, given only by the
- * segment-0 door D1). The paging process (Process NULL) keeps its admission
- * (rule E): any twin not recorded as a process's root. Returns
+ * segment-0 door D1). For the paging process (Process NULL) the admission is
+ * rule E's: any twin not recorded as a process's root; D1 adds one thing for
+ * it, a child whose recorded level does not match is re-purposed (un-named,
+ * zeroed, recorded at the level below) rather than adopted. Returns
  * AGXW_TABLE_ADMIT or the reason. DeviceLock held. */
 static ULONG AgxwTableChildAdmitLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, UINT Level, const AGXW_PAGE_TABLE_SHADOW *Child,
@@ -1736,8 +1738,14 @@ static VOID AgxwTableDoorNoteLocked(volatile LONG *Counter, PAGXW_ADAPTER Adapte
  *     twin PagingUnownedTwinRefused, another owner, a wrong level, a root).
  *     For the paging process (no process), any live twin that is not a
  *     process's root, so an unowned twin or a process's non-root twin (rule
- *     E). That is harmless: the GPU never walks the paging process's tree,
- *     and no user tree names a system twin, since every door that writes a
+ *     E). That is harmless to what the GPU reaches: the GPU never walks the
+ *     paging process's tree. One exception is not about the GPU's reach: a
+ *     client's twin the paging process names (admitted here, or mapped as
+ *     data by its initial-table leaf) that the client then re-purposes at
+ *     another level, or claims, is un-named from the paging process's tree
+ *     with the hole state set (PagingSystemNotEstablished), which arms COPY's
+ *     GPU off (rule B, condition (b); the delta reader at df9d4936, N-4).
+ *     And no user tree names a system twin, since every door that writes a
  *     table pointer into a process's twin (the rebuild and COPY here, UPDATE
  *     by aperture through the same admission, UPDATE by segment 0, which
  *     claims an unowned twin empty for the process first) takes the
@@ -2555,7 +2563,13 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
      * smaller than the twins (never on this adapter: 262,144 entries against
      * 4,096 twins); with no scratch, twin by twin. Nothing can fail. In the
      * ordinary case nothing names them but the paging process (counted, no
-     * mark); no hole state, no GPU off. */
+     * mark): no hole state and no GPU off. In the anomaly, another client's
+     * twin naming one of them, that client is marked
+     * (AgxwG17RenderNoteDroppedLocked), and as with any mark its work in
+     * flight or queued takes the confirmed GPU off (AgxwG17rLose, then the
+     * halt; an off not confirmed is the 'G17H' stop), here inside
+     * DestroyProcess. The model's stub of that function shows the mark only
+     * (the delta reader at df9d4936, N-6). The hole state is never set. */
     frames = Adapter->ApertureRevokeFrames;
     capacity = frames != NULL
                    ? (Adapter->AperturePageCount > (SIZE_T)0xffffffffu ? 0xffffffffu : (ULONG)Adapter->AperturePageCount)
@@ -5625,7 +5639,9 @@ static NTSTATUS AgxwPrepareTableEntries(
              * included (a lookup with no process finds any owner, and for the
              * paging process only a twin recorded as a root is refused, rule
              * E). Checked before the preparation, so nothing is rebound or
-             * claimed. */
+             * claimed. For the paging process D1 also re-purposes a child
+             * whose recorded level does not match (below), where it adopted
+             * it before. */
             found = NULL;
             if (!AgxwFindPageTableShadowByCanonicalPhysicalLocked(
                     Adapter, pte.page_address, Update->hProcess, &found))
@@ -5806,8 +5822,11 @@ enum agxw_paging_update_detail {
     AGXW_UPDATE_DETAIL_SP_NOT_CONTIGUOUS = 23, /* not one 16 KiB page */
     AGXW_UPDATE_DETAIL_SP_WRITABLE = 24,       /* not provably read-only */
     /* Boot 2 (C2 round 3, rule D): a client's one-entry InitialUpdate leaf
-     * naming a page VidMm keeps a table in (dropped in a client process). */
-    AGXW_UPDATE_DETAIL_TABLE_AS_DATA = 25
+     * naming a page VidMm keeps a table in (dropped in a client process). Its
+     * number is the rule-detail space's AGXW_RULE_D_DETAIL_TABLE_AS_DATA (41),
+     * not the next update detail: 25 is AGXW_RULE_B_DETAIL_TABLE_ENTRY, and
+     * both reach the process record and the drop journal (N-5). */
+    AGXW_UPDATE_DETAIL_TABLE_AS_DATA = AGXW_RULE_D_DETAIL_TABLE_AS_DATA
 };
 
 /* Virtual paging context-resolution refusals. The low nibble carries the

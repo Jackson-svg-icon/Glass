@@ -247,12 +247,14 @@ static void r3_red(void)
     CHECK(all_success(s, 2) && t != NULL && twin_of(U_DIR_PA, &proc) == t &&
               (lt == NULL || (twin_get(lt, 0) & UINT64_C(0x0000ffffffffc000)) !=
                                  (uint64_t)t->HardwarePhysicalAddress.QuadPart) &&
-              (lt == NULL || twin_get(lt, 0) == 0u) && r3_twins_of(&proc) <= n0 + 1u && process_marks(&d) >= 1,
+              (lt == NULL || twin_get(lt, 0) == 0u) && r3_twins_of(&proc) <= n0 + 1u && process_marks(&d) >= 1 &&
+              d == AGXW_RULE_D_DETAIL_TABLE_AS_DATA,
           "D: a client's initial-table-leaf shape over its own table page maps no twin as data: success, the entry "
-          "invalid, the process marked (0x%08x, leaf[0] 0x%llx, table twin 0x%llx, twins %u -> %u, marks %ld)",
+          "invalid, the process marked with rule D's own detail, 41 (0x%08x, leaf[0] 0x%llx, table twin 0x%llx, twins "
+          "%u -> %u, marks %ld, detail %lu)",
           s[1], lt ? (unsigned long long)twin_get(lt, 0) : 0ull,
           t ? (unsigned long long)t->HardwarePhysicalAddress.QuadPart : 0ull, n0, r3_twins_of(&proc),
-          (long)process_marks(NULL));
+          (long)process_marks(NULL), (unsigned long)d);
 
     /* Release: the paging process's directory names B's leaf twin, B is
      * destroyed, and the freed record becomes another process's twin. */
