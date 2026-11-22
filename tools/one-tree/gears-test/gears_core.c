@@ -1409,12 +1409,140 @@ gears_still_floor(const struct gears_scene *s, uint32_t f)
     return f == 0 ? 0 : gears_expected_differ(s, f - 1, f) / 4u;
 }
 
-const char *gears_check_name(int check) { (void)check; return NULL; }
-enum gears_judge_status gears_judge_frame(const struct gears_scene *s, uint32_t frame, const uint8_t *data,
-                                          uint32_t pitch, struct gears_verdict *v)
-{ (void)s; (void)frame; (void)data; (void)pitch; memset(v, 0, sizeof *v); return GEARS_JUDGED; }
-uint32_t gears_frame_differ(const struct gears_scene *s, const uint8_t *a, uint32_t pa, const uint8_t *b, uint32_t pb)
-{ (void)s; (void)a; (void)pa; (void)b; (void)pb; return 0; }
+/* ------------------------------------------------------------ the judge */
+
+static const char *const k_check[GJ_COUNT] = {
+    [GJ_BG] = "bg",
+    [GJ_HUB_A] = "hub-a", [GJ_HUB_B] = "hub-b", [GJ_HUB_C] = "hub-c",
+    [GJ_COVER_BG] = "cover-bg", [GJ_COVER_A] = "cover-a", [GJ_COVER_B] = "cover-b", [GJ_COVER_C] = "cover-c",
+    [GJ_STRAY] = "stray",
+    [GJ_DEPTH] = "depth",
+    [GJ_RING_A] = "ring-a", [GJ_RING_B] = "ring-b", [GJ_RING_C] = "ring-c",
+    [GJ_PERIOD] = "period",
+    [GJ_STILL] = "still",
+};
+
+const char *
+gears_check_name(int check)
+{
+    return check >= 0 && check < GJ_COUNT ? k_check[check] : NULL;
+}
+
+static int
+class_at(const struct gears_scene *s, const uint8_t *data, uint32_t pitch, uint32_t x, uint32_t y)
+{
+    return gears_class_of(s, data + (size_t)y * pitch + (size_t)x * 4u);
+}
+
+/* The ring check of one gear: the measured angle of its tooth pattern, from
+ * the first harmonic at its tooth count over the used samples, against the
+ * same sum over the exact outline at the expected angle. */
+static void
+ring(const struct gears_scene *s, int g, double driver, const uint8_t *data, uint32_t pitch, struct gears_verdict *v)
+{
+    const struct gears_gear *gr = &s->g[g];
+    double zr = 0, zi = 0, er = 0, ei = 0, mag, mag_e, err;
+    uint32_t other = 0;
+
+    for (uint32_t j = 0; j < GEARS_RING_SAMPLES; j++) {
+        double phi = 2.0 * GEARS_PI * j / GEARS_RING_SAMPLES, x, y, px, py, c, sn;
+        int cls, gap = 0;
+        if (!s->ring_use[g][j])
+            continue;
+        /* the pixel under the sample point; measured and expected both at its centre */
+        world_to_pixel(s, gr->cx + s->ring_r[g] * gm_cos(phi), gr->cy + s->ring_r[g] * gm_sin(phi), &px, &py);
+        gears_pixel_centre(s, (uint32_t)px, (uint32_t)py, &x, &y);
+        cls = class_at(s, data, pitch, (uint32_t)px, (uint32_t)py);
+        c = gm_cos(gr->teeth * phi);
+        sn = gm_sin(gr->teeth * phi);
+        if (cls == GC_A + g) {
+            zr += c;
+            zi += sn;
+        } else {
+            gap = cls == GC_BG;
+            for (int h = 0; h < GEARS_NGEAR; h++) /* a gear wholly behind shows in the gaps */
+                if (h != g && cls == GC_A + h && s->g[h].z_front < gr->z_back)
+                    gap = 1;
+            if (!gap)
+                other++;
+        }
+        if (gears_inside(s, g, driver, x, y)) {
+            er += c;
+            ei += sn;
+        }
+    }
+    mag = gm_sqrt(zr * zr + zi * zi);
+    mag_e = gm_sqrt(er * er + ei * ei);
+    /* arg(Z * conj(Zexp)) / (2 pi), in thousandths of a pitch */
+    err = mag_e > 0 && mag > 0 ? gm_atan2(zi * er - zr * ei, zr * er + zi * ei) / (2.0 * GEARS_PI) * 1000.0 : 500.0;
+    v->ring_pm[g] = (int32_t)(err < 0 ? err - 0.5 : err + 0.5);
+    v->ring_q_pm[g] = mag_e > 0 ? (uint32_t)(mag / mag_e * 1000.0 + 0.5) : 0;
+    v->ring_other[g] = other;
+    if (v->ring_pm[g] > GEARS_RING_ERR_MAX_PM || v->ring_pm[g] < -GEARS_RING_ERR_MAX_PM ||
+        v->ring_q_pm[g] < GEARS_RING_Q_MIN_PM || v->ring_q_pm[g] > GEARS_RING_Q_MAX_PM || other > GEARS_RING_OTHER_MAX)
+        v->fails |= 1u << (GJ_RING_A + g);
+}
+
+enum gears_judge_status
+gears_judge_frame(const struct gears_scene *s, uint32_t frame, const uint8_t *data, uint32_t pitch,
+                  struct gears_verdict *v)
+{
+    double d = gears_driver_angle(frame);
+
+    memset(v, 0, sizeof *v);
+    if (data == NULL)
+        return GEARS_NO_DATA;
+    if (pitch < GEARS_ROW_BYTES || pitch > GEARS_PITCH_MAX)
+        return GEARS_BAD_PITCH;
+    /* coverage: every pixel's class against the exact outlines' */
+    for (uint32_t y = 0; y < s->h; y++)
+        for (uint32_t x = 0; x < s->w; x++) {
+            v->count[class_at(s, data, pitch, x, y)]++;
+            v->want[gears_expected_class(s, d, x, y)]++;
+        }
+    for (int c = GC_BG; c <= GC_C; c++) {
+        uint32_t dev = v->count[c] > v->want[c] ? v->count[c] - v->want[c] : v->want[c] - v->count[c];
+        if (dev > s->tol_cover[c])
+            v->fails |= 1u << (GJ_COVER_BG + c);
+    }
+    if (v->count[GC_STRAY] > GEARS_STRAY_MAX)
+        v->fails |= 1u << GJ_STRAY;
+    /* the background points */
+    for (uint32_t i = 0; i < s->n_bg; i++)
+        v->bg_bad += class_at(s, data, pitch, s->bg_pt[i][0], s->bg_pt[i][1]) != GC_BG;
+    if (v->bg_bad)
+        v->fails |= 1u << GJ_BG;
+    /* the hubs: 5x5 blocks of the gear's lit colour */
+    for (int g = 0; g < GEARS_NGEAR; g++) {
+        for (int dy = -2; dy <= 2; dy++)
+            for (int dx = -2; dx <= 2; dx++)
+                v->hub_bad[g] += class_at(s, data, pitch, (uint32_t)((int)s->hub_px[g][0] + dx),
+                                          (uint32_t)((int)s->hub_px[g][1] + dy)) != GC_A + g;
+        if (v->hub_bad[g])
+            v->fails |= 1u << (GJ_HUB_A + g);
+    }
+    /* the depth points: C in front of A */
+    for (uint32_t i = 0; i < s->n_depth; i++)
+        v->depth_bad += class_at(s, data, pitch, s->depth_pt[i][0], s->depth_pt[i][1]) != GC_C;
+    if (v->depth_bad)
+        v->fails |= 1u << GJ_DEPTH;
+    /* the rings */
+    for (int g = 0; g < GEARS_NGEAR; g++)
+        ring(s, g, d, data, pitch, v);
+    return GEARS_JUDGED;
+}
+
+uint32_t
+gears_frame_differ(const struct gears_scene *s, const uint8_t *a, uint32_t pitch_a, const uint8_t *b, uint32_t pitch_b)
+{
+    uint32_t n = 0;
+
+    for (uint32_t y = 0; y < s->h; y++)
+        for (uint32_t x = 0; x < s->w; x++)
+            n += class_at(s, a, pitch_a, x, y) != class_at(s, b, pitch_b, x, y);
+    return n;
+}
+
 uint32_t gears_crc32_bytes(const uint8_t *p, size_t n) { (void)p; (void)n; return 0; }
 uint32_t gears_crc32(const uint8_t *data, uint32_t w, uint32_t h, uint32_t pitch)
 { (void)data; (void)w; (void)h; (void)pitch; return 0; }

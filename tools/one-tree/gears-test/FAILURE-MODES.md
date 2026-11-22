@@ -311,7 +311,8 @@ included), else `stray`.
 37. A frozen rotation passes. Guard: the ring phase: on a circle half way up
     each gear's teeth, 1440 samples (whole tooth periods only, none near
     another gear), the first harmonic at the gear's tooth count gives the
-    gear's measured angle against the analytic one at the same samples; plus
+    gear's measured angle against the analytic one, both read at the centre
+    of the pixel under each sample; plus
     consecutive frames must differ by at least a floor (a quarter of the
     smallest change the desk renderer shows). Check: host (red: every frame at
     frame 0's angles; a read-back one frame late).

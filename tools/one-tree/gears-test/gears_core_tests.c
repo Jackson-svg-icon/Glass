@@ -1314,6 +1314,8 @@ red(const char *what, int row, uint32_t fails, int want_check)
     snprintf(line, sizeof line, "red: %s fails %s (got: %s)", what,
              want_check >= 0 ? (gears_check_name(want_check) ? gears_check_name(want_check) : "?") : "something",
              text[0] ? text : "-");
+    if (getenv("GEARS_TESTS_VERBOSE"))
+        printf("  %s\n", line);
     check(want_check >= 0 ? has(fails, want_check) : (fails != 0 && fails != 0xFFFFFFFFu), row, line);
 }
 
@@ -1368,6 +1370,11 @@ rows33_42_judge(void)
             if (margin < least_still_margin) least_still_margin = margin;
         }
     }
+    printf("right frames: coverage deviation %u/%u %u/%u %u/%u %u/%u (bg, A, B, C: worst/tolerance), "
+           "ring error %d/%d, q %u..%u, ring other %u, stray %u/%u, period %u/%u, still margin x%u\n",
+           worst_cover[0], s->tol_cover[0], worst_cover[1], s->tol_cover[1], worst_cover[2], s->tol_cover[2],
+           worst_cover[3], s->tol_cover[3], worst_ring, GEARS_RING_ERR_MAX_PM, q_lo, q_hi, other_hi, worst_stray,
+           GEARS_STRAY_MAX, worst_period, s->period_limit, least_still_margin);
     {
         char what[200];
         snprintf(what, sizeof what, "25 right frames pass every per-frame check (got %#x)", fails_any);
