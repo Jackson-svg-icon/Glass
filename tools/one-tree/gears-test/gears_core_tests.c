@@ -1145,6 +1145,388 @@ rows28_31_scene(void)
     }
 }
 
+/* ------------------------------------------------------------ rows 33-42: the judge, on made frames
+ *
+ * A made frame is drawn the way the chain is asked to draw it: our meshes,
+ * our constants, our vertex shader (interpreted above), then D3D11's
+ * rasterization rules: pixel centres, vertices snapped to 1/256 pixel, a
+ * consistent tie rule on shared edges, the colour of the first vertex (flat),
+ * depth test LESS, no culling, gears drawn B, C, A. Faults are switched in to
+ * make each red case. */
+
+struct mk {
+    int skip[GEARS_NGEAR];
+    int no_depth;
+    int frozen;          /* every frame at frame 0's angles */
+    int late;            /* frame k shows frame k-1 */
+    int a_wrong_way;     /* gear A turns the other way */
+    double c_ratio;      /* gear C's driver scaled (1: right) */
+    double geom_scale;   /* clip x, y scaled about the centre (1: right) */
+    double colour_scale; /* the lit colour scaled (1: right) */
+    int clear_r;         /* the clear colour's red byte (0: the scene's) */
+};
+
+static const struct mk k_right = {{0, 0, 0}, 0, 0, 0, 0, 1.0, 1.0, 1.0, 0};
+
+static float g_depth[GEARS_PIXELS];
+
+static void
+raster(uint8_t *px, uint32_t pitch, const float sx[3], const float sy[3], const float sz[3], const uint8_t rgba[4],
+       int depth_test)
+{
+    float x0 = sx[0], y0 = sy[0], x1 = sx[1], y1 = sy[1], x2 = sx[2], y2 = sy[2], z0 = sz[0], z1 = sz[1], z2 = sz[2];
+    double area = (double)(x1 - x0) * (y2 - y0) - (double)(x2 - x0) * (y1 - y0);
+
+    if (area == 0)
+        return; /* edge-on (the walls in mode 1) */
+    if (area < 0) { /* one orientation for the edge functions */
+        float t;
+        t = x1; x1 = x2; x2 = t;
+        t = y1; y1 = y2; y2 = t;
+        t = z1; z1 = z2; z2 = t;
+        area = -area;
+    }
+    int bx0 = (int)floor(fmin(x0, fmin(x1, x2))), bx1 = (int)ceil(fmax(x0, fmax(x1, x2)));
+    int by0 = (int)floor(fmin(y0, fmin(y1, y2))), by1 = (int)ceil(fmax(y0, fmax(y1, y2)));
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > (int)GEARS_W) bx1 = (int)GEARS_W;
+    if (by1 > (int)GEARS_H) by1 = (int)GEARS_H;
+    const double ex[3] = {x1 - x0, x2 - x1, x0 - x2}, ey[3] = {y1 - y0, y2 - y1, y0 - y2};
+    const double ax[3] = {x0, x1, x2}, ay[3] = {y0, y1, y2};
+    for (int y = by0; y < by1; y++)
+        for (int x = bx0; x < bx1; x++) {
+            double cx = x + 0.5, cy = y + 0.5, e[3];
+            int in = 1;
+            for (int k = 0; k < 3 && in; k++) {
+                e[k] = ex[k] * (cy - ay[k]) - ey[k] * (cx - ax[k]);
+                /* a centre on an edge goes to one of the two triangles that share it */
+                if (e[k] < 0 || (e[k] == 0 && !(ey[k] < 0 || (ey[k] == 0 && ex[k] > 0))))
+                    in = 0;
+            }
+            if (!in)
+                continue;
+            /* e[1] weighs v0, e[2] weighs v1, e[0] weighs v2 */
+            float z = (float)((e[1] * z0 + e[2] * z1 + e[0] * z2) / area);
+            size_t at = (size_t)y * GEARS_W + (size_t)x;
+            if (depth_test && !(z < g_depth[at]))
+                continue;
+            g_depth[at] = z;
+            memcpy(px + (size_t)y * pitch + (size_t)x * 4, rgba, 4);
+        }
+}
+
+static float
+snap(float v)
+{
+    return (float)(floor(v * 256.0 + 0.5) / 256.0);
+}
+
+static void
+make_frame(const struct gears_scene *s, uint32_t k, const struct mk *o, uint8_t *px, uint32_t pitch)
+{
+    static const int order[3] = {GEARS_B, GEARS_C, GEARS_A};
+    double d = gears_driver_angle(k);
+
+    if (o->frozen)
+        d = 0;
+    if (o->late)
+        d -= gears_driver_angle(1);
+    for (uint32_t y = 0; y < GEARS_H; y++)
+        for (uint32_t x = 0; x < GEARS_W; x++) {
+            uint8_t *p = px + (size_t)y * pitch + (size_t)x * 4;
+            memcpy(p, s->cls[GC_BG], 4);
+            if (o->clear_r)
+                p[0] = (uint8_t)o->clear_r;
+        }
+    for (size_t i = 0; i < GEARS_PIXELS; i++)
+        g_depth[i] = 1.0f;
+    for (int oi = 0; oi < 3; oi++) {
+        int g = order[oi];
+        float cb[GEARS_CB_FLOATS];
+        double dg = d;
+        if (o->skip[g])
+            continue;
+        if (g == GEARS_A && o->a_wrong_way)
+            dg = -d;
+        if (g == GEARS_C)
+            dg = d * o->c_ratio;
+        gears_constants(s, g, dg, cb);
+        for (uint32_t t = 0; t + 3 <= g_mesh_n[g]; t += 3) {
+            float sx[3], sy[3], sz[3], clip[4], col[4];
+            uint8_t rgba[4];
+            for (int v = 0; v < 3; v++) {
+                if (!vs_vertex(cb, g_mesh[g] + (t + v) * GEARS_VERTEX_FLOATS, clip, col))
+                    return;
+                float cx = clip[0] / clip[3] * (float)o->geom_scale, cy = clip[1] / clip[3] * (float)o->geom_scale;
+                sx[v] = snap((cx + 1) * 0.5f * GEARS_W);
+                sy[v] = snap((1 - cy) * 0.5f * GEARS_H);
+                sz[v] = clip[2] / clip[3];
+                if (v == 0) /* flat: the first vertex's colour */
+                    for (int c = 0; c < 4; c++) {
+                        float f = c < 3 ? col[c] * (float)o->colour_scale : col[c];
+                        f = f < 0 ? 0 : f > 1 ? 1 : f;
+                        rgba[c] = (uint8_t)(f * 255.0f + 0.5f);
+                    }
+            }
+            raster(px, pitch, sx, sy, sz, rgba, !o->no_depth);
+        }
+    }
+}
+
+#define FRAME_BYTES (GEARS_ROW_BYTES * GEARS_H)
+static uint8_t g_frames[3 * GEARS_STEPS + 1][FRAME_BYTES];
+static uint8_t g_bad[FRAME_BYTES], g_bad2[FRAME_BYTES];
+
+static uint32_t
+judge(uint32_t k, const uint8_t *px, uint32_t pitch, struct gears_verdict *v)
+{
+    enum gears_judge_status st = gears_judge_frame(&g_scene, k, px, pitch, v);
+
+    return st == GEARS_JUDGED ? v->fails : 0xFFFFFFFFu;
+}
+
+static int
+has(uint32_t fails, int check)
+{
+    return fails != 0xFFFFFFFFu && (fails & (1u << check)) != 0;
+}
+
+static void
+fails_text(uint32_t fails, char *out, size_t cap)
+{
+    size_t n = 0;
+
+    out[0] = '\0';
+    for (int c = 0; c < GJ_COUNT; c++)
+        if (fails & (1u << c)) {
+            const char *nm = gears_check_name(c);
+            n += (size_t)snprintf(out + n, n < cap ? cap - n : 0, "%s%s", n ? "," : "", nm ? nm : "?");
+        }
+}
+
+static void
+red(const char *what, int row, uint32_t fails, int want_check)
+{
+    char text[256], line[400];
+
+    fails_text(fails == 0xFFFFFFFFu ? 0 : fails, text, sizeof text);
+    snprintf(line, sizeof line, "red: %s fails %s (got: %s)", what,
+             want_check >= 0 ? (gears_check_name(want_check) ? gears_check_name(want_check) : "?") : "something",
+             text[0] ? text : "-");
+    check(want_check >= 0 ? has(fails, want_check) : (fails != 0 && fails != 0xFFFFFFFFu), row, line);
+}
+
+static void
+rows33_42_judge(void)
+{
+    struct gears_scene *s = &g_scene;
+    struct gears_verdict v;
+    uint32_t worst_cover[4] = {0}, worst_stray = 0, worst_period = 0, least_still_margin = 0xFFFFFFFFu, fails_any = 0;
+    int32_t worst_ring = 0;
+    uint32_t q_lo = 0xFFFFFFFFu, q_hi = 0, other_hi = 0;
+
+    /* names */
+    {
+        int ok = 1;
+        for (int c = 0; c < GJ_COUNT; c++) {
+            if (gears_check_name(c) == NULL)
+                ok = 0;
+            for (int d = 0; d < c; d++)
+                if (streq(gears_check_name(c), gears_check_name(d)))
+                    ok = 0;
+        }
+        check(ok && gears_check_name(GJ_COUNT) == NULL && gears_check_name(-1) == NULL &&
+                  streq(gears_check_name(GJ_HUB_B), "hub-b") && streq(gears_check_name(GJ_PERIOD), "period"),
+              46, "15 distinct check names; none outside");
+    }
+
+    /* row 33: right frames pass, with each tolerance at least twice the largest deviation */
+    for (uint32_t k = 0; k <= 3 * GEARS_STEPS; k++) {
+        make_frame(s, k, &k_right, g_frames[k], GEARS_ROW_BYTES);
+        fails_any |= judge(k, g_frames[k], GEARS_ROW_BYTES, &v);
+        for (int c = 0; c < 4; c++) {
+            uint32_t dev = v.count[c] > v.want[c] ? v.count[c] - v.want[c] : v.want[c] - v.count[c];
+            if (dev > worst_cover[c]) worst_cover[c] = dev;
+        }
+        if (v.count[GC_STRAY] > worst_stray) worst_stray = v.count[GC_STRAY];
+        for (int g = 0; g < 3; g++) {
+            int32_t e = v.ring_pm[g] < 0 ? -v.ring_pm[g] : v.ring_pm[g];
+            if (e > worst_ring) worst_ring = e;
+            if (v.ring_q_pm[g] < q_lo) q_lo = v.ring_q_pm[g];
+            if (v.ring_q_pm[g] > q_hi) q_hi = v.ring_q_pm[g];
+            if (v.ring_other[g] > other_hi) other_hi = v.ring_other[g];
+        }
+        if (k >= GEARS_STEPS) {
+            uint32_t d = gears_frame_differ(s, g_frames[k], GEARS_ROW_BYTES, g_frames[k - GEARS_STEPS], GEARS_ROW_BYTES);
+            if (d > worst_period) worst_period = d;
+        }
+        if (k >= 1) {
+            uint32_t d = gears_frame_differ(s, g_frames[k], GEARS_ROW_BYTES, g_frames[k - 1], GEARS_ROW_BYTES);
+            uint32_t floor_k = gears_still_floor(s, k);
+            uint32_t margin = floor_k ? d / floor_k : 0;
+            if (margin < least_still_margin) least_still_margin = margin;
+        }
+    }
+    {
+        char what[200];
+        snprintf(what, sizeof what, "25 right frames pass every per-frame check (got %#x)", fails_any);
+        check(fails_any == 0, 33, what);
+        snprintf(what, sizeof what, "coverage deviations %u %u %u %u within half the tolerances %u %u %u %u",
+                 worst_cover[0], worst_cover[1], worst_cover[2], worst_cover[3], s->tol_cover[0], s->tol_cover[1],
+                 s->tol_cover[2], s->tol_cover[3]);
+        int cover_ok = 1;
+        for (int c = 0; c < 4; c++)
+            if (2 * worst_cover[c] > s->tol_cover[c])
+                cover_ok = 0;
+        check(cover_ok, 33, what);
+        snprintf(what, sizeof what, "ring error %d per mille within half of %d; q %u..%u inside 900..1110; other %u <= 4",
+                 worst_ring, GEARS_RING_ERR_MAX_PM, q_lo, q_hi, other_hi);
+        check(2 * worst_ring <= GEARS_RING_ERR_MAX_PM && q_lo >= 900 && q_hi <= 1110 && other_hi <= 4, 33, what);
+        snprintf(what, sizeof what, "stray %u within half of %u", worst_stray, GEARS_STRAY_MAX);
+        check(2 * worst_stray <= GEARS_STRAY_MAX, 33, what);
+        snprintf(what, sizeof what, "period differences %u within half the limit %u", worst_period, s->period_limit);
+        check(2 * worst_period <= s->period_limit, 33, what);
+        snprintf(what, sizeof what, "consecutive frames change by %u or more times the still floor (want 2)",
+                 least_still_margin);
+        check(least_still_margin >= 2 && least_still_margin != 0xFFFFFFFFu, 33, what);
+    }
+
+    /* row 34: the background */
+    {
+        struct mk o = k_right;
+        o.clear_r = 40;
+        make_frame(s, 3, &o, g_bad, GEARS_ROW_BYTES);
+        red("another clear colour", 34, judge(3, g_bad, GEARS_ROW_BYTES, &v), GJ_BG);
+        memcpy(g_bad, g_frames[3], FRAME_BYTES);
+        for (size_t i = 0; i < GEARS_PIXELS; i++) {
+            uint8_t t = g_bad[4 * i];
+            g_bad[4 * i] = g_bad[4 * i + 2];
+            g_bad[4 * i + 2] = t;
+        }
+        uint32_t f = judge(3, g_bad, GEARS_ROW_BYTES, &v);
+        red("R and B swapped", 34, f, GJ_BG);
+        red("R and B swapped", 34, f, GJ_HUB_A);
+    }
+    /* row 35: a missing gear */
+    for (int g = 0; g < 3; g++) {
+        struct mk o = k_right;
+        char what[64];
+        o.skip[g] = 1;
+        make_frame(s, 5, &o, g_bad, GEARS_ROW_BYTES);
+        uint32_t f = judge(5, g_bad, GEARS_ROW_BYTES, &v);
+        snprintf(what, sizeof what, "gear %c left out", "ABC"[g]);
+        red(what, 35, f, GJ_COVER_A + g);
+        red(what, 35, f, GJ_HUB_A + g);
+    }
+    /* row 36: the depth order */
+    {
+        struct mk o = k_right;
+        o.no_depth = 1;
+        make_frame(s, 2, &o, g_bad, GEARS_ROW_BYTES);
+        uint32_t f = judge(2, g_bad, GEARS_ROW_BYTES, &v);
+        red("depth test off", 36, f, GJ_DEPTH);
+        red("depth test off (backs drawn last)", 36, f, GJ_HUB_B);
+    }
+    /* row 37: a frozen rotation */
+    {
+        struct mk o = k_right;
+        o.frozen = 1;
+        make_frame(s, 3, &o, g_bad, GEARS_ROW_BYTES);
+        make_frame(s, 2, &o, g_bad2, GEARS_ROW_BYTES);
+        uint32_t f = judge(3, g_bad, GEARS_ROW_BYTES, &v);
+        red("every frame at frame 0's angles (frame 3)", 37, f, GJ_RING_A);
+        red("every frame at frame 0's angles (frame 3)", 37, f, GJ_RING_B);
+        red("every frame at frame 0's angles (frame 3)", 37, f, GJ_RING_C);
+        uint32_t still = gears_frame_differ(s, g_bad, GEARS_ROW_BYTES, g_bad2, GEARS_ROW_BYTES);
+        check(still < gears_still_floor(s, 3), 37, "red: frozen frames 2 and 3 fall under the still floor");
+        o = k_right;
+        o.late = 1;
+        make_frame(s, 6, &o, g_bad, GEARS_ROW_BYTES);
+        f = judge(6, g_bad, GEARS_ROW_BYTES, &v);
+        red("frame 6 read back one frame late", 37, f, GJ_RING_B);
+    }
+    /* row 38: a wrong rotation */
+    {
+        struct mk o = k_right;
+        o.a_wrong_way = 1;
+        make_frame(s, 1, &o, g_bad, GEARS_ROW_BYTES);
+        red("gear A turning the wrong way (frame 1)", 38, judge(1, g_bad, GEARS_ROW_BYTES, &v), GJ_RING_A);
+        o = k_right;
+        o.c_ratio = 1.1;
+        make_frame(s, 4, &o, g_bad, GEARS_ROW_BYTES);
+        red("gear C at 1.1 times its ratio (frame 4)", 38, judge(4, g_bad, GEARS_ROW_BYTES, &v), GJ_RING_C);
+        /* garbage that only the period check sees: 100 pixels of A's colour in a background corner */
+        memcpy(g_bad, g_frames[2 + GEARS_STEPS], FRAME_BYTES);
+        for (uint32_t y = 5; y < 15; y++)
+            for (uint32_t x = 5; x < 15; x++)
+                memcpy(g_bad + y * GEARS_ROW_BYTES + x * 4, s->cls[GC_A], 4);
+        uint32_t f = judge(2 + GEARS_STEPS, g_bad, GEARS_ROW_BYTES, &v);
+        check(f == 0, 38, "red setup: the garbage passes every per-frame check");
+        uint32_t d = gears_frame_differ(s, g_bad, GEARS_ROW_BYTES, g_frames[2], GEARS_ROW_BYTES);
+        char what[120];
+        snprintf(what, sizeof what, "red: the period check sees it (%u > %u)", d, s->period_limit);
+        check(d > s->period_limit, 38, what);
+    }
+    /* row 39: the light */
+    {
+        struct mk o = k_right;
+        o.colour_scale = 0.85;
+        make_frame(s, 7, &o, g_bad, GEARS_ROW_BYTES);
+        uint32_t f = judge(7, g_bad, GEARS_ROW_BYTES, &v);
+        red("the lit colour 15 percent darker", 39, f, GJ_HUB_A);
+        red("the lit colour 15 percent darker", 39, f, GJ_HUB_C);
+    }
+    /* row 40: stray pixels */
+    {
+        static const uint8_t magenta[4] = {250, 0, 250, 255};
+        memcpy(g_bad, g_frames[4], FRAME_BYTES);
+        for (uint32_t i = 0; i < 20; i++)
+            memcpy(g_bad + (8 + 3 * i) * GEARS_ROW_BYTES + 60 * 4, magenta, 4); /* a column in the open */
+        red("20 stray pixels", 40, judge(4, g_bad, GEARS_ROW_BYTES, &v), GJ_STRAY);
+        memcpy(g_bad, g_frames[4], FRAME_BYTES);
+        for (uint32_t i = 0; i < 12; i++)
+            memcpy(g_bad + (8 + 3 * i) * GEARS_ROW_BYTES + 60 * 4, magenta, 4);
+        check(judge(4, g_bad, GEARS_ROW_BYTES, &v) == 0, 40, "12 stray pixels are inside the tolerance (16)");
+    }
+    /* row 41: scale and position */
+    {
+        struct mk o = k_right;
+        o.geom_scale = 1.03;
+        make_frame(s, 1, &o, g_bad, GEARS_ROW_BYTES);
+        red("the scene 3 percent larger", 41, judge(1, g_bad, GEARS_ROW_BYTES, &v), GJ_COVER_B);
+        memset(g_bad, 0, FRAME_BYTES);
+        for (uint32_t y = 0; y < GEARS_H; y++)
+            for (uint32_t x = 0; x < GEARS_W; x++)
+                memcpy(g_bad + y * GEARS_ROW_BYTES + x * 4,
+                       x >= 4 ? g_frames[1] + y * GEARS_ROW_BYTES + (x - 4) * 4 : s->cls[GC_BG], 4);
+        red("the frame shifted 4 pixels right", 41, judge(1, g_bad, GEARS_ROW_BYTES, &v), -1);
+    }
+    /* row 42: the mapping */
+    {
+        static uint8_t padded[1280 * GEARS_H];
+        check(gears_judge_frame(s, 0, NULL, GEARS_ROW_BYTES, &v) == GEARS_NO_DATA, 42, "no data: GEARS_NO_DATA");
+        check(gears_judge_frame(s, 0, g_frames[0], GEARS_ROW_BYTES - 4, &v) == GEARS_BAD_PITCH &&
+                  gears_judge_frame(s, 0, g_frames[0], GEARS_PITCH_MAX + 4, &v) == GEARS_BAD_PITCH,
+              42, "a pitch below 1024 or above 65536: GEARS_BAD_PITCH");
+        memset(padded, 0x77, sizeof padded);
+        for (uint32_t y = 0; y < GEARS_H; y++)
+            memcpy(padded + y * 1280u, g_frames[0] + y * GEARS_ROW_BYTES, GEARS_ROW_BYTES);
+        check(judge(0, padded, 1280, &v) == 0, 42, "a padded pitch (1280) is read row by row and passes");
+        check(gears_frame_differ(s, padded, 1280, g_frames[0], GEARS_ROW_BYTES) == 0, 42,
+              "frame_differ reads each frame at its own pitch");
+    }
+    /* row 27: a frame of only the clear colour is nothing-drawn */
+    {
+        struct mk o = k_right;
+        o.skip[0] = o.skip[1] = o.skip[2] = 1;
+        make_frame(s, 0, &o, g_bad, GEARS_ROW_BYTES);
+        uint32_t f = judge(0, g_bad, GEARS_ROW_BYTES, &v);
+        check(f != 0 && f != 0xFFFFFFFFu && streq(gears_judge_cause(&v), "nothing-drawn"), 27,
+              "red: no gear drawn: the judge fails it and the cause is nothing-drawn");
+    }
+}
+
 /* ------------------------------------------------------------ main */
 
 int
@@ -1156,6 +1538,7 @@ main(int argc, char **argv)
     row32_math();
     rows22_27_shaders(argc > 1 ? argv[1] : NULL);
     rows28_31_scene();
+    rows33_42_judge();
     printf("gears core: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }
