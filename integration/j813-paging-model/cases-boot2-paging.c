@@ -877,6 +877,34 @@ static void b2_c2_cases(void)
     }
 }
 
+/* M3 (abort): B's leaf twin (X at entry 0) receives a level-1 UPDATE: the
+ * prepare zeroes the found twin (a change of level), then the table entry
+ * is refused (a zero-flagged pointer, 182), the transaction aborts, and the one exit
+ * prepares again. */
+static void b2_m3_abort_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4];
+    LONG zeroed;
+    unsigned f;
+
+    begin("A", "b2_m3_abort_zeroed_twin_flushes");
+    t = b2_leaf_x(x, s);
+    zeroed = A.PagingTwinReuseZeroedLevel;
+    f = model.g17_flush_notes;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, UINT64_C(0x3d400000));
+    u_ptes[0].Zero = 1;                               /* refused (182) after the prepare */
+    s[3] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && A.PagingTwinReuseZeroedLevel == zeroed + 1 &&
+              model.g17_flush_notes > f && A.PagingChangeFlushes >= 1,
+          "a found twin zeroed in prepare is a change even when the UPDATE then aborts: it ends with the "
+          "invalidate before the request returns (0x%08x, leaf 0x%llx, zeroed %ld -> %ld, flushes %u -> %u)", s[3],
+          t ? (unsigned long long)twin_get(t, 0) : 0ull, (long)zeroed, (long)A.PagingTwinReuseZeroedLevel, f,
+          model.g17_flush_notes);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -897,4 +925,5 @@ static void cases_boot2_paging(void)
     b2_k5_cases();
     b2_m4_dir_copy_cases();
     b2_c2_cases();
+    b2_m3_abort_cases();
 }
