@@ -615,20 +615,22 @@ static void test_g17_local_placement(void)
               agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK,
           "Option A: shareable GDI/CDD/DWM surface placed in G17 local segment");
     check(p.preferred_segment == AGXW_SEGMENT_LOCAL &&
-              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.supported_segment_set ==
+                  (AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET) &&
               p.native_local == 1u && p.cached == 0u &&
               p.sparse_shadow == 1u && p.require_direct_aperture == 1u &&
               p.cpu_visible == 1u &&
               p.flags == (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_WRITEBACK |
                           AGXW_ALLOC_PITCH_ALIGN128),
-          "Option A: shareable GDI/CDD surface is LOCAL-only, WC (S8), flags kept");
+          "Option A: shareable UMD surface prefers LOCAL with LOCAL|APERTURE, WC (S8), flags kept");
 
     /* Shareable WC Vulkan/Triton swapchain surface -> Local Segment 2, WC. */
     allocation = make_allocation(AGXW_WDDM_LARGE_PAGE_SIZE * 4u, AGXW_ALLOC_SHAREABLE);
     check(plan(NULL, 0, 1, &allocation, &p) == AGXW_MEMORY_OK &&
               agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
               p.preferred_segment == AGXW_SEGMENT_LOCAL &&
-              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.supported_segment_set ==
+                  (AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET) &&
               p.native_local == 1u && p.cached == 0u &&
               p.require_direct_aperture == 1u,
           "Option A: shareable Vulkan/Triton surface placed in G17 local segment");
@@ -639,7 +641,8 @@ static void test_g17_local_placement(void)
     check(plan(&resource, sizeof(resource), 1, &allocation, &p) == AGXW_MEMORY_OK &&
               agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
               p.preferred_segment == AGXW_SEGMENT_LOCAL &&
-              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.supported_segment_set ==
+                  (AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET) &&
               p.native_local == 1u && p.cached == 0u && p.cpu_visible == 0u,
           "Option A: GPU-only shareable surface placed in G17 local segment");
 
@@ -648,7 +651,8 @@ static void test_g17_local_placement(void)
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
               agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
               p.preferred_segment == AGXW_SEGMENT_LOCAL &&
-              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.supported_segment_set ==
+                  (AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET) &&
               p.native_local == 1u && p.cached == 0u &&
               p.require_direct_aperture == 0u,
           "Option A: private WC BO placed in G17 local segment (S11 eliminated)");
@@ -657,7 +661,8 @@ static void test_g17_local_placement(void)
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
               agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
               p.preferred_segment == AGXW_SEGMENT_LOCAL &&
-              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.supported_segment_set ==
+                  (AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET) &&
               p.native_local == 1u && p.cached == 0u,
           "Option A: bare WC BO placed in G17 local segment");
 
@@ -669,7 +674,8 @@ static void test_g17_local_placement(void)
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
               agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
               p.preferred_segment == AGXW_SEGMENT_LOCAL &&
-              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.supported_segment_set ==
+                  (AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET) &&
               p.native_local == 1u && p.cached == 0u &&
               p.sparse_shadow == 1u && p.require_direct_aperture == 0u,
           "S8/S11: private explicit WB BO placed in Local Segment 2 (WC)");

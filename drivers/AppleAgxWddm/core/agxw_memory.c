@@ -316,18 +316,19 @@ int agxw_allocation_plan_g17_local(struct agxw_allocation_plan *plan)
         plan->adopt_content != 0u) {
         return AGXW_MEMORY_UNSUPPORTED;
     }
-    /* Option A (S1, S2, S8, S11; Boot 189): place ALL non-primary GPU-visible
-     * allocations (shareable GDI/CDD/DWM surfaces, swapchains, AND private BOs
+    /* Option A (S1, S2, S8, S11; Boots 189/192): place non-primary UMD GPU-
+     * visible allocations (Triton shared surfaces, swapchains, and private BOs
      * including explicit WRITEBACK staging/upload BOs) in physically contiguous
-     * Local Segment 2 with WC-only CPU mappings (plan->cached = 0). Leaving
-     * private WB BOs in Aperture Segment 1 caused 341 SHADOW_LEASEs under DWM
-     * on Boot 189, which blocks all G17 submits under S11. Preserve plan->flags
-     * so AgxwStandardShadow retains its surface identity while plan->cached = 0
-     * enforces WC at every mapping site (S8) and WDDM's non-cached local Lock
-     * contract. */
+     * Local Segment 2 with WC-only CPU mappings (plan->cached = 0), while
+     * matching G14's proven dual-segment contract (PreferredSegment = LOCAL,
+     * SupportedWriteSegmentSet = LOCAL | APERTURE, EvictionSegmentSet =
+     * APERTURE). Kernel standard CDD allocations (SHADOWSURFACE/STAGINGSURFACE/
+     * GDISURFACE) stay on Aperture Segment 1 so CDD kernel locks never hit
+     * dxgmms2+0x6e7b8. */
     plan->sparse_shadow = 1u;
     plan->preferred_segment = AGXW_SEGMENT_LOCAL;
-    plan->supported_segment_set = AGXW_LOCAL_SEGMENT_SET;
+    plan->supported_segment_set =
+        AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET;
     plan->native_local = 1u;
     plan->cached = 0u;
     plan->require_direct_aperture = plan->shareable != 0u ? 1u : 0u;

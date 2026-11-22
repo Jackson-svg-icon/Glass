@@ -16744,19 +16744,35 @@ static NTSTATUS AgxwCreateAllocationImpl(
     }
     if ((AgxwUsesG17Backend(adapter) || adapter->G17PrimaryWriteContract) &&
         !(adapter->G17PrimaryWriteContract && adapter->G17PrimaryPool != NULL &&
-          (AgxwG17PrimaryPlanValid(&plan) || AgxwG17StandardPrimaryPlanValid(&plan))) &&
-        (AgxwG17LocalPoolReady(adapter)
-             ? agxw_allocation_plan_g17_local(&plan)
-             : agxw_allocation_plan_restrict_aperture(&plan)) != AGXW_MEMORY_OK) {
-        /* Render-only / Option A: shareable and private allocations are placed
-         * in Local Segment 2 (when 17-resource pool is ready) or aperture (16-
-         * resource legacy); primary, scanout and adopted-storage shapes remain
-         * on the primary pool / outside this branch (S9). */
-        AgxwG17RenderJournal(
-            adapter, AGXW_G17_DDI_CREATE_ALLOCATION,
-            AGXW_G17_REASON_PLAN_REFUSED, STATUS_GRAPHICS_DRIVER_MISMATCH,
-            0u, (ULONGLONG)plan.flags | (plan.allocation_size << 32));
-        return STATUS_GRAPHICS_DRIVER_MISMATCH;
+          (AgxwG17PrimaryPlanValid(&plan) || AgxwG17StandardPrimaryPlanValid(&plan)))) {
+        /* Boots 189/192: kernel standard CDD allocations (SHADOWSURFACE /
+         * STAGINGSURFACE / GDISURFACE from AgxwGetStandardAllocationDriverData,
+         * which uniquely tag align_log2 == AGXW_PAGE_BITS with reserved != 0
+         * and SHAREABLE) MUST stay on Aperture Segment 1 (Cached=1,
+         * AccessedPhysically=1, matching Boot 187 and G14 0.1.851). Moving
+         * CDD's kernel-locked SHADOWSURFACE into Local Segment 2 caused
+         * dxgmms2.sys+0x6e7b8 0x7E (0xC0000005) even with UMD disabled. All
+         * Triton UMD shared surfaces (align_log2 == 16) and private BOs prefer
+         * Local Segment 2 via agxw_allocation_plan_g17_local. */
+        BOOLEAN g17_standard_kernel_alloc =
+            private_data->align_log2 == AGXW_PAGE_BITS &&
+            private_data->reserved != 0u &&
+            (private_data->flags & AGXW_ALLOC_SHAREABLE) != 0u;
+
+        if (((AgxwG17LocalPoolReady(adapter) && !g17_standard_kernel_alloc)
+                 ? agxw_allocation_plan_g17_local(&plan)
+                 : agxw_allocation_plan_restrict_aperture(&plan)) != AGXW_MEMORY_OK) {
+            /* Render-only / Option A: UMD shareable and private allocations
+             * prefer Local Segment 2 (when 17-resource pool is ready) or
+             * aperture (16-resource legacy / kernel standard CDD surfaces);
+             * primary, scanout and adopted-storage shapes remain on the primary
+             * pool / outside this branch (S9). */
+            AgxwG17RenderJournal(
+                adapter, AGXW_G17_DDI_CREATE_ALLOCATION,
+                AGXW_G17_REASON_PLAN_REFUSED, STATUS_GRAPHICS_DRIVER_MISMATCH,
+                0u, (ULONGLONG)plan.flags | (plan.allocation_size << 32));
+            return STATUS_GRAPHICS_DRIVER_MISMATCH;
+        }
     }
     if (adapter->G17PrimaryWriteContract && AgxwG17StandardPrimaryPlanValid(&plan)) {
         uint32_t width, height, format;
@@ -16969,15 +16985,13 @@ static NTSTATUS AgxwCreateAllocationImpl(
     info->MmuSet = plan.supported_segment_set;
     info->SupportedWriteSegmentSet = plan.supported_segment_set;
 
-    /* Stage 5 / Option A (SHARED-SURFACES.md §2): BuildPagingBuffer implements
-     * TRANSFER/FILL/DISCARD_CONTENT/NOTIFY_RESIDENCY. Aperture-only and G14
-     * dual-segment allocations keep EvictionSegmentSet = Aperture; G17 Option A
-     * Local-Segment-only allocations (SupportedWriteSegmentSet = LOCAL only)
-     * evict directly to system memory (EvictionSegmentSet = 0) so VidMm never
-     * references Aperture Segment 1 outside SupportedWriteSegmentSet. */
+    /* Stage 5 / Option A: BuildPagingBuffer implements
+     * TRANSFER/FILL/DISCARD_CONTENT/NOTIFY_RESIDENCY. Both aperture-only and
+     * dual-segment (LOCAL|APERTURE) allocations include Aperture Segment 1 in
+     * SupportedWriteSegmentSet and use EvictionSegmentSet = Aperture, matching
+     * G14 0.1.851's hardware-proven VidMm contract. */
     info->EvictionSegmentSet = 0;
-    if (!plan.primary &&
-        !(AgxwG17LocalPoolReady(adapter) && plan.native_local != 0u))
+    if (!plan.primary)
         info->EvictionSegmentSet = 1u << (AGXW_SEGMENT_APERTURE - 1u);
     info->PhysicalAdapterIndex = 0;
     info->FlagsWddm2.Value = 0;
