@@ -2138,9 +2138,9 @@ static VOID AgxwPageTableRebuildNoteLocked(
  * (the initial-table leaf names a child twin as data). Each process whose
  * twin named it is marked (rule B detail 40: its hierarchy has a hole VidMm
  * does not know about), the entries counted (PagingReclaimNamesInvalidated),
- * and the change ended with the invalidate (a walked owner is case A). Twins
- * whose frame summary cannot name it are skipped. Nothing can fail.
- * DeviceLock held. */
+ * and the change ended with the invalidate (a walked owner is case A). Only a
+ * leaf twin whose frame summary cannot name it is skipped; every other twin
+ * is scanned whole. Nothing can fail. DeviceLock held. */
 static VOID AgxwReclaimedTwinUnnameLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Reclaimed)
 {
     const uint64_t frame =
@@ -2156,8 +2156,16 @@ static VOID AgxwReclaimedTwinUnnameLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABL
         ULONG named = 0u;
         ULONG entry;
 
+        /* The coordinator's ruling on merge 9: the summary is used only for
+         * a twin known to be a leaf (level 0 with a leaf unit), where every
+         * store that can name a twin frame records it. Any other twin (a
+         * directory, a root, a level never recorded or mixed) is scanned
+         * whole: a pointer the device-VM mapper or COPY wrote there may be
+         * missing from it, and a reclaim is rare. */
         if (!shadow->InUse || shadow == Reclaimed || shadow->HardwareCpuAddress == NULL ||
-            (shadow->LeafSummaryValid && (shadow->LeafFrameBloom & bloom) == 0u))
+            (shadow->LeafSummaryValid && shadow->TableLevel == 0u &&
+             (shadow->TableUnit == 1u || shadow->TableUnit == 2u) &&
+             (shadow->LeafFrameBloom & bloom) == 0u))
             continue;
         entries = (volatile LONG64 *)shadow->HardwareCpuAddress;
         for (entry = 0u; entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
