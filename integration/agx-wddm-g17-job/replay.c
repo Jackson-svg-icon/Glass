@@ -3607,6 +3607,114 @@ int main(int argc, char **argv)
         free(img);
         jm.running = 0;
     }
+#ifdef AGXW_G17_JOB_REBIND_ALLOW_ALIASED
+    {
+        /* Item 50: per-submit alternating multi-VM hand-off (A -> B -> A -> B)
+         * via agxw_g17_job_handoff (NO_SCRUB | ALLOW_ALIASED). Retract old VM
+         * before switching, reuse already-aliased pool mappings on return to A
+         * and B without duplicating mappings or scrubbing firmware rings (H1-H6). */
+        struct jknobs k50 = {.split = 1};
+        struct agxw_g17_uapi_cmd_render cmd;
+        struct agxw_g17_job_vm vma, vmb;
+        uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0, tag = 0;
+        uint8_t *img = malloc(AGXW_G17_TRIANGLE_BYTES);
+        int r;
+        triangle_uapi(&cmd);
+        job_ops.split_delay_us = 1000;
+        check(start(&k50, NULL) == 0 && boot->running && device_vm(&a0, &a1, 0, 0) == 0 &&
+                  device_vm_on(&dev_mapper_b, &b0, &b1, 0, 0) == 0 && img,
+              "item50-handoff: startup reached RUNNING; client pages mapped in VM A and VM B");
+        vma.mapper = &dev_mapper, vma.context = X_CTX, vma.ttb0 = a0, vma.ttb1 = a1;
+        vmb.mapper = &dev_mapper_b, vmb.context = X_CTX, vmb.ttb0 = b0, vmb.ttb1 = b1;
+        r = agxw_g17_job_open(job, boot, &job_ops, jm.gfx, &vma, &cmd, sizeof(cmd));
+        if (r == 0)
+            r = agxw_g17_boot_publish_context(boot, X_CTX, a0, a1);
+        if (r == 0)
+            r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0x501, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x501 && job->generation == 1 &&
+                  vm_read(a0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
+                  !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES) && m.violations == 0,
+              "item50-handoff: VM A retires generation 1 (got %d)", r);
+        /* Switch A -> B: retract A, handoff without scrub, publish B, render gen 2. */
+        r = agxw_g17_boot_redirect_context(boot, X_CTX, a1, a1);
+        if (r == 0)
+            r = agxw_g17_job_handoff(job, &vmb);
+        if (r == 0)
+            r = agxw_g17_boot_replace_context(boot, X_CTX, b0, b1);
+        check(r == 0 && job->vm == &dev_mapper_b && job->handoffs == 1 && job->scrubs == 0 &&
+                  same_objects(a0, b0) && objects_reachable() && m.violations == 0,
+              "item50-handoff: A -> B handoff succeeded without scrub, objects aliased (got %d)", r);
+        r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0x502, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x502 && job->generation == 2 &&
+                  vm_read(b0, X_PIXELS, img, AGXW_G17_TRIANGLE_BYTES) == 0 &&
+                  !memcmp(img, jm.pixels, AGXW_G17_TRIANGLE_BYTES) && m.violations == 0,
+              "item50-handoff: VM B retires generation 2 (got %d)", r);
+        /* Switch B -> A (return to already-aliased VM A): accept identical pages, no scrub. */
+        r = agxw_g17_boot_redirect_context(boot, X_CTX, a1, a1);
+        if (r == 0)
+            r = agxw_g17_job_handoff(job, &vma);
+        if (r == 0)
+            r = agxw_g17_boot_replace_context(boot, X_CTX, a0, a1);
+        check(r == 0 && job->vm == &dev_mapper && job->handoffs == 2 && job->scrubs == 0 &&
+                  same_objects(a0, b0) && objects_reachable() && m.violations == 0,
+              "item50-handoff: B -> A return handoff accepted already-aliased pools without scrub (got %d)", r);
+        jm.no_refill = 1;
+        r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0x503, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x503 && job->generation == 3 &&
+                  m.violations == 0,
+              "item50-handoff: VM A retires generation 3 after return handoff (got %d)", r);
+        /* Switch A -> B again (return to already-aliased VM B). */
+        r = agxw_g17_boot_redirect_context(boot, X_CTX, a1, a1);
+        if (r == 0)
+            r = agxw_g17_job_handoff(job, &vmb);
+        if (r == 0)
+            r = agxw_g17_boot_replace_context(boot, X_CTX, b0, b1);
+        check(r == 0 && job->vm == &dev_mapper_b && job->handoffs == 3 && job->scrubs == 0 &&
+                  same_objects(a0, b0) && objects_reachable() && m.violations == 0,
+              "item50-handoff: A -> B second return handoff accepted already-aliased pools (got %d)", r);
+        r = agxw_g17_job_submit(job, &cmd, sizeof(cmd), 0x504, NULL);
+        if (r == 0)
+            while ((r = agxw_g17_job_service(job, &tag)) == AGXW_G17_JOB_SERVICE_PENDING)
+                agxw_g17_boot_sleep(boot, 1000);
+        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x504 && job->generation == 4 &&
+                  !job->faulted && !boot->faulted && m.violations == 0,
+              "item50-handoff: VM B retires generation 4 across alternating A->B->A->B handoffs (got %d)", r);
+        /* Corrupting one aliased pool page in VM A must cause handoff to fail MAPPING. */
+        {
+            uint64_t pa_a = 0, pte_a = 0;
+            uint64_t saved_pte = 0;
+            uint8_t *l2_cpu = NULL;
+            uint64_t root_pa = a0 & PA_MASK;
+            uint64_t e1 = ld64(pa_cpu(root_pa), ((X_USC_DIR >> 36) & 63u) * 8u);
+            uint64_t e2 = ld64(pa_cpu(e1 & PA_MASK), ((X_USC_DIR >> 25) & 2047u) * 8u);
+            l2_cpu = pa_cpu(e2 & PA_MASK);
+            saved_pte = ld64(l2_cpu, ((X_USC_DIR >> 14) & 2047u) * 8u);
+            check(walk(root_pa, X_USC_DIR, &pa_a, &pte_a) == 0 && pte_a == saved_pte,
+                  "item50-handoff: located VM A USC_DIR leaf PTE for conflict test");
+            /* Point VM A's USC_DIR page at a different physical page. */
+            st64(l2_cpu, ((X_USC_DIR >> 14) & 2047u) * 8u, saved_pte ^ UINT64_C(0x4000));
+            r = agxw_g17_boot_redirect_context(boot, X_CTX, a1, a1);
+            if (r == 0)
+                r = agxw_g17_job_handoff(job, &vma);
+            check(r == AGXW_G17_JOB_ERR_MAPPING && job->vm == &dev_mapper_b && job->handoffs == 3,
+                  "item50-handoff: handoff refuses VM A when an aliased pool page points elsewhere (got %d)", r);
+            st64(l2_cpu, ((X_USC_DIR >> 14) & 2047u) * 8u, saved_pte);
+        }
+        jm.no_refill = 0;
+        job_ops.split_delay_us = 0;
+        free(img);
+        jm.running = 0;
+    }
+#endif /* AGXW_G17_JOB_REBIND_ALLOW_ALIASED */
     {
         /* Items 51, 71; 0.19.21.0 (FAILURE-MODES-g17-compute.md O, F128): the
          * 64 records are a ring shared by every device that holds the boot's

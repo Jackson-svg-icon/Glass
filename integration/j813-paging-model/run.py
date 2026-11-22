@@ -113,7 +113,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       # Part 8: the SetRoot helper.
                       'AgxwRootTwinInvalidateFromLocked',
                       # Part 8, point 2(b): DestroyAllocation's purge.
-                      'AgxwApertureUnmapDestroyedAllocationLocked', 'AgxwApertureNoteDestroyedAllocationLocked']
+                      'AgxwApertureUnmapDestroyedAllocationLocked', 'AgxwApertureNoteDestroyedAllocationLocked',
+                      # Item 50 / C2 round 4 (N-1, N-3): reachability and active table twin checks.
+                      'AgxwShadowReachableFromRootLocked', 'AgxwPageIsActiveTableTwinCanonicalLocked']
 # The real code taken from km/AppleAgxWddmProcess.c: SetRootPageTable and the process mark.
 PROCESS_FUNCTIONS = [
     'AgxwProcessLock', 'AgxwProcessUnlock', 'AgxwProcessFindLocked', 'AgxwProcessAdapterReady',
@@ -204,7 +206,8 @@ FENCE_HEADER_DEFINES = ['AGXW_SUBMIT_LATENCY_SLOTS', 'AGXW_REFUSED_FENCE_SLOTS',
                         'AGXW_REFUSED_FENCE_JOURNAL_REPEATED', 'AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW',
                         'AGXW_REFUSED_FENCE_JOURNAL_FIRST', 'AGXW_REFUSED_FENCE_JOURNAL_SILENCED',
                         'AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER',
-                        'AGXW_J813_FD_SITE_VALIDATE', 'AGXW_J813_FD_SITE_DISPATCH']
+                        'AGXW_J813_FD_SITE_VALIDATE', 'AGXW_J813_FD_SITE_DISPATCH',
+                        'AGXW_G17_SET_ROOT_NOT_READY', 'AGXW_G17_SET_ROOT_SLOT_TAKEN']
 # The seventh program (setroot, REFUSALS-FATAL bug 4): the paging program's code with the real G17 backend of
 # km/AppleAgxWddmG17Render.c, these functions copied by name when the tree has them (the last is bug 4's fix);
 # model.c's stand-ins of them are renamed away for this program only.
@@ -308,8 +311,8 @@ LOST_FUNCTIONS = ['AgxwG17rState', 'AgxwG17rSyncOutstanding', 'AgxwG17rDropOutst
                   'AgxwG17RenderNoteDroppedLocked', 'AgxwG17rServiceSlotLocked', 'AgxwG17rStallLocked',
                   'AgxwG17rTakeTimeoutLocked', 'AgxwG17rServiceLocked', 'AgxwG17rNotifyHeads', 'AgxwG17rNotify',
                   'AgxwG17RenderService', 'AgxwG17RenderTimeout',
-                  # M3's call (c): the VM slot allocator, the hand-off, the flush writer (the counts).
-                  'AgxwG17rFindHandOffLocked', 'AgxwG17rVmCreate', 'AgxwG17rWriteSetRootCounts',
+                  # M3's call (c): the VM slot allocator, the flush writer (the counts).
+                  'AgxwG17rVmCreate', 'AgxwG17rWriteSetRootCounts',
                   'AgxwG17RenderFlushJournal',
                   # Item 17: the binds-dropped refusal, whose count the flush writes; items 17 and 18: the
                   # journal's writer itself.
@@ -319,7 +322,13 @@ LOST_FUNCTIONS = ['AgxwG17rState', 'AgxwG17rSyncOutstanding', 'AgxwG17rDropOutst
                   'AgxwG17rSchedulePersist']
 # Each rule's own (absent before it: the cases FAIL, against fence-cases-boot2.c's stand-in when it needs one).
 LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'AgxwG17RenderProcessWalkedLocked',
-                           'AgxwG17RenderProcessInflightLocked', 'AgxwG17rWriteBoot2Counts', 'AgxwG17rChurnCount']
+                           'AgxwG17RenderProcessInflightLocked', 'AgxwG17rWriteBoot2Counts', 'AgxwG17rChurnCount',
+                           'AgxwG17rFindHandOffLocked',
+                           'AgxwG17rRetractActiveLocked', 'AgxwG17rPublishActiveLocked',
+                           'AgxwG17rParkSharedJobLocked', 'AgxwG17rHandOffToVmLocked',
+                           'AgxwG17rDrainPendingLocked', 'AgxwG17rServiceActiveLocked',
+                           'AgxwG17RenderSetRootLocked', 'AgxwG17RenderProcessPublishedLocked',
+                           'AgxwG17RenderFlushAsidLocked']
 LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_G17R_STATE']
 
 

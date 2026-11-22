@@ -936,7 +936,7 @@ static int run_case(const struct knobs *k, int *status_out, FILE *transcript)
 {
     struct agxw_g17_boot_ops ops = {NULL,     mmio_read32, mmio_write32, mmio_read64,
                                     mmio_write64, sleep_us, stall_us,     counter,
-                                    barrier,  tlbi_all,    alloc_dma};
+                                    barrier,  tlbi_all,    alloc_dma,    NULL};
     struct agxw_g17_boot_config cfg;
     struct agxw_kernel_uat_page lower;
     uint8_t *cpu;
@@ -1370,7 +1370,7 @@ int main(int argc, char **argv)
     check(agxw_g17_boot_run(boot, &(struct agxw_g17_boot_ops){&m, mmio_read32, mmio_write32,
                                                                 mmio_read64, mmio_write64,
                                                                 sleep_us, sleep_us, counter,
-                                                                barrier, tlbi_all, alloc_dma},
+                                                                barrier, tlbi_all, alloc_dma, NULL},
                             &(struct agxw_g17_boot_config){0}) == AGXW_G17_BOOT_ERR_STATE,
           "second start in the same boot is refused");
     snprintf(path, sizeof(path), "%s/trace.bin", argv[1]);

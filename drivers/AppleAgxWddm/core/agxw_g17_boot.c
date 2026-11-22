@@ -209,6 +209,15 @@ static void hw_tlbi(struct agxw_g17_boot *b)
     if (!hw_off(b))
         b->ops.tlbi_all(b->ops.context);
 }
+static void hw_tlbi_asid(struct agxw_g17_boot *b, uint32_t asid)
+{
+    if (hw_off(b))
+        return;
+    if (b->ops.tlbi_asid != NULL)
+        b->ops.tlbi_asid(b->ops.context, asid);
+    else
+        b->ops.tlbi_all(b->ops.context);
+}
 
 static uint32_t sgx_read(struct agxw_g17_boot *b, uint32_t off)
 {
@@ -1529,6 +1538,12 @@ void agxw_g17_boot_invalidate(struct agxw_g17_boot *b)
         hw_tlbi(b);
 }
 
+void agxw_g17_boot_invalidate_asid(struct agxw_g17_boot *b, uint32_t asid)
+{
+    if (b)
+        hw_tlbi_asid(b, asid);
+}
+
 int agxw_g17_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_t ttb0,
                                   uint64_t ttb1)
 {
@@ -1551,7 +1566,7 @@ int agxw_g17_boot_publish_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
     st64(ttbs, (size_t)ctx * 16u + 8u, ttb1);
     barrier(b);
     handoff_unlock(b, handoff);
-    hw_tlbi(b);
+    hw_tlbi_asid(b, ctx);
     return 0;
 }
 
@@ -1577,7 +1592,7 @@ int agxw_g17_boot_replace_context(struct agxw_g17_boot *b, uint32_t ctx, uint64_
     st64(ttbs, (size_t)ctx * 16u + 8u, ttb1);
     barrier(b);
     handoff_unlock(b, handoff);
-    hw_tlbi(b);
+    hw_tlbi_asid(b, ctx);
     return 0;
 }
 
@@ -1604,7 +1619,7 @@ int agxw_g17_boot_redirect_context(struct agxw_g17_boot *b, uint32_t ctx, uint64
     b->ops.barrier(b->ops.context);
     st64(ttbs, (size_t)ctx * 16u + 8u, ttb1);
     b->ops.barrier(b->ops.context);
-    hw_tlbi(b);
+    hw_tlbi_asid(b, ctx);
     return 0;
 }
 

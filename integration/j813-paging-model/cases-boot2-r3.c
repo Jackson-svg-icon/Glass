@@ -424,19 +424,21 @@ static void r3_m1_idle(void)
     marks = process_marks(&d);
     CHECK(all_success(s, 5) && lt != NULL && dt != NULL &&
               table_entry_names(d3, (uint64_t)lt->HardwarePhysicalAddress.QuadPart) && twin_get(dt, 3) == 0u &&
-              A.PagingTwinReuseZeroedLevel == zl + 1 && model.g17_flush_notes > f && marks >= 1 && !model.gpu_off,
-          "M-1, B walked and idle: a found twin zeroed for a change of level (segment-0 path) ends with the "
-          "invalidate, the walked owner marked (D[3] 0x%llx -> 0x%llx, zeroed-level %ld -> %ld, flushes %u -> %u, "
-          "B marks %ld, off %d)", (unsigned long long)d3, dt ? (unsigned long long)twin_get(dt, 3) : 0ull, (long)zl,
-          (long)A.PagingTwinReuseZeroedLevel, f, model.g17_flush_notes, (long)marks, (int)model.gpu_off);
+              A.PagingTwinReuseZeroedLevel == zl + 1 && model.g17_flush_notes > f &&
+              A.PagingWalkedChanges >= 1 && marks == 0 && !model.gpu_off,
+          "M-1, B walked and idle (R3 lifted): a found twin zeroed for a change of level (segment-0 path) ends with "
+          "the ASID invalidate and walked-change count without marking B (D[3] 0x%llx -> 0x%llx, zeroed-level %ld -> "
+          "%ld, flushes %u -> %u, walked %ld, B marks %ld, off %d)", (unsigned long long)d3,
+          dt ? (unsigned long long)twin_get(dt, 3) : 0ull, (long)zl, (long)A.PagingTwinReuseZeroedLevel, f,
+          model.g17_flush_notes, (long)A.PagingWalkedChanges, (long)marks, (int)model.gpu_off);
 }
 
 /* The reader's original setup of reader_m3_level_zero_counts_as_change (kept
  * as its own case, the coordinator's ruling of 21 November): B walked with a
  * job that never retires. The UPDATE waits to the bound, the GPU off is taken
  * and confirmed, then the level change is counted and ends the change
- * (PagingChangeFlushes 0 -> 1), B is marked, no invalidate is issued after the
- * off, and the request succeeds. */
+ * (PagingChangeFlushes 0 -> 1), no invalidate is issued after the off, and
+ * the request succeeds. */
 static void r3_m1_inflight_off(void)
 {
     HANDLE x = (HANDLE)0x1401;
@@ -472,15 +474,16 @@ static void r3_m1_inflight_off(void)
     CHECK(all_success(s, 5) && lt != NULL && dt != NULL &&
               table_entry_names(d3, (uint64_t)lt->HardwarePhysicalAddress.QuadPart) && twin_get(dt, 3) == 0u &&
               A.PagingWalkedWaits == 1 && A.PagingWalkedWaitOffs == 1 && model.gpu_off && A.G17GpuOff != 0 &&
-              A.PagingTwinReuseZeroedLevel == zl + 1 && A.PagingChangeFlushes == cf + 1 && marks >= 1 &&
-              model.g17_flush_notes == f && model.after_off == 0u,
+              A.PagingTwinReuseZeroedLevel == zl + 1 && A.PagingChangeFlushes == cf + 1 &&
+              A.PagingWalkedChanges >= 1 && marks == 0 && model.g17_flush_notes == f && model.after_off == 0u,
           "M-1, B walked with a job that never retires: the UPDATE waits to the bound, the GPU off is taken and "
-          "confirmed, the level change is counted and ends the change, B is marked, no invalidate after the off, "
-          "success (0x%08x, D[3] 0x%llx -> 0x%llx, waits %ld, wait offs %ld, off %d, zeroed-level %ld -> %ld, "
-          "change flushes %ld -> %ld, B marks %ld, invalidates %u -> %u, after the off %u)", s[4],
+          "confirmed, the level change is counted and ends the change, no invalidate after the off, success "
+          "(0x%08x, D[3] 0x%llx -> 0x%llx, waits %ld, wait offs %ld, off %d, zeroed-level %ld -> %ld, change "
+          "flushes %ld -> %ld, walked %ld, B marks %ld, invalidates %u -> %u, after the off %u)", s[4],
           (unsigned long long)d3, dt ? (unsigned long long)twin_get(dt, 3) : 0ull, (long)A.PagingWalkedWaits,
           (long)A.PagingWalkedWaitOffs, (int)model.gpu_off, (long)zl, (long)A.PagingTwinReuseZeroedLevel,
-          (long)cf, (long)A.PagingChangeFlushes, (long)marks, f, model.g17_flush_notes, model.after_off);
+          (long)cf, (long)A.PagingChangeFlushes, (long)A.PagingWalkedChanges, (long)marks, f,
+          model.g17_flush_notes, model.after_off);
 }
 
 /* (a)'s anomaly: another client's twin still names a twin of the process

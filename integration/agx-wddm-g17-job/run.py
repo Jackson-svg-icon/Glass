@@ -411,6 +411,12 @@ def main():
                          "    if (j == NULL || generation == 0u)\n        return NULL;\n"
                          "    g = &j->generations[(generation - 1u) % AGXW_G17_JOB_GENERATIONS];\n"
                          "    return g->generation == generation ? g : NULL;\n}\n")
+            if "agxw_g17_job_handoff(" not in text:
+                # Before Item 50 there was no per-submit handoff entry: stub it
+                # so the replay links against the historical 0.19.13.0 core.
+                text += ("\nint agxw_g17_job_handoff(struct agxw_g17_job *j,\n"
+                         "                         const struct agxw_g17_job_vm *vm)\n{\n"
+                         "    return agxw_g17_job_rebind(j, vm);\n}\n")
             (work / "agxw_g17_job.c").write_text(text)
             sources = [work / "agxw_g17_job.c" if p == job_c else p for p in c_sources]
             built = run(mutant_flags + [HERE / "replay.c"] + sources + ["-o", work / "replay"],

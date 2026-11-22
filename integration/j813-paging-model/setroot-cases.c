@@ -63,13 +63,15 @@ typedef struct _AGXW_CONTEXT {
 
 typedef struct _AGXW_G17R_VM {
     uint32_t Context;   /* TTBAT slot 5..62, 0 = none */
-    BOOLEAN Assigned, Published, Stale, HandOff;
+    BOOLEAN Assigned, Published, Stale, HandOff, Inflight, PoolsAliased;
     HANDLE Process;
     uint64_t EmptyRoot;
     PUCHAR EmptyRootCpu;
     uint64_t Root;
     uint64_t Ttb[2];
     void *Job;
+    void *Mapper;
+    uint32_t ObjectCount;
 } AGXW_G17R_VM;
 
 typedef struct _AGXW_G17R_STATE {
@@ -77,6 +79,9 @@ typedef struct _AGXW_G17R_STATE {
     PAGXW_ADAPTER Adapter;
     BOOLEAN RequireReservation;   /* the job open's reservation check */
     struct agxw_g17_boot *Boot;
+    uint32_t SharedContext;
+    ULONG ActiveSlot, SharedJobOwner;
+    uint64_t ActiveRoot;
     AGXW_G17R_VM Vm[AGXW_VM_CONTEXT_COUNT];
     volatile LONG Lost;
     volatile LONG JournalDirty, JournalUrgent;
@@ -723,6 +728,100 @@ static void s_reserve_va(void)
     }
 }
 
+/* ---- Item 50 H9: SetRoot on shared slot 5 (non-current vs active) ------ */
+static void s_item50_h9(void)
+{
+    NTSTATUS sm;
+    PAGXW_PAGE_TABLE_SHADOW shB, shB2, shA;
+    uint64_t hwA, hwB, hwB2;
+    int fake_mapper = 0, fake_job = 0;
+
+    /* H9a: SetRoot on non-current VM B records B's root without touching
+     * hardware TTBAT[5], which currently holds active VM A. */
+    begin("S", "s9_item50_non_current_set_root_deferred");
+    shB = bind_twin(9, 57000, 0x1000000u, &sm);
+    hwB = (uint64_t)shB->HardwarePhysicalAddress.QuadPart;
+    sr_world(hwB);
+    sr_st.SharedContext = 5u;
+    sr_st.Vm[1].Context = 5u;
+    sr_st.Vm[2].Context = 5u;
+    sr_st.Vm[1].EmptyRoot = SR_EMPTY_A;
+    sr_st.Vm[1].EmptyRootCpu = sr_empty_cpu[1];
+    shA = make_twin(UINT64_C(0x3b100000), &procA, 0xab);
+    hwA = (uint64_t)shA->HardwarePhysicalAddress.QuadPart;
+    procA.RootPhysicalAddress = hwA;
+    procA.RootEntries = SR_OURS;
+    sr_st.Vm[2].Published = TRUE;
+    sr_st.Vm[2].Root = hwA;
+    sr_st.Vm[2].Ttb[0] = SR_TTB(hwA, 5u);
+    sr_st.Vm[2].Ttb[1] = SR_TTB(SR_EMPTY_A, 5u);
+    sr_ttbat[5][0] = sr_st.Vm[2].Ttb[0];
+    sr_ttbat[5][1] = sr_st.Vm[2].Ttb[1];
+    sr_st.ActiveSlot = 2u;
+    sr_st.ActiveRoot = hwA;
+    sr_set_root(1u, AGXW_SEGMENT_APERTURE, (UINT64)57000 * PAGE_SIZE, SR_OURS);
+    CHECK(sm == 0 && A.PagingPoisoned == 0 && sr_st.Vm[1].Published && sr_st.Vm[1].Root == hwB &&
+              sr_st.Vm[1].Ttb[0] == SR_TTB(hwB, 5u) && sr_st.ActiveSlot == 2u &&
+              sr_ttbat[5][0] == SR_TTB(hwA, 5u) && sr_ttbat[5][1] == SR_TTB(SR_EMPTY_A, 5u),
+          "H9: SetRoot on non-current VM B records B's root (0x%llx) and leaves hardware TTBAT[5] on active VM A "
+          "(TTBAT[5] 0x%llx, want A 0x%llx)", (unsigned long long)sr_st.Vm[1].Root,
+          (unsigned long long)sr_ttbat[5][0], (unsigned long long)SR_TTB(hwA, 5u));
+
+    /* H9b: SetRoot on active idle VM B without mapper updates hardware TTBAT[5]. */
+    begin("S", "s10_item50_active_set_root_updates_hw");
+    shB = bind_twin(10, 58000, 0x1100000u, &sm);
+    hwB = (uint64_t)shB->HardwarePhysicalAddress.QuadPart;
+    sr_world(hwB);
+    sr_st.SharedContext = 5u;
+    sr_st.Vm[1].Context = 5u;
+    sr_st.Vm[1].EmptyRoot = SR_EMPTY_B;
+    sr_st.Vm[1].EmptyRootCpu = sr_empty_cpu[0];
+    sr_st.ActiveSlot = 1u;
+    sr_set_root(1u, AGXW_SEGMENT_APERTURE, (UINT64)58000 * PAGE_SIZE, SR_OURS);
+    CHECK(sm == 0 && A.PagingPoisoned == 0 && sr_st.Vm[1].Published && sr_st.ActiveSlot == 1u &&
+              sr_st.ActiveRoot == hwB && sr_ttbat[5][0] == SR_TTB(hwB, 5u) &&
+              sr_ttbat[5][1] == SR_TTB(SR_EMPTY_B, 5u),
+          "H9: SetRoot on active idle VM B (no mapper) publishes straight into hardware TTBAT[5] "
+          "(TTBAT[5] 0x%llx, want B 0x%llx)", (unsigned long long)sr_ttbat[5][0],
+          (unsigned long long)SR_TTB(hwB, 5u));
+
+    /* H9c: SetRoot on active idle VM B WITH bound mapper retracts hardware
+     * TTBAT[5] to EmptyRoot and resets mapper so next submit hand-off rebinds. */
+    begin("S", "s11_item50_active_idle_mapper_retracts");
+    shB = bind_twin(11, 59000, 0x1200000u, &sm);
+    hwB = (uint64_t)shB->HardwarePhysicalAddress.QuadPart;
+    sr_world(hwB);
+    shB2 = make_twin(UINT64_C(0x3b200000), &proc, 0xcd);
+    hwB2 = (uint64_t)shB2->HardwarePhysicalAddress.QuadPart;
+    proc.RootPhysicalAddress = hwB2;
+    sr_st.SharedContext = 5u;
+    sr_st.Vm[1].Context = 5u;
+    sr_st.Vm[1].EmptyRoot = SR_EMPTY_B;
+    sr_st.Vm[1].EmptyRootCpu = sr_empty_cpu[0];
+    sr_st.Vm[1].Published = TRUE;
+    sr_st.Vm[1].Root = hwB;
+    sr_st.Vm[1].Ttb[0] = SR_TTB(hwB, 5u);
+    sr_st.Vm[1].Ttb[1] = SR_TTB(SR_EMPTY_B, 5u);
+    sr_st.Vm[1].Mapper = &fake_mapper;
+    sr_st.Vm[1].Job = &fake_job;
+    sr_st.Vm[1].PoolsAliased = TRUE;
+    sr_st.Vm[1].ObjectCount = 24u;
+    sr_st.ActiveSlot = 1u;
+    sr_st.ActiveRoot = hwB;
+    sr_st.SharedJobOwner = 1u;
+    sr_ttbat[5][0] = sr_st.Vm[1].Ttb[0];
+    sr_ttbat[5][1] = sr_st.Vm[1].Ttb[1];
+    sr_set_root(1u, 0, UINT64_C(0x3b200000), SR_OURS);
+    CHECK(sm == 0 && A.PagingPoisoned == 0 && sr_st.ActiveSlot == 0u && sr_st.ActiveRoot == 0u &&
+              sr_st.SharedJobOwner == 0u && sr_st.Vm[1].Mapper == NULL && !sr_st.Vm[1].PoolsAliased &&
+              sr_st.Vm[1].Job == NULL && sr_st.Vm[1].Root == hwB2 &&
+              sr_ttbat[5][0] == SR_TTB(SR_EMPTY_B, 5u) && sr_ttbat[5][1] == SR_TTB(SR_EMPTY_B, 5u),
+          "H9: SetRoot moving active idle VM B's root retracts TTBAT[5] to EmptyRoot and clears cached mapper "
+          "(ActiveSlot %u, TTBAT[5] 0x%llx, want empty 0x%llx, new Root 0x%llx)", (unsigned)sr_st.ActiveSlot,
+          (unsigned long long)sr_ttbat[5][0], (unsigned long long)SR_TTB(SR_EMPTY_B, 5u),
+          (unsigned long long)sr_st.Vm[1].Root);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -732,6 +831,7 @@ int main(void)
     s_backend();
     s_adapter_broken();
     s_reserve_va();
+    s_item50_h9();
     printf("SETROOT END failures=%u\n", fails);
     return 0;
 }

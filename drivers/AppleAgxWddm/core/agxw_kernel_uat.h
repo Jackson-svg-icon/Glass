@@ -164,6 +164,13 @@ int agxw_kernel_uat_reconcile_pages(
     const uint64_t *physical_pages, uint32_t page_count,
     const struct ntasi_agx_uat_prot *protection,
     struct ntasi_agx_uat_path_snapshot *journal, size_t journal_count);
+/* Record an externally populated mapping (for example identical driver pool
+ * leaves already mapped in shared process page tables) so later reconcile calls
+ * can reassert it. An exact existing record is a no-op returning OK; an
+ * overlapping different range returns ERR_CONFLICT. */
+int agxw_kernel_uat_adopt_mapping(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    uint32_t page_count);
 int agxw_kernel_uat_unmap_pages(
     struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
     uint32_t page_count, struct ntasi_agx_uat_path_snapshot *journal,

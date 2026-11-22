@@ -2589,15 +2589,26 @@ static int check_compute(struct agxw_g17_job *j, const void *payload, size_t byt
 
 int agxw_g17_job_check_compute(struct agxw_g17_job *j, const void *payload, size_t bytes)
 {
+    return agxw_g17_job_check_compute_vm(j, j != NULL ? j->vm : NULL, payload, bytes);
+}
+
+int agxw_g17_job_check_compute_vm(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
+                                  const void *payload, size_t bytes)
+{
     struct agxw_g17_translated_compute t;
+    struct agxw_kernel_uat_mapper *saved;
     int status;
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     memset(&j->refusal, 0, sizeof(j->refusal));
-    if (!j->published || j->faulted || j->vm == NULL)
+    if (!j->published || j->faulted || mapper == NULL || !mapper->configured ||
+        mapper->geometry_id != 1u)
         return AGXW_G17_JOB_ERR_STATE;
+    saved = j->vm;
+    j->vm = mapper;
     status = check_compute(j, payload, bytes, &j->refusal, &t);
-    if (status == 0)
+    j->vm = saved;
+    if (status == 0 && mapper == saved)
         j->compute_command = t;
     return status;
 }
@@ -3615,14 +3626,23 @@ int agxw_g17_job_scrub_enforced(const struct agxw_g17_job *j)
 
 /* graphics_job.rs rebind_vm + m5_context.rs rebind (keep the context number)
  * + parameter_buffer.rs / graphics_usc.rs alias_into (same IOVA, backing,
- * PROT_GPU_SHARED_RW, guards). Item 91: only after agxw_g17_job_scrub. No
- * firmware-visible byte is written here. */
-int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm)
+ * PROT_GPU_SHARED_RW, guards). With flags == 0 (agxw_g17_job_rebind), requires
+ * agxw_g17_job_scrub and unmapped target pages. Item 50 per-submit hand-off
+ * (agxw_g17_job_handoff) passes NO_SCRUB | ALLOW_ALIASED: firmware-advanced
+ * USC/PB ring counters stay intact (H6), already-aliased identical pool pages
+ * are accepted and adopted (H4/H5), and guard pages must still be unmapped.
+ * No firmware-visible byte is written here. */
+int agxw_g17_job_rebind_ex(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm, uint32_t flags)
 {
+    static const struct ntasi_agx_uat_params geometry = {42, 42};
     struct agxw_g17_job_object *objects[USER_OBJECTS];
+    uint8_t obj_state[USER_OBJECTS]; /* 0 = all unmapped, 1 = all aliased, 2 = partial */
+    const int allow_aliased = (flags & AGXW_G17_JOB_REBIND_ALLOW_ALIASED) != 0u;
+    const int no_scrub = (flags & AGXW_G17_JOB_REBIND_NO_SCRUB) != 0u;
     uint32_t count;
 
-    if (j == NULL || vm == NULL)
+    if (j == NULL || vm == NULL ||
+        (flags & ~(AGXW_G17_JOB_REBIND_NO_SCRUB | AGXW_G17_JOB_REBIND_ALLOW_ALIASED)) != 0u)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     j->handoff_detail = 0;
     if (!agxw_g17_job_handoff_ready(j))
@@ -3632,7 +3652,7 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
     }
     /* The installed channel configs, the descriptors and the SKSM entries name
      * j->context: the new VM takes that slot over, never another one. */
-    if (vm->mapper == NULL || vm->mapper == j->vm || !vm->mapper->configured ||
+    if (vm->mapper == NULL || (!allow_aliased && vm->mapper == j->vm) || !vm->mapper->configured ||
         vm->mapper->geometry_id != 1u || vm->context != j->context ||
         (vm->ttb0 & TTB_VALID) == 0u || (vm->ttb1 & TTB_VALID) == 0u ||
         (vm->ttb0 >> 48) != vm->context || (vm->ttb1 >> 48) != vm->context)
@@ -3640,8 +3660,9 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
         j->handoff_detail = ((uint64_t)vm->context << 32) | 0x5e00u;
         return AGXW_G17_JOB_ERR_ARGUMENT;
     }
-    /* Item 91: the previous VM's data never reaches this one. */
-    if (agxw_g17_job_scrub_enforced(j) && !j->scrubbed)
+    /* Item 91: enforced for legacy device hand-off; skipped for Item 50
+     * per-submit VM hand-off (H6). */
+    if (!no_scrub && agxw_g17_job_scrub_enforced(j) && !j->scrubbed)
     {
         j->handoff_detail = AGXW_G17_JOB_NOT_SCRUBBED | j->scrubs;
         return AGXW_G17_JOB_ERR_STATE;
@@ -3649,19 +3670,44 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
     count = user_objects(j, objects);
     if (count == 0u)
         return AGXW_G17_JOB_ERR_STATE;
-    /* Item 78 in the new VM: every page and guard page an object needs must be
-     * free there; checked for all of them before anything is mapped. */
+    /* Item 78 / Item 50 in the incoming VM: every guard page must be unmapped,
+     * and every data page must be unmapped (or, with ALLOW_ALIASED, already
+     * mapped to the exact same physical page and PTE). Checked for all objects
+     * before mutating anything. */
     for (uint32_t i = 0; i < count; i++)
     {
         const struct agxw_g17_job_object *o = objects[i];
         const uint64_t span = o->bytes + (uint64_t)o->guards * PAGE;
+        int has_unmapped = 0, has_mapped = 0;
+
         if (!o->mapped || o->bytes == 0u || (o->bytes & (PAGE - 1u)) != 0u ||
-            o->bytes / PAGE > AGXW_G17_JOB_JOURNAL || o->va < KERNEL_START || o->va + span > KERNEL_END)
+            o->bytes / PAGE > AGXW_G17_JOB_JOURNAL || o->va < KERNEL_START ||
+            o->va + span > KERNEL_END)
         {
             j->handoff_detail = o->va;
             return AGXW_G17_JOB_ERR_STATE;
         }
-        for (uint64_t off = 0; off < span; off += PAGE)
+        for (uint64_t off = 0; off < o->bytes; off += PAGE)
+        {
+            uint64_t pa = 0, pte = 0, expected = 0;
+            int tr = agxw_kernel_uat_translate(vm->mapper, o->va + off, &pa, &pte);
+            if (tr == NTASI_AGX_UAT_ERR_UNMAPPED)
+            {
+                has_unmapped = 1;
+                continue;
+            }
+            if (allow_aliased && tr == AGXW_KERNEL_UAT_OK &&
+                ntasi_agx_uat_pte_encode(&geometry, o->memory.physical + off, &prot_user_rw,
+                                         &expected) == 0 &&
+                pa == o->memory.physical + off && pte == expected)
+            {
+                has_mapped = 1;
+                continue;
+            }
+            j->handoff_detail = o->va + off;
+            return AGXW_G17_JOB_ERR_MAPPING;
+        }
+        for (uint64_t off = o->bytes; off < span; off += PAGE)
         {
             uint64_t pa = 0, pte = 0;
             if (agxw_kernel_uat_translate(vm->mapper, o->va + off, &pa, &pte) !=
@@ -3671,24 +3717,52 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
                 return AGXW_G17_JOB_ERR_MAPPING;
             }
         }
+        obj_state[i] = !has_unmapped ? 1u : (!has_mapped ? 0u : 2u);
     }
     /* Item 91: a scrub serves one VM. From the first alias on, another
-     * hand-off needs a new one (a failed rebind leaves aliases behind). */
+     * legacy hand-off needs a new one (a failed rebind leaves aliases behind). */
     j->scrubbed = 0;
     /* The same pages at the same addresses: nothing the firmware reads moves. */
     for (uint32_t i = 0; i < count; i++)
     {
         const struct agxw_g17_job_object *o = objects[i];
         const uint32_t pages = (uint32_t)(o->bytes / PAGE);
-        int status = agxw_kernel_uat_map_pages(vm->mapper, o->va,
+        int status = 0;
+        uint32_t bad = UINT32_MAX;
+
+        if (obj_state[i] == 1u)
+        {
+            status = agxw_kernel_uat_adopt_mapping(vm->mapper, o->va, pages);
+            if (status != 0)
+            {
+                j->handoff_detail = map_detail(status, o->va);
+                return AGXW_G17_JOB_ERR_MAPPING;
+            }
+            continue;
+        }
+        if (obj_state[i] == 0u)
+        {
+            status = agxw_kernel_uat_map_pages(vm->mapper, o->va,
                                                page_list(j, o->memory.physical, pages), pages,
                                                &prot_user_rw, j->journal, AGXW_G17_JOB_JOURNAL);
-        uint32_t bad = status == 0 ? first_bad_leaf(vm->mapper, o->va, o->memory.physical, pages,
-                                                    &prot_user_rw)
-                                   : 0u;
+            if (status == AGXW_KERNEL_UAT_ERR_CONFLICT && allow_aliased)
+                status = agxw_kernel_uat_reconcile_pages(
+                    vm->mapper, o->va, page_list(j, o->memory.physical, pages), pages,
+                    &prot_user_rw, j->journal, AGXW_G17_JOB_JOURNAL);
+        }
+        else
+        {
+            status = agxw_kernel_uat_adopt_mapping(vm->mapper, o->va, pages);
+            if (status == 0)
+                status = agxw_kernel_uat_reconcile_pages(
+                    vm->mapper, o->va, page_list(j, o->memory.physical, pages), pages,
+                    &prot_user_rw, j->journal, AGXW_G17_JOB_JOURNAL);
+        }
+        if (status == 0)
+            bad = first_bad_leaf(vm->mapper, o->va, o->memory.physical, pages, &prot_user_rw);
         if (status != 0 || bad != UINT32_MAX)
         {
-            j->handoff_detail = map_detail(status, o->va + (uint64_t)bad * PAGE);
+            j->handoff_detail = map_detail(status, o->va + (uint64_t)(bad == UINT32_MAX ? 0u : bad) * PAGE);
             return AGXW_G17_JOB_ERR_MAPPING;
         }
     }
@@ -3702,6 +3776,17 @@ int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm
     j->needs_command = 1;
     j->handoffs++;
     return 0;
+}
+
+int agxw_g17_job_rebind(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm)
+{
+    return agxw_g17_job_rebind_ex(j, vm, 0u);
+}
+
+int agxw_g17_job_handoff(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm)
+{
+    return agxw_g17_job_rebind_ex(
+        j, vm, AGXW_G17_JOB_REBIND_NO_SCRUB | AGXW_G17_JOB_REBIND_ALLOW_ALIASED);
 }
 
 /* Cold ownership uses real compute input, no graphics descriptor or generation. */

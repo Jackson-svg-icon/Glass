@@ -69,6 +69,12 @@ static struct {
     ULONG64 twin_journal_pid;
     BOOLEAN g14;                            /* AgxwUsesG17Backend answers FALSE */
     unsigned g17_flush_notes, tlbi;         /* FLUSH_TLB: G17 notes, per-ASID invalidations */
+    /* Item 50: active-published TTBAT slot and native ASID invalidations (Boot 183). */
+    unsigned g17_asid_flushes;
+    uint32_t g17_last_flushed_asid;
+    HANDLE g17_published_process;
+    uint32_t g17_published_ctx;
+    BOOLEAN g17_published_explicit;
     /* SetRootPageTable: what hContext resolves to, what the G17 backend was handed */
     uint32_t set_root_vm_id;
     PAGXW_DEVICE set_root_device;
@@ -434,6 +440,28 @@ PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress)
 }
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter) { (void)Adapter; model.g17_flush_notes++; if (model.gpu_off) model.after_off++; }
+BOOLEAN AgxwG17RenderProcessPublishedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, uint32_t *Context)
+{
+    (void)Adapter;
+    if (Context != NULL)
+        *Context = 0u;
+    if (Process == NULL)
+        return FALSE;
+    if (!model.g17_published_explicit || Process == model.g17_published_process) {
+        if (Context != NULL)
+            *Context = model.g17_published_ctx != 0u ? model.g17_published_ctx : 5u;
+        return TRUE;
+    }
+    return FALSE;
+}
+VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context)
+{
+    (void)Adapter;
+    model.g17_flush_notes++;
+    model.g17_asid_flushes++;
+    model.g17_last_flushed_asid = Context;
+    if (model.gpu_off) model.after_off++;
+}
 /* Boot 2 (M3): G17Render.c's (a) and (b), as c7acf5b3 has them: DeviceLock
  * held, non-blocking; a NULL process answers FALSE. */
 BOOLEAN AgxwG17RenderProcessWalkedLocked(PAGXW_ADAPTER Adapter, HANDLE Process)

@@ -1139,6 +1139,17 @@ VOID AgxwSetRootPageTable(
         AgxwG17RenderNoteSetRootLocked(
             adapter, AGXW_SET_ROOT_ENTRY_COUNT_HONOURED, STATUS_SUCCESS,
             (LONG)valid_before, pSetPageTable->NumEntries);
+        /* Item 50 / Q11a: if shrinking NumEntries cleared live entries from a
+         * root currently published in TTBAT, flush its ASID with native
+         * TLBI ASIDE1OS even when published_root == vm->Root (where
+         * AgxwG17RenderSetRootLocked short-circuits as unchanged). */
+        if (g17 && valid_before != 0u &&
+            InterlockedCompareExchange(&adapter->G17GpuOff, 0, 0) == 0) {
+            uint32_t published_ctx = 0u;
+            if (AgxwG17RenderProcessPublishedLocked(
+                    adapter, (HANDLE)process, &published_ctx))
+                AgxwG17RenderFlushAsidLocked(adapter, published_ctx);
+        }
     }
     if (g17) {
         NTSTATUS g17_status =

@@ -703,6 +703,16 @@ int agxw_g17_job_retirement_proven(struct agxw_g17_job *job);
  * NULL is ERR_STATE) and submit checks TTBAT[context] names the new VM. */
 #define AGXW_G17_JOB_NOT_SCRUBBED UINT64_C(0x910000)
 int agxw_g17_job_rebind(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm);
+/* Item 50 (per-submit multi-process hand-off): native TLBI ASIDE1OS retracts
+ * the outgoing VM's translations before the incoming VM is published, so one
+ * shared job moves from VM to VM per submit without scrubbing firmware-advanced
+ * USC/PB pool counters (H6) and without unmapping/remapping already-aliased
+ * identical pool pages when returning to a previous VM (H4/H5). */
+#define AGXW_G17_JOB_REBIND_NO_SCRUB      0x1u
+#define AGXW_G17_JOB_REBIND_ALLOW_ALIASED 0x2u
+int agxw_g17_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm,
+                           uint32_t flags);
+int agxw_g17_job_handoff(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm);
 
 /* Items 91, 92 (render-start A12, A13): before another VM can see the retired
  * session, return its allocators and driver objects to exactly what a first
@@ -757,6 +767,12 @@ int agxw_g17_job_check_command(struct agxw_g17_job *job, const void *command, si
  * The miniport runs it at SubmitCommandVirtual, before the submit queues.
  * Returns 0, ERR_UNSUPPORTED, ERR_TRANSLATE, or ERR_STATE (no live job). */
 int agxw_g17_job_check_compute(struct agxw_g17_job *job, const void *payload, size_t bytes);
+/* Item 50: same check against a specific incoming VM's mapper (for example when
+ * another VM currently owns the shared job in flight). Reads only; does not
+ * mutate job->vm or job->compute_command when mapper != job->vm. */
+int agxw_g17_job_check_compute_vm(struct agxw_g17_job *job,
+                                  struct agxw_kernel_uat_mapper *mapper,
+                                  const void *payload, size_t bytes);
 /* The compute evidence's common fields (job may be NULL: compute before any
  * render job): status, translate_status, job_check, step, the payload's
  * command[0..2] and retained[0..3] (see AGXW_G17_JOB_CHECK_COMPUTE). The

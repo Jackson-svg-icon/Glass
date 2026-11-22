@@ -43,6 +43,9 @@ typedef enum { KernelMode = 0 } KPROCESSOR_MODE;
 #define KeMemoryBarrier() ((void)0)
 #define VIDEO_TDR_FAILURE 0x116u
 #define STATUS_TIMEOUT ((NTSTATUS)0x00000102L)
+#ifndef STATUS_CONFLICTING_ADDRESSES
+#define STATUS_CONFLICTING_ADDRESSES ((NTSTATUS)0xC0000018L)
+#endif
 
 /* The registry, as the journal's flush writer uses it. */
 #include <wchar.h>
@@ -115,7 +118,40 @@ static struct {
     unsigned reg_count;
     uint8_t pages[8][0x4000]; /* AgxwG17SessionAllocate */
     unsigned pages_used;
+    /* Item 50: real TTBAT + handoff backing, ASID TLBIs, handoff script and event trace. */
+    uint8_t ttbs[1024];
+    uint8_t handoff[64];
+    unsigned asid_tlbis, all_tlbis;
+    uint32_t last_asid;
+    int handoff_result, compute_check_result;
+    unsigned handoff_calls;
+    struct { uint32_t kind; uint32_t arg; uint64_t ttb0; } events[64];
+    unsigned event_count;
 } lm;
+
+enum {
+    LEV_TLBI_ASID = 1,
+    LEV_HANDOFF   = 2,
+    LEV_SUBMIT    = 3
+};
+
+static uint64_t lm_ttb0(uint32_t ctx)
+{
+    uint64_t v = 0u;
+    if (ctx < 64u)
+        memcpy(&v, lm.ttbs + (size_t)ctx * 16u, sizeof(v));
+    return v;
+}
+
+static void lm_event(uint32_t kind, uint32_t arg, uint64_t ttb0)
+{
+    if (lm.event_count < 64u) {
+        lm.events[lm.event_count].kind = kind;
+        lm.events[lm.event_count].arg = arg;
+        lm.events[lm.event_count].ttb0 = ttb0;
+    }
+    lm.event_count++;
+}
 
 static void lhw_trap(void)
 {
@@ -157,19 +193,16 @@ static uint32_t lost_fence_drop(struct agxw_vm_g17_fence_ring *ring, uint32_t sl
     lost_observe();
     return (agxw_vm_g17_fence_drop)(ring, slot);
 }
-/* A poll after the off would be a lost session serviced: trapped. The real
- * redirect reaches no register once the GPU is off (it writes TTBAT memory;
- * gpu-off-cases.c g4), so the stand-in traps nothing. */
+/* A poll after the off would be a lost session serviced: trapped. TTBAT
+ * context operations run through the real core/agxw_g17_boot.c against
+ * lm.ttbs so retract/publish/ASID-TLBI order is verified directly. */
 static int lost_boot_poll(struct agxw_g17_boot *b) { (void)b; lhw_trap(); return lm.poll_result; }
-static int lost_boot_redirect(struct agxw_g17_boot *b, uint32_t ctx, uint64_t t0, uint64_t t1)
-{ (void)b; (void)ctx; (void)t0; (void)t1; return 0; }
 /* The journal's ring writer: the record kept for the checks, then the real one. */
 static void lost_journal_record(struct agxw_g17_ddi_journal *j, uint16_t ddi, uint16_t reason, int32_t status,
                                 uint32_t where, uint64_t detail);
 #define agxw_g17_ddi_journal_record(j, d, r, s, w, x) lost_journal_record((j), (d), (r), (s), (w), (x))
 #define agxw_vm_g17_fence_drop(r, s) lost_fence_drop((r), (s))
 #define agxw_g17_boot_poll(b) lost_boot_poll((b))
-#define agxw_g17_boot_redirect_context(b, c, t0, t1) lost_boot_redirect((b), (c), (t0), (t1))
 
 static uint32_t lr32(void *c, uint32_t window, uint32_t offset)
 {
@@ -208,9 +241,19 @@ static void lsleep_us(void *c, uint32_t us) { (void)c; hw.now += us; }
 static void lstall_us(void *c, uint32_t us) { (void)c; hw.now += us; }
 static uint64_t lcounter(void *c) { (void)c; return ++hw.now; }
 static void lbarrier(void *c) { (void)c; }
-static void ltlbi_all(void *c) { (void)c; lhw_trap(); }
+static void ltlbi_all(void *c) { (void)c; lhw_trap(); lm.all_tlbis++; }
+static void ltlbi_asid(void *c, uint32_t asid)
+{
+    (void)c;
+    lhw_trap();
+    lm.asid_tlbis++;
+    lm.last_asid = asid;
+    lm_event(LEV_TLBI_ASID, asid, lm_ttb0(asid));
+}
 static int lalloc_dma(void *c, uint32_t role, uint8_t ep, uint64_t size, uint64_t *physical)
 { (void)c; (void)role; (void)ep; (void)size; (void)physical; return -1; }
+VOID AgxwG17SessionTlbiAsid(uint32_t Asid) { ltlbi_asid(NULL, Asid); }
+VOID AgxwG17SessionTlbiAll(void) { ltlbi_all(NULL); }
 
 /* The kernel. */
 LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *Frequency)
@@ -401,14 +444,32 @@ int agxw_g17_job_prepare_graphics(struct agxw_g17_job *job, const void *p, size_
 int agxw_g17_job_submit(struct agxw_g17_job *job, const void *c, size_t b, uint64_t tag,
                         const struct agxw_g17_job_expect *expect)
 {
-    (void)c; (void)b; (void)tag; (void)expect;
+    (void)c; (void)b; (void)expect;
     lhw_trap();
+    lm_event(LEV_SUBMIT, (uint32_t)tag, lm_ttb0(5u));
     if (lm.submit_result != 0 && lm.submit_faults_job) job->faulted = 1u;
     if (lm.submit_result == 0) job->generation++;
     return lm.submit_result;
 }
 int agxw_g17_job_submit_compute(struct agxw_g17_job *job, const void *p, size_t b, uint64_t tag)
 { return agxw_g17_job_submit(job, p, b, tag, NULL); }
+int agxw_g17_job_handoff(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm)
+{
+    lhw_trap();
+    lm.handoff_calls++;
+    lm_event(LEV_HANDOFF, vm != NULL ? vm->context : 0u, vm != NULL ? lm_ttb0(vm->context) : 0u);
+    if (lm.handoff_result != 0)
+        return lm.handoff_result;
+    if (job != NULL)
+        job->handoffs++;
+    return 0;
+}
+int agxw_g17_job_check_compute_vm(struct agxw_g17_job *job, struct agxw_kernel_uat_mapper *mapper,
+                                  const void *p, size_t b)
+{
+    (void)job; (void)mapper; (void)p; (void)b;
+    return lm.compute_check_result;
+}
 int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag)
 {
     (void)job;
@@ -455,6 +516,15 @@ static VOID AgxwG17rNoteComputeRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *
                                        const struct ntasi_kmd_uapi_cmd_header *Header, const void *Payload,
                                        uint32_t Bytes, UINT Fence, ULONG ContextId, uint32_t Step, int32_t Result,
                                        int32_t Status) {}
+static VOID AgxwG17rNoteEvidence(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
+                                 USHORT Ddi, uint32_t Site,
+                                 const struct ntasi_kmd_uapi_cmd_header *Header,
+                                 const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId,
+                                 const struct agxw_g17_job_refusal *Evidence)
+{
+    (void)St; (void)Vm; (void)Slot; (void)Ddi; (void)Site; (void)Header;
+    (void)Payload; (void)Bytes; (void)Fence; (void)ContextId; (void)Evidence;
+}
 static VOID AgxwG17rNoteRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot, USHORT Ddi,
                                 uint32_t Site, const struct ntasi_kmd_uapi_cmd_header *Header, const void *Payload,
                                 uint32_t Bytes, UINT Fence, ULONG ContextId) {}
@@ -526,7 +596,14 @@ static void lbegin(const char *name)
     b->ops.counter = lcounter;
     b->ops.barrier = lbarrier;
     b->ops.tlbi_all = ltlbi_all;
+    b->ops.tlbi_asid = ltlbi_asid;
     b->ops.alloc_dma = lalloc_dma;
+    b->config.regions[AGXW_G17_REGION_TTBS].physical = 0x900000000ull;
+    b->config.regions[AGXW_G17_REGION_TTBS].cpu = lm.ttbs;
+    b->config.regions[AGXW_G17_REGION_TTBS].size = sizeof(lm.ttbs);
+    b->config.regions[AGXW_G17_REGION_HANDOFF].physical = 0x900010000ull;
+    b->config.regions[AGXW_G17_REGION_HANDOFF].cpu = lm.handoff;
+    b->config.regions[AGXW_G17_REGION_HANDOFF].size = sizeof(lm.handoff);
     b->ticks_per_us = 1u;
     b->attempted = 1u;
     b->running = 1u;
@@ -1384,7 +1461,11 @@ static void i4_inflight_other_process(void)
 
 /* ---- M3's call (c): a walked TTBAT context goes to no other VM (W11, W12). */
 
-/* CreateDevice for VM v of process LPROCESS(v), through the VM backend. */
+/* CreateDevice for VM v of process LPROCESS(v), through the VM backend, then
+ * SetRootPageTable with a distinct physical root for VM v (Item 50 H9). */
+#define LVM_ROOT(v) (0x700000000ull + (uint64_t)(v) * 0x10000u)
+#define LTTB(root, ctx) ((uint64_t)(root) | 1u | ((uint64_t)(ctx) << 48))
+
 static int32_t lcreate(ULONG v)
 {
     struct agxw_vm_description desc;
@@ -1395,9 +1476,9 @@ static int32_t lcreate(ULONG v)
     desc.pasid = v;
     ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
     r = AgxwG17rVmCreate(&lm.adapter, v, &desc);
-    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
     if (r == 0)
-        lst.Vm[v].Published = TRUE; /* its SetRootPageTable */
+        (void)AgxwG17RenderSetRootLocked(&lm.adapter, v, LVM_ROOT(v));
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
     return r;
 }
 
@@ -1409,7 +1490,7 @@ static void ldestroy(ULONG v)
 }
 
 /* VM 1 created, its job opened by an accepted submit (11), retired, then the
- * device destroyed: its job and context retained. Returns the context. */
+ * device destroyed: its shared job parked on retained slot AGXW_VM_CONTEXT_COUNT. */
 static uint32_t lwalked_then_destroyed(void)
 {
     uint32_t ctx;
@@ -1438,62 +1519,267 @@ static void lflush(void)
     AgxwG17RenderFlushJournal(&lm.adapter);
 }
 
-/* W11, fresh allocation: a walked context stays out even with its retained bit gone. */
-static void c1_fresh_allocation_skips_walked(void)
+/* Item 50 (lifts R1): every client VM shares TTBAT slot 5 across unlimited churn. */
+static void c1_shared_slot_reused_across_churn(void)
 {
-    uint32_t walked, fresh;
+    uint32_t walked, next;
+    int ok = 1;
 
-    lbegin("c1_fresh_allocation_skips_walked");
+    lbegin("c1_shared_slot_reused_across_churn");
     walked = lwalked_then_destroyed();
-    /* Today ContextsBusy and ContextsRetained both keep it out; a later path that
-     * frees the record (clears both) must still not hand the context out. */
-    lst.ContextsRetained &= ~(UINT64_C(1) << walked);
-    lst.ContextsBusy &= ~(UINT64_C(1) << walked);
+    for (unsigned i = 0; i < 80u; i++) {
+        if (lcreate(2) != 0 || lst.Vm[2].Context != walked)
+            ok = 0;
+        ldestroy(2);
+    }
     (void)lcreate(2);
-    fresh = lst.Vm[2].Context;
-    WCHECK(walked != 0u && fresh != 0u && fresh != walked,
-           "W11: a fresh CreateDevice never gets a walked context, even with its busy and retained bits cleared "
-           "(walked %u, new %u)", walked, fresh);
+    next = lst.Vm[2].Context;
+    WCHECK(ok && walked == 5u && next == 5u && lst.WalkedSlotsRetired == 0,
+           "Item 50 (R1 lifted): slot 5 is reused across 80+ create/destroy cycles with zero retired slots "
+           "(walked %u, next %u, retired %ld)", walked, next, (long)lst.WalkedSlotsRetired);
 }
 
-/* W11, the A11 hand-off: a retained job whose context is walked is not handed over. */
-static void c2_handoff_of_walked_refused(void)
+/* Item 50 (lifts R2): a walked shared job parked at DestroyDevice is handed off to VM 2. */
+static void c2_handoff_of_walked_succeeds(void)
 {
     uint32_t walked;
-    int journalled = 0;
+    NTSTATUS st;
 
-    lbegin("c2_handoff_of_walked_refused");
+    lbegin("c2_handoff_of_walked_succeeds");
     walked = lwalked_then_destroyed();
     lm.handoff_ready = 1;
     (void)lcreate(2);
-    for (unsigned i = 0; i < lm.journal_count && i < LOST_JOURNAL; i++)
-        journalled |= lm.journal[i].ddi == AGXW_G17_DDI_CREATE_DEVICE &&
-                      lm.journal[i].reason == AGXW_G17_REASON_HANDOFF && lm.journal[i].status == STATUS_ACCESS_DENIED;
-    WCHECK(lst.Vm[2].Context != walked && !lst.Vm[2].HandOff && lst.Vm[2].Job == NULL &&
-               lst.Vm[AGXW_VM_CONTEXT_COUNT].Job != NULL && journalled,
-           "W11: CreateDevice does not take over a retained job on a walked context; the refusal is journalled "
-           "(CREATE_DEVICE / HANDOFF, STATUS_ACCESS_DENIED) (walked %u, new %u, hand-off %d, job %d, kept %d, "
-           "journalled %d)", walked, lst.Vm[2].Context, lst.Vm[2].HandOff, lst.Vm[2].Job != NULL,
-           lst.Vm[AGXW_VM_CONTEXT_COUNT].Job != NULL, journalled);
+    st = lsubmit(2, 12);
+    lretire(2);
+    WCHECK(st == STATUS_SUCCESS && walked == 5u && lst.Vm[2].Context == 5u &&
+               lst.SharedJobOwner == 2u && lst.ActiveSlot == 2u && lst.HandOffSwitches == 1 &&
+               lst.WalkedHandOffsRefused == 0 && lm.completed == 2u && lm.completed_fences[1] == 12u,
+           "Item 50 (R2 lifted): VM 2 takes over the walked shared job on slot 5 and retires fence 12 "
+           "(status 0x%x, switches %ld, refused %ld, completed %u)", (unsigned)st, (long)lst.HandOffSwitches,
+           (long)lst.WalkedHandOffsRefused, lm.completed);
 }
 
-/* W12: the counts, as driver-key REG_DWORDs at the journal's flush. */
-static void c3_walked_counts_written(void)
+/* Item 50 counts: flush writes zero retired/refused and records AgxwG17HandOffSwitches. */
+static void c3_item50_counts_written(void)
 {
-    long long retired, refused;
+    long long retired, refused, switches;
 
-    lbegin("c3_walked_counts_written");
+    lbegin("c3_item50_counts_written");
     (void)lwalked_then_destroyed();
     lm.handoff_ready = 1;
     (void)lcreate(2);
-    ldestroy(2); /* never submitted: not walked, not counted */
+    (void)lsubmit(2, 12);
+    lretire(2);
     ldestroy(2);
     lflush();
     retired = lreg("AgxwG17WalkedSlotsRetired");
     refused = lreg("AgxwG17WalkedHandOffsRefused");
-    WCHECK(retired == 1 && refused == 1,
-           "W12: the flush writes AgxwG17WalkedSlotsRetired (1: one walked context retired) and "
-           "AgxwG17WalkedHandOffsRefused (1) to the driver key (%lld, %lld)", retired, refused);
+    switches = lreg("AgxwG17HandOffSwitches");
+    WCHECK(retired == 0 && refused == 0 && switches == 1,
+           "Item 50 counts: flush writes WalkedSlotsRetired=0, WalkedHandOffsRefused=0, HandOffSwitches=1 "
+           "(%lld, %lld, %lld)", retired, refused, switches);
+}
+
+/* ---- Item 50 multi-VM per-submit hand-off (H1-H10) --------------------- */
+#define HCHECK(cond, ...) do {                                                  \
+        printf("%s ITEM50 %s: ", (cond) ? "PASS" : "FAIL", lcase);              \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) lfails++;                                                  \
+    } while (0)
+
+/* H1-H6: alternating per-submit hand-off between VM 1 (A) and VM 2 (B): A -> B -> A -> B. */
+static void h1_alternating_multi_vm_handoff(void)
+{
+    NTSTATUS s1, s2, s3, s4;
+    uint64_t empty_ttb, a_ttb, b_ttb;
+    unsigned ev_before_b;
+
+    lbegin("h1_alternating_multi_vm_handoff");
+    lm.handoff_ready = 1;
+    (void)lcreate(1);
+    (void)lcreate(2);
+    empty_ttb = LTTB(lst.EmptyRoot, 5u);
+    a_ttb = LTTB(LVM_ROOT(1), 5u);
+    b_ttb = LTTB(LVM_ROOT(2), 5u);
+    s1 = lsubmit(1, 11);
+    lretire(1);
+    ev_before_b = lm.event_count;
+    s2 = lsubmit(2, 12);
+    /* Verify strict H1/H2/H5 order for A -> B switch:
+     *   [0] TLBI_ASID(5) with TTBAT[5] == EmptyRoot (retract A)
+     *   [1] HANDOFF(5) with TTBAT[5] == EmptyRoot (rebind while retracted)
+     *   [2] TLBI_ASID(5) with TTBAT[5] == B (publish B)
+     *   [3] SUBMIT(12) with TTBAT[5] == B */
+    HCHECK(lm.event_count >= ev_before_b + 4u &&
+               lm.events[ev_before_b + 0u].kind == LEV_TLBI_ASID &&
+               lm.events[ev_before_b + 0u].ttb0 == empty_ttb &&
+               lm.events[ev_before_b + 1u].kind == LEV_HANDOFF &&
+               lm.events[ev_before_b + 1u].ttb0 == empty_ttb &&
+               lm.events[ev_before_b + 2u].kind == LEV_TLBI_ASID &&
+               lm.events[ev_before_b + 2u].ttb0 == b_ttb &&
+               lm.events[ev_before_b + 3u].kind == LEV_SUBMIT &&
+               lm.events[ev_before_b + 3u].ttb0 == b_ttb,
+           "H1/H2/H5: A->B switch retracts to EmptyRoot + TLBI ASIDE1OS(5), rebinds while retracted, publishes B + "
+           "TLBI ASIDE1OS(5), then submits (events %u..%u)", ev_before_b, lm.event_count);
+    lretire(2);
+    s3 = lsubmit(1, 13);
+    lretire(1);
+    s4 = lsubmit(2, 14);
+    lretire(2);
+    HCHECK(s1 == STATUS_SUCCESS && s2 == STATUS_SUCCESS && s3 == STATUS_SUCCESS && s4 == STATUS_SUCCESS &&
+               lst.HandOffSwitches == 3 && lm.handoff_calls == 3u && lst.ActiveSlot == 2u &&
+               lm_ttb0(5u) == b_ttb && lm.completed == 4u && lm.completed_fences[0] == 11u &&
+               lm.completed_fences[1] == 12u && lm.completed_fences[2] == 13u &&
+               lm.completed_fences[3] == 14u && lm.adapter.G17GpuOff == 0 && lm.all_tlbis == 0u,
+           "H1-H6: alternating A->B->A->B submits retired 11..14 on shared slot 5 with 3 switches and ASID-only "
+           "TLBIs (switches %ld, asid_tlbis %u, all_tlbis %u, completed %u, ttb0 0x%llx vs A 0x%llx B 0x%llx)",
+           (long)lst.HandOffSwitches, lm.asid_tlbis, lm.all_tlbis, lm.completed,
+           (unsigned long long)lm_ttb0(5u), (unsigned long long)a_ttb, (unsigned long long)b_ttb);
+}
+
+/* Global FIFO pending queue across two VMs: 11(A) running, 12(B), 13(A), 14(B) queued. */
+static void h2_cross_vm_global_fifo(void)
+{
+    NTSTATUS s1, s2, s3, s4;
+    uint64_t a_ttb, b_ttb;
+
+    lbegin("h2_cross_vm_global_fifo");
+    lm.handoff_ready = 1;
+    (void)lcreate(1);
+    (void)lcreate(2);
+    a_ttb = LTTB(LVM_ROOT(1), 5u);
+    b_ttb = LTTB(LVM_ROOT(2), 5u);
+    s1 = lsubmit(1, 11);
+    s2 = lsubmit(2, 12);
+    s3 = lsubmit(1, 13);
+    s4 = lsubmit(2, 14);
+    HCHECK(s1 == STATUS_SUCCESS && s2 == STATUS_SUCCESS && s3 == STATUS_SUCCESS && s4 == STATUS_SUCCESS &&
+               lst.InflightSlot == 1u && lst.PendingCount == 3u && lst.ActiveSlot == 1u && lm_ttb0(5u) == a_ttb,
+           "FIFO: while 11(A) runs on slot 5, 12(B)/13(A)/14(B) queue globally without disturbing TTBAT[5] "
+           "(inflight %lu, pending %u, active %lu)", (unsigned long)lst.InflightSlot, lst.PendingCount,
+           (unsigned long)lst.ActiveSlot);
+    lretire(1); /* retires 11, auto-hands off to B and publishes 12 */
+    HCHECK(lst.InflightSlot == 2u && lst.ActiveSlot == 2u && lm_ttb0(5u) == b_ttb && lst.PendingCount == 2u,
+           "FIFO: retiring 11(A) auto-hands off to B and publishes 12 (inflight %lu, active %lu, pending %u)",
+           (unsigned long)lst.InflightSlot, (unsigned long)lst.ActiveSlot, lst.PendingCount);
+    lretire(2); /* retires 12, auto-hands off to A and publishes 13 */
+    HCHECK(lst.InflightSlot == 1u && lst.ActiveSlot == 1u && lm_ttb0(5u) == a_ttb && lst.PendingCount == 1u,
+           "FIFO: retiring 12(B) auto-hands off to A and publishes 13 (inflight %lu, active %lu, pending %u)",
+           (unsigned long)lst.InflightSlot, (unsigned long)lst.ActiveSlot, lst.PendingCount);
+    lretire(1); /* retires 13, auto-hands off to B and publishes 14 */
+    HCHECK(lst.InflightSlot == 2u && lst.ActiveSlot == 2u && lm_ttb0(5u) == b_ttb && lst.PendingCount == 0u,
+           "FIFO: retiring 13(A) auto-hands off to B and publishes 14 (inflight %lu, active %lu, pending %u)",
+           (unsigned long)lst.InflightSlot, (unsigned long)lst.ActiveSlot, lst.PendingCount);
+    lretire(2); /* retires 14 */
+    HCHECK(lst.InflightSlot == 0u && lst.HandOffSwitches == 3 && lm.completed == 4u &&
+               lm.completed_fences[0] == 11u && lm.completed_fences[1] == 12u &&
+               lm.completed_fences[2] == 13u && lm.completed_fences[3] == 14u,
+           "FIFO: fences retired in strict submission order 11,12,13,14 with 3 hand-offs (switches %ld, completed %u)",
+           (long)lst.HandOffSwitches, lm.completed);
+}
+
+/* H9: SetRoot on non-current VM B while VM A is running leaves TTBAT[5] on A,
+ * and publishes B's new root on B's next submit hand-off. */
+static void h3_h9_setroot_non_current_vm(void)
+{
+    const uint64_t b_new_root = 0x790000000ull;
+    NTSTATUS sr, s2;
+
+    lbegin("h3_h9_setroot_non_current_vm");
+    lm.handoff_ready = 1;
+    (void)lcreate(1);
+    (void)lcreate(2);
+    (void)lsubmit(1, 11);
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    sr = AgxwG17RenderSetRootLocked(&lm.adapter, 2u, b_new_root);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    HCHECK(sr == STATUS_SUCCESS && lst.Vm[2].Root == b_new_root && lst.ActiveSlot == 1u &&
+               lm_ttb0(5u) == LTTB(LVM_ROOT(1), 5u),
+           "H9: SetRoot on non-current VM B during A's run updates B's recorded root without touching TTBAT[5] "
+           "(status 0x%x, TTBAT[5] 0x%llx)", (unsigned)sr, (unsigned long long)lm_ttb0(5u));
+    lretire(1);
+    s2 = lsubmit(2, 12);
+    HCHECK(s2 == STATUS_SUCCESS && lst.ActiveSlot == 2u && lm_ttb0(5u) == LTTB(b_new_root, 5u),
+           "H9: VM B's next submit hand-off publishes B's new root into TTBAT[5] (status 0x%x, TTBAT[5] 0x%llx)",
+           (unsigned)s2, (unsigned long long)lm_ttb0(5u));
+    lretire(2);
+}
+
+/* H10 (active idle): DestroyDevice of active idle VM 1 retracts TTBAT[5] to
+ * EmptyRoot + TLBI ASIDE1OS(5) and parks SharedJob so VM 2 can take over. */
+static void h4_h10_destroy_active_idle_retracts(void)
+{
+    unsigned tlbis_before;
+    NTSTATUS s2;
+
+    lbegin("h4_h10_destroy_active_idle_retracts");
+    lm.handoff_ready = 1;
+    (void)lcreate(1);
+    (void)lcreate(2);
+    (void)lsubmit(1, 11);
+    lretire(1);
+    tlbis_before = lm.asid_tlbis;
+    ldestroy(1);
+    HCHECK(lst.ActiveSlot == 0u && lst.ActiveRoot == 0u && lm_ttb0(5u) == LTTB(lst.EmptyRoot, 5u) &&
+               lm.asid_tlbis > tlbis_before && lst.SharedJobOwner == 0u &&
+               lst.Vm[AGXW_VM_CONTEXT_COUNT].Job == lst.SharedJob && lst.Lost == 0,
+           "H10: destroying active idle VM 1 retracts TTBAT[5] to EmptyRoot + TLBI ASIDE1OS(5) and parks SharedJob "
+           "(active %lu, TTBAT[5] 0x%llx, tlbis %u -> %u)", (unsigned long)lst.ActiveSlot,
+           (unsigned long long)lm_ttb0(5u), tlbis_before, lm.asid_tlbis);
+    s2 = lsubmit(2, 12);
+    lretire(2);
+    HCHECK(s2 == STATUS_SUCCESS && lst.ActiveSlot == 2u && lm_ttb0(5u) == LTTB(LVM_ROOT(2), 5u) &&
+               lm.completed == 2u,
+           "H10: after VM 1's destroy, VM 2 hands off the parked SharedJob and retires fence 12 (0x%x)",
+           (unsigned)s2);
+}
+
+/* H10 (non-current idle): DestroyDevice of non-current VM 2 leaves running VM 1 untouched. */
+static void h5_h10_destroy_non_current_leaves_active(void)
+{
+    lbegin("h5_h10_destroy_non_current_leaves_active");
+    lm.handoff_ready = 1;
+    (void)lcreate(1);
+    (void)lcreate(2);
+    (void)lsubmit(1, 11);
+    ldestroy(2);
+    HCHECK(!lst.Vm[2].Assigned && lst.ActiveSlot == 1u && lst.InflightSlot == 1u &&
+               lm_ttb0(5u) == LTTB(LVM_ROOT(1), 5u) && lst.Lost == 0,
+           "H10: destroying idle non-current VM 2 leaves active running VM 1 and TTBAT[5] untouched");
+    lretire(1);
+    HCHECK(lm.completed == 1u && lm.completed_fences[0] == 11u && lst.Lost == 0,
+           "H10: VM 1's running fence 11 retires cleanly after VM 2's destroy");
+}
+
+/* H10 (active busy): DestroyDevice of a VM whose job never goes idle confirms GPU off (H8). */
+static void h6_h10_destroy_busy_gpu_off(void)
+{
+    lbegin("h6_h10_destroy_busy_gpu_off");
+    lm.handoff_ready = 1;
+    (void)lcreate(1);
+    (void)lsubmit(1, 11);
+    LRUN(ldestroy(1));
+    lsafe_end("Item 50 H10 busy destroy", 0u, 11u);
+}
+
+/* H8: hardware TTBAT publish failure during queued cross-VM hand-off confirms GPU off. */
+static void h7_handoff_publish_failure_gpu_off(void)
+{
+    lbegin("h7_handoff_publish_failure_gpu_off");
+    lm.handoff_ready = 1;
+    (void)lcreate(1);
+    (void)lcreate(2);
+    (void)lsubmit(1, 11);
+    (void)lsubmit(2, 12);
+    lm.handoff_result = AGXW_G17_JOB_ERR_MAPPING; /* queued B's handoff fails during drain */
+    lm.service_result = AGXW_G17_JOB_SERVICE_RETIRED;
+    lm.service_tag = 11u;
+    LRUN(lpoll(1));
+    HCHECK(lm.completed == 1u && lm.completed_fences[0] == 11u,
+           "H8: retired fence 11 is still completed before reporting faulted queued fence 12 (%u completed)",
+           lm.completed);
+    lsafe_end("Item 50 H8 queued handoff fail", 0u, 12u);
 }
 
 /* ---- Item 17: counts in their own REG_DWORDs (FAILURE-MODES-boot2-fence.md C1-C5). */
@@ -1584,11 +1870,17 @@ static unsigned lring(USHORT Ddi, USHORT Reason, int AnyStatus, LONG Status)
 static void lchurn(unsigned Cycles)
 {
     for (unsigned i = 0; i < Cycles; i++) {
+        struct agxw_vm_description desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.process_cookie = (uint64_t)(uintptr_t)LPROCESS(3);
+        desc.pasid = 3u;
         AgxwG17RenderJournal(&lm.adapter, AGXW_G17_DDI_CREATE_PROCESS, AGXW_G17_REASON_RESERVATION,
                              STATUS_PENDING, 0u, 0x1000000u);
         AgxwG17RenderJournal(&lm.adapter, AGXW_G17_DDI_CREATE_PROCESS, AGXW_G17_REASON_OK, STATUS_SUCCESS, 0u,
                              0x1000000u);
-        (void)lcreate(3);
+        ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+        (void)AgxwG17rVmCreate(&lm.adapter, 3u, &desc);
+        ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
         ldestroy(3);
     }
 }
@@ -1704,9 +1996,16 @@ int main(void)
     i2_inflight_queued_running_unproven();
     i3_inflight_lost_faulted_broken();
     i4_inflight_other_process();
-    c1_fresh_allocation_skips_walked();
-    c2_handoff_of_walked_refused();
-    c3_walked_counts_written();
+    c1_shared_slot_reused_across_churn();
+    c2_handoff_of_walked_succeeds();
+    c3_item50_counts_written();
+    h1_alternating_multi_vm_handoff();
+    h2_cross_vm_global_fifo();
+    h3_h9_setroot_non_current_vm();
+    h4_h10_destroy_active_idle_retracts();
+    h5_h10_destroy_non_current_leaves_active();
+    h6_h10_destroy_busy_gpu_off();
+    h7_handoff_publish_failure_gpu_off();
     k1_counts_written();
     k2_counts_follow();
     j1_churn_sampled();

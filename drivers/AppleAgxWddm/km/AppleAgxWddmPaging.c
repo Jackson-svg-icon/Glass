@@ -2006,6 +2006,23 @@ static ULONG AgxwTwinZeroForNewUseLocked(
     Twin->LeafSummaryValid = TRUE;
     Twin->TableLevel = Level >= 0 ? (UCHAR)Level : 0u;
     Twin->TableUnit = 0u;
+    /* C2 round 4 (N-2): if VidMm moved a process's root elsewhere and is now
+     * reusing the old root's page at a non-root level (or a claim), clear its
+     * stale RootOwner so the new root can admit it as a child table. */
+    if (Twin->RootOwner != NULL && (Level < 0 || Level != 2)) {
+        BOOLEAN still_root = FALSE;
+        PAGXW_PROCESS proc_entry;
+
+        for (proc_entry = Adapter->ProcessList; proc_entry != NULL; proc_entry = proc_entry->Next) {
+            if ((HANDLE)proc_entry == Twin->RootOwner &&
+                proc_entry->RootPhysicalAddress == (uint64_t)Twin->HardwarePhysicalAddress.QuadPart) {
+                still_root = TRUE;
+                break;
+            }
+        }
+        if (!still_root)
+            Twin->RootOwner = NULL;
+    }
     /* C2 round 3 (rule A): zeroed for a known level, it is recorded; a claim
      * (Level -1) leaves it to the claiming door. */
     Twin->LevelRecorded = Level >= 0 ? TRUE : FALSE;
@@ -2047,6 +2064,78 @@ static ULONG AgxwTwinZeroForNewUseLocked(
  *     no process (the owners are marked above; L9).
  * Returns the entries written invalid. No allocation, nothing can fail.
  * DeviceLock held. */
+/* C2 round 4 (N-1): TRUE when Target is reachable from OwnerProcess's live
+ * RootPhysicalAddress (the root itself, a level-1 directory named by it, or a
+ * level-0 table named by one of those level-1 directories). Bounded 3-level
+ * walk over live twins; detached stale parents return FALSE. DeviceLock held. */
+static BOOLEAN AgxwShadowReachableFromRootLocked(
+    PAGXW_ADAPTER Adapter, HANDLE OwnerProcess, PAGXW_PAGE_TABLE_SHADOW Target)
+{
+    PAGXW_PROCESS owner = NULL;
+    PAGXW_PAGE_TABLE_SHADOW root = NULL;
+    uint64_t target_frame;
+    const volatile LONG64 *root_entries;
+    ULONG index;
+    ULONG entry;
+
+    if (Adapter == NULL || OwnerProcess == NULL || Target == NULL ||
+        Adapter->PageTableShadows == NULL || Target->HardwarePhysicalAddress.QuadPart <= 0)
+        return FALSE;
+    for (owner = Adapter->ProcessList; owner != NULL; owner = owner->Next) {
+        if ((HANDLE)owner == OwnerProcess)
+            break;
+    }
+    if (owner == NULL || owner->RootPhysicalAddress == 0u)
+        return FALSE;
+    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW s = &Adapter->PageTableShadows[index];
+
+        if (s->InUse && s->HardwareCpuAddress != NULL &&
+            (uint64_t)s->HardwarePhysicalAddress.QuadPart == owner->RootPhysicalAddress) {
+            root = s;
+            break;
+        }
+    }
+    if (root == NULL)
+        return FALSE;
+    if (Target == root)
+        return TRUE;
+    target_frame = (uint64_t)Target->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS;
+    root_entries = (const volatile LONG64 *)root->HardwareCpuAddress;
+    for (entry = 0u; entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
+        uint64_t val = (uint64_t)root_entries[entry];
+        uint64_t dir_frame;
+
+        if ((val & NTASI_AGX_UAT_PTE_VALID) == 0u)
+            continue;
+        dir_frame = AgxwUatEntryFrame(val);
+        if (dir_frame == target_frame)
+            return TRUE;
+        if (Target->TableLevel == 0u || !Target->LevelRecorded) {
+            for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+                PAGXW_PAGE_TABLE_SHADOW dir = &Adapter->PageTableShadows[index];
+                const volatile LONG64 *dir_entries;
+                ULONG d;
+
+                if (!dir->InUse || dir->HardwareCpuAddress == NULL ||
+                    ((uint64_t)dir->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS) !=
+                        dir_frame)
+                    continue;
+                dir_entries = (const volatile LONG64 *)dir->HardwareCpuAddress;
+                for (d = 0u; d < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); d++) {
+                    uint64_t dval = (uint64_t)dir_entries[d];
+
+                    if ((dval & NTASI_AGX_UAT_PTE_VALID) != 0u &&
+                        AgxwUatEntryFrame(dval) == target_frame)
+                        return TRUE;
+                }
+                break;
+            }
+        }
+    }
+    return FALSE;
+}
+
 static ULONG AgxwTwinFramesUnnameLocked(
     PAGXW_ADAPTER Adapter, const uint64_t *Frames, ULONG Count, uint64_t Bloom,
     PAGXW_PAGE_TABLE_SHADOW Self, HANDLE Releasing, ULONG Event)
@@ -2105,12 +2194,24 @@ static ULONG AgxwTwinFramesUnnameLocked(
         if (shadow->OwnerProcess == NULL) {
             if (Event == AGXW_UNNAME_RELEASE)
                 (VOID)InterlockedExchangeAdd(&Adapter->PagingReleaseSystemUnnamed, (LONG)named);
-            else if (Event == AGXW_UNNAME_CLAIM || Event == AGXW_UNNAME_LEVEL)
+            else if (Event == AGXW_UNNAME_CLAIM ||
+                     (Event == AGXW_UNNAME_LEVEL && (Self == NULL || Self->OwnerProcess == NULL)))
+                /* C2 round 4 (N-4): rule E permits the paging process to name
+                 * a client twin; that client changing its own table level is
+                 * normal (un-named above without setting hole state). */
                 (VOID)InterlockedIncrement(&Adapter->PagingSystemNotEstablished);
             continue;
         }
         if (Event == AGXW_UNNAME_RELEASE)
             (VOID)InterlockedExchangeAdd(&Adapter->PagingReleaseClientNamed, (LONG)named);
+        /* C2 round 4 (N-1): a client reusing its own freed table page at
+         * another level may still be named in a detached/stale parent twin
+         * (zeroed above). Mark the process only if that parent is actually
+         * reachable from the process's live root. */
+        if (Event == AGXW_UNNAME_LEVEL && Self != NULL &&
+            shadow->OwnerProcess == Self->OwnerProcess &&
+            !AgxwShadowReachableFromRootLocked(Adapter, shadow->OwnerProcess, shadow))
+            continue;
         AgxwG17RenderNoteDroppedLocked(
             Adapter, shadow->OwnerProcess,
             agxw_g17_ddi_drop_where(
@@ -4115,20 +4216,14 @@ static ULONG AgxwRevokeApertureRangeLocked(
  * after the GPU off); counted (PagingChangeFlushes). It does not replace the
  * fallback (case A): its delivery to the GPU is not established. Other
  * backends rely on FLUSH_TLB as before. DeviceLock held. */
-/* Boot 2 (M3, case A): a valid entry of walked Process changed (Kind,
- * AGXW_WALKED_CHANGE_*): counted, and the process's walked mark set, so each
- * submit the mark refuses is counted (AgxwProcessDroppedUpdatesLocked).
+/* Item 50 (lifts Boot 2 R3): Boot 183 proved native OS-form TLBI ASIDE1OS and
+ * VMALLE1OS reach the G17G UAT directly with zero traps. Walked-process page
+ * table changes are still counted (and case-B idle wait + GPU-off-on-hang
+ * stays intact), without setting WalkedChangeMarked or refusing future submits.
  * DeviceLock held. */
 static VOID AgxwPagingWalkedChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind)
 {
-    PAGXW_PROCESS process;
-
-    for (process = Adapter->ProcessList; process != NULL; process = process->Next) {
-        if ((HANDLE)process == Process) {
-            process->WalkedChangeMarked = TRUE;
-            break;
-        }
-    }
+    AGXW_UNUSED(Process);
     (VOID)InterlockedIncrement(&Adapter->PagingWalkedChanges);
     if (Kind < RTL_NUMBER_OF(Adapter->PagingWalkedChangeKind))
         (VOID)InterlockedIncrement(&Adapter->PagingWalkedChangeKind[Kind]);
@@ -4139,30 +4234,38 @@ static VOID AgxwPagingChangeEndLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind, ULONG Changed, UINT Operation,
     UINT Level, uint64_t Va)
 {
+    uint32_t active_context = 0u;
+    BOOLEAN needs_flush;
+
+    AGXW_UNUSED(Operation);
+    AGXW_UNUSED(Level);
+    AGXW_UNUSED(Va);
     if (Changed == 0u || !AgxwUsesG17Backend(Adapter))
         return;
-    KeMemoryBarrier();
-    if (!AgxwPagingGpuDeadLocked(Adapter))
-        AgxwG17RenderNoteFlushTlb(Adapter);
-    (VOID)InterlockedIncrement(&Adapter->PagingChangeFlushes);
-    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
-    /* Boot 2 (M3, case A; the coordinator's ruling): the invalidate's
-     * delivery to the GPU is not established, so a walked process whose valid
-     * entry changed never runs again: marked (rule A detail 39; its submits
-     * are refused, G17Render.c's mark check), counted and journalled; the
-     * fence worker retires its walked slot. */
+    /* Item 50 (H2):
+     * - Process == NULL (multi-owner un-naming, system, COPY): flush active
+     *   translations globally (VMALLE1OS).
+     * - Process != NULL and currently published in hardware TTBAT[ctx]: flush
+     *   that ASID via native TLBI ASIDE1OS(ctx) after dsb sy.
+     * - Process != NULL and NOT currently published in hardware TTBAT: skip
+     *   immediate TLBI (already flushed at retract and flushed again at next
+     *   publish before submit). */
+    needs_flush = (Process == NULL) ||
+                  AgxwG17RenderProcessPublishedLocked(Adapter, Process, &active_context);
+    if (needs_flush) {
+        KeMemoryBarrier();
+        if (!AgxwPagingGpuDeadLocked(Adapter)) {
+            if (Process != NULL && active_context != 0u)
+                AgxwG17RenderFlushAsidLocked(Adapter, active_context);
+            else
+                AgxwG17RenderNoteFlushTlb(Adapter);
+        }
+        (VOID)InterlockedIncrement(&Adapter->PagingChangeFlushes);
+        (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
+    }
     if (Process == NULL || !AgxwG17RenderProcessWalkedLocked(Adapter, Process))
         return;
     AgxwPagingWalkedChangeLocked(Adapter, Process, Kind);
-    AgxwG17RenderNoteDroppedLocked(
-        Adapter, Process,
-        agxw_g17_ddi_drop_where(
-            (uint32_t)Operation, Level, 0u, AGXW_RULE_A_DETAIL_WALKED_CHANGE,
-            (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
-                Adapter, Process, Va, AGXW_RULE_A_DETAIL_WALKED_CHANGE, (ULONG)Operation, Level,
-                Kind)),
-        STATUS_SUCCESS, agxw_g17_ddi_drop_detail(Va, Changed, 0u, 0, 0, 0),
-        InterlockedIncrement(&Adapter->PagingDroppedUpdates));
 }
 
 /* Boot 2 (M3, case B): Process (or, with AnyProcess, any process) is walked
@@ -5559,6 +5662,51 @@ static BOOLEAN AgxwPageIsTwinCanonicalLocked(PAGXW_ADAPTER Adapter, uint64_t Phy
     return FALSE;
 }
 
+/* C2 round 4 (N-3): TRUE when Physical is the canonical page of a live twin
+ * that is actually active as a table (a root, or referenced by a valid entry
+ * of another live twin). Stale/freed leaf twins whose canonical page VidMm
+ * later reuses for an allocationless aperture DMA mapping return FALSE so they
+ * fall through to the ordinary partial-leaf path without marking the process. */
+static BOOLEAN AgxwPageIsActiveTableTwinCanonicalLocked(PAGXW_ADAPTER Adapter, uint64_t Physical)
+{
+    ULONG index;
+
+    if (Adapter == NULL || Adapter->PageTableShadows == NULL)
+        return FALSE;
+    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+        uint64_t frame;
+        ULONG other;
+
+        if (!shadow->InUse || shadow->CanonicalPhysicalAddress != Physical)
+            continue;
+        if (shadow->RootOwner != NULL)
+            return TRUE;
+        if (shadow->HardwarePhysicalAddress.QuadPart <= 0)
+            continue;
+        frame = (uint64_t)shadow->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS;
+        for (other = 0u; other < Adapter->PageTableShadowCapacity; other++) {
+            PAGXW_PAGE_TABLE_SHADOW parent = &Adapter->PageTableShadows[other];
+            const volatile LONG64 *entries;
+            ULONG entry;
+
+            if (!parent->InUse || parent == shadow || parent->HardwareCpuAddress == NULL)
+                continue;
+            if (parent->LevelRecorded && parent->TableLevel == 0u &&
+                parent->OwnerProcess != NULL)
+                continue;
+            entries = (const volatile LONG64 *)parent->HardwareCpuAddress;
+            for (entry = 0u; entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
+                uint64_t val = (uint64_t)entries[entry];
+
+                if ((val & NTASI_AGX_UAT_PTE_VALID) != 0u && AgxwUatEntryFrame(val) == frame)
+                    return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
 /* Rule B (MEMORY-MODEL.md): an entry whose table page has no twin to be had
  * (the resolver gives a TABLE request no address, or the child's twin cannot
  * be made because the reserve is exhausted) is staged invalid and counted in
@@ -6759,13 +6907,18 @@ static NTSTATUS AgxwUpdatePageTable(
         Update->hAllocation == NULL && Update->hProcess != NULL &&
         Update->NumPageTableEntries == 1u && flags == 0x2u) {
         struct agxw_dxgk_pte shape_pte;
+        BOOLEAN is_aperture;
 
-        if (AgxwDxgkPteConvert(&Update->pPageTableEntries[0], &shape_pte) && shape_pte.valid &&
-            AgxwNormalizeDxgkPteLocked(Adapter, &shape_pte, (SIZE_T)AGXW_WDDM_PAGE_SIZE,
-                                       AGXW_RESOLVE_LEAF, Update->hProcess) &&
-            AgxwPageIsTwinCanonicalLocked(Adapter, shape_pte.page_address))
-            return AgxwUpdateRefuse(
-                Adapter, AGXW_UPDATE_DETAIL_TABLE_AS_DATA, STATUS_INVALID_PARAMETER);
+        if (AgxwDxgkPteConvert(&Update->pPageTableEntries[0], &shape_pte) && shape_pte.valid) {
+            is_aperture = shape_pte.segment != 0u;
+            if (AgxwNormalizeDxgkPteLocked(Adapter, &shape_pte, (SIZE_T)AGXW_WDDM_PAGE_SIZE,
+                                           AGXW_RESOLVE_LEAF, Update->hProcess) &&
+                (is_aperture
+                     ? AgxwPageIsActiveTableTwinCanonicalLocked(Adapter, shape_pte.page_address)
+                     : AgxwPageIsTwinCanonicalLocked(Adapter, shape_pte.page_address)))
+                return AgxwUpdateRefuse(
+                    Adapter, AGXW_UPDATE_DETAIL_TABLE_AS_DATA, STATUS_INVALID_PARAMETER);
+        }
     }
     if (!use64k && Update->PageTableLevel == 0u &&
         Update->hAllocation == NULL && Update->hProcess == NULL &&

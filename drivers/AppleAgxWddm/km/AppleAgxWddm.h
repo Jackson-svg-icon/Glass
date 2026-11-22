@@ -5067,6 +5067,7 @@ PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops);
 PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical);
 VOID AgxwG17SessionTlbiAll(VOID);
+VOID AgxwG17SessionTlbiAsid(uint32_t Asid);
 VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result);
 /* Job memory pool (FAILURE-MODEL.md A7, AppleAgxWddmG17.c): contiguous
  * write-combined blocks for agxw_g17_job_memory_plan, made by a system work
@@ -5160,6 +5161,9 @@ BOOLEAN AgxwG17RenderJournalQueryFirst(PAGXW_ADAPTER Adapter, ULONG Type, LONG S
 /* 0.20.3.0 U2c: a failing query's probe write is due (first pair, or a second since the last). */
 BOOLEAN AgxwG17RenderQueryFailureWriteDue(PAGXW_ADAPTER Adapter, BOOLEAN FirstPair);
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context);
+BOOLEAN AgxwG17RenderProcessPublishedLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process,
+                                            _Out_opt_ uint32_t *Context);
 /* DeviceLock held. Besides STATUS_SUCCESS, two answers are about this VM's
  * slot alone (REFUSALS-FATAL bug 4): AGXW_G17_SET_ROOT_NOT_READY, the VM has
  * no TTBAT slot, context or empty root assigned; AGXW_G17_SET_ROOT_SLOT_TAKEN,
@@ -5208,6 +5212,11 @@ BOOLEAN AgxwG17RenderVmWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint32_t
                                   uint64_t *TtbatPhysical);
 /* 0 and *Value when Physical lies in the G17 TTBS region, else -1. */
 int AgxwG17RenderTtbsRead64(PAGXW_ADAPTER Adapter, uint64_t Physical, uint64_t *Value);
+/* Item 50: VM-aware TTBS read; returns VmId's recorded Ttb[0..1] when Physical
+ * targets that VM's shared TTBAT slot even while another VM occupies hardware
+ * TTBAT, falling back to AgxwG17RenderTtbsRead64 otherwise. */
+int AgxwG17RenderVmTtbsRead64(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Physical,
+                              uint64_t *Value);
 NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContext,
                                            PAGXW_CONTEXT *Context, uint32_t *VmId);
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,

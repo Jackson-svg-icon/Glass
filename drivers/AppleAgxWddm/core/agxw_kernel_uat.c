@@ -1019,6 +1019,46 @@ int agxw_kernel_uat_reconcile_pages(
     return AGXW_KERNEL_UAT_OK;
 }
 
+int agxw_kernel_uat_adopt_mapping(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    uint32_t page_count)
+{
+    struct agxw_kernel_uat_mapping *mapping;
+    int mapping_conflict = 0;
+    struct ntasi_agx_uat_params geometry = {
+        mapper && mapper->geometry_id <= 1u ? (mapper->geometry_id ? 42u : 39u) : 0u,
+        mapper && mapper->geometry_id == 1u ? 42u : 0u};
+
+    if (mapper == NULL) {
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    if (mapper->configured == 0u || !agxw_kernel_uat_geometry_valid(&geometry)) {
+        return AGXW_KERNEL_UAT_ERR_NOT_CONFIGURED;
+    }
+    if (!agxw_kernel_uat_range_valid(mapper, device_address, page_count)) {
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    if (mapper->transaction_active != 0u || mapper->recovery_required != 0u) {
+        return mapper->recovery_required != 0u
+                   ? AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED
+                   : AGXW_KERNEL_UAT_ERR_STATE;
+    }
+    if (agxw_kernel_uat_mapping_for_unmap(mapper, device_address, page_count) != NULL) {
+        return AGXW_KERNEL_UAT_OK;
+    }
+    mapping = agxw_kernel_uat_mapping_for_map(mapper, device_address, page_count,
+                                              &mapping_conflict);
+    if (mapping == NULL) {
+        return mapping_conflict != 0 ? AGXW_KERNEL_UAT_ERR_CONFLICT
+                                     : AGXW_KERNEL_UAT_ERR_NO_SPACE;
+    }
+    mapping->device_address = device_address;
+    mapping->page_count = page_count;
+    mapping->in_use = 1;
+    mapper->mapping_count++;
+    return AGXW_KERNEL_UAT_OK;
+}
+
 int agxw_kernel_uat_unmap_pages(
     struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
     uint32_t page_count, struct ntasi_agx_uat_path_snapshot *journal,

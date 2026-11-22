@@ -33,6 +33,8 @@
 #define AGXW_G17_TABLES (2u * AGXW_KERNEL_UAT_MAX_TABLES + 16u)
 #define AGXW_G17_BUNDLE_MAX (8u << 20)
 #define AGXW_ARM64_TLBI_VMALLE1OS ARM64_SYSINSTR(1, 0, 8, 1, 0)
+/* Boot 183 verified native OS-form ASID invalidation (Xt = (asid & 0xffff) << 48). */
+#define AGXW_ARM64_TLBI_ASIDE1OS ARM64_SYSINSTR(1, 0, 8, 1, 2)
 #define AGXW_ARM64_CNTVCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 2)
 /* Trapped by Aura on T8142 and answered with the live host counter: the
  * physical count native Linux reads as CNTVCT, without the guest's stolen
@@ -268,6 +270,15 @@ static void AgxwG17TlbiAll(void *Context)
     AGXW_UNUSED(Context);
     __dsb(_ARM64_BARRIER_SY);
     __sys(AGXW_ARM64_TLBI_VMALLE1OS, 0);
+    __dsb(_ARM64_BARRIER_SY);
+    __isb(_ARM64_BARRIER_SY);
+}
+
+static void AgxwG17TlbiAsid(void *Context, uint32_t Asid)
+{
+    AGXW_UNUSED(Context);
+    __dsb(_ARM64_BARRIER_SY);
+    __sys(AGXW_ARM64_TLBI_ASIDE1OS, (__int64)(((uint64_t)(Asid & 0xffffu)) << 48));
     __dsb(_ARM64_BARRIER_SY);
     __isb(_ARM64_BARRIER_SY);
 }
@@ -1146,7 +1157,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     static const struct agxw_g17_boot_ops ops = {
         NULL,           AgxwG17Read32, AgxwG17Write32, AgxwG17Read64,
         AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
-        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma};
+        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid};
     struct agxw_g17_platform *p;
     struct agxw_g17_boot_ops bound;
     NTSTATUS status;
@@ -1238,7 +1249,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     static const struct agxw_g17_boot_ops ops = {
         NULL,           AgxwG17Read32, AgxwG17Write32, AgxwG17Read64,
         AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
-        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma};
+        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid};
     struct agxw_g17_platform *p;
     struct agxw_g17_boot_ops bound;
     NTSTATUS status;
@@ -1674,6 +1685,11 @@ PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Phys
 VOID AgxwG17SessionTlbiAll(VOID)
 {
     AgxwG17TlbiAll(NULL);
+}
+
+VOID AgxwG17SessionTlbiAsid(uint32_t Asid)
+{
+    AgxwG17TlbiAsid(NULL, Asid);
 }
 
 /* PASSIVE_LEVEL, no lock held. The same values the probe writes

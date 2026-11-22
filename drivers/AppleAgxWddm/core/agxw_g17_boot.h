@@ -159,6 +159,9 @@ struct agxw_g17_boot_ops {
      * return zeroed, physically contiguous, never-freed memory. */
     int (*alloc_dma)(void *context, uint32_t role, uint8_t endpoint, uint64_t size,
                      uint64_t *physical);
+    /* Optional ASID-scoped invalidation: dsb sy; tlbi aside1os, asid<<48;
+     * dsb sy; isb. When NULL, callers fall back to tlbi_all. */
+    void (*tlbi_asid)(void *context, uint32_t asid);
 };
 
 struct agxw_g17_boot_config {
@@ -592,6 +595,9 @@ int agxw_g17_boot_redirect_context(struct agxw_g17_boot *boot, uint32_t ctx, uin
 int agxw_g17_boot_read_context(const struct agxw_g17_boot *boot, uint32_t ctx, uint64_t out[2]);
 /* Invalidate GPU translations (dsb sy; tlbi; dsb sy) after a mapping change. */
 void agxw_g17_boot_invalidate(struct agxw_g17_boot *boot);
+/* Invalidate GPU translations for one UAT ASID / TTBAT slot (ASIDE1OS, or
+ * VMALLE1OS when ops.tlbi_asid is NULL). */
+void agxw_g17_boot_invalidate_asid(struct agxw_g17_boot *boot, uint32_t asid);
 
 /* ---- WDDM device-VM driver objects (security fix 1c/1d) ---- */
 /* One driver object a job mapped into a WDDM device VM: `pages` 16 KiB pages

@@ -870,7 +870,8 @@ static int AgxwSubmitG17Read64(
 
     if (context == NULL || context->Adapter == NULL || Value == NULL)
         return -1;
-    if (AgxwG17RenderTtbsRead64(context->Adapter, PhysicalAddress, Value) == 0)
+    if (AgxwG17RenderVmTtbsRead64(
+            context->Adapter, context->VmId, PhysicalAddress, Value) == 0)
         return 0;
     return AgxwSubmitResolveRetainedPhysical(
         Context, PhysicalAddress, Value, sizeof(*Value));

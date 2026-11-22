@@ -47,6 +47,8 @@
 #define AGXW_G17R_MAGIC 0x52373147u /* 'G17R' */
 #define AGXW_G17R_PAGE 0x4000u
 #define AGXW_G17R_PENDING 8u
+#define AGXW_G17R_PENDING_GLOBAL AGXW_VM_G17_FENCES
+#define AGXW_G17R_HANDOFF_JOURNAL 16
 #define AGXW_G17R_PAYLOAD_MAX 1024u
 #define AGXW_G17R_TABLES 1024u
 /* Slots 1..63 are live device VMs (indexed by VmId); 64..127 hold the jobs of
@@ -79,6 +81,7 @@
 static const struct ntasi_agx_uat_prot AgxwG17rObjectProt = {1, 2, 1, 0, 2, 0, 1};
 
 typedef struct _AGXW_G17R_PENDING_SUBMIT {
+    ULONG Slot; /* Item 50: submitting VM slot (global FIFO pending queue) */
     UINT Fence;
     uint32_t Bytes;
     AGXW_PRIMARY_WRITE_SET *PrimaryWrites;
@@ -122,6 +125,7 @@ typedef struct _AGXW_G17R_VM {
     /* A11: this device took a retained job over at CreateDevice (with its
      * TTBAT slot); the job is rebound to this VM at the first submit. */
     BOOLEAN HandOff;
+    BOOLEAN PoolsAliased; /* Item 50: driver pools have been aliased into this VM */
     ULONG HandOffFrom; /* the retained record it came from, reused at destroy */
     /* A12: this device's ordinal among those that bound the boot's job (1 =
      * the one that opened it) and the job's generation when it bound; 0 / 0
@@ -286,11 +290,30 @@ typedef struct _AGXW_G17R_STATE {
     /* Boot 2, item 18 (interlocked): the routine churn records seen, by kind
      * (AgxwG17rChurnCount): CREATE_PROCESS's PENDING reservation entry and
      * its OK, CREATE_DEVICE's OK, DESTROY_DEVICE's OK. */
-    volatile LONG ChurnCounts[4];
+    volatile LONG ChurnCounts[5];
     /* Boot 2, L8 (DeviceLock): a published job's trace was opened or scheduled
      * in this session; the refused opens' traces kept from replacing it. */
     BOOLEAN PublishedJobSeen;
     volatile LONG PersistRefusedKept;
+    /* Item 50 (per-submit multi-process hand-off, DeviceLock): one shared
+     * TTBAT context slot (slot 5) and one shared render/compute job handed
+     * between live client VMs on submit using hardware-proven TLBI ASIDE1OS. */
+    uint32_t SharedContext;  /* TTBAT slot 5 (0 in legacy stand-ins) */
+    ULONG ActiveSlot;        /* VM slot currently published in hardware TTBAT, 0 = retracted */
+    uint64_t ActiveRoot;     /* root PA currently in hardware TTBAT[SharedContext] */
+    BOOLEAN TtbatPublished;  /* hardware TTBAT[SharedContext] has been written at least once */
+    uint64_t EmptyRoot;      /* shared permanently-zeroed 16 KiB upper/retract root */
+    PUCHAR EmptyRootCpu;
+    struct agxw_g17_job *SharedJob;
+    ULONG SharedJobOwner;    /* VM slot currently bound as SharedJob->vm (0 = parked) */
+    ULONG InflightSlot;      /* VM slot with a generation currently in flight (0 = idle) */
+    struct agxw_g17_vm_object *SharedObjects;
+    uint64_t *SharedCheckPages;
+    struct ntasi_agx_uat_path_snapshot *SharedCheckJournal;
+    AGXW_G17R_PENDING_SUBMIT *PendingQueue; /* AGXW_G17R_PENDING_GLOBAL FIFO across VMs */
+    uint32_t PendingHead;
+    uint32_t PendingCount;
+    volatile LONG HandOffSwitches; /* persisted as AgxwG17HandOffSwitches */
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -346,6 +369,7 @@ static volatile LONG *AgxwG17rChurnCount(AGXW_G17R_STATE *St, USHORT Ddi, USHORT
     return Ddi == AGXW_G17_DDI_CREATE_PROCESS   ? &St->ChurnCounts[1]
            : Ddi == AGXW_G17_DDI_CREATE_DEVICE  ? &St->ChurnCounts[2]
            : Ddi == AGXW_G17_DDI_DESTROY_DEVICE ? &St->ChurnCounts[3]
+           : Ddi == AGXW_G17_DDI_SET_ROOT       ? &St->ChurnCounts[4]
                                                 : NULL;
 }
 
@@ -889,14 +913,14 @@ static VOID AgxwG17rWriteSetRootCounts(AGXW_G17R_STATE *St, HANDLE Key)
  *   refusals, reason 45); AgxwG17BindsDroppedRefused (reason 40). */
 static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 {
-    static const PCWSTR names[11] = {
+    static const PCWSTR names[12] = {
         L"AgxwG17WalkedSlotsRetired",   L"AgxwG17WalkedHandOffsRefused", L"AgxwRefusedFenceSeen",
         L"AgxwRefusedFenceCompleted",   L"AgxwRefusedFenceCovered",      L"AgxwRefusedFenceLateSilenced",
         L"AgxwRefusedFenceOverflow",    L"AgxwSubmitOutOfOrder",         L"AgxwJ813NoProducerRefused",
-        L"AgxwG17BindsDroppedRefused",  L"AgxwG17PersistRefusedKept"};
+        L"AgxwG17BindsDroppedRefused",  L"AgxwG17PersistRefusedKept",    L"AgxwG17HandOffSwitches"};
     PAGXW_ADAPTER adapter = St->Adapter;
     UNICODE_STRING name;
-    ULONG values[11];
+    ULONG values[12];
     ULONG i;
 
     values[0] = (ULONG)InterlockedCompareExchange(&St->WalkedSlotsRetired, 0, 0);
@@ -912,6 +936,7 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
         values[8] += (ULONG)InterlockedCompareExchange(&adapter->J813NoProducerRefused[i], 0, 0);
     values[9] = (ULONG)InterlockedCompareExchange(&St->BindsDroppedRefused, 0, 0);
     values[10] = (ULONG)InterlockedCompareExchange(&St->PersistRefusedKept, 0, 0); /* L8 */
+    values[11] = (ULONG)InterlockedCompareExchange(&St->HandOffSwitches, 0, 0);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -1081,8 +1106,12 @@ static int32_t AgxwG17rUatWrite(void *Context, const struct agxw_kernel_uat_page
 
 static void AgxwG17rUatTlbi(void *Context)
 {
-    AGXW_UNUSED(Context);
-    AgxwG17SessionTlbiAll();
+    AGXW_G17R_STATE *st = (AGXW_G17R_STATE *)Context;
+
+    if (st != NULL && st->SharedContext != 0u)
+        AgxwG17SessionTlbiAsid(st->SharedContext);
+    else
+        AgxwG17SessionTlbiAll();
 }
 
 /* VidMm's tables are reached through their retained hardware twins; tables
@@ -1105,6 +1134,8 @@ static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_
                 break;
             }
         }
+        if (cpu == 0u && st->EmptyRootCpu != NULL && st->EmptyRoot == Physical)
+            cpu = (uint64_t)(ULONG_PTR)st->EmptyRootCpu;
         for (ULONG v = 1; cpu == 0u && v < AGXW_G17R_SLOTS; v++)
         {
             if (st->Vm[v].EmptyRootCpu != NULL && st->Vm[v].EmptyRoot == Physical)
@@ -1122,21 +1153,18 @@ static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_
 /* ---- VM backend (CreateDevice / DestroyDevice, DeviceLock held) --------------------- */
 
 static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot);
+static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St);
 static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag);
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
 static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St);
+static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Where);
+static int AgxwG17rPublishActiveLocked(AGXW_G17R_STATE *St, ULONG Slot, USHORT Ddi, ULONG Where);
+static VOID AgxwG17rParkSharedJobLocked(AGXW_G17R_STATE *St, ULONG FromSlot);
+static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
+                                          USHORT Ddi, ULONG ContextId, BOOLEAN *Lost);
 
-/* A12, A13 (job items 91, 92): return a retained job to a first open's state,
- * its allocators' firmware ring counters included, before any later device's
- * VM can map its objects; the rebind refuses a job that is not scrubbed. 46 MB
- * of write-combined memset (the 256x256 geometry; boot 101: 5.1 and 4.1 ms),
- * so never in a submit: DestroyDevice (retain) and, if that one
- * was refused, CreateDevice, both at PASSIVE under DeviceLock and before the
- * next device's SetRootPageTable. Journals Ddi / SCRUB. Returns TRUE when the
- * job may be handed over (scrubbed now, or since its last alias, or not
- * required: the bring-up opt-out, agxw_g17_job_scrub_enforced). */
 /* Microseconds since `Start` on the performance counter. The interrupt-time
  * clock moves in timer ticks (boot 102's hand-offs read 16856 and 0 us). */
 static uint64_t AgxwG17rElapsedUs(LARGE_INTEGER Start, LARGE_INTEGER Frequency)
@@ -1146,29 +1174,6 @@ static uint64_t AgxwG17rElapsedUs(LARGE_INTEGER Start, LARGE_INTEGER Frequency)
     if (Frequency.QuadPart <= 0 || end.QuadPart <= Start.QuadPart)
         return 0;
     return (uint64_t)(end.QuadPart - Start.QuadPart) * 1000000u / (uint64_t)Frequency.QuadPart;
-}
-
-static BOOLEAN AgxwG17rScrubLocked(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, USHORT Ddi,
-                                   ULONG Where)
-{
-    LARGE_INTEGER frequency, start;
-    uint64_t elapsedUs;
-    int result;
-
-    if (Job == NULL || !agxw_g17_job_handoff_ready(Job))
-        return FALSE;
-    if (Job->scrubbed || !agxw_g17_job_scrub_enforced(Job))
-        return TRUE; /* scrubbed since its last alias, or the bring-up opt-out */
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return FALSE;
-    start = KeQueryPerformanceCounter(&frequency);
-    result = agxw_g17_job_scrub(Job);
-    elapsedUs = AgxwG17rElapsedUs(start, frequency);
-    AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_SCRUB, result, Where,
-                   result == 0 ? ((ULONGLONG)(Job->scrub_bytes / AGXW_G17R_PAGE) << 32) |
-                                     (elapsedUs > 0xffffffffu ? 0xffffffffu : elapsedUs)
-                               : Job->scrub_detail);
-    return result == 0;
 }
 
 /* A12: which device holds the job, in which hand-off mode, and the
@@ -1190,24 +1195,101 @@ static VOID AgxwG17rRecordBinding(AGXW_G17R_STATE *St, USHORT Ddi, const AGXW_G1
                        ((ULONGLONG)(used & 0xfffffu) << 20) | (generation & 0xfffffu));
 }
 
-/* A11: a retained job session the next device can take over: idle, healthy,
- * its last generation retired (agxw_g17_job_handoff_ready), no fence left. One
- * graph exists per boot (job item 90), so at most one record qualifies.
- * JobBroken / Stale describe the old VM (its mappings or root), not the job:
- * the next device gets fresh aliases under its own root. */
-static ULONG AgxwG17rFindHandOffLocked(AGXW_G17R_STATE *St)
+/* Item 50 (H1, H2, H5, H10), DeviceLock held: retract the currently published
+ * client VM from hardware TTBAT[SharedContext] by writing (EmptyRoot, EmptyRoot)
+ * and issuing TLBI ASIDE1OS(SharedContext). Must be called only when no work
+ * is in flight (or after a fault/stop). */
+static int AgxwG17rRetractActiveLocked(AGXW_G17R_STATE *St, USHORT Ddi, ULONG Where)
 {
-    for (ULONG v = AGXW_VM_CONTEXT_COUNT; v < AGXW_VM_CONTEXT_COUNT + St->NextRetained; v++)
-    {
-        AGXW_G17R_VM *r = &St->Vm[v];
+    uint32_t ctx;
+    uint64_t empty;
+    int result;
 
-        if (r->Retained && r->Job != NULL && r->Context != 0u && !r->Inflight &&
-            r->PendingCount == 0u &&
-            (St->ContextsRetained & (UINT64_C(1) << r->Context)) != 0u &&
-            agxw_vm_g17_fence_live(&St->Fences, v) == 0u && agxw_g17_job_handoff_ready(r->Job))
-            return v;
+    if (St == NULL || St->ActiveSlot == 0u)
+        return 0;
+    if (St->Adapter != NULL &&
+        InterlockedCompareExchange(&St->Adapter->G17GpuOff, 0, 0) != 0)
+    {
+        St->ActiveSlot = 0u;
+        St->ActiveRoot = 0u;
+        return 0;
     }
+    ctx = St->SharedContext != 0u ? St->SharedContext : St->Vm[St->ActiveSlot].Context;
+    if (ctx == 0u || St->EmptyRootCpu == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    empty = St->EmptyRoot | 1u | ((uint64_t)ctx << 48);
+    result = agxw_g17_boot_redirect_context(St->Boot, ctx, empty, empty);
+    if (result != 0)
+    {
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PUBLISH_FAILED, result, Where, empty);
+        return result;
+    }
+    St->TtbatPublished = TRUE;
+    St->ActiveSlot = 0u;
+    St->ActiveRoot = 0u;
     return 0;
+}
+
+/* Item 50 (H1, H2), DeviceLock held: publish Slot's recorded root into
+ * hardware TTBAT[SharedContext] under the firmware handoff lock and issue
+ * TLBI ASIDE1OS(SharedContext). */
+static int AgxwG17rPublishActiveLocked(AGXW_G17R_STATE *St, ULONG Slot, USHORT Ddi, ULONG Where)
+{
+    AGXW_G17R_VM *vm;
+    uint64_t readback[2] = {0, 0};
+    int result;
+
+    if (St == NULL || Slot == 0u || Slot >= AGXW_VM_CONTEXT_COUNT)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    vm = &St->Vm[Slot];
+    if (!vm->Assigned || !vm->Published || vm->Context == 0u)
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (St->ActiveSlot == Slot && St->ActiveRoot == vm->Root)
+        return 0;
+    result = St->TtbatPublished
+                 ? agxw_g17_boot_replace_context(St->Boot, vm->Context, vm->Ttb[0], vm->Ttb[1])
+                 : agxw_g17_boot_publish_context(St->Boot, vm->Context, vm->Ttb[0], vm->Ttb[1]);
+    if (result != 0)
+    {
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PUBLISH_FAILED, result, Where, vm->Ttb[0]);
+        return result;
+    }
+    St->TtbatPublished = TRUE;
+    (VOID)agxw_g17_boot_read_context(St->Boot, vm->Context, readback);
+    if (readback[0] != vm->Ttb[0] || readback[1] != vm->Ttb[1])
+    {
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PUBLISH_FAILED, AGXW_G17_BOOT_ERR_ROOTS, Where,
+                       readback[0]);
+        return AGXW_G17_BOOT_ERR_ROOTS;
+    }
+    St->ActiveSlot = Slot;
+    St->ActiveRoot = vm->Root;
+    return 0;
+}
+
+/* Item 50, DeviceLock held: detach the shared job from a live VM (for example
+ * at DestroyDevice or idle root move) and park its pointer on the single
+ * retained slot AGXW_VM_CONTEXT_COUNT so AgxwG17RenderCpuAccessReadyLocked
+ * continues checking agxw_g17_job_retirement_proven(SharedJob). */
+static VOID AgxwG17rParkSharedJobLocked(AGXW_G17R_STATE *St, ULONG FromSlot)
+{
+    AGXW_G17R_VM *park;
+
+    if (St == NULL || St->SharedJob == NULL)
+        return;
+    if (FromSlot != 0u && FromSlot < AGXW_VM_CONTEXT_COUNT && St->Vm[FromSlot].Job == St->SharedJob)
+        St->Vm[FromSlot].Job = NULL;
+    if (St->SharedJobOwner == FromSlot)
+        St->SharedJobOwner = 0u;
+    if (St->SharedJobOwner == 0u)
+    {
+        park = &St->Vm[AGXW_VM_CONTEXT_COUNT];
+        park->Retained = TRUE;
+        park->Context = St->SharedContext;
+        park->Job = St->SharedJob;
+        park->EmptyRoot = St->EmptyRoot;
+        park->EmptyRootCpu = St->EmptyRootCpu;
+    }
 }
 
 static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
@@ -1216,10 +1298,7 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     AGXW_G17R_STATE *st = AgxwG17rState(adapter);
     AGXW_G17R_VM *vm;
-    PUCHAR emptyCpu;
-    uint64_t emptyRoot, busy;
     uint32_t ctx;
-    ULONG from;
 
     if (st == NULL || VmId == 0u || VmId >= AGXW_VM_CONTEXT_COUNT || Description == NULL)
         return -1;
@@ -1236,52 +1315,16 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
                        STATUS_DEVICE_HARDWARE_ERROR, AGXW_G17R_WHERE(VmId, 0, 0), 0);
         return -3;
     }
-    /* A11 (boot 98): the job graph, queues 10/11 and PB/UMA slots are fixed
-     * and retained, so a second job cannot be opened. A retired one moves to
-     * this device with its TTBAT slot: its queues, channel configs and
-     * descriptors name that context. */
-    from = AgxwG17rFindHandOffLocked(st);
-    /* Boot 2, M3's call (c) (FAILURE-MODES-boot2-fence.md W11): a retained job
-     * whose context had an accepted submit is never handed over. A new process
-     * under that context could use the old process's translations, if the
-     * GPU still caches them. Its first submit's open is then refused BUSY
-     * (job item 90). */
-    if (from != 0u && (st->ContextsWalked & (UINT64_C(1) << st->Vm[from].Context)) != 0u)
+    /* Item 50 (lifts Boot 2 R1 & R2): every client VM shares the single user
+     * TTBAT context slot (slot 5) and one shared job handed off per submit via
+     * native TLBI ASIDE1OS. No TTBAT slot exhaustion under process churn. */
+    if (st->SharedContext == 0u)
+        st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
+    ctx = st->SharedContext;
+    if (st->EmptyRootCpu == NULL)
     {
-        (VOID)InterlockedIncrement(&st->WalkedHandOffsRefused);
-        AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_HANDOFF, STATUS_ACCESS_DENIED,
-                       AGXW_G17R_WHERE(VmId, st->Vm[from].Context, 0),
-                       ((ULONGLONG)from << 32) | st->Vm[from].Context);
-        from = 0;
-    }
-    /* A12: normally scrubbed when its device went; if not, here, before this
-     * device publishes a root. A job that cannot be scrubbed is not handed
-     * over (the first submit's open is then refused BUSY, job item 90). */
-    if (from != 0u && !AgxwG17rScrubLocked(st, st->Vm[from].Job, AGXW_G17_DDI_CREATE_DEVICE,
-                                           AGXW_G17R_WHERE(VmId, st->Vm[from].Context, 0)))
-        from = 0;
-    if (from != 0u)
-    {
-        ctx = st->Vm[from].Context;
-    }
-    else
-    {
-        busy = st->ContextsBusy | st->ContextsRetained | st->Boot->job_contexts |
-               st->ContextsWalked; /* boot 2, M3 (c) */
-        ctx = agxw_vm_g17_pick_context(busy);
-        if (ctx == 0u)
-        {
-            AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_CONTEXT_RANGE,
-                           STATUS_INSUFFICIENT_RESOURCES, AGXW_G17R_WHERE(VmId, 0, 0), busy);
-            return -4;
-        }
-    }
-    emptyRoot = vm->EmptyRoot;
-    emptyCpu = vm->EmptyRootCpu;
-    if (emptyCpu == NULL)
-    {
-        emptyCpu = AgxwG17SessionAllocate(AGXW_G17R_PAGE, FALSE, &emptyRoot);
-        if (emptyCpu == NULL)
+        st->EmptyRootCpu = AgxwG17SessionAllocate(AGXW_G17R_PAGE, FALSE, &st->EmptyRoot);
+        if (st->EmptyRootCpu == NULL)
         {
             AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_ALLOCATION,
                            STATUS_INSUFFICIENT_RESOURCES, AGXW_G17R_WHERE(VmId, ctx, 0), 0);
@@ -1289,45 +1332,20 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
         }
     }
     RtlZeroMemory(vm, sizeof(*vm));
-    vm->EmptyRoot = emptyRoot;
-    vm->EmptyRootCpu = emptyCpu;
+    vm->EmptyRoot = st->EmptyRoot;
+    vm->EmptyRootCpu = st->EmptyRootCpu;
     vm->Context = ctx;
     vm->Process = (HANDLE)(ULONG_PTR)Description->process_cookie;
     vm->Assigned = TRUE;
-    if (from != 0u)
-    {
-        /* The job and its per-job buffers move here; the record keeps its
-         * empty root and mapper (TTBAT[ctx] still names that root until this
-         * device's SetRootPageTable) and is reused when this device goes. */
-        AGXW_G17R_VM *r = &st->Vm[from];
-
-        vm->Job = r->Job;
-        vm->Pending = r->Pending;
-        vm->Objects = r->Objects;
-        vm->CheckPages = r->CheckPages;
-        vm->CheckJournal = r->CheckJournal;
-        vm->HandOff = TRUE;
-        vm->HandOffFrom = from;
-        r->Job = NULL;
-        r->Pending = NULL;
-        r->Objects = NULL;
-        r->CheckPages = NULL;
-        r->CheckJournal = NULL;
-        r->ObjectCount = 0;
-        st->ContextsRetained &= ~(UINT64_C(1) << ctx);
-        AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_HANDOFF, STATUS_SUCCESS,
-                       AGXW_G17R_WHERE(VmId, ctx, 0),
-                       ((ULONGLONG)from << 32) | vm->Job->generation);
-    }
     st->ContextsBusy |= UINT64_C(1) << ctx;
     AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS,
                    AGXW_G17R_WHERE(VmId, ctx, 0), Description->pasid);
     return 0;
 }
 
-/* Fix 3: service this slot (and only it) until it is idle or the bound runs
- * out. DeviceLock is held: the poll worker cannot race; retired fences stay
- * RETIRED in the ring and are reported by the next poll, with no lock held. */
+/* Fix 3 + Item 50: service the shared job (whichever VM is currently in flight
+ * or ahead in the global FIFO pending queue) until Slot has no work in flight
+ * or queued, or the bound runs out. DeviceLock held. */
 static BOOLEAN AgxwG17rWaitIdleLocked(AGXW_G17R_STATE *St, ULONG Slot, ULONG Ms)
 {
     AGXW_G17R_VM *vm = &St->Vm[Slot];
@@ -1343,7 +1361,7 @@ static BOOLEAN AgxwG17rWaitIdleLocked(AGXW_G17R_STATE *St, ULONG Slot, ULONG Ms)
          * here, as the poll would, rather than retire or publish anything
          * after dxgkrnl's ResetFromTimeout. */
         if (AgxwG17rTakeTimeoutLocked(St) || InterlockedCompareExchange(&St->Lost, 0, 0) != 0 ||
-            vm->Job == NULL || AgxwG17rServiceSlotLocked(St, Slot) < 0)
+            (St->SharedJob == NULL && vm->Job == NULL) || AgxwG17rServiceActiveLocked(St) < 0)
             return FALSE;
         if (!vm->Inflight && vm->PendingCount == 0u)
             return TRUE;
@@ -1361,7 +1379,7 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
     AGXW_G17R_STATE *st = AgxwG17rState(adapter);
     AGXW_G17R_VM *vm;
     BOOLEAN idle;
-    uint32_t ctx, action;
+    uint32_t ctx;
     ULONG where;
     int result = 0;
 
@@ -1373,44 +1391,10 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
         return 0;
     ctx = vm->Context;
     where = AGXW_G17R_WHERE(VmId, ctx, 0);
-    /* Boot 2, M3's call (c) (W12): a walked context's VM went; the context is
-     * retired until reboot. Counted once per context. */
-    if (ctx < 64u && (st->ContextsWalked & ~st->ContextsWalkedRetired & (UINT64_C(1) << ctx)) != 0u)
-    {
-        st->ContextsWalkedRetired |= UINT64_C(1) << ctx;
-        (VOID)InterlockedIncrement(&st->WalkedSlotsRetired);
-    }
-    /* Fix 3: never return while the GPU may still use VidMm's root. */
+    /* Fix 3 + Item 50 H10: never return while the GPU may still use VidMm's root. */
     idle = AgxwG17rWaitIdleLocked(st, VmId, AGXW_G17R_DESTROY_WAIT_MS);
     AgxwG17rRecordBinding(st, AGXW_G17_DDI_DESTROY_DEVICE, vm, where);
-    action = agxw_vm_g17_destroy_action(vm->Published, vm->Job != NULL, idle);
-    if ((action & AGXW_VM_G17_DESTROY_CLEAR) != 0u)
-    {
-        result = agxw_g17_boot_redirect_context(st->Boot, ctx, 0, 0);
-        if (result != 0) /* could not clear: name the empty root instead */
-            action |= AGXW_VM_G17_DESTROY_REDIRECT | AGXW_VM_G17_DESTROY_RETAIN;
-    }
-    if ((action & AGXW_VM_G17_DESTROY_REDIRECT) != 0u)
-    {
-        uint64_t empty = vm->EmptyRoot | 1u | ((uint64_t)ctx << 48);
-
-        result = agxw_g17_boot_redirect_context(st->Boot, ctx, empty, empty);
-        if (result == 0)
-        {
-            vm->Redirected = TRUE;
-            vm->Ttb[0] = vm->Ttb[1] = empty;
-            AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_REDIRECTED,
-                           STATUS_SUCCESS, where, empty);
-        }
-        else
-        {
-            /* The slot may still name a root VidMm is about to free: stop. */
-            action |= AGXW_VM_G17_DESTROY_LOSE | AGXW_VM_G17_DESTROY_RETAIN;
-            AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_PUBLISH_FAILED,
-                           result, where, vm->Ttb[0]);
-        }
-    }
-    if ((action & AGXW_VM_G17_DESTROY_LOSE) != 0u)
+    if (!idle)
     {
         struct agxw_vm_g17_fence *f =
             vm->Inflight ? agxw_vm_g17_fence_find(&st->Fences, vm->InflightFence, VmId) : NULL;
@@ -1422,59 +1406,53 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
             f->state = AGXW_VM_G17_FENCE_FAULTED; /* reported: the adapter is lost */
         if (st->Boot->running && !st->Boot->faulted)
             agxw_g17_boot_fault(st->Boot, AGXW_G17_JOB_ERR_TIMEOUT, 0x44535452u /* 'DSTR' */);
-        AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_TIMEOUT); /* boot 2: the GPU off first */
+        AgxwG17rLose(st, st->SharedJob != NULL ? st->SharedJob : vm->Job, AGXW_G17_JOB_ERR_TIMEOUT);
         AgxwG17rDropOutstanding(st);
-    }
-    if ((action & AGXW_VM_G17_DESTROY_RETAIN) != 0u)
-    {
-        /* Fix 2: the job, its tables, its empty root and its fences move to a
-         * retained slot the poll keeps servicing. The TTBAT slot is never
-         * handed out again. Nothing is freed. */
-        /* A11: a job this device took over goes back to the record it came
-         * from, so successive devices do not use up the 64 records. */
-        ULONG slot = vm->HandOffFrom != 0u ? vm->HandOffFrom : AGXW_VM_CONTEXT_COUNT + st->NextRetained;
-
-        st->ContextsRetained |= UINT64_C(1) << ctx;
-        if (vm->HandOffFrom != 0u || st->NextRetained < AGXW_G17R_RETAINED)
+        if (st->ActiveSlot == VmId)
+            (VOID)AgxwG17rRetractActiveLocked(st, AGXW_G17_DDI_DESTROY_DEVICE, where);
+        if (st->SharedJobOwner == VmId)
+            AgxwG17rParkSharedJobLocked(st, VmId);
+        if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
         {
-            if (vm->HandOffFrom == 0u)
-                st->NextRetained++;
-            st->Vm[slot] = *vm;
-            st->Vm[slot].Retained = TRUE;
-            st->Vm[slot].Assigned = FALSE;
-            st->Vm[slot].HandOff = FALSE;
-            st->Vm[slot].HandOffFrom = 0;
-            (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, slot);
-            AgxwG17rSyncOutstanding(st); /* A9: a relocated head keeps its clock */
-            /* A12: the slot no longer names this VM; nothing it left in the
-             * driver objects may reach the next device. */
-            (VOID)AgxwG17rScrubLocked(st, st->Vm[slot].Job, AGXW_G17_DDI_DESTROY_DEVICE, where);
+            (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, AGXW_VM_CONTEXT_COUNT);
+            AgxwG17rSyncOutstanding(st);
         }
-        else if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
-        {
-            /* No record left to service them: fail them rather than starve.
-             * Boot 2: only once the GPU is off. */
-            AgxwG17rHaltLocked(st, AGXW_G17_JOB_ERR_STATE, AGXW_G17R_HALT_DROP);
-            (VOID)agxw_vm_g17_fence_drop(&st->Fences, VmId);
-            if (adapter->G17PrimaryWriteContract)
-                AgxwG17rDropOutstanding(st); /* preserve backing before vm is zeroed */
-            AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_STATE);
-        }
-        AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_RETAINED, result, where,
-                       ((ULONGLONG)action << 32) | slot);
-        RtlZeroMemory(vm, sizeof(*vm)); /* the retained record keeps the empty root */
+        RtlZeroMemory(vm, sizeof(*vm));
         return 0;
     }
-    st->ContextsBusy &= ~(UINT64_C(1) << ctx);
-    AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS, where,
-                   action);
+    /* Item 50 H10: if this VM is currently published in hardware TTBAT,
+     * retract to the shared empty root and issue TLBI ASIDE1OS(ctx) before
+     * returning so VidMm may safely reclaim this VM's root page. */
+    if (st->ActiveSlot == VmId)
     {
-        uint64_t emptyRoot = vm->EmptyRoot;
-        PUCHAR emptyCpu = vm->EmptyRootCpu;
-        RtlZeroMemory(vm, sizeof(*vm));
-        vm->EmptyRoot = emptyRoot; /* cleared from TTBAT; reused by the next device */
-        vm->EmptyRootCpu = emptyCpu;
+        result = AgxwG17rRetractActiveLocked(st, AGXW_G17_DDI_DESTROY_DEVICE, where);
+        if (result == 0)
+        {
+            vm->Redirected = TRUE;
+            AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_REDIRECTED,
+                           STATUS_SUCCESS, where,
+                           st->EmptyRoot | 1u | ((uint64_t)ctx << 48));
+        }
+        else
+        {
+            /* Cannot point TTBAT away from a root VidMm is about to free:
+             * fail closed with confirmed GPU off (H8). */
+            if (st->Boot->running && !st->Boot->faulted)
+                agxw_g17_boot_fault(st->Boot, result, 0x44535452u /* 'DSTR' */);
+            AgxwG17rLose(st, st->SharedJob != NULL ? st->SharedJob : vm->Job, result);
+            AgxwG17rDropOutstanding(st);
+        }
     }
+    if (st->SharedJobOwner == VmId)
+        AgxwG17rParkSharedJobLocked(st, VmId);
+    /* Preserve any RETIRED fences awaiting lock-free notify in the poll worker. */
+    if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
+    {
+        (VOID)agxw_vm_g17_fence_relocate(&st->Fences, VmId, AGXW_VM_CONTEXT_COUNT);
+        AgxwG17rSyncOutstanding(st);
+    }
+    AgxwG17rRecord(st, AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS, where, 0);
+    RtlZeroMemory(vm, sizeof(*vm));
     return 0;
 }
 
@@ -1584,6 +1562,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->LastTib = AGXW_G17R_TIB_NONE;
     st->IdleServiceMs = 16u;
     st->RequireReservation = TRUE;
+    st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
     {
         ULONG value = 0;
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleServiceMs",
@@ -1700,10 +1679,101 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
                        STATUS_DEVICE_HARDWARE_ERROR, where, ttb0);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    /* First publication must find the slot empty; this VM's own later root
-     * moves replace it (VidMm owns the root, TTBAT must follow it). A11: a
-     * slot taken over with a retained job names the previous device's empty
-     * root (F3) and is replaced from the start. */
+    if (st->SharedContext != 0u)
+    {
+        /* Item 50 (H9): record vm->Root and vm->Ttb[0..1] on any VM; publish
+         * into hardware TTBAT[SharedContext] ONLY if this VM is currently
+         * active in the slot. Non-current VMs are published on their next
+         * submit hand-off without disturbing the active VM. */
+        if (st->ActiveSlot == VmId)
+        {
+            if (vm->Inflight)
+            {
+                result = agxw_g17_boot_replace_context(st->Boot, vm->Context, ttb0, ttb1);
+                if (result != 0)
+                {
+                    AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PUBLISH_FAILED,
+                                   result, where, ttb0);
+                    return STATUS_DEVICE_HARDWARE_ERROR;
+                }
+                if (vm->Job != NULL && !vm->Stale)
+                {
+                    vm->Stale = TRUE;
+                    AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_ROOT_STALE,
+                                   STATUS_SUCCESS, where, vm->Ttb[0]);
+                }
+                st->ActiveRoot = Root;
+            }
+            else if (vm->Mapper != NULL)
+            {
+                /* Idle active VM whose root moved: retract hardware TTBAT to
+                 * the empty root and reset the VM's mapper so its next submit
+                 * hand-off cleanly configures over the new root and aliases pools. */
+                uint64_t empty = vm->EmptyRoot | 1u | ((uint64_t)vm->Context << 48);
+                result = agxw_g17_boot_replace_context(st->Boot, vm->Context, empty, empty);
+                if (result != 0)
+                {
+                    AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PUBLISH_FAILED,
+                                   result, where, empty);
+                    return STATUS_DEVICE_HARDWARE_ERROR;
+                }
+                st->ActiveSlot = 0u;
+                st->ActiveRoot = 0u;
+                vm->Mapper = NULL;
+                vm->PoolsAliased = FALSE;
+                vm->ObjectCount = 0u;
+                if (st->SharedJobOwner == VmId)
+                {
+                    vm->Job = NULL;
+                    st->SharedJobOwner = 0u;
+                }
+            }
+            else
+            {
+                result = agxw_g17_boot_replace_context(st->Boot, vm->Context, ttb0, ttb1);
+                if (result != 0)
+                {
+                    AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PUBLISH_FAILED,
+                                   result, where, ttb0);
+                    return STATUS_DEVICE_HARDWARE_ERROR;
+                }
+                st->ActiveRoot = Root;
+            }
+        }
+        else if (vm->Published && !vm->Inflight && vm->Mapper != NULL)
+        {
+            /* Idle non-current VM whose VidMm root moved: drop cached mapper
+             * so next submit hand-off configures over the new root. */
+            vm->Mapper = NULL;
+            vm->PoolsAliased = FALSE;
+            vm->ObjectCount = 0u;
+            if (st->SharedJobOwner == VmId)
+            {
+                vm->Job = NULL;
+                st->SharedJobOwner = 0u;
+            }
+        }
+        vm->Published = TRUE;
+        vm->Root = Root;
+        vm->Ttb[0] = ttb0;
+        vm->Ttb[1] = ttb1;
+        if (st->ActiveSlot == VmId)
+        {
+            (VOID)agxw_g17_boot_read_context(st->Boot, vm->Context, readback);
+            AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT,
+                           readback[0] == ttb0 && readback[1] == ttb1
+                               ? AGXW_G17_REASON_OK
+                               : AGXW_G17_REASON_PUBLISH_FAILED,
+                           STATUS_SUCCESS, where, ttb0);
+        }
+        else
+        {
+            AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_OK, STATUS_SUCCESS, where,
+                           ttb0);
+        }
+        return STATUS_SUCCESS;
+    }
+    /* Legacy per-VM TTBAT path (used only when SharedContext == 0 in unit stand-ins). */
     result = (vm->Published || vm->HandOff)
                  ? agxw_g17_boot_replace_context(st->Boot, vm->Context, ttb0, ttb1)
                  : agxw_g17_boot_publish_context(st->Boot, vm->Context, ttb0, ttb1);
@@ -1711,17 +1781,12 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_PUBLISH_FAILED, result,
                        where, ttb0);
-        /* Bug 4: only a first publication that found this VM's slot taken
-         * (left as it is) is about this VM alone; a session that is not usable
-         * or a handoff lock the firmware keeps is the adapter's. */
         return result == AGXW_G17_BOOT_ERR_BUSY && !vm->Published && !vm->HandOff
                    ? AGXW_G17_SET_ROOT_SLOT_TAKEN
                    : STATUS_DEVICE_HARDWARE_ERROR;
     }
-    /* A job not yet rebound to this VM has nothing under its tables. */
     if (vm->Published && vm->Job != NULL && !vm->Stale && !vm->HandOff)
     {
-        /* The job's driver objects live under the previous root's tables. */
         vm->Stale = TRUE;
         AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT, AGXW_G17_REASON_ROOT_STALE, STATUS_SUCCESS,
                        where, vm->Ttb[0]);
@@ -1832,13 +1897,79 @@ int AgxwG17RenderTtbsRead64(PAGXW_ADAPTER Adapter, uint64_t Physical, uint64_t *
 }
 
 _Use_decl_annotations_
+int AgxwG17RenderVmTtbsRead64(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t Physical,
+                              uint64_t *Value)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    const struct agxw_g17_memory_region *r;
+
+    if (st == NULL || Value == NULL)
+        return -1;
+    r = &st->Boot->config.regions[AGXW_G17_REGION_TTBS];
+    if (r->cpu != NULL && VmId != 0u && VmId < AGXW_VM_CONTEXT_COUNT &&
+        st->Vm[VmId].Assigned && st->Vm[VmId].Published && st->Vm[VmId].Context != 0u)
+    {
+        uint64_t slotPhys = r->physical + (uint64_t)st->Vm[VmId].Context * 16u;
+        if (Physical == slotPhys)
+        {
+            *Value = st->Vm[VmId].Ttb[0];
+            return 0;
+        }
+        if (Physical == slotPhys + 8u)
+        {
+            *Value = st->Vm[VmId].Ttb[1];
+            return 0;
+        }
+    }
+    return AgxwG17RenderTtbsRead64(Adapter, Physical, Value);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderProcessPublishedLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
+                                            uint32_t *Context)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (Context != NULL)
+        *Context = 0u;
+    if (st == NULL || Process == NULL || st->ActiveSlot == 0u ||
+        st->ActiveSlot >= AGXW_VM_CONTEXT_COUNT)
+        return FALSE;
+    if (!st->Vm[st->ActiveSlot].Assigned || st->Vm[st->ActiveSlot].Process != Process)
+        return FALSE;
+    if (Context != NULL)
+        *Context = st->Vm[st->ActiveSlot].Context;
+    return TRUE;
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    /* Boot 183 verified native OS-form ASID invalidation (TLBI ASIDE1OS).
+     * Never touch hardware after GPU power-off. */
+    if (InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0)
+    {
+        if (Context != 0u)
+            AgxwG17SessionTlbiAsid(Context);
+        else
+            AgxwG17SessionTlbiAll();
+    }
+    if (st != NULL)
+    {
+        (VOID)InterlockedIncrement(&st->FlushTlb);
+        (VOID)InterlockedExchange(&st->JournalDirty, 1);
+    }
+}
+
+_Use_decl_annotations_
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
 
-    /* No per-ASID invalidate is proven for G17: invalidate everything, as the
-     * boot session does after each TTBAT change. Not after the GPU off: there
-     * is no translation left to invalidate and nothing is touched. */
+    /* Global invalidation (TLBI VMALLE1OS), used for multi-owner revokes,
+     * aperture unmaps, and FLUSH_TLB. Not after GPU off. */
     if (InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0)
         AgxwG17SessionTlbiAll();
     if (st != NULL)
@@ -1997,6 +2128,14 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
 {
     AgxwG17rHaltLocked(St, AGXW_G17_JOB_ERR_STATE, AGXW_G17R_HALT_DROP);
     (VOID)agxw_vm_g17_fence_drop(&St->Fences, AGXW_VM_G17_ALL_SLOTS);
+    if (St->PendingQueue != NULL)
+    {
+        for (ULONG p = 0; p < AGXW_G17R_PENDING_GLOBAL; p++)
+            AgxwPrimaryWritesQuarantineLocked(St->Adapter, &St->PendingQueue[p].PrimaryWrites);
+    }
+    St->InflightSlot = 0u;
+    St->PendingHead = 0u;
+    St->PendingCount = 0u;
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
         AgxwPrimaryWritesQuarantineLocked(St->Adapter, &St->Vm[v].PrimaryWrites);
@@ -2027,17 +2166,23 @@ static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm
                                           USHORT Ddi, uint32_t Flags)
 {
     struct agxw_g17_vm_check check;
+    struct agxw_g17_vm_object *objects =
+        St->SharedObjects != NULL ? St->SharedObjects : Vm->Objects;
+    uint64_t *checkPages = St->SharedCheckPages != NULL ? St->SharedCheckPages : Vm->CheckPages;
+    struct ntasi_agx_uat_path_snapshot *checkJournal =
+        St->SharedCheckJournal != NULL ? St->SharedCheckJournal : Vm->CheckJournal;
     int result;
 
-    if (Vm->Mapper == NULL || Vm->Objects == NULL || Vm->ObjectCount == 0u)
+    if (Vm->Mapper == NULL || objects == NULL || checkPages == NULL || checkJournal == NULL ||
+        Vm->ObjectCount == 0u)
     {
         Vm->JobBroken = TRUE;
         AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_PRIVATE_MAPPING_LOST,
                        STATUS_INVALID_DEVICE_STATE, AGXW_G17R_WHERE(Slot, Vm->Context, 0), 0);
         return FALSE;
     }
-    result = agxw_g17_vm_objects_check(Vm->Mapper, Vm->Objects, Vm->ObjectCount,
-                                       &AgxwG17rObjectProt, Vm->CheckPages, Vm->CheckJournal,
+    result = agxw_g17_vm_objects_check(Vm->Mapper, objects, Vm->ObjectCount,
+                                       &AgxwG17rObjectProt, checkPages, checkJournal,
                                        AGXW_G17R_OBJECT_PAGES, Flags, &check);
     if (check.reasserted != 0u && (Flags & AGXW_G17_VM_CHECK_REASSERT_ALWAYS) == 0u)
         AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_REASSERTED, check.reassert_status,
@@ -2161,53 +2306,95 @@ static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UL
     return STATUS_SUCCESS;
 }
 
-/* A11: the first submit of a device that took a retained job over. The job
- * aliases its driver objects into this VM (same VA, backing and leaf) and
- * runs on in the same TTBAT slot; nothing firmware-visible is written. A12:
- * the objects were scrubbed before this device got the job (the core refuses
- * otherwise), so the submit only maps. */
-static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId,
-                                  PAGXW_CONTEXT Context)
+/* Item 50 (H1-H6), DeviceLock held: hand off the single shared job and shared
+ * TTBAT context slot (slot 5) from the outgoing VM to incoming VM `Slot`:
+ *   1. Verify idle / agxw_g17_job_handoff_ready (H3: no work in flight).
+ *   2. Ensure incoming VM's mapper & VA reservation before mutating TTBAT.
+ *   3. Retract outgoing VM from TTBAT[SharedContext] + TLBI ASIDE1OS (H1/H2/H5).
+ *   4. Alias/verify pools in incoming VM via agxw_g17_job_handoff (H4/H6:
+ *      no scrub so firmware USC/PB ring counters stay intact; already-aliased
+ *      identical pool pages accepted/adopted).
+ *   5. Publish incoming VM root to TTBAT[SharedContext] + TLBI ASIDE1OS (H1/H2).
+ * Sets *Lost = TRUE on hardware TTBAT retract/publish failure (terminal). */
+static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
+                                          USHORT Ddi, ULONG ContextId, BOOLEAN *Lost)
 {
+    struct agxw_g17_job *job = St->SharedJob;
     struct agxw_g17_job_vm jvm;
-    ULONG where = AGXW_G17R_WHERE(VmId, Vm->Context, Context->ContextId);
+    ULONG where = AGXW_G17R_WHERE(Slot, Vm->Context, ContextId);
     LARGE_INTEGER frequency, start;
     uint64_t elapsedUs;
     NTSTATUS status;
+    LONG switches;
     int result;
 
+    if (Lost != NULL)
+        *Lost = FALSE;
+    if (job == NULL || !Vm->Assigned || !Vm->Published || Vm->Stale || Vm->JobBroken)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (St->InflightSlot != 0u || !agxw_g17_job_handoff_ready(job))
+        return STATUS_DEVICE_BUSY;
     status = AgxwG17rVmMapperLocked(St, Vm, where);
     if (!NT_SUCCESS(status))
         return status;
+    /* Step 1 (H1, H2, H5): retract outgoing VM + TLBI ASIDE1OS before rebind. */
+    if (St->ActiveSlot != 0u && St->ActiveSlot != Slot)
+    {
+        result = AgxwG17rRetractActiveLocked(St, Ddi, where);
+        if (result != 0)
+        {
+            if (Lost != NULL)
+                *Lost = TRUE;
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
+    }
+    /* Step 2 (H4, H6): rebind/alias pools without scrubbing firmware counters. */
     jvm.mapper = Vm->Mapper;
     jvm.context = Vm->Context;
     jvm.ttb0 = Vm->Ttb[0];
     jvm.ttb1 = Vm->Ttb[1];
     start = KeQueryPerformanceCounter(&frequency);
-    result = agxw_g17_job_rebind(Vm->Job, &jvm);
+    result = agxw_g17_job_handoff(job, &jvm);
     elapsedUs = AgxwG17rElapsedUs(start, frequency);
     if (result != 0)
     {
-        /* Nothing firmware-visible changed; aliases already made in this VM
-         * stay (never unmapped). This VM never submits; the job stays retained
-         * with the device and may be taken over again. */
         Vm->JobBroken = TRUE;
-        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_HANDOFF, result, where,
-                       Vm->Job->handoff_detail);
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_HANDOFF, result, where, job->handoff_detail);
         return STATUS_INVALID_PARAMETER;
     }
-    Vm->HandOff = FALSE;
-    Vm->Ordinal = Vm->Job->handoffs + 1u;
-    Vm->FirstGeneration = Vm->Job->generation;
-    Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, Vm->Objects, AGXW_G17R_OBJECTS);
-    AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_HANDOFF, STATUS_SUCCESS, where,
-                   ((ULONGLONG)Vm->ObjectCount << 48) |
-                       ((ULONGLONG)(Vm->Job->handoffs & 0xffffu) << 32) |
-                       (elapsedUs & 0xffffffffu));
-    AgxwG17rRecordBinding(St, AGXW_G17_DDI_JOB_OPEN, Vm, where);
-    /* The core verified every leaf it wrote; this proves the km list agrees. */
-    if (!AgxwG17rObjectsIntactLocked(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, 0u))
+    /* Transfer live job ownership pointer to incoming VM. */
+    if (St->SharedJobOwner != 0u && St->SharedJobOwner != Slot &&
+        St->SharedJobOwner < AGXW_VM_CONTEXT_COUNT)
+        St->Vm[St->SharedJobOwner].Job = NULL;
+    St->Vm[AGXW_VM_CONTEXT_COUNT].Job = NULL;
+    St->SharedJobOwner = Slot;
+    Vm->Job = job;
+    Vm->PoolsAliased = TRUE;
+    Vm->Ordinal = job->handoffs + 1u;
+    Vm->FirstGeneration = job->generation;
+    Vm->ObjectCount =
+        AgxwG17rCollectObjects(St->Adapter, job, St->SharedObjects, AGXW_G17R_OBJECTS);
+    /* Verify every aliased driver object in the incoming VM BEFORE publishing
+     * its root into hardware TTBAT (keeps TTBAT on EmptyRoot on failure). */
+    if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, Ddi, 0u))
         return STATUS_INVALID_PARAMETER;
+    /* Step 3 (H1, H2): publish incoming VM root + TLBI ASIDE1OS. */
+    result = AgxwG17rPublishActiveLocked(St, Slot, Ddi, where);
+    if (result != 0)
+    {
+        if (Lost != NULL)
+            *Lost = TRUE;
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    switches = InterlockedIncrement(&St->HandOffSwitches);
+    (VOID)InterlockedExchange(&St->JournalDirty, 1);
+    /* Sample high-frequency hand-offs: first 16 then powers of two so 60 FPS
+     * multi-process switching does not flood the 64-entry journal ring. */
+    if (switches <= AGXW_G17R_HANDOFF_JOURNAL || (switches & (switches - 1)) == 0)
+        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_HANDOFF, STATUS_SUCCESS, where,
+                       ((ULONGLONG)Vm->ObjectCount << 48) |
+                           ((ULONGLONG)(job->handoffs & 0xffffu) << 32) |
+                           (elapsedUs & 0xffffffffu));
     return STATUS_SUCCESS;
 }
 
@@ -2228,40 +2415,91 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     status = AgxwG17rVmMapperLocked(St, Vm, where);
     if (!NT_SUCCESS(status))
         return status;
+    /* Item 50: publish this VM's root into hardware TTBAT[SharedContext]
+     * before agxw_g17_job_open (which checks ttbat_names_vm and installs queues). */
+    if (St->SharedContext != 0u)
+    {
+        if (St->ActiveSlot != 0u && St->ActiveSlot != VmId)
+        {
+            result = AgxwG17rRetractActiveLocked(St, AGXW_G17_DDI_JOB_OPEN, where);
+            if (result != 0)
+            {
+                AgxwG17rLose(St, NULL, result);
+                AgxwG17rDropOutstanding(St);
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
+        }
+        result = AgxwG17rPublishActiveLocked(St, VmId, AGXW_G17_DDI_JOB_OPEN, where);
+        if (result != 0)
+        {
+            AgxwG17rLose(St, NULL, result);
+            AgxwG17rDropOutstanding(St);
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
+    }
     job = (struct agxw_g17_job *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*job),
                                                  AGXW_G17R_TAG);
-    Vm->Pending = (AGXW_G17R_PENDING_SUBMIT *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, AGXW_G17R_PENDING * sizeof(AGXW_G17R_PENDING_SUBMIT),
-        AGXW_G17R_TAG);
-    Vm->Objects = (struct agxw_g17_vm_object *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECTS * sizeof(struct agxw_g17_vm_object),
-        AGXW_G17R_TAG);
-    Vm->CheckPages = (uint64_t *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECT_PAGES * sizeof(uint64_t), AGXW_G17R_TAG);
-    Vm->CheckJournal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECT_PAGES * sizeof(struct ntasi_agx_uat_path_snapshot),
-        AGXW_G17R_TAG);
-    if (job == NULL || Vm->Pending == NULL || Vm->Objects == NULL || Vm->CheckPages == NULL ||
-        Vm->CheckJournal == NULL)
+    if (St->SharedContext != 0u)
     {
-        /* Nothing firmware-visible yet: these may still go back. */
-        if (job != NULL)
-            ExFreePoolWithTag(job, AGXW_G17R_TAG);
-        if (Vm->Pending != NULL)
-            ExFreePoolWithTag(Vm->Pending, AGXW_G17R_TAG);
-        if (Vm->Objects != NULL)
-            ExFreePoolWithTag(Vm->Objects, AGXW_G17R_TAG);
-        if (Vm->CheckPages != NULL)
-            ExFreePoolWithTag(Vm->CheckPages, AGXW_G17R_TAG);
-        if (Vm->CheckJournal != NULL)
-            ExFreePoolWithTag(Vm->CheckJournal, AGXW_G17R_TAG);
-        Vm->Pending = NULL;
-        Vm->Objects = NULL;
-        Vm->CheckPages = NULL;
-        Vm->CheckJournal = NULL;
-        AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_ALLOCATION,
-                       STATUS_INSUFFICIENT_RESOURCES, where, sizeof(*job));
-        return STATUS_INVALID_PARAMETER;
+        if (St->PendingQueue == NULL)
+            St->PendingQueue = (AGXW_G17R_PENDING_SUBMIT *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                AGXW_G17R_PENDING_GLOBAL * sizeof(AGXW_G17R_PENDING_SUBMIT), AGXW_G17R_TAG);
+        if (St->SharedObjects == NULL)
+            St->SharedObjects = (struct agxw_g17_vm_object *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECTS * sizeof(struct agxw_g17_vm_object),
+                AGXW_G17R_TAG);
+        if (St->SharedCheckPages == NULL)
+            St->SharedCheckPages = (uint64_t *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECT_PAGES * sizeof(uint64_t), AGXW_G17R_TAG);
+        if (St->SharedCheckJournal == NULL)
+            St->SharedCheckJournal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                AGXW_G17R_OBJECT_PAGES * sizeof(struct ntasi_agx_uat_path_snapshot), AGXW_G17R_TAG);
+        if (job == NULL || St->PendingQueue == NULL || St->SharedObjects == NULL ||
+            St->SharedCheckPages == NULL || St->SharedCheckJournal == NULL)
+        {
+            if (job != NULL)
+                ExFreePoolWithTag(job, AGXW_G17R_TAG);
+            AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_ALLOCATION,
+                           STATUS_INSUFFICIENT_RESOURCES, where, sizeof(*job));
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+    else
+    {
+        Vm->Pending = (AGXW_G17R_PENDING_SUBMIT *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, AGXW_G17R_PENDING * sizeof(AGXW_G17R_PENDING_SUBMIT),
+            AGXW_G17R_TAG);
+        Vm->Objects = (struct agxw_g17_vm_object *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECTS * sizeof(struct agxw_g17_vm_object),
+            AGXW_G17R_TAG);
+        Vm->CheckPages = (uint64_t *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, AGXW_G17R_OBJECT_PAGES * sizeof(uint64_t), AGXW_G17R_TAG);
+        Vm->CheckJournal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            AGXW_G17R_OBJECT_PAGES * sizeof(struct ntasi_agx_uat_path_snapshot), AGXW_G17R_TAG);
+        if (job == NULL || Vm->Pending == NULL || Vm->Objects == NULL || Vm->CheckPages == NULL ||
+            Vm->CheckJournal == NULL)
+        {
+            if (job != NULL)
+                ExFreePoolWithTag(job, AGXW_G17R_TAG);
+            if (Vm->Pending != NULL)
+                ExFreePoolWithTag(Vm->Pending, AGXW_G17R_TAG);
+            if (Vm->Objects != NULL)
+                ExFreePoolWithTag(Vm->Objects, AGXW_G17R_TAG);
+            if (Vm->CheckPages != NULL)
+                ExFreePoolWithTag(Vm->CheckPages, AGXW_G17R_TAG);
+            if (Vm->CheckJournal != NULL)
+                ExFreePoolWithTag(Vm->CheckJournal, AGXW_G17R_TAG);
+            Vm->Pending = NULL;
+            Vm->Objects = NULL;
+            Vm->CheckPages = NULL;
+            Vm->CheckJournal = NULL;
+            AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_ALLOCATION,
+                           STATUS_INSUFFICIENT_RESOURCES, where, sizeof(*job));
+            return STATUS_INVALID_PARAMETER;
+        }
     }
     jvm.mapper = Vm->Mapper;
     jvm.context = Vm->Context;
@@ -2273,7 +2511,7 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
                  ? agxw_g17_job_open_compute(job, St->Boot, &St->JobOps, St->GfxData, &jvm, Payload, Bytes)
                  : agxw_g17_job_open(job, St->Boot, &St->JobOps, St->GfxData, &jvm, Payload, Bytes);
     elapsedUs = AgxwG17rElapsedUs(start, frequency);
-    Vm->Job = job; /* one session per job and per slot: retained whatever happened */
+    Vm->Job = job; /* temporarily attached for refusal evidence; cleared below if unpublished */
     if (result != 0)
     {
         Vm->JobBroken = TRUE;
@@ -2288,18 +2526,37 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
         AgxwG17rRecordPool(St, where, &pool);
         if (job->published || job->faulted || St->Boot->faulted)
         {
+            if (St->SharedContext != 0u)
+            {
+                St->SharedJob = job;
+                St->SharedJobOwner = VmId;
+            }
             AgxwG17rLose(St, job, result);
             AgxwG17rDropOutstanding(St);
         }
         else
         {
+            if (St->SharedContext != 0u)
+                Vm->Job = NULL; /* nothing published: SharedJob stays NULL for other VMs */
             AgxwG17rSchedulePersist(St, job, result);
         }
         return STATUS_INVALID_PARAMETER;
     }
     if (job->published)
         St->PublishedJobSeen = TRUE; /* boot 2, L8: from here a refused open's trace is never persisted */
-    Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, job, Vm->Objects, AGXW_G17R_OBJECTS);
+    if (St->SharedContext != 0u)
+    {
+        St->SharedJob = job;
+        St->SharedJobOwner = VmId;
+        St->Vm[AGXW_VM_CONTEXT_COUNT].Job = NULL;
+        Vm->PoolsAliased = TRUE;
+        Vm->ObjectCount =
+            AgxwG17rCollectObjects(St->Adapter, job, St->SharedObjects, AGXW_G17R_OBJECTS);
+    }
+    else
+    {
+        Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, job, Vm->Objects, AGXW_G17R_OBJECTS);
+    }
     Vm->Ordinal = 1u;
     Vm->FirstGeneration = 0u;
     AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_OK, STATUS_SUCCESS, where,
@@ -2358,7 +2615,9 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
          * census already checked above, avoiding another scan every draw. */
         if (!hadGraphics || retainedTargets != Vm->Job->retired_target_count)
         {
-            Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, Vm->Objects, AGXW_G17R_OBJECTS);
+            struct agxw_g17_vm_object *objs =
+                St->SharedObjects != NULL ? St->SharedObjects : Vm->Objects;
+            Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, objs, AGXW_G17R_OBJECTS);
             if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u))
             {
                 *Lost = TRUE;
@@ -2375,6 +2634,8 @@ completed:
         Vm->PrimaryWrites = PrimaryWrites;
         Vm->Inflight = TRUE;
         Vm->InflightFence = Fence;
+        if (St->SharedContext != 0u)
+            St->InflightSlot = Slot;
         if (Vm->Submits++ == 0u)
         {
             Vm->JournaledFence = Fence; /* A9: its first service pass is journaled */
@@ -2578,7 +2839,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        (ULONGLONG)InterlockedCompareExchange(&st->ShadowLive, 0, 0));
         return STATUS_NOT_SUPPORTED;
     }
-    if (st->Fences.count >= AGXW_VM_G17_FENCES || vm->PendingCount >= AGXW_G17R_PENDING)
+    if (st->Fences.count >= AGXW_VM_G17_FENCES || vm->PendingCount >= AGXW_G17R_PENDING ||
+        (st->SharedContext != 0u && st->PendingCount >= AGXW_G17R_PENDING_GLOBAL))
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_QUEUE_FULL,
                        STATUS_DEVICE_BUSY, where,
@@ -2597,20 +2859,92 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        ((ULONGLONG)st->Fences.newest << 32) | SubmissionFenceId);
         return STATUS_INVALID_PARAMETER;
     }
-    if (vm->Job == NULL)
+    if (st->SharedContext != 0u)
     {
-        status = AgxwG17rOpenJob(st, vm, VmId, Context, &header, payload, header.size,
-                                 SubmissionFenceId);
-        if (!NT_SUCCESS(status))
-            return status;
-        first = TRUE;
+        /* Item 50: one shared job handed from VM to VM per submit, serialized
+         * through the global FIFO pending queue when busy. */
+        if (st->InflightSlot != 0u || st->PendingCount != 0u)
+        {
+            /* Validate reservation/mapper and compute stream against THIS VM
+             * synchronously before queuing so refusals return directly. */
+            status = AgxwG17rVmMapperLocked(st, vm, where);
+            if (!NT_SUCCESS(status))
+                return status;
+            if (compute)
+            {
+                int result = agxw_g17_job_check_compute_vm(st->SharedJob, vm->Mapper, payload,
+                                                           header.size);
+                if (result != 0)
+                {
+                    AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_REFUSED, result,
+                                   where,
+                                   ((ULONGLONG)st->SharedJob->generation << 32) | SubmissionFenceId);
+                    AgxwG17rNoteEvidence(st, vm, VmId, AGXW_G17_DDI_SUBMIT,
+                                         AGXW_G17_REFUSAL_SITE_SUBMIT, &header, payload, header.size,
+                                         SubmissionFenceId, Context->ContextId,
+                                         &st->SharedJob->refusal);
+                    return result == AGXW_G17_JOB_ERR_UNSUPPORTED ? STATUS_NOT_SUPPORTED
+                                                                  : STATUS_INVALID_PARAMETER;
+                }
+            }
+            status = AgxwPrimaryWritesAcquireLocked(Adapter, VmId, Private, PrivateBytes,
+                                                    &primaryWrites);
+            if (!NT_SUCCESS(status))
+                return status;
+            {
+                AGXW_G17R_PENDING_SUBMIT *p =
+                    &st->PendingQueue[(st->PendingHead + st->PendingCount) %
+                                      AGXW_G17R_PENDING_GLOBAL];
+                p->Slot = VmId;
+                p->Fence = SubmissionFenceId;
+                p->Bytes = header.size;
+                p->Header = header;
+                p->ContextId = Context->ContextId;
+                p->PrimaryWrites = primaryWrites;
+                RtlCopyMemory(p->Payload, payload, header.size);
+                st->PendingCount++;
+                vm->PendingCount++;
+            }
+            (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
+                                         AGXW_VM_G17_FENCE_QUEUED);
+            AgxwG17rSyncOutstanding(st);
+            AgxwG17rNoteWalkedLocked(st, vm);
+            *ArmPoll = TRUE;
+            return STATUS_SUCCESS;
+        }
+        /* Idle: open the boot's single shared job once, or hand it off to VmId. */
+        if (st->SharedJob == NULL)
+        {
+            status = AgxwG17rOpenJob(st, vm, VmId, Context, &header, payload, header.size,
+                                     SubmissionFenceId);
+            if (!NT_SUCCESS(status))
+                return status;
+            first = TRUE;
+        }
+        else if (st->SharedJobOwner != VmId || st->ActiveSlot != VmId)
+        {
+            status = AgxwG17rHandOffToVmLocked(st, vm, VmId, AGXW_G17_DDI_JOB_SUBMIT,
+                                               Context->ContextId, &lost);
+            if (lost)
+            {
+                AgxwG17rLose(st, st->SharedJob, (LONG)status);
+                AgxwG17rDropOutstanding(st);
+                return status;
+            }
+            if (!NT_SUCCESS(status))
+                return status;
+        }
     }
-    else if (vm->HandOff)
+    else
     {
-        /* A11: the next generation then carries this device's command. */
-        status = AgxwG17rRebindJob(st, vm, VmId, Context);
-        if (!NT_SUCCESS(status))
-            return status;
+        if (vm->Job == NULL)
+        {
+            status = AgxwG17rOpenJob(st, vm, VmId, Context, &header, payload, header.size,
+                                     SubmissionFenceId);
+            if (!NT_SUCCESS(status))
+                return status;
+            first = TRUE;
+        }
     }
     if (compute)
     {
@@ -2633,10 +2967,10 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     if (!NT_SUCCESS(status)) return status;
     if (vm->Inflight || vm->PendingCount != 0u)
     {
-        /* The scheduler may run ahead of the GPU; one generation is in flight
-         * per job, so later ones wait here in submission order. */
+        /* Legacy stand-in per-VM pending queue (SharedContext == 0). */
         AGXW_G17R_PENDING_SUBMIT *p =
             &vm->Pending[(vm->PendingHead + vm->PendingCount) % AGXW_G17R_PENDING];
+        p->Slot = VmId;
         p->Fence = SubmissionFenceId;
         p->Bytes = header.size;
         p->Header = header;
@@ -2853,6 +3187,8 @@ BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER Adapter)
         InterlockedCompareExchange(&st->TimeoutPending, 0, 0) != 0 ||
         Adapter->G17PrimaryWriteQuarantineCount != 0)
         return FALSE;
+    if (st->SharedJob != NULL && !agxw_g17_job_retirement_proven(st->SharedJob))
+        return FALSE;
     for (ULONG i = 0; i < AGXW_G17R_SLOTS; i++) {
         AGXW_G17R_VM *vm = &st->Vm[i];
         if (vm->Inflight || vm->PendingCount != 0 || vm->PrimaryWrites != NULL ||
@@ -2909,6 +3245,65 @@ BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence)
     return TRUE;
 }
 
+/* DeviceLock held. Drain global FIFO pending submits (Item 50) while nothing
+ * is in flight, handing off the shared job & TTBAT slot between VMs in strict
+ * submission order. Returns 0, or a negative job result after terminal loss. */
+static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
+{
+    while (St->PendingCount != 0u && St->InflightSlot == 0u)
+    {
+        AGXW_G17R_PENDING_SUBMIT *p = &St->PendingQueue[St->PendingHead];
+        ULONG nextSlot = p->Slot;
+        AGXW_G17R_VM *nextVm =
+            (nextSlot != 0u && nextSlot < AGXW_VM_CONTEXT_COUNT) ? &St->Vm[nextSlot] : NULL;
+        AGXW_PRIMARY_WRITE_SET *primaryWrites = p->PrimaryWrites;
+        struct agxw_vm_g17_fence *f;
+        BOOLEAN lost = FALSE;
+        NTSTATUS status;
+
+        p->PrimaryWrites = NULL;
+        St->PendingHead = (St->PendingHead + 1u) % AGXW_G17R_PENDING_GLOBAL;
+        St->PendingCount--;
+        if (nextVm != NULL && nextVm->PendingCount != 0u)
+            nextVm->PendingCount--;
+        f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, nextSlot);
+        if (nextVm == NULL || !nextVm->Assigned || !nextVm->Published)
+        {
+            status = STATUS_INVALID_DEVICE_STATE;
+        }
+        else
+        {
+            status = STATUS_SUCCESS;
+            if (St->SharedJobOwner != nextSlot || St->ActiveSlot != nextSlot)
+                status = AgxwG17rHandOffToVmLocked(St, nextVm, nextSlot, AGXW_G17_DDI_SERVICE,
+                                                   p->ContextId, &lost);
+            if (NT_SUCCESS(status))
+                status = AgxwG17rPublish(St, nextVm, nextSlot, &p->Header, p->Payload, p->Bytes,
+                                         p->Fence, p->ContextId, primaryWrites, &lost);
+        }
+        if (NT_SUCCESS(status))
+        {
+            if (f != NULL)
+                f->state = AGXW_VM_G17_FENCE_PUBLISHED;
+            continue;
+        }
+        /* An accepted packet the job could not run: report it as a fault (TDR)
+         * rather than as work that ran. Terminal either way (H8: GPU off). */
+        if (nextVm != NULL)
+            nextVm->JobBroken = TRUE;
+        if (lost)
+            AgxwPrimaryWritesQuarantineLocked(St->Adapter, &primaryWrites);
+        else
+            AgxwPrimaryWritesCancelLocked(St->Adapter, &primaryWrites);
+        if (f != NULL)
+            f->state = AGXW_VM_G17_FENCE_FAULTED;
+        AgxwG17rLose(St, St->SharedJob, (LONG)status);
+        AgxwG17rDropOutstanding(St);
+        return lost ? AGXW_G17_JOB_ERR_FIRMWARE : AGXW_G17_JOB_ERR_STATE;
+    }
+    return 0;
+}
+
 /* DeviceLock held. One bounded service step for one slot (live or retained).
  * Returns 0, or a negative job result after which the adapter is lost. */
 static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
@@ -2933,6 +3328,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     if (result < 0)
     {
         vm->Inflight = FALSE;
+        if (St->InflightSlot == Slot)
+            St->InflightSlot = 0u;
         vm->JobBroken = TRUE;
         AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_JOB_FAULTED, result,
                        AGXW_G17R_WHERE(Slot, vm->Context, 0),
@@ -2950,11 +3347,15 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     if (f != NULL)
         f->state = AGXW_VM_G17_FENCE_RETIRED;
     vm->Inflight = FALSE;
+    if (St->InflightSlot == Slot)
+        St->InflightSlot = 0u;
     if (vm->Retired++ == 0u)
         AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS,
                        AGXW_G17R_WHERE(Slot, vm->Context, 0),
                        ((ULONGLONG)vm->Job->generation << 32) | vm->InflightFence);
-    while (vm->PendingCount != 0u && !vm->Inflight)
+    if (St->SharedContext != 0u && St->PendingCount != 0u)
+        return AgxwG17rDrainPendingLocked(St);
+    while (vm->Pending != NULL && vm->PendingCount != 0u && !vm->Inflight)
     {
         AGXW_G17R_PENDING_SUBMIT *p = &vm->Pending[vm->PendingHead];
         AGXW_PRIMARY_WRITE_SET *primaryWrites = p->PrimaryWrites;
@@ -2987,6 +3388,23 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     return 0;
 }
 
+/* Item 50, DeviceLock held: service whichever slot is currently running on the
+ * shared job (or any legacy stand-in in-flight slot), draining the global FIFO
+ * pending queue if idle. */
+static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St)
+{
+    if (St->InflightSlot != 0u)
+        return AgxwG17rServiceSlotLocked(St, St->InflightSlot);
+    if (St->SharedContext != 0u && St->PendingCount != 0u)
+        return AgxwG17rDrainPendingLocked(St);
+    for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
+    {
+        if (St->Vm[v].Inflight && St->Vm[v].Job != NULL)
+            return AgxwG17rServiceSlotLocked(St, v);
+    }
+    return 0;
+}
+
 /* A9, DeviceLock held, after a service pass that did not lose the adapter.
  * The head is the oldest G17 fence not yet reported, queued, running, or
  * retired and waiting for its notify. One SERVICE / OK record for the first
@@ -2999,6 +3417,7 @@ static VOID AgxwG17rStallLocked(AGXW_G17R_STATE *St)
 {
     struct agxw_g17_stall_probe *p = &St->Stall;
     struct agxw_g17_stall_progress progress;
+    struct agxw_g17_job *job;
     AGXW_G17R_VM *vm;
     uint32_t crossed, elapsedMs = 0;
     ULONG where;
@@ -3007,11 +3426,12 @@ static VOID AgxwG17rStallLocked(AGXW_G17R_STATE *St)
         return;
     crossed = agxw_g17_stall_pass(p, KeQueryInterruptTime(), &elapsedMs);
     vm = &St->Vm[p->slot];
+    job = vm->Job != NULL ? vm->Job : St->SharedJob;
     where = AGXW_G17R_WHERE(p->slot, vm->Context, p->fence);
     if (!vm->FirstPassJournaled && vm->Submits != 0u && vm->JournaledFence == p->fence)
     {
         vm->FirstPassJournaled = TRUE;
-        agxw_g17_job_stall_progress(vm->Job, 0, &progress);
+        agxw_g17_job_stall_progress(job, 0, &progress);
         AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_OK,
                        agxw_g17_ddi_stall_status(p, elapsedMs), where,
                        agxw_g17_ddi_stall_detail(&progress));
@@ -3019,14 +3439,14 @@ static VOID AgxwG17rStallLocked(AGXW_G17R_STATE *St)
     }
     if (crossed == 0u)
         return;
-    agxw_g17_job_stall_progress(vm->Job, 1, &progress);
+    agxw_g17_job_stall_progress(job, 1, &progress);
     AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_STALL,
                    agxw_g17_ddi_stall_status(p, elapsedMs), where,
                    agxw_g17_ddi_stall_detail(&progress));
     /* AgxwG17JobTrace (FINAL snapshot = the state at the stall), the boot
      * trace and AgxwG17JobResult = the last service result. */
-    if (vm->Job != NULL)
-        AgxwG17rSchedulePersist(St, vm->Job, p->last_result);
+    if (job != NULL)
+        AgxwG17rSchedulePersist(St, job, p->last_result);
 }
 
 /* DeviceLock held. A TDR with G17 work outstanding (AgxwG17RenderTimeout set
@@ -3050,7 +3470,7 @@ static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St)
 /* DeviceLock held. */
 static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
 {
-    BOOLEAN busy = FALSE;
+    BOOLEAN busy = (St->InflightSlot != 0u || (St->SharedContext != 0u && St->PendingCount != 0u));
 
     if (AgxwG17rTakeTimeoutLocked(St))
         return;
@@ -3081,9 +3501,14 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
             }
         }
     }
+    else if (St->SharedContext != 0u)
+    {
+        if (AgxwG17rServiceActiveLocked(St) < 0)
+            return;
+    }
     else
     {
-        /* Live VMs and the retained jobs of destroyed devices alike (fix 2). */
+        /* Legacy stand-in multi-slot poll. */
         for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
         {
             if (AgxwG17rServiceSlotLocked(St, v) < 0)

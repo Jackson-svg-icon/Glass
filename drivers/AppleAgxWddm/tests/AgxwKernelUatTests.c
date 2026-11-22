@@ -917,6 +917,55 @@ static void test_firmware_graph_mapping_capacity(void)
           "mapping beyond the bounded ownership table is rejected");
 }
 
+static void test_adopt_mapping_and_reconcile(void)
+{
+    struct agxw_kernel_uat_mapper mapper;
+    struct agxw_kernel_uat_ops ops;
+    struct agxw_kernel_uat_page roots[2];
+    struct ntasi_agx_uat_path_snapshot journal[2];
+    uint64_t pages[2] = {UINT64_C(0xd00000), UINT64_C(0xd04000)};
+    uint64_t translated = 0u;
+    uint64_t leaf = 0u;
+
+    initialize(&mapper, &ops, roots);
+    check(agxw_kernel_uat_configure(
+              &mapper, &roots[0], &roots[1], TEST_DVA_BASE,
+              TEST_DVA_LIMIT) == AGXW_KERNEL_UAT_OK,
+          "adopt setup configures");
+    /* Adopt a fresh range (simulating already-aliased pages on VM return). */
+    check(agxw_kernel_uat_adopt_mapping(&mapper, TEST_DVA_BASE, 2u) ==
+              AGXW_KERNEL_UAT_OK &&
+              mapper.mapping_count == 1u,
+          "adopt records one mapping ownership entry");
+    /* Adopting the exact same range again is an idempotent no-op. */
+    check(agxw_kernel_uat_adopt_mapping(&mapper, TEST_DVA_BASE, 2u) ==
+              AGXW_KERNEL_UAT_OK &&
+              mapper.mapping_count == 1u,
+          "identical re-adopt is idempotent");
+    /* Adopting an overlapping different range is a conflict. */
+    check(agxw_kernel_uat_adopt_mapping(
+              &mapper, TEST_DVA_BASE + NTASI_AGX_UAT_PAGE_SIZE, 2u) ==
+              AGXW_KERNEL_UAT_ERR_CONFLICT &&
+              mapper.mapping_count == 1u,
+          "overlapping adopt with different bounds is rejected");
+    /* Reconcile repairs the adopted range's page tables cleanly. */
+    check(agxw_kernel_uat_reconcile_pages(
+              &mapper, TEST_DVA_BASE, pages, 2u, &g_fw_shared_rw,
+              journal, 2u) == AGXW_KERNEL_UAT_OK &&
+              fake_translate(&mapper, TEST_DVA_BASE, &translated, &leaf) == 0 &&
+              translated == pages[0] &&
+              fake_translate(
+                  &mapper, TEST_DVA_BASE + NTASI_AGX_UAT_PAGE_SIZE,
+                  &translated, &leaf) == 0 &&
+              translated == pages[1],
+          "reconcile populates an adopted mapping cleanly");
+    check(agxw_kernel_uat_unmap_pages(
+              &mapper, TEST_DVA_BASE, 2u, journal, 2u) ==
+              AGXW_KERNEL_UAT_OK &&
+              mapper.mapping_count == 0u,
+          "adopted mapping unmaps cleanly");
+}
+
 int main(void)
 {
     test_configure_map_walk_unmap();
@@ -930,6 +979,7 @@ int main(void)
     test_transaction_rollback();
     test_failed_rollback_retains_tables();
     test_firmware_graph_mapping_capacity();
+    test_adopt_mapping_and_reconcile();
     printf("agxw-kernel-uat: OK (%d checks)\n", g_checks);
     return 0;
 }
