@@ -2235,7 +2235,7 @@ static VOID AgxwReclaimedTwinUnnameLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABL
                                          named, 0u, 0, 0, 0),
                 InterlockedIncrement(&Adapter->PagingDroppedUpdates));
         AgxwPagingChangeEndLocked(
-            Adapter, shadow->OwnerProcess, AGXW_WALKED_CHANGE_UPDATE, named,
+            Adapter, NULL /* L9: the owner is marked once, above */, AGXW_WALKED_CHANGE_UPDATE, named,
             (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, shadow->TableLevel,
             (uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart);
         (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
