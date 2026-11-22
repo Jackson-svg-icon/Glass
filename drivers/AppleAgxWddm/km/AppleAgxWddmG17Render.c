@@ -3225,11 +3225,14 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     /* Boot 2, H1 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
-     * H1-1..H1-4): dxgkrnl calls both TDR DDIs at PASSIVE, and nothing of ours
-     * calls this handler from an interrupt, DPC or synchronized routine. Still,
-     * no branch entered above DISPATCH_LEVEL takes the journal's spin lock
-     * (AgxwG17rRecord) or arms the poll (KeSetTimer): at DIRQL either would be
-     * an IRQL bugcheck or a hang. At or below DISPATCH every branch records. */
+     * H1-1..H1-4): nothing of ours calls this handler from an interrupt, DPC
+     * or synchronized routine, and dxgkrnl is expected to call both TDR DDIs
+     * at PASSIVE; that expectation is not established (no Microsoft
+     * documentation or binary says so; the delta reader at 22fd4848, L-2). So
+     * the handler assumes no IRQL: no branch entered above DISPATCH_LEVEL
+     * takes the journal's spin lock (AgxwG17rRecord) or arms the poll
+     * (KeSetTimer), since at DIRQL either would be an IRQL bugcheck or a hang.
+     * At or below DISPATCH every branch records. */
     const KIRQL irql = KeGetCurrentIrql();
     const BOOLEAN journal = irql <= DISPATCH_LEVEL;
 
@@ -3264,10 +3267,13 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
      *   confirms the GPU off or stops the system, then the drop and the
      *   loss). Every DeviceLock holder is bounded and none waits on dxgkrnl
      *   while holding it: notifications go out with it released.
-     * - Nested above PASSIVE (inside DxgkCbNotifyInterrupt, at DIRQL) it can
-     *   take no lock and wait for nothing. A GPU that is already off (every
-     *   fault reported since the halt) reports success at once, touching
-     *   nothing. One that may still run is a deliberate system stop.
+     * - Entered above PASSIVE (which nothing shows dxgkrnl does; were it
+     *   nested inside DxgkCbNotifyInterrupt, at DIRQL) it can take no lock
+     *   and wait for nothing. A GPU that is already off (every fault
+     *   reported since the halt) reports success at once; above DISPATCH it
+     *   records and arms nothing, and only the interlocked TimeoutPending
+     *   below may be set. One that may still run is a deliberate system
+     *   stop.
      * - A session whose firmware never started has nothing to stop: as
      *   before, the next service step faults the session. */
     if (!Restart && InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0 &&
@@ -3275,7 +3281,13 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
     {
         if (irql != PASSIVE_LEVEL)
         {
-            if (journal) /* H1-1: the line only where the lock may be taken; P3 names the IRQL */
+            /* H1-1: the line only where the lock may be taken; P3 names the
+             * IRQL. At APC or DISPATCH it reaches only the journal's
+             * in-memory ring: its registry flush is a queued work item that
+             * cannot run before KeBugCheckEx, and km registers no bugcheck
+             * callback, so the 'G17T' line survives only in a kernel memory
+             * dump (the delta reader at 22fd4848, L-2). */
+            if (journal)
                 AgxwG17rRecord(st, AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT,
                                STATUS_INVALID_DEVICE_STATE, irql,
                                (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
@@ -3291,7 +3303,10 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
     }
     else if (!Restart && InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
         (VOID)InterlockedExchange(&st->TimeoutPending, 1);
-    if (!journal) /* H1-2: success over a GPU already off, touching nothing */
+    /* H1-2: above DISPATCH, success over a GPU already off: nothing recorded
+     * or armed; the branch above may have set TimeoutPending (an interlocked
+     * flag, no lock). */
+    if (!journal)
         return STATUS_SUCCESS;
     AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
                    AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,

@@ -715,6 +715,14 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
      * rebuilt for that base is checked against. */
     uint64_t LeafBaseVa;
     UCHAR LeafBaseState;
+    /* Boot 2 (C2 round 3, rule A): TableLevel is this twin's recorded level
+     * although TableUnit is still 0. Set by the door that created, claimed,
+     * zeroed or re-purposed it for a known level (a segment-0 parent naming
+     * a child it made, a table's own UPDATE); TableUnit stays 0 until the
+     * table's own UPDATE, so COPY's geometry check is unchanged. A twin's
+     * recorded level is TableLevel when TableUnit or this is set
+     * (AgxwTwinLevelLocked). */
+    BOOLEAN LevelRecorded;
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
 /* Per-DMA-buffer paging-packet tracking (DeviceLock).
@@ -4201,6 +4209,24 @@ typedef struct _AGXW_ADAPTER {
     /* Boot 2 (C2), appended: pointers to an unowned twin refused as table
      * frames under a process's directory (a rebuild, a COPY). */
     volatile LONG PagingUnownedTwinRefused;
+    /* Boot 2 (C2 round 3), appended: table pointers refused by the
+     * admission (AgxwTableChildAdmitLocked) for another owner, a wrong level
+     * and a root (an unowned twin is PagingUnownedTwinRefused above); the
+     * doors' census by form (a segment-0 pointer whose twin was created, or
+     * found, and an aperture pointer admitted); entries un-named before a
+     * claim and before a level change (rule B); and the release's un-named
+     * entries at DestroyProcess: another client's (an anomaly, its owner
+     * marked) and the paging process's. */
+    volatile LONG PagingTableRefusedOwner;
+    volatile LONG PagingTableRefusedLevel;
+    volatile LONG PagingTableRefusedRoot;
+    volatile LONG PagingDoorSeg0Created;
+    volatile LONG PagingDoorSeg0Found;
+    volatile LONG PagingDoorApertureFound;
+    volatile LONG PagingUnnamedClaim;
+    volatile LONG PagingUnnamedLevel;
+    volatile LONG PagingReleaseClientNamed;
+    volatile LONG PagingReleaseSystemUnnamed;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4595,8 +4621,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    process's two LONGs at 0x5bdc4 (merge 9: the tail at 0x5bdcc padded
  *    to 8);
  * -> 0x5bdd0 still with boot 2's C2 counter (merge 12: the LONG takes the
- *    tail padding at 0x5bdcc). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdd0u,
+ *    tail padding at 0x5bdcc);
+ * -> 0x5bdf8 for C2 round 3's ten LONGs from 0x5bdd0. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdf8u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&

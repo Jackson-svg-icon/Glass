@@ -1007,6 +1007,19 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8ReclaimNamesInvalidated", PagingReclaimNamesInvalidated);
         /* Boot 2 (C2): unowned twins refused under a process's directory. */
         AGXW_EVIDENCE_DWORD(L"AgxwP8UnownedTwinRefused", PagingUnownedTwinRefused);
+        /* Boot 2 (C2 round 3): the other refusals by reason, the doors by
+         * form, B's un-named entries, and the release's (the anomaly; the
+         * paging process's). */
+        AGXW_EVIDENCE_DWORD(L"AgxwP8TableRefusedOwner", PagingTableRefusedOwner);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8TableRefusedLevel", PagingTableRefusedLevel);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8TableRefusedRoot", PagingTableRefusedRoot);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8DoorSeg0Created", PagingDoorSeg0Created);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8DoorSeg0Found", PagingDoorSeg0Found);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8DoorApertureFound", PagingDoorApertureFound);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8UnnamedClaim", PagingUnnamedClaim);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8UnnamedLevel", PagingUnnamedLevel);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8ReleaseClientNamed", PagingReleaseClientNamed);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8ReleaseSystemUnnamed", PagingReleaseSystemUnnamed);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPastAllocation", PagingVirtualPastAllocation);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPhaseMismatch", PagingVirtualPhaseMismatch);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtOverlapZeroMarked", PagingVirtualOverlapZeroMarked);
