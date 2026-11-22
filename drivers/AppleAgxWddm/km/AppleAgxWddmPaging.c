@@ -3657,8 +3657,10 @@ static ULONG AgxwRevokeApertureRangeLocked(
     revoked = AgxwRevokeFramesLocked(
         Adapter, frames, frame_count,
         (UINT)DXGK_OPERATION_UNMAP_APERTURE_SEGMENT, (uint64_t)First * PAGE_SIZE);
-    if (revoked == 0u)
-        return 0u;
+    /* Boot 2 (M3; the independent review's M3): the flush is not skipped when
+     * nothing was revoked. VidMm may have invalidated the leaves itself (an
+     * UPDATE) with its FLUSH_TLB not yet sent; every unmap of mapped pages
+     * returns only after the invalidate. */
     KeMemoryBarrier();
     if (AgxwUsesG17Backend(Adapter)) {
         /* After the GPU off nothing is left to invalidate, and nothing of
