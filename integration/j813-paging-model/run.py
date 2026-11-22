@@ -300,7 +300,7 @@ LOST_FUNCTIONS = ['AgxwG17rState', 'AgxwG17rSyncOutstanding', 'AgxwG17rDropOutst
                   'AgxwG17RenderJournal']
 # Each rule's own (absent before it: the cases FAIL, against fence-cases-boot2.c's stand-in when it needs one).
 LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'AgxwG17RenderProcessWalkedLocked',
-                           'AgxwG17RenderProcessInflightLocked', 'AgxwG17rWriteBoot2Counts']
+                           'AgxwG17RenderProcessInflightLocked', 'AgxwG17rWriteBoot2Counts', 'AgxwG17rChurnCount']
 LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_G17R_STATE']
 
 

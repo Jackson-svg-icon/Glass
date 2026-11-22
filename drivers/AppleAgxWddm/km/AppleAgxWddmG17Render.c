@@ -283,6 +283,10 @@ typedef struct _AGXW_G17R_STATE {
      * refused (reason 40), counted by the journal writer (its one SUBMIT /
      * BINDS_DROPPED record), written by the flush beside the lift's (45). */
     volatile LONG BindsDroppedRefused;
+    /* Boot 2, item 18 (interlocked): the routine churn records seen, by kind
+     * (AgxwG17rChurnCount): CREATE_PROCESS's PENDING reservation entry and
+     * its OK, CREATE_DEVICE's OK, DESTROY_DEVICE's OK. */
+    volatile LONG ChurnCounts[4];
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -323,15 +327,48 @@ static VOID AgxwG17rRequestFlush(AGXW_G17R_STATE *St)
         ExQueueWorkItem(&St->JournalWork, DelayedWorkQueue);
 }
 
+/* Boot 2, item 18 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
+ * J1-J6): the routine record kinds of process and device churn, keyed by
+ * DDI, which on boot 178 filled the 64-entry ring with dwm's restart loop.
+ * NULL for every other record: failures, refusals and every other reason of
+ * these DDIs are rare and always journalled. */
+static volatile LONG *AgxwG17rChurnCount(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG Status)
+{
+    if (Ddi == AGXW_G17_DDI_CREATE_PROCESS && Reason == AGXW_G17_REASON_RESERVATION &&
+        Status == STATUS_PENDING)
+        return &St->ChurnCounts[0];
+    if (Reason != AGXW_G17_REASON_OK)
+        return NULL;
+    return Ddi == AGXW_G17_DDI_CREATE_PROCESS   ? &St->ChurnCounts[1]
+           : Ddi == AGXW_G17_DDI_CREATE_DEVICE  ? &St->ChurnCounts[2]
+           : Ddi == AGXW_G17_DDI_DESTROY_DEVICE ? &St->ChurnCounts[3]
+                                                : NULL;
+}
+
 static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG Status,
                            ULONG Where, ULONGLONG Detail)
 {
+    volatile LONG *churn;
     KIRQL irql;
 
     /* Boot 2, item 17: AgxwG17RenderBindsDroppedLocked's refusal is the only
      * SUBMIT / BINDS_DROPPED record; its count survives the ring's wrap. */
     if (Ddi == AGXW_G17_DDI_SUBMIT && Reason == AGXW_G17_REASON_BINDS_DROPPED)
         (VOID)InterlockedIncrement(&St->BindsDroppedRefused);
+    /* Boot 2, item 18: a churn kind is journalled for its first 16, then at
+     * powers of two; skipped records leave the journal untouched (not dirty,
+     * not urgent). The journalled entry carries the kind's running total in
+     * where bits 16-31 (saturating), the cid field these DDIs always pass as
+     * 0; nothing a caller wrote is lost. */
+    churn = AgxwG17rChurnCount(St, Ddi, Reason, Status);
+    if (churn != NULL)
+    {
+        const ULONG count = (ULONG)InterlockedIncrement(churn);
+
+        if (count > 16u && (count & (count - 1u)) != 0u)
+            return;
+        Where = (Where & 0xffffu) | ((count > 0xffffu ? 0xffffu : count) << 16);
+    }
     KeAcquireSpinLock(&St->JournalLock, &irql);
     agxw_g17_ddi_journal_record(&St->Journal, Ddi, Reason, (int32_t)Status, Where, Detail);
     KeReleaseSpinLock(&St->JournalLock, irql);
