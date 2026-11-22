@@ -723,23 +723,39 @@ tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
     D3DDDICB_SETDISPLAYMODE cb = {0};
     HRESULT hr;
     static volatile LONG recorded;
+    BOOL drain, trace;
 
     if (args == NULL)
         return E_INVALIDARG;
     pD = (PTRITON_DEVICE)(uintptr_t)args->hDevice;
     r = (PTRITON_RESOURCE)(uintptr_t)args->hResource;
+    drain = tritonFdMapOn();
+    trace = drain && InterlockedIncrement(&recorded) <= 16;
     cb.hPrimaryAllocation = r != NULL ? r->hKMAllocation : 0;
     if (pD == NULL || cb.hPrimaryAllocation == 0 ||
         pD->KTCallbacks.pfnSetDisplayModeCb == NULL) {
         hr = DXGI_ERROR_UNSUPPORTED;
     } else {
+        /* The outer mode transition can retire the old swap chain while its
+         * initialization clears are still queued on the nested device. Drain
+         * those commands before giving the runtime the new primary. */
+        if (drain) {
+            if (trace)
+                tritonFdLog("mode-drain: begin allocation=%u", (unsigned)cb.hPrimaryAllocation);
+            hr = tritonDeviceFlushAndWait(pD);
+            if (trace)
+                tritonFdLog("mode-drain: end allocation=%u hr=0x%08lx",
+                            (unsigned)cb.hPrimaryAllocation, (unsigned long)hr);
+            if (FAILED(hr))
+                return hr;
+        }
         TR_LOG("SetDisplayModeCb begin allocation=%u",
                (unsigned)cb.hPrimaryAllocation);
         hr = pD->KTCallbacks.pfnSetDisplayModeCb(pD->hRTDevice.handle, &cb);
         TR_LOG("SetDisplayModeCb end allocation=%u hr=0x%08lx",
                (unsigned)cb.hPrimaryAllocation, (unsigned long)hr);
     }
-    if (tritonFdMapOn() && InterlockedIncrement(&recorded) <= 16)
+    if (trace)
         tritonFdLog("mode-result: allocation=%u hr=0x%08lx",
                     (unsigned)cb.hPrimaryAllocation, (unsigned long)hr);
     return hr;
