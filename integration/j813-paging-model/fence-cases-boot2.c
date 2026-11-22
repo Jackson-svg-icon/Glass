@@ -1354,3 +1354,161 @@ int main(void)
 }
 
 #endif /* BOOT2_LOST_CASES */
+
+/* ------------------------------------------------------------------------ */
+/* The fence program's boot 2 cases: F1 (FAILURE-MODES-boot2-fence.md R1-R8).
+ * fence-cases.c includes this part before its main, so its helpers are in
+ * scope; the real code is Submit.c's and Completion.c's (run.py fence()).
+ * Output: "PASS|FAIL F1 <case>: ...". */
+#if defined(BOOT2_FENCE_CASES)
+
+#define RCHECK(cond, ...) do {                                                  \
+        printf("%s F1 %s: ", (cond) ? "PASS" : "FAIL", fcase);                  \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) ffails++;                                                  \
+    } while (0)
+
+/* The fence never reached the GPU (the model's G17 stand-in did not take it). */
+static BOOLEAN rnot_run(UINT Fence)
+{
+    unsigned i = fm_find(Fence);
+    return i == FM_FENCES || fm.f[i].kind != FM_GPU;
+}
+/* QueryCurrentFence's answer never reaches a GPU fence still running. */
+static BOOLEAN rqcf_honest(UINT Qcf, UINT *Running)
+{
+    for (unsigned i = 0; i < fm.nf; i++)
+        if (fm.f[i].kind == FM_GPU && !fm.f[i].done && !fm_newer(fm.f[i].fence, Qcf)) {
+            *Running = fm.f[i].fence;
+            return FALSE;
+        }
+    return TRUE;
+}
+
+/* R1: 11 accepted, 13 refused (predecessor 11), then 12 enters. */
+static void r1_older_entry_after_refused(void)
+{
+    NTSTATUS s12;
+    UINT qcf, running = 0u;
+    ULONGLONG detail = 0u;
+
+    fbegin("r1_older_entry_after_refused", 10u);
+    (void)fsubmit(11u, FM_ACCEPT);
+    (void)fsubmit(13u, FM_REFUSE);
+    s12 = fsubmit(12u, FM_ACCEPT);
+    RCHECK(s12 == STATUS_INVALID_PARAMETER && rnot_run(12u),
+           "R1: 12, entering after the newer 13, is refused before anything runs (0x%08x, ran %d)", (unsigned)s12,
+           !rnot_run(12u));
+    (void)fcomplete(11u, TRUE);
+    qcf = fqcf();
+    RCHECK(rqcf_honest(qcf, &running),
+           "R1: after 11 completes QueryCurrentFence (%u) never answers a fence still running (%u)", qcf, running);
+    RCHECK(FA.SubmitOutOfOrder == 1 &&
+               fjournal(AGXW_G17_DDI_SUBMIT, AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER, &detail) >= 0 &&
+               detail == (((ULONGLONG)13u << 32) | 12u),
+           "R8: counted (%d) and journalled: SUBMIT FENCE_REFUSED OUT_OF_ORDER, newest 13, fence 12 (0x%llx)",
+           FA.SubmitOutOfOrder, (unsigned long long)detail);
+    RCHECK(qcf == 13u && (UINT)FA.LastCompletedFence == 13u,
+           "R5: 13 counts once 11 is reported, and 12 is covered with it (QueryCurrentFence %u, notion %u)", qcf,
+           (UINT)FA.LastCompletedFence);
+    fend();
+}
+
+/* R2, the executor's case (b): Y's DDI for 13 enters, X's whole DDI for 12
+ * runs on another CPU, then Y answers its refusal. */
+static void r2_two_ddis_at_once(void)
+{
+    DXGKARG_SUBMITCOMMANDVIRTUAL y;
+    LONG64 ypred;
+    NTSTATUS s12, s13;
+    UINT qcf, running = 0u;
+
+    fbegin("r2_two_ddis_at_once", 10u);
+    (void)fsubmit(11u, FM_ACCEPT);
+    fpacket(&y, 13u);
+    ypred = AgxwCompletionNoteSubmitFence(&FA, 13u);           /* Y: its DDI's first step */
+    s12 = fsubmit(12u, FM_ACCEPT);                              /* X: the whole DDI */
+    s13 = AgxwSubmitVirtualAnswer(&FA, &y, ypred, STATUS_INVALID_PARAMETER); /* Y: its refusal */
+    fm_note(13u, FM_REFUSED);
+    RCHECK(s12 == STATUS_INVALID_PARAMETER && rnot_run(12u) && s13 == STATUS_INVALID_PARAMETER,
+           "R2: X's 12, entering while Y's newer 13 is inside its DDI, is refused before anything runs (0x%08x, "
+           "ran %d)", (unsigned)s12, !rnot_run(12u));
+    (void)fcomplete(11u, TRUE);
+    qcf = fqcf();
+    RCHECK(rqcf_honest(qcf, &running),
+           "R2: after 11 completes QueryCurrentFence (%u) never answers a fence still running (%u)", qcf, running);
+    fend();
+}
+
+/* R2b: the legacy DDI's paging 13 enters first, then the virtual DDI's 12. */
+static void r3_legacy_then_virtual(void)
+{
+    NTSTATUS s12;
+
+    fbegin("r3_legacy_then_virtual", 10u);
+    (void)fsubmit(11u, FM_ACCEPT);
+    fpaging(13u);
+    s12 = fsubmit(12u, FM_ACCEPT);
+    RCHECK(s12 == STATUS_INVALID_PARAMETER && rnot_run(12u),
+           "R2b: the virtual DDI's 12, entering after the legacy DDI's newer 13, is refused (0x%08x, ran %d)",
+           (unsigned)s12, !rnot_run(12u));
+    fend();
+}
+
+/* R3 (a guard): a flagged resubmission of an older fence is admitted. */
+static void r4_resubmission_admitted(void)
+{
+    NTSTATUS s;
+
+    fbegin("r4_resubmission_admitted", 10u);
+    (void)fsubmit(11u, FM_ACCEPT);
+    (void)fsubmit(12u, FM_ACCEPT);
+    (void)fcomplete(11u, TRUE);
+    s = fresubmit(12u, FM_ACCEPT);
+    RCHECK(s == STATUS_SUCCESS && FA.SubmitOutOfOrder == 0,
+           "R3: a flagged resubmission at or below the newest is admitted as before (0x%08x, out of order %d)",
+           (unsigned)s, FA.SubmitOutOfOrder);
+}
+
+/* R6: the legacy DDI cannot refuse an out-of-order entry: counted, journalled. */
+static void r5_legacy_out_of_order(void)
+{
+    ULONGLONG detail = 0u;
+
+    fbegin("r5_legacy_out_of_order", 10u);
+    (void)fsubmit(13u, FM_ACCEPT);
+    fpaging(12u);
+    RCHECK(FA.SubmitOutOfOrder == 1 &&
+               fjournal(AGXW_G17_DDI_SUBMIT, AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER, &detail) >= 0 &&
+               detail == (((ULONGLONG)13u << 32) | 12u),
+           "R6: the legacy DDI's 12 after 13 is counted (%d) and journalled (0x%llx); it cannot be refused",
+           FA.SubmitOutOfOrder, (unsigned long long)detail);
+    fend();
+}
+
+/* R7 (a guard): the first fence, and the wrap. */
+static void r6_first_and_wrap(void)
+{
+    NTSTATUS a, b, c;
+
+    fbegin("r6_first_and_wrap", 0xfffffffdu);
+    a = fsubmit(0xfffffffeu, FM_ACCEPT);
+    b = fsubmit(0xffffffffu, FM_ACCEPT);
+    c = fsubmit(0u, FM_ACCEPT);
+    RCHECK(a == STATUS_SUCCESS && b == STATUS_SUCCESS && c == STATUS_SUCCESS && FA.SubmitOutOfOrder == 0,
+           "R7: the first fence and the fences across the wrap are admitted (0x%08x 0x%08x 0x%08x, %d)",
+           (unsigned)a, (unsigned)b, (unsigned)c, FA.SubmitOutOfOrder);
+}
+
+static void boot2_fence_cases(void)
+{
+    r1_older_entry_after_refused();
+    r2_two_ddis_at_once();
+    r3_legacy_then_virtual();
+    r4_resubmission_admitted();
+    r5_legacy_out_of_order();
+    r6_first_and_wrap();
+}
+
+#endif /* BOOT2_FENCE_CASES */

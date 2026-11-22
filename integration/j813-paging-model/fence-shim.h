@@ -240,6 +240,9 @@ typedef struct _DXGK_CONTEXTINFO { UINT DmaBufferPrivateDataSize; } DXGK_CONTEXT
 #ifndef AGXW_REFUSED_FENCE_JOURNAL_SILENCED
 #define AGXW_REFUSED_FENCE_JOURNAL_SILENCED 0x14
 #endif
+#ifndef AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER
+#define AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER 0x15
+#endif
 #ifndef AGXW_REFUSED_FENCE_JOURNAL_FIRST
 #define AGXW_REFUSED_FENCE_JOURNAL_FIRST 16u
 #endif
@@ -300,6 +303,8 @@ struct _AGXW_ADAPTER {
     volatile LONG64 RefusedFences[AGXW_REFUSED_FENCE_SLOTS];
     volatile LONG RefusedFenceSeen, RefusedFenceCovered, RefusedFenceRepeated, RefusedFenceOverflow,
         RefusedFenceLast, RefusedFenceLateSilenced;
+    /* Boot 2, F1 (km/AppleAgxWddm.h, appended): fences that entered older than the newest. */
+    volatile LONG SubmitOutOfOrder;
     /* Boot 2's lost program: the G17 backend's lock and the GPU off's dead state. */
     EX_PUSH_LOCK DeviceLock;
     volatile LONG G17GpuOff;
