@@ -44,8 +44,13 @@ C_ASSERT(sizeof(struct agxw_paging_dma_token) == AGXW_PAGING_DMA_TOKEN_SIZE);
  * Keep the VA-interlock triage census on that same span. */
 #define AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE 185u
 /* Part 4: a request past a class A bound whose GPU off was not confirmed
- * (nothing applied; the request fails). */
-#define AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED 197u
+ * (nothing applied; the request fails). Boot 2 (item 21): 198, no longer
+ * 197, which core/agxw_paging.h gives AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT
+ * (a shared surface's leaf refusal, NOT_SUPPORTED): the one exit kept every
+ * 197 as this stop, so a shared refusal it should take reached
+ * AgxwPagingFailClosed. Boot 178's record (197, 0xC00000BB) is the shared
+ * surface's. */
+#define AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED 198u
 #define AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS \
     (AGXW_PAGING_MAX_STAGED_ENTRIES + 1u)
 
@@ -4166,7 +4171,7 @@ static VOID AgxwPagingWalkedWaitNoteLocked(PAGXW_ADAPTER Adapter, ULONGLONG Star
  * the return, so the change follows it with the lock held (a submit runs
  * under DeviceLock too). Past the bound (the firmware's job timeout, 11 s)
  * the GPU is taken off, confirmed, and the change goes on; an off not
- * confirmed fails the request (detail 197, the one stop). Counted: waits,
+ * confirmed fails the request (detail 198, the one stop). Counted: waits,
  * the longest, the offs. */
 static NTSTATUS AgxwPagingWalkedIdleWaitLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld)
@@ -7227,10 +7232,10 @@ static ULONG AgxwNotEstablishedClass(LONG Detail)
  * stake), and the one other reader, COPY, takes the off itself when a range
  * finds no twin after such a hole. A process that is gone (our bookkeeping
  * broken) takes the adapter dead by the confirmed-off path; an off not
- * confirmed is the one stop left (197). Kept as refusals, because the code shows them impossible or they
+ * confirmed is the one stop left (198). Kept as refusals, because the code shows them impossible or they
  * are that stop (FAILURE-MODES-178-paging.md U4): HEADER, PROCESS, FLAGS and
  * 64K_LEVEL; the level-2 root preflight (INVALID_DEVICE_STATE with no
- * detail); 197; a device not ready; the shadow-writer retry (DEVICE_BUSY).
+ * detail); 198 (the GPU off not confirmed); a device not ready; the shadow-writer retry (DEVICE_BUSY).
  * G17 only: the legacy backend keeps its refusals. DeviceLock held. */
 static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
     PAGXW_ADAPTER Adapter,
