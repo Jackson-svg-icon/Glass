@@ -990,6 +990,19 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8UnmapHandleMismatch", PagingUnmapHandleMismatches);
         AGXW_EVIDENCE_DWORD(L"AgxwP8MapDeadEntryUnmapped", PagingMapDeadEntriesUnmapped);
         AGXW_EVIDENCE_DWORD(L"AgxwP8MapDestroyPendingUnmapped", PagingMapDestroyPendingUnmapped);
+        /* Boot 2 (M3): the invalidates that ended a change. */
+        AGXW_EVIDENCE_DWORD(L"AgxwP8ChangeFlushes", PagingChangeFlushes);
+        /* Boot 2 (M3, case B): waits for a walked process's work in flight. */
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedWaits", PagingWalkedWaits);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedWaitLongestMs", PagingWalkedWaitLongestMs);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedWaitOffs", PagingWalkedWaitOffs);
+        /* Boot 2 (M3, case A): walked changes by kind, and the refusals. */
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedChanges", PagingWalkedChanges);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedChangeRevoke", PagingWalkedChangeKind[0]);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedChangeUpdate", PagingWalkedChangeKind[1]);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedChangeDrop", PagingWalkedChangeKind[2]);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedChangeCopy", PagingWalkedChangeKind[3]);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedMarkRefusals", PagingWalkedMarkRefusals);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPastAllocation", PagingVirtualPastAllocation);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPhaseMismatch", PagingVirtualPhaseMismatch);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtOverlapZeroMarked", PagingVirtualOverlapZeroMarked);

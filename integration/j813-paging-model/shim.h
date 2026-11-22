@@ -297,6 +297,8 @@ typedef struct _AGXW_PROCESS {
     ULONG PageTableTwins, PageTableTwinHighWater;
     /* the process's never-reused ordinal (AgxwProcessOrdinalLocked) */
     ULONG64 DirectBindingGeneration;
+    /* boot 2 (M3): a valid entry of this walked process changed */
+    BOOLEAN WalkedChangeMarked;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 typedef struct _AGXW_DEVICE {
     ULONG Magic;
@@ -418,6 +420,12 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingUnmapHandleMismatches;
     volatile LONG PagingMapDeadEntriesUnmapped;
     volatile LONG PagingMapDestroyPendingUnmapped;
+    /* boot 2 (M3): changes of a walked process's valid entries, in all and by
+     * kind (revoke, update, drop, copy), submits refused while that mark
+     * stands, the walked waits (requests, the longest in ms, the GPU offs past
+     * the bound), and the end-of-change invalidates */
+    volatile LONG PagingWalkedChanges, PagingWalkedChangeKind[4], PagingWalkedMarkRefusals;
+    volatile LONG PagingWalkedWaits, PagingWalkedWaitLongestMs, PagingWalkedWaitOffs, PagingChangeFlushes;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;

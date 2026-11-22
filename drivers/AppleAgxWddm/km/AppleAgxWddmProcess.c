@@ -595,6 +595,11 @@ BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, L
     if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
         process->Adapter != Adapter || process->G17DroppedUpdates == 0)
         return FALSE;
+    /* Boot 2 (M3): the submit's mark check is this function's only caller
+     * (G17Render.c, AgxwG17RenderBindsDroppedLocked); a refusal while the
+     * walked mark stands is counted. */
+    if (process->WalkedChangeMarked)
+        (VOID)InterlockedIncrement(&Adapter->PagingWalkedMarkRefusals);
     *Count = process->G17DroppedUpdates;
     *FirstVa = process->G17FirstDropVa;
     *Detail = process->G17FirstDropDetail;

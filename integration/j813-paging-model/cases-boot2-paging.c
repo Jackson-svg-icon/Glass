@@ -1,0 +1,542 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Boot 2's paging items: the cases of FAILURE-MODES-boot2-paging.md.
+ * Included by run.py after cases.c and cases-178-*.c, in the same program,
+ * so every helper of those files is in scope; its entry is
+ * cases_boot2_paging().
+ */
+
+/* ---- 1. A rebuilt leaf is the allocation's, at its address (a16, C2) ---- */
+
+/* B's leaf table at U_LEAF_VA on VidMm's page (vidmm_table_page), X's four
+ * pages at aperture 20000 mapped at leaf 0, then VidMm's move of the table:
+ * its page restored into u_page8 and a non-initial UPDATE of leaf 2 there.
+ * Before the move the case runs `between`. Returns the new twin. */
+static PAGXW_PAGE_TABLE_SHADOW b2_move(HANDLE x, PAGXW_PROCESS process, NTSTATUS *s, PAGXW_PAGE_TABLE_SHADOW *old,
+                                       void (*between)(HANDLE x), uint64_t *pre)
+{
+    memset(vidmm_table_page, 0x5a, sizeof(vidmm_table_page));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[1] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, process, vidmm_table_page, 0);
+    u_ptes_aperture(20000);
+    s[2] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, process, vidmm_table_page, 0);
+    *old = twin_of(U_LEAF_PA, process);
+    if (between != NULL) between(x);
+    memcpy(u_page8, vidmm_table_page, sizeof(u_page8));               /* VidMm's restore */
+    model_add_cpu_page(u_page8, U_P8_PA);
+    *pre = page_get(u_page8, 0);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 2u * 16384u, NULL, process, u_page8, 0);
+    return twin_of(U_P8_PA, process);
+}
+
+static void b2_world(void)
+{
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+}
+
+/* A18: X destroyed with its MAP held and freed (P1: the entry stays live,
+ * its stamp names no allocation). No unmap, so nothing revoked our twin. */
+static void b2_destroy_and_free(HANDLE x) { p8_dead(x); }
+
+static void b2_rebuild_dead_allocation_frame(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW old, nt;
+    NTSTATUS s[4];
+    uint64_t pre = 0;
+    ULONG d = 0;
+
+    begin("A", "b2_rebuild_dead_allocation_frame");
+    b2_world();
+    model_add_allocation(x);
+    nt = b2_move(x, &proc, s, &old, b2_destroy_and_free, &pre);
+    CHECK(all_success(s, 4) && old != NULL && leaf_names(twin_get(old, 0), (uintptr_t)x, 0) &&
+              leaf_names(pre, (uintptr_t)x, 0) && nt != NULL && twin_get(nt, 0) == 0u && page_get(u_page8, 0) == 0u &&
+              A.PagingRebuildInvalidatedEntries == 1 && process_marks(&d) >= 1 && d == AGXW_RULE_A_DETAIL_REBUILD,
+          "a rebuilt leaf never names a destroyed allocation's frame, though its entry is still live and our old "
+          "twin still holds the leaf: invalid in the new twin and in VidMm's page, counted, B marked (rebuilt "
+          "0x%llx, VidMm's 0x%llx, counted %ld)", nt ? (unsigned long long)twin_get(nt, 0) : 0ull,
+          (unsigned long long)page_get(u_page8, 0), (long)A.PagingRebuildInvalidatedEntries);
+}
+
+/* A19: X's destroy deferred (DestroyPending); it stays in the live list. */
+static void b2_destroy_deferred(HANDLE x) { p8_destroy_deferred(x); }
+
+static void b2_rebuild_destroy_pending_frame(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW old, nt;
+    NTSTATUS s[4];
+    uint64_t pre = 0;
+
+    begin("A", "b2_rebuild_destroy_pending_frame");
+    b2_world();
+    model_add_allocation(x);
+    nt = b2_move(x, &proc, s, &old, b2_destroy_deferred, &pre);
+    CHECK(all_success(s, 4) && old != NULL && leaf_names(twin_get(old, 0), (uintptr_t)x, 0) &&
+              leaf_names(pre, (uintptr_t)x, 0) && nt != NULL &&
+              twin_get(nt, 0) == 0u && A.PagingRebuildInvalidatedEntries == 1,
+          "a rebuilt leaf never names the frame of an allocation Windows destroyed whose destroy we deferred "
+          "(rebuilt 0x%llx, counted %ld)", nt ? (unsigned long long)twin_get(nt, 0) : 0ull,
+          (long)A.PagingRebuildInvalidatedEntries);
+}
+
+/* A20: X (8 pages, frames F0 and F1) unmapped and mapped again at another
+ * range with its frames swapped: F0 is now X's offsets 4-7. */
+static void b2_remap_swapped(HANDLE x)
+{
+    PFN_NUMBER pfns[8];
+    NTSTATUS u, m;
+
+    u = vidmm_unmap(&dev, x, 20000, 8);
+    for (unsigned i = 0; i < 4u; i++) {
+        pfns[i] = backing_pfn((uintptr_t)x, 4u + i);
+        pfns[4u + i] = backing_pfn((uintptr_t)x, i);
+    }
+    m = vidmm_map(&dev, x, 20400, 8, 0, pfns);
+    if (u != 0 || m != 0) printf("NOTE A b2_rebuild_same_allocation_other_offset: remap 0x%08x 0x%08x\n", u, m);
+}
+
+static void b2_rebuild_same_allocation_other_offset(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW old, nt;
+    NTSTATUS s[5];
+
+    begin("A", "b2_rebuild_same_allocation_other_offset");
+    b2_world();
+    model_add_allocation(x);
+    memset(vidmm_table_page, 0x5a, sizeof(vidmm_table_page));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    s[0] = vidmm_map(&dev, x, 20000, 8, 0, NULL);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[1] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    u_ptes_aperture(20000);
+    s[2] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, &proc, vidmm_table_page, 0);
+    old = twin_of(U_LEAF_PA, &proc);
+    b2_remap_swapped(x);
+    memcpy(u_page8, vidmm_table_page, sizeof(u_page8));
+    model_add_cpu_page(u_page8, U_P8_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 2u * 16384u, NULL, &proc, u_page8, 0);
+    s[4] = STATUS_SUCCESS;
+    nt = twin_of(U_P8_PA, &proc);
+    CHECK(all_success(s, 5) && old != NULL && twin_get(old, 0) == 0u &&
+              leaf_names(page_get(vidmm_table_page, 0), (uintptr_t)x, 0) && nt != NULL && twin_get(nt, 0) == 0u,
+          "a rebuilt leaf whose frame its allocation now maps at another offset is invalid: the address's leaf "
+          "was revoked (rebuilt 0x%llx)", nt ? (unsigned long long)twin_get(nt, 0) : 0ull);
+}
+
+/* A21: the paging process (hProcess NULL): X's range unmapped with no
+ * invalidating UPDATE, its pages reused for W, the table moved. */
+static void b2_unmap_reuse(HANDLE x)
+{
+    HANDLE w = (HANDLE)0x1308;
+    PFN_NUMBER pfns[4];
+    NTSTATUS u, m;
+
+    model_add_allocation(w);
+    u = vidmm_unmap(&dev, x, 20000, 4);
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = backing_pfn((uintptr_t)x, i);
+    m = vidmm_map(&dev, w, 20400, 4, 0, pfns);
+    if (u != 0 || m != 0) printf("NOTE A b2_unmap_reuse: 0x%08x 0x%08x\n", u, m);
+}
+
+static void b2_rebuild_paging_process_reused_frame(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW old, nt;
+    NTSTATUS s[4];
+    uint64_t pre = 0;
+
+    begin("A", "b2_rebuild_paging_process_reused_frame");
+    model_add_allocation(x);
+    nt = b2_move(x, NULL, s, &old, b2_unmap_reuse, &pre);
+    CHECK(all_success(s, 4) && old != NULL && twin_get(old, 0) == 0u && leaf_names(pre, (uintptr_t)x, 0) &&
+              nt != NULL &&
+              nt->OwnerProcess == NULL && !leaf_names(twin_get(nt, 0), (uintptr_t)x, 0),
+          "the paging process's rebuilt leaf never names the pages the system reused for another allocation "
+          "(rebuilt 0x%llx)", nt ? (unsigned long long)twin_get(nt, 0) : 0ull);
+}
+
+/* A22: W is A's allocation, mapped by A's device, and B maps it too (a
+ * shared surface): B's leaf of W survives a move of B's table. */
+static void b2_rebuild_shared_allocation_kept(void)
+{
+    HANDLE w = (HANDLE)0x1308;
+    PAGXW_PAGE_TABLE_SHADOW old, nt;
+    NTSTATUS s[5];
+
+    begin("A", "b2_rebuild_shared_allocation_kept");
+    b2_world();
+    two_processes();
+    devA.Magic = AGXW_DEVICE_MAGIC;
+    devA.Adapter = &A;
+    devA.KmdProcess = &procA;
+    model_add_allocation(w);
+    memset(vidmm_table_page, 0x5a, sizeof(vidmm_table_page));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    s[0] = vidmm_map(&devA, w, 20000, 4, 0, NULL);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[1] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    u_ptes_aperture(20000);
+    s[2] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, w, &proc, vidmm_table_page, 0);
+    old = twin_of(U_LEAF_PA, &proc);
+    memcpy(u_page8, vidmm_table_page, sizeof(u_page8));
+    model_add_cpu_page(u_page8, U_P8_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 2u * 16384u, NULL, &proc, u_page8, 0);
+    s[4] = STATUS_SUCCESS;
+    nt = twin_of(U_P8_PA, &proc);
+    CHECK(all_success(s, 5) && old != NULL && leaf_names(twin_get(old, 0), (uintptr_t)w, 0) && nt != NULL &&
+              leaf_names(twin_get(nt, 0), (uintptr_t)w, 0) && A.PagingRebuildInvalidatedEntries == 0,
+          "a leaf of another process's allocation that B maps (a shared surface) survives a move of B's table "
+          "(rebuilt 0x%llx, counted %ld)", nt ? (unsigned long long)twin_get(nt, 0) : 0ull,
+          (long)A.PagingRebuildInvalidatedEntries);
+}
+
+/* A23: VidMm reuses the table's old page for another leaf table (an
+ * InitialUpdate there, at another VA) before it restores the old table
+ * elsewhere: no twin of ours was ever written at the restored table's
+ * address any more. Its leaves are written invalid, counted, B marked. */
+static void b2_old_page_reused(HANDLE x)
+{
+    NTSTATUS s;
+
+    memcpy(u_page8, vidmm_table_page, sizeof(u_page8));               /* VidMm saves the table */
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(64) << 20), NULL, &proc, vidmm_table_page, 0);
+    if (s != 0) printf("NOTE A b2_rebuild_no_twin_at_address: initial 0x%08x\n", s);
+    (void)x;
+}
+
+static void b2_rebuild_no_twin_at_address(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW old, nt;
+    NTSTATUS s[4];
+    uint64_t pre;
+    ULONG d = 0;
+
+    begin("A", "b2_rebuild_no_twin_at_address");
+    b2_world();
+    model_add_allocation(x);
+    memset(vidmm_table_page, 0x5a, sizeof(vidmm_table_page));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[1] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    u_ptes_aperture(20000);
+    s[2] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, &proc, vidmm_table_page, 0);
+    old = twin_of(U_LEAF_PA, &proc);
+    b2_old_page_reused(x);
+    model_add_cpu_page(u_page8, U_P8_PA);
+    pre = page_get(u_page8, 0);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 8u, 4u, U_LEAF_VA + 2u * 16384u, NULL, &proc, u_page8, 0);
+    nt = twin_of(U_P8_PA, &proc);
+    CHECK(all_success(s, 4) && old != NULL && twin_get(old, 0) == 0u && leaf_names(pre, (uintptr_t)x, 0) &&
+              nt != NULL && twin_get(nt, 0) == 0u &&
+              page_get(u_page8, 0) == 0u && A.PagingRebuildInvalidatedEntries == 1 && process_marks(&d) >= 1 &&
+              d == AGXW_RULE_A_DETAIL_REBUILD,
+          "a leaf no twin of ours ever established at its address is not kept: invalid in the new twin and in "
+          "VidMm's page, counted, B marked (rebuilt 0x%llx, VidMm's 0x%llx, counted %ld)",
+          nt ? (unsigned long long)twin_get(nt, 0) : 0ull, (unsigned long long)page_get(u_page8, 0),
+          (long)A.PagingRebuildInvalidatedEntries);
+}
+
+/* ---- 2. M3: no translation of memory Windows took back survives a change ---- */
+
+/* B's leaf table at U_LEAF_VA with X's four pages (aperture 20000) at leaf 0,
+ * through VidMm's InitialUpdate and UPDATE. */
+static PAGXW_PAGE_TABLE_SHADOW b2_leaf_x(HANDLE x, NTSTATUS *s)
+{
+    b2_world();
+    model_add_allocation(x);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    return u_leaf_mapped(x, 20000, &s[1], &s[2]);
+}
+
+/* VidMm's UPDATE writing leaf 0 of B's table invalid. */
+static NTSTATUS b2_invalidate_leaf0(void)
+{
+    memset(u_ptes, 0, sizeof(u_ptes));
+    return vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+}
+
+/* M1-flush: VidMm invalidates first, then unmaps: nothing is left to revoke,
+ * and the unmap still flushes. */
+static void b2_m3_unmap_nothing_revoked_flushes(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[5];
+    unsigned f;
+
+    begin("A", "b2_m3_unmap_nothing_revoked_flushes");
+    t = b2_leaf_x(x, s);
+    s[3] = b2_invalidate_leaf0();
+    f = model.g17_flush_notes;
+    s[4] = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(all_success(s, 5) && t != NULL && twin_get(t, 0) == 0u && A.PagingRevokedLeaves == 0 &&
+              model.g17_flush_notes > f,
+          "an unmap whose leaves VidMm invalidated first revokes nothing and still flushes the GPU's translation "
+          "cache before it returns (flushes %u -> %u, revoked %ld)", f, model.g17_flush_notes,
+          (long)A.PagingRevokedLeaves);
+}
+
+/* M2-flush: the change itself ends with the invalidate. */
+static void b2_m3_update_flush_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[5];
+    unsigned f;
+
+    begin("A", "b2_m3_update_invalidate_flushes");
+    t = b2_leaf_x(x, s);
+    f = model.g17_flush_notes;
+    s[3] = b2_invalidate_leaf0();
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.g17_flush_notes > f &&
+              A.PagingChangeFlushes == 1,
+          "an UPDATE writing a valid leaf invalid ends with the invalidate, not resting on VidMm's FLUSH_TLB "
+          "(flushes %u -> %u, change flushes %ld)", f, model.g17_flush_notes, (long)A.PagingChangeFlushes);
+
+    begin("A", "b2_m3_update_replace_flushes");
+    t = b2_leaf_x(x, s);
+    model_add_allocation(y);
+    s[3] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    f = model.g17_flush_notes;
+    u_ptes_aperture(20100);
+    s[4] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 5) && t != NULL && leaf_names(twin_get(t, 0), (uintptr_t)y, 0) &&
+              model.g17_flush_notes > f && A.PagingChangeFlushes == 1,
+          "an UPDATE replacing a valid leaf with another ends with the invalidate (flushes %u -> %u, change "
+          "flushes %ld)", f, model.g17_flush_notes, (long)A.PagingChangeFlushes);
+
+    begin("A", "b2_m3_update_new_entry_no_flush");
+    t = b2_leaf_x(x, s);
+    model_add_allocation(y);
+    s[3] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    f = model.g17_flush_notes;
+    u_ptes_aperture(20100);
+    s[4] = vidmm_update(0, 0x0u, 4u, 4u, U_LEAF_VA + 16384u, y, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 5) && t != NULL && leaf_names(twin_get(t, 1), (uintptr_t)y, 0) &&
+              model.g17_flush_notes == f && A.PagingChangeFlushes == 0,
+          "an UPDATE that only makes an invalid entry valid needs no invalidate (flushes %u -> %u)", f,
+          model.g17_flush_notes);
+
+    begin("A", "b2_m3_drop_flushes");
+    t = b2_leaf_x(x, s);
+    f = model.g17_flush_notes;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    /* one logical entry of X's live group: refused, then dropped: the group
+     * is written invalid */
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.g17_flush_notes > f &&
+              A.PagingChangeFlushes >= 1,
+          "the drop of a refused UPDATE that wrote a valid leaf invalid ends with the invalidate (flushes %u -> %u, "
+          "leaf 0x%llx)", f, model.g17_flush_notes, t ? (unsigned long long)twin_get(t, 0) : 0ull);
+}
+
+static void b2_m3_copy_over_valid_flushes(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, tt = (HANDLE)0x1305;
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    PAGXW_PAGE_TABLE_SHADOW td;
+    NTSTATUS s[2];
+    unsigned f;
+    int ok;
+
+    begin("A", "b2_m3_copy_over_valid_flushes");
+    ok = c_tables(x, y, tt);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 8u; i++) u_ptes[i] = aperture_pte(20100 + i);
+    s[0] = vidmm_update(0, 0x0u, 0, 8u, U_LEAF_VA + (UINT64_C(64) << 20), y, &proc, u_page5, 0);   /* D[0..1] = Y */
+    td = twin_of(U_P5_PA, &proc);
+    f = model.g17_flush_notes;
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 8u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    s[1] = c_copy(r, 1u);
+    CHECK(ok && all_success(s, 2) && td != NULL && leaf_names(twin_get(td, 0), (uintptr_t)x, 0) &&
+              model.g17_flush_notes > f,
+          "a COPY over valid entries ends with the invalidate (tables %d, flushes %u -> %u)", ok, f,
+          model.g17_flush_notes);
+}
+
+/* Case B: B walked, its job in flight (clearing after `clear` waits, 0
+ * never). */
+static void b2_walked(BOOLEAN inflight, unsigned clear)
+{
+    model.walked[model.walkeds++] = &proc;
+    if (inflight)
+        model.inflight[model.inflights++] = &proc;
+    model.inflight_clear_after = clear;
+}
+
+static void b2_m3_case_b(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4];
+
+    /* MB1: an ordinary allocation's unmap under the walked job. */
+    begin("A", "b2_m3_unmap_waits_for_walked_job");
+    t = b2_leaf_x(x, s);
+    b2_walked(TRUE, 5u);
+    s[3] = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.delays >= 5u &&
+              model.delay_with_lock == 0u && model.gpu_off_calls == 0u && A.PagingWalkedWaits == 1 &&
+              A.PagingWalkedWaitLongestMs >= 1,
+          "an unmap of an ordinary allocation whose leaf a walked process holds waits, outside DeviceLock, until "
+          "that process has nothing in flight, then completes (waits %u, with lock %u, offs %u, walked waits %ld, "
+          "longest %ld ms)", model.delays, model.delay_with_lock, model.gpu_off_calls, (long)A.PagingWalkedWaits,
+          (long)A.PagingWalkedWaitLongestMs);
+
+    /* MB2: the job hung. */
+    begin("A", "b2_m3_unmap_hung_job_gpu_off");
+    t = b2_leaf_x(x, s);
+    b2_walked(TRUE, 0u);
+    s[3] = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.gpu_off_calls == 1u &&
+              A.G17GpuOff == 1 && model.delays >= 1000u && model.delay_with_lock == 0u &&
+              A.PagingWalkedWaitOffs == 1,
+          "with the walked job hung, the unmap takes the GPU off, confirmed, past the bound, before it applies and "
+          "returns (offs %u, dead %ld, waits %u, walked offs %ld)", model.gpu_off_calls, (long)A.G17GpuOff,
+          model.delays, (long)A.PagingWalkedWaitOffs);
+
+    /* MB3: an UPDATE of the walked process with its work in flight. */
+    begin("A", "b2_m3_update_waits_for_walked_job");
+    t = b2_leaf_x(x, s);
+    b2_walked(TRUE, 3u);
+    s[3] = b2_invalidate_leaf0();
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.delays >= 3u &&
+              model.delay_with_lock == 0u && model.gpu_off_calls == 0u && A.PagingWalkedWaits == 1,
+          "an UPDATE of a walked process with work in flight waits outside DeviceLock until none is, then "
+          "applies (waits %u, with lock %u, offs %u)", model.delays, model.delay_with_lock, model.gpu_off_calls);
+
+    begin("A", "b2_m3_update_hung_job_gpu_off");
+    t = b2_leaf_x(x, s);
+    b2_walked(TRUE, 0u);
+    s[3] = b2_invalidate_leaf0();
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.gpu_off_calls == 1u &&
+              A.G17GpuOff == 1 && model.delay_with_lock == 0u && A.PagingWalkedWaitOffs == 1,
+          "an UPDATE of a walked process whose job hung takes the GPU off, confirmed, past the bound, then applies "
+          "(offs %u, dead %ld)", model.gpu_off_calls, (long)A.G17GpuOff);
+
+    /* MB4: walked with nothing in flight waits for nothing. */
+    begin("A", "b2_m3_unmap_idle_walked_no_wait");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    s[3] = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.delays == 0u &&
+              model.gpu_off_calls == 0u && A.PagingWalkedWaits == 0,
+          "a walked process with nothing in flight costs its unmap no wait (waits %u)", model.delays);
+}
+
+/* Case A: after a change of a walked process's valid entry, the process is
+ * marked (rule A detail 39) and counted by kind; its refused submits are
+ * counted at the submit's mark check (AgxwProcessDroppedUpdatesLocked). */
+#define B2_WALKED_CHANGE_DETAIL 39u
+
+static void b2_m3_case_a(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, tt = (HANDLE)0x1305;
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4];
+    ULONG d = 0;
+    LONG marks;
+    int ok;
+
+    begin("A", "b2_m3_update_walked_marks");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    s[3] = b2_invalidate_leaf0();
+    marks = process_marks(&d);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && marks == 1 && d == B2_WALKED_CHANGE_DETAIL &&
+              proc.WalkedChangeMarked && A.PagingWalkedChanges == 1 && A.PagingWalkedChangeKind[1] == 1,
+          "an UPDATE that removes a walked process's valid entry marks the process (its submits refused: no later "
+          "job runs with a translation the GPU may still cache), counted as an update (marks %ld detail %lu, "
+          "walked changes %ld, updates %ld)", (long)marks, (unsigned long)d, (long)A.PagingWalkedChanges,
+          (long)A.PagingWalkedChangeKind[1]);
+
+    begin("A", "b2_m3_revoke_walked_counts");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    s[3] = vidmm_unmap(&dev, x, 20000, 4);
+    marks = process_marks(&d);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && marks == 1 && d == AGXW_RULE_A_DETAIL_REVOKED &&
+              proc.WalkedChangeMarked && A.PagingWalkedChanges == 1 && A.PagingWalkedChangeKind[0] == 1,
+          "the revoke of a walked process's leaf keeps its own mark and is counted as a walked change "
+          "(marks %ld detail %lu, revokes %ld)", (long)marks, (unsigned long)d, (long)A.PagingWalkedChangeKind[0]);
+
+    begin("A", "b2_m3_drop_walked_counts");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && proc.WalkedChangeMarked &&
+              A.PagingWalkedChangeKind[2] == 1,
+          "a drop that removes a walked process's valid entry is counted as a walked change (drops %ld)",
+          (long)A.PagingWalkedChangeKind[2]);
+
+    begin("A", "b2_m3_copy_walked_counts");
+    ok = c_tables(x, y, tt);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 8u; i++) u_ptes[i] = aperture_pte(20100 + i);
+    s[0] = vidmm_update(0, 0x0u, 0, 8u, U_LEAF_VA + (UINT64_C(64) << 20), y, &proc, u_page5, 0);
+    b2_walked(FALSE, 0u);
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 8u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    s[1] = c_copy(r, 1u);
+    CHECK(ok && all_success(s, 2) && proc.WalkedChangeMarked && A.PagingWalkedChangeKind[3] == 1,
+          "a COPY over a walked process's valid entries is counted as a walked change and marks it (tables %d, "
+          "copies %ld)", ok, (long)A.PagingWalkedChangeKind[3]);
+
+    begin("A", "b2_m3_update_not_walked_no_mark");
+    t = b2_leaf_x(x, s);
+    s[3] = b2_invalidate_leaf0();
+    marks = process_marks(&d);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && marks == 0 && !proc.WalkedChangeMarked &&
+              A.PagingWalkedChanges == 0,
+          "a change in a process never walked marks nothing (marks %ld, walked changes %ld)", (long)marks,
+          (long)A.PagingWalkedChanges);
+
+    begin("A", "b2_m3_refusal_counted");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    s[3] = b2_invalidate_leaf0();
+    {
+        LONG before = A.PagingWalkedMarkRefusals;
+
+        (void)process_marks(NULL);                  /* the submit's mark check, twice */
+        (void)process_marks(NULL);
+        CHECK(all_success(s, 4) && before == 0 && A.PagingWalkedMarkRefusals == 2,
+              "every submit refused while the walked mark stands is counted (refusals %ld)",
+              (long)A.PagingWalkedMarkRefusals);
+    }
+}
+
+static void cases_boot2_paging(void)
+{
+    b2_rebuild_dead_allocation_frame();
+    b2_rebuild_destroy_pending_frame();
+    b2_rebuild_same_allocation_other_offset();
+    b2_rebuild_paging_process_reused_frame();
+    b2_rebuild_shared_allocation_kept();
+    b2_rebuild_no_twin_at_address();
+    b2_m3_unmap_nothing_revoked_flushes();
+    b2_m3_update_flush_cases();
+    b2_m3_copy_over_valid_flushes();
+    b2_m3_case_b();
+    b2_m3_case_a();
+}

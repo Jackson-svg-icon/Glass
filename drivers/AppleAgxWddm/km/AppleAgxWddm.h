@@ -698,6 +698,15 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
     ULONG CopyMarkCount;
     uint64_t CopyMarkBaseVa;
     uint64_t CopyMarks[32];
+    /* Boot 2 (item 1, a16; the independent review's C2): for a leaf table,
+     * the GPU VA it covers, as VidMm's level-0 UPDATEs of it name it
+     * (FirstPteVirtualAddress less StartIndex). LeafBaseState: 0 unknown, 1
+     * LeafBaseVa known, 2 mixed (two UPDATEs disagreed, or no base). Set
+     * when the twin is built or written; reset when it changes hands. The
+     * most recent twin of a process at a base is the authority a twin
+     * rebuilt for that base is checked against. */
+    uint64_t LeafBaseVa;
+    UCHAR LeafBaseState;
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
 /* Per-DMA-buffer paging-packet tracking (DeviceLock).
@@ -4159,6 +4168,20 @@ typedef struct _AGXW_ADAPTER {
      * entered either submit DDI older than the newest that entered before
      * them (AgxwCompletionSubmitOutOfOrder). */
     volatile LONG SubmitOutOfOrder;
+    /* Boot 2 (M3, the paging worker's accepted design), appended: changes
+     * that removed or replaced a valid entry of a walked process (one with
+     * an accepted G17 submit), in all and by kind (AGXW_WALKED_CHANGE_*:
+     * revoke, update, drop, copy); submits refused while that mark stands;
+     * the requests that waited for a walked process's work in flight, the
+     * longest such wait in ms, and the GPU offs past its bound; and the
+     * invalidates that ended a change (Paging.c). */
+    volatile LONG PagingWalkedChanges;
+    volatile LONG PagingWalkedChangeKind[4];
+    volatile LONG PagingWalkedMarkRefusals;
+    volatile LONG PagingWalkedWaits;
+    volatile LONG PagingWalkedWaitLongestMs;
+    volatile LONG PagingWalkedWaitOffs;
+    volatile LONG PagingChangeFlushes;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4546,8 +4569,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    LONG takes the tail padding at 0x5bd8c);
  * -> 0x5bd98 for part 8's destroy-pending entries a MAP unmapped (appended);
  * -> 0x5bd98 still with boot 2's F1 out-of-order count (appended: the LONG
- *    takes the tail padding at 0x5bd94). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd98u,
+ *    takes the tail padding at 0x5bd94);
+ * -> 0x5bdc0 for boot 2's M3 counters (ten LONGs appended after it, from
+ *    0x5bd98; merge 8). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdc0u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -4729,6 +4754,10 @@ typedef struct _AGXW_PROCESS {
      * (AgxwPageTableTwinOwnerNoteLocked). */
     ULONG PageTableTwins;
     ULONG PageTableTwinHighWater;
+    /* Boot 2 (M3), appended, DeviceLock: a valid entry of this process
+     * changed after its first accepted G17 submit (walked); its submits are
+     * refused by the mark, and each refusal counted. */
+    BOOLEAN WalkedChangeMarked;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
 struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
@@ -5973,6 +6002,9 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_A_DETAIL_REVOKED 27u
 /* A13: a twin built from VidMm's page got some of its entries invalid. */
 #define AGXW_RULE_A_DETAIL_REBUILD 28u
+/* Boot 2 (M3, case A): a valid entry of a walked process (one with an
+ * accepted G17 submit) was removed or replaced; no later submit of it runs. */
+#define AGXW_RULE_A_DETAIL_WALKED_CHANGE 39u
 /* Part 3: an aperture VIRTUAL_TRANSFER or VIRTUAL_FILL left its pages alone
  * (the revoked mark, a range under revocation). */
 #define AGXW_RULE_C_DETAIL_VIRTUAL_LEFT 29u

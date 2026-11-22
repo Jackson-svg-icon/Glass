@@ -111,6 +111,11 @@ static struct {
     unsigned drop_journal;
     ULONG drop_where;
     ULONGLONG drop_detail;
+    /* Boot 2 (M3): the fence worker's calls (G17Render.c at c7acf5b3): the
+     * processes with an accepted submit (walked, sticky) and those with work
+     * in flight, which clears after so many waits (0: never). */
+    HANDLE walked[8], inflight[8];
+    unsigned walkeds, inflights, inflight_clear_after;
 } model;
 
 static unsigned model_frames;            /* the CPU work's physical frames (below) */
@@ -419,6 +424,22 @@ PHYSICAL_ADDRESS MmGetPhysicalAddress(PVOID BaseAddress)
 }
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter) { (void)Adapter; }
 VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter) { (void)Adapter; model.g17_flush_notes++; if (model.gpu_off) model.after_off++; }
+/* Boot 2 (M3): G17Render.c's (a) and (b), as c7acf5b3 has them: DeviceLock
+ * held, non-blocking; a NULL process answers FALSE. */
+BOOLEAN AgxwG17RenderProcessWalkedLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    (void)Adapter;
+    for (unsigned i = 0; Process != NULL && i < model.walkeds; i++)
+        if (model.walked[i] == Process) return TRUE;
+    return FALSE;
+}
+BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    (void)Adapter;
+    for (unsigned i = 0; Process != NULL && i < model.inflights; i++)
+        if (model.inflight[i] == Process) return TRUE;
+    return FALSE;
+}
 /* Steps 2-4 of the GPU off; on success the adapter is dead until reboot. */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last)
 {
@@ -451,6 +472,8 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, LAR
     model.delays++;
     if (model.busy_clear_after != 0u && model.delays >= model.busy_clear_after)
         memset(model.busy, 0, sizeof(model.busy));          /* the owner clears, the lock free */
+    if (model.inflight_clear_after != 0u && model.delays >= model.inflight_clear_after)
+        model.inflights = 0u;                               /* the walked job retires, the lock free */
     model_cpu_writer_step();
     model_display_step();
     if (model.on_delay != NULL)

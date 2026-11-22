@@ -74,6 +74,14 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwTwinBuildFrameIndex', 'AgxwTwinEntriesResolveLocked', 'AgxwPageTableTwinBuildLocked',
                       'AgxwPageTableRebuildNoteLocked',
                       'AgxwApertureFramesMarkLocked',
+                      # Boot 2, item 1: the rebuilt leaf's owner and address (a16, C2).
+                      'AgxwApertureFramesMarkOwnerLocked', 'AgxwLeafUpdateBaseVa', 'AgxwLeafTwinBaseNoteLocked',
+                      'AgxwLeafTwinAuthorityLocked',
+                      # Boot 2, M3: the end of a change.
+                      'AgxwPagingWalkedChangeLocked', 'AgxwPagingChangeEndLocked',
+                      # Boot 2, M3 case B: the walked waits.
+                      'AgxwPagingWalkedBusyLocked', 'AgxwRangeWalkedInflightLocked', 'AgxwPagingWalkedWaitNoteLocked',
+                      'AgxwPagingWalkedIdleWaitLocked',
                       # Part 3, step 3: the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL.
                       'AgxwTwinRead64', 'AgxwVirtualPageFrameLocked', 'AgxwVirtualApertureLeftLocked',
                       'AgxwVirtualApertureOpLocked',
@@ -138,7 +146,7 @@ HEADER_DEFINES = ['AGXW_RULE_C_DETAIL_COPY_INVALIDATED', 'AGXW_RULE_C_DETAIL_COP
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',
                   'AGXW_RESOLVE_TABLE', 'AGXW_RESOLVE_ROOT', 'AGXW_RULE_B_DETAIL_TABLE_ENTRY', 'AGXW_RULE_B_DETAIL_ROOT_NO_TWIN',
-                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_RULE_A_DETAIL_REBUILD', 'AGXW_RULE_C_DETAIL_VIRTUAL_LEFT', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
+                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_RULE_A_DETAIL_REBUILD', 'AGXW_RULE_A_DETAIL_WALKED_CHANGE', 'AGXW_RULE_C_DETAIL_VIRTUAL_LEFT', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
                   'AGXW_PAGING_EVIDENCE_SHADOW', 'AGXW_PAGING_EVIDENCE_GROUPS', 'AGXW_PAGING_EVIDENCE_TWINS',
                   # REFUSALS-FATAL bug 4 (absent before its fix): SetRoot's per-process outcomes.
                   'AGXW_SET_ROOT_MARK_ENTRY_COUNT', 'AGXW_SET_ROOT_MARK_NOT_READY',
@@ -395,10 +403,13 @@ def main():
     gen += ['#define HARNESS_CPU_SHADOW_INITIAL %d' % (1 if 'InitialUpdate' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
     # A13 added the table's level.
     gen += ['#define HARNESS_CPU_SHADOW_LEVEL %d' % (1 if 'Level' in cpu_shadow[:cpu_shadow.index('{')] else 0)]
+    # Boot 2 (item 1): a leaf table's base VA on its twin and in the transaction.
+    gen += ['#define HARNESS_LEAF_BASE %d' % (1 if 'LeafBaseKnown' in paging else 0)]
     # Part 8: further case files, cases-178-*.c, each with an entry cases_178_<name>(), run after cases.c's
     # own cases in the same program (cases.c's main is renamed, and a generated main calls both).
     gen_base = list(gen)   # the paging code before its case files (the setroot program's base)
     extra = sorted(HERE.glob('cases-178-*.c'))
+    extra += sorted(HERE.glob('cases-boot2-*.c'))   # boot 2's case files, after boot 178's (their helpers in scope)
     if extra:
         gen += ['#define main paging_cases_main', '#include "cases.c"', '#undef main']
         gen += ['#include "%s"' % p.name for p in extra]
