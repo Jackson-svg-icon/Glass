@@ -855,30 +855,566 @@ gears_judge_cause(const struct gears_verdict *v)
     return v->count[GC_A] + v->count[GC_B] + v->count[GC_C] == 0 ? "nothing-drawn" : "checks-failed";
 }
 
-void gears_scene_init(struct gears_scene *s, int mode, uint32_t w, uint32_t h)
-{ memset(s, 0, sizeof *s); s->mode = mode; s->w = w; s->h = h; }
-double gears_driver_angle(uint32_t frame) { (void)frame; return 0; }
-double gears_gear_angle(const struct gears_scene *s, int gear, double driver) { (void)s; (void)gear; (void)driver; return 0; }
-void gears_constants(const struct gears_scene *s, int gear, double driver, float cb[GEARS_CB_FLOATS])
-{ (void)s; (void)gear; (void)driver; memset(cb, 0, GEARS_CB_FLOATS * sizeof cb[0]); }
-uint32_t gears_mesh_vertices(const struct gears_scene *s, int gear) { (void)s; (void)gear; return 0; }
-uint32_t gears_mesh(const struct gears_scene *s, int gear, float *out, uint32_t cap)
-{ (void)s; (void)gear; (void)out; (void)cap; return 0; }
-int gears_inside(const struct gears_scene *s, int gear, double driver, double x, double y)
-{ (void)s; (void)gear; (void)driver; (void)x; (void)y; return 0; }
-void gears_pixel_centre(const struct gears_scene *s, uint32_t px, uint32_t py, double *x, double *y)
-{ (void)s; (void)px; (void)py; *x = 0; *y = 0; }
-int gears_expected_class(const struct gears_scene *s, double driver, uint32_t px, uint32_t py)
-{ (void)s; (void)driver; (void)px; (void)py; return GC_BG; }
-int gears_class_of(const struct gears_scene *s, const uint8_t rgba[4]) { (void)s; (void)rgba; return GC_BG; }
+/* ------------------------------------------------------------ the scene
+ *
+ * Our own gears: involute teeth (pressure angle 20 degrees, module 1,
+ * addendum 1, dedendum 1.25, a little backlash), each tooth period's
+ * outline a polyline of 19 points in polar form, the tooth centred on angle
+ * 0. Below the base circle the flank is radial. */
+
+#define PRESSURE_ANGLE (20.0 * GEARS_PI / 180.0)
+#define BACKLASH 0.08     /* taken off the tooth thickness at the pitch circle */
+#define FLANK_STEPS 5     /* segments of each involute flank */
+#define ZN 2.5            /* mode 1: the depth range's near and far planes (world z) */
+#define ZF (-4.0)
+#define VIEW_MARGIN 3.0   /* mode 1: world units around the tip circles */
+#define BG_MARGIN_PX 3.0
+#define DEPTH_MARGIN_PX 2.0
+#define RING_MARGIN_PX 3.0
+#define BORDER_PX 2.0
+
+static double
+sq(double x)
+{
+    return x * x;
+}
+
+static double
+gm_floor(double x)
+{
+    double t = (double)(long long)x;
+
+    return t > x ? t - 1.0 : t;
+}
+
+/* inv(alpha) = tan(alpha) - alpha, for the alpha with cos(alpha) = rb / r */
+static double
+involute(double rb, double r)
+{
+    double c = rb / r, s = gm_sqrt(1.0 - c * c);
+
+    return s / c - gm_atan2(s, c);
+}
+
+/* Half the tooth's angular width at radius r (r >= rb). */
+static double
+half_width(const struct gears_gear *g, double r)
+{
+    double thickness = GEARS_PI / 2.0 - BACKLASH;
+
+    if (r < g->rb)
+        r = g->rb;
+    return thickness / (2.0 * g->rp) + involute(g->rb, g->rp) - involute(g->rb, r);
+}
+
+static void
+gear_shape(struct gears_gear *g, uint32_t teeth)
+{
+    double hr, ht, p;
+    int n = 0;
+
+    g->teeth = teeth;
+    g->rp = teeth / 2.0;
+    g->rb = g->rp * gm_cos(PRESSURE_ANGLE);
+    g->ra = g->rp + 1.0;
+    g->rf = g->rp - 1.25;
+    g->pitch = p = 2.0 * GEARS_PI / teeth;
+    hr = half_width(g, g->rb);
+    ht = half_width(g, g->ra);
+#define PT(r, a) (g->per_r[n] = (r), g->per_a[n] = (a), n++)
+    PT(g->rf, -p / 2);
+    PT(g->rf, -(p / 2 + hr) / 2);
+    PT(g->rf, -hr);
+    PT(g->rb, -hr); /* the radial part of the flank */
+    for (int i = 1; i < FLANK_STEPS; i++) {
+        double r = g->rb + (g->ra - g->rb) * i / FLANK_STEPS;
+        PT(r, -half_width(g, r));
+    }
+    PT(g->ra, -ht);
+    PT(g->ra, 0);
+    PT(g->ra, ht);
+    for (int i = FLANK_STEPS - 1; i >= 1; i--) {
+        double r = g->rb + (g->ra - g->rb) * i / FLANK_STEPS;
+        PT(r, half_width(g, r));
+    }
+    PT(g->rb, hr);
+    PT(g->rf, hr);
+    PT(g->rf, (p / 2 + hr) / 2);
+    PT(g->rf, p / 2);
+#undef PT
+    /* area and perimeter of the whole outline (shoelace) */
+    g->area = 0;
+    g->perim = 0;
+    for (uint32_t t = 0; t < teeth; t++)
+        for (unsigned i = 0; i + 1 < GEARS_PERIOD_PTS; i++) {
+            double a0 = g->per_a[i] + t * p, a1 = g->per_a[i + 1] + t * p;
+            double x0 = g->per_r[i] * gm_cos(a0), y0 = g->per_r[i] * gm_sin(a0);
+            double x1 = g->per_r[i + 1] * gm_cos(a1), y1 = g->per_r[i + 1] * gm_sin(a1);
+            g->area += 0.5 * (x0 * y1 - x1 * y0);
+            g->perim += gm_sqrt(sq(x1 - x0) + sq(y1 - y0));
+        }
+}
+
+/* 4x4 row-major product c = a * b */
+static void
+mat4_mul(const double a[16], const double b[16], double c[16])
+{
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            double v = 0;
+            for (int k = 0; k < 4; k++)
+                v += a[4 * i + k] * b[4 * k + j];
+            c[4 * i + j] = v;
+        }
+}
+
+static void
+world_to_pixel(const struct gears_scene *s, double x, double y, double *px, double *py)
+{
+    *px = ((x - s->view_cx) / s->half + 1.0) * 0.5 * s->w;
+    *py = (1.0 - (y - s->view_cy) / s->half) * 0.5 * s->h;
+}
+
+void
+gears_pixel_centre(const struct gears_scene *s, uint32_t px, uint32_t py, double *x, double *y)
+{
+    *x = s->view_cx + ((px + 0.5) / s->w * 2.0 - 1.0) * s->half;
+    *y = s->view_cy + (1.0 - (py + 0.5) / s->h * 2.0) * s->half;
+}
+
+static double
+dist_to(const struct gears_gear *g, double x, double y)
+{
+    return gm_sqrt(sq(x - g->cx) + sq(y - g->cy));
+}
+
+/* Mode 1's camera: orthographic, straight down -z, the tip circles' square
+ * with a margin. Mode 2's: perspective, the layout tilted toward the viewer. */
+static void
+camera(struct gears_scene *s)
+{
+    double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+
+    for (int g = 0; g < GEARS_NGEAR; g++) {
+        const struct gears_gear *gr = &s->g[g];
+        if (gr->cx - gr->ra < x0) x0 = gr->cx - gr->ra;
+        if (gr->cx + gr->ra > x1) x1 = gr->cx + gr->ra;
+        if (gr->cy - gr->ra < y0) y0 = gr->cy - gr->ra;
+        if (gr->cy + gr->ra > y1) y1 = gr->cy + gr->ra;
+    }
+    s->view_cx = (x0 + x1) / 2;
+    s->view_cy = (y0 + y1) / 2;
+    s->half = ((x1 - x0 > y1 - y0) ? x1 - x0 : y1 - y0) / 2 + VIEW_MARGIN;
+    s->scale = s->w / (2.0 * s->half);
+    memset(s->vrot, 0, sizeof s->vrot);
+    if (s->mode == GEARS_MODE_OFFSCREEN) {
+        const double proj[16] = {1 / s->half, 0, 0, -s->view_cx / s->half,
+                                 0, 1 / s->half, 0, -s->view_cy / s->half,
+                                 0, 0, -1 / (ZN - ZF), ZN / (ZN - ZF),
+                                 0, 0, 0, 1};
+        memcpy(s->proj, proj, sizeof proj);
+        s->vrot[0] = s->vrot[4] = s->vrot[8] = 1;
+    } else {
+        /* view = rotate_x(tilt) * rotate_y(yaw) * (p - centre) + (0, 0, -distance) */
+        const double yaw = -24.0 * GEARS_PI / 180, tilt = 26.0 * GEARS_PI / 180, distance = 92, zmid = -0.75;
+        const double cyw = gm_cos(yaw), syw = gm_sin(yaw), ct = gm_cos(tilt), st = gm_sin(tilt);
+        const double ry[9] = {cyw, 0, syw, 0, 1, 0, -syw, 0, cyw};
+        const double rx[9] = {1, 0, 0, 0, ct, -st, 0, st, ct};
+        double r[9], view[16], persp[16];
+        const double f = 2.0, aspect = (double)s->w / s->h, n = 50, fa = 140;
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) {
+                double v = 0;
+                for (int k = 0; k < 3; k++)
+                    v += rx[3 * i + k] * ry[3 * k + j];
+                r[3 * i + j] = v;
+            }
+        memcpy(s->vrot, r, sizeof r);
+        for (int i = 0; i < 3; i++) {
+            view[4 * i + 0] = r[3 * i + 0];
+            view[4 * i + 1] = r[3 * i + 1];
+            view[4 * i + 2] = r[3 * i + 2];
+            view[4 * i + 3] = -(r[3 * i + 0] * s->view_cx + r[3 * i + 1] * s->view_cy + r[3 * i + 2] * zmid) -
+                              (i == 2 ? distance : 0);
+        }
+        view[12] = view[13] = view[14] = 0;
+        view[15] = 1;
+        const double p[16] = {f / aspect, 0, 0, 0,
+                              0, f, 0, 0,
+                              0, 0, fa / (n - fa), n * fa / (n - fa),
+                              0, 0, -1, 0};
+        memcpy(persp, p, sizeof p);
+        mat4_mul(persp, view, s->proj);
+    }
+}
+
+/* The fixed points of mode 1's checks (row 30) and the ring samples (row 37). */
+static void
+fixed_points(struct gears_scene *s)
+{
+    static const uint16_t bg_at[] = {2, 18, 34, 50, 66, 82, 98, 114, 130, 146, 162, 178, 194, 210, 226, 242, 253};
+    const size_t nbg = sizeof bg_at / sizeof bg_at[0];
+    double px, py, x, y;
+
+    for (int g = 0; g < GEARS_NGEAR; g++) {
+        world_to_pixel(s, s->g[g].cx, s->g[g].cy, &px, &py);
+        s->hub_px[g][0] = (uint32_t)px;
+        s->hub_px[g][1] = (uint32_t)py;
+    }
+    s->n_bg = 0;
+    for (size_t j = 0; j < nbg; j++)
+        for (size_t i = 0; i < nbg; i++) {
+            int clear = 1;
+            gears_pixel_centre(s, bg_at[i], bg_at[j], &x, &y);
+            for (int g = 0; g < GEARS_NGEAR; g++)
+                if (dist_to(&s->g[g], x, y) < s->g[g].ra + BG_MARGIN_PX / s->scale)
+                    clear = 0;
+            if (clear && s->n_bg < GEARS_BG_MAX) {
+                s->bg_pt[s->n_bg][0] = bg_at[i];
+                s->bg_pt[s->n_bg][1] = bg_at[j];
+                s->n_bg++;
+            }
+        }
+    /* depth points: inside both A's and C's root circles, C in front */
+    s->n_depth = 0;
+    for (uint32_t j = 0; j < s->h; j += 2)
+        for (uint32_t i = 0; i < s->w; i += 2) {
+            gears_pixel_centre(s, i, j, &x, &y);
+            if (dist_to(&s->g[GEARS_A], x, y) <= s->g[GEARS_A].rf - DEPTH_MARGIN_PX / s->scale &&
+                dist_to(&s->g[GEARS_C], x, y) <= s->g[GEARS_C].rf - DEPTH_MARGIN_PX / s->scale &&
+                s->n_depth < GEARS_DEPTH_MAX) {
+                s->depth_pt[s->n_depth][0] = (uint16_t)i;
+                s->depth_pt[s->n_depth][1] = (uint16_t)j;
+                s->n_depth++;
+            }
+        }
+    /* rings: half way up the teeth; samples near a gear that may cover or
+     * mesh with this one, or near the border, are left out by whole tooth
+     * periods (so the measured angle has no bias) */
+    for (int g = 0; g < GEARS_NGEAR; g++) {
+        const struct gears_gear *gr = &s->g[g];
+        uint32_t per = GEARS_RING_SAMPLES / gr->teeth;
+        s->ring_r[g] = (gr->rf + gr->ra) / 2;
+        s->ring_periods[g] = 0;
+        for (uint32_t b = 0; b < gr->teeth; b++) {
+            int use = 1;
+            for (uint32_t j = b * per; j < (b + 1) * per; j++) {
+                double phi = 2.0 * GEARS_PI * j / GEARS_RING_SAMPLES;
+                x = gr->cx + s->ring_r[g] * gm_cos(phi);
+                y = gr->cy + s->ring_r[g] * gm_sin(phi);
+                world_to_pixel(s, x, y, &px, &py);
+                if (px < BORDER_PX || py < BORDER_PX || px > s->w - BORDER_PX || py > s->h - BORDER_PX)
+                    use = 0;
+                for (int h = 0; h < GEARS_NGEAR; h++) {
+                    if (h == g || s->g[h].z_front < gr->z_back) /* h wholly behind g: shows in g's gaps */
+                        continue;
+                    if (dist_to(&s->g[h], x, y) < s->g[h].ra + RING_MARGIN_PX / s->scale)
+                        use = 0;
+                }
+            }
+            for (uint32_t j = b * per; j < (b + 1) * per; j++)
+                s->ring_use[g][j] = (uint8_t)use;
+            s->ring_periods[g] += (uint32_t)use;
+        }
+    }
+    /* tolerances from the outlines' lengths in pixels (row 33) */
+    {
+        double pa = s->g[GEARS_A].perim * s->scale, pb = s->g[GEARS_B].perim * s->scale,
+               pc = s->g[GEARS_C].perim * s->scale;
+        s->tol_cover[GC_A] = (uint32_t)((pa + pc) / 8) + 16u;
+        s->tol_cover[GC_B] = (uint32_t)(pb / 8) + 16u;
+        s->tol_cover[GC_C] = (uint32_t)(pc / 8) + 16u;
+        s->tol_cover[GC_BG] = (uint32_t)((pa + pb + pc) / 8) + 16u;
+        s->period_limit = (uint32_t)((pa + pb + pc) / 32) + 16u;
+    }
+}
+
+void
+gears_scene_init(struct gears_scene *s, int mode, uint32_t w, uint32_t h)
+{
+    static const uint32_t teeth[GEARS_NGEAR] = {30, 18, 24};
+    static const double base[GEARS_NGEAR][3] = {{0.92, 0.26, 0.18}, {0.30, 0.82, 0.36}, {0.26, 0.42, 0.96}};
+    static const double z[GEARS_NGEAR][2] = {{-3.0, -1.0}, {-3.0, 1.5}, {-0.5, 1.5}};
+    const double d_ab = 24.0, d_bc = 21.0, d_ac = 20.0, dir_a = 210.0 * GEARS_PI / 180.0;
+    double c, gamma, dir[GEARS_NGEAR];
+
+    memset(s, 0, sizeof *s);
+    s->mode = mode;
+    s->w = mode == GEARS_MODE_OFFSCREEN ? GEARS_W : w;
+    s->h = mode == GEARS_MODE_OFFSCREEN ? GEARS_H : h;
+    for (int g = 0; g < GEARS_NGEAR; g++) {
+        gear_shape(&s->g[g], teeth[g]);
+        memcpy(s->g[g].base, base[g], sizeof base[g]);
+        s->g[g].z_back = z[g][0];
+        s->g[g].z_front = z[g][1];
+    }
+    /* B at the origin; A and C on B's pitch circles; C 20 from A */
+    c = (d_ab * d_ab + d_bc * d_bc - d_ac * d_ac) / (2 * d_ab * d_bc);
+    gamma = gm_atan2(gm_sqrt(1 - c * c), c);
+    dir[GEARS_A] = dir_a;
+    dir[GEARS_C] = dir_a - gamma;
+    s->g[GEARS_A].cx = d_ab * gm_cos(dir[GEARS_A]);
+    s->g[GEARS_A].cy = d_ab * gm_sin(dir[GEARS_A]);
+    s->g[GEARS_C].cx = d_bc * gm_cos(dir[GEARS_C]);
+    s->g[GEARS_C].cy = d_bc * gm_sin(dir[GEARS_C]);
+    /* B turns with the driver angle; a driven gear k turns -18/N_k as fast,
+     * its phase set so that when B's tooth points at k (driver = dir), k's
+     * gap points back at B (angle dir + pi - pitch_k / 2 at that moment) */
+    s->g[GEARS_B].ratio = 1.0;
+    s->g[GEARS_B].phase = 0.0;
+    for (int g = 0; g < GEARS_NGEAR; g += 2) {
+        double ratio = 18.0 / s->g[g].teeth;
+        s->g[g].ratio = -ratio;
+        s->g[g].phase = dir[g] + GEARS_PI - s->g[g].pitch / 2 + ratio * dir[g];
+    }
+    /* light and colours */
+    s->light[0] = -0.3;
+    s->light[1] = 0.4;
+    s->light[2] = gm_sqrt(1 - 0.09 - 0.16);
+    s->ambient = 0.25;
+    s->diffuse = 0.75;
+    s->cls[GC_BG][0] = 24;
+    s->cls[GC_BG][1] = 28;
+    s->cls[GC_BG][2] = 36;
+    s->cls[GC_BG][3] = 255;
+    camera(s);
+    for (int g = 0; g < GEARS_NGEAR; g++) {
+        /* a front face: normal (0, 0, 1) turned into view space */
+        double n_dot_l = s->vrot[2] * s->light[0] + s->vrot[5] * s->light[1] + s->vrot[8] * s->light[2];
+        double k = s->ambient + s->diffuse * (n_dot_l > 0 ? n_dot_l : 0);
+        for (int ch = 0; ch < 3; ch++) {
+            double v = s->g[g].base[ch] * k;
+            v = v < 0 ? 0 : v > 1 ? 1 : v;
+            s->cls[GC_A + g][ch] = (uint8_t)(v * 255.0 + 0.5);
+        }
+        s->cls[GC_A + g][3] = 255;
+    }
+    if (mode == GEARS_MODE_OFFSCREEN)
+        fixed_points(s);
+}
+
+double
+gears_driver_angle(uint32_t frame)
+{
+    return frame * (2.0 * GEARS_PI / 18.0) / GEARS_STEPS;
+}
+
+double
+gears_gear_angle(const struct gears_scene *s, int gear, double driver)
+{
+    return s->g[gear].ratio * driver + s->g[gear].phase;
+}
+
+void
+gears_constants(const struct gears_scene *s, int gear, double driver, float cb[GEARS_CB_FLOATS])
+{
+    const struct gears_gear *g = &s->g[gear];
+    double a = gears_gear_angle(s, gear, driver), ca = gm_cos(a), sa = gm_sin(a);
+    const double model[16] = {ca, -sa, 0, g->cx, sa, ca, 0, g->cy, 0, 0, 1, 0, 0, 0, 0, 1};
+    const double rz[9] = {ca, -sa, 0, sa, ca, 0, 0, 0, 1};
+    double mvp[16];
+
+    mat4_mul(s->proj, model, mvp);
+    for (int i = 0; i < 16; i++)
+        cb[i] = (float)mvp[i];
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            double v = 0;
+            for (int k = 0; k < 3; k++)
+                v += s->vrot[3 * i + k] * rz[3 * k + j];
+            cb[16 + 4 * i + j] = (float)v;
+        }
+        cb[16 + 4 * i + 3] = 0;
+    }
+    for (int i = 0; i < 3; i++) {
+        cb[28 + i] = (float)g->base[i];
+        cb[32 + i] = (float)s->light[i];
+    }
+    cb[31] = 1;
+    cb[35] = 0;
+    cb[36] = (float)s->ambient;
+    cb[37] = (float)s->diffuse;
+    cb[38] = cb[39] = 0;
+}
+
+/* Outline point i of the whole gear (i in 0..18 * teeth), gear-local. */
+static void
+outline_point(const struct gears_gear *g, uint32_t i, double *x, double *y)
+{
+    uint32_t per = GEARS_PERIOD_PTS - 1u, t = (i / per) % g->teeth, k = i % per;
+    double a = g->per_a[k] + t * g->pitch;
+
+    *x = g->per_r[k] * gm_cos(a);
+    *y = g->per_r[k] * gm_sin(a);
+}
+
+/* A radial edge (the flank below the base circle) has no fan triangle. */
+static int
+radial_edge(const struct gears_gear *g, uint32_t i)
+{
+    uint32_t per = GEARS_PERIOD_PTS - 1u, k = i % per;
+
+    return g->per_a[k] == g->per_a[k + 1];
+}
+
+uint32_t
+gears_mesh_vertices(const struct gears_scene *s, int gear)
+{
+    const struct gears_gear *g = &s->g[gear];
+    uint32_t edges = (GEARS_PERIOD_PTS - 1u) * g->teeth, radial = 0;
+
+    for (uint32_t k = 0; k + 1 < GEARS_PERIOD_PTS; k++)
+        radial += g->per_a[k] == g->per_a[k + 1];
+    radial *= g->teeth;
+    /* front fan + two triangles a wall + back fan */
+    return 3u * ((edges - radial) + 2u * edges + (edges - radial));
+}
+
+static float *
+vertex(float *o, double x, double y, double z, double nx, double ny, double nz)
+{
+    o[0] = (float)x;
+    o[1] = (float)y;
+    o[2] = (float)z;
+    o[3] = (float)nx;
+    o[4] = (float)ny;
+    o[5] = (float)nz;
+    return o + GEARS_VERTEX_FLOATS;
+}
+
+uint32_t
+gears_mesh(const struct gears_scene *s, int gear, float *out, uint32_t cap_vertices)
+{
+    const struct gears_gear *g = &s->g[gear];
+    uint32_t edges = (GEARS_PERIOD_PTS - 1u) * g->teeth, n = gears_mesh_vertices(s, gear);
+    double zf = g->z_front, zb = g->z_back;
+    float *o = out;
+
+    if (n == 0 || n > cap_vertices)
+        return 0;
+    /* front fan: (centre, P_i, P_i+1), counter-clockwise seen from +z */
+    for (uint32_t i = 0; i < edges; i++) {
+        double x0, y0, x1, y1;
+        if (radial_edge(g, i))
+            continue;
+        outline_point(g, i, &x0, &y0);
+        outline_point(g, i + 1, &x1, &y1);
+        o = vertex(o, 0, 0, zf, 0, 0, 1);
+        o = vertex(o, x0, y0, zf, 0, 0, 1);
+        o = vertex(o, x1, y1, zf, 0, 0, 1);
+    }
+    /* walls: one quad an outline edge, normal to the right of the edge (outward) */
+    for (uint32_t i = 0; i < edges; i++) {
+        double x0, y0, x1, y1, ex, ey, len;
+        outline_point(g, i, &x0, &y0);
+        outline_point(g, i + 1, &x1, &y1);
+        ex = x1 - x0;
+        ey = y1 - y0;
+        len = gm_sqrt(ex * ex + ey * ey);
+        o = vertex(o, x0, y0, zf, ey / len, -ex / len, 0);
+        o = vertex(o, x0, y0, zb, ey / len, -ex / len, 0);
+        o = vertex(o, x1, y1, zb, ey / len, -ex / len, 0);
+        o = vertex(o, x0, y0, zf, ey / len, -ex / len, 0);
+        o = vertex(o, x1, y1, zb, ey / len, -ex / len, 0);
+        o = vertex(o, x1, y1, zf, ey / len, -ex / len, 0);
+    }
+    /* back fan: (centre, P_i+1, P_i), drawn last (row 36) */
+    for (uint32_t i = 0; i < edges; i++) {
+        double x0, y0, x1, y1;
+        if (radial_edge(g, i))
+            continue;
+        outline_point(g, i, &x0, &y0);
+        outline_point(g, i + 1, &x1, &y1);
+        o = vertex(o, 0, 0, zb, 0, 0, -1);
+        o = vertex(o, x1, y1, zb, 0, 0, -1);
+        o = vertex(o, x0, y0, zb, 0, 0, -1);
+    }
+    return (uint32_t)((o - out) / GEARS_VERTEX_FLOATS) == n ? n : 0;
+}
+
+int
+gears_inside(const struct gears_scene *s, int gear, double driver, double x, double y)
+{
+    const struct gears_gear *g = &s->g[gear];
+    double dx = x - g->cx, dy = y - g->cy, r = gm_sqrt(dx * dx + dy * dy), phi, ax, ay, bx, by, px, py;
+    unsigned i;
+
+    if (r > g->ra)
+        return 0;
+    if (r < g->rf * gm_cos(g->pitch / 2)) /* inside every root chord */
+        return 1;
+    /* the angle in the tooth period, -pitch/2 .. pitch/2 */
+    phi = gm_atan2(dy, dx) - gears_gear_angle(s, gear, driver);
+    phi -= g->pitch * gm_floor((phi + g->pitch / 2) / g->pitch);
+    for (i = 0; i + 2 < GEARS_PERIOD_PTS; i++)
+        if (phi < g->per_a[i + 1])
+            break;
+    /* the edge i..i+1 (never a radial one: its end angles are equal) */
+    ax = g->per_r[i] * gm_cos(g->per_a[i]);
+    ay = g->per_r[i] * gm_sin(g->per_a[i]);
+    bx = g->per_r[i + 1] * gm_cos(g->per_a[i + 1]);
+    by = g->per_r[i + 1] * gm_sin(g->per_a[i + 1]);
+    px = r * gm_cos(phi);
+    py = r * gm_sin(phi);
+    /* the outline runs counter-clockwise: inside is on the left of the edge */
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax) > 0;
+}
+
+int
+gears_expected_class(const struct gears_scene *s, double driver, uint32_t px, uint32_t py)
+{
+    double x, y;
+
+    gears_pixel_centre(s, px, py, &x, &y);
+    if (gears_inside(s, GEARS_B, driver, x, y)) /* B and C in front, never overlapping */
+        return GC_B;
+    if (gears_inside(s, GEARS_C, driver, x, y))
+        return GC_C;
+    if (gears_inside(s, GEARS_A, driver, x, y))
+        return GC_A;
+    return GC_BG;
+}
+
+int
+gears_class_of(const struct gears_scene *s, const uint8_t rgba[4])
+{
+    for (int c = GC_BG; c <= GC_C; c++) {
+        int near = 1;
+        for (int ch = 0; ch < 4; ch++) {
+            int d = (int)rgba[ch] - (int)s->cls[c][ch];
+            if (d > GEARS_CLASS_TOL || d < -GEARS_CLASS_TOL)
+                near = 0;
+        }
+        if (near)
+            return c;
+    }
+    return GC_STRAY;
+}
+
+uint32_t
+gears_expected_differ(const struct gears_scene *s, uint32_t f1, uint32_t f2)
+{
+    double d1 = gears_driver_angle(f1), d2 = gears_driver_angle(f2);
+    uint32_t n = 0;
+
+    for (uint32_t y = 0; y < s->h; y++)
+        for (uint32_t x = 0; x < s->w; x++)
+            n += gears_expected_class(s, d1, x, y) != gears_expected_class(s, d2, x, y);
+    return n;
+}
+
+uint32_t
+gears_still_floor(const struct gears_scene *s, uint32_t f)
+{
+    return f == 0 ? 0 : gears_expected_differ(s, f - 1, f) / 4u;
+}
+
 const char *gears_check_name(int check) { (void)check; return NULL; }
 enum gears_judge_status gears_judge_frame(const struct gears_scene *s, uint32_t frame, const uint8_t *data,
                                           uint32_t pitch, struct gears_verdict *v)
 { (void)s; (void)frame; (void)data; (void)pitch; memset(v, 0, sizeof *v); return GEARS_JUDGED; }
 uint32_t gears_frame_differ(const struct gears_scene *s, const uint8_t *a, uint32_t pa, const uint8_t *b, uint32_t pb)
 { (void)s; (void)a; (void)pa; (void)b; (void)pb; return 0; }
-uint32_t gears_expected_differ(const struct gears_scene *s, uint32_t f1, uint32_t f2) { (void)s; (void)f1; (void)f2; return 0; }
-uint32_t gears_still_floor(const struct gears_scene *s, uint32_t f) { (void)s; (void)f; return 0; }
 uint32_t gears_crc32_bytes(const uint8_t *p, size_t n) { (void)p; (void)n; return 0; }
 uint32_t gears_crc32(const uint8_t *data, uint32_t w, uint32_t h, uint32_t pitch)
 { (void)data; (void)w; (void)h; (void)pitch; return 0; }
