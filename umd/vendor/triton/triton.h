@@ -250,6 +250,14 @@ static inline void tritonSetErrorAt(PTRITON_DEVICE pD, HRESULT hr,
 
 #define tritonSetError(pD, hr) tritonSetErrorAt((pD), (hr), __func__)
 
+/* Propagate asynchronous DXVK/Vulkan device loss to the D3D11 runtime.
+ * DXVK records VK_ERROR_DEVICE_LOST on its worker thread while Flush() and
+ * Map() on the immediate context can still return S_OK (and Map can hand back
+ * zeroed staging bytes). Query GetDeviceRemovedReason on the nested device
+ * and report D3DDDIERR_DEVICEREMOVED via pfnSetErrorCb when non-S_OK. */
+BOOL tritonCheckDeviceRemovedAt(PTRITON_DEVICE pD, const char *who);
+#define tritonCheckDeviceRemoved(pD) tritonCheckDeviceRemovedAt((pD), __func__)
+
 /* Map the DDI's D3DWDDM2_0DDI_CONTEXTTYPE_FLAG bit flag to the sequential
  * D3D11_CONTEXT_TYPE enum (they diverge at COPY/VIDEO). Defined in
  * tritonQuery.c; shared with the WDDM 2.0 Flush path in tritonView.c. */

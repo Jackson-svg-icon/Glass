@@ -710,6 +710,24 @@ tritonClearDepthStencilView(D3D10DDI_HDEVICE hDevice,
     ID3D11DeviceContext1_ClearDepthStencilView(pD->pCtx1, v->pDSV, Flags, Depth, Stencil);
 }
 
+BOOL
+tritonCheckDeviceRemovedAt(PTRITON_DEVICE pD, const char *who)
+{
+    HRESULT reason;
+
+    if (!pD || !pD->pDev1)
+        return FALSE;
+    reason = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
+    if (reason == S_OK)
+        return FALSE;
+    TR_LOG("DeviceRemoved: %s reason=0x%08lx",
+           who ? who : "?", (unsigned long)reason);
+    tritonFdLog("device-removed: %s reason=0x%08lx",
+                who ? who : "?", (unsigned long)reason);
+    tritonSetErrorAt(pD, D3DDDIERR_DEVICEREMOVED, who);
+    return TRUE;
+}
+
 void APIENTRY
 tritonFlush(D3D10DDI_HDEVICE hDevice)
 {
@@ -719,6 +737,7 @@ tritonFlush(D3D10DDI_HDEVICE hDevice)
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pD->pCtx1) return;
     ID3D11DeviceContext1_Flush(pD->pCtx1);
+    (void)tritonCheckDeviceRemoved(pD);
 }
 
 BOOL APIENTRY
@@ -731,6 +750,8 @@ tritonFlush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pD->pCtx1) return FALSE;
     ID3D11DeviceContext1_Flush(pD->pCtx1);
+    if (tritonCheckDeviceRemoved(pD))
+        return FALSE;
     return TRUE;
 }
 
@@ -1546,6 +1567,8 @@ tritonFlush_WDDM2_0(D3D10DDI_HDEVICE hDevice, UINT ContextType, UINT FlushFlags)
     if (!pD) return FALSE;
     if (pD->pCtx3) {
         ID3D11DeviceContext3_Flush1(pD->pCtx3, tritonContextFlagToEnum(ContextType), NULL);
+        if (tritonCheckDeviceRemoved(pD))
+            return FALSE;
         return TRUE;
     }
     return tritonFlush11_1(hDevice, FlushFlags);

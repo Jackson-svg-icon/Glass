@@ -2285,11 +2285,18 @@ tritonResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
         memset(mapped, 0, sizeof(*mapped));
     if (pD == NULL || r == NULL || r->pResource == NULL || mapped == NULL)
         return;
+    if (tritonCheckDeviceRemoved(pD))
+        return;
     hr = ID3D11DeviceContext1_Map(pD->pCtx1, r->pResource, subresource,
                                   (D3D11_MAP)map, mapFlags, &m);
     if (FAILED(hr)) {
-        tritonSetError(pD, hr == DXGI_ERROR_WAS_STILL_DRAWING ?
-                       DXGI_DDI_ERR_WASSTILLDRAWING : hr);
+        if (!tritonCheckDeviceRemoved(pD))
+            tritonSetError(pD, hr == DXGI_ERROR_WAS_STILL_DRAWING ?
+                           DXGI_DDI_ERR_WASSTILLDRAWING : hr);
+        return;
+    }
+    if (tritonCheckDeviceRemoved(pD)) {
+        ID3D11DeviceContext1_Unmap(pD->pCtx1, r->pResource, subresource);
         return;
     }
     mapped->pData = m.pData;
