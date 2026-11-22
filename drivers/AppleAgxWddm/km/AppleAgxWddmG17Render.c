@@ -63,6 +63,9 @@
  * last values read (AgxwG17SessionGpuOffLocked). The halt's tags, the high
  * half of the boot fault's detail (the low half: the loss's result). */
 #define AGXW_G17R_HALT_BUGCHECK 0x47313748u /* 'G17H' */
+/* T3: P2 when a reset nested above PASSIVE finds a GPU that may still run;
+ * P3 the IRQL. */
+#define AGXW_G17R_HALT_TDR_BUGCHECK 0x47313754u /* 'G17T' */
 #define AGXW_G17R_HALT_LOSE 0x4c4f5345u     /* 'LOSE' */
 #define AGXW_G17R_HALT_DROP 0x44524f50u     /* 'DROP' */
 /* Expected-and-benign VidMm writes into the driver range journaled per boot. */
@@ -3015,9 +3018,42 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
                            ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
         return STATUS_SUCCESS;
     }
-    /* No lock: this can run synchronously inside DxgkCbNotifyInterrupt from
-     * the service's notify loop. The next service step faults the session. */
-    if (!Restart && InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
+    /* Boot 2 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
+     * T1-T8): the reset reports success only with the GPU off. Once it
+     * returns, dxgkrnl treats every outstanding packet as finished with the
+     * GPU and VidMm may move or free its memory, so the reset consumes the
+     * TDR itself rather than leave it to the next poll.
+     * - At PASSIVE it takes DeviceLock and runs the deferred step now
+     *   (AgxwG17rTakeTimeoutLocked: the boot fault, then the halt, which
+     *   confirms the GPU off or stops the system, then the drop and the
+     *   loss). Every DeviceLock holder is bounded and none waits on dxgkrnl
+     *   while holding it: notifications go out with it released.
+     * - Nested above PASSIVE (inside DxgkCbNotifyInterrupt, at DIRQL) it can
+     *   take no lock and wait for nothing. A GPU that is already off (every
+     *   fault reported since the halt) reports success at once, touching
+     *   nothing. One that may still run is a deliberate system stop.
+     * - A session whose firmware never started has nothing to stop: as
+     *   before, the next service step faults the session. */
+    if (!Restart && InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0 &&
+        st->Boot != NULL && st->Boot->attempted && st->Boot->trace.cpu_started_mask != 0u)
+    {
+        const KIRQL irql = KeGetCurrentIrql();
+
+        if (irql != PASSIVE_LEVEL)
+        {
+            AgxwG17rRecord(st, AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT, STATUS_INVALID_DEVICE_STATE,
+                           irql, (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
+                                     ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
+            KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)Adapter, AGXW_G17R_HALT_TDR_BUGCHECK, irql, 0u);
+        }
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        (VOID)InterlockedExchange(&st->TimeoutPending, 1);
+        (VOID)AgxwG17rTakeTimeoutLocked(st);
+        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+    }
+    else if (!Restart && InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
         (VOID)InterlockedExchange(&st->TimeoutPending, 1);
     AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
                    AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,
