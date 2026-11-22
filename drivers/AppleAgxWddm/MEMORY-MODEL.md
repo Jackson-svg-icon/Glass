@@ -123,6 +123,24 @@ UNMAP's page-table cut (213) was listed by mistake: ruling 5 fixed it. Since par
 
   The system process never adopts another process's twin for the same page: its lookup takes only an unowned twin, or makes one. So two twins on one page no longer make its lookup fail (H2, detail 192). Counted as PagingTwinReuseZeroedInitial, PagingTwinReuseZeroedOwner and PagingTwinReuseZeroedLevel. Cases b16 to b16e and c16b.
 
+## What "the GPU confirmed off" means (boot 2, item 44)
+
+The one forced path for the GPU (class A past its bound, M3's case B past its bound, M1 past 185's bound; on codex/j813-one-tree also the fence worker's halt at every Lost site) is `AgxwPagingGpuOffLocked` (Paging.c:7352 at 12f7aba2) → `AgxwG17SessionGpuOffLocked` (km/AppleAgxWddmG17.c:1494-1520) → `agxw_g17_boot_gpu_off` (core/agxw_g17_boot.c:1962-2000). It runs under DeviceLock, at PASSIVE, and returns success only when every step below is confirmed; otherwise nothing after the failed step is touched, the request fails with detail 198 (the one stop) and the step and the last values read are journalled.
+
+1. **No new GPU work.** `PagingPoisoned` = 1, then a memory barrier (Paging.c). A dead adapter returns at once.
+2. **The firmware stopped on both roles** (`stop_confirm`, agxw_g17_boot.c:1881-1927; the two roles, `AGXW_G17_ROLES`).
+   - Issued once (`cpu_stop_all`, 740-755): in each started role's window, CPU_CONTROL (offset 0x44) with CPU_RUN (bit 4) cleared, then CPU_STOP_SECOND_CLEAR (bit 5) cleared. A session a fault already stopped is not stopped again, only read back.
+   - Confirmed when, for both roles, CPU_CONTROL & 0x30 == 0 and CPU_STATUS (offset 0x48) & 0x23 == 0x22 (1908-1911).
+   - Bound: 2.5 s on the counter (`STOP_WAIT_US` 2,500,000), 1 ms steps, with an iteration backstop of 100 times the steps (`BACKSTOP`, 123-126). A stop confirmed earlier (`retained_stop` == 2) is accepted as is.
+   - Proves: both firmware cores report that they are not running. Does not prove: that work the firmware had already started in the GPU's own engines (shader cores, DMA, the UAT walker) has finished its memory accesses.
+3. **GFX, then GPX, power-gated** (`power_off_domain`, 1937-1960; PMGR registers in the SGX window, GFX at 0xe80110, GPX at 0xe80000, 83-84).
+   - Written as Linux's pmgr PWRGATE: the PS register with TARGET (bits 3:0) 0 and AUTO_ENABLE (bit 28), WAS_PWRGATED (bit 8) and WAS_CLKGATED (bit 9) cleared. GPX is not touched unless GFX was confirmed.
+   - Confirmed when PS_ACTUAL (bits 7:4) reads 0, polled every 1 us, bound 5 ms each (`PS_WAIT_US`, 96-97). A domain that already reads 0 is accepted.
+   - Proves: the power manager reports both GPU domains gated, with automatic power-up cleared, so the GPU's translation cache and anything else held in those domains are gone. Does not prove: that memory accesses in flight at the moment of gating were drained first (not established anywhere in this tree), or anything of domains outside GFX and GPX.
+4. **The adapter dead until reboot** (G17.c:1517-1519): the session's register windows closed (`dead`), then `G17GpuOff` = 1. From then on every register, mailbox and TLB accessor of the core and the session sits behind the dead state, except the PMC voter windows (the independent review's L5; used only by the boot-time job probe), and a completion for work in flight writes nothing back.
+
+So "confirmed off" means: the firmware cores read stopped, and the two GPU power domains read gated, each within its bound. The gap stated for the damage rule: an access already past translation when the power was removed.
+
 ## Boot 2's gate
 
 Accepted for boot 178. Each one must be closed, or ruled again, before boot 2.
