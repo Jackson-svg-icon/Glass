@@ -211,8 +211,10 @@ handle the paging notes already compare).
 - **W10. A call that waits or takes a lock.** Both calls read DeviceLock-protected state and loop
   over the slots once. No case: by reading.
 - **W11. A walked context reassigned.** There are two ways this could happen:
-  - fresh allocation. The allocator's busy mask must include every walked context, even one whose
-    retained record is reused; case c1.
+  - fresh allocation. The allocator's busy mask must include every walked context. Today ContextsBusy
+    and ContextsRetained both keep a job-owning VM's context out after its device goes, because
+    neither bit is ever cleared for it. A walked mask makes that independent of them. Case c1 clears
+    both.
   - the A11 hand-off. A retained job whose context is walked is not handed over. The refusal is
     journalled (CREATE_DEVICE / HANDOFF, status STATUS_ACCESS_DENIED, detail the context) and
     counted; case c2, its own.

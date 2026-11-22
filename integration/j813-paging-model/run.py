@@ -289,10 +289,13 @@ LOST_FUNCTIONS = ['AgxwG17rState', 'AgxwG17rSyncOutstanding', 'AgxwG17rDropOutst
                   'AgxwG17RenderSubmitLocked', 'AgxwG17RenderPageTableChangedLocked',
                   'AgxwG17RenderNoteDroppedLocked', 'AgxwG17rServiceSlotLocked', 'AgxwG17rStallLocked',
                   'AgxwG17rTakeTimeoutLocked', 'AgxwG17rServiceLocked', 'AgxwG17rNotifyHeads', 'AgxwG17rNotify',
-                  'AgxwG17RenderService', 'AgxwG17RenderTimeout']
+                  'AgxwG17RenderService', 'AgxwG17RenderTimeout',
+                  # M3's call (c): the VM slot allocator, the hand-off, the flush writer (the counts).
+                  'AgxwG17rFindHandOffLocked', 'AgxwG17rVmCreate', 'AgxwG17rWriteSetRootCounts',
+                  'AgxwG17RenderFlushJournal']
 # Each rule's own (absent before it: the cases FAIL, against fence-cases-boot2.c's stand-in when it needs one).
 LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'AgxwG17RenderProcessWalkedLocked',
-                           'AgxwG17RenderProcessInflightLocked']
+                           'AgxwG17RenderProcessInflightLocked', 'AgxwG17rWriteBoot2Counts']
 LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_G17R_STATE']
 
 

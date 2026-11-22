@@ -44,6 +44,16 @@ typedef enum { KernelMode = 0 } KPROCESSOR_MODE;
 #define VIDEO_TDR_FAILURE 0x116u
 #define STATUS_TIMEOUT ((NTSTATUS)0x00000102L)
 
+/* The registry, as the journal's flush writer uses it. */
+#include <wchar.h>
+typedef wchar_t WCHAR;
+typedef const WCHAR *PCWSTR;
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING, *PUNICODE_STRING;
+#define PLUGPLAY_REGKEY_DRIVER 2u
+#define KEY_WRITE 0x20006u
+#define REG_BINARY 3u
+#define REG_DWORD 4u
+
 /* The platform as AgxwG17SessionGpuOffLocked reads it (km/AppleAgxWddmG17.c). */
 struct agxw_g17_platform {
     struct agxw_g17_boot boot;
@@ -80,6 +90,7 @@ static struct {
     unsigned intact_calls, intact_fail_on;
     int poll_result;
     int retire_unproven; /* agxw_g17_job_retirement_proven answers 0 */
+    int handoff_ready;   /* agxw_g17_job_handoff_ready answers 1 */
     /* what the case saw */
     unsigned drops, drops_unsafe;     /* fences marked DROPPED; of them, while the GPU could run */
     unsigned reports, faults, faults_unsafe, reports_lost_unsafe;
@@ -95,6 +106,11 @@ static struct {
     jmp_buf jb;
     struct { USHORT ddi, reason; LONG status; ULONG where; ULONGLONG detail; } journal[LOST_JOURNAL];
     unsigned journal_count;
+    /* the driver key: every REG_DWORD written, last value kept */
+    struct { char name[64]; ULONG value; unsigned writes; } reg[32];
+    unsigned reg_count;
+    uint8_t pages[8][0x4000]; /* AgxwG17SessionAllocate */
+    unsigned pages_used;
 } lm;
 
 static void lhw_trap(void)
@@ -203,6 +219,40 @@ static NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode, BOOLEAN Alertable, 
     lm.time += Interval->QuadPart < 0 ? (ULONGLONG)-Interval->QuadPart : 1u;
     return STATUS_SUCCESS;
 }
+static void RtlInitUnicodeString(UNICODE_STRING *U, PCWSTR S)
+{
+    U->Buffer = (WCHAR *)S;
+    U->Length = (USHORT)(wcslen(S) * sizeof(WCHAR));
+    U->MaximumLength = U->Length;
+}
+static NTSTATUS IoOpenDeviceRegistryKey(PVOID Pdo, ULONG Which, ULONG Access, HANDLE *Key)
+{ (void)Pdo; (void)Which; (void)Access; *Key = (HANDLE)(uintptr_t)1; return STATUS_SUCCESS; }
+static NTSTATUS ZwSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG Index, ULONG Type, PVOID Data, ULONG Size)
+{
+    char name[64];
+    unsigned i, n = Name->Length / sizeof(WCHAR);
+
+    (void)Key; (void)Index;
+    for (i = 0; i < n && i < sizeof(name) - 1u; i++)
+        name[i] = (char)Name->Buffer[i];
+    name[i] = 0;
+    if (Type != REG_DWORD || Size != sizeof(ULONG))
+        return STATUS_SUCCESS;
+    for (i = 0; i < lm.reg_count; i++)
+        if (strcmp(lm.reg[i].name, name) == 0)
+            break;
+    if (i == lm.reg_count && lm.reg_count < 32u)
+        strcpy(lm.reg[lm.reg_count++].name, name);
+    if (i < 32u) {
+        lm.reg[i].value = *(const ULONG *)Data;
+        lm.reg[i].writes++;
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS ZwFlushKey(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
+static NTSTATUS ZwClose(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
+VOID KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql) { (void)Lock; *OldIrql = model_irql; }
+VOID KeReleaseSpinLock(KSPIN_LOCK *Lock, KIRQL OldIrql) { (void)Lock; (void)OldIrql; }
 static void KeEnterCriticalRegion(void) {}
 static void KeLeaveCriticalRegion(void) {}
 static void ExAcquirePushLockExclusive(EX_PUSH_LOCK *Lock)
@@ -253,7 +303,15 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRI
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set) { (void)Adapter; (void)Set; }
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set)
 { (void)Adapter; (void)Set; }
-VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result)
+{ (void)Adapter; (void)Job; (void)Result; }
+PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical)
+{
+    (void)Size; (void)WriteCombined;
+    if (lm.pages_used >= 8u) return NULL;
+    *Physical = 0x800000000ull + (uint64_t)lm.pages_used * 0x4000u;
+    return lm.pages[lm.pages_used++];
+}
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
 BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
 BOOLEAN AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
@@ -322,6 +380,7 @@ int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag)
     return lm.service_result;
 }
 int agxw_g17_job_retirement_proven(struct agxw_g17_job *job) { (void)job; return !lm.retire_unproven; }
+int agxw_g17_job_handoff_ready(struct agxw_g17_job *job) { (void)job; return lm.handoff_ready; }
 int agxw_g17_job_check_compute(struct agxw_g17_job *job, const void *p, size_t b) { (void)job; (void)p; (void)b; return 0; }
 void agxw_g17_job_stall_progress(struct agxw_g17_job *job, int snap, struct agxw_g17_stall_progress *out)
 { (void)job; (void)snap; memset(out, 0, sizeof(*out)); }
@@ -353,6 +412,7 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
 }
 static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
 { St->PersistJob = Job; St->PersistResult = Result; }
+static VOID AgxwG17rPersistRefusal(AGXW_G17R_STATE *St) { (void)St; }
 static VOID AgxwG17rNoteComputeRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
                                        const struct ntasi_kmd_uapi_cmd_header *Header, const void *Payload,
                                        uint32_t Bytes, UINT Fence, ULONG ContextId, uint32_t Step, int32_t Result,
@@ -1133,6 +1193,120 @@ static void i4_inflight_other_process(void)
            "(%d, %d, %d, %d)", mine, other, null_process, no_session);
 }
 
+/* ---- M3's call (c): a walked TTBAT context goes to no other VM (W11, W12). */
+
+/* CreateDevice for VM v of process LPROCESS(v), through the VM backend. */
+static int32_t lcreate(ULONG v)
+{
+    struct agxw_vm_description desc;
+    int32_t r;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.process_cookie = (uint64_t)(uintptr_t)LPROCESS(v);
+    desc.pasid = v;
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    r = AgxwG17rVmCreate(&lm.adapter, v, &desc);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    if (r == 0)
+        lst.Vm[v].Published = TRUE; /* its SetRootPageTable */
+    return r;
+}
+
+static void ldestroy(ULONG v)
+{
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    (void)AgxwG17rVmDestroy(&lm.adapter, v, NULL);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+}
+
+/* VM 1 created, its job opened by an accepted submit (11), retired, then the
+ * device destroyed: its job and context retained. Returns the context. */
+static uint32_t lwalked_then_destroyed(void)
+{
+    uint32_t ctx;
+
+    (void)lcreate(1);
+    ctx = lst.Vm[1].Context;
+    (void)lsubmit(1, 11);
+    lretire(1);
+    ldestroy(1);
+    return ctx;
+}
+
+/* The driver key's REG_DWORD (-1: never written). */
+static long long lreg(const char *name)
+{
+    for (unsigned i = 0; i < lm.reg_count; i++)
+        if (strcmp(lm.reg[i].name, name) == 0)
+            return lm.reg[i].value;
+    return -1;
+}
+
+static void lflush(void)
+{
+    (void)InterlockedExchange(&lst.JournalUrgent, 1);
+    (void)InterlockedExchange(&lst.JournalDirty, 1);
+    AgxwG17RenderFlushJournal(&lm.adapter);
+}
+
+/* W11, fresh allocation: a walked context stays out even with its retained bit gone. */
+static void c1_fresh_allocation_skips_walked(void)
+{
+    uint32_t walked, fresh;
+
+    lbegin("c1_fresh_allocation_skips_walked");
+    walked = lwalked_then_destroyed();
+    /* Today ContextsBusy and ContextsRetained both keep it out; a later path that
+     * frees the record (clears both) must still not hand the context out. */
+    lst.ContextsRetained &= ~(UINT64_C(1) << walked);
+    lst.ContextsBusy &= ~(UINT64_C(1) << walked);
+    (void)lcreate(2);
+    fresh = lst.Vm[2].Context;
+    WCHECK(walked != 0u && fresh != 0u && fresh != walked,
+           "W11: a fresh CreateDevice never gets a walked context, even with its busy and retained bits cleared "
+           "(walked %u, new %u)", walked, fresh);
+}
+
+/* W11, the A11 hand-off: a retained job whose context is walked is not handed over. */
+static void c2_handoff_of_walked_refused(void)
+{
+    uint32_t walked;
+    int journalled = 0;
+
+    lbegin("c2_handoff_of_walked_refused");
+    walked = lwalked_then_destroyed();
+    lm.handoff_ready = 1;
+    (void)lcreate(2);
+    for (unsigned i = 0; i < lm.journal_count && i < LOST_JOURNAL; i++)
+        journalled |= lm.journal[i].ddi == AGXW_G17_DDI_CREATE_DEVICE &&
+                      lm.journal[i].reason == AGXW_G17_REASON_HANDOFF && lm.journal[i].status == STATUS_ACCESS_DENIED;
+    WCHECK(lst.Vm[2].Context != walked && !lst.Vm[2].HandOff && lst.Vm[2].Job == NULL &&
+               lst.Vm[AGXW_VM_CONTEXT_COUNT].Job != NULL && journalled,
+           "W11: CreateDevice does not take over a retained job on a walked context; the refusal is journalled "
+           "(CREATE_DEVICE / HANDOFF, STATUS_ACCESS_DENIED) (walked %u, new %u, hand-off %d, job %d, kept %d, "
+           "journalled %d)", walked, lst.Vm[2].Context, lst.Vm[2].HandOff, lst.Vm[2].Job != NULL,
+           lst.Vm[AGXW_VM_CONTEXT_COUNT].Job != NULL, journalled);
+}
+
+/* W12: the counts, as driver-key REG_DWORDs at the journal's flush. */
+static void c3_walked_counts_written(void)
+{
+    long long retired, refused;
+
+    lbegin("c3_walked_counts_written");
+    (void)lwalked_then_destroyed();
+    lm.handoff_ready = 1;
+    (void)lcreate(2);
+    ldestroy(2); /* never submitted: not walked, not counted */
+    ldestroy(2);
+    lflush();
+    retired = lreg("AgxwG17WalkedSlotsRetired");
+    refused = lreg("AgxwG17WalkedHandOffsRefused");
+    WCHECK(retired == 1 && refused == 1,
+           "W12: the flush writes AgxwG17WalkedSlotsRetired (1: one walked context retired) and "
+           "AgxwG17WalkedHandOffsRefused (1) to the driver key (%lld, %lld)", retired, refused);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1172,6 +1346,9 @@ int main(void)
     i2_inflight_queued_running_unproven();
     i3_inflight_lost_faulted_broken();
     i4_inflight_other_process();
+    c1_fresh_allocation_skips_walked();
+    c2_handoff_of_walked_refused();
+    c3_walked_counts_written();
     printf("LOST END failures=%u\n", lfails);
     return 0;
 }
