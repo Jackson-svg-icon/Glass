@@ -155,8 +155,11 @@ typedef struct _AGXW_PAGE_TABLE_TRANSACTION {
     BOOLEAN LeafBaseKnown;
     uint64_t LeafBaseVa;
     /* Boot 2 (M3): valid entries of found twins this transaction zeroed
-     * because their table changed hands (AgxwTwinZeroForNewUseLocked). */
+     * because their table changed hands (AgxwTwinZeroForNewUseLocked), and
+     * the process the zeroing was for; ended with the invalidate at the
+     * commit (by the UPDATE) or at the abort. */
     ULONG ChangedValid;
+    HANDLE ChangedOwner;
     AGXW_PAGE_TABLE_TRANSACTION_SHADOW
         Shadow[AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS];
     PAGXW_PAGE_TABLE_SHADOW Reclaim[AGXW_PAGE_TABLE_SHADOW_CAPACITY];
@@ -1267,6 +1270,7 @@ static NTSTATUS AgxwPageTableTransactionBeginLocked(
     transaction->LeafBaseKnown = FALSE;
     transaction->LeafBaseVa = 0u;
     transaction->ChangedValid = 0u;
+    transaction->ChangedOwner = NULL;
     transaction->Adapter = Adapter;
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionPrepareOrdinal, 0);
@@ -1990,9 +1994,11 @@ static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
         return STATUS_INVALID_DEVICE_STATE;
     }
     /* Part 8 (C1(c)): a process claims an unowned twin: it changes hands. */
-    if (OwnerProcess != NULL && shadow->OwnerProcess == NULL)
+    if (OwnerProcess != NULL && shadow->OwnerProcess == NULL) {
         Transaction->ChangedValid += AgxwTwinZeroForNewUseLocked(
             Adapter, shadow, (LONG)shadow->TableLevel, &Adapter->PagingTwinReuseZeroedOwner);
+        Transaction->ChangedOwner = OwnerProcess;
+    }
     if (Transaction->ShadowCount >=
         AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2052,14 +2058,17 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
         if (Transaction->Shadow[index].Shadow == *ShadowOut && Transaction->Shadow[index].NewShadow)
             return status;
     }
-    if (InitialUpdate)
+    if (InitialUpdate) {
         Transaction->ChangedValid += AgxwTwinZeroForNewUseLocked(
             Transaction->Adapter, *ShadowOut, (LONG)Level,
             &Transaction->Adapter->PagingTwinReuseZeroedInitial);
-    else if ((*ShadowOut)->TableUnit != 0u && (*ShadowOut)->TableLevel != (UCHAR)Level)
+        Transaction->ChangedOwner = OwnerProcess;
+    } else if ((*ShadowOut)->TableUnit != 0u && (*ShadowOut)->TableLevel != (UCHAR)Level) {
         Transaction->ChangedValid += AgxwTwinZeroForNewUseLocked(
             Transaction->Adapter, *ShadowOut, (LONG)Level,
             &Transaction->Adapter->PagingTwinReuseZeroedLevel);
+        Transaction->ChangedOwner = OwnerProcess;
+    }
     return status;
 }
 
@@ -2103,6 +2112,7 @@ static VOID AgxwPageTableTransactionScrubLocked(
     Transaction->LeafBaseKnown = FALSE;
     Transaction->LeafBaseVa = 0u;
     Transaction->ChangedValid = 0u;
+    Transaction->ChangedOwner = NULL;
 }
 
 static VOID AgxwPageTableTransactionAbortLocked(
@@ -2121,6 +2131,15 @@ static VOID AgxwPageTableTransactionAbortLocked(
         if (plan->NewShadow)
             AgxwPageTableShadowDiscardBacking(Adapter, plan->Shadow);
     }
+    /* Boot 2 (M3; the fresh reader's M3): a found twin zeroed in prepare
+     * stays zeroed when the transaction aborts, and a later prepare (the drop
+     * path, the one exit) finds nothing valid there: the change is ended with
+     * the invalidate here, before the scrub forgets it, so the request still
+     * returns only after it (a walked owner is case A). */
+    if (Transaction->ChangedValid != 0u)
+        AgxwPagingChangeEndLocked(
+            Adapter, Transaction->ChangedOwner, AGXW_WALKED_CHANGE_UPDATE, Transaction->ChangedValid,
+            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, 0u, 0u);
     AgxwPageTableTransactionScrubLocked(Transaction);
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionInUse, 0);
