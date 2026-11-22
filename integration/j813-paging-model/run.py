@@ -81,6 +81,8 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwPagingWalkedChangeLocked', 'AgxwPagingChangeEndLocked',
                       # Boot 2, M4: a reclaimed twin is unnamed before it is freed.
                       'AgxwReclaimedTwinUnnameLocked',
+                      # Boot 2, item 20: the latched record's process.
+                      'AgxwPagingLatchProcessLocked',
                       # Boot 2, M3 case B: the walked waits.
                       'AgxwPagingWalkedBusyLocked', 'AgxwRangeWalkedInflightLocked', 'AgxwPagingWalkedWaitNoteLocked',
                       'AgxwPagingWalkedIdleWaitLocked',

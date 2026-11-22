@@ -4176,6 +4176,11 @@ typedef struct _AGXW_ADAPTER {
     /* Boot 2 (M4), appended: entries of live twins naming a twin reclaimed
      * for another process, written invalid before it was freed. */
     volatile LONG PagingReclaimNamesInvalidated;
+    /* Boot 2 (item 20), appended: the latched paging record's process, set
+     * with the latched shape by the drop and the UPDATE one exit: its owner
+     * pid and create flags (0 and 0xffffffff for no process). */
+    volatile LONG PagingFailureLatchedProcessId;
+    volatile LONG PagingFailureLatchedProcessFlags;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4565,8 +4570,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bdc0 for boot 2's M3 counters (ten LONGs appended from the tail
  *    padding at 0x5bd94);
  * -> 0x5bdc0 still with boot 2's M4 counter (the LONG takes the tail padding
- *    at 0x5bdbc). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdc0u,
+ *    at 0x5bdbc);
+ * -> 0x5bdc8 for boot 2's latched record process (two LONGs appended). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdc8u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&

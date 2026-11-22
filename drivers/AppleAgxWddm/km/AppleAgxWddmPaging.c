@@ -7098,6 +7098,29 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
 /* DeviceLock held, after AgxwUpdatePageTable refused `Update` with
  * InternalStatus. Returns STATUS_SUCCESS when the update was dropped, or
  * InternalStatus when it must stay a failure. */
+/* Boot 2 (item 20): the latched record's process, so the next boot says
+ * which process a drop or the one exit marked: its owner pid (as
+ * AgxwProcessOwnerPidLocked reads it) and its create flags; 0 and
+ * 0xffffffff for no process (the paging process, or one not found).
+ * DeviceLock held. */
+static VOID AgxwPagingLatchProcessLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    PAGXW_PROCESS process;
+    LONG pid = 0;
+    LONG flags = (LONG)0xffffffffu;
+
+    for (process = Adapter->ProcessList; Process != NULL && process != NULL; process = process->Next) {
+        if ((HANDLE)process == Process && process->Magic == AGXW_PROCESS_MAGIC &&
+            process->Adapter == Adapter) {
+            pid = (LONG)(ULONG)(ULONG_PTR)process->OwnerProcessId;
+            flags = (LONG)process->Flags;
+            break;
+        }
+    }
+    (VOID)InterlockedExchange(&Adapter->PagingFailureLatchedProcessId, pid);
+    (VOID)InterlockedExchange(&Adapter->PagingFailureLatchedProcessFlags, flags);
+}
+
 static NTSTATUS AgxwUpdatePageTableDropLocked(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
@@ -7123,8 +7146,10 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
         (ULONG)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel, flags);
     adapter_count = InterlockedIncrement(&Adapter->PagingDroppedUpdates);
     if (InterlockedCompareExchange(&Adapter->PagingFailureLatched, 0, 0) == 0) {
-        /* The first-failure record: this drop's exact shape (C). */
+        /* The first-failure record: this drop's exact shape (C), and the
+         * process it marked (boot 2, item 20). */
         AgxwCaptureUpdate(Adapter, Update, TRUE);
+        AgxwPagingLatchProcessLocked(Adapter, Update->hProcess);
         (VOID)InterlockedExchange(&Adapter->PagingFailureStatus, (LONG)InternalStatus);
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureOperation, (LONG)DXGK_OPERATION_UPDATE_PAGE_TABLE);
@@ -7269,6 +7294,7 @@ static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
              (Update->hProcess == NULL || AgxwProcessHandleValid(Adapter, Update->hProcess));
     if (InterlockedCompareExchange(&Adapter->PagingFailureLatched, 0, 0) == 0) {
         AgxwCaptureUpdate(Adapter, Update, TRUE);
+        AgxwPagingLatchProcessLocked(Adapter, Update->hProcess);
         (VOID)InterlockedExchange(&Adapter->PagingFailureStatus, (LONG)InternalStatus);
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureOperation, (LONG)DXGK_OPERATION_UPDATE_PAGE_TABLE);
