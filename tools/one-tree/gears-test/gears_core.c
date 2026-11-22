@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT
  *
  * gears_core.c -- the portable core of aurora-gears-test.exe. See
- * gears_core.h. STUBS: every function decides nothing yet, so the host test
- * (written before the code) runs and fails.
+ * gears_core.h; every logic row of FAILURE-MODES.md is a host test in
+ * gears_core_tests.c. No Win32 call, no heap, no printf family, no math.h:
+ * the crash handler formats its result here too.
  */
 #include "gears_core.h"
 
@@ -1543,12 +1544,411 @@ gears_frame_differ(const struct gears_scene *s, const uint8_t *a, uint32_t pitch
     return n;
 }
 
-uint32_t gears_crc32_bytes(const uint8_t *p, size_t n) { (void)p; (void)n; return 0; }
-uint32_t gears_crc32(const uint8_t *data, uint32_t w, uint32_t h, uint32_t pitch)
-{ (void)data; (void)w; (void)h; (void)pitch; return 0; }
-size_t gears_bmp_size(uint32_t w, uint32_t h) { (void)w; (void)h; return 0; }
-size_t gears_bmp_encode(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t pitch, uint8_t *out, size_t cap)
-{ (void)rgba; (void)w; (void)h; (void)pitch; (void)out; (void)cap; return 0; }
-void gears_result_init(struct gears_result *r, enum otest_outcome o, int phase)
-{ memset(r, 0, sizeof *r); r->outcome = o; r->phase = phase; }
-size_t gears_format(const struct gears_result *r, char *buf, size_t cap) { (void)r; if (cap) buf[0] = '\0'; return 0; }
+/* ------------------------------------------------------------ frame checksum and image */
+
+static uint32_t
+crc_update(uint32_t crc, const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return crc;
+}
+
+uint32_t
+gears_crc32_bytes(const uint8_t *p, size_t n)
+{
+    return ~crc_update(0xFFFFFFFFu, p, n);
+}
+
+uint32_t
+gears_crc32(const uint8_t *data, uint32_t w, uint32_t h, uint32_t pitch)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+
+    for (uint32_t y = 0; y < h; y++)
+        crc = crc_update(crc, data + (size_t)y * pitch, (size_t)w * 4u);
+    return ~crc;
+}
+
+size_t
+gears_bmp_size(uint32_t w, uint32_t h)
+{
+    return 54u + (size_t)((3u * w + 3u) & ~3u) * h;
+}
+
+static void
+put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+size_t
+gears_bmp_encode(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t pitch, uint8_t *out, size_t cap)
+{
+    size_t row = (3u * (size_t)w + 3u) & ~(size_t)3u, size = gears_bmp_size(w, h);
+
+    if (w == 0 || h == 0 || w > 65535u || h > 65535u || pitch < 4u * w || size > cap)
+        return 0;
+    memset(out, 0, 54);
+    /* BITMAPFILEHEADER */
+    out[0] = 'B';
+    out[1] = 'M';
+    put_le32(out + 2, (uint32_t)size);
+    put_le32(out + 10, 54);
+    /* BITMAPINFOHEADER: bottom-up, 24 bits, BI_RGB, 2835 pixels a metre (72 dpi) */
+    put_le32(out + 14, 40);
+    put_le32(out + 18, w);
+    put_le32(out + 22, h);
+    put_le16(out + 26, 1);
+    put_le16(out + 28, 24);
+    put_le32(out + 34, (uint32_t)(row * h));
+    put_le32(out + 38, 2835);
+    put_le32(out + 42, 2835);
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *src = rgba + (size_t)(h - 1u - y) * pitch;
+        uint8_t *dst = out + 54 + row * y;
+        for (uint32_t x = 0; x < w; x++) {
+            dst[3 * x] = src[4 * x + 2];
+            dst[3 * x + 1] = src[4 * x + 1];
+            dst[3 * x + 2] = src[4 * x];
+        }
+        memset(dst + 3u * w, 0, row - 3u * w);
+    }
+    return size;
+}
+
+/* ------------------------------------------------------------ the result text */
+
+void
+gears_result_init(struct gears_result *r, enum otest_outcome o, int phase)
+{
+    memset(r, 0, sizeof *r);
+    r->outcome = o;
+    r->phase = phase;
+}
+
+struct sink {
+    char *p;
+    size_t n, cap;
+    int over;
+};
+
+static void
+put_c(struct sink *s, char c)
+{
+    if (s->over || s->n + 1u >= s->cap) { /* always room for the NUL */
+        s->over = 1;
+        return;
+    }
+    s->p[s->n++] = c;
+}
+
+static void
+put_raw(struct sink *s, const char *t)
+{
+    while (*t)
+        put_c(s, *t++);
+}
+
+/* A value: control characters become '?'; cut at max bytes (0: no cut) on a
+ * UTF-8 character start, then "..." (the off-screen test's rule). */
+static void
+put_val(struct sink *s, const char *v, size_t max)
+{
+    size_t n = strlen(v), keep = n;
+
+    if (max != 0 && n > max) {
+        keep = max;
+        while (keep > 0 && ((unsigned char)v[keep] & 0xC0u) == 0x80u)
+            keep--;
+    }
+    for (size_t i = 0; i < keep; i++) {
+        unsigned char c = (unsigned char)v[i];
+        put_c(s, c < 0x20u || c == 0x7Fu ? '?' : (char)c);
+    }
+    if (keep != n)
+        put_raw(s, "...");
+}
+
+static void
+put_u64(struct sink *s, uint64_t v)
+{
+    char d[20];
+    int n = 0;
+
+    do {
+        d[n++] = (char)('0' + (int)(v % 10u));
+        v /= 10u;
+    } while (v != 0 && n < 20);
+    while (n > 0)
+        put_c(s, d[--n]);
+}
+
+static void
+put_i32(struct sink *s, int32_t v)
+{
+    if (v < 0) {
+        put_c(s, '-');
+        put_u64(s, (uint64_t)(-(int64_t)v));
+    } else {
+        put_u64(s, (uint64_t)v);
+    }
+}
+
+static void
+put_hex_bare(struct sink *s, uint64_t v, int digits)
+{
+    static const char hex[] = "0123456789abcdef";
+
+    for (int i = digits - 1; i >= 0; i--)
+        put_c(s, hex[(v >> (4 * i)) & 0xFu]);
+}
+
+static void
+put_hex(struct sink *s, uint64_t v, int digits)
+{
+    put_raw(s, "0x");
+    put_hex_bare(s, v, digits);
+}
+
+static void
+put_bytes_hex(struct sink *s, const uint8_t *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        put_hex_bare(s, b[i], 2);
+}
+
+static void
+put_checks(struct sink *s, uint32_t fails)
+{
+    int first = 1;
+
+    if (fails == 0) {
+        put_c(s, '-');
+        return;
+    }
+    for (int c = 0; c < GJ_COUNT; c++)
+        if (fails & (1u << c)) {
+            if (!first)
+                put_c(s, ',');
+            put_raw(s, k_check[c]);
+            first = 0;
+        }
+}
+
+static void
+put_opt(struct sink *s, uint32_t v)
+{
+    if (v == GEARS_NONE)
+        put_c(s, '-');
+    else
+        put_u64(s, v);
+}
+
+/* frame=K crc=0x.. us=N cover=bg,a,b,c,stray ring=a,b,c period=N|- still=N|- fails=-|names */
+static void
+put_frame(struct sink *s, const struct gears_rec *f)
+{
+    put_raw(s, "frame=");
+    put_u64(s, f->frame);
+    put_raw(s, " crc=");
+    put_hex(s, f->crc, 8);
+    put_raw(s, " us=");
+    put_u64(s, f->us);
+    put_raw(s, " cover=");
+    for (int c = 0; c < 5; c++) {
+        if (c)
+            put_c(s, ',');
+        put_u64(s, f->count[c]);
+    }
+    put_raw(s, " ring=");
+    for (int g = 0; g < GEARS_NGEAR; g++) {
+        if (g)
+            put_c(s, ',');
+        put_i32(s, f->ring_pm[g]);
+    }
+    put_raw(s, " period=");
+    put_opt(s, f->period_differ);
+    put_raw(s, " still=");
+    put_opt(s, f->still_differ);
+    put_raw(s, " fails=");
+    put_checks(s, f->fails);
+    put_c(s, '\n');
+}
+
+static size_t
+format_once(const struct gears_result *r, char *buf, size_t cap, int with_frames)
+{
+    struct sink s = {buf, 0, cap, 0};
+    const char *word = otest_outcome_word(r->outcome);
+
+    if (cap == 0)
+        return 0;
+    if (word == NULL) {
+        buf[0] = '\0';
+        return 0;
+    }
+    put_raw(&s, word);
+    put_raw(&s, " code=");
+    put_u64(&s, (uint64_t)otest_outcome_code(r->outcome));
+    put_raw(&s, " phase=");
+    put_raw(&s, gears_phase_name(r->phase));
+    put_c(&s, '\n');
+    if (r->cause) {
+        put_raw(&s, "cause=");
+        put_val(&s, r->cause, 0);
+        put_c(&s, '\n');
+    }
+    if (r->env_names) {
+        put_raw(&s, "refused-env-count=");
+        put_u64(&s, r->env_count);
+        put_c(&s, '\n');
+        put_raw(&s, "refused-env=");
+        put_val(&s, r->env_names, 0);
+        put_c(&s, '\n');
+    }
+    if (r->call || r->have_hr) {
+        if (r->call) {
+            put_raw(&s, "call=");
+            put_val(&s, r->call, 0);
+        }
+        if (r->have_hr) {
+            put_raw(&s, r->call ? " hr=" : "hr=");
+            put_hex(&s, r->hr, 8);
+        }
+        put_c(&s, '\n');
+    }
+    if (r->have_removed) {
+        put_raw(&s, "removed=");
+        put_hex(&s, r->removed, 8);
+        put_c(&s, '\n');
+    }
+    if (r->have_luid) {
+        put_raw(&s, "luid=");
+        put_hex_bare(&s, r->luid_high, 8);
+        put_c(&s, ':');
+        put_hex_bare(&s, r->luid_low, 8);
+        put_c(&s, '\n');
+    }
+    if (r->dll) {
+        put_raw(&s, "dll=");
+        put_val(&s, r->dll, GEARS_DLL_MAX);
+        put_c(&s, '\n');
+    }
+    if (r->have_session) {
+        put_raw(&s, "session=");
+        put_u64(&s, r->session);
+        put_c(&s, '\n');
+    }
+    if (r->have_run) {
+        put_raw(&s, "run=offscreen frames=");
+        put_u64(&s, r->frames_asked);
+        put_raw(&s, " done=");
+        put_u64(&s, r->frames_done);
+        put_raw(&s, " steps-per-pitch=");
+        put_u64(&s, GEARS_STEPS);
+        put_raw(&s, " size=");
+        put_u64(&s, GEARS_W);
+        put_c(&s, 'x');
+        put_u64(&s, GEARS_H);
+        put_c(&s, '\n');
+    }
+    if (r->have_shaders) {
+        put_raw(&s, "shaders=embedded vs=");
+        put_bytes_hex(&s, r->vs_hash, 16);
+        put_raw(&s, " ps=");
+        put_bytes_hex(&s, r->ps_hash, 16);
+        put_c(&s, '\n');
+    }
+    if (r->recs != NULL && r->nrecs > 0) {
+        if (with_frames) {
+            for (uint32_t i = 0; i < r->nrecs; i++)
+                put_frame(&s, &r->recs[i]);
+        } else {
+            put_raw(&s, "frames-cut=");
+            put_u64(&s, r->nrecs);
+            put_c(&s, '\n');
+        }
+    }
+    if (r->have_period) {
+        put_raw(&s, "period=");
+        put_u64(&s, r->period_pairs);
+        put_raw(&s, " worst=");
+        put_u64(&s, r->period_worst);
+        put_raw(&s, " limit=");
+        put_u64(&s, r->period_limit);
+        put_raw(&s, " still=");
+        put_u64(&s, r->still_pairs);
+        put_raw(&s, " still-failed=");
+        put_u64(&s, r->still_failed);
+        put_c(&s, '\n');
+    }
+    if (r->have_first_fail) {
+        put_raw(&s, "first-fail=");
+        put_u64(&s, r->first_fail_frame);
+        put_raw(&s, " checks=");
+        put_checks(&s, r->first_fail_checks);
+        put_c(&s, '\n');
+    }
+    if (r->have_last_image) {
+        put_raw(&s, "image=");
+        put_raw(&s, gears_last_image_name);
+        put_raw(&s, " frame=");
+        put_u64(&s, r->last_image_frame);
+        put_c(&s, '\n');
+    }
+    if (r->have_bad_image) {
+        put_raw(&s, "image=");
+        put_raw(&s, gears_bad_image_name);
+        put_raw(&s, " frame=");
+        put_u64(&s, r->bad_image_frame);
+        put_c(&s, '\n');
+    }
+    if (r->have_exception) {
+        put_raw(&s, "exception=");
+        put_hex(&s, r->exception_code, 8);
+        put_raw(&s, " address=");
+        put_hex(&s, r->exception_address, 16);
+        put_c(&s, '\n');
+    }
+    if (r->have_wait) {
+        put_raw(&s, "wait-ms=");
+        put_u64(&s, r->wait_ms);
+        put_c(&s, '\n');
+    }
+    put_raw(&s, "timeout-ms=");
+    put_u64(&s, r->timeout_ms);
+    put_raw(&s, " elapsed-ms=");
+    put_u64(&s, r->elapsed_ms);
+    put_c(&s, '\n');
+    if (r->marker) {
+        put_raw(&s, "marker=");
+        put_val(&s, r->marker, 0);
+        put_c(&s, '\n');
+    }
+    if (r->message) {
+        put_raw(&s, "message=");
+        put_val(&s, r->message, GEARS_MESSAGE_MAX);
+        put_c(&s, '\n');
+    }
+    if (s.over) {
+        buf[0] = '\0';
+        return 0;
+    }
+    buf[s.n] = '\0';
+    return s.n;
+}
+
+size_t
+gears_format(const struct gears_result *r, char *buf, size_t cap)
+{
+    size_t n = format_once(r, buf, cap, 1);
+
+    if (n == 0 && cap != 0 && r->recs != NULL && r->nrecs > 0 && otest_outcome_word(r->outcome) != NULL)
+        n = format_once(r, buf, cap, 0); /* without the frame lines */
+    return n;
+}

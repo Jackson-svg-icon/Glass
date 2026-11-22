@@ -1344,8 +1344,19 @@ rows33_42_judge(void)
     }
 
     /* row 33: right frames pass, with each tolerance at least twice the largest deviation */
+    uint32_t holes = 0;
     for (uint32_t k = 0; k <= 3 * GEARS_STEPS; k++) {
         make_frame(s, k, &k_right, g_frames[k], GEARS_ROW_BYTES);
+        /* row 31: no crack in a face: inside a root circle (1.5 px in) never the clear colour */
+        for (uint32_t y = 0; y < GEARS_H; y++)
+            for (uint32_t x = 0; x < GEARS_W; x++) {
+                double wx, wy;
+                gears_pixel_centre(s, x, y, &wx, &wy);
+                for (int g = 0; g < 3; g++)
+                    if (hypot(wx - s->g[g].cx, wy - s->g[g].cy) < s->g[g].rf - 1.5 / s->scale &&
+                        gears_class_of(s, g_frames[k] + y * GEARS_ROW_BYTES + x * 4) == GC_BG)
+                        holes++;
+            }
         fails_any |= judge(k, g_frames[k], GEARS_ROW_BYTES, &v);
         for (int c = 0; c < 4; c++) {
             uint32_t dev = v.count[c] > v.want[c] ? v.count[c] - v.want[c] : v.want[c] - v.count[c];
@@ -1377,6 +1388,8 @@ rows33_42_judge(void)
            GEARS_STRAY_MAX, worst_period, s->period_limit, least_still_margin);
     {
         char what[200];
+        snprintf(what, sizeof what, "no crack: no clear pixel inside a root circle in 25 frames (got %u)", holes);
+        check(holes == 0, 31, what);
         snprintf(what, sizeof what, "25 right frames pass every per-frame check (got %#x)", fails_any);
         check(fails_any == 0, 33, what);
         snprintf(what, sizeof what, "coverage deviations %u %u %u %u within half the tolerances %u %u %u %u",
@@ -1574,6 +1587,13 @@ rows47_48_crc_bmp(void)
           48, "a short buffer, a zero size or a pitch below the row: 0");
     n = gears_bmp_encode(g_frames[0], GEARS_W, GEARS_H, GEARS_ROW_BYTES, bmp, sizeof bmp);
     check(n == 54 + GEARS_W * 3 * GEARS_H && n == gears_bmp_size(GEARS_W, GEARS_H), 48, "256x256: 196662 bytes");
+    if (getenv("GEARS_TESTS_BMP") != NULL) { /* opt-in: a made frame (frame 0) to look at */
+        FILE *f = fopen(getenv("GEARS_TESTS_BMP"), "wb");
+        if (f != NULL) {
+            fwrite(bmp, 1, n, f);
+            fclose(f);
+        }
+    }
     check(n > 0 && bmp[54] == g_frames[0][(GEARS_H - 1) * GEARS_ROW_BYTES + 2] &&
               bmp[54 + 2] == g_frames[0][(GEARS_H - 1) * GEARS_ROW_BYTES] &&
               bmp[n - 3] == g_frames[0][(GEARS_W - 1) * 4 + 2],
