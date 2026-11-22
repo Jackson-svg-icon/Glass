@@ -244,6 +244,37 @@ int main(void)
               physical == UINT64_MAX,
           "paging offset cannot cross the local segment end");
 
+    /* Option A: J813 1 GiB local-only pool (no AGBP KMD cached/noncached zones). */
+    memset(&partition, 0, sizeof(partition));
+    partition.vidmm_local_base = UINT64_C(0x10394000000);
+    partition.vidmm_local_size = UINT64_C(0x40000000);
+    partition.vidmm_local_page_count =
+        (uint32_t)(partition.vidmm_local_size >> AGXW_BACKING_POOL_V1_PAGE_SHIFT);
+    physical = 0u;
+    check(agxw_backing_pool_local_physical(
+              &partition, 0u, UINT64_C(0x10000), UINT64_C(0x10000),
+              &physical) == AGXW_BACKING_POOL_OK &&
+              physical == UINT64_C(0x10394000000),
+          "J813 1 GiB pool resolves offset 0 cleanly");
+    physical = 0u;
+    check(agxw_backing_pool_local_physical(
+              &partition, UINT64_C(0x3fff0000), UINT64_C(0x10000),
+              UINT64_C(0x10000), &physical) == AGXW_BACKING_POOL_OK &&
+              physical == UINT64_C(0x103d3ff0000),
+          "J813 1 GiB pool resolves last 64 KiB cleanly");
+    physical = UINT64_MAX;
+    check(agxw_backing_pool_local_physical(
+              &partition, UINT64_C(0x3fff0000), UINT64_C(0x20000),
+              UINT64_C(0x10000), &physical) != AGXW_BACKING_POOL_OK &&
+              physical == UINT64_MAX,
+          "J813 1 GiB pool rejects range crossing 1 GiB end");
+    physical = 0u;
+    check(agxw_backing_pool_local_transfer_physical(
+              &partition, UINT64_C(0x103a4000000), UINT64_C(0x4000),
+              UINT64_C(0x10000), &physical) == AGXW_BACKING_POOL_OK &&
+              physical == UINT64_C(0x103a4004000),
+          "J813 1 GiB pool transfer address resolves past 256 MiB");
+
     printf("agxw-backing-pool: PASS (%d checks)\n", g_checks);
     return 0;
 }

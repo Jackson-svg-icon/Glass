@@ -1492,6 +1492,18 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         AgxwJ813StartFailedAfterArm(adapter, Unified);
         return status;
     }
+    /* Option A: if Mu published the 17th AURA8171 resource (1 GiB reserved
+     * contiguous GPU pool), clean/invalidate UEFI WB lines (K1) and publish
+     * Local Segment 2 before QuerySegment4 or any allocation runs. */
+    if (Unified && adapter->J813UnifiedResourcesReady &&
+        adapter->J813HasLocalPool != 0u) {
+        status = AgxwG17InitializeLocalPool(adapter);
+        if (!NT_SUCCESS(status)) {
+            AgxwLifecycleRecordStartFailure(adapter, status);
+            AgxwJ813StartFailedAfterArm(adapter, Unified);
+            return status;
+        }
+    }
     adapter->HardwarePrepared = TRUE;
     adapter->FirmwareBooted = TRUE;
     (VOID)InterlockedExchange(&adapter->TdrDeferredAbandon, 0);

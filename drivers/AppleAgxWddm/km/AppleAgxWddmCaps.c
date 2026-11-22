@@ -480,98 +480,118 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     /* The count query is identified by NbSegment==0.  The WDDM contract says
      * every other output member is undefined on that call, so do not even read
      * them before returning the count. */
-    /* G17 render-only: the aperture alone. There is no AGBP, so no local
-     * segment (AgxwG17RenderInitialize; failure model S1/M2). */
-    segmentCount = AgxwUsesG17Backend(Adapter) ? 1u : AGXW_SEGMENT_COUNT;
-    if (out->NbSegment == 0u) {
+    /* G17: expose Local Segment 2 when Option A's firmware-reserved contiguous
+     * GPU pool is initialized; otherwise keep 1 segment (aperture only) for
+     * 16-resource backwards compatibility. */
+    {
+        BOOLEAN g17 = AgxwUsesG17Backend(Adapter);
+        BOOLEAN g17Local = AgxwG17LocalPoolReady(Adapter);
+
+        segmentCount = (g17 && !g17Local) ? 1u : AGXW_SEGMENT_COUNT;
+        if (out->NbSegment == 0u) {
+            out->NbSegment = segmentCount;
+            return STATUS_SUCCESS;
+        }
+
+        suppliedCount = out->NbSegment;
+        suppliedStride = out->SegmentDescriptorStride;
+        suppliedDescriptors = out->pSegmentDescriptor;
+
         out->NbSegment = segmentCount;
-        return STATUS_SUCCESS;
+        out->PagingBufferSegmentId = 0u;
+        out->PagingBufferSize = (UINT)AGXW_PAGE_SIZE;
+        out->PagingBufferPrivateDataSize = 0u;
+        out->SegmentDescriptorStride = suppliedStride;
+
+        if (suppliedCount < segmentCount) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (suppliedDescriptors == NULL ||
+            suppliedStride < sizeof(DXGK_SEGMENTDESCRIPTOR4)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        seg = (DXGK_SEGMENTDESCRIPTOR4 *)(
+            suppliedDescriptors +
+            ((AGXW_SEGMENT_APERTURE - 1u) * suppliedStride));
+        RtlZeroMemory(seg, sizeof(*seg));
+
+        /*
+         * There is no VRAM on this part. Everything is system memory reached
+         * through the UAT, and the same physical pages are visible to both the CPU
+         * and the GPU -- which is exactly what AppleAgxGpu's GEM_MMAP already does
+         * (ioctl_gem.c:522-609).
+         */
+        seg->Flags.Aperture = 1;
+        /* Same physical UMA pages does not imply I/O cache coherency. */
+        seg->Flags.CacheCoherent = 0;
+        /* 0.1.431: on G14 this segment holds the directly flippable primary.
+         * On G17 (both 1-segment and Option A 2-segment), DirectFlip stays 0
+         * until the display path accepts direct/local pages (S9). */
+        seg->Flags.DirectFlip = g17 ? 0 : 1;
+        /* VidMm may select its 64 KiB leaf format only when both allocation
+         * alignment/size and the resident segment advertise this capability. */
+        seg->Flags.Use64KBPages = 1;
+        /* Native render BOs may move between this aperture and the local memory
+         * segment. VidMm rejects a supported segment set that mixes a budgeted
+         * segment with one outside both budget groups, so classify the system
+         * memory aperture as non-local and the reserved memory segment as local. */
+        seg->Flags.NonLocalBudgetGroup = 1;
+        seg->Size = Adapter->ApertureSegmentSize;
+        seg->CommitLimit = Adapter->ApertureSegmentSize;
+        if (segmentCount == 1u) {
+            /* No scanout on the render-only adapter (Basic Display keeps it). */
+            seg->Flags.DirectFlip = 0;
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_SEGMENT,
+                                 AGXW_G17_REASON_OK, STATUS_SUCCESS, 0u,
+                                 segmentCount | ((ULONGLONG)seg->Size << 8));
+            return STATUS_SUCCESS;
+        }
+
+        if (g17Local) {
+            uint64_t poolBase = Adapter->BackingPoolPartition.vidmm_local_base;
+            uint64_t poolSize = Adapter->BackingPoolPartition.vidmm_local_size;
+
+            if (poolSize < AGXW_J813_LOCAL_POOL_MIN_SIZE ||
+                poolSize > AGXW_J813_LOCAL_POOL_MAX_SIZE ||
+                ((poolBase | poolSize) & (AGXW_J813_LOCAL_POOL_ALIGN - 1u)) != 0u ||
+                poolBase > (uint64_t)MAXLONGLONG ||
+                poolSize > (uint64_t)MAXSIZE_T) {
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+        } else if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) == 0 ||
+                   Adapter->BackingPoolPartition.vidmm_local_size !=
+                       AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE ||
+                   (Adapter->BackingPoolPartition.vidmm_local_base &
+                    (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
+                   Adapter->BackingPoolPartition.vidmm_local_base >
+                       (uint64_t)MAXLONGLONG ||
+                   Adapter->BackingPoolPartition.vidmm_local_size >
+                       (uint64_t)MAXSIZE_T) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        local = (DXGK_SEGMENTDESCRIPTOR4 *)(
+            suppliedDescriptors +
+            ((AGXW_SEGMENT_LOCAL - 1u) * suppliedStride));
+        RtlZeroMemory(local, sizeof(*local));
+        local->Flags.CpuVisible = 1;
+        local->Flags.Use64KBPages = 1;
+        local->Flags.LocalBudgetGroup = 1;
+        /* S9: DirectFlip remains 0 on local segment until display accepts local pages. */
+        local->Flags.DirectFlip = 0;
+        local->BaseAddress.QuadPart = (LONGLONG)
+            Adapter->BackingPoolPartition.vidmm_local_base;
+        local->CpuTranslatedAddress.QuadPart = (LONGLONG)
+            Adapter->BackingPoolPartition.vidmm_local_base;
+        local->Size = (SIZE_T)Adapter->BackingPoolPartition.vidmm_local_size;
+        /* CommitLimit applies only to aperture segments. */
+        local->CommitLimit = 0u;
+        if (g17Local) {
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_SEGMENT,
+                                 AGXW_G17_REASON_OK, STATUS_SUCCESS, 1u,
+                                 segmentCount | ((ULONGLONG)local->Size << 8));
+        }
     }
-
-    suppliedCount = out->NbSegment;
-    suppliedStride = out->SegmentDescriptorStride;
-    suppliedDescriptors = out->pSegmentDescriptor;
-
-    out->NbSegment = segmentCount;
-    out->PagingBufferSegmentId = 0u;
-    out->PagingBufferSize = (UINT)AGXW_PAGE_SIZE;
-    out->PagingBufferPrivateDataSize = 0u;
-    out->SegmentDescriptorStride = suppliedStride;
-
-    if (suppliedCount < segmentCount) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    if (suppliedDescriptors == NULL ||
-        suppliedStride < sizeof(DXGK_SEGMENTDESCRIPTOR4)) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    seg = (DXGK_SEGMENTDESCRIPTOR4 *)(
-        suppliedDescriptors +
-        ((AGXW_SEGMENT_APERTURE - 1u) * suppliedStride));
-    RtlZeroMemory(seg, sizeof(*seg));
-
-    /*
-     * There is no VRAM on this part. Everything is system memory reached
-     * through the UAT, and the same physical pages are visible to both the CPU
-     * and the GPU -- which is exactly what AppleAgxGpu's GEM_MMAP already does
-     * (ioctl_gem.c:522-609).
-     */
-    seg->Flags.Aperture = 1;
-    /* Same physical UMA pages does not imply I/O cache coherency. */
-    seg->Flags.CacheCoherent = 0;
-    /* 0.1.431: this segment holds the primary, and DxgkDdiSetVidPnSourceAddress
-     * can point DCP at any allocation resident in it, so it IS directly
-     * flippable.  Leaving DXGK_SEGMENTFLAGS.DirectFlip clear while the adapter
-     * reports SupportDirectFlip = TRUE and FlipCaps.FlipIndependent = TRUE
-     * contradicted both: the adapter offers a flip-model composition target
-     * and the segment backing it then declares it cannot be flipped to, so the
-     * compositor's surface is CPU-copied instead of scanned out. */
-    seg->Flags.DirectFlip = 1;
-    /* VidMm may select its 64 KiB leaf format only when both allocation
-     * alignment/size and the resident segment advertise this capability. */
-    seg->Flags.Use64KBPages = 1;
-    /* Native render BOs may move between this aperture and the local memory
-     * segment. VidMm rejects a supported segment set that mixes a budgeted
-     * segment with one outside both budget groups, so classify the system
-     * memory aperture as non-local and the reserved memory segment as local. */
-    seg->Flags.NonLocalBudgetGroup = 1;
-    seg->Size = Adapter->ApertureSegmentSize;
-    seg->CommitLimit = Adapter->ApertureSegmentSize;
-    if (segmentCount == 1u) {
-        /* No scanout on the render-only adapter (Basic Display keeps it). */
-        seg->Flags.DirectFlip = 0;
-        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_SEGMENT,
-                             AGXW_G17_REASON_OK, STATUS_SUCCESS, 0u,
-                             segmentCount | ((ULONGLONG)seg->Size << 8));
-        return STATUS_SUCCESS;
-    }
-
-    if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) == 0 ||
-        Adapter->BackingPoolPartition.vidmm_local_size !=
-            AGXW_BACKING_POOL_LOCAL_SEGMENT_SIZE ||
-        (Adapter->BackingPoolPartition.vidmm_local_base &
-         (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
-        Adapter->BackingPoolPartition.vidmm_local_base >
-            (uint64_t)MAXLONGLONG ||
-        Adapter->BackingPoolPartition.vidmm_local_size >
-            (uint64_t)MAXSIZE_T) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    local = (DXGK_SEGMENTDESCRIPTOR4 *)(
-        suppliedDescriptors +
-        ((AGXW_SEGMENT_LOCAL - 1u) * suppliedStride));
-    RtlZeroMemory(local, sizeof(*local));
-    local->Flags.CpuVisible = 1;
-    local->Flags.Use64KBPages = 1;
-    local->Flags.LocalBudgetGroup = 1;
-    local->BaseAddress.QuadPart = (LONGLONG)
-        Adapter->BackingPoolPartition.vidmm_local_base;
-    local->CpuTranslatedAddress.QuadPart = (LONGLONG)
-        Adapter->BackingPoolPartition.vidmm_local_base;
-    local->Size = (SIZE_T)Adapter->BackingPoolPartition.vidmm_local_size;
-    /* CommitLimit applies only to aperture segments. */
-    local->CommitLimit = 0u;
 
     /*
      * PAGING BUFFER SEGMENT -- 0 means system memory, and 0 is correct here.

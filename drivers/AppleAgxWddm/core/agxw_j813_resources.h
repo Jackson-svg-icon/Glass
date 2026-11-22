@@ -6,7 +6,15 @@
 #include "AppleDisplayJ813Core.h"
 #define AGXW_J813_GPU_RESOURCES 9u
 #define AGXW_J813_UNIFIED_RESOURCES (AGXW_J813_GPU_RESOURCES + ASI_J813_RESOURCE_COUNT)
+#define AGXW_J813_UNIFIED_POOL_RESOURCES (AGXW_J813_UNIFIED_RESOURCES + 1u)
+#define AGXW_J813_MEMORY_COMBINEDWRITE 0x08u
 #define AGXW_J813_MEMORY_CACHEABLE 0x20u
+/* Option A (j813-mu-gpu-pool): 17th AURA8171 QWordMemory resource is the
+ * firmware-reserved contiguous GPU local pool (WriteCombining, ReadWrite,
+ * 32 MiB aligned, 32 MiB..1 GiB, 42-bit DRAM, disjoint from OS RAM). */
+#define AGXW_J813_LOCAL_POOL_ALIGN (UINT64_C(32) << 20)
+#define AGXW_J813_LOCAL_POOL_MIN_SIZE (UINT64_C(32) << 20)
+#define AGXW_J813_LOCAL_POOL_MAX_SIZE (UINT64_C(1) << 30)
 struct agxw_j813_resource {
     uint64_t start, length;
     uint32_t flags;
@@ -43,7 +51,7 @@ enum agxw_j813_walk_code {
     AGXW_J813_WALK_CAP = 3,          /* partial count above AGXW_J813_CM_MAX_PARTIALS */
     AGXW_J813_WALK_TRUNCATED = 4,    /* partial count beyond the list's bytes */
     AGXW_J813_WALK_OTHER_TYPE = 5,   /* neither memory nor device-private */
-    AGXW_J813_WALK_TOO_MANY = 6,     /* a 17th memory entry */
+    AGXW_J813_WALK_TOO_MANY = 6,     /* an 18th memory entry (above 16 legacy / 17 pool) */
     AGXW_J813_WALK_BAD_START = 7,    /* a memory start of 0 or above INT64_MAX */
     AGXW_J813_WALK_TOO_FEW = 8       /* fewer than 16 memory entries */
 };
@@ -57,11 +65,16 @@ struct agxw_j813_walk_report {
     uint32_t first_bad_index; /* the refusing entry, UINT32_MAX for none */
     uint32_t first_bad_type;
 };
-/* report may be NULL. */
+/* report may be NULL. Accepts 16 (legacy 094f1e5) or 17 (GPUP local pool) memory entries. */
 int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
-    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_RESOURCES], size_t *count,
+    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_POOL_RESOURCES], size_t *count,
     struct agxw_j813_walk_report *report);
 int agxw_j813_unified_resources(const struct agxw_j813_resource *memory,
     size_t count, size_t interrupt_count, agxw_j813_ram_overlap overlap,
     void *context, struct agxw_j813_inventory *out);
+int agxw_j813_unified_resources_with_pool(
+    const struct agxw_j813_resource *memory, size_t count,
+    size_t interrupt_count, agxw_j813_ram_overlap overlap, void *context,
+    struct agxw_j813_inventory *out, struct agxw_j813_resource *local_pool_out,
+    uint32_t *has_local_pool_out);
 #endif

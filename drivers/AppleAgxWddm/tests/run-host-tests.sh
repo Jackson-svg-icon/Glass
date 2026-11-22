@@ -33,7 +33,7 @@
 # result.json ("not_run") exactly one line saying so; that is not a failure.
 #
 # Exit 0 only when every declared suite and check ran and passed (result.json
-# "PASS"): 32 plain suites, 33 with --m1n1-git. A missing input is a failure
+# "PASS"): 33 plain suites, 34 with --m1n1-git. A missing input is a failure
 # ("cannot run: input missing"), never a skip. See REPAIR-20261118.md.
 
 set -eu
@@ -111,8 +111,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=32
-EXPECTED_SANITIZE=31
+EXPECTED_PLAIN=33
+EXPECTED_SANITIZE=32
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -608,6 +608,16 @@ build_and_run agxw-resources \
     "$root/../AppleDisplay/AppleDisplayDcpResourceCore.c" \
     "$root/tests/AgxwResourcesTests.c"
 
+build_and_run agxw-j813-resources \
+    -I "$root/../AppleDisplay" \
+    -I "$root/../AppleDart" \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    "$root/core/agxw_j813_resources.c" \
+    "$root/../AppleDisplay/AppleDisplayJ813Core.c" \
+    "$root/../AppleDart/AppleDartCore.c" \
+    "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
+    "$root/tests/AgxwJ813ResourcesTests.c"
+
 build_and_run agxw-hardware \
     "$root/core/agxw_hardware.c" \
     "$root/tests/AgxwHardwareTests.c"
@@ -853,6 +863,17 @@ if command -v clang >/dev/null 2>&1; then
         "$root/../AppleAgxGpu/cores/agx-resource-core/agx_resource.c" \
         "$root/../AppleDisplay/AppleDisplayDcpResourceCore.c" \
         "$root/tests/AgxwResourcesTests.c"
+
+    sanitize_and_run agxw-j813-resources \
+        -I "$root/core" \
+        -I "$root/../AppleDisplay" \
+        -I "$root/../AppleDart" \
+        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        "$root/core/agxw_j813_resources.c" \
+        "$root/../AppleDisplay/AppleDisplayJ813Core.c" \
+        "$root/../AppleDart/AppleDartCore.c" \
+        "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
+        "$root/tests/AgxwJ813ResourcesTests.c"
 
     sanitize_and_run agxw-hardware \
         -I "$root/core" \

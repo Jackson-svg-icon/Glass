@@ -155,6 +155,17 @@ int agxw_create_allocation_plan(
 int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan);
 
 /*
+ * Option A (SHARED-SURFACES.md): J813 G17 adapter with the 1 GiB firmware-
+ * reserved contiguous local GPU pool (Segment 2). Places shareable GPU-visible
+ * allocations (GDI/CDD/DWM surfaces, swapchains) and private non-WB BOs in
+ * Local Segment 2 with WC CPU mapping (S8: never WB on local pages); keeps
+ * private explicit WRITEBACK BOs in Aperture Segment 1; refuses primaries,
+ * direct-scanout, donor and adopt shapes so scanout stays on the primary pool
+ * unchanged (S9).
+ */
+int agxw_allocation_plan_g17_local(struct agxw_allocation_plan *plan);
+
+/*
  * A standard primary's CPU readiness (FAILURE-MODES-user-present-path-2.md Q3,
  * Q7): the facts AgxwStandardCpuReadyLocked (km/AppleAgxWddmMemory.c) reads,
  * and whether the CPU may touch the primary's CPU backing now. `snapshot` is

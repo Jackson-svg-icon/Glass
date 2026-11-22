@@ -6822,9 +6822,11 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                 }
                 KeMemoryBarrier();
             }
-            execute_status = AgxwExecuteCddPresent(
+            execute_status = AgxwExecuteCddPresentWithLocal(
                 Adapter, color_fill ? NULL : record->SourceAllocation,
-                record->DestinationAllocation, record->DestinationRects,
+                color_fill ? 0u : record->SourceApertureOffset,
+                record->DestinationAllocation,
+                record->DestinationApertureOffset, record->DestinationRects,
                 record->RectCount, &record->SourceRect,
                 &record->DestinationRect, record->Color, color_fill,
                 color_fill ? 0u : record->SourceVirtualAddress,

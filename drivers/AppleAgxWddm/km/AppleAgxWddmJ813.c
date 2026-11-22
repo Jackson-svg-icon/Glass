@@ -79,7 +79,9 @@ _Static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR) == AGXW_J813_CM_DESCRIPTOR
                offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Memory.Start) == 4 &&
                offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Memory.Length) == 12 &&
                CmResourceTypeMemory == AGXW_J813_CM_TYPE_MEMORY &&
-               CmResourceTypeDevicePrivate == AGXW_J813_CM_TYPE_DEVICE_PRIVATE,
+               CmResourceTypeDevicePrivate == AGXW_J813_CM_TYPE_DEVICE_PRIVATE &&
+               CM_RESOURCE_MEMORY_COMBINEDWRITE == AGXW_J813_MEMORY_COMBINEDWRITE &&
+               CM_RESOURCE_MEMORY_CACHEABLE == AGXW_J813_MEMORY_CACHEABLE,
                "CM_RESOURCE_LIST layout the resource walk reads");
 
 static int AgxwJ813RamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
@@ -128,8 +130,10 @@ static NTSTATUS AgxwJ813UnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match)
 NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     const DXGKRNL_INTERFACE *Dxgk, PBOOLEAN Handled)
 {
-    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_RESOURCES];
+    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_POOL_RESOURCES];
     struct agxw_j813_inventory inventory;
+    struct agxw_j813_resource local_pool;
+    uint32_t has_local_pool = 0u;
     DXGK_DEVICE_INFO info;
     PPHYSICAL_MEMORY_RANGE ram = NULL;
     BOOLEAN match;
@@ -166,6 +170,7 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
         Adapter->G17Session != NULL)
         return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(&inventory, sizeof(inventory));
+    RtlZeroMemory(&local_pool, sizeof(local_pool));
     RtlZeroMemory(&record, sizeof(record));
     RtlZeroMemory(&walk, sizeof(walk));
     walk.magic = 0x5733314au; /* 'J13W' */
@@ -199,8 +204,9 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
         count = (ULONG)walked;
     }
     ram = MmGetPhysicalMemoryRanges();
-    if (agxw_j813_unified_resources(memory, count, 0, AgxwJ813RamOverlap, ram,
-                                   &inventory) != 0) {
+    if (agxw_j813_unified_resources_with_pool(
+            memory, count, 0, AgxwJ813RamOverlap, ram,
+            &inventory, &local_pool, &has_local_pool) != 0) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
     }
     /* Establish which backend owns the normalized snapshot. No MMIO, arm
@@ -210,6 +216,8 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
                          inventory.display, ASI_J813_RESOURCE_COUNT);
     if (NT_SUCCESS(status)) {
         Adapter->J813UnifiedResources = inventory;
+        Adapter->J813LocalPool = local_pool;
+        Adapter->J813HasLocalPool = has_local_pool;
         KeMemoryBarrier();
         Adapter->J813UnifiedResourcesReady = TRUE;
     }

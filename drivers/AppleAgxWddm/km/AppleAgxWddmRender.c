@@ -405,6 +405,26 @@ NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
             (uint64_t)pPresent
                 ->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX]
                 .AllocationVirtualAddress;
+        /* Option A: carry Local Segment 2 physical address (BaseAddress+Offset)
+         * when CDD presents a shadow surface resident in Local Segment 2. */
+        if (!color_fill &&
+            pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX].SegmentId ==
+                AGXW_SEGMENT_LOCAL &&
+            pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
+                    .PhysicalAddress.QuadPart > 0) {
+            private_record.SourceApertureOffset =
+                (uint64_t)pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
+                    .PhysicalAddress.QuadPart;
+        }
+        if (pPresent->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX]
+                    .SegmentId == AGXW_SEGMENT_LOCAL &&
+            pPresent->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX]
+                    .PhysicalAddress.QuadPart > 0) {
+            private_record.DestinationApertureOffset =
+                (uint64_t)pPresent
+                    ->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX]
+                    .PhysicalAddress.QuadPart;
+        }
         AgxwCddPublishPresentVirtualAddresses(
             adapter, private_record.SourceVirtualAddress,
             private_record.DestinationVirtualAddress);
