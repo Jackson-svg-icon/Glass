@@ -126,11 +126,11 @@ else
         if [ -n "$b" ] && [ -n "$e" ] && [ "$b" -lt "$e" ]; then
             sed -n "${b},${e}p" "$out/$f.c" > "$out/section-$f.c"
             nf=$(grep -c 'FAILED(' "$out/section-$f.c")
-            nd=$(grep 'FAILED(' "$out/section-$f.c" | grep -c 'fail_dev(\|shader_fail(')
+            nd=$(grep 'FAILED(' "$out/section-$f.c" | grep -c 'fail_dev(\|shader_fail(\|gears_win_end(GEARS_END_DEVICE_CALL')
             if [ "$nf" -ge 3 ] && [ "$nf" -eq "$nd" ]; then
-                ok 7 "$f.c device section: $nf FAILED() checks, all to fail_dev()/shader_fail()"
+                ok 7 "$f.c device section: $nf FAILED() checks, all to the one classifying helper"
             else
-                bad 7 "$f.c device section: $nf FAILED() checks, $nd to fail_dev()/shader_fail()"
+                bad 7 "$f.c device section: $nf FAILED() checks, $nd to the one classifying helper"
             fi
         else
             bad 7 "$f.c: device section markers not found"
@@ -152,13 +152,14 @@ else
     fi
 
     # Row 9: the flush flag on the line before the one Flush call.
-    fl=$(at 'g_flushed = 1;' "$out/wmain.c")
-    fc=$(at 'ID3D11DeviceContext_Flush(' "$out/wmain.c")
-    nfl=$(grep -c 'g_flushed = 1;' "$out/wmain.c")
-    nfc=$(grep -c 'ID3D11DeviceContext_Flush(' "$m")
+    body frame_through "$m" > "$out/frame.c"
+    fl=$(at 'g_flushed = 1;' "$out/frame.c")
+    fc=$(at 'ID3D11DeviceContext_Flush(' "$out/frame.c")
+    nfl=$(grep -c 'g_flushed = 1;' "$out/frame.c")
+    nfc=$(cat "$m" "$w" | grep -c 'ID3D11DeviceContext_Flush(')
     if [ -n "$fl" ] && [ -n "$fc" ] && [ "$nfl" -eq 1 ] && [ "$nfc" -eq 1 ] && [ $((fc - fl)) -eq 1 ] &&
        grep -q 'otest_classify_failure(.*g_flushed)' "$out/fail_dev.c" && grep -q 'otest_wait_outcome(' "$m"; then
-        ok 9 "mode 1: g_flushed = 1 on the line before the one Flush; fail_dev() passes it; the wait ends through otest_wait_outcome()"
+        ok 9 "frame_through() (modes 1 and 3): g_flushed = 1 on the line before the one Flush; fail_dev() passes it; otest_wait_outcome()"
     else
         bad 9 "flush flag (line ${fl:-?}, Flush ${fc:-?}, $nfl sets, $nfc Flush calls) or its use"
     fi
@@ -231,39 +232,43 @@ else
         bad 17 "k_marker definitions $nm, macro uses $nl"
     fi
 
-    # Row 18: mode 2 is reached only from an empty command line, and refuses before anything is shown.
+    # Rows 18, 52: the window modes are reached only from their two starts, and refuse before anything is shown.
+    body window_checks "$w" > "$out/checks.c"
     body gears_run_window "$w" > "$out/run_window.c"
-    rf=$(at 'gears_window_refusal_first(' "$out/run_window.c")
-    u32=$(at 'gears_win_load(L"user32.dll")' "$out/run_window.c")
-    rr=$(at 'gears_window_refusal(' "$out/run_window.c")
+    rf=$(at 'gears_window_refusal_first(' "$out/checks.c")
+    u32=$(at 'gears_win_load(L"user32.dll")' "$out/checks.c")
+    rr=$(at 'gears_window_refusal(&f)' "$out/checks.c")
+    wc_=$(at 'window_checks(mode);' "$out/run_window.c")
     ch=$(at 'gears_win_chain(' "$out/run_window.c")
     rc=$(at 'RegisterClassExW' "$out/run_window.c")
     cw=$(at 'CreateWindowExW' "$out/run_window.c")
-    calls=$(grep -c 'gears_run_window()' "$m")
-    guard=$(grep -B1 'gears_run_window()' "$out/wmain.c" | grep -c 'GEARS_MODE_WINDOW')
-    if [ -n "$rf" ] && [ -n "$u32" ] && [ -n "$rr" ] && [ -n "$ch" ] && [ -n "$rc" ] && [ -n "$cw" ] &&
-       [ "$rf" -lt "$u32" ] && [ "$u32" -lt "$rr" ] && [ "$rr" -lt "$ch" ] && [ "$rr" -lt "$rc" ] && [ "$rr" -lt "$cw" ] &&
-       [ "$calls" -eq 1 ] && [ "$guard" -eq 1 ]; then
-        ok 18 "mode 2: first-stage refusal before user32 is loaded, full refusal before the chain and the window; reached only for GEARS_MODE_WINDOW"
+    calls=$(grep -c 'gears_run_window(' "$m")
+    guard=$(grep -B1 'gears_run_window(a.mode)' "$out/wmain.c" | grep -c 'a.mode == GEARS_MODE_WINDOW || a.mode == GEARS_MODE_GDI')
+    if [ -n "$rf" ] && [ -n "$u32" ] && [ -n "$rr" ] && [ "$rf" -lt "$u32" ] && [ "$u32" -lt "$rr" ] &&
+       [ -n "$wc_" ] && [ -n "$ch" ] && [ -n "$rc" ] && [ -n "$cw" ] &&
+       [ "$wc_" -lt "$ch" ] && [ "$ch" -lt "$rc" ] && [ "$rc" -lt "$cw" ] && [ "$calls" -eq 1 ] && [ "$guard" -eq 1 ]; then
+        ok 18 "window modes: first-stage refusal before user32 is loaded, the rest before the chain and the window; reached only from their starts"
     else
-        bad 18 "mode 2 order (first ${rf:-?} < user32 ${u32:-?} < refusal ${rr:-?} < chain ${ch:-?}, class ${rc:-?}, window ${cw:-?}) or its one guarded call ($calls, $guard)"
+        bad 18 "window order (first ${rf:-?} < user32 ${u32:-?} < refusal ${rr:-?}; checks ${wc_:-?} < chain ${ch:-?} < class ${rc:-?} < window ${cw:-?}) or the one guarded call ($calls, $guard)"
     fi
 
     # Row 19: nothing reaches beyond the process.
-    banned='CreateProcess|ShellExecute|WinExec|(^|[^_[:alnum:]])system[[:space:]]*\(|WTS[A-Z]|SetThreadDesktop|SwitchDesktop|OpenInputDesktop|OpenProcessToken|DuplicateToken|Impersonate|SetThreadToken|OpenProcess|ReadProcessMemory|WriteProcessMemory|SendInput|keybd_event|mouse_event|SetThreadExecutionState|PowerCreateRequest|PowerSetRequest|(^|[^_[:alnum:]])Reg[A-Z][a-zA-Z]*[[:space:]]*\(|HONEYKRISP'
+    banned='CreateProcess|ShellExecute|WinExec|(^|[^_[:alnum:]])system[[:space:]]*\(|WTS[A-Z]|SetThreadDesktop|SwitchDesktop|OpenInputDesktop|OpenProcessToken|DuplicateToken|Impersonate|SetThreadToken|OpenProcess|ReadProcessMemory|WriteProcessMemory|SendInput|keybd_event|mouse_event|SetThreadExecutionState|PowerCreateRequest|PowerSetRequest|(^|[^_[:alnum:]])Reg(Open|Create|Set|Get|Query|Delete|Enum|Close|Load|Save|Replace|Restore|Flush|Notify|Connect|Copy|Rename)[A-Za-z]*[[:space:]]*\(|HONEYKRISP|DestroyWindow'
     hits=$(cat "$m" "$w" "$out/core.c" | grep -Ec "$banned")
     if [ "$hits" -eq 0 ]; then
-        ok 19 "no launch, session, desktop, token, process, input, wake, registry or HONEYKRISP name in the three files"
+        ok 19 "no launch, session, desktop, token, process, input, wake, registry, HONEYKRISP or DestroyWindow name in the three files"
     else
         bad 19 "$hits line(s) name a banned API"
     fi
 
     # Row 20: mode 2's stall watchdog and its end without teardown.
-    if grep -q 'CreateThread(' "$w" && grep -q 'GEARS_WINDOW_STALL_MS' "$w" && grep -q 'TerminateProcess(GetCurrentProcess()' "$w" &&
+    body gears_win_end "$m" > "$out/win_end.c"
+    if grep -q 'CreateThread(' "$w" && grep -q 'GEARS_WINDOW_STALL_MS' "$w" && grep -q 'gears_win_end(GEARS_END_QUIT' "$w" &&
+       grep -q 'TerminateProcess(GetCurrentProcess()' "$out/win_end.c" && grep -q 'gears_window_outcome(' "$out/win_end.c" &&
        grep -q 'GEARS_WINDOW_HOLD_MS' "$m"; then
-        ok 20 "window.c: a stall watchdog (10 s) and TerminateProcess on quit; failures held up to 60 s"
+        ok 20 "window modes: a stall watchdog (10 s); quit ends at once through gears_win_end(); every end by gears_window_outcome(); failures held up to 60 s"
     else
-        bad 20 "window.c stall watchdog, its TerminateProcess, or main.c's hold"
+        bad 20 "window.c stall watchdog, the quit path, gears_win_end()'s TerminateProcess or mapping, or main.c's hold"
     fi
 
     # Row 25: the input layout's names, formats and offsets are the signature's.
@@ -308,12 +313,50 @@ else
         bad 48 "publish_record(): the record before atomic_store(&g_recs_done), or the load"
     fi
 
+    # Row 54: the window loops wait for messages until the frame is due.
+    body pace "$w" > "$out/pace.c"
+    if grep -q 'gears_pace(' "$out/pace.c" && grep -q 'MsgWaitForMultipleObjects(' "$out/pace.c" &&
+       grep -q 'QS_ALLINPUT' "$out/pace.c" && [ "$(grep -c 'pace(&next_due)' "$w")" -eq 2 ]; then
+        ok 54 "both window loops pace through gears_pace(), answering messages while they wait"
+    else
+        bad 54 "pace(): gears_pace, MsgWaitForMultipleObjects(QS_ALLINPUT), or a loop not using it"
+    fi
+
+    # Row 56: mode 3's read-back ends 10 s after its frame.
+    body gears_win_frame_dib "$m" > "$out/frame_dib.c"
+    if grep -q 'GEARS_GDI_FRAME_WAIT_MS' "$out/frame_dib.c" && grep -q 'frame_through(' "$out/frame_dib.c" &&
+       grep -q 'gears_dib_convert(' "$out/frame_dib.c"; then
+        ok 56 "mode 3: frame_through() with a 10 s deadline, then gears_dib_convert()"
+    else
+        bad 56 "gears_win_frame_dib(): the deadline, frame_through() or the conversion"
+    fi
+
+    # Row 57: private resources only: no misc flags, no swap chain in mode 3's path.
+    body run_gdi "$w" > "$out/run_gdi.c"
+    body make_target "$m" > "$out/target.c"
+    if ! grep -Eq 'MiscFlags|RESOURCE_MISC|GDI_COMPATIBLE|KEYEDMUTEX|SHARED' "$m" "$w" &&
+       ! grep -Eq 'SwapChain|Present|IDXGI|GetDC\(\)|IDXGISurface' "$out/run_gdi.c" &&
+       grep -q 'D3D11_USAGE_STAGING' "$out/target.c" && grep -q 'gears_win_target(' "$out/run_gdi.c"; then
+        ok 57 "mode 3: the target, depth and staging of make_target(), no misc flag anywhere, no swap chain or DXGI in run_gdi()"
+    else
+        bad 57 "a misc flag, a shared/GDI-compatible name, or DXGI in mode 3's path"
+    fi
+
+    # Row 58: no blit to a minimized window.
+    ic=$(at 'IsIconic(' "$out/run_gdi.c")
+    sd=$(at 'StretchDIBits(' "$out/run_gdi.c")
+    if [ -n "$ic" ] && [ -n "$sd" ] && [ "$ic" -lt "$sd" ] && grep -q 'gears_win_end(GEARS_END_BLIT' "$out/run_gdi.c"; then
+        ok 58 "IsIconic() before StretchDIBits(); a failed blit ends through gears_win_end(GEARS_END_BLIT)"
+    else
+        bad 58 "the minimized-window guard or the blit's end"
+    fi
+
     # README: the rules for the sheet's author and the user.
     rd=$here/README.md
     if [ -s "$rd" ] && grep -q '^- A missing result.txt is read as a crash' "$rd" &&
-       grep -q '^- No sheet, script or program of ours ever starts mode 2' "$rd" &&
+       grep -q '^- No sheet, script or program of ours ever starts mode 2 or mode 3' "$rd" &&
        grep -q '666c16e8' "$rd" && grep -q 'It cannot draw at the desk' "$rd"; then
-        ok 0 "README.md: missing result = crash; nothing of ours starts mode 2; the gate from 666c16e8; it cannot draw at the desk"
+        ok 0 "README.md: missing result = crash; nothing of ours starts mode 2 or 3; the gate from 666c16e8; it cannot draw at the desk"
     else
         bad 0 "README.md missing or without its rules"
     fi

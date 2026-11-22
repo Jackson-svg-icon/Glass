@@ -9,9 +9,11 @@
  *       mode 1, off-screen: N frames into a 256x256 target, each read back
  *       and judged; <folder> (which must not exist) gets result.txt,
  *       last-frame.bmp and, when a frame failed, first-bad-frame.bmp.
- *   aurora-gears-test.exe
- *       mode 2, a window (window.c): only for the user's own double-click;
- *       refused in the guest agent's conditions.
+ *   aurora-gears-test.exe            (an empty command line: GEARS_EMPTY_MODE)
+ *   aurora-gears-test.exe --gdi      (GEARS_WINDOW_FLAG: the other window mode)
+ *       mode 2, a window with a swap chain, and mode 3, each frame read back
+ *       and put into a window with GDI (window.c): only for the user's own
+ *       click; refused in the guest agent's conditions.
  *
  * Exit codes and the result file: FAILURE-MODES.md and README.md (the
  * off-screen test's scheme). Every decision is made by the portable core
@@ -346,16 +348,32 @@ fail_dev(int ph, const char *call, HRESULT hr)
     finish(&r);
 }
 
+/* The end of a window mode (row 55): quit ends at once with 0; the others
+ * are printed and held like every failure there. */
 void
-gears_win_fail_dev(int ph, const char *call, HRESULT hr)
+gears_win_end(enum gears_window_end end, int ph, const char *call, HRESULT hr)
 {
-    fail_dev(ph, call, hr);
+    struct gears_result r;
+    HRESULT removed = g_dev ? ID3D11Device_GetDeviceRemovedReason(g_dev) : S_OK;
+    enum otest_outcome o = gears_window_outcome(end, (uint32_t)hr, (uint32_t)removed, g_flushed, OTEST_POLL_DONE);
+    const char *lost = otest_lost_cause((uint32_t)hr, (uint32_t)removed);
+
+    if (end == GEARS_END_QUIT)
+        TerminateProcess(GetCurrentProcess(), (UINT)otest_outcome_code(o)); /* no teardown */
+    gears_result_init(&r, o, ph);
+    r.cause = end == GEARS_END_BLIT ? "blit-failed" : end == GEARS_END_STALL ? "stall" : lost ? lost : "call-failed";
+    r.call = call;
+    r.have_hr = call != NULL;
+    r.hr = (uint32_t)hr;
+    r.have_removed = 1;
+    r.removed = (uint32_t)removed;
+    finish(&r);
 }
 
 void
 gears_win_submitted(void)
 {
-    g_flushed = 1; /* Present submits: mode 2's later losses are 20 or 24 */
+    g_flushed = 1; /* a Present submits: mode 2's later losses are 20 or 24 */
 }
 
 void
@@ -1025,6 +1043,133 @@ gears_win_draw(struct gears_chain *c, const struct gears_scene *s, double driver
     }
 }
 
+/* ---------------------------------------------------------------- one frame through the chain */
+
+static uint64_t g_wait_total; /* ms spent in the polled waits */
+
+/* An off-screen target, its depth buffer and its staging copy: private
+ * resources (MiscFlags 0, no present binding: row 57). */
+static void
+make_target(struct gears_chain *c, struct gears_target *t, UINT w, UINT h)
+{
+    D3D11_TEXTURE2D_DESC td;
+    HRESULT hr;
+
+    memset(t, 0, sizeof *t);
+    t->w = w;
+    t->h = h;
+    memset(&td, 0, sizeof td);
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    hr = ID3D11Device_CreateTexture2D(c->dev, &td, NULL, &t->tex);
+    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateTexture2D(target)", hr);
+    hr = ID3D11Device_CreateRenderTargetView(c->dev, (ID3D11Resource *)t->tex, NULL, &t->rtv);
+    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateRenderTargetView", hr);
+    td.Format = DXGI_FORMAT_D32_FLOAT;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    hr = ID3D11Device_CreateTexture2D(c->dev, &td, NULL, &t->depth);
+    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateTexture2D(depth)", hr);
+    hr = ID3D11Device_CreateDepthStencilView(c->dev, (ID3D11Resource *)t->depth, NULL, &t->dsv);
+    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateDepthStencilView", hr);
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    hr = ID3D11Device_CreateTexture2D(c->dev, &td, NULL, &t->stage);
+    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateTexture2D(staging)", hr);
+    hr = ID3D11Device_GetDeviceRemovedReason(c->dev);
+    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "GetDeviceRemovedReason", hr);
+}
+
+/* One frame: draw into the target, copy it to the staging texture, flush,
+ * poll Map (DO_NOT_WAIT) up to the deadline. Returns with the staging copy
+ * mapped; every other end finishes with the shared codes (rows 7-9). */
+static void
+frame_through(struct gears_chain *c, struct gears_target *t, const struct gears_scene *s, double driver,
+              uint64_t deadline, uint32_t frame, D3D11_MAPPED_SUBRESOURCE *map, HRESULT *removed_out)
+{
+    struct gears_result r;
+    enum otest_poll poll;
+    uint64_t wait_start;
+    HRESULT hr, removed;
+
+    phase(GEARS_PHASE_DRAW);
+    gears_win_draw(c, s, driver, t->rtv, t->dsv, t->w, t->h);
+    ID3D11DeviceContext_CopyResource(c->ctx, (ID3D11Resource *)t->stage, (ID3D11Resource *)t->tex);
+    hr = ID3D11Device_GetDeviceRemovedReason(c->dev);
+    if (FAILED(hr)) fail_dev(GEARS_PHASE_DRAW, "GetDeviceRemovedReason", hr);
+    phase(GEARS_PHASE_FLUSH);
+    g_flushed = 1;
+    ID3D11DeviceContext_Flush(c->ctx);
+    hr = ID3D11Device_GetDeviceRemovedReason(c->dev);
+    if (FAILED(hr)) fail_dev(GEARS_PHASE_FLUSH, "GetDeviceRemovedReason", hr);
+    phase(GEARS_PHASE_WAIT);
+    wait_start = elapsed_ms();
+    for (;;) {
+        memset(map, 0, sizeof *map);
+        hr = ID3D11DeviceContext_Map(c->ctx, (ID3D11Resource *)t->stage, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, map);
+        removed = ID3D11Device_GetDeviceRemovedReason(c->dev);
+        poll = otest_classify_poll((uint32_t)hr, (uint32_t)removed, elapsed_ms(), deadline);
+        if (poll != OTEST_POLL_AGAIN)
+            break;
+        Sleep(1);
+    }
+    g_wait_total += elapsed_ms() - wait_start;
+    if (poll != OTEST_POLL_DONE) {
+        if (SUCCEEDED(hr))
+            ID3D11DeviceContext_Unmap(c->ctx, (ID3D11Resource *)t->stage, 0);
+        /* 20 or 24 (lost, with its reason), 23 no completion, 21 map error */
+        gears_result_init(&r, otest_wait_outcome(poll, (uint32_t)hr, (uint32_t)removed), GEARS_PHASE_WAIT);
+        r.cause = poll == OTEST_POLL_LOST ? otest_lost_cause((uint32_t)hr, (uint32_t)removed) : NULL;
+        r.call = "Map";
+        r.have_hr = 1;
+        r.hr = (uint32_t)hr;
+        r.have_removed = 1;
+        r.removed = (uint32_t)removed;
+        r.have_wait = 1;
+        r.wait_ms = g_wait_total;
+        g_msg[0] = '\0';
+        msg_add("at frame ");
+        msg_add_u32(frame);
+        if (poll == OTEST_POLL_NO_COMPLETION)
+            msg_add(": no Map completion within the wait limit while the device is alive");
+        r.message = g_msg;
+        finish(&r);
+    }
+    *removed_out = removed;
+}
+
+void
+gears_win_target(struct gears_chain *c, struct gears_target *t, UINT w, UINT h)
+{
+    make_target(c, t, w, h);
+}
+
+/* Mode 3: one frame read back into the DIB's pixels (row 53). */
+void
+gears_win_frame_dib(struct gears_chain *c, struct gears_target *t, const struct gears_scene *s, double driver,
+                    uint8_t *dib, size_t cap)
+{
+    static uint32_t frame;
+    D3D11_MAPPED_SUBRESOURCE map;
+    HRESULT removed;
+    size_t n = 0;
+
+    frame_through(c, t, s, driver, elapsed_ms() + GEARS_GDI_FRAME_WAIT_MS, frame++, &map, &removed);
+    if (map.pData != NULL)
+        n = gears_dib_convert((const uint8_t *)map.pData, t->w, t->h, map.RowPitch, dib, cap);
+    ID3D11DeviceContext_Unmap(c->ctx, (ID3D11Resource *)t->stage, 0);
+    if (n == 0)
+        fail(OTEST_READBACK_DIFFERS, GEARS_PHASE_WAIT, map.pData == NULL ? "no-data" : "row-pitch", NULL, 0, S_OK,
+             "the mapping cannot hold the frame");
+}
+
 /* ---------------------------------------------------------------- mode 1's frames */
 
 static struct gears_scene g_scene;
@@ -1058,22 +1203,18 @@ wmain(int argc, wchar_t **wargv)
     struct gears_args a;
     const char *why = NULL;
     struct gears_chain c;
-    ID3D11Texture2D *target = NULL, *depth = NULL, *stage = NULL;
-    ID3D11RenderTargetView *rtv = NULL;
-    ID3D11DepthStencilView *dsv = NULL;
-    D3D11_TEXTURE2D_DESC td;
+    struct gears_target t;
     D3D11_MAPPED_SUBRESOURCE map;
     struct gears_result r;
     struct gears_verdict v, first_bad_verdict;
     struct gears_rec rec;
-    enum otest_poll poll = OTEST_POLL_AGAIN;
     enum gears_judge_status js;
-    uint64_t deadline, wait_total = 0;
+    uint64_t deadline;
     uint32_t floors[GEARS_STEPS] = {0}, have_floor = 0, failed_frames = 0, bad_frame = 0;
     uint32_t period_pairs = 0, period_worst = 0, still_pairs = 0, still_failed = 0;
     int have_bad = 0;
     LARGE_INTEGER freq, t0, t1;
-    HRESULT hr, removed = S_OK;
+    HRESULT removed = S_OK;
 
     g_start = GetTickCount64();
     otest_claim_init(&g_claim);
@@ -1098,8 +1239,8 @@ wmain(int argc, wchar_t **wargv)
         }
         g_argv8[i] = g_argbuf[i];
     }
-    if (gears_parse_args(argc, g_argv8, &a, &why) == 0 && a.mode == GEARS_MODE_WINDOW)
-        gears_run_window(); /* mode 2: window.c, never returns; refused in the agent's conditions */
+    if (gears_parse_args(argc, g_argv8, &a, &why) == 0 && (a.mode == GEARS_MODE_WINDOW || a.mode == GEARS_MODE_GDI))
+        gears_run_window(a.mode); /* modes 2 and 3: window.c, never returns; refused in the agent's conditions */
     if (why != NULL || a.out_index == 0) {
         err(why ? why : "bad arguments");
         err("usage: " AGXW_AGREE_GEARS_IMAGE " --out <new folder> [--frames 9..1000] [--timeout-ms 1000..600000]");
@@ -1121,34 +1262,7 @@ wmain(int argc, wchar_t **wargv)
     memset(&first_bad_verdict, 0, sizeof first_bad_verdict);
     setup_chain(&c, &g_scene);
     atomic_store(&g_have_run, 1);
-
-    memset(&td, 0, sizeof td);
-    td.Width = GEARS_W;
-    td.Height = GEARS_H;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_RENDER_TARGET;
-    hr = ID3D11Device_CreateTexture2D(c.dev, &td, NULL, &target);
-    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateTexture2D(target)", hr);
-    hr = ID3D11Device_CreateRenderTargetView(c.dev, (ID3D11Resource *)target, NULL, &rtv);
-    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateRenderTargetView", hr);
-    td.Format = DXGI_FORMAT_D32_FLOAT;
-    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-    hr = ID3D11Device_CreateTexture2D(c.dev, &td, NULL, &depth);
-    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateTexture2D(depth)", hr);
-    hr = ID3D11Device_CreateDepthStencilView(c.dev, (ID3D11Resource *)depth, NULL, &dsv);
-    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateDepthStencilView", hr);
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    td.Usage = D3D11_USAGE_STAGING;
-    td.BindFlags = 0;
-    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    hr = ID3D11Device_CreateTexture2D(c.dev, &td, NULL, &stage);
-    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "CreateTexture2D(staging)", hr);
-    hr = ID3D11Device_GetDeviceRemovedReason(c.dev);
-    if (FAILED(hr)) fail_dev(GEARS_PHASE_RESOURCES, "GetDeviceRemovedReason", hr);
+    make_target(&c, &t, GEARS_W, GEARS_H);
 
     QueryPerformanceFrequency(&freq);
     deadline = otest_wait_deadline_ms(g_timeout_ms);
@@ -1161,61 +1275,16 @@ wmain(int argc, wchar_t **wargv)
             r.message = "the frames did not all complete within the wait limit while the device is alive";
             finish(&r);
         }
-        /* ---- one frame: draw, copy, flush, poll Map, judge ---- */
+        /* ---- one frame: draw, copy, flush, poll Map ---- */
         QueryPerformanceCounter(&t0);
-        phase(GEARS_PHASE_DRAW);
-        gears_win_draw(&c, &g_scene, gears_driver_angle(k), rtv, dsv, GEARS_W, GEARS_H);
-        ID3D11DeviceContext_CopyResource(c.ctx, (ID3D11Resource *)stage, (ID3D11Resource *)target);
-        hr = ID3D11Device_GetDeviceRemovedReason(c.dev);
-        if (FAILED(hr)) fail_dev(GEARS_PHASE_DRAW, "GetDeviceRemovedReason", hr);
-        phase(GEARS_PHASE_FLUSH);
-        g_flushed = 1;
-        ID3D11DeviceContext_Flush(c.ctx);
-        hr = ID3D11Device_GetDeviceRemovedReason(c.dev);
-        if (FAILED(hr)) fail_dev(GEARS_PHASE_FLUSH, "GetDeviceRemovedReason", hr);
-        phase(GEARS_PHASE_WAIT);
-        {
-            uint64_t wait_start = elapsed_ms();
-            for (;;) {
-                memset(&map, 0, sizeof map);
-                hr = ID3D11DeviceContext_Map(c.ctx, (ID3D11Resource *)stage, 0, D3D11_MAP_READ,
-                                             D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
-                removed = ID3D11Device_GetDeviceRemovedReason(c.dev);
-                poll = otest_classify_poll((uint32_t)hr, (uint32_t)removed, elapsed_ms(), deadline);
-                if (poll != OTEST_POLL_AGAIN)
-                    break;
-                Sleep(1);
-            }
-            wait_total += elapsed_ms() - wait_start;
-        }
-        if (poll != OTEST_POLL_DONE) {
-            if (SUCCEEDED(hr))
-                ID3D11DeviceContext_Unmap(c.ctx, (ID3D11Resource *)stage, 0);
-            /* 20 or 24 (lost, with its reason), 23 no completion, 21 map error */
-            gears_result_init(&r, otest_wait_outcome(poll, (uint32_t)hr, (uint32_t)removed), GEARS_PHASE_WAIT);
-            r.cause = poll == OTEST_POLL_LOST ? otest_lost_cause((uint32_t)hr, (uint32_t)removed) : NULL;
-            r.call = "Map";
-            r.have_hr = 1;
-            r.hr = (uint32_t)hr;
-            r.have_removed = 1;
-            r.removed = (uint32_t)removed;
-            r.have_wait = 1;
-            r.wait_ms = wait_total;
-            g_msg[0] = '\0';
-            msg_add("at frame ");
-            msg_add_u32(k);
-            if (poll == OTEST_POLL_NO_COMPLETION)
-                msg_add(": no Map completion within the wait limit while the device is alive");
-            r.message = g_msg;
-            finish(&r);
-        }
+        frame_through(&c, &t, &g_scene, gears_driver_angle(k), deadline, k, &map, &removed);
         QueryPerformanceCounter(&t1);
 
         /* ---- the judge (gears_core.c), then the frame kept for the cross-frame checks ---- */
         phase(GEARS_PHASE_JUDGE);
         js = gears_judge_frame(&g_scene, k, (const uint8_t *)map.pData, map.RowPitch, &v);
         if (js != GEARS_JUDGED) {
-            ID3D11DeviceContext_Unmap(c.ctx, (ID3D11Resource *)stage, 0);
+            ID3D11DeviceContext_Unmap(c.ctx, (ID3D11Resource *)t.stage, 0);
             gears_result_init(&r, OTEST_READBACK_DIFFERS, GEARS_PHASE_JUDGE);
             r.cause = js == GEARS_NO_DATA ? "no-data" : "row-pitch";
             g_msg[0] = '\0';
@@ -1233,7 +1302,7 @@ wmain(int argc, wchar_t **wargv)
         rec.crc = gears_crc32((const uint8_t *)map.pData, GEARS_W, GEARS_H, map.RowPitch);
         for (uint32_t y = 0; y < GEARS_H; y++)
             memcpy(cur + y * GEARS_ROW_BYTES, (const uint8_t *)map.pData + (size_t)y * map.RowPitch, GEARS_ROW_BYTES);
-        ID3D11DeviceContext_Unmap(c.ctx, (ID3D11Resource *)stage, 0);
+        ID3D11DeviceContext_Unmap(c.ctx, (ID3D11Resource *)t.stage, 0);
         rec.us = (uint32_t)qpc_us(t0, t1, freq);
         rec.fails = v.fails;
         memcpy(rec.count, v.count, sizeof rec.count);
@@ -1281,7 +1350,7 @@ wmain(int argc, wchar_t **wargv)
     r.have_removed = 1;
     r.removed = (uint32_t)removed;
     r.have_wait = 1;
-    r.wait_ms = wait_total;
+    r.wait_ms = g_wait_total;
     r.have_period = 1;
     r.period_pairs = period_pairs;
     r.period_worst = period_worst;
