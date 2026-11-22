@@ -6822,15 +6822,37 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                 }
                 KeMemoryBarrier();
             }
-            execute_status = AgxwExecuteCddPresentWithLocal(
-                Adapter, color_fill ? NULL : record->SourceAllocation,
-                color_fill ? 0u : record->SourceApertureOffset,
-                record->DestinationAllocation,
-                record->DestinationApertureOffset, record->DestinationRects,
-                record->RectCount, &record->SourceRect,
-                &record->DestinationRect, record->Color, color_fill,
-                color_fill ? 0u : record->SourceVirtualAddress,
-                cdd_copy_source, &destination_view);
+            {
+                uint64_t source_local = color_fill ? 0u : record->SourceApertureOffset;
+                uint64_t dest_local = record->DestinationApertureOffset;
+
+                if (AgxwG17LocalPoolReady(Adapter) && context->Device != NULL &&
+                    context->Device->KmdProcess != NULL) {
+                    if (!color_fill && source_local == 0u &&
+                        record->SourceVirtualAddress != 0u) {
+                        (VOID)AgxwMemoryResolveLocalVirtualBase(
+                            Adapter, context->Device->KmdProcess,
+                            record->SourceAllocation,
+                            record->SourceVirtualAddress, &source_local);
+                    }
+                    if (dest_local == 0u &&
+                        record->DestinationVirtualAddress != 0u) {
+                        (VOID)AgxwMemoryResolveLocalVirtualBase(
+                            Adapter, context->Device->KmdProcess,
+                            record->DestinationAllocation,
+                            record->DestinationVirtualAddress, &dest_local);
+                    }
+                }
+                execute_status = AgxwExecuteCddPresentWithLocal(
+                    Adapter, color_fill ? NULL : record->SourceAllocation,
+                    source_local,
+                    record->DestinationAllocation,
+                    dest_local, record->DestinationRects,
+                    record->RectCount, &record->SourceRect,
+                    &record->DestinationRect, record->Color, color_fill,
+                    color_fill ? 0u : record->SourceVirtualAddress,
+                    cdd_copy_source, &destination_view);
+            }
             if (Adapter->G17PrimaryWriteContract)
                 referenced = destination_view.Allocation != NULL;
         }

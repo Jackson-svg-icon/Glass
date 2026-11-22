@@ -156,12 +156,12 @@ int agxw_allocation_plan_restrict_aperture(struct agxw_allocation_plan *plan);
 
 /*
  * Option A (SHARED-SURFACES.md): J813 G17 adapter with the 1 GiB firmware-
- * reserved contiguous local GPU pool (Segment 2). Places shareable GPU-visible
- * allocations (GDI/CDD/DWM surfaces, swapchains) and private non-WB BOs in
- * Local Segment 2 with WC CPU mapping (S8: never WB on local pages); keeps
- * private explicit WRITEBACK BOs in Aperture Segment 1; refuses primaries,
- * direct-scanout, donor and adopt shapes so scanout stays on the primary pool
- * unchanged (S9).
+ * reserved contiguous local GPU pool (Segment 2). Places ALL non-primary
+ * GPU-visible allocations (shareable GDI/CDD/DWM surfaces, swapchains, and
+ * private BOs including WRITEBACK requests) in Local Segment 2 with WC-only
+ * CPU mappings (S8/S11: zero WB/WC alias, zero shadow leases); refuses
+ * primaries, direct-scanout, donor and adopt shapes so scanout stays on the
+ * primary pool unchanged (S9).
  */
 int agxw_allocation_plan_g17_local(struct agxw_allocation_plan *plan);
 

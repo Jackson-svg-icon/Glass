@@ -15263,6 +15263,64 @@ NTSTATUS AgxwExecuteCddPresent(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwMemoryResolveLocalVirtualBase(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle, HANDLE AllocationHandle,
+    uint64_t VirtualAddress, uint64_t *LocalPhysicalAddress)
+{
+    AGXW_ALLOCATION *allocation;
+    uint64_t page_va;
+    uint64_t physical = 0u;
+    uint64_t validated = 0u;
+    uint64_t root_physical = 0u;
+    enum agxw_direct_cache_class cache_class = AGXW_DIRECT_CACHE_UNKNOWN;
+    NTSTATUS status;
+
+    if (LocalPhysicalAddress != NULL)
+        *LocalPhysicalAddress = 0u;
+    if (Adapter == NULL || ProcessHandle == NULL || AllocationHandle == NULL ||
+        VirtualAddress == 0u || LocalPhysicalAddress == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    if (!AgxwG17LocalPoolReady(Adapter))
+        return STATUS_NOT_SUPPORTED;
+    page_va = VirtualAddress & ~(uint64_t)(AGXW_DIRECT_BINDING_PAGE_SIZE - 1u);
+    if (page_va != VirtualAddress)
+        return STATUS_INVALID_ADDRESS;
+
+    AgxwMemoryLock(Adapter);
+    if (Adapter->Stopping || !Adapter->Started || !Adapter->HardwarePrepared) {
+        AgxwMemoryUnlock(Adapter);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL || allocation->Plan.native_local == 0u) {
+        AgxwMemoryUnlock(Adapter);
+        return STATUS_NOT_FOUND;
+    }
+    status = AgxwDirectBindingResolveAllocationLocked(
+        Adapter, ProcessHandle, AllocationHandle, page_va, &physical,
+        &cache_class);
+    if (!NT_SUCCESS(status) &&
+        AgxwProcessPagingRootLocked(Adapter, ProcessHandle, &root_physical)) {
+        status = AgxwMemoryPagingVirtualWalkRootLocked(
+            Adapter, root_physical, page_va, NTASI_AGX_UAT_PERM_R, &physical);
+    }
+    if (NT_SUCCESS(status)) {
+        if (agxw_backing_pool_local_transfer_physical(
+                &Adapter->BackingPoolPartition, physical, 0u,
+                allocation->Plan.allocation_size, &validated) ==
+            AGXW_BACKING_POOL_OK) {
+            *LocalPhysicalAddress = validated;
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_INVALID_ADDRESS;
+        }
+    }
+    AgxwMemoryUnlock(Adapter);
+    return status;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwExecuteCddPresentWithLocal(
     PAGXW_ADAPTER Adapter, HANDLE SourceAllocation,
     uint64_t SourceLocalAddress, HANDLE DestinationAllocation,
@@ -16911,13 +16969,15 @@ static NTSTATUS AgxwCreateAllocationImpl(
     info->MmuSet = plan.supported_segment_set;
     info->SupportedWriteSegmentSet = plan.supported_segment_set;
 
-    /* Stage 5: BuildPagingBuffer now implements TRANSFER (and answers
-     * DISCARD_CONTENT/NOTIFY_RESIDENCY), so VidMm may evict to system memory.
-     * Without this the aperture could never be relieved and the carveout
-     * simply filled and stayed full.  System memory only -- evicting into the
-     * aperture is what we are trying to relieve. */
+    /* Stage 5 / Option A (SHARED-SURFACES.md §2): BuildPagingBuffer implements
+     * TRANSFER/FILL/DISCARD_CONTENT/NOTIFY_RESIDENCY. Aperture-only and G14
+     * dual-segment allocations keep EvictionSegmentSet = Aperture; G17 Option A
+     * Local-Segment-only allocations (SupportedWriteSegmentSet = LOCAL only)
+     * evict directly to system memory (EvictionSegmentSet = 0) so VidMm never
+     * references Aperture Segment 1 outside SupportedWriteSegmentSet. */
     info->EvictionSegmentSet = 0;
-    if (!plan.primary)
+    if (!plan.primary &&
+        !(AgxwG17LocalPoolReady(adapter) && plan.native_local != 0u))
         info->EvictionSegmentSet = 1u << (AGXW_SEGMENT_APERTURE - 1u);
     info->PhysicalAdapterIndex = 0;
     info->FlagsWddm2.Value = 0;
@@ -16942,10 +17002,12 @@ static NTSTATUS AgxwCreateAllocationImpl(
      * this bit VidMm upgrades our aperture-supported allocation to implicit
      * system memory: 0.1.647/648 then received PrimarySegment/Address 0/0,
      * issued no MAP_APERTURE operation, and could never retire a flip.  Keep
-     * ordinary GPUVA render allocations virtual; only the physical scanout
-     * class pays for persistent aperture residency. */
+     * ordinary GPUVA render allocations and Option A Local Segment 2
+     * allocations virtual (AccessedPhysically = 0); only aperture primaries
+     * and legacy 16-resource aperture shadows need persistent aperture mapping. */
     info->FlagsWddm2.AccessedPhysically = plan.primary ||
         (adapter->G17PrimaryWriteContract && allocation->Describable &&
+         !(AgxwG17LocalPoolReady(adapter) && plan.native_local != 0u) &&
          plan.flags == (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_WRITEBACK |
                         (plan.flags & AGXW_ALLOC_PITCH_ALIGN128))) ? 1u : 0u;
     /* Keep large-page mapping enabled when the UMD permits it; the admitted

@@ -5805,6 +5805,12 @@ NTSTATUS AgxwExecuteCddPresent(
     _In_ uint64_t SourceVirtualAddress,
     _In_opt_ const struct agxw_dma_copy_source *CopySource,
     _Inout_ PAGXW_DISPLAY_ALLOCATION_VIEW ProducedView);
+NTSTATUS AgxwMemoryResolveLocalVirtualBase(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE ProcessHandle,
+    _In_ HANDLE AllocationHandle,
+    _In_ uint64_t VirtualAddress,
+    _Out_ uint64_t *LocalPhysicalAddress);
 NTSTATUS AgxwExecuteCddPresentWithLocal(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_opt_ HANDLE SourceAllocation,

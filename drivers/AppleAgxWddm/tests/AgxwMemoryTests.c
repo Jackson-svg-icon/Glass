@@ -661,16 +661,18 @@ static void test_g17_local_placement(void)
               p.native_local == 1u && p.cached == 0u,
           "Option A: bare WC BO placed in G17 local segment");
 
-    /* S8: private explicit WRITEBACK BO MUST remain in Aperture Segment 1 (WB). */
+    /* S8/S11 (Boot 189): private explicit WRITEBACK BO is also placed in Local
+     * Segment 2 with WC-only mapping (cached = 0) so DWM staging/upload BOs
+     * never take fragmented system-page SHADOW_LEASEs that block G17 submits. */
     allocation = make_allocation(
         AGXW_WDDM_LARGE_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE);
     check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
               agxw_allocation_plan_g17_local(&p) == AGXW_MEMORY_OK &&
-              p.preferred_segment == AGXW_SEGMENT_APERTURE &&
-              p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET &&
-              p.native_local == 0u && p.cached == 1u &&
+              p.preferred_segment == AGXW_SEGMENT_LOCAL &&
+              p.supported_segment_set == AGXW_LOCAL_SEGMENT_SET &&
+              p.native_local == 1u && p.cached == 0u &&
               p.sparse_shadow == 1u && p.require_direct_aperture == 0u,
-          "S8: private explicit WB BO stays in Aperture Segment 1");
+          "S8/S11: private explicit WB BO placed in Local Segment 2 (WC)");
 
     /* S9: primaries, direct scanout, donor, adopt MUST be refused by g17_local
      * so they stay on the primary pool / aperture path unchanged. */
