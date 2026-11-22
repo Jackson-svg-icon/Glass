@@ -21,6 +21,13 @@ Two modes of one exe:
   chain, for the step after dwm composes on our driver. Built and desk-checked
   now; never started by us. It refuses to start in the guest agent's
   conditions (below) and shows nothing when it refuses.
+- Mode 3, the GDI window (exactly one argument, `--gdi`): an addition ruled
+  by the coordinator for the route where our GPU is a render-only device
+  beside Microsoft's display driver (C1). Each frame is drawn off-screen as
+  mode 1 draws, read back through the same staging copy, turned into a
+  top-down 32-bit DIB and put into the program's own window with
+  StretchDIBits: no swap chain, no shared resource, no present binding.
+  Started only by the user's own click; refused like mode 2.
 
 It cannot draw at the desk: every check here is on the Mac (host, source,
 build); only a run on the J813 draws.
@@ -375,10 +382,65 @@ judged); anything in mode 2.
     records are complete before an atomic count publishes them; writers read
     only below the count. Check: source.
 
-### G. Only the machine
+### G. Mode 3, the GDI window
+
+52. Mode 3 is started by the guest agent, a sheet or a script. Guard: only
+    the exact command line `--gdi` reaches it (with anything else `--gdi` is
+    an unknown argument of mode 1); mode 2's refusal, the same facts and the
+    same order (the first stage before user32.dll is loaded, the rest before
+    the device and the window); no sheet or script of ours starts it (README).
+    Check: host (the parser; the verdict counts only arguments beyond the
+    mode's own); source (the order in window.c).
+53. A frame is shown wrong because the frame-to-DIB conversion is wrong (the
+    channel order, the row order, the source pitch, alpha). Guard: one pure
+    conversion in the core: RGBA rows at the mapping's pitch to a top-down
+    32-bit BI_RGB DIB (negative height), B G R and a zero fourth byte, rows
+    packed at 4 * width; the 40-byte header built by the core too. Check:
+    host (a 3x2 frame with a padded pitch; the header's fields; a short
+    buffer).
+54. The pacing burns the CPU, bursts after a stall, or stops the window's
+    messages (Windows then shows "not responding"). Guard: one pure pacing
+    rule: a frame is drawn when it is due (60 a second); after a late frame
+    the next one is due a period after now (no catch-up burst); between
+    frames the loop waits for messages with MsgWaitForMultipleObjects, never
+    longer than the time to the next frame; a clock that runs backward counts
+    as due. The driver angle comes from the frame's time. Check: host (on
+    time, early, late, very late, backward, the angle); source (the wait).
+55. The loop ends with a code that means something else. Guard: one mapping
+    for both window modes: the user's Esc or close box is 0; a frame's
+    read-back ending otherwise is the shared wait outcome (20, 21, 23, 24); a
+    failing device call is the shared failure classification with the submit
+    flag (set before the first Flush or Present: 22 before it, 20 or 24
+    after, 50 on a live device); a failed blit on a visible window is 50; no
+    frame for 10 s is 40 (the stall watchdog). Check: host (every end).
+56. A frame's read-back never completes. Guard: each frame's poll (Map with
+    DO_NOT_WAIT, as mode 1) ends 10 s after its Flush: 23; a Map or Flush
+    that never returns is the stall watchdog's 40. Check: host (the
+    deadline); source.
+57. An allocation needs memory our DLL gives only through external memory.
+    Guard: mode 3 makes only private resources: the target, the depth
+    buffer, the staging copy, the vertex and constant buffers, every one with
+    MiscFlags 0 and without a present binding, no primary; under
+    umd/compat/tritonResource.c's rule (tritonResourceNeedsExternalMemory,
+    lines 1831-1845: BIND_PRESENT, MISC_SHARED, the keyed-mutex and
+    GDI-compatible bits 0x100 and 0x200, REMOTE, the restricted bits, or a
+    primary) none of them needs external memory. The pixels reach GDI through
+    our own CPU-side DIB, never a GDI-compatible surface. Check: source (no
+    swap chain, no MiscFlags set, no RESOURCE_MISC name in main.c or the GDI
+    path); machine.
+58. A blit to a minimized window fails and ends the run. Guard: no blit while
+    the window is iconic; a failed blit on a visible window is 55's 50.
+    Check: source.
+59. A message arrives while the process ends. Guard: Esc, the close box and
+    every failure end with TerminateProcess at once; no teardown, no
+    DestroyWindow. Check: source.
+
+### H. Only the machine
 
 50. The DLL's gate admits the program (row 14) and the first run passes.
     Expected only after boot 2's off-screen frame passes and the agreement
     names this image. Check: machine.
 51. Mode 2 in a window on the desktop composed by dwm. Check: machine, started
     by the user's own double-click.
+60. Mode 3 in a window on Microsoft's display driver with our GPU rendering
+    (C1). Check: machine, started by the user's own click.

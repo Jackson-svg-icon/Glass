@@ -152,13 +152,13 @@ else
     fi
 
     # Row 9: the flush flag on the line before the one Flush call.
-    fl=$(at 'g_flushed = 1;' "$m")
-    fc=$(at 'ID3D11DeviceContext_Flush(' "$m")
-    nfl=$(grep -c 'g_flushed = 1;' "$m")
+    fl=$(at 'g_flushed = 1;' "$out/wmain.c")
+    fc=$(at 'ID3D11DeviceContext_Flush(' "$out/wmain.c")
+    nfl=$(grep -c 'g_flushed = 1;' "$out/wmain.c")
     nfc=$(grep -c 'ID3D11DeviceContext_Flush(' "$m")
     if [ -n "$fl" ] && [ -n "$fc" ] && [ "$nfl" -eq 1 ] && [ "$nfc" -eq 1 ] && [ $((fc - fl)) -eq 1 ] &&
        grep -q 'otest_classify_failure(.*g_flushed)' "$out/fail_dev.c" && grep -q 'otest_wait_outcome(' "$m"; then
-        ok 9 "g_flushed = 1 on the line before the one Flush; fail_dev() passes it; the wait ends through otest_wait_outcome()"
+        ok 9 "mode 1: g_flushed = 1 on the line before the one Flush; fail_dev() passes it; the wait ends through otest_wait_outcome()"
     else
         bad 9 "flush flag (line ${fl:-?}, Flush ${fc:-?}, $nfl sets, $nfc Flush calls) or its use"
     fi

@@ -54,11 +54,16 @@
 #define GEARS_VERTEX_FLOATS 6u   /* position xyz, normal xyz */
 #define GEARS_WINDOW_STALL_MS 10000u
 #define GEARS_WINDOW_HOLD_MS 60000u
+#define GEARS_GDI_W 640u          /* mode 3: the off-screen target and the client area */
+#define GEARS_GDI_H 480u
+#define GEARS_GDI_FRAME_WAIT_MS 10000u /* mode 3: one frame's read-back, at most */
+#define GEARS_FRAME_PERIOD_US 16667u   /* the window modes: 60 frames a second */
 
 /* ---- modes and arguments (rows 2, 18) ---- */
 enum gears_mode {
     GEARS_MODE_OFFSCREEN = 1, /* --out <folder> [--frames n] [--timeout-ms n] */
-    GEARS_MODE_WINDOW = 2     /* no argument at all: a double-click */
+    GEARS_MODE_WINDOW = 2,    /* no argument at all: a double-click; a swap chain */
+    GEARS_MODE_GDI = 3        /* exactly "--gdi": read back, shown with GDI (C1) */
 };
 
 struct gears_args {
@@ -69,9 +74,16 @@ struct gears_args {
     uint32_t frames;     /* GEARS_FRAMES_DEFAULT unless given */
 };
 
-/* 0 when good. argc == 1 is mode 2; anything else is parsed as mode 1. On an
- * error *why is a constant reason and a->out/out_index are still set when
- * --out itself was good. */
+/* Which window mode each start gives: the coordinator's choice, to be made
+ * with the user's answer on route C1. A flip is these two lines (empty: mode
+ * 3; the flag "--swapchain"); the flag always gives the other window mode. */
+#define GEARS_EMPTY_MODE GEARS_MODE_WINDOW /* an empty command line: a double-click */
+#define GEARS_WINDOW_FLAG "--gdi"          /* the one argument that gives the other window mode */
+#define GEARS_FLAG_MODE (GEARS_EMPTY_MODE == GEARS_MODE_WINDOW ? GEARS_MODE_GDI : GEARS_MODE_WINDOW)
+
+/* 0 when good. An empty command line is GEARS_EMPTY_MODE; exactly
+ * GEARS_WINDOW_FLAG is GEARS_FLAG_MODE; anything else is parsed as mode 1. On an error *why is a constant reason and
+ * a->out/out_index are still set when --out itself was good. */
 int gears_parse_args(int argc, char *const argv[], struct gears_args *a, const char **why);
 
 /* ---- phases (in run order) ---- */
@@ -92,17 +104,18 @@ enum gears_phase {
     GEARS_PHASE_JUDGE,
     GEARS_PHASE_IMAGE,
     GEARS_PHASE_RESULT,
-    GEARS_PHASE_WINDOW_CHECK, /* mode 2 only, never in a result file */
+    GEARS_PHASE_WINDOW_CHECK, /* modes 2 and 3 only, never in a result file */
     GEARS_PHASE_WINDOW,
     GEARS_PHASE_PRESENT,
+    GEARS_PHASE_BLIT,
     GEARS_PHASE_COUNT
 };
 
 const char *gears_phase_name(int phase); /* "unknown" outside the list */
 
-/* ---- mode 2's refusal (row 18) ---- */
+/* ---- the window modes' refusal (rows 18, 52) ---- */
 struct gears_window_facts {
-    int argc;
+    int extra_args;      /* arguments beyond the mode's own (none for mode 2, "--gdi" for mode 3) */
     int session_known;
     uint32_t session;
     int console_window;  /* GetConsoleWindow() != NULL */
@@ -116,7 +129,7 @@ struct gears_window_facts {
     char desktop[64];    /* the thread's desktop name */
 };
 
-/* NULL: mode 2 may start. Otherwise a constant reason, the first that holds:
+/* NULL: the window mode may start. Otherwise a constant reason, the first that holds:
  * "arguments", "session-unknown", "session-0", "no-console-window",
  * "stdin-redirected", "stdout-redirected", "stderr-redirected",
  * "window-station-unknown", "window-station-not-winsta0",
@@ -369,5 +382,37 @@ size_t gears_format(const struct gears_result *r, char *buf, size_t cap);
 extern const char gears_result_name[];    /* "result.txt" */
 extern const char gears_last_image_name[]; /* "last-frame.bmp" */
 extern const char gears_bad_image_name[];  /* "first-bad-frame.bmp" */
+
+/* ---- mode 3: the frame as a DIB, the pacing (rows 53, 54) ---- */
+/* The 40-byte BITMAPINFOHEADER of a top-down 32-bit BI_RGB DIB (negative
+ * height). 0 when cap is short or a size is 0; else 40. */
+size_t gears_dib_header(uint32_t w, uint32_t h, uint8_t *out, size_t cap);
+/* RGBA rows at pitch into the DIB's pixels: B, G, R, 0; rows packed at 4 * w,
+ * top row first. Returns the bytes written; 0 when cap is short or the pitch
+ * is below 4 * w. */
+size_t gears_dib_convert(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t pitch, uint8_t *out, size_t cap);
+/* How long to wait (microseconds) before the next frame; 0: draw now. When
+ * it returns 0, *next_due_us becomes the due time of the frame after: a
+ * period after the old due time, or a period after now when the frame is
+ * late by a period or more (no catch-up burst). A clock behind the due time
+ * by more than a period counts as due. */
+uint64_t gears_pace(uint64_t now_us, uint64_t *next_due_us, uint32_t period_us);
+/* The window modes' driver angle t microseconds after their start: one
+ * pitch of B (20 degrees) every 0.4 s. */
+double gears_window_driver(uint64_t t_us);
+
+/* ---- how a window loop ends (rows 20, 55) ---- */
+enum gears_window_end {
+    GEARS_END_QUIT,        /* Esc or the close box: 0 */
+    GEARS_END_POLL,        /* a frame's read-back ended otherwise: the shared wait outcome */
+    GEARS_END_DEVICE_CALL, /* a device call failed: the shared failure classification */
+    GEARS_END_BLIT,        /* the GDI blit failed on a visible window: 50 */
+    GEARS_END_STALL        /* no frame for GEARS_WINDOW_STALL_MS: 40 */
+};
+/* hr and removed: the call's HRESULT and GetDeviceRemovedReason after it;
+ * submitted: a Flush or Present has been issued; poll: the read-back's end
+ * (GEARS_END_POLL only). */
+enum otest_outcome gears_window_outcome(enum gears_window_end end, uint32_t hr, uint32_t removed, int submitted,
+                                        enum otest_poll poll);
 
 #endif /* GEARS_CORE_H */

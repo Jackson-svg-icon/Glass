@@ -190,9 +190,9 @@ gears_phase_name(int phase)
 /* ------------------------------------------------------------ mode 2's refusal */
 
 const char *
-gears_window_refusal(const struct gears_window_facts *f)
+gears_window_refusal_first(const struct gears_window_facts *f)
 {
-    if (f == NULL || f->argc != 1)
+    if (f == NULL || f->extra_args != 0)
         return "arguments";
     if (!f->session_known)
         return "session-unknown";
@@ -206,6 +206,16 @@ gears_window_refusal(const struct gears_window_facts *f)
         return "stdout-redirected";
     if (!f->stderr_console)
         return "stderr-redirected";
+    return NULL;
+}
+
+const char *
+gears_window_refusal(const struct gears_window_facts *f)
+{
+    const char *first = gears_window_refusal_first(f);
+
+    if (first != NULL)
+        return first;
     if (!f->station_known || memchr(f->station, '\0', sizeof f->station) == NULL)
         return "window-station-unknown";
     if (!ieq(f->station, "WinSta0"))
@@ -218,8 +228,6 @@ gears_window_refusal(const struct gears_window_facts *f)
         return "desktop-not-default";
     return NULL;
 }
-
-const char *gears_window_refusal_first(const struct gears_window_facts *f) { (void)f; return "stub"; }
 
 /* ------------------------------------------------------------ math (no math.h) */
 
@@ -1940,3 +1948,12 @@ gears_format(const struct gears_result *r, char *buf, size_t cap)
         n = format_once(r, buf, cap, 0); /* without the frame lines */
     return n;
 }
+
+size_t gears_dib_header(uint32_t w, uint32_t h, uint8_t *out, size_t cap) { (void)w; (void)h; (void)out; (void)cap; return 0; }
+size_t gears_dib_convert(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t pitch, uint8_t *out, size_t cap)
+{ (void)rgba; (void)w; (void)h; (void)pitch; (void)out; (void)cap; return 0; }
+uint64_t gears_pace(uint64_t now_us, uint64_t *next_due_us, uint32_t period_us) { (void)now_us; (void)next_due_us; (void)period_us; return 0; }
+double gears_window_driver(uint64_t t_us) { (void)t_us; return 0; }
+enum otest_outcome gears_window_outcome(enum gears_window_end end, uint32_t hr, uint32_t removed, int submitted,
+                                        enum otest_poll poll)
+{ (void)end; (void)hr; (void)removed; (void)submitted; (void)poll; return OTEST_CRASH; }

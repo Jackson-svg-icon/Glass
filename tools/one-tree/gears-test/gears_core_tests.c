@@ -50,8 +50,12 @@ rows2_18_args(void)
 
     {
         const char *v[] = {"aurora-gears-test.exe"};
-        check(parse(v, 1, &a, &why) == 0 && a.mode == GEARS_MODE_WINDOW && why == NULL, 18,
-              "no argument at all: mode 2");
+        check(parse(v, 1, &a, &why) == 0 && a.mode == GEARS_EMPTY_MODE && why == NULL, 18,
+              "no argument at all: the empty command line's window mode");
+        check((GEARS_EMPTY_MODE == GEARS_MODE_WINDOW || GEARS_EMPTY_MODE == GEARS_MODE_GDI) &&
+                  (GEARS_FLAG_MODE == GEARS_MODE_WINDOW || GEARS_FLAG_MODE == GEARS_MODE_GDI) &&
+                  GEARS_EMPTY_MODE != GEARS_FLAG_MODE,
+              18, "the two starts give the two window modes, one each");
     }
     {
         const char *v[] = {"x.exe", "--out", "C:\\r\\run1"};
@@ -125,7 +129,7 @@ rows2_18_args(void)
     {
         const char *v[] = {"x.exe", "--out", "o", "--window"};
         check(parse(v, 4, &a, &why) != 0 && a.out_index == 2 && a.mode == GEARS_MODE_OFFSCREEN, 18,
-              "no flag reaches mode 2: --window is an unknown argument");
+              "--window is an unknown argument");
     }
     {
         const char *v[] = {"x.exe", "--out", "o", "--frames", "20", "--timeout-ms", "5000", "x"};
@@ -136,8 +140,34 @@ rows2_18_args(void)
         check(parse(v, 3, &a, &why) != 0 && a.out_index == 0, 2, "option names are exact (--OUT unknown)");
     }
     {
-        check(gears_parse_args(0, NULL, &a, &why) != 0 && why != NULL && a.mode != GEARS_MODE_WINDOW, 18,
-              "argc 0 (no image name) is not mode 2");
+        check(gears_parse_args(0, NULL, &a, &why) != 0 && why != NULL && a.mode == GEARS_MODE_OFFSCREEN, 18,
+              "argc 0 (no image name) is no window mode");
+    }
+    /* row 52: the other window mode is exactly the one flag */
+    {
+        const char *v[] = {"x.exe", GEARS_WINDOW_FLAG};
+        check(parse(v, 2, &a, &why) == 0 && a.mode == GEARS_FLAG_MODE && why == NULL, 52,
+              "exactly the flag: the flag's window mode");
+        check(streq(GEARS_WINDOW_FLAG, "--gdi") && GEARS_EMPTY_MODE == GEARS_MODE_WINDOW &&
+                  GEARS_FLAG_MODE == GEARS_MODE_GDI,
+              52, "the mapping in force: empty is mode 2 (swap chain), --gdi is mode 3 (GDI)");
+    }
+    {
+        const char *v[] = {"x.exe", GEARS_WINDOW_FLAG, "--out", "o"};
+        check(parse(v, 4, &a, &why) != 0 && a.mode == GEARS_MODE_OFFSCREEN && a.out_index == 3, 52,
+              "the flag with anything else is mode 1's unknown argument");
+    }
+    {
+        const char *v[] = {"x.exe", "--out", "o", GEARS_WINDOW_FLAG};
+        check(parse(v, 4, &a, &why) != 0 && a.mode == GEARS_MODE_OFFSCREEN, 52, "the flag after --out: refused");
+    }
+    {
+        const char *v[] = {"x.exe", "--GDI"};
+        check(parse(v, 2, &a, &why) != 0 && a.mode == GEARS_MODE_OFFSCREEN, 52, "--GDI is no flag (exact names)");
+    }
+    {
+        const char *v[] = {"x.exe", GEARS_WINDOW_FLAG, GEARS_WINDOW_FLAG};
+        check(parse(v, 3, &a, &why) != 0 && a.mode == GEARS_MODE_OFFSCREEN, 52, "the flag twice: refused");
     }
 }
 
@@ -148,7 +178,8 @@ row43_phases(void)
 {
     static const char *const want[GEARS_PHASE_COUNT] = {
         "args", "output", "image-name", "environment", "load", "shaders", "adapter", "create-device", "identity",
-        "resources", "draw", "flush", "wait", "judge", "image", "result", "window-check", "window", "present"};
+        "resources", "draw", "flush", "wait", "judge", "image", "result", "window-check", "window", "present",
+        "blit"};
 
     for (int p = 0; p < GEARS_PHASE_COUNT; p++) {
         char what[64];
@@ -169,7 +200,6 @@ static void
 good_facts(struct gears_window_facts *f)
 {
     memset(f, 0, sizeof *f);
-    f->argc = 1;
     f->session_known = 1;
     f->session = 1;
     f->console_window = 1;
@@ -203,7 +233,7 @@ row18_window_refusal(void)
     for (size_t i = 0; i < sizeof reasons / sizeof reasons[0]; i++) {
         good_facts(&f);
         switch (i) {
-        case 0: f.argc = 2; break;
+        case 0: f.extra_args = 1; break;
         case 1: f.session_known = 0; break;
         case 2: f.session = 0; break;
         case 3: f.console_window = 0; break;
@@ -233,8 +263,8 @@ row18_window_refusal(void)
     strcpy(f.desktop, "Default2");
     check(streq(gears_window_refusal(&f), "desktop-not-default"), 18, "Default is matched whole");
     good_facts(&f);
-    f.argc = 0;
-    check(streq(gears_window_refusal(&f), "arguments"), 18, "argc 0 is refused too");
+    f.extra_args = -1;
+    check(streq(gears_window_refusal(&f), "arguments"), 18, "a negative argument count is refused too");
     /* the first stage, before user32.dll is loaded */
     good_facts(&f);
     f.station_known = 0;
@@ -244,7 +274,7 @@ row18_window_refusal(void)
         good_facts(&f);
         f.station_known = 0;
         switch (i) {
-        case 0: f.argc = 2; break;
+        case 0: f.extra_args = 1; break;
         case 1: f.session_known = 0; break;
         case 2: f.session = 0; break;
         case 3: f.console_window = 0; break;
@@ -1841,6 +1871,92 @@ rows43_46_result(void)
     }
 }
 
+/* ------------------------------------------------------------ rows 53-55: mode 3 */
+
+static void
+rows53_55_gdi(void)
+{
+    /* row 53: the DIB */
+    {
+        uint8_t hdr[48];
+        memset(hdr, 0xcc, sizeof hdr);
+        size_t n = gears_dib_header(640, 480, hdr, sizeof hdr);
+        check(n == 40 && rd32(hdr, 0) == 40 && rd32(hdr, 4) == 640 && (int32_t)rd32(hdr, 8) == -480 &&
+                  (hdr[12] | hdr[13] << 8) == 1 && (hdr[14] | hdr[15] << 8) == 32 && rd32(hdr, 16) == 0 &&
+                  rd32(hdr, 20) == 640u * 480u * 4u && rd32(hdr, 24) == 0 && rd32(hdr, 28) == 0 &&
+                  rd32(hdr, 32) == 0 && rd32(hdr, 36) == 0 && hdr[40] == 0xcc,
+              53, "header: 40 bytes, 640 x -480 (top-down), 1 plane, 32 bits, BI_RGB, its image size; nothing past it");
+        check(gears_dib_header(640, 480, hdr, 39) == 0 && gears_dib_header(0, 480, hdr, 48) == 0 &&
+                  gears_dib_header(640, 0, hdr, 48) == 0,
+              53, "header: a short buffer or a zero size gives 0");
+        const uint8_t img[2][16] = {{10, 20, 30, 40, 11, 21, 31, 41, 12, 22, 32, 42, 0xEE, 0xEE, 0xEE, 0xEE},
+                                    {50, 60, 70, 80, 51, 61, 71, 81, 52, 62, 72, 82, 0xEE, 0xEE, 0xEE, 0xEE}};
+        const uint8_t want[24] = {30, 20, 10, 0, 31, 21, 11, 0, 32, 22, 12, 0,
+                                  70, 60, 50, 0, 71, 61, 51, 0, 72, 62, 52, 0};
+        uint8_t out[32];
+        memset(out, 0xcc, sizeof out);
+        n = gears_dib_convert(&img[0][0], 3, 2, 16, out, sizeof out);
+        check(n == 24 && memcmp(out, want, 24) == 0 && out[24] == 0xcc, 53,
+              "pixels: top row first, B G R 0, the source pitch skipped, nothing past the end");
+        check(gears_dib_convert(&img[0][0], 3, 2, 16, out, 23) == 0 && gears_dib_convert(&img[0][0], 3, 2, 8, out, 32) == 0,
+              53, "pixels: a short buffer or a pitch below 4 * w gives 0");
+    }
+    /* row 54: the pacing */
+    {
+        const uint32_t P = GEARS_FRAME_PERIOD_US;
+        uint64_t due = 1000000;
+        check(gears_pace(1000000 - 5000, &due, P) == 5000 && due == 1000000, 54, "early: wait the rest, the due time kept");
+        check(gears_pace(1000000, &due, P) == 0 && due == 1000000 + P, 54, "on time: draw; the next is a period on");
+        due = 1000000;
+        check(gears_pace(1000000 + P / 2, &due, P) == 0 && due == 1000000 + P, 54,
+              "a little late: draw; the next stays on the grid");
+        due = 1000000;
+        check(gears_pace(1000000 + 5 * P, &due, P) == 0 && due == 1000000 + 6 * P, 54,
+              "late by five periods: draw once; the next a period after now (no burst)");
+        due = 1000000;
+        check(gears_pace(1000000 - 3 * (uint64_t)P, &due, P) == 0 && due == 1000000 - 3 * (uint64_t)P + P, 54,
+              "a clock behind by more than a period counts as due; the grid restarts from now");
+        due = 1000000;
+        check(gears_pace(1000000 - P, &due, P) == P && due == 1000000, 54, "exactly a period early: wait a period");
+        int burst = 0;
+        due = 0;
+        for (uint64_t now = 0; now < 1000000; now += 1000) /* a loop polled every millisecond for 1 s */
+            if (gears_pace(now, &due, P) == 0)
+                burst++;
+        check(burst >= 59 && burst <= 61, 54, "polled every millisecond for a second: 60 frames, give or take one");
+        check(fabs(gears_window_driver(400000) - 2 * GEARS_PI / 18) < 1e-12 && gears_window_driver(0) == 0, 54,
+              "the window angle: one pitch of B every 0.4 s");
+    }
+    /* row 55: how a window loop ends */
+    {
+        const uint32_t LOST = 0x887A0005u, HUNG = 0x887A0006u, INVALID = 0x80070057u, STILL = 0x887A000Au;
+        check(gears_window_outcome(GEARS_END_QUIT, 0, 0, 1, OTEST_POLL_DONE) == OTEST_PASS, 55, "Esc or close: 0");
+        check(gears_window_outcome(GEARS_END_STALL, 0, 0, 1, OTEST_POLL_DONE) == OTEST_TIMEOUT, 55, "a stall: 40");
+        check(gears_window_outcome(GEARS_END_BLIT, 0, 0, 1, OTEST_POLL_DONE) == OTEST_SETUP_ERROR, 55, "a failed blit: 50");
+        check(gears_window_outcome(GEARS_END_POLL, LOST, LOST, 1, OTEST_POLL_LOST) == OTEST_SUBMIT_REFUSED, 55,
+              "read-back: removed after the Flush: 20");
+        check(gears_window_outcome(GEARS_END_POLL, STILL, 0, 1, OTEST_POLL_NO_COMPLETION) == OTEST_NO_COMPLETION, 55,
+              "read-back: still drawing at the frame's deadline: 23");
+        check(gears_window_outcome(GEARS_END_POLL, INVALID, 0, 1, OTEST_POLL_MAP_ERROR) == OTEST_MAP_ERROR, 55,
+              "read-back: another Map error: 21");
+        check(gears_window_outcome(GEARS_END_POLL, 0x887A0001u, 0x80004005u, 1, OTEST_POLL_LOST) ==
+                  OTEST_DEVICE_LOST_OTHER,
+              55, "read-back: lost for another reason: 24");
+        check(gears_window_outcome(GEARS_END_DEVICE_CALL, HUNG, HUNG, 0, OTEST_POLL_DONE) ==
+                  OTEST_DEVICE_LOST_BEFORE_SUBMIT,
+              55, "a device call lost before the first submit: 22");
+        check(gears_window_outcome(GEARS_END_DEVICE_CALL, HUNG, HUNG, 1, OTEST_POLL_DONE) == OTEST_SUBMIT_REFUSED, 55,
+              "a device call lost after a submit (Present, Flush): 20");
+        check(gears_window_outcome(GEARS_END_DEVICE_CALL, INVALID, 0, 1, OTEST_POLL_DONE) == OTEST_SETUP_ERROR, 55,
+              "a device call failing on a live device: 50");
+        check(gears_window_outcome((enum gears_window_end)99, 0, 0, 1, OTEST_POLL_DONE) == OTEST_CRASH, 55,
+              "an end outside the list: 60, never 0");
+        check(gears_window_outcome(GEARS_END_POLL, 0, 0, 1, OTEST_POLL_DONE) == OTEST_CRASH &&
+                  gears_window_outcome(GEARS_END_POLL, STILL, 0, 1, OTEST_POLL_AGAIN) == OTEST_CRASH,
+              55, "a read-back that did not end is no end: 60, never 0");
+    }
+}
+
 /* ------------------------------------------------------------ main */
 
 int
@@ -1855,6 +1971,7 @@ main(int argc, char **argv)
     rows33_42_judge();
     rows47_48_crc_bmp();
     rows43_46_result();
+    rows53_55_gdi();
     printf("gears core: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }
