@@ -5988,6 +5988,9 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_A_DETAIL_REVOKED 27u
 /* A13: a twin built from VidMm's page got some of its entries invalid. */
 #define AGXW_RULE_A_DETAIL_REBUILD 28u
+/* Boot 2 (M3, case A): a valid entry of a walked process (one with an
+ * accepted G17 submit) was removed or replaced; no later submit of it runs. */
+#define AGXW_RULE_A_DETAIL_WALKED_CHANGE 39u
 /* Part 3: an aperture VIRTUAL_TRANSFER or VIRTUAL_FILL left its pages alone
  * (the revoked mark, a range under revocation). */
 #define AGXW_RULE_C_DETAIL_VIRTUAL_LEFT 29u

@@ -3645,6 +3645,11 @@ static ULONG AgxwRevokeFramesLocked(
             continue;
         if (marked_count < RTL_NUMBER_OF(marked))
             marked[marked_count++] = shadow->OwnerProcess;
+        /* Boot 2 (M3, case A): the revoke's own mark refuses the walked
+         * process's submits; it is counted as a walked change. */
+        if (AgxwUsesG17Backend(Adapter) && shadow->OwnerProcess != NULL &&
+            AgxwG17RenderProcessWalkedLocked(Adapter, shadow->OwnerProcess))
+            AgxwPagingWalkedChangeLocked(Adapter, shadow->OwnerProcess, AGXW_WALKED_CHANGE_REVOKE);
         AgxwG17RenderNoteDroppedLocked(
             Adapter, shadow->OwnerProcess,
             agxw_g17_ddi_drop_where(
@@ -3714,15 +3719,30 @@ static ULONG AgxwRevokeApertureRangeLocked(
  * after the GPU off); counted (PagingChangeFlushes). It does not replace the
  * fallback (case A): its delivery to the GPU is not established. Other
  * backends rely on FLUSH_TLB as before. DeviceLock held. */
+/* Boot 2 (M3, case A): a valid entry of walked Process changed (Kind,
+ * AGXW_WALKED_CHANGE_*): counted, and the process's walked mark set, so each
+ * submit the mark refuses is counted (AgxwProcessDroppedUpdatesLocked).
+ * DeviceLock held. */
+static VOID AgxwPagingWalkedChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind)
+{
+    PAGXW_PROCESS process;
+
+    for (process = Adapter->ProcessList; process != NULL; process = process->Next) {
+        if ((HANDLE)process == Process) {
+            process->WalkedChangeMarked = TRUE;
+            break;
+        }
+    }
+    (VOID)InterlockedIncrement(&Adapter->PagingWalkedChanges);
+    if (Kind < RTL_NUMBER_OF(Adapter->PagingWalkedChangeKind))
+        (VOID)InterlockedIncrement(&Adapter->PagingWalkedChangeKind[Kind]);
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
+}
+
 static VOID AgxwPagingChangeEndLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind, ULONG Changed, UINT Operation,
     UINT Level, uint64_t Va)
 {
-    AGXW_UNUSED(Process);
-    AGXW_UNUSED(Kind);
-    AGXW_UNUSED(Operation);
-    AGXW_UNUSED(Level);
-    AGXW_UNUSED(Va);
     if (Changed == 0u || !AgxwUsesG17Backend(Adapter))
         return;
     KeMemoryBarrier();
@@ -3730,6 +3750,23 @@ static VOID AgxwPagingChangeEndLocked(
         AgxwG17RenderNoteFlushTlb(Adapter);
     (VOID)InterlockedIncrement(&Adapter->PagingChangeFlushes);
     (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
+    /* Boot 2 (M3, case A; the coordinator's ruling): the invalidate's
+     * delivery to the GPU is not established, so a walked process whose valid
+     * entry changed never runs again: marked (rule A detail 39; its submits
+     * are refused, G17Render.c's mark check), counted and journalled; the
+     * fence worker retires its walked slot. */
+    if (Process == NULL || !AgxwG17RenderProcessWalkedLocked(Adapter, Process))
+        return;
+    AgxwPagingWalkedChangeLocked(Adapter, Process, Kind);
+    AgxwG17RenderNoteDroppedLocked(
+        Adapter, Process,
+        agxw_g17_ddi_drop_where(
+            (uint32_t)Operation, Level, 0u, AGXW_RULE_A_DETAIL_WALKED_CHANGE,
+            (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
+                Adapter, Process, Va, AGXW_RULE_A_DETAIL_WALKED_CHANGE, (ULONG)Operation, Level,
+                Kind)),
+        STATUS_SUCCESS, agxw_g17_ddi_drop_detail(Va, Changed, 0u, 0, 0, 0),
+        InterlockedIncrement(&Adapter->PagingDroppedUpdates));
 }
 
 /* Boot 2 (M3, case B): Process (or, with AnyProcess, any process) is walked
