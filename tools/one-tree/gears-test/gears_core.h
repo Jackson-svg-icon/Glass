@@ -122,6 +122,11 @@ struct gears_window_facts {
  * "window-station-unknown", "window-station-not-winsta0",
  * "window-station-invisible", "desktop-unknown", "desktop-not-default". */
 const char *gears_window_refusal(const struct gears_window_facts *f);
+/* The first seven reasons only, from facts that need no user32.dll
+ * (arguments, session, console window, standard handles): window.c asks this
+ * before it loads user32.dll, so the guest agent's start is refused without
+ * it. */
+const char *gears_window_refusal_first(const struct gears_window_facts *f);
 
 /* ---- math (row 32) ---- */
 #define GEARS_PI 3.14159265358979323846

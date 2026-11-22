@@ -235,6 +235,27 @@ row18_window_refusal(void)
     good_facts(&f);
     f.argc = 0;
     check(streq(gears_window_refusal(&f), "arguments"), 18, "argc 0 is refused too");
+    /* the first stage, before user32.dll is loaded */
+    good_facts(&f);
+    f.station_known = 0;
+    f.desktop_known = 0;
+    check(gears_window_refusal_first(&f) == NULL, 18, "first stage: good kernel32 facts go on without the user32 ones");
+    for (size_t i = 0; i < 7; i++) {
+        good_facts(&f);
+        f.station_known = 0;
+        switch (i) {
+        case 0: f.argc = 2; break;
+        case 1: f.session_known = 0; break;
+        case 2: f.session = 0; break;
+        case 3: f.console_window = 0; break;
+        case 4: f.stdin_console = 0; break;
+        case 5: f.stdout_console = 0; break;
+        case 6: f.stderr_console = 0; break;
+        }
+        char what[96];
+        snprintf(what, sizeof what, "first stage refuses: %s", reasons[i].reason);
+        check(streq(gears_window_refusal_first(&f), reasons[i].reason), 18, what);
+    }
 }
 
 /* ------------------------------------------------------------ row 32: the core's own math */

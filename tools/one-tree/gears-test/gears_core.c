@@ -219,6 +219,8 @@ gears_window_refusal(const struct gears_window_facts *f)
     return NULL;
 }
 
+const char *gears_window_refusal_first(const struct gears_window_facts *f) { (void)f; return "stub"; }
+
 /* ------------------------------------------------------------ math (no math.h) */
 
 static uint64_t
