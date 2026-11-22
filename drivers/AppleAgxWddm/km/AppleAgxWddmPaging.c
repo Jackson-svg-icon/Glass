@@ -2196,11 +2196,14 @@ static VOID AgxwReclaimedTwinUnnameLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABL
         ULONG entry;
 
         /* The coordinator's ruling on merge 9: the summary is used only for
-         * a twin known to be a leaf (level 0 with a leaf unit), where every
-         * store that can name a twin frame records it. Any other twin (a
-         * directory, a root, a level never recorded or mixed) is scanned
-         * whole: a pointer the device-VM mapper or COPY wrote there may be
-         * missing from it, and a reclaim is rare. */
+         * a twin known to be a leaf (level 0 with a leaf unit). Any other twin
+         * (a directory, a root, a level never recorded or mixed) is scanned
+         * whole, 2,048 words, a belt against a store nobody recorded; a
+         * reclaim is rare. The device-VM mapper's unrecorded stores, leaves
+         * and table pointers alike (it writes the first 32 MiB leaf twin
+         * too), cannot hide a name: its pages come from an allocator that
+         * never frees, and no reserve twin sits inside them (frame
+         * disjointness). */
         if (!shadow->InUse || shadow == Reclaimed || shadow->HardwareCpuAddress == NULL ||
             (shadow->LeafSummaryValid && shadow->TableLevel == 0u &&
              (shadow->TableUnit == 1u || shadow->TableUnit == 2u) &&
@@ -3706,7 +3709,8 @@ static BOOLEAN AgxwFramesContain(
  * recorded frame summary (LeafFrameBloom, kept when its entries are written)
  * shares no bit with the range is skipped; any other live twin is scanned,
  * 2,048 entries, so the work is bounded by the twins in use. A table pointer
- * names a twin, never an aperture page, and is never matched. The process of
+ * names a table page, never an aperture page, and is never matched: a twin,
+ * or a page the G17 device-VM mapper allocated itself. The process of
  * every twin that lost a leaf is marked, as with a dropped update (its VA
  * space has a hole VidMm does not know about), and the leaves are counted. */
 /* Part 4: the adapter is dead until reboot (the GPU off confirmed). */
