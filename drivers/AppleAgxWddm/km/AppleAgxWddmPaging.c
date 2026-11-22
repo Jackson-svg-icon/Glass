@@ -1454,6 +1454,9 @@ static VOID AgxwApertureFramesMarkLocked(
  * share the scratch, both run under DeviceLock. */
 #define AGXW_TWIN_BUILD_OWNER_PARTS (UINT64_C(0xf) << 52)
 #define AGXW_TWIN_BUILD_OWNER_CONFLICT (UINT64_C(1) << 56)
+/* Boot 2 (C2): at levels 1-2, a frame that is an unowned twin, refused as a
+ * table frame under a process's directory (counted when an entry names it). */
+#define AGXW_TWIN_BUILD_UNOWNED (UINT64_C(1) << 52)
 /* An allocationless entry's owner key: its MAP generation, tagged. */
 #define AGXW_TWIN_OWNER_KEY_ALLOCATIONLESS (UINT64_C(1) << 63)
 
@@ -1627,8 +1630,11 @@ static const volatile LONG64 *AgxwLeafTwinAuthorityLocked(
  *     the non-G17 adapter, the local memory segment (the segment rule A does
  *     not cover, which the UPDATE path resolves there).
  *   - A table pointer (levels 1-2) is kept when it names a live twin the
- *     TABLE resolution gives this process: its own or one of no process, and
- *     not another process's root.
+ *     TABLE resolution gives this process: for a process, its own twin only
+ *     (boot 2, C2: a user process's tree holds only that process's own
+ *     twins; an unowned twin is refused and counted,
+ *     PagingUnownedTwinRefused); for the paging process (no process), its
+ *     own or one of no process; never another process's root.
  * Everything else is written invalid and counted; the caller marks the
  * process at the commit. VidMm's revoked or freed pages, another process's
  * tables and stale entries of a recycled page therefore never enter a twin.
@@ -1685,15 +1691,25 @@ static ULONG AgxwTwinEntriesResolveLocked(
                 LONG at;
 
                 if (!shadow->InUse || shadow->HardwarePhysicalAddress.QuadPart <= 0 ||
-                    (OwnerProcess != NULL && shadow->OwnerProcess != NULL &&
-                     shadow->OwnerProcess != OwnerProcess) ||
                     (shadow->RootOwner != NULL && shadow->RootOwner != OwnerProcess))
                     continue;
                 at = AgxwTwinBuildFrameIndex(
                     frames, count,
                     (uint64_t)shadow->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS);
-                if (at >= 0)
-                    frames[at] |= AGXW_TWIN_BUILD_ALL_PARTS;
+                if (at < 0)
+                    continue;
+                /* Boot 2 (C2; the coordinator's ruling): under a process's
+                 * directory only that process's own twins are table frames.
+                 * An unowned twin is refused (and marked here to be counted)
+                 * as another process's twin always was, so no NULL-process
+                 * UPDATE or unowned-twin-skipping UNMAP reaches a walked
+                 * tree. The paging process keeps its own or unowned. */
+                if (OwnerProcess != NULL && shadow->OwnerProcess != OwnerProcess) {
+                    if (shadow->OwnerProcess == NULL)
+                        frames[at] |= AGXW_TWIN_BUILD_UNOWNED;
+                    continue;
+                }
+                frames[at] |= AGXW_TWIN_BUILD_ALL_PARTS;
             }
         }
     }
@@ -1727,6 +1743,10 @@ static ULONG AgxwTwinEntriesResolveLocked(
                      Adapter->BackingPoolPartition.vidmm_local_size)
             keep = TRUE;
         if (!keep) {
+            /* Boot 2 (C2): a pointer to an unowned twin refused under a
+             * process's directory is counted. */
+            if (Level != 0u && at >= 0 && (frames[at] & AGXW_TWIN_BUILD_UNOWNED) != 0u)
+                (VOID)InterlockedIncrement(&Adapter->PagingUnownedTwinRefused);
             Twin[index] = 0;
             invalidated++;
         }
