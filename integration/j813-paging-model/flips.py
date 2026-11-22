@@ -26,7 +26,7 @@ _spec.loader.exec_module(slicer)
 FUNCTIONS = [
     'AgxwDisplayRecordScanoutEvent', 'AgxwDisplayPublicationEnter', 'AgxwDisplayPublicationLeave',
     'AgxwDisplayReserveFlipSlot', 'AgxwDisplayReleaseFlipSlot', 'AgxwDisplayReleaseCompletionSlot',
-    'AgxwDisplayFreeSurfaceStorage', 'AgxwDisplayReleaseSurfacePages', 'AgxwDisplayDereferenceV3',
+    'AgxwDisplayFreeSurfaceStorage', 'AgxwDisplaySurfaceSetActive', 'AgxwDisplayReleaseSurfacePages', 'AgxwDisplayDereferenceV3',
     'AgxwInitializeDisplayFlip', 'AgxwDisplayDrainZero', 'AgxwDisplayCancelPark', 'AgxwQuiesceDisplayFlip',
     'AgxwFinalizeDisplayFlip',
     'AgxwDisplayNotifyVsyncSynchronized', 'AgxwDisplayMpoStateForSlot', 'AgxwDisplayPublishActiveMpoState',

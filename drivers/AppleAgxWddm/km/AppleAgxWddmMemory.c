@@ -174,6 +174,9 @@ struct _AGXW_ALLOCATION {
      * their next row, while it is set. Cleared when the allocation is mapped
      * again. */
     volatile LONG BackingRevoked;
+    /* 0.44.0.0 Pillar 3: count of active/pending DCP scanout references
+     * (distinct from DisplayReferenceCount which pins cached DART mappings). */
+    volatile LONG DisplayScanoutActiveCount;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -11230,44 +11233,48 @@ static BOOLEAN AgxwStandardQuarantined(const AGXW_ALLOCATION *Allocation)
                (volatile LONG *)&Allocation->QuarantinedWriteRefs, 0, 0) > 0;
 }
 
-static BOOLEAN AgxwPrimaryWritesNameStandard(const AGXW_PRIMARY_WRITE_SET *Set)
+static BOOLEAN AgxwPrimaryWritesNamePrimary(const AGXW_PRIMARY_WRITE_SET *Set)
 {
-    for (uint32_t i = 0; i < Set->Count; i++)
-        if (AgxwStandardPrimary(Set->Pages[i].Reference.Allocation)) return TRUE;
+    for (uint32_t i = 0; i < Set->Count; i++) {
+        PAGXW_ALLOCATION a = Set->Pages[i].Reference.Allocation;
+        if (a != NULL && (AgxwStandardPrimary(a) || a->DirectScanout))
+            return TRUE;
+    }
     return FALSE;
 }
 
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set)
 {
-    BOOLEAN standard;
+    BOOLEAN wake_display;
     if (Adapter == NULL || Set == NULL || *Set == NULL) return;
     /* B3: the set's written pages stay referenced for the boot; count them
      * once, here, so WriteSetsLive falls for the allocations it names. */
     for (uint32_t i = 0; i < (*Set)->Count; i++)
         if ((*Set)->Pages[i].Write && (*Set)->Pages[i].Reference.Allocation != NULL)
             (VOID)InterlockedIncrement(&(*Set)->Pages[i].Reference.Allocation->QuarantinedWriteRefs);
-    standard = AgxwPrimaryWritesNameStandard(*Set);
+    wake_display = AgxwPrimaryWritesNamePrimary(*Set);
     (*Set)->Next = Adapter->G17PrimaryWriteQuarantine;
     Adapter->G17PrimaryWriteQuarantine = *Set;
     Adapter->G17PrimaryWriteQuarantineCount++;
     *Set = NULL;
-    /* I1.8: one of the two wake sites (a loss, a TDR, a failed publish). */
-    if (standard) AgxwDisplayStandardWriteSetFinished(Adapter);
+    /* I1.8 + Pillar 3: wake display flip worker for both standard and direct
+     * primaries on loss/TDR/failed publish. */
+    if (wake_display) AgxwDisplayStandardWriteSetFinished(Adapter);
 }
 
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set)
 {
     AGXW_PRIMARY_WRITE_SET *set;
-    BOOLEAN standard;
+    BOOLEAN wake_display;
     if (Adapter == NULL || Set == NULL || *Set == NULL) return;
     set = *Set;
     if (set->Published) {
         AgxwPrimaryWritesQuarantineLocked(Adapter, Set);
         return;
     }
-    standard = AgxwPrimaryWritesNameStandard(set);
+    wake_display = AgxwPrimaryWritesNamePrimary(set);
     for (uint32_t i = 0; i < set->Count; i++) {
         if (set->Pages[i].Write && set->Pages[i].Reference.Allocation != NULL)
             (VOID)InterlockedDecrement(&set->Pages[i].Reference.Allocation->PrimaryWriteReferenceCount);
@@ -11276,9 +11283,9 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
     }
     ExFreePoolWithTag(set, 'wPGA');
     *Set = NULL;
-    /* I1.8: the other wake site. Complete ends here after copy-out; an
-     * unpublished cancel or a failed acquire ends here too. */
-    if (standard) AgxwDisplayStandardWriteSetFinished(Adapter);
+    /* I1.8 + Pillar 3: wake display flip worker when a standard or direct
+     * primary GPU write retires (Complete ends here) or cancels. */
+    if (wake_display) AgxwDisplayStandardWriteSetFinished(Adapter);
 }
 
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
@@ -11385,21 +11392,15 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                               (page_index & 0xffffu);
                 status = STATUS_DEVICE_BUSY; goto Fail;
             }
-            if (i >= read_count && !AgxwStandardPrimary(allocation)) {
-                BOOLEAN held =
-                    InterlockedCompareExchange(&allocation->DisplayReferenceCount, 0, 0) != 0;
-                BOOLEAN record_held =
-                    InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0;
-
-                if (held || record_held) {
-                    /* L4 (FAILURE-MODES-user-present-path-2.md): the same
-                     * refusal as before, now recorded. */
-                    AgxwG17RenderJournalDirectPrimaryBusy(Adapter, VmId,
-                                                          AGXW_G17_DIRECT_PRIMARY_AT_ACQUIRE,
-                                                          held, record_held, va);
-                    status = STATUS_DEVICE_BUSY; goto Fail;
-                }
-            }
+            /* 0.44.0.0 Pillar 3: Direct-scanout primaries stay cached in
+             * DisplayScanoutSurfaces[] (DisplayReferenceCount > 0) across
+             * flips so swapchain rotation never pays DART map/unmap churn.
+             * Both UAT and DISP0 SID0 DART reference the same immutable
+             * MmNonCached G17PrimaryPool pages (pinned by SubmissionReference-
+             * Count and DisplayReferenceCount), and AgxwDisplayFlipWorker
+             * orders GPU completion before PresentScanout via PrimaryWrite-
+             * ReferenceCount. Do not reject cached or conservative-write-set
+             * GPU submits with STATUS_DEVICE_BUSY (matching J414s G14). */
             status = AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
                 Adapter, physical, &set->Pages[set->Count - 1u].Reference);
             if (!NT_SUCCESS(status)) {
@@ -11522,24 +11523,9 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
                                  Set->Pages[i].VirtualAddress);
             return STATUS_DEVICE_BUSY;
         }
-        if (Set->Pages[i].Write && !AgxwStandardPrimary(ref->Allocation)) {
-            BOOLEAN held =
-                InterlockedCompareExchange(&ref->Allocation->DisplayReferenceCount, 0, 0) != 0;
-            BOOLEAN record_held =
-                InterlockedCompareExchange(&record->DisplayReferenceCount, 0, 0) != 0;
-
-            if (held || record_held) {
-                /* L4: the race itself, seen after the acquire passed: at
-                 * publication (CheckMapping) or at completion. The same
-                 * refusal as before, now recorded. */
-                AgxwG17RenderJournalDirectPrimaryBusy(
-                    Adapter, Set->VmId,
-                    CheckMapping ? AGXW_G17_DIRECT_PRIMARY_AT_PUBLISH
-                                 : AGXW_G17_DIRECT_PRIMARY_AT_COMPLETE,
-                    held, record_held, Set->Pages[i].VirtualAddress);
-                return STATUS_DEVICE_BUSY;
-            }
-        }
+        /* 0.44.0.0 Pillar 3: cached DART mappings (DisplayReferenceCount > 0)
+         * coexist with GPU writes to immutable G17PrimaryPool direct-scanout
+         * pages; flip ordering is enforced by PrimaryWriteReferenceCount. */
     }
     if (CheckMapping) {
         /* Validate every unique standard source once before any copy, then
@@ -14325,11 +14311,57 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
             if (Allocation->Plan.cached) KeFlushIoBuffers(whole.Mdl, FALSE, TRUE);
             KeMemoryBarrier();
             for (SIZE_T at = from; at < to; ) {
-                SIZE_T piece = NTASI_AGX_BO_UAT_PAGE_SIZE - at % NTASI_AGX_BO_UAT_PAGE_SIZE;
+                SIZE_T page_idx = at / NTASI_AGX_BO_UAT_PAGE_SIZE;
+                SIZE_T page_off = at % NTASI_AGX_BO_UAT_PAGE_SIZE;
+                SIZE_T piece = snapshot->OwnChunks
+                    ? (AGXW_G17_PRIMARY_CHUNK_PAGES -
+                       (page_idx % AGXW_G17_PRIMARY_CHUNK_PAGES)) *
+                          NTASI_AGX_BO_UAT_PAGE_SIZE - page_off
+                    : NTASI_AGX_BO_UAT_PAGE_SIZE - page_off;
                 if (piece > to - at) piece = to - at;
-                RtlCopyMemory((PUCHAR)AgxwStandardSlotCpu(pool, snapshot, at / NTASI_AGX_BO_UAT_PAGE_SIZE) +
-                                  at % NTASI_AGX_BO_UAT_PAGE_SIZE,
-                              whole.Bytes + (at - from), piece);
+                {
+                    PUCHAR dst_ptr = (PUCHAR)AgxwStandardSlotCpu(pool, snapshot, page_idx) + page_off;
+                    const UCHAR *src_ptr = whole.Bytes + (at - from);
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+                    if ((((uintptr_t)dst_ptr | (uintptr_t)src_ptr) & 15u) == 0u && piece >= 128u) {
+                        SIZE_T blocks = piece >> 7;
+                        PUCHAR d = dst_ptr;
+                        const UCHAR *s = src_ptr;
+                        while (blocks-- != 0u) {
+                            uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+                            uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+                            __asm__ __volatile__(
+                                "ldp %0, %1, [%16, #0]\n\t"
+                                "ldp %2, %3, [%16, #16]\n\t"
+                                "ldp %4, %5, [%16, #32]\n\t"
+                                "ldp %6, %7, [%16, #48]\n\t"
+                                "ldp %8, %9, [%16, #64]\n\t"
+                                "ldp %10, %11, [%16, #80]\n\t"
+                                "ldp %12, %13, [%16, #96]\n\t"
+                                "ldp %14, %15, [%16, #112]\n\t"
+                                "stp %0, %1, [%17, #0]\n\t"
+                                "stp %2, %3, [%17, #16]\n\t"
+                                "stp %4, %5, [%17, #32]\n\t"
+                                "stp %6, %7, [%17, #48]\n\t"
+                                "stp %8, %9, [%17, #64]\n\t"
+                                "stp %10, %11, [%17, #80]\n\t"
+                                "stp %12, %13, [%17, #96]\n\t"
+                                "stp %14, %15, [%17, #112]\n\t"
+                                : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+                                  "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
+                                  "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
+                                  "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
+                                : "r"(s), "r"(d)
+                                : "memory");
+                            s += 128u;
+                            d += 128u;
+                        }
+                        if ((piece & 127u) != 0u)
+                            RtlCopyMemory(d, s, piece & 127u);
+                    } else
+#endif
+                        RtlCopyMemory(dst_ptr, src_ptr, piece);
+                }
                 at += piece;
             }
             AgxwCddUnmapSpan(NULL, &whole);
@@ -15783,11 +15815,38 @@ NTSTATUS AgxwMemoryRefreshDisplayedFallback(
 static BOOLEAN AgxwPrimaryDisplayReadyLocked(PAGXW_ADAPTER Adapter,
                                             PAGXW_ALLOCATION Allocation)
 {
+    /* G17PrimaryPool leases are zero-filled on allocation and DisplayFlipWorker
+     * handles never-written hold policy, so initial mode-set and forced black
+     * frames must map cleanly as long as no GPU/CPU write is currently live. */
     return !Adapter->G17PrimaryWriteContract || !Allocation->DirectScanout ||
         (!Allocation->PrimaryCpuWriteActive && !Allocation->PrimaryCpuWriteFailed &&
-         InterlockedCompareExchange(&Allocation->PrimaryWriteReferenceCount, 0, 0) == 0 &&
-         (Allocation->PrimaryCpuWriteCompleted ||
-          InterlockedCompareExchange(&Allocation->GpuWriteCompletedCount, 0, 0) != 0));
+         !AgxwStandardWriteSetsLive(Allocation));
+}
+
+_Use_decl_annotations_
+VOID AgxwDisplaySetAllocationScanoutActive(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, BOOLEAN Active)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL)
+        return;
+    if (Active) {
+        (VOID)InterlockedIncrement(&allocation->DisplayScanoutActiveCount);
+    } else {
+        LONG previous;
+        do {
+            previous = InterlockedCompareExchange(
+                &allocation->DisplayScanoutActiveCount, 0, 0);
+            if (previous <= 0)
+                break;
+        } while (InterlockedCompareExchange(
+                     &allocation->DisplayScanoutActiveCount,
+                     previous - 1, previous) != previous);
+    }
 }
 
 NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
@@ -16288,7 +16347,7 @@ BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
      * a second device's monitored fence. */
     if (Adapter->G17PrimaryWriteContract &&
         (allocation->PrimaryCpuWriteActive ||
-         InterlockedCompareExchange(&allocation->PrimaryWriteReferenceCount, 0, 0) != 0))
+         AgxwStandardWriteSetsLive(allocation)))
         return TRUE;
     for (page_index = 0u;
          page_index < allocation->ShadowPageCount; page_index++) {

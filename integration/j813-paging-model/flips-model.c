@@ -191,6 +191,8 @@ VOID AgxwDereferenceDisplayAllocation(PAGXW_ADAPTER Adapter, HANDLE AllocationHa
     (void)Adapter;
     if (a != NULL) a->refs--;
 }
+VOID AgxwDisplaySetAllocationScanoutActive(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, BOOLEAN Active)
+{ (void)Adapter; (void)AllocationHandle; (void)Active; }
 /* The real one (Memory.c:15001-15071) ends an APERTURE reference's hold on its ledger entry and zeroes every
  * retained reference; a snapshot slot's reference holds no aperture entry. */
 VOID AgxwDereferenceDisplayPhysicalPagesLocked(PAGXW_ADAPTER Adapter, PAGXW_DISPLAY_PHYSICAL_REFERENCE References,

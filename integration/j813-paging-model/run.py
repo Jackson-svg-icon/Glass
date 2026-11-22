@@ -142,7 +142,7 @@ MEMORY_OPTIONAL_FUNCTIONS = [
 ]
 # Part 3, step 5: the display's removal pass, from km/AppleAgxWddmDisplay.c (the third program,
 # display-removal). Before ruling 3's fix the optional ones are absent; they then do nothing.
-DISPLAY_FUNCTIONS = ['AgxwDisplaySnapshotSlot', 'AgxwDisplayReleaseSurfacePages']
+DISPLAY_FUNCTIONS = ['AgxwDisplaySnapshotSlot', 'AgxwDisplaySurfaceSetActive', 'AgxwDisplayReleaseSurfacePages']
 DISPLAY_OPTIONAL_FUNCTIONS = [
     ('AgxwDisplayRevokeApertureRangeLocked', 'VOID AgxwDisplayRevokeApertureRangeLocked(PAGXW_ADAPTER A, SIZE_T F, SIZE_T P)'),
     ('AgxwDisplayEndApertureRevokeLocked', 'VOID AgxwDisplayEndApertureRevokeLocked(PAGXW_ADAPTER A)'),

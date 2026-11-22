@@ -493,6 +493,7 @@ struct _AGXW_ADAPTER {
     /* the display's removal (the display-removal program) */
     AGXW_DISPLAY_SCANOUT_SURFACE DisplayScanoutSurfaces[AGXW_DISPLAY_SCANOUT_SURFACE_COUNT];
     AGXW_DISPLAY_PENDING_PRESENT DisplayPendingPresent;
+    PAGXW_DISPLAY_SCANOUT_SURFACE DisplayCurrentScanoutSurface;
     APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 DisplayScanoutInterface;
     volatile LONG DisplayApertureRemovalRequested, DisplayApertureRemovalState, DisplayPathLost,
         DisplayRemovalFailureStatus;
@@ -511,6 +512,9 @@ static inline BOOLEAN AgxwG17LocalPoolReady(const AGXW_ADAPTER *Adapter)
            Adapter->BackingPoolPartition.vidmm_local_size != 0u;
 }
 BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter);
+static inline VOID AgxwDisplaySetAllocationScanoutActive(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, BOOLEAN Active)
+{ (void)Adapter; (void)AllocationHandle; (void)Active; }
 VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter, ULONG Kind);
 VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter);
 /* The paging model has no live G17 render journal. */

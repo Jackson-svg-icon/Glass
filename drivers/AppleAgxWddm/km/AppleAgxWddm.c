@@ -2842,6 +2842,12 @@ static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVs
     }
     if (!AgxwCompletionCancelDeferred(Adapter))
         (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
+    if (WaitVsyncWorker) {
+        PEX_TIMER pollTimer = (PEX_TIMER)InterlockedExchangePointer(
+            (PVOID volatile *)&Adapter->HardwareCompletionPollExTimer, NULL);
+        if (pollTimer != NULL)
+            (VOID)ExDeleteTimer(pollTimer, TRUE, TRUE, NULL);
+    }
 }
 
 _Use_decl_annotations_
@@ -3011,6 +3017,12 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
         ExReleasePushLockExclusive(&adapter->DeviceLock);
         KeLeaveCriticalRegion();
         return STATUS_DEVICE_BUSY;
+    }
+    {
+        PEX_TIMER pollTimer = (PEX_TIMER)InterlockedExchangePointer(
+            (PVOID volatile *)&adapter->HardwareCompletionPollExTimer, NULL);
+        if (pollTimer != NULL)
+            (VOID)ExDeleteTimer(pollTimer, TRUE, TRUE, NULL);
     }
     if (adapter->DisplayInitialized) {
         NTSTATUS displayStatus;

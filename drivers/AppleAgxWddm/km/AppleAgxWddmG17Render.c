@@ -415,10 +415,30 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
     agxw_g17_ddi_journal_record(&St->Journal, Ddi, Reason, (int32_t)Status, Where, Detail);
     KeReleaseSpinLock(&St->JournalLock, irql);
     (VOID)InterlockedExchange(&St->JournalDirty, 1);
-    if (Reason != AGXW_G17_REASON_OK)
     {
-        (VOID)InterlockedExchange(&St->JournalUrgent, 1);
-        AgxwG17rRequestFlush(St);
+        /* Only genuine errors, faults, refusals, stalls, timeouts, or drops
+         * force an immediate ZwFlushKey disk flush. Routine operational
+         * milestones (handoffs, pool prewarm, VA reservations, single-page
+         * binds, TIB/present records with NT_SUCCESS) stay on the 1 s
+         * background writer so CriticalWorkQueue never stalls in the hive. */
+        const BOOLEAN routine_ok =
+            Reason == AGXW_G17_REASON_OK ||
+            (NT_SUCCESS(Status) &&
+             (Reason == AGXW_G17_REASON_REASSERTED ||
+              Reason == AGXW_G17_REASON_RESERVATION ||
+              Reason == AGXW_G17_REASON_REDIRECTED ||
+              Reason == AGXW_G17_REASON_JOB_POOL ||
+              Reason == AGXW_G17_REASON_HANDOFF ||
+              Reason == AGXW_G17_REASON_SCRUB ||
+              Reason == AGXW_G17_REASON_BINDING ||
+              Reason == AGXW_G17_REASON_SINGLE_PAGE ||
+              Reason == AGXW_G17_REASON_TIB ||
+              Reason == AGXW_G17_REASON_PRESENT_PACKET));
+        if (!routine_ok)
+        {
+            (VOID)InterlockedExchange(&St->JournalUrgent, 1);
+            AgxwG17rRequestFlush(St);
+        }
     }
 }
 
@@ -3670,7 +3690,7 @@ static BOOLEAN AgxwG17rNotifyHeads(AGXW_G17R_STATE *St)
                 AgxwG17rSyncOutstanding(St);
                 popped = TRUE;
                 if (St->Fences.count == 0u)
-                    (VOID)InterlockedExchange(&St->JournalUrgent, 1); /* quiescent: write */
+                    (VOID)InterlockedExchange(&St->JournalDirty, 1); /* quiescent: background flush */
             }
             else
             {
@@ -3704,27 +3724,64 @@ static BOOLEAN AgxwG17rNotifyHeads(AGXW_G17R_STATE *St)
     }
 }
 
-static VOID AgxwG17rNotify(AGXW_G17R_STATE *St)
+static BOOLEAN AgxwG17rNotify(AGXW_G17R_STATE *St)
 {
     /* CPU-completed fences held behind the fences just reported (A8) may go. */
-    if (AgxwG17rNotifyHeads(St))
-        (VOID)AgxwCompletionRetryLegacyNotification(St->Adapter);
+    if (!AgxwG17rNotifyHeads(St))
+        return FALSE;
+    (VOID)AgxwCompletionRetryLegacyNotification(St->Adapter);
+    return TRUE;
 }
 
 _Use_decl_annotations_
 VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    LARGE_INTEGER freq = {0}, start = {0};
+    LONGLONG budget_ticks;
+    UINT pass;
 
     if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-    AgxwG17rServiceLocked(st);
-    ExReleasePushLockExclusive(&Adapter->DeviceLock);
-    KeLeaveCriticalRegion();
-    AgxwG17rNotify(st);
-    AgxwG17RenderFlushJournal(Adapter);
+    start = KeQueryPerformanceCounter(&freq);
+    budget_ticks = freq.QuadPart / 1000ll; /* 1 ms bounded burst-drain budget */
+    for (pass = 0u; pass < 8u; ++pass)
+    {
+        BOOLEAN more_inflight;
+
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        AgxwG17rServiceLocked(st);
+        more_inflight = st->InflightSlot != 0u;
+        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        if (!AgxwG17rNotify(st) || !more_inflight || budget_ticks <= 0)
+            break;
+        {
+            const LONGLONG elapsed =
+                KeQueryPerformanceCounter(NULL).QuadPart - start.QuadPart;
+            if (elapsed <= 0 || elapsed >= budget_ticks)
+                break;
+        }
+    }
+    /* Urgent fault/refusal/job-trace persists run immediately; routine dirty
+     * telemetry is offloaded to DelayedWorkQueue at the 1 s rate limit so
+     * HardwareCompletionPollWorkItem (CriticalWorkQueue) never stalls in the
+     * registry during normal rendering. */
+    if (InterlockedCompareExchange(&st->JournalUrgent, 0, 0) != 0 ||
+        InterlockedCompareExchange(&st->PersistPending, 0, 0) != 0 ||
+        InterlockedCompareExchange(&st->RefusalRecordPending, 0, 0) != 0)
+    {
+        AgxwG17RenderFlushJournal(Adapter);
+    }
+    else if (InterlockedCompareExchange(&st->JournalDirty, 0, 0) != 0 &&
+             KeQueryInterruptTime() -
+                 (ULONGLONG)InterlockedCompareExchange64(&st->JournalLastWrite, 0, 0) >=
+                 10000000u)
+    {
+        if (InterlockedCompareExchange(&st->JournalWorkQueued, 1, 0) == 0)
+            ExQueueWorkItem(&st->JournalWork, DelayedWorkQueue);
+    }
 }
 
 /* ---- TDR ------------------------------------------------------------------------------ */

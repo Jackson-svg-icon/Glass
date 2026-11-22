@@ -24,10 +24,15 @@
 #define AGXW_100NS_PER_MS 10000ll
 /* 500us: off the caller's stack without gating the frame. */
 #define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (AGXW_100NS_PER_MS / 2ll)
-/* 2ms.  Armed only while submissions are outstanding.  At 10ms this pump added
- * 5ms mean / 10ms worst-case to every GPU completion -- 30% of a 60Hz frame,
- * and more than a whole frame at 120Hz. */
+/* 2ms.  Armed only while submissions are outstanding on legacy G14.  At 10ms
+ * this pump added 5ms mean / 10ms worst-case to every GPU completion -- 30% of
+ * a 60Hz frame, and more than a whole frame at 120Hz. */
 #define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (2ll * AGXW_100NS_PER_MS)
+/* G17 render has no completion IRQ wired: use a high-resolution 500 us poll
+ * while GPU work is in flight and relax to 16 ms when idle (health poll only)
+ * to drop both active completion latency and idle wakeups. */
+#define AGXW_G17_HARDWARE_POLL_BUSY_100NS (AGXW_100NS_PER_MS / 2ll)
+#define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 /* Stage B 3d: the bound is AGXW_KMD_COMPLETION_QUIESCE_MS (50 s), measured. */
 #define AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS (-10000ll)
 #define AGXW_COMPLETION_QUIESCE_FIXED_POINT_PASSES 8u
@@ -1220,6 +1225,9 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
     PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping)
 {
     LARGE_INTEGER due;
+    PEX_TIMER ex_timer;
+    LONGLONG delay100ns = AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS;
+    BOOLEAN fast_needed = TRUE;
 
     if (Adapter == NULL || (Adapter->Stopping && !AllowStopping) ||
         Adapter->PnpRetainedStop ||
@@ -1231,14 +1239,36 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
          AGXW_MAILBOX_WORK_CLOSED) != 0 ||
         !AgxwCompletionHasHardwareOrFenceWork(Adapter))
         return FALSE;
+    if (AgxwUsesG17Backend(Adapter)) {
+        if (AgxwG17RenderFencesOutstanding(Adapter)) {
+            delay100ns = AGXW_G17_HARDWARE_POLL_BUSY_100NS;
+            fast_needed = TRUE;
+        } else {
+            delay100ns = AGXW_G17_HARDWARE_POLL_IDLE_100NS;
+            fast_needed = FALSE;
+        }
+    }
     if (InterlockedCompareExchange(
-            &Adapter->HardwareCompletionPollTimerArmed, 1, 0) != 0)
-        return TRUE;
+            &Adapter->HardwareCompletionPollTimerArmed, 1, 0) != 0) {
+        /* If already armed at the slow 16 ms idle rate and real GPU work just
+         * arrived, shorten the pending timer immediately to 500 us. */
+        if (!fast_needed ||
+            InterlockedCompareExchange(
+                &Adapter->HardwareCompletionPollFastArmed, 1, 0) != 0)
+            return TRUE;
+    } else if (fast_needed) {
+        (void)InterlockedExchange(&Adapter->HardwareCompletionPollFastArmed, 1);
+    }
     (void)InterlockedIncrement(&Adapter->HardwareCompletionPollArmCount);
-    due.QuadPart = -AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS;
-    (void)KeSetTimer(
-        &Adapter->HardwareCompletionPollTimer, due,
-        &Adapter->HardwareCompletionPollTimerDpc);
+    ex_timer = Adapter->HardwareCompletionPollExTimer;
+    if (ex_timer != NULL) {
+        (void)ExSetTimer(ex_timer, -delay100ns, 0, NULL);
+    } else {
+        due.QuadPart = -delay100ns;
+        (void)KeSetTimer(
+            &Adapter->HardwareCompletionPollTimer, due,
+            &Adapter->HardwareCompletionPollTimerDpc);
+    }
     return TRUE;
 }
 
@@ -1728,6 +1758,8 @@ static VOID AgxwCompletionHardwarePollTimer(
     if (adapter == NULL)
         return;
     (void)InterlockedExchange(
+        &adapter->HardwareCompletionPollFastArmed, 0);
+    (void)InterlockedExchange(
         &adapter->HardwareCompletionPollTimerArmed, 0);
     (void)InterlockedIncrement(&adapter->HardwareCompletionPollFireCount);
     if (adapter->Stopping || adapter->PnpRetainedStop || !adapter->Started ||
@@ -1749,6 +1781,14 @@ static VOID AgxwCompletionHardwarePollTimer(
      * it cannot strand an outstanding completion or wedge the serialized
      * node. */
     (void)AgxwCompletionArmHardwarePoll(adapter);
+}
+
+static VOID AgxwCompletionHardwarePollExTimerCallback(
+    _In_ PEX_TIMER Timer,
+    _In_opt_ PVOID Context)
+{
+    AGXW_UNUSED(Timer);
+    AgxwCompletionHardwarePollTimer(NULL, Context, NULL, NULL);
 }
 
 _Use_decl_annotations_
@@ -1802,12 +1842,19 @@ VOID AgxwCompletionInitializeDeferred(PAGXW_ADAPTER Adapter)
     KeInitializeDpc(
         &Adapter->HardwareCompletionPollTimerDpc,
         AgxwCompletionHardwarePollTimer, Adapter);
+    if (Adapter->HardwareCompletionPollExTimer == NULL) {
+        Adapter->HardwareCompletionPollExTimer = ExAllocateTimer(
+            AgxwCompletionHardwarePollExTimerCallback, Adapter,
+            EX_TIMER_HIGH_RESOLUTION);
+    }
     KeInitializeDpc(
         &Adapter->SchedulerDpcRetryDpc,
         AgxwCompletionSchedulerDpcRetry, Adapter);
     ExInitializeWorkItem(
         &Adapter->HardwareCompletionPollWorkItem,
         AgxwCompletionHardwarePollWorker, Adapter);
+    (void)InterlockedExchange(
+        &Adapter->HardwareCompletionPollFastArmed, 0);
     (void)InterlockedExchange(
         &Adapter->HardwareCompletionPollTimerArmed, 0);
 }
@@ -1817,9 +1864,13 @@ static VOID AgxwCompletionCancelTimerProducers(PAGXW_ADAPTER Adapter)
     if (Adapter == NULL)
         return;
     (void)KeCancelTimer(&Adapter->SchedulerCompletionTimer);
+    if (Adapter->HardwareCompletionPollExTimer != NULL)
+        (void)ExCancelTimer(Adapter->HardwareCompletionPollExTimer, NULL);
     (void)KeCancelTimer(&Adapter->HardwareCompletionPollTimer);
     (void)InterlockedExchange(
         &Adapter->SchedulerCompletionTimerArmed, 0);
+    (void)InterlockedExchange(
+        &Adapter->HardwareCompletionPollFastArmed, 0);
     (void)InterlockedExchange(
         &Adapter->HardwareCompletionPollTimerArmed, 0);
     KeMemoryBarrier();

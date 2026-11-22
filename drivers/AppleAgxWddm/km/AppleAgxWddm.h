@@ -4235,6 +4235,13 @@ typedef struct _AGXW_ADAPTER {
     struct agxw_j813_resource J813LocalPool;
     ULONG J813HasLocalPool;
     volatile LONG G17LocalPoolReady;
+    /* 0.44.0.0: high-resolution G17 completion poll timer and busy/idle rate
+     * latch (appended at 0x5be18; all earlier crash-decoder offsets unchanged). */
+    PEX_TIMER HardwareCompletionPollExTimer;
+    volatile LONG HardwareCompletionPollFastArmed;
+    /* 0.44.0.0 Pillar 3: currently scanning direct surface on DCP (appended at
+     * 0x5be28; all earlier crash-decoder offsets unchanged). */
+    PAGXW_DISPLAY_SCANOUT_SURFACE DisplayCurrentScanoutSurface;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4632,8 +4639,11 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    tail padding at 0x5bdcc);
  * -> 0x5bdf8 for C2 round 3's ten LONGs from 0x5bdd0;
  * -> 0x5be18 for Option A's J813LocalPool (24 B), J813HasLocalPool (4 B) and
- *    G17LocalPoolReady (4 B) appended from 0x5bdf8 (all earlier offsets unchanged). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5be18u,
+ *    G17LocalPoolReady (4 B) appended from 0x5bdf8 (all earlier offsets unchanged);
+ * -> 0x5be28 for 0.44.0.0's HardwareCompletionPollExTimer (8 B),
+ *    HardwareCompletionPollFastArmed (4 B) and tail pad (4 B) appended at 0x5be18;
+ * -> 0x5be30 for DisplayCurrentScanoutSurface (8 B) appended at 0x5be28. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5be30u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5902,6 +5912,10 @@ ULONG AgxwDisplayStandardPrimaryStateLocked(
  * unpublished branch and AgxwPrimaryWritesQuarantineLocked when the set names
  * a standard primary (PASSIVE, DeviceLock held; interlocked only). */
 VOID AgxwDisplayStandardWriteSetFinished(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDisplaySetAllocationScanoutActive(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE AllocationHandle,
+    _In_ BOOLEAN Active);
 /* Producer S1: cancel the park timer and clear the park (keep, stop, Remove). */
 VOID AgxwDisplayCancelPark(_Inout_ PAGXW_ADAPTER Adapter);
 /* Producer S1: FALSE until step S4 admits producer mode. */

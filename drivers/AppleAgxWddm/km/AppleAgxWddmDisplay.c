@@ -547,11 +547,26 @@ static VOID AgxwDisplayFreeSurfaceStorage(
     RtlZeroMemory(Surface, sizeof(*Surface));
 }
 
+static VOID AgxwDisplaySurfaceSetActive(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ PAGXW_DISPLAY_SCANOUT_SURFACE Surface,
+    _In_ BOOLEAN Active)
+{
+    if (Adapter == NULL || Surface == NULL || Surface->Allocation == NULL)
+        return;
+    AgxwDisplaySetAllocationScanoutActive(Adapter, Surface->Allocation, Active);
+}
+
 static VOID AgxwDisplayReleaseSurfacePages(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_DISPLAY_SCANOUT_SURFACE Surface)
 {
     HANDLE allocation = Surface->Allocation;
+
+    if (Adapter->DisplayCurrentScanoutSurface == Surface) {
+        Adapter->DisplayCurrentScanoutSurface = NULL;
+        AgxwDisplaySurfaceSetActive(Adapter, Surface, FALSE);
+    }
 
     if (Surface->PhysicalReferenceCount != 0u) {
         KeEnterCriticalRegion();
@@ -1286,6 +1301,16 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             (VOID)InterlockedIncrement(
                 &Adapter->DisplayScanoutRetirementCount);
             AgxwDisplayReleaseSurfacePages(Adapter, surface);
+        }
+        if (InterlockedCompareExchange(&Adapter->DisplayPendingPresent.InUse, 0, 0) != 0) {
+            AgxwDisplaySurfaceSetActive(
+                Adapter, Adapter->DisplayPendingPresent.Surface, FALSE);
+        }
+        if (Adapter->DisplayCurrentScanoutSurface != NULL) {
+            PAGXW_DISPLAY_SCANOUT_SURFACE current =
+                Adapter->DisplayCurrentScanoutSurface;
+            Adapter->DisplayCurrentScanoutSurface = NULL;
+            AgxwDisplaySurfaceSetActive(Adapter, current, FALSE);
         }
         RtlZeroMemory(&Adapter->DisplayPendingPresent,
                       sizeof(Adapter->DisplayPendingPresent));
@@ -3316,6 +3341,15 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             AgxwDisplayPublishLatchedMpoState(
                 Adapter, &Adapter->DisplayPendingMpoState);
         }
+        {
+            PAGXW_DISPLAY_SCANOUT_SURFACE old_surface =
+                Adapter->DisplayCurrentScanoutSurface;
+            PAGXW_DISPLAY_SCANOUT_SURFACE new_surface =
+                Adapter->DisplayPendingPresent.Surface;
+
+            Adapter->DisplayCurrentScanoutSurface = new_surface;
+            AgxwDisplaySurfaceSetActive(Adapter, old_surface, FALSE);
+        }
         (VOID)InterlockedExchange(
             &Adapter->DisplayPendingPresent.InUse, 0);
         RtlZeroMemory(&Adapter->DisplayPendingPresent,
@@ -3344,6 +3378,8 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
         (VOID)InterlockedExchange(
             &Adapter->DisplayFlipLastStatus,
             (LONG)STATUS_INVALID_DEVICE_STATE);
+        AgxwDisplaySurfaceSetActive(
+            Adapter, Adapter->DisplayPendingPresent.Surface, FALSE);
         (VOID)InterlockedExchange(
             &Adapter->DisplayPendingPresent.InUse, 0);
         RtlZeroMemory(&Adapter->DisplayPendingPresent,
@@ -4344,6 +4380,13 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                         &adapter->PresentStageMapCount,
                         &adapter->PresentStageMapMaxTicks,
                         dequeueQpc, present_start.QuadPart);
+                    AgxwDisplaySurfaceSetActive(
+                        adapter,
+                        (mpo_state.Kind != AGXW_DISPLAY_MPO_NONE &&
+                         !mpo_state.Enabled)
+                            ? NULL
+                            : surface,
+                        TRUE);
                     status =
                         adapter->DisplayScanoutInterface.PresentScanout(
                             adapter->DisplayScanoutInterface
@@ -4477,6 +4520,14 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                                 adapter->DisplayPendingPresent.Surface
                                     ->Allocation);
                         }
+                        {
+                            PAGXW_DISPLAY_SCANOUT_SURFACE old_surface =
+                                adapter->DisplayCurrentScanoutSurface;
+                            adapter->DisplayCurrentScanoutSurface =
+                                adapter->DisplayPendingPresent.Surface;
+                            AgxwDisplaySurfaceSetActive(
+                                adapter, old_surface, FALSE);
+                        }
                         (VOID)InterlockedExchange(
                             &adapter->DisplayPendingPresent.InUse, 0);
                         RtlZeroMemory(&adapter->DisplayPendingPresent,
@@ -4484,11 +4535,19 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                         RtlZeroMemory(&adapter->DisplayPendingMpoState,
                                       sizeof(adapter->DisplayPendingMpoState));
                     }
-                } else if (NT_SUCCESS(status)) {
-                    status = STATUS_DEVICE_PROTOCOL_ERROR;
-                    (VOID)InterlockedExchange(
-                        &adapter->DisplayFlipPoisoned, 1);
-                } else if (status == STATUS_GRAPHICS_PRESENT_OCCLUDED) {
+                } else {
+                    AgxwDisplaySurfaceSetActive(
+                        adapter,
+                        (mpo_state.Kind != AGXW_DISPLAY_MPO_NONE &&
+                         !mpo_state.Enabled)
+                            ? NULL
+                            : surface,
+                        FALSE);
+                    if (NT_SUCCESS(status)) {
+                        status = STATUS_DEVICE_PROTOCOL_ERROR;
+                        (VOID)InterlockedExchange(
+                            &adapter->DisplayFlipPoisoned, 1);
+                    } else if (status == STATUS_GRAPHICS_PRESENT_OCCLUDED) {
                     LONG64 completedGeneration =
                         InterlockedCompareExchange64(
                             &adapter->DisplayFlipCompletedGeneration, 0, 0);
@@ -4578,6 +4637,7 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                                     &adapter->DisplayOccludedDeferFailureCount);
                             }
                         }
+                    }
                     }
                 }
             }

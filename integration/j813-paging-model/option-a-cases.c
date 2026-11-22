@@ -81,25 +81,26 @@ static void oa_caps_16_vs_17(void)
     NTSTATUS s16_cnt, s16_fill, s17_cnt, s17_fill, s17_bad;
 
     oa_reset("oa_caps_16_vs_17");
-    /* 16-resource legacy (G17LocalPoolReady == 0): NbSegment == 1, DirectFlip == 0. */
+    /* 16-resource legacy (G17LocalPoolReady == 0): NbSegment == 1, DirectFlip == 1 on unified J813. */
     oa_adapter.G17LocalPoolReady = 0;
     memset(segs, 0xaa, sizeof(segs));
     s16_cnt = oa_query_segments(segs, &n16, 0u);
     s16_fill = oa_query_segments(segs, &n16, 1u);
     int ok16 = NT_SUCCESS(s16_cnt) && NT_SUCCESS(s16_fill) && n16 == 1u &&
                segs[0].Flags.Aperture == 1u && segs[0].Flags.Use64KBPages == 1u &&
-               segs[0].Flags.NonLocalBudgetGroup == 1u && segs[0].Flags.DirectFlip == 0u;
+               segs[0].Flags.NonLocalBudgetGroup == 1u && segs[0].Flags.DirectFlip == 1u;
 
     /* 17-resource GPUP (G17LocalPoolReady == 1, 1 GiB pool): NbSegment == 2,
-     * Segment 1 has DirectFlip == 0 (S9), Segment 2 has CpuVisible=1, Use64KBPages=1,
-     * LocalBudgetGroup=1, DirectFlip=0 (S9), CacheCoherent=0, PopulatedFromSystemMemory=0,
+     * Segment 1 has DirectFlip == 1 (Pillar 3 unified direct scanout), Segment 2
+     * has CpuVisible=1, Use64KBPages=1, LocalBudgetGroup=1, DirectFlip=0 (DCP
+     * scans G17PrimaryPool OS RAM), CacheCoherent=0, PopulatedFromSystemMemory=0,
      * BaseAddress == CpuTranslatedAddress == 0x10394000000, Size == 0x40000000, CommitLimit == 0. */
     oa_adapter.G17LocalPoolReady = 1;
     memset(segs, 0xaa, sizeof(segs));
     s17_cnt = oa_query_segments(segs, &n17, 0u);
     s17_fill = oa_query_segments(segs, &n17, 2u);
     int ok17 = NT_SUCCESS(s17_cnt) && NT_SUCCESS(s17_fill) && n17 == 2u &&
-               segs[0].Flags.Aperture == 1u && segs[0].Flags.DirectFlip == 0u &&
+               segs[0].Flags.Aperture == 1u && segs[0].Flags.DirectFlip == 1u &&
                segs[1].Flags.Aperture == 0u && segs[1].Flags.CpuVisible == 1u &&
                segs[1].Flags.Use64KBPages == 1u && segs[1].Flags.LocalBudgetGroup == 1u &&
                segs[1].Flags.DirectFlip == 0u && segs[1].Flags.CacheCoherent == 0u &&
@@ -114,7 +115,7 @@ static void oa_caps_16_vs_17(void)
     s17_bad = oa_query_segments(segs, &n17, 2u);
 
     OA_CHECK(ok16 && ok17 && s17_bad == STATUS_DEVICE_CONFIGURATION_ERROR,
-             "AgxwQuerySegment4 exposes 1 seg on 16-res and 2 segs (1 GiB local, DirectFlip=0) on 17-res "
+             "AgxwQuerySegment4 exposes 1 seg (DirectFlip=1) on 16-res and 2 segs (seg1 DirectFlip=1, seg2 1 GiB local DirectFlip=0) on 17-res "
              "(ok16 %d, ok17 %d, n17 %u, seg2_base 0x%llx, seg2_size 0x%zx, bad 0x%08x)",
              ok16, ok17, n17, (unsigned long long)segs[1].BaseAddress.QuadPart,
              segs[1].Size, s17_bad);

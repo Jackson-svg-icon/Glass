@@ -6,14 +6,14 @@
     "repository": "/Volumes/Untitled/aurora-silicon/j813/repos/mesa",
     "note": "The build reads only this repository's objects at `commit`, by hermetic git: no Mesa checkout is an input of any kind. build-package.py builds from a fresh detached worktree of the commit that it makes in the work folder (WORK/mesa-source); build-native-tools.py archives the commit from the repository. (The shared checkout this entry used to name as `worktree` was dropped on 2026-11-21: nothing reads it.)",
     "branch": "codex/j813-mesa-v6-bigstack",
-    "commit": "bcbb465509adf95cbcde136977032f5bce6fe469"
+    "commit": "f91e3d9d92752d73ba8d6e151c836be18ee953e3"
   },
   "dxvk": {
     "source": "/Volumes/Untitled/aurora-silicon/j813/build/toolchains/downloads/dxvk",
     "commit": "1a5919b7edd111887648d1e8bf0c32733e2e00d3",
     "expect": {
-      "dxvk_d3d11.dll": "c36b1639bc88c56ee571d7b2dcdd59728e7ec85d352881967ee3dcf0e724dd0e",
-      "dxvk_dxgi.dll": "884b87ef71fbff085e9920565f3a57906f4643f1fc64cfe3929db15221f428aa"
+      "dxvk_d3d11.dll": "c47215ac8c52ed590e89db907eee3c4f2d02dd2385dd9978c0f21f33f755d7e3",
+      "dxvk_dxgi.dll": "44fbf25cb27b9967241667b2e03a8479ba6b5cbd7ba74aedc75f6ec77720940b"
     }
   },
   "native_tools": {

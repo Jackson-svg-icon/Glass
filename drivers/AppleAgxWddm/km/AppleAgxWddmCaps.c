@@ -526,9 +526,10 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
         /* Same physical UMA pages does not imply I/O cache coherency. */
         seg->Flags.CacheCoherent = 0;
         /* 0.1.431: on G14 this segment holds the directly flippable primary.
-         * On G17 (both 1-segment and Option A 2-segment), DirectFlip stays 0
-         * until the display path accepts direct/local pages (S9). */
-        seg->Flags.DirectFlip = g17 ? 0 : 1;
+         * 0.44.0.0: on J813 unified display owner, direct-scanout primaries are
+         * backed directly by G17PrimaryPool pages in DISP0 SID0 DART with zero
+         * per-frame CPU copies, so advertise DirectFlip on Segment 1. */
+        seg->Flags.DirectFlip = (!g17 || AgxwIsJ813UnifiedOwner(Adapter)) ? 1 : 0;
         /* VidMm may select its 64 KiB leaf format only when both allocation
          * alignment/size and the resident segment advertise this capability. */
         seg->Flags.Use64KBPages = 1;
@@ -540,8 +541,9 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
         seg->Size = Adapter->ApertureSegmentSize;
         seg->CommitLimit = Adapter->ApertureSegmentSize;
         if (segmentCount == 1u) {
-            /* No scanout on the render-only adapter (Basic Display keeps it). */
-            seg->Flags.DirectFlip = 0;
+            /* No scanout on the render-only adapter (Basic Display keeps it);
+             * unified J813 still owns scanout even in 1-segment fallback. */
+            seg->Flags.DirectFlip = AgxwIsJ813UnifiedOwner(Adapter) ? 1 : 0;
             AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_SEGMENT,
                                  AGXW_G17_REASON_OK, STATUS_SUCCESS, 0u,
                                  segmentCount | ((ULONGLONG)seg->Size << 8));

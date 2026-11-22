@@ -979,13 +979,24 @@ tritonDxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
      * format resolve. DXGI calls it when a keyed/shared surface changes
      * owner (and for GDI interop), and requires the UMD to publish any
      * partially generated commands that can modify that surface before the
-     * next owner observes it. Honeykrisp and display share the same UMA
-     * allocation through the runtime-device bridge, so no pixel copy or
-     * second resource is needed here: flushing the DXVK context is the exact
-     * coherency operation. Rejecting this ownership handoff made DComp/DWM
-     * discard and rebuild otherwise valid taskbar and application surfaces.
+     * next owner observes it. Wait for GPU completion here (falling back to
+     * synchronous submission Flush if the monitored-fence path is unavailable)
+     * so both GPU consumers (DWM) and CPU/GDI interop readers see final pixels.
      */
-    ID3D11DeviceContext1_Flush(pD->pCtx1);
+    {
+        HRESULT hr = tritonPresentFlushAndWait(pD);
+        if (hr == DXGI_ERROR_UNSUPPORTED) {
+            ID3D11DeviceContext1_Flush(pD->pCtx1);
+            hr = S_OK;
+        }
+        if (FAILED(hr)) {
+            TR_LOG("DXGI DDI: ResolveSharedResource flush FAILED resource=%p "
+                   "allocation=%u hr=0x%08lx",
+                   resource, (unsigned)resource->hKMAllocation,
+                   (unsigned long)hr);
+            return hr;
+        }
+    }
     TR_LOG("DXGI DDI: ResolveSharedResource resource=%p allocation=%u",
            resource, (unsigned)resource->hKMAllocation);
     return S_OK;
