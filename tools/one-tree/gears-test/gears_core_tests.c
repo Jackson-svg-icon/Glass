@@ -1534,6 +1534,272 @@ rows33_42_judge(void)
     }
 }
 
+/* ------------------------------------------------------------ rows 47, 48: checksum and image */
+
+static void
+rows47_48_crc_bmp(void)
+{
+    static uint8_t padded[1280 * GEARS_H], bmp[GEARS_ROW_BYTES * GEARS_H + 64];
+    const uint8_t digits[] = "123456789";
+
+    check(gears_crc32_bytes(digits, 9) == 0xCBF43926u, 47, "CRC-32 check value of \"123456789\" is 0xcbf43926");
+    check(gears_crc32_bytes(digits, 0) == 0, 47, "CRC-32 of nothing is 0");
+    memset(padded, 0x5a, sizeof padded);
+    for (uint32_t y = 0; y < GEARS_H; y++)
+        memcpy(padded + y * 1280u, g_frames[0] + y * GEARS_ROW_BYTES, GEARS_ROW_BYTES);
+    uint32_t c0 = gears_crc32(g_frames[0], GEARS_W, GEARS_H, GEARS_ROW_BYTES);
+    check(c0 == gears_crc32_bytes(g_frames[0], FRAME_BYTES), 47, "a frame's CRC is the CRC of its packed rows");
+    check(gears_crc32(padded, GEARS_W, GEARS_H, 1280) == c0, 47, "the row padding is not in the CRC");
+    padded[1280u * 100u + 17u] ^= 1u;
+    check(gears_crc32(padded, GEARS_W, GEARS_H, 1280) != c0, 47, "one changed bit changes the CRC");
+
+    /* a 3x2 image: row padding (9 bytes -> 12), bottom-up, BGR */
+    const uint8_t img[2][16] = {{10, 20, 30, 255, 11, 21, 31, 255, 12, 22, 32, 255, 0xEE, 0xEE, 0xEE, 0xEE},
+                                {40, 50, 60, 255, 41, 51, 61, 255, 42, 52, 62, 255, 0xEE, 0xEE, 0xEE, 0xEE}};
+    uint8_t small[128];
+    size_t n = gears_bmp_encode(&img[0][0], 3, 2, 16, small, sizeof small);
+    check(gears_bmp_size(3, 2) == 54 + 2 * 12 && n == 78, 48, "3x2: 54 header bytes and two 12-byte rows");
+    check(n == 78 && small[0] == 'B' && small[1] == 'M' && rd32(small, 2) == 78 && rd32(small, 6) == 0 &&
+              rd32(small, 10) == 54 && rd32(small, 14) == 40 && rd32(small, 18) == 3 && rd32(small, 22) == 2 &&
+              (small[26] | small[27] << 8) == 1 && (small[28] | small[29] << 8) == 24 && rd32(small, 30) == 0 &&
+              rd32(small, 34) == 24 && rd32(small, 38) == 2835 && rd32(small, 42) == 2835 && rd32(small, 46) == 0 &&
+              rd32(small, 50) == 0,
+          48, "the headers: BM, size, offset 54, 40-byte info, 3 x +2, 1 plane, 24 bits, BI_RGB, 72 dpi");
+    const uint8_t first_row[12] = {60, 50, 40, 61, 51, 41, 62, 52, 42, 0, 0, 0};
+    const uint8_t second_row[12] = {30, 20, 10, 31, 21, 11, 32, 22, 12, 0, 0, 0};
+    check(n == 78 && memcmp(small + 54, first_row, 12) == 0 && memcmp(small + 66, second_row, 12) == 0, 48,
+          "bottom row first, B G R, padding zero, the source's own padding not copied");
+    check(gears_bmp_encode(&img[0][0], 3, 2, 16, small, 77) == 0 && gears_bmp_encode(&img[0][0], 0, 2, 16, small, 128) == 0 &&
+              gears_bmp_encode(&img[0][0], 3, 2, 8, small, 128) == 0,
+          48, "a short buffer, a zero size or a pitch below the row: 0");
+    n = gears_bmp_encode(g_frames[0], GEARS_W, GEARS_H, GEARS_ROW_BYTES, bmp, sizeof bmp);
+    check(n == 54 + GEARS_W * 3 * GEARS_H && n == gears_bmp_size(GEARS_W, GEARS_H), 48, "256x256: 196662 bytes");
+    check(n > 0 && bmp[54] == g_frames[0][(GEARS_H - 1) * GEARS_ROW_BYTES + 2] &&
+              bmp[54 + 2] == g_frames[0][(GEARS_H - 1) * GEARS_ROW_BYTES] &&
+              bmp[n - 3] == g_frames[0][(GEARS_W - 1) * 4 + 2],
+          48, "256x256: first stored byte is the bottom-left pixel's blue, last is the top-right's red");
+}
+
+/* ------------------------------------------------------------ rows 43-46: the result text */
+
+static char g_text[GEARS_RESULT_MAX];
+static struct gears_rec g_recs[GEARS_FRAMES_MAX];
+
+/* The line that starts with key, into out. */
+static int
+line_with(const char *text, const char *key, char *out, size_t cap)
+{
+    const char *p = text;
+
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (strncmp(p, key, strlen(key)) == 0 && len < cap) {
+            memcpy(out, p, len);
+            out[len] = '\0';
+            return 1;
+        }
+        p = e ? e + 1 : NULL;
+    }
+    return 0;
+}
+
+static void
+full_result(struct gears_result *r)
+{
+    gears_result_init(r, OTEST_READBACK_DIFFERS, GEARS_PHASE_RESULT);
+    r->cause = "checks-failed";
+    r->env_names = "VK_X DXVK_Y";
+    r->env_count = 2;
+    r->call = "Map";
+    r->have_hr = 1;
+    r->hr = 0x887A000Au;
+    r->have_removed = 1;
+    r->removed = 0;
+    r->have_luid = 1;
+    r->luid_high = 0;
+    r->luid_low = 0xabcd;
+    r->dll = "C:\\Windows\\System32\\DriverStore\\FileRepository\\x\\AuroraD3D11Triton.dll";
+    r->have_session = 1;
+    r->session = 1;
+    r->have_run = 1;
+    r->frames_asked = 96;
+    r->frames_done = 2;
+    r->have_shaders = 1;
+    memset(r->vs_hash, 0x12, 16);
+    memset(r->ps_hash, 0xef, 16);
+    g_recs[0] = (struct gears_rec){0, 0x1a2b3c4du, 1234, 0, {37437, 13278, 5281, 9540, 0}, {2, -1, 0}, GEARS_NONE,
+                                   GEARS_NONE};
+    g_recs[1] = (struct gears_rec){1, 0xdeadbeefu, 99, (1u << GJ_HUB_A) | (1u << GJ_STILL),
+                                   {37000, 13000, 5000, 9000, 3}, {-125, 7, 30}, GEARS_NONE, 12};
+    r->recs = g_recs;
+    r->nrecs = 2;
+    r->have_period = 1;
+    r->period_pairs = 0;
+    r->period_worst = 0;
+    r->period_limit = 84;
+    r->still_pairs = 1;
+    r->still_failed = 1;
+    r->have_first_fail = 1;
+    r->first_fail_frame = 1;
+    r->first_fail_checks = (1u << GJ_HUB_A) | (1u << GJ_STILL);
+    r->have_last_image = 1;
+    r->last_image_frame = 1;
+    r->have_bad_image = 1;
+    r->bad_image_frame = 1;
+    r->have_exception = 1;
+    r->exception_code = 0xc0000005u;
+    r->exception_address = 0x1234;
+    r->have_wait = 1;
+    r->wait_ms = 77;
+    r->timeout_ms = 60000;
+    r->elapsed_ms = 4567;
+    r->marker = "AGXW-PACKAGE-VERSION 0.21.0.0 J813 one tree";
+    r->message = "a message";
+}
+
+static void
+rows43_46_result(void)
+{
+    struct gears_result r;
+    char l[1400];
+    size_t n;
+
+    /* row 43: the first line of every outcome */
+    static const enum otest_outcome all[] = {OTEST_PASS, OTEST_NO_DEVICE, OTEST_SUBMIT_REFUSED, OTEST_MAP_ERROR,
+                                             OTEST_DEVICE_LOST_BEFORE_SUBMIT, OTEST_NO_COMPLETION,
+                                             OTEST_DEVICE_LOST_OTHER, OTEST_READBACK_DIFFERS, OTEST_TIMEOUT,
+                                             OTEST_SETUP_ERROR, OTEST_CRASH};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        char want[96], what[128];
+        gears_result_init(&r, all[i], GEARS_PHASE_WAIT);
+        n = gears_format(&r, g_text, sizeof g_text);
+        snprintf(want, sizeof want, "%s code=%d phase=wait\n", otest_outcome_word(all[i]), otest_outcome_code(all[i]));
+        snprintf(what, sizeof what, "first line: %s", want);
+        what[strlen(what) - 1] = '\0';
+        check(n > 0 && strncmp(g_text, want, strlen(want)) == 0, 43, what);
+    }
+    gears_result_init(&r, (enum otest_outcome)7, GEARS_PHASE_WAIT);
+    check(gears_format(&r, g_text, sizeof g_text) == 0 && g_text[0] == '\0', 43, "not an outcome: nothing");
+    gears_result_init(&r, OTEST_PASS, GEARS_PHASE_RESULT);
+    r.timeout_ms = 60000;
+    n = gears_format(&r, g_text, sizeof g_text);
+    check(n > 0 && streq(g_text, "pass code=0 phase=result\ntimeout-ms=60000 elapsed-ms=0\n"), 43,
+          "a bare pass: two lines, LF ends");
+
+    /* row 44: the fixed order and forms of a full result */
+    full_result(&r);
+    n = gears_format(&r, g_text, sizeof g_text);
+    static const char *const order[] = {"readback-differs code=30 phase=result", "cause=", "refused-env-count=",
+                                        "refused-env=", "call=", "removed=", "luid=", "dll=", "session=", "run=",
+                                        "shaders=", "frame=0 ", "frame=1 ", "period=", "first-fail=",
+                                        "image=last-frame.bmp", "image=first-bad-frame.bmp", "exception=",
+                                        "wait-ms=", "timeout-ms=", "marker=", "message="};
+    {
+        const char *p = g_text;
+        int in_order = n > 0;
+        for (size_t i = 0; i < sizeof order / sizeof order[0] && in_order; i++) {
+            if (strncmp(p, order[i], strlen(order[i])) != 0)
+                in_order = 0;
+            p = strchr(p, '\n');
+            p = p ? p + 1 : "";
+        }
+        check(in_order && *p == '\0', 44, "a full result's lines, each once, in the fixed order");
+    }
+    check(line_with(g_text, "cause=", l, sizeof l) && streq(l, "cause=checks-failed"), 44, "cause line");
+    check(line_with(g_text, "refused-env-count=", l, sizeof l) && streq(l, "refused-env-count=2") &&
+              line_with(g_text, "refused-env=", l, sizeof l) && streq(l, "refused-env=VK_X DXVK_Y"),
+          44, "the refused names in the off-screen test's form");
+    check(line_with(g_text, "call=", l, sizeof l) && streq(l, "call=Map hr=0x887a000a"), 44, "call and hr");
+    check(line_with(g_text, "removed=", l, sizeof l) && streq(l, "removed=0x00000000"), 44, "removed");
+    check(line_with(g_text, "luid=", l, sizeof l) && streq(l, "luid=00000000:0000abcd"), 44, "luid, the off-screen test's form");
+    check(line_with(g_text, "session=", l, sizeof l) && streq(l, "session=1"), 44, "session");
+    check(line_with(g_text, "run=", l, sizeof l) && streq(l, "run=offscreen frames=96 done=2 steps-per-pitch=8 size=256x256"),
+          44, "run line");
+    check(line_with(g_text, "shaders=", l, sizeof l) &&
+              streq(l, "shaders=embedded vs=12121212121212121212121212121212 ps=efefefefefefefefefefefefefefefef"),
+          44, "shaders line: the two container hashes");
+    check(line_with(g_text, "frame=0 ", l, sizeof l) &&
+              streq(l, "frame=0 crc=0x1a2b3c4d us=1234 cover=37437,13278,5281,9540,0 ring=2,-1,0 period=- still=- fails=-"),
+          46, "frame line (cover: bg, a, b, c, stray; ring: a, b, c)");
+    check(line_with(g_text, "frame=1 ", l, sizeof l) &&
+              streq(l, "frame=1 crc=0xdeadbeef us=99 cover=37000,13000,5000,9000,3 ring=-125,7,30 period=- still=12 "
+                       "fails=hub-a,still"),
+          46, "frame line with failures, by name");
+    check(line_with(g_text, "period=", l, sizeof l) && streq(l, "period=0 worst=0 limit=84 still=1 still-failed=1"), 44,
+          "period line, with the limit");
+    check(line_with(g_text, "first-fail=", l, sizeof l) && streq(l, "first-fail=1 checks=hub-a,still"), 44,
+          "first-fail line");
+    check(line_with(g_text, "image=last", l, sizeof l) && streq(l, "image=last-frame.bmp frame=1") &&
+              line_with(g_text, "image=first", l, sizeof l) && streq(l, "image=first-bad-frame.bmp frame=1"),
+          44, "image lines");
+    check(line_with(g_text, "exception=", l, sizeof l) && streq(l, "exception=0xc0000005 address=0x0000000000001234"), 44,
+          "exception line, the off-screen test's form");
+    check(line_with(g_text, "timeout-ms=", l, sizeof l) && streq(l, "timeout-ms=60000 elapsed-ms=4567"), 44,
+          "timeout and elapsed");
+    check(line_with(g_text, "marker=", l, sizeof l) && streq(l, "marker=AGXW-PACKAGE-VERSION 0.21.0.0 J813 one tree"),
+          44, "marker");
+
+    /* row 45: damaged values */
+    full_result(&r);
+    r.dll = "C:\\a\nb\tc\x7f.dll";
+    {
+        static char longmsg[600];
+        memset(longmsg, 'm', sizeof longmsg - 1);
+        longmsg[sizeof longmsg - 1] = '\0';
+        r.message = longmsg;
+        n = gears_format(&r, g_text, sizeof g_text);
+        check(line_with(g_text, "dll=", l, sizeof l) && streq(l, "dll=C:\\a?b?c?.dll"), 45, "control characters become ?");
+        check(line_with(g_text, "message=", l, sizeof l) && strlen(l) == 8 + 240 + 3 && streq(l + 8 + 240, "..."), 45,
+              "the message is cut at 240 bytes with ...");
+        static char longdll[1500];
+        memset(longdll, 'd', sizeof longdll - 1);
+        longdll[sizeof longdll - 1] = '\0';
+        r.dll = longdll;
+        n = gears_format(&r, g_text, sizeof g_text);
+        check(line_with(g_text, "dll=", l, sizeof l) && strlen(l) == 4 + 1024 + 3, 45, "the dll path is cut at 1024 bytes");
+    }
+
+    /* row 46 (and 45): 1000 frame lines at their longest fit with room to spare */
+    full_result(&r);
+    for (uint32_t i = 0; i < GEARS_FRAMES_MAX; i++)
+        g_recs[i] = (struct gears_rec){999, 0xffffffffu, 0xffffffffu, (1u << GJ_COUNT) - 1u,
+                                       {65536, 65536, 65536, 65536, 65536}, {-500, -500, -500}, 0xfffffffeu,
+                                       0xfffffffeu};
+    r.recs = g_recs;
+    r.nrecs = GEARS_FRAMES_MAX;
+    r.frames_asked = r.frames_done = GEARS_FRAMES_MAX;
+    {
+        static char longdll[1100], longmsg[300];
+        memset(longdll, 'd', sizeof longdll - 1);
+        memset(longmsg, 'm', sizeof longmsg - 1);
+        r.dll = longdll;
+        r.message = longmsg;
+        r.env_names = "VK_A VK_B VK_C VK_D VK_E VK_F VK_G VK_H";
+        n = gears_format(&r, g_text, sizeof g_text);
+        char what[120];
+        snprintf(what, sizeof what, "1000 longest frame lines and every field at its largest: %zu bytes, 8192 to spare", n);
+        check(n > 0 && n + 8192 <= GEARS_RESULT_MAX && !line_with(g_text, "frames-cut=", l, sizeof l), 46, what);
+        /* too small for the frame lines: they are left out and counted */
+        n = gears_format(&r, g_text, 8000);
+        check(n > 0 && n < 8000 && line_with(g_text, "frames-cut=", l, sizeof l) && streq(l, "frames-cut=1000") &&
+                  !line_with(g_text, "frame=", l, sizeof l) && line_with(g_text, "message=", l, sizeof l),
+              45, "too small for the frame lines: frames-cut=1000, the rest kept");
+        memset(g_text, 'Z', 200);
+        check(gears_format(&r, g_text, 100) == 0 && g_text[0] == '\0' && g_text[100] == 'Z', 45,
+              "too small even without them: 0, empty, nothing past the buffer");
+        check(gears_format(&r, g_text, 0) == 0, 45, "a zero buffer: 0");
+    }
+    gears_result_init(&r, OTEST_PASS, GEARS_PHASE_RESULT);
+    n = gears_format(&r, g_text, sizeof g_text);
+    {
+        char exact[128];
+        check(n > 0 && n < sizeof exact && gears_format(&r, exact, n + 1) == n && exact[n] == '\0', 45,
+              "exactly enough room");
+        check(gears_format(&r, exact, n) == 0, 45, "one byte short: nothing");
+    }
+}
+
 /* ------------------------------------------------------------ main */
 
 int
@@ -1546,6 +1812,8 @@ main(int argc, char **argv)
     rows22_27_shaders(argc > 1 ? argv[1] : NULL);
     rows28_31_scene();
     rows33_42_judge();
+    rows47_48_crc_bmp();
+    rows43_46_result();
     printf("gears core: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

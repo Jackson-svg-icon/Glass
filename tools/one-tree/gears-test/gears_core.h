@@ -318,7 +318,7 @@ struct gears_result {
     const struct gears_rec *recs; /* recs[0..nrecs) */
     uint32_t nrecs;
     int have_period;
-    uint32_t period_pairs, period_worst, still_pairs, still_failed;
+    uint32_t period_pairs, period_worst, period_limit, still_pairs, still_failed;
     int have_first_fail;
     uint32_t first_fail_frame, first_fail_checks;
     int have_last_image;
