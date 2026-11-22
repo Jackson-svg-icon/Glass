@@ -309,7 +309,9 @@ LOST_FUNCTIONS = ['AgxwG17rState', 'AgxwG17rSyncOutstanding', 'AgxwG17rDropOutst
                   # Item 17: the binds-dropped refusal, whose count the flush writes; items 17 and 18: the
                   # journal's writer itself.
                   'AgxwG17RenderBindsDroppedLocked', 'AgxwG17rRequestFlush', 'AgxwG17rRecord',
-                  'AgxwG17RenderJournal']
+                  'AgxwG17RenderJournal',
+                  # L8: the job-trace persist a refused open must not take over.
+                  'AgxwG17rSchedulePersist']
 # Each rule's own (absent before it: the cases FAIL, against fence-cases-boot2.c's stand-in when it needs one).
 LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'AgxwG17RenderProcessWalkedLocked',
                            'AgxwG17RenderProcessInflightLocked', 'AgxwG17rWriteBoot2Counts', 'AgxwG17rChurnCount']

@@ -100,6 +100,8 @@ static struct {
     unsigned lost_unsafe;             /* Lost seen set while the GPU could run */
     unsigned lock_errors;
     unsigned dirql_spinlocks, dirql_timer_arms; /* H1: a spin lock or a timer arm above DISPATCH_LEVEL */
+    unsigned persist_calls;                     /* L8: AgxwG17SessionPersistJob, and the last job it named */
+    const void *persisted_job;
     int bugchecked;
     ULONG bug_code;
     ULONG_PTR bug_p[4];
@@ -321,7 +323,12 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set)
 { (void)Adapter; (void)Set; }
 VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result)
-{ (void)Adapter; (void)Job; (void)Result; }
+{
+    (void)Adapter; (void)Result;
+    lm.persist_calls++;
+    if (Job != NULL)
+        lm.persisted_job = Job; /* G17.c:1681: p->job = Job, then AgxwG17JobTrace is written from p->job */
+}
 PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical)
 {
     (void)Size; (void)WriteCombined;
@@ -443,8 +450,6 @@ static void lost_journal_record(struct agxw_g17_ddi_journal *j, uint16_t ddi, ui
     lm.journal_count++;
     (agxw_g17_ddi_journal_record)(j, ddi, reason, status, where, detail);
 }
-static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
-{ St->PersistJob = Job; St->PersistResult = Result; }
 static VOID AgxwG17rPersistRefusal(AGXW_G17R_STATE *St) { (void)St; }
 static VOID AgxwG17rNoteComputeRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
                                        const struct ntasi_kmd_uapi_cmd_header *Header, const void *Payload,
@@ -1085,6 +1090,83 @@ static void t9_unified_success_above_dispatch(void)
            (unsigned)reset, lm.dirql_spinlocks);
 }
 
+/* ---- L8 (FAILURE-MODES-boot2-fence.md L8-1..L8-4): a refused open never replaces an accepted
+ * job's persisted trace. */
+#define OCHECK(cond, ...) do {                                                  \
+        printf("%s L8 %s: ", (cond) ? "PASS" : "FAIL", lcase);                  \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) lfails++;                                                  \
+    } while (0)
+
+/* The flush the next PASSIVE journal write makes (outside DeviceLock). */
+static void ldrain(void)
+{
+    (void)InterlockedExchange(&lst.JournalUrgent, 1);
+    (void)InterlockedExchange(&lst.JournalDirty, 1);
+    AgxwG17RenderFlushJournal(&lm.adapter);
+}
+
+/* VM v's first submit opens its job: accepted (published) or refused BUSY (job item 90). */
+static struct agxw_g17_job *lopen(ULONG v, UINT fence, int accepted)
+{
+    lvm_empty(v);
+    lm.open_result = accepted ? 0 : AGXW_G17_JOB_ERR_BUSY;
+    lm.open_published = accepted;
+    (void)lsubmit(v, fence);
+    lm.open_result = 0;
+    lm.open_published = 0;
+    return lst.Vm[v].Job;
+}
+
+/* L8-1: the accepted job's trace already written, then a second process's refused open. */
+static void o1_refused_open_keeps_written_trace(void)
+{
+    struct agxw_g17_job *a, *b;
+    unsigned calls;
+
+    lbegin("o1_refused_open_keeps_written_trace");
+    a = lopen(1, 11, 1);
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    AgxwG17rSchedulePersist(&lst, a, 0); /* as a stall or a loss of the accepted job does */
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    ldrain();
+    calls = lm.persist_calls;
+    b = lopen(2, 12, 0);
+    ldrain();
+    OCHECK(a != NULL && a->published && b != NULL && !b->published && lm.persisted_job == a && lst.PersistJob != b,
+           "L8-1: after the accepted job's trace is written, a refused open does not replace it (persisted %s, "
+           "%u more persists)", lm.persisted_job == a ? "the accepted job" : lm.persisted_job == b ? "the refused job"
+                                                                                                : "another",
+           lm.persist_calls - calls);
+}
+
+/* L8-2: an accepted job not yet persisted, then a refused open: not scheduled either. */
+static void o2_refused_open_not_scheduled(void)
+{
+    struct agxw_g17_job *a, *b;
+
+    lbegin("o2_refused_open_not_scheduled");
+    a = lopen(1, 11, 1);
+    b = lopen(2, 12, 0);
+    ldrain();
+    OCHECK(a != NULL && a->published && b != NULL && lm.persisted_job != b && lst.PersistJob != b,
+           "L8-2: with an accepted job in the session, a refused open's trace is never scheduled, so no later "
+           "persist can write it (persisted %s)", lm.persisted_job == b ? "the refused job" : "nothing of it");
+}
+
+/* L8-4 (a guard): with no accepted job, a refused open's trace is still persisted. */
+static void o3_only_refusal_persisted(void)
+{
+    struct agxw_g17_job *b;
+
+    lbegin("o3_only_refusal_persisted");
+    b = lopen(1, 11, 0);
+    ldrain();
+    OCHECK(b != NULL && lm.persisted_job == b,
+           "L8-4: the refused open of the session's first job is still persisted (it is the only evidence)");
+}
+
 /* ---- M3's calls (FAILURE-MODES-boot2-fence.md W1-W12). */
 #define WCHECK(cond, ...) do {                                                  \
         printf("%s M3 %s: ", (cond) ? "PASS" : "FAIL", lcase);                  \
@@ -1609,6 +1691,9 @@ int main(void)
     t7_stop_above_dispatch_no_lock();
     t8_off_success_above_dispatch();
     t9_unified_success_above_dispatch();
+    o1_refused_open_keeps_written_trace();
+    o2_refused_open_not_scheduled();
+    o3_only_refusal_persisted();
     w1_walked_published();
     w2_walked_queued();
     w3_refused_not_walked();
