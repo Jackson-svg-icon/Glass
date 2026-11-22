@@ -16,17 +16,19 @@ static int walk_refuse(struct agxw_j813_walk_report *r, uint32_t code, uint32_t 
     return -(int)code;
 }
 
-int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
+int agxw_j813_resource_walk_ex(const uint8_t *list, size_t bytes,
     struct agxw_j813_resource memory[AGXW_J813_UNIFIED_POOL_RESOURCES], size_t *count,
-    struct agxw_j813_walk_report *report)
+    size_t *interrupt_count, struct agxw_j813_walk_report *report)
 {
     struct agxw_j813_walk_report local, *r = report != NULL ? report : &local;
     uint32_t entries;
     size_t found = 0;
+    size_t irqs = 0;
 
     memset(r, 0, sizeof(*r));
     r->first_bad_index = UINT32_MAX;
     if (count != NULL) *count = 0;
+    if (interrupt_count != NULL) *interrupt_count = 0;
     if (list == NULL || memory == NULL || count == NULL ||
         bytes < AGXW_J813_CM_LIST_HEADER_BYTES)
         return walk_refuse(r, AGXW_J813_WALK_ARGUMENT, UINT32_MAX, 0);
@@ -48,6 +50,14 @@ int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
             r->private_entries++;
             continue;
         }
+        if (d[0] == AGXW_J813_CM_TYPE_INTERRUPT) {
+            if (irqs >= AGXW_J813_MAX_INTERRUPTS) {
+                r->other++;
+                return walk_refuse(r, AGXW_J813_WALK_OTHER_TYPE, i, d[0]);
+            }
+            irqs++;
+            continue;
+        }
         if (d[0] != AGXW_J813_CM_TYPE_MEMORY) {
             r->other++;
             return walk_refuse(r, AGXW_J813_WALK_OTHER_TYPE, i, d[0]);
@@ -65,7 +75,15 @@ int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
     if (found != AGXW_J813_UNIFIED_RESOURCES && found != AGXW_J813_UNIFIED_POOL_RESOURCES)
         return walk_refuse(r, AGXW_J813_WALK_TOO_FEW, UINT32_MAX, 0);
     *count = found;
+    if (interrupt_count != NULL) *interrupt_count = irqs;
     return 0;
+}
+
+int agxw_j813_resource_walk(const uint8_t *list, size_t bytes,
+    struct agxw_j813_resource memory[AGXW_J813_UNIFIED_POOL_RESOURCES], size_t *count,
+    struct agxw_j813_walk_report *report)
+{
+    return agxw_j813_resource_walk_ex(list, bytes, memory, count, NULL, report);
 }
 
 int agxw_j813_unified_resources_with_pool(
@@ -92,7 +110,7 @@ int agxw_j813_unified_resources_with_pool(
     if (memory == NULL || overlap == NULL ||
         (count != AGXW_J813_UNIFIED_RESOURCES &&
          count != AGXW_J813_UNIFIED_POOL_RESOURCES) ||
-        interrupt_count != 0) return -1;
+        interrupt_count > AGXW_J813_MAX_INTERRUPTS) return -1;
     memset(&result, 0, sizeof(result));
     memset(&local_pool, 0, sizeof(local_pool));
     for (size_t i = 0; i < count; i++) {

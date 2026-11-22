@@ -313,6 +313,10 @@ struct _AGXW_ADAPTER {
     /* ... and what the journal's flush writer reads (km/AppleAgxWddmG17Render.c). */
     PVOID PhysicalDeviceObject;
     volatile LONG SetRootCalls, SetRootNumEntries;
+    /* 0.45.0.0 Pillar 1: G17 hardware IRQ counters for AgxwG17rWriteIrqCounts. */
+    ULONG J813InterruptCount;
+    volatile LONG G17IrqArmed, G17IrqInBoot, G17IrqOverflow, G17IrqMessages[2], G17IrqWakeDpc, G17IrqSilenceDiscards;
+    volatile LONG IsrEntries, IsrClaims, IsrUnclaimedEntries, HardwareCompletionPollFireCount, HardwareCompletionPollArmCount;
 };
 
 /* The driver's own declarations the copied code calls (km/AppleAgxWddm.h);
@@ -323,6 +327,10 @@ BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter);
 BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter);
 BOOLEAN AgxwTdrSubmitAdmissionOpen(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17IrqRingHasPending(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17IrqActive(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionWakeFromG17Irq(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG Status, ULONG Where,
                           ULONGLONG Detail);
 VOID AgxwG17RenderJournalPresentDrainRefused(PAGXW_ADAPTER Adapter, ULONG Flags, ULONG Fence);

@@ -386,6 +386,9 @@ BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter)
         lm.dirql_timer_arms++; /* H1: KeSetTimer is limited to DISPATCH_LEVEL */
     return TRUE;
 }
+BOOLEAN AgxwCompletionWakeFromG17Irq(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+BOOLEAN AgxwG17IrqRingHasPending(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
+BOOLEAN AgxwG17IrqActive(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
 /* Process.c's dropped-update mark: one drop for lm.drops_marked. */
 BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count, uint64_t *FirstVa,
                                         ULONG *Detail, ULONG *Operation, ULONG *Level, ULONG *Flags)

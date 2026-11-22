@@ -204,6 +204,9 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG ShadowLeases;
     volatile LONG FlushTlb;
     volatile LONG FirstNotifyJournaled;
+    /* 0.45.0.0 Pillar 1: 1 when an inflight job is in a no-IRQ phase (TA split
+     * wait or one-time compute queue install); 0 during IRQ-driven DRAW/COMPUTE/idle. */
+    volatile LONG FastPollNeeded;
     /* Idle firmware service: with no generation in flight nothing else drains
      * the mailboxes and report rings (the firmware's periodic reports keep
      * arriving), so the poll keeps running and calls agxw_g17_boot_poll every
@@ -978,6 +981,68 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
     }
 }
 
+static VOID AgxwG17rWriteIrqCounts(PAGXW_ADAPTER Adapter, HANDLE Key)
+{
+    static const PCWSTR names[11] = {
+        L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
+        L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
+        L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
+        L"AgxwG17PollFires",       L"AgxwG17PollArms"};
+    UNICODE_STRING name;
+    ULONG values[11];
+    ULONG i;
+
+    values[0] = Adapter->J813InterruptCount;
+    values[1] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
+    values[2] = (ULONG)InterlockedCompareExchange(&Adapter->IsrEntries, 0, 0);
+    values[3] = (ULONG)InterlockedCompareExchange(&Adapter->IsrClaims, 0, 0);
+    values[4] = (ULONG)InterlockedCompareExchange(&Adapter->IsrUnclaimedEntries, 0, 0);
+    values[5] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqMessages[0], 0, 0);
+    values[6] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqMessages[1], 0, 0);
+    values[7] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqWakeDpc, 0, 0);
+    values[8] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqOverflow, 0, 0);
+    values[9] = (ULONG)InterlockedCompareExchange(&Adapter->HardwareCompletionPollFireCount, 0, 0);
+    values[10] = (ULONG)InterlockedCompareExchange(&Adapter->HardwareCompletionPollArmCount, 0, 0);
+    for (i = 0; i < RTL_NUMBER_OF(values); i++)
+    {
+        RtlInitUnicodeString(&name, names[i]);
+        (VOID)ZwSetValueKey(Key, &name, 0, REG_DWORD, &values[i], (ULONG)sizeof(values[i]));
+    }
+}
+
+static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
+{
+    LONG need = 0;
+
+    if (St == NULL)
+        return;
+    if (St->SharedContext != 0u)
+    {
+        if (St->InflightSlot != 0u && St->InflightSlot < AGXW_G17R_SLOTS)
+        {
+            struct agxw_g17_job *job = St->Vm[St->InflightSlot].Job;
+            if (job != NULL &&
+                (job->inflight_phase == AGXW_G17_JOB_PHASE_TA ||
+                 job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL))
+                need = 1;
+        }
+    }
+    else
+    {
+        for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
+        {
+            if (St->Vm[v].Inflight && St->Vm[v].Job != NULL &&
+                (St->Vm[v].Job->inflight_phase == AGXW_G17_JOB_PHASE_TA ||
+                 St->Vm[v].Job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL))
+            {
+                need = 1;
+                break;
+            }
+        }
+    }
+    (VOID)InterlockedExchange(&St->FastPollNeeded, need);
+}
+
 _Use_decl_annotations_
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
 {
@@ -1030,6 +1095,7 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
                                    (ULONG)sizeof(st->JournalCopy));
             AgxwG17rWriteSetRootCounts(st, key);
             AgxwG17rWriteBoot2Counts(st, key);
+            AgxwG17rWriteIrqCounts(Adapter, key);
             if (urgent != 0)
                 (VOID)ZwFlushKey(key);
             ZwClose(key);
@@ -2170,6 +2236,7 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     St->InflightSlot = 0u;
     St->PendingHead = 0u;
     St->PendingCount = 0u;
+    (VOID)InterlockedExchange(&St->FastPollNeeded, 0);
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
         AgxwPrimaryWritesQuarantineLocked(St->Adapter, &St->Vm[v].PrimaryWrites);
@@ -2670,6 +2737,7 @@ completed:
         Vm->InflightFence = Fence;
         if (St->SharedContext != 0u)
             St->InflightSlot = Slot;
+        AgxwG17rSyncFastPollLocked(St);
         if (Vm->Submits++ == 0u)
         {
             Vm->JournaledFence = Fence; /* A9: its first service pass is journaled */
@@ -3332,6 +3400,14 @@ BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter)
 }
 
 _Use_decl_annotations_
+BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    return st != NULL && InterlockedCompareExchange(&st->FastPollNeeded, 0, 0) != 0;
+}
+
+_Use_decl_annotations_
 BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
@@ -3422,7 +3498,10 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     result = agxw_g17_job_service(vm->Job, &tag);
     agxw_g17_stall_serviced(&St->Stall, Slot, vm->InflightFence, result);
     if (result == AGXW_G17_JOB_SERVICE_PENDING)
+    {
+        AgxwG17rSyncFastPollLocked(St);
         return 0;
+    }
     if (vm->PrimaryWrites != NULL && result >= 0 &&
         (result != AGXW_G17_JOB_SERVICE_RETIRED || tag != vm->InflightFence ||
          !agxw_g17_job_retirement_proven(vm->Job) ||
@@ -3453,6 +3532,7 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     vm->Inflight = FALSE;
     if (St->InflightSlot == Slot)
         St->InflightSlot = 0u;
+    AgxwG17rSyncFastPollLocked(St);
     if (vm->Retired++ == 0u)
         AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS,
                        AGXW_G17R_WHERE(Slot, vm->Context, 0),
@@ -3586,8 +3666,10 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
     {
         ULONGLONG now = KeQueryInterruptTime();
 
-        if (St->IdleServiceMs != 0u && St->Boot->running && !St->Boot->faulted &&
-            now - St->LastIdlePoll >= (ULONGLONG)St->IdleServiceMs * 10000u)
+        if (St->Boot->running && !St->Boot->faulted &&
+            (AgxwG17IrqRingHasPending(St->Adapter) ||
+             (St->IdleServiceMs != 0u &&
+              now - St->LastIdlePoll >= (ULONGLONG)St->IdleServiceMs * 10000u)))
         {
             int result = agxw_g17_boot_poll(St->Boot);
 
@@ -3764,6 +3846,14 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
                 break;
         }
     }
+    /* Pillar 1: if drain_reports hit REPORT_LIMIT (128) or new IRQ messages
+     * landed during notify, re-queue the completion worker immediately; if
+     * an inflight job entered a no-IRQ phase (TA split / compute install),
+     * shorten the completion timer to 500 us. */
+    if (AgxwG17IrqRingHasPending(Adapter) || agxw_g17_boot_reports_pending(st->Boot))
+        (VOID)AgxwCompletionWakeFromG17Irq(Adapter);
+    if (AgxwG17RenderNeedsFastPoll(Adapter))
+        (VOID)AgxwCompletionArmPoll(Adapter);
     /* Urgent fault/refusal/job-trace persists run immediately; routine dirty
      * telemetry is offloaded to DelayedWorkQueue at the 1 s rate limit so
      * HardwareCompletionPollWorkItem (CriticalWorkQueue) never stalls in the

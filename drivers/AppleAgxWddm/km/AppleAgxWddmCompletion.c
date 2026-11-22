@@ -28,11 +28,15 @@
  * this pump added 5ms mean / 10ms worst-case to every GPU completion -- 30% of
  * a 60Hz frame, and more than a whole frame at 120Hz. */
 #define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (2ll * AGXW_100NS_PER_MS)
-/* G17 render has no completion IRQ wired: use a high-resolution 500 us poll
- * while GPU work is in flight and relax to 16 ms when idle (health poll only)
- * to drop both active completion latency and idle wakeups. */
+/* G17 completion timer rates:
+ * - When Pillar 1 hardware GPU completion IRQ (AIC 1126/1130) is active, the
+ *   ISR->DPC->worker wakes completion directly; the timer relaxes to a 25 ms
+ *   dead-man watchdog except during phases that emit no firmware IRQ (TA split
+ *   wait or one-time compute queue install), which use 500 us.
+ * - On legacy no-IRQ firmware (0 interrupts), use 500 us busy / 16 ms idle. */
 #define AGXW_G17_HARDWARE_POLL_BUSY_100NS (AGXW_100NS_PER_MS / 2ll)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
+#define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (25ll * AGXW_100NS_PER_MS)
 /* Stage B 3d: the bound is AGXW_KMD_COMPLETION_QUIESCE_MS (50 s), measured. */
 #define AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS (-10000ll)
 #define AGXW_COMPLETION_QUIESCE_FIXED_POINT_PASSES 8u
@@ -114,7 +118,8 @@ static BOOLEAN AgxwCompletionHasHardwareOrFenceWork(
                  &Adapter->ApplicationRingTail, 0, 0)) ||
             /* G17 render: no interrupt; this poll is the only pump. */
             (AgxwUsesG17Backend(Adapter) &&
-             AgxwG17RenderWorkOutstanding(Adapter)));
+             (AgxwG17RenderWorkOutstanding(Adapter) ||
+              AgxwG17IrqRingHasPending(Adapter))));
 }
 
 static VOID AgxwCompletionUpdateActivePeak(
@@ -1240,7 +1245,15 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
         !AgxwCompletionHasHardwareOrFenceWork(Adapter))
         return FALSE;
     if (AgxwUsesG17Backend(Adapter)) {
-        if (AgxwG17RenderFencesOutstanding(Adapter)) {
+        if (AgxwG17IrqActive(Adapter)) {
+            if (AgxwG17RenderNeedsFastPoll(Adapter)) {
+                delay100ns = AGXW_G17_HARDWARE_POLL_BUSY_100NS;
+                fast_needed = TRUE;
+            } else {
+                delay100ns = AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS;
+                fast_needed = FALSE;
+            }
+        } else if (AgxwG17RenderFencesOutstanding(Adapter)) {
             delay100ns = AGXW_G17_HARDWARE_POLL_BUSY_100NS;
             fast_needed = TRUE;
         } else {
@@ -1283,11 +1296,18 @@ BOOLEAN AgxwCompletionArmMailboxRetry(PAGXW_ADAPTER Adapter)
     return AgxwCompletionArmHardwarePoll(Adapter);
 }
 
-/* G17 render: arm the 2 ms poll after a submit or a timeout. */
+/* G17 render: arm the completion timer (watchdog or fast-poll) after a submit or timeout. */
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter)
 {
     return AgxwCompletionArmHardwarePoll(Adapter);
+}
+
+/* 0.45.0.0 Pillar 1: wake the PASSIVE completion worker directly from G17 IRQ DPC. */
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionWakeFromG17Irq(PAGXW_ADAPTER Adapter)
+{
+    return AgxwCompletionQueueHardwarePollWorker(Adapter);
 }
 
 static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
@@ -1339,7 +1359,8 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
             InterlockedCompareExchange(
                 &Adapter->FenceDependencyPendingCount, 0, 0) > 0 ||
             (AgxwUsesG17Backend(Adapter) &&
-             AgxwG17RenderWorkOutstanding(Adapter)));
+             (AgxwG17RenderWorkOutstanding(Adapter) ||
+              AgxwG17IrqRingHasPending(Adapter))));
 }
 
 static BOOLEAN AgxwCompletionQueueHardwarePollWorker(

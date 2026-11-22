@@ -217,6 +217,9 @@ BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter)
             return TRUE;
     return FALSE;
 }
+BOOLEAN AgxwG17IrqRingHasPending(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
+BOOLEAN AgxwG17IrqActive(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
+BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
 VOID AgxwG17RenderJournal(PAGXW_ADAPTER Adapter, USHORT Ddi, USHORT Reason, LONG Status, ULONG Where,
                           ULONGLONG Detail)
 {

@@ -328,7 +328,8 @@ LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'Ag
                            'AgxwG17rParkSharedJobLocked', 'AgxwG17rHandOffToVmLocked',
                            'AgxwG17rDrainPendingLocked', 'AgxwG17rServiceActiveLocked',
                            'AgxwG17RenderSetRootLocked', 'AgxwG17RenderProcessPublishedLocked',
-                           'AgxwG17RenderFlushAsidLocked']
+                           'AgxwG17RenderFlushAsidLocked', 'AgxwG17rSyncFastPollLocked',
+                           'AgxwG17rWriteIrqCounts', 'AgxwG17RenderNeedsFastPoll']
 LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_LEAF_EDIT', 'AGXW_G17R_STATE']
 
 

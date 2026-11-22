@@ -307,12 +307,73 @@ static void test_unified_resources_16_and_17(void)
     check(agxw_j813_unified_resources(k_valid_17, 18u, 0u, test_ram_overlap,
                                       &ctx, &inv) < 0,
           "count 18 rejected by unified_resources");
+
+    /* 0.45.0.0 Pillar 1: 0, 1, and 2 hardware interrupts accepted; 3 rejected. */
+    memset(&ctx, 0, sizeof(ctx));
+    check(agxw_j813_unified_resources_with_pool(
+              k_valid_17, 17u, 1u, test_ram_overlap, &ctx,
+              &inv, &local_pool, &has_local_pool) == 0 &&
+              has_local_pool == 1u,
+          "17-resource + 1 IRQ admitted");
+    check(agxw_j813_unified_resources_with_pool(
+              k_valid_17, 17u, 2u, test_ram_overlap, &ctx,
+              &inv, &local_pool, &has_local_pool) == 0 &&
+              has_local_pool == 1u,
+          "17-resource + 2 IRQs (GFX 998 + GFX1 999) admitted");
+    check(agxw_j813_unified_resources_with_pool(
+              k_valid_17, 17u, 3u, test_ram_overlap, &ctx,
+              &inv, &local_pool, &has_local_pool) < 0 &&
+              has_local_pool == 0u,
+          "17-resource + 3 IRQs rejected");
+}
+
+static void test_walk_interrupts(void)
+{
+    uint8_t list[AGXW_J813_CM_LIST_HEADER_BYTES +
+                 AGXW_J813_CM_MAX_PARTIALS * AGXW_J813_CM_DESCRIPTOR_BYTES];
+    struct agxw_j813_resource mem[AGXW_J813_UNIFIED_POOL_RESOURCES];
+    struct agxw_j813_walk_report report;
+    size_t count = 0u, irqs = 99u;
+    size_t bytes;
+
+    /* 17 memory + 17 private + 2 interrupts (998, 999) = 36 partials. */
+    bytes = build_cm_list(list, sizeof(list), k_valid_17, 17u, 1);
+    wr32(list + 16, 36u);
+    memset(list + bytes, 0, 2u * AGXW_J813_CM_DESCRIPTOR_BYTES);
+    list[bytes + 0] = (uint8_t)AGXW_J813_CM_TYPE_INTERRUPT;
+    list[bytes + AGXW_J813_CM_DESCRIPTOR_BYTES + 0] = (uint8_t)AGXW_J813_CM_TYPE_INTERRUPT;
+    bytes += 2u * AGXW_J813_CM_DESCRIPTOR_BYTES;
+    check(agxw_j813_resource_walk_ex(list, bytes, mem, &count, &irqs, &report) == 0 &&
+              count == 17u && irqs == 2u && report.code == AGXW_J813_WALK_OK,
+          "17 memory + 2 interrupt descriptors accepted");
+
+    /* 3rd interrupt descriptor MUST be rejected. */
+    wr32(list + 16, 37u);
+    memset(list + bytes, 0, AGXW_J813_CM_DESCRIPTOR_BYTES);
+    list[bytes + 0] = (uint8_t)AGXW_J813_CM_TYPE_INTERRUPT;
+    bytes += AGXW_J813_CM_DESCRIPTOR_BYTES;
+    check(agxw_j813_resource_walk_ex(list, bytes, mem, &count, &irqs, &report) < 0 &&
+              report.code == AGXW_J813_WALK_OTHER_TYPE &&
+              report.first_bad_type == AGXW_J813_CM_TYPE_INTERRUPT &&
+              count == 0u && irqs == 0u,
+          "3rd interrupt descriptor rejected");
+
+    /* Non-memory / non-interrupt (Port = 1) still rejected. */
+    bytes = build_cm_list(list, sizeof(list), k_valid_17, 17u, 1);
+    wr32(list + 16, 35u);
+    memset(list + bytes, 0, AGXW_J813_CM_DESCRIPTOR_BYTES);
+    list[bytes + 0] = 1u; /* CmResourceTypePort */
+    bytes += AGXW_J813_CM_DESCRIPTOR_BYTES;
+    check(agxw_j813_resource_walk_ex(list, bytes, mem, &count, &irqs, &report) < 0 &&
+              report.code == AGXW_J813_WALK_OTHER_TYPE && report.first_bad_type == 1u,
+          "CmResourceTypePort rejected");
 }
 
 int main(void)
 {
     test_walk_16_and_17();
     test_unified_resources_16_and_17();
+    test_walk_interrupts();
     printf("agxw-j813-resources: OK (%d checks)\n", g_checks);
     return 0;
 }

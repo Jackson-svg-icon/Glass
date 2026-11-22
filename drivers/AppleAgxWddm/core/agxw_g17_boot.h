@@ -162,6 +162,17 @@ struct agxw_g17_boot_ops {
     /* Optional ASID-scoped invalidation: dsb sy; tlbi aside1os, asid<<48;
      * dsb sy; isb. When NULL, callers fall back to tlbi_all. */
     void (*tlbi_asid)(void *context, uint32_t asid);
+    /* Optional ISR-owned I2A FIFO consumer (Pillar 1 hardware completion IRQ).
+     * When non-NULL, rx_fill() pops messages exclusively through rx_pop()
+     * (backed by the DIRQL ISR's lock-free SPSC ring) and never reads hardware
+     * I2A_CONTROL/I2A_RECV0/I2A_RECV1 unsynchronized. Returns 1 if a message
+     * was popped into (*low, *high), 0 if empty. */
+    int (*rx_pop)(void *context, uint32_t role, uint64_t *low, uint64_t *high);
+    /* Optional power-gate hook for DIRQL ISR gating: called with powered_on=1
+     * right after PMGR GPX+GFX reach PS_ACTIVE (before CPU_START_GFX1), and
+     * with powered_on=0 right after stop_confirm confirms both CPUs stopped
+     * and BEFORE power_off_domain(PMGR_GFX). */
+    void (*on_power_state)(void *context, uint32_t powered_on);
 };
 
 struct agxw_g17_boot_config {
@@ -571,6 +582,9 @@ int agxw_g17_boot_send_control(struct agxw_g17_boot *boot, uint32_t role, uint64
 /* One bounded polling step: service both mailboxes, drain report rings
  * (accumulating `signalled`), fail on a recovery report or crash. */
 int agxw_g17_boot_poll(struct agxw_g17_boot *boot);
+/* Non-zero if any GFX/GFX1 report or trace ring still has consumer != producer
+ * (e.g., after drain_reports hit REPORT_LIMIT = 128). */
+int agxw_g17_boot_reports_pending(struct agxw_g17_boot *boot);
 void agxw_g17_boot_sleep(struct agxw_g17_boot *boot, uint32_t us);
 /* Publish TTBAT[ctx] = (ttb0, ttb1), each already tagged `| 1 | ctx << 48`,
  * under the handoff lock; refuses a non-empty slot; then invalidates. */

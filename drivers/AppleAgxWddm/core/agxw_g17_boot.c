@@ -345,6 +345,27 @@ static void rx_fill(struct agxw_g17_boot *b, uint32_t role)
     if (b->powered_off)
         return;
 
+    if (b->ops.rx_pop != NULL)
+    {
+        uint64_t low = 0, high = 0;
+        while (ring->count < RX_RING &&
+               b->ops.rx_pop(b->ops.context, role, &low, &high) != 0)
+        {
+            uint32_t slot = (ring->head + ring->count) % RX_RING;
+            ring->payload[slot] = low;
+            ring->endpoint[slot] = (uint8_t)(high & 0xffu);
+            if ((high & UINT64_C(0xffffff00)) != 0u)
+            {
+                b->trace.role[role].unexpected++;
+                b->trace.role[role].last_unexpected = high;
+                b->trace.role[role].last_unexpected_endpoint = 0xffffffffu;
+            }
+            ring->count++;
+        }
+        barrier(b); /* dma_rmb before any consumer reads shared memory */
+        return;
+    }
+
     while (ring->count < RX_RING &&
            (hw_read32(b, window, I2A_CONTROL) & CONTROL_EMPTY) == 0u)
     {
@@ -1401,6 +1422,8 @@ static int run(struct agxw_g17_boot *b)
     if ((status = power_domain(b, 0, PMGR_GPX)) != 0 ||
         (status = power_domain(b, 1, PMGR_GFX)) != 0)
         return status;
+    if (b->ops.on_power_state != NULL)
+        b->ops.on_power_state(b->ops.context, 1u);
     enter(b, AGXW_G17_STAGE_IDENTITY);
     if ((status = identity(b)) != 0)
         return status;
@@ -1524,6 +1547,29 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *b)
     if (!usable(b))
         return AGXW_G17_BOOT_ERR_STATE;
     return poll_step(b);
+}
+
+int agxw_g17_boot_reports_pending(struct agxw_g17_boot *b)
+{
+    uint8_t *p;
+    if (!usable(b))
+        return 0;
+    p = private_cpu(b);
+    if (p == NULL)
+        return 0;
+    for (uint32_t role = 0; role < AGXW_G17_ROLES; role++)
+    {
+        for (uint32_t c = 0; c < 2u; c++)
+        {
+            size_t cursor = status_a[role] + report_channels[c].cursor;
+            uint32_t capacity = report_channels[c].capacity;
+            uint32_t consumer = ld32(p, cursor);
+            uint32_t producer = ld32(p, cursor + 0x20u);
+            if (consumer < capacity && producer < capacity && consumer != producer)
+                return 1;
+        }
+    }
+    return 0;
 }
 
 void agxw_g17_boot_sleep(struct agxw_g17_boot *b, uint32_t us)
@@ -1999,6 +2045,9 @@ int agxw_g17_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
         out->domain = PMGR_GFX;
         return AGXW_G17_BOOT_ERR_STATE;
     }
+    /* Disarm DIRQL mailbox ISR before cutting PMGR_GFX power (SError safety). */
+    if (b->ops.on_power_state != NULL)
+        b->ops.on_power_state(b->ops.context, 0u);
     /* 3. GFX, then GPX, each confirmed OFF; GPX untouched if GFX is not. */
     if ((status = power_off_domain(b, PMGR_GFX, &out->power_gfx)) != 0) {
         out->step = AGXW_G17_GPU_OFF_STEP_POWER;

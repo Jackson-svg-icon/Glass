@@ -4242,6 +4242,17 @@ typedef struct _AGXW_ADAPTER {
     /* 0.44.0.0 Pillar 3: currently scanning direct surface on DCP (appended at
      * 0x5be28; all earlier crash-decoder offsets unchanged). */
     PAGXW_DISPLAY_SCANOUT_SURFACE DisplayCurrentScanoutSurface;
+    /* 0.45.0.0 Pillar 1: J813 hardware GPU completion IRQ state (appended at
+     * 0x5be30; all earlier crash-decoder offsets unchanged). */
+    ULONG J813InterruptCount;
+    volatile LONG G17IrqArmed;          /* 0=off/unmapped, 1=active, 2=silence-discard */
+    volatile LONG G17IrqInBoot;         /* 1 during AgxwG17BootSession, 0 in runtime */
+    volatile LONG G17IrqOverflow;
+    volatile LONG G17IrqMessages[2];    /* [0]=GFX (AIC 1126), [1]=GFX1 (AIC 1130) */
+    volatile LONG G17IrqWakeDpc;
+    volatile LONG G17IrqSilenceDiscards;
+    PVOID G17IrqRings;                  /* non-paged retained per-role SPSC rings */
+    PUCHAR G17IrqWindows[2];            /* mapped GFX/GFX1 ASCWrap v6 register windows */
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4642,8 +4653,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  *    G17LocalPoolReady (4 B) appended from 0x5bdf8 (all earlier offsets unchanged);
  * -> 0x5be28 for 0.44.0.0's HardwareCompletionPollExTimer (8 B),
  *    HardwareCompletionPollFastArmed (4 B) and tail pad (4 B) appended at 0x5be18;
- * -> 0x5be30 for DisplayCurrentScanoutSurface (8 B) appended at 0x5be28. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5be30u,
+ * -> 0x5be30 for DisplayCurrentScanoutSurface (8 B) appended at 0x5be28;
+ * -> 0x5be68 for 0.45.0.0 Pillar 1 G17 hardware IRQ state (56 B) appended at 0x5be30. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5be68u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5259,6 +5271,15 @@ BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter);
 /* Any IRQL: a G17 fence is queued or running (not yet reported). The preempt
  * acknowledgement waits on it (FAILURE-MODEL.md A8). */
 BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
+/* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
+ * completion IRQ (TA split wait or one-time compute queue install). */
+BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
+/* 0.45.0.0 Pillar 1: J813 hardware GPU completion IRQ (AppleAgxWddmG17.c). */
+BOOLEAN AgxwG17InterruptRoutine(_Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG MessageNumber);
+BOOLEAN AgxwG17IrqRingHasPending(_In_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17IrqActive(_In_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17IrqSilence(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionWakeFromG17Irq(_Inout_ PAGXW_ADAPTER Adapter);
 /* Any IRQL: a CPU-completed fence `Fence` must wait because an older G17
  * fence is still queued or running (journaled once per held fence). */
 BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence);

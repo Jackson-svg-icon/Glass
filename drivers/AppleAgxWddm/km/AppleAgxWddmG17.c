@@ -80,6 +80,7 @@ struct agxw_g17_prewarm
 
 struct agxw_g17_platform
 {
+    PAGXW_ADAPTER adapter;
     PUCHAR windows[AGXW_G17_WINDOWS];
     SIZE_T window_lengths[AGXW_G17_WINDOWS];
     /* The GPU off confirmed (AgxwG17SessionGpuOffLocked): no register window
@@ -191,6 +192,332 @@ static void AgxwG17Write64(void *Context, uint32_t Window, uint32_t Offset, uint
     PUCHAR reg = AgxwG17Reg((struct agxw_g17_platform *)Context, Window, Offset, 8);
     if (reg)
         WRITE_REGISTER_ULONG64((volatile ULONG64 *)reg, Value);
+}
+
+/* ---- 0.45.0.0 Pillar 1: G17 hardware GPU completion IRQ & SPSC rings -------------- */
+
+#define AGXW_G17_IRQ_RING_SLOTS 256u
+#define AGXW_G17_IRQ_RING_MASK (AGXW_G17_IRQ_RING_SLOTS - 1u)
+#define AGXW_G17_IRQ_DRAIN_LIMIT 64u
+#define AGXW_G17_I2A_CONTROL 0x8114u
+#define AGXW_G17_I2A_EMPTY (1u << 17)
+#define AGXW_G17_I2A_RECV0 0x8830u
+#define AGXW_G17_I2A_RECV1 0x8838u
+
+typedef struct _AGXW_G17_IRQ_ENTRY
+{
+    uint64_t Low;
+    uint64_t High;
+} AGXW_G17_IRQ_ENTRY;
+
+typedef struct _AGXW_G17_IRQ_RING
+{
+    volatile LONG Head;
+    volatile LONG Tail;
+    volatile LONG ProducerBusy;
+    volatile LONG Redrain;
+    AGXW_G17_IRQ_ENTRY Entries[AGXW_G17_IRQ_RING_SLOTS];
+} AGXW_G17_IRQ_RING;
+
+typedef struct _AGXW_G17_SYNC_RX_CTX
+{
+    PAGXW_ADAPTER Adapter;
+    uint32_t Role;
+    uint64_t Low;
+    uint64_t High;
+} AGXW_G17_SYNC_RX_CTX;
+
+static BOOLEAN AgxwG17IrqRingPop(PAGXW_ADAPTER Adapter, uint32_t Role,
+                                 uint64_t *Low, uint64_t *High)
+{
+    AGXW_G17_IRQ_RING *rings;
+    AGXW_G17_IRQ_RING *ring;
+    ULONG head, tail;
+
+    if (Adapter == NULL || Role >= AGXW_G17_ROLES || Adapter->G17IrqRings == NULL)
+        return FALSE;
+    rings = (AGXW_G17_IRQ_RING *)Adapter->G17IrqRings;
+    ring = &rings[Role];
+    head = (ULONG)InterlockedCompareExchange(&ring->Head, 0, 0);
+    tail = (ULONG)InterlockedCompareExchange(&ring->Tail, 0, 0);
+    if (head == tail)
+        return FALSE;
+    __dsb(_ARM64_BARRIER_SY);
+    *Low = ring->Entries[head & AGXW_G17_IRQ_RING_MASK].Low;
+    *High = ring->Entries[head & AGXW_G17_IRQ_RING_MASK].High;
+    __dsb(_ARM64_BARRIER_SY);
+    (VOID)InterlockedExchange(&ring->Head, (LONG)((head + 1u) & AGXW_G17_IRQ_RING_MASK));
+    return TRUE;
+}
+
+static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LONG Armed)
+{
+    AGXW_G17_IRQ_RING *rings;
+    AGXW_G17_IRQ_RING *ring;
+    PUCHAR base;
+    ULONG count = 0u;
+    BOOLEAN claimed = FALSE;
+
+    if (Adapter == NULL || Role >= AGXW_G17_ROLES)
+        return FALSE;
+    base = Adapter->G17IrqWindows[Role];
+    rings = (AGXW_G17_IRQ_RING *)Adapter->G17IrqRings;
+    if (base == NULL || rings == NULL)
+        return FALSE;
+    ring = &rings[Role];
+    /* Non-blocking per-role exclusion: never spin at DIRQL (deadlock-free
+     * even if two line interrupts preempt each other on the same CPU). */
+    if (InterlockedCompareExchange(&ring->ProducerBusy, 1, 0) != 0)
+    {
+        (VOID)InterlockedExchange(&ring->Redrain, 1);
+        return FALSE;
+    }
+    for (;;)
+    {
+        while (count < AGXW_G17_IRQ_DRAIN_LIMIT &&
+               (READ_REGISTER_ULONG((volatile ULONG *)(base + AGXW_G17_I2A_CONTROL)) &
+                AGXW_G17_I2A_EMPTY) == 0u)
+        {
+            uint64_t low = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV0));
+            uint64_t high = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV1));
+            claimed = TRUE;
+            count++;
+            (VOID)InterlockedIncrement(&Adapter->IsrMailboxMessages);
+            (VOID)InterlockedIncrement(&Adapter->G17IrqMessages[Role]);
+            if (Armed == 2)
+            {
+                (VOID)InterlockedIncrement(&Adapter->G17IrqSilenceDiscards);
+                continue;
+            }
+            {
+                ULONG tail = (ULONG)InterlockedCompareExchange(&ring->Tail, 0, 0);
+                ULONG head = (ULONG)InterlockedCompareExchange(&ring->Head, 0, 0);
+                ULONG next = (tail + 1u) & AGXW_G17_IRQ_RING_MASK;
+                if (next == (head & AGXW_G17_IRQ_RING_MASK))
+                {
+                    /* Pop-and-discard on overflow: never leave level-high FIFO screaming. */
+                    (VOID)InterlockedIncrement(&Adapter->G17IrqOverflow);
+                }
+                else
+                {
+                    ring->Entries[tail & AGXW_G17_IRQ_RING_MASK].Low = low;
+                    ring->Entries[tail & AGXW_G17_IRQ_RING_MASK].High = high;
+                    __dsb(_ARM64_BARRIER_SY);
+                    (VOID)InterlockedExchange(&ring->Tail, (LONG)next);
+                }
+            }
+        }
+        (VOID)InterlockedExchange(&ring->ProducerBusy, 0);
+        __dsb(_ARM64_BARRIER_SY);
+        if (count >= AGXW_G17_IRQ_DRAIN_LIMIT ||
+            InterlockedExchange(&ring->Redrain, 0) == 0)
+            break;
+        if (InterlockedCompareExchange(&ring->ProducerBusy, 1, 0) != 0)
+            break;
+    }
+    return claimed;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
+{
+    LONG armed;
+    BOOLEAN claimed = FALSE;
+
+    if (Adapter == NULL)
+        return FALSE;
+    armed = InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
+    if (armed == 0)
+        return FALSE; /* PMGR_GFX off or windows unmapped: never touch MMIO */
+
+    if (MessageNumber == 1u)
+    {
+        claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed);
+        if (!claimed)
+            claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed);
+    }
+    else
+    {
+        claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed);
+        if (!claimed && Adapter->J813InterruptCount >= 2u)
+            claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed);
+    }
+
+    if (claimed && armed == 1 &&
+        InterlockedCompareExchange(&Adapter->G17IrqInBoot, 0, 0) == 0)
+    {
+        (VOID)InterlockedIncrement(&Adapter->G17IrqWakeDpc);
+        (VOID)AgxwCompletionQueueServiceDpc(Adapter);
+    }
+    return claimed;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17IrqRingHasPending(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17_IRQ_RING *rings;
+
+    if (Adapter == NULL || Adapter->G17IrqRings == NULL)
+        return FALSE;
+    rings = (AGXW_G17_IRQ_RING *)Adapter->G17IrqRings;
+    return InterlockedCompareExchange(&rings[0].Head, 0, 0) !=
+               InterlockedCompareExchange(&rings[0].Tail, 0, 0) ||
+           InterlockedCompareExchange(&rings[1].Head, 0, 0) !=
+               InterlockedCompareExchange(&rings[1].Tail, 0, 0);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17IrqActive(PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL &&
+           Adapter->J813InterruptCount != 0u &&
+           Adapter->G17IrqRings != NULL &&
+           InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0) == 1;
+}
+
+static BOOLEAN AgxwG17SynchronizedDrainOne(PVOID Context)
+{
+    AGXW_G17_SYNC_RX_CTX *ctx = (AGXW_G17_SYNC_RX_CTX *)Context;
+    PUCHAR base;
+
+    if (ctx == NULL || ctx->Adapter == NULL || ctx->Role >= AGXW_G17_ROLES)
+        return FALSE;
+    if (AgxwG17IrqRingPop(ctx->Adapter, ctx->Role, &ctx->Low, &ctx->High))
+        return TRUE;
+    if (InterlockedCompareExchange(&ctx->Adapter->G17IrqArmed, 0, 0) == 0)
+        return FALSE;
+    base = ctx->Adapter->G17IrqWindows[ctx->Role];
+    if (base == NULL)
+        return FALSE;
+    if ((READ_REGISTER_ULONG((volatile ULONG *)(base + AGXW_G17_I2A_CONTROL)) &
+         AGXW_G17_I2A_EMPTY) != 0u)
+        return FALSE;
+    ctx->Low = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV0));
+    ctx->High = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV1));
+    return TRUE;
+}
+
+static BOOLEAN AgxwG17SynchronizedFence(PVOID Context)
+{
+    AGXW_UNUSED(Context);
+    return TRUE;
+}
+
+static VOID AgxwG17SyncAllMessages(PAGXW_ADAPTER Adapter)
+{
+    ULONG limit;
+    ULONG msg;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        Adapter->J813InterruptCount == 0u)
+        return;
+    limit = Adapter->J813InterruptCount > AGXW_G17_ROLES
+                ? AGXW_G17_ROLES
+                : Adapter->J813InterruptCount;
+    for (msg = 0u; msg < limit; msg++)
+    {
+        ULONG attempt;
+        for (attempt = 0u; attempt < 250u; attempt++)
+        {
+            BOOLEAN ok = FALSE;
+            NTSTATUS status = AgxwSynchronizeDxgkInterrupt(
+                Adapter, AgxwG17SynchronizedFence, Adapter, msg, &ok);
+            if (status != STATUS_DEVICE_BUSY)
+                break;
+            {
+                LARGE_INTEGER delay;
+                delay.QuadPart = -10000ll; /* 1 ms */
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            }
+        }
+    }
+}
+
+_Use_decl_annotations_
+VOID AgxwG17IrqSilence(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->J813InterruptCount == 0u)
+        return;
+    if (InterlockedCompareExchange(&Adapter->G17IrqArmed, 2, 1) == 1)
+    {
+        __dsb(_ARM64_BARRIER_SY);
+        AgxwG17SyncAllMessages(Adapter);
+    }
+}
+
+static int AgxwG17RxPop(void *Context, uint32_t Role, uint64_t *Low, uint64_t *High)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    PAGXW_ADAPTER adapter = p != NULL ? p->adapter : NULL;
+
+    if (adapter == NULL || Role >= AGXW_G17_ROLES || Low == NULL || High == NULL)
+        return 0;
+    if (AgxwG17IrqRingPop(adapter, Role, Low, High))
+        return 1;
+    /* During DxgkDdiStartDevice boot only: dxgkrnl may not have connected the
+     * interrupt yet, or may have already connected it. Try synchronized DIRQL
+     * drain first; if dxgkrnl rejects sync before first start, fall back to a
+     * direct read (no ISR can be live yet). Closed before StartDevice returns. */
+    if (InterlockedCompareExchange(&adapter->G17IrqInBoot, 0, 0) != 0)
+    {
+        AGXW_G17_SYNC_RX_CTX syncCtx;
+        BOOLEAN received = FALSE;
+        NTSTATUS status;
+        ULONG msg = Role < adapter->J813InterruptCount ? Role : 0u;
+
+        RtlZeroMemory(&syncCtx, sizeof(syncCtx));
+        syncCtx.Adapter = adapter;
+        syncCtx.Role = Role;
+        status = AgxwSynchronizeDxgkInterrupt(
+            adapter, AgxwG17SynchronizedDrainOne, &syncCtx, msg, &received);
+        if (NT_SUCCESS(status))
+        {
+            if (received)
+            {
+                *Low = syncCtx.Low;
+                *High = syncCtx.High;
+                return 1;
+            }
+            return 0;
+        }
+        if (status == STATUS_DEVICE_BUSY)
+            return 0;
+        {
+            PUCHAR base = adapter->G17IrqWindows[Role];
+            if (base != NULL &&
+                InterlockedCompareExchange(&adapter->G17IrqArmed, 0, 0) != 0 &&
+                (READ_REGISTER_ULONG((volatile ULONG *)(base + AGXW_G17_I2A_CONTROL)) &
+                 AGXW_G17_I2A_EMPTY) == 0u)
+            {
+                *Low = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV0));
+                *High = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV1));
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void AgxwG17OnPowerState(void *Context, uint32_t PoweredOn)
+{
+    struct agxw_g17_platform *p = (struct agxw_g17_platform *)Context;
+    PAGXW_ADAPTER adapter = p != NULL ? p->adapter : NULL;
+
+    if (adapter == NULL || adapter->J813InterruptCount == 0u)
+        return;
+    if (PoweredOn != 0u)
+    {
+        __dsb(_ARM64_BARRIER_SY);
+        (VOID)InterlockedExchange(&adapter->G17IrqArmed, 1);
+    }
+    else
+    {
+        /* Disarm before PMGR_GFX power-off and fence all DIRQL ISRs so no
+         * CPU can touch GFX/GFX1 MMIO while or after power is cut. */
+        (VOID)InterlockedExchange(&adapter->G17IrqArmed, 0);
+        __dsb(_ARM64_BARRIER_SY);
+        AgxwG17SyncAllMessages(adapter);
+    }
 }
 
 /* ---- Timing and barriers ------------------------------------------------------------ */
@@ -1157,7 +1484,8 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     static const struct agxw_g17_boot_ops ops = {
         NULL,           AgxwG17Read32, AgxwG17Write32, AgxwG17Read64,
         AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
-        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid};
+        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid,
+        NULL,           NULL};
     struct agxw_g17_platform *p;
     struct agxw_g17_boot_ops bound;
     NTSTATUS status;
@@ -1174,6 +1502,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                                                     AGXW_G17_TAG);
     if (p == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+    p->adapter = Adapter;
     p->resources.magic = 0x52373147u; /* 'G17R' */
     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
     p->boot.trace.version = AGXW_G17_TRACE_VERSION;
@@ -1193,6 +1522,21 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     {
         AgxwG17Persist(Adapter, p, status);
         return status;
+    }
+    if (Adapter->J813InterruptCount != 0u)
+    {
+        AGXW_G17_IRQ_RING *rings = (AGXW_G17_IRQ_RING *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(AGXW_G17_IRQ_RING) * AGXW_G17_ROLES, AGXW_G17_TAG);
+        if (rings == NULL)
+        {
+            AgxwG17Persist(Adapter, p, STATUS_INSUFFICIENT_RESOURCES);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        Adapter->G17IrqRings = rings;
+        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX] = p->windows[AGXW_G17_WINDOW_GFX];
+        Adapter->G17IrqWindows[AGXW_G17_ROLE_GFX1] = p->windows[AGXW_G17_WINDOW_GFX1];
+        (VOID)InterlockedExchange(&Adapter->G17IrqInBoot, 1);
+        __dsb(_ARM64_BARRIER_SY);
     }
     p->config.lower_root.cpu_cookie = (uint64_t)(ULONG_PTR)AgxwG17AllocateContiguous(
         AGXW_G17_ALIGN, FALSE, &p->config.lower_root.physical_address);
@@ -1231,6 +1575,11 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     bound = ops;
     bound.context = p;
     bound.counter = AgxwG17CounterPhysical;
+    if (Adapter->J813InterruptCount != 0u && Adapter->G17IrqRings != NULL)
+    {
+        bound.rx_pop = AgxwG17RxPop;
+        bound.on_power_state = AgxwG17OnPowerState;
+    }
     AgxwG17SampleCounter(&p->config, bound.counter, bound.context);
     /* 1 ms waits must mean 1 ms for the life of the adapter (the completion
      * poll runs every 2 ms); never restored before reboot. */
@@ -1239,7 +1588,11 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     status = result == AGXW_G17_BOOT_OK ? AGXW_G17_STATUS_RUNNING : AGXW_G17_STATUS_FAILED;
     AgxwG17Persist(Adapter, p, status);
     if (result != AGXW_G17_BOOT_OK)
+    {
+        /* Boot failed after PMGR_GFX power-on: silence any late mailbox IRQs. */
+        AgxwG17IrqSilence(Adapter);
         return STATUS_DEVICE_HARDWARE_ERROR; /* `p` retained: firmware-visible */
+    }
     Adapter->G17Session = p;
     return STATUS_SUCCESS;
 }
@@ -1249,7 +1602,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     static const struct agxw_g17_boot_ops ops = {
         NULL,           AgxwG17Read32, AgxwG17Write32, AgxwG17Read64,
         AgxwG17Write64, AgxwG17Sleep,  AgxwG17Stall,   AgxwG17Counter,
-        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid};
+        AgxwG17Barrier, AgxwG17TlbiAll, AgxwG17AllocDma, AgxwG17TlbiAsid,
+        NULL,           NULL};
     struct agxw_g17_platform *p;
     struct agxw_g17_boot_ops bound;
     NTSTATUS status;
@@ -1272,6 +1626,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                                                     AGXW_G17_TAG);
     if (p == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+    p->adapter = Adapter;
     p->resources.magic = 0x52373147u; /* 'G17R' */
     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
     p->boot.trace.version = AGXW_G17_TRACE_VERSION;
@@ -1484,11 +1839,14 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter)
 
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
 {
+    int r;
     if (!AgxwIsJ813UnifiedOwner(Adapter) || !Adapter->Stopping ||
         Adapter->J813UnifiedStopStage != 3u || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
-    return agxw_g17_boot_stop_retained(AgxwG17SessionBoot(Adapter)) == 0
-        ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+    r = agxw_g17_boot_stop_retained(AgxwG17SessionBoot(Adapter));
+    if (r == 0)
+        AgxwG17IrqSilence(Adapter);
+    return r == 0 ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
 }
 
 /* DeviceLock held, PASSIVE: steps 2-4 of the GPU off (the coordinator's

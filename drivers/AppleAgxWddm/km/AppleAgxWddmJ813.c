@@ -78,6 +78,7 @@ _Static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR) == AGXW_J813_CM_DESCRIPTOR
                offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, Flags) == 2 &&
                offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Memory.Start) == 4 &&
                offsetof(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Memory.Length) == 12 &&
+               CmResourceTypeInterrupt == AGXW_J813_CM_TYPE_INTERRUPT &&
                CmResourceTypeMemory == AGXW_J813_CM_TYPE_MEMORY &&
                CmResourceTypeDevicePrivate == AGXW_J813_CM_TYPE_DEVICE_PRIVATE &&
                CM_RESOURCE_MEMORY_COMBINEDWRITE == AGXW_J813_MEMORY_COMBINEDWRITE &&
@@ -139,6 +140,7 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     BOOLEAN match;
     BOOLEAN admitted = FALSE;
     ULONG count = 0;
+    ULONG irqCount = 0;
     NTSTATUS status;
     HANDLE key = NULL;
     UNICODE_STRING value;
@@ -193,19 +195,21 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
      * refused. Everything after this point reads the filtered array. */
     {
         SIZE_T walked = 0;
+        SIZE_T walkedIrqs = 0;
         SIZE_T bytes = AGXW_J813_CM_LIST_HEADER_BYTES +
             (SIZE_T)info.TranslatedResourceList->List[0].PartialResourceList.Count *
                 AGXW_J813_CM_DESCRIPTOR_BYTES;
         walked_list = TRUE;
-        if (agxw_j813_resource_walk((const uint8_t *)info.TranslatedResourceList, bytes,
-                                    memory, &walked, &walk.report) != 0) {
+        if (agxw_j813_resource_walk_ex((const uint8_t *)info.TranslatedResourceList, bytes,
+                                       memory, &walked, &walkedIrqs, &walk.report) != 0) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
         }
         count = (ULONG)walked;
+        irqCount = (ULONG)walkedIrqs;
     }
     ram = MmGetPhysicalMemoryRanges();
     if (agxw_j813_unified_resources_with_pool(
-            memory, count, 0, AgxwJ813RamOverlap, ram,
+            memory, count, irqCount, AgxwJ813RamOverlap, ram,
             &inventory, &local_pool, &has_local_pool) != 0) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
     }
@@ -218,6 +222,7 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
         Adapter->J813UnifiedResources = inventory;
         Adapter->J813LocalPool = local_pool;
         Adapter->J813HasLocalPool = has_local_pool;
+        Adapter->J813InterruptCount = irqCount;
         KeMemoryBarrier();
         Adapter->J813UnifiedResourcesReady = TRUE;
     }

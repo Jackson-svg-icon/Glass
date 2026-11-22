@@ -1534,6 +1534,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         if (!NT_SUCCESS(status)) {
             /* Firmware and POST may already be visible. Keep all owners and
              * backing; do not call G14 rollback or publish a partial adapter. */
+            AgxwG17IrqSilence(adapter);
             (VOID)InterlockedExchange(&adapter->SubmitStopping, 1);
             AgxwLifecycleRecordStartFailure(adapter, status);
             AgxwJ813StartFailedAfterArm(adapter, Unified);
@@ -1553,11 +1554,18 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
     KeLeaveCriticalRegion();
     if (lifecycleResult != AGXW_LIFECYCLE_OK) {
         adapter->Started = FALSE;
+        AgxwG17IrqSilence(adapter);
         AgxwJ813StartFailedAfterArm(adapter, Unified);
         return STATUS_DRIVER_INTERNAL_ERROR;
     }
-    /* No interrupt: the 2 ms completion poll is the only pump, and it also
-     * services the idle firmware (AgxwG17RenderService). */
+    /* Pillar 1: transition G17 IRQ handling from boot-polling handoff to
+     * runtime ISR->DPC->worker wakeups, draining any messages queued during boot. */
+    (VOID)InterlockedExchange(&adapter->G17IrqInBoot, 0);
+    KeMemoryBarrier();
+    if (AgxwG17IrqRingHasPending(adapter))
+        (VOID)AgxwCompletionWakeFromG17Irq(adapter);
+    /* Arm the completion timer (25 ms dead-man watchdog when G17 IRQ is active,
+     * or 500 us / 16 ms poll on legacy no-IRQ firmware). */
     (VOID)AgxwCompletionArmPoll(adapter);
     /* A7: the job's ~46 MiB of contiguous memory is made by a system work
      * item from here on, outside every DDI and DeviceLock, so the first
@@ -3112,6 +3120,20 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     (VOID)InterlockedIncrement(
         &adapter->IsrMessageCounts[MessageNumber < 7u ? MessageNumber : 7u]);
     (VOID)InterlockedExchange(&adapter->IsrLastMessage, (LONG)MessageNumber);
+
+    /* 0.45.0.0 Pillar 1: J813 G17 hardware GPU completion IRQ (AIC 1126 GFX /
+     * AIC 1130 GFX1 -> GSIV 998/999). Never falls through to G14 MailboxRing
+     * or G14 DCP IRQ forwarding (J813 DCP is polled). */
+    if (adapter->J813UnifiedResourcesReady || AgxwUsesG17Backend(adapter)) {
+        claimed = AgxwG17InterruptRoutine(adapter, MessageNumber);
+        if (claimed) {
+            (VOID)InterlockedIncrement(&adapter->IsrClaims);
+        } else {
+            (VOID)InterlockedIncrement(&adapter->IsrUnclaimedEntries);
+        }
+        return claimed;
+    }
+
     /* A message other than the doorbell is the DCP line firing on its own,
      * which is the only proof that granting the vector bought anything. The
      * display half waits for this before it will take the mailbox. */
@@ -3302,6 +3324,11 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
                 (uint32_t)InterlockedCompareExchange(
                     &adapter->MailboxRingTail, 0, 0))) {
             AgxwMailboxQueueWorker(adapter);
+        }
+        /* 0.45.0.0 Pillar 1: hardware G17 completion IRQ pushed I2A messages
+         * into the per-role SPSC ring; wake the PASSIVE completion worker. */
+        if (AgxwUsesG17Backend(adapter) && AgxwG17IrqRingHasPending(adapter)) {
+            (void)AgxwCompletionWakeFromG17Irq(adapter);
         }
         if (!notify_available)
             break;
