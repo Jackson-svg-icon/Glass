@@ -704,6 +704,88 @@ static void b2_k5_cases(void)
           (long)A.PagingMapDestroyPendingUnmapped, (long)A.PagingUnmapHandleMismatches);
 }
 
+/* ---- 7. M4 after a directory-level COPY ---- */
+
+/* B's tables (c_tables) and a second directory (c_second_dir), both
+ * directories mapped in the paging process (leaves 5 and 6); then a
+ * directory COPY of directory 1's entry naming S's twin onto directory 2.
+ * Returns directory 2's twin; *s_twin is S's. */
+static PAGXW_PAGE_TABLE_SHADOW b2_dir_copy(PAGXW_PAGE_TABLE_SHADOW *s_twin, unsigned *index, NTSTATUS *s, int *ok)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, tt = (HANDLE)0x1305, w = (HANDLE)0x1307, w2 = (HANDLE)0x1309;
+    const unsigned d = ntasi_agx_uat_index(&AgxwHardwareProfile(&A)->uat, U_LEAF_VA, 2);
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    PFN_NUMBER pfns[4];
+
+    *ok = c_tables(x, y, tt);
+    s[0] = c_second_dir();
+    model_add_allocation(w);
+    model_add_allocation(w2);
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_DIR_PA >> PAGE_SHIFT) + i);
+    s[1] = vidmm_map(&dev, w, 30100, 4, 0, pfns);
+    for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_P7_PA >> PAGE_SHIFT) + i);
+    s[2] = vidmm_map(&dev, w2, 30200, 4, 0, pfns);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 4u; i++) u_ptes[i] = aperture_pte(30100 + i);
+    s[3] = vidmm_update(0, 0x0u, 20u, 4u, U_LEAF_VA + 5u * 16384u, w, &proc, vidmm_table_page, 0);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 4u; i++) u_ptes[i] = aperture_pte(30200 + i);
+    s[4] = vidmm_update(0, 0x0u, 24u, 4u, U_LEAF_VA + 6u * 16384u, w2, &proc, vidmm_table_page, 0);
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 1u;
+    r[0].SrcPageTableAddress = U_LEAF_VA + 5u * 16384u;
+    r[0].SrcStartPteIndex = d + 1u;                    /* directory 1's entry naming S */
+    r[0].DstPageTableAddress = U_LEAF_VA + 6u * 16384u;
+    r[0].DstStartPteIndex = d + 1u;
+    s[5] = c_copy(r, 1u);
+    *s_twin = twin_of(U_P4_PA, &proc);
+    *index = d + 1u;
+    return twin_of(U_P7_PA, &proc);
+}
+
+static void b2_m4_dir_copy_cases(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW d2, st, at;
+    uint64_t named = 0;
+    unsigned k = 0;
+    NTSTATUS s[8];
+    ULONG first = 0;
+    LONG before, after;
+    int ok;
+
+    /* M4g: the COPY's destination summary holds what it now names. */
+    begin("B", "b2_copy_directory_summary_holds_frame");
+    d2 = b2_dir_copy(&st, &k, s, &ok);
+    named = d2 != NULL ? twin_get(d2, k) : 0u;
+    CHECK(ok && all_success(s, 6) && st != NULL && d2 != NULL &&
+              (named & U_FRAME_MASK) == ((uint64_t)st->HardwarePhysicalAddress.QuadPart & U_FRAME_MASK) &&
+              d2->LeafSummaryValid &&
+              (d2->LeafFrameBloom & AgxwFrameBloomBit(AgxwUatEntryFrame(named))) != 0u,
+          "a directory COPY records the table frame it writes in the destination's summary (tables %d, entry "
+          "0x%llx, summary 0x%llx)", ok, (unsigned long long)named,
+          d2 ? (unsigned long long)d2->LeafFrameBloom : 0ull);
+
+    /* M4e: the child named only through the COPY is reclaimed for A. */
+    begin("B", "b2_m4_reclaim_named_by_directory_copy");
+    d2 = b2_dir_copy(&st, &k, s, &ok);
+    s[6] = c_dir_link(0, k, 0u);                       /* VidMm writes directory 1's entry invalid */
+    two_processes();
+    proc.DeviceReferences = 0u;                        /* B keeps its process, drops its devices */
+    before = process_marks_of(&proc, &first);
+    memset(u_page4, 0x5a, sizeof(u_page4));
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[7] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA + (UINT64_C(128) << 20), NULL, &procA, u_page4, 0);
+    at = twin_of(U_P4_PA, &procA);
+    after = process_marks_of(&proc, &first);
+    CHECK(ok && all_success(s, 8) && st != NULL && d2 != NULL && at != NULL && twin_get(d2, k) == 0u &&
+              after == before + 1 && (before != 0 || first == AGXW_RULE_B_DETAIL_RECLAIM_NAMED) &&
+              A.PagingReclaimNamesInvalidated == 1,
+          "a child named only through a directory COPY is unnamed before its record is freed for another process: "
+          "the entry invalid, its owner marked (detail 40), counted once (tables %d, 0x%08x, entry 0x%llx, marks "
+          "%ld -> %ld first %lu, invalidated %ld)", ok, s[7], d2 ? (unsigned long long)twin_get(d2, k) : 0ull,
+          (long)before, (long)after, (unsigned long)first, (long)A.PagingReclaimNamesInvalidated);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -722,4 +804,5 @@ static void cases_boot2_paging(void)
     b2_197_cases();
     b2_197_latched_cases();
     b2_k5_cases();
+    b2_m4_dir_copy_cases();
 }

@@ -675,7 +675,10 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
      * when they are written: one bit per hash of each 16 KiB frame
      * (AgxwFrameBloomBit). Bits are only ever added. With LeafSummaryValid
      * clear (a twin whose writes were not all recorded) it means nothing and
-     * every revoke scans the twin. */
+     * every revoke scans the twin. Boot 2: the build, UPDATE's commit and
+     * COPY record every valid entry they write, at every level; the G17
+     * device-VM mapper's stores (driver pages, its own tables) are not
+     * recorded, so M4 trusts the summary for leaf twins only. */
     uint64_t LeafFrameBloom;
     PVOID TwinRecord;
     BOOLEAN InUse;

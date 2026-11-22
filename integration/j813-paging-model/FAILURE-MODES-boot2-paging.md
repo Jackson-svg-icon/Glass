@@ -71,3 +71,20 @@ Two defines share 197: AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED (Paging.c:48, set 
 ## 6. K5 (the delta reader at 118ba1ad): the implied UNMAP names the entry's allocation
 
 - K5. The MAP's implied UNMAP of an entry MAPped with an open-allocation handle names the recorded open handle, whose value no live allocation has, so every such UNMAP counts in PagingUnmapHandleMismatches (expected 0). Wanted: the implied UNMAP names the allocation the entry resolved to at MAP (ResolvedAllocation), so it is not counted. Case b2_k5_implied_unmap_open_handle_not_mismatch.
+
+## 7. M4 after a directory-level COPY (the coordinator's reading of merge 9)
+
+AgxwReclaimedTwinUnnameLocked skips a twin whose frame summary is valid and shares no bit with the reclaimed twin's frame. The summary is complete only where every store of a valid entry adds to it.
+
+The stores of a valid entry into a twin:
+1. The build (AgxwPageTableTwinBuildLocked): the summary is taken over all 2,048 entries when the twin is made (AgxwTwinFrameBloom).
+2. UPDATE's commit: each valid staged entry, at every level.
+3. COPY_PAGE_TABLE_ENTRIES: the store runs at every level (the geometry check wants only equal levels), but the summary was added to only for leaves.
+4. The G17 device-VM mapper (G17Render.c AgxwG17rUatWrite, reaching VidMm's tables through their twins by AgxwG17rUatResolve): the driver range's leaves, naming driver pages, and pointers to tables the mapper allocated itself (AgxwG17rUatAllocate). It adds nothing to the summary.
+5. The legacy user-UAT mapper (km/AppleAgxWddmUat.c AgxwUserUatResolvePage, G13/G14 only): the same shape as 4.
+
+Every other store into a twin writes 0.
+
+- M4e. VidMm copies directory or root entries (a root that grows or moves) with COPY. The destination now names child twins its summary does not hold, and LeafSummaryValid is still TRUE. When such a child is reclaimed for another process, M4 passes over the destination, so the freed record stays named by a live directory, which the next owner's twin then takes. Wanted: the entry written invalid, its owner marked (detail 40), counted once. Case b2_m4_reclaim_named_by_directory_copy.
+- M4f. The summary is only ever sound for what rule A needs: data frames, which only leaves name. Wanted: M4 uses the summary for leaf twins only. A twin whose level is not a known leaf (a directory, a root, a level never recorded, or a mixed one) is scanned whole: 2,048 words, and a reclaim is rare. That also covers writers 4 and 5, whose table pointers land in directory twins. Their leaves name driver pages, which are never a reserve twin's frame, so a leaf summary that misses them does not matter for M4. They are never an aperture page either, so it does not matter for rule A.
+- M4g. The header's "recorded when they are written" must hold at every level for the writers in this file. Wanted: COPY adds every valid entry it writes to the summary, at every level. Case b2_copy_directory_summary_holds_frame.
