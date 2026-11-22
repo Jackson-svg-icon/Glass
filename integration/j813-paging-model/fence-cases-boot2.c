@@ -99,6 +99,7 @@ static struct {
     unsigned completed;
     unsigned lost_unsafe;             /* Lost seen set while the GPU could run */
     unsigned lock_errors;
+    unsigned dirql_spinlocks, dirql_timer_arms; /* H1: a spin lock or a timer arm above DISPATCH_LEVEL */
     int bugchecked;
     ULONG bug_code;
     ULONG_PTR bug_p[4];
@@ -256,7 +257,13 @@ static NTSTATUS ZwSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG Index, ULO
 }
 static NTSTATUS ZwFlushKey(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
 static NTSTATUS ZwClose(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
-VOID KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql) { (void)Lock; *OldIrql = model_irql; }
+VOID KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql)
+{
+    (void)Lock;
+    if (model_irql > DISPATCH_LEVEL)
+        lm.dirql_spinlocks++; /* H1: an IRQL bugcheck or a hang on the machine */
+    *OldIrql = model_irql;
+}
 VOID KeReleaseSpinLock(KSPIN_LOCK *Lock, KIRQL OldIrql) { (void)Lock; (void)OldIrql; }
 /* The flush request: a DDI's critical region defers it to a work item. */
 typedef enum { DelayedWorkQueue = 1 } WORK_QUEUE_TYPE;
@@ -322,7 +329,13 @@ PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Phys
     *Physical = 0x800000000ull + (uint64_t)lm.pages_used * 0x4000u;
     return lm.pages[lm.pages_used++];
 }
-BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter)
+{
+    (void)Adapter;
+    if (model_irql > DISPATCH_LEVEL)
+        lm.dirql_timer_arms++; /* H1: KeSetTimer is limited to DISPATCH_LEVEL */
+    return TRUE;
+}
 /* Process.c's dropped-update mark: one drop for lm.drops_marked. */
 BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count, uint64_t *FirstVa,
                                         ULONG *Detail, ULONG *Operation, ULONG *Level, ULONG *Flags)
@@ -1000,6 +1013,78 @@ static void t6_reset_lift_off(void)
            (int)lst.Lost, (int)lm.adapter.G17GpuOff);
 }
 
+/* ---- H1 (FAILURE-MODES-boot2-fence.md H1-1..H1-4): nothing above DISPATCH takes a spin lock. */
+
+static unsigned ljournal_lines(USHORT ddi, USHORT reason)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < lm.journal_count && i < LOST_JOURNAL; i++)
+        n += lm.journal[i].ddi == ddi && lm.journal[i].reason == reason;
+    return n;
+}
+
+/* H1-1: the 'G17T' stop at DIRQL takes no lock; at DISPATCH it still journals. */
+static void t7_stop_above_dispatch_no_lock(void)
+{
+    unsigned locks_dirql, lines_dirql, lines_dispatch;
+    int stop_dirql, stop_dispatch;
+
+    lbegin("t7_stop_above_dispatch_no_lock");
+    lvm(1, 11, 12);
+    LRUN(model_irql = MODEL_DIRQL; (void)AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    stop_dirql = lm.bugchecked && lm.bug_p[1] == 0x47313754u;
+    locks_dirql = lm.dirql_spinlocks;
+    lines_dirql = ljournal_lines(AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT);
+    lbegin("t7_stop_above_dispatch_no_lock");
+    lvm(1, 11, 12);
+    LRUN(model_irql = DISPATCH_LEVEL; (void)AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    stop_dispatch = lm.bugchecked && lm.bug_p[1] == 0x47313754u;
+    lines_dispatch = ljournal_lines(AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT);
+    TCHECK(stop_dirql && locks_dirql == 0u && lines_dirql == 0u,
+           "H1-1: at DIRQL the 'G17T' stop comes with no journal record and no spin lock (stop %d, %u locks, "
+           "%u lines)", stop_dirql, locks_dirql, lines_dirql);
+    TCHECK(stop_dispatch && lines_dispatch == 1u && lm.dirql_spinlocks == 0u,
+           "H1-4: at DISPATCH the same stop still journals its line before the bugcheck (stop %d, %u lines)",
+           stop_dispatch, lines_dispatch);
+}
+
+/* H1-2: success over a GPU already off, at DIRQL: no record, no timer. */
+static void t8_off_success_above_dispatch(void)
+{
+    NTSTATUS reset = STATUS_PENDING;
+    unsigned locks, arms;
+
+    lbegin("t8_off_success_above_dispatch");
+    lvm(1, 11, 12);
+    lm.service_result = AGXW_G17_JOB_ERR_STATE;
+    LRUN(lpoll(1)); /* the halt: the GPU off */
+    locks = lm.dirql_spinlocks;
+    arms = lm.dirql_timer_arms;
+    LRUN(model_irql = MODEL_DIRQL; reset = AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    TCHECK(!lm.bugchecked && reset == STATUS_SUCCESS && lm.adapter.G17GpuOff != 0 &&
+               lm.dirql_spinlocks == locks && lm.dirql_timer_arms == arms && hw.after_off == 0u,
+           "H1-2: over a GPU already off, a reset at DIRQL reports success with no spin lock and no timer arm "
+           "(status 0x%x, %u locks, %u arms)", (unsigned)reset, lm.dirql_spinlocks - locks,
+           lm.dirql_timer_arms - arms);
+}
+
+/* H1-3: the unified owner without the lift, at DIRQL: no record. */
+static void t9_unified_success_above_dispatch(void)
+{
+    NTSTATUS reset = STATUS_PENDING;
+
+    lbegin("t9_unified_success_above_dispatch");
+    lm.adapter.J813FirstDrawLift = FALSE;
+    LRUN(model_irql = MODEL_DIRQL; reset = AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    TCHECK(!lm.bugchecked && reset == STATUS_SUCCESS && lm.dirql_spinlocks == 0u && lm.dirql_timer_arms == 0u,
+           "H1-3: the unified owner's reset at DIRQL reports success with no spin lock (status 0x%x, %u locks)",
+           (unsigned)reset, lm.dirql_spinlocks);
+}
+
 /* ---- M3's calls (FAILURE-MODES-boot2-fence.md W1-W12). */
 #define WCHECK(cond, ...) do {                                                  \
         printf("%s M3 %s: ", (cond) ? "PASS" : "FAIL", lcase);                  \
@@ -1521,6 +1606,9 @@ int main(void)
     t4_reset_never_started();
     t5_reset_firmware_stuck();
     t6_reset_lift_off();
+    t7_stop_above_dispatch_no_lock();
+    t8_off_success_above_dispatch();
+    t9_unified_success_above_dispatch();
     w1_walked_published();
     w2_walked_queued();
     w3_refused_not_walked();

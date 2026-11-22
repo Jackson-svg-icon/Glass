@@ -347,3 +347,59 @@ decode-ddi-journal.py is not mine and is unchanged.
 - **J6. The hang evidence of CREATE_PROCESS's PENDING entry.** After the 16th process, a hang
   inside DxgkCbReserveGpuVirtualAddressRange is journalled only at the sampled counts. That is the
   trade the ruling makes: rare records survive, routine ones are sampled. No case.
+
+## H1: no spin lock above DISPATCH_LEVEL in the TDR handler (the fresh reader's H1, ruled for boot 2)
+
+At 0e449f47, AgxwG17RenderTimeout (G17Render.c:3201-3268) is written for a call nested above PASSIVE.
+Every one of its branches calls AgxwG17rRecord, which takes KeAcquireSpinLock(&St->JournalLock)
+(G17Render.c:372). The branches:
+- the 'G17T' stop: the record at 3248, then KeBugCheckEx at 3251;
+- the success over a GPU already off: the record at 3262, then AgxwCompletionArmPoll at 3266, whose
+  KeSetTimer is itself limited to DISPATCH_LEVEL;
+- the unified owner without the lift: the record at 3219.
+
+Microsoft's pages, via the coordinator: DxgkDdiResetFromTimeout, DxgkDdiRestartFromTimeout and
+DxgkDdiResetEngine are each called at PASSIVE_LEVEL. The DxgkCbNotifyInterrupt page says nothing about
+a reset called from inside it.
+
+Our own call sites: none can reach the handler above PASSIVE. AgxwG17RenderTimeout is called only by
+AgxwResetFromTimeout (AppleAgxWddm.c:4984) and AgxwRestartFromTimeout (AppleAgxWddm.c:5139). Those
+two are registered as the DDIs (AppleAgxWddm.c:5575-5576). No code of ours calls them, or the handler,
+from an interrupt, DPC or synchronized routine.
+
+So the above-PASSIVE branches run only if dxgkrnl ever nests the reset, which its pages do not
+describe. The fix is made anyway.
+
+- **H1-1. A spin lock on the 'G17T' stop above DISPATCH.** The bugcheck comes with no journal record
+  and no lock. At or below DISPATCH, the record is still written before the stop. Case t7, at DIRQL
+  and at DISPATCH.
+- **H1-2. A spin lock, or a timer arm, on the already-off success above DISPATCH.** No record, and
+  no AgxwCompletionArmPoll (KeSetTimer is limited to DISPATCH): it reports success touching nothing.
+  Case t8.
+- **H1-3. A spin lock on the unified-owner success above DISPATCH.** No record. Case t9.
+- **H1-4. The records lost below the line.** At PASSIVE every branch records as before. Cases t1 and
+  t6 already check this; t7 does at DISPATCH.
+
+The model's KeAcquireSpinLock counts every acquisition above DISPATCH_LEVEL, and its
+AgxwCompletionArmPoll counts every arm above DISPATCH_LEVEL.
+
+## L8: a refused open never replaces an accepted job's persisted trace (the fresh reader's L8)
+
+At 0e449f47 the order is:
+1. AgxwG17rOpenJob's refusal (G17R:2275) calls AgxwG17rSchedulePersist(St, job, result) for a job
+   that was never published.
+2. The flush then hands it to AgxwG17SessionPersistJob (G17.c:1681).
+3. That sets p->job = job and writes AgxwG17JobTrace and AgxwG17JobResult.
+A second process's open, refused BUSY because the first one holds the boot's job graph (job item 90),
+therefore replaces the accepted job's trace. Boot 2's diagnosis needs that trace.
+
+- **L8-1. The accepted job's trace already scheduled or written, then a refused open.** The refused
+  job is not scheduled, and the trace written stays the accepted job's. Case o1.
+- **L8-2. An accepted job whose trace is not yet written, then a refused open.** The refused job is
+  not scheduled either. Otherwise every later persist with no job named would write the refused
+  job's trace, because p->job sticks. Case o2.
+- **L8-3. The refused open's evidence.** It is not lost. It stays in the DDI journal (JOB_OPEN /
+  JOB_OPEN_FAILED, with the failed stage and detail) and in the refusal record. The skipped schedules
+  are counted (PersistRefusedKept). Cases o1 and o2.
+- **L8-4. A refused open with no published job in the session.** Its trace is still persisted, as
+  before, because it is the only evidence there is. Case o3, a guard.
