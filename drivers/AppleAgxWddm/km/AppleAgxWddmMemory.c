@@ -11414,6 +11414,13 @@ Fail:
                                  ((fail_range < read_count ? 0u : 1u) << 23) |
                                  ((fail_range & 0x7fffu) << 8) | (VmId & 0xffu),
                              fail_detail);
+        if (fail_site == 5u && fail_range < count) {
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                 (LONG)ranges[fail_range].length,
+                                 (0x55u << 24) | ((read_count & 0xffu) << 16) |
+                                     ((count & 0xffu) << 8) | (VmId & 0xffu),
+                                 ranges[fail_range].gpu_va);
+        }
     }
     AgxwPrimaryWritesCancelLocked(Adapter, Set);
     return status;

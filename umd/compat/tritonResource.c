@@ -35,6 +35,7 @@
 
 #include "triton.h"
 #include "tritonBridge.h"
+#include "tritonDxgi.h"
 #include "triton_log.h"
 #include "tritonFirstDraw.h"
 #include "agxw_contract.h"
@@ -2054,8 +2055,28 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
     TR_LOG("DestroyResource: entry");
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
+    BOOL needs_gpu_wait = FALSE;
+    BOOL owns_km = FALSE;
+    BOOL is_shared = FALSE;
+    BOOL is_primary = FALSE;
+    D3DKMT_HANDLE alloc_dbg = 0u;
+    UINT width_dbg = 0u, height_dbg = 0u;
+    HRESULT wait_hr = S_OK;
+
+    if (r != NULL) {
+        owns_km = r->OwnsKmResource;
+        is_shared = r->IsShared;
+        is_primary = r->CreatedAsPrimary;
+        alloc_dbg = r->hKMAllocation;
+        width_dbg = r->Width;
+        height_dbg = r->Height;
+        needs_gpu_wait = owns_km || is_shared;
+    }
     /* A direct-scanout texture is only a borrowed Honeykrisp view. Release it
-     * first, then retire the one outer runtime allocation by hRTResource. */
+     * first, then wait for queued GPU submits to retire before the outer
+     * runtime allocation is deallocated or closed: virtual-addressed submits
+     * carry no allocation list, so VidMm would otherwise unmap its GPU VA
+     * while commands referencing it are still in flight. */
     if (r != NULL && r->pPresentStaging != NULL) {
         ID3D11Texture2D_Release(r->pPresentStaging);
         r->pPresentStaging = NULL;
@@ -2063,6 +2084,16 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
     if (r != NULL && r->pResource != NULL) {
         ID3D11Resource_Release(r->pResource);
         r->pResource = NULL;
+    }
+    if (needs_gpu_wait && pD != NULL && pD->pCtx1 != NULL && pD->presentLockInit) {
+        static volatile LONG s_destroy_shared_logged = 0;
+        wait_hr = tritonDeviceFlushAndWait(pD);
+        if (InterlockedIncrement(&s_destroy_shared_logged) <= 24) {
+            tritonFdLog("destroy-shared: allocation=%u %ux%u primary=%u owns=%u shared=%u wait_hr=0x%08lx",
+                        (unsigned)alloc_dbg, (unsigned)width_dbg, (unsigned)height_dbg,
+                        is_primary ? 1u : 0u, owns_km ? 1u : 0u, is_shared ? 1u : 0u,
+                        (unsigned long)wait_hr);
+        }
     }
     if (r != NULL && r->OwnsKmResource) {
         HANDLE owner = r->hAllocationRTResource.handle != NULL

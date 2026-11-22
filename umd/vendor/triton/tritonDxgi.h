@@ -25,6 +25,11 @@ extern "C" {
 void tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
                             const D3D10DDIARG_CREATEDEVICE *pArgs);
 
+/* Flush DXVK's immediate context and wait for GPU fence completion before
+ * retiring or returning a runtime/shared allocation whose GPU VA VidMm can
+ * unmap asynchronously from virtual-addressed submissions. */
+HRESULT tritonDeviceFlushAndWait(PTRITON_DEVICE pD);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

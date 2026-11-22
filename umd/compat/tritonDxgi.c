@@ -280,6 +280,12 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD)
     return hr;
 }
 
+HRESULT
+tritonDeviceFlushAndWait(PTRITON_DEVICE pD)
+{
+    return tritonPresentFlushAndWait(pD);
+}
+
 static HRESULT
 tritonCopyPresentToRuntimeAllocation(PTRITON_DEVICE pD,
                                      PTRITON_RESOURCE src)
