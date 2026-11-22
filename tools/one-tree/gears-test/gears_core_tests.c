@@ -815,6 +815,336 @@ rows22_27_shaders(const char *fxc_path)
     }
 }
 
+/* ------------------------------------------------------------ rows 21, 28-31: the scene */
+
+static struct gears_scene g_scene;   /* mode 1 */
+static struct gears_scene g_scene2;  /* mode 2 */
+static float g_mesh[GEARS_NGEAR][GEARS_MESH_MAX * GEARS_VERTEX_FLOATS];
+static uint32_t g_mesh_n[GEARS_NGEAR];
+
+/* Runs our vertex shader on one mesh vertex with a gear's constants. */
+static int
+vs_vertex(const float cb40[GEARS_CB_FLOATS], const float *vtx, float clip[4], float col[4])
+{
+    struct vm m;
+    float cb[64];
+
+    memset(cb, 0, sizeof cb);
+    memcpy(cb, cb40, GEARS_CB_FLOATS * sizeof(float));
+    memset(&m, 0, sizeof m);
+    m.cb = cb;
+    memcpy(m.v[0], vtx, 3 * sizeof(float));
+    memcpy(m.v[1], vtx + 3, 3 * sizeof(float));
+    if (g_vs_words == 0 || !vm_run(&m, g_vs_code, g_vs_words))
+        return 0;
+    memcpy(clip, m.o[0], 4 * sizeof(float));
+    memcpy(col, m.o[1], 4 * sizeof(float));
+    return 1;
+}
+
+/* World point of a gear-local mesh point at a driver angle. */
+static void
+to_world(const struct gears_scene *s, int g, double driver, double lx, double ly, double *x, double *y)
+{
+    double a = gears_gear_angle(s, g, driver);
+    *x = s->g[g].cx + lx * cos(a) - ly * sin(a);
+    *y = s->g[g].cy + lx * sin(a) + ly * cos(a);
+}
+
+static void
+rows28_31_scene(void)
+{
+    struct gears_scene *s = &g_scene;
+    const double pitch_b = 2 * GEARS_PI / 18;
+
+    gears_scene_init(s, GEARS_MODE_OFFSCREEN, 0, 0);
+    check(s->w == GEARS_W && s->h == GEARS_H && s->mode == GEARS_MODE_OFFSCREEN, 28, "mode 1: 256x256");
+    check(s->g[GEARS_A].teeth == 30 && s->g[GEARS_B].teeth == 18 && s->g[GEARS_C].teeth == 24, 28,
+          "teeth: A 30, B 18 (the driver), C 24");
+    {
+        double dab = hypot(s->g[0].cx - s->g[1].cx, s->g[0].cy - s->g[1].cy);
+        double dbc = hypot(s->g[2].cx - s->g[1].cx, s->g[2].cy - s->g[1].cy);
+        double dac = hypot(s->g[0].cx - s->g[2].cx, s->g[0].cy - s->g[2].cy);
+        check(fabs(dab - 24) < 1e-9 && fabs(dbc - 21) < 1e-9 && fabs(dac - 20) < 1e-9, 28,
+              "centre distances: A-B 24 and B-C 21 (sums of pitch radii), A-C 20");
+        check(fabs(s->g[0].rp - 15) < 1e-12 && fabs(s->g[1].rp - 9) < 1e-12 && fabs(s->g[2].rp - 12) < 1e-12 &&
+                  fabs(s->g[1].rb - 9 * cos(20 * GEARS_PI / 180)) < 1e-9 && fabs(s->g[1].ra - 10) < 1e-12 &&
+                  fabs(s->g[1].rf - 7.75) < 1e-12,
+              28, "involute sizes: pitch, base (20 degrees), tip (+1) and root (-1.25) radii");
+        check(s->g[GEARS_A].z_back == -3 && s->g[GEARS_A].z_front == -1 && s->g[GEARS_C].z_back == -0.5 &&
+                  s->g[GEARS_C].z_front == 1.5 && s->g[GEARS_B].z_back == -3 && s->g[GEARS_B].z_front == 1.5,
+              28, "depth bands: A [-3,-1], C [-0.5,1.5], B [-3,1.5]");
+    }
+
+    /* row 29: one pitch maps every gear onto itself */
+    {
+        int ok = 1;
+        for (uint32_t k = 0; k < 24; k++) {
+            double d0 = gears_driver_angle(k), d8 = gears_driver_angle(k + GEARS_STEPS);
+            if (fabs(d8 - d0 - pitch_b) > 1e-12 || fabs(d0 - k * pitch_b / GEARS_STEPS) > 1e-12)
+                ok = 0;
+            for (int g = 0; g < 3; g++) {
+                double turn = gears_gear_angle(s, g, d8) - gears_gear_angle(s, g, d0);
+                double want = g == GEARS_B ? pitch_b : -s->g[g].pitch;
+                if (fabs(turn - want) > 1e-12)
+                    ok = 0;
+            }
+        }
+        check(ok, 29, "8 frames turn B one pitch forward, A and C one of their pitches back");
+        uint32_t same = 0, moved = GEARS_NONE;
+        for (uint32_t k = 0; k < GEARS_STEPS; k++) {
+            uint32_t d = gears_expected_differ(s, k, k + GEARS_STEPS), m = gears_expected_differ(s, k, k + 1);
+            if (d > same) same = d;
+            if (m < moved) moved = m;
+        }
+        check(same <= 2, 29, "the analytic image at k+8 equals the one at k (at most 2 edge pixels)");
+        check(moved != GEARS_NONE && moved > 500, 29, "the analytic image changes by more than 500 pixels a frame");
+        check(gears_still_floor(s, 1) == gears_expected_differ(s, 0, 1) / 4 && gears_still_floor(s, 1) > 100, 36,
+              "the still floor is a quarter of the analytic change");
+    }
+
+    /* row 28: no interpenetration at the same depth, at 32 angles over one pitch */
+    {
+        uint32_t overlap_ab = 0, overlap_bc = 0, wrong_phase = 0;
+        for (int step = 0; step < 32; step++) {
+            double d = step * pitch_b / 32;
+            for (int pair = 0; pair < 2; pair++) {
+                int other = pair == 0 ? GEARS_A : GEARS_C;
+                double ux = s->g[other].cx - s->g[1].cx, uy = s->g[other].cy - s->g[1].cy, len = hypot(ux, uy);
+                double px = s->g[1].cx + ux / len * s->g[1].rp, py = s->g[1].cy + uy / len * s->g[1].rp;
+                for (int i = -60; i <= 60; i++)
+                    for (int j = -60; j <= 60; j++) {
+                        double x = px + i * 0.025, y = py + j * 0.025;
+                        if (gears_inside(s, GEARS_B, d, x, y) && gears_inside(s, other, d, x, y))
+                            *(pair == 0 ? &overlap_ab : &overlap_bc) += 1;
+                    }
+            }
+        }
+        /* the test can fail: A half a pitch out of phase interpenetrates B */
+        double ux = s->g[0].cx - s->g[1].cx, uy = s->g[0].cy - s->g[1].cy, len = hypot(ux, uy);
+        double px = s->g[1].cx + ux / len * s->g[1].rp, py = s->g[1].cy + uy / len * s->g[1].rp;
+        double shifted = (s->g[0].pitch / 2) / s->g[0].ratio;
+        for (int i = -60; i <= 60; i++)
+            for (int j = -60; j <= 60; j++)
+                if (gears_inside(s, GEARS_B, 0, px + i * 0.025, py + j * 0.025) &&
+                    gears_inside(s, GEARS_A, shifted, px + i * 0.025, py + j * 0.025))
+                    wrong_phase++;
+        check(overlap_ab == 0, 28, "A and B never share a point near their contact");
+        check(overlap_bc == 0, 28, "B and C never share a point near their contact");
+        check(wrong_phase > 500, 28, "A half a pitch out of phase does interpenetrate B (the check can fail)");
+        uint32_t any_pixel = 0;
+        for (uint32_t k = 0; k < GEARS_STEPS; k++)
+            for (uint32_t y = 0; y < GEARS_H; y++)
+                for (uint32_t x = 0; x < GEARS_W; x++) {
+                    double wx, wy, d = gears_driver_angle(k);
+                    gears_pixel_centre(s, x, y, &wx, &wy);
+                    if (gears_inside(s, GEARS_B, d, wx, wy) &&
+                        (gears_inside(s, GEARS_A, d, wx, wy) || gears_inside(s, GEARS_C, d, wx, wy)))
+                        any_pixel++;
+                }
+        check(any_pixel == 0, 28, "no pixel centre of 8 frames is in B and in A or C");
+    }
+
+    /* row 30: the fixed points */
+    {
+        int hubs = 1, depth = 1, bg = 1;
+        for (uint32_t k = 0; k < 2 * GEARS_STEPS; k++) {
+            double d = gears_driver_angle(k);
+            for (int g = 0; g < 3; g++)
+                for (int dy = -2; dy <= 2; dy++)
+                    for (int dx = -2; dx <= 2; dx++)
+                        if (gears_expected_class(s, d, s->hub_px[g][0] + dx, s->hub_px[g][1] + dy) != GC_A + g)
+                            hubs = 0;
+            for (uint32_t i = 0; i < s->n_depth; i++) {
+                double wx, wy;
+                gears_pixel_centre(s, s->depth_pt[i][0], s->depth_pt[i][1], &wx, &wy);
+                if (gears_expected_class(s, d, s->depth_pt[i][0], s->depth_pt[i][1]) != GC_C ||
+                    !gears_inside(s, GEARS_A, d, wx, wy))
+                    depth = 0;
+            }
+            for (uint32_t i = 0; i < s->n_bg; i++)
+                if (gears_expected_class(s, d, s->bg_pt[i][0], s->bg_pt[i][1]) != GC_BG)
+                    bg = 0;
+        }
+        check(hubs, 30, "every hub block (5x5) shows its own gear at 16 frames");
+        check(depth && s->n_depth >= 16, 30, "16 or more depth points, each inside A and C, C showing, at 16 frames");
+        check(bg && s->n_bg >= 32, 30, "32 or more background points, clear at 16 frames");
+        int corners = 0;
+        for (uint32_t i = 0; i < s->n_bg; i++)
+            if ((s->bg_pt[i][0] <= 4 || s->bg_pt[i][0] >= GEARS_W - 5) &&
+                (s->bg_pt[i][1] <= 4 || s->bg_pt[i][1] >= GEARS_H - 5))
+                corners++;
+        check(corners == 4, 30, "the four corners are background points");
+        int rings = 1;
+        for (int g = 0; g < 3; g++)
+            if (!(s->ring_r[g] > s->g[g].rb && s->ring_r[g] < s->g[g].ra) || s->ring_periods[g] < s->g[g].teeth / 3)
+                rings = 0;
+        check(rings, 36, "each ring lies on the involute part of the teeth and keeps a third of its periods or more");
+    }
+
+    /* row 31: the mesh */
+    {
+        int counts = 1, front = 1, back = 1, walls = 1, area = 1;
+        for (int g = 0; g < 3; g++) {
+            uint32_t want = gears_mesh_vertices(s, g);
+            g_mesh_n[g] = gears_mesh(s, g, g_mesh[g], GEARS_MESH_MAX);
+            if (want == 0 || g_mesh_n[g] != want || want > GEARS_MESH_MAX || want % 3 ||
+                gears_mesh(s, g, g_mesh[g], want - 1) != 0)
+                counts = 0;
+            g_mesh_n[g] = gears_mesh(s, g, g_mesh[g], GEARS_MESH_MAX);
+            const struct gears_gear *gr = &s->g[g];
+            uint32_t fan = 0;
+            double fan_area = 0, back_area = 0;
+            for (uint32_t t = 0; t + 3 <= g_mesh_n[g]; t += 3) {
+                const float *v = g_mesh[g] + t * GEARS_VERTEX_FLOATS;
+                const float *v1 = v + GEARS_VERTEX_FLOATS, *v2 = v1 + GEARS_VERTEX_FLOATS;
+                double sa = 0.5 * ((v1[0] - v[0]) * (v2[1] - v[1]) - (v2[0] - v[0]) * (v1[1] - v[1]));
+                int is_front = v[5] > 0.5f, is_back = v[5] < -0.5f;
+                for (int k = 0; k < 3; k++) {
+                    const float *q = v + k * GEARS_VERTEX_FLOATS;
+                    double nl = sqrt((double)q[3] * q[3] + (double)q[4] * q[4] + (double)q[5] * q[5]);
+                    if (fabs(nl - 1) > 1e-6)
+                        walls = 0;
+                    if (q[3] != v[3] || q[4] != v[4] || q[5] != v[5])
+                        walls = 0; /* one normal per face */
+                }
+                if (is_front) {
+                    fan++;
+                    fan_area += sa;
+                    if (sa <= 0 || v[2] != (float)gr->z_front || v1[2] != (float)gr->z_front || v2[2] != (float)gr->z_front ||
+                        v[3] != 0 || v[4] != 0 || v[5] != 1)
+                        front = 0;
+                    if (t / 3 >= fan)
+                        front = 0; /* fronts come first */
+                } else if (is_back) {
+                    back_area += sa;
+                    if (sa >= 0 || v[2] != (float)gr->z_back || v[5] != -1)
+                        back = 0;
+                } else {
+                    /* a wall: horizontal normal, outward: just outside the mid-point is outside the gear */
+                    double mx = (v[0] + v1[0] + v2[0]) / 3, my = (v[1] + v1[1] + v2[1]) / 3, wx, wy, ix, iy;
+                    if (fabs(v[5]) > 1e-6)
+                        walls = 0;
+                    to_world(s, g, 0, mx + 0.02 * v[3], my + 0.02 * v[4], &wx, &wy);
+                    to_world(s, g, 0, mx - 0.02 * v[3], my - 0.02 * v[4], &ix, &iy);
+                    if (gears_inside(s, g, 0, wx, wy) || !gears_inside(s, g, 0, ix, iy))
+                        walls = 0;
+                }
+            }
+            /* the backs are the last triangles, as many as the fronts */
+            for (uint32_t i = 0, ntri = g_mesh_n[g] / 3; i < ntri; i++) {
+                int is_back = g_mesh[g][(3 * i) * GEARS_VERTEX_FLOATS + 5] < -0.5f;
+                if (is_back != (i >= ntri - fan))
+                    back = 0;
+            }
+            if (fabs(fan_area - gr->area) > 1e-6 * gr->area || fabs(-back_area - gr->area) > 1e-6 * gr->area ||
+                gr->area <= 0)
+                area = 0;
+        }
+        check(counts, 31, "vertex counts: a multiple of 3, within GEARS_MESH_MAX, a short buffer gives 0");
+        check(front, 31, "front fan first: normal (0,0,1), at z_front, counter-clockwise");
+        check(back, 31, "back fan last: normal (0,0,-1), at z_back, clockwise");
+        check(walls, 31, "walls: unit horizontal normals pointing out of the gear; one normal per face");
+        check(area, 31, "the front fan's area and the back fan's equal the outline's");
+    }
+
+    /* row 26/28: the constants, through our own vertex shader */
+    {
+        int hubs = 1, depth = 1, order = 1, normals = 1, lit = 1;
+        float cb[GEARS_CB_FLOATS], clip[4], col[4];
+        for (uint32_t k = 0; k < GEARS_STEPS; k++) {
+            double d = gears_driver_angle(k);
+            float zf[3];
+            for (int g = 0; g < 3; g++) {
+                const float centre[6] = {0, 0, (float)s->g[g].z_front, 0, 0, 1};
+                const float rear[6] = {0, 0, (float)s->g[g].z_back, 0, 0, -1};
+                gears_constants(s, g, d, cb);
+                if (!vs_vertex(cb, centre, clip, col)) {
+                    hubs = 0;
+                    continue;
+                }
+                double px = (clip[0] / clip[3] + 1) * 0.5 * GEARS_W, py = (1 - clip[1] / clip[3]) * 0.5 * GEARS_H;
+                if (fabs(px - (s->hub_px[g][0] + 0.5)) > 0.5 || fabs(py - (s->hub_px[g][1] + 0.5)) > 0.5)
+                    hubs = 0;
+                zf[g] = clip[2] / clip[3];
+                if (!(zf[g] > 0 && zf[g] < 1))
+                    depth = 0;
+                for (int c = 0; c < 4; c++)
+                    if (fabsf(col[c] * 255.0f - s->cls[GC_A + g][c]) > 0.6f)
+                        lit = 0;
+                vs_vertex(cb, rear, clip, col);
+                if (!(clip[2] / clip[3] > zf[g] && clip[2] / clip[3] < 1))
+                    depth = 0;
+                /* normal rows: a rotation by the gear's angle */
+                double a = gears_gear_angle(s, g, d);
+                if (fabs(cb[16] - cos(a)) > 1e-6 || fabs(cb[17] + sin(a)) > 1e-6 || fabs(cb[20] - sin(a)) > 1e-6 ||
+                    fabs(cb[21] - cos(a)) > 1e-6 || cb[26] != 1 || cb[18] != 0 || cb[22] != 0 || cb[24] != 0 ||
+                    cb[25] != 0)
+                    normals = 0;
+            }
+            if (!(zf[GEARS_C] < zf[GEARS_A] && zf[GEARS_B] < zf[GEARS_A]))
+                order = 0;
+        }
+        check(hubs, 28, "the VS puts each gear's centre on its hub pixel (within half a pixel)");
+        check(depth, 28, "front and back depths inside (0,1), the back behind the front");
+        check(order, 35, "C's and B's front faces are nearer than A's");
+        check(normals, 28, "normal rows rotate by the gear's angle about z");
+        check(lit, 38, "the VS lights a front face to the scene's class colour (within half a step)");
+        check(s->cls[GC_BG][0] == 24 && s->cls[GC_BG][1] == 28 && s->cls[GC_BG][2] == 36 && s->cls[GC_BG][3] == 255,
+              33, "the clear colour is (24, 28, 36, 255)");
+        int apart = 1;
+        for (int i = 0; i < 4; i++)
+            for (int j = i + 1; j < 4; j++) {
+                int far = 0;
+                for (int c = 0; c < 3; c++)
+                    if (abs(s->cls[i][c] - s->cls[j][c]) > 4 * GEARS_CLASS_TOL)
+                        far = 1;
+                if (!far)
+                    apart = 0;
+            }
+        check(apart, 33, "the four class colours are more than four tolerances apart");
+        uint8_t px[4];
+        memcpy(px, s->cls[GC_C], 4);
+        int cls_ok = gears_class_of(s, px) == GC_C;
+        px[0] = (uint8_t)(px[0] + 3);
+        cls_ok = cls_ok && gears_class_of(s, px) == GC_C;
+        px[0] = (uint8_t)(px[0] + 1);
+        cls_ok = cls_ok && gears_class_of(s, px) == GC_STRAY;
+        memcpy(px, s->cls[GC_BG], 4);
+        px[3] = 251;
+        cls_ok = cls_ok && gears_class_of(s, px) == GC_STRAY;
+        check(cls_ok, 40, "classes: exact and within 3 match; 4 off is stray; alpha counts");
+        check(fabs(s->light[0] * s->light[0] + s->light[1] * s->light[1] + s->light[2] * s->light[2] - 1) < 1e-12 &&
+                  s->ambient == 0.25 && s->diffuse == 0.75,
+              38, "one unit light; ambient 0.25, diffuse 0.75");
+    }
+
+    /* row 21: mode 2's camera keeps every vertex in the window and in depth */
+    {
+        struct gears_scene *w = &g_scene2;
+        int inside = 1, ran = 1;
+        float cb[GEARS_CB_FLOATS], clip[4], col[4];
+        gears_scene_init(w, GEARS_MODE_WINDOW, GEARS_WIN_W, GEARS_WIN_H);
+        for (int g = 0; g < 3; g++) {
+            gears_constants(w, g, 0.3, cb);
+            for (uint32_t i = 0; i < g_mesh_n[g]; i++) {
+                if (!vs_vertex(cb, g_mesh[g] + i * GEARS_VERTEX_FLOATS, clip, col)) {
+                    ran = 0;
+                    break;
+                }
+                if (!(clip[3] > 0) || fabsf(clip[0]) >= clip[3] * 0.95f || fabsf(clip[1]) >= clip[3] * 0.95f ||
+                    !(clip[2] > 0) || !(clip[2] < clip[3]))
+                    inside = 0;
+            }
+        }
+        check(w->w == GEARS_WIN_W && w->h == GEARS_WIN_H && ran && g_mesh_n[0] > 0, 21,
+              "mode 2's scene: the window's size; the VS runs on every vertex");
+        check(inside, 21, "mode 2: every vertex inside 95% of the window, in front, inside the depth range");
+        check(fabs(w->proj[12]) + fabs(w->proj[13]) + fabs(w->proj[14]) > 0.5, 21,
+              "mode 2 is a perspective (clip w depends on the position)");
+    }
+}
+
 /* ------------------------------------------------------------ main */
 
 int
@@ -825,6 +1155,7 @@ main(int argc, char **argv)
     row18_window_refusal();
     row32_math();
     rows22_27_shaders(argc > 1 ? argv[1] : NULL);
+    rows28_31_scene();
     printf("gears core: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

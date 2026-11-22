@@ -145,6 +145,7 @@ enum gears_class { GC_BG = 0, GC_A = 1, GC_B = 2, GC_C = 3, GC_STRAY = 4 };
 #define GEARS_RING_SAMPLES 1440u
 #define GEARS_BG_MAX 1024u
 #define GEARS_DEPTH_MAX 1024u
+#define GEARS_MESH_MAX 8192u /* vertices of one gear's mesh, at most */
 
 struct gears_gear {
     uint32_t teeth;
