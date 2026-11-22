@@ -145,9 +145,12 @@ shows it.
     admits a process only as dwm.exe (AgxwFirstDrawUmd) or by the image name
     AGXW_AGREE_TEST_IMAGE, "aurora-offscreen-test.exe" (AgxwFirstDrawTest).
     This program's name is "aurora-gears-test.exe", the constant
-    AGXW_AGREE_GEARS_IMAGE that section 5 is to add (admitted by the same
-    AgxwFirstDrawTest value); until the agreement names it, D3D11CreateDevice
-    fails and the run ends 10, `no-device cause=create-failed`. Guard: the program checks its own image name
+    AGXW_AGREE_GEARS_IMAGE that section 5 names from commit 666c16e8 on
+    (codex/j813-one-tree; admitted by the same AgxwFirstDrawTest value, no
+    latch). This folder keeps an #ifndef-guarded copy equal to that string;
+    with an agreement older than 666c16e8 the DLL refuses the process,
+    D3D11CreateDevice fails and the run ends 10, `no-device
+    cause=create-failed`. Guard: the program checks its own image name
     (`setup-error cause=image-name` under any other name), so a renamed copy
     cannot slip through the test gate by accident; the README states the gate
     dependency. Check: host (name rule, shared function); machine.
