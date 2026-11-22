@@ -331,6 +331,18 @@ int agxw_allocation_plan_g17_local(struct agxw_allocation_plan *plan)
         AGXW_LOCAL_SEGMENT_SET | AGXW_APERTURE_SEGMENT_SET;
     plan->native_local = 1u;
     plan->cached = 0u;
+    /* Windows VidMm (dxgmms2) rejects any shareable (CreateShared) + CpuVisible
+     * allocation whose SupportedWriteSegmentSet includes a non-aperture local
+     * segment with STATUS_INVALID_PARAMETER (pfnAllocateCb -> E_INVALIDARG
+     * 0x80070057; J813 Boots 194/196 on dwm.exe's first MISC_SHARED 1024x1024
+     * DEFAULT/cpu=0 texture). Non-primary UMD shared textures are GPU-only
+     * (D3D11_USAGE_DEFAULT, CPUAccessFlags=0), so clearing cpu_visible keeps
+     * them in physically contiguous Option A Local Segment 2 with zero shadow
+     * leases while kernel standard CDD surfaces and primaries remain
+     * Aperture-only + CpuVisible=1. */
+    if (plan->shareable != 0u) {
+        plan->cpu_visible = 0u;
+    }
     plan->require_direct_aperture = plan->shareable != 0u ? 1u : 0u;
     return AGXW_MEMORY_OK;
 }

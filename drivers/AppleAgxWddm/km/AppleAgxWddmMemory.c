@@ -17374,8 +17374,16 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
                      : AgxwCreateAllocationImpl(
                            hAdapter, pCreateAllocation, &diagnostic);
     }
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
         AgxwRecordCreateAllocationFailure(adapter, &diagnostic, status);
+        if (AgxwUsesG17Backend(adapter)) {
+            AgxwG17RenderJournal(
+                adapter, AGXW_G17_DDI_CREATE_ALLOCATION,
+                AGXW_G17_REASON_ARGUMENT, status,
+                (UINT32)diagnostic.Stage | ((UINT32)flags << 16),
+                diagnostic.RequestedSize);
+        }
+    }
     reason = NT_SUCCESS(status) ? AGXW_DIAG_PERSIST_SUCCESS
                                 : AGXW_DIAG_PERSIST_FAILURE;
     if (atomic_request) {
