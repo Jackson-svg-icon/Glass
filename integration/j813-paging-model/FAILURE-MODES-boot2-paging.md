@@ -242,6 +242,17 @@ TableUnit stays 0 until the table's own UPDATE, so COPY's geometry check is unch
   - SetRoot on a page whose twin is unowned and holds entries.
   - Wanted: nothing zeroed or un-named, the bind aborted, B marked (o3's outcome, now with the twin's contents kept).
 - The census by door and form: b2_r3_door_census.
+- M-1 with B walked:
+  - b2_r3_m1_level_zero_walked_idle: B walked and idle. The level change through D1 ends with the invalidate, and B is marked.
+  - b2_r3_m1_level_zero_walked_inflight_off: the reader's original setup, B walked with a job that never retires.
+    - The UPDATE waits to the bound, and the GPU off is taken and confirmed.
+    - The level change is counted and ends the change (PagingChangeFlushes 0 → 1), and B is marked.
+    - No invalidate is issued after the off, and the request succeeds.
+  - Both are red before the code: the zeroing's count is lost there, so the change neither ends nor marks.
+- The reader's reader_m3_level_zero_counts_as_change: the in-tree copy takes one edit, the coordinator's ruling of 21 November, b2_walked(TRUE, 0u) → b2_walked(FALSE, 0u).
+  - Why: in the model, 0 means the job never retires, so case B's wait takes the GPU off before the level change, and by design no invalidate is issued after the off. The case's "flushes > f" could therefore never hold.
+  - The delivered file stays unchanged in rules/boot2-paging/reader-cases-22fd4848.c as the record.
+- b6_table_entry_written_invalid's bound twin (bind_twin, a fixture) is given the level its own UPDATE would record (TableLevel 0, TableUnit 1). Under rule A, a level-1 entry names only a twin recorded at level 0.
 - Controls, passing before and after:
   - b2_r3_ctl_parent_first_seg0: the parent by segment 0, then the child's InitialUpdate. The entry is kept, nobody marked.
   - b2_r3_ctl_child_first_aperture: the child first, then the parent by aperture. Admitted, nobody marked.

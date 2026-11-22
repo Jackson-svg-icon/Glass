@@ -871,6 +871,10 @@ static void b_purpose_and_entries(void)
         LONG marks;
 
         sh = bind_twin(7, 48000, 0xc00000u, &sm);
+        /* Boot 2 (C2 round 3, rule A): the bound twin is B's leaf, as its own
+         * UPDATE records it (a level-1 entry names a level-0 table). */
+        sh->TableLevel = 0u;
+        sh->TableUnit = 1u;
         {
             PFN_NUMBER table[4] = {0xd00000u, 0xd00001u, 0xd00002u, 0xd00003u};   /* contiguous, no twin */
             sm2 = vidmm_map(NULL, NULL, 52000, 4, 0, table);

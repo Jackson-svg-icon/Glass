@@ -223,7 +223,7 @@ static void r_level_zero_no_flush(void)
     s[3] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
     dt = twin_of(U_DIR_PA, &proc);
     d3 = dt ? twin_get(dt, 3) : 0u;
-    b2_walked(TRUE, 0u);
+    b2_walked(FALSE, 0u); /* was b2_walked(TRUE, 0u): in the model 0 means the job never retires, so case B's wait takes the GPU off before the level change, and no invalidate is issued after the off, by design; walked and idle instead (the coordinator's ruling of 21 November). The original setup is b2_r3_m1_level_zero_walked_inflight_off. */
     f = model.g17_flush_notes;
     zl = A.PagingTwinReuseZeroedLevel;
     memset(r_d2_page, 0, sizeof(r_d2_page));

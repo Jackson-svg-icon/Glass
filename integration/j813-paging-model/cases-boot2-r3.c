@@ -386,8 +386,105 @@ static void r3_red(void)
           (long)A.PagingTableRefusedOwner);
 }
 
+/* M-1 with B walked and idle: the reader's reader_m3_level_zero_counts_as_change
+ * sequence, but with nothing in flight, so no case-B wait takes the GPU off
+ * before the change (the reader's case never retires B's job). */
+static void r3_m1_idle(void)
+{
+    HANDLE x = (HANDLE)0x1401;
+    PAGXW_PAGE_TABLE_SHADOW lt, dt;
+    NTSTATUS s[5];
+    uint64_t d3;
+    unsigned f;
+    LONG zl, marks;
+    ULONG d = 0;
+
+    begin("A", "b2_r3_m1_level_zero_walked_idle");
+    b2_world();
+    model_add_allocation(x);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    lt = u_leaf_mapped(x, 20000, &s[1], &s[2]);
+    memset(vidmm_table_page3, 0, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_LEAF_PA);
+    s[3] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    dt = twin_of(U_DIR_PA, &proc);
+    d3 = dt ? twin_get(dt, 3) : 0u;
+    b2_walked(FALSE, 0u);
+    f = model.g17_flush_notes;
+    zl = A.PagingTwinReuseZeroedLevel;
+    memset(r3_page_a, 0, sizeof(r3_page_a));
+    model_add_cpu_page(r3_page_a, R3_A_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_DIR_PA);           /* D named as a leaf table: found at level 1 */
+    s[4] = vidmm_update(1, 0x0u, 5u, 1u, 0, NULL, &proc, r3_page_a, 0);
+    marks = process_marks(&d);
+    CHECK(all_success(s, 5) && lt != NULL && dt != NULL &&
+              table_entry_names(d3, (uint64_t)lt->HardwarePhysicalAddress.QuadPart) && twin_get(dt, 3) == 0u &&
+              A.PagingTwinReuseZeroedLevel == zl + 1 && model.g17_flush_notes > f && marks >= 1 && !model.gpu_off,
+          "M-1, B walked and idle: a found twin zeroed for a change of level (segment-0 path) ends with the "
+          "invalidate, the walked owner marked (D[3] 0x%llx -> 0x%llx, zeroed-level %ld -> %ld, flushes %u -> %u, "
+          "B marks %ld, off %d)", (unsigned long long)d3, dt ? (unsigned long long)twin_get(dt, 3) : 0ull, (long)zl,
+          (long)A.PagingTwinReuseZeroedLevel, f, model.g17_flush_notes, (long)marks, (int)model.gpu_off);
+}
+
+/* The reader's original setup of reader_m3_level_zero_counts_as_change (kept
+ * as its own case, the coordinator's ruling of 21 November): B walked with a
+ * job that never retires. The UPDATE waits to the bound, the GPU off is taken
+ * and confirmed, then the level change is counted and ends the change
+ * (PagingChangeFlushes 0 -> 1), B is marked, no invalidate is issued after the
+ * off, and the request succeeds. */
+static void r3_m1_inflight_off(void)
+{
+    HANDLE x = (HANDLE)0x1401;
+    PAGXW_PAGE_TABLE_SHADOW lt, dt;
+    NTSTATUS s[5];
+    uint64_t d3;
+    unsigned f;
+    LONG zl, cf, marks;
+    ULONG d = 0;
+
+    begin("A", "b2_r3_m1_level_zero_walked_inflight_off");
+    b2_world();
+    model_add_allocation(x);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    lt = u_leaf_mapped(x, 20000, &s[1], &s[2]);
+    memset(vidmm_table_page3, 0, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_LEAF_PA);
+    s[3] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    dt = twin_of(U_DIR_PA, &proc);
+    d3 = dt ? twin_get(dt, 3) : 0u;
+    b2_walked(TRUE, 0u);                          /* the job never retires */
+    f = model.g17_flush_notes;
+    zl = A.PagingTwinReuseZeroedLevel;
+    cf = A.PagingChangeFlushes;
+    memset(r3_page_a, 0, sizeof(r3_page_a));
+    model_add_cpu_page(r3_page_a, R3_A_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    u_ptes[0] = table_pte(0, U_DIR_PA);           /* D named as a leaf table: found at level 1 */
+    s[4] = vidmm_update(1, 0x0u, 5u, 1u, 0, NULL, &proc, r3_page_a, 0);
+    marks = process_marks(&d);
+    CHECK(all_success(s, 5) && lt != NULL && dt != NULL &&
+              table_entry_names(d3, (uint64_t)lt->HardwarePhysicalAddress.QuadPart) && twin_get(dt, 3) == 0u &&
+              A.PagingWalkedWaits == 1 && A.PagingWalkedWaitOffs == 1 && model.gpu_off && A.G17GpuOff != 0 &&
+              A.PagingTwinReuseZeroedLevel == zl + 1 && A.PagingChangeFlushes == cf + 1 && marks >= 1 &&
+              model.g17_flush_notes == f && model.after_off == 0u,
+          "M-1, B walked with a job that never retires: the UPDATE waits to the bound, the GPU off is taken and "
+          "confirmed, the level change is counted and ends the change, B is marked, no invalidate after the off, "
+          "success (0x%08x, D[3] 0x%llx -> 0x%llx, waits %ld, wait offs %ld, off %d, zeroed-level %ld -> %ld, "
+          "change flushes %ld -> %ld, B marks %ld, invalidates %u -> %u, after the off %u)", s[4],
+          (unsigned long long)d3, dt ? (unsigned long long)twin_get(dt, 3) : 0ull, (long)A.PagingWalkedWaits,
+          (long)A.PagingWalkedWaitOffs, (int)model.gpu_off, (long)zl, (long)A.PagingTwinReuseZeroedLevel,
+          (long)cf, (long)A.PagingChangeFlushes, (long)marks, f, model.g17_flush_notes, model.after_off);
+}
+
 static void cases_boot2_r3(void)
 {
+    r3_m1_idle();
+    r3_m1_inflight_off();
     r3_controls();
     r3_red();
 }
