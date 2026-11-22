@@ -249,6 +249,127 @@ static void b2_rebuild_no_twin_at_address(void)
           (long)A.PagingRebuildInvalidatedEntries);
 }
 
+/* ---- 2. M3: no translation of memory Windows took back survives a change ---- */
+
+/* B's leaf table at U_LEAF_VA with X's four pages (aperture 20000) at leaf 0,
+ * through VidMm's InitialUpdate and UPDATE. */
+static PAGXW_PAGE_TABLE_SHADOW b2_leaf_x(HANDLE x, NTSTATUS *s)
+{
+    b2_world();
+    model_add_allocation(x);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    return u_leaf_mapped(x, 20000, &s[1], &s[2]);
+}
+
+/* VidMm's UPDATE writing leaf 0 of B's table invalid. */
+static NTSTATUS b2_invalidate_leaf0(void)
+{
+    memset(u_ptes, 0, sizeof(u_ptes));
+    return vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+}
+
+/* M1-flush: VidMm invalidates first, then unmaps: nothing is left to revoke,
+ * and the unmap still flushes. */
+static void b2_m3_unmap_nothing_revoked_flushes(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[5];
+    unsigned f;
+
+    begin("A", "b2_m3_unmap_nothing_revoked_flushes");
+    t = b2_leaf_x(x, s);
+    s[3] = b2_invalidate_leaf0();
+    f = model.g17_flush_notes;
+    s[4] = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(all_success(s, 5) && t != NULL && twin_get(t, 0) == 0u && A.PagingRevokedLeaves == 0 &&
+              model.g17_flush_notes > f,
+          "an unmap whose leaves VidMm invalidated first revokes nothing and still flushes the GPU's translation "
+          "cache before it returns (flushes %u -> %u, revoked %ld)", f, model.g17_flush_notes,
+          (long)A.PagingRevokedLeaves);
+}
+
+/* M2-flush: the change itself ends with the invalidate. */
+static void b2_m3_update_flush_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[5];
+    unsigned f;
+
+    begin("A", "b2_m3_update_invalidate_flushes");
+    t = b2_leaf_x(x, s);
+    f = model.g17_flush_notes;
+    s[3] = b2_invalidate_leaf0();
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.g17_flush_notes > f &&
+              A.PagingChangeFlushes == 1,
+          "an UPDATE writing a valid leaf invalid ends with the invalidate, not resting on VidMm's FLUSH_TLB "
+          "(flushes %u -> %u, change flushes %ld)", f, model.g17_flush_notes, (long)A.PagingChangeFlushes);
+
+    begin("A", "b2_m3_update_replace_flushes");
+    t = b2_leaf_x(x, s);
+    model_add_allocation(y);
+    s[3] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    f = model.g17_flush_notes;
+    u_ptes_aperture(20100);
+    s[4] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 5) && t != NULL && leaf_names(twin_get(t, 0), (uintptr_t)y, 0) &&
+              model.g17_flush_notes > f && A.PagingChangeFlushes == 1,
+          "an UPDATE replacing a valid leaf with another ends with the invalidate (flushes %u -> %u, change "
+          "flushes %ld)", f, model.g17_flush_notes, (long)A.PagingChangeFlushes);
+
+    begin("A", "b2_m3_update_new_entry_no_flush");
+    t = b2_leaf_x(x, s);
+    model_add_allocation(y);
+    s[3] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    f = model.g17_flush_notes;
+    u_ptes_aperture(20100);
+    s[4] = vidmm_update(0, 0x0u, 4u, 4u, U_LEAF_VA + 16384u, y, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 5) && t != NULL && leaf_names(twin_get(t, 1), (uintptr_t)y, 0) &&
+              model.g17_flush_notes == f && A.PagingChangeFlushes == 0,
+          "an UPDATE that only makes an invalid entry valid needs no invalidate (flushes %u -> %u)", f,
+          model.g17_flush_notes);
+
+    begin("A", "b2_m3_drop_flushes");
+    t = b2_leaf_x(x, s);
+    f = model.g17_flush_notes;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    /* one logical entry of X's live group: refused, then dropped: the group
+     * is written invalid */
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.g17_flush_notes > f &&
+              A.PagingChangeFlushes >= 1,
+          "the drop of a refused UPDATE that wrote a valid leaf invalid ends with the invalidate (flushes %u -> %u, "
+          "leaf 0x%llx)", f, model.g17_flush_notes, t ? (unsigned long long)twin_get(t, 0) : 0ull);
+}
+
+static void b2_m3_copy_over_valid_flushes(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, tt = (HANDLE)0x1305;
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    PAGXW_PAGE_TABLE_SHADOW td;
+    NTSTATUS s[2];
+    unsigned f;
+    int ok;
+
+    begin("A", "b2_m3_copy_over_valid_flushes");
+    ok = c_tables(x, y, tt);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 8u; i++) u_ptes[i] = aperture_pte(20100 + i);
+    s[0] = vidmm_update(0, 0x0u, 0, 8u, U_LEAF_VA + (UINT64_C(64) << 20), y, &proc, u_page5, 0);   /* D[0..1] = Y */
+    td = twin_of(U_P5_PA, &proc);
+    f = model.g17_flush_notes;
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 8u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    s[1] = c_copy(r, 1u);
+    CHECK(ok && all_success(s, 2) && td != NULL && leaf_names(twin_get(td, 0), (uintptr_t)x, 0) &&
+              model.g17_flush_notes > f,
+          "a COPY over valid entries ends with the invalidate (tables %d, flushes %u -> %u)", ok, f,
+          model.g17_flush_notes);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -257,4 +378,7 @@ static void cases_boot2_paging(void)
     b2_rebuild_paging_process_reused_frame();
     b2_rebuild_shared_allocation_kept();
     b2_rebuild_no_twin_at_address();
+    b2_m3_unmap_nothing_revoked_flushes();
+    b2_m3_update_flush_cases();
+    b2_m3_copy_over_valid_flushes();
 }
