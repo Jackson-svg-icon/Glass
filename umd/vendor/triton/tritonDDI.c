@@ -1185,7 +1185,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     /* Admission only by a driver-key switch (compat/tritonFirstDraw.c, the
      * decision in compat/tritonFdGate.c): AgxwFirstDrawUmd admits dwm.exe
      * (one process per boot), AgxwFirstDrawTest admits the off-screen test
-     * program AGXW_AGREE_TEST_IMAGE; the process environment never admits.
+     * program AGXW_AGREE_TEST_IMAGE and the gears program
+     * AGXW_AGREE_GEARS_IMAGE; the process environment never admits.
      * On admission the gate sets HONEYKRISP_RT_DEVICE=1 for this process
      * (without it Honeykrisp defaults to a separate raw KMT device) and
      * returns 2, the helper-thread backend path. Anything else is refused

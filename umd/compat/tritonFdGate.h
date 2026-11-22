@@ -6,7 +6,7 @@
  *
  *   AgxwFirstDrawUmd  = 'J13F'  admits dwm.exe; then the per-boot latch
  *                               (tritonFirstDraw.c) decides.
- *   AgxwFirstDrawTest = 'J13F'  admits the image AGXW_AGREE_TEST_IMAGE; no
+ *   AgxwFirstDrawTest = 'J13F'  admits the image AGXW_AGREE_TEST_IMAGE or AGXW_AGREE_GEARS_IMAGE; no
  *                               latch, never dwm's latch.
  *
  * Both admissions then run one shared tail, tritonFdEnvApply(): the process

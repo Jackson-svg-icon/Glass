@@ -7,7 +7,8 @@
  *                          AgxwFirstDrawUmd = 'J13F' and the process is
  *                          dwm.exe and wins the per-boot latch, or the key
  *                          has AgxwFirstDrawTest = 'J13F' and the process
- *                          image is AGXW_AGREE_TEST_IMAGE (no latch). The
+ *                          image is AGXW_AGREE_TEST_IMAGE or
+ *                          AGXW_AGREE_GEARS_IMAGE (no latch). The
  *                          process environment is never an input. On either
  *                          admission the gate sets HONEYKRISP_RT_DEVICE=1
  *                          for this process before the backend is loaded

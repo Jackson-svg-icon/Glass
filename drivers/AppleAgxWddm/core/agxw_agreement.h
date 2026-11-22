@@ -171,10 +171,13 @@ _Static_assert(AGXW_J813_USC_EXEC_BASE + AGXW_J813_USC_WINDOW_SIZE <= AGXW_J813_
  *                          the no-producer refusal (off: refused).
  *   AgxwFirstDrawUmd       DLL: dwm.exe may get a device (one per boot).
  *   AgxwFirstDrawTest      DLL: the process whose image base name is
- *                          AGXW_AGREE_TEST_IMAGE (ASCII case-insensitive)
- *                          may get a device; no per-boot latch, never dwm's.
- *                          The name is fixed here, never read from the
- *                          registry.
+ *                          AGXW_AGREE_TEST_IMAGE or AGXW_AGREE_GEARS_IMAGE
+ *                          (ASCII case-insensitive) may get a device; no
+ *                          per-boot latch, never dwm's. The names are fixed
+ *                          here, never read from the registry. The gears
+ *                          program is named with boot 2's package (the
+ *                          coordinator's ruling of 2026-11-21) under the same
+ *                          switch; naming it does not put it in any boot.
  *   AgxwFirstDrawPresent   DLL: the real present path (off: look only).
  *   AgxwFirstDrawLog       DLL (REG_SZ): the DLL's log file.
  *   AgxwJ813SnapshotSlotCache  kernel start parameter (DWORD 1), not a switch.
@@ -191,6 +194,7 @@ _Static_assert(AGXW_J813_USC_EXEC_BASE + AGXW_J813_USC_WINDOW_SIZE <= AGXW_J813_
  * ------------------------------------------------------------------------- */
 #define AGXW_AGREE_SWITCH_ON 0x4631334Au /* 'J13F' */
 #define AGXW_AGREE_TEST_IMAGE "aurora-offscreen-test.exe"
+#define AGXW_AGREE_GEARS_IMAGE "aurora-gears-test.exe"
 
 /* ---------------------------------------------------------------------------
  * 6. What the kernel may refuse.

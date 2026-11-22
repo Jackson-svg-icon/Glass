@@ -64,10 +64,12 @@ tritonFdGateDecide(const struct triton_fd_gate_in *in)
 {
     if (in == NULL || !in->key_open || in->image == NULL || in->image_len == 0)
         return TRITON_FD_REFUSE;
-    /* The test program: its own switch and its fixed name, no latch. Its
+    /* The test programs (the off-screen test and the gears, row 17): their
+     * own switch and their fixed names, no latch. Their
      * verdict is never ADMIT_DWM, so a test run never takes dwm's one device
      * of the boot. */
-    if (tritonFdBaseNameIs(in->image, in->image_len, AGXW_AGREE_TEST_IMAGE))
+    if (tritonFdBaseNameIs(in->image, in->image_len, AGXW_AGREE_TEST_IMAGE) ||
+        tritonFdBaseNameIs(in->image, in->image_len, AGXW_AGREE_GEARS_IMAGE))
         return tritonFdSwitchOn(in->test) ? TRITON_FD_ADMIT_TEST
                                           : TRITON_FD_REFUSE;
     if (tritonFdBaseNameIs(in->image, in->image_len, "dwm.exe"))

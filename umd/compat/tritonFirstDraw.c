@@ -374,8 +374,11 @@ tritonFdLogRefusal(const struct triton_fd_gate_in *in)
     else if (in->image == NULL)
         tritonFdLog("gate: refuse, process image path unreadable");
     else if (tritonFdBaseNameIs(in->image, in->image_len,
-                                AGXW_AGREE_TEST_IMAGE))
-        tritonFdLog("gate: refuse, process is " AGXW_AGREE_TEST_IMAGE
+                                AGXW_AGREE_TEST_IMAGE) ||
+             tritonFdBaseNameIs(in->image, in->image_len,
+                                AGXW_AGREE_GEARS_IMAGE))
+        tritonFdLog("gate: refuse, process is " AGXW_AGREE_TEST_IMAGE " or "
+                    AGXW_AGREE_GEARS_IMAGE
                     " but AgxwFirstDrawTest 0x%08lx (read status %ld) is not "
                     "0x%08x as REG_DWORD", g_fd_test_raw, g_fd_test_status,
                     AGXW_AGREE_SWITCH_ON);
@@ -385,7 +388,8 @@ tritonFdLogRefusal(const struct triton_fd_gate_in *in)
                     g_fd_umd_raw, g_fd_umd_status, AGXW_AGREE_SWITCH_ON);
     else
         tritonFdLog("gate: refuse, process is neither dwm.exe nor "
-                    AGXW_AGREE_TEST_IMAGE " (AgxwFirstDrawUmd 0x%08lx, "
+                    AGXW_AGREE_TEST_IMAGE " nor " AGXW_AGREE_GEARS_IMAGE
+                    " (AgxwFirstDrawUmd 0x%08lx, "
                     "AgxwFirstDrawTest 0x%08lx)", g_fd_umd_raw, g_fd_test_raw);
 }
 
@@ -442,7 +446,8 @@ tritonFirstDrawGate(void)
     }
     who = verdict == TRITON_FD_ADMIT_DWM
               ? "AgxwFirstDrawUmd and dwm.exe"
-              : "AgxwFirstDrawTest and " AGXW_AGREE_TEST_IMAGE;
+              : "AgxwFirstDrawTest and " AGXW_AGREE_TEST_IMAGE " or "
+                AGXW_AGREE_GEARS_IMAGE;
     /* The tail shared by both admissions: FD_ENV=1 in both views, read back;
      * written once per process. */
     memset(&seen, 0, sizeof(seen));
