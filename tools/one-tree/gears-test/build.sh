@@ -15,8 +15,8 @@
 # --no-insert-timestamp when it is unset. Checked on the image: the version
 # marker of drivers/AppleAgxWddm/core/agxw_agreement.h occurs exactly once
 # with its NUL, ARM64 PE32+, the stamp, the console subsystem, and the imports
-# are kernel32 and the CRT only (user32, gdi32, dxgi and d3d11 are loaded by
-# full System32 path at run time, user32 by the window modes only).
+# are kernel32 and the CRT only (user32, gdi32, dxgi, d3d11 and d3dcompiler_47
+# are loaded by full System32 path at run time, user32 by the window modes only).
 
 set -euo pipefail
 

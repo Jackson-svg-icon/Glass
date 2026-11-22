@@ -71,18 +71,21 @@ These are the off-screen test's codes and words, from its own functions.
 | 24 | `device-lost-other` | flushed, then a loss for none of the four reasons |
 | 30 | `readback-differs` | a frame failed the judge (`cause=checks-failed`, or `cause=nothing-drawn` when no gear pixel showed at all: a pipeline that was never built), or a mapping could not hold the frame |
 | 40 | `timeout` | the watchdog fired; the phase and the frames done are named |
-| 50 | `setup-error` | ours to fix: arguments, result folder, image name, environment, System32 DLLs, a shader refused at creation (`cause=shader-rejected`, the call, its HRESULT and the shader's container hash), a failing call on a live device; for modes 2 and 3 also their refusal (`cause=window-refused`) |
+| 50 | `setup-error` | ours to fix: arguments, result folder, image name, environment, System32 DLLs, a compiled VS layout mismatch (`cause=shader-layout`), a shader refused at creation (`cause=shader-rejected`, the call, its HRESULT, the form and the shader's container hash — including when both compile and fallback failed), a failing call on a live device; for modes 2 and 3 also their refusal (`cause=window-refused`) |
 | 60 | `crash` | an unhandled exception or abort (code and address) |
 
 ## The result folder (mode 1)
 
 - `result.txt`. The first line is exactly `<word> code=<n> phase=<phase>`.
   Then `key=value` lines follow in a fixed order: cause, refused-env-count
-  and refused-env, call and hr, removed, luid, dll, session, run, shaders, one
-  `frame=` line per frame, period, first-fail, the image lines, exception,
-  wait-ms, timeout-ms and elapsed-ms, marker, message. The identity lines
-  (luid, dll, marker) are in the off-screen test's form. ASCII, LF line ends.
-  The file is written to `result.txt.tmp` and renamed into place.
+  and refused-env, call and hr, removed, luid, dll, session, run, shaders
+  (`shaders=<compiled|fallback|mixed> vs-form=<form> vs=<hash> ps-form=<form>
+  ps=<hash>`), shader-finding (present whenever fallback was used, including
+  on a passing run), one `frame=` line per frame, period, first-fail, the
+  image lines, exception, wait-ms, timeout-ms and elapsed-ms, marker, message.
+  The identity lines (luid, dll, marker) are in the off-screen test's form.
+  ASCII, LF line ends. The file is written to `result.txt.tmp` and renamed
+  into place.
 - A frame line: `frame=<k> crc=0x<CRC-32 of the packed RGBA rows> us=<draw
   to read-back> cover=<bg>,<a>,<b>,<c>,<stray> ring=<a>,<b>,<c> period=<n|->
   still=<n|-> fails=<-|check names>`. The ring values are the measured minus
@@ -117,17 +120,42 @@ cannot catch is listed in FAILURE-MODES.md, section E.
 
 ## The shaders
 
-The toolchain has no HLSL-to-DXBC compiler (llvm-mingw has none; glslang
-makes SPIR-V). The two shaders are hand-assembled Shader Model 5.0 programs
-in DXBC containers, built at run time by gears_core.c, with the HLSL they
-implement written beside them. No d3dcompiler_47.dll is loaded. The host
-test checks:
+The toolchain on the Mac has no HLSL-to-DXBC compiler (llvm-mingw has none;
+glslang makes SPIR-V). Under the coordinator's ruling of 2026-11-21
+(GEARS-NEXT.md), the program uses two shader forms in fixed order (FAILURE-MODES.md,
+section I, rows 61-65):
+
+1. **First form (the off-screen test's route):** the HLSL of both shaders
+   (`gears_hlsl` in gears_core.c) is embedded as text and compiled on the
+   guest with `D3DCompile` (`vs_5_0`, `ps_5_0`) from `d3dcompiler_47.dll`,
+   loaded by full System32 path (`GetSystemDirectoryW` + `LoadLibraryExW` with
+   `LOAD_LIBRARY_SEARCH_SYSTEM32`, checked against preloading and verified by
+   `GetModuleFileNameW`). Compiled containers are validated by
+   `gears_dxbc_check`, and the compiled vertex shader's input signature is
+   checked against our `POSITION`/`NORMAL` layout by
+   `gears_dxbc_check_vs_layout` before device creation.
+2. **Fallback (hand-assembled SM5 containers):** the two hand-assembled Shader
+   Model 5.0 DXBC containers built at run time by gears_core.c are used **only**
+   when `d3dcompiler_47.dll` is absent (or lacks `D3DCompile`) or `D3DCompile`
+   fails (or returns invalid DXBC). They are never used when a compiled shader
+   or its input layout is refused on a live device (exit 50).
+
+`result.txt` records which form and container hash each shader used on the
+`shaders=` line, and writes a `shader-finding=` line whenever either shader
+fell back. A fallback run that passes all judge checks exits 0 (`pass`) with
+that finding. Exit 50 stays for a compiled shader or layout refused on a live
+device, or when both compile and fallback fail.
+
+The host test checks the hand-assembled containers and the shader-route logic:
 
 - the container hash against two containers fxc made
   (umd/vendor/triton/tritonBlitShaders.h);
 - the encoder, word for word against fxc's encoding of the same forms;
 - the structure, by the rules of integration/j813-native-triton/dxbc.py;
-- the programs themselves, run by the test's own small interpreter.
+- the programs themselves, run by the test's own small interpreter;
+- all five shader-route failure modes (rows 61-65): DLL absent / missing
+  export, compile error, compiled shader refused, compiled VS layout mismatch,
+  and fallback container refused.
 
 The made frames are rasterized from that interpreter's output.
 
@@ -144,7 +172,7 @@ The made frames are rasterized from that interpreter's output.
   - says that reflection data is not needed at run time;
   - names the chunks removed (RDEF, STAT or any other).
   So the claim "stripped shaders are created normally" is not on Microsoft's public pages; it stays unproven here.
-- **The planned fallback** (the coordinator's ruling; after the boot 2 gate work, not yet written): the HLSL of both shaders embedded as text. If creating the assembled container fails, the program loads d3dcompiler_47.dll by full System32 path, compiles and creates again. result.txt names which form each shader used. The judge passes a fallback run and reports it as a finding. Exit 50 stays for "both forms refused". Its failure list comes first: the DLL is absent; the compile fails; the compiled shader is refused too; the compiled layout does not match the input layout.
+- **Shader route implemented (coordinator's ruling, 2026-11-21):** the order is compile-first (embedded HLSL via System32 `d3dcompiler_47.dll` `D3DCompile`), with the hand-assembled SM5 containers kept only as the fallback when the DLL is absent or `D3DCompile` fails. `result.txt` records each shader's form (`shaders=`) and reports any fallback via `shader-finding=`; exit 50 stays for a refused compiled shader/layout or both forms failed (FAILURE-MODES.md, rows 61-65).
 
 ## Modes 2 and 3 (for the user)
 
@@ -168,8 +196,8 @@ The made frames are rasterized from that interpreter's output.
   reproducibly with llvm-mingw. On the image it checks that the version
   marker occurs once, ARM64 PE32+, the timestamp and the console subsystem.
   The imports are kernel32 and the CRT only; they are the off-screen test's
-  DLLs. user32.dll (modes 2 and 3), gdi32.dll, dxgi.dll and d3d11.dll are
-  loaded at run time by full System32 path.
+  DLLs. user32.dll (modes 2 and 3), gdi32.dll, dxgi.dll, d3d11.dll and
+  d3dcompiler_47.dll are loaded at run time by full System32 path.
 - `run-host-tests.sh` is the dry run on the Mac. It runs the source checks on
   main.c, window.c, gears_core.c, build.sh and this README. It also runs the
   core's host test, natively and again under ASan/UBSan, with a red case per

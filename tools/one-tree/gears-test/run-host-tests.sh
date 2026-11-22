@@ -171,15 +171,17 @@ else
         bad 10 "the shared adapter and path rules are not all used"
     fi
 
-    # Row 12: System32 by full path only; module paths read; no compiler DLL.
+    # Row 12: System32 by full path only; module paths read; d3dcompiler_47.dll included in preloaded check and System32 loader.
     lw=$(cat "$m" "$w" | grep -c 'LoadLibraryExW(')
     lws=$(cat "$m" "$w" | grep 'LoadLibraryExW(' | grep -c 'LOAD_LIBRARY_SEARCH_SYSTEM32')
+    body check_not_preloaded "$m" > "$out/preloaded.c"
     if [ "$lw" -ge 1 ] && [ "$lw" -eq "$lws" ] && ! grep -Eq 'LoadLibrary(A|W|ExA)?[[:space:]]*\(' "$m" "$w" &&
        ! grep -Eq 'SetDefaultDllDirectories|SetDllDirectory|AddDllDirectory' "$m" "$w" &&
-       grep -q 'GetModuleFileNameW(' "$m" && ! grep -qi 'd3dcompiler\|D3DCompile' "$m" "$w"; then
-        ok 12 "$lw LoadLibraryExW call(s), all SEARCH_SYSTEM32; module paths read; no d3dcompiler"
+       grep -q 'GetModuleFileNameW(' "$m" && grep -q 'L"d3dcompiler_47.dll"' "$out/preloaded.c" &&
+       ! grep -Eq 'ld3dcompiler' "$here/build.sh" 2>/dev/null; then
+        ok 12 "$lw LoadLibraryExW call(s), all SEARCH_SYSTEM32; module paths read; d3dcompiler_47.dll checked against preload and not statically linked"
     else
-        bad 12 "LoadLibraryExW $lw / SYSTEM32 $lws, another load form, a search-order change, or d3dcompiler"
+        bad 12 "LoadLibraryExW $lw / SYSTEM32 $lws, another load form, a search-order change, or d3dcompiler_47.dll preload/link check"
     fi
 
     # Row 13: the off-screen test's refusal, by its functions; nothing set; checked once, before the device.
@@ -351,14 +353,52 @@ else
         bad 58 "the minimized-window guard or the blit's end"
     fi
 
-    # README: the rules for the sheet's author and the user.
+    # Row 61: d3dcompiler_47.dll optional System32 load and D3DCompile lookup (absent falls back, wrong path fails 50).
+    body load_system "$m" > "$out/load_sys.c"
+    if grep -q 'L"d3dcompiler_47.dll"' "$out/load_sys.c" && grep -q '"D3DCompile"' "$out/load_sys.c" &&
+       grep -q 'GEARS_COMPILER_DLL_ABSENT' "$out/load_sys.c" &&
+       grep -q 'GEARS_COMPILER_MISSING_EXPORT' "$out/load_sys.c"; then
+        ok 61 "load_system() loads d3dcompiler_47.dll optionally by System32 path and resolves D3DCompile"
+    else
+        bad 61 "load_system(): d3dcompiler_47.dll optional load, D3DCompile lookup, or compiler status"
+    fi
+
+    # Row 62: build_shaders() compiles embedded HLSL first, routes through gears_shader_choose(), formats shader-finding.
+    body build_shaders "$m" > "$out/build_sh.c"
+    body try_compile "$m" > "$out/try_comp.c"
+    if grep -q 'g_compile(' "$out/try_comp.c" && grep -q 'gears_hlsl' "$out/try_comp.c" &&
+       grep -q 'gears_hlsl_vs_entry' "$out/build_sh.c" && grep -q 'gears_hlsl_ps_entry' "$out/build_sh.c" &&
+       [ "$(grep -c 'gears_shader_choose(' "$out/build_sh.c")" -eq 2 ] &&
+       grep -q 'gears_shader_finding_format(' "$out/build_sh.c"; then
+        ok 62 "build_shaders(): compiles gears_hlsl first, decides both shaders with gears_shader_choose(), formats shader-finding"
+    else
+        bad 62 "build_shaders() / try_compile(): D3DCompile on gears_hlsl, two gears_shader_choose() calls, or finding format"
+    fi
+
+    # Rows 63-65: no fallback on layout mismatch or device refusal; shader_fail() passes chosen form; fill_common() carries form and finding.
+    body create_shared "$m" > "$out/create_sh.c"
+    body fill_common "$m" > "$out/fill_c.c"
+    if grep -q 'GEARS_CHOOSE_LAYOUT_ERROR' "$out/build_sh.c" && grep -q 'GEARS_CHOOSE_BOTH_FAILED' "$out/build_sh.c" &&
+       ! grep -Eq 'gears_dxbc_vs|gears_dxbc_ps|g_compile' "$out/create_sh.c" &&
+       grep -q 'g_vs_form' "$out/shader_fail.c" && grep -q 'g_ps_form' "$out/shader_fail.c" &&
+       grep -q 'r->vs_form' "$out/fill_c.c" && grep -q 'r->ps_form' "$out/fill_c.c" &&
+       grep -q 'r->shader_finding' "$out/fill_c.c"; then
+        ok 63 "no fallback on layout error or device refusal; shader_fail() passes form; fill_common() carries forms and shader-finding"
+    else
+        bad 63 "layout/both-failed handling, create_shared() fallback guard, shader_fail() form, or fill_common() shader fields"
+    fi
+
+    # README: the rules for the sheet's author and the user, and the new shader order.
     rd=$here/README.md
     if [ -s "$rd" ] && grep -q '^- A missing result.txt is read as a crash' "$rd" &&
        grep -q '^- No sheet, script or program of ours ever starts mode 2 or mode 3' "$rd" &&
-       grep -q '666c16e8' "$rd" && grep -q 'It cannot draw at the desk' "$rd"; then
-        ok 0 "README.md: missing result = crash; nothing of ours starts mode 2 or 3; the gate from 666c16e8; it cannot draw at the desk"
+       grep -q '666c16e8' "$rd" && grep -q 'It cannot draw at the desk' "$rd" &&
+       grep -q 'd3dcompiler_47.dll' "$rd" && grep -q 'shader-finding' "$rd" &&
+       ! grep -q 'No d3dcompiler_47.dll is loaded' "$rd" &&
+       ! grep -q 'The planned fallback' "$rd"; then
+        ok 0 "README.md: missing result = crash; nothing of ours starts mode 2 or 3; the gate from 666c16e8; it cannot draw at the desk; compile-first shader route"
     else
-        bad 0 "README.md missing or without its rules"
+        bad 0 "README.md missing or without its rules / updated shader route"
     fi
 fi
 

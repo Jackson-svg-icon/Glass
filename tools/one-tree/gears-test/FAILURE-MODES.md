@@ -133,10 +133,11 @@ shows it.
     AuroraD3D11Triton.dll's path equals the KMT path (otest_path_equal); else
     `no-device` with the off-screen test's causes. Check: source.
 12. Microsoft's runtime is not the one loaded. Guard: gdi32.dll, dxgi.dll,
-    d3d11.dll (and user32.dll in the window modes only) by full System32 path with
-    LOAD_LIBRARY_SEARCH_SYSTEM32, each module's path checked; before any load
-    none of the chain's DLLs may already be in the process. No
-    d3dcompiler_47.dll: the shaders are embedded (rows 22-27). The DLL search
+    d3d11.dll, d3dcompiler_47.dll (optional: absent falls back per row 61; when
+    loaded its path is still checked) and user32.dll (in the window modes only)
+    by full System32 path with LOAD_LIBRARY_SEARCH_SYSTEM32, each loaded
+    module's path checked; before any load none of the chain's DLLs
+    (d3dcompiler_47.dll included) may already be in the process. The DLL search
     order is not changed. Check: source.
 13. A variable left in the environment changes the chain. Guard: the
     off-screen test's refusal, by its own functions (otest_env_entry_refused,
@@ -209,12 +210,17 @@ shows it.
     host-checked (the hubs project inside the window, depth in 0..1). Check:
     host; machine (the user's eyes).
 
-### C. The shader bytecode (no compiler on this Mac)
+### C. The shader bytecode (embedded HLSL first; hand-assembled SM5 fallback)
 
-There is no HLSL-to-DXBC compiler in the toolchain (llvm-mingw has none;
-glslang makes SPIR-V, not DXBC). The two shaders are hand-assembled SM5
-DXBC containers, built at run time by gears_core.c from token arrays, with
-the HLSL they implement written beside them.
+There is no HLSL-to-DXBC compiler on this Mac (llvm-mingw has none; glslang
+makes SPIR-V, not DXBC). Under the coordinator's ruling of 2026-11-21
+(GEARS-NEXT.md), the first form compiles the program's embedded HLSL on the
+guest with D3DCompile from System32's d3dcompiler_47.dll (the off-screen test's
+route, proved up to shader creation on boot 178). The hand-assembled SM5 DXBC
+containers built at run time by gears_core.c from token arrays are kept as the
+fallback, used only when d3dcompiler_47.dll is absent or D3DCompile fails
+(section I, rows 61-65). Rows 22-27 cover the hand-assembled containers' own
+integrity and device-side shader refusal.
 
 22. The runtime rejects the container because its hash is wrong. Guard: the
     container hash (MD5 with DXBC's own final block) is checked against two
@@ -360,8 +366,9 @@ judged); anything in mode 2.
     (every outcome; the first line's exact form).
 44. Lines out of their fixed order, or missing. Check: host (a full result's
     key order: cause, refused-env-count/refused-env, call/hr, removed, luid,
-    dll, session, run, shaders, frame lines, period, first-fail, image lines,
-    exception, wait-ms, timeout-ms/elapsed-ms, marker, message).
+    dll, session, run, shaders, shader-finding, frame lines, period,
+    first-fail, image lines, exception, wait-ms, timeout-ms/elapsed-ms,
+    marker, message).
 45. A driver string damages the text. Guard: control characters become `?`;
     the message cut at 240 bytes and the DLL path at 1024 (the off-screen
     test's rule). Check: host.
@@ -434,6 +441,97 @@ judged); anything in mode 2.
 59. A message arrives while the process ends. Guard: Esc, the close box and
     every failure end with TerminateProcess at once; no teardown, no
     DestroyWindow. Check: source.
+
+### I. The shader route: compile first, hand-assembled fallback (GEARS-NEXT.md, 2026-11-21)
+
+The first form is the off-screen test's route: embedded HLSL (`gears_hlsl`)
+compiled on the guest with `D3DCompile` from `d3dcompiler_47.dll`, loaded by
+full System32 path (`GetSystemDirectoryW` + `LoadLibraryExW` with
+`LOAD_LIBRARY_SEARCH_SYSTEM32`, module path verified). The hand-assembled SM5
+containers are used only as a fallback when the DLL is absent (or lacks
+`D3DCompile`) or `D3DCompile` fails. `result.txt` names which form each shader
+used (`shaders=<summary> vs-form=<form> vs=<hash> ps-form=<form> ps=<hash>`)
+and emits `shader-finding=` whenever fallback was used; a fallback run that
+passes every judge check exits 0 (`pass`) with that finding. Exit 50 stays for
+a compiled shader or layout refused on a live device, or both forms failed.
+
+61. `d3dcompiler_47.dll` is absent on the guest (or lacks the `D3DCompile`
+    export), or a foreign copy is loaded. Guard: `check_not_preloaded()`
+    refuses an already-loaded `d3dcompiler_47.dll` with 50 (`preloaded`);
+    `load_system()` loads `<System32>\d3dcompiler_47.dll` through the one
+    `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` helper and verifies
+    `GetModuleFileNameW` against `<System32>\d3dcompiler_47.dll` (a wrong path
+    fails 50 `module-path`, never falls back). Only when `LoadLibraryExW`
+    returns NULL (absent/unloadable) or `GetProcAddress(..., "D3DCompile")`
+    returns NULL does the program fall back to the hand-assembled SM5
+    containers for both VS and PS; `shaders=` records `fallback` for both and
+    `shader-finding=` records the reason (and HRESULT); a passing fallback run
+    still exits 0. Check: host (DLL absent and missing export choose fallback
+    for both shaders, emit the finding, and pass stays 0); source
+    (`d3dcompiler_47.dll` in `check_not_preloaded()`, loaded through the one
+    `LOAD_LIBRARY_SEARCH_SYSTEM32` helper, not imported by `build.sh`).
+62. `D3DCompile` fails on one or both shaders (failing HRESULT, NULL or short
+    blob, or output failing `gears_dxbc_check`). Guard: VS (`vs_main`,
+    `vs_5_0`) and PS (`ps_main`, `ps_5_0`) are compiled independently from
+    `gears_hlsl` and checked by `gears_dxbc_check`; any shader whose compile
+    fails falls back to its own hand-assembled SM5 container while the other
+    keeps its compiled container when it succeeded. `shaders=` records each
+    shader's form and container hash (`compiled`, `fallback`, or `mixed`), and
+    `shader-finding=` records the compile failure (HRESULT and sanitized error
+    text); a passing fallback run still exits 0. If the fallback container
+    itself fails self-check, exit 50 (`setup-error`, phase `shaders`,
+    `cause=shader-container`). Check: host (VS-only, PS-only and both compile
+    failures; NULL blob; corrupt compiled container; result text shows each
+    shader's form and finding; fallback self-check failure exits 50); source
+    (`D3DCompile` on `gears_hlsl`, checked through `gears_shader_choose()`).
+63. A compiled shader is refused by the device (`CreateVertexShader` or
+    `CreatePixelShader` fails or returns NULL on a compiled container). Guard:
+    no fallback is attempted when `D3DCompile` succeeded (fallback is only for
+    DLL absent or compile error). A refusal on a live device ends with 50
+    (`setup-error`, phase `resources`, `cause=shader-rejected`, `call=` the
+    refusing call, its HRESULT, `shaders=` naming `compiled`, and a message
+    naming the shader, `"compiled DXBC"` and its container hash); on a lost
+    device before Flush it ends with 22 (`device-lost-before-submit`). Check:
+    host (compiled VS and PS refused live -> 50, `"compiled DXBC"` and hash in
+    message, no fallback; S_OK with NULL object -> 50; device lost -> 22);
+    source (no fallback branch in `create_shared()`, refusals go to
+    `shader_fail()` with the chosen form).
+64. A compiled vertex shader's input signature does not match the input layout
+    (`POSITION` and `NORMAL`, `R32G32B32_FLOAT`, offsets 0 and 12). Guard: two
+    layers, neither falling back to the hand-assembled container. First, in
+    phase `shaders`, `gears_dxbc_check_vs_layout()` parses the VS `ISGN` (or
+    `ISG1`) chunk and requires exactly `POSITION` (index 0, sysval 0, float32,
+    mask `xyz`, used) and `NORMAL` (index 0, sysval 0, float32, mask `xyz`,
+    used); any mismatch ends 50 (`setup-error`, phase `shaders`,
+    `cause=shader-layout`, naming the mismatch and compiled VS hash). Second,
+    in phase `resources`, `CreateInputLayout` receives the chosen VS bytecode
+    and any refusal or NULL layout goes to `shader_fail(GEARS_CALL_LAYOUT, ...)`
+    (50 live, 22 if device lost). Check: host (`gears_dxbc_check_vs_layout`
+    accepts assembled VS and compiled-style VS with RDEF/STAT, ISG1, reversed
+    order or lowercase semantics; rejects missing `NORMAL`/`POSITION`, extra
+    semantic, wrong index, wrong type, wrong mask, unused attribute, missing
+    ISGN; `gears_shader_choose` returns `GEARS_CHOOSE_LAYOUT_ERROR` instead of
+    falling back; `CreateInputLayout` refusal on compiled VS gives 50 live / 22
+    lost; `gears_hlsl` declares `POSITION`, `NORMAL`, `SV_Position`, `COLOR`,
+    `nointerpolation`, `SV_Target`, `register(b0)`); source (`gears_shader_choose`
+    handles `GEARS_CHOOSE_LAYOUT_ERROR` with 50; `CreateInputLayout` goes to
+    `shader_fail`).
+65. The fallback container is refused too (both forms failed: `d3dcompiler_47.dll`
+    was absent or `D3DCompile` failed, and then the hand-assembled SM5
+    container fails self-check in phase `shaders` or is refused by
+    `CreateVertexShader`, `CreatePixelShader` or `CreateInputLayout` in phase
+    `resources`). Guard: self-check failure ends 50 (`setup-error`, phase
+    `shaders`, `cause=shader-container`); device refusal (or S_OK with NULL
+    object) on a live device ends 50 (`setup-error`, phase `resources`,
+    `cause=shader-rejected`, naming the call, HRESULT, `"fallback DXBC"`, the
+    container hash, and that both forms failed), while `shaders=` shows
+    `fallback` and `shader-finding=` records why compile was not used; on a
+    lost device before Flush it ends 22 (`device-lost-before-submit`). Check:
+    host (fallback self-check failure -> 50; fallback VS, PS and input layout
+    refused live -> 50 naming `"fallback DXBC"`, both-forms-failed and hash,
+    with `shader-finding=` present; S_OK with NULL -> 50; device lost -> 22);
+    source (`shader_fail` passes the chosen shader's form; `fill_common`
+    carries `shader-finding` onto every result).
 
 ### H. Only the machine
 
