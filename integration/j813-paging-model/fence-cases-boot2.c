@@ -91,6 +91,7 @@ static struct {
     int poll_result;
     int retire_unproven; /* agxw_g17_job_retirement_proven answers 0 */
     int handoff_ready;   /* agxw_g17_job_handoff_ready answers 1 */
+    HANDLE drops_marked; /* the process AgxwProcessDroppedUpdatesLocked marks */
     /* what the case saw */
     unsigned drops, drops_unsafe;     /* fences marked DROPPED; of them, while the GPU could run */
     unsigned reports, faults, faults_unsafe, reports_lost_unsafe;
@@ -313,6 +314,16 @@ PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Phys
     return lm.pages[lm.pages_used++];
 }
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+/* Process.c's dropped-update mark: one drop for lm.drops_marked. */
+BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count, uint64_t *FirstVa,
+                                        ULONG *Detail, ULONG *Operation, ULONG *Level, ULONG *Flags)
+{
+    (void)Adapter;
+    *Count = Process != NULL && Process == lm.drops_marked ? 1 : 0;
+    *FirstVa = 0x1000000u;
+    *Detail = *Operation = *Level = *Flags = 0u;
+    return *Count != 0;
+}
 BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
 BOOLEAN AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
 
@@ -1307,6 +1318,69 @@ static void c3_walked_counts_written(void)
            "AgxwG17WalkedHandOffsRefused (1) to the driver key (%lld, %lld)", retired, refused);
 }
 
+/* ---- Item 17: counts in their own REG_DWORDs (FAILURE-MODES-boot2-fence.md C1-C5). */
+#define KCHECK(cond, ...) do {                                                  \
+        printf("%s COUNTS %s: ", (cond) ? "PASS" : "FAIL", lcase);              \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) lfails++;                                                  \
+    } while (0)
+
+/* C1-C4: every count the end-of-boot read needs, at the journal's flush, from
+ * the adapter's and the session's own counters. */
+static void k1_counts_written(void)
+{
+    AGXW_DEVICE device = {LPROCESS(1)};
+    AGXW_CONTEXT context = {0x101u, &device};
+    NTSTATUS binds;
+    static const struct { const char *name; long long want; } want[] = {
+        {"AgxwRefusedFenceSeen", 5}, {"AgxwRefusedFenceCompleted", 3}, {"AgxwRefusedFenceCovered", 1},
+        {"AgxwRefusedFenceLateSilenced", 1}, {"AgxwRefusedFenceOverflow", 0}, {"AgxwSubmitOutOfOrder", 2},
+        {"AgxwJ813NoProducerRefused", 9}, {"AgxwG17BindsDroppedRefused", 1}};
+    unsigned ok = 0;
+
+    lbegin("k1_counts_written");
+    lvm(1, 0, 0);
+    lm.adapter.RefusedFenceSeen = 5;
+    lm.adapter.RefusedFenceCompleted = 3;
+    lm.adapter.RefusedFenceCovered = 1;
+    lm.adapter.RefusedFenceLateSilenced = 1;
+    lm.adapter.SubmitOutOfOrder = 2;
+    _Static_assert(AGXW_J813_NP_KINDS == 4, "the no-producer kinds k1 sums");
+    lm.adapter.J813NoProducerRefused[0] = 3;
+    lm.adapter.J813NoProducerRefused[1] = 2;
+    lm.adapter.J813NoProducerRefused[2] = 3;
+    lm.adapter.J813NoProducerRefused[3] = 1; /* the total: 9 */
+    lm.drops_marked = LPROCESS(1);
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    binds = AgxwG17RenderBindsDroppedLocked(&lm.adapter, &context, 1u, 11u);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    lflush();
+    for (unsigned i = 0; i < RTL_NUMBER_OF(want); i++) {
+        long long got = lreg(want[i].name);
+        KCHECK(got == want[i].want, "the flush writes %s = %lld (%lld)", want[i].name, want[i].want, got);
+        ok += got == want[i].want;
+    }
+    KCHECK(binds == STATUS_INVALID_DEVICE_STATE, "C3: the binds-dropped refusal counted is the real one (0x%x)",
+           (unsigned)binds);
+}
+
+/* C5: written at every journal write, the later values replacing the earlier. */
+static void k2_counts_follow(void)
+{
+    long long first, second;
+
+    lbegin("k2_counts_follow");
+    lm.adapter.RefusedFenceCompleted = 1;
+    lflush();
+    first = lreg("AgxwRefusedFenceCompleted");
+    lm.adapter.RefusedFenceCompleted = 4;
+    lflush();
+    second = lreg("AgxwRefusedFenceCompleted");
+    KCHECK(first == 1 && second == 4, "C5: each journal write writes the counts again (%lld, then %lld)", first,
+           second);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1349,6 +1423,8 @@ int main(void)
     c1_fresh_allocation_skips_walked();
     c2_handoff_of_walked_refused();
     c3_walked_counts_written();
+    k1_counts_written();
+    k2_counts_follow();
     printf("LOST END failures=%u\n", lfails);
     return 0;
 }

@@ -251,7 +251,9 @@ typedef struct _DXGK_CONTEXTINFO { UINT DmaBufferPrivateDataSize; } DXGK_CONTEXT
 typedef struct { volatile LONG Held; } EX_PUSH_LOCK;
 
 typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;
-typedef struct _AGXW_CONTEXT { UINT ContextId; } AGXW_CONTEXT, *PAGXW_CONTEXT;
+/* Boot 2's lost program: the context's device, for the binds-dropped check. */
+typedef struct _AGXW_DEVICE { HANDLE KmdProcess; } AGXW_DEVICE;
+typedef struct _AGXW_CONTEXT { UINT ContextId; AGXW_DEVICE *Device; } AGXW_CONTEXT, *PAGXW_CONTEXT;
 struct _AGXW_ADAPTER {
     BOOLEAN Started, Stopping, PnpRetainedStop, DisplayStarted;
     /* The submit path's adapter gate (Inner) and argument checks. */

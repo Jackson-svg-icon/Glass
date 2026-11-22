@@ -278,3 +278,36 @@ Why that is enough: AgxwCompletionNoteSubmitFence's compare-exchange orders the 
   - It is journalled as SUBMIT / FENCE_REFUSED, status AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER
     (0x15), detail the newest << 32 | the fence: the first 16, then powers of two.
   - Cases r1 and r5 check both.
+
+## Item 17 (C): counts in their own REG_DWORDs
+
+On boot 178 the DDI journal's ring of 64 wrapped: 3,131 entries, mostly CREATE/DESTROY_DEVICE from
+dwm's restart loop. The refused fence's entries were gone before the read.
+
+The counts below are now written as driver-key REG_DWORDs. AgxwG17RenderFlushJournal writes them right
+after AgxwG17rWriteSetRootCounts, at every journal write, at PASSIVE, as the flush owner:
+- AgxwRefusedFenceSeen, AgxwRefusedFenceCompleted, AgxwRefusedFenceCovered,
+  AgxwRefusedFenceLateSilenced and AgxwRefusedFenceOverflow;
+- AgxwSubmitOutOfOrder (F1);
+- AgxwJ813NoProducerRefused: the total over the kinds;
+- AgxwG17BindsDroppedRefused: a new count of the submits AgxwG17RenderBindsDroppedLocked refused.
+  It settles whether a refusal was a dropped-update mark (reason 40) or the lift (45).
+
+- **C1. A count written only inside WriteSetRootCounts.** That function returns early until a
+  SetRoot has been seen. The counts are written by their own function. Case k1 has no SetRoot.
+- **C2. A count read from the wrong field, or summed wrong.** Case k1 sets every source to a
+  distinct value.
+- **C3. The binds-dropped count incremented on a path that does not refuse.** It is incremented
+  only on the refusing return. Case k1 drives the real AgxwG17RenderBindsDroppedLocked.
+- **C4. A name the sheet does not know.** The names are fixed here and in the case.
+- **C5. A count written once and then stale.** It must be written at every journal write. Case k2.
+
+When they are written, and what survives:
+- Refusals and failures set JournalUrgent, so their write comes at once and is followed by
+  ZwFlushKey. Other writes happen at most once a second.
+- The adapter's counters are not reset by a TDR. The driver key outlives the TDR, so the values
+  survive it.
+- At shutdown, an urgent write has already been flushed to the hive. A later non-urgent write reaches
+  disk at the hive's lazy flush or at a clean shutdown; a crash can lose it.
+- The next boot's driver overwrites the values at its first journal write, so the read must come
+  before the next boot's driver starts.
