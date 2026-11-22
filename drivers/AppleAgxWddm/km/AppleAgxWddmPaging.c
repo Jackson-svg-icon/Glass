@@ -8865,7 +8865,10 @@ NTSTATUS AgxwBuildPagingBuffer(
              * outside DeviceLock for completion's ownership gate.  Reacquire
              * the lock and rebuild the entire transaction from the original
              * callback arguments; generation/source validation is repeated
-             * by AgxwUpdatePageTable before anything can commit. */
+             * by AgxwUpdatePageTable before anything can commit. Boot 2 (M1):
+             * the bound runs from here. */
+            const ULONGLONG writer_since = KeQueryInterruptTime();
+
             AgxwPagingUnlock(adapter);
             paging_lock_held = FALSE;
             status = AgxwAcquireAllocationShadowSubmission(adapter);
@@ -8884,6 +8887,40 @@ NTSTATUS AgxwBuildPagingBuffer(
                     status = AgxwUpdatePageTable(
                         adapter,
                         &pBuildPagingBuffer->UpdatePageTable);
+                    /* Boot 2 (M1; the independent review's M1): the gate is
+                     * free while a read reference holds the binding (it takes
+                     * no gate), so the bound is waited out here: the UPDATE is
+                     * re-run after each 10 ms wait outside DeviceLock, from its
+                     * arguments, until the writer clears or the bound (the
+                     * firmware's job timeout, from the first 185) has really
+                     * elapsed. The M3 walked check is made again after each
+                     * release of the lock. */
+                    while (status == STATUS_DEVICE_BUSY &&
+                           InterlockedCompareExchange(
+                               &adapter->PagingFailureDetail, 0, 0) ==
+                               AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE &&
+                           KeQueryInterruptTime() - writer_since <
+                               (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u) {
+                        LARGE_INTEGER interval;
+
+                        interval.QuadPart = -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
+                        AgxwPagingUnlock(adapter);
+                        paging_lock_held = FALSE;
+                        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+                        AgxwPagingLock(adapter);
+                        paging_lock_held = TRUE;
+                        if (!AgxwPagingAdapterReady(adapter)) {
+                            status = STATUS_DEVICE_NOT_READY;
+                            break;
+                        }
+                        status = AgxwPagingWalkedIdleWaitLocked(
+                            adapter, pBuildPagingBuffer->UpdatePageTable.hProcess, FALSE,
+                            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, &paging_lock_held);
+                        if (!NT_SUCCESS(status))
+                            break;
+                        status = AgxwUpdatePageTable(
+                            adapter, &pBuildPagingBuffer->UpdatePageTable);
+                    }
                     /* Part 4: GPU work still writes the binding after the
                      * gate's wait: the same holder past the same bound. */
                     if (status == STATUS_DEVICE_BUSY &&
