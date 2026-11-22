@@ -1453,6 +1453,7 @@ static VOID AgxwApertureFramesMarkLocked(
 #define AGXW_TWIN_OWNER_KEY_ALLOCATIONLESS (UINT64_C(1) << 63)
 
 static HANDLE AgxwMappingLiveOwnerLocked(PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping);
+static VOID AgxwPagingWalkedChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind);
 
 /* Which of the sorted, unique frames Frames[0, Count) one live owner maps
  * now, whole and in order: part k of a frame (its 4 KiB page with PFN & 3 ==
