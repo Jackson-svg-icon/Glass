@@ -11,6 +11,7 @@ From one clean commit of this tree and the commits pinned in tools/one-tree/PINS
                           asahi_clc built for this Mac from the same commit (tools/one-tree/
                           build-native-tools.py), recorded in OUT/generated and the manifest
   aurora-offscreen-test.exe  tools/one-tree/offscreen-test (step 3; built when its source exists)
+  aurora-gears-test.exe      tools/one-tree/gears-test (spinning 3D gears; built when its source exists)
 renders the INF from drivers/AppleAgxWddm/AppleAgxWddmJ813Unified.inx, stamps ONE version (read from
 core/agxw_agreement.h) into the INF and checks it in every binary, and writes OUT/package/ with
 MANIFEST.json and SHA256SUMS. The manifest holds no time or run path: two runs of one commit give the
@@ -636,6 +637,15 @@ def main():
         builds['offscreen_test'] = run('offscreen-test', ['/bin/zsh', '-f', str(test_src)], tenv,
                                        test_src.parent, logs)
 
+    # Gears 3D test program, when its source is in this commit.
+    gears_src = src / 'tools/one-tree/gears-test/build.sh'
+    if gears_src.exists():
+        genv = dict(base, TMPDIR=str(work / 'tmp-gears'), TOOLCHAINS=PINS['toolchains'],
+                    OUT_DIR=str(work / 'gears-test'), SOURCE_DATE_EPOCH=str(epoch))
+        (work / 'tmp-gears').mkdir()
+        builds['gears_test'] = run('gears-test', ['/bin/zsh', '-f', str(gears_src)], genv,
+                                   gears_src.parent, logs)
+
     if tool_pins() != tools_before:
         raise Stop('a tool changed during the build')
 
@@ -669,8 +679,14 @@ def main():
     shutil.copy2(src / 'tools/one-tree/j813-icd.json', pkg / 'j813-icd.json')
     if 'offscreen_test' in builds:
         shutil.copy2(work / 'test/aurora-offscreen-test.exe', pkg / 'aurora-offscreen-test.exe')
-    for n in ('AuroraD3D11Triton.dll', 'vulkan_asahi.dll') + (('aurora-offscreen-test.exe',)
-                                                              if 'offscreen_test' in builds else ()):
+    if 'gears_test' in builds:
+        shutil.copy2(work / 'gears-test/aurora-gears-test.exe', pkg / 'aurora-gears-test.exe')
+    marker_files = ['AuroraD3D11Triton.dll', 'vulkan_asahi.dll']
+    if 'offscreen_test' in builds:
+        marker_files.append('aurora-offscreen-test.exe')
+    if 'gears_test' in builds:
+        marker_files.append('aurora-gears-test.exe')
+    for n in marker_files:
         marker_check(n, (pkg / n).read_bytes(), marker)
     stamps = {n: pe_timestamp((pkg / n).read_bytes()) for n in
               ('AppleAgxWddm.sys', 'AuroraD3D11Triton.dll', 'vulkan_asahi.dll')}
