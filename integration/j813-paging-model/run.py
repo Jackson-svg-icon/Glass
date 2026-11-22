@@ -331,6 +331,7 @@ def main():
     # own cases in the same program (cases.c's main is renamed, and a generated main calls both).
     gen_base = list(gen)   # the paging code before its case files (the setroot program's base)
     extra = sorted(HERE.glob('cases-178-*.c'))
+    extra += sorted(HERE.glob('cases-boot2-*.c'))   # boot 2's case files, after boot 178's (their helpers in scope)
     if extra:
         gen += ['#define main paging_cases_main', '#include "cases.c"', '#undef main']
         gen += ['#include "%s"' % p.name for p in extra]

@@ -1,0 +1,26 @@
+# Failure modes for boot 2's paging items
+
+Boot 2 turns GPU work on for the off-screen test program only. These are the GPU's side of the damage class, in the coordinator's order. Each section is written before its cases in cases-boot2-paging.c, which are committed red through the real code before the fix.
+
+## 1. a16 and a16b, and the rest of C2: a rebuilt leaf is the allocation's, at its address
+
+Verbatim, the coordinator: "no rebuilt or kept leaf names a frame that is not mapped, now, for the allocation and address the entry stands for."
+
+Today's keep test (AgxwTwinEntriesResolveLocked, level 0): a leaf of VidMm's page is kept when all four 4 KiB parts of its 16 KiB frame are in the PFN snapshot of any live ledger entry and none is under the display's revocation. Nothing ties the frame to the allocation the entry was written for, to the offset in it, or to the GPU address.
+
+- A16. The independent review's C2, same process. X's leaf at B's VA; VidMm unmaps X's range with no invalidating UPDATE (the revoke zeroes our twin; VidMm's page still names X's frame); the system reuses X's pages for W (B's); VidMm moves the table. The rebuilt leaf names W's pages. Case a16_rebuild_reused_frame_other_allocation (cases.c, red since part 7).
+- A17. The same, W another process's. Case a16b_rebuild_reused_frame_other_process (cases.c).
+- A18. The delta reader's widening (7945373e): an allocation destroyed with its MAP held is dead, but its entry stays live (P1, as ruled), so its freed pages still count as "mapped now". X's leaf; X destroyed and freed with no unmap; VidMm moves the table. The rebuild keeps a leaf naming pages Windows has taken back. Our own old twin still holds the leaf too, since no unmap revoked it, so "our twin agrees" alone does not close this. Wanted: a frame any of whose parts is mapped only by a dead allocation's entry is never kept. Case b2_rebuild_dead_allocation_frame.
+- A19. The same for an allocation whose destroy we deferred (DestroyPending: a flip slot or an open count still holds it). Windows has destroyed it, so its VA mapping is stale in VidMm's own terms; the coordinator's ruling on DestroyPending treats such an entry as dead at the MAP. Wanted: not kept. Case b2_rebuild_destroy_pending_frame.
+- A20. The same allocation, another offset. X (two frames, F0 at offsets 0-3, F1 at 4-7) mapped and F0's leaf written at B's VA; X unmapped (the revoke) and mapped again at another aperture range with its pages in another order, so F0 is now X's offsets 4-7. VidMm moves the table; the stale leaf names F0, mapped now and by X. Today kept: the GPU address reads X's wrong offset. Wanted: invalid, since that address's leaf was revoked. Case b2_rebuild_same_allocation_other_offset.
+- A21. The rest of C2: the paging process (hProcess NULL). The same sequence as A16 on a system-process leaf table. The paging process's rebuilt leaf names W's pages. Its CPU writes through it are closed (part 8 (a): a VIRTUAL op moves no byte through a frame that is not all its own allocation's), but COPY walks the paging process's tables to find page tables and would write what such a leaf names. Wanted: not kept. Case b2_rebuild_paging_process_reused_frame.
+- A22. Over-reach, which must not happen: a leaf of an allocation of another process that B legitimately maps (a shared surface, as dwm opens one) survives a table move. A process check instead of an allocation check would drop it. Case b2_rebuild_shared_allocation_kept.
+- A23. The change of behaviour, stated: a table first seen by a non-initial UPDATE, with no twin of ours ever written at that address, keeps no aperture leaf. Today it keeps every leaf whose frame is mapped now. Wanted: every such leaf invalid in the twin and in VidMm's page, counted and the process marked (detail 28). That is the safe direction: no twin of ours ever established those leaves, so nothing says what VidMm's entries stand for. Case b2_rebuild_no_twin_at_address.
+
+How the fix can itself go wrong, each guarded in the code and named here:
+- F1. The wrong twin taken as the authority for an address: an older twin of the same process and base whose entry is still current but no longer VidMm's view. The authority is the most recent twin written (the highest Generation), of the same process, at level 0, with the same base VA.
+- F2. The base VA computed wrongly (FirstPteVirtualAddress less StartIndex times the logical page size; 64 KiB units; an underflow). A wrong base finds no authority or one at another address, whose entries differ: the leaves are written invalid (the safe direction). An underflow gives no base, so no authority.
+- F3. A twin that changes hands (C1's zeroing at an InitialUpdate, a claim, a level change) keeps its old base and serves as the authority for an address it no longer covers. The zeroing resets the base; the next UPDATE sets it.
+- F4. A twin written at two different bases (VidMm's UPDATEs disagree) serves either. It is then mixed and is no one's authority.
+- F5. The owner pass costs a lookup per ledger entry: it asks the live list only for entries with a page in the build's frames, once per entry.
+- F6. The owner pass's anchor (the stamp and base offset of the first part seen) is stored in the frame scratch above the frames; with a scratch smaller than three tables nothing is kept.
