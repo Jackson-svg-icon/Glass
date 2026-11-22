@@ -79,6 +79,8 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwLeafTwinAuthorityLocked',
                       # Boot 2, M3: the end of a change.
                       'AgxwPagingWalkedChangeLocked', 'AgxwPagingChangeEndLocked',
+                      # Boot 2, M4: a reclaimed twin is unnamed before it is freed.
+                      'AgxwReclaimedTwinUnnameLocked',
                       # Boot 2, M3 case B: the walked waits.
                       'AgxwPagingWalkedBusyLocked', 'AgxwRangeWalkedInflightLocked', 'AgxwPagingWalkedWaitNoteLocked',
                       'AgxwPagingWalkedIdleWaitLocked',
@@ -146,7 +148,7 @@ HEADER_DEFINES = ['AGXW_RULE_C_DETAIL_COPY_INVALIDATED', 'AGXW_RULE_C_DETAIL_COP
                   'AGXW_PAGING_DMA_TOKEN_MAGIC', 'AGXW_PAGING_DMA_TOKEN_VERSION', 'AGXW_PAGING_DMA_TOKEN_SIZE',
                   'AGXW_PAGING_EVIDENCE_DROP_COUNTER', 'AGXW_DIAG_NO_POINTER', 'AGXW_UNUSED', 'AGXW_RESOLVE_LEAF',
                   'AGXW_RESOLVE_TABLE', 'AGXW_RESOLVE_ROOT', 'AGXW_RULE_B_DETAIL_TABLE_ENTRY', 'AGXW_RULE_B_DETAIL_ROOT_NO_TWIN',
-                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_RULE_A_DETAIL_REBUILD', 'AGXW_RULE_A_DETAIL_WALKED_CHANGE', 'AGXW_RULE_C_DETAIL_VIRTUAL_LEFT', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
+                  'AGXW_RULE_B_OPERATION_SET_ROOT', 'AGXW_RULE_B_DETAIL_RECLAIM_NAMED', 'AGXW_RULE_A_DETAIL_REVOKED', 'AGXW_RULE_A_DETAIL_REBUILD', 'AGXW_RULE_A_DETAIL_WALKED_CHANGE', 'AGXW_RULE_C_DETAIL_VIRTUAL_LEFT', 'AGXW_PAGING_EVIDENCE_SINGLE_PAGE',
                   'AGXW_PAGING_EVIDENCE_SHADOW', 'AGXW_PAGING_EVIDENCE_GROUPS', 'AGXW_PAGING_EVIDENCE_TWINS',
                   # REFUSALS-FATAL bug 4 (absent before its fix): SetRoot's per-process outcomes.
                   'AGXW_SET_ROOT_MARK_ENTRY_COUNT', 'AGXW_SET_ROOT_MARK_NOT_READY',

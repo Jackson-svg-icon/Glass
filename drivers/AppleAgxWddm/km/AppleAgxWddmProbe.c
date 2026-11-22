@@ -1003,6 +1003,8 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedChangeDrop", PagingWalkedChangeKind[2]);
         AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedChangeCopy", PagingWalkedChangeKind[3]);
         AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedMarkRefusals", PagingWalkedMarkRefusals);
+        /* Boot 2 (M4): names of reclaimed twins written invalid. */
+        AGXW_EVIDENCE_DWORD(L"AgxwP8ReclaimNamesInvalidated", PagingReclaimNamesInvalidated);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPastAllocation", PagingVirtualPastAllocation);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPhaseMismatch", PagingVirtualPhaseMismatch);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtOverlapZeroMarked", PagingVirtualOverlapZeroMarked);

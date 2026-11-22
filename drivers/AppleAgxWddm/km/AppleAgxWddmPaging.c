@@ -1454,6 +1454,11 @@ static VOID AgxwApertureFramesMarkLocked(
 
 static HANDLE AgxwMappingLiveOwnerLocked(PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping);
 static VOID AgxwPagingWalkedChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind);
+static VOID AgxwPagingChangeEndLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind, ULONG Changed, UINT Operation,
+    UINT Level, uint64_t Va);
+static uint64_t AgxwUatEntryFrame(uint64_t Entry);
+static uint64_t AgxwFrameBloomBit(uint64_t Frame);
 
 /* Which of the sorted, unique frames Frames[0, Count) one live owner maps
  * now, whole and in order: part k of a frame (its 4 KiB page with PFN & 3 ==
@@ -2121,6 +2126,71 @@ static VOID AgxwPageTableRebuildNoteLocked(
         &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
 }
 
+/* Boot 2 (M4; the independent review's M4): before a reclaimed twin is freed
+ * (its record zeroed and free for the next twin of any process), every valid
+ * entry of every other live twin naming its 16 KiB frame is written invalid:
+ * its owner's directories (a table pointer) and the paging process's leaves
+ * (the initial-table leaf names a child twin as data). Each process whose
+ * twin named it is marked (rule B detail 40: its hierarchy has a hole VidMm
+ * does not know about), the entries counted (PagingReclaimNamesInvalidated),
+ * and the change ended with the invalidate (a walked owner is case A). Twins
+ * whose frame summary cannot name it are skipped. Nothing can fail.
+ * DeviceLock held. */
+static VOID AgxwReclaimedTwinUnnameLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Reclaimed)
+{
+    const uint64_t frame =
+        (uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS;
+    const uint64_t bloom = AgxwFrameBloomBit(frame);
+    ULONG index;
+
+    if (Reclaimed->HardwarePhysicalAddress.QuadPart <= 0 || Adapter->PageTableShadows == NULL)
+        return;
+    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+        volatile LONG64 *entries;
+        ULONG named = 0u;
+        ULONG entry;
+
+        if (!shadow->InUse || shadow == Reclaimed || shadow->HardwareCpuAddress == NULL ||
+            (shadow->LeafSummaryValid && (shadow->LeafFrameBloom & bloom) == 0u))
+            continue;
+        entries = (volatile LONG64 *)shadow->HardwareCpuAddress;
+        for (entry = 0u; entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
+            uint64_t value = (uint64_t)entries[entry];
+
+            if ((value & NTASI_AGX_UAT_PTE_VALID) == 0u || AgxwUatEntryFrame(value) != frame)
+                continue;
+            entries[entry] = 0;
+            named++;
+        }
+        if (named == 0u)
+            continue;
+        KeMemoryBarrier();
+        (VOID)InterlockedExchangeAdd(&Adapter->PagingReclaimNamesInvalidated, (LONG)named);
+        if (shadow->OwnerProcess != NULL)
+            AgxwG17RenderNoteDroppedLocked(
+                Adapter, shadow->OwnerProcess,
+                agxw_g17_ddi_drop_where(
+                    (uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, shadow->TableLevel, 0u,
+                    AGXW_RULE_B_DETAIL_RECLAIM_NAMED,
+                    (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
+                        Adapter, shadow->OwnerProcess,
+                        (uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart,
+                        AGXW_RULE_B_DETAIL_RECLAIM_NAMED,
+                        (ULONG)DXGK_OPERATION_UPDATE_PAGE_TABLE, shadow->TableLevel, 0u)),
+                STATUS_SUCCESS,
+                agxw_g17_ddi_drop_detail((uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart,
+                                         named, 0u, 0, 0, 0),
+                InterlockedIncrement(&Adapter->PagingDroppedUpdates));
+        AgxwPagingChangeEndLocked(
+            Adapter, shadow->OwnerProcess, AGXW_WALKED_CHANGE_UPDATE, named,
+            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, shadow->TableLevel,
+            (uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart);
+        (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
+                            AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
+    }
+}
+
 /* All resource work and semantic validation has completed. This routine is a
  * mechanical ownership transfer: it allocates, maps, copies and validates
  * nothing, so no prefix of the hierarchy can become live on failure. */
@@ -2144,6 +2214,8 @@ static VOID AgxwPageTableTransactionCommitLocked(
                 break;
             }
         }
+        /* Boot 2 (M4): no live twin names it once it is freed. */
+        AgxwReclaimedTwinUnnameLocked(Adapter, shadow);
         AgxwReleasePageTableShadowLocked(Adapter, shadow);
     }
     for (index = 0u; index < Transaction->ShadowCount; index++) {
