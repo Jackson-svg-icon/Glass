@@ -79,6 +79,7 @@ static struct {
     uint64_t service_tag;
     unsigned intact_calls, intact_fail_on;
     int poll_result;
+    int retire_unproven; /* agxw_g17_job_retirement_proven answers 0 */
     /* what the case saw */
     unsigned drops, drops_unsafe;     /* fences marked DROPPED; of them, while the GPU could run */
     unsigned reports, faults, faults_unsafe, reports_lost_unsafe;
@@ -320,7 +321,7 @@ int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag)
         agxw_g17_boot_fault(&lm.platform.boot, AGXW_G17_JOB_ERR_FIRMWARE, 0x4a4f42u);
     return lm.service_result;
 }
-int agxw_g17_job_retirement_proven(struct agxw_g17_job *job) { (void)job; return 1; }
+int agxw_g17_job_retirement_proven(struct agxw_g17_job *job) { (void)job; return !lm.retire_unproven; }
 int agxw_g17_job_check_compute(struct agxw_g17_job *job, const void *p, size_t b) { (void)job; (void)p; (void)b; return 0; }
 void agxw_g17_job_stall_progress(struct agxw_g17_job *job, int snap, struct agxw_g17_stall_progress *out)
 { (void)job; (void)snap; memset(out, 0, sizeof(*out)); }
@@ -380,6 +381,9 @@ static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm
  * no answer, so the cases FAIL. */
 #ifdef HARNESS_LACKS_AgxwG17RenderProcessWalkedLocked
 BOOLEAN AgxwG17RenderProcessWalkedLocked(PAGXW_ADAPTER Adapter, HANDLE Process) { return FALSE; }
+#endif
+#ifdef HARNESS_LACKS_AgxwG17RenderProcessInflightLocked
+BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process) { return FALSE; }
 #endif
 
 #endif /* BOOT2_LOST_STUBS */
@@ -1044,6 +1048,91 @@ static void w6_walked_none(void)
            null_process, no_session);
 }
 
+static BOOLEAN linflight(HANDLE Process)
+{
+    BOOLEAN inflight;
+
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    inflight = AgxwG17RenderProcessInflightLocked(&lm.adapter, Process);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    return inflight;
+}
+
+/* W6: a destroyed device's job, retained and still running, is its process's. */
+static void i1_inflight_retained(void)
+{
+    lbegin("i1_inflight_retained");
+    lvm(1, 11, 0);
+    lst.Vm[AGXW_VM_CONTEXT_COUNT] = lst.Vm[1]; /* the record DestroyDevice's RETAIN makes */
+    lst.Vm[AGXW_VM_CONTEXT_COUNT].Retained = TRUE;
+    lst.Vm[AGXW_VM_CONTEXT_COUNT].Assigned = FALSE;
+    memset(&lst.Vm[1], 0, sizeof(lst.Vm[1]));
+    lst.NextRetained = 1u;
+    WCHECK(linflight(LPROCESS(1)), "W6: a retained slot's running generation keeps its process in flight");
+}
+
+/* W7: a queued generation alone, a running one, and an unproven retirement. */
+static void i2_inflight_queued_running_unproven(void)
+{
+    BOOLEAN running, queued_only, idle, unproven;
+
+    lbegin("i2_inflight_queued_running_unproven");
+    lvm(1, 11, 12);
+    running = linflight(LPROCESS(1));
+    lst.Vm[1].Inflight = FALSE; /* only the queued one left */
+    queued_only = linflight(LPROCESS(1));
+    lvm(2, 0, 0);
+    idle = linflight(LPROCESS(2));
+    lm.retire_unproven = 1;
+    unproven = linflight(LPROCESS(2));
+    WCHECK(running && queued_only && !idle && unproven,
+           "W7: running, queued-only and an unproven retirement are in flight; a healthy idle job is not "
+           "(%d, %d, %d, %d)", running, queued_only, idle, unproven);
+}
+
+/* W8: a lost session, a faulted job and a broken VM. */
+static void i3_inflight_lost_faulted_broken(void)
+{
+    BOOLEAN faulted, broken, lost;
+
+    lbegin("i3_inflight_lost_faulted_broken");
+    lvm(1, 0, 0);
+    lvm(2, 0, 0);
+    lvm_empty(3);
+    ljobs[1].faulted = 1u;
+    faulted = linflight(LPROCESS(1));
+    lst.Vm[3].JobBroken = TRUE;
+    broken = linflight(LPROCESS(3));
+    ljobs[1].faulted = 0u;
+    lst.Vm[3].JobBroken = FALSE;
+    lvm(1, 11, 0);
+    lm.service_result = AGXW_G17_JOB_ERR_STATE; /* VM 1's job fails: the session is lost (after the off) */
+    LRUN(lpoll(1));
+    lost = linflight(LPROCESS(2)); /* VM 2's job is idle, but on a lost session */
+    WCHECK(faulted && broken && lost && lst.Lost != 0,
+           "W8: a faulted job, a broken VM and any job on a lost session are in flight (%d, %d, %d)", faulted,
+           broken, lost);
+}
+
+/* W9: only the process's own VMs count; nothing for NULL or no session. */
+static void i4_inflight_other_process(void)
+{
+    BOOLEAN mine, other, null_process, no_session;
+
+    lbegin("i4_inflight_other_process");
+    lvm(1, 11, 0);
+    lvm(2, 0, 0);
+    mine = linflight(LPROCESS(1));
+    other = linflight(LPROCESS(2));
+    null_process = linflight(NULL);
+    lm.render_slot = NULL;
+    no_session = linflight(LPROCESS(1));
+    lm.render_slot = &lst;
+    WCHECK(mine && !other && !null_process && !no_session,
+           "W9: another process's running work does not count; a NULL process or no session is not in flight "
+           "(%d, %d, %d, %d)", mine, other, null_process, no_session);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1079,6 +1168,10 @@ int main(void)
     w4_walked_sticky();
     w5_walked_overflow();
     w6_walked_none();
+    i1_inflight_retained();
+    i2_inflight_queued_running_unproven();
+    i3_inflight_lost_faulted_broken();
+    i4_inflight_other_process();
     printf("LOST END failures=%u\n", lfails);
     return 0;
 }
