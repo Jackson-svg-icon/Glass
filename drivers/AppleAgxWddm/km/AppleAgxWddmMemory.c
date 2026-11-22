@@ -3763,6 +3763,8 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
     const AGXW_ADAPTER *Adapter, const AGXW_ALLOCATION *Allocation,
     const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
 {
+    static uint64_t last_stamp = 0u;
+    static SIZE_T last_offset = 0u;
     BOOLEAN found[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES] = { FALSE };
     SIZE_T remaining = NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
     SIZE_T subpage;
@@ -3774,27 +3776,20 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
         return FALSE;
     }
     /* One pass over the mapping ledger for all four subpages, not one pass
-     * each.
-     *
-     * The subpages are the four 4-KiB PFNs of a single native 16-KiB page, so
-     * they belong to the same allocation and therefore to the same candidate
-     * mappings. Scanning the whole 4096-slot ledger once per subpage repeated
-     * identical work four times, and the inner PFN walk with it: for a
-     * 5808-page allocation that is roughly 12,000 comparisons plus 16,000 slot
-     * iterations per page, and a full-surface copy-out is O(pages x allocation
-     * pages) on top. Hoisting the ledger walk is exactly semantics-preserving
-     * -- the same mappings are examined and the same PFNs compared, in the same
-     * order -- it just stops repeating the search once per subpage.
-     *
-     * The early exit is on all four being found, so a page whose subpages live
-     * in different mappings still resolves; only the redundant re-walking is
-     * removed. */
+     * each.  Within a matching mapping, start at the sequential hint cursor
+     * (all callers hold DeviceLock) and wrap around the full mapping range so
+     * sequential scans of large surfaces (e.g., 1,040-page primaries) run in
+     * O(N) instead of O(N^2) while still checking every PFN identically. */
     for (index = 0u;
          index < Adapter->ApertureMappingCount && remaining != 0u;
          index++) {
         const AGXW_APERTURE_MAPPING *mapping =
             &Adapter->ApertureMappings[index];
-        SIZE_T aperture_page;
+        SIZE_T count;
+        SIZE_T start_rel = 0u;
+        SIZE_T step;
+        SIZE_T last_hit = 0u;
+        BOOLEAN hit_any = FALSE;
 
         if (!mapping->InUse || mapping->Dummy ||
             mapping->NumberOfPages == 0u ||
@@ -3813,12 +3808,21 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
         if (Allocation == NULL || mapping->AllocationStamp == 0u ||
             mapping->AllocationStamp != Allocation->CreateGeneration)
             continue;
-        for (aperture_page = mapping->OffsetInPages;
-             aperture_page < mapping->OffsetInPages +
-                                 mapping->NumberOfPages &&
-             remaining != 0u;
-             aperture_page++) {
-            PFN_NUMBER have = Adapter->AperturePagePfns[aperture_page];
+        count = mapping->NumberOfPages;
+        if (last_stamp == Allocation->CreateGeneration &&
+            last_offset >= mapping->OffsetInPages &&
+            last_offset < mapping->OffsetInPages + count) {
+            start_rel = last_offset - mapping->OffsetInPages;
+        }
+        for (step = 0u; step < count && remaining != 0u; step++) {
+            SIZE_T rel = start_rel + step;
+            SIZE_T aperture_page;
+            PFN_NUMBER have;
+
+            if (rel >= count)
+                rel -= count;
+            aperture_page = mapping->OffsetInPages + rel;
+            have = Adapter->AperturePagePfns[aperture_page];
 
             for (subpage = 0u;
                  subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
@@ -3827,9 +3831,17 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
                 if (have == (PFN_NUMBER)(SourcePa[subpage] >> PAGE_SHIFT)) {
                     found[subpage] = TRUE;
                     remaining--;
+                    last_hit = aperture_page;
+                    hit_any = TRUE;
                     break;
                 }
             }
+        }
+        if (hit_any) {
+            last_stamp = Allocation->CreateGeneration;
+            last_offset = (last_hit + 1u < mapping->OffsetInPages + count)
+                              ? (last_hit + 1u)
+                              : mapping->OffsetInPages;
         }
     }
     return remaining == 0u ? TRUE : FALSE;
@@ -11098,6 +11110,58 @@ static NTSTATUS AgxwStandardNativeCopyLocked(PAGXW_ADAPTER Adapter,
     PAGXW_ALLOCATION Allocation, BOOLEAN ToCpu)
 {
     NTSTATUS status;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    BOOLEAN batch_usable = TRUE;
+    SIZE_T i = 0u;
+
+    while (i < Allocation->ShadowPageCount) {
+        AGXW_SOURCE_ALIAS_BATCH batch;
+        SIZE_T run = 0u;
+
+        if (batch_usable) {
+            run = AgxwMemorySourceAliasBatchMapLocked(
+                Adapter, Allocation->FallbackRecords, i,
+                Allocation->ShadowPageCount, &batch, &batch_usable);
+        }
+        if (run != 0u) {
+            SIZE_T bytes = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+
+            if (ToCpu) {
+                KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+                KeMemoryBarrier();
+                RtlCopyMemory(batch.Mapping, batch.BackingMapping, bytes);
+                KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
+                KeMemoryBarrier();
+                AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+                (VOID)InterlockedExchangeAdd64(
+                    &Adapter->AllocationShadowCopyOutBytes, (LONG64)bytes);
+            } else {
+                KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
+                KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+                KeMemoryBarrier();
+                RtlCopyMemory(batch.BackingCpuAddress, batch.Mapping, bytes);
+                KeFlushIoBuffers(batch.BackingMdl, FALSE, TRUE);
+                KeMemoryBarrier();
+                AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+                (VOID)InterlockedExchangeAdd64(
+                    &Adapter->AllocationShadowCopyInBytes, (LONG64)bytes);
+            }
+            i += run;
+            continue;
+        }
+        {
+            PAGXW_ALLOCATION_FALLBACK_RECORD r = &Allocation->FallbackRecords[i];
+            status = ToCpu ? AgxwMemoryCopyShadowBytesToSourcePageLocked(Adapter, Allocation, i) :
+                AgxwMemoryCopySourceIntoShadowLocked(Adapter, &r->Alias, r->Page.source_pa, &r->Backing);
+            if (!NT_SUCCESS(status)) {
+                Allocation->PrimaryCpuWriteFailed = TRUE;
+                return status; /* partial content is not reusable or displayable */
+            }
+        }
+        i++;
+    }
+    return STATUS_SUCCESS;
+#else
     for (SIZE_T i = 0; i < Allocation->ShadowPageCount; i++) {
         PAGXW_ALLOCATION_FALLBACK_RECORD r = &Allocation->FallbackRecords[i];
         status = ToCpu ? AgxwMemoryCopyShadowBytesToSourcePageLocked(Adapter, Allocation, i) :
@@ -11108,6 +11172,7 @@ static NTSTATUS AgxwStandardNativeCopyLocked(PAGXW_ADAPTER Adapter,
         }
     }
     return STATUS_SUCCESS;
+#endif
 }
 
 static BOOLEAN AgxwPrimaryWriteAllocationValid(PAGXW_ALLOCATION Allocation)
@@ -11224,6 +11289,10 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     set->VmId = VmId;
     set->Capacity = (uint32_t)capacity;
     *Set = set;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+#endif
     for (uint32_t i = 0; i < count; i++) {
         uint64_t end = ranges[i].gpu_va + ranges[i].length;
         for (uint64_t va = ranges[i].gpu_va & ~UINT64_C(0x3fff);
@@ -11234,7 +11303,12 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             SIZE_T page_index;
             status = AgxwMemoryPagingVirtualWalkLocked(Adapter, VmId, va,
                 i < read_count ? NTASI_AGX_UAT_PERM_R : NTASI_AGX_UAT_PERM_W,
-                NULL, &physical);
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+                &walk_cache,
+#else
+                NULL,
+#endif
+                &physical);
             if (!NT_SUCCESS(status)) goto Fail;
             if (set->Count >= set->Capacity) {
                 status = STATUS_INVALID_DEVICE_STATE; goto Fail;
@@ -11287,6 +11361,10 @@ Fail:
 NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN CheckMapping)
 {
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    struct ntasi_agx_uat_walk_cache walk_cache;
+    RtlZeroMemory(&walk_cache, sizeof(walk_cache));
+#endif
     if (Set == NULL) return STATUS_SUCCESS; /* unchanged old contract */
     if (!Adapter->G17PrimaryWriteContract || Set->Count > Set->Capacity ||
         Set->Capacity > AGXW_MAX_PRIMARY_REFERENCE_PAGES)
@@ -11300,7 +11378,12 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
             status = AgxwMemoryPagingVirtualWalkLocked(Adapter, Set->VmId,
                 Set->Pages[i].VirtualAddress,
                 Set->Pages[i].Write ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R,
-                NULL, &physical);
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+                &walk_cache,
+#else
+                NULL,
+#endif
+                &physical);
             if (!NT_SUCCESS(status)) return status;
             if (physical != Set->Pages[i].PhysicalAddress) return STATUS_RETRY;
         }
@@ -11344,25 +11427,61 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
         }
     }
     if (CheckMapping) {
-        /* Validate every standard source before any copy, then copy each
-         * allocation once. Publication still holds DeviceLock and the exact
-         * v6 mapping/submission refs. CPU clients must obey Lock2 fences. */
+        /* Validate every unique standard source once before any copy, then
+         * copy each unique allocation once.  Deduplicating before ReadyLocked
+         * avoids repeating the full-surface shadow walk once per page (which
+         * was O(pages^2) = 3,120 x 1,040 checks for three 2560x1664 primaries
+         * and held DeviceLock past TDR). */
+        PAGXW_ALLOCATION unique[32];
+        uint32_t unique_count = 0u;
+        BOOLEAN overflow = FALSE;
+
         for (uint32_t i = 0; i < Set->Count; i++) {
             PAGXW_ALLOCATION a = Set->Pages[i].Reference.Allocation;
-            if (AgxwStandardPrimary(a)) {
+            BOOLEAN seen = FALSE;
+            if (!AgxwStandardPrimary(a)) continue;
+            for (uint32_t u = 0; u < unique_count; u++) {
+                if (unique[u] == a) {
+                    seen = TRUE;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (unique_count < 32u) {
+                unique[unique_count++] = a;
+            } else {
+                overflow = TRUE;
+                for (uint32_t j = 0; j < i; j++) {
+                    if (Set->Pages[j].Reference.Allocation == a) {
+                        seen = TRUE;
+                        break;
+                    }
+                }
+                if (seen) continue;
+            }
+            {
                 NTSTATUS status = AgxwStandardNativeReadyLocked(Adapter, a);
                 if (!NT_SUCCESS(status)) return status;
             }
         }
-        for (uint32_t i = 0; i < Set->Count; i++) {
-            PAGXW_ALLOCATION a = Set->Pages[i].Reference.Allocation;
-            BOOLEAN first = TRUE;
-            if (!AgxwStandardPrimary(a)) continue;
-            for (uint32_t j = 0; j < i; j++)
-                if (Set->Pages[j].Reference.Allocation == a) first = FALSE;
-            if (first) {
-                NTSTATUS status = AgxwStandardNativeCopyLocked(Adapter, a, FALSE);
-                if (!NT_SUCCESS(status)) return status;
+        for (uint32_t u = 0; u < unique_count; u++) {
+            NTSTATUS status = AgxwStandardNativeCopyLocked(Adapter, unique[u], FALSE);
+            if (!NT_SUCCESS(status)) return status;
+        }
+        if (overflow) {
+            for (uint32_t i = 0; i < Set->Count; i++) {
+                PAGXW_ALLOCATION a = Set->Pages[i].Reference.Allocation;
+                BOOLEAN seen = FALSE;
+                if (!AgxwStandardPrimary(a)) continue;
+                for (uint32_t u = 0; u < unique_count; u++)
+                    if (unique[u] == a) { seen = TRUE; break; }
+                if (seen) continue;
+                for (uint32_t j = 0; j < i; j++)
+                    if (Set->Pages[j].Reference.Allocation == a) { seen = TRUE; break; }
+                if (!seen) {
+                    NTSTATUS status = AgxwStandardNativeCopyLocked(Adapter, a, FALSE);
+                    if (!NT_SUCCESS(status)) return status;
+                }
             }
         }
     }
@@ -11391,26 +11510,40 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     status = AgxwPrimaryWritesValidateLocked(Adapter, set, FALSE);
     if (!NT_SUCCESS(status)) return status; /* caller quarantines all */
     KeMemoryBarrier();
-    for (uint32_t i = 0; i < set->Count; i++) {
-        PAGXW_ALLOCATION a = set->Pages[i].Reference.Allocation;
-        BOOLEAN earlier_write = FALSE;
-        if (!AgxwStandardPrimary(a) || !set->Pages[i].Write) continue;
-        for (uint32_t j = 0; j < i; j++)
-            if (set->Pages[j].Reference.Allocation == a && set->Pages[j].Write)
-                earlier_write = TRUE;
-        if (earlier_write) continue;
-        /* The caller has already proved genuine all-queue retirement. Keep
-         * active ownership until every copy-out finishes; failure quarantines
-         * the entire set, including partially published CPU contents. */
-        a->StandardGpuActive = FALSE;
-        status = AgxwStandardNativeReadyLocked(Adapter, a);
-        a->StandardGpuActive = TRUE;
-        if (NT_SUCCESS(status)) status = AgxwStandardNativeCopyLocked(Adapter, a, TRUE);
-        if (!NT_SUCCESS(status)) {
-            for (uint32_t j = 0; j < set->Count; j++)
-                if (AgxwStandardPrimary(set->Pages[j].Reference.Allocation))
-                    set->Pages[j].Reference.Allocation->PrimaryCpuWriteFailed = TRUE;
-            return status;
+    {
+        PAGXW_ALLOCATION unique[32];
+        uint32_t unique_count = 0u;
+        for (uint32_t i = 0; i < set->Count; i++) {
+            PAGXW_ALLOCATION a = set->Pages[i].Reference.Allocation;
+            BOOLEAN earlier_write = FALSE;
+            if (!AgxwStandardPrimary(a) || !set->Pages[i].Write) continue;
+            for (uint32_t u = 0; u < unique_count; u++) {
+                if (unique[u] == a) { earlier_write = TRUE; break; }
+            }
+            if (earlier_write) continue;
+            if (unique_count < 32u) {
+                unique[unique_count++] = a;
+            } else {
+                for (uint32_t j = 0; j < i; j++)
+                    if (set->Pages[j].Reference.Allocation == a && set->Pages[j].Write) {
+                        earlier_write = TRUE;
+                        break;
+                    }
+                if (earlier_write) continue;
+            }
+            /* The caller has already proved genuine all-queue retirement. Keep
+             * active ownership until every copy-out finishes; failure quarantines
+             * the entire set, including partially published CPU contents. */
+            a->StandardGpuActive = FALSE;
+            status = AgxwStandardNativeReadyLocked(Adapter, a);
+            a->StandardGpuActive = TRUE;
+            if (NT_SUCCESS(status)) status = AgxwStandardNativeCopyLocked(Adapter, a, TRUE);
+            if (!NT_SUCCESS(status)) {
+                for (uint32_t j = 0; j < set->Count; j++)
+                    if (AgxwStandardPrimary(set->Pages[j].Reference.Allocation))
+                        set->Pages[j].Reference.Allocation->PrimaryCpuWriteFailed = TRUE;
+                return status;
+            }
         }
     }
     for (uint32_t i = 0; i < set->Count; i++) {
