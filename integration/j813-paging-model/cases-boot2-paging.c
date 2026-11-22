@@ -682,6 +682,28 @@ static void b2_197_latched_cases(void)
           (unsigned long)A.PagingFailureLatchedProcessFlags);
 }
 
+/* ---- 6. K5: the implied UNMAP names the entry's resolved allocation ---- */
+
+static void b2_k5_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, z = (HANDLE)0x1311, o = (HANDLE)0x1312, w = (HANDLE)0x1308;
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "b2_k5_implied_unmap_open_handle_not_mismatch");
+    ok = v_tables(x, y);
+    model_add_allocation(z);
+    p8_open(o, z);
+    s[0] = vidmm_map(&dev, o, 20400, 4, 0, NULL);
+    p8_destroy_deferred(z);
+    model_add_allocation(w);
+    s[1] = vidmm_map(&dev, w, 20402, 4, 0, NULL);
+    CHECK(ok && all_success(s, 2) && A.PagingMapDestroyPendingUnmapped == 1 && A.PagingUnmapHandleMismatches == 0,
+          "the implied UNMAP of an open-handle entry names the allocation it resolved to and is no handle "
+          "mismatch (tables %d, 0x%08x 0x%08x, pending unmapped %ld, mismatches %ld)", ok, s[0], s[1],
+          (long)A.PagingMapDestroyPendingUnmapped, (long)A.PagingUnmapHandleMismatches);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -699,4 +721,5 @@ static void cases_boot2_paging(void)
     b2_m1_cases();
     b2_197_cases();
     b2_197_latched_cases();
+    b2_k5_cases();
 }
