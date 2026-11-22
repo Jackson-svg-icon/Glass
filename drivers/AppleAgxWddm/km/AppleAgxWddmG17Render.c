@@ -3201,6 +3201,14 @@ _Use_decl_annotations_
 NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    /* Boot 2, H1 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
+     * H1-1..H1-4): dxgkrnl calls both TDR DDIs at PASSIVE, and nothing of ours
+     * calls this handler from an interrupt, DPC or synchronized routine. Still,
+     * no branch entered above DISPATCH_LEVEL takes the journal's spin lock
+     * (AgxwG17rRecord) or arms the poll (KeSetTimer): at DIRQL either would be
+     * an IRQL bugcheck or a hang. At or below DISPATCH every branch records. */
+    const KIRQL irql = KeGetCurrentIrql();
+    const BOOLEAN journal = irql <= DISPATCH_LEVEL;
 
     if (st == NULL)
         return STATUS_SUCCESS;
@@ -3216,10 +3224,11 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
      * the lift submits reach the firmware, so the split path below applies. */
     if (AgxwIsJ813UnifiedOwner(Adapter) && !Adapter->J813FirstDrawLift)
     {
-        AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
-                       AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,
-                       (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
-                           ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
+        if (journal) /* H1-3 */
+            AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
+                           AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,
+                           (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
+                               ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
         return STATUS_SUCCESS;
     }
     /* Boot 2 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
@@ -3241,13 +3250,13 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
     if (!Restart && InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0 &&
         st->Boot != NULL && st->Boot->attempted && st->Boot->trace.cpu_started_mask != 0u)
     {
-        const KIRQL irql = KeGetCurrentIrql();
-
         if (irql != PASSIVE_LEVEL)
         {
-            AgxwG17rRecord(st, AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT, STATUS_INVALID_DEVICE_STATE,
-                           irql, (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
-                                     ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
+            if (journal) /* H1-1: the line only where the lock may be taken; P3 names the IRQL */
+                AgxwG17rRecord(st, AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT,
+                               STATUS_INVALID_DEVICE_STATE, irql,
+                               (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
+                                   ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
             KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)Adapter, AGXW_G17R_HALT_TDR_BUGCHECK, irql, 0u);
         }
         KeEnterCriticalRegion();
@@ -3259,6 +3268,8 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
     }
     else if (!Restart && InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
         (VOID)InterlockedExchange(&st->TimeoutPending, 1);
+    if (!journal) /* H1-2: success over a GPU already off, touching nothing */
+        return STATUS_SUCCESS;
     AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
                    AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,
                    (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
