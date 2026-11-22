@@ -905,6 +905,29 @@ static void b2_m3_abort_cases(void)
           model.g17_flush_notes);
 }
 
+/* L2: a kept failure after a drop replaces the latched process with its own
+ * (a MAP names no process: 0 and 0xffffffff). */
+static void b2_l2_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[5];
+
+    begin("C", "b2_l2_fail_closed_replaces_process");
+    t = b2_leaf_x(x, s);
+    proc.OwnerProcessId = (HANDLE)(uintptr_t)0x1234u;
+    proc.Flags = 0x2u;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);   /* dropped */
+    model_add_allocation(y);
+    s[4] = vidmm_map(&dev, y, 20000, 4, 0, NULL);      /* a live overlap: kept, the stop */
+    CHECK(all_success(s, 4) && t != NULL && !NT_SUCCESS(s[4]) && A.PagingFailureCount == 1 &&
+              A.PagingFailureLatchedProcessId == 0 && A.PagingFailureLatchedProcessFlags == (LONG)0xffffffffu,
+          "a kept failure replaces the latched record's process with its own, here none (0x%08x, failures %ld, pid "
+          "0x%lx, flags 0x%lx)", s[4], (long)A.PagingFailureCount, (unsigned long)A.PagingFailureLatchedProcessId,
+          (unsigned long)A.PagingFailureLatchedProcessFlags);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -926,4 +949,5 @@ static void cases_boot2_paging(void)
     b2_m4_dir_copy_cases();
     b2_c2_cases();
     b2_m3_abort_cases();
+    b2_l2_cases();
 }
