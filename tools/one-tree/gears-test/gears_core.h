@@ -123,14 +123,14 @@ struct gears_window_facts {
  * "window-station-invisible", "desktop-unknown", "desktop-not-default". */
 const char *gears_window_refusal(const struct gears_window_facts *f);
 
-/* ---- math (row 31) ---- */
+/* ---- math (row 32) ---- */
 #define GEARS_PI 3.14159265358979323846
 double gm_sqrt(double x);   /* x >= 0 */
 double gm_sin(double x);    /* |x| < 1e6 */
 double gm_cos(double x);
 double gm_atan2(double y, double x);
 
-/* ---- the scene (rows 27-30) ----
+/* ---- the scene (rows 28-31) ----
  * World units: module 1. Gear B (18 teeth) is the driver and a long pinion;
  * A (30) meshes with B behind, C (24) meshes with B in front and overlaps A.
  * Depth bands (larger z is nearer): A [-3,-1], C [-0.5,1.5], B [-3,1.5].
@@ -203,7 +203,7 @@ int gears_expected_class(const struct gears_scene *s, double driver, uint32_t px
 /* The class of an RGBA pixel (GC_STRAY when none within GEARS_CLASS_TOL). */
 int gears_class_of(const struct gears_scene *s, const uint8_t rgba[4]);
 
-/* ---- the judge (rows 32-41) ---- */
+/* ---- the judge (rows 33-42) ---- */
 enum gears_check {
     GJ_BG,
     GJ_HUB_A, GJ_HUB_B, GJ_HUB_C,
@@ -250,7 +250,7 @@ uint32_t gears_expected_differ(const struct gears_scene *s, uint32_t f1, uint32_
 /* The still check's floor for the pair (f - 1, f): a quarter of the analytic change. */
 uint32_t gears_still_floor(const struct gears_scene *s, uint32_t f);
 
-/* ---- frames: checksum and image (rows 46, 47) ---- */
+/* ---- frames: checksum and image (rows 47, 48) ---- */
 uint32_t gears_crc32_bytes(const uint8_t *p, size_t n); /* CRC-32 (IEEE 802.3) */
 /* CRC-32 of the w*4 bytes of each of the h rows, top to bottom. */
 uint32_t gears_crc32(const uint8_t *data, uint32_t w, uint32_t h, uint32_t pitch);
@@ -258,7 +258,7 @@ size_t gears_bmp_size(uint32_t w, uint32_t h);
 /* 24-bit BI_RGB BMP, bottom-up, BGR, rows padded to 4. 0 when cap is short. */
 size_t gears_bmp_encode(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t pitch, uint8_t *out, size_t cap);
 
-/* ---- the shader containers (rows 22-26) ---- */
+/* ---- the shader containers (rows 22-27) ---- */
 #define GEARS_DXBC_VS 1u /* program types of the version token */
 #define GEARS_DXBC_PS 0u
 /* The DXBC hash over container bytes 20..len. */
@@ -283,7 +283,7 @@ uint32_t gears_tok_imm(uint32_t ncomp);                               /* immedia
 extern const char gears_sem_position[]; /* "POSITION": R32G32B32_FLOAT at 0 */
 extern const char gears_sem_normal[];   /* "NORMAL": R32G32B32_FLOAT at 12 */
 
-/* ---- one frame's record and the result text (rows 42-48) ---- */
+/* ---- one frame's record and the result text (rows 43-49) ---- */
 #define GEARS_NONE 0xFFFFFFFFu
 
 struct gears_rec {
@@ -336,6 +336,24 @@ struct gears_result {
 };
 
 void gears_result_init(struct gears_result *r, enum otest_outcome o, int phase);
+
+/* ---- a shader refused on the machine (row 27) ---- */
+enum gears_shader_call {
+    GEARS_CALL_VS = 0,    /* CreateVertexShader */
+    GEARS_CALL_PS = 1,    /* CreatePixelShader */
+    GEARS_CALL_LAYOUT = 2 /* CreateInputLayout (the vertex shader's signature) */
+};
+/* The result of a refused creation, before any Flush: 50 on a live device,
+ * 22 when lost (otest_classify_failure); cause "shader-rejected"; call and hr
+ * of the refusal; the removed reason; a message naming the shader and its
+ * container hash (or that the call returned no object), written into msg.
+ * Sets r->phase to GEARS_PHASE_RESOURCES; r's other fields are kept. */
+void gears_shader_rejected(struct gears_result *r, int call, uint32_t hr, uint32_t removed, int got_object,
+                           const uint8_t hash[16], char *msg, size_t msg_cap);
+/* The cause line of a frame that failed the judge: "nothing-drawn" when no
+ * pixel is any gear's (a pipeline that was never built draws nothing), else
+ * "checks-failed". */
+const char *gears_judge_cause(const struct gears_verdict *v);
 /* Writes the text and a NUL; returns its length without the NUL, or 0 (and
  * an empty buf) when it does not fit even without the frame lines, or the
  * outcome is not one. When only the frame lines do not fit they are left out

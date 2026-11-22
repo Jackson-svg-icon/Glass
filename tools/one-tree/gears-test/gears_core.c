@@ -435,3 +435,7 @@ uint32_t gears_tok_imm(uint32_t ncomp) { (void)ncomp; return 0; }
 void gears_result_init(struct gears_result *r, enum otest_outcome o, int phase)
 { memset(r, 0, sizeof *r); r->outcome = o; r->phase = phase; }
 size_t gears_format(const struct gears_result *r, char *buf, size_t cap) { (void)r; if (cap) buf[0] = '\0'; return 0; }
+void gears_shader_rejected(struct gears_result *r, int call, uint32_t hr, uint32_t removed, int got_object,
+                           const uint8_t hash[16], char *msg, size_t msg_cap)
+{ (void)r; (void)call; (void)hr; (void)removed; (void)got_object; (void)hash; if (msg_cap) msg[0] = '\0'; }
+const char *gears_judge_cause(const struct gears_verdict *v) { (void)v; return NULL; }

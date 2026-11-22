@@ -141,10 +141,10 @@ rows2_18_args(void)
     }
 }
 
-/* ------------------------------------------------------------ row 42: phases and shared outcomes */
+/* ------------------------------------------------------------ row 43: phases and shared outcomes */
 
 static void
-row42_phases(void)
+row43_phases(void)
 {
     static const char *const want[GEARS_PHASE_COUNT] = {
         "args", "output", "image-name", "environment", "load", "shaders", "adapter", "create-device", "identity",
@@ -153,14 +153,14 @@ row42_phases(void)
     for (int p = 0; p < GEARS_PHASE_COUNT; p++) {
         char what[64];
         snprintf(what, sizeof what, "phase %d is %s", p, want[p]);
-        check(streq(gears_phase_name(p), want[p]), 42, what);
+        check(streq(gears_phase_name(p), want[p]), 43, what);
     }
     check(streq(gears_phase_name(-1), "unknown") && streq(gears_phase_name(GEARS_PHASE_COUNT), "unknown"), 42,
           "outside the list: unknown");
     /* the shared table: the program's words and codes are the off-screen test's */
     check(streq(otest_outcome_word(OTEST_READBACK_DIFFERS), "readback-differs") &&
               otest_outcome_code(OTEST_NO_COMPLETION) == 23,
-          42, "outcomes come from otest_core.c");
+          43, "outcomes come from otest_core.c");
 }
 
 /* ------------------------------------------------------------ row 18: mode 2's refusal */
@@ -237,10 +237,10 @@ row18_window_refusal(void)
     check(streq(gears_window_refusal(&f), "arguments"), 18, "argc 0 is refused too");
 }
 
-/* ------------------------------------------------------------ row 31: the core's own math */
+/* ------------------------------------------------------------ row 32: the core's own math */
 
 static void
-row31_math(void)
+row32_math(void)
 {
     double worst_sin = 0, worst_cos = 0, worst_atan = 0, worst_sqrt = 0;
 
@@ -263,14 +263,556 @@ row31_math(void)
         double e = fabs(gm_sqrt(x) - sqrt(x)) / (sqrt(x) > 1 ? sqrt(x) : 1);
         if (e > worst_sqrt) worst_sqrt = e;
     }
-    check(worst_sin < 1e-12, 31, "gm_sin within 1e-12 of libm over +-110 rad");
-    check(worst_cos < 1e-12, 31, "gm_cos within 1e-12 of libm over +-110 rad");
-    check(worst_atan < 1e-12, 31, "gm_atan2 within 1e-12 of libm in all four quadrants");
-    check(worst_sqrt < 1e-14, 31, "gm_sqrt within 1e-14 (relative) of libm");
+    check(worst_sin < 1e-12, 32, "gm_sin within 1e-12 of libm over +-110 rad");
+    check(worst_cos < 1e-12, 32, "gm_cos within 1e-12 of libm over +-110 rad");
+    check(worst_atan < 1e-12, 32, "gm_atan2 within 1e-12 of libm in all four quadrants");
+    check(worst_sqrt < 1e-14, 32, "gm_sqrt within 1e-14 (relative) of libm");
     check(gm_atan2(0, -1) > 3.14159 && gm_atan2(-0.0, 1) == 0 && fabs(gm_atan2(1, 0) - GEARS_PI / 2) < 1e-15 &&
               fabs(gm_atan2(-1, 0) + GEARS_PI / 2) < 1e-15,
-          31, "gm_atan2 on the axes");
-    check(gm_sqrt(0) == 0 && gm_sqrt(1) == 1 && gm_sqrt(4) == 2, 31, "gm_sqrt exact squares");
+          32, "gm_atan2 on the axes");
+    check(gm_sqrt(0) == 0 && gm_sqrt(1) == 1 && gm_sqrt(4) == 2, 32, "gm_sqrt exact squares");
+}
+
+/* ------------------------------------------------------------ rows 22-27: the shader containers */
+
+/* Reference data: the two containers fxc 10.1 made for the D3D11 library's
+ * blit (umd/vendor/triton/tritonBlitShaders.h, /Fh output: decimal bytes). */
+struct blob {
+    uint8_t b[4096];
+    size_t n;
+};
+
+static int
+load_fxc(const char *path, const char *name, struct blob *out)
+{
+    static char text[1 << 16];
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    size_t len;
+    char key[96];
+    const char *p;
+
+    out->n = 0;
+    if (f == NULL)
+        return 0;
+    len = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[len] = '\0';
+    snprintf(key, sizeof key, "const BYTE %s[] =", name);
+    p = strstr(text, key);
+    if (p == NULL || (p = strchr(p, '{')) == NULL)
+        return 0;
+    for (p++; *p && *p != '}';) {
+        if (*p >= '0' && *p <= '9') {
+            unsigned v = 0;
+            while (*p >= '0' && *p <= '9')
+                v = v * 10u + (unsigned)(*p++ - '0');
+            if (v > 255 || out->n >= sizeof out->b)
+                return 0;
+            out->b[out->n++] = (uint8_t)v;
+        } else {
+            p++;
+        }
+    }
+    return out->n > 32;
+}
+
+static uint32_t
+rd32(const uint8_t *b, size_t off)
+{
+    return (uint32_t)b[off] | ((uint32_t)b[off + 1] << 8) | ((uint32_t)b[off + 2] << 16) | ((uint32_t)b[off + 3] << 24);
+}
+
+static void
+wr32(uint8_t *b, size_t off, uint32_t v)
+{
+    b[off] = (uint8_t)v;
+    b[off + 1] = (uint8_t)(v >> 8);
+    b[off + 2] = (uint8_t)(v >> 16);
+    b[off + 3] = (uint8_t)(v >> 24);
+}
+
+/* The data of the chunk with this four-character code, or NULL. */
+static const uint8_t *
+chunk(const uint8_t *b, size_t n, const char *fourcc, uint32_t *size)
+{
+    uint32_t count;
+
+    if (n < 32)
+        return NULL;
+    count = rd32(b, 28);
+    for (uint32_t i = 0; i < count && 32 + 4 * i + 4 <= n; i++) {
+        uint32_t off = rd32(b, 32 + 4 * i);
+        if (off + 8 <= n && memcmp(b + off, fourcc, 4) == 0) {
+            *size = rd32(b, off + 4);
+            return off + 8 + *size <= n ? b + off + 8 : NULL;
+        }
+    }
+    return NULL;
+}
+
+/* Nonzero when words[0..k) occur in the chunk's words. */
+static int
+has_words(const uint8_t *code, uint32_t size, const uint32_t *words, size_t k)
+{
+    for (uint32_t i = 0; i + k * 4 <= size; i += 4) {
+        size_t j = 0;
+        while (j < k && rd32(code, i + 4 * j) == words[j])
+            j++;
+        if (j == k)
+            return 1;
+    }
+    return 0;
+}
+
+struct sig_elem {
+    char name[32];
+    uint32_t index, sysval, type, reg;
+    uint8_t mask, rw;
+};
+
+static int
+sig(const uint8_t *b, size_t n, const char *fourcc, struct sig_elem *e, int max)
+{
+    uint32_t size, count;
+    const uint8_t *d = chunk(b, n, fourcc, &size);
+
+    if (d == NULL || size < 8)
+        return -1;
+    count = rd32(d, 0);
+    if (rd32(d, 4) != 8 || count > (uint32_t)max || 8 + 24 * count > size)
+        return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *q = d + 8 + 24 * i;
+        uint32_t no = rd32(q, 0);
+        size_t k = 0;
+        if (no >= size)
+            return -1;
+        while (no + k < size && d[no + k] != '\0' && k < sizeof e[i].name - 1) {
+            e[i].name[k] = (char)d[no + k];
+            k++;
+        }
+        e[i].name[k] = '\0';
+        e[i].index = rd32(q, 4);
+        e[i].sysval = rd32(q, 8);
+        e[i].type = rd32(q, 12);
+        e[i].reg = rd32(q, 16);
+        e[i].mask = q[20];
+        e[i].rw = q[21];
+    }
+    return (int)count;
+}
+
+/* ---- a small interpreter of the SM5 subset our shaders use (row 26) ----
+ * Written from the token format (D3D12TokenizedProgramFormat.hpp), not from
+ * the encoder in gears_core.c. Registers: v0..v3, r0..r3, o0..o3, cb0[0..15]. */
+struct vm {
+    float v[4][4], r[4][4], o[4][4];
+    const float *cb; /* 16 float4 */
+    const char *error;
+};
+
+/* Reads one source operand at code[*i]; returns 0 on an unknown form. */
+static int
+vm_src(struct vm *m, const uint32_t *code, size_t n, size_t *i, float out[4])
+{
+    uint32_t t = code[(*i)++];
+    uint32_t ncomp = t & 3u, mode = (t >> 2) & 3u, type = (t >> 12) & 0xffu, dims = (t >> 20) & 3u;
+    float val[4] = {0, 0, 0, 0};
+
+    if (t & 0x80000000u || ((t >> 22) & 0x1ffu) != 0)
+        return 0; /* extended operand or a non-immediate index: not used by us */
+    if (type == 4u) { /* immediate32 */
+        uint32_t k = ncomp == 1u ? 1u : 4u;
+        if (dims != 0 || *i + k > n)
+            return 0;
+        for (uint32_t c = 0; c < 4; c++) {
+            uint32_t w = code[*i + (k == 1u ? 0u : c)];
+            memcpy(&val[c], &w, 4);
+        }
+        *i += k;
+        memcpy(out, val, sizeof val);
+        return 1;
+    }
+    if (ncomp != 2u)
+        return 0;
+    if (type == 8u) { /* cb0[k]: 2-D index */
+        if (dims != 2u || *i + 2 > n || code[*i] != 0 || code[*i + 1] > 15u)
+            return 0;
+        memcpy(val, m->cb + 4u * code[*i + 1], sizeof val);
+        *i += 2;
+    } else if (type == 0u || type == 1u) {
+        if (dims != 1u || *i + 1 > n || code[*i] > 3u)
+            return 0;
+        memcpy(val, type == 0u ? m->r[code[*i]] : m->v[code[*i]], sizeof val);
+        *i += 1;
+    } else {
+        return 0;
+    }
+    if (mode == 1u) { /* swizzle */
+        uint32_t s = (t >> 4) & 0xffu;
+        for (int c = 0; c < 4; c++)
+            out[c] = val[(s >> (2 * c)) & 3u];
+    } else if (mode == 2u) { /* select one */
+        uint32_t c1 = (t >> 4) & 3u;
+        for (int c = 0; c < 4; c++)
+            out[c] = val[c1];
+    } else if (mode == 0u && ((t >> 4) & 0xfu) == 0xfu) { /* a full mask reads xyzw */
+        memcpy(out, val, sizeof val);
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static int
+vm_dst(const uint32_t *code, size_t n, size_t *i, float **reg, uint32_t *mask, struct vm *m)
+{
+    uint32_t t = code[(*i)++], type = (t >> 12) & 0xffu;
+
+    if ((t & 3u) != 2u || ((t >> 2) & 3u) != 0 || ((t >> 20) & 3u) != 1u || *i + 1 > n || code[*i] > 3u)
+        return 0;
+    *mask = (t >> 4) & 0xfu;
+    if (type == 0u)
+        *reg = m->r[code[*i]];
+    else if (type == 2u)
+        *reg = m->o[code[*i]];
+    else
+        return 0;
+    (*i)++;
+    return *mask != 0;
+}
+
+static float
+sat(float x)
+{
+    return x < 0 ? 0 : x > 1 ? 1 : x;
+}
+
+/* Runs the program (the SHEX chunk's words); 1 when it reached ret. */
+static int
+vm_run(struct vm *m, const uint32_t *code, size_t n)
+{
+    size_t pc = 2;
+
+    if (n < 2 || code[1] != n) {
+        m->error = "length";
+        return 0;
+    }
+    while (pc < n) {
+        uint32_t op = code[pc] & 0x7ffu, len = (code[pc] >> 24) & 0x7fu, satbit = code[pc] & 0x2000u;
+        size_t i = pc + 1, end = pc + len;
+        float a[4], b[4], c[4], res[4], *dst = NULL;
+        uint32_t mask = 0;
+
+        if (len == 0 || end > n || (code[pc] & 0x80000000u)) {
+            m->error = "instruction length";
+            return 0;
+        }
+        switch (op) {
+        case 0x6a: case 0x59: case 0x5f: case 0x62: case 0x65: case 0x67: case 0x68:
+            pc = end; /* declarations */
+            continue;
+        case 0x3e:
+            return end == n;
+        case 0x36: /* mov */
+            if (!vm_dst(code, n, &i, &dst, &mask, m) || !vm_src(m, code, n, &i, a)) break;
+            memcpy(res, a, sizeof res);
+            goto write;
+        case 0x10: case 0x11: case 0x34: case 0x38: /* dp3 dp4 max mul */
+            if (!vm_dst(code, n, &i, &dst, &mask, m) || !vm_src(m, code, n, &i, a) || !vm_src(m, code, n, &i, b)) break;
+            if (op == 0x10 || op == 0x11) {
+                float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + (op == 0x11 ? a[3] * b[3] : 0.0f);
+                res[0] = res[1] = res[2] = res[3] = d;
+            } else {
+                for (int k = 0; k < 4; k++)
+                    res[k] = op == 0x34 ? (a[k] > b[k] ? a[k] : b[k]) : a[k] * b[k];
+            }
+            goto write;
+        case 0x32: /* mad */
+            if (!vm_dst(code, n, &i, &dst, &mask, m) || !vm_src(m, code, n, &i, a) || !vm_src(m, code, n, &i, b) ||
+                !vm_src(m, code, n, &i, c)) break;
+            for (int k = 0; k < 4; k++)
+                res[k] = a[k] * b[k] + c[k];
+            goto write;
+        default:
+            m->error = "opcode outside the subset";
+            return 0;
+        }
+        m->error = "operand";
+        return 0;
+    write:
+        if (i != end) {
+            m->error = "operand count";
+            return 0;
+        }
+        for (int k = 0; k < 4; k++)
+            if (mask & (1u << k))
+                dst[k] = satbit ? sat(res[k]) : res[k];
+        pc = end;
+    }
+    m->error = "no ret";
+    return 0;
+}
+
+/* The words of a container's SHEX chunk into code[]; the count, 0 if none. */
+static size_t
+shex_words(const uint8_t *b, size_t n, uint32_t *code, size_t cap)
+{
+    uint32_t size;
+    const uint8_t *d = chunk(b, n, "SHEX", &size);
+
+    if (d == NULL || size % 4 || size / 4 > cap)
+        return 0;
+    for (uint32_t k = 0; k < size / 4; k++)
+        code[k] = rd32(d, 4 * k);
+    return size / 4;
+}
+
+static uint8_t g_vs[GEARS_DXBC_MAX], g_ps[GEARS_DXBC_MAX];
+static size_t g_vs_n, g_ps_n;
+static uint32_t g_vs_code[256], g_ps_code[256];
+static size_t g_vs_words, g_ps_words;
+
+static void
+rows22_27_shaders(const char *fxc_path)
+{
+    struct blob vs, ps;
+    uint8_t h[16];
+    int have_vs = load_fxc(fxc_path, "g_tritonBlitVS", &vs), have_ps = load_fxc(fxc_path, "g_tritonBlitPS", &ps);
+
+    check(have_vs && have_ps, 22, "the two fxc containers are read from tritonBlitShaders.h");
+    if (have_vs && have_ps) {
+        /* row 22: the hash */
+        gears_dxbc_hash(vs.b, vs.n, h);
+        check(memcmp(h, vs.b + 4, 16) == 0, 22, "our hash of fxc's vertex shader container equals fxc's");
+        gears_dxbc_hash(ps.b, ps.n, h);
+        check(memcmp(h, ps.b + 4, 16) == 0, 22, "our hash of fxc's pixel shader container equals fxc's");
+        check((vs.n - 20) % 64 < 56 && (ps.n - 20) % 64 < 56 && gears_dxbc_tail_checked(vs.n) &&
+                  gears_dxbc_tail_checked(ps.n) && !gears_dxbc_tail_checked(20 + 64 + 56) &&
+                  !gears_dxbc_tail_checked(20 + 60),
+              22, "both fxc containers take the short-tail ending; a 56..63 byte tail is not the checked one");
+        /* row 23: the structural rules accept fxc's and refuse broken copies */
+        check(gears_dxbc_check(vs.b, vs.n, GEARS_DXBC_VS) == NULL, 23, "fxc's vertex shader container keeps the rules");
+        check(gears_dxbc_check(ps.b, ps.n, GEARS_DXBC_PS) == NULL, 23, "fxc's pixel shader container keeps the rules");
+        check(gears_dxbc_check(vs.b, vs.n, GEARS_DXBC_PS) != NULL, 23, "a vertex shader is not a pixel shader");
+        for (int k = 0; k < 8; k++) {
+            struct blob bad = vs;
+            const char *what = "";
+            switch (k) {
+            case 0: bad.b[0] = 'X'; what = "wrong magic refused"; break;
+            case 1: wr32(bad.b, 20, 2); what = "version 2 refused"; break;
+            case 2: wr32(bad.b, 24, (uint32_t)bad.n + 4); what = "total size larger than the bytes refused"; break;
+            case 3: bad.n -= 4; what = "a truncated container refused"; break;
+            case 4: wr32(bad.b, 32, (uint32_t)bad.n); what = "a chunk offset past the end refused"; break;
+            case 5: wr32(bad.b, 36, rd32(bad.b, 32) + 4); what = "overlapping chunks refused"; break;
+            case 6: bad.b[10] ^= 1u; what = "one hash bit flipped refused"; break;
+            case 7: bad.b[bad.n - 1] ^= 0x40u; what = "one data bit flipped refused (hash)"; break;
+            }
+            check(gears_dxbc_check(bad.b, bad.n, GEARS_DXBC_VS) != NULL, 23, what);
+        }
+        /* row 24: the encoder, word for word against fxc's encoding of the same forms */
+        uint32_t size_v, size_p;
+        const uint8_t *cv = chunk(vs.b, vs.n, "SHEX", &size_v), *cp = chunk(ps.b, ps.n, "SHEX", &size_p);
+        check(cv != NULL && cp != NULL, 24, "the fxc SHEX chunks are found");
+        if (cv != NULL && cp != NULL) {
+            const uint32_t gflags[] = {gears_tok_op(0x6a, 1, 1u << 11)};
+            const uint32_t out_siv[] = {gears_tok_op(0x67, 4, 0), gears_tok_mask(2, 0xf, 1), 0, 1};
+            const uint32_t out1[] = {gears_tok_op(0x65, 3, 0), gears_tok_mask(2, 0x3, 1), 1};
+            const uint32_t temps[] = {gears_tok_op(0x68, 2, 0), 1};
+            const uint32_t mov_swz[] = {gears_tok_op(0x36, 5, 0), gears_tok_mask(2, 0x3, 1), 1,
+                                        gears_tok_swz(0, GEARS_SWZ(0, 1, 0, 0), 1), 0};
+            const uint32_t mov_imm[] = {gears_tok_op(0x36, 8, 0), gears_tok_mask(2, 0xc, 1), 0, gears_tok_imm(4),
+                                        0, 0, 0, 0x3f800000u};
+            const uint32_t and_sel[] = {gears_tok_op(0x01, 7, 0), gears_tok_mask(0, 0x4, 1), 0,
+                                        gears_tok_sel(1, 0, 1), 0, gears_tok_imm(1), 2};
+            const uint32_t mad_imm[] = {gears_tok_op(0x32, 15, 0), gears_tok_mask(2, 0x3, 1), 0,
+                                        gears_tok_swz(0, GEARS_SWZ(0, 1, 0, 0), 1), 0, gears_tok_imm(4),
+                                        0x40000000u, 0xc0000000u, 0, 0, gears_tok_imm(4), 0xbf800000u, 0x3f800000u, 0, 0};
+            const uint32_t ret[] = {gears_tok_op(0x3e, 1, 0)};
+            const uint32_t dcl_cb[] = {gears_tok_op(0x59, 4, 0), gears_tok_swz(8, GEARS_SWZ(0, 1, 2, 3), 2), 0, 1};
+            const uint32_t in_ps[] = {gears_tok_op(0x62, 3, 2u << 11), gears_tok_mask(1, 0x3, 1), 1};
+            const uint32_t out_ps[] = {gears_tok_op(0x65, 3, 0), gears_tok_mask(2, 0xf, 1), 0};
+            const uint32_t mad_cb[] = {gears_tok_op(0x32, 11, 0), gears_tok_mask(0, 0x3, 1), 0,
+                                       gears_tok_swz(1, GEARS_SWZ(0, 1, 0, 0), 1), 1,
+                                       gears_tok_swz(8, GEARS_SWZ(0, 1, 0, 0), 2), 0, 0,
+                                       gears_tok_swz(8, GEARS_SWZ(2, 3, 2, 2), 2), 0, 0};
+            const uint32_t vs_version[] = {0x00010050u}, ps_version[] = {0x00000050u};
+#define WORDS(c, s, w) has_words((c), (s), (w), sizeof(w) / sizeof((w)[0]))
+            check(WORDS(cv, size_v, vs_version) && WORDS(cp, size_p, ps_version), 24, "version tokens vs_5_0, ps_5_0");
+            check(WORDS(cv, size_v, gflags) && WORDS(cp, size_p, gflags), 24, "dcl_globalFlags refactoringAllowed");
+            check(WORDS(cv, size_v, out_siv), 24, "dcl_output_siv o0.xyzw, position");
+            check(WORDS(cv, size_v, out1), 24, "dcl_output o1.xy");
+            check(WORDS(cv, size_v, temps) && WORDS(cp, size_p, temps), 24, "dcl_temps 1");
+            check(WORDS(cv, size_v, mov_swz), 24, "mov o1.xy, r0.xyxx (mask and swizzle)");
+            check(WORDS(cv, size_v, mov_imm), 24, "mov o0.zw, l(0,0,0,1.0) (a four-value immediate)");
+            check(WORDS(cv, size_v, and_sel), 24, "and r0.z, v0.x, l(2) (select-one and a one-value immediate)");
+            check(WORDS(cv, size_v, mad_imm), 24, "mad o0.xy, r0.xyxx, l(..), l(..)");
+            check(WORDS(cv, size_v, ret) && WORDS(cp, size_p, ret), 24, "ret");
+            check(WORDS(cp, size_p, dcl_cb), 24, "dcl_constantbuffer CB0[1], immediateIndexed");
+            check(WORDS(cp, size_p, in_ps), 24, "dcl_input_ps linear v1.xy");
+            check(WORDS(cp, size_p, out_ps), 24, "dcl_output o0.xyzw");
+            check(WORDS(cp, size_p, mad_cb), 24, "mad r0.xy, v1.xyxx, cb0[0].xyxx, cb0[0].zwzz");
+#undef WORDS
+        }
+    }
+
+    /* our two containers */
+    g_vs_n = gears_dxbc_vs(g_vs, sizeof g_vs);
+    g_ps_n = gears_dxbc_ps(g_ps, sizeof g_ps);
+    check(g_vs_n >= 32 && g_ps_n >= 32, 23, "our containers are built");
+    check(gears_dxbc_check(g_vs, g_vs_n, GEARS_DXBC_VS) == NULL, 23, "our vertex shader container keeps the rules");
+    check(gears_dxbc_check(g_ps, g_ps_n, GEARS_DXBC_PS) == NULL, 23, "our pixel shader container keeps the rules");
+    check(g_vs_n > 0 && gears_dxbc_tail_checked(g_vs_n) && g_ps_n > 0 && gears_dxbc_tail_checked(g_ps_n), 22,
+          "our containers take the hash ending checked against fxc");
+    {
+        uint8_t again[GEARS_DXBC_MAX];
+        size_t n2 = gears_dxbc_vs(again, sizeof again);
+        check(n2 == g_vs_n && n2 > 0 && memcmp(again, g_vs, n2) == 0, 23, "the vertex shader container is the same every time");
+        check(g_vs_n > 0 && gears_dxbc_vs(again, g_vs_n - 1) == 0 && gears_dxbc_ps(again, 16) == 0, 23,
+              "a short buffer gives 0");
+    }
+    /* row 25: the signatures */
+    {
+        struct sig_elem in[4], out[4], pin[4], pout[4];
+        int ni = sig(g_vs, g_vs_n, "ISGN", in, 4), no = sig(g_vs, g_vs_n, "OSGN", out, 4);
+        int npi = sig(g_ps, g_ps_n, "ISGN", pin, 4), npo = sig(g_ps, g_ps_n, "OSGN", pout, 4);
+        check(ni == 2 && streq(in[0].name, gears_sem_position) && in[0].reg == 0 && in[0].mask == 7 &&
+                  in[0].rw == 7 && in[0].type == 3 && in[0].sysval == 0 && in[0].index == 0 &&
+                  streq(in[1].name, gears_sem_normal) && in[1].reg == 1 && in[1].mask == 7 && in[1].rw == 7 &&
+                  in[1].type == 3,
+              25, "VS input: POSITION v0.xyz and NORMAL v1.xyz, float, used xyz");
+        check(streq(gears_sem_position, "POSITION") && streq(gears_sem_normal, "NORMAL"), 25,
+              "the input layout's names");
+        check(no == 2 && streq(out[0].name, "SV_Position") && out[0].sysval == 1 && out[0].reg == 0 &&
+                  out[0].mask == 0xf && out[0].rw == 0 && streq(out[1].name, "COLOR") && out[1].sysval == 0 &&
+                  out[1].reg == 1 && out[1].mask == 0xf && out[1].rw == 0,
+              25, "VS output: SV_Position o0 and COLOR o1, xyzw, all written");
+        int same = npi == no && no == 2;
+        for (int k = 0; same && k < 2; k++)
+            same = streq(pin[k].name, out[k].name) && pin[k].reg == out[k].reg && pin[k].mask == out[k].mask &&
+                   pin[k].sysval == out[k].sysval && pin[k].type == out[k].type;
+        check(same && pin[0].rw == 0 && pin[1].rw == 0xf, 25,
+              "PS input equals the VS output (names, registers, masks); COLOR used, SV_Position not");
+        check(npo == 1 && streq(pout[0].name, "SV_Target") && pout[0].reg == 0 && pout[0].mask == 0xf &&
+                  pout[0].type == 3 && pout[0].rw == 0,
+              25, "PS output: SV_Target o0.xyzw float");
+    }
+    /* row 24: our programs walk to ret with known opcodes only */
+    g_vs_words = shex_words(g_vs, g_vs_n, g_vs_code, 256);
+    g_ps_words = shex_words(g_ps, g_ps_n, g_ps_code, 256);
+    check(g_vs_words > 2 && g_vs_code[0] == 0x00010050u && g_vs_code[1] == g_vs_words, 24,
+          "our VS program: vs_5_0, its length in the second word");
+    check(g_ps_words > 2 && g_ps_code[0] == 0x00000050u && g_ps_code[1] == g_ps_words, 24,
+          "our PS program: ps_5_0, its length in the second word");
+
+    /* row 26: the programs, executed */
+    {
+        struct vm m;
+        float cb[64];
+        memset(cb, 0, sizeof cb);
+        /* rows of a world->clip matrix, normal rows, base, light, terms */
+        const float mvp[16] = {0.5f, 0, 0, 0.25f, 0, -0.25f, 0, 0.5f, 0, 0, 0.1f, 0.3f, 0, 0, 0, 1};
+        memcpy(cb, mvp, sizeof mvp);
+        const float nr[12] = {0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0}; /* a quarter turn about z */
+        memcpy(cb + 16, nr, sizeof nr);
+        const float rest[12] = {0.8f, 0.4f, 2.0f, 1, 0.6f, 0, 0.8f, 0, 0.25f, 0.75f, 0, 0};
+        memcpy(cb + 28, rest, sizeof rest);
+        memset(&m, 0, sizeof m);
+        m.cb = cb;
+        m.v[0][0] = 2; m.v[0][1] = -4; m.v[0][2] = 3;
+        m.v[1][0] = 1; m.v[1][1] = 0; m.v[1][2] = 0; /* turns into (0, 1, 0): n.l = 0 */
+        int ran = g_vs_words > 0 && vm_run(&m, g_vs_code, g_vs_words);
+        check(ran, 26, m.error ? m.error : "our vertex shader runs to ret");
+        if (ran) {
+            float k = 0.25f + 0.75f * 0.0f;
+            check(fabsf(m.o[0][0] - (1.0f + 0.25f)) < 1e-6f && fabsf(m.o[0][1] - (1.0f + 0.5f)) < 1e-6f &&
+                      fabsf(m.o[0][2] - (0.3f + 0.3f)) < 1e-6f && fabsf(m.o[0][3] - 1.0f) < 1e-6f,
+                  26, "VS: clip = rows . (x, y, z, 1)");
+            check(fabsf(m.o[1][0] - 0.8f * k) < 1e-6f && fabsf(m.o[1][1] - 0.4f * k) < 1e-6f &&
+                      fabsf(m.o[1][2] - sat(2.0f * k)) < 1e-6f && m.o[1][3] == 1.0f,
+                  26, "VS: a normal turned edge-on to the light gets the ambient term only, w = 1");
+        }
+        memset(&m, 0, sizeof m);
+        m.cb = cb;
+        m.v[1][0] = 0; m.v[1][1] = -1; m.v[1][2] = 0; /* turns into (1, 0, 0): n.l = 0.6 */
+        ran = g_vs_words > 0 && vm_run(&m, g_vs_code, g_vs_words);
+        if (ran) {
+            float k = 0.25f + 0.75f * 0.6f;
+            check(fabsf(m.o[1][0] - 0.8f * k) < 1e-6f && fabsf(m.o[1][1] - 0.4f * k) < 1e-6f &&
+                      m.o[1][2] == 1.0f,
+                  26, "VS: the normal rows turn the normal; diffuse adds; saturate clips at 1");
+        } else {
+            check(0, 26, "our vertex shader runs to ret (second vertex)");
+        }
+        memset(&m, 0, sizeof m);
+        m.cb = cb;
+        m.v[1][2] = -1; /* (0, 0, -1): n.l < 0, clamped to 0 */
+        ran = g_vs_words > 0 && vm_run(&m, g_vs_code, g_vs_words);
+        check(ran && fabsf(m.o[1][0] - 0.8f * 0.25f) < 1e-6f, 26, "VS: a normal facing away gets the ambient term only");
+        memset(&m, 0, sizeof m);
+        m.cb = cb;
+        m.v[1][0] = 0.1f; m.v[1][1] = 0.2f; m.v[1][2] = 0.3f; m.v[1][3] = 0.4f;
+        ran = g_ps_words > 0 && vm_run(&m, g_ps_code, g_ps_words);
+        check(ran && m.o[0][0] == 0.1f && m.o[0][1] == 0.2f && m.o[0][2] == 0.3f && m.o[0][3] == 0.4f, 26,
+              "PS: the colour passes through");
+        /* the declared interpolation of COLOR is constant (flat shading) */
+        const uint32_t flat[] = {0x03000862u, 0x001010f2u, 1};
+        uint32_t size;
+        const uint8_t *code = chunk(g_ps, g_ps_n, "SHEX", &size);
+        check(code != NULL && has_words(code, size, flat, 3), 26, "PS: dcl_input_ps constant v1.xyzw");
+    }
+
+    /* row 27: a container refused on the machine ends 50 and names the shader */
+    {
+        static const char *const calls[3] = {"CreateVertexShader", "CreatePixelShader", "CreateInputLayout"};
+        static const char *const names[3] = {"vertex shader", "pixel shader", "vertex shader"};
+        uint8_t hash[16];
+        char msg[GEARS_MESSAGE_MAX + 8];
+        memset(hash, 0xa5, sizeof hash);
+        for (int c = 0; c < 3; c++) {
+            struct gears_result r;
+            char what[96];
+            gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+            gears_shader_rejected(&r, c, 0x80070057u /* E_INVALIDARG: the stand-in refusal */, 0, 1, hash, msg,
+                                  sizeof msg);
+            snprintf(what, sizeof what, "%s refused on a live device: 50, shader-rejected, named", calls[c]);
+            check(r.outcome == OTEST_SETUP_ERROR && r.phase == GEARS_PHASE_RESOURCES &&
+                      streq(r.cause, "shader-rejected") && streq(r.call, calls[c]) && r.have_hr &&
+                      r.hr == 0x80070057u && r.have_removed && r.removed == 0 && r.message == msg &&
+                      strstr(msg, names[c]) != NULL && strstr(msg, "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5") != NULL,
+                  27, what);
+            gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+            gears_shader_rejected(&r, c, 0x887A0005u, 0x887A0005u, 1, hash, msg, sizeof msg);
+            snprintf(what, sizeof what, "%s with the device removed: 22 (before any Flush)", calls[c]);
+            check(r.outcome == OTEST_DEVICE_LOST_BEFORE_SUBMIT && streq(r.cause, "shader-rejected") &&
+                      streq(r.call, calls[c]),
+                  27, what);
+        }
+        {
+            struct gears_result r;
+            gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+            gears_shader_rejected(&r, GEARS_CALL_PS, 0, 0, 0, hash, msg, sizeof msg);
+            check(r.outcome == OTEST_SETUP_ERROR && streq(r.call, "CreatePixelShader") &&
+                      strstr(msg, "no object") != NULL,
+                  27, "S_OK without an object is a refusal too");
+            char tiny[8];
+            gears_shader_rejected(&r, GEARS_CALL_VS, 0x80070057u, 0, 1, hash, tiny, sizeof tiny);
+            check(memchr(tiny, '\0', sizeof tiny) != NULL, 27, "the message is cut to its buffer");
+        }
+        {
+            struct gears_verdict v;
+            memset(&v, 0, sizeof v);
+            v.count[GC_BG] = GEARS_PIXELS;
+            v.fails = (1u << GJ_HUB_A) | (1u << GJ_COVER_A);
+            check(streq(gears_judge_cause(&v), "nothing-drawn"), 27, "a frame of only the clear colour: nothing-drawn");
+            v.count[GC_BG] = GEARS_PIXELS - 5;
+            v.count[GC_B] = 5;
+            check(streq(gears_judge_cause(&v), "checks-failed"), 27, "a frame with any gear pixel: checks-failed");
+            v.count[GC_B] = 0;
+            v.count[GC_STRAY] = 5;
+            check(streq(gears_judge_cause(&v), "nothing-drawn"), 27, "stray pixels are not a gear: nothing-drawn");
+        }
+    }
 }
 
 /* ------------------------------------------------------------ main */
@@ -278,12 +820,11 @@ row31_math(void)
 int
 main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
     rows2_18_args();
-    row42_phases();
+    row43_phases();
     row18_window_refusal();
-    row31_math();
+    row32_math();
+    rows22_27_shaders(argc > 1 ? argv[1] : NULL);
     printf("gears core: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

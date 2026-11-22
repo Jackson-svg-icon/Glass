@@ -129,7 +129,7 @@ shows it.
     d3d11.dll (and user32.dll in mode 2 only) by full System32 path with
     LOAD_LIBRARY_SEARCH_SYSTEM32, each module's path checked; before any load
     none of the chain's DLLs may already be in the process. No
-    d3dcompiler_47.dll: the shaders are embedded (rows 22-26). The DLL search
+    d3dcompiler_47.dll: the shaders are embedded (rows 22-27). The DLL search
     order is not changed. Check: source.
 13. A variable left in the environment changes the chain. Guard: the
     off-screen test's refusal, by its own functions (otest_env_entry_refused,
@@ -144,9 +144,10 @@ shows it.
 14. The DLL's gate does not admit this program. Today AuroraD3D11Triton.dll
     admits a process only as dwm.exe (AgxwFirstDrawUmd) or by the image name
     AGXW_AGREE_TEST_IMAGE, "aurora-offscreen-test.exe" (AgxwFirstDrawTest).
-    This program's name is "aurora-gears-test.exe"; until the agreement names
-    it, D3D11CreateDevice fails and the run is `no-device
-    cause=create-failed`. Guard: the program checks its own image name
+    This program's name is "aurora-gears-test.exe", the constant
+    AGXW_AGREE_GEARS_IMAGE that section 5 is to add (admitted by the same
+    AgxwFirstDrawTest value); until the agreement names it, D3D11CreateDevice
+    fails and the run ends 10, `no-device cause=create-failed`. Guard: the program checks its own image name
     (`setup-error cause=image-name` under any other name), so a renamed copy
     cannot slip through the test gate by accident; the README states the gate
     dependency. Check: host (name rule, shared function); machine.
@@ -237,29 +238,44 @@ the HLSL they implement written beside them.
     RDEF, STAT); on the machine that is `setup-error` at CreateVertexShader or
     CreatePixelShader with its HRESULT. Check: host; machine.
 
+27. A container the translator accepts at the desk check but rejects on the
+    machine (Microsoft's runtime, our DLL, DXVK or Mesa refuses what the desk
+    could not judge). Guard: a refusal at creation ends with 50 (or 22 when
+    the device is lost), never a crash: `cause=shader-rejected`, `call=` the
+    call that refused (CreateVertexShader, CreatePixelShader or
+    CreateInputLayout, the last being the vertex shader's signature), its
+    HRESULT, and a message naming the shader and its container hash; a call
+    that succeeds without returning an object is a refusal too. A refusal
+    later, when the pipeline is first built (DXVK and Mesa compile at the
+    first draw), shows as a frame with no gear at all: the result's cause is
+    then `nothing-drawn` (30). Check: host (a stand-in refusal, E_INVALIDARG on
+    a live device, gives 50 with the shader named for each of the three calls;
+    the same with the device removed gives 22; a frame of only the clear colour
+    gives `nothing-drawn`); source (the three calls go to that helper).
+
 ### D. The scene
 
-27. Meshing gears interpenetrate (wrong centre distance, wrong phase, a tooth
+28. Meshing gears interpenetrate (wrong centre distance, wrong phase, a tooth
     profile that interferes). Guard: involute teeth (20 degree pressure
     angle, 18 or more teeth, backlash), centre distance = sum of pitch radii,
     each driven gear's phase set so a gap meets the driver's tooth on the line
     of centres. Check: host (no pixel centre inside two gears of one depth
     band, at every frame of a pitch).
-28. One tooth pitch does not map the frame onto itself. Guard: the driver
+29. One tooth pitch does not map the frame onto itself. Guard: the driver
     (gear B, 18 teeth) turns pitch/8 per frame; A (30) and C (24) turn by
     18/30 and 18/24 of that the other way, so after 8 frames every gear has
     turned exactly one of its own pitches. Check: host (angles at k+8 equal
     angles at k plus one pitch; the analytic image at k+8 equals the one at
     k).
-29. The fixed points are not what the checks assume. Guard: the hubs (5x5
+30. The fixed points are not what the checks assume. Guard: the hubs (5x5
     pixels at each centre) lie inside their own gear's root circle and inside
     no gear in front; the depth points lie inside both A's and C's root
     circles (C is in front of A); the background points lie at least 3 pixels
     outside every tip circle; at every frame. Check: host.
-30. The mesh is wrong (winding, normals, holes, degenerate faces). Guard: front
+31. The mesh is wrong (winding, normals, holes, degenerate faces). Guard: front
     fan normal (0,0,1), back fan (0,0,-1), walls outward and unit; the fan's
     area equals the outline's; vertex counts fit the buffer. Check: host.
-31. The judge's numbers differ between the Mac and the J813. Guard: the core
+32. The judge's numbers differ between the Mac and the J813. Guard: the core
     uses its own sin, cos, atan2 and sqrt (no math.h, no CRT math), so the
     host test and the exe compute the same values. Check: host (against libm
     within 1e-12); source (gears_core.c includes no math.h).
@@ -272,42 +288,42 @@ orthographic projection, so walls are edge-on and backs are hidden). Every
 pixel is classed by the nearest of the four within 3 per channel (alpha
 included), else `stray`.
 
-32. A correct frame fails (a false alarm on the machine). Guard: tolerances
+33. A correct frame fails (a false alarm on the machine). Guard: tolerances
     from geometry, not from a reference machine: coverage allows an eighth of
     the gear's outline length in pixels plus 16; period equality allows one
     pixel per 32 of total outline plus 16; the ring phase allows 3 percent of
     a pitch. Check: host (frames made by rasterizing the interpreted bytecode
     pass at every frame of a run, each tolerance at least twice the largest
     deviation seen).
-33. A wrong background passes. Guard: background points must be the clear
+34. A wrong background passes. Guard: background points must be the clear
     colour. Check: host (red: another clear colour; R and B swapped).
-34. A missing gear passes. Guard: each gear's coverage count against the count
+35. A missing gear passes. Guard: each gear's coverage count against the count
     of pixel centres inside its exact outline at that frame (in front of
     others); each hub block must be the gear's lit colour. Check: host (red:
     each gear left out in turn).
-35. A wrong depth order passes. Guard: the depth points (inside both A and C)
+36. A wrong depth order passes. Guard: the depth points (inside both A and C)
     must be C's colour; gears are drawn B, C, A and each gear's back face
     after its front, so a missing or wrong depth test puts A or a back face on
     top. Check: host (red: depth test off).
-36. A frozen rotation passes. Guard: the ring phase: on a circle half way up
+37. A frozen rotation passes. Guard: the ring phase: on a circle half way up
     each gear's teeth, 1440 samples (whole tooth periods only, none near
     another gear), the first harmonic at the gear's tooth count gives the
     gear's measured angle against the analytic one at the same samples; plus
     consecutive frames must differ by at least a floor (a quarter of the
     smallest change the desk renderer shows). Check: host (red: every frame at
     frame 0's angles; a read-back one frame late).
-37. A wrong rotation passes. Guard: the ring phase per gear, every frame (a
+38. A wrong rotation passes. Guard: the ring phase per gear, every frame (a
     wrong direction or ratio grows past 3 percent of a pitch within three
     frames); frame k and frame k+8 equal within the period tolerance. Check:
     host (red: gear A turning the wrong way; gear C at the wrong ratio; a
     frame with garbage that only the period check sees).
-38. Wrong lighting or colour passes. Guard: hub blocks against the lit colour
+39. Wrong lighting or colour passes. Guard: hub blocks against the lit colour
     computed by the core. Check: host (red: the light term changed).
-39. Stray pixels pass. Guard: at most 16 pixels match none of the four
+40. Stray pixels pass. Guard: at most 16 pixels match none of the four
     colours. Check: host (red: noise in a gap).
-40. Wrong scale or position passes. Guard: coverage, hubs, background points.
+41. Wrong scale or position passes. Guard: coverage, hubs, background points.
     Check: host (red: the scene 3 percent larger; shifted 3 pixels).
-41. A padded row pitch is misread, or a mapping cannot hold the frame. Guard:
+42. A padded row pitch is misread, or a mapping cannot hold the frame. Guard:
     the judge reads rows at the mapping's RowPitch; no data or a pitch below
     1024 or above 65536 is `readback-differs` (`cause=no-data`,
     `cause=row-pitch`) with no read. Check: host.
@@ -323,37 +339,37 @@ judged); anything in mode 2.
 
 ### F. The result folder
 
-42. The first line, code or word is not the table's. Guard: the shared
+43. The first line, code or word is not the table's. Guard: the shared
     otest_outcome_word/otest_outcome_code; the core's phase names. Check: host
     (every outcome; the first line's exact form).
-43. Lines out of their fixed order, or missing. Check: host (a full result's
+44. Lines out of their fixed order, or missing. Check: host (a full result's
     key order: cause, refused-env-count/refused-env, call/hr, removed, luid,
     dll, session, run, shaders, frame lines, period, first-fail, image lines,
     exception, wait-ms, timeout-ms/elapsed-ms, marker, message).
-44. A driver string damages the text. Guard: control characters become `?`;
+45. A driver string damages the text. Guard: control characters become `?`;
     the message cut at 240 bytes and the DLL path at 1024 (the off-screen
     test's rule). Check: host.
-45. The text does not fit. Guard: the buffer holds 1000 frame lines at their
+46. The text does not fit. Guard: the buffer holds 1000 frame lines at their
     largest with room to spare; when it still does not fit the frame lines
     are dropped and `frames-cut=` says so; the formatter never writes past its
     buffer. Check: host.
-46. A frame line is wrong. Guard: frame index, CRC-32 of the tightly packed
+47. A frame line is wrong. Guard: frame index, CRC-32 of the tightly packed
     RGBA rows, microseconds from the frame's draw to its successful Map, the
     class counts, the three ring errors in thousandths of a pitch, the failed
     checks by name. Check: host (CRC-32 check value; line form).
-47. The image is wrong or half-written. Guard: 24-bit BMP, bottom-up, BGR,
+48. The image is wrong or half-written. Guard: 24-bit BMP, bottom-up, BGR,
     rows padded to 4 bytes, encoded by the core; written to `<name>.tmp` and
     renamed into place; the result names an image only after its rename
     succeeded; no frame read, no image. Check: host (headers, size, pixel
     order); source (the image line is set after the MoveFileExW).
-48. The timeout or crash writer reads a frame record being written. Guard:
+49. The timeout or crash writer reads a frame record being written. Guard:
     records are complete before an atomic count publishes them; writers read
     only below the count. Check: source.
 
 ### G. Only the machine
 
-49. The DLL's gate admits the program (row 14) and the first run passes.
+50. The DLL's gate admits the program (row 14) and the first run passes.
     Expected only after boot 2's off-screen frame passes and the agreement
     names this image. Check: machine.
-50. Mode 2 in a window on the desktop composed by dwm. Check: machine, started
+51. Mode 2 in a window on the desktop composed by dwm. Check: machine, started
     by the user's own double-click.
