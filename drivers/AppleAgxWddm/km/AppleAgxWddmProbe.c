@@ -1003,6 +1003,8 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedChangeDrop", PagingWalkedChangeKind[2]);
         AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedChangeCopy", PagingWalkedChangeKind[3]);
         AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedMarkRefusals", PagingWalkedMarkRefusals);
+        /* Boot 2 (M4): names of reclaimed twins written invalid. */
+        AGXW_EVIDENCE_DWORD(L"AgxwP8ReclaimNamesInvalidated", PagingReclaimNamesInvalidated);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPastAllocation", PagingVirtualPastAllocation);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPhaseMismatch", PagingVirtualPhaseMismatch);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtOverlapZeroMarked", PagingVirtualOverlapZeroMarked);
@@ -1179,6 +1181,10 @@ VOID AgxwWriteVaInterlockDiagnostics(
         (ULONG)(InterlockedCompareExchange(&Adapter->PagingFailureLatched, 0, 0) != 0
                     ? InterlockedCompareExchange(&Adapter->PagingFailureLatchedDetail, 0, 0)
                     : InterlockedCompareExchange(&Adapter->PagingFailureDetail, 0, 0)));
+    /* Boot 2 (item 20): the process the latched record's drop or one exit
+     * marked (0 and 0xffffffff for no process). */
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureProcessId", PagingFailureLatchedProcessId);
+    AGXW_VA_DIAG_DWORD(L"AgxwPagingFailureProcessFlags", PagingFailureLatchedProcessFlags);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFlags", PagingUpdateFlags);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateLevel", PagingUpdateLevel);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateStartIndex", PagingUpdateStartIndex);

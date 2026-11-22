@@ -41,3 +41,33 @@ Words: a process is walked once any VM of it had an accepted G17 submit (AgxwG17
 - MA1 (case A). After a change of a walked process's valid entry, its next submit may start with the old translation still cached (VA reuse: a new allocation at the same GPU address). Wanted: the process is marked (rule A detail 39, its submits refused), counted by kind (PagingWalkedChangeKind: revoke, update, drop, copy) and journalled; its walked slot is retired by the fence worker. Cases b2_m3_update_walked_marks, b2_m3_revoke_walked_counts.
 - MA2. Over-reach: a change in a process never walked marks nothing for M3 (the revoke's own mark stays). Case b2_m3_update_not_walked_no_mark.
 - MA3. The measurement: every submit refused while the M3 mark stands is counted (PagingWalkedMarkRefusals, at the submit's mark check). Case b2_m3_refusal_counted.
+
+## 3. M4: a twin is never freed or reused while any live twin still names it
+
+Verbatim, the coordinator: "a twin is never freed or reused while any live twin still names it." The independent review's M4: AgxwPageTableTransactionPreflightOwnerLocked reclaims an unbound, non-root twin of another process when its owner has no device and no VM reference, and the commit frees it and zeroes the record, which the next twin may take. Nothing looks at the twins that name it.
+
+- M4a. A's directory twin names A's leaf twin (a table pointer: its hardware address, TYPE, VALID). A drops its devices but keeps its process object; VidMm recycles the leaf's page for B, whose InitialUpdate reclaims A's leaf twin. A's directory still names the record, which B's new twin then takes: if A opens a device again, its GPU walks root, directory, then B's table. Wanted: before the reclaimed twin is freed, every valid entry of every live twin that names its frame is written invalid; A is marked (its hierarchy has a hole VidMm does not know about, rule B detail 40), the invalidation counted (PagingReclaimNamesInvalidated) and ended with the invalidate. B's update succeeds as before. Case b2_m4_reclaim_named_by_directory.
+- M4b. The paging process names page-table twins as data (the initial-table leaf substitutes the child twin's hardware address). A system leaf naming the reclaimed twin would let a VIRTUAL op or COPY reach the record B now owns. Wanted: written invalid as in M4a (no process to mark). Case b2_m4_reclaim_named_by_paging_leaf.
+- M4c. Over-reach: a reclaim of a twin nothing names changes no other twin and marks nobody. Case b2_m4_reclaim_unnamed_changes_nothing.
+- M4d. The scan costs a pass over the live twins per reclaimed twin; the frame summary (LeafFrameBloom, kept for every level by the UPDATE commit) skips twins that cannot name it. A twin whose summary is not valid is scanned.
+
+## 4. M1: past its bound the GPU is taken off only after the bound has really elapsed
+
+Verbatim, the coordinator: "past its bound the GPU is taken off only after the bound has really elapsed" ("it does not damage, but a GPU taken off with no wait would end the boot for nothing"). The independent review's M1: on detail 185 (the old binding's allocation still has submission references), BuildPagingBuffer releases DeviceLock, acquires the shadow gate, re-runs the UPDATE and, on 185 again, takes the GPU off at once. On J813 nothing but BuildPagingBuffer holds the gate, and 185 is raised for any submission reference, reads included, so the gate is free and the wait is zero.
+
+- M1a. The writer's work completes a few polls later, but the GPU is already off. Wanted: after the gate, the UPDATE is re-run after each 10 ms wait outside DeviceLock until 185 clears, then applies with the GPU on. Case b2_m1_writer_clears_after_gate.
+- M1b. The writer never clears. Wanted: the GPU off only once the bound (11 s, the firmware's job timeout, from the first 185) has elapsed, then the UPDATE through its normal path. Case b2_m1_writer_holds_past_bound.
+- M1c. The gate held past its own bound (IO_TIMEOUT): that bound has elapsed; the off as before (c12_update_gate_past_bound_gpu_off unchanged).
+- M1d. A wait releases DeviceLock: a walked process's work may start meanwhile. The M3 walked check is made again after each wait.
+
+## 5. Item 21: detail 197's two meanings
+
+Two defines share 197: AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED (Paging.c:48, set only by AgxwPagingGpuOffLocked with STATUS_INVALID_DEVICE_STATE, counting PagingGpuOffFailures) and AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT (core/agxw_paging.h:6, set by Memory.c's leaf transaction with STATUS_NOT_SUPPORTED for a shared surface whose group is not one contiguous 16 KiB frame). Boot 178's record (operation 11, 0xC00000BB, detail 197, failure count 0, dropped updates 2) is the second: its status is NOT_SUPPORTED, PagingGpuOffFailures was 0, and a drop latched it (the analyst's BOOT178-ANALYSIS.md point 1, cross-checked: the only 197 site returning 0xC00000BB is Memory.c:4058-4067).
+
+- D197a. A record or counter reading 197 cannot say which happened. Wanted: distinct numbers. Case b2_197_distinct.
+- D197b. The UPDATE one exit treats every 197 as GPU_OFF_UNCONFIRMED (the stop it must keep), although its own class table files SHARED_REQUIRES_DIRECT as a leaf refusal. A shared-surface refusal that the drop cannot take (the paging process, hProcess NULL) skips the exit, reaches AgxwPagingFailClosed and ALLOCATION_BUSY, a 0x10E. Wanted: it takes the one exit (success, written invalid, counted as a leaf refusal) and never reaches the stop. Case b2_197_shared_system_one_exit.
+- D197c (item 20). The latched record of a drop does not say which process it marked: the mark lives only in the process object, the journal entry carries no process id. Wanted: the owner pid (AgxwProcessOwnerPidLocked's value) and the process's create flags saved with the latched shape, and written beside the latched record (AgxwPagingFailureProcessId, AgxwPagingFailureProcessFlags; 0 and 0xffffffff for no process). Case b2_197_latched_drop_names_process.
+
+## 6. K5 (the delta reader at 118ba1ad): the implied UNMAP names the entry's allocation
+
+- K5. The MAP's implied UNMAP of an entry MAPped with an open-allocation handle names the recorded open handle, whose value no live allocation has, so every such UNMAP counts in PagingUnmapHandleMismatches (expected 0). Wanted: the implied UNMAP names the allocation the entry resolved to at MAP (ResolvedAllocation), so it is not counted. Case b2_k5_implied_unmap_open_handle_not_mismatch.

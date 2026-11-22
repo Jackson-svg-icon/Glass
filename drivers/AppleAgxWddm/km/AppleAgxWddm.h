@@ -4182,6 +4182,14 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG PagingWalkedWaitLongestMs;
     volatile LONG PagingWalkedWaitOffs;
     volatile LONG PagingChangeFlushes;
+    /* Boot 2 (M4), appended: entries of live twins naming a twin reclaimed
+     * for another process, written invalid before it was freed. */
+    volatile LONG PagingReclaimNamesInvalidated;
+    /* Boot 2 (item 20), appended: the latched paging record's process, set
+     * with the latched shape by the drop and the UPDATE one exit: its owner
+     * pid and create flags (0 and 0xffffffff for no process). */
+    volatile LONG PagingFailureLatchedProcessId;
+    volatile LONG PagingFailureLatchedProcessFlags;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4571,8 +4579,11 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bd98 still with boot 2's F1 out-of-order count (appended: the LONG
  *    takes the tail padding at 0x5bd94);
  * -> 0x5bdc0 for boot 2's M3 counters (ten LONGs appended after it, from
- *    0x5bd98; merge 8). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdc0u,
+ *    0x5bd98; merge 8);
+ * -> 0x5bdd0 for boot 2's M4 counter at 0x5bdc0 and the latched record
+ *    process's two LONGs at 0x5bdc4 (merge 9: the tail at 0x5bdcc padded
+ *    to 8). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdd0u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5998,6 +6009,9 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 #define AGXW_RULE_B_DETAIL_TABLE_ENTRY 25u  /* a directory entry written invalid */
 #define AGXW_RULE_B_DETAIL_ROOT_NO_TWIN 26u /* a root with no twin to be had */
 #define AGXW_RULE_B_OPERATION_SET_ROOT 63u  /* not a DXGK_OPERATION: SetRootPageTable */
+/* Boot 2 (M4): a twin of this process named a twin reclaimed for another
+ * process; the entry was written invalid before the record was freed. */
+#define AGXW_RULE_B_DETAIL_RECLAIM_NAMED 40u
 /* Rule A: a leaf naming an unmapped aperture page was revoked (ruling 1). */
 #define AGXW_RULE_A_DETAIL_REVOKED 27u
 /* A13: a twin built from VidMm's page got some of its entries invalid. */

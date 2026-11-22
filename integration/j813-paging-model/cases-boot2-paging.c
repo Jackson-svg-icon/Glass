@@ -526,6 +526,184 @@ static void b2_m3_case_a(void)
     }
 }
 
+/* ---- 3. M4: a twin is never freed or reused while a live twin names it ---- */
+
+/* A (no device) with a leaf twin on U_P4_PA and a directory twin naming it;
+ * then B's InitialUpdate of U_P4_PA (VidMm recycled the page for B), which
+ * reclaims A's leaf twin. Returns B's new twin. */
+static PAGXW_PAGE_TABLE_SHADOW b2_m4_reclaim(PAGXW_PAGE_TABLE_SHADOW *leaf, PAGXW_PAGE_TABLE_SHADOW *dir,
+                                            PAGXW_PAGE_TABLE_SHADOW *sys, int name_dir, int name_sys,
+                                            NTSTATUS *s)
+{
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    two_processes();
+    procA.DeviceReferences = 0u;
+    *leaf = make_twin(U_P4_PA, &procA, 0);
+    *dir = make_twin(U_P5_PA, &procA, 0);
+    *sys = make_twin(U_P6_PA, NULL, 0);
+    if (*leaf != NULL && *dir != NULL && name_dir) {
+        twin_set(*dir, 7, (uint64_t)(*leaf)->HardwarePhysicalAddress.QuadPart | 0x3u);
+        (*dir)->LeafSummaryValid = FALSE;              /* written past the commit: every scan reads it */
+    }
+    if (*leaf != NULL && *sys != NULL && name_sys) {
+        twin_set(*sys, 3, (uint64_t)(*leaf)->HardwarePhysicalAddress.QuadPart | UINT64_C(0xc0000000000c8b));
+        (*sys)->LeafSummaryValid = FALSE;
+    }
+    memset(u_page4, 0x5a, sizeof(u_page4));
+    model_add_cpu_page(u_page4, U_P4_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    *s = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, u_page4, 0);
+    return twin_of(U_P4_PA, &proc);
+}
+
+static void b2_m4_cases(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW leaf, dir, sys, bt;
+    NTSTATUS s;
+    ULONG d = 0;
+    LONG marks;
+
+    begin("B", "b2_m4_reclaim_named_by_directory");
+    bt = b2_m4_reclaim(&leaf, &dir, &sys, 1, 0, &s);
+    marks = process_marks_of(&procA, &d);
+    CHECK(s == 0 && bt != NULL && dir != NULL && twin_get(dir, 7) == 0u && marks == 1 && d == 40u &&
+              A.PagingReclaimNamesInvalidated == 1 && model.g17_flush_notes >= 1u,
+          "a reclaimed twin is freed only after A's directory no longer names it: the entry written invalid, A "
+          "marked, counted and invalidated; B's update succeeds (0x%08x, entry 0x%llx, marks %ld detail %lu, "
+          "invalidated %ld, flushes %u)", s, dir ? (unsigned long long)twin_get(dir, 7) : 0ull, (long)marks,
+          (unsigned long)d, (long)A.PagingReclaimNamesInvalidated, model.g17_flush_notes);
+
+    begin("B", "b2_m4_reclaim_named_by_paging_leaf");
+    bt = b2_m4_reclaim(&leaf, &dir, &sys, 0, 1, &s);
+    CHECK(s == 0 && bt != NULL && sys != NULL && twin_get(sys, 3) == 0u && A.PagingReclaimNamesInvalidated == 1,
+          "the paging process's leaf naming the reclaimed twin is written invalid before the record is freed "
+          "(0x%08x, entry 0x%llx, invalidated %ld)", s, sys ? (unsigned long long)twin_get(sys, 3) : 0ull,
+          (long)A.PagingReclaimNamesInvalidated);
+
+    begin("B", "b2_m4_reclaim_unnamed_changes_nothing");
+    bt = b2_m4_reclaim(&leaf, &dir, &sys, 0, 0, &s);
+    marks = process_marks_of(&procA, &d);
+    CHECK(s == 0 && bt != NULL && marks == 0 && A.PagingReclaimNamesInvalidated == 0,
+          "a reclaim of a twin nothing names marks nobody (0x%08x, marks %ld, invalidated %ld)", s, (long)marks,
+          (long)A.PagingReclaimNamesInvalidated);
+}
+
+/* ---- 4. M1: past its bound the GPU off only after the bound elapsed ---- */
+
+static void b2_m1_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4], su;
+
+    begin("C", "b2_m1_writer_clears_after_gate");
+    b2_world();
+    model_add_allocation(x);
+    model_add_allocation(y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[2], &s[3]);
+    model.shadow_writer = TRUE;
+    model.gate_keeps_writer = TRUE;                   /* a read reference: the gate is free */
+    model.writer_clear_after = 5u;
+    u_ptes_aperture(20100);
+    su = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && su == 0 && t != NULL && leaf_names(twin_get(t, 0), (uintptr_t)y, 0) &&
+              model.gpu_off_calls == 0u && A.G17GpuOff == 0 && model.delays >= 5u && model.delay_with_lock == 0u,
+          "a writer that clears after the gate is waited for, outside DeviceLock, and the UPDATE applies with the "
+          "GPU on (0x%08x, offs %u, waits %u, with lock %u)", su, model.gpu_off_calls, model.delays,
+          model.delay_with_lock);
+
+    begin("C", "b2_m1_writer_holds_past_bound");
+    b2_world();
+    model_add_allocation(x);
+    model_add_allocation(y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[2], &s[3]);
+    model.shadow_writer = TRUE;
+    model.gate_keeps_writer = TRUE;
+    u_ptes_aperture(20100);
+    su = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && su == 0 && t != NULL && leaf_names(twin_get(t, 0), (uintptr_t)y, 0) &&
+              model.gpu_off_calls == 1u && A.G17GpuOff == 1 &&
+              model.gpu_off_time >= (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u && model.delay_with_lock == 0u,
+          "a writer that never clears takes the GPU off only once the bound has elapsed, then the UPDATE applies "
+          "(0x%08x, offs %u, the off at %llu ms)", su, model.gpu_off_calls,
+          (unsigned long long)(model.gpu_off_time / 10000u));
+}
+
+/* ---- 5. Item 21: detail 197's two meanings ---- */
+
+static void b2_197_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    NTSTATUS s[2];
+
+    begin("C", "b2_197_distinct");
+    CHECK(AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED != AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT,
+          "the GPU off not confirmed and the shared surface's refusal have distinct details (%u, %u)",
+          (unsigned)AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED, (unsigned)AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT);
+
+    begin("C", "b2_197_shared_system_one_exit");
+    model_add_allocation(x);
+    memset(u_page5, 0, sizeof(u_page5));
+    model_add_cpu_page(u_page5, U_P5_PA);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    model.leaf_shared_refusal = TRUE;
+    u_ptes_aperture(20000);
+    s[1] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, x, NULL, u_page5, 0);
+    CHECK(all_success(s, 2) && A.PagingFailureCount == 0 &&
+              A.PagingNotEstablished[AGXW_NOT_ESTABLISHED_CLASS_LEAF] == 1 && model.gpu_off_calls == 0u,
+          "a shared-surface refusal the drop cannot take (the paging process) takes the one exit as a leaf "
+          "refusal, never the stop (0x%08x, failures %ld, leaf class %ld, offs %u)", s[1],
+          (long)A.PagingFailureCount, (long)A.PagingNotEstablished[AGXW_NOT_ESTABLISHED_CLASS_LEAF],
+          model.gpu_off_calls);
+}
+
+/* D197c (item 20): the latched drop names the process it marked. */
+static void b2_197_latched_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4];
+
+    begin("C", "b2_197_latched_drop_names_process");
+    t = b2_leaf_x(x, s);
+    proc.OwnerProcessId = (HANDLE)(uintptr_t)0x1234u;
+    proc.Flags = 0x2u;                                 /* a GDI process: guarded, markable */
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);   /* dropped */
+    CHECK(all_success(s, 4) && t != NULL && A.PagingFailureLatched == 1 && A.PagingDroppedUpdates >= 1 &&
+              A.PagingFailureLatchedProcessId == 0x1234 && A.PagingFailureLatchedProcessFlags == 0x2,
+          "the first drop's latched record names the process it marked: its owner pid and create flags (latched "
+          "%ld, pid 0x%lx, flags 0x%lx)", (long)A.PagingFailureLatched, (unsigned long)A.PagingFailureLatchedProcessId,
+          (unsigned long)A.PagingFailureLatchedProcessFlags);
+}
+
+/* ---- 6. K5: the implied UNMAP names the entry's resolved allocation ---- */
+
+static void b2_k5_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, z = (HANDLE)0x1311, o = (HANDLE)0x1312, w = (HANDLE)0x1308;
+    NTSTATUS s[2];
+    int ok;
+
+    begin("C", "b2_k5_implied_unmap_open_handle_not_mismatch");
+    ok = v_tables(x, y);
+    model_add_allocation(z);
+    p8_open(o, z);
+    s[0] = vidmm_map(&dev, o, 20400, 4, 0, NULL);
+    p8_destroy_deferred(z);
+    model_add_allocation(w);
+    s[1] = vidmm_map(&dev, w, 20402, 4, 0, NULL);
+    CHECK(ok && all_success(s, 2) && A.PagingMapDestroyPendingUnmapped == 1 && A.PagingUnmapHandleMismatches == 0,
+          "the implied UNMAP of an open-handle entry names the allocation it resolved to and is no handle "
+          "mismatch (tables %d, 0x%08x 0x%08x, pending unmapped %ld, mismatches %ld)", ok, s[0], s[1],
+          (long)A.PagingMapDestroyPendingUnmapped, (long)A.PagingUnmapHandleMismatches);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -539,4 +717,9 @@ static void cases_boot2_paging(void)
     b2_m3_copy_over_valid_flushes();
     b2_m3_case_b();
     b2_m3_case_a();
+    b2_m4_cases();
+    b2_m1_cases();
+    b2_197_cases();
+    b2_197_latched_cases();
+    b2_k5_cases();
 }

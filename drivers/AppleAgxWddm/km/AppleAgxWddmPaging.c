@@ -44,8 +44,13 @@ C_ASSERT(sizeof(struct agxw_paging_dma_token) == AGXW_PAGING_DMA_TOKEN_SIZE);
  * Keep the VA-interlock triage census on that same span. */
 #define AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE 185u
 /* Part 4: a request past a class A bound whose GPU off was not confirmed
- * (nothing applied; the request fails). */
-#define AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED 197u
+ * (nothing applied; the request fails). Boot 2 (item 21): 198, no longer
+ * 197, which core/agxw_paging.h gives AGXW_PAGING_DETAIL_SHARED_REQUIRES_DIRECT
+ * (a shared surface's leaf refusal, NOT_SUPPORTED): the one exit kept every
+ * 197 as this stop, so a shared refusal it should take reached
+ * AgxwPagingFailClosed. Boot 178's record (197, 0xC00000BB) is the shared
+ * surface's. */
+#define AGXW_PAGING_DETAIL_GPU_OFF_UNCONFIRMED 198u
 #define AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS \
     (AGXW_PAGING_MAX_STAGED_ENTRIES + 1u)
 
@@ -1454,6 +1459,11 @@ static VOID AgxwApertureFramesMarkLocked(
 
 static HANDLE AgxwMappingLiveOwnerLocked(PAGXW_ADAPTER Adapter, const AGXW_APERTURE_MAPPING *Mapping);
 static VOID AgxwPagingWalkedChangeLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind);
+static VOID AgxwPagingChangeEndLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind, ULONG Changed, UINT Operation,
+    UINT Level, uint64_t Va);
+static uint64_t AgxwUatEntryFrame(uint64_t Entry);
+static uint64_t AgxwFrameBloomBit(uint64_t Frame);
 
 /* Which of the sorted, unique frames Frames[0, Count) one live owner maps
  * now, whole and in order: part k of a frame (its 4 KiB page with PFN & 3 ==
@@ -2121,6 +2131,71 @@ static VOID AgxwPageTableRebuildNoteLocked(
         &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
 }
 
+/* Boot 2 (M4; the independent review's M4): before a reclaimed twin is freed
+ * (its record zeroed and free for the next twin of any process), every valid
+ * entry of every other live twin naming its 16 KiB frame is written invalid:
+ * its owner's directories (a table pointer) and the paging process's leaves
+ * (the initial-table leaf names a child twin as data). Each process whose
+ * twin named it is marked (rule B detail 40: its hierarchy has a hole VidMm
+ * does not know about), the entries counted (PagingReclaimNamesInvalidated),
+ * and the change ended with the invalidate (a walked owner is case A). Twins
+ * whose frame summary cannot name it are skipped. Nothing can fail.
+ * DeviceLock held. */
+static VOID AgxwReclaimedTwinUnnameLocked(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Reclaimed)
+{
+    const uint64_t frame =
+        (uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart >> NTASI_AGX_UAT_PAGE_BITS;
+    const uint64_t bloom = AgxwFrameBloomBit(frame);
+    ULONG index;
+
+    if (Reclaimed->HardwarePhysicalAddress.QuadPart <= 0 || Adapter->PageTableShadows == NULL)
+        return;
+    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+        volatile LONG64 *entries;
+        ULONG named = 0u;
+        ULONG entry;
+
+        if (!shadow->InUse || shadow == Reclaimed || shadow->HardwareCpuAddress == NULL ||
+            (shadow->LeafSummaryValid && (shadow->LeafFrameBloom & bloom) == 0u))
+            continue;
+        entries = (volatile LONG64 *)shadow->HardwareCpuAddress;
+        for (entry = 0u; entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
+            uint64_t value = (uint64_t)entries[entry];
+
+            if ((value & NTASI_AGX_UAT_PTE_VALID) == 0u || AgxwUatEntryFrame(value) != frame)
+                continue;
+            entries[entry] = 0;
+            named++;
+        }
+        if (named == 0u)
+            continue;
+        KeMemoryBarrier();
+        (VOID)InterlockedExchangeAdd(&Adapter->PagingReclaimNamesInvalidated, (LONG)named);
+        if (shadow->OwnerProcess != NULL)
+            AgxwG17RenderNoteDroppedLocked(
+                Adapter, shadow->OwnerProcess,
+                agxw_g17_ddi_drop_where(
+                    (uint32_t)DXGK_OPERATION_UPDATE_PAGE_TABLE, shadow->TableLevel, 0u,
+                    AGXW_RULE_B_DETAIL_RECLAIM_NAMED,
+                    (uint32_t)AgxwProcessNoteDroppedUpdateLocked(
+                        Adapter, shadow->OwnerProcess,
+                        (uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart,
+                        AGXW_RULE_B_DETAIL_RECLAIM_NAMED,
+                        (ULONG)DXGK_OPERATION_UPDATE_PAGE_TABLE, shadow->TableLevel, 0u)),
+                STATUS_SUCCESS,
+                agxw_g17_ddi_drop_detail((uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart,
+                                         named, 0u, 0, 0, 0),
+                InterlockedIncrement(&Adapter->PagingDroppedUpdates));
+        AgxwPagingChangeEndLocked(
+            Adapter, shadow->OwnerProcess, AGXW_WALKED_CHANGE_UPDATE, named,
+            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, shadow->TableLevel,
+            (uint64_t)Reclaimed->HardwarePhysicalAddress.QuadPart);
+        (VOID)InterlockedOr(&Adapter->PagingEvidencePending,
+                            AGXW_PAGING_EVIDENCE_DROP_COUNTER | AGXW_PAGING_EVIDENCE_PART8);
+    }
+}
+
 /* All resource work and semantic validation has completed. This routine is a
  * mechanical ownership transfer: it allocates, maps, copies and validates
  * nothing, so no prefix of the hierarchy can become live on failure. */
@@ -2144,6 +2219,8 @@ static VOID AgxwPageTableTransactionCommitLocked(
                 break;
             }
         }
+        /* Boot 2 (M4): no live twin names it once it is freed. */
+        AgxwReclaimedTwinUnnameLocked(Adapter, shadow);
         AgxwReleasePageTableShadowLocked(Adapter, shadow);
     }
     for (index = 0u; index < Transaction->ShadowCount; index++) {
@@ -4094,7 +4171,7 @@ static VOID AgxwPagingWalkedWaitNoteLocked(PAGXW_ADAPTER Adapter, ULONGLONG Star
  * the return, so the change follows it with the lock held (a submit runs
  * under DeviceLock too). Past the bound (the firmware's job timeout, 11 s)
  * the GPU is taken off, confirmed, and the change goes on; an off not
- * confirmed fails the request (detail 197, the one stop). Counted: waits,
+ * confirmed fails the request (detail 198, the one stop). Counted: waits,
  * the longest, the offs. */
 static NTSTATUS AgxwPagingWalkedIdleWaitLocked(
     PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld)
@@ -4308,7 +4385,11 @@ static NTSTATUS AgxwApertureMapUnmapDeadLocked(
             return STATUS_SUCCESS;
         RtlZeroMemory(&unmap.UnmapApertureSegment, sizeof(unmap.UnmapApertureSegment));
         unmap.UnmapApertureSegment.hDevice = dead->Device;
-        unmap.UnmapApertureSegment.hAllocation = dead->Allocation;
+        /* Boot 2 (K5): the allocation the entry resolved to at MAP (M2), not
+         * a recorded open handle no live allocation has, so the implied
+         * UNMAP is no handle mismatch. */
+        unmap.UnmapApertureSegment.hAllocation =
+            dead->ResolvedAllocation != NULL ? dead->ResolvedAllocation : dead->Allocation;
         unmap.UnmapApertureSegment.SegmentId = AGXW_SEGMENT_APERTURE;
         unmap.UnmapApertureSegment.OffsetInPages = dead->OffsetInPages;
         unmap.UnmapApertureSegment.NumberOfPages = dead->NumberOfPages;
@@ -7021,6 +7102,29 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
 /* DeviceLock held, after AgxwUpdatePageTable refused `Update` with
  * InternalStatus. Returns STATUS_SUCCESS when the update was dropped, or
  * InternalStatus when it must stay a failure. */
+/* Boot 2 (item 20): the latched record's process, so the next boot says
+ * which process a drop or the one exit marked: its owner pid (as
+ * AgxwProcessOwnerPidLocked reads it) and its create flags; 0 and
+ * 0xffffffff for no process (the paging process, or one not found).
+ * DeviceLock held. */
+static VOID AgxwPagingLatchProcessLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    PAGXW_PROCESS process;
+    LONG pid = 0;
+    LONG flags = (LONG)0xffffffffu;
+
+    for (process = Adapter->ProcessList; Process != NULL && process != NULL; process = process->Next) {
+        if ((HANDLE)process == Process && process->Magic == AGXW_PROCESS_MAGIC &&
+            process->Adapter == Adapter) {
+            pid = (LONG)(ULONG)(ULONG_PTR)process->OwnerProcessId;
+            flags = (LONG)process->Flags;
+            break;
+        }
+    }
+    (VOID)InterlockedExchange(&Adapter->PagingFailureLatchedProcessId, pid);
+    (VOID)InterlockedExchange(&Adapter->PagingFailureLatchedProcessFlags, flags);
+}
+
 static NTSTATUS AgxwUpdatePageTableDropLocked(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
@@ -7046,8 +7150,10 @@ static NTSTATUS AgxwUpdatePageTableDropLocked(
         (ULONG)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel, flags);
     adapter_count = InterlockedIncrement(&Adapter->PagingDroppedUpdates);
     if (InterlockedCompareExchange(&Adapter->PagingFailureLatched, 0, 0) == 0) {
-        /* The first-failure record: this drop's exact shape (C). */
+        /* The first-failure record: this drop's exact shape (C), and the
+         * process it marked (boot 2, item 20). */
         AgxwCaptureUpdate(Adapter, Update, TRUE);
+        AgxwPagingLatchProcessLocked(Adapter, Update->hProcess);
         (VOID)InterlockedExchange(&Adapter->PagingFailureStatus, (LONG)InternalStatus);
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureOperation, (LONG)DXGK_OPERATION_UPDATE_PAGE_TABLE);
@@ -7155,10 +7261,10 @@ static ULONG AgxwNotEstablishedClass(LONG Detail)
  * stake), and the one other reader, COPY, takes the off itself when a range
  * finds no twin after such a hole. A process that is gone (our bookkeeping
  * broken) takes the adapter dead by the confirmed-off path; an off not
- * confirmed is the one stop left (197). Kept as refusals, because the code shows them impossible or they
+ * confirmed is the one stop left (198). Kept as refusals, because the code shows them impossible or they
  * are that stop (FAILURE-MODES-178-paging.md U4): HEADER, PROCESS, FLAGS and
  * 64K_LEVEL; the level-2 root preflight (INVALID_DEVICE_STATE with no
- * detail); 197; a device not ready; the shadow-writer retry (DEVICE_BUSY).
+ * detail); 198 (the GPU off not confirmed); a device not ready; the shadow-writer retry (DEVICE_BUSY).
  * G17 only: the legacy backend keeps its refusals. DeviceLock held. */
 static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
     PAGXW_ADAPTER Adapter,
@@ -7192,6 +7298,7 @@ static NTSTATUS AgxwUpdatePageTableNotEstablishedLocked(
              (Update->hProcess == NULL || AgxwProcessHandleValid(Adapter, Update->hProcess));
     if (InterlockedCompareExchange(&Adapter->PagingFailureLatched, 0, 0) == 0) {
         AgxwCaptureUpdate(Adapter, Update, TRUE);
+        AgxwPagingLatchProcessLocked(Adapter, Update->hProcess);
         (VOID)InterlockedExchange(&Adapter->PagingFailureStatus, (LONG)InternalStatus);
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureOperation, (LONG)DXGK_OPERATION_UPDATE_PAGE_TABLE);
@@ -8793,7 +8900,10 @@ NTSTATUS AgxwBuildPagingBuffer(
              * outside DeviceLock for completion's ownership gate.  Reacquire
              * the lock and rebuild the entire transaction from the original
              * callback arguments; generation/source validation is repeated
-             * by AgxwUpdatePageTable before anything can commit. */
+             * by AgxwUpdatePageTable before anything can commit. Boot 2 (M1):
+             * the bound runs from here. */
+            const ULONGLONG writer_since = KeQueryInterruptTime();
+
             AgxwPagingUnlock(adapter);
             paging_lock_held = FALSE;
             status = AgxwAcquireAllocationShadowSubmission(adapter);
@@ -8812,6 +8922,40 @@ NTSTATUS AgxwBuildPagingBuffer(
                     status = AgxwUpdatePageTable(
                         adapter,
                         &pBuildPagingBuffer->UpdatePageTable);
+                    /* Boot 2 (M1; the independent review's M1): the gate is
+                     * free while a read reference holds the binding (it takes
+                     * no gate), so the bound is waited out here: the UPDATE is
+                     * re-run after each 10 ms wait outside DeviceLock, from its
+                     * arguments, until the writer clears or the bound (the
+                     * firmware's job timeout, from the first 185) has really
+                     * elapsed. The M3 walked check is made again after each
+                     * release of the lock. */
+                    while (status == STATUS_DEVICE_BUSY &&
+                           InterlockedCompareExchange(
+                               &adapter->PagingFailureDetail, 0, 0) ==
+                               AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE &&
+                           KeQueryInterruptTime() - writer_since <
+                               (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u) {
+                        LARGE_INTEGER interval;
+
+                        interval.QuadPart = -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
+                        AgxwPagingUnlock(adapter);
+                        paging_lock_held = FALSE;
+                        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+                        AgxwPagingLock(adapter);
+                        paging_lock_held = TRUE;
+                        if (!AgxwPagingAdapterReady(adapter)) {
+                            status = STATUS_DEVICE_NOT_READY;
+                            break;
+                        }
+                        status = AgxwPagingWalkedIdleWaitLocked(
+                            adapter, pBuildPagingBuffer->UpdatePageTable.hProcess, FALSE,
+                            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, &paging_lock_held);
+                        if (!NT_SUCCESS(status))
+                            break;
+                        status = AgxwUpdatePageTable(
+                            adapter, &pBuildPagingBuffer->UpdatePageTable);
+                    }
                     /* Part 4: GPU work still writes the binding after the
                      * gate's wait: the same holder past the same bound. */
                     if (status == STATUS_DEVICE_BUSY &&
