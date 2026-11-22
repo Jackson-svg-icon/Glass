@@ -526,6 +526,69 @@ static void b2_m3_case_a(void)
     }
 }
 
+/* ---- 3. M4: a twin is never freed or reused while a live twin names it ---- */
+
+/* A (no device) with a leaf twin on U_P4_PA and a directory twin naming it;
+ * then B's InitialUpdate of U_P4_PA (VidMm recycled the page for B), which
+ * reclaims A's leaf twin. Returns B's new twin. */
+static PAGXW_PAGE_TABLE_SHADOW b2_m4_reclaim(PAGXW_PAGE_TABLE_SHADOW *leaf, PAGXW_PAGE_TABLE_SHADOW *dir,
+                                            PAGXW_PAGE_TABLE_SHADOW *sys, int name_dir, int name_sys,
+                                            NTSTATUS *s)
+{
+    A.ProcessList = &proc;
+    proc.NumPasid = 1u;
+    two_processes();
+    procA.DeviceReferences = 0u;
+    *leaf = make_twin(U_P4_PA, &procA, 0);
+    *dir = make_twin(U_P5_PA, &procA, 0);
+    *sys = make_twin(U_P6_PA, NULL, 0);
+    if (*leaf != NULL && *dir != NULL && name_dir) {
+        twin_set(*dir, 7, (uint64_t)(*leaf)->HardwarePhysicalAddress.QuadPart | 0x3u);
+        (*dir)->LeafSummaryValid = FALSE;              /* written past the commit: every scan reads it */
+    }
+    if (*leaf != NULL && *sys != NULL && name_sys) {
+        twin_set(*sys, 3, (uint64_t)(*leaf)->HardwarePhysicalAddress.QuadPart | UINT64_C(0xc0000000000c8b));
+        (*sys)->LeafSummaryValid = FALSE;
+    }
+    memset(u_page4, 0x5a, sizeof(u_page4));
+    model_add_cpu_page(u_page4, U_P4_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    *s = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, u_page4, 0);
+    return twin_of(U_P4_PA, &proc);
+}
+
+static void b2_m4_cases(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW leaf, dir, sys, bt;
+    NTSTATUS s;
+    ULONG d = 0;
+    LONG marks;
+
+    begin("B", "b2_m4_reclaim_named_by_directory");
+    bt = b2_m4_reclaim(&leaf, &dir, &sys, 1, 0, &s);
+    marks = process_marks_of(&procA, &d);
+    CHECK(s == 0 && bt != NULL && dir != NULL && twin_get(dir, 7) == 0u && marks == 1 && d == 40u &&
+              A.PagingReclaimNamesInvalidated == 1 && model.g17_flush_notes >= 1u,
+          "a reclaimed twin is freed only after A's directory no longer names it: the entry written invalid, A "
+          "marked, counted and invalidated; B's update succeeds (0x%08x, entry 0x%llx, marks %ld detail %lu, "
+          "invalidated %ld, flushes %u)", s, dir ? (unsigned long long)twin_get(dir, 7) : 0ull, (long)marks,
+          (unsigned long)d, (long)A.PagingReclaimNamesInvalidated, model.g17_flush_notes);
+
+    begin("B", "b2_m4_reclaim_named_by_paging_leaf");
+    bt = b2_m4_reclaim(&leaf, &dir, &sys, 0, 1, &s);
+    CHECK(s == 0 && bt != NULL && sys != NULL && twin_get(sys, 3) == 0u && A.PagingReclaimNamesInvalidated == 1,
+          "the paging process's leaf naming the reclaimed twin is written invalid before the record is freed "
+          "(0x%08x, entry 0x%llx, invalidated %ld)", s, sys ? (unsigned long long)twin_get(sys, 3) : 0ull,
+          (long)A.PagingReclaimNamesInvalidated);
+
+    begin("B", "b2_m4_reclaim_unnamed_changes_nothing");
+    bt = b2_m4_reclaim(&leaf, &dir, &sys, 0, 0, &s);
+    marks = process_marks_of(&procA, &d);
+    CHECK(s == 0 && bt != NULL && marks == 0 && A.PagingReclaimNamesInvalidated == 0,
+          "a reclaim of a twin nothing names marks nobody (0x%08x, marks %ld, invalidated %ld)", s, (long)marks,
+          (long)A.PagingReclaimNamesInvalidated);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -539,4 +602,5 @@ static void cases_boot2_paging(void)
     b2_m3_copy_over_valid_flushes();
     b2_m3_case_b();
     b2_m3_case_a();
+    b2_m4_cases();
 }

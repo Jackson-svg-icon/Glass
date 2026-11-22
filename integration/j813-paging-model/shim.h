@@ -426,6 +426,8 @@ struct _AGXW_ADAPTER {
      * the bound), and the end-of-change invalidates */
     volatile LONG PagingWalkedChanges, PagingWalkedChangeKind[4], PagingWalkedMarkRefusals;
     volatile LONG PagingWalkedWaits, PagingWalkedWaitLongestMs, PagingWalkedWaitOffs, PagingChangeFlushes;
+    /* boot 2 (M4): entries naming a reclaimed twin written invalid before it was freed */
+    volatile LONG PagingReclaimNamesInvalidated;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;
