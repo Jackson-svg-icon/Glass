@@ -296,21 +296,21 @@ else
         ok 32 "gears_core.c: its own sin, cos, atan2 and sqrt"
     fi
 
-    # Row 47: an image is named only after its rename.
+    # Row 48: an image is named only after its rename.
     if grep -A1 'write_file(.*_img' "$m" | grep -q 'have_last_image = 1\|have_bad_image = 1'; then
-        ok 47 "the image lines are set only when write_file() (tmp, then rename) succeeded"
+        ok 48 "the image lines are set only when write_file() (tmp, then rename) succeeded"
     else
-        bad 47 "an image line is not tied to its write_file()"
+        bad 48 "an image line is not tied to its write_file()"
     fi
 
-    # Row 48: records are published by an atomic count after they are complete.
+    # Row 49: records are published by an atomic count after they are complete.
     body publish_record "$m" > "$out/publish.c"
     cp_=$(at 'g_recs[' "$out/publish.c")
     st=$(at 'atomic_store(&g_recs_done' "$out/publish.c")
     if [ -n "$cp_" ] && [ -n "$st" ] && [ "$cp_" -lt "$st" ] && grep -q 'atomic_load(&g_recs_done)' "$m"; then
-        ok 48 "a record is written, then its count is stored; the writers load the count"
+        ok 49 "a record is written, then its count is stored; the writers load the count"
     else
-        bad 48 "publish_record(): the record before atomic_store(&g_recs_done), or the load"
+        bad 49 "publish_record(): the record before atomic_store(&g_recs_done), or the load"
     fi
 
     # Row 54: the window loops wait for messages until the frame is due.

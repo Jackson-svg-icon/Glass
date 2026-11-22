@@ -117,8 +117,8 @@ shows it.
    inside the limit), with the frame and the number done. Check: source (every
    Map carries DO_NOT_WAIT; the poll goes through otest_classify_poll).
 9. The codes 20-24 do not keep their one meaning. Guard: one "flush issued"
-   flag, set on the line before the program's one Flush call site (inside the
-   frame loop): a loss before the first frame's Flush is 22; after it, 20 for
+   flag, set on the line before the program's one Flush call site (in
+   frame_through, which modes 1 and 3 share): a loss before the first frame's Flush is 22; after it, 20 for
    the four listed reasons, 24 otherwise; a live failing call is 50 before the
    wait, a failing Map on a live device 21 (otest_classify_failure,
    otest_wait_outcome). Check: source (the flag on the line before the one
@@ -133,7 +133,7 @@ shows it.
     AuroraD3D11Triton.dll's path equals the KMT path (otest_path_equal); else
     `no-device` with the off-screen test's causes. Check: source.
 12. Microsoft's runtime is not the one loaded. Guard: gdi32.dll, dxgi.dll,
-    d3d11.dll (and user32.dll in mode 2 only) by full System32 path with
+    d3d11.dll (and user32.dll in the window modes only) by full System32 path with
     LOAD_LIBRARY_SEARCH_SYSTEM32, each module's path checked; before any load
     none of the chain's DLLs may already be in the process. No
     d3dcompiler_47.dll: the shaders are embedded (rows 22-27). The DLL search
@@ -163,7 +163,7 @@ shows it.
     dependency. Check: host (name rule, shared function); machine.
 15. Mode 1 shows something. Guard: console subsystem; mode 1 has no window,
     no swap chain, no present; user32.dll is loaded only by window.c, which is
-    reached only through mode 2 after its refusal checks. Check: source (no
+    reached only through modes 2 and 3, after their refusal's first stage. Check: source (no
     window, swap chain or present call in main.c; the one user32 load is in
     window.c); build (console subsystem; imports kernel32 and the CRT only).
 16. A teardown hang after the result is written. Guard: wmain never returns
@@ -173,7 +173,7 @@ shows it.
     with its NUL, printed in the result; PE TimeDateStamp = SOURCE_DATE_EPOCH
     or 0. Check: build (marker count, stamp; two builds equal).
 
-### B. Nothing of ours starts mode 2
+### B. Nothing of ours starts a window mode
 
 18. Mode 2 is started by the guest agent, a sheet or a script. Guard: mode 2
     is chosen only by an empty command line (a double-click); before it loads

@@ -1178,7 +1178,7 @@ static uint8_t g_bad_frame[GEARS_ROW_BYTES * GEARS_H];
 static uint8_t g_bmp[54u + 3u * GEARS_W * GEARS_H];
 _Static_assert(sizeof g_bmp >= 54u + ((3u * GEARS_W + 3u) & ~3u) * GEARS_H, "the image fits");
 
-/* A record is complete before its count is published (row 48). */
+/* A record is complete before its count is published (row 49). */
 static void
 publish_record(uint32_t k, const struct gears_rec *rec)
 {

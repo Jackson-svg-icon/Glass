@@ -950,7 +950,7 @@ rows28_31_scene(void)
         }
         check(same <= 2, 29, "the analytic image at k+8 equals the one at k (at most 2 edge pixels)");
         check(moved != GEARS_NONE && moved > 500, 29, "the analytic image changes by more than 500 pixels a frame");
-        check(gears_still_floor(s, 1) == gears_expected_differ(s, 0, 1) / 4 && gears_still_floor(s, 1) > 100, 36,
+        check(gears_still_floor(s, 1) == gears_expected_differ(s, 0, 1) / 4 && gears_still_floor(s, 1) > 100, 37,
               "the still floor is a quarter of the analytic change");
     }
 
@@ -1030,7 +1030,7 @@ rows28_31_scene(void)
         for (int g = 0; g < 3; g++)
             if (!(s->ring_r[g] > s->g[g].rb && s->ring_r[g] < s->g[g].ra) || s->ring_periods[g] < s->g[g].teeth / 3)
                 rings = 0;
-        check(rings, 36, "each ring lies on the involute part of the teeth and keeps a third of its periods or more");
+        check(rings, 37, "each ring lies on the involute part of the teeth and keeps a third of its periods or more");
     }
 
     /* row 31: the mesh */
@@ -1138,11 +1138,11 @@ rows28_31_scene(void)
         }
         check(hubs, 28, "the VS puts each gear's centre on its hub pixel (within half a pixel)");
         check(depth, 28, "front and back depths inside (0,1), the back behind the front");
-        check(order, 35, "C's and B's front faces are nearer than A's");
+        check(order, 36, "C's and B's front faces are nearer than A's");
         check(normals, 28, "normal rows rotate by the gear's angle about z");
-        check(lit, 38, "the VS lights a front face to the scene's class colour (within half a step)");
+        check(lit, 39, "the VS lights a front face to the scene's class colour (within half a step)");
         check(s->cls[GC_BG][0] == 24 && s->cls[GC_BG][1] == 28 && s->cls[GC_BG][2] == 36 && s->cls[GC_BG][3] == 255,
-              33, "the clear colour is (24, 28, 36, 255)");
+              34, "the clear colour is (24, 28, 36, 255)");
         int apart = 1;
         for (int i = 0; i < 4; i++)
             for (int j = i + 1; j < 4; j++) {
@@ -1167,7 +1167,7 @@ rows28_31_scene(void)
         check(cls_ok, 40, "classes: exact and within 3 match; 4 off is stray; alpha counts");
         check(fabs(s->light[0] * s->light[0] + s->light[1] * s->light[1] + s->light[2] * s->light[2] - 1) < 1e-12 &&
                   s->ambient == 0.25 && s->diffuse == 0.75,
-              38, "one unit light; ambient 0.25, diffuse 0.75");
+              39, "one unit light; ambient 0.25, diffuse 0.75");
     }
 
     /* row 21: mode 2's camera keeps every vertex in the window and in depth */
@@ -1391,7 +1391,7 @@ rows33_42_judge(void)
         }
         check(ok && gears_check_name(GJ_COUNT) == NULL && gears_check_name(-1) == NULL &&
                   streq(gears_check_name(GJ_HUB_B), "hub-b") && streq(gears_check_name(GJ_PERIOD), "period"),
-              46, "15 distinct check names; none outside");
+              47, "15 distinct check names; none outside");
     }
 
     /* row 33: right frames pass, with each tolerance at least twice the largest deviation */
@@ -1651,7 +1651,7 @@ rows47_48_crc_bmp(void)
           48, "256x256: first stored byte is the bottom-left pixel's blue, last is the top-right's red");
 }
 
-/* ------------------------------------------------------------ rows 43-46: the result text */
+/* ------------------------------------------------------------ rows 43-47: the result text */
 
 static char g_text[GEARS_RESULT_MAX];
 static struct gears_rec g_recs[GEARS_FRAMES_MAX];
@@ -1792,11 +1792,11 @@ rows43_46_result(void)
           44, "shaders line: the two container hashes");
     check(line_with(g_text, "frame=0 ", l, sizeof l) &&
               streq(l, "frame=0 crc=0x1a2b3c4d us=1234 cover=37437,13278,5281,9540,0 ring=2,-1,0 period=- still=- fails=-"),
-          46, "frame line (cover: bg, a, b, c, stray; ring: a, b, c)");
+          47, "frame line (cover: bg, a, b, c, stray; ring: a, b, c)");
     check(line_with(g_text, "frame=1 ", l, sizeof l) &&
               streq(l, "frame=1 crc=0xdeadbeef us=99 cover=37000,13000,5000,9000,3 ring=-125,7,30 period=- still=12 "
                        "fails=hub-a,still"),
-          46, "frame line with failures, by name");
+          47, "frame line with failures, by name");
     check(line_with(g_text, "period=", l, sizeof l) && streq(l, "period=0 worst=0 limit=84 still=1 still-failed=1"), 44,
           "period line, with the limit");
     check(line_with(g_text, "first-fail=", l, sizeof l) && streq(l, "first-fail=1 checks=hub-a,still"), 44,
@@ -1831,7 +1831,7 @@ rows43_46_result(void)
         check(line_with(g_text, "dll=", l, sizeof l) && strlen(l) == 4 + 1024 + 3, 45, "the dll path is cut at 1024 bytes");
     }
 
-    /* row 46 (and 45): 1000 frame lines at their longest fit with room to spare */
+    /* row 46: 1000 frame lines at their longest fit with room to spare */
     full_result(&r);
     for (uint32_t i = 0; i < GEARS_FRAMES_MAX; i++)
         g_recs[i] = (struct gears_rec){999, 0xffffffffu, 0xffffffffu, (1u << GJ_COUNT) - 1u,
@@ -1855,19 +1855,19 @@ rows43_46_result(void)
         n = gears_format(&r, g_text, 8000);
         check(n > 0 && n < 8000 && line_with(g_text, "frames-cut=", l, sizeof l) && streq(l, "frames-cut=1000") &&
                   !line_with(g_text, "frame=", l, sizeof l) && line_with(g_text, "message=", l, sizeof l),
-              45, "too small for the frame lines: frames-cut=1000, the rest kept");
+              46, "too small for the frame lines: frames-cut=1000, the rest kept");
         memset(g_text, 'Z', 200);
-        check(gears_format(&r, g_text, 100) == 0 && g_text[0] == '\0' && g_text[100] == 'Z', 45,
+        check(gears_format(&r, g_text, 100) == 0 && g_text[0] == '\0' && g_text[100] == 'Z', 46,
               "too small even without them: 0, empty, nothing past the buffer");
-        check(gears_format(&r, g_text, 0) == 0, 45, "a zero buffer: 0");
+        check(gears_format(&r, g_text, 0) == 0, 46, "a zero buffer: 0");
     }
     gears_result_init(&r, OTEST_PASS, GEARS_PHASE_RESULT);
     n = gears_format(&r, g_text, sizeof g_text);
     {
         char exact[128];
-        check(n > 0 && n < sizeof exact && gears_format(&r, exact, n + 1) == n && exact[n] == '\0', 45,
+        check(n > 0 && n < sizeof exact && gears_format(&r, exact, n + 1) == n && exact[n] == '\0', 46,
               "exactly enough room");
-        check(gears_format(&r, exact, n) == 0, 45, "one byte short: nothing");
+        check(gears_format(&r, exact, n) == 0, 46, "one byte short: nothing");
     }
 }
 
