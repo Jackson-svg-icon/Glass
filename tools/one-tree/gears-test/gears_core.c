@@ -79,8 +79,13 @@ gears_parse_args(int argc, char *const argv[], struct gears_args *a, const char 
         *why = "no arguments";
         return 1;
     }
-    if (argc == 1) { /* a double-click: mode 2 (window.c refuses it in the agent's conditions) */
-        a->mode = GEARS_MODE_WINDOW;
+    /* the two window starts (window.c refuses both in the agent's conditions) */
+    if (argc == 1) {
+        a->mode = GEARS_EMPTY_MODE;
+        return 0;
+    }
+    if (argc == 2 && argv[1] != NULL && strcmp(argv[1], GEARS_WINDOW_FLAG) == 0) {
+        a->mode = GEARS_FLAG_MODE;
         return 0;
     }
     if (argc > GEARS_ARGC_MAX) {
@@ -177,6 +182,7 @@ static const char *const k_phase[GEARS_PHASE_COUNT] = {
     [GEARS_PHASE_WINDOW_CHECK] = "window-check",
     [GEARS_PHASE_WINDOW] = "window",
     [GEARS_PHASE_PRESENT] = "present",
+    [GEARS_PHASE_BLIT] = "blit",
 };
 
 const char *
@@ -1949,11 +1955,82 @@ gears_format(const struct gears_result *r, char *buf, size_t cap)
     return n;
 }
 
-size_t gears_dib_header(uint32_t w, uint32_t h, uint8_t *out, size_t cap) { (void)w; (void)h; (void)out; (void)cap; return 0; }
-size_t gears_dib_convert(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t pitch, uint8_t *out, size_t cap)
-{ (void)rgba; (void)w; (void)h; (void)pitch; (void)out; (void)cap; return 0; }
-uint64_t gears_pace(uint64_t now_us, uint64_t *next_due_us, uint32_t period_us) { (void)now_us; (void)next_due_us; (void)period_us; return 0; }
-double gears_window_driver(uint64_t t_us) { (void)t_us; return 0; }
-enum otest_outcome gears_window_outcome(enum gears_window_end end, uint32_t hr, uint32_t removed, int submitted,
-                                        enum otest_poll poll)
-{ (void)end; (void)hr; (void)removed; (void)submitted; (void)poll; return OTEST_CRASH; }
+/* ------------------------------------------------------------ mode 3: the DIB and the pacing */
+
+size_t
+gears_dib_header(uint32_t w, uint32_t h, uint8_t *out, size_t cap)
+{
+    if (w == 0 || h == 0 || w > 32768u || h > 32768u || cap < 40)
+        return 0;
+    memset(out, 0, 40);
+    put_le32(out, 40);                    /* biSize */
+    put_le32(out + 4, w);                 /* biWidth */
+    put_le32(out + 8, (uint32_t)-(int32_t)h); /* biHeight: negative, top-down */
+    put_le16(out + 12, 1);                /* biPlanes */
+    put_le16(out + 14, 32);               /* biBitCount */
+    put_le32(out + 16, 0);                /* biCompression: BI_RGB */
+    put_le32(out + 20, w * h * 4u);       /* biSizeImage */
+    return 40;
+}
+
+size_t
+gears_dib_convert(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t pitch, uint8_t *out, size_t cap)
+{
+    size_t n = (size_t)w * h * 4u;
+
+    if (w == 0 || h == 0 || pitch < 4u * w || n > cap)
+        return 0;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *src = rgba + (size_t)y * pitch;
+        uint8_t *dst = out + (size_t)y * w * 4u;
+        for (uint32_t x = 0; x < w; x++) {
+            dst[4 * x] = src[4 * x + 2];
+            dst[4 * x + 1] = src[4 * x + 1];
+            dst[4 * x + 2] = src[4 * x];
+            dst[4 * x + 3] = 0;
+        }
+    }
+    return n;
+}
+
+uint64_t
+gears_pace(uint64_t now_us, uint64_t *next_due_us, uint32_t period_us)
+{
+    if (now_us + period_us < *next_due_us) { /* the clock ran backward: due now, from now on */
+        *next_due_us = now_us + period_us;
+        return 0;
+    }
+    if (now_us < *next_due_us)
+        return *next_due_us - now_us;
+    if (now_us - *next_due_us >= period_us)
+        *next_due_us = now_us + period_us; /* late by a period or more: no catch-up burst */
+    else
+        *next_due_us += period_us;
+    return 0;
+}
+
+double
+gears_window_driver(uint64_t t_us)
+{
+    return (double)t_us * (2.0 * GEARS_PI / 18.0) / 400000.0;
+}
+
+enum otest_outcome
+gears_window_outcome(enum gears_window_end end, uint32_t hr, uint32_t removed, int submitted, enum otest_poll poll)
+{
+    switch (end) {
+    case GEARS_END_QUIT:
+        return OTEST_PASS;
+    case GEARS_END_STALL:
+        return OTEST_TIMEOUT;
+    case GEARS_END_BLIT:
+        return OTEST_SETUP_ERROR;
+    case GEARS_END_POLL:
+        if (poll == OTEST_POLL_DONE || poll == OTEST_POLL_AGAIN)
+            return OTEST_CRASH; /* not an end: never 0 */
+        return otest_wait_outcome(poll, hr, removed);
+    case GEARS_END_DEVICE_CALL:
+        return otest_classify_failure(hr, removed, submitted);
+    }
+    return OTEST_CRASH;
+}
