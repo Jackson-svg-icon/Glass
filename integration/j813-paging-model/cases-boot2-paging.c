@@ -944,6 +944,24 @@ static void b2_l2_cases(void)
           (unsigned long)A.PagingFailureLatchedProcessId, (unsigned long)A.PagingFailureLatchedProcessFlags);
 }
 
+/* L9: the M4 un-naming of a walked owner's directory records one drop. */
+static void b2_l9_cases(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW leaf, dir, sys, bt;
+    NTSTATUS s;
+    ULONG d = 0;
+    LONG marks;
+
+    begin("B", "b2_l9_unname_walked_owner_once");
+    model.walked[model.walkeds++] = &procA;           /* A ran GPU work before it dropped its devices */
+    bt = b2_m4_reclaim(&leaf, &dir, &sys, 1, 0, &s);
+    marks = process_marks_of(&procA, &d);
+    CHECK(s == 0 && bt != NULL && dir != NULL && twin_get(dir, 7) == 0u && marks == 1 && d == 40u &&
+              A.PagingReclaimNamesInvalidated == 1,
+          "the un-naming of a walked owner's directory marks it once, detail 40, one drop record (marks %ld detail "
+          "%lu, invalidated %ld)", (long)marks, (unsigned long)d, (long)A.PagingReclaimNamesInvalidated);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -966,4 +984,5 @@ static void cases_boot2_paging(void)
     b2_c2_cases();
     b2_m3_abort_cases();
     b2_l2_cases();
+    b2_l9_cases();
 }
