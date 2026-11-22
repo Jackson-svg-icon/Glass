@@ -116,6 +116,12 @@ static struct {
      * in flight, which clears after so many waits (0: never). */
     HANDLE walked[8], inflight[8];
     unsigned walkeds, inflights, inflight_clear_after;
+    /* Boot 2 (M1): the shadow gate is free but the writer stays (a read-only
+     * submission's reference, which takes no gate), clearing after so many
+     * waits (0: never); the model time of the GPU off. */
+    BOOLEAN gate_keeps_writer;
+    unsigned writer_clear_after;
+    ULONGLONG gpu_off_time;
 } model;
 
 static unsigned model_frames;            /* the CPU work's physical frames (below) */
@@ -298,7 +304,8 @@ NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
         model.time += UINT64_C(15) * 10000000u;
         return STATUS_IO_TIMEOUT;
     }
-    model.shadow_writer = FALSE;
+    if (!model.gate_keeps_writer)
+        model.shadow_writer = FALSE;
     return STATUS_SUCCESS;
 }
 VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter) { (void)Adapter; }
@@ -444,6 +451,7 @@ BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last)
 {
     model.gpu_off_calls++;
+    model.gpu_off_time = model.time;
     model.poisoned_at_off = Adapter->PagingPoisoned;
     *Step = 0u;
     *Last = 0u;
@@ -474,6 +482,8 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, LAR
         memset(model.busy, 0, sizeof(model.busy));          /* the owner clears, the lock free */
     if (model.inflight_clear_after != 0u && model.delays >= model.inflight_clear_after)
         model.inflights = 0u;                               /* the walked job retires, the lock free */
+    if (model.writer_clear_after != 0u && model.delays >= model.writer_clear_after)
+        model.shadow_writer = FALSE;                        /* the read-only work completes */
     model_cpu_writer_step();
     model_display_step();
     if (model.on_delay != NULL)

@@ -589,6 +589,51 @@ static void b2_m4_cases(void)
           (long)A.PagingReclaimNamesInvalidated);
 }
 
+/* ---- 4. M1: past its bound the GPU off only after the bound elapsed ---- */
+
+static void b2_m1_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4], su;
+
+    begin("C", "b2_m1_writer_clears_after_gate");
+    b2_world();
+    model_add_allocation(x);
+    model_add_allocation(y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[2], &s[3]);
+    model.shadow_writer = TRUE;
+    model.gate_keeps_writer = TRUE;                   /* a read reference: the gate is free */
+    model.writer_clear_after = 5u;
+    u_ptes_aperture(20100);
+    su = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && su == 0 && t != NULL && leaf_names(twin_get(t, 0), (uintptr_t)y, 0) &&
+              model.gpu_off_calls == 0u && A.G17GpuOff == 0 && model.delays >= 5u && model.delay_with_lock == 0u,
+          "a writer that clears after the gate is waited for, outside DeviceLock, and the UPDATE applies with the "
+          "GPU on (0x%08x, offs %u, waits %u, with lock %u)", su, model.gpu_off_calls, model.delays,
+          model.delay_with_lock);
+
+    begin("C", "b2_m1_writer_holds_past_bound");
+    b2_world();
+    model_add_allocation(x);
+    model_add_allocation(y);
+    s[0] = vidmm_map(&dev, x, 20000, 4, 0, NULL);
+    s[1] = vidmm_map(&dev, y, 20100, 4, 0, NULL);
+    t = u_leaf_mapped(x, 20000, &s[2], &s[3]);
+    model.shadow_writer = TRUE;
+    model.gate_keeps_writer = TRUE;
+    u_ptes_aperture(20100);
+    su = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, y, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && su == 0 && t != NULL && leaf_names(twin_get(t, 0), (uintptr_t)y, 0) &&
+              model.gpu_off_calls == 1u && A.G17GpuOff == 1 &&
+              model.gpu_off_time >= (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u && model.delay_with_lock == 0u,
+          "a writer that never clears takes the GPU off only once the bound has elapsed, then the UPDATE applies "
+          "(0x%08x, offs %u, the off at %llu ms)", su, model.gpu_off_calls,
+          (unsigned long long)(model.gpu_off_time / 10000u));
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -603,4 +648,5 @@ static void cases_boot2_paging(void)
     b2_m3_case_b();
     b2_m3_case_a();
     b2_m4_cases();
+    b2_m1_cases();
 }

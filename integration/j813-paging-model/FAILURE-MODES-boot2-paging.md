@@ -50,3 +50,12 @@ Verbatim, the coordinator: "a twin is never freed or reused while any live twin 
 - M4b. The paging process names page-table twins as data (the initial-table leaf substitutes the child twin's hardware address). A system leaf naming the reclaimed twin would let a VIRTUAL op or COPY reach the record B now owns. Wanted: written invalid as in M4a (no process to mark). Case b2_m4_reclaim_named_by_paging_leaf.
 - M4c. Over-reach: a reclaim of a twin nothing names changes no other twin and marks nobody. Case b2_m4_reclaim_unnamed_changes_nothing.
 - M4d. The scan costs a pass over the live twins per reclaimed twin; the frame summary (LeafFrameBloom, kept for every level by the UPDATE commit) skips twins that cannot name it. A twin whose summary is not valid is scanned.
+
+## 4. M1: past its bound the GPU is taken off only after the bound has really elapsed
+
+Verbatim, the coordinator: "past its bound the GPU is taken off only after the bound has really elapsed" ("it does not damage, but a GPU taken off with no wait would end the boot for nothing"). The independent review's M1: on detail 185 (the old binding's allocation still has submission references), BuildPagingBuffer releases DeviceLock, acquires the shadow gate, re-runs the UPDATE and, on 185 again, takes the GPU off at once. On J813 nothing but BuildPagingBuffer holds the gate, and 185 is raised for any submission reference, reads included, so the gate is free and the wait is zero.
+
+- M1a. The writer's work completes a few polls later, but the GPU is already off. Wanted: after the gate, the UPDATE is re-run after each 10 ms wait outside DeviceLock until 185 clears, then applies with the GPU on. Case b2_m1_writer_clears_after_gate.
+- M1b. The writer never clears. Wanted: the GPU off only once the bound (11 s, the firmware's job timeout, from the first 185) has elapsed, then the UPDATE through its normal path. Case b2_m1_writer_holds_past_bound.
+- M1c. The gate held past its own bound (IO_TIMEOUT): that bound has elapsed; the off as before (c12_update_gate_past_bound_gpu_off unchanged).
+- M1d. A wait releases DeviceLock: a walked process's work may start meanwhile. The M3 walked check is made again after each wait.
