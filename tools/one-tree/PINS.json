@@ -5,8 +5,8 @@
  "mesa": {
   "repository": "/Volumes/Untitled/aurora-silicon/j813/repos/mesa",
   "note": "The build reads only this repository's objects at `commit`, by hermetic git: no Mesa checkout is an input of any kind. build-package.py builds from a fresh detached worktree of the commit that it makes in the work folder (WORK/mesa-source); build-native-tools.py archives the commit from the repository. (The shared checkout this entry used to name as `worktree` was dropped on 2026-11-21: nothing reads it.)",
-  "branch": "codex/j813-one-tree-mesa-public",
-  "commit": "ebfe71e4617165995738b09719e2172923b02c74"
+  "branch": "codex/j813-mesa-v6-bigstack",
+  "commit": "3b4af5e1537d6c2b9bb80953a8fbacf5ac5bc1e8"
  },
  "dxvk": {
   "source": "/Volumes/Untitled/aurora-silicon/j813/build/toolchains/downloads/dxvk",
