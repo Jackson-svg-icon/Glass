@@ -5261,6 +5261,11 @@ VOID AgxwG17RenderShadowReleased(PAGXW_ADAPTER Adapter);
  * re-assert driver mappings after VidMm changed a non-leaf table of Process,
  * and journal VidMm leaf writes that were kept out of the driver range. */
 VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, UINT Level);
+/* Bounded paging provenance for a refused v6 surface. DeviceLock held. */
+VOID AgxwG17TraceLeafEdit(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin,
+                          uint64_t FirstVa, ULONG Count, UCHAR Operation, UCHAR Flags,
+                          const uint64_t *Entries, ULONG SkipFirst, ULONG SkipCount);
+VOID AgxwG17TraceLeafHistory(PAGXW_ADAPTER Adapter, ULONG VmId, uint64_t Va, BOOLEAN Control);
 VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skipped,
                                ULONG ValidSkipped, ULONGLONG FirstVa);
 /* A 4 KiB leaf update that is not whole 16 KiB groups, invalidated instead

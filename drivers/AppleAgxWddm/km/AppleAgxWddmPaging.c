@@ -2182,6 +2182,9 @@ static ULONG AgxwTwinFramesUnnameLocked(
             if (frame < low || frame > high || AgxwTwinBuildFrameIndex(Frames, Count, frame) < 0)
                 continue;
             entries[entry] = 0;
+            if (shadow->TableLevel == 0u && shadow->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
+                AgxwG17TraceLeafEdit(Adapter, shadow, shadow->LeafBaseVa + entry * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
+                                     1u, 'T', (UCHAR)Event, NULL, 0u, 0u);
             named++;
         }
         if (named == 0u)
@@ -4132,6 +4135,9 @@ static ULONG AgxwRevokeFramesLocked(
                                    AgxwUatEntryFrame(value)))
                 continue;
             entries[entry] = 0;
+            if (shadow->TableLevel == 0u && shadow->LeafBaseState == AGXW_LEAF_BASE_KNOWN)
+                AgxwG17TraceLeafEdit(Adapter, shadow, shadow->LeafBaseVa + entry * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
+                                     1u, 'A', (UCHAR)Operation, NULL, 0u, 0u);
             hit++;
         }
         if (hit == 0u)
@@ -6787,6 +6793,7 @@ static NTSTATUS AgxwUpdatePageTable(
     uint32_t table_invalidated = 0u;
     BOOLEAN clear_canonical = FALSE;
     BOOLEAN mirror_rebuild = FALSE;
+    BOOLEAN new_leaf = FALSE;
 
     RtlZeroMemory(&single_page_apply, sizeof(single_page_apply));
     AgxwCaptureUpdate(Adapter, Update, FALSE);
@@ -7337,6 +7344,7 @@ static NTSTATUS AgxwUpdatePageTable(
 
         if (plan->Shadow != table_shadow || !plan->NewShadow)
             continue;
+        new_leaf = base_known;
         if ((flags & 0x2u) != 0u)
             clear_canonical = TRUE;
         /* A13: entries the build wrote invalid are written invalid in
@@ -7351,6 +7359,9 @@ static NTSTATUS AgxwUpdatePageTable(
     leaf_transaction = NULL;
     AgxwPageTableTransactionCommitLocked(table_transaction);
     table_transaction = NULL;
+    if (new_leaf)
+        AgxwG17TraceLeafEdit(Adapter, table_shadow, base_va, agxw_page_table_entry_count(0u),
+                             'B', (UCHAR)flags, (const uint64_t *)table_shadow->HardwareCpuAddress, 0u, 0u);
     if (zero_copy_64k_delta != 0)
         (VOID)InterlockedExchangeAdd(
             &Adapter->ZcLeaf64KValidCount, zero_copy_64k_delta);
@@ -7433,6 +7444,11 @@ static NTSTATUS AgxwUpdatePageTable(
                 AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
     }
     KeMemoryBarrier();
+    if (base_known)
+        AgxwG17TraceLeafEdit(Adapter, table_shadow,
+                             base_va + destination_index * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
+                             output_count, 'U', (UCHAR)(flags | (Update->hAllocation != NULL ? 0x10 : 0)),
+                             staged, g17_skip_first, g17_skip_count);
     if (g17_skip_count != 0u)
         AgxwG17RenderNoteLeafSkip(
             Adapter, Update->hProcess, g17_skip_count, g17_skip_valid,
@@ -7718,6 +7734,9 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
         hardware[index] = 0;
     }
     KeMemoryBarrier();
+    if (base_known)
+        AgxwG17TraceLeafEdit(Adapter, table_shadow, base_va + destination * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
+                             count, 'D', (UCHAR)flags, NULL, skip_first, skip_count);
     /* Boot 2 (M3): the drop's change ends with the invalidate. */
     if (changed_valid != 0u || mirror_rebuild)
         AgxwPagingChangeEndLocked(
@@ -8940,6 +8959,9 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
         }
         KeMemoryBarrier();
+        if (source->TableLevel == 0u)
+            AgxwG17TraceLeafEdit(Adapter, destination, first_va, (ULONG)count,
+                                 'C', 0u, staged, skip_first, skip_count);
         /* Boot 2 (M3): the COPY's change ends with the invalidate. */
         AgxwPagingChangeEndLocked(
             Adapter, destination->OwnerProcess, AGXW_WALKED_CHANGE_COPY, changed_valid,

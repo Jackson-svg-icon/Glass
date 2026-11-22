@@ -513,6 +513,10 @@ static inline BOOLEAN AgxwG17LocalPoolReady(const AGXW_ADAPTER *Adapter)
 BOOLEAN AgxwDiagnosticsCountersEnabled(const AGXW_ADAPTER *Adapter);
 VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter, ULONG Kind);
 VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter);
+/* The paging model has no live G17 render journal. */
+static inline VOID AgxwG17TraceLeafEdit(PAGXW_ADAPTER a, PAGXW_PAGE_TABLE_SHADOW t, uint64_t va,
+    ULONG n, UCHAR op, UCHAR flags, const uint64_t *entries, ULONG first, ULONG skip)
+{ (void)a; (void)t; (void)va; (void)n; (void)op; (void)flags; (void)entries; (void)first; (void)skip; }
 VOID AgxwG17RenderJournalRawTablePage(PAGXW_ADAPTER Adapter, ULONG Where, uint64_t Physical);
 NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter);
 VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter);

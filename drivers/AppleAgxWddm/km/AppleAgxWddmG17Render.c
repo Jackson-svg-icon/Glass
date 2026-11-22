@@ -162,6 +162,18 @@ typedef struct _AGXW_G17R_TABLE {
     PUCHAR Cpu;
 } AGXW_G17R_TABLE;
 
+/* Only metadata for committed edits. No CPU pointers or PTE contents leave
+ * this history. The submitter can report only edits for its own process. */
+typedef struct _AGXW_LEAF_EDIT {
+    ULONG64 OwnerOrdinal;
+    uint64_t FirstVa;
+    ULONG Count;
+    ULONG TwinSlot;
+    UCHAR Operation;
+    UCHAR Flags;
+    UCHAR State; /* 0 invalid, 1 valid, 2 skipped */
+} AGXW_LEAF_EDIT;
+
 typedef struct _AGXW_G17R_STATE {
     ULONG Magic;
     PAGXW_ADAPTER Adapter;
@@ -179,6 +191,8 @@ typedef struct _AGXW_G17R_STATE {
      * DxgkCbReserveGpuVirtualAddressRange of the driver range to have succeeded. */
     BOOLEAN RequireReservation;
     volatile LONG LeafSkipsJournaled;
+    AGXW_LEAF_EDIT LeafEdits[2048];
+    ULONG64 LeafEditCount;
     ULONG TableCount;
     /* interlocked */
     volatile LONG Outstanding;
@@ -3048,6 +3062,76 @@ VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, 
             return;
         }
     }
+}
+
+static UCHAR AgxwG17LeafEditState(const uint64_t *Entries, ULONG Index, ULONG SkipFirst, ULONG SkipCount)
+{
+    if (Index - SkipFirst < SkipCount)
+        return 2u;
+    return Entries != NULL && (Entries[Index] & NTASI_AGX_UAT_PTE_VALID) != 0u;
+}
+
+VOID AgxwG17TraceLeafEdit(PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin,
+                          uint64_t FirstVa, ULONG Count, UCHAR Operation, UCHAR Flags,
+                          const uint64_t *Entries, ULONG SkipFirst, ULONG SkipCount)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    if (st == NULL || Twin == NULL || Twin->OwnerProcess == NULL || !Count)
+        return;
+    ULONG64 owner = AgxwProcessOrdinalLocked(Adapter, Twin->OwnerProcess);
+    if (!owner)
+        return;
+    ULONG slot = (ULONG)(Twin - Adapter->PageTableShadows) + 1u;
+    if (st->LeafEditCount && (Operation == 'T' || Operation == 'A')) {
+        AGXW_LEAF_EDIT *prev = &st->LeafEdits[(st->LeafEditCount - 1u) % RTL_NUMBER_OF(st->LeafEdits)];
+        if (prev->OwnerOrdinal == owner && prev->TwinSlot == slot && prev->Operation == Operation &&
+            prev->Flags == Flags && prev->FirstVa + (uint64_t)prev->Count * NTASI_AGX_UAT_PAGE_SIZE == FirstVa) {
+            prev->Count += Count;
+            return;
+        }
+    }
+    ULONG start = 0u;
+    while (start < Count) {
+        UCHAR state = AgxwG17LeafEditState(Entries, start, SkipFirst, SkipCount);
+        ULONG end = start + 1u;
+        while (end < Count && AgxwG17LeafEditState(Entries, end, SkipFirst, SkipCount) == state)
+            end++;
+        AGXW_LEAF_EDIT *edit = &st->LeafEdits[st->LeafEditCount++ % RTL_NUMBER_OF(st->LeafEdits)];
+        edit->OwnerOrdinal = owner;
+        edit->FirstVa = FirstVa + (uint64_t)start * NTASI_AGX_UAT_PAGE_SIZE;
+        edit->Count = end - start;
+        edit->TwinSlot = slot;
+        edit->Operation = Operation;
+        edit->Flags = Flags;
+        edit->State = state;
+        start = end;
+    }
+}
+
+VOID AgxwG17TraceLeafHistory(PAGXW_ADAPTER Adapter, ULONG VmId, uint64_t Va, BOOLEAN Control)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    if (st == NULL || VmId >= AGXW_VM_CONTEXT_COUNT || !Va)
+        return;
+    ULONG64 owner = AgxwProcessOrdinalLocked(Adapter, st->Vm[VmId].Process);
+    ULONG64 at = st->LeafEditCount;
+    ULONG inspected = 0u, matches = 0u;
+    ULONG tag = (Control ? 0x58u : 0x57u) << 24;
+    while (at && inspected < RTL_NUMBER_OF(st->LeafEdits) && matches < 5u) {
+        inspected++;
+        const AGXW_LEAF_EDIT *e = &st->LeafEdits[--at % RTL_NUMBER_OF(st->LeafEdits)];
+        if (e->OwnerOrdinal != owner || Va < e->FirstVa ||
+            (Va - e->FirstVa) / NTASI_AGX_UAT_PAGE_SIZE >= e->Count)
+            continue;
+        AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                       (LONG)((e->TwinSlot << 16) | e->Count),
+                       tag | ((ULONG)e->Operation << 16) | ((ULONG)e->Flags << 8) | e->State,
+                       e->FirstVa);
+        matches++;
+    }
+    if (!matches)
+        AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                       (LONG)inspected, tag, Va);
 }
 
 /* Fix 1b: the paging path skipped VidMm leaf writes that landed in the driver

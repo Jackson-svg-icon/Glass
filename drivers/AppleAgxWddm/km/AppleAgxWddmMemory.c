@@ -11436,6 +11436,9 @@ Fail:
             AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
                                  (LONG)walk_result, (0x56u << 24) | (VmId & 0xffu),
                                  (ULONGLONG)failure_time.QuadPart);
+            AgxwG17TraceLeafHistory(Adapter, VmId, fail_detail, FALSE);
+            if (set->Count)
+                AgxwG17TraceLeafHistory(Adapter, VmId, set->Pages[set->Count - 1u].VirtualAddress, TRUE);
         }
     }
     AgxwPrimaryWritesCancelLocked(Adapter, Set);
