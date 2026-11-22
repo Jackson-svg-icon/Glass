@@ -440,6 +440,92 @@ static void b2_m3_case_b(void)
           "a walked process with nothing in flight costs its unmap no wait (waits %u)", model.delays);
 }
 
+/* Case A: after a change of a walked process's valid entry, the process is
+ * marked (rule A detail 39) and counted by kind; its refused submits are
+ * counted at the submit's mark check (AgxwProcessDroppedUpdatesLocked). */
+#define B2_WALKED_CHANGE_DETAIL 39u
+
+static void b2_m3_case_a(void)
+{
+    HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, tt = (HANDLE)0x1305;
+    DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4];
+    ULONG d = 0;
+    LONG marks;
+    int ok;
+
+    begin("A", "b2_m3_update_walked_marks");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    s[3] = b2_invalidate_leaf0();
+    marks = process_marks(&d);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && marks == 1 && d == B2_WALKED_CHANGE_DETAIL &&
+              proc.WalkedChangeMarked && A.PagingWalkedChanges == 1 && A.PagingWalkedChangeKind[1] == 1,
+          "an UPDATE that removes a walked process's valid entry marks the process (its submits refused: no later "
+          "job runs with a translation the GPU may still cache), counted as an update (marks %ld detail %lu, "
+          "walked changes %ld, updates %ld)", (long)marks, (unsigned long)d, (long)A.PagingWalkedChanges,
+          (long)A.PagingWalkedChangeKind[1]);
+
+    begin("A", "b2_m3_revoke_walked_counts");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    s[3] = vidmm_unmap(&dev, x, 20000, 4);
+    marks = process_marks(&d);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && marks == 1 && d == AGXW_RULE_A_DETAIL_REVOKED &&
+              proc.WalkedChangeMarked && A.PagingWalkedChanges == 1 && A.PagingWalkedChangeKind[0] == 1,
+          "the revoke of a walked process's leaf keeps its own mark and is counted as a walked change "
+          "(marks %ld detail %lu, revokes %ld)", (long)marks, (unsigned long)d, (long)A.PagingWalkedChangeKind[0]);
+
+    begin("A", "b2_m3_drop_walked_counts");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && proc.WalkedChangeMarked &&
+              A.PagingWalkedChangeKind[2] == 1,
+          "a drop that removes a walked process's valid entry is counted as a walked change (drops %ld)",
+          (long)A.PagingWalkedChangeKind[2]);
+
+    begin("A", "b2_m3_copy_walked_counts");
+    ok = c_tables(x, y, tt);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    for (unsigned i = 0; i < 8u; i++) u_ptes[i] = aperture_pte(20100 + i);
+    s[0] = vidmm_update(0, 0x0u, 0, 8u, U_LEAF_VA + (UINT64_C(64) << 20), y, &proc, u_page5, 0);
+    b2_walked(FALSE, 0u);
+    memset(r, 0, sizeof(r));
+    r[0].NumPageTableEntries = 8u;
+    r[0].SrcPageTableAddress = C_VS;
+    r[0].DstPageTableAddress = C_VD;
+    s[1] = c_copy(r, 1u);
+    CHECK(ok && all_success(s, 2) && proc.WalkedChangeMarked && A.PagingWalkedChangeKind[3] == 1,
+          "a COPY over a walked process's valid entries is counted as a walked change and marks it (tables %d, "
+          "copies %ld)", ok, (long)A.PagingWalkedChangeKind[3]);
+
+    begin("A", "b2_m3_update_not_walked_no_mark");
+    t = b2_leaf_x(x, s);
+    s[3] = b2_invalidate_leaf0();
+    marks = process_marks(&d);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && marks == 0 && !proc.WalkedChangeMarked &&
+              A.PagingWalkedChanges == 0,
+          "a change in a process never walked marks nothing (marks %ld, walked changes %ld)", (long)marks,
+          (long)A.PagingWalkedChanges);
+
+    begin("A", "b2_m3_refusal_counted");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    s[3] = b2_invalidate_leaf0();
+    {
+        LONG before = A.PagingWalkedMarkRefusals;
+
+        (void)process_marks(NULL);                  /* the submit's mark check, twice */
+        (void)process_marks(NULL);
+        CHECK(all_success(s, 4) && before == 0 && A.PagingWalkedMarkRefusals == 2,
+              "every submit refused while the walked mark stands is counted (refusals %ld)",
+              (long)A.PagingWalkedMarkRefusals);
+    }
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -452,4 +538,5 @@ static void cases_boot2_paging(void)
     b2_m3_update_flush_cases();
     b2_m3_copy_over_valid_flushes();
     b2_m3_case_b();
+    b2_m3_case_a();
 }
