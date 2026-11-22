@@ -189,11 +189,13 @@ static BOOLEAN AgxwProcessPagingRootLocked(PAGXW_ADAPTER Adapter, HANDLE Process
 
 static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     uint64_t VirtualAddress, uint8_t RequiredPermissions,
-    struct ntasi_agx_uat_walk_cache *WalkCache, uint64_t *PhysicalAddress)
+    struct ntasi_agx_uat_walk_cache *WalkCache, uint64_t *PhysicalAddress, int *WalkResult)
 {
     (void)Adapter; (void)VmId; (void)WalkCache;
+    if (WalkResult) *WalkResult = NTASI_AGX_UAT_ERR_UNMAPPED;
     for (unsigned i = 0; i < oa_env.map_count; i++) {
         if (oa_env.maps[i].in_root && oa_env.maps[i].va == VirtualAddress) {
+            if (WalkResult) *WalkResult = NTASI_AGX_UAT_OK;
             if ((oa_env.maps[i].perms & RequiredPermissions) != RequiredPermissions)
                 return STATUS_ACCESS_DENIED;
             *PhysicalAddress = oa_env.maps[i].pa;
@@ -204,12 +206,13 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(PAGXW_ADAPTER Adapter, uint32_
 }
 
 static NTSTATUS AgxwMemoryPagingVirtualWalkRootLocked(PAGXW_ADAPTER Adapter, uint64_t RootPhysical,
-    uint64_t VirtualAddress, uint8_t RequiredPermissions, uint64_t *PhysicalAddress)
+    uint64_t VirtualAddress, uint8_t RequiredPermissions, uint64_t *PhysicalAddress, int *WalkResult)
 {
     (void)Adapter;
+    if (WalkResult) *WalkResult = NTASI_AGX_UAT_ERR_ARGUMENT;
     if (RootPhysical == 0u || RootPhysical != oa_env.paging_root_pa)
         return STATUS_INVALID_ADDRESS;
-    return AgxwMemoryPagingVirtualWalkLocked(Adapter, 0u, VirtualAddress, RequiredPermissions, NULL, PhysicalAddress);
+    return AgxwMemoryPagingVirtualWalkLocked(Adapter, 0u, VirtualAddress, RequiredPermissions, NULL, PhysicalAddress, WalkResult);
 }
 
 static NTSTATUS AgxwDirectBindingResolveAllocationLocked(PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
