@@ -1,0 +1,21 @@
+{
+  "schema": "aurora.j804.pins.v1",
+  "note": "Companion branches for targets/j804. Commits are filled in when each branch is published; until then only the branch names are fixed.",
+  "carrier": {
+    "repository": "aurora-silicon/aura",
+    "branch": "j804-windows",
+    "commit": null
+  },
+  "firmware": {
+    "repository": "aurora-silicon/mu",
+    "branch": "j804-windows",
+    "commit": null
+  },
+  "mesa": {
+    "repository": null,
+    "repository_note": "a private aurora-silicon Mesa repository (name not fixed yet)",
+    "branch": "j804-windows",
+    "commit": null,
+    "provides": ["hk (vulkan_asahi.dll)", "zink", "d3d10umd UMD (g18d3d10.dll)"]
+  }
+}
