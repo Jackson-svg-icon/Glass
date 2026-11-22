@@ -662,6 +662,26 @@ static void b2_197_cases(void)
           model.gpu_off_calls);
 }
 
+/* D197c (item 20): the latched drop names the process it marked. */
+static void b2_197_latched_cases(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4];
+
+    begin("C", "b2_197_latched_drop_names_process");
+    t = b2_leaf_x(x, s);
+    proc.OwnerProcessId = (HANDLE)(uintptr_t)0x1234u;
+    proc.Flags = 0x2u;                                 /* a GDI process: guarded, markable */
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);   /* dropped */
+    CHECK(all_success(s, 4) && t != NULL && A.PagingFailureLatched == 1 && A.PagingDroppedUpdates >= 1 &&
+              A.PagingFailureLatchedProcessId == 0x1234 && A.PagingFailureLatchedProcessFlags == 0x2,
+          "the first drop's latched record names the process it marked: its owner pid and create flags (latched "
+          "%ld, pid 0x%lx, flags 0x%lx)", (long)A.PagingFailureLatched, (unsigned long)A.PagingFailureLatchedProcessId,
+          (unsigned long)A.PagingFailureLatchedProcessFlags);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -678,4 +698,5 @@ static void cases_boot2_paging(void)
     b2_m4_cases();
     b2_m1_cases();
     b2_197_cases();
+    b2_197_latched_cases();
 }
