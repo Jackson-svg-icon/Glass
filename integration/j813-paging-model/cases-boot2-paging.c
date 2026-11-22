@@ -786,6 +786,97 @@ static void b2_m4_dir_copy_cases(void)
           (long)before, (long)after, (unsigned long)first, (long)A.PagingReclaimNamesInvalidated);
 }
 
+/* ---- 8. The fresh reader at 01b242a5: C2, M3 (abort), L2, L9 ---- */
+
+static void b2_c2_cases(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW lt, u, dt, d2, st;
+    NTSTATUS s[8];
+    unsigned k = 0;
+    ULONG d = 0;
+    int ok;
+
+    /* C2a: B's directory restored by VidMm names B's leaf twin and an
+     * unowned twin U. */
+    begin("B", "b2_c2_rebuilt_directory_unowned_refused");
+    b2_world();
+    memset(vidmm_table_page, 0, sizeof(vidmm_table_page));
+    model_add_cpu_page(vidmm_table_page, U_LEAF_PA);
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[0] = vidmm_update(0, 0x3u, 0, 8192u, U_LEAF_VA, NULL, &proc, vidmm_table_page, 0);
+    lt = twin_of(U_LEAF_PA, &proc);
+    u = make_twin(UINT64_C(0x3d000000), NULL, 0);
+    memset(vidmm_table_page3, 0, sizeof(vidmm_table_page3));
+    model_add_cpu_page(vidmm_table_page3, U_DIR_PA);
+    if (lt != NULL && u != NULL) {
+        uint64_t e0 = (uint64_t)lt->HardwarePhysicalAddress.QuadPart | 0x3u;
+        uint64_t e1 = (uint64_t)u->HardwarePhysicalAddress.QuadPart | 0x3u;
+        memcpy(vidmm_table_page3 + 0 * 8, &e0, 8);
+        memcpy(vidmm_table_page3 + 1 * 8, &e1, 8);
+    }
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[1] = vidmm_update(1, 0x0u, 3u, 1u, 0, NULL, &proc, vidmm_table_page3, 0);
+    dt = twin_of(U_DIR_PA, &proc);
+    CHECK(all_success(s, 2) && lt != NULL && u != NULL && dt != NULL &&
+              table_entry_names(twin_get(dt, 0), (uint64_t)lt->HardwarePhysicalAddress.QuadPart) &&
+              twin_get(dt, 1) == 0u && page_get(vidmm_table_page3, 1) == 0u && A.PagingUnownedTwinRefused == 1 &&
+              process_marks(&d) >= 1 && d == AGXW_RULE_A_DETAIL_REBUILD,
+          "a rebuilt directory of B keeps B's own table and refuses the unowned twin: invalid in the twin and in "
+          "VidMm's page, counted, B marked as for any unresolved pointer (entries 0x%llx 0x%llx, refused %ld, "
+          "detail %lu)", dt ? (unsigned long long)twin_get(dt, 0) : 0ull,
+          dt ? (unsigned long long)twin_get(dt, 1) : 0ull, (long)A.PagingUnownedTwinRefused, (unsigned long)d);
+
+    /* C2b: a directory COPY of a pointer to an unowned twin into B's
+     * directory 2 (the source entry written past the commit, as an older
+     * rebuild could have left it). */
+    begin("B", "b2_c2_copy_directory_unowned_refused");
+    {
+        HANDLE x = (HANDLE)0x1301, y = (HANDLE)0x1302, tt = (HANDLE)0x1305, w = (HANDLE)0x1307,
+               w2 = (HANDLE)0x1309;
+        const unsigned dd = ntasi_agx_uat_index(&AgxwHardwareProfile(&A)->uat, U_LEAF_VA, 2);
+        DXGK_BUILDPAGINGBUFFER_COPY_RANGE r[1];
+        PAGXW_PAGE_TABLE_SHADOW d1;
+        PFN_NUMBER pfns[4];
+
+        ok = c_tables(x, y, tt);
+        s[0] = c_second_dir();
+        model_add_allocation(w);
+        model_add_allocation(w2);
+        for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_DIR_PA >> PAGE_SHIFT) + i);
+        s[1] = vidmm_map(&dev, w, 30100, 4, 0, pfns);
+        for (unsigned i = 0; i < 4u; i++) pfns[i] = (PFN_NUMBER)((U_P7_PA >> PAGE_SHIFT) + i);
+        s[2] = vidmm_map(&dev, w2, 30200, 4, 0, pfns);
+        memset(u_ptes, 0, sizeof(u_ptes));
+        for (unsigned i = 0; i < 4u; i++) u_ptes[i] = aperture_pte(30100 + i);
+        s[3] = vidmm_update(0, 0x0u, 20u, 4u, U_LEAF_VA + 5u * 16384u, w, &proc, vidmm_table_page, 0);
+        memset(u_ptes, 0, sizeof(u_ptes));
+        for (unsigned i = 0; i < 4u; i++) u_ptes[i] = aperture_pte(30200 + i);
+        s[4] = vidmm_update(0, 0x0u, 24u, 4u, U_LEAF_VA + 6u * 16384u, w2, &proc, vidmm_table_page, 0);
+        d1 = twin_of(U_DIR_PA, &proc);
+        u = make_twin(UINT64_C(0x3d000000), NULL, 0);
+        k = dd + 3u;
+        if (d1 != NULL && u != NULL) {
+            twin_set(d1, k, (uint64_t)u->HardwarePhysicalAddress.QuadPart | 0x3u);
+            d1->LeafSummaryValid = FALSE;
+        }
+        memset(r, 0, sizeof(r));
+        r[0].NumPageTableEntries = 1u;
+        r[0].SrcPageTableAddress = U_LEAF_VA + 5u * 16384u;
+        r[0].SrcStartPteIndex = k;
+        r[0].DstPageTableAddress = U_LEAF_VA + 6u * 16384u;
+        r[0].DstStartPteIndex = k;
+        s[5] = c_copy(r, 1u);
+        d2 = twin_of(U_P7_PA, &proc);
+        st = u;
+        CHECK(ok && all_success(s, 6) && d1 != NULL && st != NULL && d2 != NULL && twin_get(d2, k) == 0u &&
+                  A.PagingUnownedTwinRefused == 1 && A.PagingCopyEntriesInvalidated == 1,
+              "a directory COPY never puts a pointer to an unowned twin into B's tree: invalid, counted, marked as "
+              "for any unresolved pointer (tables %d, entry 0x%llx, refused %ld, copy invalidated %ld)", ok,
+              d2 ? (unsigned long long)twin_get(d2, k) : 0ull, (long)A.PagingUnownedTwinRefused,
+              (long)A.PagingCopyEntriesInvalidated);
+    }
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -805,4 +896,5 @@ static void cases_boot2_paging(void)
     b2_197_latched_cases();
     b2_k5_cases();
     b2_m4_dir_copy_cases();
+    b2_c2_cases();
 }

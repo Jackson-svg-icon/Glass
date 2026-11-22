@@ -88,3 +88,27 @@ Every other store into a twin writes 0.
 - M4e. VidMm copies directory or root entries (a root that grows or moves) with COPY. The destination now names child twins its summary does not hold, and LeafSummaryValid is still TRUE. When such a child is reclaimed for another process, M4 passes over the destination, so the freed record stays named by a live directory, which the next owner's twin then takes. Wanted: the entry written invalid, its owner marked (detail 40), counted once. Case b2_m4_reclaim_named_by_directory_copy.
 - M4f. The summary is only ever sound for what rule A needs: data frames, which only leaves name. Wanted: M4 uses the summary for leaf twins only. A twin whose level is not a known leaf (a directory, a root, a level never recorded, or a mixed one) is scanned whole: 2,048 words, and a reclaim is rare. That also covers writers 4 and 5, whose table pointers land in directory twins. Their leaves name driver pages, which are never a reserve twin's frame, so a leaf summary that misses them does not matter for M4. They are never an aperture page either, so it does not matter for rule A.
 - M4g. The header's "recorded when they are written" must hold at every level for the writers in this file. Wanted: COPY adds every valid entry it writes to the summary, at every level. Case b2_copy_directory_summary_holds_frame.
+
+## 8. The fresh reader at 01b242a5: C2, M3, L2, L9
+
+**C2. A user process's tree holds only that process's own twins.**
+
+The resolver's table-pointer admission (AgxwTwinEntriesResolveLocked, level other than 0) keeps a pointer to a twin that is "its own or one of no process". So a rebuilt directory, or a directory COPY, can point process P's tree at an unowned twin U. Two legs then escape both case B and case A:
+- an UPDATE of U with hProcess NULL waits for nothing (AgxwPagingWalkedBusyLocked wants a process) and marks nobody;
+- an UNMAP whose frames only U names is skipped by AgxwRangeWalkedInflightLocked, which passes over unowned twins.
+
+The path an unresolved table pointer takes today, which the rule keeps:
+- In a rebuild, the entry is written invalid in the new twin and, after the commit, in VidMm's page. It is counted (PagingRebuildInvalidatedEntries), and the owner is marked (rule A detail 28) and journalled (PagingDroppedUpdates). The UPDATE succeeds.
+- In a COPY, the entry is written invalid in the destination twin (COPY never writes VidMm's page). It is counted (PagingCopyEntriesInvalidated), and the destination's owner is marked (rule C detail 30) and journalled. The COPY succeeds.
+- Both paths mark the process.
+
+Cases:
+- C2a. A directory VidMm restored (a rebuild) names an unowned twin. Today it is kept. Wanted: invalid, counted once (PagingUnownedTwinRefused, registry AgxwP8UnownedTwinRefused), the process marked by the rebuild as today. Case b2_c2_rebuilt_directory_unowned_refused.
+- C2b. A directory COPY copies a pointer to an unowned twin into P's directory. Today it is copied. Wanted: invalid, counted once, marked as today. Case b2_c2_copy_directory_unowned_refused.
+- C2c. The paging process's own resolution (owner NULL) is unchanged: it may name unowned twins (the existing cases a13c, c13*).
+
+**M3 (abort). A twin zeroed in prepare is a change, even when the UPDATE then fails.** AgxwTwinZeroForNewUseLocked zeroes a found twin's valid entries in prepare and counts them in the transaction (ChangedValid). If the UPDATE then fails, the abort's scrub resets the count. The drop path prepares again, finds nothing valid, and issues no invalidate. Wanted: the zeroing is ended with the invalidate even on the abort, before the request returns. Case b2_m3_abort_zeroed_twin_flushes.
+
+**L2. A kept failure leaves the latched process stale.** AgxwPagingFailClosed replaces the latched detail, status and operation but not the latched process (item 20). The record can then name an earlier drop's process, or read 0/0, where the documentation says 0/0xffffffff. Wanted: replaced with the detail. For an UPDATE that is its hProcess; for any other operation it is "no process" (0, 0xffffffff). Case b2_l2_fail_closed_replaces_process.
+
+**L9. The M4 un-naming double-counts a walked owner.** It journals and marks the owner (detail 40), then AgxwPagingChangeEndLocked marks and journals it again as a walked change, which gives two drop records and two counts per twin. Wanted: one record. The owner's mark (detail 40) already refuses its submits. Case b2_l9_unname_walked_owner_once.
