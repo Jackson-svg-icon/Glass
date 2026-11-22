@@ -926,6 +926,22 @@ static void b2_l2_cases(void)
           "a kept failure replaces the latched record's process with its own, here none (0x%08x, failures %ld, pid "
           "0x%lx, flags 0x%lx)", s[4], (long)A.PagingFailureCount, (unsigned long)A.PagingFailureLatchedProcessId,
           (unsigned long)A.PagingFailureLatchedProcessFlags);
+
+    begin("C", "b2_l2_fail_closed_update_names_its_process");
+    t = b2_leaf_x(x, s);
+    two_processes();
+    proc.OwnerProcessId = (HANDLE)(uintptr_t)0x1234u;
+    proc.Flags = 0x2u;
+    procA.OwnerProcessId = (HANDLE)(uintptr_t)0x5678u;
+    procA.Flags = 0x0u;
+    memset(u_ptes, 0, sizeof(u_ptes));
+    s[3] = vidmm_update(0, 0x0u, 1u, 1u, U_LEAF_VA + 4096u, NULL, &proc, vidmm_table_page, 0);   /* dropped */
+    s[4] = vidmm_update(0, 0x0u, 0, 4u, U_LEAF_VA, NULL, &procA, NULL, 0);                         /* kept */
+    CHECK(all_success(s, 4) && t != NULL && !NT_SUCCESS(s[4]) && A.PagingFailureCount == 1 &&
+              A.PagingFailureLatchedProcessId == 0x5678 && A.PagingFailureLatchedProcessFlags == 0,
+          "a kept UPDATE failure replaces the latched record's process with the UPDATE's (0x%08x, failures %ld, "
+          "pid 0x%lx, flags 0x%lx)", s[4], (long)A.PagingFailureCount,
+          (unsigned long)A.PagingFailureLatchedProcessId, (unsigned long)A.PagingFailureLatchedProcessFlags);
 }
 
 static void cases_boot2_paging(void)
