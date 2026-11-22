@@ -279,6 +279,10 @@ typedef struct _AGXW_G17R_STATE {
     uint64_t ContextsWalkedRetired;
     volatile LONG WalkedSlotsRetired;
     volatile LONG WalkedHandOffsRefused;
+    /* Boot 2, item 17 (interlocked): submits AgxwG17RenderBindsDroppedLocked
+     * refused (reason 40), counted by the journal writer (its one SUBMIT /
+     * BINDS_DROPPED record), written by the flush beside the lift's (45). */
+    volatile LONG BindsDroppedRefused;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -324,6 +328,10 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
 {
     KIRQL irql;
 
+    /* Boot 2, item 17: AgxwG17RenderBindsDroppedLocked's refusal is the only
+     * SUBMIT / BINDS_DROPPED record; its count survives the ring's wrap. */
+    if (Ddi == AGXW_G17_DDI_SUBMIT && Reason == AGXW_G17_REASON_BINDS_DROPPED)
+        (VOID)InterlockedIncrement(&St->BindsDroppedRefused);
     KeAcquireSpinLock(&St->JournalLock, &irql);
     agxw_g17_ddi_journal_record(&St->Journal, Ddi, Reason, (int32_t)Status, Where, Detail);
     KeReleaseSpinLock(&St->JournalLock, irql);
@@ -807,22 +815,45 @@ static VOID AgxwG17rWriteSetRootCounts(AGXW_G17R_STATE *St, HANDLE Key)
     }
 }
 
-/* Boot 2 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md W12):
- * counts that must survive the journal ring's wrap, as driver-key REG_DWORDs
- * next to the journal, at every journal write (PASSIVE, the flush owner),
- * from the first write on. AgxwG17WalkedSlotsRetired: walked TTBAT contexts
- * whose VM went, retired until reboot (M3's call (c)).
- * AgxwG17WalkedHandOffsRefused: hand-offs refused because the retained job's
- * context was walked. */
+/* Boot 2 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md W12,
+ * C1-C5): counts that must survive the journal ring's wrap, as driver-key
+ * REG_DWORDs next to the journal, at every journal write (PASSIVE, the flush
+ * owner), from the first write on; not inside AgxwG17rWriteSetRootCounts,
+ * which waits for a SetRoot. A refusal or failure makes the write urgent
+ * (written and ZwFlushKey'd at once); others, at most once a second. The
+ * adapter's counters are not reset by a TDR; the next boot's first journal
+ * write replaces them.
+ * - AgxwG17WalkedSlotsRetired: walked TTBAT contexts whose VM went, retired
+ *   until reboot (M3's call (c)); AgxwG17WalkedHandOffsRefused: hand-offs
+ *   refused because the retained job's context was walked.
+ * - Item 17: AgxwRefusedFence{Seen,Completed,Covered,LateSilenced,Overflow}
+ *   (178-fence's adapter counters); AgxwSubmitOutOfOrder (F1);
+ *   AgxwJ813NoProducerRefused, the total over the kinds (the lift's
+ *   refusals, reason 45); AgxwG17BindsDroppedRefused (reason 40). */
 static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 {
-    static const PCWSTR names[2] = {L"AgxwG17WalkedSlotsRetired", L"AgxwG17WalkedHandOffsRefused"};
+    static const PCWSTR names[10] = {
+        L"AgxwG17WalkedSlotsRetired",   L"AgxwG17WalkedHandOffsRefused", L"AgxwRefusedFenceSeen",
+        L"AgxwRefusedFenceCompleted",   L"AgxwRefusedFenceCovered",      L"AgxwRefusedFenceLateSilenced",
+        L"AgxwRefusedFenceOverflow",    L"AgxwSubmitOutOfOrder",         L"AgxwJ813NoProducerRefused",
+        L"AgxwG17BindsDroppedRefused"};
+    PAGXW_ADAPTER adapter = St->Adapter;
     UNICODE_STRING name;
-    ULONG values[2];
+    ULONG values[10];
     ULONG i;
 
     values[0] = (ULONG)InterlockedCompareExchange(&St->WalkedSlotsRetired, 0, 0);
     values[1] = (ULONG)InterlockedCompareExchange(&St->WalkedHandOffsRefused, 0, 0);
+    values[2] = (ULONG)InterlockedCompareExchange(&adapter->RefusedFenceSeen, 0, 0);
+    values[3] = (ULONG)InterlockedCompareExchange(&adapter->RefusedFenceCompleted, 0, 0);
+    values[4] = (ULONG)InterlockedCompareExchange(&adapter->RefusedFenceCovered, 0, 0);
+    values[5] = (ULONG)InterlockedCompareExchange(&adapter->RefusedFenceLateSilenced, 0, 0);
+    values[6] = (ULONG)InterlockedCompareExchange(&adapter->RefusedFenceOverflow, 0, 0);
+    values[7] = (ULONG)InterlockedCompareExchange(&adapter->SubmitOutOfOrder, 0, 0);
+    values[8] = 0u;
+    for (i = 0; i < AGXW_J813_NP_KINDS; i++)
+        values[8] += (ULONG)InterlockedCompareExchange(&adapter->J813NoProducerRefused[i], 0, 0);
+    values[9] = (ULONG)InterlockedCompareExchange(&St->BindsDroppedRefused, 0, 0);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);

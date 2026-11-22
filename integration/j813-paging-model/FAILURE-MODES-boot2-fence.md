@@ -223,3 +223,91 @@ handle the paging notes already compare).
   Both are driver-key REG_DWORDs, written by the journal's flush writer
   (AgxwG17RenderFlushJournal), at PASSIVE, at every journal write. Case c3 reads them from the
   model's registry.
+
+## F1 (R): a refused fence counted before an older fence that entered after it
+
+The design at 118ba1ad (178-fence):
+- A refused fence R waits for its predecessor: the newest fence that entered either submit DDI before
+  it (AgxwCompletionNoteSubmitFence, Completion.c:822-843).
+- The newest never moves back.
+- So a fence A with P < A < R that enters after R is nobody's predecessor. When P completes, R counts
+  and the notion moves to R while A still runs. QueryCurrentFence then answers R, and Windows may
+  retire A's memory.
+
+What Microsoft's pages say (from the pages as known, not re-read today):
+- The refused fence "will be treated as completed after all previous packets on the hardware have
+  been finished".
+- DMA_COMPLETED, QueryCurrentFence and DmaPreempted.LastCompletedFenceId are single values. Both of
+  these only make sense if one node's fences enter in increasing order.
+- No page I know says that the submit DDIs of one node are serialized.
+- Resubmissions after DMA_PREEMPTED re-enter with their old IDs (Flags.Resubmission).
+
+The rule: a fence on DxgkDdiSubmitCommandVirtual is accepted only if it is not older than the newest
+fence that entered either submit DDI before it, or it is a flagged resubmission. An older one is
+refused before anything runs.
+
+Why that is enough: AgxwCompletionNoteSubmitFence's compare-exchange orders the entries.
+- Every accepted fence A was the newest when it entered.
+- So for any refused R, every accepted A older than R entered before R, and so is at or below R's
+  predecessor P.
+- R counts only once the notion reaches P, which is at or above A.
+
+- **R1. A first-time entry after a newer fence (the bug).** Sequence: 11 accepted; 13 refused
+  (predecessor 11); 12 enters. 12 must be refused, with nothing queued, so 13 can never count while
+  12 runs. Case r1.
+- **R2. Two submit DDIs of one node at once (the executor's case (b)).** Y's DDI for 13 enters (its
+  noting) before X's DDI for 12 enters. X runs to its answer while Y is still inside its DDI, and
+  then Y refuses 13. X must be refused: it entered after a newer fence. Case r2 interleaves the
+  real functions: the noting, X's whole DDI, then Y's answer.
+- **R2b. The same race across the two DDIs.** The legacy DxgkDdiSubmitCommand (a paging fence 13)
+  enters before the virtual DDI's 12. 12 must be refused. Case r3.
+- **R3. A flagged resubmission of an older fence is still admitted.** That is the preempt path. Case
+  r4, a guard.
+- **R4. A repeat of the newest fence (F == predecessor) is unchanged.** That is F2's case, deferred.
+  Existing case f7 covers it.
+- **R5. The refused out-of-order fence counts only as covered.** A newer completion covers it, never
+  early. f17 covers the case of a newer fence accepted first, and r1 checks the counters.
+- **R6. A legacy out-of-order entry cannot be refused.** DxgkDdiSubmitCommand never refuses. It is
+  counted and journalled. Its packet is CPU-completed: the paging work runs in BuildPagingBuffer, so
+  no GPU memory access waits on it. Case r5.
+- **R7. The first fence, with no predecessor, and a fence after the wrap.** UINT_MAX then 0 is
+  newer, so both are admitted. Case r6, a guard.
+- **R8. Evidence.**
+  - Every out-of-order entry is counted in SubmitOutOfOrder: a new adapter LONG, appended, which
+    takes the tail padding.
+  - It is journalled as SUBMIT / FENCE_REFUSED, status AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER
+    (0x15), detail the newest << 32 | the fence: the first 16, then powers of two.
+  - Cases r1 and r5 check both.
+
+## Item 17 (C): counts in their own REG_DWORDs
+
+On boot 178 the DDI journal's ring of 64 wrapped: 3,131 entries, mostly CREATE/DESTROY_DEVICE from
+dwm's restart loop. The refused fence's entries were gone before the read.
+
+The counts below are now written as driver-key REG_DWORDs. AgxwG17RenderFlushJournal writes them right
+after AgxwG17rWriteSetRootCounts, at every journal write, at PASSIVE, as the flush owner:
+- AgxwRefusedFenceSeen, AgxwRefusedFenceCompleted, AgxwRefusedFenceCovered,
+  AgxwRefusedFenceLateSilenced and AgxwRefusedFenceOverflow;
+- AgxwSubmitOutOfOrder (F1);
+- AgxwJ813NoProducerRefused: the total over the kinds;
+- AgxwG17BindsDroppedRefused: a new count of the submits AgxwG17RenderBindsDroppedLocked refused.
+  It settles whether a refusal was a dropped-update mark (reason 40) or the lift (45).
+
+- **C1. A count written only inside WriteSetRootCounts.** That function returns early until a
+  SetRoot has been seen. The counts are written by their own function. Case k1 has no SetRoot.
+- **C2. A count read from the wrong field, or summed wrong.** Case k1 sets every source to a
+  distinct value.
+- **C3. The binds-dropped count incremented on a path that does not refuse.** It is incremented
+  only on the refusing return. Case k1 drives the real AgxwG17RenderBindsDroppedLocked.
+- **C4. A name the sheet does not know.** The names are fixed here and in the case.
+- **C5. A count written once and then stale.** It must be written at every journal write. Case k2.
+
+When they are written, and what survives:
+- Refusals and failures set JournalUrgent, so their write comes at once and is followed by
+  ZwFlushKey. Other writes happen at most once a second.
+- The adapter's counters are not reset by a TDR. The driver key outlives the TDR, so the values
+  survive it.
+- At shutdown, an urgent write has already been flushed to the hive. A later non-urgent write reaches
+  disk at the hive's lazy flush or at a clean shutdown; a crash can lose it.
+- The next boot's driver overwrites the values at its first journal write, so the read must come
+  before the next boot's driver starts.

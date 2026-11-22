@@ -1118,6 +1118,11 @@ _Static_assert(sizeof(AGXW_FLIP_DROP_ENTRY) == 32u,
 #define AGXW_REFUSED_FENCE_JOURNAL_REPEATED 0x12
 #define AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW 0x13
 #define AGXW_REFUSED_FENCE_JOURNAL_SILENCED 0x14
+/* Boot 2, F1 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md R8):
+ * a fence that entered older than the newest that entered before it, on
+ * SUBMIT: refused (the virtual DDI) or only counted (the legacy one); where =
+ * such entries so far, detail = the newest << 32 | fence. */
+#define AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER 0x15
 #define AGXW_REFUSED_FENCE_JOURNAL_FIRST 16u
 
 typedef struct _AGXW_ADAPTER {
@@ -4150,6 +4155,10 @@ typedef struct _AGXW_ADAPTER {
      * allocations Windows has destroyed whose destroy we deferred
      * (DestroyPending) that a MAP over their range unmapped first. */
     volatile LONG PagingMapDestroyPendingUnmapped;
+    /* Boot 2, F1 (FAILURE-MODES-boot2-fence.md R8), appended: fences that
+     * entered either submit DDI older than the newest that entered before
+     * them (AgxwCompletionSubmitOutOfOrder). */
+    volatile LONG SubmitOutOfOrder;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4535,7 +4544,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bd90 for part 8's UNMAP handle mismatches (P2, appended);
  * -> 0x5bd90 still with part 8's dead entries a MAP unmapped (N2, appended: the
  *    LONG takes the tail padding at 0x5bd8c);
- * -> 0x5bd98 for part 8's destroy-pending entries a MAP unmapped (appended). */
+ * -> 0x5bd98 for part 8's destroy-pending entries a MAP unmapped (appended);
+ * -> 0x5bd98 still with boot 2's F1 out-of-order count (appended: the LONG
+ *    takes the tail padding at 0x5bd94). */
 _Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd98u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
@@ -6674,6 +6685,15 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
 LONG64 AgxwCompletionNoteSubmitFence(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ UINT SubmissionFenceId);
+/* Boot 2, F1 (FAILURE-MODES-boot2-fence.md R1-R8). Right after
+ * AgxwCompletionNoteSubmitFence: TRUE when the fence entered older than the
+ * newest that entered before it (Newest, its return) and is not a flagged
+ * resubmission. Counted and journalled; the virtual DDI then refuses it. */
+BOOLEAN AgxwCompletionSubmitOutOfOrder(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ UINT SubmissionFenceId,
+    _In_ LONG64 Newest,
+    _In_ BOOLEAN Resubmission);
 /* DxgkDdiSubmitCommandVirtual answered STATUS_INVALID_PARAMETER: the fence
  * counts as completed once LastCompletedFence reaches Predecessor (the
  * AgxwCompletionNoteSubmitFence value). Never reported as DMA_COMPLETED.

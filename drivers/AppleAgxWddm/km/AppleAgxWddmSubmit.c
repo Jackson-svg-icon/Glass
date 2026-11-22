@@ -9608,6 +9608,15 @@ NTSTATUS AgxwSubmitCommandVirtual(
     /* 178-fence: the fence's predecessor, taken before any exit. */
     predecessor = AgxwCompletionNoteSubmitFence(
         adapter, pSubmitCommand->SubmissionFenceId);
+    /* Boot 2, F1 (FAILURE-MODES-boot2-fence.md R1-R8): a fence older than one
+     * that already entered either submit DDI, and not a flagged resubmission,
+     * is refused before anything runs, so no refused fence can count while it
+     * runs. It counts once that newer fence is reported: covered, never early. */
+    if (AgxwCompletionSubmitOutOfOrder(
+            adapter, pSubmitCommand->SubmissionFenceId, predecessor,
+            pSubmitCommand->Flags.Resubmission ? TRUE : FALSE))
+        return AgxwSubmitVirtualAnswer(
+            adapter, pSubmitCommand, predecessor, STATUS_INVALID_PARAMETER);
     /* DxgkDdiSubmitCommandVirtual accepts only success or invalid parameter.
      * A TDR closes the drain gate before dxgkrnl stops every racing submit;
      * reject that unaccepted packet through the DDI's ordered error path. */

@@ -169,7 +169,7 @@ FENCE_OPTIONAL_FUNCTIONS = [
     ('c', 'AgxwCompletionSynchronizedRefused', None),
     ('c', 'AgxwCompletionDrainRefusedFences',
      'BOOLEAN AgxwCompletionDrainRefusedFences(PAGXW_ADAPTER A) { (void)A; return FALSE; }'),
-    ('s', 'AgxwSubmitVirtualAnswer', None),
+    ('s', 'AgxwSubmitVirtualAnswer', None), ('c', 'AgxwCompletionSubmitOutOfOrder', None),
     ('s', 'AgxwSubmitAdapterAdmitsLocked',
      'static NTSTATUS AgxwSubmitAdapterAdmitsLocked(PAGXW_ADAPTER adapter) {'
      ' if (InterlockedCompareExchange(&adapter->PagingPoisoned, 0, 0) != 0) return STATUS_DEVICE_HARDWARE_ERROR;'
@@ -186,6 +186,7 @@ FENCE_HEADER_DEFINES = ['AGXW_SUBMIT_LATENCY_SLOTS', 'AGXW_REFUSED_FENCE_SLOTS',
                         'AGXW_REFUSED_FENCE_JOURNAL_QUEUED', 'AGXW_REFUSED_FENCE_JOURNAL_COMPLETED',
                         'AGXW_REFUSED_FENCE_JOURNAL_REPEATED', 'AGXW_REFUSED_FENCE_JOURNAL_OVERFLOW',
                         'AGXW_REFUSED_FENCE_JOURNAL_FIRST', 'AGXW_REFUSED_FENCE_JOURNAL_SILENCED',
+                        'AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER',
                         'AGXW_J813_FD_SITE_VALIDATE', 'AGXW_J813_FD_SITE_DISPATCH']
 # The seventh program (setroot, REFUSALS-FATAL bug 4): the paging program's code with the real G17 backend of
 # km/AppleAgxWddmG17Render.c, these functions copied by name when the tree has them (the last is bug 4's fix);
@@ -292,7 +293,10 @@ LOST_FUNCTIONS = ['AgxwG17rState', 'AgxwG17rSyncOutstanding', 'AgxwG17rDropOutst
                   'AgxwG17RenderService', 'AgxwG17RenderTimeout',
                   # M3's call (c): the VM slot allocator, the hand-off, the flush writer (the counts).
                   'AgxwG17rFindHandOffLocked', 'AgxwG17rVmCreate', 'AgxwG17rWriteSetRootCounts',
-                  'AgxwG17RenderFlushJournal']
+                  'AgxwG17RenderFlushJournal',
+                  # Item 17: the binds-dropped refusal, whose count the flush writes; items 17 and 18: the
+                  # journal's writer itself.
+                  'AgxwG17RenderBindsDroppedLocked', 'AgxwG17rRequestFlush', 'AgxwG17rRecord']
 # Each rule's own (absent before it: the cases FAIL, against fence-cases-boot2.c's stand-in when it needs one).
 LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'AgxwG17RenderProcessWalkedLocked',
                            'AgxwG17RenderProcessInflightLocked', 'AgxwG17rWriteBoot2Counts']

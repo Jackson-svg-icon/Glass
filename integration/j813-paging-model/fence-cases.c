@@ -728,6 +728,10 @@ static void g1_late_completion_silenced(void)
     fend();
 }
 
+/* Boot 2's cases (fence-cases-boot2.c, FAILURE-MODES-boot2-fence.md R). */
+#define BOOT2_FENCE_CASES
+#include "fence-cases-boot2.c"
+
 int main(void)
 {
     f1_refused_idle();
@@ -763,6 +767,7 @@ int main(void)
     fexit_case("e12_dma_fetch", E_DMA_FETCH, AGXW_G17_REASON_DMA_FETCH);
     fexit_case("e13_session_lost", E_LOST, AGXW_G17_REASON_LOST);
     g1_late_completion_silenced();
+    boot2_fence_cases();
     printf("FENCE END failures=%u\n", ffails);
     return 0;
 }
