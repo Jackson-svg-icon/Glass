@@ -4385,7 +4385,11 @@ static NTSTATUS AgxwApertureMapUnmapDeadLocked(
             return STATUS_SUCCESS;
         RtlZeroMemory(&unmap.UnmapApertureSegment, sizeof(unmap.UnmapApertureSegment));
         unmap.UnmapApertureSegment.hDevice = dead->Device;
-        unmap.UnmapApertureSegment.hAllocation = dead->Allocation;
+        /* Boot 2 (K5): the allocation the entry resolved to at MAP (M2), not
+         * a recorded open handle no live allocation has, so the implied
+         * UNMAP is no handle mismatch. */
+        unmap.UnmapApertureSegment.hAllocation =
+            dead->ResolvedAllocation != NULL ? dead->ResolvedAllocation : dead->Allocation;
         unmap.UnmapApertureSegment.SegmentId = AGXW_SEGMENT_APERTURE;
         unmap.UnmapApertureSegment.OffsetInPages = dead->OffsetInPages;
         unmap.UnmapApertureSegment.NumberOfPages = dead->NumberOfPages;
