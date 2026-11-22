@@ -329,7 +329,7 @@ LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17rNoteWalkedLocked', 'Ag
                            'AgxwG17rDrainPendingLocked', 'AgxwG17rServiceActiveLocked',
                            'AgxwG17RenderSetRootLocked', 'AgxwG17RenderProcessPublishedLocked',
                            'AgxwG17RenderFlushAsidLocked']
-LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_G17R_STATE']
+LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_LEAF_EDIT', 'AGXW_G17R_STATE']
 
 
 def lost(tree, d, out):
