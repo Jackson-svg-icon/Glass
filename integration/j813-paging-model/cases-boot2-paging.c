@@ -370,6 +370,76 @@ static void b2_m3_copy_over_valid_flushes(void)
           model.g17_flush_notes);
 }
 
+/* Case B: B walked, its job in flight (clearing after `clear` waits, 0
+ * never). */
+static void b2_walked(BOOLEAN inflight, unsigned clear)
+{
+    model.walked[model.walkeds++] = &proc;
+    if (inflight)
+        model.inflight[model.inflights++] = &proc;
+    model.inflight_clear_after = clear;
+}
+
+static void b2_m3_case_b(void)
+{
+    HANDLE x = (HANDLE)0x1301;
+    PAGXW_PAGE_TABLE_SHADOW t;
+    NTSTATUS s[4];
+
+    /* MB1: an ordinary allocation's unmap under the walked job. */
+    begin("A", "b2_m3_unmap_waits_for_walked_job");
+    t = b2_leaf_x(x, s);
+    b2_walked(TRUE, 5u);
+    s[3] = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.delays >= 5u &&
+              model.delay_with_lock == 0u && model.gpu_off_calls == 0u && A.PagingWalkedWaits == 1 &&
+              A.PagingWalkedWaitLongestMs >= 1,
+          "an unmap of an ordinary allocation whose leaf a walked process holds waits, outside DeviceLock, until "
+          "that process has nothing in flight, then completes (waits %u, with lock %u, offs %u, walked waits %ld, "
+          "longest %ld ms)", model.delays, model.delay_with_lock, model.gpu_off_calls, (long)A.PagingWalkedWaits,
+          (long)A.PagingWalkedWaitLongestMs);
+
+    /* MB2: the job hung. */
+    begin("A", "b2_m3_unmap_hung_job_gpu_off");
+    t = b2_leaf_x(x, s);
+    b2_walked(TRUE, 0u);
+    s[3] = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.gpu_off_calls == 1u &&
+              A.G17GpuOff == 1 && model.delays >= 1000u && model.delay_with_lock == 0u &&
+              A.PagingWalkedWaitOffs == 1,
+          "with the walked job hung, the unmap takes the GPU off, confirmed, past the bound, before it applies and "
+          "returns (offs %u, dead %ld, waits %u, walked offs %ld)", model.gpu_off_calls, (long)A.G17GpuOff,
+          model.delays, (long)A.PagingWalkedWaitOffs);
+
+    /* MB3: an UPDATE of the walked process with its work in flight. */
+    begin("A", "b2_m3_update_waits_for_walked_job");
+    t = b2_leaf_x(x, s);
+    b2_walked(TRUE, 3u);
+    s[3] = b2_invalidate_leaf0();
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.delays >= 3u &&
+              model.delay_with_lock == 0u && model.gpu_off_calls == 0u && A.PagingWalkedWaits == 1,
+          "an UPDATE of a walked process with work in flight waits outside DeviceLock until none is, then "
+          "applies (waits %u, with lock %u, offs %u)", model.delays, model.delay_with_lock, model.gpu_off_calls);
+
+    begin("A", "b2_m3_update_hung_job_gpu_off");
+    t = b2_leaf_x(x, s);
+    b2_walked(TRUE, 0u);
+    s[3] = b2_invalidate_leaf0();
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.gpu_off_calls == 1u &&
+              A.G17GpuOff == 1 && model.delay_with_lock == 0u && A.PagingWalkedWaitOffs == 1,
+          "an UPDATE of a walked process whose job hung takes the GPU off, confirmed, past the bound, then applies "
+          "(offs %u, dead %ld)", model.gpu_off_calls, (long)A.G17GpuOff);
+
+    /* MB4: walked with nothing in flight waits for nothing. */
+    begin("A", "b2_m3_unmap_idle_walked_no_wait");
+    t = b2_leaf_x(x, s);
+    b2_walked(FALSE, 0u);
+    s[3] = vidmm_unmap(&dev, x, 20000, 4);
+    CHECK(all_success(s, 4) && t != NULL && twin_get(t, 0) == 0u && model.delays == 0u &&
+              model.gpu_off_calls == 0u && A.PagingWalkedWaits == 0,
+          "a walked process with nothing in flight costs its unmap no wait (waits %u)", model.delays);
+}
+
 static void cases_boot2_paging(void)
 {
     b2_rebuild_dead_allocation_frame();
@@ -381,4 +451,5 @@ static void cases_boot2_paging(void)
     b2_m3_unmap_nothing_revoked_flushes();
     b2_m3_update_flush_cases();
     b2_m3_copy_over_valid_flushes();
+    b2_m3_case_b();
 }
