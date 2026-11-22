@@ -8425,6 +8425,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     if (cmdbuf == NULL || preflight == NULL || memory == NULL ||
         transaction == NULL || publication == NULL) {
         status = STATUS_INSUFFICIENT_RESOURCES;
+        if (AgxwUsesG17Backend(adapter))
+            AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
+                                 status, (0x24u << 24), pSubmitCommand->SubmissionFenceId);
         goto out;
     }
     diag_stage = 5;
@@ -8455,8 +8458,12 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     perf_lock_held = perf_scope.active != 0u ? TRUE : FALSE;
     diag_stage = 6;
     status = AgxwSubmitAdapterAdmitsLocked(adapter);
-    if (!NT_SUCCESS(status))
+    if (!NT_SUCCESS(status)) {
+        if (AgxwUsesG17Backend(adapter))
+            AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
+                                 status, (0x25u << 24), pSubmitCommand->SubmissionFenceId);
         goto unlock;
+    }
     if (AgxwUsesG17Backend(adapter)) {
         /* J813 G17 render-only adapter: none of the G14 stages below apply. */
         BOOLEAN arm_poll = FALSE;
@@ -9655,9 +9662,14 @@ NTSTATUS AgxwSubmitCommandVirtual(
      * runs. It counts once that newer fence is reported: covered, never early. */
     if (AgxwCompletionSubmitOutOfOrder(
             adapter, pSubmitCommand->SubmissionFenceId, predecessor,
-            pSubmitCommand->Flags.Resubmission ? TRUE : FALSE))
+            pSubmitCommand->Flags.Resubmission ? TRUE : FALSE)) {
+        if (AgxwUsesG17Backend(adapter))
+            AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
+                                 STATUS_INVALID_PARAMETER, (0x21u << 24) | ((ULONG)pSubmitCommand->Flags.Value & 0xffffu),
+                                 ((ULONGLONG)predecessor << 32) | pSubmitCommand->SubmissionFenceId);
         return AgxwSubmitVirtualAnswer(
             adapter, pSubmitCommand, predecessor, STATUS_INVALID_PARAMETER);
+    }
     /* DxgkDdiSubmitCommandVirtual accepts only success or invalid parameter.
      * A TDR closes the drain gate before dxgkrnl stops every racing submit;
      * reject that unaccepted packet through the DDI's ordered error path. */
@@ -9669,6 +9681,10 @@ NTSTATUS AgxwSubmitCommandVirtual(
             AgxwG17RenderJournalPresentDrainRefused(
                 adapter, (ULONG)pSubmitCommand->Flags.Value,
                 (ULONG)pSubmitCommand->SubmissionFenceId);
+        if (AgxwUsesG17Backend(adapter))
+            AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
+                                 STATUS_INVALID_PARAMETER, (0x22u << 24) | ((ULONG)pSubmitCommand->Flags.Value & 0xffffu),
+                                 ((ULONGLONG)predecessor << 32) | pSubmitCommand->SubmissionFenceId);
         return AgxwSubmitVirtualAnswer(
             adapter, pSubmitCommand, predecessor, STATUS_INVALID_PARAMETER);
     }

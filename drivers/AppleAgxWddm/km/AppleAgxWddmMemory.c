@@ -11090,18 +11090,38 @@ static NTSTATUS AgxwStandardNativeReadyLocked(PAGXW_ADAPTER Adapter,
 {
     if (!AgxwStandardPrimary(Allocation) || Allocation->PrimaryCpuWriteActive ||
         Allocation->PrimaryCpuWriteFailed || Allocation->FallbackRecords == NULL ||
-        Allocation->ShadowPageCount == 0 || Allocation->StandardGpuActive)
+        Allocation->ShadowPageCount == 0 || Allocation->StandardGpuActive) {
+        ULONG mask =
+            (!AgxwStandardPrimary(Allocation) ? (1u << 0) : 0u) |
+            (Allocation != NULL && Allocation->PrimaryCpuWriteActive ? (1u << 1) : 0u) |
+            (Allocation != NULL && Allocation->PrimaryCpuWriteFailed ? (1u << 2) : 0u) |
+            (Allocation == NULL || Allocation->FallbackRecords == NULL ||
+                     Allocation->ShadowPageCount == 0
+                 ? (1u << 3) : 0u) |
+            (Allocation != NULL && Allocation->StandardGpuActive ? (1u << 4) : 0u);
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                             STATUS_DEVICE_BUSY, (0x15u << 24) | mask,
+                             Allocation != NULL ? (ULONGLONG)Allocation->ShadowPageCount : 0u);
         return STATUS_DEVICE_BUSY;
+    }
     for (SIZE_T i = 0; i < Allocation->ShadowPageCount; i++) {
         PAGXW_ALLOCATION_FALLBACK_RECORD r = &Allocation->FallbackRecords[i];
-        if (r->State != 2 || r->Allocation != Allocation || r->PageIndex != i ||
-            !r->Page.bound || r->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES ||
-            r->Backing.CpuAddress == NULL || r->Backing.Mdl == NULL ||
-            r->Backing.CacheType != MmNonCached || r->Alias.Mdl == NULL ||
-            r->Alias.CacheType != MmWriteCombined ||
-            !AgxwMemorySourceAliasMatches(&r->Alias, r->Page.source_pa) ||
-            !AgxwAllocationSourcePagesMapped(Adapter, Allocation, r->Page.source_pa))
+        ULONG mask =
+            (r->State != 2 ? (1u << 5) : 0u) |
+            (r->Allocation != Allocation || r->PageIndex != i ? (1u << 6) : 0u) |
+            (!r->Page.bound || r->Page.source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES ? (1u << 7) : 0u) |
+            (r->Backing.CpuAddress == NULL || r->Backing.Mdl == NULL ? (1u << 8) : 0u) |
+            (r->Backing.CacheType != MmNonCached ? (1u << 9) : 0u) |
+            (r->Alias.Mdl == NULL || r->Alias.CacheType != MmWriteCombined ? (1u << 10) : 0u) |
+            (!AgxwMemorySourceAliasMatches(&r->Alias, r->Page.source_pa) ? (1u << 11) : 0u) |
+            (!AgxwAllocationSourcePagesMapped(Adapter, Allocation, r->Page.source_pa) ? (1u << 12) : 0u);
+        if (mask != 0u) {
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                 STATUS_INVALID_DEVICE_STATE,
+                                 (0x15u << 24) | (((ULONG)r->State & 0xfu) << 16) | mask,
+                                 ((ULONGLONG)i << 32) | (ULONGLONG)Allocation->ShadowPageCount);
             return STATUS_INVALID_DEVICE_STATE;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -11262,13 +11282,21 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     uint64_t capacity = 0;
     AGXW_PRIMARY_WRITE_SET *set;
     NTSTATUS status;
+    uint32_t fail_site = 0u;
+    uint32_t fail_range = 0u;
+    uint64_t fail_detail = 0u;
     if (Set == NULL) return STATUS_INVALID_PARAMETER;
     *Set = NULL;
     if (Adapter == NULL || Private == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
         AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813 ||
         agxw_profile_submit_private_validate(AgxwHardwareProfile(Adapter),
-            Private, Bytes) != 0) return STATUS_INVALID_PARAMETER;
+            Private, Bytes) != 0) {
+        if (Adapter != NULL)
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                 STATUS_INVALID_PARAMETER, (1u << 24) | (VmId & 0xffu), Bytes);
+        return STATUS_INVALID_PARAMETER;
+    }
     if (!Adapter->G17PrimaryWriteContract)
         return Private->version == AGXW_SUBMIT_PRIVATE_VERSION_V6
             ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
@@ -11281,11 +11309,20 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     for (uint32_t i = 0; i < count; i++)
         capacity += ((ranges[i].gpu_va + ranges[i].length - 1u) >> 14) -
                     (ranges[i].gpu_va >> 14) + 1u;
-    if (capacity > AGXW_MAX_PRIMARY_REFERENCE_PAGES) return STATUS_INVALID_PARAMETER;
+    if (capacity > AGXW_MAX_PRIMARY_REFERENCE_PAGES) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                             STATUS_INVALID_PARAMETER, (3u << 24) | ((count & 0xffffu) << 8) | (VmId & 0xffu),
+                             capacity);
+        return STATUS_INVALID_PARAMETER;
+    }
     set = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         FIELD_OFFSET(AGXW_PRIMARY_WRITE_SET, Pages) +
             (SIZE_T)capacity * sizeof(set->Pages[0]), 'wPGA');
-    if (set == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    if (set == NULL) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                             STATUS_INSUFFICIENT_RESOURCES, (4u << 24) | (VmId & 0xffu), capacity);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     set->VmId = VmId;
     set->Capacity = (uint32_t)capacity;
     *Set = set;
@@ -11309,8 +11346,11 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                 NULL,
 #endif
                 &physical);
-            if (!NT_SUCCESS(status)) goto Fail;
+            if (!NT_SUCCESS(status)) {
+                fail_site = 5u; fail_range = i; fail_detail = va; goto Fail;
+            }
             if (set->Count >= set->Capacity) {
+                fail_site = 6u; fail_range = i; fail_detail = va;
                 status = STATUS_INVALID_DEVICE_STATE; goto Fail;
             }
             set->Pages[set->Count].VirtualAddress = va;
@@ -11320,10 +11360,20 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             status = AgxwFindAllocationShadowPhysicalLocked(Adapter, physical,
                 &allocation, &page_index);
             if (status == STATUS_NOT_FOUND) continue; /* ordinary direct leaf */
-            if (!NT_SUCCESS(status)) goto Fail;
+            if (!NT_SUCCESS(status)) {
+                fail_site = 7u; fail_range = i; fail_detail = physical; goto Fail;
+            }
             if (!allocation->Plan.primary && !allocation->DirectScanout) continue;
             record = AgxwMemoryFallbackAtLocked(allocation, page_index);
             if (!AgxwPrimaryWriteAllocationValid(allocation) || record == NULL) {
+                fail_site = 8u; fail_range = i;
+                fail_detail = ((ULONGLONG)allocation->Plan.flags << 32) |
+                              ((ULONGLONG)(allocation->Plan.native_local ? 1u : 0u) << 16) |
+                              ((ULONGLONG)(allocation->ContentDonor != NULL ? 1u : 0u) << 17) |
+                              ((ULONGLONG)(allocation->PrimaryCpuWriteActive ? 1u : 0u) << 18) |
+                              ((ULONGLONG)(allocation->PrimaryCpuWriteFailed ? 1u : 0u) << 19) |
+                              ((ULONGLONG)(record == NULL ? 1u : 0u) << 20) |
+                              (page_index & 0xffffu);
                 status = STATUS_DEVICE_BUSY; goto Fail;
             }
             if (i >= read_count && !AgxwStandardPrimary(allocation)) {
@@ -11343,17 +11393,28 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             }
             status = AgxwReferenceAllocationShadowPhysicalForSubmissionLocked(
                 Adapter, physical, &set->Pages[set->Count - 1u].Reference);
-            if (!NT_SUCCESS(status)) goto Fail;
+            if (!NT_SUCCESS(status)) {
+                fail_site = 9u; fail_range = i; fail_detail = va; goto Fail;
+            }
             if (i >= read_count &&
                 InterlockedIncrement(&allocation->PrimaryWriteReferenceCount) <= 0) {
                 (VOID)InterlockedDecrement(&allocation->PrimaryWriteReferenceCount);
                 set->Pages[set->Count - 1u].Write = FALSE;
+                fail_site = 10u; fail_range = i; fail_detail = va;
                 status = STATUS_INTEGER_OVERFLOW; goto Fail;
             }
         }
     }
     return STATUS_SUCCESS;
 Fail:
+    if (fail_site != 0u) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                             status,
+                             (fail_site << 24) |
+                                 ((fail_range < read_count ? 0u : 1u) << 23) |
+                                 ((fail_range & 0x7fffu) << 8) | (VmId & 0xffu),
+                             fail_detail);
+    }
     AgxwPrimaryWritesCancelLocked(Adapter, Set);
     return status;
 }
@@ -11384,8 +11445,18 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
                 NULL,
 #endif
                 &physical);
-            if (!NT_SUCCESS(status)) return status;
-            if (physical != Set->Pages[i].PhysicalAddress) return STATUS_RETRY;
+            if (!NT_SUCCESS(status)) {
+                AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                     status, (0x11u << 24) | ((i & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                     Set->Pages[i].VirtualAddress);
+                return status;
+            }
+            if (physical != Set->Pages[i].PhysicalAddress) {
+                AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                     STATUS_RETRY, (0x12u << 24) | ((i & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                     Set->Pages[i].VirtualAddress);
+                return STATUS_RETRY;
+            }
         }
         if (ref->Allocation == NULL) {
             if (CheckMapping) {
@@ -11393,20 +11464,38 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
                 SIZE_T page_index;
                 status = AgxwFindAllocationShadowPhysicalLocked(Adapter,
                     Set->Pages[i].PhysicalAddress, &allocation, &page_index);
-                if (status != STATUS_NOT_FOUND && !NT_SUCCESS(status)) return status;
+                if (status != STATUS_NOT_FOUND && !NT_SUCCESS(status)) {
+                    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                         status, (0x13u << 24) | ((i & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                         Set->Pages[i].PhysicalAddress);
+                    return status;
+                }
                 if (NT_SUCCESS(status) &&
-                    (allocation->Plan.primary || allocation->DirectScanout))
+                    (allocation->Plan.primary || allocation->DirectScanout)) {
+                    AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                         STATUS_RETRY, (0x14u << 24) | ((i & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                         Set->Pages[i].VirtualAddress);
                     return STATUS_RETRY; /* cannot acquire an unheld primary later */
+                }
             }
             continue;
         }
         status = AgxwValidateAllocationShadowReferenceForSubmissionLocked(Adapter, ref);
-        if (!NT_SUCCESS(status)) return status;
+        if (!NT_SUCCESS(status)) {
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                 status, (0x16u << 24) | ((i & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                 Set->Pages[i].VirtualAddress);
+            return status;
+        }
         record = AgxwMemoryFallbackAtLocked(ref->Allocation, ref->PageIndex);
         if (!AgxwPrimaryWriteAllocationValid(ref->Allocation) || record == NULL ||
             (Set->Pages[i].Write &&
-             InterlockedCompareExchange(&ref->Allocation->PrimaryWriteReferenceCount, 0, 0) <= 0))
+             InterlockedCompareExchange(&ref->Allocation->PrimaryWriteReferenceCount, 0, 0) <= 0)) {
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                 STATUS_DEVICE_BUSY, (0x17u << 24) | ((i & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                 Set->Pages[i].VirtualAddress);
             return STATUS_DEVICE_BUSY;
+        }
         if (Set->Pages[i].Write && !AgxwStandardPrimary(ref->Allocation)) {
             BOOLEAN held =
                 InterlockedCompareExchange(&ref->Allocation->DisplayReferenceCount, 0, 0) != 0;
@@ -11466,7 +11555,12 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
         }
         for (uint32_t u = 0; u < unique_count; u++) {
             NTSTATUS status = AgxwStandardNativeCopyLocked(Adapter, unique[u], FALSE);
-            if (!NT_SUCCESS(status)) return status;
+            if (!NT_SUCCESS(status)) {
+                AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                     status, (0x18u << 24) | ((u & 0xffffu) << 8) | (Set->VmId & 0xffu),
+                                     (ULONGLONG)unique[u]->ShadowPageCount);
+                return status;
+            }
         }
         if (overflow) {
             for (uint32_t i = 0; i < Set->Count; i++) {
