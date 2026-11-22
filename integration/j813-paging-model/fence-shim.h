@@ -303,6 +303,9 @@ struct _AGXW_ADAPTER {
     /* Boot 2's lost program: the G17 backend's lock and the GPU off's dead state. */
     EX_PUSH_LOCK DeviceLock;
     volatile LONG G17GpuOff;
+    /* ... and what the journal's flush writer reads (km/AppleAgxWddmG17Render.c). */
+    PVOID PhysicalDeviceObject;
+    volatile LONG SetRootCalls, SetRootNumEntries;
 };
 
 /* The driver's own declarations the copied code calls (km/AppleAgxWddm.h);

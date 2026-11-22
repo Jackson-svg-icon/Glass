@@ -5175,6 +5175,15 @@ VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG
                                     LONG Status, ULONGLONG Detail, LONG AdapterCount);
 NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                          uint32_t VmId, UINT SubmissionFenceId);
+/* Boot 2, M3's calls (AppleAgxWddmG17Render.c; integration/j813-paging-model/
+ * FAILURE-MODES-boot2-fence.md W). DeviceLock held, non-blocking. Walked:
+ * TRUE once any VM ever bound to Process had an accepted G17 submit, sticky
+ * until reboot. */
+BOOLEAN AgxwG17RenderProcessWalkedLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
+/* Inflight: TRUE while any VM bound to Process, live or retained, has a
+ * generation in flight or queued, an unproven retirement, a faulted job or a
+ * broken VM, or any job on a lost session. */
+BOOLEAN AgxwG17RenderProcessInflightLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
 /* Cumulative shadow-page leases and live shadow bindings (0 outside G17). */
 VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live);
 /* AppleAgxWddmMemory.c: the allocation transaction pool without AGBP. */

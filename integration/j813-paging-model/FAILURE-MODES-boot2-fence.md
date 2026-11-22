@@ -175,3 +175,51 @@ finished with the GPU, so VidMm may move or free its memory while the hung job c
   register, and the poll then pops the dropped entries with no report. Checked in t1.
 - **T8. The lift off.** On the unified owner the reset records and reports success, as before:
   there is no GPU work. Case t6, a guard.
+
+## M3's three calls (W): which processes the GPU walked, and which may still run
+
+The paging worker's M3 design calls these with DeviceLock held. All three are non-blocking and
+written in km/AppleAgxWddmG17Render.c:
+- (a) `AgxwG17RenderProcessWalkedLocked(Adapter, Process)`;
+- (b) `AgxwG17RenderProcessInflightLocked(Adapter, Process)`;
+- (c) the rule that a walked TTBAT context goes to no other VM until reboot.
+
+The executor's ruling on (c), 2026-11-21: as written. A walked context is never handed off. After the
+first process that submitted, any later process's first G17 submit is refused (job open BUSY, job
+item 90) until reboot. Process is the VM's process as the VM backend records it (vm->Process, the
+handle the paging notes already compare).
+
+- **W1. A walked process reads FALSE.** Each of a VM's accepted submits must mark its process,
+  whether queued behind a running generation or published at once (AgxwG17RenderSubmitLocked's two
+  success returns). Cases w1 (published) and w2 (queued).
+- **W2. A refused submit marks the process.** Nothing reached the GPU, so the answer stays FALSE.
+  This holds even when the job was opened first: a submit refused after the open is not accepted.
+  Case w3.
+- **W3. Walked not sticky.** After DestroyDevice zeroes the VM record, after a retained record, and
+  after the session is lost, the answer stays TRUE until reboot. Case w4.
+- **W4. The walked table full.** With more walked processes than the table holds, every process
+  reads TRUE (the safe answer), and the overflow is sticky. Case w5.
+- **W5. No session, or a NULL process.** FALSE, because nothing can walk. Case w6.
+- **W6. Inflight missed for a retained slot.** A destroyed device's job that still runs belongs to
+  its process. Case i1.
+- **W7. Inflight missed for a queued generation or an unproven retirement.** PendingCount alone
+  counts. So does a job whose last retirement agxw_g17_job_retirement_proven cannot prove. Cases i2
+  and i3.
+- **W8. Inflight after a loss or a fault.** A lost session, a faulted job or a broken VM answers TRUE
+  for every process with a job or a broken VM. Case i4.
+- **W9. Another process's work counted.** Only the VMs of Process count. Case i5.
+- **W10. A call that waits or takes a lock.** Both calls read DeviceLock-protected state and loop
+  over the slots once. No case: by reading.
+- **W11. A walked context reassigned.** There are two ways this could happen:
+  - fresh allocation. The allocator's busy mask must include every walked context. Today ContextsBusy
+    and ContextsRetained both keep a job-owning VM's context out after its device goes, because
+    neither bit is ever cleared for it. A walked mask makes that independent of them. Case c1 clears
+    both.
+  - the A11 hand-off. A retained job whose context is walked is not handed over. The refusal is
+    journalled (CREATE_DEVICE / HANDOFF, status STATUS_ACCESS_DENIED, detail the context) and
+    counted; case c2, its own.
+- **W12. The count.** AgxwG17WalkedSlotsRetired is the number of walked contexts whose VM went
+  (DestroyDevice), each counted once. AgxwG17WalkedHandOffsRefused counts the refused hand-offs.
+  Both are driver-key REG_DWORDs, written by the journal's flush writer
+  (AgxwG17RenderFlushJournal), at PASSIVE, at every journal write. Case c3 reads them from the
+  model's registry.

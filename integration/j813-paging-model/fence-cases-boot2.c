@@ -44,6 +44,16 @@ typedef enum { KernelMode = 0 } KPROCESSOR_MODE;
 #define VIDEO_TDR_FAILURE 0x116u
 #define STATUS_TIMEOUT ((NTSTATUS)0x00000102L)
 
+/* The registry, as the journal's flush writer uses it. */
+#include <wchar.h>
+typedef wchar_t WCHAR;
+typedef const WCHAR *PCWSTR;
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING, *PUNICODE_STRING;
+#define PLUGPLAY_REGKEY_DRIVER 2u
+#define KEY_WRITE 0x20006u
+#define REG_BINARY 3u
+#define REG_DWORD 4u
+
 /* The platform as AgxwG17SessionGpuOffLocked reads it (km/AppleAgxWddmG17.c). */
 struct agxw_g17_platform {
     struct agxw_g17_boot boot;
@@ -79,6 +89,8 @@ static struct {
     uint64_t service_tag;
     unsigned intact_calls, intact_fail_on;
     int poll_result;
+    int retire_unproven; /* agxw_g17_job_retirement_proven answers 0 */
+    int handoff_ready;   /* agxw_g17_job_handoff_ready answers 1 */
     /* what the case saw */
     unsigned drops, drops_unsafe;     /* fences marked DROPPED; of them, while the GPU could run */
     unsigned reports, faults, faults_unsafe, reports_lost_unsafe;
@@ -94,6 +106,11 @@ static struct {
     jmp_buf jb;
     struct { USHORT ddi, reason; LONG status; ULONG where; ULONGLONG detail; } journal[LOST_JOURNAL];
     unsigned journal_count;
+    /* the driver key: every REG_DWORD written, last value kept */
+    struct { char name[64]; ULONG value; unsigned writes; } reg[32];
+    unsigned reg_count;
+    uint8_t pages[8][0x4000]; /* AgxwG17SessionAllocate */
+    unsigned pages_used;
 } lm;
 
 static void lhw_trap(void)
@@ -202,6 +219,40 @@ static NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode, BOOLEAN Alertable, 
     lm.time += Interval->QuadPart < 0 ? (ULONGLONG)-Interval->QuadPart : 1u;
     return STATUS_SUCCESS;
 }
+static void RtlInitUnicodeString(UNICODE_STRING *U, PCWSTR S)
+{
+    U->Buffer = (WCHAR *)S;
+    U->Length = (USHORT)(wcslen(S) * sizeof(WCHAR));
+    U->MaximumLength = U->Length;
+}
+static NTSTATUS IoOpenDeviceRegistryKey(PVOID Pdo, ULONG Which, ULONG Access, HANDLE *Key)
+{ (void)Pdo; (void)Which; (void)Access; *Key = (HANDLE)(uintptr_t)1; return STATUS_SUCCESS; }
+static NTSTATUS ZwSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG Index, ULONG Type, PVOID Data, ULONG Size)
+{
+    char name[64];
+    unsigned i, n = Name->Length / sizeof(WCHAR);
+
+    (void)Key; (void)Index;
+    for (i = 0; i < n && i < sizeof(name) - 1u; i++)
+        name[i] = (char)Name->Buffer[i];
+    name[i] = 0;
+    if (Type != REG_DWORD || Size != sizeof(ULONG))
+        return STATUS_SUCCESS;
+    for (i = 0; i < lm.reg_count; i++)
+        if (strcmp(lm.reg[i].name, name) == 0)
+            break;
+    if (i == lm.reg_count && lm.reg_count < 32u)
+        strcpy(lm.reg[lm.reg_count++].name, name);
+    if (i < 32u) {
+        lm.reg[i].value = *(const ULONG *)Data;
+        lm.reg[i].writes++;
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS ZwFlushKey(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
+static NTSTATUS ZwClose(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
+VOID KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql) { (void)Lock; *OldIrql = model_irql; }
+VOID KeReleaseSpinLock(KSPIN_LOCK *Lock, KIRQL OldIrql) { (void)Lock; (void)OldIrql; }
 static void KeEnterCriticalRegion(void) {}
 static void KeLeaveCriticalRegion(void) {}
 static void ExAcquirePushLockExclusive(EX_PUSH_LOCK *Lock)
@@ -252,7 +303,15 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRI
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set) { (void)Adapter; (void)Set; }
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set)
 { (void)Adapter; (void)Set; }
-VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result)
+{ (void)Adapter; (void)Job; (void)Result; }
+PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical)
+{
+    (void)Size; (void)WriteCombined;
+    if (lm.pages_used >= 8u) return NULL;
+    *Physical = 0x800000000ull + (uint64_t)lm.pages_used * 0x4000u;
+    return lm.pages[lm.pages_used++];
+}
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
 BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
 BOOLEAN AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
@@ -320,7 +379,8 @@ int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag)
         agxw_g17_boot_fault(&lm.platform.boot, AGXW_G17_JOB_ERR_FIRMWARE, 0x4a4f42u);
     return lm.service_result;
 }
-int agxw_g17_job_retirement_proven(struct agxw_g17_job *job) { (void)job; return 1; }
+int agxw_g17_job_retirement_proven(struct agxw_g17_job *job) { (void)job; return !lm.retire_unproven; }
+int agxw_g17_job_handoff_ready(struct agxw_g17_job *job) { (void)job; return lm.handoff_ready; }
 int agxw_g17_job_check_compute(struct agxw_g17_job *job, const void *p, size_t b) { (void)job; (void)p; (void)b; return 0; }
 void agxw_g17_job_stall_progress(struct agxw_g17_job *job, int snap, struct agxw_g17_stall_progress *out)
 { (void)job; (void)snap; memset(out, 0, sizeof(*out)); }
@@ -352,6 +412,7 @@ static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG 
 }
 static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
 { St->PersistJob = Job; St->PersistResult = Result; }
+static VOID AgxwG17rPersistRefusal(AGXW_G17R_STATE *St) { (void)St; }
 static VOID AgxwG17rNoteComputeRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
                                        const struct ntasi_kmd_uapi_cmd_header *Header, const void *Payload,
                                        uint32_t Bytes, UINT Fence, ULONG ContextId, uint32_t Step, int32_t Result,
@@ -375,6 +436,15 @@ static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_
 static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot, USHORT Ddi,
                                            uint32_t Flags)
 { return lm.intact_fail_on == 0u || ++lm.intact_calls != lm.intact_fail_on; }
+
+/* M3's calls (FAILURE-MODES-boot2-fence.md W) in a tree before their rule:
+ * no answer, so the cases FAIL. */
+#ifdef HARNESS_LACKS_AgxwG17RenderProcessWalkedLocked
+BOOLEAN AgxwG17RenderProcessWalkedLocked(PAGXW_ADAPTER Adapter, HANDLE Process) { return FALSE; }
+#endif
+#ifdef HARNESS_LACKS_AgxwG17RenderProcessInflightLocked
+BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process) { return FALSE; }
+#endif
 
 #endif /* BOOT2_LOST_STUBS */
 
@@ -908,6 +978,335 @@ static void t6_reset_lift_off(void)
            (int)lst.Lost, (int)lm.adapter.G17GpuOff);
 }
 
+/* ---- M3's calls (FAILURE-MODES-boot2-fence.md W1-W12). */
+#define WCHECK(cond, ...) do {                                                  \
+        printf("%s M3 %s: ", (cond) ? "PASS" : "FAIL", lcase);                  \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) lfails++;                                                  \
+    } while (0)
+
+/* VM v's generation in flight retires and is reported (the poll). */
+static void lretire(ULONG v)
+{
+    lm.service_result = AGXW_G17_JOB_SERVICE_RETIRED;
+    lm.service_tag = lst.Vm[v].InflightFence;
+    lpoll(1);
+    lm.service_result = AGXW_G17_JOB_SERVICE_PENDING;
+}
+
+static BOOLEAN lwalked(HANDLE Process)
+{
+    BOOLEAN walked;
+
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    walked = AgxwG17RenderProcessWalkedLocked(&lm.adapter, Process);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    return walked;
+}
+
+/* W1: an accepted submit published at once marks its process; another stays unwalked. */
+static void w1_walked_published(void)
+{
+    NTSTATUS status;
+
+    lbegin("w1_walked_published");
+    lvm(1, 0, 0);
+    lvm(2, 0, 0);
+    status = lsubmit(1, 11);
+    WCHECK(status == STATUS_SUCCESS && lwalked(LPROCESS(1)) && !lwalked(LPROCESS(2)),
+           "W1: the process of an accepted, published submit is walked; one with none is not (status 0x%x)",
+           (unsigned)status);
+}
+
+/* W1: an accepted submit queued behind a running generation marks its process. */
+static void w2_walked_queued(void)
+{
+    NTSTATUS status;
+
+    lbegin("w2_walked_queued");
+    lvm(1, 11, 0); /* set up running, not through a submit: unmarked */
+    status = lsubmit(1, 12);
+    WCHECK(status == STATUS_SUCCESS && lst.Vm[1].PendingCount == 1u && lwalked(LPROCESS(1)),
+           "W1: the process of an accepted submit queued behind a running generation is walked (status 0x%x, "
+           "pending %u)", (unsigned)status, lst.Vm[1].PendingCount);
+}
+
+/* W2: refused submits mark nothing, an open job's included. */
+static void w3_refused_not_walked(void)
+{
+    NTSTATUS s1, s2;
+
+    lbegin("w3_refused_not_walked");
+    lvm(1, 0, 0);
+    lvm_empty(2);
+    lm.submit_result = AGXW_G17_JOB_ERR_STATE; /* the job core refuses: nothing written, not faulted */
+    s1 = lsubmit(1, 11);
+    lm.submit_result = 0;
+    lm.intact_fail_on = 2u;                    /* the open's check passes, the publish's refuses */
+    s2 = lsubmit(2, 12);
+    WCHECK(!NT_SUCCESS(s1) && !NT_SUCCESS(s2) && lst.Vm[2].Job != NULL && lst.Lost == 0 &&
+               !lwalked(LPROCESS(1)) && !lwalked(LPROCESS(2)),
+           "W2: a refused submit, one after its job's open included, walks nothing (0x%x, 0x%x, job %d, Lost %d)",
+           (unsigned)s1, (unsigned)s2, lst.Vm[2].Job != NULL, (int)lst.Lost);
+}
+
+/* W3: sticky through DestroyDevice and a loss. */
+static void w4_walked_sticky(void)
+{
+    BOOLEAN after_destroy, after_loss;
+
+    lbegin("w4_walked_sticky");
+    lvm(1, 0, 0);
+    (void)lsubmit(1, 11);
+    lretire(1);
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    (void)AgxwG17rVmDestroy(&lm.adapter, 1u, NULL);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    after_destroy = lwalked(LPROCESS(1));
+    lvm(2, 13, 0);
+    lm.service_result = AGXW_G17_JOB_ERR_STATE;
+    LRUN(lpoll(1));
+    after_loss = lwalked(LPROCESS(1));
+    WCHECK(after_destroy && after_loss && !lm.bugchecked && lst.Lost != 0,
+           "W3: walked stays TRUE after the VM is destroyed and after the session is lost (%d, %d)",
+           after_destroy, after_loss);
+}
+
+/* W4: more walked processes than the table holds: every process walked. */
+static void w5_walked_overflow(void)
+{
+    unsigned accepted = 0;
+
+    lbegin("w5_walked_overflow");
+    lvm(1, 0, 0);
+    for (unsigned i = 0; i < 80u; i++) {
+        lst.Vm[1].Process = (HANDLE)(uintptr_t)(0x5000u + i);
+        if (lsubmit(1, 11u + i) == STATUS_SUCCESS)
+            accepted++;
+        lretire(1);
+    }
+    WCHECK(accepted == 80u && lwalked((HANDLE)(uintptr_t)0x5000u) && lwalked((HANDLE)(uintptr_t)0x504fu) &&
+               lwalked((HANDLE)(uintptr_t)0x9999u),
+           "W4: past the table, every process reads walked, the first and the last included (%u accepted)",
+           accepted);
+}
+
+/* W5: no session, or no process: nothing walked. */
+static void w6_walked_none(void)
+{
+    BOOLEAN null_process, no_session;
+
+    lbegin("w6_walked_none");
+    lvm(1, 0, 0);
+    (void)lsubmit(1, 11);
+    null_process = lwalked(NULL);
+    lm.render_slot = NULL;
+    no_session = lwalked(LPROCESS(1));
+    lm.render_slot = &lst;
+    WCHECK(!null_process && !no_session, "W5: a NULL process, or no G17 session, is not walked (%d, %d)",
+           null_process, no_session);
+}
+
+static BOOLEAN linflight(HANDLE Process)
+{
+    BOOLEAN inflight;
+
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    inflight = AgxwG17RenderProcessInflightLocked(&lm.adapter, Process);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    return inflight;
+}
+
+/* W6: a destroyed device's job, retained and still running, is its process's. */
+static void i1_inflight_retained(void)
+{
+    lbegin("i1_inflight_retained");
+    lvm(1, 11, 0);
+    lst.Vm[AGXW_VM_CONTEXT_COUNT] = lst.Vm[1]; /* the record DestroyDevice's RETAIN makes */
+    lst.Vm[AGXW_VM_CONTEXT_COUNT].Retained = TRUE;
+    lst.Vm[AGXW_VM_CONTEXT_COUNT].Assigned = FALSE;
+    memset(&lst.Vm[1], 0, sizeof(lst.Vm[1]));
+    lst.NextRetained = 1u;
+    WCHECK(linflight(LPROCESS(1)), "W6: a retained slot's running generation keeps its process in flight");
+}
+
+/* W7: a queued generation alone, a running one, and an unproven retirement. */
+static void i2_inflight_queued_running_unproven(void)
+{
+    BOOLEAN running, queued_only, idle, unproven;
+
+    lbegin("i2_inflight_queued_running_unproven");
+    lvm(1, 11, 12);
+    running = linflight(LPROCESS(1));
+    lst.Vm[1].Inflight = FALSE; /* only the queued one left */
+    queued_only = linflight(LPROCESS(1));
+    lvm(2, 0, 0);
+    idle = linflight(LPROCESS(2));
+    lm.retire_unproven = 1;
+    unproven = linflight(LPROCESS(2));
+    WCHECK(running && queued_only && !idle && unproven,
+           "W7: running, queued-only and an unproven retirement are in flight; a healthy idle job is not "
+           "(%d, %d, %d, %d)", running, queued_only, idle, unproven);
+}
+
+/* W8: a lost session, a faulted job and a broken VM. */
+static void i3_inflight_lost_faulted_broken(void)
+{
+    BOOLEAN faulted, broken, lost;
+
+    lbegin("i3_inflight_lost_faulted_broken");
+    lvm(1, 0, 0);
+    lvm(2, 0, 0);
+    lvm_empty(3);
+    ljobs[1].faulted = 1u;
+    faulted = linflight(LPROCESS(1));
+    lst.Vm[3].JobBroken = TRUE;
+    broken = linflight(LPROCESS(3));
+    ljobs[1].faulted = 0u;
+    lst.Vm[3].JobBroken = FALSE;
+    lvm(1, 11, 0);
+    lm.service_result = AGXW_G17_JOB_ERR_STATE; /* VM 1's job fails: the session is lost (after the off) */
+    LRUN(lpoll(1));
+    lost = linflight(LPROCESS(2)); /* VM 2's job is idle, but on a lost session */
+    WCHECK(faulted && broken && lost && lst.Lost != 0,
+           "W8: a faulted job, a broken VM and any job on a lost session are in flight (%d, %d, %d)", faulted,
+           broken, lost);
+}
+
+/* W9: only the process's own VMs count; nothing for NULL or no session. */
+static void i4_inflight_other_process(void)
+{
+    BOOLEAN mine, other, null_process, no_session;
+
+    lbegin("i4_inflight_other_process");
+    lvm(1, 11, 0);
+    lvm(2, 0, 0);
+    mine = linflight(LPROCESS(1));
+    other = linflight(LPROCESS(2));
+    null_process = linflight(NULL);
+    lm.render_slot = NULL;
+    no_session = linflight(LPROCESS(1));
+    lm.render_slot = &lst;
+    WCHECK(mine && !other && !null_process && !no_session,
+           "W9: another process's running work does not count; a NULL process or no session is not in flight "
+           "(%d, %d, %d, %d)", mine, other, null_process, no_session);
+}
+
+/* ---- M3's call (c): a walked TTBAT context goes to no other VM (W11, W12). */
+
+/* CreateDevice for VM v of process LPROCESS(v), through the VM backend. */
+static int32_t lcreate(ULONG v)
+{
+    struct agxw_vm_description desc;
+    int32_t r;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.process_cookie = (uint64_t)(uintptr_t)LPROCESS(v);
+    desc.pasid = v;
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    r = AgxwG17rVmCreate(&lm.adapter, v, &desc);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    if (r == 0)
+        lst.Vm[v].Published = TRUE; /* its SetRootPageTable */
+    return r;
+}
+
+static void ldestroy(ULONG v)
+{
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    (void)AgxwG17rVmDestroy(&lm.adapter, v, NULL);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+}
+
+/* VM 1 created, its job opened by an accepted submit (11), retired, then the
+ * device destroyed: its job and context retained. Returns the context. */
+static uint32_t lwalked_then_destroyed(void)
+{
+    uint32_t ctx;
+
+    (void)lcreate(1);
+    ctx = lst.Vm[1].Context;
+    (void)lsubmit(1, 11);
+    lretire(1);
+    ldestroy(1);
+    return ctx;
+}
+
+/* The driver key's REG_DWORD (-1: never written). */
+static long long lreg(const char *name)
+{
+    for (unsigned i = 0; i < lm.reg_count; i++)
+        if (strcmp(lm.reg[i].name, name) == 0)
+            return lm.reg[i].value;
+    return -1;
+}
+
+static void lflush(void)
+{
+    (void)InterlockedExchange(&lst.JournalUrgent, 1);
+    (void)InterlockedExchange(&lst.JournalDirty, 1);
+    AgxwG17RenderFlushJournal(&lm.adapter);
+}
+
+/* W11, fresh allocation: a walked context stays out even with its retained bit gone. */
+static void c1_fresh_allocation_skips_walked(void)
+{
+    uint32_t walked, fresh;
+
+    lbegin("c1_fresh_allocation_skips_walked");
+    walked = lwalked_then_destroyed();
+    /* Today ContextsBusy and ContextsRetained both keep it out; a later path that
+     * frees the record (clears both) must still not hand the context out. */
+    lst.ContextsRetained &= ~(UINT64_C(1) << walked);
+    lst.ContextsBusy &= ~(UINT64_C(1) << walked);
+    (void)lcreate(2);
+    fresh = lst.Vm[2].Context;
+    WCHECK(walked != 0u && fresh != 0u && fresh != walked,
+           "W11: a fresh CreateDevice never gets a walked context, even with its busy and retained bits cleared "
+           "(walked %u, new %u)", walked, fresh);
+}
+
+/* W11, the A11 hand-off: a retained job whose context is walked is not handed over. */
+static void c2_handoff_of_walked_refused(void)
+{
+    uint32_t walked;
+    int journalled = 0;
+
+    lbegin("c2_handoff_of_walked_refused");
+    walked = lwalked_then_destroyed();
+    lm.handoff_ready = 1;
+    (void)lcreate(2);
+    for (unsigned i = 0; i < lm.journal_count && i < LOST_JOURNAL; i++)
+        journalled |= lm.journal[i].ddi == AGXW_G17_DDI_CREATE_DEVICE &&
+                      lm.journal[i].reason == AGXW_G17_REASON_HANDOFF && lm.journal[i].status == STATUS_ACCESS_DENIED;
+    WCHECK(lst.Vm[2].Context != walked && !lst.Vm[2].HandOff && lst.Vm[2].Job == NULL &&
+               lst.Vm[AGXW_VM_CONTEXT_COUNT].Job != NULL && journalled,
+           "W11: CreateDevice does not take over a retained job on a walked context; the refusal is journalled "
+           "(CREATE_DEVICE / HANDOFF, STATUS_ACCESS_DENIED) (walked %u, new %u, hand-off %d, job %d, kept %d, "
+           "journalled %d)", walked, lst.Vm[2].Context, lst.Vm[2].HandOff, lst.Vm[2].Job != NULL,
+           lst.Vm[AGXW_VM_CONTEXT_COUNT].Job != NULL, journalled);
+}
+
+/* W12: the counts, as driver-key REG_DWORDs at the journal's flush. */
+static void c3_walked_counts_written(void)
+{
+    long long retired, refused;
+
+    lbegin("c3_walked_counts_written");
+    (void)lwalked_then_destroyed();
+    lm.handoff_ready = 1;
+    (void)lcreate(2);
+    ldestroy(2); /* never submitted: not walked, not counted */
+    ldestroy(2);
+    lflush();
+    retired = lreg("AgxwG17WalkedSlotsRetired");
+    refused = lreg("AgxwG17WalkedHandOffsRefused");
+    WCHECK(retired == 1 && refused == 1,
+           "W12: the flush writes AgxwG17WalkedSlotsRetired (1: one walked context retired) and "
+           "AgxwG17WalkedHandOffsRefused (1) to the driver key (%lld, %lld)", retired, refused);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -937,6 +1336,19 @@ int main(void)
     t4_reset_never_started();
     t5_reset_firmware_stuck();
     t6_reset_lift_off();
+    w1_walked_published();
+    w2_walked_queued();
+    w3_refused_not_walked();
+    w4_walked_sticky();
+    w5_walked_overflow();
+    w6_walked_none();
+    i1_inflight_retained();
+    i2_inflight_queued_running_unproven();
+    i3_inflight_lost_faulted_broken();
+    i4_inflight_other_process();
+    c1_fresh_allocation_skips_walked();
+    c2_handoff_of_walked_refused();
+    c3_walked_counts_written();
     printf("LOST END failures=%u\n", lfails);
     return 0;
 }
