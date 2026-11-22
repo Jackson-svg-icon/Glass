@@ -6,7 +6,7 @@
 #
 #   1. Source checks on the Win32 part (compat/tritonFirstDraw.c), which needs
 #      windows.h and cannot be built here: rows 8, 12, 15 and 16.
-#   2. tests/tritonFdGateTests.c with strict warnings: rows 1-14.
+#   2. tests/tritonFdGateTests.c with strict warnings: rows 1-14 and 17.
 #   3. The same under ASan/UBSan when clang is available.
 #
 # Writes only under a fresh folder in $TMPDIR. Exit 0 only when all pass.

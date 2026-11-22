@@ -401,6 +401,43 @@ row14_readback(void)
     check(TRITON_FD_ENV_FAILED == 0, 14, "FAILED is 0");
 }
 
+static void
+row17_gears(void)
+{
+    const struct img same[] = {
+        IMG("C:\\t\\aurora-gears-test.exe"),
+        IMG("C:\\t\\AURORA-GEARS-TEST.EXE"),
+        IMG("aurora-gears-test.exe"),
+    };
+    const struct img other[] = {
+        IMG("C:\\t\\aurora-gears-test.exe.bak"),
+        IMG("C:\\t\\aurora-gears-test"),
+        IMG("C:\\t\\xaurora-gears-test.exe"),
+        IMG("C:\\t\\\uFF41urora-gears-test.exe"), /* fullwidth a */
+        IMG("C:\\aurora-gears-test.exe\\other.exe"),
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(same) / sizeof(same[0]); i++) {
+        check(decide(1, ABSENT, SET_ON, same[i]) == TRITON_FD_ADMIT_TEST, 17,
+              "the gears name with AgxwFirstDrawTest on admits the test");
+        check(decide(1, ABSENT, ABSENT, same[i]) == TRITON_FD_REFUSE, 17,
+              "the gears name with AgxwFirstDrawTest absent refuses");
+        check(decide(1, ABSENT, dw(0x4631334Bu), same[i]) == TRITON_FD_REFUSE,
+              17, "the gears name with AgxwFirstDrawTest not on refuses");
+        check(decide(1, SET_ON, ABSENT, same[i]) == TRITON_FD_REFUSE, 17,
+              "the gears name with only AgxwFirstDrawUmd on refuses");
+        check(decide(1, SET_ON, SET_ON, same[i]) == TRITON_FD_ADMIT_TEST, 17,
+              "the gears name with both on is the test, never dwm's latch");
+    }
+    for (i = 0; i < sizeof(other) / sizeof(other[0]); i++)
+        check(decide(1, ABSENT, SET_ON, other[i]) == TRITON_FD_REFUSE, 17,
+              "an affix or look-alike of the gears name refuses");
+    check(decide(1, ABSENT, SET_ON, IMG("C:\\t\\aurora-offscreen-test.exe")) ==
+              TRITON_FD_ADMIT_TEST, 17,
+          "the off-screen test's own name still admits the test");
+}
+
 int
 main(void)
 {
@@ -418,11 +455,12 @@ main(void)
     row12_both();
     row13_twice();
     row14_readback();
+    row17_gears();
     if (g_failed != 0) {
         printf("tritonFdGate host test: %u of %u checks FAILED\n", g_failed,
                g_checks);
         return 1;
     }
-    printf("tritonFdGate host test: %u checks OK (rows 1-14)\n", g_checks);
+    printf("tritonFdGate host test: %u checks OK (rows 1-14, 17)\n", g_checks);
     return 0;
 }
