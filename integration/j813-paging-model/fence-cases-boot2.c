@@ -136,9 +136,12 @@ static uint32_t lost_fence_drop(struct agxw_vm_g17_fence_ring *ring, uint32_t sl
     lost_observe();
     return (agxw_vm_g17_fence_drop)(ring, slot);
 }
+/* A poll after the off would be a lost session serviced: trapped. The real
+ * redirect reaches no register once the GPU is off (it writes TTBAT memory;
+ * gpu-off-cases.c g4), so the stand-in traps nothing. */
 static int lost_boot_poll(struct agxw_g17_boot *b) { (void)b; lhw_trap(); return lm.poll_result; }
 static int lost_boot_redirect(struct agxw_g17_boot *b, uint32_t ctx, uint64_t t0, uint64_t t1)
-{ (void)b; (void)ctx; (void)t0; (void)t1; lhw_trap(); return 0; }
+{ (void)b; (void)ctx; (void)t0; (void)t1; return 0; }
 #define agxw_vm_g17_fence_drop(r, s) lost_fence_drop((r), (s))
 #define agxw_g17_boot_poll(b) lost_boot_poll((b))
 #define agxw_g17_boot_redirect_context(b, c, t0, t1) lost_boot_redirect((b), (c), (t0), (t1))
