@@ -270,6 +270,15 @@ typedef struct _AGXW_G17R_STATE {
     HANDLE WalkedProcesses[AGXW_G17R_WALKED_PROCESSES];
     ULONG WalkedProcessCount;
     BOOLEAN WalkedProcessOverflow;
+    /* Boot 2, M3's call (c) (W11, W12; DeviceLock): the TTBAT contexts a VM
+     * had an accepted G17 submit on. Such a context goes to no other VM until
+     * reboot: never picked fresh, never handed off with its retained job.
+     * Those whose VM went (counted once each), and the hand-offs refused
+     * (interlocked; the flush writes both as driver-key REG_DWORDs). */
+    uint64_t ContextsWalked;
+    uint64_t ContextsWalkedRetired;
+    volatile LONG WalkedSlotsRetired;
+    volatile LONG WalkedHandOffsRefused;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -798,6 +807,29 @@ static VOID AgxwG17rWriteSetRootCounts(AGXW_G17R_STATE *St, HANDLE Key)
     }
 }
 
+/* Boot 2 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md W12):
+ * counts that must survive the journal ring's wrap, as driver-key REG_DWORDs
+ * next to the journal, at every journal write (PASSIVE, the flush owner),
+ * from the first write on. AgxwG17WalkedSlotsRetired: walked TTBAT contexts
+ * whose VM went, retired until reboot (M3's call (c)).
+ * AgxwG17WalkedHandOffsRefused: hand-offs refused because the retained job's
+ * context was walked. */
+static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
+{
+    static const PCWSTR names[2] = {L"AgxwG17WalkedSlotsRetired", L"AgxwG17WalkedHandOffsRefused"};
+    UNICODE_STRING name;
+    ULONG values[2];
+    ULONG i;
+
+    values[0] = (ULONG)InterlockedCompareExchange(&St->WalkedSlotsRetired, 0, 0);
+    values[1] = (ULONG)InterlockedCompareExchange(&St->WalkedHandOffsRefused, 0, 0);
+    for (i = 0; i < RTL_NUMBER_OF(values); i++)
+    {
+        RtlInitUnicodeString(&name, names[i]);
+        (VOID)ZwSetValueKey(Key, &name, 0, REG_DWORD, &values[i], (ULONG)sizeof(values[i]));
+    }
+}
+
 _Use_decl_annotations_
 VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
 {
@@ -849,6 +881,7 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
             status = ZwSetValueKey(key, &name, 0, REG_BINARY, &st->JournalCopy,
                                    (ULONG)sizeof(st->JournalCopy));
             AgxwG17rWriteSetRootCounts(st, key);
+            AgxwG17rWriteBoot2Counts(st, key);
             if (urgent != 0)
                 (VOID)ZwFlushKey(key);
             ZwClose(key);
@@ -1119,6 +1152,19 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
      * this device with its TTBAT slot: its queues, channel configs and
      * descriptors name that context. */
     from = AgxwG17rFindHandOffLocked(st);
+    /* Boot 2, M3's call (c) (FAILURE-MODES-boot2-fence.md W11): a retained job
+     * whose context had an accepted submit is never handed over. A new process
+     * under that context could use the old process's translations, if the
+     * GPU still caches them. Its first submit's open is then refused BUSY
+     * (job item 90). */
+    if (from != 0u && (st->ContextsWalked & (UINT64_C(1) << st->Vm[from].Context)) != 0u)
+    {
+        (VOID)InterlockedIncrement(&st->WalkedHandOffsRefused);
+        AgxwG17rRecord(st, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_HANDOFF, STATUS_ACCESS_DENIED,
+                       AGXW_G17R_WHERE(VmId, st->Vm[from].Context, 0),
+                       ((ULONGLONG)from << 32) | st->Vm[from].Context);
+        from = 0;
+    }
     /* A12: normally scrubbed when its device went; if not, here, before this
      * device publishes a root. A job that cannot be scrubbed is not handed
      * over (the first submit's open is then refused BUSY, job item 90). */
@@ -1131,7 +1177,8 @@ static int32_t AgxwG17rVmCreate(void *Context, uint32_t VmId,
     }
     else
     {
-        busy = st->ContextsBusy | st->ContextsRetained | st->Boot->job_contexts;
+        busy = st->ContextsBusy | st->ContextsRetained | st->Boot->job_contexts |
+               st->ContextsWalked; /* boot 2, M3 (c) */
         ctx = agxw_vm_g17_pick_context(busy);
         if (ctx == 0u)
         {
@@ -1237,6 +1284,13 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
         return 0;
     ctx = vm->Context;
     where = AGXW_G17R_WHERE(VmId, ctx, 0);
+    /* Boot 2, M3's call (c) (W12): a walked context's VM went; the context is
+     * retired until reboot. Counted once per context. */
+    if (ctx < 64u && (st->ContextsWalked & ~st->ContextsWalkedRetired & (UINT64_C(1) << ctx)) != 0u)
+    {
+        st->ContextsWalkedRetired |= UINT64_C(1) << ctx;
+        (VOID)InterlockedIncrement(&st->WalkedSlotsRetired);
+    }
     /* Fix 3: never return while the GPU may still use VidMm's root. */
     idle = AgxwG17rWaitIdleLocked(st, VmId, AGXW_G17R_DESTROY_WAIT_MS);
     AgxwG17rRecordBinding(st, AGXW_G17_DDI_DESTROY_DEVICE, vm, where);
@@ -2296,6 +2350,8 @@ static VOID AgxwG17rNoteWalkedLocked(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm
 {
     ULONG i;
 
+    if (Vm->Context != 0u && Vm->Context < 64u)
+        St->ContextsWalked |= UINT64_C(1) << Vm->Context; /* M3 (c) */
     if (Vm->Process == NULL || St->WalkedProcessOverflow)
         return;
     for (i = 0; i < St->WalkedProcessCount; i++)
