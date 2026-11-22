@@ -131,6 +131,21 @@ test checks:
 
 The made frames are rasterized from that interpreter's output.
 
+### What is known about a container without RDEF and STAT (added 2026-11-21 by the executor, from the coordinator's questions)
+
+- **The off-screen test's shaders are made another way, so boot 178 is not evidence for ours.** aurora-offscreen-test.exe compiles its HLSL at run time: it loads d3dcompiler_47.dll by full System32 path (offscreen-test/main.c:534, 601) and calls D3DCompile on its embedded HLSL for vs_5_0 and ps_5_0 (main.c:607, 610-622, 802-803). Those containers are fxc's own, with RDEF and STAT.
+- **What boot 178 does show.** Its test ended `submit-refused code=20 phase=wait` (boot178-run/out/T3.txt:6). Code 20 means the flush was issued and the device then reported a loss (README of offscreen-test, row 20). Both shaders are created in the resources phase (main.c:855-860), before the draw, the flush and the wait. So on boot 178:
+  - d3dcompiler_47.dll loaded from System32 on the guest;
+  - D3DCompile compiled both shaders;
+  - CreateVertexShader and CreatePixelShader accepted fxc's containers through our UMD.
+  It says nothing about a container that lacks RDEF and STAT.
+- **What Microsoft documents.** D3DStripShader "Removes unwanted blobs from a compilation result" (learn.microsoft.com/en-us/windows/win32/api/d3dcompiler/nf-d3dcompiler-d3dstripshader). D3DCOMPILER_STRIP_REFLECTION_DATA (0x1) is documented as "Remove reflection data" (…/ne-d3dcompiler-d3dcompiler_strip_flags). Both pages were read on 2026-11-21. Neither page:
+  - says that a stripped shader can still be passed to CreateVertexShader or CreatePixelShader;
+  - says that reflection data is not needed at run time;
+  - names the chunks removed (RDEF, STAT or any other).
+  So the claim "stripped shaders are created normally" is not on Microsoft's public pages; it stays unproven here.
+- **The planned fallback** (the coordinator's ruling; after the boot 2 gate work, not yet written): the HLSL of both shaders embedded as text. If creating the assembled container fails, the program loads d3dcompiler_47.dll by full System32 path, compiles and creates again. result.txt names which form each shader used. The judge passes a fallback run and reports it as a finding. Exit 50 stays for "both forms refused". Its failure list comes first: the DLL is absent; the compile fails; the compiled shader is refused too; the compiled layout does not match the input layout.
+
 ## Modes 2 and 3 (for the user)
 
 - Start: double-click (mode 2), or `aurora-gears-test.exe --gdi` (mode 3).
