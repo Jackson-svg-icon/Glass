@@ -232,6 +232,10 @@ TableUnit stays 0 until the table's own UPDATE, so COPY's geometry check is unch
 - Release: b2_r3_release_unnames_system_directory.
   - The paging process's directory names B's leaf twin; then DestroyProcess(B), and the freed record becomes another process's twin.
   - Wanted: the system entry invalid and counted; it never names the new twin; nobody marked; no hole state.
+- (a)'s anomaly: b2_r3_release_client_named_anomaly.
+  - Another client's directory still names a twin of the process being destroyed. The entry is written past the doors, since rule A forbids it.
+  - Wanted: the entry invalid, counted on its own (AgxwP8ReleaseClientNamed), that owner marked (detail 40); no hole state, no GPU off.
+  - Added after the code commit; red against the code before it (checked on a scratch copy).
 - (d): b2_r3_seg0_other_owner_entry_only.
   - B's directory names, by segment 0, a page whose twin is another live process's table that cannot be reclaimed, together with a pointer to B's own leaf.
   - Wanted: success. That entry is invalid and counted as another owner; B's other entry is written.

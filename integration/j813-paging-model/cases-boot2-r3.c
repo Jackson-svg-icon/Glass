@@ -481,8 +481,44 @@ static void r3_m1_inflight_off(void)
           (long)cf, (long)A.PagingChangeFlushes, (long)marks, f, model.g17_flush_notes, model.after_off);
 }
 
+/* (a)'s anomaly: another client's twin still names a twin of the process
+ * DestroyProcess releases (rule A forbids it; the entry is written past the
+ * doors, as only a broken path could leave it). */
+static void r3_release_anomaly(void)
+{
+    PAGXW_PAGE_TABLE_SHADOW lt, at;
+    NTSTATUS s[2];
+    ULONG d = 0;
+    LONG marks;
+
+    begin("B", "b2_r3_release_client_named_anomaly");
+    b2_world();
+    r3_new_proc_a();
+    s[0] = r3_table(0, vidmm_table_page, U_LEAF_PA, &proc, U_LEAF_VA);   /* B's leaf */
+    s[1] = r3_table(1, u_page5, U_P5_PA, &procA, 0);                      /* A's directory */
+    lt = twin_of(U_LEAF_PA, &proc);
+    at = twin_of(U_P5_PA, &procA);
+    if (lt != NULL && at != NULL) {
+        twin_set(at, 7, (uint64_t)lt->HardwarePhysicalAddress.QuadPart | 0x3u);
+        at->LeafSummaryValid = FALSE;
+    }
+    A.ProcessList = &procA;                      /* B's DestroyProcess */
+    proc.Next = NULL;
+    AgxwReleasePageTableShadowsForProcessLocked(&A, &proc);
+    marks = process_marks_of(&procA, &d);
+    CHECK(all_success(s, 2) && lt != NULL && at != NULL && twin_get(at, 7) == 0u &&
+              A.PagingReleaseClientNamed == 1 && A.PagingReleaseSystemUnnamed == 0 && marks == 1 &&
+              d == AGXW_RULE_B_DETAIL_RECLAIM_NAMED && A.PagingSystemNotEstablished == 0 && !model.gpu_off,
+          "(a)'s anomaly: another client's entry naming a released twin is written invalid, counted on its own, "
+          "that owner marked (detail 40); no hole state, no GPU off (entry 0x%llx, client %ld, system %ld, marks "
+          "%ld detail %lu, hole %ld)", at ? (unsigned long long)twin_get(at, 7) : 0ull,
+          (long)A.PagingReleaseClientNamed, (long)A.PagingReleaseSystemUnnamed, (long)marks, (unsigned long)d,
+          (long)A.PagingSystemNotEstablished);
+}
+
 static void cases_boot2_r3(void)
 {
+    r3_release_anomaly();
     r3_m1_idle();
     r3_m1_inflight_off();
     r3_controls();
