@@ -55,7 +55,8 @@ MESA_CONFIG_REFUSED = (r'^(filter\..*|core\.(hookspath|sparsecheckout|sparsechec
                        r'safecrlf|worktree)|extensions\.worktreeconfig)$')
 BAN = re.compile(r'wifi|wlan|password|passwd|psk|credential|secret|wpa', re.I)
 BAN_EXCEPT = {'drivers/AppleAgxWddm/tests/AgxwPagingTests.c'}   # "wpa" inside "AgxwPaging" (ruled, 0.20.3.0 record)
-SWITCHES = ('AgxwJ813FirstDrawLift', 'AgxwFirstDrawUmd', 'AgxwFirstDrawPresent', 'AgxwFirstDrawTest')
+SWITCHES = ('AgxwJ813FirstDrawLift', 'AgxwFirstDrawUmd', 'AgxwFirstDrawPresent',
+            'AgxwFirstDrawTest', 'AgxwFirstDrawAll')
 
 
 class Stop(Exception):

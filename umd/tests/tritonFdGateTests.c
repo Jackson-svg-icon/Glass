@@ -438,6 +438,89 @@ row17_gears(void)
           "the off-screen test's own name still admits the test");
 }
 
+static enum triton_fd_verdict
+decide_all(int key_open, struct triton_fd_dword umd,
+           struct triton_fd_dword test, struct triton_fd_dword all,
+           struct img image)
+{
+    struct triton_fd_gate_in in;
+
+    memset(&in, 0, sizeof(in));
+    in.key_open = key_open;
+    in.umd = umd;
+    in.test = test;
+    in.all = all;
+    in.image = image.p;
+    in.image_len = image.n;
+    return tritonFdGateDecide(&in);
+}
+
+static void
+row18_all(void)
+{
+    const struct img apps[] = {
+        IMG("C:\\Windows\\Explorer.EXE"),
+        IMG("C:\\Windows\\System32\\Taskmgr.exe"),
+        IMG("C:\\Windows\\SystemApps\\Microsoft.Windows.StartMenuExperienceHost\\StartMenuExperienceHost.exe"),
+        IMG("C:\\t\\trirender.exe"),
+        IMG("app.exe"),
+    };
+    const struct img bad_paths[] = {
+        IMG("C:\\t\\"),
+        IMG("C:/t/"),
+        IMG("C:\\t\\app.exe\0more"),
+        {NULL, 0u},
+        {NULL, 8u},
+    };
+    static const uint32_t bad_vals[] = {0u, 1u, 0x4631334Bu, 0x4A333146u};
+    size_t i;
+
+    for (i = 0; i < sizeof(apps) / sizeof(apps[0]); i++) {
+        check(decide_all(1, ABSENT, ABSENT, SET_ON, apps[i]) ==
+                  TRITON_FD_ADMIT_ALL, 18,
+              "AgxwFirstDrawAll admits non-dwm desktop/app processes");
+        check(decide_all(1, ABSENT, ABSENT, ABSENT, apps[i]) ==
+                  TRITON_FD_REFUSE, 18,
+              "non-dwm app refuses when AgxwFirstDrawAll is absent");
+        check(decide_all(0, SET_ON, SET_ON, SET_ON, apps[i]) ==
+                  TRITON_FD_REFUSE, 18,
+              "closed driver key refuses even with AgxwFirstDrawAll on");
+    }
+    for (i = 0; i < sizeof(bad_vals) / sizeof(bad_vals[0]); i++)
+        check(decide_all(1, ABSENT, ABSENT, dw(bad_vals[i]),
+                         IMG("C:\\Windows\\Explorer.EXE")) == TRITON_FD_REFUSE,
+              18, "AgxwFirstDrawAll refuses values other than 'J13F'");
+    check(decide_all(1, ABSENT, ABSENT, tritonFdDwordRead(0L, REG_SZ_, 4u, ON),
+                     IMG("C:\\Windows\\Explorer.EXE")) == TRITON_FD_REFUSE,
+          18, "AgxwFirstDrawAll refuses wrong registry type");
+    /* dwm.exe NEVER bypasses AgxwFirstDrawUmd or its per-boot latch. */
+    check(decide_all(1, ABSENT, ABSENT, SET_ON,
+                     IMG("C:\\Windows\\System32\\dwm.exe")) == TRITON_FD_REFUSE,
+          18, "dwm.exe with only AgxwFirstDrawAll on still refuses");
+    check(decide_all(1, SET_ON, ABSENT, SET_ON,
+                     IMG("C:\\Windows\\System32\\dwm.exe")) ==
+              TRITON_FD_ADMIT_DWM, 18,
+          "dwm.exe with AgxwFirstDrawUmd + AgxwFirstDrawAll still gets ADMIT_DWM");
+    /* Test images prefer ADMIT_TEST when AgxwFirstDrawTest is on, or ADMIT_ALL
+     * when only AgxwFirstDrawAll is on, and never ADMIT_DWM. */
+    check(decide_all(1, ABSENT, ABSENT, SET_ON,
+                     IMG("C:\\t\\aurora-gears-test.exe")) ==
+              TRITON_FD_ADMIT_ALL, 18,
+          "gears with only AgxwFirstDrawAll gets ADMIT_ALL (no dwm latch)");
+    check(decide_all(1, SET_ON, SET_ON, SET_ON,
+                     IMG("C:\\t\\aurora-gears-test.exe")) ==
+              TRITON_FD_ADMIT_TEST, 18,
+          "gears with Test + All gets ADMIT_TEST (no dwm latch)");
+    for (i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); i++)
+        check(decide_all(1, SET_ON, SET_ON, SET_ON, bad_paths[i]) ==
+                  TRITON_FD_REFUSE, 18,
+              "malformed or empty-basename path refuses even with AgxwFirstDrawAll on");
+    check(TRITON_FD_ADMIT_ALL != TRITON_FD_ADMIT_DWM &&
+              TRITON_FD_ADMIT_ALL != TRITON_FD_ADMIT_TEST &&
+              TRITON_FD_ADMIT_ALL != TRITON_FD_REFUSE, 18,
+          "TRITON_FD_ADMIT_ALL is distinct from REFUSE, ADMIT_DWM and ADMIT_TEST");
+}
+
 int
 main(void)
 {
@@ -456,11 +539,12 @@ main(void)
     row13_twice();
     row14_readback();
     row17_gears();
+    row18_all();
     if (g_failed != 0) {
         printf("tritonFdGate host test: %u of %u checks FAILED\n", g_failed,
                g_checks);
         return 1;
     }
-    printf("tritonFdGate host test: %u checks OK (rows 1-14, 17)\n", g_checks);
+    printf("tritonFdGate host test: %u checks OK (rows 1-14, 17-18)\n", g_checks);
     return 0;
 }

@@ -54,6 +54,22 @@ tritonFdBaseNameIs(const uint16_t *image, size_t len, const char *name)
 }
 
 static int
+tritonFdHasValidBaseName(const uint16_t *image, size_t len)
+{
+    size_t start = 0, i;
+
+    if (image == NULL || len == 0)
+        return 0;
+    for (i = 0; i < len; i++) {
+        if (image[i] == 0)
+            return 0; /* an embedded NUL is not a path */
+        if (image[i] == '\\' || image[i] == '/')
+            start = i + 1;
+    }
+    return len > start;
+}
+
+static int
 tritonFdSwitchOn(struct triton_fd_dword d)
 {
     return d.present && d.value == AGXW_AGREE_SWITCH_ON;
@@ -69,12 +85,20 @@ tritonFdGateDecide(const struct triton_fd_gate_in *in)
      * verdict is never ADMIT_DWM, so a test run never takes dwm's one device
      * of the boot. */
     if (tritonFdBaseNameIs(in->image, in->image_len, AGXW_AGREE_TEST_IMAGE) ||
-        tritonFdBaseNameIs(in->image, in->image_len, AGXW_AGREE_GEARS_IMAGE))
-        return tritonFdSwitchOn(in->test) ? TRITON_FD_ADMIT_TEST
-                                          : TRITON_FD_REFUSE;
+        tritonFdBaseNameIs(in->image, in->image_len, AGXW_AGREE_GEARS_IMAGE)) {
+        if (tritonFdSwitchOn(in->test))
+            return TRITON_FD_ADMIT_TEST;
+        return tritonFdSwitchOn(in->all) ? TRITON_FD_ADMIT_ALL
+                                         : TRITON_FD_REFUSE;
+    }
     if (tritonFdBaseNameIs(in->image, in->image_len, "dwm.exe"))
         return tritonFdSwitchOn(in->umd) ? TRITON_FD_ADMIT_DWM
                                          : TRITON_FD_REFUSE;
+    /* General desktop/application processes under AgxwFirstDrawAll (no latch,
+     * never dwm.exe). Reject malformed or empty-basename paths. */
+    if (tritonFdSwitchOn(in->all) &&
+        tritonFdHasValidBaseName(in->image, in->image_len))
+        return TRITON_FD_ADMIT_ALL;
     /* Every other process, whatever its environment holds. */
     return TRITON_FD_REFUSE;
 }

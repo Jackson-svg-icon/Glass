@@ -37,11 +37,11 @@
  * (agxw_contract.c defines it, kept by `used`), which the build checks.
  * ------------------------------------------------------------------------- */
 #define AGXW_PACKAGE_VERSION_MAJOR 0
-#define AGXW_PACKAGE_VERSION_MINOR 42
+#define AGXW_PACKAGE_VERSION_MINOR 43
 #define AGXW_PACKAGE_VERSION_BUILD 0
 #define AGXW_PACKAGE_VERSION_REVISION 0
-#define AGXW_PACKAGE_VERSION_STRING "0.42.0.0"
-#define AGXW_PACKAGE_VERSION_MARKER "AGXW-PACKAGE-VERSION 0.42.0.0 J813 one tree"
+#define AGXW_PACKAGE_VERSION_STRING "0.43.0.0"
+#define AGXW_PACKAGE_VERSION_MARKER "AGXW-PACKAGE-VERSION 0.43.0.0 J813 one tree"
 
 extern const char agxw_package_version_marker[];
 
@@ -178,6 +178,11 @@ _Static_assert(AGXW_J813_USC_EXEC_BASE + AGXW_J813_USC_WINDOW_SIZE <= AGXW_J813_
  *                          program is named with boot 2's package (the
  *                          coordinator's ruling of 2026-11-21) under the same
  *                          switch; naming it does not put it in any boot.
+ *   AgxwFirstDrawAll       DLL: any non-dwm.exe process with a valid image
+ *                          base name may get a device (desktop shell, Task
+ *                          Manager, DirectX 11 applications); no per-boot
+ *                          latch, never dwm's. dwm.exe still requires
+ *                          AgxwFirstDrawUmd and its per-boot latch.
  *   AgxwFirstDrawPresent   DLL: the real present path (off: look only).
  *   AgxwFirstDrawLog       DLL (REG_SZ): the DLL's log file.
  *   AgxwJ813SnapshotSlotCache  kernel start parameter (DWORD 1), not a switch.
@@ -187,10 +192,10 @@ _Static_assert(AGXW_J813_USC_EXEC_BASE + AGXW_J813_USC_WINDOW_SIZE <= AGXW_J813_
  *                          default off; on adds one fence signal after each
  *                          job, outside the v6 blob.
  *
- * The DLL admits a process to CreateDevice ONLY through AgxwFirstDrawUmd or
- * AgxwFirstDrawTest; the process environment is never an input. On either
- * admission the DLL itself sets HONEYKRISP_RT_DEVICE=1 for that process, the
- * variable Mesa reads to choose its runtime-device bridge.
+ * The DLL admits a process to CreateDevice ONLY through AgxwFirstDrawUmd,
+ * AgxwFirstDrawTest or AgxwFirstDrawAll; the process environment is never an
+ * input. On any admission the DLL itself sets HONEYKRISP_RT_DEVICE=1 for that
+ * process, the variable Mesa reads to choose its runtime-device bridge.
  * ------------------------------------------------------------------------- */
 #define AGXW_AGREE_SWITCH_ON 0x4631334Au /* 'J13F' */
 #define AGXW_AGREE_TEST_IMAGE "aurora-offscreen-test.exe"

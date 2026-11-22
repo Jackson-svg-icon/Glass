@@ -27,13 +27,15 @@ _Static_assert(TRITON_FD_MAGIC == AGXW_AGREE_SWITCH_ON,
 static INIT_ONCE g_fd_once = INIT_ONCE_STATIC_INIT;
 static LONG g_fd_status = ERROR_SUCCESS; /* opening the driver key */
 static const char *g_fd_step = "none";   /* the failing call, if any */
-/* The two admission switches as read (present only as REG_DWORD of 4 bytes),
+/* The admission switches as read (present only as REG_DWORD of 4 bytes),
  * with each read's status and raw value for the log. */
 static struct triton_fd_dword g_fd_umd;  /* AgxwFirstDrawUmd */
 static struct triton_fd_dword g_fd_test; /* AgxwFirstDrawTest */
+static struct triton_fd_dword g_fd_all;  /* AgxwFirstDrawAll */
 static LONG g_fd_umd_status = ERROR_FILE_NOT_FOUND;
 static LONG g_fd_test_status = ERROR_FILE_NOT_FOUND;
-static DWORD g_fd_umd_raw, g_fd_test_raw;
+static LONG g_fd_all_status = ERROR_FILE_NOT_FOUND;
+static DWORD g_fd_umd_raw, g_fd_test_raw, g_fd_all_raw;
 static DWORD g_fd_present;               /* AgxwFirstDrawPresent, 0 if absent */
 static LONG g_fd_present_status = ERROR_FILE_NOT_FOUND;
 static WCHAR g_fd_log[MAX_PATH];         /* AgxwFirstDrawLog, empty = silent */
@@ -105,6 +107,8 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
                                       &g_fd_umd_status, &g_fd_umd_raw);
         g_fd_test = tritonFdReadSwitch(key, L"AgxwFirstDrawTest",
                                        &g_fd_test_status, &g_fd_test_raw);
+        g_fd_all = tritonFdReadSwitch(key, L"AgxwFirstDrawAll",
+                                      &g_fd_all_status, &g_fd_all_raw);
         RegCloseKey(key);
     }
     g_fd_status = status;
@@ -172,21 +176,24 @@ tritonFdSetVar(const char *name, const WCHAR *value)
     (void)_putenv_s(name, narrow);
 }
 
-/* Switch-on path only (dwm.exe or the test program), before the backend
+/* Switch-on path only (dwm.exe or explicit test programs), before the backend
  * loads: DXVK's own log (files <image>_d3d11.log and <image>_dxgi.log in the
- * log's folder, e.g. dwm_d3d11.log), the winsys's
- * enumeration switch (effective only in an AGX_GPU_DIAG >= 2 vulkan_asahi),
- * and, because Mesa writes its diagnostics to stderr and MESA_LOG_FILE is not
- * honoured on Windows, the process's shared UCRT stderr into mesa-stderr.log. */
+ * log's folder, e.g. dwm_d3d11.log), the winsys's enumeration switch
+ * (effective only in an AGX_GPU_DIAG >= 2 vulkan_asahi), and for dwm.exe only
+ * (redirect_stderr != 0) the process's shared UCRT stderr into mesa-stderr.log.
+ * General desktop apps admitted via AgxwFirstDrawAll skip this helper so their
+ * stderr and disk footprint are never disturbed. */
 static void
-tritonFdSetEars(void)
+tritonFdSetEars(int redirect_stderr)
 {
     static LONG done;
     WCHAR dir[MAX_PATH], file[MAX_PATH + 32];
     WCHAR *slash;
     FILE *fp = NULL;
-    errno_t err;
+    errno_t err = 0;
 
+    if (g_fd_log[0] == L'\0')
+        return;
     if (InterlockedExchange(&done, 1) != 0)
         return;
     wcscpy(dir, g_fd_log);
@@ -199,14 +206,19 @@ tritonFdSetEars(void)
     tritonFdSetVar("DXVK_LOG_PATH", dir);
     tritonFdSetVar("DXVK_LOG_LEVEL", L"info");
     tritonFdSetVar("NTAGX_ENUM_LOG", L"1");
-    wcscpy(file, dir);
-    wcscat(file, L"\\mesa-stderr.log");
-    err = _wfreopen_s(&fp, file, L"a", stderr);
-    if (err == 0 && fp != NULL)
-        (void)setvbuf(stderr, NULL, _IONBF, 0);
-    tritonFdLog("ears: DXVK_LOG_PATH, DXVK_LOG_LEVEL=info, NTAGX_ENUM_LOG=1 "
-                "set; stderr -> mesa-stderr.log %s (errno %d)",
-                err == 0 && fp != NULL ? "ok" : "FAILED", (int)err);
+    if (redirect_stderr) {
+        wcscpy(file, dir);
+        wcscat(file, L"\\mesa-stderr.log");
+        err = _wfreopen_s(&fp, file, L"a", stderr);
+        if (err == 0 && fp != NULL)
+            (void)setvbuf(stderr, NULL, _IONBF, 0);
+        tritonFdLog("ears: DXVK_LOG_PATH, DXVK_LOG_LEVEL=info, NTAGX_ENUM_LOG=1 "
+                    "set; stderr -> mesa-stderr.log %s (errno %d)",
+                    err == 0 && fp != NULL ? "ok" : "FAILED", (int)err);
+    } else {
+        tritonFdLog("ears: DXVK_LOG_PATH, DXVK_LOG_LEVEL=info, NTAGX_ENUM_LOG=1 "
+                    "set; stderr untouched");
+    }
 }
 
 /* ---- the latch: one dwm.exe process per boot gets a device -------------
@@ -404,15 +416,18 @@ tritonFdLogRefusal(const struct triton_fd_gate_in *in)
         tritonFdLog("gate: refuse, process is neither dwm.exe nor "
                     AGXW_AGREE_TEST_IMAGE " nor " AGXW_AGREE_GEARS_IMAGE
                     " (AgxwFirstDrawUmd 0x%08lx, "
-                    "AgxwFirstDrawTest 0x%08lx)", g_fd_umd_raw, g_fd_test_raw);
+                    "AgxwFirstDrawTest 0x%08lx, "
+                    "AgxwFirstDrawAll 0x%08lx status %ld)",
+                    g_fd_umd_raw, g_fd_test_raw, g_fd_all_raw,
+                    g_fd_all_status);
 }
 
 /* CreateDevice's gate. Admission only by a driver-key switch: the decision
- * (tritonFdGateDecide) takes the key's two DWORDs and the image path, never
- * the process environment. FIRST-BUILD LIMIT: both processes are recognised
- * by their image base name only (any ASCII case); a file of that name in any
- * folder passes too. Returns 0 (refuse) or 2 (admitted: the backend then
- * runs on the helper thread, tritonFdRunBackend). */
+ * (tritonFdGateDecide) takes the key's three DWORDs and the image path, never
+ * the process environment. FIRST-BUILD LIMIT: dwm.exe and test processes are
+ * recognised by their image base name only (any ASCII case); AgxwFirstDrawAll
+ * admits any non-dwm.exe process with a valid base name. Returns 0 (refuse) or
+ * 2 (admitted: the backend then runs on the helper thread, tritonFdRunBackend). */
 int
 tritonFirstDrawGate(void)
 {
@@ -442,6 +457,7 @@ tritonFirstDrawGate(void)
     in.key_open = g_fd_status == ERROR_SUCCESS;
     in.umd = g_fd_umd;
     in.test = g_fd_test;
+    in.all = g_fd_all;
     in.image = n != 0u ? image : NULL;
     in.image_len = n;
     verdict = tritonFdGateDecide(&in);
@@ -449,8 +465,8 @@ tritonFirstDrawGate(void)
         tritonFdLogRefusal(&in);
         return 0;
     }
-    /* One dwm.exe process per boot (decided once per process). The test
-     * program's verdict is ADMIT_TEST and never comes here. */
+    /* One dwm.exe process per boot (decided once per process). Non-dwm
+     * verdicts (ADMIT_TEST, ADMIT_ALL) never come here. */
     if (verdict == TRITON_FD_ADMIT_DWM) {
         InitOnceExecuteOnce(&g_fd_latch_once, tritonFdLatchDecide, NULL, NULL);
         if (!g_fd_latch_won) {
@@ -458,11 +474,14 @@ tritonFirstDrawGate(void)
             return 0;
         }
     }
-    who = verdict == TRITON_FD_ADMIT_DWM
-              ? "AgxwFirstDrawUmd and dwm.exe"
-              : "AgxwFirstDrawTest and " AGXW_AGREE_TEST_IMAGE " or "
-                AGXW_AGREE_GEARS_IMAGE;
-    /* The tail shared by both admissions: FD_ENV=1 in both views, read back;
+    if (verdict == TRITON_FD_ADMIT_DWM)
+        who = "AgxwFirstDrawUmd and dwm.exe";
+    else if (verdict == TRITON_FD_ADMIT_TEST)
+        who = "AgxwFirstDrawTest and " AGXW_AGREE_TEST_IMAGE " or "
+              AGXW_AGREE_GEARS_IMAGE;
+    else
+        who = "AgxwFirstDrawAll";
+    /* The tail shared by all admissions: FD_ENV=1 in both views, read back;
      * written once per process. */
     memset(&seen, 0, sizeof(seen));
     env = tritonFdEnvApply(&ops, InterlockedCompareExchange(&g_fd_env_set,
@@ -480,7 +499,10 @@ tritonFirstDrawGate(void)
                 "crt=1", who, AGXW_AGREE_SWITCH_ON, FD_ENV,
                 env == TRITON_FD_ENV_KEPT ? "kept (set earlier by this DLL)"
                                           : "set");
-    tritonFdSetEars();
+    if (verdict == TRITON_FD_ADMIT_DWM)
+        tritonFdSetEars(1);
+    else if (verdict == TRITON_FD_ADMIT_TEST)
+        tritonFdSetEars(0);
     return 2;
 }
 
@@ -678,7 +700,7 @@ tritonFdLogStack(const char *who)
 #define FDC_TAIL 8
 
 static HANDLE g_fdc_file = INVALID_HANDLE_VALUE;
-static volatile LONG g_fdc_busy, g_fdc_records, g_fdc_skipped;
+static volatile LONG g_fdc_installed, g_fdc_busy, g_fdc_records, g_fdc_skipped;
 static char g_fdc_text[FDC_TEXT];
 static unsigned g_fdc_len;
 static ULONG64 g_fdc_tail[FDC_TAIL];
@@ -893,21 +915,26 @@ tritonFdRunBackend(HRESULT (*fn)(void *), void *ctx,
     ULONG guarantee = 64u * 1024u;
     HANDLE thread, file = INVALID_HANDLE_VALUE;
     PVOID veh = NULL;
+    BOOL own_veh = FALSE;
     DWORD tid = 0, waited = 0;
 
     (void)SetThreadStackGuarantee(&guarantee);
     InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
-    if (g_fd_log[0] != L'\0')
+    if (g_fd_log[0] != L'\0' &&
+        InterlockedCompareExchange(&g_fdc_installed, 1, 0) == 0) {
+        own_veh = TRUE;
         file = CreateFileW(g_fd_log, FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file != INVALID_HANDLE_VALUE) {
-        g_fdc_file = file;
-        g_fdc_records = 0;
-        g_fdc_skipped = 0;
-        veh = AddVectoredExceptionHandler(1, tritonFdCrashHandler);
+        if (file != INVALID_HANDLE_VALUE) {
+            g_fdc_file = file;
+            g_fdc_records = 0;
+            g_fdc_skipped = 0;
+            veh = AddVectoredExceptionHandler(1, tritonFdCrashHandler);
+        }
     }
-    tritonFdLog("backend: crash logger %s", veh ? "installed" : "NOT installed");
+    tritonFdLog("backend: crash logger %s",
+                veh ? "installed" : (own_veh ? "NOT installed" : "shared"));
     thread = CreateThread(NULL, 8u << 20, tritonFdHelper, &h,
                           STACK_SIZE_PARAM_IS_A_RESERVATION, &tid);
     if (thread == NULL) {
@@ -937,5 +964,7 @@ tritonFdRunBackend(HRESULT (*fn)(void *), void *ctx,
         tritonFdLog("backend: crash logger removed, records=%ld skipped=%ld",
                     g_fdc_records, g_fdc_skipped);
     }
+    if (own_veh)
+        InterlockedExchange(&g_fdc_installed, 0);
     return h.hr;
 }

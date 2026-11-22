@@ -8,8 +8,11 @@
  *                               (tritonFirstDraw.c) decides.
  *   AgxwFirstDrawTest = 'J13F'  admits the image AGXW_AGREE_TEST_IMAGE or AGXW_AGREE_GEARS_IMAGE; no
  *                               latch, never dwm's latch.
+ *   AgxwFirstDrawAll  = 'J13F'  admits any non-dwm.exe process with a valid
+ *                               image base name; no latch, never dwm's latch.
+ *                               dwm.exe still requires AgxwFirstDrawUmd.
  *
- * Both admissions then run one shared tail, tritonFdEnvApply(): the process
+ * All admissions then run one shared tail, tritonFdEnvApply(): the process
  * gets HONEYKRISP_RT_DEVICE=1 in both environment views (Mesa reads it to
  * choose its bridge) before the backend loads.
  * Failure modes, one host check each: FAILURE-MODES-test-admission.md.
@@ -35,6 +38,7 @@ struct triton_fd_gate_in {
     int key_open;                 /* the device's driver key was opened */
     struct triton_fd_dword umd;   /* AgxwFirstDrawUmd */
     struct triton_fd_dword test;  /* AgxwFirstDrawTest */
+    struct triton_fd_dword all;   /* AgxwFirstDrawAll */
     const uint16_t *image;        /* the process image path (UTF-16) */
     size_t image_len;             /* in UTF-16 units, no terminator */
 };
@@ -42,7 +46,8 @@ struct triton_fd_gate_in {
 enum triton_fd_verdict {
     TRITON_FD_REFUSE = 0,
     TRITON_FD_ADMIT_DWM = 1,  /* then the per-boot latch decides */
-    TRITON_FD_ADMIT_TEST = 2  /* the test program; no latch */
+    TRITON_FD_ADMIT_TEST = 2, /* the test program; no latch */
+    TRITON_FD_ADMIT_ALL = 3   /* any non-dwm process; no latch */
 };
 
 /* The input from one RegGetValueW(..., RRF_RT_REG_DWORD, &type, &value,
