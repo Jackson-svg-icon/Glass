@@ -301,6 +301,73 @@ uint32_t gears_tok_imm(uint32_t ncomp);                               /* immedia
 /* The input layout the vertex shader's signature asks for. */
 extern const char gears_sem_position[]; /* "POSITION": R32G32B32_FLOAT at 0 */
 extern const char gears_sem_normal[];   /* "NORMAL": R32G32B32_FLOAT at 12 */
+/* The embedded HLSL (first form: compiled on the guest by System32 d3dcompiler_47.dll). */
+extern const char gears_hlsl[];
+extern const char gears_hlsl_vs_entry[];   /* "vs_main" */
+extern const char gears_hlsl_ps_entry[];   /* "ps_main" */
+extern const char gears_hlsl_vs_profile[]; /* "vs_5_0" */
+extern const char gears_hlsl_ps_profile[]; /* "ps_5_0" */
+/* NULL when the VS container's ISGN/ISG1 declares exactly POSITION and NORMAL
+ * (index 0, sysval 0, float32, xyz, used) matching our input layout; else the
+ * first mismatch (row 64). */
+const char *gears_dxbc_check_vs_layout(const uint8_t *b, size_t n);
+
+/* ---- the shader route: compile first, hand-assembled fallback (rows 61-65) ---- */
+enum gears_shader_form {
+    GEARS_SHADER_NONE = 0,
+    GEARS_SHADER_COMPILED = 1, /* first form: D3DCompile from System32 d3dcompiler_47.dll */
+    GEARS_SHADER_FALLBACK = 2  /* fallback: hand-assembled SM5 container */
+};
+const char *gears_shader_form_name(int form);                /* "compiled", "fallback", or "none" */
+const char *gears_shaders_summary(int vs_form, int ps_form); /* "compiled", "fallback", "mixed", "partial", "none" */
+
+enum gears_compiler_status {
+    GEARS_COMPILER_OK = 0,
+    GEARS_COMPILER_DLL_ABSENT = 1,
+    GEARS_COMPILER_MISSING_EXPORT = 2
+};
+
+enum gears_shader_choose_status {
+    GEARS_CHOOSE_OK = 0,
+    GEARS_CHOOSE_LAYOUT_ERROR = 1, /* compiled VS ISGN disagrees with input layout: 50, no fallback */
+    GEARS_CHOOSE_BOTH_FAILED = 2   /* compile unavailable/failed AND fallback invalid: 50 */
+};
+
+struct gears_shader_in {
+    uint32_t program_type; /* GEARS_DXBC_VS or GEARS_DXBC_PS */
+    enum gears_compiler_status compiler;
+    uint32_t compiler_hr; /* LoadLibraryExW error HRESULT when compiler == DLL_ABSENT */
+    uint32_t compile_hr;  /* D3DCompile HRESULT when compiler == OK */
+    const uint8_t *compiled;
+    size_t compiled_len;
+    const char *compile_err; /* optional compiler error text */
+    const uint8_t *fallback;
+    size_t fallback_len;
+};
+
+struct gears_shader_choice {
+    enum gears_shader_choose_status status;
+    enum gears_shader_form form;
+    const uint8_t *bytes;
+    size_t len;
+    uint8_t hash[16];
+    int have_hash;
+    const char *cause;  /* NULL on OK; "shader-layout" or "shader-container" on error */
+    const char *detail; /* short constant reason for fallback or error */
+};
+
+/* Decides one shader (VS or PS): compiled first; falls back to the
+ * hand-assembled container ONLY when d3dcompiler_47.dll is absent, lacks
+ * D3DCompile, or D3DCompile failed / produced an invalid container. A
+ * compiled VS whose ISGN does not match our input layout returns
+ * GEARS_CHOOSE_LAYOUT_ERROR without falling back. */
+enum gears_shader_choose_status gears_shader_choose(const struct gears_shader_in *in, struct gears_shader_choice *out);
+
+/* Formats the shader-finding text for result.txt into buf (NUL-terminated).
+ * Returns 0 (and empty buf) when both shaders used the compiled form. */
+size_t gears_shader_finding_format(const struct gears_shader_choice *vs, const struct gears_shader_choice *ps,
+                                   const struct gears_shader_in *vs_in, const struct gears_shader_in *ps_in,
+                                   char *buf, size_t cap);
 
 /* ---- one frame's record and the result text (rows 43-49) ---- */
 #define GEARS_NONE 0xFFFFFFFFu
@@ -332,7 +399,9 @@ struct gears_result {
     int have_run;
     uint32_t frames_asked, frames_done;
     int have_shaders;
+    int vs_form, ps_form; /* enum gears_shader_form */
     uint8_t vs_hash[16], ps_hash[16];
+    const char *shader_finding; /* non-NULL when fallback was used (reported even on pass) */
     const struct gears_rec *recs; /* recs[0..nrecs) */
     uint32_t nrecs;
     int have_period;
@@ -364,10 +433,11 @@ enum gears_shader_call {
 };
 /* The result of a refused creation, before any Flush: 50 on a live device,
  * 22 when lost (otest_classify_failure); cause "shader-rejected"; call and hr
- * of the refusal; the removed reason; a message naming the shader and its
- * container hash (or that the call returned no object), written into msg.
- * Sets r->phase to GEARS_PHASE_RESOURCES; r's other fields are kept. */
-void gears_shader_rejected(struct gears_result *r, int call, uint32_t hr, uint32_t removed, int got_object,
+ * of the refusal; the removed reason; a message naming the shader, its form
+ * ("compiled DXBC" or "fallback DXBC") and its container hash (or that the
+ * call returned no object), written into msg. Sets r->phase to
+ * GEARS_PHASE_RESOURCES; r's other fields are kept. */
+void gears_shader_rejected(struct gears_result *r, int call, int form, uint32_t hr, uint32_t removed, int got_object,
                            const uint8_t hash[16], char *msg, size_t msg_cap);
 /* The cause line of a frame that failed the judge: "nothing-drawn" when no
  * pixel is any gear's (a pipeline that was never built draws nothing), else

@@ -824,16 +824,17 @@ rows22_27_shaders(const char *fxc_path)
             struct gears_result r;
             char what[96];
             gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
-            gears_shader_rejected(&r, c, 0x80070057u /* E_INVALIDARG: the stand-in refusal */, 0, 1, hash, msg,
-                                  sizeof msg);
+            gears_shader_rejected(&r, c, GEARS_SHADER_COMPILED, 0x80070057u /* E_INVALIDARG: the stand-in refusal */, 0,
+                                  1, hash, msg, sizeof msg);
             snprintf(what, sizeof what, "%s refused on a live device: 50, shader-rejected, named", calls[c]);
             check(r.outcome == OTEST_SETUP_ERROR && r.phase == GEARS_PHASE_RESOURCES &&
                       streq(r.cause, "shader-rejected") && streq(r.call, calls[c]) && r.have_hr &&
                       r.hr == 0x80070057u && r.have_removed && r.removed == 0 && r.message == msg &&
-                      strstr(msg, names[c]) != NULL && strstr(msg, "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5") != NULL,
+                      strstr(msg, names[c]) != NULL && strstr(msg, "compiled DXBC") != NULL &&
+                      strstr(msg, "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5") != NULL,
                   27, what);
             gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
-            gears_shader_rejected(&r, c, 0x887A0005u, 0x887A0005u, 1, hash, msg, sizeof msg);
+            gears_shader_rejected(&r, c, GEARS_SHADER_COMPILED, 0x887A0005u, 0x887A0005u, 1, hash, msg, sizeof msg);
             snprintf(what, sizeof what, "%s with the device removed: 22 (before any Flush)", calls[c]);
             check(r.outcome == OTEST_DEVICE_LOST_BEFORE_SUBMIT && streq(r.cause, "shader-rejected") &&
                       streq(r.call, calls[c]),
@@ -842,12 +843,12 @@ rows22_27_shaders(const char *fxc_path)
         {
             struct gears_result r;
             gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
-            gears_shader_rejected(&r, GEARS_CALL_PS, 0, 0, 0, hash, msg, sizeof msg);
+            gears_shader_rejected(&r, GEARS_CALL_PS, GEARS_SHADER_COMPILED, 0, 0, 0, hash, msg, sizeof msg);
             check(r.outcome == OTEST_SETUP_ERROR && streq(r.call, "CreatePixelShader") &&
                       strstr(msg, "no object") != NULL,
                   27, "S_OK without an object is a refusal too");
             char tiny[8];
-            gears_shader_rejected(&r, GEARS_CALL_VS, 0x80070057u, 0, 1, hash, tiny, sizeof tiny);
+            gears_shader_rejected(&r, GEARS_CALL_VS, GEARS_SHADER_COMPILED, 0x80070057u, 0, 1, hash, tiny, sizeof tiny);
             check(memchr(tiny, '\0', sizeof tiny) != NULL, 27, "the message is cut to its buffer");
         }
         {
@@ -1697,8 +1698,11 @@ full_result(struct gears_result *r)
     r->frames_asked = 96;
     r->frames_done = 2;
     r->have_shaders = 1;
+    r->vs_form = GEARS_SHADER_COMPILED;
+    r->ps_form = GEARS_SHADER_FALLBACK;
     memset(r->vs_hash, 0x12, 16);
     memset(r->ps_hash, 0xef, 16);
+    r->shader_finding = "fallback(ps): D3DCompile failed (hr=0x80004005)";
     g_recs[0] = (struct gears_rec){0, 0x1a2b3c4du, 1234, 0, {37437, 13278, 5281, 9540, 0}, {2, -1, 0}, GEARS_NONE,
                                    GEARS_NONE};
     g_recs[1] = (struct gears_rec){1, 0xdeadbeefu, 99, (1u << GJ_HUB_A) | (1u << GJ_STILL),
@@ -1763,7 +1767,7 @@ rows43_46_result(void)
     n = gears_format(&r, g_text, sizeof g_text);
     static const char *const order[] = {"readback-differs code=30 phase=result", "cause=", "refused-env-count=",
                                         "refused-env=", "call=", "removed=", "luid=", "dll=", "session=", "run=",
-                                        "shaders=", "frame=0 ", "frame=1 ", "period=", "first-fail=",
+                                        "shaders=", "shader-finding=", "frame=0 ", "frame=1 ", "period=", "first-fail=",
                                         "image=last-frame.bmp", "image=first-bad-frame.bmp", "exception=",
                                         "wait-ms=", "timeout-ms=", "marker=", "message="};
     {
@@ -1788,8 +1792,12 @@ rows43_46_result(void)
     check(line_with(g_text, "run=", l, sizeof l) && streq(l, "run=offscreen frames=96 done=2 steps-per-pitch=8 size=256x256"),
           44, "run line");
     check(line_with(g_text, "shaders=", l, sizeof l) &&
-              streq(l, "shaders=embedded vs=12121212121212121212121212121212 ps=efefefefefefefefefefefefefefefef"),
-          44, "shaders line: the two container hashes");
+              streq(l, "shaders=mixed vs-form=compiled vs=12121212121212121212121212121212 "
+                       "ps-form=fallback ps=efefefefefefefefefefefefefefefef"),
+          44, "shaders line: summary, each shader's form and container hash");
+    check(line_with(g_text, "shader-finding=", l, sizeof l) &&
+              streq(l, "shader-finding=fallback(ps): D3DCompile failed (hr=0x80004005)"),
+          44, "shader-finding line");
     check(line_with(g_text, "frame=0 ", l, sizeof l) &&
               streq(l, "frame=0 crc=0x1a2b3c4d us=1234 cover=37437,13278,5281,9540,0 ring=2,-1,0 period=- still=- fails=-"),
           47, "frame line (cover: bg, a, b, c, stray; ring: a, b, c)");
@@ -1819,10 +1827,18 @@ rows43_46_result(void)
         memset(longmsg, 'm', sizeof longmsg - 1);
         longmsg[sizeof longmsg - 1] = '\0';
         r.message = longmsg;
+        r.shader_finding = "fallback(vs): bad\nline\t2";
         n = gears_format(&r, g_text, sizeof g_text);
         check(line_with(g_text, "dll=", l, sizeof l) && streq(l, "dll=C:\\a?b?c?.dll"), 45, "control characters become ?");
+        check(line_with(g_text, "shader-finding=", l, sizeof l) && streq(l, "shader-finding=fallback(vs): bad?line?2"),
+              45, "control characters in shader-finding become ?");
         check(line_with(g_text, "message=", l, sizeof l) && strlen(l) == 8 + 240 + 3 && streq(l + 8 + 240, "..."), 45,
               "the message is cut at 240 bytes with ...");
+        r.shader_finding = longmsg;
+        n = gears_format(&r, g_text, sizeof g_text);
+        check(line_with(g_text, "shader-finding=", l, sizeof l) && strlen(l) == 15 + 240 + 3 &&
+                  streq(l + 15 + 240, "..."),
+              45, "shader-finding is cut at 240 bytes with ...");
         static char longdll[1500];
         memset(longdll, 'd', sizeof longdll - 1);
         longdll[sizeof longdll - 1] = '\0';
@@ -1846,6 +1862,7 @@ rows43_46_result(void)
         memset(longmsg, 'm', sizeof longmsg - 1);
         r.dll = longdll;
         r.message = longmsg;
+        r.shader_finding = longmsg;
         r.env_names = "VK_A VK_B VK_C VK_D VK_E VK_F VK_G VK_H";
         n = gears_format(&r, g_text, sizeof g_text);
         char what[120];
@@ -1957,6 +1974,486 @@ rows53_55_gdi(void)
     }
 }
 
+/* ------------------------------------------------------------ rows 61-65: the shader route */
+
+struct syn_sig {
+    uint32_t stream;
+    const char *name;
+    uint32_t index, sysval, type, reg;
+    uint8_t mask, rw;
+};
+
+/* Builds a structurally valid DXBC container with optional dummy RDEF/STAT
+ * chunks (like fxc) and custom ISGN/ISG1 entries, hashed by gears_dxbc_hash. */
+static size_t
+build_syn_dxbc(uint8_t *out, size_t cap, uint32_t prog_type, int use_isg1, int omit_isgn, int with_rdef_stat,
+               size_t extra_rdef_pad, const struct syn_sig *elems, uint32_t nelems)
+{
+    uint32_t nchunks = 0, offs[4], pos;
+    uint8_t isgn[512];
+    size_t isgn_len = 0;
+
+    if (!omit_isgn) {
+        uint32_t stride = use_isg1 ? 32u : 24u;
+        uint32_t names_at = 8u + stride * nelems;
+        uint32_t sz = names_at;
+        for (uint32_t i = 0; i < nelems; i++)
+            sz += (uint32_t)strlen(elems[i].name) + 1u;
+        sz = (sz + 3u) & ~3u;
+        if (sz > sizeof isgn)
+            return 0;
+        memset(isgn, 0xab, sz);
+        wr32(isgn, 0, nelems);
+        wr32(isgn, 4, 8);
+        for (uint32_t i = 0, at = names_at; i < nelems; i++) {
+            uint8_t *e = isgn + 8u + i * stride;
+            uint32_t base = use_isg1 ? 4u : 0u;
+            memset(e, 0, stride);
+            if (use_isg1)
+                wr32(e, 0, elems[i].stream);
+            wr32(e, base + 0, at);
+            wr32(e, base + 4, elems[i].index);
+            wr32(e, base + 8, elems[i].sysval);
+            wr32(e, base + 12, elems[i].type);
+            wr32(e, base + 16, elems[i].reg);
+            e[base + 20] = elems[i].mask;
+            e[base + 21] = elems[i].rw;
+            size_t nl = strlen(elems[i].name) + 1u;
+            memcpy(isgn + at, elems[i].name, nl);
+            at += (uint32_t)nl;
+        }
+        isgn_len = sz;
+    }
+
+    if (with_rdef_stat) nchunks++;
+    if (!omit_isgn) nchunks++;
+    nchunks++; /* SHEX */
+    if (with_rdef_stat) nchunks++;
+
+    pos = 32u + 4u * nchunks;
+    uint32_t ci = 0;
+    size_t rdef_sz = 32u + ((extra_rdef_pad + 3u) & ~(size_t)3u);
+    size_t shex_sz = 12u; /* version, length=3, ret */
+    size_t stat_sz = 148u;
+    size_t total = pos + (with_rdef_stat ? (8u + rdef_sz) : 0u) + (!omit_isgn ? (8u + isgn_len) : 0u) +
+                   (8u + shex_sz) + (with_rdef_stat ? (8u + stat_sz) : 0u);
+    if (total > cap)
+        return 0;
+    memset(out, 0, total);
+    memcpy(out, "DXBC", 4);
+    wr32(out, 20, 1);
+    wr32(out, 24, (uint32_t)total);
+    wr32(out, 28, nchunks);
+    if (with_rdef_stat) {
+        offs[ci++] = pos;
+        memcpy(out + pos, "RDEF", 4);
+        wr32(out + pos, 4, (uint32_t)rdef_sz);
+        pos += 8u + (uint32_t)rdef_sz;
+    }
+    if (!omit_isgn) {
+        offs[ci++] = pos;
+        memcpy(out + pos, use_isg1 ? "ISG1" : "ISGN", 4);
+        wr32(out + pos, 4, (uint32_t)isgn_len);
+        memcpy(out + pos + 8u, isgn, isgn_len);
+        pos += 8u + (uint32_t)isgn_len;
+    }
+    offs[ci++] = pos;
+    memcpy(out + pos, "SHEX", 4);
+    wr32(out + pos, 4, (uint32_t)shex_sz);
+    wr32(out + pos + 8u, 0, (prog_type << 16) | 0x50u);
+    wr32(out + pos + 8u, 4, 3);
+    wr32(out + pos + 8u, 8, gears_tok_op(0x3e, 1, 0)); /* ret */
+    pos += 8u + (uint32_t)shex_sz;
+    if (with_rdef_stat) {
+        offs[ci++] = pos;
+        memcpy(out + pos, "STAT", 4);
+        wr32(out + pos, 4, (uint32_t)stat_sz);
+        pos += 8u + (uint32_t)stat_sz;
+    }
+    for (uint32_t i = 0; i < nchunks; i++)
+        wr32(out, 32u + 4u * i, offs[i]);
+    gears_dxbc_hash(out, total, out + 4);
+    return total;
+}
+
+static void
+rows61_65_shader_route(const char *fxc_path)
+{
+    static uint8_t comp_vs[2048], comp_ps[2048], bad_vs[2048];
+    static const struct syn_sig good_in[2] = {
+        {0, "POSITION", 0, 0, 3, 0, 0x7, 0x7},
+        {0, "NORMAL", 0, 0, 3, 1, 0x7, 0x7},
+    };
+    static const struct syn_sig ps_in[2] = {
+        {0, "SV_Position", 0, 1, 3, 0, 0xf, 0x0},
+        {0, "COLOR", 0, 0, 3, 1, 0xf, 0xf},
+    };
+    size_t comp_vs_n, comp_ps_n, bad_n;
+    char finding[GEARS_MESSAGE_MAX + 8], msg[GEARS_MESSAGE_MAX + 8], l[1400];
+    struct gears_shader_in vi, pi;
+    struct gears_shader_choice vc, pc;
+    struct gears_result r;
+
+    /* Embedded HLSL and entry/profile constants (rows 61, 62, 64) */
+    check(streq(gears_hlsl_vs_entry, "vs_main") && streq(gears_hlsl_ps_entry, "ps_main") &&
+              streq(gears_hlsl_vs_profile, "vs_5_0") && streq(gears_hlsl_ps_profile, "ps_5_0"),
+          62, "HLSL entry points and SM 5.0 profiles");
+    check(strstr(gears_hlsl, "cbuffer Gear : register(b0)") != NULL &&
+              strstr(gears_hlsl, "float4 mvp[4]") != NULL && strstr(gears_hlsl, "float4 nrm[3]") != NULL &&
+              strstr(gears_hlsl, "float4 base") != NULL && strstr(gears_hlsl, "float4 light") != NULL &&
+              strstr(gears_hlsl, "float4 terms") != NULL && strstr(gears_hlsl, "POSITION") != NULL &&
+              strstr(gears_hlsl, "NORMAL") != NULL && strstr(gears_hlsl, "SV_Position") != NULL &&
+              strstr(gears_hlsl, "COLOR") != NULL && strstr(gears_hlsl, "nointerpolation") != NULL &&
+              strstr(gears_hlsl, "SV_Target") != NULL && strstr(gears_hlsl, "vs_main") != NULL &&
+              strstr(gears_hlsl, "ps_main") != NULL,
+          64, "embedded HLSL declares cbuffer Gear(b0), POSITION/NORMAL, SV_Position/nointerpolation COLOR, SV_Target");
+
+    /* Form names and summaries */
+    check(streq(gears_shader_form_name(GEARS_SHADER_COMPILED), "compiled") &&
+              streq(gears_shader_form_name(GEARS_SHADER_FALLBACK), "fallback") &&
+              streq(gears_shader_form_name(GEARS_SHADER_NONE), "none") &&
+              streq(gears_shader_form_name(99), "none"),
+          61, "shader form names");
+    check(streq(gears_shaders_summary(GEARS_SHADER_COMPILED, GEARS_SHADER_COMPILED), "compiled") &&
+              streq(gears_shaders_summary(GEARS_SHADER_FALLBACK, GEARS_SHADER_FALLBACK), "fallback") &&
+              streq(gears_shaders_summary(GEARS_SHADER_COMPILED, GEARS_SHADER_FALLBACK), "mixed") &&
+              streq(gears_shaders_summary(GEARS_SHADER_FALLBACK, GEARS_SHADER_COMPILED), "mixed") &&
+              streq(gears_shaders_summary(GEARS_SHADER_COMPILED, GEARS_SHADER_NONE), "partial") &&
+              streq(gears_shaders_summary(GEARS_SHADER_NONE, GEARS_SHADER_NONE), "none"),
+          62, "shaders summary words");
+
+    /* Build compiled-style containers (> 1024 bytes, with RDEF and STAT like fxc) */
+    comp_vs_n = build_syn_dxbc(comp_vs, sizeof comp_vs, GEARS_DXBC_VS, 0, 0, 1, 900, good_in, 2);
+    comp_ps_n = build_syn_dxbc(comp_ps, sizeof comp_ps, GEARS_DXBC_PS, 0, 0, 1, 800, ps_in, 2);
+    check(comp_vs_n > GEARS_DXBC_MAX && comp_ps_n > GEARS_DXBC_MAX &&
+              gears_dxbc_check(comp_vs, comp_vs_n, GEARS_DXBC_VS) == NULL &&
+              gears_dxbc_check(comp_ps, comp_ps_n, GEARS_DXBC_PS) == NULL,
+          62, "compiled-style VS and PS (> 1024 bytes, with RDEF/STAT) pass gears_dxbc_check");
+
+    /* Row 64: gears_dxbc_check_vs_layout positive and red cases */
+    check(gears_dxbc_check_vs_layout(g_vs, g_vs_n) == NULL, 64, "assembled VS layout matches POSITION + NORMAL");
+    check(gears_dxbc_check_vs_layout(comp_vs, comp_vs_n) == NULL, 64, "compiled-style VS layout matches");
+    {
+        const struct syn_sig rev_ci[2] = {
+            {0, "normal", 0, 0, 3, 1, 0x7, 0x7},
+            {0, "Position", 0, 0, 3, 0, 0x7, 0x7},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, rev_ci, 2);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) == NULL, 64,
+              "layout accepts reversed order and ASCII case-folded semantics");
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 1, 0, 1, 0, good_in, 2);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) == NULL, 64, "layout accepts ISG1 (stream 0)");
+    }
+    check(gears_dxbc_check_vs_layout(NULL, 0) != NULL && gears_dxbc_check_vs_layout(comp_vs, 20) != NULL, 64,
+          "red: NULL or truncated container rejected by layout check");
+    {
+        /* Missing ISGN */
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 1, 1, 0, NULL, 0);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: missing ISGN rejected");
+        /* Missing NORMAL */
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, good_in, 1);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: missing NORMAL rejected");
+        /* Extra TEXCOORD */
+        const struct syn_sig extra[3] = {
+            {0, "POSITION", 0, 0, 3, 0, 0x7, 0x7},
+            {0, "NORMAL", 0, 0, 3, 1, 0x7, 0x7},
+            {0, "TEXCOORD", 0, 0, 3, 2, 0x3, 0x3},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, extra, 3);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: extra TEXCOORD rejected");
+        /* Wrong semantic name */
+        const struct syn_sig wrong_name[2] = {
+            {0, "POSITION", 0, 0, 3, 0, 0x7, 0x7},
+            {0, "COLOR", 0, 0, 3, 1, 0x7, 0x7},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, wrong_name, 2);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: COLOR instead of NORMAL rejected");
+        /* Duplicate POSITION */
+        const struct syn_sig dup[2] = {
+            {0, "POSITION", 0, 0, 3, 0, 0x7, 0x7},
+            {0, "POSITION", 0, 0, 3, 1, 0x7, 0x7},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, dup, 2);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: duplicate POSITION rejected");
+        /* Wrong semantic index */
+        const struct syn_sig bad_idx[2] = {
+            {0, "POSITION", 1, 0, 3, 0, 0x7, 0x7},
+            {0, "NORMAL", 0, 0, 3, 1, 0x7, 0x7},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, bad_idx, 2);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: POSITION1 rejected");
+        /* Wrong component type (uint3 instead of float3) */
+        const struct syn_sig bad_type[2] = {
+            {0, "POSITION", 0, 0, 1, 0, 0x7, 0x7},
+            {0, "NORMAL", 0, 0, 3, 1, 0x7, 0x7},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, bad_type, 2);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: uint3 POSITION rejected");
+        /* Wrong component mask (float4 instead of float3) */
+        const struct syn_sig bad_mask[2] = {
+            {0, "POSITION", 0, 0, 3, 0, 0xf, 0xf},
+            {0, "NORMAL", 0, 0, 3, 1, 0x7, 0x7},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, bad_mask, 2);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: float4 POSITION rejected");
+        /* Unused NORMAL (rw == 0) */
+        const struct syn_sig unused_nrm[2] = {
+            {0, "POSITION", 0, 0, 3, 0, 0x7, 0x7},
+            {0, "NORMAL", 0, 0, 3, 1, 0x7, 0x0},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, unused_nrm, 2);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: unused NORMAL rejected");
+        /* ISG1 non-zero stream */
+        const struct syn_sig bad_stream[2] = {
+            {1, "POSITION", 0, 0, 3, 0, 0x7, 0x7},
+            {0, "NORMAL", 0, 0, 3, 1, 0x7, 0x7},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 1, 0, 1, 0, bad_stream, 2);
+        check(bad_n > 0 && gears_dxbc_check_vs_layout(bad_vs, bad_n) != NULL, 64, "red: ISG1 stream != 0 rejected");
+        /* Real fxc container from tritonBlitShaders.h (SV_VertexID) must be rejected */
+        struct blob fxc_vs;
+        if (load_fxc(fxc_path, "g_tritonBlitVS", &fxc_vs))
+            check(gears_dxbc_check_vs_layout(fxc_vs.b, fxc_vs.n) != NULL, 64,
+                  "red: fxc blit VS (SV_VertexID) rejected by gears layout check");
+    }
+
+    /* Happy path: both compiled, no finding */
+    memset(&vi, 0, sizeof vi);
+    vi.program_type = GEARS_DXBC_VS;
+    vi.compiler = GEARS_COMPILER_OK;
+    vi.compiled = comp_vs;
+    vi.compiled_len = comp_vs_n;
+    vi.fallback = g_vs;
+    vi.fallback_len = g_vs_n;
+    memset(&pi, 0, sizeof pi);
+    pi.program_type = GEARS_DXBC_PS;
+    pi.compiler = GEARS_COMPILER_OK;
+    pi.compiled = comp_ps;
+    pi.compiled_len = comp_ps_n;
+    pi.fallback = g_ps;
+    pi.fallback_len = g_ps_n;
+    check(gears_shader_choose(&vi, &vc) == GEARS_CHOOSE_OK && vc.form == GEARS_SHADER_COMPILED &&
+              vc.bytes == comp_vs && vc.len == comp_vs_n && vc.have_hash && memcmp(vc.hash, comp_vs + 4, 16) == 0 &&
+              vc.detail == NULL,
+          61, "first form: compiled VS chosen when DLL present and compile succeeded");
+    check(gears_shader_choose(&pi, &pc) == GEARS_CHOOSE_OK && pc.form == GEARS_SHADER_COMPILED &&
+              pc.bytes == comp_ps && pc.len == comp_ps_n && pc.have_hash && memcmp(pc.hash, comp_ps + 4, 16) == 0 &&
+              pc.detail == NULL,
+          61, "first form: compiled PS chosen when DLL present and compile succeeded");
+    check(gears_shader_finding_format(&vc, &pc, &vi, &pi, finding, sizeof finding) == 0 && finding[0] == '\0', 61,
+          "no shader-finding when both shaders compiled");
+    gears_result_init(&r, OTEST_PASS, GEARS_PHASE_RESULT);
+    r.have_shaders = 1;
+    r.vs_form = vc.form;
+    r.ps_form = pc.form;
+    memcpy(r.vs_hash, vc.hash, 16);
+    memcpy(r.ps_hash, pc.hash, 16);
+    check(gears_format(&r, g_text, sizeof g_text) > 0 && line_with(g_text, "shaders=", l, sizeof l) &&
+              strstr(l, "shaders=compiled vs-form=compiled vs=") == l && strstr(l, " ps-form=compiled ps=") != NULL &&
+              !line_with(g_text, "shader-finding=", l, sizeof l),
+          61, "compiled pass result names compiled for both shaders and omits shader-finding");
+
+    /* Row 61: Case 1 — DLL absent, and missing D3DCompile export */
+    {
+        struct gears_shader_in vi1 = vi, pi1 = pi;
+        vi1.compiler = pi1.compiler = GEARS_COMPILER_DLL_ABSENT;
+        vi1.compiler_hr = pi1.compiler_hr = 0x8007007eu; /* ERROR_MOD_NOT_FOUND */
+        vi1.compiled = pi1.compiled = NULL;
+        vi1.compiled_len = pi1.compiled_len = 0;
+        check(gears_shader_choose(&vi1, &vc) == GEARS_CHOOSE_OK && vc.form == GEARS_SHADER_FALLBACK &&
+                  vc.bytes == g_vs && vc.len == g_vs_n && memcmp(vc.hash, g_vs + 4, 16) == 0 && vc.detail != NULL,
+              61, "DLL absent: VS falls back to hand-assembled SM5 container");
+        check(gears_shader_choose(&pi1, &pc) == GEARS_CHOOSE_OK && pc.form == GEARS_SHADER_FALLBACK &&
+                  pc.bytes == g_ps && pc.len == g_ps_n && memcmp(pc.hash, g_ps + 4, 16) == 0 && pc.detail != NULL,
+              61, "DLL absent: PS falls back to hand-assembled SM5 container");
+        size_t fn = gears_shader_finding_format(&vc, &pc, &vi1, &pi1, finding, sizeof finding);
+        check(fn > 0 && strstr(finding, "fallback(vs,ps)") != NULL && strstr(finding, "d3dcompiler_47.dll") != NULL &&
+                  strstr(finding, "0x8007007e") != NULL,
+              61, "DLL absent: shader-finding records both-shader fallback, DLL name and HRESULT");
+        gears_result_init(&r, OTEST_PASS, GEARS_PHASE_RESULT);
+        r.have_shaders = 1;
+        r.vs_form = vc.form;
+        r.ps_form = pc.form;
+        memcpy(r.vs_hash, vc.hash, 16);
+        memcpy(r.ps_hash, pc.hash, 16);
+        r.shader_finding = finding;
+        check(gears_format(&r, g_text, sizeof g_text) > 0 && strncmp(g_text, "pass code=0 ", 12) == 0 &&
+                  line_with(g_text, "shaders=", l, sizeof l) && strstr(l, "shaders=fallback vs-form=fallback ") == l &&
+                  strstr(l, " ps-form=fallback ") != NULL && line_with(g_text, "shader-finding=", l, sizeof l),
+              61, "DLL absent: fallback run is still pass (code 0) with fallback forms and shader-finding");
+
+        vi1.compiler = pi1.compiler = GEARS_COMPILER_MISSING_EXPORT;
+        vi1.compiler_hr = pi1.compiler_hr = 0;
+        check(gears_shader_choose(&vi1, &vc) == GEARS_CHOOSE_OK && vc.form == GEARS_SHADER_FALLBACK &&
+                  gears_shader_choose(&pi1, &pc) == GEARS_CHOOSE_OK && pc.form == GEARS_SHADER_FALLBACK,
+              61, "missing D3DCompile export: falls back for both shaders");
+        fn = gears_shader_finding_format(&vc, &pc, &vi1, &pi1, finding, sizeof finding);
+        check(fn > 0 && strstr(finding, "D3DCompile") != NULL, 61, "missing export finding names D3DCompile");
+    }
+
+    /* Row 62: Case 2 — compile error (VS only, PS only, both, NULL blob, corrupt blob) */
+    {
+        struct gears_shader_in vi2 = vi, pi2 = pi;
+        vi2.compile_hr = 0x80004005u;
+        vi2.compiled = NULL;
+        vi2.compiled_len = 0;
+        vi2.compile_err = "gears.hlsl(10,1): error X3000\nline 2";
+        check(gears_shader_choose(&vi2, &vc) == GEARS_CHOOSE_OK && vc.form == GEARS_SHADER_FALLBACK &&
+                  gears_shader_choose(&pi2, &pc) == GEARS_CHOOSE_OK && pc.form == GEARS_SHADER_COMPILED,
+              62, "VS compile error, PS compiles: mixed (VS fallback, PS compiled)");
+        size_t fn = gears_shader_finding_format(&vc, &pc, &vi2, &pi2, finding, sizeof finding);
+        check(fn > 0 && strstr(finding, "fallback(vs)") != NULL && strstr(finding, "0x80004005") != NULL &&
+                  strstr(finding, "X3000") != NULL && strchr(finding, '\n') == NULL,
+              62, "VS compile error finding names fallback(vs), HRESULT, sanitized error");
+        gears_result_init(&r, OTEST_PASS, GEARS_PHASE_RESULT);
+        r.have_shaders = 1;
+        r.vs_form = vc.form;
+        r.ps_form = pc.form;
+        memcpy(r.vs_hash, vc.hash, 16);
+        memcpy(r.ps_hash, pc.hash, 16);
+        r.shader_finding = finding;
+        check(gears_format(&r, g_text, sizeof g_text) > 0 && line_with(g_text, "shaders=", l, sizeof l) &&
+                  strstr(l, "shaders=mixed vs-form=fallback ") == l && strstr(l, " ps-form=compiled ") != NULL,
+              62, "mixed result names vs-form=fallback and ps-form=compiled");
+
+        /* PS-only compile failure */
+        vi2 = vi;
+        pi2 = pi;
+        pi2.compile_hr = 0x80004005u;
+        pi2.compiled = NULL;
+        pi2.compiled_len = 0;
+        check(gears_shader_choose(&vi2, &vc) == GEARS_CHOOSE_OK && vc.form == GEARS_SHADER_COMPILED &&
+                  gears_shader_choose(&pi2, &pc) == GEARS_CHOOSE_OK && pc.form == GEARS_SHADER_FALLBACK,
+              62, "PS compile error, VS compiles: mixed (VS compiled, PS fallback)");
+        fn = gears_shader_finding_format(&vc, &pc, &vi2, &pi2, finding, sizeof finding);
+        check(fn > 0 && strstr(finding, "fallback(ps)") != NULL && strstr(finding, "0x80004005") != NULL, 62,
+              "PS compile error finding names fallback(ps) and HRESULT");
+
+        /* S_OK with NULL blob falls back */
+        vi2 = vi;
+        vi2.compile_hr = 0;
+        vi2.compiled = NULL;
+        vi2.compiled_len = 0;
+        check(gears_shader_choose(&vi2, &vc) == GEARS_CHOOSE_OK && vc.form == GEARS_SHADER_FALLBACK, 62,
+              "D3DCompile S_OK with NULL blob falls back");
+
+        /* Corrupt compiled container (flipped bit) falls back */
+        memcpy(bad_vs, comp_vs, comp_vs_n);
+        bad_vs[comp_vs_n - 1] ^= 0x80u;
+        vi2 = vi;
+        vi2.compiled = bad_vs;
+        vi2.compiled_len = comp_vs_n;
+        check(gears_shader_choose(&vi2, &vc) == GEARS_CHOOSE_OK && vc.form == GEARS_SHADER_FALLBACK, 62,
+              "corrupt compiled DXBC container falls back");
+
+        /* Finding truncation into a small buffer */
+        char tiny[20];
+        memset(tiny, 'Q', sizeof tiny);
+        fn = gears_shader_finding_format(&vc, &pc, &vi2, &pi2, tiny, sizeof tiny);
+        check(fn > 0 && fn < sizeof tiny && tiny[fn] == '\0', 62, "short finding buffer is NUL-terminated without overflow");
+        check(gears_shader_finding_format(&vc, &pc, &vi2, &pi2, tiny, 0) == 0, 62, "zero finding cap returns 0");
+    }
+
+    /* Row 63: Case 3 — compiled shader refused on device (no fallback; 50 live, 22 lost) */
+    {
+        uint8_t h[16];
+        memcpy(h, comp_vs + 4, 16);
+        gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+        gears_shader_rejected(&r, GEARS_CALL_VS, GEARS_SHADER_COMPILED, 0x80070057u, 0, 1, h, msg, sizeof msg);
+        check(r.outcome == OTEST_SETUP_ERROR && r.phase == GEARS_PHASE_RESOURCES &&
+                  streq(r.cause, "shader-rejected") && streq(r.call, "CreateVertexShader") &&
+                  strstr(msg, "compiled DXBC") != NULL && strstr(msg, "fallback") == NULL,
+              63, "compiled VS refused live: 50, names compiled DXBC (no fallback)");
+        gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+        gears_shader_rejected(&r, GEARS_CALL_PS, GEARS_SHADER_COMPILED, 0x80070057u, 0, 1, h, msg, sizeof msg);
+        check(r.outcome == OTEST_SETUP_ERROR && streq(r.call, "CreatePixelShader") &&
+                  strstr(msg, "compiled DXBC") != NULL && strstr(msg, "fallback") == NULL,
+              63, "compiled PS refused live: 50, names compiled DXBC (no fallback)");
+        gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+        gears_shader_rejected(&r, GEARS_CALL_VS, GEARS_SHADER_COMPILED, 0x887A0005u, 0x887A0005u, 1, h, msg,
+                              sizeof msg);
+        check(r.outcome == OTEST_DEVICE_LOST_BEFORE_SUBMIT, 63, "compiled VS refused on lost device: 22");
+    }
+
+    /* Row 64: Case 4 — compiled VS layout mismatch does NOT fall back */
+    {
+        const struct syn_sig bad_in[2] = {
+            {0, "POSITION", 0, 0, 3, 0, 0x7, 0x7},
+            {0, "TEXCOORD", 0, 0, 3, 1, 0x7, 0x7},
+        };
+        bad_n = build_syn_dxbc(bad_vs, sizeof bad_vs, GEARS_DXBC_VS, 0, 0, 1, 0, bad_in, 2);
+        struct gears_shader_in vi4 = vi;
+        vi4.compiled = bad_vs;
+        vi4.compiled_len = bad_n;
+        check(bad_n > 0 && gears_dxbc_check(bad_vs, bad_n, GEARS_DXBC_VS) == NULL, 64,
+              "red setup: mismatched-layout VS is otherwise valid DXBC");
+        check(gears_shader_choose(&vi4, &vc) == GEARS_CHOOSE_LAYOUT_ERROR && vc.form == GEARS_SHADER_COMPILED &&
+                  streq(vc.cause, "shader-layout") && vc.detail != NULL && vc.have_hash &&
+                  memcmp(vc.hash, bad_vs + 4, 16) == 0,
+              64, "compiled VS layout mismatch returns GEARS_CHOOSE_LAYOUT_ERROR (50, no fallback)");
+        gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+        gears_shader_rejected(&r, GEARS_CALL_LAYOUT, GEARS_SHADER_COMPILED, 0x80070057u, 0, 1, vc.hash, msg,
+                              sizeof msg);
+        check(r.outcome == OTEST_SETUP_ERROR && streq(r.call, "CreateInputLayout") &&
+                  strstr(msg, "input layout") != NULL && strstr(msg, "compiled DXBC") != NULL,
+              64, "CreateInputLayout refusal on compiled VS: 50, names compiled DXBC");
+    }
+
+    /* Row 65: Case 5 — fallback container refused (both forms failed: exit 50) */
+    {
+        /* Fallback self-check fails (empty or corrupt fallback when DLL absent) */
+        struct gears_shader_in vi5 = vi;
+        vi5.compiler = GEARS_COMPILER_DLL_ABSENT;
+        vi5.compiled = NULL;
+        vi5.compiled_len = 0;
+        vi5.fallback = NULL;
+        vi5.fallback_len = 0;
+        check(gears_shader_choose(&vi5, &vc) == GEARS_CHOOSE_BOTH_FAILED && vc.form == GEARS_SHADER_NONE &&
+                  streq(vc.cause, "shader-container") && vc.detail != NULL,
+              65, "DLL absent + empty fallback -> GEARS_CHOOSE_BOTH_FAILED (50)");
+
+        memcpy(bad_vs, g_vs, g_vs_n);
+        bad_vs[g_vs_n - 1] ^= 1u;
+        vi5.fallback = bad_vs;
+        vi5.fallback_len = g_vs_n;
+        check(gears_shader_choose(&vi5, &vc) == GEARS_CHOOSE_BOTH_FAILED && vc.form == GEARS_SHADER_NONE &&
+                  streq(vc.cause, "shader-container"),
+              65, "DLL absent + corrupt fallback -> GEARS_CHOOSE_BOTH_FAILED (50)");
+
+        /* Device refuses fallback container on live device -> 50 naming both forms failed; lost -> 22 */
+        for (int c = 0; c < 3; c++) {
+            gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+            gears_shader_rejected(&r, c, GEARS_SHADER_FALLBACK, 0x80070057u, 0, 1, g_vs + 4, msg, sizeof msg);
+            check(r.outcome == OTEST_SETUP_ERROR && r.phase == GEARS_PHASE_RESOURCES &&
+                      streq(r.cause, "shader-rejected") && strstr(msg, "fallback DXBC") != NULL &&
+                      strstr(msg, "both forms failed") != NULL,
+                  65, "fallback refused on live device: 50, names fallback DXBC and both forms failed");
+            gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+            gears_shader_rejected(&r, c, GEARS_SHADER_FALLBACK, 0x887A0005u, 0x887A0005u, 1, g_vs + 4, msg,
+                                  sizeof msg);
+            check(r.outcome == OTEST_DEVICE_LOST_BEFORE_SUBMIT, 65, "fallback refused on lost device: 22");
+        }
+        /* S_OK without object on fallback -> 50 naming both forms failed */
+        gears_result_init(&r, OTEST_PASS, GEARS_PHASE_DRAW);
+        gears_shader_rejected(&r, GEARS_CALL_VS, GEARS_SHADER_FALLBACK, 0, 0, 0, g_vs + 4, msg, sizeof msg);
+        check(r.outcome == OTEST_SETUP_ERROR && strstr(msg, "no object") != NULL &&
+                  strstr(msg, "both forms failed") != NULL,
+              65, "fallback S_OK without object: 50, names no object and both forms failed");
+        /* Full formatted result of both-forms-failed shows code=50, shaders=fallback, shader-finding, message */
+        r.have_shaders = 1;
+        r.vs_form = GEARS_SHADER_FALLBACK;
+        r.ps_form = GEARS_SHADER_FALLBACK;
+        memcpy(r.vs_hash, g_vs + 4, 16);
+        memcpy(r.ps_hash, g_ps + 4, 16);
+        r.shader_finding = "fallback(vs,ps): d3dcompiler_47.dll absent (hr=0x8007007e)";
+        check(gears_format(&r, g_text, sizeof g_text) > 0 && strncmp(g_text, "setup-error code=50 phase=resources\n", 36) == 0 &&
+                  line_with(g_text, "shaders=", l, sizeof l) && strstr(l, "shaders=fallback ") == l &&
+                  line_with(g_text, "shader-finding=", l, sizeof l) &&
+                  line_with(g_text, "message=", l, sizeof l) && strstr(l, "both forms failed") != NULL,
+              65, "both-forms-failed result carries code=50, shaders=fallback, shader-finding and message");
+    }
+}
+
 /* ------------------------------------------------------------ main */
 
 int
@@ -1972,6 +2469,7 @@ main(int argc, char **argv)
     rows47_48_crc_bmp();
     rows43_46_result();
     rows53_55_gdi();
+    rows61_65_shader_route(argc > 1 ? argv[1] : NULL);
     printf("gears core: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -24,6 +24,7 @@
 #include "agxw_contract.h" /* first: the agreement's AGXW_AGREE_GEARS_IMAGE wins; the version marker */
 #include "gears_win.h"
 
+#include <d3dcompiler.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -83,7 +84,9 @@ static LUID g_luid;
 static atomic_int g_have_luid;
 static uint32_t g_session;
 static atomic_int g_have_session;
+static int g_vs_form, g_ps_form;
 static uint8_t g_vs_hash[16], g_ps_hash[16];
+static char g_shader_finding[GEARS_MESSAGE_MAX + 8];
 static atomic_int g_have_shaders;
 static uint32_t g_frames_asked;
 static atomic_int g_have_run;
@@ -95,7 +98,9 @@ static char g_sys8[3 * SYS_W];
 static ID3D11Device *g_dev;
 static int g_flushed; /* set on the line before the one Flush call */
 static struct otest_namelist g_env;
-static uint8_t g_vs_dxbc[GEARS_DXBC_MAX], g_ps_dxbc[GEARS_DXBC_MAX];
+static uint8_t g_vs_fallback[GEARS_DXBC_MAX], g_ps_fallback[GEARS_DXBC_MAX];
+static ID3DBlob *g_vs_blob, *g_ps_blob;
+static const uint8_t *g_vs_bytes, *g_ps_bytes;
 static size_t g_vs_n, g_ps_n;
 static float g_mesh[GEARS_NGEAR * GEARS_MESH_MAX * GEARS_VERTEX_FLOATS];
 
@@ -198,6 +203,20 @@ msg_add_u32(uint32_t v)
     msg_add(d + 10 - n);
 }
 
+static void
+msg_add_hash(const uint8_t h[16])
+{
+    static const char hex[] = "0123456789abcdef";
+    char s[33];
+
+    for (int i = 0; i < 16; i++) {
+        s[2 * i] = hex[h[i] >> 4];
+        s[2 * i + 1] = hex[h[i] & 15u];
+    }
+    s[32] = '\0';
+    msg_add(s);
+}
+
 /* <name>.tmp written, flushed, renamed into place. */
 static int
 write_file(const WCHAR *tmp, const WCHAR *final_path, const void *data, size_t n)
@@ -242,8 +261,12 @@ fill_common(struct gears_result *r)
     }
     if (atomic_load(&g_have_shaders)) {
         r->have_shaders = 1;
+        r->vs_form = g_vs_form;
+        r->ps_form = g_ps_form;
         memcpy(r->vs_hash, g_vs_hash, 16);
         memcpy(r->ps_hash, g_ps_hash, 16);
+        if (r->shader_finding == NULL && g_shader_finding[0] != '\0')
+            r->shader_finding = g_shader_finding;
     }
 }
 
@@ -382,15 +405,16 @@ gears_win_interactive(void)
     g_interactive = 1;
 }
 
-/* A refused shader creation (row 27): 50, or 22 when the device is lost. */
+/* A refused shader creation (rows 27, 63-65): 50, or 22 when the device is lost. */
 __attribute__((noreturn)) static void
 shader_fail(int call, HRESULT hr, int got_object)
 {
     struct gears_result r;
     HRESULT removed = g_dev ? ID3D11Device_GetDeviceRemovedReason(g_dev) : S_OK;
+    int form = call == GEARS_CALL_PS ? g_ps_form : g_vs_form;
 
     gears_result_init(&r, OTEST_SETUP_ERROR, GEARS_PHASE_RESOURCES);
-    gears_shader_rejected(&r, call, (uint32_t)hr, (uint32_t)removed, got_object,
+    gears_shader_rejected(&r, call, form, (uint32_t)hr, (uint32_t)removed, got_object,
                           call == GEARS_CALL_PS ? g_ps_hash : g_vs_hash, g_msg, sizeof g_msg);
     finish(&r);
 }
@@ -674,8 +698,8 @@ check_environment(void)
 static void
 check_not_preloaded(void)
 {
-    static const WCHAR *const names[] = {L"d3d11.dll", L"dxgi.dll", L"AuroraD3D11Triton.dll", L"dxvk_d3d11.dll",
-                                         L"dxvk_dxgi.dll", L"vulkan-1.dll", L"vulkan_asahi.dll"};
+    static const WCHAR *const names[] = {L"d3d11.dll", L"dxgi.dll", L"d3dcompiler_47.dll", L"AuroraD3D11Triton.dll",
+                                         L"dxvk_d3d11.dll", L"dxvk_dxgi.dll", L"vulkan-1.dll", L"vulkan_asahi.dll"};
 
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
         if (GetModuleHandleW(names[i]) != NULL) {
@@ -684,16 +708,21 @@ check_not_preloaded(void)
         }
 }
 
-static HMODULE g_gdi32, g_dxgi, g_d3d11;
+static HMODULE g_gdi32, g_dxgi, g_d3d11, g_compiler;
 static pfn_kmt_open g_kmt_open;
 static pfn_kmt_query g_kmt_query;
 static pfn_kmt_close g_kmt_close;
 static pfn_create_factory1 g_create_factory1;
 static PFN_D3D11_CREATE_DEVICE g_create_device;
+static pD3DCompile g_compile;
+static enum gears_compiler_status g_compiler_status = GEARS_COMPILER_DLL_ABSENT;
+static HRESULT g_compiler_hr = S_OK;
 
-/* <System32>\name by full path; the loaded module's own path checked. */
+/* <System32>\name by full path; the loaded module's own path checked.
+ * When required == 0 (d3dcompiler_47.dll), a NULL load records *err_out and
+ * returns NULL for the shader fallback; a wrong module path always fails 50. */
 static HMODULE
-load_one(const WCHAR *name)
+load_one_opt(const WCHAR *name, int required, HRESULT *err_out)
 {
     static WCHAR path[2 * SYS_W], got[2 * SYS_W];
     static char path8[6 * SYS_W], got8[6 * SYS_W];
@@ -701,6 +730,8 @@ load_one(const WCHAR *name)
     HMODULE h;
     DWORD len;
 
+    if (err_out != NULL)
+        *err_out = S_OK;
     if (g_sys[0] == L'\0') {
         UINT k = GetSystemDirectoryW(g_sys, SYS_W);
         if (k == 0 || k >= SYS_W || !to_utf8(g_sys, g_sys8, sizeof g_sys8))
@@ -715,13 +746,25 @@ load_one(const WCHAR *name)
     memcpy(path + s + 1u, name, (n + 1u) * sizeof(WCHAR));
     to_utf8(path, path8, sizeof path8);
     h = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (h == NULL)
-        fail(OTEST_SETUP_ERROR, GEARS_PHASE_LOAD, "load-failed", "LoadLibraryExW", 1,
-             HRESULT_FROM_WIN32(GetLastError()), path8);
+    if (h == NULL) {
+        HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+        if (!required) {
+            if (err_out != NULL)
+                *err_out = hr;
+            return NULL;
+        }
+        fail(OTEST_SETUP_ERROR, GEARS_PHASE_LOAD, "load-failed", "LoadLibraryExW", 1, hr, path8);
+    }
     len = GetModuleFileNameW(h, got, 2u * SYS_W);
     if (len == 0 || len >= 2u * SYS_W || !to_utf8(got, got8, sizeof got8) || !otest_path_equal(path8, got8))
         fail(OTEST_SETUP_ERROR, GEARS_PHASE_LOAD, "module-path", NULL, 0, S_OK, got8);
     return h;
+}
+
+static HMODULE
+load_one(const WCHAR *name)
+{
+    return load_one_opt(name, 1, NULL);
 }
 
 HMODULE
@@ -757,25 +800,120 @@ load_system(void)
     g_kmt_close = (pfn_kmt_close)(void *)export_of(g_gdi32, "D3DKMTCloseAdapter");
     g_create_factory1 = (pfn_create_factory1)(void *)export_of(g_dxgi, "CreateDXGIFactory1");
     g_create_device = (PFN_D3D11_CREATE_DEVICE)(void *)export_of(g_d3d11, "D3D11CreateDevice");
+    /* Optional compiler DLL (row 61): absent or missing D3DCompile falls back to hand-assembled SM5. */
+    g_compiler = load_one_opt(L"d3dcompiler_47.dll", 0, &g_compiler_hr);
+    if (g_compiler == NULL) {
+        g_compiler_status = GEARS_COMPILER_DLL_ABSENT;
+        g_compile = NULL;
+    } else {
+        g_compile = (pD3DCompile)(void *)GetProcAddress(g_compiler, "D3DCompile");
+        g_compiler_status = g_compile != NULL ? GEARS_COMPILER_OK : GEARS_COMPILER_MISSING_EXPORT;
+    }
 }
 
-/* The two embedded containers, built and checked by the core (rows 22-26). */
+static void
+try_compile(const char *entry, const char *profile, ID3DBlob **blob_out, HRESULT *hr_out, char *err_buf,
+            size_t err_cap)
+{
+    ID3DBlob *code = NULL, *errors = NULL;
+    HRESULT hr;
+
+    *blob_out = NULL;
+    *hr_out = S_OK;
+    if (err_cap)
+        err_buf[0] = '\0';
+    if (g_compiler_status != GEARS_COMPILER_OK || g_compile == NULL)
+        return;
+    hr = g_compile(gears_hlsl, strlen(gears_hlsl), "aurora-gears-test.hlsl", NULL, NULL, entry, profile, 0, 0, &code,
+                   &errors);
+    *hr_out = hr;
+    if (errors != NULL) {
+        const char *p = (const char *)ID3D10Blob_GetBufferPointer(errors);
+        size_t n = ID3D10Blob_GetBufferSize(errors);
+        if (p != NULL && err_cap > 1u) {
+            size_t copy = n < err_cap - 1u ? n : err_cap - 1u;
+            size_t i;
+            for (i = 0; i < copy && p[i] != '\0'; i++)
+                err_buf[i] = p[i];
+            err_buf[i] = '\0';
+        }
+        ID3D10Blob_Release(errors);
+    }
+    if (SUCCEEDED(hr) && code != NULL)
+        *blob_out = code;
+    else if (code != NULL)
+        ID3D10Blob_Release(code);
+}
+
+/* First form: embedded HLSL compiled by System32 d3dcompiler_47.dll; fallback:
+ * hand-assembled SM5 containers only when the DLL is absent or compile fails
+ * (rows 22-26, 61-65). */
 static void
 build_shaders(void)
 {
-    const char *why;
+    static char vs_err[GEARS_MESSAGE_MAX + 8], ps_err[GEARS_MESSAGE_MAX + 8];
+    struct gears_shader_in vi, pi;
+    struct gears_shader_choice vc, pc;
+    HRESULT vs_hr = S_OK, ps_hr = S_OK;
+    size_t vs_fb_n, ps_fb_n;
 
-    g_vs_n = gears_dxbc_vs(g_vs_dxbc, sizeof g_vs_dxbc);
-    g_ps_n = gears_dxbc_ps(g_ps_dxbc, sizeof g_ps_dxbc);
-    if (g_vs_n == 0 || (why = gears_dxbc_check(g_vs_dxbc, g_vs_n, GEARS_DXBC_VS)) != NULL)
-        fail(OTEST_SETUP_ERROR, GEARS_PHASE_SHADERS, "shader-container", NULL, 0, S_OK,
-             g_vs_n == 0 ? "the vertex shader container does not fit" : why);
-    if (g_ps_n == 0 || (why = gears_dxbc_check(g_ps_dxbc, g_ps_n, GEARS_DXBC_PS)) != NULL)
-        fail(OTEST_SETUP_ERROR, GEARS_PHASE_SHADERS, "shader-container", NULL, 0, S_OK,
-             g_ps_n == 0 ? "the pixel shader container does not fit" : why);
-    memcpy(g_vs_hash, g_vs_dxbc + 4, 16);
-    memcpy(g_ps_hash, g_ps_dxbc + 4, 16);
+    try_compile(gears_hlsl_vs_entry, gears_hlsl_vs_profile, &g_vs_blob, &vs_hr, vs_err, sizeof vs_err);
+    try_compile(gears_hlsl_ps_entry, gears_hlsl_ps_profile, &g_ps_blob, &ps_hr, ps_err, sizeof ps_err);
+    vs_fb_n = gears_dxbc_vs(g_vs_fallback, sizeof g_vs_fallback);
+    ps_fb_n = gears_dxbc_ps(g_ps_fallback, sizeof g_ps_fallback);
+
+    memset(&vi, 0, sizeof vi);
+    vi.program_type = GEARS_DXBC_VS;
+    vi.compiler = g_compiler_status;
+    vi.compiler_hr = (uint32_t)g_compiler_hr;
+    vi.compile_hr = (uint32_t)vs_hr;
+    vi.compiled = g_vs_blob != NULL ? (const uint8_t *)ID3D10Blob_GetBufferPointer(g_vs_blob) : NULL;
+    vi.compiled_len = g_vs_blob != NULL ? ID3D10Blob_GetBufferSize(g_vs_blob) : 0;
+    vi.compile_err = vs_err[0] ? vs_err : NULL;
+    vi.fallback = g_vs_fallback;
+    vi.fallback_len = vs_fb_n;
+
+    memset(&pi, 0, sizeof pi);
+    pi.program_type = GEARS_DXBC_PS;
+    pi.compiler = g_compiler_status;
+    pi.compiler_hr = (uint32_t)g_compiler_hr;
+    pi.compile_hr = (uint32_t)ps_hr;
+    pi.compiled = g_ps_blob != NULL ? (const uint8_t *)ID3D10Blob_GetBufferPointer(g_ps_blob) : NULL;
+    pi.compiled_len = g_ps_blob != NULL ? ID3D10Blob_GetBufferSize(g_ps_blob) : 0;
+    pi.compile_err = ps_err[0] ? ps_err : NULL;
+    pi.fallback = g_ps_fallback;
+    pi.fallback_len = ps_fb_n;
+
+    if (gears_shader_choose(&vi, &vc) != GEARS_CHOOSE_OK) {
+        if (vc.status == GEARS_CHOOSE_LAYOUT_ERROR) {
+            g_msg[0] = '\0';
+            msg_add("compiled vertex shader (hash ");
+            if (vc.have_hash)
+                msg_add_hash(vc.hash);
+            msg_add(") input signature does not match input layout: ");
+            msg_add(vc.detail ? vc.detail : "mismatch");
+            fail(OTEST_SETUP_ERROR, GEARS_PHASE_SHADERS, vc.cause, NULL, 0, S_OK, g_msg);
+        }
+        if (vc.status == GEARS_CHOOSE_BOTH_FAILED)
+            fail(OTEST_SETUP_ERROR, GEARS_PHASE_SHADERS, vc.cause, NULL, 0, S_OK, vc.detail);
+        fail(OTEST_SETUP_ERROR, GEARS_PHASE_SHADERS, "shader-container", NULL, 0, S_OK, vc.detail);
+    }
+    if (gears_shader_choose(&pi, &pc) != GEARS_CHOOSE_OK)
+        fail(OTEST_SETUP_ERROR, GEARS_PHASE_SHADERS, pc.cause ? pc.cause : "shader-container", NULL, 0, S_OK,
+             pc.detail);
+
+    g_vs_bytes = vc.bytes;
+    g_vs_n = vc.len;
+    g_ps_bytes = pc.bytes;
+    g_ps_n = pc.len;
+    g_vs_form = vc.form;
+    g_ps_form = pc.form;
+    memcpy(g_vs_hash, vc.hash, 16);
+    memcpy(g_ps_hash, pc.hash, 16);
+    gears_shader_finding_format(&vc, &pc, &vi, &pi, g_shader_finding, sizeof g_shader_finding);
     atomic_store(&g_have_shaders, 1);
+    if (g_interactive && g_shader_finding[0] != '\0')
+        gears_win_say(g_shader_finding);
 }
 
 /* The KMT DX11 user-mode driver path of the adapter with this LUID, UTF-8. */
@@ -927,11 +1065,11 @@ create_shared(struct gears_chain *c, const struct gears_scene *s)
     /* GEARS-DEVICE-SECTION-BEGIN (to the end of wmain's frames): every failing
      * device call goes to fail_dev() or shader_fail(). */
     phase(GEARS_PHASE_RESOURCES);
-    hr = ID3D11Device_CreateVertexShader(dev, g_vs_dxbc, g_vs_n, NULL, &c->vs);
+    hr = ID3D11Device_CreateVertexShader(dev, g_vs_bytes, g_vs_n, NULL, &c->vs);
     if (FAILED(hr) || c->vs == NULL) shader_fail(GEARS_CALL_VS, hr, c->vs != NULL);
-    hr = ID3D11Device_CreatePixelShader(dev, g_ps_dxbc, g_ps_n, NULL, &c->ps);
+    hr = ID3D11Device_CreatePixelShader(dev, g_ps_bytes, g_ps_n, NULL, &c->ps);
     if (FAILED(hr) || c->ps == NULL) shader_fail(GEARS_CALL_PS, hr, c->ps != NULL);
-    hr = ID3D11Device_CreateInputLayout(dev, el, 2, g_vs_dxbc, g_vs_n, &c->layout);
+    hr = ID3D11Device_CreateInputLayout(dev, el, 2, g_vs_bytes, g_vs_n, &c->layout);
     if (FAILED(hr) || c->layout == NULL) shader_fail(GEARS_CALL_LAYOUT, hr, c->layout != NULL);
     for (int g = 0; g < GEARS_NGEAR; g++) {
         c->first[g] = total;
