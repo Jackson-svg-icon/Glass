@@ -720,25 +720,29 @@ tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
            args != NULL ? (unsigned)args->SubResourceIndex : 0u);
     PTRITON_DEVICE pD;
     PTRITON_RESOURCE r;
-    D3DDDICB_SETDISPLAYMODE cb;
+    D3DDDICB_SETDISPLAYMODE cb = {0};
+    HRESULT hr;
+    static volatile LONG recorded;
+
     if (args == NULL)
         return E_INVALIDARG;
     pD = (PTRITON_DEVICE)(uintptr_t)args->hDevice;
     r = (PTRITON_RESOURCE)(uintptr_t)args->hResource;
-    if (pD == NULL || r == NULL || r->hKMAllocation == 0 ||
-        pD->KTCallbacks.pfnSetDisplayModeCb == NULL)
-        return DXGI_ERROR_UNSUPPORTED;
-    memset(&cb, 0, sizeof(cb));
-    cb.hPrimaryAllocation = r->hKMAllocation;
-    TR_LOG("SetDisplayModeCb begin allocation=%u",
-           (unsigned)r->hKMAllocation);
-    {
-        HRESULT hr = pD->KTCallbacks.pfnSetDisplayModeCb(
-            pD->hRTDevice.handle, &cb);
+    cb.hPrimaryAllocation = r != NULL ? r->hKMAllocation : 0;
+    if (pD == NULL || cb.hPrimaryAllocation == 0 ||
+        pD->KTCallbacks.pfnSetDisplayModeCb == NULL) {
+        hr = DXGI_ERROR_UNSUPPORTED;
+    } else {
+        TR_LOG("SetDisplayModeCb begin allocation=%u",
+               (unsigned)cb.hPrimaryAllocation);
+        hr = pD->KTCallbacks.pfnSetDisplayModeCb(pD->hRTDevice.handle, &cb);
         TR_LOG("SetDisplayModeCb end allocation=%u hr=0x%08lx",
-               (unsigned)r->hKMAllocation, (unsigned long)hr);
-        return hr;
+               (unsigned)cb.hPrimaryAllocation, (unsigned long)hr);
     }
+    if (tritonFdMapOn() && InterlockedIncrement(&recorded) <= 16)
+        tritonFdLog("mode-result: allocation=%u hr=0x%08lx",
+                    (unsigned)cb.hPrimaryAllocation, (unsigned long)hr);
+    return hr;
 }
 
 static HRESULT APIENTRY

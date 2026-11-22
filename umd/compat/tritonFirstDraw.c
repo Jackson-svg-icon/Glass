@@ -519,6 +519,15 @@ tritonFdMapOn(void)
 }
 
 void
+tritonFdRuntimeError(const char *where, HRESULT hr)
+{
+    static volatile LONG recorded;
+    if (tritonFdMapOn() && InterlockedIncrement(&recorded) <= 16)
+        tritonFdLog("runtime-error: %s hr=0x%08lx",
+                    where ? where : "?", (unsigned long)hr);
+}
+
+void
 tritonFdSiteFirst(struct triton_fd_site *site)
 {
     LONG i = InterlockedIncrement(&g_fd_nsites) - 1;

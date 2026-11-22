@@ -41,6 +41,7 @@ void tritonFdLogStack(const char *who);
 int tritonFdPresentReal(void);
 /* Device call map, first-draw (latch winner) process only. */
 int tritonFdMapOn(void);
+void tritonFdRuntimeError(const char *where, HRESULT hr);
 enum {
     FD_C_DRAW, FD_C_DRAW_INDEXED, FD_C_DRAW_INSTANCED,
     FD_C_DRAW_INDEXED_INSTANCED, FD_C_DRAW_AUTO, FD_C_DRAW_INDIRECT,

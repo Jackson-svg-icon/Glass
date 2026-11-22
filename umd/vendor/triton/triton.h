@@ -40,6 +40,7 @@
 /* tritonSetError logs every failure handed to the runtime. */
 #include "triton_log.h"
 #include "tritonDdiGuard.h"
+#include "tritonFirstDraw.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -241,9 +242,11 @@ static inline void tritonSetErrorAt(PTRITON_DEVICE pD, HRESULT hr,
      * is the one place that can answer "what did DWM actually get back before
      * it threw the swapchain away". Tagged with the reporting function because
      * the HRESULT alone never identifies the path. */
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        tritonFdRuntimeError(who, hr);
         TR_LOG("SetError: %s -> hr=0x%08lx", who ? who : "?",
                (unsigned long)hr);
+    }
     if (pD && pD->pUMCallbacks && pD->pUMCallbacks->pfnSetErrorCb)
         pD->pUMCallbacks->pfnSetErrorCb(pD->hRTCoreLayer, hr);
 }
