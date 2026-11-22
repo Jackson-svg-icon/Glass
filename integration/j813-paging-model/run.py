@@ -290,7 +290,8 @@ LOST_FUNCTIONS = ['AgxwG17rState', 'AgxwG17rSyncOutstanding', 'AgxwG17rDropOutst
                   'AgxwG17RenderNoteDroppedLocked', 'AgxwG17rServiceSlotLocked', 'AgxwG17rStallLocked',
                   'AgxwG17rTakeTimeoutLocked', 'AgxwG17rServiceLocked', 'AgxwG17rNotifyHeads', 'AgxwG17rNotify',
                   'AgxwG17RenderService', 'AgxwG17RenderTimeout']
-LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked']   # the rule's own (absent before it: the cases FAIL)
+# Each rule's own (absent before it: the cases FAIL, against fence-cases-boot2.c's stand-in when it needs one).
+LOST_OPTIONAL_FUNCTIONS = ['AgxwG17rHaltLocked', 'AgxwG17RenderProcessWalkedLocked']
 LOST_TYPES = ['AGXW_G17R_PENDING_SUBMIT', 'AGXW_G17R_VM', 'AGXW_G17R_TABLE', 'AGXW_G17R_STATE']
 
 
@@ -298,8 +299,12 @@ def lost(tree, d, out):
     """The eighth program (FAILURE-MODES-boot2-fence.md item 4): builds out/gen-lost.c and runs it."""
     g17r, g17 = (d / 'km/AppleAgxWddmG17Render.c').read_text(), (d / 'km/AppleAgxWddmG17.c').read_text()
     fns = [function(g17r, n) for n in LOST_FUNCTIONS]
-    absent = [n for n in LOST_OPTIONAL_FUNCTIONS if not re.search(r'(?m)^static\s+\w+\s+' + n + r'\s*\(', g17r)]
-    fns += [function(g17r, n) for n in LOST_OPTIONAL_FUNCTIONS if n not in absent]
+    absent = []
+    for n in LOST_OPTIONAL_FUNCTIONS:
+        try:
+            fns.append(function(g17r, n))
+        except SystemExit:
+            absent.append(n)
     fns.append(function(g17, 'AgxwG17SessionGpuOffLocked'))
     types = []
     for n in LOST_TYPES:

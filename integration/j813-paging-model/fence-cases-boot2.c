@@ -376,6 +376,12 @@ static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm
                                            uint32_t Flags)
 { return lm.intact_fail_on == 0u || ++lm.intact_calls != lm.intact_fail_on; }
 
+/* M3's calls (FAILURE-MODES-boot2-fence.md W) in a tree before their rule:
+ * no answer, so the cases FAIL. */
+#ifdef HARNESS_LACKS_AgxwG17RenderProcessWalkedLocked
+BOOLEAN AgxwG17RenderProcessWalkedLocked(PAGXW_ADAPTER Adapter, HANDLE Process) { return FALSE; }
+#endif
+
 #endif /* BOOT2_LOST_STUBS */
 
 /* ------------------------------------------------------------------------ */
@@ -908,6 +914,136 @@ static void t6_reset_lift_off(void)
            (int)lst.Lost, (int)lm.adapter.G17GpuOff);
 }
 
+/* ---- M3's calls (FAILURE-MODES-boot2-fence.md W1-W12). */
+#define WCHECK(cond, ...) do {                                                  \
+        printf("%s M3 %s: ", (cond) ? "PASS" : "FAIL", lcase);                  \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) lfails++;                                                  \
+    } while (0)
+
+/* VM v's generation in flight retires and is reported (the poll). */
+static void lretire(ULONG v)
+{
+    lm.service_result = AGXW_G17_JOB_SERVICE_RETIRED;
+    lm.service_tag = lst.Vm[v].InflightFence;
+    lpoll(1);
+    lm.service_result = AGXW_G17_JOB_SERVICE_PENDING;
+}
+
+static BOOLEAN lwalked(HANDLE Process)
+{
+    BOOLEAN walked;
+
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    walked = AgxwG17RenderProcessWalkedLocked(&lm.adapter, Process);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    return walked;
+}
+
+/* W1: an accepted submit published at once marks its process; another stays unwalked. */
+static void w1_walked_published(void)
+{
+    NTSTATUS status;
+
+    lbegin("w1_walked_published");
+    lvm(1, 0, 0);
+    lvm(2, 0, 0);
+    status = lsubmit(1, 11);
+    WCHECK(status == STATUS_SUCCESS && lwalked(LPROCESS(1)) && !lwalked(LPROCESS(2)),
+           "W1: the process of an accepted, published submit is walked; one with none is not (status 0x%x)",
+           (unsigned)status);
+}
+
+/* W1: an accepted submit queued behind a running generation marks its process. */
+static void w2_walked_queued(void)
+{
+    NTSTATUS status;
+
+    lbegin("w2_walked_queued");
+    lvm(1, 11, 0); /* set up running, not through a submit: unmarked */
+    status = lsubmit(1, 12);
+    WCHECK(status == STATUS_SUCCESS && lst.Vm[1].PendingCount == 1u && lwalked(LPROCESS(1)),
+           "W1: the process of an accepted submit queued behind a running generation is walked (status 0x%x, "
+           "pending %u)", (unsigned)status, lst.Vm[1].PendingCount);
+}
+
+/* W2: refused submits mark nothing, an open job's included. */
+static void w3_refused_not_walked(void)
+{
+    NTSTATUS s1, s2;
+
+    lbegin("w3_refused_not_walked");
+    lvm(1, 0, 0);
+    lvm_empty(2);
+    lm.submit_result = AGXW_G17_JOB_ERR_STATE; /* the job core refuses: nothing written, not faulted */
+    s1 = lsubmit(1, 11);
+    lm.submit_result = 0;
+    lm.intact_fail_on = 2u;                    /* the open's check passes, the publish's refuses */
+    s2 = lsubmit(2, 12);
+    WCHECK(!NT_SUCCESS(s1) && !NT_SUCCESS(s2) && lst.Vm[2].Job != NULL && lst.Lost == 0 &&
+               !lwalked(LPROCESS(1)) && !lwalked(LPROCESS(2)),
+           "W2: a refused submit, one after its job's open included, walks nothing (0x%x, 0x%x, job %d, Lost %d)",
+           (unsigned)s1, (unsigned)s2, lst.Vm[2].Job != NULL, (int)lst.Lost);
+}
+
+/* W3: sticky through DestroyDevice and a loss. */
+static void w4_walked_sticky(void)
+{
+    BOOLEAN after_destroy, after_loss;
+
+    lbegin("w4_walked_sticky");
+    lvm(1, 0, 0);
+    (void)lsubmit(1, 11);
+    lretire(1);
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    (void)AgxwG17rVmDestroy(&lm.adapter, 1u, NULL);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    after_destroy = lwalked(LPROCESS(1));
+    lvm(2, 13, 0);
+    lm.service_result = AGXW_G17_JOB_ERR_STATE;
+    LRUN(lpoll(1));
+    after_loss = lwalked(LPROCESS(1));
+    WCHECK(after_destroy && after_loss && !lm.bugchecked && lst.Lost != 0,
+           "W3: walked stays TRUE after the VM is destroyed and after the session is lost (%d, %d)",
+           after_destroy, after_loss);
+}
+
+/* W4: more walked processes than the table holds: every process walked. */
+static void w5_walked_overflow(void)
+{
+    unsigned accepted = 0;
+
+    lbegin("w5_walked_overflow");
+    lvm(1, 0, 0);
+    for (unsigned i = 0; i < 80u; i++) {
+        lst.Vm[1].Process = (HANDLE)(uintptr_t)(0x5000u + i);
+        if (lsubmit(1, 11u + i) == STATUS_SUCCESS)
+            accepted++;
+        lretire(1);
+    }
+    WCHECK(accepted == 80u && lwalked((HANDLE)(uintptr_t)0x5000u) && lwalked((HANDLE)(uintptr_t)0x504fu) &&
+               lwalked((HANDLE)(uintptr_t)0x9999u),
+           "W4: past the table, every process reads walked, the first and the last included (%u accepted)",
+           accepted);
+}
+
+/* W5: no session, or no process: nothing walked. */
+static void w6_walked_none(void)
+{
+    BOOLEAN null_process, no_session;
+
+    lbegin("w6_walked_none");
+    lvm(1, 0, 0);
+    (void)lsubmit(1, 11);
+    null_process = lwalked(NULL);
+    lm.render_slot = NULL;
+    no_session = lwalked(LPROCESS(1));
+    lm.render_slot = &lst;
+    WCHECK(!null_process && !no_session, "W5: a NULL process, or no G17 session, is not walked (%d, %d)",
+           null_process, no_session);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -937,6 +1073,12 @@ int main(void)
     t4_reset_never_started();
     t5_reset_firmware_stuck();
     t6_reset_lift_off();
+    w1_walked_published();
+    w2_walked_queued();
+    w3_refused_not_walked();
+    w4_walked_sticky();
+    w5_walked_overflow();
+    w6_walked_none();
     printf("LOST END failures=%u\n", lfails);
     return 0;
 }
