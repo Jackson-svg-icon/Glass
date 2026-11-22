@@ -8294,8 +8294,10 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 changed_valid++;
             to[index] = (LONG64)staged[index];
             AgxwCopyMarkSetLocked(Adapter, destination, (ULONG)first_destination + index);
-            /* Rule A: what the twin's leaves now name. */
-            if (source->TableLevel == 0u && (staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+            /* Rule A, and boot 2's M4: what the twin's entries now name, at
+             * every level (a directory COPY's table pointers included), as
+             * UPDATE's commit records them. */
+            if ((staged[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
                 destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
         }
         KeMemoryBarrier();
