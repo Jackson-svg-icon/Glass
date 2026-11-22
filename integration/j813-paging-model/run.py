@@ -77,6 +77,8 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       # Boot 2, item 1: the rebuilt leaf's owner and address (a16, C2).
                       'AgxwApertureFramesMarkOwnerLocked', 'AgxwLeafUpdateBaseVa', 'AgxwLeafTwinBaseNoteLocked',
                       'AgxwLeafTwinAuthorityLocked',
+                      # Boot 2, M3: the end of a change.
+                      'AgxwPagingChangeEndLocked',
                       # Part 3, step 3: the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL.
                       'AgxwTwinRead64', 'AgxwVirtualPageFrameLocked', 'AgxwVirtualApertureLeftLocked',
                       'AgxwVirtualApertureOpLocked',

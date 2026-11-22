@@ -104,6 +104,12 @@ typedef struct _AGXW_PAGE_TABLE_TWIN_SOURCE {
     uint64_t BaseVa;
 } AGXW_PAGE_TABLE_TWIN_SOURCE, *PAGXW_PAGE_TABLE_TWIN_SOURCE;
 
+/* Boot 2 (M3): the kinds of change (PagingWalkedChangeKind). */
+#define AGXW_WALKED_CHANGE_REVOKE 0u
+#define AGXW_WALKED_CHANGE_UPDATE 1u
+#define AGXW_WALKED_CHANGE_DROP 2u
+#define AGXW_WALKED_CHANGE_COPY 3u
+
 /* Boot 2 (item 1): AGXW_PAGE_TABLE_SHADOW.LeafBaseState. */
 #define AGXW_LEAF_BASE_UNKNOWN 0u
 #define AGXW_LEAF_BASE_KNOWN 1u
@@ -143,6 +149,9 @@ typedef struct _AGXW_PAGE_TABLE_TRANSACTION {
      * VidMm's page; set by the UPDATE paths after the begin. */
     BOOLEAN LeafBaseKnown;
     uint64_t LeafBaseVa;
+    /* Boot 2 (M3): valid entries of found twins this transaction zeroed
+     * because their table changed hands (AgxwTwinZeroForNewUseLocked). */
+    ULONG ChangedValid;
     AGXW_PAGE_TABLE_TRANSACTION_SHADOW
         Shadow[AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS];
     PAGXW_PAGE_TABLE_SHADOW Reclaim[AGXW_PAGE_TABLE_SHADOW_CAPACITY];
@@ -1252,6 +1261,7 @@ static NTSTATUS AgxwPageTableTransactionBeginLocked(
     transaction->CopyInvalidated = 0u;
     transaction->LeafBaseKnown = FALSE;
     transaction->LeafBaseVa = 0u;
+    transaction->ChangedValid = 0u;
     transaction->Adapter = Adapter;
     (VOID)InterlockedExchange(
         &Adapter->PageTableTransactionPrepareOrdinal, 0);
@@ -1823,11 +1833,22 @@ static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
  * level. Its old entries are never walked again; a GPU walk of a parent
  * that still names it faults. Its COPY marks and frame summary go too. The
  * request then writes what VidMm asked. Counted. DeviceLock held. */
-static VOID AgxwTwinZeroForNewUseLocked(
+static ULONG AgxwTwinZeroForNewUseLocked(
     PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Twin, LONG Level, volatile LONG *Counter)
 {
+    const volatile LONG64 *entries;
+    ULONG valid = 0u;
+    ULONG index;
+
     if (Twin == NULL || Twin->HardwareCpuAddress == NULL)
-        return;
+        return 0u;
+    /* Boot 2 (M3): a twin found for the request may still be reachable; its
+     * valid entries removed here are a change, invalidated at its end. */
+    entries = (const volatile LONG64 *)Twin->HardwareCpuAddress;
+    for (index = 0u; index < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); index++) {
+        if (((uint64_t)entries[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+            valid++;
+    }
     RtlZeroMemory(Twin->HardwareCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
     KeMemoryBarrier();
     Twin->LeafFrameBloom = 0u;
@@ -1840,6 +1861,7 @@ static VOID AgxwTwinZeroForNewUseLocked(
     AgxwCopyMarksResetLocked(Adapter, Twin);
     (VOID)InterlockedIncrement(Counter);
     (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
+    return valid;
 }
 
 /* Part 8 (C1(b), H2): the twin of the system process (no process) for a
@@ -1938,8 +1960,8 @@ static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
     }
     /* Part 8 (C1(c)): a process claims an unowned twin: it changes hands. */
     if (OwnerProcess != NULL && shadow->OwnerProcess == NULL)
-        AgxwTwinZeroForNewUseLocked(Adapter, shadow, (LONG)shadow->TableLevel,
-                                    &Adapter->PagingTwinReuseZeroedOwner);
+        Transaction->ChangedValid += AgxwTwinZeroForNewUseLocked(
+            Adapter, shadow, (LONG)shadow->TableLevel, &Adapter->PagingTwinReuseZeroedOwner);
     if (Transaction->ShadowCount >=
         AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS)
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2000,11 +2022,13 @@ static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
             return status;
     }
     if (InitialUpdate)
-        AgxwTwinZeroForNewUseLocked(Transaction->Adapter, *ShadowOut, (LONG)Level,
-                                    &Transaction->Adapter->PagingTwinReuseZeroedInitial);
+        Transaction->ChangedValid += AgxwTwinZeroForNewUseLocked(
+            Transaction->Adapter, *ShadowOut, (LONG)Level,
+            &Transaction->Adapter->PagingTwinReuseZeroedInitial);
     else if ((*ShadowOut)->TableUnit != 0u && (*ShadowOut)->TableLevel != (UCHAR)Level)
-        AgxwTwinZeroForNewUseLocked(Transaction->Adapter, *ShadowOut, (LONG)Level,
-                                    &Transaction->Adapter->PagingTwinReuseZeroedLevel);
+        Transaction->ChangedValid += AgxwTwinZeroForNewUseLocked(
+            Transaction->Adapter, *ShadowOut, (LONG)Level,
+            &Transaction->Adapter->PagingTwinReuseZeroedLevel);
     return status;
 }
 
@@ -2047,6 +2071,7 @@ static VOID AgxwPageTableTransactionScrubLocked(
     Transaction->CopyInvalidated = 0u;
     Transaction->LeafBaseKnown = FALSE;
     Transaction->LeafBaseVa = 0u;
+    Transaction->ChangedValid = 0u;
 }
 
 static VOID AgxwPageTableTransactionAbortLocked(
@@ -3676,6 +3701,32 @@ static ULONG AgxwRevokeApertureRangeLocked(
     (VOID)InterlockedOr(
         &Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_DROP_COUNTER);
     return revoked;
+}
+
+/* Boot 2 (M3; M3-REFERENCE step 2, the coordinator's ruling): the end of a
+ * change that removed or replaced Changed valid twin entries of Process's
+ * tables (an UPDATE, its drop, a rebuild, COPY): the invalidate, as Linux
+ * does inside every unmap, not resting on VidMm's FLUSH_TLB. On G17 the
+ * TLBI-all of AgxwG17RenderNoteFlushTlb, the path FLUSH_TLB takes (nothing
+ * after the GPU off); counted (PagingChangeFlushes). It does not replace the
+ * fallback (case A): its delivery to the GPU is not established. Other
+ * backends rely on FLUSH_TLB as before. DeviceLock held. */
+static VOID AgxwPagingChangeEndLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Kind, ULONG Changed, UINT Operation,
+    UINT Level, uint64_t Va)
+{
+    AGXW_UNUSED(Process);
+    AGXW_UNUSED(Kind);
+    AGXW_UNUSED(Operation);
+    AGXW_UNUSED(Level);
+    AGXW_UNUSED(Va);
+    if (Changed == 0u || !AgxwUsesG17Backend(Adapter))
+        return;
+    KeMemoryBarrier();
+    if (!AgxwPagingGpuDeadLocked(Adapter))
+        AgxwG17RenderNoteFlushTlb(Adapter);
+    (VOID)InterlockedIncrement(&Adapter->PagingChangeFlushes);
+    (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
 }
 
 static NTSTATUS AgxwUnmapApertureSegment(
@@ -5779,6 +5830,7 @@ static NTSTATUS AgxwUpdatePageTable(
     uint64_t logical_page_size = AGXW_WDDM_PAGE_SIZE;
     uint64_t base_va = 0u;
     BOOLEAN base_known = FALSE;
+    ULONG changed_valid = 0u;
     uint64_t effective_driver_protection = 0u;
     BOOLEAN has_plan = FALSE;
     BOOLEAN allow_allocationless_dma = FALSE;
@@ -6343,6 +6395,9 @@ static NTSTATUS AgxwUpdatePageTable(
         if (plan->Rebuilt && plan->RebuildInvalidated != 0u)
             mirror_rebuild = TRUE;
     }
+    /* Boot 2 (M3): found twins the prepare zeroed, read before the commit
+     * scrubs the transaction. */
+    changed_valid = table_transaction->ChangedValid;
     AgxwCommitAllocationLeafTransactionLocked(leaf_transaction);
     leaf_transaction = NULL;
     AgxwPageTableTransactionCommitLocked(table_transaction);
@@ -6415,6 +6470,10 @@ static NTSTATUS AgxwUpdatePageTable(
                 g17_skip_valid++;
             continue;
         }
+        /* Boot 2 (M3): a valid entry removed or replaced is a change. */
+        if (((uint64_t)hardware_destination[index] & NTASI_AGX_UAT_PTE_VALID) != 0u &&
+            (uint64_t)hardware_destination[index] != staged[index])
+            changed_valid++;
         hardware_destination[index] = (LONG64)staged[index];
         /* Part 6 (C71): VidMm's page and the twin agree here again. */
         AgxwCopyMarkClearLocked(Adapter, table_shadow, destination_index + index);
@@ -6479,6 +6538,14 @@ static NTSTATUS AgxwUpdatePageTable(
     /* Boot 2 (item 1): the GPU VA this leaf table covers (F2-F4). */
     if (Update->PageTableLevel == 0u)
         AgxwLeafTwinBaseNoteLocked(table_shadow, base_known, base_va);
+    /* Boot 2 (M3): the change ends with the invalidate; a rebuild that wrote
+     * VidMm's entries invalid is ended the same way. */
+    if (changed_valid != 0u || mirror_rebuild)
+        AgxwPagingChangeEndLocked(
+            Adapter, Update->hProcess, AGXW_WALKED_CHANGE_UPDATE,
+            changed_valid != 0u ? changed_valid : 1u,
+            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, Update->PageTableLevel,
+            (uint64_t)Update->FirstPteVirtualAddress);
     if (root_process != NULL) {
         AgxwPageTableRootCommitLocked(
             Adapter, root_process,
@@ -6612,6 +6679,7 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     uint64_t va = (uint64_t)Update->FirstPteVirtualAddress;
     uint64_t base_va = 0u;
     BOOLEAN base_known;
+    ULONG changed_valid = 0u;
     uint32_t entries = agxw_page_table_entry_count(level);
     uint32_t destination = 0u;
     uint32_t count = 0u;
@@ -6672,6 +6740,7 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
             table_transaction->Shadow[index].RebuildInvalidated != 0u)
             mirror_rebuild = TRUE;
     }
+    changed_valid = table_transaction->ChangedValid;
     AgxwPageTableTransactionCommitLocked(table_transaction);
     table_transaction = NULL;
     if (mirror_rebuild) {
@@ -6693,9 +6762,18 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
         canonical[index] = 0;
         if (index - skip_first < skip_count)
             continue;
+        /* Boot 2 (M3): a valid entry removed is a change. */
+        if (((uint64_t)hardware[index] & NTASI_AGX_UAT_PTE_VALID) != 0u)
+            changed_valid++;
         hardware[index] = 0;
     }
     KeMemoryBarrier();
+    /* Boot 2 (M3): the drop's change ends with the invalidate. */
+    if (changed_valid != 0u || mirror_rebuild)
+        AgxwPagingChangeEndLocked(
+            Adapter, Update->hProcess, AGXW_WALKED_CHANGE_DROP,
+            changed_valid != 0u ? changed_valid : 1u,
+            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, level, va);
     if (level != 0u) {
         /* A directory entry's subtree is not a provable span; the driver's
          * own leaves under it are re-asserted (security fix 1c). */
@@ -7757,6 +7835,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
         uint64_t copy_base = UINT64_MAX;
         uint32_t skip_first = 0u;
         uint32_t skip_count = 0u;
+        ULONG changed_valid = 0u;
         ULONG skip_valid = 0u;
         HANDLE owner;
         ULONG invalidated;
@@ -7871,6 +7950,10 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                     skip_valid++;
                 continue;
             }
+            /* Boot 2 (M3): a valid entry removed or replaced is a change. */
+            if (((uint64_t)to[index] & NTASI_AGX_UAT_PTE_VALID) != 0u &&
+                (uint64_t)to[index] != staged[index])
+                changed_valid++;
             to[index] = (LONG64)staged[index];
             AgxwCopyMarkSetLocked(Adapter, destination, (ULONG)first_destination + index);
             /* Rule A: what the twin's leaves now name. */
@@ -7878,6 +7961,11 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
                 destination->LeafFrameBloom |= AgxwFrameBloomBit(AgxwUatEntryFrame(staged[index]));
         }
         KeMemoryBarrier();
+        /* Boot 2 (M3): the COPY's change ends with the invalidate. */
+        AgxwPagingChangeEndLocked(
+            Adapter, destination->OwnerProcess, AGXW_WALKED_CHANGE_COPY, changed_valid,
+            (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, source->TableLevel,
+            (uint64_t)r->DstPageTableAddress);
         if (skip_count != 0u)
             AgxwG17RenderNoteLeafSkip(Adapter, owner, skip_count, skip_valid, first_va);
         if (owner != NULL) {

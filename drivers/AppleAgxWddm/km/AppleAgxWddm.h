@@ -4159,6 +4159,20 @@ typedef struct _AGXW_ADAPTER {
      * allocations Windows has destroyed whose destroy we deferred
      * (DestroyPending) that a MAP over their range unmapped first. */
     volatile LONG PagingMapDestroyPendingUnmapped;
+    /* Boot 2 (M3, the paging worker's accepted design), appended: changes
+     * that removed or replaced a valid entry of a walked process (one with
+     * an accepted G17 submit), in all and by kind (AGXW_WALKED_CHANGE_*:
+     * revoke, update, drop, copy); submits refused while that mark stands;
+     * the requests that waited for a walked process's work in flight, the
+     * longest such wait in ms, and the GPU offs past its bound; and the
+     * invalidates that ended a change (Paging.c). */
+    volatile LONG PagingWalkedChanges;
+    volatile LONG PagingWalkedChangeKind[4];
+    volatile LONG PagingWalkedMarkRefusals;
+    volatile LONG PagingWalkedWaits;
+    volatile LONG PagingWalkedWaitLongestMs;
+    volatile LONG PagingWalkedWaitOffs;
+    volatile LONG PagingChangeFlushes;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4544,8 +4558,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5bd90 for part 8's UNMAP handle mismatches (P2, appended);
  * -> 0x5bd90 still with part 8's dead entries a MAP unmapped (N2, appended: the
  *    LONG takes the tail padding at 0x5bd8c);
- * -> 0x5bd98 for part 8's destroy-pending entries a MAP unmapped (appended). */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bd98u,
+ * -> 0x5bd98 for part 8's destroy-pending entries a MAP unmapped (appended);
+ * -> 0x5bdc0 for boot 2's M3 counters (ten LONGs appended from the tail
+ *    padding at 0x5bd94). */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bdc0u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -4727,6 +4743,10 @@ typedef struct _AGXW_PROCESS {
      * (AgxwPageTableTwinOwnerNoteLocked). */
     ULONG PageTableTwins;
     ULONG PageTableTwinHighWater;
+    /* Boot 2 (M3), appended, DeviceLock: a valid entry of this process
+     * changed after its first accepted G17 submit (walked); its submits are
+     * refused by the mark, and each refusal counted. */
+    BOOLEAN WalkedChangeMarked;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
 struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
