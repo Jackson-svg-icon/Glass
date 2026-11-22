@@ -116,3 +116,135 @@ Cases:
 **L2. A kept failure leaves the latched process stale.** AgxwPagingFailClosed replaces the latched detail, status and operation but not the latched process (item 20). The record can then name an earlier drop's process, or read 0/0, where the documentation says 0/0xffffffff. Wanted: replaced with the detail. For an UPDATE that is its hProcess; for any other operation it is "no process" (0, 0xffffffff). Case b2_l2_fail_closed_replaces_process.
 
 **L9. The M4 un-naming double-counts a walked owner.** It journals and marks the owner (detail 40), then AgxwPagingChangeEndLocked marks and journals it again as a walked change, which gives two drop records and two counts per twin. Wanted: one record. The owner's mark (detail 40) already refuses its submits. Case b2_l9_unname_walked_owner_once.
+
+## 9. C2, round 3 (the delta reader at 22fd4848: C-1, C-2, M-1, M-2, M-3)
+
+The reader found C2 not closed. UPDATE's table resolution by aperture offset (AgxwPrepareTableEntries → AgxwNormalizeDxgkPteLocked → the resolver's TABLE branch → AgxwFindPageTableShadowByCanonicalPhysicalLocked) lets a user directory or root name an unowned twin. It does not claim the twin, zero it or check its level. The segment-0 path claims and zeroes, but throws away the zeroing's count (M-1). The initial-table-leaf shape is accepted for any hProcess (M-3). DestroyProcess releases twins without un-naming them (M-2).
+
+**The coordinator's rule, on every path (G17).**
+- **A.** A valid entry at level L (1 or 2) of a twin owned by P may name twin T only if all of these hold:
+  - T's owner is P;
+  - T's recorded level is L-1;
+  - T is nobody's root.
+  A twin with no owner or no recorded level qualifies only when this same transaction creates it, or claims it empty for P at that level.
+- **B.** Before a twin changes hands, changes level, is reclaimed or is released (DestroyProcess included), it is un-named everywhere:
+  - every valid entry of every other live twin naming its frame is written invalid;
+  - each affected owner is marked as M4 marks;
+  - the count is kept.
+  Its own zeroing counts into the transaction's changed count. No count is discarded.
+- **C.** A pointer that fails A is not adopted. It takes the R0 unresolved path (success, entry invalid, counted, owner marked). There is one census by reason: no owner (AgxwP8UnownedTwinRefused, kept as the first), another owner, wrong level, a root.
+- **D.** The initial-table-leaf shape is special only for the paging process. A table twin is never data in a tree the GPU walks.
+- **E.** The paging process's admission stays as it is (any twin that is not a process's root). B's un-naming covers its directories and initial-table leaves too. Reason: COPY finds its source and destination twins by walking the paging process's tree (AgxwCopyRangeTwinLocked), so a stale system name can send one process's entries into another's twin.
+
+**The one admission function** is AgxwTableChildAdmitLocked(P, L, T, CreatedOrClaimedHere). It returns admit, or a reason: no owner, another owner, wrong level, a root. With P NULL it refuses only a twin recorded as a process's root (E).
+
+A twin's recorded level is TableLevel when one of these holds:
+- its own UPDATEs set TableUnit;
+- LevelRecorded is set, by the door that created, claimed, zeroed or re-purposed the twin.
+
+TableUnit stays 0 until the table's own UPDATE, so COPY's geometry check is unchanged.
+
+| Door | Where | Today | Now |
+| --- | --- | --- | --- |
+| D1 UPDATE, segment-0 pointer | AgxwPrepareTableEntries, prepare | own, claimed (zeroed), new or reclaimed; another's unreclaimable twin sends the whole update to the one exit (191, 196); another level zeroed with the count lost; P's own root passes | admission with create-or-claim. A root (P's own included) is refused before the prepare. Another's unreclaimable twin makes that entry invalid (other owner) and the update's other entries are written. A level change or a twin with no recorded level is re-purposed: B, zeroed into ChangedValid, then L-1 recorded. A created or claimed twin gets L-1 recorded. |
+| D2 UPDATE, aperture pointer | the same function, the TABLE resolve | own, or unowned for P; any for NULL; bound to the page and generation; level never checked | admission without create or claim: unowned, wrong level, a root or another owner is refused (C) |
+| D3 Rebuild | AgxwTwinEntriesResolveLocked, level ≠ 0 | P's own twins only; other roots skipped uncounted; level never checked | admission per frame without create or claim, each refusal counted by reason |
+| D4 COPY | the same resolver, with the destination's owner | as D3 | as D3 |
+| D5 Root bind | AgxwBindEmptyRootTwinLocked | its prepare zeroes (claims) an unowned twin, then aborts (L-1) | a lookup before the prepare: a twin the prepare would take or claim (P's own or an unowned one) aborts the bind with nothing touched. Another process's twin is never taken: the bind still makes P's own fresh twin (o1, o4). |
+| D6 SetRoot, D7 level-2 publish, D8 device-VM mapper | Process.c; UPDATE's commit; G17Render.c and core agxw_kernel_uat.c | unchanged | unchanged. The mapper names no twin: it imports one only by resolving an existing pointer, and writes pointers only to its own tables, which are never freed. |
+
+**B's events.** One un-naming routine, AgxwTwinFramesUnnameLocked, is the M4 scan generalised to a sorted set of frames.
+- Claim of an unowned twin, at the claim in PrepareShadowLocked: un-named first, then zeroed into ChangedValid. Counted: PagingUnnamedClaim (AgxwP8UnnamedClaim).
+- Level change, both kinds: the table's own UPDATE at another recorded level (an InitialUpdate included), and a segment-0 child at another level. Un-named, then zeroed into ChangedValid; the segment-0 count is no longer discarded (M-1). Counted: PagingUnnamedLevel (AgxwP8UnnamedLevel).
+- Reclaim: the same routine, as M4 had it. Counted: PagingReclaimNamesInvalidated.
+- Release at DestroyProcess: see condition (a).
+- Not B events, and unchanged:
+  - the rebind at a new aperture page: how a provisional twin meets its MAP, and how an evicted table comes back with its own contents and level;
+  - the unmap that keeps contents: a parent or root may still reach the twin;
+  - the InitialUpdate zero of a found twin at its own recorded level (condition (ii)): it un-names nothing, its zeroing still counts as a change and ends with the invalidate.
+
+**Conditions (the coordinator's answer).**
+- **(a) Release at DestroyProcess** runs at every process exit, so ordinary events must cost nothing.
+  - Its un-naming allocates nothing (it uses the revoke's scratch, ApertureRevokeFrames, under DeviceLock) and cannot fail (VOID).
+  - Bound, with all three passes over the shadow array (capacity 4,096):
+    - one pass collects P's frames;
+    - one heapsort over at most P's live twins;
+    - one pass scans each live twin not P's at most once: 2,048 words, and a binary search over P's frames per valid entry. A leaf twin whose frame summary shares no bit with the summary of P's frames is skipped.
+  - In the ordinary case nobody is marked. The only entries naming P's twins are P's own (released together) and possibly the paging process's. A paging-process entry is written invalid and counted (PagingReleaseSystemUnnamed, AgxwP8ReleaseSystemUnnamed), with no mark: the paging process has none.
+  - An entry still naming P's twin from another client's twin is an anomaly. A forbids it, so it is counted on its own (PagingReleaseClientNamed, AgxwP8ReleaseClientNamed) and that owner is marked (rule B detail 40).
+  - What the release could touch, and what it does:
+    - the paging process's hole state, PagingSystemNotEstablished, which arms COPY's GPU off: never written;
+    - the GPU off itself (AgxwPagingGpuOffLocked, PagingGpuOffs, the dead state): never called;
+    - PagingPoisoned: never written;
+    - PagingFailureDetail, PagingFailureCount and the latched record: never written;
+    - the walked mark (case A, WalkedChangeMarked): its change end passes no process, so no process is marked walked-changed;
+    - PagingDroppedUpdates and the drop journal: only for the anomaly;
+    - the TLBI: one AgxwG17RenderNoteFlushTlb (through AgxwPagingChangeEndLocked, counted in PagingChangeFlushes) when it wrote at least one entry invalid, none otherwise;
+    - PagingEvidencePending: the census and part-8 bits only, so the registry write at its cadence.
+- **(b) Anomalous events** (a claim of an unowned twin, a level change) take the conservative setting when they un-name a system entry: the paging process's hole state (PagingSystemNotEstablished, the one exit's setting for a system-process hole).
+  - Why: the paging process's tree now has a hole VidMm does not know about. COPY and the VIRTUAL plan read that tree for live clients' tables, and a COPY range that then finds no twin may leave a client's table stale. So COPY takes the GPU off there, as after the one exit.
+  - The release does not take it: the twins it un-names are a destroyed process's, and VidMm issues no COPY into a destroyed process's tables.
+  - Boot 178 had neither event: AgxwP8TwinZeroOwner 0, AgxwP8TwinZeroLevel 0.
+- **(c)** Condition (ii) stands. The InitialUpdate zero of a found twin un-names nothing, counts as a change and ends with the invalidate.
+- **(d)** D1: another process's twin that cannot be reclaimed (preflight refusal 191, or 196) makes that entry invalid (other owner). The update's other entries are still written. The transaction's reclaim list and the failure detail are restored to their state before that entry.
+- **(e)** Controls that pass before and after: see the cases.
+- **(f)** The census: AgxwP8UnownedTwinRefused, AgxwP8TableRefusedOwner, AgxwP8TableRefusedLevel, AgxwP8TableRefusedRoot; by door and form AgxwP8DoorSeg0Created, AgxwP8DoorSeg0Found, AgxwP8DoorApertureFound; B's AgxwP8UnnamedClaim and AgxwP8UnnamedLevel; and (a)'s AgxwP8ReleaseClientNamed and AgxwP8ReleaseSystemUnnamed. All are written in the part-8 block, a fixed set of values. A door event makes the census part due, written at most once a second.
+
+**D. Where a table twin is never data.**
+- The initial-table leaf is the only place a twin's address is written as a leaf: AgxwUpdatePageTable substitutes the child twin into the leaf. It is now the paging process's alone (hProcess NULL), whose tree the GPU never walks.
+- For a client, the same shape (level 0, one valid PTE, flags exactly 0x2, no allocation) is an ordinary update. When its PTE names a page VidMm keeps a table in, it is refused by the R0 drop (success, entry invalid, counted, the process marked as a drop marks). Such a page is the canonical page of a live twin.
+- How the door tells the shape apart from the two allocationless leaves today's rules keep:
+  - the process's paging DMA twin is a separate contiguous allocation (AgxwAllocatePagingDmaTwin), never a twin's canonical page;
+  - the pages of one allocationless aperture MAP (the DMA pool's) are VidMm pages that hold no table, so no live twin has them as its canonical page.
+  - The test is "the normalized PTE's page is a live twin's CanonicalPhysicalAddress". Only a page-table page meets it.
+- Every other leaf path names VidMm memory:
+  - a LEAF resolve never answers with a twin;
+  - a valid UPDATE leaf is the allocation's own page (proved against that page's source alias, AgxwPrepareAllocationLeafTransactionLocked), one allocationless aperture MAP's pages (AgxwAllocationlessDmaRunMappedLocked), or the process's paging DMA twin;
+  - the rebuild and COPY keep a leaf only on frames the aperture maps now;
+  - the device-VM mapper writes only its own pages.
+- Twins are the driver's own reserve (MmAllocateContiguousMemory slabs) and are never in a VidMm MDL or the aperture's PFN snapshot.
+
+**The ordinary flow (from the code and boot 178's T4b values).**
+- Page tables live in the aperture segment. A table's own UPDATE makes its twin. The parent names the child either by aperture offset (the twin must be bound already) or by segment 0, its canonical PFN. The segment-0 form creates the twin when there is none (D1); that door is where "creates or claims it empty" lives.
+- Boot 178 is consistent with child first, or parent first by segment 0:
+  - AgxwP8TwinZeroInitial 16;
+  - AgxwP8TwinZeroOwner 0 and AgxwP8TwinZeroLevel 0;
+  - at most one table pointer met "no twin".
+- Under A and C neither order is refused or marked:
+  - D1 records L-1 on what it creates;
+  - the child's InitialUpdate at L-1 is not a level change and un-names nothing;
+  - the parent by aperture finds the child's own twin at its recorded level.
+- Nothing is adopted with contents. A created, claimed or re-purposed twin is zeroed. Only the owner's own twin at its recorded level keeps its contents (the restore).
+
+**Cases** (cases-boot2-reader.c is the reader's file unchanged; the others are in cases-boot2-r3.c).
+- The reader's seven, red:
+  - reader_c2_aperture_pointer_unowned;
+  - reader_c2_recycled_page_unowned;
+  - reader_c2_aperture_unmap_skips_walked;
+  - reader_c2_aperture_null_update_skips_walked;
+  - reader_level_leaf_named_as_directory;
+  - reader_level_aperture_pointer_not_zeroed;
+  - reader_m3_level_zero_counts_as_change.
+  The reader's control, reader_c2_segment0_pointer_claims, passes before and after.
+- D: b2_r3_d_initial_leaf_client.
+  - B sends the shape naming its own table page.
+  - Wanted: success, no table twin as data in B's leaf, no twin made or claimed for that page, the drop counted and B marked.
+- Release: b2_r3_release_unnames_system_directory.
+  - The paging process's directory names B's leaf twin; then DestroyProcess(B), and the freed record becomes another process's twin.
+  - Wanted: the system entry invalid and counted; it never names the new twin; nobody marked; no hole state.
+- (d): b2_r3_seg0_other_owner_entry_only.
+  - B's directory names, by segment 0, a page whose twin is another live process's table that cannot be reclaimed, together with a pointer to B's own leaf.
+  - Wanted: success. That entry is invalid and counted as another owner; B's other entry is written.
+- Claim under B (b): b2_r3_claim_unnames_system_entry.
+  - The paging process's directory names an unowned twin; B's own InitialUpdate of that page claims it.
+  - Wanted: the system entry invalid, counted (AgxwP8UnnamedClaim), the hole state set.
+- D5: b2_r3_bind_root_unowned_untouched.
+  - SetRoot on a page whose twin is unowned and holds entries.
+  - Wanted: nothing zeroed or un-named, the bind aborted, B marked (o3's outcome, now with the twin's contents kept).
+- The census by door and form: b2_r3_door_census.
+- Controls, passing before and after:
+  - b2_r3_ctl_parent_first_seg0: the parent by segment 0, then the child's InitialUpdate. The entry is kept, nobody marked.
+  - b2_r3_ctl_child_first_aperture: the child first, then the parent by aperture. Admitted, nobody marked.
+  - b2_r3_ctl_exit_replace_twenty: a process builds a tree, exits and is replaced, twenty times, with a second process alive and walked. Nobody marked, no GPU off, no hole state, nothing un-named.
+  - b2_r3_ctl_exit_paging_names: the same with the paging process still naming the exiting process's twins at each destroy. Un-named and counted (one per destroy), nobody marked, no hole state.
+  - b2_r3_ctl_evict_rebind_aperture: a table evicted and rebound at a new aperture page with its own contents and level, then named by its parent by aperture. Admitted with its contents.

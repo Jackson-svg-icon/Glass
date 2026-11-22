@@ -432,6 +432,13 @@ struct _AGXW_ADAPTER {
     volatile LONG PagingFailureLatchedProcessId, PagingFailureLatchedProcessFlags;
     /* boot 2 (C2): unowned twins refused as table frames under a process's directory */
     volatile LONG PagingUnownedTwinRefused;
+    /* boot 2 (C2 round 3): table pointers refused by reason (another owner, wrong level, a root), the doors'
+     * census by form (segment 0 created, segment 0 found, aperture found), B's un-named entries at a claim
+     * and at a level change, and the release's un-named entries (another client's: the anomaly; the
+     * paging process's) */
+    volatile LONG PagingTableRefusedOwner, PagingTableRefusedLevel, PagingTableRefusedRoot;
+    volatile LONG PagingDoorSeg0Created, PagingDoorSeg0Found, PagingDoorApertureFound;
+    volatile LONG PagingUnnamedClaim, PagingUnnamedLevel, PagingReleaseClientNamed, PagingReleaseSystemUnnamed;
     /* the range an unmap revoked for the display (AgxwDisplayRevokeApertureRangeLocked) */
     SIZE_T DisplayRevokeFirstPage, DisplayRevokePages;
     volatile LONG DisplayRevokeActive;
