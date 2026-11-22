@@ -68,6 +68,8 @@
 #define AGXW_G17R_HALT_TDR_BUGCHECK 0x47313754u /* 'G17T' */
 #define AGXW_G17R_HALT_LOSE 0x4c4f5345u     /* 'LOSE' */
 #define AGXW_G17R_HALT_DROP 0x44524f50u     /* 'DROP' */
+/* Boot 2, M3's call (a): the walked processes kept (W4: past it, all). */
+#define AGXW_G17R_WALKED_PROCESSES 64u
 /* Expected-and-benign VidMm writes into the driver range journaled per boot. */
 #define AGXW_G17R_SKIP_JOURNAL 8
 #define AGXW_G17R_WHERE(vm, ctx, cid) \
@@ -261,6 +263,13 @@ typedef struct _AGXW_G17R_STATE {
      * root, and the entries that were valid when forced invalid (summed). */
     volatile LONG SetRootEntryCountHonoured;
     volatile LONG SetRootEntriesValidWhenForced;
+    /* Boot 2, M3's call (a) (integration/j813-paging-model/FAILURE-MODES-
+     * boot2-fence.md W1-W5; DeviceLock): every process a VM of which had an
+     * accepted G17 submit, sticky until reboot. Past the table every process
+     * reads walked. */
+    HANDLE WalkedProcesses[AGXW_G17R_WALKED_PROCESSES];
+    ULONG WalkedProcessCount;
+    BOOLEAN WalkedProcessOverflow;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -2249,6 +2258,44 @@ completed:
                                                              : STATUS_INVALID_PARAMETER;
 }
 
+/* Boot 2, M3's call (a) (FAILURE-MODES-boot2-fence.md W1-W5): an accepted
+ * submit of Vm, queued or published: its process is walked from now on.
+ * DeviceLock held. */
+static VOID AgxwG17rNoteWalkedLocked(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm)
+{
+    ULONG i;
+
+    if (Vm->Process == NULL || St->WalkedProcessOverflow)
+        return;
+    for (i = 0; i < St->WalkedProcessCount; i++)
+        if (St->WalkedProcesses[i] == Vm->Process)
+            return;
+    if (St->WalkedProcessCount < AGXW_G17R_WALKED_PROCESSES)
+        St->WalkedProcesses[St->WalkedProcessCount++] = Vm->Process;
+    else
+        St->WalkedProcessOverflow = TRUE;
+}
+
+/* M3's call (a), DeviceLock held, non-blocking: TRUE once any VM ever bound
+ * to Process had an accepted G17 submit, until reboot (DestroyDevice and a
+ * loss included). Past the table, every process. FALSE without a session or
+ * a process: nothing can walk. */
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderProcessWalkedLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONG i;
+
+    if (st == NULL || Process == NULL)
+        return FALSE;
+    if (st->WalkedProcessOverflow)
+        return TRUE;
+    for (i = 0; i < st->WalkedProcessCount; i++)
+        if (st->WalkedProcesses[i] == Process)
+            return TRUE;
+    return FALSE;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                    uint32_t VmId, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
@@ -2422,6 +2469,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
                                      AGXW_VM_G17_FENCE_QUEUED);
         AgxwG17rSyncOutstanding(st);
+        AgxwG17rNoteWalkedLocked(st, vm); /* boot 2, M3 (a) */
         *ArmPoll = TRUE;
         return STATUS_SUCCESS;
     }
@@ -2444,6 +2492,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
                                  AGXW_VM_G17_FENCE_PUBLISHED);
     AgxwG17rSyncOutstanding(st);
+    AgxwG17rNoteWalkedLocked(st, vm); /* boot 2, M3 (a) */
     *ArmPoll = TRUE;
     return STATUS_SUCCESS;
 }
