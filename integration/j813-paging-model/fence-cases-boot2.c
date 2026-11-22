@@ -1392,6 +1392,106 @@ static void k2_counts_follow(void)
            second);
 }
 
+/* ---- Item 18: device and process churn sampled in the journal (FAILURE-MODES-boot2-fence.md J1-J6). */
+#define JCHECK(cond, ...) do {                                                  \
+        printf("%s JOURNAL %s: ", (cond) ? "PASS" : "FAIL", lcase);             \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) lfails++;                                                  \
+    } while (0)
+
+/* Entries of (ddi, reason[, status]) still in the real ring (its last 64). */
+static unsigned lring(USHORT Ddi, USHORT Reason, int AnyStatus, LONG Status)
+{
+    unsigned n = 0, live = lst.Journal.total < AGXW_G17_DDI_JOURNAL_ENTRIES ? lst.Journal.total
+                                                                           : AGXW_G17_DDI_JOURNAL_ENTRIES;
+
+    for (unsigned i = 0; i < live; i++) {
+        const struct agxw_g17_ddi_entry *e = &lst.Journal.entries[i];
+        n += e->ddi == Ddi && e->reason == Reason && (AnyStatus || e->status == Status);
+    }
+    return n;
+}
+
+/* dwm's restart loop: a process, its device, the device destroyed (no submit). */
+static void lchurn(unsigned Cycles)
+{
+    for (unsigned i = 0; i < Cycles; i++) {
+        AgxwG17RenderJournal(&lm.adapter, AGXW_G17_DDI_CREATE_PROCESS, AGXW_G17_REASON_RESERVATION,
+                             STATUS_PENDING, 0u, 0x1000000u);
+        AgxwG17RenderJournal(&lm.adapter, AGXW_G17_DDI_CREATE_PROCESS, AGXW_G17_REASON_OK, STATUS_SUCCESS, 0u,
+                             0x1000000u);
+        (void)lcreate(3);
+        ldestroy(3);
+    }
+}
+
+/* J1: churn around one rare record; the rare record survives. */
+static void j1_churn_sampled(void)
+{
+    unsigned rare, cdev, ddev, cproc, pend;
+
+    lbegin("j1_churn_sampled");
+    lchurn(50u);
+    AgxwG17RenderJournal(&lm.adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_FENCE_REFUSED,
+                         AGXW_REFUSED_FENCE_JOURNAL_QUEUED, 1u, 0x0b0000000cull);
+    lchurn(50u);
+    rare = lring(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_FENCE_REFUSED, 1, 0);
+    cdev = lring(AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_OK, 1, 0);
+    ddev = lring(AGXW_G17_DDI_DESTROY_DEVICE, AGXW_G17_REASON_OK, 1, 0);
+    cproc = lring(AGXW_G17_DDI_CREATE_PROCESS, AGXW_G17_REASON_OK, 1, 0);
+    pend = lring(AGXW_G17_DDI_CREATE_PROCESS, AGXW_G17_REASON_RESERVATION, 0, STATUS_PENDING);
+    JCHECK(rare == 1u && lst.Journal.total <= AGXW_G17_DDI_JOURNAL_ENTRIES + 16u,
+           "J1: after 100 churn cycles the rare SUBMIT record is still in the ring (%u; %u entries written in all)",
+           rare, lst.Journal.total);
+    JCHECK(cdev <= 18u && ddev <= 18u && cproc <= 18u && pend <= 18u,
+           "J1: each churn kind keeps at most its first 16, then 32 and 64 (CREATE_DEVICE %u, DESTROY_DEVICE %u, "
+           "CREATE_PROCESS %u, PENDING %u)", cdev, ddev, cproc, pend);
+}
+
+/* J2: a rare record of the same DDI after the churn is never sampled. */
+static void j2_rare_same_ddi_kept(void)
+{
+    unsigned range;
+
+    lbegin("j2_rare_same_ddi_kept");
+    lchurn(40u);
+    AgxwG17RenderJournal(&lm.adapter, AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_CONTEXT_RANGE,
+                         STATUS_INSUFFICIENT_RESOURCES, AGXW_G17R_WHERE(3u, 0u, 0u), 0xffffull);
+    lchurn(40u);
+    range = lring(AGXW_G17_DDI_CREATE_DEVICE, AGXW_G17_REASON_CONTEXT_RANGE, 1, 0);
+    JCHECK(range == 1u, "J2: a CREATE_DEVICE CONTEXT_RANGE failure after 40 devices is kept in the ring (%u)",
+           range);
+}
+
+/* J3: the journalled churn entry carries its kind's running total. */
+static void j3_running_total(void)
+{
+    int found = 0;
+
+    lbegin("j3_running_total");
+    lchurn(32u);
+    for (unsigned i = 0; i < AGXW_G17_DDI_JOURNAL_ENTRIES && i < lst.Journal.total; i++) {
+        const struct agxw_g17_ddi_entry *e = &lst.Journal.entries[i];
+        if (e->ddi == AGXW_G17_DDI_CREATE_DEVICE && e->reason == AGXW_G17_REASON_OK && (e->where >> 16) == 32u &&
+            (e->where & 0xffffu) == AGXW_G17R_WHERE(3u, e->where >> 8 & 0xffu, 0u))
+            found = 1;
+    }
+    JCHECK(found, "J3: the 32nd CREATE_DEVICE entry carries 32 in where bits 16-31, its vm and context kept");
+}
+
+/* J5: other DDIs are not sampled. */
+static void j4_other_ddis_unsampled(void)
+{
+    unsigned submits;
+
+    lbegin("j4_other_ddis_unsampled");
+    for (unsigned i = 0; i < 40u; i++)
+        AgxwG17RenderJournal(&lm.adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_OK, STATUS_SUCCESS, i, i);
+    submits = lring(AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_OK, 1, 0);
+    JCHECK(submits == 40u, "J5: 40 SUBMIT / OK records are all journalled (%u)", submits);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1436,6 +1536,10 @@ int main(void)
     c3_walked_counts_written();
     k1_counts_written();
     k2_counts_follow();
+    j1_churn_sampled();
+    j2_rare_same_ddi_kept();
+    j3_running_total();
+    j4_other_ddis_unsampled();
     printf("LOST END failures=%u\n", lfails);
     return 0;
 }

@@ -311,3 +311,39 @@ When they are written, and what survives:
   disk at the hive's lazy flush or at a clean shutdown; a crash can lose it.
 - The next boot's driver overwrites the values at its first journal write, so the read must come
   before the next boot's driver starts.
+
+## Item 18 (J): device and process churn no longer fills the journal's ring
+
+On boot 178 the DDI journal's 64-entry ring wrapped 3,131 times over, mostly with CREATE_DEVICE and
+DESTROY_DEVICE from dwm's restart loop, so it showed nothing rare. The fix is sampling inside the
+journal writer, AgxwG17rRecord in G17Render.c, keyed by DDI, so Process.c is not touched.
+
+Each routine churn record kind is journalled for its first 16 and then at powers of two. There are
+four kinds, each with its own running count:
+- CREATE_PROCESS / RESERVATION / STATUS_PENDING, the entry written before the reservation call;
+- CREATE_PROCESS / OK;
+- CREATE_DEVICE / OK;
+- DESTROY_DEVICE / OK.
+
+The kind's running total goes into the entry, in where bits 16-31, saturating at 0xffff. That is the
+cid field: these DDIs always pass it as 0 (AGXW_G17R_WHERE(vm, ctx, 0)), and CREATE_PROCESS passes
+where = 0. So nothing a caller wrote is overwritten. The decoder prints the total as the entry's cid;
+decode-ddi-journal.py is not mine and is unchanged.
+
+- **J1. Churn floods the ring (the bug).** Case j1 runs 100 device create/destroy cycles and 100
+  process creations around one rare record. The rare record is still in the ring, and the churn
+  kinds hold 18 entries each: the first 16, then 32 and 64.
+- **J2. A rare record of these DDIs sampled away.** Only the four routine kinds are sampled. Every
+  other record of these DDIs is always journalled: failures, refusals, LOST, CONTEXT_RANGE,
+  ALLOCATION, HANDOFF and its walked refusal, SCRUB, REDIRECTED, RETAINED, PUBLISH_FAILED,
+  DESTROY_BUSY, BINDING, and a failed RESERVATION. Case j2 records a CONTEXT_RANGE failure after
+  the 40th device.
+- **J3. The total lost or wrong.** The journalled entry's where >> 16 is the kind's running count.
+  Case j3 reads the 32nd CREATE_DEVICE.
+- **J4. A sampled-away record still marks the journal dirty or urgent, or triggers a flush.** It
+  must not: nothing new would be written. A sampled-away PENDING does not flush.
+- **J5. Another DDI's records sampled.** SUBMIT, NOTIFY, SERVICE and the rest are unchanged.
+  Case j4 records 40 SUBMIT / OK entries and finds them all.
+- **J6. The hang evidence of CREATE_PROCESS's PENDING entry.** After the 16th process, a hang
+  inside DxgkCbReserveGpuVirtualAddressRange is journalled only at the sampled counts. That is the
+  trade the ruling makes: rare records survive, routine ones are sampled. No case.
