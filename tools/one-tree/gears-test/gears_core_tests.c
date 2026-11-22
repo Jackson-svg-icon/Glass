@@ -1011,14 +1011,14 @@ rows28_31_scene(void)
                 if (is_front) {
                     fan++;
                     fan_area += sa;
-                    if (sa <= 0 || v[2] != (float)gr->z_front || v1[2] != (float)gr->z_front || v2[2] != (float)gr->z_front ||
+                    if (sa < -1e-4 || v[2] != (float)gr->z_front || v1[2] != (float)gr->z_front || v2[2] != (float)gr->z_front ||
                         v[3] != 0 || v[4] != 0 || v[5] != 1)
                         front = 0;
                     if (t / 3 >= fan)
                         front = 0; /* fronts come first */
                 } else if (is_back) {
                     back_area += sa;
-                    if (sa >= 0 || v[2] != (float)gr->z_back || v[5] != -1)
+                    if (sa > 1e-4 || v[2] != (float)gr->z_back || v[5] != -1)
                         back = 0;
                 } else {
                     /* a wall: horizontal normal, outward: just outside the mid-point is outside the gear */
@@ -1042,8 +1042,8 @@ rows28_31_scene(void)
                 area = 0;
         }
         check(counts, 31, "vertex counts: a multiple of 3, within GEARS_MESH_MAX, a short buffer gives 0");
-        check(front, 31, "front fan first: normal (0,0,1), at z_front, counter-clockwise");
-        check(back, 31, "back fan last: normal (0,0,-1), at z_back, clockwise");
+        check(front, 31, "front fan first: normal (0,0,1), at z_front, counter-clockwise (the radial slivers: no area)");
+        check(back, 31, "back fan last: normal (0,0,-1), at z_back, clockwise (the radial slivers: no area)");
         check(walls, 31, "walls: unit horizontal normals pointing out of the gear; one normal per face");
         check(area, 31, "the front fan's area and the back fan's equal the outline's");
     }

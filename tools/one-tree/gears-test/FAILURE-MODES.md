@@ -275,9 +275,14 @@ the HLSL they implement written beside them.
     no gear in front; the depth points lie inside both A's and C's root
     circles (C is in front of A); the background points lie at least 3 pixels
     outside every tip circle; at every frame. Check: host.
-31. The mesh is wrong (winding, normals, holes, degenerate faces). Guard: front
-    fan normal (0,0,1), back fan (0,0,-1), walls outward and unit; the fan's
-    area equals the outline's; vertex counts fit the buffer. Check: host.
+31. The mesh is wrong (winding, normals, cracks, degenerate faces). Guard:
+    front fan normal (0,0,1), back fan (0,0,-1), walls outward and unit; the
+    fan's area equals the outline's; vertex counts fit the buffer; every
+    outline edge has its fan triangle, the ones over the radial part of a
+    flank too (no area in exact numbers, a sliver after rotation and
+    snapping: left out, they cracked the faces along every radial line; the
+    desk's made frames showed it). Check: host (no clear pixel 1.5 pixels
+    inside any root circle in 25 made frames).
 32. The judge's numbers differ between the Mac and the J813. Guard: the core
     uses its own sin, cos, atan2 and sqrt (no math.h, no CRT math), so the
     host test and the exe compute the same values. Check: host (against libm

@@ -1249,26 +1249,16 @@ outline_point(const struct gears_gear *g, uint32_t i, double *x, double *y)
     *y = g->per_r[k] * gm_sin(a);
 }
 
-/* A radial edge (the flank below the base circle) has no fan triangle. */
-static int
-radial_edge(const struct gears_gear *g, uint32_t i)
-{
-    uint32_t per = GEARS_PERIOD_PTS - 1u, k = i % per;
-
-    return g->per_a[k] == g->per_a[k + 1];
-}
-
 uint32_t
 gears_mesh_vertices(const struct gears_scene *s, int gear)
 {
-    const struct gears_gear *g = &s->g[gear];
-    uint32_t edges = (GEARS_PERIOD_PTS - 1u) * g->teeth, radial = 0;
+    uint32_t edges = (GEARS_PERIOD_PTS - 1u) * s->g[gear].teeth;
 
-    for (uint32_t k = 0; k + 1 < GEARS_PERIOD_PTS; k++)
-        radial += g->per_a[k] == g->per_a[k + 1];
-    radial *= g->teeth;
-    /* front fan + two triangles a wall + back fan */
-    return 3u * ((edges - radial) + 2u * edges + (edges - radial));
+    /* front fan + two triangles a wall + back fan, one of each an outline
+     * edge. The fan triangles over the radial part of a flank have no area
+     * in exact numbers, but after rotation and the GPU's snapping they are
+     * slivers: left out, they leave a crack along every radial line. */
+    return 3u * (edges + 2u * edges + edges);
 }
 
 static float *
@@ -1296,8 +1286,6 @@ gears_mesh(const struct gears_scene *s, int gear, float *out, uint32_t cap_verti
     /* front fan: (centre, P_i, P_i+1), counter-clockwise seen from +z */
     for (uint32_t i = 0; i < edges; i++) {
         double x0, y0, x1, y1;
-        if (radial_edge(g, i))
-            continue;
         outline_point(g, i, &x0, &y0);
         outline_point(g, i + 1, &x1, &y1);
         o = vertex(o, 0, 0, zf, 0, 0, 1);
@@ -1322,8 +1310,6 @@ gears_mesh(const struct gears_scene *s, int gear, float *out, uint32_t cap_verti
     /* back fan: (centre, P_i+1, P_i), drawn last (row 36) */
     for (uint32_t i = 0; i < edges; i++) {
         double x0, y0, x1, y1;
-        if (radial_edge(g, i))
-            continue;
         outline_point(g, i, &x0, &y0);
         outline_point(g, i + 1, &x1, &y1);
         o = vertex(o, 0, 0, zb, 0, 0, -1);
