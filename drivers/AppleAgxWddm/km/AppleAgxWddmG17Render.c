@@ -58,6 +58,13 @@
 #define AGXW_G17R_OBJECT_PAGES 256u
 /* DestroyDevice waits this long, servicing, for a VM's work to go idle (fix 3). */
 #define AGXW_G17R_DESTROY_WAIT_MS 1000u
+/* Boot 2 (FAILURE-MODES-boot2-fence.md L6): KeBugCheckEx(VIDEO_TDR_FAILURE)'s
+ * P2 when a lost session's GPU off cannot be confirmed; P3 the step, P4 the
+ * last values read (AgxwG17SessionGpuOffLocked). The halt's tags, the high
+ * half of the boot fault's detail (the low half: the loss's result). */
+#define AGXW_G17R_HALT_BUGCHECK 0x47313748u /* 'G17H' */
+#define AGXW_G17R_HALT_LOSE 0x4c4f5345u     /* 'LOSE' */
+#define AGXW_G17R_HALT_DROP 0x44524f50u     /* 'DROP' */
 /* Expected-and-benign VidMm writes into the driver range journaled per boot. */
 #define AGXW_G17R_SKIP_JOURNAL 8
 #define AGXW_G17R_WHERE(vm, ctx, cid) \
@@ -981,6 +988,7 @@ static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_
 /* ---- VM backend (CreateDevice / DestroyDevice, DeviceLock held) --------------------- */
 
 static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot);
+static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag);
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result);
@@ -1257,10 +1265,10 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
                        ((ULONGLONG)vm->PendingCount << 32) | vm->InflightFence);
         if (f != NULL)
             f->state = AGXW_VM_G17_FENCE_FAULTED; /* reported: the adapter is lost */
-        AgxwG17rDropOutstanding(st);
         if (st->Boot->running && !st->Boot->faulted)
             agxw_g17_boot_fault(st->Boot, AGXW_G17_JOB_ERR_TIMEOUT, 0x44535452u /* 'DSTR' */);
-        AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_TIMEOUT);
+        AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_TIMEOUT); /* boot 2: the GPU off first */
+        AgxwG17rDropOutstanding(st);
     }
     if ((action & AGXW_VM_G17_DESTROY_RETAIN) != 0u)
     {
@@ -1289,7 +1297,9 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
         }
         else if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
         {
-            /* No record left to service them: fail them rather than starve. */
+            /* No record left to service them: fail them rather than starve.
+             * Boot 2: only once the GPU is off. */
+            AgxwG17rHaltLocked(st, AGXW_G17_JOB_ERR_STATE, AGXW_G17R_HALT_DROP);
             (VOID)agxw_vm_g17_fence_drop(&st->Fences, VmId);
             if (adapter->G17PrimaryWriteContract)
                 AgxwG17rDropOutstanding(st); /* preserve backing before vm is zeroed */
@@ -1780,11 +1790,57 @@ static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St)
                           head != NULL ? head->slot : 0u, KeQueryInterruptTime());
 }
 
+/* Boot 2 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md L1-L16):
+ * a lost session's stop. DeviceLock held. Every exit that loses the session
+ * runs it before it drops or reports any fence the session held, and before
+ * Lost is set (AgxwG17rDropOutstanding, AgxwG17rLose). After a loss a reset
+ * reports success at once (AgxwG17RenderTimeout) and a FAULTED fence starts
+ * one, so Windows takes back the memory of every dropped or faulted packet:
+ * the GPU must be off first.
+ *   1. The session faulted (agxw_g17_boot_fault: the first failure recorded
+ *      is kept, both firmware CPUs asked to stop), unless it already is.
+ *   2. The GPU off (AgxwG17SessionGpuOffLocked): the firmware stopped on both
+ *      roles, confirmed by the retained stop's readback (CPU_CONTROL & 0x30
+ *      clear and CPU_STATUS & 0x23 == 0x22 on each, every 1 ms for up to
+ *      2.5 s), then GFX and GPX power-gated, each confirmed by PS_ACTUAL; the
+ *      adapter dead until reboot (G17GpuOff). A stopped firmware alone is not
+ *      enough: work already kicked to the hardware can outlive it.
+ * A session whose firmware never started has nothing to stop. An off that
+ * cannot be confirmed (a role never reads stopped, a domain never reads OFF,
+ * or not PASSIVE) stops the system here, after the journal line, with
+ * nothing dropped or reported: anything else would hand Windows memory the
+ * GPU may still write. Journal: SERVICE / LOST, status the off's, where the
+ * step, detail Tag << 32 | Result (confirmed) or the last values read. */
+static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag)
+{
+    ULONG step = 0u;
+    ULONG64 last = 0u;
+    NTSTATUS status;
+
+    if (InterlockedCompareExchange(&St->Adapter->G17GpuOff, 0, 0) != 0)
+        return;
+    if (St->Boot == NULL || !St->Boot->attempted || St->Boot->trace.cpu_started_mask == 0u)
+        return;
+    if (!St->Boot->faulted)
+        agxw_g17_boot_fault(St->Boot,
+                            Result < 0 && Result >= -64 ? (int)Result : AGXW_G17_JOB_ERR_STATE,
+                            ((uint64_t)Tag << 32) | (ULONG)Result);
+    status = AgxwG17SessionGpuOffLocked(St->Adapter, &step, &last);
+    AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_LOST, status, step,
+                   NT_SUCCESS(status) ? ((ULONGLONG)Tag << 32) | (ULONG)Result : last);
+    if (NT_SUCCESS(status))
+        return;
+    KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)St->Adapter, AGXW_G17R_HALT_BUGCHECK, step,
+                 (ULONG_PTR)last);
+}
+
 /* After a loss: nothing still queued or running is ever reported, except the
  * fence the failure belongs to (already FAULTED). Every pending queue is
- * emptied the same way, live and retained. */
+ * emptied the same way, live and retained. Boot 2: only once the GPU is off
+ * (AgxwG17rHaltLocked; at once when it already is). */
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
 {
+    AgxwG17rHaltLocked(St, AGXW_G17_JOB_ERR_STATE, AGXW_G17R_HALT_DROP);
     (VOID)agxw_vm_g17_fence_drop(&St->Fences, AGXW_VM_G17_ALL_SLOTS);
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
@@ -1799,8 +1855,11 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     }
 }
 
+/* Boot 2: Lost is set only once the GPU is off (AgxwG17rHaltLocked), so a
+ * reset that reads it never reports success over a running GPU. */
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
 {
+    AgxwG17rHaltLocked(St, Result, AGXW_G17R_HALT_LOSE);
     (VOID)InterlockedExchange(&St->Lost, 1);
     (VOID)InterlockedExchange(&St->JournalDirty, 1);
     AgxwG17rSchedulePersist(St, Job, Result);
@@ -2420,8 +2479,8 @@ VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, 
 
             if (f != NULL)
                 f->state = AGXW_VM_G17_FENCE_FAULTED;
+            AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_MAPPING); /* boot 2: the GPU off first */
             AgxwG17rDropOutstanding(st);
-            AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_MAPPING);
             return;
         }
     }
@@ -2503,8 +2562,8 @@ VOID AgxwG17RenderNoteDroppedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG
         f = vm->Inflight ? agxw_vm_g17_fence_find(&st->Fences, vm->InflightFence, v) : NULL;
         if (f != NULL)
             f->state = AGXW_VM_G17_FENCE_FAULTED;
+        AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_MAPPING); /* boot 2: the GPU off first */
         AgxwG17rDropOutstanding(st);
-        AgxwG17rLose(st, vm->Job, AGXW_G17_JOB_ERR_MAPPING);
         return;
     }
 }
@@ -2650,8 +2709,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
                        ((ULONGLONG)vm->Job->trace.failed_stage << 32) | vm->InflightFence);
         if (f != NULL)
             f->state = AGXW_VM_G17_FENCE_FAULTED; /* reported; everything else dropped */
+        AgxwG17rLose(St, vm->Job, result); /* boot 2: the GPU off first */
         AgxwG17rDropOutstanding(St);
-        AgxwG17rLose(St, vm->Job, result);
         return result;
     }
     /* RETIRED, or IDLE (nothing in flight after all): the generation is done. */
@@ -2691,8 +2750,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
         else AgxwPrimaryWritesCancelLocked(St->Adapter, &primaryWrites);
         if (f != NULL)
             f->state = AGXW_VM_G17_FENCE_FAULTED;
+        AgxwG17rLose(St, vm->Job, (LONG)status); /* boot 2: the GPU off first */
         AgxwG17rDropOutstanding(St);
-        AgxwG17rLose(St, vm->Job, (LONG)status);
         return lost ? AGXW_G17_JOB_ERR_FIRMWARE : AGXW_G17_JOB_ERR_STATE;
     }
     return 0;
