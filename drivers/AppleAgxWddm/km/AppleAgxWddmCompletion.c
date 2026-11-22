@@ -842,6 +842,36 @@ LONG64 AgxwCompletionNoteSubmitFence(
     }
 }
 
+/* Boot 2, F1 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
+ * R1-R8): a fence older than the newest that entered either submit DDI before
+ * it reached us out of fence order: two submit DDIs of one node at once, or a
+ * first entry after a newer fence. A refused newer fence waits only for the
+ * fences that entered before it (its predecessor), so accepting this one
+ * would let that fence count, and QueryCurrentFence pass it, while it runs.
+ * The compare-exchange in AgxwCompletionNoteSubmitFence orders every entry,
+ * so refusing these keeps every accepted fence the newest at its entry, and
+ * at or below the predecessor of every later refused fence. A flagged
+ * resubmission (after DMA_PREEMPTED, with its old ID) entered before and is
+ * not one. Counted and journalled here; the virtual DDI refuses it before
+ * anything runs; the legacy DDI cannot refuse and only counts. */
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionSubmitOutOfOrder(
+    PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, LONG64 Newest, BOOLEAN Resubmission)
+{
+    ULONG count;
+
+    if (Adapter == NULL || Resubmission || (Newest & AGXW_SUBMIT_FENCE_VALID) == 0 ||
+        !AgxwFenceIdIsNewer((UINT)Newest, SubmissionFenceId))
+        return FALSE;
+    count = (ULONG)InterlockedIncrement(&Adapter->SubmitOutOfOrder);
+    if (AgxwRefusedFenceJournalDue(count - 1u, count))
+        AgxwG17RenderJournal(
+            Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_FENCE_REFUSED,
+            AGXW_REFUSED_FENCE_JOURNAL_OUT_OF_ORDER, count,
+            ((ULONGLONG)(UINT)Newest << 32) | SubmissionFenceId);
+    return TRUE;
+}
+
 _Use_decl_annotations_
 VOID AgxwCompletionRefuseFence(
     PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, LONG64 Predecessor)
@@ -4617,9 +4647,14 @@ NTSTATUS AgxwSubmitCommand(
      * fault terminal instead of a false success or an error return. */
     if (adapter == NULL || pSubmitCommand == NULL)
         return STATUS_SUCCESS;
-    /* 178-fence: this fence is the predecessor of a later refused one. */
-    (void)AgxwCompletionNoteSubmitFence(
-        adapter, pSubmitCommand->SubmissionFenceId);
+    /* 178-fence: this fence is the predecessor of a later refused one.
+     * Boot 2, F1: an out-of-order entry here cannot be refused (the DDI is
+     * no-fail); it is counted. Its paging work already ran in
+     * BuildPagingBuffer, so no GPU access waits on it. */
+    (void)AgxwCompletionSubmitOutOfOrder(
+        adapter, pSubmitCommand->SubmissionFenceId,
+        AgxwCompletionNoteSubmitFence(adapter, pSubmitCommand->SubmissionFenceId),
+        pSubmitCommand->Flags.Resubmission ? TRUE : FALSE);
     /* The legacy packet scheduler remains live for paging and CDD presents
      * even when D3D11 uses SubmitCommandVirtual.  It participates in the same
      * PnP rundown: otherwise Stop can observe SubmitInFlight == 0 and release
