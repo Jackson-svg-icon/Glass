@@ -4655,7 +4655,8 @@ VOID AgxwApertureNoteDestroyedAllocationLocked(PAGXW_ADAPTER Adapter, uint64_t S
 }
 
 static NTSTATUS AgxwPagingFailClosed(
-    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args, NTSTATUS InternalStatus);
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args, NTSTATUS InternalStatus,
+    BOOLEAN ProcessLatched);
 
 /* Part 8 (point 2(b)): DestroyAllocation's purge. Not called since the
  * coordinator's ruling on P1 (boot 2's list: "the purge at destroy, with P1
@@ -4722,7 +4723,7 @@ NTSTATUS AgxwApertureUnmapDestroyedAllocationLocked(
         if (!held)
             AgxwPagingLock(Adapter);
         if (!NT_SUCCESS(status)) {
-            status = AgxwPagingFailClosed(Adapter, &args, status);
+            status = AgxwPagingFailClosed(Adapter, &args, status, FALSE);
             break;
         }
     }
@@ -8742,16 +8743,26 @@ VOID AgxwPagingUnregisterSystemContextLocked(
 static NTSTATUS AgxwPagingFailClosed(
     PAGXW_ADAPTER Adapter,
     const DXGKARG_BUILDPAGINGBUFFER *Args,
-    NTSTATUS InternalStatus)
+    NTSTATUS InternalStatus,
+    BOOLEAN ProcessLatched)
 {
     BOOLEAN poison = FALSE;
 
     if (Adapter != NULL) {
         /* A kept failure replaces any dropped-update record: it is the
-         * event that ends this boot. */
+         * event that ends this boot. Boot 2 (L2): its process too. An
+         * UPDATE's was latched under DeviceLock by BuildPagingBuffer before
+         * the lock was released (ProcessLatched); otherwise, and for any
+         * other operation, the record names no process (0, 0xffffffff): not
+         * every caller holds DeviceLock, so the process list is not read
+         * here. */
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureLatchedDetail,
             InterlockedCompareExchange(&Adapter->PagingFailureDetail, 0, 0));
+        if (!ProcessLatched) {
+            (VOID)InterlockedExchange(&Adapter->PagingFailureLatchedProcessId, 0);
+            (VOID)InterlockedExchange(&Adapter->PagingFailureLatchedProcessFlags, (LONG)0xffffffffu);
+        }
         (VOID)InterlockedExchange(&Adapter->PagingFailureLatched, 1);
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureStatus, (LONG)InternalStatus);
@@ -8801,16 +8812,17 @@ NTSTATUS AgxwBuildPagingBuffer(
     BOOLEAN packet_token_required = FALSE;
     BOOLEAN paging_lock_held = FALSE;
     BOOLEAN shadow_gate_acquired = FALSE;
+    BOOLEAN process_latched = FALSE;
     UINT pctx = AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN;
     NTSTATUS status;
 
     if (adapter == NULL || pBuildPagingBuffer == NULL) {
         return AgxwPagingFailClosed(
-            adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER);
+            adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER, FALSE);
     }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return AgxwPagingFailClosed(
-            adapter, NULL, STATUS_INVALID_DEVICE_STATE);
+            adapter, NULL, STATUS_INVALID_DEVICE_STATE, FALSE);
     }
 
     /* Per-operation census (IRQL-safe increments).  Runs BEFORE any FailClosed
@@ -8863,7 +8875,7 @@ NTSTATUS AgxwBuildPagingBuffer(
          pBuildPagingBuffer->UpdatePageTable.UpdateMode !=
              DXGK_PAGETABLEUPDATE_CPU_VIRTUAL)) {
         return AgxwPagingFailClosed(
-            adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER);
+            adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER, FALSE);
     }
     AgxwPagingLock(adapter);
     paging_lock_held = TRUE;
@@ -8871,7 +8883,7 @@ NTSTATUS AgxwBuildPagingBuffer(
         AgxwPagingUnlock(adapter);
         paging_lock_held = FALSE;
         return AgxwPagingFailClosed(
-            adapter, pBuildPagingBuffer, STATUS_DEVICE_NOT_READY);
+            adapter, pBuildPagingBuffer, STATUS_DEVICE_NOT_READY, FALSE);
     }
     if (emit_token) {
         BOOLEAN aligned =
@@ -9191,6 +9203,13 @@ NTSTATUS AgxwBuildPagingBuffer(
         break;
     }
 
+    /* Boot 2 (L2): a kept UPDATE failure's process, latched while DeviceLock
+     * still makes the process list readable. */
+    if (!NT_SUCCESS(status) && paging_lock_held &&
+        pBuildPagingBuffer->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE) {
+        AgxwPagingLatchProcessLocked(adapter, pBuildPagingBuffer->UpdatePageTable.hProcess);
+        process_latched = TRUE;
+    }
     if (paging_lock_held) {
         AgxwPagingUnlock(adapter);
         paging_lock_held = FALSE;
@@ -9201,7 +9220,7 @@ NTSTATUS AgxwBuildPagingBuffer(
     }
     AgxwPagingPersistEvidence(adapter);
     if (!NT_SUCCESS(status)) {
-        return AgxwPagingFailClosed(adapter, pBuildPagingBuffer, status);
+        return AgxwPagingFailClosed(adapter, pBuildPagingBuffer, status, process_latched);
     }
 
     /* The first token can already be scheduler-visible while dxgmms2 keeps
