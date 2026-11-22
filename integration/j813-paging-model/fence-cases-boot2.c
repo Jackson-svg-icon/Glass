@@ -160,6 +160,10 @@ static uint32_t lost_fence_drop(struct agxw_vm_g17_fence_ring *ring, uint32_t sl
 static int lost_boot_poll(struct agxw_g17_boot *b) { (void)b; lhw_trap(); return lm.poll_result; }
 static int lost_boot_redirect(struct agxw_g17_boot *b, uint32_t ctx, uint64_t t0, uint64_t t1)
 { (void)b; (void)ctx; (void)t0; (void)t1; return 0; }
+/* The journal's ring writer: the record kept for the checks, then the real one. */
+static void lost_journal_record(struct agxw_g17_ddi_journal *j, uint16_t ddi, uint16_t reason, int32_t status,
+                                uint32_t where, uint64_t detail);
+#define agxw_g17_ddi_journal_record(j, d, r, s, w, x) lost_journal_record((j), (d), (r), (s), (w), (x))
 #define agxw_vm_g17_fence_drop(r, s) lost_fence_drop((r), (s))
 #define agxw_g17_boot_poll(b) lost_boot_poll((b))
 #define agxw_g17_boot_redirect_context(b, c, t0, t1) lost_boot_redirect((b), (c), (t0), (t1))
@@ -254,6 +258,11 @@ static NTSTATUS ZwFlushKey(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
 static NTSTATUS ZwClose(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
 VOID KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql) { (void)Lock; *OldIrql = model_irql; }
 VOID KeReleaseSpinLock(KSPIN_LOCK *Lock, KIRQL OldIrql) { (void)Lock; (void)OldIrql; }
+/* The flush request: a DDI's critical region defers it to a work item. */
+typedef enum { DelayedWorkQueue = 1 } WORK_QUEUE_TYPE;
+static BOOLEAN KeAreApcsDisabled(void) { return lm.adapter.DeviceLock.Held != 0; }
+static unsigned lwork_queued;
+static void ExQueueWorkItem(WORK_QUEUE_ITEM *Item, WORK_QUEUE_TYPE Type) { (void)Item; (void)Type; lwork_queued++; }
 static void KeEnterCriticalRegion(void) {}
 static void KeLeaveCriticalRegion(void) {}
 static void ExAcquirePushLockExclusive(EX_PUSH_LOCK *Lock)
@@ -408,18 +417,18 @@ static AGXW_G17R_PENDING_SUBMIT lpending[4][AGXW_G17R_PENDING];
 
 /* G17Render.c's own helpers that the cases do not exercise: journal records
  * kept for the checks, everything else does nothing. */
-static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG Status, ULONG Where,
-                           ULONGLONG Detail)
+static void lost_journal_record(struct agxw_g17_ddi_journal *j, uint16_t ddi, uint16_t reason, int32_t status,
+                                uint32_t where, uint64_t detail)
 {
-    (void)St;
     if (lm.journal_count < LOST_JOURNAL) {
-        lm.journal[lm.journal_count].ddi = Ddi;
-        lm.journal[lm.journal_count].reason = Reason;
-        lm.journal[lm.journal_count].status = Status;
-        lm.journal[lm.journal_count].where = Where;
-        lm.journal[lm.journal_count].detail = Detail;
+        lm.journal[lm.journal_count].ddi = ddi;
+        lm.journal[lm.journal_count].reason = reason;
+        lm.journal[lm.journal_count].status = status;
+        lm.journal[lm.journal_count].where = where;
+        lm.journal[lm.journal_count].detail = detail;
     }
     lm.journal_count++;
+    (agxw_g17_ddi_journal_record)(j, ddi, reason, status, where, detail);
 }
 static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
 { St->PersistJob = Job; St->PersistResult = Result; }
@@ -511,6 +520,8 @@ static void lbegin(const char *name)
     lm.adapter.LastCompletedFence = 10;
     lm.adapter.J813FirstDrawLift = TRUE;
     lst.Magic = AGXW_G17R_MAGIC;
+    agxw_g17_ddi_journal_init(&lst.Journal);
+    lwork_queued = 0u;
     lst.Adapter = &lm.adapter;
     lst.Boot = b;
     lm.render_slot = &lst;
