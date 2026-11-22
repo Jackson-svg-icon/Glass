@@ -2258,6 +2258,37 @@ completed:
                                                              : STATUS_INVALID_PARAMETER;
 }
 
+/* Boot 2, M3's call (b) (integration/j813-paging-model/FAILURE-MODES-boot2-
+ * fence.md W6-W10), DeviceLock held, non-blocking: TRUE while any VM bound to
+ * Process, live or retained, may still have the GPU use its memory: a
+ * generation in flight or queued, a job whose last retirement
+ * agxw_g17_job_retirement_proven cannot prove, a faulted job, a broken VM, or
+ * any job of a lost session. FALSE without a session or a process. */
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    BOOLEAN lost;
+    ULONG v;
+
+    if (st == NULL || Process == NULL)
+        return FALSE;
+    lost = InterlockedCompareExchange(&st->Lost, 0, 0) != 0;
+    for (v = 1; v < AGXW_G17R_SLOTS; v++)
+    {
+        AGXW_G17R_VM *vm = &st->Vm[v];
+
+        if (vm->Process != Process || (!vm->Assigned && !vm->Retained))
+            continue;
+        if (vm->Inflight || vm->PendingCount != 0u || vm->JobBroken)
+            return TRUE;
+        if (vm->Job != NULL &&
+            (lost || vm->Job->faulted || !agxw_g17_job_retirement_proven(vm->Job)))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* Boot 2, M3's call (a) (FAILURE-MODES-boot2-fence.md W1-W5): an accepted
  * submit of Vm, queued or published: its process is walked from now on.
  * DeviceLock held. */

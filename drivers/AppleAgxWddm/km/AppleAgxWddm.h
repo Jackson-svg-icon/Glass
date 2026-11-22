@@ -5180,6 +5180,10 @@ NTSTATUS AgxwG17RenderBindsDroppedLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Co
  * TRUE once any VM ever bound to Process had an accepted G17 submit, sticky
  * until reboot. */
 BOOLEAN AgxwG17RenderProcessWalkedLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
+/* Inflight: TRUE while any VM bound to Process, live or retained, has a
+ * generation in flight or queued, an unproven retirement, a faulted job or a
+ * broken VM, or any job on a lost session. */
+BOOLEAN AgxwG17RenderProcessInflightLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
 /* Cumulative shadow-page leases and live shadow bindings (0 outside G17). */
 VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live);
 /* AppleAgxWddmMemory.c: the allocation transaction pool without AGBP. */
