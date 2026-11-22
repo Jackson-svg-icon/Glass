@@ -9728,6 +9728,23 @@ NTSTATUS AgxwBuildPagingBuffer(
              * allocations) use the two-phase aperture op; G17 Local Segment 2
              * allocations (when the 1 GiB pool is ready) and G14 AGBP local
              * allocations use the real local-segment VIRTUAL_TRANSFER path. */
+            if (!use_aperture) {
+                status = AgxwMemoryPagingTransferVirtualLocked(
+                    adapter, paging_process,
+                    paging_device != NULL ? paging_device->VmId : 0u,
+                    &pBuildPagingBuffer->TransferVirtual);
+                /* Option A dual-segment (LOCAL | APERTURE) allocations can
+                 * spill or evict to Aperture Segment 1; TransferVirtualLocked
+                 * validates all pages before copying any byte, so fall back
+                 * cleanly to the G17 aperture path when the pages are not in
+                 * Local Segment 2. */
+                if (AgxwUsesG17Backend(adapter) &&
+                    (status == STATUS_INVALID_ADDRESS ||
+                     status == STATUS_NOT_FOUND ||
+                     status == STATUS_INVALID_DEVICE_STATE)) {
+                    use_aperture = TRUE;
+                }
+            }
             if (use_aperture)
                 status = t->Flags.Reserved != 0u ||
                                  (UINT)t->TransferDirection > (UINT)DXGK_MEMORY_TRANSFER_LOCAL_TO_LOCAL
@@ -9739,11 +9756,6 @@ NTSTATUS AgxwBuildPagingBuffer(
                                    (UINT)DXGK_OPERATION_VIRTUAL_TRANSFER,
                                    t->AllocationOffsetInBytes, t->TransferSizeInBytes,
                                    t->SourceVirtualAddress, t->DestinationVirtualAddress, 0u);
-            else
-                status = AgxwMemoryPagingTransferVirtualLocked(
-                    adapter, paging_process,
-                    paging_device != NULL ? paging_device->VmId : 0u,
-                    &pBuildPagingBuffer->TransferVirtual);
         }
         break;
     }
@@ -9775,16 +9787,28 @@ NTSTATUS AgxwBuildPagingBuffer(
 
             /* Part 3 / Option A: aperture allocations use the aperture op; G17
              * Local Segment 2 allocations use the real local VIRTUAL_FILL. */
+            if (!use_aperture) {
+                status = AgxwMemoryPagingFillVirtualLocked(
+                    adapter, paging_process,
+                    &pBuildPagingBuffer->FillVirtual);
+                /* Option A dual-segment (LOCAL | APERTURE) allocations can
+                 * spill or evict to Aperture Segment 1 (Boot 198 0x10e/0xb
+                 * STATUS_INVALID_ADDRESS on Op 9). FillVirtualLocked validates
+                 * all pages before writing any byte, so fall back cleanly to
+                 * the G17 aperture path when the pages live in Aperture. */
+                if (AgxwUsesG17Backend(adapter) &&
+                    (status == STATUS_INVALID_ADDRESS ||
+                     status == STATUS_NOT_FOUND ||
+                     status == STATUS_INVALID_DEVICE_STATE)) {
+                    use_aperture = TRUE;
+                }
+            }
             if (use_aperture)
                 status = AgxwVirtualApertureOpLocked(
                     adapter, paging_process, f->hAllocation,
                     (UINT)DXGK_OPERATION_VIRTUAL_FILL, f->AllocationOffsetInBytes,
                     f->FillSizeInBytes, 0u, f->DestinationVirtualAddress,
                     f->FillPattern);
-            else
-                status = AgxwMemoryPagingFillVirtualLocked(
-                    adapter, paging_process,
-                    &pBuildPagingBuffer->FillVirtual);
         }
         break;
     }
