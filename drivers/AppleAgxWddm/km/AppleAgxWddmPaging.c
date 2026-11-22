@@ -1637,8 +1637,10 @@ static const volatile LONG64 *AgxwLeafTwinAuthorityLocked(
  *     TABLE resolution gives this process: for a process, its own twin only
  *     (boot 2, C2: a user process's tree holds only that process's own
  *     twins; an unowned twin is refused and counted,
- *     PagingUnownedTwinRefused); for the paging process (no process), its
- *     own or one of no process; never another process's root.
+ *     PagingUnownedTwinRefused); for the paging process (no process), any
+ *     live twin that is not a process's root, so an unowned twin or a
+ *     process's non-root twin. That is harmless: the GPU never walks the
+ *     paging process's tree, and under C2 no user tree names a system twin.
  * Everything else is written invalid and counted; the caller marks the
  * process at the commit. VidMm's revoked or freed pages, another process's
  * tables and stale entries of a recycled page therefore never enter a twin.
@@ -1707,7 +1709,10 @@ static ULONG AgxwTwinEntriesResolveLocked(
                  * An unowned twin is refused (and marked here to be counted)
                  * as another process's twin always was, so no NULL-process
                  * UPDATE or unowned-twin-skipping UNMAP reaches a walked
-                 * tree. The paging process keeps its own or unowned. */
+                 * tree. The paging process (OwnerProcess NULL) keeps any
+                 * twin that is not a process's root (the RootOwner check
+                 * above), a process's non-root twin included; the GPU never
+                 * walks the paging process's tree. */
                 if (OwnerProcess != NULL && shadow->OwnerProcess != OwnerProcess) {
                     if (shadow->OwnerProcess == NULL)
                         frames[at] |= AGXW_TWIN_BUILD_UNOWNED;
