@@ -992,6 +992,10 @@ static VOID AgxwWritePagingEvidenceKey(
         AGXW_EVIDENCE_DWORD(L"AgxwP8MapDestroyPendingUnmapped", PagingMapDestroyPendingUnmapped);
         /* Boot 2 (M3): the invalidates that ended a change. */
         AGXW_EVIDENCE_DWORD(L"AgxwP8ChangeFlushes", PagingChangeFlushes);
+        /* Boot 2 (M3, case B): waits for a walked process's work in flight. */
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedWaits", PagingWalkedWaits);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedWaitLongestMs", PagingWalkedWaitLongestMs);
+        AGXW_EVIDENCE_DWORD(L"AgxwP8WalkedWaitOffs", PagingWalkedWaitOffs);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPastAllocation", PagingVirtualPastAllocation);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtPhaseMismatch", PagingVirtualPhaseMismatch);
         AGXW_EVIDENCE_DWORD(L"AgxwP8VirtOverlapZeroMarked", PagingVirtualOverlapZeroMarked);

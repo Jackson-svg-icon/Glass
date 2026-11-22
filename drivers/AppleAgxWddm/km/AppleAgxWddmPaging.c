@@ -3252,6 +3252,9 @@ static VOID AgxwApertureLedger(PAGXW_ADAPTER Adapter,
                                                      * or the table transaction already in use */
 #define AGXW_APERTURE_DETAIL_UNMAP_LEDGER 215u      /* the ledger breaks its own rules */
 #define AGXW_APERTURE_DETAIL_UNMAP_SLOTS 216u       /* no free ledger slot */
+/* Boot 2 (M3, case B): a walked process whose twin names the range has
+ * work in flight; refused only to be waited for, never returned. */
+#define AGXW_APERTURE_DETAIL_UNMAP_WALKED_BUSY 218u
 #define AGXW_APERTURE_DETAIL_CPU_USER 217u          /* a kernel CPU user did not drop out within
                                                      * the bound: fatal by design (ruling 2) */
 
@@ -3729,6 +3732,95 @@ static VOID AgxwPagingChangeEndLocked(
     (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
 }
 
+/* Boot 2 (M3, case B): Process (or, with AnyProcess, any process) is walked
+ * (an accepted G17 submit, AgxwG17RenderProcessWalkedLocked) and has work in
+ * flight, queued, unproven, faulted, broken or lost
+ * (AgxwG17RenderProcessInflightLocked). Never after the GPU off, and never
+ * on other backends. DeviceLock held. */
+static BOOLEAN AgxwPagingWalkedBusyLocked(PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess)
+{
+    PAGXW_PROCESS process;
+
+    if (!AgxwUsesG17Backend(Adapter) || AgxwPagingGpuDeadLocked(Adapter))
+        return FALSE;
+    if (!AnyProcess)
+        return Process != NULL && AgxwG17RenderProcessWalkedLocked(Adapter, Process) &&
+               AgxwG17RenderProcessInflightLocked(Adapter, Process);
+    for (process = Adapter->ProcessList; process != NULL; process = process->Next) {
+        if (AgxwG17RenderProcessWalkedLocked(Adapter, (HANDLE)process) &&
+            AgxwG17RenderProcessInflightLocked(Adapter, (HANDLE)process))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* Boot 2 (M3, case B): a live twin of a walked process with work in flight
+ * holds a valid entry naming a 16 KiB frame of the aperture range [First,
+ * First + Count): the unmap's change would cut a translation that work may
+ * use. The owners are asked once each; the frames are the revoke's own
+ * scratch, before the revoke uses it. DeviceLock held. */
+static BOOLEAN AgxwRangeWalkedInflightLocked(PAGXW_ADAPTER Adapter, SIZE_T First, SIZE_T Count)
+{
+    uint64_t *frames = Adapter->ApertureRevokeFrames;
+    HANDLE asked[16];
+    BOOLEAN busy[16];
+    ULONG asked_count = 0u;
+    ULONG frame_count = 0u;
+    uint64_t range_bloom = 0u;
+    SIZE_T page;
+    ULONG index;
+
+    if (!AgxwUsesG17Backend(Adapter) || AgxwPagingGpuDeadLocked(Adapter) || frames == NULL ||
+        Adapter->AperturePagePfns == NULL || Adapter->PageTableShadows == NULL)
+        return FALSE;
+    for (page = First; page < First + Count; page++) {
+        PFN_NUMBER pfn = Adapter->AperturePagePfns[page];
+
+        if (pfn != AGXW_APERTURE_INVALID_PFN)
+            frames[frame_count++] = ((uint64_t)pfn << PAGE_SHIFT) >> NTASI_AGX_UAT_PAGE_BITS;
+    }
+    if (frame_count == 0u)
+        return FALSE;
+    frame_count = AgxwFramesSortUnique(frames, frame_count);
+    for (index = 0u; index < frame_count; index++)
+        range_bloom |= AgxwFrameBloomBit(frames[index]);
+    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = &Adapter->PageTableShadows[index];
+        const volatile LONG64 *entries;
+        BOOLEAN owner_busy = FALSE;
+        ULONG seen;
+        ULONG entry;
+
+        if (!shadow->InUse || shadow->HardwareCpuAddress == NULL || shadow->OwnerProcess == NULL ||
+            (shadow->LeafSummaryValid && (shadow->LeafFrameBloom & range_bloom) == 0u))
+            continue;
+        for (seen = 0u; seen < asked_count; seen++) {
+            if (asked[seen] == shadow->OwnerProcess)
+                break;
+        }
+        if (seen < asked_count) {
+            owner_busy = busy[seen];
+        } else {
+            owner_busy = AgxwPagingWalkedBusyLocked(Adapter, shadow->OwnerProcess, FALSE);
+            if (asked_count < RTL_NUMBER_OF(asked)) {
+                asked[asked_count] = shadow->OwnerProcess;
+                busy[asked_count++] = owner_busy;
+            }
+        }
+        if (!owner_busy)
+            continue;
+        entries = (const volatile LONG64 *)shadow->HardwareCpuAddress;
+        for (entry = 0u; entry < (ULONG)(AGXW_PAGE_SIZE / sizeof(uint64_t)); entry++) {
+            uint64_t value = (uint64_t)entries[entry];
+
+            if ((value & NTASI_AGX_UAT_PTE_VALID) != 0u &&
+                AgxwFramesContain(frames, frame_count, AgxwUatEntryFrame(value)))
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static NTSTATUS AgxwUnmapApertureSegment(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
     BOOLEAN OwnerForced)
@@ -3878,6 +3970,14 @@ static NTSTATUS AgxwUnmapApertureSegment(
                                       Args->UnmapApertureSegment.hAllocation, mapping);
         }
     }
+    /* Boot 2 (M3, case B): every allocation, not only standard primaries:
+     * a walked process whose twin names the range's pages and has work in
+     * flight makes the unmap wait (AgxwApertureRequestOneLocked), and past
+     * the bound the confirmed GPU off forces it. */
+    if (!OwnerForced && AgxwRangeWalkedInflightLocked(Adapter, offset, pages))
+        return AgxwApertureRefuse(Adapter, AGXW_APERTURE_DETAIL_UNMAP_WALKED_BUSY,
+                                  STATUS_DEVICE_BUSY, offset, pages,
+                                  Args->UnmapApertureSegment.hAllocation, NULL);
     if (plan.live != 0u) {
         status = AgxwPageTableShadowUnmapPreflightLocked(
             Adapter, offset, pages, &table_transaction);
@@ -3935,6 +4035,74 @@ static NTSTATUS AgxwUnmapApertureSegment(
 C_ASSERT(AGXW_PAGING_OWNER_WAIT_MS ==
          AGXW_G17_COMPUTE_INSTALL_BUDGET_MS +
              AGXW_G17_COMPUTE_DISPATCH_BUDGET_MS);
+
+/* Boot 2 (M3, case B): the longest walked wait, in ms. DeviceLock held. */
+static VOID AgxwPagingWalkedWaitNoteLocked(PAGXW_ADAPTER Adapter, ULONGLONG Start)
+{
+    ULONGLONG now = KeQueryInterruptTime();
+    LONG ms = now > Start ? (LONG)((now - Start) / 10000u) : 0;
+
+    if (ms <= 0)
+        ms = 1;
+    if (ms > InterlockedCompareExchange(&Adapter->PagingWalkedWaitLongestMs, 0, 0))
+        (VOID)InterlockedExchange(&Adapter->PagingWalkedWaitLongestMs, ms);
+}
+
+/* Boot 2 (M3, case B; the coordinator's ruling): DeviceLock held on entry
+ * and on return (*LockHeld says so). Before an UPDATE or COPY that may
+ * remove or replace a valid entry of Process's tables (COPY: AnyProcess),
+ * wait at PASSIVE outside DeviceLock in 10 ms polls while a walked process
+ * has work in flight. The check is made under DeviceLock immediately before
+ * the return, so the change follows it with the lock held (a submit runs
+ * under DeviceLock too). Past the bound (the firmware's job timeout, 11 s)
+ * the GPU is taken off, confirmed, and the change goes on; an off not
+ * confirmed fails the request (detail 197, the one stop). Counted: waits,
+ * the longest, the offs. */
+static NTSTATUS AgxwPagingWalkedIdleWaitLocked(
+    PAGXW_ADAPTER Adapter, HANDLE Process, BOOLEAN AnyProcess, UINT Operation, BOOLEAN *LockHeld)
+{
+    ULONGLONG start = 0u;
+    ULONGLONG deadline = 0u;
+    BOOLEAN waited = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    for (;;) {
+        ULONGLONG now;
+        LARGE_INTEGER interval;
+
+        if (!AgxwPagingWalkedBusyLocked(Adapter, Process, AnyProcess))
+            break;
+        now = KeQueryInterruptTime();
+        if (!waited) {
+            waited = TRUE;
+            start = now;
+            deadline = now + (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
+            (VOID)InterlockedIncrement(&Adapter->PagingWalkedWaits);
+        }
+        if (now >= deadline) {
+            status = AgxwPagingGpuOffLocked(Adapter, Operation);
+            if (NT_SUCCESS(status))
+                (VOID)InterlockedIncrement(&Adapter->PagingWalkedWaitOffs);
+            break;
+        }
+        interval.QuadPart = -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
+        AgxwPagingUnlock(Adapter);
+        *LockHeld = FALSE;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        AgxwPagingLock(Adapter);
+        *LockHeld = TRUE;
+        if (!AgxwPagingAdapterReady(Adapter)) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
+    }
+    if (waited) {
+        AgxwPagingWalkedWaitNoteLocked(Adapter, start);
+        (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
+    }
+    return status;
+}
+
 
 static NTSTATUS AgxwApertureOperationLocked(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args,
@@ -3995,7 +4163,8 @@ static BOOLEAN AgxwApertureOwnerBusyLocked(
     return Status == STATUS_DEVICE_BUSY &&
                    (detail == (LONG)AGXW_APERTURE_DETAIL_MAP_BUSY ||
                     detail == (LONG)AGXW_APERTURE_DETAIL_MAP_LIVE_BUSY ||
-                    detail == (LONG)AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY)
+                    detail == (LONG)AGXW_APERTURE_DETAIL_UNMAP_LIVE_BUSY ||
+                    detail == (LONG)AGXW_APERTURE_DETAIL_UNMAP_WALKED_BUSY)
                ? TRUE
                : FALSE;
 }
@@ -4155,9 +4324,11 @@ static NTSTATUS AgxwApertureRequestOneLocked(
 {
     BOOLEAN owner_forced = FALSE;
     BOOLEAN display_revoked = FALSE;
+    BOOLEAN walked_wait = FALSE;
     ULONG cpu_user_polls = 0u;
     ULONGLONG owner_deadline = 0u;
     ULONGLONG display_deadline = 0u;
+    ULONGLONG walked_start = 0u;
     NTSTATUS status = AgxwApertureOperationLocked(Adapter, Args, FALSE);
 
     for (;;) {
@@ -4193,6 +4364,14 @@ static NTSTATUS AgxwApertureRequestOneLocked(
                     now + (ULONGLONG)AGXW_PAGING_OWNER_WAIT_MS * 10000u;
                 (VOID)InterlockedIncrement(&Adapter->PagingOwnerWaits);
             }
+            /* Boot 2 (M3, case B): a walked process's work in flight. */
+            if (!walked_wait &&
+                InterlockedCompareExchange(&Adapter->PagingFailureDetail, 0, 0) ==
+                    (LONG)AGXW_APERTURE_DETAIL_UNMAP_WALKED_BUSY) {
+                walked_wait = TRUE;
+                walked_start = now;
+                (VOID)InterlockedIncrement(&Adapter->PagingWalkedWaits);
+            }
             if (now >= owner_deadline) {
                 /* The owner did not clear (a quarantined primary keeps its
                  * references for the boot). Only the GPU as user may be
@@ -4210,6 +4389,8 @@ static NTSTATUS AgxwApertureRequestOneLocked(
                         status = AgxwPagingGpuOffLocked(Adapter, (UINT)Args->Operation);
                         if (!NT_SUCCESS(status))
                             break;
+                        if (walked_wait)
+                            (VOID)InterlockedIncrement(&Adapter->PagingWalkedWaitOffs);
                     } else {
                         (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
                     }
@@ -4257,6 +4438,10 @@ static NTSTATUS AgxwApertureRequestOneLocked(
      * display's to take again either way. */
     if (display_revoked)
         AgxwDisplayEndApertureRevokeLocked(Adapter);
+    if (walked_wait && *LockHeld) {
+        AgxwPagingWalkedWaitNoteLocked(Adapter, walked_start);
+        (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
+    }
     return status;
 }
 
@@ -8550,6 +8735,15 @@ NTSTATUS AgxwBuildPagingBuffer(
             adapter, pBuildPagingBuffer, &paging_lock_held);
         break;
     case DXGK_OPERATION_UPDATE_PAGE_TABLE:
+        /* Boot 2 (M3, case B): nothing of a walked process's tables changes
+         * while its work is in flight. */
+        status = AgxwPagingWalkedIdleWaitLocked(
+            adapter, pBuildPagingBuffer->UpdatePageTable.hProcess, FALSE,
+            (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, &paging_lock_held);
+        if (!NT_SUCCESS(status)) {
+            AgxwCaptureUpdate(adapter, &pBuildPagingBuffer->UpdatePageTable, TRUE);
+            break;
+        }
         status = AgxwUpdatePageTable(
             adapter, &pBuildPagingBuffer->UpdatePageTable);
         if (status == STATUS_DEVICE_BUSY &&
@@ -8571,6 +8765,11 @@ NTSTATUS AgxwBuildPagingBuffer(
                 paging_lock_held = TRUE;
                 if (!AgxwPagingAdapterReady(adapter)) {
                     status = STATUS_DEVICE_NOT_READY;
+                } else if (!NT_SUCCESS(status = AgxwPagingWalkedIdleWaitLocked(
+                               adapter, pBuildPagingBuffer->UpdatePageTable.hProcess, FALSE,
+                               (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, &paging_lock_held))) {
+                    /* Boot 2 (M3): the lock was released; the walked check
+                     * again, and an off not confirmed stands. */
                 } else {
                     status = AgxwUpdatePageTable(
                         adapter,
@@ -8604,8 +8803,22 @@ NTSTATUS AgxwBuildPagingBuffer(
              * invalidation, a process mark and SUCCESS. The shadow-writer
              * retry above (DEVICE_BUSY) is never dropped. */
             if (!paging_lock_held && !shadow_gate_acquired) {
+                NTSTATUS walked;
+
                 AgxwPagingLock(adapter);
                 paging_lock_held = TRUE;
+                /* Boot 2 (M3): the drop changes entries; the walked check
+                 * after the lock was released. */
+                walked = AgxwPagingAdapterReady(adapter)
+                             ? AgxwPagingWalkedIdleWaitLocked(
+                                   adapter, pBuildPagingBuffer->UpdatePageTable.hProcess, FALSE,
+                                   (UINT)DXGK_OPERATION_UPDATE_PAGE_TABLE, &paging_lock_held)
+                             : STATUS_SUCCESS;
+                if (!NT_SUCCESS(walked)) {
+                    AgxwCaptureUpdate(adapter, &pBuildPagingBuffer->UpdatePageTable, TRUE);
+                    status = walked;
+                    break;
+                }
             }
             if (paging_lock_held && AgxwPagingAdapterReady(adapter))
                 status = AgxwUpdatePageTableDropLocked(
@@ -8718,6 +8931,12 @@ NTSTATUS AgxwBuildPagingBuffer(
         break;
     }
     case DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES:
+        /* Boot 2 (M3, case B): COPY's destination owners are known only per
+         * range, so it waits while any walked process has work in flight. */
+        status = AgxwPagingWalkedIdleWaitLocked(
+            adapter, NULL, TRUE, (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, &paging_lock_held);
+        if (!NT_SUCCESS(status))
+            break;
         /* Part 4: defensively (AgxwCopyPageTableEntriesLocked). */
         status = AgxwCopyPageTableEntriesLocked(
             adapter,

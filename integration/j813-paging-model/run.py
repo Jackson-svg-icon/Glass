@@ -79,6 +79,9 @@ OPTIONAL_FUNCTIONS = ['AgxwShadowIsRootOfLocked', 'AgxwBindEmptyRootTwinLocked',
                       'AgxwLeafTwinAuthorityLocked',
                       # Boot 2, M3: the end of a change.
                       'AgxwPagingChangeEndLocked',
+                      # Boot 2, M3 case B: the walked waits.
+                      'AgxwPagingWalkedBusyLocked', 'AgxwRangeWalkedInflightLocked', 'AgxwPagingWalkedWaitNoteLocked',
+                      'AgxwPagingWalkedIdleWaitLocked',
                       # Part 3, step 3: the aperture VIRTUAL_TRANSFER and VIRTUAL_FILL.
                       'AgxwTwinRead64', 'AgxwVirtualPageFrameLocked', 'AgxwVirtualApertureLeftLocked',
                       'AgxwVirtualApertureOpLocked',

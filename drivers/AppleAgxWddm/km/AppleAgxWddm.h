@@ -5188,6 +5188,12 @@ VOID AgxwG17RenderNotePartialLeaf(PAGXW_ADAPTER Adapter, ULONG StartIndex, ULONG
 #define AGXW_G17_RESERVATION_UNAVAILABLE 3
 LONG AgxwG17RenderProcessReservationLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
 BOOLEAN AgxwG17RenderGuardedProcessLocked(PAGXW_ADAPTER Adapter, HANDLE Process);
+/* Boot 2 (M3), the paging side's block: the fence worker's two calls as its
+ * branch declares them (AppleAgxWddmG17Render.c at c7acf5b3, its own block
+ * after AgxwG17RenderBindsDroppedLocked); the same prototypes twice are one
+ * declaration in C. DeviceLock held, non-blocking. */
+BOOLEAN AgxwG17RenderProcessWalkedLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
+BOOLEAN AgxwG17RenderProcessInflightLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
 /* 0.19.17.0 never-fail paging, DeviceLock held (AppleAgxWddmProcess.c): mark
  * a dropped update on Process (returns its new count, 0 if unknown), and read
  * the mark back. */
