@@ -10977,19 +10977,21 @@ static int AgxwMemoryPagingVirtualRead64(
 
 static NTSTATUS AgxwMemoryPagingVirtualWalkRootLocked(
     PAGXW_ADAPTER Adapter, uint64_t RootPhysical, uint64_t VirtualAddress,
-    uint8_t RequiredPermissions, uint64_t *PhysicalAddress);
+    uint8_t RequiredPermissions, uint64_t *PhysicalAddress, int *WalkResult);
 
 static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
     PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t VirtualAddress,
     uint8_t RequiredPermissions,
     struct ntasi_agx_uat_walk_cache *WalkCache,
-    uint64_t *PhysicalAddress)
+    uint64_t *PhysicalAddress, int *WalkResult)
 {
     AGXW_PAGING_VIRTUAL_WALK_CONTEXT context;
     const struct ntasi_agx_resource_range *ttbs;
     uint64_t leaf = 0u;
     int result;
 
+    if (WalkResult != NULL)
+        *WalkResult = NTASI_AGX_UAT_ERR_ARGUMENT;
     if (PhysicalAddress != NULL)
         *PhysicalAddress = 0u;
     if (Adapter == NULL || VmId == 0u ||
@@ -11007,7 +11009,7 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
             return STATUS_INVALID_DEVICE_STATE;
         return AgxwMemoryPagingVirtualWalkRootLocked(
             Adapter, root, VirtualAddress, RequiredPermissions,
-            PhysicalAddress);
+            PhysicalAddress, WalkResult);
     }
     ttbs = &Adapter->ResourceInventory.ranges[
         NTASI_AGX_RESOURCE_TTBS];
@@ -11021,6 +11023,8 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
         AgxwMemoryPagingVirtualRead64, &context,
         ttbs->start, VmId, VirtualAddress, WalkCache,
         PhysicalAddress, &leaf);
+    if (WalkResult != NULL)
+        *WalkResult = result;
     if (result != NTASI_AGX_UAT_OK || *PhysicalAddress == 0u ||
         *PhysicalAddress >= AGXW_PHYSICAL_ADDRESS_LIMIT)
         return STATUS_INVALID_ADDRESS;
@@ -11038,12 +11042,14 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkLocked(
  * widens the address authority without widening what memory can be read. */
 static NTSTATUS AgxwMemoryPagingVirtualWalkRootLocked(
     PAGXW_ADAPTER Adapter, uint64_t RootPhysical, uint64_t VirtualAddress,
-    uint8_t RequiredPermissions, uint64_t *PhysicalAddress)
+    uint8_t RequiredPermissions, uint64_t *PhysicalAddress, int *WalkResult)
 {
     AGXW_PAGING_VIRTUAL_WALK_CONTEXT context;
     uint64_t leaf = 0u;
     int result;
 
+    if (WalkResult != NULL)
+        *WalkResult = NTASI_AGX_UAT_ERR_ARGUMENT;
     if (PhysicalAddress != NULL)
         *PhysicalAddress = 0u;
     if (Adapter == NULL || RootPhysical == 0u || VirtualAddress == 0u ||
@@ -11055,6 +11061,8 @@ static NTSTATUS AgxwMemoryPagingVirtualWalkRootLocked(
         &AgxwHardwareProfile(Adapter)->uat,
         AgxwMemoryPagingVirtualRead64, &context,
         RootPhysical, VirtualAddress, PhysicalAddress, &leaf);
+    if (WalkResult != NULL)
+        *WalkResult = result;
     if (result != NTASI_AGX_UAT_OK || *PhysicalAddress == 0u ||
         *PhysicalAddress >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
         *PhysicalAddress = 0u;
@@ -11285,6 +11293,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     uint32_t fail_site = 0u;
     uint32_t fail_range = 0u;
     uint64_t fail_detail = 0u;
+    int walk_result = NTASI_AGX_UAT_ERR_ARGUMENT;
     if (Set == NULL) return STATUS_INVALID_PARAMETER;
     *Set = NULL;
     if (Adapter == NULL || Private == NULL ||
@@ -11345,7 +11354,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
 #else
                 NULL,
 #endif
-                &physical);
+                &physical, &walk_result);
             if (!NT_SUCCESS(status)) {
                 fail_site = 5u; fail_range = i; fail_detail = va; goto Fail;
             }
@@ -11415,11 +11424,18 @@ Fail:
                                  ((fail_range & 0x7fffu) << 8) | (VmId & 0xffu),
                              fail_detail);
         if (fail_site == 5u && fail_range < count) {
+            LARGE_INTEGER failure_time;
+            KeQuerySystemTime(&failure_time);
             AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
                                  (LONG)ranges[fail_range].length,
                                  (0x55u << 24) | ((read_count & 0xffu) << 16) |
                                      ((count & 0xffu) << 8) | (VmId & 0xffu),
                                  ranges[fail_range].gpu_va);
+            /* The UMD timestamps resource destruction in guest UTC. Keep the
+             * walker's precise result and matching FILETIME on the same event. */
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                 (LONG)walk_result, (0x56u << 24) | (VmId & 0xffu),
+                                 (ULONGLONG)failure_time.QuadPart);
         }
     }
     AgxwPrimaryWritesCancelLocked(Adapter, Set);
@@ -11451,7 +11467,7 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
 #else
                 NULL,
 #endif
-                &physical);
+                &physical, NULL);
             if (!NT_SUCCESS(status)) {
                 AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
                                      status, (0x11u << 24) | ((i & 0xffffu) << 8) | (Set->VmId & 0xffu),
@@ -11841,7 +11857,7 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
     if (!rootless) {
         status = AgxwMemoryPagingVirtualWalkLocked(
             Adapter, VmId, VirtualAddress, RequiredPermissions,
-            WalkCache, &physical);
+            WalkCache, &physical, NULL);
         if (!NT_SUCCESS(status))
             return AgxwPagingSideRefuse(
                 Adapter, Local, AGXW_PAGING_SIDE_STEP_WALK, status);
@@ -11864,7 +11880,7 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
                 Adapter, ProcessHandle, &root_physical)) {
             status = AgxwMemoryPagingVirtualWalkRootLocked(
                 Adapter, root_physical, VirtualAddress,
-                RequiredPermissions, &physical);
+                RequiredPermissions, &physical, NULL);
             if (NT_SUCCESS(status)) {
                 if ((physical &
                      (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
@@ -12540,7 +12556,7 @@ NTSTATUS AgxwMemoryPagingFillVirtualLocked(
         if (has_root) {
             status = AgxwMemoryPagingVirtualWalkRootLocked(
                 Adapter, root_physical, page_va, NTASI_AGX_UAT_PERM_W,
-                &walked_physical);
+                &walked_physical, NULL);
             if (NT_SUCCESS(status)) {
                 if ((walked_physical & (AGXW_DIRECT_BINDING_PAGE_SIZE - 1u)) != 0u)
                     return STATUS_INVALID_ADDRESS;
@@ -15537,7 +15553,7 @@ NTSTATUS AgxwMemoryResolveLocalVirtualBase(
     if (!NT_SUCCESS(status) &&
         AgxwProcessPagingRootLocked(Adapter, ProcessHandle, &root_physical)) {
         status = AgxwMemoryPagingVirtualWalkRootLocked(
-            Adapter, root_physical, page_va, NTASI_AGX_UAT_PERM_R, &physical);
+            Adapter, root_physical, page_va, NTASI_AGX_UAT_PERM_R, &physical, NULL);
     }
     if (NT_SUCCESS(status)) {
         if (agxw_backing_pool_local_transfer_physical(
