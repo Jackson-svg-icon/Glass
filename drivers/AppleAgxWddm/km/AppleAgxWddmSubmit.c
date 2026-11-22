@@ -8345,6 +8345,22 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     }
     status = AgxwSubmitArgumentsValidate(adapter, pSubmitCommand);
     if (!NT_SUCCESS(status)) {
+        if (AgxwUsesG17Backend(adapter) && pSubmitCommand != NULL) {
+            AgxwG17RenderJournal(
+                adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT, status,
+                ((ULONG)pSubmitCommand->Flags.Value & 0xffffu) |
+                    ((ULONG)(pSubmitCommand->NodeOrdinal & 0xffu) << 16) |
+                    ((pSubmitCommand->pDmaBufferPrivateData != NULL ? 1u : 0u) << 24) |
+                    ((pSubmitCommand->hContext != NULL ? 1u : 0u) << 25),
+                ((ULONGLONG)pSubmitCommand->SubmissionFenceId << 32) |
+                    ((ULONGLONG)(pSubmitCommand->DmaBufferSize > 0xffffu
+                                     ? 0xffffu
+                                     : pSubmitCommand->DmaBufferSize)
+                     << 16) |
+                    (ULONGLONG)(pSubmitCommand->DmaBufferUmdPrivateDataSize > 0xffffu
+                                    ? 0xffffu
+                                    : pSubmitCommand->DmaBufferUmdPrivateDataSize));
+        }
         AgxwSubmitDiagDdiFinish(
             adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 3, status);
         return STATUS_INVALID_PARAMETER;

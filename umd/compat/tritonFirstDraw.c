@@ -315,6 +315,20 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
     for (DWORD i = 0; i < n; ++i)
         if (text[i] < ' ' || text[i] > '~')
             text[i] = '?';
+    /* The latch is per dwm.exe process (one dwm.exe per boot, every device for
+     * its life). If Windows unloads and reloads this DLL inside the same
+     * dwm.exe PID after a device teardown, keep the latch for its owner PID. */
+    {
+        char own[32];
+        int own_n = _snprintf_s(own, sizeof(own), _TRUNCATE,
+                                "pid %lu ", GetCurrentProcessId());
+        if (own_n > 0 && n >= (DWORD)own_n &&
+            strncmp(text, own, (size_t)own_n) == 0) {
+            g_fd_latch_won = TRUE;
+            tritonFdLog("gate: latch retained by owner %s", text);
+            return TRUE;
+        }
+    }
     FD_LATCH_WHY("gate: refuse, latch held by %s", n != 0u ? text : "pid ? since ?");
     return TRUE;
 }

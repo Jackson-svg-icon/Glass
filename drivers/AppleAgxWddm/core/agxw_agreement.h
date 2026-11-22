@@ -37,11 +37,11 @@
  * (agxw_contract.c defines it, kept by `used`), which the build checks.
  * ------------------------------------------------------------------------- */
 #define AGXW_PACKAGE_VERSION_MAJOR 0
-#define AGXW_PACKAGE_VERSION_MINOR 32
+#define AGXW_PACKAGE_VERSION_MINOR 33
 #define AGXW_PACKAGE_VERSION_BUILD 0
 #define AGXW_PACKAGE_VERSION_REVISION 0
-#define AGXW_PACKAGE_VERSION_STRING "0.32.0.0"
-#define AGXW_PACKAGE_VERSION_MARKER "AGXW-PACKAGE-VERSION 0.32.0.0 J813 one tree"
+#define AGXW_PACKAGE_VERSION_STRING "0.33.0.0"
+#define AGXW_PACKAGE_VERSION_MARKER "AGXW-PACKAGE-VERSION 0.33.0.0 J813 one tree"
 
 extern const char agxw_package_version_marker[];
 
