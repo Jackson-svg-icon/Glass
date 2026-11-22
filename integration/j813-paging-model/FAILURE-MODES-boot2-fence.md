@@ -134,3 +134,44 @@ site, the model checks these:
 - Lost == 1 only with the GPU off;
 - nothing touches a register after the off;
 - a stop that cannot be confirmed ends in the system stop, with no drop, report or Lost before it.
+
+## 14b, gate item T: the TDR reset returns before the GPU is off
+
+The path at 1a5809ad, on the lift (J813FirstDrawLift):
+1. dxgkrnl's DxgkDdiResetFromTimeout calls AgxwResetFromTimeout (AppleAgxWddm.c:4976).
+2. That calls AgxwG17RenderTimeout(FALSE), which sets TimeoutPending and returns STATUS_SUCCESS at
+   once, with no lock (G17Render.c, "No lock: this can run synchronously inside
+   DxgkCbNotifyInterrupt").
+3. The GPU is stopped only at the next service step (AgxwG17rTakeTimeoutLocked). That comes from the
+   2 ms poll, or from DestroyDevice's wait, and then the halt itself can take up to 2.5 s plus the
+   power bounds.
+
+Between the reset's return and the confirmed off, dxgkrnl treats every packet that was outstanding as
+finished with the GPU, so VidMm may move or free its memory while the hung job can still run.
+
+- **T1. Reset success over a running GPU (the bug).** At PASSIVE, the reset itself must consume the
+  TDR before it returns. It takes DeviceLock and runs AgxwG17rTakeTimeoutLocked: the boot fault, the
+  halt (the GPU off, confirmed), the drop and the loss. It returns success only with the GPU off.
+  Case t1.
+- **T2. The reset waits for DeviceLock.** Another thread may hold DeviceLock: the submit DDI's own
+  halt, DestroyDevice's 1 s wait (AgxwG17rWaitIdleLocked consumes a pending TDR first: F110), the
+  poll, or BuildPagingBuffer. Each is bounded, and none waits on dxgkrnl while holding it:
+  notifications are sent with DeviceLock released (G17Render.c AgxwG17rNotifyHeads,
+  Completion.c:2516). Once the lock is free, the reset finds the GPU off (G17GpuOff) or does the off
+  itself.
+- **T3. A reset nested above PASSIVE.** dxgkrnl may run the reset inside DxgkCbNotifyInterrupt,
+  which our code calls inside DxgkCbSynchronizeExecution, at DIRQL. There it can take no push lock
+  and wait for nothing. If the GPU is already off, it reports success at once, touching nothing. That
+  is every fault report since 1a5809ad: a FAULTED fence leaves only after the halt. Otherwise it is a
+  deliberate system stop: KeBugCheckEx(VIDEO_TDR_FAILURE, adapter, 'G17T', the IRQL, 0). Cases t2
+  (stop) and t3 (the guard: a fault reported, then a nested reset).
+- **T4. A firmware that never started.** Nothing can run, so the reset behaves as before. Case t4,
+  a guard.
+- **T5. A reset after a loss.** G17GpuOff is set, so the reset reports success at once and touches
+  no register. That is case t3.
+- **T6. The off cannot be confirmed during the reset.** The halt stops the system
+  (VIDEO_TDR_FAILURE, 'G17H') before anything is dropped. Case t5.
+- **T7. The restart after the reset.** It records, arms the poll and reports success. It touches no
+  register, and the poll then pops the dropped entries with no report. Checked in t1.
+- **T8. The lift off.** On the unified owner the reset records and reports success, as before:
+  there is no GPU work. Case t6, a guard.

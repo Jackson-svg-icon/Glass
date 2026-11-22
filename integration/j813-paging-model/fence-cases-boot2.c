@@ -784,6 +784,130 @@ static void l15_above_passive(void)
     lstop_end("S9 above PASSIVE");
 }
 
+/* ---- 14b, gate item T: the TDR reset (FAILURE-MODES-boot2-fence.md T1-T8).
+ * The reset is AgxwG17RenderTimeout(FALSE), what AgxwResetFromTimeout calls
+ * on the G17 adapter; the restart is AgxwG17RenderTimeout(TRUE). */
+#define TCHECK(cond, ...) do {                                                  \
+        printf("%s TDR %s: ", (cond) ? "PASS" : "FAIL", lcase);                 \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) lfails++;                                                  \
+    } while (0)
+
+/* T1, T7: a hung job (11 running, 12 queued); the reset at PASSIVE, no lock held. */
+static void t1_reset_stops_before_success(void)
+{
+    NTSTATUS reset = STATUS_PENDING, restart = STATUS_PENDING;
+    int safe_at_return = 0, lost_at_return = 0;
+
+    lbegin("t1_reset_stops_before_success");
+    lvm(1, 11, 12);
+    LRUN(reset = AgxwG17RenderTimeout(&lm.adapter, FALSE); safe_at_return = lost_safe() &&
+         lm.adapter.G17GpuOff != 0; lost_at_return = lst.Lost != 0);
+    TCHECK(!lm.bugchecked && reset == STATUS_SUCCESS && safe_at_return && lost_at_return,
+           "T1: the reset reports success only with the GPU confirmed off and the session lost (bugcheck %d, "
+           "status 0x%x, GPU off at return %d, Lost %d, CPU_CONTROL 0x%x 0x%x, GFX 0x%x GPX 0x%x)",
+           lm.bugchecked, (unsigned)reset, safe_at_return, lost_at_return, hw.control[AGXW_G17_WINDOW_GFX],
+           hw.control[AGXW_G17_WINDOW_GFX1], hw.gfx, hw.gpx);
+    TCHECK(lm.drops_unsafe == 0u && lm.lost_unsafe == 0u && lm.lock_errors == 0u &&
+               lm.adapter.DeviceLock.Held == 0,
+           "T1, T2: nothing dropped or marked lost before the off; DeviceLock taken once and released (%u, %u, "
+           "%u lock errors, held %d)", lm.drops_unsafe, lm.lost_unsafe, lm.lock_errors,
+           (int)lm.adapter.DeviceLock.Held);
+    LRUN(restart = AgxwG17RenderTimeout(&lm.adapter, TRUE); lpoll(2));
+    TCHECK(!lm.bugchecked && restart == STATUS_SUCCESS && hw.after_off == 0u && lst.Fences.count == 0u &&
+               lm.reports == 0u,
+           "T7: the restart reports success and touches nothing; the poll then pops both dropped fences with no "
+           "report (status 0x%x, accesses after the off %u, ring %u, reports %u)", (unsigned)restart,
+           hw.after_off, lst.Fences.count, lm.reports);
+}
+
+/* T3: the reset nested above PASSIVE with the GPU still on: it cannot wait. */
+static void t2_nested_reset_gpu_on(void)
+{
+    NTSTATUS reset = STATUS_PENDING;
+
+    lbegin("t2_nested_reset_gpu_on");
+    lvm(1, 11, 12);
+    LRUN(model_irql = MODEL_DIRQL; reset = AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    TCHECK(lm.bugchecked && lm.bug_code == VIDEO_TDR_FAILURE && lm.bug_p[1] == 0x47313754u &&
+               lm.bug_p[2] == MODEL_DIRQL,
+           "T3: a reset above PASSIVE over a GPU that may run is a deliberate system stop (VIDEO_TDR_FAILURE, P2 "
+           "'G17T', P3 the IRQL) (bugcheck %d, code 0x%x, P2 0x%llx, P3 %llu, status 0x%x)", lm.bugchecked,
+           lm.bug_code, (unsigned long long)lm.bug_p[1], (unsigned long long)lm.bug_p[2], (unsigned)reset);
+    TCHECK(lm.drops_at_bugcheck == 0u && lm.lost_at_bugcheck == 0 && lm.lock_errors == 0u &&
+               lm.adapter.DeviceLock.Held == 0,
+           "T3: nothing dropped or marked lost, and no lock taken above PASSIVE (%u drops, Lost %d, %u lock "
+           "errors, held %d)", lm.drops_at_bugcheck, (int)lm.lost_at_bugcheck, lm.lock_errors,
+           (int)lm.adapter.DeviceLock.Held);
+}
+
+/* T3, T5 (a guard): a fault reported after the halt, then a reset nested in it. */
+static void t3_nested_reset_after_fault(void)
+{
+    NTSTATUS reset = STATUS_PENDING;
+
+    lbegin("t3_nested_reset_after_fault");
+    lvm(1, 11, 12);
+    lm.service_result = AGXW_G17_JOB_ERR_STATE;
+    LRUN(lpoll(1); model_irql = MODEL_DIRQL; reset = AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    TCHECK(!lm.bugchecked && reset == STATUS_SUCCESS && lm.faults == 1u && lm.faults_unsafe == 0u &&
+               hw.after_off == 0u && lm.lock_errors == 0u,
+           "T3, T5: after a fault reported with the GPU off, a nested reset reports success at once and touches "
+           "nothing (bugcheck %d, status 0x%x, faults %u, %u before the off, accesses %u, lock errors %u)",
+           lm.bugchecked, (unsigned)reset, lm.faults, lm.faults_unsafe, hw.after_off, lm.lock_errors);
+}
+
+/* T4 (a guard): no firmware CPU ever started. */
+static void t4_reset_never_started(void)
+{
+    NTSTATUS reset = STATUS_PENDING;
+
+    lbegin("t4_reset_never_started");
+    lvm(1, 11, 12);
+    lm.platform.boot.running = 0u;
+    lm.platform.boot.trace.cpu_started_mask = 0u;
+    for (unsigned r = 0; r < AGXW_G17_ROLES; r++)
+        lm.platform.boot.roles[r].cpu_started = 0u;
+    LRUN(reset = AgxwG17RenderTimeout(&lm.adapter, FALSE); lpoll(1));
+    TCHECK(!lm.bugchecked && reset == STATUS_SUCCESS && lm.lock_errors == 0u,
+           "T4: with no firmware CPU ever started the reset needs no stop and is no system stop (bugcheck %d, "
+           "status 0x%x)", lm.bugchecked, (unsigned)reset);
+}
+
+/* T6: the off cannot be confirmed during the reset. */
+static void t5_reset_firmware_stuck(void)
+{
+    NTSTATUS reset = STATUS_PENDING;
+
+    lbegin("t5_reset_firmware_stuck");
+    lvm(1, 11, 12);
+    hw.fw_stuck = 1;
+    LRUN(reset = AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    TCHECK(lm.bugchecked && lm.bug_code == VIDEO_TDR_FAILURE && lm.bug_p[1] == 0x47313748u &&
+               lm.drops_at_bugcheck == 0u && lm.lost_at_bugcheck == 0,
+           "T6: the reset's unconfirmed off is a deliberate system stop before anything is dropped or marked "
+           "lost (bugcheck %d, code 0x%x, P2 0x%llx, %u drops, Lost %d, status 0x%x)", lm.bugchecked, lm.bug_code,
+           (unsigned long long)lm.bug_p[1], lm.drops_at_bugcheck, (int)lm.lost_at_bugcheck, (unsigned)reset);
+}
+
+/* T8 (a guard): the lift off: no GPU work, the reset as before. */
+static void t6_reset_lift_off(void)
+{
+    NTSTATUS reset = STATUS_PENDING;
+
+    lbegin("t6_reset_lift_off");
+    lm.adapter.J813FirstDrawLift = FALSE;
+    LRUN(reset = AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    TCHECK(!lm.bugchecked && reset == STATUS_SUCCESS && lst.TimeoutPending == 0 && lst.Lost == 0 &&
+               lm.adapter.G17GpuOff == 0 && lm.adapter.DeviceLock.Held == 0 && lm.lock_errors == 0u,
+           "T8: with the lift off the reset records and reports success, changing nothing (bugcheck %d, status "
+           "0x%x, pending %d, Lost %d, GpuOff %d)", lm.bugchecked, (unsigned)reset, (int)lst.TimeoutPending,
+           (int)lst.Lost, (int)lm.adapter.G17GpuOff);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -807,6 +931,12 @@ int main(void)
     l13_never_started();
     l14_halt_twice();
     l15_above_passive();
+    t1_reset_stops_before_success();
+    t2_nested_reset_gpu_on();
+    t3_nested_reset_after_fault();
+    t4_reset_never_started();
+    t5_reset_firmware_stuck();
+    t6_reset_lift_off();
     printf("LOST END failures=%u\n", lfails);
     return 0;
 }
