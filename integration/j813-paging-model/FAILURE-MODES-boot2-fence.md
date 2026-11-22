@@ -1,0 +1,136 @@
+# Failure modes: boot 2's fence and completion path (GPU work on)
+
+Boot 2 turns GPU work on for the off-screen test program only: one frame drawn, read back, exit 0.
+The coordinator's gate rule: with GPU work on, nothing may let the GPU or the driver touch memory that
+Windows has taken back. Every way the first job can fail must end as a safe stop: the GPU confirmed
+stopped, or a deliberate system stop.
+
+Items, in the executor's order: the lost-session exits (L), F1 (R), the refused-fence counts (C).
+F2 and F3 wait until after boot 2.
+
+Line numbers are at 118ba1ad unless a line says otherwise.
+
+## Item 4: the lost-session exits (L)
+
+A G17 session is "lost" when the driver gives up on it: `AgxwG17rLose` sets `St->Lost`, and
+`AgxwG17rDropOutstanding` marks every queued or running fence DROPPED, so it is never reported. Once
+Lost is set, every later submit is refused (G17Render.c:2219), and the service returns early
+(G17Render.c:2768). A TDR's reset then reports success without stopping anything: AgxwG17RenderTimeout
+sets TimeoutPending only while Lost is 0 (G17Render.c:2961). So after the reset, dxgkrnl treats every
+dropped fence's packet as finished with the GPU and gives its memory back.
+
+The loss sites at 118ba1ad:
+
+| Site | Where | What it does today |
+|---|---|---|
+| S1 | AgxwG17rOpenJob, 2075-2079 | an open that published, or faulted the job or the boot: Lose, Drop |
+| S2 | AgxwG17RenderSubmitLocked, 2371-2376 (AgxwG17rPublish sets lost at 2146-2149 and 2172-2177) | Lose, Drop |
+| S3 | AgxwG17rServiceSlotLocked, 2644-2656 | the job's service failed: its fence FAULTED, Drop, Lose |
+| S4 | AgxwG17rServiceSlotLocked, 2687-2696 | a queued generation could not be published: FAULTED, Drop, Lose |
+| S5 | AgxwG17rTakeTimeoutLocked, 2749-2759 | a TDR: boot_fault (stop requested), Drop, Lose |
+| S6 | AgxwG17rServiceLocked, 2783-2791 | an idle poll's fault: boot_fault, Drop, Lose |
+| S7 | AgxwG17rVmDestroy, 1251-1264 | work that did not go idle: FAULTED, Drop, then boot_fault, Lose |
+| S8 | AgxwG17rVmDestroy, 1289-1297 | no retained record left: the VM's fences dropped directly, Lose |
+| S9 | AgxwG17RenderPageTableChangedLocked, 2414-2425 | a hole under running work: FAULTED, Drop, Lose |
+| S10 | AgxwG17RenderNoteDroppedLocked, 2500-2508 | a dropped update under running work: FAULTED, Drop, Lose |
+
+Only S5, S6 and S7 call `agxw_g17_boot_fault`. That is `cpu_stop_all`, a write to each role's
+CPU_CONTROL with nothing read back (core/agxw_g17_boot.c:739, "Not a quiescence proof"). S5 and S6
+call it before the drop; S7 calls it after. None of the ten confirms anything.
+
+What "confirmed stopped" means here. This is the GPU off already used for class A users past their
+bound (Paging.c:6694-6741, AgxwG17SessionGpuOffLocked at G17.c:1494, core agxw_g17_boot_gpu_off):
+- The firmware stopped on both roles, confirmed by the retained stop's readback. On each role,
+  CPU_CONTROL (+0x44) must have bits 0x30 clear and CPU_STATUS (+0x48) & 0x23 must equal 0x22. It is
+  polled every 1 ms for up to 2.5 s on the counter (core/agxw_g17_boot.c:1882-1927).
+- Then GFX, then GPX, power-gated, each confirmed by PS_ACTUAL. Each is polled in 1 us stalls up to
+  its bound (core/agxw_g17_boot.c:1940-1962).
+- The adapter is then dead until reboot (G17GpuOff, p->dead). No register window is touched again.
+
+A stopped firmware alone does not prove the GPU idle, because work already kicked to the hardware can
+still run. A power-gated GFX and GPX does prove it.
+
+The failure modes:
+
+- **L1. A drop before the stop (the bug).** A site marks fences DROPPED while the firmware and the
+  GPU may still run their packets. The next reset reports success, and Windows reclaims memory the
+  GPU may still write. Cases l1-l10, one per site.
+- **L2. A fault reported before the stop.** A site sets a fence FAULTED. NotifyHeads then reports
+  it (DMA_PAGE_FAULTED), and dxgkrnl's TDR starts and its reset returns at once. The GPU must be off
+  before the fault can leave. Cases l3, l4, l7, l9 and l10: when the model's dxgkrnl receives the
+  fault, it checks that the GPU is off.
+- **L3. Lost visible before the stop.** A reset that reads Lost == 1 sets nothing and returns
+  success, so nobody stops the GPU afterwards. Lost must be set only after the GPU off is confirmed.
+  Every l case checks, at every drop and every report, that Lost == 1 implies the GPU is off.
+- **L4. A stop requested but not confirmed.** `cpu_stop_all` writes and reads nothing back. The
+  sites that call `agxw_g17_boot_fault` (S5, S6, S7) must still confirm the stop. Cases l5, l6, l7.
+- **L5. The firmware confirmed stopped while the hardware still runs.** A kicked job can outlive its
+  firmware. The power-gate confirmation is required, not only the CPU readback. Each l case checks
+  that GFX and GPX read OFF.
+- **L6. The stop cannot be confirmed.** The firmware never reads stopped, or a domain's PS_ACTUAL
+  never follows. Then nothing may be dropped or reported, and no Lost may be set: the system stops,
+  deliberately, with the step and the last values read. Cases l11 (firmware stuck) and l12 (GFX
+  stuck).
+- **L7. A boot the job core already faulted is taken as stopped.** A firmware crash or a job fault
+  inside agxw_g17_job_* calls agxw_g17_boot_fault itself (core/agxw_g17_job.c:1927), but that is a
+  request only. The off must still read the stop back; stop_confirm accepts a faulted session for
+  the off. Case l3b.
+- **L8. A session whose firmware never started.** Nothing can run, so nothing is stopped and the
+  system is not stopped either. Case l13.
+- **L9. The halt run twice.** Several sites can fire in one pass (S3, then S8 at a later destroy).
+  The second halt must not touch a register: the adapter is dead. Case l14.
+- **L10. A halt above PASSIVE.** AgxwG17SessionGpuOffLocked refuses above PASSIVE. That must end in
+  the system stop, never in a silent drop. Case l15.
+- **L11. A drop that bypasses AgxwG17rDropOutstanding.** S8 calls `agxw_vm_g17_fence_drop(VmId)`
+  directly. It must halt first. Case l8.
+- **L12. A submit-time loss counted as a plain refusal.** At S1 and S2 the DDI then refuses the
+  fence (AgxwSubmitVirtualAnswer). If nothing older is in flight, the refused fence counts at once,
+  so QueryCurrentFence answers it while a half-published job may still run. The halt runs before the
+  submit returns. Cases l1 and l2 check that the GPU is off when AgxwG17RenderSubmitLocked returns.
+- **L13. The halt's wait inside DeviceLock.** Up to 2.5 s plus the power bounds, inside DeviceLock.
+  The poll, NotifyHeads and DestroyDevice wait behind it, and a reset can arrive meanwhile. A reset
+  must not return success before the GPU is off: that is the TDR path in 14b
+  (FAILURE-PATHS-FIRST-JOB.md), not this item.
+- **L14. Evidence lost.** The halt's outcome must reach the journal before any system stop:
+  SERVICE/LOST, with status SUCCESS or the failure and the step in the detail. The first failure's
+  record must survive: `fail()` keeps the first only, so the halt's own reason never overwrites the
+  job core's. Cases l3 and l11 check the journal line.
+- **L15. A GPU touched after the off.** After a loss nothing services a slot (Lost), polls the
+  firmware, publishes or invalidates. The model's register file traps every access after the off.
+  Every l case runs the poll once more after the loss.
+- **L16. A RETIRED fence still unreported at the loss.** RETIRED and FAULTED entries are kept by
+  the drop (core/agxw_vm.c:355-370) and reported later by NotifyHeads. Reporting a fence that really
+  retired is correct, but only once the GPU is off. NotifyHeads reads the ring under DeviceLock, and
+  the halt holds DeviceLock from the loss until the off, so it cannot see the new state before then.
+  Case l4 holds one RETIRED fence behind the loss.
+
+The halt is one function. Every site calls it through `AgxwG17rLose` and `AgxwG17rDropOutstanding`,
+and S8 calls it directly before its own drop. The halt:
+1. Returns if the adapter is already dead (G17GpuOff).
+2. Returns if the firmware never started (no CPU started), because nothing can run.
+3. Faults the boot if it is not faulted already (the first failure is kept).
+4. Runs AgxwG17SessionGpuOffLocked.
+5. If the off is confirmed, journals SERVICE/LOST with status SUCCESS. If not, it journals the failure
+   and stops the system with KeBugCheckEx(VIDEO_TDR_FAILURE, adapter, 'G17H', step, last).
+
+KeBugCheckEx is already imported (AppleAgxWddm.c:4357).
+
+### How the program checks it
+
+The program is a new one, `lost`. It is built by run.py from the REAL code of
+km/AppleAgxWddmG17Render.c (the ten sites, the loss helpers, the service, NotifyHeads and the reset)
+and of AgxwG17SessionGpuOffLocked (km/AppleAgxWddmG17.c), copied unchanged. It is linked with the real
+core/agxw_g17_boot.c (the stop, its readback and the power-off), core/agxw_vm.c (the fence ring) and
+their dependencies. The model, in fence-cases-boot2.c, stands in for:
+- the register file (both roles' CPU_CONTROL and CPU_STATUS, the GFX and GPX PS words, as in
+  gpu-off-cases.c);
+- the job core (scripted service, submit and open results);
+- dxgkrnl's DxgkCbNotifyInterrupt;
+- KeBugCheckEx (a longjmp back to the case).
+
+At every fence drop (the ring's own drop function, wrapped), every report, and every return from a
+site, the model checks these:
+- a drop or a report happens only with the GPU confirmed off;
+- Lost == 1 only with the GPU off;
+- nothing touches a register after the off;
+- a stop that cannot be confirmed ends in the system stop, with no drop, report or Lost before it.

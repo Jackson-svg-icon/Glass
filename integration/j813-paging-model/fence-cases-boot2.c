@@ -1,0 +1,811 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Boot 2's fence and completion path (FAILURE-MODES-boot2-fence.md).
+ *
+ * The eighth program, lost (item 4, the lost-session exits). run.py builds
+ * out/gen-lost.c: fence-shim.h, this file's MODEL part, the real types and
+ * constants of km/AppleAgxWddmG17Render.c, this file's STUBS part, the REAL
+ * code of every loss site, the loss helpers, the service, NotifyHeads and the
+ * reset (km/AppleAgxWddmG17Render.c) and AgxwG17SessionGpuOffLocked
+ * (km/AppleAgxWddmG17.c), copied unchanged, then this file's CASES part. It
+ * links the real core/agxw_g17_boot.c (the stop, its readback, the power-off)
+ * and core/agxw_vm.c (the fence ring).
+ *
+ * The model stands in for the register file (the two firmware roles'
+ * CPU_CONTROL and CPU_STATUS and the GFX and GPX power-state words, as
+ * gpu-off-cases.c has them), the job core (scripted results), dxgkrnl's
+ * DxgkCbNotifyInterrupt and KeBugCheckEx (a longjmp back to the case).
+ *
+ * Output: "PASS|FAIL LOST <case>: ...", "LOST END" last.
+ */
+
+/* ------------------------------------------------------------------------ */
+#if defined(BOOT2_LOST_MODEL)
+
+#include <setjmp.h>
+#include "agxw_vm.h"
+#include "agxw_g17_job.h"
+#include "agxw_g17_refusal.h"
+#include "kmd_uapi.h"
+
+/* The WDK names the copied code uses beyond fence-shim.h. */
+typedef struct { int Unused; } WORK_QUEUE_ITEM;
+typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
+typedef struct _AGXW_G17_POOL_COUNTERS {
+    ULONG Hits;
+    ULONG Live;
+    ULONG64 LiveUs;
+    LONG PrewarmStatus;
+} AGXW_G17_POOL_COUNTERS;
+typedef enum { KernelMode = 0 } KPROCESSOR_MODE;
+#define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
+#define POOL_FLAG_NON_PAGED 0x40ull
+#define KeMemoryBarrier() ((void)0)
+#define VIDEO_TDR_FAILURE 0x116u
+#define STATUS_TIMEOUT ((NTSTATUS)0x00000102L)
+
+/* The platform as AgxwG17SessionGpuOffLocked reads it (km/AppleAgxWddmG17.c). */
+struct agxw_g17_platform {
+    struct agxw_g17_boot boot;
+    volatile LONG dead;
+};
+
+KIRQL model_irql;
+
+/* The register file (gpu-off-cases.c's): time in microseconds, one tick a read. */
+#define LPMGR_GPX 0xe80000u
+#define LPMGR_GFX 0xe80110u
+#define LCPU_CONTROL 0x44u
+#define LCPU_STATUS 0x48u
+#define LCPU_RUN (1u << 4)
+static struct {
+    uint64_t now;
+    uint32_t control[3];
+    uint32_t gpx, gfx;
+    int fw_stuck, gfx_stuck, gpx_stuck;
+    unsigned after_off; /* accesses after the adapter was dead */
+} hw;
+
+/* The model's state. */
+#define LOST_JOURNAL 64
+static struct {
+    AGXW_ADAPTER adapter;
+    struct agxw_g17_platform platform;
+    PVOID render_slot;
+    volatile LONG *lost; /* the session's Lost (set by the case) */
+    ULONGLONG time;      /* KeQueryInterruptTime, 100 ns */
+    /* the job core's script */
+    int service_result, service_faults_boot, submit_result, submit_faults_job, open_result, open_published;
+    uint64_t service_tag;
+    unsigned intact_calls, intact_fail_on;
+    int poll_result;
+    /* what the case saw */
+    unsigned drops, drops_unsafe;     /* fences marked DROPPED; of them, while the GPU could run */
+    unsigned reports, faults, faults_unsafe, reports_lost_unsafe;
+    UINT fault_fence, completed_fences[8];
+    unsigned completed;
+    unsigned lost_unsafe;             /* Lost seen set while the GPU could run */
+    unsigned lock_errors;
+    int bugchecked;
+    ULONG bug_code;
+    ULONG_PTR bug_p[4];
+    unsigned drops_at_bugcheck, faults_at_bugcheck;
+    LONG lost_at_bugcheck;
+    jmp_buf jb;
+    struct { USHORT ddi, reason; LONG status; ULONG where; ULONGLONG detail; } journal[LOST_JOURNAL];
+    unsigned journal_count;
+} lm;
+
+static void lhw_trap(void)
+{
+    if (lm.adapter.G17GpuOff != 0)
+        hw.after_off++;
+}
+
+/* The GPU confirmed off: the adapter dead, both roles stopped, GFX and GPX
+ * reading OFF. Or the firmware never started: nothing can run. */
+static int lost_safe(void)
+{
+    if (lm.platform.boot.trace.cpu_started_mask == 0u)
+        return 1;
+    return lm.adapter.G17GpuOff != 0 && ((hw.gfx >> 4) & 0xfu) == 0u && ((hw.gpx >> 4) & 0xfu) == 0u &&
+           (hw.control[AGXW_G17_WINDOW_GFX] & LCPU_RUN) == 0u &&
+           (hw.control[AGXW_G17_WINDOW_GFX1] & LCPU_RUN) == 0u;
+}
+
+static void lost_observe(void)
+{
+    if (lm.lost != NULL && *lm.lost != 0 && !lost_safe())
+        lm.lost_unsafe++;
+}
+
+/* Every fence drop of the copied code passes here (the macro below). */
+static uint32_t lost_fence_drop(struct agxw_vm_g17_fence_ring *ring, uint32_t slot)
+{
+    unsigned n = 0;
+
+    for (uint32_t i = 0; ring != NULL && i < ring->count; i++) {
+        const struct agxw_vm_g17_fence *f = &ring->entries[(ring->head + i) % AGXW_VM_G17_FENCES];
+        if ((slot == AGXW_VM_G17_ALL_SLOTS || f->slot == slot) &&
+            (f->state == AGXW_VM_G17_FENCE_QUEUED || f->state == AGXW_VM_G17_FENCE_PUBLISHED))
+            n++;
+    }
+    lm.drops += n;
+    if (n != 0u && !lost_safe())
+        lm.drops_unsafe += n;
+    lost_observe();
+    return (agxw_vm_g17_fence_drop)(ring, slot);
+}
+static int lost_boot_poll(struct agxw_g17_boot *b) { (void)b; lhw_trap(); return lm.poll_result; }
+static int lost_boot_redirect(struct agxw_g17_boot *b, uint32_t ctx, uint64_t t0, uint64_t t1)
+{ (void)b; (void)ctx; (void)t0; (void)t1; lhw_trap(); return 0; }
+#define agxw_vm_g17_fence_drop(r, s) lost_fence_drop((r), (s))
+#define agxw_g17_boot_poll(b) lost_boot_poll((b))
+#define agxw_g17_boot_redirect_context(b, c, t0, t1) lost_boot_redirect((b), (c), (t0), (t1))
+
+static uint32_t lr32(void *c, uint32_t window, uint32_t offset)
+{
+    (void)c;
+    lhw_trap();
+    if (window == AGXW_G17_WINDOW_SGX) {
+        uint32_t *w = offset == LPMGR_GPX ? &hw.gpx : offset == LPMGR_GFX ? &hw.gfx : NULL;
+        if (w == NULL) return 0u;
+        if (!((w == &hw.gfx && hw.gfx_stuck) || (w == &hw.gpx && hw.gpx_stuck)))
+            *w = (*w & ~0xf0u) | ((*w & 0xfu) << 4);
+        return *w;
+    }
+    if (window == AGXW_G17_WINDOW_GFX || window == AGXW_G17_WINDOW_GFX1) {
+        if (offset == LCPU_CONTROL) return hw.control[window];
+        if (offset == LCPU_STATUS)
+            return (hw.control[window] & 0x30u) == 0u && !hw.fw_stuck ? 0x22u : 0x21u;
+        return 1u << 17;
+    }
+    return 0u;
+}
+static void lw32(void *c, uint32_t window, uint32_t offset, uint32_t value)
+{
+    (void)c;
+    lhw_trap();
+    if (window == AGXW_G17_WINDOW_SGX) {
+        uint32_t *w = offset == LPMGR_GPX ? &hw.gpx : offset == LPMGR_GFX ? &hw.gfx : NULL;
+        if (w != NULL) *w = (*w & 0xf0u) | (value & ~0xf0u);
+        return;
+    }
+    if ((window == AGXW_G17_WINDOW_GFX || window == AGXW_G17_WINDOW_GFX1) && offset == LCPU_CONTROL)
+        hw.control[window] = value;
+}
+static uint64_t lr64(void *c, uint32_t w, uint32_t o) { (void)c; (void)w; (void)o; lhw_trap(); return 0u; }
+static void lw64(void *c, uint32_t w, uint32_t o, uint64_t v) { (void)c; (void)w; (void)o; (void)v; lhw_trap(); }
+static void lsleep_us(void *c, uint32_t us) { (void)c; hw.now += us; }
+static void lstall_us(void *c, uint32_t us) { (void)c; hw.now += us; }
+static uint64_t lcounter(void *c) { (void)c; return ++hw.now; }
+static void lbarrier(void *c) { (void)c; }
+static void ltlbi_all(void *c) { (void)c; lhw_trap(); }
+static int lalloc_dma(void *c, uint32_t role, uint8_t ep, uint64_t size, uint64_t *physical)
+{ (void)c; (void)role; (void)ep; (void)size; (void)physical; return -1; }
+
+/* The kernel. */
+LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *Frequency)
+{
+    LARGE_INTEGER v;
+    if (Frequency != NULL) Frequency->QuadPart = 10000000;
+    v.QuadPart = (LONGLONG)lm.time;
+    return v;
+}
+static ULONGLONG KeQueryInterruptTime(void) { return lm.time; }
+static NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode, BOOLEAN Alertable, LARGE_INTEGER *Interval)
+{
+    (void)Mode; (void)Alertable;
+    lm.time += Interval->QuadPart < 0 ? (ULONGLONG)-Interval->QuadPart : 1u;
+    return STATUS_SUCCESS;
+}
+static void KeEnterCriticalRegion(void) {}
+static void KeLeaveCriticalRegion(void) {}
+static void ExAcquirePushLockExclusive(EX_PUSH_LOCK *Lock)
+{
+    if (Lock->Held) lm.lock_errors++; /* would wait for itself */
+    Lock->Held = 1;
+}
+static void ExReleasePushLockExclusive(EX_PUSH_LOCK *Lock)
+{
+    if (!Lock->Held) lm.lock_errors++;
+    Lock->Held = 0;
+}
+static PVOID ExAllocatePool2(ULONG64 Flags, SIZE_T Bytes, ULONG Tag) { (void)Flags; (void)Tag; return calloc(1, Bytes); }
+static void ExFreePoolWithTag(PVOID P, ULONG Tag) { (void)Tag; free(P); }
+__attribute__((noreturn)) static void KeBugCheckEx(ULONG Code, ULONG_PTR P1, ULONG_PTR P2, ULONG_PTR P3,
+                                                   ULONG_PTR P4)
+{
+    lm.bugchecked = 1;
+    lm.bug_code = Code;
+    lm.bug_p[0] = P1; lm.bug_p[1] = P2; lm.bug_p[2] = P3; lm.bug_p[3] = P4;
+    lm.drops_at_bugcheck = lm.drops;
+    lm.faults_at_bugcheck = lm.faults;
+    lm.lost_at_bugcheck = lm.lost != NULL ? *lm.lost : 0;
+    longjmp(lm.jb, 1);
+}
+
+/* The driver's own functions the copied code calls (km/AppleAgxWddm.h). */
+BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter) { return Adapter == &lm.adapter; }
+BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter) { return Adapter == &lm.adapter; }
+PVOID *AgxwG17SessionRenderSlot(PAGXW_ADAPTER Adapter) { return Adapter == &lm.adapter ? &lm.render_slot : NULL; }
+static struct agxw_g17_platform *AgxwG17SessionPlatform(PAGXW_ADAPTER Adapter)
+{ return Adapter == &lm.adapter ? &lm.platform : NULL; }
+VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *Counters)
+{ (void)Adapter; memset(Counters, 0, sizeof(*Counters)); }
+NTSTATUS AgxwJ813NoProducerRefuse(PAGXW_ADAPTER Adapter, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
+                                  const struct agxw_submit_private *Private, uint32_t PrivateBytes,
+                                  UINT SubmissionFenceId)
+{ (void)Adapter; (void)Cmdbuf; (void)CmdbufSize; (void)Private; (void)PrivateBytes; (void)SubmissionFenceId;
+  return STATUS_SUCCESS; } /* the lift on: GPU work reaches the firmware */
+NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, const struct agxw_submit_private *P,
+                                        uint32_t Bytes, AGXW_PRIMARY_WRITE_SET **Set)
+{ (void)Adapter; (void)VmId; (void)P; (void)Bytes; *Set = NULL; return STATUS_SUCCESS; }
+NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN Check)
+{ (void)Adapter; (void)Set; (void)Check; return STATUS_SUCCESS; }
+VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set) { (void)Set; }
+NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set)
+{ (void)Adapter; (void)Set; return STATUS_SUCCESS; }
+VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set) { (void)Adapter; (void)Set; }
+VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set)
+{ (void)Adapter; (void)Set; }
+VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter) { (void)Adapter; }
+BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+BOOLEAN AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter) { (void)Adapter; return FALSE; }
+
+/* dxgkrnl's side of a report: a fault must leave only with the GPU off, and
+ * nothing may be reported once Lost is set while the GPU could still run. */
+NTSTATUS AgxwCompletionNotifySchedulerEx(PAGXW_ADAPTER Adapter, const struct agxw_completion_notification *N,
+                                         PBOOLEAN Subsumed)
+{
+    *Subsumed = FALSE;
+    if ((LONG)(N->submission_fence_id - (UINT)Adapter->LastCompletedFence) <= 0) {
+        *Subsumed = TRUE;
+        return STATUS_SUCCESS;
+    }
+    lm.reports++;
+    if (!N->succeeded) {
+        lm.faults++;
+        lm.fault_fence = N->submission_fence_id;
+        if (!lost_safe())
+            lm.faults_unsafe++;
+    } else if (lm.completed < 8u) {
+        lm.completed_fences[lm.completed++] = N->submission_fence_id;
+    }
+    if (lm.lost != NULL && *lm.lost != 0 && !lost_safe())
+        lm.reports_lost_unsafe++;
+    Adapter->LastCompletedFence = (LONG)N->submission_fence_id;
+    return STATUS_SUCCESS;
+}
+
+/* The job core (core/agxw_g17_job.h, agxw_g17_translate.h), scripted. */
+int agxw_g17_single_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier)
+{ return vdm_barrier == 0u && cdm_barrier == 0u ? 0 : -1; }
+int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot, const struct agxw_g17_job_ops *ops,
+                      const uint8_t *gfx, const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
+{
+    (void)boot; (void)ops; (void)gfx; (void)vm; (void)first; (void)bytes;
+    lhw_trap();
+    if (lm.open_published) job->published = 1u;
+    return lm.open_result;
+}
+int agxw_g17_job_open_compute(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
+                              const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                              const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
+{ return agxw_g17_job_open(job, boot, ops, gfx, vm, first, bytes); }
+int agxw_g17_job_prepare_graphics(struct agxw_g17_job *job, const void *p, size_t b)
+{ (void)p; (void)b; lhw_trap(); job->graphics_ready = 1u; return 0; }
+int agxw_g17_job_submit(struct agxw_g17_job *job, const void *c, size_t b, uint64_t tag,
+                        const struct agxw_g17_job_expect *expect)
+{
+    (void)c; (void)b; (void)tag; (void)expect;
+    lhw_trap();
+    if (lm.submit_result != 0 && lm.submit_faults_job) job->faulted = 1u;
+    if (lm.submit_result == 0) job->generation++;
+    return lm.submit_result;
+}
+int agxw_g17_job_submit_compute(struct agxw_g17_job *job, const void *p, size_t b, uint64_t tag)
+{ return agxw_g17_job_submit(job, p, b, tag, NULL); }
+int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag)
+{
+    (void)job;
+    lhw_trap();
+    *tag = lm.service_tag;
+    /* A firmware crash: the job core faults the boot itself (core/agxw_g17_job.c:1927). */
+    if (lm.service_result < 0 && lm.service_faults_boot)
+        agxw_g17_boot_fault(&lm.platform.boot, AGXW_G17_JOB_ERR_FIRMWARE, 0x4a4f42u);
+    return lm.service_result;
+}
+int agxw_g17_job_retirement_proven(struct agxw_g17_job *job) { (void)job; return 1; }
+int agxw_g17_job_check_compute(struct agxw_g17_job *job, const void *p, size_t b) { (void)job; (void)p; (void)b; return 0; }
+void agxw_g17_job_stall_progress(struct agxw_g17_job *job, int snap, struct agxw_g17_stall_progress *out)
+{ (void)job; (void)snap; memset(out, 0, sizeof(*out)); }
+
+#endif /* BOOT2_LOST_MODEL */
+
+/* ------------------------------------------------------------------------ */
+#if defined(BOOT2_LOST_STUBS)
+
+/* The session: one render state, its jobs and pending queues. */
+static AGXW_G17R_STATE lst;
+static struct agxw_g17_job ljobs[4];
+static AGXW_G17R_PENDING_SUBMIT lpending[4][AGXW_G17R_PENDING];
+
+/* G17Render.c's own helpers that the cases do not exercise: journal records
+ * kept for the checks, everything else does nothing. */
+static VOID AgxwG17rRecord(AGXW_G17R_STATE *St, USHORT Ddi, USHORT Reason, LONG Status, ULONG Where,
+                           ULONGLONG Detail)
+{
+    (void)St;
+    if (lm.journal_count < LOST_JOURNAL) {
+        lm.journal[lm.journal_count].ddi = Ddi;
+        lm.journal[lm.journal_count].reason = Reason;
+        lm.journal[lm.journal_count].status = Status;
+        lm.journal[lm.journal_count].where = Where;
+        lm.journal[lm.journal_count].detail = Detail;
+    }
+    lm.journal_count++;
+}
+static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
+{ St->PersistJob = Job; St->PersistResult = Result; }
+static VOID AgxwG17rNoteComputeRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
+                                       const struct ntasi_kmd_uapi_cmd_header *Header, const void *Payload,
+                                       uint32_t Bytes, UINT Fence, ULONG ContextId, uint32_t Step, int32_t Result,
+                                       int32_t Status) {}
+static VOID AgxwG17rNoteRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot, USHORT Ddi,
+                                uint32_t Site, const struct ntasi_kmd_uapi_cmd_header *Header, const void *Payload,
+                                uint32_t Bytes, UINT Fence, ULONG ContextId) {}
+static VOID AgxwG17rNoteTib(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot) {}
+static VOID AgxwG17rNoteNotify(AGXW_G17R_STATE *St, NTSTATUS Sync, BOOLEAN DpcCalled, BOOLEAN Dpc, BOOLEAN Fault) {}
+static VOID AgxwG17rRecordBinding(AGXW_G17R_STATE *St, USHORT Ddi, const AGXW_G17R_VM *Vm, ULONG Where) {}
+static VOID AgxwG17rRecordPool(AGXW_G17R_STATE *St, ULONG Where, const AGXW_G17_POOL_COUNTERS *Before) {}
+static BOOLEAN AgxwG17rScrubLocked(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, USHORT Ddi, ULONG Where)
+{ return TRUE; }
+static uint64_t AgxwG17rElapsedUs(LARGE_INTEGER Start, LARGE_INTEGER Frequency) { return 0u; }
+static uint32_t AgxwG17rCollectObjects(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job,
+                                       struct agxw_g17_vm_object *Out, uint32_t Capacity) { return 1u; }
+static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Where) { return STATUS_SUCCESS; }
+static NTSTATUS AgxwG17rRebindJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t VmId, PAGXW_CONTEXT Context)
+{ return STATUS_SUCCESS; }
+/* The driver-object check: scripted to fail on its intact_fail_on'th call. */
+static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot, USHORT Ddi,
+                                           uint32_t Flags)
+{ return lm.intact_fail_on == 0u || ++lm.intact_calls != lm.intact_fail_on; }
+
+#endif /* BOOT2_LOST_STUBS */
+
+/* ------------------------------------------------------------------------ */
+#if defined(BOOT2_LOST_CASES)
+
+static const char *lcase;
+static unsigned lfails;
+
+#define LCHECK(cond, ...) do {                                                  \
+        printf("%s LOST %s: ", (cond) ? "PASS" : "FAIL", lcase);                \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) lfails++;                                                  \
+    } while (0)
+
+#define LSLOT_CTX(v) (5u + (v))
+#define LPROCESS(v) ((HANDLE)(uintptr_t)(0x1000u + (v)))
+
+/* A running session: both firmware roles started, GFX and GPX on, nothing
+ * in flight, dxgkrnl told every fence up to 10. The lift on (boot 2). */
+static void lbegin(const char *name)
+{
+    struct agxw_g17_boot *b = &lm.platform.boot;
+
+    lcase = name;
+    memset(&hw, 0, sizeof(hw));
+    memset(&lm, 0, sizeof(lm));
+    memset(&lst, 0, sizeof(lst));
+    memset(ljobs, 0, sizeof(ljobs));
+    memset(lpending, 0, sizeof(lpending));
+    model_irql = PASSIVE_LEVEL;
+    hw.gpx = hw.gfx = 0xffu;
+    hw.control[AGXW_G17_WINDOW_GFX] = hw.control[AGXW_G17_WINDOW_GFX1] = LCPU_RUN;
+    b->ops.read32 = lr32;
+    b->ops.write32 = lw32;
+    b->ops.read64 = lr64;
+    b->ops.write64 = lw64;
+    b->ops.sleep_us = lsleep_us;
+    b->ops.stall_us = lstall_us;
+    b->ops.counter = lcounter;
+    b->ops.barrier = lbarrier;
+    b->ops.tlbi_all = ltlbi_all;
+    b->ops.alloc_dma = lalloc_dma;
+    b->ticks_per_us = 1u;
+    b->attempted = 1u;
+    b->running = 1u;
+    b->roles[AGXW_G17_ROLE_GFX].window = AGXW_G17_WINDOW_GFX;
+    b->roles[AGXW_G17_ROLE_GFX1].window = AGXW_G17_WINDOW_GFX1;
+    for (unsigned r = 0; r < AGXW_G17_ROLES; r++)
+        b->roles[r].cpu_started = 1u;
+    b->trace.cpu_started_mask = (1u << AGXW_G17_ROLES) - 1u;
+    lm.adapter.LastCompletedFence = 10;
+    lm.adapter.J813FirstDrawLift = TRUE;
+    lst.Magic = AGXW_G17R_MAGIC;
+    lst.Adapter = &lm.adapter;
+    lst.Boot = b;
+    lm.render_slot = &lst;
+    lm.lost = &lst.Lost;
+    lm.service_result = AGXW_G17_JOB_SERVICE_PENDING;
+    lm.time = 1000000000ull;
+}
+
+/* VM v (1..3) of process LPROCESS(v): its job open, generation `running` in
+ * flight (0: none), `queued` behind it (0: none). */
+static void lvm(ULONG v, UINT running, UINT queued)
+{
+    AGXW_G17R_VM *vm = &lst.Vm[v];
+
+    vm->Context = LSLOT_CTX(v);
+    vm->Assigned = TRUE;
+    vm->Published = TRUE;
+    vm->Process = LPROCESS(v);
+    vm->Job = &ljobs[v];
+    vm->Pending = lpending[v];
+    vm->Ordinal = 1u;
+    ljobs[v].graphics_ready = 1u;
+    lst.ContextsBusy |= UINT64_C(1) << vm->Context;
+    if (running != 0u) {
+        vm->Inflight = TRUE;
+        vm->InflightFence = running;
+        vm->Submits = 1u;
+        (void)agxw_vm_g17_fence_push(&lst.Fences, running, v, AGXW_VM_G17_FENCE_PUBLISHED);
+    }
+    if (queued != 0u) {
+        AGXW_G17R_PENDING_SUBMIT *p = &vm->Pending[(vm->PendingHead + vm->PendingCount) % AGXW_G17R_PENDING];
+        p->Fence = queued;
+        p->Bytes = 16u;
+        p->Header.cmd_type = NTASI_KMD_UAPI_CMD_RENDER;
+        p->Header.size = 16u;
+        p->ContextId = 0x100u + v;
+        vm->PendingCount++;
+        (void)agxw_vm_g17_fence_push(&lst.Fences, queued, v, AGXW_VM_G17_FENCE_QUEUED);
+    }
+    AgxwG17rSyncOutstanding(&lst);
+}
+
+/* VM v assigned and published, with no job yet: its first submit opens one. */
+static void lvm_empty(ULONG v)
+{
+    AGXW_G17R_VM *vm = &lst.Vm[v];
+
+    vm->Context = LSLOT_CTX(v);
+    vm->Assigned = TRUE;
+    vm->Published = TRUE;
+    vm->Process = LPROCESS(v);
+    lst.ContextsBusy |= UINT64_C(1) << vm->Context;
+}
+
+static NTSTATUS lsubmit(ULONG v, UINT fence)
+{
+    struct { struct ntasi_kmd_uapi_cmd_header h; uint8_t payload[16]; } cmd;
+    AGXW_CONTEXT context = {0x100u + v};
+    BOOLEAN arm = FALSE;
+    NTSTATUS status;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.h.cmd_type = NTASI_KMD_UAPI_CMD_RENDER;
+    cmd.h.size = sizeof(cmd.payload);
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    status = AgxwG17RenderSubmitLocked(&lm.adapter, &context, v, (const uint8_t *)&cmd, sizeof(cmd), NULL, 0u,
+                                       fence, &arm);
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    lost_observe();
+    return status;
+}
+
+/* The 2 ms poll, `passes` times (it takes DeviceLock itself). */
+static void lpoll(unsigned passes)
+{
+    while (passes-- != 0u) {
+        AgxwG17RenderService(&lm.adapter);
+        lost_observe();
+    }
+}
+
+static int ljournal_has(USHORT ddi, USHORT reason, int success)
+{
+    for (unsigned i = 0; i < lm.journal_count && i < LOST_JOURNAL; i++)
+        if (lm.journal[i].ddi == ddi && lm.journal[i].reason == reason &&
+            (success ? lm.journal[i].status == STATUS_SUCCESS : lm.journal[i].status != STATUS_SUCCESS))
+            return 1;
+    return 0;
+}
+
+/* The common verdict of a loss that must end with the GPU confirmed off. */
+static void lsafe_end(const char *site, unsigned want_drops, UINT want_fault)
+{
+    if (!lm.bugchecked)
+        lpoll(2); /* L15: the poll once more after the loss touches nothing */
+    LCHECK(!lm.bugchecked && lst.Lost != 0 && lost_safe() && lm.adapter.G17GpuOff != 0,
+           "%s: the session is lost with the GPU confirmed off: the firmware stopped on both roles (read back), "
+           "GFX and GPX power-gated (PS_ACTUAL), the adapter dead (bugcheck %d, Lost %d, GpuOff %d, "
+           "CPU_CONTROL 0x%x 0x%x, GFX 0x%x GPX 0x%x)", site, lm.bugchecked, (int)lst.Lost,
+           (int)lm.adapter.G17GpuOff, hw.control[AGXW_G17_WINDOW_GFX], hw.control[AGXW_G17_WINDOW_GFX1], hw.gfx,
+           hw.gpx);
+    LCHECK(lm.drops >= want_drops && lm.drops_unsafe == 0u,
+           "%s: no fence is dropped while the GPU may still run it (L1: %u dropped, %u of them before the off)",
+           site, lm.drops, lm.drops_unsafe);
+    LCHECK(lm.lost_unsafe == 0u && lm.reports_lost_unsafe == 0u,
+           "%s: Lost is never visible while the GPU may still run (L3: seen %u times, %u reports then)", site,
+           lm.lost_unsafe, lm.reports_lost_unsafe);
+    if (want_fault != 0u)
+        LCHECK(lm.faults == 1u && lm.fault_fence == want_fault && lm.faults_unsafe == 0u,
+               "%s: the faulted fence %u is reported once, only after the GPU is off (L2: %u faults, last %u, "
+               "%u before the off)", site, want_fault, lm.faults, lm.fault_fence, lm.faults_unsafe);
+    LCHECK(hw.after_off == 0u && lm.lock_errors == 0u,
+           "%s: nothing reaches a register after the off, and DeviceLock is never taken twice (L15, L13: %u "
+           "accesses, %u lock errors)", site, hw.after_off, lm.lock_errors);
+    LCHECK(ljournal_has(AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_LOST, 1),
+           "%s: the journal names the confirmed off (SERVICE / LOST, status 0) (L14)", site);
+}
+
+/* The common verdict of a loss whose stop cannot be confirmed: the system
+ * stops before anything is dropped, reported or marked lost. */
+static void lstop_end(const char *site)
+{
+    LCHECK(lm.bugchecked && lm.bug_code == VIDEO_TDR_FAILURE && lm.bug_p[0] == (ULONG_PTR)&lm.adapter &&
+               lm.bug_p[1] == 0x47313748u,
+           "%s: the unconfirmed stop ends in a deliberate system stop (KeBugCheckEx VIDEO_TDR_FAILURE, P1 the "
+           "adapter, P2 'G17H') (L6: bugcheck %d, code 0x%x, P2 0x%llx, step %llu, last 0x%llx)", site,
+           lm.bugchecked, lm.bug_code, (unsigned long long)lm.bug_p[1], (unsigned long long)lm.bug_p[2],
+           (unsigned long long)lm.bug_p[3]);
+    LCHECK(lm.drops_at_bugcheck == 0u && lm.faults_at_bugcheck == 0u && lm.lost_at_bugcheck == 0 &&
+               lm.drops_unsafe == 0u && lm.faults_unsafe == 0u,
+           "%s: before the system stop nothing is dropped, reported or marked lost (L6: %u drops, %u faults, "
+           "Lost %d; %u drops and %u faults with the GPU on)", site, lm.drops_at_bugcheck, lm.faults_at_bugcheck,
+           (int)lm.lost_at_bugcheck, lm.drops_unsafe, lm.faults_unsafe);
+    LCHECK(ljournal_has(AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_LOST, 0),
+           "%s: the journal names the unconfirmed off before the stop (SERVICE / LOST, the failure) (L14)", site);
+}
+
+#define LRUN(stmt) do { if (setjmp(lm.jb) == 0) { stmt; } } while (0)
+
+/* S1: an open that published, then failed (G17Render.c AgxwG17rOpenJob). */
+static void l1_open_lost(void)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    lbegin("l1_open_lost");
+    lvm(1, 11, 0);
+    lvm_empty(2);
+    lm.open_result = AGXW_G17_JOB_ERR_FIRMWARE;
+    lm.open_published = 1;
+    LRUN(status = lsubmit(2, 12));
+    LCHECK(!NT_SUCCESS(status) || lm.bugchecked, "S1: the submit that lost the session is refused (0x%x)",
+           (unsigned)status);
+    lsafe_end("S1 open", 1u, 0u);
+}
+
+/* S2: the publish lost the session after the census (G17Render.c:2146-2149). */
+static void l2_publish_census_lost(void)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    lbegin("l2_publish_census_lost");
+    lvm(1, 11, 0);
+    lvm_empty(2);
+    lm.intact_fail_on = 3u; /* the open's check, the publish's, then the census after the graphics prepare */
+    LRUN(status = lsubmit(2, 12));
+    LCHECK(!NT_SUCCESS(status) || lm.bugchecked, "S2: the submit that lost the session is refused (0x%x)",
+           (unsigned)status);
+    lsafe_end("S2 census", 1u, 0u);
+}
+
+/* S2: the job core faulted the job at its submit (G17Render.c:2172-2177). */
+static void l2b_publish_job_faulted(void)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    lbegin("l2b_publish_job_faulted");
+    lvm(1, 11, 0);
+    lvm(2, 0, 0);
+    lm.submit_result = AGXW_G17_JOB_ERR_FIRMWARE;
+    lm.submit_faults_job = 1;
+    LRUN(status = lsubmit(2, 12));
+    LCHECK(!NT_SUCCESS(status) || lm.bugchecked, "S2: the submit that lost the session is refused (0x%x)",
+           (unsigned)status);
+    lsafe_end("S2 job faulted", 1u, 0u);
+}
+
+/* S3: the job's service failed, the boot not faulted by the job core. */
+static void l3_service_fault(void)
+{
+    lbegin("l3_service_fault");
+    lvm(1, 11, 12);
+    lm.service_result = AGXW_G17_JOB_ERR_STATE;
+    LRUN(lpoll(1));
+    lsafe_end("S3 service", 1u, 11u);
+}
+
+/* S3, L7: a firmware crash, which the job core turned into agxw_g17_boot_fault. */
+static void l3b_firmware_crash(void)
+{
+    lbegin("l3b_firmware_crash");
+    lvm(1, 11, 12);
+    lm.service_result = AGXW_G17_JOB_ERR_FIRMWARE;
+    lm.service_faults_boot = 1;
+    LRUN(lpoll(1));
+    LCHECK(lm.platform.boot.trace.status == AGXW_G17_JOB_ERR_FIRMWARE,
+           "L14: the job core's first failure stays the boot's recorded one (%d)", lm.platform.boot.trace.status);
+    lsafe_end("S3 firmware crash", 1u, 11u);
+}
+
+/* S4, L16: 11 retired, then 12 could not be published (the job faulted). */
+static void l4_pending_publish_lost(void)
+{
+    lbegin("l4_pending_publish_lost");
+    lvm(1, 11, 12);
+    lvm(2, 13, 0);
+    lm.service_result = AGXW_G17_JOB_SERVICE_RETIRED;
+    lm.service_tag = 11u;
+    lm.submit_result = AGXW_G17_JOB_ERR_FIRMWARE;
+    lm.submit_faults_job = 1;
+    LRUN(lpoll(1));
+    LCHECK(lm.completed == 1u && lm.completed_fences[0] == 11u,
+           "S4: the fence that really retired (11) is still reported, as completed (%u reports, first %u)",
+           lm.completed, lm.completed_fences[0]);
+    lsafe_end("S4 pending publish", 1u, 12u);
+}
+
+/* S5: a TDR with work outstanding, consumed by the next poll. */
+static void l5_tdr(void)
+{
+    lbegin("l5_tdr");
+    lvm(1, 11, 12);
+    LRUN((void)AgxwG17RenderTimeout(&lm.adapter, FALSE); lpoll(1));
+    lsafe_end("S5 TDR", 2u, 0u);
+}
+
+/* S6: the idle poll found a fault with nothing in flight. */
+static void l6_idle_fault(void)
+{
+    lbegin("l6_idle_fault");
+    lst.IdleServiceMs = 1u;
+    lm.poll_result = -10;
+    LRUN(lpoll(1));
+    lsafe_end("S6 idle", 0u, 0u);
+}
+
+/* S7: DestroyDevice with work that never went idle. */
+static void l7_destroy_busy(void)
+{
+    lbegin("l7_destroy_busy");
+    lvm(1, 11, 12);
+    LRUN(ExAcquirePushLockExclusive(&lm.adapter.DeviceLock); (void)AgxwG17rVmDestroy(&lm.adapter, 1u, NULL);
+         ExReleasePushLockExclusive(&lm.adapter.DeviceLock); lost_observe());
+    lsafe_end("S7 destroy", 1u, 11u);
+}
+
+/* S8: the same, with no retained record left for the job. */
+static void l8_destroy_no_record(void)
+{
+    lbegin("l8_destroy_no_record");
+    lvm(1, 11, 12);
+    lst.NextRetained = AGXW_G17R_RETAINED;
+    LRUN(ExAcquirePushLockExclusive(&lm.adapter.DeviceLock); (void)AgxwG17rVmDestroy(&lm.adapter, 1u, NULL);
+         ExReleasePushLockExclusive(&lm.adapter.DeviceLock); lost_observe());
+    lsafe_end("S8 destroy, no record", 1u, 11u);
+}
+
+/* S9: VidMm changed a table under running work and the mappings stay wrong. */
+static void l9_page_table_changed(void)
+{
+    lbegin("l9_page_table_changed");
+    lvm(1, 11, 12);
+    lm.intact_fail_on = 1u;
+    LRUN(ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+         AgxwG17RenderPageTableChangedLocked(&lm.adapter, LPROCESS(1), 1u);
+         ExReleasePushLockExclusive(&lm.adapter.DeviceLock); lost_observe());
+    lsafe_end("S9 page table", 1u, 11u);
+}
+
+/* S10: a dropped level-0 update under running work. */
+static void l10_update_dropped(void)
+{
+    lbegin("l10_update_dropped");
+    lvm(1, 11, 12);
+    LRUN(ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+         AgxwG17RenderNoteDroppedLocked(&lm.adapter, LPROCESS(1), 1u << 22, STATUS_INVALID_PARAMETER, 0u, 1);
+         ExReleasePushLockExclusive(&lm.adapter.DeviceLock); lost_observe());
+    lsafe_end("S10 dropped update", 1u, 11u);
+}
+
+/* L6: the firmware never reads stopped. */
+static void l11_firmware_stuck(void)
+{
+    lbegin("l11_firmware_stuck");
+    lvm(1, 11, 12);
+    hw.fw_stuck = 1;
+    lm.service_result = AGXW_G17_JOB_ERR_STATE;
+    LRUN(lpoll(1));
+    lstop_end("S3, the firmware stuck");
+}
+
+/* L6: GFX never reads OFF. */
+static void l12_power_stuck(void)
+{
+    lbegin("l12_power_stuck");
+    lvm(1, 11, 12);
+    hw.gfx_stuck = 1;
+    LRUN(ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+         AgxwG17RenderNoteDroppedLocked(&lm.adapter, LPROCESS(1), 1u << 22, STATUS_INVALID_PARAMETER, 0u, 1);
+         ExReleasePushLockExclusive(&lm.adapter.DeviceLock); lost_observe());
+    lstop_end("S10, GFX stuck");
+}
+
+/* L8 (a guard): a session whose firmware never started has nothing to stop. */
+static void l13_never_started(void)
+{
+    lbegin("l13_never_started");
+    lvm(1, 11, 12);
+    lm.platform.boot.running = 0u;
+    lm.platform.boot.trace.cpu_started_mask = 0u;
+    for (unsigned r = 0; r < AGXW_G17_ROLES; r++)
+        lm.platform.boot.roles[r].cpu_started = 0u;
+    lm.intact_fail_on = 1u;
+    LRUN(ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+         AgxwG17RenderPageTableChangedLocked(&lm.adapter, LPROCESS(1), 1u);
+         ExReleasePushLockExclusive(&lm.adapter.DeviceLock); lost_observe());
+    LCHECK(!lm.bugchecked && lst.Lost != 0 && lm.drops == 1u,
+           "L8: with no firmware CPU ever started the loss needs no stop and is no system stop (bugcheck %d, "
+           "Lost %d, %u dropped)", lm.bugchecked, (int)lst.Lost, lm.drops);
+}
+
+/* L9: a second loss after the off (S3, then DestroyDevice) touches nothing. */
+static void l14_halt_twice(void)
+{
+    lbegin("l14_halt_twice");
+    lvm(1, 11, 12);
+    lm.service_result = AGXW_G17_JOB_ERR_STATE;
+    LRUN(lpoll(1); ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+         (void)AgxwG17rVmDestroy(&lm.adapter, 1u, NULL); ExReleasePushLockExclusive(&lm.adapter.DeviceLock));
+    lsafe_end("S3 then S7", 1u, 11u);
+}
+
+/* L10: a loss above PASSIVE cannot run the off: the system stops. */
+static void l15_above_passive(void)
+{
+    lbegin("l15_above_passive");
+    lvm(1, 11, 12);
+    lm.intact_fail_on = 1u;
+    LRUN(ExAcquirePushLockExclusive(&lm.adapter.DeviceLock); model_irql = DISPATCH_LEVEL;
+         AgxwG17RenderPageTableChangedLocked(&lm.adapter, LPROCESS(1), 1u); model_irql = PASSIVE_LEVEL;
+         ExReleasePushLockExclusive(&lm.adapter.DeviceLock));
+    model_irql = PASSIVE_LEVEL;
+    lstop_end("S9 above PASSIVE");
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+#ifdef HARNESS_LACKS_AgxwG17rHaltLocked
+    printf("LOST NOTE: this tree has no AgxwG17rHaltLocked\n");
+#endif
+    l1_open_lost();
+    l2_publish_census_lost();
+    l2b_publish_job_faulted();
+    l3_service_fault();
+    l3b_firmware_crash();
+    l4_pending_publish_lost();
+    l5_tdr();
+    l6_idle_fault();
+    l7_destroy_busy();
+    l8_destroy_no_record();
+    l9_page_table_changed();
+    l10_update_dropped();
+    l11_firmware_stuck();
+    l12_power_stuck();
+    l13_never_started();
+    l14_halt_twice();
+    l15_above_passive();
+    printf("LOST END failures=%u\n", lfails);
+    return 0;
+}
+
+#endif /* BOOT2_LOST_CASES */

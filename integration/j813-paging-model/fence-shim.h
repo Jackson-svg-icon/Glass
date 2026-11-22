@@ -244,6 +244,9 @@ typedef struct _DXGK_CONTEXTINFO { UINT DmaBufferPrivateDataSize; } DXGK_CONTEXT
 #define AGXW_REFUSED_FENCE_JOURNAL_FIRST 16u
 #endif
 
+/* Boot 2's lost program (FAILURE-MODES-boot2-fence.md item 4): DeviceLock's type. */
+typedef struct { volatile LONG Held; } EX_PUSH_LOCK;
+
 typedef struct _AGXW_ADAPTER AGXW_ADAPTER, *PAGXW_ADAPTER;
 typedef struct _AGXW_CONTEXT { UINT ContextId; } AGXW_CONTEXT, *PAGXW_CONTEXT;
 struct _AGXW_ADAPTER {
@@ -297,6 +300,9 @@ struct _AGXW_ADAPTER {
     volatile LONG64 RefusedFences[AGXW_REFUSED_FENCE_SLOTS];
     volatile LONG RefusedFenceSeen, RefusedFenceCovered, RefusedFenceRepeated, RefusedFenceOverflow,
         RefusedFenceLast, RefusedFenceLateSilenced;
+    /* Boot 2's lost program: the G17 backend's lock and the GPU off's dead state. */
+    EX_PUSH_LOCK DeviceLock;
+    volatile LONG G17GpuOff;
 };
 
 /* The driver's own declarations the copied code calls (km/AppleAgxWddm.h);
