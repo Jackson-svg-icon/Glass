@@ -287,6 +287,10 @@ typedef struct _AGXW_G17R_STATE {
      * (AgxwG17rChurnCount): CREATE_PROCESS's PENDING reservation entry and
      * its OK, CREATE_DEVICE's OK, DESTROY_DEVICE's OK. */
     volatile LONG ChurnCounts[4];
+    /* Boot 2, L8 (DeviceLock): a published job's trace was opened or scheduled
+     * in this session; the refused opens' traces kept from replacing it. */
+    BOOLEAN PublishedJobSeen;
+    volatile LONG PersistRefusedKept;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -623,6 +627,22 @@ BOOLEAN AgxwG17RenderQueryFailureWriteDue(PAGXW_ADAPTER Adapter, BOOLEAN FirstPa
 
 static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
 {
+    /* Boot 2, L8 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
+     * L8-1..L8-4): AgxwG17SessionPersistJob makes the job it is handed the
+     * one AgxwG17JobTrace is written from, from then on. A job never published
+     * (an open refused, BUSY once the boot's one job graph is taken) never
+     * replaces a published job's trace, scheduled, written or still to come:
+     * the diagnosis needs the accepted job's. The refusal itself stays in the
+     * journal (JOB_OPEN / JOB_OPEN_FAILED) and the refusal record. With no
+     * published job yet, the refused job's trace is the only evidence: kept. */
+    if (Job != NULL && !Job->published && St->PublishedJobSeen)
+    {
+        (VOID)InterlockedIncrement(&St->PersistRefusedKept);
+        (VOID)InterlockedExchange(&St->JournalDirty, 1);
+        return;
+    }
+    if (Job != NULL && Job->published)
+        St->PublishedJobSeen = TRUE;
     St->PersistJob = Job;
     St->PersistResult = Result;
     KeMemoryBarrier();
@@ -869,14 +889,14 @@ static VOID AgxwG17rWriteSetRootCounts(AGXW_G17R_STATE *St, HANDLE Key)
  *   refusals, reason 45); AgxwG17BindsDroppedRefused (reason 40). */
 static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 {
-    static const PCWSTR names[10] = {
+    static const PCWSTR names[11] = {
         L"AgxwG17WalkedSlotsRetired",   L"AgxwG17WalkedHandOffsRefused", L"AgxwRefusedFenceSeen",
         L"AgxwRefusedFenceCompleted",   L"AgxwRefusedFenceCovered",      L"AgxwRefusedFenceLateSilenced",
         L"AgxwRefusedFenceOverflow",    L"AgxwSubmitOutOfOrder",         L"AgxwJ813NoProducerRefused",
-        L"AgxwG17BindsDroppedRefused"};
+        L"AgxwG17BindsDroppedRefused",  L"AgxwG17PersistRefusedKept"};
     PAGXW_ADAPTER adapter = St->Adapter;
     UNICODE_STRING name;
-    ULONG values[10];
+    ULONG values[11];
     ULONG i;
 
     values[0] = (ULONG)InterlockedCompareExchange(&St->WalkedSlotsRetired, 0, 0);
@@ -891,6 +911,7 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
     for (i = 0; i < AGXW_J813_NP_KINDS; i++)
         values[8] += (ULONG)InterlockedCompareExchange(&adapter->J813NoProducerRefused[i], 0, 0);
     values[9] = (ULONG)InterlockedCompareExchange(&St->BindsDroppedRefused, 0, 0);
+    values[10] = (ULONG)InterlockedCompareExchange(&St->PersistRefusedKept, 0, 0); /* L8 */
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -2276,6 +2297,8 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
         }
         return STATUS_INVALID_PARAMETER;
     }
+    if (job->published)
+        St->PublishedJobSeen = TRUE; /* boot 2, L8: from here a refused open's trace is never persisted */
     Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, job, Vm->Objects, AGXW_G17R_OBJECTS);
     Vm->Ordinal = 1u;
     Vm->FirstGeneration = 0u;
@@ -3201,6 +3224,14 @@ _Use_decl_annotations_
 NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    /* Boot 2, H1 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
+     * H1-1..H1-4): dxgkrnl calls both TDR DDIs at PASSIVE, and nothing of ours
+     * calls this handler from an interrupt, DPC or synchronized routine. Still,
+     * no branch entered above DISPATCH_LEVEL takes the journal's spin lock
+     * (AgxwG17rRecord) or arms the poll (KeSetTimer): at DIRQL either would be
+     * an IRQL bugcheck or a hang. At or below DISPATCH every branch records. */
+    const KIRQL irql = KeGetCurrentIrql();
+    const BOOLEAN journal = irql <= DISPATCH_LEVEL;
 
     if (st == NULL)
         return STATUS_SUCCESS;
@@ -3216,10 +3247,11 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
      * the lift submits reach the firmware, so the split path below applies. */
     if (AgxwIsJ813UnifiedOwner(Adapter) && !Adapter->J813FirstDrawLift)
     {
-        AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
-                       AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,
-                       (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
-                           ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
+        if (journal) /* H1-3 */
+            AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
+                           AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,
+                           (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
+                               ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
         return STATUS_SUCCESS;
     }
     /* Boot 2 (integration/j813-paging-model/FAILURE-MODES-boot2-fence.md
@@ -3241,13 +3273,13 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
     if (!Restart && InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0 &&
         st->Boot != NULL && st->Boot->attempted && st->Boot->trace.cpu_started_mask != 0u)
     {
-        const KIRQL irql = KeGetCurrentIrql();
-
         if (irql != PASSIVE_LEVEL)
         {
-            AgxwG17rRecord(st, AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT, STATUS_INVALID_DEVICE_STATE,
-                           irql, (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
-                                     ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
+            if (journal) /* H1-1: the line only where the lock may be taken; P3 names the IRQL */
+                AgxwG17rRecord(st, AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT,
+                               STATUS_INVALID_DEVICE_STATE, irql,
+                               (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |
+                                   ((ULONGLONG)InterlockedCompareExchange(&st->Lost, 0, 0) << 32));
             KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)Adapter, AGXW_G17R_HALT_TDR_BUGCHECK, irql, 0u);
         }
         KeEnterCriticalRegion();
@@ -3259,6 +3291,8 @@ NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart)
     }
     else if (!Restart && InterlockedCompareExchange(&st->Lost, 0, 0) == 0)
         (VOID)InterlockedExchange(&st->TimeoutPending, 1);
+    if (!journal) /* H1-2: success over a GPU already off, touching nothing */
+        return STATUS_SUCCESS;
     AgxwG17rRecord(st, Restart ? AGXW_G17_DDI_RESTART : AGXW_G17_DDI_RESET,
                    AGXW_G17_REASON_TIMEOUT, STATUS_SUCCESS, 0,
                    (ULONGLONG)InterlockedCompareExchange(&st->Outstanding, 0, 0) |

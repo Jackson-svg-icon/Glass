@@ -99,6 +99,9 @@ static struct {
     unsigned completed;
     unsigned lost_unsafe;             /* Lost seen set while the GPU could run */
     unsigned lock_errors;
+    unsigned dirql_spinlocks, dirql_timer_arms; /* H1: a spin lock or a timer arm above DISPATCH_LEVEL */
+    unsigned persist_calls;                     /* L8: AgxwG17SessionPersistJob, and the last job it named */
+    const void *persisted_job;
     int bugchecked;
     ULONG bug_code;
     ULONG_PTR bug_p[4];
@@ -256,7 +259,13 @@ static NTSTATUS ZwSetValueKey(HANDLE Key, PUNICODE_STRING Name, ULONG Index, ULO
 }
 static NTSTATUS ZwFlushKey(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
 static NTSTATUS ZwClose(HANDLE Key) { (void)Key; return STATUS_SUCCESS; }
-VOID KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql) { (void)Lock; *OldIrql = model_irql; }
+VOID KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql)
+{
+    (void)Lock;
+    if (model_irql > DISPATCH_LEVEL)
+        lm.dirql_spinlocks++; /* H1: an IRQL bugcheck or a hang on the machine */
+    *OldIrql = model_irql;
+}
 VOID KeReleaseSpinLock(KSPIN_LOCK *Lock, KIRQL OldIrql) { (void)Lock; (void)OldIrql; }
 /* The flush request: a DDI's critical region defers it to a work item. */
 typedef enum { DelayedWorkQueue = 1 } WORK_QUEUE_TYPE;
@@ -314,7 +323,12 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET
 VOID AgxwPrimaryWritesQuarantineLocked(PAGXW_ADAPTER Adapter, AGXW_PRIMARY_WRITE_SET **Set)
 { (void)Adapter; (void)Set; }
 VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, LONG Result)
-{ (void)Adapter; (void)Job; (void)Result; }
+{
+    (void)Adapter; (void)Result;
+    lm.persist_calls++;
+    if (Job != NULL)
+        lm.persisted_job = Job; /* G17.c:1681: p->job = Job, then AgxwG17JobTrace is written from p->job */
+}
 PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Physical)
 {
     (void)Size; (void)WriteCombined;
@@ -322,7 +336,13 @@ PUCHAR AgxwG17SessionAllocate(SIZE_T Size, BOOLEAN WriteCombined, uint64_t *Phys
     *Physical = 0x800000000ull + (uint64_t)lm.pages_used * 0x4000u;
     return lm.pages[lm.pages_used++];
 }
-BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter) { (void)Adapter; return TRUE; }
+BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter)
+{
+    (void)Adapter;
+    if (model_irql > DISPATCH_LEVEL)
+        lm.dirql_timer_arms++; /* H1: KeSetTimer is limited to DISPATCH_LEVEL */
+    return TRUE;
+}
 /* Process.c's dropped-update mark: one drop for lm.drops_marked. */
 BOOLEAN AgxwProcessDroppedUpdatesLocked(PAGXW_ADAPTER Adapter, HANDLE Process, LONG *Count, uint64_t *FirstVa,
                                         ULONG *Detail, ULONG *Operation, ULONG *Level, ULONG *Flags)
@@ -430,8 +450,6 @@ static void lost_journal_record(struct agxw_g17_ddi_journal *j, uint16_t ddi, ui
     lm.journal_count++;
     (agxw_g17_ddi_journal_record)(j, ddi, reason, status, where, detail);
 }
-static VOID AgxwG17rSchedulePersist(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
-{ St->PersistJob = Job; St->PersistResult = Result; }
 static VOID AgxwG17rPersistRefusal(AGXW_G17R_STATE *St) { (void)St; }
 static VOID AgxwG17rNoteComputeRefusal(AGXW_G17R_STATE *St, const AGXW_G17R_VM *Vm, ULONG Slot,
                                        const struct ntasi_kmd_uapi_cmd_header *Header, const void *Payload,
@@ -1000,6 +1018,155 @@ static void t6_reset_lift_off(void)
            (int)lst.Lost, (int)lm.adapter.G17GpuOff);
 }
 
+/* ---- H1 (FAILURE-MODES-boot2-fence.md H1-1..H1-4): nothing above DISPATCH takes a spin lock. */
+
+static unsigned ljournal_lines(USHORT ddi, USHORT reason)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < lm.journal_count && i < LOST_JOURNAL; i++)
+        n += lm.journal[i].ddi == ddi && lm.journal[i].reason == reason;
+    return n;
+}
+
+/* H1-1: the 'G17T' stop at DIRQL takes no lock; at DISPATCH it still journals. */
+static void t7_stop_above_dispatch_no_lock(void)
+{
+    unsigned locks_dirql, lines_dirql, lines_dispatch;
+    int stop_dirql, stop_dispatch;
+
+    lbegin("t7_stop_above_dispatch_no_lock");
+    lvm(1, 11, 12);
+    LRUN(model_irql = MODEL_DIRQL; (void)AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    stop_dirql = lm.bugchecked && lm.bug_p[1] == 0x47313754u;
+    locks_dirql = lm.dirql_spinlocks;
+    lines_dirql = ljournal_lines(AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT);
+    lbegin("t7_stop_above_dispatch_no_lock");
+    lvm(1, 11, 12);
+    LRUN(model_irql = DISPATCH_LEVEL; (void)AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    stop_dispatch = lm.bugchecked && lm.bug_p[1] == 0x47313754u;
+    lines_dispatch = ljournal_lines(AGXW_G17_DDI_RESET, AGXW_G17_REASON_TIMEOUT);
+    TCHECK(stop_dirql && locks_dirql == 0u && lines_dirql == 0u,
+           "H1-1: at DIRQL the 'G17T' stop comes with no journal record and no spin lock (stop %d, %u locks, "
+           "%u lines)", stop_dirql, locks_dirql, lines_dirql);
+    TCHECK(stop_dispatch && lines_dispatch == 1u && lm.dirql_spinlocks == 0u,
+           "H1-4: at DISPATCH the same stop still journals its line before the bugcheck (stop %d, %u lines)",
+           stop_dispatch, lines_dispatch);
+}
+
+/* H1-2: success over a GPU already off, at DIRQL: no record, no timer. */
+static void t8_off_success_above_dispatch(void)
+{
+    NTSTATUS reset = STATUS_PENDING;
+    unsigned locks, arms;
+
+    lbegin("t8_off_success_above_dispatch");
+    lvm(1, 11, 12);
+    lm.service_result = AGXW_G17_JOB_ERR_STATE;
+    LRUN(lpoll(1)); /* the halt: the GPU off */
+    locks = lm.dirql_spinlocks;
+    arms = lm.dirql_timer_arms;
+    LRUN(model_irql = MODEL_DIRQL; reset = AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    TCHECK(!lm.bugchecked && reset == STATUS_SUCCESS && lm.adapter.G17GpuOff != 0 &&
+               lm.dirql_spinlocks == locks && lm.dirql_timer_arms == arms && hw.after_off == 0u,
+           "H1-2: over a GPU already off, a reset at DIRQL reports success with no spin lock and no timer arm "
+           "(status 0x%x, %u locks, %u arms)", (unsigned)reset, lm.dirql_spinlocks - locks,
+           lm.dirql_timer_arms - arms);
+}
+
+/* H1-3: the unified owner without the lift, at DIRQL: no record. */
+static void t9_unified_success_above_dispatch(void)
+{
+    NTSTATUS reset = STATUS_PENDING;
+
+    lbegin("t9_unified_success_above_dispatch");
+    lm.adapter.J813FirstDrawLift = FALSE;
+    LRUN(model_irql = MODEL_DIRQL; reset = AgxwG17RenderTimeout(&lm.adapter, FALSE));
+    model_irql = PASSIVE_LEVEL;
+    TCHECK(!lm.bugchecked && reset == STATUS_SUCCESS && lm.dirql_spinlocks == 0u && lm.dirql_timer_arms == 0u,
+           "H1-3: the unified owner's reset at DIRQL reports success with no spin lock (status 0x%x, %u locks)",
+           (unsigned)reset, lm.dirql_spinlocks);
+}
+
+/* ---- L8 (FAILURE-MODES-boot2-fence.md L8-1..L8-4): a refused open never replaces an accepted
+ * job's persisted trace. */
+#define OCHECK(cond, ...) do {                                                  \
+        printf("%s L8 %s: ", (cond) ? "PASS" : "FAIL", lcase);                  \
+        printf(__VA_ARGS__);                                                    \
+        printf("\n");                                                           \
+        if (!(cond)) lfails++;                                                  \
+    } while (0)
+
+/* The flush the next PASSIVE journal write makes (outside DeviceLock). */
+static void ldrain(void)
+{
+    (void)InterlockedExchange(&lst.JournalUrgent, 1);
+    (void)InterlockedExchange(&lst.JournalDirty, 1);
+    AgxwG17RenderFlushJournal(&lm.adapter);
+}
+
+/* VM v's first submit opens its job: accepted (published) or refused BUSY (job item 90). */
+static struct agxw_g17_job *lopen(ULONG v, UINT fence, int accepted)
+{
+    lvm_empty(v);
+    lm.open_result = accepted ? 0 : AGXW_G17_JOB_ERR_BUSY;
+    lm.open_published = accepted;
+    (void)lsubmit(v, fence);
+    lm.open_result = 0;
+    lm.open_published = 0;
+    return lst.Vm[v].Job;
+}
+
+/* L8-1: the accepted job's trace already written, then a second process's refused open. */
+static void o1_refused_open_keeps_written_trace(void)
+{
+    struct agxw_g17_job *a, *b;
+    unsigned calls;
+
+    lbegin("o1_refused_open_keeps_written_trace");
+    a = lopen(1, 11, 1);
+    ExAcquirePushLockExclusive(&lm.adapter.DeviceLock);
+    AgxwG17rSchedulePersist(&lst, a, 0); /* as a stall or a loss of the accepted job does */
+    ExReleasePushLockExclusive(&lm.adapter.DeviceLock);
+    ldrain();
+    calls = lm.persist_calls;
+    b = lopen(2, 12, 0);
+    ldrain();
+    OCHECK(a != NULL && a->published && b != NULL && !b->published && lm.persisted_job == a && lst.PersistJob != b,
+           "L8-1: after the accepted job's trace is written, a refused open does not replace it (persisted %s, "
+           "%u more persists)", lm.persisted_job == a ? "the accepted job" : lm.persisted_job == b ? "the refused job"
+                                                                                                : "another",
+           lm.persist_calls - calls);
+}
+
+/* L8-2: an accepted job not yet persisted, then a refused open: not scheduled either. */
+static void o2_refused_open_not_scheduled(void)
+{
+    struct agxw_g17_job *a, *b;
+
+    lbegin("o2_refused_open_not_scheduled");
+    a = lopen(1, 11, 1);
+    b = lopen(2, 12, 0);
+    ldrain();
+    OCHECK(a != NULL && a->published && b != NULL && lm.persisted_job != b && lst.PersistJob != b,
+           "L8-2: with an accepted job in the session, a refused open's trace is never scheduled, so no later "
+           "persist can write it (persisted %s)", lm.persisted_job == b ? "the refused job" : "nothing of it");
+}
+
+/* L8-4 (a guard): with no accepted job, a refused open's trace is still persisted. */
+static void o3_only_refusal_persisted(void)
+{
+    struct agxw_g17_job *b;
+
+    lbegin("o3_only_refusal_persisted");
+    b = lopen(1, 11, 0);
+    ldrain();
+    OCHECK(b != NULL && lm.persisted_job == b,
+           "L8-4: the refused open of the session's first job is still persisted (it is the only evidence)");
+}
+
 /* ---- M3's calls (FAILURE-MODES-boot2-fence.md W1-W12). */
 #define WCHECK(cond, ...) do {                                                  \
         printf("%s M3 %s: ", (cond) ? "PASS" : "FAIL", lcase);                  \
@@ -1521,6 +1688,12 @@ int main(void)
     t4_reset_never_started();
     t5_reset_firmware_stuck();
     t6_reset_lift_off();
+    t7_stop_above_dispatch_no_lock();
+    t8_off_success_above_dispatch();
+    t9_unified_success_above_dispatch();
+    o1_refused_open_keeps_written_trace();
+    o2_refused_open_not_scheduled();
+    o3_only_refusal_persisted();
     w1_walked_published();
     w2_walked_queued();
     w3_refused_not_walked();
