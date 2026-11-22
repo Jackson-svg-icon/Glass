@@ -6052,6 +6052,11 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 /* Boot 2 (M4): a twin of this process named a twin reclaimed for another
  * process; the entry was written invalid before the record was freed. */
 #define AGXW_RULE_B_DETAIL_RECLAIM_NAMED 40u
+/* Boot 2 (C2 round 3, rule D; the delta reader at df9d4936, N-5): a
+ * client's one-entry InitialUpdate leaf naming a page VidMm keeps a table in,
+ * dropped (AGXW_UPDATE_DETAIL_TABLE_AS_DATA has this value): its own number
+ * in this space, the next free one after 40. */
+#define AGXW_RULE_D_DETAIL_TABLE_AS_DATA 41u
 /* Rule A: a leaf naming an unmapped aperture page was revoked (ruling 1). */
 #define AGXW_RULE_A_DETAIL_REVOKED 27u
 /* A13: a twin built from VidMm's page got some of its entries invalid. */
