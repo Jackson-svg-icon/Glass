@@ -2010,12 +2010,13 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
     AGXW_DISPLAY_MPO_STATE mpo_state;
     BOOLEAN callbackResult = FALSE;
     NTSTATUS synchronizeStatus = STATUS_UNSUCCESSFUL;
+    ULONG notifyLoops = 0u;
 
     if (adapter == NULL)
         return;
 
-    /* Timer DPC published this work item -> a CriticalWorkQueue thread ran it.
-     * A synthesized vblank is only as punctual as this wake. */
+    /* Timer DPC or hardware D590 completion published this work item -> a
+     * CriticalWorkQueue thread ran it. */
     AgxwDisplayAccountWait(
         &adapter->PresentWakeVsyncWorkerTicks,
         &adapter->PresentWakeVsyncWorkerCount,
@@ -2023,6 +2024,9 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
         InterlockedExchange64(&adapter->DisplayVsyncWorkerQueueQpc, 0),
         KeQueryPerformanceCounter(NULL).QuadPart);
 
+RetryNotify:
+    callbackResult = FALSE;
+    synchronizeStatus = STATUS_UNSUCCESSFUL;
     if (AgxwDisplayVsyncCanNotify(adapter)) {
         /* Report the interrupt type that can retire the flip actually
          * outstanding, not the richest type dxgkrnl happens to have enabled.
@@ -2169,10 +2173,21 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
         {
             LONG64 notifyStart = KeQueryPerformanceCounter(NULL).QuadPart;
             LONG64 notifyEnd;
+            ULONG syncTry;
 
-            synchronizeStatus = AgxwSynchronizeDxgkInterrupt(
-                adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, 0u,
-                &callbackResult);
+            for (syncTry = 0u; syncTry < 4u; syncTry++) {
+                notify.Notified = FALSE;
+                callbackResult = FALSE;
+                synchronizeStatus = AgxwSynchronizeDxgkInterrupt(
+                    adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, 0u,
+                    &callbackResult);
+                if (NT_SUCCESS(synchronizeStatus) ||
+                    InterlockedCompareExchange64(
+                        &adapter->PresentArmRetireQpc, 0, 0) <= 0) {
+                    break;
+                }
+                KeStallExecutionProcessor(30u);
+            }
             notifyEnd = KeQueryPerformanceCounter(NULL).QuadPart;
             AgxwDisplayAccountWait(
                 &adapter->PresentVsyncNotifyTicks,
@@ -2207,11 +2222,76 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
     }
 
 WorkerDone:
-    (VOID)InterlockedExchange(&adapter->DisplayVsyncWorkQueued, 0);
-    /* The timer transferred this rundown reference when it queued us.  This
-     * release is the callback's final adapter access: RemoveDevice may free
-     * the adapter as soon as the rundown count reaches zero. */
+    /* DisplayVsyncWorkQueued bit 0 = worker active, bit 1 = D590 hardware
+     * VBlank completion arrived while worker was running.  Atomically clear
+     * bit 1 and re-notify, or transition to 0 only when no retirement is owed. */
+    for (;;) {
+        LONG cur = InterlockedCompareExchange(&adapter->DisplayVsyncWorkQueued, 0, 0);
+        if ((cur & 2) != 0 && notifyLoops < 3u && AgxwDisplayVsyncCanNotify(adapter)) {
+            if (InterlockedCompareExchange(&adapter->DisplayVsyncWorkQueued, 1, cur) == cur) {
+                notifyLoops++;
+                goto RetryNotify;
+            }
+            continue;
+        }
+        if (InterlockedCompareExchange(&adapter->DisplayVsyncWorkQueued, 0, cur) == cur) {
+            break;
+        }
+    }
+    /* The timer or D590 trigger transferred this rundown reference when it
+     * queued us.  This release is the callback's final adapter access:
+     * RemoveDevice may free the adapter as soon as the rundown count reaches
+     * zero. */
     ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
+}
+
+/* Phase-lock the fallback periodic VSync timer to DCP's real hardware VBlank
+ * (D590 swap completion) and immediately wake the VSync worker to publish the
+ * newly-latched retirement cookie.  Eliminates the ~9.3 ms double-VBlank stall
+ * caused by waiting for an unsynchronized free-running software timer after
+ * hardware VBlank retirement. */
+static VOID AgxwDisplayTriggerHardwareVsync(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    LONG period100ns;
+    LONG cur;
+
+    if (Adapter == NULL ||
+        !ExAcquireRundownProtection(&Adapter->DisplayVsyncRundown)) {
+        return;
+    }
+    if (!AgxwDisplayVsyncCanNotify(Adapter)) {
+        ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
+        return;
+    }
+    period100ns = InterlockedCompareExchange(
+        &Adapter->DisplayVsyncPeriod100ns, 0, 0);
+    if (period100ns > 0 && Adapter->DisplayVsyncTimer != NULL &&
+        InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) != 0) {
+        (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
+                         -(LONGLONG)period100ns,
+                         (LONGLONG)period100ns, NULL);
+        if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
+            (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
+        }
+    }
+    cur = InterlockedCompareExchange(&Adapter->DisplayVsyncWorkQueued, 0, 0);
+    for (;;) {
+        LONG next = (cur == 0) ? 1 : (cur | 2);
+        LONG seen = InterlockedCompareExchange(
+            &Adapter->DisplayVsyncWorkQueued, next, cur);
+        if (seen == cur) {
+            if (cur == 0) {
+                (VOID)InterlockedExchange64(
+                    &Adapter->DisplayVsyncWorkerQueueQpc,
+                    KeQueryPerformanceCounter(NULL).QuadPart);
+                ExQueueWorkItem(&Adapter->DisplayVsyncWorkItem, CriticalWorkQueue);
+            } else {
+                ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
+            }
+            return;
+        }
+        cur = seen;
+    }
 }
 
 static VOID AgxwDisplayVsyncTimerCallback(
@@ -3328,10 +3408,11 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             (VOID)InterlockedExchange64(
                 &Adapter->DisplayFlipReportedScanoutPa,
                 Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
-            /* The retirement cookie is now latched, but dxgkrnl has NOT been
-             * told: for a legacy flip that only happens on the next tick of
-             * the free-running vsync timer.  Arm the stage here and close it
-             * where the notification is actually published. */
+            /* The retirement cookie is now latched on DCP's real hardware
+             * VBlank (D590).  Arm the stage here, publish the latched MPO
+             * state, and immediately trigger the hardware-phased VSync worker
+             * so dxgkrnl retires the flip within microseconds instead of
+             * sitting idle until the next unsynchronized software timer tick. */
             (VOID)InterlockedExchange64(
                 &Adapter->PresentArmRetireVsyncBase,
                 InterlockedCompareExchange64(
@@ -3340,6 +3421,7 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
                 &Adapter->PresentArmRetireQpc, drainQpc);
             AgxwDisplayPublishLatchedMpoState(
                 Adapter, &Adapter->DisplayPendingMpoState);
+            AgxwDisplayTriggerHardwareVsync(Adapter);
         }
         {
             PAGXW_DISPLAY_SCANOUT_SURFACE old_surface =
