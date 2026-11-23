@@ -141,6 +141,8 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     BOOLEAN admitted = FALSE;
     ULONG count = 0;
     ULONG irqCount = 0;
+    ULONG irqLevels[AGXW_J813_MAX_INTERRUPTS] = { 0u, 0u };
+    ULONG irqVectors[AGXW_J813_MAX_INTERRUPTS] = { 0u, 0u };
     NTSTATUS status;
     HANDLE key = NULL;
     UNICODE_STRING value;
@@ -206,6 +208,20 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
         }
         count = (ULONG)walked;
         irqCount = (ULONG)walkedIrqs;
+        {
+            ULONG pi;
+            ULONG irqIdx = 0u;
+            const CM_PARTIAL_RESOURCE_LIST *plist =
+                &info.TranslatedResourceList->List[0].PartialResourceList;
+            for (pi = 0u; pi < plist->Count && irqIdx < AGXW_J813_MAX_INTERRUPTS; pi++) {
+                const CM_PARTIAL_RESOURCE_DESCRIPTOR *pd = &plist->PartialDescriptors[pi];
+                if (pd->Type == CmResourceTypeInterrupt) {
+                    irqLevels[irqIdx] = pd->u.Interrupt.Level;
+                    irqVectors[irqIdx] = pd->u.Interrupt.Vector;
+                    irqIdx++;
+                }
+            }
+        }
     }
     ram = MmGetPhysicalMemoryRanges();
     if (agxw_j813_unified_resources_with_pool(
@@ -223,6 +239,15 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
         Adapter->J813LocalPool = local_pool;
         Adapter->J813HasLocalPool = has_local_pool;
         Adapter->J813InterruptCount = irqCount;
+        Adapter->J813InterruptLevel[0] = irqLevels[0];
+        Adapter->J813InterruptLevel[1] = irqLevels[1];
+        Adapter->J813InterruptVector[0] = irqVectors[0];
+        Adapter->J813InterruptVector[1] = irqVectors[1];
+        Adapter->J813SyncMessageNumber =
+            (irqCount >= 2u && irqLevels[1] > irqLevels[0]) ? 1u : 0u;
+        Adapter->J813SyncProbeIrqlMask = 0u;
+        (VOID)InterlockedExchange(&Adapter->J813IsrIrqlMask, 0);
+        (VOID)InterlockedExchange(&Adapter->J813SyncProbed, 0);
         KeMemoryBarrier();
         Adapter->J813UnifiedResourcesReady = TRUE;
     }

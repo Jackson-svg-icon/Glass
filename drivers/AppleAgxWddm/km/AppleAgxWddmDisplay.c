@@ -1582,7 +1582,7 @@ static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
     notify.Data.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter =
         counter_ns;
     status = AgxwSynchronizeDxgkInterrupt(
-        Adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, 0u,
+        Adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, AGXW_SYNC_DEFAULT_MSG,
         &callback_result);
     if (!NT_SUCCESS(status) || !callback_result || !notify.Notified) {
         (VOID)InterlockedIncrement(
@@ -1825,7 +1825,7 @@ static LONG AgxwDisplayFlipDropReport(_Inout_ PAGXW_ADAPTER Adapter)
         return AGXW_FLIP_DROP_REPORT_NONE;
     }
     status = AgxwSynchronizeDxgkInterrupt(
-        Adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, 0u, &callback_result);
+        Adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, AGXW_SYNC_DEFAULT_MSG, &callback_result);
     if (!NT_SUCCESS(status) || !callback_result || !notify.Notified) {
         (VOID)InterlockedIncrement64(&Adapter->PresentVsyncSynchronizeBusy);
         return AGXW_FLIP_DROP_REPORT_DONE; /* again next vblank */
@@ -2179,7 +2179,7 @@ RetryNotify:
                 notify.Notified = FALSE;
                 callbackResult = FALSE;
                 synchronizeStatus = AgxwSynchronizeDxgkInterrupt(
-                    adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, 0u,
+                    adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, AGXW_SYNC_DEFAULT_MSG,
                     &callbackResult);
                 if (NT_SUCCESS(synchronizeStatus) ||
                     InterlockedCompareExchange64(

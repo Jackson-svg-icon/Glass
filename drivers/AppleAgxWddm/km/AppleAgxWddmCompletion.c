@@ -685,7 +685,7 @@ static NTSTATUS AgxwCompletionSynchronize(
         notify.PreemptFence = TRUE;
     }
     status = AgxwSynchronizeDxgkInterrupt(
-        Adapter, AgxwCompletionSynchronizedNotify, &notify, 0u,
+        Adapter, AgxwCompletionSynchronizedNotify, &notify, AGXW_SYNC_DEFAULT_MSG,
         &callback_result);
     AgxwCompletionJournalRefusedCompleted(Adapter, notify.RefusedCompleted);
     if (notify.RefusedSilenced)
@@ -747,6 +747,15 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(
             &Adapter->DxgkInterruptSynchronizeOwner, 1, 0) != 0) {
         ExReleaseFastMutex(&Adapter->DxgkInterruptSynchronizeMutex);
         return STATUS_DEVICE_BUSY;
+    }
+    if (Adapter->Started && Adapter->J813InterruptCount >= 2u &&
+        InterlockedCompareExchange(&Adapter->J813SyncProbed, 1, 0) == 0) {
+        AgxwG17ProbeSyncMessageLocked(Adapter);
+    }
+    if (MessageNumber == AGXW_SYNC_DEFAULT_MSG) {
+        MessageNumber = (Adapter->J813InterruptCount >= 2u)
+                            ? Adapter->J813SyncMessageNumber
+                            : 0u;
     }
     status = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
         Adapter->DxgkInterface.DeviceHandle, SynchronizeRoutine, Context,
@@ -991,7 +1000,7 @@ BOOLEAN AgxwCompletionDrainRefusedFences(PAGXW_ADAPTER Adapter)
     RtlZeroMemory(&drain, sizeof(drain));
     drain.Adapter = Adapter;
     status = AgxwSynchronizeDxgkInterrupt(
-        Adapter, AgxwCompletionSynchronizedRefused, &drain, 0u,
+        Adapter, AgxwCompletionSynchronizedRefused, &drain, AGXW_SYNC_DEFAULT_MSG,
         &callback_result);
     AgxwCompletionJournalRefusedCompleted(Adapter, drain.Completed);
     if (NT_SUCCESS(status) && callback_result)

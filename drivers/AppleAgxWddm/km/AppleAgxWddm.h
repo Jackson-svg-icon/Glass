@@ -4258,6 +4258,13 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 G17LastIrqQpc;
     /* 0.47.10.0: high-resolution scheduler completion / DPC-retry timer. */
     PEX_TIMER SchedulerCompletionExTimer;
+    /* 0.47.11.0: J813 multi-line interrupt IRQL/vector audit & highest-IRQL sync routing. */
+    ULONG J813InterruptLevel[2];      /* TranslatedResourceList u.Interrupt.Level for msg 0/1 */
+    ULONG J813InterruptVector[2];     /* TranslatedResourceList u.Interrupt.Vector for msg 0/1 */
+    ULONG J813SyncMessageNumber;      /* Chosen MessageNumber for DxgkCbSynchronizeExecution */
+    ULONG J813SyncProbeIrqlMask;      /* [0..7]=Irql(0), [8..15]=Irql(1), [16..23]=Irql(-1), [24..26]=ok */
+    volatile LONG J813IsrIrqlMask;    /* [0..7]=IsrIrql(0), [8..15]=IsrIrql(1) */
+    volatile LONG J813SyncProbed;     /* 0=not yet probed, 1=probed at first runtime sync */
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
@@ -4661,8 +4668,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5be30 for DisplayCurrentScanoutSurface (8 B) appended at 0x5be28;
  * -> 0x5be68 for 0.45.0.0 Pillar 1 G17 hardware IRQ state (56 B) appended at 0x5be30;
  * -> 0x5be78 for 0.47.3.0 CompletionThread (8 B) and G17LastIrqQpc (8 B) appended at 0x5be68;
- * -> 0x5be80 for 0.47.10.0 SchedulerCompletionExTimer (8 B) appended at 0x5be78. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5be80u,
+ * -> 0x5be80 for 0.47.10.0 SchedulerCompletionExTimer (8 B) appended at 0x5be78;
+ * -> 0x5bea0 for 0.47.11.0 J813 multi-line IRQ IRQL/vector/sync state (32 B) appended at 0x5be80. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bea0u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5297,6 +5305,8 @@ BOOLEAN AgxwG17InterruptRoutine(_Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG Messag
 BOOLEAN AgxwG17IrqRingHasPending(_In_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17IrqActive(_In_ PAGXW_ADAPTER Adapter);
 VOID AgxwG17IrqSilence(_Inout_ PAGXW_ADAPTER Adapter);
+#define AGXW_SYNC_DEFAULT_MSG ((ULONG)0xFFFFFFFEu)
+VOID AgxwG17ProbeSyncMessageLocked(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionWakeFromG17Irq(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionQueueG17IrqDpc(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionStartThread(_Inout_ PAGXW_ADAPTER Adapter);

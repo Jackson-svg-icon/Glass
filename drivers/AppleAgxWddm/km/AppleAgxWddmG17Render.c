@@ -1043,7 +1043,7 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[36] = {
+    static const PCWSTR names[41] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1055,9 +1055,11 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17HwTaAvgTicks",    L"AgxwG17HwFragAvgTicks",  L"AgxwG17DrawSettleHits",
         L"AgxwG17TicksPerUs",      L"AgxwG17CompThreadWakes", L"AgxwG17FragDbToIrqAvgUs",
         L"AgxwG17PmcRaised",       L"AgxwG17PmcStatus",       L"AgxwG17TaPollHits",
-        L"AgxwG17TaPollMisses",    L"AgxwG17PendingHits",     L"AgxwG17PendingPeak"};
+        L"AgxwG17TaPollMisses",    L"AgxwG17PendingHits",     L"AgxwG17PendingPeak",
+        L"AgxwG17IrqLevels",       L"AgxwG17IrqVectors",      L"AgxwG17SyncMsg",
+        L"AgxwG17SyncProbeIrql",   L"AgxwG17IsrIrql"};
     UNICODE_STRING name;
-    ULONG values[36];
+    ULONG values[41];
     LONG64 cnt, totalUs, prepCnt, prepUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
     ULONG pmcRaised = 0u;
@@ -1117,6 +1119,13 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[33] = (ULONG)InterlockedCompareExchange(&St->TaPollMisses, 0, 0);
     values[34] = (ULONG)InterlockedCompareExchange(&St->PendingQueueHits, 0, 0);
     values[35] = (ULONG)InterlockedCompareExchange(&St->PendingQueuePeak, 0, 0);
+    values[36] = ((Adapter->J813InterruptLevel[1] & 0xffffu) << 16) |
+                 (Adapter->J813InterruptLevel[0] & 0xffffu);
+    values[37] = ((Adapter->J813InterruptVector[1] & 0xffffu) << 16) |
+                 (Adapter->J813InterruptVector[0] & 0xffffu);
+    values[38] = Adapter->J813SyncMessageNumber;
+    values[39] = Adapter->J813SyncProbeIrqlMask;
+    values[40] = (ULONG)InterlockedCompareExchange(&Adapter->J813IsrIrqlMask, 0, 0);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);

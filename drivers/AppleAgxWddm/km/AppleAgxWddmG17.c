@@ -354,6 +354,16 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
 
     if (Adapter == NULL)
         return FALSE;
+    {
+        ULONG shift = (MessageNumber == 1u) ? 8u : 0u;
+        LONG cur = InterlockedCompareExchange(&Adapter->J813IsrIrqlMask, 0, 0);
+        if (((ULONG)cur & (0xffu << shift)) == 0u)
+        {
+            ULONG irql = ((ULONG)KeGetCurrentIrql()) & 0xffu;
+            if (irql != 0u)
+                (VOID)InterlockedOr(&Adapter->J813IsrIrqlMask, (LONG)(irql << shift));
+        }
+    }
     armed = InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
     if (armed == 0)
         return FALSE; /* PMGR_GFX off or windows unmapped: never touch MMIO */
@@ -459,6 +469,77 @@ static VOID AgxwG17SyncAllMessages(PAGXW_ADAPTER Adapter)
             }
         }
     }
+}
+
+static BOOLEAN AgxwG17SyncProbeIrqlCallback(PVOID Context)
+{
+    ULONG *outIrql = (ULONG *)Context;
+    if (outIrql != NULL)
+        *outIrql = (ULONG)KeGetCurrentIrql();
+    return TRUE;
+}
+
+_Use_decl_annotations_
+VOID AgxwG17ProbeSyncMessageLocked(PAGXW_ADAPTER Adapter)
+{
+    ULONG irql0 = 0u, irql1 = 0u, irqlAll = 0u;
+    BOOLEAN ok0 = FALSE, ok1 = FALSE, okAll = FALSE;
+    ULONG mask = 0u;
+    ULONG chosen = 0u;
+
+    if (Adapter == NULL || Adapter->J813InterruptCount < 2u ||
+        Adapter->DxgkInterface.DxgkCbSynchronizeExecution == NULL ||
+        Adapter->DxgkInterface.DeviceHandle == NULL)
+        return;
+
+    /* Probe highest-coverage message selectors first: (ULONG)-1 (all messages),
+     * then msg 1 (GFX1 / GSIV 999), then msg 0 (GFX / GSIV 998). Record the
+     * observed DIRQL of each succeeding selector and route runtime
+     * DxgkCbSynchronizeExecution calls to the highest-IRQL selector so a higher
+     * line interrupt can never preempt a lower-IRQL SynchronizeExecution on the
+     * same CPU and self-deadlock on dxgkrnl's interrupt spinlock. */
+    {
+        BOOLEAN cbRet = FALSE;
+        NTSTATUS st = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
+            Adapter->DxgkInterface.DeviceHandle, AgxwG17SyncProbeIrqlCallback,
+            &irqlAll, (ULONG)-1, &cbRet);
+        if (NT_SUCCESS(st) && cbRet)
+            okAll = TRUE;
+    }
+    {
+        BOOLEAN cbRet = FALSE;
+        NTSTATUS st = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
+            Adapter->DxgkInterface.DeviceHandle, AgxwG17SyncProbeIrqlCallback,
+            &irql1, 1u, &cbRet);
+        if (NT_SUCCESS(st) && cbRet)
+            ok1 = TRUE;
+    }
+    {
+        BOOLEAN cbRet = FALSE;
+        NTSTATUS st = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
+            Adapter->DxgkInterface.DeviceHandle, AgxwG17SyncProbeIrqlCallback,
+            &irql0, 0u, &cbRet);
+        if (NT_SUCCESS(st) && cbRet)
+            ok0 = TRUE;
+    }
+
+    if (ok0)
+        mask |= (irql0 & 0xffu) | (1u << 24);
+    if (ok1)
+        mask |= ((irql1 & 0xffu) << 8) | (1u << 25);
+    if (okAll)
+        mask |= ((irqlAll & 0xffu) << 16) | (1u << 26);
+    Adapter->J813SyncProbeIrqlMask = mask;
+
+    if (okAll && irqlAll >= irql0 && irqlAll >= irql1 && irqlAll > 0u)
+        chosen = (ULONG)-1;
+    else if (ok1 && (!ok0 || irql1 > irql0))
+        chosen = 1u;
+    else
+        chosen = 0u;
+
+    Adapter->J813SyncMessageNumber = chosen;
+    KeMemoryBarrier();
 }
 
 _Use_decl_annotations_
