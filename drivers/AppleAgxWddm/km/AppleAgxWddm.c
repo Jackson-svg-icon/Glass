@@ -2852,8 +2852,12 @@ static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVs
     if (!AgxwCompletionCancelDeferred(Adapter))
         (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
     if (WaitVsyncWorker) {
+        PEX_TIMER schedTimer = (PEX_TIMER)InterlockedExchangePointer(
+            (PVOID volatile *)&Adapter->SchedulerCompletionExTimer, NULL);
         PEX_TIMER pollTimer = (PEX_TIMER)InterlockedExchangePointer(
             (PVOID volatile *)&Adapter->HardwareCompletionPollExTimer, NULL);
+        if (schedTimer != NULL)
+            (VOID)ExDeleteTimer(schedTimer, TRUE, TRUE, NULL);
         if (pollTimer != NULL)
             (VOID)ExDeleteTimer(pollTimer, TRUE, TRUE, NULL);
         AgxwCompletionStopThread(Adapter, FALSE);
@@ -3029,8 +3033,12 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
         return STATUS_DEVICE_BUSY;
     }
     {
+        PEX_TIMER schedTimer = (PEX_TIMER)InterlockedExchangePointer(
+            (PVOID volatile *)&adapter->SchedulerCompletionExTimer, NULL);
         PEX_TIMER pollTimer = (PEX_TIMER)InterlockedExchangePointer(
             (PVOID volatile *)&adapter->HardwareCompletionPollExTimer, NULL);
+        if (schedTimer != NULL)
+            (VOID)ExDeleteTimer(schedTimer, TRUE, TRUE, NULL);
         if (pollTimer != NULL)
             (VOID)ExDeleteTimer(pollTimer, TRUE, TRUE, NULL);
         AgxwCompletionStopThread(adapter, TRUE);

@@ -24,6 +24,9 @@
 #define AGXW_100NS_PER_MS 10000ll
 /* 500us: off the caller's stack without gating the frame. */
 #define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (AGXW_100NS_PER_MS / 2ll)
+/* 100us: high-resolution retry when DxgkCbQueueDpc returns FALSE in the
+ * callback-tail window. */
+#define AGXW_SCHEDULER_DPC_RETRY_DELAY_100NS (1000ll)
 /* 2ms.  Armed only while submissions are outstanding on legacy G14.  At 10ms
  * this pump added 5ms mean / 10ms worst-case to every GPU completion -- 30% of
  * a 60Hz frame, and more than a whole frame at 120Hz. */
@@ -33,10 +36,10 @@
  *   ISR->HighImportance DPC->LOW_REALTIME_PRIORITY completion thread wakes
  *   immediately; the timer stays at 100 us during no-IRQ phases (TA split,
  *   compute install, or signalled memory settle), 1 ms while fences are in
- *   flight (eliminating 25 ms watchdog races), and 25 ms when idle.
+ *   flight (eliminating watchdog races), and 250 ms when idle.
  * - On legacy no-IRQ firmware (0 interrupts), use 100 us busy / 16 ms idle. */
 #define AGXW_G17_HARDWARE_POLL_BUSY_100NS (1000ll)
-#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (100000ll)
+#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (1ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (250ll * AGXW_100NS_PER_MS)
 #define AGXW_COMPLETION_THREAD_TAG 'T71G'
@@ -832,6 +835,8 @@ NTSTATUS AgxwCompletionNotifySchedulerEx(
     }
 }
 
+static BOOLEAN AgxwCompletionArmDeferredWithDelay(
+    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping, LONGLONG Delay100ns);
 static BOOLEAN AgxwCompletionArmDeferredInternal(
     PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping);
 static BOOLEAN AgxwCompletionArmDeferred(PAGXW_ADAPTER Adapter);
@@ -1104,8 +1109,10 @@ static BOOLEAN AgxwCompletionQueueDpcInternal(
          * still rejects a requeue after Active was released. */
         if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
             /* Residual scheduler generations must remain retryable while a
-             * pre-retained StopDevice is waiting for req==ack. */
-            (void)AgxwCompletionArmDeferredInternal(Adapter, TRUE);
+             * pre-retained StopDevice is waiting for req==ack. Use a 100 us
+             * high-resolution timer to exit the callback-tail window fast. */
+            (void)AgxwCompletionArmDeferredWithDelay(
+                Adapter, TRUE, AGXW_SCHEDULER_DPC_RETRY_DELAY_100NS);
         } else {
             (void)InterlockedIncrement(
                 &Adapter->SchedulerDpcRetryAttemptCount);
@@ -1181,10 +1188,11 @@ static VOID AgxwCompletionHardwarePollTimer(
     _In_opt_ PVOID SystemArgument1,
     _In_opt_ PVOID SystemArgument2);
 
-static BOOLEAN AgxwCompletionArmDeferredInternal(
-    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping)
+static BOOLEAN AgxwCompletionArmDeferredWithDelay(
+    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping, LONGLONG Delay100ns)
 {
     LARGE_INTEGER due;
+    PEX_TIMER ex_timer;
 
     /* This timer also completes CPU-virtual paging packets.  Those packets
      * remain legal after a verified TDR stop, when firmware I/O is quiesced and
@@ -1203,11 +1211,23 @@ static BOOLEAN AgxwCompletionArmDeferredInternal(
     if (InterlockedCompareExchange(
             &Adapter->SchedulerCompletionTimerArmed, 1, 0) != 0)
         return TRUE;
-    due.QuadPart = -AGXW_SCHEDULER_COMPLETION_DELAY_100NS;
-    (void)KeSetTimer(
-        &Adapter->SchedulerCompletionTimer, due,
-        &Adapter->SchedulerCompletionTimerDpc);
+    ex_timer = Adapter->SchedulerCompletionExTimer;
+    if (ex_timer != NULL) {
+        (void)ExSetTimer(ex_timer, -Delay100ns, 0, NULL);
+    } else {
+        due.QuadPart = -Delay100ns;
+        (void)KeSetTimer(
+            &Adapter->SchedulerCompletionTimer, due,
+            &Adapter->SchedulerCompletionTimerDpc);
+    }
     return TRUE;
+}
+
+static BOOLEAN AgxwCompletionArmDeferredInternal(
+    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping)
+{
+    return AgxwCompletionArmDeferredWithDelay(
+        Adapter, AllowStopping, AGXW_SCHEDULER_COMPLETION_DELAY_100NS);
 }
 
 static BOOLEAN AgxwCompletionArmDeferred(PAGXW_ADAPTER Adapter)
@@ -1818,21 +1838,21 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                 skip_initial_pass = FALSE;
                 /* Lockless split-TA watch outside DeviceLock: when G17 split
                  * mode is waiting for TA completion (no TA IRQ on 25G76),
-                 * poll the immutable TA timestamp/outer words every 10 us on
-                 * this dedicated realtime thread instead of waiting for
-                 * Windows' ~500 us ExSetTimer tick. Falls back to ExSetTimer
-                 * if TA exceeds AgxwG17TaPollMaxUs (default 1500 us). */
+                 * poll the immutable TA timestamp/outer words on this dedicated
+                 * realtime thread (10 us for the first 1500 us, then 25 us up
+                 * to AgxwG17TaPollMaxUs, default 4000 us) instead of waiting
+                 * for Windows' ExSetTimer tick. */
                 if (InterlockedCompareExchange(&thread_state->Stop, 0, 0) == 0 &&
                     AgxwUsesG17Backend(adapter) &&
                     !adapter->Stopping && !adapter->PnpRetainedStop &&
                     adapter->Started &&
                     AgxwG17RenderHasTaWatch(adapter)) {
                     const ULONG max_us = AgxwG17RenderTaPollMaxUs(adapter);
-                    const ULONG max_steps = max_us / 10u;
                     BOOLEAN ta_rerun = FALSE;
-                    ULONG step;
+                    ULONG elapsed_us = 0u;
 
-                    for (step = 0u; step < max_steps; step++) {
+                    while (elapsed_us < max_us) {
+                        ULONG step_us;
                         if (InterlockedCompareExchange(
                                 &thread_state->Stop, 0, 0) != 0)
                             break;
@@ -1849,7 +1869,9 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                             ta_rerun = TRUE;
                             break;
                         }
-                        KeStallExecutionProcessor(10u);
+                        step_us = elapsed_us < 1500u ? 10u : 25u;
+                        KeStallExecutionProcessor(step_us);
+                        elapsed_us += step_us;
                     }
                     if (ta_rerun) {
                         if (InterlockedCompareExchange(
@@ -1859,7 +1881,7 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                         }
                         continue;
                     }
-                    if (step >= max_steps && AgxwG17RenderHasTaWatch(adapter)) {
+                    if (elapsed_us >= max_us && AgxwG17RenderHasTaWatch(adapter)) {
                         AgxwG17RenderNoteTaPollOutcome(adapter, FALSE);
                         (void)AgxwCompletionArmHardwarePollInternal(
                             adapter, FALSE, TRUE);
@@ -2001,6 +2023,7 @@ _Use_decl_annotations_
 VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter)
 {
     LARGE_INTEGER due;
+    PEX_TIMER ex_timer;
 
     /* A paging DMA packet is submitted as soon as its first BuildPagingBuffer
      * operation emits the fixed token, while dxgmms2 may continue appending
@@ -2014,10 +2037,15 @@ VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter)
         InterlockedCompareExchange(
             &Adapter->SchedulerCompletionTimerArmed, 0, 0) == 0)
         return;
-    due.QuadPart = -AGXW_SCHEDULER_COMPLETION_DELAY_100NS;
-    (void)KeSetTimer(
-        &Adapter->SchedulerCompletionTimer, due,
-        &Adapter->SchedulerCompletionTimerDpc);
+    ex_timer = Adapter->SchedulerCompletionExTimer;
+    if (ex_timer != NULL) {
+        (void)ExSetTimer(ex_timer, -AGXW_SCHEDULER_COMPLETION_DELAY_100NS, 0, NULL);
+    } else {
+        due.QuadPart = -AGXW_SCHEDULER_COMPLETION_DELAY_100NS;
+        (void)KeSetTimer(
+            &Adapter->SchedulerCompletionTimer, due,
+            &Adapter->SchedulerCompletionTimerDpc);
+    }
 }
 
 static VOID AgxwCompletionDeferredTimer(
@@ -2106,6 +2134,14 @@ static VOID AgxwCompletionHardwarePollTimer(
     (void)AgxwCompletionArmHardwarePoll(adapter);
 }
 
+static VOID AgxwCompletionDeferredExTimerCallback(
+    _In_ PEX_TIMER Timer,
+    _In_opt_ PVOID Context)
+{
+    AGXW_UNUSED(Timer);
+    AgxwCompletionDeferredTimer(NULL, Context, NULL, NULL);
+}
+
 static VOID AgxwCompletionHardwarePollExTimerCallback(
     _In_ PEX_TIMER Timer,
     _In_opt_ PVOID Context)
@@ -2142,6 +2178,11 @@ VOID AgxwCompletionInitializeDeferred(PAGXW_ADAPTER Adapter)
     KeInitializeDpc(
         &Adapter->SchedulerCompletionTimerDpc,
         AgxwCompletionDeferredTimer, Adapter);
+    if (Adapter->SchedulerCompletionExTimer == NULL) {
+        Adapter->SchedulerCompletionExTimer = ExAllocateTimer(
+            AgxwCompletionDeferredExTimerCallback, Adapter,
+            EX_TIMER_HIGH_RESOLUTION);
+    }
     (void)InterlockedExchange(
         &Adapter->SchedulerCompletionTimerArmed, 0);
     (void)InterlockedExchange(
@@ -2201,6 +2242,8 @@ static VOID AgxwCompletionCancelTimerProducers(PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL)
         return;
+    if (Adapter->SchedulerCompletionExTimer != NULL)
+        (void)ExCancelTimer(Adapter->SchedulerCompletionExTimer, NULL);
     (void)KeCancelTimer(&Adapter->SchedulerCompletionTimer);
     if (Adapter->HardwareCompletionPollExTimer != NULL)
         (void)ExCancelTimer(Adapter->HardwareCompletionPollExTimer, NULL);

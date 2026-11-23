@@ -117,6 +117,7 @@ struct agxw_g17_platform
     PVOID render;
     ULONG render_split_us;
     ULONG render_gpc_perf;
+    ULONG render_pb_blocks;
     struct agxw_g17_prewarm prewarm;
     struct agxw_g17_boot boot;
 };
@@ -1599,13 +1600,23 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     /* Job options for the WDDM submit path: split TA/fragment publication on
      * by default with a 45 us settle (safely above the 990-tick / 41.25 us TA
      * bookkeeping boundary, paired with inline TA->Fragment handoff), GPC
-     * perf-state copy on, both overridable via AgxwG17JobSplitUs / AgxwG17JobGpcPerf. */
+     * perf-state copy on, and 64 x 512 KiB (32 MiB) parameter buffer so heavy
+     * 3D scenes (>100K triangles/frame) never overflow TVB in split TA mode. */
     p->render_split_us = 45u;
     p->render_gpc_perf = 1u;
+    p->render_pb_blocks = AGXW_G17_JOB_PB_BLOCKS_MAX;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitUs", &value))
         p->render_split_us = value;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobGpcPerf", &value))
         p->render_gpc_perf = value != 0u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobPbBlocks", &value))
+    {
+        if (value < AGXW_G17_JOB_PB_BLOCKS_DEFAULT)
+            value = AGXW_G17_JOB_PB_BLOCKS_DEFAULT;
+        if (value > AGXW_G17_JOB_PB_BLOCKS_MAX)
+            value = AGXW_G17_JOB_PB_BLOCKS_MAX;
+        p->render_pb_blocks = value;
+    }
     bound = ops;
     bound.context = p;
     bound.counter = AgxwG17CounterPhysical;
@@ -1761,7 +1772,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
             struct agxw_g17_job_ops jobOps = {p, AgxwG17JobAllocate,
                                               p->job_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u,
                                               p->job_split_us,
-                                              NULL /* the boot's triangle runs no compute */};
+                                              NULL /* the boot's triangle runs no compute */,
+                                              0u};
             struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
             /* PMC items 1-7: capture always; raise only when asked, for the jobs. */
             agxw_g17_pmc_init(&p->pmc, (p->pmc_windows[0] && p->pmc_windows[1]) ? &pmcOps : NULL);
@@ -1971,6 +1983,7 @@ BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops
      * zero ~46 MiB of write-combined memory a second time inside the DDI. */
     Ops->flags = (p->render_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u) | AGXW_G17_JOB_ZEROED;
     Ops->split_delay_us = p->render_split_us;
+    Ops->pb_block_count = p->render_pb_blocks;
     return TRUE;
 }
 
@@ -1988,9 +2001,9 @@ VOID AgxwG17SessionStartPrewarm(PAGXW_ADAPTER Adapter)
     KeInitializeSpinLock(&w->lock);
     w->adapter = Adapter;
     w->status = STATUS_PENDING;
-    if (agxw_g17_job_pool_init(&w->pool, AGXW_G17_JOB_PREWARM_WIDTH, AGXW_G17_JOB_PREWARM_HEIGHT,
-                               AGXW_G17_JOB_PREWARM_LAYERS, AGXW_G17_JOB_PREWARM_UTILE,
-                               AGXW_G17_JOB_PREWARM_UTILE) == 0u)
+    if (agxw_g17_job_pool_init_ex(&w->pool, AGXW_G17_JOB_PREWARM_WIDTH, AGXW_G17_JOB_PREWARM_HEIGHT,
+                                  AGXW_G17_JOB_PREWARM_LAYERS, AGXW_G17_JOB_PREWARM_UTILE,
+                                  AGXW_G17_JOB_PREWARM_UTILE, p->render_pb_blocks) == 0u)
         status = STATUS_INVALID_PARAMETER;
     else if (AgxwDriverObject == NULL ||
              (w->work = IoAllocateWorkItem((PDEVICE_OBJECT)AgxwDriverObject)) == NULL)

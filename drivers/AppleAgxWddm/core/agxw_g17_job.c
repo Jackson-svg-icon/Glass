@@ -105,7 +105,29 @@ static const uint8_t queue_ids[2] = {10u, 11u};
 /* parameter_buffer.rs */
 #define PB_BLOCK_BYTES UINT64_C(0x80000)
 #define PB_PAGE_LIST_BYTES UINT64_C(0x1c000)
-#define PB_PAGE_COUNT 48u
+#define PB_PAGES_PER_BLOCK 16u
+_Static_assert((uint64_t)AGXW_G17_JOB_PB_BLOCKS_MAX * 8u <= (USC - PM_BLOCKS),
+               "PM_BLOCKS page must hold AGXW_G17_JOB_PB_BLOCKS_MAX entries");
+_Static_assert((uint64_t)AGXW_G17_JOB_PB_BLOCKS_MAX * PB_PAGES_PER_BLOCK * 4u <= PB_PAGE_LIST_BYTES,
+               "page_list must hold AGXW_G17_JOB_PB_BLOCKS_MAX x 16 pages");
+
+static uint32_t job_pb_blocks(const struct agxw_g17_job *j)
+{
+    if (j == NULL || j->ops.pb_block_count == 0u)
+        return AGXW_G17_JOB_PB_BLOCKS_DEFAULT;
+    return j->ops.pb_block_count;
+}
+
+static uint32_t job_pb_pages(const struct agxw_g17_job *j)
+{
+    return job_pb_blocks(j) * PB_PAGES_PER_BLOCK;
+}
+
+static int pb_blocks_valid(uint32_t count)
+{
+    return count == 0u ||
+           (count >= AGXW_G17_JOB_PB_BLOCKS_DEFAULT && count <= AGXW_G17_JOB_PB_BLOCKS_MAX);
+}
 
 /* resources.rs, initdata.rs (WORK_RING_BUNDLE_OFFSETS[8], WORK_STATE_GRID_OFFSETS[8]) */
 #define OUTER_RING 0x19dc0u
@@ -819,9 +841,8 @@ int agxw_g17_job_check_command(struct agxw_g17_job *job, const void *command, si
 /* ---- Driver objects in the user VM ------------------------------------------------------- */
 
 #define USC_DIRECTORY_BYTES ((uint64_t)DIRECTORY_ENTRIES * 8u)
-/* Parameter-buffer objects: three blocks, page list, metrics, scene, discard. */
-static const uint64_t pb_object_bytes[7] = {PB_BLOCK_BYTES, PB_BLOCK_BYTES, PB_BLOCK_BYTES,
-                                            PB_PAGE_LIST_BYTES, 0x4000u, 0x4000u, 0x8000u};
+/* Parameter-buffer metadata objects after pb_blocks[0..nb-1]: page list, metrics, scene, discard. */
+static const uint64_t pb_meta_bytes[4] = {PB_PAGE_LIST_BYTES, 0x4000u, 0x4000u, 0x8000u};
 
 /* Target, TPC, deflake, TA status, fragment status, auxiliary. */
 static int target_object_bytes(uint32_t width, uint32_t height, uint16_t layers, uint8_t utile_width,
@@ -888,28 +909,34 @@ static int block_base(struct agxw_g17_job *j, uint64_t va, uint32_t *base)
  * open and the hand-off scrub, on a zeroed page list). */
 static int encode_page_list(struct agxw_g17_job *j)
 {
+    const uint32_t nb = job_pb_blocks(j);
     int status;
-    for (uint32_t b = 0; b < 3u; b++)
+    for (uint32_t b = 0; b < nb; b++)
     {
         uint32_t first;
         if ((status = block_base(j, j->pb_blocks[b].va, &first)) != 0)
             return status;
-        for (uint32_t page = 0; page < 16u; page++)
-            put32(j->page_list.memory.cpu, (size_t)(b * 16u + page) * 4u, first + page);
+        for (uint32_t page = 0; page < PB_PAGES_PER_BLOCK; page++)
+            put32(j->page_list.memory.cpu, (size_t)(b * PB_PAGES_PER_BLOCK + page) * 4u,
+                  first + page);
     }
     return 0;
 }
 
 static int build_parameter_buffer(struct agxw_g17_job *j)
 {
-    struct agxw_g17_job_object *objects[7] = {&j->pb_blocks[0], &j->pb_blocks[1], &j->pb_blocks[2],
-                                              &j->page_list, &j->metrics, &j->scene, &j->discard};
+    const uint32_t nb = job_pb_blocks(j);
+    struct agxw_g17_job_object *meta[4] = {&j->page_list, &j->metrics, &j->scene, &j->discard};
     int status;
     if (j->compact_next == 0u)
         j->compact_next = KERNEL_START; /* append after cold compute storage */
-    for (unsigned i = 0; i < 7u; i++)
-        if ((status = user_object(j, &j->compact_next, COMPACT_END, pb_object_bytes[i], 2,
-                                  AGXW_G17_JOB_MEM_PARAMETER, objects[i])) != 0)
+    for (uint32_t b = 0; b < nb; b++)
+        if ((status = user_object(j, &j->compact_next, COMPACT_END, PB_BLOCK_BYTES, 2,
+                                  AGXW_G17_JOB_MEM_PARAMETER, &j->pb_blocks[b])) != 0)
+            return status;
+    for (unsigned i = 0; i < 4u; i++)
+        if ((status = user_object(j, &j->compact_next, COMPACT_END, pb_meta_bytes[i], 2,
+                                  AGXW_G17_JOB_MEM_PARAMETER, meta[i])) != 0)
             return status;
     return encode_page_list(j);
 }
@@ -999,10 +1026,10 @@ static void record_placements(struct agxw_g17_job *j)
 
 static int validate_user_objects(struct agxw_g17_job *j)
 {
-    const struct agxw_g17_job_object *compact[14] = {
-        &j->pb_blocks[0], &j->pb_blocks[1], &j->pb_blocks[2], &j->page_list, &j->metrics,
-        &j->scene, &j->discard, &j->target, &j->tpc, &j->deflake, &j->ta_status,
-        &j->fragment_status, &j->auxiliary, &j->compute};
+    const uint32_t nb = job_pb_blocks(j);
+    const struct agxw_g17_job_object *compact[11] = {
+        &j->page_list, &j->metrics, &j->scene, &j->discard, &j->target, &j->tpc, &j->deflake,
+        &j->ta_status, &j->fragment_status, &j->auxiliary, &j->compute};
     int status;
     if ((status = validate_object(j, &j->usc_directory, COMPACT_END, KERNEL_END)) != 0 ||
         (status = validate_object(j, &j->usc_freelist, COMPACT_END, KERNEL_END)) != 0)
@@ -1010,7 +1037,10 @@ static int validate_user_objects(struct agxw_g17_job *j)
     for (uint32_t b = 0; b < USC_BLOCKS; b++)
         if ((status = validate_object(j, &j->usc_blocks[b], COMPACT_END, KERNEL_END)) != 0)
             return status;
-    for (unsigned i = 0; i < 14u; i++)
+    for (uint32_t b = 0; b < nb; b++)
+        if ((status = validate_object(j, &j->pb_blocks[b], KERNEL_START, COMPACT_END)) != 0)
+            return status;
+    for (unsigned i = 0; i < 11u; i++)
         if ((status = validate_object(j, compact[i], KERNEL_START, COMPACT_END)) != 0)
             return status;
     if (j->retired_target_count > AGXW_G17_JOB_RETIRED_TARGETS)
@@ -1125,23 +1155,25 @@ static void encode_usc_owner(struct agxw_g17_job *j, uint8_t *g)
  * the USC owner (pool state). The open and the hand-off scrub (item 92). */
 static int encode_allocator_records(struct agxw_g17_job *j, uint8_t *g)
 {
-    uint32_t bases[3];
+    const uint32_t nb = job_pb_blocks(j);
+    const uint32_t pages = job_pb_pages(j);
+    uint32_t bases[AGXW_G17_JOB_PB_BLOCKS_MAX];
     int status;
-    for (uint32_t b = 0; b < 3u; b++)
+    for (uint32_t b = 0; b < nb; b++)
         if ((status = block_base(j, j->pb_blocks[b].va, &bases[b])) != 0)
             return status;
-    for (uint32_t b = 0; b < 3u; b++)
+    for (uint32_t b = 0; b < nb; b++)
         put32(g, PM_BLOCKS + b * 8u, bases[b]);
-    put32(g, PM_SHARED, 3u);
-    put32(g, PM_SHARED + 4u, 3u);
+    put32(g, PM_SHARED, nb);
+    put32(g, PM_SHARED + 4u, nb);
     put32(g, PM_SHARED + 0x60u, 1u);
     put32(g, PM_COUNTER, 1u);
     put32(g, PM + 0xcu, PB_HARDWARE_ID);
     put32(g, PM + 0x30u, (uint32_t)PB_PAGE_LIST_BYTES);
-    put32(g, PM + 0x34u, PB_PAGE_COUNT);
+    put32(g, PM + 0x34u, pages);
     put32(g, PM + 0x38u, 1650u);
-    put32(g, PM + 0x3cu, 3u);
-    put32(g, PM + 0x54u, PB_PAGE_COUNT - 1u);
+    put32(g, PM + 0x3cu, nb);
+    put32(g, PM + 0x54u, pages - 1u);
     put32(g, PM + 0x58u, (uint32_t)PB_BLOCK_BYTES);
     put32(g, PM + 0x7cu, 1650u * 16u);
     put32(g, PM + 0x80u, 550u * 16u);
@@ -1368,7 +1400,7 @@ static int build_queues(struct agxw_g17_job *j)
  * needs them rewritten with it. */
 static int encode_slots(struct agxw_g17_job *j, uint32_t pb[4], uint64_t umad[4])
 {
-    if (agxw_g17_initial_parameter_buffer_descriptor(j->page_list.va, PB_PAGE_COUNT, pb) != 0)
+    if (agxw_g17_initial_parameter_buffer_descriptor(j->page_list.va, job_pb_pages(j), pb) != 0)
         return fail(j, AGXW_G17_JOB_ERR_ENCODE, j->page_list.va);
     umad[0] = j->usc_directory.va >> 7;
     umad[1] = (uint64_t)UNIT_COUNT << 32;
@@ -3317,15 +3349,18 @@ static void plan_add(struct agxw_g17_job_request *out, uint32_t *n, uint32_t pur
 
 /* build_rest's order on a device VM: build_usc, build_parameter_buffer,
  * build_target, compute storage, build_job_graph, build_queues. */
-uint32_t agxw_g17_job_memory_plan(uint32_t width, uint32_t height, uint16_t layers,
-                                  uint8_t utile_width, uint8_t utile_height,
-                                  struct agxw_g17_job_request *out, uint32_t capacity)
+uint32_t agxw_g17_job_memory_plan_ex(uint32_t width, uint32_t height, uint16_t layers,
+                                     uint8_t utile_width, uint8_t utile_height,
+                                     uint32_t pb_blocks,
+                                     struct agxw_g17_job_request *out, uint32_t capacity)
 {
     struct agxw_g17_target_layout layout;
     uint64_t target[6];
     uint32_t n = 0;
+    const uint32_t nb = pb_blocks == 0u ? AGXW_G17_JOB_PB_BLOCKS_DEFAULT : pb_blocks;
 
-    if (out == NULL || capacity < 2u + USC_BLOCKS + 7u + 6u + 1u + 2u + 4u ||
+    if (!pb_blocks_valid(pb_blocks) || out == NULL ||
+        capacity < 2u + USC_BLOCKS + nb + 4u + 6u + 1u + 2u + 4u ||
         target_object_bytes(width, height, layers, utile_width, utile_height, target, &layout) != 0)
         return 0;
     for (unsigned i = 0; i < 6u; i++)
@@ -3335,8 +3370,10 @@ uint32_t agxw_g17_job_memory_plan(uint32_t width, uint32_t height, uint16_t laye
     plan_add(out, &n, AGXW_G17_JOB_MEM_USC, PAGE);
     for (uint32_t b = 0; b < USC_BLOCKS; b++)
         plan_add(out, &n, AGXW_G17_JOB_MEM_USC, USC_BLOCK_BYTES);
-    for (unsigned i = 0; i < 7u; i++)
-        plan_add(out, &n, AGXW_G17_JOB_MEM_PARAMETER, pb_object_bytes[i]);
+    for (uint32_t b = 0; b < nb; b++)
+        plan_add(out, &n, AGXW_G17_JOB_MEM_PARAMETER, PB_BLOCK_BYTES);
+    for (unsigned i = 0; i < 4u; i++)
+        plan_add(out, &n, AGXW_G17_JOB_MEM_PARAMETER, pb_meta_bytes[i]);
     for (unsigned i = 0; i < 6u; i++)
         plan_add(out, &n, AGXW_G17_JOB_MEM_TARGET, target[i]);
     plan_add(out, &n, AGXW_G17_JOB_MEM_COMPUTE, COMPUTE_STORAGE_BYTES);
@@ -3349,15 +3386,31 @@ uint32_t agxw_g17_job_memory_plan(uint32_t width, uint32_t height, uint16_t laye
     return n;
 }
 
-uint32_t agxw_g17_job_pool_init(struct agxw_g17_job_pool *pool, uint32_t width, uint32_t height,
-                                uint16_t layers, uint8_t utile_width, uint8_t utile_height)
+uint32_t agxw_g17_job_memory_plan(uint32_t width, uint32_t height, uint16_t layers,
+                                  uint8_t utile_width, uint8_t utile_height,
+                                  struct agxw_g17_job_request *out, uint32_t capacity)
+{
+    return agxw_g17_job_memory_plan_ex(width, height, layers, utile_width, utile_height,
+                                       AGXW_G17_JOB_PB_BLOCKS_DEFAULT, out, capacity);
+}
+
+uint32_t agxw_g17_job_pool_init_ex(struct agxw_g17_job_pool *pool, uint32_t width, uint32_t height,
+                                   uint16_t layers, uint8_t utile_width, uint8_t utile_height,
+                                   uint32_t pb_blocks)
 {
     if (pool == NULL)
         return 0;
     memset(pool, 0, sizeof(*pool));
-    pool->count = agxw_g17_job_memory_plan(width, height, layers, utile_width, utile_height,
-                                           pool->plan, AGXW_G17_JOB_PLAN_MAX);
+    pool->count = agxw_g17_job_memory_plan_ex(width, height, layers, utile_width, utile_height,
+                                              pb_blocks, pool->plan, AGXW_G17_JOB_PLAN_MAX);
     return pool->count;
+}
+
+uint32_t agxw_g17_job_pool_init(struct agxw_g17_job_pool *pool, uint32_t width, uint32_t height,
+                                uint16_t layers, uint8_t utile_width, uint8_t utile_height)
+{
+    return agxw_g17_job_pool_init_ex(pool, width, height, layers, utile_width, utile_height,
+                                     AGXW_G17_JOB_PB_BLOCKS_DEFAULT);
 }
 
 int agxw_g17_job_pool_claim(struct agxw_g17_job_pool *pool, uint32_t index,
@@ -3429,15 +3482,17 @@ static int graph_owned(struct agxw_g17_job *j)
 }
 
 #define USER_OBJECTS AGXW_G17_JOB_MAX_USER_OBJECTS
-_Static_assert(USER_OBJECTS == 2u + USC_BLOCKS + 7u + 6u + 1u + AGXW_G17_JOB_RETIRED_TARGETS,
+_Static_assert(USER_OBJECTS ==
+                   2u + USC_BLOCKS + AGXW_G17_JOB_PB_BLOCKS_MAX + 4u + 6u + 1u +
+                       AGXW_G17_JOB_RETIRED_TARGETS,
                "complete job-owned mapping census");
 _Static_assert(AGXW_G17_JOB_JOURNAL == (1u << 8) && AGXW_G17_JOB_RETIRED_TARGETS == 2u * 8u,
                "bounded doubling from one page through the mapping limit");
 /* Every driver object the job placed in its VM (user_object), in build order. */
 static uint32_t user_objects(struct agxw_g17_job *j, struct agxw_g17_job_object *out[USER_OBJECTS])
 {
-    struct agxw_g17_job_object *rest[] = {&j->pb_blocks[0], &j->pb_blocks[1], &j->pb_blocks[2],
-                                          &j->page_list,    &j->metrics,      &j->scene,
+    const uint32_t nb = job_pb_blocks(j);
+    struct agxw_g17_job_object *rest[] = {&j->page_list,    &j->metrics,      &j->scene,
                                           &j->discard,      &j->target,       &j->tpc,
                                           &j->deflake,      &j->ta_status,    &j->fragment_status,
                                           &j->auxiliary,    &j->compute};
@@ -3447,12 +3502,22 @@ static uint32_t user_objects(struct agxw_g17_job *j, struct agxw_g17_job_object 
     for (uint32_t b = 0; b < USC_BLOCKS; b++)
         out[n++] = &j->usc_blocks[b];
     if (j->graphics_prepared)
+    {
+        for (uint32_t b = 0; b < nb; b++)
+            out[n++] = &j->pb_blocks[b];
         for (uint32_t i = 0; i + 1u < sizeof(rest) / sizeof(rest[0]); i++)
             out[n++] = rest[i];
+    }
     else
+    {
+        for (uint32_t b = 0; b < AGXW_G17_JOB_PB_BLOCKS_MAX; b++)
+            if (j->pb_blocks[b].mapped || j->pb_blocks[b].memory.cpu != NULL ||
+                j->pb_blocks[b].bytes || j->pb_blocks[b].va)
+                return 0;
         for (uint32_t i = 0; i + 1u < sizeof(rest) / sizeof(rest[0]); i++)
             if (rest[i]->mapped || rest[i]->memory.cpu != NULL || rest[i]->bytes || rest[i]->va)
                 return 0; /* an undeclared/partial graphics mapping is not absent */
+    }
     out[n++] = &j->compute;
     if (j->retired_target_count > AGXW_G17_JOB_RETIRED_TARGETS ||
         (!j->graphics_prepared && j->retired_target_count != 0u))
@@ -3963,7 +4028,8 @@ static int job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
     struct agxw_g17_job_generation *g;
     int status;
 
-    if (job == NULL || boot == NULL || ops == NULL || ops->allocate == NULL || gfx_data_view == NULL ||
+    if (job == NULL || boot == NULL || ops == NULL || ops->allocate == NULL ||
+        !pb_blocks_valid(ops->pb_block_count) || gfx_data_view == NULL ||
         vm == NULL || first == NULL || first_bytes == 0u)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (job->attempted)
@@ -4049,7 +4115,7 @@ int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *bo
     int status;
 
     if (job == NULL || boot == NULL || bundle == NULL || ops == NULL || ops->allocate == NULL ||
-        gfx_data_view == NULL || expect == NULL)
+        !pb_blocks_valid(ops->pb_block_count) || gfx_data_view == NULL || expect == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
     if (job->attempted)
         return AGXW_G17_JOB_ERR_STATE; /* single-shot: a second job needs a reboot */

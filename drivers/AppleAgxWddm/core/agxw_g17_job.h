@@ -47,7 +47,14 @@ extern "C" {
 /* Each of target/TPC can grow eight times: 16 KiB through 4 MiB.
  * Prior backing remains owned and participates in scrub/rebind. */
 #define AGXW_G17_JOB_RETIRED_TARGETS 16u
-#define AGXW_G17_JOB_MAX_USER_OBJECTS (35u + AGXW_G17_JOB_RETIRED_TARGETS)
+/* Parameter buffer (TVB) blocks: 512 KiB each (16 x 32 KiB pages). Default 3
+ * blocks (1.5 MiB) preserves offline unit-test placements; production G17
+ * sessions request up to 64 blocks (32 MiB, 1,024 pages) so high-triangle 3D
+ * workloads (>100K tris/frame) never overflow TVB during split TA. */
+#define AGXW_G17_JOB_PB_BLOCKS_DEFAULT 3u
+#define AGXW_G17_JOB_PB_BLOCKS_MAX 64u
+#define AGXW_G17_JOB_MAX_USER_OBJECTS \
+    (32u + AGXW_G17_JOB_PB_BLOCKS_MAX + AGXW_G17_JOB_RETIRED_TARGETS)
 #define AGXW_G17_JOB_SNAPSHOTS 5u
 #define AGXW_G17_JOB_TRACE_MAGIC UINT32_C(0x4a373147) /* 'G17J' */
 /* Version 3 (stage B) appends `waits`; every version 2 field keeps its offset.
@@ -117,6 +124,10 @@ struct agxw_g17_job_ops {
      * the PAs the job's VM translates them to. NULL: every compute is
      * refused (step WORDS, AGXW_G17_JOB_COMPUTE_WORDS_UNREADABLE). */
     int (*read_physical)(void *context, uint64_t physical, void *out, uint32_t bytes);
+    /* Parameter buffer block count (512 KiB per block). 0 selects
+     * AGXW_G17_JOB_PB_BLOCKS_DEFAULT (3 = 1.5 MiB); nonzero must be in
+     * [AGXW_G17_JOB_PB_BLOCKS_DEFAULT, AGXW_G17_JOB_PB_BLOCKS_MAX]. */
+    uint32_t pb_block_count;
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u
 /* Item 87: allocate only ever returns memory that is already zero and was
@@ -466,7 +477,7 @@ struct agxw_g17_job {
     uint32_t run_count;
     uint32_t context;
     struct agxw_g17_job_object usc_directory, usc_freelist, usc_blocks[19];
-    struct agxw_g17_job_object pb_blocks[3], page_list, metrics, scene, discard;
+    struct agxw_g17_job_object pb_blocks[AGXW_G17_JOB_PB_BLOCKS_MAX], page_list, metrics, scene, discard;
     struct agxw_g17_job_object target, tpc, deflake, ta_status, fragment_status, auxiliary;
     struct agxw_g17_job_object compute;
     struct agxw_g17_job_object retired_targets[AGXW_G17_JOB_RETIRED_TARGETS];
@@ -606,7 +617,7 @@ struct agxw_g17_job_request {
     uint32_t reserved;
     uint64_t bytes;
 };
-#define AGXW_G17_JOB_PLAN_MAX 48u
+#define AGXW_G17_JOB_PLAN_MAX 112u
 /* The first-command geometry the WDDM driver prewarms for: the J813 triangle
  * client's (gpu/g17-triangle-client): 256x256, one layer, 32x32 utiles. */
 #define AGXW_G17_JOB_PREWARM_WIDTH 256u
@@ -623,6 +634,10 @@ struct agxw_g17_job_request {
 uint32_t agxw_g17_job_memory_plan(uint32_t width, uint32_t height, uint16_t layers,
                                   uint8_t utile_width, uint8_t utile_height,
                                   struct agxw_g17_job_request *out, uint32_t capacity);
+uint32_t agxw_g17_job_memory_plan_ex(uint32_t width, uint32_t height, uint16_t layers,
+                                     uint8_t utile_width, uint8_t utile_height,
+                                     uint32_t pb_blocks,
+                                     struct agxw_g17_job_request *out, uint32_t capacity);
 
 /* Item 87: blocks made ahead of agxw_g17_job_open, one slot per plan entry.
  * Single-threaded: the caller serializes every call (the WDDM driver holds a
@@ -647,6 +662,9 @@ struct agxw_g17_job_pool {
  * slot count, 0 on a refused geometry (then every take misses). */
 uint32_t agxw_g17_job_pool_init(struct agxw_g17_job_pool *pool, uint32_t width, uint32_t height,
                                 uint16_t layers, uint8_t utile_width, uint8_t utile_height);
+uint32_t agxw_g17_job_pool_init_ex(struct agxw_g17_job_pool *pool, uint32_t width, uint32_t height,
+                                   uint16_t layers, uint8_t utile_width, uint8_t utile_height,
+                                   uint32_t pb_blocks);
 /* 1 and the slot's request when slot `index` needs backing (empty, or its
  * block was taken): the slot is then FILLING until agxw_g17_job_pool_publish.
  * 0 when there is nothing to do. */

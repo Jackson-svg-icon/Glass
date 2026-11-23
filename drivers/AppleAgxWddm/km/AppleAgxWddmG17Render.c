@@ -1828,7 +1828,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->LastTib = AGXW_G17R_TIB_NONE;
     st->IdleServiceMs = 16u;
     st->TaInlineMaxUs = 0u;
-    st->TaThreadPollMaxUs = 1500u;
+    st->TaThreadPollMaxUs = 4000u;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
     {
@@ -1841,7 +1841,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
             st->TaInlineMaxUs = value > 1000u ? 1000u : value;
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TaPollMaxUs",
                                    &value))
-            st->TaThreadPollMaxUs = value > 5000u ? 5000u : value;
+            st->TaThreadPollMaxUs = value > 10000u ? 10000u : value;
         /* AgxwG17ReserveVa is read once the journal can record a refusal
          * (AgxwG17rStartReserveVa, below). */
         /* 0.19.18.0 L2: refused command bytes are persisted only on opt-in. */
@@ -2521,7 +2521,9 @@ static VOID AgxwG17rRecordPool(AGXW_G17R_STATE *St, ULONG Where,
     AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_JOB_POOL, after.PrewarmStatus, Where,
                    agxw_g17_ddi_pool_detail(after.Hits - Before->Hits, after.Live - Before->Live,
                                             after.LiveUs - Before->LiveUs));
-    if (after.Hits != Before->Hits)
+    /* Item 50 shared context opens only one job per boot: skip refilling a
+     * second ~77 MiB contiguous pool copy that will never be consumed. */
+    if (after.Hits != Before->Hits && St->SharedContext == 0u)
         AgxwG17SessionPoolRefill(St->Adapter);
 }
 
