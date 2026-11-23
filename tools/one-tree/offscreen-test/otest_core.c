@@ -268,7 +268,8 @@ int
 otest_umd_path_ours(const char *path, const char *system_dir)
 {
     static const char store[] = "\\DriverStore\\FileRepository\\";
-    static const char dll[] = "AuroraD3D11Triton.dll";
+    static const char dll_native[] = "AuroraD3D11.dll";
+    static const char dll_triton[] = "AuroraD3D11Triton.dll";
     size_t sys_len, n, folder;
     const char *p;
 
@@ -300,7 +301,8 @@ otest_umd_path_ours(const char *path, const char *system_dir)
         return 0;
     p += folder + 1u;
     n -= folder + 1u;
-    return n == sizeof dll - 1u && ieq_n(p, dll, n);
+    return (n == sizeof dll_native - 1u && ieq_n(p, dll_native, n)) ||
+           (n == sizeof dll_triton - 1u && ieq_n(p, dll_triton, n));
 }
 
 const char *

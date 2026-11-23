@@ -532,7 +532,8 @@ static void
 check_not_preloaded(void)
 {
     static const WCHAR *const names[] = {L"d3d11.dll", L"dxgi.dll", L"d3dcompiler_47.dll",
-                                         L"AuroraD3D11Triton.dll", L"dxvk_d3d11.dll", L"dxvk_dxgi.dll",
+                                         L"AuroraD3D11.dll", L"AuroraD3D11Triton.dll",
+                                         L"dxvk_d3d11.dll", L"dxvk_dxgi.dll",
                                          L"vulkan-1.dll", L"vulkan_asahi.dll"};
 
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -839,7 +840,20 @@ wmain(int argc, wchar_t **wargv)
             fail_identity("luid-unreadable", "GetDesc", hr);
         if (desc.AdapterLuid.HighPart != g_luid.HighPart || desc.AdapterLuid.LowPart != g_luid.LowPart)
             fail_identity("luid-mismatch", NULL, S_OK);
-        umd = GetModuleHandleW(L"AuroraD3D11Triton.dll");
+        umd = GetModuleHandleW(L"AuroraD3D11.dll");
+        if (umd != NULL) {
+            static const WCHAR *const forbidden[] = {
+                L"AuroraD3D11Triton.dll", L"dxvk_d3d11.dll", L"dxvk_dxgi.dll",
+                L"vulkan-1.dll", L"vulkan_asahi.dll"};
+            for (size_t i = 0; i < sizeof forbidden / sizeof forbidden[0]; i++) {
+                if (GetModuleHandleW(forbidden[i]) != NULL) {
+                    to_utf8(forbidden[i], g_msg, sizeof g_msg);
+                    fail_identity("translation-layer-loaded", g_msg, S_OK);
+                }
+            }
+        } else {
+            umd = GetModuleHandleW(L"AuroraD3D11Triton.dll");
+        }
         if (umd == NULL)
             fail_identity("dll-not-loaded", NULL, S_OK);
         n = GetModuleFileNameW(umd, loaded, 2 * MAX_PATH);
