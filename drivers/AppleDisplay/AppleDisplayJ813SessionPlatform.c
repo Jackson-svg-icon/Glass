@@ -575,6 +575,17 @@ typedef struct _J813S_RUN {
     APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK ExternalCallback;
     PVOID ExternalCallbackContext;
     KEVENT StopEvent;
+    KEVENT ServiceWakeEvent;
+    PEX_TIMER ServiceTimer;
+    volatile LONG PendingSwap;
+    uint64_t LastVBlankUs;
+    WORK_QUEUE_ITEM RecordWorkItem;
+    volatile LONG RecordWorkBusy;
+    KEVENT RecordWorkDoneEvent;
+    UCHAR *RecordWriteBuf;
+    UCHAR OwnerWriteBuf[ASI_J813_OWNER_RECORD_SIZE];
+    SIZE_T RecordWriteSize;
+    BOOLEAN RecordWriteFlush;
     PKTHREAD Thread;
     volatile LONG Dirty;
     uint64_t LastServiceUs;
@@ -824,8 +835,14 @@ static VOID J813sClose(PJ813S_RUN Run)
     J813sUnmapAll(&Run->C);
     /* Item 9: page allocations and DART tables handed to the DCP stay
      * allocated for the boot. The session bookkeeping is not DMA memory. */
+    if (Run->ServiceTimer != NULL) {
+        (VOID)ExDeleteTimer(Run->ServiceTimer, TRUE, TRUE, NULL);
+        Run->ServiceTimer = NULL;
+    }
     if (Run->Session != NULL)
         ExFreePoolWithTag(Run->Session, J813S_TAG);
+    if (Run->RecordWriteBuf != NULL)
+        ExFreePoolWithTag(Run->RecordWriteBuf, J813S_TAG);
     if (Run->Record != NULL)
         ExFreePoolWithTag(Run->Record, J813S_TAG);
     if (Run->Gate != NULL)
@@ -855,6 +872,8 @@ static PJ813S_RUN J813sOpen(PDEVICE_OBJECT Pdo, ULONG Arm,
                                 J813S_TAG);
     Run->Record = ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                   ASI_J813_GATE_RECORD_MAX, J813S_TAG);
+    Run->RecordWriteBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                          ASI_J813_GATE_RECORD_MAX, J813S_TAG);
     if (Run->Gate == NULL || Run->Record == NULL) {
         J813sClose(Run);
         return NULL;
@@ -1032,8 +1051,21 @@ NTSTATUS AppleDisplayJ813SessionGateRun(
 
 /* ---- Gate 6: the panel owner ---- */
 
-#define J813S_SERVICE_PERIOD_100NS (-20000LL)   /* 2 ms (item 33) */
+#define J813S_SERVICE_PERIOD_US UINT64_C(2000)  /* 2 ms idle (item 33) */
+#define J813S_SERVICE_ACTIVE_APPROACH_US UINT64_C(1000)
+#define J813S_SERVICE_ACTIVE_WINDOW_US UINT64_C(250)
+#define J813S_VBLANK_WINDOW_START_US UINT64_C(13000)
+#define J813S_SERVICE_PERIOD_100NS (-20000LL)   /* 2 ms fallback (item 33) */
 #define J813S_RECORD_PERIOD_US UINT64_C(10000000)
+
+static VOID J813sServiceTimerCallback(PEX_TIMER Timer, PVOID Context)
+{
+    PJ813S_RUN Run = Context;
+
+    UNREFERENCED_PARAMETER(Timer);
+    if (Run != NULL)
+        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+}
 
 static VOID J813sLock(PJ813S_RUN Run)
 {
@@ -1071,25 +1103,89 @@ static uint32_t J813sClampUs(uint64_t Us)
     return Us > MAXULONG ? MAXULONG : (uint32_t)Us;
 }
 
+static VOID J813sRecordWriteWorker(PVOID Context)
+{
+    PJ813S_RUN Run = Context;
+    uint64_t Wrote = J813sNowUs(NULL);
+    SIZE_T Size = Run->RecordWriteSize;
+    BOOLEAN Flush = Run->RecordWriteFlush;
+
+    if (Size != 0 && Run->RecordWriteBuf != NULL)
+        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813SessionV1",
+                               Run->RecordWriteBuf, (ULONG)Size, Flush);
+    if (J813S_OWNER_ARM(Run->Arm))
+        (VOID)J813sWriteRecord(Run->Pdo, L"AppleDisplayJ813OwnerV1",
+                               Run->OwnerWriteBuf,
+                               sizeof(Run->OwnerWriteBuf), Flush);
+    Wrote = J813sNowUs(NULL) - Wrote;
+    J813sLock(Run);
+    Run->Owner.record_writes++;
+    Run->Owner.record_write_total_us += Wrote;
+    if (Wrote > Run->Owner.max_record_write_us)
+        Run->Owner.max_record_write_us = J813sClampUs(Wrote);
+    J813sUnlock(Run);
+    (VOID)InterlockedExchange(&Run->RecordWorkBusy, 0);
+    (VOID)KeSetEvent(&Run->RecordWorkDoneEvent, IO_NO_INCREMENT, FALSE);
+}
+
 static VOID J813sServiceThread(PVOID Context)
 {
     PJ813S_RUN Run = Context;
     LARGE_INTEGER Period;
+    PVOID WaitObjects[2];
     uint64_t LastRecord = J813sNowUs(NULL);
     uint32_t PriorServiceUs = 0, PriorRecordUs = 0;
 
+    /* Run at LOW_REALTIME_PRIORITY (16) alongside GPU completion so D590
+     * swap completions reach DWM before the next 60 Hz VBlank deadline. */
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+
+    WaitObjects[0] = &Run->StopEvent;
+    WaitObjects[1] = &Run->ServiceWakeEvent;
     Period.QuadPart = J813S_SERVICE_PERIOD_100NS;
     for (;;) {
         uint64_t Slept = J813sNowUs(NULL), Woke, Wrote;
-        NTSTATUS Wait = KeWaitForSingleObject(&Run->StopEvent, Executive,
-                                              KernelMode, FALSE, &Period);
+        uint64_t TargetUs = J813S_SERVICE_PERIOD_US;
+        NTSTATUS Wait;
         uint32_t Handled = 0;
+        uint32_t FrameDoneBefore, NitsBefore;
         uint64_t Now;
         SIZE_T Size = 0;
-        BOOLEAN Write, Dirty;
+        BOOLEAN Write, Dirty, QueuedAsync = FALSE;
 
-        if (Wait == STATUS_SUCCESS)
-            break;
+        if (InterlockedCompareExchange(&Run->PendingSwap, 0, 0) != 0) {
+            uint64_t LastVb = Run->LastVBlankUs;
+            if (LastVb != 0 && Slept >= LastVb &&
+                Slept - LastVb < J813S_VBLANK_WINDOW_START_US) {
+                uint64_t UntilWindow =
+                    J813S_VBLANK_WINDOW_START_US - (Slept - LastVb);
+                TargetUs = UntilWindow > J813S_SERVICE_ACTIVE_APPROACH_US
+                               ? J813S_SERVICE_ACTIVE_APPROACH_US
+                               : (UntilWindow > J813S_SERVICE_ACTIVE_WINDOW_US
+                                      ? UntilWindow
+                                      : J813S_SERVICE_ACTIVE_WINDOW_US);
+            } else {
+                TargetUs = J813S_SERVICE_ACTIVE_WINDOW_US;
+            }
+        }
+
+        if (Run->ServiceTimer != NULL) {
+            /* EX_TIMER_HIGH_RESOLUTION honours sub-ms intervals instead of
+             * quantizing 2 ms sleeps to the 15.6 ms system clock tick. */
+            (VOID)ExSetTimer(Run->ServiceTimer,
+                             -(LONGLONG)TargetUs * 10LL, 0, NULL);
+            Wait = KeWaitForMultipleObjects(2, WaitObjects, WaitAny,
+                                            Executive, KernelMode, FALSE,
+                                            NULL, NULL);
+            (VOID)ExCancelTimer(Run->ServiceTimer, NULL);
+            if (Wait == STATUS_WAIT_0)
+                break;
+        } else {
+            Wait = KeWaitForSingleObject(&Run->StopEvent, Executive,
+                                         KernelMode, FALSE, &Period);
+            if (Wait == STATUS_SUCCESS)
+                break;
+        }
         Woke = J813sNowUs(NULL);
         J813sLock(Run);
         if (Run->Stopped) {
@@ -1097,12 +1193,12 @@ static VOID J813sServiceThread(PVOID Context)
             break;
         }
         Now = J813sNowUs(NULL);
-        /* Item 79: the gap is scheduling lateness (woke after the 2 ms
+        /* Item 79: the gap is scheduling lateness (woke after the target
          * period) plus waiting for the owner lock (a swap holding it). */
-        if (Woke - Slept > 2000u &&
-            Woke - Slept - 2000u > Run->Owner.max_sched_late_us)
+        if (Woke - Slept > TargetUs &&
+            Woke - Slept - TargetUs > Run->Owner.max_sched_late_us)
             Run->Owner.max_sched_late_us =
-                J813sClampUs(Woke - Slept - 2000u);
+                J813sClampUs(Woke - Slept - TargetUs);
         if (Now - Woke > Run->Owner.max_lock_wait_us)
             Run->Owner.max_lock_wait_us =
                 J813sClampUs(Now - Woke);
@@ -1113,28 +1209,51 @@ static VOID J813sServiceThread(PVOID Context)
             Run->Owner.gap_prior_service_us = PriorServiceUs;
             Run->Owner.gap_prior_record_us = PriorRecordUs;
             Run->Owner.gap_sched_late_us = J813sClampUs(
-                Woke - Slept > 2000u ? Woke - Slept - 2000u : 0u);
+                Woke - Slept > TargetUs ? Woke - Slept - TargetUs : 0u);
             Run->Owner.gap_lock_wait_us = J813sClampUs(Now - Woke);
         }
         Run->LastServiceUs = Now;
+        FrameDoneBefore = Run->Session->frame_done_count;
+        NitsBefore = Run->Session->client.nits_reports;
         Run->Gate->service_status =
             asi_j813_session_service(Run->Session, 64, &Handled);
         Run->Gate->service_rounds++;
         Run->Gate->service_messages += Handled;
+        if (Run->Session->frame_done_count != FrameDoneBefore ||
+            Run->Session->client.nits_reports != NitsBefore)
+            Run->LastVBlankUs = Woke;
+        (VOID)InterlockedExchange(
+            &Run->PendingSwap,
+            (Run->External.pending || Run->Owner.flip.in_flight) ? 1 : 0);
         Dirty = InterlockedExchange(&Run->Dirty, 0) != 0;
         Write = Dirty || Now - LastRecord >= J813S_RECORD_PERIOD_US;
-        if (Write)
+        if (Write) {
             Size = J813sSerialize(Run);
+            if (!Dirty && Run->RecordWriteBuf != NULL &&
+                InterlockedCompareExchange(&Run->RecordWorkBusy, 1, 0) == 0) {
+                if (Size != 0)
+                    RtlCopyMemory(Run->RecordWriteBuf, Run->Record, Size);
+                RtlCopyMemory(Run->OwnerWriteBuf, Run->OwnerRecord,
+                              sizeof(Run->OwnerWriteBuf));
+                Run->RecordWriteSize = Size;
+                Run->RecordWriteFlush = FALSE;
+                (VOID)KeClearEvent(&Run->RecordWorkDoneEvent);
+                QueuedAsync = TRUE;
+                LastRecord = Now;
+            }
+        }
         PriorServiceUs = J813sClampUs(J813sNowUs(NULL) - Now);
         J813sUnlock(Run);
         J813sDeliver(Run);
         PriorRecordUs = 0;
-        if (Write) {
-            /* PASSIVE_LEVEL here, never under AppleDisplay's fast mutex.
-             * A period-only write is not flushed (0.20.3.0 U3); a dirty
-             * one is. */
+        if (QueuedAsync) {
+            /* Offload periodic registry persistence to DelayedWorkQueue so
+             * the realtime D590 service thread never stalls ~20 ms on disk. */
+            ExQueueWorkItem(&Run->RecordWorkItem, DelayedWorkQueue);
+        } else if (Write && Dirty) {
+            /* Rare dirty event (power/brightness/error): flush now. */
             Wrote = J813sNowUs(NULL);
-            (VOID)J813sWriteRecords(Run, Size, Dirty);
+            (VOID)J813sWriteRecords(Run, Size, TRUE);
             LastRecord = Now;
             Wrote = J813sNowUs(NULL) - Wrote;
             PriorRecordUs = J813sClampUs(Wrote);
@@ -1206,6 +1325,11 @@ NTSTATUS AppleDisplayJ813OwnerStart(
         KeInitializeMutex(&Run->CallbackLock, 0);
         asi_j813_external_init(&Run->External);
         KeInitializeEvent(&Run->StopEvent, NotificationEvent, FALSE);
+        KeInitializeEvent(&Run->ServiceWakeEvent, SynchronizationEvent, FALSE);
+        KeInitializeEvent(&Run->RecordWorkDoneEvent, NotificationEvent, TRUE);
+        ExInitializeWorkItem(&Run->RecordWorkItem, J813sRecordWriteWorker, Run);
+        Run->ServiceTimer = ExAllocateTimer(J813sServiceTimerCallback, Run,
+                                            EX_TIMER_HIGH_RESOLUTION);
         InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL,
                                    NULL);
         Status = PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Attributes,
@@ -1655,6 +1779,12 @@ VOID AppleDisplayJ813OwnerStop(VOID)
         ObDereferenceObject(Run->Thread);
         Run->Thread = NULL;
     }
+    (VOID)KeWaitForSingleObject(&Run->RecordWorkDoneEvent, Executive,
+                                KernelMode, FALSE, NULL);
+    if (Run->ServiceTimer != NULL) {
+        (VOID)ExDeleteTimer(Run->ServiceTimer, TRUE, TRUE, NULL);
+        Run->ServiceTimer = NULL;
+    }
     J813sLock(Run);
     /* Item 66: the POST framebuffer back on the panel before BasicDisplay
      * draws into it again. */
@@ -1808,6 +1938,10 @@ NTSTATUS AppleDisplayJ813ScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
         ? STATUS_DEVICE_NOT_READY
         : J813sExternalStatus(asi_j813_external_present(&Run->External,
             (uint64_t)(ULONG_PTR)Handle, Run->Owner.saved_nits, SwapId));
+    if (Run->External.pending) {
+        (VOID)InterlockedExchange(&Run->PendingSwap, 1);
+        (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
     J813sUnlock(Run);
     J813sDeliver(Run);
     return Status;
