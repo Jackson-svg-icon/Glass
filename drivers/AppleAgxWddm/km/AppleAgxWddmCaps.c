@@ -533,22 +533,29 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
         /* VidMm may select its 64 KiB leaf format only when both allocation
          * alignment/size and the resident segment advertise this capability. */
         seg->Flags.Use64KBPages = 1;
-        /* Native render BOs may move between this aperture and the local memory
-         * segment. VidMm rejects a supported segment set that mixes a budgeted
-         * segment with one outside both budget groups, so classify the system
-         * memory aperture as non-local and the reserved memory segment as local. */
-        seg->Flags.NonLocalBudgetGroup = 1;
         seg->Size = Adapter->ApertureSegmentSize;
         seg->CommitLimit = Adapter->ApertureSegmentSize;
         if (segmentCount == 1u) {
+            /* 0.49.1.0: Pure 1-segment UMA (zero static VRAM carveout).
+             * WDDM 2.x VidMm requires at least one LocalBudgetGroup segment;
+             * classifying the sole unified aperture as LocalBudgetGroup gives
+             * DXGI/games the full dynamic ~7.5 GiB UMA budget and avoids
+             * dxgmms2 divide-by-zero (0x7E/0xC0000094) when querying LOCAL. */
+            seg->Flags.LocalBudgetGroup = 1;
+            seg->Flags.NonLocalBudgetGroup = 0;
             /* No scanout on the render-only adapter (Basic Display keeps it);
-             * unified J813 still owns scanout even in 1-segment fallback. */
+             * unified J813 still owns scanout even in 1-segment Pure UMA. */
             seg->Flags.DirectFlip = AgxwIsJ813UnifiedOwner(Adapter) ? 1 : 0;
             AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_QUERY_SEGMENT,
                                  AGXW_G17_REASON_OK, STATUS_SUCCESS, 0u,
                                  segmentCount | ((ULONGLONG)seg->Size << 8));
             return STATUS_SUCCESS;
         }
+        /* Native render BOs may move between this aperture and the local memory
+         * segment. VidMm rejects a supported segment set that mixes a budgeted
+         * segment with one outside both budget groups, so classify the system
+         * memory aperture as non-local and the reserved memory segment as local. */
+        seg->Flags.NonLocalBudgetGroup = 1;
 
         if (g17Local) {
             uint64_t poolBase = Adapter->BackingPoolPartition.vidmm_local_base;

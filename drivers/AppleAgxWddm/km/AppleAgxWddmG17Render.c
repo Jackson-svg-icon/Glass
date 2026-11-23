@@ -166,6 +166,22 @@ typedef struct _AGXW_G17R_TABLE {
     PUCHAR Cpu;
 } AGXW_G17R_TABLE;
 
+#define AGXW_G17R_UMA_BUCKETS 4096u
+#define AGXW_G17R_UMA_TAG 'uG7A'
+#define AGXW_G17R_UMA_ALLOC_BYTES (AGXW_G17R_PAGE * 2u)
+
+typedef struct _AGXW_G17_UMA_SLAB {
+    struct _AGXW_G17_UMA_SLAB *CpuNext;
+    struct _AGXW_G17_UMA_SLAB *SharedNext;
+    struct _AGXW_G17_UMA_SLAB *RetireNext;
+    PVOID RawBase;
+    PVOID AlignedCpu;
+    uint64_t Physical;
+    uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES];
+    LONG RefCount;
+    BOOLEAN Shared;
+} AGXW_G17_UMA_SLAB;
+
 /* Only metadata for committed edits. No CPU pointers or PTE contents leave
  * this history. The submitter can report only edits for its own process. */
 typedef struct _AGXW_LEAF_EDIT {
@@ -383,6 +399,16 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG DieTempDeciC;  /* tenths of a degree C from SMC TVD0 */
     volatile LONG ThermalLevel;  /* 0=Normal, 1=Warm, 2=Hot, 3=Critical */
     volatile LONG ThermalEffortCap;
+    /* 0.49.0.0: reclaimable, TLB-safe, refcounted dynamic UMA shadow slabs. */
+    AGXW_G17_UMA_SLAB **UmaCpuBuckets;
+    AGXW_G17_UMA_SLAB **UmaSharedBuckets;
+    AGXW_G17_UMA_SLAB *UmaRetireHead;
+    volatile LONG UmaSlabsLive;
+    volatile LONG UmaSlabsPeak;
+    volatile LONG UmaSlabsLeased;
+    volatile LONG UmaSlabsFreed;
+    volatile LONG UmaSharedHits;
+    volatile LONG UmaRetirePending;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 #define AGXW_G17R_TIMESTAMPS_OFFSET 0x38000u
@@ -1220,7 +1246,7 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[52] = {
+    static const PCWSTR names[59] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1238,9 +1264,11 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17DiagIsrEnters",   L"AgxwG17DiagIsrExits",    L"AgxwG17DiagSyncState",
         L"AgxwG17ActualPstate",    L"AgxwG17TgtPstate",       L"AgxwG17FreqMhz",
         L"AgxwG17LimiterMask",     L"AgxwG17GpuPowerMw",      L"AgxwG17Effort",
-        L"AgxwG17GpuTempDeciC"};
+        L"AgxwG17GpuTempDeciC",    L"AgxwG17ApertureMb",      L"AgxwG17UmaSlabsLive",
+        L"AgxwG17UmaSlabsPeak",    L"AgxwG17UmaSlabsLeased",  L"AgxwG17UmaSlabsFreed",
+        L"AgxwG17UmaSharedHits",   L"AgxwG17UmaRetirePending"};
     UNICODE_STRING name;
-    ULONG values[52];
+    ULONG values[59];
     struct agxw_g17_perf_snapshot perf;
     LONG64 cnt, totalUs, prepCnt, prepUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
@@ -1319,6 +1347,13 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[49] = perf.gpu_power_mw;
     values[50] = perf.effort;
     values[51] = (ULONG)InterlockedCompareExchange(&St->GpuTempDeciC, 0, 0);
+    values[52] = (ULONG)(Adapter->ApertureSegmentSize / (1024u * 1024u));
+    values[53] = (ULONG)InterlockedCompareExchange(&St->UmaSlabsLive, 0, 0);
+    values[54] = (ULONG)InterlockedCompareExchange(&St->UmaSlabsPeak, 0, 0);
+    values[55] = (ULONG)InterlockedCompareExchange(&St->UmaSlabsLeased, 0, 0);
+    values[56] = (ULONG)InterlockedCompareExchange(&St->UmaSlabsFreed, 0, 0);
+    values[57] = (ULONG)InterlockedCompareExchange(&St->UmaSharedHits, 0, 0);
+    values[58] = (ULONG)InterlockedCompareExchange(&St->UmaRetirePending, 0, 0);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -2037,6 +2072,23 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->ThermalEffortCap = (LONG)AGXW_G17_EFFORT_MAX;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
+    st->UmaCpuBuckets = (AGXW_G17_UMA_SLAB **)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)AGXW_G17R_UMA_BUCKETS * sizeof(AGXW_G17_UMA_SLAB *),
+        AGXW_G17R_UMA_TAG);
+    st->UmaSharedBuckets = (AGXW_G17_UMA_SLAB **)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)AGXW_G17R_UMA_BUCKETS * sizeof(AGXW_G17_UMA_SLAB *),
+        AGXW_G17R_UMA_TAG);
+    if (st->UmaCpuBuckets == NULL || st->UmaSharedBuckets == NULL)
+    {
+        if (st->UmaCpuBuckets != NULL)
+            ExFreePoolWithTag(st->UmaCpuBuckets, AGXW_G17R_UMA_TAG);
+        if (st->UmaSharedBuckets != NULL)
+            ExFreePoolWithTag(st->UmaSharedBuckets, AGXW_G17R_UMA_TAG);
+        ExFreePoolWithTag(st, AGXW_G17R_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     {
         ULONG value = 0;
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleServiceMs",
@@ -2431,6 +2483,43 @@ BOOLEAN AgxwG17RenderProcessPublishedLocked(PAGXW_ADAPTER Adapter, HANDLE Proces
     return TRUE;
 }
 
+static ULONG AgxwG17rUmaCpuBucket(PVOID CpuAddress)
+{
+    ULONG_PTR page = ((ULONG_PTR)CpuAddress) >> 14;
+    return (ULONG)((page ^ (page >> 12) ^ (page >> 24)) & (AGXW_G17R_UMA_BUCKETS - 1u));
+}
+
+static ULONG AgxwG17rUmaSharedBucket(uint64_t Pa0)
+{
+    uint64_t page = Pa0 >> 12;
+    return (ULONG)((page ^ (page >> 12) ^ (page >> 24)) & (AGXW_G17R_UMA_BUCKETS - 1u));
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderDrainRetiredUmaSlabsLocked(PAGXW_ADAPTER Adapter, BOOLEAN FlushTlbFirst)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    AGXW_G17_UMA_SLAB *slab;
+
+    if (st == NULL || st->UmaRetireHead == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (FlushTlbFirst && InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0)
+        AgxwG17SessionTlbiAll();
+    slab = st->UmaRetireHead;
+    st->UmaRetireHead = NULL;
+    while (slab != NULL)
+    {
+        AGXW_G17_UMA_SLAB *next = slab->RetireNext;
+        MmFreeContiguousMemorySpecifyCache(slab->RawBase, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
+        ExFreePoolWithTag(slab, AGXW_G17R_UMA_TAG);
+        (VOID)InterlockedDecrement(&st->UmaRetirePending);
+        (VOID)InterlockedDecrement(&st->UmaSlabsLive);
+        (VOID)InterlockedIncrement(&st->UmaSlabsFreed);
+        slab = next;
+    }
+    (VOID)InterlockedExchange(&st->JournalDirty, 1);
+}
+
 _Use_decl_annotations_
 VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context)
 {
@@ -2447,6 +2536,8 @@ VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context)
     }
     if (st != NULL)
     {
+        if (st->UmaRetireHead != NULL)
+            AgxwG17RenderDrainRetiredUmaSlabsLocked(Adapter, Context != 0u);
         (VOID)InterlockedIncrement(&st->FlushTlb);
         (VOID)InterlockedExchange(&st->JournalDirty, 1);
     }
@@ -2463,41 +2554,180 @@ VOID AgxwG17RenderNoteFlushTlb(PAGXW_ADAPTER Adapter)
         AgxwG17SessionTlbiAll();
     if (st != NULL)
     {
+        if (st->UmaRetireHead != NULL)
+            AgxwG17RenderDrainRetiredUmaSlabsLocked(Adapter, FALSE);
         (VOID)InterlockedIncrement(&st->FlushTlb);
         (VOID)InterlockedExchange(&st->JournalDirty, 1);
     }
 }
 
-/* ---- Shadow leases (BuildPagingBuffer, DeviceLock held) ----------------------------- */
+/* ---- Dynamic UMA shadow slabs (BuildPagingBuffer, DeviceLock held, PASSIVE) --------- */
 
 _Use_decl_annotations_
-NTSTATUS AgxwG17RenderLeaseShadowPage(PAGXW_ADAPTER Adapter, uint64_t *Physical,
-                                      PVOID *CpuAddress)
+NTSTATUS AgxwG17RenderLeaseShadowPageEx(
+    PAGXW_ADAPTER Adapter,
+    const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES],
+    BOOLEAN Shared,
+    uint64_t *Physical,
+    PVOID *CpuAddress,
+    BOOLEAN *ExistingOut)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
-    uint64_t pa = 0;
-    PUCHAR cpu;
+    PHYSICAL_ADDRESS low, high, boundary;
+    PVOID raw, aligned;
+    uint64_t pa;
+    AGXW_G17_UMA_SLAB *slab;
+    ULONG cpuBucket;
+    LONG live, peak;
+    BOOLEAN trackShared = Shared && SourcePa != NULL && SourcePa[0] != 0u;
 
     if (Physical != NULL)
-        *Physical = 0;
+        *Physical = 0u;
     if (CpuAddress != NULL)
         *CpuAddress = NULL;
-    if (st == NULL || Physical == NULL || CpuAddress == NULL)
+    if (ExistingOut != NULL)
+        *ExistingOut = FALSE;
+    if (st == NULL || Physical == NULL || CpuAddress == NULL ||
+        st->UmaCpuBuckets == NULL || st->UmaSharedBuckets == NULL ||
+        KeGetCurrentIrql() > APC_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
-    cpu = AgxwG17SessionAllocate(AGXW_G17R_PAGE, FALSE, &pa);
-    if (cpu == NULL)
+
+    if (trackShared)
+    {
+        ULONG sBucket = AgxwG17rUmaSharedBucket(SourcePa[0]);
+        for (slab = st->UmaSharedBuckets[sBucket]; slab != NULL; slab = slab->SharedNext)
+        {
+            if (slab->SourcePa[0] == SourcePa[0] &&
+                slab->SourcePa[1] == SourcePa[1] &&
+                slab->SourcePa[2] == SourcePa[2] &&
+                slab->SourcePa[3] == SourcePa[3])
+            {
+                slab->RefCount++;
+                (VOID)InterlockedIncrement(&st->UmaSharedHits);
+                (VOID)InterlockedExchange(&st->JournalDirty, 1);
+                *Physical = slab->Physical;
+                *CpuAddress = slab->AlignedCpu;
+                if (ExistingOut != NULL)
+                    *ExistingOut = TRUE;
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+
+    low.QuadPart = 0;
+    high.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
+    boundary.QuadPart = 0;
+    raw = MmAllocateContiguousMemorySpecifyCacheNode(
+        AGXW_G17R_UMA_ALLOC_BYTES, low, high, boundary, MmCached, MM_ANY_NODE_OK);
+    if (raw == NULL)
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_ALLOCATION,
                        STATUS_INSUFFICIENT_RESOURCES, 0, 0);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    (VOID)InterlockedIncrement(&st->ShadowLive);
-    (VOID)InterlockedIncrement(&st->ShadowLeases);
-    AgxwG17rRecord(st, AGXW_G17_DDI_BUILD_PAGING, AGXW_G17_REASON_SHADOW_LEASE, STATUS_SUCCESS,
-                   0, pa);
+    aligned = (PVOID)(((ULONG_PTR)raw + (AGXW_G17R_PAGE - 1u)) &
+                      ~(ULONG_PTR)(AGXW_G17R_PAGE - 1u));
+    pa = (uint64_t)MmGetPhysicalAddress(aligned).QuadPart;
+    if (pa == 0u || (pa & (AGXW_G17R_PAGE - 1u)) != 0u || pa >= (UINT64_C(1) << 42))
+    {
+        MmFreeContiguousMemorySpecifyCache(raw, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
+        return STATUS_DRIVER_INTERNAL_ERROR;
+    }
+    RtlZeroMemory(aligned, AGXW_G17R_PAGE);
+    KeMemoryBarrier();
+
+    slab = (AGXW_G17_UMA_SLAB *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*slab), AGXW_G17R_UMA_TAG);
+    if (slab == NULL)
+    {
+        MmFreeContiguousMemorySpecifyCache(raw, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    slab->RawBase = raw;
+    slab->AlignedCpu = aligned;
+    slab->Physical = pa;
+    slab->RefCount = 1;
+    slab->Shared = trackShared;
+    if (trackShared)
+    {
+        ULONG sBucket = AgxwG17rUmaSharedBucket(SourcePa[0]);
+        for (SIZE_T i = 0u; i < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; i++)
+            slab->SourcePa[i] = SourcePa[i];
+        slab->SharedNext = st->UmaSharedBuckets[sBucket];
+        st->UmaSharedBuckets[sBucket] = slab;
+    }
+    cpuBucket = AgxwG17rUmaCpuBucket(aligned);
+    slab->CpuNext = st->UmaCpuBuckets[cpuBucket];
+    st->UmaCpuBuckets[cpuBucket] = slab;
+
+    live = InterlockedIncrement(&st->UmaSlabsLive);
+    (VOID)InterlockedIncrement(&st->UmaSlabsLeased);
+    do {
+        peak = InterlockedCompareExchange(&st->UmaSlabsPeak, 0, 0);
+        if (live <= peak)
+            break;
+    } while (InterlockedCompareExchange(&st->UmaSlabsPeak, live, peak) != peak);
+    (VOID)InterlockedExchange(&st->JournalDirty, 1);
+
     *Physical = pa;
-    *CpuAddress = cpu;
+    *CpuAddress = aligned;
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwG17RenderLeaseShadowPage(PAGXW_ADAPTER Adapter, uint64_t *Physical,
+                                      PVOID *CpuAddress)
+{
+    return AgxwG17RenderLeaseShadowPageEx(Adapter, NULL, FALSE, Physical, CpuAddress, NULL);
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderShadowReleasedEx(PAGXW_ADAPTER Adapter, PVOID CpuAddress, BOOLEAN Immediate)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    ULONG cpuBucket;
+    AGXW_G17_UMA_SLAB **link;
+    AGXW_G17_UMA_SLAB *slab;
+
+    if (st == NULL || CpuAddress == NULL || st->UmaCpuBuckets == NULL)
+        return;
+    cpuBucket = AgxwG17rUmaCpuBucket(CpuAddress);
+    link = &st->UmaCpuBuckets[cpuBucket];
+    while (*link != NULL && (*link)->AlignedCpu != CpuAddress)
+        link = &(*link)->CpuNext;
+    slab = *link;
+    if (slab == NULL)
+        return;
+    if (--slab->RefCount > 0)
+        return;
+
+    *link = slab->CpuNext;
+    slab->CpuNext = NULL;
+    if (slab->Shared && st->UmaSharedBuckets != NULL)
+    {
+        ULONG sBucket = AgxwG17rUmaSharedBucket(slab->SourcePa[0]);
+        AGXW_G17_UMA_SLAB **slink = &st->UmaSharedBuckets[sBucket];
+        while (*slink != NULL && *slink != slab)
+            slink = &(*slink)->SharedNext;
+        if (*slink == slab)
+            *slink = slab->SharedNext;
+        slab->SharedNext = NULL;
+    }
+
+    if (Immediate && KeGetCurrentIrql() <= APC_LEVEL)
+    {
+        MmFreeContiguousMemorySpecifyCache(slab->RawBase, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
+        ExFreePoolWithTag(slab, AGXW_G17R_UMA_TAG);
+        (VOID)InterlockedDecrement(&st->UmaSlabsLive);
+        (VOID)InterlockedIncrement(&st->UmaSlabsFreed);
+    }
+    else
+    {
+        slab->RetireNext = st->UmaRetireHead;
+        st->UmaRetireHead = slab;
+        (VOID)InterlockedIncrement(&st->UmaRetirePending);
+    }
+    (VOID)InterlockedExchange(&st->JournalDirty, 1);
 }
 
 _Use_decl_annotations_
@@ -2508,7 +2738,6 @@ VOID AgxwG17RenderShadowReleased(PAGXW_ADAPTER Adapter)
 
     if (st == NULL)
         return;
-    /* The page itself is retained: it was GPU-visible. */
     do
     {
         live = InterlockedCompareExchange(&st->ShadowLive, 0, 0);

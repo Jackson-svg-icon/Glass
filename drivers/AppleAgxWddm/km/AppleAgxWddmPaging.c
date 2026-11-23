@@ -20,7 +20,11 @@
 #include "agxw_g17_boot.h"
 #include "agxw_g17_compute.h"
 
-C_ASSERT(AGXW_APERTURE_MAPPING_CAPACITY == AGXW_APERTURE_SEGMENT_SIZE / 4096u);
+/* Dynamic UMA aperture can exceed AGXW_APERTURE_SEGMENT_SIZE (up to 12 GiB).
+ * AGXW_APERTURE_MAPPING_CAPACITY bounds concurrent disjoint MAP intervals
+ * (262,144 allocations), while AperturePagePfns / ApertureRevokeFrames scale
+ * with Adapter->AperturePageCount. */
+C_ASSERT(AGXW_APERTURE_MAPPING_CAPACITY >= AGXW_APERTURE_SEGMENT_SIZE / 4096u);
 
 struct agxw_paging_dma_token {
     uint32_t magic;
@@ -566,11 +570,8 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
 
     Adapter->AperturePageCount =
         Adapter->ApertureSegmentSize / PAGE_SIZE;
-    /* Item 4: one ledger entry per aperture page, so it can never fill (its
-     * entries are disjoint, non-empty page intervals). A larger aperture is a
-     * start failure, never a run-time refusal. */
     if (Adapter->AperturePageCount > MAXSIZE_T / sizeof(PFN_NUMBER) ||
-        Adapter->AperturePageCount > Adapter->ApertureMappingCapacity) {
+        Adapter->AperturePageCount > MAXSIZE_T / sizeof(uint64_t)) {
         ExFreePoolWithTag(
             Adapter->ApertureMappings, AGXW_APERTURE_POOL_TAG);
         Adapter->ApertureMappings = NULL;

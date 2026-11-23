@@ -3157,7 +3157,9 @@ static PAGXW_ALLOCATION_FALLBACK_BLOCK AgxwMemoryFallbackBlockForRecord(
  * record remains transaction-private until commit changes PREPARED to LIVE,
  * so any later prepare failure can return this exact one-page lease. */
 static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
-    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record)
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record,
+    const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES],
+    BOOLEAN *SharedExistingOut)
 {
     PAGXW_ALLOCATION_FALLBACK_BLOCK block;
     PMDL mdl;
@@ -3168,8 +3170,11 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
     ULONG first_page = 0u;
     SIZE_T index;
     SIZE_T subpage;
+    BOOLEAN shared_existing = FALSE;
     NTSTATUS status;
 
+    if (SharedExistingOut != NULL)
+        *SharedExistingOut = FALSE;
     if (Adapter == NULL || Record == NULL || Record->State != 1u ||
         Record->Allocation == NULL ||
         Record->Allocation->Plan.sparse_shadow == 0u ||
@@ -3190,11 +3195,13 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
         return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(mdl, block->AliasMdlStride);
     if (AgxwUsesG17Backend(Adapter)) {
-        /* No AGBP: one contiguous, cached, never-freed 16 KiB page. The G17
-         * submit path refuses to render while any such shadow is live
-         * (failure model M3). */
-        status = AgxwG17RenderLeaseShadowPage(
-            Adapter, &physical, &cpu_address);
+        /* 0.49.0.0: reclaimable, refcounted 16 KiB dynamic UMA slab backed by
+         * Windows RAM; shared allocations alias the same slab across openers
+         * keyed by their 4x4K source PFNs. */
+        status = AgxwG17RenderLeaseShadowPageEx(
+            Adapter, SourcePa,
+            Record->Allocation->Plan.shareable != 0u ? TRUE : FALSE,
+            &physical, &cpu_address, &shared_existing);
         if (!NT_SUCCESS(status)) {
             *physical_slot = 0u;
             RtlZeroMemory(mdl, block->AliasMdlStride);
@@ -3218,12 +3225,14 @@ static NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
         if (agxw_shadow_backing_transition(
                 &Record->BackingOwnership,
                 AGXW_SHADOW_BACKING_PREPARE) != AGXW_MEMORY_OK) {
-            AgxwG17RenderShadowReleased(Adapter); /* page retained */
+            AgxwG17RenderShadowReleasedEx(Adapter, cpu_address, TRUE);
             *physical_slot = 0u;
             RtlZeroMemory(mdl, block->AliasMdlStride);
             RtlZeroMemory(&Record->Backing, sizeof(Record->Backing));
             return STATUS_INVALID_DEVICE_STATE;
         }
+        if (SharedExistingOut != NULL)
+            *SharedExistingOut = shared_existing;
         return STATUS_SUCCESS;
     }
     status = AgxwBackingPoolLeaseLocked(
@@ -3367,8 +3376,11 @@ static VOID AgxwMemoryFallbackReleaseSparseBackingLocked(
         AgxwBackingPoolReleaseLocked(
             Adapter, first_page, 1u, Record->Backing.CacheType);
     } else if (AgxwUsesG17Backend(Adapter)) {
-        /* A G17 lease was GPU-visible: never freed, only uncounted. */
-        AgxwG17RenderShadowReleased(Adapter);
+        /* 0.49.0.0: decrement slab refcount; abort frees immediately, committed
+         * unmap/destroy retires to UmaRetireHead and frees after hardware TLBI. */
+        AgxwG17RenderShadowReleasedEx(
+            Adapter, Record->Backing.CpuAddress,
+            Event == AGXW_SHADOW_BACKING_ABORT ? TRUE : FALSE);
     } else if (!AgxwBackingPoolElasticReleaseLocked(
                    Adapter, Record->Backing.CpuAddress, 1u)) {
         KeBugCheckEx(
@@ -4070,10 +4082,11 @@ static NTSTATUS AgxwValidateOneAllocationShadowPageLocked(
         return STATUS_SUCCESS;
     }
 
-    if (Allocation->Plan.require_direct_aperture != 0u) {
-        /* G17 sharing is currently direct VidMm backing only. This is part
-         * of the all-leaf pure preflight: no earlier leaf can consume a
-         * shadow lease or publish PTEs before a later refusal is known. */
+    if (Allocation->Plan.require_direct_aperture != 0u &&
+        !AgxwUsesG17Backend(Adapter)) {
+        /* Legacy non-G17 sharing is direct VidMm backing only. On G17,
+         * fragmented shareable aperture leaves alias a refcounted 16 KiB UMA
+         * slab keyed by their exact 4x4K source PFNs across openers. */
         *Valid = FALSE;
         *EncodedPte = 0u;
         (VOID)InterlockedExchange(
@@ -4537,6 +4550,7 @@ typedef struct _AGXW_LEAF_TRANSACTION_PAGE {
     BOOLEAN Valid;
     BOOLEAN WasBound;
     BOOLEAN OldDirty;
+    BOOLEAN SharedAliasExisting;
     PAGXW_ALLOCATION_FALLBACK_RECORD OldRecord;
     PAGXW_ALLOCATION_FALLBACK_RECORD PreparedRecord;
 } AGXW_LEAF_TRANSACTION_PAGE, *PAGXW_LEAF_TRANSACTION_PAGE;
@@ -5354,10 +5368,14 @@ static BOOLEAN AgxwAllocationLeafTransactionFaultInjected(
 }
 
 static BOOLEAN AgxwMemoryShadowLookupCanPublishLocked(
-    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress)
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    uint64_t PhysicalAddress)
 {
     PAGXW_SHADOW_LOOKUP_ENTRY entry;
     ULONG bucket;
+    BOOLEAN allowSharedAlias =
+        AgxwUsesG17Backend(Adapter) && Allocation != NULL &&
+        Allocation->Plan.shareable != 0u;
 
     if (Adapter == NULL || PhysicalAddress == 0u ||
         Adapter->AllocationShadowLookupBuckets == NULL ||
@@ -5368,10 +5386,40 @@ static BOOLEAN AgxwMemoryShadowLookupCanPublishLocked(
     bucket = AgxwMemoryShadowLookupBucket(Adapter, PhysicalAddress);
     for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
          entry != NULL; entry = entry->Next) {
-        if (entry->PhysicalAddress == PhysicalAddress)
-            return FALSE;
+        if (entry->PhysicalAddress == PhysicalAddress) {
+            if (!allowSharedAlias || entry->Allocation == NULL ||
+                entry->Allocation->Plan.shareable == 0u)
+                return FALSE;
+        }
     }
     return TRUE;
+}
+
+static BOOLEAN AgxwMemoryShadowLookupContainsRecordLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_ALLOCATION_FALLBACK_RECORD Record)
+{
+    PAGXW_SHADOW_LOOKUP_ENTRY entry;
+    ULONG bucket;
+    uint64_t pa;
+
+    if (Adapter == NULL || Record == NULL ||
+        Record->Backing.PhysicalPages == NULL ||
+        Adapter->AllocationShadowLookupBuckets == NULL ||
+        Adapter->AllocationShadowLookupCapacity == 0u)
+        return FALSE;
+    pa = Record->Backing.PhysicalPages[0];
+    if (pa == 0u || (pa & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u)
+        return FALSE;
+    bucket = AgxwMemoryShadowLookupBucket(Adapter, pa);
+    for (entry = Adapter->AllocationShadowLookupBuckets[bucket];
+         entry != NULL; entry = entry->Next) {
+        if (entry == &Record->Lookup &&
+            entry->Allocation == Record->Allocation &&
+            entry->PageIndex == Record->PageIndex &&
+            entry->PhysicalAddress == pa)
+            return TRUE;
+    }
+    return FALSE;
 }
 
 _Use_decl_annotations_
@@ -5555,16 +5603,18 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
         RtlZeroMemory(
             &plan->PreparedRecord->Page,
             sizeof(plan->PreparedRecord->Page));
-        if (!plan->PreparedRecord->TransactionReserve &&
-            allocation->Plan.sparse_shadow != 0u) {
-            status = AgxwMemoryFallbackPrepareSparseBackingLocked(
-                Adapter, plan->PreparedRecord);
-            if (!NT_SUCCESS(status))
-                goto fail;
-        }
         for (subpage = 0u;
              subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
             source_pa[subpage] = source[subpage].page_address;
+        }
+        plan->SharedAliasExisting = FALSE;
+        if (!plan->PreparedRecord->TransactionReserve &&
+            allocation->Plan.sparse_shadow != 0u) {
+            status = AgxwMemoryFallbackPrepareSparseBackingLocked(
+                Adapter, plan->PreparedRecord, source_pa,
+                &plan->SharedAliasExisting);
+            if (!NT_SUCCESS(status))
+                goto fail;
         }
         if (ntasi_agx_bo_shadow_bind(
                 &plan->PreparedRecord->Page, source_pa,
@@ -5582,7 +5632,7 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
         }
         if (!plan->WasBound &&
             !AgxwMemoryShadowLookupCanPublishLocked(
-                Adapter,
+                Adapter, allocation,
                 plan->PreparedRecord->Backing.PhysicalPages[0])) {
             status = STATUS_OBJECT_NAME_COLLISION;
             goto fail;
@@ -5601,7 +5651,10 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
             allocation, source_pa, &plan->PreparedRecord->Alias);
         if (!NT_SUCCESS(status))
             goto fail;
-        if (AgxwAllocationOwnsCanonicalBacking(allocation)) {
+        if (plan->SharedAliasExisting) {
+            /* Joining an already-live cross-process UMA slab: preserve its live
+             * GPU contents rather than overwriting with stale Windows pages. */
+        } else if (AgxwAllocationOwnsCanonicalBacking(allocation)) {
             PAGXW_KERNEL_ALLOCATION canonical =
                 plan->WasBound ? &plan->OldRecord->Backing
                                : &plan->PreparedRecord->Backing;
@@ -5616,13 +5669,14 @@ NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(
                 Adapter->AllocationShadowStaging,
                 canonical->CpuAddress,
                 NTASI_AGX_BO_UAT_PAGE_SIZE);
+            AgxwLeafTransactionSavePreparedBytes(Adapter, index);
         } else {
             status = AgxwMemoryGatherSourcePageLocked(
                 Adapter, &plan->PreparedRecord->Alias, source_pa);
             if (!NT_SUCCESS(status))
                 goto fail;
+            AgxwLeafTransactionSavePreparedBytes(Adapter, index);
         }
-        AgxwLeafTransactionSavePreparedBytes(Adapter, index);
         if (agxw_pte_group_coalesce(
                 synthetic, NTASI_AGX_BO_SHADOW_MAX_SUBPAGES,
                 DriverProtection, &plan->EncodedPte) != 0) {
@@ -5925,14 +5979,18 @@ VOID AgxwCommitAllocationLeafTransactionLocked(
             /* The allocation-owned record was admitted before publication,
              * but its bytes remain untouched until every group has prepared.
              * This final copy is no-fail and therefore preserves exact
-             * rollback if a later alias bind/gather fails in phase 3. */
-            RtlCopyMemory(
-                publish_record->Backing.CpuAddress,
-                (PUCHAR)adapter->AllocationLeafTransactionStaging +
-                    (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
-                NTASI_AGX_BO_UAT_PAGE_SIZE);
-            KeFlushIoBuffers(publish_record->Backing.Mdl, FALSE, TRUE);
-            KeMemoryBarrier();
+             * rollback if a later alias bind/gather fails in phase 3.
+             * When joining an already-live shared UMA slab, preserve its live
+             * GPU bytes without overwriting from stale source PFNs. */
+            if (!plan->SharedAliasExisting) {
+                RtlCopyMemory(
+                    publish_record->Backing.CpuAddress,
+                    (PUCHAR)adapter->AllocationLeafTransactionStaging +
+                        (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE,
+                    NTASI_AGX_BO_UAT_PAGE_SIZE);
+                KeFlushIoBuffers(publish_record->Backing.Mdl, FALSE, TRUE);
+                KeMemoryBarrier();
+            }
             if (publish_record->Allocation->Plan.sparse_shadow != 0u &&
                 agxw_shadow_backing_transition(
                     &publish_record->BackingOwnership,
@@ -11381,7 +11439,16 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             if (!NT_SUCCESS(status)) {
                 fail_site = 7u; fail_range = i; fail_detail = physical; goto Fail;
             }
-            if (!allocation->Plan.primary && !allocation->DirectScanout) continue;
+            if (!allocation->Plan.primary && !allocation->DirectScanout) {
+                if (i < read_count && allocation->Plan.cpu_visible != 0u) {
+                    status = AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, allocation, page_index, 1u);
+                    if (!NT_SUCCESS(status)) {
+                        fail_site = 8u; fail_range = i; fail_detail = va; goto Fail;
+                    }
+                }
+                continue;
+            }
             record = AgxwMemoryFallbackAtLocked(allocation, page_index);
             if (!AgxwPrimaryWriteAllocationValid(allocation) || record == NULL) {
                 fail_site = 8u; fail_range = i;
@@ -12003,6 +12070,31 @@ static NTSTATUS AgxwMemoryPagingVirtualResolveSideLocked(
                 STATUS_INVALID_ADDRESS);
     }
 
+    {
+        SIZE_T expected_page =
+            (SIZE_T)(AllocationPageOffset / AGXW_DIRECT_BINDING_PAGE_SIZE);
+        PAGXW_ALLOCATION_FALLBACK_RECORD own_record =
+            Allocation->Plan.shareable != 0u
+                ? AgxwMemoryFallbackAtLocked(Allocation, expected_page)
+                : NULL;
+
+        if (own_record != NULL && own_record->State == 2u &&
+            own_record->Allocation == Allocation &&
+            own_record->PageIndex == expected_page &&
+            own_record->Page.bound != 0u &&
+            own_record->Page.source_count ==
+                NTASI_AGX_BO_SHADOW_MAX_SUBPAGES &&
+            own_record->Backing.CpuAddress != NULL &&
+            own_record->Backing.Mdl != NULL &&
+            own_record->Backing.PhysicalPages != NULL &&
+            own_record->Backing.PhysicalPages[0] == physical &&
+            own_record->Alias.Mdl != NULL) {
+            Side->Kind = AGXW_PAGING_VIRTUAL_BACKING_SHADOW;
+            Side->PhysicalAddress = physical;
+            Side->Shadow = own_record;
+            return STATUS_SUCCESS;
+        }
+    }
     status = AgxwFindAllocationShadowPhysicalLocked(
         Adapter, physical, &shadow_allocation, &shadow_page);
     if (NT_SUCCESS(status)) {
@@ -17884,16 +17976,11 @@ static NTSTATUS AgxwRetireAllocationBackingLocked(
              record_index++) {
             PAGXW_ALLOCATION_FALLBACK_RECORD record =
                 &records[record_index];
-            AGXW_ALLOCATION *owner;
-            SIZE_T owner_page;
 
             if (record->State != 2u ||
                 record->Allocation != allocation)
                 continue;
-            if (!NT_SUCCESS(AgxwFindAllocationShadowPhysicalLocked(
-                    adapter, record->Backing.PhysicalPages[0], &owner,
-                    &owner_page)) ||
-                owner != allocation || owner_page != record->PageIndex ||
+            if (!AgxwMemoryShadowLookupContainsRecordLocked(adapter, record) ||
                 InterlockedCompareExchange(
                     &record->DisplayReferenceCount, 0, 0) != 0) {
                 return STATUS_INVALID_DEVICE_STATE;
@@ -17921,6 +18008,8 @@ static NTSTATUS AgxwRetireAllocationBackingLocked(
             }
             AgxwMemoryFallbackReleaseCommittedLocked(adapter, record);
         }
+        if (AgxwUsesG17Backend(adapter))
+            AgxwG17RenderDrainRetiredUmaSlabsLocked(adapter, TRUE);
     }
     AgxwAdoptUnlinkForDestroyLocked(adapter, allocation);
     AgxwDirectBindingRemoveAllocationLocked(

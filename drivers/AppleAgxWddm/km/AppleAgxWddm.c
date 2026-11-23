@@ -662,6 +662,59 @@ VOID AgxwMailboxQueueWorker(PAGXW_ADAPTER Adapter)
  * Adapter lifecycle
  * ------------------------------------------------------------------------- */
 
+/* 0.49.0.0: macOS-style dynamic unified GPU memory aperture sizing.
+ * Queries installed OS physical memory and scales Segment 1 (Aperture) to 50%
+ * of RAM (64 MiB aligned, clamped [1 GiB, 12 GiB]), with optional driver-key
+ * override AgxwApertureSizeMb. Zero static RAM carveout and zero reboot needed
+ * to grow/shrink GPU working set dynamically. */
+static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject)
+{
+    const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
+    const UINT64 kMinBytes = (UINT64)AGXW_APERTURE_SEGMENT_SIZE; /* 1 GiB */
+    const UINT64 kMaxBytes = UINT64_C(12) * 1024u * 1024u * 1024u; /* 12 GiB */
+    UINT64 target = kMinBytes;
+    ULONG overrideMb = 0u;
+
+    if (PhysicalDeviceObject != NULL &&
+        AgxwReadDriverKeyDword(PhysicalDeviceObject, L"AgxwApertureSizeMb",
+                               &overrideMb) &&
+        overrideMb != 0u) {
+        UINT64 req = (UINT64)overrideMb * 1024u * 1024u;
+        req &= ~(kAlign - 1u);
+        if (req < kMinBytes)
+            req = kMinBytes;
+        if (req > kMaxBytes)
+            req = kMaxBytes;
+        return (SIZE_T)req;
+    }
+
+    if (KeGetCurrentIrql() <= APC_LEVEL) {
+        PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
+        if (ranges != NULL) {
+            UINT64 totalBytes = 0u;
+            for (SIZE_T i = 0u; ; i++) {
+                if (ranges[i].BaseAddress.QuadPart == 0 &&
+                    ranges[i].NumberOfBytes.QuadPart == 0)
+                    break;
+                if (ranges[i].NumberOfBytes.QuadPart > 0) {
+                    UINT64 len = (UINT64)ranges[i].NumberOfBytes.QuadPart;
+                    if (totalBytes <= UINT64_MAX - len)
+                        totalBytes += len;
+                }
+            }
+            ExFreePool(ranges);
+            if (totalBytes >= kMinBytes * 2u) {
+                target = (totalBytes / 2u) & ~(kAlign - 1u);
+                if (target < kMinBytes)
+                    target = kMinBytes;
+                if (target > kMaxBytes)
+                    target = kMaxBytes;
+            }
+        }
+    }
+    return (SIZE_T)target;
+}
+
 _Use_decl_annotations_
 static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
                               PVOID *MiniportDeviceContext)
@@ -694,11 +747,10 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     }
     adapter->DisplayInitialized = TRUE;
     AgxwInitializeDisplayFlip(adapter);
-    /* Publish a usable VidMm topology from the first capability query.  This
-     * field previously remained zero from the allocation above, causing both
-     * DRIVERCAPS and QUERYSEGMENT4 to advertise a zero-byte aperture. */
+    /* Publish a dynamic unified GPU memory aperture scaled to 50% of OS RAM
+     * (clamped [1 GiB, 12 GiB]) from the first capability query. */
     adapter->ApertureSegmentSize =
-        (SIZE_T)AGXW_APERTURE_SEGMENT_SIZE;
+        AgxwComputeDynamicApertureSize(PhysicalDeviceObject);
     /* Diagnostics are opt-in. Keep the pre-StartDevice window off too: full
      * capture materially perturbs DWM timing and is not correctness state. */
     adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;
@@ -1492,16 +1544,25 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         AgxwJ813StartFailedAfterArm(adapter, Unified);
         return status;
     }
-    /* Option A: if Mu published the 17th AURA8171 resource (1 GiB reserved
-     * contiguous GPU pool), clean/invalidate UEFI WB lines (K1) and publish
-     * Local Segment 2 before QuerySegment4 or any allocation runs. */
-    if (Unified && adapter->J813UnifiedResourcesReady &&
-        adapter->J813HasLocalPool != 0u) {
-        status = AgxwG17InitializeLocalPool(adapter);
-        if (!NT_SUCCESS(status)) {
-            AgxwLifecycleRecordStartFailure(adapter, status);
-            AgxwJ813StartFailedAfterArm(adapter, Unified);
-            return status;
+    /* Option A: if Mu published the 17th AURA8171 resource (reserved contiguous
+     * GPU pool) and AgxwG17PureUma is not forced on, clean/invalidate UEFI WB
+     * lines (K1) and publish Local Segment 2 before QuerySegment4 runs. When
+     * Mu disables the static pool or AgxwG17PureUma=1, G17 runs 1-segment Pure
+     * Dynamic UMA with zero static RAM carveout. */
+    {
+        ULONG pureUma = 0u;
+        BOOLEAN skipLocal =
+            AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
+                                   L"AgxwG17PureUma", &pureUma) &&
+            pureUma != 0u;
+        if (!skipLocal && Unified && adapter->J813UnifiedResourcesReady &&
+            adapter->J813HasLocalPool != 0u) {
+            status = AgxwG17InitializeLocalPool(adapter);
+            if (!NT_SUCCESS(status)) {
+                AgxwLifecycleRecordStartFailure(adapter, status);
+                AgxwJ813StartFailedAfterArm(adapter, Unified);
+                return status;
+            }
         }
     }
     adapter->HardwarePrepared = TRUE;

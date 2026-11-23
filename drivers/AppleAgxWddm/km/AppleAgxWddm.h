@@ -5324,11 +5324,25 @@ LONG AgxwCompletionThreadWakeCount(_In_opt_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderHoldsFence(PAGXW_ADAPTER Adapter, UINT Fence);
 /* DxgkDdiResetFromTimeout / RestartFromTimeout: no G17 recovery. */
 NTSTATUS AgxwG17RenderTimeout(PAGXW_ADAPTER Adapter, BOOLEAN Restart);
-/* Shadow pages (DeviceLock held): a 16 KiB contiguous cached lease that is
- * never freed, and the live-binding count the submit path refuses on. */
+/* Dynamic UMA shadow slabs (DeviceLock held, PASSIVE): 16 KiB contiguous cached
+ * slabs backed by Windows RAM, refcounted by 4x4K source PFNs for cross-process
+ * shared aliasing, and reclaimed via MmFreeContiguousMemorySpecifyCache strictly
+ * after UAT PTE invalidation and hardware TLBI. */
 NTSTATUS AgxwG17RenderLeaseShadowPage(PAGXW_ADAPTER Adapter, uint64_t *Physical,
                                       PVOID *CpuAddress);
+NTSTATUS AgxwG17RenderLeaseShadowPageEx(
+    PAGXW_ADAPTER Adapter,
+    const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES],
+    BOOLEAN Shared,
+    uint64_t *Physical,
+    PVOID *CpuAddress,
+    BOOLEAN *ExistingOut);
 VOID AgxwG17RenderShadowReleased(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderShadowReleasedEx(PAGXW_ADAPTER Adapter,
+                                   PVOID CpuAddress,
+                                   BOOLEAN Immediate);
+VOID AgxwG17RenderDrainRetiredUmaSlabsLocked(PAGXW_ADAPTER Adapter,
+                                             BOOLEAN FlushTlbFirst);
 /* Security fix 1 (FAILURE-MODEL.md F1). Paging path, DeviceLock held:
  * re-assert driver mappings after VidMm changed a non-leaf table of Process,
  * and journal VidMm leaf writes that were kept out of the driver range. */
