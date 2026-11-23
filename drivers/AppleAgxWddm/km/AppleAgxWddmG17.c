@@ -882,7 +882,7 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         PAGE_READONLY | PAGE_NOCACHE);
     if (P->gfx_data_view == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    if (P->job_armed)
+    if (P->job_armed || P->pmc_floor != 0u)
     {
         /* Inside Aura's /arm-io passthrough (0x210000000..0x600000000). */
         pa.QuadPart = (LONGLONG)AGXW_G17_PMC_VOTERS_PA;
@@ -1544,6 +1544,12 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         ExFreePoolWithTag(p, AGXW_G17_TAG); /* nothing firmware-visible yet */
         return status;
     }
+    /* 0.47.4.0: raise CLPC DCS/SOC fabric floor by default in live WDDM so M5
+     * GPU firmware & memory fabric run at full speed instead of idle floor.
+     * Overridable via driver-key DWORD AgxwG17PmcFloor (0 = off, 1 = on). */
+    p->pmc_floor = 1u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PmcFloor", &value))
+        p->pmc_floor = value != 0u;
     status = AgxwG17Map(p);
     if (!NT_SUCCESS(status))
     {
@@ -1620,6 +1626,12 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         /* Boot failed after PMGR_GFX power-on: silence any late mailbox IRQs. */
         AgxwG17IrqSilence(Adapter);
         return STATUS_DEVICE_HARDWARE_ERROR; /* `p` retained: firmware-visible */
+    }
+    if (p->pmc_floor != 0u && p->pmc_windows[0] != NULL && p->pmc_windows[1] != NULL)
+    {
+        struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
+        agxw_g17_pmc_init(&p->pmc, &pmcOps);
+        (VOID)agxw_g17_pmc_raise(&p->pmc);
     }
     Adapter->G17Session = p;
     return STATUS_SUCCESS;
@@ -1867,13 +1879,18 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter)
 
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
 {
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
     int r;
     if (!AgxwIsJ813UnifiedOwner(Adapter) || !Adapter->Stopping ||
         Adapter->J813UnifiedStopStage != 3u || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
     r = agxw_g17_boot_stop_retained(AgxwG17SessionBoot(Adapter));
     if (r == 0)
+    {
+        if (p != NULL && p->pmc.raised)
+            (VOID)agxw_g17_pmc_restore(&p->pmc);
         AgxwG17IrqSilence(Adapter);
+    }
     return r == 0 ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
 }
 
@@ -1911,10 +1928,22 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
                     ((ULONG64)(r.control[1] & 0xffffu) << 16) | (ULONG64)(r.status[1] & 0xffffu);
         return STATUS_INVALID_DEVICE_STATE;
     }
+    if (p->pmc.raised)
+        (VOID)agxw_g17_pmc_restore(&p->pmc);
     (VOID)InterlockedExchange(&p->dead, 1);
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&Adapter->G17GpuOff, 1);
     return STATUS_SUCCESS;
+}
+
+VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+
+    if (Raised != NULL)
+        *Raised = p != NULL ? p->pmc.raised : 0u;
+    if (Status != NULL)
+        *Status = p != NULL ? p->pmc.status : 0;
 }
 
 const uint8_t *AgxwG17SessionGfxData(PAGXW_ADAPTER Adapter)

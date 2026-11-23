@@ -361,6 +361,9 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG64 HwTaTotalTicks;
     volatile LONG64 HwFragCount;
     volatile LONG64 HwFragTotalTicks;
+    volatile LONG64 LastIrqQpc;
+    volatile LONG64 FragDbToIrqCount;
+    volatile LONG64 FragDbToIrqTotalUs;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 #define AGXW_G17R_TIMESTAMPS_OFFSET 0x38000u
@@ -1032,7 +1035,7 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[29] = {
+    static const PCWSTR names[32] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1042,11 +1045,14 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17PrepAvgUs",       L"AgxwG17TaAvgUs",         L"AgxwG17FragAvgUs",
         L"AgxwG17PerfState",       L"AgxwG17PerfUpdates",     L"AgxwG17IrqToSvcAvgUs",
         L"AgxwG17HwTaAvgTicks",    L"AgxwG17HwFragAvgTicks",  L"AgxwG17DrawSettleHits",
-        L"AgxwG17TicksPerUs",      L"AgxwG17CompThreadWakes"};
+        L"AgxwG17TicksPerUs",      L"AgxwG17CompThreadWakes", L"AgxwG17FragDbToIrqAvgUs",
+        L"AgxwG17PmcRaised",       L"AgxwG17PmcStatus"};
     UNICODE_STRING name;
-    ULONG values[29];
+    ULONG values[32];
     LONG64 cnt, totalUs, prepCnt, prepUs, taCnt, taUs, fragCnt, fragUs;
-    LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks;
+    LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
+    ULONG pmcRaised = 0u;
+    LONG pmcStatus = 0;
     ULONG i;
 
     cnt = InterlockedCompareExchange64(&St->SubmitRetireCount, 0, 0);
@@ -1063,6 +1069,9 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     hwTaTicks = InterlockedCompareExchange64(&St->HwTaTotalTicks, 0, 0);
     hwFragCnt = InterlockedCompareExchange64(&St->HwFragCount, 0, 0);
     hwFragTicks = InterlockedCompareExchange64(&St->HwFragTotalTicks, 0, 0);
+    dbIrqCnt = InterlockedCompareExchange64(&St->FragDbToIrqCount, 0, 0);
+    dbIrqUs = InterlockedCompareExchange64(&St->FragDbToIrqTotalUs, 0, 0);
+    AgxwG17SessionPmcCounters(Adapter, &pmcRaised, &pmcStatus);
     values[0] = Adapter->J813InterruptCount;
     values[1] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
     values[2] = (ULONG)InterlockedCompareExchange(&Adapter->IsrEntries, 0, 0);
@@ -1092,6 +1101,9 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[26] = (ULONG)InterlockedCompareExchange(&St->DrawSettleHits, 0, 0);
     values[27] = St->Boot != NULL ? St->Boot->ticks_per_us : 0u;
     values[28] = (ULONG)AgxwCompletionThreadWakeCount(Adapter);
+    values[29] = dbIrqCnt > 0 ? (ULONG)(dbIrqUs / dbIrqCnt) : 0u;
+    values[30] = pmcRaised;
+    values[31] = (ULONG)pmcStatus;
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -3882,8 +3894,15 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
             if (vm->InflightFragQpc != 0 && nowQpc.QuadPart > vm->InflightFragQpc)
             {
                 LONG64 fragUs = ((nowQpc.QuadPart - vm->InflightFragQpc) * 1000000ll) / freq.QuadPart;
+                LONG64 lastIrq = InterlockedCompareExchange64(&St->LastIrqQpc, 0, 0);
                 (VOID)InterlockedIncrement64(&St->FragCount);
                 (VOID)InterlockedExchangeAdd64(&St->FragTotalUs, fragUs);
+                if (lastIrq > vm->InflightFragQpc && lastIrq <= nowQpc.QuadPart)
+                {
+                    LONG64 dbIrqUs = ((lastIrq - vm->InflightFragQpc) * 1000000ll) / freq.QuadPart;
+                    (VOID)InterlockedIncrement64(&St->FragDbToIrqCount);
+                    (VOID)InterlockedExchangeAdd64(&St->FragDbToIrqTotalUs, dbIrqUs);
+                }
             }
         }
         vm->InflightSubmitQpc = 0;
@@ -4189,6 +4208,8 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
     start = KeQueryPerformanceCounter(&freq);
     {
         LONG64 irqQpc = InterlockedExchange64(&Adapter->G17LastIrqQpc, 0);
+        if (irqQpc > 0)
+            (VOID)InterlockedExchange64(&st->LastIrqQpc, irqQpc);
         if (irqQpc > 0 && start.QuadPart > irqQpc && freq.QuadPart > 0)
         {
             LONG64 irqUs = ((start.QuadPart - irqQpc) * 1000000ll) / freq.QuadPart;
