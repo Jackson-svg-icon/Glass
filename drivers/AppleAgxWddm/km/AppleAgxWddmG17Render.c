@@ -339,11 +339,13 @@ typedef struct _AGXW_G17R_STATE {
     /* Event-driven wake for BuildPagingBuffer walked waits (NotificationEvent). */
     KEVENT WorkRetiredEvent;
     /* Live G17 per-submit performance telemetry (persisted in driver key). */
+    ULONG TaInlineMaxUs; /* AgxwG17TaInlineUs (default 50, max 1000) */
     volatile LONG TaInlineHits;
     volatile LONG TaInlineMisses;
     volatile LONG HandoffFastHits;
     volatile LONG ObjectsCheckSkipped;
     volatile LONG ObjectsCheckFull;
+    volatile LONG DrawSettleHits;
     volatile LONG64 SubmitRetireCount;
     volatile LONG64 SubmitRetireTotalUs;
     volatile LONG SubmitRetireMaxUs;
@@ -353,8 +355,33 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG64 TaTotalUs;
     volatile LONG64 FragCount;
     volatile LONG64 FragTotalUs;
+    volatile LONG64 IrqToSvcCount;
+    volatile LONG64 IrqToSvcTotalUs;
+    volatile LONG64 HwTaCount;
+    volatile LONG64 HwTaTotalTicks;
+    volatile LONG64 HwFragCount;
+    volatile LONG64 HwFragTotalTicks;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
+#define AGXW_G17R_TIMESTAMPS_OFFSET 0x38000u
+#define AGXW_G17R_GFX_SIGNALLED_MASK ((UINT64_C(1) << 10) | (UINT64_C(1) << 11))
+
+static uint64_t AgxwG17rReadHwTimestampDelta(const struct agxw_g17_job *Job,
+                                             uint64_t OverrideEnd)
+{
+    uint64_t tsStart, tsEnd;
+
+    if (Job == NULL || Job->graph.cpu == NULL)
+        return 0u;
+    KeMemoryBarrier();
+    tsStart = *(const volatile uint64_t *)(Job->graph.cpu + AGXW_G17R_TIMESTAMPS_OFFSET);
+    tsEnd = OverrideEnd != 0u
+                ? OverrideEnd
+                : *(const volatile uint64_t *)(Job->graph.cpu + AGXW_G17R_TIMESTAMPS_OFFSET + 8u);
+    if (tsStart == 0u || tsEnd <= tsStart || (tsEnd - tsStart) >= UINT64_C(0x100000000))
+        return 0u;
+    return tsEnd - tsStart;
+}
 
 static AGXW_G17R_STATE *AgxwG17rState(PAGXW_ADAPTER Adapter)
 {
@@ -1005,7 +1032,7 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[23] = {
+    static const PCWSTR names[29] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1013,10 +1040,13 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17TaInlineMisses",  L"AgxwG17HandoffFastHits", L"AgxwG17ObjCheckSkip",
         L"AgxwG17ObjCheckFull",    L"AgxwG17SubmitAvgUs",     L"AgxwG17SubmitMaxUs",
         L"AgxwG17PrepAvgUs",       L"AgxwG17TaAvgUs",         L"AgxwG17FragAvgUs",
-        L"AgxwG17PerfState",       L"AgxwG17PerfUpdates"};
+        L"AgxwG17PerfState",       L"AgxwG17PerfUpdates",     L"AgxwG17IrqToSvcAvgUs",
+        L"AgxwG17HwTaAvgTicks",    L"AgxwG17HwFragAvgTicks",  L"AgxwG17DrawSettleHits",
+        L"AgxwG17TicksPerUs",      L"AgxwG17CompThreadWakes"};
     UNICODE_STRING name;
-    ULONG values[23];
+    ULONG values[29];
     LONG64 cnt, totalUs, prepCnt, prepUs, taCnt, taUs, fragCnt, fragUs;
+    LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks;
     ULONG i;
 
     cnt = InterlockedCompareExchange64(&St->SubmitRetireCount, 0, 0);
@@ -1027,6 +1057,12 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     taUs = InterlockedCompareExchange64(&St->TaTotalUs, 0, 0);
     fragCnt = InterlockedCompareExchange64(&St->FragCount, 0, 0);
     fragUs = InterlockedCompareExchange64(&St->FragTotalUs, 0, 0);
+    irqCnt = InterlockedCompareExchange64(&St->IrqToSvcCount, 0, 0);
+    irqUs = InterlockedCompareExchange64(&St->IrqToSvcTotalUs, 0, 0);
+    hwTaCnt = InterlockedCompareExchange64(&St->HwTaCount, 0, 0);
+    hwTaTicks = InterlockedCompareExchange64(&St->HwTaTotalTicks, 0, 0);
+    hwFragCnt = InterlockedCompareExchange64(&St->HwFragCount, 0, 0);
+    hwFragTicks = InterlockedCompareExchange64(&St->HwFragTotalTicks, 0, 0);
     values[0] = Adapter->J813InterruptCount;
     values[1] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
     values[2] = (ULONG)InterlockedCompareExchange(&Adapter->IsrEntries, 0, 0);
@@ -1050,6 +1086,12 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[20] = fragCnt > 0 ? (ULONG)(fragUs / fragCnt) : 0u;
     values[21] = St->Boot != NULL ? St->Boot->perf.last_state : 0u;
     values[22] = St->Boot != NULL ? St->Boot->perf.updates : 0u;
+    values[23] = irqCnt > 0 ? (ULONG)(irqUs / irqCnt) : 0u;
+    values[24] = hwTaCnt > 0 ? (ULONG)(hwTaTicks / hwTaCnt) : 0u;
+    values[25] = hwFragCnt > 0 ? (ULONG)(hwFragTicks / hwFragCnt) : 0u;
+    values[26] = (ULONG)InterlockedCompareExchange(&St->DrawSettleHits, 0, 0);
+    values[27] = St->Boot != NULL ? St->Boot->ticks_per_us : 0u;
+    values[28] = (ULONG)AgxwCompletionThreadWakeCount(Adapter);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -1070,7 +1112,10 @@ static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
             struct agxw_g17_job *job = St->Vm[St->InflightSlot].Job;
             if (job != NULL &&
                 (job->inflight_phase == AGXW_G17_JOB_PHASE_TA ||
-                 job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL))
+                 job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
+                 (job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW &&
+                  job->boot != NULL &&
+                  (job->boot->signalled[0] & AGXW_G17R_GFX_SIGNALLED_MASK) != 0u)))
                 need = 1;
         }
     }
@@ -1078,9 +1123,13 @@ static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
     {
         for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
         {
-            if (St->Vm[v].Inflight && St->Vm[v].Job != NULL &&
-                (St->Vm[v].Job->inflight_phase == AGXW_G17_JOB_PHASE_TA ||
-                 St->Vm[v].Job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL))
+            struct agxw_g17_job *job = St->Vm[v].Job;
+            if (St->Vm[v].Inflight && job != NULL &&
+                (job->inflight_phase == AGXW_G17_JOB_PHASE_TA ||
+                 job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
+                 (job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW &&
+                  job->boot != NULL &&
+                  (job->boot->signalled[0] & AGXW_G17R_GFX_SIGNALLED_MASK) != 0u)))
             {
                 need = 1;
                 break;
@@ -1708,6 +1757,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->JobOps.read_physical = AgxwG17rReadPhysical;
     st->LastTib = AGXW_G17R_TIB_NONE;
     st->IdleServiceMs = 16u;
+    st->TaInlineMaxUs = 50u;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
     {
@@ -1715,6 +1765,9 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleServiceMs",
                                    &value))
             st->IdleServiceMs = value > 1000u ? 1000u : value;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TaInlineUs",
+                                   &value))
+            st->TaInlineMaxUs = value > 1000u ? 1000u : value;
         /* AgxwG17ReserveVa is read once the journal can record a refusal
          * (AgxwG17rStartReserveVa, below). */
         /* 0.19.18.0 L2: refused command bytes are persisted only on opt-in. */
@@ -2856,13 +2909,14 @@ completed:
             (!compute && Vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA) ? 0 : doorbellQpc.QuadPart;
         if (St->SharedContext != 0u)
             St->InflightSlot = Slot;
-        /* Inline fast TA->Fragment handoff: M5 TA typically retires in ~20-80 us.
-         * Polling briefly here advances PHASE_TA -> PHASE_DRAW immediately
-         * (ringing Fragment doorbell) without arming the timer; Fragment then
-         * retires via AIC 1126 IRQ. */
-        if (!compute && Vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+        /* Inline fast TA->Fragment handoff: poll briefly (AgxwG17TaInlineUs,
+         * default 50 us) to retire tiny TAs immediately without arming the
+         * timer while avoiding prolonged DeviceLock stalls on larger TAs. */
+        if (!compute && Vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA &&
+            St->TaInlineMaxUs >= 5u)
         {
-            for (ULONG taStep = 0u; taStep < 40u; taStep++)
+            const ULONG maxSteps = St->TaInlineMaxUs / 5u;
+            for (ULONG taStep = 0u; taStep < maxSteps; taStep++)
             {
                 uint64_t inlineTag = 0u;
                 int svc;
@@ -2889,6 +2943,15 @@ completed:
                 if (Vm->Job->inflight_phase != AGXW_G17_JOB_PHASE_TA)
                 {
                     LARGE_INTEGER taDoneQpc = KeQueryPerformanceCounter(NULL);
+                    const struct agxw_g17_job_generation *genRec =
+                        agxw_g17_job_generation_record(Vm->Job, Vm->Job->inflight_generation);
+                    uint64_t hwTaDelta = AgxwG17rReadHwTimestampDelta(
+                        Vm->Job, genRec != NULL ? genRec->split_ta_end : 0u);
+                    if (hwTaDelta != 0u)
+                    {
+                        (VOID)InterlockedIncrement64(&St->HwTaCount);
+                        (VOID)InterlockedExchangeAdd64(&St->HwTaTotalTicks, (LONG64)hwTaDelta);
+                    }
                     if (prepFreq.QuadPart > 0 && taDoneQpc.QuadPart > doorbellQpc.QuadPart)
                     {
                         LONG64 taUs = ((taDoneQpc.QuadPart - doorbellQpc.QuadPart) * 1000000ll) /
@@ -3710,20 +3773,62 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
         return 0;
     {
         const BOOLEAN wasTa = (vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA);
+        const BOOLEAN wasDraw = (vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW);
         result = agxw_g17_job_service(vm->Job, &tag);
-        if (wasTa && result >= 0 && vm->Job->inflight_phase != AGXW_G17_JOB_PHASE_TA &&
-            vm->InflightSubmitQpc != 0 && vm->InflightFragQpc == 0)
+        if (wasTa && result >= 0 && vm->Job->inflight_phase != AGXW_G17_JOB_PHASE_TA)
         {
-            LARGE_INTEGER taFreq = {0};
-            LARGE_INTEGER taQpc = KeQueryPerformanceCounter(&taFreq);
-            if (taFreq.QuadPart > 0 && taQpc.QuadPart > vm->InflightSubmitQpc)
+            const struct agxw_g17_job_generation *genRec =
+                agxw_g17_job_generation_record(vm->Job, vm->Job->inflight_generation);
+            uint64_t hwTaDelta = AgxwG17rReadHwTimestampDelta(
+                vm->Job, genRec != NULL ? genRec->split_ta_end : 0u);
+            if (hwTaDelta != 0u)
             {
-                LONG64 taUs = ((taQpc.QuadPart - vm->InflightSubmitQpc) * 1000000ll) /
-                              taFreq.QuadPart;
-                (VOID)InterlockedIncrement64(&St->TaCount);
-                (VOID)InterlockedExchangeAdd64(&St->TaTotalUs, taUs);
+                (VOID)InterlockedIncrement64(&St->HwTaCount);
+                (VOID)InterlockedExchangeAdd64(&St->HwTaTotalTicks, (LONG64)hwTaDelta);
             }
-            vm->InflightFragQpc = taQpc.QuadPart;
+            if (vm->InflightSubmitQpc != 0 && vm->InflightFragQpc == 0)
+            {
+                LARGE_INTEGER taFreq = {0};
+                LARGE_INTEGER taQpc = KeQueryPerformanceCounter(&taFreq);
+                if (taFreq.QuadPart > 0 && taQpc.QuadPart > vm->InflightSubmitQpc)
+                {
+                    LONG64 taUs = ((taQpc.QuadPart - vm->InflightSubmitQpc) * 1000000ll) /
+                                  taFreq.QuadPart;
+                    (VOID)InterlockedIncrement64(&St->TaCount);
+                    (VOID)InterlockedExchangeAdd64(&St->TaTotalUs, taUs);
+                }
+                vm->InflightFragQpc = taQpc.QuadPart;
+            }
+        }
+        /* Watchdog-race killer: when AIC 1126 delivers the GFX completion IRQ
+         * (signalled[0] & 0xc00) slightly before all 6 GPU completion memory
+         * fields finish settling across the SoC fabric, spin briefly (<= 50 us)
+         * to retire immediately rather than waiting for the fallback timer. */
+        if (wasDraw && result == AGXW_G17_JOB_SERVICE_PENDING &&
+            vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW &&
+            vm->Job->boot != NULL &&
+            (vm->Job->boot->signalled[0] & AGXW_G17R_GFX_SIGNALLED_MASK) != 0u)
+        {
+            for (ULONG settle = 0u; settle < 10u; settle++)
+            {
+                KeStallExecutionProcessor(5u);
+                result = agxw_g17_job_service(vm->Job, &tag);
+                if (result != AGXW_G17_JOB_SERVICE_PENDING)
+                {
+                    if (result == AGXW_G17_JOB_SERVICE_RETIRED)
+                        (VOID)InterlockedIncrement(&St->DrawSettleHits);
+                    break;
+                }
+            }
+        }
+        if (wasDraw && result == AGXW_G17_JOB_SERVICE_RETIRED)
+        {
+            uint64_t hwFragDelta = AgxwG17rReadHwTimestampDelta(vm->Job, 0u);
+            if (hwFragDelta != 0u)
+            {
+                (VOID)InterlockedIncrement64(&St->HwFragCount);
+                (VOID)InterlockedExchangeAdd64(&St->HwFragTotalTicks, (LONG64)hwFragDelta);
+            }
         }
     }
     agxw_g17_stall_serviced(&St->Stall, Slot, vm->InflightFence, result);
@@ -4082,6 +4187,15 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
     if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     start = KeQueryPerformanceCounter(&freq);
+    {
+        LONG64 irqQpc = InterlockedExchange64(&Adapter->G17LastIrqQpc, 0);
+        if (irqQpc > 0 && start.QuadPart > irqQpc && freq.QuadPart > 0)
+        {
+            LONG64 irqUs = ((start.QuadPart - irqQpc) * 1000000ll) / freq.QuadPart;
+            (VOID)InterlockedIncrement64(&st->IrqToSvcCount);
+            (VOID)InterlockedExchangeAdd64(&st->IrqToSvcTotalUs, irqUs);
+        }
+    }
     budget_ticks = freq.QuadPart / 1000ll; /* 1 ms bounded burst-drain budget */
     for (pass = 0u; pass < 8u; ++pass)
     {

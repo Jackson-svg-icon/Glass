@@ -30,13 +30,26 @@
 #define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (2ll * AGXW_100NS_PER_MS)
 /* G17 completion timer rates:
  * - When Pillar 1 hardware GPU completion IRQ (AIC 1126/1130) is active, the
- *   ISR->DPC->worker wakes completion directly; the timer relaxes to a 25 ms
- *   dead-man watchdog except during phases that emit no firmware IRQ (TA split
- *   wait or one-time compute queue install), which use 150 us via ExTimer.
- * - On legacy no-IRQ firmware (0 interrupts), use 150 us busy / 16 ms idle. */
-#define AGXW_G17_HARDWARE_POLL_BUSY_100NS (1500ll)
+ *   ISR->HighImportance DPC->LOW_REALTIME_PRIORITY completion thread wakes
+ *   immediately; the timer stays at 100 us during no-IRQ phases (TA split,
+ *   compute install, or signalled memory settle), 1 ms while fences are in
+ *   flight (eliminating 25 ms watchdog races), and 25 ms when idle.
+ * - On legacy no-IRQ firmware (0 interrupts), use 100 us busy / 16 ms idle. */
+#define AGXW_G17_HARDWARE_POLL_BUSY_100NS (1000ll)
+#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (10000ll)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (25ll * AGXW_100NS_PER_MS)
+#define AGXW_COMPLETION_THREAD_TAG 'T71G'
+
+typedef struct _AGXW_COMPLETION_THREAD_STATE {
+    PAGXW_ADAPTER Adapter;
+    KEVENT WakeEvent;
+    KDPC WakeDpc;
+    PKTHREAD ThreadObject;
+    volatile LONG Running;
+    volatile LONG Stop;
+    volatile LONG WakeSignals;
+} AGXW_COMPLETION_THREAD_STATE, *PAGXW_COMPLETION_THREAD_STATE;
 /* Stage B 3d: the bound is AGXW_KMD_COMPLETION_QUIESCE_MS (50 s), measured. */
 #define AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS (-10000ll)
 #define AGXW_COMPLETION_QUIESCE_FIXED_POINT_PASSES 8u
@@ -1232,7 +1245,7 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
     LARGE_INTEGER due;
     PEX_TIMER ex_timer;
     LONGLONG delay100ns = AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS;
-    BOOLEAN fast_needed = TRUE;
+    LONG poll_tier = 1;
 
     if (Adapter == NULL || (Adapter->Stopping && !AllowStopping) ||
         Adapter->PnpRetainedStop ||
@@ -1248,29 +1261,43 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
         if (AgxwG17IrqActive(Adapter)) {
             if (AgxwG17RenderNeedsFastPoll(Adapter)) {
                 delay100ns = AGXW_G17_HARDWARE_POLL_BUSY_100NS;
-                fast_needed = TRUE;
+                poll_tier = 2;
+            } else if (AgxwG17RenderFencesOutstanding(Adapter)) {
+                delay100ns = AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS;
+                poll_tier = 1;
             } else {
                 delay100ns = AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS;
-                fast_needed = FALSE;
+                poll_tier = 0;
             }
         } else if (AgxwG17RenderFencesOutstanding(Adapter)) {
             delay100ns = AGXW_G17_HARDWARE_POLL_BUSY_100NS;
-            fast_needed = TRUE;
+            poll_tier = 2;
         } else {
             delay100ns = AGXW_G17_HARDWARE_POLL_IDLE_100NS;
-            fast_needed = FALSE;
+            poll_tier = 0;
         }
     }
     if (InterlockedCompareExchange(
             &Adapter->HardwareCompletionPollTimerArmed, 1, 0) != 0) {
-        /* If already armed at the slow 16 ms idle rate and real GPU work just
-         * arrived, shorten the pending timer immediately to 500 us. */
-        if (!fast_needed ||
-            InterlockedCompareExchange(
-                &Adapter->HardwareCompletionPollFastArmed, 1, 0) != 0)
-            return TRUE;
-    } else if (fast_needed) {
-        (void)InterlockedExchange(&Adapter->HardwareCompletionPollFastArmed, 1);
+        /* If already armed at a slower tier (e.g. 25 ms idle or 1 ms active)
+         * and higher-urgency work arrived (1 ms active or 100 us fast),
+         * atomically raise the tier and shorten the pending timer now. */
+        LONG current_tier = InterlockedCompareExchange(
+            &Adapter->HardwareCompletionPollFastArmed, 0, 0);
+        for (;;) {
+            LONG prior;
+            if (poll_tier <= current_tier)
+                return TRUE;
+            prior = InterlockedCompareExchange(
+                &Adapter->HardwareCompletionPollFastArmed, poll_tier,
+                current_tier);
+            if (prior == current_tier)
+                break;
+            current_tier = prior;
+        }
+    } else {
+        (void)InterlockedExchange(
+            &Adapter->HardwareCompletionPollFastArmed, poll_tier);
     }
     (void)InterlockedIncrement(&Adapter->HardwareCompletionPollArmCount);
     ex_timer = Adapter->HardwareCompletionPollExTimer;
@@ -1308,6 +1335,57 @@ _Use_decl_annotations_
 BOOLEAN AgxwCompletionWakeFromG17Irq(PAGXW_ADAPTER Adapter)
 {
     return AgxwCompletionQueueHardwarePollWorker(Adapter);
+}
+
+static VOID AgxwCompletionG17WakeDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    PAGXW_COMPLETION_THREAD_STATE thread_state =
+        (PAGXW_COMPLETION_THREAD_STATE)DeferredContext;
+    PAGXW_ADAPTER adapter;
+
+    AGXW_UNUSED(Dpc);
+    AGXW_UNUSED(SystemArgument1);
+    AGXW_UNUSED(SystemArgument2);
+    if (thread_state == NULL)
+        return;
+    adapter = thread_state->Adapter;
+    if (adapter == NULL || adapter->Stopping || adapter->PnpRetainedStop ||
+        !adapter->Started)
+        return;
+    if (AgxwUsesG17Backend(adapter) && AgxwG17IrqRingHasPending(adapter))
+        (void)AgxwCompletionWakeFromG17Irq(adapter);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionQueueG17IrqDpc(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_COMPLETION_THREAD_STATE thread_state;
+
+    if (Adapter == NULL)
+        return FALSE;
+    thread_state = (PAGXW_COMPLETION_THREAD_STATE)Adapter->CompletionThread;
+    if (thread_state == NULL ||
+        InterlockedCompareExchange(&thread_state->Running, 0, 0) == 0)
+        return FALSE;
+    (void)KeInsertQueueDpc(&thread_state->WakeDpc, NULL, NULL);
+    return TRUE;
+}
+
+_Use_decl_annotations_
+LONG AgxwCompletionThreadWakeCount(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_COMPLETION_THREAD_STATE thread_state;
+
+    if (Adapter == NULL)
+        return 0;
+    thread_state = (PAGXW_COMPLETION_THREAD_STATE)Adapter->CompletionThread;
+    return thread_state != NULL
+               ? InterlockedCompareExchange(&thread_state->WakeSignals, 0, 0)
+               : 0;
 }
 
 static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
@@ -1405,6 +1483,17 @@ static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
     }
     (void)InterlockedIncrement(
         &Adapter->HardwareCompletionPollWorkEnqueueCount);
+    {
+        PAGXW_COMPLETION_THREAD_STATE thread_state =
+            (PAGXW_COMPLETION_THREAD_STATE)Adapter->CompletionThread;
+        if (thread_state != NULL &&
+            InterlockedCompareExchange(&thread_state->Running, 0, 0) != 0) {
+            (void)InterlockedIncrement(&thread_state->WakeSignals);
+            (void)KeSetEvent(
+                &thread_state->WakeEvent, IO_VIDEO_INCREMENT, FALSE);
+            return TRUE;
+        }
+    }
     ExQueueWorkItem(
         &Adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
     return TRUE;
@@ -1598,17 +1687,13 @@ static bool AgxwSchedulerWorkerRequestDpc(void *Context)
     return AgxwCompletionQueueDpc(context->Adapter) ? true : false;
 }
 
-static VOID AgxwCompletionHardwarePollWorker(PVOID Context)
+static VOID AgxwCompletionHardwarePollExecutePass(PAGXW_ADAPTER adapter)
 {
-    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     AGXW_SCHEDULER_WORKER_CONTEXT worker_context;
     struct agxw_scheduler_worker_result worker_result;
     NTSTATUS status;
     LONG active;
-    LONG state;
 
-    if (adapter == NULL)
-        return;
     active = InterlockedIncrement(
         &adapter->HardwareCompletionPollWorkActive);
     AgxwCompletionUpdateActivePeak(
@@ -1649,6 +1734,134 @@ static VOID AgxwCompletionHardwarePollWorker(PVOID Context)
         &adapter->HardwareCompletionPollWorkLastStatus, (LONG)status);
     (void)InterlockedIncrement(
         &adapter->HardwareCompletionPollWorkExitCount);
+    (void)InterlockedDecrement(
+        &adapter->HardwareCompletionPollWorkActive);
+}
+
+static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
+{
+    PAGXW_COMPLETION_THREAD_STATE thread_state =
+        (PAGXW_COMPLETION_THREAD_STATE)StartContext;
+    PAGXW_ADAPTER adapter = thread_state->Adapter;
+
+    /* Elevate to LOW_REALTIME_PRIORITY (16) so GPU completion retirement
+     * preempts background normal-priority CPU load instead of stalling in
+     * Windows' shared CriticalWorkQueue (priority 13). */
+    (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+
+    for (;;) {
+        (void)KeWaitForSingleObject(
+            &thread_state->WakeEvent, Executive, KernelMode, FALSE, NULL);
+        if (InterlockedCompareExchange(
+                &adapter->HardwareCompletionPollWorkQueued, 0, 0) != 0) {
+            for (;;) {
+                LONG state;
+
+                AgxwCompletionHardwarePollExecutePass(adapter);
+                if (InterlockedCompareExchange(
+                        &adapter->HardwareCompletionPollWorkQueued, 1, 2) == 2) {
+                    (void)InterlockedExchange(
+                        &adapter->HardwareCompletionPollWorkFollowup, 0);
+                    (void)InterlockedIncrement(
+                        &adapter->HardwareCompletionPollWorkEnqueueCount);
+                    continue;
+                }
+                state = InterlockedCompareExchange(
+                    &adapter->HardwareCompletionPollWorkQueued, 0, 1);
+                if (state == 1)
+                    break;
+                if (state == 2 && InterlockedCompareExchange(
+                        &adapter->HardwareCompletionPollWorkQueued, 1, 2) == 2) {
+                    (void)InterlockedExchange(
+                        &adapter->HardwareCompletionPollWorkFollowup, 0);
+                    (void)InterlockedIncrement(
+                        &adapter->HardwareCompletionPollWorkEnqueueCount);
+                    continue;
+                }
+                break;
+            }
+        }
+        if (InterlockedCompareExchange(&thread_state->Stop, 0, 0) != 0)
+            break;
+    }
+    (void)InterlockedExchange(&thread_state->Running, 0);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+_Use_decl_annotations_
+VOID AgxwCompletionStartThread(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_COMPLETION_THREAD_STATE thread_state;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE thread_handle = NULL;
+    PKTHREAD thread_object = NULL;
+    NTSTATUS status;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    thread_state = (PAGXW_COMPLETION_THREAD_STATE)Adapter->CompletionThread;
+    if (thread_state == NULL || thread_state->ThreadObject != NULL)
+        return;
+    (void)InterlockedExchange(&thread_state->Stop, 0);
+    InitializeObjectAttributes(
+        &attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = PsCreateSystemThread(
+        &thread_handle, THREAD_ALL_ACCESS, &attributes, NULL, NULL,
+        AgxwCompletionWorkerThreadMain, thread_state);
+    if (!NT_SUCCESS(status))
+        return;
+    status = ObReferenceObjectByHandle(
+        thread_handle, THREAD_ALL_ACCESS, NULL, KernelMode,
+        (PVOID *)&thread_object, NULL);
+    (void)ZwClose(thread_handle);
+    if (!NT_SUCCESS(status)) {
+        (void)InterlockedExchange(&thread_state->Stop, 1);
+        (void)KeSetEvent(&thread_state->WakeEvent, IO_NO_INCREMENT, FALSE);
+        return;
+    }
+    thread_state->ThreadObject = thread_object;
+    KeMemoryBarrier();
+    (void)InterlockedExchange(&thread_state->Running, 1);
+}
+
+_Use_decl_annotations_
+VOID AgxwCompletionStopThread(PAGXW_ADAPTER Adapter, BOOLEAN FreeState)
+{
+    PAGXW_COMPLETION_THREAD_STATE thread_state;
+    PKTHREAD thread_object;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    thread_state = FreeState
+                       ? (PAGXW_COMPLETION_THREAD_STATE)InterlockedExchangePointer(
+                             (PVOID volatile *)&Adapter->CompletionThread, NULL)
+                       : (PAGXW_COMPLETION_THREAD_STATE)Adapter->CompletionThread;
+    if (thread_state == NULL)
+        return;
+    (void)InterlockedExchange(&thread_state->Running, 0);
+    KeMemoryBarrier();
+    KeFlushQueuedDpcs();
+    thread_object = (PKTHREAD)InterlockedExchangePointer(
+        (PVOID volatile *)&thread_state->ThreadObject, NULL);
+    if (thread_object != NULL) {
+        (void)InterlockedExchange(&thread_state->Stop, 1);
+        (void)KeSetEvent(&thread_state->WakeEvent, IO_NO_INCREMENT, FALSE);
+        (void)KeWaitForSingleObject(
+            thread_object, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(thread_object);
+    }
+    if (FreeState)
+        ExFreePoolWithTag(thread_state, AGXW_COMPLETION_THREAD_TAG);
+}
+
+static VOID AgxwCompletionHardwarePollWorker(PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    LONG state;
+
+    if (adapter == NULL)
+        return;
+    AgxwCompletionHardwarePollExecutePass(adapter);
 
     /* A WORK_QUEUE_ITEM is removed from the system queue before this callback
      * starts, so requeueing it from the callback is legal.  Consume state 2
@@ -1659,24 +1872,14 @@ static VOID AgxwCompletionHardwarePollWorker(PVOID Context)
             &adapter->HardwareCompletionPollWorkFollowup, 0);
         (void)InterlockedIncrement(
             &adapter->HardwareCompletionPollWorkEnqueueCount);
-        /* State 1 retains the adapter across the handoff. Drop the active
-         * callback before publishing the same WORK_QUEUE_ITEM so another CPU
-         * cannot enter it concurrently; ExQueueWorkItem is then this
-         * callback's final adapter access. */
-        (void)InterlockedDecrement(
-            &adapter->HardwareCompletionPollWorkActive);
         ExQueueWorkItem(
             &adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
         return;
     }
 
-    /* Drop active before attempting the final 1 -> 0 release.  If it succeeds,
-     * this CAS is the callback's final adapter access: RemoveDevice may free
-     * the adapter as soon as queued and active are both zero.  If a producer
-     * wins with 1 -> 2 first, queued remains a lifetime reference and this
-     * callback must perform the requested handoff. */
-    (void)InterlockedDecrement(
-        &adapter->HardwareCompletionPollWorkActive);
+    /* Active was already dropped before this final 1 -> 0 release.  If it
+     * succeeds, this CAS is the callback's final adapter access: RemoveDevice
+     * may free the adapter as soon as queued and active are both zero. */
     state = InterlockedCompareExchange(
         &adapter->HardwareCompletionPollWorkQueued, 0, 1);
     if (state == 1)
@@ -1867,6 +2070,21 @@ VOID AgxwCompletionInitializeDeferred(PAGXW_ADAPTER Adapter)
         Adapter->HardwareCompletionPollExTimer = ExAllocateTimer(
             AgxwCompletionHardwarePollExTimerCallback, Adapter,
             EX_TIMER_HIGH_RESOLUTION);
+    }
+    if (Adapter->CompletionThread == NULL) {
+        PAGXW_COMPLETION_THREAD_STATE thread_state =
+            (PAGXW_COMPLETION_THREAD_STATE)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, sizeof(*thread_state),
+                AGXW_COMPLETION_THREAD_TAG);
+        if (thread_state != NULL) {
+            thread_state->Adapter = Adapter;
+            KeInitializeEvent(
+                &thread_state->WakeEvent, SynchronizationEvent, FALSE);
+            KeInitializeDpc(
+                &thread_state->WakeDpc, AgxwCompletionG17WakeDpc, thread_state);
+            KeSetImportanceDpc(&thread_state->WakeDpc, HighImportance);
+            Adapter->CompletionThread = thread_state;
+        }
     }
     KeInitializeDpc(
         &Adapter->SchedulerDpcRetryDpc,

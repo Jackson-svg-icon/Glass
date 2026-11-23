@@ -373,8 +373,10 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
     if (wake_dpc && armed == 1 &&
         InterlockedCompareExchange(&Adapter->G17IrqInBoot, 0, 0) == 0)
     {
+        (VOID)InterlockedCompareExchange64(&Adapter->G17LastIrqQpc, AgxwQpcAnyIrql(), 0);
         (VOID)InterlockedIncrement(&Adapter->G17IrqWakeDpc);
-        (VOID)AgxwCompletionQueueServiceDpc(Adapter);
+        if (!AgxwCompletionQueueG17IrqDpc(Adapter))
+            (VOID)AgxwCompletionQueueServiceDpc(Adapter);
     }
     return claimed;
 }

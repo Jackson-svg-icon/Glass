@@ -1541,6 +1541,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
             return status;
         }
     }
+    AgxwCompletionStartThread(adapter);
     adapter->Started = TRUE;
     (VOID)InterlockedExchange(&adapter->LifecycleRestartStage,
                               AGXW_LIFECYCLE_RESTART_LIVE);
@@ -2855,6 +2856,7 @@ static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVs
             (PVOID volatile *)&Adapter->HardwareCompletionPollExTimer, NULL);
         if (pollTimer != NULL)
             (VOID)ExDeleteTimer(pollTimer, TRUE, TRUE, NULL);
+        AgxwCompletionStopThread(Adapter, FALSE);
     }
 }
 
@@ -3031,6 +3033,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
             (PVOID volatile *)&adapter->HardwareCompletionPollExTimer, NULL);
         if (pollTimer != NULL)
             (VOID)ExDeleteTimer(pollTimer, TRUE, TRUE, NULL);
+        AgxwCompletionStopThread(adapter, TRUE);
     }
     if (adapter->DisplayInitialized) {
         NTSTATUS displayStatus;
