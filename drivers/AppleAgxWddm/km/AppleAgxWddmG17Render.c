@@ -1171,7 +1171,7 @@ static BOOLEAN AgxwG17rReadSmcKeyTemp(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevOb
 
 static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
 {
-    static const ULONG kCaps[4] = { AGXW_G17_EFFORT_MAX, 0xB000u, 0x7000u, 0x2000u };
+    static const ULONG kCaps[4] = { AGXW_G17_EFFORT_MAX, 0xB000u, 0x5000u, 0x0000u };
     ULONGLONG now;
     PZZWSTR links = NULL;
     HANDLE handle = NULL;
@@ -1246,7 +1246,7 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[59] = {
+    static const PCWSTR names[61] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1266,9 +1266,10 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17LimiterMask",     L"AgxwG17GpuPowerMw",      L"AgxwG17Effort",
         L"AgxwG17GpuTempDeciC",    L"AgxwG17ApertureMb",      L"AgxwG17UmaSlabsLive",
         L"AgxwG17UmaSlabsPeak",    L"AgxwG17UmaSlabsLeased",  L"AgxwG17UmaSlabsFreed",
-        L"AgxwG17UmaSharedHits",   L"AgxwG17UmaRetirePending"};
+        L"AgxwG17UmaSharedHits",   L"AgxwG17UmaRetirePending",L"AgxwG17ThermLevel",
+        L"AgxwG17DieTempDeciC"};
     UNICODE_STRING name;
-    ULONG values[59];
+    ULONG values[61];
     struct agxw_g17_perf_snapshot perf;
     LONG64 cnt, totalUs, prepCnt, prepUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
@@ -1354,6 +1355,8 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[56] = (ULONG)InterlockedCompareExchange(&St->UmaSlabsFreed, 0, 0);
     values[57] = (ULONG)InterlockedCompareExchange(&St->UmaSharedHits, 0, 0);
     values[58] = (ULONG)InterlockedCompareExchange(&St->UmaRetirePending, 0, 0);
+    values[59] = (ULONG)InterlockedCompareExchange(&St->ThermalLevel, 0, 0);
+    values[60] = (ULONG)InterlockedCompareExchange(&St->DieTempDeciC, 0, 0);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -2100,7 +2103,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TaPollMaxUs",
                                    &value))
             st->TaThreadPollMaxUs = value > 10000u ? 10000u : value;
-        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17Effort", &value))
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17BoostEffortOverride", &value))
             st->BoostEffort = value > AGXW_G17_EFFORT_MAX ? AGXW_G17_EFFORT_MAX : value;
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleEffortMs", &value))
             st->IdleEffortHoldMs = value > 1000u ? 1000u : value;
@@ -4827,23 +4830,40 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
         }
     }
     budget_ticks = freq.QuadPart / 1000ll; /* 1 ms bounded burst-drain budget */
-    for (pass = 0u; pass < 8u; ++pass)
     {
-        BOOLEAN more_inflight;
-
-        KeEnterCriticalRegion();
-        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-        AgxwG17rServiceLocked(st);
-        more_inflight = st->InflightSlot != 0u;
-        ExReleasePushLockExclusive(&Adapter->DeviceLock);
-        KeLeaveCriticalRegion();
-        if (!AgxwG17rNotify(st) || !more_inflight || budget_ticks <= 0)
-            break;
+        BOOLEAN retiredAny = FALSE;
+        for (pass = 0u; pass < 8u; ++pass)
         {
-            const LONGLONG elapsed =
-                KeQueryPerformanceCounter(NULL).QuadPart - start.QuadPart;
-            if (elapsed <= 0 || elapsed >= budget_ticks)
+            BOOLEAN more_inflight;
+            BOOLEAN notified;
+
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            AgxwG17rServiceLocked(st);
+            more_inflight = st->InflightSlot != 0u;
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+            notified = AgxwG17rNotify(st);
+            if (notified)
+                retiredAny = TRUE;
+            if (!notified || !more_inflight || budget_ticks <= 0)
                 break;
+            {
+                const LONGLONG elapsed =
+                    KeQueryPerformanceCounter(NULL).QuadPart - start.QuadPart;
+                if (elapsed <= 0 || elapsed >= budget_ticks)
+                    break;
+            }
+        }
+        /* Poll M5 SMC Tg04/TVD0 once per second on this PASSIVE worker even
+         * when Task Manager is closed, and smoothly pace sustained fanless GPU
+         * duty cycle if die/GPU reaches Critical (>= 93 C). */
+        AgxwG17rPollSmcThermal(st);
+        if (retiredAny && InterlockedCompareExchange(&st->ThermalLevel, 0, 0) >= 3)
+        {
+            LARGE_INTEGER cool;
+            cool.QuadPart = -20000ll;
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &cool);
         }
     }
     /* Pillar 1: if drain_reports hit REPORT_LIMIT (128) or new IRQ messages
