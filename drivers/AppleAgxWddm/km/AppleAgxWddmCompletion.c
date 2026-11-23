@@ -1766,6 +1766,54 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                         &adapter->HardwareCompletionPollWorkEnqueueCount);
                     continue;
                 }
+                /* Lockless split-TA watch outside DeviceLock: when G17 split
+                 * mode is waiting for TA completion (no TA IRQ on 25G76),
+                 * poll the immutable TA timestamp/outer words every 10 us on
+                 * this dedicated realtime thread instead of waiting for
+                 * Windows' ~500 us ExSetTimer tick. Falls back to ExSetTimer
+                 * if TA exceeds AgxwG17TaPollMaxUs (default 1500 us). */
+                if (InterlockedCompareExchange(&thread_state->Stop, 0, 0) == 0 &&
+                    AgxwUsesG17Backend(adapter) &&
+                    !adapter->Stopping && !adapter->PnpRetainedStop &&
+                    adapter->Started &&
+                    AgxwG17RenderHasTaWatch(adapter)) {
+                    const ULONG max_us = AgxwG17RenderTaPollMaxUs(adapter);
+                    const ULONG max_steps = max_us / 10u;
+                    BOOLEAN ta_rerun = FALSE;
+                    ULONG step;
+
+                    for (step = 0u; step < max_steps; step++) {
+                        if (InterlockedCompareExchange(
+                                &thread_state->Stop, 0, 0) != 0)
+                            break;
+                        if (InterlockedCompareExchange(
+                                &adapter->HardwareCompletionPollWorkQueued, 0, 0) == 2 ||
+                            AgxwG17IrqRingHasPending(adapter)) {
+                            ta_rerun = TRUE;
+                            break;
+                        }
+                        if (!AgxwG17RenderHasTaWatch(adapter))
+                            break;
+                        if (AgxwG17RenderPeekTaReady(adapter)) {
+                            AgxwG17RenderNoteTaPollOutcome(adapter, TRUE);
+                            ta_rerun = TRUE;
+                            break;
+                        }
+                        KeStallExecutionProcessor(10u);
+                    }
+                    if (ta_rerun) {
+                        if (InterlockedCompareExchange(
+                                &adapter->HardwareCompletionPollWorkQueued, 1, 2) == 2) {
+                            (void)InterlockedExchange(
+                                &adapter->HardwareCompletionPollWorkFollowup, 0);
+                        }
+                        continue;
+                    }
+                    if (step >= max_steps && AgxwG17RenderHasTaWatch(adapter)) {
+                        AgxwG17RenderNoteTaPollOutcome(adapter, FALSE);
+                        (void)AgxwCompletionArmHardwarePoll(adapter);
+                    }
+                }
                 state = InterlockedCompareExchange(
                     &adapter->HardwareCompletionPollWorkQueued, 0, 1);
                 if (state == 1)

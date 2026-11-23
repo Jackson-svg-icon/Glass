@@ -5279,6 +5279,10 @@ BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
  * completion IRQ (TA split wait or one-time compute queue install). */
 BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderHasTaWatch(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwG17RenderPeekTaReady(PAGXW_ADAPTER Adapter);
+ULONG AgxwG17RenderTaPollMaxUs(PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderNoteTaPollOutcome(PAGXW_ADAPTER Adapter, BOOLEAN Hit);
 /* 0.45.0.0 Pillar 1: J813 hardware GPU completion IRQ (AppleAgxWddmG17.c). */
 BOOLEAN AgxwG17InterruptRoutine(_Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG MessageNumber);
 BOOLEAN AgxwG17IrqRingHasPending(_In_ PAGXW_ADAPTER Adapter);

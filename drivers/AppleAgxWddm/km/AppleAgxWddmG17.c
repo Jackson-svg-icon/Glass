@@ -1615,9 +1615,9 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         bound.on_power_state = AgxwG17OnPowerState;
     }
     AgxwG17SampleCounter(&p->config, bound.counter, bound.context);
-    /* 1 ms waits must mean 1 ms for the life of the adapter (the completion
-     * poll runs every 2 ms); never restored before reboot. */
-    (VOID)ExSetTimerResolution(10000u, TRUE);
+    /* Request 0.5 ms minimum Windows timer resolution so fallback completion
+     * polls never stall on coarse ticks; never restored before reboot. */
+    (VOID)ExSetTimerResolution(5000u, TRUE);
     result = agxw_g17_boot_run(&p->boot, &bound, &p->config);
     status = result == AGXW_G17_BOOT_OK ? AGXW_G17_STATUS_RUNNING : AGXW_G17_STATUS_FAILED;
     AgxwG17Persist(Adapter, p, status);

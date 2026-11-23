@@ -8278,6 +8278,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN visibility_irreversible = FALSE;
     BOOLEAN publication_in_flight = FALSE;
     BOOLEAN ddi_success = FALSE;
+    BOOLEAN wake_g17_ta = FALSE;
     BOOLEAN scheduler_packet = FALSE;
     BOOLEAN has_render = FALSE;
     BOOLEAN scenes_transferred = FALSE;
@@ -8380,55 +8381,63 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     diag_stage = 4;
     cmdbuf_capacity = pSubmitCommand->DmaBufferSize -
                       sizeof(struct agxw_dma_header);
-    /* Claim the preallocated scratch if it is free and large enough,
-     * otherwise allocate exactly as before. The CAS is not a lock: a losing
-     * caller takes the old path rather than waiting, so concurrent submissions
-     * never serialize on it. */
-    if (adapter->SubmitScratchCmdbuf != NULL &&
-        cmdbuf_capacity <= adapter->SubmitScratchCmdbufBytes &&
-        InterlockedCompareExchange(&adapter->SubmitScratchInUse, 1, 0) == 0) {
-        scratch_owned = TRUE;
-        cmdbuf = (uint8_t *)adapter->SubmitScratchCmdbuf;
-        preflight = (struct agxw_submit_preflight *)
-            adapter->SubmitScratchPreflight;
-        memory = (struct ntasi_agx_submission_memory_plan *)
-            adapter->SubmitScratchMemoryPlan;
-        transaction = (struct agxw_submit_transaction *)
-            adapter->SubmitScratchTransaction;
-        publication =
-            (PAGXW_SUBMIT_PUBLICATION)adapter->SubmitScratchPublication;
-        resolution_storage = adapter->SubmitResolutionScratch != NULL
-                                 ? &adapter->SubmitResolutionScratch->resolution
-                                 : NULL;
-        /* Reused, so this replaces the zeroing ExAllocatePool2 used to do. */
-        RtlZeroMemory(cmdbuf, cmdbuf_capacity);
-        RtlZeroMemory(preflight, sizeof(*preflight));
-        RtlZeroMemory(memory, sizeof(*memory));
-        RtlZeroMemory(transaction, sizeof(*transaction));
-        RtlZeroMemory(publication, sizeof(*publication));
-        (void)InterlockedIncrement64(&adapter->SubmitScratchHitCount);
-    } else {
-        (void)InterlockedIncrement64(&adapter->SubmitScratchMissCount);
-        cmdbuf = (uint8_t *)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, cmdbuf_capacity, AGXW_SUBMIT_CMDBUF_TAG);
-        preflight = (struct agxw_submit_preflight *)ExAllocatePool2(
-            POOL_FLAG_PAGED, sizeof(*preflight), AGXW_SUBMIT_PREFLIGHT_TAG);
-        memory = (struct ntasi_agx_submission_memory_plan *)ExAllocatePool2(
-            POOL_FLAG_PAGED, sizeof(*memory), AGXW_SUBMIT_MEMORY_TAG);
-        transaction = (struct agxw_submit_transaction *)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, sizeof(*transaction),
-            AGXW_SUBMIT_TRANSACTION_TAG);
-        publication = (PAGXW_SUBMIT_PUBLICATION)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, sizeof(*publication),
-            AGXW_SUBMIT_PUBLICATION_TAG);
-    }
-    if (cmdbuf == NULL || preflight == NULL || memory == NULL ||
-        transaction == NULL || publication == NULL) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-        if (AgxwUsesG17Backend(adapter))
-            AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
-                                 status, (0x24u << 24), pSubmitCommand->SubmissionFenceId);
-        goto out;
+    {
+        const BOOLEAN is_g17 = AgxwUsesG17Backend(adapter);
+
+        /* Claim the preallocated scratch if it is free and large enough,
+         * otherwise allocate exactly as before. On G17 only cmdbuf is used;
+         * skip zeroing/allocating the ~150 KiB of G14-only preflight/memory/
+         * transaction/publication buffers on every submit. */
+        if (adapter->SubmitScratchCmdbuf != NULL &&
+            cmdbuf_capacity <= adapter->SubmitScratchCmdbufBytes &&
+            InterlockedCompareExchange(&adapter->SubmitScratchInUse, 1, 0) == 0) {
+            scratch_owned = TRUE;
+            cmdbuf = (uint8_t *)adapter->SubmitScratchCmdbuf;
+            RtlZeroMemory(cmdbuf, cmdbuf_capacity);
+            if (!is_g17) {
+                preflight = (struct agxw_submit_preflight *)
+                    adapter->SubmitScratchPreflight;
+                memory = (struct ntasi_agx_submission_memory_plan *)
+                    adapter->SubmitScratchMemoryPlan;
+                transaction = (struct agxw_submit_transaction *)
+                    adapter->SubmitScratchTransaction;
+                publication =
+                    (PAGXW_SUBMIT_PUBLICATION)adapter->SubmitScratchPublication;
+                resolution_storage = adapter->SubmitResolutionScratch != NULL
+                                         ? &adapter->SubmitResolutionScratch->resolution
+                                         : NULL;
+                RtlZeroMemory(preflight, sizeof(*preflight));
+                RtlZeroMemory(memory, sizeof(*memory));
+                RtlZeroMemory(transaction, sizeof(*transaction));
+                RtlZeroMemory(publication, sizeof(*publication));
+            }
+            (void)InterlockedIncrement64(&adapter->SubmitScratchHitCount);
+        } else {
+            (void)InterlockedIncrement64(&adapter->SubmitScratchMissCount);
+            cmdbuf = (uint8_t *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, cmdbuf_capacity, AGXW_SUBMIT_CMDBUF_TAG);
+            if (!is_g17) {
+                preflight = (struct agxw_submit_preflight *)ExAllocatePool2(
+                    POOL_FLAG_PAGED, sizeof(*preflight), AGXW_SUBMIT_PREFLIGHT_TAG);
+                memory = (struct ntasi_agx_submission_memory_plan *)ExAllocatePool2(
+                    POOL_FLAG_PAGED, sizeof(*memory), AGXW_SUBMIT_MEMORY_TAG);
+                transaction = (struct agxw_submit_transaction *)ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED, sizeof(*transaction),
+                    AGXW_SUBMIT_TRANSACTION_TAG);
+                publication = (PAGXW_SUBMIT_PUBLICATION)ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED, sizeof(*publication),
+                    AGXW_SUBMIT_PUBLICATION_TAG);
+            }
+        }
+        if (cmdbuf == NULL ||
+            (!is_g17 && (preflight == NULL || memory == NULL ||
+                         transaction == NULL || publication == NULL))) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            if (is_g17)
+                AgxwG17RenderJournal(adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_ARGUMENT,
+                                     status, (0x24u << 24), pSubmitCommand->SubmissionFenceId);
+            goto out;
+        }
     }
     diag_stage = 5;
 
@@ -8474,8 +8483,11 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             &diag_vm_id, &arm_poll);
         if (NT_SUCCESS(status)) {
             ddi_success = TRUE;
-            if (arm_poll)
+            if (arm_poll) {
                 (void)AgxwCompletionArmPoll(adapter);
+                if (AgxwG17RenderHasTaWatch(adapter))
+                    wake_g17_ta = TRUE;
+            }
         }
         goto unlock;
     }
@@ -9428,6 +9440,8 @@ unlock:
     }
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
+    if (wake_g17_ta)
+        (void)AgxwCompletionWakeFromG17Irq(adapter);
     if (perf_lock_hold_end.QuadPart != 0) {
         AgxwPerfRecordQpcInterval(
             &adapter->SubmitPerfDeviceLockHoldSegments,

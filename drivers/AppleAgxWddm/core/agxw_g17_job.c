@@ -3062,6 +3062,19 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
     return AGXW_G17_JOB_SERVICE_RETIRED;
 }
 
+int agxw_g17_job_ta_split_ready_at(const struct agxw_g17_job *j, uint32_t expected_outer_head)
+{
+    uint32_t outer[3];
+    uint64_t end;
+
+    if (j == NULL || j->boot == NULL || j->graph.cpu == NULL || !j->published)
+        return 0;
+    read_outer((struct agxw_g17_job *)j, outer);
+    barrier((struct agxw_g17_job *)j);
+    end = get64(j->graph.cpu, TIMESTAMPS + 8u);
+    return same3(outer, expected_outer_head) && end != 0u;
+}
+
 void agxw_g17_job_stall_progress(struct agxw_g17_job *j, int snapshot_trace,
                                  struct agxw_g17_stall_progress *out)
 {

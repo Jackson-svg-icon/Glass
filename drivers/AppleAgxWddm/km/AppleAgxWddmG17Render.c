@@ -46,7 +46,7 @@
 #define AGXW_G17R_TAG 'R71G'
 #define AGXW_G17R_MAGIC 0x52373147u /* 'G17R' */
 #define AGXW_G17R_PAGE 0x4000u
-#define AGXW_G17R_PENDING 8u
+#define AGXW_G17R_PENDING 16u
 #define AGXW_G17R_PENDING_GLOBAL AGXW_VM_G17_FENCES
 #define AGXW_G17R_HANDOFF_JOURNAL 16
 #define AGXW_G17R_PAYLOAD_MAX 1024u
@@ -339,7 +339,15 @@ typedef struct _AGXW_G17R_STATE {
     /* Event-driven wake for BuildPagingBuffer walked waits (NotificationEvent). */
     KEVENT WorkRetiredEvent;
     /* Live G17 per-submit performance telemetry (persisted in driver key). */
-    ULONG TaInlineMaxUs; /* AgxwG17TaInlineUs (default 50, max 1000) */
+    ULONG TaInlineMaxUs;     /* AgxwG17TaInlineUs (default 0; offloaded to completion thread) */
+    ULONG TaThreadPollMaxUs; /* AgxwG17TaPollMaxUs (default 1500, max 5000) */
+    volatile LONG TaWatchActive;
+    volatile LONG TaWatchOuterHead;
+    struct agxw_g17_job *volatile TaWatchJob;
+    volatile LONG TaPollHits;
+    volatile LONG TaPollMisses;
+    volatile LONG PendingQueueHits;
+    volatile LONG PendingQueuePeak;
     volatile LONG TaInlineHits;
     volatile LONG TaInlineMisses;
     volatile LONG HandoffFastHits;
@@ -1035,7 +1043,7 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[32] = {
+    static const PCWSTR names[36] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1046,9 +1054,10 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17PerfState",       L"AgxwG17PerfUpdates",     L"AgxwG17IrqToSvcAvgUs",
         L"AgxwG17HwTaAvgTicks",    L"AgxwG17HwFragAvgTicks",  L"AgxwG17DrawSettleHits",
         L"AgxwG17TicksPerUs",      L"AgxwG17CompThreadWakes", L"AgxwG17FragDbToIrqAvgUs",
-        L"AgxwG17PmcRaised",       L"AgxwG17PmcStatus"};
+        L"AgxwG17PmcRaised",       L"AgxwG17PmcStatus",       L"AgxwG17TaPollHits",
+        L"AgxwG17TaPollMisses",    L"AgxwG17PendingHits",     L"AgxwG17PendingPeak"};
     UNICODE_STRING name;
-    ULONG values[32];
+    ULONG values[36];
     LONG64 cnt, totalUs, prepCnt, prepUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
     ULONG pmcRaised = 0u;
@@ -1104,6 +1113,10 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[29] = dbIrqCnt > 0 ? (ULONG)(dbIrqUs / dbIrqCnt) : 0u;
     values[30] = pmcRaised;
     values[31] = (ULONG)pmcStatus;
+    values[32] = (ULONG)InterlockedCompareExchange(&St->TaPollHits, 0, 0);
+    values[33] = (ULONG)InterlockedCompareExchange(&St->TaPollMisses, 0, 0);
+    values[34] = (ULONG)InterlockedCompareExchange(&St->PendingQueueHits, 0, 0);
+    values[35] = (ULONG)InterlockedCompareExchange(&St->PendingQueuePeak, 0, 0);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -1113,6 +1126,7 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
 
 static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
 {
+    struct agxw_g17_job *taJob = NULL;
     LONG need = 0;
 
     if (St == NULL)
@@ -1122,6 +1136,8 @@ static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
         if (St->InflightSlot != 0u && St->InflightSlot < AGXW_G17R_SLOTS)
         {
             struct agxw_g17_job *job = St->Vm[St->InflightSlot].Job;
+            if (job != NULL && job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+                taJob = job;
             if (job != NULL &&
                 (job->inflight_phase == AGXW_G17_JOB_PHASE_TA ||
                  job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
@@ -1137,6 +1153,9 @@ static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
         {
             struct agxw_g17_job *job = St->Vm[v].Job;
             if (St->Vm[v].Inflight && job != NULL &&
+                job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+                taJob = job;
+            if (St->Vm[v].Inflight && job != NULL &&
                 (job->inflight_phase == AGXW_G17_JOB_PHASE_TA ||
                  job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
                  (job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW &&
@@ -1147,6 +1166,17 @@ static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
                 break;
             }
         }
+    }
+    if (taJob != NULL)
+    {
+        St->TaWatchJob = taJob;
+        (VOID)InterlockedExchange(&St->TaWatchOuterHead, (LONG)taJob->outer_head);
+        KeMemoryBarrier();
+        (VOID)InterlockedExchange(&St->TaWatchActive, 1);
+    }
+    else
+    {
+        (VOID)InterlockedExchange(&St->TaWatchActive, 0);
     }
     (VOID)InterlockedExchange(&St->FastPollNeeded, need);
 }
@@ -1769,7 +1799,8 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->JobOps.read_physical = AgxwG17rReadPhysical;
     st->LastTib = AGXW_G17R_TIB_NONE;
     st->IdleServiceMs = 16u;
-    st->TaInlineMaxUs = 50u;
+    st->TaInlineMaxUs = 0u;
+    st->TaThreadPollMaxUs = 1500u;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
     {
@@ -1780,6 +1811,9 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TaInlineUs",
                                    &value))
             st->TaInlineMaxUs = value > 1000u ? 1000u : value;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TaPollMaxUs",
+                                   &value))
+            st->TaThreadPollMaxUs = value > 5000u ? 5000u : value;
         /* AgxwG17ReserveVa is read once the journal can record a refusal
          * (AgxwG17rStartReserveVa, below). */
         /* 0.19.18.0 L2: refused command bytes are persisted only on opt-in. */
@@ -2556,31 +2590,32 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
     status = AgxwG17rVmMapperLocked(St, Vm, where);
     if (!NT_SUCCESS(status))
         return status;
-    /* Step 1 (H1, H2, H5): retract outgoing VM + TLBI ASIDE1OS before rebind. */
-    if (St->ActiveSlot != 0u && St->ActiveSlot != Slot)
-    {
-        result = AgxwG17rRetractActiveLocked(St, Ddi, where);
-        if (result != 0)
-        {
-            if (Lost != NULL)
-                *Lost = TRUE;
-            return STATUS_DEVICE_HARDWARE_ERROR;
-        }
-    }
-    /* Step 2 (H4, H6): rebind/alias pools without scrubbing firmware counters.
-     * Fast path when every driver object & guard page is already aliased and
-     * verified intact in this VM with zero intervening UAT mutations. */
-    jvm.mapper = Vm->Mapper;
-    jvm.context = Vm->Context;
-    jvm.ttb0 = Vm->Ttb[0];
-    jvm.ttb1 = Vm->Ttb[1];
-    start = KeQueryPerformanceCounter(&frequency);
     {
         const BOOLEAN fastHandoff =
             Vm->PoolsAliased && Vm->ObjectsVerified &&
             St->SharedObjectCount != 0u &&
             Vm->VerifiedObjectCount == St->SharedObjectCount;
 
+        /* Step 1 (H1, H2, H5): on the slow path that mutates UAT entries,
+         * retract outgoing VM to EmptyRoot before rebind. On the verified fast
+         * path (zero UAT mutations, GPU idle), replace_context switches TTBAT
+         * directly in one hardware transaction + TLBI ASIDE1OS below. */
+        if (!fastHandoff && St->ActiveSlot != 0u && St->ActiveSlot != Slot)
+        {
+            result = AgxwG17rRetractActiveLocked(St, Ddi, where);
+            if (result != 0)
+            {
+                if (Lost != NULL)
+                    *Lost = TRUE;
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
+        }
+        /* Step 2 (H4, H6): rebind/alias pools without scrubbing firmware counters. */
+        jvm.mapper = Vm->Mapper;
+        jvm.context = Vm->Context;
+        jvm.ttb0 = Vm->Ttb[0];
+        jvm.ttb1 = Vm->Ttb[1];
+        start = KeQueryPerformanceCounter(&frequency);
         result = fastHandoff ? agxw_g17_job_handoff_fast(job, &jvm)
                              : agxw_g17_job_handoff(job, &jvm);
         elapsedUs = AgxwG17rElapsedUs(start, frequency);
@@ -3270,6 +3305,12 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 RtlCopyMemory(p->Payload, payload, header.size);
                 st->PendingCount++;
                 vm->PendingCount++;
+                (VOID)InterlockedIncrement(&st->PendingQueueHits);
+                {
+                    LONG curPeak = InterlockedCompareExchange(&st->PendingQueuePeak, 0, 0);
+                    if ((LONG)st->PendingCount > curPeak)
+                        (VOID)InterlockedExchange(&st->PendingQueuePeak, (LONG)st->PendingCount);
+                }
             }
             (VOID)agxw_vm_g17_fence_push(&st->Fences, SubmissionFenceId, VmId,
                                          AGXW_VM_G17_FENCE_QUEUED);
@@ -3693,6 +3734,53 @@ BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter)
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
 
     return st != NULL && InterlockedCompareExchange(&st->FastPollNeeded, 0, 0) != 0;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderHasTaWatch(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    return st != NULL && st->TaThreadPollMaxUs != 0u &&
+           InterlockedCompareExchange(&st->TaWatchActive, 0, 0) != 0;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderPeekTaReady(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    struct agxw_g17_job *job;
+    uint32_t outerHead;
+
+    if (st == NULL || InterlockedCompareExchange(&st->TaWatchActive, 0, 0) == 0)
+        return FALSE;
+    KeMemoryBarrier();
+    job = st->TaWatchJob;
+    outerHead = (uint32_t)InterlockedCompareExchange(&st->TaWatchOuterHead, 0, 0);
+    if (job == NULL)
+        return FALSE;
+    return agxw_g17_job_ta_split_ready_at(job, outerHead) != 0;
+}
+
+_Use_decl_annotations_
+ULONG AgxwG17RenderTaPollMaxUs(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    return st != NULL ? st->TaThreadPollMaxUs : 0u;
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderNoteTaPollOutcome(PAGXW_ADAPTER Adapter, BOOLEAN Hit)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL)
+        return;
+    if (Hit)
+        (VOID)InterlockedIncrement(&st->TaPollHits);
+    else
+        (VOID)InterlockedIncrement(&st->TaPollMisses);
 }
 
 _Use_decl_annotations_

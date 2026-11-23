@@ -802,6 +802,9 @@ int agxw_g17_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
  * install (1 s) then the dispatch (10 s), each from its doorbell; a timeout
  * or a firmware error faults (device lost). */
 int agxw_g17_job_service(struct agxw_g17_job *job, uint64_t *tag);
+/* Lockless read-only split-TA readiness peek for completion-thread fast polling:
+ * inspects only immutable job/boot rings (outer pointers and TA end timestamp). */
+int agxw_g17_job_ta_split_ready_at(const struct agxw_g17_job *job, uint32_t expected_outer_head);
 /* Item 88 (render-start FAILURE-MODEL.md A9): how far the generation in
  * flight (else the last retired one) got, from the shared words service
  * reads anyway: no firmware call, no write to firmware-visible memory. With
