@@ -1078,27 +1078,32 @@ AppleMtpDrainRx(
     PAPPLE_MTP_DEVICE_CONTEXT Context
     )
 {
+    ULONG pass;
     ULONG available;
     ULONG budget;
 
-    available = AppleMtpReadRegister(
-        &Context->Data, APPLE_DOCKCHANNEL_DATA_RX_COUNT);
-    budget = available < APPLE_MTP_HID_FIFO_SIZE ?
-             available : APPLE_MTP_HID_FIFO_SIZE;
-    while (budget >= sizeof(ULONG)) {
-        ULONG value = AppleMtpReadRegister(
-            &Context->Data, APPLE_DOCKCHANNEL_DATA_RX32);
-        AppleMtpPushRxByte(Context, (UCHAR)value);
-        AppleMtpPushRxByte(Context, (UCHAR)(value >> 8));
-        AppleMtpPushRxByte(Context, (UCHAR)(value >> 16));
-        AppleMtpPushRxByte(Context, (UCHAR)(value >> 24));
-        budget -= sizeof(ULONG);
-    }
-    while (budget != 0U) {
-        ULONG value = AppleMtpReadRegister(
-            &Context->Data, APPLE_DOCKCHANNEL_DATA_RX8);
-        AppleMtpPushRxByte(Context, (UCHAR)(value >> 8));
-        budget--;
+    for (pass = 0U; pass < 8U; pass++) {
+        available = AppleMtpReadRegister(
+            &Context->Data, APPLE_DOCKCHANNEL_DATA_RX_COUNT);
+        if (available == 0U)
+            break;
+        budget = available < APPLE_MTP_HID_FIFO_SIZE ?
+                 available : APPLE_MTP_HID_FIFO_SIZE;
+        while (budget >= sizeof(ULONG)) {
+            ULONG value = AppleMtpReadRegister(
+                &Context->Data, APPLE_DOCKCHANNEL_DATA_RX32);
+            AppleMtpPushRxByte(Context, (UCHAR)value);
+            AppleMtpPushRxByte(Context, (UCHAR)(value >> 8));
+            AppleMtpPushRxByte(Context, (UCHAR)(value >> 16));
+            AppleMtpPushRxByte(Context, (UCHAR)(value >> 24));
+            budget -= sizeof(ULONG);
+        }
+        while (budget != 0U) {
+            ULONG value = AppleMtpReadRegister(
+                &Context->Data, APPLE_DOCKCHANNEL_DATA_RX8);
+            AppleMtpPushRxByte(Context, (UCHAR)(value >> 8));
+            budget--;
+        }
     }
     AppleMtpWriteRegister(
         &Context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
@@ -1122,14 +1127,17 @@ AppleMtpEvtInterruptDpc(
     AppleMtpDrainRx(context);
 
     /*
-     * The ISR masked this level source before deferring.  Re-enable it only
-     * after the FIFO snapshot has been drained; bytes that arrived meanwhile
-     * leave RX_COUNT non-zero and assert a fresh interrupt immediately.
+     * The ISR masked this level source before deferring.  Clear any latched
+     * empty-FIFO flag and re-enable RX only after the FIFO snapshot has been
+     * drained; bytes that arrived meanwhile leave RX_COUNT non-zero and
+     * assert a fresh interrupt immediately.
      */
     if (AppleDockChannelIrqBits(
             APPLE_MTP_HID_DOCKCHANNEL_INDEX, &txBit, &rxBit) ==
             AppleDockChannelSuccess &&
         InterlockedCompareExchange(&context->Active, 1, 1) != 0) {
+        AppleMtpWriteRegister(
+            &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, rxBit);
         mask = AppleMtpReadRegister(
             &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
         AppleMtpWriteRegister(
@@ -1756,7 +1764,8 @@ AppleMtpEvtEndpointWorkItem(
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     ULONG index;
 
-    if (InterlockedCompareExchange(&context->PrebootReplaying, 0, 0) != 0)
+    if (InterlockedCompareExchange(&context->PrebootReplaying, 0, 0) != 0 ||
+        InterlockedCompareExchange(&context->Active, 1, 1) == 0)
         return;
 
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
@@ -2195,31 +2204,94 @@ AppleMtpEvtD0Entry(
     mask = AppleMtpReadRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
     if (AppleDockChannelUpdateIrqMask(
-            mask, APPLE_MTP_HID_DOCKCHANNEL_INDEX, 0, 1, &mask) !=
+            mask, APPLE_MTP_HID_DOCKCHANNEL_INDEX, 0, 0, &mask) !=
         AppleDockChannelSuccess)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     /*
-     * m1n1 deliberately hands Windows a FIFO that already contains INIT.
-     * Keep RX masked while we acknowledge old state and synchronously consume
-     * that first batch.  Depending on a threshold transition to generate a
-     * new edge loses enumeration when RX was already above the persisted
-     * threshold before KMDF connected the interrupt.
+     * KMDF connects the WDFINTERRUPT (IoConnectInterruptEx) AFTER
+     * EvtDeviceD0Entry and BEFORE EvtDeviceD0EntryPostInterruptsEnabled.
+     * Keep channel-1 TX/RX strictly masked here and clear any latched
+     * interrupt flags so the shared AIC line cannot assert before every
+     * CPU has installed the KINTERRUPT vector.
      */
     AppleMtpWriteRegister(
-        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask & ~rxBit);
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, txBit | rxBit);
     AppleMtpWriteRegister(
         &context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
     AppleMtpApplyPrebootHandoff(context);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AppleMtpEvtD0EntryPostInterruptsEnabled(
+    WDFDEVICE Device,
+    WDF_POWER_DEVICE_STATE PreviousState
+    )
+{
+    PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(Device);
+    uint32_t txBit;
+    uint32_t rxBit;
+    uint32_t mask;
+
+    UNREFERENCED_PARAMETER(PreviousState);
+    if (AppleDockChannelIrqBits(
+            APPLE_MTP_HID_DOCKCHANNEL_INDEX, &txBit, &rxBit) !=
+        AppleDockChannelSuccess)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    mask = AppleMtpReadRegister(
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
+    if (AppleDockChannelUpdateIrqMask(
+            mask, APPLE_MTP_HID_DOCKCHANNEL_INDEX, 0, 1, &mask) !=
+        AppleDockChannelSuccess)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /*
+     * Interrupts are now connected across all processors.  Synchronously
+     * consume either m1n1's cold-boot INIT batch or any preboot residual
+     * reports while RX stays masked, clear latched flags after the drain,
+     * and only then unmask RX and start endpoint work.
+     */
     InterlockedExchange(&context->Active, 1);
     AppleMtpDrainRx(context);
+    AppleMtpWriteRegister(
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, txBit | rxBit);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask);
     WdfTimerStart(
         context->OperationTimer,
         WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
     WdfWorkItemEnqueue(context->EndpointWorkItem);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AppleMtpEvtD0ExitPreInterruptsDisabled(
+    WDFDEVICE Device,
+    WDF_POWER_DEVICE_STATE TargetState
+    )
+{
+    PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(Device);
+    uint32_t txBit;
+    uint32_t rxBit;
+    uint32_t mask;
+
+    UNREFERENCED_PARAMETER(TargetState);
+    InterlockedExchange(&context->Active, 0);
+    if (AppleDockChannelIrqBits(
+            APPLE_MTP_HID_DOCKCHANNEL_INDEX, &txBit, &rxBit) ==
+        AppleDockChannelSuccess) {
+        mask = AppleMtpReadRegister(
+            &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
+        if (AppleDockChannelUpdateIrqMask(
+                mask, APPLE_MTP_HID_DOCKCHANNEL_INDEX, 0, 0, &mask) ==
+            AppleDockChannelSuccess) {
+            AppleMtpWriteRegister(
+                &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask);
+        }
+        AppleMtpWriteRegister(
+            &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, txBit | rxBit);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2294,6 +2366,10 @@ AppleMtpEvtDeviceAdd(
     callbacks.EvtDevicePrepareHardware = AppleMtpEvtPrepareHardware;
     callbacks.EvtDeviceReleaseHardware = AppleMtpEvtReleaseHardware;
     callbacks.EvtDeviceD0Entry = AppleMtpEvtD0Entry;
+    callbacks.EvtDeviceD0EntryPostInterruptsEnabled =
+        AppleMtpEvtD0EntryPostInterruptsEnabled;
+    callbacks.EvtDeviceD0ExitPreInterruptsDisabled =
+        AppleMtpEvtD0ExitPreInterruptsDisabled;
     callbacks.EvtDeviceD0Exit = AppleMtpEvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
 

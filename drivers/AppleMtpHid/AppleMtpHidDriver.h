@@ -150,6 +150,10 @@ EVT_WDF_DRIVER_DEVICE_ADD AppleMtpEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleMtpEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE AppleMtpEvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY AppleMtpEvtD0Entry;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED
+    AppleMtpEvtD0EntryPostInterruptsEnabled;
+EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED
+    AppleMtpEvtD0ExitPreInterruptsDisabled;
 EVT_WDF_DEVICE_D0_EXIT AppleMtpEvtD0Exit;
 EVT_WDF_TIMER AppleMtpEvtPrecisionDimensionsTimeout;
 EVT_WDF_TIMER AppleMtpEvtOperationTimeout;
