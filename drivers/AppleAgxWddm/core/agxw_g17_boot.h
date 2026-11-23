@@ -186,6 +186,7 @@ struct agxw_g17_boot_config {
     struct agxw_g17_ops graph_ops;
     uint32_t trace_flags; /* subset of AGXW_G17_TRACE_ALLOWED */
     uint32_t perf_policy; /* AGXW_G17_PERF_NATIVE or AGXW_G17_PERF_NO_BOOST (items P1-P3) */
+    uint32_t idle_off_us; /* 0 = generated 1250 us; nonzero overrides RegionC + 0x7c4 */
     /* CNTFRQ_EL0 as read by the platform, and the KMD's self-check: ops.counter
      * against KeQueryPerformanceCounter (qpc_hz) over AGXW_G17_CLOCK_WINDOWS
      * short windows, deltas only. The admit accepts a whole number of ticks
@@ -488,6 +489,7 @@ struct agxw_g17_boot {
     struct agxw_g17_clock_record clock;
     struct agxw_g17_waits_record waits; /* AgxwG17Waits */
     uint32_t wait_polls;                /* the current wait's failed condition tests */
+    uint32_t current_effort;            /* last RegionC + 0xe4 host effort (0..0x10000) */
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items
@@ -1019,6 +1021,31 @@ void agxw_g17_boot_fault(struct agxw_g17_boot *boot, int status, uint64_t detail
 /* Encodings (exported for the replay and trace decoders). */
 uint64_t agxw_g17_initdata_doorbell(uint64_t root_va, int *valid);
 uint32_t agxw_g17_counters(const struct agxw_g17_boot *boot, uint32_t out[6]);
+
+/* Host performance effort floor (Linux M5 parity: RegionC + 0xe4, 16.16 fixed
+ * point 0..0x10000). Writing 0x10000 lifts GFX1 from idle P1 (338 MHz) up to
+ * full M5 boost (P12, 1578 MHz) during active work; writing 0 returns to idle. */
+#define AGXW_G17_EFFORT_MAX UINT32_C(0x10000)
+int agxw_g17_boot_set_effort(struct agxw_g17_boot *boot, uint32_t effort);
+
+/* Live 25G76 HwDataA telemetry read from shared object 3 (read-only). */
+struct agxw_g17_perf_snapshot {
+    uint32_t actual_pstate;
+    uint32_t tgt_pstate;
+    uint32_t max_pstate;
+    uint32_t freq_mhz;
+    uint32_t max_freq_mhz;
+    uint32_t voltage_mv;
+    uint32_t max_voltage_mv;
+    uint32_t limiter_mask;
+    uint32_t limiter_limit;
+    uint32_t freq_f32_bits;
+    uint32_t gpu_power_mw;
+    uint32_t temp_c_raw;
+    uint32_t effort;
+};
+int agxw_g17_boot_read_perf(const struct agxw_g17_boot *boot,
+                            struct agxw_g17_perf_snapshot *out);
 
 #if defined(__cplusplus)
 }

@@ -372,6 +372,17 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG64 LastIrqQpc;
     volatile LONG64 FragDbToIrqCount;
     volatile LONG64 FragDbToIrqTotalUs;
+    /* 0.48.0.0: host performance effort (RegionC + 0xe4) & fanless SMC GPU
+     * thermal throttling + live Task Manager GPU temperature. */
+    ULONG BoostEffort;           /* AgxwG17Effort (default 0x10000 = 1578 MHz boost) */
+    ULONG IdleEffortHoldMs;      /* AgxwG17IdleEffortMs (default 32 ms) */
+    ULONGLONG LastWorkTime;      /* interrupt time of last submit/retire */
+    volatile LONG64 LastSmcPoll; /* interrupt time of last SMC Tg04/TVD0 read */
+    volatile LONG SmcPollBusy;
+    volatile LONG GpuTempDeciC;  /* tenths of a degree C from SMC Tg04 */
+    volatile LONG DieTempDeciC;  /* tenths of a degree C from SMC TVD0 */
+    volatile LONG ThermalLevel;  /* 0=Normal, 1=Warm, 2=Hot, 3=Critical */
+    volatile LONG ThermalEffortCap;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 #define AGXW_G17R_TIMESTAMPS_OFFSET 0x38000u
@@ -1041,9 +1052,175 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
     }
 }
 
+/* 0.48.0.0: Pure-integer IEEE-754 binary32 -> deci-Celsius (no kernel FPU)
+ * and passive 1 Hz SMC GPU temperature/thermal-cap reader (Tg04 + TVD0). */
+static const GUID AgxwG17rSmcGuid = {
+    0x7f3ea6f2u, 0x96a4u, 0x4c0fu,
+    { 0xb6u, 0xa8u, 0x2au, 0x8au, 0x55u, 0xe0u, 0xbeu, 0x26u }
+};
+
+typedef struct _AGXW_G17R_SMC_IN {
+    ULONG Version;
+    ULONG Function;
+    UCHAR Key[4];
+    ULONG Size;
+    ULONG FanIndex;
+    ULONG TargetRpmBits;
+} AGXW_G17R_SMC_IN;
+
+typedef struct _AGXW_G17R_SMC_OUT {
+    ULONG SessionUp;
+    ULONG Crashed;
+    ULONGLONG ShmemAddress;
+    ULONG NotificationCount;
+    ULONG LastResultCode;
+    ULONGLONG ConnectedMask;
+    ULONG Size;
+    UCHAR Data[32];
+    ULONG KeySize;
+    UCHAR KeyTypeCode[4];
+    ULONG KeyFlags;
+} AGXW_G17R_SMC_OUT;
+
+static BOOLEAN AgxwG17rSmcFloatToDeciC(ULONG Bits, LONG *OutDeciC)
+{
+    ULONG sign = (Bits >> 31) & 1u;
+    LONG expRaw = (LONG)((Bits >> 23) & 0xFFu);
+    ULONG frac = Bits & 0x7FFFFFu;
+    LONG exp;
+    ULONGLONG sig, deci;
+
+    if (OutDeciC == NULL || sign != 0u || expRaw == 0 || expRaw == 0xFF)
+        return FALSE;
+    exp = expRaw - 127;
+    if (exp < 2 || exp > 8)
+        return FALSE;
+    sig = (1ULL << 23) | (ULONGLONG)frac;
+    deci = (((sig * 10ULL) << (ULONG)exp) + (1ULL << 22)) >> 23;
+    if (deci < 50ULL || deci > 1350ULL)
+        return FALSE;
+    *OutDeciC = (LONG)deci;
+    return TRUE;
+}
+
+static BOOLEAN AgxwG17rReadSmcKeyTemp(PFILE_OBJECT FileObj, PDEVICE_OBJECT DevObj,
+                                     const char Key[4], LONG *OutDeciC)
+{
+    AGXW_G17R_SMC_IN inBuf;
+    AGXW_G17R_SMC_OUT outBuf;
+    IO_STATUS_BLOCK iosb;
+    KEVENT evt;
+    PIRP irp;
+    NTSTATUS status;
+    ULONG bits;
+
+    RtlZeroMemory(&inBuf, sizeof(inBuf));
+    RtlZeroMemory(&outBuf, sizeof(outBuf));
+    inBuf.Version = 3u;
+    inBuf.Function = 2u; /* APPLE_SMCGPIO_DIAG_READ_KEY */
+    inBuf.Key[0] = (UCHAR)Key[0];
+    inBuf.Key[1] = (UCHAR)Key[1];
+    inBuf.Key[2] = (UCHAR)Key[2];
+    inBuf.Key[3] = (UCHAR)Key[3];
+    inBuf.Size = 4u;
+
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    irp = IoBuildDeviceIoControlRequest(0x480008u, DevObj, &inBuf, sizeof(inBuf),
+                                        &outBuf, sizeof(outBuf), FALSE, &evt, &iosb);
+    if (irp == NULL)
+        return FALSE;
+    IoGetNextIrpStackLocation(irp)->FileObject = FileObj;
+    status = IoCallDriver(DevObj, irp);
+    if (status == STATUS_PENDING)
+    {
+        (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
+        status = iosb.Status;
+    }
+    if (!NT_SUCCESS(status) || outBuf.Size < 4u)
+        return FALSE;
+    bits = (ULONG)outBuf.Data[0] | ((ULONG)outBuf.Data[1] << 8) |
+           ((ULONG)outBuf.Data[2] << 16) | ((ULONG)outBuf.Data[3] << 24);
+    return AgxwG17rSmcFloatToDeciC(bits, OutDeciC);
+}
+
+static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
+{
+    static const ULONG kCaps[4] = { AGXW_G17_EFFORT_MAX, 0xB000u, 0x7000u, 0x2000u };
+    ULONGLONG now;
+    PZZWSTR links = NULL;
+    HANDLE handle = NULL;
+    PFILE_OBJECT fileObj = NULL;
+    PDEVICE_OBJECT devObj = NULL;
+    LONG gpuDc = 0, dieDc = 0, hotDc = 0, lvl;
+    BOOLEAN gotGpu = FALSE, gotDie = FALSE;
+
+    if (St == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    now = KeQueryInterruptTime();
+    if (now - (ULONGLONG)InterlockedCompareExchange64(&St->LastSmcPoll, 0, 0) < 10000000ULL)
+        return;
+    if (InterlockedExchange(&St->SmcPollBusy, 1) != 0)
+        return;
+    (VOID)InterlockedExchange64(&St->LastSmcPoll, (LONG64)now);
+
+    if (NT_SUCCESS(IoGetDeviceInterfaces(&AgxwG17rSmcGuid, NULL, 0u, &links)) &&
+        links != NULL && links[0] != L'\0')
+    {
+        UNICODE_STRING path;
+        OBJECT_ATTRIBUTES oa;
+        IO_STATUS_BLOCK iosb;
+
+        RtlInitUnicodeString(&path, links);
+        InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                                   NULL, NULL);
+        if (NT_SUCCESS(ZwCreateFile(&handle, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+                                    &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                                    FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0u)))
+        {
+            if (NT_SUCCESS(ObReferenceObjectByHandle(handle, 0, *IoFileObjectType, KernelMode,
+                                                     (PVOID *)&fileObj, NULL)))
+            {
+                devObj = IoGetRelatedDeviceObject(fileObj);
+                gotGpu = AgxwG17rReadSmcKeyTemp(fileObj, devObj, "Tg04", &gpuDc);
+                gotDie = AgxwG17rReadSmcKeyTemp(fileObj, devObj, "TVD0", &dieDc);
+                ObDereferenceObject(fileObj);
+            }
+            ZwClose(handle);
+        }
+    }
+    if (links != NULL)
+        ExFreePool(links);
+
+    if (gotGpu)
+        (VOID)InterlockedExchange(&St->GpuTempDeciC, gpuDc);
+    if (gotDie)
+        (VOID)InterlockedExchange(&St->DieTempDeciC, dieDc);
+    if (gotGpu || gotDie)
+    {
+        hotDc = gpuDc > dieDc ? gpuDc : dieDc;
+        lvl = InterlockedCompareExchange(&St->ThermalLevel, 0, 0);
+        if (hotDc >= 930)
+            lvl = 3;
+        else if (hotDc >= 860 && lvl < 2)
+            lvl = 2;
+        else if (hotDc >= 780 && lvl < 1)
+            lvl = 1;
+        if (lvl == 3 && hotDc <= 890)
+            lvl = 2;
+        if (lvl == 2 && hotDc <= 820)
+            lvl = 1;
+        if (lvl == 1 && hotDc <= 740)
+            lvl = 0;
+        (VOID)InterlockedExchange(&St->ThermalLevel, lvl);
+        (VOID)InterlockedExchange(&St->ThermalEffortCap, (LONG)kCaps[lvl]);
+    }
+    (VOID)InterlockedExchange(&St->SmcPollBusy, 0);
+}
+
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[45] = {
+    static const PCWSTR names[52] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1058,9 +1235,13 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17TaPollMisses",    L"AgxwG17PendingHits",     L"AgxwG17PendingPeak",
         L"AgxwG17IrqLevels",       L"AgxwG17IrqVectors",      L"AgxwG17SyncMsg",
         L"AgxwG17SyncProbeIrql",   L"AgxwG17IsrIrql",         L"AgxwG17DiagIsrState",
-        L"AgxwG17DiagIsrEnters",   L"AgxwG17DiagIsrExits",    L"AgxwG17DiagSyncState"};
+        L"AgxwG17DiagIsrEnters",   L"AgxwG17DiagIsrExits",    L"AgxwG17DiagSyncState",
+        L"AgxwG17ActualPstate",    L"AgxwG17TgtPstate",       L"AgxwG17FreqMhz",
+        L"AgxwG17LimiterMask",     L"AgxwG17GpuPowerMw",      L"AgxwG17Effort",
+        L"AgxwG17GpuTempDeciC"};
     UNICODE_STRING name;
-    ULONG values[45];
+    ULONG values[52];
+    struct agxw_g17_perf_snapshot perf;
     LONG64 cnt, totalUs, prepCnt, prepUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
     ULONG pmcRaised = 0u;
@@ -1128,6 +1309,16 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[39] = Adapter->J813SyncProbeIrqlMask;
     values[40] = (ULONG)InterlockedCompareExchange(&Adapter->J813IsrIrqlMask, 0, 0);
     AgxwG17DiagGet(&values[41], &values[42], &values[43], &values[44]);
+    RtlZeroMemory(&perf, sizeof(perf));
+    if (St->Boot != NULL)
+        (VOID)agxw_g17_boot_read_perf(St->Boot, &perf);
+    values[45] = perf.actual_pstate;
+    values[46] = perf.tgt_pstate;
+    values[47] = perf.freq_mhz;
+    values[48] = perf.limiter_mask;
+    values[49] = perf.gpu_power_mw;
+    values[50] = perf.effort;
+    values[51] = (ULONG)InterlockedCompareExchange(&St->GpuTempDeciC, 0, 0);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -1231,6 +1422,7 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
     }
     if (InterlockedExchange(&st->JournalDirty, 0) != 0 || urgent != 0)
     {
+        AgxwG17rPollSmcThermal(st);
         (VOID)InterlockedExchange64(&st->JournalLastWrite, (LONG64)now);
         KeAcquireSpinLock(&st->JournalLock, &irql);
         st->Journal.lost = (uint32_t)InterlockedCompareExchange(&st->Lost, 0, 0);
@@ -1840,6 +2032,9 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->IdleServiceMs = 16u;
     st->TaInlineMaxUs = 0u;
     st->TaThreadPollMaxUs = 4000u;
+    st->BoostEffort = AGXW_G17_EFFORT_MAX;
+    st->IdleEffortHoldMs = 32u;
+    st->ThermalEffortCap = (LONG)AGXW_G17_EFFORT_MAX;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
     {
@@ -1853,6 +2048,10 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
         if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17TaPollMaxUs",
                                    &value))
             st->TaThreadPollMaxUs = value > 10000u ? 10000u : value;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17Effort", &value))
+            st->BoostEffort = value > AGXW_G17_EFFORT_MAX ? AGXW_G17_EFFORT_MAX : value;
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleEffortMs", &value))
+            st->IdleEffortHoldMs = value > 1000u ? 1000u : value;
         /* AgxwG17ReserveVa is read once the journal can record a refusal
          * (AgxwG17rStartReserveVa, below). */
         /* 0.19.18.0 L2: refused command bytes are persisted only on opt-in. */
@@ -2975,6 +3174,18 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                 St->SharedObjectCount = Vm->ObjectCount;
         }
     }
+    /* 0.48.0.0: publish active host effort floor (RegionC + 0xe4) capped by
+     * fanless SMC thermal guard before ringing the firmware doorbell so GFX1
+     * boosts from 338 MHz P1 up to 1578 MHz P12 under load. */
+    if (St->BoostEffort != 0u && St->Boot != NULL)
+    {
+        ULONG cap = (ULONG)InterlockedCompareExchange(&St->ThermalEffortCap, 0, 0);
+        ULONG eff = St->BoostEffort;
+        if (cap < eff)
+            eff = cap;
+        (VOID)agxw_g17_boot_set_effort(St->Boot, eff);
+    }
+    St->LastWorkTime = KeQueryInterruptTime();
     prepStart = KeQueryPerformanceCounter(&prepFreq);
     result = compute ? agxw_g17_job_submit_compute(Vm->Job, Payload, Bytes, Fence)
                      : agxw_g17_job_submit(Vm->Job, Payload, Bytes, Fence, NULL);
@@ -3135,6 +3346,25 @@ VOID AgxwG17RenderWaitIdleEvent(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns)
         (VOID)KeWaitForSingleObject(&st->WorkRetiredEvent, Executive, KernelMode, FALSE, &due);
     else
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &due);
+}
+
+BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL || VmId == 0u || VmId >= AGXW_G17R_SLOTS)
+        return FALSE;
+    return (st->Vm[VmId].Inflight || st->Vm[VmId].PendingCount != 0u) ? TRUE : FALSE;
+}
+
+LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL)
+        return 0;
+    AgxwG17rPollSmcThermal(st);
+    return InterlockedCompareExchange(&st->GpuTempDeciC, 0, 0);
 }
 
 /* Boot 2, M3's call (a) (FAILURE-MODES-boot2-fence.md W1-W5): an accepted
@@ -4187,6 +4417,14 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
     if (!busy)
     {
         ULONGLONG now = KeQueryInterruptTime();
+
+        /* Drop host effort floor back to 0 after IdleEffortHoldMs (default 32 ms)
+         * of continuous GPU idle so GFX1 returns to P1/power-off when idle. */
+        if (St->Boot != NULL && St->Boot->current_effort != 0u &&
+            now - St->LastWorkTime >= (ULONGLONG)St->IdleEffortHoldMs * 10000ULL)
+        {
+            (VOID)agxw_g17_boot_set_effort(St->Boot, 0u);
+        }
 
         if (St->Boot->running && !St->Boot->faulted &&
             (AgxwG17IrqRingHasPending(St->Adapter) ||

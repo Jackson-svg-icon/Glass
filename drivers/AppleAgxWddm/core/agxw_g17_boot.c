@@ -1485,6 +1485,18 @@ static int run(struct agxw_g17_boot *b)
         st32(sh, 0x5dcc, 100u);
     }
     b->perf_policy_applied = b->config.perf_policy;
+    if (b->config.idle_off_us != 0u)
+    {
+        uint8_t *rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
+        uint32_t clamped = b->config.idle_off_us;
+        if (clamped < 1250u)
+            clamped = 1250u;
+        if (clamped > 1000000u)
+            clamped = 1000000u;
+        if (rc != NULL && ld32(rc, 0x7c4u) == 1250u)
+            st32(rc, 0x7c4u, clamped);
+    }
+    b->current_effort = 0u;
     if ((status = service(b)) != 0)
         return status;
 
@@ -2221,4 +2233,79 @@ void agxw_g17_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_re
         out->cpu_status[r] = hw_read32(b, w, 0x48u);
     }
     read_list(b, out);
+}
+
+int agxw_g17_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
+{
+    uint8_t *rc;
+
+    if (b == NULL || !b->running || b->faulted || b->powered_off)
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (effort > AGXW_G17_EFFORT_MAX)
+        effort = AGXW_G17_EFFORT_MAX;
+    if (b->current_effort == effort)
+        return AGXW_G17_BOOT_OK;
+    rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
+    if (rc == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    /* Linux M5 contract: write effort_override (0xe8) = 0 right before effort
+     * (0xe4), then publish to GFX1 via full system barrier. */
+    st32(rc, 0xe8u, 0u);
+    if (b->ops.barrier)
+        b->ops.barrier(b->ops.context);
+    st32(rc, 0xe4u, effort);
+    if (b->ops.barrier)
+        b->ops.barrier(b->ops.context);
+    b->current_effort = effort;
+    return AGXW_G17_BOOT_OK;
+}
+
+int agxw_g17_boot_read_perf(const struct agxw_g17_boot *b,
+                            struct agxw_g17_perf_snapshot *out)
+{
+    const uint8_t *sh;
+    uint32_t max_ps, act_ps;
+
+    if (out == NULL)
+        return AGXW_G17_BOOT_ERR_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+    if (b == NULL || !b->running || b->faulted || b->powered_off)
+        return AGXW_G17_BOOT_ERR_STATE;
+    sh = (const uint8_t *)b->graph.buffers[AGXW_G17_SHARED_CLUSTER].cpu;
+    if (sh == NULL)
+        return AGXW_G17_BOOT_ERR_STATE;
+    if (b->ops.barrier)
+        b->ops.barrier(b->ops.context);
+
+    max_ps = ld32(sh, 0xfc4u);
+    if (max_ps > 12u)
+        max_ps = 12u;
+    act_ps = ld32(sh, 0x526cu);
+
+    out->actual_pstate = act_ps;
+    out->tgt_pstate = ld32(sh, 0x5270u);
+    out->max_pstate = max_ps;
+    out->limiter_mask = ld32(sh, 0x5284u);
+    out->limiter_limit = ld32(sh, 0x5288u);
+    out->freq_f32_bits = ld32(sh, 0x5294u);
+    out->gpu_power_mw = ld32(sh, 0x5d14u);
+    out->temp_c_raw = ld32(sh, 0x53f8u);
+    out->max_freq_mhz = ld32(sh, 0x74e4u);
+    out->effort = b->current_effort;
+
+    if (max_ps >= 1u)
+    {
+        out->max_voltage_mv = ld32(sh, 0x1008u + max_ps * 0x40u);
+        if (act_ps >= 1u && act_ps <= max_ps)
+        {
+            out->freq_mhz = ld32(sh, 0xfc8u + act_ps * 4u);
+            out->voltage_mv = ld32(sh, 0x1008u + act_ps * 0x40u);
+        }
+        else if (act_ps == 0u)
+        {
+            out->freq_mhz = 0u;
+            out->voltage_mv = ld32(sh, 0x1008u);
+        }
+    }
+    return AGXW_G17_BOOT_OK;
 }

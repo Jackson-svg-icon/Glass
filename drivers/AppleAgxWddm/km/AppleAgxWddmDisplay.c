@@ -2011,9 +2011,12 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
     BOOLEAN callbackResult = FALSE;
     NTSTATUS synchronizeStatus = STATUS_UNSUCCESSFUL;
     ULONG notifyLoops = 0u;
+    KPRIORITY prevPriority;
 
     if (adapter == NULL)
         return;
+    /* Match completion worker priority so TA polling cannot preempt VSync. */
+    prevPriority = KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
     /* Timer DPC or hardware D590 completion published this work item -> a
      * CriticalWorkQueue thread ran it. */
@@ -2175,7 +2178,7 @@ RetryNotify:
             LONG64 notifyEnd;
             ULONG syncTry;
 
-            for (syncTry = 0u; syncTry < 4u; syncTry++) {
+            for (syncTry = 0u; syncTry < 16u; syncTry++) {
                 notify.Notified = FALSE;
                 callbackResult = FALSE;
                 synchronizeStatus = AgxwSynchronizeDxgkInterrupt(
@@ -2186,7 +2189,7 @@ RetryNotify:
                         &adapter->PresentArmRetireQpc, 0, 0) <= 0) {
                     break;
                 }
-                KeStallExecutionProcessor(30u);
+                KeStallExecutionProcessor(20u);
             }
             notifyEnd = KeQueryPerformanceCounter(NULL).QuadPart;
             AgxwDisplayAccountWait(
@@ -2243,6 +2246,7 @@ WorkerDone:
      * RemoveDevice may free the adapter as soon as the rundown count reaches
      * zero. */
     ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), prevPriority);
 }
 
 /* Phase-lock the fallback periodic VSync timer to DCP's real hardware VBlank
@@ -3993,10 +3997,13 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
     BOOLEAN stopping = FALSE;          /* producer S1, I1.11 */
     BOOLEAN parked_slots_busy = FALSE; /* producer S1, I1.5 (b) */
     ULONG64 park_held_generation = 0u; /* part 4: the park this pass armed */
+    KPRIORITY prevPriority;
 
     if (adapter == NULL) {
         return;
     }
+    /* Match completion worker priority so TA polling cannot starve DWM flips. */
+    prevPriority = KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     /* Work item published -> a CriticalWorkQueue thread actually ran it.  Both
      * the flip start and the completion drain pay this wake. */
     AgxwDisplayAccountWait(
@@ -4816,6 +4823,7 @@ FlipDone:
     } else {
         AgxwQueueDisplayFlipWorker(adapter);
     }
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), prevPriority);
 }
 
 VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)

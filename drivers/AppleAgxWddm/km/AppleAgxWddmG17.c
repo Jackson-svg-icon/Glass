@@ -1782,6 +1782,12 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->config.perf_policy = AGXW_G17_PERF_NATIVE;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
         p->config.perf_policy = value;
+    /* 0.48.0.0: extend GPU idle-off standby timer from 1.25 ms to 25 ms so
+     * 60 Hz DWM animations (16.67 ms cadence) do not cold-wake from power-off
+     * at 338 MHz between every frame. Set AgxwG17IdleOffUs=0 for 1250 us. */
+    p->config.idle_off_us = 25000u;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleOffUs", &value))
+        p->config.idle_off_us = value;
     /* Every boot wait is measured on the counter at the rate CNTFRQ_EL0
      * reports (1 GHz on the J813 guest, 24 MHz on earlier Apple silicon),
      * which the admit checks against the measured rate below. */
@@ -2323,4 +2329,13 @@ VOID AgxwG17SessionPersistJob(PAGXW_ADAPTER Adapter, struct agxw_g17_job *Job, L
     AgxwG17Persist(Adapter, p, p->boot.running && !p->boot.faulted ? AGXW_G17_STATUS_RUNNING
                                                                     : AGXW_G17_STATUS_FAILED);
     AgxwG17PersistJob(Adapter, p, Result);
+}
+
+BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out)
+{
+    struct agxw_g17_platform *p = AgxwG17SessionPlatform(Adapter);
+
+    if (p == NULL || Out == NULL)
+        return FALSE;
+    return agxw_g17_boot_read_perf(&p->boot, Out) == AGXW_G17_BOOT_OK ? TRUE : FALSE;
 }

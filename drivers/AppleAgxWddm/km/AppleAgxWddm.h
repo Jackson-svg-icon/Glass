@@ -5136,7 +5136,11 @@ VOID AgxwG17SessionStartPrewarm(PAGXW_ADAPTER Adapter);
 /* Any IRQL <= DISPATCH: queue a pass that refills taken slots. */
 VOID AgxwG17SessionPoolRefill(PAGXW_ADAPTER Adapter);
 VOID AgxwG17SessionPoolCounters(PAGXW_ADAPTER Adapter, AGXW_G17_POOL_COUNTERS *Counters);
+struct agxw_g17_perf_snapshot;
 VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Status);
+BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
+BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
+LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
 /* RemoveDevice, PASSIVE, no lock: stop for good and wait for the work item
  * to stop touching the adapter. FALSE if it did not within the bound. */
 BOOLEAN AgxwG17SessionPrewarmQuiesce(PAGXW_ADAPTER Adapter);

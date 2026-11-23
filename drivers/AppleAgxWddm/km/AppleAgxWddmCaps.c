@@ -4327,29 +4327,39 @@ static NTSTATUS AgxwQueryDisplayDriverCapsExtension(
 }
 
 static NTSTATUS AgxwQueryNodePerfData(
+    PAGXW_ADAPTER Adapter,
     const DXGKARG_QUERYADAPTERINFO *Query)
 {
     struct agxw_node_perfdata_wire *data;
+    struct agxw_g17_perf_snapshot perf;
 
     if (Query->OutputDataSize < sizeof(*data)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     data = (struct agxw_node_perfdata_wire *)Query->pOutputData;
-    /* There is one combined 3D/compute node. Accurate DVFS telemetry is not
-     * yet exposed by the PMGR core, so report an available but unknown sample
-     * rather than rejecting dxgkrnl's mandatory interval query. */
     RtlZeroMemory(data, Query->OutputDataSize);
+    if (AgxwUsesG17Backend(Adapter) && AgxwG17SessionReadPerf(Adapter, &perf)) {
+        data->Frequency = (ULONGLONG)perf.freq_mhz * 1000000ULL;
+        data->MaxFrequency = (ULONGLONG)(perf.max_freq_mhz ? perf.max_freq_mhz : 1578u) * 1000000ULL;
+        data->MaxFrequencyOC = data->MaxFrequency;
+        data->Voltage = perf.voltage_mv;
+        data->VoltageMax = perf.max_voltage_mv ? perf.max_voltage_mv : 1010u;
+        data->VoltageMaxOC = data->VoltageMax;
+    }
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwQueryAdapterPerfData(
+    PAGXW_ADAPTER Adapter,
     const DXGKARG_QUERYADAPTERINFO *Query)
 {
     struct agxw_adapter_perfdata_wire *data;
+    struct agxw_g17_perf_snapshot perf;
+    LONG tempDeciC;
 
     /* dxgkrnl offers 53 bytes (boot 162): the wire prefix through
      * PowerStateOverride, without the struct's tail padding (0.20.3.0 U2a).
-     * Only OutputDataSize bytes are zeroed, and the one store below lies
+     * Only OutputDataSize bytes are zeroed, and the stores below lie
      * inside them. */
     if (Query->OutputDataSize <
         FIELD_OFFSET(struct agxw_adapter_perfdata_wire, PowerStateOverride) +
@@ -4358,21 +4368,37 @@ static NTSTATUS AgxwQueryAdapterPerfData(
     }
     data = (struct agxw_adapter_perfdata_wire *)Query->pOutputData;
     RtlZeroMemory(data, Query->OutputDataSize);
-    /* FULL-mode QueryAdapterInfo is reachable only while the adapter owns its
-     * firmware transaction. Preserve that useful power-state fact even while
-     * the frequency/thermal counters remain unavailable. */
+    if (AgxwUsesG17Backend(Adapter)) {
+        if (AgxwG17SessionReadPerf(Adapter, &perf) && perf.gpu_power_mw > 0u) {
+            /* DXGK_ADAPTER_PERFDATA.Power is in tenths of a Watt (0.1 W). */
+            data->Power = (perf.gpu_power_mw + 50u) / 100u;
+        }
+        tempDeciC = AgxwG17RenderGpuTempDeciC(Adapter);
+        if (tempDeciC > 0) {
+            /* DXGK_ADAPTER_PERFDATA.Temperature is in tenths of a degree C. */
+            data->Temperature = (ULONG)tempDeciC;
+        }
+    }
     data->PowerStateOverride = 1u;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwQueryAdapterPerfDataCaps(
+    PAGXW_ADAPTER Adapter,
     const DXGKARG_QUERYADAPTERINFO *Query)
 {
+    struct agxw_adapter_perfdata_caps_wire *caps;
+
     if (Query->OutputDataSize <
         sizeof(struct agxw_adapter_perfdata_caps_wire)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    RtlZeroMemory(Query->pOutputData, Query->OutputDataSize);
+    caps = (struct agxw_adapter_perfdata_caps_wire *)Query->pOutputData;
+    RtlZeroMemory(caps, Query->OutputDataSize);
+    if (AgxwUsesG17Backend(Adapter)) {
+        caps->TemperatureMax = 1100u;     /* 110.0 C */
+        caps->TemperatureWarning = 930u;  /* 93.0 C */
+    }
     return STATUS_SUCCESS;
 }
 
@@ -4437,17 +4463,17 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
     case AGXW_QAI_NODEPERFDATA:
         agxw_probe_note_query(
             &Adapter->Probe, AGXW_PROBE_QAI_NODEPERFDATA);
-        status = AgxwQueryNodePerfData(Query);
+        status = AgxwQueryNodePerfData(Adapter, Query);
         break;
     case AGXW_QAI_ADAPTERPERFDATA:
         agxw_probe_note_query(
             &Adapter->Probe, AGXW_PROBE_QAI_ADAPTERPERFDATA);
-        status = AgxwQueryAdapterPerfData(Query);
+        status = AgxwQueryAdapterPerfData(Adapter, Query);
         break;
     case AGXW_QAI_ADAPTERPERFDATA_CAPS:
         agxw_probe_note_query(
             &Adapter->Probe, AGXW_PROBE_QAI_ADAPTERPERFDATA_CAPS);
-        status = AgxwQueryAdapterPerfDataCaps(Query);
+        status = AgxwQueryAdapterPerfDataCaps(Adapter, Query);
         break;
     case AGXW_QAI_GPUVERSION:
         agxw_probe_note_query(

@@ -8483,7 +8483,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             &diag_vm_id, &arm_poll, &wake_g17_ta);
         if (NT_SUCCESS(status)) {
             ddi_success = TRUE;
-            if (arm_poll) {
+            /* When wake_g17_ta is set, the dedicated completion thread wakes
+             * immediately to poll TA and arms the fallback timer itself on
+             * timeout; skip redundant ExSetTimer churn on every submit. */
+            if (arm_poll && !wake_g17_ta) {
                 (void)AgxwCompletionArmPoll(adapter);
             }
         }

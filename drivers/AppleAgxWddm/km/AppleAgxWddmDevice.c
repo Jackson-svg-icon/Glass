@@ -260,6 +260,24 @@ NTSTATUS AgxwDestroyDevice(HANDLE hDevice)
     (VOID)InterlockedIncrement(&adapter->DeviceDestroyEntryCount);
 
     AgxwDeviceLock(adapter);
+    /* 0.48.0.0: pre-drain any inflight or queued G17 work for this VM with
+     * DeviceLock RELEASED so device teardown (e.g. closing/minimizing windows)
+     * never sleeps inside DeviceLock and stalls DWM submissions/completions. */
+    if (!device->SystemDevice && AgxwUsesG17Backend(adapter) &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        ULONGLONG waitStart = KeQueryInterruptTime();
+        for (;;) {
+            if (!AgxwG17RenderVmBusyLocked(adapter, device->VmId))
+                break;
+            if (KeQueryInterruptTime() - waitStart >= 2000ULL * 10000ULL)
+                break;
+            AgxwG17RenderPrepareIdleWaitLocked(adapter);
+            AgxwDeviceUnlock(adapter);
+            (VOID)AgxwCompletionWakeFromG17Irq(adapter);
+            AgxwG17RenderWaitIdleEvent(adapter, -10000ll);
+            AgxwDeviceLock(adapter);
+        }
+    }
     if (device->OpenAllocationCount != 0u ||
         device->SystemContextCount != 0u ||
         device->InternalContextCount != 0u) {
