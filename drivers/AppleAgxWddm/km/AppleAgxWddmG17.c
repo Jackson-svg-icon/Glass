@@ -199,6 +199,12 @@ static void AgxwG17Write64(void *Context, uint32_t Window, uint32_t Offset, uint
 #define AGXW_G17_IRQ_RING_SLOTS 256u
 #define AGXW_G17_IRQ_RING_MASK (AGXW_G17_IRQ_RING_SLOTS - 1u)
 #define AGXW_G17_IRQ_DRAIN_LIMIT 64u
+/* Secondary GFX1 mailbox emits high-rate periodic perf/telemetry notifications
+ * on app endpoints (>= 0x20) that never carry GPU completion stamps. Coalesce
+ * GFX1-only DPC wakes until the ring reaches this depth (leaving 224 slots of
+ * headroom) while always waking immediately for GFX (role 0) completions or
+ * any RTKit system/crash endpoint (< 0x20). */
+#define AGXW_G17_GFX1_WAKE_WATERMARK 32u
 #define AGXW_G17_I2A_CONTROL 0x8114u
 #define AGXW_G17_I2A_EMPTY (1u << 17)
 #define AGXW_G17_I2A_RECV0 0x8830u
@@ -250,13 +256,22 @@ static BOOLEAN AgxwG17IrqRingPop(PAGXW_ADAPTER Adapter, uint32_t Role,
     return TRUE;
 }
 
-static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LONG Armed)
+static ULONG AgxwG17IrqRingDepth(const AGXW_G17_IRQ_RING *Ring)
+{
+    ULONG head = (ULONG)InterlockedCompareExchange((volatile LONG *)&Ring->Head, 0, 0);
+    ULONG tail = (ULONG)InterlockedCompareExchange((volatile LONG *)&Ring->Tail, 0, 0);
+    return (tail - head) & AGXW_G17_IRQ_RING_MASK;
+}
+
+static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LONG Armed,
+                                       BOOLEAN *WakeDpcOut)
 {
     AGXW_G17_IRQ_RING *rings;
     AGXW_G17_IRQ_RING *ring;
     PUCHAR base;
     ULONG count = 0u;
     BOOLEAN claimed = FALSE;
+    BOOLEAN wake = FALSE;
 
     if (Adapter == NULL || Role >= AGXW_G17_ROLES)
         return FALSE;
@@ -280,6 +295,7 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
         {
             uint64_t low = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV0));
             uint64_t high = READ_REGISTER_ULONG64((volatile ULONG64 *)(base + AGXW_G17_I2A_RECV1));
+            uint8_t ep = (uint8_t)(high & 0xffu);
             claimed = TRUE;
             count++;
             (VOID)InterlockedIncrement(&Adapter->IsrMailboxMessages);
@@ -289,6 +305,8 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
                 (VOID)InterlockedIncrement(&Adapter->G17IrqSilenceDiscards);
                 continue;
             }
+            if (Role == AGXW_G17_ROLE_GFX || ep < 0x20u)
+                wake = TRUE;
             {
                 ULONG tail = (ULONG)InterlockedCompareExchange(&ring->Tail, 0, 0);
                 ULONG head = (ULONG)InterlockedCompareExchange(&ring->Head, 0, 0);
@@ -297,6 +315,7 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
                 {
                     /* Pop-and-discard on overflow: never leave level-high FIFO screaming. */
                     (VOID)InterlockedIncrement(&Adapter->G17IrqOverflow);
+                    wake = TRUE;
                 }
                 else
                 {
@@ -315,6 +334,13 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
         if (InterlockedCompareExchange(&ring->ProducerBusy, 1, 0) != 0)
             break;
     }
+    if (claimed && !wake && Role == AGXW_G17_ROLE_GFX1 &&
+        AgxwG17IrqRingDepth(ring) >= AGXW_G17_GFX1_WAKE_WATERMARK)
+    {
+        wake = TRUE;
+    }
+    if (WakeDpcOut != NULL && wake)
+        *WakeDpcOut = TRUE;
     return claimed;
 }
 
@@ -323,6 +349,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
 {
     LONG armed;
     BOOLEAN claimed = FALSE;
+    BOOLEAN wake_dpc = FALSE;
 
     if (Adapter == NULL)
         return FALSE;
@@ -332,18 +359,18 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
 
     if (MessageNumber == 1u)
     {
-        claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed);
+        claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed, &wake_dpc);
         if (!claimed)
-            claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed);
+            claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
     }
     else
     {
-        claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed);
+        claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
         if (!claimed && Adapter->J813InterruptCount >= 2u)
-            claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed);
+            claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed, &wake_dpc);
     }
 
-    if (claimed && armed == 1 &&
+    if (wake_dpc && armed == 1 &&
         InterlockedCompareExchange(&Adapter->G17IrqInBoot, 0, 0) == 0)
     {
         (VOID)InterlockedIncrement(&Adapter->G17IrqWakeDpc);
@@ -360,10 +387,8 @@ BOOLEAN AgxwG17IrqRingHasPending(PAGXW_ADAPTER Adapter)
     if (Adapter == NULL || Adapter->G17IrqRings == NULL)
         return FALSE;
     rings = (AGXW_G17_IRQ_RING *)Adapter->G17IrqRings;
-    return InterlockedCompareExchange(&rings[0].Head, 0, 0) !=
-               InterlockedCompareExchange(&rings[0].Tail, 0, 0) ||
-           InterlockedCompareExchange(&rings[1].Head, 0, 0) !=
-               InterlockedCompareExchange(&rings[1].Tail, 0, 0);
+    return AgxwG17IrqRingDepth(&rings[AGXW_G17_ROLE_GFX]) != 0u ||
+           AgxwG17IrqRingDepth(&rings[AGXW_G17_ROLE_GFX1]) >= AGXW_G17_GFX1_WAKE_WATERMARK;
 }
 
 _Use_decl_annotations_
