@@ -5268,7 +5268,8 @@ NTSTATUS AgxwG17RenderResolveContextLocked(PAGXW_ADAPTER Adapter, HANDLE hContex
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                    uint32_t VmId, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                    const struct agxw_submit_private *Private, uint32_t PrivateBytes,
-                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll);
+                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll,
+                                   BOOLEAN *WakeTaWatch);
 /* The 2 ms completion worker (PASSIVE, no lock held). */
 VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderCpuAccessReadyLocked(PAGXW_ADAPTER Adapter);
@@ -5277,8 +5278,12 @@ BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter);
  * acknowledgement waits on it (FAILURE-MODEL.md A8). */
 BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
- * completion IRQ (TA split wait or one-time compute queue install). */
+ * completion IRQ (TA split wait, compute queue install, or post-signal settle). */
 BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
+/* Any IRQL: TRUE when non-TA fast polling is required (compute install or
+ * post-signal draw settle), requiring the 100 us ExSetTimer tier even when
+ * the completion thread is running lockless TaWatch. */
+BOOLEAN AgxwG17RenderNeedsTimerFastPoll(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderHasTaWatch(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderPeekTaReady(PAGXW_ADAPTER Adapter);
 ULONG AgxwG17RenderTaPollMaxUs(PAGXW_ADAPTER Adapter);

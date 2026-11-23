@@ -885,7 +885,7 @@ static int AgxwSubmitG17Read64(
 static NTSTATUS AgxwSubmitG17Locked(
     PAGXW_ADAPTER Adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
     uint8_t *Cmdbuf, SIZE_T CmdbufCapacity, uint32_t *DiagVmId,
-    BOOLEAN *ArmPoll)
+    BOOLEAN *ArmPoll, BOOLEAN *WakeTaWatch)
 {
     AGXW_SUBMIT_READ_CONTEXT read_context;
     struct agxw_dma_copy_source source;
@@ -970,7 +970,7 @@ static NTSTATUS AgxwSubmitG17Locked(
         Adapter, context, vm_id, Cmdbuf, header.cmdbuf_size,
         (const struct agxw_submit_private *)Submit->pDmaBufferPrivateData,
         Submit->DmaBufferUmdPrivateDataSize,
-        Submit->SubmissionFenceId, ArmPoll);
+        Submit->SubmissionFenceId, ArmPoll, WakeTaWatch);
 }
 
 static NTSTATUS AgxwSubmitArgumentsValidate(
@@ -8480,13 +8480,11 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         diag_stage = 50;
         status = AgxwSubmitG17Locked(
             adapter, pSubmitCommand, cmdbuf, cmdbuf_capacity,
-            &diag_vm_id, &arm_poll);
+            &diag_vm_id, &arm_poll, &wake_g17_ta);
         if (NT_SUCCESS(status)) {
             ddi_success = TRUE;
             if (arm_poll) {
                 (void)AgxwCompletionArmPoll(adapter);
-                if (AgxwG17RenderHasTaWatch(adapter))
-                    wake_g17_ta = TRUE;
             }
         }
         goto unlock;

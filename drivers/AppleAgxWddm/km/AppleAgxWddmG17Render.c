@@ -1137,14 +1137,16 @@ static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
         {
             struct agxw_g17_job *job = St->Vm[St->InflightSlot].Job;
             if (job != NULL && job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+            {
                 taJob = job;
+                need = 1;
+            }
             if (job != NULL &&
-                (job->inflight_phase == AGXW_G17_JOB_PHASE_TA ||
-                 job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
+                (job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
                  (job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW &&
                   job->boot != NULL &&
                   (job->boot->signalled[0] & AGXW_G17R_GFX_SIGNALLED_MASK) != 0u)))
-                need = 1;
+                need = 2;
         }
     }
     else
@@ -1154,15 +1156,18 @@ static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
             struct agxw_g17_job *job = St->Vm[v].Job;
             if (St->Vm[v].Inflight && job != NULL &&
                 job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+            {
                 taJob = job;
+                if (need < 1)
+                    need = 1;
+            }
             if (St->Vm[v].Inflight && job != NULL &&
-                (job->inflight_phase == AGXW_G17_JOB_PHASE_TA ||
-                 job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
+                (job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL ||
                  (job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW &&
                   job->boot != NULL &&
                   (job->boot->signalled[0] & AGXW_G17R_GFX_SIGNALLED_MASK) != 0u)))
             {
-                need = 1;
+                need = 2;
                 break;
             }
         }
@@ -3140,7 +3145,8 @@ _Use_decl_annotations_
 NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                    uint32_t VmId, const uint8_t *Cmdbuf, uint32_t CmdbufSize,
                                    const struct agxw_submit_private *Private, uint32_t PrivateBytes,
-                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll)
+                                   UINT SubmissionFenceId, BOOLEAN *ArmPoll,
+                                   BOOLEAN *WakeTaWatch)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     struct ntasi_kmd_uapi_cmd_header header;
@@ -3153,6 +3159,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
 
     if (ArmPoll != NULL)
         *ArmPoll = FALSE;
+    if (WakeTaWatch != NULL)
+        *WakeTaWatch = FALSE;
     if (st == NULL || Context == NULL || Cmdbuf == NULL || ArmPoll == NULL || VmId == 0u ||
         VmId >= AGXW_VM_CONTEXT_COUNT)
         return STATUS_INVALID_DEVICE_STATE;
@@ -3413,6 +3421,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     AgxwG17rSyncOutstanding(st);
     AgxwG17rNoteWalkedLocked(st, vm); /* boot 2, M3 (a) */
     *ArmPoll = TRUE;
+    if (WakeTaWatch != NULL && AgxwG17RenderHasTaWatch(Adapter))
+        *WakeTaWatch = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -3734,6 +3744,14 @@ BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter)
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
 
     return st != NULL && InterlockedCompareExchange(&st->FastPollNeeded, 0, 0) != 0;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwG17RenderNeedsTimerFastPoll(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    return st != NULL && InterlockedCompareExchange(&st->FastPollNeeded, 0, 0) >= 2;
 }
 
 _Use_decl_annotations_

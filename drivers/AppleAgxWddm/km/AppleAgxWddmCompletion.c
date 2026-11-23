@@ -36,7 +36,7 @@
  *   flight (eliminating 25 ms watchdog races), and 25 ms when idle.
  * - On legacy no-IRQ firmware (0 interrupts), use 100 us busy / 16 ms idle. */
 #define AGXW_G17_HARDWARE_POLL_BUSY_100NS (1000ll)
-#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (10000ll)
+#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (20000ll)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (25ll * AGXW_100NS_PER_MS)
 #define AGXW_COMPLETION_THREAD_TAG 'T71G'
@@ -1239,8 +1239,19 @@ LONG AgxwCompletionPublicationRelease(PAGXW_ADAPTER Adapter)
     return remaining;
 }
 
+static BOOLEAN AgxwCompletionThreadRunning(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_COMPLETION_THREAD_STATE thread_state;
+
+    if (Adapter == NULL)
+        return FALSE;
+    thread_state = (PAGXW_COMPLETION_THREAD_STATE)Adapter->CompletionThread;
+    return thread_state != NULL &&
+           InterlockedCompareExchange(&thread_state->Running, 0, 0) != 0;
+}
+
 static BOOLEAN AgxwCompletionArmHardwarePollInternal(
-    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping)
+    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping, BOOLEAN ForceFast)
 {
     LARGE_INTEGER due;
     PEX_TIMER ex_timer;
@@ -1259,7 +1270,12 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
         return FALSE;
     if (AgxwUsesG17Backend(Adapter)) {
         if (AgxwG17IrqActive(Adapter)) {
-            if (AgxwG17RenderNeedsFastPoll(Adapter)) {
+            BOOLEAN need_timer_fast =
+                ForceFast || AgxwG17RenderNeedsTimerFastPoll(Adapter) ||
+                (AgxwG17RenderNeedsFastPoll(Adapter) &&
+                 !(AgxwCompletionThreadRunning(Adapter) &&
+                   AgxwG17RenderHasTaWatch(Adapter)));
+            if (need_timer_fast) {
                 delay100ns = AGXW_G17_HARDWARE_POLL_BUSY_100NS;
                 poll_tier = 2;
             } else if (AgxwG17RenderFencesOutstanding(Adapter)) {
@@ -1314,7 +1330,7 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
 
 static BOOLEAN AgxwCompletionArmHardwarePoll(PAGXW_ADAPTER Adapter)
 {
-    return AgxwCompletionArmHardwarePollInternal(Adapter, FALSE);
+    return AgxwCompletionArmHardwarePollInternal(Adapter, FALSE, FALSE);
 }
 
 _Use_decl_annotations_
@@ -1568,7 +1584,7 @@ BOOLEAN AgxwCompletionResumeDeferred(PAGXW_ADAPTER Adapter)
         !AgxwCompletionArmDeferredInternal(Adapter, TRUE))
         return FALSE;
     if (hardware_pending &&
-        !AgxwCompletionArmHardwarePollInternal(Adapter, TRUE) &&
+        !AgxwCompletionArmHardwarePollInternal(Adapter, TRUE, FALSE) &&
         AgxwCompletionHasHardwareOrFenceWork(Adapter))
         return FALSE;
     return TRUE;
@@ -1738,6 +1754,33 @@ static VOID AgxwCompletionHardwarePollExecutePass(PAGXW_ADAPTER adapter)
         &adapter->HardwareCompletionPollWorkActive);
 }
 
+static BOOLEAN AgxwCompletionSkipInitialPassForTaWatch(PAGXW_ADAPTER Adapter)
+{
+    BOOLEAN skip = FALSE;
+    KIRQL old_irql;
+
+    if (Adapter == NULL || !AgxwUsesG17Backend(Adapter) ||
+        Adapter->Stopping || Adapter->PnpRetainedStop || !Adapter->Started)
+        return FALSE;
+    if (!AgxwG17RenderHasTaWatch(Adapter) ||
+        AgxwG17RenderPeekTaReady(Adapter) ||
+        AgxwG17IrqRingHasPending(Adapter) ||
+        AgxwG17RenderNeedsTimerFastPoll(Adapter) ||
+        AgxwCompletionRefusedFencesDue(Adapter))
+        return FALSE;
+    if (InterlockedCompareExchange(
+            &Adapter->PreemptNotificationWakePending, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &Adapter->PreemptTransactionState, 0, 0) !=
+            AGXW_PREEMPT_TRANSACTION_DRAINING)
+        return FALSE;
+    KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
+    skip = Adapter->LegacySchedulerCount == 0u &&
+           Adapter->PreemptNotificationCount == 0u;
+    KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
+    return skip;
+}
+
 static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
 {
     PAGXW_COMPLETION_THREAD_STATE thread_state =
@@ -1754,18 +1797,25 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
             &thread_state->WakeEvent, Executive, KernelMode, FALSE, NULL);
         if (InterlockedCompareExchange(
                 &adapter->HardwareCompletionPollWorkQueued, 0, 0) != 0) {
+            BOOLEAN skip_initial_pass =
+                InterlockedCompareExchange(
+                    &adapter->HardwareCompletionPollWorkQueued, 0, 0) == 1 &&
+                AgxwCompletionSkipInitialPassForTaWatch(adapter);
             for (;;) {
                 LONG state;
 
-                AgxwCompletionHardwarePollExecutePass(adapter);
-                if (InterlockedCompareExchange(
-                        &adapter->HardwareCompletionPollWorkQueued, 1, 2) == 2) {
-                    (void)InterlockedExchange(
-                        &adapter->HardwareCompletionPollWorkFollowup, 0);
-                    (void)InterlockedIncrement(
-                        &adapter->HardwareCompletionPollWorkEnqueueCount);
-                    continue;
+                if (!skip_initial_pass) {
+                    AgxwCompletionHardwarePollExecutePass(adapter);
+                    if (InterlockedCompareExchange(
+                            &adapter->HardwareCompletionPollWorkQueued, 1, 2) == 2) {
+                        (void)InterlockedExchange(
+                            &adapter->HardwareCompletionPollWorkFollowup, 0);
+                        (void)InterlockedIncrement(
+                            &adapter->HardwareCompletionPollWorkEnqueueCount);
+                        continue;
+                    }
                 }
+                skip_initial_pass = FALSE;
                 /* Lockless split-TA watch outside DeviceLock: when G17 split
                  * mode is waiting for TA completion (no TA IRQ on 25G76),
                  * poll the immutable TA timestamp/outer words every 10 us on
@@ -1811,7 +1861,8 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                     }
                     if (step >= max_steps && AgxwG17RenderHasTaWatch(adapter)) {
                         AgxwG17RenderNoteTaPollOutcome(adapter, FALSE);
-                        (void)AgxwCompletionArmHardwarePoll(adapter);
+                        (void)AgxwCompletionArmHardwarePollInternal(
+                            adapter, FALSE, TRUE);
                     }
                 }
                 state = InterlockedCompareExchange(
