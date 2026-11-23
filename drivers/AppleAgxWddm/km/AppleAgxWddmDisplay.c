@@ -2267,8 +2267,13 @@ static VOID AgxwDisplayTriggerHardwareVsync(_Inout_ PAGXW_ADAPTER Adapter)
         &Adapter->DisplayVsyncPeriod100ns, 0, 0);
     if (period100ns > 0 && Adapter->DisplayVsyncTimer != NULL &&
         InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) != 0) {
+        /* Give DCP's real hardware D590 a 3 ms grace margin past one nominal
+         * frame period before the fallback software timer fires, eliminating
+         * spurious double-VSync storms (timer at 16.67 ms + D590 at ~17.0 ms)
+         * while seamlessly resuming 60 Hz cadence when the desktop goes idle. */
+        const LONGLONG initialDue100ns = (LONGLONG)period100ns + 30000ll;
         (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
-                         -(LONGLONG)period100ns,
+                         -initialDue100ns,
                          (LONGLONG)period100ns, NULL);
         if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
             (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
