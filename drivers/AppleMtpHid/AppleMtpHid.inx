@@ -28,13 +28,10 @@ AppleMtpHid.sys = 1,,
 CopyFiles = DriverCopyFiles
 
 [AppleMtpHid_Install.NT.HW]
-AddReg = AppleMtpHid_VhfLowerFilter, AppleMtpHid_InterruptPolicy
+AddReg = AppleMtpHid_VhfLowerFilter
 
 [AppleMtpHid_VhfLowerFilter]
 HKR,,"LowerFilters",0x00010000,"vhf"
-
-[AppleMtpHid_InterruptPolicy]
-HKR,"Interrupt Management\Affinity Policy","DevicePolicy",0x00010001,3
 
 [DriverCopyFiles]
 AppleMtpHid.sys
