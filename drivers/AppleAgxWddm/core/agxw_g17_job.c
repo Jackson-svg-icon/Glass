@@ -766,8 +766,13 @@ static int translate_to(struct agxw_g17_job *j, const void *payload, size_t byte
             refusal->job_check = AGXW_G17_JOB_CHECK_USC;
         return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
     }
-    /* 0.19.19.0: tib_blocks above the forced +0x1fb0 (FAILURE-MODES-stage1-tib.md). */
-    if (p->tib_blocks > AGXW_G17_JOB_TIB_BLOCKS_MAX)
+    /* 0.19.19.0: tib_blocks above the forced +0x1fb0 (FAILURE-MODES-stage1-tib.md).
+     * 0.47.12.0: 2x/4x MSAA (admitted at sample_size_B == 8 matching +0x1fb0 = 8)
+     * encodes tib_blocks = samples << 16 (25G76 Linux m5/drm.rs:344). */
+    const uint32_t msaa_samples = 1u << (uint32_t)(p->utile_config & 3u);
+    const int msaa_tib_ok = (msaa_samples == 2u || msaa_samples == 4u) &&
+                            p->tib_blocks == ((uint64_t)msaa_samples << 16);
+    if (!msaa_tib_ok && p->tib_blocks > AGXW_G17_JOB_TIB_BLOCKS_MAX)
     {
         if (refusal != NULL)
         {

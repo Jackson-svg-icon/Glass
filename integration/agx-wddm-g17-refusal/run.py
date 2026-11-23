@@ -161,13 +161,14 @@ def main():
         d = decode("boot-b")
         r = d["refusals"]["record"]
         rl = lines(d)
-        # 5b271c9: a width change is a target rebuild now; boot-b's first
-        # refusal is the tib_blocks cap of a 2-sample command (samples << 16).
+        # 5b271c9: a width change is a target rebuild now; 0.47.12.0 admits
+        # 2x/4x MSAA at sample_size_B == 8, so boot-b's first refusal is the
+        # tib_blocks cap of a single-sample 16 B/sample command (tib_blocks == 8).
         ok = (d["refusals"]["count"] == 42 and r["mismatch_name"] == "tib_blocks" and
-              r["retained"]["tib_blocks"] == 0 and r["command"]["tib_blocks"] == 2 << 16 and
+              r["retained"]["tib_blocks"] == 0 and r["command"]["tib_blocks"] == 8 and
               r["field"] is None and r["translate"] == "OK" and len(rl) == 10 and
               rl[0]["refusal"]["mismatch"] == "tib_blocks" and rl[0]["refusal"]["retained"] == 0 and
-              rl[0]["refusal"]["command"] == 2 << 16 and rl[1]["refusal"]["field_name"] == "sampler_heap" and
+              rl[0]["refusal"]["command"] == 8 and rl[1]["refusal"]["field_name"] == "sampler_heap" and
               [x["refusal"]["boot_count"] for x in rl] == [1, 2, 3, 4, 5, 6, 7, 8, 15, 15] and
               len(lines(d, "JOB_SUBMIT_REFUSED")) == 42)
         dec["boot-b"] = ok

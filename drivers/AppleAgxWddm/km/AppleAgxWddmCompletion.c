@@ -39,7 +39,7 @@
  *   flight (eliminating watchdog races), and 250 ms when idle.
  * - On legacy no-IRQ firmware (0 interrupts), use 100 us busy / 16 ms idle. */
 #define AGXW_G17_HARDWARE_POLL_BUSY_100NS (1000ll)
-#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (1ll * AGXW_100NS_PER_MS)
+#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (4ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (250ll * AGXW_100NS_PER_MS)
 #define AGXW_COMPLETION_THREAD_TAG 'T71G'

@@ -138,8 +138,8 @@ MUTANTS = [
 # Stage 1, tib_blocks per submit (0.19.19.0,
 # drivers/AppleAgxWddm/FAILURE-MODES-stage1-tib.md): stage1.c's E2E. Each
 # mutant of the job core must fail one of its "stage1" checks.
-MIN_STAGE1_CHECKS = 67
-CAP = "    if (p->tib_blocks > AGXW_G17_JOB_TIB_BLOCKS_MAX)\n"
+MIN_STAGE1_CHECKS = 64
+CAP = "    if (!msaa_tib_ok && p->tib_blocks > AGXW_G17_JOB_TIB_BLOCKS_MAX)\n"
 COMPARE = "        for (uint32_t i = 0; i < AGXW_G17_JOB_MISMATCH_UTILE_CONFIG; i++)\n"
 STAGE1_MUTANTS = [
     # Failure mode 2: the 0.19.18.0 five-parameter comparison kept.
@@ -148,8 +148,8 @@ STAGE1_MUTANTS = [
     ("width_not_compared", [(COMPARE, "        for (uint32_t i = 1; i < AGXW_G17_JOB_MISMATCH_UTILE_CONFIG; i++)\n")]),
     # Failure mode 3: no cap, the cap refusing the cube, a cap admitting tib 5 and 8.
     ("tib_cap_removed", [(CAP, "    if (0)\n")]),
-    ("tib_cap_refuses_4", [(CAP, "    if (p->tib_blocks >= AGXW_G17_JOB_TIB_BLOCKS_MAX)\n")]),
-    ("tib_cap_at_8", [(CAP, "    if (p->tib_blocks > 8u)\n")]),
+    ("tib_cap_refuses_4", [(CAP, "    if (!msaa_tib_ok && p->tib_blocks >= AGXW_G17_JOB_TIB_BLOCKS_MAX)\n")]),
+    ("tib_cap_at_8", [(CAP, "    if (!msaa_tib_ok && p->tib_blocks > 8u)\n")]),
     # Failure mode 4: refused, but the evidence does not name tib_blocks.
     ("tib_cap_without_evidence",
      [("            refusal->mismatch = AGXW_G17_JOB_MISMATCH_TIB_BLOCKS;\n"

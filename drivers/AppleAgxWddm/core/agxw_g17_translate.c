@@ -500,7 +500,7 @@ int agxw_g17_admit_reference_render(const struct agxw_g17_render_command *comman
     if (command->width < 1u || command->width > AGXW_G17_M5_MAX_RENDER_DIMENSION ||
         command->height < 1u || command->height > AGXW_G17_M5_MAX_RENDER_DIMENSION ||
         command->layers != 1u || !sample_layout || command->sampler_heap != 0u ||
-        command->sampler_count != 0u || command->occlusion_query_base != 0u ||
+        command->sampler_count != 0u ||
         v->start.handle != 0u || v->start.offset != 0u || v->end.handle != 0u ||
         v->end.offset != 0u || f->start.handle != 0u || f->start.offset != 0u ||
         f->end.handle != 0u || f->end.offset != 0u)

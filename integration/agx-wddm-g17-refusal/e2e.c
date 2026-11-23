@@ -478,15 +478,12 @@ static void boot_b(void)
 
     boot_begin("boot-b", 1);
     /* 5b271c9 (FAILURE-MODES-target-rebuild.md:9-15) made a changed width or
-     * height a target rebuild, not a refusal; submit passes compare=0
-     * (agxw_g17_job.c:2186). The one translator-accepted refusal that still
-     * carries a retained/command pair is the tib_blocks cap (job.c:714-723).
-     * The translator accepts the 2-sample layout (translate.c:487-489: utile
-     * 32x32, 8-byte samples, multisample control 0x44cc) and then stores
-     * samples << 16 as tib_blocks (translate.c:716-719), over the cap. */
+     * height a target rebuild, not a refusal; submit passes compare=0.
+     * 0.47.12.0 admits 2x/4x MSAA at sample_size_B == 8, so single-sample
+     * sample_size_B == 16 (tib_blocks == 8 > 4) exercises the tib_blocks cap. */
     begin("refused_mismatch");
     triangle_uapi(&c);
-    c.base.samples = 2u, c.base.sample_size_B = 8u, c.base.ppp_multisamplectl = 0x44ccu;
+    c.base.sample_size_B = 16u;
     n = make_cmd(cmd, &c, sizeof(c));
     const uint64_t tib_before = job->parameters.tib_blocks;
     refused("refused_mismatch", cmd, n, ++fence, 0, AGXW_G17_TRANSLATE_STEP_DONE);
@@ -495,8 +492,8 @@ static void boot_b(void)
     check(job->refusal.compared == 0u && job->refusal.mismatch == AGXW_G17_JOB_MISMATCH_TIB_BLOCKS &&
               job->refusal.mismatch_mask == (1u << (AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u)) &&
               tib_was <= AGXW_G17_JOB_TIB_BLOCKS_MAX &&
-              tib_was == tib_before && tib_now == (UINT64_C(2) << 16) && tib_now > AGXW_G17_JOB_TIB_BLOCKS_MAX,
-          "refused_mismatch: tib_blocks over the cap; a multisample command carries samples << 16 (retained %llu, command %llu)",
+              tib_was == tib_before && tib_now == 8u && tib_now > AGXW_G17_JOB_TIB_BLOCKS_MAX,
+          "refused_mismatch: tib_blocks over the cap (retained %llu, command %llu)",
           (unsigned long long)tib_was, (unsigned long long)tib_now);
     check(sb.have_record && sb.persisted.mismatch == AGXW_G17_JOB_MISMATCH_TIB_BLOCKS &&
               sb.persisted.field == AGXW_G17_REFUSAL_NO_FIELD &&

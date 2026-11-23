@@ -240,15 +240,21 @@ static void cube_first(void)
     /* 5. Refusals at a retired generation (failure modes 1, 3, 4, 5). */
     refused("cube-first tib 5 (sample_size_B 10)", &tib5, AGXW_G17_JOB_MISMATCH_TIB_BLOCKS, 4u, 5u, 0u);
     refused("cube-first tib 8 (sample_size_B 16)", &tib8, AGXW_G17_JOB_MISMATCH_TIB_BLOCKS, 4u, 8u, 0u);
-    /* 5b271c9 (FAILURE-MODES-target-rebuild.md:9-15): a width change is a
-     * target rebuild, not a refusal (submit compare=0, agxw_g17_job.c:2186);
-     * agx-wddm-g17-target-lifecycle covers it. The refusal kept here is the
-     * one a translator-accepted multisample command still meets. */
-    refused("cube-first 2 samples (tib samples << 16)", &msaa2, AGXW_G17_JOB_MISMATCH_TIB_BLOCKS, 4u,
-            UINT64_C(2) << 16, 0u);
+    /* 0.47.12.0: 2x/4x MSAA (admitted at sample_size_B == 8, matching +0x1fb0 = 8)
+     * encodes tib_blocks = samples << 16 and is accepted by check_command(compare=0). */
+    {
+        struct agxw_g17_uapi_cmd_render msaa4;
+        struct agxw_g17_job_refusal cm2, cm4;
+        shape(&msaa4, 8), msaa4.base.samples = 4u, msaa4.base.utile_height_px = 16u,
+            msaa4.base.ppp_multisamplectl = UINT64_C(0xeaa26e26);
+        int rm2 = agxw_g17_job_check_command(job, &msaa2, sizeof(msaa2), 0, NULL, NULL, &cm2);
+        int rm4 = agxw_g17_job_check_command(job, &msaa4, sizeof(msaa4), 0, NULL, NULL, &cm4);
+        check(rm2 == 0 && cm2.status == 0 && rm4 == 0 && cm4.status == 0,
+              "stage1 cube-first 2x/4x MSAA (tib samples << 16): accepted (got %d/%d)", rm2, rm4);
+    }
     check(job->refusal.mismatch_mask == (1u << (AGXW_G17_JOB_MISMATCH_TIB_BLOCKS - 1u)) &&
               job->refusal.compared == 0u && job->refusal.command[0] == 0u, /* job.c:747-750: filled only when compared */
-          "stage1 cube-first 2 samples: only tib_blocks flagged; shapes are not compared or recorded since 5b271c9 "
+          "stage1 cube-first tib8 refusal: only tib_blocks flagged; shapes are not compared or recorded since 5b271c9 "
           "(width retained %llu, command %llu)",
           (unsigned long long)job->refusal.retained[0], (unsigned long long)job->refusal.command[0]);
     {
