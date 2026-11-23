@@ -1043,7 +1043,7 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[41] = {
+    static const PCWSTR names[45] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1057,9 +1057,10 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17PmcRaised",       L"AgxwG17PmcStatus",       L"AgxwG17TaPollHits",
         L"AgxwG17TaPollMisses",    L"AgxwG17PendingHits",     L"AgxwG17PendingPeak",
         L"AgxwG17IrqLevels",       L"AgxwG17IrqVectors",      L"AgxwG17SyncMsg",
-        L"AgxwG17SyncProbeIrql",   L"AgxwG17IsrIrql"};
+        L"AgxwG17SyncProbeIrql",   L"AgxwG17IsrIrql",         L"AgxwG17DiagIsrState",
+        L"AgxwG17DiagIsrEnters",   L"AgxwG17DiagIsrExits",    L"AgxwG17DiagSyncState"};
     UNICODE_STRING name;
-    ULONG values[41];
+    ULONG values[45];
     LONG64 cnt, totalUs, prepCnt, prepUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
     ULONG pmcRaised = 0u;
@@ -1126,6 +1127,7 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[38] = Adapter->J813SyncMessageNumber;
     values[39] = Adapter->J813SyncProbeIrqlMask;
     values[40] = (ULONG)InterlockedCompareExchange(&Adapter->J813IsrIrqlMask, 0, 0);
+    AgxwG17DiagGet(&values[41], &values[42], &values[43], &values[44]);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);

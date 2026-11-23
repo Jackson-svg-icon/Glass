@@ -669,6 +669,11 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         struct agxw_paging_diagnostics *diagnosticsOutput =
             (struct agxw_paging_diagnostics *)Query->pOutputData;
 
+        if (Adapter->Started && AgxwUsesG17Backend(Adapter) &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            AgxwG17DiagFlushToRegistry(Adapter);
+        }
+
         /* The diagnostics ABI is intentionally large and append-only.  It is
          * already the caller's validated output buffer, and every operation
          * below is a non-fallible scalar snapshot.  Populate that buffer in

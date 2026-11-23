@@ -757,9 +757,11 @@ NTSTATUS AgxwSynchronizeDxgkInterrupt(
                             ? Adapter->J813SyncMessageNumber
                             : 0u;
     }
+    AgxwG17DiagNoteSync(1u);
     status = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
         Adapter->DxgkInterface.DeviceHandle, SynchronizeRoutine, Context,
         MessageNumber, ReturnValue);
+    AgxwG17DiagNoteSync(0u);
     (void)InterlockedExchange(
         &Adapter->DxgkInterruptSynchronizeOwner, 0);
     ExReleaseFastMutex(&Adapter->DxgkInterruptSynchronizeMutex);

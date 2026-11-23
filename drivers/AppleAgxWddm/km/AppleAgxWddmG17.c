@@ -345,15 +345,79 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
     return claimed;
 }
 
+static volatile LONG g_AgxwG17DiagIsrState = 0;
+static volatile LONG g_AgxwG17DiagIsrDepth = 0;
+static volatile LONG g_AgxwG17DiagIsrEnters = 0;
+static volatile LONG g_AgxwG17DiagIsrExits = 0;
+static volatile LONG g_AgxwG17DiagSyncState = 0;
+
+_Use_decl_annotations_
+VOID AgxwG17DiagGet(ULONG *IsrState, ULONG *IsrEnters, ULONG *IsrExits, ULONG *SyncState)
+{
+    if (IsrState != NULL)
+        *IsrState = (ULONG)InterlockedCompareExchange(&g_AgxwG17DiagIsrState, 0, 0);
+    if (IsrEnters != NULL)
+        *IsrEnters = (ULONG)InterlockedCompareExchange(&g_AgxwG17DiagIsrEnters, 0, 0);
+    if (IsrExits != NULL)
+        *IsrExits = (ULONG)InterlockedCompareExchange(&g_AgxwG17DiagIsrExits, 0, 0);
+    if (SyncState != NULL)
+        *SyncState = (ULONG)InterlockedCompareExchange(&g_AgxwG17DiagSyncState, 0, 0);
+}
+
+_Use_decl_annotations_
+VOID AgxwG17DiagNoteSync(ULONG Stage)
+{
+    ULONG cpu = KeGetCurrentProcessorNumberEx(NULL);
+    LONG val = (Stage != 0u) ? (LONG)(((cpu + 1u) << 16) | ((Stage & 0xffu) << 8) | 1u) : 0;
+    (VOID)InterlockedExchange(&g_AgxwG17DiagSyncState, val);
+}
+
+_Use_decl_annotations_
+VOID AgxwG17DiagFlushToRegistry(PAGXW_ADAPTER Adapter)
+{
+    static const PCWSTR names[6] = {
+        L"AgxwG17DiagIsrState",  L"AgxwG17DiagIsrEnters", L"AgxwG17DiagIsrExits",
+        L"AgxwG17DiagSyncState", L"AgxwG17DiagGfxMsgs",   L"AgxwG17DiagGfx1Msgs"};
+    ULONG values[6];
+    HANDLE key = NULL;
+    UNICODE_STRING name;
+    ULONG i;
+
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    AgxwG17DiagGet(&values[0], &values[1], &values[2], &values[3]);
+    values[4] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqMessages[0], 0, 0);
+    values[5] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqMessages[1], 0, 0);
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(
+            Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &key)) ||
+        key == NULL)
+        return;
+    for (i = 0; i < RTL_NUMBER_OF(values); i++)
+    {
+        RtlInitUnicodeString(&name, names[i]);
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &values[i], (ULONG)sizeof(values[i]));
+    }
+    (VOID)ZwClose(key);
+}
+
 _Use_decl_annotations_
 BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
 {
     LONG armed;
     BOOLEAN claimed = FALSE;
     BOOLEAN wake_dpc = FALSE;
+    ULONG cpu;
+    LONG depth;
 
     if (Adapter == NULL)
         return FALSE;
+    cpu = KeGetCurrentProcessorNumberEx(NULL);
+    depth = InterlockedIncrement(&g_AgxwG17DiagIsrDepth);
+    (VOID)InterlockedIncrement(&g_AgxwG17DiagIsrEnters);
+    (VOID)InterlockedExchange(
+        &g_AgxwG17DiagIsrState,
+        (LONG)(((cpu + 1u) << 16) | (1u << 8) | ((ULONG)depth & 0xffu)));
     {
         ULONG shift = (MessageNumber == 1u) ? 8u : 0u;
         LONG cur = InterlockedCompareExchange(&Adapter->J813IsrIrqlMask, 0, 0);
@@ -366,29 +430,73 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
     }
     armed = InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
     if (armed == 0)
+    {
+        depth = InterlockedDecrement(&g_AgxwG17DiagIsrDepth);
+        (VOID)InterlockedIncrement(&g_AgxwG17DiagIsrExits);
+        (VOID)InterlockedExchange(
+            &g_AgxwG17DiagIsrState,
+            (LONG)(((cpu + 1u) << 16) | (8u << 8) | ((ULONG)depth & 0xffu)));
         return FALSE; /* PMGR_GFX off or windows unmapped: never touch MMIO */
+    }
 
+    /* 0.47.13.0: Both GSIV 998 (GFX) and GSIV 999 (GFX1) are line-based
+     * interrupts delivered with MessageNumber == 0.  Always drain BOTH roles
+     * when J813InterruptCount >= 2 so a concurrent GFX message can never skip
+     * draining a level-high GFX1 FIFO (or vice versa). */
     if (MessageNumber == 1u)
     {
-        claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed, &wake_dpc);
-        if (!claimed)
-            claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
+        BOOLEAN c1, c0;
+        (VOID)InterlockedExchange(
+            &g_AgxwG17DiagIsrState,
+            (LONG)(((cpu + 1u) << 16) | (3u << 8) | ((ULONG)depth & 0xffu)));
+        c1 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed, &wake_dpc);
+        (VOID)InterlockedExchange(
+            &g_AgxwG17DiagIsrState,
+            (LONG)(((cpu + 1u) << 16) | (2u << 8) | ((ULONG)depth & 0xffu)));
+        c0 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
+        claimed = c1 || c0;
     }
     else
     {
-        claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
-        if (!claimed && Adapter->J813InterruptCount >= 2u)
-            claimed = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed, &wake_dpc);
+        BOOLEAN c0, c1 = FALSE;
+        (VOID)InterlockedExchange(
+            &g_AgxwG17DiagIsrState,
+            (LONG)(((cpu + 1u) << 16) | (2u << 8) | ((ULONG)depth & 0xffu)));
+        c0 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
+        if (Adapter->J813InterruptCount >= 2u)
+        {
+            (VOID)InterlockedExchange(
+                &g_AgxwG17DiagIsrState,
+                (LONG)(((cpu + 1u) << 16) | (3u << 8) | ((ULONG)depth & 0xffu)));
+            c1 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed, &wake_dpc);
+        }
+        claimed = c0 || c1;
     }
 
     if (wake_dpc && armed == 1 &&
         InterlockedCompareExchange(&Adapter->G17IrqInBoot, 0, 0) == 0)
     {
+        (VOID)InterlockedExchange(
+            &g_AgxwG17DiagIsrState,
+            (LONG)(((cpu + 1u) << 16) | (4u << 8) | ((ULONG)depth & 0xffu)));
         (VOID)InterlockedCompareExchange64(&Adapter->G17LastIrqQpc, AgxwQpcAnyIrql(), 0);
         (VOID)InterlockedIncrement(&Adapter->G17IrqWakeDpc);
+        (VOID)InterlockedExchange(
+            &g_AgxwG17DiagIsrState,
+            (LONG)(((cpu + 1u) << 16) | (5u << 8) | ((ULONG)depth & 0xffu)));
         if (!AgxwCompletionQueueG17IrqDpc(Adapter))
+        {
+            (VOID)InterlockedExchange(
+                &g_AgxwG17DiagIsrState,
+                (LONG)(((cpu + 1u) << 16) | (6u << 8) | ((ULONG)depth & 0xffu)));
             (VOID)AgxwCompletionQueueServiceDpc(Adapter);
+        }
     }
+    depth = InterlockedDecrement(&g_AgxwG17DiagIsrDepth);
+    (VOID)InterlockedIncrement(&g_AgxwG17DiagIsrExits);
+    (VOID)InterlockedExchange(
+        &g_AgxwG17DiagIsrState,
+        (LONG)(((cpu + 1u) << 16) | (7u << 8) | ((ULONG)depth & 0xffu)));
     return claimed;
 }
 

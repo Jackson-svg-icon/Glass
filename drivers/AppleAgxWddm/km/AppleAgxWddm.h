@@ -4412,20 +4412,16 @@ static __forceinline VOID AgxwPerfRecordQpcInterval(
     (VOID)InterlockedExchangeAdd64(Ticks, (LONG64)elapsed);
 }
 
-/* A performance-counter read that is legal from the ISR.
+/* A performance-counter read that is legal from the ISR (DIRQL).
  *
- * KeQueryPerformanceCounter is used freely at DISPATCH_LEVEL and below in this
- * driver, but the DPC-request stamp is taken from AgxwInterruptRoutine at
- * DIRQL.  KeQueryInterruptTimePrecise is documented for any IRQL and its
- * out-parameter IS the performance counter, so the two clocks compare
- * directly; the display transport already uses it for the same reason
- * (AppleDisplayDcpepNowUs). */
+ * 0.47.13.0: Use KeQueryPerformanceCounter(NULL) directly instead of
+ * KeQueryInterruptTimePrecise(&qpc).  KeQueryPerformanceCounter is WDK-documented
+ * for any IRQL (<= HIGH_LEVEL) and reads CNTVCT_EL0 + bias directly on ARM64
+ * without touching KUSER_SHARED_DATA->InterruptTime or the clock-owner CPU's
+ * KiUpdateTime seqlock state at DIRQL. */
 static __forceinline LONG64 AgxwQpcAnyIrql(VOID)
 {
-    ULONG64 qpc = 0;
-
-    (VOID)KeQueryInterruptTimePrecise(&qpc);
-    return (LONG64)qpc;
+    return KeQueryPerformanceCounter(NULL).QuadPart;
 }
 
 /* Record one wait boundary: Start is when the work was PUBLISHED, End is when
@@ -5307,6 +5303,13 @@ BOOLEAN AgxwG17IrqActive(_In_ PAGXW_ADAPTER Adapter);
 VOID AgxwG17IrqSilence(_Inout_ PAGXW_ADAPTER Adapter);
 #define AGXW_SYNC_DEFAULT_MSG ((ULONG)0xFFFFFFFEu)
 VOID AgxwG17ProbeSyncMessageLocked(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17DiagGet(
+    _Out_ ULONG *IsrState,
+    _Out_ ULONG *IsrEnters,
+    _Out_ ULONG *IsrExits,
+    _Out_ ULONG *SyncState);
+VOID AgxwG17DiagNoteSync(_In_ ULONG Stage);
+VOID AgxwG17DiagFlushToRegistry(_In_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionWakeFromG17Irq(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionQueueG17IrqDpc(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionStartThread(_Inout_ PAGXW_ADAPTER Adapter);
