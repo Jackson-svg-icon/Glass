@@ -126,6 +126,9 @@ typedef struct _AGXW_G17R_VM {
      * TTBAT slot); the job is rebound to this VM at the first submit. */
     BOOLEAN HandOff;
     BOOLEAN PoolsAliased; /* Item 50: driver pools have been aliased into this VM */
+    BOOLEAN ObjectsVerified; /* All driver objects + guards verified intact since last UAT change */
+    uint32_t VerifiedObjectCount;
+    LONGLONG InflightSubmitQpc;
     ULONG HandOffFrom; /* the retained record it came from, reused at destroy */
     /* A12: this device's ordinal among those that bound the boot's job (1 =
      * the one that opened it) and the job's generation when it bound; 0 / 0
@@ -330,7 +333,19 @@ typedef struct _AGXW_G17R_STATE {
     AGXW_G17R_PENDING_SUBMIT *PendingQueue; /* AGXW_G17R_PENDING_GLOBAL FIFO across VMs */
     uint32_t PendingHead;
     uint32_t PendingCount;
+    uint32_t SharedObjectCount;
     volatile LONG HandOffSwitches; /* persisted as AgxwG17HandOffSwitches */
+    /* Event-driven wake for BuildPagingBuffer walked waits (NotificationEvent). */
+    KEVENT WorkRetiredEvent;
+    /* Live G17 per-submit performance telemetry (persisted in driver key). */
+    volatile LONG TaInlineHits;
+    volatile LONG TaInlineMisses;
+    volatile LONG HandoffFastHits;
+    volatile LONG ObjectsCheckSkipped;
+    volatile LONG ObjectsCheckFull;
+    volatile LONG64 SubmitRetireCount;
+    volatile LONG64 SubmitRetireTotalUs;
+    volatile LONG SubmitRetireMaxUs;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -981,17 +996,22 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
     }
 }
 
-static VOID AgxwG17rWriteIrqCounts(PAGXW_ADAPTER Adapter, HANDLE Key)
+static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[11] = {
+    static const PCWSTR names[18] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
-        L"AgxwG17PollFires",       L"AgxwG17PollArms"};
+        L"AgxwG17PollFires",       L"AgxwG17PollArms",        L"AgxwG17TaInlineHits",
+        L"AgxwG17TaInlineMisses",  L"AgxwG17HandoffFastHits", L"AgxwG17ObjCheckSkip",
+        L"AgxwG17ObjCheckFull",    L"AgxwG17SubmitAvgUs",     L"AgxwG17SubmitMaxUs"};
     UNICODE_STRING name;
-    ULONG values[11];
+    ULONG values[18];
+    LONG64 cnt, totalUs;
     ULONG i;
 
+    cnt = InterlockedCompareExchange64(&St->SubmitRetireCount, 0, 0);
+    totalUs = InterlockedCompareExchange64(&St->SubmitRetireTotalUs, 0, 0);
     values[0] = Adapter->J813InterruptCount;
     values[1] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
     values[2] = (ULONG)InterlockedCompareExchange(&Adapter->IsrEntries, 0, 0);
@@ -1003,6 +1023,13 @@ static VOID AgxwG17rWriteIrqCounts(PAGXW_ADAPTER Adapter, HANDLE Key)
     values[8] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqOverflow, 0, 0);
     values[9] = (ULONG)InterlockedCompareExchange(&Adapter->HardwareCompletionPollFireCount, 0, 0);
     values[10] = (ULONG)InterlockedCompareExchange(&Adapter->HardwareCompletionPollArmCount, 0, 0);
+    values[11] = (ULONG)InterlockedCompareExchange(&St->TaInlineHits, 0, 0);
+    values[12] = (ULONG)InterlockedCompareExchange(&St->TaInlineMisses, 0, 0);
+    values[13] = (ULONG)InterlockedCompareExchange(&St->HandoffFastHits, 0, 0);
+    values[14] = (ULONG)InterlockedCompareExchange(&St->ObjectsCheckSkipped, 0, 0);
+    values[15] = (ULONG)InterlockedCompareExchange(&St->ObjectsCheckFull, 0, 0);
+    values[16] = cnt > 0 ? (ULONG)(totalUs / cnt) : 0u;
+    values[17] = (ULONG)InterlockedCompareExchange(&St->SubmitRetireMaxUs, 0, 0);
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -1095,7 +1122,7 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
                                    (ULONG)sizeof(st->JournalCopy));
             AgxwG17rWriteSetRootCounts(st, key);
             AgxwG17rWriteBoot2Counts(st, key);
-            AgxwG17rWriteIrqCounts(Adapter, key);
+            AgxwG17rWriteIrqCounts(st, Adapter, key);
             if (urgent != 0)
                 (VOID)ZwFlushKey(key);
             ZwClose(key);
@@ -1684,6 +1711,7 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
 #endif
     }
     KeInitializeSpinLock(&st->JournalLock);
+    KeInitializeEvent(&st->WorkRetiredEvent, NotificationEvent, TRUE);
     agxw_g17_ddi_journal_init(&st->Journal);
     st->Journal.root_bits = bits;
     /* P5: AgxwG17RefusalCount = 0 at the start's flush; a record beside a
@@ -1857,6 +1885,8 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
         vm->Root = Root;
         vm->Ttb[0] = ttb0;
         vm->Ttb[1] = ttb1;
+        vm->ObjectsVerified = FALSE;
+        vm->VerifiedObjectCount = 0u;
         if (st->ActiveSlot == VmId)
         {
             (VOID)agxw_g17_boot_read_context(st->Boot, vm->Context, readback);
@@ -1895,6 +1925,8 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
     vm->Root = Root;
     vm->Ttb[0] = ttb0;
     vm->Ttb[1] = ttb1;
+    vm->ObjectsVerified = FALSE;
+    vm->VerifiedObjectCount = 0u;
     (VOID)agxw_g17_boot_read_context(st->Boot, vm->Context, readback);
     AgxwG17rRecord(st, AGXW_G17_DDI_SET_ROOT,
                    readback[0] == ttb0 && readback[1] == ttb1 ? AGXW_G17_REASON_OK
@@ -2237,6 +2269,7 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     St->PendingHead = 0u;
     St->PendingCount = 0u;
     (VOID)InterlockedExchange(&St->FastPollNeeded, 0);
+    (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
         AgxwPrimaryWritesQuarantineLocked(St->Adapter, &St->Vm[v].PrimaryWrites);
@@ -2449,36 +2482,60 @@ static NTSTATUS AgxwG17rHandOffToVmLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm,
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
     }
-    /* Step 2 (H4, H6): rebind/alias pools without scrubbing firmware counters. */
+    /* Step 2 (H4, H6): rebind/alias pools without scrubbing firmware counters.
+     * Fast path when every driver object & guard page is already aliased and
+     * verified intact in this VM with zero intervening UAT mutations. */
     jvm.mapper = Vm->Mapper;
     jvm.context = Vm->Context;
     jvm.ttb0 = Vm->Ttb[0];
     jvm.ttb1 = Vm->Ttb[1];
     start = KeQueryPerformanceCounter(&frequency);
-    result = agxw_g17_job_handoff(job, &jvm);
-    elapsedUs = AgxwG17rElapsedUs(start, frequency);
-    if (result != 0)
     {
-        Vm->JobBroken = TRUE;
-        AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_HANDOFF, result, where, job->handoff_detail);
-        return STATUS_INVALID_PARAMETER;
+        const BOOLEAN fastHandoff =
+            Vm->PoolsAliased && Vm->ObjectsVerified &&
+            St->SharedObjectCount != 0u &&
+            Vm->VerifiedObjectCount == St->SharedObjectCount;
+
+        result = fastHandoff ? agxw_g17_job_handoff_fast(job, &jvm)
+                             : agxw_g17_job_handoff(job, &jvm);
+        elapsedUs = AgxwG17rElapsedUs(start, frequency);
+        if (result != 0)
+        {
+            Vm->JobBroken = TRUE;
+            Vm->ObjectsVerified = FALSE;
+            Vm->VerifiedObjectCount = 0u;
+            AgxwG17rRecord(St, Ddi, AGXW_G17_REASON_HANDOFF, result, where, job->handoff_detail);
+            return STATUS_INVALID_PARAMETER;
+        }
+        /* Transfer live job ownership pointer to incoming VM. */
+        if (St->SharedJobOwner != 0u && St->SharedJobOwner != Slot &&
+            St->SharedJobOwner < AGXW_VM_CONTEXT_COUNT)
+            St->Vm[St->SharedJobOwner].Job = NULL;
+        St->Vm[AGXW_VM_CONTEXT_COUNT].Job = NULL;
+        St->SharedJobOwner = Slot;
+        Vm->Job = job;
+        Vm->PoolsAliased = TRUE;
+        Vm->Ordinal = job->handoffs + 1u;
+        Vm->FirstGeneration = job->generation;
+        if (fastHandoff)
+        {
+            Vm->ObjectCount = St->SharedObjectCount;
+            (VOID)InterlockedIncrement(&St->HandoffFastHits);
+        }
+        else
+        {
+            Vm->ObjectCount =
+                AgxwG17rCollectObjects(St->Adapter, job, St->SharedObjects, AGXW_G17R_OBJECTS);
+            /* Verify every aliased driver object in the incoming VM BEFORE publishing
+             * its root into hardware TTBAT (keeps TTBAT on EmptyRoot on failure). */
+            (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
+            if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, Ddi, 0u))
+                return STATUS_INVALID_PARAMETER;
+            Vm->ObjectsVerified = TRUE;
+            Vm->VerifiedObjectCount = Vm->ObjectCount;
+            St->SharedObjectCount = Vm->ObjectCount;
+        }
     }
-    /* Transfer live job ownership pointer to incoming VM. */
-    if (St->SharedJobOwner != 0u && St->SharedJobOwner != Slot &&
-        St->SharedJobOwner < AGXW_VM_CONTEXT_COUNT)
-        St->Vm[St->SharedJobOwner].Job = NULL;
-    St->Vm[AGXW_VM_CONTEXT_COUNT].Job = NULL;
-    St->SharedJobOwner = Slot;
-    Vm->Job = job;
-    Vm->PoolsAliased = TRUE;
-    Vm->Ordinal = job->handoffs + 1u;
-    Vm->FirstGeneration = job->generation;
-    Vm->ObjectCount =
-        AgxwG17rCollectObjects(St->Adapter, job, St->SharedObjects, AGXW_G17R_OBJECTS);
-    /* Verify every aliased driver object in the incoming VM BEFORE publishing
-     * its root into hardware TTBAT (keeps TTBAT on EmptyRoot on failure). */
-    if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, Ddi, 0u))
-        return STATUS_INVALID_PARAMETER;
     /* Step 3 (H1, H2): publish incoming VM root + TLBI ASIDE1OS. */
     result = AgxwG17rPublishActiveLocked(St, Slot, Ddi, where);
     if (result != 0)
@@ -2668,8 +2725,13 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
     AgxwG17rRecordPool(St, where, &pool);
     /* The job core verified every leaf it wrote; this proves the km object
      * list matches what it mapped before anything depends on it. */
+    (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
     if (!AgxwG17rObjectsIntactLocked(St, Vm, VmId, AGXW_G17_DDI_JOB_OPEN, 0u))
         return STATUS_INVALID_PARAMETER;
+    Vm->ObjectsVerified = TRUE;
+    Vm->VerifiedObjectCount = Vm->ObjectCount;
+    if (St->SharedContext != 0u)
+        St->SharedObjectCount = Vm->ObjectCount;
     return STATUS_SUCCESS;
 }
 
@@ -2696,10 +2758,24 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                        STATUS_INVALID_DEVICE_STATE, where, Fence);
         return STATUS_INVALID_PARAMETER;
     }
-    /* Fix 1d: every driver object, every page, PA and permission. */
-    if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT,
-                                     AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))
-        return STATUS_INVALID_PARAMETER;
+    /* Fix 1d: every driver object, every page, PA and permission — skipped on
+     * steady-state submits when already verified intact with zero intervening
+     * VidMm root/PDE mutations on this VM. */
+    if (!Vm->ObjectsVerified || Vm->VerifiedObjectCount != Vm->ObjectCount || Vm->ObjectCount == 0u)
+    {
+        (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
+        if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT,
+                                         AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))
+            return STATUS_INVALID_PARAMETER;
+        Vm->ObjectsVerified = TRUE;
+        Vm->VerifiedObjectCount = Vm->ObjectCount;
+        if (St->SharedContext != 0u)
+            St->SharedObjectCount = Vm->ObjectCount;
+    }
+    else
+    {
+        (VOID)InterlockedIncrement(&St->ObjectsCheckSkipped);
+    }
     {
         NTSTATUS status = AgxwPrimaryWritesValidateLocked(St->Adapter, PrimaryWrites, TRUE);
         if (!NT_SUCCESS(status)) return status;
@@ -2711,19 +2787,29 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
         result = agxw_g17_job_prepare_graphics(Vm->Job, Payload, Bytes);
         if (result != 0)
             goto completed;
-        /* New graphics state or target growth adds mappings. Refresh the
-         * entire census before publication; unchanged backing keeps the
-         * census already checked above, avoiding another scan every draw. */
+        /* New graphics state or target growth adds mappings. Invalidate other
+         * VMs' verified flags so their next hand-off aliases the new objects,
+         * then refresh and verify the active VM's census before publication. */
         if (!hadGraphics || retainedTargets != Vm->Job->retired_target_count)
         {
             struct agxw_g17_vm_object *objs =
                 St->SharedObjects != NULL ? St->SharedObjects : Vm->Objects;
+            for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
+            {
+                St->Vm[v].ObjectsVerified = FALSE;
+                St->Vm[v].VerifiedObjectCount = 0u;
+            }
             Vm->ObjectCount = AgxwG17rCollectObjects(St->Adapter, Vm->Job, objs, AGXW_G17R_OBJECTS);
+            (VOID)InterlockedIncrement(&St->ObjectsCheckFull);
             if (!AgxwG17rObjectsIntactLocked(St, Vm, Slot, AGXW_G17_DDI_JOB_SUBMIT, 0u))
             {
                 *Lost = TRUE;
                 return STATUS_DEVICE_HARDWARE_ERROR;
             }
+            Vm->ObjectsVerified = TRUE;
+            Vm->VerifiedObjectCount = Vm->ObjectCount;
+            if (St->SharedContext != 0u)
+                St->SharedObjectCount = Vm->ObjectCount;
         }
     }
     result = compute ? agxw_g17_job_submit_compute(Vm->Job, Payload, Bytes, Fence)
@@ -2735,8 +2821,46 @@ completed:
         Vm->PrimaryWrites = PrimaryWrites;
         Vm->Inflight = TRUE;
         Vm->InflightFence = Fence;
+        Vm->InflightSubmitQpc = KeQueryPerformanceCounter(NULL).QuadPart;
         if (St->SharedContext != 0u)
             St->InflightSlot = Slot;
+        /* Inline fast TA->Fragment handoff: M5 TA typically retires in ~20-80 us.
+         * Polling briefly here advances PHASE_TA -> PHASE_DRAW immediately
+         * (ringing Fragment doorbell) without arming the 500 us (~1-2 ms
+         * quantized) Windows timer; Fragment then retires via AIC 1126 IRQ. */
+        if (!compute && Vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+        {
+            for (ULONG taStep = 0u; taStep < 40u; taStep++)
+            {
+                uint64_t inlineTag = 0u;
+                int svc;
+
+                KeStallExecutionProcessor(5u);
+                svc = agxw_g17_job_service(Vm->Job, &inlineTag);
+                if (svc < 0)
+                {
+                    Vm->PrimaryWrites = NULL;
+                    Vm->Inflight = FALSE;
+                    if (St->InflightSlot == Slot)
+                        St->InflightSlot = 0u;
+                    Vm->JobBroken = TRUE;
+                    (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
+                    AgxwG17rSyncFastPollLocked(St);
+                    *Lost = TRUE;
+                    AgxwG17rRecord(St, AGXW_G17_DDI_JOB_SUBMIT, AGXW_G17_REASON_JOB_FAULTED,
+                                   svc, where,
+                                   ((ULONGLONG)Vm->Job->trace.failed_stage << 32) | Fence);
+                    return STATUS_DEVICE_HARDWARE_ERROR;
+                }
+                if (Vm->Job->inflight_phase != AGXW_G17_JOB_PHASE_TA)
+                {
+                    (VOID)InterlockedIncrement(&St->TaInlineHits);
+                    break;
+                }
+            }
+            if (Vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
+                (VOID)InterlockedIncrement(&St->TaInlineMisses);
+        }
         AgxwG17rSyncFastPollLocked(St);
         if (Vm->Submits++ == 0u)
         {
@@ -2795,6 +2919,28 @@ BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process
             return TRUE;
     }
     return FALSE;
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderPrepareIdleWaitLocked(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st != NULL)
+        (VOID)KeClearEvent(&st->WorkRetiredEvent);
+}
+
+_Use_decl_annotations_
+VOID AgxwG17RenderWaitIdleEvent(PAGXW_ADAPTER Adapter, LONGLONG Timeout100ns)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    LARGE_INTEGER due;
+
+    due.QuadPart = Timeout100ns < 0 ? Timeout100ns : -10000ll;
+    if (st != NULL)
+        (VOID)KeWaitForSingleObject(&st->WorkRetiredEvent, Executive, KernelMode, FALSE, &due);
+    else
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &due);
 }
 
 /* Boot 2, M3's call (a) (FAILURE-MODES-boot2-fence.md W1-W5): an accepted
@@ -3129,13 +3275,26 @@ VOID AgxwG17RenderPageTableChangedLocked(PAGXW_ADAPTER Adapter, HANDLE Process, 
     {
         AGXW_G17R_VM *vm = &st->Vm[v];
 
+        /* Any non-leaf PDE change on Process invalidates cached UAT object
+         * verification for ALL VMs of Process (even non-owner VMs in shared
+         * context mode), forcing re-verification before their next submit. */
+        if (vm->Assigned && vm->Process == Process)
+        {
+            vm->ObjectsVerified = FALSE;
+            vm->VerifiedObjectCount = 0u;
+        }
         /* A11: a job not yet rebound to this VM has no objects under it. */
         if (!vm->Assigned || vm->Process != Process || vm->Job == NULL || vm->JobBroken ||
             vm->Stale || vm->Redirected || vm->HandOff)
             continue;
+        (VOID)InterlockedIncrement(&st->ObjectsCheckFull);
         if (AgxwG17rObjectsIntactLocked(st, vm, v, AGXW_G17_DDI_BUILD_PAGING,
                                         AGXW_G17_VM_CHECK_REASSERT_ON_MISMATCH))
+        {
+            vm->ObjectsVerified = TRUE;
+            vm->VerifiedObjectCount = vm->ObjectCount;
             continue;
+        }
         if (vm->Inflight || vm->PendingCount != 0u)
         {
             /* Work the firmware may still run through a hole: terminal. The
@@ -3234,6 +3393,17 @@ VOID AgxwG17RenderNoteLeafSkip(PAGXW_ADAPTER Adapter, HANDLE Process, ULONG Skip
     AGXW_UNUSED(Process);
     if (st == NULL || Skipped == 0u)
         return;
+    if (ValidSkipped != 0u && Process != NULL)
+    {
+        for (ULONG v = 1u; v < AGXW_VM_CONTEXT_COUNT; v++)
+        {
+            if (st->Vm[v].Assigned && st->Vm[v].Process == Process)
+            {
+                st->Vm[v].ObjectsVerified = FALSE;
+                st->Vm[v].VerifiedObjectCount = 0u;
+            }
+        }
+    }
     if (ValidSkipped == 0u &&
         InterlockedIncrement(&st->LeafSkipsJournaled) > AGXW_G17R_SKIP_JOURNAL)
         return;
@@ -3529,9 +3699,26 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
                        AGXW_G17R_WHERE(Slot, vm->Context, 0), (tag << 32) | vm->InflightFence);
     if (f != NULL)
         f->state = AGXW_VM_G17_FENCE_RETIRED;
+    if (vm->InflightSubmitQpc != 0)
+    {
+        LARGE_INTEGER freq = {0};
+        LARGE_INTEGER nowQpc = KeQueryPerformanceCounter(&freq);
+        if (nowQpc.QuadPart > vm->InflightSubmitQpc && freq.QuadPart > 0)
+        {
+            LONG64 deltaUs = ((nowQpc.QuadPart - vm->InflightSubmitQpc) * 1000000ll) / freq.QuadPart;
+            LONG curMax = InterlockedCompareExchange(&St->SubmitRetireMaxUs, 0, 0);
+            (VOID)InterlockedIncrement64(&St->SubmitRetireCount);
+            (VOID)InterlockedExchangeAdd64(&St->SubmitRetireTotalUs, deltaUs);
+            if (deltaUs > (LONG64)curMax)
+                (VOID)InterlockedExchange(&St->SubmitRetireMaxUs,
+                                          deltaUs > (LONG64)MAXLONG ? MAXLONG : (LONG)deltaUs);
+        }
+        vm->InflightSubmitQpc = 0;
+    }
     vm->Inflight = FALSE;
     if (St->InflightSlot == Slot)
         St->InflightSlot = 0u;
+    (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
     AgxwG17rSyncFastPollLocked(St);
     if (vm->Retired++ == 0u)
         AgxwG17rRecord(St, AGXW_G17_DDI_SERVICE, AGXW_G17_REASON_OK, STATUS_SUCCESS,

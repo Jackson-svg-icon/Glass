@@ -5339,6 +5339,9 @@ BOOLEAN AgxwG17RenderProcessWalkedLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HA
  * generation in flight or queued, an unproven retirement, a faulted job or a
  * broken VM, or any job on a lost session. */
 BOOLEAN AgxwG17RenderProcessInflightLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
+/* Event-driven idle wait for BuildPagingBuffer walked waits (avoids 10 ms blind sleep). */
+VOID AgxwG17RenderPrepareIdleWaitLocked(_In_ PAGXW_ADAPTER Adapter);
+VOID AgxwG17RenderWaitIdleEvent(_In_ PAGXW_ADAPTER Adapter, _In_ LONGLONG Timeout100ns);
 /* Cumulative shadow-page leases and live shadow bindings (0 outside G17). */
 VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live);
 /* AppleAgxWddmMemory.c: the allocation transaction pool without AGBP. */

@@ -713,6 +713,9 @@ int agxw_g17_job_rebind(struct agxw_g17_job *job, const struct agxw_g17_job_vm *
 int agxw_g17_job_rebind_ex(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm,
                            uint32_t flags);
 int agxw_g17_job_handoff(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm);
+/* Fast hand-off for a VM whose aliased driver objects and guard pages are
+ * already mapped, adopted, and verified intact with no intervening UAT changes. */
+int agxw_g17_job_handoff_fast(struct agxw_g17_job *job, const struct agxw_g17_job_vm *vm);
 
 /* Items 91, 92 (render-start A12, A13): before another VM can see the retired
  * session, return its allocators and driver objects to exactly what a first

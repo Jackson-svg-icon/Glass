@@ -1589,9 +1589,10 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * which the admit checks against the measured rate below. */
     p->config.counter_hz = (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0);
     /* Job options for the WDDM submit path: split TA/fragment publication on
-     * by default (the core raises it to its floor and caps it), GPC perf-state
-     * copy on, both overridable without a rebuild. */
-    p->render_split_us = 1000u;
+     * by default with a tight 20 us settle (paired with inline TA->Fragment
+     * handoff in AppleAgxWddmG17Render.c), GPC perf-state copy on, both
+     * overridable without a rebuild via AgxwG17JobSplitUs / AgxwG17JobGpcPerf. */
+    p->render_split_us = 20u;
     p->render_gpc_perf = 1u;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitUs", &value))
         p->render_split_us = value;

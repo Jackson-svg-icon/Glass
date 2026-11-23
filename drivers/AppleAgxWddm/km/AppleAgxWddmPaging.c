@@ -4652,10 +4652,17 @@ static NTSTATUS AgxwPagingWalkedIdleWaitLocked(
                 (VOID)InterlockedIncrement(&Adapter->PagingWalkedWaitOffs);
             break;
         }
-        interval.QuadPart = -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
-        AgxwPagingUnlock(Adapter);
-        *LockHeld = FALSE;
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        if (AgxwUsesG17Backend(Adapter)) {
+            AgxwG17RenderPrepareIdleWaitLocked(Adapter);
+            AgxwPagingUnlock(Adapter);
+            *LockHeld = FALSE;
+            AgxwG17RenderWaitIdleEvent(Adapter, -10000ll); /* event-driven, 1 ms cap */
+        } else {
+            interval.QuadPart = -(LONGLONG)AGXW_PAGING_OWNER_POLL_MS * 10000;
+            AgxwPagingUnlock(Adapter);
+            *LockHeld = FALSE;
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        }
         AgxwPagingLock(Adapter);
         *LockHeld = TRUE;
         if (!AgxwPagingAdapterReady(Adapter)) {
@@ -4994,9 +5001,16 @@ static NTSTATUS AgxwApertureRequestOneLocked(
                 break; /* not removed, or not confirmed: the refusal stands */
             interval.QuadPart = -10000; /* 1 ms */
         }
-        AgxwPagingUnlock(Adapter);
-        *LockHeld = FALSE;
-        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        if (walked_wait && AgxwUsesG17Backend(Adapter)) {
+            AgxwG17RenderPrepareIdleWaitLocked(Adapter);
+            AgxwPagingUnlock(Adapter);
+            *LockHeld = FALSE;
+            AgxwG17RenderWaitIdleEvent(Adapter, -10000ll); /* event-driven, 1 ms cap */
+        } else {
+            AgxwPagingUnlock(Adapter);
+            *LockHeld = FALSE;
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        }
         AgxwPagingLock(Adapter);
         *LockHeld = TRUE;
         if (!AgxwPagingAdapterReady(Adapter)) {

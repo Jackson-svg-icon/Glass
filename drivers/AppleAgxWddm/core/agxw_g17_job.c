@@ -3789,6 +3789,36 @@ int agxw_g17_job_handoff(struct agxw_g17_job *j, const struct agxw_g17_job_vm *v
         j, vm, AGXW_G17_JOB_REBIND_NO_SCRUB | AGXW_G17_JOB_REBIND_ALLOW_ALIASED);
 }
 
+int agxw_g17_job_handoff_fast(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm)
+{
+    if (j == NULL || vm == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    j->handoff_detail = 0;
+    if (!agxw_g17_job_handoff_ready(j))
+    {
+        j->handoff_detail = ((uint64_t)j->inflight_generation << 32) | j->generation;
+        return AGXW_G17_JOB_ERR_STATE;
+    }
+    if (vm->mapper == NULL || !vm->mapper->configured || vm->mapper->geometry_id != 1u ||
+        vm->context != j->context || (vm->ttb0 & TTB_VALID) == 0u || (vm->ttb1 & TTB_VALID) == 0u ||
+        (vm->ttb0 >> 48) != vm->context || (vm->ttb1 >> 48) != vm->context)
+    {
+        j->handoff_detail = ((uint64_t)vm->context << 32) | 0x5e00u;
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    }
+    j->scrubbed = 0;
+    j->vm = vm->mapper;
+    j->vm_ttb[0] = vm->ttb0;
+    j->vm_ttb[1] = vm->ttb1;
+    j->trace.user_root = vm->ttb0 & ~(TTB_VALID | (UINT64_C(0xffff) << 48));
+    j->trace.empty_root = vm->ttb1 & ~(TTB_VALID | (UINT64_C(0xffff) << 48));
+    j->trace.ttbat[0] = vm->ttb0;
+    j->trace.ttbat[1] = vm->ttb1;
+    j->needs_command = 1;
+    j->handoffs++;
+    return 0;
+}
+
 /* Cold ownership uses real compute input, no graphics descriptor or generation. */
 static int build_cold(struct agxw_g17_job *j, const void *payload, size_t bytes)
 {
