@@ -4426,6 +4426,120 @@ done:
     memset(ext_expected, 0, sizeof(ext_expected));
 }
 
+static void run_external_brightness_and_sleep(void)
+{
+    static const struct scenario sc = {0x80, 1, 1, 1, -1, 1, 0, 0, 16000};
+    static struct asi_j813_gate gate;
+    static struct asi_j813_owner owner;
+    static struct asi_j813_external b;
+    struct apple_display_present_completion e;
+    uint64_t a = 0, c = 0, dva = 0;
+    uint32_t id1 = 0, id2 = 0, id3 = 0, retired = 9;
+    unsigned before;
+
+    start_for_5d(&sc);
+    serve(100000);
+    memset(&gate, 0, sizeof(gate));
+    memset(ext_expected, 0, sizeof(ext_expected));
+    gate.arm = ASI_J813_GATE_ARM_H;
+    CHECK(asi_j813_owner_init(&owner, &session, &gate, &boot_scanout) == 0);
+    CHECK(asi_j813_owner_attach_surface(&owner, &session, &gate, SHADOW_PA,
+                                        FB_W, FB_H, FB_STRIDE) == 0);
+    asi_j813_external_init(&b);
+    CHECK(asi_j813_external_acquire(&b, &session, &owner) == 0);
+    for (unsigned k = 0; k < 2u; k++) {
+        ext_expected[k].bytes = page_alloc((size_t)EXT_PAGES * PAGE);
+        ext_expected[k].seed = 0xb5000000u + k;
+        for (uint32_t n = 0; n < EXT_PAGES; n++) {
+            uint64_t pa = UINT64_C(0x10c00000000) + (uint64_t)k * 0x10000000u +
+                (uint64_t)(EXT_PAGES - n) * PAGE * 2u;
+            uint32_t *words = (uint32_t *)(void *)(ext_expected[k].bytes +
+                                                  (size_t)n * PAGE);
+            ext_expected[k].pages[n] = pa;
+            map_page(pa, (uint8_t *)(void *)words);
+            for (uint32_t w = 0; w < PAGE / 4u; w++)
+                words[w] = ext_word(ext_expected[k].seed, n, w);
+        }
+    }
+    CHECK(asi_j813_external_map(&b, ext_expected[0].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &a, &dva) == 0);
+    ext_expected[0].dva = dva;
+    CHECK(asi_j813_external_map(&b, ext_expected[1].pages, EXT_PAGES,
+              FB_W, FB_H, FB_STRIDE, APPLE_DISPLAY_FMT_BGRA8888, &c, &dva) == 0);
+    ext_expected[1].dva = dva;
+
+    /* Present surface a and complete it. */
+    CHECK(external_submit(&b, a, owner.saved_nits, &id1) == 0 && id1 != 0);
+    serve(20000);
+    CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id1 && b.current == a);
+
+    /* 1. Brightness while external scanout is active and idle:
+     *    updates hardware immediately on active surface a, emits NO spurious
+     *    V3 event, keeps a pinned (not retired), advances saved_nits. */
+    CHECK(asi_j813_external_set_brightness(&b, &owner, 220) == 0);
+    CHECK(owner.saved_nits == 220 && owner.brightness_sets == 1 &&
+          sim.last_present_nits == 220 && b.current == a && !b.closed &&
+          !asi_j813_external_event(&b, &e));
+    CHECK(asi_j813_external_retired(&b, a, &retired) == 0 && !retired);
+
+    /* 2. Brightness while an external flip to c is IN-FLIGHT:
+     *    settles the in-flight flip first (retiring a and preserving c's
+     *    completion in b.event), then applies brightness on surface c! */
+    CHECK(external_submit(&b, c, owner.saved_nits, &id2) == 0 && id2 > id1);
+    CHECK(b.pending);
+    CHECK(asi_j813_external_set_brightness(&b, &owner, 350) == 0);
+    CHECK(!b.pending && b.current == c && owner.saved_nits == 350 &&
+          sim.last_present_nits == 350 && owner.brightness_sets == 2 && !b.closed);
+    CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id2 &&
+          e.status == APPLE_DISPLAY_PRESENT_COMPLETED);
+    CHECK(asi_j813_external_retired(&b, a, &retired) == 0 && retired);
+    CHECK(asi_j813_external_retired(&b, c, &retired) == 0 && !retired);
+
+    /* 3. Screen sleep (D3) while external scanout is active:
+     *    blanks panel (0 nits), keeps c pinned, records blank, no event. */
+    CHECK(asi_j813_external_panel_power(&b, &owner, &gate, 0) == 0);
+    CHECK(!owner.panel_on && owner.blanks == 1 && b.current == c &&
+          !b.closed && !asi_j813_external_event(&b, &e));
+    CHECK(asi_j813_external_retired(&b, c, &retired) == 0 && !retired);
+    serve(50000);
+    CHECK(gate.sleep.hold_min_nits == 0);
+
+    /* 4. Brightness change while asleep (D3): deferred, zero swaps sent. */
+    before = sim.swaps_started;
+    CHECK(asi_j813_external_set_brightness(&b, &owner, 180) == 0);
+    CHECK(sim.swaps_started == before && owner.saved_nits == 180 &&
+          owner.brightness_deferred == 1 && !owner.panel_on);
+
+    /* 5. Screen wake (D0): restores surface c at remembered 180 nits! */
+    CHECK(asi_j813_external_panel_power(&b, &owner, &gate, 1) == 0);
+    CHECK(owner.panel_on && owner.restores == 1 && sim.last_present_nits == 180 &&
+          b.current == c && !b.closed && !asi_j813_external_event(&b, &e));
+
+    /* 6. Subsequent external flip after wake succeeds with monotonic swap_id
+     *    and cleanly retires c! */
+    CHECK(external_submit(&b, a, owner.saved_nits, &id3) == 0 && id3 > id2);
+    serve(20000);
+    CHECK(asi_j813_external_event(&b, &e) && e.swap_id == id3 && b.current == a);
+    CHECK(asi_j813_external_retired(&b, c, &retired) == 0 && retired);
+
+    /* 7. Clean quiesce even while asleep restores POST and unblanks! */
+    CHECK(asi_j813_external_panel_power(&b, &owner, &gate, 0) == 0 && !owner.panel_on);
+    CHECK(asi_j813_external_quiesce(&b, &session, &owner) == ASI_J813_SESSION_ERR_BUSY);
+    serve(20000);
+    CHECK(asi_j813_external_event(&b, &e) && b.current == 0);
+    CHECK(asi_j813_external_quiesce(&b, &session, &owner) == 0 && owner.panel_on);
+    CHECK(asi_j813_external_unmap(&b, a) == 0 && asi_j813_external_unmap(&b, c) == 0);
+    CHECK(asi_j813_external_stop_ready(&b, &owner) == 0);
+    CHECK(sim.violations == 0 && session.whole_sid0 == 0);
+
+    for (unsigned k = 0; k < 2u; k++) {
+        for (uint32_t n = 0; n < EXT_PAGES; n++)
+            unmap_page(ext_expected[k].pages[n]);
+        free(ext_expected[k].bytes);
+    }
+    memset(ext_expected, 0, sizeof(ext_expected));
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : getenv("J813_SESSION_REPLAY_DIR");
@@ -4459,6 +4573,7 @@ int main(int argc, char **argv)
     run_probe_gate();
     for (unsigned fault = 0; fault < 9u; fault++)
         run_external_scanout(dir, fault);
+    run_external_brightness_and_sleep();
     sim_reset(&linux_0x40);
     puts("J813 DCP session: simulated-DCP replay (RTKit WAKE, AFK rings at "
          "0x40/0x80, remote allocator, SET_SHMEM, A401..A412, DART buffers) "

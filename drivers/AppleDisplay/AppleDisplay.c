@@ -1113,11 +1113,14 @@ static NTSTATUS AppleDisplayBrightnessApplyDesiredLocked(
 #if APPLE_DISPLAY_J813_SESSION
     if (APPLE_DISPLAY_J813_BRIGHTNESS()) {
         /* Gate 7 items 38-40: a brightness swap, or remembered while the
-         * panel is off. */
+         * panel is off. Clear the J414s Rtkit pending mirror so
+         * RecordAccepted advances AppliedBrightnessNits/Percent truthfully. */
         Status = AppleDisplayJ813OwnerSetBrightness(
             (ULONG)Device->DesiredBrightnessNits);
-        if (NT_SUCCESS(Status))
+        if (NT_SUCCESS(Status)) {
+            Device->DcpPlatform.Rtkit.BrightnessUpdatePending = FALSE;
             AppleDisplayBrightnessRecordAcceptedLocked(Device);
+        }
         return Status;
     }
 #endif
@@ -2667,6 +2670,30 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
      * DCP, in place of iBoot's scanout that Aura copies it to. PASSIVE, no
      * AppleDisplay lock held; a failure keeps iBoot's scanout. */
     AppleDisplayJ813Attach(Device);
+    if (APPLE_DISPLAY_J813_BRIGHTNESS()) {
+        ULONG LiveNits = AppleDisplayJ813OwnerGetBrightness();
+        if (LiveNits >= ASI_DISP_BRIGHTNESS_MIN_NITS &&
+            LiveNits <= Device->BrightnessMaximumNits) {
+            uint32_t LivePercent = 0u;
+            uint32_t LiveDac = 0u;
+            if (asi_disp_brightness_nits_to_percent(
+                    LiveNits, Device->BrightnessMaximumNits,
+                    &LivePercent) == ASI_DISP_BRIGHTNESS_OK &&
+                asi_disp_brightness_nits_to_dac(
+                    LiveNits, &LiveDac) == ASI_DISP_BRIGHTNESS_OK) {
+                ExAcquireFastMutex(&Device->DcpRuntimeLock);
+                Device->DesiredBrightnessNits = LiveNits;
+                Device->DesiredBrightnessPercent = LivePercent;
+                Device->DesiredBrightnessDac = LiveDac;
+                Device->AppliedBrightnessNits = LiveNits;
+                Device->AppliedBrightnessPercent = LivePercent;
+                Device->AppliedBrightnessDac = LiveDac;
+                Device->BrightnessUpdatePending = FALSE;
+                Device->DcpPlatform.Rtkit.BrightnessUpdatePending = FALSE;
+                ExReleaseFastMutex(&Device->DcpRuntimeLock);
+            }
+        }
+    }
 #endif
     AppleDisplayProbeSwapCompletion(Device);
 #if APPLE_DISPLAY_HARDWARE_CURSOR_ENABLED
@@ -7495,9 +7522,20 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
         /* J813 gate 6: the internal panel's monitor power blanks and
          * restores it through the DCP; adapter power leaves the DCP alone
          * (J813-GATE-FAILURE-MODEL.md items 30-32). */
-        if (DeviceUid == APPLE_DISPLAY_CHILD_UID)
-            (VOID)AppleDisplayJ813OwnerSetPanelPower(
-                DevicePowerState == PowerDeviceD0 ? TRUE : FALSE);
+        if (DeviceUid == APPLE_DISPLAY_CHILD_UID) {
+            BOOLEAN PowerOn = DevicePowerState == PowerDeviceD0 ? TRUE : FALSE;
+            (VOID)AppleDisplayJ813OwnerSetPanelPower(PowerOn);
+            if (PowerOn && Device->BrightnessInterfaceEnabled &&
+                Device->BrightnessUpdatePending) {
+                BrightnessStatus =
+                    AppleDisplayBrightnessApplyDesiredLocked(Device);
+                Device->RuntimeTelemetry.last_brightness_status =
+                    (int32_t)BrightnessStatus;
+                Device->RuntimeTelemetry.sampled |=
+                    APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
+                PublishBrightness = TRUE;
+            }
+        }
         goto Exit;
     }
 #endif
@@ -7794,6 +7832,10 @@ Exit:
             Device, L"AgxDiagRefreshResumeStatus", (ULONG)Status, TRUE);
     }
     AppleDisplayDrainPresentCallbacks(Device);
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerActive())
+        AppleDisplayJ813OwnerDeliverPending();
+#endif
     return Status;
 }
 
@@ -8083,6 +8125,10 @@ static NTSTATUS AppleDisplaySetBrightness(_In_ PVOID Context,
         APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
     AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerActive())
+        AppleDisplayJ813OwnerDeliverPending();
+#endif
     AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot, TRUE);
     return Status;
 }
@@ -8216,6 +8262,10 @@ static NTSTATUS AppleDisplayBrightnessRecord(
         APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
     AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerActive())
+        AppleDisplayJ813OwnerDeliverPending();
+#endif
     AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot,
                                         Force || !NT_SUCCESS(Status));
     return Status;
@@ -10390,6 +10440,19 @@ BOOLEAN AppleDisplayLibraryHardwareCursorReady(_In_ const PVOID Context)
     KeReleaseSpinLock(&AppleDisplayCursorLock, OldIrql);
     return Ready;
 #endif
+}
+
+BOOLEAN AppleDisplayLibraryIsPanelPowered(_In_ const PVOID Context)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)Context);
+
+    if (Device == NULL)
+        return FALSE;
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerActive())
+        return AppleDisplayJ813OwnerPanelOn();
+#endif
+    return Device->DcpPlatform.Rtkit.PanelPowered != FALSE;
 }
 
 VOID AppleDisplayLibraryResetDevice(const PVOID Context)

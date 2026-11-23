@@ -1511,19 +1511,44 @@ NTSTATUS AppleDisplayJ813OwnerSetPanelPower(_In_ BOOLEAN On)
         return STATUS_SUCCESS;
     }
     if (Run->External.active) {
-        J813sUnlock(Run);
-        return STATUS_DEVICE_BUSY; /* no false power-off/retirement claim */
+        Status = asi_j813_external_panel_power(&Run->External, &Run->Owner,
+                                               Run->Gate, On ? 1 : 0);
+        if (!Run->External.pending)
+            (VOID)InterlockedExchange(&Run->PendingSwap, 0);
+    } else {
+        Status = asi_j813_owner_panel_power(&Run->Owner, Run->Session,
+                                            Run->Gate, On ? 1 : 0);
     }
-    Status = asi_j813_owner_panel_power(&Run->Owner, Run->Session, Run->Gate,
-                                        On ? 1 : 0);
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
-               "AppleDisplay: J813 panel %s status=%d\n", On ? "on" : "off",
-               Status);
+               "AppleDisplay: J813 panel %s status=%d (ext=%u)\n",
+               On ? "on" : "off", Status, Run->External.active ? 1u : 0u);
     /* A failed swap leaves the panel as it was (item 32); dxgkrnl gets
      * success either way, the record has the failure. */
     return STATUS_SUCCESS;
+}
+
+BOOLEAN AppleDisplayJ813OwnerPanelOn(VOID)
+{
+    PJ813S_RUN Run = J813sOwner;
+    BOOLEAN On;
+
+    if (Run == NULL || Run->Stopped)
+        return FALSE;
+    J813sLock(Run);
+    On = (!Run->Stopped && Run->Owner.panel_on != 0) ? TRUE : FALSE;
+    J813sUnlock(Run);
+    return On;
+}
+
+VOID AppleDisplayJ813OwnerDeliverPending(VOID)
+{
+    PJ813S_RUN Run = J813sOwner;
+
+    if (Run == NULL || Run->Stopped || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    J813sDeliver(Run);
 }
 
 BOOLEAN AppleDisplayJ813OwnerBrightnessEnabled(VOID)
@@ -1532,6 +1557,20 @@ BOOLEAN AppleDisplayJ813OwnerBrightnessEnabled(VOID)
 
     return Run != NULL && !Run->Stopped && !Run->Quiescing &&
            J813S_SURFACE_ARM(Run->Arm);
+}
+
+ULONG AppleDisplayJ813OwnerGetBrightness(VOID)
+{
+    PJ813S_RUN Run = J813sOwner;
+    ULONG Nits = 0;
+
+    if (Run == NULL || Run->Stopped)
+        return 0;
+    J813sLock(Run);
+    if (!Run->Stopped)
+        Nits = Run->Owner.saved_nits;
+    J813sUnlock(Run);
+    return Nits;
 }
 
 /* PASSIVE_LEVEL, no AppleDisplay lock held (gate 7 item 37). */
@@ -1625,8 +1664,15 @@ NTSTATUS AppleDisplayJ813OwnerSetBrightness(_In_ ULONG Nits)
         J813sUnlock(Run);
         return STATUS_DEVICE_NOT_READY;
     }
-    Status = asi_j813_owner_set_brightness(&Run->Owner, Run->Session,
-                                           Run->Gate, Nits);
+    if (Run->External.active) {
+        Status = asi_j813_external_set_brightness(&Run->External, &Run->Owner,
+                                                  Nits);
+        if (!Run->External.pending)
+            (VOID)InterlockedExchange(&Run->PendingSwap, 0);
+    } else {
+        Status = asi_j813_owner_set_brightness(&Run->Owner, Run->Session,
+                                               Run->Gate, Nits);
+    }
     InterlockedExchange(&Run->Dirty, 1);
     J813sUnlock(Run);
     return Status == ASI_J813_SESSION_OK ? STATUS_SUCCESS
@@ -1814,6 +1860,7 @@ static NTSTATUS J813sExternalStatus(int Status)
     if (Status == 0) return STATUS_SUCCESS;
     if (Status == ASI_J813_SESSION_ERR_ARGUMENT) return STATUS_INVALID_PARAMETER;
     if (Status == ASI_J813_SESSION_ERR_BUSY) return STATUS_DEVICE_BUSY;
+    if (Status == ASI_J813_SESSION_ERR_OCCLUDED) return STATUS_GRAPHICS_PRESENT_OCCLUDED;
     return STATUS_DEVICE_NOT_READY;
 }
 NTSTATUS AppleDisplayJ813ScanoutCaps(struct apple_display_scanout_caps_v3 *Caps)
@@ -1935,10 +1982,17 @@ NTSTATUS AppleDisplayJ813ScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
         return STATUS_INVALID_PARAMETER;
     *SwapId = 0;
     J813sLock(Run);
-    Status = (Run->Stopped || Run->Quiescing)
-        ? STATUS_DEVICE_NOT_READY
-        : J813sExternalStatus(asi_j813_external_present(&Run->External,
+    if (Run->Stopped || Run->Quiescing) {
+        Status = STATUS_DEVICE_NOT_READY;
+    } else if (!Run->Owner.panel_on) {
+        /* Child D3 deliberately keeps external mappings intact; return
+         * OCCLUDED so the GPU flip worker retires cleanly without waking the
+         * panel against Windows' display power policy. */
+        Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
+    } else {
+        Status = J813sExternalStatus(asi_j813_external_present(&Run->External,
             (uint64_t)(ULONG_PTR)Handle, Run->Owner.saved_nits, SwapId));
+    }
     if (Run->External.pending) {
         (VOID)InterlockedExchange(&Run->PendingSwap, 1);
         (VOID)KeSetEvent(&Run->ServiceWakeEvent, IO_NO_INCREMENT, FALSE);

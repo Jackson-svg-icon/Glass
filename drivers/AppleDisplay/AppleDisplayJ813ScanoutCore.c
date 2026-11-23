@@ -57,6 +57,14 @@ static void event(struct asi_j813_external *b, uint32_t status)
 static int prepare(void *opaque, uint32_t id)
 {
     struct asi_j813_external *b = opaque;
+    if (b->internal_op) {
+        if (b->internal_id != 0 || id == 0 || id <= b->last_id) {
+            b->closed = 1;
+            return -1;
+        }
+        b->internal_id = id;
+        return 0;
+    }
     if (!b->pending || b->pending_id != 0 || id == 0 || id <= b->last_id ||
         b->published_id == NULL) {
         b->closed = 1;
@@ -72,6 +80,16 @@ static void completion(void *opaque, uint32_t id, int completed)
     struct asi_j813_external_surface *old;
     if (id == b->last_id) /* duplicate terminal notification */
         return;
+    if (b->internal_op) {
+        if (b->internal_id != 0 && id == b->internal_id && completed) {
+            b->last_id = id;
+            b->internal_done = 1;
+            return;
+        }
+        /* Unexpected swap completion during an internal power/brightness op. */
+        b->closed = 1;
+        return;
+    }
     if (!b->pending || b->pending_id == 0 || id != b->pending_id ||
         !completed) {
         /* H17G D593 has no proven terminal ownership contract. */
@@ -299,6 +317,216 @@ int asi_j813_external_event(struct asi_j813_external *b,
     return 1;
 }
 
+static int settle_pending(struct asi_j813_external *b)
+{
+    struct asi_j813_session *s = b->session;
+    uint64_t deadline;
+    uint32_t quiet = 0;
+
+    if (!b->pending)
+        return 0;
+    if (!healthy(b) || b->closed)
+        return ASI_J813_SESSION_ERR_STATE;
+    deadline = s->ops.now_us(s->opaque) + ASI_J813_SWAP_COMPLETE_US;
+    while (b->pending && !b->closed && healthy(b) &&
+           s->ops.now_us(s->opaque) < deadline) {
+        uint32_t handled = 0;
+        int status = asi_j813_session_service(s, 64, &handled);
+        if (status != ASI_J813_SESSION_OK)
+            return status;
+        if (!b->pending)
+            break;
+        if (handled == 0) {
+            if (++quiet >= s->config.poll_limit || s->ops.pump(s->opaque) != 0)
+                break;
+        } else {
+            quiet = 0;
+        }
+    }
+    return (!b->pending && !b->closed && healthy(b))
+               ? ASI_J813_SESSION_OK
+               : ASI_J813_SESSION_ERR_BUSY;
+}
+
+static const struct asi_j813_scanout *active_surface(
+    struct asi_j813_external *b, const struct asi_j813_owner *o)
+{
+    struct asi_j813_external_surface *f = find(b, b->current);
+    if (f != NULL && f->ready)
+        return &f->fb;
+    return o->surface_attached ? &o->surface : &b->inherited;
+}
+
+int asi_j813_external_set_brightness(struct asi_j813_external *b,
+    struct asi_j813_owner *o, uint32_t nits)
+{
+    struct asi_j813_swap_result result;
+    const struct asi_j813_scanout *fb;
+    int status;
+
+    if (b == NULL || o == NULL)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->closed || b->closing || !healthy(b))
+        return ASI_J813_SESSION_ERR_STATE;
+    if (nits == 0)
+        nits = 1;
+    if (nits > ASI_J813_PANEL_MAX_NITS)
+        nits = ASI_J813_PANEL_MAX_NITS;
+    o->last_brightness_nits = nits;
+    if (!o->panel_on) {
+        o->saved_nits = nits;
+        o->brightness_deferred++;
+        o->last_brightness_status = ASI_J813_SESSION_OK;
+        return ASI_J813_SESSION_OK;
+    }
+    status = settle_pending(b);
+    if (status != ASI_J813_SESSION_OK) {
+        o->brightness_failures++;
+        o->last_brightness_status = status;
+        return status;
+    }
+    fb = active_surface(b, o);
+    b->internal_op = 1;
+    b->internal_id = 0;
+    b->internal_done = 0;
+    status = asi_j813_session_present_scanout(b->session, fb, nits, &result);
+    if (status == ASI_J813_SESSION_OK && !b->internal_done) {
+        (void)asi_j813_session_wait_swap(b->session, &result,
+                                         ASI_J813_SWAP_COMPLETE_US);
+    }
+    if (status == ASI_J813_SESSION_OK && !b->internal_done && result.submitted) {
+        b->closed = 1;
+        status = ASI_J813_SESSION_ERR_BUSY;
+    }
+    b->internal_op = 0;
+    b->internal_id = 0;
+    b->internal_done = 0;
+    if (status == ASI_J813_SESSION_OK) {
+        o->saved_nits = nits;
+        o->brightness_sets++;
+        o->late_seen = b->session->late_submits_accepted;
+    } else {
+        o->brightness_failures++;
+    }
+    o->last_brightness_status = status;
+    return status;
+}
+
+int asi_j813_external_panel_power(struct asi_j813_external *b,
+    struct asi_j813_owner *o, struct asi_j813_gate *g, int on)
+{
+    struct asi_j813_session *s;
+    int status;
+
+    if (b == NULL || o == NULL || g == NULL)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (on)
+        o->d0_requests++;
+    else
+        o->d3_requests++;
+    if (!b->active || b->closed || b->closing || !healthy(b)) {
+        o->last_status = ASI_J813_SESSION_ERR_STATE;
+        return o->last_status;
+    }
+    s = b->session;
+    if ((on != 0) == (o->panel_on != 0) &&
+        o->late_seen == s->late_submits_accepted) {
+        o->redundant_requests++;
+        o->last_status = ASI_J813_SESSION_OK;
+        return ASI_J813_SESSION_OK;
+    }
+    status = settle_pending(b);
+    if (status != ASI_J813_SESSION_OK) {
+        o->last_status = status;
+        return status;
+    }
+    if (!on) {
+        uint32_t level = o->saved_nits;
+        if (o->brightness_sets == 0) {
+            if (s->client.nits_valid && s->client.reported_nits != 0)
+                level = s->client.reported_nits;
+            else if (s->mnits_reports != 0 && s->last_millinits / 1000u != 0)
+                level = s->last_millinits / 1000u;
+        }
+        if (level == 0)
+            level = ASI_J813_RESTORE_DEFAULT_NITS;
+        if (level > ASI_J813_PANEL_MAX_NITS)
+            level = ASI_J813_PANEL_MAX_NITS;
+
+        g->sleep.nits_before = s->client.nits_valid ? s->client.reported_nits : 0;
+        g->sleep.millinits_before = s->mnits_reports ? s->last_millinits : 0;
+        g->sleep.restore_nits = level;
+        g->sleep.hold_reports = g->sleep.hold_min_nits = 0;
+        g->sleep.hold_last_nits = 0;
+        g->sleep.hold_mnits_reports = g->sleep.hold_min_millinits = 0;
+        s->window = &o->off_window;
+        b->internal_op = 1;
+        b->internal_id = 0;
+        b->internal_done = 0;
+        status = asi_j813_session_blank(s, &g->sleep.blank);
+        if (status == ASI_J813_SESSION_OK && !b->internal_done) {
+            (void)asi_j813_session_wait_swap(s, &g->sleep.blank,
+                                             ASI_J813_SWAP_COMPLETE_US);
+        }
+        if (status == ASI_J813_SESSION_OK && !b->internal_done &&
+            g->sleep.blank.submitted) {
+            b->closed = 1;
+            status = ASI_J813_SESSION_ERR_BUSY;
+        }
+        b->internal_op = 0;
+        b->internal_id = 0;
+        b->internal_done = 0;
+        if (status != ASI_J813_SESSION_OK) {
+            s->window = &o->on_window;
+            o->blank_failures++;
+            o->last_status = status;
+            return status;
+        }
+        o->saved_nits = level;
+        o->panel_on = 0;
+        o->blanks++;
+    } else {
+        const struct asi_j813_scanout *fb = active_surface(b, o);
+        uint32_t level = o->saved_nits;
+        if (level == 0)
+            level = ASI_J813_RESTORE_DEFAULT_NITS;
+        if (level > ASI_J813_PANEL_MAX_NITS)
+            level = ASI_J813_PANEL_MAX_NITS;
+
+        g->sleep.after_reports = g->sleep.nits_after = 0;
+        g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
+        s->window = &o->on_window;
+        b->internal_op = 1;
+        b->internal_id = 0;
+        b->internal_done = 0;
+        status = asi_j813_session_present_scanout(s, fb, level, &g->sleep.restore);
+        if (status == ASI_J813_SESSION_OK && !b->internal_done) {
+            (void)asi_j813_session_wait_swap(s, &g->sleep.restore,
+                                             ASI_J813_SWAP_COMPLETE_US);
+        }
+        if (status == ASI_J813_SESSION_OK && !b->internal_done &&
+            g->sleep.restore.submitted) {
+            b->closed = 1;
+            status = ASI_J813_SESSION_ERR_BUSY;
+        }
+        b->internal_op = 0;
+        b->internal_id = 0;
+        b->internal_done = 0;
+        if (status != ASI_J813_SESSION_OK) {
+            s->window = &o->off_window;
+            o->restore_failures++;
+            o->last_status = status;
+            return status;
+        }
+        o->panel_on = 1;
+        o->restores++;
+    }
+    o->last_change_us = s->ops.now_us(s->opaque) - s->start_us;
+    o->last_status = ASI_J813_SESSION_OK;
+    o->late_seen = s->late_submits_accepted;
+    return ASI_J813_SESSION_OK;
+}
+
 int asi_j813_external_quiesce(struct asi_j813_external *b,
     struct asi_j813_session *s, struct asi_j813_owner *o)
 {
@@ -316,23 +544,28 @@ int asi_j813_external_quiesce(struct asi_j813_external *b,
         b->restore_physical = o->flip.enabled ? o->flip.physical[0]
                                               : o->surface_physical;
     }
-    if (b->closed || !healthy(b) || !o->panel_on)
+    if (b->closed || !healthy(b))
         return ASI_J813_SESSION_ERR_BUSY;
     if (b->restore_complete) return 0;
     if (b->pending || b->event_ready)
         return ASI_J813_SESSION_ERR_BUSY;
     if (!b->restore_issued) {
+        uint32_t level = o->saved_nits != 0 ? o->saved_nits
+                                            : ASI_J813_RESTORE_DEFAULT_NITS;
+        if (level > ASI_J813_PANEL_MAX_NITS)
+            level = ASI_J813_PANEL_MAX_NITS;
         b->restore_generation = b->generation;
         b->restore_issued = 1;
         /* Publish once before A408. Failure never authorizes a blind retry;
          * only the same exact completion may resolve this transaction. */
-        status = asi_j813_external_present(b, 0, o->saved_nits, &b->restore_id);
+        status = asi_j813_external_present(b, 0, level, &b->restore_id);
         if (status != 0) return ASI_J813_SESSION_ERR_BUSY;
     }
     if (b->pending || b->event_ready || b->restore_id == 0 ||
         b->last_id != b->restore_id || b->current != 0 ||
         b->generation != b->restore_generation + 1u)
         return ASI_J813_SESSION_ERR_BUSY;
+    o->panel_on = 1;
     b->restore_complete = 1;
     return 0;
 }

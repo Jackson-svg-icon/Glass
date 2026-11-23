@@ -23,6 +23,10 @@ struct asi_j813_external {
     uint64_t restore_generation, restore_physical;
     uint32_t restore_id;
     uint8_t closing, restore_issued, restore_complete;
+    /* Owner-initiated brightness/power swaps serialized against external A408s
+     * without disturbing external completion events or surface retirement. */
+    uint32_t internal_id;
+    uint8_t internal_op, internal_done;
 };
 void asi_j813_external_init(struct asi_j813_external *b);
 int asi_j813_external_acquire(struct asi_j813_external *b,
@@ -37,6 +41,14 @@ int asi_j813_external_retired(struct asi_j813_external *b, uint64_t token,
 int asi_j813_external_unmap(struct asi_j813_external *b, uint64_t token);
 int asi_j813_external_event(struct asi_j813_external *b,
     struct apple_display_present_completion *event);
+/* Apply brightness or child monitor power (D3 blank / D0 restore) while the
+ * external scanout lease is active. Settles any in-flight external swap first
+ * (leaving its completion in b->event) and runs a synchronous internal swap on
+ * the currently scanned surface without altering external retirement state. */
+int asi_j813_external_set_brightness(struct asi_j813_external *b,
+    struct asi_j813_owner *o, uint32_t nits);
+int asi_j813_external_panel_power(struct asi_j813_external *b,
+    struct asi_j813_owner *o, struct asi_j813_gate *g, int on);
 /* Owner lock held; success proves exact POST replacement, allowing the GPU
  * caller to unmap retired tokens. stop_ready separately requires zero tokens.
  * Neither function releases retained inherited firmware/DART backing. */

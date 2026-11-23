@@ -79,5 +79,6 @@ DXGKDDI_SYSTEM_DISPLAY_WRITE AppleDisplayLibrarySystemDisplayWrite;
 VOID AppleDisplayLibraryGetVSyncFrequency(
     const PVOID Context, UINT *Numerator, UINT *Denominator);
 BOOLEAN AppleDisplayLibraryHardwareCursorReady(_In_ const PVOID Context);
+BOOLEAN AppleDisplayLibraryIsPanelPowered(_In_ const PVOID Context);
 
 #endif /* ASI_APPLE_DISPLAY_LIBRARY_H */

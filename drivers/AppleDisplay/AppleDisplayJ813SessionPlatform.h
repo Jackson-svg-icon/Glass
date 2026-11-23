@@ -89,8 +89,15 @@ NTSTATUS AppleDisplayJ813ScanoutRetired(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
 NTSTATUS AppleDisplayJ813ScanoutUnmap(APPLE_DISPLAY_SCANOUT_HANDLE Handle);
 /* The internal panel's monitor power; callable at IRQL <= APC_LEVEL. */
 NTSTATUS AppleDisplayJ813OwnerSetPanelPower(_In_ BOOLEAN On);
+/* Live panel power state (TRUE when panel is unblanked / D0). */
+BOOLEAN AppleDisplayJ813OwnerPanelOn(VOID);
+/* Deliver any external completion event settled during power/brightness ops.
+ * PASSIVE_LEVEL, no AppleDisplay DcpRuntimeLock held. */
+VOID AppleDisplayJ813OwnerDeliverPending(VOID);
 /* Gate 7 ('D13H') only: Windows' brightness goes through the owner. */
 BOOLEAN AppleDisplayJ813OwnerBrightnessEnabled(VOID);
+/* Live saved/reported panel brightness in nits (0 if unavailable). */
+ULONG AppleDisplayJ813OwnerGetBrightness(VOID);
 /* Gate 7: show the POST framebuffer through the DCP (PASSIVE, unlocked). */
 NTSTATUS AppleDisplayJ813OwnerAttachSurface(_In_ PHYSICAL_ADDRESS Physical,
                                             _In_ ULONG Width,

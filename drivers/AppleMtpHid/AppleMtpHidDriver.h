@@ -6,6 +6,7 @@
 #include <wdf.h>
 #include <vhf.h>
 
+#include "AppleKeyboardFn.h"
 #include "AppleMtpBootstrap.h"
 #include "AppleMtpHid.h"
 #include "AppleMtpPrebootHandoff.h"
@@ -90,6 +91,7 @@ typedef struct _APPLE_MTP_ENDPOINT {
     UCHAR BootstrapPendingReportId;
     ULONGLONG BootstrapDeadline100ns;
     ULONG FirmwareLength;
+    APPLE_KBD_FN_STATE KeyboardFn;
     APPLE_TRACKPAD_PRECISION_STATE Precision;
     ULONG PrecisionReportsTranslated;
     BOOLEAN PrecisionDimensionsPending;
@@ -109,6 +111,11 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     WDFDEVICE Device;
     WDFINTERRUPT Interrupt;
     WDFWORKITEM EndpointWorkItem;
+    WDFWORKITEM KblWorkItem;
+    WDFIOTARGET KblTarget;
+    volatile LONG KblPendingDelta;
+    LONG KblRepeatDir;
+    ULONGLONG KblRepeatStart100ns;
     WDFTIMER PrecisionDimensionsTimer;
     WDFTIMER OperationTimer;
     APPLE_MTP_MMIO Irq;
@@ -137,6 +144,7 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     USHORT TapMaxTime100us;
     USHORT TapMaxDistanceRaw;
     ULONG OperationTimeoutMs;
+    ULONG FnMode;
     WCHAR FirmwarePath[APPLE_MTP_HID_FIRMWARE_PATH_CHARS];
 } APPLE_MTP_DEVICE_CONTEXT, *PAPPLE_MTP_DEVICE_CONTEXT;
 
@@ -160,6 +168,7 @@ EVT_WDF_TIMER AppleMtpEvtOperationTimeout;
 EVT_WDF_INTERRUPT_ISR AppleMtpEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleMtpEvtInterruptDpc;
 EVT_WDF_WORKITEM AppleMtpEvtEndpointWorkItem;
+EVT_WDF_WORKITEM AppleMtpEvtKblWorkItem;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfGetFeature;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfSetFeature;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfWriteReport;

@@ -14,6 +14,7 @@ build_and_run() {
     "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         "$@" \
         "$root/AppleDockChannel.c" \
+        "$root/AppleKeyboardFn.c" \
         "$root/AppleMtpStream.c" \
         "$root/AppleMtpProtocol.c" \
         "$root/AppleMtpBootstrap.c" \

@@ -4450,7 +4450,7 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
              * with PanelPowered false must not promote deferred ownership. */
             transitionEndStatus = AgxwEndDisplayPowerWakeTransition(
                 adapter,
-                adapter->Display.DcpPlatform.Rtkit.PanelPowered != FALSE);
+                AppleDisplayLibraryIsPanelPowered(&adapter->Display));
             if (!NT_SUCCESS(transitionEndStatus)) {
                 return transitionEndStatus;
             }

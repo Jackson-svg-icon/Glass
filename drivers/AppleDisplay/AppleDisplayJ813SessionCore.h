@@ -78,6 +78,7 @@ enum asi_j813_session_status {
     /* Range build, rulings E and F: the owner stopped. */
     ASI_J813_SESSION_ERR_DART_TIMEOUT = -354, /* an invalidate timed out */
     ASI_J813_SESSION_ERR_DART_MOVED = -355,   /* the DART record left baseline */
+    ASI_J813_SESSION_ERR_OCCLUDED = -356,     /* panel powered off (child D3) */
 };
 
 /* Gate 5d swaps (failure model items 17, 22). */
