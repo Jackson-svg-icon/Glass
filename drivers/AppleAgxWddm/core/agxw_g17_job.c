@@ -276,9 +276,25 @@ static uint64_t get64(const uint8_t *p, size_t o)
 }
 static int all_zero(const uint8_t *p, size_t n)
 {
-    for (size_t i = 0; i < n; i++)
+    size_t i = 0u;
+    while (i < n && (((uintptr_t)(p + i)) & 7u) != 0u)
+    {
         if (get8(p, i) != 0u)
             return 0;
+        i++;
+    }
+    while (i + 8u <= n)
+    {
+        if (get64(p, i) != 0u)
+            return 0;
+        i += 8u;
+    }
+    while (i < n)
+    {
+        if (get8(p, i) != 0u)
+            return 0;
+        i++;
+    }
     return 1;
 }
 
@@ -1030,7 +1046,7 @@ static int encode_descriptors(struct agxw_g17_job *j, uint8_t *out)
     fragment_usc.required_bytes = j->usc_required[1];
     fragment_usc.statistics = ta_usc.statistics + 0x40u;
     if ((status = agxw_g17_apply_usc_submission_state(ta, FRAGMENT, fragment,
-                                                      (size_t)(JOB_BYTES - FRAGMENT), &ta_usc,
+                                                      (size_t)(SCHEDULER - FRAGMENT), &ta_usc,
                                                       &fragment_usc)) != 0)
         return fail(j, AGXW_G17_JOB_ERR_ENCODE, 0x05c00000u | (uint32_t)status);
     /* This first submission owns stamp 1 in each queue and event timestamp 0x100. */
@@ -2170,25 +2186,30 @@ static int prepare_target(struct agxw_g17_job *j)
     if (j->retired_target_count > AGXW_G17_JOB_RETIRED_TARGETS ||
         growth > AGXW_G17_JOB_RETIRED_TARGETS - j->retired_target_count)
         return AGXW_G17_JOB_ERR_TRANSLATE;
-    /* Validate all current/retained leaves, permissions and guard pages before
-     * changing backing. KMD also validates its census before and after this. */
-    if ((status = validate_user_objects(j)) != 0)
-        goto failed;
-    for (unsigned i = 0; i < 2u; i++)
-        if (sizes[i] > objects[i]->bytes)
-        {
-            j->retired_targets[j->retired_target_count++] = *objects[i];
-            /* user_object writes directly to job-owned storage: even a partial
-             * allocation/map failure remains retained on this faulted owner. */
-            if ((status = user_object(j, &j->compact_next, COMPACT_END, sizes[i], 2u,
-                                      AGXW_G17_JOB_MEM_TARGET, objects[i])) != 0)
-                goto failed;
-        }
+    if (growth != 0u)
+    {
+        /* Validate all current/retained leaves, permissions and guard pages before
+         * changing backing. KMD also validates its census before and after this. */
+        if ((status = validate_user_objects(j)) != 0)
+            goto failed;
+        for (unsigned i = 0; i < 2u; i++)
+            if (sizes[i] > objects[i]->bytes)
+            {
+                j->retired_targets[j->retired_target_count++] = *objects[i];
+                /* user_object writes directly to job-owned storage: even a partial
+                 * allocation/map failure remains retained on this faulted owner. */
+                if ((status = user_object(j, &j->compact_next, COMPACT_END, sizes[i], 2u,
+                                          AGXW_G17_JOB_MEM_TARGET, objects[i])) != 0)
+                    goto failed;
+            }
+    }
     for (unsigned i = 0; i < 6u; i++)
-        memset(objects[i]->memory.cpu, 0, (size_t)objects[i]->bytes);
+        memset(objects[i]->memory.cpu, 0,
+               (size_t)(sizes[i] < objects[i]->bytes ? sizes[i] : objects[i]->bytes));
     j->parameters = j->next_parameters;
     j->heapmeta_offset = layout.heapmeta_offset;
-    if ((status = encode_deflake(j)) != 0 || (status = validate_user_objects(j)) != 0 ||
+    if ((status = encode_deflake(j)) != 0 ||
+        (growth != 0u && (status = validate_user_objects(j)) != 0) ||
         (status = apply_owned_state(j)) != 0)
         goto failed;
     record_placements(j);
@@ -2204,7 +2225,6 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     struct agxw_g17_job_generation *g;
     uint32_t generation;
     uint16_t head;
-    uint8_t *graph;
     int status;
 
     if (j == NULL)
@@ -2281,7 +2301,6 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     g = begin_generation(j, generation);
     j->succeeded = 0;
     enter(j, AGXW_G17_JOB_STAGE_PUBLISH);
-    graph = j->graph.cpu;
     if (command != NULL)
     {
         j->parameters = j->next_parameters;
@@ -2292,10 +2311,11 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         /* The driver objects' addresses, as build() applied them to generation 1. */
         if ((status = apply_owned_state(j)) != 0)
             goto failed;
-        memset(graph, 0, SCHEDULER);
-        if ((status = encode_descriptors(j, graph)) != 0)
+        /* Encode directly into cached L1 descriptor_template so rebuild_frame()
+         * streams to write-combined j->graph.cpu once without a 32 KiB WC readback. */
+        memset(j->descriptor_template, 0, SCHEDULER);
+        if ((status = encode_descriptors(j, j->descriptor_template)) != 0)
             goto failed;
-        memcpy(j->descriptor_template, graph, SCHEDULER);
     }
     g->tib_blocks = (uint32_t)j->parameters.tib_blocks;
     rebuild_frame(j, generation);

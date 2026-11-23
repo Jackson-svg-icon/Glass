@@ -161,7 +161,9 @@ STAGE1_MUTANTS = [
        "        {\n            const uint64_t kept = j->parameters.tib_blocks;\n"
        "            j->parameters = j->next_parameters;\n            j->parameters.tib_blocks = kept;\n        }\n")]),
     ("template_not_refreshed",
-     [("        memcpy(j->descriptor_template, graph, SCHEDULER);\n    }\n    g->tib_blocks",
+     [("        memset(j->descriptor_template, 0, SCHEDULER);\n"
+       "        if ((status = encode_descriptors(j, j->descriptor_template)) != 0)\n"
+       "            goto failed;\n    }\n    g->tib_blocks",
        "    }\n    g->tib_blocks")]),
     # The generation record keeps the tib from before the command was applied.
     ("generation_record_tib_stale",

@@ -32,9 +32,9 @@
  * - When Pillar 1 hardware GPU completion IRQ (AIC 1126/1130) is active, the
  *   ISR->DPC->worker wakes completion directly; the timer relaxes to a 25 ms
  *   dead-man watchdog except during phases that emit no firmware IRQ (TA split
- *   wait or one-time compute queue install), which use 500 us.
- * - On legacy no-IRQ firmware (0 interrupts), use 500 us busy / 16 ms idle. */
-#define AGXW_G17_HARDWARE_POLL_BUSY_100NS (AGXW_100NS_PER_MS / 2ll)
+ *   wait or one-time compute queue install), which use 150 us via ExTimer.
+ * - On legacy no-IRQ firmware (0 interrupts), use 150 us busy / 16 ms idle. */
+#define AGXW_G17_HARDWARE_POLL_BUSY_100NS (1500ll)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (25ll * AGXW_100NS_PER_MS)
 /* Stage B 3d: the bound is AGXW_KMD_COMPLETION_QUIESCE_MS (50 s), measured. */

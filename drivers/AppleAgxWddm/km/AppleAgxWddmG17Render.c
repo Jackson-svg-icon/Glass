@@ -129,6 +129,7 @@ typedef struct _AGXW_G17R_VM {
     BOOLEAN ObjectsVerified; /* All driver objects + guards verified intact since last UAT change */
     uint32_t VerifiedObjectCount;
     LONGLONG InflightSubmitQpc;
+    LONGLONG InflightFragQpc;
     ULONG HandOffFrom; /* the retained record it came from, reused at destroy */
     /* A12: this device's ordinal among those that bound the boot's job (1 =
      * the one that opened it) and the job's generation when it bound; 0 / 0
@@ -346,6 +347,12 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG64 SubmitRetireCount;
     volatile LONG64 SubmitRetireTotalUs;
     volatile LONG SubmitRetireMaxUs;
+    volatile LONG64 PrepCount;
+    volatile LONG64 PrepTotalUs;
+    volatile LONG64 TaCount;
+    volatile LONG64 TaTotalUs;
+    volatile LONG64 FragCount;
+    volatile LONG64 FragTotalUs;
 } AGXW_G17R_STATE;
 #define AGXW_G17R_TIB_NONE 0xffffu
 
@@ -998,20 +1005,28 @@ static VOID AgxwG17rWriteBoot2Counts(AGXW_G17R_STATE *St, HANDLE Key)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[18] = {
+    static const PCWSTR names[23] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
         L"AgxwG17PollFires",       L"AgxwG17PollArms",        L"AgxwG17TaInlineHits",
         L"AgxwG17TaInlineMisses",  L"AgxwG17HandoffFastHits", L"AgxwG17ObjCheckSkip",
-        L"AgxwG17ObjCheckFull",    L"AgxwG17SubmitAvgUs",     L"AgxwG17SubmitMaxUs"};
+        L"AgxwG17ObjCheckFull",    L"AgxwG17SubmitAvgUs",     L"AgxwG17SubmitMaxUs",
+        L"AgxwG17PrepAvgUs",       L"AgxwG17TaAvgUs",         L"AgxwG17FragAvgUs",
+        L"AgxwG17PerfState",       L"AgxwG17PerfUpdates"};
     UNICODE_STRING name;
-    ULONG values[18];
-    LONG64 cnt, totalUs;
+    ULONG values[23];
+    LONG64 cnt, totalUs, prepCnt, prepUs, taCnt, taUs, fragCnt, fragUs;
     ULONG i;
 
     cnt = InterlockedCompareExchange64(&St->SubmitRetireCount, 0, 0);
     totalUs = InterlockedCompareExchange64(&St->SubmitRetireTotalUs, 0, 0);
+    prepCnt = InterlockedCompareExchange64(&St->PrepCount, 0, 0);
+    prepUs = InterlockedCompareExchange64(&St->PrepTotalUs, 0, 0);
+    taCnt = InterlockedCompareExchange64(&St->TaCount, 0, 0);
+    taUs = InterlockedCompareExchange64(&St->TaTotalUs, 0, 0);
+    fragCnt = InterlockedCompareExchange64(&St->FragCount, 0, 0);
+    fragUs = InterlockedCompareExchange64(&St->FragTotalUs, 0, 0);
     values[0] = Adapter->J813InterruptCount;
     values[1] = (ULONG)InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
     values[2] = (ULONG)InterlockedCompareExchange(&Adapter->IsrEntries, 0, 0);
@@ -1030,6 +1045,11 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[15] = (ULONG)InterlockedCompareExchange(&St->ObjectsCheckFull, 0, 0);
     values[16] = cnt > 0 ? (ULONG)(totalUs / cnt) : 0u;
     values[17] = (ULONG)InterlockedCompareExchange(&St->SubmitRetireMaxUs, 0, 0);
+    values[18] = prepCnt > 0 ? (ULONG)(prepUs / prepCnt) : 0u;
+    values[19] = taCnt > 0 ? (ULONG)(taUs / taCnt) : 0u;
+    values[20] = fragCnt > 0 ? (ULONG)(fragUs / fragCnt) : 0u;
+    values[21] = St->Boot != NULL ? St->Boot->perf.last_state : 0u;
+    values[22] = St->Boot != NULL ? St->Boot->perf.updates : 0u;
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -2748,6 +2768,8 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
 {
     ULONG where = AGXW_G17R_WHERE(Slot, Vm->Context, 0);
     const BOOLEAN compute = Header != NULL && Header->cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE;
+    LARGE_INTEGER prepFreq = {0};
+    LARGE_INTEGER prepStart = {0};
     int result;
 
     *Lost = FALSE;
@@ -2812,22 +2834,32 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                 St->SharedObjectCount = Vm->ObjectCount;
         }
     }
+    prepStart = KeQueryPerformanceCounter(&prepFreq);
     result = compute ? agxw_g17_job_submit_compute(Vm->Job, Payload, Bytes, Fence)
                      : agxw_g17_job_submit(Vm->Job, Payload, Bytes, Fence, NULL);
 completed:
     if (result == 0)
     {
+        LARGE_INTEGER doorbellQpc = KeQueryPerformanceCounter(NULL);
+        if (prepFreq.QuadPart > 0 && doorbellQpc.QuadPart > prepStart.QuadPart)
+        {
+            LONG64 prepUs = ((doorbellQpc.QuadPart - prepStart.QuadPart) * 1000000ll) / prepFreq.QuadPart;
+            (VOID)InterlockedIncrement64(&St->PrepCount);
+            (VOID)InterlockedExchangeAdd64(&St->PrepTotalUs, prepUs);
+        }
         AgxwPrimaryWritesPublishedLocked(PrimaryWrites);
         Vm->PrimaryWrites = PrimaryWrites;
         Vm->Inflight = TRUE;
         Vm->InflightFence = Fence;
-        Vm->InflightSubmitQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        Vm->InflightSubmitQpc = doorbellQpc.QuadPart;
+        Vm->InflightFragQpc =
+            (!compute && Vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA) ? 0 : doorbellQpc.QuadPart;
         if (St->SharedContext != 0u)
             St->InflightSlot = Slot;
         /* Inline fast TA->Fragment handoff: M5 TA typically retires in ~20-80 us.
          * Polling briefly here advances PHASE_TA -> PHASE_DRAW immediately
-         * (ringing Fragment doorbell) without arming the 500 us (~1-2 ms
-         * quantized) Windows timer; Fragment then retires via AIC 1126 IRQ. */
+         * (ringing Fragment doorbell) without arming the timer; Fragment then
+         * retires via AIC 1126 IRQ. */
         if (!compute && Vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
         {
             for (ULONG taStep = 0u; taStep < 40u; taStep++)
@@ -2841,6 +2873,8 @@ completed:
                 {
                     Vm->PrimaryWrites = NULL;
                     Vm->Inflight = FALSE;
+                    Vm->InflightSubmitQpc = 0;
+                    Vm->InflightFragQpc = 0;
                     if (St->InflightSlot == Slot)
                         St->InflightSlot = 0u;
                     Vm->JobBroken = TRUE;
@@ -2854,6 +2888,15 @@ completed:
                 }
                 if (Vm->Job->inflight_phase != AGXW_G17_JOB_PHASE_TA)
                 {
+                    LARGE_INTEGER taDoneQpc = KeQueryPerformanceCounter(NULL);
+                    if (prepFreq.QuadPart > 0 && taDoneQpc.QuadPart > doorbellQpc.QuadPart)
+                    {
+                        LONG64 taUs = ((taDoneQpc.QuadPart - doorbellQpc.QuadPart) * 1000000ll) /
+                                      prepFreq.QuadPart;
+                        (VOID)InterlockedIncrement64(&St->TaCount);
+                        (VOID)InterlockedExchangeAdd64(&St->TaTotalUs, taUs);
+                    }
+                    Vm->InflightFragQpc = taDoneQpc.QuadPart;
                     (VOID)InterlockedIncrement(&St->TaInlineHits);
                     break;
                 }
@@ -3665,7 +3708,24 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
 
     if (!vm->Inflight || vm->Job == NULL)
         return 0;
-    result = agxw_g17_job_service(vm->Job, &tag);
+    {
+        const BOOLEAN wasTa = (vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA);
+        result = agxw_g17_job_service(vm->Job, &tag);
+        if (wasTa && result >= 0 && vm->Job->inflight_phase != AGXW_G17_JOB_PHASE_TA &&
+            vm->InflightSubmitQpc != 0 && vm->InflightFragQpc == 0)
+        {
+            LARGE_INTEGER taFreq = {0};
+            LARGE_INTEGER taQpc = KeQueryPerformanceCounter(&taFreq);
+            if (taFreq.QuadPart > 0 && taQpc.QuadPart > vm->InflightSubmitQpc)
+            {
+                LONG64 taUs = ((taQpc.QuadPart - vm->InflightSubmitQpc) * 1000000ll) /
+                              taFreq.QuadPart;
+                (VOID)InterlockedIncrement64(&St->TaCount);
+                (VOID)InterlockedExchangeAdd64(&St->TaTotalUs, taUs);
+            }
+            vm->InflightFragQpc = taQpc.QuadPart;
+        }
+    }
     agxw_g17_stall_serviced(&St->Stall, Slot, vm->InflightFence, result);
     if (result == AGXW_G17_JOB_SERVICE_PENDING)
     {
@@ -3681,6 +3741,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
     if (result < 0)
     {
         vm->Inflight = FALSE;
+        vm->InflightSubmitQpc = 0;
+        vm->InflightFragQpc = 0;
         if (St->InflightSlot == Slot)
             St->InflightSlot = 0u;
         vm->JobBroken = TRUE;
@@ -3712,8 +3774,15 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
             if (deltaUs > (LONG64)curMax)
                 (VOID)InterlockedExchange(&St->SubmitRetireMaxUs,
                                           deltaUs > (LONG64)MAXLONG ? MAXLONG : (LONG)deltaUs);
+            if (vm->InflightFragQpc != 0 && nowQpc.QuadPart > vm->InflightFragQpc)
+            {
+                LONG64 fragUs = ((nowQpc.QuadPart - vm->InflightFragQpc) * 1000000ll) / freq.QuadPart;
+                (VOID)InterlockedIncrement64(&St->FragCount);
+                (VOID)InterlockedExchangeAdd64(&St->FragTotalUs, fragUs);
+            }
         }
         vm->InflightSubmitQpc = 0;
+        vm->InflightFragQpc = 0;
     }
     vm->Inflight = FALSE;
     if (St->InflightSlot == Slot)
