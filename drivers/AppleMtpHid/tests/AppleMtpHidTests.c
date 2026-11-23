@@ -3,6 +3,7 @@
 #include "../AppleDockChannel.h"
 #include "../AppleMtpBootstrap.h"
 #include "../AppleMtpHid.h"
+#include "../AppleMtpPrebootHandoff.h"
 #include "../AppleMtpProtocol.h"
 #include "../AppleMtpStream.h"
 
@@ -1039,6 +1040,35 @@ TestCapturedEnableInterfaceAck(void)
     assert(message.Payload[0] == APPLE_MTP_COMMAND_ENABLE_INTERFACE);
 }
 
+static void
+TestPrebootHandoffValidation(void)
+{
+    APPLE_MTP_PREBOOT_HANDOFF handoff;
+
+    memset(&handoff, 0, sizeof(handoff));
+    assert(!AppleMtpPrebootHandoffValidate(&handoff));
+
+    handoff.Magic = APPLE_MTP_PREBOOT_HANDOFF_MAGIC;
+    handoff.Version = APPLE_MTP_PREBOOT_HANDOFF_VERSION;
+    handoff.Flags = APPLE_MTP_PREBOOT_FLAG_STM_READY |
+                    APPLE_MTP_PREBOOT_FLAG_KB_READY |
+                    APPLE_MTP_PREBOOT_FLAG_MT_READY;
+    handoff.InitStreamLen = 12U;
+    handoff.TxSeq[0] = 7U;
+    handoff.TxSeq[1] = 2U;
+    memcpy(handoff.InitStream, "AURORA-INIT!", 12U);
+    handoff.Crc32 = AppleMtpPrebootHandoffComputeCrc32(&handoff);
+    assert(AppleMtpPrebootHandoffValidate(&handoff));
+
+    handoff.InitStream[4] ^= 0x55U;
+    assert(!AppleMtpPrebootHandoffValidate(&handoff));
+    handoff.InitStream[4] ^= 0x55U;
+    assert(AppleMtpPrebootHandoffValidate(&handoff));
+
+    handoff.InitStreamLen = APPLE_MTP_PREBOOT_HANDOFF_MAX_INIT + 1U;
+    assert(!AppleMtpPrebootHandoffValidate(&handoff));
+}
+
 int
 main(void)
 {
@@ -1054,6 +1084,7 @@ main(void)
     TestActuatorBootstrapAndExtraction();
     TestMalformedSubmessages();
     TestCapturedEnableInterfaceAck();
+    TestPrebootHandoffValidation();
     puts("AppleMtpHid host tests passed");
     return 0;
 }

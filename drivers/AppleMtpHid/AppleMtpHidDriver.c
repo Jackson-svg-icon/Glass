@@ -1756,6 +1756,9 @@ AppleMtpEvtEndpointWorkItem(
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     ULONG index;
 
+    if (InterlockedCompareExchange(&context->PrebootReplaying, 0, 0) != 0)
+        return;
+
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
         PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
 
@@ -2091,6 +2094,87 @@ AppleMtpEvtReleaseHardware(
     return STATUS_SUCCESS;
 }
 
+static void
+AppleMtpApplyPrebootHandoff(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    APPLE_MTP_PREBOOT_HANDOFF *handoff;
+    PUCHAR stagingHandoff;
+    KIRQL oldIrql;
+    ULONG index;
+
+    if (Context->FirmwareStaging.Base == NULL ||
+        Context->FirmwareStaging.Length <
+            APPLE_MTP_PREBOOT_HANDOFF_OFFSET +
+                sizeof(APPLE_MTP_PREBOOT_HANDOFF)) {
+        return;
+    }
+
+    handoff = (APPLE_MTP_PREBOOT_HANDOFF *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*handoff), APPLE_MTP_HID_POOL_TAG);
+    if (handoff == NULL)
+        return;
+
+    stagingHandoff = Context->FirmwareStaging.Base +
+        APPLE_MTP_PREBOOT_HANDOFF_OFFSET;
+    READ_REGISTER_BUFFER_UCHAR(
+        (volatile UCHAR *)stagingHandoff, (PUCHAR)handoff,
+        (ULONG)sizeof(*handoff));
+
+    if (!AppleMtpPrebootHandoffValidate(handoff)) {
+        ExFreePoolWithTag(handoff, APPLE_MTP_HID_POOL_TAG);
+        return;
+    }
+
+    /* Consume once so a warm driver restart never replays stale preboot data. */
+    WRITE_REGISTER_ULONG((volatile ULONG *)stagingHandoff, 0U);
+    KeMemoryBarrier();
+
+    InterlockedExchange(&Context->PrebootReplaying, 1);
+    WdfWorkItemFlush(Context->EndpointWorkItem);
+
+    KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
+    RtlCopyMemory(Context->TxSequence, handoff->TxSeq,
+                  sizeof(Context->TxSequence));
+    KeReleaseSpinLock(&Context->TransportLock, oldIrql);
+
+    AppleMtpStreamReset(&Context->Stream);
+    for (index = 0U; index < handoff->InitStreamLen; index++)
+        AppleMtpPushRxByte(Context, handoff->InitStream[index]);
+    AppleMtpStreamReset(&Context->Stream);
+
+    for (index = 0U; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        PAPPLE_MTP_ENDPOINT endpoint = &Context->Endpoints[index];
+        BOOLEAN ready = FALSE;
+
+        if (!endpoint->Present || !endpoint->DescriptorComplete)
+            continue;
+        if (endpoint->Kind == AppleMtpHidControl &&
+            (handoff->Flags & APPLE_MTP_PREBOOT_FLAG_STM_READY) != 0U) {
+            ready = TRUE;
+            InterlockedExchange(&Context->StmReady, 1);
+        } else if (endpoint->Kind == AppleMtpHidKeyboard &&
+                   (handoff->Flags & APPLE_MTP_PREBOOT_FLAG_KB_READY) != 0U) {
+            ready = TRUE;
+        } else if (endpoint->Kind == AppleMtpHidMultiTouch &&
+                   (handoff->Flags & APPLE_MTP_PREBOOT_FLAG_MT_READY) != 0U) {
+            ready = TRUE;
+        }
+        if (ready) {
+            endpoint->Ready = TRUE;
+            endpoint->Bootstrap.ReadyObserved = 1;
+            endpoint->Bootstrap.State = AppleMtpBootstrapReady;
+        }
+    }
+
+    InterlockedExchange(&Context->PrebootReplaying, 0);
+    MTP_LOG(DPFLTR_INFO_LEVEL,
+            "applied UEFI preboot handoff flags=0x%lx initBytes=%lu\n",
+            handoff->Flags, handoff->InitStreamLen);
+    ExFreePoolWithTag(handoff, APPLE_MTP_HID_POOL_TAG);
+}
+
 NTSTATUS
 AppleMtpEvtD0Entry(
     WDFDEVICE Device,
@@ -2127,6 +2211,7 @@ AppleMtpEvtD0Entry(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, txBit | rxBit);
     AppleMtpWriteRegister(
         &context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
+    AppleMtpApplyPrebootHandoff(context);
     InterlockedExchange(&context->Active, 1);
     AppleMtpDrainRx(context);
     AppleMtpWriteRegister(

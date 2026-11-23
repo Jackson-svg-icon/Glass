@@ -8,6 +8,7 @@
 
 #include "AppleMtpBootstrap.h"
 #include "AppleMtpHid.h"
+#include "AppleMtpPrebootHandoff.h"
 #include "AppleMtpStream.h"
 #include "../AppleSpiHid/AppleTrackpadPrecision.h"
 
@@ -124,6 +125,7 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     UCHAR TxPacket[APPLE_MTP_STREAM_MAX_PACKET_SIZE];
     volatile LONG Active;
     volatile LONG StmReady;
+    volatile LONG PrebootReplaying;
     ULONG InterruptCount;
     ULONG PacketCount;
     ULONG FramingErrors;
