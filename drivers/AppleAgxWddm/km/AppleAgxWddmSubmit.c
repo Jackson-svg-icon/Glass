@@ -9448,7 +9448,7 @@ unlock:
     }
 out:
     if (AgxwUsesG17Backend(adapter))
-        AgxwG17RenderFlushJournal(adapter);
+        AgxwG17RenderFlushJournalDeferred(adapter);
     if (perf_scope.active != 0u &&
         perf_scope.active_phase != AGXW_SUBMIT_PERF_PHASE_CLEANUP) {
         (void)AgxwSubmitPerfTransition(

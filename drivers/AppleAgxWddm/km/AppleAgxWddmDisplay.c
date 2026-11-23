@@ -2289,7 +2289,11 @@ static VOID AgxwDisplayTriggerHardwareVsync(_Inout_ PAGXW_ADAPTER Adapter)
                 (VOID)InterlockedExchange64(
                     &Adapter->DisplayVsyncWorkerQueueQpc,
                     KeQueryPerformanceCounter(NULL).QuadPart);
-                ExQueueWorkItem(&Adapter->DisplayVsyncWorkItem, CriticalWorkQueue);
+                if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                    AgxwDisplayVsyncWorker(Adapter);
+                } else {
+                    ExQueueWorkItem(&Adapter->DisplayVsyncWorkItem, CriticalWorkQueue);
+                }
             } else {
                 ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
             }

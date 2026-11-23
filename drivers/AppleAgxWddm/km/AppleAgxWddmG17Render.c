@@ -1261,6 +1261,29 @@ VOID AgxwG17RenderFlushJournal(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&st->FlushOwner, 0);
 }
 
+_Use_decl_annotations_
+VOID AgxwG17RenderFlushJournalDeferred(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (InterlockedCompareExchange(&st->JournalUrgent, 0, 0) != 0 ||
+        InterlockedCompareExchange(&st->PersistPending, 0, 0) != 0 ||
+        InterlockedCompareExchange(&st->RefusalRecordPending, 0, 0) != 0)
+    {
+        AgxwG17RenderFlushJournal(Adapter);
+    }
+    else if (InterlockedCompareExchange(&st->JournalDirty, 0, 0) != 0 &&
+             KeQueryInterruptTime() -
+                 (ULONGLONG)InterlockedCompareExchange64(&st->JournalLastWrite, 0, 0) >=
+                 10000000u)
+    {
+        if (InterlockedCompareExchange(&st->JournalWorkQueued, 1, 0) == 0)
+            ExQueueWorkItem(&st->JournalWork, DelayedWorkQueue);
+    }
+}
+
 static VOID AgxwG17rNoteNotify(AGXW_G17R_STATE *St, NTSTATUS Sync, BOOLEAN DpcCalled,
                                BOOLEAN Dpc, BOOLEAN Fault)
 {
@@ -4352,23 +4375,8 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
     if (AgxwG17RenderNeedsFastPoll(Adapter))
         (VOID)AgxwCompletionArmPoll(Adapter);
     /* Urgent fault/refusal/job-trace persists run immediately; routine dirty
-     * telemetry is offloaded to DelayedWorkQueue at the 1 s rate limit so
-     * HardwareCompletionPollWorkItem (CriticalWorkQueue) never stalls in the
-     * registry during normal rendering. */
-    if (InterlockedCompareExchange(&st->JournalUrgent, 0, 0) != 0 ||
-        InterlockedCompareExchange(&st->PersistPending, 0, 0) != 0 ||
-        InterlockedCompareExchange(&st->RefusalRecordPending, 0, 0) != 0)
-    {
-        AgxwG17RenderFlushJournal(Adapter);
-    }
-    else if (InterlockedCompareExchange(&st->JournalDirty, 0, 0) != 0 &&
-             KeQueryInterruptTime() -
-                 (ULONGLONG)InterlockedCompareExchange64(&st->JournalLastWrite, 0, 0) >=
-                 10000000u)
-    {
-        if (InterlockedCompareExchange(&st->JournalWorkQueued, 1, 0) == 0)
-            ExQueueWorkItem(&st->JournalWork, DelayedWorkQueue);
-    }
+     * telemetry is offloaded to DelayedWorkQueue at the 1 s rate limit. */
+    AgxwG17RenderFlushJournalDeferred(Adapter);
 }
 
 /* ---- TDR ------------------------------------------------------------------------------ */

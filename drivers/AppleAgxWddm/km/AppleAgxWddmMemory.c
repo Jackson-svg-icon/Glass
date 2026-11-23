@@ -11325,6 +11325,8 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     for (uint32_t i = 0; i < count; i++)
         capacity += ((ranges[i].gpu_va + ranges[i].length - 1u) >> 14) -
                     (ranges[i].gpu_va >> 14) + 1u;
+    if (capacity == 0u)
+        return STATUS_SUCCESS;
     if (capacity > AGXW_MAX_PRIMARY_REFERENCE_PAGES) {
         AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
                              STATUS_INVALID_PARAMETER, (3u << 24) | ((count & 0xffffu) << 8) | (VmId & 0xffu),

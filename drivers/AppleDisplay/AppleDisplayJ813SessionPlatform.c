@@ -1054,7 +1054,7 @@ NTSTATUS AppleDisplayJ813SessionGateRun(
 #define J813S_SERVICE_PERIOD_US UINT64_C(2000)  /* 2 ms idle (item 33) */
 #define J813S_SERVICE_ACTIVE_APPROACH_US UINT64_C(1000)
 #define J813S_SERVICE_ACTIVE_WINDOW_US UINT64_C(250)
-#define J813S_VBLANK_WINDOW_START_US UINT64_C(13000)
+#define J813S_VBLANK_WINDOW_START_US UINT64_C(12500)
 #define J813S_SERVICE_PERIOD_100NS (-20000LL)   /* 2 ms fallback (item 33) */
 #define J813S_RECORD_PERIOD_US UINT64_C(10000000)
 
@@ -1148,7 +1148,7 @@ static VOID J813sServiceThread(PVOID Context)
         uint64_t TargetUs = J813S_SERVICE_PERIOD_US;
         NTSTATUS Wait;
         uint32_t Handled = 0;
-        uint32_t FrameDoneBefore, NitsBefore;
+        uint32_t FrameDoneBefore;
         uint64_t Now;
         SIZE_T Size = 0;
         BOOLEAN Write, Dirty, QueuedAsync = FALSE;
@@ -1214,13 +1214,14 @@ static VOID J813sServiceThread(PVOID Context)
         }
         Run->LastServiceUs = Now;
         FrameDoneBefore = Run->Session->frame_done_count;
-        NitsBefore = Run->Session->client.nits_reports;
         Run->Gate->service_status =
             asi_j813_session_service(Run->Session, 64, &Handled);
         Run->Gate->service_rounds++;
         Run->Gate->service_messages += Handled;
-        if (Run->Session->frame_done_count != FrameDoneBefore ||
-            Run->Session->client.nits_reports != NitsBefore)
+        /* Track real hardware D590 VBlank phase only; D300 nits reports arrive
+         * ~3 ms after D590 and would shift the tight VBlank approach window
+         * past the next D590 deadline. */
+        if (Run->Session->frame_done_count != FrameDoneBefore)
             Run->LastVBlankUs = Woke;
         (VOID)InterlockedExchange(
             &Run->PendingSwap,
