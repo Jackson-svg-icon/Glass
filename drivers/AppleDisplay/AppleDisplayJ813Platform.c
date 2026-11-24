@@ -191,9 +191,36 @@ static ULONG J813ConsumeArm(_In_ PDEVICE_OBJECT PhysicalDeviceObject,
         for (Index = 0; Index < AcceptCount; Index++)
             Accepted = Accepted || Value == Accept[Index];
         if (Accepted) {
-            Status = ZwDeleteValueKey(Parameters, &ValueName);
-            if (NT_SUCCESS(Status) && NT_SUCCESS(ZwFlushKey(Parameters))) {
+            BOOLEAN Persist = FALSE;
+            UNICODE_STRING SessionArmName;
+
+            RtlInitUnicodeString(&SessionArmName, L"J813DcpSessionArm");
+            if (RtlEqualUnicodeString(&ValueName, &SessionArmName, TRUE)) {
+                UCHAR PBuffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) +
+                              sizeof(ULONG)];
+                PKEY_VALUE_PARTIAL_INFORMATION PInfo =
+                    (PKEY_VALUE_PARTIAL_INFORMATION)PBuffer;
+                UNICODE_STRING PersistName;
+                ULONG PBytes = 0;
+
+                RtlInitUnicodeString(&PersistName, L"J813DcpSessionPersist");
+                if (NT_SUCCESS(ZwQueryValueKey(Parameters, &PersistName,
+                                               KeyValuePartialInformation,
+                                               PInfo, sizeof(PBuffer),
+                                               &PBytes)) &&
+                    PInfo->Type == REG_DWORD &&
+                    PInfo->DataLength == sizeof(ULONG) &&
+                    *(UNALIGNED ULONG *)PInfo->Data != 0) {
+                    Persist = TRUE;
+                }
+            }
+            if (Persist) {
                 Armed = Value;
+            } else {
+                Status = ZwDeleteValueKey(Parameters, &ValueName);
+                if (NT_SUCCESS(Status) && NT_SUCCESS(ZwFlushKey(Parameters))) {
+                    Armed = Value;
+                }
             }
         }
     }

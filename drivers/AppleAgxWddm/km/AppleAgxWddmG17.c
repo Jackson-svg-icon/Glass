@@ -1407,7 +1407,20 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter)
     if (!AgxwIsJ813UnifiedOwner(Adapter))
         return STATUS_INVALID_DEVICE_STATE;
     {
-        NTSTATUS status = AgxwG17ConsumeStartArm(Adapter, L"AgxwJ813UnifiedArm", 0x4a313355u); /* J13U */
+        ULONG persist = 0, value = 0;
+        NTSTATUS status;
+
+        if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                   L"AgxwJ813UnifiedPersist", &persist) &&
+            persist != 0u) {
+            status = (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                             L"AgxwJ813UnifiedArm", &value) &&
+                      value == 0x4a313355u)
+                         ? STATUS_SUCCESS
+                         : AGXW_G17_STATUS_NOT_ARMED;
+        } else {
+            status = AgxwG17ConsumeStartArm(Adapter, L"AgxwJ813UnifiedArm", 0x4a313355u); /* J13U */
+        }
         /* M1 (FP27): consumed, or attempted and not proven: from here a
          * failed start keeps every owner until reboot (AgxwRemoveDevice), and
          * the image and the PDO are pinned (ruling 6). NOT_ARMED leaves the
