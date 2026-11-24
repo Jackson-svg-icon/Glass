@@ -178,11 +178,16 @@ const uint8_t agxw_g17_triangle_rgba_sha256[32] = {
     0xca, 0x14, 0xe5, 0xd2, 0x25, 0xda, 0x0a, 0x8f, 0x3d, 0xc2, 0x4b, 0x53, 0xf8, 0xc6, 0x0a, 0x13};
 
 /* Protections (pgtable.rs). User leaves and lower aliases are non-global
- * (owned roots); upper kernel-window leaves are global. */
-static const struct ntasi_agx_uat_prot prot_user_rw = {1, 2, 1, 0, 2, 0, 1};    /* ...0C8B, 0x00C */
-static const struct ntasi_agx_uat_prot prot_user_ro = {1, 2, 0, 0, 2, 0, 1};    /* ...0C8B, 0x008 */
-static const struct ntasi_agx_uat_prot prot_lower_rw = {1, 2, 1, 0, 2, 0, 1};   /* GPU_SHARED_RW */
-static const struct ntasi_agx_uat_prot prot_fw_priv_rw = {1, 1, 1, 0, 0, 0, 0}; /* ...0443 */
+ * (owned roots); upper kernel-window leaves are global.
+ * All Host/GPU-shared upper kernel-window mappings use prot_fw_shared_rw
+ * (MAIR_EL1 AttrIndex 2 = 0xf4: Inner Non-Cacheable, Outer Write-Back =
+ * SLC-coherent) rather than AttrIndex 0 (0xff: Inner WB private to ASC L1/L2),
+ * because Host rewrites descriptors/queues/entries in-place via WC and M5
+ * firmware partial-render paths (0x18718/0x18a54) patch ENTRY_HIGH/SCENE/PM
+ * with dsb sy only while GPU KSM reads ENTRY_LOW/JOB_LOW directly from SLC. */
+static const struct ntasi_agx_uat_prot prot_user_rw = {1, 2, 1, 0, 2, 0, 1};      /* ...0C8B, 0x00C */
+static const struct ntasi_agx_uat_prot prot_user_ro = {1, 2, 0, 0, 2, 0, 1};      /* ...0C8B, 0x008 */
+static const struct ntasi_agx_uat_prot prot_lower_rw = {1, 2, 1, 0, 2, 0, 1};     /* GPU_SHARED_RW */
 static const struct ntasi_agx_uat_prot prot_fw_shared_rw = {1, 1, 1, 0, 2, 0, 0}; /* ...044B */
 
 /* ---- SHA-256 ---------------------------------------------------------------------- */
@@ -1140,11 +1145,16 @@ static int owned_stamps(struct agxw_g17_job *j, uint32_t generation)
 static void encode_usc_owner(struct agxw_g17_job *j, uint8_t *g)
 {
     uint8_t *o = g + USC;
+    /* +0x5c is the compute-only UMA pool flag (G18 +0x98 = !render; G17P
+     * graphics leaves +0x5c = 0). Leaving +0x5c = 1 on the graphics/shared
+     * pool sets firmware UMA_POOL_TABLE[1]+0xe0 = 1, causing TA TVB-OOM pause
+     * (0x0bc2c -> 0x1ea80) to reason-4 pause every queue on the pool including
+     * 3D queue 11, deadlocking partial render forever after 0x58 release. */
     static const uint32_t words[10][2] = {{0, 1},        {8, USC_HARDWARE_ID},
                                           {0x10, 2},     {0x1c, DIRECTORY_ENTRIES},
                                           {0x24, UNIT_COUNT}, {0x2c, UNIT_COUNT},
                                           {0x40, 4},     {0x48, USC_BLOCKS * 8u},
-                                          {0x5c, 1},     {0x60, 2}};
+                                          {0x5c, 0},     {0x60, 2}};
     put32(g, USC_INNER, 1u);
     memset(o, 0, USC_OWNER_BYTES);
     for (unsigned i = 0; i < 10u; i++)
@@ -1218,7 +1228,7 @@ static int build_job_graph(struct agxw_g17_job *j)
     j->trace.kernel_physical[AGXW_G17_JOB_K_GRAPH] = j->graph.physical;
     j->trace.kernel_physical[AGXW_G17_JOB_K_SIGNALS] = j->signals.physical;
     if ((!j->common_ready &&
-         (status = map_kernel(j, JOB_HIGH, &j->graph, &prot_fw_priv_rw)) != 0) ||
+         (status = map_kernel(j, JOB_HIGH, &j->graph, &prot_fw_shared_rw)) != 0) ||
         (status = map_kernel(j, SIGNALS_HIGH, &j->signals, &prot_fw_shared_rw)) != 0)
         return status;
     /* Host-owned submitted total; firmware never decrements it. */
@@ -1308,7 +1318,7 @@ static int build_queues(struct agxw_g17_job *j)
         return status;
     j->trace.kernel_physical[AGXW_G17_JOB_K_QUEUES] = j->queues.physical;
     j->trace.kernel_physical[AGXW_G17_JOB_K_JOB_LIST] = j->job_list.physical;
-    if ((status = map_kernel(j, QUEUE_HIGH, &j->queues, &prot_fw_priv_rw)) != 0 ||
+    if ((status = map_kernel(j, QUEUE_HIGH, &j->queues, &prot_fw_shared_rw)) != 0 ||
         (status = map_kernel(j, JOB_LIST, &j->job_list, &prot_fw_shared_rw)) != 0)
         return status;
     put64(j->job_list.cpu, 8, JOB_LIST);
@@ -1319,7 +1329,9 @@ static int build_queues(struct agxw_g17_job *j)
         uint64_t descriptor = JOB_HIGH + (s ? FRAGMENT : TA), zero = 0;
         struct agxw_g17_sksm_prepared prepared;
         struct agxw_g17_channel_config c;
-        struct agxw_g17_parameter_buffer_event pb = {JOB_HIGH + PM, 1, PB_HARDWARE_ID, 0};
+        /* +0x82 (manager_id) registers the linked 3D partner queue (queue 11)
+         * in firmware's PB slot table (PB_TABLE[slot]+0x28). */
+        struct agxw_g17_parameter_buffer_event pb = {JOB_HIGH + PM, 1, PB_HARDWARE_ID, queue_ids[1]};
         struct agxw_g17_channel_state_reset_values reset = {
             QUEUE_HIGH + pointers_at[s], QUEUE_HIGH + items_at[s], JOB_LIST, 0, QUEUE_HIGH + CONTROL};
         uint8_t install[AGXW_G17_CHANNEL_CONFIG_BYTES], config[AGXW_G17_CHANNEL_CONFIG_BYTES];
@@ -1330,7 +1342,7 @@ static int build_queues(struct agxw_g17_job *j)
         if ((status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, ENTRY_BYTES, &j->entries[s])) != 0)
             return status;
         j->trace.kernel_physical[AGXW_G17_JOB_K_ENTRIES_TA + s] = j->entries[s].physical;
-        if ((status = map_kernel(j, high, &j->entries[s], &prot_fw_priv_rw)) != 0 ||
+        if ((status = map_kernel(j, high, &j->entries[s], &prot_fw_shared_rw)) != 0 ||
             (status = map_kernel(j, low, &j->entries[s], &prot_lower_rw)) != 0 ||
             (status = same_backing(j, kernel, high, kernel, low, ENTRY_BYTES)) != 0)
             return status;
@@ -2755,16 +2767,16 @@ static int compute_map(struct agxw_g17_job *j)
     struct agxw_kernel_uat_mapper *kernel = &j->boot->mapper;
     int status;
     j->compute_owner = 1; /* from the first leaf on: one owner per boot */
-    if ((status = map_kernel(j, AGXW_G17_COMPUTE_DESC, &j->compute_descriptor, &prot_fw_priv_rw)) != 0 ||
+    if ((status = map_kernel(j, AGXW_G17_COMPUTE_DESC, &j->compute_descriptor, &prot_fw_shared_rw)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_DESC_LOW, &j->compute_descriptor, &prot_lower_rw)) != 0 ||
         (status = same_backing(j, kernel, AGXW_G17_COMPUTE_DESC, kernel, AGXW_G17_COMPUTE_DESC_LOW,
                                AGXW_G17_COMPUTE_DESCRIPTOR_OBJECT_BYTES)) != 0 ||
-        (status = map_kernel(j, AGXW_G17_COMPUTE_ENTRY, &j->compute_entry, &prot_fw_priv_rw)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_ENTRY, &j->compute_entry, &prot_fw_shared_rw)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_ENTRY_LOW, &j->compute_entry, &prot_lower_rw)) != 0 ||
         (status = same_backing(j, kernel, AGXW_G17_COMPUTE_ENTRY, kernel, AGXW_G17_COMPUTE_ENTRY_LOW,
                                AGXW_G17_COMPUTE_ENTRY_OBJECT_BYTES)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_SIGNALS, &j->compute_signals, &prot_fw_shared_rw)) != 0 ||
-        (status = map_kernel(j, AGXW_G17_COMPUTE_GRAPH, &j->compute_graph, &prot_fw_priv_rw)) != 0 ||
+        (status = map_kernel(j, AGXW_G17_COMPUTE_GRAPH, &j->compute_graph, &prot_fw_shared_rw)) != 0 ||
         (status = map_kernel(j, AGXW_G17_COMPUTE_LIST, &j->compute_list, &prot_fw_shared_rw)) != 0)
         return status;
     agxw_g17_boot_invalidate(j->boot);
@@ -3130,8 +3142,16 @@ int agxw_g17_job_ta_split_ready_at(const struct agxw_g17_job *j, uint32_t expect
         return 0;
     read_outer((struct agxw_g17_job *)j, outer);
     barrier((struct agxw_g17_job *)j);
+    if (!same3(outer, expected_outer_head))
+        return 0;
     end = get64(j->graph.cpu, TIMESTAMPS + 8u);
-    return same3(outer, expected_outer_head) && end != 0u;
+    if (end != 0u)
+        return 1;
+    /* Wake the completion thread when split_promote_us has elapsed so long TA
+     * passes (which may hit TVB OOM before finishing) promote to paired mode
+     * without waiting indefinitely on ta_timestamp_end. */
+    return j->ops.split_promote_us != 0u &&
+           job_wait_elapsed_us(j, j->inflight_since) >= j->ops.split_promote_us;
 }
 
 void agxw_g17_job_stall_progress(struct agxw_g17_job *j, int snapshot_trace,
@@ -3979,7 +3999,7 @@ static int build_cold(struct agxw_g17_job *j, const void *payload, size_t bytes)
     if ((status = user_object(j, &j->compact_next, COMPACT_END, COMPUTE_STORAGE_BYTES, 2,
                              AGXW_G17_JOB_MEM_COMPUTE, &j->compute)) != 0 ||
         (status = allocate(j, AGXW_G17_JOB_MEM_KERNEL, JOB_BYTES, &j->graph)) != 0 ||
-        (status = map_kernel(j, JOB_HIGH, &j->graph, &prot_fw_priv_rw)) != 0 ||
+        (status = map_kernel(j, JOB_HIGH, &j->graph, &prot_fw_shared_rw)) != 0 ||
         (status = map_kernel(j, JOB_LOW, &j->graph, &prot_lower_rw)) != 0 ||
         (status = same_backing(j, &j->boot->mapper, JOB_HIGH, &j->boot->mapper, JOB_LOW, JOB_BYTES)) != 0)
         return status;

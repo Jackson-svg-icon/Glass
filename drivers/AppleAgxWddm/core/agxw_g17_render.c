@@ -1129,6 +1129,8 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
     static const uint32_t pointers[4][2] = {
         {0x7a0, 0xa0}, {0xec0, 0x7c0}, {0x15e0, 0xee0}, {0x1d00, 0x1600}};
     struct agxw_g17_render_controls c = *controls;
+    struct agxw_g17_render_parameters store_p = *p;
+    struct agxw_g17_render_parameters load_p = *p;
     struct agxw_g17_register_write main_program[AGXW_G17_FRAGMENT_REGISTER_COUNT];
     struct agxw_g17_register_write store[AGXW_G17_PARTIAL_STORE_REGISTER_COUNT];
     struct agxw_g17_register_write resume[AGXW_G17_PARTIAL_RESUME_REGISTER_COUNT];
@@ -1137,12 +1139,28 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
     uint64_t unused, address;
     int e;
 
+    /* On the first partial render (PARTIAL_STORE), preserve loadOp from
+     * depth_flags (never force z_load/s_load on an uninitialized buffer) and
+     * only force z_store/s_store. PARTIAL_RESUME forces both load and store
+     * (p->partial_depth_flags). The final PARTIAL_LOAD forces z_load/s_load
+     * and preserves storeOp from depth_flags. When no Z/S plane is attached,
+     * all three match p->partial_depth_flags (0). */
+    if (p->depth_buffer != 0u || p->stencil_buffer != 0u)
+    {
+        store_p.partial_depth_flags =
+            p->depth_flags | (p->depth_buffer != 0u ? (UINT64_C(1) << 19) : 0u) |
+            (p->stencil_buffer != 0u ? (UINT64_C(1) << 18) : 0u);
+        load_p.partial_depth_flags =
+            p->depth_flags | (p->depth_buffer != 0u ? (UINT64_C(1) << 15) : 0u) |
+            (p->stencil_buffer != 0u ? (UINT64_C(1) << 14) : 0u);
+    }
+
     if ((e = work_key(p, metadata, &c.fragment.work_key)) != 0 ||
         (e = alias_offset(low_alias, AGXW_G17_FRAGMENT_DESCRIPTOR_SIZE, &unused)) != 0 ||
         (e = agxw_g17_build_fragment_registers(p, &c, main_program)) != 0 ||
-        (e = agxw_g17_build_partial_store_registers(p, &c, store)) != 0 ||
+        (e = agxw_g17_build_partial_store_registers(&store_p, &c, store)) != 0 ||
         (e = agxw_g17_build_partial_resume_registers(p, &c, resume)) != 0 ||
-        (e = agxw_g17_build_partial_load_registers(p, &c, load)) != 0)
+        (e = agxw_g17_build_partial_load_registers(&load_p, &c, load)) != 0)
         return e;
     programs.main = main_program;
     programs.main_count = AGXW_G17_FRAGMENT_REGISTER_COUNT;

@@ -397,7 +397,7 @@ static int x_entry(int s, struct agxw_g17_sksm_prepared *out)
 static int x_configs(int s, uint8_t install[0x86], uint8_t runtime[0x86], uint8_t kick[21])
 {
     struct agxw_g17_channel_config c = {0};
-    struct agxw_g17_parameter_buffer_event pb = {X_JOB_HIGH + 0xc000, 1, 0, 0};
+    struct agxw_g17_parameter_buffer_event pb = {X_JOB_HIGH + 0xc000, 1, 0, 11};
     uint64_t zero = 0;
     c.ring_low = X_ENTRY_LOW + (uint64_t)s * 0x20000, c.ring_high = X_ENTRY_HIGH + (uint64_t)s * 0x20000;
     c.queue_id = (uint8_t)(10 + s), c.priority = 2, c.install_queue = 1, c.gpu_context = X_CTX;
@@ -447,12 +447,12 @@ static void fw_check_install(void)
                same_pa(0, X_ENTRY_HIGH, 0, X_ENTRY_LOW, 16) &&
                same_pa(0, X_ENTRY_HIGH, 1, X_ENTRY_LOW, 16),
            "HIGH and LOW (contexts 0 and 1) translate to the same pages");
-    expect(leaves(0, X_JOB_HIGH, 16, X_LEAF_PRIV) && leaves(0, X_SIGNALS, 3, X_LEAF_SHARED) &&
-               leaves(0, X_QUEUE_HIGH, 8, X_LEAF_PRIV) && leaves(0, X_JOB_LIST, 1, X_LEAF_SHARED) &&
-               leaves(0, X_ENTRY_HIGH, 16, X_LEAF_PRIV) &&
+    expect(leaves(0, X_JOB_HIGH, 16, X_LEAF_SHARED) && leaves(0, X_SIGNALS, 3, X_LEAF_SHARED) &&
+               leaves(0, X_QUEUE_HIGH, 8, X_LEAF_SHARED) && leaves(0, X_JOB_LIST, 1, X_LEAF_SHARED) &&
+               leaves(0, X_ENTRY_HIGH, 16, X_LEAF_SHARED) &&
                leaves(0, X_PAGE_LIST_HIGH, 7, X_LEAF_SHARED) &&
                leaves(0, X_METRICS_HIGH, 1, X_LEAF_SHARED),
-           "kernel objects global: FW_PRIV_RW ...0443 (graph, queues, rings), FW_SHARED_RW ...044B");
+           "kernel objects global: FW_SHARED_RW ...044B (SLC-coherent across Host WC, ASC, and KSM)");
     for (int s = 0; s < 2; s++)
     {
         uint8_t qs[0xc0], inst[0x86], run[0x86], kick[21], b[0xc0];
@@ -581,7 +581,7 @@ static void fw_check_install(void)
     {
         static const uint32_t owner[10][2] = {{0, 1},       {8, 1},          {0x10, 2},
                                               {0x1c, 0x80000}, {0x24, 0x2600}, {0x2c, 0x2600},
-                                              {0x40, 4},    {0x48, 152},     {0x5c, 1},
+                                              {0x40, 4},    {0x48, 152},     {0x5c, 0},
                                               {0x60, 2}};
         int ok = k32(X_JOB_HIGH + 0x20000) == 1 && k64(X_JOB_HIGH + 0x1c014) == X_USC_DIR &&
                  k64(X_JOB_HIGH + 0x1c030) == X_FREELIST &&
@@ -804,7 +804,7 @@ static int x_owner_open(void)
 {
     static const uint32_t words[10][2] = {{0, 1},          {8, 1},          {0x10, 2},
                                           {0x1c, 0x80000}, {0x24, 0x2600}, {0x2c, 0x2600},
-                                          {0x40, 4},       {0x48, 152},     {0x5c, 1},
+                                          {0x40, 4},       {0x48, 152},     {0x5c, 0},
                                           {0x60, 2}};
     uint8_t want[0x70] = {0}, have[0x70];
     for (int i = 0; i < 10; i++)
@@ -1450,8 +1450,8 @@ static void fw_compute_install_check(void)
            "compute install doorbell: the five queue-12 objects equal the port's install encoding for owner "
            "{0x1000650000, context 5, JOB_HIGH + 0x1c000} and stream [%llx, %llx) (F93, F94)",
            (unsigned long long)xc_base(1), (unsigned long long)xc_end(1));
-    expect(leaves(0, AGXW_G17_COMPUTE_DESC, 4, X_LEAF_PRIV) && leaves(0, AGXW_G17_COMPUTE_ENTRY, 8, X_LEAF_PRIV) &&
-               leaves(0, AGXW_G17_COMPUTE_GRAPH, 4, X_LEAF_PRIV) &&
+    expect(leaves(0, AGXW_G17_COMPUTE_DESC, 4, X_LEAF_SHARED) && leaves(0, AGXW_G17_COMPUTE_ENTRY, 8, X_LEAF_SHARED) &&
+               leaves(0, AGXW_G17_COMPUTE_GRAPH, 4, X_LEAF_SHARED) &&
                leaves(0, AGXW_G17_COMPUTE_SIGNALS, 1, X_LEAF_SHARED) &&
                leaves(0, AGXW_G17_COMPUTE_LIST, 1, X_LEAF_SHARED) &&
                leaves(0, AGXW_G17_COMPUTE_DESC_LOW, 4, X_LEAF_RW) &&
@@ -1459,7 +1459,7 @@ static void fw_compute_install_check(void)
                same_pa(0, AGXW_G17_COMPUTE_DESC, 0, AGXW_G17_COMPUTE_DESC_LOW, 4) &&
                same_pa(0, AGXW_G17_COMPUTE_ENTRY, 0, AGXW_G17_COMPUTE_ENTRY_LOW, 8) &&
                unmapped(0, AGXW_G17_COMPUTE_DESC + 0x10000u + 0x4000u),
-           "compute install doorbell: DESC/ENTRY/GRAPH FW_PRIV_RW, SIGNALS/LIST FW_SHARED_RW, DESC_LOW/ENTRY_LOW "
+           "compute install doorbell: DESC/ENTRY/GRAPH/SIGNALS/LIST FW_SHARED_RW, DESC_LOW/ENTRY_LOW "
            "GPU_SHARED_RW on the same pages (F91)");
 }
 

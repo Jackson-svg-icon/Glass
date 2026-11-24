@@ -1795,13 +1795,13 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->config.counter_hz = (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0);
     /* Job options for the WDDM submit path: split TA/fragment publication on
      * by default with a 45 us settle (safely above the 990-tick / 41.25 us TA
-     * bookkeeping boundary, paired with inline TA->Fragment handoff), 5 ms
+     * bookkeeping boundary, paired with inline TA->Fragment handoff), 0.5 ms
      * adaptive split-to-paired promotion so mega-triangle passes (e.g. FurMark
-     * 2's 3.8M-9.6M tris/pass) can run M5 firmware partial renders on TVB OOM
-     * instead of deadlocking waiting for queue 11, GPC perf-state copy on, and
-     * 192 x 512 KiB (96 MiB) parameter buffer headroom. */
+     * 2's 3.8M-9.6M tris/pass, which fill 96 MiB TVB in ~2.7 ms) publish queue
+     * 11 well ahead of TVB OOM while DWM (~80 us TA) stays split, GPC
+     * perf-state copy on, and 192 x 512 KiB (96 MiB) parameter buffer headroom. */
     p->render_split_us = 45u;
-    p->render_split_promote_us = 5000u;
+    p->render_split_promote_us = 500u;
     p->render_gpc_perf = 1u;
     p->render_pb_blocks = AGXW_G17_JOB_PB_BLOCKS_MAX;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitUs", &value))

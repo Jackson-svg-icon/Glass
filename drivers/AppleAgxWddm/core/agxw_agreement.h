@@ -38,10 +38,10 @@
  * ------------------------------------------------------------------------- */
 #define AGXW_PACKAGE_VERSION_MAJOR 0
 #define AGXW_PACKAGE_VERSION_MINOR 51
-#define AGXW_PACKAGE_VERSION_BUILD 3
+#define AGXW_PACKAGE_VERSION_BUILD 5
 #define AGXW_PACKAGE_VERSION_REVISION 0
-#define AGXW_PACKAGE_VERSION_STRING "0.51.3.0"
-#define AGXW_PACKAGE_VERSION_MARKER "AGXW-PACKAGE-VERSION 0.51.3.0 J813 one tree"
+#define AGXW_PACKAGE_VERSION_STRING "0.51.5.0"
+#define AGXW_PACKAGE_VERSION_MARKER "AGXW-PACKAGE-VERSION 0.51.5.0 J813 one tree"
 
 extern const char agxw_package_version_marker[];
 
