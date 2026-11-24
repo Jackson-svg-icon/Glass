@@ -609,10 +609,124 @@ static VOID AgxwDisplayEndPark(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ ULONG64 Generation,
     _In_ enum agxw_display_park_end How);
 
+#define AGXW_DISPLAY_SNAPSHOT_TEL_TAG 'TDgA'
+
+typedef struct _AGXW_DISPLAY_SNAPSHOT_TELEMETRY {
+    PAGXW_ADAPTER Adapter;
+    KSPIN_LOCK Lock;
+    WORK_QUEUE_ITEM WorkItem;
+    volatile LONG WorkQueued;
+    volatile LONG Stopping;
+    BOOLEAN HaveV1;
+    BOOLEAN HaveV2;
+    struct agxw_j813_snapshot_copy_v1 V1;
+    struct agxw_j813_refill_origin_v1 Origin1;
+    struct agxw_j813_refill_origin_v2 Origin2;
+    struct agxw_j813_snapshot_copy_v2 V2;
+} AGXW_DISPLAY_SNAPSHOT_TELEMETRY, *PAGXW_DISPLAY_SNAPSHOT_TELEMETRY;
+
+static VOID AgxwDisplaySnapshotTelemetryWorker(_In_ PVOID Context)
+{
+    PAGXW_DISPLAY_SNAPSHOT_TELEMETRY tel =
+        (PAGXW_DISPLAY_SNAPSHOT_TELEMETRY)Context;
+
+    if (tel == NULL)
+        return;
+    for (;;) {
+        BOOLEAN do_v1 = FALSE;
+        BOOLEAN do_v2 = FALSE;
+        struct agxw_j813_snapshot_copy_v1 v1;
+        struct agxw_j813_refill_origin_v1 o1;
+        struct agxw_j813_refill_origin_v2 o2;
+        struct agxw_j813_snapshot_copy_v2 v2;
+        KIRQL old_irql;
+
+        KeAcquireSpinLock(&tel->Lock, &old_irql);
+        if (InterlockedCompareExchange(&tel->Stopping, 0, 0) != 0 ||
+            (!tel->HaveV1 && !tel->HaveV2)) {
+            tel->HaveV1 = FALSE;
+            tel->HaveV2 = FALSE;
+            (VOID)InterlockedExchange(&tel->WorkQueued, 0);
+            KeReleaseSpinLock(&tel->Lock, old_irql);
+            return;
+        }
+        do_v1 = tel->HaveV1;
+        do_v2 = tel->HaveV2;
+        if (do_v1) {
+            v1 = tel->V1;
+            o1 = tel->Origin1;
+            o2 = tel->Origin2;
+        }
+        if (do_v2)
+            v2 = tel->V2;
+        tel->HaveV1 = FALSE;
+        tel->HaveV2 = FALSE;
+        KeReleaseSpinLock(&tel->Lock, old_irql);
+
+        if (tel->Adapter != NULL &&
+            tel->Adapter->PhysicalDeviceObject != NULL) {
+            HANDLE key = NULL;
+            if (NT_SUCCESS(IoOpenDeviceRegistryKey(
+                    tel->Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+                    KEY_SET_VALUE, &key))) {
+                UNICODE_STRING name;
+                if (do_v1) {
+                    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotCopyV1");
+                    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &v1, sizeof(v1));
+                    RtlInitUnicodeString(&name, L"AgxwJ813RefillOriginV1");
+                    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &o1, sizeof(o1));
+                    RtlInitUnicodeString(&name, L"AgxwJ813RefillOriginV2");
+                    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &o2, sizeof(o2));
+                }
+                if (do_v2) {
+                    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotCopyV2");
+                    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &v2, sizeof(v2));
+                }
+                ZwClose(key);
+            }
+        }
+    }
+}
+
+static BOOLEAN AgxwDisplayDrainZero(PAGXW_ADAPTER Adapter, volatile LONG *Value, LONG Mask);
+
+VOID AgxwDisplayQuiesceSnapshotTelemetry(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState)
+{
+    PAGXW_DISPLAY_SNAPSHOT_TELEMETRY tel;
+
+    if (Adapter == NULL)
+        return;
+    tel = (PAGXW_DISPLAY_SNAPSHOT_TELEMETRY)Adapter->DisplaySnapshotTelemetry;
+    if (tel == NULL)
+        return;
+    (VOID)InterlockedExchange(&tel->Stopping, 1);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (!AgxwDisplayDrainZero(Adapter, &tel->WorkQueued, -1))
+        return;
+    if (FreeState) {
+        Adapter->DisplaySnapshotTelemetry = NULL;
+        ExFreePoolWithTag(tel, AGXW_DISPLAY_SNAPSHOT_TEL_TAG);
+    }
+}
+
 VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL) {
         return;
+    }
+    if (Adapter->DisplaySnapshotTelemetry == NULL) {
+        PAGXW_DISPLAY_SNAPSHOT_TELEMETRY tel =
+            (PAGXW_DISPLAY_SNAPSHOT_TELEMETRY)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, sizeof(*tel), AGXW_DISPLAY_SNAPSHOT_TEL_TAG);
+        if (tel != NULL) {
+            tel->Adapter = Adapter;
+            KeInitializeSpinLock(&tel->Lock);
+            ExInitializeWorkItem(&tel->WorkItem,
+                                 AgxwDisplaySnapshotTelemetryWorker, tel);
+            Adapter->DisplaySnapshotTelemetry = tel;
+        }
     }
     ExInitializeWorkItem(&Adapter->DisplayFlipWorkItem,
                          AgxwDisplayFlipWorker, Adapter);
@@ -1132,6 +1246,11 @@ OpenPublication:
     AgxwDisplayFlipDropClear(Adapter);
 #endif
     (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 0);
+    if (Adapter->DisplaySnapshotTelemetry != NULL) {
+        PAGXW_DISPLAY_SNAPSHOT_TELEMETRY tel =
+            (PAGXW_DISPLAY_SNAPSHOT_TELEMETRY)Adapter->DisplaySnapshotTelemetry;
+        (VOID)InterlockedExchange(&tel->Stopping, 0);
+    }
     (VOID)InterlockedExchange(&Adapter->DisplayFlipLastStatus,
                               (LONG)STATUS_SUCCESS);
     /* VSync is armed only after dxgkrnl explicitly enables the interrupt. */
@@ -1245,6 +1364,7 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     if (!AgxwDisplayDrainZero(Adapter, &Adapter->DisplayFlipWorkQueued, -1)) {
         return STATUS_DEVICE_BUSY;
     }
+    AgxwDisplayQuiesceSnapshotTelemetry(Adapter, FALSE);
 
     /* Any FIFO entry left after the poisoned worker stopped was never
      * presented. Return its DIRQL acquisition reference exactly once. */
@@ -1373,6 +1493,7 @@ VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         ExWaitForRundownProtectionRelease(
             &Adapter->DisplayVsyncRundown);
     }
+    AgxwDisplayQuiesceSnapshotTelemetry(Adapter, TRUE);
 #if AGXW_FLIP_DROPS_ENABLED
     /* 178-flips: the queue cleared and the last write of the drop record,
      * flushed (no flip can arrive once RemoveDevice runs; the vsync timer and
@@ -2271,11 +2392,12 @@ static VOID AgxwDisplayTriggerHardwareVsync(_Inout_ PAGXW_ADAPTER Adapter)
         &Adapter->DisplayVsyncPeriod100ns, 0, 0);
     if (period100ns > 0 && Adapter->DisplayVsyncTimer != NULL &&
         InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) != 0) {
-        /* Give DCP's real hardware D590 a 3 ms grace margin past one nominal
-         * frame period before the fallback software timer fires, eliminating
-         * spurious double-VSync storms (timer at 16.67 ms + D590 at ~17.0 ms)
-         * while seamlessly resuming 60 Hz cadence when the desktop goes idle. */
-        const LONGLONG initialDue100ns = (LONGLONG)period100ns + 30000ll;
+        /* Give DCP's real hardware D590 a 0.75 ms grace margin past one nominal
+         * frame period (J813sServiceThread polls at 0.25 ms near VBlank) before
+         * the fallback software timer fires, eliminating spurious double-VSync
+         * storms without introducing a +/-3.5 ms (12 ms / 20.5 ms) VSync
+         * sawtooth on idle or non-flipping frames. */
+        const LONGLONG initialDue100ns = (LONGLONG)period100ns + 7500ll;
         (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
                          -initialDue100ns,
                          (LONGLONG)period100ns, NULL);
@@ -2861,17 +2983,51 @@ static VOID AgxwDisplayMapScanoutResult(
         &Adapter->DisplayMapScanoutLastStatus, (LONG)Status);
 }
 
+static VOID AgxwDisplayStageSnapshotTelemetry(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ const struct agxw_j813_snapshot_copy_v1 *V1,
+    _In_opt_ const struct agxw_j813_refill_origin_v1 *Origin1,
+    _In_opt_ const struct agxw_j813_refill_origin_v2 *Origin2,
+    _In_opt_ const struct agxw_j813_snapshot_copy_v2 *V2)
+{
+    PAGXW_DISPLAY_SNAPSHOT_TELEMETRY tel =
+        (PAGXW_DISPLAY_SNAPSHOT_TELEMETRY)Adapter->DisplaySnapshotTelemetry;
+    BOOLEAN queue_now = FALSE;
+    KIRQL old_irql;
+
+    if (tel == NULL)
+        return;
+    KeAcquireSpinLock(&tel->Lock, &old_irql);
+    if (InterlockedCompareExchange(&tel->Stopping, 0, 0) == 0) {
+        if (V1 != NULL && Origin1 != NULL && Origin2 != NULL) {
+            tel->V1 = *V1;
+            tel->Origin1 = *Origin1;
+            tel->Origin2 = *Origin2;
+            tel->HaveV1 = TRUE;
+        }
+        if (V2 != NULL) {
+            tel->V2 = *V2;
+            tel->HaveV2 = TRUE;
+        }
+        if ((tel->HaveV1 || tel->HaveV2) &&
+            InterlockedCompareExchange(&tel->WorkQueued, 1, 0) == 0) {
+            queue_now = TRUE;
+        }
+    }
+    KeReleaseSpinLock(&tel->Lock, old_irql);
+    if (queue_now)
+        ExQueueWorkItem(&tel->WorkItem, DelayedWorkQueue);
+}
+
 /* Producer S1 (D3): AgxwJ813SnapshotCopyV2 (core/agxw_j813_snapshot_copy.h),
- * V1 as last written plus the park and completion counters; written with V1
- * (Force) and on a park or completion event, at most once a second after the
- * first write. The flip worker's own (PASSIVE, single instance) fields. */
+ * V1 as last written plus the park and completion counters; staged onto
+ * DelayedWorkQueue at most once a second so the flip worker never stalls on
+ * registry I/O. */
 static VOID AgxwDisplayFlushSnapshotV2(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN Force)
 {
     struct agxw_j813_snapshot_copy_v2 record;
     LONG64 now = (LONG64)KeQueryInterruptTime();
-    HANDLE key = NULL;
-    UNICODE_STRING name;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         (!Force && Adapter->DisplaySnapshotV2FlushedAt != 0 &&
@@ -2886,23 +3042,13 @@ static VOID AgxwDisplayFlushSnapshotV2(
     record.version = AGXW_J813_SNAPSHOT_COPY_V2_VERSION;
     record.bytes = (uint32_t)sizeof(record);
     record.flushes = ++Adapter->DisplaySnapshotV2.flushes;
-    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(
-            Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
-            KEY_SET_VALUE, &key)))
-        return;
-    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotCopyV2");
-    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &record, sizeof(record));
-    ZwClose(key);
+    AgxwDisplayStageSnapshotTelemetry(Adapter, NULL, NULL, NULL, &record);
 }
 
 /* Fix (b) visibility, SF17: count, total and maximum of the DeviceLock wait
- * and of the copy under it, per refill, and the presents held; written to
- * the driver key as AgxwJ813SnapshotCopyV1 at most once a second (decoder:
- * integration/j813-unified-display/decode-snapshot-copy-v1.py). The flip
- * worker is PASSIVE and holds no lock here.
- * 0.20.3.0 origin counter (design r2 E): SetAddressFlags are the flip's own
- * (the worker's set_address_flags); AgxwJ813RefillOriginV1 is written right
- * after V1, on the same open key, and never at any other time. */
+ * and of the copy under it, per refill, and the presents held; offloaded to
+ * DelayedWorkQueue at most once a second so the flip worker never blocks on
+ * IoOpenDeviceRegistryKey/ZwSetValueKey. */
 static VOID AgxwDisplayAccountSnapshotCopy(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN Held, _In_ BOOLEAN Copied,
     _In_ ULONG SetAddressFlags,
@@ -2911,10 +3057,12 @@ static VOID AgxwDisplayAccountSnapshotCopy(
 {
     struct agxw_j813_snapshot_copy_v1 record;
     struct agxw_j813_refill_origin_v1 origin;
+    struct agxw_j813_refill_origin_v2 origin2;
+    struct agxw_j813_snapshot_copy_v2 v2;
+    const struct agxw_j813_snapshot_copy_v2 *s = &Adapter->DisplaySnapshotV2;
     uint64_t wait_us = 0u;
     uint64_t copy_us = 0u;
-    HANDLE key = NULL;
-    UNICODE_STRING name;
+    LONG64 now;
     BOOLEAN due;
 
     if (Frequency > 0) {
@@ -2931,42 +3079,35 @@ static VOID AgxwDisplayAccountSnapshotCopy(
         wait_us, copy_us, Bytes, &record, &origin);
     if (!due)
         return;
-    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(
-            Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
-            KEY_SET_VALUE, &key)))
-        return;
-    RtlInitUnicodeString(&name, L"AgxwJ813SnapshotCopyV1");
-    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &record, sizeof(record));
-    RtlInitUnicodeString(&name, L"AgxwJ813RefillOriginV1");
-    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &origin, sizeof(origin));
-    /* Round 2 (ruling): the retained completions as a new origin, beside V1. */
-    {
-        struct agxw_j813_refill_origin_v2 origin2;
-        const struct agxw_j813_snapshot_copy_v2 *s = &Adapter->DisplaySnapshotV2;
 
-        RtlZeroMemory(&origin2, sizeof(origin2));
-        origin2.magic = origin.magic;
-        origin2.version = AGXW_J813_REFILL_ORIGIN_V2_VERSION;
-        origin2.bytes = (uint32_t)sizeof(origin2);
-        origin2.set_address_copies = origin.set_address_copies;
-        origin2.blt_represent_copies = origin.blt_represent_copies;
-        origin2.whole_map_copies = origin.whole_map_copies;
-        origin2.whole_map_fallbacks = origin.whole_map_fallbacks;
-        origin2.flushes = origin.flushes;
-        origin2.retained_completions =
-            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_never_written, 0, 0) +
-            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_size_mismatch, 0, 0) +
-            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_expired, 0, 0) +
-            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_quarantined, 0, 0) +
-            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_cpu_write_failed, 0, 0) +
-            (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_not_scannable, 0, 0);
-        RtlInitUnicodeString(&name, L"AgxwJ813RefillOriginV2");
-        (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, &origin2, sizeof(origin2));
-    }
-    ZwClose(key);
-    /* Producer S1: V2 is written whenever V1 is. */
+    RtlZeroMemory(&origin2, sizeof(origin2));
+    origin2.magic = origin.magic;
+    origin2.version = AGXW_J813_REFILL_ORIGIN_V2_VERSION;
+    origin2.bytes = (uint32_t)sizeof(origin2);
+    origin2.set_address_copies = origin.set_address_copies;
+    origin2.blt_represent_copies = origin.blt_represent_copies;
+    origin2.whole_map_copies = origin.whole_map_copies;
+    origin2.whole_map_fallbacks = origin.whole_map_fallbacks;
+    origin2.flushes = origin.flushes;
+    origin2.retained_completions =
+        (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_never_written, 0, 0) +
+        (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_size_mismatch, 0, 0) +
+        (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_expired, 0, 0) +
+        (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_quarantined, 0, 0) +
+        (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_cpu_write_failed, 0, 0) +
+        (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s->cwrc_not_scannable, 0, 0);
+
+    /* Producer S1: V2 is written whenever V1 is, coalesced into one worker pass. */
+    now = (LONG64)KeQueryInterruptTime();
+    Adapter->DisplaySnapshotV2FlushedAt = now != 0 ? now : 1;
     Adapter->DisplaySnapshotV2.v1 = record;
-    AgxwDisplayFlushSnapshotV2(Adapter, TRUE);
+    v2 = Adapter->DisplaySnapshotV2;
+    v2.magic = AGXW_J813_SNAPSHOT_COPY_V2_MAGIC;
+    v2.version = AGXW_J813_SNAPSHOT_COPY_V2_VERSION;
+    v2.bytes = (uint32_t)sizeof(v2);
+    v2.flushes = ++Adapter->DisplaySnapshotV2.flushes;
+
+    AgxwDisplayStageSnapshotTelemetry(Adapter, &record, &origin, &origin2, &v2);
 }
 
 /* Fix (b), SF1-SF4, SF7, SF11, SF15, SF16: a standard primary's present.

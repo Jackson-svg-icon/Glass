@@ -44,6 +44,7 @@ typedef struct _J813_PEP_DOMAIN {
     ULONG MinState;
     ULONG MaxState;
     volatile LONG ThermalMaxState;
+    ULONG LastDesiredState;
     ULONG Members;
     volatile LONG CurrentState;
     NTSTATUS LastStatus;
@@ -284,21 +285,21 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         counters[0].NominalRate = nominalMhz;
         counters[1].Type = PROCESSOR_FEEDBACK_TYPE_INSTANTANEOUS;
         counters[1].Counter = PROCESSOR_FEEDBACK_COUNTER_PERFORMANCE;
-        counters[1].NominalRate = d->MaxState;
+        counters[1].NominalRate = nominalMhz;
         return nominalMhz != 0;
     }
     case PEP_NOTIFY_PPM_FEEDBACK_READ: {
         PPEP_PPM_FEEDBACK_READ p = (PPEP_PPM_FEEDBACK_READ)Data;
         ULONG curState;
+        ULONG curMhz;
 
         if (p->CounterIndex > 1)
             return FALSE;
         curState = ReadDomainCurrentState(cpu->Domain);
         if (curState < d->MinState || curState > d->MaxState)
             return FALSE;
-        p->InstantaneousValue = (p->CounterIndex == 0)
-            ? J813CpuFreqStateMhz(cpu->Domain, curState)
-            : curState;
+        curMhz = J813CpuFreqStateMhz(cpu->Domain, curState);
+        p->InstantaneousValue = curMhz;
         return p->InstantaneousValue != 0;
     }
     case PEP_NOTIFY_PPM_PERF_CONSTRAINTS: {
@@ -306,8 +307,9 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         ULONG cap = (ULONG)InterlockedCompareExchange(&d->ThermalMaxState, 0, 0);
         if (cap < d->MinState || cap > d->MaxState)
             cap = d->MaxState;
-        p->GuaranteedPerformanceLimit = cap;
-        p->LimitReasons = (cap < d->MaxState) ? 0x2u /* Thermal */ : 0u;
+        p->GuaranteedPerformanceLimit = J813CpuFreqStateMhz(cpu->Domain, cap);
+        p->LimitReasons =
+            (cap < d->MaxState) ? PERFORMANCE_LIMIT_THERMAL : 0u;
         return TRUE;
     }
     case PEP_NOTIFY_PPM_PERF_CHECK_COMPLETE:
@@ -315,41 +317,62 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
     case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES: {
         PPEP_PPM_QUERY_PERF_CAPABILITIES p =
             (PPEP_PPM_QUERY_PERF_CAPABILITIES)Data;
-        p->HighestPerformance = d->MaxState;
-        p->NominalPerformance = d->MaxState;
-        p->LowestNonlinearPerformance = d->MinState;
-        p->LowestPerformance = d->MinState;
+        ULONG maxMhz = J813CpuFreqStateMhz(cpu->Domain, d->MaxState);
+        ULONG lowestNonlinearState =
+            J813CpuFreqDomainLowestNonlinearState(cpu->Domain);
+        p->HighestPerformance = maxMhz;
+        p->NominalPerformance = maxMhz;
+        p->LowestNonlinearPerformance =
+            J813CpuFreqStateMhz(cpu->Domain, lowestNonlinearState);
+        p->LowestPerformance = J813CpuFreqStateMhz(cpu->Domain, d->MinState);
         p->DomainId = cpu->Domain;
         p->DomainMembers = d->Members;
         return TRUE;
     }
     case PEP_NOTIFY_PPM_PERF_SET: {
         PPEP_PPM_PERF_SET p = (PPEP_PPM_PERF_SET)Data;
-        ULONG lo = p->MinimumPerformance;
-        ULONG hi = p->MaximumPerformance;
-        ULONG want = p->DesiredPerformance;
-        ULONG thermalCap =
-            (ULONG)InterlockedCompareExchange(&d->ThermalMaxState, 0, 0);
+        ULONG minMhz = J813CpuFreqStateMhz(cpu->Domain, d->MinState);
+        ULONG maxMhz = J813CpuFreqStateMhz(cpu->Domain, d->MaxState);
+        ULONG loMhz = p->MinimumPerformance;
+        ULONG hiMhz = p->MaximumPerformance;
+        ULONG wantMhz = p->DesiredPerformance;
+        ULONG desiredState;
         NTSTATUS st;
 
-        if (thermalCap < d->MinState || thermalCap > d->MaxState)
-            thermalCap = d->MaxState;
-        if (lo < d->MinState)
-            lo = d->MinState;
-        if (hi > thermalCap)
-            hi = thermalCap;
-        if (lo > hi)
-            lo = hi;
-        if (want < lo)
-            want = lo;
-        if (want > hi)
-            want = hi;
+        if (loMhz < minMhz)
+            loMhz = minMhz;
+        if (hiMhz > maxMhz)
+            hiMhz = maxMhz;
+        if (hiMhz < minMhz)
+            hiMhz = minMhz;
+        if (loMhz > hiMhz)
+            loMhz = hiMhz;
+        if (wantMhz < loMhz)
+            wantMhz = loMhz;
+        if (wantMhz > hiMhz)
+            wantMhz = hiMhz;
+
+        desiredState = J813CpuFreqMhzToNearestState(cpu->Domain, wantMhz);
+        if (desiredState < d->MinState)
+            desiredState = d->MinState;
+        if (desiredState > d->MaxState)
+            desiredState = d->MaxState;
 
         {
             KIRQL oldIrql;
+            ULONG thermalCap;
+            ULONG targetState;
+
             KeAcquireSpinLock(&d->Lock, &oldIrql);
+            d->LastDesiredState = desiredState;
+            thermalCap =
+                (ULONG)InterlockedCompareExchange(&d->ThermalMaxState, 0, 0);
+            if (thermalCap < d->MinState || thermalCap > d->MaxState)
+                thermalCap = d->MaxState;
+            targetState =
+                desiredState > thermalCap ? thermalCap : desiredState;
             InterlockedIncrement64(&d->Requests);
-            st = ApplyDomainPStateLocked(cpu->Domain, want);
+            st = ApplyDomainPStateLocked(cpu->Domain, targetState);
             d->LastStatus = st;
             if (!NT_SUCCESS(st))
                 InterlockedIncrement64(&d->Failures);
@@ -516,14 +539,28 @@ ThermalMonitorThread(PVOID Context)
 
                 for (i = 0; i < J813_CPUFREQ_DOMAIN_COUNT; i++) {
                     ULONG cap = gThermal.MaxState[i];
-                    ULONG cur;
+                    ULONG prevCap = (ULONG)InterlockedExchange(
+                        &gDomains[i].ThermalMaxState, (LONG)cap);
+                    ULONG cur = ReadDomainCurrentState(i);
                     KIRQL oldIrql;
 
-                    InterlockedExchange(&gDomains[i].ThermalMaxState, (LONG)cap);
-                    cur = ReadDomainCurrentState(i);
-                    if (cur > cap) {
+                    if (cur > cap || cap > prevCap) {
                         KeAcquireSpinLock(&gDomains[i].Lock, &oldIrql);
-                        (VOID)ApplyDomainPStateLocked(i, cap);
+                        cur = ReadDomainCurrentState(i);
+                        if (cur > cap) {
+                            (VOID)ApplyDomainPStateLocked(i, cap);
+                        } else if (cap > prevCap) {
+                            ULONG desired = gDomains[i].LastDesiredState;
+                            ULONG target;
+
+                            if (desired < gDomains[i].MinState ||
+                                desired > gDomains[i].MaxState) {
+                                desired = gDomains[i].MaxState;
+                            }
+                            target = desired < cap ? desired : cap;
+                            if (target > cur)
+                                (VOID)ApplyDomainPStateLocked(i, target);
+                        }
                         KeReleaseSpinLock(&gDomains[i].Lock, oldIrql);
                     }
                 }
@@ -683,6 +720,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
             return EntryTraceDone(3u, STATUS_DEVICE_DATA_ERROR);
         }
         gDomains[i].CurrentState = (LONG)state;
+        gDomains[i].LastDesiredState = state;
     }
 
     RtlInitUnicodeString(&devName, L"\\Device\\AuroraCpuFreq");

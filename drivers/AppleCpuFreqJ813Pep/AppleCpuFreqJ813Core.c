@@ -45,6 +45,16 @@ J813CpuFreqDomainMinState(uint32_t Domain)
 }
 
 uint32_t
+J813CpuFreqDomainLowestNonlinearState(uint32_t Domain)
+{
+    if (Domain == J813_CPUFREQ_DOMAIN_ECPU)
+        return J813_ECPU_LOWEST_NONLINEAR_STATE;
+    if (Domain == J813_CPUFREQ_DOMAIN_PCPU)
+        return J813_PCPU_LOWEST_NONLINEAR_STATE;
+    return 0u;
+}
+
+uint32_t
 J813CpuFreqDomainMaxState(uint32_t Domain)
 {
     if (Domain == J813_CPUFREQ_DOMAIN_ECPU)
@@ -76,6 +86,31 @@ J813CpuFreqStateMhz(uint32_t Domain, uint32_t State)
         return kJ813PcpuMhz[State];
     }
     return 0u;
+}
+
+uint32_t
+J813CpuFreqMhzToNearestState(uint32_t Domain, uint32_t Mhz)
+{
+    uint32_t lo = J813CpuFreqDomainMinState(Domain);
+    uint32_t hi = J813CpuFreqDomainMaxState(Domain);
+    uint32_t s;
+
+    if (lo == 0u || hi < lo)
+        return 0u;
+    if (Mhz <= J813CpuFreqStateMhz(Domain, lo))
+        return lo;
+    if (Mhz >= J813CpuFreqStateMhz(Domain, hi))
+        return hi;
+
+    for (s = lo; s < hi; s++) {
+        uint32_t curMhz = J813CpuFreqStateMhz(Domain, s);
+        uint32_t nextMhz = J813CpuFreqStateMhz(Domain, s + 1u);
+        if (Mhz <= nextMhz) {
+            /* Tie-break upward so midpoint requests never under-deliver. */
+            return (Mhz - curMhz < nextMhz - Mhz) ? s : (s + 1u);
+        }
+    }
+    return hi;
 }
 
 bool

@@ -89,7 +89,7 @@ VOID AgxwProfileMmuCaps(PAGXW_ADAPTER Adapter, DXGK_GPUMMUCAPS *Caps)
     {
         Caps->NoExecuteMemorySupported = 0;
         Caps->CacheCoherentMemorySupported = 0;
-        Caps->PageTableUpdateRequireAddressSpaceIdle = 1;
+        Caps->PageTableUpdateRequireAddressSpaceIdle = 0;
     }
 }
 

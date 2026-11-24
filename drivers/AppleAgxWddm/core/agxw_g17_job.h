@@ -49,10 +49,13 @@ extern "C" {
 #define AGXW_G17_JOB_RETIRED_TARGETS 16u
 /* Parameter buffer (TVB) blocks: 512 KiB each (16 x 32 KiB pages). Default 3
  * blocks (1.5 MiB) preserves offline unit-test placements; production G17
- * sessions request up to 64 blocks (32 MiB, 1,024 pages) so high-triangle 3D
- * workloads (>100K tris/frame) never overflow TVB during split TA. */
+ * sessions request up to 192 blocks (96 MiB, 3,072 pages — fitting cleanly
+ * within AGXW_KERNEL_UAT_MAX_MAPPINGS = 256 with retired-target headroom) so
+ * multi-million triangle 3D workloads (e.g. FurMark 2) avoid excessive partial
+ * renders while adaptive split_promote_us ensures arbitrary geometry can run
+ * partial renders. */
 #define AGXW_G17_JOB_PB_BLOCKS_DEFAULT 3u
-#define AGXW_G17_JOB_PB_BLOCKS_MAX 64u
+#define AGXW_G17_JOB_PB_BLOCKS_MAX 192u
 #define AGXW_G17_JOB_MAX_USER_OBJECTS \
     (32u + AGXW_G17_JOB_PB_BLOCKS_MAX + AGXW_G17_JOB_RETIRED_TARGETS)
 #define AGXW_G17_JOB_SNAPSHOTS 5u
@@ -128,6 +131,13 @@ struct agxw_g17_job_ops {
      * AGXW_G17_JOB_PB_BLOCKS_DEFAULT (3 = 1.5 MiB); nonzero must be in
      * [AGXW_G17_JOB_PB_BLOCKS_DEFAULT, AGXW_G17_JOB_PB_BLOCKS_MAX]. */
     uint32_t pb_block_count;
+    /* Adaptive split-to-paired promotion threshold in microseconds. When
+     * split_delay_us != 0 and TA is still running after this elapsed time
+     * (with outer consumers caught up to outer_head), publish the fragment
+     * record immediately so M5 firmware can run partial renders on TVB OOM
+     * instead of deadlocking waiting for queue 11. 0 disables promotion
+     * (strict split semantics for offline tests). */
+    uint32_t split_promote_us;
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u
 /* Item 87: allocate only ever returns memory that is already zero and was
@@ -558,6 +568,10 @@ struct agxw_g17_job {
     uint32_t common_ready;      /* real context/USC/storage/control owner */
     uint32_t graphics_prepared; /* PB/target/descriptors exist */
     uint32_t graphics_ready;    /* both graphics installs acknowledged */
+    /* Heap-resident scratch buffers for collect/scrub/rebind object census so
+     * raising AGXW_G17_JOB_PB_BLOCKS_MAX adds zero bytes to kernel stacks. */
+    struct agxw_g17_job_object *scratch_objects[AGXW_G17_JOB_MAX_USER_OBJECTS];
+    uint8_t scratch_obj_state[AGXW_G17_JOB_MAX_USER_OBJECTS];
 };
 
 enum agxw_g17_job_phase {
@@ -617,7 +631,7 @@ struct agxw_g17_job_request {
     uint32_t reserved;
     uint64_t bytes;
 };
-#define AGXW_G17_JOB_PLAN_MAX 112u
+#define AGXW_G17_JOB_PLAN_MAX 240u
 /* The first-command geometry the WDDM driver prewarms for: the J813 triangle
  * client's (gpu/g17-triangle-client): 256x256, one layer, 32x32 utiles. */
 #define AGXW_G17_JOB_PREWARM_WIDTH 256u

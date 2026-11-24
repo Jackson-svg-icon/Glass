@@ -36,11 +36,14 @@ TestOppTablesAndEncoding(void)
     uint32_t decoded = 0;
 
     assert(J813CpuFreqDomainMinState(J813_CPUFREQ_DOMAIN_ECPU) == 1u);
+    assert(J813CpuFreqDomainLowestNonlinearState(J813_CPUFREQ_DOMAIN_ECPU) == 2u);
     assert(J813CpuFreqDomainMaxState(J813_CPUFREQ_DOMAIN_ECPU) == 7u);
     assert(J813CpuFreqDomainMembers(J813_CPUFREQ_DOMAIN_ECPU) == 6u);
     assert(J813CpuFreqDomainMinState(J813_CPUFREQ_DOMAIN_PCPU) == 1u);
+    assert(J813CpuFreqDomainLowestNonlinearState(J813_CPUFREQ_DOMAIN_PCPU) == 2u);
     assert(J813CpuFreqDomainMaxState(J813_CPUFREQ_DOMAIN_PCPU) == 10u);
     assert(J813CpuFreqDomainMembers(J813_CPUFREQ_DOMAIN_PCPU) == 4u);
+    assert(J813CpuFreqDomainLowestNonlinearState(2u) == 0u);
     assert(J813CpuFreqDomainMaxState(2u) == 0u);
 
     assert(J813CpuFreqStateMhz(0u, 1u) == 300u);
@@ -56,11 +59,31 @@ TestOppTablesAndEncoding(void)
     assert(J813CpuFreqStateMhz(1u, 10u) == 3516u);
     assert(J813CpuFreqStateMhz(1u, 11u) == 0u);
 
-    /* Monotonicity across both domains. */
-    for (s = 2u; s <= 7u; s++)
-        assert(J813CpuFreqStateMhz(0u, s) > J813CpuFreqStateMhz(0u, s - 1u));
-    for (s = 2u; s <= 10u; s++)
-        assert(J813CpuFreqStateMhz(1u, s) > J813CpuFreqStateMhz(1u, s - 1u));
+    /* Monotonicity and exact MHz -> OPP round-trip across both domains. */
+    for (s = 1u; s <= 7u; s++) {
+        uint32_t mhz = J813CpuFreqStateMhz(0u, s);
+        if (s >= 2u)
+            assert(mhz > J813CpuFreqStateMhz(0u, s - 1u));
+        assert(J813CpuFreqMhzToNearestState(0u, mhz) == s);
+    }
+    for (s = 1u; s <= 10u; s++) {
+        uint32_t mhz = J813CpuFreqStateMhz(1u, s);
+        if (s >= 2u)
+            assert(mhz > J813CpuFreqStateMhz(1u, s - 1u));
+        assert(J813CpuFreqMhzToNearestState(1u, mhz) == s);
+    }
+    /* MHz nearest mapping: bounds, cliff midpoint tie-break upward, invalid domain. */
+    assert(J813CpuFreqMhzToNearestState(0u, 0u) == 1u);
+    assert(J813CpuFreqMhzToNearestState(0u, 635u) == 1u);
+    assert(J813CpuFreqMhzToNearestState(0u, 636u) == 2u); /* exact midpoint (300+972)/2 */
+    assert(J813CpuFreqMhzToNearestState(0u, 4000u) == 7u);
+    assert(J813CpuFreqMhzToNearestState(1u, 0u) == 1u);
+    assert(J813CpuFreqMhzToNearestState(1u, 803u) == 1u);
+    assert(J813CpuFreqMhzToNearestState(1u, 804u) == 2u); /* exact midpoint (300+1308)/2 */
+    assert(J813CpuFreqMhzToNearestState(1u, 2363u) == 5u);
+    assert(J813CpuFreqMhzToNearestState(1u, 2364u) == 6u);
+    assert(J813CpuFreqMhzToNearestState(1u, 5000u) == 10u);
+    assert(J813CpuFreqMhzToNearestState(2u, 1308u) == 0u);
 
     /* Decode/encode preserves unrelated upper bits (e.g. 0x400102 -> 0x2400107). */
     assert(J813CpuFreqDecodePState(UINT64_C(0x400102), &decoded));

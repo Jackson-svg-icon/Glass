@@ -34,8 +34,10 @@
  *   P-cluster: states 1..10 (300..3516 MHz, hardware-measured handoff ladder)
  */
 #define J813_ECPU_MIN_STATE            1u
+#define J813_ECPU_LOWEST_NONLINEAR_STATE 2u  /* 972 MHz */
 #define J813_ECPU_MAX_STATE            7u
 #define J813_PCPU_MIN_STATE            1u
+#define J813_PCPU_LOWEST_NONLINEAR_STATE 2u  /* 1308 MHz */
 #define J813_PCPU_MAX_STATE            10u
 
 typedef enum _J813_THERMAL_LEVEL {
@@ -53,9 +55,11 @@ typedef struct _J813_THERMAL_STATE {
 } J813_THERMAL_STATE;
 
 uint32_t J813CpuFreqDomainMinState(uint32_t Domain);
+uint32_t J813CpuFreqDomainLowestNonlinearState(uint32_t Domain);
 uint32_t J813CpuFreqDomainMaxState(uint32_t Domain);
 uint32_t J813CpuFreqDomainMembers(uint32_t Domain);
 uint32_t J813CpuFreqStateMhz(uint32_t Domain, uint32_t State);
+uint32_t J813CpuFreqMhzToNearestState(uint32_t Domain, uint32_t Mhz);
 
 bool J813CpuFreqDecodePState(uint64_t RegValue, uint32_t *OutState);
 bool J813CpuFreqEncodePState(uint32_t Domain, uint64_t CurrentReg,

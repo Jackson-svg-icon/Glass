@@ -116,6 +116,7 @@ struct agxw_g17_platform
      * (AppleAgxWddmG17Render.c) and the job options it uses. */
     PVOID render;
     ULONG render_split_us;
+    ULONG render_split_promote_us;
     ULONG render_gpc_perf;
     ULONG render_pb_blocks;
     struct agxw_g17_prewarm prewarm;
@@ -1782,10 +1783,10 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->config.perf_policy = AGXW_G17_PERF_NATIVE;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PerfPolicy", &value))
         p->config.perf_policy = value;
-    /* 0.48.0.0: extend GPU idle-off standby timer from 1.25 ms to 25 ms so
-     * 60 Hz DWM animations (16.67 ms cadence) do not cold-wake from power-off
-     * at 338 MHz between every frame. Set AgxwG17IdleOffUs=0 for 1250 us. */
-    p->config.idle_off_us = 25000u;
+    /* 0.51.0.0: extend GPU idle-off standby timer to 100 ms so 60 Hz DWM
+     * animations and interactive bursts do not cold-wake from power-off at
+     * 338 MHz between frames. Set AgxwG17IdleOffUs=0 for 1250 us. */
+    p->config.idle_off_us = 100000u;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17IdleOffUs", &value))
         p->config.idle_off_us = value;
     /* Every boot wait is measured on the counter at the rate CNTFRQ_EL0
@@ -1794,14 +1795,19 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->config.counter_hz = (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0);
     /* Job options for the WDDM submit path: split TA/fragment publication on
      * by default with a 45 us settle (safely above the 990-tick / 41.25 us TA
-     * bookkeeping boundary, paired with inline TA->Fragment handoff), GPC
-     * perf-state copy on, and 64 x 512 KiB (32 MiB) parameter buffer so heavy
-     * 3D scenes (>100K triangles/frame) never overflow TVB in split TA mode. */
+     * bookkeeping boundary, paired with inline TA->Fragment handoff), 5 ms
+     * adaptive split-to-paired promotion so mega-triangle passes (e.g. FurMark
+     * 2's 3.8M-9.6M tris/pass) can run M5 firmware partial renders on TVB OOM
+     * instead of deadlocking waiting for queue 11, GPC perf-state copy on, and
+     * 192 x 512 KiB (96 MiB) parameter buffer headroom. */
     p->render_split_us = 45u;
+    p->render_split_promote_us = 5000u;
     p->render_gpc_perf = 1u;
     p->render_pb_blocks = AGXW_G17_JOB_PB_BLOCKS_MAX;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitUs", &value))
         p->render_split_us = value;
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitPromoteUs", &value))
+        p->render_split_promote_us = value;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobGpcPerf", &value))
         p->render_gpc_perf = value != 0u;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobPbBlocks", &value))
@@ -1968,6 +1974,7 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                                               p->job_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u,
                                               p->job_split_us,
                                               NULL /* the boot's triangle runs no compute */,
+                                              0u,
                                               0u};
             struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
             /* PMC items 1-7: capture always; raise only when asked, for the jobs. */
@@ -2091,6 +2098,7 @@ NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter)
     if (!AgxwIsJ813UnifiedOwner(Adapter) || !Adapter->Stopping ||
         Adapter->J813UnifiedStopStage != 3u || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
+    AgxwG17RenderStopThermal(Adapter);
     r = agxw_g17_boot_stop_retained(AgxwG17SessionBoot(Adapter));
     if (r == 0)
     {
@@ -2179,6 +2187,7 @@ BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops
     Ops->flags = (p->render_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u) | AGXW_G17_JOB_ZEROED;
     Ops->split_delay_us = p->render_split_us;
     Ops->pb_block_count = p->render_pb_blocks;
+    Ops->split_promote_us = p->render_split_promote_us;
     return TRUE;
 }
 

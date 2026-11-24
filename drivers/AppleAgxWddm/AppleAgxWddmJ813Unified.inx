@@ -66,7 +66,8 @@ HKR,,AgxwDiagnosticHardwareProfile,%REG_DWORD%,1
 HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,AgxwG17NoUmd,AuroraD3D11Triton,AuroraD3D11Triton
 HKR,,UserModeDriverName,%REG_MULTI_SZ%,AgxwG17NoUmd.dll,"%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll"
 HKR,,VulkanDriverName,%REG_SZ%,"%13%\j813-icd.json"
-HKR,,AgxwFirstDrawLog,%REG_SZ%,"C:\ProgramData\AuroraFirstDraw\triton-umd.log"
+; Disabled in production installs to avoid synchronous NTFS logging from dwm.exe:
+; HKR,,AgxwFirstDrawLog,%REG_SZ%,"C:\ProgramData\AuroraFirstDraw\triton-umd.log"
 HKR,,AgxwJ813SnapshotSlotCache,%REG_DWORD%,1
 
 [AppleAgxWddmJ813Unified_Device.NT.Services]

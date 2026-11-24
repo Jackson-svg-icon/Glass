@@ -1162,13 +1162,19 @@ static int encode_allocator_records(struct agxw_g17_job *j, uint8_t *g)
 {
     const uint32_t nb = job_pb_blocks(j);
     const uint32_t pages = job_pb_pages(j);
-    uint32_t bases[AGXW_G17_JOB_PB_BLOCKS_MAX];
     int status;
     for (uint32_t b = 0; b < nb; b++)
-        if ((status = block_base(j, j->pb_blocks[b].va, &bases[b])) != 0)
+    {
+        uint32_t base;
+        if ((status = block_base(j, j->pb_blocks[b].va, &base)) != 0)
             return status;
+    }
     for (uint32_t b = 0; b < nb; b++)
-        put32(g, PM_BLOCKS + b * 8u, bases[b]);
+    {
+        uint32_t base;
+        (void)block_base(j, j->pb_blocks[b].va, &base);
+        put32(g, PM_BLOCKS + b * 8u, base);
+    }
     put32(g, PM_SHARED, nb);
     put32(g, PM_SHARED + 4u, nb);
     put32(g, PM_SHARED + 0x60u, 1u);
@@ -3039,14 +3045,30 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
         return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status));
     if (j->inflight_phase == AGXW_G17_JOB_PHASE_TA)
     {
-        /* Item 72: the fragment record once the TA retired, then the settle. */
+        /* Item 72: the fragment record once the TA retired, then the settle.
+         * When split_promote_us is configured and TA is still running past the
+         * threshold (with outer consumers caught up), publish queue 11 early
+         * without the fast-draw settle stall so M5 firmware can run partial
+         * renders on TVB OOM instead of deadlocking waiting for fragment. */
         const uint16_t head = (uint16_t)agxw_g17_graphics_pointer_head(generation);
+        int promote = 0;
         if (!split_ready(j, &g->split_ta_end))
         {
-            g->split_polls = j->inflight_polls;
-            if (generation == 1u)
-                j->trace.split_polls = j->inflight_polls;
-            return inflight_pending(j, generation);
+            if (j->ops.split_promote_us != 0u &&
+                job_wait_elapsed_us(j, j->inflight_since) >= j->ops.split_promote_us)
+            {
+                uint32_t outer[3];
+                read_outer(j, outer);
+                if (same3(outer, j->outer_head))
+                    promote = 1;
+            }
+            if (!promote)
+            {
+                g->split_polls = j->inflight_polls;
+                if (generation == 1u)
+                    j->trace.split_polls = j->inflight_polls;
+                return inflight_pending(j, generation);
+            }
         }
         g->split_polls = j->inflight_polls;
         if (generation == 1u)
@@ -3054,7 +3076,7 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
             j->trace.split_polls = j->inflight_polls;
             j->trace.split_ta_end = g->split_ta_end;
         }
-        if (j->boot->ops.stall_us)
+        if (!promote && j->boot->ops.stall_us)
             j->boot->ops.stall_us(j->boot->ops.context, split_delay(j));
         if ((status = agxw_g17_boot_poll(j->boot)) != 0)
             return inflight_failed(j, fail(j, AGXW_G17_JOB_ERR_FIRMWARE, (uint64_t)(int64_t)status));
@@ -3491,6 +3513,8 @@ _Static_assert(USER_OBJECTS ==
                    2u + USC_BLOCKS + AGXW_G17_JOB_PB_BLOCKS_MAX + 4u + 6u + 1u +
                        AGXW_G17_JOB_RETIRED_TARGETS,
                "complete job-owned mapping census");
+_Static_assert(AGXW_KERNEL_UAT_MAX_MAPPINGS >= USER_OBJECTS + 16u,
+               "device VM mapper must hold all job objects plus headroom");
 _Static_assert(AGXW_G17_JOB_JOURNAL == (1u << 8) && AGXW_G17_JOB_RETIRED_TARGETS == 2u * 8u,
                "bounded doubling from one page through the mapping limit");
 /* Every driver object the job placed in its VM (user_object), in build order. */
@@ -3566,10 +3590,11 @@ static int user_object_intact(const struct agxw_g17_job_object *o)
 uint32_t agxw_g17_job_collect_objects(struct agxw_g17_job *j,
                                      const struct agxw_g17_job_object **out, uint32_t capacity)
 {
-    struct agxw_g17_job_object *list[USER_OBJECTS];
+    struct agxw_g17_job_object **list;
     uint32_t n;
     if (j == NULL || out == NULL || !j->common_ready || j->faulted)
         return 0;
+    list = j->scratch_objects;
     n = user_objects(j, list);
     if (n == 0u || capacity < n)
         return 0;
@@ -3642,7 +3667,7 @@ uint32_t agxw_g17_job_collect_objects(struct agxw_g17_job *j,
 #define TIMESTAMPS_BYTES 16u
 int agxw_g17_job_scrub(struct agxw_g17_job *j)
 {
-    struct agxw_g17_job_object *objects[USER_OBJECTS];
+    struct agxw_g17_job_object **objects;
     uint64_t bytes = 0, umad[4];
     uint32_t count, pb[4];
     uint8_t *g;
@@ -3650,6 +3675,7 @@ int agxw_g17_job_scrub(struct agxw_g17_job *j)
 
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    objects = j->scratch_objects;
     j->scrub_detail = 0;
     if (!agxw_g17_job_handoff_ready(j))
     {
@@ -3738,8 +3764,8 @@ int agxw_g17_job_scrub_enforced(const struct agxw_g17_job *j)
 int agxw_g17_job_rebind_ex(struct agxw_g17_job *j, const struct agxw_g17_job_vm *vm, uint32_t flags)
 {
     static const struct ntasi_agx_uat_params geometry = {42, 42};
-    struct agxw_g17_job_object *objects[USER_OBJECTS];
-    uint8_t obj_state[USER_OBJECTS]; /* 0 = all unmapped, 1 = all aliased, 2 = partial */
+    struct agxw_g17_job_object **objects;
+    uint8_t *obj_state; /* 0 = all unmapped, 1 = all aliased, 2 = partial */
     const int allow_aliased = (flags & AGXW_G17_JOB_REBIND_ALLOW_ALIASED) != 0u;
     const int no_scrub = (flags & AGXW_G17_JOB_REBIND_NO_SCRUB) != 0u;
     uint32_t count;
@@ -3747,6 +3773,8 @@ int agxw_g17_job_rebind_ex(struct agxw_g17_job *j, const struct agxw_g17_job_vm 
     if (j == NULL || vm == NULL ||
         (flags & ~(AGXW_G17_JOB_REBIND_NO_SCRUB | AGXW_G17_JOB_REBIND_ALLOW_ALIASED)) != 0u)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    objects = j->scratch_objects;
+    obj_state = j->scratch_obj_state;
     j->handoff_detail = 0;
     if (!agxw_g17_job_handoff_ready(j))
     {

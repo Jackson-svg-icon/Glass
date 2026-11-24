@@ -1797,7 +1797,7 @@ static int32_t failing_table_allocate(void *c, uint32_t level, struct agxw_kerne
 static struct agxw_g17_job *job, *job2;
 static struct agxw_g17_bundle bundle;
 static struct agxw_g17_job_expect expectation;
-static struct agxw_g17_job_ops job_ops = {&jm, job_allocate, AGXW_G17_JOB_GPC_PERF, 0, job_read_physical, 0};
+static struct agxw_g17_job_ops job_ops = {&jm, job_allocate, AGXW_G17_JOB_GPC_PERF, 0, job_read_physical, 0, 0};
 /* (declared above for the model's doorbell checks) */
 static int happy_allocations;
 

@@ -2784,6 +2784,7 @@ static NTSTATUS AgxwJ813StopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
         KeLeaveCriticalRegion();
     }
     if (Adapter->J813UnifiedStopStage == 2u) {
+        AgxwG17RenderStopThermal(Adapter);
         if (!AgxwG17SessionPrewarmQuiesce(Adapter) ||
             !AgxwCompletionCloseDeferredForPnpSleep(Adapter)) {
             status = STATUS_DEVICE_BUSY; goto Failed;
@@ -2912,6 +2913,8 @@ static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVs
     }
     if (!AgxwCompletionCancelDeferred(Adapter))
         (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
+    AgxwG17RenderStopThermal(Adapter);
+    AgxwDisplayQuiesceSnapshotTelemetry(Adapter, FALSE);
     if (WaitVsyncWorker) {
         PEX_TIMER schedTimer = (PEX_TIMER)InterlockedExchangePointer(
             (PVOID volatile *)&Adapter->SchedulerCompletionExTimer, NULL);
@@ -3083,6 +3086,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
         return allocationStatus;
     /* G17 render (A7): the job-memory prewarm journals through this adapter;
      * it must be done with it before the adapter is freed below. */
+    AgxwG17RenderStopThermal(adapter);
     if (!AgxwG17SessionPrewarmQuiesce(adapter) || !AgxwCompletionCancelDeferred(adapter))
     {
         KeEnterCriticalRegion();

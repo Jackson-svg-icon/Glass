@@ -34,11 +34,11 @@
 /* G17 completion timer rates:
  * - When Pillar 1 hardware GPU completion IRQ (AIC 1126/1130) is active, the
  *   ISR->HighImportance DPC->LOW_REALTIME_PRIORITY completion thread wakes
- *   immediately; the timer stays at 100 us during no-IRQ phases (TA split,
- *   compute install, or signalled memory settle), 1 ms while fences are in
- *   flight (eliminating watchdog races), and 250 ms when idle.
- * - On legacy no-IRQ firmware (0 interrupts), use 100 us busy / 16 ms idle. */
-#define AGXW_G17_HARDWARE_POLL_BUSY_100NS (1000ll)
+ *   immediately; the timer uses 250 us during no-IRQ phases (TA split fallback
+ *   after the bounded 300 us watch, compute install, or signalled memory
+ *   settle), 4 ms while fences are in flight, and 250 ms when idle.
+ * - On legacy no-IRQ firmware (0 interrupts), use 250 us busy / 16 ms idle. */
+#define AGXW_G17_HARDWARE_POLL_BUSY_100NS (2500ll)
 #define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (4ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (250ll * AGXW_100NS_PER_MS)
@@ -1817,6 +1817,7 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
     PAGXW_COMPLETION_THREAD_STATE thread_state =
         (PAGXW_COMPLETION_THREAD_STATE)StartContext;
     PAGXW_ADAPTER adapter = thread_state->Adapter;
+    BOOLEAN ta_miss_streak = FALSE;
 
     /* Elevate to LOW_REALTIME_PRIORITY (16) so GPU completion retirement
      * preempts background normal-priority CPU load instead of stalling in
@@ -1836,6 +1837,7 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                 LONG state;
 
                 if (!skip_initial_pass) {
+                    ta_miss_streak = FALSE;
                     AgxwCompletionHardwarePollExecutePass(adapter);
                     if (InterlockedCompareExchange(
                             &adapter->HardwareCompletionPollWorkQueued, 1, 2) == 2) {
@@ -1849,16 +1851,18 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                 skip_initial_pass = FALSE;
                 /* Lockless split-TA watch outside DeviceLock: when G17 split
                  * mode is waiting for TA completion (no TA IRQ on 25G76),
-                 * poll the immutable TA timestamp/outer words on this dedicated
-                 * realtime thread (10 us for the first 1500 us, then 25 us up
-                 * to AgxwG17TaPollMaxUs, default 4000 us) instead of waiting
-                 * for Windows' ExSetTimer tick. */
+                 * poll the immutable TA timestamp/outer words briefly (default
+                 * 300 us on initial wake, 20 us on timer follow-up wakes) and
+                 * then yield to the 250 us EX_TIMER_HIGH_RESOLUTION timer so
+                 * this priority-16 thread never starves DWM or input. */
                 if (InterlockedCompareExchange(&thread_state->Stop, 0, 0) == 0 &&
                     AgxwUsesG17Backend(adapter) &&
                     !adapter->Stopping && !adapter->PnpRetainedStop &&
                     adapter->Started &&
                     AgxwG17RenderHasTaWatch(adapter)) {
-                    const ULONG max_us = AgxwG17RenderTaPollMaxUs(adapter);
+                    const ULONG raw_max_us = AgxwG17RenderTaPollMaxUs(adapter);
+                    const ULONG max_us =
+                        ta_miss_streak && raw_max_us > 20u ? 20u : raw_max_us;
                     BOOLEAN ta_rerun = FALSE;
                     ULONG elapsed_us = 0u;
 
@@ -1885,6 +1889,7 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                         elapsed_us += step_us;
                     }
                     if (ta_rerun) {
+                        ta_miss_streak = FALSE;
                         if (InterlockedCompareExchange(
                                 &adapter->HardwareCompletionPollWorkQueued, 1, 2) == 2) {
                             (void)InterlockedExchange(
@@ -1893,10 +1898,17 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                         continue;
                     }
                     if (elapsed_us >= max_us && AgxwG17RenderHasTaWatch(adapter)) {
-                        AgxwG17RenderNoteTaPollOutcome(adapter, FALSE);
+                        if (!ta_miss_streak) {
+                            AgxwG17RenderNoteTaPollOutcome(adapter, FALSE);
+                            ta_miss_streak = TRUE;
+                        }
                         (void)AgxwCompletionArmHardwarePollInternal(
                             adapter, FALSE, TRUE);
+                    } else {
+                        ta_miss_streak = FALSE;
                     }
+                } else {
+                    ta_miss_streak = FALSE;
                 }
                 state = InterlockedCompareExchange(
                     &adapter->HardwareCompletionPollWorkQueued, 0, 1);
