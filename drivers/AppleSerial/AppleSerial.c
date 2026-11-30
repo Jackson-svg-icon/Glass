@@ -551,6 +551,7 @@ AppleSerialEvtDeviceAdd(
     apple_serial_ring_init(&context->TxRing, context->TxRingStorage,
                            sizeof(context->TxRingStorage));
     apple_serial_pending_read_init(&context->PendingReadState);
+    KeInitializeSpinLock(&context->WaitMaskLock);
     AppleSerialLoadParameters(Driver, context);
 
     status = AppleSerialResolvePortName(device, context);
@@ -571,6 +572,13 @@ AppleSerialEvtDeviceAdd(
     queueConfig.EvtIoDeviceControl = AppleSerialEvtIoDeviceControl;
     status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES,
                               WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchManual);
+    queueConfig.PowerManaged = WdfFalse;
+    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES,
+                              &context->WaitMaskQueue);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -765,6 +773,44 @@ AppleSerialEvtD0Entry(
     return STATUS_SUCCESS;
 }
 
+static VOID
+AppleSerialCompleteWaitOnMask(
+    PAPPLE_SERIAL_CONTEXT Context,
+    ULONG EventBits,
+    BOOLEAN ForceZero
+    )
+{
+    WDFREQUEST waitReq = NULL;
+    KIRQL oldIrql;
+    ULONG fired = 0;
+
+    if (Context->WaitMaskQueue == NULL)
+        return;
+
+    KeAcquireSpinLock(&Context->WaitMaskLock, &oldIrql);
+    if (ForceZero) {
+        fired = 0;
+        (void)WdfIoQueueRetrieveNextRequest(Context->WaitMaskQueue, &waitReq);
+    } else {
+        fired = EventBits & Context->WaitMask;
+        if (fired != 0)
+            (void)WdfIoQueueRetrieveNextRequest(Context->WaitMaskQueue, &waitReq);
+    }
+    KeReleaseSpinLock(&Context->WaitMaskLock, oldIrql);
+
+    if (waitReq != NULL) {
+        PULONG out = NULL;
+        NTSTATUS st = WdfRequestRetrieveOutputBuffer(waitReq, sizeof(*out),
+                                                     (PVOID *)&out, NULL);
+        if (NT_SUCCESS(st) && out != NULL) {
+            *out = fired;
+            WdfRequestCompleteWithInformation(waitReq, STATUS_SUCCESS, sizeof(*out));
+        } else {
+            WdfRequestComplete(waitReq, NT_SUCCESS(st) ? STATUS_BUFFER_TOO_SMALL : st);
+        }
+    }
+}
+
 NTSTATUS
 AppleSerialEvtD0Exit(
     WDFDEVICE Device,
@@ -825,6 +871,7 @@ AppleSerialEvtD0Exit(
         if (status != STATUS_CANCELLED)
             WdfRequestComplete(pendingRequest, STATUS_DEVICE_NOT_READY);
     }
+    AppleSerialCompleteWaitOnMask(context, 0, TRUE);
 
     SERIAL_LOG(DPFLTR_INFO_LEVEL,
                "stage=d0-exit tx=%lu rx=%lu rx-sw-overrun=%lu "
@@ -906,8 +953,10 @@ AppleSerialEvtRxPollTimer(
     context->PollTimerBytesReceived += (ULONG)received;
     WdfInterruptReleaseLock(context->Interrupt);
 
-    if (received > 0)
+    if (received > 0) {
         AppleSerialCompletePendingRead(context, TRUE);
+        AppleSerialCompleteWaitOnMask(context, SERIAL_EV_RXCHAR, FALSE);
+    }
 }
 
 VOID
@@ -918,9 +967,15 @@ AppleSerialEvtInterruptDpc(
 {
     WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
     PAPPLE_SERIAL_CONTEXT context = AppleSerialGetContext(device);
+    BOOLEAN hasRx;
 
     UNREFERENCED_PARAMETER(AssociatedObject);
+    WdfInterruptAcquireLock(context->Interrupt);
+    hasRx = apple_serial_ring_count(&context->RxRing) > 0;
+    WdfInterruptReleaseLock(context->Interrupt);
     AppleSerialCompletePendingRead(context, TRUE);
+    if (hasRx)
+        AppleSerialCompleteWaitOnMask(context, SERIAL_EV_RXCHAR, FALSE);
 }
 
 VOID
@@ -1107,6 +1162,8 @@ AppleSerialEvtIoWrite(
 
     status = AppleSerialTransmitBuffer(context, (const UCHAR *)buffer, Length,
                                        &written);
+    if (NT_SUCCESS(status) && written > 0)
+        AppleSerialCompleteWaitOnMask(context, SERIAL_EV_TXEMPTY, FALSE);
     WdfRequestCompleteWithInformation(Request, status, written);
 }
 
@@ -1446,23 +1503,68 @@ AppleSerialEvtIoDeviceControl(
 
     case IOCTL_SERIAL_SET_WAIT_MASK: {
         PULONG in;
+        WDFREQUEST oldWait = NULL;
+        KIRQL oldIrql;
 
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in,
                                                NULL);
         if (!NT_SUCCESS(status))
             break;
+
+        KeAcquireSpinLock(&context->WaitMaskLock, &oldIrql);
         context->WaitMask = *in;
+        if (context->WaitMaskQueue != NULL)
+            (void)WdfIoQueueRetrieveNextRequest(context->WaitMaskQueue, &oldWait);
+        KeReleaseSpinLock(&context->WaitMaskLock, oldIrql);
+
+        if (oldWait != NULL) {
+            PULONG out = NULL;
+            NTSTATUS waitSt = WdfRequestRetrieveOutputBuffer(oldWait, sizeof(*out),
+                                                             (PVOID *)&out, NULL);
+            if (NT_SUCCESS(waitSt) && out != NULL) {
+                *out = 0;
+                WdfRequestCompleteWithInformation(oldWait, STATUS_SUCCESS, sizeof(*out));
+            } else {
+                WdfRequestComplete(oldWait, NT_SUCCESS(waitSt) ? STATUS_BUFFER_TOO_SMALL : waitSt);
+            }
+        }
         status = STATUS_SUCCESS;
         break;
     }
 
-    case IOCTL_SERIAL_WAIT_ON_MASK:
-        /* Not implemented: event-driven WaitCommEvent-style waiting needs
-         * its own cancel-safe pended-request machinery distinct from the
-         * blocking-read path above. Documented gap, fails closed rather
-         * than silently returning a fabricated event mask. */
-        status = STATUS_NOT_SUPPORTED;
+    case IOCTL_SERIAL_WAIT_ON_MASK: {
+        PULONG out = NULL;
+        ULONG queued = 0;
+        KIRQL oldIrql;
+
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out),
+                                                (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status))
+            break;
+
+        if (context->WaitMaskQueue == NULL) {
+            status = STATUS_INVALID_DEVICE_STATE;
+            break;
+        }
+
+        KeAcquireSpinLock(&context->WaitMaskLock, &oldIrql);
+        if (context->WaitMask == 0) {
+            KeReleaseSpinLock(&context->WaitMaskLock, oldIrql);
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        (void)WdfIoQueueGetState(context->WaitMaskQueue, &queued, NULL);
+        if (queued > 0) {
+            KeReleaseSpinLock(&context->WaitMaskLock, oldIrql);
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        status = WdfRequestForwardToIoQueue(Request, context->WaitMaskQueue);
+        KeReleaseSpinLock(&context->WaitMaskLock, oldIrql);
+        if (NT_SUCCESS(status))
+            return;
         break;
+    }
 
     case IOCTL_SERIAL_SET_BREAK_ON:
     case IOCTL_SERIAL_SET_BREAK_OFF:

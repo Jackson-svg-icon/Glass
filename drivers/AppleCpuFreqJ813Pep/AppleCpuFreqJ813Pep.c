@@ -244,11 +244,11 @@ PepProcessorNotify(PEPHANDLE Handle, ULONG Notification, PVOID Data)
         if (p->DomainId >= J813_CPUFREQ_DOMAIN_COUNT)
             return FALSE;
         p->CoordinationType = PROCESSOR_DOMAIN_COORDINATION_SW_ANY;
-        p->IdleProcessorsDiscounted = FALSE;
-        p->SchedulerDirectedTransitionsSupported = FALSE;
+        p->IdleProcessorsDiscounted = TRUE;
+        p->SchedulerDirectedTransitionsSupported = TRUE;
         p->AffinitizePerfSet = FALSE;
-        p->WorstCaseTransitionLatency = 400;
-        p->WorstCaseTransitionOverhead = 400;
+        p->WorstCaseTransitionLatency = 30;
+        p->WorstCaseTransitionOverhead = 20;
         return TRUE;
     }
 

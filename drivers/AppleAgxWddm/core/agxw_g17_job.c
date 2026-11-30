@@ -2098,7 +2098,11 @@ static void rebuild_frame(struct agxw_g17_job *j, uint32_t generation)
 {
     uint8_t *g = j->graph.cpu;
     const uint32_t stamp = generation * 0x100u;
-    memcpy(g, j->descriptor_template, SCHEDULER);
+    /* Copy only the live TA (0x9c0) and Fragment (0x2240) descriptors to WC
+     * memory; inter-descriptor padding in [0..SCHEDULER) is zero-initialized
+     * at job allocation and never modified. */
+    memcpy(g + TA, j->descriptor_template + TA, AGXW_G17_TA_DESCRIPTOR_SIZE);
+    memcpy(g + FRAGMENT, j->descriptor_template + FRAGMENT, AGXW_G17_FRAGMENT_DESCRIPTOR_SIZE);
     memset(g + SCHEDULER, 0, 0xc8u);
     put64(g, SCHEDULER, SIGNALS_HIGH + SUBMITTED);
     put32(g, SCHEDULER + 0x10u, 0x50u);
@@ -2367,8 +2371,8 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         if ((status = apply_owned_state(j)) != 0)
             goto failed;
         /* Encode directly into cached L1 descriptor_template so rebuild_frame()
-         * streams to write-combined j->graph.cpu once without a 32 KiB WC readback. */
-        memset(j->descriptor_template, 0, SCHEDULER);
+         * streams only the live TA/Fragment ranges to WC j->graph.cpu. Both
+         * build_*_descriptor_base() helpers zero their full output spans. */
         if ((status = encode_descriptors(j, j->descriptor_template)) != 0)
             goto failed;
     }
@@ -2376,10 +2380,10 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     rebuild_frame(j, generation);
     if ((status = owned_stamps(j, generation)) != 0)
         goto failed;
-    memset(j->rgba, 0, sizeof(j->rgba));
     j->trace.oracle_passed = j->trace.output_matches = 0;
     if (expect != NULL)
     {
+        memset(j->rgba, 0, sizeof(j->rgba));
         /* Items 57, 77: only the test path refills the output with the sentinel. */
         for (uint64_t off = 0; off < AGXW_G17_TRIANGLE_BYTES; off += PAGE)
         {

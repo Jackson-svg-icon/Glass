@@ -1805,6 +1805,20 @@ NTSTATUS AppleDisplayJ813OwnerTryStop(VOID)
  * so does the run: it is marked stopped under the lock and never freed or
  * unmapped, so a power call that raced the stop finds it intact and does
  * nothing. One owner per boot (item 36). */
+static volatile LONG J813sHvFbPaused;
+
+static VOID J813sHvFbShadowCtl(ULONG64 Action)
+{
+#if defined(_M_ARM64) && defined(__clang__)
+    register ULONG64 x0 __asm__("x0") = 0x4155524146424354ULL; /* HV_FB_SHADOW_CTL_MAGIC */
+    register ULONG64 x1 __asm__("x1") = Action;
+    __asm__ __volatile__("hvc #0" : "+r"(x0) : "r"(x1) : "memory");
+    (VOID)x0;
+#else
+    UNREFERENCED_PARAMETER(Action);
+#endif
+}
+
 VOID AppleDisplayJ813OwnerStop(VOID)
 {
     PJ813S_RUN Run = J813sOwner;
@@ -1837,6 +1851,8 @@ VOID AppleDisplayJ813OwnerStop(VOID)
      * draws into it again. */
     if (!Run->External.active)
         (VOID)asi_j813_owner_flip_disable(&Run->Owner, Run->Session);
+    if (InterlockedExchange(&J813sHvFbPaused, 0) != 0)
+        J813sHvFbShadowCtl(0ULL);
     /* External pages remain retained: Stop is not a scanout barrier. */
     Size = J813sSerialize(Run);
     J813sUnlock(Run);
@@ -1992,6 +2008,8 @@ NTSTATUS AppleDisplayJ813ScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
     } else {
         Status = J813sExternalStatus(asi_j813_external_present(&Run->External,
             (uint64_t)(ULONG_PTR)Handle, Run->Owner.saved_nits, SwapId));
+        if (NT_SUCCESS(Status) && InterlockedCompareExchange(&J813sHvFbPaused, 1, 0) == 0)
+            J813sHvFbShadowCtl(1ULL);
     }
     if (Run->External.pending) {
         (VOID)InterlockedExchange(&Run->PendingSwap, 1);

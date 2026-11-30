@@ -413,6 +413,8 @@ typedef struct _AGXW_G17R_STATE {
     AGXW_G17_UMA_SLAB **UmaCpuBuckets;
     AGXW_G17_UMA_SLAB **UmaSharedBuckets;
     AGXW_G17_UMA_SLAB *UmaRetireHead;
+    AGXW_G17_UMA_SLAB *UmaFreeHead;
+    ULONG UmaFreeCount;
     volatile LONG UmaSlabsLive;
     volatile LONG UmaSlabsPeak;
     volatile LONG UmaSlabsLeased;
@@ -2630,29 +2632,60 @@ static ULONG AgxwG17rUmaSharedBucket(uint64_t Pa0)
     return (ULONG)((page ^ (page >> 12) ^ (page >> 24)) & (AGXW_G17R_UMA_BUCKETS - 1u));
 }
 
+#define AGXW_G17R_UMA_POOL_MAX 32u
+#define AGXW_G17R_UMA_RETIRE_BATCH 16L
+
 _Use_decl_annotations_
 VOID AgxwG17RenderDrainRetiredUmaSlabsLocked(PAGXW_ADAPTER Adapter, BOOLEAN FlushTlbFirst)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     AGXW_G17_UMA_SLAB *slab;
 
-    if (st == NULL || st->UmaRetireHead == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (st == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
-    if (FlushTlbFirst && InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0)
-        AgxwG17SessionTlbiAll();
-    slab = st->UmaRetireHead;
-    st->UmaRetireHead = NULL;
-    while (slab != NULL)
+    if (st->UmaRetireHead != NULL)
     {
-        AGXW_G17_UMA_SLAB *next = slab->RetireNext;
-        MmFreeContiguousMemorySpecifyCache(slab->RawBase, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
-        ExFreePoolWithTag(slab, AGXW_G17R_UMA_TAG);
-        (VOID)InterlockedDecrement(&st->UmaRetirePending);
-        (VOID)InterlockedDecrement(&st->UmaSlabsLive);
-        (VOID)InterlockedIncrement(&st->UmaSlabsFreed);
-        slab = next;
+        if (FlushTlbFirst && InterlockedCompareExchange(&Adapter->G17GpuOff, 0, 0) == 0)
+            AgxwG17SessionTlbiAll();
+        slab = st->UmaRetireHead;
+        st->UmaRetireHead = NULL;
+        while (slab != NULL)
+        {
+            AGXW_G17_UMA_SLAB *next = slab->RetireNext;
+            slab->RetireNext = NULL;
+            (VOID)InterlockedDecrement(&st->UmaRetirePending);
+            if (st->UmaFreeCount < AGXW_G17R_UMA_POOL_MAX && !Adapter->Stopping)
+            {
+                slab->RetireNext = st->UmaFreeHead;
+                st->UmaFreeHead = slab;
+                st->UmaFreeCount++;
+            }
+            else
+            {
+                MmFreeContiguousMemorySpecifyCache(slab->RawBase, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
+                ExFreePoolWithTag(slab, AGXW_G17R_UMA_TAG);
+                (VOID)InterlockedDecrement(&st->UmaSlabsLive);
+                (VOID)InterlockedIncrement(&st->UmaSlabsFreed);
+            }
+            slab = next;
+        }
+        (VOID)InterlockedExchange(&st->JournalDirty, 1);
     }
-    (VOID)InterlockedExchange(&st->JournalDirty, 1);
+    if (Adapter->Stopping && st->UmaFreeHead != NULL)
+    {
+        slab = st->UmaFreeHead;
+        st->UmaFreeHead = NULL;
+        st->UmaFreeCount = 0u;
+        while (slab != NULL)
+        {
+            AGXW_G17_UMA_SLAB *next = slab->RetireNext;
+            MmFreeContiguousMemorySpecifyCache(slab->RawBase, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
+            ExFreePoolWithTag(slab, AGXW_G17R_UMA_TAG);
+            (VOID)InterlockedDecrement(&st->UmaSlabsLive);
+            (VOID)InterlockedIncrement(&st->UmaSlabsFreed);
+            slab = next;
+        }
+    }
 }
 
 _Use_decl_annotations_
@@ -2680,7 +2713,9 @@ VOID AgxwG17RenderFlushAsidLocked(PAGXW_ADAPTER Adapter, uint32_t Context)
                                          : (st->Vm[v].Context == Context)))
                 st->Vm[v].LastTlbFlushSeq = st->PteChangeSeqGen;
         }
-        if (st->UmaRetireHead != NULL)
+        if (st->UmaRetireHead != NULL &&
+            (Context == 0u ||
+             InterlockedCompareExchange(&st->UmaRetirePending, 0, 0) >= AGXW_G17R_UMA_RETIRE_BATCH))
             AgxwG17RenderDrainRetiredUmaSlabsLocked(Adapter, Context != 0u);
         (VOID)InterlockedIncrement(&st->FlushTlb);
         (VOID)InterlockedExchange(&st->JournalDirty, 1);
@@ -2740,7 +2775,8 @@ VOID AgxwG17RenderFlushTlbForRootLocked(PAGXW_ADAPTER Adapter, HANDLE Process,
     ULONG v;
 
     if (st == NULL || Process == NULL || RootPhysical == 0u ||
-        st->UmaRetireHead != NULL)
+        (st->UmaRetireHead != NULL &&
+         InterlockedCompareExchange(&st->UmaRetirePending, 0, 0) >= AGXW_G17R_UMA_RETIRE_BATCH))
     {
         AgxwG17RenderNoteFlushTlb(Adapter);
         return;
@@ -2835,6 +2871,38 @@ NTSTATUS AgxwG17RenderLeaseShadowPageEx(
                 return STATUS_SUCCESS;
             }
         }
+    }
+
+    if (st->UmaFreeHead != NULL)
+    {
+        slab = st->UmaFreeHead;
+        st->UmaFreeHead = slab->RetireNext;
+        slab->RetireNext = NULL;
+        st->UmaFreeCount--;
+        raw = slab->RawBase;
+        aligned = slab->AlignedCpu;
+        pa = slab->Physical;
+        RtlZeroMemory(aligned, AGXW_G17R_PAGE);
+        KeMemoryBarrier();
+        slab->CpuNext = NULL;
+        slab->SharedNext = NULL;
+        slab->RefCount = 1;
+        slab->Shared = trackShared;
+        if (trackShared)
+        {
+            ULONG sBucket = AgxwG17rUmaSharedBucket(SourcePa[0]);
+            for (SIZE_T i = 0u; i < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; i++)
+                slab->SourcePa[i] = SourcePa[i];
+            slab->SharedNext = st->UmaSharedBuckets[sBucket];
+            st->UmaSharedBuckets[sBucket] = slab;
+        }
+        cpuBucket = AgxwG17rUmaCpuBucket(aligned);
+        slab->CpuNext = st->UmaCpuBuckets[cpuBucket];
+        st->UmaCpuBuckets[cpuBucket] = slab;
+        (VOID)InterlockedIncrement(&st->UmaSlabsLeased);
+        *Physical = pa;
+        *CpuAddress = aligned;
+        return STATUS_SUCCESS;
     }
 
     low.QuadPart = 0;
@@ -3561,6 +3629,7 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                                 const struct ntasi_kmd_uapi_cmd_header *Header,
                                 const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId,
                                 AGXW_PRIMARY_WRITE_SET *PrimaryWrites,
+                                BOOLEAN SkipPrimaryRevalidate,
                                 BOOLEAN *Lost)
 {
     ULONG where = AGXW_G17R_WHERE(Slot, Vm->Context, 0);
@@ -3595,6 +3664,7 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     {
         (VOID)InterlockedIncrement(&St->ObjectsCheckSkipped);
     }
+    if (!SkipPrimaryRevalidate)
     {
         NTSTATUS status = AgxwPrimaryWritesValidateLocked(St->Adapter, PrimaryWrites, TRUE);
         if (!NT_SUCCESS(status)) return status;
@@ -4127,7 +4197,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     /* Generation 1 repeats the command open translated (the replayed path). */
     status = AgxwG17rPublish(st, vm, VmId, &header, first && !compute ? NULL : payload,
                              first && !compute ? 0u : header.size, SubmissionFenceId, Context->ContextId,
-                             primaryWrites,
+                             primaryWrites, TRUE,
                              &lost);
     if (lost)
     {
@@ -4577,7 +4647,7 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
                                                    p->ContextId, &lost);
             if (NT_SUCCESS(status))
                 status = AgxwG17rPublish(St, nextVm, nextSlot, &p->Header, p->Payload, p->Bytes,
-                                         p->Fence, p->ContextId, primaryWrites, &lost);
+                                         p->Fence, p->ContextId, primaryWrites, FALSE, &lost);
         }
         if (NT_SUCCESS(status))
         {
@@ -4761,7 +4831,7 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
         vm->PendingCount--;
         f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, Slot);
         status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes, p->Fence,
-                                 p->ContextId, primaryWrites, &lost);
+                                 p->ContextId, primaryWrites, FALSE, &lost);
         if (NT_SUCCESS(status))
         {
             if (f != NULL)

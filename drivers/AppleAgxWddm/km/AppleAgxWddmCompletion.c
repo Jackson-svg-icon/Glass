@@ -1884,7 +1884,7 @@ static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
                             ta_rerun = TRUE;
                             break;
                         }
-                        step_us = elapsed_us < 1500u ? 10u : 25u;
+                        step_us = elapsed_us < 200u ? 5u : (elapsed_us < 1500u ? 10u : 25u);
                         KeStallExecutionProcessor(step_us);
                         elapsed_us += step_us;
                     }
