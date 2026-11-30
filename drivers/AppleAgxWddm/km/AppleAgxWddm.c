@@ -3193,9 +3193,11 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     /* FIRST, before every guard. A zero here is only evidence that the line is
      * undelivered if nothing could have skipped the count. */
     (VOID)InterlockedIncrement(&adapter->IsrEntries);
-    (VOID)InterlockedIncrement(
-        &adapter->IsrMessageCounts[MessageNumber < 7u ? MessageNumber : 7u]);
-    (VOID)InterlockedExchange(&adapter->IsrLastMessage, (LONG)MessageNumber);
+    if (AgxwDiagnosticsCountersEnabled(adapter)) {
+        (VOID)InterlockedIncrement(
+            &adapter->IsrMessageCounts[MessageNumber < 7u ? MessageNumber : 7u]);
+        (VOID)InterlockedExchange(&adapter->IsrLastMessage, (LONG)MessageNumber);
+    }
 
     /* 0.45.0.0 Pillar 1: J813 G17 hardware GPU completion IRQ (AIC 1126 GFX /
      * AIC 1130 GFX1 -> GSIV 998/999). Never falls through to G14 MailboxRing

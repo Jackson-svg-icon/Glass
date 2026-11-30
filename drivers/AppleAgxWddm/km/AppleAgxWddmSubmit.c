@@ -963,6 +963,12 @@ static NTSTATUS AgxwSubmitG17Locked(
     RtlZeroMemory(&header, sizeof(header));
     read_context.Adapter = Adapter;
     read_context.VmId = vm_id;
+    /* Wave 3: match AgxwG17rReadPhysical — DMA command buffers are coherent on
+     * G17 UMA so MmCopyMemory(MM_COPY_MEMORY_PHYSICAL) avoids System-PTE alloc
+     * and cross-CPU TLB shootdown IPIs, while keeping MmMapLockedPagesSpecifyCache
+     * as fallback if MmCopyMemory ever fails. */
+    KeMemoryBarrier();
+    read_context.PhysicalCoherent = TRUE;
     source.read64 = AgxwSubmitG17Read64;
     source.read = AgxwSubmitReadPhysical;
     source.context = &read_context;
@@ -8409,7 +8415,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             InterlockedCompareExchange(&adapter->SubmitScratchInUse, 1, 0) == 0) {
             scratch_owned = TRUE;
             cmdbuf = (uint8_t *)adapter->SubmitScratchCmdbuf;
-            RtlZeroMemory(cmdbuf, cmdbuf_capacity);
+            /* cmdbuf is NOT pre-zeroed: agxw_dma_fetch_command_profile enforces
+             * sizeof(header) + header.cmdbuf_size == DmaBufferSize (so
+             * header.cmdbuf_size == cmdbuf_capacity) and overwrites the entire
+             * span before any consumer reads it. */
             if (!is_g17) {
                 preflight = (struct agxw_submit_preflight *)
                     adapter->SubmitScratchPreflight;

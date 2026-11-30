@@ -1136,6 +1136,7 @@ VOID AgxwSetRootPageTable(
                 AGXW_SET_ROOT_DETAIL_ENTRY_COUNT, FALSE, TRUE);
             return;
         }
+        AgxwBumpUatMutationGenerationLocked(adapter);
         AgxwG17RenderNoteSetRootLocked(
             adapter, AGXW_SET_ROOT_ENTRY_COUNT_HONOURED, STATUS_SUCCESS,
             (LONG)valid_before, pSetPageTable->NumEntries);
@@ -1154,6 +1155,8 @@ VOID AgxwSetRootPageTable(
     if (g17) {
         NTSTATUS g17_status =
             AgxwG17RenderSetRootLocked(adapter, vm_id, published_root);
+        if (NT_SUCCESS(g17_status))
+            AgxwBumpUatMutationGenerationLocked(adapter);
         /* REFUSALS-FATAL bug 4: the backend's two answers about this VM's
          * slot alone (AppleAgxWddm.h) cost this process its device: nothing
          * was published, TTBAT is as it was, the process is marked, the

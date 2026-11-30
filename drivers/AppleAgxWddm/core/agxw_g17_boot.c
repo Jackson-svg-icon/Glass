@@ -1205,7 +1205,13 @@ static void log_report(struct agxw_g17_boot *b, uint32_t role, uint32_t channel,
         e->channel = channel;
         e->ordinal = log->ordinals[role & 1u][channel & 1u];
         e->slot = slot;
-        e->counter = b->ops.counter ? b->ops.counter(b->ops.context) : 0u;
+        /* Avoid trapped CNTPCT_EL0 VM exits for high-frequency runtime trace
+         * records on channel 1 (firmware timestamps live in e->raw). Keep the
+         * counter for channel 0 (capped at 24 entries, includes recovery) and
+         * during boot before RUNNING. */
+        e->counter = (b->ops.counter && (channel == 0u || !b->running))
+                         ? b->ops.counter(b->ops.context)
+                         : 0u;
         memcpy(e->raw, record, AGXW_G17_REPORT_BYTES);
     }
     log->ordinals[role & 1u][channel & 1u]++;
@@ -1579,6 +1585,37 @@ int agxw_g17_boot_reports_pending(struct agxw_g17_boot *b)
             uint32_t producer = ld32(p, cursor + 0x20u);
             if (consumer < capacity && producer < capacity && consumer != producer)
                 return 1;
+        }
+    }
+    return 0;
+}
+
+int agxw_g17_boot_reports_need_wake(struct agxw_g17_boot *b)
+{
+    uint8_t *p;
+    if (!usable(b))
+        return 0;
+    p = private_cpu(b);
+    if (p == NULL)
+        return 0;
+    for (uint32_t role = 0; role < AGXW_G17_ROLES; role++)
+    {
+        for (uint32_t c = 0; c < 2u; c++)
+        {
+            size_t cursor = status_a[role] + report_channels[c].cursor;
+            uint32_t capacity = report_channels[c].capacity;
+            uint32_t consumer = ld32(p, cursor);
+            uint32_t producer = ld32(p, cursor + 0x20u);
+            if (consumer < capacity && producer < capacity && consumer != producer)
+            {
+                if (role == AGXW_G17_ROLE_GFX1 && c == 1u)
+                {
+                    uint32_t depth = (producer + capacity - consumer) % capacity;
+                    if (depth < 256u)
+                        continue;
+                }
+                return 1;
+            }
         }
     }
     return 0;

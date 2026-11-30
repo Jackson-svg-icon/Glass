@@ -36,7 +36,8 @@
  *   ISR->HighImportance DPC->LOW_REALTIME_PRIORITY completion thread wakes
  *   immediately; the timer uses 250 us during no-IRQ phases (TA split fallback
  *   after the bounded 300 us watch, compute install, or signalled memory
- *   settle), 4 ms while fences are in flight, and 250 ms when idle.
+ *   settle), 4 ms as a lost-IRQ watchdog while fences are in flight, and
+ *   250 ms when idle.
  * - On legacy no-IRQ firmware (0 interrupts), use 250 us busy / 16 ms idle. */
 #define AGXW_G17_HARDWARE_POLL_BUSY_100NS (2500ll)
 #define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (4ll * AGXW_100NS_PER_MS)
@@ -1437,9 +1438,9 @@ LONG AgxwCompletionThreadWakeCount(PAGXW_ADAPTER Adapter)
 
 static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
 {
-    KIRQL old_irql;
     LONG transaction_state;
-    BOOLEAN scheduler_pending;
+    ULONG legacy_count;
+    ULONG preempt_count;
 
     if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->Started)
@@ -1447,13 +1448,11 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
 
     transaction_state = InterlockedCompareExchange(
         &Adapter->PreemptTransactionState, 0, 0);
-    KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
-    scheduler_pending =
-        Adapter->LegacySchedulerCount != 0u ||
-        (Adapter->PreemptNotificationCount != 0u &&
-         transaction_state == AGXW_PREEMPT_TRANSACTION_DRAINING);
-    KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
-    if (scheduler_pending)
+    legacy_count = ReadULongAcquire(&Adapter->LegacySchedulerCount);
+    preempt_count = ReadULongAcquire(&Adapter->PreemptNotificationCount);
+    if (legacy_count != 0u ||
+        (preempt_count != 0u &&
+         transaction_state == AGXW_PREEMPT_TRANSACTION_DRAINING))
         return TRUE;
 
     /* After the exact PREEMPTED DPC, an empty held FIFO still needs one
@@ -1635,6 +1634,14 @@ static bool AgxwSchedulerWorkerDrainLegacy(
     /* 178-fence: a refused fence due with nothing else in flight is counted
      * here (the refusal armed this timer). */
     (void)AgxwCompletionDrainRefusedFences(context->Adapter);
+    if (ReadULongAcquire(&context->Adapter->LegacySchedulerCount) == 0u) {
+        context->LegacyPublishedCount = 0u;
+        context->LegacyReturned = TRUE;
+        (void)InterlockedExchange(
+            &context->Adapter->SchedulerWorkerLegacyPending, 0);
+        *PublishedCount = 0u;
+        return false;
+    }
     pending = AgxwCompletionRetryLegacyNotificationInternal(
         context->Adapter, FALSE, &published);
     context->LegacyPublishedCount = published;
@@ -1787,9 +1794,6 @@ static VOID AgxwCompletionHardwarePollExecutePass(PAGXW_ADAPTER adapter)
 
 static BOOLEAN AgxwCompletionSkipInitialPassForTaWatch(PAGXW_ADAPTER Adapter)
 {
-    BOOLEAN skip = FALSE;
-    KIRQL old_irql;
-
     if (Adapter == NULL || !AgxwUsesG17Backend(Adapter) ||
         Adapter->Stopping || Adapter->PnpRetainedStop || !Adapter->Started)
         return FALSE;
@@ -1805,11 +1809,8 @@ static BOOLEAN AgxwCompletionSkipInitialPassForTaWatch(PAGXW_ADAPTER Adapter)
             &Adapter->PreemptTransactionState, 0, 0) !=
             AGXW_PREEMPT_TRANSACTION_DRAINING)
         return FALSE;
-    KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
-    skip = Adapter->LegacySchedulerCount == 0u &&
-           Adapter->PreemptNotificationCount == 0u;
-    KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
-    return skip;
+    return ReadULongAcquire(&Adapter->LegacySchedulerCount) == 0u &&
+           ReadULongAcquire(&Adapter->PreemptNotificationCount) == 0u;
 }
 
 static VOID AgxwCompletionWorkerThreadMain(_In_ PVOID StartContext)
@@ -2144,6 +2145,25 @@ static VOID AgxwCompletionHardwarePollTimer(
          AGXW_MAILBOX_WORK_CLOSED) != 0 ||
         !AgxwCompletionHasHardwareOrFenceWork(adapter))
         return;
+    /* Wave 3: on IRQ-driven G17, avoid waking the completion thread when no
+     * fences are outstanding, no IRQ messages are queued, idle service is not
+     * yet due, and no legacy/fence/G14 work is pending; simply re-arm the
+     * 250 ms idle watchdog timer. */
+    if (AgxwUsesG17Backend(adapter) && AgxwG17IrqActive(adapter) &&
+        !AgxwG17RenderFencesOutstanding(adapter) &&
+        !AgxwG17IrqRingHasPending(adapter) &&
+        !AgxwG17RenderIdlePollDue(adapter) &&
+        ReadULongAcquire(&adapter->LegacySchedulerCount) == 0u &&
+        ReadULongAcquire(&adapter->PreemptNotificationCount) == 0u &&
+        InterlockedCompareExchange(&adapter->AcceptedSubmissionCount, 0, 0) <= 0 &&
+        InterlockedCompareExchange(&adapter->FenceDependencyPendingCount, 0, 0) <= 0 &&
+        (adapter->ApplicationRing == NULL ||
+         InterlockedCompareExchange(&adapter->ApplicationRingHead, 0, 0) ==
+         InterlockedCompareExchange(&adapter->ApplicationRingTail, 0, 0)) &&
+        !AgxwCompletionRefusedFencesDue(adapter)) {
+        (void)AgxwCompletionArmHardwarePoll(adapter);
+        return;
+    }
     (void)AgxwCompletionQueueHardwarePollWorker(adapter);
     /* Re-arm unconditionally while work is outstanding: the independent
      * PASSIVE worker can return early (either STATUS_RETRY or drain-owner
@@ -3715,7 +3735,8 @@ static BOOLEAN AgxwLegacyNotificationEnqueue(
         Adapter->LegacySchedulerTail =
             (Adapter->LegacySchedulerTail + 1u) %
             AGXW_LEGACY_NOTIFICATION_CAPACITY;
-        Adapter->LegacySchedulerCount++;
+        WriteULongRelease(&Adapter->LegacySchedulerCount,
+                          Adapter->LegacySchedulerCount + 1u);
         (void)InterlockedIncrement(&Adapter->LegacyNotifyEnqueued);
         *DrainOwned = AgxwLegacyDrainAcquireOrWake(Adapter);
         queued = TRUE;
@@ -3766,7 +3787,8 @@ static BOOLEAN AgxwLegacyNotificationPopExact(
         Adapter->LegacySchedulerHead =
             (Adapter->LegacySchedulerHead + 1u) %
             AGXW_LEGACY_NOTIFICATION_CAPACITY;
-        Adapter->LegacySchedulerCount--;
+        WriteULongRelease(&Adapter->LegacySchedulerCount,
+                          Adapter->LegacySchedulerCount - 1u);
         popped = TRUE;
     }
     KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
@@ -3799,7 +3821,7 @@ static BOOLEAN AgxwLegacyNotificationRetainPagingOwned(
     if (valid) {
         Adapter->LegacySchedulerHead = retained_head;
         Adapter->LegacySchedulerTail = retained_tail;
-        Adapter->LegacySchedulerCount = retained_count;
+        WriteULongRelease(&Adapter->LegacySchedulerCount, retained_count);
     }
     KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
     *RetainedPaging = valid && retained_count != 0u;
@@ -3964,6 +3986,8 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
         Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->Started)
         return FALSE;
+    if (ReadULongAcquire(&Adapter->LegacySchedulerCount) == 0u)
+        return FALSE;
     if (!AgxwLegacyDrainAcquireOrWake(Adapter))
         return FALSE;
     /* Reset owns every queued nonpaging fence in the old hardware epoch.
@@ -4054,7 +4078,8 @@ static BOOLEAN AgxwPreemptNotificationEnqueue(
         Adapter->PreemptNotificationTail =
             (tail + 1u) %
             AGXW_LEGACY_NOTIFICATION_CAPACITY;
-        Adapter->PreemptNotificationCount++;
+        WriteULongRelease(&Adapter->PreemptNotificationCount,
+                          Adapter->PreemptNotificationCount + 1u);
         (void)InterlockedExchange(
             &Adapter->PreemptNotificationWakePending, 1);
         /* Publish owner or rerun before releasing the FIFO lock. Quiesce
@@ -4121,7 +4146,8 @@ static BOOLEAN AgxwPreemptNotificationPopExact(
         Adapter->PreemptNotificationHead =
             (Adapter->PreemptNotificationHead + 1u) %
             AGXW_LEGACY_NOTIFICATION_CAPACITY;
-        Adapter->PreemptNotificationCount--;
+        WriteULongRelease(&Adapter->PreemptNotificationCount,
+                          Adapter->PreemptNotificationCount - 1u);
         if (Adapter->PreemptNotificationCount == 0u)
             (void)InterlockedExchange(
                 &Adapter->PreemptNotificationWakePending, 0);
@@ -4640,7 +4666,7 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
                 sizeof(Adapter->LegacySchedulerNotifications));
             Adapter->LegacySchedulerHead = 0u;
             Adapter->LegacySchedulerTail = 0u;
-            Adapter->LegacySchedulerCount = 0u;
+            WriteULongRelease(&Adapter->LegacySchedulerCount, 0u);
             KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
         }
         KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
@@ -4652,7 +4678,7 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
             sizeof(Adapter->PreemptNotificationEpochs));
         Adapter->PreemptNotificationHead = 0u;
         Adapter->PreemptNotificationTail = 0u;
-        Adapter->PreemptNotificationCount = 0u;
+        WriteULongRelease(&Adapter->PreemptNotificationCount, 0u);
         (void)InterlockedExchange(
             &Adapter->PreemptNotificationWakePending, 0);
         (void)InterlockedExchange(

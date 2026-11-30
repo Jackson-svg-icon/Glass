@@ -4267,7 +4267,19 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG J813SyncProbed;     /* 0=not yet probed, 1=probed at first runtime sync */
     /* 0.51.0.0: offloaded display snapshot telemetry writer (DelayedWorkQueue). */
     PVOID DisplaySnapshotTelemetry;
+    /* Wave 3: monotonic UAT mutation generation (DeviceLock) and single-slot
+     * AGXW_PRIMARY_WRITE_SET pool cache (DeviceLock). */
+    uint64_t UatMutationGeneration;
+    PVOID G17PrimaryWriteCache;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter != NULL) {
+        uint64_t next = Adapter->UatMutationGeneration + 1u;
+        Adapter->UatMutationGeneration = next != 0u ? next : 1u;
+    }
+}
 
 /* Stage B group 3: where the stop and teardown drains' measured times go:
  * the G17 session's boot trace (version 3 kmd_waits), NULL without a session.
@@ -4668,8 +4680,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5be78 for 0.47.3.0 CompletionThread (8 B) and G17LastIrqQpc (8 B) appended at 0x5be68;
  * -> 0x5be80 for 0.47.10.0 SchedulerCompletionExTimer (8 B) appended at 0x5be78;
  * -> 0x5bea0 for 0.47.11.0 J813 multi-line IRQ IRQL/vector/sync state (32 B) appended at 0x5be80;
- * -> 0x5bea8 for 0.51.0.0 DisplaySnapshotTelemetry (8 B) appended at 0x5bea0. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bea8u,
+ * -> 0x5bea8 for 0.51.0.0 DisplaySnapshotTelemetry (8 B) appended at 0x5bea0;
+ * -> 0x5beb8 for Wave 3 UatMutationGeneration (8 B) and G17PrimaryWriteCache (8 B) appended at 0x5bea8. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5beb8u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5296,6 +5309,9 @@ BOOLEAN AgxwG17RenderWorkOutstanding(PAGXW_ADAPTER Adapter);
 /* Any IRQL: a G17 fence is queued or running (not yet reported). The preempt
  * acknowledgement waits on it (FAILURE-MODEL.md A8). */
 BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
+/* Any IRQL: TRUE when idle G17 service (effort drop, idle boot poll, pending
+ * timeout or urgent journal/persist flush) is actually due. */
+BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
  * completion IRQ (TA split wait, compute queue install, or post-signal settle). */
 BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter);
@@ -5406,7 +5422,7 @@ VOID AgxwG17RenderWaitIdleEvent(_In_ PAGXW_ADAPTER Adapter, _In_ LONGLONG Timeou
 VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live);
 /* AppleAgxWddmMemory.c: the allocation transaction pool without AGBP. */
 NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
-/* AppleAgxWddmCompletion.c: arm the 2 ms poll for G17 work. */
+/* AppleAgxWddmCompletion.c: arm the completion watchdog/fast-poll timer for G17 work. */
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwG17StartDevice(

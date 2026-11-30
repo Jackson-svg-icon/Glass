@@ -587,6 +587,9 @@ int agxw_g17_boot_poll(struct agxw_g17_boot *boot);
 /* Non-zero if any GFX/GFX1 report or trace ring still has consumer != producer
  * (e.g., after drain_reports hit REPORT_LIMIT = 128). */
 int agxw_g17_boot_reports_pending(struct agxw_g17_boot *boot);
+/* Non-zero if GFX (role 0) or GFX1 channel 0 has pending reports, or GFX1
+ * channel 1 (periodic 0x3000247 ticks) is backed up >= 256 entries. */
+int agxw_g17_boot_reports_need_wake(struct agxw_g17_boot *boot);
 void agxw_g17_boot_sleep(struct agxw_g17_boot *boot, uint32_t us);
 /* Publish TTBAT[ctx] = (ttb0, ttb1), each already tagged `| 1 | ctx << 48`,
  * under the handoff lock; refuses a non-empty slot; then invalidates. */

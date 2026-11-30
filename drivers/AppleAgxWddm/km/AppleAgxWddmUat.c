@@ -2217,7 +2217,10 @@ VOID AgxwNoteUserUatProcessPageTableMutationLocked(
 {
     uint32_t vm_id;
 
-    if (Adapter == NULL || KmdProcess == NULL)
+    if (Adapter == NULL)
+        return;
+    AgxwBumpUatMutationGenerationLocked(Adapter);
+    if (KmdProcess == NULL)
         return;
     for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++) {
         PAGXW_DEVICE device = Adapter->UserDevices[vm_id];

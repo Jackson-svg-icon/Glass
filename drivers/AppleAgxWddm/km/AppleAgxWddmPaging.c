@@ -647,6 +647,8 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
         AGXW_ALLOCATION_SHADOW_LOOKUP_CAPACITY;
     Adapter->AllocationShadowLookupCount = 0u;
     Adapter->AllocationShadowLookupGeneration = 0u;
+    Adapter->UatMutationGeneration = 1u;
+    Adapter->G17PrimaryWriteCache = NULL;
     /* Paging-DMA twins are process-owned. Keep the historical adapter fields
      * zero to preserve the append-only crash ABI without retaining a writable
      * alias shared by unrelated clients. */
@@ -683,6 +685,11 @@ VOID AgxwDestroyPagingState(PAGXW_ADAPTER Adapter)
         &Adapter->PagingDmaTwinPhysicalAddress);
     Adapter->GdiKmdProcess = NULL;
     Adapter->GdiInternalContextCount = 0;
+    if (Adapter->G17PrimaryWriteCache != NULL) {
+        ExFreePoolWithTag(Adapter->G17PrimaryWriteCache, 'wPGA');
+        Adapter->G17PrimaryWriteCache = NULL;
+    }
+    Adapter->UatMutationGeneration = 0u;
     AgxwDestroyAllocationFallbackPool(Adapter);
     if (Adapter->AllocationShadowLookupBuckets != NULL) {
         /* Entries are embedded in live allocation metadata. Normal stop
@@ -4274,6 +4281,7 @@ static VOID AgxwPagingChangeEndLocked(
     AGXW_UNUSED(Va);
     if (Changed == 0u || !AgxwUsesG17Backend(Adapter))
         return;
+    AgxwBumpUatMutationGenerationLocked(Adapter);
     AgxwG17RenderNotePteChangeLocked(Adapter, Process);
     /* Item 50 (H2):
      * - Process == NULL (multi-owner un-naming, system, COPY): flush active
@@ -5029,6 +5037,8 @@ static NTSTATUS AgxwApertureRequestOneLocked(
         AgxwPagingWalkedWaitNoteLocked(Adapter, walked_start);
         (VOID)InterlockedOr(&Adapter->PagingEvidencePending, AGXW_PAGING_EVIDENCE_PART8);
     }
+    if (NT_SUCCESS(status) && *LockHeld)
+        AgxwBumpUatMutationGenerationLocked(Adapter);
     return status;
 }
 
@@ -7575,6 +7585,7 @@ static NTSTATUS AgxwUpdatePageTable(
      * leaves even though the allocation record and root PA are unchanged.
      * Mark every configured generation for this process; the next submit or
      * teardown reconciles the exact owned mappings before using them. */
+    AgxwBumpUatMutationGenerationLocked(Adapter);
     if (Update->hProcess != NULL) {
         uint64_t mutation_va = 0u;
         uint64_t mutation_length = 0u;
@@ -7788,6 +7799,7 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
         AgxwG17TraceLeafEdit(Adapter, table_shadow, base_va + destination * (uint64_t)NTASI_AGX_UAT_PAGE_SIZE,
                              count, 'D', (UCHAR)flags, NULL, skip_first, skip_count);
     /* Boot 2 (M3): the drop's change ends with the invalidate. */
+    AgxwBumpUatMutationGenerationLocked(Adapter);
     if (changed_valid != 0u || mirror_rebuild)
         AgxwPagingChangeEndLocked(
             Adapter, Update->hProcess, AGXW_WALKED_CHANGE_DROP,
@@ -9014,6 +9026,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             AgxwG17TraceLeafEdit(Adapter, destination, first_va, (ULONG)count,
                                  'C', 0u, staged, skip_first, skip_count);
         /* Boot 2 (M3): the COPY's change ends with the invalidate. */
+        AgxwBumpUatMutationGenerationLocked(Adapter);
         AgxwPagingChangeEndLocked(
             Adapter, destination->OwnerProcess, AGXW_WALKED_CHANGE_COPY, changed_valid,
             (UINT)DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES, source->TableLevel,

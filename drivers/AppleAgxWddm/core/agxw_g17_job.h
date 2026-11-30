@@ -568,6 +568,16 @@ struct agxw_g17_job {
     uint32_t common_ready;      /* real context/USC/storage/control owner */
     uint32_t graphics_prepared; /* PB/target/descriptors exist */
     uint32_t graphics_ready;    /* both graphics installs acknowledged */
+    /* Wave 3: immutable queue 10/11 registration verified at install() (cleared
+     * on fault), and single-shot cached command validation from
+     * agxw_g17_job_prepare_graphics() for the immediately following submit(). */
+    uint8_t queues_installed;
+    uint8_t prepared_valid;
+    uint8_t reserved_cache[2];
+    uint32_t prepared_generation;
+    const void *prepared_command;
+    size_t prepared_command_bytes;
+    const struct agxw_kernel_uat_mapper *prepared_vm;
     /* Heap-resident scratch buffers for collect/scrub/rebind object census so
      * raising AGXW_G17_JOB_PB_BLOCKS_MAX adds zero bytes to kernel stacks. */
     struct agxw_g17_job_object *scratch_objects[AGXW_G17_JOB_MAX_USER_OBJECTS];

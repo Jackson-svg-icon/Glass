@@ -11145,6 +11145,11 @@ struct _AGXW_PRIMARY_WRITE_SET {
     struct _AGXW_PRIMARY_WRITE_SET *Next;
     uint32_t VmId, Count, Capacity;
     BOOLEAN Published;
+    BOOLEAN Acquired;
+    BOOLEAN HasPrimaryPages;
+    BOOLEAN HasStandardPrimaryPages;
+    uint64_t AcquiredUatGeneration;
+    uint64_t AcquiredShadowGeneration;
     struct {
         uint64_t VirtualAddress, PhysicalAddress;
         BOOLEAN Write;
@@ -11332,6 +11337,30 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
         AgxwPrimaryWritesQuarantineLocked(Adapter, Set);
         return;
     }
+    if (set->Acquired && !set->HasPrimaryPages) {
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+        AGXW_PRIMARY_WRITE_SET *cached =
+            (AGXW_PRIMARY_WRITE_SET *)Adapter->G17PrimaryWriteCache;
+        if (set->Capacity <= 256u &&
+            (cached == NULL || set->Capacity > cached->Capacity)) {
+            if (cached != NULL)
+                ExFreePoolWithTag(cached, 'wPGA');
+            set->Next = NULL;
+            set->Count = 0u;
+            set->Published = FALSE;
+            set->Acquired = FALSE;
+            set->HasPrimaryPages = FALSE;
+            set->HasStandardPrimaryPages = FALSE;
+            Adapter->G17PrimaryWriteCache = set;
+        } else {
+            ExFreePoolWithTag(set, 'wPGA');
+        }
+#else
+        ExFreePoolWithTag(set, 'wPGA');
+#endif
+        *Set = NULL;
+        return;
+    }
     wake_display = AgxwPrimaryWritesNamePrimary(set);
     for (uint32_t i = 0; i < set->Count; i++) {
         if (set->Pages[i].Write && set->Pages[i].Reference.Allocation != NULL)
@@ -11339,7 +11368,28 @@ VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
         AgxwDereferenceAllocationShadowForSubmissionLocked(Adapter,
             &set->Pages[i].Reference);
     }
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    {
+        AGXW_PRIMARY_WRITE_SET *cached =
+            (AGXW_PRIMARY_WRITE_SET *)Adapter->G17PrimaryWriteCache;
+        if (set->Capacity <= 256u &&
+            (cached == NULL || set->Capacity > cached->Capacity)) {
+            if (cached != NULL)
+                ExFreePoolWithTag(cached, 'wPGA');
+            set->Next = NULL;
+            set->Count = 0u;
+            set->Published = FALSE;
+            set->Acquired = FALSE;
+            set->HasPrimaryPages = FALSE;
+            set->HasStandardPrimaryPages = FALSE;
+            Adapter->G17PrimaryWriteCache = set;
+        } else {
+            ExFreePoolWithTag(set, 'wPGA');
+        }
+    }
+#else
     ExFreePoolWithTag(set, 'wPGA');
+#endif
     *Set = NULL;
     /* I1.8 + Pillar 3: wake display flip worker when a standard or direct
      * primary GPU write retires (Complete ends here) or cancels. */
@@ -11391,16 +11441,39 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
                              capacity);
         return STATUS_INVALID_PARAMETER;
     }
-    set = ExAllocatePool2(POOL_FLAG_NON_PAGED,
-        FIELD_OFFSET(AGXW_PRIMARY_WRITE_SET, Pages) +
-            (SIZE_T)capacity * sizeof(set->Pages[0]), 'wPGA');
-    if (set == NULL) {
-        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
-                             STATUS_INSUFFICIENT_RESOURCES, (4u << 24) | (VmId & 0xffu), capacity);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    set = NULL;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    {
+        AGXW_PRIMARY_WRITE_SET *cached =
+            (AGXW_PRIMARY_WRITE_SET *)Adapter->G17PrimaryWriteCache;
+        if (cached != NULL && cached->Capacity >= (uint32_t)capacity &&
+            cached->Capacity <= (uint32_t)capacity * 4u + 64u) {
+            Adapter->G17PrimaryWriteCache = NULL;
+            set = cached;
+            set->Next = NULL;
+            set->VmId = VmId;
+            set->Count = 0u;
+            set->Published = FALSE;
+            set->Acquired = FALSE;
+            set->HasPrimaryPages = FALSE;
+            set->HasStandardPrimaryPages = FALSE;
+            set->AcquiredUatGeneration = 0u;
+            set->AcquiredShadowGeneration = 0u;
+        }
     }
-    set->VmId = VmId;
-    set->Capacity = (uint32_t)capacity;
+#endif
+    if (set == NULL) {
+        set = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+            FIELD_OFFSET(AGXW_PRIMARY_WRITE_SET, Pages) +
+                (SIZE_T)capacity * sizeof(set->Pages[0]), 'wPGA');
+        if (set == NULL) {
+            AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
+                                 STATUS_INSUFFICIENT_RESOURCES, (4u << 24) | (VmId & 0xffu), capacity);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        set->VmId = VmId;
+        set->Capacity = (uint32_t)capacity;
+    }
     *Set = set;
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
     struct ntasi_agx_uat_walk_cache walk_cache;
@@ -11432,6 +11505,8 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             set->Pages[set->Count].VirtualAddress = va;
             set->Pages[set->Count].PhysicalAddress = physical;
             set->Pages[set->Count].Write = i >= read_count;
+            RtlZeroMemory(&set->Pages[set->Count].Reference,
+                          sizeof(set->Pages[set->Count].Reference));
             set->Count++;
             status = AgxwFindAllocationShadowPhysicalLocked(Adapter, physical,
                 &allocation, &page_index);
@@ -11475,6 +11550,9 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             if (!NT_SUCCESS(status)) {
                 fail_site = 9u; fail_range = i; fail_detail = va; goto Fail;
             }
+            set->HasPrimaryPages = TRUE;
+            if (AgxwStandardPrimary(allocation))
+                set->HasStandardPrimaryPages = TRUE;
             if (i >= read_count &&
                 InterlockedIncrement(&allocation->PrimaryWriteReferenceCount) <= 0) {
                 (VOID)InterlockedDecrement(&allocation->PrimaryWriteReferenceCount);
@@ -11484,6 +11562,11 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             }
         }
     }
+    set->Acquired = TRUE;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    set->AcquiredUatGeneration = Adapter->UatMutationGeneration;
+    set->AcquiredShadowGeneration = Adapter->AllocationShadowLookupGeneration;
+#endif
     return STATUS_SUCCESS;
 Fail:
     if (fail_site != 0u) {
@@ -11518,6 +11601,7 @@ Fail:
 NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN CheckMapping)
 {
+    BOOLEAN walk_mappings = CheckMapping;
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
     struct ntasi_agx_uat_walk_cache walk_cache;
     RtlZeroMemory(&walk_cache, sizeof(walk_cache));
@@ -11526,12 +11610,26 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
     if (!Adapter->G17PrimaryWriteContract || Set->Count > Set->Capacity ||
         Set->Capacity > AGXW_MAX_PRIMARY_REFERENCE_PAGES)
         return STATUS_INVALID_DEVICE_STATE;
+#ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
+    /* Wave 3: if neither any UAT page table / aperture mapping nor any shadow
+     * lookup entry mutated since AgxwPrimaryWritesAcquireLocked, every recorded
+     * VA -> PA + permission and non-primary classification is provably intact;
+     * skip the redundant full UAT re-walk while still validating primary refs
+     * and copying standard primaries. */
+    if (CheckMapping && Set->Acquired && Set->AcquiredUatGeneration != 0u &&
+        Set->AcquiredUatGeneration == Adapter->UatMutationGeneration &&
+        Set->AcquiredShadowGeneration == Adapter->AllocationShadowLookupGeneration) {
+        walk_mappings = FALSE;
+    }
+#endif
+    if (!walk_mappings && Set->Acquired && !Set->HasPrimaryPages)
+        return STATUS_SUCCESS;
     for (uint32_t i = 0; i < Set->Count; i++) {
         AGXW_SUBMISSION_SHADOW_REFERENCE *ref = &Set->Pages[i].Reference;
         PAGXW_ALLOCATION_FALLBACK_RECORD record;
         uint64_t physical;
         NTSTATUS status;
-        if (CheckMapping) {
+        if (walk_mappings) {
             status = AgxwMemoryPagingVirtualWalkLocked(Adapter, Set->VmId,
                 Set->Pages[i].VirtualAddress,
                 Set->Pages[i].Write ? NTASI_AGX_UAT_PERM_W : NTASI_AGX_UAT_PERM_R,
@@ -11555,7 +11653,7 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
             }
         }
         if (ref->Allocation == NULL) {
-            if (CheckMapping) {
+            if (walk_mappings) {
                 PAGXW_ALLOCATION allocation;
                 SIZE_T page_index;
                 status = AgxwFindAllocationShadowPhysicalLocked(Adapter,
@@ -11596,7 +11694,7 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
          * coexist with GPU writes to immutable G17PrimaryPool direct-scanout
          * pages; flip ordering is enforced by PrimaryWriteReferenceCount. */
     }
-    if (CheckMapping) {
+    if (CheckMapping && (!Set->Acquired || Set->HasStandardPrimaryPages)) {
         /* Validate every unique standard source once before any copy, then
          * copy each unique allocation once.  Deduplicating before ReadyLocked
          * avoids repeating the full-surface shadow walk once per page (which
@@ -11667,9 +11765,11 @@ VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set)
 {
     if (Set != NULL) {
         Set->Published = TRUE;
-        for (uint32_t i = 0; i < Set->Count; i++) {
-            PAGXW_ALLOCATION a = Set->Pages[i].Reference.Allocation;
-            if (AgxwStandardPrimary(a)) a->StandardGpuActive = TRUE;
+        if (!Set->Acquired || Set->HasStandardPrimaryPages) {
+            for (uint32_t i = 0; i < Set->Count; i++) {
+                PAGXW_ALLOCATION a = Set->Pages[i].Reference.Allocation;
+                if (AgxwStandardPrimary(a)) a->StandardGpuActive = TRUE;
+            }
         }
     }
 }
@@ -11682,10 +11782,21 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     if (Set == NULL || *Set == NULL) return STATUS_SUCCESS;
     set = *Set;
     if (!set->Published) return STATUS_INVALID_DEVICE_STATE;
+    /* Wave 3: fast O(1) completion when AcquireLocked proved this set holds
+     * zero primary/direct-scanout page references (all Reference.Allocation
+     * entries are NULL). */
+    if (set->Acquired && !set->HasPrimaryPages) {
+        if (!Adapter->G17PrimaryWriteContract || set->Count > set->Capacity ||
+            set->Capacity > AGXW_MAX_PRIMARY_REFERENCE_PAGES)
+            return STATUS_INVALID_DEVICE_STATE;
+        set->Published = FALSE;
+        AgxwPrimaryWritesCancelLocked(Adapter, Set);
+        return STATUS_SUCCESS;
+    }
     status = AgxwPrimaryWritesValidateLocked(Adapter, set, FALSE);
     if (!NT_SUCCESS(status)) return status; /* caller quarantines all */
     KeMemoryBarrier();
-    {
+    if (!set->Acquired || set->HasStandardPrimaryPages) {
         PAGXW_ALLOCATION unique[32];
         uint32_t unique_count = 0u;
         for (uint32_t i = 0; i < set->Count; i++) {
@@ -11720,10 +11831,10 @@ NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
                 return status;
             }
         }
-    }
-    for (uint32_t i = 0; i < set->Count; i++) {
-        PAGXW_ALLOCATION a = set->Pages[i].Reference.Allocation;
-        if (AgxwStandardPrimary(a)) a->StandardGpuActive = FALSE;
+        for (uint32_t i = 0; i < set->Count; i++) {
+            PAGXW_ALLOCATION a = set->Pages[i].Reference.Allocation;
+            if (AgxwStandardPrimary(a)) a->StandardGpuActive = FALSE;
+        }
     }
     for (uint32_t i = 0; i < set->Count; i++) {
         /* A nonzero terminal history is sufficient; saturation avoids signed

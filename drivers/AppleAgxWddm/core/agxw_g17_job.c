@@ -832,6 +832,17 @@ static int check_command(struct agxw_g17_job *j, const void *command, size_t com
     return status;
 }
 
+static void clear_prepared_command(struct agxw_g17_job *j)
+{
+    if (j == NULL)
+        return;
+    j->prepared_valid = 0;
+    j->prepared_generation = 0u;
+    j->prepared_command = NULL;
+    j->prepared_command_bytes = 0u;
+    j->prepared_vm = NULL;
+}
+
 int agxw_g17_job_check_command(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                                int compare,
                                int (*vm_covers)(void *context, uint64_t va, uint64_t size, int write),
@@ -840,6 +851,7 @@ int agxw_g17_job_check_command(struct agxw_g17_job *job, const void *command, si
     int status;
     if (job == NULL || refusal == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    clear_prepared_command(job);
     job->vm_covers = vm_covers;
     job->vm_covers_context = vm_context;
     status = check_command(job, command, command_bytes, compare, refusal);
@@ -1518,6 +1530,18 @@ static void snapshot(struct agxw_g17_job *j, unsigned index)
     barrier(j);
 }
 
+static int control_installed(const struct agxw_g17_job *j)
+{
+    uint64_t control[2];
+    if (j->queues.cpu == NULL)
+        return 0;
+    control[0] = get32(j->queues.cpu, CONTROL);
+    control[1] = get64(j->queues.cpu, CONTROL + 0x12u);
+    return (control[0] & 0xffu) != 0xffu && ((control[0] >> 8) & 0xffu) != 0xffu &&
+           ((control[0] >> 16) & 0xffu) == 4u &&
+           control[1] == ((UINT64_C(1) << queue_ids[0]) | (UINT64_C(1) << queue_ids[1]));
+}
+
 static int installed(struct agxw_g17_job *j)
 {
     uint64_t slots[2][5], pointers[2], control[2];
@@ -1534,6 +1558,17 @@ static int installed(struct agxw_g17_job *j)
     return (control[0] & 0xffu) != 0xffu && ((control[0] >> 8) & 0xffu) != 0xffu &&
            ((control[0] >> 16) & 0xffu) == 4u &&
            control[1] == ((UINT64_C(1) << queue_ids[0]) | (UINT64_C(1) << queue_ids[1]));
+}
+
+/* Steady-state retirement check: once install(j) confirmed queues 10/11 are
+ * registered in GFX firmware DATA (immutable for the life of the boot), skip
+ * the 12 uncached PAGE_NOCACHE gfx_data reads + barrier and validate only the
+ * WC queue control words. Full installed(j) stays in install/publish/fault. */
+static int installed_fast(struct agxw_g17_job *j)
+{
+    if (j->queues_installed && !j->faulted)
+        return control_installed(j);
+    return installed(j);
 }
 
 static int same3(const uint32_t a[3], uint32_t v)
@@ -1630,23 +1665,33 @@ static int job_wait_expired(const struct agxw_g17_job *j, uint64_t since, uint32
     return calls > UINT64_C(100) * (budget_us / POLL_US) ? 2 : 0;
 }
 
-static uint32_t job_wait_elapsed_us(const struct agxw_g17_job *j, uint64_t since)
+static uint32_t job_wait_elapsed_us_at(const struct agxw_g17_job *j, uint64_t since, uint64_t t)
 {
-    uint64_t t = now(j), us;
+    uint64_t us;
     if (t <= since || j->boot->ticks_per_us == 0u)
         return 0;
     us = (t - since) / j->boot->ticks_per_us;
     return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
 }
 
-static void job_wait_done(struct agxw_g17_job *j, uint32_t w, uint64_t since)
+static uint32_t job_wait_elapsed_us(const struct agxw_g17_job *j, uint64_t since)
+{
+    return job_wait_elapsed_us_at(j, since, now(j));
+}
+
+static void job_wait_done_at(struct agxw_g17_job *j, uint32_t w, uint64_t since, uint64_t t)
 {
     struct agxw_g17_job_wait_record *r = &j->trace.waits;
-    uint32_t us = job_wait_elapsed_us(j, since);
+    uint32_t us = job_wait_elapsed_us_at(j, since, t);
     if (us > r->max_us[w])
         r->max_us[w] = us;
     if (r->waits[w] != UINT32_MAX)
         r->waits[w]++;
+}
+
+static void job_wait_done(struct agxw_g17_job *j, uint32_t w, uint64_t since)
+{
+    job_wait_done_at(j, w, since, now(j));
 }
 
 /* Records the expiry; returns the detail the counted wait gave, or its
@@ -1713,6 +1758,7 @@ static int install(struct agxw_g17_job *j)
         {
             snapshot(j, AGXW_G17_JOB_SNAP_INSTALLED);
             j->graphics_ready = 1;
+            j->queues_installed = 1;
             job_wait_done(j, AGXW_G17_JOB_WAIT_INSTALL, since);
             return 0;
         }
@@ -1998,6 +2044,8 @@ static void fault(struct agxw_g17_job *j)
     agxw_g17_boot_fault(j->boot, boot_status_for(j),
                         ((uint64_t)j->trace.failed_stage << 32) | (uint32_t)j->trace.status);
     j->faulted = 1;
+    j->queues_installed = 0;
+    clear_prepared_command(j);
     j->trace.faulted = 1;
     if (j->boot->ops.counter)
         j->postmortem.failure_counter = j->boot->ops.counter(j->boot->ops.context);
@@ -2045,7 +2093,8 @@ static struct agxw_g17_job_generation *begin_generation(struct agxw_g17_job *j, 
     return g;
 }
 
-static void end_generation(struct agxw_g17_job *j, struct agxw_g17_job_generation *g, int status)
+static void end_generation_at(struct agxw_g17_job *j, struct agxw_g17_job_generation *g, int status,
+                              uint64_t done_counter)
 {
     g->status = status;
     g->perf_updates = j->boot->perf.updates - g->perf_updates;
@@ -2054,7 +2103,12 @@ static void end_generation(struct agxw_g17_job *j, struct agxw_g17_job_generatio
         g->perf_state = j->boot->perf.last_state;
     g->oracle_passed = j->trace.oracle_passed;
     g->output_matches = j->trace.output_matches;
-    g->done_counter = now(j);
+    g->done_counter = done_counter;
+}
+
+static void end_generation(struct agxw_g17_job *j, struct agxw_g17_job_generation *g, int status)
+{
+    end_generation_at(j, g, status, now(j));
 }
 
 /* Items 59-61: native 3D submit copies bit 0 of SGX 0xe0141c to fragment
@@ -2090,7 +2144,7 @@ static int retired(struct agxw_g17_job *j, uint32_t previous)
     read_inner(j, inner);
     completion(j, &c);
     return same3(outer, j->outer_head) && inner_are(inner, heads) &&
-           agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, previous * 0x100u) && installed(j);
+           agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, previous * 0x100u) && installed_fast(j);
 }
 
 /* Item 52: graphics_job.rs rebuild_retired_frame. */
@@ -2285,9 +2339,14 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     uint32_t generation;
     uint16_t head;
     int status;
+    int reused_prepared;
 
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    reused_prepared = command != NULL && j->prepared_valid && j->prepared_command == command &&
+                      j->prepared_command_bytes == command_bytes && j->prepared_vm == j->vm &&
+                      j->prepared_generation == j->generation;
+    clear_prepared_command(j);
     /* 0.19.18.0: only this submit's command check may leave evidence. */
     memset(&j->refusal, 0, sizeof(j->refusal));
     if (!j->graphics_ready)
@@ -2336,7 +2395,7 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     generation = j->generation + 1u;
     if (!owner_retired(j))
         return AGXW_G17_JOB_ERR_BUSY; /* all installed queues, not just graphics */
-    if (command != NULL)
+    if (command != NULL && !reused_prepared)
     {
         /* Translate before any target write; a refusal leaves no
          * trace. Its evidence is a separate copy, j->refusal (0.19.18.0). */
@@ -2406,10 +2465,13 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     head = (uint16_t)agxw_g17_graphics_pointer_head(generation);
     if ((status = publish_record_range(j, j->outer_head, head, 0, split_delay(j) ? 1u : 2u)) != 0)
         goto failed;
-    g->draw_counter = now(j);
-    if ((status = doorbell(j)) != 0)
-        goto failed;
-    j->inflight_since = now(j); /* stage B 2c: the deadline runs from publication */
+    {
+        const uint64_t t = now(j);
+        g->draw_counter = t;
+        if ((status = doorbell(j)) != 0)
+            goto failed;
+        j->inflight_since = t; /* stage B 2c: the deadline runs from publication */
+    }
     j->inflight_generation = generation;
     j->inflight_phase = split_delay(j) ? AGXW_G17_JOB_PHASE_TA : AGXW_G17_JOB_PHASE_DRAW;
     j->inflight_polls = 0;
@@ -2679,6 +2741,7 @@ int agxw_g17_job_check_compute_vm(struct agxw_g17_job *j, struct agxw_kernel_uat
     int status;
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    clear_prepared_command(j);
     memset(&j->refusal, 0, sizeof(j->refusal));
     if (!j->published || j->faulted || mapper == NULL || !mapper->configured ||
         mapper->geometry_id != 1u)
@@ -2846,6 +2909,7 @@ int agxw_g17_job_submit_compute(struct agxw_g17_job *j, const void *payload, siz
 
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    clear_prepared_command(j);
     memset(&j->refusal, 0, sizeof(j->refusal));
     /* A live, published job with nothing in flight, in the VM TTBAT names (items 71, 79). */
     if (!j->published || j->faulted || j->boot == NULL || !j->boot->running || j->boot->faulted ||
@@ -3120,17 +3184,21 @@ int agxw_g17_job_service(struct agxw_g17_job *j, uint64_t *tag)
             !agxw_g17_graphics_pair_complete_at(&c, JOB_LIST, generation * 0x100u))
             return inflight_pending(j, generation);
     }
-    job_wait_done(j, generation == 1u ? AGXW_G17_JOB_WAIT_FIRST : AGXW_G17_JOB_WAIT_NEXT,
-                  j->inflight_since);
-    if (generation == 1u)
-        snapshot(j, AGXW_G17_JOB_SNAP_FINAL);
-    record_completion(j);
-    if (j->inflight_checked && (status = readback(j, &j->inflight_expect)) != 0)
-        return inflight_failed(j, status);
-    enter(j, AGXW_G17_JOB_STAGE_DONE);
-    j->generation = generation;
-    j->succeeded = 1;
-    end_generation(j, g, 0);
+    {
+        const uint64_t done_t = now(j);
+        job_wait_done_at(j, generation == 1u ? AGXW_G17_JOB_WAIT_FIRST : AGXW_G17_JOB_WAIT_NEXT,
+                         j->inflight_since, done_t);
+        if (generation == 1u)
+            snapshot(j, AGXW_G17_JOB_SNAP_FINAL);
+        record_completion(j);
+        if (j->inflight_checked && (status = readback(j, &j->inflight_expect)) != 0)
+            return inflight_failed(j, status);
+        enter(j, AGXW_G17_JOB_STAGE_DONE);
+        j->generation = generation;
+        j->succeeded = 1;
+        end_generation_at(j, g, 0,
+                          (generation == 1u || j->inflight_checked) ? now(j) : done_t);
+    }
     *tag = j->inflight_tag;
     j->inflight_generation = 0;
     j->inflight_phase = AGXW_G17_JOB_PHASE_NONE;
@@ -3699,6 +3767,7 @@ int agxw_g17_job_scrub(struct agxw_g17_job *j)
 
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    clear_prepared_command(j);
     objects = j->scratch_objects;
     j->scrub_detail = 0;
     if (!agxw_g17_job_handoff_ready(j))
@@ -3797,6 +3866,7 @@ int agxw_g17_job_rebind_ex(struct agxw_g17_job *j, const struct agxw_g17_job_vm 
     if (j == NULL || vm == NULL ||
         (flags & ~(AGXW_G17_JOB_REBIND_NO_SCRUB | AGXW_G17_JOB_REBIND_ALLOW_ALIASED)) != 0u)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    clear_prepared_command(j);
     objects = j->scratch_objects;
     obj_state = j->scratch_obj_state;
     j->handoff_detail = 0;
@@ -3948,6 +4018,7 @@ int agxw_g17_job_handoff_fast(struct agxw_g17_job *j, const struct agxw_g17_job_
 {
     if (j == NULL || vm == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    clear_prepared_command(j);
     j->handoff_detail = 0;
     if (!agxw_g17_job_handoff_ready(j))
     {
@@ -4037,6 +4108,7 @@ int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, s
         j->boot == NULL || !j->boot->running || j->boot->faulted ||
         j->inflight_generation || !ttbat_names_vm(j))
         return AGXW_G17_JOB_ERR_STATE;
+    clear_prepared_command(j);
     if (j->graphics_ready)
     {
         /* The initial prepared command is still consumed by generation 1. */
@@ -4046,8 +4118,19 @@ int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, s
             return status;
         status = prepare_target(j);
         if (status != 0)
+        {
             j->refusal.status = status;
-        return status;
+            return status;
+        }
+        if (command != NULL)
+        {
+            j->prepared_command = command;
+            j->prepared_command_bytes = bytes;
+            j->prepared_vm = j->vm;
+            j->prepared_generation = j->generation;
+            j->prepared_valid = 1;
+        }
+        return 0;
     }
     if (!owner_retired(j))
         return AGXW_G17_JOB_ERR_BUSY;
