@@ -1051,11 +1051,11 @@ NTSTATUS AppleDisplayJ813SessionGateRun(
 
 /* ---- Gate 6: the panel owner ---- */
 
-#define J813S_SERVICE_PERIOD_US UINT64_C(2000)  /* 2 ms idle (item 33) */
+#define J813S_SERVICE_PERIOD_US UINT64_C(8000)  /* 8 ms idle (active swaps wake immediately via ServiceWakeEvent) */
 #define J813S_SERVICE_ACTIVE_APPROACH_US UINT64_C(1000)
 #define J813S_SERVICE_ACTIVE_WINDOW_US UINT64_C(250)
 #define J813S_VBLANK_WINDOW_START_US UINT64_C(12500)
-#define J813S_SERVICE_PERIOD_100NS (-20000LL)   /* 2 ms fallback (item 33) */
+#define J813S_SERVICE_PERIOD_100NS (-80000LL)   /* 8 ms fallback */
 #define J813S_RECORD_PERIOD_US UINT64_C(10000000)
 
 static VOID J813sServiceTimerCallback(PEX_TIMER Timer, PVOID Context)

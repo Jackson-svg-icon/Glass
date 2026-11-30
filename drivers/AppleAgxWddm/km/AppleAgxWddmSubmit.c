@@ -86,6 +86,7 @@ typedef struct _AGXW_SUBMIT_PUBLICATION {
 typedef struct _AGXW_SUBMIT_READ_CONTEXT {
     PAGXW_ADAPTER Adapter;
     uint32_t VmId;
+    BOOLEAN PhysicalCoherent;
 } AGXW_SUBMIT_READ_CONTEXT, *PAGXW_SUBMIT_READ_CONTEXT;
 
 typedef struct _AGXW_SUBMIT_RESOLUTION_EPOCH {
@@ -769,6 +770,21 @@ static int AgxwSubmitReadPhysical(
         (uint64_t)Size >
             AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT - PhysicalAddress) {
         return -1;
+    }
+    /* Fast path when the caller has already proven the DMA range coherent in
+     * RAM (WC writes released via dsb sy, or WB lines cleaned via
+     * KeFlushIoBuffers): MmCopyMemory uses a private per-CPU mapping without
+     * global System-PTE allocation or cross-CPU MmUnmapLockedPages TLB IPIs. */
+    if (((PAGXW_SUBMIT_READ_CONTEXT)Context)->PhysicalCoherent) {
+        MM_COPY_ADDRESS copy_addr;
+        SIZE_T copied = 0u;
+        copy_addr.PhysicalAddress.QuadPart = (LONGLONG)PhysicalAddress;
+        if (NT_SUCCESS(MmCopyMemory(
+                Destination, copy_addr, Size,
+                MM_COPY_MEMORY_PHYSICAL, &copied)) &&
+            copied == Size) {
+            return 0;
+        }
     }
     page_offset = (SIZE_T)(PhysicalAddress & page_mask);
     if (Size > SIZE_MAX - page_offset)
@@ -8569,6 +8585,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
      * process and was both the dominant DWM cost and a coherency violation. */
     if (!NT_SUCCESS(status))
         goto unlock;
+    /* DMA range shadow/cache sync just succeeded and KeMemoryBarrier ran above,
+     * so all WC and WB bytes in [DmaBufferVirtualAddress, +DmaBufferSize) are
+     * coherent in RAM for the MmCopyMemory fast path in AgxwSubmitReadPhysical. */
+    read_context.PhysicalCoherent = TRUE;
     diag_stage = 8;
     AgxwSubmitDiagCaptureDmaPathLocked(
         adapter, &source,

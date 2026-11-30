@@ -61,6 +61,9 @@
 #define APPLE_NVME_MAX_TRANSFER         (1024u * 1024u)
 #define APPLE_NVME_MAX_BREAKS           257u
 #define APPLE_NVME_PRP_LIST_PAGES       2u
+#define APPLE_NVME_ASYNC_MAX_SLOTS      64u
+#define APPLE_NVME_ASYNC_COMP_RING      128u
+#define APPLE_NVME_ASYNC_COMP_MASK      (APPLE_NVME_ASYNC_COMP_RING - 1u)
 #define APPLE_NVME_POLL_LIMIT           2000000u
 #define APPLE_NVME_ASC_STOP_SETTLE_POLLS 1000u
 #define APPLE_NVME_NAMESPACE_ID         1u
@@ -425,6 +428,25 @@ typedef struct _APPLE_NVME_ADAPTER {
      * why a StorPort miniport can nonetheless reach PLUGPLAY_REGKEY_DRIVER.
      */
     struct apple_nvme_start_telemetry_v1 StartTelemetry;
+
+    /*
+     * Async interrupt-driven QD<=64 full-duplex I/O state (normal mode only;
+     * CrashDumpMode stays on the synchronous tag-0 path inside DumpRegion).
+     */
+    volatile LONG AsyncIoActive;
+    ULONG AsyncSlotCount;
+    volatile LONG64 AsyncFreeMask;
+    volatile LONG AsyncInFlightCount;
+    ULONG AsyncSubmitCount;
+    struct ntasi_ans_prp_list_page
+        AsyncPrpLists[APPLE_NVME_ASYNC_MAX_SLOTS][APPLE_NVME_PRP_LIST_PAGES];
+    PSCSI_REQUEST_BLOCK AsyncSlotSrb[APPLE_NVME_ASYNC_MAX_SLOTS];
+    BOOLEAN AsyncSlotIsFlush[APPLE_NVME_ASYNC_MAX_SLOTS];
+    STOR_DPC AsyncCompDpc;
+    struct ntasi_ans_io_completion AsyncCompRing[APPLE_NVME_ASYNC_COMP_RING];
+    volatile LONG AsyncCompHead;
+    volatile LONG AsyncCompTail;
+    volatile LONG AsyncCompDraining;
 } APPLE_NVME_ADAPTER, *PAPPLE_NVME_ADAPTER;
 
 DRIVER_INITIALIZE DriverEntry;
@@ -433,5 +455,6 @@ HW_INITIALIZE AppleNvmeHwInitialize;
 HW_PASSIVE_INITIALIZE_ROUTINE AppleNvmeHwPassiveInitialize;
 HW_STARTIO AppleNvmeHwStartIo;
 HW_INTERRUPT AppleNvmeHwInterrupt;
+HW_DPC_ROUTINE AppleNvmeAsyncCompletionDpc;
 HW_RESET_BUS AppleNvmeHwResetBus;
 HW_ADAPTER_CONTROL AppleNvmeHwAdapterControl;

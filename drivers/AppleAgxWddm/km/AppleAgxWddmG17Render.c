@@ -964,6 +964,17 @@ static int AgxwG17rReadPhysical(void *Context, uint64_t Physical, void *Out, uin
         KeGetCurrentIrql() > APC_LEVEL || Physical == 0u || Physical >= (UINT64_C(1) << 48) ||
         (Physical & (AGXW_G17R_PAGE - 1u)) + Bytes > AGXW_G17R_PAGE)
         return -1;
+    /* The compute stream resides in the declared read set already cleaned/WC-
+     * released before AgxwG17RenderSubmitLocked; try MmCopyMemory first to
+     * avoid global System-PTE allocation and cross-CPU TLB shootdown IPIs. */
+    {
+        MM_COPY_ADDRESS copyAddr;
+        SIZE_T copied = 0u;
+        copyAddr.PhysicalAddress.QuadPart = (LONGLONG)Physical;
+        if (NT_SUCCESS(MmCopyMemory(Out, copyAddr, Bytes, MM_COPY_MEMORY_PHYSICAL, &copied)) &&
+            copied == Bytes)
+            return 0;
+    }
     offset = (SIZE_T)(Physical & mask);
     pages = (ULONG)((offset + Bytes + PAGE_SIZE - 1u) >> PAGE_SHIFT);
     if (pages == 0u || pages > AGXW_G17R_PAGE / PAGE_SIZE)

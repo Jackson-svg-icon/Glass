@@ -116,6 +116,30 @@ int agxw_dma_fetch_command_profile(
         declared_size < sizeof(header))
         return AGXW_DMA_COPY_ERR_ARGUMENT;
 
+    /* Fast single-pass fetch for the common small command buffer case
+     * (320 B render / 144 B compute), halving UAT walks and physical reads. */
+    if (cmdbuf_out != NULL && declared_size <= 512u &&
+        declared_size - sizeof(header) <= cmdbuf_capacity) {
+        uint8_t single[512];
+        status = agxw_dma_copy_from_gpu_profile(
+            profile, source, gpu_va, single, declared_size, failure_va);
+        if (status != AGXW_DMA_COPY_OK)
+            return status;
+        memcpy(&header, single, sizeof(header));
+        total = (uint64_t)sizeof(header) + (uint64_t)header.cmdbuf_size;
+        if (header.magic != AGXW_DMA_MAGIC ||
+            header.header_size != sizeof(header) || header.reserved != 0u ||
+            header.cmdbuf_size == 0u ||
+            header.cmdbuf_size > AGXW_MAX_CMDBUF_BYTES ||
+            total != declared_size || total > UINT32_MAX ||
+            header.cmdbuf_size > cmdbuf_capacity ||
+            gpu_va > UINT64_MAX - sizeof(header))
+            return AGXW_DMA_COPY_ERR_HEADER;
+        memcpy(cmdbuf_out, single + sizeof(header), header.cmdbuf_size);
+        *header_out = header;
+        return AGXW_DMA_COPY_OK;
+    }
+
     status = agxw_dma_copy_from_gpu_profile(
         profile, source, gpu_va, &header, sizeof(header), failure_va);
     if (status != AGXW_DMA_COPY_OK)

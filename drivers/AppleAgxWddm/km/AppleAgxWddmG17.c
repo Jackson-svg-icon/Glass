@@ -1806,14 +1806,14 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
      * reports (1 GHz on the J813 guest, 24 MHz on earlier Apple silicon),
      * which the admit checks against the measured rate below. */
     p->config.counter_hz = (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0);
-    /* Job options for the WDDM submit path: split TA/fragment publication on
-     * by default with a 45 us settle (safely above the 990-tick / 41.25 us TA
-     * bookkeeping boundary, paired with inline TA->Fragment handoff), 0.5 ms
-     * adaptive split-to-paired promotion so mega-triangle passes (e.g. FurMark
-     * 2's 3.8M-9.6M tris/pass, which fill 96 MiB TVB in ~2.7 ms) publish queue
-     * 11 well ahead of TVB OOM while DWM (~80 us TA) stays split, GPC
-     * perf-state copy on, and 192 x 512 KiB (96 MiB) parameter buffer headroom. */
-    p->render_split_us = 45u;
+    /* Job options for the WDDM submit path: paired TA+fragment publication on
+     * by default (render_split_us = 0) now that 0.51.5.0 fixed SLC coherency
+     * on JOB_HIGH/QUEUE_HIGH/ENTRY_HIGH (prot_fw_shared_rw). Paired mode
+     * eliminates the ~895 us host TA->fragment round-trip (2.3x-2.7x D3D11
+     * speedup, +26% Vulkan, zero >18 ms DWM frames) and publishes Queue 11
+     * immediately for TVB-OOM partial renders. Split publication remains
+     * available via AgxwG17JobSplitUs with 0.5 ms adaptive promotion. */
+    p->render_split_us = 0u;
     p->render_split_promote_us = 500u;
     p->render_gpc_perf = 1u;
     p->render_pb_blocks = AGXW_G17_JOB_PB_BLOCKS_MAX;
@@ -1840,10 +1840,12 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         bound.on_power_state = AgxwG17OnPowerState;
     }
     AgxwG17SampleCounter(&p->config, bound.counter, bound.context);
-    /* Request 0.5 ms minimum Windows timer resolution so fallback completion
-     * polls never stall on coarse ticks; never restored before reboot. */
+    /* Request 0.5 ms timer resolution only across firmware boot waits; runtime
+     * completion uses hardware IRQs (AIC 1126/1130) and EX_TIMER_HIGH_RESOLUTION,
+     * so releasing the global override avoids pinning Windows to 2000 Hz ticks. */
     (VOID)ExSetTimerResolution(5000u, TRUE);
     result = agxw_g17_boot_run(&p->boot, &bound, &p->config);
+    (VOID)ExSetTimerResolution(0u, FALSE);
     status = result == AGXW_G17_BOOT_OK ? AGXW_G17_STATUS_RUNNING : AGXW_G17_STATUS_FAILED;
     AgxwG17Persist(Adapter, p, status);
     if (result != AGXW_G17_BOOT_OK)

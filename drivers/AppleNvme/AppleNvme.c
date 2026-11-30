@@ -2044,6 +2044,19 @@ AllocateControllerMemory(
             &physical);
         Adapter->PrpLists[index].dma_address = physical;
     }
+    if (!Adapter->CrashDumpMode) {
+        ULONG asyncSlots = slots < APPLE_NVME_ASYNC_MAX_SLOTS ?
+                           slots : APPLE_NVME_ASYNC_MAX_SLOTS;
+        for (ULONG slot = 0; slot < asyncSlots; ++slot) {
+            for (ULONG page = 0; page < APPLE_NVME_PRP_LIST_PAGES; ++page) {
+                physical = 0;
+                Adapter->AsyncPrpLists[slot][page].entries = PoolAllocate(
+                    Adapter, NTASI_ANS_PRP_PAGE_SIZE, NTASI_ANS_PRP_PAGE_SIZE,
+                    &physical);
+                Adapter->AsyncPrpLists[slot][page].dma_address = physical;
+            }
+        }
+    }
     Adapter->BlockDevice.dma_buffer = PoolAllocate(
         Adapter, NTASI_ANS_IDENTIFY_DATA_SIZE, NTASI_ANS_DATA_ALIGN,
         &physical);
@@ -2061,6 +2074,16 @@ AllocateControllerMemory(
     for (ULONG index = 0; index < APPLE_NVME_PRP_LIST_PAGES; ++index) {
         if (Adapter->PrpLists[index].entries == NULL)
             return FALSE;
+    }
+    if (!Adapter->CrashDumpMode) {
+        ULONG asyncSlots = slots < APPLE_NVME_ASYNC_MAX_SLOTS ?
+                           slots : APPLE_NVME_ASYNC_MAX_SLOTS;
+        for (ULONG slot = 0; slot < asyncSlots; ++slot) {
+            for (ULONG page = 0; page < APPLE_NVME_PRP_LIST_PAGES; ++page) {
+                if (Adapter->AsyncPrpLists[slot][page].entries == NULL)
+                    return FALSE;
+            }
+        }
     }
     return TRUE;
 }
@@ -2131,6 +2154,17 @@ StartCrashDumpHardware(
     RtlZeroMemory(&Adapter->AdminMemory, sizeof(Adapter->AdminMemory));
     RtlZeroMemory(&Adapter->IoMemory, sizeof(Adapter->IoMemory));
     RtlZeroMemory(&Adapter->PrpLists, sizeof(Adapter->PrpLists));
+    RtlZeroMemory(&Adapter->AsyncPrpLists, sizeof(Adapter->AsyncPrpLists));
+    RtlZeroMemory(&Adapter->AsyncSlotSrb, sizeof(Adapter->AsyncSlotSrb));
+    RtlZeroMemory(&Adapter->AsyncSlotIsFlush, sizeof(Adapter->AsyncSlotIsFlush));
+    InterlockedExchange(&Adapter->AsyncIoActive, 0);
+    InterlockedExchange(&Adapter->AsyncInFlightCount, 0);
+    InterlockedExchange(&Adapter->AsyncCompHead, 0);
+    InterlockedExchange(&Adapter->AsyncCompTail, 0);
+    InterlockedExchange(&Adapter->AsyncCompDraining, 0);
+    Adapter->AsyncSlotCount = 0;
+    Adapter->AsyncFreeMask = 0;
+    Adapter->AsyncSubmitCount = 0;
     RtlZeroMemory(&Adapter->BlockDevice, sizeof(Adapter->BlockDevice));
     RtlZeroMemory(&Adapter->Controller, sizeof(Adapter->Controller));
     if (!AllocateControllerMemory(Adapter)) {
@@ -2354,6 +2388,17 @@ StartHardware(
     RtlZeroMemory(&Adapter->AdminMemory, sizeof(Adapter->AdminMemory));
     RtlZeroMemory(&Adapter->IoMemory, sizeof(Adapter->IoMemory));
     RtlZeroMemory(&Adapter->PrpLists, sizeof(Adapter->PrpLists));
+    RtlZeroMemory(&Adapter->AsyncPrpLists, sizeof(Adapter->AsyncPrpLists));
+    RtlZeroMemory(&Adapter->AsyncSlotSrb, sizeof(Adapter->AsyncSlotSrb));
+    RtlZeroMemory(&Adapter->AsyncSlotIsFlush, sizeof(Adapter->AsyncSlotIsFlush));
+    InterlockedExchange(&Adapter->AsyncIoActive, 0);
+    InterlockedExchange(&Adapter->AsyncInFlightCount, 0);
+    InterlockedExchange(&Adapter->AsyncCompHead, 0);
+    InterlockedExchange(&Adapter->AsyncCompTail, 0);
+    InterlockedExchange(&Adapter->AsyncCompDraining, 0);
+    Adapter->AsyncSlotCount = 0;
+    Adapter->AsyncFreeMask = 0;
+    Adapter->AsyncSubmitCount = 0;
     RtlZeroMemory(&Adapter->BlockDevice, sizeof(Adapter->BlockDevice));
     RtlZeroMemory(&Adapter->Controller, sizeof(Adapter->Controller));
     /*
@@ -3116,6 +3161,19 @@ AdoptedLiveSession:
     if (status != NTASI_ANS_BLOCK_OK)
         goto Fail;
     Adapter->Controller.ops.synchronize = NvmeSynchronize;
+    {
+        ULONG asyncSlots = Adapter->Controller.slots < APPLE_NVME_ASYNC_MAX_SLOTS ?
+                           Adapter->Controller.slots : APPLE_NVME_ASYNC_MAX_SLOTS;
+        Adapter->AsyncSlotCount = asyncSlots;
+        Adapter->AsyncFreeMask = (asyncSlots >= 64u) ?
+                                 -1LL : ((1LL << asyncSlots) - 1LL);
+        InterlockedExchange(&Adapter->AsyncInFlightCount, 0);
+        InterlockedExchange(&Adapter->AsyncCompHead, 0);
+        InterlockedExchange(&Adapter->AsyncCompTail, 0);
+        InterlockedExchange(&Adapter->AsyncCompDraining, 0);
+        KeMemoryBarrier();
+        InterlockedExchange(&Adapter->AsyncIoActive, 1);
+    }
     Adapter->HardwareReady = TRUE;
     /*
      * The one and only place the success marker is written. Its ABSENCE from a
@@ -3306,6 +3364,12 @@ Fail:
     return FALSE;
 }
 
+static void
+DrainAsyncIo(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _In_ BOOLEAN DisableAfterDrain
+    );
+
 static BOOLEAN
 StopHardware(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter
@@ -3318,6 +3382,7 @@ StopHardware(
         return TRUE;
     Adapter->Stopping = TRUE;
     Adapter->HardwareReady = FALSE;
+    DrainAsyncIo(Adapter, TRUE);
     if (Adapter->Controller.enabled) {
         status = ntasi_ans_controller_stop(&Adapter->Controller);
         if (status != NTASI_ANS_CONTROLLER_OK) {
@@ -4122,15 +4187,26 @@ AppleNvmeHwFindAdapter(
     ConfigInfo->Dma32BitAddresses = FALSE;
     ConfigInfo->Dma64BitAddresses =
         SCSI_DMA64_MINIPORT_FULL64BIT_NO_BOUNDARY_REQ_SUPPORTED;
-    ConfigInfo->MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
     ConfigInfo->NeedPhysicalAddresses = TRUE;
     ConfigInfo->TaggedQueuing = TRUE;
     ConfigInfo->AutoRequestSense = TRUE;
-    ConfigInfo->MultipleRequestPerLu = FALSE;
-    ConfigInfo->SynchronizationModel = StorSynchronizeHalfDuplex;
     ConfigInfo->InterruptSynchronizationMode = InterruptSynchronizeAll;
-    ConfigInfo->MaxIOsPerLun = 1;
-    ConfigInfo->InitialLunQueueDepth = 1;
+    if (crashDumpMode) {
+        ConfigInfo->MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
+        ConfigInfo->MultipleRequestPerLu = FALSE;
+        ConfigInfo->SynchronizationModel = StorSynchronizeHalfDuplex;
+        ConfigInfo->MaxIOsPerLun = 1;
+        ConfigInfo->InitialLunQueueDepth = 1;
+    } else {
+        ULONG qDepth = adapter->NvmeHw->max_queue_depth < APPLE_NVME_ASYNC_MAX_SLOTS ?
+                       adapter->NvmeHw->max_queue_depth : APPLE_NVME_ASYNC_MAX_SLOTS;
+        ConfigInfo->MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;
+        ConfigInfo->MultipleRequestPerLu = TRUE;
+        ConfigInfo->SynchronizationModel = StorSynchronizeFullDuplex;
+        ConfigInfo->MaxIOsPerLun = qDepth;
+        ConfigInfo->InitialLunQueueDepth = qDepth;
+        ConfigInfo->MaxNumberOfIO = qDepth;
+    }
     ConfigInfo->SrbType = SRB_TYPE_SCSI_REQUEST_BLOCK;
     if (crashDumpMode) {
         /*
@@ -4222,6 +4298,8 @@ AppleNvmeHwInitialize(PVOID DeviceExtension)
         ANS_LOG("HwInitialize: synchronous DUMP_MODE_CRASH bring-up\n");
         return StartCrashDumpHardware(adapter);
     }
+    StorPortInitializeDpc(DeviceExtension, &adapter->AsyncCompDpc,
+                          AppleNvmeAsyncCompletionDpc);
     enabled = StorPortEnablePassiveInitialization(
                   DeviceExtension, AppleNvmeHwPassiveInitialize);
 
@@ -4367,7 +4445,10 @@ GetBe64(_In_reads_(8) const UCHAR *Buffer)
 }
 
 static void
-ProcessInquiry(_Inout_ PSCSI_REQUEST_BLOCK Srb)
+ProcessInquiry(
+    _In_ PAPPLE_NVME_ADAPTER Adapter,
+    _Inout_ PSCSI_REQUEST_BLOCK Srb
+    )
 {
     UCHAR response[64] = {0};
     UCHAR page = Srb->Cdb[2];
@@ -4377,6 +4458,15 @@ ProcessInquiry(_Inout_ PSCSI_REQUEST_BLOCK Srb)
         response[2] = 6;
         response[3] = 2;
         response[4] = 31;
+        if (!Adapter->CrashDumpMode) {
+            ULONG qDepth = Adapter->NvmeHw->max_queue_depth < APPLE_NVME_ASYNC_MAX_SLOTS ?
+                           Adapter->NvmeHw->max_queue_depth : APPLE_NVME_ASYNC_MAX_SLOTS;
+            /* SPC-4 byte 7 bit 1 (CmdQue=1): advertise tagged command queueing
+             * so Windows disk.sys / storport.sys issues up to QD=64 concurrent IOs. */
+            response[7] = 0x02;
+            (VOID)StorPortSetDeviceQueueDepth(Adapter, Srb->PathId, Srb->TargetId,
+                                              Srb->Lun, qDepth);
+        }
         RtlCopyMemory(response + 8, "APPLE   ", 8);
         RtlCopyMemory(response + 16, "ANS NVME SSD    ", 16);
         RtlCopyMemory(response + 32, "1.0 ", 4);
@@ -4504,8 +4594,250 @@ ParseReadWrite(
     }
 }
 
-static int
-ExecuteDirectIo(
+static BOOLEAN
+AllocateAsyncTag(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _Out_ PULONG TagOut
+    )
+{
+    for (;;) {
+        LONG64 cur = InterlockedCompareExchange64(&Adapter->AsyncFreeMask, 0, 0);
+        ULONG idx = 0;
+
+        if (cur == 0)
+            return FALSE;
+        while (idx < Adapter->AsyncSlotCount && (((ULONG64)cur >> idx) & 1ull) == 0ull)
+            idx++;
+        if (idx >= Adapter->AsyncSlotCount)
+            return FALSE;
+        if (InterlockedCompareExchange64(&Adapter->AsyncFreeMask,
+                                         cur & ~(1LL << idx), cur) == cur) {
+            *TagOut = idx;
+            return TRUE;
+        }
+    }
+}
+
+static void
+ReleaseAsyncTag(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _In_ ULONG Tag
+    )
+{
+    if (Tag < Adapter->AsyncSlotCount)
+        InterlockedOr64(&Adapter->AsyncFreeMask, 1LL << Tag);
+}
+
+static ULONG
+DrainIoCqToRingDirql(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    struct ntasi_ans_io_completion batch[16];
+    ULONG total = 0;
+
+    for (;;) {
+        uint32_t count = ntasi_ans_controller_drain_io_completions(
+            &Adapter->Controller, batch, RTL_NUMBER_OF(batch));
+        if (count == 0)
+            break;
+        for (uint32_t i = 0; i < count; ++i) {
+            ULONG tail = (ULONG)InterlockedCompareExchange(
+                &Adapter->AsyncCompTail, 0, 0);
+            Adapter->AsyncCompRing[tail & APPLE_NVME_ASYNC_COMP_MASK] = batch[i];
+            KeMemoryBarrier();
+            InterlockedExchange(
+                &Adapter->AsyncCompTail,
+                (LONG)((tail + 1u) & APPLE_NVME_ASYNC_COMP_MASK));
+        }
+        total += count;
+        if (count < RTL_NUMBER_OF(batch))
+            break;
+    }
+    return total;
+}
+
+static void
+DrainCompRing(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    for (;;) {
+        if (InterlockedCompareExchange(&Adapter->AsyncCompDraining, 1, 0) != 0)
+            return;
+        for (;;) {
+            ULONG head = (ULONG)InterlockedCompareExchange(
+                &Adapter->AsyncCompHead, 0, 0);
+            ULONG tail = (ULONG)InterlockedCompareExchange(
+                &Adapter->AsyncCompTail, 0, 0);
+            struct ntasi_ans_io_completion comp;
+            PSCSI_REQUEST_BLOCK srb;
+            BOOLEAN isFlush;
+            ULONG tag;
+
+            if (head == tail)
+                break;
+            KeMemoryBarrier();
+            comp = Adapter->AsyncCompRing[head & APPLE_NVME_ASYNC_COMP_MASK];
+            InterlockedExchange(
+                &Adapter->AsyncCompHead,
+                (LONG)((head + 1u) & APPLE_NVME_ASYNC_COMP_MASK));
+
+            tag = comp.tag;
+            if (tag >= Adapter->AsyncSlotCount)
+                continue;
+            srb = Adapter->AsyncSlotSrb[tag];
+            isFlush = Adapter->AsyncSlotIsFlush[tag];
+            Adapter->AsyncSlotSrb[tag] = NULL;
+            Adapter->AsyncSlotIsFlush[tag] = FALSE;
+            KeMemoryBarrier();
+            ReleaseAsyncTag(Adapter, tag);
+            InterlockedDecrement(&Adapter->AsyncInFlightCount);
+
+            if (srb == NULL)
+                continue;
+            if (comp.tcb_status == 0 && ntasi_ans_cqe_code(comp.status) == 0) {
+                if (isFlush)
+                    srb->DataTransferLength = 0;
+                srb->SrbStatus = SRB_STATUS_SUCCESS;
+                srb->ScsiStatus = SCSISTAT_GOOD;
+            } else {
+                SetSense(srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+            }
+            StorPortNotification(RequestComplete, Adapter, srb);
+        }
+        InterlockedExchange(&Adapter->AsyncCompDraining, 0);
+        KeMemoryBarrier();
+        if (InterlockedCompareExchange(&Adapter->AsyncCompHead, 0, 0) ==
+            InterlockedCompareExchange(&Adapter->AsyncCompTail, 0, 0))
+            break;
+    }
+}
+
+_Use_decl_annotations_
+VOID
+AppleNvmeAsyncCompletionDpc(
+    PSTOR_DPC Dpc,
+    PVOID HwDeviceExtension,
+    PVOID SystemArgument1,
+    PVOID SystemArgument2
+    )
+{
+    PAPPLE_NVME_ADAPTER adapter = HwDeviceExtension;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    if (adapter == NULL)
+        return;
+    DrainCompRing(adapter);
+}
+
+static BOOLEAN
+DrainIoCqSynchronized(
+    _In_ PVOID DeviceExtension,
+    _In_ PVOID Context
+    )
+{
+    PAPPLE_NVME_ADAPTER adapter = DeviceExtension;
+
+    UNREFERENCED_PARAMETER(Context);
+    return DrainIoCqToRingDirql(adapter) > 0 ? TRUE : FALSE;
+}
+
+static BOOLEAN
+DisableAsyncIoSynchronized(
+    _In_ PVOID DeviceExtension,
+    _In_ PVOID Context
+    )
+{
+    PAPPLE_NVME_ADAPTER adapter = DeviceExtension;
+
+    UNREFERENCED_PARAMETER(Context);
+    (void)DrainIoCqToRingDirql(adapter);
+    InterlockedExchange(&adapter->AsyncIoActive, 0);
+    return TRUE;
+}
+
+static void
+DrainAsyncIo(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _In_ BOOLEAN DisableAfterDrain
+    )
+{
+    if (Adapter->CrashDumpMode)
+        return;
+    if (InterlockedCompareExchange(&Adapter->AsyncIoActive, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) == 0)
+        return;
+
+    for (ULONG attempt = 0; attempt < APPLE_NVME_POLL_LIMIT; ++attempt) {
+        (void)StorPortSynchronizeAccess(Adapter, DrainIoCqSynchronized, NULL);
+        DrainCompRing(Adapter);
+        if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) <= 0)
+            break;
+        StorPortStallExecution(1);
+    }
+
+    if (DisableAfterDrain) {
+        (void)StorPortSynchronizeAccess(
+            Adapter, DisableAsyncIoSynchronized, NULL);
+        DrainCompRing(Adapter);
+        if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) > 0) {
+            for (ULONG tag = 0; tag < Adapter->AsyncSlotCount; ++tag) {
+                PSCSI_REQUEST_BLOCK srb = Adapter->AsyncSlotSrb[tag];
+                if (srb == NULL)
+                    continue;
+                Adapter->AsyncSlotSrb[tag] = NULL;
+                Adapter->AsyncSlotIsFlush[tag] = FALSE;
+                ReleaseAsyncTag(Adapter, tag);
+                InterlockedDecrement(&Adapter->AsyncInFlightCount);
+                srb->SrbStatus = SRB_STATUS_BUS_RESET;
+                StorPortNotification(RequestComplete, Adapter, srb);
+            }
+        }
+    }
+}
+
+static BOOLEAN
+SubmitAsyncFlush(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _Inout_ PSCSI_REQUEST_BLOCK Srb
+    )
+{
+    struct ntasi_ans_sqe command;
+    ULONG tag = 0;
+    int status;
+
+    if (!AllocateAsyncTag(Adapter, &tag)) {
+        Srb->SrbStatus = SRB_STATUS_BUSY;
+        return TRUE; /* complete synchronously as BUSY for StorPort retry */
+    }
+    ntasi_ans_cmd_flush(&command, Adapter->BlockDevice.media.nsid);
+    Adapter->AsyncSlotSrb[tag] = Srb;
+    Adapter->AsyncSlotIsFlush[tag] = TRUE;
+    InterlockedIncrement(&Adapter->AsyncInFlightCount);
+    KeMemoryBarrier();
+    status = ntasi_ans_controller_submit_io_async(
+        &Adapter->Controller, (uint8_t)tag, &command,
+        NTASI_ANS_DMA_FROM_DEVICE);
+    if (status != NTASI_ANS_CONTROLLER_OK) {
+        Adapter->AsyncSlotSrb[tag] = NULL;
+        Adapter->AsyncSlotIsFlush[tag] = FALSE;
+        InterlockedDecrement(&Adapter->AsyncInFlightCount);
+        ReleaseAsyncTag(Adapter, tag);
+        SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+        return TRUE;
+    }
+    return FALSE; /* submitted async */
+}
+
+/*
+ * Returns TRUE if Srb is finished and ready for CompleteRequest; FALSE if it
+ * was submitted asynchronously and will be completed by AppleNvmeAsyncCompletionDpc.
+ */
+static BOOLEAN
+ExecuteOrSubmitIo(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter,
     _Inout_ PSCSI_REQUEST_BLOCK Srb,
     _In_ ULONGLONG Lba,
@@ -4520,19 +4852,34 @@ ExecuteDirectIo(
     SIZE_T transfer;
     ULONG index;
     int status;
+    BOOLEAN asyncMode = !Adapter->CrashDumpMode &&
+                        InterlockedCompareExchange(&Adapter->AsyncIoActive, 0, 0) != 0;
 
-    if (Blocks == 0)
-        return Srb->DataTransferLength == 0 ? NTASI_ANS_BLOCK_OK :
-                                             NTASI_ANS_BLOCK_ERR_BUFFER;
-    if (Blocks > SIZE_MAX / Adapter->BlockDevice.media.block_size)
-        return NTASI_ANS_BLOCK_ERR_BUFFER;
+    if (Blocks == 0) {
+        if (Srb->DataTransferLength == 0) {
+            Srb->SrbStatus = SRB_STATUS_SUCCESS;
+            Srb->ScsiStatus = SCSISTAT_GOOD;
+        } else {
+            SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+        }
+        return TRUE;
+    }
+    if (Blocks > SIZE_MAX / Adapter->BlockDevice.media.block_size) {
+        SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+        return TRUE;
+    }
     transfer = (SIZE_T)Blocks * Adapter->BlockDevice.media.block_size;
     if (transfer != Srb->DataTransferLength ||
-        transfer > APPLE_NVME_MAX_TRANSFER || Srb->DataBuffer == NULL)
-        return NTASI_ANS_BLOCK_ERR_BUFFER;
+        transfer > APPLE_NVME_MAX_TRANSFER) {
+        SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+        return TRUE;
+    }
     if (Lba >= Adapter->BlockDevice.media.block_count ||
-        Blocks > Adapter->BlockDevice.media.block_count - Lba)
-        return NTASI_ANS_BLOCK_ERR_RANGE;
+        Blocks > Adapter->BlockDevice.media.block_count - Lba) {
+        SetSense(Srb, SCSI_SENSE_ILLEGAL_REQUEST, SCSI_ASC_LBA_OUT_OF_RANGE);
+        return TRUE;
+    }
+
     sg = StorPortGetScatterGatherList(Adapter, Srb);
     if (sg == NULL || sg->NumberOfElements == 0 ||
         sg->NumberOfElements > APPLE_NVME_MAX_BREAKS)
@@ -4542,6 +4889,49 @@ ExecuteDirectIo(
             (uint64_t)sg->List[index].PhysicalAddress.QuadPart;
         Adapter->DmaSegments[index].length = sg->List[index].Length;
     }
+
+    if (asyncMode) {
+        ULONG tag = 0;
+
+        if (!AllocateAsyncTag(Adapter, &tag)) {
+            Srb->SrbStatus = SRB_STATUS_BUSY;
+            return TRUE;
+        }
+        status = ntasi_ans_prp_build(Adapter->DmaSegments,
+                                     sg->NumberOfElements, transfer,
+                                     Adapter->AsyncPrpLists[tag],
+                                     APPLE_NVME_PRP_LIST_PAGES, &mapping);
+        if (status != NTASI_ANS_PRP_OK) {
+            ReleaseAsyncTag(Adapter, tag);
+            goto Bounce;
+        }
+        ntasi_ans_cmd_rw(&command,
+                         Write ? NTASI_ANS_CMD_WRITE : NTASI_ANS_CMD_READ,
+                         Adapter->BlockDevice.media.nsid, Lba,
+                         (Blocks - 1u) | (Fua ? NVME_CDW12_FUA : 0u),
+                         mapping.prp1, mapping.prp2);
+        Adapter->AsyncSlotSrb[tag] = Srb;
+        Adapter->AsyncSlotIsFlush[tag] = FALSE;
+        InterlockedIncrement(&Adapter->AsyncInFlightCount);
+        KeMemoryBarrier();
+        status = ntasi_ans_controller_submit_io_async(
+            &Adapter->Controller, (uint8_t)tag, &command,
+            Write ? NTASI_ANS_DMA_TO_DEVICE : NTASI_ANS_DMA_FROM_DEVICE);
+        if (status != NTASI_ANS_CONTROLLER_OK) {
+            Adapter->AsyncSlotSrb[tag] = NULL;
+            InterlockedDecrement(&Adapter->AsyncInFlightCount);
+            ReleaseAsyncTag(Adapter, tag);
+            SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+            return TRUE;
+        }
+        if ((++Adapter->AsyncSubmitCount & 0xffu) == 0u) {
+            int rtStatus = ntasi_rtkit_runtime_service(&Adapter->Rtkit, NULL);
+            if (rtStatus < 0 && rtStatus != NTASI_RTKIT_RUNTIME_ERR_CRASHED)
+                Adapter->Fatal = TRUE;
+        }
+        return FALSE;
+    }
+
     status = ntasi_ans_prp_build(Adapter->DmaSegments,
                                  sg->NumberOfElements, transfer,
                                  Adapter->PrpLists,
@@ -4553,24 +4943,63 @@ ExecuteDirectIo(
                      Adapter->BlockDevice.media.nsid, Lba,
                      (Blocks - 1u) | (Fua ? NVME_CDW12_FUA : 0u),
                      mapping.prp1, mapping.prp2);
-    return ntasi_ans_controller_execute(
+    status = ntasi_ans_controller_execute(
         &Adapter->Controller, &Adapter->Controller.io, &command,
         Write ? NTASI_ANS_DMA_TO_DEVICE : NTASI_ANS_DMA_FROM_DEVICE, NULL);
+    goto FinishSync;
 
 Bounce:
-    if (Write) {
-        status = ntasi_ans_block_write(&Adapter->BlockDevice, Lba, Blocks,
-                                       Srb->DataBuffer,
-                                       Srb->DataTransferLength);
-        if (status == NTASI_ANS_BLOCK_OK && Fua)
-            status = ntasi_ans_block_flush(&Adapter->BlockDevice);
-        return status;
+    {
+        PVOID bounceBuffer = Srb->DataBuffer;
+        BOOLEAN pausedAsync = FALSE;
+
+        if (!Adapter->CrashDumpMode) {
+            ULONG sysStatus = StorPortGetSystemAddress(Adapter, Srb,
+                                                       &bounceBuffer);
+            if (sysStatus != STOR_STATUS_SUCCESS)
+                bounceBuffer = NULL;
+        }
+        if (bounceBuffer == NULL) {
+            SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+            return TRUE;
+        }
+        if (asyncMode) {
+            DrainAsyncIo(Adapter, TRUE);
+            pausedAsync = TRUE;
+        }
+        if (Write) {
+            status = ntasi_ans_block_write(&Adapter->BlockDevice, Lba, Blocks,
+                                           bounceBuffer,
+                                           Srb->DataTransferLength);
+            if (status == NTASI_ANS_BLOCK_OK && Fua)
+                status = ntasi_ans_block_flush(&Adapter->BlockDevice);
+        } else {
+            status = ntasi_ans_block_read(&Adapter->BlockDevice, Lba, Blocks,
+                                          bounceBuffer,
+                                          Srb->DataTransferLength);
+        }
+        if (pausedAsync && !Adapter->Stopping && !Adapter->Fatal &&
+            Adapter->HardwareReady) {
+            KeMemoryBarrier();
+            InterlockedExchange(&Adapter->AsyncIoActive, 1);
+        }
     }
-    return ntasi_ans_block_read(&Adapter->BlockDevice, Lba, Blocks,
-                                Srb->DataBuffer, Srb->DataTransferLength);
+
+FinishSync:
+    if (status == NTASI_ANS_BLOCK_OK) {
+        Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        Srb->ScsiStatus = SCSISTAT_GOOD;
+    } else if (status == NTASI_ANS_BLOCK_ERR_RANGE) {
+        SetSense(Srb, SCSI_SENSE_ILLEGAL_REQUEST, SCSI_ASC_LBA_OUT_OF_RANGE);
+    } else if (status == NTASI_ANS_CONTROLLER_ERR_COMMAND_TIMEOUT) {
+        Srb->SrbStatus = SRB_STATUS_TIMEOUT;
+    } else {
+        SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
+    }
+    return TRUE;
 }
 
-static void
+static BOOLEAN
 ProcessScsi(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter,
     _Inout_ PSCSI_REQUEST_BLOCK Srb
@@ -4590,29 +5019,17 @@ ProcessScsi(
     if (policyAction == NTASI_APPLE_NVME_SCSI_REJECT_WRITE) {
         SetSense(Srb, APPLE_NVME_SENSE_DATA_PROTECT,
                  APPLE_NVME_ASC_WRITE_PROTECTED);
-        return;
+        return TRUE;
     }
     if (policyAction == NTASI_APPLE_NVME_SCSI_COMPLETE_NOOP) {
         Srb->DataTransferLength = 0;
         Srb->SrbStatus = SRB_STATUS_SUCCESS;
         Srb->ScsiStatus = SCSISTAT_GOOD;
-        return;
+        return TRUE;
     }
 
     if (ParseReadWrite(Srb->Cdb, &lba, &blocks, &write, &fua)) {
-        status = ExecuteDirectIo(Adapter, Srb, lba, blocks, write, fua);
-        if (status == NTASI_ANS_BLOCK_OK) {
-            Srb->SrbStatus = SRB_STATUS_SUCCESS;
-            Srb->ScsiStatus = SCSISTAT_GOOD;
-        } else if (status == NTASI_ANS_BLOCK_ERR_RANGE) {
-            SetSense(Srb, SCSI_SENSE_ILLEGAL_REQUEST,
-                     SCSI_ASC_LBA_OUT_OF_RANGE);
-        } else if (status == NTASI_ANS_CONTROLLER_ERR_COMMAND_TIMEOUT) {
-            Srb->SrbStatus = SRB_STATUS_TIMEOUT;
-        } else {
-            SetSense(Srb, SCSI_SENSE_HARDWARE_ERROR, 0x44);
-        }
-        return;
+        return ExecuteOrSubmitIo(Adapter, Srb, lba, blocks, write, fua);
     }
 
     switch (Srb->Cdb[0]) {
@@ -4623,7 +5040,7 @@ ProcessScsi(
         Srb->ScsiStatus = SCSISTAT_GOOD;
         break;
     case SCSIOP_INQUIRY:
-        ProcessInquiry(Srb);
+        ProcessInquiry(Adapter, Srb);
         break;
     case SCSIOP_READ_CAPACITY:
         PutBe32(response, lastLba > MAXULONG ? MAXULONG : (ULONG)lastLba);
@@ -4667,6 +5084,10 @@ ProcessScsi(
         break;
     case SCSIOP_SYNCHRONIZE_CACHE:
     case SCSIOP_SYNCHRONIZE_CACHE16:
+        if (!Adapter->CrashDumpMode &&
+            InterlockedCompareExchange(&Adapter->AsyncIoActive, 0, 0) != 0) {
+            return SubmitAsyncFlush(Adapter, Srb);
+        }
         status = ntasi_ans_block_flush(&Adapter->BlockDevice);
         if (status == NTASI_ANS_BLOCK_OK) {
             Srb->DataTransferLength = 0;
@@ -4708,6 +5129,7 @@ VerifyRange:
                  SCSI_ASC_INVALID_COMMAND);
         break;
     }
+    return TRUE;
 }
 
 static void
@@ -4717,7 +5139,8 @@ CompleteRequest(
     )
 {
     StorPortNotification(RequestComplete, Adapter, Srb);
-    StorPortNotification(NextRequest, Adapter);
+    if (Adapter->CrashDumpMode)
+        StorPortNotification(NextRequest, Adapter);
 }
 
 _Use_decl_annotations_
@@ -4772,14 +5195,38 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 
     switch (Srb->Function) {
     case SRB_FUNCTION_EXECUTE_SCSI:
-        ProcessScsi(adapter, Srb);
+        if (!ProcessScsi(adapter, Srb))
+            return TRUE; /* submitted async */
         break;
     case SRB_FUNCTION_FLUSH:
+        if (adapter->ScsiPolicy.read_only) {
+            Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        } else if (!adapter->CrashDumpMode &&
+                   InterlockedCompareExchange(&adapter->AsyncIoActive, 0, 0) != 0) {
+            if (!SubmitAsyncFlush(adapter, Srb))
+                return TRUE; /* submitted async */
+        } else {
+            status = ntasi_ans_block_flush(&adapter->BlockDevice);
+            Srb->SrbStatus = status == NTASI_ANS_BLOCK_OK ?
+                             SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
+        }
+        break;
     case SRB_FUNCTION_SHUTDOWN:
         if (adapter->ScsiPolicy.read_only) {
             Srb->SrbStatus = SRB_STATUS_SUCCESS;
         } else {
+            BOOLEAN pausedAsync = FALSE;
+            if (!adapter->CrashDumpMode &&
+                InterlockedCompareExchange(&adapter->AsyncIoActive, 0, 0) != 0) {
+                DrainAsyncIo(adapter, TRUE);
+                pausedAsync = TRUE;
+            }
             status = ntasi_ans_block_flush(&adapter->BlockDevice);
+            if (pausedAsync && !adapter->Stopping && !adapter->Fatal &&
+                adapter->HardwareReady) {
+                KeMemoryBarrier();
+                InterlockedExchange(&adapter->AsyncIoActive, 1);
+            }
             Srb->SrbStatus = status == NTASI_ANS_BLOCK_OK ?
                              SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
         }
@@ -4806,18 +5253,28 @@ AppleNvmeHwInterrupt(PVOID DeviceExtension)
     PAPPLE_NVME_ADAPTER adapter = DeviceExtension;
 
     /*
-     * Physical line 1832 is the dedicated, level-high ANS completion source.
-     * Consume and defer every phase-valid CQE before EOI; advancing the CQ and
-     * ringing its head doorbell is the hardware acknowledgement that deasserts
-     * the level source. The polling waiter takes the same CQE exactly once via
-     * StorPortSynchronizeAccess. No ASC/RTKit work or long polling occurs here.
+     * Dedicated level-high ANS completion source (GSIV 996 / AIC 1155 on J813).
+     * In async mode, batch-drain all ready I/O CQEs (acknowledging the CQ head
+     * doorbell once) into the lock-free completion ring and issue AsyncCompDpc.
      */
     if (adapter != NULL && adapter->DumpMode != 0)
         return FALSE;
-    if (adapter != NULL && adapter->HardwareReady &&
-        ntasi_ans_controller_handle_interrupt(&adapter->Controller)) {
-        InterlockedIncrement(&adapter->InterruptClaims);
-        return TRUE;
+    if (adapter != NULL && adapter->HardwareReady) {
+        if (InterlockedCompareExchange(&adapter->AsyncIoActive, 0, 0) != 0) {
+            ULONG drained = DrainIoCqToRingDirql(adapter);
+            bool adminHandled = ntasi_ans_controller_handle_admin_interrupt(
+                &adapter->Controller);
+            if (drained > 0)
+                (void)StorPortIssueDpc(adapter, &adapter->AsyncCompDpc, NULL, NULL);
+            if (drained > 0 || adminHandled ||
+                ntasi_ans_controller_queues_idle(&adapter->Controller)) {
+                InterlockedIncrement(&adapter->InterruptClaims);
+                return TRUE;
+            }
+        } else if (ntasi_ans_controller_handle_interrupt(&adapter->Controller)) {
+            InterlockedIncrement(&adapter->InterruptClaims);
+            return TRUE;
+        }
     }
 
     if (adapter != NULL)
@@ -4924,7 +5381,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     initialization.HwAdapterControl = AppleNvmeHwAdapterControl;
     initialization.DeviceExtensionSize = sizeof(APPLE_NVME_ADAPTER);
     initialization.NumberOfAccessRanges = 7;
-    initialization.MapBuffers = STOR_MAP_ALL_BUFFERS_INCLUDING_READ_WRITE;
+    initialization.MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;
     initialization.NeedPhysicalAddresses = TRUE;
     initialization.AutoRequestSense = TRUE;
     initialization.SrbTypeFlags = SRB_TYPE_FLAG_SCSI_REQUEST_BLOCK;
