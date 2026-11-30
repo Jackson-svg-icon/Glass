@@ -41,7 +41,7 @@ TestOppTablesAndEncoding(void)
     assert(J813CpuFreqDomainMembers(J813_CPUFREQ_DOMAIN_ECPU) == 6u);
     assert(J813CpuFreqDomainMinState(J813_CPUFREQ_DOMAIN_PCPU) == 1u);
     assert(J813CpuFreqDomainLowestNonlinearState(J813_CPUFREQ_DOMAIN_PCPU) == 2u);
-    assert(J813CpuFreqDomainMaxState(J813_CPUFREQ_DOMAIN_PCPU) == 10u);
+    assert(J813CpuFreqDomainMaxState(J813_CPUFREQ_DOMAIN_PCPU) == 20u);
     assert(J813CpuFreqDomainMembers(J813_CPUFREQ_DOMAIN_PCPU) == 4u);
     assert(J813CpuFreqDomainLowestNonlinearState(2u) == 0u);
     assert(J813CpuFreqDomainMaxState(2u) == 0u);
@@ -57,7 +57,10 @@ TestOppTablesAndEncoding(void)
     assert(J813CpuFreqStateMhz(1u, 2u) == 1308u);
     assert(J813CpuFreqStateMhz(1u, 6u) == 2508u);
     assert(J813CpuFreqStateMhz(1u, 10u) == 3516u);
-    assert(J813CpuFreqStateMhz(1u, 11u) == 0u);
+    assert(J813CpuFreqStateMhz(1u, 18u) == 4428u);
+    assert(J813CpuFreqStateMhz(1u, 19u) == 4416u);
+    assert(J813CpuFreqStateMhz(1u, 20u) == 4464u);
+    assert(J813CpuFreqStateMhz(1u, 21u) == 0u);
 
     /* Monotonicity and exact MHz -> OPP round-trip across both domains. */
     for (s = 1u; s <= 7u; s++) {
@@ -66,9 +69,14 @@ TestOppTablesAndEncoding(void)
             assert(mhz > J813CpuFreqStateMhz(0u, s - 1u));
         assert(J813CpuFreqMhzToNearestState(0u, mhz) == s);
     }
-    for (s = 1u; s <= 10u; s++) {
+    for (s = 1u; s <= 20u; s++) {
         uint32_t mhz = J813CpuFreqStateMhz(1u, s);
-        if (s >= 2u)
+        if (s == 19u) {
+            /* Non-monotonic state 19 (4416 MHz @ 1125 mV) maps to state 18 (4428 MHz @ 1090 mV). */
+            assert(J813CpuFreqMhzToNearestState(1u, mhz) == 18u);
+            continue;
+        }
+        if (s >= 2u && s != 20u)
             assert(mhz > J813CpuFreqStateMhz(1u, s - 1u));
         assert(J813CpuFreqMhzToNearestState(1u, mhz) == s);
     }
@@ -82,7 +90,9 @@ TestOppTablesAndEncoding(void)
     assert(J813CpuFreqMhzToNearestState(1u, 804u) == 2u); /* exact midpoint (300+1308)/2 */
     assert(J813CpuFreqMhzToNearestState(1u, 2363u) == 5u);
     assert(J813CpuFreqMhzToNearestState(1u, 2364u) == 6u);
-    assert(J813CpuFreqMhzToNearestState(1u, 5000u) == 10u);
+    assert(J813CpuFreqMhzToNearestState(1u, 4445u) == 18u);
+    assert(J813CpuFreqMhzToNearestState(1u, 4446u) == 20u); /* exact midpoint (4428+4464)/2 */
+    assert(J813CpuFreqMhzToNearestState(1u, 5000u) == 20u);
     assert(J813CpuFreqMhzToNearestState(2u, 1308u) == 0u);
 
     /* Decode/encode preserves unrelated upper bits (e.g. 0x400102 -> 0x2400107). */
@@ -95,7 +105,7 @@ TestOppTablesAndEncoding(void)
     assert(!J813CpuFreqEncodePState(0u, UINT64_C(0x400102) | J813_PSTATE_BUSY_BIT, 5u, &next));
     assert(!J813CpuFreqEncodePState(0u, UINT64_C(0x400102), 0u, &next));
     assert(!J813CpuFreqEncodePState(0u, UINT64_C(0x400102), 8u, &next));
-    assert(!J813CpuFreqEncodePState(1u, UINT64_C(0x40010A), 11u, &next));
+    assert(!J813CpuFreqEncodePState(1u, UINT64_C(0x40010A), 21u, &next));
     assert(!J813CpuFreqEncodePState(2u, UINT64_C(0x400102), 2u, &next));
     assert(!J813CpuFreqEncodePState(0u, UINT64_C(0x400102), 2u, NULL));
     assert(!J813CpuFreqDecodePState(UINT64_C(0x400102), NULL));
@@ -186,25 +196,25 @@ TestThermalHysteresis(void)
 
     J813ThermalInit(&t);
     assert(t.Level == J813ThermalNormal);
-    assert(t.MaxState[0] == 7u && t.MaxState[1] == 10u);
+    assert(t.MaxState[0] == 7u && t.MaxState[1] == 20u);
 
     /* Cool idle: remains Normal. */
     assert(!J813ThermalUpdate(&t, 560, 300));
     assert(t.Level == J813ThermalNormal);
 
-    /* Cross die Warm (78.0 C) -> Warm (E5 / P6). */
+    /* Cross die Warm (78.0 C) -> Warm (E5 / P10). */
     assert(J813ThermalUpdate(&t, 780, 340));
     assert(t.Level == J813ThermalWarm);
-    assert(t.MaxState[0] == 5u && t.MaxState[1] == 6u);
+    assert(t.MaxState[0] == 5u && t.MaxState[1] == 10u);
 
     /* Hysteresis band (75.0 C): stays Warm. */
     assert(!J813ThermalUpdate(&t, 750, 340));
     assert(t.Level == J813ThermalWarm);
 
-    /* Cross skin Hot (46.0 C) even if die is 76 C -> Hot (E3 / P4). */
+    /* Cross skin Hot (46.0 C) even if die is 76 C -> Hot (E3 / P6). */
     assert(J813ThermalUpdate(&t, 760, 460));
     assert(t.Level == J813ThermalHot);
-    assert(t.MaxState[0] == 3u && t.MaxState[1] == 4u);
+    assert(t.MaxState[0] == 3u && t.MaxState[1] == 6u);
 
     /* Cross die Critical (93.0 C) -> Critical (E2 / P2). */
     assert(J813ThermalUpdate(&t, 930, 450));
@@ -222,7 +232,7 @@ TestThermalHysteresis(void)
     /* Both cool completely -> steps down cleanly back to Normal. */
     assert(J813ThermalUpdate(&t, 700, 350));
     assert(t.Level == J813ThermalNormal);
-    assert(t.MaxState[0] == 7u && t.MaxState[1] == 10u);
+    assert(t.MaxState[0] == 7u && t.MaxState[1] == 20u);
 
     /* Sudden spike Normal -> Critical jumps immediately. */
     assert(J813ThermalUpdate(&t, 950, 350));

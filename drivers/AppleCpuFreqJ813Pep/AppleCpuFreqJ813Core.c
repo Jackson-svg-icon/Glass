@@ -10,13 +10,14 @@ static const uint32_t kJ813EcpuMhz[J813_ECPU_MAX_STATE + 1u] = {
 };
 
 static const uint32_t kJ813PcpuMhz[J813_PCPU_MAX_STATE + 1u] = {
-    0u, 300u, 1308u, 1608u, 1932u, 2220u, 2508u, 2820u, 3072u, 3300u, 3516u
+    0u, 300u, 1308u, 1608u, 1932u, 2220u, 2508u, 2820u, 3072u, 3300u, 3516u,
+    3720u, 3876u, 4020u, 4176u, 4248u, 4272u, 4332u, 4428u, 4416u, 4464u
 };
 
 /* Fanless MacBook Air thermal thresholds (deci-Celsius) with 4.0 C hysteresis.
  * Hardware SOCHOT trips at 110/125 C; Apple fast-die-ctrl targets 100 C.
  * Keeping software throttling active from 78..93 C die and 42..50 C palm/skin
- * gives full burst performance while protecting the passively cooled chassis. */
+ * gives full 4.46 GHz burst performance while protecting the passively cooled chassis. */
 #define DIE_WARM_UP_DC       780
 #define DIE_WARM_DN_DC       740
 #define DIE_HOT_UP_DC        860
@@ -32,7 +33,7 @@ static const uint32_t kJ813PcpuMhz[J813_PCPU_MAX_STATE + 1u] = {
 #define SKIN_CRIT_DN_DC      470
 
 static const uint32_t kThermalMaxE[4] = { 7u, 5u, 3u, 2u };
-static const uint32_t kThermalMaxP[4] = { 10u, 6u, 4u, 2u };
+static const uint32_t kThermalMaxP[4] = { 20u, 10u, 6u, 2u };
 
 uint32_t
 J813CpuFreqDomainMinState(uint32_t Domain)
@@ -93,6 +94,9 @@ J813CpuFreqMhzToNearestState(uint32_t Domain, uint32_t Mhz)
 {
     uint32_t lo = J813CpuFreqDomainMinState(Domain);
     uint32_t hi = J813CpuFreqDomainMaxState(Domain);
+    uint32_t bestState;
+    uint32_t bestDist = UINT32_MAX;
+    uint32_t bestMhz = 0u;
     uint32_t s;
 
     if (lo == 0u || hi < lo)
@@ -102,15 +106,26 @@ J813CpuFreqMhzToNearestState(uint32_t Domain, uint32_t Mhz)
     if (Mhz >= J813CpuFreqStateMhz(Domain, hi))
         return hi;
 
-    for (s = lo; s < hi; s++) {
-        uint32_t curMhz = J813CpuFreqStateMhz(Domain, s);
-        uint32_t nextMhz = J813CpuFreqStateMhz(Domain, s + 1u);
-        if (Mhz <= nextMhz) {
-            /* Tie-break upward so midpoint requests never under-deliver. */
-            return (Mhz - curMhz < nextMhz - Mhz) ? s : (s + 1u);
+    bestState = lo;
+    for (s = lo; s <= hi; s++) {
+        uint32_t curMhz;
+        uint32_t dist;
+
+        /* P-cluster state 19 (4416 MHz @ 1125 mV) is dominated by state 18
+         * (4428 MHz @ 1090 mV); skip it when picking a target OPP. */
+        if (Domain == J813_CPUFREQ_DOMAIN_PCPU && s == 19u)
+            continue;
+
+        curMhz = J813CpuFreqStateMhz(Domain, s);
+        dist = (curMhz >= Mhz) ? (curMhz - Mhz) : (Mhz - curMhz);
+        /* Tie-break upward so midpoint requests never under-deliver. */
+        if (dist < bestDist || (dist == bestDist && curMhz > bestMhz)) {
+            bestDist = dist;
+            bestMhz = curMhz;
+            bestState = s;
         }
     }
-    return hi;
+    return bestState;
 }
 
 bool

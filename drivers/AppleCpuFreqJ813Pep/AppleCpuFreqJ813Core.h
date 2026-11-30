@@ -31,20 +31,20 @@
 
 /* Qualified J813 OPP bounds:
  *   E-cluster: states 1..7 (300..2700 MHz, hardware-qualified by qualify_t8142_estates.py)
- *   P-cluster: states 1..10 (300..3516 MHz, hardware-measured handoff ladder)
+ *   P-cluster: states 1..20 (300..4464 MHz, hardware-measured full M5 P-core ADT ladder)
  */
 #define J813_ECPU_MIN_STATE            1u
 #define J813_ECPU_LOWEST_NONLINEAR_STATE 2u  /* 972 MHz */
 #define J813_ECPU_MAX_STATE            7u
 #define J813_PCPU_MIN_STATE            1u
 #define J813_PCPU_LOWEST_NONLINEAR_STATE 2u  /* 1308 MHz */
-#define J813_PCPU_MAX_STATE            10u
+#define J813_PCPU_MAX_STATE            20u
 
 typedef enum _J813_THERMAL_LEVEL {
-    J813ThermalNormal   = 0,  /* Full qualified speed: E7 (2700) / P10 (3516) */
-    J813ThermalWarm     = 1,  /* Stage 1: E5 (1992) / P6 (2508) */
-    J813ThermalHot      = 2,  /* Stage 2: E3 (1152) / P4 (1932) */
-    J813ThermalCritical = 3,  /* Stage 3: E2 (972)  / P2 (1308) */
+    J813ThermalNormal   = 0,  /* Full M5 turbo speed: E7 (2700) / P20 (4464) */
+    J813ThermalWarm     = 1,  /* Stage 1: E5 (1992) / P10 (3516) */
+    J813ThermalHot      = 2,  /* Stage 2: E3 (1152) / P6  (2508) */
+    J813ThermalCritical = 3,  /* Stage 3: E2 (972)  / P2  (1308) */
 } J813_THERMAL_LEVEL;
 
 typedef struct _J813_THERMAL_STATE {
