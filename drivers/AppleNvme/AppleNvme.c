@@ -3364,7 +3364,7 @@ Fail:
     return FALSE;
 }
 
-static void
+static BOOLEAN
 DrainAsyncIo(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter,
     _In_ BOOLEAN DisableAfterDrain
@@ -4764,19 +4764,23 @@ DisableAsyncIoSynchronized(
     return TRUE;
 }
 
-static void
+static BOOLEAN
 DrainAsyncIo(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter,
     _In_ BOOLEAN DisableAfterDrain
     )
 {
+    BOOLEAN allDrained = TRUE;
+    ULONG maxAttempts = APPLE_NVME_POLL_LIMIT < 200000u ?
+                        APPLE_NVME_POLL_LIMIT : 200000u;
+
     if (Adapter->CrashDumpMode)
-        return;
+        return TRUE;
     if (InterlockedCompareExchange(&Adapter->AsyncIoActive, 0, 0) == 0 &&
         InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) == 0)
-        return;
+        return TRUE;
 
-    for (ULONG attempt = 0; attempt < APPLE_NVME_POLL_LIMIT; ++attempt) {
+    for (ULONG attempt = 0; attempt < maxAttempts; ++attempt) {
         (void)StorPortSynchronizeAccess(Adapter, DrainIoCqSynchronized, NULL);
         DrainCompRing(Adapter);
         if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) <= 0)
@@ -4789,6 +4793,7 @@ DrainAsyncIo(
             Adapter, DisableAsyncIoSynchronized, NULL);
         DrainCompRing(Adapter);
         if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) > 0) {
+            allDrained = FALSE;
             for (ULONG tag = 0; tag < Adapter->AsyncSlotCount; ++tag) {
                 PSCSI_REQUEST_BLOCK srb = Adapter->AsyncSlotSrb[tag];
                 if (srb == NULL)
@@ -4801,7 +4806,10 @@ DrainAsyncIo(
                 StorPortNotification(RequestComplete, Adapter, srb);
             }
         }
+    } else if (InterlockedCompareExchange(&Adapter->AsyncInFlightCount, 0, 0) > 0) {
+        allDrained = FALSE;
     }
+    return allDrained;
 }
 
 static BOOLEAN
@@ -5238,7 +5246,21 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         break;
     case SRB_FUNCTION_RESET_DEVICE:
     case SRB_FUNCTION_RESET_LOGICAL_UNIT:
-        Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        if (!adapter->CrashDumpMode &&
+            (InterlockedCompareExchange(&adapter->AsyncIoActive, 0, 0) != 0 ||
+             InterlockedCompareExchange(&adapter->AsyncInFlightCount, 0, 0) > 0)) {
+            BOOLEAN clean = DrainAsyncIo(adapter, TRUE);
+            if (clean && !adapter->Stopping && !adapter->Fatal &&
+                adapter->HardwareReady) {
+                KeMemoryBarrier();
+                InterlockedExchange(&adapter->AsyncIoActive, 1);
+                Srb->SrbStatus = SRB_STATUS_SUCCESS;
+            } else {
+                Srb->SrbStatus = SRB_STATUS_ERROR;
+            }
+        } else {
+            Srb->SrbStatus = SRB_STATUS_SUCCESS;
+        }
         break;
     case SRB_FUNCTION_PNP:
         Srb->SrbStatus = SRB_STATUS_SUCCESS;

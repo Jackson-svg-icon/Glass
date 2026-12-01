@@ -3109,6 +3109,58 @@ NtasiTryForwardOwnedHardwareLine(PNTASI_AIC_CONTEXT Context,
     return FALSE;
 }
 
+/*
+ * Defer an already-acknowledged hardware token onto an allowed processor whose
+ * current IRQL/running-priority momentarily blocks this line. Keeping the
+ * token in gNtasiForward[ForwardCpu] (with gNtasiHardwareLineActive still set
+ * and AIC auto-masked) avoids dropping hardware interrupts when every target
+ * CPU is briefly inside CLOCK/IPI/DIRQL; the target CPU's next priority drop
+ * in AppleAicEndOfInterrupt or AppleAicSetPriority rings Fast-IPI via
+ * NtasiRearmPendingWork.
+ */
+static BOOLEAN
+NtasiTryDeferOwnedHardwareLine(PNTASI_AIC_CONTEXT Context,
+                               ULONG CurrentCpu, ULONG RawEvent,
+                               ULONG FlatIrq)
+{
+    ULONG Candidates;
+
+    if (Context == NULL || CurrentCpu >= NTASI_AIC_MAX_CPUS ||
+        RawEvent == 0 || Context->Layout.has_explicit_target ||
+        !NtasiHardwareLineIsEnabled(Context, FlatIrq)) {
+        return FALSE;
+    }
+    Candidates = NtasiLineAllowedMask(Context, FlatIrq);
+    while (Candidates != 0) {
+        ULONG ForwardCpu;
+        ULONG ForwardSlot = 0;
+        ULONG ForwardGeneration = 0;
+
+        if (!_BitScanForward(&ForwardCpu, Candidates)) {
+            break;
+        }
+        Candidates &= ~(UINT32_C(1) << ForwardCpu);
+        if (!NtasiPushForwardedLine(
+                ForwardCpu, RawEvent, FlatIrq, &ForwardSlot,
+                &ForwardGeneration)) {
+            continue;
+        }
+        KeMemoryBarrier();
+        if ((NtasiLineServiceMask(Context, FlatIrq) &
+             (UINT32_C(1) << ForwardCpu)) != 0) {
+            if (!NT_SUCCESS(NtasiRingFastIpi(Context, ForwardCpu)) &&
+                NtasiReclaimForwardedLine(
+                    ForwardCpu, ForwardSlot, RawEvent,
+                    ForwardGeneration)) {
+                continue;
+            }
+        }
+        InterlockedIncrement(&gNtasiForwardSent);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static ULONG NtasiCurrentProcessor(PNTASI_AIC_CONTEXT Context)
 {
     ULONGLONG Mpidr;
@@ -5549,7 +5601,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                  */
                 if (!NtasiTryForwardOwnedHardwareLine(
                         Context, Cpu, ForwardedRaw, ForwardedIrq,
-                        ServiceMask)) {
+                        ServiceMask) &&
+                    !NtasiTryDeferOwnedHardwareLine(
+                        Context, Cpu, ForwardedRaw, ForwardedIrq)) {
                     (VOID)NtasiReleaseHardwareLine(ForwardedIrq);
                     (VOID)NtasiProgramLineAdmission(
                         Context, ForwardedIrq, TRUE, TRUE);
@@ -5802,7 +5856,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
              * installed no ISR or whose current IRQL blocks this line.
              */
             if (NtasiTryForwardOwnedHardwareLine(
-                    Context, Cpu, Raw, Result.flat_irq, ServiceMask)) {
+                    Context, Cpu, Raw, Result.flat_irq, ServiceMask) ||
+                NtasiTryDeferOwnedHardwareLine(
+                    Context, Cpu, Raw, Result.flat_irq)) {
                 *Active = (struct ntasi_aic_native_active_event){0};
                 NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
                 NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
@@ -6262,10 +6318,12 @@ static VOID AppleAicSetPriority(PVOID InternalData, ULONG Priority)
         return;
     }
     KeMemoryBarrier();
-    if (NewPriority < OldPriority &&
-        InterlockedCompareExchange(&gNtasiTimerBridgeDeferred[Cpu], 0, 0) !=
+    if (NewPriority < OldPriority) {
+        NtasiRearmPendingWork(Context, Cpu);
+        if (InterlockedCompareExchange(&gNtasiTimerBridgeDeferred[Cpu], 0, 0) !=
             0) {
-        NtasiTryRepostTimerBridge(Context, Cpu);
+            NtasiTryRepostTimerBridge(Context, Cpu);
+        }
     }
     Count = (ULONG)gNtasiConnectedLineCount;
     if (Count > NTASI_AIC_MAX_FLAT_IRQS) {

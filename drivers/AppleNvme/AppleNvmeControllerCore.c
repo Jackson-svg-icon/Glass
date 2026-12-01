@@ -292,6 +292,31 @@ bool ntasi_ans_controller_queues_idle(
            !queue_head_ready(&controller->admin);
 }
 
+struct io_sq_doorbell_context {
+    struct ntasi_ans_controller *controller;
+    struct ntasi_ans_controller_queue *queue;
+    uint8_t tag;
+};
+
+static bool sq_doorbell_write_synchronized(void *opaque)
+{
+    struct io_sq_doorbell_context *ctx = opaque;
+    struct ntasi_ans_controller *controller = ctx->controller;
+    struct ntasi_ans_controller_queue *queue = ctx->queue;
+
+    if (controller->hw->submission_mode ==
+        NTASI_ANS_SUBMISSION_LINEAR_NVMMU) {
+        write32(controller, ntasi_ans_sq_db_off(queue->admin), ctx->tag);
+    } else {
+        queue->submission_tail++;
+        if (queue->submission_tail == queue->depth)
+            queue->submission_tail = 0;
+        write32(controller, ntasi_ans_conventional_sq_db_off(queue->admin),
+                queue->submission_tail);
+    }
+    return true;
+}
+
 int ntasi_ans_controller_submit_io_async(
     struct ntasi_ans_controller *controller,
     uint8_t tag,
@@ -300,6 +325,7 @@ int ntasi_ans_controller_submit_io_async(
 {
     struct ntasi_ans_controller_queue *queue;
     struct ntasi_ans_sqe *slot;
+    struct io_sq_doorbell_context db_ctx;
     uint8_t *command_base;
 
     if (controller == NULL || command == NULL ||
@@ -329,15 +355,21 @@ int ntasi_ans_controller_submit_io_async(
         ntasi_ans_tcb_fill(&queue->memory.tcbs[tag], slot, direction);
     }
     dma_write_barrier(controller);
-    if (controller->hw->submission_mode ==
-        NTASI_ANS_SUBMISSION_LINEAR_NVMMU) {
-        write32(controller, ntasi_ans_sq_db_off(false), tag);
+    /*
+     * ANS2 firmware erratum (Asahi Linux drivers/nvme/host/apple.c):
+     * writing LIN_ISQ_DB while the interrupt handler is between
+     * NVMMU_TCB_INVAL and the final ICQ_HD doorbell update causes ANS2 to
+     * miss the completion interrupt even though the CQE lands in ICQ.
+     * Serialize the SQ doorbell write with the ISR via ops.synchronize.
+     */
+    db_ctx.controller = controller;
+    db_ctx.queue = queue;
+    db_ctx.tag = tag;
+    if (controller->ops.synchronize != NULL) {
+        (void)controller->ops.synchronize(
+            controller->opaque, sq_doorbell_write_synchronized, &db_ctx);
     } else {
-        queue->submission_tail++;
-        if (queue->submission_tail == queue->depth)
-            queue->submission_tail = 0;
-        write32(controller, ntasi_ans_conventional_sq_db_off(false),
-                queue->submission_tail);
+        (void)sq_doorbell_write_synchronized(&db_ctx);
     }
     return NTASI_ANS_CONTROLLER_OK;
 }
