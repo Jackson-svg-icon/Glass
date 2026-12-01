@@ -164,8 +164,8 @@ InferCrashDumpProfile(
         !ranges[2].RangeInMemory ||
         ranges[2].RangeLength < APPLE_NVME_SART_V3_REQUIRED)
         return AppleNvmeProfileInvalid;
-    if ((ULONGLONG)ranges[0].RangeStart.QuadPart !=
-            NTASI_ANS_T602X_ASC_BASE &&
+    if (ntasi_ans_pmgr_soc_for_asc_base(
+            (ULONGLONG)ranges[0].RangeStart.QuadPart) == NULL &&
         !(ConfigInfo->NumberOfAccessRanges > 3 &&
           ranges[3].RangeInMemory &&
           ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED))

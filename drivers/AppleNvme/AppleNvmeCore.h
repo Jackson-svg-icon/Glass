@@ -248,6 +248,15 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_OFFSET_APCIE_ST1_SYS UINT64_C(0x410)
 #define NTASI_ANS_PMGR_WORD_SIZE            UINT64_C(4)
 
+/* Verified from aurora/linux t6031-nvme.dtsi, t6031-pmgr.dtsi, t6031-dieX.dtsi
+ * and live 27.2 J516c ADT (M3 Max). */
+#define NTASI_ANS_T6031_ASC_BASE                 UINT64_C(0x349400000)
+#define NTASI_ANS_PMGR_T6031_BASE                UINT64_C(0x292280000)
+#define NTASI_ANS_PMGR_T6031_OFFSET_APCIE_ST     UINT64_C(0x118)
+#define NTASI_ANS_PMGR_T6031_OFFSET_ANS          UINT64_C(0x550)
+#define NTASI_ANS_PMGR_T6031_OFFSET_APCIE_ST_SYS UINT64_C(0x560)
+#define NTASI_ANS_PMGR_T6031_OFFSET_APCIE_ST1_SYS UINT64_C(0x570)
+
 /* Production 25G83 J614s/J616s ADT, resolved through /arm-io ranges.  Apple
  * names the domains APCIE_ST0, ANS, APCIE_SYS_ST0 and APCIE_SYS_ST1. */
 #define NTASI_ANS_T604X_ASC_BASE                 UINT64_C(0x409600000)
