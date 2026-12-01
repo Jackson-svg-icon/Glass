@@ -23,6 +23,21 @@ const struct ntasi_ans_hw ntasi_ans_hw_t8103 = {
     .secure_io_queue_registers = false,
 };
 
+/* M3/T603x ANS2 keeps the single-BAR linear NVMMU layout (LINEAR_SQ_CTRL at
+ * +0x24908 and MAX_PEND_CMDS_CTRL at +0x201c), but omits the legacy +0x24008
+ * UNKNOWN_CTRL register: accessing +0x24008 raises a synchronous fabric SError
+ * (verified on live J516c/T6031). */
+const struct ntasi_ans_hw ntasi_ans_hw_t603x = {
+    .submission_mode = NTASI_ANS_SUBMISSION_LINEAR_NVMMU,
+    .max_queue_depth = 64,
+    .admin_queue_depth = 2,
+    .io_command_stride = NTASI_ANS_SQE_SIZE,
+    .linear_sq_ctrl_present = true,
+    .prp_null_check_ctrl_present = false,
+    .max_pend_cmds_ctrl_present = true,
+    .secure_io_queue_registers = false,
+};
+
 /* ASC wrapper v6 with `nvme-secure-bar`.  This is the contract carried by
  * T8142/M5 and by the production T6040/T6041 device trees: standard NVMe
  * registers and queue admission live in the split controller aperture, while

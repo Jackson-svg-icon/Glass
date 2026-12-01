@@ -3638,6 +3638,11 @@ MapResources(
                 (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical & 0xffffffffu),
                 Adapter->NvmeCtrlLength,
                 Adapter->NvmeCtrlBase != NULL ? 1u : 0u);
+    } else if ((ULONGLONG)ranges[0].RangeStart.QuadPart ==
+               NTASI_ANS_T6031_ASC_BASE) {
+        Adapter->NvmeHw = &ntasi_ans_hw_t603x;
+        ANS_LOG("_CRS: T6031/T6034 ANS base detected; selected T603x "
+                "register contract (no +0x24008 UNKNOWN_CTRL)\n");
     }
     if (!Adapter->CrashDumpMode) {
         if (Adapter->PmgrResourcesPresent) {
