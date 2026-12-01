@@ -874,6 +874,32 @@ static void test_target_geometry_cache(void)
               tag == 0x2000u + gen && e->job.inflight_count == 0u,
           "target cache: second cross-geometry pipelined gen drained to idle");
 
+    /* Bug #3 regression: prepare_graphics while pipelined MUST NOT be reused by
+     * a subsequent solo submit after inflight_pop() drains the pipeline. */
+    gen++;
+    check(agxw_g17_job_prepare_graphics(&e->job, cmds[0], sizeof(cmds[0])) == 0 &&
+              agxw_g17_job_submit(&e->job, cmds[0], sizeof(cmds[0]), 0x2000u + gen, NULL) == 0 &&
+              e->job.inflight_count == 1u && e->job.active_target_slot == 0u,
+          "reused_prepared: slot 0 running solo");
+    /* Prepare slot 1 while slot 0 is in flight (pipelined prepare skips prepare_target). */
+    check(agxw_g17_job_prepare_graphics(&e->job, cmds[1], sizeof(cmds[1])) == 0 &&
+              e->job.prepared_valid == 1u && e->job.prepared_pipelined == 1u &&
+              e->job.active_target_slot == 0u,
+          "reused_prepared: pipelined prepare caches prepared_pipelined=1 without mutating slot");
+    /* Retire slot 0 -> inflight_pop() must clear prepared_valid. */
+    fw_complete_gen(e, gen, 1, 100u, 200u, 250u, 400u);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED &&
+              e->job.inflight_count == 0u && e->job.prepared_valid == 0u,
+          "reused_prepared: inflight_pop clears prepared_valid");
+    /* Now submit cmds[1] solo: must run prepare_target() and switch active_target_slot to 1! */
+    gen++;
+    check(agxw_g17_job_submit(&e->job, cmds[1], sizeof(cmds[1]), 0x2000u + gen, NULL) == 0 &&
+              e->job.active_target_slot == 1u && e->job.parameters.tilemap == slot1_va,
+          "reused_prepared: solo submit after drained pipeline switches to slot 1");
+    fw_complete_gen(e, gen, 1, 100u, 200u, 250u, 400u);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED,
+          "reused_prepared: solo slot 1 retired cleanly");
+
     /* 17th small geometry (288x224) evicts LRU slot with ZERO growth (zero new allocations!). */
     allocs_before = e->alloc_count;
     gen++;
@@ -910,11 +936,183 @@ static void test_target_geometry_cache(void)
     g_active_env = NULL;
 }
 
+/* Bug #2 regression: 120 cycles of VidMm non-leaf PDE replacement + reconcile
+ * must recycle orphaned UAT tables via free_page without exhausting a bounded pool. */
+#define RECYCLE_POOL_CAP 8u
+struct recycle_uat_pool
+{
+    uint8_t pages[RECYCLE_POOL_CAP][TEST_PAGE];
+    uint64_t pas[RECYCLE_POOL_CAP];
+    uint8_t in_use[RECYCLE_POOL_CAP];
+    uint32_t allocated;
+    uint32_t live;
+    uint32_t high_water;
+    uint32_t frees;
+    uint32_t tlbis;
+    uint8_t root0[TEST_PAGE];
+    uint8_t root1[TEST_PAGE];
+    uint64_t root0_pa;
+    uint64_t root1_pa;
+};
+
+static int32_t recycle_alloc(void *ctx, uint32_t level, struct agxw_kernel_uat_page *out)
+{
+    struct recycle_uat_pool *p = (struct recycle_uat_pool *)ctx;
+    (void)level;
+    for (uint32_t i = 0; i < RECYCLE_POOL_CAP; i++)
+    {
+        if (!p->in_use[i])
+        {
+            memset(p->pages[i], 0, TEST_PAGE);
+            p->in_use[i] = 1u;
+            p->allocated++;
+            p->live++;
+            if (p->live > p->high_water)
+                p->high_water = p->live;
+            out->physical_address = p->pas[i];
+            out->cpu_cookie = (uint64_t)(uintptr_t)p->pages[i];
+            out->platform_cookie = p->pas[i];
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void recycle_free(void *ctx, const struct agxw_kernel_uat_page *page)
+{
+    struct recycle_uat_pool *p = (struct recycle_uat_pool *)ctx;
+    for (uint32_t i = 0; i < RECYCLE_POOL_CAP; i++)
+    {
+        if (p->pas[i] == page->physical_address && p->in_use[i])
+        {
+            p->in_use[i] = 0u;
+            p->live--;
+            p->frees++;
+            return;
+        }
+    }
+}
+
+static int32_t recycle_read(void *ctx, const struct agxw_kernel_uat_page *page, uint32_t off,
+                            uint64_t *val)
+{
+    (void)ctx;
+    memcpy(val, (const uint8_t *)(uintptr_t)page->cpu_cookie + off, sizeof(*val));
+    return 0;
+}
+
+static int32_t recycle_write(void *ctx, const struct agxw_kernel_uat_page *page, uint32_t off,
+                             uint64_t val)
+{
+    (void)ctx;
+    memcpy((uint8_t *)(uintptr_t)page->cpu_cookie + off, &val, sizeof(val));
+    return 0;
+}
+
+static void recycle_tlbi(void *ctx)
+{
+    ((struct recycle_uat_pool *)ctx)->tlbis++;
+}
+
+static int32_t recycle_resolve(void *ctx, uint64_t pa, struct agxw_kernel_uat_page *out)
+{
+    struct recycle_uat_pool *p = (struct recycle_uat_pool *)ctx;
+    if (pa == p->root0_pa)
+    {
+        out->physical_address = pa;
+        out->cpu_cookie = (uint64_t)(uintptr_t)p->root0;
+        out->platform_cookie = pa;
+        return 0;
+    }
+    if (pa == p->root1_pa)
+    {
+        out->physical_address = pa;
+        out->cpu_cookie = (uint64_t)(uintptr_t)p->root1;
+        out->platform_cookie = pa;
+        return 0;
+    }
+    for (uint32_t i = 0; i < RECYCLE_POOL_CAP; i++)
+    {
+        if (p->in_use[i] && p->pas[i] == pa)
+        {
+            out->physical_address = pa;
+            out->cpu_cookie = (uint64_t)(uintptr_t)p->pages[i];
+            out->platform_cookie = pa;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void test_uat_table_recycle_churn(void)
+{
+    static const struct ntasi_agx_uat_params geom = {42u, 42u};
+    static const struct ntasi_agx_uat_prot prot = {1, 2, 1, 0, 2, 0, 1};
+    struct recycle_uat_pool *p = (struct recycle_uat_pool *)calloc(1u, sizeof(*p));
+    struct agxw_kernel_uat_mapper *m =
+        (struct agxw_kernel_uat_mapper *)calloc(1u, sizeof(*m));
+    struct ntasi_agx_uat_path_snapshot journal[4];
+    struct agxw_kernel_uat_ops ops = {p, recycle_alloc, recycle_free, recycle_read,
+                                      recycle_write, recycle_tlbi, recycle_resolve};
+    struct agxw_kernel_uat_page r0, r1;
+    uint64_t va = UINT64_C(0x1000400000);
+    uint64_t target_pa = UINT64_C(0x20000000);
+    uint64_t out_pa = 0u, out_pte = 0u;
+    int rc;
+
+    if (p == NULL || m == NULL)
+    {
+        free(p);
+        free(m);
+        return;
+    }
+    p->root0_pa = UINT64_C(0x10000000);
+    p->root1_pa = UINT64_C(0x10004000);
+    for (uint32_t i = 0; i < RECYCLE_POOL_CAP; i++)
+        p->pas[i] = UINT64_C(0x10010000) + (uint64_t)i * TEST_PAGE;
+
+    r0.physical_address = p->root0_pa;
+    r0.cpu_cookie = (uint64_t)(uintptr_t)p->root0;
+    r0.platform_cookie = p->root0_pa;
+    r1.physical_address = p->root1_pa;
+    r1.cpu_cookie = (uint64_t)(uintptr_t)p->root1;
+    r1.platform_cookie = p->root1_pa;
+
+    agxw_kernel_uat_init(m, &ops);
+    rc = agxw_kernel_uat_configure_geometry(m, &r0, &r1, TEST_PAGE,
+                                            (UINT64_C(1) << 42) - UINT64_C(0x8000), &geom);
+    check(rc == AGXW_KERNEL_UAT_OK, "uat recycle: configure_geometry succeeded");
+
+    rc = agxw_kernel_uat_map_pages(m, va, &target_pa, 1u, &prot, journal, 4u);
+    check(rc == AGXW_KERNEL_UAT_OK && p->live == 2u, "uat recycle: initial map uses 2 tables");
+
+    /* Simulate 120 VidMm root PDE clears + driver reconciles with an 8-table pool. */
+    for (uint32_t round = 0; round < 120u; round++)
+    {
+        memset(p->root0, 0, TEST_PAGE);
+        rc = agxw_kernel_uat_reconcile_pages(m, va, &target_pa, 1u, &prot, journal, 4u);
+        if (rc != AGXW_KERNEL_UAT_OK)
+        {
+            check(0, "uat recycle: reconcile succeeded across 120 churn cycles");
+            break;
+        }
+    }
+    check(rc == AGXW_KERNEL_UAT_OK && p->live == 2u && p->high_water <= 4u && p->frees >= 240u,
+          "uat recycle: 120 churn cycles recycled all orphaned tables with bounded pool");
+    check(agxw_kernel_uat_translate(m, va, &out_pa, &out_pte) == AGXW_KERNEL_UAT_OK &&
+              out_pa == target_pa,
+          "uat recycle: final translation matches target PA");
+
+    free(m);
+    free(p);
+}
+
 int main(void)
 {
     test_memory_plan();
     test_pipeline_depth2_depth4_depth8();
     test_target_geometry_cache();
+    test_uat_table_recycle_churn();
     if (g_failures != 0)
     {
         fprintf(stderr, "agxw-g17-pipeline: FAILED (%d/%d checks failed)\n", g_failures, g_checks);

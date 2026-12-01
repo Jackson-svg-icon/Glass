@@ -669,6 +669,7 @@ NTSTATUS AgxwDestroyProcess(CONST HANDLE hAdapter, CONST HANDLE hKmdProcess)
     AgxwDirectBindingRemoveProcessLocked(adapter, process);
     *link = process->Next;
     AgxwReleasePageTableShadowsForProcessLocked(adapter, hKmdProcess);
+    AgxwG17RenderDestroyProcessLocked(adapter, hKmdProcess);
     process->Next = NULL;
     process->Magic = 0u;
     process->Adapter = NULL;

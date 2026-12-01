@@ -461,6 +461,8 @@ static void inflight_push(struct agxw_g17_job *j, uint32_t generation, uint32_t 
     sync_inflight_head(j);
 }
 
+static void clear_prepared_command(struct agxw_g17_job *j);
+
 static void inflight_pop(struct agxw_g17_job *j)
 {
     if (j->inflight_count == 0u)
@@ -469,6 +471,7 @@ static void inflight_pop(struct agxw_g17_job *j)
     j->inflight_head = (j->inflight_head + 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
     j->inflight_count--;
     sync_inflight_head(j);
+    clear_prepared_command(j);
 }
 
 static void inflight_clear(struct agxw_g17_job *j)
@@ -478,6 +481,7 @@ static void inflight_clear(struct agxw_g17_job *j)
     j->inflight_tail = 0u;
     j->inflight_count = 0u;
     sync_inflight_head(j);
+    clear_prepared_command(j);
 }
 
 /* ---- Trace and failure ---------------------------------------------------------------- */
@@ -992,6 +996,7 @@ static void clear_prepared_command(struct agxw_g17_job *j)
     if (j == NULL)
         return;
     j->prepared_valid = 0;
+    j->prepared_pipelined = 0;
     j->prepared_generation = 0u;
     j->prepared_command = NULL;
     j->prepared_command_bytes = 0u;
@@ -2882,7 +2887,10 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     pipelined = j->inflight_count > 0u;
     {
         const uint32_t expected_prep_gen = pipelined ? j->submitted_generation : j->generation;
-        reused_prepared = command != NULL && j->prepared_valid && j->prepared_command == command &&
+        const uint8_t expected_prep_pipe = pipelined ? 1u : 0u;
+        reused_prepared = command != NULL && j->prepared_valid &&
+                          j->prepared_pipelined == expected_prep_pipe &&
+                          j->prepared_command == command &&
                           j->prepared_command_bytes == command_bytes && j->prepared_vm == j->vm &&
                           j->prepared_generation == expected_prep_gen;
     }
@@ -4812,6 +4820,7 @@ int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, s
         j->prepared_command_bytes = bytes;
         j->prepared_vm = j->vm;
         j->prepared_generation = pipelined ? j->submitted_generation : j->generation;
+        j->prepared_pipelined = pipelined ? 1u : 0u;
         j->prepared_valid = 1;
         return 0;
     }

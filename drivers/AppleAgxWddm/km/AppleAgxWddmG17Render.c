@@ -50,7 +50,7 @@
 #define AGXW_G17R_PENDING_GLOBAL AGXW_VM_G17_FENCES
 #define AGXW_G17R_HANDOFF_JOURNAL 16
 #define AGXW_G17R_PAYLOAD_MAX 1024u
-#define AGXW_G17R_TABLES 1024u
+#define AGXW_G17R_TABLES 4096u
 /* Slots 1..63 are live device VMs (indexed by VmId); 64..127 hold the jobs of
  * destroyed devices, still serviced by the poll until reboot (fix 2). */
 #define AGXW_G17R_RETAINED 64u
@@ -180,6 +180,9 @@ typedef struct _AGXW_G17R_VM {
 typedef struct _AGXW_G17R_TABLE {
     uint64_t Physical;
     PUCHAR Cpu;
+    HANDLE OwnerProcess;
+    BOOLEAN Free;
+    BOOLEAN Reachable;
 } AGXW_G17R_TABLE;
 
 #define AGXW_G17R_UMA_BUCKETS 4096u
@@ -222,7 +225,7 @@ typedef struct _AGXW_G17R_STATE {
     AGXW_G17R_VM Vm[AGXW_G17R_SLOTS];
     ULONG NextRetained; /* retained slots used (never reused) */
     struct agxw_vm_g17_fence_ring Fences;
-    AGXW_G17R_TABLE Tables[AGXW_G17R_TABLES];
+    AGXW_G17R_TABLE *Tables;
     /* Fix 1a: AgxwG17ReserveVa (default 1) -- job open requires the process's
      * DxgkCbReserveGpuVirtualAddressRange of the driver range to have succeeded. */
     BOOLEAN RequireReservation;
@@ -230,6 +233,8 @@ typedef struct _AGXW_G17R_STATE {
     AGXW_LEAF_EDIT LeafEdits[2048];
     ULONG64 LeafEditCount;
     ULONG TableCount;
+    ULONG TableFreeCount;
+    BOOLEAN TableFreeTlbiNeeded;
     /* interlocked */
     volatile LONG Outstanding;
     volatile LONG64 FenceSnapshot; /* agxw_vm_g17_fence_snapshot, with Outstanding (A8) */
@@ -1830,20 +1835,66 @@ static VOID AgxwG17rNoteNotify(AGXW_G17R_STATE *St, NTSTATUS Sync, BOOLEAN DpcCa
 
 /* ---- Device-VM mapper callbacks (DeviceLock held) ----------------------------------- */
 
+typedef struct _AGXW_G17R_MAPPER {
+    struct agxw_kernel_uat_mapper Mapper; /* MUST remain offset 0 for Vm->Mapper */
+    AGXW_G17R_STATE *State;
+    HANDLE Process;
+} AGXW_G17R_MAPPER;
+
+_Static_assert(offsetof(AGXW_G17R_MAPPER, Mapper) == 0u,
+               "AGXW_G17R_MAPPER.Mapper must be at offset 0");
+
+static void AgxwG17rUatTlbi(void *Context);
+
 static int32_t AgxwG17rUatAllocate(void *Context, uint32_t Level, struct agxw_kernel_uat_page *Out)
 {
-    AGXW_G17R_STATE *st = (AGXW_G17R_STATE *)Context;
+    AGXW_G17R_MAPPER *wrapper = (AGXW_G17R_MAPPER *)Context;
+    AGXW_G17R_STATE *st = wrapper != NULL ? wrapper->State : NULL;
     uint64_t pa = 0;
-    PUCHAR cpu;
+    PUCHAR cpu = NULL;
 
     AGXW_UNUSED(Level);
-    if (st == NULL || Out == NULL || st->TableCount >= AGXW_G17R_TABLES)
+    if (st == NULL || st->Tables == NULL || Out == NULL)
+        return -1;
+    if (st->TableFreeCount != 0u)
+    {
+        if (st->TableFreeTlbiNeeded)
+        {
+            if (st->Adapter == NULL ||
+                InterlockedCompareExchange(&st->Adapter->G17GpuOff, 0, 0) == 0)
+                AgxwG17rUatTlbi(Context);
+            KeMemoryBarrier();
+            st->TableFreeTlbiNeeded = FALSE;
+        }
+        for (ULONG i = 0; i < st->TableCount; i++)
+        {
+            if (!st->Tables[i].Free)
+                continue;
+            cpu = st->Tables[i].Cpu;
+            pa = st->Tables[i].Physical;
+            RtlZeroMemory(cpu, AGXW_G17R_PAGE);
+            KeMemoryBarrier();
+            st->Tables[i].Free = FALSE;
+            st->Tables[i].OwnerProcess = wrapper->Process;
+            st->Tables[i].Reachable = FALSE;
+            st->TableFreeCount--;
+            Out->physical_address = pa;
+            Out->cpu_cookie = (uint64_t)(ULONG_PTR)cpu;
+            Out->platform_cookie = pa;
+            return 0;
+        }
+        st->TableFreeCount = 0u;
+    }
+    if (st->TableCount >= AGXW_G17R_TABLES)
         return -1;
     cpu = AgxwG17SessionAllocate(AGXW_G17R_PAGE, FALSE, &pa);
     if (cpu == NULL)
         return -1;
     st->Tables[st->TableCount].Physical = pa;
     st->Tables[st->TableCount].Cpu = cpu;
+    st->Tables[st->TableCount].OwnerProcess = wrapper->Process;
+    st->Tables[st->TableCount].Free = FALSE;
+    st->Tables[st->TableCount].Reachable = FALSE;
     st->TableCount++;
     Out->physical_address = pa;
     Out->cpu_cookie = (uint64_t)(ULONG_PTR)cpu;
@@ -1851,11 +1902,30 @@ static int32_t AgxwG17rUatAllocate(void *Context, uint32_t Level, struct agxw_ke
     return 0;
 }
 
-/* Never free a table: the firmware may have walked it. */
+/* Recycle unreachable/rolled-back tables into the internal free list (never
+ * returning physical pages to Windows) and require TLBI + zero before reuse. */
 static void AgxwG17rUatFree(void *Context, const struct agxw_kernel_uat_page *Page)
 {
-    AGXW_UNUSED(Context);
-    AGXW_UNUSED(Page);
+    AGXW_G17R_MAPPER *wrapper = (AGXW_G17R_MAPPER *)Context;
+    AGXW_G17R_STATE *st = wrapper != NULL ? wrapper->State : NULL;
+
+    if (st == NULL || st->Tables == NULL || Page == NULL || Page->physical_address == 0u)
+        return;
+    for (ULONG i = 0; i < st->TableCount; i++)
+    {
+        if (st->Tables[i].Physical == Page->physical_address)
+        {
+            if (!st->Tables[i].Free && st->Tables[i].OwnerProcess == wrapper->Process)
+            {
+                st->Tables[i].Free = TRUE;
+                st->Tables[i].OwnerProcess = NULL;
+                st->Tables[i].Reachable = FALSE;
+                st->TableFreeCount++;
+                st->TableFreeTlbiNeeded = TRUE;
+            }
+            break;
+        }
+    }
 }
 
 static int32_t AgxwG17rUatRead(void *Context, const struct agxw_kernel_uat_page *Page,
@@ -1882,7 +1952,8 @@ static int32_t AgxwG17rUatWrite(void *Context, const struct agxw_kernel_uat_page
 
 static void AgxwG17rUatTlbi(void *Context)
 {
-    AGXW_G17R_STATE *st = (AGXW_G17R_STATE *)Context;
+    AGXW_G17R_MAPPER *wrapper = (AGXW_G17R_MAPPER *)Context;
+    AGXW_G17R_STATE *st = wrapper != NULL ? wrapper->State : NULL;
 
     if (st != NULL && st->SharedContext != 0u)
         AgxwG17SessionTlbiAsid(st->SharedContext);
@@ -1894,7 +1965,8 @@ static void AgxwG17rUatTlbi(void *Context)
  * this file allocated through its own ledger. Nothing else is admitted. */
 static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_kernel_uat_page *Out)
 {
-    AGXW_G17R_STATE *st = (AGXW_G17R_STATE *)Context;
+    AGXW_G17R_MAPPER *wrapper = (AGXW_G17R_MAPPER *)Context;
+    AGXW_G17R_STATE *st = wrapper != NULL ? wrapper->State : NULL;
     uint64_t cpu = 0;
 
     if (st == NULL || Out == NULL || (Physical & (AGXW_G17R_PAGE - 1u)) != 0u)
@@ -1902,12 +1974,15 @@ static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_
     if (!AgxwResolveGpuCpuPageLocked(st->Adapter, Physical, &cpu) || cpu == 0u)
     {
         cpu = 0;
-        for (ULONG i = 0; i < st->TableCount; i++)
+        if (st->Tables != NULL)
         {
-            if (st->Tables[i].Physical == Physical)
+            for (ULONG i = 0; i < st->TableCount; i++)
             {
-                cpu = (uint64_t)(ULONG_PTR)st->Tables[i].Cpu;
-                break;
+                if (!st->Tables[i].Free && st->Tables[i].Physical == Physical)
+                {
+                    cpu = (uint64_t)(ULONG_PTR)st->Tables[i].Cpu;
+                    break;
+                }
             }
         }
         if (cpu == 0u && st->EmptyRootCpu != NULL && st->EmptyRoot == Physical)
@@ -1924,6 +1999,152 @@ static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_
     Out->cpu_cookie = cpu;
     Out->platform_cookie = Physical;
     return 0;
+}
+
+static VOID AgxwG17rMarkTableReachableLocked(AGXW_G17R_STATE *St, uint64_t Physical)
+{
+    for (ULONG i = 0u; i < St->TableCount; i++)
+    {
+        if (!St->Tables[i].Free && St->Tables[i].Physical == Physical)
+        {
+            St->Tables[i].Reachable = TRUE;
+            return;
+        }
+    }
+}
+
+static uint64_t AgxwG17rResolveTableCpuLocked(AGXW_G17R_STATE *St, uint64_t Physical)
+{
+    uint64_t cpu = 0u;
+
+    if (AgxwResolveGpuCpuPageLocked(St->Adapter, Physical, &cpu) && cpu != 0u)
+        return cpu;
+    for (ULONG i = 0u; i < St->TableCount; i++)
+    {
+        if (!St->Tables[i].Free && St->Tables[i].Physical == Physical)
+            return (uint64_t)(ULONG_PTR)St->Tables[i].Cpu;
+    }
+    return 0u;
+}
+
+/* Reclaim orphaned UAT tables belonging to Process whose creating VM/mapper
+ * was already destroyed (e.g. repeated CreateDevice/DestroyDevice churn in one
+ * process). Must be called under DeviceLock outside any active UAT transaction. */
+static VOID AgxwG17rReclaimOrphanedTablesForProcessLocked(AGXW_G17R_STATE *St, HANDLE Process)
+{
+    const ULONG entriesPerPage = AGXW_G17R_PAGE / (ULONG)sizeof(uint64_t);
+    const uint64_t tableMask = NTASI_AGX_UAT_PTE_VALID | NTASI_AGX_UAT_PTE_TYPE;
+    BOOLEAN foundRoot = FALSE;
+
+    if (St == NULL || St->Tables == NULL || Process == NULL ||
+        InterlockedCompareExchange(&St->Lost, 0, 0) != 0)
+        return;
+    if (St->InflightSlot != 0u && St->InflightSlot < AGXW_G17R_SLOTS &&
+        St->Vm[St->InflightSlot].Process == Process)
+        return;
+    for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
+    {
+        const AGXW_G17R_VM *vm = &St->Vm[v];
+        if ((!vm->Assigned && !vm->Retained) || vm->Process != Process)
+            continue;
+        if (vm->Inflight || vm->PendingCount != 0u || vm->JobBroken || vm->Stale)
+            return;
+        if (vm->Published)
+        {
+            uint64_t rootCpu = 0u;
+            if (vm->Root == 0u || !AgxwResolveGpuCpuPageLocked(St->Adapter, vm->Root, &rootCpu) ||
+                rootCpu == 0u)
+                return;
+            foundRoot = TRUE;
+        }
+    }
+    if (!foundRoot)
+        return;
+    for (ULONG i = 0u; i < St->TableCount; i++)
+        St->Tables[i].Reachable = FALSE;
+    for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
+    {
+        const AGXW_G17R_VM *vm = &St->Vm[v];
+        uint64_t rootCpu = 0u;
+        BOOLEAN duplicate = FALSE;
+
+        if ((!vm->Assigned && !vm->Retained) || vm->Process != Process)
+            continue;
+        /* Keep tables still tracked as owned by a live mapper (that mapper will
+         * release them via AgxwG17rUatFree on reconcile). */
+        if (vm->Mapper != NULL)
+        {
+            for (uint32_t t = 0u; t < AGXW_KERNEL_UAT_MAX_TABLES; t++)
+            {
+                if (vm->Mapper->tables[t].in_use != 0u && vm->Mapper->tables[t].owned != 0u)
+                    AgxwG17rMarkTableReachableLocked(St, vm->Mapper->tables[t].page.physical_address);
+            }
+        }
+        if (!vm->Published || vm->Root == 0u)
+            continue;
+        for (ULONG prev = 1u; prev < v; prev++)
+        {
+            if ((St->Vm[prev].Assigned || St->Vm[prev].Retained) &&
+                St->Vm[prev].Process == Process && St->Vm[prev].Published &&
+                St->Vm[prev].Root == vm->Root)
+            {
+                duplicate = TRUE;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        if (!AgxwResolveGpuCpuPageLocked(St->Adapter, vm->Root, &rootCpu) || rootCpu == 0u)
+            return;
+        for (ULONG e1 = 0u; e1 < entriesPerPage; e1++)
+        {
+            uint64_t desc1 = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)rootCpu +
+                                                          (SIZE_T)e1 * sizeof(uint64_t));
+            uint64_t l2Pa;
+            uint64_t l2Cpu;
+
+            if ((desc1 & tableMask) != tableMask)
+                continue;
+            l2Pa = desc1 & NTASI_AGX_UAT_OFFSET_MASK;
+            AgxwG17rMarkTableReachableLocked(St, l2Pa);
+            l2Cpu = AgxwG17rResolveTableCpuLocked(St, l2Pa);
+            if (l2Cpu == 0u)
+                return; /* fail closed: never reclaim if any L2 branch cannot be walked */
+            for (ULONG e2 = 0u; e2 < entriesPerPage; e2++)
+            {
+                uint64_t desc2 = *(volatile const uint64_t *)((const UCHAR *)(ULONG_PTR)l2Cpu +
+                                                              (SIZE_T)e2 * sizeof(uint64_t));
+                if ((desc2 & tableMask) != tableMask)
+                    continue;
+                AgxwG17rMarkTableReachableLocked(St, desc2 & NTASI_AGX_UAT_OFFSET_MASK);
+            }
+        }
+    }
+    for (ULONG i = 0u; i < St->TableCount; i++)
+    {
+        if (!St->Tables[i].Free && St->Tables[i].OwnerProcess == Process && !St->Tables[i].Reachable)
+        {
+            St->Tables[i].Free = TRUE;
+            St->Tables[i].OwnerProcess = NULL;
+            St->TableFreeCount++;
+            St->TableFreeTlbiNeeded = TRUE;
+        }
+    }
+}
+
+static VOID AgxwG17rFreeVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm)
+{
+    if (Vm == NULL || Vm->Mapper == NULL)
+        return;
+    if (St != NULL && St->SharedJob != NULL && St->SharedJob->vm == Vm->Mapper)
+    {
+        St->SharedJob->vm = NULL;
+        St->SharedJob->prepared_valid = 0u;
+        St->SharedJob->prepared_pipelined = 0u;
+        St->SharedJob->prepared_vm = NULL;
+    }
+    ExFreePoolWithTag(Vm->Mapper, AGXW_G17R_TAG);
+    Vm->Mapper = NULL;
 }
 
 /* ---- VM backend (CreateDevice / DestroyDevice, DeviceLock held) --------------------- */
@@ -2226,6 +2447,8 @@ static int32_t AgxwG17rVmDestroy(void *Context, uint32_t VmId,
     }
     if (st->SharedJobOwner == VmId)
         AgxwG17rParkSharedJobLocked(st, VmId);
+    if (result == 0)
+        AgxwG17rFreeVmMapperLocked(st, vm);
     /* Preserve any RETIRED fences awaiting lock-free notify in the poll worker. */
     if (agxw_vm_g17_fence_live(&st->Fences, VmId) != 0u)
     {
@@ -2349,6 +2572,10 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
     st->ThermalEffortCap = (LONG)AGXW_G17_EFFORT_MAX;
     st->RequireReservation = TRUE;
     st->SharedContext = AGXW_VM_G17_FIRST_CONTEXT;
+    st->Tables = (AGXW_G17R_TABLE *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)AGXW_G17R_TABLES * sizeof(AGXW_G17R_TABLE),
+        AGXW_G17R_TAG);
     st->UmaCpuBuckets = (AGXW_G17_UMA_SLAB **)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
         (SIZE_T)AGXW_G17R_UMA_BUCKETS * sizeof(AGXW_G17_UMA_SLAB *),
@@ -2357,8 +2584,10 @@ NTSTATUS AgxwG17RenderInitialize(PAGXW_ADAPTER Adapter)
         POOL_FLAG_NON_PAGED,
         (SIZE_T)AGXW_G17R_UMA_BUCKETS * sizeof(AGXW_G17_UMA_SLAB *),
         AGXW_G17R_UMA_TAG);
-    if (st->UmaCpuBuckets == NULL || st->UmaSharedBuckets == NULL)
+    if (st->Tables == NULL || st->UmaCpuBuckets == NULL || st->UmaSharedBuckets == NULL)
     {
+        if (st->Tables != NULL)
+            ExFreePoolWithTag(st->Tables, AGXW_G17R_TAG);
         if (st->UmaCpuBuckets != NULL)
             ExFreePoolWithTag(st->UmaCpuBuckets, AGXW_G17R_UMA_TAG);
         if (st->UmaSharedBuckets != NULL)
@@ -2540,7 +2769,7 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
                 st->ActiveSlot = 0u;
                 st->ActiveRoot = 0u;
                 vm->LastTlbFlushSeq = st->PteChangeSeqGen;
-                vm->Mapper = NULL;
+                AgxwG17rFreeVmMapperLocked(st, vm);
                 vm->PoolsAliased = FALSE;
                 vm->ObjectCount = 0u;
                 if (st->SharedJobOwner == VmId)
@@ -2566,7 +2795,7 @@ NTSTATUS AgxwG17RenderSetRootLocked(PAGXW_ADAPTER Adapter, uint32_t VmId, uint64
         {
             /* Idle non-current VM whose VidMm root moved: drop cached mapper
              * so next submit hand-off configures over the new root. */
-            vm->Mapper = NULL;
+            AgxwG17rFreeVmMapperLocked(st, vm);
             vm->PoolsAliased = FALSE;
             vm->ObjectCount = 0u;
             if (st->SharedJobOwner == VmId)
@@ -3273,11 +3502,102 @@ static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St)
  * nothing dropped or reported: anything else would hand Windows memory the
  * GPU may still write. Journal: SERVICE / LOST, status the off's, where the
  * step, detail Tag << 32 | Result (confirmed) or the last values read. */
+typedef struct _AGXW_G17R_HALT_CH1 {
+    uint32_t role;
+    uint32_t ordinal;
+    uint8_t raw[AGXW_G17_REPORT_BYTES];
+} AGXW_G17R_HALT_CH1;
+
+typedef struct _AGXW_G17R_HALT_SNAPSHOT {
+    uint32_t magic; /* 'G7SH' = 0x48533747 */
+    uint32_t version;
+    int32_t result;
+    uint32_t tag;
+    uint32_t step;
+    uint32_t reserved0;
+    uint64_t last;
+    int32_t boot_status;
+    uint32_t boot_failed_stage;
+    uint64_t boot_detail;
+    uint32_t boot_recovery_events;
+    uint32_t boot_reports_drained;
+    uint32_t role_crashed[2];
+    uint32_t role_unexpected[2];
+    uint64_t role_last_unexpected[2];
+    uint32_t ch0_seen;
+    uint32_t first_recovery;
+    uint32_t rec_role;
+    uint32_t rec_ordinal;
+    uint32_t rec_slot;
+    uint32_t ch1_seen;
+    uint8_t rec_raw[AGXW_G17_REPORT_BYTES];
+    uint32_t job_failed_stage;
+    int32_t job_status;
+    uint64_t job_detail;
+    uint32_t job_generation;
+    uint32_t job_submitted_generation;
+    uint32_t job_inflight_count;
+    uint32_t job_active_target_slot;
+    uint32_t job_target_cache_count;
+    uint32_t job_width;
+    uint32_t job_height;
+    uint32_t job_layers;
+    uint64_t job_utile_config;
+    uint64_t job_tib_blocks;
+    uint64_t job_encoder;
+    uint64_t job_tilemap;
+    uint64_t job_tpc;
+    uint64_t job_deflake_3;
+    uint64_t job_depth_buffer;
+    uint64_t job_stencil_buffer;
+    uint32_t job_outer_head;
+    uint32_t st_inflight_slot;
+    uint32_t st_active_slot;
+    uint32_t st_shared_job_owner;
+    uint32_t st_pipeline_hits;
+    uint32_t st_target_cache_hits;
+    uint32_t st_target_cache_misses;
+    uint32_t st_target_geom_switches;
+    uint32_t st_handoff_switches;
+    uint32_t vm_inflight_count;
+    uint32_t inflight_gen[AGXW_G17_JOB_MAX_INFLIGHT];
+    uint32_t inflight_fence[AGXW_G17_JOB_MAX_INFLIGHT];
+    uint32_t inflight_tslot[AGXW_G17_JOB_MAX_INFLIGHT];
+    uint32_t last_gen[4];
+    int32_t last_gen_status[4];
+    uint32_t last_gen_polls[4];
+    uint32_t last_gen_tib[4];
+    uint64_t last_gen_draw_cnt[4];
+    uint64_t last_gen_done_cnt[4];
+    /* v2 postmortem & firmware trace context */
+    uint32_t final_outer[3];
+    uint32_t final_inner[6];
+    uint32_t final_progress[5];
+    uint32_t final_scheduler[2];
+    uint64_t final_job_list[2];
+    uint64_t final_signalled[2];
+    uint64_t pm_draw_counter;
+    uint64_t pm_failure_counter;
+    uint32_t pm_taken;
+    uint32_t ch1_kept;
+    int32_t pm_view_status[AGXW_G17_JOB_VIEWS];
+    uint8_t pm_recovery[0x80];
+    uint8_t pm_classifier[0x80];
+    uint8_t pm_timestamps[0x20];
+    uint8_t pm_ta_status[0x40];
+    uint8_t pm_event_state[0x40];
+    uint8_t pm_event_ring0[0x80];
+    AGXW_G17R_HALT_CH1 ch1_tail[16];
+} AGXW_G17R_HALT_SNAPSHOT;
+
+static volatile const AGXW_G17R_HALT_SNAPSHOT *g_AgxwLastHaltSnapPtr;
+
 static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag)
 {
     ULONG step = 0u;
     ULONG64 last = 0u;
     NTSTATUS status;
+    AGXW_G17R_HALT_SNAPSHOT snap;
 
     if (InterlockedCompareExchange(&St->Adapter->G17GpuOff, 0, 0) != 0)
         return;
@@ -3292,6 +3612,152 @@ static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag)
                    NT_SUCCESS(status) ? ((ULONGLONG)Tag << 32) | (ULONG)Result : last);
     if (NT_SUCCESS(status))
         return;
+    /* Preserve full firmware/job fault evidence on the crashing thread's stack
+     * so Windows small minidumps always capture the exact recovery record. */
+    RtlZeroMemory(&snap, sizeof(snap));
+    snap.magic = 0x48533747u; /* 'G7SH' */
+    snap.version = 2u;
+    snap.result = Result;
+    snap.tag = Tag;
+    snap.step = step;
+    snap.last = last;
+    if (St->Boot != NULL)
+    {
+        const struct agxw_g17_boot *b = St->Boot;
+        snap.boot_status = b->trace.status;
+        snap.boot_failed_stage = b->trace.failed_stage;
+        snap.boot_detail = b->trace.detail;
+        snap.boot_recovery_events = b->trace.recovery_events;
+        snap.boot_reports_drained = b->trace.reports_drained;
+        for (uint32_t r = 0u; r < AGXW_G17_ROLES; r++)
+        {
+            snap.role_crashed[r] = b->roles[r].crashed;
+            snap.role_unexpected[r] = b->trace.role[r].unexpected;
+            snap.role_last_unexpected[r] = b->trace.role[r].last_unexpected;
+        }
+        snap.ch0_seen = b->report_log.channel0_seen;
+        snap.first_recovery = b->report_log.first_recovery;
+        snap.ch1_seen = b->report_log.channel1_seen;
+        snap.ch1_kept = b->report_log.channel1_kept;
+        if (b->report_log.first_recovery < AGXW_G17_REPORT_LOG_CHANNEL0)
+        {
+            const struct agxw_g17_report_entry *re =
+                &b->report_log.channel0[b->report_log.first_recovery];
+            snap.rec_role = re->role;
+            snap.rec_ordinal = re->ordinal;
+            snap.rec_slot = re->slot;
+            RtlCopyMemory(snap.rec_raw, re->raw, sizeof(snap.rec_raw));
+        }
+        {
+            uint32_t kept = b->report_log.channel1_kept;
+            uint32_t count = kept < 16u ? kept : 16u;
+            uint32_t start = kept - count;
+            for (uint32_t i = 0u; i < count; i++)
+            {
+                const struct agxw_g17_report_entry *e =
+                    &b->report_log.channel1[(start + i) % AGXW_G17_REPORT_LOG_CHANNEL1];
+                snap.ch1_tail[i].role = e->role;
+                snap.ch1_tail[i].ordinal = e->ordinal;
+                RtlCopyMemory(snap.ch1_tail[i].raw, e->raw, sizeof(snap.ch1_tail[i].raw));
+            }
+        }
+    }
+    {
+        const struct agxw_g17_job *job = St->SharedJob;
+        ULONG ownerSlot = St->SharedJobOwner;
+        if (job == NULL && St->InflightSlot > 0u && St->InflightSlot < AGXW_G17R_SLOTS)
+        {
+            job = St->Vm[St->InflightSlot].Job;
+            ownerSlot = St->InflightSlot;
+        }
+        if (ownerSlot > 0u && ownerSlot < AGXW_G17R_SLOTS)
+        {
+            const AGXW_G17R_VM *ovm = &St->Vm[ownerSlot];
+            snap.vm_inflight_count = ovm->InflightCount;
+            for (uint32_t k = 0u; k < ovm->InflightCount && k < AGXW_G17_JOB_MAX_INFLIGHT; k++)
+            {
+                const uint32_t idx = (ovm->InflightHead + k) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
+                snap.inflight_gen[k] = ovm->InflightSlots[idx].Generation;
+                snap.inflight_fence[k] = ovm->InflightSlots[idx].Fence;
+                snap.inflight_tslot[k] = ovm->InflightSlots[idx].Compute ? 1u : 0u;
+            }
+        }
+        if (job != NULL)
+        {
+            snap.job_failed_stage = job->trace.failed_stage;
+            snap.job_status = job->trace.status;
+            snap.job_detail = job->trace.detail;
+            snap.job_generation = job->generation;
+            snap.job_submitted_generation = job->submitted_generation;
+            snap.job_inflight_count = job->inflight_count;
+            snap.job_active_target_slot = job->active_target_slot;
+            snap.job_target_cache_count = job->target_cache_count;
+            snap.job_width = job->parameters.width;
+            snap.job_height = job->parameters.height;
+            snap.job_layers = job->parameters.layers;
+            snap.job_utile_config = job->parameters.utile_config;
+            snap.job_tib_blocks = job->parameters.tib_blocks;
+            snap.job_encoder = job->parameters.encoder;
+            snap.job_tilemap = job->parameters.tilemap;
+            snap.job_tpc = job->parameters.tpc;
+            snap.job_deflake_3 = job->parameters.deflake_3;
+            snap.job_depth_buffer = job->parameters.depth_buffer;
+            snap.job_stencil_buffer = job->parameters.stencil_buffer;
+            snap.job_outer_head = job->outer_head;
+            RtlCopyMemory(snap.final_outer, job->trace.outer[AGXW_G17_JOB_SNAP_FINAL],
+                          sizeof(snap.final_outer));
+            RtlCopyMemory(snap.final_inner, job->trace.inner[AGXW_G17_JOB_SNAP_FINAL],
+                          sizeof(snap.final_inner));
+            RtlCopyMemory(snap.final_progress, job->trace.progress[AGXW_G17_JOB_SNAP_FINAL],
+                          sizeof(snap.final_progress));
+            RtlCopyMemory(snap.final_scheduler, job->trace.scheduler, sizeof(snap.final_scheduler));
+            RtlCopyMemory(snap.final_job_list, job->trace.job_list, sizeof(snap.final_job_list));
+            RtlCopyMemory(snap.final_signalled, job->trace.signalled, sizeof(snap.final_signalled));
+            snap.pm_taken = job->postmortem.taken;
+            snap.pm_draw_counter = job->postmortem.draw_counter;
+            snap.pm_failure_counter = job->postmortem.failure_counter;
+            RtlCopyMemory(snap.pm_view_status, job->postmortem.view_status,
+                          sizeof(snap.pm_view_status));
+            RtlCopyMemory(snap.pm_recovery, job->postmortem.recovery, sizeof(snap.pm_recovery));
+            RtlCopyMemory(snap.pm_classifier, job->postmortem.classifier, sizeof(snap.pm_classifier));
+            RtlCopyMemory(snap.pm_timestamps, job->postmortem.timestamps, sizeof(snap.pm_timestamps));
+            RtlCopyMemory(snap.pm_ta_status, job->postmortem.ta_status, sizeof(snap.pm_ta_status));
+            RtlCopyMemory(snap.pm_event_state, job->postmortem.event_state,
+                          sizeof(snap.pm_event_state));
+            RtlCopyMemory(snap.pm_event_ring0, job->postmortem.event_ring[0],
+                          sizeof(snap.pm_event_ring0));
+            {
+                uint32_t base = job->submitted_generation != 0u ? job->submitted_generation : job->generation;
+                for (uint32_t k = 0u; k < 4u; k++)
+                {
+                    if (base > k)
+                    {
+                        const struct agxw_g17_job_generation *gr =
+                            agxw_g17_job_generation_record(job, base - k);
+                        if (gr != NULL)
+                        {
+                            snap.last_gen[k] = gr->generation;
+                            snap.last_gen_status[k] = gr->status;
+                            snap.last_gen_polls[k] = gr->polls;
+                            snap.last_gen_tib[k] = gr->tib_blocks;
+                            snap.last_gen_draw_cnt[k] = gr->draw_counter;
+                            snap.last_gen_done_cnt[k] = gr->done_counter;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    snap.st_inflight_slot = St->InflightSlot;
+    snap.st_active_slot = St->ActiveSlot;
+    snap.st_shared_job_owner = St->SharedJobOwner;
+    snap.st_pipeline_hits = (uint32_t)InterlockedCompareExchange(&St->PipelineHits, 0, 0);
+    snap.st_target_cache_hits = (uint32_t)InterlockedCompareExchange(&St->TargetCacheHits, 0, 0);
+    snap.st_target_cache_misses = (uint32_t)InterlockedCompareExchange(&St->TargetCacheMisses, 0, 0);
+    snap.st_target_geom_switches = (uint32_t)InterlockedCompareExchange(&St->TargetGeomSwitches, 0, 0);
+    snap.st_handoff_switches = (uint32_t)InterlockedCompareExchange(&St->HandOffSwitches, 0, 0);
+    g_AgxwLastHaltSnapPtr = &snap;
+    KeMemoryBarrier();
     KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)St->Adapter, AGXW_G17R_HALT_BUGCHECK, step,
                  (ULONG_PTR)last);
 }
@@ -3366,6 +3832,8 @@ static BOOLEAN AgxwG17rObjectsIntactLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm
                        STATUS_INVALID_DEVICE_STATE, AGXW_G17R_WHERE(Slot, Vm->Context, 0), 0);
         return FALSE;
     }
+    if (St->TableFreeCount == 0u && St->TableCount >= 128u)
+        AgxwG17rReclaimOrphanedTablesForProcessLocked(St, Vm->Process);
     result = agxw_g17_vm_objects_check(Vm->Mapper, objects, Vm->ObjectCount,
                                        &AgxwG17rObjectProt, checkPages, checkJournal,
                                        AGXW_G17R_OBJECT_PAGES, Flags, &check);
@@ -3436,8 +3904,8 @@ static VOID AgxwG17rRecordPool(AGXW_G17R_STATE *St, ULONG Where,
         AgxwG17SessionPoolRefill(St->Adapter);
 }
 
-/* Fix 1a, then a 42/42 mapper over the VM's published root (once per VM; it
- * is retained). Shared by the open and the A11 hand-off. */
+/* Fix 1a, then a 42/42 mapper over the VM's published root (once per VM; freed
+ * cleanly on idle DestroyDevice or root move). Shared by open and hand-off. */
 static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Where)
 {
     static const struct ntasi_agx_uat_params geometry = {42, 42};
@@ -3445,7 +3913,7 @@ static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UL
                                       AgxwG17rUatRead, AgxwG17rUatWrite,    AgxwG17rUatTlbi,
                                       AgxwG17rUatResolve};
     struct agxw_kernel_uat_page root0, root1;
-    struct agxw_kernel_uat_mapper *mapper;
+    AGXW_G17R_MAPPER *wrapper;
     uint64_t rootCpu = 0;
     LONG reservation;
     int result;
@@ -3459,6 +3927,8 @@ static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UL
                        STATUS_INVALID_DEVICE_STATE, Where, (ULONGLONG)(ULONG)reservation);
         return STATUS_INVALID_PARAMETER;
     }
+    if (St->TableFreeCount == 0u && St->TableCount >= 128u)
+        AgxwG17rReclaimOrphanedTablesForProcessLocked(St, Vm->Process);
     if (Vm->Mapper != NULL)
         return STATUS_SUCCESS;
     if (!AgxwResolveGpuCpuPageLocked(St->Adapter, Vm->Root, &rootCpu) || rootCpu == 0u)
@@ -3467,16 +3937,18 @@ static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UL
                        STATUS_INVALID_ADDRESS, Where, Vm->Root);
         return STATUS_INVALID_PARAMETER;
     }
-    mapper = (struct agxw_kernel_uat_mapper *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                                              sizeof(*mapper), AGXW_G17R_TAG);
-    if (mapper == NULL)
+    wrapper = (AGXW_G17R_MAPPER *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                  sizeof(*wrapper), AGXW_G17R_TAG);
+    if (wrapper == NULL)
     {
         AgxwG17rRecord(St, AGXW_G17_DDI_JOB_OPEN, AGXW_G17_REASON_ALLOCATION,
-                       STATUS_INSUFFICIENT_RESOURCES, Where, sizeof(*mapper));
+                       STATUS_INSUFFICIENT_RESOURCES, Where, sizeof(*wrapper));
         return STATUS_INVALID_PARAMETER;
     }
-    ops.context = St;
-    agxw_kernel_uat_init(mapper, &ops);
+    wrapper->State = St;
+    wrapper->Process = Vm->Process;
+    ops.context = wrapper;
+    agxw_kernel_uat_init(&wrapper->Mapper, &ops);
     root0.physical_address = Vm->Root;
     root0.cpu_cookie = rootCpu;
     root0.platform_cookie = Vm->Root;
@@ -3484,10 +3956,10 @@ static NTSTATUS AgxwG17rVmMapperLocked(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, UL
     root1.cpu_cookie = (uint64_t)(ULONG_PTR)Vm->EmptyRootCpu;
     root1.platform_cookie = Vm->EmptyRoot;
     /* Same window as the job core's own VM and the replay's device VM. */
-    result = agxw_kernel_uat_configure_geometry(mapper, &root0, &root1, AGXW_G17R_PAGE,
+    result = agxw_kernel_uat_configure_geometry(&wrapper->Mapper, &root0, &root1, AGXW_G17R_PAGE,
                                                 (UINT64_C(1) << 42) - UINT64_C(0x8000),
                                                 &geometry);
-    Vm->Mapper = mapper; /* retained either way */
+    Vm->Mapper = &wrapper->Mapper;
     if (result != AGXW_KERNEL_UAT_OK)
     {
         Vm->JobBroken = TRUE;
@@ -4071,6 +4543,40 @@ BOOLEAN AgxwG17RenderProcessInflightLocked(PAGXW_ADAPTER Adapter, HANDLE Process
             return TRUE;
     }
     return FALSE;
+}
+
+/* DeviceLock held (AgxwDestroyProcess): reclaim all UAT tables owned by a
+ * destroyed process once zero assigned/retained/active/inflight VMs remain. */
+_Use_decl_annotations_
+VOID AgxwG17RenderDestroyProcessLocked(PAGXW_ADAPTER Adapter, HANDLE Process)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+
+    if (st == NULL || st->Tables == NULL || Process == NULL ||
+        InterlockedCompareExchange(&st->Lost, 0, 0) != 0)
+        return;
+    if (st->ActiveSlot != 0u && st->ActiveSlot < AGXW_G17R_SLOTS &&
+        st->Vm[st->ActiveSlot].Process == Process)
+        return;
+    if (st->InflightSlot != 0u && st->InflightSlot < AGXW_G17R_SLOTS &&
+        st->Vm[st->InflightSlot].Process == Process)
+        return;
+    for (ULONG v = 1u; v < AGXW_G17R_SLOTS; v++)
+    {
+        if ((st->Vm[v].Assigned || st->Vm[v].Retained) && st->Vm[v].Process == Process)
+            return;
+    }
+    for (ULONG i = 0u; i < st->TableCount; i++)
+    {
+        if (!st->Tables[i].Free && st->Tables[i].OwnerProcess == Process)
+        {
+            st->Tables[i].Free = TRUE;
+            st->Tables[i].OwnerProcess = NULL;
+            st->Tables[i].Reachable = FALSE;
+            st->TableFreeCount++;
+            st->TableFreeTlbiNeeded = TRUE;
+        }
+    }
 }
 
 _Use_decl_annotations_

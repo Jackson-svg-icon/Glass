@@ -632,7 +632,8 @@ struct agxw_g17_job {
      * agxw_g17_job_prepare_graphics() for the immediately following submit(). */
     uint8_t queues_installed;
     uint8_t prepared_valid;
-    uint8_t reserved_cache[2];
+    uint8_t prepared_pipelined;
+    uint8_t reserved_cache[1];
     uint32_t prepared_generation;
     const void *prepared_command;
     size_t prepared_command_bytes;

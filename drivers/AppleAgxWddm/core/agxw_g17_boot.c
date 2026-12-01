@@ -1188,6 +1188,12 @@ static void log_report(struct agxw_g17_boot *b, uint32_t role, uint32_t channel,
                 log->first_recovery = log->channel0_seen;
             e = &log->channel0[log->channel0_seen];
         }
+        else if (type == 4u && log->first_recovery == AGXW_G17_REPORT_NONE)
+        {
+            /* Never drop the first recovery report even after long uptime. */
+            log->first_recovery = AGXW_G17_REPORT_LOG_CHANNEL0 - 1u;
+            e = &log->channel0[AGXW_G17_REPORT_LOG_CHANNEL0 - 1u];
+        }
         log->channel0_seen++;
     }
     else
