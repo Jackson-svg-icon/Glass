@@ -2634,7 +2634,7 @@ BOOLEAN AgxwG17RenderProcessPublishedLocked(PAGXW_ADAPTER Adapter, HANDLE Proces
 
 static ULONG AgxwG17rUmaCpuBucket(PVOID CpuAddress)
 {
-    ULONG_PTR page = ((ULONG_PTR)CpuAddress) >> 14;
+    ULONG_PTR page = ((ULONG_PTR)CpuAddress) >> 12;
     return (ULONG)((page ^ (page >> 12) ^ (page >> 24)) & (AGXW_G17R_UMA_BUCKETS - 1u));
 }
 
@@ -2929,13 +2929,29 @@ NTSTATUS AgxwG17RenderLeaseShadowPageEx(
                        STATUS_INSUFFICIENT_RESOURCES, 0, 0);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    aligned = (PVOID)(((ULONG_PTR)raw + (AGXW_G17R_PAGE - 1u)) &
-                      ~(ULONG_PTR)(AGXW_G17R_PAGE - 1u));
-    pa = (uint64_t)MmGetPhysicalAddress(aligned).QuadPart;
-    if (pa == 0u || (pa & (AGXW_G17R_PAGE - 1u)) != 0u || pa >= (UINT64_C(1) << 42))
+    /* Windows ARM64 allocates 4 KiB-aligned contiguous runs whose virtual and
+     * physical alignments mod 16 KiB are independent. Align using the physical
+     * address (matching AppleAgxWddmG17.c, Memory.c, and Paging.c) rather than
+     * the virtual address so the carved 16 KiB slab is always physically 16 KiB
+     * aligned even after RAM fragmentation. */
     {
-        MmFreeContiguousMemorySpecifyCache(raw, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
-        return STATUS_DRIVER_INTERNAL_ERROR;
+        uint64_t raw_pa = (uint64_t)MmGetPhysicalAddress(raw).QuadPart;
+        SIZE_T pa_offset = (SIZE_T)((AGXW_G17R_PAGE - (raw_pa & (AGXW_G17R_PAGE - 1u))) &
+                                    (AGXW_G17R_PAGE - 1u));
+        if (raw_pa == 0u || pa_offset > AGXW_G17R_UMA_ALLOC_BYTES - AGXW_G17R_PAGE)
+        {
+            MmFreeContiguousMemorySpecifyCache(raw, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
+            return STATUS_DRIVER_INTERNAL_ERROR;
+        }
+        aligned = (PVOID)((PUCHAR)raw + pa_offset);
+        pa = (uint64_t)MmGetPhysicalAddress(aligned).QuadPart;
+        if (pa == 0u || pa != raw_pa + (uint64_t)pa_offset ||
+            (pa & (AGXW_G17R_PAGE - 1u)) != 0u ||
+            pa > (UINT64_C(1) << 42) - AGXW_G17R_PAGE)
+        {
+            MmFreeContiguousMemorySpecifyCache(raw, AGXW_G17R_UMA_ALLOC_BYTES, MmCached);
+            return STATUS_DRIVER_INTERNAL_ERROR;
+        }
     }
     RtlZeroMemory(aligned, AGXW_G17R_PAGE);
     KeMemoryBarrier();
