@@ -35,4 +35,16 @@ struct ntasi_aic3_csrt_v1 ntasi_aic3_t8142_fixture(void);
 
 const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8142_aliases(size_t *count);
 
+/*
+ * T6031 / J516c (MacBook Pro 16" M3 Max, 16 cores). Provenance from live Aura
+ * boot ("AIC3 with 1/2 dies, 2528/4096 IRQs, reg_size:40004, config:10000,
+ * extintrcfg_stride:04a00, intmaskset_stride:04a00, intmaskclear_stride:04a00")
+ * and live 27.2 J516c ADT (adt-collection live/27.2/t6031-j516c.txt).
+ */
+struct ntasi_aic3_csrt_v1 ntasi_aic3_t6031_fixture(void);
+
+#define NTASI_AIC3_T6031_ALIAS_COUNT 7u
+
+const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t6031_aliases(size_t *count);
+
 #endif
