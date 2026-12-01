@@ -4271,6 +4271,8 @@ typedef struct _AGXW_ADAPTER {
      * AGXW_PRIMARY_WRITE_SET pool cache (DeviceLock). */
     uint64_t UatMutationGeneration;
     PVOID G17PrimaryWriteCache;
+    /* Wave 4: dedicated LOW_REALTIME_PRIORITY display flip/vsync thread. */
+    PVOID DisplayFlipThread;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4681,8 +4683,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5be80 for 0.47.10.0 SchedulerCompletionExTimer (8 B) appended at 0x5be78;
  * -> 0x5bea0 for 0.47.11.0 J813 multi-line IRQ IRQL/vector/sync state (32 B) appended at 0x5be80;
  * -> 0x5bea8 for 0.51.0.0 DisplaySnapshotTelemetry (8 B) appended at 0x5bea0;
- * -> 0x5beb8 for Wave 3 UatMutationGeneration (8 B) and G17PrimaryWriteCache (8 B) appended at 0x5bea8. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5beb8u,
+ * -> 0x5beb8 for Wave 3 UatMutationGeneration (8 B) and G17PrimaryWriteCache (8 B) appended at 0x5bea8;
+ * -> 0x5bec0 for Wave 4 DisplayFlipThread (8 B) appended at 0x5beb8. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bec0u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5424,6 +5427,7 @@ VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live
 NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
 /* AppleAgxWddmCompletion.c: arm the completion watchdog/fast-poll timer for G17 work. */
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -6088,6 +6092,8 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayStartThread(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState);
 VOID AgxwDisplayQuiesceSnapshotTelemetry(_Inout_ PAGXW_ADAPTER Adapter,
                                          _In_ BOOLEAN FreeState);
 VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter);

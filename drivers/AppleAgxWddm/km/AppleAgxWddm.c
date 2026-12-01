@@ -2925,6 +2925,7 @@ static VOID AgxwJ813KeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN WaitVs
         if (pollTimer != NULL)
             (VOID)ExDeleteTimer(pollTimer, TRUE, TRUE, NULL);
         AgxwCompletionStopThread(Adapter, FALSE);
+        AgxwDisplayStopThread(Adapter, FALSE);
     }
 }
 

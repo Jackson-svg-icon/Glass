@@ -230,6 +230,10 @@ typedef struct _AGXW_G17R_STATE {
     /* 0.45.0.0 Pillar 1: 1 when an inflight job is in a no-IRQ phase (TA split
      * wait or one-time compute queue install); 0 during IRQ-driven DRAW/COMPUTE/idle. */
     volatile LONG FastPollNeeded;
+    /* Wave 4: 1 when the fence ring's head is ready-to-notify (RETIRED/FAULTED)
+     * or notify_failed, so a VSync mutex collision never strands it on the 4 ms
+     * watchdog. */
+    volatile LONG HeadNotifyPending;
     /* Idle firmware service: with no generation in flight nothing else drains
      * the mailboxes and report rings (the firmware's periodic reports keep
      * arriving), so the poll keeps running and calls agxw_g17_boot_poll every
@@ -397,6 +401,7 @@ typedef struct _AGXW_G17R_STATE {
     ULONG IdleEffortHoldMs;        /* AgxwG17IdleEffortMs (default 120 ms normal / 32 ms warm+) */
     volatile LONG64 LastWorkTime;  /* interrupt time of last submit/retire (interlocked) */
     BOOLEAN LastServiceDrainedPending; /* DeviceLock: pass just doorbelled queued submit */
+    BOOLEAN DeferredCrossVmDrain;      /* DeviceLock: notify job N before cross-VM handoff */
     volatile LONG64 LastSmcPoll; /* interrupt time of last SMC Tg04/TVD0 read */
     volatile LONG SmcPollPending;
     volatile LONG SmcPollStopping;
@@ -1500,6 +1505,26 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     }
 }
 
+/* DeviceLock held: mirror whether the fence ring's head is ready to notify
+ * (RETIRED/FAULTED) or previously failed notification (C4), so lock-free
+ * fast-poll checks never drop an already-retired fence onto the 4 ms watchdog. */
+static VOID AgxwG17rSyncHeadNotifyLocked(AGXW_G17R_STATE *St)
+{
+    LONG ready = 0;
+
+    if (St == NULL)
+        return;
+    if (St->Fences.count != 0u)
+    {
+        const struct agxw_vm_g17_fence *head = &St->Fences.entries[St->Fences.head];
+        if (head->notify_failed != 0u ||
+            head->state == AGXW_VM_G17_FENCE_RETIRED ||
+            head->state == AGXW_VM_G17_FENCE_FAULTED)
+            ready = 1;
+    }
+    (VOID)InterlockedExchange(&St->HeadNotifyPending, ready);
+}
+
 static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
 {
     struct agxw_g17_job *taJob = NULL;
@@ -1560,6 +1585,7 @@ static VOID AgxwG17rSyncFastPollLocked(AGXW_G17R_STATE *St)
         (VOID)InterlockedExchange(&St->TaWatchActive, 0);
     }
     (VOID)InterlockedExchange(&St->FastPollNeeded, need);
+    AgxwG17rSyncHeadNotifyLocked(St);
 }
 
 _Use_decl_annotations_
@@ -1795,8 +1821,8 @@ static int32_t AgxwG17rUatResolve(void *Context, uint64_t Physical, struct agxw_
 
 /* ---- VM backend (CreateDevice / DestroyDevice, DeviceLock held) --------------------- */
 
-static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot);
-static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St);
+static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN DeferCrossVmDrain);
+static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain);
 static VOID AgxwG17rHaltLocked(AGXW_G17R_STATE *St, LONG Result, ULONG Tag);
 static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St);
 static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St);
@@ -2005,7 +2031,8 @@ static BOOLEAN AgxwG17rWaitIdleLocked(AGXW_G17R_STATE *St, ULONG Slot, ULONG Ms)
          * here, as the poll would, rather than retire or publish anything
          * after dxgkrnl's ResetFromTimeout. */
         if (AgxwG17rTakeTimeoutLocked(St) || InterlockedCompareExchange(&St->Lost, 0, 0) != 0 ||
-            (St->SharedJob == NULL && vm->Job == NULL) || AgxwG17rServiceActiveLocked(St) < 0)
+            (St->SharedJob == NULL && vm->Job == NULL) ||
+            AgxwG17rServiceActiveLocked(St, FALSE) < 0)
             return FALSE;
         if (!vm->Inflight && vm->PendingCount == 0u)
             return TRUE;
@@ -3109,6 +3136,7 @@ static VOID AgxwG17rSyncOutstanding(AGXW_G17R_STATE *St)
     (VOID)InterlockedExchange64(&St->FenceSnapshot,
                                 (LONG64)agxw_vm_g17_fence_snapshot(&St->Fences));
     (VOID)InterlockedExchange(&St->Outstanding, (LONG)St->Fences.count);
+    AgxwG17rSyncHeadNotifyLocked(St);
     /* A9: the stall clock of a head starts when it becomes the head. */
     agxw_g17_stall_follow(&St->Stall, head != NULL, head != NULL ? head->fence : 0u,
                           head != NULL ? head->slot : 0u, KeQueryInterruptTime());
@@ -3175,6 +3203,7 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     St->PendingHead = 0u;
     St->PendingCount = 0u;
     (VOID)InterlockedExchange(&St->FastPollNeeded, 0);
+    AgxwG17rSyncHeadNotifyLocked(St);
     (VOID)KeSetEvent(&St->WorkRetiredEvent, IO_NO_INCREMENT, FALSE);
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
@@ -4606,7 +4635,9 @@ BOOLEAN AgxwG17RenderNeedsFastPoll(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
 
-    return st != NULL && InterlockedCompareExchange(&st->FastPollNeeded, 0, 0) != 0;
+    return st != NULL &&
+           (InterlockedCompareExchange(&st->FastPollNeeded, 0, 0) != 0 ||
+            InterlockedCompareExchange(&st->HeadNotifyPending, 0, 0) != 0);
 }
 
 _Use_decl_annotations_
@@ -4614,7 +4645,9 @@ BOOLEAN AgxwG17RenderNeedsTimerFastPoll(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
 
-    return st != NULL && InterlockedCompareExchange(&st->FastPollNeeded, 0, 0) >= 2;
+    return st != NULL &&
+           (InterlockedCompareExchange(&st->FastPollNeeded, 0, 0) >= 2 ||
+            InterlockedCompareExchange(&st->HeadNotifyPending, 0, 0) != 0);
 }
 
 _Use_decl_annotations_
@@ -4744,7 +4777,7 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
 
 /* DeviceLock held. One bounded service step for one slot (live or retained).
  * Returns 0, or a negative job result after which the adapter is lost. */
-static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
+static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN DeferCrossVmDrain)
 {
     AGXW_G17R_VM *vm = &St->Vm[Slot];
     struct agxw_vm_g17_fence *f;
@@ -4893,7 +4926,18 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
                        AGXW_G17R_WHERE(Slot, vm->Context, 0),
                        ((ULONGLONG)vm->Job->generation << 32) | vm->InflightFence);
     if (St->SharedContext != 0u && St->PendingCount != 0u)
-        return AgxwG17rDrainPendingLocked(St);
+    {
+        ULONG nextSlot = St->PendingQueue[St->PendingHead].Slot;
+        if (!DeferCrossVmDrain ||
+            (nextSlot == Slot && St->SharedJobOwner == nextSlot &&
+             St->ActiveSlot == nextSlot))
+            return AgxwG17rDrainPendingLocked(St);
+        /* Cross-VM pending submit: let AgxwG17RenderService notify job N's
+         * DMA_COMPLETED before running TTBAT handoff / Peterson lock / TLBI /
+         * object verification so job N's Node 0 busy interval is not inflated. */
+        St->DeferredCrossVmDrain = TRUE;
+        return 0;
+    }
     while (vm->Pending != NULL && vm->PendingCount != 0u && !vm->Inflight)
     {
         AGXW_G17R_PENDING_SUBMIT *p = &vm->Pending[vm->PendingHead];
@@ -4931,16 +4975,16 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot)
 /* Item 50, DeviceLock held: service whichever slot is currently running on the
  * shared job (or any legacy stand-in in-flight slot), draining the global FIFO
  * pending queue if idle. */
-static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St)
+static int AgxwG17rServiceActiveLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain)
 {
     if (St->InflightSlot != 0u)
-        return AgxwG17rServiceSlotLocked(St, St->InflightSlot);
+        return AgxwG17rServiceSlotLocked(St, St->InflightSlot, DeferCrossVmDrain);
     if (St->SharedContext != 0u && St->PendingCount != 0u)
         return AgxwG17rDrainPendingLocked(St);
     for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
     {
         if (St->Vm[v].Inflight && St->Vm[v].Job != NULL)
-            return AgxwG17rServiceSlotLocked(St, v);
+            return AgxwG17rServiceSlotLocked(St, v, DeferCrossVmDrain);
     }
     return 0;
 }
@@ -5007,7 +5051,7 @@ static BOOLEAN AgxwG17rTakeTimeoutLocked(AGXW_G17R_STATE *St)
 }
 
 /* DeviceLock held. */
-static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
+static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St, BOOLEAN DeferCrossVmDrain)
 {
     BOOLEAN busy = (St->InflightSlot != 0u || (St->SharedContext != 0u && St->PendingCount != 0u));
 
@@ -5065,7 +5109,7 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
     }
     else if (St->SharedContext != 0u)
     {
-        if (AgxwG17rServiceActiveLocked(St) < 0)
+        if (AgxwG17rServiceActiveLocked(St, DeferCrossVmDrain) < 0)
             return;
     }
     else
@@ -5073,7 +5117,7 @@ static VOID AgxwG17rServiceLocked(AGXW_G17R_STATE *St)
         /* Legacy stand-in multi-slot poll. */
         for (ULONG v = 1; v < AGXW_G17R_SLOTS; v++)
         {
-            if (AgxwG17rServiceSlotLocked(St, v) < 0)
+            if (AgxwG17rServiceSlotLocked(St, v, FALSE) < 0)
                 return;
         }
     }
@@ -5144,8 +5188,24 @@ static BOOLEAN AgxwG17rNotifyHeads(AGXW_G17R_STATE *St, BOOLEAN HasInitialHead,
         n.succeeded = head.state == AGXW_VM_G17_FENCE_RETIRED;
         n.fault = n.succeeded ? NTASI_AGX_QUEUE_FAULT_NONE : NTASI_AGX_QUEUE_FAULT_FIRMWARE;
         /* The same check again where it is atomic with LastCompletedFence:
-         * a legacy terminal may have landed since the snapshot above. */
-        status = AgxwCompletionNotifySchedulerEx(adapter, &n, &subsumed);
+         * a legacy terminal may have landed since the snapshot above.
+         * Wave 4: when ExTryToAcquireFastMutex loses a transient collision with
+         * CRTC_VSYNC (which holds the mutex for only a few us during DIRQL
+         * DxgkCbSynchronizeExecution), retry briefly at PASSIVE_LEVEL (up to
+         * 24 * 15 us = 360 us, matching AgxwDisplayVsyncWorker's 320 us window)
+         * instead of dropping a retired fence onto the 4 ms watchdog. */
+        {
+            ULONG syncTry;
+            for (syncTry = 0u; ; syncTry++)
+            {
+                subsumed = FALSE;
+                status = AgxwCompletionNotifySchedulerEx(adapter, &n, &subsumed);
+                if (status != STATUS_DEVICE_BUSY || syncTry >= 24u ||
+                    adapter->Stopping || adapter->PnpRetainedStop || !adapter->Started)
+                    break;
+                KeStallExecutionProcessor(15u);
+            }
+        }
         if (NT_SUCCESS(status) && !subsumed)
         {
             dpcCalled = TRUE;
@@ -5168,6 +5228,7 @@ static BOOLEAN AgxwG17rNotifyHeads(AGXW_G17R_STATE *St, BOOLEAN HasInitialHead,
             else
             {
                 St->Fences.entries[St->Fences.head].notify_failed = 1;
+                AgxwG17rSyncHeadNotifyLocked(St);
             }
         }
         if (NT_SUCCESS(status))
@@ -5176,10 +5237,13 @@ static BOOLEAN AgxwG17rNotifyHeads(AGXW_G17R_STATE *St, BOOLEAN HasInitialHead,
         KeLeaveCriticalRegion();
         if (!NT_SUCCESS(status))
         {
-            /* C4: retried at the next poll, never dropped. Journal once per fence. */
+            /* C4: retried at the next poll, never dropped. Journal once per fence.
+             * Wave 4: arm the 250 us fast timer (ForceFast=TRUE) so an already-
+             * retired fence never falls back to the 4 ms watchdog. */
             if (!head.notify_failed)
                 AgxwG17rRecord(St, AGXW_G17_DDI_NOTIFY, AGXW_G17_REASON_NOTIFY_FAILED, status,
                                head.slot, head.fence);
+            (VOID)AgxwCompletionArmFastPoll(adapter);
             return popped;
         }
         if (subsumed)
@@ -5246,22 +5310,28 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
             BOOLEAN hasHead = FALSE;
             BOOLEAN droppedAny = FALSE;
             BOOLEAN drainedNewJob = FALSE;
+            BOOLEAN deferredCrossVm = FALSE;
             BOOLEAN more_inflight;
             BOOLEAN notified = FALSE;
 
             KeEnterCriticalRegion();
             ExAcquirePushLockExclusive(&Adapter->DeviceLock);
             st->LastServiceDrainedPending = FALSE;
-            AgxwG17rServiceLocked(st);
+            st->DeferredCrossVmDrain = FALSE;
+            AgxwG17rServiceLocked(st, (BOOLEAN)(pass + 1u < 8u));
             drainedNewJob = st->LastServiceDrainedPending;
+            deferredCrossVm = st->DeferredCrossVmDrain;
             hasHead = AgxwG17rNextReportableLocked(st, &firstHead, &droppedAny);
-            more_inflight = st->InflightSlot != 0u;
+            more_inflight = st->InflightSlot != 0u ||
+                            (st->SharedContext != 0u && st->PendingCount != 0u);
             ExReleasePushLockExclusive(&Adapter->DeviceLock);
             KeLeaveCriticalRegion();
             if (hasHead || droppedAny)
                 notified = AgxwG17rNotify(st, hasHead, &firstHead, droppedAny);
             if (notified)
                 retiredAny = TRUE;
+            if (deferredCrossVm)
+                continue;
             if (!notified || !more_inflight || budget_ticks <= 0)
                 break;
             /* Skip the wasted pass=1 re-poll right after AgxwG17rDrainPendingLocked
@@ -5295,7 +5365,9 @@ VOID AgxwG17RenderService(PAGXW_ADAPTER Adapter)
      * churning ExCancelTimer/ExSetTimer per frame. */
     if (AgxwG17IrqRingHasPending(Adapter) || agxw_g17_boot_reports_need_wake(st->Boot))
         (VOID)AgxwCompletionWakeFromG17Irq(Adapter);
-    if (AgxwG17RenderNeedsFastPoll(Adapter))
+    if (AgxwG17RenderNeedsTimerFastPoll(Adapter))
+        (VOID)AgxwCompletionArmFastPoll(Adapter);
+    else if (AgxwG17RenderNeedsFastPoll(Adapter))
         (VOID)AgxwCompletionArmPoll(Adapter);
     /* Urgent fault/refusal/job-trace persists run immediately; routine dirty
      * telemetry is offloaded to DelayedWorkQueue at the 1 s rate limit. */
