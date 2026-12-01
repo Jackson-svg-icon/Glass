@@ -44,20 +44,28 @@ extern "C" {
 #define AGXW_G17_JOB_CONTEXT 5u
 #define AGXW_G17_JOB_MAX_RUNS 64u
 #define AGXW_G17_JOB_JOURNAL 256u
-/* Each of target/TPC can grow eight times: 16 KiB through 4 MiB.
- * Prior backing remains owned and participates in scrub/rebind. */
-#define AGXW_G17_JOB_RETIRED_TARGETS 16u
+/* Each cached target/TPC can grow geometrically up to 4 MiB; prior backing
+ * remains owned and participates in scrub/rebind. */
+#define AGXW_G17_JOB_RETIRED_TARGETS 24u
+/* Wave 5D: 16-slot LRU target-geometry cache (slot 0 = target/tpc/deflake;
+ * slots 1..15 lazily allocated on geometry-switch misses to eliminate WC
+ * memset + encode_deflake and pipeline breaks on recurring DWM/app surface
+ * sizes). */
+#define AGXW_G17_JOB_TARGET_CACHE_SLOTS 16u
+#define AGXW_G17_JOB_TARGET_CACHE_EXTRA_OBJECTS \
+    ((AGXW_G17_JOB_TARGET_CACHE_SLOTS - 1u) * 3u)
 /* Parameter buffer (TVB) blocks: 512 KiB each (16 x 32 KiB pages). Default 3
  * blocks (1.5 MiB) preserves offline unit-test placements; production G17
- * sessions request up to 192 blocks (96 MiB, 3,072 pages — fitting cleanly
- * within AGXW_KERNEL_UAT_MAX_MAPPINGS = 256 with retired-target headroom) so
- * multi-million triangle 3D workloads (e.g. FurMark 2) avoid excessive partial
- * renders while adaptive split_promote_us ensures arbitrary geometry can run
- * partial renders. */
+ * sessions request up to 136 blocks (68 MiB, 2,176 pages — fitting cleanly
+ * within AGXW_KERNEL_UAT_MAX_MAPPINGS = 256 with 16-slot target-cache and
+ * retired-target headroom) so multi-million triangle 3D workloads (e.g.
+ * FurMark 2) avoid excessive partial renders while adaptive split_promote_us
+ * ensures arbitrary geometry can run partial renders. */
 #define AGXW_G17_JOB_PB_BLOCKS_DEFAULT 3u
-#define AGXW_G17_JOB_PB_BLOCKS_MAX 192u
+#define AGXW_G17_JOB_PB_BLOCKS_MAX 136u
 #define AGXW_G17_JOB_MAX_USER_OBJECTS \
-    (32u + AGXW_G17_JOB_PB_BLOCKS_MAX + AGXW_G17_JOB_RETIRED_TARGETS)
+    (32u + AGXW_G17_JOB_PB_BLOCKS_MAX + AGXW_G17_JOB_RETIRED_TARGETS + \
+     AGXW_G17_JOB_TARGET_CACHE_EXTRA_OBJECTS)
 #define AGXW_G17_JOB_SNAPSHOTS 5u
 #define AGXW_G17_JOB_TRACE_MAGIC UINT32_C(0x4a373147) /* 'G17J' */
 /* Version 3 (stage B) appends `waits`; every version 2 field keeps its offset.
@@ -138,6 +146,10 @@ struct agxw_g17_job_ops {
      * instead of deadlocking waiting for queue 11. 0 disables promotion
      * (strict split semantics for offline tests). */
     uint32_t split_promote_us;
+    /* Maximum concurrent same-VM paired render generations in flight on the
+     * hardware ring (1..AGXW_G17_JOB_MAX_INFLIGHT). 0 selects the compile-time
+     * maximum (AGXW_G17_JOB_MAX_INFLIGHT); 1 runs strictly solo on slot 0. */
+    uint32_t max_inflight;
 };
 #define AGXW_G17_JOB_GPC_PERF 0x1u
 /* Item 87: allocate only ever returns memory that is already zero and was
@@ -151,6 +163,12 @@ struct agxw_g17_job_ops {
  * build ignores the flag and always requires the scrub. The WDDM driver sets
  * it from the admin-only driver-key DWORD AgxwG17HandoffUnsafeNoScrub. */
 #define AGXW_G17_JOB_UNSAFE_NO_SCRUB 0x4u
+/* Skip live SGX core MMIO readback (SGX + 0x21168..) inside fault(). After a
+ * 10 s timeout GFX1 idle power-gating can clock-gate the SGX core block while
+ * PMGR power registers still read 0xff, turning a CPU read of SGX + 0x21168
+ * into an unrecoverable synchronous external abort. In-memory postmortem
+ * capture (descriptors, scheduler, signals, queues, event rings) still runs. */
+#define AGXW_G17_JOB_NO_LIVE_SGX_READ 0x8u
 
 /* The operator-armed digests. bundle_sha256 is checked before anything is
  * allocated; success requires the read-back RGBA to hash to output_sha256
@@ -474,6 +492,39 @@ struct agxw_g17_job_refusal {
     struct agxw_g17_translate_detail detail;
 };
 
+/* Wave 5 (Option 2A): depth-8 same-VM on-chip hardware pipelining FIFO. */
+#define AGXW_G17_JOB_MAX_INFLIGHT 8u
+struct agxw_g17_job_inflight_entry {
+    uint32_t generation;
+    uint32_t phase;       /* AGXW_G17_JOB_PHASE_* */
+    uint32_t polls;
+    uint32_t checked;     /* an expectation was given (test path) */
+    uint32_t target_slot; /* active target-geometry cache slot (0..7) */
+    uint32_t reserved_if;
+    uint64_t tag;
+    uint64_t since;       /* ops counter at this generation's publication */
+    struct agxw_g17_job_expect expect;
+};
+
+/* Wave 5C: per-geometry cached target metadata & extra slot objects.
+ * Slot 0 backing lives directly in job->target / job->tpc / job->deflake so
+ * boot-test placements and memory plans remain bit-identical. */
+struct agxw_g17_target_cache_meta {
+    uint32_t valid;
+    uint32_t width;
+    uint32_t height;
+    uint16_t layers;
+    uint16_t reserved;
+    uint64_t utile_config;
+    uint64_t heapmeta_offset;
+    uint64_t last_use;
+};
+struct agxw_g17_target_cache_extra {
+    struct agxw_g17_job_object target;
+    struct agxw_g17_job_object tpc;
+    struct agxw_g17_job_object deflake;
+};
+
 struct agxw_g17_job {
     struct agxw_g17_job_ops ops;
     struct agxw_g17_boot *boot;
@@ -492,6 +543,14 @@ struct agxw_g17_job {
     struct agxw_g17_job_object compute;
     struct agxw_g17_job_object retired_targets[AGXW_G17_JOB_RETIRED_TARGETS];
     uint32_t retired_target_count;
+    uint32_t target_cache_count;
+    uint32_t active_target_slot;
+    uint32_t reserved_target_cache;
+    struct agxw_g17_target_cache_meta target_cache[AGXW_G17_JOB_TARGET_CACHE_SLOTS];
+    struct agxw_g17_target_cache_extra target_cache_extra[AGXW_G17_JOB_TARGET_CACHE_SLOTS - 1u];
+    uint64_t target_cache_use_seq;
+    uint64_t target_cache_hits;
+    uint64_t target_cache_misses;
     uint64_t heapmeta_offset;
     uint64_t compact_next, auxiliary_next;
     struct agxw_g17_job_memory graph, signals, queues, job_list, entries[2];
@@ -582,6 +641,18 @@ struct agxw_g17_job {
      * raising AGXW_G17_JOB_PB_BLOCKS_MAX adds zero bytes to kernel stacks. */
     struct agxw_g17_job_object *scratch_objects[AGXW_G17_JOB_MAX_USER_OBJECTS];
     uint8_t scratch_obj_state[AGXW_G17_JOB_MAX_USER_OBJECTS];
+    /* Wave 5 (Option 2A): depth-8 same-VM on-chip hardware pipelining ring.
+     * Slot 0 descriptors remain in graph [0..0x8000); slots 1..7 live in
+     * desc_ring (7 * 32 KiB = 224 KiB at JOB_HIGH + 0x90000 / JOB_LOW + 0x40000).
+     * inflight[] is a FIFO of active hardware generations; inflight_generation /
+     * inflight_phase / ... stay mirrored to the oldest in-flight entry (head). */
+    struct agxw_g17_job_memory desc_ring;
+    struct agxw_g17_job_inflight_entry inflight[AGXW_G17_JOB_MAX_INFLIGHT];
+    uint32_t inflight_head;
+    uint32_t inflight_tail;
+    uint32_t inflight_count;
+    uint32_t submitted_generation;
+    uint32_t template_slot;
 };
 
 enum agxw_g17_job_phase {
@@ -728,6 +799,23 @@ int agxw_g17_job_handoff_ready(struct agxw_g17_job *job);
 /* Genuine all-queue/stamp/outer-head retirement, without the next-generation
  * handoff admission limit. Does not synthesize display/VSync retirement. */
 int agxw_g17_job_retirement_proven(struct agxw_g17_job *job);
+/* Per-generation retirement proof: full owner_retired when the pipeline is
+ * idle (inflight_count == 0), or per-slot scheduler + progress stamps +
+ * signalled proof when generation retired ahead of newer pipelined work. */
+int agxw_g17_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
+/* Wave 5 (Option 2A): 1 iff `command` is a paired same-VM render matching
+ * job->parameters (width, height, layers, utile_config) that can be published
+ * onto the live hardware ring behind an in-flight render generation. */
+int agxw_g17_job_can_pipeline(const struct agxw_g17_job *job, const void *command, size_t bytes);
+/* 1 when the oldest in-flight paired draw has visible per-slot fragment
+ * completion (STAMPS_A/B == gen * 0x100 or scheduler completed == 2) while
+ * JOB_LIST / outer / inner are still settling. */
+int agxw_g17_job_needs_settle(const struct agxw_g17_job *job);
+/* Read hardware TA (+0x00/+0x08) and Fragment (+0x10/+0x18) timestamps for
+ * `generation`'s pipeline slot. Returns 1 on success, 0 if unavailable. */
+int agxw_g17_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
+                                 uint64_t *ta_start, uint64_t *ta_end,
+                                 uint64_t *frag_start, uint64_t *frag_end);
 /* Hand the retired session to `vm`: same context (the queues, channel
  * configs and descriptors name it), so vm->context must be the job's and
  * its owner publishes TTBAT[context] = (vm->ttb0, vm->ttb1) itself. Every

@@ -4332,6 +4332,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
 NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN CheckMapping);
 VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set);
+BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *Set);
 NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,

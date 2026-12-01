@@ -36,11 +36,11 @@
  *   ISR->HighImportance DPC->LOW_REALTIME_PRIORITY completion thread wakes
  *   immediately; the timer uses 250 us during no-IRQ phases (TA split fallback
  *   after the bounded 300 us watch, compute install, or signalled memory
- *   settle), 4 ms as a lost-IRQ watchdog while fences are in flight, and
+ *   settle), 50 ms as a lost-IRQ watchdog while fences are in flight, and
  *   250 ms when idle.
  * - On legacy no-IRQ firmware (0 interrupts), use 250 us busy / 16 ms idle. */
 #define AGXW_G17_HARDWARE_POLL_BUSY_100NS (2500ll)
-#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (4ll * AGXW_100NS_PER_MS)
+#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (50ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (250ll * AGXW_100NS_PER_MS)
 #define AGXW_COMPLETION_THREAD_TAG 'T71G'

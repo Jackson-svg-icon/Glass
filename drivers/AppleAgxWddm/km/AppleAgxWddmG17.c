@@ -119,6 +119,7 @@ struct agxw_g17_platform
     ULONG render_split_promote_us;
     ULONG render_gpc_perf;
     ULONG render_pb_blocks;
+    ULONG render_pipeline_depth;
     struct agxw_g17_prewarm prewarm;
     struct agxw_g17_boot boot;
 };
@@ -1850,6 +1851,7 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
     p->render_split_promote_us = 500u;
     p->render_gpc_perf = 1u;
     p->render_pb_blocks = AGXW_G17_JOB_PB_BLOCKS_MAX;
+    p->render_pipeline_depth = AGXW_G17_JOB_MAX_INFLIGHT;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitUs", &value))
         p->render_split_us = value;
     if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17JobSplitPromoteUs", &value))
@@ -1863,6 +1865,14 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
         if (value > AGXW_G17_JOB_PB_BLOCKS_MAX)
             value = AGXW_G17_JOB_PB_BLOCKS_MAX;
         p->render_pb_blocks = value;
+    }
+    if (AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject, L"AgxwG17PipelineDepth", &value))
+    {
+        if (value < 1u)
+            value = 1u;
+        if (value > AGXW_G17_JOB_MAX_INFLIGHT)
+            value = AGXW_G17_JOB_MAX_INFLIGHT;
+        p->render_pipeline_depth = value;
     }
     bound = ops;
     bound.context = p;
@@ -2023,7 +2033,8 @@ NTSTATUS AgxwG17StartDevice(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
                                               p->job_split_us,
                                               NULL /* the boot's triangle runs no compute */,
                                               0u,
-                                              0u};
+                                              0u,
+                                              1u};
             struct agxw_g17_pmc_ops pmcOps = {p, AgxwG17PmcRead32, AgxwG17PmcWrite32};
             /* PMC items 1-7: capture always; raise only when asked, for the jobs. */
             agxw_g17_pmc_init(&p->pmc, (p->pmc_windows[0] && p->pmc_windows[1]) ? &pmcOps : NULL);
@@ -2232,10 +2243,12 @@ BOOLEAN AgxwG17SessionJobOps(PAGXW_ADAPTER Adapter, struct agxw_g17_job_ops *Ops
     /* Item 87: AgxwG17JobAllocate returns only memory zeroed by
      * AgxwG17AllocateContiguous and unwritten since, so the open does not
      * zero ~46 MiB of write-combined memory a second time inside the DDI. */
-    Ops->flags = (p->render_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u) | AGXW_G17_JOB_ZEROED;
+    Ops->flags = (p->render_gpc_perf ? AGXW_G17_JOB_GPC_PERF : 0u) | AGXW_G17_JOB_ZEROED |
+                 AGXW_G17_JOB_NO_LIVE_SGX_READ;
     Ops->split_delay_us = p->render_split_us;
     Ops->pb_block_count = p->render_pb_blocks;
     Ops->split_promote_us = p->render_split_promote_us;
+    Ops->max_inflight = p->render_pipeline_depth != 0u ? p->render_pipeline_depth : 1u;
     return TRUE;
 }
 

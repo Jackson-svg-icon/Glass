@@ -11858,6 +11858,11 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
     return STATUS_SUCCESS;
 }
 
+BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *Set)
+{
+    return Set != NULL && (!Set->Acquired || Set->HasStandardPrimaryPages);
+}
+
 VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set)
 {
     if (Set != NULL) {
