@@ -137,6 +137,8 @@ VOID WifiLink(WIFI_DEVICE *W, BOOLEAN Connected) {
     ++Links;
     W->Connected = Connected;
 }
+VOID WifiDataLockAcquire(WIFI_DEVICE *W, PKIRQL Irql) { UNREFERENCED_PARAMETER(W); *Irql = 0; }
+VOID WifiDataLockRelease(WIFI_DEVICE *W, KIRQL Irql) { UNREFERENCED_PARAMETER(W); UNREFERENCED_PARAMETER(Irql); }
 VOID CenFifoClear(CEN_FIFO *Q) { Q->Read = Q->Write = 0; }
 BOOLEAN CenFifoPush(CEN_FIFO *Q, const VOID *P, ULONG L) {
     ULONG next = (Q->Write + 1) % CEN_FIFO_COUNT;

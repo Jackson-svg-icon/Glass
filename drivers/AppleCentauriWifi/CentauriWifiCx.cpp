@@ -66,13 +66,15 @@ static WDI_DATA_RATE_ENTRY CxRates24Legacy[] = {
 static WDI_DATA_RATE_ENTRY CxRates5Legacy[] = {
     CEN_RATE(12), CEN_RATE(18), CEN_RATE(24), CEN_RATE(36), CEN_RATE(48), CEN_RATE(72), CEN_RATE(96), CEN_RATE(108),
 };
-/* HT 20 MHz MCS0-7 and VHT 80 MHz MCS0-9, both from the 800 ns GI column. */
+/* HT 20/40 MHz and VHT 80 MHz 1x1/2x2 MCS0-9 (in 0.5 Mbps units). */
 static WDI_DATA_RATE_ENTRY CxRatesHt[] = {
     CEN_RATE(13), CEN_RATE(26), CEN_RATE(39), CEN_RATE(52), CEN_RATE(78), CEN_RATE(104), CEN_RATE(117), CEN_RATE(130),
+    CEN_RATE(260), CEN_RATE(289),
 };
 static WDI_DATA_RATE_ENTRY CxRatesVht[] = {
     CEN_RATE(65), CEN_RATE(130), CEN_RATE(195), CEN_RATE(260), CEN_RATE(390),
     CEN_RATE(520), CEN_RATE(585), CEN_RATE(650), CEN_RATE(780), CEN_RATE(867),
+    CEN_RATE(1170), CEN_RATE(1300), CEN_RATE(1560), CEN_RATE(1733),
 };
 static WIFI_PHY_INFO CxPhyInfo[] = {
     { WDI_PHY_TYPE_DSSS, RTL_NUMBER_OF(CxRates24Legacy), {} },
@@ -654,8 +656,8 @@ static BOOLEAN CxConnectRun(WIFI_DEVICE *W) {
         link.Band = chosenBss.Band;
         link.Rssi = chosenBss.Rssi;
         link.Quality = CxRssiQuality(chosenBss.Rssi);
-        link.TxKbps = chosenBss.Band ? 433000u : 144000u;
-        link.RxKbps = chosenBss.Band ? 433000u : 144000u;
+        link.TxKbps = chosenBss.Band ? 866700u : 144400u;
+        link.RxKbps = chosenBss.Band ? 866700u : 144400u;
         link.BandwidthMhz = chosenBss.Band ? 80u : 20u;
         link.TxMcs = chosenBss.Band ? 9u : 7u;
         link.RxMcs = chosenBss.Band ? 9u : 7u;
@@ -1165,7 +1167,7 @@ extern "C" NTSTATUS WifiCxInitialize(WIFI_DEVICE *W, WDFDEVICE Device) {
     ULONG record[6];
     NTSTATUS status;
     /* Build tag in word 5 so a stale record cannot be mistaken for this run. */
-    const ULONG tag = 0x0215;
+    const ULONG tag = 0x0216;
 #define CxRecord(Stage, Status) do { \
         record[0] = 0x31585843u; record[1] = (Stage); record[2] = (ULONG)(Status); \
         record[3] = config.WdiVersion; record[4] = W->Cx.PeerVersion; record[5] = tag; \

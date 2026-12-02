@@ -116,15 +116,22 @@ static int WriteCore(void *Context,enum cen_space Space,unsigned Function,uint32
 static int Barrier(void *Context){UNREFERENCED_PARAMETER(Context);KeMemoryBarrier();return 0;}
 static void DelayMs(void *Context,unsigned Ms){DelayUs(Context,Ms*1000);}
 static int Allocate(void *Context,size_t Bytes,struct cen_memory *Memory) {
+    BUS_CONTEXT *b=Context;
     PHYSICAL_ADDRESS low={0},high,boundary={0},pa;ALLOCATION *a;
-    UNREFERENCED_PARAMETER(Context);high.QuadPart=(1LL<<42)-1;
+    MEMORY_CACHING_TYPE cache;
+    high.QuadPart=(1LL<<42)-1;
     if(!Bytes || Bytes>64*1024*1024 || (Bytes&0x3fff))return -1;
     a=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*a),CEN_TAG);if(!a)return -1;
     /* The DART sees only the physical address, which must be 16 KiB aligned.
      * Windows maps contiguous memory with 4 KiB pages at an unrelated VA, and
      * freeing then reallocating returns the same block, so demanding a
-     * congruent VA failed deterministically on J813 (N1-11, CEN_MEMORY). */
-    a->Base=MmAllocateContiguousMemorySpecifyCacheNode(Bytes+0x4000,low,high,boundary,MmNonCached,MM_ANY_NODE_OK);
+     * congruent VA failed deterministically on J813 (N1-11, CEN_MEMORY).
+     * Keep DART page tables (allocated during cen_core_init before tables.va is
+     * populated) MmNonCached so the DART walker sees PTEs without cache cleans,
+     * while endpoint DMA buffers use MmCached (pcie@1cb0000000 is hardware
+     * dma-coherent) so ring descriptors and packet buffers stay in CPU cache. */
+    cache=(!b || !b->Provider.Core.tables.va)?MmNonCached:MmCached;
+    a->Base=MmAllocateContiguousMemorySpecifyCacheNode(Bytes+0x4000,low,high,boundary,cache,MM_ANY_NODE_OK);
     if(a->Base) {
         SIZE_T offset;pa=MmGetPhysicalAddress(a->Base);
         offset=(SIZE_T)(-(UINT64)pa.QuadPart)&0x3fff;

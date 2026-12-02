@@ -703,10 +703,10 @@ static ULONG ExpectedJoin(UCHAR *P, const UCHAR Bssid[6], UCHAR Channel, UCHAR B
     UCHAR ssid[35] = {1, 4, SsidLength};
     memcpy(ssid + 3, Ssid, SsidLength);
     n = Tlv(P, n, 342, ssid, (USHORT)(3 + SsidLength));
-    UCHAR rsn[20] = {1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2,
-                     (UCHAR)RsnCaps, (UCHAR)(RsnCaps >> 8)};
-    n = Tlv(P, n, 48, rsn, 20);
-    UCHAR pmf = (RsnCaps & 0x80) ? 1 : 0;
+    (void)RsnCaps;
+    UCHAR rsn[18] = {1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2};
+    n = Tlv(P, n, 48, rsn, 18);
+    UCHAR pmf = 0;
     n = Tlv(P, n, 316, &pmf, 1);
     UCHAR mld[12] = {1, 0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 3};
     n = Tlv(P, n, 376, mld, 12);

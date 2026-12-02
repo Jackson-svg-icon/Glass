@@ -385,13 +385,22 @@ BOOLEAN CenFifoPush(CEN_FIFO *Q, const VOID *P, ULONG Length) {
 BOOLEAN CenFifoPeek(CEN_FIFO *Q, CEN_PACKET *P) {
     KIRQL irql; BOOLEAN ok;
     KeAcquireSpinLock(&Q->Lock, &irql); ok = Q->Read != Q->Write;
-    if (ok) RtlCopyMemory(P, &Q->Packets[Q->Read], sizeof(*P));
+    if (ok) {
+        ULONG length = Q->Packets[Q->Read].Length;
+        if (length > CEN_MAX_PACKET) length = CEN_MAX_PACKET;
+        P->Length = length;
+        if (length) RtlCopyMemory(P->Bytes, Q->Packets[Q->Read].Bytes, length);
+    }
     KeReleaseSpinLock(&Q->Lock, irql); return ok;
 }
 VOID CenFifoPop(CEN_FIFO *Q) {
     KIRQL irql; KeAcquireSpinLock(&Q->Lock, &irql);
     if (Q->Read != Q->Write) {
-        RtlSecureZeroMemory(&Q->Packets[Q->Read], sizeof(CEN_PACKET));
+        CEN_PACKET *slot = &Q->Packets[Q->Read];
+        if (slot->Length >= 14 && slot->Length <= CEN_MAX_PACKET &&
+            slot->Bytes[12] == 0x88 && slot->Bytes[13] == 0x8e)
+            RtlSecureZeroMemory(slot->Bytes, slot->Length);
+        slot->Length = 0;
         Q->Read = (Q->Read + 1) % CEN_FIFO_COUNT;
     }
     KeReleaseSpinLock(&Q->Lock, irql);

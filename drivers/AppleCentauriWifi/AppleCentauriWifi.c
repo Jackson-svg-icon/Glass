@@ -17,6 +17,9 @@ WIFI_DEVICE *WifiGetContext(WDFOBJECT Object) { return WifiGet(Object); }
  * a default KMDF timer rounds every request up to the 15.6 ms clock tick
  * (N1-17: 36 ms average LAN ping, 12-18 Mbps down, 6% RX dropped). */
 #define WIFI_POLL_MS 1
+#define WIFI_DATA_ACTIVE_US 250
+#define WIFI_DATA_IDLE_MS 1
+#define WIFI_DATA_HOLD_MS 20
 typedef struct _WIFI_QUEUE {
     WIFI_DEVICE *Device;
     BOOLEAN Receive, Cancelled;
@@ -35,6 +38,7 @@ EVT_WDF_DEVICE_D0_ENTRY WifiEnter;
 EVT_WDF_DEVICE_D0_EXIT WifiExit;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL WifiIoctl;
 EVT_WDF_TIMER WifiTimer;
+EVT_WDF_TIMER WifiDataTimer;
 static VOID WifiRecord(WDFDEVICE Device, PCUNICODE_STRING Name, ULONG *Values, ULONG Count);
 static EVT_WDF_DEVICE_FILTER_RESOURCE_REQUIREMENTS WifiFilterResources;
 static EVT_NET_ADAPTER_SET_RECEIVE_FILTER WifiSetReceiveFilter;
@@ -46,6 +50,15 @@ EVT_PACKET_QUEUE_CANCEL WifiCancel;
 EVT_PACKET_QUEUE_START WifiQueueStart;
 EVT_PACKET_QUEUE_STOP WifiQueueStop;
 EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED WifiNotify;
+
+VOID WifiDataLockAcquire(WIFI_DEVICE *W, PKIRQL Irql) { KeAcquireSpinLock(&W->DataLock, Irql); }
+VOID WifiDataLockRelease(WIFI_DEVICE *W, KIRQL Irql) { KeReleaseSpinLock(&W->DataLock, Irql); }
+static VOID WifiKickDataTimer(WIFI_DEVICE *W) {
+    InterlockedExchange64(&W->LastDataActivity, (LONG64)CenNow());
+    if (W->DataTimer && !InterlockedCompareExchange(&W->Stopping, 0, 0) && !W->Bus.Faulted &&
+        InterlockedCompareExchange(&W->DataTimerFast, 1, 0) == 0)
+        WdfTimerStart(W->DataTimer, WDF_REL_TIMEOUT_IN_US(WIFI_DATA_ACTIVE_US));
+}
 
 VOID WifiLink(WIFI_DEVICE *W, BOOLEAN Connected) {
     NET_ADAPTER_LINK_STATE state; NETADAPTER adapter;
@@ -59,7 +72,7 @@ VOID WifiLink(WIFI_DEVICE *W, BOOLEAN Connected) {
         return;
     }
     if (Connected)
-        NET_ADAPTER_LINK_STATE_INIT(&state, 144000000ULL,
+        NET_ADAPTER_LINK_STATE_INIT(&state, W->Cx.Band ? 866700000ULL : 144400000ULL,
             MediaConnectStateConnected, MediaDuplexStateFull,
             NetAdapterPauseFunctionTypeUnsupported,
             NetAdapterAutoNegotiationFlagNone);
@@ -187,6 +200,32 @@ VOID WifiTimer(WDFTIMER Timer) {
     if ((!fault || capture) && !InterlockedCompareExchange(&w->Stopping, 0, 0))
         WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(capture ? 1000 : WIFI_POLL_MS));
 }
+/* High-resolution DISPATCH_LEVEL timer for low-latency RX/TX completion wakes
+ * without system worker-thread scheduling jitter. Runs at 250 us while traffic
+ * is active and backs off to 1 ms when idle. */
+VOID WifiDataTimer(WDFTIMER Timer) {
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    WIFI_DEVICE *w = WifiGet(device);
+    BOOLEAN txDone = FALSE, hasRx = FALSE, active;
+    UINT64 now, last;
+    if (InterlockedCompareExchange(&w->Stopping, 0, 0) || w->Bus.Faulted) return;
+    if (w->DataReady) {
+        if (WifiDataHasTxDone(w)) txDone = WifiDataTxComplete(w);
+        hasRx = WifiDataHasRx(w);
+        if (txDone) WifiWakeQueue(w, FALSE);
+        if (hasRx && !InterlockedCompareExchange(&w->RxHold, 0, 0) &&
+            InterlockedCompareExchange(&w->RxActive, 0, 0))
+            WifiWakeQueue(w, TRUE);
+    }
+    now = CenNow();
+    if (txDone || hasRx) InterlockedExchange64(&w->LastDataActivity, (LONG64)now);
+    last = (UINT64)InterlockedCompareExchange64(&w->LastDataActivity, 0, 0);
+    active = txDone || hasRx || (last && now >= last && now - last < WIFI_DATA_HOLD_MS);
+    InterlockedExchange(&w->DataTimerFast, active ? 1 : 0);
+    if (!InterlockedCompareExchange(&w->Stopping, 0, 0) && !w->Bus.Faulted)
+        WdfTimerStart(Timer, active ? WDF_REL_TIMEOUT_IN_US(WIFI_DATA_ACTIVE_US)
+                                    : WDF_REL_TIMEOUT_IN_MS(WIFI_DATA_IDLE_MS));
+}
 
 VOID WifiQueueStart(NETPACKETQUEUE Queue) {
     WIFI_QUEUE *q = WifiQueueGet(Queue); WIFI_DEVICE *w = q->Device; KIRQL irql;
@@ -313,8 +352,96 @@ VOID WifiAdvanceTx(NETPACKETQUEUE Queue) {
     NET_RING *packets = NetRingCollectionGetPacketRing(rings);
     NET_RING *fragments = NetRingCollectionGetFragmentRing(rings);
     ULONG index = packets->BeginIndex, fragmentEnd = fragments->BeginIndex;
-    BOOLEAN pushed = FALSE;
+    BOOLEAN pushed = FALSE, directPosted = FALSE;
     if (q->Cancelled) { WifiCancel(Queue); return; }
+    /* Steady-state Open fast path: post 802.11->802.3 directly into TR25 under
+     * DataLock in a single copy and ring doorbell 0x1030 immediately, avoiding
+     * the intermediate FIFO copy and passive worker-thread wakeup latency. */
+    if (index != packets->EndIndex && !InterlockedCompareExchange(&w->Stopping, 0, 0) &&
+        InterlockedCompareExchange(&w->Port, 0, 0) == CenPortOpen &&
+        w->NormalTxOpened && w->DataReady && !w->Bus.Faulted) {
+        KIRQL irql;
+        BOOLEAN txDoorbell = FALSE;
+        WifiDataLockAcquire(w, &irql);
+        if (w->Port == CenPortOpen && w->NormalTxOpened && w->DataReady &&
+            !w->Stopping && !w->Bus.Faulted && w->Bus.Window.Va && w->Bus.Context.Va) {
+            if (NT_SUCCESS(WifiDataTxCompleteLocked(w, &txDoorbell))) {
+                USHORT post25 = CenIndex(&w->Bus, 3, 25), consumed25 = CenIndex(&w->Bus, 1, 25);
+                if (post25 < WIFI_TX_SLOTS && consumed25 < WIFI_TX_SLOTS) {
+                    while (index != packets->EndIndex) {
+                        NET_PACKET *packet = NetRingGetPacketAtIndex(packets, index);
+                        ULONG fi = packet->FragmentIndex, count = packet->FragmentCount, rawLen = 0, length = 0;
+                        const UCHAR *src = q->Raw;
+                        BOOLEAN valid = !packet->Ignore && count > 0;
+                        if (valid && count == 1) {
+                            NET_FRAGMENT *f = NetRingGetFragmentAtIndex(fragments, fi);
+                            NET_FRAGMENT_VIRTUAL_ADDRESS *va = NetExtensionGetFragmentVirtualAddress(&w->TxVa, fi);
+                            if (!va || !va->VirtualAddress || f->Offset > f->Capacity ||
+                                f->ValidLength > f->Capacity - f->Offset || f->ValidLength > sizeof(q->Raw))
+                                valid = FALSE;
+                            else {
+                                src = (const UCHAR *)va->VirtualAddress + f->Offset;
+                                rawLen = (ULONG)f->ValidLength;
+                            }
+                            fi = NetRingIncrementIndex(fragments, fi);
+                        } else {
+                            while (count--) {
+                                NET_FRAGMENT *f = NetRingGetFragmentAtIndex(fragments, fi);
+                                NET_FRAGMENT_VIRTUAL_ADDRESS *va = NetExtensionGetFragmentVirtualAddress(&w->TxVa, fi);
+                                if (!va || !va->VirtualAddress || f->Offset > f->Capacity ||
+                                    f->ValidLength > f->Capacity - f->Offset || f->ValidLength > sizeof(q->Raw) - rawLen)
+                                    valid = FALSE;
+                                if (valid) {
+                                    RtlCopyMemory(q->Raw + rawLen, (PUCHAR)va->VirtualAddress + f->Offset, (SIZE_T)f->ValidLength);
+                                    rawLen += (ULONG)f->ValidLength;
+                                }
+                                fi = NetRingIncrementIndex(fragments, fi);
+                            }
+                        }
+                        if (valid && rawLen >= 24) {
+                            USHORT next = (USHORT)((post25 + 1u) % WIFI_TX_SLOTS);
+                            if (w->TxBusy[post25] || next == consumed25) {
+                                consumed25 = CenIndex(&w->Bus, 1, 25);
+                                if (consumed25 >= WIFI_TX_SLOTS) {
+                                    (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+                                    break;
+                                }
+                                if (w->TxBusy[post25] || next == consumed25) break;
+                            }
+                            {
+                                ULONG offset = WIFI_TX_DATA + (ULONG)post25 * 2048u;
+                                UCHAR *dst = w->Bus.Window.Va + offset;
+                                if (WifiDot11ToEth(src, rawLen, dst, 2048u, &length) && length >= 14) {
+                                    UCHAR *d = w->Bus.Window.Va + WIFI_TR25 + (ULONG)post25 * 32u;
+                                    RtlZeroMemory(d, 32); CenPut32(d, 3u | (length << 8));
+                                    CenPut64(d + 4, w->Bus.Window.DeviceAddress + offset);
+                                    CenPut16(d + 12, (USHORT)(post25 + 1u));
+                                    CenPut64(d + 16, (6ULL << 27) | (4ULL << 15)); CenPut64(d + 24, 2000000);
+                                    w->TxBusy[post25] = TRUE; w->TxLength[post25] = (USHORT)length;
+                                    if (!w->FirstTxTime) w->FirstTxTime = CenNow();
+                                    ++w->TxSubmitted;
+                                    if (WifiIsEapol(dst, length)) {
+                                        InterlockedIncrement(&w->Gate.EapolTxAccepted);
+                                        (void)InterlockedCompareExchange64(&w->Gate.FirstEapolTxAcceptTime, (LONG64)CenNow(), 0);
+                                    }
+                                    post25 = next; directPosted = TRUE;
+                                } else packet->Ignore = 1;
+                            }
+                        } else packet->Ignore = 1;
+                        fragmentEnd = fi; index = NetRingIncrementIndex(packets, index);
+                    }
+                    if (directPosted) { CenPublish(&w->Bus, 3, 25, post25); txDoorbell = TRUE; }
+                } else (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+            }
+            if (txDoorbell) CenDoorbell(&w->Bus, 0x1030, 1);
+            WifiDataLockRelease(w, irql);
+            packets->BeginIndex = packets->NextIndex = index;
+            fragments->BeginIndex = fragments->NextIndex = fragmentEnd;
+            if (directPosted) WifiKickDataTimer(w);
+            return;
+        }
+        WifiDataLockRelease(w, irql);
+    }
     while (index != packets->EndIndex) {
         NET_PACKET *packet = NetRingGetPacketAtIndex(packets, index);
         ULONG fi = packet->FragmentIndex, count = packet->FragmentCount, rawLen = 0, length = 0;
@@ -366,7 +493,7 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
     const NET_RING_COLLECTION *rings = NetRxQueueGetRingCollection(Queue);
     NET_RING *packets = NetRingCollectionGetPacketRing(rings);
     NET_RING *fragments = NetRingCollectionGetFragmentRing(rings);
-    ULONG pi = packets->BeginIndex, fi = fragments->BeginIndex;
+    ULONG pi = packets->BeginIndex, fi = fragments->BeginIndex, directProcessed = 0;
     if (q->Cancelled) { WifiCancel(Queue); return; }
     /* Nothing reaches Windows between association and the association result
      * indication; queued frames (message 1) wait in the FIFO. */
@@ -391,6 +518,85 @@ VOID WifiAdvanceRx(NETPACKETQUEUE Queue) {
             InterlockedIncrement((volatile LONG *)&w->RxDelivered);
         }
         CenFifoPop(&w->Rx); pi = NetRingIncrementIndex(packets, pi); fi = NetRingIncrementIndex(fragments, fi);
+    }
+    /* Steady-state Open fast path: drain CR207 directly into NetRxQueue in a
+     * single copy (bypassing the 64-slot software FIFO) and repost TR12 slots. */
+    if (pi != packets->EndIndex && fi != fragments->EndIndex &&
+        w->DataReady && !InterlockedCompareExchange(&w->Stopping, 0, 0) &&
+        !w->Bus.Faulted && InterlockedCompareExchange(&w->Port, 0, 0) == CenPortOpen) {
+        KIRQL irql;
+        WifiDataLockAcquire(w, &irql);
+        if (w->DataReady && !w->Stopping && !w->Bus.Faulted && w->Port == CenPortOpen &&
+            !w->RxHold && w->Bus.Window.Va && w->Bus.Context.Va) {
+            USHORT head = CenIndex(&w->Bus, 0, 207), tail = CenIndex(&w->Bus, 2, 207);
+            USHORT post = CenIndex(&w->Bus, 3, 12), consumed = CenIndex(&w->Bus, 1, 12);
+            if (head < WIFI_RX_SLOTS && tail < WIFI_RX_SLOTS && post < WIFI_RX_SLOTS && consumed < WIFI_RX_SLOTS) {
+                ULONG budget = WIFI_RX_SLOTS - 1u;
+                while (pi != packets->EndIndex && fi != fragments->EndIndex && tail != head && budget--) {
+                    UCHAR *d = w->Bus.Window.Va + WIFI_CR207 + (ULONG)tail * 32u;
+                    USHORT cookie = CenGet16(d + 4), length = CenGet16(d + 6);
+                    USHORT next = (USHORT)((post + 1u) % WIFI_RX_SLOTS);
+                    ULONG footer = CenGet32(d + 12), padding = (footer >> 12) & 15u;
+                    UCHAR *packet;
+                    if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= WIFI_RX_SLOTS ||
+                        length > 4096 || CenGet32(d + 8)) {
+                        InterlockedIncrement((volatile LONG *)&w->RxDropped); ++w->RxBad; break;
+                    }
+                    if (next == consumed) {
+                        consumed = CenIndex(&w->Bus, 1, 12);
+                        if (consumed >= WIFI_RX_SLOTS) {
+                            (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+                            break;
+                        }
+                        if (next == consumed) break;
+                    }
+                    if (!w->RxCompletions++) w->FirstRxTime = CenNow();
+                    w->LastRxTime = CenNow();
+                    packet = w->Bus.Window.Va + WIFI_RX_DATA + (ULONG)(cookie - 1u) * 4096u;
+                    if (length >= padding + 14u) {
+                        ULONG size = length - padding;
+                        BOOLEAN eapol = WifiIsEapol(packet + padding, size);
+                        if (footer & (1u << 24)) {
+                            if (eapol) ++w->Gate.EapolRxFooter; else ++w->Gate.OtherRxFooter;
+                            InterlockedIncrement((volatile LONG *)&w->RxDropped);
+                        } else {
+                            NET_PACKET *p = NetRingGetPacketAtIndex(packets, pi);
+                            NET_FRAGMENT *f = NetRingGetFragmentAtIndex(fragments, fi);
+                            NET_FRAGMENT_VIRTUAL_ADDRESS *va = NetExtensionGetFragmentVirtualAddress(&w->RxVa, fi);
+                            ULONG outLen = 0;
+                            USHORT seq = (USHORT)InterlockedIncrement(&w->RxSeq);
+                            RtlZeroMemory(p, sizeof(*p));
+                            p->FragmentIndex = fi; p->FragmentCount = 1;
+                            if (!va || !va->VirtualAddress ||
+                                !WifiEthToDot11(packet + padding, size, w->JoinBssid, seq,
+                                                (PUCHAR)va->VirtualAddress, (ULONG)f->Capacity, &outLen)) {
+                                p->Ignore = 1; f->ValidLength = 0;
+                                InterlockedIncrement((volatile LONG *)&w->RxDropped);
+                            } else {
+                                f->Offset = 0; f->ValidLength = outLen;
+                                p->Layout.Layer2Type = NetPacketLayer2TypeIeee80211;
+                                p->Layout.Layer2HeaderLength = 24;
+                                InterlockedIncrement((volatile LONG *)&w->RxDelivered);
+                                if (eapol) {
+                                    if (!w->Gate.EapolRx++) w->Gate.FirstEapolRxTime = CenNow();
+                                    w->Gate.EapolRxLength = size;
+                                }
+                            }
+                            pi = NetRingIncrementIndex(packets, pi);
+                            fi = NetRingIncrementIndex(fragments, fi);
+                        }
+                    } else InterlockedIncrement((volatile LONG *)&w->RxDropped);
+                    WifiDataPostRxSlot(w, post, cookie);
+                    post = next; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++directProcessed;
+                }
+                if (directProcessed) {
+                    CenPublish(&w->Bus, 2, 207, tail); CenPublish(&w->Bus, 3, 12, post);
+                    CenDoorbell(&w->Bus, 0x1050, 1);
+                }
+            } else (VOID)CenFault(&w->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+        }
+        WifiDataLockRelease(w, irql);
+        if (directProcessed) WifiKickDataTimer(w);
     }
     /* Bounce buffers are already complete; both indices move together. The
      * OS receives ownership through BeginIndex, not merely NextIndex. */
@@ -613,7 +819,9 @@ NTSTATUS WifiAdapterConfigure(WIFI_DEVICE *W, NETADAPTER Adapter) {
     NetAdapterSetPermanentLinkLayerAddress(Adapter, &address);
     NetAdapterSetCurrentLinkLayerAddress(Adapter, &address);
     NET_ADAPTER_TX_CAPABILITIES_INIT(&tx, 1);
+    tx.FragmentRingNumberOfElementsHint = 512;
     NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rx, CEN_MAX_PACKET, 1);
+    rx.FragmentRingNumberOfElementsHint = 512;
     NetAdapterSetDataPathCapabilities(Adapter, &tx, &rx);
     /* Without receive-filter capabilities NetAdapterCx fails every
      * OID_GEN_CURRENT_PACKET_FILTER, so TCP/IP keeps a zero filter and sees no
@@ -794,7 +1002,10 @@ NTSTATUS WifiEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
             }
             WdfRegistryClose(key);
         }
-        InterlockedExchange(&w->Stopping, 0); WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
+        InterlockedExchange(&w->Stopping, 0);
+        InterlockedExchange(&w->DataTimerFast, 0);
+        WdfTimerStart(w->Timer, WDF_REL_TIMEOUT_IN_MS(WIFI_POLL_MS));
+        if (w->DataTimer) WdfTimerStart(w->DataTimer, WDF_REL_TIMEOUT_IN_MS(WIFI_DATA_IDLE_MS));
     }
     return status;
 }
@@ -803,6 +1014,7 @@ NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG port[WIFI_PORT_RECORD], portCount = 0;
     UNREFERENCED_PARAMETER(Target);
     InterlockedExchange(&w->Stopping, 1); WifiStopMark(w, 0x11);
+    if (w->DataTimer) WdfTimerStop(w->DataTimer, TRUE);
     WdfTimerStop(w->Timer, TRUE); WifiStopMark(w, 0x12);
     /* Let a queued WiFiCx pass finish before the session stops underneath it;
      * the worker takes Bus.Lock itself, so this runs without it held. */
@@ -820,6 +1032,7 @@ NTSTATUS WifiRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     WIFI_DEVICE *w = WifiGet(Device); NTSTATUS status; ULONG port[WIFI_PORT_RECORD], portCount = 0;
     UNREFERENCED_PARAMETER(Resources);
     InterlockedExchange(&w->Stopping, 1); WifiStopMark(w, 0x21);
+    if (w->DataTimer) WdfTimerStop(w->DataTimer, TRUE);
     WdfTimerStop(w->Timer, TRUE);
     WifiCxStop(w); WifiStopMark(w, 0x22);
     /* No NetAdapterStop: WiFiCx has already halted (and may have deleted) its
@@ -861,7 +1074,8 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     *Step = 4; status = WdfDeviceCreate(&Init, &attributes, &device); if (!NT_SUCCESS(status)) return status;
     *Created = device;
     w = WifiGet(device); w->Bus.Device = device; w->Stopping = 1;
-    KeInitializeSpinLock(&w->QueueLock); CenFifoInitialize(&w->Tx); CenFifoInitialize(&w->Rx);
+    KeInitializeSpinLock(&w->QueueLock); KeInitializeSpinLock(&w->DataLock);
+    CenFifoInitialize(&w->Tx); CenFifoInitialize(&w->Rx);
     *Step = 5; status = CenReadAddress(device, &addressName, w->Address); if (!NT_SUCCESS(status)) return status;
     *Step = 6; if (w->Address[0] & 1) return STATUS_INVALID_PARAMETER;
     *Step = 7; status = CenReadBinary(device, &countryName, w->Country, 2); if (!NT_SUCCESS(status)) return status;
@@ -883,7 +1097,14 @@ static NTSTATUS WifiAddSteps(WDFDRIVER Driver, PWDFDEVICE_INIT Init, ULONG *Step
     timer.UseHighResolutionTimer = TRUE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes); attributes.ParentObject = device;
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
-    *Step = 12; return WdfTimerCreate(&timer, &attributes, &w->Timer);
+    *Step = 12; status = WdfTimerCreate(&timer, &attributes, &w->Timer);
+    if (!NT_SUCCESS(status)) return status;
+    /* High-resolution DISPATCH_LEVEL timer for sub-ms RX/TX completion wakes. */
+    WDF_TIMER_CONFIG_INIT(&timer, WifiDataTimer); timer.AutomaticSerialization = FALSE;
+    timer.UseHighResolutionTimer = TRUE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes); attributes.ParentObject = device;
+    attributes.ExecutionLevel = WdfExecutionLevelDispatch;
+    *Step = 13; return WdfTimerCreate(&timer, &attributes, &w->DataTimer);
 }
 /* Start diagnostics (N1-11 Code31 / 0xC000000D): AppleCentauriWifiAddV1 =
  * {magic CWA1, failed step (WifiAddSteps), NTSTATUS}. Before WdfDeviceCreate

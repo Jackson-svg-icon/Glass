@@ -4,18 +4,16 @@
 
 /* These locations are inside the function-owned 16-MiB DMA window. The
  * interval [8 MiB,13 MiB) belongs exclusively to firmware scratch memory. */
-#define WIFI_TX_DATA 0xd00000u
-#define WIFI_EAPOL_DATA 0xd40000u /* TR24 (eapol) frames, one 2048-byte buffer per slot */
-#define WIFI_RX_DATA 0xe00000u
-#define WIFI_TR24 0x500000u /* TR24 descriptors, opened by WifiDataStart */
-#define WIFI_TR25 0x540000u
 static const USHORT ControlSlots[5] = {0, 64, 192, 96, 192};
 static const ULONG ControlBuffers[5] = {0, 0x600000, 0x640000, 0x6c0000, 0x700000};
 C_ASSERT(WIFI_TX_DATA >= 0x800000 + 0x500000);
-C_ASSERT(WIFI_TX_DATA + 128 * 2048 <= WIFI_EAPOL_DATA);
-C_ASSERT(WIFI_EAPOL_DATA + 128 * 2048 <= WIFI_RX_DATA);
-C_ASSERT(WIFI_RX_DATA + 127 * 4096 <= 0x1000000);
-C_ASSERT(WIFI_TR24 + 128 * 32 <= 0x520000 && WIFI_TR25 + 128 * 32 <= 0x600000);
+C_ASSERT(WIFI_TX_DATA + WIFI_TX_SLOTS * 2048u <= WIFI_EAPOL_DATA);
+C_ASSERT(WIFI_EAPOL_DATA + WIFI_EAPOL_SLOTS * 2048u <= WIFI_RX_DATA);
+C_ASSERT(WIFI_RX_DATA + (WIFI_RX_SLOTS - 1u) * 4096u <= 0x1000000u);
+C_ASSERT(WIFI_CR207 + WIFI_RX_SLOTS * 32u <= 0x400000u);
+C_ASSERT(WIFI_TR24 + WIFI_EAPOL_SLOTS * 32u <= WIFI_TR12);
+C_ASSERT(WIFI_TR12 + WIFI_RX_SLOTS * 16u <= WIFI_TR25);
+C_ASSERT(WIFI_TR25 + WIFI_TX_SLOTS * 32u <= 0x600000u);
 
 static ULONG ControlTr(ULONG Ring) { return 0x400000 + (Ring - 1) * 0x20000; }
 static VOID WifiPostControl(WIFI_DEVICE *W, USHORT Ring, USHORT Slot) {
@@ -71,10 +69,10 @@ static NTSTATUS WifiDataRing(WIFI_DEVICE *W, BOOLEAN Transfer, USHORT Id,
      * Normal TR25 uses this neutral configuration, not the broadcast probe. */
     return CenMessage(&W->Bus, m, (USHORT)((Transfer ? 0x34 : 0x2c) + 10));
 }
-static VOID WifiPostData(WIFI_DEVICE *W, USHORT Slot, USHORT Cookie) {
-    UCHAR *d = W->Bus.Window.Va + 0x520000 + Slot * 16;
+VOID WifiDataPostRxSlot(WIFI_DEVICE *W, USHORT Slot, USHORT Cookie) {
+    UCHAR *d = W->Bus.Window.Va + WIFI_TR12 + Slot * 16;
     RtlZeroMemory(d, 16); CenPut32(d, 1u | (4096u << 8));
-    CenPut64(d + 4, W->Bus.Window.DeviceAddress + WIFI_RX_DATA + (Cookie - 1) * 4096);
+    CenPut64(d + 4, W->Bus.Window.DeviceAddress + WIFI_RX_DATA + (ULONG)(Cookie - 1u) * 4096u);
     CenPut16(d + 12, Cookie);
 }
 /* Settle newly opened ring while servicing pollers to avoid starvation. */
@@ -89,17 +87,17 @@ static NTSTATUS WifiRingSettle(WIFI_DEVICE *W) {
 }
 static NTSTATUS WifiDataStart(WIFI_DEVICE *W) {
     USHORT i; NTSTATUS s;
-    W->StartStep = 41; s = WifiDataRing(W, FALSE, 76, 192, 0x200000, 2048, 0xffff, 18, 3);
+    W->StartStep = 41; s = WifiDataRing(W, FALSE, 76, 192, WIFI_CR192, 2048, 0xffff, 18, 3);
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
-    if (NT_SUCCESS(s)) { W->StartStep = 42; s = WifiDataRing(W, TRUE, 24, 24, WIFI_TR24, 128, 76, 18, 3); }
+    if (NT_SUCCESS(s)) { W->StartStep = 42; s = WifiDataRing(W, TRUE, 24, 24, WIFI_TR24, WIFI_EAPOL_SLOTS, 76, 18, 3); }
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
-    if (NT_SUCCESS(s)) { W->StartStep = 43; s = WifiDataRing(W, FALSE, 15, 207, 0x240000, 128, 12, 11, 8); }
+    if (NT_SUCCESS(s)) { W->StartStep = 43; s = WifiDataRing(W, FALSE, 15, 207, WIFI_CR207, WIFI_RX_SLOTS, 12, 11, 8); }
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
-    if (NT_SUCCESS(s)) { W->StartStep = 44; s = WifiDataRing(W, TRUE, 12, 12, 0x520000, 128, 12, 11, 8); }
+    if (NT_SUCCESS(s)) { W->StartStep = 44; s = WifiDataRing(W, TRUE, 12, 12, WIFI_TR12, WIFI_RX_SLOTS, 12, 11, 8); }
     if (NT_SUCCESS(s)) s = WifiRingSettle(W);
     if (!NT_SUCCESS(s)) return s;
-    for (i = 0; i < 127; ++i) WifiPostData(W, i, (USHORT)(i + 1));
-    CenPublish(&W->Bus, 3, 12, 127); CenDoorbell(&W->Bus, 0x1050, 1);
+    for (i = 0; i < WIFI_RX_SLOTS - 1u; ++i) WifiDataPostRxSlot(W, i, (USHORT)(i + 1u));
+    CenPublish(&W->Bus, 3, 12, (USHORT)(WIFI_RX_SLOTS - 1u)); CenDoorbell(&W->Bus, 0x1050, 1);
     CenDelay(100);
     /* One read-only AciGetPrivacyConfig, so the first hardware boot reports
      * whether this firmware answers 0x31 or 0x70031. It changes no state. A
@@ -312,101 +310,145 @@ static NTSTATUS WifiCommand(WIFI_DEVICE *W, ULONG Id, const VOID *Payload, USHOR
     return WifiCommandWait(W, Id, Payload, Size, FALSE);
 }
 
+BOOLEAN WifiDataHasRx(WIFI_DEVICE *W) {
+    return W->DataReady && !W->Bus.Faulted && W->Bus.Context.Va &&
+        CenRawIndex(&W->Bus, 0, 207) != CenRawIndex(&W->Bus, 2, 207);
+}
+BOOLEAN WifiDataHasTxDone(WIFI_DEVICE *W) {
+    return (W->NormalTxOpened || W->EapolTxOutstanding) && !W->Bus.Faulted && W->Bus.Context.Va &&
+        CenRawIndex(&W->Bus, 0, 192) != CenRawIndex(&W->Bus, 2, 192);
+}
+/* Must be called with W->DataLock held (DISPATCH_LEVEL-safe). */
+NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell) {
+    USHORT head, tail;
+    ULONG budget;
+    BOOLEAN completed = FALSE;
+    if (!W->NormalTxOpened && !W->EapolTxOutstanding) return STATUS_SUCCESS;
+    head = CenIndex(&W->Bus, 0, 192); tail = CenIndex(&W->Bus, 2, 192);
+    if (head >= 2048 || tail >= 2048) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+    budget = 512;
+    while (tail != head && budget--) {
+        UCHAR *d = W->Bus.Window.Va + WIFI_CR192 + tail * 32;
+        USHORT ring = (USHORT)(CenGet32(d) >> 16);
+        if (ring == 25 || ring == 24) {
+            BOOLEAN eapol = ring == 24;
+            BOOLEAN *busy = eapol ? W->EapolTxBusy : W->TxBusy;
+            ULONG slots = eapol ? WIFI_EAPOL_SLOTS : WIFI_TX_SLOTS;
+            USHORT cookie = CenGet16(d + 4), count = CenGet16(d + 9);
+            ULONG first, i;
+            if (!cookie || cookie > slots || !count || count >= slots || !(d[1] & 1)) {
+                if (eapol) ++W->Gate.EapolTxBad; else ++W->TxFailed;
+                break;
+            }
+            first = (cookie + slots - count) % slots;
+            for (i = 0; i < count; ++i) if (!busy[(first + i) % slots]) break;
+            if (i != count) { if (eapol) ++W->Gate.EapolTxBad; else ++W->TxFailed; break; } /* Linux data_tx_bad */
+            if (eapol) {
+                if (!W->Gate.FirstEapolTxDoneTime) W->Gate.FirstEapolTxDoneTime = CenNow();
+                W->Gate.EapolTxStatus = d[12];
+                for (i = 0; i < count; ++i) {
+                    busy[(first + i) % slots] = FALSE; --W->EapolTxOutstanding; ++W->Gate.EapolTxCompleted;
+                    if (d[12] != 0 && d[12] != 0x83) ++W->Gate.EapolTxFailed;
+                }
+            } else {
+                if (!W->FirstTxDoneTime) { W->FirstTxDoneTime = CenNow(); W->FirstTxStatus = d[12]; }
+                for (i = 0; i < count; ++i) {
+                    busy[(first + i) % slots] = FALSE; ++W->TxCompleted;
+                    if (d[12] != 0 && d[12] != 0x83) ++W->TxFailed;
+                }
+            }
+        } /* Linux advances past completions for other rings. */
+        tail = (USHORT)((tail + 1) % 2048); completed = TRUE;
+    }
+    if (completed) { CenPublish(&W->Bus, 2, 192, tail); *Doorbell = TRUE; }
+    return STATUS_SUCCESS;
+}
+BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W) {
+    KIRQL irql;
+    BOOLEAN doorbell = FALSE;
+    if (!W->DataReady || W->Bus.Faulted) return FALSE;
+    WifiDataLockAcquire(W, &irql);
+    if (W->DataReady && !W->Bus.Faulted) {
+        (VOID)WifiDataTxCompleteLocked(W, &doorbell);
+        if (doorbell) CenDoorbell(&W->Bus, 0x1030, 1);
+    }
+    WifiDataLockRelease(W, irql);
+    return doorbell;
+}
 static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
     USHORT head, tail, post, post25; ULONG budget, processed = 0;
     BOOLEAN txDoorbell = FALSE, txPosted = FALSE, eapolPosted = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
+    KIRQL irql;
     if (!W->DataReady) return STATUS_SUCCESS;
-    head = CenIndex(&W->Bus, 0, 207); tail = CenIndex(&W->Bus, 2, 207); post = CenIndex(&W->Bus, 3, 12);
-    if (head >= 128 || tail >= 128 || post >= 128) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
-    budget = 127;
-    while (tail != head && budget--) {
-        UCHAR *d = W->Bus.Window.Va + 0x240000 + tail * 32;
-        USHORT cookie = CenGet16(d + 4), length = CenGet16(d + 6), next = (USHORT)((post + 1) % 128);
-        ULONG footer = CenGet32(d + 12), padding = (footer >> 12) & 15;
-        UCHAR *packet;
-        if ((CenGet32(d) >> 16) != 12 || !cookie || cookie > 127 || length > 4096 || CenGet32(d + 8)) {
-            InterlockedIncrement((volatile LONG *)&W->RxDropped); ++W->RxBad; break; /* Linux data_rx_bad */
+    WifiDataLockAcquire(W, &irql);
+    if (!W->DataReady || W->Bus.Faulted) {
+        status = W->Bus.Faulted ? W->Bus.LastError : STATUS_SUCCESS;
+        goto out;
+    }
+    /* When the controlled port is Open with RxActive and RxHold clear,
+     * WifiAdvanceRx drains CR207 directly into NetRxQueue (single copy, no
+     * 64-slot FIFO bottleneck). Otherwise (pre-key EAPOL, RxHold, closed port,
+     * or stopped RX queue), drain CR207 here into W->Rx / gate counters. */
+    if (W->Port != CenPortOpen || W->RxHold || !W->RxActive) {
+        head = CenIndex(&W->Bus, 0, 207); tail = CenIndex(&W->Bus, 2, 207); post = CenIndex(&W->Bus, 3, 12);
+        if (head >= WIFI_RX_SLOTS || tail >= WIFI_RX_SLOTS || post >= WIFI_RX_SLOTS) {
+            status = CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+            goto out;
         }
-        if (next == CenIndex(&W->Bus, 1, 12)) break;
-        if (!W->RxCompletions++) W->FirstRxTime = CenNow();
-        W->LastRxTime = CenNow();
-        packet = W->Bus.Window.Va + WIFI_RX_DATA + (cookie - 1) * 4096;
-        if (length >= padding + 14) {
-            ULONG size = length - padding; LONG port = W->Port;
-            BOOLEAN eapol = WifiIsEapol(packet + padding, size), queued = FALSE;
-            /* Footer bit 24 frames are still dropped, now with a reason. */
-            if (footer & (1u << 24)) { if (eapol) ++W->Gate.EapolRxFooter; else ++W->Gate.OtherRxFooter; }
-            else if (port == CenPortClosed) { if (eapol) ++W->Gate.EapolRxClosed; }
-            else if (port == CenPortEapolOnly && !eapol) ++W->Gate.GateRxDropped;
-            else if (CenFifoPush(&W->Rx, packet + padding, size)) { /* Queued for NetAdapterCx. */
-                queued = TRUE;
-                if (eapol) {
-                    if (!W->Gate.EapolRx++) W->Gate.FirstEapolRxTime = CenNow();
-                    W->Gate.EapolRxLength = size;
-                }
-            } else if (eapol) ++W->Gate.EapolRxFull;
-            if (!queued) InterlockedIncrement((volatile LONG *)&W->RxDropped);
-        } else InterlockedIncrement((volatile LONG *)&W->RxDropped);
-        WifiPostData(W, post, cookie); post = next; tail = (USHORT)((tail + 1) % 128); ++processed;
-    }
-    /* Linux drain_data_rx writes the indices and rings 0x1050 only when it
-     * consumed completions; never on idle polls. */
-    if (processed) {
-        CenPublish(&W->Bus, 2, 207, tail); CenPublish(&W->Bus, 3, 12, post);
-        CenDoorbell(&W->Bus, 0x1050, 1);
-    }
-    /* CR192 carries completions for TR24 (eapol) and TR25 (data-tx). Linux
-     * drain_data_tx ignores it until TR25 exists (data_probe_done bit 5); it is
-     * also drained while EAPOL frames are outstanding on TR24. */
-    if (W->NormalTxOpened || W->EapolTxOutstanding) {
-        head = CenIndex(&W->Bus, 0, 192); tail = CenIndex(&W->Bus, 2, 192);
-        if (head >= 2048 || tail >= 2048) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
-        budget = 256;
+        budget = WIFI_RX_SLOTS - 1u;
         while (tail != head && budget--) {
-            UCHAR *d = W->Bus.Window.Va + 0x200000 + tail * 32;
-            USHORT ring = (USHORT)(CenGet32(d) >> 16);
-            if (ring == 25 || ring == 24) {
-                BOOLEAN eapol = ring == 24, *busy = eapol ? W->EapolTxBusy : W->TxBusy;
-                USHORT cookie = CenGet16(d + 4), count = CenGet16(d + 9);
-                ULONG first, i;
-                if (!cookie || cookie > 128 || !count || count >= 128 || !(d[1] & 1)) {
-                    if (eapol) ++W->Gate.EapolTxBad; else ++W->TxFailed;
-                    break;
-                }
-                first = (cookie + 128u - count) % 128;
-                for (i = 0; i < count; ++i) if (!busy[(first + i) % 128]) break;
-                if (i != count) { if (eapol) ++W->Gate.EapolTxBad; else ++W->TxFailed; break; } /* Linux data_tx_bad */
-                if (eapol) {
-                    if (!W->Gate.FirstEapolTxDoneTime) W->Gate.FirstEapolTxDoneTime = CenNow();
-                    W->Gate.EapolTxStatus = d[12];
-                    for (i = 0; i < count; ++i) {
-                        busy[(first + i) % 128] = FALSE; --W->EapolTxOutstanding; ++W->Gate.EapolTxCompleted;
-                        if (d[12] != 0 && d[12] != 0x83) ++W->Gate.EapolTxFailed;
+            UCHAR *d = W->Bus.Window.Va + WIFI_CR207 + tail * 32;
+            USHORT cookie = CenGet16(d + 4), length = CenGet16(d + 6);
+            USHORT next = (USHORT)((post + 1u) % WIFI_RX_SLOTS);
+            ULONG footer = CenGet32(d + 12), padding = (footer >> 12) & 15;
+            UCHAR *packet;
+            if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= WIFI_RX_SLOTS || length > 4096 || CenGet32(d + 8)) {
+                InterlockedIncrement((volatile LONG *)&W->RxDropped); ++W->RxBad; break; /* Linux data_rx_bad */
+            }
+            if (next == CenIndex(&W->Bus, 1, 12)) break;
+            if (!W->RxCompletions++) W->FirstRxTime = CenNow();
+            W->LastRxTime = CenNow();
+            packet = W->Bus.Window.Va + WIFI_RX_DATA + (ULONG)(cookie - 1u) * 4096u;
+            if (length >= padding + 14) {
+                ULONG size = length - padding; LONG port = W->Port;
+                BOOLEAN eapol = WifiIsEapol(packet + padding, size), queued = FALSE;
+                /* Footer bit 24 frames are still dropped, now with a reason. */
+                if (footer & (1u << 24)) { if (eapol) ++W->Gate.EapolRxFooter; else ++W->Gate.OtherRxFooter; }
+                else if (port == CenPortClosed) { if (eapol) ++W->Gate.EapolRxClosed; }
+                else if (port == CenPortEapolOnly && !eapol) ++W->Gate.GateRxDropped;
+                else if (CenFifoPush(&W->Rx, packet + padding, size)) { /* Queued for NetAdapterCx. */
+                    queued = TRUE;
+                    if (eapol) {
+                        if (!W->Gate.EapolRx++) W->Gate.FirstEapolRxTime = CenNow();
+                        W->Gate.EapolRxLength = size;
                     }
-                } else {
-                    if (!W->FirstTxDoneTime) { W->FirstTxDoneTime = CenNow(); W->FirstTxStatus = d[12]; }
-                    for (i = 0; i < count; ++i) {
-                        busy[(first + i) % 128] = FALSE; ++W->TxCompleted;
-                        if (d[12] != 0 && d[12] != 0x83) ++W->TxFailed;
-                    }
-                }
-            } /* Linux advances past completions for other rings. */
-            tail = (USHORT)((tail + 1) % 2048); txDoorbell = TRUE;
+                } else if (eapol) ++W->Gate.EapolRxFull;
+                if (!queued) InterlockedIncrement((volatile LONG *)&W->RxDropped);
+            } else InterlockedIncrement((volatile LONG *)&W->RxDropped);
+            WifiDataPostRxSlot(W, post, cookie); post = next; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++processed;
         }
-        if (txDoorbell) CenPublish(&W->Bus, 2, 192, tail);
+        /* Linux drain_data_rx writes the indices and rings 0x1050 only when it
+         * consumed completions; never on idle polls. */
+        if (processed) {
+            CenPublish(&W->Bus, 2, 207, tail); CenPublish(&W->Bus, 3, 12, post);
+            CenDoorbell(&W->Bus, 0x1050, 1);
+        }
     }
+    status = WifiDataTxCompleteLocked(W, &txDoorbell);
+    if (!NT_SUCCESS(status)) goto out;
     if (W->Port == CenPortClosed || W->Stopping || !W->TxActive) {
         if (txDoorbell) CenDoorbell(&W->Bus, 0x1030, 1);
-        return STATUS_SUCCESS;
+        goto out;
     }
-    /* The transmit FIFO is consumed in order. Pre-key EAPOL (4-way handshake
-     * M2/M4 while EapolOnly) goes to TR24 (plaintext), which WifiDataStart
-     * opened, so it never waits for TR25. Once the port is Open (PTK installed
-     * and TR25 open), both data frames and post-key EAPOL (GTK rekey M2) go to
-     * TR25 so firmware applies hardware CCMP encryption. */
+    /* The transmit FIFO carries pre-key EAPOL (M2/M4 -> TR24) and any fallback
+     * frames. Steady-state Open data posts directly to TR25 in WifiAdvanceTx. */
     post = CenIndex(&W->Bus, 3, 24); post25 = W->NormalTxOpened ? CenIndex(&W->Bus, 3, 25) : 0;
-    if (post >= 128 || post25 >= 128) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
-    budget = 127;
+    if (post >= WIFI_EAPOL_SLOTS || post25 >= WIFI_TX_SLOTS) {
+        status = CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+        goto out;
+    }
+    budget = WIFI_TX_SLOTS - 1u;
     while (budget--) {
         BOOLEAN eapol;
         if (!CenFifoPeek(&W->Tx, &W->Scratch)) break;
@@ -415,31 +457,27 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
         }
         eapol = WifiIsEapol(W->Scratch.Bytes, W->Scratch.Length);
         if (eapol && !(W->Port == CenPortOpen && W->NormalTxOpened)) {
-            USHORT next = (USHORT)((post + 1) % 128), consumed = CenIndex(&W->Bus, 1, 24);
-            ULONG offset = WIFI_EAPOL_DATA + post * 2048;
-            UCHAR *d = W->Bus.Window.Va + WIFI_TR24 + post * 32;
-            if (consumed >= 128) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+            USHORT next = (USHORT)((post + 1u) % WIFI_EAPOL_SLOTS), consumed = CenIndex(&W->Bus, 1, 24);
+            ULONG offset = WIFI_EAPOL_DATA + (ULONG)post * 2048u;
+            UCHAR *d = W->Bus.Window.Va + WIFI_TR24 + (ULONG)post * 32u;
+            if (consumed >= WIFI_EAPOL_SLOTS) { status = CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR); goto out; }
             if (W->EapolTxBusy[post] || next == consumed) break;
             RtlCopyMemory(W->Bus.Window.Va + offset, W->Scratch.Bytes, W->Scratch.Length);
-            /* ASSUMPTION, tested by the first hardware run: the eapol ring takes
-             * the same descriptor and 16-byte footer as TR25 (PROTOCOL.md 6.2
-             * lists the same doorbell class and footer sizes for 24 and 25). */
             RtlZeroMemory(d, 32); CenPut32(d, 3u | (W->Scratch.Length << 8));
-            CenPut64(d + 4, W->Bus.Window.DeviceAddress + offset); CenPut16(d + 12, (USHORT)(post + 1));
+            CenPut64(d + 4, W->Bus.Window.DeviceAddress + offset); CenPut16(d + 12, (USHORT)(post + 1u));
             CenPut64(d + 16, (6ULL << 27) | (4ULL << 15)); CenPut64(d + 24, 2000000);
             W->EapolTxBusy[post] = TRUE; W->EapolTxLength[post] = (USHORT)W->Scratch.Length;
             ++W->EapolTxOutstanding; ++W->Gate.EapolTxPosted; W->Gate.EapolTxLength = W->Scratch.Length;
             CenFifoPop(&W->Tx); post = next; eapolPosted = TRUE;
         } else if (W->Port == CenPortOpen && W->NormalTxOpened) {
-            USHORT next = (USHORT)((post25 + 1) % 128), consumed = CenIndex(&W->Bus, 1, 25);
-            ULONG offset = WIFI_TX_DATA + post25 * 2048;
-            UCHAR *d = W->Bus.Window.Va + WIFI_TR25 + post25 * 32;
-            if (consumed >= 128) return CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
+            USHORT next = (USHORT)((post25 + 1u) % WIFI_TX_SLOTS), consumed = CenIndex(&W->Bus, 1, 25);
+            ULONG offset = WIFI_TX_DATA + (ULONG)post25 * 2048u;
+            UCHAR *d = W->Bus.Window.Va + WIFI_TR25 + (ULONG)post25 * 32u;
+            if (consumed >= WIFI_TX_SLOTS) { status = CenFault(&W->Bus, STATUS_DEVICE_PROTOCOL_ERROR); goto out; }
             if (W->TxBusy[post25] || next == consumed) break;
             RtlCopyMemory(W->Bus.Window.Va + offset, W->Scratch.Bytes, W->Scratch.Length);
             RtlZeroMemory(d, 32); CenPut32(d, 3u | (W->Scratch.Length << 8));
-            CenPut64(d + 4, W->Bus.Window.DeviceAddress + offset); CenPut16(d + 12, (USHORT)(post25 + 1));
-            /* Linux DHCP crossover: native prepare value 4 is indispensable. */
+            CenPut64(d + 4, W->Bus.Window.DeviceAddress + offset); CenPut16(d + 12, (USHORT)(post25 + 1u));
             CenPut64(d + 16, (6ULL << 27) | (4ULL << 15)); CenPut64(d + 24, 2000000);
             W->TxBusy[post25] = TRUE; W->TxLength[post25] = (USHORT)W->Scratch.Length;
             if (!W->FirstTxTime) W->FirstTxTime = CenNow();
@@ -455,7 +493,9 @@ static NTSTATUS WifiDataDrain(WIFI_DEVICE *W) {
     /* One TX doorbell per pass, only when TX was posted or completed (Linux);
      * TR24 and TR25 share the ringdb-data-tx doorbell. */
     if (txDoorbell) CenDoorbell(&W->Bus, 0x1030, 1);
-    return STATUS_SUCCESS;
+out:
+    WifiDataLockRelease(W, irql);
+    return status;
 }
 NTSTATUS WifiPoll(WIFI_DEVICE *W) {
     NTSTATUS status;
@@ -672,8 +712,8 @@ C_ASSERT(CEN_WIFI_RSN_MAX >= 20); /* WifiConnect's 20-byte RSN body fits W->Join
  * abort also withdraws the join with WifiDisconnect; the 15 s deadline
  * withdraws it the same way and returns STATUS_IO_TIMEOUT. */
 NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
-    UCHAR payload[1024] = {0}, rsn[20] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
-    UCHAR ssid[35], timeouts[20], mld[12], zero = 0, pmf;
+    UCHAR payload[1024] = {0}, rsn[18] = {1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2};
+    UCHAR ssid[35], timeouts[20], mld[12], zero = 0, pmf = 0;
     static const ULONG durations[] = {260, 6000, 2000, 15000, 300};
     CEN_WIFI_BSS *bss = NULL;
     USHORT used = 130, slot; ULONG i; UINT64 deadline; NTSTATUS status;
@@ -705,7 +745,15 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     for (i = 0; i < RTL_NUMBER_OF(durations); ++i) CenPut32(timeouts + i * 4, durations[i]);
     ssid[0] = 1; ssid[1] = 4; ssid[2] = R->SsidLength;
     RtlCopyMemory(ssid + 3, R->Ssid, R->SsidLength);
-    CenPut16(rsn + 18, bss->RsnCapabilities); pmf = (UCHAR)!!(bss->RsnCapabilities & 0x80);
+    /* Keyless join runs with MFP disabled (MFPCapable = 0; AciSetMasterKey
+     * op=5 installs PTK with isMfp = 0 so UMAC sends unprotected Category 3
+     * Block Ack Action frames). If TLV 48 includes the optional 2-byte RSN
+     * Capabilities field, N1 firmware unconditionally copies the AP beacon's
+     * MFPC bit into it before association, forcing PMF on and causing the AP
+     * to discard all unprotected ADDBA frames. Omitting the optional RSN
+     * Capabilities field (valid 18-byte RSNE per IEEE 802.11) keeps MFPC=0 on
+     * both sides and matches the RSN IE echoed by Windows in EAPOL M2. */
+    pmf = 0;
     RtlFillMemory(mld, sizeof(mld), 0xff); mld[0] = 1; mld[1] = 0; mld[2] = 1; mld[11] = 3;
     if (!WifiTlv(payload, &used, 304, &zero, 1) ||
         !WifiTlv(payload, &used, 0xf913, timeouts, sizeof(timeouts)) ||
@@ -760,6 +808,13 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
         W->Join.CountryStatus = W->CountryStatus2 = WifiCommand(W, 9, W->Country, sizeof(W->Country));
         if (W->Bus.Faulted) status = W->CountryStatus2;
         else if (W->Port == CenPortClosed) status = STATUS_NETWORK_UNREACHABLE; /* lost while it ran */
+        else {
+            /* Re-assert power-save off after association so firmware does not
+             * revert to beacon-interval (102.4 ms) doze on the active link. */
+            W->PowerStatus = WifiCommand(W, 7, &PowerSaveOff, 1);
+            if (W->Bus.Faulted) status = W->PowerStatus;
+            else if (W->Port == CenPortClosed) status = STATUS_NETWORK_UNREACHABLE;
+        }
     }
     if (!NT_SUCCESS(status)) {
         if (W->Connected) WifiLink(W, FALSE);
@@ -775,10 +830,34 @@ NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *R) {
     return status;
 }
 VOID WifiPortClose(WIFI_DEVICE *W) {
-    LONG was = InterlockedExchange(&W->Port, CenPortClosed);
+    KIRQL irql;
+    LONG was;
+    WifiDataLockAcquire(W, &irql);
+    was = InterlockedExchange(&W->Port, CenPortClosed);
     InterlockedExchange(&W->RxHold, 0);
     RtlZeroMemory(W->JoinBssid, sizeof(W->JoinBssid));
+    /* Discard any unread RX completions in CR207 and return their cookies to
+     * TR12 so frames from a closed session cannot leak into a new association. */
+    if (W->DataReady && !W->Bus.Faulted && W->Bus.Window.Va && W->Bus.Context.Va) {
+        USHORT head = CenIndex(&W->Bus, 0, 207), tail = CenIndex(&W->Bus, 2, 207), post = CenIndex(&W->Bus, 3, 12);
+        ULONG budget = WIFI_RX_SLOTS - 1u, flushed = 0;
+        if (head < WIFI_RX_SLOTS && tail < WIFI_RX_SLOTS && post < WIFI_RX_SLOTS) {
+            while (tail != head && budget--) {
+                UCHAR *d = W->Bus.Window.Va + WIFI_CR207 + tail * 32;
+                USHORT cookie = CenGet16(d + 4), next = (USHORT)((post + 1u) % WIFI_RX_SLOTS);
+                if ((CenGet32(d) >> 16) != 12 || !cookie || cookie >= WIFI_RX_SLOTS) break;
+                if (next == CenIndex(&W->Bus, 1, 12)) break;
+                WifiDataPostRxSlot(W, post, cookie);
+                post = next; tail = (USHORT)((tail + 1u) % WIFI_RX_SLOTS); ++flushed;
+            }
+            if (flushed) {
+                CenPublish(&W->Bus, 2, 207, tail); CenPublish(&W->Bus, 3, 12, post);
+                CenDoorbell(&W->Bus, 0x1050, 1);
+            }
+        }
+    }
     CenFifoClear(&W->Tx); CenFifoClear(&W->Rx);
+    WifiDataLockRelease(W, irql);
     if (was != CenPortClosed) { ++W->Gate.Closes; W->PortDirty = TRUE; }
 }
 /* AciSetMasterKey (0x30000), 88-byte message (24-byte header + 64-byte payload):
@@ -801,10 +880,11 @@ VOID WifiPortClose(WIFI_DEVICE *W) {
  * key alone never opens the controlled port. */
 NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
     NTSTATUS status = STATUS_SUCCESS;
+    KIRQL irql;
     if (W->Port != CenPortEapolOnly || !W->Gate.PairwiseInstalled) return STATUS_INVALID_DEVICE_STATE;
     if (!W->NormalTxOpened) {
         W->Tr25Tried = TRUE;
-        status = W->Tr25Status = WifiDataRing(W, TRUE, 25, 25, WIFI_TR25, 128, 76, 18, 3);
+        status = W->Tr25Status = WifiDataRing(W, TRUE, 25, 25, WIFI_TR25, WIFI_TX_SLOTS, 76, 18, 3);
         if (NT_SUCCESS(status)) {
             W->Tr25OpenTime = CenNow(); W->NormalTxOpened = TRUE; status = WifiRingSettle(W);
         }
@@ -812,7 +892,9 @@ NTSTATUS WifiPortOpen(WIFI_DEVICE *W) {
     if (!NT_SUCCESS(status)) return status;
     W->HostAuthorized = TRUE;
     W->Gate.HostAuthStatus = STATUS_SUCCESS;
+    WifiDataLockAcquire(W, &irql);
     InterlockedExchange(&W->Port, CenPortOpen);
+    WifiDataLockRelease(W, irql);
     W->PortDirty = TRUE;
     return STATUS_SUCCESS;
 }

@@ -24,10 +24,13 @@ static VOID ReplaySystemTime(PLARGE_INTEGER Time) {
 static const ULONG FwControlBuffer[5] = {0, 0x600000, 0x640000, 0x6c0000, 0x700000};
 static const USHORT FwControlSlots[5] = {0, 64, 192, 96, 192};
 #define FW_CR_TX 0x200000u      /* CR192, 32-byte entries, 2048 slots */
-#define FW_CR_RX 0x240000u      /* CR207, 32-byte entries, 128 slots */
+#define FW_CR_RX 0x240000u      /* CR207, 32-byte entries, 512 slots */
 #define FW_TR_RX 0x520000u      /* TR12 RX buffer posts, 16-byte descriptors */
-#define FW_TR_EAPOL 0x500000u   /* TR24, 32-byte descriptors */
-#define FW_TR_DATA 0x540000u    /* TR25, 32-byte descriptors */
+#define FW_TR_EAPOL 0x500000u   /* TR24, 32-byte descriptors, 128 slots */
+#define FW_TR_DATA 0x540000u    /* TR25, 32-byte descriptors, 256 slots */
+#define FW_RX_SLOTS 512u
+#define FW_TX_SLOTS 256u
+#define FW_EAPOL_SLOTS 128u
 
 static WIFI_DEVICE Device;
 static __declspec(align(4096)) UCHAR Window[0x1000000];
@@ -288,7 +291,7 @@ static BOOLEAN DeliverRx(const FW_ITEM *It) {
     UCHAR *d = Window + FW_TR_RX + slot * 16, *c;
     ULONG offset, total = It->Padding + It->Length;
     USHORT cookie;
-    if (slot >= 128 || head >= 128) { ModelError("firmware model: RX indices out of range"); return TRUE; }
+    if (slot >= FW_RX_SLOTS || head >= FW_RX_SLOTS) { ModelError("firmware model: RX indices out of range"); return TRUE; }
     if (slot == Indices[3][12]) { ++RxNoBuffer; return TRUE; } /* no posted buffer: firmware drops */
     cookie = CenGet16(d + 12);
     offset = (ULONG)(FwGet64(d + 4) - FW_DEVICE_ADDRESS);
@@ -305,8 +308,8 @@ static BOOLEAN DeliverRx(const FW_ITEM *It) {
     CenPut16(c + 4, cookie);
     CenPut16(c + 6, (USHORT)total);
     CenPut32(c + 12, (It->Padding << 12) | (It->Bit24 ? 1u << 24 : 0));
-    Indices[1][12] = (USHORT)((slot + 1) % 128);
-    Indices[0][207] = (USHORT)((head + 1) % 128);
+    Indices[1][12] = (USHORT)((slot + 1u) % FW_RX_SLOTS);
+    Indices[0][207] = (USHORT)((head + 1u) % FW_RX_SLOTS);
     return TRUE;
 }
 static BOOLEAN DeliverTxCompletion(const FW_ITEM *It) {
@@ -325,13 +328,14 @@ static BOOLEAN DeliverTxCompletion(const FW_ITEM *It) {
 }
 static VOID ScanTx(USHORT Ring) {
     ULONG base = Ring == 24 ? FW_TR_EAPOL : FW_TR_DATA, r = RingIndex(Ring);
+    ULONG slots = Ring == 24 ? FW_EAPOL_SLOTS : FW_TX_SLOTS;
     while (!TxHold[r] && Indices[1][Ring] != Indices[3][Ring]) {
         USHORT slot = Indices[1][Ring];
         const UCHAR *d = Window + base + slot * 32;
         FW_TX *t = TxCount < RTL_NUMBER_OF(TxLog) ? &TxLog[TxCount++] : NULL;
         ULONG length = CenGet32(d) >> 8;
         UINT64 offset = FwGet64(d + 4) - FW_DEVICE_ADDRESS;
-        if (slot >= 128 || Indices[3][Ring] >= 128) { ModelError("firmware model: TX indices out of range"); return; }
+        if (slot >= slots || Indices[3][Ring] >= slots) { ModelError("firmware model: TX indices out of range"); return; }
         if (!t) { ModelError("firmware model: TX transcript bound"); return; }
         RtlZeroMemory(t, sizeof(*t));
         t->Ring = Ring; t->Slot = slot; t->Cookie = CenGet16(d + 12); t->Length = length; t->Time = Clock;
@@ -340,7 +344,7 @@ static VOID ScanTx(USHORT Ring) {
         if (t->Valid) RtlCopyMemory(t->Bytes, Window + offset, length);
         ReplayHex(Ring == 24 ? "tr24-descriptor" : "tr25-descriptor", d, 32);
         if (t->Valid) ReplayHex(Ring == 24 ? "tr24-frame" : "tr25-frame", t->Bytes, length);
-        Indices[1][Ring] = (USHORT)((slot + 1) % 128);
+        Indices[1][Ring] = (USHORT)((slot + 1u) % slots);
         if (!TxSilent[r] && ItemCount < RTL_NUMBER_OF(Items)) {
             FW_ITEM *it = &Items[ItemCount++];
             RtlZeroMemory(it, FIELD_OFFSET(FW_ITEM, Bytes));
@@ -444,6 +448,7 @@ VOID FwBind(PVOID DeviceHandle, PVOID Lock, PVOID Timer) {
     Device.Timer = (WDFTIMER)Timer;
     Device.Stopping = 1; /* WifiAddSteps: stopped until D0 entry */
     KeInitializeSpinLock(&Device.QueueLock);
+    KeInitializeSpinLock(&Device.DataLock);
     CenFifoInitialize(&Device.Tx);
     CenFifoInitialize(&Device.Rx);
     RtlCopyMemory(Device.Address, address, 6);

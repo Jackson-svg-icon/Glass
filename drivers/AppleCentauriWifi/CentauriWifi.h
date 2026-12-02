@@ -13,6 +13,21 @@
 extern "C" {
 #endif
 
+/* Data-path ring geometry inside the function-owned 16-MiB DMA window.
+ * [8 MiB, 13 MiB) belongs exclusively to firmware scratch memory.
+ * CentauriAlpha.plist bounds: TR12/TR25/TR24 128..2048, CR207/CR192 128..8192. */
+#define WIFI_RX_SLOTS    512u
+#define WIFI_TX_SLOTS    256u
+#define WIFI_EAPOL_SLOTS 128u
+#define WIFI_CR192       0x200000u
+#define WIFI_CR207       0x240000u
+#define WIFI_TR24        0x500000u
+#define WIFI_TR12        0x520000u
+#define WIFI_TR25        0x540000u
+#define WIFI_TX_DATA     0xd00000u
+#define WIFI_EAPOL_DATA  0xd80000u
+#define WIFI_RX_DATA     0xe00000u
+
 /* Pending WiFiCx command messages (M1). WiFiCx serializes tasks, but property
  * requests may arrive while a task is outstanding. */
 #define WIFI_CX_QUEUE 16u
@@ -128,7 +143,12 @@ typedef struct _WIFI_DEVICE {
     NETPACKETQUEUE TxQueue, RxQueue;
     NET_EXTENSION TxVa, RxVa;
     KSPIN_LOCK QueueLock;
-    WDFTIMER Timer;
+    /* Protects data rings (CR207/TR12/CR192/TR24/TR25) and TxBusy/EapolTxBusy
+     * at DISPATCH_LEVEL. Lock order: Bus.Lock -> DataLock -> QueueLock/Fifo.Lock. */
+    KSPIN_LOCK DataLock;
+    WDFTIMER Timer, DataTimer;
+    volatile LONG64 LastDataActivity;
+    volatile LONG DataTimerFast;
     WDFQUEUE ControlQueue;
     CEN_FIFO Tx, Rx;
     CEN_PACKET Scratch;
@@ -154,8 +174,8 @@ typedef struct _WIFI_DEVICE {
     WIFI_JOIN_DIAG Join;
     WIFI_PORT_DIAG Gate;
     /* TR24 (eapol) transmit slots, separate from TR25's TxBusy/TxLength. */
-    BOOLEAN EapolTxBusy[128];
-    USHORT EapolTxLength[128];
+    BOOLEAN EapolTxBusy[WIFI_EAPOL_SLOTS];
+    USHORT EapolTxLength[WIFI_EAPOL_SLOTS];
     ULONG EapolTxOutstanding;
     NTSTATUS Tr25Status; /* last TR25 open attempt (WifiPortOpen) */
     BOOLEAN Tr25Tried;
@@ -182,8 +202,8 @@ typedef struct _WIFI_DEVICE {
     USHORT ReplySequence, ReplyStatus, ConnectStatus;
     ULONG ReplyCommand, ChannelsSeen, ScansDone;
     ULONG TxSubmitted, TxCompleted, TxFailed, RxDelivered, RxDropped;
-    USHORT TxLength[128];
-    BOOLEAN TxBusy[128];
+    USHORT TxLength[WIFI_TX_SLOTS];
+    BOOLEAN TxBusy[WIFI_TX_SLOTS];
     BOOLEAN Ready, Connected, ConnectDone, DisconnectDone, DataReady;
     BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession;
     volatile LONG Stopping, TxNotify, RxNotify, TxActive, RxActive;
@@ -210,6 +230,14 @@ typedef struct _WIFI_DEVICE {
 
 NTSTATUS WifiRadioStart(WIFI_DEVICE *W);
 NTSTATUS WifiPoll(WIFI_DEVICE *W);
+/* DISPATCH_LEVEL-safe data-ring fast-path helpers (CentauriWifiRadio.c / AppleCentauriWifi.c). */
+VOID WifiDataLockAcquire(WIFI_DEVICE *W, PKIRQL Irql);
+VOID WifiDataLockRelease(WIFI_DEVICE *W, KIRQL Irql);
+VOID WifiDataPostRxSlot(WIFI_DEVICE *W, USHORT Slot, USHORT Cookie);
+NTSTATUS WifiDataTxCompleteLocked(WIFI_DEVICE *W, BOOLEAN *Doorbell);
+BOOLEAN WifiDataTxComplete(WIFI_DEVICE *W);
+BOOLEAN WifiDataHasRx(WIFI_DEVICE *W);
+BOOLEAN WifiDataHasTxDone(WIFI_DEVICE *W);
 NTSTATUS WifiScan(WIFI_DEVICE *W, WDFREQUEST Request);
 NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *Join);
 NTSTATUS WifiDisconnect(WIFI_DEVICE *W);
