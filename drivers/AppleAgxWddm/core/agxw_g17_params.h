@@ -28,6 +28,9 @@ extern "C" {
 #define AGXW_G17_FEATURE_SOFT_FAULTS (UINT64_C(1) << 0)
 #define AGXW_G17_FEATURE_VM_STATUS (UINT64_C(1) << 1)
 #define AGXW_G17_FEATURE_VM_STATUS_MIRROR (UINT64_C(1) << 11)
+#define AGXW_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
+#define AGXW_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
+#define AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION (UINT64_C(1) << 34)
 
 /* struct drm_asahi_params_global, Mesa cd05d39 include/drm-uapi/asahi_drm.h
  * (identical in Linux e50ba38 include/uapi/drm/asahi_drm.h). */

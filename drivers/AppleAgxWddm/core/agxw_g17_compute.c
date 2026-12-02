@@ -18,6 +18,34 @@
 #define UNSUPPORTED AGXW_G17_UAPI_COMPUTE_UNSUPPORTED
 #define ADD3 AGXW_G17_COMPUTE_G17P_ADD3_PROOF
 #define ADD3_BYTES AGXW_G17_COMPUTE_G17P_ADD3_BUFFER_BYTES
+#define ADMITTED_FLAGS AGXW_G17_COMPUTE_ADMITTED_FLAGS
+#define COMPUTE_SIGNALS_STRIDE 0x200u
+#define COMPUTE_SCHED_STRIDE 0x400u
+#define COMPUTE_KICK_STRIDE 0x80u
+#define COMPUTE_TIMESTAMPS_OFF 0x100u
+
+_Static_assert(AGXW_G17_COMPUTE_MAX_INFLIGHT == 8u, "compute pipeline depth");
+_Static_assert(0x4000u + AGXW_G17_COMPUTE_MAX_INFLIGHT * COMPUTE_SCHED_STRIDE <= 0x8000u,
+               "compute schedulers must not overlap ZERO page");
+_Static_assert(AGXW_G17_COMPUTE_SIGNALS + AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES <=
+                   AGXW_G17_COMPUTE_DESC_RING,
+               "compute desc_ring high VA must follow SIGNALS");
+_Static_assert(AGXW_G17_COMPUTE_DESC_RING + AGXW_G17_COMPUTE_DESC_RING_BYTES <=
+                   UINT64_C(0xfffffc20c0788000),
+               "compute desc_ring high VA must fit below initdata");
+_Static_assert(AGXW_G17_COMPUTE_DESC_LOW + AGXW_G17_COMPUTE_DESCRIPTOR_OBJECT_BYTES <=
+                   AGXW_G17_COMPUTE_DESC_RING_LOW,
+               "compute desc_ring low VA must follow DESC_LOW");
+_Static_assert(AGXW_G17_COMPUTE_DESC_RING_LOW + AGXW_G17_COMPUTE_DESC_RING_BYTES <=
+                   UINT64_C(0x70005f0000),
+               "compute desc_ring low VA must fit below render ENTRY_LOW");
+_Static_assert(AGXW_G17_COMPUTE_MAX_INFLIGHT * COMPUTE_SIGNALS_STRIDE <=
+                   AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES,
+               "compute per-slot signals must fit in 16 KiB signals object");
+_Static_assert(AGXW_G17_COMPUTE_CONFIG + 0x200u +
+                       AGXW_G17_COMPUTE_MAX_INFLIGHT * COMPUTE_KICK_STRIDE <=
+                   AGXW_G17_COMPUTE_CONTROL,
+               "compute per-slot kicks must fit before CONTROL");
 
 #define QUEUE_ID AGXW_G17_COMPUTE_QUEUE_ID
 #define GRAPH AGXW_G17_COMPUTE_GRAPH
@@ -30,6 +58,9 @@
 #define ENTRY_LOW AGXW_G17_COMPUTE_ENTRY_LOW
 #define DESC AGXW_G17_COMPUTE_DESC
 #define DESC_LOW AGXW_G17_COMPUTE_DESC_LOW
+#define DESC_RING AGXW_G17_COMPUTE_DESC_RING
+#define DESC_RING_LOW AGXW_G17_COMPUTE_DESC_RING_LOW
+#define DESC_SLOT_BYTES AGXW_G17_COMPUTE_DESC_SLOT_BYTES
 #define SCHEDULER AGXW_G17_COMPUTE_SCHEDULER
 #define ZERO AGXW_G17_COMPUTE_ZERO
 #define SIGNALS AGXW_G17_COMPUTE_SIGNALS
@@ -83,6 +114,175 @@ static int all_zero(const uint8_t *p, size_t n)
         if (p[i] != 0u)
             return 0;
     return 1;
+}
+
+static int checked_add_u64(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (b > UINT64_MAX - a)
+        return -1;
+    *out = a + b;
+    return 0;
+}
+
+static int checked_mul_u64(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a != 0u && b > UINT64_MAX / a)
+        return -1;
+    *out = a * b;
+    return 0;
+}
+
+static int checked_pages_u64(uint64_t value, uint64_t size, uint64_t *out)
+{
+    uint64_t sum = 0u;
+    if (size == 0u || checked_add_u64(value, size - 1u, &sum) != 0)
+        return -1;
+    *out = sum / size;
+    return 0;
+}
+
+/* Exact C port of Linux g17/fw/m5/render_demand.rs::RenderDemand::include_compute
+ * + g17/render_resources.rs::M5Policy::plan_compute_scs for J813 M5
+ * (1 cluster, 10 cores, floor=96, resident_warps=96, shared_budget=114688,
+ * active_kicks=2). */
+int agxw_g17_compute_plan_resources(const uint8_t *payload, size_t bytes,
+                                    uint64_t usc_capacity_bytes,
+                                    struct agxw_g17_compute_resource_plan *out)
+{
+    const uint64_t clusters = 1u;
+    const uint64_t maximum = 10u;
+    const uint64_t total = 10u;
+    const uint64_t floor = 96u;
+    const uint64_t resident_warps = 96u;
+    const uint64_t shared_budget = 114688u;
+    const uint64_t active_kicks = 2u;
+    const size_t stride = sizeof(struct agxw_g17_uapi_compute_program);
+    uint32_t max_primary = 0u, max_secondary = 0u, max_shared = 0u;
+    uint32_t max_min_pages = 0u, max_pressure = 0u;
+
+    if (out == NULL)
+        return AGXW_G17_COMPUTE_EINVAL;
+    memset(out, 0, sizeof(*out));
+    if (bytes == 0u)
+        return 0; /* empty list for flush-only M5 compute streams: leave out->valid = 0 */
+    if (payload == NULL || (bytes % stride) != 0u)
+        return AGXW_G17_COMPUTE_EINVAL;
+
+    for (size_t off = 0u; off < bytes; off += stride)
+    {
+        const uint32_t primary_bytes = get32(payload, off + 0u);
+        const uint32_t secondary_bytes = get32(payload, off + 4u);
+        const uint32_t linked_bytes = get32(payload, off + 8u);
+        const uint32_t min_primary_bytes = get32(payload, off + 12u);
+        const uint32_t threadgroup_bytes = get32(payload, off + 16u);
+        const uint32_t threads = get32(payload, off + 20u);
+        const uint32_t flags = get32(payload, off + 24u);
+        uint64_t sum_p = 0u, frame = 0u, secondary = 0u;
+        uint64_t primary_large = 0u, secondary_large = 0u, p_small = 0u, s_small = 0u;
+        uint64_t small = 0u, large = 0u, shared_small = 0u, shared_large = 0u;
+        uint64_t warps = 0u, groups = 0u, gw = 0u, p1 = 0u, p2 = 0u, p3 = 0u, p4 = 0u;
+        uint64_t pressure = 0u, group_large = 0u, tile = 0u, transient = 0u;
+        uint64_t base = 0u, tail = 0u, t1 = 0u, t2 = 0u, minimum = 0u, rounded = 0u;
+
+        if (flags != 0u || threads == 0u)
+            return AGXW_G17_COMPUTE_EINVAL;
+
+        if (checked_add_u64(primary_bytes, linked_bytes, &sum_p) != 0)
+            return AGXW_G17_COMPUTE_EINVAL;
+        if (min_primary_bytes > sum_p)
+            sum_p = min_primary_bytes;
+        if (checked_mul_u64(sum_p, 32u, &frame) != 0 ||
+            checked_add_u64(frame, 0x4380u, &frame) != 0 ||
+            checked_mul_u64(secondary_bytes, 32u, &secondary) != 0 ||
+            checked_pages_u64(frame, 0x10000u, &primary_large) != 0 ||
+            checked_pages_u64(secondary, 0x10000u, &secondary_large) != 0 ||
+            checked_pages_u64(frame, 0x1000u, &p_small) != 0 ||
+            checked_pages_u64(secondary, 0x1000u, &s_small) != 0 ||
+            checked_add_u64(p_small, s_small, &small) != 0 ||
+            checked_add_u64(primary_large, secondary_large, &large) != 0 ||
+            checked_pages_u64(threadgroup_bytes, 0x1000u, &shared_small) != 0 ||
+            checked_pages_u64(threadgroup_bytes, 0x10000u, &shared_large) != 0 ||
+            checked_pages_u64(threads, 32u, &warps) != 0 || warps == 0u)
+            return AGXW_G17_COMPUTE_EINVAL;
+
+        groups = resident_warps / warps;
+        if (threadgroup_bytes != 0u)
+        {
+            uint64_t sg_units = 0u, aligned_shared = 0u, sg_groups = 0u;
+            if (checked_pages_u64(threadgroup_bytes, 64u, &sg_units) != 0 ||
+                checked_mul_u64(sg_units, 64u, &aligned_shared) != 0 || aligned_shared == 0u)
+                return AGXW_G17_COMPUTE_EINVAL;
+            sg_groups = shared_budget / aligned_shared;
+            if (sg_groups < groups)
+                groups = sg_groups;
+        }
+        if (groups == 0u)
+            return AGXW_G17_COMPUTE_EINVAL;
+
+        if (checked_mul_u64(groups, warps, &gw) != 0)
+            return AGXW_G17_COMPUTE_EINVAL;
+        if (checked_mul_u64(gw < 96u ? gw : 96u, small, &p1) != 0 ||
+            checked_mul_u64(gw < 10u ? gw : 10u, large, &p2) != 0 ||
+            checked_mul_u64(groups, shared_small, &p3) != 0 ||
+            checked_mul_u64(groups < 8u ? groups : 8u, shared_large, &p4) != 0 ||
+            checked_add_u64(p1, p2, &p1) != 0 || checked_add_u64(p3, p4, &p3) != 0 ||
+            checked_add_u64(p1, p3, &pressure) != 0)
+            return AGXW_G17_COMPUTE_EINVAL;
+
+        if (checked_mul_u64(warps < 10u ? warps : 10u, large, &group_large) != 0 ||
+            checked_add_u64(shared_small, shared_large, &tile) != 0 ||
+            checked_mul_u64(warps, small, &t1) != 0 ||
+            checked_add_u64(t1, group_large, &t1) != 0 ||
+            checked_add_u64(t1, tile, &t1) != 0)
+            return AGXW_G17_COMPUTE_EINVAL;
+        transient = (t1 > floor ? t1 - floor : 0u);
+        if (checked_add_u64(transient, tile, &transient) != 0 ||
+            checked_mul_u64(maximum, floor + 11u, &base) != 0 ||
+            checked_add_u64(base, 58u, &base) != 0 ||
+            checked_add_u64(large, shared_large, &tail) != 0 ||
+            checked_add_u64(tail, 64u, &tail) != 0 ||
+            checked_mul_u64(transient, maximum, &t1) != 0 ||
+            checked_add_u64(shared_large, group_large, &t2) != 0 ||
+            checked_mul_u64(t2, total, &t2) != 0 ||
+            checked_add_u64(base, tail, &minimum) != 0 ||
+            checked_add_u64(minimum, t1, &minimum) != 0 ||
+            checked_add_u64(minimum, t2, &minimum) != 0 ||
+            checked_mul_u64(minimum, clusters, &rounded) != 0 ||
+            checked_add_u64(rounded, 7u, &rounded) != 0)
+            return AGXW_G17_COMPUTE_EINVAL;
+        rounded &= ~UINT64_C(7);
+        if (rounded > (uint64_t)INT32_MAX || pressure > UINT32_MAX ||
+            primary_large > 0xffu || secondary_large > 0xfu || shared_large > 3u)
+            return AGXW_G17_COMPUTE_EINVAL;
+
+        if ((uint32_t)primary_large > max_primary)
+            max_primary = (uint32_t)primary_large;
+        if ((uint32_t)secondary_large > max_secondary)
+            max_secondary = (uint32_t)secondary_large;
+        if ((uint32_t)shared_large > max_shared)
+            max_shared = (uint32_t)shared_large;
+        if ((uint32_t)rounded > max_min_pages)
+            max_min_pages = (uint32_t)rounded;
+        if ((uint32_t)pressure > max_pressure)
+            max_pressure = (uint32_t)pressure;
+    }
+
+    {
+        const uint64_t min_bytes = (uint64_t)max_min_pages << 12;
+        uint32_t clamped_pressure = (uint32_t)(max_pressure / active_kicks);
+        if (clamped_pressure < 96u)
+            clamped_pressure = 96u;
+        if (clamped_pressure > 512u)
+            clamped_pressure = 512u;
+        if (usc_capacity_bytes != 0u && min_bytes > usc_capacity_bytes)
+            return AGXW_G17_COMPUTE_ENOTSUPP;
+        out->valid = 1u;
+        out->resource_flags = UINT64_C(0x14b) | ((uint64_t)max_primary << 10) |
+                              ((uint64_t)max_secondary << 18) | ((uint64_t)max_shared << 22);
+        out->pressure = clamped_pressure;
+        out->minimum_bytes = min_bytes;
+    }
+    return 0;
 }
 
 /* ---- command.rs / g18/uapi/command.rs ------------------------------------------------------- */
@@ -191,7 +391,7 @@ int agxw_g17_translate_compute_command(const struct agxw_g17_compute_command *co
 
     if ((e = agxw_g17_queue_usc_window_validate(space)) != 0)
         return e;
-    if ((command->flags & ~ADD3) != 0u)
+    if ((command->flags & ~(ADD3 | ADMITTED_FLAGS)) != 0u)
         return AGXW_G17_TRANSLATE_FLAGS_UNKNOWN_BITS;
     if (!g18_resources_zero(command->g18_resources))
         return AGXW_G17_TRANSLATE_FLAGS_UNSUPPORTED;
@@ -244,6 +444,7 @@ int agxw_g17_translate_compute_command(const struct agxw_g17_compute_command *co
     memcpy(out->add3_buffers, add3, sizeof(add3));
     out->timestamps = command->timestamps;
     out->scs_layout = command->scs_layout;
+    out->matrix_ops = (command->flags & AGXW_G17_COMPUTE_USES_MATRIX) != 0u ? 1u : 0u;
     return 0;
 }
 
@@ -253,9 +454,9 @@ int agxw_g17_admit_compute(const struct agxw_g17_compute_command *command)
     const struct agxw_g17_uapi_stamps *t = &command->timestamps;
     uint64_t stream_bytes;
 
-    if (command->flags != 0u || command->sampler_heap != 0u || command->sampler_count != 0u ||
-        t->start.handle != 0u || t->start.offset != 0u || t->end.handle != 0u ||
-        t->end.offset != 0u)
+    if ((command->flags & ~ADMITTED_FLAGS) != 0u || command->sampler_heap != 0u ||
+        command->sampler_count != 0u || t->start.handle != 0u || t->start.offset != 0u ||
+        t->end.handle != 0u || t->end.offset != 0u)
         return AGXW_G17_COMPUTE_PROFILE_REFUSED;
     /* saturating_sub */
     stream_bytes = command->control_stream_end > command->control_stream_base
@@ -339,7 +540,7 @@ int agxw_g17_build_compute_registers(const struct agxw_g17_compute_parameters *p
             {0x0d479u, 0u},
             {0x1a0e9u, 8u},
             {0x1a141u, 0u},
-            {0x107a1u, 0xff0000u},
+            {0x107a1u, UINT64_C(0xff0000) | (p->matrix_ops ? (UINT64_C(1) << 25) : 0u)},
             {0x1a540u, p->dispatch_identity},
             {0x014a9u, p->dispatch_identity},
             {0x0a351u, p->dispatch_identity},
@@ -387,11 +588,14 @@ int agxw_g17_encode_compute_registers(const struct agxw_g17_compute_parameters *
 int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor *p, uint8_t *raw,
                                        size_t len)
 {
-    static const uint16_t counts[4] = {37u, 39u, 39u, 40u};
+    static const uint16_t base_counts[4] = {37u, 39u, 39u, 40u};
     static const uint32_t secondary_numbers[4] = {0x10099u, 0x10091u, 0x0a5c1u, 0x0a5c9u};
     static const uint64_t secondary_offsets[4] = {5u, 0xf000u, 0xf405u, 0x1e400u};
     struct agxw_g17_compute_register r[AGXW_G17_COMPUTE_REGISTER_COUNT];
+    struct agxw_g17_compute_register prog[AGXW_G17_COMPUTE_REGISTER_MAX_COUNT];
+    uint16_t counts[4];
     uint64_t primary_alias, secondary_alias, secondary[4];
+    size_t reg_count = 0u;
     int e;
 
     if (raw == NULL || len < AGXW_G17_COMPUTE_DESCRIPTOR_BYTES)
@@ -406,10 +610,29 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
         if ((e = add(p->registers.operand_state_base, secondary_offsets[i], &secondary[i])) != 0)
             return e;
 
+    if (p->registers.matrix_ops)
+    {
+        prog[reg_count++] = (struct agxw_g17_compute_register){0x17f1u, 1u};
+        for (size_t i = 0; i < AGXW_G17_COMPUTE_REGISTER_COUNT; i++)
+        {
+            if (i == 33u)
+                prog[reg_count++] = (struct agxw_g17_compute_register){0x17e9u, 1u};
+            prog[reg_count++] = r[i];
+        }
+        for (size_t i = 0; i < 4u; i++)
+            counts[i] = (uint16_t)(base_counts[i] + 2u);
+    }
+    else
+    {
+        memcpy(prog, r, sizeof(r));
+        reg_count = AGXW_G17_COMPUTE_REGISTER_COUNT;
+        memcpy(counts, base_counts, sizeof(counts));
+    }
+
     memset(raw, 0, AGXW_G17_COMPUTE_DESCRIPTOR_BYTES);
     put32(raw, 0x00, 3u);
     put32(raw, 0x0c, (uint32_t)p->registers.context_id);
-    put32(raw, 0x748, 0x01e00028u);
+    put32(raw, 0x748, ((uint32_t)(reg_count * 12u) << 16) | (uint32_t)reg_count);
     put32(raw, 0xe68, 0x00300004u);
     put32(raw, 0xf20, (uint32_t)(p->registers.dispatch_identity >> 32));
     put32(raw, 0xf28, UINT32_MAX);
@@ -431,12 +654,14 @@ int agxw_g17_encode_compute_descriptor(const struct agxw_g17_compute_descriptor 
     put64(raw, 0xf68, p->registers.dispatch_identity & UINT64_C(0xffffffff));
     put64(raw, 0xf7c, p->status[0]);
     put64(raw, 0xf84, p->status[1]);
+    put64(raw, 0xf8c, p->timestamps[0]);
+    put64(raw, 0xf94, p->timestamps[1]);
     put64(raw, 0xfb2, p->shared_control);
     put64(raw, 0xfcb, p->zero_page);
     for (size_t i = 0; i < 4u; i++)
         put16(raw, 0x18u + i * 2u, counts[i]);
-    for (size_t i = 0; i < AGXW_G17_COMPUTE_REGISTER_COUNT; i++)
-        put_register(raw, 0x40u + i * 12u, &r[i]);
+    for (size_t i = 0; i < reg_count; i++)
+        put_register(raw, 0x40u + i * 12u, &prog[i]);
     for (size_t i = 0; i < 4u; i++)
     {
         const struct agxw_g17_compute_register s = {secondary_numbers[i], secondary[i]};
@@ -465,22 +690,75 @@ uint64_t agxw_g17_compute_queue_address(void)
     return GRAPH + (uint64_t)QUEUE_ID * 0xc0u;
 }
 
-int agxw_g17_compute_encode_descriptor_object(uint8_t *descriptor,
-                                              const struct agxw_g17_compute_owner *owner,
-                                              const struct agxw_g17_translated_compute *command,
-                                              uint32_t generation)
+uint64_t agxw_g17_compute_slot_desc_va(uint32_t slot)
+{
+    slot &= (AGXW_G17_COMPUTE_MAX_INFLIGHT - 1u);
+    return slot == 0u ? DESC : DESC_RING + (uint64_t)(slot - 1u) * DESC_SLOT_BYTES;
+}
+
+uint64_t agxw_g17_compute_slot_desc_low_va(uint32_t slot)
+{
+    slot &= (AGXW_G17_COMPUTE_MAX_INFLIGHT - 1u);
+    return slot == 0u ? DESC_LOW : DESC_RING_LOW + (uint64_t)(slot - 1u) * DESC_SLOT_BYTES;
+}
+
+static uint8_t *slot_desc_cpu(uint8_t *descriptor, uint8_t *desc_ring, uint32_t slot)
+{
+    if (slot == 0u)
+        return descriptor;
+    if (desc_ring == NULL || slot >= AGXW_G17_COMPUTE_MAX_INFLIGHT)
+        return NULL;
+    return desc_ring + (size_t)(slot - 1u) * DESC_SLOT_BYTES;
+}
+
+size_t agxw_g17_compute_slot_sched_offset(uint32_t slot)
+{
+    slot &= (AGXW_G17_COMPUTE_MAX_INFLIGHT - 1u);
+    return (size_t)(SCHEDULER - DESC) + (size_t)slot * COMPUTE_SCHED_STRIDE;
+}
+
+size_t agxw_g17_compute_slot_signals_offset(uint32_t slot)
+{
+    slot &= (AGXW_G17_COMPUTE_MAX_INFLIGHT - 1u);
+    return (size_t)slot * COMPUTE_SIGNALS_STRIDE;
+}
+
+size_t agxw_g17_compute_slot_kick_offset(uint32_t slot)
+{
+    slot &= (AGXW_G17_COMPUTE_MAX_INFLIGHT - 1u);
+    return (size_t)(CONFIG + 0x200u) + (size_t)slot * COMPUTE_KICK_STRIDE;
+}
+
+static int compute_encode_descriptor_slot_impl(uint8_t *descriptor, uint8_t *desc_ring,
+                                               uint8_t *signals, uint8_t *desc_staging,
+                                               const struct agxw_g17_compute_owner *owner,
+                                               const struct agxw_g17_translated_compute *command,
+                                               uint32_t generation, uint32_t slot)
 {
     struct agxw_g17_compute_descriptor d;
+    uint8_t *desc_dst = slot_desc_cpu(descriptor, desc_ring, slot);
+    const size_t sched_off = agxw_g17_compute_slot_sched_offset(slot);
+    const size_t sig_off = agxw_g17_compute_slot_signals_offset(slot);
+    uint8_t *target = desc_staging != NULL ? desc_staging : desc_dst;
+    int e;
 
-    if (!agxw_g17_compute_generation_admitted(generation))
+    if (!agxw_g17_compute_generation_admitted(generation) ||
+        slot >= AGXW_G17_COMPUTE_MAX_INFLIGHT || desc_dst == NULL)
         return AGXW_G17_COMPUTE_EINVAL;
     /* storage + 0x20000 / + 0x24000 are unchecked adds in Rust (a kernel
      * build with overflow checks panics): refuse before writing. */
     if (owner->storage > UINT64_MAX - UINT64_C(0x24000))
         return AGXW_G17_COMPUTE_EINVAL;
-    memset(descriptor + 0x4000, 0, 0xc8u);
-    put64(descriptor, 0x4000, SIGNALS);
-    put32(descriptor, 0x4010, 0x50u);
+    memset(descriptor + sched_off, 0, 0xc8u);
+    put64(descriptor, sched_off, SIGNALS);
+    put32(descriptor, sched_off + 0x10u, 0x50u);
+    if (signals != NULL)
+    {
+        put64(signals, sig_off + 0xc0u, 0u);
+        put64(signals, sig_off + 0xc8u, 0u);
+        put64(signals, sig_off + COMPUTE_TIMESTAMPS_OFF, 0u);
+        put64(signals, sig_off + COMPUTE_TIMESTAMPS_OFF + 8u, 0u);
+    }
 
     memset(&d, 0, sizeof(d));
     d.registers.preempt_base = owner->storage + UINT64_C(0x20000);
@@ -491,39 +769,59 @@ int agxw_g17_compute_encode_descriptor_object(uint8_t *descriptor,
     d.registers.robustness = owner->storage + UINT64_C(0x24000);
     d.registers.operand_state_base = owner->storage;
     d.registers.private_pool_hw_id = AGXW_G17_COMPUTE_USC_HARDWARE_ID;
-    d.registers.descriptor_control_530 = 0x54bu;
-    d.registers.descriptor_control_538 = 0xf5u;
+    d.registers.descriptor_control_530 =
+        command->resource_plan.valid ? command->resource_plan.resource_flags : UINT64_C(0x54b);
+    d.registers.descriptor_control_538 =
+        command->resource_plan.valid ? (uint64_t)command->resource_plan.pressure : UINT64_C(0xf5);
     d.registers.descriptor_flag_60a = 0u;
     d.registers.descriptor_flag_60b = 0u;
+    d.registers.matrix_ops = command->matrix_ops;
     d.submit_sequence = 0u;
-    d.scheduler_record = SCHEDULER;
-    d.descriptor_low_alias = DESC_LOW;
+    d.scheduler_record = DESC + (uint64_t)sched_off;
+    d.descriptor_low_alias = agxw_g17_compute_slot_desc_low_va(slot);
     d.cdm_terminator = command->control_stream_terminator;
-    d.dispatch_stamps[0] = SIGNALS + 0x40u;
-    d.dispatch_stamps[1] = SIGNALS + 0x80u;
+    d.dispatch_stamps[0] = SIGNALS + (uint64_t)sig_off + 0x40u;
+    d.dispatch_stamps[1] = SIGNALS + (uint64_t)sig_off + 0x80u;
     d.event_machine_stamp = generation * 0x100u;
     d.queue_id = QUEUE_ID;
     d.queue_ordinal = 0u;
     d.has_event = 0u;
     d.submission_index = generation;
-    d.status[0] = SIGNALS + 0xc0u;
-    d.status[1] = SIGNALS + 0xc8u;
+    d.status[0] = SIGNALS + (uint64_t)sig_off + 0xc0u;
+    d.status[1] = SIGNALS + (uint64_t)sig_off + 0xc8u;
+    d.timestamps[0] = 0u;
+    d.timestamps[1] = 0u;
     d.shared_control = owner->usc_control;
     d.shared_control_enabled = 1u;
     d.zero_page = ZERO;
     d.owner_id = 1u;
     d.descriptor_work_ordinal = 0u;
-    return agxw_g17_encode_compute_descriptor(&d, descriptor, AGXW_G17_COMPUTE_DESCRIPTOR_BYTES) != 0
-               ? AGXW_G17_COMPUTE_EINVAL
-               : 0;
+    e = agxw_g17_encode_compute_descriptor(&d, target, AGXW_G17_COMPUTE_DESCRIPTOR_BYTES);
+    if (e != 0)
+        return AGXW_G17_COMPUTE_EINVAL;
+    if (desc_staging != NULL)
+        memcpy(desc_dst, desc_staging, AGXW_G17_COMPUTE_DESCRIPTOR_BYTES);
+    return 0;
 }
 
-int agxw_g17_compute_prepare_entry(uint32_t generation, struct agxw_g17_sksm_prepared *out)
+int agxw_g17_compute_encode_descriptor_object(uint8_t *descriptor,
+                                              const struct agxw_g17_compute_owner *owner,
+                                              const struct agxw_g17_translated_compute *command,
+                                              uint32_t generation)
+{
+    return compute_encode_descriptor_slot_impl(descriptor, NULL, NULL, NULL, owner, command,
+                                               generation, 0u);
+}
+
+int agxw_g17_compute_prepare_entry_slot(uint32_t generation, uint32_t slot, uint8_t matrix_ops,
+                                        struct agxw_g17_sksm_prepared *out)
 {
     struct agxw_g17_sksm_queue queue;
     struct agxw_g17_sksm_operands o;
+    const uint64_t desc_va = agxw_g17_compute_slot_desc_va(slot);
+    const uint64_t desc_low_va = agxw_g17_compute_slot_desc_low_va(slot);
 
-    if (!agxw_g17_compute_generation_admitted(generation))
+    if (!agxw_g17_compute_generation_admitted(generation) || slot >= AGXW_G17_COMPUTE_MAX_INFLIGHT)
         return AGXW_G17_COMPUTE_EINVAL;
     memset(&queue, 0, sizeof(queue));
     queue.id = (uint8_t)QUEUE_ID;
@@ -538,18 +836,24 @@ int agxw_g17_compute_prepare_entry(uint32_t generation, struct agxw_g17_sksm_pre
     o.first_predecessor = 0u;
     o.implicit_dependency_type = 1u;
     o.has_mcache = 0u;
-    o.payload[0] = DESC;
+    o.flag_bit63 = matrix_ops != 0u ? 1u : 0u;
+    o.payload[0] = desc_va;
     o.payload[1] = agxw_g17_compute_queue_address();
     o.qos_byte_32 = 3u;
     o.qos_class_40 = 8u;
     o.qos_word_48 = 0xffffu;
     o.rce_kind = 0u;
-    o.rce[0].address = DESC_LOW + 0x40u;
-    o.rce[0].tag = 37u;
-    o.rce[1].address = DESC_LOW + 0x760u;
+    o.rce[0].address = desc_low_va + 0x40u;
+    o.rce[0].tag = matrix_ops != 0u ? 39u : 37u;
+    o.rce[1].address = desc_low_va + 0x760u;
     o.rce[1].tag = 4u;
     o.auxiliary = UINT64_C(0x3fffffffffffff);
     return agxw_g17_prepare_sksm_entry(&queue, &o, out) != 0 ? AGXW_G17_COMPUTE_EINVAL : 0;
+}
+
+int agxw_g17_compute_prepare_entry(uint32_t generation, struct agxw_g17_sksm_prepared *out)
+{
+    return agxw_g17_compute_prepare_entry_slot(generation, 0u, 0u, out);
 }
 
 int agxw_g17_compute_prepare_kick(uint32_t generation, uint8_t out[AGXW_G17_SKSM_ADD_KICKS_BYTES])
@@ -621,10 +925,12 @@ int agxw_g17_compute_install_encode(const struct agxw_g17_compute_objects *objec
     /* The submitted count is the host's; firmware republishes the completed
      * count into the scheduler record each generation. */
     put32(objects->signals, 0, 1u);
-    if ((e = agxw_g17_compute_encode_descriptor_object(objects->descriptor, owner, command, 1u)) != 0)
+    if ((e = compute_encode_descriptor_slot_impl(objects->descriptor, objects->desc_ring,
+                                                 objects->signals, NULL, owner, command, 1u,
+                                                 0u)) != 0)
         return e;
     put64(objects->list, 8, LIST);
-    if ((e = agxw_g17_compute_prepare_entry(1u, &prepared)) != 0)
+    if ((e = agxw_g17_compute_prepare_entry_slot(1u, 0u, command->matrix_ops, &prepared)) != 0)
         return e;
     memcpy(objects->entry + prepared.offset, prepared.bytes, sizeof(prepared.bytes));
     if ((e = channel_config(owner, 1, install)) != 0 || (e = channel_config(owner, 0, config)) != 0 ||
@@ -689,35 +995,43 @@ static int counters_at(const uint8_t *graph, uint32_t head)
     return c[0] == head && c[1] == head && c[2] == head;
 }
 
-int agxw_g17_compute_stage_next(const struct agxw_g17_compute_objects *objects,
+int agxw_g17_compute_stage_slot(const struct agxw_g17_compute_objects *objects,
                                 const struct agxw_g17_compute_owner *owner,
                                 const struct agxw_g17_translated_compute *command,
-                                uint32_t generation,
-                                const struct agxw_g17_compute_registration *registration)
+                                uint32_t generation, uint32_t slot, int pipelined,
+                                const struct agxw_g17_compute_registration *registration,
+                                uint8_t *desc_staging)
 {
-    static const uint64_t addresses[3] = {DESC, GRAPH + CONFIG + 0x100u, GRAPH + CONFIG + 0x200u};
+    const uint64_t desc_va = agxw_g17_compute_slot_desc_va(slot);
+    const size_t kick_off = agxw_g17_compute_slot_kick_offset(slot);
+    const uint64_t addresses[3] = {desc_va, GRAPH + CONFIG + 0x100u, GRAPH + (uint64_t)kick_off};
     struct agxw_g17_sksm_prepared prepared;
     uint8_t kick[AGXW_G17_SKSM_ADD_KICKS_BYTES];
     int e;
 
-    if (generation < 2u || !agxw_g17_compute_generation_admitted(generation))
+    if (generation < 2u || !agxw_g17_compute_generation_admitted(generation) ||
+        slot >= AGXW_G17_COMPUTE_MAX_INFLIGHT)
         return AGXW_G17_COMPUTE_EINVAL;
-    if (!counters_at(objects->graph, agxw_g17_compute_pointer_head(generation - 1u)) ||
+    if ((!pipelined &&
+         !counters_at(objects->graph, agxw_g17_compute_pointer_head(generation - 1u))) ||
         !agxw_g17_compute_installed(objects->graph, registration))
         return AGXW_G17_COMPUTE_EBUSY;
-    if ((e = agxw_g17_compute_encode_descriptor_object(objects->descriptor, owner, command,
-                                                       generation)) != 0)
+    if ((e = compute_encode_descriptor_slot_impl(objects->descriptor, objects->desc_ring,
+                                                 objects->signals, desc_staging, owner, command,
+                                                 generation, slot)) != 0)
         return e;
-    if ((e = agxw_g17_compute_prepare_entry(generation, &prepared)) != 0)
+    if ((e = agxw_g17_compute_prepare_entry_slot(generation, slot, command->matrix_ops,
+                                                 &prepared)) != 0)
         return e;
-    /* Every preceding dispatch has retired, including the prior user of this
-     * 256-entry SKSM slot. Preserve the first-use check. */
+    /* Every preceding user of this 256-entry SKSM slot has retired (inflight <= 8).
+     * Preserve the first-use check. */
     if (generation < 256u && !all_zero(objects->entry + prepared.offset, sizeof(prepared.bytes)))
         return AGXW_G17_COMPUTE_EBUSY;
     memcpy(objects->entry + prepared.offset, prepared.bytes, sizeof(prepared.bytes));
     if ((e = agxw_g17_compute_prepare_kick(generation, kick)) != 0)
         return e;
-    memcpy(objects->graph + CONFIG + 0x200u, kick, sizeof(kick));
+    memset(objects->graph + kick_off, 0, COMPUTE_KICK_STRIDE);
+    memcpy(objects->graph + kick_off, kick, sizeof(kick));
     for (uint32_t i = 0; i < 3u; i++)
     {
         const uint64_t absolute = 1u + ((uint64_t)generation - 1u) * 3u + i;
@@ -729,44 +1043,111 @@ int agxw_g17_compute_stage_next(const struct agxw_g17_compute_objects *objects,
     return 0;
 }
 
-int agxw_g17_compute_publish_dispatch(uint8_t *graph, uint32_t generation,
-                                      const struct agxw_g17_compute_registration *registration)
+int agxw_g17_compute_stage_next_staged(const struct agxw_g17_compute_objects *objects,
+                                       const struct agxw_g17_compute_owner *owner,
+                                       const struct agxw_g17_translated_compute *command,
+                                       uint32_t generation,
+                                       const struct agxw_g17_compute_registration *registration,
+                                       uint8_t *desc_staging)
+{
+    return agxw_g17_compute_stage_slot(objects, owner, command, generation, 0u, 0, registration,
+                                       desc_staging);
+}
+
+int agxw_g17_compute_stage_next(const struct agxw_g17_compute_objects *objects,
+                                const struct agxw_g17_compute_owner *owner,
+                                const struct agxw_g17_translated_compute *command,
+                                uint32_t generation,
+                                const struct agxw_g17_compute_registration *registration)
+{
+    return agxw_g17_compute_stage_slot(objects, owner, command, generation, 0u, 0, registration,
+                                       NULL);
+}
+
+int agxw_g17_compute_publish_dispatch_ex(uint8_t *graph, uint32_t generation, int pipelined,
+                                         const struct agxw_g17_compute_registration *registration)
 {
     if (!agxw_g17_compute_generation_admitted(generation))
         return AGXW_G17_COMPUTE_EINVAL;
-    if (!counters_at(graph, agxw_g17_compute_pointer_head(generation - 1u)) ||
+    if ((!pipelined && !counters_at(graph, agxw_g17_compute_pointer_head(generation - 1u))) ||
         !agxw_g17_compute_installed(graph, registration))
         return AGXW_G17_COMPUTE_EBUSY;
     put32(graph, POINTERS + 0x40u, agxw_g17_compute_pointer_head(generation));
     return 0;
 }
 
+int agxw_g17_compute_publish_dispatch(uint8_t *graph, uint32_t generation,
+                                      const struct agxw_g17_compute_registration *registration)
+{
+    return agxw_g17_compute_publish_dispatch_ex(graph, generation, 0, registration);
+}
+
+void agxw_g17_compute_read_completion_slot(const struct agxw_g17_compute_objects *objects,
+                                           const uint64_t signalled[2], uint32_t slot,
+                                           struct agxw_g17_compute_completion *out)
+{
+    const size_t sched_off = agxw_g17_compute_slot_sched_offset(slot);
+    const size_t sig_off = agxw_g17_compute_slot_signals_offset(slot);
+
+    memset(out, 0, sizeof(*out));
+    out->submitted = get32(objects->signals, 0);
+    out->completed = get32(objects->descriptor, sched_off + 0xcu);
+    out->linked = get32(objects->descriptor, sched_off + 0x94u);
+    out->list[0] = get64(objects->list, 0);
+    out->list[1] = get64(objects->list, 8);
+    out->stamp = get32(objects->signals, sig_off + 0x40u);
+    out->signalled[0] = signalled[0];
+    out->signalled[1] = signalled[1];
+}
+
 void agxw_g17_compute_read_completion(const struct agxw_g17_compute_objects *objects,
                                       const uint64_t signalled[2],
                                       struct agxw_g17_compute_completion *out)
 {
-    memset(out, 0, sizeof(*out));
-    out->submitted = get32(objects->signals, 0);
-    out->completed = get32(objects->descriptor, (size_t)(SCHEDULER - DESC) + 0xcu);
-    out->linked = get32(objects->descriptor, (size_t)(SCHEDULER - DESC) + 0x94u);
-    out->list[0] = get64(objects->list, 0);
-    out->list[1] = get64(objects->list, 8);
-    out->stamp = get32(objects->signals, 0x40);
-    out->signalled[0] = signalled[0];
-    out->signalled[1] = signalled[1];
+    agxw_g17_compute_read_completion_slot(objects, signalled, 0u, out);
+}
+
+int agxw_g17_compute_complete_slot(const struct agxw_g17_compute_objects *objects,
+                                   const uint64_t signalled[2], uint32_t generation,
+                                   uint32_t slot, int pipelined, int *done)
+{
+    struct agxw_g17_compute_completion c;
+    const uint32_t want = generation * 0x100u;
+
+    if (!agxw_g17_compute_generation_admitted(generation) || slot >= AGXW_G17_COMPUTE_MAX_INFLIGHT)
+        return AGXW_G17_COMPUTE_EINVAL;
+    agxw_g17_compute_read_completion_slot(objects, signalled, slot, &c);
+    if (pipelined)
+    {
+        *done = c.submitted == 1u && c.completed == 1u && c.linked == 0u && c.stamp == want &&
+                ((c.signalled[QUEUE_ID / 64u] >> (QUEUE_ID % 64u)) & 1u) != 0u;
+    }
+    else
+    {
+        *done = counters_at(objects->graph, agxw_g17_compute_pointer_head(generation)) &&
+                agxw_g17_compute_complete_at(&c, LIST, (uint8_t)QUEUE_ID, want) != 0;
+    }
+    return 0;
 }
 
 int agxw_g17_compute_complete(const struct agxw_g17_compute_objects *objects,
                               const uint64_t signalled[2], uint32_t generation, int *done)
 {
-    struct agxw_g17_compute_completion c;
+    return agxw_g17_compute_complete_slot(objects, signalled, generation, 0u, 0, done);
+}
 
-    if (!agxw_g17_compute_generation_admitted(generation))
-        return AGXW_G17_COMPUTE_EINVAL;
-    agxw_g17_compute_read_completion(objects, signalled, &c);
-    *done = counters_at(objects->graph, agxw_g17_compute_pointer_head(generation)) &&
-            agxw_g17_compute_complete_at(&c, LIST, (uint8_t)QUEUE_ID, generation * 0x100u) != 0;
-    return 0;
+int agxw_g17_compute_read_timestamps_slot(const struct agxw_g17_compute_objects *objects,
+                                          uint32_t slot, uint64_t *start_out,
+                                          uint64_t *end_out)
+{
+    const size_t sig_off = agxw_g17_compute_slot_signals_offset(slot);
+    if (objects == NULL || objects->signals == NULL || slot >= AGXW_G17_COMPUTE_MAX_INFLIGHT)
+        return 0;
+    if (start_out != NULL)
+        *start_out = get64(objects->signals, sig_off + COMPUTE_TIMESTAMPS_OFF);
+    if (end_out != NULL)
+        *end_out = get64(objects->signals, sig_off + COMPUTE_TIMESTAMPS_OFF + 8u);
+    return 1;
 }
 
 /* ---- resources.rs / live_boot.rs ----------------------------------------------------------- */

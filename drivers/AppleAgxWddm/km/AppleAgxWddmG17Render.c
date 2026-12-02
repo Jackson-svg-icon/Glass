@@ -91,6 +91,7 @@ typedef struct _AGXW_G17R_PENDING_SUBMIT {
      * (FAILURE-MODES-g17-compute.md F73). */
     struct ntasi_kmd_uapi_cmd_header Header;
     ULONG ContextId;
+    struct agxw_g17_compute_resource_plan ComputeResourcePlan;
     uint8_t Payload[AGXW_G17R_PAYLOAD_MAX];
 } AGXW_G17R_PENDING_SUBMIT;
 
@@ -420,10 +421,12 @@ typedef struct _AGXW_G17R_STATE {
     volatile LONG64 HwTaToFragGapTotalTicks;
     volatile LONG64 HwSpanCount;
     volatile LONG64 HwSpanTotalTicks;
+    volatile LONG64 HwComputeCount;
+    volatile LONG64 HwComputeTotalTicks;
     volatile LONG64 LastIrqQpc;
     volatile LONG64 FragDbToIrqCount;
     volatile LONG64 FragDbToIrqTotalUs;
-    /* 0.48.0.0: host performance effort (RegionC + 0xe4) & fanless SMC GPU
+    /* 0.48.0.0: host performance effort (25G76 RegionC + 0xe4) & fanless SMC GPU
      * thermal throttling + live Task Manager GPU temperature. */
     ULONG BoostEffort;             /* AgxwG17Effort (default 0x10000 = 1578 MHz boost) */
     ULONG IdleEffortHoldMs;        /* AgxwG17IdleEffortMs (default 120 ms normal / 32 ms warm+) */
@@ -1064,7 +1067,7 @@ static int AgxwG17rReadPhysical(void *Context, uint64_t Physical, void *Out, uin
     PVOID mapped;
 
     AGXW_UNUSED(Context);
-    if (Out == NULL || Bytes == 0u || Bytes > AGXW_G17_JOB_COMPUTE_STREAM_DISPATCH ||
+    if (Out == NULL || Bytes == 0u || Bytes > AGXW_G17R_PAGE ||
         KeGetCurrentIrql() > APC_LEVEL || Physical == 0u || Physical >= (UINT64_C(1) << 48) ||
         (Physical & (AGXW_G17R_PAGE - 1u)) + Bytes > AGXW_G17R_PAGE)
         return -1;
@@ -1401,17 +1404,17 @@ static VOID AgxwG17rPollSmcThermal(AGXW_G17R_STATE *St)
     {
         hotDc = gpuDc > dieDc ? gpuDc : dieDc;
         lvl = InterlockedCompareExchange(&St->ThermalLevel, 0, 0);
-        if (hotDc >= 930)
+        if (hotDc >= 950)
             lvl = 3;
-        else if (hotDc >= 860 && lvl < 2)
+        else if (hotDc >= 910 && lvl < 2)
             lvl = 2;
-        else if (hotDc >= 780 && lvl < 1)
+        else if (hotDc >= 860 && lvl < 1)
             lvl = 1;
-        if (lvl == 3 && hotDc <= 890)
+        if (lvl == 3 && hotDc <= 910)
             lvl = 2;
-        if (lvl == 2 && hotDc <= 820)
+        if (lvl == 2 && hotDc <= 870)
             lvl = 1;
-        if (lvl == 1 && hotDc <= 740)
+        if (lvl == 1 && hotDc <= 820)
             lvl = 0;
         (VOID)InterlockedExchange(&St->ThermalLevel, lvl);
         (VOID)InterlockedExchange(&St->ThermalEffortCap, (LONG)kCaps[lvl]);
@@ -1485,7 +1488,7 @@ VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter)
 
 static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, HANDLE Key)
 {
-    static const PCWSTR names[68] = {
+    static const PCWSTR names[71] = {
         L"AgxwG17IrqCount",        L"AgxwG17IrqArmed",        L"AgxwG17IsrEntries",
         L"AgxwG17IsrClaims",       L"AgxwG17IsrUnclaimed",    L"AgxwG17IsrGfxMsgs",
         L"AgxwG17IsrGfx1Msgs",     L"AgxwG17IsrWakeDpc",      L"AgxwG17IsrOverflow",
@@ -1508,13 +1511,14 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
         L"AgxwG17UmaSharedHits",   L"AgxwG17UmaRetirePending",L"AgxwG17ThermLevel",
         L"AgxwG17DieTempDeciC",    L"AgxwG17PipelineHits",    L"AgxwG17TargetGeomSwitches",
         L"AgxwG17PrepTargetAvgUs", L"AgxwG17HwTaToFragGapAvgTicks",
-        L"AgxwG17HwSpanAvgTicks",  L"AgxwG17TargetCacheHits", L"AgxwG17TargetCacheMisses"};
+        L"AgxwG17HwSpanAvgTicks",  L"AgxwG17TargetCacheHits", L"AgxwG17TargetCacheMisses",
+        L"AgxwG17HwComputeAvgTicks", L"AgxwG17LimiterLimit",  L"AgxwG17FreqF32"};
     UNICODE_STRING name;
-    ULONG values[68];
+    ULONG values[71];
     struct agxw_g17_perf_snapshot perf;
     LONG64 cnt, totalUs, prepCnt, prepUs, prepTgtCnt, prepTgtUs, taCnt, taUs, fragCnt, fragUs;
     LONG64 irqCnt, irqUs, hwTaCnt, hwTaTicks, hwFragCnt, hwFragTicks, dbIrqCnt, dbIrqUs;
-    LONG64 hwGapCnt, hwGapTicks, hwSpanCnt, hwSpanTicks;
+    LONG64 hwGapCnt, hwGapTicks, hwSpanCnt, hwSpanTicks, hwCompCnt, hwCompTicks;
     ULONG pmcRaised = 0u;
     LONG pmcStatus = 0;
     ULONG i;
@@ -1539,6 +1543,8 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     hwGapTicks = InterlockedCompareExchange64(&St->HwTaToFragGapTotalTicks, 0, 0);
     hwSpanCnt = InterlockedCompareExchange64(&St->HwSpanCount, 0, 0);
     hwSpanTicks = InterlockedCompareExchange64(&St->HwSpanTotalTicks, 0, 0);
+    hwCompCnt = InterlockedCompareExchange64(&St->HwComputeCount, 0, 0);
+    hwCompTicks = InterlockedCompareExchange64(&St->HwComputeTotalTicks, 0, 0);
     dbIrqCnt = InterlockedCompareExchange64(&St->FragDbToIrqCount, 0, 0);
     dbIrqUs = InterlockedCompareExchange64(&St->FragDbToIrqTotalUs, 0, 0);
     AgxwG17SessionPmcCounters(Adapter, &pmcRaised, &pmcStatus);
@@ -1612,6 +1618,9 @@ static VOID AgxwG17rWriteIrqCounts(AGXW_G17R_STATE *St, PAGXW_ADAPTER Adapter, H
     values[65] = hwSpanCnt > 0 ? (ULONG)(hwSpanTicks / hwSpanCnt) : 0u;
     values[66] = (ULONG)InterlockedCompareExchange(&St->TargetCacheHits, 0, 0);
     values[67] = (ULONG)InterlockedCompareExchange(&St->TargetCacheMisses, 0, 0);
+    values[68] = hwCompCnt > 0 ? (ULONG)(hwCompTicks / hwCompCnt) : 0u;
+    values[69] = perf.limiter_limit;
+    values[70] = perf.freq_f32_bits;
     for (i = 0; i < RTL_NUMBER_OF(values); i++)
     {
         RtlInitUnicodeString(&name, names[i]);
@@ -4273,7 +4282,9 @@ static NTSTATUS AgxwG17rOpenJob(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, uint32_t 
  * `ContextId` are the command's, for routing and refusal evidence. */
 static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slot,
                                 const struct ntasi_kmd_uapi_cmd_header *Header,
-                                const void *Payload, uint32_t Bytes, UINT Fence, ULONG ContextId,
+                                const void *Payload, uint32_t Bytes,
+                                const struct agxw_g17_compute_resource_plan *ComputeResourcePlan,
+                                UINT Fence, ULONG ContextId,
                                 AGXW_PRIMARY_WRITE_SET *PrimaryWrites,
                                 BOOLEAN SkipPrimaryRevalidate,
                                 BOOLEAN *Lost)
@@ -4370,7 +4381,7 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
                 St->SharedObjectCount = Vm->ObjectCount;
         }
     }
-    /* 0.48.0.0: publish active host effort floor (RegionC + 0xe4) capped by
+    /* 0.48.0.0: publish active host effort floor (25G76 RegionC + 0xe4) capped by
      * fanless SMC thermal guard before ringing the firmware doorbell so GFX1
      * boosts from 338 MHz P1 up to 1578 MHz P12 under load. */
     if (St->BoostEffort != 0u && St->Boot != NULL)
@@ -4383,14 +4394,15 @@ static NTSTATUS AgxwG17rPublish(AGXW_G17R_STATE *St, AGXW_G17R_VM *Vm, ULONG Slo
     }
     (VOID)InterlockedExchange64(&St->LastWorkTime, (LONG64)KeQueryInterruptTime());
     prepStart = KeQueryPerformanceCounter(&prepFreq);
-    result = compute ? agxw_g17_job_submit_compute(Vm->Job, Payload, Bytes, Fence)
+    result = compute ? agxw_g17_job_submit_compute_ex(Vm->Job, Payload, Bytes,
+                                                      ComputeResourcePlan, Fence)
                      : agxw_g17_job_submit(Vm->Job, Payload, Bytes, Fence, NULL);
 completed:
     if (result == 0)
     {
         LARGE_INTEGER doorbellQpc = KeQueryPerformanceCounter(NULL);
         const uint32_t submittedGen =
-            compute ? Vm->Job->inflight_generation : Vm->Job->submitted_generation;
+            compute ? Vm->Job->compute_submitted_generation : Vm->Job->submitted_generation;
         const LONGLONG fragQpc =
             (!compute && Vm->InflightCount == 0u &&
              Vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA)
@@ -4669,13 +4681,16 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
 {
     AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
     struct ntasi_kmd_uapi_cmd_header header;
+    struct agxw_g17_compute_resource_plan computeResourcePlan;
     AGXW_G17R_VM *vm;
     const uint8_t *payload;
+    uint32_t cmdOffset = 0u;
     ULONG where;
     BOOLEAN first = FALSE, lost = FALSE, compute;
     NTSTATUS status;
     AGXW_PRIMARY_WRITE_SET *primaryWrites = NULL;
 
+    RtlZeroMemory(&computeResourcePlan, sizeof(computeResourcePlan));
     if (ArmPoll != NULL)
         *ArmPoll = FALSE;
     if (WakeTaWatch != NULL)
@@ -4698,14 +4713,9 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                        STATUS_DEVICE_HARDWARE_ERROR, where, SubmissionFenceId);
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    /* Exactly one drm_asahi RENDER or COMPUTE command (GET_PARAMS publishes
-     * max_commands_per_submission = 1), whose barriers are NONE or 0 as Linux
-     * admits for a submit's first command: nothing earlier in the submit to
-     * wait on (Mesa turns NONE into 0 on the last slice of a split batch, and
-     * its split compute streams wait on the previous one with 0). The header
-     * is read only after CmdbufSize covers it (fix 4). On M5 a compute is one
-     * header and the 128-byte drm_asahi_cmd_compute: no SET_COMPUTE_
-     * ATTACHMENTS (FAILURE-MODES-g17-compute.md F2, F68-F70). */
+    /* One drm_asahi RENDER or COMPUTE command, optionally preceded for COMPUTE
+     * by one DRM_ASAHI_SET_COMPUTE_RESOURCES software header describing per-
+     * dispatch USC storage demand. */
     if (CmdbufSize < sizeof(header))
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_HEADER,
@@ -4713,6 +4723,38 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         return STATUS_INVALID_PARAMETER;
     }
     RtlCopyMemory(&header, Cmdbuf, sizeof(header));
+    if (header.cmd_type == AGXW_G17_UAPI_CMD_SET_COMPUTE_RESOURCES)
+    {
+        const uint32_t resBytes = header.size;
+        int planErr;
+        if (agxw_g17_single_command_barriers(header.vdm_barrier, header.cdm_barrier) != 0 ||
+            (uint64_t)sizeof(header) + (uint64_t)resBytes + (uint64_t)sizeof(header) >
+                (uint64_t)CmdbufSize)
+        {
+            AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_HEADER,
+                           STATUS_INVALID_PARAMETER, where,
+                           resBytes | ((ULONGLONG)CmdbufSize << 32));
+            return STATUS_INVALID_PARAMETER;
+        }
+        planErr = agxw_g17_compute_plan_resources(Cmdbuf + sizeof(header), resBytes,
+                                                  UINT64_C(19) * UINT64_C(0x200000),
+                                                  &computeResourcePlan);
+        if (planErr != 0)
+        {
+            AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_COMPUTE_REFUSED, planErr,
+                           where, resBytes);
+            return planErr == AGXW_G17_COMPUTE_ENOTSUPP ? STATUS_NOT_SUPPORTED
+                                                        : STATUS_INVALID_PARAMETER;
+        }
+        cmdOffset = (uint32_t)sizeof(header) + resBytes;
+        RtlCopyMemory(&header, Cmdbuf + cmdOffset, sizeof(header));
+        if (header.cmd_type != NTASI_KMD_UAPI_CMD_COMPUTE)
+        {
+            AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_TYPE, STATUS_NOT_SUPPORTED,
+                           where, header.cmd_type | ((ULONGLONG)header.size << 16));
+            return STATUS_NOT_SUPPORTED;
+        }
+    }
     if (header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER && header.cmd_type != NTASI_KMD_UAPI_CMD_COMPUTE)
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_TYPE, STATUS_NOT_SUPPORTED,
@@ -4723,7 +4765,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     if (agxw_g17_single_command_barriers(header.vdm_barrier, header.cdm_barrier) != 0 ||
         header.size == 0u ||
         header.size > AGXW_G17R_PAYLOAD_MAX ||
-        (uint32_t)sizeof(header) + header.size != CmdbufSize)
+        cmdOffset + (uint32_t)sizeof(header) + header.size != CmdbufSize)
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_CMD_HEADER,
                        STATUS_INVALID_PARAMETER, where,
@@ -4733,9 +4775,9 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         /* F69, F70: a compute's framing refusal is evidence too. */
         if (compute)
         {
-            const uint32_t received = CmdbufSize - (uint32_t)sizeof(header);
+            const uint32_t received = CmdbufSize - cmdOffset - (uint32_t)sizeof(header);
             AgxwG17rNoteComputeRefusal(
-                st, vm, VmId, &header, Cmdbuf + sizeof(header),
+                st, vm, VmId, &header, Cmdbuf + cmdOffset + sizeof(header),
                 received > AGXW_G17R_PAYLOAD_MAX ? AGXW_G17R_PAYLOAD_MAX : received,
                 SubmissionFenceId, Context->ContextId, AGXW_G17_JOB_COMPUTE_STEP_FRAMING,
                 AGXW_G17_JOB_ERR_TRANSLATE,
@@ -4745,7 +4787,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         }
         return STATUS_INVALID_PARAMETER;
     }
-    payload = Cmdbuf + sizeof(header);
+    payload = Cmdbuf + cmdOffset + sizeof(header);
     if (!vm->Assigned || !vm->Published)
     {
         AgxwG17rRecord(st, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_VM_NOT_PUBLISHED,
@@ -4819,11 +4861,10 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                                                     &primaryWrites);
             if (!NT_SUCCESS(status))
                 return status;
-            /* Wave 5 (Option 2A): pipeline same-VM, same-geometry paired renders
-             * directly onto the live hardware ring (up to depth 8) with explicit
-             * SKSM barrier TA(N+1) -> Frag(N), eliminating host round-trip bubbles. */
-            if (!compute &&
-                st->InflightSlot == VmId &&
+            /* Wave 5 (Option 2A) + Depth-8 Compute Pipelining: pipeline same-VM
+             * paired renders OR compute dispatches directly onto the live
+             * hardware ring (up to depth 8), eliminating host round-trip bubbles. */
+            if (st->InflightSlot == VmId &&
                 st->PendingCount == 0u &&
                 st->SharedJobOwner == VmId &&
                 st->ActiveSlot == VmId &&
@@ -4833,9 +4874,11 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
                 !AgxwPrimaryWritesHasStandardPrimary(primaryWrites) &&
                 !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
-                agxw_g17_job_can_pipeline(vm->Job, payload, header.size) != 0)
+                (compute ? (agxw_g17_job_can_pipeline_compute(vm->Job) != 0)
+                         : (agxw_g17_job_can_pipeline(vm->Job, payload, header.size) != 0)))
             {
                 status = AgxwG17rPublish(st, vm, VmId, &header, payload, header.size,
+                                         compute ? &computeResourcePlan : NULL,
                                          SubmissionFenceId, Context->ContextId, primaryWrites,
                                          TRUE, &lost);
                 if (lost)
@@ -4867,6 +4910,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
                 p->Bytes = header.size;
                 p->Header = header;
                 p->ContextId = Context->ContextId;
+                p->ComputeResourcePlan = computeResourcePlan;
                 p->PrimaryWrites = primaryWrites;
                 RtlCopyMemory(p->Payload, payload, header.size);
                 st->PendingCount++;
@@ -4940,7 +4984,6 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
     if (!NT_SUCCESS(status)) return status;
     {
         const BOOLEAN legacyPipeline =
-            !compute &&
             vm->InflightCount > 0u &&
             vm->PendingCount == 0u &&
             vm->Job != NULL &&
@@ -4948,7 +4991,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
             !AgxwPrimaryWritesHasStandardPrimary(primaryWrites) &&
             !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
-            agxw_g17_job_can_pipeline(vm->Job, payload, header.size) != 0;
+            (compute ? (agxw_g17_job_can_pipeline_compute(vm->Job) != 0)
+                     : (agxw_g17_job_can_pipeline(vm->Job, payload, header.size) != 0));
         if ((vm->Inflight || vm->PendingCount != 0u) && !legacyPipeline)
         {
             /* Legacy stand-in per-VM pending queue (SharedContext == 0). */
@@ -4959,6 +5003,7 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             p->Bytes = header.size;
             p->Header = header;
             p->ContextId = Context->ContextId;
+            p->ComputeResourcePlan = computeResourcePlan;
             p->PrimaryWrites = primaryWrites;
             RtlCopyMemory(p->Payload, payload, header.size);
             vm->PendingCount++;
@@ -4971,7 +5016,8 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
         }
         /* Generation 1 repeats the command open translated (the replayed path). */
         status = AgxwG17rPublish(st, vm, VmId, &header, first && !compute ? NULL : payload,
-                                 first && !compute ? 0u : header.size, SubmissionFenceId,
+                                 first && !compute ? 0u : header.size,
+                                 compute ? &computeResourcePlan : NULL, SubmissionFenceId,
                                  Context->ContextId, primaryWrites, TRUE, &lost);
         if (lost)
         {
@@ -5458,9 +5504,12 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
         BOOLEAN lost = FALSE;
         NTSTATUS status;
 
-        if (p->Slot != Slot || p->Header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER ||
+        const BOOLEAN pCompute = p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE;
+        if (p->Slot != Slot ||
+            (p->Header.cmd_type != NTASI_KMD_UAPI_CMD_RENDER && !pCompute) ||
             AgxwPrimaryWritesHasStandardPrimary(p->PrimaryWrites) ||
-            agxw_g17_job_can_pipeline(vm->Job, p->Payload, p->Bytes) == 0)
+            (pCompute ? (agxw_g17_job_can_pipeline_compute(vm->Job) == 0)
+                      : (agxw_g17_job_can_pipeline(vm->Job, p->Payload, p->Bytes) == 0)))
             break;
         primaryWrites = p->PrimaryWrites;
         p->PrimaryWrites = NULL;
@@ -5470,6 +5519,7 @@ static int AgxwG17rRefillPipelineLocked(AGXW_G17R_STATE *St, ULONG Slot)
             vm->PendingCount--;
         f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, Slot);
         status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
+                                 pCompute ? &p->ComputeResourcePlan : NULL,
                                  p->Fence, p->ContextId, primaryWrites, FALSE, &lost);
         if (NT_SUCCESS(status))
         {
@@ -5527,8 +5577,11 @@ static int AgxwG17rDrainPendingLocked(AGXW_G17R_STATE *St)
                 status = AgxwG17rHandOffToVmLocked(St, nextVm, nextSlot, AGXW_G17_DDI_SERVICE,
                                                    p->ContextId, &lost);
             if (NT_SUCCESS(status))
-                status = AgxwG17rPublish(St, nextVm, nextSlot, &p->Header, p->Payload, p->Bytes,
-                                         p->Fence, p->ContextId, primaryWrites, FALSE, &lost);
+                status = AgxwG17rPublish(
+                    St, nextVm, nextSlot, &p->Header, p->Payload, p->Bytes,
+                    p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE ? &p->ComputeResourcePlan
+                                                                     : NULL,
+                    p->Fence, p->ContextId, primaryWrites, FALSE, &lost);
         }
         if (NT_SUCCESS(status))
         {
@@ -5576,6 +5629,7 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
         const uint32_t headGen = headSlot->Generation;
         const BOOLEAN wasTa = (vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_TA);
         const BOOLEAN wasDraw = (vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_DRAW);
+        const BOOLEAN wasCompute = (vm->Job->inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE);
         struct agxw_vm_g17_fence *f;
         uint64_t tag = 0;
         int result;
@@ -5612,7 +5666,7 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
          * slightly before all GPU completion memory fields finish settling across
          * the SoC fabric, spin briefly (<= 50 us) to retire immediately rather
          * than waiting for the fallback timer. */
-        if (wasDraw && result == AGXW_G17_JOB_SERVICE_PENDING &&
+        if ((wasDraw || wasCompute) && result == AGXW_G17_JOB_SERVICE_PENDING &&
             agxw_g17_job_needs_settle(vm->Job) != 0)
         {
             for (ULONG settle = 0u; settle < 10u; settle++)
@@ -5669,11 +5723,24 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
                 }
             }
         }
+        if (wasCompute && result == AGXW_G17_JOB_SERVICE_RETIRED)
+        {
+            uint64_t cStart = 0u, cEnd = 0u;
+            KeMemoryBarrier();
+            if (agxw_g17_job_read_compute_timestamps(vm->Job, headGen, &cStart, &cEnd) &&
+                cStart != 0u && cEnd > cStart && (cEnd - cStart) < UINT64_C(0x100000000))
+            {
+                (VOID)InterlockedIncrement64(&St->HwComputeCount);
+                (VOID)InterlockedExchangeAdd64(&St->HwComputeTotalTicks, (LONG64)(cEnd - cStart));
+            }
+        }
         if (headSlot->PrimaryWrites != NULL && result >= 0)
         {
             const BOOLEAN retiredProven =
                 vm->InflightCount > 1u
-                    ? (agxw_g17_job_generation_retired_proven(vm->Job, headGen) != 0)
+                    ? ((headSlot->Compute
+                            ? agxw_g17_job_compute_generation_retired_proven(vm->Job, headGen)
+                            : agxw_g17_job_generation_retired_proven(vm->Job, headGen)) != 0)
                     : (agxw_g17_job_retirement_proven(vm->Job) != 0);
             if (result != AGXW_G17_JOB_SERVICE_RETIRED || tag != headFence ||
                 !retiredProven ||
@@ -5768,15 +5835,18 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
     while (vm->Pending != NULL && vm->PendingCount != 0u &&
            (!vm->Inflight ||
             (vm->InflightCount < AGXW_G17_JOB_MAX_INFLIGHT &&
-             vm->Pending[vm->PendingHead].Header.cmd_type == NTASI_KMD_UAPI_CMD_RENDER &&
              !AgxwPrimaryWritesHasStandardPrimary(vm->Pending[vm->PendingHead].PrimaryWrites) &&
              !AgxwG17rVmHasStandardPrimaryInflight(vm) &&
-             agxw_g17_job_can_pipeline(vm->Job, vm->Pending[vm->PendingHead].Payload,
-                                       vm->Pending[vm->PendingHead].Bytes) != 0)))
+             (vm->Pending[vm->PendingHead].Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE
+                  ? (agxw_g17_job_can_pipeline_compute(vm->Job) != 0)
+                  : (vm->Pending[vm->PendingHead].Header.cmd_type == NTASI_KMD_UAPI_CMD_RENDER &&
+                     agxw_g17_job_can_pipeline(vm->Job, vm->Pending[vm->PendingHead].Payload,
+                                               vm->Pending[vm->PendingHead].Bytes) != 0)))))
     {
         AGXW_G17R_PENDING_SUBMIT *p = &vm->Pending[vm->PendingHead];
         AGXW_PRIMARY_WRITE_SET *primaryWrites = p->PrimaryWrites;
         const BOOLEAN wasPipelined = vm->InflightCount > 0u;
+        const BOOLEAN pCompute = p->Header.cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE;
         struct agxw_vm_g17_fence *f;
         BOOLEAN lost = FALSE;
         NTSTATUS status;
@@ -5785,7 +5855,8 @@ static int AgxwG17rServiceSlotLocked(AGXW_G17R_STATE *St, ULONG Slot, BOOLEAN De
         vm->PendingHead = (vm->PendingHead + 1u) % AGXW_G17R_PENDING;
         vm->PendingCount--;
         f = agxw_vm_g17_fence_find(&St->Fences, p->Fence, Slot);
-        status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes, p->Fence,
+        status = AgxwG17rPublish(St, vm, Slot, &p->Header, p->Payload, p->Bytes,
+                                 pCompute ? &p->ComputeResourcePlan : NULL, p->Fence,
                                  p->ContextId, primaryWrites, FALSE, &lost);
         if (NT_SUCCESS(status))
         {
@@ -6059,6 +6130,7 @@ static BOOLEAN AgxwG17rNotifyHeads(AGXW_G17R_STATE *St, BOOLEAN HasInitialHead,
             {
                 (VOID)agxw_vm_g17_fence_pop(&St->Fences, head.fence);
                 AgxwG17rSyncOutstanding(St);
+                AgxwG17rSyncHeadNotifyLocked(St);
                 popped = TRUE;
                 if (St->Fences.count == 0u)
                     (VOID)InterlockedExchange(&St->JournalDirty, 1); /* quiescent: background flush */

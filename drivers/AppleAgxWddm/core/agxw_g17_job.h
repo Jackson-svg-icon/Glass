@@ -478,6 +478,7 @@ enum agxw_g17_job_compute_step {
  * terminator; or a flush and the terminator. */
 #define AGXW_G17_JOB_COMPUTE_STREAM_DISPATCH 48u
 #define AGXW_G17_JOB_COMPUTE_STREAM_FLUSH 8u
+#define AGXW_G17_JOB_COMPUTE_STREAM_MAX 65536u
 struct agxw_g17_job_refusal {
     int32_t status;           /* 0, or AGXW_G17_JOB_ERR_TRANSLATE: the check refused */
     int32_t translate_status; /* agxw_g17_translate_render's (0: it accepted) */
@@ -615,13 +616,14 @@ struct agxw_g17_job {
      * inflight_generation (its compute generation), inflight_tag and the
      * COMPUTE phases, so nothing else publishes or hands the job off. */
     struct agxw_g17_job_memory compute_descriptor, compute_entry, compute_signals, compute_graph,
-        compute_list;
+        compute_list, compute_desc_ring;
     struct agxw_g17_translated_compute compute_command; /* the last command the check admitted */
     uint32_t compute_generation; /* last retired compute generation (0 = none) */
     uint32_t compute_owner;      /* 1 from the first queue-12 mapping on (one owner per boot) */
     uint32_t compute_installed;  /* 1 once the install retired */
     uint32_t compute_polls;      /* service calls in the compute phase in flight */
     uint64_t compute_since;      /* ops counter at that phase's doorbell */
+    uint8_t word_scan_buf[4096]; /* scratch buffer for 4 KiB linear CDM stream validation */
     uint32_t compute_submits;    /* computes published */
     uint32_t compute_retired;    /* computes retired */
     uint32_t common_ready;      /* real context/USC/storage/control owner */
@@ -633,11 +635,19 @@ struct agxw_g17_job {
     uint8_t queues_installed;
     uint8_t prepared_valid;
     uint8_t prepared_pipelined;
-    uint8_t reserved_cache[1];
+    uint8_t compute_prepared_valid;
     uint32_t prepared_generation;
     const void *prepared_command;
     size_t prepared_command_bytes;
     const struct agxw_kernel_uat_mapper *prepared_vm;
+    const void *compute_prepared_payload;
+    size_t compute_prepared_bytes;
+    const struct agxw_kernel_uat_mapper *compute_prepared_vm;
+    struct agxw_g17_translated_compute compute_prepared;
+    uint8_t compute_reg_valid;
+    uint8_t reserved_compute_reg[3];
+    struct agxw_g17_compute_registration compute_reg_cached;
+    uint8_t compute_desc_staging[AGXW_G17_COMPUTE_DESCRIPTOR_BYTES];
     /* Heap-resident scratch buffers for collect/scrub/rebind object census so
      * raising AGXW_G17_JOB_PB_BLOCKS_MAX adds zero bytes to kernel stacks. */
     struct agxw_g17_job_object *scratch_objects[AGXW_G17_JOB_MAX_USER_OBJECTS];
@@ -653,6 +663,7 @@ struct agxw_g17_job {
     uint32_t inflight_tail;
     uint32_t inflight_count;
     uint32_t submitted_generation;
+    uint32_t compute_submitted_generation;
     uint32_t template_slot;
 };
 
@@ -804,10 +815,14 @@ int agxw_g17_job_retirement_proven(struct agxw_g17_job *job);
  * idle (inflight_count == 0), or per-slot scheduler + progress stamps +
  * signalled proof when generation retired ahead of newer pipelined work. */
 int agxw_g17_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
+int agxw_g17_job_compute_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
 /* Wave 5 (Option 2A): 1 iff `command` is a paired same-VM render matching
  * job->parameters (width, height, layers, utile_config) that can be published
  * onto the live hardware ring behind an in-flight render generation. */
 int agxw_g17_job_can_pipeline(const struct agxw_g17_job *job, const void *command, size_t bytes);
+/* Depth-8 same-VM on-chip compute pipelining: 1 iff Queue 12 is installed,
+ * currently running compute work on this VM, and has a free pipeline slot. */
+int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *job);
 /* 1 when the oldest in-flight paired draw has visible per-slot fragment
  * completion (STAMPS_A/B == gen * 0x100 or scheduler completed == 2) while
  * JOB_LIST / outer / inner are still settling. */
@@ -817,6 +832,9 @@ int agxw_g17_job_needs_settle(const struct agxw_g17_job *job);
 int agxw_g17_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                  uint64_t *ta_start, uint64_t *ta_end,
                                  uint64_t *frag_start, uint64_t *frag_end);
+/* Read hardware start/end timestamps for compute `generation`'s pipeline slot. */
+int agxw_g17_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_t generation,
+                                         uint64_t *start_out, uint64_t *end_out);
 /* Hand the retired session to `vm`: same context (the queues, channel
  * configs and descriptors name it), so vm->context must be the job's and
  * its owner publishes TTBAT[context] = (vm->ttb0, vm->ttb1) itself. Every
@@ -927,6 +945,9 @@ void agxw_g17_job_compute_evidence(const struct agxw_g17_job *job, const void *p
  * queue-12 mapping or write on faults the session (device lost). */
 int agxw_g17_job_submit_compute(struct agxw_g17_job *job, const void *payload, size_t bytes,
                                 uint64_t tag);
+int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *job, const void *payload, size_t bytes,
+                                   const struct agxw_g17_compute_resource_plan *resource_plan,
+                                   uint64_t tag);
 /* One bounded step for the generation in flight: services the firmware,
  * publishes a split generation's fragment record once its TA retired, and
  * reports retirement (*tag) or a failure (faulted, terminal). A compute: the

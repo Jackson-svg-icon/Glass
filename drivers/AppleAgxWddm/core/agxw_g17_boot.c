@@ -2291,8 +2291,10 @@ int agxw_g17_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
     rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
     if (rc == NULL)
         return AGXW_G17_BOOT_ERR_STATE;
-    /* Linux M5 contract: write effort_override (0xe8) = 0 right before effort
-     * (0xe4), then publish to GFX1 via full system barrier. */
+    /* 25G76 M5 Region C layout is unshifted (common26 shifts >=0x38 by +4 to
+     * 0xe8/0xec, see Linux m5/initdata.rs encode_common26_region_c). On 25G76
+     * effort_override is 0xe8 and effort is 0xe4. Write override=0 first, then
+     * effort, publishing via full system barrier. */
     st32(rc, 0xe8u, 0u);
     if (b->ops.barrier)
         b->ops.barrier(b->ops.context);
@@ -2330,9 +2332,9 @@ int agxw_g17_boot_read_perf(const struct agxw_g17_boot *b,
     out->max_pstate = max_ps;
     out->limiter_mask = ld32(sh, 0x5284u);
     out->limiter_limit = ld32(sh, 0x5288u);
-    out->freq_f32_bits = ld32(sh, 0x5294u);
-    out->gpu_power_mw = ld32(sh, 0x5d14u);
-    out->temp_c_raw = ld32(sh, 0x53f8u);
+    out->freq_f32_bits = ld32(sh, 0x52dcu);
+    out->gpu_power_mw = ld32(sh, 0x5d00u);
+    out->temp_c_raw = ld32(sh, 0x754cu);
     out->max_freq_mhz = ld32(sh, 0x74e4u);
     out->effort = b->current_effort;
 

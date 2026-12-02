@@ -13,7 +13,7 @@
 #define GPU_GENERATION 17u    /* hw::GpuGen::G17 */
 #define GPU_VARIANT 0x47u     /* hw::GpuVariant::G ('G') */
 #define CHIP_ID 0x8142u       /* T8142 */
-#define MAX_FREQUENCY_KHZ 0u  /* "Dynamic M5 clock policy is not implemented." */
+#define MAX_FREQUENCY_KHZ 1578000u /* J813 M5 P12 top operating point (1578 MHz) */
 #define USC_GENERATION 3u     /* AGX3 */
 #define GPU_HAL_GENERATION 300u /* DRM_ASAHI_GPU_HAL_300 */
 #define MAX_COMMANDS 1u       /* "One hardware command per submission." */
@@ -135,13 +135,15 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
      * residency budgets): zero, "no driver limit". */
     out->memory_limit = 0u;
     out->client_memory_limit = 0u;
-    /* gpu.rs feature_flags. WINDOWS: Linux adds VM_STATUS | VM_STATUS_MIRROR
-     * (supports_vm_status); this KMD has no VM_STATUS parameter group (the
-     * escape carries no param_group), so neither bit is set. No queue_limits:
-     * no INDEPENDENT_QUEUES, as on Linux. SOFT_FAULTS as Linux m5 reports it
-     * (module default fault_control 0xb): the KMD boots the same 25G76 init
-     * data, which programs no fault control on either OS. */
-    out->features = AGXW_G17_FEATURE_SOFT_FAULTS;
+    /* gpu.rs feature_flags. Advertise M5 compute features implemented by the
+     * J813 G17 compute path: SOFT_FAULTS, COMPUTE_MATRIX (16x16x16 AGX3C
+     * matrix ops), COMPUTE_RESOURCES (SET_COMPUTE_RESOURCES per-dispatch
+     * USC storage planning), and COMPUTE_VISIBLE_COMPLETION (memory-scoped
+     * strong completion flush on CDM streams). */
+    out->features = AGXW_G17_FEATURE_SOFT_FAULTS |
+                    AGXW_G17_FEATURE_COMPUTE_MATRIX |
+                    AGXW_G17_FEATURE_COMPUTE_RESOURCES |
+                    AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION;
     return 0;
 }
 

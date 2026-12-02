@@ -7,6 +7,7 @@
  * Exercises production core/agxw_g17_job.c directly over an in-memory UAT +
  * minimal firmware stub (zero WDK headers, strict C11, ASan/UBSan clean).
  */
+#include "agxw_g17_compute.h"
 #include "agxw_g17_job.h"
 #include "agxw_g17_sksm.h"
 #include "agxw_g17_translate.h"
@@ -1107,12 +1108,381 @@ static void test_uat_table_recycle_churn(void)
     free(p);
 }
 
+/* ---- Iteration 3: M5 compute resources, matrix ops, and depth-8 compute pipelining ---- */
+
+static int test_read_physical(void *ctx, uint64_t pa, void *out, uint32_t bytes)
+{
+    struct test_env *e = (struct test_env *)ctx;
+    for (uint32_t i = 0; i < e->alloc_count; i++)
+    {
+        const struct alloc_rec *a = &e->allocs[i];
+        if (pa >= a->pa && pa + bytes <= a->pa + a->bytes)
+        {
+            memcpy(out, (const uint8_t *)a->ptr + (pa - a->pa), bytes);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void build_compute_cmd(uint8_t out[AGXW_G17_UAPI_COMPUTE_SIZE], uint32_t flags,
+                              uint64_t cdm_va, uint64_t cdm_bytes)
+{
+    memset(out, 0, AGXW_G17_UAPI_COMPUTE_SIZE);
+    wr32(out, 0x00u, flags);
+    wr64(out, 0x08u, cdm_va);
+    wr64(out, 0x10u, cdm_va + cdm_bytes);
+}
+
+static void write_valid_cdm_stream(uint8_t *page)
+{
+    /* Minimal valid M5 direct compute launch (40 B) + strong flush (4 B) + terminate (4 B) = 48 B. */
+    memset(page, 0, 48u);
+    wr32(page, 0x0cu, 0x40000001u); /* word 3: program ptr control */
+    wr32(page, 0x1cu, 32u);         /* word 7: local_x */
+    wr32(page, 0x20u, 1u);          /* word 8: local_y */
+    wr32(page, 0x24u, 1u);          /* word 9: local_z */
+    wr32(page, 0x28u, 0x6000017eu); /* strong memory-scoped CDM barrier */
+    wr32(page, 0x2cu, 0x40000000u); /* CDM terminate */
+}
+
+static void fw_ack_compute_install(struct test_env *e)
+{
+    const size_t reg_off = TEST_REGISTRATION + (size_t)AGXW_G17_COMPUTE_QUEUE_ID * 0x28u;
+    wr64(e->gfx_data, reg_off + 0x00u, 1u);
+    wr64(e->gfx_data, reg_off + 0x08u, AGXW_G17_COMPUTE_ENTRY);
+    wr64(e->gfx_data, reg_off + 0x10u, AGXW_G17_COMPUTE_ENTRY_LOW);
+    wr64(e->gfx_data, reg_off + 0x18u, UINT64_C(4) << 32);
+    wr64(e->gfx_data, reg_off + 0x20u, 2u);
+    wr64(e->gfx_data, TEST_SCHEDULER_POINTERS + (size_t)AGXW_G17_COMPUTE_QUEUE_ID * 8u,
+         AGXW_G17_COMPUTE_GRAPH + AGXW_G17_COMPUTE_CONTROL);
+    wr32(e->job.compute_graph.cpu, AGXW_G17_COMPUTE_CONTROL, 0x00040100u);
+    wr64(e->job.compute_graph.cpu, AGXW_G17_COMPUTE_CONTROL + 0x12u,
+         UINT64_C(1) << AGXW_G17_COMPUTE_QUEUE_ID);
+    wr32(e->job.compute_graph.cpu, AGXW_G17_COMPUTE_POINTERS + 0x00u, 1u);
+    wr32(e->job.compute_graph.cpu, AGXW_G17_COMPUTE_POINTERS + 0x30u, 1u);
+    wr32(e->priv_cluster, TEST_OUTER_STATE + 0u * TEST_OUTER_SPACING, e->job.outer_head);
+    wr32(e->priv_cluster, TEST_OUTER_STATE + 1u * TEST_OUTER_SPACING, e->job.outer_head);
+}
+
+static void fw_complete_compute_gen(struct test_env *e, uint32_t gen, int drain_to_idle,
+                                    uint64_t ts_start, uint64_t ts_end)
+{
+    const uint32_t slot = (gen - 1u) & (AGXW_G17_COMPUTE_MAX_INFLIGHT - 1u);
+    const size_t sched_off = agxw_g17_compute_slot_sched_offset(slot);
+    const size_t sig_off = agxw_g17_compute_slot_signals_offset(slot);
+    const uint32_t head = agxw_g17_compute_pointer_head(gen);
+
+    wr64(e->job.compute_signals.cpu, sig_off + 0x100u, ts_start);
+    wr64(e->job.compute_signals.cpu, sig_off + 0x108u, ts_end);
+    wr32(e->job.compute_signals.cpu, sig_off + 0x40u, gen * 0x100u);
+    wr32(e->job.compute_descriptor.cpu, sched_off + 0x0cu, 1u);
+    wr32(e->job.compute_descriptor.cpu, sched_off + 0x94u, 0u);
+    e->boot.signalled[0] |= (UINT64_C(1) << AGXW_G17_COMPUTE_QUEUE_ID);
+
+    if (drain_to_idle)
+    {
+        wr32(e->job.compute_graph.cpu, AGXW_G17_COMPUTE_POINTERS + 0x00u, head);
+        wr32(e->job.compute_graph.cpu, AGXW_G17_COMPUTE_POINTERS + 0x30u, head);
+        wr64(e->job.compute_list.cpu, 0u, 0u);
+        wr64(e->job.compute_list.cpu, 8u, AGXW_G17_COMPUTE_LIST);
+        wr32(e->priv_cluster, TEST_OUTER_STATE + 0u * TEST_OUTER_SPACING, e->job.outer_head);
+        wr32(e->priv_cluster, TEST_OUTER_STATE + 1u * TEST_OUTER_SPACING, e->job.outer_head);
+    }
+    else
+    {
+        wr64(e->job.compute_list.cpu, 0u, UINT64_C(0xdeadbeef));
+        wr64(e->job.compute_list.cpu, 8u, AGXW_G17_COMPUTE_LIST + 0x100u);
+    }
+}
+
+static void test_compute_resource_planning(void)
+{
+    struct agxw_g17_compute_resource_plan plan;
+    struct agxw_g17_uapi_compute_program progs[2];
+    const uint64_t usc_cap = UINT64_C(19) * UINT64_C(0x200000);
+
+    /* Empty resource list (flush-only compute stream) -> succeeds with valid == 0. */
+    check(agxw_g17_compute_plan_resources(NULL, 0u, usc_cap, &plan) == 0 && plan.valid == 0u,
+          "compute_plan: empty resource list valid==0");
+
+    /* Single normal program (64 B primary, 1024 threads, no shared). */
+    memset(progs, 0, sizeof(progs));
+    progs[0].primary_bytes = 64u;
+    progs[0].threads = 1024u;
+    check(agxw_g17_compute_plan_resources((const uint8_t *)progs, sizeof(progs[0]), usc_cap,
+                                          &plan) == 0,
+          "compute_plan: normal 1024-thread program succeeds");
+    check(plan.valid == 1u && plan.resource_flags == UINT64_C(0x54b) &&
+              plan.pressure >= 96u && plan.pressure <= 512u && plan.minimum_bytes <= usc_cap,
+          "compute_plan: normal program produces resource_flags=0x54b and clamped pressure");
+
+    /* Multi-program with high scratch (4 KiB/thread -> 128 KiB/warp -> primary_large=3) and 32 KiB shared. */
+    progs[1].primary_bytes = 4096u;
+    progs[1].threadgroup_bytes = 32768u;
+    progs[1].threads = 256u;
+    check(agxw_g17_compute_plan_resources((const uint8_t *)progs, sizeof(progs), usc_cap, &plan) ==
+              0,
+          "compute_plan: multi-program with scratch+shared succeeds");
+    check(plan.valid == 1u && ((plan.resource_flags >> 10) & 0xffu) == 3u &&
+              ((plan.resource_flags >> 22) & 0x3u) == 1u && plan.minimum_bytes <= usc_cap,
+          "compute_plan: multi-program folds max primary_large=3 and shared_large=1");
+
+    /* Capacity exceeded -> AGXW_G17_COMPUTE_ENOTSUPP. */
+    check(agxw_g17_compute_plan_resources((const uint8_t *)progs, sizeof(progs), 4096u, &plan) ==
+              AGXW_G17_COMPUTE_ENOTSUPP,
+          "compute_plan: capacity exceeded returns ENOTSUPP");
+
+    /* Invalid inputs: zero threads, nonzero flags, bad stride. */
+    progs[0].threads = 0u;
+    check(agxw_g17_compute_plan_resources((const uint8_t *)progs, sizeof(progs[0]), usc_cap,
+                                          &plan) == AGXW_G17_COMPUTE_EINVAL,
+          "compute_plan: threads==0 rejected");
+    progs[0].threads = 64u;
+    progs[0].flags = 1u;
+    check(agxw_g17_compute_plan_resources((const uint8_t *)progs, sizeof(progs[0]), usc_cap,
+                                          &plan) == AGXW_G17_COMPUTE_EINVAL,
+          "compute_plan: nonzero flags rejected");
+    check(agxw_g17_compute_plan_resources((const uint8_t *)progs, 12u, usc_cap, &plan) ==
+              AGXW_G17_COMPUTE_EINVAL,
+          "compute_plan: unaligned byte length rejected");
+}
+
+static void test_compute_matrix_descriptor_and_sksm(void)
+{
+    uint8_t *desc = (uint8_t *)calloc(1u, AGXW_G17_COMPUTE_DESCRIPTOR_OBJECT_BYTES);
+    uint8_t *sigs = (uint8_t *)calloc(1u, AGXW_G17_COMPUTE_SIGNALS_OBJECT_BYTES);
+    struct agxw_g17_compute_owner owner = {UINT64_C(0x1000200000), 5u, UINT64_C(0xfffffc20c101c000)};
+    struct agxw_g17_translated_compute cmd;
+    struct agxw_g17_sksm_prepared sksm_plain, sksm_mat;
+
+    check(desc != NULL && sigs != NULL, "matrix desc: allocations succeeded");
+    if (desc == NULL || sigs == NULL)
+    {
+        free(desc);
+        free(sigs);
+        return;
+    }
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.control_stream_base = UINT64_C(0x1000100000);
+    cmd.control_stream_end = UINT64_C(0x1000100030);
+    cmd.control_stream_terminator = UINT64_C(0x100010002c);
+    cmd.matrix_ops = 0u;
+
+    check(agxw_g17_compute_encode_descriptor_object(desc, &owner, &cmd, 1u) == 0,
+          "matrix desc: plain encode succeeded");
+    check(rd32(desc, 0x748u) == ((40u * 12u) << 16 | 40u),
+          "matrix desc: plain register header encodes 40 regs");
+    check(rd32(desc, 0x40u + 10u * 12u) == 0x1a458u &&
+              rd64(desc, 0x40u + 10u * 12u + 4u) == UINT64_C(0x10c08860),
+          "matrix desc: 25G76 descriptor_flag_60a=0 encodes 0x10c08860");
+    check(rd32(desc, 0x40u + 22u * 12u) == 0x107a1u &&
+              rd64(desc, 0x40u + 22u * 12u + 4u) == UINT64_C(0xff0000),
+          "matrix desc: plain 0x107a1 omits bit 25");
+    check(agxw_g17_compute_prepare_entry_slot(1u, 0u, 0u, &sksm_plain) == 0,
+          "matrix desc: plain SKSM entry succeeded");
+
+    cmd.matrix_ops = 1u;
+    cmd.resource_plan.valid = 1u;
+    cmd.resource_plan.resource_flags = UINT64_C(0x94b);
+    cmd.resource_plan.pressure = 192u;
+    check(agxw_g17_compute_encode_descriptor_object(desc, &owner, &cmd, 2u) == 0,
+          "matrix desc: matrix encode succeeded");
+    check(rd32(desc, 0x748u) == ((42u * 12u) << 16 | 42u),
+          "matrix desc: matrix register header encodes 42 regs");
+    check(rd32(desc, 0x40u + 0u * 12u) == 0x17f1u && rd64(desc, 0x40u + 0u * 12u + 4u) == 1u,
+          "matrix desc: matrix prog[0] is {0x17f1, 1}");
+    check(rd32(desc, 0x40u + 34u * 12u) == 0x17e9u && rd64(desc, 0x40u + 34u * 12u + 4u) == 1u,
+          "matrix desc: matrix prog[34] is {0x17e9, 1}");
+    check(rd32(desc, 0x40u + 23u * 12u) == 0x107a1u &&
+              rd64(desc, 0x40u + 23u * 12u + 4u) == (UINT64_C(0xff0000) | (UINT64_C(1) << 25)),
+          "matrix desc: matrix 0x107a1 sets bit 25");
+    check(rd32(desc, 0x40u + 8u * 12u) == 0x0d4a1u &&
+              rd64(desc, 0x40u + 8u * 12u + 4u) == UINT64_C(0x94b),
+          "matrix desc: resource_plan resource_flags written to 0x0d4a1");
+    check(rd32(desc, 0x40u + 10u * 12u) == 0x0a599u &&
+              rd64(desc, 0x40u + 10u * 12u + 4u) == ((UINT64_C(192) << 32) | UINT64_C(0x00400020)),
+          "matrix desc: resource_plan pressure written to 0x0a599");
+    check(agxw_g17_compute_prepare_entry_slot(2u, 1u, 1u, &sksm_mat) == 0,
+          "matrix desc: matrix SKSM entry succeeded");
+    check((rd64(sksm_plain.bytes, 0u) & (UINT64_C(1) << 63)) == 0u &&
+              (rd64(sksm_mat.bytes, 0u) & (UINT64_C(1) << 63)) != 0u,
+          "matrix desc: SKSM flag_bit63 set only when matrix_ops!=0");
+
+    free(sigs);
+    free(desc);
+}
+
+static void test_compute_pipeline_depth8_and_wrap(void)
+{
+    struct test_env *e = (struct test_env *)calloc(1u, sizeof(*e));
+    struct agxw_g17_job_vm vm;
+    struct agxw_g17_job_ops jops;
+    struct agxw_g17_compute_resource_plan plan;
+    uint8_t render_cmd[AGXW_G17_UAPI_RENDER_SIZE];
+    uint8_t comp_cmd[AGXW_G17_UAPI_COMPUTE_SIZE];
+    uint8_t *cdm_page = NULL;
+    uint64_t cdm_pa = 0u, tag = 0u, ts0 = 0u, ts1 = 0u;
+    const uint64_t cdm_va = UINT64_C(0x1000108000);
+    static const struct ntasi_agx_uat_prot rw = {1, 2, 1, 0, 2, 0, 1};
+    struct ntasi_agx_uat_path_snapshot journal[1];
+
+    check(e != NULL, "compute pipe: test_env allocated");
+    if (e == NULL)
+        return;
+    check(setup_env(e) == 0, "compute pipe: setup_env succeeded");
+
+    cdm_page = env_alloc(e, TEST_PAGE, &cdm_pa);
+    check(cdm_page != NULL, "compute pipe: CDM stream page allocated");
+    write_valid_cdm_stream(cdm_page);
+    check(agxw_kernel_uat_map_pages(&e->user_vm, cdm_va, &cdm_pa, 1u, &rw, journal, 1u) == 0,
+          "compute pipe: CDM stream page mapped into user VM");
+
+    memset(&vm, 0, sizeof(vm));
+    vm.mapper = &e->user_vm;
+    vm.context = TEST_CTX;
+    vm.ttb0 = rd64(e->ttbs, (size_t)TEST_CTX * 16u);
+    vm.ttb1 = rd64(e->ttbs, (size_t)TEST_CTX * 16u + 8u);
+
+    memset(&jops, 0, sizeof(jops));
+    jops.context = e;
+    jops.allocate = job_allocate;
+    jops.read_physical = test_read_physical;
+
+    build_render_cmd(render_cmd, 256u, 256u, 1u, 1u, UINT64_C(0x1000100000));
+    check(agxw_g17_job_open(&e->job, &e->boot, &jops, e->gfx_data, &vm, render_cmd,
+                            sizeof(render_cmd)) == 0,
+          "compute pipe: job_open succeeded");
+    check(agxw_g17_job_submit(&e->job, NULL, 0u, 100u, NULL) == 0,
+          "compute pipe: render gen 1 submitted");
+    fw_complete_gen(e, 1u, 1, 1000u, 1100u, 1200u, 1300u);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED && tag == 100u,
+          "compute pipe: render gen 1 retired");
+
+    /* Compute gen 1: installs Queue 12, runs solo, cannot pipeline during install. */
+    build_compute_cmd(comp_cmd, AGXW_G17_COMPUTE_VISIBLE_COMPLETION, cdm_va, 48u);
+    check(agxw_g17_job_submit_compute_ex(&e->job, comp_cmd, sizeof(comp_cmd), NULL, 201u) == 0,
+          "compute pipe: compute gen 1 (install) submitted");
+    check(agxw_g17_job_can_pipeline_compute(&e->job) == 0,
+          "compute pipe: cannot pipeline during COMPUTE_INSTALL");
+    fw_ack_compute_install(e);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_PENDING &&
+              e->job.compute_installed == 1 &&
+              e->job.inflight_phase == AGXW_G17_JOB_PHASE_COMPUTE,
+          "compute pipe: install acked and gen 1 dispatched");
+    check(agxw_g17_job_can_pipeline_compute(&e->job) == 0,
+          "compute pipe: cannot pipeline before gen 1 retires");
+    fw_complete_compute_gen(e, 1u, 1, 2000u, 2500u);
+    check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED && tag == 201u,
+          "compute pipe: compute gen 1 retired");
+    check(agxw_g17_job_read_compute_timestamps(&e->job, 1u, &ts0, &ts1) == 1 &&
+              ts0 == 2000u && ts1 == 2500u,
+          "compute pipe: gen 1 timestamps read back");
+
+    /* Pipeline 8 compute dispatches (gen 2..9) simultaneously onto Queue 12. */
+    memset(&plan, 0, sizeof(plan));
+    plan.valid = 1u;
+    plan.resource_flags = UINT64_C(0x54b);
+    plan.pressure = 180u;
+    plan.minimum_bytes = 0x200000u;
+
+    for (uint32_t g = 2u; g <= 9u; g++)
+    {
+        const uint32_t flags = (g & 1u)
+                                   ? (AGXW_G17_COMPUTE_USES_MATRIX |
+                                      AGXW_G17_COMPUTE_VISIBLE_COMPLETION)
+                                   : AGXW_G17_COMPUTE_VISIBLE_COMPLETION;
+        build_compute_cmd(comp_cmd, flags, cdm_va, 48u);
+        if (g > 2u)
+            check(agxw_g17_job_can_pipeline_compute(&e->job) == 1,
+                  "compute pipe: can_pipeline_compute true while depth < 8");
+        check(agxw_g17_job_submit_compute_ex(&e->job, comp_cmd, sizeof(comp_cmd), &plan,
+                                             200u + g) == 0,
+              "compute pipe: pipelined compute gen submitted");
+    }
+    check(e->job.inflight_count == 8u && e->job.compute_submitted_generation == 9u &&
+              agxw_g17_job_can_pipeline_compute(&e->job) == 0,
+          "compute pipe: depth-8 saturated and blocks 9th concurrent");
+
+    /* Slot 0 runtime tail [0x1000, 0x4000) and full 16 KiB ZERO page [0x8000, 0xc000)
+     * must remain completely untouched across all 8 slots, while slots 1..7 live at
+     * isolated 16 KiB pages in compute_desc_ring. */
+    {
+        int tail_ok = 1, zero_ok = 1, ring_ok = 1;
+        for (size_t off = 0x1000u; off < 0x4000u; off++)
+            if (e->job.compute_descriptor.cpu[off] != 0u)
+                tail_ok = 0;
+        for (size_t off = 0x8000u; off < 0xc000u; off++)
+            if (e->job.compute_descriptor.cpu[off] != 0u)
+                zero_ok = 0;
+        for (uint32_t s = 1u; s < AGXW_G17_COMPUTE_MAX_INFLIGHT; s++)
+        {
+            const uint8_t *slot_p =
+                e->job.compute_desc_ring.cpu + (size_t)(s - 1u) * AGXW_G17_COMPUTE_DESC_SLOT_BYTES;
+            if (rd32(slot_p, 0u) != 3u)
+                ring_ok = 0;
+            for (size_t off = 0x1000u; off < AGXW_G17_COMPUTE_DESC_SLOT_BYTES; off++)
+                if (slot_p[off] != 0u)
+                    ring_ok = 0;
+        }
+        check(tail_ok, "compute pipe: slot 0 runtime tail [0x1000, 0x4000) untouched");
+        check(zero_ok, "compute pipe: full 16 KiB ZERO page [0x8000, 0xc000) untouched");
+        check(ring_ok, "compute pipe: slots 1..7 isolated at 16 KiB stride in desc_ring");
+    }
+
+    /* Retire gen 2..5 while gen 6..9 stay in flight, then pipeline gen 10..13 (slot wraparound!). */
+    for (uint32_t g = 2u; g <= 5u; g++)
+    {
+        fw_complete_compute_gen(e, g, 0, (uint64_t)g * 1000u, (uint64_t)g * 1000u + 300u);
+        check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED &&
+                  tag == 200u + g,
+              "compute pipe: pipelined gen retired in FIFO order");
+        check(agxw_g17_job_compute_generation_retired_proven(&e->job, g) == 1,
+              "compute pipe: pipelined retirement proven while newer gens in flight");
+        check(agxw_g17_job_read_compute_timestamps(&e->job, g, &ts0, &ts1) == 1 &&
+                  ts0 == (uint64_t)g * 1000u && ts1 == (uint64_t)g * 1000u + 300u,
+              "compute pipe: per-slot compute timestamps preserved");
+    }
+    check(e->job.inflight_count == 4u && agxw_g17_job_can_pipeline_compute(&e->job) == 1,
+          "compute pipe: 4 slots freed after retiring gen 2..5");
+
+    for (uint32_t g = 10u; g <= 13u; g++)
+    {
+        build_compute_cmd(comp_cmd, AGXW_G17_COMPUTE_VISIBLE_COMPLETION, cdm_va, 48u);
+        check(agxw_g17_job_submit_compute_ex(&e->job, comp_cmd, sizeof(comp_cmd), &plan,
+                                             200u + g) == 0,
+              "compute pipe: wrapped gen 10..13 pipelined cleanly");
+    }
+    check(e->job.inflight_count == 8u && e->job.compute_submitted_generation == 13u,
+          "compute pipe: wrapped depth-8 active (gen 6..13)");
+
+    /* Drain gen 6..13 to idle. */
+    for (uint32_t g = 6u; g <= 13u; g++)
+    {
+        fw_complete_compute_gen(e, g, g == 13u, (uint64_t)g * 1000u, (uint64_t)g * 1000u + 450u);
+        check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED &&
+                  tag == 200u + g,
+              "compute pipe: draining gen 6..13 retired");
+    }
+    check(e->job.inflight_count == 0u && e->job.compute_generation == 13u &&
+              agxw_g17_job_retirement_proven(&e->job) == 1 &&
+              agxw_g17_job_handoff_ready(&e->job) == 1,
+          "compute pipe: full drain proven and handoff ready");
+
+    env_free_all(e);
+    free(e);
+}
+
 int main(void)
 {
     test_memory_plan();
     test_pipeline_depth2_depth4_depth8();
     test_target_geometry_cache();
     test_uat_table_recycle_churn();
+    test_compute_resource_planning();
+    test_compute_matrix_descriptor_and_sksm();
+    test_compute_pipeline_depth8_and_wrap();
     if (g_failures != 0)
     {
         fprintf(stderr, "agxw-g17-pipeline: FAILED (%d/%d checks failed)\n", g_failures, g_checks);
