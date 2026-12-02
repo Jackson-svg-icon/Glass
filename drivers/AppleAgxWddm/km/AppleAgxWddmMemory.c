@@ -1843,8 +1843,9 @@ static VOID AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER Adapter,
 #define AGXW_G17_PRIMARY_CHUNK_BYTES ((AGXW_G17_PRIMARY_CHUNK_PAGES + 1u) * NTASI_AGX_BO_UAT_PAGE_SIZE)
 #define AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES 2048u /* one DCP 32 MiB window */
 /* U1a (0.20.3.0) mode 1: each slot's own write-combined chunks, the pool's
- * chunk size and pattern; 1280 pages per slot against a 2560x1664 frame's 1040. */
-#define AGXW_G17_OWN_CHUNKS_PER_SLOT 5u
+ * chunk size and pattern; 2048 pages (32 MiB) per slot fits both J813
+ * 2560x1664 (1040 pages) and J516c 3456x2234 (1885 pages). */
+#define AGXW_G17_OWN_CHUNKS_PER_SLOT 8u
 #define AGXW_G17_OWN_PAGES_PER_SLOT (AGXW_G17_OWN_CHUNKS_PER_SLOT * AGXW_G17_PRIMARY_CHUNK_PAGES)
 /* U1b (0.20.3.0): the source MDL of the whole-frame mapping, made in pieces
  * of at most this many 4 KiB pages (the coordinator's order of 2026-11-19,
@@ -1989,7 +1990,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
     struct agxw_j813_snapshot_slot_v1 *record;
     ULONG requested = 0;
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813 ||
+        !agxw_profile_is_42bit(AgxwHardwareProfile(Adapter)) ||
         !Adapter->G17PrimaryWriteContract || Adapter->Started ||
         Adapter->Stopping || Adapter->G17PrimaryPool != NULL)
         return STATUS_INVALID_DEVICE_STATE;
@@ -11413,7 +11414,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     *Set = NULL;
     if (Adapter == NULL || Private == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        AgxwHardwareProfile(Adapter)->id != AGXW_PROFILE_J813 ||
+        !agxw_profile_is_42bit(AgxwHardwareProfile(Adapter)) ||
         agxw_profile_submit_private_validate(AgxwHardwareProfile(Adapter),
             Private, Bytes) != 0) {
         if (Adapter != NULL)
@@ -11479,8 +11480,32 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     struct ntasi_agx_uat_walk_cache walk_cache;
     RtlZeroMemory(&walk_cache, sizeof(walk_cache));
 #endif
+    uint64_t shadow_epoch = 0u;
+    PAGXW_ALLOCATION shadow_run_alloc = NULL;
+    SIZE_T shadow_run_start = 0u;
+    SIZE_T shadow_run_count = 0u;
+    uint32_t shadow_run_range = 0u;
+    uint64_t shadow_run_va = 0u;
+    if (read_count != 0u) {
+        status = AgxwBeginAllocationShadowCopyEpochLocked(Adapter, &shadow_epoch);
+        if (!NT_SUCCESS(status)) {
+            fail_site = 11u; fail_range = 0u;
+            fail_detail = Adapter->AllocationShadowActiveCopyEpoch;
+            goto Fail;
+        }
+    }
     for (uint32_t i = 0; i < count; i++) {
         uint64_t end = ranges[i].gpu_va + ranges[i].length;
+        if (i >= read_count && shadow_run_alloc != NULL) {
+            status = AgxwSyncAllocationShadowRunForGpuLocked(
+                Adapter, shadow_run_alloc, shadow_run_start, shadow_run_count);
+            shadow_run_alloc = NULL;
+            shadow_run_count = 0u;
+            if (!NT_SUCCESS(status)) {
+                fail_site = 8u; fail_range = shadow_run_range;
+                fail_detail = shadow_run_va; goto Fail;
+            }
+        }
         for (uint64_t va = ranges[i].gpu_va & ~UINT64_C(0x3fff);
              va < end; va += NTASI_AGX_UAT_PAGE_SIZE) {
             uint64_t physical;
@@ -11510,19 +11535,69 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             set->Count++;
             status = AgxwFindAllocationShadowPhysicalLocked(Adapter, physical,
                 &allocation, &page_index);
-            if (status == STATUS_NOT_FOUND) continue; /* ordinary direct leaf */
+            if (status == STATUS_NOT_FOUND) {
+                if (shadow_run_alloc != NULL) {
+                    status = AgxwSyncAllocationShadowRunForGpuLocked(
+                        Adapter, shadow_run_alloc, shadow_run_start,
+                        shadow_run_count);
+                    shadow_run_alloc = NULL;
+                    shadow_run_count = 0u;
+                    if (!NT_SUCCESS(status)) {
+                        fail_site = 8u; fail_range = shadow_run_range;
+                        fail_detail = shadow_run_va; goto Fail;
+                    }
+                }
+                continue; /* ordinary direct leaf */
+            }
             if (!NT_SUCCESS(status)) {
                 fail_site = 7u; fail_range = i; fail_detail = physical; goto Fail;
             }
             if (!allocation->Plan.primary && !allocation->DirectScanout) {
                 if (i < read_count && allocation->Plan.cpu_visible != 0u) {
+                    if (shadow_run_alloc == allocation &&
+                        shadow_run_start + shadow_run_count == page_index) {
+                        shadow_run_count++;
+                    } else {
+                        if (shadow_run_alloc != NULL) {
+                            status = AgxwSyncAllocationShadowRunForGpuLocked(
+                                Adapter, shadow_run_alloc, shadow_run_start,
+                                shadow_run_count);
+                            shadow_run_alloc = NULL;
+                            shadow_run_count = 0u;
+                            if (!NT_SUCCESS(status)) {
+                                fail_site = 8u; fail_range = shadow_run_range;
+                                fail_detail = shadow_run_va; goto Fail;
+                            }
+                        }
+                        shadow_run_alloc = allocation;
+                        shadow_run_start = page_index;
+                        shadow_run_count = 1u;
+                        shadow_run_range = i;
+                        shadow_run_va = va;
+                    }
+                } else if (shadow_run_alloc != NULL) {
                     status = AgxwSyncAllocationShadowRunForGpuLocked(
-                        Adapter, allocation, page_index, 1u);
+                        Adapter, shadow_run_alloc, shadow_run_start,
+                        shadow_run_count);
+                    shadow_run_alloc = NULL;
+                    shadow_run_count = 0u;
                     if (!NT_SUCCESS(status)) {
-                        fail_site = 8u; fail_range = i; fail_detail = va; goto Fail;
+                        fail_site = 8u; fail_range = shadow_run_range;
+                        fail_detail = shadow_run_va; goto Fail;
                     }
                 }
                 continue;
+            }
+            if (shadow_run_alloc != NULL) {
+                status = AgxwSyncAllocationShadowRunForGpuLocked(
+                    Adapter, shadow_run_alloc, shadow_run_start,
+                    shadow_run_count);
+                shadow_run_alloc = NULL;
+                shadow_run_count = 0u;
+                if (!NT_SUCCESS(status)) {
+                    fail_site = 8u; fail_range = shadow_run_range;
+                    fail_detail = shadow_run_va; goto Fail;
+                }
             }
             record = AgxwMemoryFallbackAtLocked(allocation, page_index);
             if (!AgxwPrimaryWriteAllocationValid(allocation) || record == NULL) {
@@ -11562,6 +11637,25 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
             }
         }
     }
+    if (shadow_run_alloc != NULL) {
+        status = AgxwSyncAllocationShadowRunForGpuLocked(
+            Adapter, shadow_run_alloc, shadow_run_start, shadow_run_count);
+        shadow_run_alloc = NULL;
+        shadow_run_count = 0u;
+        if (!NT_SUCCESS(status)) {
+            fail_site = 8u; fail_range = shadow_run_range;
+            fail_detail = shadow_run_va; goto Fail;
+        }
+    }
+    if (shadow_epoch != 0u) {
+        NTSTATUS epoch_status = AgxwEndAllocationShadowCopyEpochLocked(
+            Adapter, shadow_epoch);
+        shadow_epoch = 0u;
+        if (!NT_SUCCESS(epoch_status)) {
+            fail_site = 12u; fail_range = 0u; fail_detail = 0u;
+            status = epoch_status; goto Fail;
+        }
+    }
     set->Acquired = TRUE;
 #ifdef AGXW_SOURCE_ALIAS_BATCH_PAGES
     set->AcquiredUatGeneration = Adapter->UatMutationGeneration;
@@ -11569,6 +11663,10 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
 #endif
     return STATUS_SUCCESS;
 Fail:
+    if (shadow_epoch != 0u) {
+        (VOID)AgxwEndAllocationShadowCopyEpochLocked(Adapter, shadow_epoch);
+        shadow_epoch = 0u;
+    }
     if (fail_site != 0u) {
         AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SUBMIT, AGXW_G17_REASON_PLAN_REFUSED,
                              status,
@@ -11759,6 +11857,11 @@ NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
         }
     }
     return STATUS_SUCCESS;
+}
+
+BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *Set)
+{
+    return Set != NULL && (!Set->Acquired || Set->HasStandardPrimaryPages);
 }
 
 VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set)

@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
 
     /* Pin coordinator away from workers */
     int coord = 0;
-    for (int c = 0; c < 10; c++) {
+    for (int c = 0; c < 64; c++) {
         if (c != g_cpuA && c != g_cpuB && ((procMask >> c) & 1ULL)) { coord = c; break; }
     }
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << coord);

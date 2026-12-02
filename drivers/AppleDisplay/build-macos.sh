@@ -83,6 +83,7 @@ sources=(
     "$driver/../AppleDcp/AppleDcpIomfbCore.c"
     "$driver/../AppleDcp/AppleDcpIomfbV27Core.c"
     "$driver/../AppleDcp/AppleDcpIomfbH17gCore.c"
+    "$driver/../AppleDcp/AppleDcpIomfbV27Core.c"
     "$driver/../AppleDcp/AppleDcpIomfbH17gClientCore.c"
     "$driver/../AppleDcp/AppleDcpH17gSystemCore.c"
     "$driver/../AppleRtkit/AppleAfkCore.c"

@@ -61,6 +61,11 @@
 #define ASI_DISP_J813_WIDTH  2560u
 #define ASI_DISP_J813_HEIGHT 1664u
 #define ASI_DISP_J813_STRIDE 10240u
+#define ASI_DISP_J516C_WIDTH  3456u
+#define ASI_DISP_J516C_HEIGHT 2234u
+#define ASI_DISP_J516C_STRIDE 13824u
+#define ASI_DISP_J516C_WIDTH_MM  346u
+#define ASI_DISP_J516C_HEIGHT_MM 223u
 #define ASI_DISP_J414S_WIDTH_MM  302u
 #define ASI_DISP_J414S_HEIGHT_MM 196u
 
@@ -187,6 +192,10 @@ int asi_disp_timing_j813_fixed(uint32_t refresh_hz,
                                 struct asi_disp_timing *out);
 bool asi_disp_fb_is_j813_native(uint32_t width, uint32_t height,
                                 uint32_t stride);
+int asi_disp_timing_j516c_fixed(uint32_t refresh_hz,
+                                 struct asi_disp_timing *out);
+bool asi_disp_fb_is_j516c_native(uint32_t width, uint32_t height,
+                                 uint32_t stride);
 
 /* Choose the WDDM-visible fixed rate from measured DCP state and the release
  * gate. POST-only is 60 Hz. A takeover must prove the exact selected firmware

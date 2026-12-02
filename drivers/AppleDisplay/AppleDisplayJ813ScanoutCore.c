@@ -102,7 +102,7 @@ static void completion(void *opaque, uint32_t id, int completed)
         /* Only external allocations get this exact-retirement exemption.
          * The inherited DOD slots remain permanently protected. */
         b->session->live_slots &= ~(UINT32_C(1) <<
-            ((old->fb.iova - ASI_J813_ARENA_BASE) / WINDOW));
+            ((old->fb.iova - b->session->board->arena_base) / WINDOW));
     }
     b->current = b->target;
     b->generation++;
@@ -253,7 +253,7 @@ int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
         if (f != NULL && token != b->current) {
             f->retired = 1;
             b->session->live_slots &= ~(UINT32_C(1) <<
-                ((f->fb.iova - ASI_J813_ARENA_BASE) / WINDOW));
+                ((f->fb.iova - b->session->board->arena_base) / WINDOW));
         }
         if (!healthy(b)) b->closed = 1;
         return status;
@@ -263,7 +263,7 @@ int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
             if (f != NULL && token != b->current) {
                 f->retired = 1;
                 b->session->live_slots &= ~(UINT32_C(1) <<
-                    ((f->fb.iova - ASI_J813_ARENA_BASE) / WINDOW));
+                    ((f->fb.iova - b->session->board->arena_base) / WINDOW));
             }
             event(b, APPLE_DISPLAY_PRESENT_ABANDONED);
         } else {
@@ -370,8 +370,8 @@ int asi_j813_external_set_brightness(struct asi_j813_external *b,
         return ASI_J813_SESSION_ERR_STATE;
     if (nits == 0)
         nits = 1;
-    if (nits > ASI_J813_PANEL_MAX_NITS)
-        nits = ASI_J813_PANEL_MAX_NITS;
+    if (nits > b->session->board->panel_max_nits)
+        nits = b->session->board->panel_max_nits;
     o->last_brightness_nits = nits;
     if (!o->panel_on) {
         o->saved_nits = nits;
@@ -450,8 +450,8 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
         }
         if (level == 0)
             level = ASI_J813_RESTORE_DEFAULT_NITS;
-        if (level > ASI_J813_PANEL_MAX_NITS)
-            level = ASI_J813_PANEL_MAX_NITS;
+        if (level > s->board->panel_max_nits)
+            level = s->board->panel_max_nits;
 
         g->sleep.nits_before = s->client.nits_valid ? s->client.reported_nits : 0;
         g->sleep.millinits_before = s->mnits_reports ? s->last_millinits : 0;
@@ -490,8 +490,8 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
         uint32_t level = o->saved_nits;
         if (level == 0)
             level = ASI_J813_RESTORE_DEFAULT_NITS;
-        if (level > ASI_J813_PANEL_MAX_NITS)
-            level = ASI_J813_PANEL_MAX_NITS;
+        if (level > s->board->panel_max_nits)
+            level = s->board->panel_max_nits;
 
         g->sleep.after_reports = g->sleep.nits_after = 0;
         g->sleep.after_mnits_reports = g->sleep.after_last_millinits = 0;
@@ -552,8 +552,8 @@ int asi_j813_external_quiesce(struct asi_j813_external *b,
     if (!b->restore_issued) {
         uint32_t level = o->saved_nits != 0 ? o->saved_nits
                                             : ASI_J813_RESTORE_DEFAULT_NITS;
-        if (level > ASI_J813_PANEL_MAX_NITS)
-            level = ASI_J813_PANEL_MAX_NITS;
+        if (level > b->session->board->panel_max_nits)
+            level = b->session->board->panel_max_nits;
         b->restore_generation = b->generation;
         b->restore_issued = 1;
         /* Publish once before A408. Failure never authorizes a blind retry;

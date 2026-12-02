@@ -141,7 +141,18 @@ struct asi_dcp_h17g_client {
     struct asi_dcp_h17g_client_ops ops;
     void *opaque;
     struct asi_dcp_h17g_window regs[ASI_DCP_H17G_REGISTER_WINDOWS];
+    uint32_t reg_count; /* ASI_DCP_H17G_REGISTER_WINDOWS on H17G, 5 on J516c v27.2 */
+    uint64_t bw_scratch;
+    uint64_t bw_doorbell;
     uint64_t clock_hz;
+    uint64_t clocks_hz[2];
+    uint32_t clock_count;
+    uint8_t proto_v27_2; /* 0 = H17G (26.x), 1 = V27.2 (27.2) */
+    uint8_t dfb_compression_valid;
+    uint8_t dfb_format_valid;
+    uint32_t dfb_compression;
+    uint32_t dfb_format;
+    uint64_t dfb_region_size;
     struct asi_dcp_h17g_memdesc memdesc[ASI_DCP_H17G_MAX_MEMDESC];
     uint8_t *prop;
     uint32_t prop_length;
@@ -194,6 +205,20 @@ int asi_dcp_h17g_client_init(
     void *opaque,
     const struct asi_dcp_h17g_window regs[ASI_DCP_H17G_REGISTER_WINDOWS],
     uint64_t clock_hz);
+
+/* Firmware 27.2 (e.g. T6031 J516c) initialization: uses dcp_methods_27_2
+ * tags, v27 callback numbering (D120/D586/D594/D451 0x14/D452-453 lifecycle),
+ * indexed provider clocks, explicit D411 reg_count and D003 bw_scratch. */
+int asi_dcp_h17g_client_init_v27_2(
+    struct asi_dcp_h17g_client *client, const struct asi_dcp_h17g_client_ops *ops,
+    void *opaque,
+    const struct asi_dcp_h17g_window *regs, uint32_t reg_count,
+    uint64_t bw_scratch, uint64_t bw_doorbell,
+    const uint64_t *clocks_hz, uint32_t clock_count,
+    uint64_t dfb_region_size);
+
+/* Callback numbers (0..999) handled on firmware 27.2. */
+bool asi_dcp_v27_callback_handled(unsigned int number);
 
 /* One DCP->AP callback. `tag` is display order ("D121"). `output` is the
  * zero-filled reply area (NULL when output_len is 0). Returns OK (answered)

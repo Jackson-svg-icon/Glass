@@ -35,6 +35,7 @@
 #include "../AppleDcp/AppleDcpDcpepRuntimeCore.h"
 #include "../AppleDcp/AppleDcpIomfbH17gClientCore.h"
 #include "../AppleDcp/AppleDcpIomfbH17gCore.h"
+#include "../AppleDcp/AppleDcpIomfbV27Core.h"
 #include "../AppleDcp/AppleDcpH17gSystemCore.h"
 #include "../AppleDcp/AppleDcpRtkitTransportCore.h"
 
@@ -199,6 +200,10 @@ struct asi_j813_session_config {
     /* 0: the whole start. ASI_J813_STEP_POWER: gate 5b, stop once RTKit is
      * awake and powered, before any application endpoint. */
     uint32_t last_step;
+    /* Optional board descriptor; NULL defaults to &asi_dcp_board_j813. */
+    const struct asi_dcp_board_config *board;
+    /* Optional iBoot DFB region size for v27.2 A533 registration (0 = default). */
+    uint64_t dfb_region_size;
 };
 
 /* Linux dcp_get_disp_regs() on J813: disp-0..4, bw scratch, bw doorbell. */
@@ -289,6 +294,7 @@ struct asi_j813_session {
     struct asi_j813_session_ops ops;
     void *opaque;
     struct asi_j813_session_config config;
+    const struct asi_dcp_board_config *board;
     struct asi_j813_stream_context streams[ASI_J813_STREAM_COUNT];
     struct ntasi_dart_handoff_runtime dart[ASI_J813_STREAM_COUNT];
     struct ntasi_asc_transport asc;
@@ -379,8 +385,8 @@ struct asi_j813_session {
     uint32_t buffers_mapped;
     uint32_t buffer_failures;
     int32_t last_buffer_failure;
-    /* One A408 record at a time (failure model item 17). */
-    uint8_t swap_record[ASI_DCP_H17G_SUBMIT_SIZE];
+    /* One swap submit record at a time (0xe9c on H17G, 0xff4 on v27.2). */
+    uint8_t swap_record[ASI_DCP_V27_SWAP_SIZE];
     /* Items 88-95: notes for the crash capture. The RTKit runtime acks a
      * syslog line without reading it; the ASC receive wrapper notes
      * SYSLOG_INIT's geometry (DCP's values) and each SYSLOG_LOG index, the
@@ -576,6 +582,9 @@ size_t asi_j813_gate_record(const struct asi_j813_gate *gate,
  * stream's root for the TTBR re-check. ASI_J813_GATE_OK or _ERR_PROBE. */
 int asi_j813_gate_check_probe(const struct asi_j813_probe_result *probe,
                               uint64_t root_physical[ASI_J813_STREAM_COUNT]);
+int asi_j813_gate_check_probe_ex(const struct asi_dcp_board_config *board,
+                                 const struct asi_j813_probe_result *probe,
+                                 uint64_t root_physical[ASI_J813_STREAM_COUNT]);
 
 /* Serve the mailbox for `duration_us` (pump between rounds), counting into
  * gate->service_*. Stops early on a service error. */
@@ -880,6 +889,10 @@ struct asi_j813_crashlog_where {
 int asi_j813_crashlog_locate(const struct asi_j813_probe_result *probe,
                              uint64_t iova, uint64_t size,
                              struct asi_j813_crashlog_where *where);
+int asi_j813_crashlog_locate_ex(const struct asi_dcp_board_config *board,
+                                const struct asi_j813_probe_result *probe,
+                                uint64_t iova, uint64_t size,
+                                struct asi_j813_crashlog_where *where);
 
 /* Items 80-82: the J813 firmware (boot 109) wraps its RTKit logs in a 'CLGH'
  * container (bytes "HGLC"): {tag, version, size, name, entry count}, then

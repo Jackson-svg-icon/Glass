@@ -166,10 +166,12 @@ sources=(
     "$driver_dir/core/agxw_kernel_uat.c"
     "$driver_dir/core/agxw_g17_graph.c"
     "$driver_dir/core/agxw_g17_boot.c"
+    "$driver_dir/core/agxw_g15_boot.c"
     "$driver_dir/core/agxw_g17_render.c"
     "$driver_dir/core/agxw_g17_sksm.c"
     "$driver_dir/core/agxw_g17_bundle.c"
     "$driver_dir/core/agxw_g17_job.c"
+    "$driver_dir/core/agxw_g15_job.c"
     "$driver_dir/core/agxw_g17_mc.c"
     "$driver_dir/core/agxw_g17_translate.c"
     "$driver_dir/core/agxw_g17_compute.c"
@@ -515,8 +517,11 @@ if grep -qE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf"; then
     grep -nE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf" >&2
     exit 1
 fi
+cp "$driver_dir/AppleAgxWddmJ516cUnified.inx" "$out/AppleAgxWddmJ516cUnified.inf"
+cp "$driver_dir/j516c-icd.json" "$out/j516c-icd.json"
 
-(cd "$out" && shasum -a 256 AppleAgxWddm.sys AppleAgxWddm.inf > SHA256SUMS.txt)
+(cd "$out" && shasum -a 256 AppleAgxWddm.sys AppleAgxWddm.inf AppleAgxWddmJ516cUnified.inf j516c-icd.json > SHA256SUMS.txt)
 
 print "built $out/AppleAgxWddm.sys"
 print "built $out/AppleAgxWddm.inf"
+print "built $out/AppleAgxWddmJ516cUnified.inf"

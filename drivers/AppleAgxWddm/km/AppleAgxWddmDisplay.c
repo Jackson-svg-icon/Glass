@@ -144,10 +144,22 @@ enum agxw_set_address_reject_reason {
 #define AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS 8u
 
 #define AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS 1u
+#define AGXW_DISPLAY_THREAD_TAG 'T41D'
+
+typedef struct _AGXW_DISPLAY_THREAD_STATE {
+    PAGXW_ADAPTER Adapter;
+    KEVENT WakeEvent;
+    PKTHREAD ThreadObject;
+    volatile LONG Running;
+    volatile LONG Stop;
+    volatile LONG FlipWake;
+    volatile LONG VsyncWake;
+} AGXW_DISPLAY_THREAD_STATE, *PAGXW_DISPLAY_THREAD_STATE;
 
 static const GUID AgxwDisplayGpuInterfaceV3Guid =
     APPLE_DISPLAY_GPU_INTERFACE_V3_GUID_INITIALIZER;
 
+static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter);
 static VOID AgxwDisplayFlipWorker(_In_ PVOID Context);
 static VOID AgxwDisplayResyncWorker(_In_ PVOID Context);
 static VOID AgxwDisplayPresentCompletion(
@@ -155,7 +167,9 @@ static VOID AgxwDisplayPresentCompletion(
     _In_ const struct apple_display_present_completion *Completion);
 static VOID AgxwDisplayVsyncTimerCallback(
     _In_ PEX_TIMER Timer, _In_opt_ PVOID Context);
+static VOID AgxwDisplayVsyncWorkerRun(_Inout_ PAGXW_ADAPTER adapter);
 static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context);
+static VOID AgxwDisplayDispatchVsyncWork(_Inout_ PAGXW_ADAPTER Adapter);
 static NTSTATUS AgxwSetVidPnSourceAddressInternal(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_SETVIDPNSOURCEADDRESS *Args,
@@ -711,6 +725,119 @@ VOID AgxwDisplayQuiesceSnapshotTelemetry(
     }
 }
 
+static VOID AgxwDisplayWorkerThreadMain(_In_ PVOID StartContext)
+{
+    PAGXW_DISPLAY_THREAD_STATE thread_state =
+        (PAGXW_DISPLAY_THREAD_STATE)StartContext;
+    PAGXW_ADAPTER adapter = thread_state->Adapter;
+
+    /* Elevate to LOW_REALTIME_PRIORITY (16) so display flip completion and
+     * VSync retirement preempt background CPU load instead of stalling in
+     * Windows' shared CriticalWorkQueue (priority 13). */
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+
+    for (;;) {
+        (VOID)KeWaitForSingleObject(
+            &thread_state->WakeEvent, Executive, KernelMode, FALSE, NULL);
+        for (;;) {
+            BOOLEAN did_work = FALSE;
+
+            if (InterlockedExchange(&thread_state->FlipWake, 0) != 0) {
+                AgxwDisplayFlipWorkerRun(adapter);
+                did_work = TRUE;
+            }
+            if (InterlockedExchange(&thread_state->VsyncWake, 0) != 0) {
+                AgxwDisplayVsyncWorkerRun(adapter);
+                did_work = TRUE;
+            }
+            if (!did_work)
+                break;
+        }
+        if (InterlockedCompareExchange(&thread_state->Stop, 0, 0) != 0)
+            break;
+    }
+    (VOID)InterlockedExchange(&thread_state->Running, 0);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+VOID AgxwDisplayStartThread(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    PAGXW_DISPLAY_THREAD_STATE thread_state;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE thread_handle = NULL;
+    PKTHREAD thread_object = NULL;
+    NTSTATUS status;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    thread_state = (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
+    if (thread_state == NULL || thread_state->ThreadObject != NULL)
+        return;
+    (VOID)InterlockedExchange(&thread_state->Stop, 0);
+    InitializeObjectAttributes(
+        &attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = PsCreateSystemThread(
+        &thread_handle, THREAD_ALL_ACCESS, &attributes, NULL, NULL,
+        AgxwDisplayWorkerThreadMain, thread_state);
+    if (!NT_SUCCESS(status))
+        return;
+    status = ObReferenceObjectByHandle(
+        thread_handle, THREAD_ALL_ACCESS, NULL, KernelMode,
+        (PVOID *)&thread_object, NULL);
+    (VOID)ZwClose(thread_handle);
+    if (!NT_SUCCESS(status)) {
+        (VOID)InterlockedExchange(&thread_state->Stop, 1);
+        (VOID)KeSetEvent(&thread_state->WakeEvent, IO_NO_INCREMENT, FALSE);
+        return;
+    }
+    thread_state->ThreadObject = thread_object;
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&thread_state->Running, 1);
+}
+
+VOID AgxwDisplayStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState)
+{
+    PAGXW_DISPLAY_THREAD_STATE thread_state;
+    PKTHREAD thread_object;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    thread_state = FreeState
+                       ? (PAGXW_DISPLAY_THREAD_STATE)InterlockedExchangePointer(
+                             (PVOID volatile *)&Adapter->DisplayFlipThread, NULL)
+                       : (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
+    if (thread_state == NULL)
+        return;
+    (VOID)InterlockedExchange(&thread_state->Running, 0);
+    KeMemoryBarrier();
+    KeFlushQueuedDpcs();
+    thread_object = (PKTHREAD)InterlockedExchangePointer(
+        (PVOID volatile *)&thread_state->ThreadObject, NULL);
+    if (thread_object != NULL) {
+        (VOID)InterlockedExchange(&thread_state->Stop, 1);
+        (VOID)KeSetEvent(&thread_state->WakeEvent, IO_NO_INCREMENT, FALSE);
+        (VOID)KeWaitForSingleObject(
+            thread_object, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(thread_object);
+    }
+    if (FreeState)
+        ExFreePoolWithTag(thread_state, AGXW_DISPLAY_THREAD_TAG);
+}
+
+static VOID AgxwDisplayDispatchVsyncWork(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    PAGXW_DISPLAY_THREAD_STATE thread_state =
+        (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
+
+    if (thread_state != NULL &&
+        InterlockedCompareExchange(&thread_state->Running, 0, 0) != 0) {
+        (VOID)InterlockedExchange(&thread_state->VsyncWake, 1);
+        (VOID)KeSetEvent(&thread_state->WakeEvent, IO_NO_INCREMENT, FALSE);
+        return;
+    }
+    ExQueueWorkItem(&Adapter->DisplayVsyncWorkItem, CriticalWorkQueue);
+}
+
 VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL) {
@@ -726,6 +853,18 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             ExInitializeWorkItem(&tel->WorkItem,
                                  AgxwDisplaySnapshotTelemetryWorker, tel);
             Adapter->DisplaySnapshotTelemetry = tel;
+        }
+    }
+    if (Adapter->DisplayFlipThread == NULL) {
+        PAGXW_DISPLAY_THREAD_STATE thread_state =
+            (PAGXW_DISPLAY_THREAD_STATE)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, sizeof(*thread_state),
+                AGXW_DISPLAY_THREAD_TAG);
+        if (thread_state != NULL) {
+            thread_state->Adapter = Adapter;
+            KeInitializeEvent(
+                &thread_state->WakeEvent, SynchronizationEvent, FALSE);
+            Adapter->DisplayFlipThread = thread_state;
         }
     }
     ExInitializeWorkItem(&Adapter->DisplayFlipWorkItem,
@@ -922,7 +1061,8 @@ static BOOLEAN AgxwDisplayCapsMatchBackend(
         Caps->max_outstanding_presents < AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS)
         return FALSE;
     if (J813) {
-        return Caps->completion_source == APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED &&
+        return (Caps->completion_source == APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+                Caps->completion_source == APPLE_DISPLAY_COMPLETION_V27_D594_POLLED) &&
             Caps->retirement_model == APPLE_DISPLAY_RETIREMENT_EXACT_SWAP &&
             Caps->supports_surface_switch == 1u && Caps->supports_vsync == 0u &&
             Caps->frame_period_ns == 0u && Caps->completion_max_irql == PASSIVE_LEVEL &&
@@ -1258,6 +1398,7 @@ OpenPublication:
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncLegacyEnabled, 0);
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncMpoEnabled, 0);
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncMpo2Enabled, 0);
+    AgxwDisplayStartThread(Adapter);
     KeMemoryBarrier();
     (VOID)InterlockedExchange(
         &Adapter->DisplayFlipPublicationGate, 0);
@@ -1493,6 +1634,7 @@ VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         ExWaitForRundownProtectionRelease(
             &Adapter->DisplayVsyncRundown);
     }
+    AgxwDisplayStopThread(Adapter, TRUE);
     AgxwDisplayQuiesceSnapshotTelemetry(Adapter, TRUE);
 #if AGXW_FLIP_DROPS_ENABLED
     /* 178-flips: the queue cleared and the last write of the drop record,
@@ -2124,23 +2266,19 @@ static BOOLEAN AgxwDisplayVsyncCanNotify(_In_ PAGXW_ADAPTER Adapter)
         Adapter->DxgkInterface.DxgkCbQueueDpc != NULL;
 }
 
-static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
+static VOID AgxwDisplayVsyncWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
 {
-    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     AGXW_DISPLAY_VSYNC_NOTIFY notify;
     AGXW_DISPLAY_MPO_STATE mpo_state;
     BOOLEAN callbackResult = FALSE;
     NTSTATUS synchronizeStatus = STATUS_UNSUCCESSFUL;
     ULONG notifyLoops = 0u;
-    KPRIORITY prevPriority;
 
     if (adapter == NULL)
         return;
-    /* Match completion worker priority so TA polling cannot preempt VSync. */
-    prevPriority = KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
-    /* Timer DPC or hardware D590 completion published this work item -> a
-     * CriticalWorkQueue thread ran it. */
+    /* Timer DPC or hardware D590 completion published this work item -> the
+     * dedicated priority-16 display thread (or CriticalWorkQueue fallback) ran it. */
     AgxwDisplayAccountWait(
         &adapter->PresentWakeVsyncWorkerTicks,
         &adapter->PresentWakeVsyncWorkerCount,
@@ -2367,6 +2505,18 @@ WorkerDone:
      * RemoveDevice may free the adapter as soon as the rundown count reaches
      * zero. */
     ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
+}
+
+static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    KPRIORITY prevPriority;
+
+    if (adapter == NULL)
+        return;
+    /* Match completion worker priority on the CriticalWorkQueue fallback. */
+    prevPriority = KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    AgxwDisplayVsyncWorkerRun(adapter);
     (VOID)KeSetPriorityThread(KeGetCurrentThread(), prevPriority);
 }
 
@@ -2416,9 +2566,9 @@ static VOID AgxwDisplayTriggerHardwareVsync(_Inout_ PAGXW_ADAPTER Adapter)
                     &Adapter->DisplayVsyncWorkerQueueQpc,
                     KeQueryPerformanceCounter(NULL).QuadPart);
                 if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                    AgxwDisplayVsyncWorker(Adapter);
+                    AgxwDisplayVsyncWorkerRun(Adapter);
                 } else {
-                    ExQueueWorkItem(&Adapter->DisplayVsyncWorkItem, CriticalWorkQueue);
+                    AgxwDisplayDispatchVsyncWork(Adapter);
                 }
             } else {
                 ExReleaseRundownProtection(&Adapter->DisplayVsyncRundown);
@@ -2460,7 +2610,7 @@ static VOID AgxwDisplayVsyncTimerCallback(
     /* Never enter dxgkrnl's interrupt-synchronization boundary from this
      * timer DPC.  The PASSIVE worker owns both that operation and the rundown
      * reference acquired above; coalescing means at most one worker exists. */
-    ExQueueWorkItem(&adapter->DisplayVsyncWorkItem, CriticalWorkQueue);
+    AgxwDisplayDispatchVsyncWork(adapter);
 }
 
 _Use_decl_annotations_
@@ -4131,22 +4281,19 @@ static VOID AgxwDisplayServiceApertureRemoval(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->DisplayApertureRemovalRequested, 0);
 }
 
-static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
+static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
 {
-    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     HANDLE gpu_write_blocked_allocation = NULL;
     BOOLEAN stopping = FALSE;          /* producer S1, I1.11 */
     BOOLEAN parked_slots_busy = FALSE; /* producer S1, I1.5 (b) */
     ULONG64 park_held_generation = 0u; /* part 4: the park this pass armed */
-    KPRIORITY prevPriority;
 
     if (adapter == NULL) {
         return;
     }
-    /* Match completion worker priority so TA polling cannot starve DWM flips. */
-    prevPriority = KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
-    /* Work item published -> a CriticalWorkQueue thread actually ran it.  Both
-     * the flip start and the completion drain pay this wake. */
+    /* Work item published -> dedicated priority-16 display thread (or
+     * CriticalWorkQueue fallback) ran it. Both flip start and completion
+     * drain pay this wake. */
     AgxwDisplayAccountWait(
         &adapter->PresentWakeFlipWorkerTicks,
         &adapter->PresentWakeFlipWorkerCount,
@@ -4964,6 +5111,19 @@ FlipDone:
     } else {
         AgxwQueueDisplayFlipWorker(adapter);
     }
+}
+
+static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    KPRIORITY prevPriority;
+
+    if (adapter == NULL) {
+        return;
+    }
+    /* Match completion worker priority on the CriticalWorkQueue fallback. */
+    prevPriority = KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    AgxwDisplayFlipWorkerRun(adapter);
     (VOID)KeSetPriorityThread(KeGetCurrentThread(), prevPriority);
 }
 
@@ -5016,6 +5176,16 @@ VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
         (VOID)InterlockedExchange64(
             &Adapter->DisplayFlipWorkerQueueQpc,
             KeQueryPerformanceCounter(NULL).QuadPart);
+        {
+            PAGXW_DISPLAY_THREAD_STATE thread_state =
+                (PAGXW_DISPLAY_THREAD_STATE)Adapter->DisplayFlipThread;
+            if (thread_state != NULL &&
+                InterlockedCompareExchange(&thread_state->Running, 0, 0) != 0) {
+                (VOID)InterlockedExchange(&thread_state->FlipWake, 1);
+                (VOID)KeSetEvent(&thread_state->WakeEvent, IO_NO_INCREMENT, FALSE);
+                return;
+            }
+        }
         ExQueueWorkItem(&Adapter->DisplayFlipWorkItem,
                         CriticalWorkQueue);
     }

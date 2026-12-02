@@ -324,6 +324,7 @@ j813_session_sources="$root/AppleDisplayJ813SessionCore.c
     $root/../AppleDcp/AppleDcpDcpepRuntimeCore.c
     $root/../AppleDcp/AppleDcpIomfbH17gClientCore.c
     $root/../AppleDcp/AppleDcpIomfbH17gCore.c
+    $root/../AppleDcp/AppleDcpIomfbV27Core.c
     $root/../AppleDcp/AppleDcpH17gSystemCore.c
     $root/tests/AppleDisplayJ813SessionCoreTests.c"
 # Simulated-DCP replay of the J813 session. J813_SESSION_REPLAY_DIR, if set,

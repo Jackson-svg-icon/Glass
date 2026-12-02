@@ -7,33 +7,151 @@
 
 #include <string.h>
 
-static const struct asi_j813_range j813_windows[ASI_J813_RESOURCE_COUNT] = {
-    [ASI_J813_DISP_0] = {ASI_J813_DISP_0_BASE, ASI_J813_DISP_0_LENGTH},
-    [ASI_J813_DISP_1] = {ASI_J813_DISP_1_BASE, ASI_J813_DISP_1_LENGTH},
-    [ASI_J813_DISP0_DART] = {ASI_J813_DISP0_DART_BASE,
-                             ASI_J813_DISP0_DART_LENGTH},
-    [ASI_J813_DCP_DART] = {ASI_J813_DCP_DART_BASE, ASI_J813_DCP_DART_LENGTH},
-    [ASI_J813_DISP_2] = {ASI_J813_DISP_2_BASE, ASI_J813_DISP_2_LENGTH},
-    [ASI_J813_DISP_3] = {ASI_J813_DISP_3_BASE, ASI_J813_DISP_3_LENGTH},
-    [ASI_J813_DISP_4] = {ASI_J813_DISP_4_BASE, ASI_J813_DISP_4_LENGTH},
+const struct asi_dcp_board_config asi_dcp_board_j813 = {
+    .board_id = ASI_DCP_BOARD_J813,
+    .proto = ASI_DCP_PROTO_H17G_26,
+    .windows = {
+        [ASI_J813_DISP_0] = {ASI_J813_DISP_0_BASE, ASI_J813_DISP_0_LENGTH},
+        [ASI_J813_DISP_1] = {ASI_J813_DISP_1_BASE, ASI_J813_DISP_1_LENGTH},
+        [ASI_J813_DISP0_DART] = {ASI_J813_DISP0_DART_BASE,
+                                 ASI_J813_DISP0_DART_LENGTH},
+        [ASI_J813_DCP_DART] = {ASI_J813_DCP_DART_BASE, ASI_J813_DCP_DART_LENGTH},
+        [ASI_J813_DISP_2] = {ASI_J813_DISP_2_BASE, ASI_J813_DISP_2_LENGTH},
+        [ASI_J813_DISP_3] = {ASI_J813_DISP_3_BASE, ASI_J813_DISP_3_LENGTH},
+        [ASI_J813_DISP_4] = {ASI_J813_DISP_4_BASE, ASI_J813_DISP_4_LENGTH},
+    },
+    .asc_offset = ASI_J813_ASC_OFFSET,
+    .mailbox_offset = ASI_J813_MAILBOX_OFFSET,
+    .sid_dcp = ASI_J813_DCP_SID,
+    .sid_piodma = ASI_J813_PIODMA_SID,
+    .sid_scanout = ASI_J813_SCANOUT_SID,
+    .require_range_inv = 1u,
+    .dva_base = ASI_J813_DVA_BASE,
+    .arena_base = ASI_J813_ARENA_BASE,
+    .arena_length = ASI_J813_ARENA_LENGTH,
+    .d411_regs = {
+        {ASI_J813_DISP_0_BASE, ASI_J813_DISP_0_LENGTH},
+        {ASI_J813_DISP_1_BASE, ASI_J813_DISP_1_LENGTH},
+        {ASI_J813_DISP_2_BASE, ASI_J813_DISP_2_LENGTH},
+        {ASI_J813_DISP_3_BASE, ASI_J813_DISP_3_LENGTH},
+        {ASI_J813_DISP_4_BASE, ASI_J813_DISP_4_LENGTH},
+        {UINT64_C(0x382720000), 8u},
+        {UINT64_C(0x3827a4000), 4u},
+    },
+    .d411_reg_count = 7u,
+    .bw_scratch_addr = UINT64_C(0x382720000),
+    .bw_doorbell_addr = UINT64_C(0x3827a4000),
+    .clocks_hz = {UINT64_C(24000000), 0u},
+    .clock_count = 1u,
+    .primary_slot = 2u,
+    .panel_width = 2560u,
+    .panel_height = 1664u,
+    .panel_stride = 10240u,
+    .panel_width_mm = 302u,
+    .panel_height_mm = 196u,
+    .panel_max_nits = 500u,
+    .crashlog_iova = UINT64_C(0x100070c4000),
+    .crashlog_size = 0x16000u,
 };
 
-/* Streams probed, in record order. */
-static const struct {
-    enum asi_j813_role dart;
-    uint8_t sid;
-} j813_streams[ASI_J813_PROBE_STREAMS] = {
-    {ASI_J813_DISP0_DART, ASI_J813_SCANOUT_SID},
-    {ASI_J813_DISP0_DART, ASI_J813_PIODMA_SID},
-    {ASI_J813_DCP_DART, ASI_J813_DCP_SID},
+const struct asi_dcp_board_config asi_dcp_board_j516c = {
+    .board_id = ASI_DCP_BOARD_J516C,
+    .proto = ASI_DCP_PROTO_V27_2,
+    .windows = {
+        [ASI_J813_DISP_0] = {ASI_J516C_DISP_0_BASE, ASI_J516C_DISP_0_LENGTH},
+        [ASI_J813_DISP_1] = {ASI_J516C_DISP_1_BASE, ASI_J516C_DISP_1_LENGTH},
+        [ASI_J813_DISP0_DART] = {ASI_J516C_DISP0_DART_BASE,
+                                 ASI_J516C_DISP0_DART_LENGTH},
+        [ASI_J813_DCP_DART] = {ASI_J516C_DCP_DART_BASE, ASI_J516C_DCP_DART_LENGTH},
+        [ASI_J813_DISP_2] = {ASI_J516C_DISP_2_BASE, ASI_J516C_DISP_2_LENGTH},
+        [ASI_J813_DISP_3] = {ASI_J516C_DISP_3_BASE, ASI_J516C_DISP_3_LENGTH},
+        [ASI_J813_DISP_4] = {ASI_J516C_DISP_4_BASE, ASI_J516C_DISP_4_LENGTH},
+    },
+    .asc_offset = ASI_J516C_ASC_OFFSET,
+    .mailbox_offset = ASI_J516C_MAILBOX_OFFSET,
+    .sid_dcp = ASI_J516C_DCP_SID,
+    .sid_piodma = ASI_J516C_PIODMA_SID,
+    .sid_scanout = ASI_J516C_SCANOUT_SID,
+    .require_range_inv = 0u, /* T6031 DART < v2.2: whole-SID FLUSH_SID */
+    .dva_base = ASI_J516C_DVA_BASE,
+    .arena_base = ASI_J516C_ARENA_BASE,
+    .arena_length = ASI_J516C_ARENA_LENGTH,
+    .d411_regs = {
+        {ASI_J516C_DISP_0_BASE, ASI_J516C_DISP_0_D411_LENGTH},
+        {ASI_J516C_DISP_1_BASE, ASI_J516C_DISP_1_LENGTH},
+        {ASI_J516C_DISP_2_BASE, ASI_J516C_DISP_2_LENGTH},
+        {ASI_J516C_DISP_3_BASE, ASI_J516C_DISP_3_LENGTH},
+        {ASI_J516C_DISP_4_BASE, ASI_J516C_DISP_4_LENGTH},
+        {0u, 0u},
+        {0u, 0u},
+    },
+    .d411_reg_count = 5u,
+    .bw_scratch_addr = ASI_J516C_BW_SCRATCH_BASE,
+    .bw_doorbell_addr = 0u,
+    .clocks_hz = {ASI_J516C_CLOCK0_HZ, 0u},
+    .clock_count = 2u,
+    .primary_slot = ASI_J516C_PRIMARY_SLOT,
+    .panel_width = ASI_J516C_PANEL_WIDTH,
+    .panel_height = ASI_J516C_PANEL_HEIGHT,
+    .panel_stride = ASI_J516C_PANEL_STRIDE,
+    .panel_width_mm = ASI_J516C_PANEL_WIDTH_MM,
+    .panel_height_mm = ASI_J516C_PANEL_HEIGHT_MM,
+    .panel_max_nits = ASI_J516C_PANEL_MAX_NITS,
+    .crashlog_iova = 0u,
+    .crashlog_size = 0u,
 };
+
+const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id)
+{
+    if (board_id == ASI_DCP_BOARD_J813)
+        return &asi_dcp_board_j813;
+    if (board_id == ASI_DCP_BOARD_J516C)
+        return &asi_dcp_board_j516c;
+    return NULL;
+}
+
+const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
+    const struct asi_j813_range *memory, size_t memory_count)
+{
+    struct asi_j813_range tmp[ASI_J813_RESOURCE_COUNT];
+    if (memory == NULL || memory_count != ASI_J813_RESOURCE_COUNT)
+        return NULL;
+    if (asi_j813_resources_validate_ex(&asi_dcp_board_j813, memory,
+                                       memory_count, 0, tmp) == ASI_J813_OK)
+        return &asi_dcp_board_j813;
+    if (asi_j813_resources_validate_ex(&asi_dcp_board_j516c, memory,
+                                       memory_count, 0, tmp) == ASI_J813_OK)
+        return &asi_dcp_board_j516c;
+    return NULL;
+}
+
 #define STREAM_SCANOUT 0u
 #define STREAM_DCP 2u
 
-int asi_j813_resources_validate(const struct asi_j813_range *memory,
-                                size_t memory_count, size_t interrupt_count,
-                                struct asi_j813_range out[ASI_J813_RESOURCE_COUNT])
+static const struct asi_dcp_board_config *board_or_default(
+    const struct asi_dcp_board_config *board)
 {
+    return board != NULL ? board : &asi_dcp_board_j813;
+}
+
+static uint8_t board_stream_sid(const struct asi_dcp_board_config *b, size_t idx)
+{
+    if (idx == 0u) return b->sid_scanout;
+    if (idx == 1u) return b->sid_piodma;
+    return b->sid_dcp;
+}
+
+static enum asi_j813_role board_stream_dart(size_t idx)
+{
+    return idx == 2u ? ASI_J813_DCP_DART : ASI_J813_DISP0_DART;
+}
+
+int asi_j813_resources_validate_ex(const struct asi_dcp_board_config *board,
+                                   const struct asi_j813_range *memory,
+                                   size_t memory_count, size_t interrupt_count,
+                                   struct asi_j813_range out[ASI_J813_RESOURCE_COUNT])
+{
+    const struct asi_dcp_board_config *b = board_or_default(board);
     bool seen[ASI_J813_RESOURCE_COUNT] = {false};
 
     if (memory == NULL || out == NULL)
@@ -45,32 +163,49 @@ int asi_j813_resources_validate(const struct asi_j813_range *memory,
     for (size_t i = 0; i < memory_count; ++i) {
         size_t role;
         for (role = 0; role < ASI_J813_RESOURCE_COUNT; ++role) {
-            if (memory[i].start == j813_windows[role].start &&
-                memory[i].length == j813_windows[role].length)
+            if (memory[i].start == b->windows[role].start &&
+                memory[i].length == b->windows[role].length)
                 break;
         }
         if (role == ASI_J813_RESOURCE_COUNT || seen[role])
             return ASI_J813_ERR_MEMORY;
         seen[role] = true;
     }
-    memcpy(out, j813_windows, sizeof(j813_windows));
+    memcpy(out, b->windows, sizeof(b->windows));
     return ASI_J813_OK;
+}
+
+int asi_j813_resources_validate(const struct asi_j813_range *memory,
+                                size_t memory_count, size_t interrupt_count,
+                                struct asi_j813_range out[ASI_J813_RESOURCE_COUNT])
+{
+    return asi_j813_resources_validate_ex(&asi_dcp_board_j813, memory,
+                                          memory_count, interrupt_count, out);
+}
+
+uint32_t asi_j813_root_slot_ex(const struct asi_dcp_board_config *board,
+                               uint64_t iova)
+{
+    const struct asi_dcp_board_config *b = board_or_default(board);
+    if (iova < b->dva_base ||
+        iova - b->dva_base >=
+            (uint64_t)ASI_J813_ROOT_ENTRIES * ASI_J813_ROOT_SLOT_SPAN)
+        return UINT32_MAX;
+    return (uint32_t)((iova - b->dva_base) / ASI_J813_ROOT_SLOT_SPAN);
 }
 
 uint32_t asi_j813_root_slot(uint64_t iova)
 {
-    if (iova < ASI_J813_DVA_BASE ||
-        iova - ASI_J813_DVA_BASE >=
-            (uint64_t)ASI_J813_ROOT_ENTRIES * ASI_J813_ROOT_SLOT_SPAN)
-        return UINT32_MAX;
-    return (uint32_t)((iova - ASI_J813_DVA_BASE) / ASI_J813_ROOT_SLOT_SPAN);
+    return asi_j813_root_slot_ex(&asi_dcp_board_j813, iova);
 }
 
-int asi_j813_arena_check(const uint64_t root[ASI_J813_ROOT_ENTRIES],
-                         uint32_t *first_busy)
+int asi_j813_arena_check_ex(const struct asi_dcp_board_config *board,
+                            const uint64_t root[ASI_J813_ROOT_ENTRIES],
+                            uint32_t *first_busy)
 {
-    uint32_t first = asi_j813_root_slot(ASI_J813_ARENA_BASE);
-    uint32_t count = (uint32_t)(ASI_J813_ARENA_LENGTH / ASI_J813_ROOT_SLOT_SPAN);
+    const struct asi_dcp_board_config *b = board_or_default(board);
+    uint32_t first = asi_j813_root_slot_ex(b, b->arena_base);
+    uint32_t count = (uint32_t)(b->arena_length / ASI_J813_ROOT_SLOT_SPAN);
 
     if (root == NULL)
         return ASI_J813_ERR_ARGUMENT;
@@ -84,7 +219,14 @@ int asi_j813_arena_check(const uint64_t root[ASI_J813_ROOT_ENTRIES],
     return ASI_J813_OK;
 }
 
-static bool dart_offset_allowed(uint32_t offset)
+int asi_j813_arena_check(const uint64_t root[ASI_J813_ROOT_ENTRIES],
+                         uint32_t *first_busy)
+{
+    return asi_j813_arena_check_ex(&asi_dcp_board_j813, root, first_busy);
+}
+
+static bool dart_offset_allowed_ex(const struct asi_dcp_board_config *b,
+                                   uint32_t offset)
 {
     if (offset == NTASI_DART_T8110_HANDOFF_PARAMS1_OFFSET ||
         offset == NTASI_DART_T8110_HANDOFF_PARAMS3_OFFSET ||
@@ -93,7 +235,7 @@ static bool dart_offset_allowed(uint32_t offset)
         offset == NTASI_DART_T8110_HANDOFF_TLB_COMMAND_OFFSET)
         return true;
     for (size_t i = 0; i < ASI_J813_PROBE_STREAMS; ++i) {
-        uint32_t sid = j813_streams[i].sid;
+        uint32_t sid = board_stream_sid(b, i);
         if (offset == NTASI_DART_T8110_HANDOFF_TCR_BASE_OFFSET +
                           sid * NTASI_DART_T8110_HANDOFF_REGISTER_STRIDE ||
             offset == NTASI_DART_T8110_HANDOFF_TTBR_BASE_OFFSET +
@@ -103,38 +245,53 @@ static bool dart_offset_allowed(uint32_t offset)
     return false;
 }
 
-bool asi_j813_probe_offset_allowed(enum asi_j813_role role, uint32_t offset)
+bool asi_j813_probe_offset_allowed_ex(const struct asi_dcp_board_config *board,
+                                      enum asi_j813_role role, uint32_t offset)
 {
+    const struct asi_dcp_board_config *b = board_or_default(board);
     switch (role) {
     case ASI_J813_DISP_3:
         /* CONTROL/STATUS only: the SEND/RECV FIFO registers pop or push. */
-        return offset == ASI_J813_ASC_CPU_CONTROL ||
-               offset == ASI_J813_ASC_CPU_STATUS ||
-               offset == ASI_J813_MBOX_A2I_CONTROL ||
-               offset == ASI_J813_MBOX_I2A_CONTROL;
+        return offset == b->asc_offset + 0x44u ||
+               offset == b->asc_offset + 0x48u ||
+               offset == b->mailbox_offset + 0x110u ||
+               offset == b->mailbox_offset + 0x114u;
     case ASI_J813_DISP0_DART:
     case ASI_J813_DCP_DART:
-        return dart_offset_allowed(offset);
+        return dart_offset_allowed_ex(b, offset);
     default:
         return false;
     }
 }
 
-void asi_j813_probe_init(struct asi_j813_probe_result *result)
+bool asi_j813_probe_offset_allowed(enum asi_j813_role role, uint32_t offset)
 {
+    return asi_j813_probe_offset_allowed_ex(&asi_dcp_board_j813, role, offset);
+}
+
+void asi_j813_probe_init_ex(const struct asi_dcp_board_config *board,
+                            struct asi_j813_probe_result *result)
+{
+    const struct asi_dcp_board_config *b = board_or_default(board);
     if (result == NULL)
         return;
     memset(result, 0, sizeof(*result));
     result->fb_status = ASI_J813_ERR_NOT_FOUND;
     for (size_t i = 0; i < ASI_J813_PROBE_STREAMS; ++i) {
-        result->streams[i].dart_role = (uint8_t)j813_streams[i].dart;
-        result->streams[i].sid = j813_streams[i].sid;
+        result->streams[i].dart_role = (uint8_t)board_stream_dart(i);
+        result->streams[i].sid = board_stream_sid(b, i);
         result->streams[i].attach_status = ASI_J813_ERR_INCOMPLETE;
         result->streams[i].walk_status = ASI_J813_ERR_INCOMPLETE;
     }
 }
 
+void asi_j813_probe_init(struct asi_j813_probe_result *result)
+{
+    asi_j813_probe_init_ex(&asi_dcp_board_j813, result);
+}
+
 struct dart_io_context {
+    const struct asi_dcp_board_config *board;
     const struct asi_j813_probe_io *io;
     enum asi_j813_role role;
 };
@@ -142,17 +299,18 @@ struct dart_io_context {
 static int dart_read32(void *context, uint32_t offset, uint32_t *value)
 {
     const struct dart_io_context *c = context;
-    if (!asi_j813_probe_offset_allowed(c->role, offset))
+    if (!asi_j813_probe_offset_allowed_ex(c->board, c->role, offset))
         return -1;
     return c->io->read32(c->io->context, c->role, offset, value) == 0 ? 0
                                                                       : -1;
 }
 
-static int read_reg(const struct asi_j813_probe_io *io,
+static int read_reg(const struct asi_dcp_board_config *board,
+                    const struct asi_j813_probe_io *io,
                     enum asi_j813_role role, uint32_t offset,
                     uint32_t *value)
 {
-    if (!asi_j813_probe_offset_allowed(role, offset))
+    if (!asi_j813_probe_offset_allowed_ex(board, role, offset))
         return ASI_J813_ERR_ARGUMENT;
     return io->read32(io->context, role, offset, value) == 0
                ? ASI_J813_OK
@@ -210,7 +368,8 @@ static void note_page(const struct asi_j813_probe_io *io,
     r->run_count++;
 }
 
-static int walk_stream(const struct asi_j813_probe_io *io,
+static int walk_stream(const struct asi_dcp_board_config *b,
+                       const struct asi_j813_probe_io *io,
                        struct asi_j813_probe_result *r, uint8_t stream)
 {
     struct asi_j813_probe_stream *s = &r->streams[stream];
@@ -253,7 +412,7 @@ static int walk_stream(const struct asi_j813_probe_io *io,
         }
         for (size_t li = 0; li < NTASI_DART_INHERITED_TABLE_ENTRIES; ++li) {
             uint64_t pa = 0;
-            uint64_t iova = ASI_J813_DVA_BASE +
+            uint64_t iova = b->dva_base +
                             (uint64_t)ri * NTASI_DART_INHERITED_L2_SPAN +
                             (uint64_t)li * NTASI_DART_PAGE_SIZE;
 
@@ -322,9 +481,11 @@ static void find_framebuffer(struct asi_j813_probe_result *r)
     }
 }
 
-int asi_j813_probe_collect(const struct asi_j813_probe_io *io,
-                           struct asi_j813_probe_result *r)
+int asi_j813_probe_collect_ex(const struct asi_dcp_board_config *board,
+                              const struct asi_j813_probe_io *io,
+                              struct asi_j813_probe_result *r)
 {
+    const struct asi_dcp_board_config *b = board_or_default(board);
     static const enum asi_j813_role darts[2] = {ASI_J813_DISP0_DART,
                                                 ASI_J813_DCP_DART};
     static const uint32_t params[3] = {
@@ -337,23 +498,23 @@ int asi_j813_probe_collect(const struct asi_j813_probe_io *io,
         io->map_table == NULL || io->unmap_table == NULL ||
         io->os_ram_overlaps == NULL)
         return ASI_J813_ERR_ARGUMENT;
-    asi_j813_probe_init(r);
+    asi_j813_probe_init_ex(b, r);
     r->armed = true;
 
-    if ((status = read_reg(io, ASI_J813_DISP_3, ASI_J813_ASC_CPU_CONTROL,
+    if ((status = read_reg(b, io, ASI_J813_DISP_3, b->asc_offset + 0x44u,
                            &r->asc_cpu_control)) != ASI_J813_OK ||
-        (status = read_reg(io, ASI_J813_DISP_3, ASI_J813_ASC_CPU_STATUS,
+        (status = read_reg(b, io, ASI_J813_DISP_3, b->asc_offset + 0x48u,
                            &r->asc_cpu_status)) != ASI_J813_OK ||
-        (status = read_reg(io, ASI_J813_DISP_3, ASI_J813_MBOX_A2I_CONTROL,
+        (status = read_reg(b, io, ASI_J813_DISP_3, b->mailbox_offset + 0x110u,
                            &r->mbox_a2i_control)) != ASI_J813_OK ||
-        (status = read_reg(io, ASI_J813_DISP_3, ASI_J813_MBOX_I2A_CONTROL,
+        (status = read_reg(b, io, ASI_J813_DISP_3, b->mailbox_offset + 0x114u,
                            &r->mbox_i2a_control)) != ASI_J813_OK) {
         r->status = status;
         return status;
     }
     for (size_t d = 0; d < 2; ++d) {
         for (size_t p = 0; p < 3; ++p) {
-            status = read_reg(io, darts[d], params[p], &r->dart_params[d][p]);
+            status = read_reg(b, io, darts[d], params[p], &r->dart_params[d][p]);
             if (status != ASI_J813_OK) {
                 r->status = status;
                 return status;
@@ -365,14 +526,14 @@ int asi_j813_probe_collect(const struct asi_j813_probe_io *io,
     for (uint8_t i = 0; i < ASI_J813_PROBE_STREAMS; ++i) {
         struct asi_j813_probe_stream *s = &r->streams[i];
         struct ntasi_dart_t8110_handoff_snapshot snap;
-        struct dart_io_context ctx = {io, j813_streams[i].dart};
+        struct dart_io_context ctx = {b, io, board_stream_dart(i)};
         struct ntasi_dart_t8110_handoff_mmio_io dart_io = {0};
 
         memset(&snap, 0, sizeof(snap));
         dart_io.context = &ctx;
         dart_io.read32 = dart_read32;
         s->attach_status = ntasi_dart_t8110_handoff_attach(
-            &snap, &dart_io, j813_streams[i].sid);
+            &snap, &dart_io, board_stream_sid(b, i));
         s->tcr = snap.tcr;
         s->ttbr = snap.ttbr;
         if (s->attach_status == NTASI_DART_T8110_HANDOFF_MMIO_ERR_IO) {
@@ -385,12 +546,18 @@ int asi_j813_probe_collect(const struct asi_j813_probe_io *io,
         }
         s->root_physical = snap.root_physical;
         s->pa_width = snap.pa_width;
-        s->walk_status = walk_stream(io, r, i);
+        s->walk_status = walk_stream(b, io, r, i);
         s->walked = s->walk_status == ASI_J813_OK ? 1u : 0u;
     }
     find_framebuffer(r);
     r->status = ASI_J813_OK;
     return ASI_J813_OK;
+}
+
+int asi_j813_probe_collect(const struct asi_j813_probe_io *io,
+                           struct asi_j813_probe_result *r)
+{
+    return asi_j813_probe_collect_ex(&asi_dcp_board_j813, io, r);
 }
 
 static void put32(uint8_t *p, uint32_t v)

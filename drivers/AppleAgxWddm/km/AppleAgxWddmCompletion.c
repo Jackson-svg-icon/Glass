@@ -36,11 +36,11 @@
  *   ISR->HighImportance DPC->LOW_REALTIME_PRIORITY completion thread wakes
  *   immediately; the timer uses 250 us during no-IRQ phases (TA split fallback
  *   after the bounded 300 us watch, compute install, or signalled memory
- *   settle), 4 ms as a lost-IRQ watchdog while fences are in flight, and
+ *   settle), 50 ms as a lost-IRQ watchdog while fences are in flight, and
  *   250 ms when idle.
  * - On legacy no-IRQ firmware (0 interrupts), use 250 us busy / 16 ms idle. */
 #define AGXW_G17_HARDWARE_POLL_BUSY_100NS (2500ll)
-#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (4ll * AGXW_100NS_PER_MS)
+#define AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS (50ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IDLE_100NS (16ll * AGXW_100NS_PER_MS)
 #define AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS (250ll * AGXW_100NS_PER_MS)
 #define AGXW_COMPLETION_THREAD_TAG 'T71G'
@@ -108,7 +108,20 @@ typedef struct _AGXW_SCHEDULER_WORKER_CONTEXT {
     BOOLEAN PreemptReturned;
 } AGXW_SCHEDULER_WORKER_CONTEXT, *PAGXW_SCHEDULER_WORKER_CONTEXT;
 
+typedef enum _AGXW_POLL_WORK_CLAIM {
+    AGXW_POLL_WORK_NONE = 0,
+    AGXW_POLL_WORK_COALESCED = 1,
+    AGXW_POLL_WORK_SIGNAL_THREAD = 2,
+    AGXW_POLL_WORK_QUEUE_WORKITEM = 3,
+} AGXW_POLL_WORK_CLAIM;
+
 static BOOLEAN AgxwCompletionArmHardwarePoll(PAGXW_ADAPTER Adapter);
+static AGXW_POLL_WORK_CLAIM AgxwCompletionClaimHardwarePollWorker(
+    PAGXW_ADAPTER Adapter);
+static VOID AgxwCompletionDispatchHardwarePollClaim(
+    PAGXW_ADAPTER Adapter,
+    AGXW_POLL_WORK_CLAIM Claim,
+    KPRIORITY BoostIncrement);
 static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
     PAGXW_ADAPTER Adapter);
 static BOOLEAN AgxwCompletionRetryPreemptNotificationInternal(
@@ -1378,6 +1391,15 @@ BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter)
     return AgxwCompletionArmHardwarePoll(Adapter);
 }
 
+/* Wave 4: force-arm the 250 us high-res fast timer (e.g., when a retired head
+ * fence still hits STATUS_DEVICE_BUSY after retries, so it never falls back
+ * onto the 4 ms watchdog). */
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter)
+{
+    return AgxwCompletionArmHardwarePollInternal(Adapter, FALSE, TRUE);
+}
+
 /* 0.45.0.0 Pillar 1: wake the PASSIVE completion worker directly from G17 IRQ DPC. */
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionWakeFromG17Irq(PAGXW_ADAPTER Adapter)
@@ -1487,17 +1509,17 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
               AgxwG17IrqRingHasPending(Adapter))));
 }
 
-static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
+static AGXW_POLL_WORK_CLAIM AgxwCompletionClaimHardwarePollWorker(
     PAGXW_ADAPTER Adapter)
 {
     LONG state;
 
     if (Adapter == NULL)
-        return FALSE;
+        return AGXW_POLL_WORK_NONE;
     (void)InterlockedIncrement(
         &Adapter->HardwareCompletionPollWorkRequestCount);
     if (!AgxwCompletionPollWorkOutstanding(Adapter))
-        return FALSE;
+        return AGXW_POLL_WORK_NONE;
 
     /* HardwareCompletionPollWorkQueued is one atomic ownership state:
      *   0 = idle, 1 = queued/running, 2 = queued/running plus one rerun.
@@ -1525,23 +1547,50 @@ static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
             &Adapter->HardwareCompletionPollWorkFollowup, 1);
         (void)InterlockedIncrement(
             &Adapter->HardwareCompletionPollWorkCoalescedCount);
-        return TRUE;
+        return AGXW_POLL_WORK_COALESCED;
     }
     (void)InterlockedIncrement(
         &Adapter->HardwareCompletionPollWorkEnqueueCount);
-    {
+    return AgxwCompletionThreadRunning(Adapter)
+               ? AGXW_POLL_WORK_SIGNAL_THREAD
+               : AGXW_POLL_WORK_QUEUE_WORKITEM;
+}
+
+static VOID AgxwCompletionDispatchHardwarePollClaim(
+    PAGXW_ADAPTER Adapter,
+    AGXW_POLL_WORK_CLAIM Claim,
+    KPRIORITY BoostIncrement)
+{
+    if (Adapter == NULL)
+        return;
+    if (Claim == AGXW_POLL_WORK_SIGNAL_THREAD) {
         PAGXW_COMPLETION_THREAD_STATE thread_state =
             (PAGXW_COMPLETION_THREAD_STATE)Adapter->CompletionThread;
         if (thread_state != NULL &&
             InterlockedCompareExchange(&thread_state->Running, 0, 0) != 0) {
             (void)InterlockedIncrement(&thread_state->WakeSignals);
             (void)KeSetEvent(
-                &thread_state->WakeEvent, IO_VIDEO_INCREMENT, FALSE);
-            return TRUE;
+                &thread_state->WakeEvent, BoostIncrement, FALSE);
+            return;
         }
+        ExQueueWorkItem(
+            &Adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
+        return;
     }
-    ExQueueWorkItem(
-        &Adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
+    if (Claim == AGXW_POLL_WORK_QUEUE_WORKITEM) {
+        ExQueueWorkItem(
+            &Adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
+    }
+}
+
+static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
+    PAGXW_ADAPTER Adapter)
+{
+    AGXW_POLL_WORK_CLAIM claim = AgxwCompletionClaimHardwarePollWorker(Adapter);
+
+    if (claim == AGXW_POLL_WORK_NONE)
+        return FALSE;
+    AgxwCompletionDispatchHardwarePollClaim(Adapter, claim, IO_VIDEO_INCREMENT);
     return TRUE;
 }
 
@@ -2058,6 +2107,7 @@ VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter)
      * even though every page-table store has completed. */
     if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->Started ||
+        (AgxwUsesG17Backend(Adapter) && AgxwCompletionThreadRunning(Adapter)) ||
         InterlockedCompareExchange(
             &Adapter->SchedulerCompletionTimerArmed, 0, 0) == 0)
         return;
@@ -3828,11 +3878,56 @@ static BOOLEAN AgxwLegacyNotificationRetainPagingOwned(
     return valid;
 }
 
+static BOOLEAN AgxwLegacyDrainReleaseCheckWake(PAGXW_ADAPTER Adapter)
+{
+    LONG state;
+    BOOLEAN had_wake = FALSE;
+
+    if (Adapter == NULL)
+        return FALSE;
+    for (;;) {
+        state = InterlockedCompareExchange(
+            &Adapter->LegacySchedulerDrainOwner, 0, 0);
+        if ((state & AGXW_LEGACY_DRAIN_WAKE) != 0)
+            had_wake = TRUE;
+        if (InterlockedCompareExchange(
+                &Adapter->LegacySchedulerDrainOwner, 0, state) == state)
+            return had_wake;
+    }
+}
+
+static BOOLEAN AgxwCompletionWakeLegacyAndRelease(PAGXW_ADAPTER Adapter)
+{
+    if (AgxwUsesG17Backend(Adapter) &&
+        AgxwCompletionThreadRunning(Adapter)) {
+        AGXW_POLL_WORK_CLAIM claim =
+            AgxwCompletionClaimHardwarePollWorker(Adapter);
+        if (claim != AGXW_POLL_WORK_NONE) {
+            /* HardwareCompletionPollWorkQueued is now non-zero (1 or 2),
+             * preserving StopDevice's quiesce visibility across the release
+             * of LegacySchedulerDrainOwner. Release ACTIVE BEFORE signalling
+             * the priority-16 worker thread so it cannot preempt us and
+             * observe LegacySchedulerDrainOwner == ACTIVE. */
+            BOOLEAN wake_again = AgxwLegacyDrainReleaseCheckWake(Adapter);
+            AgxwCompletionDispatchHardwarePollClaim(
+                Adapter, claim, IO_NO_INCREMENT);
+            if (wake_again &&
+                ReadULongAcquire(&Adapter->LegacySchedulerCount) != 0u)
+                (void)AgxwCompletionQueueHardwarePollWorker(Adapter);
+            return TRUE;
+        }
+    }
+    {
+        BOOLEAN armed = AgxwCompletionArmDeferred(Adapter);
+        AgxwLegacyDrainRelease(Adapter);
+        return armed;
+    }
+}
+
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionEnqueueImmediateFence(
     PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, BOOLEAN Fault)
 {
-    BOOLEAN armed;
     BOOLEAN drain_owned;
     uint64_t packed;
 
@@ -3848,18 +3943,17 @@ BOOLEAN AgxwCompletionEnqueueImmediateFence(
         return FALSE;
     if (!drain_owned)
         return TRUE;
-    /* Never call DxgkCbNotifyInterrupt reentrantly from a submission DDI. The
-     * short timer preserves the scheduler's asynchronous completion boundary. */
-    armed = AgxwCompletionArmDeferred(Adapter);
-    AgxwLegacyDrainRelease(Adapter);
-    return armed;
+    /* Never call DxgkCbNotifyInterrupt reentrantly from a submission DDI. On
+     * G17 with the dedicated priority-16 completion thread running, wake that
+     * thread directly (<= DISPATCH_LEVEL safe) instead of waiting 500 us on
+     * SchedulerCompletionExTimer; keep the timer as fallback. */
+    return AgxwCompletionWakeLegacyAndRelease(Adapter);
 }
 
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionEnqueuePagingFence(
     PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, BOOLEAN Fault)
 {
-    BOOLEAN armed;
     BOOLEAN drain_owned;
     uint64_t packed;
 
@@ -3878,9 +3972,7 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
         return FALSE;
     if (!drain_owned)
         return TRUE;
-    armed = AgxwCompletionArmDeferred(Adapter);
-    AgxwLegacyDrainRelease(Adapter);
-    return armed;
+    return AgxwCompletionWakeLegacyAndRelease(Adapter);
 }
 
 static NTSTATUS AgxwLegacyNotificationTry(
@@ -3953,6 +4045,23 @@ static VOID AgxwLegacyDrainRelease(PAGXW_ADAPTER Adapter)
                     desired, state) != state) {
                 continue;
             }
+            if (ReadULongAcquire(&Adapter->LegacySchedulerCount) == 0u)
+                continue;
+            if (AgxwUsesG17Backend(Adapter) &&
+                AgxwCompletionThreadRunning(Adapter)) {
+                AGXW_POLL_WORK_CLAIM claim =
+                    AgxwCompletionClaimHardwarePollWorker(Adapter);
+                if (claim != AGXW_POLL_WORK_NONE) {
+                    BOOLEAN more_wake =
+                        AgxwLegacyDrainReleaseCheckWake(Adapter);
+                    AgxwCompletionDispatchHardwarePollClaim(
+                        Adapter, claim, IO_NO_INCREMENT);
+                    if (more_wake &&
+                        ReadULongAcquire(&Adapter->LegacySchedulerCount) != 0u)
+                        (void)AgxwCompletionQueueHardwarePollWorker(Adapter);
+                    return;
+                }
+            }
             (void)AgxwCompletionArmDeferred(Adapter);
             continue;
         }
@@ -4004,6 +4113,9 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
     }
     while (completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET &&
            AgxwLegacyNotificationPeek(Adapter, &packed)) {
+        NTSTATUS notify_status;
+        ULONG sync_try;
+
         /* G17 render (A8): a node's fences complete in order. A CPU-completed
          * paging/present fence newer than a G17 fence still queued or running
          * would tell VidSch that render finished; hold it until the G17 fence
@@ -4011,7 +4123,16 @@ static BOOLEAN AgxwCompletionRetryLegacyNotificationInternal(
         if (AgxwUsesG17Backend(Adapter) &&
             AgxwG17RenderHoldsFence(Adapter, (UINT)(uint32_t)packed))
             break;
-        if (!NT_SUCCESS(AgxwLegacyNotificationTry(Adapter, packed)))
+        for (sync_try = 0u; ; sync_try++) {
+            notify_status = AgxwLegacyNotificationTry(Adapter, packed);
+            if (notify_status != STATUS_DEVICE_BUSY || sync_try >= 24u ||
+                !AgxwUsesG17Backend(Adapter) ||
+                Adapter->Stopping || Adapter->PnpRetainedStop ||
+                !Adapter->Started)
+                break;
+            KeStallExecutionProcessor(15u);
+        }
+        if (!NT_SUCCESS(notify_status))
             break;
         if (!AgxwLegacyNotificationPopExact(Adapter, packed)) {
             (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);

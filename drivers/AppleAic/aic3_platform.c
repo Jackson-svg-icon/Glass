@@ -198,8 +198,8 @@ static const struct ntasi_csrt_alias_entry_v1 t6031_aliases[] = {
     {997, 1362}, /* usb-drd0: Type-C port 0 xHCI host */
     {995, 1390}, /* usb-drd1: Type-C port 1 xHCI host */
     {994, 1418}, /* usb-drd2: Type-C port 2 xHCI host */
-    {993, 1030}, /* dcp: display coprocessor ASC */
-    {992, 1244}, /* gfx-asc: G15X GPU ASC */
+    {993, 1032}, /* dcp: display coprocessor ASC recv-not-empty */
+    {992, 1246}, /* gfx-asc: G15C GPU ASC recv-not-empty */
     {991, 1303}, /* uart0: serial console (COM0) */
 };
 

@@ -635,16 +635,28 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
 static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
     struct agxw_unified_runtime_capabilities *Output)
 {
+    BOOLEAN isJ516c;
+    uint32_t expectedCompletion;
+    uint32_t expectedChipId;
+    uint32_t expectedGen;
+    uint32_t expectedVariant;
+
     RtlZeroMemory(Output, sizeof(*Output));
     if (!AgxwIsJ813UnifiedOwner(Adapter))
         return STATUS_NOT_SUPPORTED;
+    isJ516c = AgxwIsJ516cUnifiedOwner(Adapter);
+    expectedCompletion = isJ516c
+        ? APPLE_DISPLAY_COMPLETION_V27_D594_POLLED
+        : APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED;
+    expectedChipId = isJ516c ? 0x6031u : 0x8142u;
+    expectedGen = isJ516c ? 15u : 17u;
+    expectedVariant = isJ516c ? (uint32_t)'C' : (uint32_t)'G';
     if (!Adapter->Started || Adapter->Stopping || Adapter->PnpRetainedStop ||
         !Adapter->DisplayStarted || !Adapter->G17PrimaryWriteContract ||
         Adapter->G17Session == NULL || Adapter->G17PrimaryPool == NULL ||
         InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) !=
             AGXW_DISPLAY_SCANOUT_DIRECT_V3 ||
-        Adapter->DisplayScanoutCaps.completion_source !=
-            APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+        Adapter->DisplayScanoutCaps.completion_source != expectedCompletion ||
         Adapter->DisplayScanoutCaps.retirement_model !=
             APPLE_DISPLAY_RETIREMENT_EXACT_SWAP)
         return STATUS_DEVICE_NOT_READY;
@@ -652,9 +664,9 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
         Adapter->Identity.version != AGXW_ADAPTER_IDENTITY_VERSION ||
         Adapter->Identity.struct_size != sizeof(Adapter->Identity) ||
         Adapter->Identity.contract_version != AGXW_CONTRACT_VERSION ||
-        Adapter->Identity.chip_id != 0x8142u ||
-        Adapter->Identity.gpu_generation != 17u ||
-        Adapter->Identity.gpu_variant != (uint32_t)'G' ||
+        Adapter->Identity.chip_id != expectedChipId ||
+        Adapter->Identity.gpu_generation != expectedGen ||
+        Adapter->Identity.gpu_variant != expectedVariant ||
         Adapter->Identity.params_blob_size != AGXW_PARAMS_GLOBAL_G17_SIZE ||
         Adapter->Identity.submit_private_max_version != AGXW_SUBMIT_PRIVATE_VERSION_V6)
         return STATUS_GRAPHICS_DRIVER_MISMATCH;

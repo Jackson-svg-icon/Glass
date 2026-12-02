@@ -624,10 +624,12 @@ static NTSTATUS AppleDisplayMapFrameBuffer(PAPPLE_DISPLAY_DEVICE Device)
     if (!asi_disp_fb_is_j414s_native(Info->Width, Info->Height,
                                        Info->Pitch)
 #if APPLE_DISPLAY_J813_SESSION
-        /* J813 gate 6: its own native framebuffer (boot 67 stopped here). */
+        /* J813 / J516c gate 6: board native framebuffer. */
         && !(AppleDisplayJ813OwnerActive() &&
-             asi_disp_fb_is_j813_native(Info->Width, Info->Height,
-                                        Info->Pitch))
+             (asi_disp_fb_is_j813_native(Info->Width, Info->Height,
+                                         Info->Pitch) ||
+              asi_disp_fb_is_j516c_native(Info->Width, Info->Height,
+                                          Info->Pitch)))
 #endif
     ) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -2546,42 +2548,59 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
      * is not the pinned J414s native one we still build an EDID for the
      * actual geometry -- identity constants stay, only the DTD differs.
      */
-    if (asi_disp_edid_build(
-            Device->PostDisplayInfo.Width, Device->PostDisplayInfo.Height,
-            ASI_DISP_J414S_WIDTH_MM, ASI_DISP_J414S_HEIGHT_MM,
-            Device->Edid) != ASI_DISP_OK) {
-        AppleDisplayPublishStartTelemetry(
-            Device, APPLE_DISPLAY_START_STAGE_EDID,
-            STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE, TRUE);
-        Status = AppleDisplayCleanupStartTakeover(Device);
-        if (NT_SUCCESS(Status))
-            AppleDisplayUnmapFrameBuffer(Device);
-        return NT_SUCCESS(Status)
-                   ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE
-                   : Status;
-    }
-    if (
+    {
+        uint32_t PanelWidthMm = ASI_DISP_J414S_WIDTH_MM;
+        uint32_t PanelHeightMm = ASI_DISP_J414S_HEIGHT_MM;
 #if APPLE_DISPLAY_J813_SESSION
-        /* J813 gate 6: the raster of its own geometry, as its EDID says. */
-        (AppleDisplayJ813OwnerActive()
-             ? asi_disp_timing_j813_fixed(RefreshHz, &Device->NativeTiming)
-             : asi_disp_timing_j414s_fixed(RefreshHz, &Device->NativeTiming)) !=
-            ASI_DISP_OK ||
-#else
-        asi_disp_timing_j414s_fixed(RefreshHz,
-                                    &Device->NativeTiming) != ASI_DISP_OK ||
+        const struct asi_dcp_board_config *OwnerBoard =
+            AppleDisplayJ813OwnerBoard();
+        if (OwnerBoard != NULL &&
+            OwnerBoard->board_id == ASI_DCP_BOARD_J516C) {
+            PanelWidthMm = OwnerBoard->panel_width_mm;
+            PanelHeightMm = OwnerBoard->panel_height_mm;
+        }
 #endif
-        asi_disp_fixed_refresh_period_100ns(
-            RefreshHz, &Device->ActiveVsyncPeriod100ns) != ASI_DISP_OK) {
-        AppleDisplayPublishStartTelemetry(
-            Device, APPLE_DISPLAY_START_STAGE_TIMING,
-            STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE, TRUE);
-        Status = AppleDisplayCleanupStartTakeover(Device);
-        if (NT_SUCCESS(Status))
-            AppleDisplayUnmapFrameBuffer(Device);
-        return NT_SUCCESS(Status)
-                   ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE
-                   : Status;
+        if (asi_disp_edid_build(Device->PostDisplayInfo.Width,
+                                Device->PostDisplayInfo.Height, PanelWidthMm,
+                                PanelHeightMm, Device->Edid) != ASI_DISP_OK) {
+            AppleDisplayPublishStartTelemetry(
+                Device, APPLE_DISPLAY_START_STAGE_EDID,
+                STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE, TRUE);
+            Status = AppleDisplayCleanupStartTakeover(Device);
+            if (NT_SUCCESS(Status))
+                AppleDisplayUnmapFrameBuffer(Device);
+            return NT_SUCCESS(Status)
+                       ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE
+                       : Status;
+        }
+        if (
+#if APPLE_DISPLAY_J813_SESSION
+            /* J813 / J516c gate 6: the raster of its own geometry. */
+            ((OwnerBoard != NULL &&
+              OwnerBoard->board_id == ASI_DCP_BOARD_J516C)
+                 ? asi_disp_timing_j516c_fixed(RefreshHz, &Device->NativeTiming)
+                 : AppleDisplayJ813OwnerActive()
+                       ? asi_disp_timing_j813_fixed(RefreshHz,
+                                                    &Device->NativeTiming)
+                       : asi_disp_timing_j414s_fixed(RefreshHz,
+                                                     &Device->NativeTiming)) !=
+                ASI_DISP_OK ||
+#else
+            asi_disp_timing_j414s_fixed(RefreshHz,
+                                        &Device->NativeTiming) != ASI_DISP_OK ||
+#endif
+            asi_disp_fixed_refresh_period_100ns(
+                RefreshHz, &Device->ActiveVsyncPeriod100ns) != ASI_DISP_OK) {
+            AppleDisplayPublishStartTelemetry(
+                Device, APPLE_DISPLAY_START_STAGE_TIMING,
+                STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE, TRUE);
+            Status = AppleDisplayCleanupStartTakeover(Device);
+            if (NT_SUCCESS(Status))
+                AppleDisplayUnmapFrameBuffer(Device);
+            return NT_SUCCESS(Status)
+                       ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE
+                       : Status;
+        }
     }
     Device->ActiveRefreshMilliHz = RefreshHz * 1000u;
     Device->ActiveRefreshHz = RefreshHz;
@@ -3369,7 +3388,9 @@ static VOID AppleDisplayJ813Attach(_In_ PAPPLE_DISPLAY_DEVICE Device)
         return;
     if (AppleDisplayJ813OwnerFlipArmed() && Device->FrameBuffer.base != NULL &&
         AppleDisplayJ813BackVa == NULL) {
-        Length = (SIZE_T)Device->FrameBuffer.stride * Device->FrameBuffer.height;
+        Length = ((SIZE_T)Device->FrameBuffer.stride * Device->FrameBuffer.height +
+                  APPLE_DISPLAY_J813_DART_PAGE - 1u) &
+                 ~(SIZE_T)(APPLE_DISPLAY_J813_DART_PAGE - 1u);
         Lowest.QuadPart = 0;
         Highest.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
         Boundary.QuadPart = 0;
@@ -10258,10 +10279,14 @@ NTSTATUS AppleDisplayLibrarySetJ813ResourceInventory(
 {
 #if APPLE_DISPLAY_J813_SESSION
     struct asi_j813_range Normalized[ASI_J813_RESOURCE_COUNT];
+    const struct asi_dcp_board_config *Board;
     if (Device == NULL || Device->Started || Device->EmbeddedResourceInventoryReady ||
         KeGetCurrentIrql() != PASSIVE_LEVEL || AppleDisplayJ813EmbeddedDevice != NULL ||
         AppleDisplayJ813OwnerActive()) return STATUS_INVALID_DEVICE_STATE;
-    if (asi_j813_resources_validate(Memory, Count, 0, Normalized) != ASI_J813_OK)
+    Board = asi_dcp_board_detect_from_windows(Memory, Count);
+    if (Board == NULL ||
+        asi_j813_resources_validate_ex(Board, Memory, Count, 0, Normalized) !=
+            ASI_J813_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (InterlockedCompareExchange(&AppleDisplayJ813EmbeddedClaimed,
             AppleDisplayJ813ClaimInventory, AppleDisplayJ813ClaimFree) !=

@@ -23,6 +23,16 @@
  */
 #define ASI_J813_RESOURCE_COUNT 7u
 
+enum asi_dcp_board_id {
+    ASI_DCP_BOARD_J813 = 0,
+    ASI_DCP_BOARD_J516C = 1,
+};
+
+enum asi_dcp_proto_kind {
+    ASI_DCP_PROTO_H17G_26 = 0, /* J813 (T8142, macOS 26.x) */
+    ASI_DCP_PROTO_V27_2 = 1,   /* J516c (T6031, macOS 27.2) */
+};
+
 enum asi_j813_role {
     ASI_J813_DISP_0 = 0,
     ASI_J813_DISP_1,
@@ -32,6 +42,43 @@ enum asi_j813_role {
     ASI_J813_DISP_3,
     ASI_J813_DISP_4
 };
+
+/* J516c (Mac15,9, T6031) internal display windows (GPUF.asl indices 9..15).
+ * Note: _CRS disp-0 is 0x690000 to stay disjoint from disp-1..3 for Windows
+ * PnP; D411 physical bypass metadata reports 0x4000000 (live ADT reg[0]). */
+#define ASI_J516C_DISP_0_BASE UINT64_C(0x384000000)
+#define ASI_J516C_DISP_0_LENGTH UINT64_C(0x690000)
+#define ASI_J516C_DISP_0_D411_LENGTH UINT64_C(0x4000000)
+#define ASI_J516C_DISP_1_BASE UINT64_C(0x385320000)
+#define ASI_J516C_DISP_1_LENGTH UINT64_C(0x4000)
+#define ASI_J516C_DISP0_DART_BASE UINT64_C(0x385304000)
+#define ASI_J516C_DISP0_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J516C_DCP_DART_BASE UINT64_C(0x38530c000)
+#define ASI_J516C_DCP_DART_LENGTH UINT64_C(0x4000)
+#define ASI_J516C_DISP_2_BASE UINT64_C(0x385344000)
+#define ASI_J516C_DISP_2_LENGTH UINT64_C(0x4000)
+#define ASI_J516C_DISP_3_BASE UINT64_C(0x386800000)
+#define ASI_J516C_DISP_3_LENGTH UINT64_C(0x800000)
+#define ASI_J516C_DISP_4_BASE UINT64_C(0x2903d0000)
+#define ASI_J516C_DISP_4_LENGTH UINT64_C(0x4000)
+#define ASI_J516C_ASC_OFFSET UINT32_C(0x400000)
+#define ASI_J516C_MAILBOX_OFFSET UINT32_C(0x408000)
+#define ASI_J516C_SCANOUT_SID 0u
+#define ASI_J516C_PIODMA_SID 4u
+#define ASI_J516C_DCP_SID 5u
+#define ASI_J516C_DVA_BASE UINT64_C(0x10000000000)
+/* iBoot uses root slots 0..4 on J516c; reserve slots 8..15 (256 MiB). */
+#define ASI_J516C_ARENA_BASE UINT64_C(0x10010000000)
+#define ASI_J516C_ARENA_LENGTH UINT64_C(0x10000000)
+#define ASI_J516C_BW_SCRATCH_BASE UINT64_C(0x2903d1208)
+#define ASI_J516C_CLOCK0_HZ UINT64_C(712000000)
+#define ASI_J516C_PRIMARY_SLOT 0u
+#define ASI_J516C_PANEL_WIDTH 3456u
+#define ASI_J516C_PANEL_HEIGHT 2234u
+#define ASI_J516C_PANEL_STRIDE 13824u
+#define ASI_J516C_PANEL_WIDTH_MM 346u
+#define ASI_J516C_PANEL_HEIGHT_MM 223u
+#define ASI_J516C_PANEL_MAX_NITS 500u
 
 #define ASI_J813_DISP_0_BASE UINT64_C(0x284000000)
 #define ASI_J813_DISP_0_LENGTH UINT64_C(0xb1c000)
@@ -109,15 +156,58 @@ struct asi_j813_range {
     uint64_t length;
 };
 
+struct asi_dcp_board_config {
+    uint32_t board_id; /* enum asi_dcp_board_id */
+    uint32_t proto;    /* enum asi_dcp_proto_kind */
+    struct asi_j813_range windows[ASI_J813_RESOURCE_COUNT];
+    uint32_t asc_offset;
+    uint32_t mailbox_offset;
+    uint8_t sid_dcp;
+    uint8_t sid_piodma;
+    uint8_t sid_scanout;
+    uint8_t require_range_inv;
+    uint64_t dva_base;
+    uint64_t arena_base;
+    uint64_t arena_length;
+    struct asi_j813_range d411_regs[7];
+    uint32_t d411_reg_count;
+    uint64_t bw_scratch_addr;
+    uint64_t bw_doorbell_addr;
+    uint64_t clocks_hz[2];
+    uint32_t clock_count;
+    uint32_t primary_slot;
+    uint32_t panel_width;
+    uint32_t panel_height;
+    uint32_t panel_stride;
+    uint32_t panel_width_mm;
+    uint32_t panel_height_mm;
+    uint32_t panel_max_nits;
+    uint64_t crashlog_iova;
+    uint32_t crashlog_size;
+};
+
+extern const struct asi_dcp_board_config asi_dcp_board_j813;
+extern const struct asi_dcp_board_config asi_dcp_board_j516c;
+
+const struct asi_dcp_board_config *asi_dcp_board_lookup(uint32_t board_id);
+const struct asi_dcp_board_config *asi_dcp_board_detect_from_windows(
+    const struct asi_j813_range *memory, size_t memory_count);
+
 /* Exactly the seven windows (any order, no duplicates) and no interrupt.
  * On success out[] is normalized by role. */
 int asi_j813_resources_validate(const struct asi_j813_range *memory,
                                 size_t memory_count, size_t interrupt_count,
                                 struct asi_j813_range out[ASI_J813_RESOURCE_COUNT]);
+int asi_j813_resources_validate_ex(const struct asi_dcp_board_config *board,
+                                   const struct asi_j813_range *memory,
+                                   size_t memory_count, size_t interrupt_count,
+                                   struct asi_j813_range out[ASI_J813_RESOURCE_COUNT]);
 
 /* The only registers the probe may read. A platform read32 should refuse
  * anything else as a second, independent guard. */
 bool asi_j813_probe_offset_allowed(enum asi_j813_role role, uint32_t offset);
+bool asi_j813_probe_offset_allowed_ex(const struct asi_dcp_board_config *board,
+                                      enum asi_j813_role role, uint32_t offset);
 
 struct asi_j813_probe_io {
     void *context;
@@ -183,19 +273,29 @@ struct asi_j813_probe_result {
  * Returns ASI_J813_OK or ASI_J813_ERR_AMBIGUOUS. */
 int asi_j813_arena_check(const uint64_t root[ASI_J813_ROOT_ENTRIES],
                          uint32_t *first_busy);
+int asi_j813_arena_check_ex(const struct asi_dcp_board_config *board,
+                            const uint64_t root[ASI_J813_ROOT_ENTRIES],
+                            uint32_t *first_busy);
 
 /* Root slot of an IOVA inside the J813 DVA window (as AppleDartHandoffCore
  * computes it); UINT32_MAX outside the window. */
 uint32_t asi_j813_root_slot(uint64_t iova);
+uint32_t asi_j813_root_slot_ex(const struct asi_dcp_board_config *board,
+                               uint64_t iova);
 
 /* An unarmed result: nothing read, only the inventory was accepted. */
 void asi_j813_probe_init(struct asi_j813_probe_result *result);
+void asi_j813_probe_init_ex(const struct asi_dcp_board_config *board,
+                            struct asi_j813_probe_result *result);
 
 /* Read-only collection. Never writes a register or a table entry. A failing
  * stream does not stop the others; result->status is the first hard error
  * (register I/O) or ASI_J813_OK. */
 int asi_j813_probe_collect(const struct asi_j813_probe_io *io,
                            struct asi_j813_probe_result *result);
+int asi_j813_probe_collect_ex(const struct asi_dcp_board_config *board,
+                              const struct asi_j813_probe_io *io,
+                              struct asi_j813_probe_result *result);
 
 /* Little-endian record AppleDisplayJ813ProbeV1. Returns the byte count, or
  * 0 if the buffer is too small. */

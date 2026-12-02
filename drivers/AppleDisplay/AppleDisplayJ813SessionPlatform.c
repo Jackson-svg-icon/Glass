@@ -29,6 +29,7 @@ typedef struct _J813S_DART_WINDOW {
 } J813S_DART_WINDOW, *PJ813S_DART_WINDOW;
 
 typedef struct _J813S_CONTEXT {
+    const struct asi_dcp_board_config *Board;
     PUCHAR Asc;      /* read only (item 7) */
     PUCHAR Mailbox;
     J813S_DART_WINDOW DcpDart;
@@ -239,22 +240,24 @@ static void J813sReleaseTable(void *Opaque, uint64_t *CpuAddress,
      * one page in a one-shot gate is harmless. */
 }
 
-/* Item 6: sid 23 on the DCP DART, 0 and 16 on disp0's. */
+/* Item 6: DCP sid on the DCP DART, scanout and PIODMA sids on disp0's. */
 static int J813sInvalidate(void *Opaque, uint32_t Sid)
 {
     PJ813S_CONTEXT C = Opaque;
+    const struct asi_dcp_board_config *Board =
+        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
     const struct ntasi_dart_t8110_handoff_mmio_io *Io;
     uint32_t Reads = 0;
     unsigned Stream;
     int Status;
 
-    if (Sid == ASI_J813_DCP_SID) {
+    if (Sid == Board->sid_dcp) {
         Io = &C->DcpDartIo;
         Stream = ASI_J813_STREAM_DCP;
-    } else if (Sid == ASI_J813_PIODMA_SID) {
+    } else if (Sid == Board->sid_piodma) {
         Io = &C->Disp0DartIo;
         Stream = ASI_J813_STREAM_PIODMA;
-    } else if (Sid == ASI_J813_SCANOUT_SID) {
+    } else if (Sid == Board->sid_scanout) {
         Io = &C->Disp0DartIo;
         Stream = ASI_J813_STREAM_SCANOUT;
     } else {
@@ -285,11 +288,13 @@ static int J813sInvalidateRange(void *Opaque, uint32_t Sid, uint64_t First,
                                 uint64_t Last)
 {
     PJ813S_CONTEXT C = Opaque;
+    const struct asi_dcp_board_config *Board =
+        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
     struct asi_j813_gate_stream *G = &C->Gate->streams[ASI_J813_STREAM_SCANOUT];
     uint32_t Params3 = 0, Reads = 0;
     int Status;
 
-    if (Sid != ASI_J813_SCANOUT_SID ||
+    if (Sid != Board->sid_scanout || !Board->require_range_inv ||
         J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_PARAMS3, &Params3) != 0 ||
         (Params3 & 0xffffu) < 0x0202u)
         return -1;
@@ -311,45 +316,84 @@ static int J813sInvalidateRange(void *Opaque, uint32_t Sid, uint64_t First,
 }
 
 /* Range build, D1/D2: read-only fault state through the session's own
- * windows (nothing is written; the bitmap and BLOCK_ERROR clear on write). */
+ * windows (nothing is written; the bitmap and BLOCK_ERROR clear on write).
+ * On < v2.2 DARTs (e.g. T6031, 0x4000 MMIO window), reads legacy ERROR and
+ * ERROR_ADDR_LO/HI within 0x4000 without touching +0x4000/+0x8000. */
 static int J813sDartErrors(void *Opaque, struct asi_j813_dart_snapshot *Snap)
 {
     PJ813S_CONTEXT C = Opaque;
-    const uint32_t S0 = ASI_J813_DART_ERR_SID(ASI_J813_SCANOUT_SID);
-    const uint32_t S23 = ASI_J813_DART_ERR_SID(ASI_J813_DCP_SID);
-    const uint32_t S16 = ASI_J813_DART_ERR_SID(16u);
+    const struct asi_dcp_board_config *Board =
+        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+    uint32_t Disp0Params3 = 0, DcpParams3 = 0;
 
-    if (J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_EXCEPTION,
-                        &Snap->disp0_bitmap) != 0 ||
-        J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_BLOCK_ERROR,
-                        &Snap->disp0_block) != 0 ||
-        J813sDartRead32(&C->Disp0Dart, S0 + ASI_J813_DART_ERR_SID_STATUS,
-                        &Snap->sid0_status) != 0 ||
-        J813sDartRead32(&C->Disp0Dart, S0 + ASI_J813_DART_ERR_SID_ADDR_LO,
-                        &Snap->sid0_lo) != 0 ||
-        J813sDartRead32(&C->Disp0Dart, S0 + ASI_J813_DART_ERR_SID_ADDR_HI,
-                        &Snap->sid0_hi) != 0 ||
-        J813sDartRead32(&C->DcpDart, ASI_J813_DART_EXCEPTION,
-                        &Snap->dcp_bitmap) != 0 ||
-        J813sDartRead32(&C->DcpDart, ASI_J813_DART_BLOCK_ERROR,
-                        &Snap->dcp_block) != 0 ||
-        J813sDartRead32(&C->DcpDart, S23 + ASI_J813_DART_ERR_SID_STATUS,
-                        &Snap->sid23_status) != 0 ||
-        J813sDartRead32(&C->DcpDart, S23 + ASI_J813_DART_ERR_SID_ADDR_LO,
-                        &Snap->sid23_lo) != 0 ||
-        J813sDartRead32(&C->DcpDart, S23 + ASI_J813_DART_ERR_SID_ADDR_HI,
-                        &Snap->sid23_hi) != 0 ||
-        J813sDartRead32(&C->Disp0Dart, S16 + ASI_J813_DART_ERR_SID_STATUS,
-                        &Snap->sid16_status) != 0 ||
-        J813sDartRead32(&C->Disp0Dart, S16 + ASI_J813_DART_ERR_SID_ADDR_LO,
-                        &Snap->sid16_lo) != 0 ||
-        J813sDartRead32(&C->Disp0Dart, S16 + ASI_J813_DART_ERR_SID_ADDR_HI,
-                        &Snap->sid16_hi) != 0 ||
-        J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_DIAG_LOCK,
-                        &Snap->disp0_diag) != 0 ||
-        J813sDartRead32(&C->DcpDart, ASI_J813_DART_DIAG_LOCK,
-                        &Snap->dcp_diag) != 0)
+    if (J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_PARAMS3, &Disp0Params3) != 0 ||
+        J813sDartRead32(&C->DcpDart, ASI_J813_DART_PARAMS3, &DcpParams3) != 0)
         return ASI_J813_ERR_MAP;
+
+    if ((Disp0Params3 & 0xffffu) >= 0x0202u &&
+        C->Disp0Dart.Length >= 0x9000u) {
+        const uint32_t S0 = ASI_J813_DART_ERR_SID(Board->sid_scanout);
+        const uint32_t S16 = ASI_J813_DART_ERR_SID(Board->sid_piodma);
+
+        if (J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_EXCEPTION,
+                            &Snap->disp0_bitmap) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_BLOCK_ERROR,
+                            &Snap->disp0_block) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, S0 + ASI_J813_DART_ERR_SID_STATUS,
+                            &Snap->sid0_status) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, S0 + ASI_J813_DART_ERR_SID_ADDR_LO,
+                            &Snap->sid0_lo) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, S0 + ASI_J813_DART_ERR_SID_ADDR_HI,
+                            &Snap->sid0_hi) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, S16 + ASI_J813_DART_ERR_SID_STATUS,
+                            &Snap->sid16_status) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, S16 + ASI_J813_DART_ERR_SID_ADDR_LO,
+                            &Snap->sid16_lo) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, S16 + ASI_J813_DART_ERR_SID_ADDR_HI,
+                            &Snap->sid16_hi) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_DIAG_LOCK,
+                            &Snap->disp0_diag) != 0)
+            return ASI_J813_ERR_MAP;
+    } else {
+        if (J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_ERROR,
+                            &Snap->disp0_block) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_ERROR_ADDR_LO,
+                            &Snap->sid0_lo) != 0 ||
+            J813sDartRead32(&C->Disp0Dart, ASI_J813_DART_ERROR_ADDR_HI,
+                            &Snap->sid0_hi) != 0)
+            return ASI_J813_ERR_MAP;
+        Snap->disp0_bitmap =
+            Snap->disp0_block != 0 ? (UINT32_C(1) << Board->sid_scanout) : 0u;
+    }
+
+    if ((DcpParams3 & 0xffffu) >= 0x0202u &&
+        C->DcpDart.Length >= 0x9000u) {
+        const uint32_t S23 = ASI_J813_DART_ERR_SID(Board->sid_dcp);
+
+        if (J813sDartRead32(&C->DcpDart, ASI_J813_DART_EXCEPTION,
+                            &Snap->dcp_bitmap) != 0 ||
+            J813sDartRead32(&C->DcpDart, ASI_J813_DART_BLOCK_ERROR,
+                            &Snap->dcp_block) != 0 ||
+            J813sDartRead32(&C->DcpDart, S23 + ASI_J813_DART_ERR_SID_STATUS,
+                            &Snap->sid23_status) != 0 ||
+            J813sDartRead32(&C->DcpDart, S23 + ASI_J813_DART_ERR_SID_ADDR_LO,
+                            &Snap->sid23_lo) != 0 ||
+            J813sDartRead32(&C->DcpDart, S23 + ASI_J813_DART_ERR_SID_ADDR_HI,
+                            &Snap->sid23_hi) != 0 ||
+            J813sDartRead32(&C->DcpDart, ASI_J813_DART_DIAG_LOCK,
+                            &Snap->dcp_diag) != 0)
+            return ASI_J813_ERR_MAP;
+    } else {
+        if (J813sDartRead32(&C->DcpDart, ASI_J813_DART_ERROR,
+                            &Snap->dcp_block) != 0 ||
+            J813sDartRead32(&C->DcpDart, ASI_J813_DART_ERROR_ADDR_LO,
+                            &Snap->sid23_lo) != 0 ||
+            J813sDartRead32(&C->DcpDart, ASI_J813_DART_ERROR_ADDR_HI,
+                            &Snap->sid23_hi) != 0)
+            return ASI_J813_ERR_MAP;
+        Snap->dcp_bitmap =
+            Snap->dcp_block != 0 ? (UINT32_C(1) << Board->sid_dcp) : 0u;
+    }
     return 0;
 }
 
@@ -495,8 +539,10 @@ static VOID J813sUnmapAll(PJ813S_CONTEXT C)
 static int J813sAttachStreams(PJ813S_CONTEXT C,
                               const uint64_t ProbeRoot[ASI_J813_STREAM_COUNT])
 {
-    static const uint32_t Sid[ASI_J813_STREAM_COUNT] = {
-        ASI_J813_DCP_SID, ASI_J813_PIODMA_SID, ASI_J813_SCANOUT_SID};
+    const struct asi_dcp_board_config *Board =
+        C->Board != NULL ? C->Board : &asi_dcp_board_j813;
+    const uint32_t Sid[ASI_J813_STREAM_COUNT] = {
+        Board->sid_dcp, Board->sid_piodma, Board->sid_scanout};
     unsigned i;
 
     C->HighestPhysical = UINT64_MAX >> 1;
@@ -649,27 +695,34 @@ static ULONG J813sRead(PUCHAR Base, ULONG Offset)
  * Nothing is written: the bitmap, ERROR and BLOCK_ERROR are cleared by
  * writes. */
 static VOID J813sReadDartErrors(
+    const struct asi_dcp_board_config *Board,
     struct asi_j813_crashlog_dart Dart[ASI_J813_CRASHLOG_DARTS])
 {
-    static const uint64_t Base[ASI_J813_CRASHLOG_DARTS] = {
-        ASI_J813_DISP0_DART_BASE, ASI_J813_DCP_DART_BASE};
-    static const uint32_t Sids[ASI_J813_CRASHLOG_DARTS]
-                              [ASI_J813_CRASHLOG_DART_SIDS] = {
-        {ASI_J813_SCANOUT_SID, ASI_J813_PIODMA_SID},
-        {ASI_J813_DCP_SID, ASI_J813_DART_NO_SID}};
+    const uint64_t Base[ASI_J813_CRASHLOG_DARTS] = {
+        Board->windows[ASI_J813_DISP0_DART].start,
+        Board->windows[ASI_J813_DCP_DART].start};
+    const uint64_t Len[ASI_J813_CRASHLOG_DARTS] = {
+        Board->windows[ASI_J813_DISP0_DART].length,
+        Board->windows[ASI_J813_DCP_DART].length};
+    const uint32_t Sids[ASI_J813_CRASHLOG_DARTS]
+                       [ASI_J813_CRASHLOG_DART_SIDS] = {
+        {Board->sid_scanout, Board->sid_piodma},
+        {Board->sid_dcp, ASI_J813_DART_NO_SID}};
     unsigned i, j;
 
     for (i = 0; i < ASI_J813_CRASHLOG_DARTS; i++) {
         PHYSICAL_ADDRESS Pa;
         PUCHAR Regs;
+        SIZE_T MapLen;
         uint32_t Version;
 
         RtlZeroMemory(&Dart[i], sizeof(Dart[i]));
         for (j = 0; j < ASI_J813_CRASHLOG_DART_SIDS; j++)
             Dart[i].sid[j].sid = ASI_J813_DART_NO_SID;
+        MapLen = Len[i] < J813S_DART_ERROR_MAP ? (SIZE_T)Len[i]
+                                               : J813S_DART_ERROR_MAP;
         Pa.QuadPart = (LONGLONG)Base[i];
-        Regs = MmMapIoSpaceEx(Pa, J813S_DART_ERROR_MAP,
-                              PAGE_READONLY | PAGE_NOCACHE);
+        Regs = MmMapIoSpaceEx(Pa, MapLen, PAGE_READONLY | PAGE_NOCACHE);
         if (Regs == NULL) {
             Dart[i].status = ASI_J813_ERR_MAP;
             continue;
@@ -679,7 +732,7 @@ static VOID J813sReadDartErrors(
         Dart[i].error = J813sRead(Regs, ASI_J813_DART_ERROR);
         Dart[i].error_mask = J813sRead(Regs, ASI_J813_DART_ERROR_MASK);
         Dart[i].streams = J813sRead(Regs, ASI_J813_DART_ERROR_STREAMS);
-        if (Version >= 0x0202u) {
+        if (Version >= 0x0202u && MapLen >= J813S_DART_ERROR_MAP) {
             Dart[i].exceptions = J813sRead(Regs, ASI_J813_DART_EXCEPTION);
             if (Version >= 0x0203u)
                 Dart[i].block_error =
@@ -702,19 +755,20 @@ static VOID J813sReadDartErrors(
             Dart[i].addr_lo = J813sRead(Regs, ASI_J813_DART_ERROR_ADDR_LO);
             Dart[i].addr_hi = J813sRead(Regs, ASI_J813_DART_ERROR_ADDR_HI);
         }
-        MmUnmapIoSpace(Regs, J813S_DART_ERROR_MAP);
+        MmUnmapIoSpace(Regs, MapLen);
         Dart[i].status = ASI_J813_OK;
     }
 }
 
 /* PASSIVE_LEVEL. Reads the display DARTs' error registers (item 86),
- * locates the range in Probe's sid-23 runs, re-checks it against OS RAM,
+ * locates the range in Probe's DCP sid runs, re-checks it against OS RAM,
  * maps it read-only non-cached, copies it with aligned 32-bit loads (Device
  * memory), reads it a second time and counts the words that changed (item
  * 84), unmaps, and writes the record (also when nothing could be read: the
  * status says why). Tail: the owner's syslog/ring tail (items 88-95), or
  * NULL (a dump has no session). */
 static NTSTATUS J813sCaptureCrashlog(PDEVICE_OBJECT Pdo,
+                                     const struct asi_dcp_board_config *Board,
                                      const struct asi_j813_probe_result *Probe,
                                      uint64_t Iova, uint64_t Size,
                                      uint32_t Source, uint32_t CrashMs,
@@ -731,6 +785,8 @@ static NTSTATUS J813sCaptureCrashlog(PDEVICE_OBJECT Pdo,
     NTSTATUS Status;
     int Located;
 
+    if (Board == NULL)
+        Board = &asi_dcp_board_j813;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Pdo == NULL || Probe == NULL)
         return STATUS_INVALID_DEVICE_STATE;
     Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, ASI_J813_CRASHLOG_MAX,
@@ -745,10 +801,10 @@ static NTSTATUS J813sCaptureCrashlog(PDEVICE_OBJECT Pdo,
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     RtlZeroMemory(&Extra, sizeof(Extra));
-    J813sReadDartErrors(Extra.dart);
+    J813sReadDartErrors(Board, Extra.dart);
     Extra.tail = Tail;
     Extra.tail_size = Tail != NULL ? ASI_J813_CRASHLOG_TAIL_SIZE : 0u;
-    Located = asi_j813_crashlog_locate(Probe, Iova, Size, &Where);
+    Located = asi_j813_crashlog_locate_ex(Board, Probe, Iova, Size, &Where);
     if (Located == ASI_J813_OK) {
         Ram = MmGetPhysicalMemoryRanges();
         if (Ram == NULL) {
@@ -812,14 +868,24 @@ static NTSTATUS J813sCaptureCrashlog(PDEVICE_OBJECT Pdo,
     return Status;
 }
 
+NTSTATUS AppleDisplayJ813CrashlogDumpEx(
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject,
+    _In_ const struct asi_dcp_board_config *Board,
+    _In_ const struct asi_j813_probe_result *Probe)
+{
+    if (Board == NULL)
+        Board = &asi_dcp_board_j813;
+    return J813sCaptureCrashlog(PhysicalDeviceObject, Board, Probe,
+                                Board->crashlog_iova, Board->crashlog_size,
+                                ASI_J813_CRASHLOG_SOURCE_DUMP, 0, NULL);
+}
+
 NTSTATUS AppleDisplayJ813CrashlogDump(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_ const struct asi_j813_probe_result *Probe)
 {
-    return J813sCaptureCrashlog(PhysicalDeviceObject, Probe,
-                                ASI_J813_CRASHLOG_IOVA,
-                                ASI_J813_CRASHLOG_SIZE,
-                                ASI_J813_CRASHLOG_SOURCE_DUMP, 0, NULL);
+    return AppleDisplayJ813CrashlogDumpEx(PhysicalDeviceObject,
+                                          &asi_dcp_board_j813, Probe);
 }
 
 /* Item 75, owner only: once per run, after the crash notice. */
@@ -855,7 +921,9 @@ static VOID J813sClose(PJ813S_RUN Run)
 /* Probe check, mappings, attach, session init and start. NULL only when
  * the run's own pool cannot be allocated; otherwise Run->Platform and
  * Gate->start_status say how far it got. */
-static PJ813S_RUN J813sOpen(PDEVICE_OBJECT Pdo, ULONG Arm,
+static PJ813S_RUN J813sOpen(PDEVICE_OBJECT Pdo,
+                            const struct asi_dcp_board_config *Board,
+                            ULONG Arm,
                             const struct asi_j813_probe_result *Probe)
 {
     struct asi_j813_session_config Config;
@@ -865,6 +933,8 @@ static PJ813S_RUN J813sOpen(PDEVICE_OBJECT Pdo, ULONG Arm,
     struct asi_j813_gate *Gate;
     int Platform;
 
+    if (Board == NULL)
+        Board = &asi_dcp_board_j813;
     Run = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Run), J813S_TAG);
     if (Run == NULL)
         return NULL;
@@ -887,6 +957,7 @@ static PJ813S_RUN J813sOpen(PDEVICE_OBJECT Pdo, ULONG Arm,
     if (Run->Probe != NULL)
         RtlCopyMemory(Run->Probe, Probe, sizeof(*Run->Probe));
     C = &Run->C;
+    C->Board = Board;
     Gate = Run->Gate;
     C->Gate = Gate;
     Gate->arm = Arm;
@@ -896,18 +967,20 @@ static PJ813S_RUN J813sOpen(PDEVICE_OBJECT Pdo, ULONG Arm,
     Gate->probe_a2i_control = Probe->mbox_a2i_control;
 
     /* Item 2: this boot's probe must be clean before any write. */
-    Platform = asi_j813_gate_check_probe(Probe, ProbeRoot);
+    Platform = asi_j813_gate_check_probe_ex(Board, Probe, ProbeRoot);
     if (Platform == ASI_J813_GATE_OK) {
         C->Ram = MmGetPhysicalMemoryRanges();
-        C->Asc = J813sMap(ASI_J813_DISP_3_BASE + ASI_J813_ASC_OFFSET,
-                          J813S_PAGE, FALSE);
-        C->Mailbox = J813sMap(ASI_J813_DISP_3_BASE + ASI_J813_MAILBOX_OFFSET,
-                              J813S_PAGE, TRUE);
-        C->DcpDart.Length = (ULONG)ASI_J813_DCP_DART_LENGTH;
-        C->DcpDart.Base = J813sMap(ASI_J813_DCP_DART_BASE, C->DcpDart.Length,
-                                   TRUE);
-        C->Disp0Dart.Length = (ULONG)ASI_J813_DISP0_DART_LENGTH;
-        C->Disp0Dart.Base = J813sMap(ASI_J813_DISP0_DART_BASE,
+        C->Asc = J813sMap(
+            Board->windows[ASI_J813_DISP_3].start + Board->asc_offset,
+            J813S_PAGE, FALSE);
+        C->Mailbox = J813sMap(
+            Board->windows[ASI_J813_DISP_3].start + Board->mailbox_offset,
+            J813S_PAGE, TRUE);
+        C->DcpDart.Length = (ULONG)Board->windows[ASI_J813_DCP_DART].length;
+        C->DcpDart.Base = J813sMap(Board->windows[ASI_J813_DCP_DART].start,
+                                   C->DcpDart.Length, TRUE);
+        C->Disp0Dart.Length = (ULONG)Board->windows[ASI_J813_DISP0_DART].length;
+        C->Disp0Dart.Base = J813sMap(Board->windows[ASI_J813_DISP0_DART].start,
                                      C->Disp0Dart.Length, TRUE);
         C->DcpDartIo.context = &C->DcpDart;
         C->DcpDartIo.read32 = J813sDartRead32;
@@ -931,11 +1004,24 @@ static PJ813S_RUN J813sOpen(PDEVICE_OBJECT Pdo, ULONG Arm,
         unsigned i;
 
         RtlZeroMemory(&Config, sizeof(Config));
+        Config.board = Board;
         for (i = 0; i < ASI_J813_STREAM_COUNT; i++)
             Config.roots[i] = (uint64_t *)C->Roots[i];
         RtlCopyMemory(Config.regs, asi_j813_dcp_registers,
                       sizeof(Config.regs));
-        Config.clock_hz = 24000000u;
+        for (i = 0; i < Board->d411_reg_count &&
+                    i < ASI_DCP_H17G_REGISTER_WINDOWS;
+             i++) {
+            Config.regs[i].base = Board->d411_regs[i].start;
+            Config.regs[i].length = Board->d411_regs[i].length;
+        }
+        Config.clock_hz = (Board->clock_count > 0 && Board->clocks_hz[0] != 0)
+                              ? Board->clocks_hz[0]
+                              : 24000000u;
+        Config.dfb_region_size =
+            (Probe->fb_status == ASI_J813_OK && Probe->fb_length != 0)
+                ? Probe->fb_length
+                : (uint64_t)Board->panel_stride * Board->panel_height;
         Config.poll_limit = J813S_POLL_LIMIT;
         Config.last_step = Arm == ASI_J813_GATE_ARM_B ? ASI_J813_STEP_POWER : 0;
         if (asi_j813_session_init(Run->Session, &J813sOps, C, &Config) !=
@@ -1009,8 +1095,9 @@ static NTSTATUS J813sWriteRecords(PJ813S_RUN Run, SIZE_T Size, BOOLEAN Flush)
 
 /* ---- The one-shot gates (5b, 5c, 5d) ---- */
 
-NTSTATUS AppleDisplayJ813SessionGateRun(
-    _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
+NTSTATUS AppleDisplayJ813SessionGateRunEx(
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject,
+    _In_ const struct asi_dcp_board_config *Board, _In_ ULONG Arm,
     _In_ const struct asi_j813_probe_result *Probe)
 {
     PJ813S_RUN Run;
@@ -1020,7 +1107,7 @@ NTSTATUS AppleDisplayJ813SessionGateRun(
         (Arm != ASI_J813_GATE_ARM_B && Arm != ASI_J813_GATE_ARM_C &&
          Arm != ASI_J813_GATE_ARM_D))
         return STATUS_DEVICE_CONFIGURATION_ERROR; /* item 11 */
-    Run = J813sOpen(PhysicalDeviceObject, Arm, Probe);
+    Run = J813sOpen(PhysicalDeviceObject, Board, Arm, Probe);
     if (Run == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (Run->SessionUsed) {
@@ -1047,6 +1134,14 @@ NTSTATUS AppleDisplayJ813SessionGateRun(
     J813sClose(Run);
     /* Item 13: always fail; BasicDisplay keeps the panel. */
     return STATUS_DEVICE_CONFIGURATION_ERROR;
+}
+
+NTSTATUS AppleDisplayJ813SessionGateRun(
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
+    _In_ const struct asi_j813_probe_result *Probe)
+{
+    return AppleDisplayJ813SessionGateRunEx(PhysicalDeviceObject,
+                                            &asi_dcp_board_j813, Arm, Probe);
 }
 
 /* ---- Gate 6: the panel owner ---- */
@@ -1291,14 +1386,15 @@ static VOID J813sCaptureAfterCrash(PJ813S_RUN Run)
                                       sizeof(Run->CrashTail));
     J813sUnlock(Run);
     /* Not under the owner lock: mapping and the registry take time. */
-    (VOID)J813sCaptureCrashlog(Run->Pdo, Run->Probe, Iova, Size,
+    (VOID)J813sCaptureCrashlog(Run->Pdo, Run->C.Board, Run->Probe, Iova, Size,
                                ASI_J813_CRASHLOG_SOURCE_CRASH,
                                (uint32_t)(CrashUs / 1000u),
                                TailSize != 0 ? Run->CrashTail : NULL);
 }
 
-NTSTATUS AppleDisplayJ813OwnerStart(
-    _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
+NTSTATUS AppleDisplayJ813OwnerStartEx(
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject,
+    _In_ const struct asi_dcp_board_config *Board, _In_ ULONG Arm,
     _In_ const struct asi_j813_probe_result *Probe)
 {
     struct asi_j813_scanout Scanout;
@@ -1311,7 +1407,7 @@ NTSTATUS AppleDisplayJ813OwnerStart(
         J813sOwner != NULL ||
         !J813S_OWNER_ARM(Arm))
         return STATUS_DEVICE_CONFIGURATION_ERROR; /* items 11, 36 */
-    Run = J813sOpen(PhysicalDeviceObject, Arm, Probe);
+    Run = J813sOpen(PhysicalDeviceObject, Board, Arm, Probe);
     if (Run == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     Status = STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1365,6 +1461,14 @@ NTSTATUS AppleDisplayJ813OwnerStart(
 #endif
     J813sOwner = Run;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayJ813OwnerStart(
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
+    _In_ const struct asi_j813_probe_result *Probe)
+{
+    return AppleDisplayJ813OwnerStartEx(PhysicalDeviceObject,
+                                        &asi_dcp_board_j813, Arm, Probe);
 }
 
 /* ntifs.h only; exported by ntoskrnl. */
@@ -1491,6 +1595,13 @@ BOOLEAN AppleDisplayJ813OwnerActive(VOID)
     PJ813S_RUN Run = J813sOwner;
 
     return Run != NULL && !Run->Stopped;
+}
+
+const struct asi_dcp_board_config *AppleDisplayJ813OwnerBoard(VOID)
+{
+    PJ813S_RUN Run = J813sOwner;
+
+    return (Run != NULL && !Run->Stopped) ? Run->C.Board : NULL;
 }
 
 /* IRQL <= APC_LEVEL: AppleDisplay calls this under its fast mutex. */
@@ -1900,13 +2011,18 @@ NTSTATUS AppleDisplayJ813ScanoutCaps(struct apple_display_scanout_caps_v3 *Caps)
     Caps->format = APPLE_DISPLAY_FMT_BGRA8888;
     Caps->dart_page_size = J813S_PAGE;
     Caps->supports_surface_switch = 1;
-    Caps->completion_source = APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED;
+    Caps->completion_source =
+        (Run->C.Board != NULL && Run->C.Board->proto == ASI_DCP_PROTO_V27_2)
+            ? APPLE_DISPLAY_COMPLETION_V27_D594_POLLED
+            : APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED;
     Caps->retirement_model = APPLE_DISPLAY_RETIREMENT_EXACT_SWAP;
     Caps->completion_max_irql = PASSIVE_LEVEL;
     Caps->max_outstanding_presents = 1;
-    /* No periodic or timestamp/refresh claim from D590. */
-    Caps->dva_window_base = ASI_J813_ARENA_BASE;
-    Caps->dva_window_size = ASI_J813_ARENA_LENGTH;
+    /* No periodic or timestamp/refresh claim from D590/D594. */
+    Caps->dva_window_base =
+        Run->C.Board != NULL ? Run->C.Board->arena_base : ASI_J813_ARENA_BASE;
+    Caps->dva_window_size = Run->C.Board != NULL ? Run->C.Board->arena_length
+                                                 : ASI_J813_ARENA_LENGTH;
     J813sUnlock(Run);
     return STATUS_SUCCESS;
 }

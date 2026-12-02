@@ -25,6 +25,10 @@
 NTSTATUS AppleDisplayJ813SessionGateRun(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
     _In_ const struct asi_j813_probe_result *Probe);
+NTSTATUS AppleDisplayJ813SessionGateRunEx(
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject,
+    _In_ const struct asi_dcp_board_config *Board, _In_ ULONG Arm,
+    _In_ const struct asi_j813_probe_result *Probe);
 
 /*
  * Gate 6 ('D13G'): the panel owner. Same start as 5c, then the session
@@ -67,11 +71,20 @@ VOID AppleDisplayJ813OwnerBurst(_Inout_updates_bytes_(Size) PUCHAR Io,
 NTSTATUS AppleDisplayJ813CrashlogDump(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject,
     _In_ const struct asi_j813_probe_result *Probe);
+NTSTATUS AppleDisplayJ813CrashlogDumpEx(
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject,
+    _In_ const struct asi_dcp_board_config *Board,
+    _In_ const struct asi_j813_probe_result *Probe);
 
 NTSTATUS AppleDisplayJ813OwnerStart(
     _In_ PDEVICE_OBJECT PhysicalDeviceObject, _In_ ULONG Arm,
     _In_ const struct asi_j813_probe_result *Probe);
+NTSTATUS AppleDisplayJ813OwnerStartEx(
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject,
+    _In_ const struct asi_dcp_board_config *Board, _In_ ULONG Arm,
+    _In_ const struct asi_j813_probe_result *Probe);
 BOOLEAN AppleDisplayJ813OwnerActive(VOID);
+const struct asi_dcp_board_config *AppleDisplayJ813OwnerBoard(VOID);
 /* Selected remains true after stop, so v3 handles never fall through to a
  * different backend. All functions below require PASSIVE_LEVEL. */
 BOOLEAN AppleDisplayJ813ScanoutSelected(VOID);

@@ -4056,11 +4056,19 @@ struct agxw_va_layout {
     uint64_t user_end;
     uint64_t internal_start;
     uint64_t internal_end;
+    /* Optional secondary KMD driver range (J516c G15C CLIENT_APERTURE
+     * [0x70_0000_0000, 0x71_0000_0000); zero on G14 and J813). */
+    uint64_t internal2_start;
+    uint64_t internal2_end;
 };
 
-#define AGXW_J813_VA_LIMIT    (UINT64_C(1) << 42)
-#define AGXW_J813_DRIVER_START UINT64_C(0x1000400000)
-#define AGXW_J813_DRIVER_END  UINT64_C(0x1800000000)
+#define AGXW_J813_VA_LIMIT       (UINT64_C(1) << 42)
+#define AGXW_J813_DRIVER_START   UINT64_C(0x1000400000)
+#define AGXW_J813_DRIVER_END     UINT64_C(0x1800000000)
+#define AGXW_J516C_DRIVER_START  UINT64_C(0x1002000000)
+#define AGXW_J516C_DRIVER_END    UINT64_C(0x1080000000)
+#define AGXW_J516C_DRIVER2_START UINT64_C(0x7000000000)
+#define AGXW_J516C_DRIVER2_END   UINT64_C(0x7100000000)
 
 /* The G13/G14 layout every layout-free validator applies. */
 void agxw_va_layout_g14(struct agxw_va_layout *out);

@@ -287,6 +287,9 @@ enum apple_display_completion_source {
     /* J813 H17G validated D590, serviced by its sole polling owner.
      * No periodic VSync and no physical flip timestamp are promised. */
     APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED = 4,
+    /* J516c / firmware 27.2 validated D594, serviced by its sole polling owner.
+     * No periodic VSync and no physical flip timestamp are promised. */
+    APPLE_DISPLAY_COMPLETION_V27_D594_POLLED = 5,
 };
 
 /* How the display side proves a surface is no longer being scanned out. */

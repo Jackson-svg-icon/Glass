@@ -4,6 +4,7 @@
  * Derived from iomfb_v27.{c,h}, iomfb_template.{c,h}, iomfb_plane.h and
  * plane.c, using their MIT license option. See tests/V27-PROVENANCE.json. */
 #include "AppleDcpIomfbV27Core.h"
+#include "AppleDcpIomfbH17gCore.h"
 #include <string.h>
 
 static void put32(uint8_t *p, uint32_t v)
@@ -29,6 +30,17 @@ const char *asi_dcp_v27_method_tag(enum asi_dcp_v27_method method)
     static const char *const tags[] = {
         "A401", "A406", "A408", "A411", "A412", "A413", "A427",
         "A466", "A467", "A479", "A484"
+    };
+    if ((unsigned int)method >= ASI_DCP_V27_METHOD_COUNT)
+        return NULL;
+    return tags[(unsigned int)method];
+}
+
+const char *asi_dcp_v27_2_method_tag(enum asi_dcp_v27_method method)
+{
+    static const char *const tags[] = {
+        "A451", "A456", "A458", "A461", "A462", "A463", "A477",
+        "A516", "A517", "A529", "A534"
     };
     if ((unsigned int)method >= ASI_DCP_V27_METHOD_COUNT)
         return NULL;
@@ -228,5 +240,164 @@ int asi_dcp_v27_completion_parse(unsigned int tag, const void *data, size_t size
     completion->swap_id = get32(p);
     completion->data_present = p[0x72c] == 0;
     completion->info_count = completion->data_present ? get32(p + 0x727) : 0;
+    return ASI_DCP_V27_OK;
+}
+
+static void v27_put16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface *s)
+{
+    uint32_t bytes = s->stride * s->height;
+    uint32_t fourcc = s->format == ASI_DCP_H17G_FORMAT_L10R
+                          ? UINT32_C(0x6c313072) /* 'r01l' */
+                          : UINT32_C(0x42475241); /* 'ARGB' */
+    uint8_t colorspace = s->colorspace == ASI_DCP_H17G_COLORSPACE_P3_D65 ? 9u : 12u;
+
+    /* Unshifted v27 struct dcp_surface (0x22c bytes), with fw27 element
+     * geometry (pix_size = tile_size = 4 B/px, has_compr_info = 0 for linear)
+     * and premultiplied blending over black so X8R8G8B8/X2R10G10B10 scans out
+     * cleanly even if alpha bits are 0. */
+    p[2] = 1;                 /* is_premultiplied */
+    put32(p + 3, 1);          /* plane_cnt */
+    put32(p + 7, 1);          /* plane_cnt2 */
+    put32(p + 11, fourcc);    /* format */
+    p[19] = 13u;              /* DCP_XFER_FUNC_SDR */
+    p[20] = colorspace;       /* DCP_COLORSPACE_P3_D65 (9) or NATIVE (12) */
+    put32(p + 21, s->stride);
+    v27_put16(p + 25, 4);     /* pix_size = 4 B/px */
+    p[27] = 1;                /* pel_w */
+    p[28] = 1;                /* pel_h */
+    put32(p + 33, s->width);
+    put32(p + 37, s->height);
+    put32(p + 41, bytes);
+    put64(p + 81, 1);         /* has_comp */
+    put32(p + 89, s->width);  /* planes[0] at +0x59 */
+    put32(p + 93, s->height);
+    put32(p + 105, s->stride);
+    put32(p + 109, bytes);
+    v27_put16(p + 113, 4);    /* tile_size = 4 B/elem */
+    p[115] = 1;               /* tile_w */
+    p[116] = 1;               /* tile_h */
+    put64(p + 329, 1);        /* has_planes */
+    put64(p + 493, 0);        /* has_compr_info = 0 (linear uncompressed) */
+}
+
+static void v27_backlight_write(uint8_t *p, uint32_t nits, uint32_t max_nits)
+{
+    uint64_t ceiling = integer_nits_bits(max_nits);
+    uint64_t unity = integer_nits_bits(1);
+
+    put64(p + 0x36eu, ceiling);
+    put64(p + 0x376u, ceiling);
+    put32(p + 0x354u, 1);
+    p[0x358u] = 1;
+    p[0x359u] = 1;
+    p[0x35au] = 1;
+    v27_put16(p + 0x35cu, 1);
+    put64(p + 0x35eu, integer_nits_bits(nits));
+    put64(p + 0x37eu, unity);
+    put64(p + 0x3e6u, unity);
+}
+
+int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
+                               const struct asi_dcp_h17g_swap *swap)
+{
+    uint8_t *p = out;
+    const uint64_t dma_limit = UINT64_C(1) << 42;
+
+    if (!out || !swap)
+        return ASI_DCP_V27_ERR_ARGUMENT;
+    if (size < ASI_DCP_V27_SWAP_SIZE)
+        return ASI_DCP_V27_ERR_SIZE;
+    if (swap->enabled & ~(ASI_DCP_V27_BACKGROUND | UINT32_C(15)))
+        return ASI_DCP_V27_ERR_RANGE;
+    if (swap->previous_submit_timestamp && !swap->timestamp)
+        return ASI_DCP_V27_ERR_RANGE;
+    if (swap->brightness_update &&
+        (swap->brightness_max_nits == 0 ||
+         swap->brightness_max_nits > ASI_DCP_H17G_MAX_NITS ||
+         swap->brightness_nits == 0 ||
+         swap->brightness_nits > swap->brightness_max_nits))
+        return ASI_DCP_V27_ERR_RANGE;
+    for (unsigned int i = 0; i < 4; ++i) {
+        const struct asi_dcp_h17g_plane *s = &swap->planes[i];
+        uint64_t bytes;
+        if (!s->present)
+            continue;
+        bytes = (uint64_t)s->surface.stride * s->surface.height;
+        if (!(swap->enabled & (UINT32_C(1) << i)) ||
+            s->surface.width == 0 || s->surface.height == 0 ||
+            s->surface.width > 16384u || s->surface.height > 16384u ||
+            (s->surface.stride & 63u) != 0 ||
+            (uint64_t)s->surface.width * 4u > s->surface.stride ||
+            bytes > UINT32_MAX || bytes > s->surface.mapped_size ||
+            s->surface.iova == 0 || (s->surface.iova & 63u) != 0 ||
+            s->surface.iova >= dma_limit || bytes > dma_limit - s->surface.iova ||
+            s->src.width == 0 || s->src.height == 0 ||
+            s->dst.width == 0 || s->dst.height == 0 ||
+            (uint64_t)s->src.x + s->src.width > s->surface.width ||
+            (uint64_t)s->src.y + s->src.height > s->surface.height)
+            return ASI_DCP_V27_ERR_RANGE;
+    }
+
+    memset(p, 0, ASI_DCP_V27_SWAP_SIZE);
+    if (swap->timestamp) {
+        put64(p, swap->timestamp);
+        put64(p + 8, swap->previous_submit_timestamp ?
+              swap->previous_submit_timestamp : swap->timestamp);
+        put64(p + 48, swap->timestamp);
+    }
+    put32(p + 0x98, swap->swap_id);
+    put32(p + 0x14c, swap->enabled);
+    put32(p + 0x150, swap->enabled);
+    put32(p + 0x154, swap->background);
+    if (swap->brightness_update)
+        v27_backlight_write(p, swap->brightness_nits, swap->brightness_max_nits);
+    for (unsigned int i = 0; i < 4; ++i) {
+        const struct asi_dcp_h17g_plane *s = &swap->planes[i];
+        p[0xfeb + i] = (uint8_t)!s->present;
+        if (!s->present)
+            continue;
+        put32(p + 0xac + 16u * i, s->src.x);
+        put32(p + 0xac + 16u * i + 4u, s->src.y);
+        put32(p + 0xac + 16u * i + 8u, s->src.width);
+        put32(p + 0xac + 16u * i + 12u, s->src.height);
+        put32(p + 0x10c + 16u * i, s->dst.x);
+        put32(p + 0x10c + 16u * i + 4u, s->dst.y);
+        put32(p + 0x10c + 16u * i + 8u, s->dst.width);
+        put32(p + 0x10c + 16u * i + 12u, s->dst.height);
+        v27_h17g_surface_write(p + 0x6e0 + ASI_DCP_V27_SURFACE_SIZE * i,
+                               &s->surface);
+        put64(p + 0xf90 + 8u * i, s->surface.iova);
+    }
+    put32(p + 0xfe2, (uint32_t)swap->clear);
+    p[0xff0] = 1; /* unkU32Ptr_null */
+    p[0xff1] = 1; /* unkU32out_null */
+    return ASI_DCP_V27_OK;
+}
+
+int asi_dcp_v27_blank_pack(void *out, size_t size, uint32_t swap_id,
+                           uint32_t max_nits)
+{
+    uint8_t *p = out;
+    if (!out)
+        return ASI_DCP_V27_ERR_ARGUMENT;
+    if (size < ASI_DCP_V27_SWAP_SIZE)
+        return ASI_DCP_V27_ERR_SIZE;
+    if (max_nits == 0 || max_nits > ASI_DCP_H17G_MAX_NITS)
+        return ASI_DCP_V27_ERR_RANGE;
+    memset(p, 0, ASI_DCP_V27_SWAP_SIZE);
+    put32(p + 0x98, swap_id);
+    put32(p + 0x14c, ASI_DCP_V27_BACKGROUND | 0x7u);
+    put32(p + 0x150, ASI_DCP_V27_BACKGROUND | 0x7u);
+    put32(p + 0x154, 0);
+    v27_backlight_write(p, 0, max_nits);
+    memset(p + 0xfeb, 1, 4); /* all surf_null = 1 */
+    p[0xff0] = 1;
+    p[0xff1] = 1;
     return ASI_DCP_V27_OK;
 }

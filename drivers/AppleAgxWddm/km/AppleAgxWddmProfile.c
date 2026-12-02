@@ -46,12 +46,21 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
     if (id == AGXW_PROFILE_J813 && Adapter->StartMode != AGXW_START_MODE_CAPS_PROBE &&
         Adapter->StartMode != AGXW_START_MODE_G17_BOOT_PROBE &&
         Adapter->StartMode != AGXW_START_MODE_G17_RENDER &&
-        !(Adapter->StartMode == AGXW_START_MODE_FULL && Adapter->J813UnifiedResourcesReady))
+        !(Adapter->StartMode == AGXW_START_MODE_FULL &&
+          Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified))
         return STATUS_NOT_SUPPORTED;
-    /* The G17 startup is meaningless on any other profile. */
+    if (id == AGXW_PROFILE_J516C &&
+        !(Adapter->StartMode == AGXW_START_MODE_FULL &&
+          Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified))
+        return STATUS_NOT_SUPPORTED;
+    /* The G17 startup is meaningless on any other profile; unified PDOs must
+     * match their exact hardware profile (AURA8171 -> J813, AURA6031 -> J516C). */
     if (id != AGXW_PROFILE_J813 && (Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE ||
                                     Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
-                                    Adapter->J813UnifiedResourcesReady))
+                                    (Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified)))
+        return STATUS_NOT_SUPPORTED;
+    if (id != AGXW_PROFILE_J516C &&
+        Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified)
         return STATUS_NOT_SUPPORTED;
     if (Adapter->HardwareProfile != NULL && Adapter->HardwareProfile != profile)
         return STATUS_INVALID_DEVICE_STATE;
@@ -62,7 +71,7 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
         Adapter->HardwareProfile != profile)
         return STATUS_INVALID_DEVICE_STATE;
     Adapter->HardwareProfile = profile;
-    if (id == AGXW_PROFILE_J813)
+    if (agxw_profile_is_42bit(profile))
     {
         /* The requested profile must not impersonate measured GET_PARAMS. */
         Adapter->Identity.chip_id = 0;
@@ -85,7 +94,7 @@ VOID AgxwProfileMmuCaps(PAGXW_ADAPTER Adapter, DXGK_GPUMMUCAPS *Caps)
     const struct agxw_hardware_profile *profile = AgxwHardwareProfile(Adapter);
     Caps->VirtualAddressBitCount = profile->uat.l0_bit;
     Caps->PageTableLevelCount = 3;
-    if (profile->id == AGXW_PROFILE_J813)
+    if (agxw_profile_is_42bit(profile))
     {
         Caps->NoExecuteMemorySupported = 0;
         Caps->CacheCoherentMemorySupported = 0;
@@ -128,6 +137,8 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     static const WCHAR architecture[] = L"Apple T6020 G14S";
     static const WCHAR unverified[] = L"Unverified";
     static const WCHAR requested[] = L"Requested J813 G17 (unverified)";
+    static const WCHAR j516c_bios[] = L"Aura/Mu";
+    static const WCHAR j516c_arch[] = L"Apple T6031 G15C";
 
     if (Query->OutputDataSize < sizeof(*version))
     {
@@ -135,7 +146,12 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
     }
     version = (struct agxw_gpu_version_wire *)Query->pOutputData;
     RtlZeroMemory(version, Query->OutputDataSize);
-    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J813)
+    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
+    {
+        RtlCopyMemory(version->BiosVersion, j516c_bios, sizeof(j516c_bios));
+        RtlCopyMemory(version->GpuArchitecture, j516c_arch, sizeof(j516c_arch));
+    }
+    else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J813)
     {
         RtlCopyMemory(version->BiosVersion, unverified, sizeof(unverified));
         RtlCopyMemory(version->GpuArchitecture, requested, sizeof(requested));

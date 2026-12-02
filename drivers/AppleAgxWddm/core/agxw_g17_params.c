@@ -74,10 +74,10 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
     if (out == NULL)
         return AGXW_G17_PARAMS_ERR_ARGUMENT;
     memset(out, 0, sizeof(*out));
-    if (identity == NULL || !agxw_profile_valid(profile) || profile->id != AGXW_PROFILE_J813)
+    if (identity == NULL || !agxw_profile_is_42bit(profile))
         return AGXW_G17_PARAMS_ERR_ARGUMENT;
 
-    /* regs.rs get_g17_id. */
+    /* regs.rs get_g17_id / T6031 G15C identity. */
     dies = (identity->id_counts_1 >> 16) & 0xfu;
     clusters = ((identity->id_counts_1 >> 8) & 0xffu) * dies;
     cores = identity->id_counts_1 & 0xffu;
@@ -93,6 +93,43 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
     if (revision != 0x00u && revision != 0x01u && revision != 0x10u && revision != 0x11u &&
         revision != 0x20u && revision != 0x21u)
         return AGXW_G17_PARAMS_ERR_NODEV;
+
+    if (profile->id == AGXW_PROFILE_J516C)
+    {
+        /* T6031 (M3 Max, G15C): family 0x07, variant 0x04 ('C'), 1 die,
+         * 4 clusters x 10 cores (30 or 40 active cores). */
+        if (((identity->id_version >> 24) & 0xffu) != 0x07u ||
+            ((identity->id_version >> 16) & 0xffu) != 0x04u ||
+            dies != 1u || clusters != 4u || cores != 10u ||
+            total == 0u || total > 40u)
+            return AGXW_G17_PARAMS_ERR_NODEV;
+        if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
+            return AGXW_G17_PARAMS_ERR_IO;
+
+        out->gpu_generation = 15u;
+        out->gpu_variant = 0x43u; /* 'C' */
+        out->gpu_revision = revision;
+        out->chip_id = 0x6031u;
+        out->num_dies = dies;
+        out->num_clusters_total = clusters;
+        out->num_cores_per_cluster = cores;
+        for (uint32_t c = 0; c < count; c++)
+            out->core_masks[c] = masks[c];
+        out->max_frequency_khz = 1380000u;
+        out->usc_generation = USC_GENERATION;
+        out->gpu_hal_generation = 0u; /* DRM_ASAHI_GPU_HAL_LEGACY */
+        out->max_commands_per_submission = MAX_COMMANDS;
+        out->max_attachments = MAX_ATTACHMENTS;
+        out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
+        out->vm_start = profile->user_start;
+        out->vm_end = profile->user_end;
+        out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
+        out->memory_limit = 0u;
+        out->client_memory_limit = 0u;
+        out->features = AGXW_G17_FEATURE_SOFT_FAULTS;
+        return 0;
+    }
+
     /* m5/mod.rs probe: family 0xb, one die, 10 cores or 8 (two fused off). */
     if (((identity->id_version >> 24) & 0xffu) != 0xbu || dies != 1u ||
         (total != 8u && total != 10u))

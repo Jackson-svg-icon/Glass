@@ -9,16 +9,19 @@
 enum agxw_profile_id
 {
     AGXW_PROFILE_G14 = 0,
-    AGXW_PROFILE_J813 = 1
+    AGXW_PROFILE_J813 = 1,
+    AGXW_PROFILE_J516C = 2
 };
 struct agxw_hardware_profile
 {
     uint32_t id;
     struct ntasi_agx_uat_params uat;
     /* The client's GPU VA: [user_start, user_end) minus [private_start,
-     * private_end), the KMD's own. J813: Linux m5/drm.rs user_range. */
+     * private_end) and optional [private2_start, private2_end), the KMD's own.
+     * J813: Linux m5/drm.rs user_range; J516c: dual 32 MiB-aligned G15C ranges. */
     uint64_t user_start, user_end;
     uint64_t private_start, private_end;
+    uint64_t private2_start, private2_end;
     uint64_t compact_end, data_start;
     /* The lowest USC window base and command address (J813: m5/vm_layout.rs
      * DRIVER_BASE, as QueueUscWindow::validate and user_range_contains). */
@@ -26,6 +29,9 @@ struct agxw_hardware_profile
 };
 const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id);
 int agxw_profile_valid(const struct agxw_hardware_profile *profile);
+int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile);
+int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,
+                                 uint64_t address, uint64_t size);
 int agxw_profile_user_range(const struct agxw_hardware_profile *profile,
                             uint64_t address, uint64_t size);
 /* Root (level 2) index bits for this profile's IAS: 3 for G14, 6 for J813;
@@ -55,6 +61,11 @@ int agxw_profile_submit_private_validate(const struct agxw_hardware_profile *pro
 int agxw_profile_driver_reservation(const struct agxw_hardware_profile *profile,
                                     uint64_t leaf_coverage, uint64_t *base,
                                     uint64_t *size);
+/* Secondary leaf-aligned KMD driver reservation (J516c G15C CLIENT_APERTURE
+ * [0x70_0000_0000, 0x71_0000_0000)). Returns 0, or -1 if none exists. */
+int agxw_profile_driver_reservation_secondary(
+    const struct agxw_hardware_profile *profile, uint64_t leaf_coverage,
+    uint64_t *base, uint64_t *size);
 /* Security fix 4: a journal detail for a context private blob that never
  * reads past blob_size. Tag (bits 56..63) 1: bits 0..55 are usc_exec_base;
  * tag 2: the blob was too short (or NULL) and bits 0..31 are its size. */

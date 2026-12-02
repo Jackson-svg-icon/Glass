@@ -40,6 +40,57 @@ static const struct asi_dcp_h17g_call_info calls[ASI_DCP_H17G_CALL_COUNT] = {
     [ASI_DCP_H17G_A478_PIPE_QUERY_478] = {"pipe_query_478", "A478", "A478", 0, 4},
 };
 
+static const struct asi_dcp_h17g_call_info calls_v27_2[ASI_DCP_H17G_CALL_COUNT] = {
+    [ASI_DCP_H17G_A000_LATE_INIT_SIGNAL] = {"late_init_signal", "A000", "A000", 4, 4},
+    [ASI_DCP_H17G_A029_SETUP_VIDEO_LIMITS] = {"setup_video_limits", "A027", "A027", 0, 0},
+    [ASI_DCP_H17G_A035_UPDATE_NOTIFY_CLIENTS] = {"pipe_cfg_031", "A033", "A033", 0x6c, 0},
+    [ASI_DCP_H17G_A037_DFB_QUERY] = {"dfb_query", "A035", "A035", 0, 4},
+    [ASI_DCP_H17G_A038_GET_DFB_INFO] = {"get_dfb_info", "A036", "A036", 0x2c, 0x2c},
+    [ASI_DCP_H17G_A039_GET_DFB_COMPRESSION] = {"get_dfb_compression_info", "A037", "A037", 8, 8},
+    [ASI_DCP_H17G_A103_GET_DFB_LAYOUT] = {"get_dfb_layout", "A103", "A103", 0xc, 8},
+    [ASI_DCP_H17G_A104_SET_DFB_DIMENSIONS] = {"set_dfb_dimensions", "A104", "A104", 8, 0},
+    [ASI_DCP_H17G_A105_COMMIT_DFB_INFO] = {"commit_dfb_info", "A105", "A105", 0, 0},
+    [ASI_DCP_H17G_A131_PMU_SERVICE_MATCHED] = {"pmu_service_matched", "A136", "A136", 0, 4},
+    [ASI_DCP_H17G_A132_BACKLIGHT_SERVICE_MATCHED] = {"backlight_service_matched", "A137", "A137", 0, 4},
+    [ASI_DCP_H17G_A380_DFB_READY_QUERY] = {"dfb_ready_query", "A385", "A385", 0, 4},
+    [ASI_DCP_H17G_A385_SET_CREATE_DFB] = {"set_create_dfb", "A390", "A390", 0, 0},
+    [ASI_DCP_H17G_A386_VI_SET_TEMPERATURE_HINT] = {"vi_set_temperature_hint", "A391", "A391", 0, 4},
+    [ASI_DCP_H17G_A401_START_SIGNAL] = {"start_signal", "A451", "A451", 0, 4},
+    [ASI_DCP_H17G_A411_SET_DISPLAY_DEVICE] = {"set_display_device", "A461", "A461", 4, 4},
+    [ASI_DCP_H17G_A412_IS_MAIN_DISPLAY] = {"is_main_display", "A462", "A462", 0, 4},
+    [ASI_DCP_H17G_A414_PIPE_CFG_414] = {"pipe_cfg_414", "A464", "A464", 8, 8},
+    [ASI_DCP_H17G_A415_PIPE_CFG_415] = {"pipe_cfg_415", "A465", "A465", 0xc, 0xc},
+    [ASI_DCP_H17G_A427_GET_COLOR_REMAP_MODE] = {"get_color_remap_mode", "A477", "A477", 8, 8},
+    [ASI_DCP_H17G_A445_GET_DFB_STATE] = {"get_dfb_state", "A503", "A503", 4, 8},
+    [ASI_DCP_H17G_A446_CREATE_DEFAULT_FB] = {"create_default_fb", "A504", "A504", 0, 4},
+    [ASI_DCP_H17G_A450_VIDEO_POWER_SAVINGS] = {"enable_disable_video_power_savings", "A508", "A508", 4, 4},
+    [ASI_DCP_H17G_A457_FIRST_CLIENT_OPEN] = {"first_client_open", "A516", "A516", 0, 0},
+    [ASI_DCP_H17G_A465_SET_DISPLAY_REFRESH_PROPERTIES] = {"set_display_refresh_properties", "A525", "A525", 0, 4},
+    [ASI_DCP_H17G_A468_FLUSH_SUPPORTS_POWER] = {"flush_supports_power", "A528", "A528", 4, 0},
+    [ASI_DCP_H17G_A472_REGISTER_DFB_SURFACE] = {"register_dfb_surface", "A533", "A533", 0x230, 4},
+    [ASI_DCP_H17G_A474_PIPE_QUERY_474] = {"pipe_query_474", "A535", "A535", 0, 4},
+    [ASI_DCP_H17G_A476_PIPE_SET_476] = {"pipe_set_476", "A537", "A537", 4, 0},
+    [ASI_DCP_H17G_A478_PIPE_QUERY_478] = {"pipe_query_478", "A539", "A539", 0, 4},
+};
+
+/* iomfb_v27.c cb_handlers: firmware 27.x handled callback numbers. */
+static const uint16_t handled_v27[] = {
+    0, 1, 2, 3, 6, 100, 101, 102, 104, 106, 107, 108, 109, 110, 111, 112,
+    113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 126, 127,
+    128, 129, 130, 131, 132, 133, 201, 202, 204, 206, 207, 208, 209, 300,
+    400, 401, 404, 406, 408, 411, 413, 414, 415, 451, 452, 453, 454, 552,
+    561, 563, 565, 567, 569, 572, 574, 575, 576, 586, 587, 588, 589, 590,
+    592, 594, 596, 597, 598, 599, 601, 602, 603,
+};
+
+bool asi_dcp_v27_callback_handled(unsigned int number)
+{
+    for (size_t i = 0; i < sizeof(handled_v27) / sizeof(handled_v27[0]); ++i)
+        if (handled_v27[i] == number)
+            return true;
+    return false;
+}
+
 const struct asi_dcp_h17g_call_info *asi_dcp_h17g_call_info(
     enum asi_dcp_h17g_call call)
 {
@@ -134,14 +185,15 @@ static void note(struct asi_dcp_h17g_client *c, uint32_t chain, uint32_t step)
 static int call(struct asi_dcp_h17g_client *c, enum asi_dcp_h17g_call which,
                 const void *input, uint8_t *output)
 {
-    const struct asi_dcp_h17g_call_info *info = &calls[which];
+    const struct asi_dcp_h17g_call_info *info =
+        c->proto_v27_2 ? &calls_v27_2[which] : &calls[which];
     return c->ops.call(c->opaque, info->wire_tag, input, info->in_len,
                        info->out_len, output) == 0
                ? ASI_DCP_H17G_CLIENT_OK
                : ASI_DCP_H17G_CLIENT_ERR_CALL;
 }
 
-/* ---- D121 start_hardware_boot (tmpl.c:1562-1732) ---- */
+/* ---- D121 (H17G) / D120 (v27) start_hardware_boot (tmpl.c:1562-2030) ---- */
 
 static void boot_chain(struct asi_dcp_h17g_client *c, struct reply *r)
 {
@@ -172,7 +224,8 @@ static void boot_chain(struct asi_dcp_h17g_client *c, struct reply *r)
             put32(in, 1);
             break;
         case ASI_DCP_H17G_A000_LATE_INIT_SIGNAL:
-            put32(in, 1); /* H17G sends 1, H17P 0 (tmpl.c:1591) */
+            /* H17G sends 1; v27 (non-H17G) sends 0 (tmpl.c:1868). */
+            put32(in, c->proto_v27_2 ? 0u : 1u);
             break;
         default:
             break;
@@ -185,10 +238,35 @@ static void boot_chain(struct asi_dcp_h17g_client *c, struct reply *r)
             reply_u8(r, 0);
             return;
         }
+        if (c->proto_v27_2) {
+            if (order[i] == ASI_DCP_H17G_A446_CREATE_DEFAULT_FB &&
+                (out[0] & 1u) == 0u) {
+                /* Skip A037 compression & A036 info, jump to A103 layout (i=4). */
+                i = 3u;
+                continue;
+            }
+            if (order[i] == ASI_DCP_H17G_A039_GET_DFB_COMPRESSION) {
+                c->dfb_compression = get32(out);
+                c->dfb_compression_valid = (uint8_t)(out[4] & 1u);
+            } else if (order[i] == ASI_DCP_H17G_A038_GET_DFB_INFO) {
+                c->dfb_format = get32(out);
+                c->dfb_format_valid = (uint8_t)(out[0x28] & 1u);
+            } else if (order[i] == ASI_DCP_H17G_A103_GET_DFB_LAYOUT) {
+                uint32_t lw = get32(out);
+                uint32_t lh = get32(out + 4);
+                if (lw != 0u && lh != 0u && lw <= 16384u && lh <= 16384u) {
+                    c->dfb_width = lw;
+                    c->dfb_height = lh;
+                    /* Skip A503/A104/A105, jump to A027 video_limits (i=8). */
+                    i = 7u;
+                    continue;
+                }
+            }
+        }
         if (order[i] == ASI_DCP_H17G_A445_GET_DFB_STATE) {
             c->dfb_width = get32(out);
             c->dfb_height = get32(out + 4);
-            if (c->dfb_width == 0 || c->dfb_height == 0 ||
+            if ((!c->proto_v27_2 && (c->dfb_width == 0 || c->dfb_height == 0)) ||
                 c->dfb_width > 16384 || c->dfb_height > 16384) {
                 c->boot_status = ASI_DCP_H17G_CLIENT_ERR_REPLY;
                 reply_u8(r, 0);
@@ -216,22 +294,154 @@ static void nested_then_true(struct asi_dcp_h17g_client *c, struct reply *r,
         reply_u8(r, 1);
 }
 
-/* D582: register the default framebuffer surface (tmpl.c:728-784). */
-static void create_dfb_surface(struct asi_dcp_h17g_client *c, struct reply *r)
+static uint64_t v27_dfb_round_size(uint64_t size)
+{
+    unsigned int bits = 0;
+    uint64_t tmp = size, unit, half, tail;
+    while (tmp) {
+        bits++;
+        tmp >>= 1;
+    }
+    if (bits <= 24u)
+        return size;
+    unit = UINT64_C(1) << (bits - 24u);
+    half = unit >> 1;
+    tail = size & (unit - 1u);
+    size &= ~(unit - 1u);
+    if (tail > half || (tail == half && (size & unit) != 0u))
+        size += unit;
+    return size;
+}
+
+static uint64_t v27_roundup_pow2(uint64_t v)
+{
+    uint64_t p = 1;
+    while (p < v && p < (UINT64_C(1) << 62))
+        p <<= 1;
+    return p;
+}
+
+static unsigned int v27_ilog2(uint64_t v)
+{
+    unsigned int r = 0;
+    while (v >>= 1)
+        r++;
+    return r;
+}
+
+static uint64_t v27_dfb_plane_size(uint32_t width, uint32_t height, uint32_t bpe,
+                                   uint32_t compression)
+{
+    uint64_t stride, data, cols, rows, tw = 16, th = 16;
+    unsigned int order;
+
+    if (compression == 0u) {
+        stride = ALIGN_UP((uint64_t)width * bpe, 128u);
+        return ALIGN_UP(v27_dfb_round_size(stride * height), 0x4000u);
+    }
+    if (compression == 2u && bpe > 4u) {
+        th = 8;
+        if (bpe == 16u)
+            tw = 8;
+    }
+    cols = ((uint64_t)width + tw - 1u) / tw;
+    rows = ((uint64_t)height + th - 1u) / th;
+    if (compression == 3u) {
+        stride = tw * th * cols * bpe;
+        data = ALIGN_UP(rows * stride, 128u);
+        return data + 8u * v27_roundup_pow2(cols) * v27_roundup_pow2(rows);
+    }
+    order = v27_ilog2(0x4000u / bpe);
+    stride = ALIGN_UP((uint64_t)width * bpe, (uint64_t)bpe << (order / 2u));
+    data = ALIGN_UP(ALIGN_UP((uint64_t)height, UINT64_C(1) << ((order + 1u) / 2u)) * stride, 128u);
+    return data + ALIGN_UP(2u * v27_roundup_pow2(cols) * v27_roundup_pow2(rows), 128u);
+}
+
+static bool v27_dfb_format(uint32_t format, uint32_t compression,
+                           uint32_t *surface_format, uint32_t *bpe,
+                           bool *alpha_plane)
+{
+    *alpha_plane = false;
+    switch (format) {
+    case UINT32_C(0x62336138):
+        if (compression == 2u) {
+            format = UINT32_C(0x77343061);
+            *bpe = 8u;
+        } else {
+            *bpe = 4u;
+            *alpha_plane = true;
+        }
+        break;
+    case UINT32_C(0x77343061):
+        *bpe = 8u;
+        break;
+    case UINT32_C(0x42475241):
+    case UINT32_C(0x77333072):
+    case UINT32_C(0x6c313072):
+        *bpe = 4u;
+        break;
+    default:
+        return false;
+    }
+    *surface_format = format;
+    return true;
+}
+
+/* D582 (H17G) / D586 (v27): register default framebuffer surface. */
+static void create_dfb_surface(struct asi_dcp_h17g_client *c, struct reply *r,
+                               const uint8_t *in, uint32_t in_len)
 {
     uint8_t req[0x230], out[4];
 
     memset(req, 0, sizeof(req));
-    req[0x002] = 0x01;
-    memcpy(req + 0x00b, "8a3b", 4); /* fourcc 'b3a8', byte-reversed */
-    req[0x019] = 0x01;
-    req[0x01b] = 0x01;
-    req[0x01c] = 0x01;
-    req[0x02b] = 0x4d;
-    req[0x02c] = 0x01;
-    req[0x035] = 0x02; /* default surface id */
-    req[0x051] = 0x01;
-    req[0x149] = 0x01;
+    if (c->proto_v27_2) {
+        uint32_t w, h, fmt = 0, bpe = 0;
+        uint64_t sz;
+        bool alpha = false;
+        if (!need(c, r->number, in_len, 8u) || !c->dfb_format_valid ||
+            !c->dfb_compression_valid || c->dfb_region_size == 0u) {
+            reply_u8(r, 0);
+            return;
+        }
+        w = get32(in);
+        h = get32(in + 4);
+        if (w == 0u || h == 0u || w > 16384u || h > 16384u ||
+            (c->dfb_compression != 0u && c->dfb_compression != 2u &&
+             c->dfb_compression != 3u) ||
+            !v27_dfb_format(c->dfb_format, c->dfb_compression, &fmt, &bpe, &alpha)) {
+            reply_u8(r, 0);
+            return;
+        }
+        sz = v27_dfb_plane_size(w, h, bpe, c->dfb_compression);
+        if (alpha)
+            sz += v27_dfb_plane_size(w, h, 1u, c->dfb_compression);
+        if (c->dfb_compression != 0u)
+            sz = ALIGN_UP(v27_dfb_round_size(sz), 0x4000u);
+        if (sz == 0u || sz > UINT32_MAX || sz > c->dfb_region_size) {
+            reply_u8(r, 0);
+            return;
+        }
+        req[2] = 1u;                 /* is_premultiplied */
+        put32(req + 11, fmt);        /* format */
+        req[25] = (uint8_t)bpe;      /* pix_size (u16 LE, fw27 element_geometry) */
+        req[27] = 1u;                /* pel_w */
+        req[28] = 1u;                /* pel_h */
+        put32(req + 41, (uint32_t)sz); /* buf_size */
+        put32(req + 53, 5u);         /* surface_id = 5 */
+        put64(req + 81, 1u);         /* has_comp */
+        put64(req + 329, 1u);        /* has_planes */
+    } else {
+        req[0x002] = 0x01;
+        memcpy(req + 0x00b, "8a3b", 4); /* fourcc 'b3a8', byte-reversed */
+        req[0x019] = 0x01;
+        req[0x01b] = 0x01;
+        req[0x01c] = 0x01;
+        req[0x02b] = 0x4d;
+        req[0x02c] = 0x01;
+        req[0x035] = 0x02; /* default surface id */
+        req[0x051] = 0x01;
+        req[0x149] = 0x01;
+    }
     /* +0x22c surface_null = 0 */
     memset(out, 0xff, sizeof(out));
     if (call(c, ASI_DCP_H17G_A472_REGISTER_DFB_SURFACE, req, out) !=
@@ -240,7 +450,7 @@ static void create_dfb_surface(struct asi_dcp_h17g_client *c, struct reply *r)
         reply_u8(r, 0);
         return;
     }
-    reply_u8(r, 1);
+    reply_u8(r, (!c->proto_v27_2 || get32(out) == 0u) ? 1u : 0u);
 }
 
 static uint32_t memdesc_alloc(struct asi_dcp_h17g_client *c)
@@ -279,12 +489,39 @@ static void d451_allocate_buffer(struct asi_dcp_h17g_client *c,
         return;
     c->memdesc[id] = (struct asi_dcp_h17g_memdesc){1, 0, 0, dva, alloc, cookie};
     c->memdesc_active++;
-    memset(r->buf, 0, 0x1c);
-    put64(r->buf, paddr);
-    put64(r->buf + 8, dva);
-    put64(r->buf + 16, ALIGN_UP(size, 0x1000u));
-    put32(r->buf + 24, id);
-    reply_commit(r, r->buf, 0x1c);
+    if (c->proto_v27_2) {
+        /* v27 D451 reply is 0x14 bytes: {dva, capacity, mem_desc_id}. */
+        memset(r->buf, 0, 0x14);
+        if ((in[16] & 1u) == 0u) /* !dva_null */
+            put64(r->buf, dva);
+        if ((in[17] & 1u) == 0u) /* !capacity_null */
+            put64(r->buf + 8, alloc);
+        put32(r->buf + 16, id);
+        reply_commit(r, r->buf, 0x14);
+    } else {
+        memset(r->buf, 0, 0x1c);
+        put64(r->buf, paddr);
+        put64(r->buf + 8, dva);
+        put64(r->buf + 16, ALIGN_UP(size, 0x1000u));
+        put32(r->buf + 24, id);
+        reply_commit(r, r->buf, 0x1c);
+    }
+}
+
+static void d452_v27_buffer_lifecycle(struct asi_dcp_h17g_client *c,
+                                      struct reply *r, const uint8_t *in,
+                                      uint32_t in_len)
+{
+    struct asi_dcp_h17g_memdesc *m;
+    uint32_t status = 14u;
+
+    if (!need(c, r->number, in_len, 8u))
+        return;
+    m = memdesc_get(c, get32(in));
+    if (m != NULL && !m->physical)
+        status = 0u;
+    put32(r->buf, status);
+    reply_commit(r, r->buf, 4u);
 }
 
 static void d452_map_physical(struct asi_dcp_h17g_client *c, struct reply *r,
@@ -370,7 +607,7 @@ static void d202_unmap_piodma(struct asi_dcp_h17g_client *c, struct reply *r,
 {
     struct asi_dcp_h17g_memdesc *m;
 
-    if (!need(c, r->number, in_len, 0x1a))
+    if (!need(c, r->number, in_len, c->proto_v27_2 ? 0x18u : 0x1au))
         return;
     m = memdesc_get(c, get64(in));
     if (m && m->piodma_mapped && m->dva == get64(in + 16) &&
@@ -469,9 +706,282 @@ int asi_dcp_h17g_client_init(
     client->ops = *ops;
     client->opaque = opaque;
     memcpy(client->regs, regs, sizeof(client->regs));
+    client->reg_count = ASI_DCP_H17G_REGISTER_WINDOWS;
+    client->bw_scratch = regs[5].base;
+    client->bw_doorbell = regs[6].base;
     client->clock_hz = clock_hz;
+    client->clocks_hz[0] = clock_hz;
+    client->clock_count = 1u;
+    client->proto_v27_2 = 0u;
     client->brightness_scale = ASI_DCP_H17G_BRIGHTNESS_SCALE_DEFAULT;
     client->initialized = 1;
+    return ASI_DCP_H17G_CLIENT_OK;
+}
+
+int asi_dcp_h17g_client_init_v27_2(
+    struct asi_dcp_h17g_client *client, const struct asi_dcp_h17g_client_ops *ops,
+    void *opaque,
+    const struct asi_dcp_h17g_window *regs, uint32_t reg_count,
+    uint64_t bw_scratch, uint64_t bw_doorbell,
+    const uint64_t *clocks_hz, uint32_t clock_count,
+    uint64_t dfb_region_size)
+{
+    if (client == NULL || ops == NULL || ops->call == NULL || regs == NULL ||
+        reg_count == 0u || reg_count > ASI_DCP_H17G_REGISTER_WINDOWS ||
+        (clock_count != 0u && clocks_hz == NULL) || clock_count > 2u)
+        return ASI_DCP_H17G_CLIENT_ERR_ARGUMENT;
+    memset(client, 0, sizeof(*client));
+    client->ops = *ops;
+    client->opaque = opaque;
+    memcpy(client->regs, regs, reg_count * sizeof(client->regs[0]));
+    client->reg_count = reg_count;
+    client->bw_scratch = bw_scratch;
+    client->bw_doorbell = bw_doorbell;
+    client->clock_count = clock_count;
+    for (uint32_t i = 0; i < clock_count; ++i)
+        client->clocks_hz[i] = clocks_hz[i];
+    client->clock_hz = clock_count ? clocks_hz[0] : 0u;
+    client->dfb_region_size = dfb_region_size;
+    client->proto_v27_2 = 1u;
+    client->brightness_scale = ASI_DCP_H17G_BRIGHTNESS_SCALE_DEFAULT;
+    client->initialized = 1;
+    return ASI_DCP_H17G_CLIENT_OK;
+}
+
+static int client_callback_v27(struct asi_dcp_h17g_client *c,
+                               unsigned int number, struct reply *r,
+                               const uint8_t *in, uint32_t in_len,
+                               uint8_t *out, uint32_t out_len)
+{
+    switch (number) {
+    /* trampoline_true */
+    case 1: case 107: case 108: case 109: case 110: case 111: case 112:
+    case 413: case 415: case 552: case 561: case 563: case 565: case 567:
+    case 569: /* set_boolean_property_v27 */
+        reply_u8(r, 1);
+        break;
+    /* trampoline_false */
+    case 121: case 122: case 601: case 602:
+        reply_u8(r, 0);
+        break;
+    /* trampoline_zero */
+    case 101: case 117: case 118: case 119: case 123:
+    case 133: /* display_identity_v27: internal panel is not external X1 */
+    case 572:
+        memset(r->buf, 0, 4);
+        reply_commit(r, r->buf, 4);
+        break;
+    /* trampoline_nop */
+    case 2: case 102: case 104: case 106: case 116: case 130: case 132:
+    case 208: case 400: case 404: case 406: case 576: case 587: case 588:
+    case 590: /* 27.2 20-byte buffer-release notification */
+    case 592: case 596: case 599: case 603:
+        break;
+    case 0:
+        nested_then_true(c, r, ASI_DCP_H17G_A037_DFB_QUERY, true);
+        break;
+    case 100:
+        nested_then_true(c, r, ASI_DCP_H17G_A386_VI_SET_TEMPERATURE_HINT, false);
+        break;
+    case 206:
+        nested_then_true(c, r, ASI_DCP_H17G_A131_PMU_SERVICE_MATCHED, true);
+        break;
+    case 207:
+        nested_then_true(c, r, ASI_DCP_H17G_A132_BACKLIGHT_SERVICE_MATCHED, true);
+        break;
+    case 120:
+        boot_chain(c, r);
+        break;
+    case 586:
+        create_dfb_surface(c, r, in, in_len);
+        break;
+    case 3: /* rt_bandwidth */
+        if (!need(c, number, in_len, 4) || (get32(in) & 1u))
+            break;
+        memset(r->buf, 0, 0x14);
+        put64(r->buf, c->bw_scratch);
+        put64(r->buf + 8, c->bw_doorbell);
+        reply_commit(r, r->buf, 0x14);
+        break;
+    case 6: /* set_frame_sync_props */
+        memset(r->buf, 0, 0x50);
+        put32(r->buf + 0x24, 0x10000);
+        put32(r->buf + 0x28, 0x10000);
+        put32(r->buf + 0x2c, 0x10000);
+        reply_commit(r, r->buf, 0x50);
+        break;
+    case 113: /* CoreAnalyticsSendEvent: in/out dict passthrough (0x1004 bytes) */
+        if (need(c, number, in_len, 0x1044u)) {
+            uint32_t n = out_len < 0x1004u ? out_len : 0x1004u;
+            if (n < 0x1004u) {
+                c->short_replies++;
+                c->last_short = number;
+            }
+            if (n)
+                memcpy(out, in + 0x40u, n);
+        }
+        break;
+    case 114: /* tiling_state_v27 (16 in -> 8 out) */
+        if (!need(c, number, in_len, 0x10u))
+            break;
+        memset(r->buf, 0, 8u);
+        memcpy(r->buf, in + 8u, 4u); /* echo value */
+        if ((in[12] & 1u) == 0u) {
+            uint32_t param = get32(in + 4u);
+            if (param == 1u || param == 11u) {
+                put32(r->buf, 0u);
+                put32(r->buf + 4u, 1u);
+            }
+        }
+        reply_commit(r, r->buf, 8u);
+        break;
+    case 115: /* set_tiling_state_v27 */
+        memset(r->buf, 0, 4u);
+        reply_commit(r, r->buf, 4u);
+        break;
+    case 124: /* read_edt_data */
+        if (!need(c, number, in_len, 0x64u))
+            break;
+        memset(r->buf, 0, 0x24u);
+        memcpy(r->buf, in + 0x44u, 4u);
+        reply_commit(r, r->buf, 0x24u);
+        break;
+    case 126:
+        d127_prop_start(c, r, in, in_len);
+        break;
+    case 127:
+        d128_prop_chunk(c, r, in, in_len);
+        break;
+    case 128:
+        d129_prop_end(c, r, in, in_len);
+        break;
+    case 129: /* allocate_bandwidth */
+        if (!need(c, number, in_len, 0x1cu))
+            break;
+        memset(r->buf, 0, 0x14u);
+        memcpy(r->buf, in, 16u);
+        put32(r->buf + 16u, 1u);
+        reply_commit(r, r->buf, 0x14u);
+        break;
+    case 131: /* get_external_counts_v27: all zeros on internal-only panel */
+        memset(r->buf, 0, 0xcu);
+        reply_commit(r, r->buf, 0xcu);
+        break;
+    case 201:
+        d201_map_piodma(c, r, in, in_len);
+        break;
+    case 202:
+        d202_unmap_piodma(c, r, in, in_len);
+        break;
+    case 204: /* ideal_screen_space_v27: 2 = P3 */
+        put32(r->buf, 2u);
+        reply_commit(r, r->buf, 4u);
+        break;
+    case 209:
+        put64(r->buf, c->ops.wall_clock_ms ? c->ops.wall_clock_ms(c->opaque) : 0u);
+        reply_commit(r, r->buf, 8u);
+        break;
+    case 300:
+        if (!need(c, number, in_len, 8u))
+            break;
+        if ((get32(in) == 15u || get32(in) == 19u) && c->brightness_scale) {
+            c->reported_nits = get32(in + 4u) / c->brightness_scale;
+            c->nits_valid = 1;
+            c->nits_reports++;
+        }
+        break;
+    case 401: /* get_uint_prop: SUMP / Temperature -> 2981 (25 C in 0.1 K) */
+        if (!need(c, number, in_len, 0x50u))
+            break;
+        memset(r->buf, 0, 0xcu);
+        if (memcmp(in, "SUMP", 4) == 0 && key_is(in + 4, "Temperature")) {
+            put64(r->buf, 2981u);
+            r->buf[8] = 1u;
+        }
+        reply_commit(r, r->buf, 0xcu);
+        break;
+    case 408: /* getClockFrequency by provider clock index */
+        if (!need(c, number, in_len, 8u))
+            break;
+        {
+            uint32_t idx = get32(in + 4u);
+            put64(r->buf, idx < c->clock_count ? c->clocks_hz[idx] : 0u);
+            reply_commit(r, r->buf, 8u);
+        }
+        break;
+    case 411: /* mapDeviceMemoryWithIndex */
+        if (!need(c, number, in_len, 0x10u))
+            break;
+        memset(r->buf, 0, 0x1cu);
+        if (get32(in + 4u) < c->reg_count) {
+            const struct asi_dcp_h17g_window *w = &c->regs[get32(in + 4u)];
+            put64(r->buf, w->base);
+            put64(r->buf + 8, w->base);
+            put64(r->buf + 16, w->length);
+        } else {
+            put32(r->buf + 24, 1u);
+        }
+        reply_commit(r, r->buf, 0x1cu);
+        break;
+    case 414: /* setProperty int: FMOI / Brightness_Scale */
+        if (!need(c, number, in_len, 0x50u))
+            break;
+        if (memcmp(in, "FMOI", 4) == 0 && key_is(in + 4, "Brightness_Scale") &&
+            get64(in + 0x44) != 0 && get64(in + 0x44) <= UINT32_MAX)
+            c->brightness_scale = (uint32_t)get64(in + 0x44);
+        reply_u8(r, 1);
+        break;
+    case 451:
+        d451_allocate_buffer(c, r, in, in_len);
+        break;
+    case 452:
+    case 453:
+        d452_v27_buffer_lifecycle(c, r, in, in_len);
+        break;
+    case 454:
+        d454_release(c, r, in, in_len);
+        break;
+    case 574: /* video_range_h17p */
+        put32(r->buf, UINT32_C(0x435b0000));
+        put32(r->buf + 4, 0u);
+        reply_commit(r, r->buf, 8u);
+        break;
+    case 575: /* hotplug_gated */
+        if (!need(c, number, in_len, 0x58u))
+            break;
+        c->hotplug_events++;
+        c->hotplug_connected = get64(in);
+        if (in[0x54] == 0u)
+            reply_commit(r, in + 8, 0x4cu);
+        break;
+    case 589: /* swap_info_notify_dispatch */
+        if (!need(c, number, in_len, 0xe4u))
+            break;
+        if (in[0xe0] == 0u)
+            reply_commit(r, in, 0xe0u);
+        break;
+    case 594: /* swap_complete_ap_gated (0x730 in, 0 out) */
+        if (!need(c, number, in_len, 4u))
+            break;
+        c->swap_completions++;
+        c->last_swap_id = get32(in);
+        if (c->ops.swap_event != NULL)
+            c->ops.swap_event(c->opaque, c->last_swap_id, 1);
+        break;
+    case 597: /* abort_swap_ap_gated */
+        if (!need(c, number, in_len, 4u))
+            break;
+        c->swap_aborts++;
+        c->last_abort_id = get32(in);
+        if (c->ops.swap_event != NULL)
+            c->ops.swap_event(c->opaque, c->last_abort_id, 0);
+        break;
+    case 598: /* enable_backlight_message_ap_gated */
+        c->backlight_enable_requests++;
+        break;
+    default:
+        break;
+    }
     return ASI_DCP_H17G_CLIENT_OK;
 }
 
@@ -491,7 +1001,8 @@ int asi_dcp_h17g_client_callback(struct asi_dcp_h17g_client *c,
         return ASI_DCP_H17G_CLIENT_UNHANDLED;
     number = (unsigned int)(tag[1] - '0') * 100u +
              (unsigned int)(tag[2] - '0') * 10u + (unsigned int)(tag[3] - '0');
-    if (!asi_dcp_h17g_callback_handled(number)) {
+    if (c->proto_v27_2 ? !asi_dcp_v27_callback_handled(number)
+                       : !asi_dcp_h17g_callback_handled(number)) {
         c->callbacks_unknown++;
         c->last_unknown = number;
         return ASI_DCP_H17G_CLIENT_UNHANDLED;
@@ -502,6 +1013,8 @@ int asi_dcp_h17g_client_callback(struct asi_dcp_h17g_client *c,
     r.out = out;
     r.len = out_len;
     c->callbacks_handled++;
+    if (c->proto_v27_2)
+        return client_callback_v27(c, number, &r, in, in_len, out, out_len);
 
     switch (number) {
     /* trampoline_true */
@@ -545,7 +1058,7 @@ int asi_dcp_h17g_client_callback(struct asi_dcp_h17g_client *c,
         boot_chain(c, &r);
         break;
     case 582:
-        create_dfb_surface(c, &r);
+        create_dfb_surface(c, &r, in, in_len);
         break;
     case 3: /* rt_bandwidth: physical scratch and doorbell (h17p.c:278) */
         if (!need(c, number, in_len, 4) || (get32(in) & 1u))
@@ -738,8 +1251,14 @@ int asi_dcp_h17g_client_start(struct asi_dcp_h17g_client *c)
     for (unsigned int i = 0; i < 21; ++i) {
         if (open_seq[i] == ASI_DCP_H17G_A035_UPDATE_NOTIFY_CLIENTS) {
             STEP(open_seq[i], {
-                for (uint32_t k = 0; k < a035; ++k)
-                    put32(in + 4u * k, notify_clients[k]);
+                if (c->proto_v27_2) {
+                    /* fw27 flag form: clients[notify_clients[k]] = 1. */
+                    for (uint32_t k = 0; k < a035; ++k)
+                        put32(in + 4u * notify_clients[k], 1u);
+                } else {
+                    for (uint32_t k = 0; k < a035; ++k)
+                        put32(in + 4u * k, notify_clients[k]);
+                }
             });
             a035++;
         } else if (open_seq[i] == ASI_DCP_H17G_A476_PIPE_SET_476) {

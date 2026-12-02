@@ -3983,7 +3983,8 @@ typedef struct _AGXW_ADAPTER {
      * AgxwG17BackendStart before Started, by nothing else; zeroed (off) at
      * allocation. Takes a reserved byte: no size or offset change. */
     BOOLEAN J813FirstDrawLift;
-    UCHAR J813NoProducerReserved[3];
+    BOOLEAN IsJ516cUnified;
+    UCHAR J813NoProducerReserved[2];
     /* Producer S1 (D3): the one park of the oldest READY flip (a standard
      * primary named by a live write set, or both snapshot slots unretired).
      * The worker owns it; AgxwDisplayCancelPark clears it. The timer and its
@@ -4271,6 +4272,8 @@ typedef struct _AGXW_ADAPTER {
      * AGXW_PRIMARY_WRITE_SET pool cache (DeviceLock). */
     uint64_t UatMutationGeneration;
     PVOID G17PrimaryWriteCache;
+    /* Wave 4: dedicated LOW_REALTIME_PRIORITY display flip/vsync thread. */
+    PVOID DisplayFlipThread;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 static __forceinline VOID AgxwBumpUatMutationGenerationLocked(PAGXW_ADAPTER Adapter)
@@ -4330,6 +4333,7 @@ NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
 NTSTATUS AgxwPrimaryWritesValidateLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET *Set, BOOLEAN CheckMapping);
 VOID AgxwPrimaryWritesPublishedLocked(AGXW_PRIMARY_WRITE_SET *Set);
+BOOLEAN AgxwPrimaryWritesHasStandardPrimary(const AGXW_PRIMARY_WRITE_SET *Set);
 NTSTATUS AgxwPrimaryWritesCompleteLocked(PAGXW_ADAPTER Adapter,
     AGXW_PRIMARY_WRITE_SET **Set);
 VOID AgxwPrimaryWritesCancelLocked(PAGXW_ADAPTER Adapter,
@@ -4681,8 +4685,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsPersistenceEnabled(
  * -> 0x5be80 for 0.47.10.0 SchedulerCompletionExTimer (8 B) appended at 0x5be78;
  * -> 0x5bea0 for 0.47.11.0 J813 multi-line IRQ IRQL/vector/sync state (32 B) appended at 0x5be80;
  * -> 0x5bea8 for 0.51.0.0 DisplaySnapshotTelemetry (8 B) appended at 0x5bea0;
- * -> 0x5beb8 for Wave 3 UatMutationGeneration (8 B) and G17PrimaryWriteCache (8 B) appended at 0x5bea8. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x5beb8u,
+ * -> 0x5beb8 for Wave 3 UatMutationGeneration (8 B) and G17PrimaryWriteCache (8 B) appended at 0x5bea8;
+ * -> 0x5bec0 for Wave 4 DisplayFlipThread (8 B) appended at 0x5beb8. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x5bec0u,
                "AGXW_ADAPTER crash snapshot size");
 /* ARM64 64-bit interlocked operations need natural alignment. */
 _Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitNewestFence) == 0x5bac8u &&
@@ -5095,11 +5100,46 @@ NTSTATUS AgxwG17ConsumeUnifiedArm(PAGXW_ADAPTER Adapter);
 /* ---- AGXW_START_MODE_G17_RENDER: WDDM glue (AppleAgxWddmG17Render.c) ------------ */
 /* Backend identity is separate from presentation mode: FULL retains its
  * display DDIs while using the admitted J813 G17 session for GPU operations. */
+static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
+           Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified &&
+           Adapter->HardwareProfile != NULL &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
+}
+/* T6031 G15C's GPU UAT table walker does not snoop CPU data caches (Linux
+ * asahi mmu.rs clean_poc: true). Clean modified UAT table lines to PoC. */
+static __forceinline BOOLEAN AgxwNeedsUatTableClean(const AGXW_ADAPTER *Adapter)
+{
+    return Adapter != NULL && Adapter->HardwareProfile != NULL &&
+           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
+}
+static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    if (Ptr != NULL && Len != 0u) {
+        uintptr_t addr = (uintptr_t)Ptr & ~(uintptr_t)63u;
+        uintptr_t end = (uintptr_t)Ptr + Len;
+        __dsb(_ARM64_BARRIER_ISHST);
+        while (addr < end) {
+            __asm__ __volatile__("dc cvac, %0" :: "r"(addr) : "memory");
+            addr += 64u;
+        }
+        __dsb(_ARM64_BARRIER_SY);
+    }
+#else
+    UNREFERENCED_PARAMETER(Ptr);
+    UNREFERENCED_PARAMETER(Len);
+#endif
+}
 static __forceinline BOOLEAN AgxwIsJ813UnifiedOwner(const AGXW_ADAPTER *Adapter)
 {
     return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
            Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
-           Adapter->HardwareProfile->id == AGXW_PROFILE_J813;
+           ((!Adapter->IsJ516cUnified &&
+             Adapter->HardwareProfile->id == AGXW_PROFILE_J813) ||
+            (Adapter->IsJ516cUnified &&
+             Adapter->HardwareProfile->id == AGXW_PROFILE_J516C));
 }
 static __forceinline BOOLEAN AgxwUsesG17Backend(const AGXW_ADAPTER *Adapter)
 {
@@ -5415,6 +5455,9 @@ BOOLEAN AgxwG17RenderProcessWalkedLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HA
  * generation in flight or queued, an unproven retirement, a faulted job or a
  * broken VM, or any job on a lost session. */
 BOOLEAN AgxwG17RenderProcessInflightLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
+/* Reclaim UAT page tables owned by a process that has no remaining live/retained
+ * VMs (called from AgxwDestroyProcess under DeviceLock). */
+VOID AgxwG17RenderDestroyProcessLocked(_In_ PAGXW_ADAPTER Adapter, _In_opt_ HANDLE Process);
 /* Event-driven idle wait for BuildPagingBuffer walked waits (avoids 10 ms blind sleep). */
 VOID AgxwG17RenderPrepareIdleWaitLocked(_In_ PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderWaitIdleEvent(_In_ PAGXW_ADAPTER Adapter, _In_ LONGLONG Timeout100ns);
@@ -5424,6 +5467,7 @@ VOID AgxwG17RenderShadowCounters(PAGXW_ADAPTER Adapter, LONG *Leases, LONG *Live
 NTSTATUS AgxwG17InitializeAllocationState(PAGXW_ADAPTER Adapter);
 /* AppleAgxWddmCompletion.c: arm the completion watchdog/fast-poll timer for G17 work. */
 BOOLEAN AgxwCompletionArmPoll(PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionArmFastPoll(PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwG17StartDevice(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -6088,6 +6132,8 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayStartThread(_Inout_ PAGXW_ADAPTER Adapter);
+VOID AgxwDisplayStopThread(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN FreeState);
 VOID AgxwDisplayQuiesceSnapshotTelemetry(_Inout_ PAGXW_ADAPTER Adapter,
                                          _In_ BOOLEAN FreeState);
 VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter);

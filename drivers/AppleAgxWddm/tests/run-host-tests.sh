@@ -111,8 +111,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
 # What a complete run is. A run that does less is a failure, not a pass. The
 # legacy J414s backing-pool parity suite is one more plain suite, counted only
 # when --m1n1-git asks for it (below, after the arguments).
-EXPECTED_PLAIN=33
-EXPECTED_SANITIZE=32
+EXPECTED_PLAIN=34
+EXPECTED_SANITIZE=33
 EXPECTED_SAFETY=2
 
 script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -760,6 +760,21 @@ build_and_run agxw-tdr-policy \
     "$root/core/agxw_tdr_policy.c" \
     "$root/tests/AgxwTdrPolicyTests.c"
 
+build_and_run agxw-g17-pipeline \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
+    "$root/core/agxw_g17_job.c" \
+    "$root/core/agxw_g15_job.c" \
+    "$root/core/agxw_g15_boot.c" \
+    "$root/core/agxw_g17_bundle.c" \
+    "$root/core/agxw_g17_sksm.c" \
+    "$root/core/agxw_g17_render.c" \
+    "$root/core/agxw_g17_translate.c" \
+    "$root/core/agxw_g17_compute.c" \
+    "$root/core/agxw_kernel_uat.c" \
+    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/tests/AgxwG17PipelineTests.c"
+
 # Kernel-API safety gate. Self-tests first: a guard nobody has seen fail is not
 # a guard. Then scans our own sources for the legacy pool family, plain
 # MmMapIoSpace (which maps EXECUTABLE on ARM64), and MmMapIoSpaceEx without
@@ -1018,6 +1033,22 @@ if command -v clang >/dev/null 2>&1; then
         -I "$root/core" \
         "$root/core/agxw_tdr_policy.c" \
         "$root/tests/AgxwTdrPolicyTests.c"
+
+    sanitize_and_run agxw-g17-pipeline \
+        -I "$root/core" \
+        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
+        "$root/core/agxw_g17_job.c" \
+        "$root/core/agxw_g15_job.c" \
+        "$root/core/agxw_g15_boot.c" \
+        "$root/core/agxw_g17_bundle.c" \
+        "$root/core/agxw_g17_sksm.c" \
+        "$root/core/agxw_g17_render.c" \
+        "$root/core/agxw_g17_translate.c" \
+        "$root/core/agxw_g17_compute.c" \
+        "$root/core/agxw_kernel_uat.c" \
+        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/tests/AgxwG17PipelineTests.c"
 else
     echo "FAIL: clang is not on PATH; the $EXPECTED_SANITIZE ASan/UBSan runs cannot run" >&2
 fi
