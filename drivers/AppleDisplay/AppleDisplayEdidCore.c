@@ -142,6 +142,79 @@ int asi_disp_edid_build(uint32_t width, uint32_t height, uint32_t width_mm,
                                             60u, out);
 }
 
+static uint8_t edid_cta_max_lum_code(uint32_t nits)
+{
+    /* CTA-861-G: L = 50 * 2^(CV / 32). Common panel targets exact/nearest. */
+    if (nits >= 1600u) return 160u; /* 50 * 2^5 = 1600.0 nits exact */
+    if (nits >= 1000u) return 138u; /* 993.3 nits */
+    if (nits >= 600u)  return 115u; /* 603.4 nits */
+    if (nits >= 500u)  return 106u; /* 496.7 nits */
+    return 96u;                     /* 400.0 nits */
+}
+
+int asi_disp_edid_build_hdr_p3(uint32_t width, uint32_t height,
+                               uint32_t width_mm, uint32_t height_mm,
+                               uint32_t peak_nits, uint32_t max_fall_nits,
+                               uint8_t out[ASI_DISP_EDID_HDR_SIZE])
+{
+    /* Display P3 (DCI-P3 D65) CIE 1931 chromaticity in EDID 10-bit fixed point:
+     * R=(0.680, 0.320), G=(0.265, 0.690), B=(0.150, 0.060), W=(0.3127, 0.3290). */
+    static const uint8_t p3_d65[10] = {
+        0x0Fu, 0x91u, 0xAEu, 0x52u, 0x43u, 0xB0u, 0x26u, 0x0Fu, 0x50u, 0x54u
+    };
+    uint8_t *ext;
+    uint32_t sum;
+    size_t i;
+    int rc;
+
+    if (out == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    rc = asi_disp_edid_build_at_refresh(width, height, width_mm, height_mm,
+                                        60u, out);
+    if (rc != ASI_DISP_OK)
+        return rc;
+
+    /* Upgrade base block for 10 bpc DisplayPort + Display P3 + 1 CTA extension. */
+    put8(out, 20, 0xB5u); /* digital, 10 bpc (011), DisplayPort (0101) */
+    for (i = 0; i < sizeof(p3_d65); i++)
+        put8(out, 25u + i, p3_d65[i]);
+    put8(out, 126, 1u);   /* 1 CTA-861 extension block */
+    sum = 0;
+    for (i = 0; i < ASI_DISP_EDID_SIZE - 1u; i++)
+        sum += out[i];
+    put8(out, 127, (uint8_t)((0x100u - (sum & 0xFFu)) & 0xFFu));
+
+    /* CTA-861 Rev 3 extension block (bytes 128..255). */
+    ext = out + ASI_DISP_EDID_SIZE;
+    for (i = 0; i < ASI_DISP_EDID_SIZE; i++)
+        ext[i] = 0;
+    ext[0] = 0x02u; /* CTA-861 extension tag */
+    ext[1] = 0x03u; /* Revision 3 */
+    ext[2] = 15u;   /* DTD start offset (data blocks occupy bytes 4..14) */
+    ext[3] = 0x00u; /* flags / 0 native DTDs in extension */
+
+    /* Extended Tag 0x05: Colorimetry Data Block (BT2020_RGB + BT2020_YCC + DCI-P3). */
+    ext[4] = 0xE3u; /* Tag 7 (Extended), length 3 */
+    ext[5] = 0x05u; /* Colorimetry */
+    ext[6] = 0xC0u; /* BT2020_RGB | BT2020_YCC */
+    ext[7] = 0x80u; /* DCI-P3 */
+
+    /* Extended Tag 0x06: HDR Static Metadata Data Block (SDR + ST 2084 PQ). */
+    ext[8]  = 0xE6u; /* Tag 7 (Extended), length 6 */
+    ext[9]  = 0x06u; /* HDR Static Metadata */
+    ext[10] = 0x05u; /* ET_0 (SDR) | ET_2 (SMPTE ST 2084 PQ) */
+    ext[11] = 0x01u; /* SM_0 (Static Metadata Type 1) */
+    ext[12] = edid_cta_max_lum_code(peak_nits);
+    ext[13] = edid_cta_max_lum_code(max_fall_nits);
+    ext[14] = 5u;    /* ~0.006 nits mini-LED local-dimming black level */
+
+    sum = 0;
+    for (i = 0; i < ASI_DISP_EDID_SIZE - 1u; i++)
+        sum += ext[i];
+    ext[127] = (uint8_t)((0x100u - (sum & 0xFFu)) & 0xFFu);
+    return ASI_DISP_OK;
+}
+
 int asi_disp_edid_validate(const uint8_t *edid, size_t len)
 {
     static const uint8_t header[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};

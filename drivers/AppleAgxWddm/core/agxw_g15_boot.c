@@ -819,14 +819,16 @@ static void drain_aux_rings(struct agxw_g17_boot *b, struct agxw_g15_boot_state 
             {
                 size_t base = (size_t)cons * EVENT_RECORD_SIZE;
                 uint32_t kind = ld32(rg, base);
-                if (kind == 0x0bu)
+                if (kind == 0x1cu || kind == 0x0bu)
                 {
-                    /* Power-state stats record: state index at +0x20 (linux g15/power/pstate.rs). */
+                    /* Power-state stats record: state index at +0x20. */
                     uint32_t idx = ld32(rg, base + 0x20u);
-                    if (idx <= G15C_TOP_STATE)
+                    if (idx > 0u && idx <= G15C_TOP_STATE)
                     {
                         s->last_stats_pstate = idx;
                         s->has_stats_pstate = 1u;
+                        b->perf.updates++;
+                        b->perf.last_state = idx;
                     }
                 }
                 else if (kind == 0x16u)
@@ -964,7 +966,19 @@ static int pump_mailbox(struct agxw_g17_boot *b, struct agxw_g15_boot_state *s, 
             }
             else
             {
-                /* Unexpected crashlog traffic = firmware crashed! */
+                /* Unexpected crashlog traffic = firmware crashed! Capture the
+                 * __DATA_SHARED_RO RTKit crashlog into report_log for offline diagnosis. */
+                if (b->config.g15c_shared_ro.cpu != NULL && b->config.g15c_shared_ro.size > 0u)
+                {
+                    size_t copy_n = (size_t)b->config.g15c_shared_ro.size;
+                    volatile const uint32_t *src =
+                        (volatile const uint32_t *)b->config.g15c_shared_ro.cpu;
+                    uint32_t *dst = (uint32_t *)&b->report_log;
+                    if (copy_n > sizeof(b->report_log))
+                        copy_n = sizeof(b->report_log);
+                    for (size_t i = 0; i < (copy_n >> 2); i++)
+                        dst[i] = src[i];
+                }
                 b->roles[0].crashed = 1u;
                 b->trace.role[0].crashed = 1u;
                 b->trace.role[0].last_unexpected = msg;
@@ -1122,18 +1136,20 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(af, 0xc30u, 0xffffffffu);
     }
 
-    /* 4. GLOBALS (0x1260 bytes; G15C 26B123 exact layout) */
+    /* 4. GLOBALS (0x1260 bytes; G15C 26B123 exact layout, matching Linux m3_power_26.rs) */
     {
         uint8_t *g = (uint8_t *)s->init[AGXW_G15_ID_GLOBALS].buf.cpu;
+        uint32_t top100 = G15C_TOP_STATE * 100u;
+
         put32u(g, 0x024u, 3000u);
         put32u(g, 0x038u, 1u);       /* 26B123 inserted word */
         put32u(g, 0x074u, 1u);       /* COMMAND_SUBMISSION */
         put32u(g, 0x07cu, 116739u);  /* J516c max_power_mw */
-        /* Start at S1 (100); agxw_g15_boot_set_effort raises to 800 (S8) on active work. */
-        put32u(g, 0x08cu, 100u);
-        put32u(g, 0x090u, 100u);
-        put32u(g, 0x09cu, 100u);
-        s->pstate_cap = 100u;
+        /* Start with full S8 (800) ceiling; agxw_g15_boot_set_effort scales dynamically. */
+        put32u(g, 0x08cu, top100);
+        put32u(g, 0x090u, top100);
+        put32u(g, 0x09cu, top100);
+        s->pstate_cap = top100;
         put32u(g, 0x7f0u, 1u);
         put32u(g, 0x99cu, 40u);
         put32u(g, 0x9a0u, 10u);
@@ -1228,6 +1244,7 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
     /* 6. POWER_PERFORMANCE (0x9c68 bytes; G15C 26B123 verified layout) */
     {
         uint8_t *p = (uint8_t *)s->init[AGXW_G15_ID_POWER_PERFORMANCE].buf.cpu;
+        uint32_t top100 = G15C_TOP_STATE * 100u;
         put32u(p, 0x0004u, 200000u);     /* AIC clks per 8.333 ms sample */
         put32u(p, 0x0008u, 200000u);
         put32u(p, 0x0010u, 4u);
@@ -1241,16 +1258,23 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(p, 0x00a0u, 1u);
         put32u(p, 0x00a4u, 1u);
         put32u(p, 0x00a8u, 1u);
-        /* Limiter 0 tuning (+0xa80..+0xae0, incl. 65536.0f anti-NaN clamp at +0xaa8). */
+        /* Limiter A (+0xa00/+0xa04/+0xa48, ceiling read at 0x15cac): must be top100 or arbiter clamps to P1! */
+        put32u(p, 0x0a00u, top100);
+        put32u(p, 0x0a04u, top100);
+        put32u(p, 0x0a48u, top100);
+        /* Limiter 0 tuning (+0xa80..+0xb00, incl. 65536.0f anti-NaN clamp at +0xaa8 and ceiling +0xb00). */
         put32u(p, 0x0a80u, 8u);
         put32u(p, 0x0a8cu, 0x3f000000u); /* 0.5f */
         put32u(p, 0x0a94u, 0x3f000000u); /* 0.5f */
         put32u(p, 0x0a9cu, 0x3e3bd7b3u); /* 0.18344f */
         put32u(p, 0x0aa8u, 0x47800000u); /* 65536.0f clamp top */
         put32u(p, 0x0aacu, 0x3ecf2e49u); /* 0.40465f */
+        put32u(p, 0x0ab8u, top100);      /* min clamp (0x25f34) */
+        put32u(p, 0x0abcu, top100);      /* max clamp (0x25f4c) */
         put32u(p, 0x0ad8u, 0x10u);
         put32u(p, 0x0ae0u, 0x5dc00u);
-        /* Limiter 1 (utilization P-state controller, +0xb50..+0xbb8; +0xb78 read at 0x13630/0x115bc). */
+        put32u(p, 0x0b00u, top100);      /* output ceiling (0x15d2c) */
+        /* Limiter 1 (utilization P-state controller, +0xb50..+0xbd0; +0xb78 read at 0x13630/0x115bc). */
         put32u(p, 0x0b50u, 8u);
         put32u(p, 0x0b5cu, 0x3f000000u); /* 0.5f */
         put32u(p, 0x0b60u, 0x3f000000u); /* 0.5f */
@@ -1262,16 +1286,24 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(p, 0x0b7cu, 0x3ecf2e49u); /* 0.40465f */
         put32u(p, 0x0b80u, 0x3ecf2e49u); /* 0.40465f */
         put32u(p, 0x0b88u, 100u);        /* min pstate * 100 */
-        put32u(p, 0x0b8cu, G15C_TOP_STATE * 100u); /* max pstate * 100 (800) */
-        put32u(p, 0x0b90u, G15C_TOP_STATE * 100u); /* target pstate * 100 (800) */
+        put32u(p, 0x0b8cu, top100);      /* max pstate * 100 (800) */
+        put32u(p, 0x0b90u, top100);      /* target pstate * 100 (800) */
         put32u(p, 0x0ba8u, 0x10u);
         put32u(p, 0x0bb0u, 0x5dc00u);
         put32u(p, 0x0bb8u, 0x5dc00u);
-        /* Additional anti-NaN clamps (+0x2200 at 0x27334, +0x2270+0x48 at 0x2553c,
-         * +0x2dec+0x28 at 0x26564, +0x2f7c limiter at 0x2a6c4/0x2a178, +0x3060 at 0x32abc). */
+        put32u(p, 0x0bd0u, top100);      /* initial demand output (0x15cb0) */
+        /* Additional anti-NaN clamps and G15C 26B123 ceiling limiters (all verified in 0x15c6c..0x15dc0). */
         put32u(p, 0x2200u, 0x3f800000u); /* 1.0f divisor at 0x27334 */
+        put32u(p, 0x2220u, top100);      /* demand floor (0x15cd0; updated live by set_effort) */
         put32u(p, 0x22b8u, 0x47800000u); /* 65536.0f */
+        put32u(p, 0x22c8u, top100);      /* Limiter B min clamp (0x25614) */
+        put32u(p, 0x22ccu, top100);      /* Limiter B max clamp (0x25628) */
+        put32u(p, 0x2310u, top100);      /* Limiter B output ceiling (0x15d14) */
+        put32u(p, 0x2c88u, top100);      /* Limiter D output ceiling (0x15d44) */
         put32u(p, 0x2e14u, 0x47800000u); /* 65536.0f */
+        put32u(p, 0x2e24u, top100);      /* Limiter C min clamp (0x2663c) */
+        put32u(p, 0x2e28u, top100);      /* Limiter C max clamp (0x26654) */
+        put32u(p, 0x2e6cu, top100);      /* Limiter C output ceiling (0x15cfc) */
         put32u(p, 0x2f7cu, 8u);
         put32u(p, 0x2f88u, 0x3f000000u); /* 0.5f */
         put32u(p, 0x2f8cu, 0x3f000000u); /* 0.5f */
@@ -1279,9 +1311,13 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
         put32u(p, 0x2f94u, 0x3f000000u); /* 0.5f */
         put32u(p, 0x2fa4u, 0x47800000u); /* 65536.0f clamp at 0x2a6c4/0x2a178 */
         put32u(p, 0x2fb4u, 100u);
-        put32u(p, 0x2fb8u, G15C_TOP_STATE * 100u);
-        put32u(p, 0x2fbcu, G15C_TOP_STATE * 100u);
+        put32u(p, 0x2fb8u, top100);
+        put32u(p, 0x2fbcu, top100);
+        put32u(p, 0x2ffcu, top100);      /* Limiter 2 demand output (0x15cb8) */
         put32u(p, 0x3060u, 0x47800000u); /* 65536.0f */
+        put32u(p, 0x3070u, top100);      /* Limiter E min clamp (0x32b58) */
+        put32u(p, 0x3074u, top100);      /* Limiter E max clamp (0x32b70) */
+        put32u(p, 0x30b8u, top100);      /* Limiter E output ceiling (0x15dc0) */
         /* G15C 26B123 shifted (+0x408) power-sampling & 29-sample averaging filter. */
         put32u(p, 0x2decu, 116u);        /* 29 * 4 */
         put32u(p, 0x2df8u, 0x3f772c23u); /* 28.0f / 29.0f */
@@ -1613,7 +1649,7 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
         status = alloc_fw_obj(b, s, 0x40u + i * 2u, 0x30u, AGXW_G15_PROT_FW, 0u, &s->ch_state[i]);
         if (status != 0)
             return fail(b, status, 0x40u + i * 2u);
-        status = alloc_fw_obj(b, s, 0x41u + i * 2u, 0x1800u, AGXW_G15_PROT_FW_CACHED, 0u, &s->ch_ring[i]);
+        status = alloc_fw_obj(b, s, 0x41u + i * 2u, 0x1800u, AGXW_G15_PROT_FW, 0u, &s->ch_ring[i]);
         if (status != 0)
             return fail(b, status, 0x41u + i * 2u);
     }
@@ -1873,6 +1909,9 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
 
     b->roles[0].acked = 1u;
     b->trace.role[0].initdata_acked = 1u;
+    b->perf_policy_applied =
+        (b->config.perf_policy != 0u) ? b->config.perf_policy : AGXW_G17_PERF_NATIVE;
+    b->current_effort = AGXW_G17_EFFORT_MAX;
     s->boot_ready = 1u;
     b->running = 1u;
     enter(b, AGXW_G17_STAGE_RUNNING);
@@ -1967,6 +2006,31 @@ int agxw_g15_boot_channel_idle(struct agxw_g17_boot *b, uint32_t channel)
     return ld32(st, STATE_READ) == prod && ld32(st, STATE_WRITE) == prod;
 }
 
+uint32_t agxw_g15_boot_channel_producer(const struct agxw_g17_boot *b, uint32_t channel)
+{
+    const struct agxw_g15_boot_state *s =
+        (b != NULL) ? (const struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (s == NULL || channel >= 3u)
+        return 0u;
+    return s->ch_producer[channel];
+}
+
+int agxw_g15_boot_channel_passed(const struct agxw_g17_boot *b, uint32_t channel, uint32_t start,
+                                 uint32_t record)
+{
+    const struct agxw_g15_boot_state *s =
+        (b != NULL) ? (const struct agxw_g15_boot_state *)b->g15 : NULL;
+    if (s == NULL || channel >= 3u)
+        return 0;
+    const uint8_t *st = (const uint8_t *)s->ch_state[channel].buf.cpu;
+    uint32_t rd = ld32(st, STATE_READ);
+    uint32_t tail = s->ch_producer[channel];
+    uint32_t dc = (rd + AGXW_G15_RING_SLOTS - start) % AGXW_G15_RING_SLOTS;
+    uint32_t dh = (record + AGXW_G15_RING_SLOTS - start) % AGXW_G15_RING_SLOTS;
+    uint32_t dt = (tail + AGXW_G15_RING_SLOTS - start) % AGXW_G15_RING_SLOTS;
+    return dh <= dc && dc <= dt;
+}
+
 int agxw_g15_boot_submit_channel(struct agxw_g17_boot *b, uint32_t channel, uint64_t qinfo_va,
                                  uint32_t kind, uint16_t head, uint8_t event)
 {
@@ -1981,7 +2045,20 @@ int agxw_g15_boot_submit_channel(struct agxw_g17_boot *b, uint32_t channel, uint
 
     uint8_t *rec = rg + (size_t)prod * SUBMIT_RECORD_SIZE;
     memset(rec, 0, SUBMIT_RECORD_SIZE);
-    put64u(rec, 0x00u, b->ops.counter != NULL ? b->ops.counter(b->ops.context) : 0u);
+    {
+        /* Firmware (0x399c8) expects 24 MHz AIC ticks; convert from host counter rate. */
+        uint64_t ts = 0u;
+        if (b->ops.counter != NULL)
+        {
+            uint64_t raw = b->ops.counter(b->ops.context);
+            if (b->ticks_per_us > 24u)
+                ts = (raw / (uint64_t)b->ticks_per_us) * 24u +
+                     ((raw % (uint64_t)b->ticks_per_us) * 24u) / (uint64_t)b->ticks_per_us;
+            else
+                ts = raw;
+        }
+        put64u(rec, 0x00u, ts);
+    }
     put64u(rec, 0x08u, qinfo_va);
     put32u(rec, 0x10u, kind);
     rec[0x14u] = (uint8_t)(head & 0xffu);
@@ -2175,7 +2252,9 @@ int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
         return AGXW_G17_BOOT_ERR_STATE;
     if (effort > AGXW_G17_EFFORT_MAX)
         effort = AGXW_G17_EFFORT_MAX;
-    /* Map 0..0x10000 -> S1 (100) .. S8 (800). */
+    /* Map 0..0x10000 -> S1 (100) .. S8 (800). Firmware arbiter 0x15c6c reads
+     * GLOBALS +0x8c/+0x90/+0x9c (ceiling) and POWER_PERFORMANCE +0x2220 (demand
+     * floor) directly from shared memory — no DevCtl IMPORT_GLOBALS needed. */
     uint32_t cap = 100u + (uint32_t)(((uint64_t)effort * 700u) / AGXW_G17_EFFORT_MAX);
     if (cap == s->pstate_cap)
     {
@@ -2183,14 +2262,18 @@ int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
         return 0;
     }
     uint8_t *g = (uint8_t *)s->init[AGXW_G15_ID_GLOBALS].buf.cpu;
+    uint8_t *pp = (uint8_t *)s->init[AGXW_G15_ID_POWER_PERFORMANCE].buf.cpu;
     st32(g, 0x08cu, cap);
     st32(g, 0x090u, cap);
     st32(g, 0x09cu, cap);
+    if (pp != NULL)
+        st32(pp, 0x2220u, cap);
     barrier(b);
     s->pstate_cap = cap;
     b->current_effort = effort;
-    const uint32_t op = DEVCTL_OP_IMPORT_GLOBALS;
-    return devctl_submit_batch(b, s, &op, 1u, 0);
+    b->perf.updates++;
+    b->perf.last_state = cap / 100u;
+    return 0;
 }
 
 int agxw_g15_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_snapshot *out)
@@ -2199,7 +2282,7 @@ int agxw_g15_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_
         (b != NULL) ? (const struct agxw_g15_boot_state *)b->g15 : NULL;
     const uint8_t *pp;
     uint32_t hw_act = 0u, hw_tgt = 0u, hw_cur = 0u, freq_f32 = 0u;
-    uint32_t ps, tgt_ps;
+    uint32_t ps = 0u, tgt_ps = 0u;
 
     if (b == NULL || s == NULL || out == NULL || !b->running || b->faulted)
         return AGXW_G17_BOOT_ERR_STATE;
@@ -2216,19 +2299,20 @@ int agxw_g15_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_
         freq_f32 = ld32(pp, 0x58u);
     }
 
-    if (s->has_stats_pstate != 0u && s->last_stats_pstate <= G15C_TOP_STATE)
-        ps = s->last_stats_pstate;
+    if (hw_cur > 0u && hw_cur <= G15C_TOP_STATE)
+        ps = hw_cur;
     else if (hw_act > 0u && hw_act <= G15C_TOP_STATE)
         ps = hw_act;
-    else if (hw_cur > 0u && hw_cur <= G15C_TOP_STATE)
-        ps = hw_cur;
-    else
-        ps = s->pstate_cap / 100u;
+    else if (s->has_stats_pstate != 0u && s->last_stats_pstate <= G15C_TOP_STATE)
+        ps = s->last_stats_pstate;
 
     if (ps > G15C_TOP_STATE)
         ps = G15C_TOP_STATE;
 
-    tgt_ps = (hw_tgt > 0u && hw_tgt <= G15C_TOP_STATE) ? hw_tgt : (s->pstate_cap / 100u);
+    if (hw_tgt > 0u && hw_tgt <= G15C_TOP_STATE)
+        tgt_ps = hw_tgt;
+    else
+        tgt_ps = s->pstate_cap / 100u;
     if (tgt_ps > G15C_TOP_STATE)
         tgt_ps = G15C_TOP_STATE;
 

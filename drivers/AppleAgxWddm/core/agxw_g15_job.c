@@ -42,12 +42,16 @@
 #define G15_QUEUE_CAP 256u
 #define G15_UNITS 2u
 
-/* PB configuration: 64 MiB shared heap = 512 blocks of 128 KiB (4 x 32 KiB pages). */
+/* PB configuration: 64 MiB heap = 512 blocks of 128 KiB (4 x 32 KiB pages),
+ * partitioned equally across the G15_UNITS render units (32 MiB = 256 blocks each)
+ * so depth-2 pipelined render passes never alias PB blocks concurrently. */
 #define G15_PB_PAGE_BYTES UINT64_C(0x8000)
 #define G15_PB_PAGES_PER_BLOCK 4u
 #define G15_PB_BLOCK_BYTES UINT64_C(0x20000)
 #define G15_PB_BLOCKS 512u
+#define G15_PB_BLOCKS_PER_UNIT (G15_PB_BLOCKS / G15_UNITS)
 #define G15_PB_HEAP_CHUNKS 16u /* 16 x 4 MiB = 64 MiB */
+#define G15_PB_CHUNKS_PER_UNIT (G15_PB_HEAP_CHUNKS / G15_UNITS)
 #define G15_PB_MAX_BLOCKS 2048u
 #define G15_PB_MAX_PAGES 8192u
 #define G15_PB_K 4096u
@@ -119,7 +123,6 @@
 #define CP_REGS_OFF 0x20u
 #define CP_SEQ_EMBED_OFF 0x900u
 #define CP_NOTIFIER_OFF 0xc00u
-#define CP_DESCRIPTOR_OFF 0xe00u
 #define CP_DESCRIPTOR_SIZE 0xa0u
 #define CP_GENERATION_OFF 0x88bu
 #define CP_COMPLETION_OFF 0x893u
@@ -212,6 +215,7 @@ struct g15_compute_unit {
     struct agxw_g17_job_object work_user;
     uint64_t aux_fw;
     struct g15_kobj work;
+    struct g15_kobj descriptor;
     struct g15_kobj its;
     struct g15_kobj counter;
     uint64_t submitted;
@@ -270,6 +274,26 @@ struct g15_geometry {
     uint64_t e, x_blocks, y_blocks, tilemap_bytes, tpc_bytes, layer_metadata, native_tiles;
 };
 
+struct g15_inflight_render {
+    uint32_t generation;
+    uint32_t unit;
+    uint32_t ta_stamp;
+    uint32_t fs_stamp;
+    uint32_t ta_start;
+    uint32_t ta_head;
+    uint32_t fs_start;
+    uint32_t fs_head;
+    uint32_t ta_ch_start;
+    uint32_t ta_ch_prod;
+    uint32_t fs_ch_start;
+    uint32_t fs_ch_prod;
+    uint64_t uma_target;
+    uint64_t tag;
+    uint64_t since;
+    uint32_t polls;
+    uint32_t pad;
+};
+
 struct agxw_g15_job_state {
     struct agxw_g17_job_memory self_mem;
 
@@ -285,7 +309,7 @@ struct agxw_g15_job_state {
     struct g15_queue q_fs;
     struct g15_queue q_cp;
 
-    /* Shared 64 MiB PB heap (16 x 4 MiB client objects) */
+    /* Shared 64 MiB PB heap (16 x 4 MiB client objects, partitioned 8 chunks per render unit) */
     struct agxw_g17_job_object pb_heap[G15_PB_HEAP_CHUNKS];
 
     /* Alternating compute and render units */
@@ -302,12 +326,11 @@ struct agxw_g15_job_state {
     uint8_t pad0[2];
     uint32_t draw_ordinal;
     uint32_t compute_ordinal;
-    uint32_t inflight_ta_stamp;
-    uint32_t inflight_fs_stamp;
+    uint32_t inflight_head;
+    uint32_t inflight_count;
+    struct g15_inflight_render inflight[G15_UNITS];
     uint32_t inflight_cp_stamp;
     uint64_t inflight_uma_target;
-    uint32_t inflight_ta_head;
-    uint32_t inflight_fs_head;
     uint32_t inflight_cp_head;
 
     /* Cached parsed commands */
@@ -382,6 +405,20 @@ static inline uint64_t div_round_up64(uint64_t n, uint64_t d) { return (n + d - 
 static inline uint64_t align64(uint64_t n, uint64_t a) { return (n + a - 1u) & ~(a - 1u); }
 static inline uint64_t compact_va(uint64_t gva) { return gva - G15_COMPACT_BASE; }
 static inline uint32_t stamp_of(uint32_t ordinal) { return ordinal * 0x100u; }
+
+static inline int stamp_reached(uint32_t obs, uint32_t own, uint32_t tail)
+{
+    return (uint32_t)(obs - own) <= (uint32_t)(tail - own);
+}
+
+static inline int ring_passed(uint32_t cur, uint32_t start, uint32_t head, uint32_t tail,
+                              uint32_t cap)
+{
+    uint32_t dc = (cur + cap - start) % cap;
+    uint32_t dh = (head + cap - start) % cap;
+    uint32_t dt = (tail + cap - start) % cap;
+    return dh <= dc && dc <= dt;
+}
 
 static uint32_t u32_log2(uint32_t v)
 {
@@ -842,7 +879,7 @@ static void init_queue_26b123(struct g15_queue *q, uint64_t sched_ctx_va, uint32
     put64(jl, 0x08u, q->job_list.va);
 }
 
-static void init_notifier_page(uint8_t *page, uint64_t threshold_va, int is_compute)
+static void init_notifier_page(uint8_t *page, uint64_t threshold_va, uint32_t ctx, int is_compute)
 {
     memset(page, 0, 0x1000u);
     for (uint32_t e = 0; e < 3u; e++)
@@ -851,7 +888,7 @@ static void init_notifier_page(uint8_t *page, uint64_t threshold_va, int is_comp
         uint64_t th = is_compute && e == 2u ? threshold_va : (threshold_va + (uint64_t)e * 8u);
         put64(page, off + 0x00u, th);
         put32(page, off + 0x10u, 0x50u);
-        put32(page, off + 0x24u, 1u);
+        put32(page, off + 0x24u, ctx);
         memset(page + off + 0xa8u, 0xff, 8u);
         put32(page, off + 0x114u, 1u);
     }
@@ -1348,10 +1385,6 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
         G15_USC_BASE,            /* 0x10071: USC_EXEC_BASE_CP */
     };
 
-    /* Preserve firmware-mutated UMA descriptor if this compute unit was already exposed. */
-    if (cu->exposed)
-        memcpy(gs->scratch_old_desc, cu->work.mem.cpu + CP_DESCRIPTOR_OFF, CP_DESCRIPTOR_SIZE);
-
     memset(w, 0, CP_WORK_SIZE);
     memset(q, 0, CP_SEQ_SIZE);
 
@@ -1377,7 +1410,7 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
     put64(w, 0x820u, ((uint64_t)(ordinal - 1u) << 32) | 1u);
     put64(w, 0x834u, cu->its.va);
     put64(w, 0x83cu, cu->its.va + 8u);
-    put64(w, 0x86au, work + CP_DESCRIPTOR_OFF);
+    put64(w, 0x86au, cu->descriptor.va);
     put8(w, 0x872u, 1u);
     put64(w, 0x873u, 0x1588000u);
     put64(w, 0x87bu, 0xef8000u);
@@ -1397,7 +1430,7 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
     put64(q, 0x44u, work + 0x76cu);
     put32(q, 0x50u, 1u);
     put32(q, 0x158u, 0u); /* attachment count */
-    put64(q, 0x160u, work + CP_DESCRIPTOR_OFF);
+    put64(q, 0x160u, cu->descriptor.va);
     put64(q, 0x178u, cu->aux.va);
     put64(q, 0x188u, cu->ctx_store.va);
     put64(q, 0x190u, cu->ctx_store.va + 0xf400u);
@@ -1430,7 +1463,7 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
         put32(q, f + 0x24u, 1u);
         put64(q, f + 0x2cu, gs->q_cp.fw_stamp.va);
         put32(q, f + 0x34u, target);
-        put64(q, f + 0x5cu, seq_va + 0x160u);
+        put64(q, f + 0x5cu, work + 0x86au);
         put32(q, f + 0x64u, (uint32_t)(0u - (uint32_t)f));
         put8(q, f + 0x68u, 0u);
         put64(q, f + 0x69u, work + CP_TARGET_OFF);
@@ -1438,27 +1471,6 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
         put32(q, 0x2d4u, 0x40000002u); /* END */
     }
     memcpy(w + CP_SEQ_EMBED_OFF, q, CP_SEQ_SIZE);
-
-    /* Embedded notifier + UMA descriptor */
-    put64(w, CP_NOTIFIER_OFF + 0x00u, work + 0xf00u);
-    put32(w, CP_NOTIFIER_OFF + 0x10u, 0x50u);
-    put32(w, CP_NOTIFIER_OFF + 0x24u, ctx);
-    memset(w + CP_NOTIFIER_OFF + 0xa8u, 0xff, 8u);
-    put32(w, CP_NOTIFIER_OFF + 0x114u, 1u);
-    if (cu->exposed)
-    {
-        memcpy(w + CP_DESCRIPTOR_OFF, gs->scratch_old_desc, CP_DESCRIPTOR_SIZE);
-        put64(w, CP_DESCRIPTOR_OFF + 0x00u, work);
-        put32(w, CP_DESCRIPTOR_OFF + 0x08u, 1u); /* UMA slot 1 */
-    }
-    else
-    {
-        encode_uma_manager(w + CP_DESCRIPTOR_OFF, work, 1u, cu->state.va, cu->list.va,
-                           cu->counter.va, 1u);
-    }
-    put32(w, 0xee0u, 0xffffffffu);
-    put32(w, 0xee4u, 0xffffffffu);
-    put64(w, 0xf00u, 1u);
 }
 
 /* ---- Pass/Compute per-use scratch scrubs (NEVER reset allocator/list/PB state) ----- */
@@ -1500,7 +1512,8 @@ static void scrub_compute_unit(struct g15_compute_unit *cu)
     memset(cu->its.mem.cpu, 0, 16u);
     memset(cu->aux.memory.cpu, 0, 0x4000u);
     memset(cu->ctx_store.memory.cpu, 0, 0x40000u);
-    memset(cu->preempt.memory.cpu, 0, 0x4000u);
+    /* Linux m3_compute.rs:202,258: preemption buffer requires 0xcc fill pattern. */
+    memset(cu->preempt.memory.cpu, 0xcc, 0x4000u);
 }
 
 /* ---- Context registration (zero-stamp barrier on TA queue, matching g16/engine.rs) - */
@@ -1832,7 +1845,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
     {
         if ((st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &queues[q]->qinfo)) != 0 ||
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &queues[q]->qstate)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &queues[q]->ring)) != 0 ||
+            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &queues[q]->ring)) != 0 ||
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &queues[q]->job_list)) !=
                 0 ||
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_SHARED, 0, &queues[q]->fw_stamp)) != 0)
@@ -1848,8 +1861,8 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         sc[0x26u] = 2u;
         sc[0x33u] = 0xffu;
     }
-    init_notifier_page(gs->render_notifier.mem.cpu, gs->render_threshold.va, 0);
-    init_notifier_page(gs->compute_notifier.mem.cpu, gs->compute_threshold.va, 1);
+    init_notifier_page(gs->render_notifier.mem.cpu, gs->render_threshold.va, vm->context, 0);
+    init_notifier_page(gs->compute_notifier.mem.cpu, gs->compute_threshold.va, vm->context, 1);
     put64(gs->render_threshold.mem.cpu, 0u, 2u);
     put64(gs->render_threshold.mem.cpu, 8u, 2u);
     put64(gs->compute_threshold.mem.cpu, 0u, 1u);
@@ -1893,10 +1906,16 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
         if ((st = map_obj_fw_alias(j, &cu->aux, 1u, AGXW_G15_PROT_SHARED, &cu->aux_fw)) != 0)
             return st;
         if ((st = alloc_work_obj(j, gs, VA_CP_WORK(k), &cu->work_user, &cu->work)) != 0 ||
+            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &cu->descriptor)) != 0 ||
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_SHARED, 0, &cu->its)) != 0 ||
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_SHARED, 0, &cu->counter)) != 0)
             return st;
+        memset(cu->preempt.memory.cpu, 0xcc, 0x4000u);
         init_uma_pool(cu->state.memory.cpu, cu->list.memory.cpu, cu->pool[0].va);
+        /* Distinct UMA slots (1 + k) and dedicated coherent descriptor per compute unit
+         * (matching Linux m3_compute.rs storage::POOL and ru->descriptor). */
+        encode_uma_manager(cu->descriptor.mem.cpu, cu->descriptor.va, 1u + k, cu->state.va,
+                           cu->list.va, cu->counter.va, 1u);
     }
 
     /* 4. Allocate & map 2 alternating render units (UMA + PB epoch + Pass slot). */
@@ -1934,7 +1953,8 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
             return st;
 
         init_uma_pool(ru->state.memory.cpu, ru->list.memory.cpu, ru->pool[0].va);
-        encode_uma_manager(ru->descriptor.mem.cpu, ru->descriptor.va, 33u, ru->state.va,
+        /* Distinct UMA slots (33 + k) so pipelined render units never collide. */
+        encode_uma_manager(ru->descriptor.mem.cpu, ru->descriptor.va, 33u + k, ru->state.va,
                            ru->list.va, ru->submitted_obj.va, 0u);
         init_pb_epoch(ru, k, gs->pb_heap[0].va);
 
@@ -1980,7 +2000,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->ta_seq)) != 0 ||
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->fs_seq)) != 0 ||
             (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->scene)) != 0 ||
-            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW_CACHED, 0, &ru->own_barrier)) != 0)
+            (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &ru->own_barrier)) != 0)
             return st;
     }
 
@@ -2035,8 +2055,15 @@ int agxw_g15_job_prepare_graphics(struct agxw_g17_job *job, const void *command,
     if (job == NULL || gs == NULL || !job->published || job->faulted || job->boot == NULL ||
         !job->boot->running || job->boot->faulted)
         return AGXW_G17_JOB_ERR_STATE;
-    if (job->inflight_generation != 0u)
+    if (gs->inflight_count > 0u)
+    {
+        if (!agxw_g15_job_can_pipeline(job, command, bytes))
+            return AGXW_G17_JOB_ERR_BUSY;
+    }
+    else if (job->inflight_generation != 0u)
+    {
         return AGXW_G17_JOB_ERR_BUSY;
+    }
     if (command == NULL)
         return gs->has_cached_render ? 0 : AGXW_G17_JOB_ERR_STATE;
     return validate_render_cmd(job, job->vm, command, bytes, NULL, &job->refusal);
@@ -2078,6 +2105,17 @@ int agxw_g15_job_check_compute(struct agxw_g17_job *job, const void *payload, si
     return agxw_g15_job_check_compute_vm(job, job->vm, payload, bytes);
 }
 
+static int render_unit_in_flight(const struct agxw_g15_job_state *gs, uint32_t unit)
+{
+    for (uint32_t i = 0; i < gs->inflight_count; i++)
+    {
+        uint32_t idx = (gs->inflight_head + i) % G15_UNITS;
+        if (gs->inflight[idx].unit == unit)
+            return 1;
+    }
+    return 0;
+}
+
 int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect)
 {
@@ -2086,16 +2124,29 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     struct agxw_g17_render_command cmd;
     struct g15_geometry geo;
     uint64_t ttbat_cur[2] = {0, 0};
+    int pipelined;
     int st;
 
     (void)expect;
     if (job == NULL || gs == NULL || !job->published || job->faulted || job->boot == NULL ||
         !job->boot->running || job->boot->faulted)
         return AGXW_G17_JOB_ERR_STATE;
-    if (job->inflight_generation != 0u)
+    if (gs->inflight_is_compute)
         return AGXW_G17_JOB_ERR_BUSY;
-    if (!agxw_g15_job_retirement_proven(job))
-        return AGXW_G17_JOB_ERR_BUSY;
+    pipelined = (gs->inflight_count > 0u);
+    if (pipelined)
+    {
+        if (job->generation == 0u || gs->inflight_count >= G15_UNITS ||
+            gs->render[gs->next_render_unit].pb_exposed == 0u)
+            return AGXW_G17_JOB_ERR_BUSY;
+    }
+    else
+    {
+        if (job->inflight_generation != 0u)
+            return AGXW_G17_JOB_ERR_BUSY;
+        if (!agxw_g15_job_retirement_proven(job))
+            return AGXW_G17_JOB_ERR_BUSY;
+    }
     if (agxw_g17_boot_read_context(job->boot, job->context, ttbat_cur) != 0 ||
         ttbat_cur[0] != job->vm_ttb[0] || ttbat_cur[1] != job->vm_ttb[1])
         return AGXW_G17_JOB_ERR_STATE;
@@ -2116,6 +2167,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     }
 
     uint32_t k = gs->next_render_unit;
+    if (render_unit_in_flight(gs, k))
+        return AGXW_G17_JOB_ERR_BUSY;
     struct g15_render_unit *ru = &gs->render[k];
     struct agxw_g15_boot_state *bs = (struct agxw_g15_boot_state *)job->boot->g15;
 
@@ -2151,8 +2204,12 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     memcpy(ru->fs_seq.mem.cpu, gs->scratch_fs_seq, FS_SEQ_SIZE);
     memcpy(ru->scene.mem.cpu, gs->scratch_scene, SCENE_SIZE);
 
-    uint32_t ta_head = gs->q_ta.head;
-    uint32_t fs_head = gs->q_fs.head;
+    uint32_t ta_start = gs->q_ta.head;
+    uint32_t fs_start = gs->q_fs.head;
+    uint32_t ta_head = ta_start;
+    uint32_t fs_head = fs_start;
+    uint32_t ta_ch_start = agxw_g15_boot_channel_producer(job->boot, AGXW_G15_CHANNEL_TA);
+    uint32_t fs_ch_start = agxw_g15_boot_channel_producer(job->boot, AGXW_G15_CHANNEL_FS);
     if (do_initbm)
     {
         encode_initbm(ru->pb_records.mem.cpu + 0x400u, job->context, k, ru->pb_records.va, target);
@@ -2174,8 +2231,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     put64_v(ru->submitted_obj.mem.cpu, 0u, next_uma);
     ru->uma_submitted = next_uma;
     ru->uma_exposed = 1u;
-    put32_v(gs->render_threshold.mem.cpu, 0u, next_draw);
-    put32_v(gs->render_threshold.mem.cpu, 8u, next_draw);
+    put64_v(gs->render_threshold.mem.cpu, 0u, (uint64_t)next_draw);
+    put64_v(gs->render_threshold.mem.cpu, 8u, (uint64_t)next_draw);
     mem_barrier(job->boot);
 
     put32_v(gs->q_ta.qstate.mem.cpu, QSTATE_WRITE, ta_head);
@@ -2202,6 +2259,27 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     }
     job->trace.doorbells++;
 
+    uint64_t now = now_counter(job->boot);
+    uint32_t slot_idx = (gs->inflight_head + gs->inflight_count) % G15_UNITS;
+    struct g15_inflight_render *slot = &gs->inflight[slot_idx];
+    slot->generation = next_draw;
+    slot->unit = k;
+    slot->ta_stamp = target;
+    slot->fs_stamp = target;
+    slot->ta_start = ta_start;
+    slot->ta_head = ta_head;
+    slot->fs_start = fs_start;
+    slot->fs_head = fs_head;
+    slot->ta_ch_start = ta_ch_start;
+    slot->ta_ch_prod = agxw_g15_boot_channel_producer(job->boot, AGXW_G15_CHANNEL_TA);
+    slot->fs_ch_start = fs_ch_start;
+    slot->fs_ch_prod = agxw_g15_boot_channel_producer(job->boot, AGXW_G15_CHANNEL_FS);
+    slot->uma_target = next_uma;
+    slot->tag = tag;
+    slot->since = now;
+    slot->polls = 0u;
+    slot->pad = 0u;
+
     gs->draw_ordinal = next_draw;
     ru->last_gen = next_draw;
     gs->q_ta.head = ta_head;
@@ -2209,29 +2287,28 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
     gs->q_ta.target_stamp = target;
     gs->q_fs.target_stamp = target;
     gs->inflight_is_compute = 0u;
-    gs->inflight_unit = (uint8_t)k;
-    gs->inflight_ta_stamp = target;
-    gs->inflight_fs_stamp = target;
-    gs->inflight_uma_target = next_uma;
-    gs->inflight_ta_head = ta_head;
-    gs->inflight_fs_head = fs_head;
-    gs->next_render_unit = (uint8_t)(1u - k);
+    gs->inflight_count++;
+    gs->next_render_unit = (uint8_t)((k + 1u) % G15_UNITS);
 
     job->needs_command = 0u;
     job->submitted_generation = next_draw;
-    job->inflight_generation = next_draw;
-    job->inflight_count = 1u;
+    job->inflight_count = gs->inflight_count;
     job->inflight_phase = (uint32_t)AGXW_G17_JOB_PHASE_DRAW;
-    job->inflight_polls = 0u;
-    job->inflight_tag = tag;
-    job->inflight_since = now_counter(job->boot);
+    if (!pipelined)
+    {
+        gs->inflight_unit = (uint8_t)k;
+        job->inflight_generation = next_draw;
+        job->inflight_polls = 0u;
+        job->inflight_tag = tag;
+        job->inflight_since = now;
+    }
     job->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_DRAW_POLL;
     {
         struct agxw_g17_job_generation *g =
             &job->generations[(next_draw - 1u) % AGXW_G17_JOB_GENERATIONS];
         memset(g, 0, sizeof(*g));
         g->generation = next_draw;
-        g->draw_counter = job->inflight_since;
+        g->draw_counter = now;
         if (next_draw > job->generation_count)
             job->generation_count =
                 next_draw < AGXW_G17_JOB_GENERATIONS ? next_draw : AGXW_G17_JOB_GENERATIONS;
@@ -2269,7 +2346,7 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
 
     if (cu->exposed)
     {
-        uint64_t comp = get64_unaligned_v(cu->work.mem.cpu, CP_DESCRIPTOR_OFF + UMA_COMPLETED_OFF);
+        uint64_t comp = get64_unaligned_v(cu->descriptor.mem.cpu, UMA_COMPLETED_OFF);
         if (comp != cu->submitted)
             return AGXW_G17_JOB_ERR_BUSY;
     }
@@ -2291,7 +2368,7 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
     put64_v(cu->counter.mem.cpu, 0u, next_uma);
     cu->submitted = next_uma;
     cu->exposed = 1u;
-    put32_v(gs->compute_threshold.mem.cpu, 0u, next_ord);
+    put64_v(gs->compute_threshold.mem.cpu, 0u, (uint64_t)next_ord);
     mem_barrier(job->boot);
 
     put32_v(gs->q_cp.qstate.mem.cpu, QSTATE_WRITE, cp_head);
@@ -2332,22 +2409,39 @@ int agxw_g15_job_submit_compute(struct agxw_g17_job *job, const void *payload, s
 
 static int render_receipt_complete(struct agxw_g17_job *job, struct agxw_g15_job_state *gs)
 {
-    struct g15_render_unit *ru = &gs->render[gs->inflight_unit];
+    if (gs->inflight_count == 0u)
+        return 0;
+    const struct g15_inflight_render *slot = &gs->inflight[gs->inflight_head];
+    struct g15_render_unit *ru = &gs->render[slot->unit];
     uint32_t ta_fw = get32_v(gs->q_ta.fw_stamp.mem.cpu, 0u);
     uint32_t ta_us = get32_v(gs->render_notifier.mem.cpu, NOTIFIER_TA_STAMP);
     uint32_t fs_fw = get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u);
     uint32_t fs_us = get32_v(gs->render_notifier.mem.cpu, NOTIFIER_FS_STAMP);
     uint32_t ta_rd = get32_v(gs->q_ta.qstate.mem.cpu, QSTATE_READ);
-    uint32_t ta_wr = get32_v(gs->q_ta.qstate.mem.cpu, QSTATE_WRITE);
     uint32_t fs_rd = get32_v(gs->q_fs.qstate.mem.cpu, QSTATE_READ);
-    uint32_t fs_wr = get32_v(gs->q_fs.qstate.mem.cpu, QSTATE_WRITE);
     uint64_t uma_comp = get64_unaligned_v(ru->descriptor.mem.cpu, UMA_COMPLETED_OFF);
 
-    return ta_fw == gs->inflight_ta_stamp && ta_us == gs->inflight_ta_stamp &&
-           fs_fw == gs->inflight_fs_stamp && fs_us == gs->inflight_fs_stamp &&
-           ta_rd == gs->inflight_ta_head && ta_wr == gs->inflight_ta_head &&
-           fs_rd == gs->inflight_fs_head && fs_wr == gs->inflight_fs_head &&
-           uma_comp == gs->inflight_uma_target &&
+    if (!stamp_reached(ta_fw, slot->ta_stamp, gs->q_ta.target_stamp) ||
+        !stamp_reached(ta_us, slot->ta_stamp, gs->q_ta.target_stamp) ||
+        !stamp_reached(fs_fw, slot->fs_stamp, gs->q_fs.target_stamp) ||
+        !stamp_reached(fs_us, slot->fs_stamp, gs->q_fs.target_stamp) ||
+        uma_comp != slot->uma_target)
+        return 0;
+
+    if (gs->inflight_count > 1u)
+    {
+        return ring_passed(ta_rd, slot->ta_start, slot->ta_head, gs->q_ta.head, G15_QUEUE_CAP) &&
+               ring_passed(fs_rd, slot->fs_start, slot->fs_head, gs->q_fs.head, G15_QUEUE_CAP) &&
+               agxw_g15_boot_channel_passed(job->boot, AGXW_G15_CHANNEL_TA, slot->ta_ch_start,
+                                            slot->ta_ch_prod) &&
+               agxw_g15_boot_channel_passed(job->boot, AGXW_G15_CHANNEL_FS, slot->fs_ch_start,
+                                            slot->fs_ch_prod);
+    }
+
+    uint32_t ta_wr = get32_v(gs->q_ta.qstate.mem.cpu, QSTATE_WRITE);
+    uint32_t fs_wr = get32_v(gs->q_fs.qstate.mem.cpu, QSTATE_WRITE);
+    return ta_rd == slot->ta_head && ta_wr == slot->ta_head &&
+           fs_rd == slot->fs_head && fs_wr == slot->fs_head &&
            agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_TA) &&
            agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_FS);
 }
@@ -2359,7 +2453,7 @@ static int compute_receipt_complete(struct agxw_g17_job *job, struct agxw_g15_jo
     uint32_t cp_us = get32_v(gs->compute_notifier.mem.cpu, NOTIFIER_CP_STAMP);
     uint32_t cp_rd = get32_v(gs->q_cp.qstate.mem.cpu, QSTATE_READ);
     uint32_t cp_wr = get32_v(gs->q_cp.qstate.mem.cpu, QSTATE_WRITE);
-    uint64_t uma_comp = get64_unaligned_v(cu->work.mem.cpu, CP_DESCRIPTOR_OFF + UMA_COMPLETED_OFF);
+    uint64_t uma_comp = get64_unaligned_v(cu->descriptor.mem.cpu, UMA_COMPLETED_OFF);
 
     return cp_fw == gs->inflight_cp_stamp && cp_us == gs->inflight_cp_stamp &&
            cp_rd == gs->inflight_cp_head && cp_wr == gs->inflight_cp_head &&
@@ -2400,6 +2494,7 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
             uint64_t t = job->inflight_tag;
             job->compute_generation = job->inflight_generation;
             job->compute_retired++;
+            gs->inflight_is_compute = 0u;
             job->inflight_generation = 0u;
             job->inflight_count = 0u;
             job->inflight_phase = (uint32_t)AGXW_G17_JOB_PHASE_NONE;
@@ -2419,48 +2514,68 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
         return AGXW_G17_JOB_SERVICE_PENDING;
     }
 
-    job->inflight_polls++;
+    if (gs->inflight_count == 0u)
+        return AGXW_G17_JOB_SERVICE_IDLE;
+    struct g15_inflight_render *head_slot = &gs->inflight[gs->inflight_head];
+    head_slot->polls++;
+    job->inflight_polls = head_slot->polls;
     job->trace.draw_polls++;
     if (render_receipt_complete(job, gs))
     {
-        uint64_t t = job->inflight_tag;
-        uint32_t gen = job->inflight_generation;
+        struct g15_inflight_render done = *head_slot;
         struct agxw_g17_job_generation *g =
-            &job->generations[(gen - 1u) % AGXW_G17_JOB_GENERATIONS];
+            &job->generations[(done.generation - 1u) % AGXW_G17_JOB_GENERATIONS];
         g->status = AGXW_G17_JOB_OK;
-        g->polls = job->inflight_polls;
+        g->polls = done.polls;
         g->done_counter = now_counter(job->boot);
-        job->generation = gen;
-        job->inflight_generation = 0u;
-        job->inflight_count = 0u;
-        job->inflight_phase = (uint32_t)AGXW_G17_JOB_PHASE_NONE;
-        job->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_DONE;
+        job->generation = done.generation;
+
+        gs->inflight_head = (gs->inflight_head + 1u) % G15_UNITS;
+        gs->inflight_count--;
+        job->inflight_count = gs->inflight_count;
+        if (gs->inflight_count > 0u)
+        {
+            const struct g15_inflight_render *next = &gs->inflight[gs->inflight_head];
+            gs->inflight_unit = (uint8_t)next->unit;
+            job->inflight_generation = next->generation;
+            job->inflight_tag = next->tag;
+            job->inflight_since = next->since;
+            job->inflight_polls = next->polls;
+            job->inflight_phase = (uint32_t)AGXW_G17_JOB_PHASE_DRAW;
+            job->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_DRAW_POLL;
+        }
+        else
+        {
+            job->inflight_generation = 0u;
+            job->inflight_phase = (uint32_t)AGXW_G17_JOB_PHASE_NONE;
+            job->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_DONE;
+        }
         if (tag != NULL)
-            *tag = t;
+            *tag = done.tag;
         return AGXW_G17_JOB_SERVICE_RETIRED;
     }
 
     uint64_t budget =
-        (job->inflight_generation == 1u) ? FIRST_RENDER_TIMEOUT_US : NEXT_RENDER_TIMEOUT_US;
-    if (deadline_expired(job->boot, job->inflight_since, budget, job->inflight_polls, 2000000u))
+        (head_slot->generation == 1u) ? FIRST_RENDER_TIMEOUT_US : NEXT_RENDER_TIMEOUT_US;
+    if (deadline_expired(job->boot, head_slot->since, budget, head_slot->polls, 2000000u))
     {
         struct agxw_g15_boot_state *bs = (struct agxw_g15_boot_state *)job->boot->g15;
-        struct g15_render_unit *ru = &gs->render[gs->inflight_unit];
+        struct g15_render_unit *ru = &gs->render[head_slot->unit];
         if (bs != NULL)
         {
             uint64_t ta_rd = get32_v(gs->q_ta.qstate.mem.cpu, QSTATE_READ) & 0xffu;
             uint64_t ta_wr = get32_v(gs->q_ta.qstate.mem.cpu, QSTATE_WRITE) & 0xffu;
-            uint64_t ta_hd = gs->inflight_ta_head & 0xffu;
+            uint64_t ta_hd = head_slot->ta_head & 0xffu;
             uint64_t fs_rd = get32_v(gs->q_fs.qstate.mem.cpu, QSTATE_READ) & 0xffu;
             uint64_t fs_wr = get32_v(gs->q_fs.qstate.mem.cpu, QSTATE_WRITE) & 0xffu;
-            uint64_t fs_hd = gs->inflight_fs_head & 0xffu;
+            uint64_t fs_hd = head_slot->fs_head & 0xffu;
             uint64_t flags_hi =
                 ((uint64_t)(agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_TA) ? 1u : 0u) << 48) |
                 ((uint64_t)(agxw_g15_boot_channel_idle(job->boot, AGXW_G15_CHANNEL_FS) ? 1u : 0u) << 49) |
                 ((uint64_t)(bs->halted ? 1u : 0u) << 50) |
-                ((uint64_t)(gs->inflight_unit & 1u) << 51) |
-                ((uint64_t)(get32_v(gs->render_notifier.mem.cpu, NOTIFIER_TA_STAMP) == gs->inflight_ta_stamp ? 1u : 0u) << 52) |
-                ((uint64_t)(get32_v(gs->render_notifier.mem.cpu, NOTIFIER_FS_STAMP) == gs->inflight_fs_stamp ? 1u : 0u) << 53);
+                ((uint64_t)(head_slot->unit & 1u) << 51) |
+                ((uint64_t)(stamp_reached(get32_v(gs->render_notifier.mem.cpu, NOTIFIER_TA_STAMP), head_slot->ta_stamp, gs->q_ta.target_stamp) ? 1u : 0u) << 52) |
+                ((uint64_t)(stamp_reached(get32_v(gs->render_notifier.mem.cpu, NOTIFIER_FS_STAMP), head_slot->fs_stamp, gs->q_fs.target_stamp) ? 1u : 0u) << 53);
             bs->diag_words[0] = ta_rd | (ta_wr << 8) | (ta_hd << 16) | (fs_rd << 24) |
                                 (fs_wr << 32) | (fs_hd << 40) | flags_hi;
             bs->diag_words[1] = ((uint64_t)(gs->last_render.width & 0xffffu)) |
@@ -2474,7 +2589,7 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag)
             bs->diag_words[4] = sc != NULL ? get64_unaligned_v(sc, 0x620u) : 0u; /* frag_start */
             bs->diag_words[5] = sc != NULL ? get64_unaligned_v(sc, 0x628u) : 0u; /* frag_end */
             bs->diag_words[6] = get64_unaligned_v(ru->descriptor.mem.cpu, UMA_COMPLETED_OFF);
-            bs->diag_words[7] = (gs->inflight_uma_target & 0xffffffffu) |
+            bs->diag_words[7] = (head_slot->uma_target & 0xffffffffu) |
                                 ((uint64_t)get32_v(gs->render_notifier.mem.cpu, NOTIFIER_FS_STAMP) << 32);
         }
         uint64_t detail = ((uint64_t)get32_v(gs->q_ta.fw_stamp.mem.cpu, 0u) << 32) |
@@ -2522,7 +2637,7 @@ int agxw_g15_job_retirement_proven(struct agxw_g17_job *job)
                 gs->render[k].uma_submitted)
             return 0;
         if (gs->compute[k].exposed &&
-            get64_unaligned_v(gs->compute[k].work.mem.cpu, CP_DESCRIPTOR_OFF + UMA_COMPLETED_OFF) !=
+            get64_unaligned_v(gs->compute[k].descriptor.mem.cpu, UMA_COMPLETED_OFF) !=
                 gs->compute[k].submitted)
             return 0;
     }
@@ -2533,13 +2648,42 @@ int agxw_g15_job_retirement_proven(struct agxw_g17_job *job)
 
 int agxw_g15_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation)
 {
-    if (job == NULL || generation == 0u || generation > job->generation)
+    struct agxw_g15_job_state *gs =
+        (job != NULL) ? (struct agxw_g15_job_state *)job->g15 : NULL;
+    if (job == NULL || gs == NULL || !job->published || job->faulted || job->boot == NULL ||
+        !job->boot->running || job->boot->faulted || generation == 0u ||
+        generation > job->generation)
         return 0;
-    return agxw_g15_job_retirement_proven(job);
+    if (gs->inflight_count == 0u && !gs->inflight_is_compute)
+        return agxw_g15_job_retirement_proven(job);
+    for (uint32_t i = 0; i < gs->inflight_count; i++)
+    {
+        uint32_t idx = (gs->inflight_head + i) % G15_UNITS;
+        if (gs->inflight[idx].generation == generation)
+            return 0;
+    }
+    uint32_t want = stamp_of(generation);
+    uint32_t fs_fw = get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u);
+    uint32_t fs_us = get32_v(gs->render_notifier.mem.cpu, NOTIFIER_FS_STAMP);
+    if (!stamp_reached(fs_fw, want, gs->q_fs.target_stamp) ||
+        !stamp_reached(fs_us, want, gs->q_fs.target_stamp))
+        return 0;
+    for (uint32_t k = 0; k < G15_UNITS; k++)
+    {
+        if (gs->render[k].last_gen == generation && gs->render[k].uma_exposed &&
+            get64_unaligned_v(gs->render[k].descriptor.mem.cpu, UMA_COMPLETED_OFF) !=
+                gs->render[k].uma_submitted)
+            return 0;
+    }
+    return 1;
 }
 
 int agxw_g15_job_can_pipeline(const struct agxw_g17_job *job, const void *command, size_t bytes)
 {
+    /* Match Linux m3_params.rs default depth=1 on T6030/T6031: G15C dual-PB
+     * overlap without a single shared PB + pipe_free() gate can crash ASC
+     * firmware under concurrent TA/FS submission, while depth-1 at P8 (1380 MHz)
+     * already retires draws in ~0.4-0.7 ms (well inside the 8.33 ms 120 Hz budget). */
     (void)job;
     (void)command;
     (void)bytes;
@@ -2558,8 +2702,13 @@ int agxw_g15_job_needs_settle(const struct agxw_g17_job *job)
         return get32_v(gs->q_cp.fw_stamp.mem.cpu, 0u) == gs->inflight_cp_stamp ||
                get32_v(gs->compute_notifier.mem.cpu, NOTIFIER_CP_STAMP) == gs->inflight_cp_stamp;
     }
-    return get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u) == gs->inflight_fs_stamp ||
-           get32_v(gs->render_notifier.mem.cpu, NOTIFIER_FS_STAMP) == gs->inflight_fs_stamp;
+    if (gs->inflight_count == 0u)
+        return 0;
+    const struct g15_inflight_render *slot = &gs->inflight[gs->inflight_head];
+    return stamp_reached(get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u), slot->fs_stamp,
+                         gs->q_fs.target_stamp) ||
+           stamp_reached(get32_v(gs->render_notifier.mem.cpu, NOTIFIER_FS_STAMP), slot->fs_stamp,
+                         gs->q_fs.target_stamp);
 }
 
 int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
@@ -2737,7 +2886,10 @@ void agxw_g15_job_stall_progress(struct agxw_g17_job *job, int snapshot_trace,
     out->inner_head = gs->inflight_is_compute ? gs->q_cp.head : gs->q_fs.head;
     out->ta_stamp = get32_v(gs->q_ta.fw_stamp.mem.cpu, 0u);
     out->fragment_stamp = get32_v(gs->q_fs.fw_stamp.mem.cpu, 0u);
-    out->expected_stamp =
-        gs->inflight_is_compute ? gs->inflight_cp_stamp : gs->inflight_fs_stamp;
+    out->expected_stamp = gs->inflight_is_compute
+                              ? gs->inflight_cp_stamp
+                              : (gs->inflight_count > 0u
+                                     ? gs->inflight[gs->inflight_head].fs_stamp
+                                     : gs->q_fs.target_stamp);
     out->signalled = job->boot != NULL ? job->boot->signalled[0] : 0u;
 }

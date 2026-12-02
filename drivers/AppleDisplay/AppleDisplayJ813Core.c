@@ -50,6 +50,9 @@ const struct asi_dcp_board_config asi_dcp_board_j813 = {
     .panel_width_mm = 302u,
     .panel_height_mm = 196u,
     .panel_max_nits = 500u,
+    .panel_peak_nits = 500u,
+    .edr_ceiling_x1000 = 1000u,
+    .preferred_refresh_hz = 60u,
     .crashlog_iova = UINT64_C(0x100070c4000),
     .crashlog_size = 0x16000u,
 };
@@ -97,6 +100,9 @@ const struct asi_dcp_board_config asi_dcp_board_j516c = {
     .panel_width_mm = ASI_J516C_PANEL_WIDTH_MM,
     .panel_height_mm = ASI_J516C_PANEL_HEIGHT_MM,
     .panel_max_nits = ASI_J516C_PANEL_MAX_NITS,
+    .panel_peak_nits = ASI_J516C_PANEL_PEAK_NITS,
+    .edr_ceiling_x1000 = ASI_J516C_EDR_CEILING_X1000,
+    .preferred_refresh_hz = ASI_J516C_PREFERRED_REFRESH_HZ,
     .crashlog_iova = 0u,
     .crashlog_size = 0u,
 };

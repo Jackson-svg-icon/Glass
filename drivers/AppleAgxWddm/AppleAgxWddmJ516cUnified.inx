@@ -13,7 +13,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 12/02/2026,0.52.3.0
+DriverVer   = 12/02/2026,0.52.11.0
 CatalogFile = AppleAgxWddmJ516cUnified.cat
 PnpLockdown = 1
 
@@ -76,7 +76,7 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 ProviderString                        = "Aurora Silicon"
 StdMfg                                = "Aurora Silicon"
 DiskName                              = "Aurora Silicon AGX WDDM J516c Unified Disk"
-AppleAgxWddmJ516cUnified.DeviceDesc   = "Apple M3 Max display and GPU (J516c unified native D3D11, 0.52.3.0)"
+AppleAgxWddmJ516cUnified.DeviceDesc   = "Apple M3 Max display and GPU (J516c unified native D3D11, 0.52.11.0)"
 AppleAgxWddmJ516cUnified.SVCDESC      = "Apple AGX WDDM Miniport (J516c unified display+GPU)"
 REG_DWORD                             = 0x00010001
 REG_MULTI_SZ                          = 0x00010000

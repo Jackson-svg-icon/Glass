@@ -45,6 +45,7 @@
 #include "AppleDisplayModeCore.h"
 
 #define ASI_DISP_EDID_SIZE 128u
+#define ASI_DISP_EDID_HDR_SIZE 256u
 
 /* Identity constants (SimpleFbDxe.c:203-206). "APP" packs to 0x0610
  * big-endian (5-bit letters: A=1,P=16,P=16). */
@@ -76,6 +77,14 @@ int asi_disp_edid_build(uint32_t width, uint32_t height, uint32_t width_mm,
 /* The canonical J414s compatibility EDID: build(3024, 1964, 302, 196, 60).
  * The native 120 Hz timing is advertised separately through VidPN/DCP. */
 int asi_disp_edid_build_j414s(uint8_t out[ASI_DISP_EDID_SIZE]);
+
+/* Build a 256-byte EDID 1.4 + CTA-861 Rev 3 extension block advertising
+ * 10 bpc Display P3 primaries, BT.2020 colorimetry, and ST 2084 (PQ) HDR
+ * static metadata for Liquid Retina XDR mini-LED panels (J516c). */
+int asi_disp_edid_build_hdr_p3(uint32_t width, uint32_t height,
+                               uint32_t width_mm, uint32_t height_mm,
+                               uint32_t peak_nits, uint32_t max_fall_nits,
+                               uint8_t out[ASI_DISP_EDID_HDR_SIZE]);
 
 /* ---- Validation / parsing (for host tests and the KMD self-check) ---- */
 

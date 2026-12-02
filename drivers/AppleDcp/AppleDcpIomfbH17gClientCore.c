@@ -684,10 +684,20 @@ static void d129_prop_end(struct asi_dcp_h17g_client *c, struct reply *r,
         return;
     }
     ok = c->prop_open && c->prop_length >= 4 && get32(c->prop) == 0xd3u;
-    if (ok && key_is(in, "TimingElements"))
+    if (ok && key_is(in, "TimingElements")) {
         c->timing_elements_length = c->prop_length;
-    else if (ok && key_is(in, "DisplayAttributes"))
+        if (c->proto_v27_2) {
+            struct asi_dcp_iomfb_timing_catalog parsed;
+            if (asi_dcp_iomfb_parse_timing_elements_for_size(
+                    c->prop, c->prop_length, c->timing_match_width,
+                    c->timing_match_height, &parsed) == ASI_DCP_IOMFB_OK) {
+                c->timings = parsed;
+                c->timings_parsed = 1u;
+            }
+        }
+    } else if (ok && key_is(in, "DisplayAttributes")) {
         c->display_attributes_length = c->prop_length;
+    }
     if (!ok)
         c->prop_rejects++;
     prop_close(c);
@@ -1271,5 +1281,81 @@ int asi_dcp_h17g_client_start(struct asi_dcp_h17g_client *c)
 #undef STEP
     c->is_main_display = out[0] == 1;
     c->start_complete = 1;
+    return ASI_DCP_H17G_CLIENT_OK;
+}
+
+int asi_dcp_v27_set_refresh_mode(struct asi_dcp_h17g_client *client,
+                                 uint32_t target_hz, uint32_t min_vrr_16_16)
+{
+    const struct asi_dcp_iomfb_timing_mode *mode;
+    uint8_t param_in[0x28];
+    uint8_t mode_in[8];
+    uint8_t out[4];
+    int rc;
+
+    if (client == NULL || !client->initialized || !client->start_complete)
+        return ASI_DCP_H17G_CLIENT_ERR_ARGUMENT;
+    /* Strict multi-mode v27.2 guard: never send set_digital_out_mode on
+     * single-mode panels (e.g. J813) which reject it with 0x8000000b. */
+    if (!client->proto_v27_2 || !client->timings_parsed ||
+        client->timings.modes_seen <= 1u) {
+        client->mode_switch_status = ASI_DCP_H17G_CLIENT_ERR_STATE;
+        return ASI_DCP_H17G_CLIENT_ERR_STATE;
+    }
+    if (target_hz == 120u)
+        mode = &client->timings.hz120;
+    else if (target_hz == 60u)
+        mode = &client->timings.hz60;
+    else
+        return ASI_DCP_H17G_CLIENT_ERR_ARGUMENT;
+    if (!mode->valid) {
+        client->mode_switch_status = ASI_DCP_H17G_CLIENT_ERR_STATE;
+        return ASI_DCP_H17G_CLIENT_ERR_STATE;
+    }
+
+    /* 1. A500 set_parameter_dcp: adaptive sync param 15 (v27.2), count 3,
+     * value[0] = min_vrr_16_16 (0 for fixed 120 Hz / 60 Hz). */
+    memset(param_in, 0, sizeof(param_in));
+    put32(param_in + 0x00u, 15u);
+    put32(param_in + 0x04u, min_vrr_16_16);
+    put32(param_in + 0x24u, 3u);
+    memset(out, 0xff, sizeof(out));
+    rc = client->ops.call(client->opaque, "A500", param_in,
+                          (uint32_t)sizeof(param_in), (uint32_t)sizeof(out),
+                          out);
+    if (rc != 0) {
+        client->mode_switch_status = ASI_DCP_H17G_CLIENT_ERR_CALL;
+        client->mode_switch_ret = (uint32_t)rc;
+        return ASI_DCP_H17G_CLIENT_ERR_CALL;
+    }
+    if (get32(out) != 0u) {
+        client->mode_switch_status = ASI_DCP_H17G_CLIENT_ERR_REPLY;
+        client->mode_switch_ret = get32(out);
+        return ASI_DCP_H17G_CLIENT_ERR_REPLY;
+    }
+
+    /* 2. A463 set_digital_out_mode: { color_mode_id, timing_mode_id }. */
+    put32(mode_in + 0u, mode->color_mode_id);
+    put32(mode_in + 4u, mode->timing_mode_id);
+    memset(out, 0xff, sizeof(out));
+    rc = client->ops.call(client->opaque, "A463", mode_in,
+                          (uint32_t)sizeof(mode_in), (uint32_t)sizeof(out),
+                          out);
+    if (rc != 0) {
+        client->mode_switch_status = ASI_DCP_H17G_CLIENT_ERR_CALL;
+        client->mode_switch_ret = (uint32_t)rc;
+        return ASI_DCP_H17G_CLIENT_ERR_CALL;
+    }
+    client->mode_switch_ret = get32(out);
+    if (client->mode_switch_ret != 0u) {
+        client->mode_switch_status = ASI_DCP_H17G_CLIENT_ERR_REPLY;
+        return ASI_DCP_H17G_CLIENT_ERR_REPLY;
+    }
+
+    client->mode_switch_status = ASI_DCP_H17G_CLIENT_OK;
+    client->active_refresh_hz = target_hz;
+    client->active_timing_fps_16_16 = mode->precise_sync_rate;
+    client->active_timing_mode_id = mode->timing_mode_id;
+    client->active_color_mode_id = mode->color_mode_id;
     return ASI_DCP_H17G_CLIENT_OK;
 }

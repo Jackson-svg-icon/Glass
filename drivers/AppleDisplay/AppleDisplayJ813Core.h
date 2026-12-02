@@ -79,6 +79,9 @@ enum asi_j813_role {
 #define ASI_J516C_PANEL_WIDTH_MM 346u
 #define ASI_J516C_PANEL_HEIGHT_MM 223u
 #define ASI_J516C_PANEL_MAX_NITS 500u
+#define ASI_J516C_PANEL_PEAK_NITS 1600u       /* ADT LmaxProduct = 1600 nits (XDR mini-LED) */
+#define ASI_J516C_EDR_CEILING_X1000 16000u    /* ADT EDRPotentialHeadroom = 16.0x */
+#define ASI_J516C_PREFERRED_REFRESH_HZ 120u   /* ProMotion 120 Hz */
 
 #define ASI_J813_DISP_0_BASE UINT64_C(0x284000000)
 #define ASI_J813_DISP_0_LENGTH UINT64_C(0xb1c000)
@@ -182,6 +185,9 @@ struct asi_dcp_board_config {
     uint32_t panel_width_mm;
     uint32_t panel_height_mm;
     uint32_t panel_max_nits;
+    uint32_t panel_peak_nits;
+    uint32_t edr_ceiling_x1000;
+    uint32_t preferred_refresh_hz;
     uint64_t crashlog_iova;
     uint32_t crashlog_size;
 };

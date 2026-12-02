@@ -2112,7 +2112,7 @@ static void start_for_5d(const struct scenario *sc)
 }
 
 static const struct asi_j813_scanout boot_scanout = {
-    FB_IOVA, 0x3f70000, FB_W, FB_H, FB_STRIDE, ASI_J813_SCANOUT_L10R};
+    FB_IOVA, 0x3f70000, FB_W, FB_H, FB_STRIDE, ASI_J813_SCANOUT_L10R, 0, 0, 0};
 
 static void run_level_d(const char *dir)
 {

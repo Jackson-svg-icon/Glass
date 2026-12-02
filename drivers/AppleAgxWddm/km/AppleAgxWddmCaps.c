@@ -252,7 +252,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * publish that limitation with the CDD/DWM interop capability. */
     caps->PresentationCaps.AlignmentShift = 2;
     caps->PresentationCaps.MaxTextureWidthShift = 1;
-    caps->PresentationCaps.MaxTextureHeightShift = 0;
+    caps->PresentationCaps.MaxTextureHeightShift = 1;
     /* NoScreenToScreenBlt says "this driver cannot blt primary->primary".
      * That is true of the internal GDI path, but DXGI reads it as a statement
      * about the blt PRESENT path as a whole.  DXGI already declines flip-model
@@ -310,7 +310,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * DxgkDdiSetVidPnSourceAddress already programs DCP by MMIO the moment it
      * is called, which IS an immediate MMIO flip. */
     caps->FlipCaps.DdiPresentForIFlip = TRUE;
-    caps->FlipCaps.FlipImmediateMmIo = TRUE;
+    caps->FlipCaps.FlipImmediateMmIo = FALSE;
 
     /* One NTAS0024 FDO owns AGX render/compute and the DCP panel. It is not a
      * hybrid pair and must not trigger dList selection or cross-adapter DWM. */
@@ -4391,7 +4391,10 @@ static NTSTATUS AgxwQueryAdapterPerfData(
         if (AgxwG17SessionReadPerf(Adapter, &perf) && perf.gpu_power_mw > 0u) {
             /* DXGK_ADAPTER_PERFDATA.Power is in tenths of a Watt (0.1 W). */
             data->Power = (perf.gpu_power_mw + 50u) / 100u;
+        } else {
+            data->Power = AgxwG17RenderSmcPowerDeciW(Adapter);
         }
+        data->FanRPM = AgxwG17RenderSmcFanRpm(Adapter);
         tempDeciC = AgxwG17RenderGpuTempDeciC(Adapter);
         if (tempDeciC > 0) {
             /* DXGK_ADAPTER_PERFDATA.Temperature is in tenths of a degree C. */
@@ -4415,6 +4418,7 @@ static NTSTATUS AgxwQueryAdapterPerfDataCaps(
     caps = (struct agxw_adapter_perfdata_caps_wire *)Query->pOutputData;
     RtlZeroMemory(caps, Query->OutputDataSize);
     if (AgxwUsesG17Backend(Adapter)) {
+        caps->MaxFanRPM = AgxwG17RenderSmcMaxFanRpm(Adapter);
         caps->TemperatureMax = 1100u;     /* 110.0 C */
         caps->TemperatureWarning = 930u;  /* 93.0 C */
     }

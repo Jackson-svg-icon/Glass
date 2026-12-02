@@ -85,6 +85,13 @@ NTSTATUS AppleDisplayJ813OwnerStartEx(
     _In_ const struct asi_j813_probe_result *Probe);
 BOOLEAN AppleDisplayJ813OwnerActive(VOID);
 const struct asi_dcp_board_config *AppleDisplayJ813OwnerBoard(VOID);
+/* Live active refresh rate (60 inherited, or 120 on J516c ProMotion) and
+ * DCP 16.16 timing fps + HDR/XDR capability + per-surface color metadata. */
+uint32_t AppleDisplayJ813OwnerRefreshHz(VOID);
+uint32_t AppleDisplayJ813OwnerTimingFps16_16(VOID);
+BOOLEAN AppleDisplayJ813OwnerHdrCapable(VOID);
+NTSTATUS AppleDisplayJ813ScanoutSetColor(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    uint8_t Colorspace, uint8_t XferFunc, uint32_t EdrHeadroomX1000);
 /* Selected remains true after stop, so v3 handles never fall through to a
  * different backend. All functions below require PASSIVE_LEVEL. */
 BOOLEAN AppleDisplayJ813ScanoutSelected(VOID);

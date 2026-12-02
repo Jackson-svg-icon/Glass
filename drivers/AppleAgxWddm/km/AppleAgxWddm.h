@@ -823,7 +823,8 @@ enum agxw_display_mpo_kind {
 typedef struct _AGXW_DISPLAY_MPO_STATE {
     ULONG Kind;
     BOOLEAN Enabled;
-    UCHAR Reserved[3];
+    UCHAR ColorSpaceTag; /* 0=sRGB/P3, 1=PQ/BT2020, 2=Linear/BT709, 3=sRGB/BT2020 */
+    UCHAR Reserved[2];
     ULONG64 PresentId;
     DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES BaseAttributes;
 } AGXW_DISPLAY_MPO_STATE, *PAGXW_DISPLAY_MPO_STATE;
@@ -4327,6 +4328,7 @@ FORCEINLINE VOID AgxwKmdWaitDone(PAGXW_ADAPTER Adapter, const struct agxw_kmd_wa
 
 typedef struct _AGXW_PRIMARY_WRITE_SET AGXW_PRIMARY_WRITE_SET;
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter);
+VOID AgxwG17StopPrimaryPoolHelpers(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwPrimaryWritesAcquireLocked(PAGXW_ADAPTER Adapter, uint32_t VmId,
     const struct agxw_submit_private *Private, uint32_t Bytes,
     AGXW_PRIMARY_WRITE_SET **Set);
@@ -5197,6 +5199,9 @@ VOID AgxwG17SessionPmcCounters(PAGXW_ADAPTER Adapter, ULONG *Raised, LONG *Statu
 BOOLEAN AgxwG17SessionReadPerf(PAGXW_ADAPTER Adapter, struct agxw_g17_perf_snapshot *Out);
 BOOLEAN AgxwG17RenderVmBusyLocked(PAGXW_ADAPTER Adapter, uint32_t VmId);
 LONG AgxwG17RenderGpuTempDeciC(PAGXW_ADAPTER Adapter);
+ULONG AgxwG17RenderSmcFanRpm(PAGXW_ADAPTER Adapter);
+ULONG AgxwG17RenderSmcMaxFanRpm(PAGXW_ADAPTER Adapter);
+ULONG AgxwG17RenderSmcPowerDeciW(PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderStopThermal(PAGXW_ADAPTER Adapter);
 /* RemoveDevice, PASSIVE, no lock: stop for good and wait for the work item
  * to stop touching the adapter. FALSE if it did not within the bound. */

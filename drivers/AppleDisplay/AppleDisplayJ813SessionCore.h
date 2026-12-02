@@ -97,6 +97,9 @@ struct asi_j813_scanout {
     uint64_t length;
     uint32_t width, height, stride;
     uint32_t format; /* ASI_J813_SCANOUT_*; zero is iBoot's L10R scanout */
+    uint8_t colorspace; /* 0=P3-D65 default, 2=BT709, 9=BT2020, 12=P3-D65 */
+    uint8_t xfer_func;  /* 0=sRGB, 1=PQ (ST2084), 2=Linear */
+    uint32_t edr_headroom_x1000; /* 0 or 1000 = 1.0x SDR; up to 16000 = 16.0x XDR */
 };
 
 #define ASI_J813_SCANOUT_L10R 0u  /* iBoot's X2R10G10B10 scanout */
@@ -418,6 +421,7 @@ struct asi_j813_session {
     /* Rulings E, F: why and where the owner stopped; no DART command, swap
      * or mailbox service after it. */
     uint8_t dart_stopped;      /* ASI_J813_STOP_* */
+    uint32_t active_refresh_hz; /* 60 inherited, or 120 after v27.2 ProMotion switch */
     uint32_t stop_chunk;       /* range command (1-based), or burst
                                   batch << 8 | flush */
     uint32_t stop_stream, stop_command, stop_elapsed_us;

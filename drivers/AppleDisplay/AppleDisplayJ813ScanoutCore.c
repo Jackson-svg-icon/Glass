@@ -156,7 +156,8 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     bytes = (uint64_t)stride * height;
     if (!b->active || b->closed || b->closing || !healthy(b))
         return ASI_J813_SESSION_ERR_STATE;
-    if (format != APPLE_DISPLAY_FMT_BGRA8888 ||
+    if ((format != APPLE_DISPLAY_FMT_BGRA8888 &&
+         format != APPLE_DISPLAY_FMT_X2R10G10B10) ||
         width != b->inherited.width || height != b->inherited.height ||
         stride != b->inherited.stride || width == 0 || height == 0 ||
         bytes == 0 || count == 0 || count > NTASI_DART_HANDOFF_TABLE_ENTRIES ||
@@ -190,23 +191,31 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     f->fb = b->inherited;
     f->fb.iova = base;
     f->fb.length = (uint64_t)count * PAGE;
-    f->fb.format = ASI_J813_SCANOUT_BGRA8;
+    f->fb.format = format == APPLE_DISPLAY_FMT_X2R10G10B10
+                       ? ASI_J813_SCANOUT_L10R
+                       : ASI_J813_SCANOUT_BGRA8;
+    f->fb.colorspace = 0u;
+    f->fb.xfer_func = 0u;
+    f->fb.edr_headroom_x1000 = 0u;
     f->retired = 1; /* never submitted */
-    while (done < count) {
-        uint32_t n = count - done > 64u ? 64u : count - done;
-        sc->range_first = base + (uint64_t)done * PAGE;
-        sc->range_last = sc->range_first + (uint64_t)n * PAGE - 1u;
-        sc->range_pending = 1;
-        status = ntasi_dart_handoff_map_pages_at(dart, sc->range_first,
-                                                pages + done, n);
-        sc->range_pending = 0;
-        if (status == 0 || status == NTASI_DART_HANDOFF_ERR_INVALIDATE ||
-            dart->faulted) {
-            done += n;
-            f->mapped = (uint64_t)done * PAGE;
+    {
+        uint32_t max_chunk = b->session->board->require_range_inv ? 64u : count;
+        while (done < count) {
+            uint32_t n = count - done > max_chunk ? max_chunk : count - done;
+            sc->range_first = base + (uint64_t)done * PAGE;
+            sc->range_last = sc->range_first + (uint64_t)n * PAGE - 1u;
+            sc->range_pending = 1;
+            status = ntasi_dart_handoff_map_pages_at(dart, sc->range_first,
+                                                    pages + done, n);
+            sc->range_pending = 0;
+            if (status == 0 || status == NTASI_DART_HANDOFF_ERR_INVALIDATE ||
+                dart->faulted) {
+                done += n;
+                f->mapped = (uint64_t)done * PAGE;
+            }
+            if (status != 0)
+                break;
         }
-        if (status != 0)
-            break;
     }
     if (status != 0 && f->mapped == 0) {
         memset(f, 0, sizeof(*f));
@@ -218,6 +227,23 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     *token = f->token;
     *dva = base;
     return status == 0 ? 0 : ASI_J813_SESSION_ERR_BUSY;
+}
+int asi_j813_external_set_surface_color(struct asi_j813_external *b,
+    uint64_t token, uint8_t colorspace, uint8_t xfer_func,
+    uint32_t edr_headroom_x1000)
+{
+    struct asi_j813_external_surface *f;
+    if (b == NULL || token == 0)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->closed || !healthy(b))
+        return ASI_J813_SESSION_ERR_STATE;
+    f = find(b, token);
+    if (f == NULL || !f->ready)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    f->fb.colorspace = colorspace;
+    f->fb.xfer_func = xfer_func;
+    f->fb.edr_headroom_x1000 = edr_headroom_x1000;
+    return 0;
 }
 int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
     uint32_t nits, uint32_t *swap_id)

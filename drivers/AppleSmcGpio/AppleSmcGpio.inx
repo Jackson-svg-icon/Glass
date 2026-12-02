@@ -44,7 +44,12 @@ Provider = %ProviderName%
 ;          exposes neither key is refused with STATUS_NOT_SUPPORTED.  The
 ;          applied effective end threshold is echoed in out.Data (Size=4).
 ;          v2 callers (AppleSmcBattery) remain accepted unchanged.
-DriverVer = 08/14/2026,0.6.0.0
+; 0.7.0.0: support SMC system-mode fan unlock/relock (Ftst key, matching
+;          Linux macsmc-hwmon) so SET_FAN_TARGET/SET_FAN_AUTO work on M3 Max
+;          (F<n>Md == 3), plus an autonomous kernel thermal watchdog with a
+;          proportional dual-fan curve (65..92 C, auto release <= 58 C) and
+;          3-sample >= 110 C overheat shutdown protection.
+DriverVer = 12/02/2026,0.7.1.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

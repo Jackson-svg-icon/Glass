@@ -1286,6 +1286,8 @@ int asi_j813_session_start(struct asi_j813_session *session)
     /* A401 .. A412 under one absolute deadline (Linux start_done, 3 s). The
      * quiet-poll limit makes a callback storm progress, not a timeout. */
     enter(s, ASI_J813_STEP_CLIENT);
+    s->client.timing_match_width = s->board->panel_width;
+    s->client.timing_match_height = s->board->panel_height;
     s->dcpep.call_quiet_poll_limit = s->config.poll_limit;
     s->dcpep.call_deadline_us = now_us(s) + ASI_J813_SESSION_START_US;
     status = asi_dcp_h17g_client_start(&s->client);
@@ -1295,6 +1297,30 @@ int asi_j813_session_start(struct asi_j813_session *session)
                            : ASI_J813_SESSION_ERR_CLIENT,
              s->client.start_status != 0 ? s->client.start_status : status);
         return s->status;
+    }
+
+    /* Firmware 27.2 multi-mode ProMotion panel (e.g. J516c 3456x2234 @ 120 Hz):
+     * switch to 120 Hz when TimingElements advertised multiple modes and a
+     * valid 120 Hz entry. Strictly skipped on single-mode panels (J813) and
+     * fail-safe (keeps 60 Hz inherited mode if the mode switch is rejected). */
+    s->active_refresh_hz = 60u;
+    if (s->board->proto == ASI_DCP_PROTO_V27_2 &&
+        s->board->preferred_refresh_hz == 120u &&
+        s->client.timings_parsed &&
+        s->client.timings.modes_seen > 1u &&
+        s->client.timings.hz120.valid) {
+        s->dcpep.call_quiet_poll_limit = s->config.poll_limit;
+        s->dcpep.call_deadline_us = now_us(s) + UINT64_C(8500000);
+        if (asi_dcp_v27_set_refresh_mode(&s->client, 120u, 0u) ==
+                ASI_DCP_H17G_CLIENT_OK &&
+            !s->crashed) {
+            s->active_refresh_hz = 120u;
+        }
+        s->dcpep.call_deadline_us = 0;
+        if (s->crashed) {
+            fail(s, ASI_J813_SESSION_ERR_CRASHED, 0);
+            return s->status;
+        }
     }
 
     enter(s, ASI_J813_STEP_RUNNING);
@@ -1623,15 +1649,28 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
     plane->surface.stride = fb->stride;
     plane->surface.mapped_size = fb->length;
     plane->surface.iova = fb->iova;
-    plane->surface.colorspace = ASI_DCP_H17G_COLORSPACE_P3_D65;
+    plane->surface.colorspace =
+        fb->colorspace != 0u
+            ? (enum asi_dcp_h17g_colorspace)fb->colorspace
+            : ASI_DCP_H17G_COLORSPACE_P3_D65;
     plane->surface.format = fb->format == ASI_J813_SCANOUT_BGRA8
                                 ? ASI_DCP_H17G_FORMAT_BGRA8
                                 : ASI_DCP_H17G_FORMAT_L10R;
+    plane->surface.xfer_func = (enum asi_dcp_h17g_xfer_func)fb->xfer_func;
     plane->src = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
     plane->dst = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
     swap.brightness_update = true;
     swap.brightness_nits = nits;
     swap.brightness_max_nits = session->board->panel_max_nits;
+    if (fb->edr_headroom_x1000 > 1000u &&
+        session->board->panel_peak_nits > session->board->panel_max_nits) {
+        uint32_t hm = fb->edr_headroom_x1000;
+        if (session->board->edr_ceiling_x1000 > 1000u &&
+            hm > session->board->edr_ceiling_x1000)
+            hm = session->board->edr_ceiling_x1000;
+        swap.edr_headroom_x1000 = hm;
+        swap.edr_peak_nits = session->board->panel_peak_nits;
+    }
     return swap_run(session, result, &swap);
 }
 

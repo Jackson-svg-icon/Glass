@@ -1884,6 +1884,14 @@ typedef struct _AGXW_STANDARD_SNAPSHOT {
     PUCHAR OwnCpu[AGXW_G17_OWN_CHUNKS_PER_SLOT];
     uint64_t OwnPhysical[AGXW_G17_OWN_CHUNKS_PER_SLOT];
 } AGXW_STANDARD_SNAPSHOT;
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+#define AGXW_SNAP_HELPER_THREADS 7u
+typedef struct _AGXW_G17_PRIMARY_POOL AGXW_G17_PRIMARY_POOL;
+typedef struct _AGXW_SNAP_HELPER_CTX {
+    AGXW_G17_PRIMARY_POOL *Pool;
+    ULONG Index;
+} AGXW_SNAP_HELPER_CTX;
+#endif
 typedef struct _AGXW_G17_PRIMARY_POOL {
     RTL_BITMAP Used;
     ULONG Bits[AGXW_G17_PRIMARY_PAGES / 32u];
@@ -1913,6 +1921,22 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
     BOOLEAN SlotOwnReady;
     BOOLEAN SlotRecorded;
     struct agxw_j813_snapshot_slot_v1 SlotRecord;
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    /* Parallel snapshot copy helpers (7 helpers + caller = 8 threads on
+     * high-core-count Apple Silicon, e.g. M3 Max 16c @ 3456x2234 120 Hz). */
+    ULONG SnapHelperCount;
+    volatile LONG SnapStop;
+    volatile LONG SnapRemaining;
+    KEVENT SnapWakeEvents[AGXW_SNAP_HELPER_THREADS];
+    KEVENT SnapDoneEvent;
+    PKTHREAD SnapThreads[AGXW_SNAP_HELPER_THREADS];
+    AGXW_SNAP_HELPER_CTX SnapCtx[AGXW_SNAP_HELPER_THREADS];
+    const AGXW_STANDARD_SNAPSHOT *SnapTarget;
+    const UCHAR *SnapSrc;
+    SIZE_T SnapPieceFrom;
+    SIZE_T SnapSliceFrom[AGXW_SNAP_HELPER_THREADS];
+    SIZE_T SnapSliceTo[AGXW_SNAP_HELPER_THREADS];
+#endif
 } AGXW_G17_PRIMARY_POOL;
 
 /* U1a (0.20.3.0): slot page Page's CPU and physical address. A pool slot's are
@@ -1982,6 +2006,185 @@ static NTSTATUS AgxwG17OwnSlotChunksAllocate(AGXW_G17_PRIMARY_POOL *pool,
     return status;
 }
 
+static VOID AgxwStandardSnapshotCopyRange(
+    const AGXW_G17_PRIMARY_POOL *pool,
+    const AGXW_STANDARD_SNAPSHOT *snapshot,
+    const UCHAR *whole_bytes,
+    SIZE_T piece_from,
+    SIZE_T slice_from,
+    SIZE_T slice_to)
+{
+    for (SIZE_T at = slice_from; at < slice_to; ) {
+        SIZE_T page_idx = at / NTASI_AGX_BO_UAT_PAGE_SIZE;
+        SIZE_T page_off = at % NTASI_AGX_BO_UAT_PAGE_SIZE;
+        SIZE_T piece = snapshot->OwnChunks
+            ? (AGXW_G17_PRIMARY_CHUNK_PAGES -
+               (page_idx % AGXW_G17_PRIMARY_CHUNK_PAGES)) *
+                  NTASI_AGX_BO_UAT_PAGE_SIZE - page_off
+            : NTASI_AGX_BO_UAT_PAGE_SIZE - page_off;
+        if (piece > slice_to - at) piece = slice_to - at;
+        {
+            PUCHAR dst_ptr = (PUCHAR)AgxwStandardSlotCpu(pool, snapshot, page_idx) + page_off;
+            const UCHAR *src_ptr = whole_bytes + (at - piece_from);
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+            if ((((uintptr_t)dst_ptr | (uintptr_t)src_ptr) & 15u) == 0u && piece >= 128u) {
+                SIZE_T blocks = piece >> 7;
+                PUCHAR d = dst_ptr;
+                const UCHAR *s = src_ptr;
+                while (blocks-- != 0u) {
+                    uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+                    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+                    __asm__ __volatile__(
+                        "ldp %0, %1, [%16, #0]\n\t"
+                        "ldp %2, %3, [%16, #16]\n\t"
+                        "ldp %4, %5, [%16, #32]\n\t"
+                        "ldp %6, %7, [%16, #48]\n\t"
+                        "ldp %8, %9, [%16, #64]\n\t"
+                        "ldp %10, %11, [%16, #80]\n\t"
+                        "ldp %12, %13, [%16, #96]\n\t"
+                        "ldp %14, %15, [%16, #112]\n\t"
+                        "stp %0, %1, [%17, #0]\n\t"
+                        "stp %2, %3, [%17, #16]\n\t"
+                        "stp %4, %5, [%17, #32]\n\t"
+                        "stp %6, %7, [%17, #48]\n\t"
+                        "stp %8, %9, [%17, #64]\n\t"
+                        "stp %10, %11, [%17, #80]\n\t"
+                        "stp %12, %13, [%17, #96]\n\t"
+                        "stp %14, %15, [%17, #112]\n\t"
+                        : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+                          "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
+                          "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
+                          "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
+                        : "r"(s), "r"(d)
+                        : "memory");
+                    s += 128u;
+                    d += 128u;
+                }
+                if ((piece & 127u) != 0u)
+                    RtlCopyMemory(d, s, piece & 127u);
+            } else
+#endif
+                RtlCopyMemory(dst_ptr, src_ptr, piece);
+        }
+        at += piece;
+    }
+    _DataSynchronizationBarrier(); /* flush this core's WC store buffer to PoC */
+}
+
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+static VOID AgxwSnapCopyWorker(_In_ PVOID Context)
+{
+    AGXW_SNAP_HELPER_CTX *ctx = (AGXW_SNAP_HELPER_CTX *)Context;
+    AGXW_G17_PRIMARY_POOL *pool = ctx->Pool;
+    ULONG idx = ctx->Index;
+
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    for (;;) {
+        (VOID)KeWaitForSingleObject(&pool->SnapWakeEvents[idx], Executive,
+                                    KernelMode, FALSE, NULL);
+        if (InterlockedCompareExchange(&pool->SnapStop, 0, 0) != 0)
+            break;
+        if (pool->SnapSliceFrom[idx] < pool->SnapSliceTo[idx]) {
+            AgxwStandardSnapshotCopyRange(
+                pool, pool->SnapTarget, pool->SnapSrc,
+                pool->SnapPieceFrom, pool->SnapSliceFrom[idx],
+                pool->SnapSliceTo[idx]);
+        }
+        if (InterlockedDecrement(&pool->SnapRemaining) == 0)
+            (VOID)KeSetEvent(&pool->SnapDoneEvent, IO_NO_INCREMENT, FALSE);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID AgxwG17StartPrimaryPoolHelpers(AGXW_G17_PRIMARY_POOL *pool)
+{
+    ULONG cpus = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    ULONG created = 0u;
+
+    if (cpus < 8u)
+        return;
+    KeInitializeEvent(&pool->SnapDoneEvent, SynchronizationEvent, FALSE);
+    (VOID)InterlockedExchange(&pool->SnapStop, 0);
+    for (ULONG i = 0u; i < AGXW_SNAP_HELPER_THREADS; i++) {
+        OBJECT_ATTRIBUTES attrs;
+        HANDLE handle = NULL;
+        PKTHREAD thread = NULL;
+        NTSTATUS st;
+
+        KeInitializeEvent(&pool->SnapWakeEvents[i], SynchronizationEvent, FALSE);
+        pool->SnapCtx[i].Pool = pool;
+        pool->SnapCtx[i].Index = i;
+        InitializeObjectAttributes(&attrs, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        st = PsCreateSystemThread(&handle, THREAD_ALL_ACCESS, &attrs, NULL, NULL,
+                                  AgxwSnapCopyWorker, &pool->SnapCtx[i]);
+        if (!NT_SUCCESS(st))
+            break;
+        st = ObReferenceObjectByHandle(handle, THREAD_ALL_ACCESS, NULL, KernelMode,
+                                       (PVOID *)&thread, NULL);
+        (VOID)ZwClose(handle);
+        if (!NT_SUCCESS(st)) {
+            (VOID)InterlockedExchange(&pool->SnapStop, 1);
+            (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
+            break;
+        }
+        pool->SnapThreads[i] = thread;
+        created++;
+    }
+    if (created != AGXW_SNAP_HELPER_THREADS) {
+        (VOID)InterlockedExchange(&pool->SnapStop, 1);
+        for (ULONG i = 0u; i < created; i++)
+            (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
+        for (ULONG i = 0u; i < created; i++) {
+            (VOID)KeWaitForSingleObject(pool->SnapThreads[i], Executive,
+                                        KernelMode, FALSE, NULL);
+            ObDereferenceObject(pool->SnapThreads[i]);
+            pool->SnapThreads[i] = NULL;
+        }
+        pool->SnapHelperCount = 0u;
+        return;
+    }
+    pool->SnapHelperCount = AGXW_SNAP_HELPER_THREADS;
+}
+#endif
+
+VOID AgxwG17StopPrimaryPoolHelpers(PAGXW_ADAPTER Adapter)
+{
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    AGXW_G17_PRIMARY_POOL *pool;
+    PKTHREAD threads[AGXW_SNAP_HELPER_THREADS];
+    ULONG count = 0u;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    pool = (AGXW_G17_PRIMARY_POOL *)Adapter->G17PrimaryPool;
+    if (pool != NULL && pool->SnapHelperCount > 0u) {
+        count = pool->SnapHelperCount;
+        pool->SnapHelperCount = 0u;
+        (VOID)InterlockedExchange(&pool->SnapStop, 1);
+        for (ULONG i = 0u; i < count; i++) {
+            threads[i] = pool->SnapThreads[i];
+            pool->SnapThreads[i] = NULL;
+        }
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (count == 0u)
+        return;
+    for (ULONG i = 0u; i < count; i++)
+        (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
+    for (ULONG i = 0u; i < count; i++) {
+        if (threads[i] != NULL) {
+            (VOID)KeWaitForSingleObject(threads[i], Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(threads[i]);
+        }
+    }
+#else
+    AGXW_UNUSED(Adapter);
+#endif
+}
+
 NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
 {
     AGXW_G17_PRIMARY_POOL *pool;
@@ -2043,6 +2246,9 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
         record->status = (int32_t)STATUS_NOT_SUPPORTED; /* unknown: mode 0 */
     }
     RtlInitializeBitMap(&pool->Used, pool->Bits, AGXW_G17_PRIMARY_PAGES);
+#if defined(_M_ARM64) && defined(_KERNEL_MODE)
+    AgxwG17StartPrimaryPoolHelpers(pool);
+#endif
     KeMemoryBarrier();
     Adapter->G17PrimaryPool = pool;
     AgxwStandardSnapshotSlotRecordWrite(Adapter, record, FALSE);
@@ -14523,10 +14729,23 @@ static NTSTATUS AgxwStandardCddLocked(PAGXW_ADAPTER Adapter,
         Rects[0].right == (LONG)Destination->Width && Rects[0].bottom == (LONG)Destination->Height;
     if (!full) {
         uint32_t maps = 0;
+        BOOLEAN exceeded = FALSE;
         for (UINT i = 0; i < Count; i++)
             if (agxw_cdd_row_map_count_add((uint64_t)(Rects[i].bottom - Rects[i].top),
-                    (uint64_t)(Rects[i].right - Rects[i].left) * 4, Fill ? 1 : 2, &maps) != 0)
+                    (uint64_t)(Rects[i].right - Rects[i].left) * 4, Fill ? 1 : 2, &maps) != 0) {
+                exceeded = TRUE;
+                break;
+            }
+        /* For large partial dirty rects (e.g. > 64 rows during window drag),
+         * promote congruent BLTs to the batched whole-surface copy rather than
+         * dropping the update with STATUS_NOT_SUPPORTED; reject huge
+         * non-congruent row-map storms so DeviceLock is never held for seconds. */
+        if (exceeded) {
+            if (!Fill && dp == sp && dx == 0 && dy == 0)
+                full = TRUE;
+            else
                 return STATUS_NOT_SUPPORTED;
+        }
     }
     /* Ruling 2: never start a write on a revoked backing. */
     if (InterlockedCompareExchange(&Destination->BackingRevoked, 0, 0) != 0)
@@ -14618,59 +14837,39 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
         if (NT_SUCCESS(status)) {
             if (Allocation->Plan.cached) KeFlushIoBuffers(whole.Mdl, FALSE, TRUE);
             KeMemoryBarrier();
-            for (SIZE_T at = from; at < to; ) {
-                SIZE_T page_idx = at / NTASI_AGX_BO_UAT_PAGE_SIZE;
-                SIZE_T page_off = at % NTASI_AGX_BO_UAT_PAGE_SIZE;
-                SIZE_T piece = snapshot->OwnChunks
-                    ? (AGXW_G17_PRIMARY_CHUNK_PAGES -
-                       (page_idx % AGXW_G17_PRIMARY_CHUNK_PAGES)) *
-                          NTASI_AGX_BO_UAT_PAGE_SIZE - page_off
-                    : NTASI_AGX_BO_UAT_PAGE_SIZE - page_off;
-                if (piece > to - at) piece = to - at;
-                {
-                    PUCHAR dst_ptr = (PUCHAR)AgxwStandardSlotCpu(pool, snapshot, page_idx) + page_off;
-                    const UCHAR *src_ptr = whole.Bytes + (at - from);
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
-                    if ((((uintptr_t)dst_ptr | (uintptr_t)src_ptr) & 15u) == 0u && piece >= 128u) {
-                        SIZE_T blocks = piece >> 7;
-                        PUCHAR d = dst_ptr;
-                        const UCHAR *s = src_ptr;
-                        while (blocks-- != 0u) {
-                            uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
-                            uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
-                            __asm__ __volatile__(
-                                "ldp %0, %1, [%16, #0]\n\t"
-                                "ldp %2, %3, [%16, #16]\n\t"
-                                "ldp %4, %5, [%16, #32]\n\t"
-                                "ldp %6, %7, [%16, #48]\n\t"
-                                "ldp %8, %9, [%16, #64]\n\t"
-                                "ldp %10, %11, [%16, #80]\n\t"
-                                "ldp %12, %13, [%16, #96]\n\t"
-                                "ldp %14, %15, [%16, #112]\n\t"
-                                "stp %0, %1, [%17, #0]\n\t"
-                                "stp %2, %3, [%17, #16]\n\t"
-                                "stp %4, %5, [%17, #32]\n\t"
-                                "stp %6, %7, [%17, #48]\n\t"
-                                "stp %8, %9, [%17, #64]\n\t"
-                                "stp %10, %11, [%17, #80]\n\t"
-                                "stp %12, %13, [%17, #96]\n\t"
-                                "stp %14, %15, [%17, #112]\n\t"
-                                : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
-                                  "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
-                                  "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
-                                  "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
-                                : "r"(s), "r"(d)
-                                : "memory");
-                            s += 128u;
-                            d += 128u;
-                        }
-                        if ((piece & 127u) != 0u)
-                            RtlCopyMemory(d, s, piece & 127u);
-                    } else
-#endif
-                        RtlCopyMemory(dst_ptr, src_ptr, piece);
+            if (pool->SnapHelperCount > 0u && (to - from) >= (1u << 20)) {
+                ULONG n_helpers = pool->SnapHelperCount;
+                ULONG n_threads = n_helpers + 1u;
+                SIZE_T total_bytes = to - from;
+                SIZE_T slice_bytes =
+                    ((total_bytes / n_threads) + (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) &
+                    ~((SIZE_T)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u));
+                SIZE_T c_to = from + slice_bytes;
+                if (c_to > to) c_to = to;
+
+                pool->SnapTarget = snapshot;
+                pool->SnapSrc = whole.Bytes;
+                pool->SnapPieceFrom = from;
+                for (ULONG i = 0u; i < n_helpers; i++) {
+                    SIZE_T s_from = from + (SIZE_T)(i + 1u) * slice_bytes;
+                    SIZE_T s_to = (i + 1u == n_helpers) ? to : (s_from + slice_bytes);
+                    if (s_from > to) s_from = to;
+                    if (s_to > to) s_to = to;
+                    pool->SnapSliceFrom[i] = s_from;
+                    pool->SnapSliceTo[i] = s_to;
                 }
-                at += piece;
+                (VOID)InterlockedExchange(&pool->SnapRemaining, (LONG)n_helpers);
+                KeMemoryBarrier();
+                for (ULONG i = 0u; i < n_helpers; i++)
+                    (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
+                AgxwStandardSnapshotCopyRange(pool, snapshot, whole.Bytes, from, from, c_to);
+                (VOID)KeWaitForSingleObject(&pool->SnapDoneEvent, Executive,
+                                            KernelMode, FALSE, NULL);
+            } else
+#endif
+            {
+                AgxwStandardSnapshotCopyRange(pool, snapshot, whole.Bytes, from, from, to);
             }
             AgxwCddUnmapSpan(NULL, &whole);
             continue;
@@ -15710,9 +15909,9 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
         status = STATUS_SUCCESS;
     }
     /* Dirty-rectangle compatibility work remains legal only while its entire
-     * map count is small.  This preflight runs before the first write and
-     * prevents any non-congruent frame from recreating the fullscreen row/
-     * page storm through a less obvious rectangle shape. */
+     * map count is small. This preflight runs before the first write and
+     * prevents any non-congruent frame from recreating a fullscreen row/page
+     * map storm while holding DeviceLock (which causes 2 s TDRs). */
     if (!(primary_cpu && ColorFill)) {
         uint32_t row_mappings = 0u;
 

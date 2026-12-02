@@ -146,6 +146,9 @@ int agxw_g15_boot_map_lower(struct agxw_g17_boot *b, uint64_t va, uint64_t physi
 int agxw_g15_boot_submit_channel(struct agxw_g17_boot *b, uint32_t channel, uint64_t qinfo_va,
                                  uint32_t kind, uint16_t head, uint8_t event);
 int agxw_g15_boot_channel_idle(struct agxw_g17_boot *b, uint32_t channel);
+uint32_t agxw_g15_boot_channel_producer(const struct agxw_g17_boot *b, uint32_t channel);
+int agxw_g15_boot_channel_passed(const struct agxw_g17_boot *b, uint32_t channel, uint32_t start,
+                                 uint32_t record);
 int agxw_g15_boot_halted(struct agxw_g17_boot *b);
 
 /* Protection classes for agxw_g15_boot_map_fw() */

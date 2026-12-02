@@ -26,6 +26,10 @@
 #include "AppleAgxWddmFlipSwitch.h"
 #include "agxw_j813_snapshot_copy.h"
 #include "agxw_j813_refill_origin.h"
+#if APPLE_DISPLAY_J813_SESSION
+#include "AppleDisplayJ813SessionPlatform.h"
+#include "AppleDcpIomfbH17gCore.h"
+#endif
 
 #define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
 
@@ -3503,7 +3507,10 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
         Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
         surface->PhysicalPages, (uint32_t)reference_count,
         View->Width, View->Height, Adapter->DisplayScanoutCaps.stride,
-        APPLE_DISPLAY_FMT_BGRA8888, &surface->Handle, &surface->Dva);
+        (View->Format == D3DDDIFMT_A2R10G10B10)
+            ? APPLE_DISPLAY_FMT_X2R10G10B10
+            : APPLE_DISPLAY_FMT_BGRA8888,
+        &surface->Handle, &surface->Dva);
     AgxwDisplayMapScanoutResult(
         Adapter, status,
         NT_SUCCESS(status)
@@ -4773,6 +4780,38 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                             ? NULL
                             : surface,
                         TRUE);
+#if APPLE_DISPLAY_J813_SESSION
+                    if (AppleDisplayJ813OwnerHdrCapable() &&
+                        surface != NULL && surface->Handle != NULL &&
+                        (mpo_state.Kind == AGXW_DISPLAY_MPO_NONE ||
+                         mpo_state.Enabled)) {
+                        uint8_t dcpCs = ASI_DCP_H17G_COLORSPACE_P3_D65;
+                        uint8_t dcpXfer = ASI_DCP_H17G_XFER_SRGB;
+                        uint32_t edrHm = 1000u;
+                        ULONG curNits = AppleDisplayJ813OwnerGetBrightness();
+                        uint32_t sdrNits = curNits >= 50u ? (uint32_t)curNits : 250u;
+                        if (mpo_state.Kind == AGXW_DISPLAY_MPO3) {
+                            if (mpo_state.ColorSpaceTag == 1u) {
+                                dcpCs = ASI_DCP_H17G_COLORSPACE_BT2020;
+                                dcpXfer = ASI_DCP_H17G_XFER_PQ;
+                                edrHm = (ASI_J516C_PANEL_PEAK_NITS * 1000u) / sdrNits;
+                                if (edrHm > ASI_J516C_EDR_CEILING_X1000)
+                                    edrHm = ASI_J516C_EDR_CEILING_X1000;
+                            } else if (mpo_state.ColorSpaceTag == 2u) {
+                                dcpCs = ASI_DCP_H17G_COLORSPACE_BT709;
+                                dcpXfer = ASI_DCP_H17G_XFER_LINEAR;
+                                edrHm = (ASI_J516C_PANEL_PEAK_NITS * 1000u) / sdrNits;
+                                if (edrHm > ASI_J516C_EDR_CEILING_X1000)
+                                    edrHm = ASI_J516C_EDR_CEILING_X1000;
+                            } else if (mpo_state.ColorSpaceTag == 3u) {
+                                dcpCs = ASI_DCP_H17G_COLORSPACE_BT2020;
+                                dcpXfer = ASI_DCP_H17G_XFER_SRGB;
+                            }
+                        }
+                        (VOID)AppleDisplayJ813ScanoutSetColor(
+                            surface->Handle, dcpCs, dcpXfer, edrHm);
+                    }
+#endif
                     status =
                         adapter->DisplayScanoutInterface.PresentScanout(
                             adapter->DisplayScanoutInterface
@@ -5522,7 +5561,12 @@ static BOOLEAN AgxwMpoAllocationIsScanoutCompatible(
         view.Width == Adapter->DisplayScanoutCaps.width &&
         view.Height == Adapter->DisplayScanoutCaps.height &&
         (view.Format == D3DDDIFMT_A8R8G8B8 ||
-         view.Format == D3DDDIFMT_X8R8G8B8);
+         view.Format == D3DDDIFMT_X8R8G8B8
+#if APPLE_DISPLAY_J813_SESSION
+         || (AppleDisplayJ813OwnerHdrCapable() &&
+             view.Format == D3DDDIFMT_A2R10G10B10)
+#endif
+        );
     AgxwDereferenceDisplayAllocation(Adapter, view.Allocation);
     return compatible;
 }
@@ -5531,11 +5575,27 @@ static BOOLEAN AgxwMpo3AttributesSupported(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *Attributes)
 {
-    return Attributes != NULL && Attributes->Flags.Value == 0u &&
+    BOOLEAN colorOk;
+
+    if (Attributes == NULL)
+        return FALSE;
+    colorOk = (Attributes->ColorSpaceType ==
+               D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+#if APPLE_DISPLAY_J813_SESSION
+    if (!colorOk && AppleDisplayJ813OwnerHdrCapable()) {
+        colorOk =
+            Attributes->ColorSpaceType ==
+                D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+            Attributes->ColorSpaceType ==
+                D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ||
+            Attributes->ColorSpaceType ==
+                D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020;
+    }
+#endif
+    return Attributes->Flags.Value == 0u &&
         Attributes->Rotation == D3DDDI_ROTATION_IDENTITY &&
         Attributes->Blend.Value == 0u &&
-        Attributes->ColorSpaceType ==
-            D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
+        colorOk &&
         AgxwMpoRectIsFullMode(Adapter, &Attributes->SrcRect) &&
         AgxwMpoRectIsFullMode(Adapter, &Attributes->DstRect) &&
         AgxwMpoRectIsFullMode(Adapter, &Attributes->ClipRect);
@@ -5765,6 +5825,17 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
     mpo_state.Kind = AGXW_DISPLAY_MPO3;
     mpo_state.Enabled = plane->InputFlags.Enabled ? TRUE : FALSE;
     mpo_state.PresentId = plane->PresentId;
+    if (plane->PlaneAttributes.ColorSpaceType ==
+        D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+        mpo_state.ColorSpaceTag = 1u;
+    else if (plane->PlaneAttributes.ColorSpaceType ==
+             D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+        mpo_state.ColorSpaceTag = 2u;
+    else if (plane->PlaneAttributes.ColorSpaceType ==
+             D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020)
+        mpo_state.ColorSpaceTag = 3u;
+    else
+        mpo_state.ColorSpaceTag = 0u;
     if (!plane->InputFlags.Enabled) {
         return AgxwDisplayQueueMpoPlaneDisable(adapter, &mpo_state);
     }
@@ -5841,6 +5912,12 @@ NTSTATUS AgxwControlModeBehavior(
                               (LONG)Args->Request.Value);
     Args->Satisfied.Value = 0u;
     Args->NotSatisfied.Value = Args->Request.Value;
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerHdrCapable() && Args->Request.PrioritizeHDR) {
+        Args->Satisfied.PrioritizeHDR = 1u;
+        Args->NotSatisfied.PrioritizeHDR = 0u;
+    }
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -5876,6 +5953,12 @@ NTSTATUS AgxwUpdateMonitorLinkInfo(
         return STATUS_INVALID_PARAMETER;
     }
     Args->MonitorLinkInfo.Capabilities.Value = 0u;
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerHdrCapable()) {
+        Args->MonitorLinkInfo.Capabilities.WideColorSpace = 1u;
+        Args->MonitorLinkInfo.Capabilities.HighColorSpace = 1u;
+    }
+#endif
     return STATUS_SUCCESS;
 }
 

@@ -1033,6 +1033,36 @@ static PJ813S_RUN J813sOpen(PDEVICE_OBJECT Pdo,
     if (Platform == ASI_J813_GATE_OK) {
         Run->SessionUsed = TRUE;
         Gate->start_status = asi_j813_session_start(Run->Session);
+        if (Board->board_id == ASI_DCP_BOARD_J516C && Run->Pdo != NULL) {
+            HANDLE RegKey = NULL;
+            if (NT_SUCCESS(IoOpenDeviceRegistryKey(
+                    Run->Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE,
+                    &RegKey)) &&
+                RegKey != NULL) {
+                static const PCWSTR Names[7] = {
+                    L"J516cTimingModesSeen",  L"J516cTimingComplete",
+                    L"J516cActiveRefreshHz",  L"J516cModeSwitchStatus",
+                    L"J516cModeSwitchRet",    L"J516cTimingModeId",
+                    L"J516cColorModeId"
+                };
+                ULONG Vals[7] = {
+                    Run->Session->client.timings.modes_seen,
+                    Run->Session->client.timings.complete,
+                    Run->Session->active_refresh_hz,
+                    (ULONG)Run->Session->client.mode_switch_status,
+                    Run->Session->client.mode_switch_ret,
+                    Run->Session->client.active_timing_mode_id,
+                    Run->Session->client.active_color_mode_id
+                };
+                for (ULONG vi = 0; vi < 7u; vi++) {
+                    UNICODE_STRING VName;
+                    RtlInitUnicodeString(&VName, Names[vi]);
+                    (VOID)ZwSetValueKey(RegKey, &VName, 0, REG_DWORD,
+                                        &Vals[vi], sizeof(Vals[vi]));
+                }
+                (VOID)ZwClose(RegKey);
+            }
+        }
     }
     return Run;
 }
@@ -1250,10 +1280,16 @@ static VOID J813sServiceThread(PVOID Context)
 
         if (InterlockedCompareExchange(&Run->PendingSwap, 0, 0) != 0) {
             uint64_t LastVb = Run->LastVBlankUs;
+            uint32_t ActiveHz =
+                (Run->Session != NULL && Run->Session->active_refresh_hz == 120u)
+                    ? 120u
+                    : 60u;
+            uint64_t VBlankWindowStartUs =
+                (ActiveHz == 120u) ? UINT64_C(6250) : J813S_VBLANK_WINDOW_START_US;
             if (LastVb != 0 && Slept >= LastVb &&
-                Slept - LastVb < J813S_VBLANK_WINDOW_START_US) {
+                Slept - LastVb < VBlankWindowStartUs) {
                 uint64_t UntilWindow =
-                    J813S_VBLANK_WINDOW_START_US - (Slept - LastVb);
+                    VBlankWindowStartUs - (Slept - LastVb);
                 TargetUs = UntilWindow > J813S_SERVICE_ACTIVE_APPROACH_US
                                ? J813S_SERVICE_ACTIVE_APPROACH_US
                                : (UntilWindow > J813S_SERVICE_ACTIVE_WINDOW_US
@@ -2161,6 +2197,46 @@ NTSTATUS AppleDisplayJ813ScanoutUnmap(APPLE_DISPLAY_SCANOUT_HANDLE Handle)
         J813sExternalStatus(asi_j813_external_unmap(&Run->External,
             (uint64_t)(ULONG_PTR)Handle));
     InterlockedExchange(&Run->ExternalOwned, Run->External.active ? 1 : 0);
+    J813sUnlock(Run);
+    return Status;
+}
+
+uint32_t AppleDisplayJ813OwnerRefreshHz(VOID)
+{
+    PJ813S_RUN Run = J813sOwner;
+    if (Run == NULL || Run->Stopped || Run->Session == NULL)
+        return 60u;
+    return Run->Session->active_refresh_hz == 120u ? 120u : 60u;
+}
+
+uint32_t AppleDisplayJ813OwnerTimingFps16_16(VOID)
+{
+    PJ813S_RUN Run = J813sOwner;
+    if (Run == NULL || Run->Stopped || Run->Session == NULL)
+        return 0u;
+    return Run->Session->client.active_timing_fps_16_16;
+}
+
+BOOLEAN AppleDisplayJ813OwnerHdrCapable(VOID)
+{
+    PJ813S_RUN Run = J813sOwner;
+    return Run != NULL && !Run->Stopped && Run->C.Board != NULL &&
+           Run->C.Board->board_id == ASI_DCP_BOARD_J516C &&
+           Run->C.Board->panel_peak_nits > Run->C.Board->panel_max_nits;
+}
+
+NTSTATUS AppleDisplayJ813ScanoutSetColor(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
+    uint8_t Colorspace, uint8_t XferFunc, uint32_t EdrHeadroomX1000)
+{
+    PJ813S_RUN Run = J813sOwner;
+    NTSTATUS Status;
+    if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    J813sLock(Run);
+    Status = Run->Stopped ? STATUS_DEVICE_NOT_READY :
+        J813sExternalStatus(asi_j813_external_set_surface_color(
+            &Run->External, (uint64_t)(ULONG_PTR)Handle,
+            Colorspace, XferFunc, EdrHeadroomX1000));
     J813sUnlock(Run);
     return Status;
 }

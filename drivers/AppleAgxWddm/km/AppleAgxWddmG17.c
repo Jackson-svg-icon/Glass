@@ -1165,6 +1165,13 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
         PAGE_READONLY | PAGE_NOCACHE);
     if (P->gfx_data_view == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+    if (P->config.is_g15c != 0u && P->config.g15c_shared_ro.physical != 0u &&
+        P->config.g15c_shared_ro.size != 0u && P->config.g15c_shared_ro.size <= (16u << 20))
+    {
+        pa.QuadPart = (LONGLONG)P->config.g15c_shared_ro.physical;
+        P->config.g15c_shared_ro.cpu = (uint8_t *)MmMapIoSpaceEx(
+            pa, (SIZE_T)P->config.g15c_shared_ro.size, PAGE_READONLY | PAGE_NOCACHE);
+    }
     if (P->config.is_g15c == 0u && (P->job_armed || P->pmc_floor != 0u))
     {
         /* Inside Aura's /arm-io passthrough (0x210000000..0x600000000). */

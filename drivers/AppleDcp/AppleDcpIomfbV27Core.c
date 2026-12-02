@@ -255,7 +255,37 @@ static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface
     uint32_t fourcc = s->format == ASI_DCP_H17G_FORMAT_L10R
                           ? UINT32_C(0x6c313072) /* 'r01l' */
                           : UINT32_C(0x42475241); /* 'ARGB' */
-    uint8_t colorspace = s->colorspace == ASI_DCP_H17G_COLORSPACE_P3_D65 ? 9u : 12u;
+    uint8_t colorspace;
+    uint8_t xfer;
+
+    /* Wire values match Linux drivers/gpu/drm/apple/iomfb_plane.h:
+     * 12 = DCP_COLORSPACE_P3_D65, 9 = DCP_COLORSPACE_BT2020, 2 = BT709. */
+    switch (s->colorspace) {
+    case ASI_DCP_H17G_COLORSPACE_BT2020:
+        colorspace = 9u;
+        break;
+    case ASI_DCP_H17G_COLORSPACE_BT709:
+        colorspace = 2u;
+        break;
+    case ASI_DCP_H17G_COLORSPACE_P3_D65:
+    case ASI_DCP_H17G_COLORSPACE_UNSPECIFIED:
+    default:
+        colorspace = 12u;
+        break;
+    }
+
+    switch (s->xfer_func) {
+    case ASI_DCP_H17G_XFER_PQ:
+        xfer = 16u; /* DCP_XFER_FUNC_PQ (ST 2084) */
+        break;
+    case ASI_DCP_H17G_XFER_LINEAR:
+        xfer = 8u;  /* DCP_XFER_FUNC_LINEAR */
+        break;
+    case ASI_DCP_H17G_XFER_SRGB:
+    default:
+        xfer = 13u; /* DCP_XFER_FUNC_SDR */
+        break;
+    }
 
     /* Unshifted v27 struct dcp_surface (0x22c bytes), with fw27 element
      * geometry (pix_size = tile_size = 4 B/px, has_compr_info = 0 for linear)
@@ -265,8 +295,8 @@ static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface
     put32(p + 3, 1);          /* plane_cnt */
     put32(p + 7, 1);          /* plane_cnt2 */
     put32(p + 11, fourcc);    /* format */
-    p[19] = 13u;              /* DCP_XFER_FUNC_SDR */
-    p[20] = colorspace;       /* DCP_COLORSPACE_P3_D65 (9) or NATIVE (12) */
+    p[19] = xfer;             /* DCP_XFER_FUNC_* */
+    p[20] = colorspace;       /* DCP_COLORSPACE_* (12=P3_D65, 9=BT2020, 2=BT709) */
     put32(p + 21, s->stride);
     v27_put16(p + 25, 4);     /* pix_size = 4 B/px */
     p[27] = 1;                /* pel_w */
@@ -286,21 +316,66 @@ static void v27_h17g_surface_write(uint8_t *p, const struct asi_dcp_h17g_surface
     put64(p + 493, 0);        /* has_compr_info = 0 (linear uncompressed) */
 }
 
-static void v27_backlight_write(uint8_t *p, uint32_t nits, uint32_t max_nits)
+/* Exact IEEE 754 binary64 nearest num / den, for small positive integers
+ * (derived from Linux MIT-licensed drivers/gpu/drm/apple/dcp-edr.h). */
+static uint64_t v27_binary64_ratio(uint64_t num, uint64_t den)
 {
-    uint64_t ceiling = integer_nits_bits(max_nits);
-    uint64_t unity = integer_nits_bits(1);
+    uint64_t mantissa = 0;
+    int exponent = 0;
+
+    if (num == 0 || den == 0)
+        return 0;
+    while (num >= 2u * den) {
+        den <<= 1;
+        exponent++;
+    }
+    while (num < den) {
+        num <<= 1;
+        exponent--;
+    }
+    for (unsigned int i = 0; i < 53u; i++) {
+        mantissa <<= 1;
+        if (num >= den) {
+            mantissa |= 1u;
+            num -= den;
+        }
+        num <<= 1;
+    }
+    if (num >= den && ++mantissa == (UINT64_C(1) << 53)) {
+        mantissa >>= 1;
+        exponent++;
+    }
+    return ((uint64_t)(exponent + 1023) << 52) |
+           (mantissa & ((UINT64_C(1) << 52) - 1u));
+}
+
+static void v27_backlight_write(uint8_t *p, uint32_t nits, uint32_t max_nits,
+                                uint32_t edr_headroom_x1000,
+                                uint32_t edr_peak_nits)
+{
+    uint32_t hm = edr_headroom_x1000 > 1000u ? edr_headroom_x1000 : 1000u;
+    uint32_t peak = edr_peak_nits > max_nits ? edr_peak_nits : max_nits;
+    uint64_t bri = (uint64_t)nits * (uint64_t)hm / 1000u;
+    uint64_t ceiling = integer_nits_bits(hm > 1000u ? peak : max_nits);
+    uint64_t limit = ceiling;
+
+    if (nits > 0 && bri == 0)
+        bri = 1u;
+    if (hm > 1000u && bri > peak)
+        bri = peak;
+    if (hm > 1000u && bri * 13u > 4000u)
+        limit = v27_binary64_ratio(bri * 13u, 10u);
 
     put64(p + 0x36eu, ceiling);
-    put64(p + 0x376u, ceiling);
+    put64(p + 0x376u, limit);
     put32(p + 0x354u, 1);
     p[0x358u] = 1;
     p[0x359u] = 1;
     p[0x35au] = 1;
     v27_put16(p + 0x35cu, 1);
-    put64(p + 0x35eu, integer_nits_bits(nits));
-    put64(p + 0x37eu, unity);
-    put64(p + 0x3e6u, unity);
+    put64(p + 0x35eu, v27_binary64_ratio(bri, 1u));
+    put64(p + 0x37eu, v27_binary64_ratio(1000u, hm));
+    put64(p + 0x3e6u, v27_binary64_ratio(hm, 1000u));
 }
 
 int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
@@ -356,7 +431,8 @@ int asi_dcp_v27_swap_pack_h17g(void *out, size_t size,
     put32(p + 0x150, swap->enabled);
     put32(p + 0x154, swap->background);
     if (swap->brightness_update)
-        v27_backlight_write(p, swap->brightness_nits, swap->brightness_max_nits);
+        v27_backlight_write(p, swap->brightness_nits, swap->brightness_max_nits,
+                            swap->edr_headroom_x1000, swap->edr_peak_nits);
     for (unsigned int i = 0; i < 4; ++i) {
         const struct asi_dcp_h17g_plane *s = &swap->planes[i];
         p[0xfeb + i] = (uint8_t)!s->present;
@@ -395,7 +471,7 @@ int asi_dcp_v27_blank_pack(void *out, size_t size, uint32_t swap_id,
     put32(p + 0x14c, ASI_DCP_V27_BACKGROUND | 0x7u);
     put32(p + 0x150, ASI_DCP_V27_BACKGROUND | 0x7u);
     put32(p + 0x154, 0);
-    v27_backlight_write(p, 0, max_nits);
+    v27_backlight_write(p, 0, max_nits, 0, 0);
     memset(p + 0xfeb, 1, 4); /* all surf_null = 1 */
     p[0xff0] = 1;
     p[0xff1] = 1;

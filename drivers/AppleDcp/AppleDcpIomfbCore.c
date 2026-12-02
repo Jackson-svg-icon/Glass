@@ -332,8 +332,9 @@ static bool iomfb_parse_dimension(struct iomfb_property_ctx *ctx,
 #define IOMFB_COLOR_SCORE 0x80u
 #define IOMFB_COLOR_ALL 0xffu
 
-static bool iomfb_parse_color_modes(struct iomfb_property_ctx *ctx,
-                                    struct iomfb_color_value *best)
+static bool iomfb_parse_color_modes_ex(struct iomfb_property_ctx *ctx,
+                                       struct iomfb_color_value *best,
+                                       bool relaxed_v27)
 {
     uint32_t count;
     uint32_t i;
@@ -347,7 +348,7 @@ static bool iomfb_parse_color_modes(struct iomfb_property_ctx *ctx,
         uint32_t pair;
 
         memset(&color, 0, sizeof(color));
-        color.is_virtual = 1u;
+        color.is_virtual = relaxed_v27 ? 0u : 1u;
         if (!iomfb_property_container(ctx, IOMFB_PROPERTY_DICTIONARY, &pairs))
             return false;
         for (pair = 0u; pair < pairs; pair++) {
@@ -395,12 +396,18 @@ static bool iomfb_parse_color_modes(struct iomfb_property_ctx *ctx,
         }
 
         /* Asahi validates the enum ranges before considering a color and
-         * chooses the highest-score nonvirtual SDR RGB mode at <= 10 bpc. */
-        if (color.fields != IOMFB_COLOR_ALL || color.is_virtual ||
-            color.colorimetry >= 17u || color.depth < 8u || color.depth > 10u ||
-            color.dynamic_range >= 2u || color.eotf != 0u ||
-            color.pixel_encoding != 0u || color.id > UINT32_MAX ||
-            color.score > INT64_MAX) {
+         * chooses the highest-score nonvirtual SDR RGB mode at <= 10 bpc
+         * (up to 12 bpc and optional IsVirtual on firmware 27.2 panels). */
+        uint8_t required_fields = relaxed_v27
+                                      ? (uint8_t)(IOMFB_COLOR_ALL & ~IOMFB_COLOR_VIRTUAL)
+                                      : IOMFB_COLOR_ALL;
+        uint64_t max_colorimetry = relaxed_v27 ? 32u : 17u;
+        uint64_t max_depth = relaxed_v27 ? 12u : 10u;
+        if ((color.fields & required_fields) != required_fields || color.is_virtual ||
+            color.colorimetry >= max_colorimetry || color.depth < 8u ||
+            color.depth > max_depth || color.dynamic_range >= 2u ||
+            color.eotf != 0u || color.pixel_encoding != 0u ||
+            color.id > UINT32_MAX || color.score > INT64_MAX) {
             continue;
         }
         color.valid = 1u;
@@ -453,8 +460,9 @@ static unsigned int iomfb_rate_class(uint32_t rate)
 }
 
 static bool iomfb_parse_timing_mode(
-    struct iomfb_property_ctx *ctx, struct asi_dcp_iomfb_timing_mode *mode,
-    bool *candidate)
+    struct iomfb_property_ctx *ctx, uint32_t active_width,
+    uint32_t active_height, bool relaxed_v27,
+    struct asi_dcp_iomfb_timing_mode *mode, bool *candidate)
 {
     struct iomfb_dimension_value horizontal;
     struct iomfb_dimension_value vertical;
@@ -500,7 +508,7 @@ static bool iomfb_parse_timing_mode(
                 return false;
             fields |= 0x08u;
         } else if (iomfb_property_key_is(&key, "ColorModes")) {
-            if (!iomfb_parse_color_modes(ctx, &color))
+            if (!iomfb_parse_color_modes_ex(ctx, &color, relaxed_v27))
                 return false;
             fields |= 0x10u;
         } else if (iomfb_property_key_is(&key, "ID")) {
@@ -523,13 +531,13 @@ static bool iomfb_parse_timing_mode(
 
     /* IsVirtual defaults false in Asahi.  The other fields have to exist so
      * malformed catalog entries cannot leak uninitialized timing IDs into
-     * A412.  Min/max VRR are optional and only retained as a valid pair. */
+     * A412/A463.  Min/max VRR are optional and only retained as a valid pair. */
     if ((fields & UINT8_C(0xb3)) != UINT8_C(0xb3) || is_virtual ||
         !iomfb_dimension_valid(&horizontal, false) ||
         !iomfb_dimension_valid(&vertical, true) || !color.valid ||
         id > UINT32_MAX || score > INT64_MAX ||
-        horizontal.active != IOMFB_J414S_WIDTH ||
-        vertical.active != IOMFB_J414S_HEIGHT) {
+        (active_width != 0u && horizontal.active != active_width) ||
+        (active_height != 0u && vertical.active != active_height)) {
         return true;
     }
     if ((fields & 0x0cu) != 0u) {
@@ -561,8 +569,9 @@ static bool iomfb_parse_timing_mode(
     return true;
 }
 
-int asi_dcp_iomfb_parse_timing_elements(
+static int parse_timing_elements_internal(
     const uint8_t *data, size_t data_len,
+    uint32_t active_width, uint32_t active_height, bool relaxed_v27,
     struct asi_dcp_iomfb_timing_catalog *result)
 {
     struct asi_dcp_iomfb_timing_catalog parsed;
@@ -591,7 +600,8 @@ int asi_dcp_iomfb_parse_timing_elements(
         unsigned int rate;
         bool candidate;
 
-        if (!iomfb_parse_timing_mode(&ctx, &mode, &candidate))
+        if (!iomfb_parse_timing_mode(&ctx, active_width, active_height,
+                                     relaxed_v27, &mode, &candidate))
             return ASI_DCP_IOMFB_ERR_PROPERTY;
         parsed.modes_seen++;
         if (!candidate) {
@@ -616,6 +626,23 @@ int asi_dcp_iomfb_parse_timing_elements(
     parsed.complete = parsed.hz60.valid && parsed.hz120.valid ? 1u : 0u;
     *result = parsed;
     return ASI_DCP_IOMFB_OK;
+}
+
+int asi_dcp_iomfb_parse_timing_elements(
+    const uint8_t *data, size_t data_len,
+    struct asi_dcp_iomfb_timing_catalog *result)
+{
+    return parse_timing_elements_internal(
+        data, data_len, IOMFB_J414S_WIDTH, IOMFB_J414S_HEIGHT, false, result);
+}
+
+int asi_dcp_iomfb_parse_timing_elements_for_size(
+    const uint8_t *data, size_t data_len,
+    uint32_t active_width, uint32_t active_height,
+    struct asi_dcp_iomfb_timing_catalog *result)
+{
+    return parse_timing_elements_internal(
+        data, data_len, active_width, active_height, true, result);
 }
 
 /* ---- Method-tag table (the version gate) ----
