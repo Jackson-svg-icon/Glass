@@ -653,6 +653,7 @@ struct agxw_g17_job {
     uint32_t inflight_tail;
     uint32_t inflight_count;
     uint32_t submitted_generation;
+    uint32_t compute_submitted_generation;
     uint32_t template_slot;
     /* Opaque G15C 26B123 job/queue/pool runtime state (allocated via ops->allocate
      * when boot->config.is_g15c != 0; NULL on J813 G17). */
@@ -807,10 +808,12 @@ int agxw_g17_job_retirement_proven(struct agxw_g17_job *job);
  * idle (inflight_count == 0), or per-slot scheduler + progress stamps +
  * signalled proof when generation retired ahead of newer pipelined work. */
 int agxw_g17_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
+int agxw_g17_job_compute_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
 /* Wave 5 (Option 2A): 1 iff `command` is a paired same-VM render matching
  * job->parameters (width, height, layers, utile_config) that can be published
  * onto the live hardware ring behind an in-flight render generation. */
 int agxw_g17_job_can_pipeline(const struct agxw_g17_job *job, const void *command, size_t bytes);
+int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *job);
 /* 1 when the oldest in-flight paired draw has visible per-slot fragment
  * completion (STAMPS_A/B == gen * 0x100 or scheduler completed == 2) while
  * JOB_LIST / outer / inner are still settling. */
@@ -820,6 +823,8 @@ int agxw_g17_job_needs_settle(const struct agxw_g17_job *job);
 int agxw_g17_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                  uint64_t *ta_start, uint64_t *ta_end,
                                  uint64_t *frag_start, uint64_t *frag_end);
+int agxw_g17_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_t generation,
+                                         uint64_t *start_out, uint64_t *end_out);
 /* Hand the retired session to `vm`: same context (the queues, channel
  * configs and descriptors name it), so vm->context must be the job's and
  * its owner publishes TTBAT[context] = (vm->ttb0, vm->ttb1) itself. Every

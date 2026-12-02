@@ -2834,6 +2834,13 @@ int agxw_g17_job_can_pipeline(const struct agxw_g17_job *j, const void *command,
     return target_cache_find(j, parsed.width, parsed.height, parsed.layers, utile_config) >= 0;
 }
 
+int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *j)
+{
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_can_pipeline_compute(j);
+    return 0;
+}
+
 int agxw_g17_job_needs_settle(const struct agxw_g17_job *j)
 {
     uint32_t gen, slot, want;
@@ -2879,6 +2886,17 @@ int agxw_g17_job_read_timestamps(const struct agxw_g17_job *j, uint32_t generati
     if (frag_end != NULL)
         *frag_end = get64(j->graph.cpu, off + 24u);
     return 1;
+}
+
+int agxw_g17_job_read_compute_timestamps(const struct agxw_g17_job *j, uint32_t generation,
+                                         uint64_t *start_out, uint64_t *end_out)
+{
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_read_compute_timestamps(j, generation, start_out, end_out);
+    (void)generation;
+    (void)start_out;
+    (void)end_out;
+    return 0;
 }
 
 int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t command_bytes,
@@ -3612,6 +3630,7 @@ int agxw_g17_job_submit_compute(struct agxw_g17_job *j, const void *payload, siz
             return compute_failed(j, status);
         phase = AGXW_G17_JOB_PHASE_COMPUTE;
     }
+    j->compute_submitted_generation = generation;
     inflight_push(j, generation, phase, tag, j->compute_since, NULL);
     return 0;
 }
@@ -4342,6 +4361,17 @@ int agxw_g17_job_generation_retired_proven(struct agxw_g17_job *j, uint32_t gene
         return owner_retired(j);
     completion_at(j, generation, &c);
     return generation_retired_pipelined_c(&c, generation) && installed_fast(j);
+}
+
+int agxw_g17_job_compute_generation_retired_proven(struct agxw_g17_job *j, uint32_t generation)
+{
+    if (j != NULL && j->boot != NULL && j->boot->config.is_g15c != 0u)
+        return agxw_g15_job_compute_generation_retired_proven(j, generation);
+    if (j == NULL || j->boot == NULL || !j->published || !j->common_ready || j->faulted ||
+        j->boot->faulted || !j->boot->running || generation == 0u ||
+        generation > j->compute_generation)
+        return 0;
+    return owner_retired(j);
 }
 
 int agxw_g17_job_handoff_ready(struct agxw_g17_job *j)

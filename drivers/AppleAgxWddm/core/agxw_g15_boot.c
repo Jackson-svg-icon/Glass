@@ -2359,13 +2359,25 @@ void agxw_g15_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
         }
         out->slot[8] = s->hw_busy[0];
         out->slot[9] = s->hw_busy[1];
-        out->slot[10] = s->diag_words[0];
-        out->slot[11] = s->diag_words[1];
+        out->slot[10] = s->diag_words[0] != 0u
+                            ? s->diag_words[0]
+                            : (((uint64_t)s->last_error_words[3] << 32) |
+                               (uint64_t)s->last_error_words[2]);
+        out->slot[11] = s->diag_words[1] != 0u
+                            ? s->diag_words[1]
+                            : (((uint64_t)s->last_error_words[5] << 32) |
+                               (uint64_t)s->last_error_words[4]);
         out->event_producer[0] = ((uint64_t)s->error_events << 32) | (uint64_t)s->stage_events;
         out->event_producer[1] =
             ((uint64_t)s->last_error_words[1] << 32) | (uint64_t)s->last_error_words[0];
-        out->event_producer[2] = s->diag_words[2];
-        out->event_producer[3] = s->diag_words[3];
+        out->event_producer[2] = s->diag_words[2] != 0u
+                                     ? s->diag_words[2]
+                                     : (((uint64_t)s->last_error_words[7] << 32) |
+                                        (uint64_t)s->last_error_words[6]);
+        out->event_producer[3] = s->diag_words[3] != 0u
+                                     ? s->diag_words[3]
+                                     : (((uint64_t)s->last_error_words[9] << 32) |
+                                        (uint64_t)s->last_error_words[8]);
         out->selected_queue = s->diag_words[4];
         out->queue_enable = s->diag_words[5];
         out->queue_stamp = s->diag_words[6];

@@ -6464,7 +6464,8 @@ static NTSTATUS AgxwPrepareSinglePageLeafEntries(
     uint64_t DriverProtection,
     uint64_t *Staged,
     uint32_t OutputCount,
-    AGXW_SINGLE_PAGE_APPLY *Apply)
+    AGXW_SINGLE_PAGE_APPLY *Apply,
+    PAGXW_ALLOCATION_LEAF_TRANSACTION *TransactionOut)
 {
     struct agxw_dxgk_pte *groups = Adapter->PagingLeafSourceGroups;
     uint32_t output_index;
@@ -6474,6 +6475,8 @@ static NTSTATUS AgxwPrepareSinglePageLeafEntries(
     int result;
 
     RtlZeroMemory(Apply, sizeof(*Apply));
+    if (TransactionOut != NULL)
+        *TransactionOut = NULL;
     if (OutputCount == 0u || OutputCount > AGXW_PAGING_MAX_STAGED_ENTRIES)
         return AgxwUpdateRefuse(
             Adapter, AGXW_UPDATE_DETAIL_STAGING, STATUS_INVALID_PARAMETER);
@@ -6542,6 +6545,46 @@ static NTSTATUS AgxwPrepareSinglePageLeafEntries(
             Adapter, AGXW_UPDATE_DETAIL_SP_NOT_REPEATING,
             STATUS_INVALID_PARAMETER);
     case AGXW_SINGLE_PAGE_ERR_NOT_CONTIGUOUS:
+        if (groups[0].valid && AgxwUsesG17Backend(Adapter) &&
+            Update->hAllocation != NULL && TransactionOut != NULL) {
+            uint64_t shadow_pte = 0u;
+            uint64_t shadow_pa = 0u;
+            struct ntasi_agx_uat_prot got, read_only;
+            NTSTATUS shadow_status;
+
+            /* Pure 1-segment UMA RAM fragmentation can back a 64 KiB single-page
+             * read-only allocation (e.g. Vulkan sparse zero page) with non-contiguous
+             * or non-16 KiB-aligned 4 KiB pages. Materialize one allocation-owned
+             * 16 KiB UMA shadow slab via the standard leaf transaction and verify
+             * the resulting PTE is strictly read-only before broadcasting it. */
+            shadow_status = AgxwPrepareAllocationLeafTransactionLocked(
+                Adapter, Update->hAllocation, 0u,
+                groups, 1u, DriverProtection, &shadow_pte, TransactionOut);
+            if (NT_SUCCESS(shadow_status) && shadow_pte != 0u &&
+                ntasi_agx_uat_pte_decode(&ntasi_agx_uat_params_g13g14,
+                                         shadow_pte, &shadow_pa, &got) ==
+                    NTASI_AGX_UAT_OK &&
+                ntasi_agx_uat_user_protection(true, false, &read_only) ==
+                    NTASI_AGX_UAT_OK &&
+                got.os == read_only.os && got.ap == read_only.ap &&
+                got.uxn == read_only.uxn && got.pxn == read_only.pxn &&
+                got.attridx == read_only.attridx && got.sh == read_only.sh &&
+                got.ng == read_only.ng) {
+                pte = shadow_pte;
+                verdict = OutputCount >= 2u ? AGXW_G17_SINGLE_PAGE_REPEATED
+                                            : AGXW_G17_SINGLE_PAGE_ONE_GROUP;
+                for (output_index = 0u; output_index < OutputCount; output_index++)
+                    Staged[output_index] = pte;
+                Apply->Pte = pte;
+                Apply->FirstPhysical = shadow_pa;
+                Apply->Verdict = verdict;
+                return STATUS_SUCCESS;
+            }
+            if (*TransactionOut != NULL) {
+                AgxwAbortAllocationLeafTransactionLocked(*TransactionOut);
+                *TransactionOut = NULL;
+            }
+        }
         return AgxwUpdateRefuse(
             Adapter, AGXW_UPDATE_DETAIL_SP_NOT_CONTIGUOUS,
             STATUS_DATATYPE_MISALIGNMENT);
@@ -7193,7 +7236,7 @@ static NTSTATUS AgxwUpdatePageTable(
             status = AgxwPrepareSinglePageLeafEntries(
                 Adapter, Update, use64k, repeat,
                 effective_driver_protection, staged, output_count,
-                &single_page_apply);
+                &single_page_apply, &leaf_transaction);
             if (!NT_SUCCESS(status))
                 return status; /* the detail is already the precise one */
         } else if (use64k) {
@@ -7403,9 +7446,13 @@ static NTSTATUS AgxwUpdatePageTable(
      * transaction is consumed by commit. */
     if (Update->PageTableLevel == 0u && !initial_table_leaf) {
         if (single_page) {
-            encoded_direct =
-                single_page_apply.Verdict != AGXW_G17_SINGLE_PAGE_INVALID
-                    ? output_count : 0u;
+            if (leaf_transaction != NULL) {
+                encoded_shadowed = output_count;
+            } else {
+                encoded_direct =
+                    single_page_apply.Verdict != AGXW_G17_SINGLE_PAGE_INVALID
+                        ? output_count : 0u;
+            }
         } else if (leaf_transaction != NULL) {
             AgxwAllocationLeafTransactionShadowCounts(
                 leaf_transaction, &encoded_direct, &encoded_shadowed,

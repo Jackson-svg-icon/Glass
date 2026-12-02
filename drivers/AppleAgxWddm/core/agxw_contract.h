@@ -3636,7 +3636,7 @@ int agxw_handle_is_plausible(uint32_t handle);
  * back-pressure. */
 #define AGXW_MAX_DEVICES 63u  /* UAT contexts 1..63; context 0 is firmware */
 #define AGXW_MAX_CONTEXTS 256u
-#define AGXW_MAX_ALLOCATIONS 4096u
+#define AGXW_MAX_ALLOCATIONS 32768u
 #define AGXW_MAX_BINDINGS 8192u
 
 /* -------------------------------------------------------------------------

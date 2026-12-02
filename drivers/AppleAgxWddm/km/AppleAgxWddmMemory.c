@@ -18189,7 +18189,7 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
                        hAdapter, pCreateAllocation, &diagnostic)
                  : AgxwCreateAllocationImpl(
                        hAdapter, pCreateAllocation, &diagnostic);
-    if (status == STATUS_INSUFFICIENT_RESOURCES) {
+    if (status == STATUS_INSUFFICIENT_RESOURCES || status == STATUS_NO_MEMORY) {
         /* A reference may have dropped while the create was running. One
          * bounded retry costs nothing and converts a spurious
          * D3DERR_OUTOFVIDEOMEMORY into a normal allocation. */

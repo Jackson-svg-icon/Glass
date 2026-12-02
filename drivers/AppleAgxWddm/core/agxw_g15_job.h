@@ -51,11 +51,15 @@ int agxw_g15_job_service(struct agxw_g17_job *job, uint64_t *tag);
 
 int agxw_g15_job_retirement_proven(struct agxw_g17_job *job);
 int agxw_g15_job_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
+int agxw_g15_job_compute_generation_retired_proven(struct agxw_g17_job *job, uint32_t generation);
 int agxw_g15_job_can_pipeline(const struct agxw_g17_job *job, const void *command, size_t bytes);
+int agxw_g15_job_can_pipeline_compute(const struct agxw_g17_job *job);
 int agxw_g15_job_needs_settle(const struct agxw_g17_job *job);
 int agxw_g15_job_read_timestamps(const struct agxw_g17_job *job, uint32_t generation,
                                  uint64_t *ta_start, uint64_t *ta_end,
                                  uint64_t *frag_start, uint64_t *frag_end);
+int agxw_g15_job_read_compute_timestamps(const struct agxw_g17_job *job, uint32_t generation,
+                                         uint64_t *start_out, uint64_t *end_out);
 int agxw_g15_job_handoff_ready(struct agxw_g17_job *job);
 
 uint32_t agxw_g15_job_collect_objects(struct agxw_g17_job *job,
