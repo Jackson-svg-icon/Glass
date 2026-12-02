@@ -2552,9 +2552,13 @@ static VOID AgxwDisplayTriggerHardwareVsync(_Inout_ PAGXW_ADAPTER Adapter)
          * storms without introducing a +/-3.5 ms (12 ms / 20.5 ms) VSync
          * sawtooth on idle or non-flipping frames. */
         const LONGLONG initialDue100ns = (LONGLONG)period100ns + 7500ll;
+        EXT_SET_PARAMETERS timerParams;
+
+        ExInitializeSetTimerParameters(&timerParams);
+        timerParams.NoWakeTolerance = 0;
         (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
                          -initialDue100ns,
-                         (LONGLONG)period100ns, NULL);
+                         (LONGLONG)period100ns, &timerParams);
         if (InterlockedCompareExchange(&Adapter->DisplayVsyncEnabled, 0, 0) == 0) {
             (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
         }
@@ -2740,9 +2744,15 @@ NTSTATUS AgxwControlDisplayVsync(
                 &Adapter->DisplayVsyncMpo2Enabled, 1);
         }
         (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 1);
-        (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
-                         -(LONGLONG)period100ns,
-                         (LONGLONG)period100ns, NULL);
+        {
+            EXT_SET_PARAMETERS timerParams;
+
+            ExInitializeSetTimerParameters(&timerParams);
+            timerParams.NoWakeTolerance = 0;
+            (VOID)ExSetTimer(Adapter->DisplayVsyncTimer,
+                             -(LONGLONG)period100ns,
+                             (LONGLONG)period100ns, &timerParams);
+        }
     } else {
         if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
             (VOID)InterlockedExchange(

@@ -189,6 +189,11 @@ struct asi_j813_session_ops {
      * the firmware placed the crashlog itself (the J813 case). */
     void (*crashed)(void *opaque,
                     const struct ntasi_rtkit_shared_buffer *crashlog);
+    /* Optional. Unshifted hardware continuous counter scaled to DCP firmware
+     * 27.x's 24 MHz timebase (Linux dcp_swap_time()). Required for 120 Hz
+     * ProMotion panels: with swap.timestamp == 0, DCP completes swaps only on
+     * every second vblank (60 Hz). NULL preserves legacy zero-timestamp swaps. */
+    uint64_t (*now_ticks_24mhz)(void *opaque);
 };
 
 struct asi_j813_session_config {
@@ -422,6 +427,7 @@ struct asi_j813_session {
      * or mailbox service after it. */
     uint8_t dart_stopped;      /* ASI_J813_STOP_* */
     uint32_t active_refresh_hz; /* 60 inherited, or 120 after v27.2 ProMotion switch */
+    uint64_t last_swap_submit_ticks; /* 24 MHz DCP timebase of last accepted swap */
     uint32_t stop_chunk;       /* range command (1-based), or burst
                                   batch << 8 | flush */
     uint32_t stop_stream, stop_command, stop_elapsed_us;

@@ -457,6 +457,31 @@ static void J813sCrashed(void *Opaque,
                                 : 0ull);
 }
 
+/* Unshifted hardware continuous counter scaled to DCP firmware 27.x's 24 MHz
+ * timebase (Linux dcp_swap_time()). On T6031 (M3 Max) CNTFRQ_EL0 is 1 GHz and
+ * CNTVCT_EL0 is shifted by stolen time, so read CNTPCT_EL0 and scale to 24 MHz
+ * without 64-bit overflow. */
+static uint64_t J813sNowTicks24Mhz(void *Opaque)
+{
+    UNREFERENCED_PARAMETER(Opaque);
+#if defined(_M_ARM64)
+    {
+        uint64_t Ticks =
+            (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 1));
+        uint64_t Freq =
+            (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 0));
+
+        if (Freq != 0u && Freq != UINT64_C(24000000)) {
+            return (Ticks / Freq) * UINT64_C(24000000) +
+                   ((Ticks % Freq) * UINT64_C(24000000)) / Freq;
+        }
+        return Ticks;
+    }
+#else
+    return 0u;
+#endif
+}
+
 static const struct asi_j813_session_ops J813sOps = {
     .cpu_read32 = J813sCpuRead32,
     .mailbox_read32 = J813sMailboxRead32,
@@ -478,6 +503,7 @@ static const struct asi_j813_session_ops J813sOps = {
     .prop_alloc = J813sPropAlloc,
     .prop_free = J813sPropFree,
     .crashed = J813sCrashed,
+    .now_ticks_24mhz = J813sNowTicks24Mhz,
 };
 
 /* ---- Mappings ---- */
@@ -1301,10 +1327,14 @@ static VOID J813sServiceThread(PVOID Context)
         }
 
         if (Run->ServiceTimer != NULL) {
-            /* EX_TIMER_HIGH_RESOLUTION honours sub-ms intervals instead of
-             * quantizing 2 ms sleeps to the 15.6 ms system clock tick. */
+            EXT_SET_PARAMETERS TimerParams;
+
+            ExInitializeSetTimerParameters(&TimerParams);
+            TimerParams.NoWakeTolerance = 0;
+            /* EX_TIMER_HIGH_RESOLUTION with zero wake tolerance honours
+             * sub-ms intervals without coalescing or 15.6 ms quantization. */
             (VOID)ExSetTimer(Run->ServiceTimer,
-                             -(LONGLONG)TargetUs * 10LL, 0, NULL);
+                             -(LONGLONG)TargetUs * 10LL, 0, &TimerParams);
             Wait = KeWaitForMultipleObjects(2, WaitObjects, WaitAny,
                                             Executive, KernelMode, FALSE,
                                             NULL, NULL);
@@ -1353,7 +1383,7 @@ static VOID J813sServiceThread(PVOID Context)
          * ~3 ms after D590 and would shift the tight VBlank approach window
          * past the next D590 deadline. */
         if (Run->Session->frame_done_count != FrameDoneBefore)
-            Run->LastVBlankUs = Woke;
+            Run->LastVBlankUs = Now;
         (VOID)InterlockedExchange(
             &Run->PendingSwap,
             (Run->External.pending || Run->Owner.flip.in_flight) ? 1 : 0);
@@ -2158,8 +2188,13 @@ NTSTATUS AppleDisplayJ813ScanoutPresent(APPLE_DISPLAY_SCANOUT_HANDLE Handle,
          * panel against Windows' display power policy. */
         Status = STATUS_GRAPHICS_PRESENT_OCCLUDED;
     } else {
+        uint32_t FrameDoneBefore =
+            Run->Session != NULL ? Run->Session->frame_done_count : 0u;
         Status = J813sExternalStatus(asi_j813_external_present(&Run->External,
             (uint64_t)(ULONG_PTR)Handle, Run->Owner.saved_nits, SwapId));
+        if (Run->Session != NULL &&
+            Run->Session->frame_done_count != FrameDoneBefore)
+            Run->LastVBlankUs = J813sNowUs(NULL);
         if (NT_SUCCESS(Status) && InterlockedCompareExchange(&J813sHvFbPaused, 1, 0) == 0)
             J813sHvFbShadowCtl(1ULL);
     }

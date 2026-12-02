@@ -1588,6 +1588,12 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
     }
     if (r->submit_ret != 0)
         return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
+    if (present == NULL) {
+        s->last_swap_submit_ticks = 0;
+    } else if (is_v27 && s->active_refresh_hz == 120u &&
+               s->ops.now_ticks_24mhz != NULL) {
+        s->last_swap_submit_ticks = s->ops.now_ticks_24mhz(s->opaque);
+    }
     r->submitted = 1;
     r->submit_us = since_start(s);
     /* A completion that came inside the A408 wait still counts. */
@@ -1637,6 +1643,26 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
         return ASI_J813_SESSION_ERR_SCANOUT;
     }
     memset(&swap, 0, sizeof(swap));
+    /* Firmware 27.x ProMotion 120 Hz requires continuous-time swap timestamps
+     * in DCP's 24 MHz timebase (Linux iomfb_template.c dcp_swap_time() /
+     * dcp_swap_prev_time()). Left 0 on a 120 Hz panel, DCP completes swaps
+     * only every second vblank (60 Hz). */
+    if (session->board->proto == ASI_DCP_PROTO_V27_2 &&
+        session->active_refresh_hz == 120u &&
+        session->ops.now_ticks_24mhz != NULL) {
+        uint64_t now_ts = session->ops.now_ticks_24mhz(session->opaque);
+
+        if (now_ts != 0u) {
+            uint64_t prev_ts = session->last_swap_submit_ticks;
+
+            if (prev_ts == 0u || prev_ts > now_ts ||
+                now_ts - prev_ts > UINT64_C(24000000)) {
+                prev_ts = now_ts;
+            }
+            swap.timestamp = now_ts;
+            swap.previous_submit_timestamp = prev_ts;
+        }
+    }
     /* The flush plane loop's first swap after a clear (iomfb_template.c):
      * slots 0..2 and the background updated, black behind the plane. */
     swap.enabled = (1u << session->board->primary_slot) |

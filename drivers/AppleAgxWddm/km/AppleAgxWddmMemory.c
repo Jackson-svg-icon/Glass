@@ -1837,9 +1837,11 @@ static VOID AgxwStandardSnapshotSlotRecordWrite(PAGXW_ADAPTER Adapter,
 #include "agxw_j813_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
 #include "agxw_j813_snapshot_slot.h" /* and U1a's slot record */
 #include "agxw_j813_refill_origin.h" /* and the origin counter's record */
-#define AGXW_G17_PRIMARY_PAGES 8192u
+#define AGXW_G17_PRIMARY_PAGES_J813 8192u
+#define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
+#define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
 #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
-#define AGXW_G17_PRIMARY_CHUNKS (AGXW_G17_PRIMARY_PAGES / AGXW_G17_PRIMARY_CHUNK_PAGES)
+#define AGXW_G17_PRIMARY_CHUNKS_MAX (AGXW_G17_PRIMARY_PAGES_MAX / AGXW_G17_PRIMARY_CHUNK_PAGES)
 #define AGXW_G17_PRIMARY_CHUNK_BYTES ((AGXW_G17_PRIMARY_CHUNK_PAGES + 1u) * NTASI_AGX_BO_UAT_PAGE_SIZE)
 #define AGXW_G17_STANDARD_SNAPSHOT_MAX_PAGES 2048u /* one DCP 32 MiB window */
 /* U1a (0.20.3.0) mode 1: each slot's own write-combined chunks, the pool's
@@ -1894,10 +1896,12 @@ typedef struct _AGXW_SNAP_HELPER_CTX {
 #endif
 typedef struct _AGXW_G17_PRIMARY_POOL {
     RTL_BITMAP Used;
-    ULONG Bits[AGXW_G17_PRIMARY_PAGES / 32u];
-    PVOID Raw[AGXW_G17_PRIMARY_CHUNKS];
-    PVOID Cpu[AGXW_G17_PRIMARY_PAGES];
-    uint64_t Physical[AGXW_G17_PRIMARY_PAGES];
+    ULONG TotalPages;
+    ULONG TotalChunks;
+    ULONG Bits[AGXW_G17_PRIMARY_PAGES_MAX / 32u];
+    PVOID Raw[AGXW_G17_PRIMARY_CHUNKS_MAX];
+    PVOID Cpu[AGXW_G17_PRIMARY_PAGES_MAX];
+    uint64_t Physical[AGXW_G17_PRIMARY_PAGES_MAX];
     ULONG Leased;
     AGXW_STANDARD_SNAPSHOT Snapshots[2];
     uint64_t SnapshotSerial;
@@ -2199,10 +2203,15 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
         return STATUS_INVALID_DEVICE_STATE;
     pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pool), 'pPGA');
     if (pool == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    pool->TotalPages =
+        (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
+            ? AGXW_G17_PRIMARY_PAGES_J516C
+            : AGXW_G17_PRIMARY_PAGES_J813;
+    pool->TotalChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
     low.QuadPart = 0;
     high.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
     boundary.QuadPart = 0;
-    for (ULONG chunk = 0; chunk < AGXW_G17_PRIMARY_CHUNKS; chunk++) {
+    for (ULONG chunk = 0; chunk < pool->TotalChunks; chunk++) {
         uint64_t raw, aligned;
         pool->Raw[chunk] = MmAllocateContiguousMemorySpecifyCacheNode(
             AGXW_G17_PRIMARY_CHUNK_BYTES, low, high, boundary,
@@ -2245,7 +2254,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
                record->requested != AGXW_J813_SNAPSHOT_SLOT_RELEASED) {
         record->status = (int32_t)STATUS_NOT_SUPPORTED; /* unknown: mode 0 */
     }
-    RtlInitializeBitMap(&pool->Used, pool->Bits, AGXW_G17_PRIMARY_PAGES);
+    RtlInitializeBitMap(&pool->Used, pool->Bits, pool->TotalPages);
 #if defined(_M_ARM64) && defined(_KERNEL_MODE)
     AgxwG17StartPrimaryPoolHelpers(pool);
 #endif
@@ -2256,7 +2265,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
      * lease below reuses pages, never frees physical memory behind firmware. */
     return STATUS_SUCCESS;
 Fail:
-    for (ULONG chunk = 0; chunk < AGXW_G17_PRIMARY_CHUNKS; chunk++)
+    for (ULONG chunk = 0; chunk < pool->TotalChunks; chunk++)
         if (pool->Raw[chunk] != NULL)
             MmFreeContiguousMemorySpecifyCache(pool->Raw[chunk],
                 AGXW_G17_PRIMARY_CHUNK_BYTES, MmNonCached);
@@ -2271,12 +2280,15 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
     ULONG first;
     if (Adapter == NULL || !Adapter->G17PrimaryWriteContract ||
         Physical == NULL || Cpu == NULL || First == NULL || Pages == 0 ||
-        Pages > AGXW_G17_PRIMARY_PAGES || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        Pages > AGXW_G17_PRIMARY_PAGES_MAX || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     AgxwMemoryLock(Adapter);
     pool = Adapter->G17PrimaryPool;
     if (pool == NULL || Adapter->Stopping) {
         AgxwMemoryUnlock(Adapter); return STATUS_DEVICE_NOT_READY;
+    }
+    if (Pages > pool->TotalPages) {
+        AgxwMemoryUnlock(Adapter); return STATUS_INSUFFICIENT_RESOURCES;
     }
     first = RtlFindClearBitsAndSet(&pool->Used, Pages, 0);
     if (first == MAXULONG) {
@@ -2299,8 +2311,8 @@ static VOID AgxwG17PrimaryPoolRelease(PAGXW_ADAPTER Adapter, ULONG First, ULONG 
     AGXW_G17_PRIMARY_POOL *pool;
     AgxwMemoryLock(Adapter);
     pool = Adapter->G17PrimaryPool;
-    if (pool == NULL || Pages == 0 || Pages > AGXW_G17_PRIMARY_PAGES ||
-        First > AGXW_G17_PRIMARY_PAGES - Pages || pool->Leased < Pages ||
+    if (pool == NULL || Pages == 0 || Pages > pool->TotalPages ||
+        First > pool->TotalPages - Pages || pool->Leased < Pages ||
         !RtlAreBitsSet(&pool->Used, First, Pages)) {
         KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
             0x41575839u, (ULONG_PTR)Adapter, First, Pages);
