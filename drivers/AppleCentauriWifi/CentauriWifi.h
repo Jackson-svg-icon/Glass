@@ -4,7 +4,123 @@
 #include <netadaptercx.h>
 #include <net/virtualaddress.h>
 #include "CentauriWifiIoctl.h"
-#include "../AppleWifiCommon/WifiBss.h"
+#include "CentauriWifiScan.h"
+#include "CentauriWifiWdi.h"
+/* The WiFiCx owner (CentauriWifiCx.c, not yet written) will need <wificx.h>
+ * and -imsvc km/wificx/1.0 plus wificxstub.lib in build-apple-centauri.py. */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Pending WiFiCx command messages (M1). WiFiCx serializes tasks, but property
+ * requests may arrive while a task is outstanding. */
+#define WIFI_CX_QUEUE 16u
+
+/* Internal join request (WiFiCx connect task -> WifiConnect). It carries no
+ * key material: the connect is keyless (spec 3.2) and Windows' supplicant runs
+ * the 4-way handshake over the EAPOL gate below. */
+typedef struct _CEN_WIFI_JOIN {
+    UCHAR Bssid[6];
+    UCHAR SsidLength;
+    UCHAR Ssid[32];
+} CEN_WIFI_JOIN;
+
+/* 802.1X controlled port (spec 4.3). Closed: nothing passes. EapolOnly:
+ * associated, unauthorized; only ethertype 0x888e frames pass either way.
+ * Open: everything passes; only WifiPortOpen sets it, called by the WiFiCx
+ * layer once this association's pairwise key has reached the firmware. */
+typedef enum _CEN_WIFI_PORT {
+    CenPortClosed = 0,
+    CenPortEapolOnly = 1,
+    CenPortOpen = 2
+} CEN_WIFI_PORT;
+
+/* An Ethernet frame is EAPOL only when its ethertype at bytes 12-13 is 0x888e.
+ * VLAN-tagged and LLC/SNAP-encapsulated EAPOL are deliberately not EAPOL here. */
+static __inline BOOLEAN WifiIsEapol(const UCHAR *Frame, ULONG Length) {
+    return Length >= 14 && Frame[12] == 0x88 && Frame[13] == 0x8e;
+}
+
+/* The RSN element body sent in connect TLV 48, kept for the association
+ * request frame indicated to Windows. */
+#define CEN_WIFI_RSN_MAX 32u
+
+/* Per connect attempt (AppleCentauriWifiConnectV2); filled by WifiConnect and
+ * the control drain while JoinPending is set. */
+typedef struct _WIFI_JOIN_DIAG {
+    NTSTATUS Status, CountryStatus;
+    ULONG ReplyStatus;            /* ~0: no reply to this command */
+    ULONG AssocBase, DisconnectBase;
+    ULONG AssocStatus[4];         /* first four association event statuses */
+    UINT64 CommandTime, AssocTime;
+    BOOLEAN CountrySent;
+} WIFI_JOIN_DIAG;
+
+/* Port gate counters (AppleCentauriWifiPortV1). The block up to Associations
+ * restarts at every association; fields written outside Bus.Lock (from
+ * WifiAdvanceTx) use interlocked operations. Never frame or key bytes. */
+typedef struct _WIFI_PORT_DIAG {
+    UINT64 AssocTime, FirstEapolRxTime, FirstEapolTxDoneTime, FirstKeyTime;
+    volatile LONG64 FirstEapolTxAcceptTime;
+    ULONG EapolRx, EapolRxLength, EapolRxFooter, OtherRxFooter, EapolRxFull, EapolRxClosed;
+    ULONG GateRxDropped;
+    volatile LONG GateTxDropped, EapolTxAccepted;
+    ULONG EapolTxPosted, EapolTxCompleted, EapolTxFailed, EapolTxStatus, EapolTxLength, EapolTxBad;
+    ULONG TxStale;
+    ULONG KeyMessages, KeysSeen, KeyCipher, KeyType, KeyIndex, KeyLength;
+    NTSTATUS KeyStatus;
+    /* Addendum A wiring, per association: the AciHostAuthorization result and
+     * the count of AciSetMasterKey installs that succeeded. PairwiseInstalled
+     * counts the pairwise ones; WifiPortOpen refuses while it is zero. It is
+     * not part of the record: slots 21, 23 and 40 already tell them apart. */
+    NTSTATUS HostAuthStatus;
+    ULONG KeyInstalled, PairwiseInstalled;
+    ULONG DeleteMessages, DefaultMessages, DefaultKeyId;
+    /* Not reset per association. */
+    ULONG Associations, Closes;
+    ULONG ExemptionEntries, EapolExemptAction, EapolExemptPacketType;
+    /* The start-time AciGetPrivacyConfig probe: which opcode this firmware
+     * answered (0 = neither) and its status. Written once per device start, so
+     * it must survive every association. */
+    ULONG PrivacyCommand;
+    NTSTATUS PrivacyStatus;
+} WIFI_PORT_DIAG;
+
+/* WiFiCx (native WLAN) owner state. Lock order: Cx.Lock (spin) may be taken
+ * under Bus.Lock, never the reverse. Indications are sent with Bus.Lock held
+ * only by the worker's scan loop, which no other WiFiCx path needs. */
+typedef struct _WIFI_CX {
+    KSPIN_LOCK Lock;
+    PVOID Pending[WIFI_CX_QUEUE]; /* WIFIREQUEST */
+    USHORT PendingId[WIFI_CX_QUEUE]; /* WDI message id captured when queued (trail only). */
+    ULONG Head, Count;
+    WDFWORKITEM Worker;
+    volatile LONG WorkerQueued;
+    ULONG PeerVersion;
+    ULONG StationPort;
+    BOOLEAN CapabilitiesSet, RadioOn, AdapterCreated;
+    /* Windows scan task bound to the firmware scan engine. */
+    BOOLEAN ScanTask, ScanCompletePending;
+    USHORT ScanPort;
+    ULONG ScanTransaction;
+    /* Connection owned by Windows. */
+    BOOLEAN Associated, ConnectPending, ConnectAbort, DisconnectNotify;
+    USHORT ConnectPort, DisconnectPort, AssociatedPort;
+    ULONG ConnectTransaction, DefaultKeyId;
+    UCHAR Bssid[6], DisconnectBssid[6], Band, Channel;
+    CHAR Rssi;
+    CEN_WDI_CONNECT ConnectReq;
+    UCHAR *ConnectComplete;
+    WDFMEMORY ConnectCompleteMemory;
+    /* Diagnostics (AppleCentauriWifiWdiV1 / AppleCentauriWifiScanV1). */
+    ULONG Commands, Unsupported, LastUnsupported, ScanAttempts, Scans, Connects, ConnectFailures;
+    NTSTATUS LastConnectStatus;
+    ULONG Indications, IndicationFailures;
+    struct { ULONG IdPort; ULONG Status; } History[16];
+    CEN_WDI_SCAN_DIAG LastScanDiag;
+    NTSTATUS LastScanStatus;
+} WIFI_CX;
 
 typedef struct _WIFI_DEVICE {
     CEN_DEVICE Bus;
@@ -12,45 +128,152 @@ typedef struct _WIFI_DEVICE {
     NETPACKETQUEUE TxQueue, RxQueue;
     NET_EXTENSION TxVa, RxVa;
     KSPIN_LOCK QueueLock;
-    CEN_SERVICE Service;
+    WDFTIMER Timer;
     WDFQUEUE ControlQueue;
     CEN_FIFO Tx, Rx;
     CEN_PACKET Scratch;
     CEN_WIFI_SCAN_RESULT Scan;
-    /* Optional native frontend sink. Called at PASSIVE_LEVEL with Bus.Lock;
-     * it must consume the borrowed view before returning and must not issue
-     * firmware commands or reenter the transport. Manual IOCTL ABI is intact. */
-    apple_wifi_bss_sink ScanSink;
-    PVOID ScanSinkContext;
+    CEN_SCAN_STATE ScanState;
+    CEN_WIFI_BSS Known[CEN_BSS_LIMIT];
+    ULONG KnownCount;
+    USHORT AssociationStatus;
+    ULONG AssociationEvents, DisconnectEvents;
+    ULONGLONG AssociationTime;
+    /* Port gate. Port (CEN_WIFI_PORT) and RxHold are read by the packet queue
+     * callbacks without Bus.Lock; every write holds Bus.Lock. RxHold is set with
+     * EapolOnly at association and cleared by the WiFiCx layer once Windows has
+     * the association result and connect completion (WifiRxRelease), or by
+     * WifiPortClose. JoinPending: a keyless connect is waiting for its result.
+     * JoinCancel: a WiFiCx abort, disconnect or reset arrived (set at any IRQL
+     * without the lock, cleared when a connect task is accepted). */
+    volatile LONG Port, RxHold, JoinCancel;
+    BOOLEAN JoinPending, PortDirty;
+    UCHAR JoinBssid[6];
+    USHORT JoinRsnLength;
+    UCHAR JoinRsn[CEN_WIFI_RSN_MAX];
+    WIFI_JOIN_DIAG Join;
+    WIFI_PORT_DIAG Gate;
+    /* TR24 (eapol) transmit slots, separate from TR25's TxBusy/TxLength. */
+    BOOLEAN EapolTxBusy[128];
+    USHORT EapolTxLength[128];
+    ULONG EapolTxOutstanding;
+    NTSTATUS Tr25Status; /* last TR25 open attempt (WifiPortOpen) */
+    BOOLEAN Tr25Tried;
     UCHAR Address[6];
     UCHAR Country[3];
+    /* BAR window taken from the bus's resource requirement (WifiFilterResources). */
+    PHYSICAL_ADDRESS BarStart;
+    SIZE_T BarLength;
+    BOOLEAN BarFromBus;
+    NTSTATUS CountryStatus; /* setCountryCode (9) result; non-fatal. */
+    NTSTATUS CountryStatus2; /* setCountryCode (9) resent after association; non-fatal. */
+    ULONG StartStep; /* Diagnostics: last WifiRadioStart step (see AppleCentauriWifiD0V1). */
+    /* Linux-matched setup command results (non-fatal) and connect/data-path
+     * diagnostics for AppleCentauriWifiConnectV1/FaultV1/FaultLateV1. */
+    NTSTATUS PowerStatus, HostStatus, LifetimeStatus, ProfileStatus, PowerOnStatus;
+    UINT64 ConnectEventTime, Tr25OpenTime, LinkUpTime, FirstTxTime, FirstTxDoneTime, FirstRxTime, LastRxTime;
+    ULONG RxCompletions, RxBad, SettleDropped, SettleExec, EventNext;
+    /* Monotonic 12-bit 802.11 sequence counter for RX frames indicated to nwifi.sys. */
+    volatile LONG RxSeq;
+    UCHAR FirstTxStatus;
+    struct { ULONG Command; USHORT Status, Size; ULONG Time; } Events[8];
+    BOOLEAN FaultRecorded, FaultLateRecorded;
     USHORT RxNext[5], RxPost[5], CommandHead, Sequence;
     USHORT ReplySequence, ReplyStatus, ConnectStatus;
-    ULONG ReplyCommand, ChannelsSeen, ScansDone, ScanSequence;
-    ULONG ReplyWireCommand, DisconnectEvents, DisconnectCount;
-    NTSTATUS LastDisconnectStatus;
-    volatile LONG LinkGeneration;
-    ULONG InitPhase, LastCommand;
-    CEN_WIFI_PROGRESS Progress;
-    UINT64 StartedAtMs;
-    volatile LONG PacketFilter, FilterChanges, MulticastCount;
-    UCHAR FirmwareLog;
-    BOOLEAN LogAttempted, LogReady;
-    NTSTATUS LogStatus;
+    ULONG ReplyCommand, ChannelsSeen, ScansDone;
     ULONG TxSubmitted, TxCompleted, TxFailed, RxDelivered, RxDropped;
     USHORT TxLength[128];
     BOOLEAN TxBusy[128];
     BOOLEAN Ready, Connected, ConnectDone, DisconnectDone, DataReady;
-    BOOLEAN DisconnectPending;
     BOOLEAN ReplyValid, AdapterStarted, NormalTxOpened, UsedSession;
-    volatile LONG Stopping, TxNotify, RxNotify, TxActive, RxActive, TxBlocked;
+    volatile LONG Stopping, TxNotify, RxNotify, TxActive, RxActive;
+    /* Teardown trail (AppleCentauriWifiStopV1): step codes in order, plus WiFiCx
+     * activity seen after Stopping was set. Updated at any IRQL; flushed to the
+     * registry only from passive teardown callbacks. */
+    ULONG StopTrail[16];
+    volatile LONG StopCount, LateCommands, LateWork, LateIndications, LateLinks;
+    /* Both packet queues stopped: NetAdapterCx/WiFiCx is pausing or tearing down
+     * the station port. Unsolicited indications are withheld until a queue
+     * restarts, and every remaining WiFiCx call is flushed to the trail first. */
+    volatile LONG DatapathDown, Suppressed;
+    /* Recovery: KeyEverInstalled is sticky for this device start, so the bus
+     * never records firmware memory once a key reached the device.
+     * WifiKeyInstall sets it before the first key byte is written, including
+     * when the command then fails — the byte was on the bus either way.
+     * RecoveryRequested limits the request to one per start; TestFaultAt (ms,
+     * CenNow) arms the admin-only one-shot test fault from
+     * AppleCentauriWifiTestFaultV1. */
+    BOOLEAN KeyEverInstalled, HostAuthorized, RecoveryRequested, TestFault;
+    UINT64 TestFaultAt;
+    WIFI_CX Cx;
 } WIFI_DEVICE;
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WIFI_DEVICE, WifiGet)
 
 NTSTATUS WifiRadioStart(WIFI_DEVICE *W);
 NTSTATUS WifiPoll(WIFI_DEVICE *W);
-NTSTATUS WifiSetCountry(WIFI_DEVICE *W,const UCHAR Country[2]);
-NTSTATUS WifiScan(WIFI_DEVICE *W);
-NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_CONNECT *Request);
+NTSTATUS WifiScan(WIFI_DEVICE *W, WDFREQUEST Request);
+NTSTATUS WifiConnect(WIFI_DEVICE *W, const CEN_WIFI_JOIN *Join);
 NTSTATUS WifiDisconnect(WIFI_DEVICE *W);
+/* Port gate (CentauriWifiRadio.c), Bus.Lock held. WifiPortClose returns the
+ * gate to Closed, clears RxHold and both FIFOs and marks the port record dirty
+ * when the gate was not already Closed. WifiPortOpen is the only writer of
+ * CenPortOpen: it opens TR25 and then opens the gate, and fails (gate stays
+ * EapolOnly) unless this association's pairwise key was installed. */
+VOID WifiPortClose(WIFI_DEVICE *W);
+NTSTATUS WifiPortOpen(WIFI_DEVICE *W);
+/* Key install (CentauriWifiRadio.c), Bus.Lock held. WifiKeyInstall sends
+ * AciSetMasterKey (0x30000) carrying the BSSID, key type (1=PTK, 2=GTK), key
+ * index, direct-install opcode 5, key length (16) and key bytes; it sets
+ * KeyEverInstalled before the first key byte reaches the device. Firmware
+ * KeyGen_SetKeyToFwDB programs hardware CCMP tables and enables TR25 TX
+ * encryption when the pairwise key installs. */
+NTSTATUS WifiKeyInstall(WIFI_DEVICE *W, const CEN_WDI_KEY_DESC *Key);
+/* Read-only AciGetPrivacyConfig probe, sent once at device start: tries 0x31,
+ * then 0x70031 when the firmware refuses or ignores the first. Records which
+ * answered in PrivacyCommand / PrivacyStatus. Sends no write command, and an
+ * unanswered probe is not a session fault. */
+NTSTATUS WifiPrivacyProbe(WIFI_DEVICE *W);
+/* Records (AppleCentauriWifi.c). Snapshots run under Bus.Lock; the values are
+ * written with WifiRecordValues after the lock is released. */
+#define WIFI_CONNECT_RECORD 17u
+#define WIFI_PORT_RECORD 41u
+ULONG WifiConnectSnapshot(WIFI_DEVICE *W, ULONG *R);
+ULONG WifiPortSnapshot(WIFI_DEVICE *W, ULONG *R);
+/* PASSIVE_LEVEL, Bus.Lock not held: snapshot and write AppleCentauriWifiPortV1. */
+VOID WifiPortRecord(WIFI_DEVICE *W);
+/* Clears RxHold and wakes the receive queue (PASSIVE_LEVEL, no lock held). */
+VOID WifiRxRelease(WIFI_DEVICE *W);
 VOID WifiLink(WIFI_DEVICE *W, BOOLEAN Connected);
+VOID WifiRecordValues(WDFDEVICE Device, PCUNICODE_STRING Name, ULONG *Values, ULONG Count);
+/* Teardown trail: WifiStopNote at any IRQL; WifiStopMark notes and flushes
+ * AppleCentauriWifiStopV1 (PASSIVE_LEVEL only). */
+VOID WifiStopNote(WIFI_DEVICE *W, ULONG Step);
+VOID WifiStopMark(WIFI_DEVICE *W, ULONG Step);
+/* Before a WiFiCx/NetAdapterCx call: when teardown or a datapath stop is in
+ * progress, record Step (flushed at PASSIVE_LEVEL, noted otherwise). Returns
+ * TRUE when the datapath is down. */
+BOOLEAN WifiCxGuard(WIFI_DEVICE *W, ULONG Step);
+
+/* Datapath and adapter configuration shared by the WiFiCx station adapter. */
+NTSTATUS WifiAdapterCreate(WIFI_DEVICE *W, NETADAPTER_INIT *Init, NETADAPTER *Adapter);
+NTSTATUS WifiAdapterConfigure(WIFI_DEVICE *W, NETADAPTER Adapter);
+
+/* WiFiCx owner (CentauriWifiCx.cpp). WifiCxInitialize is called from device add
+ * after WdfDeviceCreate; it registers the device with WifiCx. WifiCxDeviceInitConfig
+ * is the C bridge to WifiDeviceInitConfig, which only exists in the C++ header. */
+NTSTATUS WifiCxDeviceInitConfig(PWDFDEVICE_INIT Init);
+NTSTATUS WifiCxInitialize(WIFI_DEVICE *W, WDFDEVICE Device);
+NTSTATUS WifiCxSetCapabilities(WIFI_DEVICE *W);
+/* Timer hook, called with Bus.Lock held after WifiPoll: advances a Windows
+ * scan and requests the worker for completions and firmware disconnects. */
+VOID WifiCxTick(WIFI_DEVICE *W);
+VOID WifiCxStop(WIFI_DEVICE *W);
+
+
+/* WDF_DECLARE_CONTEXT_TYPE_WITH_NAME emits `extern "C" extern const ...`, which
+ * clang rejects in C++, so the accessor is declared here and defined in
+ * AppleCentauriWifi.c, where the macro works in C. */
+WIFI_DEVICE *WifiGetContext(WDFOBJECT Object);
+
+#ifdef __cplusplus
+}
+#endif

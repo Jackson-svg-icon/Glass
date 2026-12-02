@@ -34,14 +34,8 @@
   <ItemGroup>
     <ClCompile Include="AppleCentauriWifi.c" />
     <ClCompile Include="..\AppleCentauriCommon\Centauri.c" />
-    <ClCompile Include="..\AppleCentauriCommon\CentauriService.c" />
-    <ClInclude Include="..\AppleCentauriCommon\CentauriNative.h" />
-    <ClCompile Include="..\AppleCentauriCommon\CentauriWifiRxCore.c" />
-    <ClInclude Include="..\AppleCentauriCommon\CentauriWifiRxCore.h" />
     <ClInclude Include="..\AppleCentauriCommon\Centauri.h" />
     <ClCompile Include="CentauriWifiRadio.c" />
-    <ClCompile Include="..\AppleWifiCommon\WifiBss.c" />
-    <ClInclude Include="..\AppleWifiCommon\WifiBss.h" />
     <ClInclude Include="CentauriWifi.h" />
     <ClInclude Include="CentauriWifiIoctl.h" />
     <Inf Include="AppleCentauriWifi.inx"><Architecture>$(InfArch)</Architecture><SpecifyArchitecture>true</SpecifyArchitecture></Inf>
@@ -49,3 +43,4 @@
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
+

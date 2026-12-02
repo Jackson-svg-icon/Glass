@@ -5,39 +5,39 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
-DriverVer = 10/07/2026,0.10.0.0
+DriverVer = 11/17/2026,0.2.1.0
 CatalogFile = AppleCentauriWifi.cat
 PnpLockdown = 1
 
 [Manufacturer]
 %Provider% = Models,NT$ARCH$.10.0...26100
 [Models.NT$ARCH$.10.0...26100]
-%Description% = Install, AURORA\CENTAURI_ALPHA
+%Description% = Install, PCI\VEN_106B&DEV_1902
+%Description% = Install, AURORA\N1ALPHA
 
 [Install.NT]
 CopyFiles = DriverFiles
 AddReg = NetworkRegistration
 Characteristics = 0x84
-; The enumerated child uses the native transport provider, not the PCI bus interface.
+; AURORA\N1ALPHA is a PDO of AppleCentauriBus, not a pci.sys device: NDIS gets
+; PnPBus (15), as for inbox software-bus NetAdapterCx miniports. The adapter is a
+; WiFiCx extensible station: native 802.11 framing, so WlanSvc treats it as WLAN.
 BusType = 15
-*IfType = 6
-*MediaType = 0
+*IfType = 71
+*MediaType = 16
 *PhysicalMediaType = 9
 NumberOfNetworkInterfaces = 1
-*IfConnectorPresent = 0
+*IfConnectorPresent = 1
 *ConnectionType = 1
 *DirectionType = 0
 *AccessType = 2
 *HardwareLoopback = 0
-; Ethernet-framed manual WLAN adapter; no WifiCx/vWiFi bus declaration.
 
 [NetworkRegistration]
 HKR,Ndi,Service,0,"AppleCentauriWifi"
 HKR,Ndi,CoServices,0x00010000,"AppleCentauriWifi"
-; Binding tokens name a protocol edge, not the driver's NDIS API version.
-; Match the working M2 frontend and the Windows TCP/IP lower binding edge.
 HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
-HKR,Ndi\Interfaces,LowerRange,0,"ethernet"
+HKR,Ndi\Interfaces,LowerRange,0,"wlan,ethernet"
 
 [Install.NT.Services]
 AddService = AppleCentauriWifi,0x00000002,Service
@@ -47,10 +47,6 @@ ServiceType = 1
 StartType = 3
 ErrorControl = 1
 ServiceBinary = %13%\AppleCentauriWifi.sys
-AddReg = StartupDiagnostic
-
-[StartupDiagnostic]
-HKR,Parameters,StartupStatus,0x00000001,00,00,00,00,00,00,00,00
 
 [Install.NT.Wdf]
 KmdfService = AppleCentauriWifi,Kmdf
@@ -75,5 +71,5 @@ DriverFiles = 13
 AppleCentauriWifi.sys = 1
 [Strings]
 Provider = "Aurora Silicon"
-Description = "Apple N1 Wi-Fi (manual configuration prototype)"
+Description = "Apple N1 Wi-Fi (WiFiCx station)"
 Disk = "Aurora N1 driver source build"

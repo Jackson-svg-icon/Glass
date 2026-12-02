@@ -5,14 +5,15 @@ Signature = "$WINDOWS NT$"
 Class = Bluetooth
 ClassGuid = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 Provider = %Provider%
-DriverVer = 10/07/2026,0.5.0.0
+DriverVer = 09/10/2026,0.1.0.0
 CatalogFile = AppleCentauriBluetooth.cat
 PnpLockdown = 1
 
 [Manufacturer]
 %Provider% = Models,NT$ARCH$.10.0...26100
 [Models.NT$ARCH$.10.0...26100]
-%Description% = Install, AURORA\CENTAURI_BETA
+%Description% = Install, PCI\VEN_106B&DEV_1903
+%Description% = Install, AURORA\N1BETA
 
 [Install.NT]
 CopyFiles = DriverFiles
@@ -51,3 +52,4 @@ AppleCentauriBluetooth.sys = 1
 Provider = "Aurora Silicon"
 Description = "Apple N1 Bluetooth transport prototype"
 Disk = "Aurora N1 driver source build"
+

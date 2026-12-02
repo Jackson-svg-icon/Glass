@@ -1,23 +1,31 @@
 # AppleCentauriWifi
 
-J714s/M5 Pro Native27 candidate: Alpha ACIPC, WPA2/CCMP, and a NetAdapterCx adapter with explicit admin controls. Windows WLAN Settings integration remains unfinished.
+J813/N1 Windows kernel driver: Alpha ACIPC, a WiFiCx extensible station over
+the firmware's Ethernet-framed packet DMA, and NetAdapterCx packet queues.
 
-The frontend binds a software child exposed by AppleCentauriControl and uses
-its versioned native transport for BAR access, interrupts and DART ownership.
-It builds and links for ARM64 against WDK 26100.6584. The v13 Wi-Fi frontend
-with core v14 passed hardware scan, WPA2 association, DHCP, IPv4/IPv6 interface
-creation, source-bound gateway/public pings, and a DNS-based HTTP transfer on
-October 7, 2026 (`windows-n1-control-v25-receive-filter`). This is a single-boot
-transport result; throughput, power transitions and native WLAN integration
-remain unqualified.
+Read [the source-port status and platform prerequisites](../AppleCentauriCommon/WINDOWS.md)
+before building or attempting installation. The same build produces an ARM64
+`CentauriWifiControl.exe` for administrator `status`, `scan` and `disconnect`.
 
-The v14 candidate additionally passed automatic startup, connection, explicit
-asynchronous disconnect, a new scan, and a second connection in the same RAM
-WinPE boot (`windows-n1-control-v40-wifi-reconnect`). Both connections passed a
-DNS-based HTTP response check. At the second check, all 259 submitted TX packets
-had completed with zero TX failures. The existing rings were retained across
-the link transition. This tests explicit reconnect, not automatic roaming or
-suspend/resume. The [redacted qualification](../../tools/internal/n1/wifi-reconnect-qualification.json)
-records final counters, the Bluetooth coexistence observation and evidence hashes.
+Connecting belongs to Windows. The connect request sent to the firmware is
+keyless (N1-NATIVE-DRIVER-SPEC.md section 3.2), so the firmware runs no
+handshake; the association is reported to Windows as unauthorized and
+Windows' own supplicant runs the WPA2 4-way handshake through an EAPOL-only
+port gate (ethertype 0x888e, EAPOL transmitted on TR24). No control, structure
+or field accepts network credentials. `WDI_SET_ADD_CIPHER_KEYS` is validated
+and then installed: a 16-byte CCMP key becomes `AciSetMasterKey` (0x30000) to
+the firmware, the pairwise key landing opens the port and sends
+`AciHostAuthorization` (0x10) (a group key alone never opens it), and re-keys
+use the same command. Key bytes live
+only in two stack buffers and the command's DMA slot, each scrubbed with
+`RtlSecureZeroMemory` when the command returns. Progress is
+recorded in the device key as `AppleCentauriWifiConnectV2` and
+`AppleCentauriWifiPortV1` (slot meanings in `AppleCentauriWifi.c`; slots 37-40
+report the privacy probe, host authorization and key-install count). See
+[KEY-INSTALL.md](KEY-INSTALL.md) for the exact bytes and the two behaviours still
+unproven on hardware.
 
-Read [current implementation and limits](../AppleCentauriCommon/WINDOWS.md).
+The scan backend has nonblocking begin/step/cancel operations and retains
+bounded raw beacon/probe frames for the real WDK scan TLV encoder. The
+`scan` control remains synchronous and rejects scans while connected. See
+[the scan contract and replay](../../docs/j813-wifi-async-scan.md).
