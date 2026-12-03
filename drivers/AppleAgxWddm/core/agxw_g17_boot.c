@@ -135,10 +135,17 @@ static const uint32_t counter_offsets[AGXW_G17_ROLES][3] = {
     {0x300u, 0x310u, 0x320u},
     {0x1773c0u, 0x1773d0u, 0x1773e0u},
 };
+#define GFX_CONSUMER 0x300u
 #define GFX_PRODUCER 0x320u
+#define CONTROL_RING 0x1ea80u /* shared: 0x1e5c0 + 0x4c0 */
+#define CONTROL_SLOTS 256u
+#define CONTROL_RECORD_SIZE 0x40u
 #define IDLE_RECORD 0x1eac0u /* shared: 0x1e5c0 + 0x4c0 + 0x40 */
-#define IDLE_RECORD_SIZE 0x40u
+#define IDLE_RECORD_SIZE CONTROL_RECORD_SIZE
 #define IDLE_OPCODE 0x0au
+#define TVB_GROW_REPLY_OPCODE 0x08u
+/* 25G76 unshifted Region C power_assert_tally (common26 0xe75 - 4). */
+#define REGION_C_POWER_ASSERT_TALLY 0xe71u
 #define STATUS_A_GFX 0xee40u
 #define REPORT_RECORD 0x48u
 #define REPORT_LIMIT 128u
@@ -173,6 +180,16 @@ static uint8_t ld8(const uint8_t *p, size_t off)
 static void st8(uint8_t *p, size_t off, uint8_t v)
 {
     *(volatile uint8_t *)(p + off) = v;
+}
+static void add32_unaligned(uint8_t *p, size_t off, uint32_t delta)
+{
+    uint32_t v = (uint32_t)ld8(p, off) | ((uint32_t)ld8(p, off + 1u) << 8) |
+                 ((uint32_t)ld8(p, off + 2u) << 16) | ((uint32_t)ld8(p, off + 3u) << 24);
+    v += delta;
+    st8(p, off, (uint8_t)v);
+    st8(p, off + 1u, (uint8_t)(v >> 8));
+    st8(p, off + 2u, (uint8_t)(v >> 16));
+    st8(p, off + 3u, (uint8_t)(v >> 24));
 }
 
 /* Every register, mailbox and TLB access of this file goes through these:
@@ -1194,6 +1211,14 @@ static void log_report(struct agxw_g17_boot *b, uint32_t role, uint32_t channel,
             log->first_recovery = AGXW_G17_REPORT_LOG_CHANNEL0 - 1u;
             e = &log->channel0[AGXW_G17_REPORT_LOG_CHANNEL0 - 1u];
         }
+        else if (type != 1u)
+        {
+            /* Preserve non-stamp events (e.g. TvbGrow=6, ChannelError=7,
+             * ContextKilled=12, FreeListGrow=13) in slots 16..22 without
+             * overwriting early boot stamps [0..15] or first_recovery [23]. */
+            uint32_t tail = 16u + (b->special_ch0_logged++ % (AGXW_G17_REPORT_LOG_CHANNEL0 - 17u));
+            e = &log->channel0[tail];
+        }
         log->channel0_seen++;
     }
     else
@@ -1234,6 +1259,49 @@ static void log_report(struct agxw_g17_boot *b, uint32_t role, uint32_t channel,
             b->perf.events_21d++;
         }
     }
+}
+
+/* Publish DeviceControlOp::TvbGrowReply (opcode 0x08, grew=0) on the primary
+ * device-control ring so M5 firmware immediately triggers a partial render to
+ * reclaim parameter-buffer pages instead of stalling/faulting TA on TVB OOM. */
+static int publish_tvb_grow_reply(struct agxw_g17_boot *b, uint32_t vm_slot, uint32_t buffer_slot,
+                                  uint32_t counter, uint32_t subpipe, uint64_t halt_count)
+{
+    uint8_t *shared = (uint8_t *)b->graph.buffers[AGXW_G17_SHARED_CLUSTER].cpu;
+    uint8_t *rc = (uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu;
+    uint8_t *p = private_cpu(b);
+    uint32_t consumer, producer, next;
+    size_t off;
+
+    if (shared == NULL || p == NULL)
+        return fail(b, AGXW_G17_BOOT_ERR_STATE, 0x08000001u);
+    barrier(b);
+    consumer = ld32(p, GFX_CONSUMER);
+    producer = ld32(p, GFX_PRODUCER);
+    if (consumer >= CONTROL_SLOTS || producer >= CONTROL_SLOTS)
+        return fail(b, AGXW_G17_BOOT_ERR_REPORT,
+                    UINT64_C(0x0800000000000000) | ((uint64_t)producer << 16) | consumer);
+    next = (producer + 1u) % CONTROL_SLOTS;
+    if (next == consumer)
+        return fail(b, AGXW_G17_BOOT_ERR_BUSY, 0x08000000u | producer);
+    off = CONTROL_RING + (size_t)producer * CONTROL_RECORD_SIZE;
+    for (uint32_t i = 0; i < CONTROL_RECORD_SIZE; i += 4u)
+        st32(shared, off + i, 0u);
+    st32(shared, off + 0x00u, TVB_GROW_REPLY_OPCODE);
+    st32(shared, off + 0x04u, 0u); /* grew = 0 -> firmware runs partial render */
+    st32(shared, off + 0x08u, buffer_slot);
+    st32(shared, off + 0x0cu, vm_slot);
+    st32(shared, off + 0x10u, counter);
+    st32(shared, off + 0x14u, subpipe);
+    st32(shared, off + 0x18u, (uint32_t)halt_count);
+    st32(shared, off + 0x1cu, (uint32_t)(halt_count >> 32));
+    if (rc != NULL)
+        add32_unaligned(rc, REGION_C_POWER_ASSERT_TALLY, 1u);
+    barrier(b);
+    st32(p, GFX_PRODUCER, next);
+    barrier(b);
+    b->tvb_grow_replies++;
+    return send(b, AGXW_G17_ROLE_GFX, EP_CONTROL, IDLE_POLICY);
 }
 
 /* Returns 1 when a recovery (type 4) report was drained, 0 otherwise. */
@@ -1278,6 +1346,25 @@ static int drain_reports(struct agxw_g17_boot *b, int *recovery)
                                            (uint64_t)ld32(p, record + 8) << 32;
                         b->signalled[1] |= (uint64_t)ld32(p, record + 12) |
                                            (uint64_t)ld32(p, record + 16) << 32;
+                    }
+                    else if (type == 6u && role == AGXW_G17_ROLE_GFX)
+                    {
+                        /* Event::TvbGrow (channels.rs:65-73): copy fields and advance
+                         * the event consumer before publishing TvbGrowReply (0x08). */
+                        uint32_t vm_slot = ld32(p, record + 4u);
+                        uint32_t buffer_slot = ld32(p, record + 8u);
+                        uint32_t counter = ld32(p, record + 12u);
+                        uint32_t subpipe = ld32(p, record + 16u);
+                        uint64_t halt_count = (uint64_t)ld32(p, record + 20u) |
+                                              ((uint64_t)ld32(p, record + 24u) << 32);
+                        int reply_status;
+                        barrier(b);
+                        st32(p, cursor, (consumer + 1u) % capacity);
+                        reply_status = publish_tvb_grow_reply(b, vm_slot, buffer_slot, counter,
+                                                              subpipe, halt_count);
+                        if (reply_status != 0)
+                            return reply_status;
+                        continue;
                     }
                 }
                 else
@@ -1407,6 +1494,9 @@ static int retire_idle_policy(struct agxw_g17_boot *b)
         if (ld32(shared, IDLE_RECORD + i) != 0u)
             return fail(b, AGXW_G17_BOOT_ERR_BUSY, 2);
     st32(shared, IDLE_RECORD, IDLE_OPCODE);
+    if (b->graph.buffers[AGXW_G17_REGION_C].cpu != NULL)
+        add32_unaligned((uint8_t *)b->graph.buffers[AGXW_G17_REGION_C].cpu,
+                        REGION_C_POWER_ASSERT_TALLY, 1u);
     barrier(b);
     st32(p, GFX_PRODUCER, 2u);
     barrier(b);
@@ -2024,7 +2114,12 @@ static int stop_confirm(struct agxw_g17_boot *b, int accept_faulted)
                 uint32_t status = hw_read32(b, w, 0x48u);
                 b->stop_last[role][0] = control;
                 b->stop_last[role][1] = status;
-                if ((control & 0x30u) == 0u && (status & 0x23u) == 0x22u)
+                /* T8140/T8142 ASCWrap v6 clears CPU_STATUS.RUNNING (bit 0) and
+                 * sets IDLE (bit 5, e.g. 0x6c) on halt without asserting
+                 * STOPPED (bit 1); accept either IDLE or STOPPED once RUNNING
+                 * is clear. */
+                if ((control & 0x30u) == 0u && (status & 0x01u) == 0u &&
+                    ((status & 0x20u) != 0u || (status & 0x02u) != 0u))
                     stopped++;
             }
             if (stopped == AGXW_G17_ROLES) {
@@ -2110,9 +2205,17 @@ int agxw_g17_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
         return status;
     }
     if ((status = power_off_domain(b, PMGR_GPX, &out->power_gpx)) != 0) {
-        out->step = AGXW_G17_GPU_OFF_STEP_POWER;
-        out->domain = PMGR_GPX;
-        return status;
+        /* On T8142 (M5), PMGR_GPX is already ACTIVE (0x1f0023ff) at cold boot
+         * even while PMGR_GFX is PWRGATE (0x0f002300) and stays hardware-pinned
+         * ON. Once both ASC CPUs are confirmed halted and PMGR_GFX is confirmed
+         * OFF (PS_PWRGATE), treat a pre-existing always-on GPX as confirmed so
+         * fault/TDR GPU-off does not bugcheck with 0x116 (G17H, step=3). */
+        if (PS_ACTUAL(b->trace.power_before[0]) != PS_ACTIVE ||
+            PS_ACTUAL(b->trace.power_before[1]) != PS_PWRGATE) {
+            out->step = AGXW_G17_GPU_OFF_STEP_POWER;
+            out->domain = PMGR_GPX;
+            return status;
+        }
     }
     b->running = 0;
     b->powered_off = 1;
@@ -2197,7 +2300,8 @@ void agxw_g17_boot_read_stopped(struct agxw_g17_boot *b, struct agxw_g17_stopped
                 uint32_t w = r == 0 ? AGXW_G17_WINDOW_GFX : AGXW_G17_WINDOW_GFX1;
                 out->cpu_control[r] = hw_read32(b, w, 0x44u);
                 out->cpu_status[r] = hw_read32(b, w, 0x48u);
-                if ((out->cpu_control[r] & 0x30u) != 0u || (out->cpu_status[r] & 0x23u) != 0x22u)
+                if ((out->cpu_control[r] & 0x30u) != 0u || (out->cpu_status[r] & 0x01u) != 0u ||
+                    ((out->cpu_status[r] & 0x20u) == 0u && (out->cpu_status[r] & 0x02u) == 0u))
                     out->flags |= AGXW_G17_STOPPED_NOT_QUIESCED;
             }
             if (out->flags == 0u)

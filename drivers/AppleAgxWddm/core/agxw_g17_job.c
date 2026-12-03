@@ -949,12 +949,40 @@ static int translate_to(struct agxw_g17_job *j, const void *payload, size_t byte
     return 0;
 }
 
+static int apply_render_resource_plan(struct agxw_g17_job *j,
+                                      struct agxw_g17_render_controls *controls,
+                                      uint64_t usc_required[2],
+                                      const struct agxw_g17_render_resource_plan *plan,
+                                      struct agxw_g17_job_refusal *refusal)
+{
+    if (controls == NULL || usc_required == NULL || plan == NULL || !plan->valid)
+        return 0;
+    controls->ta.resource_flags = plan->ta_resource_flags;
+    controls->ta.ptc_max = plan->ta_ptc_max;
+    controls->fragment.resource_flags = plan->fragment_resource_flags;
+    controls->fragment.ptc_max = plan->fragment_ptc_max;
+    if (plan->ta_minimum_bytes > usc_required[0])
+        usc_required[0] = plan->ta_minimum_bytes;
+    if (plan->fragment_minimum_bytes > usc_required[1])
+        usc_required[1] = plan->fragment_minimum_bytes;
+    if (usc_required[0] == 0u || usc_required[0] > USC_CAPACITY ||
+        usc_required[1] == 0u || usc_required[1] > USC_CAPACITY)
+    {
+        if (refusal != NULL)
+            refusal->job_check = AGXW_G17_JOB_CHECK_USC;
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
+    }
+    return 0;
+}
+
 /* Item 81 (open): the first command, with the evidence (0.19.18.0). */
 static int translate(struct agxw_g17_job *j, const void *payload, size_t bytes)
 {
     memset(&j->refusal, 0, sizeof(j->refusal));
     j->refusal.status = translate_to(j, payload, bytes, &j->parameters, &j->controls,
                                      j->usc_required, &j->refusal);
+    if (j->refusal.status == 0 && payload != NULL && bytes >= AGXW_G17_UAPI_RENDER_SIZE)
+        j->sample_size = ((const uint8_t *)payload)[0x9fu];
     return j->refusal.status;
 }
 
@@ -972,6 +1000,8 @@ static int check_command(struct agxw_g17_job *j, const void *command, size_t com
     r->retained[3] = was->utile_config, r->retained[4] = was->tib_blocks;
     status = translate_to(j, command, command_bytes, &j->next_parameters, &j->next_controls,
                           j->next_usc_required, r);
+    if (status == 0 && command != NULL && command_bytes >= AGXW_G17_UAPI_RENDER_SIZE)
+        j->next_sample_size = ((const uint8_t *)command)[0x9fu];
     if (status == 0 && compare)
     {
         r->compared = 1;
@@ -1371,7 +1401,23 @@ static int encode_descriptors_slot(struct agxw_g17_job *j, uint32_t slot, uint8_
     put8(ta, 0x85f, 7u);
     put32(ta, 0x892, 0);
     put8(ta, 0x932, 0);
-    put32(fragment, 0x1fb0, 8u);
+    /* +0x1fb0 encodes tile-buffer bytes-per-sample: 8 for tib_blocks <= 4
+     * (preserving the reference 256x256 descriptor bytes), sample_size_B for
+     * 2x/4x MSAA (e.g. 16 B/sample for R16G16B16A16_SFLOAT HDR MSAA), and
+     * tib_blocks * 2 (matching agxw_g17_render.c +0x1fac = tib << 33 | 0x300)
+     * for MRT/HDR single-sample passes up to AGXW_G17_JOB_TIB_BLOCKS_MAX. */
+    {
+        const uint32_t msaa_samples = 1u << (uint32_t)(j->parameters.utile_config & 3u);
+        uint32_t tib_bps = 8u;
+        if (msaa_samples > 1u) {
+            if (j->sample_size > 8u)
+                tib_bps = j->sample_size;
+        } else if (j->parameters.tib_blocks > 4u &&
+                   j->parameters.tib_blocks <= AGXW_G17_JOB_TIB_BLOCKS_MAX) {
+            tib_bps = (uint32_t)(j->parameters.tib_blocks << 1);
+        }
+        put32(fragment, 0x1fb0, tib_bps);
+    }
     put8(fragment, 0x21cc, 0);
     put8(fragment, 0x222d, 0);
     return 0;
@@ -2917,8 +2963,9 @@ int agxw_g17_job_read_compute_timestamps(const struct agxw_g17_job *j, uint32_t 
                                                  end_out);
 }
 
-int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t command_bytes,
-                        uint64_t tag, const struct agxw_g17_job_expect *expect)
+int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t command_bytes,
+                           const struct agxw_g17_render_resource_plan *render_plan, uint64_t tag,
+                           const struct agxw_g17_job_expect *expect)
 {
     struct agxw_g17_job_generation *g;
     uint32_t generation, slot;
@@ -2930,6 +2977,14 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
 
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
+    if (render_plan != NULL && render_plan->valid &&
+        (render_plan->ta_minimum_bytes > USC_CAPACITY ||
+         render_plan->fragment_minimum_bytes > USC_CAPACITY))
+    {
+        memset(&j->refusal, 0, sizeof(j->refusal));
+        j->refusal.job_check = AGXW_G17_JOB_CHECK_USC;
+        return fail(j, AGXW_G17_JOB_ERR_TRANSLATE, 5);
+    }
     pipelined = j->inflight_count > 0u;
     {
         const uint32_t expected_prep_gen = pipelined ? j->submitted_generation : j->generation;
@@ -2947,7 +3002,7 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
     {
         if (pipelined)
             return AGXW_G17_JOB_ERR_STATE;
-        status = agxw_g17_job_prepare_graphics(j, command, command_bytes);
+        status = agxw_g17_job_prepare_graphics_ex(j, command, command_bytes, render_plan);
         if (status != 0)
             return status;
     }
@@ -3059,8 +3114,12 @@ int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t comm
         }
         j->parameters = j->next_parameters;
         j->controls = j->next_controls;
+        j->sample_size = j->next_sample_size;
         j->usc_required[0] = j->next_usc_required[0];
         j->usc_required[1] = j->next_usc_required[1];
+        if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
+                                                 &j->refusal)) != 0)
+            goto failed;
         j->needs_command = 0;
         /* The driver objects' addresses, as build() applied them to generation 1. */
         if ((status = apply_owned_state_slot(j, slot)) != 0)
@@ -3136,6 +3195,12 @@ failed:
     }
     inflight_clear(j);
     return status;
+}
+
+int agxw_g17_job_submit(struct agxw_g17_job *j, const void *command, size_t command_bytes,
+                        uint64_t tag, const struct agxw_g17_job_expect *expect)
+{
+    return agxw_g17_job_submit_ex(j, command, command_bytes, NULL, tag, expect);
 }
 
 /* ---- Queue 12: compute (0.19.20.0, FAILURE-MODES-g17-compute.md N) ------------------------ */
@@ -3546,6 +3611,28 @@ int agxw_g17_job_check_compute_vm(struct agxw_g17_job *j, struct agxw_kernel_uat
         j->compute_prepared_vm = mapper;
         j->compute_prepared = t;
     }
+    return status;
+}
+
+int agxw_g17_job_check_render_vm(struct agxw_g17_job *j, struct agxw_kernel_uat_mapper *mapper,
+                                 const void *payload, size_t bytes)
+{
+    struct agxw_kernel_uat_mapper *saved;
+    struct agxw_g17_job_trace saved_trace;
+    int status;
+    if (j == NULL)
+        return AGXW_G17_JOB_ERR_ARGUMENT;
+    clear_prepared_command(j);
+    memset(&j->refusal, 0, sizeof(j->refusal));
+    if (!j->published || j->faulted || mapper == NULL || !mapper->configured ||
+        mapper->geometry_id != 1u)
+        return AGXW_G17_JOB_ERR_STATE;
+    saved = j->vm;
+    saved_trace = j->trace;
+    j->vm = mapper;
+    status = check_command(j, payload, bytes, 0, &j->refusal);
+    j->vm = saved;
+    j->trace = saved_trace;
     return status;
 }
 
@@ -4314,7 +4401,8 @@ static int claim_context(struct agxw_g17_job *j)
     return 0;
 }
 
-static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_bytes);
+static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_bytes,
+                      const struct agxw_g17_render_resource_plan *render_plan);
 
 static int build(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle)
 {
@@ -4324,16 +4412,20 @@ static int build(struct agxw_g17_job *j, const struct agxw_g17_bundle *bundle)
     enter(j, AGXW_G17_JOB_STAGE_USER_PAGES);
     if ((status = load_bundle(j, bundle)) != 0)
         return status;
-    return build_rest(j, &triangle_command, sizeof(triangle_command));
+    return build_rest(j, &triangle_command, sizeof(triangle_command), NULL);
 }
 
 /* Everything after the client pages: translate the first command, then the
  * driver objects, job graph and queues. */
-static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_bytes)
+static int build_rest(struct agxw_g17_job *j, const void *first, size_t first_bytes,
+                      const struct agxw_g17_render_resource_plan *render_plan)
 {
     int status;
     enter(j, AGXW_G17_JOB_STAGE_TRANSLATE);
     if ((status = translate(j, first, first_bytes)) != 0)
+        return status;
+    if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
+                                             &j->refusal)) != 0)
         return status;
     if ((status = claim_context(j)) != 0)
         return status;
@@ -5082,7 +5174,8 @@ static int build_cold(struct agxw_g17_job *j, const void *payload, size_t bytes)
     return 0;
 }
 
-int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, size_t bytes)
+int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *command, size_t bytes,
+                                     const struct agxw_g17_render_resource_plan *render_plan)
 {
     int status;
     int pipelined;
@@ -5105,6 +5198,9 @@ int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, s
         if (command == NULL)
             return j->needs_command ? AGXW_G17_JOB_ERR_STATE : 0;
         status = check_command(j, command, bytes, 0, &j->refusal);
+        if (status == 0)
+            status = apply_render_resource_plan(j, &j->next_controls, j->next_usc_required,
+                                                render_plan, &j->refusal);
         j->trace.failed_stage = saved_stage;
         j->trace.status = saved_status;
         j->trace.detail = saved_detail;
@@ -5140,7 +5236,11 @@ int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, s
         return status;
     j->parameters = j->next_parameters;
     j->controls = j->next_controls;
+    j->sample_size = j->next_sample_size;
     memcpy(j->usc_required, j->next_usc_required, sizeof(j->usc_required));
+    if ((status = apply_render_resource_plan(j, &j->controls, j->usc_required, render_plan,
+                                             &j->refusal)) != 0)
+        return status;
     /* No job backing-release API: a failed extension is terminal and retained. */
     if ((status = build_parameter_buffer(j)) != 0 || (status = build_target(j)) != 0 ||
         (status = validate_user_objects(j)) != 0 || (status = apply_owned_state(j)) != 0 ||
@@ -5162,9 +5262,15 @@ int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, s
     return 0;
 }
 
+int agxw_g17_job_prepare_graphics(struct agxw_g17_job *j, const void *command, size_t bytes)
+{
+    return agxw_g17_job_prepare_graphics_ex(j, command, bytes, NULL);
+}
+
 static int job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
-                      const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes, int cold)
+                      const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes,
+                      const struct agxw_g17_render_resource_plan *render_plan, int cold)
 {
     struct agxw_g17_job_generation *g;
     int status;
@@ -5214,7 +5320,7 @@ static int job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
     }
     /* Item 81: the first command translates against the client's mappings
      * before anything is allocated. */
-    if ((status = build_rest(job, first, first_bytes)) != 0)
+    if ((status = build_rest(job, first, first_bytes, render_plan)) != 0)
     {
         job->trace.retained = job->trace.allocations != 0u;
         return status;
@@ -5232,18 +5338,26 @@ static int job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
     return 0;
 }
 
+int agxw_g17_job_open_ex(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+                         const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
+                         const struct agxw_g17_job_vm *vm, const void *first, size_t bytes,
+                         const struct agxw_g17_render_resource_plan *render_plan)
+{
+    return job_open(j, boot, ops, gfx, vm, first, bytes, render_plan, 0);
+}
+
 int agxw_g17_job_open(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
                        const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
                        const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
 {
-    return job_open(j, boot, ops, gfx, vm, first, bytes, 0);
+    return job_open(j, boot, ops, gfx, vm, first, bytes, NULL, 0);
 }
 
 int agxw_g17_job_open_compute(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
                                const struct agxw_g17_job_ops *ops, const uint8_t *gfx,
                                const struct agxw_g17_job_vm *vm, const void *first, size_t bytes)
 {
-    return job_open(j, boot, ops, gfx, vm, first, bytes, 1);
+    return job_open(j, boot, ops, gfx, vm, first, bytes, NULL, 1);
 }
 
 int agxw_g17_job_run_triangle(struct agxw_g17_job *job, struct agxw_g17_boot *boot,

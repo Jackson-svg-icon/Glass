@@ -1150,6 +1150,9 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
         store_p.partial_depth_flags =
             p->depth_flags | (p->depth_buffer != 0u ? (UINT64_C(1) << 19) : 0u) |
             (p->stencil_buffer != 0u ? (UINT64_C(1) << 18) : 0u);
+        /* Linux g17/fw/render.rs:1085-1091: partial store forces empty tiles
+         * when either stored ZLS address (depth or stencil) exists. */
+        store_p.tile_config |= UINT64_C(0x10000);
         load_p.partial_depth_flags =
             p->depth_flags | (p->depth_buffer != 0u ? (UINT64_C(1) << 15) : 0u) |
             (p->stencil_buffer != 0u ? (UINT64_C(1) << 14) : 0u);
@@ -1162,6 +1165,13 @@ int agxw_g17_build_fragment_descriptor_base(const struct agxw_g17_render_paramet
         (e = agxw_g17_build_partial_resume_registers(p, &c, resume)) != 0 ||
         (e = agxw_g17_build_partial_load_registers(&load_p, &c, load)) != 0)
         return e;
+    /* Linux g17/fw/render.rs:1012-1014: partial load must process empty tiles
+     * so the main end-of-tile program resolves tiles drawn in earlier segments. */
+    for (size_t i = 0; i < AGXW_G17_PARTIAL_LOAD_REGISTER_COUNT; i++)
+    {
+        if (load[i].number == 0x10039u)
+            load[i].value |= UINT64_C(0x10000);
+    }
     programs.main = main_program;
     programs.main_count = AGXW_G17_FRAGMENT_REGISTER_COUNT;
     programs.store = store;

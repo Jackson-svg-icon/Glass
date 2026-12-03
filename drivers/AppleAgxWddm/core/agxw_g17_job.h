@@ -442,12 +442,11 @@ enum agxw_g17_job_mismatch {
 };
 #define AGXW_G17_JOB_COMPARED 5u
 #define AGXW_G17_JOB_CHECK_USC 5u /* translate_to's own check: the USC sizes */
-/* 0.19.19.0 (FAILURE-MODES-stage1-tib.md): tib_blocks is no longer compared
- * (it sizes nothing and every generation with a command re-encodes it), and
- * translate_to refuses one above this, at open and at submit: fragment
- * +0x1fb0 is forced to 8 bytes per sample, tib 4's value. The refusal's
- * evidence is mismatch TIB_BLOCKS with both values and compared 0. */
-#define AGXW_G17_JOB_TIB_BLOCKS_MAX 4u
+/* Maximum single-sample tib_blocks admitted per render submit.
+ * AGXW_G17_TRANSLATE_TILE_CAPACITY (32768) / 2048 = 16 blocks covers MRT/HDR
+ * deferred passes (e.g. 24-32 B/sample on 32x32 tiles); +0x1fb0 is encoded as
+ * max(8, tib_blocks * 2) in encode_descriptors_slot(). */
+#define AGXW_G17_JOB_TIB_BLOCKS_MAX 16u
 /* 0.19.20.0 (FAILURE-MODES-g17-compute.md N): a compute refusal's evidence has
  * job_check AGXW_G17_JOB_CHECK_COMPUTE and one of these in detail.step (the
  * render translator's steps are 0..6). command[] = stream base, stream end,
@@ -645,7 +644,9 @@ struct agxw_g17_job {
     const struct agxw_kernel_uat_mapper *compute_prepared_vm;
     struct agxw_g17_translated_compute compute_prepared;
     uint8_t compute_reg_valid;
-    uint8_t reserved_compute_reg[3];
+    uint8_t sample_size;
+    uint8_t next_sample_size;
+    uint8_t reserved_compute_reg;
     struct agxw_g17_compute_registration compute_reg_cached;
     uint8_t compute_desc_staging[AGXW_G17_COMPUTE_DESCRIPTOR_BYTES];
     /* Heap-resident scratch buffers for collect/scrub/rebind object census so
@@ -794,6 +795,10 @@ int agxw_g17_job_pool_take(struct agxw_g17_job_pool *pool, uint32_t purpose, uin
 int agxw_g17_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
                       const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes);
+int agxw_g17_job_open_ex(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
+                         const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
+                         const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes,
+                         const struct agxw_g17_render_resource_plan *render_plan);
 
 /* Item 90 (render-start FAILURE-MODEL.md A11, boot 98): one job graph per
  * boot. Its kernel VAs (graph, signals, queues, job list, SKSM rings and
@@ -900,6 +905,9 @@ int agxw_g17_job_scrub_enforced(const struct agxw_g17_job *job);
  * after the first write faults the session. */
 int agxw_g17_job_submit(struct agxw_g17_job *job, const void *command, size_t command_bytes,
                         uint64_t tag, const struct agxw_g17_job_expect *expect);
+int agxw_g17_job_submit_ex(struct agxw_g17_job *job, const void *command, size_t command_bytes,
+                           const struct agxw_g17_render_resource_plan *render_plan, uint64_t tag,
+                           const struct agxw_g17_job_expect *expect);
 /* Translate a command; compare = 1 additionally diagnoses differences from
  * job->parameters for the historical fixed-shape refusal replay. Production
  * submit uses compare = 0 plus the owned target-rebuild admission,
@@ -925,6 +933,12 @@ int agxw_g17_job_check_compute(struct agxw_g17_job *job, const void *payload, si
 int agxw_g17_job_check_compute_vm(struct agxw_g17_job *job,
                                   struct agxw_kernel_uat_mapper *mapper,
                                   const void *payload, size_t bytes);
+/* Pre-queue render admission check against an incoming VM's mapper (mirrors
+ * agxw_g17_job_check_compute_vm so refused renders fail synchronously at
+ * SubmitCommandVirtual rather than poisoning the shared job when drained). */
+int agxw_g17_job_check_render_vm(struct agxw_g17_job *job,
+                                 struct agxw_kernel_uat_mapper *mapper,
+                                 const void *payload, size_t bytes);
 /* The compute evidence's common fields (job may be NULL: compute before any
  * render job): status, translate_status, job_check, step, the payload's
  * command[0..2] and retained[0..3] (see AGXW_G17_JOB_CHECK_COMPUTE). The
@@ -983,6 +997,8 @@ int agxw_g17_job_open_compute(struct agxw_g17_job *, struct agxw_g17_boot *,
  * The KMD must refresh its census when retired_target_count changes, before
  * submit. Partial allocation/mapping errors fault and retain the whole job. */
 int agxw_g17_job_prepare_graphics(struct agxw_g17_job *, const void *, size_t);
+int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *, const void *, size_t,
+                                     const struct agxw_g17_render_resource_plan *);
 /* Complete census or zero; never a truncated/partially valid list. */
 uint32_t agxw_g17_job_collect_objects(struct agxw_g17_job *,
                                      const struct agxw_g17_job_object **, uint32_t);

@@ -26,8 +26,25 @@
 extern "C" {
 #endif
 
-/* enum drm_asahi_cmd_type auxiliary software commands (asahi_drm.h:1023). */
+/* enum drm_asahi_cmd_type auxiliary software commands (asahi_drm.h:1020-1023). */
+#define AGXW_G17_UAPI_CMD_SET_RENDER_RESOURCES 5u
 #define AGXW_G17_UAPI_CMD_SET_COMPUTE_RESOURCES 6u
+
+/* struct drm_asahi_render_program (asahi_drm.h:1233, 40 bytes). */
+struct agxw_g17_uapi_render_program {
+    uint32_t stage;
+    uint32_t primary_bytes;
+    uint32_t secondary_bytes;
+    uint32_t linked_bytes;
+    uint32_t minimum_primary_bytes;
+    uint32_t auxiliary_count;
+    uint32_t threadgroup_bytes;
+    uint32_t imageblock_bytes;
+    uint32_t multisample_bytes;
+    uint32_t flags;
+};
+
+_Static_assert(sizeof(struct agxw_g17_uapi_render_program) == 40u, "render_program size");
 
 /* struct drm_asahi_compute_program (asahi_drm.h:1209, 28 bytes). */
 struct agxw_g17_uapi_compute_program {

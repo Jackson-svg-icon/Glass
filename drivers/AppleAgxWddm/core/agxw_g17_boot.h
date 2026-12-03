@@ -490,6 +490,8 @@ struct agxw_g17_boot {
     struct agxw_g17_waits_record waits; /* AgxwG17Waits */
     uint32_t wait_polls;                /* the current wait's failed condition tests */
     uint32_t current_effort;            /* last RegionC + 0xe4 host effort (0..0x10000) */
+    uint32_t special_ch0_logged;        /* rotating slot index for non-stamp ch0 events */
+    uint32_t tvb_grow_replies;          /* DeviceControlOp::TvbGrowReply (0x08) sent */
 };
 
 /* GPU registers read after a failure, once both CPUs are stopped (items

@@ -135,12 +135,14 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
      * residency budgets): zero, "no driver limit". */
     out->memory_limit = 0u;
     out->client_memory_limit = 0u;
-    /* gpu.rs feature_flags. Advertise M5 compute features implemented by the
-     * J813 G17 compute path: SOFT_FAULTS, COMPUTE_MATRIX (16x16x16 AGX3C
-     * matrix ops), COMPUTE_RESOURCES (SET_COMPUTE_RESOURCES per-dispatch
+    /* gpu.rs feature_flags. Advertise M5 render/compute features implemented by
+     * the J813 G17 path: SOFT_FAULTS, RENDER_RESOURCES (SET_RENDER_RESOURCES
+     * per-program TA/fragment USC storage planning), COMPUTE_MATRIX (16x16x16
+     * AGX3C matrix ops), COMPUTE_RESOURCES (SET_COMPUTE_RESOURCES per-dispatch
      * USC storage planning), and COMPUTE_VISIBLE_COMPLETION (memory-scoped
      * strong completion flush on CDM streams). */
     out->features = AGXW_G17_FEATURE_SOFT_FAULTS |
+                    AGXW_G17_FEATURE_RENDER_RESOURCES |
                     AGXW_G17_FEATURE_COMPUTE_MATRIX |
                     AGXW_G17_FEATURE_COMPUTE_RESOURCES |
                     AGXW_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION;

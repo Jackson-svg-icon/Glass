@@ -13,6 +13,7 @@
 #define AGXW_J813_NP_HEADER_BYTES 8u    /* struct ntasi_kmd_uapi_cmd_header */
 #define AGXW_J813_NP_CMD_RENDER 0u      /* NTASI_KMD_UAPI_CMD_RENDER */
 #define AGXW_J813_NP_CMD_COMPUTE 1u     /* NTASI_KMD_UAPI_CMD_COMPUTE */
+#define AGXW_J813_NP_SET_RENDER_RES 5u  /* DRM_ASAHI_SET_RENDER_RESOURCES */
 #define AGXW_J813_NP_SET_COMPUTE_RES 6u /* DRM_ASAHI_SET_COMPUTE_RESOURCES */
 #define AGXW_J813_NP_V6 6u              /* AGXW_SUBMIT_PRIVATE_VERSION_V6 */
 #define AGXW_J813_NP_V6_BYTES 32u       /* struct agxw_submit_private_v6 */
@@ -37,6 +38,17 @@ uint32_t agxw_j813_np_classify(const uint8_t *cmd, uint32_t cmd_bytes, const uin
             kind = AGXW_J813_NP_RENDER;
         else if (type == AGXW_J813_NP_CMD_COMPUTE)
             kind = AGXW_J813_NP_COMPUTE;
+        else if (type == AGXW_J813_NP_SET_RENDER_RES) {
+            const uint32_t res_size = (uint32_t)cmd[2] | ((uint32_t)cmd[3] << 8);
+            const uint32_t next_off = AGXW_J813_NP_HEADER_BYTES + res_size;
+            if (next_off >= AGXW_J813_NP_HEADER_BYTES &&
+                next_off + AGXW_J813_NP_HEADER_BYTES <= cmd_bytes) {
+                const uint32_t next_type =
+                    (uint32_t)cmd[next_off] | ((uint32_t)cmd[next_off + 1u] << 8);
+                if (next_type == AGXW_J813_NP_CMD_RENDER)
+                    kind = AGXW_J813_NP_RENDER;
+            }
+        }
         else if (type == AGXW_J813_NP_SET_COMPUTE_RES) {
             const uint32_t res_size = (uint32_t)cmd[2] | ((uint32_t)cmd[3] << 8);
             const uint32_t next_off = AGXW_J813_NP_HEADER_BYTES + res_size;

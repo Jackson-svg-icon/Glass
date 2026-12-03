@@ -476,12 +476,13 @@ cdd_fail:
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
                                      AGXW_FLIP_REJECT_CONTEXT_KIND, NULL);
     }
-    if (!pPresent->Flags.Flip && !pPresent->Flags.RedirectedFlip) {
+    if (!pPresent->Flags.Flip && !pPresent->Flags.RedirectedFlip &&
+        !pPresent->Flags.Blt) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_NOT_FLIP);
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
                                      AGXW_FLIP_REJECT_NOT_FLIP, NULL);
     }
-    if ((pPresent->Flags.Value & ~(UINT32_C(0x0000200c))) != 0u) {
+    if ((pPresent->Flags.Value & ~(UINT32_C(0x0000200d))) != 0u) {
         AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_FLAGS);
         return AgxwFlipPresentFinish(adapter, pPresent, STATUS_INVALID_PARAMETER,
                                      AGXW_FLIP_REJECT_FLAGS, NULL);

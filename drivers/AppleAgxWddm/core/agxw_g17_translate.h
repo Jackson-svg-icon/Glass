@@ -303,6 +303,31 @@ struct agxw_g17_translate_detail
     uint64_t range_size;
 };
 
+/* Per-render resource plan derived from DRM_ASAHI_SET_RENDER_RESOURCES
+ * (Linux g17/fw/m5/render_demand.rs + g17/render_resources.rs). */
+#define AGXW_G17_RENDER_PLAN_EINVAL (-22)
+#define AGXW_G17_RENDER_PLAN_ENOTSUPP (-95)
+
+struct agxw_g17_render_resource_plan
+{
+    uint8_t valid;
+    uint64_t ta_resource_flags;       /* 0x0d499 register value */
+    uint32_t ta_ptc_max;              /* 0x0a5a1 high 32-bit pressure, clamped [96, 512] */
+    uint64_t ta_minimum_bytes;        /* minimum TA USC bytes required */
+    uint64_t fragment_resource_flags; /* 0x0d491 register value */
+    uint32_t fragment_ptc_max;        /* 0x0a5a9 high 32-bit pressure, clamped [96, 512] */
+    uint64_t fragment_minimum_bytes;  /* minimum Fragment USC bytes required */
+};
+
+/* Parse and plan a DRM_ASAHI_SET_RENDER_RESOURCES payload for J813 M5
+ * (1 cluster, 10 cores, floor=96, active_kicks=4). Returns 0 on success
+ * (with out->valid = 1), AGXW_G17_RENDER_PLAN_EINVAL on malformed input or
+ * overflow, or AGXW_G17_RENDER_PLAN_ENOTSUPP if minimum USC demand exceeds
+ * usc_capacity_bytes (when nonzero). */
+int agxw_g17_render_plan_resources(const uint8_t *payload, size_t bytes,
+                                   uint64_t usc_capacity_bytes,
+                                   struct agxw_g17_render_resource_plan *out);
+
 int agxw_g17_translate_render_detail(const uint8_t *payload, size_t bytes,
                                      const struct agxw_g17_attachment_list *vertex_attachments,
                                      const struct agxw_g17_attachment_list *fragment_attachments,

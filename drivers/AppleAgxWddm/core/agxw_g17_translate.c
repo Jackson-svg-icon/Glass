@@ -482,15 +482,23 @@ int agxw_g17_admit_reference_render(const struct agxw_g17_render_command *comman
     switch (command->samples)
     {
     case 1:
-        sample_layout = command->utile_width == 32u && command->utile_height == 32u;
+        sample_layout = (command->utile_width == 32u && command->utile_height == 32u) ||
+                        (command->utile_width == 32u && command->utile_height == 16u) ||
+                        (command->utile_width == 16u && command->utile_height == 16u);
         break;
     case 2:
-        sample_layout = command->utile_width == 32u && command->utile_height == 32u &&
-                        command->sample_size == 8u && command->multisample_control == 0x44ccu;
+        sample_layout = ((command->utile_width == 32u && command->utile_height == 32u) ||
+                         (command->utile_width == 32u && command->utile_height == 16u) ||
+                         (command->utile_width == 16u && command->utile_height == 16u)) &&
+                        command->sample_size >= 8u && command->sample_size <= 64u &&
+                        (command->sample_size & 7u) == 0u &&
+                        command->multisample_control == 0x44ccu;
         break;
     case 4:
-        sample_layout = command->utile_width == 32u && command->utile_height == 16u &&
-                        command->sample_size == 8u &&
+        sample_layout = ((command->utile_width == 32u && command->utile_height == 16u) ||
+                         (command->utile_width == 16u && command->utile_height == 16u)) &&
+                        command->sample_size >= 8u && command->sample_size <= 32u &&
+                        (command->sample_size & 7u) == 0u &&
                         command->multisample_control == UINT64_C(0xeaa26e26);
         break;
     default:
@@ -816,4 +824,345 @@ int agxw_g17_translate_render_detail(const uint8_t *payload, size_t bytes,
                                   usc_required);
     detail->step = step_of(e);
     return e;
+}
+
+/* ---- DRM_ASAHI_SET_RENDER_RESOURCES planning (Linux g17/fw/m5/render_demand.rs
+ * + g17/render_resources.rs::M5Policy::plan for J813 M5) ---------------------- */
+
+static int rp_add_u64(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a > UINT64_MAX - b)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    *out = a + b;
+    return 0;
+}
+
+static int rp_mul_u64(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a != 0u && b > UINT64_MAX / a)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    *out = a * b;
+    return 0;
+}
+
+static int rp_pages_u64(uint64_t value, uint64_t size, uint64_t *out)
+{
+    uint64_t sum = 0u;
+    if (size == 0u || rp_add_u64(value, size - 1u, &sum) != 0)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    *out = sum / size;
+    return 0;
+}
+
+struct rp_fragment_params
+{
+    uint32_t pressure;
+    uint32_t page_units;
+    uint32_t large_units;
+    uint32_t auxiliary_units;
+    uint32_t primary_large;
+    uint32_t secondary_large;
+};
+
+struct rp_tile_params
+{
+    uint32_t pressure;
+    uint32_t page_units;
+    uint32_t large_units;
+    uint32_t threadgroup_large;
+    uint32_t imageblock_large;
+    uint32_t multisample_large;
+};
+
+struct rp_stage_demand
+{
+    uint32_t counts[5];
+    uint32_t minimum_pages;
+    uint32_t ideal_pages;
+    uint32_t pressure;
+};
+
+static int rp_fragment_storage_params(uint32_t primary_bytes, uint32_t secondary_bytes,
+                                      uint32_t linked_bytes, uint32_t min_primary_bytes,
+                                      uint32_t auxiliary_count, struct rp_fragment_params *out)
+{
+    uint64_t sum_p = 0u, primary = 0u, secondary = 0u;
+    uint64_t primary_large = 0u, secondary_large = 0u;
+    uint64_t p_small = 0u, s_small = 0u, small = 0u, large = 0u;
+    uint64_t aux_raw = 0u, aux_val = 0u, reserved = 0u;
+    uint64_t aux_small = 0u, aux_large = 0u, res_small = 0u, res_large = 0u;
+    uint64_t t1 = 0u, t2 = 0u, t3 = 0u, t4 = 0u, pressure = 0u, page_units = 0u, aux_units = 0u;
+
+    if (rp_add_u64(primary_bytes, linked_bytes, &sum_p) != 0)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    if (min_primary_bytes > sum_p)
+        sum_p = min_primary_bytes;
+    if (rp_mul_u64(sum_p, 32u, &primary) != 0 ||
+        rp_add_u64(primary, 0x4380u, &primary) != 0 ||
+        rp_mul_u64(secondary_bytes, 32u, &secondary) != 0 ||
+        rp_pages_u64(primary, 0x10000u, &primary_large) != 0 ||
+        rp_pages_u64(secondary, 0x10000u, &secondary_large) != 0 ||
+        rp_pages_u64(primary, 0x1000u, &p_small) != 0 ||
+        rp_pages_u64(secondary, 0x1000u, &s_small) != 0 ||
+        rp_add_u64(p_small, s_small, &small) != 0 ||
+        rp_add_u64(primary_large, secondary_large, &large) != 0 ||
+        rp_mul_u64(auxiliary_count, 128u, &aux_raw) != 0)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    if (aux_raw != 0u)
+    {
+        aux_val = aux_raw | UINT64_C(64);
+        reserved = (aux_raw > 0x4000u ? aux_raw : 0x4000u) | UINT64_C(64);
+    }
+    if (rp_pages_u64(aux_val, 0x1000u, &aux_small) != 0 ||
+        rp_pages_u64(aux_val, 0x10000u, &aux_large) != 0 ||
+        rp_pages_u64(reserved, 0x1000u, &res_small) != 0 ||
+        rp_pages_u64(reserved, 0x10000u, &res_large) != 0 ||
+        rp_mul_u64(small, 96u, &t1) != 0 ||
+        rp_mul_u64(large, 10u, &t2) != 0 ||
+        rp_mul_u64(aux_small, 64u, &t3) != 0 ||
+        rp_mul_u64(aux_large, 5u, &t4) != 0 ||
+        rp_add_u64(t1, t2, &t1) != 0 ||
+        rp_add_u64(t3, t4, &t3) != 0 ||
+        rp_add_u64(t1, t3, &pressure) != 0 ||
+        rp_add_u64(small, large, &page_units) != 0 ||
+        rp_add_u64(res_small, res_large, &aux_units) != 0)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    if (pressure > UINT32_MAX || page_units > UINT32_MAX || large > UINT32_MAX ||
+        aux_units > UINT32_MAX || primary_large > UINT32_MAX || secondary_large > UINT32_MAX)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    out->pressure = (uint32_t)pressure;
+    out->page_units = (uint32_t)page_units;
+    out->large_units = (uint32_t)large;
+    out->auxiliary_units = (uint32_t)aux_units;
+    out->primary_large = (uint32_t)primary_large;
+    out->secondary_large = (uint32_t)secondary_large;
+    return 0;
+}
+
+static int rp_tile_storage_params(uint32_t threadgroup_bytes, uint32_t imageblock_bytes,
+                                  uint32_t multisample_bytes, struct rp_tile_params *out)
+{
+    uint64_t s0 = threadgroup_bytes, s1 = 0u, s2 = multisample_bytes;
+    uint64_t l0 = 0u, l1 = 0u, l2 = 0u;
+    uint64_t sm0 = 0u, sm1 = 0u, sm2 = 0u, small = 0u, total_large = 0u;
+    uint64_t t1 = 0u, t2 = 0u, pressure = 0u, page_units = 0u;
+
+    if (imageblock_bytes != 0u && rp_add_u64(imageblock_bytes, 64u, &s1) != 0)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    if (rp_pages_u64(s0, 0x10000u, &l0) != 0 ||
+        rp_pages_u64(s1, 0x10000u, &l1) != 0 ||
+        rp_pages_u64(s2, 0x10000u, &l2) != 0 ||
+        rp_pages_u64(s0, 0x1000u, &sm0) != 0 ||
+        rp_pages_u64(s1, 0x1000u, &sm1) != 0 ||
+        rp_pages_u64(s2, 0x1000u, &sm2) != 0 ||
+        rp_add_u64(sm0, sm1, &small) != 0 ||
+        rp_add_u64(small, sm2, &small) != 0 ||
+        rp_add_u64(l0, l1, &total_large) != 0 ||
+        rp_add_u64(total_large, l2, &total_large) != 0 ||
+        rp_mul_u64(small, 6u, &t1) != 0 ||
+        rp_mul_u64(total_large, 6u, &t2) != 0 ||
+        rp_add_u64(t1, t2, &pressure) != 0 ||
+        rp_add_u64(small, total_large, &page_units) != 0)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    if (pressure > UINT32_MAX || page_units > UINT32_MAX || total_large > UINT32_MAX ||
+        l0 > UINT32_MAX || l1 > UINT32_MAX || l2 > UINT32_MAX)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    out->pressure = (uint32_t)pressure;
+    out->page_units = (uint32_t)page_units;
+    out->large_units = (uint32_t)total_large;
+    out->threadgroup_large = (uint32_t)l0;
+    out->imageblock_large = (uint32_t)l1;
+    out->multisample_large = (uint32_t)l2;
+    return 0;
+}
+
+static int rp_stage_merge(struct rp_stage_demand *d, const uint32_t parts[5],
+                          uint64_t minimum, uint64_t ideal, uint64_t pressure)
+{
+    uint64_t min_r = 0u, ideal_r = 0u;
+
+    if (rp_add_u64(minimum, 7u, &min_r) != 0 || rp_add_u64(ideal, 7u, &ideal_r) != 0)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    min_r &= ~UINT64_C(7);
+    ideal_r &= ~UINT64_C(7);
+    if (min_r > (uint64_t)INT32_MAX || ideal_r > (uint64_t)INT32_MAX || pressure > UINT32_MAX ||
+        parts[0] > 0xffu || parts[1] > 0xfu || parts[2] > 3u || parts[3] > 0xffu ||
+        parts[4] > 0xffu)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    if ((uint32_t)min_r > d->minimum_pages)
+        d->minimum_pages = (uint32_t)min_r;
+    if ((uint32_t)ideal_r > d->ideal_pages)
+        d->ideal_pages = (uint32_t)ideal_r;
+    if ((uint32_t)pressure > d->pressure)
+        d->pressure = (uint32_t)pressure;
+    for (unsigned i = 0; i < 5u; i++)
+        if (parts[i] > d->counts[i])
+            d->counts[i] = parts[i];
+    return 0;
+}
+
+static int rp_include_vertex(struct rp_stage_demand *d, uint32_t primary_bytes,
+                             uint32_t secondary_bytes, uint32_t linked_bytes,
+                             uint32_t min_primary_bytes)
+{
+    const uint64_t maximum = 10u, total = 10u, floor = 96u;
+    const uint64_t base = maximum * (floor + 11u) + 58u;
+    struct rp_fragment_params fp;
+    uint32_t parts[5];
+    uint64_t large, sat_min, sat_ideal, t1 = 0u, t2 = 0u, minimum = 0u, ideal = 0u;
+    int e;
+
+    if ((e = rp_fragment_storage_params(primary_bytes, secondary_bytes, linked_bytes,
+                                        min_primary_bytes, 0u, &fp)) != 0)
+        return e;
+    large = fp.large_units;
+    sat_min = (uint64_t)fp.page_units > floor ? (uint64_t)fp.page_units - floor : 0u;
+    sat_ideal = (uint64_t)fp.pressure > floor ? (uint64_t)fp.pressure - floor : 0u;
+    if (rp_mul_u64(sat_min, maximum, &t1) != 0 ||
+        rp_mul_u64(large, total, &t2) != 0 ||
+        rp_add_u64(base, large, &minimum) != 0 ||
+        rp_add_u64(minimum, 64u, &minimum) != 0 ||
+        rp_add_u64(minimum, t1, &minimum) != 0 ||
+        rp_add_u64(minimum, t2, &minimum) != 0 ||
+        rp_mul_u64(sat_ideal, maximum, &t1) != 0 ||
+        rp_add_u64(base, large, &ideal) != 0 ||
+        rp_add_u64(ideal, 64u, &ideal) != 0 ||
+        rp_add_u64(ideal, t1, &ideal) != 0)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    parts[0] = fp.primary_large;
+    parts[1] = fp.secondary_large;
+    parts[2] = 0u;
+    parts[3] = 0u;
+    parts[4] = 0u;
+    return rp_stage_merge(d, parts, minimum, ideal, fp.pressure);
+}
+
+static int rp_include_fragment(struct rp_stage_demand *d, const struct rp_fragment_params *fp,
+                               const struct rp_tile_params *tp)
+{
+    const uint64_t maximum = 10u, total = 10u, floor = 96u;
+    const uint64_t base = maximum * (floor + 11u) + 58u;
+    uint32_t parts[5];
+    uint64_t pressure = 0u, large = 0u, tails = 0u, head = 0u;
+    uint64_t frag_tile = 0u, transient = 0u, t1 = 0u, t2 = 0u, minimum = 0u, ideal = 0u;
+
+    parts[0] = fp->primary_large;
+    parts[1] = fp->secondary_large;
+    parts[2] = tp->threadgroup_large;
+    parts[3] = tp->imageblock_large;
+    parts[4] = tp->multisample_large;
+    if (rp_add_u64(fp->pressure, tp->pressure, &pressure) != 0 ||
+        rp_add_u64(fp->large_units, fp->auxiliary_units, &large) != 0 ||
+        rp_add_u64(large, tp->large_units, &large) != 0 ||
+        rp_add_u64(parts[0], parts[1], &tails) != 0 ||
+        rp_add_u64(tails, parts[2], &tails) != 0 ||
+        rp_add_u64(tails, parts[3], &tails) != 0 ||
+        rp_add_u64(base, parts[4], &head) != 0 ||
+        rp_add_u64(head, tails, &head) != 0 ||
+        rp_mul_u64(pressure > floor ? pressure - floor : 0u, maximum, &t1) != 0 ||
+        rp_add_u64(head, t1, &ideal) != 0 ||
+        rp_add_u64(ideal, 64u, &ideal) != 0 ||
+        rp_add_u64(fp->page_units, tp->page_units, &frag_tile) != 0 ||
+        rp_add_u64(frag_tile > floor ? frag_tile - floor : 0u, tp->page_units, &transient) != 0 ||
+        rp_mul_u64(transient, maximum, &t1) != 0 ||
+        rp_mul_u64(large, total, &t2) != 0 ||
+        rp_add_u64(head, t1, &minimum) != 0 ||
+        rp_add_u64(minimum, t2, &minimum) != 0 ||
+        rp_add_u64(minimum, 64u, &minimum) != 0)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    return rp_stage_merge(d, parts, minimum, ideal, pressure);
+}
+
+static uint64_t rp_resource_flags(const struct rp_stage_demand *d)
+{
+    return UINT64_C(0x14b) | ((uint64_t)d->counts[0] << 10) | ((uint64_t)d->counts[1] << 18) |
+           ((uint64_t)d->counts[2] << 22) | ((uint64_t)d->counts[3] << 24) |
+           ((uint64_t)d->counts[4] << 32);
+}
+
+static uint32_t rp_ptc_max(const struct rp_stage_demand *d)
+{
+    const uint32_t active_kicks = 4u;
+    uint32_t ptc = d->pressure / active_kicks;
+    if (ptc < 96u)
+        ptc = 96u;
+    if (ptc > 512u)
+        ptc = 512u;
+    return ptc;
+}
+
+int agxw_g17_render_plan_resources(const uint8_t *payload, size_t bytes,
+                                   uint64_t usc_capacity_bytes,
+                                   struct agxw_g17_render_resource_plan *out)
+{
+    const size_t stride = sizeof(struct agxw_g17_uapi_render_program);
+    struct rp_stage_demand stages[2];
+    struct rp_fragment_params empty_fp;
+    struct rp_tile_params empty_tp;
+    int e;
+
+    if (out == NULL)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    memset(out, 0, sizeof(*out));
+    if (payload == NULL || bytes == 0u || (bytes % stride) != 0u)
+        return AGXW_G17_RENDER_PLAN_EINVAL;
+    memset(stages, 0, sizeof(stages));
+    if ((e = rp_include_vertex(&stages[0], 0u, 0u, 0u, 0u)) != 0 ||
+        (e = rp_fragment_storage_params(0u, 0u, 0u, 0u, 0u, &empty_fp)) != 0 ||
+        (e = rp_tile_storage_params(0u, 0u, 0u, &empty_tp)) != 0 ||
+        (e = rp_include_fragment(&stages[1], &empty_fp, &empty_tp)) != 0)
+        return e;
+
+    for (size_t off = 0u; off < bytes; off += stride)
+    {
+        const uint32_t stage = get32(payload, off + 0u);
+        const uint32_t primary_bytes = get32(payload, off + 4u);
+        const uint32_t secondary_bytes = get32(payload, off + 8u);
+        const uint32_t linked_bytes = get32(payload, off + 12u);
+        const uint32_t min_primary_bytes = get32(payload, off + 16u);
+        const uint32_t auxiliary_count = get32(payload, off + 20u);
+        const uint32_t threadgroup_bytes = get32(payload, off + 24u);
+        const uint32_t imageblock_bytes = get32(payload, off + 28u);
+        const uint32_t multisample_bytes = get32(payload, off + 32u);
+        const uint32_t flags = get32(payload, off + 36u);
+
+        if (stage > 1u || flags != 0u)
+            return AGXW_G17_RENDER_PLAN_EINVAL;
+        if (stage == 0u)
+        {
+            if (auxiliary_count != 0u || threadgroup_bytes != 0u || imageblock_bytes != 0u ||
+                multisample_bytes != 0u)
+                return AGXW_G17_RENDER_PLAN_EINVAL;
+            if ((e = rp_include_vertex(&stages[0], primary_bytes, secondary_bytes, linked_bytes,
+                                       min_primary_bytes)) != 0)
+                return e;
+        }
+        else
+        {
+            struct rp_fragment_params fp;
+            struct rp_tile_params tp;
+            if ((e = rp_fragment_storage_params(primary_bytes, secondary_bytes, linked_bytes,
+                                                min_primary_bytes, auxiliary_count, &fp)) != 0 ||
+                (e = rp_tile_storage_params(threadgroup_bytes, imageblock_bytes, multisample_bytes,
+                                            &tp)) != 0 ||
+                (e = rp_include_fragment(&stages[1], &fp, &tp)) != 0)
+                return e;
+        }
+    }
+
+    {
+        const uint64_t ta_min = (uint64_t)stages[0].minimum_pages << 12;
+        const uint64_t frag_min = (uint64_t)stages[1].minimum_pages << 12;
+        if (usc_capacity_bytes != 0u &&
+            (ta_min > usc_capacity_bytes || frag_min > usc_capacity_bytes))
+            return AGXW_G17_RENDER_PLAN_ENOTSUPP;
+        out->valid = 1u;
+        out->ta_resource_flags = rp_resource_flags(&stages[0]);
+        out->ta_ptc_max = rp_ptc_max(&stages[0]);
+        out->ta_minimum_bytes = ta_min;
+        out->fragment_resource_flags = rp_resource_flags(&stages[1]);
+        out->fragment_ptc_max = rp_ptc_max(&stages[1]);
+        out->fragment_minimum_bytes = frag_min;
+    }
+    return 0;
 }

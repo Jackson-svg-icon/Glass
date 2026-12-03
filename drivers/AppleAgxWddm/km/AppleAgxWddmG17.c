@@ -2192,6 +2192,10 @@ NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 
         *Step = AGXW_G17_GPU_OFF_STEP_FW_STOP;
         return STATUS_INVALID_DEVICE_STATE;
     }
+    /* Capture faulted stopped-register state (including GMMU FAULT_INFO at
+     * SGX+0xd8c0) after ASC halt and before PMGR_GFX power-gating clears it. */
+    if (p->boot.faulted && p->stopped.magic != AGXW_G17_STOPPED_MAGIC)
+        agxw_g17_boot_read_stopped(&p->boot, &p->stopped);
     if (agxw_g17_boot_gpu_off(&p->boot, &r) != 0) {
         *Step = r.step != 0u ? r.step : AGXW_G17_GPU_OFF_STEP_FW_STOP;
         if (*Step == AGXW_G17_GPU_OFF_STEP_POWER)
