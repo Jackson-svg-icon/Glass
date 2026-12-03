@@ -26,8 +26,8 @@ static int healthy(const struct asi_j813_external *b)
 static void release_if_empty(struct asi_j813_external *b)
 {
     uint32_t i;
-    if (b->current != 0 || b->pending || b->event_ready || b->closed ||
-        (b->closing && !b->restore_issued))
+    if (b->current != 0 || b->pending || b->cursor_pending || b->event_ready ||
+        b->closed || (b->closing && !b->restore_issued))
         return;
     for (i = 0; i < ASI_J813_EXTERNAL_SURFACES; i++)
         if (b->surfaces[i].token != 0)
@@ -65,6 +65,14 @@ static int prepare(void *opaque, uint32_t id)
         b->internal_id = id;
         return 0;
     }
+    if (b->cursor_pending) {
+        if (b->cursor_id != 0 || id == 0 || id <= b->last_id) {
+            b->closed = 1;
+            return -1;
+        }
+        b->cursor_id = id;
+        return 0;
+    }
     if (!b->pending || b->pending_id != 0 || id == 0 || id <= b->last_id ||
         b->published_id == NULL) {
         b->closed = 1;
@@ -87,6 +95,16 @@ static void completion(void *opaque, uint32_t id, int completed)
             return;
         }
         /* Unexpected swap completion during an internal power/brightness op. */
+        b->closed = 1;
+        return;
+    }
+    if (b->cursor_pending) {
+        if (b->cursor_id != 0 && id == b->cursor_id && completed) {
+            b->last_id = id;
+            b->cursor_pending = 0;
+            b->cursor_id = 0;
+            return;
+        }
         b->closed = 1;
         return;
     }
@@ -219,6 +237,42 @@ int asi_j813_external_map(struct asi_j813_external *b, const uint64_t *pages,
     *dva = base;
     return status == 0 ? 0 : ASI_J813_SESSION_ERR_BUSY;
 }
+static int settle_cursor(struct asi_j813_external *b)
+{
+    struct asi_j813_session *s = b->session;
+    uint64_t deadline;
+    uint32_t quiet = 0;
+
+    if (!b->cursor_pending)
+        return 0;
+    if (!healthy(b) || b->closed)
+        return ASI_J813_SESSION_ERR_STATE;
+    deadline = s->ops.now_us(s->opaque) + ASI_J813_SWAP_COMPLETE_US;
+    while (b->cursor_pending && !b->closed && healthy(b) &&
+           s->ops.now_us(s->opaque) < deadline) {
+        uint32_t handled = 0;
+        int status = asi_j813_session_service(s, 64, &handled);
+        if (status != ASI_J813_SESSION_OK)
+            return status;
+        if (!b->cursor_pending)
+            break;
+        if (handled == 0) {
+            if (++quiet >= s->config.poll_limit || s->ops.pump(s->opaque) != 0)
+                break;
+        } else {
+            quiet = 0;
+        }
+    }
+    return (!b->cursor_pending && !b->closed && healthy(b))
+               ? ASI_J813_SESSION_OK
+               : ASI_J813_SESSION_ERR_BUSY;
+}
+int asi_j813_external_settle_cursor(struct asi_j813_external *b)
+{
+    if (b == NULL)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    return settle_cursor(b);
+}
 int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
     uint32_t nits, uint32_t *swap_id)
 {
@@ -234,6 +288,11 @@ int asi_j813_external_present(struct asi_j813_external *b, uint64_t token,
         return ASI_J813_SESSION_ERR_BUSY;
     if (b->pending || b->event_ready)
         return ASI_J813_SESSION_ERR_BUSY;
+    if (b->cursor_pending) {
+        status = settle_cursor(b);
+        if (status != ASI_J813_SESSION_OK)
+            return status;
+    }
     f = find(b, token);
     if (token != 0 && (f == NULL || !f->ready))
         return ASI_J813_SESSION_ERR_ARGUMENT;
@@ -323,10 +382,12 @@ static int settle_pending(struct asi_j813_external *b)
     uint64_t deadline;
     uint32_t quiet = 0;
 
-    if (!b->pending)
+    if (!b->pending && !b->cursor_pending)
         return 0;
     if (!healthy(b) || b->closed)
         return ASI_J813_SESSION_ERR_STATE;
+    if (b->cursor_pending)
+        return settle_cursor(b);
     deadline = s->ops.now_us(s->opaque) + ASI_J813_SWAP_COMPLETE_US;
     while (b->pending && !b->closed && healthy(b) &&
            s->ops.now_us(s->opaque) < deadline) {
@@ -527,6 +588,47 @@ int asi_j813_external_panel_power(struct asi_j813_external *b,
     return ASI_J813_SESSION_OK;
 }
 
+int asi_j813_external_cursor_present(struct asi_j813_external *b,
+    const struct asi_j813_owner *o, uint32_t *submit_ret_out)
+{
+    struct asi_j813_swap_result r;
+    const struct asi_j813_scanout *fb;
+    uint32_t level;
+    int status;
+
+    if (submit_ret_out != NULL)
+        *submit_ret_out = 0u;
+    if (b == NULL || o == NULL)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (!b->active || b->closed || b->closing || !healthy(b) || !o->panel_on)
+        return ASI_J813_SESSION_ERR_STATE;
+    if (b->pending || b->cursor_pending || b->event_ready || b->internal_op)
+        return ASI_J813_SESSION_ERR_BUSY;
+    fb = active_surface(b, o);
+    level = o->saved_nits != 0u ? o->saved_nits : ASI_J813_RESTORE_DEFAULT_NITS;
+    if (level > ASI_J813_PANEL_MAX_NITS)
+        level = ASI_J813_PANEL_MAX_NITS;
+    b->cursor_pending = 1;
+    b->cursor_id = 0;
+    status = asi_j813_session_present_scanout(b->session, fb, level, &r);
+    if (submit_ret_out != NULL)
+        *submit_ret_out = r.submit_ret;
+    if (!b->cursor_pending) /* reentrant D590 already completed it */
+        return ASI_J813_SESSION_OK;
+    if (b->cursor_id == 0 || status != ASI_J813_SESSION_OK) {
+        if (b->cursor_id == 0 || r.submit_ret != 0) {
+            /* No A408 submitted, or syntactically rejected by firmware: leave
+             * primary scanout healthy and un-poisoned. */
+            b->cursor_pending = 0;
+            b->cursor_id = 0;
+        } else {
+            b->closed = 1;
+        }
+        return status != 0 ? status : ASI_J813_SESSION_ERR_SWAP;
+    }
+    return ASI_J813_SESSION_OK;
+}
+
 int asi_j813_external_quiesce(struct asi_j813_external *b,
     struct asi_j813_session *s, struct asi_j813_owner *o)
 {
@@ -547,6 +649,8 @@ int asi_j813_external_quiesce(struct asi_j813_external *b,
     if (b->closed || !healthy(b))
         return ASI_J813_SESSION_ERR_BUSY;
     if (b->restore_complete) return 0;
+    if (b->cursor_pending && settle_cursor(b) != ASI_J813_SESSION_OK)
+        return ASI_J813_SESSION_ERR_BUSY;
     if (b->pending || b->event_ready)
         return ASI_J813_SESSION_ERR_BUSY;
     if (!b->restore_issued) {
@@ -577,7 +681,7 @@ int asi_j813_external_stop_ready(struct asi_j813_external *b,
     if (b == NULL || o == NULL)
         return ASI_J813_SESSION_ERR_ARGUMENT;
     if (!b->closing || !b->restore_complete || b->closed || !healthy(b) ||
-        b->current != 0 || b->pending || b->event_ready)
+        b->current != 0 || b->pending || b->cursor_pending || b->event_ready)
         return ASI_J813_SESSION_ERR_BUSY;
     for (i = 0; i < ASI_J813_EXTERNAL_SURFACES; i++)
         if (b->surfaces[i].token != 0)

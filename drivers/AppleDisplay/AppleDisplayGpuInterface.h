@@ -287,6 +287,9 @@ enum apple_display_completion_source {
     /* J813 H17G validated D590, serviced by its sole polling owner.
      * No periodic VSync and no physical flip timestamp are promised. */
     APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED = 4,
+    /* J813 H17G validated D590, driven by DCP mailbox IRQ (AIC 779 -> GSIV 779)
+     * through a lockless DIRQL SPSC ring with a low-rate safety watchdog. */
+    APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ = 5,
 };
 
 /* How the display side proves a surface is no longer being scanned out. */

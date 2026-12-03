@@ -13,6 +13,9 @@
 #include "AppleAgxWddm.h"
 #include "agxw_scheduler_notification.h"
 #include "agxw_tdr_policy.h"
+#if APPLE_DISPLAY_J813_SESSION
+#include "AppleDisplayJ813SessionPlatform.h"
+#endif
 
 #define AGXW_MAILBOX_RING_TAG 'RMWA'
 #define AGXW_APPLICATION_RING_TAG 'AMWA'
@@ -1433,6 +1436,24 @@ static VOID AgxwJ813RecordFirstDrawState(PAGXW_ADAPTER adapter)
     ZwClose(key);
 }
 
+#if APPLE_DISPLAY_J813_SESSION
+static NTSTATUS AgxwJ813DcpSyncExec(
+    _In_opt_ PVOID Context,
+    _In_ PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
+    _In_opt_ PVOID RoutineContext,
+    _Out_ PBOOLEAN ReturnValue)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    ULONG msg;
+
+    if (adapter == NULL || SynchronizeRoutine == NULL || ReturnValue == NULL)
+        return STATUS_INVALID_PARAMETER;
+    msg = adapter->J813InterruptCount >= 3u ? 2u : 0u;
+    return AgxwSynchronizeDxgkInterrupt(
+        adapter, SynchronizeRoutine, RoutineContext, msg, ReturnValue);
+}
+#endif
+
 static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
                                    DXGK_START_INFO *DxgkStartInfo,
                                    DXGKRNL_INTERFACE *DxgkInterface,
@@ -1520,6 +1541,20 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
             AgxwJ813StartFailedAfterArm(adapter, Unified);
             return status;
         }
+#if APPLE_DISPLAY_J813_SESSION
+        /* Pre-arm J813 DCP mailbox DIRQL SPSC ring when ACPI exposes GSIV 779
+         * (3rd interrupt) so level-high dcp-mbox recv-not-empty can never storm
+         * during GPU/DCP StartDevice bring-up. */
+        if (adapter->J813InterruptCount >= 3u) {
+            status = AppleDisplayJ813IrqPrepare(AgxwJ813DcpSyncExec, adapter);
+            if (!NT_SUCCESS(status)) {
+                adapter->G17PrimaryWriteContract = FALSE;
+                AgxwLifecycleRecordStartFailure(adapter, status);
+                AgxwJ813StartFailedAfterArm(adapter, Unified);
+                return status;
+            }
+        }
+#endif
     }
     status = AgxwG17BootSession(adapter, DxgkInterface);
     if (!NT_SUCCESS(status)) {
@@ -1620,9 +1655,14 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
         AgxwJ813StartFailedAfterArm(adapter, Unified);
         return STATUS_DRIVER_INTERNAL_ERROR;
     }
-    /* Pillar 1: transition G17 IRQ handling from boot-polling handoff to
-     * runtime ISR->DPC->worker wakeups, draining any messages queued during boot. */
+    /* Pillar 1: transition G17 & J813 DCP IRQ handling from boot-polling
+     * handoff to runtime ISR->DPC->worker wakeups, draining any messages queued
+     * during boot. */
     (VOID)InterlockedExchange(&adapter->G17IrqInBoot, 0);
+#if APPLE_DISPLAY_J813_SESSION
+    if (Unified && adapter->J813InterruptCount >= 3u)
+        AppleDisplayJ813IrqEnterRuntime();
+#endif
     KeMemoryBarrier();
     if (AgxwG17IrqRingHasPending(adapter))
         (VOID)AgxwCompletionWakeFromG17Irq(adapter);
@@ -3409,6 +3449,11 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
         if (AgxwUsesG17Backend(adapter) && AgxwG17IrqRingHasPending(adapter)) {
             (void)AgxwCompletionWakeFromG17Irq(adapter);
         }
+#if APPLE_DISPLAY_J813_SESSION
+        if (adapter->J813InterruptCount >= 3u) {
+            AppleDisplayJ813DpcRoutine();
+        }
+#endif
         if (!notify_available)
             break;
         {

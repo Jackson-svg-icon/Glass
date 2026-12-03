@@ -643,8 +643,10 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
         Adapter->G17Session == NULL || Adapter->G17PrimaryPool == NULL ||
         InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) !=
             AGXW_DISPLAY_SCANOUT_DIRECT_V3 ||
-        Adapter->DisplayScanoutCaps.completion_source !=
-            APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+        (Adapter->DisplayScanoutCaps.completion_source !=
+             APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED &&
+         Adapter->DisplayScanoutCaps.completion_source !=
+             APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ) ||
         Adapter->DisplayScanoutCaps.retirement_model !=
             APPLE_DISPLAY_RETIREMENT_EXACT_SWAP)
         return STATUS_DEVICE_NOT_READY;

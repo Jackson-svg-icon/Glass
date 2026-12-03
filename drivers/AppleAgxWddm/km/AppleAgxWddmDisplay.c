@@ -1061,7 +1061,8 @@ static BOOLEAN AgxwDisplayCapsMatchBackend(
         Caps->max_outstanding_presents < AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS)
         return FALSE;
     if (J813) {
-        return Caps->completion_source == APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED &&
+        return (Caps->completion_source == APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+                Caps->completion_source == APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ) &&
             Caps->retirement_model == APPLE_DISPLAY_RETIREMENT_EXACT_SWAP &&
             Caps->supports_surface_switch == 1u && Caps->supports_vsync == 0u &&
             Caps->frame_period_ns == 0u && Caps->completion_max_irql == PASSIVE_LEVEL &&

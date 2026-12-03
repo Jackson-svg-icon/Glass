@@ -138,4 +138,47 @@ VOID AppleDisplayJ813OwnerStop(VOID);
 NTSTATUS AppleDisplayJ813OwnerQuiesce(VOID);
 NTSTATUS AppleDisplayJ813OwnerTryStop(VOID);
 
+/*
+ * IRQ-driven J813 DCP mailbox completion (AIC 779 -> GSIV 779).
+ *
+ * When ACPI\AURA8171 publishes a 3rd interrupt descriptor (GSIV 779,
+ * dcp-mbox recv-not-empty), AppleAgxWddm calls AppleDisplayJ813IrqPrepare
+ * early in StartDevice (before GPU/DCP bring-up) so the DIRQL ISR always
+ * drains the level-high ASC v4 I2A FIFO into a lockless 128-slot SPSC ring.
+ * On older 2-IRQ UEFI tables, Prepare is not called and J813 falls back
+ * seamlessly to its existing polling transport.
+ */
+typedef NTSTATUS (*APPLE_DISPLAY_J813_SYNC_EXEC)(
+    _In_opt_ PVOID Context,
+    _In_ PKSYNCHRONIZE_ROUTINE SynchronizeRoutine,
+    _In_opt_ PVOID RoutineContext,
+    _Out_ PBOOLEAN ReturnValue);
+
+NTSTATUS AppleDisplayJ813IrqPrepare(
+    _In_opt_ APPLE_DISPLAY_J813_SYNC_EXEC SyncExec,
+    _In_opt_ PVOID SyncContext);
+VOID AppleDisplayJ813IrqEnterRuntime(VOID);
+VOID AppleDisplayJ813IrqSilence(VOID);
+BOOLEAN AppleDisplayJ813IrqActive(VOID);
+/* Callable at DIRQL from AgxwG17InterruptRoutine. Always drains I2A when
+ * armed (or discards in silence state) so level-high AIC 779 can never storm. */
+BOOLEAN AppleDisplayJ813InterruptRoutine(_Out_opt_ BOOLEAN *WakeDpc);
+/* Callable at DISPATCH_LEVEL (backup wakeup from AgxwDpcRoutine). */
+VOID AppleDisplayJ813DpcRoutine(VOID);
+
+/*
+ * J813 H17G DCP hardware cursor plane (32-bpp ARGB8888, up to 64x64 logical
+ * centered inside 128x128 linear BGRA surfaces packed into the tail of scanout
+ * window 0). Piggybacks on active primary flips (zero extra RPCs) and submits
+ * coalesced standalone cursor swaps when DWM is idle.
+ */
+BOOLEAN AppleDisplayJ813CursorReady(VOID);
+NTSTATUS AppleDisplayJ813CursorSetPosition(
+    _In_ INT X, _In_ INT Y, _In_ BOOLEAN Visible, _In_ BOOLEAN UpdatePosition);
+NTSTATUS AppleDisplayJ813CursorSetShape(
+    _In_reads_bytes_(Pitch * Height) const VOID *Pixels,
+    _In_ ULONG Width, _In_ ULONG Height, _In_ ULONG Pitch,
+    _In_ ULONG XHot, _In_ ULONG YHot);
+VOID AppleDisplayJ813CursorSetSourceVisible(_In_ BOOLEAN Visible);
+
 #endif

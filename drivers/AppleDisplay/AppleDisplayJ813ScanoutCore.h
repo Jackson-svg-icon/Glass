@@ -27,6 +27,9 @@ struct asi_j813_external {
      * without disturbing external completion events or surface retirement. */
     uint32_t internal_id;
     uint8_t internal_op, internal_done;
+    /* Async cursor-only swap serialized with primary flips. */
+    uint32_t cursor_id;
+    uint8_t cursor_pending;
 };
 void asi_j813_external_init(struct asi_j813_external *b);
 int asi_j813_external_acquire(struct asi_j813_external *b,
@@ -49,6 +52,13 @@ int asi_j813_external_set_brightness(struct asi_j813_external *b,
     struct asi_j813_owner *o, uint32_t nits);
 int asi_j813_external_panel_power(struct asi_j813_external *b,
     struct asi_j813_owner *o, struct asi_j813_gate *g, int on);
+/* Submit an async cursor-only swap re-presenting the currently active primary
+ * surface with the session's updated cursor plane. Does not disturb external
+ * completion events or primary retirement. */
+int asi_j813_external_cursor_present(struct asi_j813_external *b,
+    const struct asi_j813_owner *o, uint32_t *submit_ret_out);
+/* Wait for any in-flight async cursor-only swap to complete (no-op if none). */
+int asi_j813_external_settle_cursor(struct asi_j813_external *b);
 /* Owner lock held; success proves exact POST replacement, allowing the GPU
  * caller to unmap retired tokens. stop_ready separately requires zero tokens.
  * Neither function releases retained inherited firmware/DART backing. */

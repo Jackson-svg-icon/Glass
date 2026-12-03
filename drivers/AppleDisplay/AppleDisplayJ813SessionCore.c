@@ -1399,6 +1399,14 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
         status = asi_dcp_h17g_blank_pack(s->swap_record,
                                          sizeof(s->swap_record), r->swap_id,
                                          ASI_J813_PANEL_MAX_NITS);
+        if (status == ASI_DCP_H17G_OK && s->cursor_slot_valid &&
+            s->cursor_slot < ASI_DCP_H17G_SURFACES &&
+            (s->cursor_hw_visible || s->cursor_clear_pending)) {
+            /* Ensure an active cursor slot (e.g. slot 3) is cleared during blank. */
+            uint8_t bit = (uint8_t)(1u << s->cursor_slot);
+            s->swap_record[0x14cu] |= bit;
+            s->swap_record[0x150u] |= bit;
+        }
     } else {
         struct asi_dcp_h17g_swap swap = *present;
 
@@ -1427,6 +1435,15 @@ static int swap_run(struct asi_j813_session *s, struct asi_j813_swap_result *r,
     if (reply.firmware_status != 0)
         return swap_fail(r, ASI_J813_SESSION_ERR_SWAP, 0);
     r->submitted = 1;
+    if (present == NULL) {
+        s->cursor_hw_visible = 0u;
+        s->cursor_clear_pending = 0u;
+    } else if (s->cursor_slot_valid &&
+               s->cursor_slot < ASI_DCP_H17G_SURFACES) {
+        s->cursor_hw_visible =
+            present->planes[s->cursor_slot].present ? 1u : 0u;
+        s->cursor_clear_pending = 0u;
+    }
     r->submit_us = since_start(s);
     /* A completion that came inside the A408 wait still counts. */
     if (s->client.swap_completions != r->completions_before &&
@@ -1492,10 +1509,82 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
                                 : ASI_DCP_H17G_FORMAT_L10R;
     plane->src = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
     plane->dst = (struct asi_dcp_h17g_rect){0, 0, fb->width, fb->height};
+    if (session->cursor_slot_valid &&
+        session->cursor_slot < ASI_DCP_H17G_SURFACES &&
+        session->cursor_slot != ASI_J813_PRIMARY_SLOT) {
+        if (session->cursor_plane.present) {
+            swap.enabled |= UINT32_C(1) << session->cursor_slot;
+            swap.planes[session->cursor_slot] = session->cursor_plane;
+        } else if (session->cursor_hw_visible || session->cursor_clear_pending) {
+            swap.enabled |= UINT32_C(1) << session->cursor_slot;
+            swap.planes[session->cursor_slot].present = false;
+        }
+    }
     swap.brightness_update = true;
     swap.brightness_nits = nits;
     swap.brightness_max_nits = ASI_J813_PANEL_MAX_NITS;
     return swap_run(session, result, &swap);
+}
+
+void asi_j813_session_set_cursor_plane(struct asi_j813_session *session,
+                                       uint32_t slot,
+                                       const struct asi_dcp_h17g_plane *plane)
+{
+    if (session == NULL || slot >= ASI_DCP_H17G_SURFACES ||
+        slot == ASI_J813_PRIMARY_SLOT)
+        return;
+    session->cursor_slot = (uint8_t)slot;
+    session->cursor_slot_valid = 1u;
+    if (plane != NULL && plane->present) {
+        session->cursor_plane = *plane;
+    } else {
+        if (session->cursor_hw_visible || session->cursor_plane.present)
+            session->cursor_clear_pending = 1u;
+        memset(&session->cursor_plane, 0, sizeof(session->cursor_plane));
+    }
+}
+
+int asi_j813_session_map_cursor_pages(struct asi_j813_session *session,
+                                      uint64_t physical, uint64_t length,
+                                      uint64_t *iova)
+{
+    struct asi_j813_session *s = session;
+    struct ntasi_dart_handoff_runtime *dart;
+    struct asi_j813_stream_context *sc;
+    const uint64_t mask = ASI_J813_SESSION_PAGE_SIZE - 1u;
+    uint64_t base;
+    uint64_t chunk[32];
+    size_t pages, n;
+    int status;
+
+    if (s == NULL || iova == NULL || physical == 0 || length == 0 ||
+        ((physical | length) & mask) != 0 ||
+        length > ASI_J813_CURSOR_ARENA_MAX_BYTES ||
+        physical > UINT64_MAX - length)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    if (!s->started || s->dart_stopped != 0)
+        return ASI_J813_SESSION_ERR_STATE;
+    pages = (size_t)(length / ASI_J813_SESSION_PAGE_SIZE);
+    if (pages == 0 || pages > 32u)
+        return ASI_J813_SESSION_ERR_ARGUMENT;
+    dart = &s->dart[ASI_J813_STREAM_SCANOUT];
+    sc = &s->streams[ASI_J813_STREAM_SCANOUT];
+    base = ASI_J813_ARENA_BASE + ASI_J813_CURSOR_ARENA_OFFSET;
+    if ((s->live_slots & UINT32_C(1)) != 0 ||
+        ntasi_dart_handoff_range_available(dart, base, pages) !=
+            NTASI_DART_HANDOFF_OK)
+        return ASI_J813_SESSION_ERR_SCANOUT;
+    for (n = 0; n < pages; n++)
+        chunk[n] = physical + (uint64_t)n * ASI_J813_SESSION_PAGE_SIZE;
+    sc->range_first = base;
+    sc->range_last = base + length - 1u;
+    sc->range_pending = 1;
+    status = ntasi_dart_handoff_map_pages_at(dart, base, chunk, pages);
+    sc->range_pending = 0;
+    if (status != NTASI_DART_HANDOFF_OK)
+        return ASI_J813_SESSION_ERR_SCANOUT;
+    *iova = base;
+    return ASI_J813_SESSION_OK;
 }
 
 int asi_j813_session_map_scanout(struct asi_j813_session *session,

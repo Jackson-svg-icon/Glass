@@ -141,8 +141,8 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
     BOOLEAN admitted = FALSE;
     ULONG count = 0;
     ULONG irqCount = 0;
-    ULONG irqLevels[AGXW_J813_MAX_INTERRUPTS] = { 0u, 0u };
-    ULONG irqVectors[AGXW_J813_MAX_INTERRUPTS] = { 0u, 0u };
+    ULONG irqLevels[AGXW_J813_MAX_INTERRUPTS] = { 0u, 0u, 0u };
+    ULONG irqVectors[AGXW_J813_MAX_INTERRUPTS] = { 0u, 0u, 0u };
     NTSTATUS status;
     HANDLE key = NULL;
     UNICODE_STRING value;
@@ -243,8 +243,17 @@ NTSTATUS AgxwJ813UnifiedPreflight(PAGXW_ADAPTER Adapter,
         Adapter->J813InterruptLevel[1] = irqLevels[1];
         Adapter->J813InterruptVector[0] = irqVectors[0];
         Adapter->J813InterruptVector[1] = irqVectors[1];
-        Adapter->J813SyncMessageNumber =
-            (irqCount >= 2u && irqLevels[1] > irqLevels[0]) ? 1u : 0u;
+        {
+            ULONG bestMsg = 0u;
+            ULONG bestLevel = irqLevels[0];
+            for (ULONG i = 1u; i < irqCount && i < AGXW_J813_MAX_INTERRUPTS; i++) {
+                if (irqLevels[i] > bestLevel) {
+                    bestLevel = irqLevels[i];
+                    bestMsg = i;
+                }
+            }
+            Adapter->J813SyncMessageNumber = bestMsg;
+        }
         Adapter->J813SyncProbeIrqlMask = 0u;
         (VOID)InterlockedExchange(&Adapter->J813IsrIrqlMask, 0);
         (VOID)InterlockedExchange(&Adapter->J813SyncProbed, 0);

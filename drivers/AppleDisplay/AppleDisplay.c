@@ -1594,6 +1594,10 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
             Device->FullscreenPresentPending = TRUE;
         }
         Device->SourceVisible = TRUE;
+#if APPLE_DISPLAY_J813_SESSION
+        if (AppleDisplayJ813OwnerActive())
+            AppleDisplayJ813CursorSetSourceVisible(TRUE);
+#endif
         return AppleDisplayReplayCursorLocked(Device);
     }
     /* Visibility FALSE is an ownership handoff. Publish the driver-owned
@@ -1635,6 +1639,10 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
         asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
     }
     Device->SourceVisible = FALSE;
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerActive())
+        AppleDisplayJ813CursorSetSourceVisible(FALSE);
+#endif
     return AppleDisplayReplayCursorLocked(Device);
 }
 
@@ -9641,6 +9649,14 @@ static NTSTATUS AppleDisplaySetPointerPosition(
     }
     if (!Policy.apply)
         return STATUS_SUCCESS;
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerActive()) {
+        return AppleDisplayJ813CursorSetPosition(
+            pSetPointerPosition->X, pSetPointerPosition->Y,
+            pSetPointerPosition->Flags.Visible != 0u ? TRUE : FALSE,
+            Policy.update_position != 0u ? TRUE : FALSE);
+    }
+#endif
     if (!AppleDisplayCursorDdiAcquire(Device, &Cursor))
         return pSetPointerPosition->Flags.Visible
                    ? STATUS_DEVICE_NOT_READY
@@ -9943,6 +9959,14 @@ static NTSTATUS AppleDisplaySetPointerShape(
         return STATUS_NOT_SUPPORTED;
     if (!Device->Committed)
         return STATUS_SUCCESS;
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerActive()) {
+        return AppleDisplayJ813CursorSetShape(
+            pSetPointerShape->pPixels, pSetPointerShape->Width,
+            pSetPointerShape->Height, pSetPointerShape->Pitch,
+            pSetPointerShape->XHot, pSetPointerShape->YHot);
+    }
+#endif
     if (!AppleDisplayCursorDdiAcquire(Device, &Cursor))
         return STATUS_DEVICE_NOT_READY;
     KeEnterCriticalRegion();
@@ -10433,6 +10457,10 @@ BOOLEAN AppleDisplayLibraryHardwareCursorReady(_In_ const PVOID Context)
 
     if (Device == NULL || KeGetCurrentIrql() > DISPATCH_LEVEL)
         return FALSE;
+#if APPLE_DISPLAY_J813_SESSION
+    if (AppleDisplayJ813OwnerActive())
+        return AppleDisplayJ813CursorReady();
+#endif
     KeAcquireSpinLock(&AppleDisplayCursorLock, &OldIrql);
     Cursor = AppleDisplayCursorForDevice(Device);
     Ready = Cursor != NULL && Cursor->Allocated &&

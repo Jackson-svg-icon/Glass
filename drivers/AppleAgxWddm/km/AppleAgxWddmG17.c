@@ -25,6 +25,9 @@
 #include "agxw_g17_bundle.h"
 #include "agxw_g17_job.h"
 #include "agxw_g17_pmc.h"
+#if APPLE_DISPLAY_J813_SESSION
+#include "AppleDisplayJ813SessionPlatform.h"
+#endif
 
 #define AGXW_G17_TAG 'B71G'
 #define AGXW_G17_RESOURCES 9u
@@ -439,7 +442,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
             (LONG)(((cpu + 1u) << 16) | (1u << 8) | ((ULONG)depth & 0xffu)));
     }
     {
-        ULONG shift = (MessageNumber == 1u) ? 8u : 0u;
+        ULONG shift = (MessageNumber == 2u) ? 16u : ((MessageNumber == 1u) ? 8u : 0u);
         if ((((ULONG)Adapter->J813IsrIrqlMask) & (0xffu << shift)) == 0u)
         {
             ULONG irql = ((ULONG)KeGetCurrentIrql()) & 0xffu;
@@ -447,6 +450,20 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
                 (VOID)InterlockedOr(&Adapter->J813IsrIrqlMask, (LONG)(irql << shift));
         }
     }
+#if APPLE_DISPLAY_J813_SESSION
+    /* Always drain J813 DCP mailbox FIFO (AIC 779 -> GSIV 779) whenever its
+     * DIRQL ring is armed, independent of PMGR_GFX power state (G17IrqArmed):
+     * DCP is already live from iBoot and its level-high line must never storm. */
+    {
+        BOOLEAN dcp_wake = FALSE;
+        if (AppleDisplayJ813InterruptRoutine(&dcp_wake))
+        {
+            claimed = TRUE;
+            if (dcp_wake)
+                (VOID)InterlockedIncrement(&Adapter->IsrDisplayClaims);
+        }
+    }
+#endif
     armed = InterlockedCompareExchange(&Adapter->G17IrqArmed, 0, 0);
     if (armed == 0)
     {
@@ -458,13 +475,13 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
                 &g_AgxwG17DiagIsrState,
                 (LONG)(((cpu + 1u) << 16) | (8u << 8) | ((ULONG)depth & 0xffu)));
         }
-        return FALSE; /* PMGR_GFX off or windows unmapped: never touch MMIO */
+        return claimed; /* PMGR_GFX off or windows unmapped: never touch GFX MMIO */
     }
 
-    /* 0.47.13.0: Both GSIV 998 (GFX) and GSIV 999 (GFX1) are line-based
-     * interrupts delivered with MessageNumber == 0.  Always drain BOTH roles
-     * when J813InterruptCount >= 2 so a concurrent GFX message can never skip
-     * draining a level-high GFX1 FIFO (or vice versa). */
+    /* 0.47.13.0: GSIV 998 (GFX), GSIV 999 (GFX1), and GSIV 779 (DCP) are
+     * line-based interrupts delivered with MessageNumber == 0. Always drain
+     * both GPU roles when J813InterruptCount >= 2 so a concurrent message on
+     * one role can never skip draining a level-high FIFO on another. */
     if (MessageNumber == 1u)
     {
         BOOLEAN c1, c0;
@@ -479,7 +496,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
                 (LONG)(((cpu + 1u) << 16) | (2u << 8) | ((ULONG)depth & 0xffu)));
         c0 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
         gfx_claimed = c0;
-        claimed = c1 || c0;
+        claimed = claimed || c1 || c0;
     }
     else
     {
@@ -498,7 +515,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
             c1 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX1, armed, &wake_dpc);
         }
         gfx_claimed = c0;
-        claimed = c0 || c1;
+        claimed = claimed || c0 || c1;
     }
 
     if (wake_dpc && armed == 1 &&
@@ -592,8 +609,8 @@ static VOID AgxwG17SyncAllMessages(PAGXW_ADAPTER Adapter)
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         Adapter->J813InterruptCount == 0u)
         return;
-    limit = Adapter->J813InterruptCount > AGXW_G17_ROLES
-                ? AGXW_G17_ROLES
+    limit = Adapter->J813InterruptCount > AGXW_J813_MAX_INTERRUPTS
+                ? AGXW_J813_MAX_INTERRUPTS
                 : Adapter->J813InterruptCount;
     for (msg = 0u; msg < limit; msg++)
     {
@@ -625,10 +642,11 @@ static BOOLEAN AgxwG17SyncProbeIrqlCallback(PVOID Context)
 _Use_decl_annotations_
 VOID AgxwG17ProbeSyncMessageLocked(PAGXW_ADAPTER Adapter)
 {
-    ULONG irql0 = 0u, irql1 = 0u, irqlAll = 0u;
-    BOOLEAN ok0 = FALSE, ok1 = FALSE, okAll = FALSE;
+    ULONG irql0 = 0u, irql1 = 0u, irql2 = 0u, irqlAll = 0u;
+    BOOLEAN ok0 = FALSE, ok1 = FALSE, ok2 = FALSE, okAll = FALSE;
     ULONG mask = 0u;
     ULONG chosen = 0u;
+    ULONG bestIrql = 0u;
 
     if (Adapter == NULL || Adapter->J813InterruptCount < 2u ||
         Adapter->DxgkInterface.DxgkCbSynchronizeExecution == NULL ||
@@ -636,11 +654,12 @@ VOID AgxwG17ProbeSyncMessageLocked(PAGXW_ADAPTER Adapter)
         return;
 
     /* Probe highest-coverage message selectors first: (ULONG)-1 (all messages),
-     * then msg 1 (GFX1 / GSIV 999), then msg 0 (GFX / GSIV 998). Record the
-     * observed DIRQL of each succeeding selector and route runtime
-     * DxgkCbSynchronizeExecution calls to the highest-IRQL selector so a higher
-     * line interrupt can never preempt a lower-IRQL SynchronizeExecution on the
-     * same CPU and self-deadlock on dxgkrnl's interrupt spinlock. */
+     * then msg 2 (DCP / GSIV 779 when present), msg 1 (GFX1 / GSIV 999), msg 0
+     * (GFX / GSIV 998). Record the observed DIRQL of each succeeding selector
+     * and route runtime DxgkCbSynchronizeExecution calls to the highest-IRQL
+     * selector so a higher line interrupt can never preempt a lower-IRQL
+     * SynchronizeExecution on the same CPU and self-deadlock on dxgkrnl's
+     * interrupt spinlock. */
     {
         BOOLEAN cbRet = FALSE;
         NTSTATUS st = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
@@ -648,6 +667,15 @@ VOID AgxwG17ProbeSyncMessageLocked(PAGXW_ADAPTER Adapter)
             &irqlAll, (ULONG)-1, &cbRet);
         if (NT_SUCCESS(st) && cbRet)
             okAll = TRUE;
+    }
+    if (Adapter->J813InterruptCount >= 3u)
+    {
+        BOOLEAN cbRet = FALSE;
+        NTSTATUS st = Adapter->DxgkInterface.DxgkCbSynchronizeExecution(
+            Adapter->DxgkInterface.DeviceHandle, AgxwG17SyncProbeIrqlCallback,
+            &irql2, 2u, &cbRet);
+        if (NT_SUCCESS(st) && cbRet)
+            ok2 = TRUE;
     }
     {
         BOOLEAN cbRet = FALSE;
@@ -672,14 +700,20 @@ VOID AgxwG17ProbeSyncMessageLocked(PAGXW_ADAPTER Adapter)
         mask |= ((irql1 & 0xffu) << 8) | (1u << 25);
     if (okAll)
         mask |= ((irqlAll & 0xffu) << 16) | (1u << 26);
+    if (ok2)
+        mask |= (1u << 27);
     Adapter->J813SyncProbeIrqlMask = mask;
 
-    if (okAll && irqlAll >= irql0 && irqlAll >= irql1 && irqlAll > 0u)
+    if (okAll && irqlAll >= irql0 && irqlAll >= irql1 && irqlAll >= irql2 && irqlAll > 0u)
+    {
         chosen = (ULONG)-1;
-    else if (ok1 && (!ok0 || irql1 > irql0))
-        chosen = 1u;
+    }
     else
-        chosen = 0u;
+    {
+        if (ok0) { chosen = 0u; bestIrql = irql0; }
+        if (ok1 && (!ok0 || irql1 > bestIrql)) { chosen = 1u; bestIrql = irql1; }
+        if (ok2 && ((!ok0 && !ok1) || irql2 > bestIrql)) { chosen = 2u; bestIrql = irql2; }
+    }
 
     Adapter->J813SyncMessageNumber = chosen;
     KeMemoryBarrier();
@@ -688,9 +722,20 @@ VOID AgxwG17ProbeSyncMessageLocked(PAGXW_ADAPTER Adapter)
 _Use_decl_annotations_
 VOID AgxwG17IrqSilence(PAGXW_ADAPTER Adapter)
 {
+    BOOLEAN needSync = FALSE;
+
     if (Adapter == NULL || Adapter->J813InterruptCount == 0u)
         return;
     if (InterlockedCompareExchange(&Adapter->G17IrqArmed, 2, 1) == 1)
+        needSync = TRUE;
+#if APPLE_DISPLAY_J813_SESSION
+    if (Adapter->J813InterruptCount >= 3u)
+    {
+        AppleDisplayJ813IrqSilence();
+        needSync = TRUE;
+    }
+#endif
+    if (needSync)
     {
         __dsb(_ARM64_BARRIER_SY);
         AgxwG17SyncAllMessages(Adapter);

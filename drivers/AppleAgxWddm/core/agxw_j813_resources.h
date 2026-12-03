@@ -37,13 +37,14 @@ typedef int (*agxw_j813_ram_overlap)(void *, uint64_t, uint64_t);
 #define AGXW_J813_CM_TYPE_INTERRUPT 2u
 #define AGXW_J813_CM_TYPE_MEMORY 3u
 #define AGXW_J813_CM_TYPE_DEVICE_PRIVATE 129u
-#define AGXW_J813_MAX_INTERRUPTS 2u
+#define AGXW_J813_MAX_INTERRUPTS 3u
 /* RESOURCE-WALK-FAILURES.md: exactly one full list; device-private entries
  * skipped wherever they are (Windows' ACPI driver follows each memory entry
- * with one); 0..2 CmResourceTypeInterrupt entries (GFX, GFX1 ASCWrap v6
- * mailbox IRQs); 16 (legacy) or 17 (GPUP local pool) memory entries, recorded
- * in their own order (memory[i] is the i-th MEMORY entry, never descriptor i);
- * any other type or >2 interrupts refuses. Reads only the `bytes` given. */
+ * with one); 0..3 CmResourceTypeInterrupt entries (GFX 998, GFX1 999 ASCWrap
+ * v6 mailbox IRQs, optional DCP 779 ASC v4 mailbox IRQ); 16 (legacy) or 17
+ * (GPUP local pool) memory entries, recorded in their own order (memory[i] is
+ * the i-th MEMORY entry, never descriptor i); any other type or >3 interrupts
+ * refuses. Reads only the `bytes` given. */
 #define AGXW_J813_CM_MAX_PARTIALS 64u /* RESOURCE-WALK-FAILURES.md DG2 */
 /* What the walk saw, for AgxwJ813ResourceWalkV1 (DG1). Counts only. */
 enum agxw_j813_walk_code {
@@ -68,7 +69,7 @@ struct agxw_j813_walk_report {
     uint32_t first_bad_type;
 };
 /* report and interrupt_count may be NULL. Accepts 16 (legacy 094f1e5) or 17
- * (GPUP local pool) memory entries and 0..2 hardware interrupt entries. */
+ * (GPUP local pool) memory entries and 0..3 hardware interrupt entries. */
 int agxw_j813_resource_walk_ex(const uint8_t *list, size_t bytes,
     struct agxw_j813_resource memory[AGXW_J813_UNIFIED_POOL_RESOURCES], size_t *count,
     size_t *interrupt_count, struct agxw_j813_walk_report *report);

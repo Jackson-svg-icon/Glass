@@ -87,6 +87,12 @@ enum asi_j813_session_status {
 #define ASI_J813_PANEL_MAX_NITS 500u
 #define ASI_J813_RESTORE_DEFAULT_NITS 100u
 #define ASI_J813_PRIMARY_SLOT 2u
+/* H17G hardware cursor overlay slot (above primary slot 2) and its fixed tail
+ * sub-range in window 0 (pages 2032..2043, 192 KiB = 3 x 64 KiB buffers),
+ * consuming zero extra 32 MiB DART windows. */
+#define ASI_J813_CURSOR_SLOT 3u
+#define ASI_J813_CURSOR_ARENA_OFFSET UINT64_C(0x1fc0000)
+#define ASI_J813_CURSOR_ARENA_MAX_BYTES UINT64_C(0x40000)
 
 /* iBoot's scanout, mapped by iBoot in streams 0 and 23 (boot-56 probe:
  * IOVA 0x10001f34000, PA 0x103e1e40000) and refreshed by Aura with the
@@ -422,6 +428,12 @@ struct asi_j813_session {
     struct { uint8_t stream; uint16_t phase; uint32_t seq; }
         unmap_log[ASI_J813_UNMAP_LOG];
     uint32_t burst_batch_now;  /* the burst batch running, 0 if none */
+    /* H17G hardware cursor overlay plane embedded into swaps. */
+    uint8_t cursor_slot;
+    uint8_t cursor_slot_valid;
+    uint8_t cursor_hw_visible;
+    uint8_t cursor_clear_pending;
+    struct asi_dcp_h17g_plane cursor_plane;
 };
 
 /* Range build: fill `snap` from the platform (kind and batch as given). */
@@ -474,6 +486,19 @@ int asi_j813_session_present_scanout(struct asi_j813_session *session,
 int asi_j813_session_map_scanout(struct asi_j813_session *session,
                                  uint64_t physical, uint64_t length,
                                  uint64_t *iova);
+
+/* Map the persistent hardware cursor buffers into the tail of scanout window 0
+ * before POST is presented (consumes zero extra 32 MiB DART windows and does
+ * not advance map_batches). */
+int asi_j813_session_map_cursor_pages(struct asi_j813_session *session,
+                                      uint64_t physical, uint64_t length,
+                                      uint64_t *iova);
+
+/* Set or clear the optional H17G hardware cursor overlay plane embedded into
+ * subsequent swaps. Pass plane == NULL (or !plane->present) to hide. */
+void asi_j813_session_set_cursor_plane(struct asi_j813_session *session,
+                                       uint32_t slot,
+                                       const struct asi_dcp_h17g_plane *plane);
 
 /* Serve the mailbox until D590 names result->swap_id or timeout_us passes.
  * OK when it completed, ERR_STATE when it did not. */
