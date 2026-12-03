@@ -835,7 +835,7 @@ int agxw_g17_build_ta_registers(const struct agxw_g17_render_parameters *p,
     uint64_t unused, source;
     int e;
 
-    common_parameters.layermeta = p->heapmeta;
+    common_parameters.layermeta = p->layermeta != 0u ? p->layermeta : p->heapmeta;
     if ((e = agxw_g17_desc_build_ta_registers(&common_parameters, common)) != 0)
         return e;
     if ((controls->ta_dispatch_control & 1) != 0)
@@ -929,7 +929,7 @@ int agxw_g17_build_fragment_registers(
     unsigned dispatch_writes = 0, tile_writes = 0;
     int e;
 
-    common_parameters.layermeta = p->heapmeta;
+    common_parameters.layermeta = p->layermeta != 0u ? p->layermeta : p->heapmeta;
     if ((e = agxw_g17_desc_build_fragment_registers(&common_parameters, common)) != 0)
         return e;
     if ((e = m5_tile_state(p, controls->fragment_tile_flags, &geometry_bits)) != 0)
@@ -1228,8 +1228,9 @@ int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t laye
                                   uint8_t utile_width, uint8_t utile_height, uint32_t clusters,
                                   struct agxw_g17_target_layout *layout)
 {
-    uint64_t tiles_x, tiles_y, ax, ay, per_mtile, utiles, t, tilemap_bytes, heapmeta_offset;
-    uint64_t heapmeta_bytes, target_bytes, tpc_bytes;
+    uint64_t tiles_x, tiles_y, ax, ay, per_mtile, utiles, t, tilemap_bytes;
+    uint64_t layermeta_offset, layermeta_bytes, heapmeta_offset, heapmeta_bytes;
+    uint64_t target_bytes, tpc_bytes;
 
     if (width < 1 || width > 16384 || height < 1 || height > 16384 || layers < 1 ||
         layers > 2048 || clusters == 0 ||
@@ -1245,10 +1246,12 @@ int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t laye
     if (!checked_mul(5, per_mtile, &t) || !checked_mul(t, utiles, &t) ||
         !checked_align(t, 4, &t) || !checked_mul(t, 16, &t) ||
         !checked_mul(t, layers, &tilemap_bytes) ||
-        !checked_align(tilemap_bytes, 0x1000, &heapmeta_offset))
+        !checked_align(tilemap_bytes, 0x1000, &layermeta_offset))
         return AGXW_G17_RENDER_TARGET_REFUSED;
-    heapmeta_bytes = layers > 1 ? 0x300u : 0x200u;
-    if (!checked_add(heapmeta_offset, heapmeta_bytes, &t) ||
+    layermeta_bytes = layers > 1 ? 0x100u : 0u;
+    heapmeta_bytes = 0x200u;
+    if (!checked_add(layermeta_offset, layermeta_bytes, &heapmeta_offset) ||
+        !checked_add(heapmeta_offset, heapmeta_bytes, &t) ||
         !checked_align(t, AGXW_G17_TARGET_PAGE_BYTES, &target_bytes))
         return AGXW_G17_RENDER_TARGET_REFUSED;
     if (!checked_mul(8, per_mtile, &t) || !checked_mul(t, utiles, &t) ||
@@ -1256,6 +1259,7 @@ int agxw_g17_render_target_layout(uint32_t width, uint32_t height, uint16_t laye
         !checked_align(t, AGXW_G17_TARGET_PAGE_BYTES, &tpc_bytes))
         return AGXW_G17_RENDER_TARGET_REFUSED;
     layout->tilemap_bytes = tilemap_bytes;
+    layout->layermeta_offset = layermeta_offset;
     layout->heapmeta_offset = heapmeta_offset;
     layout->heapmeta_bytes = heapmeta_bytes;
     layout->target_bytes = target_bytes;

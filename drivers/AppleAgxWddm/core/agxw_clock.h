@@ -24,6 +24,15 @@ struct agxw_clock_calibration {
     uint64_t cpu_clock_counter;
 };
 
+/* Convert an architectural physical counter (CNTPCT_EL0) into the 1-GHz
+ * nanosecond AGX command timestamp domain. Supports both T6020/G14-class
+ * 24-MHz counters (exact 125/3 ns/tick scaling) and M5/T8142 ARMv8.6+ 1-GHz
+ * counters (1:1 nanoseconds). Output is committed only on success. */
+int agxw_clock_ticks_to_ns(
+    uint64_t architectural_frequency_hz,
+    uint64_t architectural_counter,
+    uint64_t *gpu_timestamp_ns);
+
 /* Build one WDDM clock-calibration sample from platform-owned counter reads.
  *
  * The platform brackets one CNTPCT_EL0 read with two QPC reads.  The portable

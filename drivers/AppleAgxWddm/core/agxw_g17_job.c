@@ -49,7 +49,7 @@ _Static_assert(KERNEL_START == AGXW_J813_DRIVER_START && KERNEL_END == AGXW_J813
                "agreement: J813 driver range");
 #define OBJECT_ALIGN UINT64_C(0x8000)
 #define MAX_DIMENSION 16384u
-#define TILE_CAPACITY 32768u
+#define TILE_CAPACITY 65536u
 
 /* graphics_job.rs */
 #define JOB_HIGH UINT64_C(0xfffffc20c1000000)
@@ -824,6 +824,7 @@ static void triangle_parameters(struct agxw_g17_render_parameters *p,
     p->encoder = UINT64_C(0x1000018000);
     p->fragment_lifecycle = UINT64_C(0x4089f4c0508e74c);
     p->fragment_status = UINT64_C(0x1000258000);
+    p->layermeta = UINT64_C(0x1000261000);
     p->heapmeta = UINT64_C(0x1000261000);
     p->width = 256;
     p->height = 256;
@@ -1228,6 +1229,7 @@ static int build_target(struct agxw_g17_job *j)
                                   AGXW_G17_JOB_MEM_TARGET, objects[i])) != 0)
             return status;
     }
+    j->layermeta_offset = layout.layermeta_offset;
     j->heapmeta_offset = layout.heapmeta_offset;
     j->target_cache_count = 1u;
     j->active_target_slot = 0u;
@@ -1238,6 +1240,7 @@ static int build_target(struct agxw_g17_job *j)
     j->target_cache[0].height = p->height;
     j->target_cache[0].layers = p->layers;
     j->target_cache[0].utile_config = p->utile_config;
+    j->target_cache[0].layermeta_offset = layout.layermeta_offset;
     j->target_cache[0].heapmeta_offset = layout.heapmeta_offset;
     j->target_cache[0].last_use = 1u;
     return encode_deflake_slot(j, 0u, p->width, p->height);
@@ -1256,6 +1259,7 @@ static int apply_owned_state_slot(struct agxw_g17_job *j, uint32_t slot)
     const uint64_t ts_base = JOB_HIGH + slot_timestamps_off(slot);
     p->context_base = DRIVER_BASE;
     p->tilemap = tgt->va;
+    p->layermeta = tgt->va + j->layermeta_offset;
     p->heapmeta = tgt->va + j->heapmeta_offset;
     p->tpc = tpc->va;
     p->deflake_3 = dfl->va;
@@ -1401,18 +1405,17 @@ static int encode_descriptors_slot(struct agxw_g17_job *j, uint32_t slot, uint8_
     put8(ta, 0x85f, 7u);
     put32(ta, 0x892, 0);
     put8(ta, 0x932, 0);
-    /* +0x1fb0 encodes tile-buffer bytes-per-sample: 8 for tib_blocks <= 4
-     * (preserving the reference 256x256 descriptor bytes), sample_size_B for
-     * 2x/4x MSAA (e.g. 16 B/sample for R16G16B16A16_SFLOAT HDR MSAA), and
-     * tib_blocks * 2 (matching agxw_g17_render.c +0x1fac = tib << 33 | 0x300)
-     * for MRT/HDR single-sample passes up to AGXW_G17_JOB_TIB_BLOCKS_MAX. */
+    /* +0x1fb0 encodes tile-buffer bytes-per-sample: 8 for small passes
+     * (preserving the reference 256x256 descriptor bytes), and sample_size_B
+     * whenever sample_size_B > 8 (covering 32x32, 32x16, and 16x16 utiles for
+     * both single-sample MRT/HDR up to 64 KiB/tile and 2x/4x MSAA). Fall back
+     * to tib_blocks * 2 if sample_size was not recorded. */
     {
-        const uint32_t msaa_samples = 1u << (uint32_t)(j->parameters.utile_config & 3u);
         uint32_t tib_bps = 8u;
-        if (msaa_samples > 1u) {
-            if (j->sample_size > 8u)
-                tib_bps = j->sample_size;
-        } else if (j->parameters.tib_blocks > 4u &&
+        if (j->sample_size > 8u) {
+            tib_bps = j->sample_size;
+        } else if ((j->parameters.utile_config & 3u) == 0u &&
+                   j->parameters.tib_blocks > 4u &&
                    j->parameters.tib_blocks <= AGXW_G17_JOB_TIB_BLOCKS_MAX) {
             tib_bps = (uint32_t)(j->parameters.tib_blocks << 1);
         }
@@ -2686,6 +2689,7 @@ static int prepare_target(struct agxw_g17_job *j)
         j->target_cache[hit].last_use = ++j->target_cache_use_seq;
         j->target_cache_hits++;
         j->parameters = j->next_parameters;
+        j->layermeta_offset = j->target_cache[hit].layermeta_offset;
         j->heapmeta_offset = j->target_cache[hit].heapmeta_offset;
         if ((status = apply_owned_state(j)) != 0)
             goto failed;
@@ -2730,12 +2734,14 @@ static int prepare_target(struct agxw_g17_job *j)
         j->active_target_slot = new_slot;
         j->target_cache_misses++;
         j->parameters = j->next_parameters;
+        j->layermeta_offset = layout.layermeta_offset;
         j->heapmeta_offset = layout.heapmeta_offset;
         j->target_cache[new_slot].valid = 1u;
         j->target_cache[new_slot].width = p->width;
         j->target_cache[new_slot].height = p->height;
         j->target_cache[new_slot].layers = p->layers;
         j->target_cache[new_slot].utile_config = p->utile_config;
+        j->target_cache[new_slot].layermeta_offset = layout.layermeta_offset;
         j->target_cache[new_slot].heapmeta_offset = layout.heapmeta_offset;
         j->target_cache[new_slot].last_use = ++j->target_cache_use_seq;
         if ((status = encode_deflake_slot(j, new_slot, p->width, p->height)) != 0 ||
@@ -2816,12 +2822,14 @@ static int prepare_target(struct agxw_g17_job *j)
         j->active_target_slot = victim;
         j->target_cache_misses++;
         j->parameters = j->next_parameters;
+        j->layermeta_offset = layout.layermeta_offset;
         j->heapmeta_offset = layout.heapmeta_offset;
         j->target_cache[victim].valid = 1u;
         j->target_cache[victim].width = p->width;
         j->target_cache[victim].height = p->height;
         j->target_cache[victim].layers = p->layers;
         j->target_cache[victim].utile_config = p->utile_config;
+        j->target_cache[victim].layermeta_offset = layout.layermeta_offset;
         j->target_cache[victim].heapmeta_offset = layout.heapmeta_offset;
         j->target_cache[victim].last_use = ++j->target_cache_use_seq;
         if ((status = encode_deflake_slot(j, victim, p->width, p->height)) != 0 ||
@@ -3107,6 +3115,7 @@ int agxw_g17_job_submit_ex(struct agxw_g17_job *j, const void *command, size_t c
             if ((uint32_t)pipe_target_slot != j->active_target_slot)
             {
                 j->active_target_slot = (uint32_t)pipe_target_slot;
+                j->layermeta_offset = j->target_cache[pipe_target_slot].layermeta_offset;
                 j->heapmeta_offset = j->target_cache[pipe_target_slot].heapmeta_offset;
                 j->target_cache_hits++;
             }

@@ -1825,9 +1825,10 @@ static BOOLEAN AgxwDisplayNotifyMpo3PresentId(
     notify.MpoInfo2.LayerIndex = 0u;
     notify.MpoInfo2.PresentId = PresentId;
     notify.MpoInfo2.Flags.Value = 0u;
-    if (ntasi_agx_t6020_ticks_to_ns(
+    if (agxw_clock_ticks_to_ns(
+            (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0),
             (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0),
-            &counter_ns) != NTASI_AGX_TIME_OK) {
+            &counter_ns) != AGXW_CLOCK_OK) {
         return FALSE;
     }
     notify.Data.InterruptType =
@@ -2370,9 +2371,10 @@ RetryNotify:
                        &adapter->DisplayVsyncMpo2Enabled, 0, 0) != 0) {
             uint64_t counter_ns = 0u;
 
-            if (ntasi_agx_t6020_ticks_to_ns(
+            if (agxw_clock_ticks_to_ns(
+                    (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0),
                     (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0),
-                    &counter_ns) != NTASI_AGX_TIME_OK) {
+                    &counter_ns) != AGXW_CLOCK_OK) {
                 goto WorkerDone;
             }
             notify.Data.InterruptType =

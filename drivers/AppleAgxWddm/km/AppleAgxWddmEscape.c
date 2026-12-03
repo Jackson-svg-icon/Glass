@@ -262,17 +262,20 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
     case AGXW_ESC_GET_TIME:
     {
         struct ntasi_kmd_uapi_get_time time = {0};
+        uint64_t counter_hz;
         uint64_t raw_counter;
+        int clock_status;
 
         NT_ASSERT(required == AGXW_GET_TIME_SIZE);
-        if ((uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0) !=
-            NTASI_AGX_T6020_COUNTER_HZ) {
+        counter_hz = (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0);
+        raw_counter = (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0);
+        clock_status = agxw_clock_ticks_to_ns(
+            counter_hz, raw_counter, &time.gpu_timestamp);
+        if (clock_status == AGXW_CLOCK_ERR_FREQUENCY) {
             AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_IO);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
-        raw_counter = (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0);
-        if (ntasi_agx_t6020_ticks_to_ns(
-                raw_counter, &time.gpu_timestamp) != NTASI_AGX_TIME_OK) {
+        if (clock_status != AGXW_CLOCK_OK) {
             AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_IO);
             return STATUS_INTEGER_OVERFLOW;
         }

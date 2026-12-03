@@ -1474,6 +1474,162 @@ static void test_compute_pipeline_depth8_and_wrap(void)
     free(e);
 }
 
+static int zls_test_covers(void *ctx, uint64_t address, uint64_t size,
+                           enum agxw_g17_gpu_access access)
+{
+    const uint64_t *bounds = (const uint64_t *)ctx;
+    (void)access;
+    return address >= bounds[0] && size <= bounds[1] && address + size <= bounds[0] + bounds[1];
+}
+
+static uint64_t find_reg(const struct agxw_g17_register_write *regs, size_t n, uint32_t num)
+{
+    for (size_t i = 0; i < n; i++)
+        if (regs[i].number == num)
+            return regs[i].value;
+    return UINT64_MAX;
+}
+
+static void test_layered_render_and_zls(void)
+{
+    struct agxw_g17_target_layout l1 = {0}, l4 = {0};
+    struct agxw_g17_render_parameters p;
+    struct agxw_g17_render_controls c;
+    struct agxw_g17_register_write ta[AGXW_G17_TA_REGISTER_COUNT];
+    struct agxw_g17_register_write fr[AGXW_G17_FRAGMENT_REGISTER_COUNT];
+    struct agxw_g17_render_command cmd;
+    struct agxw_g17_translate_space space = {0};
+    uint64_t bounds[2] = {UINT64_C(0x100000000), UINT64_C(0x2000000)};
+
+    /* 1. Single-layer vs layered target layout: layermeta precedes heapmeta by 0x100 when layers > 1. */
+    check(agxw_g17_render_target_layout(256u, 256u, 1u, 32u, 32u, 1u, &l1) == 0 &&
+              l1.layermeta_offset == l1.heapmeta_offset && l1.heapmeta_bytes == 0x200u,
+          "layered layout: single-layer layermeta == heapmeta");
+    check(agxw_g17_render_target_layout(256u, 256u, 4u, 32u, 32u, 1u, &l4) == 0 &&
+              l4.heapmeta_offset == l4.layermeta_offset + 0x100u && l4.heapmeta_bytes == 0x200u,
+          "layered layout: multi-layer places 0x100 layermeta before 0x200 heapmeta");
+
+    /* 2. TA and fragment registers publish distinct layermeta vs heapmeta and layer bits. */
+    memset(&p, 0, sizeof(p));
+    memset(&c, 0, sizeof(c));
+    agxw_g17_source_rsrc8(&p);
+    p.width = 256u;
+    p.height = 256u;
+    p.layers = 4u;
+    p.context_base = UINT64_C(0x1000000000);
+    p.tilemap = UINT64_C(0x1000260000);
+    p.layermeta = p.tilemap + l4.layermeta_offset;
+    p.heapmeta = p.tilemap + l4.heapmeta_offset;
+    p.tpc = UINT64_C(0x1000280000);
+    p.deflake_3 = UINT64_C(0x1000068000);
+    p.deflake_2 = UINT64_C(0x1000068040);
+    p.deflake_1 = UINT64_C(0x1000068340);
+    p.encoder = UINT64_C(0x1000018000);
+    p.tile_config = 0x281u;
+    p.process_empty_tiles = 0u;
+    check(agxw_g17_build_ta_registers(&p, &c, ta) == 0,
+          "layered TA registers build cleanly");
+    check(agxw_g17_build_fragment_registers(&p, &c, fr) == 0,
+          "layered fragment registers build cleanly");
+    check(find_reg(ta, AGXW_G17_TA_REGISTER_COUNT, 0x1c079u) == (p.layermeta - p.context_base) &&
+              find_reg(ta, AGXW_G17_TA_REGISTER_COUNT, 0x1c9d8u) == (p.layermeta - p.context_base) &&
+              find_reg(ta, AGXW_G17_TA_REGISTER_COUNT, 0x1c031u) ==
+                  ((p.heapmeta - p.context_base) | UINT64_C(0x8000000000000000)) &&
+              find_reg(ta, AGXW_G17_TA_REGISTER_COUNT, 0x10169u) == 0xd003u &&
+              find_reg(ta, AGXW_G17_TA_REGISTER_COUNT, 0x1c9e8u) == 0x4003u,
+          "layered TA registers separate layermeta/heapmeta and set layer_mode");
+    check(find_reg(fr, AGXW_G17_FRAGMENT_REGISTER_COUNT, 0x16060u) == p.layermeta &&
+              find_reg(fr, AGXW_G17_FRAGMENT_REGISTER_COUNT, 0x16098u) == p.heapmeta &&
+              (find_reg(fr, AGXW_G17_FRAGMENT_REGISTER_COUNT, 0x16068u) & (UINT64_C(1) << 32)) != 0u,
+          "layered fragment registers separate layermeta/heapmeta and set tile_state layer bit");
+
+    /* 3. ZLS admission: compressed D16_UNORM, mismatching RTV/DSV dimensions, and layered ZLS. */
+    space.context = bounds;
+    space.covers = zls_test_covers;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.width = 64u;
+    cmd.height = 64u;
+    cmd.layers = 1u;
+    cmd.utile_width = 32u;
+    cmd.utile_height = 32u;
+    cmd.samples = 1u;
+    cmd.depth.base = bounds[0];
+    cmd.depth.compression_base = bounds[0] + 0x10000u;
+    cmd.depth_dimensions = 63u | (63u << 16);
+    cmd.zls_control = (UINT64_C(2) << 25) | 0x44u | 0x80000u;
+    cmd.depth_clear = 0xffffu;
+    check(agxw_g17_admit_reference_render(&cmd) == 0 &&
+              agxw_g17_validate_m5_reference_depth(&cmd, &space) == 0,
+          "ZLS admits compressed D16_UNORM");
+
+    /* Small 8x8 renderArea over 64x64 compressed D32F DSV (mismatching RTV/DSV size). */
+    cmd.width = 8u;
+    cmd.height = 8u;
+    cmd.zls_control = 0x44u | 0x88000u;
+    cmd.depth_clear = 0x3f800000u;
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) == 0,
+          "ZLS admits mismatching render/DSV dimensions including <16x16 renderArea");
+
+    /* Layered 4-layer D32F ZLS: valid page-aligned stride passes, short stride refuses. */
+    cmd.width = 64u;
+    cmd.height = 64u;
+    cmd.layers = 4u;
+    cmd.depth.compression_base = 0u;
+    cmd.zls_control = 0x88000u;
+    cmd.depth.stride = ((1u - 1u) << 14) | 1u; /* 16 KiB per 64x64 D32F layer */
+    check(agxw_g17_admit_reference_render(&cmd) == 0 &&
+              agxw_g17_validate_m5_reference_depth(&cmd, &space) == 0,
+          "ZLS admits 4-layer D32F with valid layer stride");
+    cmd.depth.stride = 0u; /* 128 B < 16 KiB data_bytes */
+    check(agxw_g17_validate_m5_reference_depth(&cmd, &space) == AGXW_G17_TRANSLATE_ZLS_FIELDS,
+          "ZLS refuses layered depth with stride smaller than one layer");
+
+    /* 4. RENDER_DBIAS_IS_INT propagates into aux_fb_flags (0x14c000) even for non-Z16 depth. */
+    {
+        uint8_t raw_cmd[AGXW_G17_UAPI_RENDER_SIZE];
+        struct agxw_g17_render_parameters prof_p;
+        struct agxw_g17_render_parameters out_p;
+        struct agxw_g17_render_controls prof_c;
+        struct agxw_g17_render_controls out_c;
+        uint64_t usc_req[2] = {0, 0};
+        uint64_t full_bounds[2] = {UINT64_C(0x1000000000), UINT64_C(0x10100000000)};
+        struct agxw_g17_translate_space full_space = {
+            full_bounds,
+            zls_test_covers,
+            UINT64_C(0x10000000000),
+            UINT64_C(0x4000),
+            UINT64_C(0x20000000000),
+        };
+
+        memset(&prof_p, 0, sizeof(prof_p));
+        memset(&prof_c, 0, sizeof(prof_c));
+        memset(&out_p, 0, sizeof(out_p));
+        memset(&out_c, 0, sizeof(out_c));
+        agxw_g17_source_rsrc8(&prof_p);
+        prof_p.context_base = UINT64_C(0x1000000000);
+        prof_p.tilemap = UINT64_C(0x1000260000);
+        prof_p.tpc = UINT64_C(0x1000280000);
+        prof_p.deflake_3 = UINT64_C(0x1000068000);
+        prof_p.deflake_2 = UINT64_C(0x1000068040);
+        prof_p.deflake_1 = UINT64_C(0x1000068340);
+        build_render_cmd(raw_cmd, 64u, 64u, 1u, 1u, UINT64_C(0x1000100000));
+        check(agxw_g17_translate_render(
+                  raw_cmd, sizeof(raw_cmd), NULL, NULL, &full_space,
+                  &prof_p, &prof_c, &out_p, &out_c, usc_req) == 0 &&
+                  out_p.aux_fb_flags == UINT64_C(0x10c000),
+              "M5 reference render without DBIAS_IS_INT keeps aux_fb_flags 0x10c000");
+
+        wr32(raw_cmd, 0x00u, AGXW_G17_RENDER_DBIAS_IS_INT);
+        memset(&out_p, 0, sizeof(out_p));
+        memset(&out_c, 0, sizeof(out_c));
+        check(agxw_g17_translate_render(
+                  raw_cmd, sizeof(raw_cmd), NULL, NULL, &full_space,
+                  &prof_p, &prof_c, &out_p, &out_c, usc_req) == 0 &&
+                  out_p.aux_fb_flags == UINT64_C(0x14c000),
+              "M5 reference render with DBIAS_IS_INT propagates bit 18 into aux_fb_flags");
+    }
+}
+
 int main(void)
 {
     test_memory_plan();
@@ -1483,6 +1639,7 @@ int main(void)
     test_compute_resource_planning();
     test_compute_matrix_descriptor_and_sksm();
     test_compute_pipeline_depth8_and_wrap();
+    test_layered_render_and_zls();
     if (g_failures != 0)
     {
         fprintf(stderr, "agxw-g17-pipeline: FAILED (%d/%d checks failed)\n", g_failures, g_checks);

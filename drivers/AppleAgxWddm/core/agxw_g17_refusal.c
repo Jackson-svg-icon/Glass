@@ -103,13 +103,16 @@ static int name_admit(const struct agxw_g17_render_command *c, struct named *n)
         return set(n, 0x94u, c->width);
     if (c->height < 1u || c->height > AGXW_G17_M5_MAX_RENDER_DIMENSION)
         return set(n, 0x96u, c->height);
-    if (c->layers != 1u)
+    if (c->layers < 1u || c->layers > 2048u)
         return set(n, 0x98u, c->layers);
     if (c->samples != 1u && c->samples != 2u && c->samples != 4u)
         return set(n, 0x9eu, c->samples);
-    if (utile != (c->samples == 4u ? 0x1020u : 0x2020u))
+    if ((c->samples == 1u && utile != 0x2020u && utile != 0x1020u && utile != 0x1010u) ||
+        (c->samples == 2u && utile != 0x2020u && utile != 0x1020u && utile != 0x1010u) ||
+        (c->samples == 4u && utile != 0x1020u && utile != 0x1010u))
         return set(n, 0x9cu, utile);
-    if (c->samples != 1u && c->sample_size != 8u)
+    if ((c->samples == 2u && (c->sample_size < 8u || c->sample_size > 64u || (c->sample_size & 7u) != 0u)) ||
+        (c->samples == 4u && (c->sample_size < 8u || c->sample_size > 32u || (c->sample_size & 7u) != 0u)))
         return set(n, 0x9fu, c->sample_size);
     if ((c->samples == 2u && c->multisample_control != 0x44ccu) ||
         (c->samples == 4u && c->multisample_control != UINT64_C(0xeaa26e26)))
@@ -118,8 +121,6 @@ static int name_admit(const struct agxw_g17_render_command *c, struct named *n)
         return set(n, 0x88u, c->sampler_heap);
     if (c->sampler_count != 0u)
         return set(n, 0x9au, c->sampler_count);
-    if (c->occlusion_query_base != 0u)
-        return set(n, 0x40u, c->occlusion_query_base);
     for (unsigned i = 0; i < 8u; i++)
         if (stamps[i] != 0u)
             return set(n, 0xd0u + 4u * i, stamps[i]);
@@ -129,18 +130,30 @@ static int name_admit(const struct agxw_g17_render_command *c, struct named *n)
 /* agxw_g17_validate_m5_reference_depth's ZLS_FIELDS terms, in its order. */
 static int name_depth(const struct agxw_g17_render_command *c, struct named *n)
 {
-    const int z16 = (c->zls_control & (UINT64_C(3) << 25)) == (UINT64_C(2) << 25);
-    const uint32_t sw = (uint32_t)c->width * (c->samples == 4u ? 2u : 1u);
-    const uint32_t sh = (uint32_t)c->height * (c->samples > 1u ? 2u : 1u);
+    const int has_zls = c->depth.base != 0u || c->stencil.base != 0u;
+    const uint32_t zw = has_zls ? (c->depth_dimensions & 0xffffu) + 1u : c->width;
+    const uint32_t zh = has_zls ? (c->depth_dimensions >> 16) + 1u : c->height;
+    const uint32_t sw = zw * (c->samples == 4u ? 2u : 1u);
+    const uint32_t sh = zh * (c->samples > 1u ? 2u : 1u);
 
     if (c->width < 1u || c->width > AGXW_G17_M5_MAX_RENDER_DIMENSION)
         return set(n, 0x94u, c->width);
     if (c->height < 1u || c->height > AGXW_G17_M5_MAX_RENDER_DIMENSION)
         return set(n, 0x96u, c->height);
-    if (c->layers != 1u)
+    if (c->layers < 1u || c->layers > 2048u)
         return set(n, 0x98u, c->layers);
     if (c->samples != 1u && c->samples != 2u && c->samples != 4u)
         return set(n, 0x9eu, c->samples);
+    if (has_zls)
+    {
+        if (zw < 1u || zw > AGXW_G17_M5_MAX_RENDER_DIMENSION ||
+            zh < 1u || zh > AGXW_G17_M5_MAX_RENDER_DIMENSION)
+            return set(n, 0x04u, c->depth_dimensions);
+    }
+    else if (c->depth_dimensions != 0u)
+    {
+        return set(n, 0x04u, c->depth_dimensions);
+    }
     for (unsigned plane = 0; plane < 2u; plane++)
     {
         const struct agxw_g17_uapi_zls *z = plane == 0u ? &c->depth : &c->stencil;
@@ -161,16 +174,15 @@ static int name_depth(const struct agxw_g17_render_command *c, struct named *n)
             return set(n, at + 0x08u, z->compression_base);
         if (z->compression_base == 0u && z->compression_stride != 0u)
             return set(n, at + 0x14u, z->compression_stride);
-        if (z->compression_base != 0u && ((plane == 0u && z16) || sw < 16u || sh < 16u))
+        if (z->compression_base != 0u && (sw < 16u || sh < 16u))
             return set(n, at + 0x08u, z->compression_base);
+        if (c->layers > 1u && (z->stride & 0x3fffu) > 1u)
+            return set(n, at + 0x10u, z->stride);
+        if (c->layers > 1u && z->compression_base != 0u && (z->compression_stride & 0x3fffu) != 0u)
+            return set(n, at + 0x14u, z->compression_stride);
     }
     if (c->depth.base != 0u && (c->depth_clear & 0x7fffffffu) > 0x7f800000u)
         return set(n, 0xc8u, c->depth_clear);
-    if (c->depth_dimensions !=
-        (c->depth.base != 0u || c->stencil.base != 0u
-             ? ((uint32_t)c->width - 1u) | (((uint32_t)c->height - 1u) << 16)
-             : 0u))
-        return set(n, 0x04u, c->depth_dimensions);
     return set(n, 0x78u, c->zls_control);
 }
 

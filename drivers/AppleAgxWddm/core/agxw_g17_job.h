@@ -443,10 +443,11 @@ enum agxw_g17_job_mismatch {
 #define AGXW_G17_JOB_COMPARED 5u
 #define AGXW_G17_JOB_CHECK_USC 5u /* translate_to's own check: the USC sizes */
 /* Maximum single-sample tib_blocks admitted per render submit.
- * AGXW_G17_TRANSLATE_TILE_CAPACITY (32768) / 2048 = 16 blocks covers MRT/HDR
- * deferred passes (e.g. 24-32 B/sample on 32x32 tiles); +0x1fb0 is encoded as
- * max(8, tib_blocks * 2) in encode_descriptors_slot(). */
-#define AGXW_G17_JOB_TIB_BLOCKS_MAX 16u
+ * M5 (G17G) has 64 KiB on-chip tilebuffer capacity:
+ * AGXW_G17_TRANSLATE_TILE_CAPACITY (65536) / 2048 = 32 blocks covers wide
+ * MRT/HDR passes (up to 64 B/sample at 32x32, 128 B/sample at 32x16); +0x1fb0
+ * encodes sample_size_B (min 8) in encode_descriptors_slot(). */
+#define AGXW_G17_JOB_TIB_BLOCKS_MAX 32u
 /* 0.19.20.0 (FAILURE-MODES-g17-compute.md N): a compute refusal's evidence has
  * job_check AGXW_G17_JOB_CHECK_COMPUTE and one of these in detail.step (the
  * render translator's steps are 0..6). command[] = stream base, stream end,
@@ -516,6 +517,7 @@ struct agxw_g17_target_cache_meta {
     uint16_t layers;
     uint16_t reserved;
     uint64_t utile_config;
+    uint64_t layermeta_offset;
     uint64_t heapmeta_offset;
     uint64_t last_use;
 };
@@ -551,6 +553,7 @@ struct agxw_g17_job {
     uint64_t target_cache_use_seq;
     uint64_t target_cache_hits;
     uint64_t target_cache_misses;
+    uint64_t layermeta_offset;
     uint64_t heapmeta_offset;
     uint64_t compact_next, auxiliary_next;
     struct agxw_g17_job_memory graph, signals, queues, job_list, entries[2];

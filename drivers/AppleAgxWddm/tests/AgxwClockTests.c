@@ -99,6 +99,19 @@ int main(void)
           "unconvertible physical counter rejected");
     check_unchanged(&out, "overflow does not publish a sample");
 
+    out = poison();
+    check(agxw_clock_calibrate_t6020(
+              0u, 0u, AGXW_GPU_TIMESTAMP_FREQUENCY_HZ,
+              UINT64_C(123456789012345), 200u, 206u, &out) ==
+              AGXW_CLOCK_OK,
+          "M5 1-GHz physical counter accepted");
+    check(out.gpu_frequency_hz == AGXW_GPU_TIMESTAMP_FREQUENCY_HZ,
+          "M5 AGX command timestamp domain is 1 GHz");
+    check(out.gpu_clock_counter == UINT64_C(123456789012345),
+          "1-GHz physical counter maps 1:1 to nanoseconds");
+    check(out.cpu_clock_counter == 203u,
+          "M5 CPU association is the bracketing QPC midpoint");
+
     check(agxw_clock_calibrate_t6020(
               0u, 0u, NTASI_AGX_T6020_COUNTER_HZ,
               0u, 0u, 0u, NULL) == AGXW_CLOCK_ERR_ARGUMENT,

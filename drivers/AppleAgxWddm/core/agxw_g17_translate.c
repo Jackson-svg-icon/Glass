@@ -380,21 +380,39 @@ static uint64_t div_ceil(uint64_t a, uint64_t b)
     return a / b + (a % b != 0u ? 1u : 0u);
 }
 
-/* command.rs validate_m5_reference_depth (single-layer M5 Z/S admission). */
+/* command.rs validate_m5_reference_depth (M5 Z/S admission, 1..=2048 layers,
+ * independent ZLS dimensions, and compressed D16/D32/S8). */
 int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *command,
                                          const struct agxw_g17_translate_space *space)
 {
     const uint32_t width = command->width, height = command->height;
-    uint32_t sample_width, sample_height, dimensions;
+    const int has_zls = command->depth.base != 0u || command->stencil.base != 0u;
+    uint32_t zls_width, zls_height, sample_width, sample_height;
     uint64_t expected_control = 0;
     int z16, e;
 
     if (width < 1u || width > AGXW_G17_M5_MAX_RENDER_DIMENSION || height < 1u ||
-        height > AGXW_G17_M5_MAX_RENDER_DIMENSION || command->layers != 1u ||
+        height > AGXW_G17_M5_MAX_RENDER_DIMENSION || command->layers < 1u ||
+        command->layers > 2048u ||
         !(command->samples == 1u || command->samples == 2u || command->samples == 4u))
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
-    sample_width = width * (command->samples == 4u ? 2u : 1u);
-    sample_height = height * (command->samples > 1u ? 2u : 1u);
+    if (has_zls)
+    {
+        zls_width = (command->depth_dimensions & 0xffffu) + 1u;
+        zls_height = (command->depth_dimensions >> 16) + 1u;
+        if (zls_width < 1u || zls_width > AGXW_G17_M5_MAX_RENDER_DIMENSION ||
+            zls_height < 1u || zls_height > AGXW_G17_M5_MAX_RENDER_DIMENSION)
+            return AGXW_G17_TRANSLATE_ZLS_FIELDS;
+    }
+    else
+    {
+        if (command->depth_dimensions != 0u)
+            return AGXW_G17_TRANSLATE_ZLS_FIELDS;
+        zls_width = width;
+        zls_height = height;
+    }
+    sample_width = zls_width * (command->samples == 4u ? 2u : 1u);
+    sample_height = zls_height * (command->samples > 1u ? 2u : 1u);
     z16 = (command->zls_control & (UINT64_C(3) << 25)) == (UINT64_C(2) << 25);
     for (uint32_t plane_index = 0; plane_index < 2u; plane_index++)
     {
@@ -415,7 +433,7 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
         compressed = plane->compression_base != 0u;
         if ((plane->base & 0x7fu) != 0u || (plane->compression_base & 0x7fu) != 0u ||
             (!compressed && plane->compression_stride != 0u) ||
-            (compressed && (bytes_per_sample == 2u || sample_width < 16u || sample_height < 16u)))
+            (compressed && (sample_width < 16u || sample_height < 16u)))
             return AGXW_G17_TRANSLATE_ZLS_FIELDS;
         expected_control |= command->zls_control & transfers;
         if (compressed)
@@ -443,8 +461,27 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
                                       next_power_of_two(sample_height) * bytes_per_sample,
                                   128u) *
                          128u;
-        if ((e = require_range(space, plane->base, data_bytes, AGXW_G17_GPU_READ_WRITE)) != 0)
+        if (command->layers > 1u)
+        {
+            uint64_t unit, layer_stride, span;
+            if ((plane->stride & 0x3fffu) > 1u)
+                return AGXW_G17_TRANSLATE_ZLS_FIELDS;
+            unit = (plane->stride & 1u) != 0u ? PAGE_SIZE : UINT64_C(0x80);
+            layer_stride = (((uint64_t)plane->stride >> 14) + 1u) * unit;
+            if (layer_stride < data_bytes)
+                return AGXW_G17_TRANSLATE_ZLS_FIELDS;
+            if (!checked_mul(layer_stride, (uint64_t)(command->layers - 1u), &span) ||
+                data_bytes > UINT64_MAX - span)
+                return AGXW_G17_TRANSLATE_ADDRESS_RANGE;
+            if ((e = require_range(space, plane->base, span + data_bytes,
+                                   AGXW_G17_GPU_READ_WRITE)) != 0)
+                return e;
+        }
+        else if ((e = require_range(space, plane->base, data_bytes,
+                                    AGXW_G17_GPU_READ_WRITE)) != 0)
+        {
             return e;
+        }
         if (compressed)
         {
             const uint64_t metadata_bytes =
@@ -452,9 +489,26 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
                              div_ceil(next_power_of_two(sample_height), 16u) * 8u,
                          128u) *
                 128u;
-            if ((e = require_range(space, plane->compression_base, metadata_bytes,
-                                   AGXW_G17_GPU_READ_WRITE)) != 0)
+            if (command->layers > 1u)
+            {
+                uint64_t meta_stride, span;
+                if ((plane->compression_stride & 0x3fffu) != 0u)
+                    return AGXW_G17_TRANSLATE_ZLS_FIELDS;
+                meta_stride = (((uint64_t)plane->compression_stride >> 14) + 1u) * UINT64_C(0x80);
+                if (meta_stride < metadata_bytes)
+                    return AGXW_G17_TRANSLATE_ZLS_FIELDS;
+                if (!checked_mul(meta_stride, (uint64_t)(command->layers - 1u), &span) ||
+                    metadata_bytes > UINT64_MAX - span)
+                    return AGXW_G17_TRANSLATE_ADDRESS_RANGE;
+                if ((e = require_range(space, plane->compression_base, span + metadata_bytes,
+                                       AGXW_G17_GPU_READ_WRITE)) != 0)
+                    return e;
+            }
+            else if ((e = require_range(space, plane->compression_base, metadata_bytes,
+                                        AGXW_G17_GPU_READ_WRITE)) != 0)
+            {
                 return e;
+            }
         }
     }
     if (command->depth.base != 0u)
@@ -464,10 +518,7 @@ int agxw_g17_validate_m5_reference_depth(const struct agxw_g17_render_command *c
         if ((command->depth_clear & 0x7fffffffu) > 0x7f800000u)
             return AGXW_G17_TRANSLATE_ZLS_FIELDS;
     }
-    dimensions = command->depth.base != 0u || command->stencil.base != 0u
-                     ? (width - 1u) | ((height - 1u) << 16)
-                     : 0u;
-    if (command->zls_control != expected_control || command->depth_dimensions != dimensions)
+    if (command->zls_control != expected_control)
         return AGXW_G17_TRANSLATE_ZLS_FIELDS;
     return 0;
 }
@@ -507,8 +558,8 @@ int agxw_g17_admit_reference_render(const struct agxw_g17_render_command *comman
     }
     if (command->width < 1u || command->width > AGXW_G17_M5_MAX_RENDER_DIMENSION ||
         command->height < 1u || command->height > AGXW_G17_M5_MAX_RENDER_DIMENSION ||
-        command->layers != 1u || !sample_layout || command->sampler_heap != 0u ||
-        command->sampler_count != 0u ||
+        command->layers < 1u || command->layers > 2048u || !sample_layout ||
+        command->sampler_heap != 0u || command->sampler_count != 0u ||
         v->start.handle != 0u || v->start.offset != 0u || v->end.handle != 0u ||
         v->end.offset != 0u || f->start.handle != 0u || f->start.offset != 0u ||
         f->end.handle != 0u || f->end.offset != 0u)
@@ -722,10 +773,13 @@ int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
                                                space, profile, &translated)) != 0)
         return e;
     /* Native single-layer M5 ZLS does not encode an array stride. */
-    p->depth_stride = 0;
-    p->depth_aux_stride = 0;
-    p->stencil_stride = 0;
-    p->stencil_aux_stride = 0;
+    if (command.layers == 1u)
+    {
+        p->depth_stride = 0;
+        p->depth_aux_stride = 0;
+        p->stencil_stride = 0;
+        p->stencil_aux_stride = 0;
+    }
     if (command.samples > 1u)
     {
         p->tib_blocks = (uint64_t)command.samples << 16;
@@ -733,7 +787,9 @@ int agxw_g17_translate_render(const uint8_t *payload, size_t bytes,
         controls.fragment.ptc_max = 0xd6u;
     }
     z16 = (command.zls_control & (UINT64_C(3) << 25)) == (UINT64_C(2) << 25);
-    p->aux_fb_flags = z16 ? UINT64_C(0x14c000) : UINT64_C(0x10c000);
+    p->aux_fb_flags = UINT64_C(0x10c000) |
+                      (uint64_t)(command.flags & RENDER_DBIAS_IS_INT) |
+                      (z16 ? UINT64_C(0x40000) : 0u);
     controls.store_pipeline_2 = p->store_pipeline;
     controls.store_pipeline_2_bind = p->store_pipeline_bind;
     controls.partial_store_pipeline_2 = p->partial_store_pipeline;

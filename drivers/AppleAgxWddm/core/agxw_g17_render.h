@@ -215,6 +215,7 @@ struct agxw_g17_usc_state
 struct agxw_g17_target_layout
 {
     uint64_t tilemap_bytes;
+    uint64_t layermeta_offset;
     uint64_t heapmeta_offset;
     uint64_t heapmeta_bytes;
     uint64_t target_bytes;
