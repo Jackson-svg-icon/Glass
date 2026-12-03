@@ -42,8 +42,10 @@ AppleSmcButtonsLinkClose(
     }
     Link->Open = FALSE;
     Link->SessionUp = 0;
-    /* A re-open may land on a different owner; re-learn the key width. */
+    /* A re-open may land on a different owner; re-learn the key widths. */
     Link->PowerKeyWidth = 0;
+    Link->LidKeyWidth = 0;
+    Link->LidKeyMissing = FALSE;
 }
 
 NTSTATUS
@@ -257,5 +259,84 @@ AppleSmcButtonsLinkReadPowerHeld(
     for (UCHAR i = 0; i < Link->PowerKeyWidth && i < 4; i++)
         value |= (UINT32)out.Data[i] << (8u * i);
     *DownOut = ntasi_smcbtn_bhld_is_down(value) ? TRUE : FALSE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AppleSmcButtonsLinkLearnLidWidth(
+    PAPPLE_SMC_BUTTONS_LINK Link
+    )
+{
+    static const UCHAR key[4] = NTASI_SMCBTN_KEY_LID; /* "MSLD" */
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS status;
+
+    if (Link->LidKeyWidth != 0)
+        return STATUS_SUCCESS;
+    if (Link->LidKeyMissing)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    RtlZeroMemory(&in, sizeof(in));
+    in.Function = APPLE_SMCGPIO_DIAG_GET_KEY_INFO;
+    RtlCopyMemory(in.Key, key, 4);
+
+    status = AppleSmcButtonsLinkCall(Link, &in, &out);
+    if (!NT_SUCCESS(status)) {
+        Link->LidKeyMissing = TRUE;
+        return status;
+    }
+    if (out.KeySize == 0 || out.KeySize > APPLE_SMCGPIO_DIAG_MAX_READ) {
+        Link->LidKeyMissing = TRUE;
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    Link->LidKeyWidth = (UCHAR)out.KeySize;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AppleSmcButtonsLinkReadLidClosed(
+    PAPPLE_SMC_BUTTONS_LINK Link,
+    PBOOLEAN ClosedOut
+    )
+{
+    static const UCHAR key[4] = NTASI_SMCBTN_KEY_LID; /* "MSLD" */
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS status;
+    UINT32 value;
+
+    PAGED_CODE();
+
+    *ClosedOut = FALSE;
+    if (!Link->Open)
+        return STATUS_DEVICE_NOT_READY;
+
+    status = AppleSmcButtonsLinkLearnLidWidth(Link);
+    if (!NT_SUCCESS(status)) {
+        Link->LastLidKeyStatus = status;
+        return status;
+    }
+
+    RtlZeroMemory(&in, sizeof(in));
+    in.Function = APPLE_SMCGPIO_DIAG_READ_KEY;
+    RtlCopyMemory(in.Key, key, 4);
+    in.Size = Link->LidKeyWidth;
+
+    status = AppleSmcButtonsLinkCall(Link, &in, &out);
+    Link->LastLidKeyStatus = status;
+    if (!NT_SUCCESS(status))
+        return status;
+    if (out.Size != Link->LidKeyWidth) {
+        Link->LastLidKeyStatus = STATUS_INVALID_DEVICE_STATE;
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    value = 0;
+    for (UCHAR i = 0; i < Link->LidKeyWidth && i < 4; i++)
+        value |= (UINT32)out.Data[i] << (8u * i);
+    /* macsmc-input.c: MSLD non-zero == lid closed, 0 == lid open. */
+    *ClosedOut = (value != 0u) ? TRUE : FALSE;
     return STATUS_SUCCESS;
 }

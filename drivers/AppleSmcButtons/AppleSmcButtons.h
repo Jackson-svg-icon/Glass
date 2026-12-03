@@ -75,6 +75,15 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
 
     /* Policy read once from the devnode registry (default OFF, see D0Entry). */
     BOOLEAN LongPressEnabled; /* hold >= LONGPRESS_MS -> Ctrl+Alt+Del */
+    BOOLEAN LockOnLidClose;   /* MSLD open->closed -> Win+L lock */
+
+    /* Lid switch state (poll thread only; MSLD non-zero == closed). */
+    BOOLEAN LidStateKnown;
+    BOOLEAN LidClosed;
+    UINT32 LidTransitions;
+    UINT32 LidPollTick;
+    UINT32 LidPollCount;
+    BOOLEAN TelemetryDirty;
 
     /* Transport to the SMC. */
     APPLE_SMC_BUTTONS_LINK Link;

@@ -163,6 +163,9 @@ AppleSmcButtonsEvtD0Entry(
      */
     context->LongPressEnabled =
         AppleSmcButtonsReadParameter(Device, L"EnableLongPress", 0) != 0;
+    context->LockOnLidClose =
+        AppleSmcButtonsReadParameter(Device, L"LockOnLidClose", 0) != 0;
+    context->TelemetryDirty = TRUE;
 
     /*
      * Create the HID child once, then start the poll thread.  VHF creation
