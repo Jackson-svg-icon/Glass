@@ -168,15 +168,19 @@ AppleBcmBtTranslateVendorToken(const char *Vendor, char *Out, size_t OutSize)
     /* drivers/AppleBcmWifi/README.md: "the current local validator
      * has one proven selector translation, OTP `u` to package token `USI`;
      * unknown values remain a hard failure." */
-    if (strcmp(Vendor, "u") != 0)
-        return 0;
-    if (OutSize < 4)
-        return 0;
-    Out[0] = 'U';
-    Out[1] = 'S';
-    Out[2] = 'I';
-    Out[3] = '\0';
-    return 1;
+    if (strcmp(Vendor, "u") == 0) {
+        if (OutSize < 4)
+            return 0;
+        memcpy(Out, "USI", 4);
+        return 1;
+    }
+    if (strcmp(Vendor, "a") == 0) {
+        if (OutSize < 6)
+            return 0;
+        memcpy(Out, "AMKOR", 6);
+        return 1;
+    }
+    return 0;
 }
 
 static int
