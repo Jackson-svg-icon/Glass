@@ -103,7 +103,8 @@ main(void)
    CHECK(u32_at(bytes, P_USC_GENERATION) == 3);
    CHECK(u32_at(bytes, P_HAL_GENERATION) == 300);
    CHECK(u32_at(bytes, P_MAX_COMMANDS) == 1);
-   CHECK((features & ~AGX_D3DKMT_SUPPORTED_FEATURES) == 0);
+   CHECK((features & ~(AGX_D3DKMT_SUPPORTED_FEATURES |
+                       AGX_D3DKMT_G17_SUPPORTED_FEATURES)) == 0);
    /* Linux e50ba38 m5/drm.rs user_range and file.rs VM_KERNEL_MIN_SIZE. */
    CHECK(vm_start == UINT64_C(0x4000) &&
          vm_end == (UINT64_C(1) << 42) - UINT64_C(0x8000) &&
