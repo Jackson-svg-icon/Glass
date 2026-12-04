@@ -35,6 +35,9 @@ struct agxw_direct_binding_key {
     uint64_t gpu_va;
 };
 
+#define AGXW_DIRECT_OWNER_OTHER      0u
+#define AGXW_DIRECT_OWNER_ALLOCATION 1u
+
 struct agxw_direct_binding_entry {
     struct agxw_direct_binding_key key;
     uintptr_t allocation_cookie;
@@ -43,7 +46,8 @@ struct agxw_direct_binding_entry {
     uint64_t binding_generation;
     uint8_t cache_class;
     uint8_t state;
-    uint8_t reserved[6];
+    uint8_t owner_kind;
+    uint8_t reserved[5];
 };
 
 /* One cross-index entry per 16-KiB NATIVE page, not per 4-KiB PFN.
@@ -246,6 +250,18 @@ int agxw_direct_binding_registry_init(
     struct agxw_direct_pfn_entry *pfns,
     uint32_t pfn_capacity);
 
+int agxw_direct_binding_registry_publish_ex(
+    struct agxw_direct_binding_registry *registry,
+    const struct agxw_direct_binding_key *key,
+    uintptr_t allocation_cookie,
+    uint64_t allocation_generation,
+    uint8_t owner_kind,
+    uint64_t physical_address,
+    enum agxw_direct_cache_class cache_class,
+    uint64_t *binding_generation,
+    int *replaced_out,
+    struct agxw_direct_binding_entry *replaced_entry_out);
+
 int agxw_direct_binding_registry_publish(
     struct agxw_direct_binding_registry *registry,
     const struct agxw_direct_binding_key *key,
@@ -255,9 +271,18 @@ int agxw_direct_binding_registry_publish(
     enum agxw_direct_cache_class cache_class,
     uint64_t *binding_generation);
 
+int agxw_direct_binding_registry_remove_ex(
+    struct agxw_direct_binding_registry *registry,
+    const struct agxw_direct_binding_key *key,
+    struct agxw_direct_binding_entry *removed_entry_out);
+
 int agxw_direct_binding_registry_remove(
     struct agxw_direct_binding_registry *registry,
     const struct agxw_direct_binding_key *key);
+
+int agxw_direct_binding_registry_remove_slot(
+    struct agxw_direct_binding_registry *registry,
+    uint32_t slot);
 
 uint32_t agxw_direct_binding_registry_remove_process(
     struct agxw_direct_binding_registry *registry,

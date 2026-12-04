@@ -776,6 +776,67 @@ static void test_native_page_index_matches_subpage_model(void)
           "one native page is indexed once no matter how many bindings share it");
 }
 
+static void test_owner_kind_ex_and_remove_slot(void)
+{
+    struct agxw_direct_binding_entry bindings[16];
+    struct agxw_direct_pfn_entry pfns[64];
+    struct agxw_direct_binding_entry big_bindings[32];
+    struct agxw_direct_pfn_entry big_pfns[128];
+    struct agxw_direct_binding_registry reg, big;
+    struct agxw_direct_binding_key k1 = key(0x100u, 1u, UINT64_C(0x100000000));
+    struct agxw_direct_binding_key k2 = key(0x100u, 1u, UINT64_C(0x100004000));
+    struct agxw_direct_binding_entry old_entry, removed_entry;
+    int replaced = 0;
+    uint32_t slot, removed = 0u;
+
+    check(agxw_direct_binding_registry_init(&reg, bindings, 16u, pfns, 64u) ==
+              AGXW_DIRECT_BINDING_OK,
+          "ex test registry initializes");
+    check(agxw_direct_binding_registry_publish_ex(
+              &reg, &k1, 0xaa00u, 7u, AGXW_DIRECT_OWNER_ALLOCATION,
+              UINT64_C(0x800000), AGXW_DIRECT_CACHE_WRITECOMBINED,
+              NULL, &replaced, &old_entry) == AGXW_DIRECT_BINDING_OK &&
+              replaced == 0 && reg.binding_live == 1u,
+          "publish_ex inserts fresh entry without replaced flag");
+    check(agxw_direct_binding_registry_publish_ex(
+              &reg, &k1, 0xbb00u, 8u, AGXW_DIRECT_OWNER_OTHER,
+              UINT64_C(0x804000), AGXW_DIRECT_CACHE_WRITEBACK,
+              NULL, &replaced, &old_entry) == AGXW_DIRECT_BINDING_OK &&
+              replaced == 1 && old_entry.allocation_cookie == 0xaa00u &&
+              old_entry.allocation_generation == 7u &&
+              old_entry.owner_kind == AGXW_DIRECT_OWNER_ALLOCATION &&
+              reg.binding_live == 1u,
+          "publish_ex reports previous allocation owner_kind on replacement");
+    check(agxw_direct_binding_registry_publish_ex(
+              &reg, &k2, 0xcc00u, 9u, AGXW_DIRECT_OWNER_ALLOCATION,
+              UINT64_C(0x808000), AGXW_DIRECT_CACHE_WRITECOMBINED,
+              NULL, &replaced, &old_entry) == AGXW_DIRECT_BINDING_OK &&
+              replaced == 0 && reg.binding_live == 2u,
+          "publish_ex inserts second allocation-owned entry");
+    check(agxw_direct_binding_registry_init(&big, big_bindings, 32u, big_pfns, 128u) ==
+              AGXW_DIRECT_BINDING_OK &&
+          agxw_direct_binding_registry_rehash(&big, &reg) ==
+              AGXW_DIRECT_BINDING_OK && big.binding_live == 2u,
+          "rehash succeeds preserving entries");
+    check(agxw_direct_binding_registry_remove_ex(&big, &k2, &removed_entry) ==
+              AGXW_DIRECT_BINDING_OK &&
+              removed_entry.allocation_cookie == 0xcc00u &&
+              removed_entry.allocation_generation == 9u &&
+              removed_entry.owner_kind == AGXW_DIRECT_OWNER_ALLOCATION &&
+              big.binding_live == 1u,
+          "remove_ex returns removed entry with owner_kind preserved across rehash");
+    for (slot = 0u; slot < big.binding_capacity; slot++) {
+        if (big.bindings[slot].state == 1u) {
+            check(agxw_direct_binding_registry_remove_slot(&big, slot) ==
+                      AGXW_DIRECT_BINDING_OK,
+                  "remove_slot removes remaining live slot cleanly");
+            removed++;
+        }
+    }
+    check(removed == 1u && big.binding_live == 0u && big.pfn_live == 0u,
+          "remove_slot leaves registry empty and consistent");
+}
+
 int main(void)
 {
     test_publish_lookup_remove();
@@ -789,6 +850,7 @@ int main(void)
     test_wc_page_certificate_cache();
     test_read_range_certificate_authority();
     test_read_range_certificate_cache();
+    test_owner_kind_ex_and_remove_slot();
     printf("agxw-direct-binding: PASS (%d checks)\n", g_checks);
     return 0;
 }

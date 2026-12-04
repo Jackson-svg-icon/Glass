@@ -23,7 +23,7 @@ extern "C" {
 #endif
 
 #define AGXW_KERNEL_UAT_MAX_TABLES 256u
-#define AGXW_KERNEL_UAT_MAX_MAPPINGS 256u
+#define AGXW_KERNEL_UAT_MAX_MAPPINGS 512u
 /* One caller-owned validated hint per possible table keeps repeated CPU-alias
  * resolution O(1). Keeping this outside the mapper preserves the mapper's
  * frozen embedding layout. */
@@ -87,10 +87,15 @@ struct agxw_kernel_uat_table {
     uint8_t transaction_deferred_free;
 };
 
+/* Packed 8-byte ownership record so AGXW_KERNEL_UAT_MAX_MAPPINGS=512 keeps
+ * the exact same 4096-byte footprint inside struct agxw_kernel_uat_mapper
+ * (preserving the frozen AGXW_ADAPTER crash-snapshot layout):
+ *   bit  63     : in_use (0 => entire entry is 0 when unused)
+ *   bits 62..35 : page_count (28 bits; 1..(2^28 - 1))
+ *   bits 34..0  : signed 35-bit 16-KiB VPN (bit 34 == VA bit 48; covers full
+ *                 48-bit lower [0, 2^48) and upper [2^64 - 2^48, 2^64) halves) */
 struct agxw_kernel_uat_mapping {
-    uint64_t device_address;
-    uint32_t page_count;
-    uint8_t in_use;
+    uint64_t packed;
 };
 
 struct agxw_kernel_uat_table_lookup {

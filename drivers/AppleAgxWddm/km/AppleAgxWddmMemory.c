@@ -147,6 +147,10 @@ struct _AGXW_ALLOCATION {
     struct _AGXW_ALLOCATION *ContentDonor;
     struct _AGXW_ALLOCATION *ContentAdopter;
     ULONG64 CreateGeneration;
+    /* Exact DeviceLock-owned count of live entries in DirectBindingRegistry
+     * naming this allocation; lets DestroyAllocation skip the O(N) table scan
+     * in O(1) whenever VidMm already unmapped the allocation's PTEs. */
+    ULONG DirectBindingLiveCount;
     BOOLEAN ScanoutDonor;
     BOOLEAN DirectScanout;
     BOOLEAN AdoptSevered;
@@ -2355,6 +2359,55 @@ BOOLEAN AgxwGetAllocationBindingIdentityLocked(
                       ? AGXW_DIRECT_CACHE_WRITEBACK
                       : AGXW_DIRECT_CACHE_WRITECOMBINED;
     return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwAllocationGetDirectBindingCountLocked(
+    PAGXW_ADAPTER Adapter,
+    uintptr_t AllocationCookie,
+    uint64_t AllocationGeneration,
+    ULONG *LiveCountOut)
+{
+    const AGXW_ALLOCATION *allocation;
+
+    if (LiveCountOut != NULL)
+        *LiveCountOut = 0u;
+    if (Adapter == NULL || AllocationCookie == (uintptr_t)0u ||
+        AllocationGeneration == 0u || LiveCountOut == NULL)
+        return FALSE;
+    allocation = (const AGXW_ALLOCATION *)AllocationCookie;
+    if (!AgxwAllocationValid(allocation, Adapter) ||
+        allocation->CreateGeneration != AllocationGeneration)
+        return FALSE;
+    *LiveCountOut = allocation->DirectBindingLiveCount;
+    return TRUE;
+}
+
+_Use_decl_annotations_
+VOID AgxwAllocationAdjustDirectBindingCountLocked(
+    PAGXW_ADAPTER Adapter,
+    uintptr_t AllocationCookie,
+    uint64_t AllocationGeneration,
+    LONG Delta)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationCookie == (uintptr_t)0u ||
+        AllocationGeneration == 0u || Delta == 0)
+        return;
+    allocation = (AGXW_ALLOCATION *)AllocationCookie;
+    if (!AgxwAllocationValid(allocation, Adapter) ||
+        allocation->CreateGeneration != AllocationGeneration)
+        return;
+    if (Delta > 0) {
+        allocation->DirectBindingLiveCount += (ULONG)Delta;
+    } else {
+        ULONG dec = (ULONG)(-Delta);
+        if (allocation->DirectBindingLiveCount >= dec)
+            allocation->DirectBindingLiveCount -= dec;
+        else
+            allocation->DirectBindingLiveCount = 0u;
+    }
 }
 
 /* VidMm's MAP_APERTURE_SEGMENT MDL is callback-scoped: it commonly disappears

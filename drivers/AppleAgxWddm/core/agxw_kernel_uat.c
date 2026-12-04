@@ -753,14 +753,64 @@ static int agxw_kernel_uat_transaction_rollback(
     return AGXW_KERNEL_UAT_OK;
 }
 
+#define AGXW_KERNEL_UAT_MAPPING_VPN_MASK    ((UINT64_C(1) << 35) - UINT64_C(1))
+#define AGXW_KERNEL_UAT_MAPPING_SIGN_BIT    (UINT64_C(1) << 34)
+#define AGXW_KERNEL_UAT_MAPPING_PAGES_SHIFT 35u
+#define AGXW_KERNEL_UAT_MAPPING_PAGES_MASK  ((UINT64_C(1) << 28) - UINT64_C(1))
+#define AGXW_KERNEL_UAT_MAPPING_IN_USE      (UINT64_C(1) << 63)
+
+_Static_assert(sizeof(struct agxw_kernel_uat_mapping) *
+                   AGXW_KERNEL_UAT_MAX_MAPPINGS == 4096u,
+               "agxw_kernel_uat_mapper mapping table must stay 4096 bytes");
+
+static int agxw_kernel_uat_mapping_in_use(
+    const struct agxw_kernel_uat_mapping *mapping)
+{
+    return (mapping->packed & AGXW_KERNEL_UAT_MAPPING_IN_USE) != 0u;
+}
+
+static uint64_t agxw_kernel_uat_mapping_va(
+    const struct agxw_kernel_uat_mapping *mapping)
+{
+    uint64_t vpn = mapping->packed & AGXW_KERNEL_UAT_MAPPING_VPN_MASK;
+
+    if ((vpn & AGXW_KERNEL_UAT_MAPPING_SIGN_BIT) != 0u) {
+        vpn |= ~AGXW_KERNEL_UAT_MAPPING_VPN_MASK;
+    }
+    return vpn << 14;
+}
+
+static uint32_t agxw_kernel_uat_mapping_pages(
+    const struct agxw_kernel_uat_mapping *mapping)
+{
+    return (uint32_t)((mapping->packed >> AGXW_KERNEL_UAT_MAPPING_PAGES_SHIFT) &
+                      AGXW_KERNEL_UAT_MAPPING_PAGES_MASK);
+}
+
+static void agxw_kernel_uat_mapping_set(
+    struct agxw_kernel_uat_mapping *mapping, uint64_t device_address,
+    uint32_t page_count)
+{
+    uint64_t vpn = (device_address >> 14) & AGXW_KERNEL_UAT_MAPPING_VPN_MASK;
+
+    mapping->packed = AGXW_KERNEL_UAT_MAPPING_IN_USE |
+                      ((uint64_t)(page_count &
+                                  AGXW_KERNEL_UAT_MAPPING_PAGES_MASK) <<
+                       AGXW_KERNEL_UAT_MAPPING_PAGES_SHIFT) |
+                      vpn;
+}
+
 static int agxw_kernel_uat_range_valid(
     const struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
     uint32_t page_count)
 {
     uint64_t length =
         (uint64_t)page_count * NTASI_AGX_UAT_PAGE_SIZE;
+    uint64_t high16 = device_address >> 48;
 
     return page_count != 0u &&
+           page_count <= AGXW_KERNEL_UAT_MAPPING_PAGES_MASK &&
+           (high16 == 0u || high16 == UINT64_C(0xffff)) &&
            agxw_kernel_uat_canonical(mapper, device_address, length) &&
            (device_address & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) == 0u &&
            device_address >= mapper->allowed_start &&
@@ -789,9 +839,9 @@ static struct agxw_kernel_uat_mapping *agxw_kernel_uat_mapping_for_unmap(
     for (index = 0; index < AGXW_KERNEL_UAT_MAX_MAPPINGS; index++) {
         struct agxw_kernel_uat_mapping *mapping = &mapper->mappings[index];
 
-        if (mapping->in_use != 0u &&
-            mapping->device_address == device_address &&
-            mapping->page_count == page_count) {
+        if (agxw_kernel_uat_mapping_in_use(mapping) &&
+            agxw_kernel_uat_mapping_va(mapping) == device_address &&
+            agxw_kernel_uat_mapping_pages(mapping) == page_count) {
             return mapping;
         }
     }
@@ -809,12 +859,13 @@ static struct agxw_kernel_uat_mapping *agxw_kernel_uat_mapping_for_map(
     for (index = 0; index < AGXW_KERNEL_UAT_MAX_MAPPINGS; index++) {
         struct agxw_kernel_uat_mapping *mapping = &mapper->mappings[index];
 
-        if (mapping->in_use == 0u) {
+        if (!agxw_kernel_uat_mapping_in_use(mapping)) {
             if (free_mapping == NULL) {
                 free_mapping = mapping;
             }
         } else if (agxw_kernel_uat_ranges_overlap(
-                       mapping->device_address, mapping->page_count,
+                       agxw_kernel_uat_mapping_va(mapping),
+                       agxw_kernel_uat_mapping_pages(mapping),
                        device_address, page_count)) {
             *out_conflict = 1;
             return NULL;
@@ -920,9 +971,7 @@ static int agxw_kernel_uat_mutate(
 
     agxw_kernel_uat_transaction_commit(mapper);
     if (map != 0) {
-        mapping->device_address = device_address;
-        mapping->page_count = page_count;
-        mapping->in_use = 1;
+        agxw_kernel_uat_mapping_set(mapping, device_address, page_count);
         mapper->mapping_count++;
     } else {
         agxw_kernel_uat_zero(mapping, sizeof(*mapping));
@@ -1052,9 +1101,7 @@ int agxw_kernel_uat_adopt_mapping(
         return mapping_conflict != 0 ? AGXW_KERNEL_UAT_ERR_CONFLICT
                                      : AGXW_KERNEL_UAT_ERR_NO_SPACE;
     }
-    mapping->device_address = device_address;
-    mapping->page_count = page_count;
-    mapping->in_use = 1;
+    agxw_kernel_uat_mapping_set(mapping, device_address, page_count);
     mapper->mapping_count++;
     return AGXW_KERNEL_UAT_OK;
 }

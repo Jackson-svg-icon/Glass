@@ -47,17 +47,17 @@ extern "C" {
 /* Each cached target/TPC can grow geometrically up to 4 MiB; prior backing
  * remains owned and participates in scrub/rebind. */
 #define AGXW_G17_JOB_RETIRED_TARGETS 24u
-/* Wave 5D: 16-slot LRU target-geometry cache (slot 0 = target/tpc/deflake;
- * slots 1..15 lazily allocated on geometry-switch misses to eliminate WC
- * memset + encode_deflake and pipeline breaks on recurring DWM/app surface
- * sizes). */
-#define AGXW_G17_JOB_TARGET_CACHE_SLOTS 16u
+/* 48-slot LRU target-geometry cache (slot 0 = target/tpc/deflake; slots 1..47
+ * lazily allocated on geometry-switch misses to eliminate WC memset +
+ * encode_deflake, full UAT re-walks, and pipeline breaks across multi-surface
+ * DWM Mica/blur/shadow and WinUI 3/XAML resize workloads). */
+#define AGXW_G17_JOB_TARGET_CACHE_SLOTS 48u
 #define AGXW_G17_JOB_TARGET_CACHE_EXTRA_OBJECTS \
     ((AGXW_G17_JOB_TARGET_CACHE_SLOTS - 1u) * 3u)
 /* Parameter buffer (TVB) blocks: 512 KiB each (16 x 32 KiB pages). Default 3
  * blocks (1.5 MiB) preserves offline unit-test placements; production G17
  * sessions request up to 136 blocks (68 MiB, 2,176 pages — fitting cleanly
- * within AGXW_KERNEL_UAT_MAX_MAPPINGS = 256 with 16-slot target-cache and
+ * within AGXW_KERNEL_UAT_MAX_MAPPINGS = 512 with 48-slot target-cache and
  * retired-target headroom) so multi-million triangle 3D workloads (e.g.
  * FurMark 2) avoid excessive partial renders while adaptive split_promote_us
  * ensures arbitrary geometry can run partial renders. */

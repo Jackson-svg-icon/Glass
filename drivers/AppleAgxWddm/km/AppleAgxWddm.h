@@ -4848,6 +4848,9 @@ typedef struct _AGXW_PROCESS {
      * epoch. UINT64_MAX retires certification for the process instead of
      * wrapping to an old certificate value. */
     ULONG64 DirectBindingMutationGeneration;
+    /* Exact DeviceLock-owned count of live direct-binding entries owned by
+     * this process; enables O(1) skip and early-exit teardown. */
+    ULONG DirectBindingLiveCount;
     /* G17 render (security fix 1a): the driver range's per-process VA
      * reservation (AGXW_G17_RESERVATION_*) and what dxgkrnl returned. */
     LONG G17Reservation;
@@ -5560,6 +5563,16 @@ BOOLEAN AgxwGetAllocationBindingIdentityLocked(
     _Out_ uintptr_t *AllocationCookie,
     _Out_ uint64_t *AllocationGeneration,
     _Out_ enum agxw_direct_cache_class *CacheClass);
+BOOLEAN AgxwAllocationGetDirectBindingCountLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    uintptr_t AllocationCookie,
+    uint64_t AllocationGeneration,
+    _Out_ ULONG *LiveCountOut);
+VOID AgxwAllocationAdjustDirectBindingCountLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    uintptr_t AllocationCookie,
+    uint64_t AllocationGeneration,
+    LONG Delta);
 /* Whole-request allocation leaf preparation. No live fallback record, source
  * copy, counter, or destination PTE is published until commit. */
 NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(

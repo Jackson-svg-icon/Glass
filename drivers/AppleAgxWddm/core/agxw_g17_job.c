@@ -2812,7 +2812,9 @@ static int prepare_target(struct agxw_g17_job *j)
                         goto failed;
                 }
         }
-        for (unsigned i = 0; i < 3u; i++)
+        /* Zero target and TPC only; encode_deflake_slot() immediately rewrites
+         * the entire deflake page below, avoiding a redundant 16 KiB WC memset. */
+        for (unsigned i = 0; i < 2u; i++)
             memset(slot_objs[i]->memory.cpu, 0,
                    (size_t)(sizes[i] < slot_objs[i]->bytes ? sizes[i] : slot_objs[i]->bytes));
         for (unsigned i = 0; i < 3u; i++)

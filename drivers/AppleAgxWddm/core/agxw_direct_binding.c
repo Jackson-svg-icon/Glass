@@ -831,16 +831,21 @@ int agxw_direct_binding_registry_init(
     return AGXW_DIRECT_BINDING_OK;
 }
 
-int agxw_direct_binding_registry_publish(
+int agxw_direct_binding_registry_publish_ex(
     struct agxw_direct_binding_registry *registry,
     const struct agxw_direct_binding_key *key,
     uintptr_t allocation_cookie,
     uint64_t allocation_generation,
+    uint8_t owner_kind,
     uint64_t physical_address,
     enum agxw_direct_cache_class cache_class,
-    uint64_t *binding_generation)
+    uint64_t *binding_generation,
+    int *replaced_out,
+    struct agxw_direct_binding_entry *replaced_entry_out)
 {
     struct agxw_direct_binding_entry next;
+    struct agxw_direct_binding_entry old_entry;
+    int had_old = 0;
     uint64_t native_page;
     uint32_t binding_slot;
     uint32_t pfn_slot;
@@ -849,6 +854,10 @@ int agxw_direct_binding_registry_publish(
 
     if (binding_generation != NULL)
         *binding_generation = 0u;
+    if (replaced_out != NULL)
+        *replaced_out = 0;
+    if (replaced_entry_out != NULL)
+        memset(replaced_entry_out, 0, sizeof(*replaced_entry_out));
     if (registry == NULL || !agxw_direct_key_valid(key) ||
         allocation_cookie == (uintptr_t)0u || allocation_generation == 0u ||
         physical_address == 0u ||
@@ -886,7 +895,10 @@ int agxw_direct_binding_registry_publish(
     }
     if (registry->next_binding_generation == UINT64_MAX)
         return AGXW_DIRECT_BINDING_FULL;
+    memset(&old_entry, 0, sizeof(old_entry));
     if (registry->bindings[binding_slot].state == AGXW_DIRECT_SLOT_LIVE) {
+        old_entry = registry->bindings[binding_slot];
+        had_old = 1;
         result = agxw_direct_binding_remove_slot(registry, binding_slot);
         if (result != AGXW_DIRECT_BINDING_OK)
             return result;
@@ -902,23 +914,46 @@ int agxw_direct_binding_registry_publish(
     next.binding_generation = registry->next_binding_generation++;
     next.cache_class = (uint8_t)cache_class;
     next.state = AGXW_DIRECT_SLOT_LIVE;
+    next.owner_kind = owner_kind;
     if (registry->bindings[binding_slot].state == AGXW_DIRECT_SLOT_TOMBSTONE)
         registry->binding_tombstones--;
     registry->bindings[binding_slot] = next;
     registry->binding_live++;
     if (binding_generation != NULL)
         *binding_generation = next.binding_generation;
+    if (replaced_out != NULL)
+        *replaced_out = had_old;
+    if (replaced_entry_out != NULL && had_old)
+        *replaced_entry_out = old_entry;
     return AGXW_DIRECT_BINDING_OK;
 }
 
-int agxw_direct_binding_registry_remove(
+int agxw_direct_binding_registry_publish(
     struct agxw_direct_binding_registry *registry,
-    const struct agxw_direct_binding_key *key)
+    const struct agxw_direct_binding_key *key,
+    uintptr_t allocation_cookie,
+    uint64_t allocation_generation,
+    uint64_t physical_address,
+    enum agxw_direct_cache_class cache_class,
+    uint64_t *binding_generation)
+{
+    return agxw_direct_binding_registry_publish_ex(
+        registry, key, allocation_cookie, allocation_generation,
+        AGXW_DIRECT_OWNER_OTHER, physical_address, cache_class,
+        binding_generation, NULL, NULL);
+}
+
+int agxw_direct_binding_registry_remove_ex(
+    struct agxw_direct_binding_registry *registry,
+    const struct agxw_direct_binding_key *key,
+    struct agxw_direct_binding_entry *removed_entry_out)
 {
     uint32_t slot;
     int found;
     int result;
 
+    if (removed_entry_out != NULL)
+        memset(removed_entry_out, 0, sizeof(*removed_entry_out));
     if (registry == NULL || !agxw_direct_key_valid(key))
         return AGXW_DIRECT_BINDING_INVALID;
     result = agxw_direct_binding_slot(registry, key, &slot, &found);
@@ -926,6 +961,22 @@ int agxw_direct_binding_registry_remove(
         return result;
     if (!found)
         return AGXW_DIRECT_BINDING_NOT_FOUND;
+    if (removed_entry_out != NULL)
+        *removed_entry_out = registry->bindings[slot];
+    return agxw_direct_binding_remove_slot(registry, slot);
+}
+
+int agxw_direct_binding_registry_remove(
+    struct agxw_direct_binding_registry *registry,
+    const struct agxw_direct_binding_key *key)
+{
+    return agxw_direct_binding_registry_remove_ex(registry, key, NULL);
+}
+
+int agxw_direct_binding_registry_remove_slot(
+    struct agxw_direct_binding_registry *registry,
+    uint32_t slot)
+{
     return agxw_direct_binding_remove_slot(registry, slot);
 }
 
@@ -1114,10 +1165,11 @@ int agxw_direct_binding_registry_rehash(
 
         if (entry->state != AGXW_DIRECT_SLOT_LIVE)
             continue;
-        result = agxw_direct_binding_registry_publish(
+        result = agxw_direct_binding_registry_publish_ex(
             destination, &entry->key, entry->allocation_cookie,
-            entry->allocation_generation, entry->physical_address,
-            (enum agxw_direct_cache_class)entry->cache_class, NULL);
+            entry->allocation_generation, entry->owner_kind,
+            entry->physical_address,
+            (enum agxw_direct_cache_class)entry->cache_class, NULL, NULL, NULL);
         if (result != AGXW_DIRECT_BINDING_OK)
             return result;
         {

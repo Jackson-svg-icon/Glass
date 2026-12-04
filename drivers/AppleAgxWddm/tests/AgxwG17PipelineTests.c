@@ -783,14 +783,8 @@ static void test_target_geometry_cache(void)
     struct agxw_g17_job_ops jops;
     struct agxw_g17_job_vm vm;
     const struct agxw_g17_job_object *objs[AGXW_G17_JOB_MAX_USER_OBJECTS];
-    uint8_t cmds[18][AGXW_G17_UAPI_RENDER_SIZE];
-    static const uint16_t dims[18][2] = {
-        {256u, 256u},   {512u, 256u},   {640u, 360u},   {800u, 600u},
-        {1024u, 768u},  {1280u, 720u},  {1920u, 1080u}, {2880u, 1800u},
-        {320u, 240u},   {400u, 300u},   {480u, 360u},   {600u, 400u},
-        {720u, 480u},   {960u, 540u},   {1152u, 648u},  {1440u, 900u},
-        {288u, 224u},   {4096u, 2160u},
-    };
+    uint8_t cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS + 2u][AGXW_G17_UAPI_RENDER_SIZE];
+    uint16_t dims[AGXW_G17_JOB_TARGET_CACHE_SLOTS + 2u][2];
     uint64_t tag = 0;
     uint32_t gen = 1u;
     uint32_t obj_count_base, obj_count_full, allocs_before;
@@ -801,7 +795,16 @@ static void test_target_geometry_cache(void)
     if (e == NULL)
         return;
     check(setup_env(e) == 0, "target cache: setup_env succeeded");
-    for (unsigned i = 0; i < 18u; i++)
+    for (unsigned i = 0; i < AGXW_G17_JOB_TARGET_CACHE_SLOTS; i++)
+    {
+        dims[i][0] = (uint16_t)(256u + i * 16u);
+        dims[i][1] = (uint16_t)(256u + (i % 4u) * 32u);
+    }
+    dims[AGXW_G17_JOB_TARGET_CACHE_SLOTS][0] = 288u;
+    dims[AGXW_G17_JOB_TARGET_CACHE_SLOTS][1] = 224u;
+    dims[AGXW_G17_JOB_TARGET_CACHE_SLOTS + 1u][0] = 4096u;
+    dims[AGXW_G17_JOB_TARGET_CACHE_SLOTS + 1u][1] = 2160u;
+    for (unsigned i = 0; i < AGXW_G17_JOB_TARGET_CACHE_SLOTS + 2u; i++)
         build_render_cmd(cmds[i], dims[i][0], dims[i][1], 1u, 1u, UINT64_C(0x1000100000));
 
     memset(&jops, 0, sizeof(jops));
@@ -858,7 +861,8 @@ static void test_target_geometry_cache(void)
     /* Cross-geometry pipelining: submit cached slot 1 while slot 0 is in flight! */
     check(agxw_g17_job_can_pipeline(&e->job, cmds[1], sizeof(cmds[1])) == 1,
           "target cache: can_pipeline admits cached geometry slot 1 while slot 0 runs");
-    check(agxw_g17_job_can_pipeline(&e->job, cmds[16], sizeof(cmds[16])) == 0,
+    check(agxw_g17_job_can_pipeline(&e->job, cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS],
+                                    sizeof(cmds[0])) == 0,
           "target cache: can_pipeline refuses uncached geometry while in flight");
     gen++;
     check(agxw_g17_job_prepare_graphics(&e->job, cmds[1], sizeof(cmds[1])) == 0 &&
@@ -901,26 +905,30 @@ static void test_target_geometry_cache(void)
     check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED,
           "reused_prepared: solo slot 1 retired cleanly");
 
-    /* 17th small geometry (288x224) evicts LRU slot with ZERO growth (zero new allocations!). */
+    /* Next small geometry (288x224) evicts LRU slot with ZERO growth (zero new allocations!). */
     allocs_before = e->alloc_count;
     gen++;
-    check(agxw_g17_job_prepare_graphics(&e->job, cmds[16], sizeof(cmds[16])) == 0 &&
+    check(agxw_g17_job_prepare_graphics(&e->job, cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS],
+                                        sizeof(cmds[0])) == 0 &&
               e->job.target_cache_count == AGXW_G17_JOB_TARGET_CACHE_SLOTS &&
               e->job.target_cache_misses == AGXW_G17_JOB_TARGET_CACHE_SLOTS &&
               e->job.retired_target_count == 0u && e->alloc_count == allocs_before,
-          "target cache: 17th small geometry evicts LRU slot with zero growth");
-    check(agxw_g17_job_submit(&e->job, cmds[16], sizeof(cmds[16]), 0x2000u + gen, NULL) == 0,
+          "target cache: small eviction reuses LRU slot with zero growth");
+    check(agxw_g17_job_submit(&e->job, cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS], sizeof(cmds[0]),
+                              0x2000u + gen, NULL) == 0,
           "target cache: evicted slot submit succeeded");
     fw_complete_gen(e, gen, 1, 100u, 200u, 250u, 400u);
     check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED,
           "target cache: evicted slot retired");
 
-    /* 18th huge geometry (4096x2160) grows evicted LRU slot cleanly into retired_targets. */
+    /* Huge geometry (4096x2160) grows evicted LRU slot cleanly into retired_targets. */
     gen++;
-    check(agxw_g17_job_prepare_graphics(&e->job, cmds[17], sizeof(cmds[17])) == 0 &&
+    check(agxw_g17_job_prepare_graphics(&e->job, cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS + 1u],
+                                        sizeof(cmds[0])) == 0 &&
               e->job.retired_target_count > 0u,
           "target cache: oversized miss grows LRU slot and retains prior backing");
-    check(agxw_g17_job_submit(&e->job, cmds[17], sizeof(cmds[17]), 0x2000u + gen, NULL) == 0,
+    check(agxw_g17_job_submit(&e->job, cmds[AGXW_G17_JOB_TARGET_CACHE_SLOTS + 1u],
+                              sizeof(cmds[0]), 0x2000u + gen, NULL) == 0,
           "target cache: oversized submit succeeded");
     fw_complete_gen(e, gen, 1, 100u, 200u, 250u, 400u);
     check(agxw_g17_job_service(&e->job, &tag) == AGXW_G17_JOB_SERVICE_RETIRED,
