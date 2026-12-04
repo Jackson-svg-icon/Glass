@@ -105,6 +105,11 @@ PVOID AppleIspIovaToVirtual(_In_ PNTASI_ISP_DEVICE Device, _In_ ULONGLONG Iova,
 
 VOID AppleIspStreamRelease(_Inout_ PNTASI_ISP_DEVICE Device)
 {
+    if (Device->IsT8142) {
+        AppleIspT8142StreamRelease(Device);
+        return;
+    }
+
     KIRQL irql;
     ULONG i;
 
@@ -572,8 +577,11 @@ static VOID AppleIspPollDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Context,
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
 
-    if (device != NULL)
+    if (device != NULL) {
+        if (device->IsT8142 && device->Streaming)
+            AppleIspT8142WdtKick(device);
         AppleIspServiceSignal(device);
+    }
 }
 
 VOID AppleIspPollStart(_Inout_ PNTASI_ISP_DEVICE Device)
@@ -622,7 +630,10 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
             break;
 
         device->Telemetry.ServiceTicks++;
-        AppleIspServiceChannels(device);
+        if (device->IsT8142)
+            AppleIspT8142ServiceChannels(device);
+        else
+            AppleIspServiceChannels(device);
 
         /*
          * Poke processing whenever anything is waiting, not only when this
@@ -654,7 +665,10 @@ static VOID AppleIspServiceRoutine(_In_ PVOID Context)
          */
         if (InterlockedExchange(&device->ResubmitPending, 0) != 0 &&
             device->Streaming) {
-            (VOID)AppleIspStreamSubmit(device);
+            if (device->IsT8142)
+                (VOID)AppleIspT8142StreamSubmit(device, FALSE);
+            else
+                (VOID)AppleIspStreamSubmit(device);
         }
     }
 
@@ -815,16 +829,59 @@ static NTASI_ISP_DELIVERY AppleIspDeliverOneFrame(_In_ PKSPIN Pin,
 
     RtlCopyMemory(leading->OffsetOut.Data, surface->Virtual, frameBytes);
 
+    /*
+     * Pure-C COM vtable mirror of IKsReferenceClock (ks.h:3967) so we can
+     * stamp PresentationTime in FrameServer's master clock timebase instead
+     * of a 0-based relative timestamp that FrameServer discards as expired.
+     */
+    typedef struct _ISP_REFCLK ISP_REFCLK;
+    typedef struct _ISP_REFCLK_VTBL {
+        NTSTATUS (NTAPI *QueryInterface)(ISP_REFCLK *, const GUID *, PVOID *);
+        ULONG    (NTAPI *AddRef)(ISP_REFCLK *);
+        ULONG    (NTAPI *Release)(ISP_REFCLK *);
+        LONGLONG (NTAPI *GetTime)(ISP_REFCLK *);
+        LONGLONG (NTAPI *GetPhysicalTime)(ISP_REFCLK *);
+    } ISP_REFCLK_VTBL;
+    struct _ISP_REFCLK { const ISP_REFCLK_VTBL *lpVtbl; };
+    extern KSDDKAPI NTSTATUS NTAPI KsPinGetReferenceClockInterface(
+        _In_ PKSPIN Pin, _Out_ PVOID *Interface);
+
+    ISP_REFCLK *clk = NULL;
+    LONGLONG pts = 0;
+    BOOLEAN hasClock = FALSE;
+    if (NT_SUCCESS(KsPinGetReferenceClockInterface(Pin, (PVOID *)&clk)) && clk != NULL) {
+        pts = clk->lpVtbl->GetTime(clk);
+        clk->lpVtbl->Release(clk);
+        hasClock = TRUE;
+    }
+
+    if (Device->Telemetry.FramesDelivered == 0u && Device->IsT8142) {
+        AppleIspT8142LogTagHex(Device, "\nDELIV0 hdrSz=0x", header->Size);
+        AppleIspT8142LogTagHex(Device, " ext=0x", header->FrameExtent);
+        AppleIspT8142LogTagHex(Device, " rem=0x", leading->OffsetOut.Remaining);
+        AppleIspT8142LogTagHex(Device, " clk=0x", hasClock ? 1ULL : 0ULL);
+        AppleIspT8142LogTagHex(Device, " pts=0x", (ULONGLONG)pts);
+        AppleIspT8142LogTagHex(Device, " fb=0x", frameBytes);
+    }
+
     header->DataUsed = frameBytes;
     header->Duration = (LONGLONG)NTASI_ISP_FRAME_INTERVAL_100NS;
-    header->PresentationTime.Time =
-        (LONGLONG)(KeQueryInterruptTime() - Device->StreamStartTime);
+    header->PresentationTime.Time = pts;
     header->PresentationTime.Numerator = 1;
     header->PresentationTime.Denominator = 1;
-    header->OptionsFlags = KSSTREAM_HEADER_OPTIONSF_TIMEVALID |
-                           KSSTREAM_HEADER_OPTIONSF_DURATIONVALID;
+    header->OptionsFlags = KSSTREAM_HEADER_OPTIONSF_DURATIONVALID |
+                           KSSTREAM_HEADER_OPTIONSF_SPLICEPOINT |
+                           (hasClock ? KSSTREAM_HEADER_OPTIONSF_TIMEVALID : 0u);
+    if (header->Size >= sizeof(KSSTREAM_HEADER) + sizeof(KS_FRAME_INFO)) {
+        PKS_FRAME_INFO frameInfo = (PKS_FRAME_INFO)(header + 1);
+        RtlZeroMemory(frameInfo, sizeof(*frameInfo));
+        frameInfo->ExtendedHeaderSize = sizeof(KS_FRAME_INFO);
+        frameInfo->PictureNumber = (LONGLONG)Device->Telemetry.FramesDelivered + 1LL;
+        frameInfo->DropCount = (LONGLONG)Device->Telemetry.FramesDropped;
+        frameInfo->dwFrameFlags = KS_VIDEO_FLAG_FRAME;
+    }
 
-    KsStreamPointerUnlock(leading, TRUE);
+    KsStreamPointerAdvanceOffsetsAndUnlock(leading, 0, frameBytes, TRUE);
 
     /* Release the surface only after the copy, then let the service thread
      * hand it back to the firmware. */

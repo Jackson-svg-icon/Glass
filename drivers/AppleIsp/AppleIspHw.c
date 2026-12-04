@@ -31,7 +31,10 @@ static const char *const g_PhaseName[NtasiIspPhaseCount] = {
     "sensor-identified",
     "config-selected",
     "capture-configured",
+    "buffers-submitted",
     "streaming",
+    "first-buffer-returned",
+    "first-frame-rendered",
 };
 
 VOID AppleIspAdvancePhase(_Inout_ PNTASI_ISP_DEVICE Device,
@@ -471,14 +474,14 @@ NTSTATUS AppleIspStage3(_Inout_ PNTASI_ISP_DEVICE Device)
      */
     for (i = 0; i < Device->Channels.count; i++) {
         struct ntasi_isp_channel *chan = &Device->Channels.channels[i];
-        PUCHAR ring = AppleIspRing(Device, chan);
 
         if (chan->type != NTASI_ISP_IPC_CHAN_TYPE_COMMAND)
             continue;
 
         for (j = 0; j < chan->num; j++) {
             ntasi_isp_message_encode_arg0(
-                ring + ntasi_isp_channel_message_offset(chan, j),
+                (PUCHAR)Device->IpcSurface.Virtual +
+                    ntasi_isp_channel_message_offset(chan, j),
                 NTASI_ISP_IPC_FLAG_ACK);
         }
     }
@@ -535,7 +538,7 @@ VOID AppleIspReadMessage(_In_ PNTASI_ISP_DEVICE Device,
                          _In_ ULONG Index,
                          _Out_ struct ntasi_isp_message *Message)
 {
-    ntasi_isp_message_decode(AppleIspRing(Device, Channel) +
+    ntasi_isp_message_decode((PUCHAR)Device->IpcSurface.Virtual +
                                  ntasi_isp_channel_message_offset(Channel, Index),
                              Message);
 }
@@ -545,7 +548,7 @@ VOID AppleIspWriteMessage(_In_ PNTASI_ISP_DEVICE Device,
                           _In_ ULONG Index,
                           _In_ const struct ntasi_isp_message *Message)
 {
-    PUCHAR slot = AppleIspRing(Device, Channel) +
+    PUCHAR slot = (PUCHAR)Device->IpcSurface.Virtual +
                   ntasi_isp_channel_message_offset(Channel, Index);
 
     /*
@@ -646,7 +649,11 @@ VOID AppleIspServiceChannels(_Inout_ PNTASI_ISP_DEVICE Device)
         struct ntasi_isp_message reply;
         ULONG guard;
 
-        if (chan->type != NTASI_ISP_IPC_CHAN_TYPE_REPORT)
+        if (chan->type == NTASI_ISP_IPC_CHAN_TYPE_COMMAND)
+            continue;
+        if (chan->role != NTASI_ISP_CHAN_SHAREDMALLOC &&
+            chan->role != NTASI_ISP_CHAN_TERMINAL &&
+            chan->role != NTASI_ISP_CHAN_BUF_T2H)
             continue;
 
         /* Bounded: a firmware that never stops producing must not livelock the

@@ -206,27 +206,57 @@ static NTSTATUS AppleIspValidatePublishedFormats(VOID)
 static BOOLEAN AppleIspModeFromFormat(_In_ const KSDATAFORMAT *Format,
                                       _Out_ PULONG ModeIndex)
 {
-    const KS_DATAFORMAT_VIDEOINFOHEADER2 *video;
+    LONG width = 0;
+    LONG height = 0;
+    LONG biWidth = 0;
     ULONG i;
 
     *ModeIndex = 0;
 
-    if (Format == NULL ||
-        Format->FormatSize < sizeof(KS_DATAFORMAT_VIDEOINFOHEADER2))
+    if (Format == NULL)
         return FALSE;
 
-    video = (const KS_DATAFORMAT_VIDEOINFOHEADER2 *)Format;
+    if (IsEqualGUID(&Format->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO2) &&
+        Format->FormatSize >= sizeof(KS_DATAFORMAT_VIDEOINFOHEADER2)) {
+        const KS_DATAFORMAT_VIDEOINFOHEADER2 *v2 =
+            (const KS_DATAFORMAT_VIDEOINFOHEADER2 *)Format;
+        biWidth = v2->VideoInfoHeader2.bmiHeader.biWidth;
+        height = v2->VideoInfoHeader2.bmiHeader.biHeight;
+        if (height < 0)
+            height = -height;
+        if (v2->VideoInfoHeader2.rcTarget.right > v2->VideoInfoHeader2.rcTarget.left &&
+            v2->VideoInfoHeader2.rcTarget.bottom > v2->VideoInfoHeader2.rcTarget.top) {
+            width = v2->VideoInfoHeader2.rcTarget.right - v2->VideoInfoHeader2.rcTarget.left;
+            height = v2->VideoInfoHeader2.rcTarget.bottom - v2->VideoInfoHeader2.rcTarget.top;
+        } else {
+            width = biWidth;
+        }
+    } else if (IsEqualGUID(&Format->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO) &&
+               Format->FormatSize >= sizeof(KS_DATAFORMAT_VIDEOINFOHEADER)) {
+        const KS_DATAFORMAT_VIDEOINFOHEADER *v1 =
+            (const KS_DATAFORMAT_VIDEOINFOHEADER *)Format;
+        biWidth = v1->VideoInfoHeader.bmiHeader.biWidth;
+        height = v1->VideoInfoHeader.bmiHeader.biHeight;
+        if (height < 0)
+            height = -height;
+        if (v1->VideoInfoHeader.rcTarget.right > v1->VideoInfoHeader.rcTarget.left &&
+            v1->VideoInfoHeader.rcTarget.bottom > v1->VideoInfoHeader.rcTarget.top) {
+            width = v1->VideoInfoHeader.rcTarget.right - v1->VideoInfoHeader.rcTarget.left;
+            height = v1->VideoInfoHeader.rcTarget.bottom - v1->VideoInfoHeader.rcTarget.top;
+        } else {
+            width = biWidth;
+        }
+    } else {
+        return FALSE;
+    }
 
     for (i = 0; i < NTASI_ISP_J414S_LANDSCAPE_MODE_COUNT; i++) {
         ULONG modeIndex = g_PublishedModeIndex[i];
         const struct ntasi_isp_mode *mode = &ntasi_isp_j414s_modes[modeIndex];
+        LONG stride = (LONG)ntasi_isp_stride(mode->output_width, 1u);
 
-        if (video->VideoInfoHeader2.bmiHeader.biWidth ==
-                (LONG)ntasi_isp_stride(mode->output_width, 1u) &&
-            video->VideoInfoHeader2.rcTarget.right ==
-                (LONG)mode->output_width &&
-            video->VideoInfoHeader2.rcTarget.bottom ==
-                (LONG)mode->output_height) {
+        if ((width == (LONG)mode->output_width || width == stride) &&
+            height == (LONG)mode->output_height) {
             *ModeIndex = modeIndex;
             return TRUE;
         }
@@ -566,6 +596,9 @@ static BOOLEAN AppleIspIsr(_In_ PKINTERRUPT Interrupt, _In_opt_ PVOID Context)
     if (device == NULL)
         return FALSE;
 
+    if (device->IsT8142)
+        return AppleIspT8142IsrAck(device);
+
     mbox2 = device->Mapped[NTASI_ISP_RES_MBOX2];
     if (mbox2 == NULL)
         return FALSE;
@@ -737,10 +770,17 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
     UNREFERENCED_PARAMETER(Irp);
     UNREFERENCED_PARAMETER(Untranslated);
 
-    if (device == NULL || Translated == NULL)
+    if (device == NULL)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    status = AppleIspMapResources(device, Translated);
+    if (AppleIspT8142Detect(Translated)) {
+        device->IsT8142 = TRUE;
+        status = AppleIspT8142MapResources(device, Translated);
+    } else {
+        if (Translated == NULL)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        status = AppleIspMapResources(device, Translated);
+    }
     if (!NT_SUCCESS(status)) {
         AppleIspRecordFailure(device, status);
         return status;
@@ -790,7 +830,7 @@ static NTSTATUS AppleIspDeviceStart(_In_ PKSDEVICE Device, _In_ PIRP Irp,
         return STATUS_SUCCESS;
     }
 
-    status = AppleIspBring(device);
+    status = device->IsT8142 ? AppleIspT8142Bring(device) : AppleIspBring(device);
     if (!NT_SUCCESS(status)) {
         /*
          * Stay loaded.  A driver that unloads on failure takes its telemetry
@@ -827,10 +867,15 @@ static VOID AppleIspTeardownRuntime(_Inout_ PNTASI_ISP_DEVICE Device)
      * unmapped, or a thread reading a ring whose surface is gone.
      */
     AppleIspServiceStop(Device);
-    AppleIspShutdownFirmware(Device);
-    AppleIspReleaseSurfaces(Device);
-    AppleIspDartRelease(Device);
-    AppleIspPowerDown(Device);
+    if (Device->IsT8142) {
+        AppleIspT8142StreamHalt(Device);
+        AppleIspT8142Teardown(Device);
+    } else {
+        AppleIspShutdownFirmware(Device);
+        AppleIspReleaseSurfaces(Device);
+        AppleIspDartRelease(Device);
+        AppleIspPowerDown(Device);
+    }
 
     Device->Streaming = FALSE;
     Device->CapturePin = NULL;
@@ -890,7 +935,7 @@ static VOID AppleIspDeviceSetPower(_In_ PKSDEVICE Device, _In_ PIRP Irp,
         return;
     }
 
-    status = AppleIspBring(device);
+    status = device->IsT8142 ? AppleIspT8142Bring(device) : AppleIspBring(device);
     if (!NT_SUCCESS(status)) {
         NTASI_ISP_ERR("resume bring-up stopped at phase %lu with 0x%08lx",
                       device->Telemetry.Phase, status);
@@ -919,7 +964,10 @@ static VOID AppleIspDeviceStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
     }
 
     KeFlushQueuedDpcs();
-    AppleIspUnmapResources(device);
+    if (device->IsT8142)
+        AppleIspT8142UnmapResources(device);
+    else
+        AppleIspUnmapResources(device);
 }
 
 static VOID AppleIspDeviceRemove(_In_ PKSDEVICE Device, _In_ PIRP Irp)
@@ -976,9 +1024,40 @@ static NTSTATUS AppleIspGetTelemetry(_In_ PIRP Irp, _In_ PKSPROPERTY Property,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AppleIspGetFwLog(_In_ PIRP Irp, _In_ PKSPROPERTY Property,
+                                 _Out_ PVOID Data)
+{
+    PKSFILTER filter = KsGetFilterFromIrp(Irp);
+    PKSDEVICE ksDevice;
+    PNTASI_ISP_DEVICE device;
+    ULONG outLen;
+    ULONG copyLen;
+
+    UNREFERENCED_PARAMETER(Property);
+
+    if (filter == NULL)
+        return STATUS_INVALID_DEVICE_REQUEST;
+    ksDevice = KsFilterGetDevice(filter);
+    if (ksDevice == NULL || ksDevice->Context == NULL)
+        return STATUS_INVALID_DEVICE_REQUEST;
+
+    device = (PNTASI_ISP_DEVICE)ksDevice->Context;
+    outLen = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.OutputBufferLength;
+    copyLen = device->T8142.FwLogLen;
+    if (copyLen > outLen)
+        copyLen = outLen;
+    if (copyLen > 0u)
+        RtlCopyMemory(Data, device->T8142.FwLog, copyLen);
+    Irp->IoStatus.Information = copyLen;
+    return STATUS_SUCCESS;
+}
+
 static const KSPROPERTY_ITEM g_TelemetryProperties[] = {
     DEFINE_KSPROPERTY_ITEM(NTASI_ISP_PROPERTY_TELEMETRY, AppleIspGetTelemetry,
                            sizeof(KSPROPERTY), sizeof(NTASI_ISP_TELEMETRY), NULL,
+                           NULL, 0, NULL, NULL, 0),
+    DEFINE_KSPROPERTY_ITEM(NTASI_ISP_PROPERTY_FWLOG, AppleIspGetFwLog,
+                           sizeof(KSPROPERTY), 0, NULL,
                            NULL, 0, NULL, NULL, 0),
 };
 
@@ -1007,6 +1086,11 @@ DEFINE_KSAUTOMATION_TABLE(g_FilterAutomation) {
  */
 static VOID AppleIspStreamHalt(_Inout_ PNTASI_ISP_DEVICE Device)
 {
+    if (Device->IsT8142) {
+        AppleIspT8142StreamHalt(Device);
+        return;
+    }
+
     PUCHAR block = Device->CommandBlock;
     size_t space = (size_t)Device->Layout.cmd_space;
     size_t length;
@@ -1078,6 +1162,26 @@ static NTSTATUS AppleIspPinPrepare(_Inout_ PNTASI_ISP_DEVICE Device,
 
     if (!ntasi_isp_mode_geometry(modeIndex, &geometry))
         return STATUS_INVALID_PARAMETER;
+
+    if (Device->IsT8142) {
+        status = AppleIspT8142ConfigureCapture(Device, modeIndex);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        status = AppleIspT8142StreamAllocate(Device, &geometry);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        /* H17 with capture metadata: pre-start batch sends META pool only. */
+        status = AppleIspT8142StreamSubmit(Device, TRUE);
+        if (!NT_SUCCESS(status)) {
+            AppleIspT8142StreamRelease(Device);
+            return status;
+        }
+
+        AppleIspAdvancePhase(Device, NtasiIspPhaseBuffersSubmitted);
+        return STATUS_SUCCESS;
+    }
 
     status = AppleIspConfigureCapture(Device, modeIndex);
     if (!NT_SUCCESS(status))
@@ -1190,10 +1294,29 @@ static NTSTATUS AppleIspPinSetDeviceState(_In_ PKSPIN Pin, _In_ KSSTATE ToState,
 
         device->StreamStartTime = KeQueryInterruptTime();
 
-        status = AppleIspCommandSend(device, (ULONG)length, 0u);
-        if (!NT_SUCCESS(status)) {
-            AppleIspRecordFailure(device, status);
-            break;
+        if (device->IsT8142) {
+            AppleIspT8142WdtKick(device);
+            AppleIspPollStart(device);
+            status = AppleIspT8142CommandSend(device, (ULONG)length, 0u);
+            if (!NT_SUCCESS(status)) {
+                AppleIspPollStop(device);
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+            /* Kick capture watchdog immediately and send CapMeta + Frame buffers */
+            AppleIspT8142WdtKick(device);
+            status = AppleIspT8142StreamSubmit(device, FALSE);
+            if (!NT_SUCCESS(status)) {
+                AppleIspPollStop(device);
+                AppleIspRecordFailure(device, status);
+                break;
+            }
+        } else {
+            status = AppleIspCommandSend(device, (ULONG)length, 0u);
+            if (!NT_SUCCESS(status)) {
+                AppleIspRecordFailure(device, status);
+                break;
+            }
         }
 
         device->Streaming = TRUE;
@@ -1226,8 +1349,32 @@ done:
     return status;
 }
 
+static NTSTATUS AppleIspPinCreate(_In_ PKSPIN Pin, _In_ PIRP Irp)
+{
+    struct ntasi_isp_frame_geometry geometry;
+    ULONG modeIndex = 0;
+
+    UNREFERENCED_PARAMETER(Irp);
+
+    if (Pin == NULL || !AppleIspModeFromFormat(Pin->ConnectionFormat, &modeIndex) ||
+        !ntasi_isp_mode_geometry(modeIndex, &geometry))
+        return STATUS_SUCCESS;
+
+    if (NT_SUCCESS(KsEdit(Pin, &Pin->Descriptor, NTASI_ISP_POOL_TAG)) &&
+        NT_SUCCESS(KsEdit(Pin, &Pin->Descriptor->AllocatorFraming, NTASI_ISP_POOL_TAG))) {
+        PKSALLOCATOR_FRAMING_EX framing =
+            (PKSALLOCATOR_FRAMING_EX)Pin->Descriptor->AllocatorFraming;
+        framing->FramingItem[0].PhysicalRange.MinFrameSize = geometry.total_size;
+        framing->FramingItem[0].PhysicalRange.MaxFrameSize = geometry.total_size;
+        framing->FramingItem[0].FramingRange.Range.MinFrameSize = geometry.total_size;
+        framing->FramingItem[0].FramingRange.Range.MaxFrameSize = geometry.total_size;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 static const KSPIN_DISPATCH g_CapturePinDispatch = {
-    NULL,                       /* Create         */
+    AppleIspPinCreate,          /* Create         */
     NULL,                       /* Close          */
     AppleIspPinProcess,         /* Process        */
     NULL,                       /* Reset          */
@@ -1241,110 +1388,15 @@ static const KSPIN_DISPATCH g_CapturePinDispatch = {
 
 /* ------------------------------------------------------- allocator framing */
 
-/*
- * Frame sizing is answered per pin, not from a constant in the descriptor,
- * because this pin publishes five formats whose frames differ by a factor of
- * ten: 640x480 NV12 is 460 800 bytes and 1920x1440 is 4 147 200.  A static
- * KSALLOCATOR_FRAMING_EX would have to declare the largest, and every client
- * on the smallest mode would then allocate nine times the memory it needs.
- *
- * KSALLOCATOR_REQUIREMENTF_SYSTEM_MEMORY and no PREFERENCES flag: the frames
- * are ordinary paged-pool-backed KS buffers that this driver memcpy()s into.
- * They are never DMA targets -- see the header comment in AppleIspStream.c on
- * why the ISP cannot write a client buffer directly -- so there is nothing to
- * constrain beyond the size.
- */
-static NTSTATUS AppleIspPinGetAllocatorFraming(_In_ PIRP Irp,
-                                               _In_ PKSPROPERTY Property,
-                                               _Out_ PVOID Data)
-{
-    PKSPIN pin = KsGetPinFromIrp(Irp);
-    PKSALLOCATOR_FRAMING_EX framing = (PKSALLOCATOR_FRAMING_EX)Data;
-    struct ntasi_isp_frame_geometry geometry;
-    ULONG modeIndex = 0;
-
-    UNREFERENCED_PARAMETER(Property);
-
-    if (pin == NULL)
-        return STATUS_INVALID_DEVICE_REQUEST;
-    if (!AppleIspModeFromFormat(pin->ConnectionFormat, &modeIndex))
-        return STATUS_INVALID_PARAMETER;
-    if (!ntasi_isp_mode_geometry(modeIndex, &geometry))
-        return STATUS_INVALID_PARAMETER;
-
-    /*
-     * KSALLOCATOR_FRAMING_EX is variable length -- FramingItem[] carries
-     * CountItems entries -- so the property item below declares a minimum data
-     * size of zero and the size check belongs here.  A caller that asks with a
-     * short buffer is told how much it needs, which is the standard KS
-     * discovery handshake, not an error.
-     */
-    if (IoGetCurrentIrpStackLocation(Irp)
-            ->Parameters.DeviceIoControl.OutputBufferLength <
-        sizeof(KSALLOCATOR_FRAMING_EX)) {
-        Irp->IoStatus.Information = sizeof(KSALLOCATOR_FRAMING_EX);
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-
-    RtlZeroMemory(framing, sizeof(*framing));
-    framing->CountItems = 1;
-    framing->PinFlags = 0;
-    framing->OutputCompression.RatioNumerator = 1;
-    framing->OutputCompression.RatioDenominator = 1;
-    framing->OutputCompression.RatioConstantMargin = 0;
-    framing->PinWeight = 0;
-
-    framing->FramingItem[0].MemoryType = KSMEMORY_TYPE_KERNEL_NONPAGED;
-    framing->FramingItem[0].BusType = KSMEMORY_TYPE_DONT_CARE;
-    framing->FramingItem[0].MemoryFlags = 0;
-    framing->FramingItem[0].BusFlags = 0;
-    framing->FramingItem[0].Flags = KSALLOCATOR_REQUIREMENTF_SYSTEM_MEMORY |
-                                    KSALLOCATOR_REQUIREMENTF_PREFERENCES_ONLY;
-    /*
-     * Four, matching NTASI_ISP_FRAME_BUFFERS.  More client frames than driver
-     * surfaces cannot help: the pipeline is limited by how many buffers the
-     * firmware holds, and the extra allocations would only sit idle.
-     */
-    framing->FramingItem[0].Frames = NTASI_ISP_FRAME_BUFFERS;
-    framing->FramingItem[0].FileAlignment = FILE_64_BYTE_ALIGNMENT - 1;
-    framing->FramingItem[0].MemoryTypeWeight = 0;
-    framing->FramingItem[0].PhysicalRange.MinFrameSize = geometry.total_size;
-    framing->FramingItem[0].PhysicalRange.MaxFrameSize = geometry.total_size;
-    framing->FramingItem[0].PhysicalRange.Stepping = 0;
-    framing->FramingItem[0].FramingRange.Range.MinFrameSize =
-        geometry.total_size;
-    framing->FramingItem[0].FramingRange.Range.MaxFrameSize =
-        geometry.total_size;
-    framing->FramingItem[0].FramingRange.Range.Stepping = 0;
-    framing->FramingItem[0].FramingRange.InPlaceWeight = 0;
-    framing->FramingItem[0].FramingRange.NotInPlaceWeight = 0;
-
-    Irp->IoStatus.Information = sizeof(*framing);
-    return STATUS_SUCCESS;
-}
-
-/*
- * The WDK's own macro rather than a hand-written DEFINE_KSPROPERTY_ITEM: it is
- * the one that declares a minimum data size of zero, which is what a
- * variable-length property needs.  Spelling the size out here instead would
- * make KS reject the zero-length probe every KS client starts with.
- */
-static const KSPROPERTY_ITEM g_PinConnectionProperties[] = {
-    DEFINE_KSPROPERTY_ITEM_CONNECTION_ALLOCATORFRAMING_EX(
-        AppleIspPinGetAllocatorFraming),
-};
-
-static const KSPROPERTY_SET g_PinPropertySets[] = {
-    DEFINE_KSPROPERTY_SET(&KSPROPSETID_Connection,
-                          RTL_NUMBER_OF(g_PinConnectionProperties),
-                          g_PinConnectionProperties, 0, NULL),
-};
-
-DEFINE_KSAUTOMATION_TABLE(g_PinAutomation) {
-    DEFINE_KSAUTOMATION_PROPERTIES(g_PinPropertySets),
-    DEFINE_KSAUTOMATION_METHODS_NULL,
-    DEFINE_KSAUTOMATION_EVENTS_NULL
-};
+DECLARE_SIMPLE_FRAMING_EX(
+    g_CapturePinAllocatorFraming,
+    STATIC_KSMEMORY_TYPE_KERNEL_PAGED,
+    KSALLOCATOR_REQUIREMENTF_SYSTEM_MEMORY |
+        KSALLOCATOR_REQUIREMENTF_PREFERENCES_ONLY,
+    NTASI_ISP_FRAME_BUFFERS,
+    FILE_64_BYTE_ALIGNMENT - 1,
+    0,
+    1920u * 1440u * 3u / 2u);
 
 /*
  * ==========================================================================
@@ -1368,10 +1420,59 @@ DEFINE_KSAUTOMATION_TABLE(g_PinAutomation) {
  * space: frames arriving full of zeroes (the firmware returned buffers it
  * never wrote) from frames arriving with a picture in them.
  */
+static NTSTATUS AppleIspPinIntersectHandler(
+    _In_ PVOID Context,
+    _In_ PIRP Irp,
+    _In_ PKSP_PIN Pin,
+    _In_ PKSDATARANGE DataRange,
+    _In_ PKSDATARANGE MatchingDataRange,
+    _In_ ULONG DataBufferSize,
+    _Out_writes_bytes_opt_(DataBufferSize) PVOID Data,
+    _Out_ PULONG DataSize)
+{
+    const KS_DATARANGE_VIDEO2 *match = (const KS_DATARANGE_VIDEO2 *)MatchingDataRange;
+    const ULONG needed = sizeof(KS_DATAFORMAT_VIDEOINFOHEADER2);
+
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Irp);
+    UNREFERENCED_PARAMETER(Pin);
+
+    if (MatchingDataRange == NULL ||
+        MatchingDataRange->FormatSize < sizeof(KS_DATARANGE_VIDEO2))
+        return STATUS_NO_MATCH;
+
+    if (DataRange != NULL &&
+        DataRange->FormatSize >= sizeof(KS_DATARANGE_VIDEO2) &&
+        IsEqualGUID(&DataRange->Specifier, &KSDATAFORMAT_SPECIFIER_VIDEOINFO2)) {
+        const KS_DATARANGE_VIDEO2 *req = (const KS_DATARANGE_VIDEO2 *)DataRange;
+        LONG reqW = req->VideoInfoHeader.bmiHeader.biWidth;
+        LONG reqH = req->VideoInfoHeader.bmiHeader.biHeight;
+        if (reqH < 0) reqH = -reqH;
+        if (reqW != 0 && reqW != match->VideoInfoHeader.bmiHeader.biWidth)
+            return STATUS_NO_MATCH;
+        if (reqH != 0 && reqH != match->VideoInfoHeader.bmiHeader.biHeight)
+            return STATUS_NO_MATCH;
+    }
+
+    *DataSize = needed;
+    if (DataBufferSize == 0u)
+        return STATUS_BUFFER_OVERFLOW;
+    if (DataBufferSize < needed || Data == NULL)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    PKS_DATAFORMAT_VIDEOINFOHEADER2 out = (PKS_DATAFORMAT_VIDEOINFOHEADER2)Data;
+    RtlZeroMemory(out, needed);
+    out->DataFormat = match->DataRange;
+    out->DataFormat.FormatSize = needed;
+    out->DataFormat.SampleSize = match->VideoInfoHeader.bmiHeader.biSizeImage;
+    out->VideoInfoHeader2 = match->VideoInfoHeader;
+    return STATUS_SUCCESS;
+}
+
 static const KSPIN_DESCRIPTOR_EX g_PinDescriptors[] = {
     {
         &g_CapturePinDispatch,
-        &g_PinAutomation,
+        NULL, /* AutomationTable: ks.sys serves AllocatorFraming natively */
         {
             0, NULL, /* Interfaces */
             0, NULL, /* Mediums    */
@@ -1383,35 +1484,14 @@ static const KSPIN_DESCRIPTOR_EX g_PinDescriptors[] = {
             &PINNAME_VIDEO_CAPTURE, /* Name     */
             {0},
         },
-        /*
-         * INITIATE_PROCESSING_ON_EVERY_ARRIVAL is not optional for this pin.
-         *
-         * "If this flag is not specified, the process dispatch is only called
-         * when data arrives into a previously empty queue" -- and a capture
-         * pin that has frames ready but no client buffer left leaves the queue
-         * anything but empty.  Without it, a client that queues another buffer
-         * in that state does not re-trigger processing at all, and the frame
-         * loop is left waiting on a firmware return that cannot come because
-         * every surface is sitting in the ready queue.
-         *
-         * PROCESS_IN_RUN_STATE_ONLY because there is nothing to hand a client
-         * before CH_START; FIXED_FORMAT because the mode is latched out of
-         * Pin->ConnectionFormat at ACQUIRE -> PAUSE and cannot change under a
-         * running channel.
-         *
-         * GENERATE_MAPPINGS is deliberately absent: it would make AVStream
-         * build scatter/gather mappings for each locked frame, which is for
-         * drivers that DMA into the client's buffer.  This one memcpy()s into
-         * it, and needs OffsetOut.Data to be a virtual address.
-         */
         KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY | KSPIN_FLAG_FIXED_FORMAT |
-            KSPIN_FLAG_INITIATE_PROCESSING_ON_EVERY_ARRIVAL,
+            KSPIN_FLAG_ASYNCHRONOUS_PROCESSING |
+            KSPIN_FLAG_INITIATE_PROCESSING_ON_EVERY_ARRIVAL |
+            KSPIN_FLAG_FRAMES_NOT_REQUIRED_FOR_PROCESSING,
         1, /* InstancesPossible: one consumer of the camera at a time */
         0, /* InstancesNecessary */
-        /* Answered per pin by AppleIspPinGetAllocatorFraming: five formats,
-         * five frame sizes, and a static entry could only declare the largest. */
-        NULL,
-        NULL, /* IntersectHandler: the default handles VIDEOINFOHEADER2 */
+        &g_CapturePinAllocatorFraming,
+        AppleIspPinIntersectHandler, /* IntersectHandler */
     },
 };
 
