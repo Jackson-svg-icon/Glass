@@ -493,8 +493,8 @@ struct agxw_g17_job_refusal {
     struct agxw_g17_translate_detail detail;
 };
 
-/* Wave 5 (Option 2A): depth-8 same-VM on-chip hardware pipelining FIFO. */
-#define AGXW_G17_JOB_MAX_INFLIGHT 8u
+/* Wave D: depth-16 same-VM on-chip hardware pipelining FIFO (matches MAX_COMMANDS = 16). */
+#define AGXW_G17_JOB_MAX_INFLIGHT 16u
 struct agxw_g17_job_inflight_entry {
     uint32_t generation;
     uint32_t phase;       /* AGXW_G17_JOB_PHASE_* */
@@ -638,10 +638,14 @@ struct agxw_g17_job {
     uint8_t prepared_valid;
     uint8_t prepared_pipelined;
     uint8_t compute_prepared_valid;
+    uint8_t checked_valid;
     uint32_t prepared_generation;
     const void *prepared_command;
     size_t prepared_command_bytes;
     const struct agxw_kernel_uat_mapper *prepared_vm;
+    const void *checked_command;
+    size_t checked_bytes;
+    const struct agxw_kernel_uat_mapper *checked_vm;
     const void *compute_prepared_payload;
     size_t compute_prepared_bytes;
     const struct agxw_kernel_uat_mapper *compute_prepared_vm;

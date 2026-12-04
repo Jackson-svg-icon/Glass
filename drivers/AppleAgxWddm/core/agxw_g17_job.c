@@ -139,6 +139,17 @@ static uint32_t pipeline_slot(const struct agxw_g17_job *j, uint32_t generation)
         return 0u;
     return (generation - 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
 }
+static uint32_t compute_max_inflight(const struct agxw_g17_job *j)
+{
+    uint32_t d = job_max_inflight(j);
+    return d > AGXW_G17_COMPUTE_MAX_INFLIGHT ? AGXW_G17_COMPUTE_MAX_INFLIGHT : d;
+}
+static uint32_t compute_pipeline_slot(const struct agxw_g17_job *j, uint32_t generation)
+{
+    if (compute_max_inflight(j) <= 1u || generation == 0u)
+        return 0u;
+    return (generation - 1u) & (AGXW_G17_COMPUTE_MAX_INFLIGHT - 1u);
+}
 static uint64_t slot_desc_high(uint32_t slot, uint32_t stage)
 {
     const uint64_t base =
@@ -1032,6 +1043,10 @@ static void clear_prepared_command(struct agxw_g17_job *j)
     j->prepared_command = NULL;
     j->prepared_command_bytes = 0u;
     j->prepared_vm = NULL;
+    j->checked_valid = 0;
+    j->checked_command = NULL;
+    j->checked_bytes = 0u;
+    j->checked_vm = NULL;
     j->compute_prepared_valid = 0;
     j->compute_prepared_payload = NULL;
     j->compute_prepared_bytes = 0u;
@@ -2656,13 +2671,25 @@ static int ttbat_names_vm(const struct agxw_g17_job *j)
  * switch in O(1) with zero WC memset, zero encode_deflake, and zero UAT
  * allocations. Cache misses lazily populate slots 1..7 before LRU-evicting
  * an existing slot (preferring one whose target/TPC capacity already fits). */
+static uint64_t target_alloc_bucket(uint64_t bytes, uint64_t step)
+{
+    if (bytes == 0u)
+        return 0u;
+    if (bytes <= step)
+        return step;
+    if (bytes > UINT64_MAX - (step - 1u))
+        return bytes;
+    return (bytes + step - 1u) & ~(step - 1u);
+}
+
+/* Cache miss: all refusal-only arithmetic precedes any allocation or write. */
 static int prepare_target(struct agxw_g17_job *j)
 {
     const struct agxw_g17_render_parameters *p = &j->next_parameters;
     struct agxw_g17_target_layout layout;
     struct agxw_g17_job_object *shared_status[3] = {&j->ta_status, &j->fragment_status,
                                                     &j->auxiliary};
-    uint64_t sizes[6], cursor = j->compact_next;
+    uint64_t sizes[6], alloc_sizes[3], cursor = j->compact_next;
     int hit;
     int status;
 
@@ -2696,10 +2723,16 @@ static int prepare_target(struct agxw_g17_job *j)
         record_placements(j);
         return 0;
     }
-    /* Cache miss: all refusal-only arithmetic precedes any allocation or write. */
+    /* Cache miss: all refusal-only arithmetic precedes any allocation or write.
+     * Quantize target (256 KiB steps) and TPC (64 KiB steps) capacities so
+     * incremental window resize reuses cached slots without contiguous WC
+     * reallocation, retired_targets exhaustion, or global ObjectsVerified resets. */
     if (target_object_bytes(p->width, p->height, p->layers, p->utile_width, p->utile_height,
                             sizes, &layout) != 0)
         return AGXW_G17_JOB_ERR_TRANSLATE;
+    alloc_sizes[0] = target_alloc_bucket(sizes[0], UINT64_C(0x40000));
+    alloc_sizes[1] = target_alloc_bucket(sizes[1], UINT64_C(0x10000));
+    alloc_sizes[2] = sizes[2];
     if (j->target_cache_count < AGXW_G17_JOB_TARGET_CACHE_SLOTS)
     {
         const uint32_t new_slot = j->target_cache_count;
@@ -2711,8 +2744,8 @@ static int prepare_target(struct agxw_g17_job *j)
         for (unsigned i = 0; i < 3u; i++)
         {
             const uint64_t va = (cursor + OBJECT_ALIGN - 1u) & ~(OBJECT_ALIGN - 1u);
-            const uint64_t reserve = sizes[i] + 2u * PAGE;
-            if (sizes[i] == 0u || (sizes[i] & (PAGE - 1u)) != 0u ||
+            const uint64_t reserve = alloc_sizes[i] + 2u * PAGE;
+            if (alloc_sizes[i] == 0u || (alloc_sizes[i] & (PAGE - 1u)) != 0u ||
                 va < cursor || va > COMPACT_END || reserve > COMPACT_END - va ||
                 overlaps_runs(j, va, reserve))
                 return AGXW_G17_JOB_ERR_TRANSLATE;
@@ -2722,7 +2755,7 @@ static int prepare_target(struct agxw_g17_job *j)
             goto failed;
         for (unsigned i = 0; i < 3u; i++)
         {
-            if ((status = user_object(j, &j->compact_next, COMPACT_END, sizes[i], 2u,
+            if ((status = user_object(j, &j->compact_next, COMPACT_END, alloc_sizes[i], 2u,
                                       AGXW_G17_JOB_MEM_TARGET, slot_objs[i])) != 0)
                 goto failed;
         }
@@ -2789,7 +2822,7 @@ static int prepare_target(struct agxw_g17_job *j)
             if (sizes[i] > slot_objs[i]->bytes)
             {
                 const uint64_t va = (cursor + OBJECT_ALIGN - 1u) & ~(OBJECT_ALIGN - 1u);
-                const uint64_t reserve = sizes[i] + 2u * PAGE;
+                const uint64_t reserve = alloc_sizes[i] + 2u * PAGE;
                 if (va < cursor || va > COMPACT_END || reserve > COMPACT_END - va ||
                     overlaps_runs(j, va, reserve))
                     return AGXW_G17_JOB_ERR_TRANSLATE;
@@ -2807,7 +2840,7 @@ static int prepare_target(struct agxw_g17_job *j)
                 if (sizes[i] > slot_objs[i]->bytes)
                 {
                     j->retired_targets[j->retired_target_count++] = *slot_objs[i];
-                    if ((status = user_object(j, &j->compact_next, COMPACT_END, sizes[i], 2u,
+                    if ((status = user_object(j, &j->compact_next, COMPACT_END, alloc_sizes[i], 2u,
                                               AGXW_G17_JOB_MEM_TARGET, slot_objs[i])) != 0)
                         goto failed;
                 }
@@ -2897,7 +2930,7 @@ int agxw_g17_job_can_pipeline_compute(const struct agxw_g17_job *j)
         j->compute_signals.cpu == NULL || j->compute_graph.cpu == NULL ||
         j->compute_entry.cpu == NULL || j->compute_list.cpu == NULL ||
         j->compute_generation == 0u || j->inflight_count == 0u ||
-        j->inflight_count >= job_max_inflight(j) ||
+        j->inflight_count >= compute_max_inflight(j) ||
         j->inflight_phase != AGXW_G17_JOB_PHASE_COMPUTE ||
         j->compute_submitted_generation < j->compute_generation ||
         j->compute_submitted_generation >= AGXW_G17_MAX_GRAPHICS_GENERATION ||
@@ -2920,7 +2953,7 @@ int agxw_g17_job_needs_settle(const struct agxw_g17_job *j)
         size_t sig_off, sched_off;
         if (j->compute_descriptor.cpu == NULL || j->compute_signals.cpu == NULL)
             return 0;
-        slot = pipeline_slot(j, gen);
+        slot = compute_pipeline_slot(j, gen);
         sig_off = agxw_g17_compute_slot_signals_offset(slot);
         sched_off = agxw_g17_compute_slot_sched_offset(slot);
         return get32(j->compute_signals.cpu, sig_off + 0x40u) == want ||
@@ -2969,7 +3002,7 @@ int agxw_g17_job_read_compute_timestamps(const struct agxw_g17_job *j, uint32_t 
         return 0;
     memset(&o, 0, sizeof(o));
     o.signals = j->compute_signals.cpu;
-    return agxw_g17_compute_read_timestamps_slot(&o, pipeline_slot(j, generation), start_out,
+    return agxw_g17_compute_read_timestamps_slot(&o, compute_pipeline_slot(j, generation), start_out,
                                                  end_out);
 }
 
@@ -3629,7 +3662,9 @@ int agxw_g17_job_check_render_vm(struct agxw_g17_job *j, struct agxw_kernel_uat_
                                  const void *payload, size_t bytes)
 {
     struct agxw_kernel_uat_mapper *saved;
-    struct agxw_g17_job_trace saved_trace;
+    uint32_t saved_stage;
+    int32_t saved_status;
+    uint64_t saved_detail;
     int status;
     if (j == NULL)
         return AGXW_G17_JOB_ERR_ARGUMENT;
@@ -3639,11 +3674,22 @@ int agxw_g17_job_check_render_vm(struct agxw_g17_job *j, struct agxw_kernel_uat_
         mapper->geometry_id != 1u)
         return AGXW_G17_JOB_ERR_STATE;
     saved = j->vm;
-    saved_trace = j->trace;
+    saved_stage = j->trace.failed_stage;
+    saved_status = j->trace.status;
+    saved_detail = j->trace.detail;
     j->vm = mapper;
     status = check_command(j, payload, bytes, 0, &j->refusal);
     j->vm = saved;
-    j->trace = saved_trace;
+    j->trace.failed_stage = saved_stage;
+    j->trace.status = saved_status;
+    j->trace.detail = saved_detail;
+    if (status == 0 && mapper == j->vm && j->graphics_ready && j->inflight_count > 0u)
+    {
+        j->checked_command = payload;
+        j->checked_bytes = bytes;
+        j->checked_vm = mapper;
+        j->checked_valid = 1;
+    }
     return status;
 }
 
@@ -3875,7 +3921,7 @@ int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *j, const void *payload, 
     if (pipelined)
     {
         generation = j->compute_submitted_generation + 1u;
-        slot = pipeline_slot(j, generation);
+        slot = compute_pipeline_slot(j, generation);
         compute_registration(j, &reg);
         if (!agxw_g17_compute_installed(j->compute_graph.cpu, &reg))
             return AGXW_G17_JOB_ERR_BUSY;
@@ -3915,7 +3961,7 @@ int agxw_g17_job_submit_compute_ex(struct agxw_g17_job *j, const void *payload, 
             if (!same3(counters, agxw_g17_compute_pointer_head(generation - 1u)) ||
                 !agxw_g17_compute_installed(j->compute_graph.cpu, &reg))
                 return AGXW_G17_JOB_ERR_BUSY;
-            slot = pipeline_slot(j, generation);
+            slot = compute_pipeline_slot(j, generation);
         }
     }
 
@@ -3983,7 +4029,7 @@ static int owner_retired(struct agxw_g17_job *j)
         return 0;
     compute_objects(j, &o);
     compute_registration(j, &reg);
-    slot = pipeline_slot(j, j->compute_generation);
+    slot = compute_pipeline_slot(j, j->compute_generation);
     return agxw_g17_compute_installed(o.graph, &reg) &&
            agxw_g17_compute_complete_slot(&o, j->boot->signalled, j->compute_generation, slot, 0,
                                           &done) == 0 &&
@@ -4009,7 +4055,7 @@ static int service_compute(struct agxw_g17_job *j, uint64_t *tag)
 {
     struct agxw_g17_job_inflight_entry *e = &j->inflight[j->inflight_head];
     const uint32_t generation = e->generation;
-    const uint32_t slot = pipeline_slot(j, generation);
+    const uint32_t slot = compute_pipeline_slot(j, generation);
     const int install = e->phase == AGXW_G17_JOB_PHASE_COMPUTE_INSTALL;
     const int pipelined = j->inflight_count > 1u;
     struct agxw_g17_compute_registration reg;
@@ -4282,7 +4328,7 @@ void agxw_g17_job_stall_progress(struct agxw_g17_job *j, int snapshot_trace,
         struct agxw_g17_compute_completion c;
         compute_objects(j, &o);
         agxw_g17_compute_read_completion_slot(&o, j->boot->signalled,
-                                              pipeline_slot(j, generation), &c);
+                                              compute_pipeline_slot(j, generation), &c);
         out->inner_head = agxw_g17_graphics_pointer_head(j->generation);
         out->submitted = c.submitted;
         out->ta_stamp = c.stamp;
@@ -4720,7 +4766,7 @@ int agxw_g17_job_compute_generation_retired_proven(struct agxw_g17_job *j, uint3
         return owner_retired(j);
     compute_objects(j, &o);
     compute_registration(j, &reg);
-    slot = pipeline_slot(j, generation);
+    slot = compute_pipeline_slot(j, generation);
     return agxw_g17_compute_installed(o.graph, &reg) &&
            agxw_g17_compute_complete_slot(&o, j->boot->signalled, generation, slot, 1, &done) ==
                0 &&
@@ -5190,6 +5236,7 @@ int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *command
 {
     int status;
     int pipelined;
+    int reused_checked;
     if (j == NULL || !j->common_ready || !j->published || j->faulted ||
         j->boot == NULL || !j->boot->running || j->boot->faulted ||
         !ttbat_names_vm(j))
@@ -5197,6 +5244,9 @@ int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *command
     pipelined = j->inflight_count > 0u;
     if (pipelined && !agxw_g17_job_can_pipeline(j, command, bytes))
         return AGXW_G17_JOB_ERR_STATE;
+    reused_checked = pipelined && j->graphics_ready && j->checked_valid &&
+                     command != NULL && j->checked_command == command &&
+                     j->checked_bytes == bytes && j->checked_vm == j->vm;
     clear_prepared_command(j);
     if (j->graphics_ready)
     {
@@ -5208,7 +5258,7 @@ int agxw_g17_job_prepare_graphics_ex(struct agxw_g17_job *j, const void *command
             return 0;
         if (command == NULL)
             return j->needs_command ? AGXW_G17_JOB_ERR_STATE : 0;
-        status = check_command(j, command, bytes, 0, &j->refusal);
+        status = reused_checked ? 0 : check_command(j, command, bytes, 0, &j->refusal);
         if (status == 0)
             status = apply_render_resource_plan(j, &j->next_controls, j->next_usc_required,
                                                 render_plan, &j->refusal);

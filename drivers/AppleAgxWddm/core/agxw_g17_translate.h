@@ -240,6 +240,11 @@ int agxw_g17_parse_attachments(const uint8_t *raw, size_t bytes,
  * Returns 0 or BARRIER_FUTURE. */
 int agxw_g17_single_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier);
 
+/* Generalized barrier rule for multi-command submits: each barrier is NONE or
+ * at most the number of prior commands of its kind in this submit. */
+int agxw_g17_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier,
+                              uint32_t vdm_count, uint32_t cdm_count);
+
 /* QueueUscWindow::validate on space->usc_base/user_start/user_end. */
 int agxw_g17_queue_usc_window_validate(const struct agxw_g17_translate_space *space);
 

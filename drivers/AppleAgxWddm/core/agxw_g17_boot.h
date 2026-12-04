@@ -537,6 +537,7 @@ struct agxw_g17_stopped_regs {
     uint64_t queue_completed; /* SGX +0x21028 */
     uint64_t gmmu_bank;       /* SGX +0xd800 */
     uint64_t gmmu_fault_info; /* SGX +0xd8c0, selected bank */
+    uint64_t gmmu_fault_addr; /* SGX +0xd8c8, G14X+/G17 faulting GPU VA */
 };
 
 /* Read-only; valid only after agxw_g17_boot_fault() (or a failed startup)

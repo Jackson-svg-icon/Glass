@@ -16,7 +16,7 @@
 #define MAX_FREQUENCY_KHZ 1578000u /* J813 M5 P12 top operating point (1578 MHz) */
 #define USC_GENERATION 3u     /* AGX3 */
 #define GPU_HAL_GENERATION 300u /* DRM_ASAHI_GPU_HAL_300 */
-#define MAX_COMMANDS 1u       /* "One hardware command per submission." */
+#define MAX_COMMANDS 16u      /* Multi-command submissions (up to 16 hardware commands per DMA packet) */
 /* file.rs constants. */
 #define MAX_ATTACHMENTS 16u   /* microseq::MAX_ATTACHMENTS */
 #define TIMESTAMP_HZ UINT64_C(1000000000) /* "User timestamps always in nanoseconds" */

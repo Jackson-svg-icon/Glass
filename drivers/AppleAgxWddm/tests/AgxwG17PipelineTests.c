@@ -22,7 +22,7 @@
 #define TEST_JOB_LOW UINT64_C(0x7000300000)
 #define TEST_DESC_RING_HIGH (TEST_JOB_HIGH + UINT64_C(0x90000))
 #define TEST_DESC_RING_LOW (TEST_JOB_LOW + UINT64_C(0x40000))
-#define TEST_DESC_RING_BYTES (7u * UINT64_C(0x8000))
+#define TEST_DESC_RING_BYTES ((AGXW_G17_JOB_MAX_INFLIGHT - 1u) * UINT64_C(0x8000))
 #define TEST_QUEUE_HIGH UINT64_C(0xfffffc20c0000000)
 #define TEST_JOB_LIST (TEST_QUEUE_HIGH + UINT64_C(0x20000))
 #define TEST_ENTRY_HIGH UINT64_C(0xfffffc2000390000)
@@ -492,7 +492,7 @@ static void test_memory_plan(void)
         if (plan[i].purpose == AGXW_G17_JOB_MEM_KERNEL && plan[i].bytes == TEST_DESC_RING_BYTES)
             found_ring = 1;
     }
-    check(found_ring, "memory plan includes 224 KiB descriptor ring");
+    check(found_ring, "memory plan includes descriptor ring");
 
     n_max = agxw_g17_job_memory_plan_ex(256u, 256u, 1u, 32u, 32u,
                                         AGXW_G17_JOB_PB_BLOCKS_MAX, plan,
@@ -546,7 +546,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
         return;
     }
     check(e->job.desc_ring.cpu != NULL && e->job.desc_ring.bytes == TEST_DESC_RING_BYTES,
-          "desc_ring allocated (224 KiB)");
+          "desc_ring allocated");
     {
         uint64_t pa_hi = 0, pte_hi = 0, pa_lo = 0, pte_lo = 0;
         check(agxw_kernel_uat_translate(&e->boot.mapper, TEST_DESC_RING_HIGH, &pa_hi, &pte_hi) == 0 &&
@@ -615,7 +615,7 @@ static void test_pipeline_depth2_depth4_depth8(void)
     /* Verify SKSM explicit Frag(N-1) barrier on pipelined TA(3..5), NOT on idle TA(2). */
     for (uint32_t gen = 2u; gen <= 5u; gen++)
     {
-        const uint32_t slot = (gen - 1u) & 7u;
+        const uint32_t slot = (gen - 1u) & (AGXW_G17_JOB_MAX_INFLIGHT - 1u);
         const size_t entry_off = (gen & 255u) * AGXW_G17_SKSM_ENTRY_BYTES;
         const uint8_t *ta_ent = e->job.entries[0].cpu + entry_off;
         const uint32_t valid = rd32(ta_ent, 0x20u);
@@ -732,45 +732,52 @@ static void test_pipeline_depth2_depth4_depth8(void)
               agxw_g17_job_handoff_ready(&e->job) == 1,
           "idle retirement_proven and handoff_ready both hold after drain");
 
-    /* ---- Depth-8 full wraparound (Gen 6..13 -> slots 5,6,7,0,1,2,3,4) ---- */
-    for (uint32_t gen = 6u; gen <= 13u; gen++)
+    /* ---- Full-depth wraparound (Gen 6..5+MAX_INFLIGHT -> wraps slot 0 at Gen MAX_INFLIGHT+1) ---- */
     {
-        r = agxw_g17_job_prepare_graphics(&e->job, cmd_same, sizeof(cmd_same));
-        check(r == 0, "depth-8 prepare_graphics succeeded");
-        r = agxw_g17_job_submit(&e->job, cmd_same, sizeof(cmd_same), 0x1000u + gen, NULL);
-        check(r == 0, "depth-8 submit succeeded");
-    }
-    check(e->job.inflight_count == 8u && e->job.inflight_generation == 6u &&
-              e->job.submitted_generation == 13u,
-          "depth-8 pipeline filled all 8 slots across slot-0 wraparound");
-    /* Slot 0 (Gen 9) lives in j->graph.cpu and has explicit Frag(8) barrier! */
-    {
-        const uint8_t *ta9 = e->job.entries[0].cpu + 9u * AGXW_G17_SKSM_ENTRY_BYTES;
-        check(rd64(ta9, 0x10u) == TEST_JOB_HIGH &&
-                  rd64(ta9, 0x28u) == ((UINT64_C(11) << 40) | 8u),
-              "wrapped Gen 9 reuses slot 0 in graph with explicit Frag(8) barrier");
-    }
-    /* 9th in-flight submit must be refused cleanly without faulting. */
-    check(agxw_g17_job_can_pipeline(&e->job, cmd_same, sizeof(cmd_same)) == 0,
-          "can_pipeline refuses when depth-8 ring is full");
-    check(agxw_g17_job_submit(&e->job, cmd_same, sizeof(cmd_same), 0x100eu, NULL) ==
-                  AGXW_G17_JOB_ERR_STATE &&
-              !e->job.faulted,
-          "9th submit refused without faulting live pipeline");
+        const uint32_t wrap_start = 6u;
+        const uint32_t wrap_end = wrap_start + AGXW_G17_JOB_MAX_INFLIGHT - 1u;
+        const uint32_t wrap_slot0_gen = AGXW_G17_JOB_MAX_INFLIGHT + 1u;
+        for (uint32_t gen = wrap_start; gen <= wrap_end; gen++)
+        {
+            r = agxw_g17_job_prepare_graphics(&e->job, cmd_same, sizeof(cmd_same));
+            check(r == 0, "full-depth prepare_graphics succeeded");
+            r = agxw_g17_job_submit(&e->job, cmd_same, sizeof(cmd_same), 0x1000u + gen, NULL);
+            check(r == 0, "full-depth submit succeeded");
+        }
+        check(e->job.inflight_count == AGXW_G17_JOB_MAX_INFLIGHT &&
+                  e->job.inflight_generation == wrap_start &&
+                  e->job.submitted_generation == wrap_end,
+              "full-depth pipeline filled all slots across slot-0 wraparound");
+        /* Slot 0 (Gen MAX_INFLIGHT+1) lives in j->graph.cpu and has explicit Frag(MAX_INFLIGHT) barrier! */
+        {
+            const uint8_t *ta_wrap =
+                e->job.entries[0].cpu + wrap_slot0_gen * AGXW_G17_SKSM_ENTRY_BYTES;
+            check(rd64(ta_wrap, 0x10u) == TEST_JOB_HIGH &&
+                      rd64(ta_wrap, 0x28u) == ((UINT64_C(11) << 40) | (wrap_slot0_gen - 1u)),
+                  "wrapped slot-0 gen reuses slot 0 in graph with explicit Frag(N-1) barrier");
+        }
+        /* (MAX_INFLIGHT+1)th in-flight submit must be refused cleanly without faulting. */
+        check(agxw_g17_job_can_pipeline(&e->job, cmd_same, sizeof(cmd_same)) == 0,
+              "can_pipeline refuses when pipeline ring is full");
+        check(agxw_g17_job_submit(&e->job, cmd_same, sizeof(cmd_same), 0x1000u + wrap_end + 1u,
+                                  NULL) == AGXW_G17_JOB_ERR_STATE &&
+                  !e->job.faulted,
+              "overflow submit refused without faulting live pipeline");
 
-    /* Drain Gen 6..13 in FIFO order. */
-    for (uint32_t gen = 6u; gen <= 13u; gen++)
-    {
-        fw_complete_gen(e, gen, gen == 13u ? 1 : 0,
-                        (uint64_t)gen * 1000u, (uint64_t)gen * 1000u + 111u,
-                        (uint64_t)gen * 1000u + 200u, (uint64_t)gen * 1000u + 999u);
-        r = agxw_g17_job_service(&e->job, &tag);
-        check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x1000u + gen,
-              "depth-8 FIFO retirement matches exact generation tag");
+        /* Drain wrap_start..wrap_end in FIFO order. */
+        for (uint32_t gen = wrap_start; gen <= wrap_end; gen++)
+        {
+            fw_complete_gen(e, gen, gen == wrap_end ? 1 : 0,
+                            (uint64_t)gen * 1000u, (uint64_t)gen * 1000u + 111u,
+                            (uint64_t)gen * 1000u + 200u, (uint64_t)gen * 1000u + 999u);
+            r = agxw_g17_job_service(&e->job, &tag);
+            check(r == AGXW_G17_JOB_SERVICE_RETIRED && tag == 0x1000u + gen,
+                  "full-depth FIFO retirement matches exact generation tag");
+        }
+        check(e->job.inflight_count == 0u && e->job.generation == wrap_end &&
+                  agxw_g17_job_retirement_proven(&e->job) == 1,
+              "full-depth pipeline drained cleanly to idle");
     }
-    check(e->job.inflight_count == 0u && e->job.generation == 13u &&
-              agxw_g17_job_retirement_proven(&e->job) == 1,
-          "depth-8 pipeline drained cleanly to idle");
 
     env_free_all(e);
     free(e);

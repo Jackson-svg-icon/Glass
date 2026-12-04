@@ -1743,8 +1743,35 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
     }
     if (P->stopped.magic == AGXW_G17_STOPPED_MAGIC)
     {
+        ULONG fInfoLo = (ULONG)(P->stopped.gmmu_fault_info & 0xffffffffu);
+        ULONG fInfoHi = (ULONG)(P->stopped.gmmu_fault_info >> 32);
+        ULONG fAddrLo = (ULONG)(P->stopped.gmmu_fault_addr & 0xffffffffu);
+        ULONG fAddrHi = (ULONG)(P->stopped.gmmu_fault_addr >> 32);
         RtlInitUnicodeString(&name, L"AgxwG17StoppedRegs");
         (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)&P->stopped, sizeof(P->stopped));
+        RtlInitUnicodeString(&name, L"AgxwG17FaultInfoLo");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fInfoLo, sizeof(fInfoLo));
+        RtlInitUnicodeString(&name, L"AgxwG17FaultInfoHi");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fInfoHi, sizeof(fInfoHi));
+        RtlInitUnicodeString(&name, L"AgxwG17FaultAddrLo");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fAddrLo, sizeof(fAddrLo));
+        RtlInitUnicodeString(&name, L"AgxwG17FaultAddrHi");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fAddrHi, sizeof(fAddrHi));
+    }
+    if (P->job != NULL && P->job->faulted)
+    {
+        ULONG fGen = P->job->submitted_generation != 0u ? P->job->submitted_generation
+                                                        : P->job->generation;
+        ULONG fGeom = ((P->job->parameters.width & 0xffffu) << 16) |
+                      (P->job->parameters.height & 0xffffu);
+        ULONG fSlot = ((P->job->active_target_slot & 0xffffu) << 16) |
+                      (P->job->target_cache_count & 0xffffu);
+        RtlInitUnicodeString(&name, L"AgxwG17FaultGen");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fGen, sizeof(fGen));
+        RtlInitUnicodeString(&name, L"AgxwG17FaultGeom");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fGeom, sizeof(fGeom));
+        RtlInitUnicodeString(&name, L"AgxwG17FaultSlotMeta");
+        (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fSlot, sizeof(fSlot));
     }
     if (P->job != NULL && P->job->generation_count != 0u)
     {

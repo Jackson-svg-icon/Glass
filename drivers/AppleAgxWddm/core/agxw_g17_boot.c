@@ -2356,6 +2356,7 @@ static void read_list(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out
     }
     out->gmmu_bank = hw_read64(b, AGXW_G17_WINDOW_SGX, 0xd800u);
     out->gmmu_fault_info = hw_read64(b, AGXW_G17_WINDOW_SGX, 0xd8c0u);
+    out->gmmu_fault_addr = hw_read64(b, AGXW_G17_WINDOW_SGX, 0xd8c8u);
 }
 
 void agxw_g17_boot_read_live(struct agxw_g17_boot *b, struct agxw_g17_stopped_regs *out)

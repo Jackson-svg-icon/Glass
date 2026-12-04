@@ -7562,8 +7562,13 @@ static NTSTATUS AgxwUpdatePageTable(
     if (table_invalidated != 0u)
         AgxwNoteTableEntriesInvalidatedLocked(
             Adapter, Update, flags, table_invalidated);
-    if (Update->PageTableLevel == 0u && Update->hProcess != NULL &&
-        output_count != 0u) {
+    /* G17 submits never query DirectBindingClassifyLocked and all G17 local
+     * transfer/fill resolvers walk the driver-owned hardware UAT twins directly.
+     * Skipping per-page DirectBinding table updates/rehashes on G17 avoids
+     * millions of hash probes and multi-MB rehashes under exclusive DeviceLock
+     * during WinUI 3 / DComp resize churn. */
+    if (!AgxwUsesG17Backend(Adapter) && Update->PageTableLevel == 0u &&
+        Update->hProcess != NULL && output_count != 0u) {
         uint64_t first_binding_va =
             (uint64_t)Update->FirstPteVirtualAddress &
             ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u);
@@ -7863,9 +7868,10 @@ static NTSTATUS AgxwUpdatePageTableInvalidateLocked(
     if (skip_count != 0u && !*HardwareSkipped)
         AgxwG17RenderNoteLeafSkip(
             Adapter, Update->hProcess, skip_count, 0u, va);
-    AgxwDirectBindingRemoveRangeLocked(
-        Adapter, Update->hProcess,
-        (va & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u)), (SIZE_T)count);
+    if (!AgxwUsesG17Backend(Adapter))
+        AgxwDirectBindingRemoveRangeLocked(
+            Adapter, Update->hProcess,
+            (va & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u)), (SIZE_T)count);
     AgxwNoteUserUatProcessPageTableMutationLocked(
         Adapter, Update->hProcess,
         va & ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u),
@@ -9084,7 +9090,7 @@ static NTSTATUS AgxwCopyPageTableEntriesLocked(
             /* The destination's direct-binding records go (C56): what they
              * name is no longer what those entries map, and COPY has no
              * allocation to record a new binding for. */
-            if (source->TableLevel == 0u)
+            if (!AgxwUsesG17Backend(Adapter) && source->TableLevel == 0u)
                 AgxwDirectBindingRemoveRangeLocked(Adapter, owner, first_va, (SIZE_T)count);
             /* The queue mapper reconciles the span (a directory's is
              * unprovable), and a directory write re-asserts the driver

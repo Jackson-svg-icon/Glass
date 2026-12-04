@@ -1323,10 +1323,10 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
             if (need_timer_fast) {
                 delay100ns = AGXW_G17_HARDWARE_POLL_BUSY_100NS;
                 poll_tier = 2;
-            } else if (AgxwG17RenderFencesOutstanding(Adapter)) {
-                delay100ns = AGXW_G17_HARDWARE_POLL_IRQ_ACTIVE_100NS;
-                poll_tier = 1;
             } else {
+                /* When G17 IRQs are active and no no-IRQ phase/retry is pending,
+                 * keep the 250 ms watchdog tier instead of promoting to 50 ms on
+                 * every submit (eliminates ExSetTimer churn on idle/active desktop). */
                 delay100ns = AGXW_G17_HARDWARE_POLL_IRQ_WATCHDOG_100NS;
                 poll_tier = 0;
             }
@@ -1714,12 +1714,16 @@ static void AgxwSchedulerWorkerService(void *Context)
 
     if (context == NULL || context->Adapter == NULL)
         return;
+    /* On G17, service hardware completions FIRST to minimize IrqToSvc latency
+     * before pumping optional preemption/fence-dependency queues. */
+    if (AgxwUsesG17Backend(context->Adapter)) {
+        AgxwG17RenderService(context->Adapter);
+        (void)AgxwSubmitFenceDependencyPump(context->Adapter);
+        (void)AgxwSubmitPreemptHeldPump(context->Adapter);
+        return;
+    }
     (void)AgxwSubmitPreemptHeldPump(context->Adapter);
     (void)AgxwSubmitFenceDependencyPump(context->Adapter);
-    /* G17 render: one bounded job-service step per VM in flight, then the
-     * retired fences in order (AppleAgxWddmG17Render.c). */
-    if (AgxwUsesG17Backend(context->Adapter))
-        AgxwG17RenderService(context->Adapter);
     if (AgxwCompletionPollWorkOutstanding(context->Adapter) &&
         InterlockedCompareExchange(
             &context->Adapter->CompletionPoisoned, 0, 0) == 0) {

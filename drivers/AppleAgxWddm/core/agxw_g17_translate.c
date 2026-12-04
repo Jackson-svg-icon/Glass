@@ -199,8 +199,14 @@ int agxw_g17_parse_render_command(const uint8_t *payload, size_t bytes,
  * none. */
 int agxw_g17_single_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier)
 {
-    if ((vdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && vdm_barrier > 0u) ||
-        (cdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && cdm_barrier > 0u))
+    return agxw_g17_command_barriers(vdm_barrier, cdm_barrier, 0u, 0u);
+}
+
+int agxw_g17_command_barriers(uint16_t vdm_barrier, uint16_t cdm_barrier,
+                              uint32_t vdm_count, uint32_t cdm_count)
+{
+    if ((vdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && vdm_barrier > vdm_count) ||
+        (cdm_barrier != AGXW_G17_UAPI_BARRIER_NONE && cdm_barrier > cdm_count))
         return AGXW_G17_TRANSLATE_BARRIER_FUTURE;
     return 0;
 }
