@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[3]
 COMPONENTS = {
     "AppleCentauriWifi": ["AppleCentauriWifi.c", "CentauriWifiRadio.c", "CentauriWifiScanTlv.cpp",
                           "CentauriWifiWdi.cpp", "CentauriWifiCx.cpp"],
-    "AppleCentauriBluetooth": ["AppleCentauriBluetooth.c"],
+    "AppleCentauriBluetooth": ["AppleCentauriBluetooth.c", "CentauriBluetoothHci.c"],
     "AppleCentauriBus": ["AppleCentauriBus.c"],
 }
 

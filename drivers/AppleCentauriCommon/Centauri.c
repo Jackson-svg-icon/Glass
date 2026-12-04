@@ -161,7 +161,7 @@ NTSTATUS CenPrepare(CEN_DEVICE *C, WDFDEVICE Device, WDFCMRESLIST Resources, ULO
         C->Step = 15;
         start = platform.BarStart; length = platform.BarLength;
         if (platform.Header.InterfaceDereference) platform.Header.InterfaceDereference(platform.Header.Context);
-        if (platform.Header.Size < sizeof(platform) || !length) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (platform.Header.Size < RTL_SIZEOF_THROUGH_FIELD(CEN_PLATFORM_INTERFACE, BarLength) || !length) return STATUS_DEVICE_CONFIGURATION_ERROR;
         return CenPrepareWindow(C, Device, start, length, Function);
     }
     return CenPrepareWindow(C, Device, memory->u.Memory.Start, memory->u.Memory.Length, Function);

@@ -2,6 +2,8 @@
 #include "../AppleCentauriCommon/Centauri.h"
 #include <bthxddi.h>
 #include <bcrypt.h>
+#include "CentauriBluetoothHci.h"
+#include "CentauriBluetoothIoctl.h"
 
 typedef struct _BT_RING {
     USHORT Id, Slots, Footer, Head, Post;
@@ -11,6 +13,8 @@ typedef struct _BT_RING {
 typedef struct _BT_DEVICE {
     CEN_DEVICE Bus;
     WDFTIMER Timer;
+    WDFWORKITEM ServiceWork;
+    CEN_BT_DIAGNOSTIC Diagnostic;
     WDFQUEUE Reads[2];
     WDFQUEUE IoQueue;
     CEN_FIFO Rx[2], Tx[3];
@@ -31,7 +35,9 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE BtRelease;
 EVT_WDF_DEVICE_D0_ENTRY BtEnter;
 EVT_WDF_DEVICE_D0_EXIT BtExit;
 EVT_WDF_TIMER BtTimer;
+EVT_WDF_WORKITEM BtWorkItem;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BtIoctl;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BtDiagnosticIoctl;
 
 static VOID BtPost(BT_DEVICE *B, BT_RING *R, USHORT Value) {
     CenPublish(&B->Bus, 3, R->Id, Value);
@@ -80,6 +86,21 @@ static NTSTATUS BtOpenRings(BT_DEVICE *B) {
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN BtScanOpcode(USHORT Opcode) {
+    return Opcode == 0x0401 || Opcode == 0x0402 || Opcode == 0x200b ||
+        Opcode == 0x200c || Opcode == 0x2041 || Opcode == 0x2042;
+}
+static VOID BtNoteCommand(BT_DEVICE *B, USHORT Opcode) {
+    B->Diagnostic.CommandsSent++;
+    switch (Opcode) {
+    case 0x0401: B->Diagnostic.InquiryCommands++; break;
+    case 0x200b: B->Diagnostic.LeLegacyParamCommands++; break;
+    case 0x200c: B->Diagnostic.LeLegacyEnableCommands++; break;
+    case 0x2041: B->Diagnostic.LeExtParamCommands++; break;
+    case 0x2042: B->Diagnostic.LeExtEnableCommands++; break;
+    default: break;
+    }
+}
 static NTSTATUS BtSend(BT_DEVICE *B, ULONG RingIndex, const UCHAR *Packet, ULONG Length) {
     BT_RING *r = &B->Rings[RingIndex];
     USHORT tail = CenIndex(&B->Bus, 1, r->Id);
@@ -96,7 +117,16 @@ static NTSTATUS BtSend(BT_DEVICE *B, ULONG RingIndex, const UCHAR *Packet, ULONG
         d[19 + 9] = 0; d[19 + 12] = 0; Length = 18;
         B->HrbPending = TRUE;
     }
+    /* N1 firmware does not flush its LE duplicate filter across scans (see
+     * Linux btcentauri.c). Clear Filter_Duplicates on LE scan enable so
+     * repeated Windows discoveries still report previously seen devices. */
+    if (RingIndex == 0 && Length >= 5 &&
+        (CenGet16(Packet) == 0x200c || CenGet16(Packet) == 0x2042) &&
+        Packet[3] && Packet[4]) {
+        d[16 + 4] = 0;
+    }
     CenPut32(d, 1u | (Length << 8)); CenPut16(d + 12, (USHORT)(r->Head + 1));
+    if (RingIndex == 0) BtNoteCommand(B, CenGet16(Packet));
     r->Head = next; BtPost(B, r, next); return STATUS_SUCCESS;
 }
 
@@ -116,6 +146,48 @@ static VOID BtNormalizeEvent(BT_DEVICE *B, UCHAR *P, ULONG Length) {
         B->LinkType[CenGet16(P + 3) & 0xfff] = 0;
     }
 }
+/* One copy into an available host FIFO slot, then normalize before publication.
+ * Never edit the device-visible RX descriptor in-place.
+ * Bus.Lock serializes link/diagnostic state, Q.Lock publishes the FIFO entry. */
+static BOOLEAN BtEnqueueEvent(BT_DEVICE *B, const UCHAR *Packet, ULONG Length) {
+    CEN_FIFO *q = &B->Rx[0];
+    KIRQL irql;
+    ULONG next;
+    CEN_PACKET *slot;
+    CEN_BT_REPORT_COUNTS reports;
+    USHORT opcode = 0;
+    UCHAR completion = 0;
+    if (!Length || Length > CEN_MAX_PACKET) return FALSE;
+    KeAcquireSpinLock(&q->Lock, &irql);
+    next = (q->Write + 1) % CEN_FIFO_COUNT;
+    if (next == q->Read) {
+        B->Diagnostic.FifoBackpressure++;
+        KeReleaseSpinLock(&q->Lock, irql);
+        return FALSE;
+    }
+    slot = &q->Packets[q->Write];
+    slot->Length = Length;
+    RtlCopyMemory(slot->Bytes, Packet, Length);
+    BtNormalizeEvent(B, slot->Bytes, Length);
+    reports = CenBtNormalizeScanReports(slot->Bytes, Length);
+    B->Diagnostic.ExtendedReports += reports.Reports;
+    B->Diagnostic.PhyFixedReports += reports.PhyFixed;
+    B->Diagnostic.ScanResponseFixedReports += reports.ScanResponseFixed;
+    B->Diagnostic.TruncatedReportEvents += reports.Truncated;
+    if (Length >= 6 && slot->Bytes[0] == 0x0e) {
+        opcode = CenGet16(slot->Bytes + 3); completion = slot->Bytes[5];
+    } else if (Length == 6 && slot->Bytes[0] == 0x0f) {
+        opcode = CenGet16(slot->Bytes + 4); completion = slot->Bytes[2];
+    }
+    if (BtScanOpcode(opcode)) {
+        B->Diagnostic.ScanReplies++; B->Diagnostic.LastScanOpcode = opcode;
+        B->Diagnostic.LastScanStatus = completion;
+    }
+    B->Diagnostic.EventsQueued++;
+    q->Write = next;
+    KeReleaseSpinLock(&q->Lock, irql);
+    return TRUE;
+}
 static NTSTATUS BtReceive(BT_DEVICE *B) {
     ULONG i;
     if (!CenHealthy(&B->Bus)) return B->Bus.LastError;
@@ -132,7 +204,7 @@ static NTSTATUS BtReceive(BT_DEVICE *B) {
             if (i == 3) {
                 if (wire < 2 || wire != 2u + packet[1])
                     return CenFault(&B->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
-                length = wire; BtNormalizeEvent(B, packet, length);
+                length = wire;
             } else if (i == 4 || i == 5) {
                 if (wire < 4) return CenFault(&B->Bus, STATUS_DEVICE_PROTOCOL_ERROR);
                 length = 4u + CenGet16(packet + 2);
@@ -145,7 +217,8 @@ static NTSTATUS BtReceive(BT_DEVICE *B) {
                 }
             } else length = wire;
             /* Never silently lose HCI credits/events on a full software FIFO. */
-            if (i <= 5 && !CenFifoPush(&B->Rx[i == 3 ? 0 : 1], packet, length)) break;
+            if (i == 3 && !BtEnqueueEvent(B, packet, length)) break;
+            if ((i == 4 || i == 5) && !CenFifoPush(&B->Rx[1], packet, length)) break;
             r->Head = (USHORT)((r->Head + 1) % r->Slots);
             BtFill(B, r, r->Post); r->Post = (USHORT)((r->Post + 1) % r->Slots);
             BtPost(B, r, r->Post);
@@ -211,27 +284,40 @@ static NTSTATUS BtInitializeController(BT_DEVICE *B) {
     return BtCommand(B, 0xfda0, awake, sizeof(awake), NULL, NULL);
 }
 
+/* Complete BthMini reads after releasing Bus.Lock: completion can
+ * synchronously reenter the upper Bluetooth stack and submit more requests. */
 static VOID BtServiceReads(BT_DEVICE *B, ULONG Type) {
-    WDFREQUEST request;
-    while (CenFifoPeek(&B->Rx[Type], &B->Scratch) &&
-           NT_SUCCESS(WdfIoQueueRetrieveNextRequest(B->Reads[Type], &request))) {
+    for (;;) {
+        WDFREQUEST request;
         PBTHX_HCI_READ_WRITE_CONTEXT out;
-        SIZE_T capacity, required = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + B->Scratch.Length;
-        NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, required, (PVOID *)&out, &capacity);
-        if (!NT_SUCCESS(status)) { WdfRequestCompleteWithInformation(request, status, required); continue; }
-        RtlZeroMemory(out, required);
-        out->Type = (UCHAR)(Type ? HciPacketAclData : HciPacketEvent);
-        out->DataLen = B->Scratch.Length;
-        RtlCopyMemory(out->Data, B->Scratch.Bytes, B->Scratch.Length);
-        CenFifoPop(&B->Rx[Type]);
-        WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, required);
+        SIZE_T capacity, required;
+        NTSTATUS status;
+        WdfWaitLockAcquire(B->Bus.Lock, NULL);
+        if (InterlockedCompareExchange(&B->Stopping, 0, 0) || !B->Ready ||
+            !CenFifoPeek(&B->Rx[Type], &B->Scratch) ||
+            !NT_SUCCESS(WdfIoQueueRetrieveNextRequest(B->Reads[Type], &request))) {
+            RtlSecureZeroMemory(&B->Scratch, sizeof(B->Scratch));
+            WdfWaitLockRelease(B->Bus.Lock);
+            return;
+        }
+        required = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + B->Scratch.Length;
+        status = WdfRequestRetrieveOutputBuffer(request, required, (PVOID *)&out, &capacity);
+        if (NT_SUCCESS(status)) {
+            RtlZeroMemory(out, required);
+            out->Type = (UCHAR)(Type ? HciPacketAclData : HciPacketEvent);
+            out->DataLen = B->Scratch.Length;
+            RtlCopyMemory(out->Data, B->Scratch.Bytes, B->Scratch.Length);
+            CenFifoPop(&B->Rx[Type]);
+            if (!Type) B->Diagnostic.EventsDelivered++;
+        }
+        RtlSecureZeroMemory(&B->Scratch, sizeof(B->Scratch));
+        WdfWaitLockRelease(B->Bus.Lock);
+        WdfRequestCompleteWithInformation(request, status, required);
     }
-    RtlSecureZeroMemory(&B->Scratch, sizeof(B->Scratch));
 }
-VOID BtTimer(WDFTIMER Timer) {
-    BT_DEVICE *b = BtGet(WdfTimerGetParentObject(Timer));
+static BOOLEAN BtPump(BT_DEVICE *b) {
     ULONG i;
-    if (InterlockedCompareExchange(&b->Stopping, 0, 0)) return;
+    if (InterlockedCompareExchange(&b->Stopping, 0, 0)) return FALSE;
     WdfWaitLockAcquire(b->Bus.Lock, NULL);
     if (b->Ready && NT_SUCCESS(BtReceive(b))) {
         for (i = 0; i < 3; ++i) {
@@ -242,16 +328,24 @@ VOID BtTimer(WDFTIMER Timer) {
                 CenFifoPop(&b->Tx[i]);
             }
         }
-        BtServiceReads(b, 0); BtServiceReads(b, 1);
     }
     if (b->Bus.Faulted) b->Ready = FALSE;
     WdfWaitLockRelease(b->Bus.Lock);
     if (!b->Ready) {
         WdfIoQueuePurge(b->Reads[0], NULL, NULL); WdfIoQueuePurge(b->Reads[1], NULL, NULL);
-        return;
+        return FALSE;
     }
-    if (!InterlockedCompareExchange(&b->Stopping, 0, 0))
-        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(5));
+    BtServiceReads(b, 0); BtServiceReads(b, 1);
+    return TRUE;
+}
+VOID BtWorkItem(WDFWORKITEM WorkItem) {
+    BT_DEVICE *b = BtGet(WdfWorkItemGetParentObject(WorkItem));
+    (VOID)BtPump(b);
+}
+VOID BtTimer(WDFTIMER Timer) {
+    BT_DEVICE *b = BtGet(WdfTimerGetParentObject(Timer));
+    if (BtPump(b) && !InterlockedCompareExchange(&b->Stopping, 0, 0))
+        WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(2));
 }
 
 VOID BtIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
@@ -284,8 +378,12 @@ VOID BtIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
     case IOCTL_BTHX_QUERY_CAPABILITIES: {
         PBTHX_CAPABILITIES caps = output;
         if (outputSize < sizeof(*caps)) { status = STATUS_BUFFER_TOO_SMALL; break; }
-        RtlZeroMemory(caps, sizeof(*caps)); caps->MaxAclTransferInSize = 2592;
-        /* No SCO, idle or wake claim. Do not fabricate channels to pass BthMini. */
+        RtlZeroMemory(caps, sizeof(*caps));
+        /* BthMini contract: 4-byte ACL header + 1021 payload, and HCI bypass
+         * with 1 SCO channel required by BthMini (otherwise 0xC0000182). */
+        caps->MaxAclTransferInSize = 1025;
+        caps->ScoSupport = ScoSupportHCIBypass;
+        caps->MaxScoChannels = 1;
         information = sizeof(*caps); status = STATUS_SUCCESS; break;
     }
     case IOCTL_BTHX_WRITE_HCI: {
@@ -331,7 +429,10 @@ VOID BtIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
                 status = STATUS_DEVICE_BUSY;
         }
         WdfWaitLockRelease(b->Bus.Lock);
-        if (NT_SUCCESS(status)) { *(PULONG)output = length; information = sizeof(ULONG); }
+        if (NT_SUCCESS(status)) {
+            *(PULONG)output = length; information = sizeof(ULONG);
+            if (b->ServiceWork) WdfWorkItemEnqueue(b->ServiceWork);
+        }
         break;
     }
     case IOCTL_BTHX_READ_HCI: {
@@ -344,10 +445,12 @@ VOID BtIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputLength,
         if (!b->Ready || !b->Negotiated || b->Stopping) status = STATUS_DEVICE_NOT_READY;
         else {
             status = WdfRequestForwardToIoQueue(Request, b->Reads[type]);
-            if (NT_SUCCESS(status)) BtServiceReads(b, type);
         }
         WdfWaitLockRelease(b->Bus.Lock);
-        if (NT_SUCCESS(status)) return; /* Queue now owns cancellation. */
+        if (NT_SUCCESS(status)) {
+            if (b->ServiceWork) WdfWorkItemEnqueue(b->ServiceWork);
+            return; /* Queue now owns cancellation. */
+        }
         break;
     }
     default: status = STATUS_INVALID_DEVICE_REQUEST; break;
@@ -412,12 +515,14 @@ NTSTATUS BtEnter(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
     if (!NT_SUCCESS(status)) return status;
     status = BtCreateChild(b); if (!NT_SUCCESS(status)) return status;
     InterlockedExchange(&b->Stopping, 0);
-    WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(5)); return STATUS_SUCCESS;
+    WdfTimerStart(b->Timer, WDF_REL_TIMEOUT_IN_MS(2)); return STATUS_SUCCESS;
 }
 NTSTATUS BtExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     BT_DEVICE *b = BtGet(Device); ULONG i; NTSTATUS status;
     UNREFERENCED_PARAMETER(Target);
-    InterlockedExchange(&b->Stopping, 1); WdfTimerStop(b->Timer, TRUE);
+    InterlockedExchange(&b->Stopping, 1);
+    WdfTimerStop(b->Timer, TRUE);
+    if (b->ServiceWork) WdfWorkItemFlush(b->ServiceWork);
     if (b->IoQueue) WdfIoQueueStopSynchronously(b->IoQueue);
     WdfWaitLockAcquire(b->Bus.Lock, NULL); b->Ready = FALSE; b->Negotiated = FALSE;
     status = CenStop(&b->Bus); WdfWaitLockRelease(b->Bus.Lock);
@@ -429,17 +534,46 @@ NTSTATUS BtRelease(WDFDEVICE Device, WDFCMRESLIST Resources) {
     BT_DEVICE *b = BtGet(Device);
     ULONG i;
     UNREFERENCED_PARAMETER(Resources);
-    InterlockedExchange(&b->Stopping, 1); WdfTimerStop(b->Timer, TRUE);
+    InterlockedExchange(&b->Stopping, 1);
+    WdfTimerStop(b->Timer, TRUE);
+    if (b->ServiceWork) WdfWorkItemFlush(b->ServiceWork);
     if (b->IoQueue) WdfIoQueuePurgeSynchronously(b->IoQueue);
     for (i = 0; i < 2; ++i)
         if (b->Reads[i]) WdfIoQueuePurgeSynchronously(b->Reads[i]);
     return CenRelease(&b->Bus);
 }
+VOID BtDiagnosticIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t Out, size_t In, ULONG Code) {
+    BT_DEVICE *b = BtGet(WdfIoQueueGetDevice(Queue));
+    CEN_BT_DIAGNOSTIC *out;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    UNREFERENCED_PARAMETER(Out); UNREFERENCED_PARAMETER(In);
+    if (Code == IOCTL_CEN_BT_DIAGNOSTIC) {
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (NT_SUCCESS(status)) {
+            if (!b->Bus.Lock) status = STATUS_DEVICE_NOT_READY;
+            else {
+                WdfWaitLockAcquire(b->Bus.Lock, NULL);
+                *out = b->Diagnostic;
+                out->Size = sizeof(*out); out->Version = 1; out->Ready = b->Ready;
+                out->Faulted = b->Bus.Faulted; out->LastStatus = (ULONG)b->Bus.LastError;
+                WdfWaitLockRelease(b->Bus.Lock);
+            }
+        }
+    }
+    WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? sizeof(*out) : 0);
+}
 NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     WDFDEVICE device; WDF_OBJECT_ATTRIBUTES attributes;
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks; WDF_TIMER_CONFIG timer;
+    WDF_WORKITEM_CONFIG work; WDF_IO_QUEUE_CONFIG diagnosticQueue;
     BT_DEVICE *b; ULONG i; NTSTATUS status;
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\AppleCentauriBluetooth");
+    DECLARE_CONST_UNICODE_STRING(link, L"\\DosDevices\\AppleCentauriBluetooth");
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     UNREFERENCED_PARAMETER(Driver);
+    status = WdfDeviceInitAssignName(Init, &name); if (!NT_SUCCESS(status)) return status;
+    status = WdfDeviceInitAssignSDDLString(Init, &sddl); if (!NT_SUCCESS(status)) return status;
+    WdfDeviceInitSetCharacteristics(Init, FILE_DEVICE_SECURE_OPEN, TRUE);
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = BtPrepare; callbacks.EvtDeviceReleaseHardware = BtRelease;
     callbacks.EvtDeviceD0Entry = BtEnter; callbacks.EvtDeviceD0Exit = BtExit;
@@ -455,7 +589,17 @@ NTSTATUS BtAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init) {
     WDF_TIMER_CONFIG_INIT(&timer, BtTimer); timer.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes); attributes.ParentObject = device;
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
-    return WdfTimerCreate(&timer, &attributes, &b->Timer);
+    status = WdfTimerCreate(&timer, &attributes, &b->Timer);
+    if (!NT_SUCCESS(status)) return status;
+    WDF_WORKITEM_CONFIG_INIT(&work, BtWorkItem); work.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes); attributes.ParentObject = device;
+    status = WdfWorkItemCreate(&work, &attributes, &b->ServiceWork);
+    if (!NT_SUCCESS(status)) return status;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&diagnosticQueue, WdfIoQueueDispatchSequential);
+    diagnosticQueue.PowerManaged = WdfTrue; diagnosticQueue.EvtIoDeviceControl = BtDiagnosticIoctl;
+    status = WdfIoQueueCreate(device, &diagnosticQueue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) return status;
+    return WdfDeviceCreateSymbolicLink(device, &link);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING Registry) {
     WDF_DRIVER_CONFIG config; WDF_DRIVER_CONFIG_INIT(&config, BtAdd);

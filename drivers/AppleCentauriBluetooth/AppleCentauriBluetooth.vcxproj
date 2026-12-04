@@ -33,7 +33,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="AppleCentauriBluetooth.c" />
+    <ClCompile Include="CentauriBluetoothHci.c" />
     <ClCompile Include="..\AppleCentauriCommon\Centauri.c" />
+    <ClInclude Include="CentauriBluetoothHci.h" />
+    <ClInclude Include="CentauriBluetoothIoctl.h" />
     <ClInclude Include="..\AppleCentauriCommon\Centauri.h" />
     
     <Inf Include="AppleCentauriBluetooth.inx"><Architecture>$(InfArch)</Architecture><SpecifyArchitecture>true</SpecifyArchitecture></Inf>
