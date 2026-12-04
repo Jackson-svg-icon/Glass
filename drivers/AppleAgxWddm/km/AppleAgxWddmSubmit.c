@@ -974,6 +974,16 @@ static NTSTATUS AgxwSubmitG17Locked(
     source.context = &read_context;
     source.ttbat_physical = ttbat;
     source.vm_id = g17_context;
+    /* Sync any shadowed 16 KiB UMA slab covering the DMA command buffer before
+     * reading AGXW_DMA_HEADER / command payloads from physical memory. O(1)
+     * no-op whenever no dynamic UMA shadow slabs are live. */
+    if (AgxwG17RenderHasLiveShadowSlabs(Adapter)) {
+        status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+            Adapter, vm_id, (uint64_t)Submit->DmaBufferVirtualAddress,
+            (uint64_t)Submit->DmaBufferSize);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     result = agxw_dma_fetch_command_profile(
         AgxwHardwareProfile(Adapter), &source,
         (uint64_t)Submit->DmaBufferVirtualAddress, Submit->DmaBufferSize,

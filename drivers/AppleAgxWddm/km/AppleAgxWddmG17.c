@@ -1772,6 +1772,11 @@ static VOID AgxwG17PersistJob(PAGXW_ADAPTER Adapter, const struct agxw_g17_platf
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fGeom, sizeof(fGeom));
         RtlInitUnicodeString(&name, L"AgxwG17FaultSlotMeta");
         (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &fSlot, sizeof(fSlot));
+        if (*(const uint32_t *)P->job->word_scan_buf == 0x4644564du)
+        {
+            RtlInitUnicodeString(&name, L"AgxwG17FaultVdm");
+            (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)P->job->word_scan_buf, 2048u);
+        }
     }
     if (P->job != NULL && P->job->generation_count != 0u)
     {

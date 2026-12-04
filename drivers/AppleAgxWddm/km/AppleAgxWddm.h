@@ -5373,6 +5373,7 @@ VOID AgxwG17RenderShadowReleasedEx(PAGXW_ADAPTER Adapter,
                                    BOOLEAN Immediate);
 VOID AgxwG17RenderDrainRetiredUmaSlabsLocked(PAGXW_ADAPTER Adapter,
                                              BOOLEAN FlushTlbFirst);
+BOOLEAN AgxwG17RenderHasLiveShadowSlabs(PAGXW_ADAPTER Adapter);
 /* Security fix 1 (FAILURE-MODEL.md F1). Paging path, DeviceLock held:
  * re-assert driver mappings after VidMm changed a non-leaf table of Process,
  * and journal VidMm leaf writes that were kept out of the driver range. */
@@ -5677,6 +5678,11 @@ NTSTATUS AgxwEndAllocationShadowCopyEpochLocked(
 NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint32_t VmId,
+    _In_ uint64_t GpuVa,
+    _In_ uint64_t Length);
 /* Diagnostic-only comparison of the exact VidMm source bytes and the native
  * fallback backing bytes for one live fragmented leaf. DeviceLock is held. */
 NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(

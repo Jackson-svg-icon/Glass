@@ -3601,6 +3601,12 @@ VOID AgxwG17RenderShadowReleased(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&st->JournalDirty, 1);
 }
 
+BOOLEAN AgxwG17RenderHasLiveShadowSlabs(PAGXW_ADAPTER Adapter)
+{
+    AGXW_G17R_STATE *st = AgxwG17rState(Adapter);
+    return st != NULL && InterlockedCompareExchange(&st->UmaSlabsLive, 0, 0) > 0;
+}
+
 /* ---- Submit (SubmitCommandVirtual, DeviceLock held, PASSIVE) ------------------------- */
 
 _Use_decl_annotations_
@@ -3968,6 +3974,55 @@ static VOID AgxwG17rDropOutstanding(AGXW_G17R_STATE *St)
     }
 }
 
+static VOID AgxwG17rCaptureFaultVdmLocked(struct agxw_g17_job *Job)
+{
+    uint64_t enc;
+    uint32_t done = 0u;
+    uint64_t pte0 = 0u;
+    uint32_t hdr[6];
+
+    if (Job == NULL || !Job->faulted || Job->vm == NULL || Job->ops.read_physical == NULL ||
+        Job->parameters.encoder == 0u || KeGetCurrentIrql() > APC_LEVEL)
+        return;
+    enc = Job->parameters.encoder;
+    RtlZeroMemory(Job->word_scan_buf, 2048u);
+    while (done < 2024u)
+    {
+        uint64_t at = enc + done;
+        uint64_t page = at & ~((uint64_t)AGXW_G17R_PAGE - 1u);
+        uint32_t pageOff = (uint32_t)(at - page);
+        uint32_t chunk = (uint32_t)AGXW_G17R_PAGE - pageOff;
+        uint64_t pa = 0u, pte = 0u;
+
+        if (chunk > 2024u - done)
+            chunk = 2024u - done;
+        if (agxw_kernel_uat_translate(Job->vm, page, &pa, &pte) != 0)
+        {
+            if (done == 0u)
+                pte0 = UINT64_C(0xdead0001);
+            break;
+        }
+        if (done == 0u)
+            pte0 = pte;
+        if (Job->ops.read_physical(Job->ops.context,
+                                   (pa & ~((uint64_t)AGXW_G17R_PAGE - 1u)) + pageOff,
+                                   Job->word_scan_buf + 24u + done, chunk) != 0)
+        {
+            if (done == 0u)
+                pte0 = UINT64_C(0xdead0002);
+            break;
+        }
+        done += chunk;
+    }
+    hdr[0] = 0x4644564du; /* 'VDMF' */
+    hdr[1] = done;
+    hdr[2] = (uint32_t)(enc & 0xffffffffu);
+    hdr[3] = (uint32_t)(enc >> 32);
+    hdr[4] = (uint32_t)(pte0 & 0xffffffffu);
+    hdr[5] = (uint32_t)(pte0 >> 32);
+    RtlCopyMemory(Job->word_scan_buf, hdr, sizeof(hdr));
+}
+
 /* Boot 2: Lost is set only once the GPU is off (AgxwG17rHaltLocked), so a
  * reset that reads it never reports success over a running GPU. */
 static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Result)
@@ -3980,6 +4035,7 @@ static VOID AgxwG17rLose(AGXW_G17R_STATE *St, struct agxw_g17_job *Job, LONG Res
             (VOID)InterlockedCompareExchange(&St->FaultPid,
                                              (LONG)(ULONG_PTR)proc->OwnerProcessId, 0);
     }
+    AgxwG17rCaptureFaultVdmLocked(Job);
     AgxwG17rHaltLocked(St, Result, AGXW_G17R_HALT_LOSE);
     (VOID)InterlockedExchange(&St->Lost, 1);
     (VOID)InterlockedExchange(&St->JournalDirty, 1);
@@ -5128,6 +5184,60 @@ NTSTATUS AgxwG17RenderSubmitLocked(PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context,
             if (!NT_SUCCESS(status))
                 return status;
             first = TRUE;
+        }
+    }
+
+    /* When dynamic 16 KiB UMA shadow slabs are live, ensure control streams
+     * (CDM/VDM, scissor, depth-bias) are copied in from VidMm 4 KiB source
+     * pages before command validation (which reads CDM stream words) and GPU
+     * execution. O(1) no-op whenever no UMA shadow slabs exist. */
+    if (AgxwG17RenderHasLiveShadowSlabs(Adapter))
+    {
+        for (uint32_t i = 0u; i < cmdCount; i++)
+        {
+            const AGXW_G17R_PARSED_CMD *pc = &st->ParsedCmds[i];
+            if (pc->Compute && pc->Header.size >= sizeof(struct ntasi_kmd_uapi_cmd_compute))
+            {
+                struct ntasi_kmd_uapi_cmd_compute cc;
+                RtlCopyMemory(&cc, pc->Payload, sizeof(cc));
+                if (cc.cdm_ctrl_stream_base != 0u &&
+                    cc.cdm_ctrl_stream_end > cc.cdm_ctrl_stream_base)
+                {
+                    uint64_t len = cc.cdm_ctrl_stream_end - cc.cdm_ctrl_stream_base;
+                    if (len > UINT64_C(0x100000))
+                        len = UINT64_C(0x100000);
+                    status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                        Adapter, VmId, cc.cdm_ctrl_stream_base, len);
+                    if (!NT_SUCCESS(status))
+                        return status;
+                }
+            }
+            else if (!pc->Compute && pc->Header.size >= sizeof(struct ntasi_kmd_uapi_cmd_render))
+            {
+                struct ntasi_kmd_uapi_cmd_render rc;
+                RtlCopyMemory(&rc, pc->Payload, sizeof(rc));
+                if (rc.vdm_ctrl_stream_base != 0u)
+                {
+                    status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                        Adapter, VmId, rc.vdm_ctrl_stream_base, UINT64_C(0x20000));
+                    if (!NT_SUCCESS(status))
+                        return status;
+                }
+                if (rc.isp_scissor_base != 0u)
+                {
+                    status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                        Adapter, VmId, rc.isp_scissor_base, AGXW_G17R_PAGE);
+                    if (!NT_SUCCESS(status))
+                        return status;
+                }
+                if (rc.isp_dbias_base != 0u)
+                {
+                    status = AgxwSyncNonPrimaryShadowRangeForGpuLocked(
+                        Adapter, VmId, rc.isp_dbias_base, AGXW_G17R_PAGE);
+                    if (!NT_SUCCESS(status))
+                        return status;
+                }
+            }
         }
     }
 
