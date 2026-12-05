@@ -1,33 +1,79 @@
 /* SPDX-License-Identifier: MIT */
-
 #pragma once
 
 #include <ntddk.h>
 #include <wdf.h>
+#include <stdint.h>
 
 #include "AppleTypeCCore.h"
+#include "AppleTypeCIoctl.h"
 
 #define APPLE_TYPEC_TAG 'CTpA'
 
+typedef struct _APPLE_TYPEC_PORT_STATE {
+    BOOLEAN         Present;
+    uint32_t        PortIndex;
+    uint8_t         HpmUsid;
+    BOOLEAN         HpmAwake;
+
+    volatile uint8_t *Core;       /* 0x403000000 + p*0x8000000 (0x58000) */
+    ULONG             CoreLen;
+    volatile uint8_t *Axi2af;     /* 0x400000000 + p*0x8000000 (0x8000) */
+    ULONG             Axi2afLen;
+    volatile uint8_t *Lioa;       /* 0x400020000 + p*0x8000000 (0x4000) */
+    ULONG             LioaLen;
+    volatile uint8_t *Usb2Phy;    /* 0x402A90000 + p*0x8000000 (0x4000) */
+    ULONG             Usb2PhyLen;
+    volatile uint8_t *Usb2Evt;    /* 0x402800000 + p*0x8000000 (0x4000) */
+    ULONG             Usb2EvtLen;
+    volatile uint8_t *Pipe;       /* 0x402A84000 + p*0x8000000 (0x4000) */
+    ULONG             PipeLen;
+    volatile uint8_t *DrdCfg;     /* 0x402200000 + p*0x8000000 (0x4000) */
+    ULONG             DrdCfgLen;
+
+    uint32_t        OverrideMode; /* APPLE_TYPEC_MODE_AUTO..USB4 */
+    BOOLEAN         ForceFlip;
+    BOOLEAN         ForcedFlipped;
+
+    uint32_t        ActivePhyMode;
+    BOOLEAN         ActiveFlipped;
+    uint32_t        PipeState;
+    uint32_t        LastAceStatus;
+    uint32_t        LastAceDataStatus;
+    uint32_t        ReconfigCount;
+    uint32_t        LastError;
+
+    APPLE_TYPEC_PORT_STATUS Snapshot;
+} APPLE_TYPEC_PORT_STATE, *PAPPLE_TYPEC_PORT_STATE;
+
 typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
-    WDFDEVICE Device;
-    WDFINTERRUPT Interrupt;
+    WDFDEVICE       Device;
+    WDFINTERRUPT    Interrupt;
+    WDFWAITLOCK     Lock;
+    WDFTIMER        PollTimer;
+    WDFWORKITEM     PollWorkItem;
+    BOOLEAN         Stopping;
 
-    /*
-     * TPS6598x is register-addressed over I2C (most machines) or SPMI (some)
-     * -- see AppleTypeCCore.h's file comment. This skeleton only detects
-     * which serial-bus connection resource ACPI's \_CRS assigned; it does
-     * not open an SPB I2C target or drive the SPMI register-select
-     * indirection (apple-spmi-core, a separate driver directory, owns that
-     * transport codec). No connection ID is ever invented -- these fields
-     * are populated only from the resource list the PnP manager provides.
-     */
-    BOOLEAN I2cConnectionFound;
-    ULONG I2cConnectionIdLowPart;
-    LONG I2cConnectionIdHighPart;
-    ULONG InterruptResourceCount;
+    /* Shared MMIO windows from ACPI\AURA8158 */
+    volatile uint8_t *SpmiBase;      /* 0x388908000 (0x4000) */
+    ULONG             SpmiLen;
+    volatile uint8_t *PmgrNubBase;   /* 0x388280070 (0x80) */
+    ULONG             PmgrNubLen;
+    volatile uint8_t *PmgrAtcBase;   /* 0x3807002C8 (0x10) */
+    ULONG             PmgrAtcLen;
+    uint8_t          *HandoffBase;   /* 0x10000 reserved memory ('AUCT') */
+    ULONG             HandoffLen;
 
-    ULONG InterruptCount;
+    BOOLEAN         HandoffValid;
+    uint32_t        ChipId;
+    uint32_t        BoardId;
+    uint32_t        GuestPortMask;
+    uint32_t        HandoffSections;
+
+    APPLE_TYPEC_PORT_STATE Ports[APPLE_TYPEC_MAX_PORTS];
+
+    volatile LONG   InterruptCount;
+    uint32_t        PollTicks;
 } APPLE_TYPEC_DEVICE_CONTEXT, *PAPPLE_TYPEC_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_TYPEC_DEVICE_CONTEXT,
@@ -41,3 +87,6 @@ EVT_WDF_DEVICE_D0_ENTRY AppleTypeCEvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AppleTypeCEvtDeviceD0Exit;
 EVT_WDF_INTERRUPT_ISR AppleTypeCEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleTypeCEvtInterruptDpc;
+EVT_WDF_TIMER AppleTypeCEvtPollTimer;
+EVT_WDF_WORKITEM AppleTypeCEvtPollWorkItem;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleTypeCEvtIoDeviceControl;

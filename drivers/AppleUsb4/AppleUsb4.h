@@ -1,0 +1,184 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <ntddk.h>
+#include <wdf.h>
+#include <stdint.h>
+
+#include "../AppleTypeC/AppleTypeCIoctl.h"
+#include "AppleUsb4Ioctl.h"
+#include "AppleUsb4RouterCore.h"
+#include "AppleUsb4TunnelCore.h"
+
+#define APPLE_USB4_TAG '4BsU'
+
+/* T8142 DART page size & NHI control ring sizes */
+#define USB4_DART_PAGE_SIZE      0x4000u  /* 16 KiB */
+#define USB4_DMA_IOVA_BASE       0x10000004000ULL /* Inside dart-acio vm-base 0x100_0000_0000 */
+#define USB4_TX_RING_ENTRIES     16u
+#define USB4_RX_RING_ENTRIES     17u
+#define USB4_FRAME_STRIDE        256u
+#define USB4_DMA_POOL_PAGES      4u       /* 64 KiB DMA pool for rings + TX/RX frame buffers */
+
+#pragma pack(push, 1)
+typedef struct _USB4_NHI_DESC {
+    uint64_t Address;
+    uint32_t Metadata;
+    uint32_t Reserved;
+} USB4_NHI_DESC;
+#pragma pack(pop)
+
+typedef struct _APPLE_USB4_DART_TABLES {
+    /* Single contiguous backing allocation aligned up to 16 KiB (0x4000) for Apple DART */
+    void            *RawAlloc;
+    uint64_t        *L1Virt;
+    PHYSICAL_ADDRESS L1Phys;
+    uint64_t        *L2Virt;
+    PHYSICAL_ADDRESS L2Phys;
+    uint64_t        *L3Virt;
+    PHYSICAL_ADDRESS L3Phys;
+    uint8_t         *DmaPoolVirt;
+    PHYSICAL_ADDRESS DmaPoolPhys;
+    BOOLEAN          Allocated;
+    BOOLEAN          FourLevel;
+} APPLE_USB4_DART_TABLES;
+
+typedef struct _APPLE_USB4_PORT_STATE {
+    BOOLEAN         Present;
+    uint32_t        PortIndex;
+
+    /* 14 MMIO windows per guest port from ACPI\AURA8159 */
+    volatile uint8_t *Nhi;          ULONG NhiLen;
+    volatile uint8_t *Rc;           ULONG RcLen;
+    volatile uint8_t *PcieAdapter;  ULONG PcieAdapterLen;
+    volatile uint8_t *RouterApFw;   ULONG RouterApFwLen;
+    volatile uint8_t *Cpu;          ULONG CpuLen;
+    volatile uint8_t *Mbox;         ULONG MboxLen;
+    volatile uint8_t *Sram;         ULONG SramLen;
+    volatile uint8_t *DartAcio;     ULONG DartAcioLen;
+    volatile uint8_t *ApciecRc;     ULONG ApciecRcLen;
+    volatile uint8_t *ApciecPort0;  ULONG ApciecPort0Len;
+    volatile uint8_t *ApciecFabric; ULONG ApciecFabricLen;
+    volatile uint8_t *ApciecLtssm;  ULONG ApciecLtssmLen;
+    volatile uint8_t *DartApciec;   ULONG DartApciecLen;
+    volatile uint8_t *ApciecEcam;   ULONG ApciecEcamLen;
+
+    /* DART & NHI ring 0 DMA */
+    APPLE_USB4_DART_TABLES Dart;
+    USB4_NHI_DESC  *TxRing;
+    uint64_t        TxRingIova;
+    USB4_NHI_DESC  *RxRing;
+    uint64_t        RxRingIova;
+    uint8_t        *TxBufs;
+    uint64_t        TxBufsIova;
+    uint8_t        *RxBufs;
+    uint64_t        RxBufsIova;
+    uint32_t        TxProd;
+    uint32_t        RxCons;
+    uint32_t        RxProd;
+    uint8_t         CfgSeq;
+    BOOLEAN         NhiActive;
+    BOOLEAN         DartActive;
+    BOOLEAN         RtkitActive;
+    BOOLEAN         Powered;
+
+    /* Runtime state & telemetry */
+    uint32_t        State;
+    uint32_t        LastError;
+    uint32_t        FailStage;
+    uint32_t        CableInfo;
+    uint32_t        HopCount;
+    uint32_t        RtkitVersion;
+    uint32_t        LastM3Stat;
+    uint32_t        LastDartP1;
+    uint32_t        LastDartP2;
+    uint32_t        LastDartP3;
+    uint32_t        DartFaultCount;
+
+    uint16_t        HostVendorId;
+    uint16_t        HostDeviceId;
+    uint8_t         HostMaxPort;
+    uint8_t         HostUsb4Version;
+    uint8_t         HostLanePort;
+    uint8_t         HostLaneSecPort;
+    uint8_t         HostUsb3Port;
+    uint8_t         HostPciePort;
+    uint32_t        HostUuid[4];
+    uint16_t        HostVseAppleCap;
+    uint16_t        HostLaneCap;
+
+    uint32_t        LaneCs0;
+    uint32_t        LaneCs1;
+    uint32_t        LinkSpeedGbps;
+    uint32_t        LinkWidth;
+    uint32_t        LinkBonded;
+    uint32_t        LinkUp;
+
+    uint32_t        PeerPresent;
+    uint32_t        PeerIsXDomain;
+    uint16_t        PeerVendorId;
+    uint16_t        PeerDeviceId;
+    uint8_t         PeerMaxPort;
+    uint8_t         PeerUsb4Version;
+    uint8_t         PeerUpLanePort;
+    uint8_t         PeerUsb3UpPort;
+    uint8_t         PeerPcieUpPort;
+    uint32_t        PeerUuid[4];
+
+    uint32_t        Usb3TunnelActive;
+    uint32_t        PcieTunnelActive;
+    uint32_t        PipeRoutedUsb4;
+    uint32_t        PcieLinkUp;
+    uint32_t        PcieRootId;
+    uint32_t        PcieDownstreamId;
+
+    uint32_t        TxPackets;
+    uint32_t        RxPackets;
+    volatile LONG   IrqCount;
+    uint32_t        StartCount;
+    uint32_t        DromLength;
+    uint8_t         PendingXDomainTlw;
+    uint8_t         PendingXDomainTls;
+    BOOLEAN         XDomainProbeSent;
+    BOOLEAN         ManualOverride;
+} APPLE_USB4_PORT_STATE, *PAPPLE_USB4_PORT_STATE;
+
+typedef struct _APPLE_USB4_DEVICE_CONTEXT {
+    WDFDEVICE       Device;
+    WDFWAITLOCK     Lock;
+    WDFTIMER        PollTimer;
+    WDFWORKITEM     PollWorkItem;
+    BOOLEAN         Stopping;
+
+    /* Shared MMIO [0..3] from ACPI\AURA8159 */
+    volatile uint8_t *CioResetBase;    ULONG CioResetLen;
+    volatile uint8_t *PmgrCioBase;     ULONG PmgrCioLen;
+    volatile uint8_t *PmgrCioSubBase;  ULONG PmgrCioSubLen;
+    uint8_t          *HandoffBase;     ULONG HandoffLen;
+
+    BOOLEAN           HandoffValid;
+    uint32_t          ChipId;
+    uint32_t          BoardId;
+    uint32_t          GuestPortMask;
+    uint32_t          HandoffSections;
+    uint32_t          PollTicks;
+
+    WDFINTERRUPT      Interrupts[APPLE_USB4_MAX_PORTS * 7u];
+    ULONG             InterruptCount;
+
+    APPLE_USB4_PORT_STATE Ports[APPLE_USB4_MAX_PORTS];
+} APPLE_USB4_DEVICE_CONTEXT, *PAPPLE_USB4_DEVICE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_USB4_DEVICE_CONTEXT, AppleUsb4GetContext)
+
+DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_DRIVER_DEVICE_ADD AppleUsb4EvtDeviceAdd;
+EVT_WDF_DEVICE_PREPARE_HARDWARE AppleUsb4EvtPrepareHardware;
+EVT_WDF_DEVICE_RELEASE_HARDWARE AppleUsb4EvtReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY AppleUsb4EvtD0Entry;
+EVT_WDF_DEVICE_D0_EXIT AppleUsb4EvtD0Exit;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleUsb4EvtIoDeviceControl;
+EVT_WDF_INTERRUPT_ISR AppleUsb4EvtInterruptIsr;
+EVT_WDF_INTERRUPT_DPC AppleUsb4EvtInterruptDpc;
+EVT_WDF_TIMER AppleUsb4EvtPollTimer;
+EVT_WDF_WORKITEM AppleUsb4EvtPollWorkItem;
